@@ -1,0 +1,976 @@
+"""CPU-only tests for fast_worker.placement, legacy_lock, and executor.
+
+Verifies:
+- Zero forbidden imports (fast_shared, mlx, numpy)
+- Cross-platform placement plans (Darwin M4 Pro vs E-coreless M5 Pro/Max fallback,
+  Linux disjoint CoreSetAllocator + sched_setaffinity + ionice + /proc parsing)
+- Non-blocking LegacyFlockGuard & 3-var lock inheritance env vars
+- Process-group teardown (grandchild kill + lock held until grandchild dies)
+- SIGSTOP + cancel immediate exit via SIGCONT+SIGTERM
+- Live Darwin PGID-wide taskpolicy -b/-B -p demotion & promotion on parent + child
+- PGID phys_footprint memory watchdog catching grandchild allocations
+- Timeout, exit code classification, and non-blocking log cap truncation
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import threading
+import time
+from unittest import mock
+
+import pytest
+
+from fast_worker.executor import (
+    ExecutionReceipt,
+    ExecutionSpec,
+    JobExecutor,
+    RECEIPT_SCHEMA_VERSION,
+    _apply_preexec,
+    execute_job,
+    read_pgid_footprint_mib,
+)
+from fast_worker.legacy_lock import (
+    DEFAULT_M4_LOCK_PATH,
+    DEFAULT_M5_LOCK_PATH,
+    GENERIC_GPU_LOCK_HELD_ENV,
+    GPU_LOCK_HELD_PATH_ENV,
+    LegacyFlockGuard,
+    LegacyLockBusyError,
+    M4_LOCK_HELD_ENV,
+    canonical_lock_path,
+    is_lock_busy,
+)
+from fast_worker.placement import (
+    CoreSetAllocator,
+    DVFS_PREWARM_ENV,
+    DarwinTaskpolicyPlacement,
+    HostPlacementCaps,
+    LinuxAffinityPlacement,
+    NoopPlacement,
+    PlacementDecision,
+    PlacementPlan,
+    PlacementRequest,
+    THREAD_ENV_KEYS,
+    TOKENIZERS_PARALLELISM_ENV,
+    _list_pgid_pids_procfs,
+    _read_linux_proc_status_kb,
+    build_placement_env,
+    create_placement_backend,
+    detect_host_placement_caps,
+    list_pgid_pids,
+)
+
+SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _wait_for_file_int(path: Path, timeout_sec: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if path.exists():
+            txt = path.read_text(encoding="utf-8").strip()
+            if txt.isdigit():
+                return int(txt)
+        time.sleep(0.02)
+    raise AssertionError(f"Timed out waiting for integer PID in {path}")
+
+
+def _read_darwin_pri(pid: int) -> int:
+    out = subprocess.check_output(
+        ["ps", "-o", "pri=", "-p", str(pid)],
+        text=True,
+        timeout=5.0,
+    ).strip()
+    return int(out)
+
+
+# ---------------------------------------------------------------------------
+# 1. Zero forbidden imports & dataclass serialization
+# ---------------------------------------------------------------------------
+
+
+def test_zero_forbidden_imports_isolated_subprocess() -> None:
+    """Importing placement, legacy_lock, and executor loads zero fast_shared/mlx/numpy."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(SRC_ROOT)
+    code = (
+        "import sys; "
+        "import fast_worker.placement, fast_worker.legacy_lock, fast_worker.executor; "
+        "forbidden = [m for m in ('fast_shared', 'mlx', 'numpy') if m in sys.modules]; "
+        "assert not forbidden, f'Forbidden imports loaded: {forbidden}'; "
+        "print('CLEAN')"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10.0,
+    )
+    assert res.stdout.strip() == "CLEAN"
+    for mod in ("fast_shared", "mlx", "numpy"):
+        assert mod not in sys.modules
+
+
+def test_dataclass_round_trips_and_validation() -> None:
+    req = PlacementRequest(
+        core_tier="eff",
+        cpu_cores=2,
+        cpu_threads=4,
+        pin_cores=[3, 1, 3],
+        mem_limit_gb=1.5,
+        nice=5,
+        io_class="idle",
+        preserve_thread_env=False,
+        prevent_sleep=True,
+        dvfs_prewarm_hint=True,
+    )
+    assert req.pin_cores == [3, 1]
+    assert req.effective_threads() == 4
+    req2 = PlacementRequest.from_dict(json.loads(json.dumps(req.to_dict())))
+    assert req2 == req
+
+    caps = HostPlacementCaps(
+        system="Darwin",
+        cpu_cores=14,
+        perf_cores=10,
+        eff_cores=4,
+        has_taskpolicy=True,
+        has_caffeinate=True,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    assert HostPlacementCaps.from_dict(json.loads(json.dumps(caps.to_dict()))) == caps
+
+    plan = PlacementPlan(
+        argv_prefix=["taskpolicy", "-c", "utility", "--"],
+        env_overrides={"OMP_NUM_THREADS": "2"},
+        preexec_affinity=None,
+        preexec_nice=10,
+        effective_tier="utility",
+        warnings=["fallback"],
+        prevent_sleep=True,
+    )
+    assert PlacementDecision is PlacementPlan
+    assert PlacementPlan.from_dict(json.loads(json.dumps(plan.to_dict()))) == plan
+
+    spec = ExecutionSpec(
+        job_id="job-roundtrip",
+        cmd=[sys.executable, "-c", "print('ok')"],
+        cwd="/tmp",
+        env={"CUSTOM_VAR": "42"},
+        placement=req,
+        timeout_sec=30.0,
+        kill_grace_sec=5.0,
+        mem_limit_gb=2.0,
+        legacy_lock_path="/tmp/test.lock",
+        log_path="/tmp/job.log",
+        max_log_bytes=4096,
+        pausable=True,
+        demotable=True,
+        watchdog_interval_sec=0.25,
+    )
+    assert ExecutionSpec.from_dict(json.loads(json.dumps(spec.to_dict()))) == spec
+
+    receipt = ExecutionReceipt(
+        job_id="job-roundtrip",
+        state="succeeded",
+        exit_code=0,
+        failure_reason=None,
+        started_at=100.0,
+        finished_at=101.5,
+        duration_s=1.5,
+        peak_pgrp_footprint_mib=12.5,
+        end_pgrp_footprint_mib=10.0,
+        placement_tier="utility",
+        placement_warnings=["warn1"],
+        legacy_lock_path="/private/tmp/test.lock",
+        log_bytes_written=128,
+        log_truncated=False,
+        demoted_count=1,
+        paused_count=0,
+    )
+    assert receipt.schema_version == RECEIPT_SCHEMA_VERSION
+    assert ExecutionReceipt.from_dict(json.loads(json.dumps(receipt.to_dict()))) == receipt
+
+    with pytest.raises(ValueError):
+        PlacementRequest(core_tier="invalid")
+    with pytest.raises(ValueError):
+        PlacementRequest(io_class="realtime")
+    with pytest.raises(ValueError):
+        PlacementRequest(cpu_cores=0)
+    with pytest.raises(ValueError):
+        PlacementRequest(mem_limit_gb=float("nan"))
+    with pytest.raises(ValueError):
+        PlacementRequest(nice=25)
+    with pytest.raises(ValueError):
+        ExecutionReceipt(state="bogus")
+
+
+# ---------------------------------------------------------------------------
+# 2. Darwin taskpolicy & M5 Pro/Max eff_cores=0 fallback placement tests
+# ---------------------------------------------------------------------------
+
+
+def test_darwin_placement_rules_and_m5_pro_eff_cores_zero_fallback() -> None:
+    m4_caps = HostPlacementCaps(
+        system="Darwin",
+        cpu_cores=14,
+        perf_cores=10,
+        eff_cores=4,
+        has_taskpolicy=True,
+        has_caffeinate=True,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    m4_backend = create_placement_backend(m4_caps)
+    assert isinstance(m4_backend, DarwinTaskpolicyPlacement)
+
+    # perf and auto MUST omit `-c` (never `-c default` / `-c user-initiated`, which fail rc=64).
+    for tier in ("auto", "perf"):
+        plan = m4_backend.plan(PlacementRequest(core_tier=tier, cpu_cores=2))
+        assert plan.argv_prefix == []
+        assert "-c" not in plan.argv_prefix
+        assert plan.effective_tier == tier
+        assert plan.warnings == []
+
+    # utility avoids IOPOL_THROTTLE unless io_class='idle' is explicitly set.
+    util_plan = m4_backend.plan(PlacementRequest(core_tier="utility", cpu_cores=2))
+    assert util_plan.argv_prefix == ["taskpolicy", "-c", "utility", "--"]
+    assert "-d" not in util_plan.argv_prefix
+
+    util_idle = m4_backend.plan(PlacementRequest(core_tier="utility", io_class="idle"))
+    assert util_idle.argv_prefix == ["taskpolicy", "-c", "utility", "-d", "throttle", "--"]
+
+    # eff on M4 Pro (eff_cores=4) uses `-c background`.
+    eff_m4 = m4_backend.plan(PlacementRequest(core_tier="eff", cpu_cores=2))
+    assert eff_m4.argv_prefix == ["taskpolicy", "-c", "background", "--"]
+    assert eff_m4.effective_tier == "eff"
+    assert eff_m4.preexec_nice is None
+    assert eff_m4.warnings == []
+
+    # bg uses `-b`.
+    bg_m4 = m4_backend.plan(PlacementRequest(core_tier="bg"))
+    assert bg_m4.argv_prefix == ["taskpolicy", "-b", "--"]
+    assert bg_m4.effective_tier == "bg"
+
+    # Optional `-m <MiB> -P kill` direct-child hint.
+    mem_plan = m4_backend.plan(PlacementRequest(core_tier="perf", mem_limit_gb=2.0))
+    assert mem_plan.argv_prefix == ["taskpolicy", "-m", "2048", "-P", "kill", "--"]
+    no_hint_backend = DarwinTaskpolicyPlacement(m4_caps, enable_mem_limit_hint=False)
+    assert no_hint_backend.plan(PlacementRequest(core_tier="perf", mem_limit_gb=2.0)).argv_prefix == []
+
+    # M5 Pro / M5 Max (eff_cores == 0): MUST NOT emit `-c background`; falls back to utility + nice=10 + warning.
+    m5_pro_caps = HostPlacementCaps(
+        system="Darwin",
+        cpu_cores=18,
+        perf_cores=18,
+        eff_cores=0,
+        has_taskpolicy=True,
+        has_caffeinate=True,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    m5_pro_backend = DarwinTaskpolicyPlacement(m5_pro_caps)
+    eff_m5_pro = m5_pro_backend.plan(PlacementRequest(core_tier="eff", cpu_cores=4))
+    assert eff_m5_pro.argv_prefix == ["taskpolicy", "-c", "utility", "--"]
+    assert "background" not in eff_m5_pro.argv_prefix
+    assert eff_m5_pro.effective_tier == "utility"
+    assert eff_m5_pro.preexec_nice == 10
+    assert any("eff_cores=0" in w for w in eff_m5_pro.warnings)
+
+    # pin_cores warns on Darwin; prevent_sleep respects has_caffeinate.
+    pin_plan = m4_backend.plan(PlacementRequest(pin_cores=[0, 1], prevent_sleep=True))
+    assert pin_plan.preexec_affinity is None
+    assert pin_plan.prevent_sleep is True
+    assert any("pin_cores" in w for w in pin_plan.warnings)
+
+
+def test_thread_env_injection_and_dvfs_prewarm() -> None:
+    env1 = build_placement_env(PlacementRequest(cpu_cores=1, dvfs_prewarm_hint=True))
+    for k in THREAD_ENV_KEYS:
+        assert env1[k] == "1"
+    assert env1[TOKENIZERS_PARALLELISM_ENV] == "false"
+    assert env1[DVFS_PREWARM_ENV] == "1"
+
+    env4 = build_placement_env(PlacementRequest(cpu_cores=2, cpu_threads=4))
+    for k in THREAD_ENV_KEYS:
+        assert env4[k] == "4"
+    assert TOKENIZERS_PARALLELISM_ENV not in env4
+    assert DVFS_PREWARM_ENV not in env4
+
+    env_preserved = build_placement_env(
+        PlacementRequest(cpu_cores=1, preserve_thread_env=True, dvfs_prewarm_hint=True)
+    )
+    for k in THREAD_ENV_KEYS:
+        assert k not in env_preserved
+    assert TOKENIZERS_PARALLELISM_ENV not in env_preserved
+    assert env_preserved[DVFS_PREWARM_ENV] == "1"
+
+
+# ---------------------------------------------------------------------------
+# 3. Mocked Linux CoreSetAllocator, LinuxAffinityPlacement & /proc parsing
+# ---------------------------------------------------------------------------
+
+
+def test_linux_core_set_allocator_disjoint_and_oversubscribed() -> None:
+    alloc = CoreSetAllocator(available_cores=[0, 1, 2, 3, 4, 5, 6, 7])
+
+    c1, w1 = alloc.allocate(2)
+    c2, w2 = alloc.allocate(2)
+    c3, w3 = alloc.allocate(2)
+    c4, w4 = alloc.allocate(2)
+    assert [c1, c2, c3, c4] == [[0, 1], [2, 3], [4, 5], [6, 7]]
+    assert w1 == w2 == w3 == w4 == []
+
+    # Oversubscription falls back to least-used cores with a warning.
+    c5, w5 = alloc.allocate(2)
+    assert c5 == [0, 1]
+    assert any("oversubscribed" in w.lower() for w in w5)
+
+    # Releasing [2, 3] frees them for the next disjoint allocation.
+    alloc.release(c2)
+    c6, w6 = alloc.allocate(2)
+    assert c6 == [2, 3]
+    assert w6 == []
+
+    # Explicit pin_cores honors requested cores and warns on unavailable IDs.
+    c7, w7 = alloc.allocate(1, pin_cores=[6, 99])
+    assert c7 == [6]
+    assert any("unavailable" in w.lower() for w in w7)
+
+    # Thread safety stress test.
+    alloc_mt = CoreSetAllocator(available_cores=list(range(8)))
+    results: list[list[int]] = []
+    lock = threading.Lock()
+
+    def _worker() -> None:
+        cores, _ = alloc_mt.allocate(1)
+        with lock:
+            results.append(cores)
+        time.sleep(0.01)
+        alloc_mt.release(cores)
+
+    threads = [threading.Thread(target=_worker) for _ in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(results) == 16
+    assert all(v == 0 for v in alloc_mt.in_use_counts().values())
+
+
+def test_linux_affinity_placement_and_sched_setaffinity_mock(tmp_path: Path) -> None:
+    linux_caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=8,
+        perf_cores=8,
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=True,
+        has_ionice=True,
+        has_systemd_run=True,
+    )
+    backend = create_placement_backend(
+        linux_caps,
+        available_cores=[0, 1, 2, 3, 4, 5, 6, 7],
+        use_systemd_run_mem=True,
+    )
+    assert isinstance(backend, LinuxAffinityPlacement)
+
+    p1 = backend.plan(
+        PlacementRequest(core_tier="eff", cpu_cores=2, io_class="idle", mem_limit_gb=1.0)
+    )
+    p2 = backend.plan(PlacementRequest(core_tier="bg", cpu_cores=2))
+    assert p1.preexec_affinity == [0, 1]
+    assert p2.preexec_affinity == [2, 3]
+    assert p1.preexec_nice == 10
+    assert p2.preexec_nice == 15
+    assert "ionice" in p1.argv_prefix
+    assert "systemd-run" in p1.argv_prefix
+
+    backend.release_plan(p1)
+    p3 = backend.plan(PlacementRequest(core_tier="perf", cpu_cores=2))
+    assert p3.preexec_affinity == [0, 1]
+    assert p3.preexec_nice is None
+
+    # Verify _apply_preexec calls os.sched_setaffinity and os.setpriority when available.
+    fake_setaffinity = mock.Mock()
+    fake_setpriority = mock.Mock()
+    with (
+        mock.patch.object(os, "sched_setaffinity", fake_setaffinity, create=True),
+        mock.patch.object(os, "setpriority", fake_setpriority),
+    ):
+        _apply_preexec([2, 3], 10)
+    fake_setaffinity.assert_called_once_with(0, {2, 3})
+    fake_setpriority.assert_called_once_with(os.PRIO_PROCESS, 0, 10)
+
+    # Verify Linux /proc/<pid>/stat & /proc/<pid>/status helpers handle tricky comm names.
+    proc_root = tmp_path / "proc"
+    (proc_root / "101").mkdir(parents=True)
+    (proc_root / "101" / "stat").write_text("101 (python 3 (worker)) S 1 101 101 0 -1\n", encoding="utf-8")
+    (proc_root / "101" / "status").write_text("Name:\tpython3\nVmRSS:\t20480 kB\nVmHWM:\t24576 kB\n", encoding="utf-8")
+    (proc_root / "102").mkdir(parents=True)
+    (proc_root / "102" / "stat").write_text("102 (child) S 101 101 101 0 -1\n", encoding="utf-8")
+    (proc_root / "103").mkdir(parents=True)
+    (proc_root / "103" / "stat").write_text("103 (other) S 1 999 999 0 -1\n", encoding="utf-8")
+
+    assert _list_pgid_pids_procfs(101, proc_root=proc_root) == [101, 102]
+    assert _read_linux_proc_status_kb(101, "VmRSS", proc_root=proc_root) == pytest.approx(20.0)
+    assert _read_linux_proc_status_kb(101, "VmHWM", proc_root=proc_root) == pytest.approx(24.0)
+
+    # Noop backend dispatch for unknown OS.
+    noop = create_placement_backend(
+        HostPlacementCaps(
+            system="FreeBSD",
+            cpu_cores=4,
+            perf_cores=4,
+            eff_cores=0,
+            has_taskpolicy=False,
+            has_caffeinate=False,
+            has_taskset=False,
+            has_ionice=False,
+            has_systemd_run=False,
+        )
+    )
+    assert isinstance(noop, NoopPlacement)
+
+
+# ---------------------------------------------------------------------------
+# 4. Non-blocking LegacyFlockGuard & 3-var env inheritance
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_flock_nonblocking_and_three_env_vars(tmp_path: Path) -> None:
+    nonexistent = tmp_path / "does_not_exist.lock"
+    assert is_lock_busy(nonexistent) is False
+    assert not nonexistent.exists()
+
+    # Symlink canonicalization invariant (mirrors macOS /tmp -> /private/tmp).
+    real_dir = tmp_path / "real_locks"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link_locks"
+    link_dir.symlink_to(real_dir)
+    lock_via_link = link_dir / "custom_gpu.lock"
+    lock_via_real = real_dir / "custom_gpu.lock"
+
+    guard = LegacyFlockGuard(lock_via_link)
+    assert guard.lock_path == canonical_lock_path(lock_via_real)
+
+    # Verify child_env_vars on custom / M5 lock (strictly NO M4_GPU_LOCK_HELD!).
+    custom_env = guard.child_env_vars()
+    assert custom_env == {
+        GPU_LOCK_HELD_PATH_ENV: canonical_lock_path(lock_via_real),
+        GENERIC_GPU_LOCK_HELD_ENV: "1",
+    }
+    assert M4_LOCK_HELD_ENV not in custom_env
+
+    m5_env = LegacyFlockGuard(DEFAULT_M5_LOCK_PATH).child_env_vars()
+    assert m5_env == {
+        GPU_LOCK_HELD_PATH_ENV: canonical_lock_path(DEFAULT_M5_LOCK_PATH),
+        GENERIC_GPU_LOCK_HELD_ENV: "1",
+    }
+    assert M4_LOCK_HELD_ENV not in m5_env
+
+    # Verify M4_GPU_LOCK_HELD="1" is set ONLY for DEFAULT_M4_LOCK_PATH (pure in-memory, no disk touch!).
+    m4_env = LegacyFlockGuard(DEFAULT_M4_LOCK_PATH).child_env_vars()
+    assert m4_env == {
+        GPU_LOCK_HELD_PATH_ENV: canonical_lock_path(DEFAULT_M4_LOCK_PATH),
+        GENERIC_GPU_LOCK_HELD_ENV: "1",
+        M4_LOCK_HELD_ENV: "1",
+    }
+
+    # Acquire and release lifecycle + idempotence.
+    guard.acquire_nonblocking(retry_sec=0.05)
+    assert guard.held is True
+    assert is_lock_busy(lock_via_real) is True
+    guard.release()
+    guard.release()  # idempotent
+    assert guard.held is False
+    assert is_lock_busy(lock_via_real) is False
+
+    # External process holding raw fcntl.flock causes immediate LegacyLockBusyError!
+    ready_file = tmp_path / "holder_ready"
+    holder_script = (
+        "import fcntl, os, pathlib, sys, time; "
+        "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o666); "
+        "fcntl.flock(fd, fcntl.LOCK_EX); "
+        "pathlib.Path(sys.argv[2]).write_text('1'); "
+        "time.sleep(10)"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(lock_via_real), str(ready_file)],
+        start_new_session=True,
+    )
+    try:
+        _wait_for_file_int(ready_file, timeout_sec=5.0)
+        assert is_lock_busy(lock_via_link) is True
+
+        t0 = time.monotonic()
+        with pytest.raises(LegacyLockBusyError):
+            LegacyFlockGuard(lock_via_link).acquire_nonblocking(retry_sec=0.06, poll_sec=0.01)
+        assert (time.monotonic() - t0) < 1.0
+
+        # Executor must also fail fast with LegacyLockBusyError without spawning the job.
+        executor = JobExecutor()
+        spec = ExecutionSpec(
+            job_id="blocked-by-flock",
+            cmd=[sys.executable, "-c", "print('should not run')"],
+            legacy_lock_path=str(lock_via_link),
+            legacy_lock_retry_sec=0.05,
+            log_path=str(tmp_path / "blocked.log"),
+        )
+        with pytest.raises(LegacyLockBusyError):
+            executor.launch(spec)
+    finally:
+        os.killpg(holder.pid, signal.SIGKILL)
+        holder.wait(timeout=5.0)
+
+    assert is_lock_busy(lock_via_real) is False
+
+
+def test_executor_injects_lock_env_and_clears_stale_m4_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(M4_LOCK_HELD_ENV, "1")
+    lock_file = tmp_path / "custom_m5_like.lock"
+    out_json = tmp_path / "env_dump.json"
+    code = (
+        "import json, os, pathlib, sys; "
+        "keys = ['FAST_SILICON_GPU_LOCK_HELD_PATH', 'FAST_SILICON_GPU_LOCK_HELD', 'M4_GPU_LOCK_HELD', "
+        "'OMP_NUM_THREADS', 'TOKENIZERS_PARALLELISM', 'FAST_WORKER_DVFS_PREWARM']; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({k: os.environ.get(k) for k in keys}))"
+    )
+    receipt = execute_job(
+        ExecutionSpec(
+            job_id="env-check",
+            cmd=[sys.executable, "-c", code, str(out_json)],
+            placement=PlacementRequest(cpu_cores=1, dvfs_prewarm_hint=True),
+            legacy_lock_path=str(lock_file),
+            log_path=str(tmp_path / "env.log"),
+        )
+    )
+    assert receipt.state == "succeeded"
+    assert receipt.legacy_lock_path == canonical_lock_path(lock_file)
+    dumped = json.loads(out_json.read_text(encoding="utf-8"))
+    assert dumped[GPU_LOCK_HELD_PATH_ENV] == canonical_lock_path(lock_file)
+    assert dumped[GENERIC_GPU_LOCK_HELD_ENV] == "1"
+    assert dumped[M4_LOCK_HELD_ENV] is None
+    assert dumped["OMP_NUM_THREADS"] == "1"
+    assert dumped["TOKENIZERS_PARALLELISM"] == "false"
+    assert dumped["FAST_WORKER_DVFS_PREWARM"] == "1"
+    assert is_lock_busy(lock_file) is False
+
+
+# ---------------------------------------------------------------------------
+# 5. Grandchild kill & strict teardown-before-lock-release invariant
+# ---------------------------------------------------------------------------
+
+
+def test_grandchild_kill_and_lock_released_only_after_grandchild_dies(tmp_path: Path) -> None:
+    # Part A: Standard shell spawning sleep 60 grandchild.
+    pid_file = tmp_path / "gc_sleep.pid"
+    lock_file = tmp_path / "gc_sleep.lock"
+    executor = JobExecutor()
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="gc-sleep-kill",
+            cmd=["sh", "-c", f"sleep 60 & echo $! > {pid_file}; wait"],
+            legacy_lock_path=str(lock_file),
+            log_path=str(tmp_path / "gc_sleep.log"),
+            kill_grace_sec=2.0,
+        )
+    )
+    gc_pid = _wait_for_file_int(pid_file, timeout_sec=5.0)
+    assert _pid_alive(gc_pid)
+    assert is_lock_busy(lock_file) is True
+
+    handle.cancel(reason="user_cancel")
+    receipt = handle.wait(timeout=10.0)
+    assert receipt.state == "cancelled"
+    assert receipt.failure_reason == "user_cancel"
+    with pytest.raises(ProcessLookupError):
+        os.kill(gc_pid, 0)
+    with pytest.raises(ProcessLookupError):
+        os.kill(handle.pid, 0)
+    assert is_lock_busy(lock_file) is False
+
+    # Part B: Stubborn grandchild ignoring SIGTERM (killed by SIGKILL after kill_grace_sec).
+    # Prove lock stays HELD for the entire lifetime of the grandchild even after parent shell dies!
+    stubborn_pid_file = tmp_path / "stubborn_gc.pid"
+    stubborn_lock = tmp_path / "stubborn_gc.lock"
+    gc_code = (
+        "import os, pathlib, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
+        "time.sleep(60)"
+    )
+    shell_cmd = f"'{sys.executable}' -c {gc_code!r} '{stubborn_pid_file}' & wait"
+    handle2 = executor.launch(
+        ExecutionSpec(
+            job_id="gc-stubborn-lock-order",
+            cmd=["sh", "-c", shell_cmd],
+            legacy_lock_path=str(stubborn_lock),
+            log_path=str(tmp_path / "stubborn.log"),
+            kill_grace_sec=0.35,
+        )
+    )
+    stubborn_pid = _wait_for_file_int(stubborn_pid_file, timeout_sec=5.0)
+    assert _pid_alive(stubborn_pid)
+
+    violations: list[tuple[bool, bool]] = []
+    seen_alive_after_cancel = 0
+    stop_obs = threading.Event()
+
+    def _observer() -> None:
+        nonlocal seen_alive_after_cancel
+        while not stop_obs.is_set():
+            # Check lock BEFORE checking pid alive? No: if we check lock_busy FIRST and it is
+            # False, then check alive: if alive is STILL True, lock was released before death!
+            busy = is_lock_busy(stubborn_lock)
+            alive = _pid_alive(stubborn_pid)
+            if alive:
+                seen_alive_after_cancel += 1
+                if not busy:
+                    violations.append((alive, busy))
+            time.sleep(0.01)
+
+    obs_thread = threading.Thread(target=_observer, daemon=True)
+    obs_thread.start()
+    try:
+        handle2.cancel()
+        receipt2 = handle2.wait(timeout=10.0)
+    finally:
+        stop_obs.set()
+        obs_thread.join(timeout=2.0)
+
+    assert receipt2.state == "cancelled"
+    assert seen_alive_after_cancel >= 1, "Expected stubborn grandchild to survive SIGTERM during grace"
+    assert violations == [], f"Legacy lock was released while grandchild was still alive: {violations}"
+    with pytest.raises(ProcessLookupError):
+        os.kill(stubborn_pid, 0)
+    assert is_lock_busy(stubborn_lock) is False
+
+
+# ---------------------------------------------------------------------------
+# 6. SIGSTOP + cancel via SIGCONT+SIGTERM (must not stall for kill_grace_sec)
+# ---------------------------------------------------------------------------
+
+
+def test_sigstop_pause_then_cancel_terminates_immediately(tmp_path: Path) -> None:
+    executor = JobExecutor()
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="pause-then-cancel",
+            cmd=["sh", "-c", "sleep 60"],
+            log_path=str(tmp_path / "pause_cancel.log"),
+            kill_grace_sec=15.0,
+            pausable=True,
+        )
+    )
+    time.sleep(0.15)
+    assert handle.pause() is True
+    assert handle.is_paused is True
+    time.sleep(0.1)
+
+    t0 = time.monotonic()
+    handle.cancel()
+    receipt = handle.wait(timeout=5.0)
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 2.0, f"Cancelled SIGSTOP job waited too long ({elapsed:.2f}s >= 2.0s)"
+    assert receipt.state == "cancelled"
+    assert receipt.paused_count == 1
+    assert list_pgid_pids(handle.pgid) == []
+
+
+def test_sigstop_pause_resume_and_succeed(tmp_path: Path) -> None:
+    executor = JobExecutor()
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="pause-resume-succeed",
+            cmd=[sys.executable, "-c", "import time; time.sleep(0.25); print('resumed-ok')"],
+            log_path=str(tmp_path / "pause_resume.log"),
+            pausable=True,
+        )
+    )
+    time.sleep(0.08)
+    assert handle.pause() is True
+    assert handle.is_paused is True
+    # Stay paused across several monitor ticks: must NOT falsely exit!
+    time.sleep(0.25)
+    assert handle.is_running is True
+    assert handle.resume() is True
+    assert handle.is_paused is False
+
+    receipt = handle.wait(timeout=5.0)
+    assert receipt.state == "succeeded"
+    assert receipt.exit_code == 0
+    assert receipt.paused_count == 1
+    assert "resumed-ok" in (tmp_path / "pause_resume.log").read_text(encoding="utf-8")
+
+
+def test_pause_and_demote_rejected_when_disabled(tmp_path: Path) -> None:
+    executor = JobExecutor()
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="non-pausable-non-demotable",
+            cmd=["sh", "-c", "sleep 10"],
+            log_path=str(tmp_path / "non_pausable.log"),
+            pausable=False,
+            demotable=False,
+        )
+    )
+    try:
+        with pytest.raises(RuntimeError, match="not pausable"):
+            handle.pause()
+        with pytest.raises(RuntimeError, match="not demotable"):
+            handle.demote()
+    finally:
+        handle.cancel()
+        handle.wait(timeout=5.0)
+
+
+# ---------------------------------------------------------------------------
+# 7. Live Darwin PGID-wide taskpolicy -b/-B -p demotion & promotion
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only live taskpolicy PGID PRI test")
+def test_darwin_live_pgid_demote_and_promote_parent_and_child(tmp_path: Path) -> None:
+    executor = JobExecutor()
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="darwin-pgid-demote",
+            cmd=["sh", "-c", "sleep 15 & wait"],
+            log_path=str(tmp_path / "demote.log"),
+            demotable=True,
+        )
+    )
+    try:
+        # Wait until both parent shell and child sleep are visible in the PGID.
+        deadline = time.monotonic() + 5.0
+        pids: list[int] = []
+        while time.monotonic() < deadline:
+            pids = list_pgid_pids(handle.pgid)
+            if len(pids) >= 2:
+                break
+            time.sleep(0.02)
+        assert len(pids) >= 2, f"Expected >= 2 PIDs in PGID {handle.pgid}, got {pids}"
+        assert handle.pid in pids
+
+        initial_pris = {pid: _read_darwin_pri(pid) for pid in pids}
+        assert all(pri >= 20 for pri in initial_pris.values()), f"Unexpected initial PRIs: {initial_pris}"
+
+        demoted = handle.demote()
+        assert set(pids).issubset(set(demoted))
+        assert handle.is_demoted is True
+        demoted_pris = {pid: _read_darwin_pri(pid) for pid in pids}
+        assert all(pri < 10 for pri in demoted_pris.values()), (
+            f"Expected ALL PGID PIDs (parent & child) PRI < 10 after demote, got {demoted_pris}"
+        )
+
+        promoted = handle.promote()
+        assert set(pids).issubset(set(promoted))
+        assert handle.is_demoted is False
+        promoted_pris = {pid: _read_darwin_pri(pid) for pid in pids}
+        assert all(pri >= 20 for pri in promoted_pris.values()), (
+            f"Expected ALL PGID PIDs (parent & child) PRI >= 20 after promote, got {promoted_pris}"
+        )
+    finally:
+        handle.cancel()
+        receipt = handle.wait(timeout=5.0)
+
+    assert receipt.state == "cancelled"
+    assert receipt.demoted_count == 1
+    assert list_pgid_pids(handle.pgid) == []
+
+
+# ---------------------------------------------------------------------------
+# 8. PGID phys_footprint memory watchdog (catching grandchild allocation)
+# ---------------------------------------------------------------------------
+
+
+def test_pgid_memory_watchdog_kills_grandchild_over_limit(tmp_path: Path) -> None:
+    # Touch all pages of a 40 MiB allocation inside a GRANDCHILD python spawned by sh.
+    # On macOS, taskpolicy -m only caps sh (~2 MiB) and completely misses the grandchild;
+    # our PGID phys_footprint watchdog MUST detect and kill the entire PGID!
+    alloc_code = (
+        "import time; "
+        "buf = bytearray(b'\\x5a') * (40 * 1024 * 1024); "
+        "time.sleep(20); "
+        "print(len(buf))"
+    )
+    shell_cmd = f"'{sys.executable}' -c {alloc_code!r}"
+    t0 = time.monotonic()
+    receipt = execute_job(
+        ExecutionSpec(
+            job_id="pgid-mem-watchdog",
+            cmd=["sh", "-c", shell_cmd],
+            mem_limit_gb=0.015,  # 15.36 MiB
+            watchdog_interval_sec=0.1,
+            kill_grace_sec=1.0,
+            log_path=str(tmp_path / "mem_watchdog.log"),
+        )
+    )
+    elapsed = time.monotonic() - t0
+    assert receipt.state == "mem_limit_exceeded"
+    assert receipt.failure_reason == "mem_limit_exceeded"
+    assert receipt.peak_pgrp_footprint_mib > 15.0
+    assert elapsed < 10.0
+
+
+def test_direct_child_mem_limit_classified_as_mem_limit_exceeded(tmp_path: Path) -> None:
+    # Even when Darwin `taskpolicy -m <MiB> -P kill` kills a direct child before the
+    # periodic watchdog tick fires, pre-reap lifetime max footprint classifies it cleanly.
+    alloc_code = (
+        "import time; "
+        "buf = bytearray(b'\\x5a') * (40 * 1024 * 1024); "
+        "time.sleep(10); "
+        "print(len(buf))"
+    )
+    receipt = execute_job(
+        ExecutionSpec(
+            job_id="direct-mem-limit",
+            cmd=[sys.executable, "-c", alloc_code],
+            mem_limit_gb=0.015,
+            watchdog_interval_sec=0.1,
+            kill_grace_sec=1.0,
+            log_path=str(tmp_path / "direct_mem.log"),
+        )
+    )
+    assert receipt.state == "mem_limit_exceeded"
+    assert receipt.failure_reason == "mem_limit_exceeded"
+    assert receipt.peak_pgrp_footprint_mib >= 14.5
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only caffeinate prevent_sleep test")
+def test_darwin_prevent_sleep_caffeinate_lifecycle(tmp_path: Path) -> None:
+    executor = JobExecutor()
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="caffeinate-smoke",
+            cmd=[sys.executable, "-c", "import time; time.sleep(0.15); print('awake')"],
+            placement=PlacementRequest(core_tier="perf", prevent_sleep=True),
+            log_path=str(tmp_path / "caffeinate.log"),
+        )
+    )
+    caff_proc = handle._caffeinate_proc
+    receipt = handle.wait(timeout=5.0)
+    assert receipt.state == "succeeded"
+    assert handle.plan.prevent_sleep is True
+    assert caff_proc is not None
+    assert caff_proc.poll() is not None
+    assert "awake" in (tmp_path / "caffeinate.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only live taskpolicy + preexec nice test")
+def test_darwin_m5_pro_fallback_executes_with_utility_and_nice_10(tmp_path: Path) -> None:
+    m5_pro_caps = HostPlacementCaps(
+        system="Darwin",
+        cpu_cores=18,
+        perf_cores=18,
+        eff_cores=0,
+        has_taskpolicy=True,
+        has_caffeinate=True,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+    )
+    executor = JobExecutor(placement_backend=DarwinTaskpolicyPlacement(m5_pro_caps))
+    log_path = tmp_path / "m5_fallback.log"
+    receipt = executor.run(
+        ExecutionSpec(
+            job_id="m5-pro-eff-fallback-live",
+            cmd=[sys.executable, "-c", "import os; print(f'NICE={os.nice(0)}')"],
+            placement=PlacementRequest(core_tier="eff", cpu_cores=2),
+            log_path=str(log_path),
+        )
+    )
+    assert receipt.state == "succeeded"
+    assert receipt.placement_tier == "utility"
+    assert any("eff_cores=0" in w for w in receipt.placement_warnings)
+    assert "NICE=10" in log_path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 9. Timeout, exit codes, log cap truncation, and host caps detection
+# ---------------------------------------------------------------------------
+
+
+def test_timeout_exit_codes_and_log_cap_truncation(tmp_path: Path) -> None:
+    # Wall-clock timeout.
+    t0 = time.monotonic()
+    r_timeout = execute_job(
+        ExecutionSpec(
+            job_id="timeout-job",
+            cmd=["sh", "-c", "sleep 20"],
+            timeout_sec=0.3,
+            kill_grace_sec=1.0,
+            log_path=str(tmp_path / "timeout.log"),
+        )
+    )
+    assert r_timeout.state == "timed_out"
+    assert r_timeout.failure_reason == "timed_out"
+    assert (time.monotonic() - t0) < 5.0
+
+    # Non-zero exit code.
+    r_fail = execute_job(
+        ExecutionSpec(
+            job_id="fail-job",
+            cmd=[sys.executable, "-c", "import sys; print('err line', file=sys.stderr); sys.exit(7)"],
+            log_path=str(tmp_path / "fail.log"),
+        )
+    )
+    assert r_fail.state == "failed"
+    assert r_fail.exit_code == 7
+    assert r_fail.failure_reason == "exit_code_7"
+    assert "err line" in (tmp_path / "fail.log").read_text(encoding="utf-8")
+    assert r_fail.log_truncated is False
+
+    # Log cap truncation (200 KiB output capped at 2048 bytes without blocking child!).
+    log_path = tmp_path / "capped.log"
+    r_cap = execute_job(
+        ExecutionSpec(
+            job_id="log-cap-job",
+            cmd=[sys.executable, "-c", "import sys; sys.stdout.write('A' * 200000); sys.stdout.flush()"],
+            log_path=str(log_path),
+            max_log_bytes=2048,
+        )
+    )
+    assert r_cap.state == "succeeded"
+    assert r_cap.exit_code == 0
+    assert r_cap.log_truncated is True
+    raw = log_path.read_bytes()
+    assert r_cap.log_bytes_written == len(raw)
+    assert len(raw) < 2300
+    assert b"log truncated" in raw
+
+    # Host caps smoke check + read_pgid_footprint_mib self-check.
+    caps = detect_host_placement_caps()
+    assert caps.cpu_cores >= 1
+    assert caps.perf_cores >= 1
+    if sys.platform == "darwin":
+        assert caps.system == "Darwin"
+        assert read_pgid_footprint_mib(os.getpgid(0)) > 0.0
