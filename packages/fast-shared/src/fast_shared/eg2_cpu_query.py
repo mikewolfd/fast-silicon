@@ -16,7 +16,8 @@ Backends (selectable via ``backend=...`` or ``FAST_SILICON_EG2_CPU_BACKEND``):
     Apple Silicon, automatically promotes eligible packed batches (``M >= 512`` or
     ``B < eff_threads && M >= 128``, controllable via ``FAST_EMBED_EG2_AMX=auto|on|off``)
     to lossless Apple Accelerate AMX ``cblas_sgemm`` with in-place on-the-fly tile dequant
-    (``<= 8 MiB`` reusable scratch, zero weight duplication) and GCD ``dispatch_apply_f``.
+    (``<= 8 MiB`` reusable scratch, zero weight duplication), blocked AMX GQA-2 / SWA-masked
+    SDPA (for ``S > 32``, keeping ``S <= 32`` on NEON ``sdpa_head``), and GCD ``dispatch_apply_f``.
   - ``portable_cpp``: architecture-independent multi-core C++17 register-blocked tiled Q8_0 GEMM.
   - ``unblocked_q8``: baseline control — un-tiled ``M=1`` per-token row-major Q8_0 ``vec_dot``
     streaming weights per token with the same persistent worker pool and SIMD ``vec_dot``.
@@ -1617,6 +1618,7 @@ _EG2_ENGINE_CPP_SOURCE = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -2350,6 +2352,31 @@ struct Eg2Model {
 #if EG2_USE_ACCELERATE_AMX
     static constexpr size_t kAccMaxBufFloats = 2ULL * 1024ULL * 1024ULL; // 8.00 MiB (8.39 MB <= 12 MB)
     static constexpr uint64_t kAccTargetSingleWsBytes = 200ULL * 1024ULL * 1024ULL;
+    static constexpr int kAmxSdpaMinS = 33;          // Keep S <= 32 on NEON sdpa_head
+    static constexpr int kAmxSdpaBc = 128;           // Optimal KV tile width (M4 Pro Step 1 probe)
+    static constexpr int kAmxSdpaPartABr = 64;       // Part A single-head Q tile height
+    static constexpr size_t kAmxSdpaMaxSFloats = 2ULL * 64ULL * 128ULL; // 16384 floats (64 KiB)
+    static constexpr size_t kAmxSdpaMaxMlFloats = 4ULL * 64ULL;         // 256 floats (1 KiB)
+
+    static inline int amx_sdpa_gqa2_br(int hd) {
+        if (hd <= 256) return 64;
+        if (hd <= 512) return 32;
+        return 16;
+    }
+
+    static inline size_t amx_sdpa_worker_floats(int max_hd) {
+        // Per-worker tile scratch inside ws->sdpa_scores (128B cache-line padded):
+        //   S_tile: [0 .. kAmxSdpaMaxSFloats)
+        //   m_row:  [kAmxSdpaMaxSFloats .. kAmxSdpaMaxSFloats + 128)
+        //   l_row:  [kAmxSdpaMaxSFloats + 128 .. kAmxSdpaMaxSFloats + 256)
+        //   O_pair: [kAmxSdpaMaxSFloats + 256 .. total) (Part B GQA-2; <= 128 KiB for hd <= 512)
+        const size_t hd_u = static_cast<size_t>(max_hd > 32 ? max_hd : 32);
+        const size_t o_small = 2ULL * 64ULL * (hd_u < 256ULL ? hd_u : 256ULL);
+        const size_t o_cur = 2ULL * static_cast<size_t>(amx_sdpa_gqa2_br(max_hd)) * hd_u;
+        const size_t o_max = (o_small > o_cur) ? o_small : o_cur;
+        const size_t total = kAmxSdpaMaxSFloats + kAmxSdpaMaxMlFloats + o_max;
+        return (total + 31ULL) & ~31ULL;
+    }
 #endif
 
     int L = 0;
@@ -2429,7 +2456,13 @@ struct Eg2Model {
             ? static_cast<uint64_t>((nt > num_q_heads) ? nt : num_q_heads)
             : static_cast<uint64_t>(num_q_heads);
         // Pad per-thread SDPA scratch stride to 32 floats (128B Apple Silicon cache line).
-        const uint64_t sdpa_stride = for_acc ? ((s + 31ULL) & ~31ULL) : s;
+        uint64_t sdpa_stride = for_acc ? ((s + 31ULL) & ~31ULL) : s;
+#if EG2_USE_ACCELERATE_AMX
+        if (for_acc && cap_s >= kAmxSdpaMinS) {
+            const uint64_t amx_stride = static_cast<uint64_t>(amx_sdpa_worker_floats(max_hd));
+            if (amx_stride > sdpa_stride) sdpa_stride = amx_stride;
+        }
+#endif
         const uint64_t pool_rows = for_acc ? static_cast<uint64_t>(nt) : 1ULL;
         WsGroupBytes g;
         g.tok = tok_per_s * s;
@@ -3688,6 +3721,9 @@ static void qk_rope_packed_acc_worker(void* raw, int tid) {
     const int half = hd >> 1;
     const int n_q = c->n_q;
     const int n_kv = c->n_kv;
+    const int grp = n_q / n_kv;
+    const bool use_gqa2_layer = ((grp & 1) == 0);
+    const int gqa2_br = use_gqa2_layer ? Eg2Model::amx_sdpa_gqa2_br(hd) : 0;
     const int qkv_stride = (n_q + 2 * n_kv) * hd;
     for (int t = t0; t < t1; ++t) {
         const int b = c->tok_seq[t];
@@ -3699,10 +3735,29 @@ static void qk_rope_packed_acc_worker(void* raw, int tid) {
         const float* sn = c->sin_t + static_cast<size_t>(pos) * half;
         const size_t q_seq_base = static_cast<size_t>(off) * n_q;
         const size_t kv_seq_base = static_cast<size_t>(off) * n_kv;
-        for (int qh = 0; qh < n_q; ++qh) {
-            const float* src = row + static_cast<size_t>(qh) * hd;
-            float* dst = c->q_bhld + (q_seq_base + static_cast<size_t>(qh) * sl + pos) * hd;
-            rmsnorm_rope_head(src, c->w_qn, cs, sn, dst, hd, c->eps);
+        if (use_gqa2_layer && sl >= Eg2Model::kAmxSdpaMinS) {
+            const int qb = pos / gqa2_br;
+            const int q0 = qb * gqa2_br;
+            const int rem = sl - q0;
+            const int br = (rem < gqa2_br) ? rem : gqa2_br;
+            const int r = pos - q0;
+            for (int qh = 0; qh < n_q; ++qh) {
+                const int pair = qh >> 1;
+                const int sub = qh & 1;
+                const size_t q_row = static_cast<size_t>(pair) * (2 * sl)
+                                   + static_cast<size_t>(2 * q0)
+                                   + static_cast<size_t>(sub) * br
+                                   + static_cast<size_t>(r);
+                const float* src = row + static_cast<size_t>(qh) * hd;
+                float* dst = c->q_bhld + (q_seq_base + q_row) * hd;
+                rmsnorm_rope_head(src, c->w_qn, cs, sn, dst, hd, c->eps);
+            }
+        } else {
+            for (int qh = 0; qh < n_q; ++qh) {
+                const float* src = row + static_cast<size_t>(qh) * hd;
+                float* dst = c->q_bhld + (q_seq_base + static_cast<size_t>(qh) * sl + pos) * hd;
+                rmsnorm_rope_head(src, c->w_qn, cs, sn, dst, hd, c->eps);
+            }
         }
         for (int kh = 0; kh < n_kv; ++kh) {
             const float* src = row + static_cast<size_t>(n_q + kh) * hd;
@@ -3717,6 +3772,343 @@ static void qk_rope_packed_acc_worker(void* raw, int tid) {
     }
 }
 
+static inline float acc_fast_expf_scalar(float x) {
+    if (x < -87.0f) return 0.0f;
+    if (x > 88.0f) x = 88.0f;
+    const float inv_ln2 = 1.4426950408889634f;
+    const float ln2_hi = 0.693145751953125f;
+    const float ln2_lo = 1.4286067653301870e-6f;
+    const float kf = std::floor(x * inv_ln2 + 0.5f);
+    const int k = static_cast<int>(kf);
+    const float r = (x - kf * ln2_hi) - kf * ln2_lo;
+    const float r2 = r * r;
+    const float p = 1.0f + r + r2 * (0.5f + r * (0.16666667f + r * (0.041666668f + r * 0.008333334f)));
+    const uint32_t bits = static_cast<uint32_t>(k + 127) << 23;
+    float sc = 0.0f;
+    std::memcpy(&sc, &bits, sizeof(sc));
+    return p * sc;
+}
+
+static inline float32x4_t acc_neon_fast_expf(float32x4_t x) {
+    const float32x4_t lo = vdupq_n_f32(-87.0f);
+    const float32x4_t hi = vdupq_n_f32(88.0f);
+    const uint32x4_t underflow = vcltq_f32(x, lo);
+    x = vminq_f32(vmaxq_f32(x, lo), hi);
+    const float32x4_t inv_ln2 = vdupq_n_f32(1.4426950408889634f);
+    const float32x4_t ln2_hi  = vdupq_n_f32(0.693145751953125f);
+    const float32x4_t ln2_lo  = vdupq_n_f32(1.4286067653301870e-6f);
+    const float32x4_t kf = vrndmq_f32(vaddq_f32(vmulq_f32(x, inv_ln2), vdupq_n_f32(0.5f)));
+    const int32x4_t k = vcvtq_s32_f32(kf);
+    const float32x4_t r = vfmsq_f32(vfmsq_f32(x, kf, ln2_hi), kf, ln2_lo);
+    const float32x4_t r2 = vmulq_f32(r, r);
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(0.041666668f), r, vdupq_n_f32(0.008333334f));
+    p = vfmaq_f32(vdupq_n_f32(0.16666667f), r, p);
+    p = vfmaq_f32(vdupq_n_f32(0.5f), r, p);
+    p = vfmaq_f32(vaddq_f32(vdupq_n_f32(1.0f), r), r2, p);
+    const int32x4_t bits = vshlq_n_s32(vaddq_s32(k, vdupq_n_s32(127)), 23);
+    const float32x4_t res = vmulq_f32(p, vreinterpretq_f32_s32(bits));
+    return vbslq_f32(underflow, vdupq_n_f32(0.0f), res);
+}
+
+static inline void acc_neon_scale_row(float* dst, float s, int D) {
+    const float32x4_t vs = vdupq_n_f32(s);
+    int i = 0;
+    for (; i + 16 <= D; i += 16) {
+        vst1q_f32(dst + i, vmulq_f32(vld1q_f32(dst + i), vs));
+        vst1q_f32(dst + i + 4, vmulq_f32(vld1q_f32(dst + i + 4), vs));
+        vst1q_f32(dst + i + 8, vmulq_f32(vld1q_f32(dst + i + 8), vs));
+        vst1q_f32(dst + i + 12, vmulq_f32(vld1q_f32(dst + i + 12), vs));
+    }
+    for (; i + 4 <= D; i += 4) {
+        vst1q_f32(dst + i, vmulq_f32(vld1q_f32(dst + i), vs));
+    }
+    for (; i < D; ++i) dst[i] *= s;
+}
+
+static inline void acc_sdpa_online_softmax_rows(
+    float* S_tile,
+    float* m_row,
+    float* l_row,
+    float* O_ptr,
+    int n_rows,
+    int bc,
+    int hd,
+    int ldo,
+    bool first_blk
+) {
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    for (int r = 0; r < n_rows; ++r) {
+        float* srow = S_tile + static_cast<size_t>(r) * bc;
+        float32x4_t vmx = vdupq_n_f32(neg_inf);
+        int c = 0;
+        for (; c + 4 <= bc; c += 4) {
+            vmx = vmaxq_f32(vmx, vld1q_f32(srow + c));
+        }
+        float mx = vmaxvq_f32(vmx);
+        for (; c < bc; ++c) {
+            if (srow[c] > mx) mx = srow[c];
+        }
+        if (mx == neg_inf) {
+            // Entire KV block is masked out for this query row (narrow SWA window).
+            std::memset(srow, 0, static_cast<size_t>(bc) * sizeof(float));
+            continue;
+        }
+        const float m_old = m_row[r];
+        const bool had_prior = (!first_blk && l_row[r] > 0.0f);
+        const float m_new = had_prior ? ((mx > m_old) ? mx : m_old) : mx;
+        const float alpha = (had_prior && m_new > m_old) ? acc_fast_expf_scalar(m_old - m_new) : 1.0f;
+        m_row[r] = m_new;
+
+        const float32x4_t vm = vdupq_n_f32(m_new);
+        float32x4_t vsum = vdupq_n_f32(0.0f);
+        int j = 0;
+        for (; j + 4 <= bc; j += 4) {
+            const float32x4_t e = acc_neon_fast_expf(vsubq_f32(vld1q_f32(srow + j), vm));
+            vst1q_f32(srow + j, e);
+            vsum = vaddq_f32(vsum, e);
+        }
+        float sp = vaddvq_f32(vsum);
+        for (; j < bc; ++j) {
+            const float e = acc_fast_expf_scalar(srow[j] - m_new);
+            srow[j] = e;
+            sp += e;
+        }
+        if (had_prior) {
+            if (alpha != 1.0f) {
+                acc_neon_scale_row(O_ptr + static_cast<size_t>(r) * ldo, alpha, hd);
+            }
+            l_row[r] = l_row[r] * alpha + sp;
+        } else {
+            l_row[r] = sp;
+        }
+    }
+}
+
+// Part A: Blocked AMX cblas_sgemm SDPA for a single head Q-block (direct att_out accumulation).
+static void sdpa_qblock_amx_part_a(
+    const float* Q_head,
+    const float* K_head,
+    const float* V_head,
+    float* att_out_base,
+    int S,
+    int hd,
+    int out_stride,
+    int col_offset,
+    int is_swa,
+    int W,
+    int q0,
+    int br,
+    float* worker_buf
+) {
+    float* S_tile = worker_buf;
+    float* m_row = S_tile + Eg2Model::kAmxSdpaMaxSFloats;
+    float* l_row = m_row + 128;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    for (int r = 0; r < br; ++r) {
+        m_row[r] = neg_inf;
+        l_row[r] = 0.0f;
+    }
+
+    int k_lo = 0;
+    int k_hi = S;
+    if (is_swa && W > 0) {
+        if (q0 - W > k_lo) k_lo = q0 - W;
+        if (q0 + br - 1 + W + 1 < k_hi) k_hi = q0 + br - 1 + W + 1;
+    }
+
+    float* O_ptr = att_out_base + static_cast<size_t>(q0) * out_stride + col_offset;
+    const float* Q_blk = Q_head + static_cast<size_t>(q0) * hd;
+    bool first_blk = true;
+
+    for (int k0 = k_lo; k0 < k_hi; k0 += Eg2Model::kAmxSdpaBc) {
+        const int bc = (k_hi - k0 < Eg2Model::kAmxSdpaBc) ? (k_hi - k0) : Eg2Model::kAmxSdpaBc;
+        const int k1 = k0 + bc;
+        if (is_swa && W > 0 && (k1 <= q0 - W || k0 > q0 + br - 1 + W)) continue;
+
+        const float* K_blk = K_head + static_cast<size_t>(k0) * hd;
+        const float* V_blk = V_head + static_cast<size_t>(k0) * hd;
+
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasTrans,
+            br, bc, hd,
+            1.0f, Q_blk, hd, K_blk, hd,
+            0.0f, S_tile, bc
+        );
+
+        const bool need_mask = (is_swa && W > 0) &&
+            ((k0 < q0 + br - 1 - W) || (k1 - 1 > q0 + W));
+        if (need_mask) {
+            for (int r = 0; r < br; ++r) {
+                const int qi = q0 + r;
+                const int j_lo = qi - W;
+                const int j_hi = qi + W + 1;
+                float* srow = S_tile + static_cast<size_t>(r) * bc;
+                if (k0 < j_lo) {
+                    const int me = (j_lo - k0 < bc) ? (j_lo - k0) : bc;
+                    for (int c = 0; c < me; ++c) srow[c] = neg_inf;
+                }
+                if (k1 > j_hi) {
+                    const int mb = (j_hi - k0 > 0) ? (j_hi - k0) : 0;
+                    for (int c = mb; c < bc; ++c) srow[c] = neg_inf;
+                }
+            }
+        }
+
+        acc_sdpa_online_softmax_rows(S_tile, m_row, l_row, O_ptr, br, bc, hd, out_stride, first_blk);
+
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasNoTrans,
+            br, hd, bc,
+            1.0f, S_tile, bc, V_blk, hd,
+            first_blk ? 0.0f : 1.0f, O_ptr, out_stride
+        );
+        first_blk = false;
+    }
+
+    if (first_blk) {
+        for (int r = 0; r < br; ++r) {
+            std::memset(O_ptr + static_cast<size_t>(r) * out_stride, 0, static_cast<size_t>(hd) * sizeof(float));
+        }
+        return;
+    }
+    for (int r = 0; r < br; ++r) {
+        const float inv_l = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+        acc_neon_scale_row(O_ptr + static_cast<size_t>(r) * out_stride, inv_l, hd);
+    }
+}
+
+// Part B: Blocked AMX cblas_sgemm SDPA for GQA-2 head pairs ([2*br, hd] zero-copy Q_pair_blk).
+static void sdpa_qblock_amx_gqa2(
+    const float* Q_pair_blk,
+    const float* K_head,
+    const float* V_head,
+    float* att_out_base,
+    int S,
+    int hd,
+    int out_stride,
+    int col_off0,
+    int col_off1,
+    int is_swa,
+    int W,
+    int q0,
+    int br,
+    float* worker_buf
+) {
+    const int br2 = 2 * br;
+    float* S_tile = worker_buf;
+    float* m_row = S_tile + Eg2Model::kAmxSdpaMaxSFloats;
+    float* l_row = m_row + 128;
+    float* O_pair = l_row + 128;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    for (int r = 0; r < br2; ++r) {
+        m_row[r] = neg_inf;
+        l_row[r] = 0.0f;
+    }
+
+    int k_lo = 0;
+    int k_hi = S;
+    if (is_swa && W > 0) {
+        if (q0 - W > k_lo) k_lo = q0 - W;
+        if (q0 + br - 1 + W + 1 < k_hi) k_hi = q0 + br - 1 + W + 1;
+    }
+
+    bool first_blk = true;
+    for (int k0 = k_lo; k0 < k_hi; k0 += Eg2Model::kAmxSdpaBc) {
+        const int bc = (k_hi - k0 < Eg2Model::kAmxSdpaBc) ? (k_hi - k0) : Eg2Model::kAmxSdpaBc;
+        const int k1 = k0 + bc;
+        if (is_swa && W > 0 && (k1 <= q0 - W || k0 > q0 + br - 1 + W)) continue;
+
+        const float* K_blk = K_head + static_cast<size_t>(k0) * hd;
+        const float* V_blk = V_head + static_cast<size_t>(k0) * hd;
+
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasTrans,
+            br2, bc, hd,
+            1.0f, Q_pair_blk, hd, K_blk, hd,
+            0.0f, S_tile, bc
+        );
+
+        const bool need_mask = (is_swa && W > 0) &&
+            ((k0 < q0 + br - 1 - W) || (k1 - 1 > q0 + W));
+        if (need_mask) {
+            for (int r = 0; r < br; ++r) {
+                const int qi = q0 + r;
+                const int j_lo = qi - W;
+                const int j_hi = qi + W + 1;
+                float* srow0 = S_tile + static_cast<size_t>(r) * bc;
+                float* srow1 = S_tile + static_cast<size_t>(br + r) * bc;
+                if (k0 < j_lo) {
+                    const int me = (j_lo - k0 < bc) ? (j_lo - k0) : bc;
+                    for (int c = 0; c < me; ++c) {
+                        srow0[c] = neg_inf;
+                        srow1[c] = neg_inf;
+                    }
+                }
+                if (k1 > j_hi) {
+                    const int mb = (j_hi - k0 > 0) ? (j_hi - k0) : 0;
+                    for (int c = mb; c < bc; ++c) {
+                        srow0[c] = neg_inf;
+                        srow1[c] = neg_inf;
+                    }
+                }
+            }
+        }
+
+        acc_sdpa_online_softmax_rows(S_tile, m_row, l_row, O_pair, br2, bc, hd, hd, first_blk);
+
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasNoTrans,
+            br2, hd, bc,
+            1.0f, S_tile, bc, V_blk, hd,
+            first_blk ? 0.0f : 1.0f, O_pair, hd
+        );
+        first_blk = false;
+    }
+
+    float* O0 = att_out_base + static_cast<size_t>(q0) * out_stride + col_off0;
+    float* O1 = att_out_base + static_cast<size_t>(q0) * out_stride + col_off1;
+    if (first_blk) {
+        for (int r = 0; r < br; ++r) {
+            std::memset(O0 + static_cast<size_t>(r) * out_stride, 0, static_cast<size_t>(hd) * sizeof(float));
+            std::memset(O1 + static_cast<size_t>(r) * out_stride, 0, static_cast<size_t>(hd) * sizeof(float));
+        }
+        return;
+    }
+    for (int r = 0; r < br; ++r) {
+        const float inv0 = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+        const float inv1 = (l_row[br + r] > 0.0f) ? (1.0f / l_row[br + r]) : 0.0f;
+        const float* s0 = O_pair + static_cast<size_t>(r) * hd;
+        const float* s1 = O_pair + static_cast<size_t>(br + r) * hd;
+        float* d0 = O0 + static_cast<size_t>(r) * out_stride;
+        float* d1 = O1 + static_cast<size_t>(r) * out_stride;
+        const float32x4_t v0 = vdupq_n_f32(inv0);
+        const float32x4_t v1 = vdupq_n_f32(inv1);
+        int d = 0;
+        for (; d + 8 <= hd; d += 8) {
+            vst1q_f32(d0 + d, vmulq_f32(vld1q_f32(s0 + d), v0));
+            vst1q_f32(d0 + d + 4, vmulq_f32(vld1q_f32(s0 + d + 4), v0));
+            vst1q_f32(d1 + d, vmulq_f32(vld1q_f32(s1 + d), v1));
+            vst1q_f32(d1 + d + 4, vmulq_f32(vld1q_f32(s1 + d + 4), v1));
+        }
+        for (; d + 4 <= hd; d += 4) {
+            vst1q_f32(d0 + d, vmulq_f32(vld1q_f32(s0 + d), v0));
+            vst1q_f32(d1 + d, vmulq_f32(vld1q_f32(s1 + d), v1));
+        }
+        for (; d < hd; ++d) {
+            d0[d] = s0[d] * inv0;
+            d1[d] = s1[d] * inv1;
+        }
+    }
+}
+
+struct SdpaAccTask {
+    int32_t b;
+    int32_t qh;
+    int32_t q0;
+    int32_t br;
+    uint8_t mode; // 0 = NEON sdpa_head (sl <= 32), 1 = AMX Part A, 2 = AMX Part B (GQA-2)
+};
+
 struct SdpaPackedAccCtx {
     const Eg2TierVTable* vt;
     const float* Q;
@@ -3726,7 +4118,7 @@ struct SdpaPackedAccCtx {
     float* scores_all;
     const int32_t* seq_offs;
     const int32_t* seq_lens;
-    int C;
+    const SdpaAccTask* tasks;
     size_t scores_stride;
     int hd;
     int n_q;
@@ -3739,10 +4131,11 @@ struct SdpaPackedAccCtx {
     SdpaPackedAccCtx(
         const Eg2TierVTable* vt_, const float* Q_, const float* K_, const float* V_,
         float* att_out_, float* scores_all_, const int32_t* seq_offs_, const int32_t* seq_lens_,
-        int C_, size_t scores_stride_, int hd_, int n_q_, int n_kv_, int is_swa_, int sliding_window_, int total_tasks_
+        const SdpaAccTask* tasks_, size_t scores_stride_,
+        int hd_, int n_q_, int n_kv_, int is_swa_, int sliding_window_, int total_tasks_
     ) : vt(vt_), Q(Q_), K(K_), V(V_), att_out(att_out_), scores_all(scores_all_),
-        seq_offs(seq_offs_), seq_lens(seq_lens_), C(C_), scores_stride(scores_stride_), hd(hd_),
-        n_q(n_q_), n_kv(n_kv_), is_swa(is_swa_), sliding_window(sliding_window_),
+        seq_offs(seq_offs_), seq_lens(seq_lens_), tasks(tasks_), scores_stride(scores_stride_),
+        hd(hd_), n_q(n_q_), n_kv(n_kv_), is_swa(is_swa_), sliding_window(sliding_window_),
         total_tasks(total_tasks_), next_task(0) {}
 };
 
@@ -3750,22 +4143,45 @@ static void sdpa_packed_acc_worker(void* raw, int tid) {
     auto* c = static_cast<SdpaPackedAccCtx*>(raw);
     const int grp = c->n_q / c->n_kv;
     const int out_stride = c->n_q * c->hd;
-    float* scores_buf = c->scores_all + static_cast<size_t>(tid) * c->scores_stride;
+    float* worker_buf = c->scores_all + static_cast<size_t>(tid) * c->scores_stride;
     while (true) {
         const int task_id = c->next_task.fetch_add(1, std::memory_order_relaxed);
         if (task_id >= c->total_tasks) break;
-        const int b = task_id / c->n_q;
-        const int qh = task_id % c->n_q;
-        const int kh = qh / grp;
+        const SdpaAccTask& tk = c->tasks[task_id];
+        const int b = tk.b;
         const int sl = c->seq_lens[b];
         const int off = c->seq_offs[b];
-        c->vt->sdpa_head(
-            c->Q + (static_cast<size_t>(off) * c->n_q + static_cast<size_t>(qh) * sl) * c->hd,
-            c->K + (static_cast<size_t>(off) * c->n_kv + static_cast<size_t>(kh) * sl) * c->hd,
-            c->V + (static_cast<size_t>(off) * c->n_kv + static_cast<size_t>(kh) * sl) * c->hd,
-            c->att_out + static_cast<size_t>(off) * out_stride,
-            sl, c->hd, out_stride, qh * c->hd, c->is_swa, c->sliding_window, scores_buf
-        );
+        const int kh = tk.qh / grp;
+        const float* K_h = c->K + (static_cast<size_t>(off) * c->n_kv + static_cast<size_t>(kh) * sl) * c->hd;
+        const float* V_h = c->V + (static_cast<size_t>(off) * c->n_kv + static_cast<size_t>(kh) * sl) * c->hd;
+        float* out_seq = c->att_out + static_cast<size_t>(off) * out_stride;
+
+        if (tk.mode == 0u) {
+            c->vt->sdpa_head(
+                c->Q + (static_cast<size_t>(off) * c->n_q + static_cast<size_t>(tk.qh) * sl) * c->hd,
+                K_h, V_h, out_seq,
+                sl, c->hd, out_stride, tk.qh * c->hd, c->is_swa, c->sliding_window, worker_buf
+            );
+        } else if (tk.mode == 2u) {
+            const int pair = tk.qh >> 1;
+            const float* Q_pair_blk = c->Q + (
+                static_cast<size_t>(off) * c->n_q
+                + static_cast<size_t>(pair) * (2 * sl)
+                + static_cast<size_t>(2 * tk.q0)
+            ) * c->hd;
+            sdpa_qblock_amx_gqa2(
+                Q_pair_blk, K_h, V_h, out_seq,
+                sl, c->hd, out_stride, tk.qh * c->hd, (tk.qh + 1) * c->hd,
+                c->is_swa, c->sliding_window, tk.q0, tk.br, worker_buf
+            );
+        } else {
+            const float* Q_h = c->Q + (static_cast<size_t>(off) * c->n_q + static_cast<size_t>(tk.qh) * sl) * c->hd;
+            sdpa_qblock_amx_part_a(
+                Q_h, K_h, V_h, out_seq,
+                sl, c->hd, out_stride, tk.qh * c->hd,
+                c->is_swa, c->sliding_window, tk.q0, tk.br, worker_buf
+            );
+        }
     }
 }
 
@@ -3851,9 +4267,35 @@ static int eg2_forward_packed_accfull_chunk(
     if (ws->acc_dequant_f32.count < w_buf_floats) {
         ws->acc_dequant_f32.resize(w_buf_floats);
     }
-    const int sdpa_tasks = (eff_threads < C * n_q) ? eff_threads : (C * n_q);
-    // Pad per-thread SDPA scores stride to 32 floats (128B Apple Silicon cache line).
-    const size_t scores_stride = (static_cast<size_t>(max_sl) + 31ULL) & ~31ULL;
+    const bool any_amx_sdpa = (max_sl >= Eg2Model::kAmxSdpaMinS);
+    int max_layer_sdpa_tasks = C * n_q;
+    if (any_amx_sdpa) {
+        for (int li = 0; li < L; ++li) {
+            const Eg2LayerWeights& ld = m->layers[static_cast<size_t>(li)];
+            const int grp = n_q / ld.n_kv_heads;
+            const bool gqa2 = ((grp & 1) == 0);
+            const int br_step = gqa2 ? Eg2Model::amx_sdpa_gqa2_br(ld.head_dim) : Eg2Model::kAmxSdpaPartABr;
+            const int h_groups = gqa2 ? (n_q >> 1) : n_q;
+            int layer_tasks = 0;
+            for (int b = 0; b < C; ++b) {
+                const int sl = chunk_seq_lens[b];
+                if (sl < Eg2Model::kAmxSdpaMinS) {
+                    layer_tasks += n_q;
+                } else {
+                    const int n_qb = (sl + br_step - 1) / br_step;
+                    layer_tasks += h_groups * n_qb;
+                }
+            }
+            if (layer_tasks > max_layer_sdpa_tasks) max_layer_sdpa_tasks = layer_tasks;
+        }
+    }
+    const int sdpa_tasks = (eff_threads < max_layer_sdpa_tasks) ? eff_threads : max_layer_sdpa_tasks;
+    // Pad per-thread SDPA scratch stride to 32 floats (128B Apple Silicon cache line).
+    size_t scores_stride = (static_cast<size_t>(max_sl) + 31ULL) & ~31ULL;
+    if (any_amx_sdpa) {
+        const size_t amx_stride = Eg2Model::amx_sdpa_worker_floats(m->max_hd);
+        if (amx_stride > scores_stride) scores_stride = amx_stride;
+    }
     ws->sdpa_scores.resize(static_cast<size_t>(std::max(n_q, sdpa_tasks)) * scores_stride);
     const int nt_pool = (eff_threads < C) ? eff_threads : C;
     ws->pooled.resize(static_cast<size_t>(std::max(1, nt_pool)) * H);
@@ -3865,6 +4307,8 @@ static int eg2_forward_packed_accfull_chunk(
     std::vector<int32_t> chunk_offs(static_cast<size_t>(C));
     std::vector<int32_t> tok_seq(static_cast<size_t>(M));
     std::vector<int32_t> tok_pos(static_cast<size_t>(M));
+    std::vector<SdpaAccTask> sdpa_task_list;
+    sdpa_task_list.reserve(static_cast<size_t>(max_layer_sdpa_tasks));
 
     int cur = 0;
     bool contiguous = true;
@@ -3941,13 +4385,42 @@ static int eg2_forward_packed_accfull_chunk(
         }
 
         {
-            const int total_sdpa = C * n_q;
+            sdpa_task_list.clear();
+            const int grp = n_q / n_kv;
+            const bool gqa2 = ((grp & 1) == 0);
+            const int br_step = gqa2 ? Eg2Model::amx_sdpa_gqa2_br(hd) : Eg2Model::kAmxSdpaPartABr;
+            for (int b = 0; b < C; ++b) {
+                const int sl = chunk_seq_lens[b];
+                if (sl < Eg2Model::kAmxSdpaMinS) {
+                    for (int qh = 0; qh < n_q; ++qh) {
+                        sdpa_task_list.push_back(SdpaAccTask{b, qh, 0, 0, 0u});
+                    }
+                } else if (gqa2) {
+                    for (int qh = 0; qh < n_q; qh += 2) {
+                        for (int q0 = 0; q0 < sl; q0 += br_step) {
+                            const int rem = sl - q0;
+                            const int br = (rem < br_step) ? rem : br_step;
+                            sdpa_task_list.push_back(SdpaAccTask{b, qh, q0, br, 2u});
+                        }
+                    }
+                } else {
+                    for (int qh = 0; qh < n_q; ++qh) {
+                        for (int q0 = 0; q0 < sl; q0 += br_step) {
+                            const int rem = sl - q0;
+                            const int br = (rem < br_step) ? rem : br_step;
+                            sdpa_task_list.push_back(SdpaAccTask{b, qh, q0, br, 1u});
+                        }
+                    }
+                }
+            }
+            const int total_sdpa = static_cast<int>(sdpa_task_list.size());
             const int nt_sdpa = (eff_threads < total_sdpa) ? eff_threads : total_sdpa;
             SdpaPackedAccCtx sctx(
                 &m->vt, ws->q_bhld.ptr, ws->k_bhld.ptr, ws->v_bhld.ptr,
                 ws->att_out.ptr, ws->sdpa_scores.ptr,
                 chunk_offs.data(), chunk_seq_lens,
-                C, scores_stride, hd, n_q, n_kv, ld.is_swa, ld.sliding_window, total_sdpa
+                sdpa_task_list.data(), scores_stride,
+                hd, n_q, n_kv, ld.is_swa, ld.sliding_window, total_sdpa
             );
             if (nt_sdpa > 1 && M >= 8) {
                 acc_parallel_for(nt_sdpa, sdpa_packed_acc_worker, &sctx);
@@ -4874,7 +5347,7 @@ def build_multi_isa_x86_eg2_shared_lib(
 
     hasher = hashlib.sha256()
     hasher.update(
-        f"eg2_multi_x86_v2|{sys_name}|{arch_name}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(link_flags)}".encode()
+        f"eg2_multi_x86_v3|{sys_name}|{arch_name}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(link_flags)}".encode()
     )
     for tier in EG2_X86_TIERS:
         hasher.update(f"|{tier}:{' '.join(tier_flags[tier])}".encode())
@@ -5002,7 +5475,7 @@ def build_arm64_eg2_shared_lib(
 
     hasher = hashlib.sha256()
     hasher.update(
-        f"eg2_arm64_v2|{sys_name}|{arch_name}|{has_neon}|{use_accelerate}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(port_flags)}|{' '.join(neon_flags)}|{' '.join(link_flags)}".encode()
+        f"eg2_arm64_v3|{sys_name}|{arch_name}|{has_neon}|{use_accelerate}|{compiler_abi}|{' '.join(eng_flags)}|{' '.join(port_flags)}|{' '.join(neon_flags)}|{' '.join(link_flags)}".encode()
     )
     hasher.update(_EG2_ENGINE_CPP_SOURCE.encode("utf-8"))
     hasher.update(_EG2_TIER_CPP_SOURCE.encode("utf-8"))
