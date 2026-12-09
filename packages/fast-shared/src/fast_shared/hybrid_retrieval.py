@@ -2461,6 +2461,7 @@ class HybridRetrievalPipeline:
                     raise ValueError(
                         "DC-MaxSim `q_neg` requires a multi-vector CompactRetrievalIndex with doc_offsets"
                     )
+                from .retrieval_index import validate_vector_space_match  # noqa: PLC0415
                 from .vpack_compressed import (  # noqa: PLC0415
                     _combine_dc_scores,
                     _validate_neg_weight,
@@ -2469,7 +2470,41 @@ class HybridRetrievalPipeline:
 
                 alpha = _validate_neg_weight(neg_weight)
                 eff_neg_agg = validate_dc_neg_agg(neg_agg)
+                idx_vs = getattr(idx_obj, "vector_space", None)
+                validate_vector_space_match(
+                    idx_vs,
+                    query_vector_space,
+                    context="CompactRetrievalIndex",
+                )
+
+                def _validate_trailing_dim(arr_dim: int, name: str) -> None:
+                    if idx_vs is not None:
+                        if arr_dim != idx_obj.dim:
+                            raise ValueError(
+                                f"{name} dim {arr_dim} != index dim {idx_obj.dim} for "
+                                f"vector_space={idx_vs!r} (MRL prefix truncation is disallowed)"
+                            )
+                    elif arr_dim < idx_obj.dim:
+                        raise ValueError(f"{name} dim {arr_dim} < index dim {idx_obj.dim}")
+
                 qp3 = q_arr[:, None, :] if q_arr.ndim == 2 else q_arr
+                _validate_trailing_dim(int(qp3.shape[2]), "query_vecs")
+                if not bool(np.all(np.isfinite(qp3))):
+                    raise ValueError("query_vecs contains non-finite values")
+                qn3: np.ndarray | None = None
+                if q_neg is not None:
+                    qn_raw_arr = np.asarray(q_neg)
+                    if qn_raw_arr.dtype == np.bool_ or not (
+                        np.issubdtype(qn_raw_arr.dtype, np.floating)
+                        or np.issubdtype(qn_raw_arr.dtype, np.integer)
+                    ):
+                        raise ValueError(f"q_neg must have numeric dtype, got {qn_raw_arr.dtype}")
+                    qn_arr = np.asarray(qn_raw_arr, dtype=np.float32)
+                    if not bool(np.all(np.isfinite(qn_arr))):
+                        raise ValueError("q_neg contains non-finite values")
+                    qn3 = qn_arr[:, None, :] if qn_arr.ndim == 2 else qn_arr
+                    _validate_trailing_dim(int(qn3.shape[2]), "q_neg")
+
                 q_n = int(qp3.shape[0])
                 q_pos_toks = int(qp3.shape[1])
                 n_docs = int(idx_obj.num_docs)
@@ -2479,8 +2514,6 @@ class HybridRetrievalPipeline:
                 if q_n == 0 or n_docs == 0:
                     return out_idx, out_sc
                 valid_mask = np.diff(idx_obj.doc_offsets) > 0
-                if not bool(np.all(np.isfinite(qp3))):
-                    raise ValueError("query_vecs contains non-finite values")
                 if q_pos_toks == 0:
                     s_pos = np.where(
                         valid_mask[None, :], np.float32(0.0), np.float32(-1e30)
@@ -2495,11 +2528,7 @@ class HybridRetrievalPipeline:
                     if bool(np.any(valid_mask)):
                         s_pos[:, valid_mask] = np.sum(pos_per_tok[:, :, valid_mask], axis=1, dtype=np.float32)
 
-                if q_neg is not None:
-                    qn_arr = np.asarray(q_neg, dtype=np.float32)
-                    if not bool(np.all(np.isfinite(qn_arr))):
-                        raise ValueError("q_neg contains non-finite values")
-                    qn3 = qn_arr[:, None, :] if qn_arr.ndim == 2 else qn_arr
+                if qn3 is not None:
                     q_neg_toks = int(qn3.shape[1])
                     if alpha > 0.0 and q_neg_toks > 0:
                         qn_flat = np.ascontiguousarray(
@@ -2857,7 +2886,13 @@ class HybridRetrievalPipeline:
                     f"query_vecs batch size ({q_arr.shape[0] if q_arr.ndim >= 1 else None}) != queries len ({q_n})"
                 )
             if q_neg is not None:
-                q_neg_arr = np.asarray(q_neg, dtype=np.float32)
+                q_neg_raw = np.asarray(q_neg)
+                if q_neg_raw.dtype == np.bool_ or not (
+                    np.issubdtype(q_neg_raw.dtype, np.floating)
+                    or np.issubdtype(q_neg_raw.dtype, np.integer)
+                ):
+                    raise ValueError(f"q_neg must have numeric dtype, got {q_neg_raw.dtype}")
+                q_neg_arr = np.asarray(q_neg_raw, dtype=np.float32)
                 if q_neg_arr.ndim == 1:
                     if q_n == 1:
                         q_neg_arr = q_neg_arr[None, :]
@@ -2867,7 +2902,9 @@ class HybridRetrievalPipeline:
                             dtype=np.float32,
                         )
                 elif q_neg_arr.ndim == 2:
-                    if int(q_neg_arr.shape[0]) == q_n:
+                    if int(q_neg_arr.shape[0]) == 0:
+                        q_neg_arr = np.empty((q_n, 0, int(q_neg_arr.shape[1])), dtype=np.float32)
+                    elif int(q_neg_arr.shape[0]) == q_n:
                         pass
                     elif q_n == 1:
                         q_neg_arr = q_neg_arr[None, :, :]

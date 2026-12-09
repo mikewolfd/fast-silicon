@@ -1682,7 +1682,7 @@ def test_fs_4yz3_embedding_engines_and_cli_dc_maxsim_wiring(
     with pytest.raises(ValueError, match="neg_weight"):
         run_search_command(cli_bad_w, lambda _a: bge)
 
-    # 2) FastEmbeddingGemma2 stub (512d MRL)
+    # 2) FastEmbeddingGemma2 stub (384d MRL)
     emb2 = FastEmbeddingGemma2.__new__(FastEmbeddingGemma2)
     emb2.is_mrl_trained = True
     emb2.max_dim = 768
@@ -1721,3 +1721,397 @@ def test_fs_4yz3_embedding_engines_and_cli_dc_maxsim_wiring(
     )
     assert p_ids[0][0] == "doc-1"  # excludes beta & delta -> clean doc-1
     assert p_ids[1][0] == "doc-0"  # excludes only delta -> doc-0 (alpha+beta) leads!
+
+
+def test_fs_4yz3_emb2_wproj_mrl_and_qr512_dc_maxsim() -> None:
+    """Verify P0 & P1 #1: live `FastEmbeddingGemma2` with `W_proj` encodes MRL-512D with `vector_space='mrl'`
+    and enforces fail-closed `NaN`/bool/untagged-512D guards on `emb2_q512_qr_v1` multi-vector indexes."""
+    from fast_embeddinggemma_2._qr_subspace import (  # noqa: PLC0415
+        EMB2_Q512_QR_VECTOR_SPACE,
+        EMB2_SOURCE_DIM,
+        EMB2_SUBSPACE_DIM,
+    )
+    from fast_embeddinggemma_2.engine import FastEmbeddingGemma2  # noqa: PLC0415
+    from fast_shared.embeddings import truncate_and_normalize  # noqa: PLC0415
+
+    rng = np.random.default_rng(4420)
+    w_proj = np.ascontiguousarray(
+        rng.standard_normal((EMB2_SOURCE_DIM, EMB2_SUBSPACE_DIM)).astype(np.float32) * np.float32(0.45)
+    )
+    eng = FastEmbeddingGemma2.__new__(FastEmbeddingGemma2)
+    eng.is_mrl_trained = True
+    eng.max_dim = EMB2_SOURCE_DIM
+    eng.dim = EMB2_SOURCE_DIM
+    eng._gpu = None
+    eng._openinfinity_dir = None
+    eng._oi_handles = {}
+    eng._emb_proj_T32_np = np.ascontiguousarray(w_proj.T, dtype=np.float32)
+    eng._qr_subspace = None
+
+    qr = eng.get_qr_subspace()
+    # Build 4 orthogonal 512D hidden directions lifted into col(W_proj) (768D)
+    h_basis = np.linalg.qr(rng.standard_normal((EMB2_SUBSPACE_DIM, 4)).astype(np.float32))[0]
+    topics_768 = [l2_normalize_f32((h_basis[:, i] @ w_proj.T).astype(np.float32)) for i in range(4)]
+    ta768, tb768, tc768, td768 = topics_768
+
+    docs_768: list[np.ndarray] = [
+        l2_normalize_f32(np.stack([0.99 * ta768 + 0.14 * tc768, 0.99 * tb768 + 0.14 * tc768])),
+        l2_normalize_f32(np.stack([0.92 * ta768 + 0.39 * tc768, tc768])),
+        l2_normalize_f32(np.stack([0.96 * ta768 + 0.28 * tc768, 0.98 * td768 + 0.20 * tc768])),
+    ]
+    for _ in range(9):
+        h_rand = rng.standard_normal((3, EMB2_SUBSPACE_DIM)).astype(np.float32)
+        docs_768.append(l2_normalize_f32(h_rand @ w_proj.T))
+    offs = np.zeros(len(docs_768) + 1, dtype=np.int32)
+    np.cumsum([d.shape[0] for d in docs_768], out=offs[1:])
+    vecs_768 = np.ascontiguousarray(np.vstack(docs_768), dtype=np.float32)
+    vecs_mrl512 = truncate_and_normalize(vecs_768, EMB2_SUBSPACE_DIM)
+    vecs_qr512 = qr.project_768_to_512(vecs_768)
+    doc_ids = [f"doc-{i}" for i in range(len(docs_768))]
+
+    enc_calls: list[dict[str, object]] = []
+
+    def _lookup_768(text: str) -> np.ndarray:
+        t = text.lower()
+        if "alpha" in t:
+            return ta768.copy()
+        if "beta" in t:
+            return tb768.copy()
+        if "delta" in t:
+            return td768.copy()
+        return tc768.copy()
+
+    def _encode_texts(
+        texts,
+        *,
+        is_query=False,
+        add_query_prefix=True,
+        prefix=None,
+        prompt_name=None,
+        mode=None,
+        max_length=None,
+        dimensions=EMB2_SOURCE_DIM,
+        vector_space="auto",
+    ):
+        del is_query, add_query_prefix, prefix, prompt_name, mode, max_length
+        enc_calls.append({"dimensions": int(dimensions), "vector_space": vector_space})
+        was_str = isinstance(texts, str)
+        items = [texts] if was_str else list(texts)
+        mat_768 = np.stack([_lookup_768(s) for s in items], axis=0)
+        # Mirror live FastEmbeddingGemma2: vector_space="auto" at dim=512 silently rotates into q512_qr!
+        if int(dimensions) == EMB2_SUBSPACE_DIM and vector_space in ("auto", "q512_qr", EMB2_Q512_QR_VECTOR_SPACE):
+            out = qr.project_768_to_512(mat_768)
+        else:
+            out = truncate_and_normalize(mat_768, int(dimensions))
+        return out[0] if was_str else out
+
+    eng.encode_texts = _encode_texts  # type: ignore[method-assign]
+
+    # A) MRL-512D index: MUST pass vector_space="mrl" (never rotated into q512_qr!)
+    idx_mrl = CompressedVPackIndex.build(
+        vecs_mrl512, codec="e8_2b", doc_offsets=offs, include_rerank_fp16=True, use_metal=False
+    )
+    idx_mrl.doc_ids = tuple(doc_ids)
+    enc_calls.clear()
+    ids_mrl, _ = eng.search_compressed(
+        idx_mrl,
+        "alpha",
+        k=3,
+        q_neg=["beta", "delta"],
+        neg_weight=1.0,
+        neg_agg="max",
+        return_doc_ids=True,
+        use_metal=False,
+    )
+    assert ids_mrl[0] == "doc-1"
+    assert enc_calls == [
+        {"dimensions": 512, "vector_space": "mrl"},
+        {"dimensions": 512, "vector_space": "mrl"},
+    ]
+
+    # B) Tagged emb2_q512_qr_v1 index
+    idx_qr = CompressedVPackIndex.build(
+        vecs_qr512,
+        codec="e8_2b",
+        doc_offsets=offs,
+        include_rerank_fp16=True,
+        vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+        use_metal=False,
+    )
+    idx_qr.doc_ids = tuple(doc_ids)
+
+    # B1) String q_neg -> encodes at 768D with vector_space="mrl", then projects 768->512
+    enc_calls.clear()
+    ids_qr_str, _ = eng.search_compressed(
+        idx_qr,
+        "alpha",
+        k=3,
+        q_neg=["beta", "delta"],
+        neg_weight=1.0,
+        neg_agg="max",
+        return_doc_ids=True,
+        use_metal=False,
+    )
+    assert ids_qr_str[0] == "doc-1"
+    assert enc_calls == [
+        {"dimensions": 768, "vector_space": "mrl"},
+        {"dimensions": 768, "vector_space": "mrl"},
+    ]
+
+    # B2) 768D ndarray q_neg (query_vector_space=None) -> projected cleanly
+    qn_768 = np.stack([tb768, td768], axis=0)
+    ids_qr_768, _ = eng.search_compressed(
+        idx_qr, ta768, k=3, q_neg=qn_768, neg_weight=1.0, neg_agg="max", return_doc_ids=True, use_metal=False
+    )
+    assert ids_qr_768[0] == "doc-1"
+
+    # B3) Tagged 512D QR ndarray q_neg with explicit query_vector_space -> accepted without re-projecting
+    qa_qr512 = qr.project_768_to_512(ta768)
+    qn_qr512 = qr.project_768_to_512(qn_768)
+    ids_qr_512, _ = eng.search_compressed(
+        idx_qr,
+        qa_qr512,
+        k=3,
+        q_neg=qn_qr512,
+        neg_weight=1.0,
+        neg_agg="max",
+        query_vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+        return_doc_ids=True,
+        use_metal=False,
+    )
+    assert ids_qr_512[0] == "doc-1"
+
+    # B4) Untagged 512D ndarray q_neg (with string OR 768D queries) -> MUST fail closed!
+    qn_mrl512 = truncate_and_normalize(qn_768, EMB2_SUBSPACE_DIM)
+    with pytest.raises(ValueError, match="vector_space"):
+        eng.search_compressed(idx_qr, "alpha", k=3, q_neg=qn_mrl512, use_metal=False)
+    with pytest.raises(ValueError, match="vector_space"):
+        eng.search_compressed(idx_qr, ta768, k=3, q_neg=qn_mrl512, use_metal=False)
+
+    # B5) 768D NaN & bool ndarray q_neg -> MUST fail closed BEFORE qr.project_768_to_512!
+    qn_nan = qn_768.copy()
+    qn_nan[0, 3] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        eng.search_compressed(idx_qr, ta768, k=3, q_neg=qn_nan, use_metal=False)
+    with pytest.raises(ValueError, match="numeric"):
+        eng.search_compressed(
+            idx_qr, ta768, k=3, q_neg=np.ones((2, EMB2_SOURCE_DIM), dtype=np.bool_), use_metal=False
+        )
+
+
+def test_fs_4yz3_batched_2d_3d_and_pplx_uniform_vs_ragged_q_neg_contract() -> None:
+    """Verify P1 #2: consistent 2D/3D `q_neg` batching across `search_engine_compressed_vectors` and `FastPplx`."""
+    from fast_pplx.engine import FastPplx  # noqa: PLC0415
+    from fast_shared.retrieval_index import search_engine_compressed_vectors  # noqa: PLC0415
+
+    fx = _make_exclusion_fixture(dim=128, seed=4425)
+    vecs, offs = fx["vecs"], fx["offs"]
+    ta, tb, tc, td = fx["topic_a"], fx["topic_b"], fx["topic_c"], fx["topic_d"]
+    doc_ids = [f"doc-{i}" for i in range(int(offs.size) - 1)]
+    idx = _build_index(vecs, offs, "e8_2b", include_rerank_fp16=True)
+    idx.doc_ids = tuple(doc_ids)
+
+    # 1) search_engine_compressed_vectors: 3D q_pos [B, Q+, D] + 2D paired q_neg [B, D]
+    q3_b2 = np.stack([np.stack([ta, ta]), np.stack([ta, ta])], axis=0)  # (2, 2, D)
+    qn_pair = np.stack([tb, td], axis=0)  # (2, D)
+    ti_3d_2d, _ = search_engine_compressed_vectors(idx, q3_b2, k=3, q_neg=qn_pair, use_metal=False)
+    assert int(ti_3d_2d[0, 0]) == 2  # query 0 excludes B -> doc 2 (A+D) wins
+    assert int(ti_3d_2d[1, 0]) == 0  # query 1 excludes D -> doc 0 (A+B) wins
+
+    # 2) Single-item batch [1, D] and [1, Q+, D] + 2D multi-clause q_neg [2, D]
+    ti_1_2d, _ = search_engine_compressed_vectors(
+        idx, ta[None, :], k=3, multivector_query=False, q_neg=qn_pair, neg_agg="max", use_metal=False
+    )
+    assert ti_1_2d.shape == (1, 3) and int(ti_1_2d[0, 0]) == 1
+    ti_1_3d, _ = search_engine_compressed_vectors(
+        idx, q3_b2[:1], k=3, q_neg=qn_pair, neg_agg="max", use_metal=False
+    )
+    assert ti_1_3d.shape == (1, 3) and int(ti_1_3d[0, 0]) == 1
+
+    # 3) Empty (0, D) q_neg with 3D B=2 works; mismatched M=3 with B=2 raises ValueError
+    ti_empty_n, _ = search_engine_compressed_vectors(
+        idx, q3_b2, k=3, q_neg=np.empty((0, 128), dtype=np.float32), use_metal=False
+    )
+    assert int(ti_empty_n[0, 0]) == 0 and int(ti_empty_n[1, 0]) == 0
+    with pytest.raises(ValueError, match="batch size"):
+        search_engine_compressed_vectors(
+            idx, q3_b2, k=3, q_neg=np.stack([tb, td, tc], axis=0), use_metal=False
+        )
+
+    # 4) FastPplx uniform vs ragged alignment on 2D q_neg
+    pplx = FastPplx.__new__(FastPplx)
+    pplx.is_mrl_trained = False
+    pplx.max_dim = 128
+
+    def _pplx_enc(queries, *, dimensions=128, **_kw):
+        del dimensions
+        m = {"alpha": ta, "beta": tb, "delta": td, "neutral": tc}
+        return np.stack([m[q] for q in queries], axis=0)
+
+    pplx.encode_queries = _pplx_enc  # type: ignore[method-assign]
+
+    # Uniform B=2 + 2D paired q_neg
+    u_ids, _ = pplx.search_compressed(
+        idx, [["alpha", "alpha"], ["alpha", "alpha"]], k=3, q_neg=["beta", "delta"], return_doc_ids=True, use_metal=False
+    )
+    assert u_ids[0][0] == "doc-2" and u_ids[1][0] == "doc-0"
+
+    # Ragged B=2 + 2D paired q_neg -> identical contract!
+    r_ids, _ = pplx.search_compressed(
+        idx, [["alpha", "alpha"], ["alpha"]], k=3, q_neg=["beta", "delta"], return_doc_ids=True, use_metal=False
+    )
+    assert r_ids[0][0] == "doc-2" and r_ids[1][0] == "doc-0"
+
+    # Single-item batch ["alpha"] + multi-clause q_neg=["beta", "delta"]
+    s_ids, _ = pplx.search_compressed(
+        idx, ["alpha"], k=3, q_neg=["beta", "delta"], neg_agg="max", return_doc_ids=True, use_metal=False
+    )
+    assert s_ids[0][0] == "doc-1"
+
+    # Mismatched M=3 with B=2 -> BOTH uniform and ragged raise ValueError!
+    with pytest.raises(ValueError, match="batch size"):
+        pplx.search_compressed(
+            idx, [["alpha", "alpha"], ["alpha", "alpha"]], k=3, q_neg=["beta", "delta", "neutral"], use_metal=False
+        )
+    with pytest.raises(ValueError, match="batch size"):
+        pplx.search_compressed(
+            idx, [["alpha", "alpha"], ["alpha"]], k=3, q_neg=["beta", "delta", "neutral"], use_metal=False
+        )
+
+
+def test_fs_4yz3_hybrid_empty_qneg_validation_bool_guards_and_cli_maxsim_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Verify P1 #3 & P2s: batched empty `(0, D)` `q_neg`, unconditional `CompactRetrievalIndex` dim/vs checks,
+    bool `q_neg` rejection, and CLI `--retrieval-mode maxsim` fail-closed on non-multi-vector indexes."""
+    from fast_bge_small.cli import build_parser as build_bge_parser  # noqa: PLC0415
+    from fast_bge_small.engine import FastBgeSmall  # noqa: PLC0415
+    from fast_shared.cli_common import run_search_command  # noqa: PLC0415
+    from fast_shared.hybrid_retrieval import BM25Index, HybridRetrievalPipeline  # noqa: PLC0415
+    from fast_shared.refspec_bridge import CompactRetrievalSemanticIndex  # noqa: PLC0415
+    from fast_shared.retrieval_index import (  # noqa: PLC0415
+        EMB2_Q512_QR_VECTOR_SPACE,
+        CompactRetrievalIndex,
+        build_ivf_index,
+        save_compressed_index,
+        save_ivf_index,
+        search_engine_compressed_vectors,
+    )
+
+    fx = _make_exclusion_fixture(dim=128, seed=4430)
+    vecs, offs = fx["vecs"], fx["offs"]
+    ta, tb = fx["topic_a"], fx["topic_b"]
+    n_docs = int(offs.size) - 1
+    doc_texts = [f"alpha document {i}" for i in range(n_docs)]
+    doc_ids = [f"d{i}" for i in range(n_docs)]
+
+    # 1) Batched B=2 + empty (0, D) q_neg works cleanly on both .vpack v3 and CompactRetrievalIndex
+    idx_vp = _build_index(vecs, offs, "e8_2b", include_rerank_fp16=True)
+    idx_cr = CompactRetrievalIndex(vecs, doc_offsets=offs, mode="fp32", agg="maxsim")
+    q_b2 = np.stack([ta, ta], axis=0)
+    qn_empty = np.empty((0, 128), dtype=np.float32)
+
+    for vec_idx in (idx_vp, idx_cr):
+        pipe = HybridRetrievalPipeline(
+            dense_index=vec_idx,
+            maxsim_index=vec_idx,
+            bm25_index=BM25Index(doc_texts),
+            doc_texts=doc_texts,
+            doc_ids=doc_ids,
+            dense_use_metal=False,
+        )
+        bi, _ = pipe.search(["alpha", "alpha"], q_b2, k=3, mode="maxsim", q_neg=qn_empty)
+        assert bi.shape == (2, 3) and int(bi[0, 0]) == 0 and int(bi[1, 0]) == 0
+
+    # 2) Unconditional vector_space & trailing-dim validation on CompactRetrievalIndex
+    #    even when q_pos_toks == 0, q_neg_toks == 0, or neg_weight == 0.0!
+    rng = np.random.default_rng(4431)
+    vecs_512 = l2_normalize_f32(rng.standard_normal((int(offs[-1]), 512)).astype(np.float32))
+    idx_cr_tagged = CompactRetrievalIndex(
+        vecs_512, doc_offsets=offs, mode="fp32", agg="maxsim", vector_space=EMB2_Q512_QR_VECTOR_SPACE
+    )
+    pipe_tag = HybridRetrievalPipeline(
+        dense_index=idx_cr_tagged,
+        maxsim_index=idx_cr_tagged,
+        bm25_index=BM25Index(doc_texts),
+        doc_texts=doc_texts,
+        doc_ids=doc_ids,
+    )
+    q512 = l2_normalize_f32(rng.standard_normal((1, 512)).astype(np.float32))
+    # Vector space mismatch must raise even with q_neg_toks == 0 or neg_weight == 0.0 or q_pos_toks == 0!
+    with pytest.raises(ValueError, match="vector_space"):
+        pipe_tag.search(
+            ["alpha"], q512, k=3, mode="maxsim", q_neg=np.empty((0, 512), dtype=np.float32)
+        )
+    with pytest.raises(ValueError, match="vector_space"):
+        pipe_tag.search(
+            ["alpha"], np.empty((1, 0, 512), dtype=np.float32), k=3, mode="maxsim", q_neg=q512, neg_weight=0.0
+        )
+    # Wrong trailing dim on q_pos or q_neg must raise even when q_pos_toks == 0 / q_neg_toks == 0 / alpha == 0.0!
+    with pytest.raises(ValueError, match="dim"):
+        pipe_tag.search(
+            ["alpha"],
+            q512,
+            k=3,
+            mode="maxsim",
+            query_vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+            q_neg=np.empty((0, 256), dtype=np.float32),
+        )
+    with pytest.raises(ValueError, match="dim"):
+        pipe_tag.search(
+            ["alpha"],
+            np.empty((1, 0, 256), dtype=np.float32),
+            k=3,
+            mode="maxsim",
+            query_vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+            q_neg=q512,
+            neg_weight=0.0,
+        )
+    with pytest.raises(ValueError, match="dim"):
+        pipe_tag.search(
+            ["alpha"],
+            q512,
+            k=3,
+            mode="maxsim",
+            query_vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+            q_neg=np.ones((1, 256), dtype=np.float32),
+            neg_weight=0.0,
+        )
+
+    # 3) Bool / non-numeric q_neg rejected across retrieval_index, hybrid_retrieval, and refspec_bridge
+    bool_qneg = np.ones((1, 128), dtype=np.bool_)
+    with pytest.raises(ValueError, match="numeric"):
+        search_engine_compressed_vectors(idx_vp, ta, k=3, q_neg=bool_qneg, use_metal=False)
+    pipe_vp = HybridRetrievalPipeline(
+        dense_index=idx_vp, bm25_index=BM25Index(doc_texts), doc_texts=doc_texts, doc_ids=doc_ids, dense_use_metal=False
+    )
+    with pytest.raises(ValueError, match="numeric"):
+        pipe_vp.search("alpha", ta, k=3, mode="maxsim", q_neg=bool_qneg)
+
+    vp_ref = tmp_path / "ref_bool.vpack"
+    write_vpack_v3(vp_ref, vecs, [[i] for i in range(n_docs)], codec="e8_2b", doc_offsets=offs, use_metal=False)
+    with CompactRetrievalSemanticIndex.from_vpack(vp_ref, use_metal=False) as sidx:
+        with pytest.raises(ValueError, match="numeric"):
+            sidx.search_maxsim_rids(ta[None, :], top_k=3, q_neg=bool_qneg, use_metal=False)
+
+    # 4) CLI `--retrieval-mode maxsim` fails closed on single-vector `.vpack` and dense IVF even WITHOUT `--neg-query`!
+    bge = FastBgeSmall.__new__(FastBgeSmall)
+    bge.is_mrl_trained = False
+    bge.dim = 128
+    bge.encode_texts = lambda texts, **_kw: np.repeat(ta[None, :], len(texts), axis=0)  # type: ignore[method-assign]
+
+    idx_dense_vp = CompressedVPackIndex.build(vecs[:n_docs], codec="e8_2b", use_metal=False)
+    dense_vp_path = tmp_path / "dense_only.vpack"
+    save_compressed_index(dense_vp_path, idx_dense_vp, doc_ids=doc_ids)
+    args_ms_dense = build_bge_parser().parse_args(
+        ["search", "--index", str(dense_vp_path), "--retrieval-mode", "maxsim", "--no-metal", "alpha"]
+    )
+    with pytest.raises(ValueError, match="multi-vector"):
+        run_search_command(args_ms_dense, lambda _a: bge)
+
+    dense_ivf_dir = save_ivf_index(tmp_path / "dense_ivf", build_ivf_index(vecs[:n_docs], nlist=2), doc_ids=doc_ids)
+    args_ms_ivf = build_bge_parser().parse_args(
+        ["search", "--index", str(dense_ivf_dir), "--retrieval-mode", "maxsim", "--no-metal", "alpha"]
+    )
+    with pytest.raises(ValueError, match="multi-vector"):
+        run_search_command(args_ms_ivf, lambda _a: bge)

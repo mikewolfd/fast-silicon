@@ -1235,7 +1235,13 @@ class CompactRetrievalSemanticIndex:
         if has_dc_or_filter:
             q_neg_in: np.ndarray | None = None
             if q_neg is not None:
-                q_neg_arr = np.asarray(q_neg, dtype=np.float32)
+                q_neg_raw = np.asarray(q_neg)
+                if q_neg_raw.dtype == np.bool_ or not (
+                    np.issubdtype(q_neg_raw.dtype, np.floating)
+                    or np.issubdtype(q_neg_raw.dtype, np.integer)
+                ):
+                    raise ValueError(f"q_neg must have numeric dtype, got {q_neg_raw.dtype}")
+                q_neg_arr = np.asarray(q_neg_raw, dtype=np.float32)
                 q_neg_in = q_neg_arr[None, :] if q_neg_arr.ndim == 1 else q_neg_arr
             top_doc_ids, top_scores = cidx.search_maxsim(
                 q_arr,

@@ -2521,6 +2521,23 @@ class FastPplx:
                         raise ValueError(
                             f"q_neg batch size ({len(q_neg_ragged)}) != queries len ({len(q_seq)})"
                         )
+                    if q_neg_ragged is None and q_neg_vecs is not None:
+                        if q_neg_vecs.ndim == 3 and int(q_neg_vecs.shape[0]) != len(q_seq):
+                            raise ValueError(
+                                f"q_neg batch size ({q_neg_vecs.shape[0]}) != queries len ({len(q_seq)})"
+                            )
+                        if (
+                            q_neg_vecs.ndim == 2
+                            and int(q_neg_vecs.shape[0]) not in (0, len(q_seq))
+                            and len(q_seq) != 1
+                        ):
+                            raise ValueError(
+                                f"q_neg batch size ({q_neg_vecs.shape[0]}) != queries len ({len(q_seq)})"
+                            )
+                        if q_neg_vecs.ndim not in (1, 2, 3):
+                            raise ValueError(
+                                f"q_neg must be 1D, 2D, or 3D, got shape {q_neg_vecs.shape}"
+                            )
                     out_i = np.full((len(q_seq), k), -1, dtype=np.int32)
                     out_s = np.full((len(q_seq), k), -1e30, dtype=np.float32)
                     cur = 0
@@ -2531,14 +2548,17 @@ class FastPplx:
                         elif q_neg_vecs is None:
                             qn_i = None
                         elif q_neg_vecs.ndim == 3:
-                            if int(q_neg_vecs.shape[0]) != len(q_seq):
-                                raise ValueError(
-                                    f"q_neg batch size ({q_neg_vecs.shape[0]}) != queries len ({len(q_seq)})"
-                                )
                             qn_i = q_neg_vecs[qi]
-                        elif q_neg_vecs.ndim == 2 and int(q_neg_vecs.shape[0]) == len(q_seq):
-                            qn_i = q_neg_vecs[qi : qi + 1]
+                        elif q_neg_vecs.ndim == 2:
+                            if int(q_neg_vecs.shape[0]) == 0:
+                                qn_i = q_neg_vecs
+                            elif int(q_neg_vecs.shape[0]) == len(q_seq):
+                                qn_i = q_neg_vecs[qi : qi + 1]
+                            else:
+                                # len(q_seq) == 1 multi-clause exclusion
+                                qn_i = q_neg_vecs
                         else:
+                            # 1D shared negative vector broadcast across batch
                             qn_i = q_neg_vecs
                         ti, ts = search_engine_compressed_vectors(
                             index,

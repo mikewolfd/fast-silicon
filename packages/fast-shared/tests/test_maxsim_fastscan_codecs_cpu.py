@@ -1221,7 +1221,7 @@ def test_fs_4yz3_mac_mx_active_dispatches_e8_l5_and_filtered_gw1b_to_fastscan(
 
 @pytest.mark.parametrize("codec", ["gw1b_fwht", "e8_2b", "l5_r4"])
 def test_fs_4yz3_dc_maxsim_zero_temp_ram_explosion(codec: str) -> None:
-    """Verify default `score_dc_maxsim` (`fastscan=True`) avoids `[Q, N_toks]` temp-RAM explosion & holds `<= 5e-6` parity."""
+    """Verify default `score_dc_maxsim` (`fastscan=True`) avoids `[Q, N_toks]` temp-RAM explosion & holds `<= 2e-5` parity."""
     rng = np.random.default_rng(4099)
     dim = 256
     n_docs = 512

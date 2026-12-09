@@ -2986,7 +2986,13 @@ def search_engine_compressed_vectors(
 
         q_neg_in: np.ndarray | None = None
         if q_neg is not None:
-            q_neg_raw = np.asarray(q_neg, dtype=np.float32)
+            q_neg_arr = np.asarray(q_neg)
+            if q_neg_arr.dtype == np.bool_ or not (
+                np.issubdtype(q_neg_arr.dtype, np.floating)
+                or np.issubdtype(q_neg_arr.dtype, np.integer)
+            ):
+                raise ValueError(f"q_neg must have numeric dtype, got {q_neg_arr.dtype}")
+            q_neg_raw = np.asarray(q_neg_arr, dtype=np.float32)
             if not bool(np.all(np.isfinite(q_neg_raw))):
                 raise ValueError("q_neg contains non-finite values")
             q_neg_norm = _prepare_query_array_for_index(
@@ -3004,10 +3010,14 @@ def search_engine_compressed_vectors(
             elif q_neg_norm.ndim == 2:
                 if int(q_neg_norm.shape[0]) == 0:
                     q_neg_in = q_neg_norm
-                elif q_norm.ndim == 2 and not multivector_query:
+                elif int(q_neg_norm.shape[0]) == int(q_in.shape[0]):
                     q_neg_in = q_neg_norm[:, None, :]
+                elif int(q_in.shape[0]) == 1:
+                    q_neg_in = q_neg_norm[None, :, :]
                 else:
-                    q_neg_in = q_neg_norm
+                    raise ValueError(
+                        f"q_neg batch size ({q_neg_norm.shape[0]}) != queries batch size ({q_in.shape[0]})"
+                    )
             else:
                 q_neg_in = q_neg_norm
 

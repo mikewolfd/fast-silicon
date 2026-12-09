@@ -2314,6 +2314,12 @@ class FastEmbeddingGemma2:
         cidx = _unwrap_compressed_index(index)
         idx_vs = validate_vector_space(getattr(cidx, "vector_space", None), dim=cidx.dim)
 
+        enc_vs_kw: dict[str, Any] = (
+            {"vector_space": "mrl"}
+            if _fn_accepts_kwarg(self.encode_texts, "vector_space")
+            else {}
+        )
+
         eff_query_vs: str | None
         if isinstance(queries, np.ndarray):
             if idx_vs == EMB2_Q512_QR_VECTOR_SPACE:
@@ -2350,6 +2356,7 @@ class FastEmbeddingGemma2:
                     mode=encode_mode,
                     max_length=max_length,
                     dimensions=EMBED_DIM,
+                    **enc_vs_kw,
                 )
                 q_vecs = qr.project_768_to_512(q_768)
                 eff_query_vs = EMB2_Q512_QR_VECTOR_SPACE
@@ -2363,6 +2370,7 @@ class FastEmbeddingGemma2:
                     mode=encode_mode,
                     max_length=max_length,
                     dimensions=cidx.dim,
+                    **enc_vs_kw,
                 )
                 eff_query_vs = None
 
@@ -2370,16 +2378,26 @@ class FastEmbeddingGemma2:
         if q_neg is None:
             q_neg_vecs = None
         elif isinstance(q_neg, np.ndarray):
-            if (
-                idx_vs == EMB2_Q512_QR_VECTOR_SPACE
-                and query_vector_space is None
-                and q_neg.ndim in (1, 2, 3)
-                and int(q_neg.shape[-1]) == EMBED_DIM
+            if q_neg.dtype == np.bool_ or not (
+                np.issubdtype(q_neg.dtype, np.floating)
+                or np.issubdtype(q_neg.dtype, np.integer)
             ):
-                qr = self.get_qr_subspace()
-                q_neg_vecs = qr.project_768_to_512(q_neg)
+                raise ValueError(f"q_neg must have numeric dtype, got {q_neg.dtype}")
+            q_neg_f32 = np.asarray(q_neg, dtype=np.float32)
+            if not bool(np.all(np.isfinite(q_neg_f32))):
+                raise ValueError("q_neg contains non-finite values")
+            if idx_vs == EMB2_Q512_QR_VECTOR_SPACE and query_vector_space is None:
+                if q_neg_f32.ndim in (1, 2, 3) and int(q_neg_f32.shape[-1]) == EMBED_DIM:
+                    qr = self.get_qr_subspace()
+                    q_neg_vecs = qr.project_768_to_512(q_neg_f32)
+                else:
+                    raise ValueError(
+                        f"FastEmbeddingGemma2.search_compressed: untagged q_neg ndarray of shape "
+                        f"{q_neg_f32.shape} cannot query tagged vector_space={idx_vs!r}; pass "
+                        f"768D base embeddings or explicit query_vector_space={idx_vs!r}"
+                    )
             else:
-                q_neg_vecs = q_neg
+                q_neg_vecs = q_neg_f32
         else:
             if idx_vs == EMB2_Q512_QR_VECTOR_SPACE:
                 qr = self.get_qr_subspace()
@@ -2392,6 +2410,7 @@ class FastEmbeddingGemma2:
                     mode=encode_mode,
                     max_length=max_length,
                     dimensions=EMBED_DIM,
+                    **enc_vs_kw,
                 )
                 q_neg_vecs = qr.project_768_to_512(qn_768)
             else:
@@ -2404,6 +2423,7 @@ class FastEmbeddingGemma2:
                     mode=encode_mode,
                     max_length=max_length,
                     dimensions=cidx.dim,
+                    **enc_vs_kw,
                 )
         return search_engine_compressed_vectors(
             index,

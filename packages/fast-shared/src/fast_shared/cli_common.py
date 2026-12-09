@@ -601,6 +601,15 @@ def run_search_command(
     try:
         idx_handle = open_ivf_index(idx_path) if is_ivf else open_compressed_index(idx_path)
         try:
+            if args.retrieval_mode == "maxsim":
+                target_idx = idx_handle if is_ivf else idx_handle.index
+                if not bool(
+                    getattr(target_idx, "is_multi_vector", False)
+                    or getattr(target_idx, "doc_offsets_i32", None) is not None
+                ):
+                    raise ValueError(
+                        "--retrieval-mode maxsim requires a multi-vector index with doc_offsets"
+                    )
             doc_ids: list[str] | None = None
             doc_texts: list[str] | None = None
             doc_titles: list[str | None] | None = None
