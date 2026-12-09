@@ -868,29 +868,38 @@ def _run_cat1_worker(
                 keep_docs = rel_docs | set(extra_docs)
                 pack["corpus"] = {cid: pack["corpus"][cid] for cid in sorted(keep_docs) if cid in pack["corpus"]}
 
-    lb_pack = load_legalbench_rag(
-        tier="tier1" if gauntlet_datasets is not None else tier,
-        max_docs=lb_max_docs,
-        max_queries=lb_max_q,
-        lock=lock,
-        cache_dir=cache_dir,
-        local_files_only=local_files_only,
-    )
-    if gauntlet_datasets is not None and "legalbench_rag" in gauntlet_datasets:
-        lb_pack = filter_legalbench_pack_by_gauntlet(lb_pack, gauntlet_datasets)
+    if gauntlet_datasets is not None and "legalbench_rag" not in gauntlet_datasets:
+        lb_pack: dict[str, Any] = {"corpus_texts": {}, "queries": [], "subsets": []}
+        lb_doc_ids: list[str] = []
+        lb_chunks_by_doc: dict[str, list[Any]] = {}
+        lb_flat_chunks: list[Any] = []
+        lb_queries: list[dict[str, Any]] = []
+        lb_q_texts: list[str] = []
+        lb_q_ids: list[str] = []
+    else:
+        lb_pack = load_legalbench_rag(
+            tier="tier1" if gauntlet_datasets is not None else tier,
+            max_docs=lb_max_docs,
+            max_queries=lb_max_q,
+            lock=lock,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+        )
+        if gauntlet_datasets is not None and "legalbench_rag" in gauntlet_datasets:
+            lb_pack = filter_legalbench_pack_by_gauntlet(lb_pack, gauntlet_datasets)
 
-    # Chunk LegalBench-RAG documents deterministically (~256 tokens ~= 1024 chars).
-    lb_doc_ids = sorted(lb_pack["corpus_texts"].keys())
-    lb_chunks_by_doc = {
-        did: chunk_document_char_spans(did, lb_pack["corpus_texts"][did], chunk_chars=1024, overlap_chars=0)
-        for did in lb_doc_ids
-    }
-    lb_flat_chunks = [ch for did in lb_doc_ids for ch in lb_chunks_by_doc[did]]
-    lb_queries = lb_pack["queries"]
-    lb_q_texts = [q["query"] for q in lb_queries]
-    lb_q_ids = [q["id"] for q in lb_queries]
-    if not lb_queries or not lb_flat_chunks:
-        raise ValueError(f"LegalBench-RAG selected {len(lb_queries)} queries and {len(lb_flat_chunks)} chunks; both are required")
+        # Chunk LegalBench-RAG documents deterministically (~256 tokens ~= 1024 chars).
+        lb_doc_ids = sorted(lb_pack["corpus_texts"].keys())
+        lb_chunks_by_doc = {
+            did: chunk_document_char_spans(did, lb_pack["corpus_texts"][did], chunk_chars=1024, overlap_chars=0)
+            for did in lb_doc_ids
+        }
+        lb_flat_chunks = [ch for did in lb_doc_ids for ch in lb_chunks_by_doc[did]]
+        lb_queries = lb_pack["queries"]
+        lb_q_texts = [q["query"] for q in lb_queries]
+        lb_q_ids = [q["id"] for q in lb_queries]
+        if not lb_queries or not lb_flat_chunks:
+            raise ValueError(f"LegalBench-RAG selected {len(lb_queries)} queries and {len(lb_flat_chunks)} chunks; both are required")
 
     mode = extra.mode
     nb_pre_normalized = True
@@ -1373,7 +1382,12 @@ def _run_cat1_worker(
             "repeat_loop_count": 0,
         }
         _merge_daemon_telemetry(mem4, diag, daemon_telem, fallback_peak_gb=daemon_pk)
-        bench_name = f"NanoBEIR-en({len(subsets)})+LegalBench-RAG({','.join(lb_pack['subsets'])})"
+        if subsets or lb_pack["subsets"]:
+            bench_name = f"NanoBEIR-en({len(subsets)})+LegalBench-RAG({','.join(lb_pack['subsets'])})"
+        elif gauntlet_le_subsets:
+            bench_name = f"LongEmbed({','.join(gauntlet_le_subsets)})"
+        else:
+            bench_name = "LongEmbed"
         return [
             _build_record(
                 package=pkg_name,
@@ -3668,9 +3682,12 @@ def _run_llm_worker(
                         guard_tripped = True
                     mem6 = _memory_4bucket_dict(probe)
                     lc_eval = score_qwen4_gdn_suite(mat_cases, lc_outputs)
-                    per_case = list(lc_eval.get("per_case") or [])
-                    lc_scores = [float(r.get("score", 0.0)) for r in per_case]
-                    lc_valid = [bool(fr != "error") for fr in lc_fr]
+                    lc_scores = [float(s) for s in (lc_eval.get("per_item_scores") or ())]
+                    lc_valid_eval = list(lc_eval.get("per_item_valid") or ())
+                    if len(lc_valid_eval) == len(lc_fr):
+                        lc_valid = [bool(v) and (fr != "error") for v, fr in zip(lc_valid_eval, lc_fr)]
+                    else:
+                        lc_valid = [bool(fr != "error") for fr in lc_fr]
                     diag6: dict[str, Any] = {
                         "completion_tokens": tot_lc_comp,
                         "completion_tokens_per_sec": round(tot_lc_comp / max(wall6, 1e-6), 2),
@@ -3680,7 +3697,7 @@ def _run_llm_worker(
                     }
                     if pub_llm is not None:
                         _merge_daemon_telemetry(mem6, diag6, pub_llm.telemetry())
-                    sub6 = {k: v for k, v in lc_eval.items() if k != "per_case"}
+                    sub6 = {k: v for k, v in lc_eval.items() if not k.startswith("per_item_")}
                     pending_records.append(
                         {
                             "package": pkg_name,

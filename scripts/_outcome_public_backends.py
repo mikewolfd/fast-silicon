@@ -3042,8 +3042,10 @@ def build_public_llm_adapter(
             raw.pop("model_file", None)
             if raw.get("model_type") == "qwen4_moe":
                 raw["model_type"] = "qwen4_exp"
-            if isinstance(raw.get("text_config"), dict) and raw["text_config"].get("model_type") == "qwen4_moe":
+            if isinstance(raw.get("text_config"), dict) and raw["text_config"].get("model_type") in ("qwen4_moe", "qwen4_moe_text"):
                 raw["text_config"]["model_type"] = "qwen4_exp"
+            if isinstance(raw.get("vision_config"), dict) and raw["vision_config"].get("model_type") == "qwen4_moe_vision":
+                raw["vision_config"]["model_type"] = "qwen4_exp_vision"
             return raw
 
         with_ctx: Any = nullcontext()
