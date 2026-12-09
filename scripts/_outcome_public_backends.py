@@ -1612,6 +1612,8 @@ def load_kev_benchmark_tokenizer(kev_dir: Path | None, delimiters: Sequence[str]
     if source is None or not (source / "tokenizer.json").is_file():
         source = resolve_hf_snapshot("jaredpalmer/kev-0.8b")
     if source is None or not (source / "tokenizer.json").is_file():
+        source = resolve_hf_snapshot("mikewolfd/kev-0.8b-mlx-w8")
+    if source is None or not (source / "tokenizer.json").is_file():
         raise FileNotFoundError("Missing original jaredpalmer/kev-0.8b tokenizer.json for matched scoring")
     tok = Tokenizer.from_file(str(source / "tokenizer.json"))
     tok.no_truncation()
@@ -3021,10 +3023,20 @@ def build_public_llm_adapter(
 
     if pkg_name == "public-qwen4":
         import importlib.util
+        import resource
         from contextlib import nullcontext
         import mlx.core as mx
         import mlx_vlm
         from mlx_vlm import utils as vlm_utils
+
+        # Stock mlx_vlm Qwen4-Exp mmap PLE loader opens many per-shard FDs (>256 macOS default soft limit).
+        try:
+            _soft_fd, _hard_fd = resource.getrlimit(resource.RLIMIT_NOFILE)
+            _target_fd = 8192 if _hard_fd == resource.RLIM_INFINITY else min(int(_hard_fd), 8192)
+            if _soft_fd < _target_fd:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (_target_fd, _hard_fd))
+        except (OSError, ValueError):
+            pass
 
         snap_q4 = resolve_hf_snapshot("mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
         snap = snap_q4 or resolve_hf_snapshot("mlx-community/Qwen4-35B-A3B-oQ3e-mtp")
@@ -3090,7 +3102,10 @@ def build_public_llm_adapter(
                 mx.eval(model.parameters())
             processor = vlm_utils.load_processor(snap)
         except Exception:
-            ple_tmp.cleanup()
+            try:
+                ple_tmp.cleanup()
+            except OSError:
+                pass
             raise
         finally:
             vlm_utils.load_config = original_config

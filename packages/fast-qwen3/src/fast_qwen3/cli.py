@@ -106,7 +106,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     try:
         sys_txt = Path(args.system_file).read_text(encoding="utf-8") if args.system_file else args.system
         schema_str = Path(args.schema).read_text(encoding="utf-8") if args.schema else None
-        eff_ws: bool | None = False if args.compact_json else None
+        eff_ws: bool | None = True if getattr(args, "flexible_json", False) else (False if args.compact_json else None)
         sc_k = int(getattr(args, "self_consistency_samples", 1) or 1)
         if sc_k > 1:
             from .self_consistency import generate_self_consistent
@@ -367,6 +367,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--temperature", type=float, default=0.0)
     p_gen.add_argument("--speculative", choices=("auto", "on", "off"), default="auto")
     p_gen.add_argument("--compact-json", action="store_true")
+    p_gen.add_argument("--flexible-json", action="store_true", help="Allow flexible whitespace/newlines in schema-constrained JSON (recommended for complex nested schemas)")
     p_gen.add_argument("--enable-thinking", action="store_true")
     p_gen.add_argument("--thinking-budget", type=int, default=0)
     p_gen.add_argument("--self-consistency-samples", type=int, default=1, help="Test-time self-consistency majority-vote sample count (>1 enables voting, fs-3mre)")

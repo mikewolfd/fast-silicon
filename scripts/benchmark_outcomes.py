@@ -417,6 +417,16 @@ def _mx_reset_peak() -> None:
         pass
 
 
+def _mx_clear_cache() -> None:
+    try:
+        import mlx.core as mx
+
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+    except Exception:
+        pass
+
+
 def _memory_4bucket_dict(probe: FourBucketMemoryProbe) -> dict[str, float]:
     snap = probe.snapshot(evict_mapped=False)
     fp = snap["phys_footprint"]
@@ -696,6 +706,7 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--mlx-cache-limit-mb", type=int, help="Cap the isolated MLX worker allocation cache, in MiB")
     p.add_argument("--gemma-vocab-out", type=int, help="Limit the project Gemma output vocabulary; the default uses the checkpoint head")
     p.add_argument("--gemma-json-layout", choices=("fixed", "compact", "flexible"), default="fixed")
+    p.add_argument("--qwen-json-layout", choices=("auto", "fixed", "compact", "flexible"), default="auto")
     p.add_argument("--reasoning-effort", default=None)
     p.add_argument("--coreai-variant", choices=("4bit", "fp4_fp8", "both"), default="both")
     p.add_argument("--max-coarse-tokens", type=int, default=None)
@@ -3206,7 +3217,18 @@ def _run_llm_worker(
                 safe_grammars = list(per_doc_schemas)
             else:
                 is_gemma = pkg_name == "fast-gemma4"
-                whitespace = {"fixed": None, "compact": False, "flexible": True}[extra.gemma_json_layout] if is_gemma else None
+                if is_gemma:
+                    whitespace: bool | None = {"fixed": None, "compact": False, "flexible": True}[extra.gemma_json_layout]
+                elif pkg_name == "fast-qwen3":
+                    q_lay = str(getattr(extra, "qwen_json_layout", "auto") or "auto")
+                    if q_lay == "auto":
+                        # Complex nested external schemas clash with rigid single-line JSON on Qwen3.5;
+                        # keep Cat-4 fixed for FF speed while using flexible whitespace on Cat-7.
+                        whitespace = True if category == 7 else None
+                    else:
+                        whitespace = {"fixed": None, "compact": False, "flexible": True}[q_lay]
+                else:
+                    whitespace = None
                 safe_grammars = _compile_required_grammars(
                     pkg_name, per_doc_schemas, eng.get_grammar if is_gemma else eng._get_grammar,
                     whitespace_flexible=whitespace,
@@ -3247,8 +3269,8 @@ def _run_llm_worker(
         elif pkg_name == "fast-qwen4":
             kwargs["enable_thinking"] = False
             kwargs["speculative"] = None if extra.mtp == "auto" else (extra.mtp == "on")
-            if category == 4 and per_doc_schemas is not None:
-                # Pass whitespace_flexible=True explicitly in Cat-4 per QW4-2d spec.
+            if category in (4, 7) and per_doc_schemas is not None:
+                # Pass whitespace_flexible=True explicitly in Cat-4/7 per QW4-2d spec.
                 kwargs["whitespace_flexible"] = True
 
         res = eng.generate_batch(prompts, **kwargs)
@@ -3675,6 +3697,7 @@ def _run_llm_worker(
                         lc_outputs.append(txs[0] if txs else "")
                         lc_fr.append(frs[0] if frs else "stop")
                         tot_lc_comp += int(st_lc.get("completion_tokens", 0))
+                        _mx_clear_cache()
                     _mx_sync()
                     wall6 = time.perf_counter() - t_lc0
                     _, ref6 = guard.check()
