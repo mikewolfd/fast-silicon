@@ -448,6 +448,49 @@ def _cmd_embed_images(args: argparse.Namespace) -> int:
         eng.close()
 
 
+def _cmd_check_rank(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+    from fast_shared.embedding_rank import compute_spectral_effective_rank, evaluate_embedding_drift
+
+    def _load_mat(path_str: str) -> np.ndarray:
+        p = Path(path_str)
+        if p.suffix.lower() == ".npz":
+            z = np.load(p, allow_pickle=False)
+            key = args.key if args.key and args.key in z.files else z.files[0]
+            return np.asarray(z[key], dtype=np.float32)
+        return np.asarray(np.load(p, allow_pickle=False), dtype=np.float32)
+
+    cand = _load_mat(args.embeddings)
+    spec = compute_spectral_effective_rank(cand, l2_normalize=True)
+    payload: dict[str, Any] = {
+        "shape": list(cand.shape),
+        "spectral_effective_rank": float(spec.effective_rank),
+        "spectral_rank_ratio": float(spec.normalized_rank),
+        "top1_variance_share": float(spec.top1_variance_share),
+    }
+    if getattr(args, "reference", None):
+        ref = _load_mat(args.reference)
+        drift = evaluate_embedding_drift(
+            ref,
+            cand,
+            min_embedding_rank=float(args.min_rank),
+            min_cosine_threshold=float(args.min_cosine),
+            include_spectral_rank=True,
+        )
+        payload["drift_gate"] = {
+            "passed": bool(drift.passed),
+            "embedding_rank": float(drift.embedding_rank),
+            "mean_cosine": float(drift.mean_cosine) if drift.mean_cosine is not None else None,
+            "min_cosine": float(drift.min_cosine) if drift.min_cosine is not None else None,
+            "reasons": list(drift.reasons),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0 if drift.passed else 1
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="embeddinggemma-2", description="Apple Silicon fast-embeddinggemma-2 CLI")
     p.add_argument("--home", default=None, help="Override FAST_EMBEDDINGGEMMA2_HOME directory")
@@ -507,6 +550,14 @@ def build_parser() -> argparse.ArgumentParser:
     vf = sub.add_parser("verify", help="Verify ANE/CPU-SME/GPU parity, rank ordering, MLComputePlan, and outlier replay")
     vf.add_argument("--strict", action="store_true", help="Exit non-zero if any parity, rank, or ANE-plan check fails")
     vf.set_defaults(func=_cmd_verify)
+
+    cr = sub.add_parser("check-rank", help="Measure spectral effective rank and optional drift gate against reference embeddings (fs-79mn)")
+    cr.add_argument("embeddings", help="Path to candidate embeddings (.npy or .npz)")
+    cr.add_argument("--reference", default=None, help="Optional reference embeddings (.npy or .npz) for drift gate")
+    cr.add_argument("--key", default=None, help="Optional array key inside .npz archive")
+    cr.add_argument("--min-rank", type=float, default=0.97, help="Minimum EmbeddingRank threshold (default: 0.97)")
+    cr.add_argument("--min-cosine", type=float, default=0.90, help="Minimum paired cosine threshold (default: 0.90)")
+    cr.set_defaults(func=_cmd_check_rank)
 
     bn = sub.add_parser("bench", help="Benchmark query latency and corpus throughput (with ABBA)")
     bn.add_argument("--parquet", default=None)

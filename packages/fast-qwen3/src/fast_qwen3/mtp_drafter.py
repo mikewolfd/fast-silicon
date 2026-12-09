@@ -163,6 +163,24 @@ class Qwen3MtpDrafter(nn.Module):
         self.norm = nn.RMSNorm(hidden, eps=eps)
         nw = mtp_weights["mtp.norm.weight"].astype(mx.float32)
         self.norm.weight = (nw + 1.0 if norm_add_one else nw).astype(mx.bfloat16)
+        self.circuit_breaker = self.make_circuit_breaker()
+
+    @staticmethod
+    def make_circuit_breaker(
+        *,
+        has_grammar: bool = False,
+        single_submission: bool = False,
+        apple10_nax: bool | None = None,
+    ) -> Any:
+        """Build a chip-aware `fast_shared.mtp_breaker.MtpCircuitBreaker` (`fs-28m1`)."""
+        from fast_shared.mtp_breaker import MtpCircuitBreaker, recommended_mtp_breaker_config
+
+        cfg_b = recommended_mtp_breaker_config(
+            has_grammar=has_grammar,
+            single_submission=single_submission,
+            apple10_nax=apple10_nax,
+        )
+        return MtpCircuitBreaker(cfg_b)
 
     @classmethod
     def from_mtp_weights(

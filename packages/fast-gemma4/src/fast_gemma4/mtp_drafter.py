@@ -424,6 +424,23 @@ class Gemma4MtpDrafter:
 
     MAX_BATCH_SIZE: int = MAX_MTP_BATCH_SIZE
 
+    @staticmethod
+    def make_circuit_breaker(
+        *,
+        has_grammar: bool = False,
+        single_submission: bool = False,
+        apple10_nax: bool | None = None,
+    ) -> Any:
+        """Build a chip-aware `fast_shared.mtp_breaker.MtpCircuitBreaker` (`fs-28m1`)."""
+        from fast_shared.mtp_breaker import MtpCircuitBreaker, recommended_mtp_breaker_config
+
+        cfg_b = recommended_mtp_breaker_config(
+            has_grammar=has_grammar,
+            single_submission=single_submission,
+            apple10_nax=apple10_nax,
+        )
+        return MtpCircuitBreaker(cfg_b)
+
     def __init__(
         self,
         target_model: FastGemma4Model,
@@ -453,6 +470,7 @@ class Gemma4MtpDrafter:
 
         self.target = target_model
         self.top_k = int(top_k)
+        self.circuit_breaker = self.make_circuit_breaker()
 
         cfg_path = self.drafter_dir / "config.json"
         dcfg: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}

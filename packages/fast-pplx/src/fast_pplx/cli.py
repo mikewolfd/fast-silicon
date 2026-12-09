@@ -899,6 +899,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_engine_args(p_search)
     add_search_arguments(p_search, mode_choices=_MODES, default_mode="auto")
 
+    p_cai = sub.add_parser("export-coreai", help="Export Core AI / Core ML quantized stage bundles via fast_pplx.coreai_export")
+    p_cai.add_argument("--out-dir", required=True, help="Output directory for exported stage bundle(s)")
+    p_cai.add_argument("--weights-npz", default=None, help="Optional pre-exported ANE FP16 weights .npz (omitted uses synthetic smoke weights)")
+    p_cai.add_argument("--backend", choices=("coreai", "coreml"), default="coreml")
+    p_cai.add_argument("--preset", default="w8", help="Quantization preset (e.g. fp16, w8, w4, w4_per_block)")
+    p_cai.add_argument("--seq-len", type=int, default=64)
+    p_cai.add_argument("--layer-start", type=int, default=0)
+    p_cai.add_argument("--layer-end", type=int, default=None)
+    p_cai.add_argument("--sweep", action="store_true", help="Run multi-preset sensitivity sweep instead of single export")
+
     p_img = sub.add_parser("embed-images", help="Encode page/document images (or PDF pages) directly via ViT")
     _add_common_engine_args(p_img, include_ane_profile=False)
     p_img.add_argument("paths", nargs="+", help="Image or PDF file paths")
@@ -1062,6 +1072,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_index_command(args, _make_engine)
     if args.command == "search":
         return run_search_command(args, _make_engine)
+    if args.command == "export-coreai":
+        from .coreai_export import export_pplx_coreai_stage, run_pplx_coreai_sensitivity_sweep
+
+        weights = dict(np.load(args.weights_npz)) if getattr(args, "weights_npz", None) else None
+        if getattr(args, "sweep", False):
+            rows = run_pplx_coreai_sensitivity_sweep(
+                out_dir=args.out_dir,
+                ane_weights=weights,
+                layer_start=int(args.layer_start),
+                layer_end=args.layer_end,
+                seq_len=int(args.seq_len),
+                export_backend=str(args.backend),
+            )
+            print(json.dumps(rows, indent=2))
+        else:
+            res = export_pplx_coreai_stage(
+                out_dir=args.out_dir,
+                ane_weights=weights,
+                layer_start=int(args.layer_start),
+                layer_end=args.layer_end,
+                seq_len=int(args.seq_len),
+                export_backend=str(args.backend),
+                preset=str(args.preset),
+            )
+            print(
+                json.dumps(
+                    {
+                        "backend": res.backend,
+                        "asset_path": str(res.asset_path),
+                        "cache_key_sha256": res.cache_key_sha256,
+                    },
+                    indent=2,
+                )
+            )
+        return 0
     parser.error(f"Unknown command: {args.command}")
     return 2
 

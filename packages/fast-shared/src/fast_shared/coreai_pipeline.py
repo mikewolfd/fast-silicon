@@ -932,3 +932,31 @@ def run_coreai_opt_preset_sweep(
             }
         )
     return rows
+
+
+def compile_coreml_buckets_parallel(
+    tasks: Sequence[Any],
+    worker_fn: Callable[[Any], Any],
+    *,
+    max_workers: int | None = None,
+    cap: int = 4,
+    label_fn: Callable[[Any], str] | None = None,
+    env_overrides: Mapping[str, str] | None = None,
+    isolate_tmpdir: bool = True,
+    force_spawn: bool = False,
+) -> list[Any]:
+    """Compile CoreML/CoreAI shape buckets concurrently via crash-safe `spawn`-only workers (`parallel_coreml`)."""
+    from .parallel_coreml import compile_buckets_parallel, default_compile_jobs
+
+    eff_workers = default_compile_jobs(max_workers, cap=cap)
+    return compile_buckets_parallel(
+        tasks,
+        worker_fn,
+        max_workers=eff_workers,
+        cap=cap,
+        label_fn=label_fn,
+        env_overrides=env_overrides,
+        isolate_tmpdir=isolate_tmpdir,
+        force_spawn=force_spawn,
+    )
+

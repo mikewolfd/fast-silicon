@@ -842,6 +842,12 @@ def main_audit(argv: list[str] | None = None) -> None:
     p.add_argument("--dram-gbs", type=float, default=None, help="Empirical GPU DRAM BW GB/s (default: probed host SKU)")
     p.add_argument("--ctx", type=int, default=2048, help="Effective Full-attention context length")
     p.add_argument("--kv-bytes", type=float, default=2.0, help="KV cache bytes per element (2.0=FP16/BF16, 1.0=int8, 0.5=q4)")
+    p.add_argument(
+        "--check-embedding-rank",
+        type=Path,
+        default=None,
+        help="Optional .npy/.npz embedding matrix (or {ref, cand} archive) to run spectral rank / collapse check",
+    )
     args = p.parse_args(argv)
     warn_if_untested_hardware()
 
@@ -888,3 +894,26 @@ def main_audit(argv: list[str] | None = None) -> None:
         print(f"{r['B']:4d} | {r['act_wt_gb']:9.2f} | {r['kv_gb']:7.2f} | {r['ai']:7.2f} | {r['bw_ceil_tps']:12.1f} | {r['cmp_ceil_tps']:13.1f} | {r['regime']:>9s}")
     for r in roof["prefill"]:
         print(f"Prefill M={r['M']:4d}: {r['gflops']:7.1f} GF => Roofline floor = {r['floor_ms']:6.1f} ms ({r['tok_per_sec']:7.1f} tok/s)")
+
+    if getattr(args, "check_embedding_rank", None) is not None:
+        import numpy as np
+        from .embedding_rank import compute_spectral_effective_rank, evaluate_embedding_drift
+
+        emb_p = Path(args.check_embedding_rank)
+        if emb_p.suffix.lower() == ".npz":
+            z = np.load(emb_p, allow_pickle=False)
+            if "ref" in z.files and "cand" in z.files:
+                dr = evaluate_embedding_drift(z["ref"], z["cand"], include_spectral_rank=True)
+                mc = float(dr.mean_cosine) if dr.mean_cosine is not None else float("nan")
+                print(
+                    f"\n=== EMBEDDING RANK DRIFT GATE ===\n"
+                    f"  passed={dr.passed} | EmbeddingRank={dr.embedding_rank:.4f} | mean_cos={mc:.4f}"
+                )
+            else:
+                mat = np.asarray(z[z.files[0]], dtype=np.float32)
+                sp = compute_spectral_effective_rank(mat, l2_normalize=True)
+                print(f"\n=== EMBEDDING SPECTRAL RANK ===\n  effective_rank={sp.effective_rank:.2f} (norm={sp.normalized_rank:.4f})")
+        else:
+            mat = np.asarray(np.load(emb_p, allow_pickle=False), dtype=np.float32)
+            sp = compute_spectral_effective_rank(mat, l2_normalize=True)
+            print(f"\n=== EMBEDDING SPECTRAL RANK ===\n  effective_rank={sp.effective_rank:.2f} (norm={sp.normalized_rank:.4f})")
