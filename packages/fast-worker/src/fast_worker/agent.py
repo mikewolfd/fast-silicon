@@ -93,6 +93,7 @@ logger = logging.getLogger(__name__)
 _VALID_SERVICE_ROLES: frozenset[str] = frozenset({"up", "serve", "agent"})
 _VALID_SERVICE_PLATFORMS: frozenset[str] = frozenset({"launchd", "systemd"})
 _EXTERNAL_FLOCK_COOLDOWN_SEC = 5.0
+_STRICT_CONTENDED_COOLDOWN_SEC = 5.0
 _LOG_SHIP_CHUNK_BYTES = 256 * 1024
 _FREE_UMA_RECLAIM_WAIT_SEC = 3.0
 _MAX_NODE_ID_LEN = 128
@@ -307,11 +308,24 @@ def _build_node_capabilities(
     config: AgentConfig,
 ) -> NodeCapabilities:
     gpu_cores = 0 if config.gpu_slots == 0 else int(hw.gpu_cores or 0)
+    if config.gpu_slots is not None and config.gpu_slots > 0 and gpu_cores == 0:
+        gpu_cores = int(config.gpu_slots)
     has_nax = False if config.gpu_slots == 0 else bool(hw.has_nax)
+
     ane_cores = 0 if config.ane_slots == 0 else int(hw.ane_cores or 0)
+    if config.ane_slots is not None and config.ane_slots > 0 and ane_cores == 0:
+        ane_cores = int(config.ane_slots)
+
     cpu_cores = int(hw.cpu_cores)
-    if config.cpu_slots is not None and config.cpu_slots > 0:
-        cpu_cores = min(cpu_cores, config.cpu_slots) if cpu_cores > 0 else config.cpu_slots
+    perf_cores = int(hw.perf_cores)
+    eff_cores = int(hw.eff_cores)
+    has_eff_cores = bool(hw.has_eff_cores)
+    if config.cpu_slots is not None:
+        cpu_cores = max(0, int(config.cpu_slots))
+        perf_cores = min(max(0, perf_cores), cpu_cores)
+        eff_cores = min(max(0, eff_cores), max(0, cpu_cores - perf_cores))
+        has_eff_cores = eff_cores > 0
+
     return NodeCapabilities(
         os=hw.os,
         arch=hw.arch,
@@ -319,9 +333,9 @@ def _build_node_capabilities(
         hw_model=hw.hw_model,
         mem_gb=hw.mem_gb,
         cpu_cores=cpu_cores,
-        perf_cores=hw.perf_cores,
-        eff_cores=hw.eff_cores,
-        has_eff_cores=hw.has_eff_cores,
+        perf_cores=perf_cores,
+        eff_cores=eff_cores,
+        has_eff_cores=has_eff_cores,
         gpu_cores=gpu_cores,
         has_nax=has_nax,
         ane_cores=ane_cores,
@@ -337,6 +351,7 @@ class _ActiveJob:
     handle: RunningProcessHandle | None = None
     phase: str = "starting"  # starting | running | finishing
     uses_legacy_lock: bool = False
+    acquiring_legacy_lock: bool = False
     paused_handles: list[RunningProcessHandle] = field(default_factory=list)
     evicted_servers: list[str] = field(default_factory=list)
     abort_event: threading.Event = field(default_factory=threading.Event)
@@ -414,12 +429,25 @@ class _LocalLogShipper:
             except OSError:
                 return
 
+    def _has_trailing_bytes(self) -> bool:
+        try:
+            return self._log_path.exists() and self._log_path.stat().st_size > self._offset
+        except OSError:
+            return False
+
     def stop_and_final_flush(self) -> None:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
-        if not self._entry.fencing_aborted:
+        backoffs = (0.1, 0.2)
+        for attempt in range(3):
+            if self._entry.fencing_aborted:
+                return
             self.flush_once()
+            if self._entry.fencing_aborted or not self._has_trailing_bytes():
+                return
+            if attempt < len(backoffs):
+                time.sleep(backoffs[attempt])
 
 
 # ---------------------------------------------------------------------------
@@ -494,6 +522,7 @@ class WorkerAgent:
         self._state_lock = threading.RLock()
         self._state_cv = threading.Condition(self._state_lock)
         self._demotion_lock = threading.Lock()
+        self._shutdown_lock = threading.Lock()
 
         self._active_jobs: dict[str, _ActiveJob] = {}
         self._job_threads: set[threading.Thread] = set()
@@ -502,6 +531,7 @@ class WorkerAgent:
         self._draining: bool = False
         self._shutdown_requested: bool = False
         self._external_flock_until: float = 0.0
+        self._strict_contended_until: float = 0.0
 
         self._cached_quiescence: QuiescenceReport | None = None
         self._cached_quiescence_mono: float = 0.0
@@ -545,7 +575,11 @@ class WorkerAgent:
         self._register_with_backoff()
 
         with self._state_lock:
-            if self._stop_event.is_set():
+            if (
+                self._stop_event.is_set()
+                or self._shutdown_requested
+                or self._drain_event.is_set()
+            ):
                 return
             self._burden_thread = threading.Thread(
                 target=self._burden_loop,
@@ -610,35 +644,8 @@ class WorkerAgent:
             finally:
                 self._state_lock.release()
 
-    def shutdown(self, *, grace_sec: float | None = None) -> None:
-        """Gracefully drain active jobs up to ``grace_sec``, cancel stragglers, and stop."""
-        eff_grace = (
-            self._config.drain_grace_sec
-            if grace_sec is None
-            else max(0.0, float(grace_sec))
-        )
-
+    def _cancel_and_join_job_threads(self) -> None:
         with self._state_lock:
-            if self._stopped:
-                return
-            self._shutdown_requested = True
-            self._draining = True
-            self._drain_event.set()
-            self._run_wakeup_event.set()
-            self._state_cv.notify_all()
-
-        # Best-effort immediate draining heartbeat so coordinator stops routing new work.
-        self._push_status_heartbeat(override_state=BurdenState.DRAINING)
-
-        # Wait up to eff_grace for active jobs to finish naturally.
-        deadline = time.monotonic() + eff_grace
-        with self._state_lock:
-            while self._active_jobs and not self._force_cancel_event.is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    break
-                self._state_cv.wait(timeout=min(remaining, 0.1))
-
             remaining_entries = list(self._active_jobs.values())
             for entry in remaining_entries:
                 entry.cancel_requested = True
@@ -659,7 +666,9 @@ class WorkerAgent:
         teardown_deadline = time.monotonic() + max(10.0, max_kill_grace + 10.0)
         while True:
             with self._state_lock:
-                threads = list(self._job_threads)
+                threads = [
+                    t for t in self._job_threads if t is not threading.current_thread()
+                ]
             if not threads:
                 break
             rem = teardown_deadline - time.monotonic()
@@ -668,28 +677,76 @@ class WorkerAgent:
             for thr in threads:
                 thr.join(timeout=min(0.25, max(0.01, teardown_deadline - time.monotonic())))
 
+    def shutdown(self, *, grace_sec: float | None = None) -> None:
+        """Gracefully drain active jobs up to ``grace_sec``, cancel stragglers, and stop."""
+        eff_grace = (
+            self._config.drain_grace_sec
+            if grace_sec is None
+            else max(0.0, float(grace_sec))
+        )
+
+        # Wake all waiting loops immediately before serializing teardown on _shutdown_lock.
         with self._state_lock:
-            self._stop_event.set()
+            self._shutdown_requested = True
+            self._draining = True
+            self._drain_event.set()
+            self._run_wakeup_event.set()
             self._state_cv.notify_all()
-            claim_thr = self._claim_thread
-            burden_thr = self._burden_thread
-            self._claim_thread = None
-            self._burden_thread = None
-            self._started = False
-            self._stopped = True
 
-        if claim_thr is not None and claim_thr is not threading.current_thread():
-            claim_thr.join(timeout=5.0)
-        if burden_thr is not None and burden_thr is not threading.current_thread():
-            burden_thr.join(timeout=5.0)
+        with self._shutdown_lock:
+            with self._state_lock:
+                if self._stopped:
+                    return
+                was_started = self._started
 
-        if self._owns_probe:
-            close_fn = getattr(self._probe, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+            # Best-effort immediate draining heartbeat so coordinator stops routing new work.
+            if was_started:
+                self._push_status_heartbeat(override_state=BurdenState.DRAINING)
+
+            # Wait up to eff_grace for active jobs to finish naturally.
+            deadline = time.monotonic() + eff_grace
+            with self._state_lock:
+                while self._active_jobs and not self._force_cancel_event.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    self._state_cv.wait(timeout=min(remaining, 0.1))
+
+            # First cancel + join pass for active jobs past grace.
+            self._cancel_and_join_job_threads()
+
+            # Join _claim_thread before final job-thread drain & burden/probe teardown.
+            with self._state_lock:
+                claim_thr = self._claim_thread
+                self._claim_thread = None
+                self._state_cv.notify_all()
+
+            if claim_thr is not None and claim_thr is not threading.current_thread():
+                claim_thr.join(timeout=5.0)
+
+            # Second cancel + join pass in case _claim_thread spawned a job right before exit.
+            self._cancel_and_join_job_threads()
+
+            # Stop and join _burden_thread strictly before closing the telemetry probe.
+            with self._state_lock:
+                self._stop_event.set()
+                self._state_cv.notify_all()
+                burden_thr = self._burden_thread
+                self._burden_thread = None
+                self._started = False
+                self._stopped = True
+
+            if burden_thr is not None and burden_thr is not threading.current_thread():
+                burden_thr.join(timeout=5.0)
+
+            # Close owned probe STRICTLY LAST after every worker thread has exited.
+            if self._owns_probe:
+                close_fn = getattr(self._probe, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     # -----------------------------------------------------------------------
     # Registration & Burden Assessment
@@ -763,8 +820,10 @@ class WorkerAgent:
         exclude_paused_from_counts: bool = False,
     ) -> dict[str, Any]:
         with self._state_lock:
-            entries = [
-                e for jid, e in self._active_jobs.items() if jid != exclude_job_id
+            entry_snaps = [
+                (e, e.handle, e.uses_legacy_lock, e.acquiring_legacy_lock)
+                for jid, e in self._active_jobs.items()
+                if jid != exclude_job_id
             ]
             lock_path = self._node_config.legacy_gpu_lock_path
             draining = self._draining or self._shutdown_requested or self._drain_event.is_set()
@@ -781,12 +840,13 @@ class WorkerAgent:
         active_cpu_cores = 0
         counted_jobs = 0
 
-        for entry in entries:
-            handle = entry.handle
+        for entry, handle, uses_legacy_lock, acquiring_legacy_lock in entry_snaps:
+            if uses_legacy_lock and acquiring_legacy_lock:
+                self_holds_lock = True
             if handle is not None and handle.is_running:
                 managed_pgids.add(handle.pgid)
                 managed_pids.add(handle.pid)
-                if entry.uses_legacy_lock:
+                if uses_legacy_lock:
                     self_holds_lock = True
             if exclude_paused_from_counts and handle is not None and handle.is_paused:
                 continue
@@ -905,11 +965,19 @@ class WorkerAgent:
         external_flock: bool,
         override_state: BurdenState | None = None,
     ) -> NodeTelemetry:
-        state_val = (
-            override_state
-            if override_state is not None
-            else BurdenState(assessment.burden_state)
-        )
+        if override_state is not None:
+            state_val = override_state
+        else:
+            with self._state_lock:
+                strict_contended = time.monotonic() < self._strict_contended_until
+            if strict_contended and assessment.burden_state not in (
+                "draining",
+                "pressured",
+                "reserving_strict",
+            ):
+                state_val = BurdenState.CONTENDED_EXTERNAL
+            else:
+                state_val = BurdenState(assessment.burden_state)
         return NodeTelemetry(
             burden_state=state_val,
             free_uma_gb=sample.free_uma_gb,
@@ -1064,7 +1132,8 @@ class WorkerAgent:
                 rec = self._client.heartbeat_node(self._node_id, telemetry)
                 self._apply_node_record(rec)
             except NotFoundError:
-                self._register_once(telemetry=telemetry)
+                if not self._shutdown_requested and not self._stop_event.is_set():
+                    self._register_once(telemetry=telemetry)
         except Exception:
             logger.debug("WorkerAgent(%s) status heartbeat failed", self._node_id, exc_info=True)
 
@@ -1127,7 +1196,8 @@ class WorkerAgent:
                     rec = self._client.heartbeat_node(self._node_id, telemetry)
                     self._apply_node_record(rec)
                 except NotFoundError:
-                    self._register_once(telemetry=telemetry)
+                    if not self._shutdown_requested and not self._stop_event.is_set():
+                        self._register_once(telemetry=telemetry)
             except Exception:
                 logger.debug("WorkerAgent(%s) burden heartbeat tick failed", self._node_id, exc_info=True)
 
@@ -1135,13 +1205,31 @@ class WorkerAgent:
     # Pull Claim Loop & Strict Reservation State Machine
     # -----------------------------------------------------------------------
 
+    def _release_unspawned_job(self, job: JobRecord, *, reason: str) -> None:
+        try:
+            self._client.release_job(
+                job.job_id,
+                self._node_id,
+                int(job.fencing_token),
+                reason=reason,
+            )
+        except Exception:
+            logger.debug(
+                "WorkerAgent(%s) release_job(%s, reason=%s) failed",
+                self._node_id,
+                job.job_id,
+                reason,
+                exc_info=True,
+            )
+
     def _claim_loop(self) -> None:
         transient_backoff = self._config.claim_poll_sec
-        while not self._stop_event.is_set():
+        while not self._stop_event.is_set() and not self._shutdown_requested:
             with self._state_lock:
+                if self._stop_event.is_set() or self._shutdown_requested:
+                    break
                 if (
                     self._draining
-                    or self._shutdown_requested
                     or self._drain_event.is_set()
                     or self._reserving_strict_job_id is not None
                 ):
@@ -1161,7 +1249,12 @@ class WorkerAgent:
                 self._wait_poll(self._config.claim_poll_sec)
                 continue
 
-            if self._stop_event.is_set() or self._drain_event.is_set() or self._draining:
+            if (
+                self._stop_event.is_set()
+                or self._shutdown_requested
+                or self._drain_event.is_set()
+                or self._draining
+            ):
                 continue
 
             try:
@@ -1172,10 +1265,11 @@ class WorkerAgent:
                 )
                 transient_backoff = self._config.claim_poll_sec
             except NotFoundError:
-                try:
-                    self._register_once(telemetry=telemetry)
-                except Exception:
-                    pass
+                if not self._shutdown_requested and not self._stop_event.is_set():
+                    try:
+                        self._register_once(telemetry=telemetry)
+                    except Exception:
+                        pass
                 self._wait_poll(self._config.claim_poll_sec)
                 continue
             except Exception:
@@ -1185,11 +1279,34 @@ class WorkerAgent:
                 continue
 
             if claim.needs_strict_drain and claim.reserved_job_id:
+                if (
+                    self._shutdown_requested
+                    or self._drain_event.is_set()
+                    or self._stop_event.is_set()
+                ):
+                    break
                 self._execute_strict_reservation(claim.reserved_job_id)
                 continue
 
             if claim.job is not None:
-                self._spawn_job(claim.job, skip_strict_precheck=False)
+                if (
+                    self._shutdown_requested
+                    or self._drain_event.is_set()
+                    or self._stop_event.is_set()
+                ):
+                    self._release_unspawned_job(claim.job, reason="agent_shutdown")
+                    break
+                try:
+                    self._spawn_job(claim.job, skip_strict_precheck=False)
+                except Exception:
+                    logger.debug(
+                        "WorkerAgent(%s) spawn_job(%s) failed",
+                        self._node_id,
+                        claim.job.job_id,
+                        exc_info=True,
+                    )
+                    self._release_unspawned_job(claim.job, reason="spawn_error")
+                    self._wait_poll(transient_backoff)
                 continue
 
             sleep_sec = min(self._config.claim_poll_sec, max(0.02, float(claim.retry_after_sec)))
@@ -1197,7 +1314,7 @@ class WorkerAgent:
 
     def _wait_poll(self, timeout_sec: float) -> None:
         with self._state_lock:
-            if not self._stop_event.is_set():
+            if not self._stop_event.is_set() and not self._shutdown_requested:
                 self._state_cv.wait(timeout=max(0.01, float(timeout_sec)))
 
     def _fetch_job_min_free_mem_gb(self, job_id: str) -> float | None:
@@ -1212,12 +1329,30 @@ class WorkerAgent:
         urls: Sequence[str],
         *,
         timeout_sec: float,
+        abort_event: threading.Event | None = None,
     ) -> tuple[bool, list[str]]:
         if not urls:
             return True, []
         evictor = self._evictor
         deadline = time.monotonic() + max(0.05, float(timeout_sec))
         evicted_servers: list[str] = []
+        terminal_reasons = frozenset(
+            {
+                "http_error",
+                "invalid_url",
+                "invalid_response",
+                "server_unreachable",
+                "timeout",
+            }
+        )
+
+        def _is_aborted() -> bool:
+            return (
+                self._stop_event.is_set()
+                or self._drain_event.is_set()
+                or self._shutdown_requested
+                or (abort_event is not None and abort_event.is_set())
+            )
 
         def _classify_item(item: Any, fallback_url: str) -> tuple[str, str]:
             """Return (status, url) where status is 'unloaded' | 'not_running' | 'retry' | 'fail'."""
@@ -1228,6 +1363,8 @@ class WorkerAgent:
                     return "unloaded", url_str
                 if item.ok and state_upper == "UNREACHABLE" and item.reason == "server_not_running":
                     return "not_running", url_str
+                if item.reason in terminal_reasons:
+                    return "fail", url_str
                 if (
                     item.active_requests > 0
                     or item.reason in ("server_busy", "eviction_incomplete")
@@ -1247,16 +1384,17 @@ class WorkerAgent:
                 return "fail", url_str
             return "fail", fallback_url
 
-        # Prefer per-URL evict() so busy retries honor the shared deadline cleanly.
+        # Prefer per-URL evict() so busy retries honor the shared deadline & wake quickly on abort.
         if hasattr(evictor, "evict") and callable(evictor.evict):
             for url in urls:
                 backoff = 0.05
                 while True:
-                    if self._stop_event.is_set() or self._drain_event.is_set():
+                    if _is_aborted():
                         return False, evicted_servers
                     remaining = max(0.05, deadline - time.monotonic())
+                    slice_timeout = min(remaining, 1.0)
                     try:
-                        item = evictor.evict(url, timeout_sec=remaining)
+                        item = evictor.evict(url, timeout_sec=slice_timeout)
                     except TypeError:
                         item = evictor.evict(url)
                     except Exception:
@@ -1271,16 +1409,28 @@ class WorkerAgent:
                         break
                     if status == "fail":
                         return False, evicted_servers
+                    if _is_aborted():
+                        return False, evicted_servers
                     rem_after = deadline - time.monotonic()
                     if rem_after <= 0.0:
                         return False, evicted_servers
-                    self._wait_poll(min(backoff, rem_after))
+                    wait_for = min(backoff, rem_after)
+                    if abort_event is not None:
+                        if abort_event.wait(timeout=min(wait_for, 0.1)):
+                            return False, evicted_servers
+                    else:
+                        self._wait_poll(wait_for)
                     backoff = min(0.5, backoff * 1.5)
             return True, evicted_servers
 
+        if _is_aborted():
+            return False, []
+
         try:
             if hasattr(evictor, "evict_all") and callable(evictor.evict_all):
-                raw_results = list(evictor.evict_all(urls, timeout_sec=max(0.05, float(timeout_sec))))
+                raw_results = list(
+                    evictor.evict_all(urls, timeout_sec=max(0.05, float(timeout_sec)))
+                )
             elif callable(evictor):
                 res = evictor(urls)
                 raw_results = list(res) if isinstance(res, (list, tuple)) else [res]
@@ -1319,6 +1469,7 @@ class WorkerAgent:
             if (
                 self._stop_event.is_set()
                 or self._drain_event.is_set()
+                or self._shutdown_requested
                 or self._draining
                 or (abort_event is not None and abort_event.is_set())
             ):
@@ -1399,10 +1550,22 @@ class WorkerAgent:
         push_contended_heartbeat: bool,
     ) -> None:
         self._resume_handles(paused_handles)
+        should_mark_contended = False
         with self._state_lock:
             self._reserving_strict_job_id = None
+            if (
+                push_contended_heartbeat
+                and not self._draining
+                and not self._shutdown_requested
+                and not self._drain_event.is_set()
+                and not self._stop_event.is_set()
+            ):
+                self._strict_contended_until = (
+                    time.monotonic() + _STRICT_CONTENDED_COOLDOWN_SEC
+                )
+                should_mark_contended = True
             self._state_cv.notify_all()
-        if push_contended_heartbeat and not (self._draining or self._stop_event.is_set()):
+        if should_mark_contended:
             self._push_status_heartbeat(override_state=BurdenState.CONTENDED_EXTERNAL)
 
     def _execute_strict_reservation(self, reserved_job_id: str) -> None:
@@ -1421,7 +1584,12 @@ class WorkerAgent:
             # 1-3. Pause pausable=True CPU jobs and drain remaining non-paused jobs to 0.
             drain_deadline = time.monotonic() + self._config.strict_drain_timeout_sec
             while True:
-                if self._stop_event.is_set() or self._drain_event.is_set() or self._draining:
+                if (
+                    self._stop_event.is_set()
+                    or self._drain_event.is_set()
+                    or self._shutdown_requested
+                    or self._draining
+                ):
                     self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
                     return
 
@@ -1463,6 +1631,79 @@ class WorkerAgent:
                 self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
                 return
 
+            if (
+                self._shutdown_requested
+                or self._drain_event.is_set()
+                or self._stop_event.is_set()
+            ):
+                if claim2.job is not None:
+                    self._release_unspawned_job(claim2.job, reason="agent_shutdown")
+                self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
+                return
+
+            # P0-1 defense: if coordinator still reports needs_strict_drain while paused
+            # pausable=True CPU jobs are active, NEVER bounce back to _claim_loop and
+            # re-pause in a tight SIGSTOP/SIGCONT loop. Resume them once, wait for them
+            # to finish naturally within drain_deadline, then re-run quiescence + claim2.
+            if claim2.job is None and claim2.needs_strict_drain and paused_handles:
+                previously_paused_ids = {h.job_id for h in paused_handles}
+                self._resume_handles(paused_handles)
+                paused_handles.clear()
+
+                aborted_wait = False
+                timed_out_wait = False
+                while True:
+                    with self._state_lock:
+                        if (
+                            self._stop_event.is_set()
+                            or self._drain_event.is_set()
+                            or self._shutdown_requested
+                            or self._draining
+                        ):
+                            aborted_wait = True
+                            break
+                        if not any(jid in self._active_jobs for jid in previously_paused_ids):
+                            break
+                        rem = drain_deadline - time.monotonic()
+                        if rem <= 0.0:
+                            timed_out_wait = True
+                            break
+                        self._state_cv.wait(timeout=min(rem, 0.2))
+
+                if aborted_wait:
+                    self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
+                    return
+                if timed_out_wait:
+                    self._abort_strict_reservation(paused_handles, push_contended_heartbeat=True)
+                    return
+
+                quiesce_ok, quiet_telemetry = self._wait_for_strict_quiescence(
+                    min_free_mem_gb=min_free_mem_gb,
+                )
+                if not quiesce_ok:
+                    self._abort_strict_reservation(paused_handles, push_contended_heartbeat=True)
+                    return
+
+                try:
+                    claim2 = self._client.claim_job(
+                        self._node_id,
+                        lease_ttl_sec=self._config.lease_ttl_sec,
+                        telemetry=quiet_telemetry,
+                    )
+                except Exception:
+                    self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
+                    return
+
+                if (
+                    self._shutdown_requested
+                    or self._drain_event.is_set()
+                    or self._stop_event.is_set()
+                ):
+                    if claim2.job is not None:
+                        self._release_unspawned_job(claim2.job, reason="agent_shutdown")
+                    self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
+                    return
+
             if claim2.job is None:
                 # Reserved job was canceled, claimed elsewhere, or could not be admitted yet.
                 self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
@@ -1470,20 +1711,22 @@ class WorkerAgent:
                     self._wait_poll(min(self._config.claim_poll_sec, claim2.retry_after_sec))
                 return
 
-            # Hand ownership of paused_handles & evicted_servers to the claimed job thread.
-            handed_paused = list(paused_handles)
-            paused_handles.clear()
+            # Hand ownership of paused_handles & evicted_servers to the claimed job thread,
+            # clearing paused_handles ONLY AFTER _spawn_job succeeds.
             if _is_strict_job(claim2.job):
-                with self._state_lock:
-                    self._reserving_strict_job_id = claim2.job.job_id
-                self._spawn_job(
+                entry = self._spawn_job(
                     claim2.job,
-                    paused_handles=handed_paused,
+                    paused_handles=list(paused_handles),
                     evicted_servers=evicted_servers,
                     skip_strict_precheck=True,
                 )
+                if entry is not None:
+                    paused_handles.clear()
+                else:
+                    self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
             else:
-                self._resume_handles(handed_paused)
+                self._resume_handles(paused_handles)
+                paused_handles.clear()
                 with self._state_lock:
                     self._reserving_strict_job_id = None
                     self._state_cv.notify_all()
@@ -1563,7 +1806,7 @@ class WorkerAgent:
         paused_handles: list[RunningProcessHandle] | None = None,
         evicted_servers: list[str] | None = None,
         skip_strict_precheck: bool = False,
-    ) -> _ActiveJob:
+    ) -> _ActiveJob | None:
         entry = _ActiveJob(
             job=job,
             fencing_token=int(job.fencing_token),
@@ -1578,13 +1821,32 @@ class WorkerAgent:
             daemon=True,
         )
         entry.thread = thread
+        aborted_before_start = False
         with self._state_lock:
-            self._active_jobs[job.job_id] = entry
-            if _is_strict_job(job):
-                self._reserving_strict_job_id = job.job_id
-            self._job_threads.add(thread)
-            self._state_cv.notify_all()
-        thread.start()
+            if (
+                self._shutdown_requested
+                or self._drain_event.is_set()
+                or self._stop_event.is_set()
+            ):
+                aborted_before_start = True
+            else:
+                prev_reserving = self._reserving_strict_job_id
+                self._active_jobs[job.job_id] = entry
+                if _is_strict_job(job):
+                    self._reserving_strict_job_id = job.job_id
+                self._job_threads.add(thread)
+                try:
+                    thread.start()
+                except Exception:
+                    self._active_jobs.pop(job.job_id, None)
+                    self._job_threads.discard(thread)
+                    self._reserving_strict_job_id = prev_reserving
+                    self._state_cv.notify_all()
+                    raise
+                self._state_cv.notify_all()
+        if aborted_before_start:
+            self._release_unspawned_job(job, reason="agent_shutdown")
+            return None
         return entry
 
     def _safe_release_job(self, entry: _ActiveJob, *, reason: str) -> None:
@@ -1739,6 +2001,48 @@ class WorkerAgent:
             extra=merged_extra,
         )
 
+    def _handle_strict_precheck_failure(self, entry: _ActiveJob) -> None:
+        if entry.fencing_aborted:
+            return
+        if (
+            self._shutdown_requested
+            or self._drain_event.is_set()
+            or self._stop_event.is_set()
+        ):
+            self._safe_release_job(entry, reason="agent_shutdown")
+            return
+        if entry.cancel_requested:
+            receipt = self._assemble_receipt(
+                entry=entry,
+                exec_receipt=None,
+                state=str(JobState.CANCELLED),
+                exit_code=None,
+                failure_reason="cancelled",
+                pre_sample=None,
+                post_sample=None,
+                pre_contenders=0,
+                artifact_names=[],
+                pinned_cores=None,
+            )
+            self._safe_complete_job(
+                entry,
+                state=JobState.CANCELLED,
+                exit_code=None,
+                failure_reason="cancelled",
+                receipt=receipt,
+                artifact_ids=[],
+            )
+            return
+        with self._state_lock:
+            self._strict_contended_until = (
+                time.monotonic() + _STRICT_CONTENDED_COOLDOWN_SEC
+            )
+        self._push_status_heartbeat(
+            override_state=BurdenState.CONTENDED_EXTERNAL,
+            exclude_job_id=entry.job.job_id,
+        )
+        self._safe_release_job(entry, reason="strict_quiescence_contended")
+
     def _run_job(self, entry: _ActiveJob, *, skip_strict_precheck: bool = False) -> None:
         job = entry.job
         hb_stop = threading.Event()
@@ -1764,14 +2068,14 @@ class WorkerAgent:
                     self._reserving_strict_job_id = job.job_id
                     evict_urls = list(self._node_config.evict_server_urls)
                 evict_timeout = min(15.0, max(0.2, self._config.strict_quiesce_wait_sec))
-                evict_ok, evicted_servers = self._run_eviction(evict_urls, timeout_sec=evict_timeout)
+                evict_ok, evicted_servers = self._run_eviction(
+                    evict_urls,
+                    timeout_sec=evict_timeout,
+                    abort_event=entry.abort_event,
+                )
                 entry.evicted_servers = evicted_servers
                 if not evict_ok:
-                    self._push_status_heartbeat(
-                        override_state=BurdenState.CONTENDED_EXTERNAL,
-                        exclude_job_id=job.job_id,
-                    )
-                    self._safe_release_job(entry, reason="strict_quiescence_contended")
+                    self._handle_strict_precheck_failure(entry)
                     return
                 quiesce_ok, _ = self._wait_for_strict_quiescence(
                     min_free_mem_gb=job.min_free_mem_gb,
@@ -1779,40 +2083,18 @@ class WorkerAgent:
                     exclude_job_id=job.job_id,
                 )
                 if not quiesce_ok:
-                    if entry.fencing_aborted:
-                        return
-                    if entry.cancel_requested:
-                        receipt = self._assemble_receipt(
-                            entry=entry,
-                            exec_receipt=None,
-                            state=str(JobState.CANCELLED),
-                            exit_code=None,
-                            failure_reason="cancelled",
-                            pre_sample=None,
-                            post_sample=None,
-                            pre_contenders=0,
-                            artifact_names=[],
-                            pinned_cores=None,
-                        )
-                        self._safe_complete_job(
-                            entry,
-                            state=JobState.CANCELLED,
-                            exit_code=None,
-                            failure_reason="cancelled",
-                            receipt=receipt,
-                            artifact_ids=[],
-                        )
-                        return
-                    self._push_status_heartbeat(
-                        override_state=BurdenState.CONTENDED_EXTERNAL,
-                        exclude_job_id=job.job_id,
-                    )
-                    self._safe_release_job(entry, reason="strict_quiescence_contended")
+                    self._handle_strict_precheck_failure(entry)
                     return
+
+            if entry.fencing_aborted:
+                return
 
             # 1. Soft PGID demotion for concurrent demotable CPU jobs.
             if _job_requires_soft_demotion(job):
                 self._sync_soft_demotion()
+
+            if entry.fencing_aborted:
+                return
 
             # 2. Workspace materialization (lazy syncer for bundle; inline fast path for none).
             try:
@@ -1888,6 +2170,8 @@ class WorkerAgent:
                     and pre_sample.free_uma_gb < job.min_free_mem_gb
                     and not entry.fencing_aborted
                     and not entry.cancel_requested
+                    and not self._shutdown_requested
+                    and not self._drain_event.is_set()
                 ):
                     self._push_status_heartbeat(
                         override_state=BurdenState.PRESSURED,
@@ -1948,7 +2232,7 @@ class WorkerAgent:
                     if job.workload_class in GPU_WORKLOAD_CLASSES
                     else None
                 )
-            entry.uses_legacy_lock = bool(legacy_lock_path)
+                entry.uses_legacy_lock = bool(legacy_lock_path)
 
             cpu_threads_req = (
                 int(job.cpu_threads)
@@ -1986,10 +2270,14 @@ class WorkerAgent:
                 demotable=bool(job.demotable),
             )
 
+            with self._state_lock:
+                entry.acquiring_legacy_lock = bool(legacy_lock_path)
+
             try:
                 handle = self._executor.launch(exec_spec)
             except LegacyLockBusyError:
                 with self._state_lock:
+                    entry.acquiring_legacy_lock = False
                     self._external_flock_until = time.monotonic() + _EXTERNAL_FLOCK_COOLDOWN_SEC
                 self._push_status_heartbeat(
                     override_state=BurdenState.CONTENDED_EXTERNAL,
@@ -1999,6 +2287,8 @@ class WorkerAgent:
                 self._safe_release_job(entry, reason="external_flock_busy")
                 return
             except Exception as exc:
+                with self._state_lock:
+                    entry.acquiring_legacy_lock = False
                 post_sample = self._probe.sample_burden()
                 receipt = self._assemble_receipt(
                     entry=entry,
@@ -2024,6 +2314,7 @@ class WorkerAgent:
 
             with self._state_lock:
                 entry.handle = handle
+                entry.acquiring_legacy_lock = False
                 entry.phase = "running"
                 aborted_now = entry.abort_event.is_set()
                 fencing_now = entry.fencing_aborted
@@ -2147,6 +2438,7 @@ class WorkerAgent:
                     pass
 
             with self._state_lock:
+                entry.acquiring_legacy_lock = False
                 entry.phase = "finishing"
                 paused_to_resume = list(entry.paused_handles)
                 entry.paused_handles.clear()
@@ -2194,20 +2486,19 @@ def _validate_service_args(
     return args
 
 
-def _systemd_escape_arg(arg: str) -> str:
+def _systemd_escape_arg(arg: str, *, escape_dollar: bool = True) -> str:
     escaped = arg.replace("%", "%%")
+    special_chars = ('"', "'", "\\", "$", ";") if escape_dollar else ('"', "'", "\\", ";")
     needs_quotes = (
         not escaped
         or any(ch.isspace() for ch in escaped)
-        or any(ch in escaped for ch in ('"', "'", "\\", "$", ";"))
+        or any(ch in escaped for ch in special_chars)
     )
     if not needs_quotes:
         return escaped
-    quoted = (
-        escaped.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("$", "$$")
-    )
+    quoted = escaped.replace("\\", "\\\\").replace('"', '\\"')
+    if escape_dollar:
+        quoted = quoted.replace("$", "$$")
     return f'"{quoted}"'
 
 
@@ -2260,7 +2551,15 @@ def render_systemd_unit(
 ) -> str:
     """Render a rootless ``systemd --user`` service unit (no negative OOMScoreAdjust)."""
     args = _validate_service_args(role=role, program_args=program_args)
-    resolved_state = Path(os.path.realpath(os.fspath(state_dir)))
+    raw_state = os.fspath(state_dir)
+    if isinstance(raw_state, bytes):
+        raw_state = os.fsdecode(raw_state)
+    if any(ch in raw_state for ch in ("\r", "\n", "\x00")):
+        raise ValidationError("state_dir contains forbidden control characters")
+    resolved_state = Path(os.path.realpath(raw_state))
+    resolved_state_str = str(resolved_state)
+    if any(ch in resolved_state_str for ch in ("\r", "\n", "\x00")):
+        raise ValidationError("state_dir contains forbidden control characters")
     resolved_desc = (
         description.strip()
         if isinstance(description, str) and description.strip()
@@ -2270,8 +2569,11 @@ def render_systemd_unit(
         raise ValidationError("description contains forbidden control characters")
 
     exec_start = " ".join(_systemd_escape_arg(a) for a in args)
-    state_escaped = _systemd_escape_arg(str(resolved_state))
-    env_state_escaped = _systemd_escape_arg(f"FAST_WORKER_STATE_DIR={resolved_state}")
+    working_dir = resolved_state_str.replace("%", "%%")
+    env_state_escaped = _systemd_escape_arg(
+        f"FAST_WORKER_STATE_DIR={resolved_state_str}",
+        escape_dollar=False,
+    )
     lines = [
         "[Unit]",
         f"Description={resolved_desc}",
@@ -2280,7 +2582,7 @@ def render_systemd_unit(
         "",
         "[Service]",
         "Type=simple",
-        f"WorkingDirectory={state_escaped}",
+        f"WorkingDirectory={working_dir}",
         f"Environment={env_state_escaped}",
         f"ExecStart={exec_start}",
         "Restart=on-failure",
