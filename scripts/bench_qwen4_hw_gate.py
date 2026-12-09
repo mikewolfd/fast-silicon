@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import json
@@ -457,9 +456,11 @@ def evaluate_gate(receipt):
 
 
 @contextmanager
-def _serialized(directory):
-    with (directory / "qwen4-hardware.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+def _serialized(directory=None):
+    del directory
+    from fast_shared.bench import gpu_validation_lock
+
+    with gpu_validation_lock(label="qwen4_hw_gate"):
         yield
 
 

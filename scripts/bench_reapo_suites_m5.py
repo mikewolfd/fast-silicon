@@ -1,7 +1,7 @@
 """Base M5 & CPU-smoke runner for REAPO-2 (fs-c6fv) and REAPO-3 (fs-uwxb).
 
 Zero top-level MLX imports. Heavy MLX/GPU models are lazily imported solely under
-`--mode eval-baseline`, serialized under `/private/tmp/m4_gpu_validation.lock`
+`--mode eval-baseline`, serialized under `/tmp/m4_gpu_validation.lock`
 honoring both `M4_GPU_LOCK_HELD` and `FAST_SILICON_GPU_LOCK_HELD`.
 """
 
@@ -48,40 +48,16 @@ DEFAULT_CONFIG_PATHS: dict[str, Path] = {
     "reapo3": REPO_ROOT / "configs" / "reapo" / "reapo3_decision_suites.json",
 }
 DEFAULT_CACHE_DIR = Path("~/.cache/fast-silicon/outcome-benchmarks")
-_LOCK_PATH = "/private/tmp/m4_gpu_validation.lock"
+_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
 
 
 @contextmanager
 def _gpu_validation_lock() -> Iterator[None]:
-    """Serialize heavy GPU workloads via flock while honoring parent GPU-lock env vars."""
-    if os.environ.get("M4_GPU_LOCK_HELD") == "1" or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1":
-        yield
-        return
-    import fcntl
+    """Serialize heavy GPU workloads via `gpu_validation_lock` while honoring parent GPU-lock env vars."""
+    from fast_shared.bench import gpu_validation_lock
 
-    fd = os.open(_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        prev_m4 = os.environ.get("M4_GPU_LOCK_HELD")
-        prev_fs = os.environ.get("FAST_SILICON_GPU_LOCK_HELD")
-        os.environ["M4_GPU_LOCK_HELD"] = "1"
-        os.environ["FAST_SILICON_GPU_LOCK_HELD"] = "1"
-        try:
-            yield
-        finally:
-            if prev_m4 is None:
-                os.environ.pop("M4_GPU_LOCK_HELD", None)
-            else:
-                os.environ["M4_GPU_LOCK_HELD"] = prev_m4
-            if prev_fs is None:
-                os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
-            else:
-                os.environ["FAST_SILICON_GPU_LOCK_HELD"] = prev_fs
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+    with gpu_validation_lock(lock_path=_LOCK_PATH, label="bench_reapo_suites_m5"):
+        yield
 
 
 def _atomic_write_json(path: Path, payload: Any) -> Path:

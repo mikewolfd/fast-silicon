@@ -76,6 +76,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "acquire_hw_lock": ("._common", "acquire_hw_lock"),
     "align_oos_probabilities": (".calibration", "align_oos_probabilities"),
     "align_token_logprobs_to_fields": (".review_queue", "align_token_logprobs_to_fields"),
+    "analyze_c1_slice": (".calibration", "analyze_c1_slice"),
     "analyze_date_role_conflict": (".review_queue", "analyze_date_role_conflict"),
     "apply_multiclass_temperature": (".calibration", "apply_multiclass_temperature"),
     "apply_oos_decision": (".calibration", "apply_oos_decision"),
@@ -95,6 +96,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "detect_cohesive_single_container": (".packet_detector", "detect_cohesive_single_container"),
     "detect_packet_boundaries": (".packet_detector", "detect_packet_boundaries"),
     "encode_kev_questions": (".kev_mlx", "encode_kev_questions"),
+    "exact_mcnemar_p": (".calibration", "exact_mcnemar_p"),
     "explain_tail_clusters": (".tail_triage", "explain_tail_clusters"),
     "extract_constraints": (".constraints", "extract_constraints"),
     "extract_page_number": (".packet_detector", "extract_page_number"),
@@ -131,6 +133,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "strip_invisible": (".packet_detector", "strip_invisible"),
     "triage_review_queue": (".review_queue", "triage_review_queue"),
     "triage_tail_items": (".tail_triage", "triage_tail_items"),
+    "wilson_ci95": (".calibration", "wilson_ci95"),
 }
 
 
@@ -205,6 +208,7 @@ __all__ = [
     "acquire_hw_lock",
     "align_oos_probabilities",
     "align_token_logprobs_to_fields",
+    "analyze_c1_slice",
     "analyze_date_role_conflict",
     "apply_multiclass_temperature",
     "apply_oos_decision",
@@ -225,6 +229,7 @@ __all__ = [
     "detect_packet_boundaries",
     "encode_kev_questions",
     "ensure_laya_dylib",
+    "exact_mcnemar_p",
     "explain_tail_clusters",
     "extract_constraints",
     "extract_page_number",
@@ -267,4 +272,5 @@ __all__ = [
     "strip_invisible",
     "triage_review_queue",
     "triage_tail_items",
+    "wilson_ci95",
 ]

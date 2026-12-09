@@ -66,6 +66,7 @@ from fast_shared.bench import (  # noqa: E402
     check_system_quiescence,
     collect_env_telemetry,
     get_unified_memory_footprint,
+    gpu_validation_lock,
     run_isolated_json_worker,
     wired_limit,
     write_worker_json,
@@ -121,28 +122,8 @@ def resolve_pkg_home(pkg_name: str, env_var: str) -> Path:
 
 @contextmanager
 def _hw_lock() -> Iterator[None]:
-    if os.environ.get("M4_GPU_LOCK_HELD") == "1":
+    with gpu_validation_lock(lock_path=_LOCK_PATH, label="benchmark_capabilities"):
         yield
-        return
-    import fcntl
-
-    fd = os.open(_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        prev = os.environ.get("M4_GPU_LOCK_HELD")
-        os.environ["M4_GPU_LOCK_HELD"] = "1"
-        try:
-            yield
-        finally:
-            if prev is None:
-                os.environ.pop("M4_GPU_LOCK_HELD", None)
-            else:
-                os.environ["M4_GPU_LOCK_HELD"] = prev
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 # ---------------------------------------------------------------------------

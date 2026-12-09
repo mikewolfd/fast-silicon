@@ -8,7 +8,7 @@ from html import escape as html_escape
 from html.parser import HTMLParser
 import math
 import re
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 from .preprocess import rotate_box_normalized
 from .types import OCRBox, OCRLine
@@ -2334,3 +2334,115 @@ def recover_truncated_table_amounts(
         "qa_ok_after": bool(after.ok),
         "subtotals_verified_after": int(after.subtotals_verified),
     }
+
+
+def summarize_html_tables(text: str) -> dict[str, Any]:
+    """Summarize parsed HTML/GFM table structure, vertical-split signature, and `table_qa` status."""
+    tables = parse_tables_from_text(text)
+    report = audit_table_alignment(text)
+
+    shapes: list[dict[str, Any]] = []
+    issue_counts: dict[str, int] = {}
+    for iss in report.issues:
+        issue_counts[iss.kind] = issue_counts.get(iss.kind, 0) + 1
+
+    missing_amt_by_tbl: dict[int, int] = {}
+    for iss in report.issues:
+        if iss.kind == "detail_missing_amount":
+            missing_amt_by_tbl[iss.table_index] = missing_amt_by_tbl.get(iss.table_index, 0) + 1
+
+    wide_missing_tables = 0
+    narrow_money_fragments = 0
+    html_table_count = 0
+
+    for idx, tbl in enumerate(tables):
+        if tbl.source_format == "html":
+            html_table_count += 1
+        n_rows = len(tbl.rows)
+        n_cols = len(tbl.rows[0]) if n_rows > 0 else 0
+        data_rows = tbl.rows[tbl.header_row_count :] if tbl.header_row_count < n_rows else tbl.rows
+        money_rows = sum(
+            1
+            for r in data_rows
+            if any(parse_money_value(c) is not None for c in r)
+        )
+        miss_rows = int(missing_amt_by_tbl.get(idx, 0))
+        shapes.append(
+            {
+                "table_index": idx,
+                "format": tbl.source_format,
+                "rows": n_rows,
+                "cols": n_cols,
+                "header_rows": int(tbl.header_row_count),
+                "money_rows": int(money_rows),
+                "detail_missing_amount_rows": miss_rows,
+            }
+        )
+        if n_cols >= 4 and miss_rows >= 2:
+            wide_missing_tables += 1
+        if 1 <= n_cols <= 3 and money_rows >= 2:
+            narrow_money_fragments += 1
+
+    split_issues = detect_vertical_split_tables(text)
+    has_vertical_split = bool(
+        split_issues
+        or (
+            len(tables) >= 2
+            and narrow_money_fragments >= 1
+            and (
+                wide_missing_tables >= 1
+                or any(s["cols"] >= 4 and s["money_rows"] == 0 and s["rows"] >= 3 for s in shapes)
+            )
+        )
+    )
+    return {
+        "table_count": len(tables),
+        "html_table_count": html_table_count,
+        "table_shapes": shapes,
+        "wide_missing_tables": wide_missing_tables,
+        "narrow_money_fragments": narrow_money_fragments,
+        "has_vertical_split": has_vertical_split,
+        "detector_split_count": len(split_issues),
+        "qa_ok": bool(report.ok),
+        "qa_issue_count": len(report.issues),
+        "qa_issue_counts": issue_counts,
+        "subtotals_verified": int(report.subtotals_verified),
+        "horizontal_rows_verified": int(report.horizontal_rows_verified),
+    }
+
+
+def compare_token_traces(
+    ref_ids: Sequence[int],
+    cand_ids: Sequence[int],
+    *,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
+    context_window: int = 12,
+) -> dict[str, Any]:
+    """Compare two generated token-ID traces and locate the exact first divergent token index."""
+    ref = [int(t) for t in ref_ids]
+    cand = [int(t) for t in cand_ids]
+    min_len = min(len(ref), len(cand))
+    first_diff: int | None = None
+    for idx in range(min_len):
+        if ref[idx] != cand[idx]:
+            first_diff = idx
+            break
+    if first_diff is None and len(ref) != len(cand):
+        first_diff = min_len
+
+    out: dict[str, Any] = {
+        "exact_match": first_diff is None,
+        "ref_len": len(ref),
+        "cand_len": len(cand),
+        "common_prefix_len": len(ref) if first_diff is None else first_diff,
+        "first_divergent_index": first_diff,
+        "ref_token": (ref[first_diff] if (first_diff is not None and first_diff < len(ref)) else None),
+        "cand_token": (cand[first_diff] if (first_diff is not None and first_diff < len(cand)) else None),
+    }
+    if first_diff is not None and decode_fn is not None:
+        win = max(1, int(context_window))
+        pre_s = max(0, first_diff - win)
+        out["prefix_tail"] = decode_fn(ref[pre_s:first_diff])
+        out["ref_snippet"] = decode_fn(ref[first_diff : min(len(ref), first_diff + win)])
+        out["cand_snippet"] = decode_fn(cand[first_diff : min(len(cand), first_diff + win)])
+    return out

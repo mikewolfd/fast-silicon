@@ -3734,48 +3734,53 @@ def test_in_domain_skewed_log_odds_symmetry_routing_coverage_and_subset_warning(
     assert runner._measure(r_prof, r_rows, r_scores, ["bill", "ship"])["answered"] == 4
 
 
-def test_probe_decision_redteam_m5_analyze_c1_slice_cpu(tmp_path, capsys):
-    probe = _load_script("test_probe_redteam", "probe_decision_redteam_m5.py")
-    sky = tmp_path / "sky.jsonl"
-    gen = tmp_path / "gen.jsonl"
+def test_calibration_analyze_c1_slice_cpu():
+    import fast_decision_models as fdm
+    from fast_decision_models.calibration import analyze_c1_slice, exact_mcnemar_p, wilson_ci95
+
+    assert fdm.analyze_c1_slice is analyze_c1_slice
+    assert fdm.exact_mcnemar_p is exact_mcnemar_p
+    assert fdm.wilson_ci95 is wilson_ci95
+
+    lo, hi = wilson_ci95(2, 2)
+    assert 0.0 < lo < hi <= 1.0
+    assert wilson_ci95(0, 0) == (0.0, 1.0)
+    assert exact_mcnemar_p(0, 0) == pytest.approx(1.0)
+    assert exact_mcnemar_p(1, 0) == pytest.approx(1.0)
+    assert exact_mcnemar_p(10, 0) < 0.01
+
     # Item 0: both untruncated, both right
     # Item 1: both untruncated, sky right / gen wrong
     # Item 2: gen truncated (even though sky right / gen wrong) -> excluded from untruncated_intersection
-    sky_rows = [
-        {"id": "0", "correct": True, "truncated": False},
-        {"id": "1", "correct": True, "truncated": False},
-        {"id": "2", "correct": True, "truncated": False},
-    ]
-    gen_rows = [
-        {"id": "0", "correct": True, "context_truncated": False},
-        {"id": "1", "correct": False, "context_truncated": False},
-        {"id": "2", "correct": False, "context_truncated": True},
-    ]
-    sky.write_text("".join(json.dumps(r) + "\n" for r in sky_rows))
-    gen.write_text("".join(json.dumps(r) + "\n" for r in gen_rows))
-    assert probe.main(["analyze-c1-slice", "--skywork-jsonl", str(sky), "--genrm-jsonl", str(gen)]) == 0
-    rep = json.loads(capsys.readouterr().out)
+    sky_rows = {
+        "0": {"id": "0", "correct": True, "truncated": False},
+        "1": {"id": "1", "correct": True, "truncated": False},
+        "2": {"id": "2", "correct": True, "truncated": False},
+    }
+    gen_rows = {
+        "0": {"id": "0", "correct": True, "context_truncated": False},
+        "1": {"id": "1", "correct": False, "context_truncated": False},
+        "2": {"id": "2", "correct": False, "context_truncated": True},
+    }
+    rep = analyze_c1_slice(sky_rows, gen_rows)
     assert rep["all_shared"]["n"] == 3 and rep["genrm_truncated"] == 1
     assert rep["untruncated_intersection"]["n"] == 2
     assert rep["untruncated_intersection"]["skywork_only"] == 1
     assert rep["untruncated_intersection"]["exact_mcnemar_p"] == pytest.approx(1.0)
     assert rep["truncated_only"]["n"] == 1 and rep["truncated_only"]["skywork_only"] == 1
 
-    # Wrapped {"items": [...]} C1 format with pick/gold, possibly_cropped, truncated_candidates, and subsets.
-    sky_json = tmp_path / "sky.json"
-    gen_json = tmp_path / "gen.json"
-    sky_json.write_text(json.dumps({"items": [
-        {"id": "a", "subset": "Fact", "gold": 1, "pick": 1, "truncated_candidates": 0},
-        {"id": "b", "subset": "Fact", "gold": 0, "pick": 1, "truncated_candidates": 2},
-        {"id": "c", "subset": "Safety", "gold": 1, "pick": 1, "truncated_candidates": 0},
-    ]}))
-    gen_json.write_text(json.dumps({"items": [
-        {"id": "a", "subset": "Fact", "gold": 1, "pick": 0, "possibly_cropped": False},
-        {"id": "b", "subset": "Fact", "gold": 0, "pick": 0, "possibly_cropped": True},
-        {"id": "c", "subset": "Safety", "gold": 1, "pick": 1, "possibly_cropped": True},
-    ]}))
-    assert probe.main(["analyze-c1-slice", "--skywork-jsonl", str(sky_json), "--genrm-jsonl", str(gen_json)]) == 0
-    rep2 = json.loads(capsys.readouterr().out)
+    # C1 row records with pick/gold, possibly_cropped, truncated_candidates, and subsets.
+    sky_sub = {
+        "a": {"id": "a", "subset": "Fact", "gold": 1, "pick": 1, "truncated_candidates": 0},
+        "b": {"id": "b", "subset": "Fact", "gold": 0, "pick": 1, "truncated_candidates": 2},
+        "c": {"id": "c", "subset": "Safety", "gold": 1, "pick": 1, "truncated_candidates": 0},
+    }
+    gen_sub = {
+        "a": {"id": "a", "subset": "Fact", "gold": 1, "pick": 0, "possibly_cropped": False},
+        "b": {"id": "b", "subset": "Fact", "gold": 0, "pick": 0, "possibly_cropped": True},
+        "c": {"id": "c", "subset": "Safety", "gold": 1, "pick": 1, "possibly_cropped": True},
+    }
+    rep2 = analyze_c1_slice(sky_sub, gen_sub)
     assert rep2["all_shared"]["n"] == 3
     assert rep2["skywork_truncated"] == 1 and rep2["genrm_truncated"] == 2
     assert rep2["untruncated_intersection"]["n"] == 1
@@ -3784,6 +3789,58 @@ def test_probe_decision_redteam_m5_analyze_c1_slice_cpu(tmp_path, capsys):
     assert rep2["all_shared"]["by_subset"]["Fact"]["n"] == 2
     assert rep2["all_shared"]["by_subset"]["Safety"]["n"] == 1
     assert rep2["untruncated_intersection"]["by_subset"]["Fact"]["skywork_acc"] == pytest.approx(1.0)
+
+
+def test_unified_gpu_validation_lock_wrappers_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fast_shared.bench as bench_mod
+
+    shared_lock = tmp_path / "shared_gpu_validation.lock"
+    monkeypatch.setattr(bench_mod, "DEFAULT_GPU_LOCK_PATH", str(shared_lock))
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
+
+    # 1. bench_qwen4_hw_gate._serialized routes to shared DEFAULT_GPU_LOCK_PATH (never artifacts/qwen4-hardware.lock).
+    q4_gate = _load_script("test_w11_q4_gate_lock", "bench_qwen4_hw_gate.py")
+    with q4_gate._serialized(tmp_path):
+        assert shared_lock.exists()
+        assert not (tmp_path / "qwen4-hardware.lock").exists()
+        assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+        with q4_gate._serialized(tmp_path):
+            assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+    assert "M4_GPU_LOCK_HELD" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
+
+    # 2. All 4 preserved wrapper names delegate to gpu_validation_lock and support re-entrancy.
+    pplx_spec = importlib.util.spec_from_file_location(
+        "test_w11_pplx_bench_lock",
+        _REPO_ROOT / "packages" / "fast-pplx" / "scripts" / "benchmark.py",
+    )
+    assert pplx_spec is not None and pplx_spec.loader is not None
+    pplx_mod = importlib.util.module_from_spec(pplx_spec)
+    sys.modules["test_w11_pplx_bench_lock"] = pplx_mod
+    pplx_spec.loader.exec_module(pplx_mod)
+
+    wrappers = [
+        (_load_script("test_w11_cap_lock", "benchmark_capabilities.py"), "_hw_lock"),
+        (_load_script("test_w11_mono_lock", "benchmark_monorepo.py"), "_hw_lock"),
+        (_load_script("test_w11_reapo_lock", "bench_reapo_suites_m5.py"), "_gpu_validation_lock"),
+        (pplx_mod, "_hw_lock"),
+    ]
+    for mod, attr in wrappers:
+        assert os.path.realpath(mod._LOCK_PATH) == os.path.realpath("/tmp/m4_gpu_validation.lock")
+        monkeypatch.setattr(mod, "_LOCK_PATH", str(shared_lock))
+        lock_fn = getattr(mod, attr)
+        with lock_fn():
+            assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+            assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+            with lock_fn():
+                assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        assert "M4_GPU_LOCK_HELD" not in os.environ
+        assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+        assert "FAST_SILICON_GPU_LOCK_PATH" not in os.environ
 
 
 def test_in_domain_fit_is_independent_of_test_scores_and_input_order(tmp_path):

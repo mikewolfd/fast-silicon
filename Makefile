@@ -40,7 +40,7 @@ guard:
 		packages/fast-gemma4/src packages/fast-gemma4/tests packages/fast-gemma4/scripts \
 		packages/fast-gpt-oss/src packages/fast-gpt-oss/tests \
 		packages/fast-pplx/src packages/fast-pplx/tests packages/fast-pplx/scripts \
-		packages/fast-qwen3/src packages/fast-qwen3/tests packages/fast-qwen3/scripts \
+		packages/fast-qwen3/src packages/fast-qwen3/tests \
 		packages/fast-qwen4/src packages/fast-qwen4/tests \
 		packages/fast-ocr/src packages/fast-ocr/tests \
 		packages/fast-decision-models/src packages/fast-decision-models/tests packages/fast-decision-models/scripts \

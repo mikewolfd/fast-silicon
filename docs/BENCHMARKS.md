@@ -649,8 +649,8 @@ See also the [Category 5 & Gov-Doc OCR benchmark guide](../packages/fast-ocr/doc
 ### 5. `fast-qwen3` & `v2.5` Long-Context / Multi-Vector Benchmarks
 
 ```bash
-# Interleaved ABBA speed & footprint sweep on Qwen3.5 presets
-.venv/bin/python packages/fast-qwen3/scripts/benchmark.py --presets 4b,0.8b-bf16,9b-optiq --rounds 2
+# Pinned hardest text & long-context gauntlet on fast-qwen3
+.venv/bin/python scripts/benchmark_hardest.py --packages fast-qwen3 --text-2m
 
 # Qwen3.5 Category-4 outcomes with QuaRot 4-bit KV or 9B native MTP drafter
 .venv/bin/python scripts/benchmark_outcomes.py run --tier tier1 --packages fast-qwen3 \

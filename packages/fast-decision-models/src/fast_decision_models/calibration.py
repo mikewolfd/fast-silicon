@@ -1754,16 +1754,155 @@ class DecisionCascadeScorer:
         self.close()
 
 
+def wilson_ci95(hits: int, total: int, z: float = 1.959963984540054) -> tuple[float, float]:
+    """Return 95% Wilson confidence interval ``(low, high)`` in [0, 1]."""
+    if total <= 0:
+        return 0.0, 1.0
+    p = hits / total
+    denom = 1.0 + (z * z) / total
+    center = (p + (z * z) / (2.0 * total)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * total)) / total)) / denom
+    return max(0.0, center - half), min(1.0, center + half)
+
+
+def exact_mcnemar_p(b_only: int, c_only: int) -> float:
+    """Two-sided exact McNemar binomial p-value for paired discordant counts ``(b_only, c_only)``."""
+    n = int(b_only) + int(c_only)
+    if n <= 0:
+        return 1.0
+    k = min(int(b_only), int(c_only))
+    lg_n1 = math.lgamma(n + 1)
+    log_half_n = n * math.log(0.5)
+    log_terms = [lg_n1 - math.lgamma(j + 1) - math.lgamma(n - j + 1) + log_half_n for j in range(k + 1)]
+    max_lt = max(log_terms)
+    tail = math.exp(max_lt) * sum(math.exp(lt - max_lt) for lt in log_terms)
+    return min(1.0, 2.0 * tail)
+
+
+def _extract_correct(row: Mapping[str, Any]) -> bool:
+    for key in ("correct", "is_correct", "hit"):
+        if key in row and row[key] is not None:
+            return bool(row[key])
+    if row.get("pick") is not None and row.get("gold") is not None:
+        return row["pick"] == row["gold"]
+    raise KeyError(f"No correctness key or pick/gold pair present in row {row!r}")
+
+
+def _extract_truncated(row: Mapping[str, Any], flags: Sequence[str]) -> bool:
+    for key in flags:
+        val = row.get(key)
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            if val:
+                return True
+        elif isinstance(val, (int, float)):
+            if val > 0:
+                return True
+        elif val:
+            return True
+    return False
+
+
+def analyze_c1_slice(
+    skywork_rows: Mapping[str, Mapping[str, Any]],
+    genrm_rows: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute paired Skywork vs GenRM comparison on all shared items and on the untruncated intersection."""
+    shared_ids = sorted(skywork_rows.keys() & genrm_rows.keys())
+    if not shared_ids:
+        raise ValueError("No overlapping item IDs between Skywork and GenRM inputs.")
+
+    has_subsets = any(
+        isinstance((skywork_rows[i].get("subset") or genrm_rows[i].get("subset")), str)
+        and str(skywork_rows[i].get("subset") or genrm_rows[i].get("subset")).strip()
+        for i in shared_ids
+    )
+
+    def _summarize(ids: Sequence[str], *, include_subsets: bool = False) -> dict[str, Any]:
+        n = len(ids)
+        sky_hits = 0
+        gen_hits = 0
+        sky_only = 0
+        gen_only = 0
+        by_sub_ids: dict[str, list[str]] = {}
+        for ident in ids:
+            s_ok = _extract_correct(skywork_rows[ident])
+            g_ok = _extract_correct(genrm_rows[ident])
+            sky_hits += int(s_ok)
+            gen_hits += int(g_ok)
+            if s_ok and not g_ok:
+                sky_only += 1
+            elif g_ok and not s_ok:
+                gen_only += 1
+            if include_subsets and has_subsets:
+                sub = skywork_rows[ident].get("subset") or genrm_rows[ident].get("subset")
+                if isinstance(sub, str) and sub.strip():
+                    by_sub_ids.setdefault(sub.strip(), []).append(ident)
+        sky_acc = (sky_hits / n) if n else None
+        gen_acc = (gen_hits / n) if n else None
+        summary: dict[str, Any] = {
+            "n": n,
+            "skywork_correct": sky_hits,
+            "skywork_acc": sky_acc,
+            "skywork_wilson95": list(wilson_ci95(sky_hits, n)) if n else None,
+            "genrm_correct": gen_hits,
+            "genrm_acc": gen_acc,
+            "genrm_wilson95": list(wilson_ci95(gen_hits, n)) if n else None,
+            "paired_diff": (sky_acc - gen_acc) if (sky_acc is not None and gen_acc is not None) else None,
+            "skywork_only": sky_only,
+            "genrm_only": gen_only,
+            "exact_mcnemar_p": exact_mcnemar_p(sky_only, gen_only),
+        }
+        if include_subsets and by_sub_ids:
+            summary["by_subset"] = {k: _summarize(v) for k, v in sorted(by_sub_ids.items())}
+        return summary
+
+    trunc_flags = (
+        "truncated",
+        "is_truncated",
+        "context_truncated",
+        "input_truncated",
+        "prompt_truncated",
+        "cand_truncated",
+        "possibly_cropped",
+        "truncated_candidates",
+    )
+    untruncated_ids: list[str] = []
+    truncated_ids: list[str] = []
+    sky_trunc = 0
+    gen_trunc = 0
+    for ident in shared_ids:
+        st = _extract_truncated(skywork_rows[ident], trunc_flags)
+        gt = _extract_truncated(genrm_rows[ident], trunc_flags)
+        sky_trunc += int(st)
+        gen_trunc += int(gt)
+        if not st and not gt:
+            untruncated_ids.append(ident)
+        else:
+            truncated_ids.append(ident)
+
+    return {
+        "all_shared": _summarize(shared_ids, include_subsets=True),
+        "skywork_truncated": sky_trunc,
+        "genrm_truncated": gen_trunc,
+        "untruncated_intersection": _summarize(untruncated_ids, include_subsets=True),
+        "truncated_only": _summarize(truncated_ids, include_subsets=True),
+    }
+
+
 __all__ = [
     "CalibrationProfile",
     "Decision",
     "DecisionCascadeScorer",
     "align_oos_probabilities",
+    "analyze_c1_slice",
     "apply_multiclass_temperature",
     "apply_oos_decision",
     "apply_platt_scaling",
     "apply_two_level_temperature",
     "check_probability_validity",
+    "exact_mcnemar_p",
     "fit_calibrated_profile",
     "fit_conformal_margin",
     "fit_multiclass_temperature",
@@ -1775,4 +1914,5 @@ __all__ = [
     "fit_soft_multiclass_temperature",
     "fit_two_level_temperature",
     "stratified_kfold_indices",
+    "wilson_ci95",
 ]

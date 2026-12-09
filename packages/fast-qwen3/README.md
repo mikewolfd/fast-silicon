@@ -45,7 +45,7 @@ with FastQwen3Engine(model_dir="4b") as engine:
 .venv/bin/fast-qwen3 generate --model-dir 4b "Summarize silicon photonics in JSON" \
   --schema '{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}'
 .venv/bin/fast-qwen3 serve --model-dir 4b --host 127.0.0.1 --port 8080
-.venv/bin/python packages/fast-qwen3/scripts/benchmark.py --presets 4b,0.8b-bf16 --rounds 2
+.venv/bin/python scripts/benchmark_hardest.py --packages fast-qwen3 --text-2m
 ```
 
 ## Benchmark highlights
