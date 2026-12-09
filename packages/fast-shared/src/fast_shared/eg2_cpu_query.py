@@ -2156,9 +2156,9 @@ struct AlignedBuf {
         clear();
         if (n == 0) return;
         size_t bytes = n * sizeof(T);
-        if (bytes < 64) bytes = 64;
+        if (bytes < 128) bytes = 128;
         void* p = nullptr;
-        if (posix_memalign(&p, 64, bytes) != 0 || !p) {
+        if (posix_memalign(&p, 128, bytes) != 0 || !p) {
             std::abort();
         }
         ptr = static_cast<T*>(p);
@@ -2408,21 +2408,59 @@ struct Eg2Model {
         }
     }
 
-    uint64_t est_ws_bytes(int cap_s, bool for_acc, int eff_threads) const {
+    struct WsGroupBytes {
+        uint64_t tok = 0;
+        uint64_t acc = 0;
+        uint64_t sdpa = 0;
+        uint64_t pooled = 0;
+        uint64_t proj = 0;
+
+        uint64_t total() const { return tok + acc + sdpa + pooled + proj; }
+    };
+
+    WsGroupBytes want_ws_groups(int cap_s, bool for_acc, int eff_threads) const {
         const uint64_t s = static_cast<uint64_t>(cap_s > 0 ? cap_s : 1);
         const int nt = (eff_threads > 0) ? eff_threads : 1;
-        uint64_t sdpa_extra = 0ULL;
-        if (for_acc) {
-            const uint64_t sdpa_rows = static_cast<uint64_t>((nt > num_q_heads) ? nt : num_q_heads);
-            const uint64_t sdpa_stride = (s + 15ULL) & ~15ULL;
-            const uint64_t base_sdpa = static_cast<uint64_t>(num_q_heads) * s;
-            const uint64_t need_sdpa = sdpa_rows * sdpa_stride;
-            if (need_sdpa > base_sdpa) sdpa_extra = (need_sdpa - base_sdpa) * sizeof(float);
-        }
+        const uint64_t sdpa_base_per_s = static_cast<uint64_t>(num_q_heads) * sizeof(float);
+        const uint64_t tok_per_s = (ws_bytes_per_tok > sdpa_base_per_s)
+            ? (ws_bytes_per_tok - sdpa_base_per_s)
+            : 0ULL;
+        const uint64_t sdpa_rows = for_acc
+            ? static_cast<uint64_t>((nt > num_q_heads) ? nt : num_q_heads)
+            : static_cast<uint64_t>(num_q_heads);
+        // Pad per-thread SDPA scratch stride to 32 floats (128B Apple Silicon cache line).
+        const uint64_t sdpa_stride = for_acc ? ((s + 31ULL) & ~31ULL) : s;
         const uint64_t pool_rows = for_acc ? static_cast<uint64_t>(nt) : 1ULL;
-        const uint64_t fixed = pool_rows * static_cast<uint64_t>(H + E) * sizeof(float);
-        const uint64_t acc_buf = for_acc ? (static_cast<uint64_t>(acc_dequant_floats) * sizeof(float)) : 0ULL;
-        return ws_bytes_per_tok * s + sdpa_extra + fixed + acc_buf;
+        WsGroupBytes g;
+        g.tok = tok_per_s * s;
+        g.acc = for_acc ? (static_cast<uint64_t>(acc_dequant_floats) * sizeof(float)) : 0ULL;
+        g.sdpa = sdpa_rows * sdpa_stride * sizeof(float);
+        g.pooled = pool_rows * static_cast<uint64_t>(H) * sizeof(float);
+        g.proj = pool_rows * static_cast<uint64_t>(E) * sizeof(float);
+        return g;
+    }
+
+    static uint64_t post_resize_ws_bytes(const Eg2Workspace* cur, const WsGroupBytes& want) {
+#if EG2_USE_ACCELERATE_AMX
+        const uint64_t cur_acc = cur->acc_dequant_f32.bytes();
+#else
+        const uint64_t cur_acc = 0ULL;
+#endif
+        const uint64_t cur_sdpa = cur->sdpa_scores.bytes();
+        const uint64_t cur_pooled = cur->pooled.bytes();
+        const uint64_t cur_proj = cur->proj.bytes();
+        const uint64_t cur_total = cur->bytes();
+        const uint64_t cur_non_tok = cur_acc + cur_sdpa + cur_pooled + cur_proj;
+        const uint64_t cur_tok = (cur_total > cur_non_tok) ? (cur_total - cur_non_tok) : 0ULL;
+        return std::max(cur_tok, want.tok)
+             + std::max(cur_acc, want.acc)
+             + std::max(cur_sdpa, want.sdpa)
+             + std::max(cur_pooled, want.pooled)
+             + std::max(cur_proj, want.proj);
+    }
+
+    uint64_t est_ws_bytes(int cap_s, bool for_acc, int eff_threads) const {
+        return want_ws_groups(cap_s, for_acc, eff_threads).total();
     }
 
     // Caller must hold ws_mu; evicted workspaces are pushed to to_delete and freed outside the lock.
@@ -2445,17 +2483,30 @@ struct Eg2Model {
         }
     }
 
-    // Caller must hold ws_mu. Pops the best reusable workspace from free_ws that fits the budget.
-    Eg2Workspace* pop_free_ws_locked(int want_s, bool for_acc, uint64_t need_bytes, uint64_t* out_picked_bytes) {
-        *out_picked_bytes = 0ULL;
+    // Caller must hold ws_mu. Pops the best reusable workspace from free_ws whose exact post-resize
+    // footprint (accounting for monotonic AlignedBuf retention across SeqPar <-> AccFull) fits budget.
+    Eg2Workspace* pop_free_ws_locked(
+        int want_s,
+        bool for_acc,
+        const WsGroupBytes& want,
+        uint64_t* out_post_bytes,
+        uint64_t* out_picked_bytes = nullptr
+    ) {
+        *out_post_bytes = 0ULL;
+        if (out_picked_bytes) *out_picked_bytes = 0ULL;
         if (free_ws.empty()) return nullptr;
+        const uint64_t want_total = want.total();
         size_t best_fit = free_ws.size();
         size_t largest = free_ws.size();
+        uint64_t best_fit_post = 0ULL;
+        uint64_t largest_post = 0ULL;
         for (size_t i = 0; i < free_ws.size(); ++i) {
             const Eg2Workspace* cur = free_ws[i];
-            const uint64_t cb = cur->bytes();
-            const uint64_t req_res = (cb > need_bytes) ? cb : need_bytes;
-            if (active_ws_bytes > 0ULL && active_ws_bytes + req_res > kMaxRetainedWsBytes) {
+            const uint64_t post_b = post_resize_ws_bytes(cur, want);
+            if (post_b > kMaxRetainedWsBytes && want_total <= kMaxRetainedWsBytes) {
+                continue;
+            }
+            if (active_ws_bytes > 0ULL && active_ws_bytes + post_b > kMaxRetainedWsBytes) {
                 continue;
             }
             const int cs = cur->cap_s;
@@ -2464,9 +2515,11 @@ struct Eg2Model {
 #else
             const bool cur_has_acc = false;
 #endif
+            const bool cur_pref = (for_acc ? cur_has_acc : !cur_has_acc);
             if (cs >= want_s) {
                 if (best_fit == free_ws.size()) {
                     best_fit = i;
+                    best_fit_post = post_b;
                 } else {
                     const Eg2Workspace* bf = free_ws[best_fit];
 #if EG2_USE_ACCELERATE_AMX
@@ -2474,30 +2527,46 @@ struct Eg2Model {
 #else
                     const bool bf_has_acc = false;
 #endif
-                    const bool cur_pref = (for_acc ? cur_has_acc : !cur_has_acc);
                     const bool bf_pref = (for_acc ? bf_has_acc : !bf_has_acc);
                     if ((cur_pref && !bf_pref) || (cur_pref == bf_pref && cs < bf->cap_s)) {
                         best_fit = i;
+                        best_fit_post = post_b;
                     }
                 }
             }
-            if (largest == free_ws.size() || cs > free_ws[largest]->cap_s) {
+            if (largest == free_ws.size()) {
                 largest = i;
+                largest_post = post_b;
+            } else {
+                const Eg2Workspace* lg = free_ws[largest];
+#if EG2_USE_ACCELERATE_AMX
+                const bool lg_has_acc = (lg->acc_dequant_f32.count > 0);
+#else
+                const bool lg_has_acc = false;
+#endif
+                const bool lg_pref = (for_acc ? lg_has_acc : !lg_has_acc);
+                if ((cur_pref && !lg_pref) || (cur_pref == lg_pref && cs > lg->cap_s)) {
+                    largest = i;
+                    largest_post = post_b;
+                }
             }
         }
-        const size_t pick = (best_fit < free_ws.size()) ? best_fit : largest;
+        const bool use_bf = (best_fit < free_ws.size());
+        const size_t pick = use_bf ? best_fit : largest;
         if (pick >= free_ws.size()) return nullptr;
         Eg2Workspace* ws = free_ws[pick];
         const uint64_t b = ws->bytes();
         free_ws[pick] = free_ws.back();
         free_ws.pop_back();
         cached_ws_bytes_sum = (cached_ws_bytes_sum > b) ? (cached_ws_bytes_sum - b) : 0ULL;
-        *out_picked_bytes = b;
+        *out_post_bytes = use_bf ? best_fit_post : largest_post;
+        if (out_picked_bytes) *out_picked_bytes = b;
         return ws;
     }
 
     WsLease acquire_ws_lease(int want_s, bool for_acc, bool allow_retain, int eff_threads) {
-        const uint64_t need_bytes = est_ws_bytes(want_s, for_acc, eff_threads);
+        const WsGroupBytes want = want_ws_groups(want_s, for_acc, eff_threads);
+        const uint64_t need_bytes = want.total();
         std::vector<Eg2Workspace*> to_delete;
         Eg2Workspace* ws = nullptr;
         uint64_t reserved = need_bytes;
@@ -2508,10 +2577,11 @@ struct Eg2Model {
                     return active_ws_bytes == 0ULL || active_ws_bytes + need_bytes <= kMaxRetainedWsBytes;
                 });
             }
+            to_delete.reserve(free_ws.size());
             if (allow_retain) {
-                uint64_t picked_bytes = 0ULL;
-                ws = pop_free_ws_locked(want_s, for_acc, need_bytes, &picked_bytes);
-                if (ws && picked_bytes > reserved) reserved = picked_bytes;
+                uint64_t post_bytes = 0ULL;
+                ws = pop_free_ws_locked(want_s, for_acc, want, &post_bytes);
+                if (ws) reserved = post_bytes;
             }
             if (!ws) ws = new Eg2Workspace();
             active_ws_bytes += reserved;
@@ -2526,7 +2596,8 @@ struct Eg2Model {
     // Pre-acquire up to want_nt workspaces for SeqPar Phase 2 under the strict <= 256 MiB cap.
     void acquire_seqpar_leases(int want_nt, int s_head, std::vector<WsLease>& out_leases) {
         out_leases.clear();
-        const uint64_t ws_one = est_ws_bytes(s_head, /*for_acc=*/false, 1);
+        const WsGroupBytes want = want_ws_groups(s_head, /*for_acc=*/false, 1);
+        const uint64_t ws_one = want.total();
         const bool allow_retain = (s_head <= 512);
         std::vector<Eg2Workspace*> to_delete;
         {
@@ -2543,12 +2614,14 @@ struct Eg2Model {
             if (max_nt < 1) max_nt = 1;
             const int eff_nt = (want_nt < max_nt) ? want_nt : max_nt;
             out_leases.reserve(static_cast<size_t>(eff_nt));
+            to_delete.reserve(free_ws.size());
             for (int t = 0; t < eff_nt; ++t) {
+                uint64_t post_bytes = 0ULL;
                 uint64_t picked_bytes = 0ULL;
                 Eg2Workspace* ws = allow_retain
-                    ? pop_free_ws_locked(s_head, /*for_acc=*/false, ws_one, &picked_bytes)
+                    ? pop_free_ws_locked(s_head, /*for_acc=*/false, want, &post_bytes, &picked_bytes)
                     : nullptr;
-                uint64_t res = (ws && picked_bytes > ws_one) ? picked_bytes : ws_one;
+                const uint64_t res = ws ? post_bytes : ws_one;
                 if (t > 0 && active_ws_bytes + res > kMaxRetainedWsBytes) {
                     if (ws) {
                         free_ws.push_back(ws);
@@ -2567,24 +2640,29 @@ struct Eg2Model {
         for (Eg2Workspace* d : to_delete) delete d;
     }
 
-    void update_ws_actual(const Eg2Workspace* ws, uint64_t* reserved_bytes) {
+    void update_ws_actual(const Eg2Workspace* ws, uint64_t* reserved_bytes, bool allow_shrink = false) {
         if (!ws || !reserved_bytes) return;
         const uint64_t actual = ws->bytes();
         if (actual == *reserved_bytes) return;
+        if (actual < *reserved_bytes && !allow_shrink) return;
         std::vector<Eg2Workspace*> to_delete;
+        bool reduced = false;
         {
             std::lock_guard<std::mutex> lk(ws_mu);
             if (actual > *reserved_bytes) {
+                to_delete.reserve(free_ws.size());
                 active_ws_bytes += (actual - *reserved_bytes);
                 evict_idle_locked(to_delete);
             } else {
                 const uint64_t diff = *reserved_bytes - actual;
                 active_ws_bytes = (active_ws_bytes > diff) ? (active_ws_bytes - diff) : 0ULL;
+                reduced = true;
             }
             *reserved_bytes = actual;
             const uint64_t tot = active_ws_bytes + cached_ws_bytes_sum;
             if (tot > peak_ws_bytes) peak_ws_bytes = tot;
         }
+        if (reduced) ws_cv.notify_all();
         for (Eg2Workspace* d : to_delete) delete d;
     }
 
@@ -3355,7 +3433,7 @@ static inline void acc_parallel_for(int n_tasks, void (*fn)(void*, int), void* c
         static_cast<size_t>(n_tasks),
         dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
         &w,
-        [](void* raw, size_t idx) {
+        [](void* raw, size_t idx) noexcept {
             const auto* wp = static_cast<const GcdWrap*>(raw);
             wp->fn(wp->ctx, static_cast<int>(idx));
         }
@@ -3759,6 +3837,7 @@ static int eg2_forward_packed_accfull_chunk(
     int max_sl,
     int eff_dim,
     int eff_threads,
+    bool allow_shrink,
     float* out_vecs
 ) {
     Eg2Workspace* ws = lease.ws;
@@ -3773,12 +3852,13 @@ static int eg2_forward_packed_accfull_chunk(
         ws->acc_dequant_f32.resize(w_buf_floats);
     }
     const int sdpa_tasks = (eff_threads < C * n_q) ? eff_threads : (C * n_q);
-    const size_t scores_stride = (static_cast<size_t>(max_sl) + 15ULL) & ~15ULL;
+    // Pad per-thread SDPA scores stride to 32 floats (128B Apple Silicon cache line).
+    const size_t scores_stride = (static_cast<size_t>(max_sl) + 31ULL) & ~31ULL;
     ws->sdpa_scores.resize(static_cast<size_t>(std::max(n_q, sdpa_tasks)) * scores_stride);
     const int nt_pool = (eff_threads < C) ? eff_threads : C;
     ws->pooled.resize(static_cast<size_t>(std::max(1, nt_pool)) * H);
     ws->proj.resize(static_cast<size_t>(std::max(1, nt_pool)) * eff_dim);
-    m->update_ws_actual(ws, &lease.reserved_bytes);
+    m->update_ws_actual(ws, &lease.reserved_bytes, allow_shrink);
 
     float* w_buf = ws->acc_dequant_f32.ptr;
 
@@ -3938,10 +4018,15 @@ static int eg2_choose_acc_mcap_locked(const Eg2Model* m, uint64_t avail, int eff
         }
     }
     const uint64_t fixed = m->est_ws_bytes(1, /*for_acc=*/true, eff_threads);
-    if (fixed >= avail || m->ws_bytes_per_tok == 0ULL) return 32;
-    const uint64_t extra = (avail - fixed) / m->ws_bytes_per_tok;
-    const int cap = static_cast<int>(1ULL + extra);
-    return (cap > 1024) ? 1024 : (cap < 1 ? 1 : cap);
+    if (fixed >= target || m->ws_bytes_per_tok == 0ULL) return 1;
+    const uint64_t extra = (target - fixed) / m->ws_bytes_per_tok;
+    int cap = static_cast<int>(1ULL + extra);
+    if (cap > 1024) cap = 1024;
+    if (cap < 1) cap = 1;
+    while (cap > 1 && m->est_ws_bytes(cap, /*for_acc=*/true, eff_threads) > target) {
+        --cap;
+    }
+    return cap;
 }
 
 static int eg2_forward_accfull_batch(
@@ -4042,21 +4127,26 @@ static int eg2_forward_accfull_batch(
                             bins.push_back(std::move(nb));
                         }
                     }
-                    for (const auto& bin : bins) {
-                        if (bin.total > ws_req) ws_req = bin.total;
-                    }
+                    // Sort bins descending by total tokens so the largest chunk runs first
+                    // (eliminating mid-batch workspace growth and reallocation thrash).
+                    std::stable_sort(bins.begin(), bins.end(), [](const Bin& a, const Bin& b) {
+                        return a.total > b.total;
+                    });
+                    ws_req = bins.empty() ? 0 : bins[0].total;
                 }
 
                 // Only retain warm workspaces for normal-length sequences (max_sl <= 512, ws_req <= 1024).
                 // One-off giant sequences (S > 512) never pollute or cannibalize the warm cache.
                 const bool allow_retain = (pend_max_sl <= 512 && ws_req <= 1024);
-                const uint64_t need_bytes = m->est_ws_bytes(ws_req, /*for_acc=*/true, eff_threads);
+                const Eg2Model::WsGroupBytes want_g = m->want_ws_groups(ws_req, /*for_acc=*/true, eff_threads);
+                const uint64_t need_bytes = want_g.total();
                 Eg2Workspace* ws = nullptr;
                 uint64_t reserved = need_bytes;
+                to_delete.reserve(m->free_ws.size());
                 if (allow_retain) {
-                    uint64_t picked_bytes = 0ULL;
-                    ws = m->pop_free_ws_locked(ws_req, /*for_acc=*/true, need_bytes, &picked_bytes);
-                    if (ws && picked_bytes > reserved) reserved = picked_bytes;
+                    uint64_t post_bytes = 0ULL;
+                    ws = m->pop_free_ws_locked(ws_req, /*for_acc=*/true, want_g, &post_bytes);
+                    if (ws) reserved = post_bytes;
                 }
                 if (!ws) ws = new Eg2Workspace();
                 m->active_ws_bytes += reserved;
@@ -4069,22 +4159,23 @@ static int eg2_forward_accfull_batch(
         for (Eg2Workspace* d : to_delete) delete d;
 
         if (!oversized.empty()) {
-            // Never split a single sequence across an attention boundary. Run oversized sequences
-            // individually with a dedicated budget-checked lease, then release before packable items.
-            int max_over_sl = 0;
-            for (int32_t idx : oversized) {
-                if (seq_lens[idx] > max_over_sl) max_over_sl = seq_lens[idx];
-            }
+            // Never split a single sequence across an attention boundary. Sort descending so the
+            // largest oversized sequence runs first, using a dedicated budget-checked lease.
+            std::stable_sort(oversized.begin(), oversized.end(), [&](int32_t a, int32_t b) {
+                return seq_lens[a] > seq_lens[b];
+            });
+            const int max_over_sl = seq_lens[oversized[0]];
             {
                 const bool over_retain = (max_over_sl <= 512);
                 WsLease over_lease = m->acquire_ws_lease(max_over_sl, /*for_acc=*/true, over_retain, eff_threads);
-                for (int32_t idx : oversized) {
-                    int32_t one_idx = idx;
-                    int32_t one_len = seq_lens[idx];
+                for (size_t oi = 0; oi < oversized.size(); ++oi) {
+                    int32_t one_idx = oversized[oi];
+                    int32_t one_len = seq_lens[one_idx];
+                    const bool is_last = (oi + 1 == oversized.size());
                     const int rc = eg2_forward_packed_accfull_chunk(
                         m, over_lease, ropes, h_concat, orig_tok_offs,
                         &one_idx, &one_len, 1, one_len, one_len,
-                        eff_dim, eff_threads, out_vecs
+                        eff_dim, eff_threads, is_last, out_vecs
                     );
                     if (rc != 0) return rc;
                 }
@@ -4093,12 +4184,14 @@ static int eg2_forward_accfull_batch(
             continue;
         }
 
-        for (const auto& bin : bins) {
+        for (size_t bi = 0; bi < bins.size(); ++bi) {
+            const auto& bin = bins[bi];
+            const bool is_last = (bi + 1 == bins.size());
             const int rc = eg2_forward_packed_accfull_chunk(
                 m, pack_lease, ropes, h_concat, orig_tok_offs,
                 bin.orig_idx.data(), bin.lens.data(),
                 static_cast<int>(bin.orig_idx.size()), bin.total, bin.max_l,
-                eff_dim, eff_threads, out_vecs
+                eff_dim, eff_threads, is_last, out_vecs
             );
             if (rc != 0) return rc;
         }

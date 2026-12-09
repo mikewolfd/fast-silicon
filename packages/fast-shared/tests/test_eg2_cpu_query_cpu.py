@@ -1118,6 +1118,160 @@ def test_accfull_and_seqpar_concurrent_256mib_cap(monkeypatch: pytest.MonkeyPatc
         assert enc24.peak_workspace_bytes <= cap_bytes
 
 
+def test_accfull_seqpar_recycling_and_multibin_ffd_256mib_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression tests for both P1 concurrent <= 256 MiB cap repros:
+    (a) Cross-mode AccFull <-> SeqPar workspace recycling (8x S=64 AccFull -> B=11 S=128 SeqPar,
+        plus pure-auto SeqPar -> AccFull recycling near 256 MiB), and
+    (b) Concurrent multi-bin FFD [600, 500, 500] alongside B=16 S=40 (and unsorted oversized [200, 500]).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    cap_bytes = 256 * 1024 * 1024
+    rng = np.random.default_rng(1911)
+
+    def _run_varlen(
+        target_enc: eq.Eg2CpuQueryEncoder,
+        seqs: list[np.ndarray],
+        *,
+        nt: int,
+    ) -> np.ndarray:
+        eff_dim = target_enc.config.embed_dim
+        h_cat = np.ascontiguousarray(np.concatenate(seqs, axis=0), dtype=np.float32)
+        lens = np.asarray([int(s.shape[0]) for s in seqs], dtype=np.int32)
+        out = np.empty((len(seqs), eff_dim), dtype=np.float32)
+        rc = target_enc._lib.eg2_cpu_model_forward_hidden_batch(
+            target_enc._handle, h_cat.ctypes.data, lens.ctypes.data, len(seqs), eff_dim, nt, out.ctypes.data
+        )
+        assert rc == 0
+        return out
+
+    # (a1) Cross-mode AccFull -> SeqPar recycling: 8x concurrent S=64 AccFull -> B=11 S=128 SeqPar
+    with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=911) as enc24:
+        h_s64 = rng.standard_normal((64, 512), dtype=np.float32)
+        h_b11_s128 = rng.standard_normal((11, 128, 512), dtype=np.float32)
+
+        # Deterministic solo reference for B=11 S=128 under SeqPar
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+        ref_b11_first = enc24.encode_hidden(h_b11_s128[0], n_threads=1)
+        ref_b11_last = enc24.encode_hidden(h_b11_s128[-1], n_threads=1)
+
+        # Populate free_ws with 8 concurrent S=64 AccFull workspaces (each retains 8 MiB acc_dequant_f32)
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "on")
+        bar8 = threading.Barrier(8)
+
+        def _warm_s64(_: int) -> np.ndarray:
+            bar8.wait(timeout=30.0)
+            return enc24.encode_hidden(h_s64, n_threads=4)
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            _ = list(ex.map(_warm_s64, range(8)))
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+        # Switch to SeqPar and run B=11 S=128 (nt=11): post-resize accounting must include retained acc_dequant_f32
+        monkeypatch.setenv(eq.EG2_AMX_ENV, "off")
+        got_b11 = enc24.encode_hidden(h_b11_s128, n_threads=11)
+        assert got_b11.shape == (11, enc24.config.embed_dim)
+        assert float(np.max(np.abs(got_b11[0] - ref_b11_first))) == 0.0
+        assert float(np.max(np.abs(got_b11[-1] - ref_b11_last))) == 0.0
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
+            f"AccFull->SeqPar recycling breached 256 MiB: {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB"
+        )
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+
+    # (a2) Pure-auto SeqPar -> AccFull recycling near 256 MiB boundary
+    monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
+    with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=912) as enc24:
+        # Pure-auto SeqPar warmups (M < 512 and B >= nt -> guaranteed SeqPar without toggling env)
+        h_sp_2x255 = rng.standard_normal((2, 255, 512), dtype=np.float32)
+        h_sp_1x511 = rng.standard_normal((511, 512), dtype=np.float32)
+        _ = enc24.encode_hidden(h_sp_2x255, n_threads=2)
+        _ = enc24.encode_hidden(h_sp_1x511, n_threads=1)
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+        # Concurrent pure-auto AccFull requests competing near 256 MiB while SeqPar workspaces sit in free_ws
+        acc_jobs: list[tuple[str, np.ndarray, int]] = [
+            ("auto_S1152", rng.standard_normal((1152, 512), dtype=np.float32), 8),
+            ("auto_B2_S64", rng.standard_normal((2, 64, 512), dtype=np.float32), 8),
+            ("auto_S128", rng.standard_normal((128, 512), dtype=np.float32), 8),
+            ("auto_B4_S48", rng.standard_normal((4, 48, 512), dtype=np.float32), 8),
+        ]
+        refs_a2 = [enc24.encode_hidden(arr, n_threads=nt) for _, arr, nt in acc_jobs]
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+        for _round in range(2):
+            # Re-seed SeqPar workspaces in free_ws before each concurrent AccFull burst
+            _ = enc24.encode_hidden(h_sp_2x255, n_threads=2)
+            bar4 = threading.Barrier(len(acc_jobs))
+
+            def _run_a2(idx: int) -> tuple[int, np.ndarray]:
+                _, arr, nt = acc_jobs[idx]
+                bar4.wait(timeout=30.0)
+                return idx, enc24.encode_hidden(arr, n_threads=nt)
+
+            with ThreadPoolExecutor(max_workers=len(acc_jobs)) as ex:
+                res_a2 = list(ex.map(_run_a2, range(len(acc_jobs))))
+            for idx, got in res_a2:
+                label = acc_jobs[idx][0]
+                ref = refs_a2[idx]
+                assert float(np.max(np.abs(got - ref))) <= 2e-5, f"{label}: max_abs mismatch"
+                assert _min_cos64(got, ref) >= 0.999999, f"{label}: min_cos mismatch"
+
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
+            f"Pure-auto SeqPar->AccFull recycling breached 256 MiB: {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB"
+        )
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+
+    # (b) Concurrent multi-bin FFD [600, 500, 500] alongside B=16 S=40 (and unsorted oversized [200, 500])
+    monkeypatch.setenv(eq.EG2_AMX_ENV, "auto")
+    with eq.Eg2CpuQueryEncoder.from_synthetic(num_layers=24, backend="auto", n_threads=8, seed=913) as enc24:
+        seqs_ffd = [
+            rng.standard_normal((600, 512), dtype=np.float32),
+            rng.standard_normal((500, 512), dtype=np.float32),
+            rng.standard_normal((500, 512), dtype=np.float32),
+        ]
+        seqs_b16_s40 = [rng.standard_normal((40, 512), dtype=np.float32) for _ in range(16)]
+        seqs_over = [
+            rng.standard_normal((200, 512), dtype=np.float32),
+            rng.standard_normal((500, 512), dtype=np.float32),
+        ]
+
+        ref_ffd = _run_varlen(enc24, seqs_ffd, nt=8)
+        ref_b16 = _run_varlen(enc24, seqs_b16_s40, nt=8)
+        ref_over = _run_varlen(enc24, seqs_over, nt=8)
+        assert enc24.peak_workspace_bytes <= cap_bytes
+
+        concurrent_batches: list[tuple[str, list[np.ndarray], np.ndarray]] = [
+            ("ffd_600_500_500", seqs_ffd, ref_ffd),
+            ("b16_s40", seqs_b16_s40, ref_b16),
+            ("over_200_500", seqs_over, ref_over),
+            ("b16_s40_peer", seqs_b16_s40, ref_b16),
+        ]
+
+        for _round in range(3):
+            bar_b = threading.Barrier(len(concurrent_batches))
+
+            def _run_b(idx: int) -> tuple[int, np.ndarray]:
+                _, seqs, _ = concurrent_batches[idx]
+                bar_b.wait(timeout=30.0)
+                return idx, _run_varlen(enc24, seqs, nt=8)
+
+            with ThreadPoolExecutor(max_workers=len(concurrent_batches)) as ex:
+                res_b = list(ex.map(_run_b, range(len(concurrent_batches))))
+
+            for idx, got in res_b:
+                label, _, ref = concurrent_batches[idx]
+                max_abs = float(np.max(np.abs(got - ref)))
+                min_cos = _min_cos64(got, ref)
+                assert max_abs <= 2e-5, f"{label}: max_abs={max_abs:.3e}"
+                assert min_cos >= 0.999999, f"{label}: min_cos={min_cos:.9f}"
+
+        assert 0 < enc24.peak_workspace_bytes <= cap_bytes, (
+            f"Multi-bin FFD concurrency breached 256 MiB: {enc24.peak_workspace_bytes / (1024*1024):.2f} MiB"
+        )
+        assert 0 < enc24.workspace_bytes <= cap_bytes
+
+
 def test_non_apple_accelerate_disabled_fallback_compile_and_parity(tmp_path: Path) -> None:
     """Verify -DEG2_DISABLE_ACCELERATE=1 compiles cleanly with -Wall -Wextra -Werror and runs SeqPar cleanly."""
     cxx = ck._find_cxx_compiler()
