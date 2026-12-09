@@ -249,6 +249,8 @@ def scatter_single_item_cache_into_slot(
                 ac.conv_state[slot_r : slot_r + 1] = ic.conv_state
                 to_eval.append(ac.conv_state)
 
+            ic.flush_replay_ring()
+            ac.flush_replay_ring()
             if ac.state_mode in GDN_BLK32_STATE_MODES:
                 packed = ic._raw_rec_snapshot()
                 if isinstance(packed, tuple):
@@ -262,8 +264,6 @@ def scatter_single_item_cache_into_slot(
                         d_arr[slot_r : slot_r + 1] = s_arr
                     to_eval.extend(dst)
             else:
-                ic.flush_replay_ring()
-                ac.flush_replay_ring()
                 if ic._rec_state is not None:
                     if ac._rec_state is None:
                         _, hv, dv, dk = ic._rec_state.shape
@@ -536,6 +536,10 @@ def rolling_multimodal_generate(
         b_slots, use_kvi8, eff_gdn_mode = _resolve_pool_b_slots(pool_rows, req_max_slots)
         if first_b_slots == 0:
             first_b_slots = b_slots
+        replay_enabled, eff_replay_w = resolve_replay_ssm_policy(
+            b_slots=b_slots,
+            has_rollback=bool(use_pld and b_slots >= 8),
+        )
         active_cache = _make_hybrid_cache(
             lm,
             kv_step=kv_step,
@@ -543,6 +547,8 @@ def rolling_multimodal_generate(
             gdn_state_mode=eff_gdn_mode,
             batch_size=b_slots,
             kv_bf16_window=False,
+            verify_strategy=("tree_wy_replay" if replay_enabled else "exact_replay"),
+            replay_window=eff_replay_w,
         )
 
         slot_orig_idx: list[int] = [-1] * b_slots

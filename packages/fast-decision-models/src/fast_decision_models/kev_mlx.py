@@ -1202,6 +1202,7 @@ class KevMlxBackend:
         auto_prebuilt: bool = True,
         local_files_only: bool = False,
         type_temperatures: Mapping[str, float] | None = None,
+        prompt_first: bool = False,
     ) -> None:
         import mlx.core as mx
         import numpy as np
@@ -1213,6 +1214,7 @@ class KevMlxBackend:
         eff_variant = str(model_variant or self._DEFAULT_VARIANT).strip().lower()
         self.model_variant = "4b" if "4b" in eff_variant else "0.8b"
         self.profile = str(profile).strip().lower()
+        self.prompt_first: bool = bool(prompt_first)
         self._batched_lcp_enabled = True
         self.batch_docs = max(1, int(batch_docs))
         self.max_state = int(max_state)
@@ -1494,9 +1496,10 @@ class KevMlxBackend:
         state: Any,
         questions: Sequence[Mapping[str, Any]],
         *,
-        prompt_first: bool = False,
+        prompt_first: bool | None = None,
     ) -> tuple[list[int], list[dict[str, Any]]]:
         """Encode one shared state prefix plus all typed branch questions (`noul`, `choice`, `score`)."""
+        eff_pf = bool(getattr(self, "prompt_first", False)) if prompt_first is None else bool(prompt_first)
         return encode_kev_questions(
             self.tok,
             state,
@@ -1504,7 +1507,7 @@ class KevMlxBackend:
             special_ids=self.special_ids,
             max_state_tokens=self.max_state,
             max_branch_tokens=self.max_branch,
-            prompt_first=bool(prompt_first),
+            prompt_first=eff_pf,
         )
 
     def resolve_branch_temperature(
@@ -2290,7 +2293,7 @@ class KevMlxBackend:
         *,
         batch_docs: int | None = None,
         temperature: float | None = None,
-        prompt_first: bool = False,
+        prompt_first: bool | None = None,
     ) -> list[list[tuple[list[float], list[float]]]]:
         """Batch document states via exact-LCP grouping, 1-pass single-question fast path, and batched `PrefixTree`."""
         if not items:
@@ -2589,7 +2592,7 @@ class KevMlxBackend:
         *,
         batch_docs: int | None = None,
         temperature: float | None = None,
-        prompt_first: bool = False,
+        prompt_first: bool | None = None,
     ) -> list[list[tuple[list[float], list[float]]]]:
         """Score typed questions (`noul`, `choice`, `score`) and return `(probs, raw_logits)` per question."""
         return self._run_batched_pointer(
@@ -2604,7 +2607,7 @@ class KevMlxBackend:
         state: Any,
         questions: Sequence[Mapping[str, Any]],
         *,
-        prompt_first: bool = False,
+        prompt_first: bool | None = None,
     ) -> list[tuple[float, list[float]]]:
         """Single-state binary (`noul`) fast path returning `(P(true), raw_logits)`."""
         return self.score_multi_states_noul([(state, questions)], prompt_first=prompt_first)[0]
@@ -2614,7 +2617,7 @@ class KevMlxBackend:
         items: Sequence[tuple[Any, Sequence[Mapping[str, Any]]]],
         *,
         batch_docs: int | None = None,
-        prompt_first: bool = False,
+        prompt_first: bool | None = None,
     ) -> list[list[tuple[float, list[float]]]]:
         """Multi-state binary (`noul`) batch path returning `(P(true), raw_logits)` per question."""
         raw = self._run_batched_pointer(items, batch_docs=batch_docs, prompt_first=prompt_first)

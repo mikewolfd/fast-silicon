@@ -312,12 +312,16 @@ def _make_hybrid_cache(
     gdn_state_mode: str = "auto",
     batch_size: int = 1,
     kv_bf16_window: bool | None = None,
+    verify_strategy: str | None = None,
+    replay_window: int | None = None,
 ) -> list[DeltaSlotCache | GrowingKVCache]:
-    """Call `lm.make_cache` passing `gdn_state_mode`/`batch_size`/`kv_bf16_window` safely when supported."""
+    """Call `lm.make_cache` passing `gdn_state_mode`/`batch_size`/`kv_bf16_window`/`verify_strategy` safely."""
     make_fn = lm.make_cache
     supports_gdn = False
     supports_bs = False
     supports_win = False
+    supports_vs = False
+    supports_rw = False
     has_var_kw = False
     try:
         sig = inspect.signature(make_fn)
@@ -325,6 +329,8 @@ def _make_hybrid_cache(
         supports_gdn = "gdn_state_mode" in params
         supports_bs = "batch_size" in params
         supports_win = "kv_bf16_window" in params
+        supports_vs = "verify_strategy" in params
+        supports_rw = "replay_window" in params
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     except (TypeError, ValueError):
         pass
@@ -335,12 +341,27 @@ def _make_hybrid_cache(
         kw["batch_size"] = int(batch_size)
     if kv_bf16_window is not None and (supports_win or has_var_kw):
         kw["kv_bf16_window"] = bool(kv_bf16_window)
+    if verify_strategy is not None and (supports_vs or has_var_kw):
+        kw["verify_strategy"] = str(verify_strategy)
+    if replay_window is not None and (supports_rw or has_var_kw):
+        kw["replay_window"] = int(replay_window)
     try:
-        return make_fn(**kw)
+        cache = make_fn(**kw)
     except TypeError:
-        if supports_gdn or supports_bs or supports_win:
+        if supports_gdn or supports_bs or supports_win or supports_vs or supports_rw:
             raise
-        return make_fn(kv_step=kv_step, kv_i8=kv_i8)
+        cache = make_fn(kv_step=kv_step, kv_i8=kv_i8)
+    if verify_strategy is not None and not (supports_vs or has_var_kw):
+        from .gdn_kernels import ReplaySsmRingBuffer
+
+        for entry in cache:
+            if isinstance(entry, DeltaSlotCache):
+                entry.verify_strategy = str(verify_strategy)
+                if replay_window is not None:
+                    entry.replay_window = max(1, int(replay_window))
+                if entry.verify_strategy == "tree_wy_replay" and entry._replay_ring is None:
+                    entry._replay_ring = ReplaySsmRingBuffer(window_size=entry.replay_window)
+    return cache
 
 
 @dataclass

@@ -743,6 +743,8 @@ def quantize_affine_bits_u32(
     drq_beta: float = 0.0,
     scale_dtype: str = "BF16",
     warn_underdetermined: bool = True,
+    shared_prefix_tokens: int = 0,
+    seq_len: int | None = None,
 ) -> tuple[RawTensor, RawTensor, RawTensor]:
     """Quantize 2D `(out_f, in_f)` weights into bit-exact MLX `uint32` `bits in {2, 3, 4, 6, 8}` affine tuples.
 
@@ -777,6 +779,8 @@ def quantize_affine_bits_u32(
                 damp_ratio=damp_ratio,
                 drq_beta=drq_beta,
                 warn_underdetermined=warn_underdetermined,
+                shared_prefix_tokens=shared_prefix_tokens,
+                seq_len=seq_len,
             )
         except np.linalg.LinAlgError:
             u_hinv, dead = None, None

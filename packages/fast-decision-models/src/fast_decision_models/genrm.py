@@ -1552,14 +1552,19 @@ class GenRMScorer:
         verdict_suffix: str = _VERDICT_SUFFIX,
         profile: CalibrationProfile | None = None,
         batch_size: int | None = None,
+        prompt_order: Literal["context_first", "prompt_first"] = "context_first",
     ) -> list[float] | list[GenRMBinaryResult]:
         """Return P(Yes) for RAGTruth items, or forward to the verdict method."""
         if profile is not None:
             return self.decide_ragtruth_faithfulness(
                 items, profile=profile, max_context_chars=max_context_chars,
                 system_prompt=system_prompt, verdict_suffix=verdict_suffix, batch_size=batch_size,
+                prompt_order=prompt_order,
             )
-        prompts = [format_ragtruth_prompt(it, max_context_chars=max_context_chars) for it in items]
+        prompts = [
+            format_ragtruth_prompt(it, max_context_chars=max_context_chars, prompt_order=prompt_order)
+            for it in items
+        ]
         return self.score_yes_no_logprob(
             prompts, system_prompt=system_prompt, verdict_suffix=verdict_suffix, batch_size=batch_size,
         )
@@ -1569,15 +1574,21 @@ class GenRMScorer:
         max_context_chars: int = _RAGTRUTH_CONTEXT_CHARS, system_prompt: str = RAGTRUTH_GENRM_SYSTEM,
         verdict_suffix: str = _VERDICT_SUFFIX, behaviour_digest: str | None = None,
         batch_size: int | None = None,
+        prompt_order: Literal["context_first", "prompt_first"] = "context_first",
     ) -> list[GenRMBinaryResult]:
         """Score and decide RAGTruth items through the exact fp32-GDN / bf16-KV binary path."""
-        prompts = [format_ragtruth_prompt(it, max_context_chars=max_context_chars) for it in items]
+        prompts = [
+            format_ragtruth_prompt(it, max_context_chars=max_context_chars, prompt_order=prompt_order)
+            for it in items
+        ]
         return self._binary_decisions(
             prompts,
             system_prompt=system_prompt,
             verdict_suffix=verdict_suffix,
             profile=profile,
-            template_text=format_ragtruth_prompt(context="context", query="query", response="response"),
+            template_text=format_ragtruth_prompt(
+                context="context", query="query", response="response", prompt_order=prompt_order
+            ),
             context_chars=max_context_chars,
             behaviour_digest=behaviour_digest,
             batch_size=batch_size,

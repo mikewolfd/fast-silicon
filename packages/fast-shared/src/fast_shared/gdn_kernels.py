@@ -3149,6 +3149,36 @@ class ReplaySsmRingBuffer:
         r_lens_mx = None if all(x == sub_max for x in sub_lens) else mx.array(sub_lens, dtype=mx.int32)
         return sk, svt, slg, r_lens_mx
 
+    def compact_slots(self, keep_rows: Sequence[int]) -> None:
+        """Compact batch axis=0 in place to `keep_rows`, preserving ragged per-slot `slot_lengths`."""
+        if self._length == 0:
+            return
+        kept = [int(r) for r in keep_rows]
+        if not kept:
+            self.reset()
+            return
+        packed = self.packed_arrays()
+        if packed is None:
+            return
+        rk, rvt, rlg = packed
+        b_sz = int(rk.shape[0])
+        slot_lens = self._slot_lengths if self._slot_lengths is not None else [self._length] * b_sz
+        sub_lens = [slot_lens[s] for s in kept]
+        sub_max = max(sub_lens, default=0)
+        if sub_max == 0:
+            self.reset()
+            return
+        idx_mx = mx.array(kept, dtype=mx.int32)
+        sk = mx.contiguous(mx.take(rk, idx_mx, axis=0)[:, :sub_max])
+        svt = mx.contiguous(mx.take(rvt, idx_mx, axis=0)[:, :sub_max])
+        slg = mx.contiguous(mx.take(rlg, idx_mx, axis=0)[:, :sub_max])
+        self._k_chunks = [sk]
+        self._vt_chunks = [svt]
+        self._lg_chunks = [slg]
+        self._length = sub_max
+        self._slot_lengths = None if all(x == sub_max for x in sub_lens) else list(sub_lens)
+        self._cached_packed = (sk, svt, slg)
+
     def packed_arrays(self) -> tuple[mx.array, mx.array, mx.array] | None:
         """Return contiguous `(ring_k [B, M, Hk, Dk], ring_v_tilde [B, M, Hv, Dv], ring_log_g [B, M, Hv])`."""
         if self._length == 0:

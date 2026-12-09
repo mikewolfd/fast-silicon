@@ -987,6 +987,7 @@ class AutoOCRPipeline:
         qwen4_min_window_margin_threshold: float | None = 2.0,
         qwen4_word_disagree_threshold: float | None = None,
         qwen4_engine_factory: Any | None = None,
+        prompt_first: bool = False,
     ) -> None:
         if backend not in _VALID_BACKENDS:
             raise ValueError(f"Unsupported backend {backend!r}; expected one of {sorted(_VALID_BACKENDS)}")
@@ -1068,6 +1069,7 @@ class AutoOCRPipeline:
             else None
         )
         self._qwen4_engine_factory: Any | None = qwen4_engine_factory
+        self.prompt_first: bool = bool(prompt_first)
         self.last_qwen4_escalation_summary: dict[str, Any] | None = None
 
         self._vision: Any | None = vision_ocr
@@ -1162,6 +1164,7 @@ class AutoOCRPipeline:
                 "drop_white_patches": self.drop_white_patches,
                 "latin_only": self.latin_only,
                 "low_confidence_escape": self.low_confidence_escape,
+                "prompt_first": self.prompt_first,
             }
             if not has_var_kw:
                 if "model_path" not in params and "model_dir" in params:
@@ -3426,6 +3429,7 @@ def ocr_parquet(
     drop_white_patches: bool | None = None,
     latin_only: bool | None = None,
     low_confidence_escape: bool | None = None,
+    prompt_first: bool = False,
     memory_limit_gb: float | None = None,
     cache_limit_gb: float | None = None,
     skip_errors: bool = False,
@@ -3467,6 +3471,7 @@ def ocr_parquet(
         drop_white_patches=drop_white_patches,
         latin_only=latin_only,
         low_confidence_escape=low_confidence_escape,
+        prompt_first=prompt_first,
         memory_limit_gb=memory_limit_gb,
         cache_limit_gb=cache_limit_gb,
     ) as pipe:

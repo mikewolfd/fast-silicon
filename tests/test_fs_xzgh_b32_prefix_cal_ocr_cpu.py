@@ -356,3 +356,87 @@ def test_b32_heterogeneous_validation_harness_mock_cpu() -> None:
     for k in ("B=16", "B=32"):
         assert receipt["batch_invariance"][k]["p95_kl"] < 1e-6
         assert receipt["batch_invariance"][k]["greedy_invariance"] == 1.0
+
+
+def test_caller_wiring_prompt_first_clis_cal_dedup_and_replay_ssm_auto_gating() -> None:
+    """Verify end-to-end caller seams for --prompt-first CLIs, Gemma4 cal dedup, and ReplaySSM auto-gating."""
+    import mlx.core as mx
+    from fast_decision_models import cli as dm_cli
+    from fast_decision_models.genrm import GenRMScorer
+    from fast_gemma4.packager import quantize_affine_bits_u32
+    from fast_gemma4.playbook_compiler import compute_module_nullspace_projector
+    from fast_ocr import cli as ocr_cli
+    from fast_qwen3.model import DeltaSlotCache, compact_hybrid_cache
+    from fast_qwen3.multimodal_batch import _make_hybrid_cache
+    from fast_shared.gdn_kernels import ReplaySsmRingBuffer
+
+    # 1. fast-ocr CLI --prompt-first propagates into FastOCR / AutoOCRPipeline
+    ocr_parser = ocr_cli.build_parser()
+    ns_run = ocr_parser.parse_args(["run", "doc.png", "--prompt-first"])
+    assert ns_run.prompt_first is True
+    ocr_pipe = ocr_cli._build_ocr_from_args(ns_run)
+    assert ocr_pipe.prompt_first is True
+    ns_def = ocr_parser.parse_args(["run", "doc.png"])
+    assert ns_def.prompt_first is False
+    assert ocr_parser.parse_args(["parquet", "in.parquet", "out.parquet", "--prompt-first"]).prompt_first is True
+
+    # 2. fast-decision-models CLI --prompt-first parses on score & bench; GenRM forwards prompt_order
+    dm_parser = dm_cli.build_parser()
+    assert dm_parser.parse_args(["score", "--question", "q", "--state", "s", "--prompt-first"]).prompt_first is True
+    assert dm_parser.parse_args(["score", "--question", "q", "--state", "s"]).prompt_first is False
+    assert dm_parser.parse_args(["bench", "--prompt-first"]).prompt_first is True
+
+    seen_prompts: list[str] = []
+
+    class _DummyGenRM(GenRMScorer):
+        def __init__(self) -> None:
+            pass
+
+        def score_yes_no_logprob(self, prompts, **kwargs):
+            seen_prompts.extend(prompts)
+            return [0.9 for _ in prompts]
+
+    g_dummy = _DummyGenRM()
+    items = [
+        {"context": "File A body", "query": "Is this grounded?", "response": "Yes A"},
+        {"context": "File B body", "query": "Is this grounded?", "response": "Yes B"},
+    ]
+    g_dummy.score_ragtruth_faithfulness(items, prompt_order="prompt_first")
+    assert len(seen_prompts) == 2
+    assert seen_prompts[0].index("[User Query]\n") < seen_prompts[0].index("[Reference Context]\n")
+    assert seen_prompts[1].index("[User Query]\n") < seen_prompts[1].index("[Reference Context]\n")
+
+    # 3. Gemma-4 compute_module_nullspace_projector & quantize_affine_bits_u32 forward shared_prefix_tokens
+    rng = np.random.default_rng(77)
+    pfx = rng.standard_normal((1, 4, 32)).astype(np.float32) * 10.0
+    sfx = rng.standard_normal((8, 6, 32)).astype(np.float32)
+    acts = np.concatenate([np.broadcast_to(pfx, (8, 4, 32)), sfx], axis=1)
+    spec_nod = compute_module_nullspace_projector(acts, shared_prefix_tokens=0)
+    spec_ded = compute_module_nullspace_projector(acts, shared_prefix_tokens=4)
+    assert spec_nod.num_tokens == 8 * 10
+    assert spec_ded.num_tokens == 10 + 7 * 6
+    w = rng.standard_normal((16, 32)).astype(np.float32)
+    qw, qs, qb = quantize_affine_bits_u32(w, bits=4, group_size=32, x_cal_f32=acts, shared_prefix_tokens=4, warn_underdetermined=False)
+    assert qw.shape == (16, 4) and qs.shape == (16, 1) and qb.shape == (16, 1)
+
+    # 4. fast-qwen3 _make_hybrid_cache + compact_hybrid_cache preserve ReplaySSM ring & ragged slot_lengths
+    class _ToyLM:
+        def make_cache(self, *, kv_step=256, kv_i8=False, batch_size=1, verify_strategy="exact_replay", replay_window=None):
+            return [DeltaSlotCache(state_mode="fp32", verify_strategy=verify_strategy, replay_window=replay_window or 16)]
+
+    c16 = _make_hybrid_cache(_ToyLM(), kv_step=64, kv_i8=False, batch_size=16, verify_strategy="tree_wy_replay", replay_window=8)
+    assert isinstance(c16[0], DeltaSlotCache)
+    assert c16[0].verify_strategy == "tree_wy_replay"
+    assert c16[0].replay_window == 8
+    assert isinstance(c16[0]._replay_ring, ReplaySsmRingBuffer)
+
+    ring = c16[0]._replay_ring
+    k_b = mx.zeros((4, 3, 2, 16), dtype=mx.bfloat16)
+    vt_b = mx.zeros((4, 3, 4, 16), dtype=mx.float32)
+    g_b = mx.ones((4, 3, 4), dtype=mx.float32)
+    c16[0].conv_state = mx.zeros((4, 3, 32), dtype=mx.bfloat16)
+    c16[0]._rec_state = mx.zeros((4, 4, 16, 16), dtype=mx.float32)
+    ring.append_ragged(k_b, vt_b, valid_lengths=[1, 3, 2, 0], g=g_b)
+    compact_hybrid_cache(c16, [1, 3])
+    assert ring.slot_lengths == (3, 0)
+    assert int(c16[0]._rec_state.shape[0]) == 2
