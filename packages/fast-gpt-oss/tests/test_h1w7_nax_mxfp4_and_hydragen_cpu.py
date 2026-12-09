@@ -561,7 +561,6 @@ def test_n9uj_route_f32_nax_bf16_dispatch_and_extreme_bounds_cpu() -> None:
             "pa_ln": mx.full((h_dim,), 100000.0, dtype=mx.bfloat16),
             "r_quant": False,
             "r_w": r_w,
-            "r_w_f32": r_w,
             "r_bias": r_b,
             "r_bias_f32": r_b,
         }

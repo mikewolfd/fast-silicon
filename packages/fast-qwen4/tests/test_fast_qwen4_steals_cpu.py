@@ -243,6 +243,8 @@ class _ScriptedModel(Qwen4LanguageModel):
         host_token_ids=None,
         ple_embeds_override=None,
         ple_packed_caches=None,
+        exact_order: bool = True,
+        deferred_replay: bool = False,
     ):
         from fast_qwen4._head import lm_head_argmax_rows
         from fast_qwen4.qsa import BatchQSAKVCache

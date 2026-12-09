@@ -320,13 +320,29 @@ def test_l5_direct_load_skips_moe_shard_and_matches_zero_ulp_decode(
             assert isinstance(sw, FastL5SwitchGLUAdapter)
             assert sw.fused_swiglu_min_rows == DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS == 256
             assert sw.backend == "simdgroup"
-        # Per-projection override respected
+            assert sw.gate_up_proj.dual_grid is False
+            assert sw.down_proj.dual_grid is False
+        # Per-projection override respected & manifest dual_grid matches raw quantize_l5_layer_weights default
+        from fast_shared.l5_io import discover_l5_layer_files
+
+        man_l5 = discover_l5_layer_files(l5_dir)
+        assert man_l5.dual_grid is False
         assert direct.layers[1].mlp.switch_mlp.down_proj.box_bits == 3
         assert direct.layers[1].mlp.switch_mlp.down_proj.input_transform == "rht4096"
 
-        # Compare against standard load + post-hoc L5 install: MUST be 0.0 ULP bit-exact!
+        # Guard against garbage==garbage manifest mismatch: verify high cosine vs unquantized base SwitchGLU
+        # BEFORE post-hoc install, then verify 0.0 ULP bit-exact parity AFTER post-hoc install!
         ref = load_qwen4_model(base_dir, cold_expert_offload_ratio=0.0)
         try:
+            x_sw = mx.random.normal((2, cfg.hidden_size), dtype=mx.bfloat16) * 0.25
+            e_idx = mx.array([[0, 1], [2, 3]], dtype=mx.uint32)
+            y_dir_sw = direct.layers[0].mlp.switch_mlp(x_sw, e_idx)
+            y_base_sw = ref.layers[0].mlp.switch_mlp(x_sw, e_idx)
+            mx.eval(y_dir_sw, y_base_sw)
+            a_sw = np.asarray(y_dir_sw.astype(mx.float32), dtype=np.float64).ravel()
+            b_sw = np.asarray(y_base_sw.astype(mx.float32), dtype=np.float64).ravel()
+            assert float(np.dot(a_sw, b_sw) / (np.linalg.norm(a_sw) * np.linalg.norm(b_sw) + 1e-12)) > 0.90
+
             install_l5_adapters_from_dir(ref, l5_dir, backend="simdgroup")
 
             toks_b1 = mx.array([[3, 17, 42, 8]], dtype=mx.int32)
