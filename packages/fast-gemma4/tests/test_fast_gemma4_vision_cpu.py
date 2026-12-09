@@ -960,7 +960,9 @@ def test_forward_embeds_into_slots_early14_zero_ulp_parity_and_skips_shared_cpu(
         assert float(mx.max(mx.abs(ks - kb))) == 0.0, f"Layer {i} K drift vs B=1"
         assert float(mx.max(mx.abs(vs - vb))) == 0.0, f"Layer {i} V drift vs B=1"
 
-    # 2. Full-layer non-early-exit reference (computing all 6 layers with early14=False) -> exact 0.0 ULP KV parity
+    # 2. Full-layer non-early-exit reference (computing all 6 layers including shared layers with early14=False) -> exact 0.0 ULP KV parity
+    from fast_gemma4.kernels import fused_q_norm_rope_ragged, fused_qkv_packed_norm_rope
+
     sc_full = model.make_slot_cache(pkv, batch_size=1, doc_cap_full=64, swa_ring_cap=16, kv_i8=False)
     for t0 in range(0, pre_len, 6):
         t1 = min(pre_len, t0 + 6)
@@ -968,13 +970,14 @@ def test_forward_embeds_into_slots_early14_zero_ulp_parity_and_skips_shared_cpu(
         off_val = 2 + t0
         off_b = mx.array([off_val], dtype=mx.int32)
         off_meta = mx.array([off_val, lc], dtype=mx.int32)
+        slot_zero = mx.array([0], dtype=mx.int32)
         s_idx_sc = mx.array([[0]], dtype=mx.int32)
+        ns_swa_f, ns_full_f, meta_swa_f, meta_full_f = model._get_sdpa_meta(sc_full, lc)
         swa_slot, full_slot = model._precompute_scatter_pos(off_b, 2, 16, lc)
         h_f = suf_emb[:, t0:t1, :].astype(model.act_dtype)
         pli_f = orig_pli(h_f, suf_ple[:, t0:t1], early14=False)
         x_f = mx.fast.rms_norm(h_f, model.layers[0]["w_in"], model.eps)
         masks_f: dict[tuple[Any, ...], Any] = {}
-        from fast_gemma4.kernels import fused_qkv_packed_norm_rope
 
         for i_l, ld in enumerate(model.layers):
             kv_idx = ld["prev_kv"]
@@ -988,12 +991,20 @@ def test_forward_embeds_into_slots_early14_zero_ulp_parity_and_skips_shared_cpu(
                 )
                 att_f = model._attend_slot_prefill_sdpa(
                     ld, c_f, q_r, k_r, v_n, pkv["k_sys"][kv_idx], pkv["v_sys"][kv_idx],
-                    [off_val], mx.array([0], dtype=mx.int32), 2, False, None, True, masks_f,
+                    [off_val], slot_zero, 2, False, None, True, masks_f,
                 )
                 model._scatter_slot_kv(c_f, k_r, v_n, s_idx_sc, pos_slot, False)
-                attn_out_f = model._apply_qlinear(ld, "o_proj", att_f)
-                h_f, x_f = model._run_ffn_and_ple(h_f, attn_out_f, pli_f, i_l, ld)
+            else:
+                q_raw = model._apply_qlinear(ld, "q_proj", x_f)
+                q_r = fused_q_norm_rope_ragged(q_raw, ld["w_qn"], ld["inv_freq"], off_b, model.eps, n_q=n_q)
+                att_f = model._attend_slot_with_optional_sketch(
+                    ld, c_f, q_r, pkv["k_sys"][kv_idx], pkv["v_sys"][kv_idx],
+                    off_b, slot_zero, ns_full_f, ns_swa_f, meta_full_f, meta_swa_f, sc_full,
+                )
+            attn_out_f = model._apply_qlinear(ld, "o_proj", att_f)
+            h_f, x_f = model._run_ffn_and_ple(h_f, attn_out_f, pli_f, i_l, ld)
         model._eval_doc_layers(sc_full["layers"], False)
+        mx.eval(h_f, x_f)  # guard: allow-eval (force full-layer reference execution of shared layers)
 
     for i in range(model.first_kv_shared):
         ks = sc["layers"][i]["k"][2, :pre_len].astype(mx.float32)
@@ -1291,5 +1302,300 @@ def test_forward_embeds_into_slots_bidirectional_vision_26b_parity_cpu(
                 diff_d = float(mx.max(mx.abs(lg_pair[d_i : d_i + 1].astype(mx.float32) - lg_ref_d.astype(mx.float32))))
                 assert diff_d <= 2e-2, f"Ragged B=2 doc {d_i} drifted from B=1 bidirectional ref: {diff_d}"
                 assert int(mx.argmax(lg_pair[d_i, 0]).item()) == int(mx.argmax(lg_ref_d[0, 0]).item())
+
+
+def test_forward_embeds_into_slots_review_regressions_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression coverage for P1/P2 review findings on `forward_embeds_into_slots` and `_build_vision_sdpa_mask`:
+      (a) Non-uniform `off_b >= window_size - 1` SWA bidirectional mask cache key collision (1D & 2D `vis_group_ids`).
+      (b) `l_q > swa_cap` SWA ring scatter tail-slice determinism (zero duplicate-index Metal GPU scatter race).
+      (c) `prior_len > swa_cap` SWA ring wrap-around with `l_sys > 0` during multi-chunk prefill.
+      (d) Multi-chunk (`s0 > 0`) on `26b_vonly` (`keqv_v_only=True`) exercising `reconstruct_k_from_v_norm` (BF16 & INT8).
+      (e) Empty 1D `vis_group_ids` (`np.array([], dtype=np.int32)`) without `IndexError`.
+      (f) `off_start` consistency across `_precompute_scatter_pos`, RoPE, and final `kv_proj_only` layer.
+    """
+    rng = np.random.default_rng(31415)
+
+    # --- Build tiny bidirectional vision model (window_size=8, swa_ring_cap=8) for (a), (b), (c), (e), (f) ---
+    ckpt_std = _write_tiny_gemma4_vision_ckpt(
+        tmp_path / "reg_bidir_std",
+        num_layers=4,
+        num_kv_shared=0,
+        ple_dim=0,
+        use_bidirectional_vision=True,
+        attention_k_eq_v=True,
+        hidden_size=64,
+        head_dim=128,
+        global_head_dim=128,
+        n_q_heads=2,
+        n_kv_heads=1,
+        n_global_kv_heads=1,
+        sliding_window=8,
+        seed=101,
+    )
+    m = FastGemma4Model(
+        model_dir=ckpt_std,
+        ple_mmap=False,
+        ple_tier_profile="off",
+        use_mpp=False,
+        lm_head_mode="bf16_mpp",
+        use_fused_softcap_argmax=False,
+    )
+    pkv_l3 = m.prefill_prefix([1, 2, 3])  # l_sys = 3
+
+    # (a) Non-uniform off_b >= window_size - 1 with 1D & 2D vis_group_ids (P1 #1 SWA mask key collision)
+    # window_size = 8 -> off_val=10 and off_val=14 BOTH have off_val - t_start == 7!
+    # Suffix positions: [0..18). Put image group 0 at [7..11) (overlaps row 0 chunk [7..11)) and text at [11..15) (row 1 chunk).
+    vg_1d = np.full((18,), -1, dtype=np.int32)
+    vg_1d[7:11] = 0
+    vg_2d = np.stack([vg_1d, np.full((18,), -1, dtype=np.int32)], axis=0)
+    vg_2d[1, 11:15] = 0
+
+    emb_pre_0 = mx.array(rng.normal(0.0, 0.7, (1, 7, 64)).astype(np.float32), dtype=mx.bfloat16)
+    emb_pre_1 = mx.array(rng.normal(0.0, 0.7, (1, 11, 64)).astype(np.float32), dtype=mx.bfloat16)
+    emb_chk_0 = mx.array(rng.normal(0.0, 0.7, (1, 4, 64)).astype(np.float32), dtype=mx.bfloat16)
+    emb_chk_1 = mx.array(rng.normal(0.0, 0.7, (1, 4, 64)).astype(np.float32), dtype=mx.bfloat16)
+    emb_chk_b2 = mx.concatenate([emb_chk_0, emb_chk_1], axis=0)
+    ple_zero_4 = mx.zeros((2, 4), dtype=mx.int32)
+
+    for vg_case, vg_r0, vg_r1 in [
+        (vg_1d, vg_1d, vg_1d),
+        (vg_2d, vg_2d[0], vg_2d[1]),
+    ]:
+        # Batched non-uniform off_b=[3+7=10, 3+11=14]
+        sc_b2 = m.make_slot_cache(pkv_l3, batch_size=2, doc_cap_full=64, swa_ring_cap=16, kv_i8=False)
+        m.forward_embeds_into_slots(
+            emb_pre_0, mx.zeros((1, 7), dtype=mx.int32), sc_b2,
+            mx.array([3], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_r0,
+        )
+        m.forward_embeds_into_slots(
+            emb_pre_1, mx.zeros((1, 11), dtype=mx.int32), sc_b2,
+            mx.array([3], dtype=mx.int32), mx.array([1], dtype=mx.int32), vis_group_ids=vg_r1,
+        )
+        m.forward_embeds_into_slots(
+            emb_chk_b2, ple_zero_4, sc_b2,
+            mx.array([10, 14], dtype=mx.int32), mx.array([0, 1], dtype=mx.int32), vis_group_ids=vg_case,
+        )
+        m._eval_doc_layers(sc_b2["layers"], False)
+
+        # Independent B=1 references
+        sc_r0 = m.make_slot_cache(pkv_l3, batch_size=1, doc_cap_full=64, swa_ring_cap=16, kv_i8=False)
+        m.forward_embeds_into_slots(
+            emb_pre_0, mx.zeros((1, 7), dtype=mx.int32), sc_r0,
+            mx.array([3], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_r0,
+        )
+        m.forward_embeds_into_slots(
+            emb_chk_0, mx.zeros((1, 4), dtype=mx.int32), sc_r0,
+            mx.array([10], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_r0,
+        )
+        m._eval_doc_layers(sc_r0["layers"], False)
+
+        sc_r1 = m.make_slot_cache(pkv_l3, batch_size=1, doc_cap_full=64, swa_ring_cap=16, kv_i8=False)
+        m.forward_embeds_into_slots(
+            emb_pre_1, mx.zeros((1, 11), dtype=mx.int32), sc_r1,
+            mx.array([3], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_r1,
+        )
+        m.forward_embeds_into_slots(
+            emb_chk_1, mx.zeros((1, 4), dtype=mx.int32), sc_r1,
+            mx.array([14], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_r1,
+        )
+        m._eval_doc_layers(sc_r1["layers"], False)
+
+        # Layer 1 (after SWA layer 0!) MUST match independent B=1 tightly (zero SWA mask collision!)
+        d0_k = float(mx.max(mx.abs(sc_b2["layers"][1]["k"][0, 7:11].astype(mx.float32) - sc_r0["layers"][1]["k"][0, 7:11].astype(mx.float32))))
+        d1_k = float(mx.max(mx.abs(sc_b2["layers"][1]["k"][1, 11:15].astype(mx.float32) - sc_r1["layers"][1]["k"][0, 11:15].astype(mx.float32))))
+        assert d0_k <= 2e-2, f"Row 0 SWA bidirectional mismatch: {d0_k}"
+        assert d1_k <= 2e-2, f"Row 1 SWA bidirectional mask key collision: {d1_k}"
+
+    # (b) l_q > swa_cap SWA ring scatter determinism (P1 #2 Metal duplicate-index scatter race)
+    # swa_ring_cap=8, l_q=20 (> 8): scatter only tail 8 tokens -> deterministic & bit-exact across 10 repeats!
+    emb_20 = mx.array(rng.normal(0.0, 0.6, (1, 20, 64)).astype(np.float32), dtype=mx.bfloat16)
+    vg_20 = np.full((20,), -1, dtype=np.int32)
+    vg_20[2:18] = 0
+    # Reference: single-chunk prefill on a non-wrapping ring (swa_ring_cap=32) -> take tail 8 positions [12..20) mapped & 7
+    sc_nowrap = m.make_slot_cache(pkv_l3, batch_size=1, doc_cap_full=64, swa_ring_cap=32, kv_i8=False)
+    m.forward_embeds_into_slots(
+        emb_20, mx.zeros((1, 20), dtype=mx.int32), sc_nowrap,
+        mx.array([3], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_20, off_start=3,
+    )
+    m._eval_doc_layers(sc_nowrap["layers"], False)
+    expected_ring_slots = [pos & 7 for pos in range(12, 20)]
+
+    for _rep in range(10):
+        sc_wrap = m.make_slot_cache(pkv_l3, batch_size=1, doc_cap_full=64, swa_ring_cap=8, kv_i8=False)
+        m.forward_embeds_into_slots(
+            emb_20, mx.zeros((1, 20), dtype=mx.int32), sc_wrap,
+            mx.array([3], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_20, off_start=3,
+        )
+        m._eval_doc_layers(sc_wrap["layers"], False)
+        for i_l, c_w in enumerate(sc_wrap["layers"]):
+            if c_w["ring"]:
+                for pos, r_slot in zip(range(12, 20), expected_ring_slots):
+                    dk = float(mx.max(mx.abs(c_w["k"][0, r_slot].astype(mx.float32) - sc_nowrap["layers"][i_l]["k"][0, pos].astype(mx.float32))))
+                    dv = float(mx.max(mx.abs(c_w["v"][0, r_slot].astype(mx.float32) - sc_nowrap["layers"][i_l]["v"][0, pos].astype(mx.float32))))
+                    assert dk == 0.0 and dv == 0.0, f"SWA ring scatter race at layer {i_l} pos={pos} slot={r_slot}: dk={dk} dv={dv}"
+
+    # (c) prior_len > swa_cap SWA wrap-around with l_sys > 0 during multi-chunk prefill
+    # l_sys=3, window_size=8, swa_ring_cap=8, pre_len=18 across 3 chunks [0:6], [6:12], [12:18] (chunk 2 has prior_len=12 > 8!)
+    p_wrap = [1, 2, 3, 4, 25, 26, 26, 26, 27, 5, 6, 7, 8, 9, 25, 26, 26, 26, 27, 10, 11, 12]  # total 22, suf 19, pre 18
+    e_wrap = mx.array(rng.normal(0.0, 0.5, (1, len(p_wrap), 64)).astype(np.float32), dtype=mx.bfloat16)
+    vg_wrap = np.full((18,), -1, dtype=np.int32)
+    vg_wrap[2:5] = 0
+    vg_wrap[12:15] = 1
+    sc_mc = m.make_slot_cache(pkv_l3, batch_size=1, doc_cap_full=64, swa_ring_cap=8, kv_i8=False)
+    sc_mc_nowrap = m.make_slot_cache(pkv_l3, batch_size=1, doc_cap_full=64, swa_ring_cap=32, kv_i8=False)
+    for t0, t1 in [(0, 6), (6, 12), (12, 18)]:
+        m.forward_embeds_into_slots(
+            e_wrap[:, 3 + t0 : 3 + t1, :], mx.zeros((1, t1 - t0), dtype=mx.int32), sc_mc,
+            mx.array([3 + t0], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_wrap, off_start=3 + t0,
+        )
+        m.forward_embeds_into_slots(
+            e_wrap[:, 3 + t0 : 3 + t1, :], mx.zeros((1, t1 - t0), dtype=mx.int32), sc_mc_nowrap,
+            mx.array([3 + t0], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_wrap, off_start=3 + t0,
+        )
+    lg_mc, _ = m.forward_decode_step_slot(
+        mx.array([[p_wrap[-1]]], dtype=mx.int32), sc_mc,
+        mx.array([len(p_wrap) - 1], dtype=mx.int32), mx.array([0], dtype=mx.int32), n_keep=1, return_logits=True,
+    )
+    lg_mc_nw, _ = m.forward_decode_step_slot(
+        mx.array([[p_wrap[-1]]], dtype=mx.int32), sc_mc_nowrap,
+        mx.array([len(p_wrap) - 1], dtype=mx.int32), mx.array([0], dtype=mx.int32), n_keep=1, return_logits=True,
+    )
+    bc_mc = m.make_batch_cache(pkv_l3, batch_size=1, doc_cap_full=64, swa_ring_cap=8)
+    lg_mc_b1, _ = m.prefill_multimodal_b1(p_wrap[3:], e_wrap[:, 3:, :], bc_mc, image_token_id=26, chunk_sz=6)
+    mx.eval(lg_mc, lg_mc_nw, lg_mc_b1)
+    # Exact 0.0 ULP parity between wrapping ring (swa_ring_cap=8, prior_len=12) and non-wrapping ring (swa_ring_cap=32)
+    assert float(mx.max(mx.abs(lg_mc.astype(mx.float32) - lg_mc_nw.astype(mx.float32)))) == 0.0
+    # Matches single-chunk prefill_multimodal_b1 (with swa_ring_cap=8 tail-slice) within BF16 GEMM tiling tolerance
+    assert float(mx.max(mx.abs(lg_mc.astype(mx.float32) - lg_mc_b1.astype(mx.float32)))) <= 2e-2
+    assert int(mx.argmax(lg_mc[0, 0]).item()) == int(mx.argmax(lg_mc_b1[0, 0]).item())
+
+    # (d) Multi-chunk (s0 > 0) on 26b_vonly (keqv_v_only=True) exercising reconstruct_k_from_v_norm (BF16 & kv_i8=True)
+    ckpt_vo = _write_tiny_gemma4_vision_ckpt(
+        tmp_path / "reg_26b_vonly_mc",
+        num_layers=4,
+        num_kv_shared=0,
+        ple_dim=0,
+        use_bidirectional_vision=True,
+        attention_k_eq_v=True,
+        hidden_size=64,
+        head_dim=128,
+        global_head_dim=512,
+        n_q_heads=8,
+        n_kv_heads=1,
+        n_global_kv_heads=1,
+        sliding_window=16,
+        seed=102,
+    )
+    m_vo = FastGemma4Model(
+        model_dir=ckpt_vo,
+        ple_mmap=False,
+        ple_tier_profile="off",
+        use_mpp=False,
+        lm_head_mode="bf16_mpp",
+        use_fused_softcap_argmax=False,
+    )
+    pkv_vo = m_vo.prefill_prefix([1, 2])
+    p_vo = [1, 2, 25] + [26] * 6 + [27, 5, 25] + [26] * 6 + [27, 6, 7, 8]  # total 22, suf 20, pre 19
+    e_vo = mx.array(rng.normal(0.0, 0.5, (1, len(p_vo), 64)).astype(np.float32), dtype=mx.bfloat16)
+    vg_vo = np.full((19,), -1, dtype=np.int32)
+    vg_vo[1:7] = 0
+    vg_vo[10:16] = 1
+
+    # Two-buffer reference on the IDENTICAL 2 chunks [(0, 9), (9, 19)] isolates reconstruct_k_from_v_norm at s0=9 > 0!
+    sc_vo_2buf = m_vo.make_slot_cache(pkv_vo, batch_size=1, doc_cap_full=64, swa_ring_cap=32, kv_i8=False, keqv_v_only=False)
+    assert sc_vo_2buf.get("keqv_v_only", False) is False
+    for t0, t1 in [(0, 9), (9, 19)]:
+        m_vo.forward_embeds_into_slots(
+            e_vo[:, 2 + t0 : 2 + t1, :], mx.zeros((1, t1 - t0), dtype=mx.int32), sc_vo_2buf,
+            mx.array([2 + t0], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_vo, off_start=2 + t0,
+        )
+    m_vo._eval_doc_layers(sc_vo_2buf["layers"], False)
+
+    # Multi-chunk [(0, 9), (9, 19)] hits s0=9 > 0 -> reconstruct_k_from_v_norm on both BF16 and kv_i8=True!
+    import fast_gemma4.model as model_mod
+
+    reconstruct_calls: list[int] = []
+    orig_recon = model_mod.reconstruct_k_from_v_norm
+
+    def _spy_recon(*args: Any, **kwargs: Any) -> mx.array:
+        reconstruct_calls.append(int(args[0].shape[-2]))
+        return orig_recon(*args, **kwargs)
+
+    monkeypatch.setattr(model_mod, "reconstruct_k_from_v_norm", _spy_recon)
+    lg_vo_2buf, _ = m_vo.forward_decode_step_slot(
+        mx.array([[p_vo[-1]]], dtype=mx.int32), sc_vo_2buf,
+        mx.array([len(p_vo) - 1], dtype=mx.int32), mx.array([0], dtype=mx.int32), n_keep=1, return_logits=True,
+    )
+    mx.eval(lg_vo_2buf)
+
+    for use_i8 in (False, True):
+        reconstruct_calls.clear()
+        sc_vo_mc = m_vo.make_slot_cache(pkv_vo, batch_size=1, doc_cap_full=64, swa_ring_cap=32, kv_i8=use_i8)
+        assert sc_vo_mc.get("keqv_v_only", False) is True
+        for t0, t1 in [(0, 9), (9, 19)]:
+            m_vo.forward_embeds_into_slots(
+                e_vo[:, 2 + t0 : 2 + t1, :], mx.zeros((1, t1 - t0), dtype=mx.int32), sc_vo_mc,
+                mx.array([2 + t0], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=vg_vo, off_start=2 + t0,
+            )
+        assert reconstruct_calls == [9], f"Expected reconstruct_k_from_v_norm(s0=9) call, got {reconstruct_calls}"
+        lg_vo_mc, _ = m_vo.forward_decode_step_slot(
+            mx.array([[p_vo[-1]]], dtype=mx.int32), sc_vo_mc,
+            mx.array([len(p_vo) - 1], dtype=mx.int32), mx.array([0], dtype=mx.int32), n_keep=1, return_logits=True,
+        )
+        mx.eval(lg_vo_mc)
+        assert bool(mx.all(mx.isfinite(lg_vo_mc))), f"v_only multi-chunk kv_i8={use_i8} produced NaN/Inf"
+        if not use_i8:
+            # BF16 v_only multi-chunk V cache must match two-buffer multi-chunk reference within reconstruct_k BF16 rounding
+            for i_l in range(m_vo.first_kv_shared):
+                a_v = np.asarray(sc_vo_mc["layers"][i_l]["v"][0, :19].astype(mx.float32)).reshape(-1)
+                b_v = np.asarray(sc_vo_2buf["layers"][i_l]["v"][0, :19].astype(mx.float32)).reshape(-1)
+                cos_v = float(np.dot(a_v, b_v) / (np.linalg.norm(a_v) * np.linalg.norm(b_v) + 1e-12))
+                rel_l1_v = float(np.mean(np.abs(a_v - b_v)) / (np.mean(np.abs(b_v)) + 1e-12))
+                assert cos_v >= 0.9999 and rel_l1_v <= 1e-2, f"v_only layer {i_l} V drifted: cos={cos_v} rel_l1={rel_l1_v}"
+            assert int(mx.argmax(lg_vo_mc[0, 0]).item()) == int(mx.argmax(lg_vo_2buf[0, 0]).item())
+
+    # (e) Empty 1D vis_group_ids (P2 #4 IndexError fix)
+    empty_vg = np.array([], dtype=np.int32)
+    for is_full_f in (True, False):
+        m_empty = m._build_vision_sdpa_mask(0, 6, -3, 9, empty_vg, is_full=is_full_f)
+        m_allneg = m._build_vision_sdpa_mask(0, 6, -3, 9, np.full((6,), -1, dtype=np.int32), is_full=is_full_f)
+        mx.eval(m_empty, m_allneg)
+        assert np.array_equal(np.asarray(m_empty.astype(mx.float32)), np.asarray(m_allneg.astype(mx.float32)))
+
+    sc_emp = m.make_slot_cache(pkv_l3, batch_size=1, doc_cap_full=64, swa_ring_cap=16, kv_i8=False)
+    sc_neg = m.make_slot_cache(pkv_l3, batch_size=1, doc_cap_full=64, swa_ring_cap=16, kv_i8=False)
+    e_txt = mx.array(rng.normal(0.0, 0.5, (1, 6, 64)).astype(np.float32), dtype=mx.bfloat16)
+    m.forward_embeds_into_slots(
+        e_txt, mx.zeros((1, 6), dtype=mx.int32), sc_emp,
+        mx.array([3], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=empty_vg, off_start=3,
+    )
+    m.forward_embeds_into_slots(
+        e_txt, mx.zeros((1, 6), dtype=mx.int32), sc_neg,
+        mx.array([3], dtype=mx.int32), mx.array([0], dtype=mx.int32), vis_group_ids=np.full((6,), -1, dtype=np.int32), off_start=3,
+    )
+    m._eval_doc_layers(sc_emp["layers"], False)
+    m._eval_doc_layers(sc_neg["layers"], False)
+    for i_l in range(m.first_kv_shared):
+        assert float(mx.max(mx.abs(sc_emp["layers"][i_l]["k"][0, :6].astype(mx.float32) - sc_neg["layers"][i_l]["k"][0, :6].astype(mx.float32)))) == 0.0
+
+    # (f) off_start consistency (P1 #3 split-brain fix): eff_off_b = full((B,), off_start) governs ALL layers & scatter
+    sc_os_a = m.make_slot_cache(pkv_l3, batch_size=2, doc_cap_full=64, swa_ring_cap=16, kv_i8=False)
+    sc_os_b = m.make_slot_cache(pkv_l3, batch_size=2, doc_cap_full=64, swa_ring_cap=16, kv_i8=False)
+    e_os = mx.array(rng.normal(0.0, 0.5, (2, 4, 64)).astype(np.float32), dtype=mx.bfloat16)
+    vg_os = np.full((10,), -1, dtype=np.int32)
+    m.forward_embeds_into_slots(
+        e_os, mx.zeros((2, 4), dtype=mx.int32), sc_os_a,
+        mx.array([3, 3], dtype=mx.int32), mx.array([0, 1], dtype=mx.int32), vis_group_ids=vg_os, off_start=3,
+    )
+    # Even if a buggy caller passes a mismatched off_b alongside off_start=3, eff_off_b prevents layer split-brain!
+    m.forward_embeds_into_slots(
+        e_os, mx.zeros((2, 4), dtype=mx.int32), sc_os_b,
+        mx.array([99, 100], dtype=mx.int32), mx.array([0, 1], dtype=mx.int32), vis_group_ids=vg_os, off_start=3,
+    )
+    m._eval_doc_layers(sc_os_a["layers"], False)
+    m._eval_doc_layers(sc_os_b["layers"], False)
+    for i_l in range(m.first_kv_shared):
+        assert float(mx.max(mx.abs(sc_os_a["layers"][i_l]["k"][:, :4].astype(mx.float32) - sc_os_b["layers"][i_l]["k"][:, :4].astype(mx.float32)))) == 0.0
+        assert float(mx.max(mx.abs(sc_os_a["layers"][i_l]["v"][:, :4].astype(mx.float32) - sc_os_b["layers"][i_l]["v"][:, :4].astype(mx.float32)))) == 0.0
 
 

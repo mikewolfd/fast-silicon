@@ -5649,7 +5649,7 @@ class FastGemma4Model:
                 kf = parts_k[0] if len(parts_k) == 1 else mx.concatenate(parts_k, axis=2)
                 vf = parts_v[0] if len(parts_v) == 1 else mx.concatenate(parts_v, axis=2)
                 kv_len = int(kf.shape[2])
-                mk = ("swa", off_val - t_start, l_q, kv_len, () if vis_shared else tuple(rows_b))
+                mk = ("swa", off_val if use_bidir else (off_val - t_start), l_q, kv_len, () if vis_shared else tuple(rows_b))
                 if mk not in masks:
                     if use_bidir and vis_group_ids_rows is not None:
                         if bg == 1 or vis_shared:
@@ -5711,6 +5711,10 @@ class FastGemma4Model:
         Skips dead KV-shared upper layers (`i >= self.first_kv_shared`) and exits at `kv_proj_only` on layer
         `first_kv_shared - 1`. When `self.use_bidirectional_vision` is True (26B-A4B / 31B), requires per-slot
         suffix-relative `vis_group_ids` and applies exact BF16 `-inf` `_build_vision_sdpa_mask` via `self._sdpa`.
+
+        `off_start` is a fast-path hint that MUST ONLY be supplied when every element of `off_b` equals
+        `off_start` (uniform batch offset). When provided, a uniform `eff_off_b = full((B_w,), off_start)` is
+        used consistently across RoPE, KV scatter, and the final `kv_proj_only` layer.
         """
         b_sz, l_q = int(inputs_embeds.shape[0]), int(inputs_embeds.shape[1])
         rows = b_sz * l_q
@@ -5722,6 +5726,7 @@ class FastGemma4Model:
         doc_layers = cache["layers"]
         use_bidir = bool(getattr(self, "use_bidirectional_vision", False))
         use_prefill_sdpa = use_bidir or l_q > 1
+        eff_off_b = mx.full((b_sz,), int(off_start), dtype=mx.int32) if off_start is not None else off_b
 
         off_vals: list[int] = []
         off_meta: mx.array | None = None
@@ -5733,8 +5738,8 @@ class FastGemma4Model:
                 off_vals = [int(off_start)] * b_sz
                 off_meta = mx.array([int(off_start), l_q], dtype=mx.int32)
             else:
-                mx.eval(off_b)
-                off_vals = [int(x) for x in off_b.tolist()]
+                mx.eval(eff_off_b)
+                off_vals = [int(x) for x in eff_off_b.tolist()]
                 if off_vals and all(v == off_vals[0] for v in off_vals):
                     off_meta = mx.array([off_vals[0], l_q], dtype=mx.int32)
             if use_bidir:
@@ -5763,7 +5768,9 @@ class FastGemma4Model:
         else:
             ns_swa, ns_full, meta_swa, meta_full = self._get_sdpa_meta(cache, rows)
 
-        swa_slot, full_slot = self._precompute_scatter_pos(off_b, l_sys, swa_cap, l_q)
+        swa_slot, full_slot = self._precompute_scatter_pos(eff_off_b, l_sys, swa_cap, l_q)
+        swa_tail = l_q > swa_cap
+        swa_slot_sc = swa_slot[:, -swa_cap:] if swa_tail else swa_slot
         s_idx_sc = slot_idx if l_q == 1 else slot_idx[:, None]
         default_n_q = getattr(self, "n_q_heads", 8)
         default_n_kv = getattr(self, "n_kv_heads", 1)
@@ -5777,15 +5784,18 @@ class FastGemma4Model:
             c = doc_layers[i]
             n_q = l.get("n_q_heads", default_n_q)
             n_kv = l.get("n_kv_heads", default_n_kv)
-            pos_slot = swa_slot if c["ring"] else full_slot
+            is_ring = bool(c["ring"])
+            pos_slot = swa_slot_sc if is_ring else full_slot
 
             if i == self.first_kv_shared - 1:
                 kv = self._apply_qlinear(l, "kv_proj_only", x_in)
                 k_rot, v_norm = fused_kv_only_norm_rope_ragged(
-                    kv, l["w_kn"], l["inv_freq"], off_b, self.eps, n_kv=n_kv
+                    kv, l["w_kn"], l["inv_freq"], eff_off_b, self.eps, n_kv=n_kv
                 )
-                self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
-                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
+                k_sc = k_rot[:, -swa_cap:] if (is_ring and swa_tail) else k_rot
+                v_sc = v_norm[:, -swa_cap:] if (is_ring and swa_tail) else v_norm
+                self._scatter_slot_kv(c, k_sc, v_sc, s_idx_sc, pos_slot, use_kv_i8)
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_sc, l_sys)
                 break
 
             qkv = self._apply_qlinear(l, "qkv_proj", x_in)
@@ -5795,9 +5805,11 @@ class FastGemma4Model:
                 )
             else:
                 q_rot, k_rot, v_norm = fused_qkv_packed_norm_rope_ragged(
-                    qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
+                    qkv, l["w_qn"], l["w_kn"], l["inv_freq"], eff_off_b, self.eps, n_q=n_q, n_kv=n_kv
                 )
 
+            k_sc = k_rot[:, -swa_cap:] if (is_ring and swa_tail) else k_rot
+            v_sc = v_norm[:, -swa_cap:] if (is_ring and swa_tail) else v_norm
             if use_prefill_sdpa:
                 att = self._attend_slot_prefill_sdpa(
                     l,
@@ -5815,13 +5827,13 @@ class FastGemma4Model:
                     vis_shared,
                     masks,
                 )
-                self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
-                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
+                self._scatter_slot_kv(c, k_sc, v_sc, s_idx_sc, pos_slot, use_kv_i8)
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_sc, l_sys)
             else:
-                self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
-                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
+                self._scatter_slot_kv(c, k_sc, v_sc, s_idx_sc, pos_slot, use_kv_i8)
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_sc, l_sys)
                 att = self._attend_slot_with_optional_sketch(
-                    l, c, q_rot, k_sys_l[i], v_sys_l[i], off_b, slot_idx, ns_full, ns_swa, meta_full, meta_swa, cache
+                    l, c, q_rot, k_sys_l[i], v_sys_l[i], eff_off_b, slot_idx, ns_full, ns_swa, meta_full, meta_swa, cache
                 )
             attn_out = self._apply_qlinear(l, "o_proj", att)
             h, x_in = self._run_ffn_and_ple(h, attn_out, pli, i, l)
@@ -6060,20 +6072,20 @@ class FastGemma4Model:
             allowed = allowed & ((q_pos - k_pos) < int(self.window_size))
 
         total_g = int(vis_group_ids.shape[0])
-        q_clamped = np.clip(np.arange(q_start, q_start + q_len, dtype=np.int32), 0, max(total_g - 1, 0))
-        q_valid = (np.arange(q_start, q_start + q_len, dtype=np.int32) >= 0) & (
-            np.arange(q_start, q_start + q_len, dtype=np.int32) < total_g
-        )
-        q_gid = np.where(q_valid, vis_group_ids[q_clamped], -1)[:, None]
+        if total_g > 0:
+            q_idx = np.arange(q_start, q_start + q_len, dtype=np.int32)
+            q_clamped = np.clip(q_idx, 0, total_g - 1)
+            q_valid = (q_idx >= 0) & (q_idx < total_g)
+            q_gid = np.where(q_valid, vis_group_ids[q_clamped], -1)[:, None]
 
-        k_idx = np.arange(k_start, k_start + kv_len, dtype=np.int32)
-        k_valid = (k_idx >= 0) & (k_idx < total_g)
-        k_gid = np.where(k_valid, vis_group_ids[np.clip(k_idx, 0, max(total_g - 1, 0))], -1)[None, :]
+            k_idx = np.arange(k_start, k_start + kv_len, dtype=np.int32)
+            k_valid = (k_idx >= 0) & (k_idx < total_g)
+            k_gid = np.where(k_valid, vis_group_ids[np.clip(k_idx, 0, total_g - 1)], -1)[None, :]
 
-        same_block = (q_gid >= 0) & (q_gid == k_gid)
-        if not is_full:
-            same_block = same_block & (np.abs(q_pos - k_pos) < int(self.window_size))
-        allowed = allowed | same_block
+            same_block = (q_gid >= 0) & (q_gid == k_gid)
+            if not is_full:
+                same_block = same_block & (np.abs(q_pos - k_pos) < int(self.window_size))
+            allowed = allowed | same_block
         zero = mx.array(0.0, dtype=self.act_dtype)
         neg_inf = mx.array(-float("inf"), dtype=self.act_dtype)
         return mx.where(mx.array(allowed, dtype=mx.bool_), zero, neg_inf)
@@ -6240,9 +6252,12 @@ class FastGemma4Model:
                         k_store = k_rot if is_4d else k_rot.reshape(1, lc, d_head)
                         v_store = v_norm if is_4d else v_norm.reshape(1, lc, d_head)
                         if c["ring"]:
-                            slots = mx.arange(s0, s1, dtype=mx.int32) & (cap - 1)
-                            c["k"][b_idx[:, None], slots[None, :]] = k_store
-                            c["v"][b_idx[:, None], slots[None, :]] = v_store
+                            s_lo = max(s0, s1 - cap)
+                            slots = mx.arange(s_lo, s1, dtype=mx.int32) & (cap - 1)
+                            k_sc_b1 = k_store[:, -(s1 - s_lo) :] if s_lo > s0 else k_store
+                            v_sc_b1 = v_store[:, -(s1 - s_lo) :] if s_lo > s0 else v_store
+                            c["k"][b_idx[:, None], slots[None, :]] = k_sc_b1
+                            c["v"][b_idx[:, None], slots[None, :]] = v_sc_b1
                         else:
                             c["k"][b_idx, s0:s1] = k_store
                             c["v"][b_idx, s0:s1] = v_store
@@ -6296,7 +6311,6 @@ class FastGemma4Model:
                                     lc, off, is_full=True, window_size=None, dtype=self.act_dtype
                                 )
                     else:
-                        slots = mx.arange(s0, s1, dtype=mx.int32) & (cap - 1)
                         t_start = max(0, off - self.window_size + 1)
                         k_parts: list[mx.array] = []
                         v_parts: list[mx.array] = []
@@ -6318,8 +6332,12 @@ class FastGemma4Model:
                             chunk_lo = max(0, priv_lo - s0)
                             k_parts.append(k_chunk_sdpa if chunk_lo == 0 else k_chunk_sdpa[:, :, chunk_lo:, :])
                             v_parts.append(v_chunk_sdpa if chunk_lo == 0 else v_chunk_sdpa[:, :, chunk_lo:, :])
-                        c["k"][b_idx[:, None], slots[None, :]] = k_store
-                        c["v"][b_idx[:, None], slots[None, :]] = v_store
+                        s_lo = max(s0, s1 - cap)
+                        slots = mx.arange(s_lo, s1, dtype=mx.int32) & (cap - 1)
+                        k_sc_b1 = k_store[:, -(s1 - s_lo) :] if s_lo > s0 else k_store
+                        v_sc_b1 = v_store[:, -(s1 - s_lo) :] if s_lo > s0 else v_store
+                        c["k"][b_idx[:, None], slots[None, :]] = k_sc_b1
+                        c["v"][b_idx[:, None], slots[None, :]] = v_sc_b1
                         kf = k_parts[0] if len(k_parts) == 1 else mx.concatenate(k_parts, axis=2)
                         vf = v_parts[0] if len(v_parts) == 1 else mx.concatenate(v_parts, axis=2)
                         mk = ("swa", off - t_start, lc, int(kf.shape[2]))
