@@ -7,7 +7,7 @@ import ctypes
 import json
 import re
 import threading
-from typing import Any, Callable, Sequence
+from typing import AbstractSet, Any, Callable, Sequence
 
 import numpy as np
 
@@ -230,39 +230,55 @@ class WhitespaceGuardedMatcher:
         return self._guard
 
     def validate_tokens(self, tokens: Sequence[int]) -> bool:
-        toks = list(tokens)
+        toks = [int(t) for t in tokens]
+        if not toks:
+            return True
         if self._guard.would_exceed_sequence(toks):
             return False
-        return bool(self._inner.validate_tokens(toks))
+        raw = self._inner.validate_tokens(toks)
+        if isinstance(raw, bool):
+            return raw
+        return int(raw) == len(toks)
 
     def try_consume_tokens(self, tokens: Sequence[int]) -> int:
-        toks = list(tokens)
+        toks = [int(t) for t in tokens]
         if not toks:
             return 0
         if len(toks) == 1:
-            if self._guard.would_exceed(toks[0]):
+            t0 = toks[0]
+            if self._guard.would_exceed(t0):
                 return 0
             n = int(self._inner.try_consume_tokens(toks))
             if n == 1:
-                self._guard.accept(toks[0])
+                self._guard.accept(t0)
             return n
-        # Multi-token: allow only longest prefix within whitespace cap.
+        # Multi-token: single-pass prefix scan caching intermediate states so accepted tokens
+        # do not invoke `_advance_bytes` a second time.
+        guard = self._guard
+        in_str, esc, run = guard.in_string, guard.escaped, guard.run
+        lim = guard.limit
+        lead = guard.profile.leading_ws
+        vsz = guard.profile.vocab_size
+        tok_bytes = guard.profile.token_bytes
+        adv = guard._advance_bytes
+        states: list[tuple[bool, bool, int]] = [(in_str, esc, run)]
         allowed_len = 0
-        in_str, esc, run = self._guard.in_string, self._guard.escaped, self._guard.run
-        lim = self._guard.limit
-        lead = self._guard.profile.leading_ws
-        vsz = self._guard.profile.vocab_size
-        for tid_raw in toks:
-            tid = int(tid_raw)
+        for tid in toks:
             if not in_str and 0 <= tid < vsz and int(lead[tid]) > max(0, lim - run):
                 break
-            in_str, esc, run = self._guard._advance_bytes(self._guard.profile.token_bytes(tid), in_str, esc, run)
+            in_str, esc, run = adv(tok_bytes(tid), in_str, esc, run)
+            states.append((in_str, esc, run))
             allowed_len += 1
         if allowed_len == 0:
             return 0
         n = int(self._inner.try_consume_tokens(toks[:allowed_len]))
         if n > 0:
-            self._guard.accept_many(toks[:n])
+            eff_n = min(n, allowed_len)
+            hist = guard._history
+            hist.extend(states[:eff_n])
+            if len(hist) > guard._HISTORY_LIMIT:
+                del hist[: len(hist) - guard._HISTORY_LIMIT]
+            guard.in_string, guard.escaped, guard.run = states[eff_n]
         return n
 
     def consume_token(self, tok_id: int) -> bool:
@@ -575,6 +591,7 @@ class GrammarHelper:
         whitespace_flexible: bool | None = False,
         eos_token_id: int | None = None,
         separators: tuple[str, str] | None = None,
+        canon_bpe_tier_a: bool = False,
     ) -> None:
         llguidance = _import_llguidance()
         self.tokenizer = tokenizer
@@ -612,9 +629,19 @@ class GrammarHelper:
         self._mask_ptr = int(self._mask_buf.ctypes.data)
         self._mask_nbytes = int(self._mask_buf.nbytes)
         self._llguidance = llguidance
+        self.canon_bpe_tier_a = bool(canon_bpe_tier_a)
+        self._canon_bpe_profile: CanonBPEProfile | None = (
+            get_canon_bpe_profile(self.ltok, include_other_valid=False) if self.canon_bpe_tier_a else None
+        )
 
     def new_matcher(self):
-        m = self._llguidance.LLMatcher(self.ltok, self.gram)
+        m: Any = self._llguidance.LLMatcher(self.ltok, self.gram)
+        if self._canon_bpe_profile is not None:
+            m = CanonBPEGuardedMatcher(
+                m,
+                CanonBPEStaticGuard(self._canon_bpe_profile, eos_token_id=self.eos_token_id),
+                enforce_dynamic=False,
+            )
         if self.upfront_ff:
             m.consume_tokens(self.upfront_ff)
         return m
@@ -1182,7 +1209,13 @@ class SyncMatcher:
         self.kind_m.unsafe_compute_mask_ptr(ptr, nbytes)
 
     def validate_tokens(self, tokens: Sequence[int]) -> bool:
-        return bool(self.kind_m.validate_tokens(list(tokens)))
+        toks = [int(t) for t in tokens]
+        if not toks:
+            return True
+        raw = self.kind_m.validate_tokens(toks)
+        if isinstance(raw, bool):
+            return raw
+        return int(raw) == len(toks)
 
     def is_stopped(self) -> bool:
         return bool(self.kind_m.is_stopped())
@@ -1219,23 +1252,1196 @@ def compute_rolling_doc_order(
     return list(range(n_docs))
 
 
+_CANON_PROFILE_LOCK = threading.Lock()
+_CANON_PROFILE_CACHE: OrderedDict[tuple[int, int, bool], "CanonBPEProfile"] = OrderedDict()
+_MAX_CANON_PROFILE_CACHE = 4
+
+# Structural/whitespace bytes that safely anchor JSON pre-tokenizer reset barriers.
+_CANON_BARRIER_LEAD_BYTES = frozenset((0x20, 0x09, 0x0A, 0x0D, 0x7B, 0x7D, 0x5B, 0x5D, 0x2C, 0x3A, 0x22))
+
+
+def take_ff_prefix(matcher: Any, stop_token_ids: AbstractSet[int] = frozenset()) -> list[int]:
+    """Return `matcher.compute_ff_tokens()` truncated strictly BEFORE the first stop token."""
+    out: list[int] = []
+    for raw_t in matcher.compute_ff_tokens():
+        tid = int(raw_t)
+        if tid in stop_token_ids:
+            break
+        out.append(tid)
+    return out
+
+
+def _effective_rollback_cap(matcher: Any, requested_cap: int) -> int:
+    """Bound speculative rollback depth by the minimum `H_buf - W_max` across any wrapped guards."""
+    cap = max(0, int(requested_cap))
+    seen: set[int] = set()
+    stack: list[Any] = [matcher]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        for g_attr in ("_guard", "whitespace_guard", "canon_guard"):
+            guard = getattr(cur, g_attr, None)
+            if guard is None:
+                continue
+            h_lim = getattr(guard, "_HISTORY_LIMIT", None)
+            if isinstance(h_lim, int) and h_lim > 0:
+                buf_lim = getattr(guard, "_buf_limit", None)
+                w_max = int(getattr(guard, "max_window_tokens", 0) or 0)
+                safe_depth = max(0, buf_lim - w_max) if (isinstance(buf_lim, int) and buf_lim > 0) else h_lim
+                cap = min(cap, safe_depth)
+        for child_attr in ("_inner", "kind_m", "std_m"):
+            child = getattr(cur, child_attr, None)
+            if child is not None:
+                stack.append(child)
+    return cap
+
+
+def _incomplete_utf8_tail_len(raw: bytes) -> int:
+    """Return byte length (`> 0`) of a trailing incomplete/invalid UTF-8 sequence, or `0` if complete/ASCII."""
+    n = len(raw)
+    if n == 0 or raw[-1] < 0x80:
+        return 0
+    cont = 0
+    idx = n - 1
+    while idx >= 0 and cont < 4 and (raw[idx] & 0xC0) == 0x80:
+        cont += 1
+        idx -= 1
+    if idx < 0:
+        return min(n, 3)
+    lead = raw[idx]
+    if lead < 0x80:
+        return 0
+    if 0xC2 <= lead <= 0xDF:
+        expected = 2
+    elif 0xE0 <= lead <= 0xEF:
+        expected = 3
+    elif 0xF0 <= lead <= 0xF4:
+        expected = 4
+    else:
+        return n - idx
+    tail = n - idx
+    return tail if tail < expected else 0
+
+
+def _ends_with_incomplete_utf8(raw: bytes) -> bool:
+    return _incomplete_utf8_tail_len(raw) > 0
+
+
+def _is_valid_utf8(raw: bytes) -> bool:
+    try:
+        raw.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _is_unused_placeholder_token(txt: str) -> bool:
+    if txt == "[multimodal]":
+        return True
+    return txt.startswith("<unused") and txt.endswith(">") and len(txt) > 8 and txt[7:-1].isdigit()
+
+
+class CanonBPEProfile:
+    """Precomputed static Canonical-BPE exclusion bitmask (`~32 KiB`) and compact token-byte table.
+
+    Tier-A default static exclusion (`include_other_valid=False`) bans ONLY unambiguously dead /
+    non-canonical vocabulary artifacts:
+      - Duplicate byte-fallback aliases (e.g. Gemma-4's `110` `<0xNN>` tokens; Qwen3.5: `0`)
+      - Unmarked `<unusedN>` + `[multimodal]` placeholders (e.g. Gemma-4's `6,227 + 1 = 6,228`; Qwen3.5: `0`).
+
+    Explicitly PRESERVED by default:
+      - Gemma-4's `70` SentencePiece user-defined HTML/OCR layout tokens (`IDs 168..237`: `<table>`,
+        `<tr>`, `<td>`, `</table>`, `<h1>..<h6>`, `<bbox>`, `</bbox>`, etc., plus other valid tokens)
+      - All partial/invalid UTF-8 multibyte fragments (preventing multi-token UTF-8 regressions)
+      - All special and EOS tokens.
+    """
+
+    __slots__ = (
+        "ltok",
+        "vocab_size",
+        "words",
+        "last_word_mask",
+        "include_other_valid",
+        "static_blocked_mask",
+        "static_blocked_ids",
+        "dup_alias_ids",
+        "unused_ids",
+        "other_valid_noncanon_ids",
+        "dup_alias_count",
+        "unused_count",
+        "other_valid_noncanon_count",
+        "partial_utf8_preserved_count",
+        "_flat_bytes",
+        "_offsets",
+        "_lead_is_barrier",
+    )
+
+    def __init__(self, ltok: Any, *, include_other_valid: bool = False) -> None:
+        self.ltok = ltok
+        self.include_other_valid = bool(include_other_valid)
+        vocab_size = int(ltok.vocab_size)
+        self.vocab_size = vocab_size
+        self.words = (vocab_size + 31) // 32
+        used = vocab_size % 32
+        self.last_word_mask = np.uint32(0xFFFFFFFF if used == 0 else ((1 << used) - 1))
+
+        decode_bytes = ltok.decode_bytes
+        tokenize_bytes = ltok.tokenize_bytes
+        is_special = getattr(ltok, "is_special_token", lambda _tid: False)
+        eos_tok = getattr(ltok, "eos_token", None)
+        eos_id = int(eos_tok) if eos_tok is not None else -1
+
+        flat = bytearray()
+        offsets = np.empty(vocab_size + 1, dtype=np.uint32)
+        lead_barrier = np.zeros(vocab_size, dtype=np.bool_)
+        by_bytes: dict[bytes, list[int]] = {}
+        special_flags = np.zeros(vocab_size, dtype=np.bool_)
+
+        for tid in range(vocab_size):
+            offsets[tid] = len(flat)
+            spec = bool(is_special(tid)) or (tid == eos_id)
+            special_flags[tid] = spec
+            raw = bytes(decode_bytes([tid]))
+            if raw:
+                flat.extend(raw)
+                if raw[0] in _CANON_BARRIER_LEAD_BYTES:
+                    lead_barrier[tid] = True
+                if not spec and len(raw) <= 4:
+                    by_bytes.setdefault(raw, []).append(tid)
+        offsets[vocab_size] = len(flat)
+
+        self._flat_bytes = bytes(flat)
+        self._offsets = offsets
+        self._lead_is_barrier = lead_barrier
+
+        dup_aliases: set[int] = set()
+        for raw, ids in by_bytes.items():
+            if len(ids) > 1:
+                re_c = list(tokenize_bytes(raw))
+                canon_id = int(re_c[0]) if len(re_c) == 1 else ids[0]
+                for x in ids:
+                    if x != canon_id:
+                        dup_aliases.add(x)
+
+        dup_list: list[int] = []
+        unused_list: list[int] = []
+        other_list: list[int] = []
+        partial_utf8_cnt = 0
+
+        for tid in range(vocab_size):
+            s0 = int(offsets[tid])
+            s1 = int(offsets[tid + 1])
+            if s0 == s1 or bool(special_flags[tid]):
+                continue
+            raw = self._flat_bytes[s0:s1]
+            re_t = list(tokenize_bytes(raw))
+            if len(re_t) != 1 or int(re_t[0]) != tid:
+                if _is_valid_utf8(raw):
+                    if tid in dup_aliases:
+                        dup_list.append(tid)
+                    else:
+                        txt = raw.decode("utf-8")
+                        if _is_unused_placeholder_token(txt):
+                            unused_list.append(tid)
+                        else:
+                            other_list.append(tid)
+                else:
+                    partial_utf8_cnt += 1
+
+        blocked_ids = list(dup_list) + list(unused_list)
+        if self.include_other_valid:
+            blocked_ids.extend(other_list)
+
+        mask = np.zeros(self.words, dtype=np.uint32)
+        if blocked_ids:
+            arr = np.asarray(blocked_ids, dtype=np.int64)
+            np.bitwise_or.at(mask, arr >> 5, np.uint32(1) << (arr & 31).astype(np.uint32))
+        mask.setflags(write=False)
+
+        self.static_blocked_mask = mask
+        self.static_blocked_ids = frozenset(blocked_ids)
+        self.dup_alias_ids = frozenset(dup_list)
+        self.unused_ids = frozenset(unused_list)
+        self.other_valid_noncanon_ids = frozenset(other_list)
+        self.dup_alias_count = len(dup_list)
+        self.unused_count = len(unused_list)
+        self.other_valid_noncanon_count = len(other_list)
+        self.partial_utf8_preserved_count = partial_utf8_cnt
+
+    def token_bytes(self, token_id: int) -> bytes:
+        tid = int(token_id)
+        if 0 <= tid < self.vocab_size:
+            return self._flat_bytes[int(self._offsets[tid]) : int(self._offsets[tid + 1])]
+        return b""
+
+    def is_barrier_token(self, token_id: int) -> bool:
+        tid = int(token_id)
+        if 0 <= tid < self.vocab_size:
+            return bool(self._lead_is_barrier[tid])
+        return False
+
+    @property
+    def cached_mask_bytes(self) -> int:
+        return int(self.static_blocked_mask.nbytes)
+
+    @property
+    def total_profile_bytes(self) -> int:
+        return (
+            int(self.static_blocked_mask.nbytes)
+            + len(self._flat_bytes)
+            + int(self._offsets.nbytes)
+            + int(self._lead_is_barrier.nbytes)
+        )
+
+
+def get_canon_bpe_profile(ltok: Any, *, include_other_valid: bool = False) -> CanonBPEProfile:
+    """Return process-cached `CanonBPEProfile` for `ltok`."""
+    key = (id(ltok), int(ltok.vocab_size), bool(include_other_valid))
+    with _CANON_PROFILE_LOCK:
+        prof = _CANON_PROFILE_CACHE.get(key)
+        if prof is not None and prof.ltok is ltok:
+            _CANON_PROFILE_CACHE.move_to_end(key)
+            return prof
+    prof = CanonBPEProfile(ltok, include_other_valid=include_other_valid)
+    with _CANON_PROFILE_LOCK:
+        _CANON_PROFILE_CACHE[key] = prof
+        _CANON_PROFILE_CACHE.move_to_end(key)
+        while len(_CANON_PROFILE_CACHE) > _MAX_CANON_PROFILE_CACHE:
+            _CANON_PROFILE_CACHE.popitem(last=False)
+    return prof
+
+
+def _restrict_static_canon_mask_u32(
+    profile: CanonBPEProfile,
+    mask_u32: np.ndarray,
+    *,
+    eos_token_id: int = -1,
+) -> bool:
+    """Clear Tier-A static blocked bits in place, preserving `eos_token_id` and failing open if zero survivors remain."""
+    if not profile.static_blocked_ids:
+        return False
+    blocked = profile.static_blocked_mask
+    n_words = min(len(mask_u32), len(blocked))
+    if n_words == 0:
+        return False
+    survivors = mask_u32[:n_words] & (~blocked[:n_words])
+    if 0 <= eos_token_id < profile.vocab_size:
+        ew = eos_token_id >> 5
+        if ew < n_words:
+            ebit = np.uint32(1) << np.uint32(eos_token_id & 31)
+            if int(mask_u32[ew]) & int(ebit):
+                survivors[ew] |= ebit
+    if n_words == profile.words:
+        survivors[n_words - 1] &= profile.last_word_mask
+    if not bool(np.any(survivors != 0)):
+        return False
+    mask_u32[:n_words] = survivors
+    return True
+
+
+class CanonBPEStaticGuard:
+    """Zero-history Tier-A static Canonical-BPE guard (`~32 KiB` shared bitmask, fail-open).
+
+    Designed for opt-in production hygiene on tokenizers with dead/duplicate byte-fallback or
+    `<unusedN>` artifacts (e.g., Gemma-4's `6,338` dead/duplicate tokens) while explicitly
+    preserving SentencePiece HTML/OCR layout tokens (`IDs 168..237`). Adds zero per-token
+    history allocation and zero rollback depth ceiling (`H_buf = inf`).
+    """
+
+    __slots__ = ("profile", "eos_token_id")
+
+    def __init__(self, profile: CanonBPEProfile, *, eos_token_id: int | None = None) -> None:
+        self.profile = profile
+        raw_eos = eos_token_id if eos_token_id is not None else getattr(profile.ltok, "eos_token", None)
+        self.eos_token_id = int(raw_eos) if raw_eos is not None else -1
+
+    def reset(self) -> None:
+        return None
+
+    def deep_copy(self) -> CanonBPEStaticGuard:
+        return type(self)(self.profile, eos_token_id=self.eos_token_id)
+
+    def accept(self, token_id: int) -> None:
+        _ = token_id
+
+    def accept_many(self, token_ids: Sequence[int]) -> None:
+        _ = token_ids
+
+    def rollback(self, count: int) -> None:
+        _ = count
+
+    def is_static_blocked(self, token_id: int) -> bool:
+        tid = int(token_id)
+        if tid == self.eos_token_id:
+            return False
+        return tid in self.profile.static_blocked_ids
+
+    def is_canonical_next(self, token_id: int) -> bool:
+        return not self.is_static_blocked(token_id)
+
+    def is_canonical_sequence(self, token_ids: Sequence[int]) -> bool:
+        return not any(self.is_static_blocked(t) for t in token_ids)
+
+    def restrict_mask_u32(self, mask_u32: np.ndarray) -> bool:
+        return _restrict_static_canon_mask_u32(self.profile, mask_u32, eos_token_id=self.eos_token_id)
+
+
+class CanonBPEGuard:
+    """Two-tier Canonical-BPE guard with pre-tokenizer reset-barrier bounded left-ripple check.
+
+    Retains `_HISTORY_LIMIT + max_window_tokens` (`268`) entries so Axiom A3 holds strictly for
+    every speculative rollback depth `L_spec <= _HISTORY_LIMIT` (`256`), preserving a full
+    `max_window_tokens` lookbehind window even after rolling back 256 tokens.
+
+    When closing a multi-token UTF-8 character (`inc_utf8 == True`), performs a differential
+    comparison anchored before the trailing incomplete UTF-8 span (`stable_bytes`), so any
+    left-edge truncation artifact cancels identically on both sides.
+    """
+
+    _HISTORY_LIMIT = 256
+    __slots__ = (
+        "profile",
+        "max_window_tokens",
+        "max_window_bytes",
+        "eos_token_id",
+        "_buf_limit",
+        "_tokens",
+        "_cached_anchor_len",
+        "_cached_anchor_bytes",
+        "_cached_anchor_re",
+        "_cached_stable_bytes",
+        "_cached_stable_re",
+        "_cached_open_toks",
+        "_cached_inc_utf8",
+    )
+
+    def __init__(
+        self,
+        profile: CanonBPEProfile,
+        *,
+        max_window_tokens: int = 12,
+        max_window_bytes: int = 128,
+        eos_token_id: int | None = None,
+    ) -> None:
+        if int(max_window_tokens) < 2:
+            raise ValueError(f"max_window_tokens must be >= 2, got {max_window_tokens}")
+        self.profile = profile
+        self.max_window_tokens = int(max_window_tokens)
+        self.max_window_bytes = max(16, int(max_window_bytes))
+        raw_eos = eos_token_id if eos_token_id is not None else getattr(profile.ltok, "eos_token", None)
+        self.eos_token_id = int(raw_eos) if raw_eos is not None else -1
+        # Retain `HISTORY_LIMIT + max_window_tokens` so `rollback(256)` still leaves >= `max_window_tokens`.
+        self._buf_limit = self._HISTORY_LIMIT + self.max_window_tokens
+        self._tokens: list[int] = []
+        self._cached_anchor_len: int = -1
+        self._cached_anchor_bytes: bytes = b""
+        self._cached_anchor_re: list[int] = []
+        self._cached_stable_bytes: bytes = b""
+        self._cached_stable_re: list[int] = []
+        self._cached_open_toks: list[int] = []
+        self._cached_inc_utf8: bool = False
+
+    def _invalidate_cache(self) -> None:
+        self._cached_anchor_len = -1
+        self._cached_anchor_bytes = b""
+        self._cached_anchor_re = []
+        self._cached_stable_bytes = b""
+        self._cached_stable_re = []
+        self._cached_open_toks = []
+        self._cached_inc_utf8 = False
+
+    def reset(self) -> None:
+        self._tokens.clear()
+        self._invalidate_cache()
+
+    def deep_copy(self) -> CanonBPEGuard:
+        cloned = type(self)(
+            self.profile,
+            max_window_tokens=self.max_window_tokens,
+            max_window_bytes=self.max_window_bytes,
+            eos_token_id=self.eos_token_id,
+        )
+        cloned._tokens = list(self._tokens)
+        return cloned
+
+    def accept(self, token_id: int) -> None:
+        self._tokens.append(int(token_id))
+        if len(self._tokens) > self._buf_limit:
+            del self._tokens[: len(self._tokens) - self._buf_limit]
+        self._invalidate_cache()
+
+    def accept_many(self, token_ids: Sequence[int]) -> None:
+        if not token_ids:
+            return
+        self._tokens.extend(int(t) for t in token_ids)
+        if len(self._tokens) > self._buf_limit:
+            del self._tokens[: len(self._tokens) - self._buf_limit]
+        self._invalidate_cache()
+
+    def rollback(self, count: int) -> None:
+        n = int(count)
+        if n <= 0:
+            return
+        if n <= len(self._tokens):
+            del self._tokens[-n:]
+        else:
+            self._tokens.clear()
+        self._invalidate_cache()
+
+    def is_static_blocked(self, token_id: int) -> bool:
+        tid = int(token_id)
+        if tid == self.eos_token_id:
+            return False
+        return tid in self.profile.static_blocked_ids
+
+    def _select_anchor_slice(self, tokens: Sequence[int]) -> list[int]:
+        """Select a bounded suffix `[cut:n]` anchored at a certified reset barrier (`<= W_max`)."""
+        n = len(tokens)
+        if n == 0:
+            return []
+        lo = max(0, n - self.max_window_tokens)
+        prof = self.profile
+        start = lo
+        if n >= 2:
+            for idx in range(lo, n - 1):
+                if prof.is_barrier_token(tokens[idx]):
+                    start = idx
+                    break
+        byte_sum = 0
+        cut = n
+        for idx in range(n - 1, start - 1, -1):
+            blen = len(prof.token_bytes(tokens[idx]))
+            if cut < n and (byte_sum + blen) > self.max_window_bytes:
+                break
+            byte_sum += blen
+            cut = idx
+        return [int(t) for t in tokens[cut:n]]
+
+    def _split_incomplete_utf8_span(self, w_toks: list[int]) -> tuple[bytes, list[int], list[int]]:
+        """Split `w_toks` into `(stable_bytes, stable_re, open_toks)` prior to the trailing open UTF-8 char."""
+        prof = self.profile
+        split_idx = len(w_toks) - 1
+        while split_idx > 0:
+            pref_b = b"".join(prof.token_bytes(t) for t in w_toks[:split_idx])
+            if not _ends_with_incomplete_utf8(pref_b):
+                return (
+                    pref_b,
+                    [int(t) for t in prof.ltok.tokenize_bytes(pref_b)] if pref_b else [],
+                    w_toks[split_idx:],
+                )
+            split_idx -= 1
+        return b"", [], list(w_toks)
+
+    def _ensure_anchor_cache(self) -> tuple[bytes, list[int], bool, bytes, list[int], list[int]]:
+        if self._cached_anchor_len == len(self._tokens):
+            return (
+                self._cached_anchor_bytes,
+                self._cached_anchor_re,
+                self._cached_inc_utf8,
+                self._cached_stable_bytes,
+                self._cached_stable_re,
+                self._cached_open_toks,
+            )
+        w_toks = self._select_anchor_slice(self._tokens)
+        if not w_toks:
+            self._cached_anchor_len = len(self._tokens)
+            self._cached_anchor_bytes = b""
+            self._cached_anchor_re = []
+            self._cached_inc_utf8 = False
+            self._cached_stable_bytes = b""
+            self._cached_stable_re = []
+            self._cached_open_toks = []
+            return b"", [], False, b"", [], []
+        w_bytes = b"".join(self.profile.token_bytes(t) for t in w_toks)
+        inc_utf8 = _ends_with_incomplete_utf8(w_bytes)
+        if inc_utf8:
+            base_re: list[int] = []
+            stable_b, stable_re, open_toks = self._split_incomplete_utf8_span(w_toks)
+        else:
+            base_re = [int(t) for t in self.profile.ltok.tokenize_bytes(w_bytes)]
+            stable_b, stable_re, open_toks = w_bytes, base_re, []
+        self._cached_anchor_len = len(self._tokens)
+        self._cached_anchor_bytes = w_bytes
+        self._cached_anchor_re = base_re
+        self._cached_inc_utf8 = inc_utf8
+        self._cached_stable_bytes = stable_b
+        self._cached_stable_re = stable_re
+        self._cached_open_toks = open_toks
+        return w_bytes, base_re, inc_utf8, stable_b, stable_re, open_toks
+
+    def is_canonical_next(self, token_id: int) -> bool:
+        """Return True iff appending `token_id` preserves canonical BPE under the bounded guard."""
+        tid = int(token_id)
+        if tid == self.eos_token_id or tid < 0 or tid >= self.profile.vocab_size:
+            return True
+        is_special = getattr(self.profile.ltok, "is_special_token", None)
+        if callable(is_special) and bool(is_special(tid)):
+            return True
+        if tid in self.profile.static_blocked_ids:
+            return False
+        v_bytes = self.profile.token_bytes(tid)
+        if not v_bytes:
+            return True
+
+        w_bytes, base_re, inc_utf8, _stable_b, stable_re, open_toks = self._ensure_anchor_cache()
+        comb = w_bytes + v_bytes
+        if _ends_with_incomplete_utf8(comb):
+            return True
+        ext_re = [int(t) for t in self.profile.ltok.tokenize_bytes(comb)]
+        if inc_utf8:
+            expected_tail = open_toks + [tid]
+            return (
+                len(ext_re) == len(stable_re) + len(expected_tail)
+                and ext_re[: len(stable_re)] == stable_re
+                and ext_re[len(stable_re) :] == expected_tail
+            )
+        return len(ext_re) == len(base_re) + 1 and ext_re[-1] == tid and ext_re[:-1] == base_re
+
+    def is_canonical_sequence(self, token_ids: Sequence[int]) -> bool:
+        """Return True iff every token in `token_ids` preserves canonical BPE sequentially."""
+        if not token_ids:
+            return True
+        if len(token_ids) == 1:
+            return self.is_canonical_next(int(token_ids[0]))
+        saved_len = len(self._tokens)
+        if saved_len + len(token_ids) <= self._buf_limit:
+            pushed = 0
+            try:
+                for raw_tid in token_ids:
+                    tid = int(raw_tid)
+                    if not self.is_canonical_next(tid):
+                        return False
+                    self.accept(tid)
+                    pushed += 1
+                return True
+            finally:
+                if pushed > 0:
+                    self.rollback(pushed)
+        probe = CanonBPEGuard(
+            self.profile,
+            max_window_tokens=self.max_window_tokens,
+            max_window_bytes=self.max_window_bytes,
+            eos_token_id=self.eos_token_id,
+        )
+        probe._tokens = list(self._tokens[-self.max_window_tokens :])
+        for raw_tid in token_ids:
+            tid = int(raw_tid)
+            if not probe.is_canonical_next(tid):
+                return False
+            probe.accept(tid)
+        return True
+
+    def restrict_mask_u32(self, mask_u32: np.ndarray) -> bool:
+        return _restrict_static_canon_mask_u32(self.profile, mask_u32, eos_token_id=self.eos_token_id)
+
+
+class CanonBPEGuardedMatcher:
+    """Drop-in `LLMatcher` wrapper conforming strictly to `grammar.py`'s 10-method `__slots__` protocol.
+
+    Matches `WhitespaceGuardedMatcher` fail-open semantics:
+      - `unsafe_compute_mask_ptr`, `validate_tokens`, and `try_consume_tokens` enforce the guard.
+      - `consume_token` and `consume_tokens` delegate to `_inner` and record accepted tokens in
+        `_guard` without rejecting fail-open mask picks or deterministic `compute_ff_tokens()` runs.
+      - Defaults to `enforce_dynamic=False` (opt-in Tier-A static hygiene only).
+    """
+
+    __slots__ = ("_inner", "_guard", "_enforce_dynamic")
+
+    def __init__(
+        self,
+        inner: Any,
+        guard: CanonBPEStaticGuard | CanonBPEGuard,
+        *,
+        enforce_dynamic: bool = False,
+    ) -> None:
+        if enforce_dynamic and not isinstance(guard, CanonBPEGuard):
+            raise TypeError("CanonBPEGuardedMatcher(enforce_dynamic=True) requires CanonBPEGuard")
+        self._inner = inner
+        self._guard = guard
+        self._enforce_dynamic = bool(enforce_dynamic)
+
+    @property
+    def canon_guard(self) -> CanonBPEStaticGuard | CanonBPEGuard:
+        return self._guard
+
+    def validate_tokens(self, tokens: Sequence[int]) -> bool:
+        toks = [int(t) for t in tokens]
+        if not toks:
+            return True
+        if self._enforce_dynamic:
+            if not self._guard.is_canonical_sequence(toks):
+                return False
+        else:
+            if any(self._guard.is_static_blocked(tid) for tid in toks):
+                return False
+        raw = self._inner.validate_tokens(toks)
+        if isinstance(raw, bool):
+            return raw
+        return int(raw) == len(toks)
+
+    def try_consume_tokens(self, tokens: Sequence[int]) -> int:
+        toks = [int(t) for t in tokens]
+        if not toks:
+            return 0
+        if len(toks) == 1:
+            t0 = toks[0]
+            if self._enforce_dynamic:
+                if not self._guard.is_canonical_next(t0):
+                    return 0
+            elif self._guard.is_static_blocked(t0):
+                return 0
+            n = int(self._inner.try_consume_tokens(toks))
+            if n == 1:
+                self._guard.accept(t0)
+            return n
+        allowed_len = 0
+        if self._enforce_dynamic:
+            assert isinstance(self._guard, CanonBPEGuard)
+            if len(self._guard._tokens) + len(toks) <= self._guard._buf_limit:
+                try:
+                    for tid in toks:
+                        if not self._guard.is_canonical_next(tid):
+                            break
+                        self._guard.accept(tid)
+                        allowed_len += 1
+                finally:
+                    if allowed_len > 0:
+                        self._guard.rollback(allowed_len)
+            else:
+                probe = CanonBPEGuard(
+                    self._guard.profile,
+                    max_window_tokens=self._guard.max_window_tokens,
+                    max_window_bytes=self._guard.max_window_bytes,
+                    eos_token_id=self._guard.eos_token_id,
+                )
+                probe._tokens = list(self._guard._tokens[-self._guard.max_window_tokens :])
+                for tid in toks:
+                    if not probe.is_canonical_next(tid):
+                        break
+                    probe.accept(tid)
+                    allowed_len += 1
+        else:
+            for tid in toks:
+                if self._guard.is_static_blocked(tid):
+                    break
+                allowed_len += 1
+        if allowed_len == 0:
+            return 0
+        n = int(self._inner.try_consume_tokens(toks[:allowed_len]))
+        if n > 0:
+            self._guard.accept_many(toks[: min(n, allowed_len)])
+        return n
+
+    def consume_token(self, tok_id: int) -> bool:
+        """Delegate unconditionally like `WhitespaceGuardedMatcher.consume_token` so fail-open picks commit."""
+        tid = int(tok_id)
+        ok = bool(self._inner.consume_token(tid))
+        if ok:
+            self._guard.accept(tid)
+        return ok
+
+    def consume_tokens(self, tokens: Sequence[int]) -> bool:
+        """Delegate unconditionally like `WhitespaceGuardedMatcher.consume_tokens` so forced FF commits."""
+        toks = [int(t) for t in tokens]
+        ok = bool(self._inner.consume_tokens(toks))
+        if ok:
+            self._guard.accept_many(toks)
+        return ok
+
+    def rollback(self, count: int) -> None:
+        n = int(count)
+        if n <= 0:
+            return
+        self._guard.rollback(n)
+        self._inner.rollback(n)
+
+    def compute_ff_tokens(self) -> list[int]:
+        return list(self._inner.compute_ff_tokens())
+
+    def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+        self._inner.unsafe_compute_mask_ptr(ptr, nbytes)
+        n_words = int(nbytes) // 4
+        if n_words > 0:
+            c_arr = (ctypes.c_uint32 * n_words).from_address(int(ptr))
+            mask_view = np.ctypeslib.as_array(c_arr)
+            self._guard.restrict_mask_u32(mask_view)
+
+    def is_stopped(self) -> bool:
+        return bool(self._inner.is_stopped())
+
+    def is_accepting(self) -> bool:
+        return bool(self._inner.is_accepting())
+
+    def deep_copy(self) -> CanonBPEGuardedMatcher:
+        inner_copy = self._inner.deep_copy() if self._inner is not None else None
+        return type(self)(
+            inner_copy,
+            self._guard.deep_copy(),
+            enforce_dynamic=self._enforce_dynamic,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _snapshot_pld_state(pld: Any) -> Any:
+    if pld is None:
+        return None
+    snap_fn = getattr(pld, "snapshot_state", None)
+    if callable(snap_fn):
+        return snap_fn()
+    if all(hasattr(pld, attr) for attr in ("_cursor", "_self_indexed_upto", "_self_anchors", "_self_index")):
+        return (
+            int(pld._cursor),
+            int(pld._self_indexed_upto),
+            list(pld._self_anchors),
+            dict(pld._self_index),
+        )
+    return None
+
+
+def _restore_pld_state(pld: Any, snap: Any) -> None:
+    if pld is None or snap is None:
+        return
+    restore_fn = getattr(pld, "restore_state", None)
+    if callable(restore_fn):
+        restore_fn(snap)
+        return
+    cursor, upto, anchors, self_idx = snap
+    pld._cursor = int(cursor)
+    pld._self_indexed_upto = int(upto)
+    pld._self_anchors = list(anchors)
+    pld._self_index = dict(self_idx)
+
+
+class ZeroCloneGaaDSpeculativeVerifier:
+    """Zero-clone Grammar-as-a-Drafter (`GaaD`) speculative drafter & in-place verifier.
+
+    Eliminates `LLMatcher.deep_copy()` during both speculative draft planning
+    (`build_gaad_draft_plan`: atomic non-poisoning `try_consume_tokens` + `try/finally: rollback`)
+    and multi-token verification (`verify_plan_in_place`: in-place advance +
+    `except BaseException: rollback`), enforcing bisimulation axioms (A1-A3) across raw and
+    wrapped matchers (`WhitespaceGuardedMatcher`, `SyncMatcher`, `CanonBPEGuardedMatcher`).
+    """
+
+    __slots__ = (
+        "stop_token_ids",
+        "vocab_size",
+        "old_to_new",
+        "new_to_old",
+        "json_gram",
+        "max_rollback_depth",
+    )
+
+    def __init__(
+        self,
+        stop_token_ids: AbstractSet[int] = frozenset(),
+        *,
+        vocab_size: int | None = None,
+        new_to_old: np.ndarray | None = None,
+        old_to_new: np.ndarray | None = None,
+        json_gram: Any = None,
+        max_rollback_depth: int = 128,
+    ) -> None:
+        if int(max_rollback_depth) < 1:
+            raise ValueError(f"max_rollback_depth must be >= 1, got {max_rollback_depth}")
+        self.stop_token_ids = frozenset(int(t) for t in stop_token_ids)
+        self.vocab_size = None if vocab_size is None else int(vocab_size)
+        self.new_to_old = new_to_old
+        self.old_to_new = old_to_new
+        self.json_gram = json_gram
+        self.max_rollback_depth = int(max_rollback_depth)
+
+    def _token_in_bounds(self, tok: int) -> bool:
+        if tok in self.stop_token_ids or tok < 0:
+            return False
+        if self.vocab_size is not None and tok >= self.vocab_size:
+            return False
+        if self.old_to_new is not None and (tok >= len(self.old_to_new) or int(self.old_to_new[tok]) < 0):
+            return False
+        return True
+
+    def _has_pruned_token(self, matcher: Any) -> bool:
+        gram = self.json_gram
+        if gram is None:
+            return True
+        mask_lock = getattr(gram, "_mask_lock", None)
+        mask_ptr = getattr(gram, "_mask_ptr", None)
+        mask_nbytes = getattr(gram, "_mask_nbytes", None)
+        mask_buf = getattr(gram, "_mask_buf", None)
+        k_word = getattr(gram, "k_word", None)
+        k_bit = getattr(gram, "k_bit", None)
+        if (
+            mask_lock is not None
+            and mask_ptr is not None
+            and mask_nbytes is not None
+            and mask_buf is not None
+            and k_word is not None
+            and k_bit is not None
+        ):
+            with mask_lock:
+                matcher.unsafe_compute_mask_ptr(mask_ptr, mask_nbytes)
+                return bool(np.any(((mask_buf[k_word] >> k_bit) & 1) != 0))
+        probe_fn = getattr(gram, "has_any_allowed", None)
+        if callable(probe_fn):
+            return bool(probe_fn(matcher))
+        return True
+
+    def filter_drafts_zero_clone(
+        self,
+        drafts: Sequence[int],
+        matcher: Any,
+        *,
+        max_len: int | None = None,
+        stop_on_ff: bool = True,
+    ) -> list[int]:
+        """Drop-in zero-clone replacement for `filter_drafts_with_grammar` (exact bisimulation)."""
+        if not drafts:
+            return []
+        limit = len(drafts) if max_len is None else max(0, int(max_len))
+        if limit == 0:
+            return []
+        if matcher is None:
+            out: list[int] = []
+            for raw_dt in drafts[:limit]:
+                dt = int(raw_dt)
+                if not self._token_in_bounds(dt):
+                    break
+                out.append(dt)
+            return out
+        if matcher.is_stopped():
+            return []
+        if not self._has_pruned_token(matcher):
+            return []
+
+        cap = min(limit, _effective_rollback_cap(matcher, self.max_rollback_depth))
+        if cap <= 0:
+            return []
+        safe: list[int] = []
+        consumed = 0
+        try:
+            for raw_dt in drafts[:cap]:
+                dt = int(raw_dt)
+                if not self._token_in_bounds(dt):
+                    break
+                n_acc = int(matcher.try_consume_tokens([dt]))
+                if n_acc != 1:
+                    break
+                consumed += 1
+                if matcher.is_stopped():
+                    break
+                if stop_on_ff and take_ff_prefix(matcher, self.stop_token_ids):
+                    break
+                if not self._has_pruned_token(matcher):
+                    break
+                safe.append(dt)
+        finally:
+            if consumed > 0:
+                matcher.rollback(consumed)
+        return safe
+
+    def build_gaad_draft_plan(
+        self,
+        matcher: Any,
+        sim_ctx: Sequence[int],
+        propose_fn: Callable[[Sequence[int], int], Sequence[int]],
+        *,
+        max_model_tokens: int = 6,
+        max_total_tokens: int = 12,
+        pld_drafter: Any = None,
+    ) -> list[tuple[int, bool]]:
+        """Build interleaved `(token_id, is_forced_ff)` draft plan with ZERO `deep_copy()` calls.
+
+        Guarantees both `matcher` state (`try/finally: rollback`) and optional `pld_drafter`
+        `_cursor`/`_self_index` state are restored cleanly on exit (including on exceptions).
+        """
+        if matcher is None or matcher.is_stopped():
+            return []
+        eff_total = min(int(max_total_tokens), _effective_rollback_cap(matcher, self.max_rollback_depth))
+        eff_model = max(0, int(max_model_tokens))
+        if eff_total <= 0:
+            return []
+
+        pld_snap = _snapshot_pld_state(pld_drafter)
+        plan: list[tuple[int, bool]] = []
+        ctx = [int(t) for t in sim_ctx]
+        model_used = 0
+        consumed = 0
+        try:
+            while len(plan) < eff_total and not matcher.is_stopped():
+                ff = take_ff_prefix(matcher, self.stop_token_ids)
+                if ff:
+                    clean_take: list[int] = []
+                    for t in ff[: eff_total - len(plan)]:
+                        if not self._token_in_bounds(t):
+                            break
+                        clean_take.append(t)
+                    if not clean_take:
+                        break
+                    if not matcher.consume_tokens(clean_take):
+                        break
+                    consumed += len(clean_take)
+                    for t in clean_take:
+                        plan.append((t, True))
+                        ctx.append(t)
+                    continue
+
+                if model_used >= eff_model:
+                    break
+                if not self._has_pruned_token(matcher):
+                    break
+                rem_m = min(eff_model - model_used, eff_total - len(plan))
+                cands = propose_fn(ctx, rem_m)
+                if not cands:
+                    break
+                added_any = False
+                for raw_dt in cands:
+                    if model_used >= eff_model or len(plan) >= eff_total:
+                        break
+                    dt = int(raw_dt)
+                    if not self._token_in_bounds(dt):
+                        break
+                    if int(matcher.try_consume_tokens([dt])) != 1:
+                        break
+                    consumed += 1
+                    plan.append((dt, False))
+                    ctx.append(dt)
+                    model_used += 1
+                    added_any = True
+                    if matcher.is_stopped():
+                        break
+                    if take_ff_prefix(matcher, self.stop_token_ids):
+                        break
+                    if not self._has_pruned_token(matcher):
+                        break
+                if not added_any:
+                    break
+        finally:
+            if consumed > 0:
+                matcher.rollback(consumed)
+            _restore_pld_state(pld_drafter, pld_snap)
+        return plan
+
+    def verify_plan_in_place(
+        self,
+        matcher: Any,
+        pending_tokens: Sequence[int],
+        draft_plan: Sequence[tuple[int, bool]],
+        pick_token_fn: Callable[[int, Any, list[int]], int],
+        *,
+        emitted_history: Sequence[int],
+        max_new_tokens: int,
+    ) -> dict[str, Any]:
+        """Verify `draft_plan` IN-PLACE on live `matcher` with ZERO `deep_copy()` calls.
+
+        Preconditions:
+          - `len(pending_tokens) >= 1` (anchor token + any committed FF prefix).
+          - `pick_token_fn(slot_idx, matcher, emitted_history)` MUST return either a token in
+            `stop_token_ids` or a grammar-valid token for the current `matcher` state (e.g. via
+            `GrammarHelper.pick_valid_token`); returning a grammar-invalid token raises
+            `RuntimeError` and may leave raw `LLMatcher` in an error state.
+        """
+        m_pend = len(pending_tokens)
+        if m_pend < 1:
+            raise ValueError("verify_plan_in_place requires len(pending_tokens) >= 1")
+        draft_toks = [int(t) for t, _ in draft_plan]
+        k_len = len(draft_toks)
+        rem_cap = max(0, int(max_new_tokens))
+
+        if rem_cap == 0 or matcher.is_stopped():
+            return {
+                "emitted": [],
+                "next_pending": [],
+                "accepted_drafts": 0,
+                "ff_accepted_in_window": 0,
+                "ff_appended_tail": 0,
+                "logit_evals": 0,
+                "kv_keep_inputs": m_pend,
+                "kv_rewound_cols": k_len,
+                "stopped": True,
+            }
+
+        emitted: list[int] = []
+        hist = [int(t) for t in emitted_history]
+        next_pending: list[int] = []
+        accepted_drafts = 0
+        ff_accepted_in_window = 0
+        ff_appended_tail = 0
+        logit_evals = 0
+        stopped = False
+        matcher_consumed = 0
+
+        def _commit_ff_tokens(ff_slice: list[int]) -> int:
+            nonlocal matcher_consumed
+            if not ff_slice:
+                return 0
+            if not matcher.consume_tokens(ff_slice):
+                raise RuntimeError(f"Deterministic FF consume failed on {len(ff_slice)} tokens")
+            matcher_consumed += len(ff_slice)
+            return len(ff_slice)
+
+        try:
+            j = 0
+            while j < k_len and len(emitted) < rem_cap:
+                if matcher.is_stopped():
+                    stopped = True
+                    break
+
+                ff_cur = take_ff_prefix(matcher, self.stop_token_ids)
+                if ff_cur:
+                    n_in = 0
+                    while (
+                        n_in < len(ff_cur)
+                        and (j + n_in) < k_len
+                        and draft_toks[j + n_in] == ff_cur[n_in]
+                        and (len(emitted) + n_in) < rem_cap
+                    ):
+                        n_in += 1
+                    if n_in > 0:
+                        ff_in = ff_cur[:n_in]
+                        _commit_ff_tokens(ff_in)
+                        emitted.extend(ff_in)
+                        hist.extend(ff_in)
+                        accepted_drafts += n_in
+                        ff_accepted_in_window += n_in
+                    ff_rem = ff_cur[n_in : max(n_in, min(len(ff_cur), n_in + (rem_cap - len(emitted))))]
+                    if ff_rem:
+                        _commit_ff_tokens(ff_rem)
+                        emitted.extend(ff_rem)
+                        hist.extend(ff_rem)
+                        ff_appended_tail += len(ff_rem)
+                    if matcher.is_stopped() or len(emitted) >= rem_cap:
+                        stopped = True
+                        break
+                    if ff_rem:
+                        next_pending = list(ff_rem)
+                        break
+                    j += n_in
+                    continue
+
+                logit_evals += 1
+                target_tok = int(pick_token_fn(j, matcher, hist))
+                if target_tok in self.stop_token_ids:
+                    stopped = True
+                    break
+                if not matcher.consume_token(target_tok):
+                    raise RuntimeError(f"pick_token_fn returned grammar-invalid token {target_tok}")
+                matcher_consumed += 1
+                emitted.append(target_tok)
+                hist.append(target_tok)
+
+                if target_tok == draft_toks[j]:
+                    accepted_drafts += 1
+                    if matcher.is_stopped() or len(emitted) >= rem_cap:
+                        stopped = True
+                        break
+                    j += 1
+                    continue
+
+                if matcher.is_stopped() or len(emitted) >= rem_cap:
+                    stopped = True
+                    break
+                next_pending = [target_tok]
+                ff_after = take_ff_prefix(matcher, self.stop_token_ids)
+                if ff_after and len(emitted) < rem_cap:
+                    used = ff_after[: rem_cap - len(emitted)]
+                    _commit_ff_tokens(used)
+                    emitted.extend(used)
+                    hist.extend(used)
+                    ff_appended_tail += len(used)
+                    next_pending.extend(used)
+                if matcher.is_stopped() or len(emitted) >= rem_cap:
+                    stopped = True
+                    next_pending = []
+                break
+            else:
+                if not stopped and not matcher.is_stopped() and len(emitted) < rem_cap:
+                    ff_end = take_ff_prefix(matcher, self.stop_token_ids)
+                    if ff_end:
+                        used = ff_end[: rem_cap - len(emitted)]
+                        _commit_ff_tokens(used)
+                        emitted.extend(used)
+                        hist.extend(used)
+                        ff_appended_tail += len(used)
+                        if matcher.is_stopped() or len(emitted) >= rem_cap:
+                            stopped = True
+                        else:
+                            next_pending = list(used)
+                    else:
+                        logit_evals += 1
+                        bonus_tok = int(pick_token_fn(k_len, matcher, hist))
+                        if bonus_tok in self.stop_token_ids:
+                            stopped = True
+                        else:
+                            if not matcher.consume_token(bonus_tok):
+                                raise RuntimeError(f"bonus pick_token_fn returned grammar-invalid token {bonus_tok}")
+                            matcher_consumed += 1
+                            emitted.append(bonus_tok)
+                            hist.append(bonus_tok)
+                            if matcher.is_stopped() or len(emitted) >= rem_cap:
+                                stopped = True
+                            else:
+                                next_pending = [bonus_tok]
+                                ff_bonus = take_ff_prefix(matcher, self.stop_token_ids)
+                                if ff_bonus and len(emitted) < rem_cap:
+                                    used = ff_bonus[: rem_cap - len(emitted)]
+                                    _commit_ff_tokens(used)
+                                    emitted.extend(used)
+                                    hist.extend(used)
+                                    ff_appended_tail += len(used)
+                                    next_pending.extend(used)
+                                if matcher.is_stopped() or len(emitted) >= rem_cap:
+                                    stopped = True
+                                    next_pending = []
+        except BaseException:
+            if matcher_consumed > 0:
+                matcher.rollback(matcher_consumed)
+            raise
+
+        kv_keep_inputs = m_pend + accepted_drafts
+        return {
+            "emitted": emitted,
+            "next_pending": next_pending,
+            "accepted_drafts": accepted_drafts,
+            "ff_accepted_in_window": ff_accepted_in_window,
+            "ff_appended_tail": ff_appended_tail,
+            "logit_evals": logit_evals,
+            "kv_keep_inputs": kv_keep_inputs,
+            "kv_rewound_cols": k_len - accepted_drafts,
+            "stopped": stopped,
+        }
+
+
+GaaDZeroCloneVerifier = ZeroCloneGaaDSpeculativeVerifier
+
+
 __all__ = [
+    "CanonBPEGuard",
+    "CanonBPEGuardedMatcher",
+    "CanonBPEProfile",
+    "CanonBPEStaticGuard",
     "DEFAULT_MAX_WHITESPACE_RUN",
+    "GaaDZeroCloneVerifier",
     "GrammarHelper",
     "SyncMatcher",
     "WhitespaceGuard",
     "WhitespaceGuardedMatcher",
     "WhitespaceProfile",
+    "ZeroCloneGaaDSpeculativeVerifier",
     "apply_loop_breaker_penalties_1d",
     "compute_loop_breaker_penalties",
     "compute_rolling_doc_order",
     "detect_catastrophic_token_loop",
     "gather_topk_stats_mlx",
+    "get_canon_bpe_profile",
     "get_whitespace_profile",
     "is_repeat_loop_abort",
     "normalize_json_schema",
     "safe_argmax_1d",
     "sample_unconstrained",
+    "take_ff_prefix",
     "try_sample_topk_row",
     "validate_json_against_schema",
 ]
