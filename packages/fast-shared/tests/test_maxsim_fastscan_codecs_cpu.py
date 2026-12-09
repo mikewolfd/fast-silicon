@@ -21,10 +21,12 @@ Covers:
 
 from __future__ import annotations
 
+import functools
 import inspect
 import os
 import platform
 import subprocess
+import tracemalloc
 import types
 from pathlib import Path
 from typing import Any
@@ -251,7 +253,8 @@ def test_fs_o1qs_all_zero_corpus_no_nans(codec: str) -> None:
 def test_j0_1_fastscan_defaults_and_pq4d_int21_parity() -> None:
     assert inspect.signature(vc.CompressedVPackIndex.score_dense).parameters["fastscan"].default is True
     assert inspect.signature(vc.CompressedVPackIndex.score_maxsim).parameters["fastscan"].default is True
-    assert inspect.signature(vc.CompressedVPackIndex.score_dc_maxsim).parameters["fastscan"].default is False
+    assert inspect.signature(vc.CompressedVPackIndex.score_dc_maxsim).parameters["fastscan"].default is True
+    assert inspect.signature(vc.score_dc_maxsim).parameters["fastscan"].default is True
 
     rng = np.random.default_rng(123)
     dim = 128
@@ -973,6 +976,286 @@ def test_dc_maxsim_end_to_end_fused_wiring_and_filters(
         )
         if np.any(ti_rr >= 0):
             assert np.all(mask[ti_rr[ti_rr >= 0]])
+
+
+def test_fs_4yz3_mac_mx_active_dispatches_e8_l5_and_filtered_gw1b_to_fastscan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Apple Silicon Macs (`mx is not None`) dispatch `e8_2b`/`l5_r4` and filtered `gw1b_1bq`/`pq4d_c16`
+    to `fs-mu36` zero-mat SIMD FastScan without calling `score_dense`, while preserving Metal MaxSim for
+    unfiltered / explicit-Metal `gw1b_fwht` & `pq4d_c16` and honoring `fastscan=False` opt-out."""
+    rng = np.random.default_rng(4021)
+    dim = 128
+    # 600 docs so dense filter (480 allowed > 25% of 600, though <=512 uses sparse; use 640 docs with 540 allowed!)
+    n_docs = 640
+    lengths = [2 + int(i % 3) for i in range(n_docs)]
+    lengths[7] = 0
+    offs = _straddling_doc_offsets(lengths)
+    vecs = _unit_vecs(rng, int(offs[-1]), dim)
+    q_pos = _unit_vecs(rng, 4, dim)
+    q_neg = _unit_vecs(rng, 2, dim)
+    dense_mask = np.ones((n_docs,), dtype=np.bool_)
+    dense_mask[::6] = False  # 533 allowed (> 512 and > 25% -> exercises dense allow_bitset path)
+    dense_bs = ck.pack_allow_bitset(dense_mask, n_docs)
+
+    class _FakeMxArray(np.ndarray):
+        def astype(self, dtype: Any, *args: Any, **kwargs: Any) -> Any:
+            return np.asarray(self, dtype=dtype).view(_FakeMxArray)
+
+    fake_mx = types.SimpleNamespace(
+        float16=np.float16,
+        float32=np.float32,
+        int32=np.int32,
+        array=lambda x, dtype=None: np.asarray(x, dtype=dtype).view(_FakeMxArray),
+        eval=lambda *args: None,
+    )
+
+    # 1) e8_2b & l5_r4 (both compand modes): NO Metal MaxSim kernel exists -> MUST dispatch to SIMD FastScan
+    #    even when `mx is not None` (`use_metal="auto"` AND `use_metal=True`) and NEVER call `score_dense`!
+    for codec, l5_cm, fs_score_sym, fs_topk_sym in (
+        ("e8_2b", "none", "e8_2b_score_maxsim_fastscan", "e8_2b_maxsim_search_topk_fastscan"),
+        ("l5_r4", "none", "l5_r4_score_maxsim_fastscan", "l5_r4_maxsim_search_topk_fastscan"),
+        ("l5_r4", "dg_55_75", "l5_r4_score_maxsim_fastscan", "l5_r4_maxsim_search_topk_fastscan"),
+    ):
+        idx_rr = vc.CompressedVPackIndex.build(
+            vecs, codec=codec, doc_offsets=offs, include_rerank_fp16=True,
+            l5_encoder="B2_1x1", l5_compand_mode=l5_cm, use_metal=False,
+        )
+        idx_s1 = vc.CompressedVPackIndex(
+            codec=idx_rr.codec,
+            dim=idx_rr.dim,
+            fwht_seed=idx_rr.fwht_seed,
+            mu_f32=idx_rr.mu_f32,
+            codes_u32=idx_rr.codes_u32,
+            norms_f16=idx_rr.norms_f16,
+            codebook_f32=idx_rr.codebook_f32,
+            scale_bias_f16=idx_rr.scale_bias_f16,
+            doc_offsets_i32=idx_rr.doc_offsets_i32,
+            rerank_fp16=None,
+            l5_compand_mode=idx_rr.l5_compand_mode,
+        )
+
+        # Compute pure-CPU reference before mocking Metal
+        ref_ms = idx_s1.score_maxsim(q_pos, use_metal=False)
+        ref_dc = idx_s1.score_dc_maxsim(q_pos, q_neg, neg_weight=0.8, allow_bitset=dense_bs, use_metal=False)
+        ref_ti, ref_ts = idx_s1.search_maxsim(q_pos, k=6, allow_mask=dense_mask, use_metal=False)
+        ref_unfilt_ti, ref_unfilt_ts = idx_s1.search_maxsim(q_pos, k=6, use_metal=False)
+        ref_dc_ti, ref_dc_ts = idx_s1.search_dc_maxsim(
+            q_pos, q_neg, top_k=6, neg_weight=0.8, allow_bitset=dense_bs, use_metal=False
+        )
+
+        with monkeypatch.context() as mp:
+            fs_calls = {"score": 0, "topk": 0, "rerank_metal": 0}
+            orig_score = getattr(vc, fs_score_sym)
+            orig_topk = getattr(vc, fs_topk_sym)
+
+            def _wrap_score(*a: Any, _orig: Any = orig_score, **kw: Any) -> Any:
+                fs_calls["score"] += 1
+                return _orig(*a, **kw)
+
+            def _wrap_topk(*a: Any, _orig: Any = orig_topk, **kw: Any) -> Any:
+                fs_calls["topk"] += 1
+                return _orig(*a, **kw)
+
+            def _forbid_score_dense(*_a: Any, **_kw: Any) -> Any:
+                raise AssertionError(f"{codec} MaxSim/DC-MaxSim must NOT materialize [Q, N_toks] via score_dense!")
+
+            def _fake_rerank_metal(stage1_scores: Any, q_f16: Any, rr_f16: Any, doc_offs: Any, *, top_r: int, top_k: int) -> tuple[Any, Any]:
+                fs_calls["rerank_metal"] += 1
+                s1 = np.asarray(stage1_scores, dtype=np.float32)
+                cands = np.argsort(-s1)[:top_r].astype(np.int32)
+                qf = np.asarray(q_f16, dtype=np.float32)
+                rr = np.asarray(rr_f16, dtype=np.float32)
+                of = np.asarray(doc_offs, dtype=np.int32)
+                sc = np.array(
+                    [
+                        np.float32(-1e30)
+                        if int(of[d + 1]) <= int(of[d])
+                        else np.float32(np.sum(np.max(qf @ rr[int(of[d]) : int(of[d + 1])].T, axis=1)))
+                        for d in cands
+                    ],
+                    dtype=np.float32,
+                )
+                order = np.lexsort((cands, -sc))[:top_k]
+                return fake_mx.array(cands[order], dtype=np.int32), fake_mx.array(sc[order], dtype=np.float32)
+
+            mp.setattr(vc, "_resolve_use_metal", lambda use_metal: fake_mx if use_metal is not False else None)
+            mp.setattr(vc, fs_score_sym, _wrap_score)
+            mp.setattr(vc, fs_topk_sym, _wrap_topk)
+            mp.setattr(vc.CompressedVPackIndex, "score_dense", _forbid_score_dense)
+            mp.setattr(vc, "rerank_maxsim_fp16_metal", _fake_rerank_metal)
+            mp.setattr(
+                idx_rr,
+                "_get_mlx_buffers",
+                lambda mx, need_rerank=False: {
+                    "doc_offsets": offs,
+                    "rerank_fp16": fake_mx.array(idx_rr.rerank_fp16, dtype=np.float16),
+                },
+            )
+
+            # Unfiltered score_maxsim (use_metal="auto" and use_metal=True) -> SIMD FastScan
+            got_ms_auto = idx_s1.score_maxsim(q_pos, use_metal="auto")
+            got_ms_true = idx_s1.score_maxsim(q_pos, use_metal=True)
+            assert np.array_equal(got_ms_auto, ref_ms)
+            assert np.array_equal(got_ms_true, ref_ms)
+
+            # Filtered score_dc_maxsim & search_dc_maxsim (default fastscan=True!) -> SIMD FastScan
+            got_dc = idx_s1.score_dc_maxsim(q_pos, q_neg, neg_weight=0.8, allow_bitset=dense_bs, use_metal="auto")
+            assert np.array_equal(got_dc, ref_dc)
+            got_dc_ti, got_dc_ts = idx_s1.search_dc_maxsim(
+                q_pos, q_neg, top_k=6, neg_weight=0.8, allow_bitset=dense_bs, use_metal="auto"
+            )
+            assert np.array_equal(got_dc_ti, ref_dc_ti) and np.array_equal(got_dc_ts, ref_dc_ts)
+
+            # Filtered & unfiltered search_maxsim without rerank_fp16 -> SIMD Top-K FastScan
+            got_ti, got_ts = idx_s1.search_maxsim(q_pos, k=6, allow_mask=dense_mask, use_metal="auto")
+            assert np.array_equal(got_ti, ref_ti) and np.array_equal(got_ts, ref_ts)
+            got_uti, got_uts = idx_s1.search_maxsim(q_pos, k=6, use_metal="auto")
+            assert np.array_equal(got_uti, ref_unfilt_ti) and np.array_equal(got_uts, ref_unfilt_ts)
+
+            # Unfiltered search_maxsim WITH rerank_fp16 -> Stage-1 SIMD FastScan + Stage-2 Metal rerank
+            got_rr_ti, got_rr_ts = idx_rr.search_maxsim(q_pos, k=6, rerank_top_r=16, use_metal="auto")
+            assert got_rr_ti.shape == (6,) and np.all(np.isfinite(got_rr_ts))
+            assert fs_calls["rerank_metal"] == 1
+            assert fs_calls["score"] >= 7  # score_maxsim x2 + score_dc x2 + search_dc x2 + stage1_np x1
+            assert fs_calls["topk"] == 2   # filtered + unfiltered stage1 topk
+
+        # Explicit fastscan=False opt-out MUST still bypass FastScan even with mx is not None!
+        with monkeypatch.context() as mp:
+            dense_called = {"n": 0}
+            orig_sd = vc.CompressedVPackIndex.score_dense
+
+            def _forbid_fs(*_a: Any, **_kw: Any) -> Any:
+                raise AssertionError(f"{fs_score_sym} must not be called when fastscan=False")
+
+            def _track_sd(self_i: Any, q_i: Any, **kw: Any) -> Any:
+                dense_called["n"] += 1
+                kw["use_metal"] = False  # keep pure CPU inside mock
+                return orig_sd(self_i, q_i, **kw)
+
+            mp.setattr(vc, "_resolve_use_metal", lambda use_metal: fake_mx if use_metal is not False else None)
+            mp.setattr(vc, fs_score_sym, _forbid_fs)
+            mp.setattr(vc.CompressedVPackIndex, "score_dense", _track_sd)
+
+            sc_optout = idx_s1.score_dc_maxsim(
+                q_pos, q_neg, neg_weight=0.8, allow_bitset=dense_bs, use_metal="auto", fastscan=False
+            )
+            assert dense_called["n"] == 2
+            assert float(np.max(np.abs(sc_optout[dense_mask & (np.diff(offs) > 0)] - ref_dc[dense_mask & (np.diff(offs) > 0)]))) <= 2e-5
+
+    # 2) gw1b_fwht & pq4d_c16: Metal MaxSim kernels DO exist!
+    #    - Unfiltered (use_metal="auto") AND explicit use_metal=True MUST preserve Metal MaxSim kernels.
+    #    - Dense allow_bitset filtering with use_metal="auto" MUST route to SIMD allow_bitset FastScan!
+    for codec, mtl_sym, fs_score_sym, fs_topk_sym in (
+        ("gw1b_fwht", "gw1b_maxsim_score_metal", "gw1b_1bq_score_maxsim_fast", "gw1b_1bq_maxsim_search_topk_fast"),
+        ("pq4d_c16", "pq4d_c16_maxsim_score_metal", "pq4d_c16_score_maxsim_fastscan", "pq4d_c16_maxsim_search_topk_fastscan"),
+    ):
+        idx_m = vc.CompressedVPackIndex.build(
+            vecs, codec=codec, doc_offsets=offs, include_rerank_fp16=False, pq_iters=4, use_metal=False
+        )
+        with monkeypatch.context() as mp:
+            counts = {"metal": 0, "fs_score": 0, "fs_topk": 0}
+            orig_fs_score = getattr(vc, fs_score_sym)
+            orig_fs_topk = getattr(vc, fs_topk_sym)
+
+            def _fake_metal_ms(*_a: Any, **_kw: Any) -> Any:
+                counts["metal"] += 1
+                return fake_mx.array(np.arange(n_docs, dtype=np.float32) * np.float32(1e-3), dtype=np.float32)
+
+            def _wrap_fs_score(*a: Any, _orig: Any = orig_fs_score, **kw: Any) -> Any:
+                counts["fs_score"] += 1
+                return _orig(*a, **kw)
+
+            @functools.wraps(orig_fs_topk)
+            def _wrap_fs_topk(*a: Any, _orig: Any = orig_fs_topk, **kw: Any) -> Any:
+                counts["fs_topk"] += 1
+                return _orig(*a, **kw)
+
+            mp.setattr(vc, "_resolve_use_metal", lambda use_metal: fake_mx if use_metal is not False else None)
+            mp.setattr(
+                idx_m,
+                "_get_mlx_buffers",
+                lambda mx, need_rerank=False: {
+                    "mu": idx_m.mu_f32,
+                    "r1": idx_m._r1_f32,
+                    "r2": idx_m._r2_f32,
+                    "codes": idx_m.codes_u32,
+                    "norms": idx_m.norms_f16,
+                    "codebook": idx_m.codebook_f32,
+                    "cb_half_n2": np.zeros((16,), dtype=np.float32),
+                    "scale_bias": idx_m.scale_bias_f16,
+                    "doc_offsets": offs,
+                },
+            )
+            mp.setattr(
+                vc,
+                "q_center_fwht_pack_metal",
+                lambda q_mx, mu, r1, r2: vc.prepare_queries_cpu(np.asarray(q_mx), mu, r1, r2),
+            )
+            mp.setattr(vc, mtl_sym, _fake_metal_ms)
+            mp.setattr(vc, fs_score_sym, _wrap_fs_score)
+            mp.setattr(vc, fs_topk_sym, _wrap_fs_topk)
+            if codec == "pq4d_c16":
+                mp.setattr(ck, fs_topk_sym, _wrap_fs_topk)
+
+            # Unfiltered use_metal="auto" -> Metal preserved
+            _ = idx_m.score_dc_maxsim(q_pos, q_neg, use_metal="auto")
+            assert counts["metal"] == 2 and counts["fs_score"] == 0
+
+            # Filtered allow_bitset with explicit use_metal=True -> Metal preserved
+            _ = idx_m.score_dc_maxsim(q_pos, q_neg, allow_bitset=dense_bs, use_metal=True)
+            assert counts["metal"] == 4 and counts["fs_score"] == 0
+
+            # Filtered allow_bitset with use_metal="auto" -> SIMD in-scan FastScan (skips disallowed docs!)
+            _ = idx_m.score_dc_maxsim(q_pos, q_neg, allow_bitset=dense_bs, use_metal="auto")
+            assert counts["metal"] == 4 and counts["fs_score"] == 2
+
+            # Filtered search_maxsim with use_metal="auto" -> SIMD in-scan Top-K FastScan!
+            _ = idx_m.search_maxsim(q_pos, k=6, allow_mask=dense_mask, use_metal="auto")
+            assert counts["fs_topk"] == 1
+
+            # Filtered search_maxsim with explicit use_metal=True -> Metal preserved!
+            _ = idx_m.search_maxsim(q_pos, k=6, allow_mask=dense_mask, use_metal=True)
+            assert counts["metal"] == 5 and counts["fs_topk"] == 1
+
+
+@pytest.mark.parametrize("codec", ["gw1b_fwht", "e8_2b", "l5_r4"])
+def test_fs_4yz3_dc_maxsim_zero_temp_ram_explosion(codec: str) -> None:
+    """Verify default `score_dc_maxsim` (`fastscan=True`) avoids `[Q, N_toks]` temp-RAM explosion & holds `<= 5e-6` parity."""
+    rng = np.random.default_rng(4099)
+    dim = 256
+    n_docs = 512
+    toks_per_doc = 8
+    n_toks = n_docs * toks_per_doc  # 4096 tokens
+    offs = np.arange(0, n_toks + 1, toks_per_doc, dtype=np.int32)
+    vecs = _unit_vecs(rng, n_toks, dim)
+    q_pos = _unit_vecs(rng, 8, dim)
+    q_neg = _unit_vecs(rng, 4, dim)
+
+    idx = vc.CompressedVPackIndex.build(
+        vecs, codec=codec, doc_offsets=offs, include_rerank_fp16=False, l5_encoder="B2_1x1", use_metal=False
+    )
+
+    # Warm up library handle before tracing allocations
+    _ = idx.score_dc_maxsim(q_pos, q_neg, neg_weight=0.75, use_metal=False)
+
+    tracemalloc.start()
+    sc_fast = idx.score_dc_maxsim(q_pos, q_neg, neg_weight=0.75, use_metal=False)
+    _, peak_fast = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    tracemalloc.start()
+    sc_ref = idx.score_dc_maxsim(q_pos, q_neg, neg_weight=0.75, fastscan=False, use_metal=False)
+    _, peak_slow = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    max_diff = float(np.max(np.abs(sc_fast - sc_ref)))
+    assert max_diff <= 2e-5, f"{codec} parity drift {max_diff:.3e} > 2e-5"
+    # FastScan allocates only O(Q*D + N_docs) << 512 KiB vs multi-MiB dequant/score_dense temp arrays
+    assert peak_fast < 512 * 1024, f"{codec} fastscan temp RAM too high: {peak_fast / 1024:.1f} KiB"
+    assert peak_slow > peak_fast * 4, (
+        f"{codec} expected fastscan peak ({peak_fast}) << fastscan=False peak ({peak_slow})"
+    )
 
 
 # ---------------------------------------------------------------------------

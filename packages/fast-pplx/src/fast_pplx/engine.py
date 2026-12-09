@@ -2401,9 +2401,70 @@ class FastPplx:
         multivector_query: bool = False,
         return_doc_ids: bool = False,
         small_corpus_bypass: bool = True,
+        q_neg: str | Sequence[str] | Sequence[Sequence[str]] | np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
     ) -> tuple[Any, np.ndarray]:
-        """Search a `.vpack v3` index supporting Dense, windowed MaxSim, and multi-subquery MaxSim (`fs-pr2h`)."""
+        """Search a `.vpack v3` index supporting Dense, windowed MaxSim, multi-subquery MaxSim, and `DC-MaxSim` (`fs-pr2h`, `fs-4yz3`)."""
         cidx = _unwrap_compressed_index(index)
+        q_neg_vecs: np.ndarray | None = None
+        q_neg_ragged: list[np.ndarray] | None = None
+        if q_neg is not None:
+            if isinstance(q_neg, np.ndarray):
+                q_neg_vecs = q_neg
+            elif isinstance(q_neg, str):
+                qn_mat = self.encode_queries(
+                    [q_neg],
+                    batch_size=1,
+                    max_length=max_length,
+                    dimensions=cidx.dim,
+                    output_dtype="float32",
+                    normalize=True,
+                    mode=encode_mode,
+                )
+                q_neg_vecs = np.asarray(qn_mat[0], dtype=np.float32)
+            else:
+                qn_seq = list(q_neg)
+                if not qn_seq:
+                    q_neg_vecs = np.empty((0, cidx.dim), dtype=np.float32)
+                elif isinstance(qn_seq[0], str):
+                    q_neg_vecs = self.encode_queries(
+                        qn_seq,  # type: ignore[arg-type]
+                        batch_size=batch_size,
+                        max_length=max_length,
+                        dimensions=cidx.dim,
+                        output_dtype="float32",
+                        normalize=True,
+                        mode=encode_mode,
+                    )
+                else:
+                    flat_neg: list[str] = []
+                    qn_lens: list[int] = []
+                    for sub_qn in qn_seq:
+                        sub_list = list(sub_qn)  # type: ignore[arg-type]
+                        qn_lens.append(len(sub_list))
+                        flat_neg.extend(sub_list)
+                    all_qn = (
+                        self.encode_queries(
+                            flat_neg,
+                            batch_size=batch_size,
+                            max_length=max_length,
+                            dimensions=cidx.dim,
+                            output_dtype="float32",
+                            normalize=True,
+                            mode=encode_mode,
+                        )
+                        if flat_neg
+                        else np.empty((0, cidx.dim), dtype=np.float32)
+                    )
+                    if len(set(qn_lens)) == 1:
+                        q_neg_vecs = all_qn.reshape(len(qn_seq), qn_lens[0], cidx.dim)
+                    else:
+                        q_neg_ragged = []
+                        cur_n = 0
+                        for nlen in qn_lens:
+                            q_neg_ragged.append(all_qn[cur_n : cur_n + nlen])
+                            cur_n += nlen
         if isinstance(queries, np.ndarray):
             q_vecs = queries
         elif isinstance(queries, str):
@@ -2453,13 +2514,32 @@ class FastPplx:
                     normalize=True,
                     mode=encode_mode,
                 )
-                if len(set(q_lens)) == 1:
+                if len(set(q_lens)) == 1 and q_neg_ragged is None:
                     q_vecs = all_q.reshape(len(q_seq), q_lens[0], cidx.dim)
                 else:
+                    if q_neg_ragged is not None and len(q_neg_ragged) != len(q_seq):
+                        raise ValueError(
+                            f"q_neg batch size ({len(q_neg_ragged)}) != queries len ({len(q_seq)})"
+                        )
                     out_i = np.full((len(q_seq), k), -1, dtype=np.int32)
                     out_s = np.full((len(q_seq), k), -1e30, dtype=np.float32)
                     cur = 0
                     for qi, qlen in enumerate(q_lens):
+                        qn_i: np.ndarray | None
+                        if q_neg_ragged is not None:
+                            qn_i = q_neg_ragged[qi]
+                        elif q_neg_vecs is None:
+                            qn_i = None
+                        elif q_neg_vecs.ndim == 3:
+                            if int(q_neg_vecs.shape[0]) != len(q_seq):
+                                raise ValueError(
+                                    f"q_neg batch size ({q_neg_vecs.shape[0]}) != queries len ({len(q_seq)})"
+                                )
+                            qn_i = q_neg_vecs[qi]
+                        elif q_neg_vecs.ndim == 2 and int(q_neg_vecs.shape[0]) == len(q_seq):
+                            qn_i = q_neg_vecs[qi : qi + 1]
+                        else:
+                            qn_i = q_neg_vecs
                         ti, ts = search_engine_compressed_vectors(
                             index,
                             all_q[cur : cur + qlen],
@@ -2473,6 +2553,9 @@ class FastPplx:
                             multivector_query=True,
                             return_doc_ids=False,
                             small_corpus_bypass=small_corpus_bypass,
+                            q_neg=qn_i,
+                            neg_weight=neg_weight,
+                            neg_agg=neg_agg,
                         )
                         out_i[qi] = ti
                         out_s[qi] = ts
@@ -2480,6 +2563,41 @@ class FastPplx:
                     if return_doc_ids:
                         return _map_indices_to_doc_ids(out_i, getattr(cidx, "doc_ids", None)), out_s
                     return out_i, out_s
+
+        if q_neg_ragged is not None:
+            q_arr = np.asarray(q_vecs, dtype=np.float32)
+            q_batch = q_arr[None, :] if q_arr.ndim == 1 else q_arr
+            if int(q_batch.shape[0]) != len(q_neg_ragged):
+                raise ValueError(
+                    f"q_neg batch size ({len(q_neg_ragged)}) != queries len ({q_batch.shape[0]})"
+                )
+            out_i = np.full((len(q_neg_ragged), k), -1, dtype=np.int32)
+            out_s = np.full((len(q_neg_ragged), k), -1e30, dtype=np.float32)
+            for qi, qn_i in enumerate(q_neg_ragged):
+                ti, ts = search_engine_compressed_vectors(
+                    index,
+                    q_batch[qi],
+                    k=k,
+                    is_mrl_trained=bool(self.is_mrl_trained),
+                    doc_offsets=doc_offsets,
+                    rerank_top_r=rerank_top_r,
+                    rerank_fp16=rerank_fp16,
+                    use_metal=use_metal,
+                    query_bits=query_bits,
+                    multivector_query=(q_batch.ndim == 3),
+                    return_doc_ids=False,
+                    small_corpus_bypass=small_corpus_bypass,
+                    q_neg=qn_i,
+                    neg_weight=neg_weight,
+                    neg_agg=neg_agg,
+                )
+                out_i[qi] = ti
+                out_s[qi] = ts
+            if q_arr.ndim == 1:
+                out_i, out_s = out_i[0], out_s[0]
+            if return_doc_ids:
+                return _map_indices_to_doc_ids(out_i, getattr(cidx, "doc_ids", None)), out_s
+            return out_i, out_s
 
         return search_engine_compressed_vectors(
             index,
@@ -2494,6 +2612,9 @@ class FastPplx:
             multivector_query=multivector_query,
             return_doc_ids=return_doc_ids,
             small_corpus_bypass=small_corpus_bypass,
+            q_neg=q_neg_vecs,
+            neg_weight=neg_weight,
+            neg_agg=neg_agg,
         )
 
     def build_ivf_index(

@@ -7433,8 +7433,16 @@ class CompressedVPackIndex:
             return np.ascontiguousarray(np.broadcast_to(row[None, :], (n_q, n_docs)).copy(), dtype=np.float32)
 
         mx = _resolve_use_metal(use_metal)
+        prefer_cpu_filtered_fs = (
+            fastscan
+            and use_metal is not True
+            and allow_bitset is not None
+            and allowed_docs is not None
+            and int(allowed_docs.size) < n_docs
+        )
         can_metal_ms = (
             mx is not None
+            and not prefer_cpu_filtered_fs
             and self.dim <= 2048
             and (
                 (self.codec == "gw1b_fwht" and eff_qbits == 1)
@@ -7540,7 +7548,7 @@ class CompressedVPackIndex:
                         sc = sc.copy()
                         sc[valid_div] = sc[valid_div] / np.float32(q_toks)
                     out[qi] = sc
-        elif fastscan and mx is None and self.codec == "gw1b_fwht" and eff_qbits == 1:
+        elif fastscan and self.codec == "gw1b_fwht" and eff_qbits == 1:
             assert self.norms_f16 is not None
             for qi in range(n_q):
                 _, q_bits, q_norm, q_const = prepare_queries_cpu(
@@ -7557,7 +7565,7 @@ class CompressedVPackIndex:
                     agg=agg,
                     allow_bitset=allow_bitset,
                 )
-        elif fastscan and mx is None and self.codec == "e8_2b":
+        elif fastscan and self.codec == "e8_2b":
             assert self.scale_bias_f16 is not None
             for qi in range(n_q):
                 q_rot, _, _, q_const = prepare_queries_cpu(
@@ -7572,7 +7580,7 @@ class CompressedVPackIndex:
                     agg=agg,
                     allow_bitset=allow_bitset,
                 )
-        elif fastscan and mx is None and self.codec == "l5_r4":
+        elif fastscan and self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             for qi in range(n_q):
                 q_rot, _, _, q_const = prepare_queries_cpu(
@@ -7818,7 +7826,7 @@ class CompressedVPackIndex:
         use_metal: bool | Literal["auto"] | None = "auto",
         query_bits: int | None = None,
         query_vector_space: str | None = None,
-        fastscan: bool = False,
+        fastscan: bool = True,
         fastscan_polish_top_r: int = 64,
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
@@ -8080,7 +8088,7 @@ class CompressedVPackIndex:
                     polish_top_r=int(fastscan_polish_top_r),
                 )
             return out[0] if was_2d else out
-        if fastscan and mx is None and self.codec == "gw1b_fwht":
+        if fastscan and self.codec == "gw1b_fwht":
             assert self.norms_f16 is not None
             for qi in range(n_q):
                 _, q_bits, q_norm, q_const = prepare_queries_cpu(
@@ -8090,7 +8098,7 @@ class CompressedVPackIndex:
                     q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, offs, self.dim, agg="sum"
                 )
             return out[0] if was_2d else out
-        if fastscan and mx is None and self.codec == "e8_2b":
+        if fastscan and self.codec == "e8_2b":
             assert self.scale_bias_f16 is not None
             for qi in range(n_q):
                 q_rot, _, _, q_const = prepare_queries_cpu(
@@ -8100,7 +8108,7 @@ class CompressedVPackIndex:
                     q_rot, q_const, self.codes_u32, self.scale_bias_f16, offs, agg="sum"
                 )
             return out[0] if was_2d else out
-        if fastscan and mx is None and self.codec == "l5_r4":
+        if fastscan and self.codec == "l5_r4":
             assert self.scale_bias_f16 is not None
             for qi in range(n_q):
                 q_rot, _, _, q_const = prepare_queries_cpu(
@@ -8403,7 +8411,7 @@ class CompressedVPackIndex:
             use_metal=use_metal,
             query_bits=query_bits,
             query_vector_space=query_vector_space,
-            fastscan=(mx is None and self.codec == "pq4d_c16"),
+            fastscan=True,
         )
         for qi in range(q_n):
             row_allowed = stage1[qi, allowed_ids]
@@ -8828,11 +8836,20 @@ class CompressedVPackIndex:
                     out_sc[qi, :eff_k] = sub_vals[order]
             return out_idx, out_sc
 
-        # Dense filter: feature-detect Wave 1 C++ MaxSim topk allow_bitset fast-path if available
+        # Dense filter: feature-detect Wave 1 C++ MaxSim topk allow_bitset fast-path if available.
+        # Note: `e8_2b` and `l5_r4` have no Metal MaxSim kernel, and `gw1b_fwht`/`pq4d_c16` Metal
+        # kernels cannot skip disallowed docs via `allow_bitset`; preserve Metal when explicitly
+        # requested (`use_metal is True`) or when no docs are excluded and a Metal MaxSim kernel exists.
         mx = _resolve_use_metal(use_metal)
+        prefer_metal_filtered = (
+            mx is not None
+            and (use_metal is True or n_allowed >= n_docs)
+            and self.dim <= 2048
+            and (self.codec == "gw1b_fwht" or (self.codec == "pq4d_c16" and self.dim <= 1024))
+        )
         ms_topk_fn = getattr(_cpu_kernels, "pq4d_c16_maxsim_search_topk_fastscan", None)
         if (
-            mx is None
+            not prefer_metal_filtered
             and self.codec == "pq4d_c16"
             and _fn_accepts_kwarg(ms_topk_fn, "allow_bitset")
         ):
@@ -8881,7 +8898,7 @@ class CompressedVPackIndex:
                     out_sc[qi, :take] = cand_sc[order]
             return out_idx, out_sc
 
-        if mx is None and self.codec in ("gw1b_fwht", "e8_2b", "l5_r4"):
+        if not prefer_metal_filtered and self.codec in ("gw1b_fwht", "e8_2b", "l5_r4"):
             stage1_k = eff_r if rr_store is not None else eff_k
             for qi in range(n_q):
                 q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
@@ -8954,7 +8971,7 @@ class CompressedVPackIndex:
             doc_offsets=offs,
             use_metal=use_metal,
             query_vector_space=query_vector_space,
-            fastscan=(self.codec == "pq4d_c16"),
+            fastscan=True,
             fastscan_polish_top_r=max(64, eff_r),
         )
         for qi in range(n_q):
@@ -9188,7 +9205,7 @@ class CompressedVPackIndex:
             use_metal=use_metal,
             query_bits=qb_opt,
             query_vector_space=query_vector_space,
-            fastscan=(self.codec == "pq4d_c16"),
+            fastscan=True,
             fastscan_polish_top_r=max(64, eff_r),
             allow_bitset=allow_bs,
         )
@@ -9349,7 +9366,7 @@ class CompressedVPackIndex:
                         doc_offsets=offs,
                         use_metal=use_metal,
                         query_vector_space=query_vector_space,
-                        fastscan=(self.codec == "pq4d_c16"),
+                        fastscan=True,
                         fastscan_polish_top_r=max(64, eff_r),
                     )
                 for qi in range(n_q):
@@ -9393,7 +9410,12 @@ class CompressedVPackIndex:
                         out_sc[qi, :take] = c_sc[order]
                 return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)
 
-        if mx is None and self.codec in ("gw1b_fwht", "e8_2b", "l5_r4", "pq4d_c16"):
+        can_metal_ms_s1 = (
+            mx is not None
+            and self.dim <= 2048
+            and (self.codec == "gw1b_fwht" or (self.codec == "pq4d_c16" and self.dim <= 1024))
+        )
+        if not can_metal_ms_s1 and self.codec in ("gw1b_fwht", "e8_2b", "l5_r4", "pq4d_c16"):
             stage1_k = eff_r if rr_store is not None else eff_k
             packed = self._get_pq4d_fastscan_blocks() if self.codec == "pq4d_c16" else None
             for qi in range(n_q):
@@ -9463,7 +9485,7 @@ class CompressedVPackIndex:
             doc_offsets=offs,
             use_metal=use_metal,
             query_vector_space=query_vector_space,
-            fastscan=(self.codec == "pq4d_c16"),
+            fastscan=True,
             fastscan_polish_top_r=max(64, eff_r),
         )
         all_docs = np.arange(n_docs, dtype=np.int32)
@@ -9886,7 +9908,7 @@ def score_dc_maxsim(
     use_metal: bool | Literal["auto"] | None = "auto",
     query_bits: int | None = None,
     query_vector_space: str | None = None,
-    fastscan: bool = False,
+    fastscan: bool = True,
     fastscan_polish_top_r: int = 64,
     allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
     allow_mask: np.ndarray | None = None,

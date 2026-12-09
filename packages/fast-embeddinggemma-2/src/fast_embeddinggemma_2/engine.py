@@ -2306,8 +2306,11 @@ class FastEmbeddingGemma2:
         return_doc_ids: bool = False,
         small_corpus_bypass: bool = True,
         query_vector_space: str | None = None,
+        q_neg: str | Sequence[str] | np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
     ) -> tuple[Any, np.ndarray]:
-        """Search a `.vpack v3` compressed index preserving `QUERY_PREFIX`, `index.dim`, and `vector_space` (`fs-pr2h`, `fs-8sy6`)."""
+        """Search a `.vpack v3` compressed index preserving `QUERY_PREFIX`, `index.dim`, and `vector_space` (`fs-pr2h`, `fs-8sy6`, `fs-4yz3`)."""
         cidx = _unwrap_compressed_index(index)
         idx_vs = validate_vector_space(getattr(cidx, "vector_space", None), dim=cidx.dim)
 
@@ -2362,6 +2365,46 @@ class FastEmbeddingGemma2:
                     dimensions=cidx.dim,
                 )
                 eff_query_vs = None
+
+        q_neg_vecs: np.ndarray | None
+        if q_neg is None:
+            q_neg_vecs = None
+        elif isinstance(q_neg, np.ndarray):
+            if (
+                idx_vs == EMB2_Q512_QR_VECTOR_SPACE
+                and query_vector_space is None
+                and q_neg.ndim in (1, 2, 3)
+                and int(q_neg.shape[-1]) == EMBED_DIM
+            ):
+                qr = self.get_qr_subspace()
+                q_neg_vecs = qr.project_768_to_512(q_neg)
+            else:
+                q_neg_vecs = q_neg
+        else:
+            if idx_vs == EMB2_Q512_QR_VECTOR_SPACE:
+                qr = self.get_qr_subspace()
+                qn_768 = self.encode_texts(
+                    q_neg,
+                    is_query=True,
+                    add_query_prefix=add_query_prefix,
+                    prefix=prefix,
+                    prompt_name=prompt_name,
+                    mode=encode_mode,
+                    max_length=max_length,
+                    dimensions=EMBED_DIM,
+                )
+                q_neg_vecs = qr.project_768_to_512(qn_768)
+            else:
+                q_neg_vecs = self.encode_texts(
+                    q_neg,
+                    is_query=True,
+                    add_query_prefix=add_query_prefix,
+                    prefix=prefix,
+                    prompt_name=prompt_name,
+                    mode=encode_mode,
+                    max_length=max_length,
+                    dimensions=cidx.dim,
+                )
         return search_engine_compressed_vectors(
             index,
             q_vecs,
@@ -2376,6 +2419,9 @@ class FastEmbeddingGemma2:
             return_doc_ids=return_doc_ids,
             small_corpus_bypass=small_corpus_bypass,
             query_vector_space=eff_query_vs,
+            q_neg=q_neg_vecs,
+            neg_weight=neg_weight,
+            neg_agg=neg_agg,
         )
 
     def build_ivf_index(

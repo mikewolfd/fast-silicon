@@ -349,7 +349,7 @@ def test_dc_maxsim_exact_algebraic_parity_across_all_codecs_and_aggs(
         neg_agg=neg_agg,  # type: ignore[arg-type]
         use_metal=False,
         query_bits=query_bits,
-        fastscan=(codec == "pq4d_c16"),
+        fastscan=True,
         fastscan_polish_top_r=64,
     )
     all_docs = np.arange(32, dtype=np.int32)
@@ -668,7 +668,15 @@ def test_dc_maxsim_allow_bitset_sparse_and_dense_filtering(codec: str) -> None:
     sc_msk = idx.score_dc_maxsim(q_pos, q_neg, neg_weight=0.9, allow_mask=sparse_mask, use_metal=False)
     assert np.array_equal(sc_bs, sc_ids)
     assert np.array_equal(sc_bs, sc_msk)
-    np.testing.assert_allclose(sc_bs[sparse_ids], full_scores[sparse_ids], rtol=1e-5, atol=1e-5)
+    # pq4d_c16 fastscan=True uses 8-bit LUT on unpolished docs (> polish_top_r=64); exact parity verified below with fastscan=False
+    tol_sp = 2e-2 if codec == "pq4d_c16" else 1e-5
+    np.testing.assert_allclose(sc_bs[sparse_ids], full_scores[sparse_ids], rtol=tol_sp, atol=tol_sp)
+    if codec == "pq4d_c16":
+        full_exact = idx.score_dc_maxsim(q_pos, q_neg, neg_weight=0.9, fastscan=False, use_metal=False)
+        sc_bs_exact = idx.score_dc_maxsim(
+            q_pos, q_neg, neg_weight=0.9, allow_bitset=sparse_bs, fastscan=False, use_metal=False
+        )
+        np.testing.assert_allclose(sc_bs_exact[sparse_ids], full_exact[sparse_ids], rtol=1e-5, atol=1e-5)
     assert np.all(sc_bs[~sparse_mask] == np.float32(-1e30))
     assert sc_bs[11] == np.float32(-1e30)
 
@@ -685,7 +693,7 @@ def test_dc_maxsim_allow_bitset_sparse_and_dense_filtering(codec: str) -> None:
             q_neg,
             neg_weight=0.9,
             allow_bitset=sparse_bs,
-            fastscan=(codec == "pq4d_c16"),
+            fastscan=True,
             fastscan_polish_top_r=64,
             use_metal=False,
         )
@@ -713,7 +721,12 @@ def test_dc_maxsim_allow_bitset_sparse_and_dense_filtering(codec: str) -> None:
     dense_mask[::6] = False  # disallow ~107 docs -> ~533 allowed (> 512!)
     dense_bs = pack_allow_bitset(dense_mask, 640)
     sc_dn = idx.score_dc_maxsim(q_pos, q_neg, neg_weight=0.9, allow_bitset=dense_bs, use_metal=False)
-    np.testing.assert_allclose(sc_dn[dense_mask], full_scores[dense_mask], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(sc_dn[dense_mask], full_scores[dense_mask], rtol=tol_sp, atol=tol_sp)
+    if codec == "pq4d_c16":
+        sc_dn_exact = idx.score_dc_maxsim(
+            q_pos, q_neg, neg_weight=0.9, allow_bitset=dense_bs, fastscan=False, use_metal=False
+        )
+        np.testing.assert_allclose(sc_dn_exact[dense_mask], full_exact[dense_mask], rtol=1e-5, atol=1e-5)
     assert np.all(sc_dn[~dense_mask] == np.float32(-1e30))
 
     ti_dn, ts_dn = idx.search_dc_maxsim(
@@ -730,7 +743,7 @@ def test_dc_maxsim_allow_bitset_sparse_and_dense_filtering(codec: str) -> None:
             q_neg,
             neg_weight=0.9,
             allow_bitset=dense_bs,
-            fastscan=(codec == "pq4d_c16"),
+            fastscan=True,
             fastscan_polish_top_r=64,
             use_metal=False,
         )
@@ -1237,3 +1250,474 @@ def test_dc_maxsim_public_exports() -> None:
         assert sym in vc.__all__, f"{sym} missing from vpack_compressed.__all__"
         assert sym in fast_shared.__all__, f"{sym} missing from fast_shared.__all__"
         assert getattr(fast_shared, sym) is getattr(vc, sym)
+
+
+# ---------------------------------------------------------------------------
+# Part B (fs-4yz3): End-to-End DC-MaxSim Wiring Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_exclusion_fixture(dim: int = 128, seed: int = 4401) -> dict[str, np.ndarray]:
+    """Build deterministic clean (topic A) vs contaminated (topic A + topic B) multi-vector corpus."""
+    rng = np.random.default_rng(seed)
+    basis = np.linalg.qr(rng.standard_normal((dim, 4)).astype(np.float32))[0]
+    topic_a, topic_b, topic_c, topic_d = basis[:, 0], basis[:, 1], basis[:, 2], basis[:, 3]
+
+    # Doc 0: contaminated (stronger A + strong excluded B)
+    # Doc 1: clean (slightly weaker A, neutral C)
+    # Doc 2: contaminated with secondary excluded D (A + D)
+    # Docs 3..11: distractors
+    docs: list[np.ndarray] = [
+        l2_normalize_f32(np.stack([0.99 * topic_a + 0.14 * topic_c, 0.99 * topic_b + 0.14 * topic_c])),
+        l2_normalize_f32(np.stack([0.92 * topic_a + 0.39 * topic_c, topic_c])),
+        l2_normalize_f32(np.stack([0.96 * topic_a + 0.28 * topic_c, 0.98 * topic_d + 0.20 * topic_c])),
+    ]
+    for _ in range(9):
+        docs.append(l2_normalize_f32(rng.standard_normal((3, dim)).astype(np.float32)))
+
+    offs = np.zeros(len(docs) + 1, dtype=np.int32)
+    np.cumsum([d.shape[0] for d in docs], out=offs[1:])
+    vecs = np.ascontiguousarray(np.vstack(docs), dtype=np.float32)
+    return {
+        "vecs": vecs,
+        "offs": offs,
+        "topic_a": topic_a.astype(np.float32),
+        "topic_b": topic_b.astype(np.float32),
+        "topic_c": topic_c.astype(np.float32),
+        "topic_d": topic_d.astype(np.float32),
+    }
+
+
+def test_fs_4yz3_retrieval_index_dc_maxsim_wiring() -> None:
+    """Verify `search_engine_compressed_vectors`, `score_compressed_maxsim`, and `search_compressed_maxsim`."""
+    from fast_shared.retrieval_index import (  # noqa: PLC0415
+        build_compressed_index,
+        score_compressed_maxsim,
+        search_compressed_maxsim,
+        search_engine_compressed_vectors,
+    )
+
+    fx = _make_exclusion_fixture(dim=128, seed=4401)
+    vecs, offs = fx["vecs"], fx["offs"]
+    ta, tb, td = fx["topic_a"], fx["topic_b"], fx["topic_d"]
+    doc_ids = [f"doc-{i}" for i in range(int(offs.size) - 1)]
+
+    idx = build_compressed_index(
+        vecs, codec="e8_2b", doc_offsets=offs, include_rerank_fp16=True, use_metal=False
+    )
+    idx.doc_ids = tuple(doc_ids)
+
+    # 1) Backward compatibility when q_neg is None: bit-exact identity + small_corpus_bypass preserved
+    ti_base, ts_base = search_engine_compressed_vectors(idx, ta, k=4, use_metal=False)
+    assert int(ti_base[0]) == 0  # contaminated doc 0 has strongest A
+    ti_nobp, ts_nobp = search_engine_compressed_vectors(
+        idx, ta, k=4, small_corpus_bypass=False, use_metal=False
+    )
+    assert int(ti_nobp[0]) == 0
+    assert np.allclose(ts_base, ts_nobp, atol=1e-5)
+
+    # 2) DC-MaxSim exclusion via search_engine_compressed_vectors (1D, 2D multivector, 2D batch, 3D batch, MRL trunc)
+    ti_dc, ts_dc = search_engine_compressed_vectors(
+        idx, ta, k=4, q_neg=tb, neg_weight=1.0, use_metal=False
+    )
+    ref_i, ref_s = idx.search_dc_maxsim(ta[None, :], tb[None, :], top_k=4, neg_weight=1.0, use_metal=False)
+    assert np.array_equal(ti_dc, ref_i) and np.array_equal(ts_dc, ref_s)
+    assert int(ti_dc[0]) != 0  # doc 0 excluded!
+
+    # Multi-clause OR exclusion (exclude BOTH B and D -> clean doc 1 wins!)
+    qn_bd = np.stack([tb, td], axis=0)
+    ids_bd, sc_bd = search_engine_compressed_vectors(
+        idx,
+        ta[None, :],
+        k=4,
+        multivector_query=True,
+        q_neg=qn_bd,
+        neg_weight=1.0,
+        neg_agg="max",
+        return_doc_ids=True,
+        use_metal=False,
+    )
+    assert ids_bd[0] == "doc-1"
+    assert np.all(np.isfinite(sc_bd))
+
+    # Batched 2D queries + 1D broadcast q_neg & 2D paired q_neg & allow_bitset
+    q_batch = np.stack([ta, ta], axis=0)
+    ti_b1, ts_b1 = search_engine_compressed_vectors(
+        idx, q_batch, k=3, q_neg=tb, neg_weight=1.0, use_metal=False
+    )
+    assert ti_b1.shape == (2, 3) and int(ti_b1[0, 0]) != 0 and int(ti_b1[1, 0]) != 0
+    ti_bp, _ = search_engine_compressed_vectors(
+        idx, q_batch, k=3, q_neg=np.stack([tb, td], axis=0), neg_weight=1.0, use_metal=False
+    )
+    assert int(ti_bp[0, 0]) == 2  # query 0 excludes B -> doc 2 (A+D) beats doc 1 (A)
+    assert int(ti_bp[1, 0]) == 0  # query 1 excludes D -> doc 0 (A+B) beats doc 1 (A)
+
+    # allow_bitset filtering through search_engine_compressed_vectors
+    bs = pack_allow_bitset([0, 1, 5], idx.num_docs)
+    ti_bs, _ = search_engine_compressed_vectors(
+        idx, ta, k=3, q_neg=tb, neg_weight=1.0, allow_bitset=bs, use_metal=False
+    )
+    assert int(ti_bs[0]) == 1 and set(ti_bs.tolist()).issubset({0, 1, 5})
+
+    # MRL prefix truncation on both q_pos & q_neg (192d -> 128d)
+    ta_wide = np.concatenate([ta, np.ones(64, dtype=np.float32) * 0.01])
+    tb_wide = np.concatenate([tb, np.ones(64, dtype=np.float32) * 0.01])
+    ti_mrl, _ = search_engine_compressed_vectors(idx, ta_wide, k=3, q_neg=tb_wide, neg_weight=1.0, use_metal=False)
+    assert int(ti_mrl[0]) != 0
+
+    # 3) score_compressed_maxsim & search_compressed_maxsim direct parity
+    sc_w = score_compressed_maxsim(
+        idx, ta[None, :], q_neg=qn_bd, neg_weight=0.9, neg_agg="mean", allow_bitset=bs, use_metal=False
+    )
+    sc_direct = idx.score_dc_maxsim(
+        ta[None, :], qn_bd, neg_weight=0.9, neg_agg="mean", allow_bitset=bs, use_metal=False
+    )
+    assert np.array_equal(sc_w, sc_direct)
+
+    si_w, ss_w = search_compressed_maxsim(
+        idx, ta[None, :], k=3, q_neg=qn_bd, neg_weight=1.0, neg_agg="max", use_metal=False
+    )
+    assert int(si_w[0]) == 1
+    assert np.all(np.isfinite(ss_w))
+
+    # 4) Fail-closed negative controls: dense index without doc_offsets & non-finite q_neg
+    idx_dense = build_compressed_index(vecs, codec="e8_2b", use_metal=False)
+    with pytest.raises(ValueError, match="multi-vector"):
+        search_engine_compressed_vectors(idx_dense, ta, k=3, q_neg=tb, use_metal=False)
+    tb_nan = tb.copy()
+    tb_nan[0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        search_engine_compressed_vectors(idx, ta, k=3, q_neg=tb_nan, use_metal=False)
+    with pytest.raises(ValueError, match="neg_weight"):
+        search_engine_compressed_vectors(idx, ta, k=3, q_neg=tb, neg_weight=-0.5, use_metal=False)
+
+
+def test_fs_4yz3_hybrid_retrieval_dc_maxsim_wiring(tmp_path: Path) -> None:
+    """Verify `HybridRetrievalPipeline` plumbs `q_neg`/`neg_weight`/`neg_agg` across `.vpack v3` & `CompactRetrievalIndex`."""
+    from fast_shared.hybrid_retrieval import BM25Index, HybridRetrievalPipeline  # noqa: PLC0415
+    from fast_shared.retrieval_index import CompactRetrievalIndex, build_ivf_index  # noqa: PLC0415
+
+    fx = _make_exclusion_fixture(dim=128, seed=4402)
+    vecs, offs = fx["vecs"], fx["offs"]
+    ta, tb, td = fx["topic_a"], fx["topic_b"], fx["topic_d"]
+    n_docs = int(offs.size) - 1
+    doc_texts = [
+        "alpha topic contaminated beta clause",
+        "alpha topic clean document",
+        "alpha topic delta clause",
+    ] + [f"background filler passage {i}" for i in range(3, n_docs)]
+    doc_ids = [f"d{i}" for i in range(n_docs)]
+    qn_bd = np.stack([tb, td], axis=0)  # [2, D]
+
+    # A) Multi-vector `.vpack v3` (both in-memory and mmap handle)
+    idx_vp = _build_index(vecs, offs, "e8_2b", include_rerank_fp16=True)
+    vp_path = tmp_path / "hybrid_dc.vpack"
+    write_vpack_v3(vp_path, idx_vp, include_rerank_fp16=True, use_metal=False)
+
+    with open_vpack_v3(vp_path) as handle:
+        pipe_vp = HybridRetrievalPipeline(
+            dense_index=handle,
+            bm25_index=BM25Index(doc_texts),
+            doc_texts=doc_texts,
+            doc_ids=doc_ids,
+            dense_use_metal=False,
+        )
+        # Positive-only unchanged: doc 0 leads on topic A
+        base_i, _ = pipe_vp.search("alpha topic", ta, k=3, mode="maxsim")
+        assert int(base_i[0]) == 0
+
+        # Single-query multi-clause DC-MaxSim -> clean doc 1 beats contaminated docs 0 & 2!
+        dc_i, dc_s = pipe_vp.search(
+            "alpha topic", ta, k=3, mode="maxsim", q_neg=qn_bd, neg_weight=1.0, neg_agg="max"
+        )
+        assert int(dc_i[0]) == 1 and np.all(np.isfinite(dc_s))
+
+        # margin_maxsim must NOT bypass exclusion when q_neg is provided!
+        mm_i, _ = pipe_vp.search(
+            "alpha topic", ta, k=3, mode="margin_maxsim", q_neg=qn_bd, neg_weight=1.0, neg_agg="max"
+        )
+        assert int(mm_i[0]) == 1
+
+        # Hybrid mode (DC-MaxSim + BM25) & search_detailed
+        hyb_hits = pipe_vp.search_detailed(
+            "alpha topic", ta, k=3, mode="hybrid", q_neg=qn_bd, neg_weight=1.5, neg_agg="sum"
+        )
+        assert hyb_hits[0].doc_idx == 1 and hyb_hits[0].doc_id == "d1"
+
+        # Batched 3D query_vecs + 3D q_neg
+        q3 = np.stack([ta[None, :], ta[None, :]], axis=0)
+        qn3 = np.stack([np.stack([tb, td], axis=0), np.stack([tb, td], axis=0)], axis=0)
+        bi, _ = pipe_vp.search(["alpha", "alpha"], q3, k=3, mode="maxsim", q_neg=qn3, neg_weight=1.0, neg_agg="max")
+        assert bi.shape == (2, 3) and int(bi[0, 0]) == 1 and int(bi[1, 0]) == 1
+
+        # Fail-closed on bm25 mode with q_neg
+        with pytest.raises(ValueError, match="bm25"):
+            pipe_vp.search("alpha", ta, k=3, mode="bm25", q_neg=tb)
+
+    # B) Multi-window CompactRetrievalIndex (int8 & binary_nf4)
+    for mode_name in ("fp32", "int8", "binary_nf4"):
+        c_idx = CompactRetrievalIndex(vecs, doc_offsets=offs, mode=mode_name, agg="maxsim")
+        pipe_c = HybridRetrievalPipeline(
+            dense_index=c_idx,
+            maxsim_index=c_idx,
+            bm25_index=BM25Index(doc_texts),
+            doc_texts=doc_texts,
+            doc_ids=doc_ids,
+        )
+        ci_base, _ = pipe_c.search("alpha topic", ta, k=3, mode="maxsim")
+        assert int(ci_base[0]) == 0
+        ci_dc, _ = pipe_c.search(
+            "alpha topic", ta, k=3, mode="maxsim", q_neg=qn_bd, neg_weight=1.0, neg_agg="max"
+        )
+        assert int(ci_dc[0]) == 1
+
+    # C) Fail-closed on single-vector dense index and IVF index
+    single_dense = CompactRetrievalIndex(vecs[:n_docs], mode="fp32")
+    pipe_sd = HybridRetrievalPipeline(
+        dense_index=single_dense, bm25_index=BM25Index(doc_texts), doc_texts=doc_texts, doc_ids=doc_ids
+    )
+    with pytest.raises(ValueError, match="multi-vector"):
+        pipe_sd.search("alpha", ta, k=3, mode="dense", q_neg=tb)
+
+    ivf_idx = build_ivf_index(vecs[:n_docs], nlist=2)
+    pipe_ivf = HybridRetrievalPipeline(
+        dense_index=ivf_idx, bm25_index=BM25Index(doc_texts), doc_texts=doc_texts, doc_ids=doc_ids
+    )
+    with pytest.raises(ValueError, match="IVF"):
+        pipe_ivf.search("alpha", ta, k=3, mode="dense", q_neg=tb)
+
+
+def test_fs_4yz3_refspec_bridge_dc_maxsim_wiring(tmp_path: Path) -> None:
+    """Verify `CompactRetrievalSemanticIndex.search_maxsim_rids` & `search_dc_maxsim_rids` support DC-MaxSim."""
+    from fast_shared.refspec_bridge import CompactRetrievalSemanticIndex  # noqa: PLC0415
+
+    fx = _make_exclusion_fixture(dim=128, seed=4403)
+    vecs, offs = fx["vecs"], fx["offs"]
+    ta, tb, td = fx["topic_a"], fx["topic_b"], fx["topic_d"]
+    n_docs = int(offs.size) - 1
+    rids = [[1000 + i] for i in range(n_docs)]
+    vp_path = tmp_path / "refspec_dc.vpack"
+    write_vpack_v3(
+        vp_path, vecs, rids, codec="e8_2b", doc_offsets=offs, include_rerank_fp16=True, use_metal=False
+    )
+
+    with CompactRetrievalSemanticIndex.from_vpack(vp_path, use_metal=False) as sidx:
+        # Positive-only baseline unchanged
+        hits_base = sidx.search_maxsim_rids(ta[None, :], top_k=3, use_metal=False)
+        assert hits_base[0][0] == 1000  # contaminated doc 0 leads
+
+        # DC-MaxSim via search_maxsim_rids (1D & 2D) and search_dc_maxsim_rids
+        qn_bd = np.stack([tb, td], axis=0)
+        hits_dc_2d = sidx.search_maxsim_rids(
+            ta[None, :], top_k=3, q_neg=qn_bd, neg_weight=1.0, neg_agg="max", use_metal=False
+        )
+        hits_dc_1d = sidx.search_dc_maxsim_rids(
+            ta, qn_bd, top_k=3, neg_weight=1.0, neg_agg="max", use_metal=False
+        )
+        assert hits_dc_2d[0][0] == 1001  # clean doc 1 leads!
+        assert hits_dc_1d == hits_dc_2d
+
+        # In-scan allow_bitset on search_maxsim_rids
+        bs = pack_allow_bitset([0, 1, 4], n_docs)
+        hits_filt = sidx.search_dc_maxsim_rids(ta, tb, top_k=3, allow_bitset=bs, use_metal=False)
+        assert hits_filt[0][0] == 1001
+        assert {rid for rid, _ in hits_filt}.issubset({1000, 1001, 1004})
+
+
+def test_fs_4yz3_embedding_engines_and_cli_dc_maxsim_wiring(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify `FastBgeSmall`, `FastEmbeddingGemma2`, `FastPplx`, and shared CLI `search` wire DC-MaxSim end-to-end."""
+    import json  # noqa: PLC0415
+
+    from fast_bge_small.cli import build_parser as build_bge_parser  # noqa: PLC0415
+    from fast_bge_small.engine import FastBgeSmall  # noqa: PLC0415
+    from fast_embeddinggemma_2.cli import build_parser as build_emb2_parser  # noqa: PLC0415
+    from fast_embeddinggemma_2.engine import FastEmbeddingGemma2  # noqa: PLC0415
+    from fast_pplx.cli import build_parser as build_pplx_parser  # noqa: PLC0415
+    from fast_pplx.engine import FastPplx  # noqa: PLC0415
+    from fast_shared.cli_common import run_search_command  # noqa: PLC0415
+    from fast_shared.retrieval_index import save_compressed_index  # noqa: PLC0415
+
+    fx384 = _make_exclusion_fixture(dim=384, seed=4410)
+    ta, tb, td = fx384["topic_a"], fx384["topic_b"], fx384["topic_d"]
+    vecs, offs = fx384["vecs"], fx384["offs"]
+    n_docs = int(offs.size) - 1
+    doc_ids = [f"doc-{i}" for i in range(n_docs)]
+    doc_texts = [
+        "alpha topic beta excluded",
+        "alpha topic clean result",
+        "alpha topic delta excluded",
+    ] + [f"neutral filler {i}" for i in range(3, n_docs)]
+
+    def _map_text_vec(text: str, dim: int) -> np.ndarray:
+        t = text.lower()
+        base = ta if "alpha" in t else (tb if "beta" in t else (td if "delta" in t else fx384["topic_c"]))
+        if dim == 384:
+            return base.copy()
+        out = np.zeros((dim,), dtype=np.float32)
+        out[: min(dim, 384)] = base[: min(dim, 384)]
+        return l2_normalize_f32(out)
+
+    # 1) FastBgeSmall stub + CLI search (--neg-query / --exclude / --neg-weight / --neg-agg)
+    bge = FastBgeSmall.__new__(FastBgeSmall)
+    bge.is_mrl_trained = False
+    bge.dim = 384
+
+    def _bge_encode_texts(texts, *, is_query=False, add_query_prefix=True, mode=None):
+        del is_query, add_query_prefix, mode
+        if isinstance(texts, str):
+            return _map_text_vec(texts, 384)
+        return np.stack([_map_text_vec(t, 384) for t in texts], axis=0)
+
+    bge.encode_texts = _bge_encode_texts  # type: ignore[method-assign]
+
+    idx_bge = _build_index(vecs, offs, "e8_2b", include_rerank_fp16=True)
+    idx_bge.doc_ids = tuple(doc_ids)
+
+    # Positive-only -> doc-0; DC-MaxSim excluding beta & delta -> doc-1!
+    id_pos, _ = bge.search_compressed(idx_bge, "alpha", k=3, return_doc_ids=True, use_metal=False)
+    assert id_pos[0] == "doc-0"
+    id_dc, _ = bge.search_compressed(
+        idx_bge, "alpha", k=3, q_neg=["beta", "delta"], neg_weight=1.0, neg_agg="max", return_doc_ids=True, use_metal=False
+    )
+    assert id_dc[0] == "doc-1"
+
+    # Persist .vpack + .docs.json sidecar and drive shared CLI run_search_command!
+    vp_cli = tmp_path / "bge_mv.vpack"
+    save_compressed_index(vp_cli, idx_bge, doc_ids=doc_ids)
+    vp_cli.with_suffix(".docs.json").write_text(
+        json.dumps({"doc_ids": doc_ids, "doc_texts": doc_texts, "doc_titles": None}), encoding="utf-8"
+    )
+
+    # Verify all 3 package CLI parsers expose --neg-query / --exclude / --neg-weight / --neg-agg
+    for parser_fn in (build_bge_parser, build_emb2_parser, build_pplx_parser):
+        p_args = parser_fn().parse_args(
+            [
+                "search",
+                "--index",
+                str(vp_cli),
+                "--retrieval-mode",
+                "maxsim",
+                "--neg-query",
+                "beta",
+                "--exclude",
+                "delta",
+                "--neg-weight",
+                "1.25",
+                "--neg-agg",
+                "max",
+                "--no-metal",
+                "--json",
+                "alpha",
+            ]
+        )
+        assert p_args.neg_queries == ["beta", "delta"]
+        assert p_args.neg_weight == 1.25
+        assert p_args.neg_agg == "max"
+
+    # Direct .vpack CLI maxsim search with --neg-query & --exclude
+    cli_args = build_bge_parser().parse_args(
+        [
+            "search",
+            "--index",
+            str(vp_cli),
+            "--retrieval-mode",
+            "maxsim",
+            "--neg-query",
+            "beta",
+            "--exclude",
+            "delta",
+            "--neg-weight",
+            "1.0",
+            "--neg-agg",
+            "max",
+            "--no-metal",
+            "--top-k",
+            "3",
+            "--json",
+            "alpha",
+        ]
+    )
+    assert run_search_command(cli_args, lambda _a: bge) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["results"][0]["hits"][0]["doc_id"] == "doc-1"
+
+    # Hybrid CLI search with --neg-query & --exclude
+    cli_hyb = build_bge_parser().parse_args(
+        [
+            "search",
+            "--index",
+            str(vp_cli),
+            "--retrieval-mode",
+            "hybrid",
+            "--neg-query",
+            "beta",
+            "--exclude",
+            "delta",
+            "--neg-weight",
+            "1.5",
+            "--neg-agg",
+            "sum",
+            "--no-metal",
+            "--top-k",
+            "3",
+            "--json",
+            "alpha",
+        ]
+    )
+    assert run_search_command(cli_hyb, lambda _a: bge) == 0
+    payload_h = json.loads(capsys.readouterr().out)
+    assert payload_h["results"][0]["hits"][0]["doc_id"] == "doc-1"
+
+    # CLI fail-closed guards: bm25 with --neg-query & negative --neg-weight
+    cli_bad_bm25 = build_bge_parser().parse_args(
+        ["search", "--index", str(vp_cli), "--retrieval-mode", "bm25", "--neg-query", "beta", "alpha"]
+    )
+    with pytest.raises(ValueError, match="bm25"):
+        run_search_command(cli_bad_bm25, lambda _a: bge)
+    cli_bad_w = build_bge_parser().parse_args(
+        ["search", "--index", str(vp_cli), "--neg-query", "beta", "--neg-weight", "-1.0", "alpha"]
+    )
+    with pytest.raises(ValueError, match="neg_weight"):
+        run_search_command(cli_bad_w, lambda _a: bge)
+
+    # 2) FastEmbeddingGemma2 stub (512d MRL)
+    emb2 = FastEmbeddingGemma2.__new__(FastEmbeddingGemma2)
+    emb2.is_mrl_trained = True
+    emb2.max_dim = 768
+
+    def _emb2_encode_texts(texts, *, dimensions=768, **_kw):
+        if isinstance(texts, str):
+            return _map_text_vec(texts, int(dimensions))
+        return np.stack([_map_text_vec(t, int(dimensions)) for t in texts], axis=0)
+
+    emb2.encode_texts = _emb2_encode_texts  # type: ignore[method-assign]
+    idx_e2 = _build_index(vecs, offs, "e8_2b", include_rerank_fp16=True)
+    idx_e2.doc_ids = tuple(doc_ids)
+    e2_ids, _ = emb2.search_compressed(
+        idx_e2, "alpha", k=3, q_neg=["beta", "delta"], neg_weight=1.0, neg_agg="max", return_doc_ids=True, use_metal=False
+    )
+    assert e2_ids[0] == "doc-1"
+
+    # 3) FastPplx stub (string, nested uniform, and ragged q_neg)
+    pplx = FastPplx.__new__(FastPplx)
+    pplx.is_mrl_trained = False
+    pplx.max_dim = 384
+
+    def _pplx_encode_queries(queries, *, dimensions=384, **_kw):
+        return np.stack([_map_text_vec(q, int(dimensions)) for q in queries], axis=0)
+
+    pplx.encode_queries = _pplx_encode_queries  # type: ignore[method-assign]
+    p_ids, _ = pplx.search_compressed(
+        idx_bge,
+        [["alpha"], ["alpha"]],
+        k=3,
+        q_neg=[["beta", "delta"], ["delta"]],
+        neg_weight=1.0,
+        neg_agg="max",
+        return_doc_ids=True,
+        use_metal=False,
+    )
+    assert p_ids[0][0] == "doc-1"  # excludes beta & delta -> clean doc-1
+    assert p_ids[1][0] == "doc-0"  # excludes only delta -> doc-0 (alpha+beta) leads!
