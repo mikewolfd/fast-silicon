@@ -382,11 +382,15 @@ _STATE_IO_DENSE_LOAD = """
           #pragma unroll
           for (int pb = 0; pb < kQuads; ++pb) {
             int d0 = pb * 32 + int(lane_in_row) * 4;
-            st[pb] = float4(
-                static_cast<float>(rs[d0 + 0]),
-                static_cast<float>(rs[d0 + 1]),
-                static_cast<float>(rs[d0 + 2]),
-                static_cast<float>(rs[d0 + 3]));
+            if constexpr (sizeof(StT) == 4) {
+              st[pb] = *reinterpret_cast<const device float4*>(rs + d0);
+            } else {
+              st[pb] = float4(
+                  static_cast<float>(rs[d0 + 0]),
+                  static_cast<float>(rs[d0 + 1]),
+                  static_cast<float>(rs[d0 + 2]),
+                  static_cast<float>(rs[d0 + 3]));
+            }
           }
         } else {
           #pragma unroll
@@ -403,10 +407,14 @@ _STATE_IO_DENSE_STORE = """
           for (int pb = 0; pb < kQuads; ++pb) {
             int d0 = pb * 32 + int(lane_in_row) * 4;
             float4 v4 = st[pb];
-            ws[d0 + 0] = static_cast<StT>(v4.x);
-            ws[d0 + 1] = static_cast<StT>(v4.y);
-            ws[d0 + 2] = static_cast<StT>(v4.z);
-            ws[d0 + 3] = static_cast<StT>(v4.w);
+            if constexpr (sizeof(StT) == 4) {
+              *reinterpret_cast<device float4*>(ws + d0) = v4;
+            } else {
+              ws[d0 + 0] = static_cast<StT>(v4.x);
+              ws[d0 + 1] = static_cast<StT>(v4.y);
+              ws[d0 + 2] = static_cast<StT>(v4.z);
+              ws[d0 + 3] = static_cast<StT>(v4.w);
+            }
           }
         }
         """
@@ -777,7 +785,9 @@ def _make_gdn_decode_shared_kernel(*, segmented: bool = False, state: str = "den
             }}
             }}
           }}
-          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (t_base + TILE_ROWS < T) {{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }}
         }}
 
         {state_store_block}
@@ -914,6 +924,7 @@ def gated_delta_update_fallback(
 
 
 _T_LEN_ARR_CACHE: dict[int, mx.array] = {}
+_DENSE_GDN_TEMPLATE_CACHE: dict[tuple[Any, ...], list[tuple[str, Any]]] = {}
 
 
 def _get_t_len_arr(t_len: int) -> mx.array:
@@ -1229,7 +1240,9 @@ def _get_gdn_slot_kernel(*, state: str, masked: bool = False, exact_order: bool 
               y_row[rdv] = static_cast<InT>(out_val);
             }}
           }}
-          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (t_base + TILE_ROWS < T) {{
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }}
         }}
 
         {state_store_block}
@@ -1922,9 +1935,10 @@ def gdn_delta_update(
     dense_inputs: list[Any] = [q, k_in, v_in, g_f32, beta, state_in, t_arr]
     if is_seg and mask is not None:
         dense_inputs.append(mask.astype(mx.uint8))
-    y_out, state_out = kern(  # guard: allow-fp32
-        inputs=dense_inputs,
-        template=[
+    tpl_key = (in_dtype, st_dt, dk, dv, hk, hv, tile_rows)
+    tpl = _DENSE_GDN_TEMPLATE_CACHE.get(tpl_key)
+    if tpl is None:
+        tpl = [
             ("InT", in_dtype),
             ("StT", st_dt),
             ("Dk", dk),
@@ -1933,7 +1947,12 @@ def gdn_delta_update(
             ("Hv", hv),
             ("TILE_ROWS", tile_rows),
             ("TG_DV", 16),
-        ],
+        ]
+        if len(_DENSE_GDN_TEMPLATE_CACHE) < 128:
+            _DENSE_GDN_TEMPLATE_CACHE[tpl_key] = tpl
+    y_out, state_out = kern(  # guard: allow-fp32
+        inputs=dense_inputs,
+        template=tpl,
         grid=(128, (dv + 15) // 16, b_sz * hv),
         threadgroup=(128, 1, 1),
         output_shapes=[(b_sz, t_len, hv, dv), state_in.shape],
@@ -1942,10 +1961,1876 @@ def gdn_delta_update(
     return y_out, state_out
 
 
+from collections.abc import Sequence
+
+_TREE_WY_MAX_N: int = 32
+_TREE_WY_MAX_RING: int = 64
+_TREE_WY_LOG_G_FLOOR: float = 1e-30
+_CHAIN_PARENT_CACHE: dict[tuple[int, int], mx.array] = {}
+_FULL_RING_LENS_CACHE: dict[tuple[int, int], mx.array] = {}
+
+
+def _get_chain_parent_ids(b_sz: int, n_len: int) -> mx.array:
+    key = (int(b_sz), int(n_len))
+    arr = _CHAIN_PARENT_CACHE.get(key)
+    if arr is None:
+        base = mx.arange(-1, key[1] - 1, dtype=mx.int32)
+        arr = mx.contiguous(mx.broadcast_to(base[None, :], key))
+        if len(_CHAIN_PARENT_CACHE) < 128:
+            _CHAIN_PARENT_CACHE[key] = arr
+    return arr
+
+
+def _get_full_ring_lens(b_sz: int, length: int) -> mx.array:
+    key = (int(b_sz), int(length))
+    arr = _FULL_RING_LENS_CACHE.get(key)
+    if arr is None:
+        arr = mx.full((key[0],), key[1], dtype=mx.int32)
+        if len(_FULL_RING_LENS_CACHE) < 128:
+            _FULL_RING_LENS_CACHE[key] = arr
+    return arr
+
+
+def _validate_dfs_parent_rows(rows: list[list[int]], n_len: int) -> None:
+    for b_idx, row in enumerate(rows):
+        for t in range(n_len):
+            pt = int(row[t])
+            if pt < -1 or pt >= t:
+                raise ValueError(
+                    f"parent_ids[{b_idx}, {t}]={pt} violates DFS pre-order (-1 <= parent < t)"
+                )
+
+
+def _normalize_tree_parent_ids(
+    parent_ids: mx.array | Sequence[int] | np.ndarray | None,
+    b_sz: int,
+    n_len: int,
+) -> mx.array:
+    if parent_ids is None:
+        return _get_chain_parent_ids(b_sz, n_len)
+    if isinstance(parent_ids, mx.array):
+        p = parent_ids if parent_ids.dtype == mx.int32 else parent_ids.astype(mx.int32)
+        if p.ndim == 1:
+            if int(p.shape[0]) != n_len:
+                raise ValueError(f"parent_ids shape {p.shape} does not match N={n_len}")
+            p_2d = mx.contiguous(mx.broadcast_to(p[None, :], (b_sz, n_len)))
+        elif p.ndim == 2:
+            if int(p.shape[1]) != n_len or int(p.shape[0]) not in (1, b_sz):
+                raise ValueError(f"parent_ids shape {p.shape} incompatible with (B={b_sz}, N={n_len})")
+            p_2d = mx.contiguous(mx.broadcast_to(p, (b_sz, n_len))) if int(p.shape[0]) != b_sz else mx.contiguous(p)
+        else:
+            raise ValueError(f"parent_ids must be 1D or 2D, got ndim={p.ndim}")
+        if mx.default_device().type == mx.DeviceType.cpu:
+            _validate_dfs_parent_rows(p_2d.tolist(), n_len)  # guard: allow-sync
+        return p_2d
+
+    p_np = np.asarray(parent_ids, dtype=np.int32)
+    if p_np.ndim == 1:
+        if int(p_np.shape[0]) != n_len:
+            raise ValueError(f"parent_ids shape {p_np.shape} does not match N={n_len}")
+        p_np = np.broadcast_to(p_np[None, :], (b_sz, n_len))
+    elif p_np.ndim == 2:
+        if int(p_np.shape[1]) != n_len or int(p_np.shape[0]) not in (1, b_sz):
+            raise ValueError(f"parent_ids shape {p_np.shape} incompatible with (B={b_sz}, N={n_len})")
+        if int(p_np.shape[0]) != b_sz:
+            p_np = np.broadcast_to(p_np, (b_sz, n_len))
+    else:
+        raise ValueError(f"parent_ids must be 1D or 2D, got ndim={p_np.ndim}")
+    _validate_dfs_parent_rows(p_np.tolist(), n_len)
+    return mx.array(np.ascontiguousarray(p_np, dtype=np.int32), dtype=mx.int32)
+
+
+def _select_tree_wy_max_n(n_len: int) -> int:
+    if n_len <= 4:
+        return 4
+    if n_len <= 8:
+        return 8
+    if n_len <= 16:
+        return 16
+    return 32
+
+
+@lru_cache(maxsize=24)
+def _get_gdn_tree_wy_verify_kernel(*, state: str, has_state: bool, has_ring: bool):
+    """Build single-launch read-only Forward Tree-WY Metal kernel (`path_log_sum`, zero S_0 writes)."""
+    if not mx.metal.is_available():
+        return None
+
+    if has_state:
+        state_load_block, _, state_inputs, _ = _gdn_state_io(
+            state, suffix="_in", row="size_t(n)"
+        )
+    else:
+        state_load_block = """
+        #pragma unroll
+        for (int pb = 0; pb < kQuads; ++pb) {
+          st[pb] = float4(0.0f);
+        }
+        """
+        state_inputs = []
+
+    input_names = ["q", "k", "v", "g", "beta", "parent_ids", *state_inputs]
+    if has_ring:
+        input_names.extend(["ring_k", "ring_v_tilde", "ring_log_g", "ring_lens", "M_cap_arr"])
+    input_names.append("N_arr")
+    output_names = ["y", "v_tilde"]
+
+    ring_decls = (
+        """
+        threadgroup float sh_ring_g2e[64];
+        threadgroup float sh_ring_root_decay;
+        threadgroup float sh_rk[Dk];
+        threadgroup float sh_dot_k[MAX_N];
+        threadgroup float sh_dot_q[MAX_N];
+        """
+        if has_ring
+        else ""
+    )
+
+    ring_decay_block = (
+        """
+        int M_cap = int(M_cap_arr[0]);
+        int m_ring = min(max(int(ring_lens[b_idx]), 0), min(M_cap, 64));
+        if (tid == 0) {
+          float acc_l = 0.0f;
+          for (int r = m_ring - 1; r >= 0; --r) {
+            sh_ring_g2e[r] = metal::exp(acc_l);
+            acc_l += ring_log_g[(size_t(b_idx) * size_t(M_cap) + size_t(r)) * Hv + hv_idx];
+          }
+          sh_ring_root_decay = metal::exp(acc_l);
+        }
+        """
+        if has_ring
+        else ""
+    )
+
+    gamma_s0_expr = "sh_gamma_root[tid] * sh_ring_root_decay" if has_ring else "sh_gamma_root[tid]"
+
+    s0_proj_block = (
+        """
+        for (int t = 0; t < N; ++t) {
+          const threadgroup InT* kt_ptr = sh_k + t * Dk;
+          const threadgroup InT* qt_ptr = sh_q + t * Dk;
+          float4 sk4 = float4(0.0f);
+          float4 sq4 = float4(0.0f);
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {
+            int d0 = pb * 32 + int(lane_in_row) * 4;
+            float4 kv = float4(
+                static_cast<float>(kt_ptr[d0 + 0]),
+                static_cast<float>(kt_ptr[d0 + 1]),
+                static_cast<float>(kt_ptr[d0 + 2]),
+                static_cast<float>(kt_ptr[d0 + 3]));
+            float4 qv = float4(
+                static_cast<float>(qt_ptr[d0 + 0]),
+                static_cast<float>(qt_ptr[d0 + 1]),
+                static_cast<float>(qt_ptr[d0 + 2]),
+                static_cast<float>(qt_ptr[d0 + 3]));
+            sk4 += st[pb] * kv;
+            sq4 += st[pb] * qv;
+          }
+          float sk = (sk4.x + sk4.y) + (sk4.z + sk4.w);
+          sk += simd_shuffle_xor(sk, 1);
+          sk += simd_shuffle_xor(sk, 2);
+          sk += simd_shuffle_xor(sk, 4);
+          float sq = (sq4.x + sq4.y) + (sq4.z + sq4.w);
+          sq += simd_shuffle_xor(sq, 1);
+          sq += simd_shuffle_xor(sq, 2);
+          sq += simd_shuffle_xor(sq, 4);
+          if (lane_in_row == 0) {
+            float gs0 = sh_gamma_s0[t];
+            sh_vt[ldv * MAX_N + t] = gs0 * sk;
+            sh_out[ldv * MAX_N + t] = gs0 * sq;
+          }
+        }
+        """
+        if has_state
+        else """
+        if (lane_in_row == 0) {
+          for (int t = 0; t < N; ++t) {
+            sh_vt[ldv * MAX_N + t] = 0.0f;
+            sh_out[ldv * MAX_N + t] = 0.0f;
+          }
+        }
+        """
+    )
+
+    ring_accum_block = (
+        """
+        if (m_ring > 0) {
+          auto rk_base = ring_k + (size_t(b_idx) * size_t(M_cap) * Hk + hk_idx) * Dk;
+          auto rv_base = ring_v_tilde + (size_t(b_idx) * size_t(M_cap) * Hv + hv_idx) * Dv;
+          for (int r = 0; r < m_ring; ++r) {
+            for (int d = int(tid); d < Dk; d += kThreads) {
+              sh_rk[d] = static_cast<float>(rk_base[size_t(r) * size_t(total_qk_stride) + d]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int t_base = 0; t_base < N; t_base += 16) {
+              int t = t_base + ldv;
+              bool active = (t < N);
+              float dk_s = 0.0f;
+              float dq_s = 0.0f;
+              if (active) {
+                const threadgroup InT* kt_ptr = sh_k + t * Dk;
+                const threadgroup InT* qt_ptr = sh_q + t * Dk;
+                float4 dk4 = float4(0.0f);
+                float4 dq4 = float4(0.0f);
+                #pragma unroll
+                for (int pb = 0; pb < kQuads; ++pb) {
+                  int d0 = pb * 32 + int(lane_in_row) * 4;
+                  float4 rk4 = float4(sh_rk[d0 + 0], sh_rk[d0 + 1], sh_rk[d0 + 2], sh_rk[d0 + 3]);
+                  float4 kv = float4(
+                      static_cast<float>(kt_ptr[d0 + 0]),
+                      static_cast<float>(kt_ptr[d0 + 1]),
+                      static_cast<float>(kt_ptr[d0 + 2]),
+                      static_cast<float>(kt_ptr[d0 + 3]));
+                  float4 qv = float4(
+                      static_cast<float>(qt_ptr[d0 + 0]),
+                      static_cast<float>(qt_ptr[d0 + 1]),
+                      static_cast<float>(qt_ptr[d0 + 2]),
+                      static_cast<float>(qt_ptr[d0 + 3]));
+                  dk4 += kv * rk4;
+                  dq4 += qv * rk4;
+                }
+                dk_s = (dk4.x + dk4.y) + (dk4.z + dk4.w);
+                dq_s = (dq4.x + dq4.y) + (dq4.z + dq4.w);
+              }
+              dk_s += simd_shuffle_xor(dk_s, 1);
+              dk_s += simd_shuffle_xor(dk_s, 2);
+              dk_s += simd_shuffle_xor(dk_s, 4);
+              dq_s += simd_shuffle_xor(dq_s, 1);
+              dq_s += simd_shuffle_xor(dq_s, 2);
+              dq_s += simd_shuffle_xor(dq_s, 4);
+              if (active && lane_in_row == 0) {
+                sh_dot_k[t] = dk_s;
+                sh_dot_q[t] = dq_s;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane_in_row == 0 && rdv < Dv) {
+              float rv = rv_base[size_t(r) * size_t(total_vy_stride) + rdv];
+              float g2e_rv = sh_ring_g2e[r] * rv;
+              for (int t = 0; t < N; ++t) {
+                float sc = sh_gamma_root[t] * g2e_rv;
+                sh_vt[ldv * MAX_N + t] += sh_dot_k[t] * sc;
+                sh_out[ldv * MAX_N + t] += sh_dot_q[t] * sc;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }
+        }
+        """
+        if has_ring
+        else ""
+    )
+
+    kname = (
+        f"fast_gdn_tree_wy_verify{_STATE_KERNEL_SUFFIX[state]}"
+        f"{'_st' if has_state else '_nost'}"
+        f"{'_ring' if has_ring else ''}"
+    )
+
+    source = f"""
+        constexpr int kThreads = 128;
+        constexpr int kLanesPerRow = 8;
+        constexpr int kSgs = kThreads / 32;
+        constexpr int kRowsPerSg = 32 / kLanesPerRow;
+        static_assert(Dk >= 32 && (Dk % 32) == 0, "Dk must be a positive multiple of 32");
+        constexpr int kQuads = Dk / 32;
+        static_assert(TG_DV == kSgs * kRowsPerSg, "TG_DV must equal 16");
+
+        int N = int(N_arr[0]);
+        uint tid = thread_position_in_threadgroup.x;
+        uint row_tile = thread_position_in_grid.y;
+        uint n = thread_position_in_grid.z;
+        uint b_idx = n / Hv;
+        uint hv_idx = n % Hv;
+        uint hk_idx = hv_idx / (Hv / Hk);
+
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint row_in_sg = lane / kLanesPerRow;
+        uint lane_in_row = lane & (kLanesPerRow - 1u);
+
+        threadgroup InT sh_q[MAX_N * Dk];
+        threadgroup InT sh_k[MAX_N * Dk];
+        threadgroup float sh_gamma_pair[MAX_N * MAX_N];
+        threadgroup float sh_A[MAX_N * MAX_N];
+        threadgroup float sh_vt[TG_DV * MAX_N];
+        threadgroup float sh_out[TG_DV * MAX_N];
+        threadgroup int sh_parent[MAX_N];
+        threadgroup uint sh_anc_mask[MAX_N];
+        threadgroup float sh_log_g[MAX_N];
+        threadgroup float sh_l_root[MAX_N];
+        threadgroup float sh_gamma_root[MAX_N];
+        threadgroup float sh_gamma_s0[MAX_N];
+        threadgroup float sh_beta[MAX_N];
+        {ring_decls}
+
+        auto q_base = q + (size_t(b_idx) * size_t(N) * Hk + hk_idx) * Dk;
+        auto k_base = k + (size_t(b_idx) * size_t(N) * Hk + hk_idx) * Dk;
+        auto v_base = v + (size_t(b_idx) * size_t(N) * Hv + hv_idx) * Dv;
+        auto y_base = y + (size_t(b_idx) * size_t(N) * Hv + hv_idx) * Dv;
+        auto vt_base = v_tilde + (size_t(b_idx) * size_t(N) * Hv + hv_idx) * Dv;
+        auto g_base = g + size_t(b_idx) * size_t(N) * Hv + hv_idx;
+        static_assert(sizeof(*g_base) == sizeof(float), "g must stay FP32 float");
+        auto b_base = beta + size_t(b_idx) * size_t(N) * Hv + hv_idx;
+        auto p_base = parent_ids + size_t(b_idx) * size_t(N);
+
+        int ldv = int(sg) * kRowsPerSg + int(row_in_sg);
+        int rdv = int(row_tile) * TG_DV + ldv;
+        int total_qk_stride = Hk * Dk;
+        int total_vy_stride = Hv * Dv;
+        constexpr int kQkVecs = Dk / 4;
+
+        float4 st[kQuads];
+        {state_load_block}
+
+        int total_qk4 = N * kQkVecs;
+        for (int idx4 = int(tid); idx4 < total_qk4; idx4 += kThreads) {{
+          int r = idx4 / kQkVecs;
+          int d = (idx4 - r * kQkVecs) * 4;
+          size_t src_off = size_t(r) * size_t(total_qk_stride) + d;
+          int dst_off = r * Dk + d;
+          sh_q[dst_off + 0] = q_base[src_off + 0];
+          sh_q[dst_off + 1] = q_base[src_off + 1];
+          sh_q[dst_off + 2] = q_base[src_off + 2];
+          sh_q[dst_off + 3] = q_base[src_off + 3];
+          sh_k[dst_off + 0] = k_base[src_off + 0];
+          sh_k[dst_off + 1] = k_base[src_off + 1];
+          sh_k[dst_off + 2] = k_base[src_off + 2];
+          sh_k[dst_off + 3] = k_base[src_off + 3];
+        }}
+        if (int(tid) < N) {{
+          sh_parent[tid] = int(p_base[tid]);
+          sh_log_g[tid] = metal::log(max(g_base[size_t(tid) * Hv], 1e-30f));
+          sh_beta[tid] = static_cast<float>(b_base[size_t(tid) * Hv]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0) {{
+          for (int t = 0; t < N; ++t) {{
+            int pt = sh_parent[t];
+            if (pt < -1 || pt >= t) {{
+              pt = -1;
+              sh_parent[t] = -1;
+            }}
+            if (pt < 0) {{
+              sh_anc_mask[t] = (1u << uint(t));
+              sh_l_root[t] = sh_log_g[t];
+            }} else {{
+              sh_anc_mask[t] = sh_anc_mask[pt] | (1u << uint(t));
+              sh_l_root[t] = sh_l_root[pt] + sh_log_g[t];
+            }}
+            sh_gamma_root[t] = metal::exp(sh_l_root[t]);
+          }}
+        }}
+        {ring_decay_block}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (int(tid) < N) {{
+          sh_gamma_s0[tid] = {gamma_s0_expr};
+        }}
+        int total_pairs = N * N;
+        for (int idx = int(tid); idx < total_pairs; idx += kThreads) {{
+          int t = idx / N;
+          int i = idx - t * N;
+          if (t == i) {{
+            sh_gamma_pair[t * MAX_N + i] = 1.0f;
+          }} else if (i < t && ((sh_anc_mask[t] & (1u << uint(i))) != 0u)) {{
+            float acc = 0.0f;
+            int cur = t;
+            while (cur != i && cur >= 0) {{
+              acc += sh_log_g[cur];
+              cur = sh_parent[cur];
+            }}
+            sh_gamma_pair[t * MAX_N + i] = metal::exp(acc);
+          }} else {{
+            sh_gamma_pair[t * MAX_N + i] = 0.0f;
+          }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        {s0_proj_block}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        {ring_accum_block}
+
+        for (int base = 0; base < total_pairs; base += 16) {{
+          int pair_idx = base + ldv;
+          int t = (pair_idx < total_pairs) ? (pair_idx / N) : 0;
+          int i = (pair_idx < total_pairs) ? (pair_idx - t * N) : 0;
+          bool active = (pair_idx < total_pairs) && (i < t) && ((sh_anc_mask[t] & (1u << uint(i))) != 0u);
+          float ds = 0.0f;
+          if (active) {{
+            const threadgroup InT* kt_ptr = sh_k + t * Dk;
+            const threadgroup InT* ki_ptr = sh_k + i * Dk;
+            float4 d4 = float4(0.0f);
+            #pragma unroll
+            for (int pb = 0; pb < kQuads; ++pb) {{
+              int d0 = pb * 32 + int(lane_in_row) * 4;
+              float4 a4 = float4(
+                  static_cast<float>(kt_ptr[d0 + 0]),
+                  static_cast<float>(kt_ptr[d0 + 1]),
+                  static_cast<float>(kt_ptr[d0 + 2]),
+                  static_cast<float>(kt_ptr[d0 + 3]));
+              float4 b4 = float4(
+                  static_cast<float>(ki_ptr[d0 + 0]),
+                  static_cast<float>(ki_ptr[d0 + 1]),
+                  static_cast<float>(ki_ptr[d0 + 2]),
+                  static_cast<float>(ki_ptr[d0 + 3]));
+              d4 += a4 * b4;
+            }}
+            ds = (d4.x + d4.y) + (d4.z + d4.w);
+          }}
+          ds += simd_shuffle_xor(ds, 1);
+          ds += simd_shuffle_xor(ds, 2);
+          ds += simd_shuffle_xor(ds, 4);
+          if (active && lane_in_row == 0) {{
+            sh_A[t * MAX_N + i] = sh_beta[t] * sh_gamma_pair[t * MAX_N + i] * ds;
+          }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lane_in_row == 0 && rdv < Dv) {{
+          for (int t = 0; t < N; ++t) {{
+            float v_t = static_cast<float>(v_base[size_t(t) * size_t(total_vy_stride) + rdv]);
+            float rhs = sh_beta[t] * (v_t - sh_vt[ldv * MAX_N + t]);
+            uint mask = sh_anc_mask[t] & ~(1u << uint(t));
+            float corr = 0.0f;
+            while (mask != 0u) {{
+              int i = int(metal::ctz(mask));
+              mask &= (mask - 1u);
+              corr += sh_A[t * MAX_N + i] * sh_vt[ldv * MAX_N + i];
+            }}
+            float vt = rhs - corr;
+            sh_vt[ldv * MAX_N + t] = vt;
+            vt_base[size_t(t) * size_t(total_vy_stride) + rdv] = vt;
+          }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int base = 0; base < total_pairs; base += 16) {{
+          int pair_idx = base + ldv;
+          int t = (pair_idx < total_pairs) ? (pair_idx / N) : 0;
+          int i = (pair_idx < total_pairs) ? (pair_idx - t * N) : 0;
+          bool active = (pair_idx < total_pairs) && (i <= t) && ((sh_anc_mask[t] & (1u << uint(i))) != 0u);
+          float ds = 0.0f;
+          if (active) {{
+            const threadgroup InT* qt_ptr = sh_q + t * Dk;
+            const threadgroup InT* ki_ptr = sh_k + i * Dk;
+            float4 d4 = float4(0.0f);
+            #pragma unroll
+            for (int pb = 0; pb < kQuads; ++pb) {{
+              int d0 = pb * 32 + int(lane_in_row) * 4;
+              float4 a4 = float4(
+                  static_cast<float>(qt_ptr[d0 + 0]),
+                  static_cast<float>(qt_ptr[d0 + 1]),
+                  static_cast<float>(qt_ptr[d0 + 2]),
+                  static_cast<float>(qt_ptr[d0 + 3]));
+              float4 b4 = float4(
+                  static_cast<float>(ki_ptr[d0 + 0]),
+                  static_cast<float>(ki_ptr[d0 + 1]),
+                  static_cast<float>(ki_ptr[d0 + 2]),
+                  static_cast<float>(ki_ptr[d0 + 3]));
+              d4 += a4 * b4;
+            }}
+            ds = (d4.x + d4.y) + (d4.z + d4.w);
+          }}
+          ds += simd_shuffle_xor(ds, 1);
+          ds += simd_shuffle_xor(ds, 2);
+          ds += simd_shuffle_xor(ds, 4);
+          if (active && lane_in_row == 0) {{
+            sh_A[t * MAX_N + i] = sh_gamma_pair[t * MAX_N + i] * ds;
+          }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lane_in_row == 0 && rdv < Dv) {{
+          for (int t = 0; t < N; ++t) {{
+            float out_val = sh_out[ldv * MAX_N + t];
+            uint mask = sh_anc_mask[t];
+            while (mask != 0u) {{
+              int i = int(metal::ctz(mask));
+              mask &= (mask - 1u);
+              out_val += sh_A[t * MAX_N + i] * sh_vt[ldv * MAX_N + i];
+            }}
+            y_base[size_t(t) * size_t(total_vy_stride) + rdv] = static_cast<InT>(out_val);
+          }}
+        }}
+    """
+    return mx.fast.metal_kernel(  # guard: allow-fp32
+        name=kname,
+        input_names=input_names,
+        output_names=output_names,
+        source=source,
+    )
+
+
+@lru_cache(maxsize=12)
+def _get_gdn_replay_flush_kernel(*, state: str, has_state: bool):
+    """Build single-launch rank-L ReplaySSM FP32 flush kernel (`path_log_sum` suffix decay)."""
+    if not mx.metal.is_available():
+        return None
+
+    state_load_block, state_store_block, state_inputs, state_outputs = _gdn_state_io(
+        state, suffix="_in", row="size_t(n)"
+    )
+    if not has_state:
+        state_load_block = """
+        #pragma unroll
+        for (int pb = 0; pb < kQuads; ++pb) {
+          st[pb] = float4(0.0f);
+        }
+        """
+        state_inputs = []
+
+    input_names = ["k_ring", "v_tilde_ring", "log_g_ring", *state_inputs, "valid_lens", "L_arr"]
+    kname = f"fast_gdn_replay_ssm_flush{_STATE_KERNEL_SUFFIX[state]}{'_st' if has_state else '_nost'}"
+
+    if has_state:
+        if state == "dense":
+            zero_len_copy_block = """
+        if (Lb == 0) {
+          if (rdv < Dv) {
+            auto rs = state_in + (size_t(n) * Dv + rdv) * Dk;
+            auto ws = state_out + (size_t(n) * Dv + rdv) * Dk;
+            #pragma unroll
+            for (int pb = 0; pb < kQuads; ++pb) {
+              int d0 = pb * 32 + int(lane_in_row) * 4;
+              ws[d0 + 0] = rs[d0 + 0];
+              ws[d0 + 1] = rs[d0 + 1];
+              ws[d0 + 2] = rs[d0 + 2];
+              ws[d0 + 3] = rs[d0 + 3];
+            }
+          }
+          return;
+        }
+        """
+        else:
+            ef4_copy_ptrs = (
+                "\n            auto re = state_ef_in + (size_t(n) * Dv + rdv) * (kQuads * 8);"
+                "\n            auto we = state_ef_out + (size_t(n) * Dv + rdv) * (kQuads * 8);"
+                if state == "i8_ef4"
+                else ""
+            )
+            ef4_copy_stmt = (
+                "\n              we[pb * 8 + int(lane_in_row)] = re[pb * 8 + int(lane_in_row)];"
+                if state == "i8_ef4"
+                else ""
+            )
+            zero_len_copy_block = f"""
+        if (Lb == 0) {{
+          if (rdv < Dv) {{
+            auto rc = state_codes_in + (size_t(n) * Dv + rdv) * Dk;
+            auto wc = state_codes_out + (size_t(n) * Dv + rdv) * Dk;
+            auto rs = state_scales_in + (size_t(n) * Dv + rdv) * kQuads;
+            auto ws = state_scales_out + (size_t(n) * Dv + rdv) * kQuads;{ef4_copy_ptrs}
+            #pragma unroll
+            for (int pb = 0; pb < kQuads; ++pb) {{
+              int d0 = pb * 32 + int(lane_in_row) * 4;
+              wc[d0 + 0] = rc[d0 + 0];
+              wc[d0 + 1] = rc[d0 + 1];
+              wc[d0 + 2] = rc[d0 + 2];
+              wc[d0 + 3] = rc[d0 + 3];
+              if (lane_in_row == 0) {{
+                ws[pb] = rs[pb];
+              }}{ef4_copy_stmt}
+            }}
+          }}
+          return;
+        }}
+        """
+    else:
+        zero_len_copy_block = ""
+
+    source = f"""
+        constexpr int kThreads = 128;
+        constexpr int kLanesPerRow = 8;
+        constexpr int kSgs = kThreads / 32;
+        constexpr int kRowsPerSg = 32 / kLanesPerRow;
+        static_assert(Dk >= 32 && (Dk % 32) == 0, "Dk must be a positive multiple of 32");
+        constexpr int kQuads = Dk / 32;
+        static_assert(TG_DV == kSgs * kRowsPerSg, "TG_DV must equal 16");
+
+        int L = int(L_arr[0]);
+        uint tid = thread_position_in_threadgroup.x;
+        uint row_tile = thread_position_in_grid.y;
+        uint n = thread_position_in_grid.z;
+        uint b_idx = n / Hv;
+        uint hv_idx = n % Hv;
+        uint hk_idx = hv_idx / (Hv / Hk);
+
+        uint sg = tid >> 5;
+        uint lane = tid & 31u;
+        uint row_in_sg = lane / kLanesPerRow;
+        uint lane_in_row = lane & (kLanesPerRow - 1u);
+
+        int ldv = int(sg) * kRowsPerSg + int(row_in_sg);
+        int rdv = int(row_tile) * TG_DV + ldv;
+        int dv_tile_base = int(row_tile) * TG_DV;
+        int total_qk_stride = Hk * Dk;
+        int total_vy_stride = Hv * Dv;
+        constexpr int kQkVecs = Dk / 4;
+
+        int Lb = min(max(int(valid_lens[b_idx]), 0), L);
+        {zero_len_copy_block}
+
+        threadgroup InT sh_k[TILE_R * Dk];
+        threadgroup float sh_v[TILE_R * TG_DV];
+        threadgroup float sh_g2e[TILE_R];
+        threadgroup float sh_suffix_acc;
+
+        auto k_base = k_ring + (size_t(b_idx) * size_t(L) * Hk + hk_idx) * Dk;
+        auto rv_base = v_tilde_ring + (size_t(b_idx) * size_t(L) * Hv + hv_idx) * Dv;
+        auto lg_base = log_g_ring + size_t(b_idx) * size_t(L) * Hv + hv_idx;
+
+        float4 st[kQuads];
+        {state_load_block}
+
+        if (Lb > 0) {{
+          if (tid == 0) {{
+            sh_suffix_acc = 0.0f;
+          }}
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          float4 upd[kQuads];
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {{
+            upd[pb] = float4(0.0f);
+          }}
+          for (int r_end = Lb; r_end > 0; r_end -= TILE_R) {{
+            int r_start = max(0, r_end - TILE_R);
+            int tile_len = r_end - r_start;
+            if (tid == 0) {{
+              float acc_l = sh_suffix_acc;
+              for (int r = r_end - 1; r >= r_start; --r) {{
+                sh_g2e[r - r_start] = metal::exp(acc_l);
+                acc_l += lg_base[size_t(r) * Hv];
+              }}
+              sh_suffix_acc = acc_l;
+            }}
+            int total_k4 = tile_len * kQkVecs;
+            for (int idx4 = int(tid); idx4 < total_k4; idx4 += kThreads) {{
+              int tr = idx4 / kQkVecs;
+              int d = (idx4 - tr * kQkVecs) * 4;
+              size_t src_off = size_t(r_start + tr) * size_t(total_qk_stride) + d;
+              int dst_off = tr * Dk + d;
+              sh_k[dst_off + 0] = k_base[src_off + 0];
+              sh_k[dst_off + 1] = k_base[src_off + 1];
+              sh_k[dst_off + 2] = k_base[src_off + 2];
+              sh_k[dst_off + 3] = k_base[src_off + 3];
+            }}
+            int total_v = tile_len * TG_DV;
+            for (int idx = int(tid); idx < total_v; idx += kThreads) {{
+              int tr = idx / TG_DV;
+              int ldv_i = idx - tr * TG_DV;
+              int grdv = dv_tile_base + ldv_i;
+              sh_v[idx] = (grdv < Dv)
+                  ? rv_base[size_t(r_start + tr) * size_t(total_vy_stride) + grdv]
+                  : 0.0f;
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int tr = 0; tr < tile_len; ++tr) {{
+              float vs = sh_v[tr * TG_DV + ldv] * sh_g2e[tr];
+              const threadgroup InT* kr_ptr = sh_k + tr * Dk;
+              #pragma unroll
+              for (int pb = 0; pb < kQuads; ++pb) {{
+                int d0 = pb * 32 + int(lane_in_row) * 4;
+                float4 kv = float4(
+                    static_cast<float>(kr_ptr[d0 + 0]),
+                    static_cast<float>(kr_ptr[d0 + 1]),
+                    static_cast<float>(kr_ptr[d0 + 2]),
+                    static_cast<float>(kr_ptr[d0 + 3]));
+                upd[pb] = metal::fma(kv, float4(vs), upd[pb]);
+              }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }}
+          float root_decay = metal::exp(sh_suffix_acc);
+          #pragma unroll
+          for (int pb = 0; pb < kQuads; ++pb) {{
+            st[pb] = metal::fma(st[pb], float4(root_decay), upd[pb]);
+          }}
+        }}
+
+        {state_store_block}
+    """
+    return mx.fast.metal_kernel(  # guard: allow-fp32
+        name=kname,
+        input_names=input_names,
+        output_names=state_outputs,
+        source=source,
+    )
+
+
+def _compute_ring_suffix_path_log_sum(
+    log_g_ring: mx.array,
+    ring_lengths: mx.array | None,
+) -> tuple[mx.array, mx.array]:
+    """Compute `(ring_root_decay [B, Hv], ring_gamma_to_end [B, Hv, M])` strictly via `path_log_sum`."""
+    b_sz, m_len, hv = (int(d) for d in log_g_ring.shape)
+    lg_f32 = log_g_ring if log_g_ring.dtype == mx.float32 else log_g_ring.astype(mx.float32)  # guard: allow-fp32
+    if m_len == 0:
+        return (
+            mx.ones((b_sz, hv), dtype=mx.float32),  # guard: allow-fp32
+            mx.zeros((b_sz, hv, 0), dtype=mx.float32),  # guard: allow-fp32
+        )
+    if ring_lengths is not None:
+        r_idx = mx.arange(m_len, dtype=mx.int32)[None, :, None]
+        valid = r_idx < ring_lengths[:, None, None]
+        lg_eff = mx.where(valid, lg_f32, mx.zeros_like(lg_f32))
+    else:
+        lg_eff = lg_f32
+
+    suffix_cols: list[mx.array] = [mx.zeros((b_sz, hv), dtype=mx.float32)] * m_len  # guard: allow-fp32
+    acc_l = mx.zeros((b_sz, hv), dtype=mx.float32)  # guard: allow-fp32
+    for r in range(m_len - 1, -1, -1):
+        suffix_cols[r] = acc_l
+        acc_l = acc_l + lg_eff[:, r, :]
+    ring_root_decay = mx.exp(acc_l)
+    ring_gamma_to_end = mx.exp(mx.stack(suffix_cols, axis=2))
+    return ring_root_decay, ring_gamma_to_end
+
+
+def _gdn_tree_wy_verify_fallback(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g_f32: mx.array,
+    beta_f32: mx.array,
+    state: mx.array | tuple[mx.array, ...] | None,
+    p_ids: mx.array,
+    *,
+    ring_k: mx.array | None = None,
+    ring_v_tilde: mx.array | None = None,
+    ring_log_g: mx.array | None = None,
+    ring_lengths: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Pure-MLX vectorized Forward Tree-WY (`path_log_sum`, read-only `S_0`)."""
+    b_sz, n_len, hk, dk = (int(d) for d in q.shape)
+    hv, dv = int(v.shape[2]), int(v.shape[3])
+    in_dtype = q.dtype
+
+    q_exp = mx.repeat(q, hv // hk, axis=2) if hv != hk else q
+    k_exp = mx.repeat(k, hv // hk, axis=2) if hv != hk else k
+    qf = mx.transpose(q_exp.astype(mx.float32), (0, 2, 1, 3))  # [B, Hv, N, Dk]  # guard: allow-fp32
+    kf = mx.transpose(k_exp.astype(mx.float32), (0, 2, 1, 3))  # [B, Hv, N, Dk]  # guard: allow-fp32
+    vf = mx.transpose(v.astype(mx.float32), (0, 2, 1, 3))  # [B, Hv, N, Dv]  # guard: allow-fp32
+    bf = mx.transpose(beta_f32, (0, 2, 1))  # [B, Hv, N]
+    floor_arr = mx.array(_TREE_WY_LOG_G_FLOOR, dtype=mx.float32)  # guard: allow-fp32
+    log_g = mx.transpose(mx.log(mx.maximum(g_f32, floor_arr)), (0, 2, 1))  # [B, Hv, N]
+
+    # Strict forward path_log_sum (ZERO prefix subtraction, ZERO backward division)
+    neg_inf = mx.full((b_sz, hv, n_len), -1e9, dtype=mx.float32)  # guard: allow-fp32
+    zeros_n = mx.zeros((b_sz, n_len), dtype=mx.bool_)
+    zeros_hvn = mx.zeros((b_sz, hv, n_len), dtype=mx.float32)  # guard: allow-fp32
+    node_range = mx.arange(n_len, dtype=mx.int32)[None, :]
+
+    anc_rows: list[mx.array] = []
+    strict_rows: list[mx.array] = []
+    l_root_cols: list[mx.array] = []
+    l_pair_rows: list[mx.array] = []
+
+    for t in range(n_len):
+        pt = p_ids[:, t]  # [B]
+        is_root = (pt < 0) | (pt >= t)
+        safe_pt = mx.clip(pt, 0, max(t - 1, 0))
+        eye_t = node_range == t  # [1, N]
+        lgt = log_g[:, :, t]  # [B, Hv]
+        if t == 0:
+            strict_row = zeros_n
+            anc_row = mx.broadcast_to(eye_t, (b_sz, n_len))
+            l_root_t = lgt
+            l_pair_row = mx.where(eye_t[:, None, :], zeros_hvn, neg_inf)
+        else:
+            prev_anc = mx.stack(anc_rows, axis=1)  # [B, t, N]
+            pt_anc = mx.take_along_axis(prev_anc, safe_pt[:, None, None], axis=1)[:, 0, :]
+            strict_row = mx.where(is_root[:, None], zeros_n, pt_anc)
+            anc_row = strict_row | eye_t
+
+            prev_lr = mx.stack(l_root_cols, axis=2)  # [B, Hv, t]
+            pt_lr = mx.take_along_axis(prev_lr, safe_pt[:, None, None], axis=2)[:, :, 0]
+            l_root_t = mx.where(is_root[:, None], lgt, pt_lr + lgt)
+
+            prev_lp = mx.stack(l_pair_rows, axis=1)  # [B, t, Hv, N]
+            pt_lp = mx.take_along_axis(prev_lp, safe_pt[:, None, None, None], axis=1)[:, 0, :, :]
+            cand_lp = pt_lp + lgt[:, :, None]
+            l_pair_row = mx.where(
+                eye_t[:, None, :],
+                zeros_hvn,
+                mx.where(strict_row[:, None, :], cand_lp, neg_inf),
+            )
+        anc_rows.append(anc_row)
+        strict_rows.append(strict_row)
+        l_root_cols.append(l_root_t)
+        l_pair_rows.append(l_pair_row)
+
+    anc_mask = mx.stack(anc_rows, axis=1)  # [B, N, N]
+    strict_mask = mx.stack(strict_rows, axis=1)  # [B, N, N]
+    gamma_root = mx.exp(mx.stack(l_root_cols, axis=2))  # [B, Hv, N]
+    l_pair = mx.transpose(mx.stack(l_pair_rows, axis=1), (0, 2, 1, 3))  # [B, Hv, N, N]
+    gamma_pair = mx.where(anc_mask[:, None, :, :], mx.exp(l_pair), mx.array(0.0, dtype=mx.float32))  # guard: allow-fp32
+
+    has_ring = (
+        ring_k is not None
+        and ring_v_tilde is not None
+        and ring_log_g is not None
+        and int(ring_k.shape[1]) > 0
+    )
+    if has_ring:
+        assert ring_k is not None and ring_v_tilde is not None and ring_log_g is not None
+        ring_root_decay, ring_g2e = _compute_ring_suffix_path_log_sum(ring_log_g, ring_lengths)
+        gamma_s0 = gamma_root * ring_root_decay[:, :, None]
+    else:
+        ring_g2e = None
+        gamma_s0 = gamma_root
+
+    if state is None:
+        kv_base = mx.zeros((b_sz, hv, n_len, dv), dtype=mx.float32)  # guard: allow-fp32
+        out_base = mx.zeros((b_sz, hv, n_len, dv), dtype=mx.float32)  # guard: allow-fp32
+    else:
+        if isinstance(state, tuple):
+            s0_f32 = dequantize_gdn_state(state, dtype=mx.float32)  # guard: allow-fp32
+        else:
+            s0_f32 = state if state.dtype == mx.float32 else state.astype(mx.float32)  # guard: allow-fp32
+        kq = mx.concatenate([kf, qf], axis=2)  # [B, Hv, 2N, Dk]
+        s0_kq = mx.matmul(kq, mx.swapaxes(s0_f32, -1, -2))  # [B, Hv, 2N, Dv]
+        s0_k, s0_q = mx.split(s0_kq, [n_len], axis=2)
+        kv_base = gamma_s0[:, :, :, None] * s0_k
+        out_base = gamma_s0[:, :, :, None] * s0_q
+
+    if has_ring:
+        assert ring_k is not None and ring_v_tilde is not None and ring_g2e is not None
+        m_len = int(ring_k.shape[1])
+        rk_exp = mx.repeat(ring_k, hv // hk, axis=2) if hv != hk else ring_k
+        rk_f = mx.transpose(rk_exp.astype(mx.float32), (0, 2, 1, 3))  # [B, Hv, M, Dk]  # guard: allow-fp32
+        rv_f = mx.transpose(ring_v_tilde.astype(mx.float32), (0, 2, 1, 3))  # [B, Hv, M, Dv]  # guard: allow-fp32
+        if ring_lengths is not None:
+            r_valid = mx.arange(m_len, dtype=mx.int32)[None, None, :, None] < ring_lengths[:, None, None, None]
+            rv_f = mx.where(r_valid, rv_f, mx.zeros_like(rv_f))
+        decay_nm = gamma_root[:, :, :, None] * ring_g2e[:, :, None, :]  # [B, Hv, N, M]
+        rk_t = mx.swapaxes(rk_f, -1, -2)  # [B, Hv, Dk, M]
+        ring_w_k = mx.matmul(kf, rk_t) * decay_nm
+        ring_w_q = mx.matmul(qf, rk_t) * decay_nm
+        kv_base = kv_base + mx.matmul(ring_w_k, rv_f)
+        out_base = out_base + mx.matmul(ring_w_q, rv_f)
+
+    rhs = bf[:, :, :, None] * (vf - kv_base)  # [B, Hv, N, Dv]
+
+    kf_t = mx.swapaxes(kf, -1, -2)  # [B, Hv, Dk, N]
+    kk = mx.matmul(kf, kf_t)  # [B, Hv, N, N]
+    a_strict = bf[:, :, :, None] * mx.where(
+        strict_mask[:, None, :, :],
+        gamma_pair * kk,
+        mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
+    )
+
+    vt_list: list[mx.array] = []
+    for t in range(n_len):
+        if t == 0:
+            vt_t = rhs[:, :, 0, :]
+        else:
+            prev_vt = mx.stack(vt_list, axis=2)  # [B, Hv, t, Dv]
+            corr = mx.matmul(a_strict[:, :, t : t + 1, :t], prev_vt)[:, :, 0, :]
+            vt_t = rhs[:, :, t, :] - corr
+        vt_list.append(vt_t)
+    v_tilde_bhnd = mx.stack(vt_list, axis=2)  # [B, Hv, N, Dv]
+
+    qk = mx.matmul(qf, kf_t)  # [B, Hv, N, N]
+    m_mat = mx.where(
+        anc_mask[:, None, :, :],
+        gamma_pair * qk,
+        mx.array(0.0, dtype=mx.float32),  # guard: allow-fp32
+    )
+    out_bhnd = out_base + mx.matmul(m_mat, v_tilde_bhnd)  # [B, Hv, N, Dv]
+
+    y_out = mx.transpose(out_bhnd, (0, 2, 1, 3)).astype(in_dtype)
+    v_tilde_out = mx.transpose(v_tilde_bhnd, (0, 2, 1, 3))
+    return y_out, v_tilde_out
+
+
+REPLAY_SSM_DEFAULT_WINDOW: int = 16
+REPLAY_SSM_B16_MAX_WINDOW: int = 8
+
+
+def resolve_replay_ssm_policy(
+    *,
+    b_slots: int,
+    has_rollback: bool,
+    window_size: int | None = None,
+) -> tuple[bool, int]:
+    """Gate ReplaySSM strictly to rollback/branching & RAM-constrained `B>=8` regimes (`fs-9sq4`).
+
+    Returns `(enabled, replay_window)` where:
+      - `enabled=False` on non-rollback active-commit paths (preserving 100% baseline B=1 / M5 throughput).
+      - `replay_window` is capped at `W=8` for `b_slots >= 16` (`151-155 MiB` vs `3.75-30 GiB` clone state)
+        and defaults to `W=16` for `b_slots < 16`.
+    """
+    bs = max(1, int(b_slots))
+    cap_w = REPLAY_SSM_B16_MAX_WINDOW if bs >= 16 else REPLAY_SSM_DEFAULT_WINDOW
+    eff_w = cap_w if window_size is None else min(max(1, int(window_size)), cap_w)
+    return bool(has_rollback), eff_w
+
+
+class ReplaySsmRingBuffer:
+    """Compact ReplaySSM deferred FP32 delta ring (`Hk` native-dtype `k` + FP32 `v_tilde` & `log_g`).
+
+    Verification stays read-only against base state `S_0` + buffered ring entries; rollback is a
+    zero-cost pointer discard; state mutation & quantization happen only at flush boundaries.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_size: int = 16,
+        k_dtype: mx.Dtype | None = None,
+        exact_order: bool = False,
+    ) -> None:
+        if exact_order:
+            raise ValueError(
+                "ReplaySsmRingBuffer reassociates FP32 sums and requires exact_order=False"
+            )
+        if int(window_size) < 1:
+            raise ValueError(f"window_size must be >= 1, got {window_size}")
+        self.window_size: int = int(window_size)
+        self.k_dtype: mx.Dtype | None = k_dtype
+        self._k_chunks: list[mx.array] = []
+        self._vt_chunks: list[mx.array] = []
+        self._lg_chunks: list[mx.array] = []
+        self._length: int = 0
+        self._slot_lengths: list[int] | None = None
+        self._cached_packed: tuple[mx.array, mx.array, mx.array] | None = None
+        self.total_appended_tokens: int = 0
+        self.total_flushes: int = 0
+        self.total_rollbacks: int = 0
+
+    @property
+    def slot_lengths(self) -> tuple[int, ...] | None:
+        return None if self._slot_lengths is None else tuple(self._slot_lengths)
+
+    def ring_lengths_mx(self) -> mx.array | None:
+        """Return `(B,)` int32 per-slot ring lengths when ragged, or `None` when uniform."""
+        if self._length == 0 or self._slot_lengths is None:
+            return None
+        if all(l == self._length for l in self._slot_lengths):
+            return None
+        return mx.array(self._slot_lengths, dtype=mx.int32)
+
+    @property
+    def length(self) -> int:
+        return self._length
+
+    def __len__(self) -> int:
+        return self._length
+
+    @property
+    def has_pending(self) -> bool:
+        return self._length > 0
+
+    @property
+    def should_flush(self) -> bool:
+        return self._length >= self.window_size
+
+    @property
+    def nbytes(self) -> int:
+        if self._length == 0:
+            return 0
+        if self._cached_packed is not None:
+            return sum(int(a.nbytes) for a in self._cached_packed)
+        return (
+            sum(int(a.nbytes) for a in self._k_chunks)
+            + sum(int(a.nbytes) for a in self._vt_chunks)
+            + sum(int(a.nbytes) for a in self._lg_chunks)
+        )
+
+    def append(
+        self,
+        k: mx.array,
+        v_tilde: mx.array,
+        *,
+        g: mx.array | None = None,
+        log_g: mx.array | None = None,
+    ) -> int:
+        """Append accepted `(k [B, a, Hk, Dk], v_tilde [B, a, Hv, Dv], log_g/g [B, a, Hv])`."""
+        if log_g is None:
+            if g is None:
+                raise ValueError("ReplaySsmRingBuffer.append requires either `log_g` or `g`")
+            g_arr = mx.squeeze(g, axis=-1) if g.ndim == 4 and int(g.shape[-1]) == 1 else g
+            g_f32 = g_arr if g_arr.dtype == mx.float32 else g_arr.astype(mx.float32)  # guard: allow-fp32
+            lg_arr = mx.log(mx.maximum(g_f32, mx.array(_TREE_WY_LOG_G_FLOOR, dtype=mx.float32)))  # guard: allow-fp32
+        else:
+            lg_raw = mx.squeeze(log_g, axis=-1) if log_g.ndim == 4 and int(log_g.shape[-1]) == 1 else log_g
+            lg_arr = lg_raw if lg_raw.dtype == mx.float32 else lg_raw.astype(mx.float32)  # guard: allow-fp32
+
+        if k.ndim != 4 or v_tilde.ndim != 4 or lg_arr.ndim != 3:
+            raise ValueError(
+                f"Expected k [B,a,Hk,Dk], v_tilde [B,a,Hv,Dv], log_g [B,a,Hv]; "
+                f"got {k.shape}, {v_tilde.shape}, {lg_arr.shape}"
+            )
+        b_k, a_len, hk, _ = (int(d) for d in k.shape)
+        b_v, a_v, hv, _ = (int(d) for d in v_tilde.shape)
+        if b_k != b_v or a_len != a_v or int(lg_arr.shape[0]) != b_k or int(lg_arr.shape[1]) != a_len or int(lg_arr.shape[2]) != hv:
+            raise ValueError(
+                f"Mismatched append shapes: k={k.shape}, v_tilde={v_tilde.shape}, log_g={lg_arr.shape}"
+            )
+        if hv % hk != 0:
+            raise ValueError(f"Hv={hv} must be divisible by Hk={hk}")
+        if a_len == 0:
+            return self._length
+
+        target_k_dt = k.dtype if self.k_dtype is None else self.k_dtype
+        k_store = mx.contiguous(k if k.dtype == target_k_dt else k.astype(target_k_dt))
+        vt_store = mx.contiguous(v_tilde if v_tilde.dtype == mx.float32 else v_tilde.astype(mx.float32))  # guard: allow-fp32
+        lg_store = mx.contiguous(lg_arr)
+
+        self._k_chunks.append(k_store)
+        self._vt_chunks.append(vt_store)
+        self._lg_chunks.append(lg_store)
+        if self._slot_lengths is not None:
+            if len(self._slot_lengths) != b_k:
+                raise ValueError(
+                    f"Batch size mismatch in append: ring has B={len(self._slot_lengths)}, got B={b_k}"
+                )
+            # If previously ragged, route through append_ragged so per-slot offsets stay contiguous.
+            self._k_chunks.pop()
+            self._vt_chunks.pop()
+            self._lg_chunks.pop()
+            self.append_ragged(k_store, vt_store, valid_lengths=[a_len] * b_k, log_g=lg_store)
+            return self._length
+        self._length += a_len
+        self.total_appended_tokens += a_len
+        self._cached_packed = None
+        return self._length
+
+    def append_ragged(
+        self,
+        k: mx.array,
+        v_tilde: mx.array,
+        *,
+        valid_lengths: Sequence[int] | mx.array,
+        g: mx.array | None = None,
+        log_g: mx.array | None = None,
+    ) -> tuple[int, ...]:
+        """Append per-slot ragged accepted deltas without forcing uniform eager flushes (`fs-9sq4`)."""
+        if log_g is None:
+            if g is None:
+                raise ValueError("ReplaySsmRingBuffer.append_ragged requires either `log_g` or `g`")
+            g_arr = mx.squeeze(g, axis=-1) if g.ndim == 4 and int(g.shape[-1]) == 1 else g
+            g_f32 = g_arr if g_arr.dtype == mx.float32 else g_arr.astype(mx.float32)  # guard: allow-fp32
+            lg_arr = mx.log(mx.maximum(g_f32, mx.array(_TREE_WY_LOG_G_FLOOR, dtype=mx.float32)))  # guard: allow-fp32
+        else:
+            lg_raw = mx.squeeze(log_g, axis=-1) if log_g.ndim == 4 and int(log_g.shape[-1]) == 1 else log_g
+            lg_arr = lg_raw if lg_raw.dtype == mx.float32 else lg_raw.astype(mx.float32)  # guard: allow-fp32
+
+        b_k, a_len, hk, dk = (int(d) for d in k.shape)
+        hv, dv = int(v_tilde.shape[2]), int(v_tilde.shape[3])
+        if isinstance(valid_lengths, mx.array):
+            mx.eval(valid_lengths)  # guard: allow-eval
+            v_list = [int(x) for x in valid_lengths.tolist()]
+        else:
+            v_list = [int(x) for x in valid_lengths]
+        if len(v_list) != b_k:
+            raise ValueError(f"valid_lengths len {len(v_list)} != B={b_k}")
+        v_clamped = [max(0, min(na, a_len)) for na in v_list]
+
+        if max(v_clamped, default=0) == 0:
+            if self._slot_lengths is None:
+                return tuple([self._length] * b_k)
+            return tuple(self._slot_lengths)
+
+        # Fast path: completely uniform and not yet ragged.
+        if (
+            self._slot_lengths is None
+            and all(na == v_clamped[0] for na in v_clamped)
+            and v_clamped[0] == a_len
+        ):
+            self.append(k, v_tilde, log_g=lg_arr)
+            return tuple([self._length] * b_k)
+
+        target_k_dt = k.dtype if self.k_dtype is None else self.k_dtype
+        k_store = mx.contiguous(k if k.dtype == target_k_dt else k.astype(target_k_dt))
+        vt_store = mx.contiguous(v_tilde if v_tilde.dtype == mx.float32 else v_tilde.astype(mx.float32))  # guard: allow-fp32
+        lg_store = mx.contiguous(lg_arr)
+
+        old_packed = self.packed_arrays()
+        if old_packed is None:
+            old_lens = [0] * b_k
+            old_max = 0
+        else:
+            old_max = int(old_packed[0].shape[1])
+            old_lens = (
+                list(self._slot_lengths)
+                if self._slot_lengths is not None
+                else [old_max] * b_k
+            )
+            if len(old_lens) != b_k:
+                raise ValueError(f"Batch size mismatch: ring has B={len(old_lens)}, got B={b_k}")
+
+        new_lens = [ol + na for ol, na in zip(old_lens, v_clamped)]
+        new_max = max(new_lens)
+        sentinel_col = old_max + a_len
+
+        idx_np = np.full((b_k, new_max), sentinel_col, dtype=np.int32)
+        for bi in range(b_k):
+            ol = old_lens[bi]
+            na = v_clamped[bi]
+            if ol > 0:
+                idx_np[bi, :ol] = np.arange(ol, dtype=np.int32)
+            if na > 0:
+                idx_np[bi, ol : ol + na] = old_max + np.arange(na, dtype=np.int32)
+        idx_mx = mx.array(idx_np, dtype=mx.int32)
+
+        zero_k = mx.zeros((b_k, 1, hk, dk), dtype=k_store.dtype)
+        zero_vt = mx.zeros((b_k, 1, hv, dv), dtype=mx.float32)  # guard: allow-fp32
+        zero_lg = mx.zeros((b_k, 1, hv), dtype=mx.float32)  # guard: allow-fp32
+        if old_packed is not None:
+            k_cat = mx.concatenate([old_packed[0], k_store, zero_k], axis=1)
+            vt_cat = mx.concatenate([old_packed[1], vt_store, zero_vt], axis=1)
+            lg_cat = mx.concatenate([old_packed[2], lg_store, zero_lg], axis=1)
+        else:
+            k_cat = mx.concatenate([k_store, zero_k], axis=1)
+            vt_cat = mx.concatenate([vt_store, zero_vt], axis=1)
+            lg_cat = mx.concatenate([lg_store, zero_lg], axis=1)
+
+        new_k = mx.contiguous(mx.take_along_axis(k_cat, idx_mx[:, :, None, None], axis=1))
+        new_vt = mx.contiguous(mx.take_along_axis(vt_cat, idx_mx[:, :, None, None], axis=1))
+        new_lg = mx.contiguous(mx.take_along_axis(lg_cat, idx_mx[:, :, None], axis=1))
+
+        self._k_chunks = [new_k]
+        self._vt_chunks = [new_vt]
+        self._lg_chunks = [new_lg]
+        self._slot_lengths = new_lens
+        self._length = new_max
+        self._cached_packed = (new_k, new_vt, new_lg)
+        self.total_appended_tokens += sum(v_clamped)
+        return tuple(new_lens)
+
+    def reset_slots(self, slot_ids: Sequence[int]) -> None:
+        """Reset buffered ring lengths for evicted/recycled rolling slots (`fs-9sq4`)."""
+        if self._length == 0:
+            return
+        packed = self.packed_arrays()
+        if packed is None:
+            self.reset()
+            return
+        b_sz = int(packed[0].shape[0])
+        if self._slot_lengths is None:
+            self._slot_lengths = [self._length] * b_sz
+        for s in slot_ids:
+            si = int(s)
+            if 0 <= si < b_sz:
+                self._slot_lengths[si] = 0
+        if max(self._slot_lengths, default=0) == 0:
+            self.reset()
+
+    def slice_slots(
+        self, slot_ids: Sequence[int] | mx.array
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array | None] | None:
+        """Extract `(ring_k, ring_v_tilde, ring_log_g, ring_lengths)` for an active slot subset."""
+        packed = self.packed_arrays()
+        if packed is None:
+            return None
+        rk, rvt, rlg = packed
+        b_sz = int(rk.shape[0])
+        if isinstance(slot_ids, mx.array):
+            mx.eval(slot_ids)  # guard: allow-eval
+            s_list = [int(x) for x in slot_ids.tolist()]
+        else:
+            s_list = [int(x) for x in slot_ids]
+        slot_lens = self._slot_lengths if self._slot_lengths is not None else [self._length] * b_sz
+        sub_lens = [slot_lens[s] for s in s_list]
+        sub_max = max(sub_lens, default=0)
+        if sub_max == 0:
+            return None
+        idx_mx = mx.array(s_list, dtype=mx.int32)
+        sk = mx.take(rk, idx_mx, axis=0)[:, :sub_max]
+        svt = mx.take(rvt, idx_mx, axis=0)[:, :sub_max]
+        slg = mx.take(rlg, idx_mx, axis=0)[:, :sub_max]
+        r_lens_mx = None if all(x == sub_max for x in sub_lens) else mx.array(sub_lens, dtype=mx.int32)
+        return sk, svt, slg, r_lens_mx
+
+    def packed_arrays(self) -> tuple[mx.array, mx.array, mx.array] | None:
+        """Return contiguous `(ring_k [B, M, Hk, Dk], ring_v_tilde [B, M, Hv, Dv], ring_log_g [B, M, Hv])`."""
+        if self._length == 0:
+            return None
+        if self._cached_packed is None:
+            if len(self._k_chunks) == 1:
+                self._cached_packed = (self._k_chunks[0], self._vt_chunks[0], self._lg_chunks[0])
+            else:
+                self._cached_packed = (
+                    mx.contiguous(mx.concatenate(self._k_chunks, axis=1)),
+                    mx.contiguous(mx.concatenate(self._vt_chunks, axis=1)),
+                    mx.contiguous(mx.concatenate(self._lg_chunks, axis=1)),
+                )
+        return self._cached_packed
+
+    def arrays(self) -> list[mx.array]:
+        """Return live MLX arrays held in the ring without forcing a flush."""
+        if self._length == 0:
+            return []
+        if self._cached_packed is not None:
+            return list(self._cached_packed)
+        return [*self._k_chunks, *self._vt_chunks, *self._lg_chunks]
+
+    def snapshot(
+        self,
+    ) -> tuple[list[mx.array], list[mx.array], list[mx.array], int, int, int, int]:
+        """Capture an O(W) zero-copy shallow snapshot of ring chunks and counters for atomic rollback."""
+        return (
+            list(self._k_chunks),
+            list(self._vt_chunks),
+            list(self._lg_chunks),
+            self._length,
+            self.total_appended_tokens,
+            self.total_flushes,
+            self.total_rollbacks,
+        )
+
+    def restore(
+        self,
+        snap: tuple[list[mx.array], list[mx.array], list[mx.array], int, int, int, int],
+    ) -> None:
+        """Restore ring chunks and counters from a prior `snapshot()`."""
+        k_chunks, vt_chunks, lg_chunks, length, appended, flushes, rollbacks = snap
+        self._k_chunks = list(k_chunks)
+        self._vt_chunks = list(vt_chunks)
+        self._lg_chunks = list(lg_chunks)
+        self._length = int(length)
+        self.total_appended_tokens = int(appended)
+        self.total_flushes = int(flushes)
+        self.total_rollbacks = int(rollbacks)
+        self._cached_packed = None
+
+    def record_rollback(self) -> None:
+        """Record a zero-cost speculative rejection without mutating committed ring entries."""
+        self.total_rollbacks += 1
+
+    def reset(self) -> None:
+        """Clear all buffered entries (zero-cost pointer reset)."""
+        self._k_chunks.clear()
+        self._vt_chunks.clear()
+        self._lg_chunks.clear()
+        self._length = 0
+        self._slot_lengths = None
+        self._cached_packed = None
+
+    def flush(
+        self,
+        state: mx.array | tuple[mx.array, ...] | None,
+        *,
+        state_mode: str = "fp32",
+        exact_order: bool = False,
+        use_kernel: bool = True,
+    ) -> mx.array | tuple[mx.array, ...] | None:
+        """Flush buffered deltas into `state` via single batched FP32 rank-M update and clear ring."""
+        if exact_order:
+            raise ValueError(
+                "ReplaySsmRingBuffer.flush reassociates FP32 sums and requires exact_order=False"
+            )
+        packed = self.packed_arrays()
+        if packed is None:
+            return state
+        k_cat, vt_cat, lg_cat = packed
+        v_lens = self.ring_lengths_mx()
+        new_state = gdn_replay_ssm_flush(
+            k_cat,
+            vt_cat,
+            None,
+            None,
+            state,
+            valid_lengths=v_lens,
+            state_mode=state_mode,
+            exact_order=False,
+            use_kernel=use_kernel,
+            is_v_tilde=True,
+            log_g_ring=lg_cat,
+        )
+        self.reset()
+        self.total_flushes += 1
+        return new_state
+
+    def materialize(
+        self,
+        state: mx.array | tuple[mx.array, ...] | None,
+        *,
+        state_mode: str = "fp32",
+        exact_order: bool = False,
+        use_kernel: bool = True,
+    ) -> mx.array | tuple[mx.array, ...] | None:
+        """Return logical materialized state (`S_0` + ring) without clearing buffered entries."""
+        if exact_order:
+            raise ValueError(
+                "ReplaySsmRingBuffer.materialize reassociates FP32 sums and requires exact_order=False"
+            )
+        packed = self.packed_arrays()
+        if packed is None:
+            return state
+        k_cat, vt_cat, lg_cat = packed
+        return gdn_replay_ssm_flush(
+            k_cat,
+            vt_cat,
+            None,
+            None,
+            state,
+            valid_lengths=self.ring_lengths_mx(),
+            state_mode=state_mode,
+            exact_order=False,
+            use_kernel=use_kernel,
+            is_v_tilde=True,
+            log_g_ring=lg_cat,
+        )
+
+    def append_and_maybe_flush(
+        self,
+        state: mx.array | tuple[mx.array, ...] | None,
+        k: mx.array,
+        v_tilde: mx.array,
+        *,
+        g: mx.array | None = None,
+        log_g: mx.array | None = None,
+        state_mode: str = "fp32",
+        exact_order: bool = False,
+        use_kernel: bool = True,
+    ) -> tuple[mx.array | tuple[mx.array, ...] | None, bool]:
+        """Append accepted deltas and flush into `state` iff buffered length reaches `window_size`."""
+        if exact_order:
+            raise ValueError(
+                "ReplaySsmRingBuffer.append_and_maybe_flush requires exact_order=False"
+            )
+        flushed = False
+        a_len = int(k.shape[1])
+        if self.has_pending and (self._length + a_len) > self.window_size:
+            state = self.flush(
+                state,
+                state_mode=state_mode,
+                exact_order=False,
+                use_kernel=use_kernel,
+            )
+            flushed = True
+        self.append(k, v_tilde, g=g, log_g=log_g)
+        if self.should_flush:
+            return (
+                self.flush(
+                    state,
+                    state_mode=state_mode,
+                    exact_order=False,
+                    use_kernel=use_kernel,
+                ),
+                True,
+            )
+        return state, flushed
+
+    def append_and_maybe_flush_ragged(
+        self,
+        state: mx.array | tuple[mx.array, ...] | None,
+        k: mx.array,
+        v_tilde: mx.array,
+        *,
+        valid_lengths: Sequence[int] | mx.array,
+        g: mx.array | None = None,
+        log_g: mx.array | None = None,
+        state_mode: str = "fp32",
+        exact_order: bool = False,
+        use_kernel: bool = True,
+    ) -> tuple[mx.array | tuple[mx.array, ...] | None, bool]:
+        """Append per-slot ragged accepted deltas and flush only when `max(ring_lengths) >= window_size` (`fs-9sq4`)."""
+        if exact_order:
+            raise ValueError(
+                "ReplaySsmRingBuffer.append_and_maybe_flush_ragged requires exact_order=False"
+            )
+        if isinstance(valid_lengths, mx.array):
+            mx.eval(valid_lengths)  # guard: allow-eval
+            v_list = [int(x) for x in valid_lengths.tolist()]
+        else:
+            v_list = [int(x) for x in valid_lengths]
+        b_k = int(k.shape[0])
+        a_len = int(k.shape[1])
+        v_clamped = [max(0, min(na, a_len)) for na in v_list]
+        cur_lens = (
+            list(self._slot_lengths)
+            if self._slot_lengths is not None
+            else [self._length] * b_k
+        )
+        projected_max = max((ol + na for ol, na in zip(cur_lens, v_clamped)), default=0)
+        flushed = False
+        if self.has_pending and projected_max > self.window_size:
+            state = self.flush(
+                state,
+                state_mode=state_mode,
+                exact_order=False,
+                use_kernel=use_kernel,
+            )
+            flushed = True
+        self.append_ragged(k, v_tilde, valid_lengths=v_clamped, g=g, log_g=log_g)
+        if self.should_flush:
+            return (
+                self.flush(
+                    state,
+                    state_mode=state_mode,
+                    exact_order=False,
+                    use_kernel=use_kernel,
+                ),
+                True,
+            )
+        return state, flushed
+
+
+def gdn_tree_wy_verify(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state: mx.array | tuple[mx.array, ...] | None,
+    parent_ids: mx.array | Sequence[int] | np.ndarray | None = None,
+    *,
+    state_mode: str = "fp32",
+    exact_order: bool = False,
+    use_kernel: bool = True,
+    ring_buffer: ReplaySsmRingBuffer | None = None,
+    ring_k: mx.array | None = None,
+    ring_v_tilde: mx.array | None = None,
+    ring_log_g: mx.array | None = None,
+    ring_lengths: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Read-only `O(N * Dv)` Forward Tree-WY verification (`path_log_sum`, zero `S_0` mutation).
+
+    Returns `(y_out [B, N, Hv, Dv], v_tilde [B, N, Hv, Dv] FP32)`.
+    Strictly requires `exact_order=False`; raises `ValueError` if `exact_order=True`.
+    """
+    if exact_order:
+        raise ValueError(
+            "gdn_tree_wy_verify reassociates FP32 sums and requires exact_order=False"
+        )
+    mode = normalize_gdn_state_mode(state_mode)
+    if g.ndim == 4 and int(g.shape[-1]) == 1:
+        g = mx.squeeze(g, axis=-1)
+    if beta.ndim == 4 and int(beta.shape[-1]) == 1:
+        beta = mx.squeeze(beta, axis=-1)
+
+    b_sz, n_len, hk, dk = (int(d) for d in q.shape)
+    hv, dv = int(v.shape[2]), int(v.shape[3])
+    in_dtype = q.dtype
+    if hv % hk != 0:
+        raise ValueError(f"Hv={hv} must be divisible by Hk={hk}")
+    if n_len > _TREE_WY_MAX_N:
+        raise ValueError(f"gdn_tree_wy_verify supports N <= {_TREE_WY_MAX_N}, got N={n_len}")
+    if n_len == 0 or b_sz == 0:
+        return (
+            mx.zeros((b_sz, n_len, hv, dv), dtype=in_dtype),
+            mx.zeros((b_sz, n_len, hv, dv), dtype=mx.float32),  # guard: allow-fp32
+        )
+
+    p_ids = _normalize_tree_parent_ids(parent_ids, b_sz, n_len)
+    k_in = k if k.dtype == in_dtype else k.astype(in_dtype)
+    v_in = v if v.dtype == in_dtype else v.astype(in_dtype)
+    g_f32 = g if g.dtype == mx.float32 else g.astype(mx.float32)  # guard: allow-fp32
+
+    if ring_buffer is not None:
+        packed = ring_buffer.packed_arrays()
+        if packed is not None:
+            ring_k, ring_v_tilde, ring_log_g = packed
+            if ring_lengths is None:
+                ring_lengths = ring_buffer.ring_lengths_mx()
+
+    has_ring = (
+        ring_k is not None
+        and ring_v_tilde is not None
+        and ring_log_g is not None
+        and int(ring_k.shape[1]) > 0
+    )
+    m_cap = int(ring_k.shape[1]) if has_ring and ring_k is not None else 0
+    if has_ring:
+        assert ring_k is not None and ring_v_tilde is not None and ring_log_g is not None
+        if ring_k.ndim != 4 or ring_v_tilde.ndim != 4 or ring_log_g.ndim != 3:
+            raise ValueError(
+                f"Expected ring_k [B,M,Hk,Dk], ring_v_tilde [B,M,Hv,Dv], ring_log_g [B,M,Hv]; "
+                f"got {ring_k.shape}, {ring_v_tilde.shape}, {ring_log_g.shape}"
+            )
+        if (
+            tuple(int(d) for d in ring_k.shape) != (b_sz, m_cap, hk, dk)
+            or tuple(int(d) for d in ring_v_tilde.shape) != (b_sz, m_cap, hv, dv)
+            or tuple(int(d) for d in ring_log_g.shape) != (b_sz, m_cap, hv)
+        ):
+            raise ValueError(
+                f"Ring tensor shapes disagree with query/value geometry: "
+                f"ring_k={ring_k.shape} expected {(b_sz, m_cap, hk, dk)}, "
+                f"ring_v_tilde={ring_v_tilde.shape} expected {(b_sz, m_cap, hv, dv)}, "
+                f"ring_log_g={ring_log_g.shape} expected {(b_sz, m_cap, hv)}"
+            )
+        if ring_lengths is not None:
+            r_lens = ring_lengths if ring_lengths.dtype == mx.int32 else ring_lengths.astype(mx.int32)
+            if r_lens.ndim != 1 or int(r_lens.shape[0]) != b_sz:
+                raise ValueError(f"ring_lengths must have shape ({b_sz},), got {r_lens.shape}")
+        else:
+            r_lens = _get_full_ring_lens(b_sz, m_cap)
+    else:
+        r_lens = None
+
+    max_n = _select_tree_wy_max_n(n_len)
+    in_bytes = 2 if in_dtype in (mx.bfloat16, mx.float16) else 4
+    est_sh_bytes = (
+        (2 * max_n * dk * in_bytes)
+        + (2 * max_n * max_n * 4)
+        + (2 * 16 * max_n * 4)
+        + (7 * max_n * 4)
+        + ((dk * 4 + 2 * max_n * 4 + _TREE_WY_MAX_RING * 4 + 16) if has_ring else 0)
+    )
+
+    metal_ok = (
+        use_kernel
+        and mx.metal.is_available()
+        and mx.default_device().type == mx.DeviceType.gpu
+        and dk >= 32
+        and (dk % 32) == 0
+        and g_f32.ndim == 3
+        and est_sh_bytes <= 30720
+        and (not has_ring or m_cap <= _TREE_WY_MAX_RING)
+    )
+    if not metal_ok:
+        beta_f32 = beta if beta.dtype == mx.float32 else beta.astype(mx.float32)  # guard: allow-fp32
+        return _gdn_tree_wy_verify_fallback(
+            q,
+            k_in,
+            v_in,
+            g_f32,
+            beta_f32,
+            state,
+            p_ids,
+            ring_k=ring_k if has_ring else None,
+            ring_v_tilde=ring_v_tilde if has_ring else None,
+            ring_log_g=ring_log_g if has_ring else None,
+            ring_lengths=r_lens,
+        )
+
+    has_state = state is not None
+    blk32 = mode in GDN_BLK32_STATE_MODES
+    ef4 = mode == "int8_ef4"
+    st_kind = ("i8_ef4" if ef4 else "i8") if (has_state and blk32) else "dense"
+    kern = _get_gdn_tree_wy_verify_kernel(state=st_kind, has_state=has_state, has_ring=has_ring)
+    if kern is None:
+        beta_f32 = beta if beta.dtype == mx.float32 else beta.astype(mx.float32)  # guard: allow-fp32
+        return _gdn_tree_wy_verify_fallback(
+            q,
+            k_in,
+            v_in,
+            g_f32,
+            beta_f32,
+            state,
+            p_ids,
+            ring_k=ring_k if has_ring else None,
+            ring_v_tilde=ring_v_tilde if has_ring else None,
+            ring_log_g=ring_log_g if has_ring else None,
+            ring_lengths=r_lens,
+        )
+
+    inputs: list[Any] = [
+        mx.contiguous(q),
+        mx.contiguous(k_in),
+        mx.contiguous(v_in),
+        mx.contiguous(g_f32),
+        mx.contiguous(beta),
+        p_ids,
+    ]
+    template: list[tuple[str, Any]] = [
+        ("InT", in_dtype),
+        ("Dk", dk),
+        ("Dv", dv),
+        ("Hk", hk),
+        ("Hv", hv),
+        ("MAX_N", max_n),
+        ("TG_DV", 16),
+    ]
+    if has_state:
+        if blk32:
+            st_tuple = _blk32_state(state, (b_sz, hv, dv, dk), ef4=ef4)
+            inputs.extend(mx.contiguous(p) for p in st_tuple)
+        else:
+            st_dt = mx.bfloat16 if mode == "bf16" else mx.float32
+            if isinstance(state, tuple):
+                st_dense = dequantize_gdn_state(state, dtype=st_dt)
+            else:
+                assert state is not None
+                st_dense = state if state.dtype == st_dt else state.astype(st_dt)
+            inputs.append(mx.contiguous(st_dense))
+            template.append(("StT", st_dt))
+    if has_ring:
+        assert ring_k is not None and ring_v_tilde is not None and ring_log_g is not None and r_lens is not None
+        rk_c = mx.contiguous(ring_k)
+        rv_c = mx.contiguous(
+            ring_v_tilde if ring_v_tilde.dtype == mx.float32 else ring_v_tilde.astype(mx.float32)  # guard: allow-fp32
+        )
+        rlg_c = mx.contiguous(
+            ring_log_g if ring_log_g.dtype == mx.float32 else ring_log_g.astype(mx.float32)  # guard: allow-fp32
+        )
+        inputs.extend([rk_c, rv_c, rlg_c, mx.contiguous(r_lens), _get_t_len_arr(m_cap)])
+    inputs.append(_get_t_len_arr(n_len))
+
+    y_out, vt_out = kern(  # guard: allow-fp32
+        inputs=inputs,
+        template=template,
+        grid=(128, (dv + 15) // 16, b_sz * hv),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b_sz, n_len, hv, dv), (b_sz, n_len, hv, dv)],
+        output_dtypes=[in_dtype, mx.float32],
+    )
+    return y_out, vt_out
+
+
+def _gdn_replay_ssm_flush_vtilde(
+    k_ring: mx.array,
+    v_tilde_ring: mx.array,
+    log_g_ring: mx.array,
+    state: mx.array | tuple[mx.array, ...] | None,
+    *,
+    valid_lengths: mx.array | None,
+    mode: str,
+    use_kernel: bool,
+) -> mx.array | tuple[mx.array, ...]:
+    b_sz, l_len, hk, dk = (int(d) for d in k_ring.shape)
+    hv, dv = int(v_tilde_ring.shape[2]), int(v_tilde_ring.shape[3])
+    if hv % hk != 0:
+        raise ValueError(f"Hv={hv} must be divisible by Hk={hk}")
+    if l_len == 0 or b_sz == 0:
+        return _state_for_mode(b_sz, hv, dv, dk, state, mode)
+
+    v_lens = (
+        _get_full_ring_lens(b_sz, l_len)
+        if valid_lengths is None
+        else (valid_lengths if valid_lengths.dtype == mx.int32 else valid_lengths.astype(mx.int32))
+    )
+    if v_lens.ndim != 1 or int(v_lens.shape[0]) != b_sz:
+        raise ValueError(f"valid_lengths must have shape ({b_sz},), got {v_lens.shape}")
+
+    vt_f32 = v_tilde_ring if v_tilde_ring.dtype == mx.float32 else v_tilde_ring.astype(mx.float32)  # guard: allow-fp32
+    lg_f32 = log_g_ring if log_g_ring.dtype == mx.float32 else log_g_ring.astype(mx.float32)  # guard: allow-fp32
+    k_dt = k_ring.dtype
+
+    metal_ok = (
+        use_kernel
+        and mx.metal.is_available()
+        and mx.default_device().type == mx.DeviceType.gpu
+        and dk >= 32
+        and (dk % 32) == 0
+    )
+    if metal_ok:
+        blk32 = mode in GDN_BLK32_STATE_MODES
+        ef4 = mode == "int8_ef4"
+        st_kind = ("i8_ef4" if ef4 else "i8") if blk32 else "dense"
+        has_state = state is not None
+        kern = _get_gdn_replay_flush_kernel(state=st_kind, has_state=has_state)
+        if kern is not None:
+            tile_r = min(16, _effective_gdn_tile_rows(dk, k_dt, 16))
+            inputs: list[Any] = [mx.contiguous(k_ring), mx.contiguous(vt_f32), mx.contiguous(lg_f32)]
+            template: list[tuple[str, Any]] = [
+                ("InT", k_dt),
+                ("Dk", dk),
+                ("Dv", dv),
+                ("Hk", hk),
+                ("Hv", hv),
+                ("TILE_R", tile_r),
+                ("TG_DV", 16),
+            ]
+            if blk32:
+                out_shapes = [(b_sz, hv, dv, dk), (b_sz, hv, dv, dk // 32)]
+                out_dtypes: list[Any] = [mx.int8, mx.bfloat16]
+                if ef4:
+                    out_shapes.append((b_sz, hv, dv, dk // 4))
+                    out_dtypes.append(mx.uint16)
+                if has_state:
+                    st_tuple = _blk32_state(state, (b_sz, hv, dv, dk), ef4=ef4)
+                    inputs.extend(mx.contiguous(p) for p in st_tuple)
+            else:
+                st_dt = mx.bfloat16 if mode == "bf16" else mx.float32
+                template.append(("StT", st_dt))
+                out_shapes = [(b_sz, hv, dv, dk)]
+                out_dtypes = [st_dt]
+                if has_state:
+                    if isinstance(state, tuple):
+                        st_dense = dequantize_gdn_state(state, dtype=st_dt)
+                    else:
+                        assert state is not None
+                        st_dense = state if state.dtype == st_dt else state.astype(st_dt)
+                    inputs.append(mx.contiguous(st_dense))
+            inputs.extend([mx.contiguous(v_lens), _get_t_len_arr(l_len)])
+            outs = kern(  # guard: allow-fp32
+                inputs=inputs,
+                template=template,
+                grid=(128, (dv + 15) // 16, b_sz * hv),
+                threadgroup=(128, 1, 1),
+                output_shapes=out_shapes,
+                output_dtypes=out_dtypes,
+            )
+            return tuple(outs) if blk32 else outs[0]
+
+    # Pure-MLX FP32 rank-L path_log_sum flush fallback
+    ring_root_decay, ring_g2e = _compute_ring_suffix_path_log_sum(lg_f32, valid_lengths)
+    k_exp = mx.repeat(k_ring, hv // hk, axis=2) if hv != hk else k_ring
+    kf = mx.transpose(k_exp.astype(mx.float32), (0, 2, 1, 3))  # [B, Hv, L, Dk]  # guard: allow-fp32
+    vt_bhld = mx.transpose(vt_f32, (0, 2, 1, 3))  # [B, Hv, L, Dv]
+    if valid_lengths is not None:
+        r_valid = mx.arange(l_len, dtype=mx.int32)[None, None, :, None] < v_lens[:, None, None, None]
+        vt_bhld = mx.where(r_valid, vt_bhld, mx.zeros_like(vt_bhld))
+    v_scaled = vt_bhld * ring_g2e[:, :, :, None]
+    update = mx.matmul(mx.swapaxes(v_scaled, -1, -2), kf)  # [B, Hv, Dv, Dk]
+
+    if state is None:
+        new_f32 = update
+    else:
+        if isinstance(state, tuple):
+            s0_f32 = dequantize_gdn_state(state, dtype=mx.float32)  # guard: allow-fp32
+        else:
+            s0_f32 = state if state.dtype == mx.float32 else state.astype(mx.float32)  # guard: allow-fp32
+        new_f32 = ring_root_decay[:, :, None, None] * s0_f32 + update
+    out_state = _state_for_mode(b_sz, hv, dv, dk, new_f32, mode)
+    if valid_lengths is not None and state is not None:
+        orig_mode_state = _state_for_mode(b_sz, hv, dv, dk, state, mode)
+        nz = (v_lens > 0)[:, None, None, None]
+        if isinstance(out_state, tuple) and isinstance(orig_mode_state, tuple):
+            out_state = tuple(
+                mx.where(nz, new_p, old_p) for new_p, old_p in zip(out_state, orig_mode_state)
+            )
+        elif not isinstance(out_state, tuple) and not isinstance(orig_mode_state, tuple):
+            out_state = mx.where(nz, out_state, orig_mode_state)
+    return out_state
+
+
+def gdn_replay_ssm_flush(
+    k_ring: mx.array,
+    v_ring: mx.array,
+    g_ring: mx.array | None,
+    beta_ring: mx.array | None,
+    state: mx.array | tuple[mx.array, ...] | None,
+    *,
+    valid_lengths: mx.array | Sequence[int] | None = None,
+    state_mode: str = "fp32",
+    exact_order: bool = False,
+    use_kernel: bool = True,
+    is_v_tilde: bool = False,
+    log_g_ring: mx.array | None = None,
+) -> mx.array | tuple[mx.array, ...]:
+    """Batched FP32 ReplaySSM state flush (`path_log_sum`, quantizing back only at flush boundary).
+
+    - When `is_v_tilde=True`: `v_ring` holds precomputed Tree-WY `v_tilde` and `log_g_ring` (or `g_ring`)
+      provides forward decays for a single rank-L outer-product update.
+    - When `is_v_tilde=False`: `v_ring`, `g_ring`, `beta_ring` hold raw accepted tokens; solves `v_tilde`
+      in FP32 via `gdn_tree_wy_verify` (in chunks of `<= 32`) without intermediate re-quantization.
+    Strictly requires `exact_order=False`; raises `ValueError` if `exact_order=True`.
+    """
+    if exact_order:
+        raise ValueError(
+            "gdn_replay_ssm_flush reassociates FP32 sums and requires exact_order=False"
+        )
+    mode = normalize_gdn_state_mode(state_mode)
+    b_sz, l_len, hk, dk = (int(d) for d in k_ring.shape)
+    hv, dv = int(v_ring.shape[2]), int(v_ring.shape[3])
+    if l_len == 0 or b_sz == 0:
+        return _state_for_mode(b_sz, hv, dv, dk, state, mode)
+
+    v_lens: mx.array | None = None
+    if valid_lengths is not None:
+        v_lens = (
+            valid_lengths.astype(mx.int32)
+            if isinstance(valid_lengths, mx.array)
+            else mx.array(valid_lengths, dtype=mx.int32)
+        )
+        if v_lens.ndim != 1 or int(v_lens.shape[0]) != b_sz:
+            raise ValueError(f"valid_lengths must have shape ({b_sz},), got {v_lens.shape}")
+
+    if is_v_tilde:
+        if log_g_ring is None:
+            if g_ring is None:
+                raise ValueError("gdn_replay_ssm_flush(is_v_tilde=True) requires `log_g_ring` or `g_ring`")
+            g_arr = mx.squeeze(g_ring, axis=-1) if g_ring.ndim == 4 and int(g_ring.shape[-1]) == 1 else g_ring
+            g_f32 = g_arr if g_arr.dtype == mx.float32 else g_arr.astype(mx.float32)  # guard: allow-fp32
+            lg_arr = mx.log(mx.maximum(g_f32, mx.array(_TREE_WY_LOG_G_FLOOR, dtype=mx.float32)))  # guard: allow-fp32
+        else:
+            lg_arr = mx.squeeze(log_g_ring, axis=-1) if log_g_ring.ndim == 4 and int(log_g_ring.shape[-1]) == 1 else log_g_ring
+        return _gdn_replay_ssm_flush_vtilde(
+            k_ring,
+            v_ring,
+            lg_arr,
+            state,
+            valid_lengths=v_lens,
+            mode=mode,
+            use_kernel=use_kernel,
+        )
+
+    if g_ring is None or beta_ring is None:
+        raise ValueError("gdn_replay_ssm_flush(is_v_tilde=False) requires `g_ring` and `beta_ring`")
+    g_arr = mx.squeeze(g_ring, axis=-1) if g_ring.ndim == 4 and int(g_ring.shape[-1]) == 1 else g_ring
+    b_arr = mx.squeeze(beta_ring, axis=-1) if beta_ring.ndim == 4 and int(beta_ring.shape[-1]) == 1 else beta_ring
+    g_f32 = g_arr if g_arr.dtype == mx.float32 else g_arr.astype(mx.float32)  # guard: allow-fp32
+    k_eff = k_ring
+    v_eff = v_ring
+    if v_lens is not None:
+        valid_2d = mx.arange(l_len, dtype=mx.int32)[None, :] < v_lens[:, None]
+        valid_mask = valid_2d[:, :, None]
+        valid_4d = valid_2d[:, :, None, None]
+        k_eff = mx.where(valid_4d, k_ring, mx.zeros_like(k_ring))
+        v_eff = mx.where(valid_4d, v_ring, mx.zeros_like(v_ring))
+        g_f32 = mx.where(valid_mask, g_f32, mx.ones_like(g_f32))
+        b_arr = mx.where(valid_mask, b_arr, mx.zeros_like(b_arr))
+
+    # Keep intermediate chunk state strictly in FP32 and quantize to `mode` ONLY once at flush exit.
+    if state is None:
+        cur_f32: mx.array | None = None
+    elif isinstance(state, tuple):
+        cur_f32 = dequantize_gdn_state(state, dtype=mx.float32)  # guard: allow-fp32
+    else:
+        cur_f32 = state if state.dtype == mx.float32 else state.astype(mx.float32)  # guard: allow-fp32
+
+    floor_arr = mx.array(_TREE_WY_LOG_G_FLOOR, dtype=mx.float32)  # guard: allow-fp32
+    for start in range(0, l_len, _TREE_WY_MAX_N):
+        end = min(l_len, start + _TREE_WY_MAX_N)
+        k_c = k_eff[:, start:end]
+        v_c = v_eff[:, start:end]
+        g_c = g_f32[:, start:end]
+        b_c = b_arr[:, start:end]
+        _, vt_c = gdn_tree_wy_verify(
+            k_c,
+            k_c,
+            v_c,
+            g_c,
+            b_c,
+            cur_f32,
+            None,
+            state_mode="fp32",
+            exact_order=False,
+            use_kernel=use_kernel,
+        )
+        lg_c = mx.log(mx.maximum(g_c, floor_arr))
+        is_last = end == l_len
+        cur_out = _gdn_replay_ssm_flush_vtilde(
+            k_c,
+            vt_c,
+            lg_c,
+            cur_f32,
+            valid_lengths=None,
+            mode=mode if is_last else "fp32",
+            use_kernel=use_kernel,
+        )
+        if is_last:
+            if v_lens is not None and state is not None:
+                orig_mode_state = _state_for_mode(b_sz, hv, dv, dk, state, mode)
+                nz = (v_lens > 0)[:, None, None, None]
+                if isinstance(cur_out, tuple) and isinstance(orig_mode_state, tuple):
+                    return tuple(
+                        mx.where(nz, new_p, old_p) for new_p, old_p in zip(cur_out, orig_mode_state)
+                    )
+                if not isinstance(cur_out, tuple) and not isinstance(orig_mode_state, tuple):
+                    return mx.where(nz, cur_out, orig_mode_state)
+            return cur_out
+        assert isinstance(cur_out, mx.array)
+        cur_f32 = cur_out
+    return _state_for_mode(b_sz, hv, dv, dk, cur_f32, mode)
+
+
 __all__ = [
     "GDN_BLK32_STATE_MODES",
     "GDN_EF4_DECAY",
     "RMSNormGated",
+    "ReplaySsmRingBuffer",
     "VALID_GDN_STATE_MODES",
     "_effective_gdn_tile_rows",
     "apply_partial_rope_trig",
@@ -1960,6 +3845,8 @@ __all__ = [
     "gdn_delta_update",
     "gdn_delta_update_slot_indexed",
     "gdn_layer_state_mode",
+    "gdn_replay_ssm_flush",
+    "gdn_tree_wy_verify",
     "normalize_gdn_state_mode",
     "normalize_gdn_qk",
     "normalize_gdn_qk_l2",

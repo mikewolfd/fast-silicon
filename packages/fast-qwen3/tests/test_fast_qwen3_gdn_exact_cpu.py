@@ -213,9 +213,55 @@ def test_run_gdn_recurrence_exact_order_t1_to_t16_bit_exact_and_fp32_g_preserved
         )
         assert calls == []
 
-    # After context exits, default reverts to exact_order=False (native mx.fast.gated_delta_update).
+    # After context exits (fs-viwu), default auto-routes T<=16 FP32 dk==128 on Metal GPU to exact_order=True
+    # (T>=1 on Apple10/MLX>=0.32.5; T>=2 on earlier Apple9/MLX<0.32.5 to keep 1.00x T=1 native decode),
+    # while explicit exact_gdn_order(False) and T>16 prefill fall back to native mx.fast.gated_delta_update.
     calls.clear()
+    y_def4, rec_def4 = _run_gdn_recurrence(q4, k4, v4, g4, beta4, prev4, state_mode="fp32")
+    assert isinstance(rec_def4, mx.array)
+    mx.eval(y_def4, rec_def4)
+    if is_gpu:
+        assert calls == [(4, True, mx.float32)]
+        assert _u16_diff_count(y_def4, y_ref4) == 0
+        assert _u32_diff_count(rec_def4, rec_ref4) == 0
+    else:
+        assert calls == []
+
+    # Verify both Silicon/MLX policy gates explicitly (min_t=1 for M5/MLX>=0.32.5, min_t=2 for Apple9/MLX<0.32.5).
+    monkeypatch.setattr(q3_model, "_auto_exact_gdn_min_t", lambda: 1)
+    calls.clear()
+    y_m5_t1, _ = _run_gdn_recurrence(
+        q4[:, :1], k4[:, :1], v4[:, :1], g4[:, :1], beta4[:, :1], prev4, state_mode="fp32"
+    )
+    mx.eval(y_m5_t1)
+    if is_gpu:
+        assert calls == [(1, True, mx.float32)]
+        assert _u16_diff_count(y_m5_t1, y_ref4[:, :1]) == 0
+    else:
+        assert calls == []
+
+    monkeypatch.setattr(q3_model, "_auto_exact_gdn_min_t", lambda: 2)
+    calls.clear()
+    _, _ = _run_gdn_recurrence(
+        q4[:, :1], k4[:, :1], v4[:, :1], g4[:, :1], beta4[:, :1], prev4, state_mode="fp32"
+    )
+    assert calls == []
     _, _ = _run_gdn_recurrence(q4, k4, v4, g4, beta4, prev4, state_mode="fp32")
+    if is_gpu:
+        assert calls == [(4, True, mx.float32)]
+    else:
+        assert calls == []
+
+    # Explicit exact_gdn_order(False) opts out of auto exact_order=True.
+    calls.clear()
+    with exact_gdn_order(False):
+        _, _ = _run_gdn_recurrence(q4, k4, v4, g4, beta4, prev4, state_mode="fp32")
+    assert calls == []
+
+    # Prefill (s_len > 16) falls back to native mx.fast.gated_delta_update under default auto mode.
+    q17, k17, v17, g17, beta17, prev17 = _make_qwen35_gdn_inputs(t_len=17, seed=888, with_prev=True)
+    calls.clear()
+    _, _ = _run_gdn_recurrence(q17, k17, v17, g17, beta17, prev17, state_mode="fp32")
     assert calls == []
 
 

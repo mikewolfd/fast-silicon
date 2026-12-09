@@ -13,7 +13,14 @@ from fast_shared.kv_quant import KVMode
 from fast_shared.qwen35_vision import compute_mrope_positions, precompute_mrope_trig
 from fast_shared.vision_preprocess import QwenVisionInputs, build_qwen_vision_inputs, load_image
 
-from .gdn_kernels import GDN_BLK32_STATE_MODES, gdn_delta_update, resolve_gdn_state_mode
+from .gdn_kernels import (
+    GDN_BLK32_STATE_MODES,
+    ReplaySsmRingBuffer,
+    gdn_delta_update,
+    gdn_replay_ssm_flush,
+    resolve_gdn_state_mode,
+    resolve_replay_ssm_policy,
+)
 from .kernels import gpu_argmax_conf, gpu_argmax_nan
 from .model import DeltaSlotCache, GrowingKVCache, compact_hybrid_cache
 
@@ -85,9 +92,15 @@ def rollback_gdn_batched(
 ) -> None:
     """Zero-GEMM per-slot GDN state freeze via `gdn_delta_update(..., mask=...)` + exact conv slice."""
     if all(na == l_q for na in n_acc):
+        full_eval: list[mx.array] = []
         for entry in cache:
             if isinstance(entry, DeltaSlotCache):
-                entry.clear_verify_trace()
+                had_tree_wy = entry._tree_wy_pending is not None
+                entry.commit_full_accepted(conv_k)
+                if had_tree_wy:
+                    full_eval.extend(entry.eval_arrays())
+        if full_eval:
+            mx.eval(*full_eval)  # guard: allow-eval
         return
 
     max_acc = max(n_acc) if n_acc else 0
@@ -95,6 +108,18 @@ def rollback_gdn_batched(
         to_eval_zero: list[mx.array] = []
         for entry in cache:
             if not isinstance(entry, DeltaSlotCache):
+                continue
+            if entry._tree_wy_pending is not None:
+                conv_in, orig_conv, _, _, _, _ = entry._tree_wy_pending
+                entry.conv_state = (
+                    orig_conv
+                    if orig_conv is not None
+                    else mx.contiguous(conv_in[:, : conv_k - 1, :])
+                )
+                if entry._replay_ring is not None:
+                    entry._replay_ring.record_rollback()
+                to_eval_zero.extend(entry.eval_arrays())
+                entry.clear_verify_trace(discard_pending=True)
                 continue
             if entry._verify_trace is not None:
                 conv_in, _, _, _, _, _, prev_rec = entry._verify_trace
@@ -118,10 +143,45 @@ def rollback_gdn_batched(
     n_acc_mx = mx.array(n_acc, dtype=mx.int32)
     tap_offsets = mx.arange(conv_k - 1, dtype=mx.int32)[None, :, None]
     gather_idx = n_acc_mx[:, None, None] + tap_offsets
+    uniform_acc = all(na == n_acc[0] for na in n_acc)
 
     to_eval: list[mx.array] = []
+    _, eff_replay_w = resolve_replay_ssm_policy(b_slots=cur_b, has_rollback=True)
     for entry in cache:
         if not isinstance(entry, DeltaSlotCache):
+            continue
+        if entry._tree_wy_pending is not None:
+            conv_in, _, k_all, vt_all, g_all, _ = entry._tree_wy_pending
+            entry.conv_state = mx.contiguous(mx.take_along_axis(conv_in, gather_idx, axis=1))
+            if entry._replay_ring is None:
+                entry._replay_ring = ReplaySsmRingBuffer(
+                    window_size=min(entry.replay_window, eff_replay_w) if cur_b >= 16 else entry.replay_window
+                )
+            if uniform_acc:
+                na0 = int(n_acc[0])
+                new_base, flushed = entry._replay_ring.append_and_maybe_flush(
+                    entry._raw_rec_base(),
+                    k_all[:, :na0],
+                    vt_all[:, :na0],
+                    g=g_all[:, :na0],
+                    state_mode=entry.state_mode,
+                    exact_order=False,
+                )
+            else:
+                # fs-9sq4: keep per-slot ragged ring_lengths[B] without forcing eager uniform_acc=False flushes!
+                new_base, flushed = entry._replay_ring.append_and_maybe_flush_ragged(
+                    entry._raw_rec_base(),
+                    k_all[:, :max_acc],
+                    vt_all[:, :max_acc],
+                    valid_lengths=n_acc,
+                    g=g_all[:, :max_acc],
+                    state_mode=entry.state_mode,
+                    exact_order=False,
+                )
+            if flushed:
+                entry._store_rec_output(new_base)
+            to_eval.extend(entry.eval_arrays())
+            entry.clear_verify_trace(discard_pending=True)
             continue
         if entry._verify_trace is None:
             continue
@@ -202,6 +262,8 @@ def scatter_single_item_cache_into_slot(
                         d_arr[slot_r : slot_r + 1] = s_arr
                     to_eval.extend(dst)
             else:
+                ic.flush_replay_ring()
+                ac.flush_replay_ring()
                 if ic._rec_state is not None:
                     if ac._rec_state is None:
                         _, hv, dv, dk = ic._rec_state.shape

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, fields, replace
 import json
 import os
 from pathlib import Path
+from typing import Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -13,12 +14,16 @@ from fast_shared.exact_linear_kernels import multi_row_gemv_exact_bf16
 from fast_shared.gdn_kernels import (
     GDN_BLK32_STATE_MODES,
     RMSNormGated,
+    ReplaySsmRingBuffer,
     fused_gdn_pre_recurrence,
     fused_swiglu,
     gdn_delta_update,
     gdn_delta_update_slot_indexed,
     gdn_layer_state_mode,
+    gdn_replay_ssm_flush,
+    gdn_tree_wy_verify,
     normalize_gdn_state_mode,
+    resolve_replay_ssm_policy,
 )
 from fast_shared.moe_qmv_metal import (
     DEFAULT_MOE_QMV_MAX_M,
@@ -75,7 +80,7 @@ def _id_inv_order(t_len: int, top_k: int = 8) -> mx.array:
 
 @dataclass(frozen=True)
 class _GdnVerifyRecord:
-    """Lazy rollback/commit record for single-scan `fp32` exact GDN verification."""
+    """Lazy rollback/commit record for single-scan `fp32` exact GDN verification (or opt-in Tree-WY)."""
 
     orig_conv: mx.array | None
     orig_rec: mx.array | tuple[mx.array, ...] | None
@@ -87,6 +92,11 @@ class _GdnVerifyRecord:
     beta: mx.array
     kernel_size: int
     eff_mode: str
+    exact_order: bool = True
+    parent_ids: mx.array | None = None
+    deferred_replay: bool = False
+    v_tilde: mx.array | None = None
+    log_g: mx.array | None = None
 
 
 def _default_rope():
@@ -198,13 +208,74 @@ class Qwen4Config:
         return cls.from_dict(json.loads((Path(model_dir) / "config.json").read_text()))
 
 
-@dataclass
+def _is_linear_chain_parents(parent_ids, seq_len: int) -> bool:
+    """Return True iff `parent_ids` is `None` or every row equals `[-1, 0, 1, ..., seq_len - 2]`."""
+    if parent_ids is None:
+        return True
+    expected = [-1, *range(int(seq_len) - 1)]
+    if isinstance(parent_ids, mx.array):
+        p_list = parent_ids.tolist()  # guard: allow-sync
+    else:
+        p_list = np.asarray(parent_ids, dtype=np.int32).tolist()
+    if isinstance(p_list, list) and (not p_list or not isinstance(p_list[0], list)):
+        return [int(v) for v in p_list] == expected
+    if isinstance(p_list, list) and p_list and isinstance(p_list[0], list):
+        return all([int(v) for v in row] == expected for row in p_list)
+    return False
+
+
 class DeltaSlotCache:
     """Keep the convolution window and recurrence state between calls."""
 
-    state_mode: str = "fp32"
-    conv_state: mx.array | None = None
-    rec_state: mx.array | tuple[mx.array, ...] | None = None
+    def __init__(
+        self,
+        state_mode: str = "fp32",
+        conv_state: mx.array | None = None,
+        rec_state: mx.array | tuple[mx.array, ...] | None = None,
+        *,
+        replay_ring: ReplaySsmRingBuffer | None = None,
+        replay_window: int = 16,
+        eff_state_mode: str | None = None,
+    ) -> None:
+        if int(replay_window) < 1:
+            raise ValueError(f"replay_window must be >= 1, got {replay_window}")
+        self.state_mode: str = str(state_mode)
+        self.conv_state: mx.array | None = conv_state
+        self._rec_state: mx.array | tuple[mx.array, ...] | None = rec_state
+        self.replay_ring: ReplaySsmRingBuffer | None = replay_ring
+        self.replay_window: int = int(replay_window)
+        self._eff_state_mode: str | None = eff_state_mode
+
+    def _raw_rec_base(self) -> mx.array | tuple[mx.array, ...] | None:
+        return self._rec_state
+
+    def _set_raw_rec_base(self, value: mx.array | tuple[mx.array, ...] | None) -> None:
+        self._rec_state = value
+
+    def flush_replay_ring(self, *, eff_mode: str | None = None) -> None:
+        """Flush any deferred ReplaySSM ring entries into `_rec_state` in FP32."""
+        if self.replay_ring is not None and self.replay_ring.has_pending:
+            mode = (
+                eff_mode
+                if eff_mode is not None
+                else (self._eff_state_mode if self._eff_state_mode is not None else self.state_mode)
+            )
+            self._rec_state = self.replay_ring.flush(
+                self._rec_state,
+                state_mode=mode,
+                exact_order=False,
+            )
+
+    @property
+    def rec_state(self) -> mx.array | tuple[mx.array, ...] | None:
+        self.flush_replay_ring()
+        return self._rec_state
+
+    @rec_state.setter
+    def rec_state(self, value: mx.array | tuple[mx.array, ...] | None) -> None:
+        if self.replay_ring is not None:
+            self.replay_ring.reset()
+        self._rec_state = value
 
 
 @dataclass(frozen=True)
@@ -247,6 +318,7 @@ class RollingDeltaSlotCache:
         *,
         state_mode: str = "fp32",
         conv_dtype: mx.Dtype = mx.bfloat16,
+        replay_window: int | None = None,
     ) -> None:
         if min(b_slots, channels, hv, dv, dk) <= 0 or conv_depth < 0:
             raise ValueError("invalid RollingDeltaSlotCache dimensions")
@@ -260,6 +332,14 @@ class RollingDeltaSlotCache:
         if self.state_mode in GDN_BLK32_STATE_MODES and (self.dk < 32 or self.dk % 32 != 0):
             self.state_mode = "fp32"
         self.conv_dtype = conv_dtype
+        _, eff_replay_w = resolve_replay_ssm_policy(
+            b_slots=self.b_slots,
+            has_rollback=True,
+            window_size=replay_window,
+        )
+        self.replay_window: int = int(eff_replay_w)
+        self.replay_ring: ReplaySsmRingBuffer | None = None
+        self._eff_state_mode: str = self.state_mode
         self.conv_state = mx.zeros(
             (self.b_slots, self.conv_depth, self.channels), dtype=conv_dtype
         )
@@ -312,11 +392,95 @@ class RollingDeltaSlotCache:
                 rec if rec.dtype == self.rec_state.dtype else rec.astype(self.rec_state.dtype)
             )
 
+    def _raw_rec_base(self, slot_ids=None) -> mx.array | tuple[mx.array, ...]:
+        if slot_ids is None:
+            if self.state_mode in GDN_BLK32_STATE_MODES:
+                return self._blk32_pools()
+            assert self.rec_state is not None
+            return self.rec_state
+        idx = mx.array(slot_ids, dtype=mx.int32) if not isinstance(slot_ids, mx.array) else slot_ids
+        if self.state_mode in GDN_BLK32_STATE_MODES:
+            return tuple(mx.take(p, idx, axis=0) for p in self._blk32_pools())
+        assert self.rec_state is not None
+        return mx.take(self.rec_state, idx, axis=0)
+
+    def flush_replay_ring(self, *, eff_mode: str | None = None) -> None:
+        """Flush any pending per-slot ragged ReplaySSM ring entries into the rolling bank (`fs-9sq4`)."""
+        if self.replay_ring is not None and self.replay_ring.has_pending:
+            mode = eff_mode or self._eff_state_mode or self.state_mode
+            base = self._raw_rec_base()
+            flushed = self.replay_ring.flush(
+                base,
+                state_mode=mode,
+                exact_order=False,
+            )
+            if flushed is not None:
+                self.write_slots(mx.arange(self.b_slots, dtype=mx.int32), flushed)
+
+    def commit_replay_ragged(
+        self,
+        k_acc: mx.array,
+        vt_acc: mx.array,
+        *,
+        valid_lengths: Sequence[int] | mx.array,
+        slot_ids: Sequence[int] | None = None,
+        g_acc: mx.array | None = None,
+        log_g_acc: mx.array | None = None,
+        eff_mode: str | None = None,
+    ) -> bool:
+        """Append per-slot ragged accepted deltas into the rolling ReplaySSM ring (`W=8` cap at `B>=16`)."""
+        mode = eff_mode or self._eff_state_mode or self.state_mode
+        if self.replay_ring is None:
+            self.replay_ring = ReplaySsmRingBuffer(window_size=self.replay_window)
+        if slot_ids is not None:
+            slots = _slot_ids(slot_ids, len(slot_ids), self.b_slots)
+            if len(slots) != self.b_slots or slots != tuple(range(self.b_slots)):
+                _, a_len, hk, dk = (int(d) for d in k_acc.shape)
+                hv, dv = int(vt_acc.shape[2]), int(vt_acc.shape[3])
+                full_k = mx.zeros((self.b_slots, a_len, hk, dk), dtype=k_acc.dtype)
+                full_vt = mx.zeros((self.b_slots, a_len, hv, dv), dtype=vt_acc.dtype)
+                idx = mx.array(slots, dtype=mx.int32)
+                full_k[idx] = k_acc
+                full_vt[idx] = vt_acc
+                if isinstance(valid_lengths, mx.array):
+                    mx.eval(valid_lengths)  # guard: allow-eval
+                    v_sub = [int(x) for x in valid_lengths.tolist()]
+                else:
+                    v_sub = [int(x) for x in valid_lengths]
+                full_vl = [0] * self.b_slots
+                for s_i, na in zip(slots, v_sub):
+                    full_vl[s_i] = na
+                if log_g_acc is not None:
+                    full_lg = mx.zeros((self.b_slots, a_len, hv), dtype=mx.float32)  # guard: allow-fp32
+                    full_lg[idx] = log_g_acc.astype(mx.float32)  # guard: allow-fp32
+                    k_acc, vt_acc, log_g_acc, g_acc, valid_lengths = full_k, full_vt, full_lg, None, full_vl
+                else:
+                    assert g_acc is not None
+                    full_g = mx.ones((self.b_slots, a_len, hv), dtype=mx.float32)  # guard: allow-fp32
+                    full_g[idx] = g_acc.astype(mx.float32)  # guard: allow-fp32
+                    k_acc, vt_acc, g_acc, log_g_acc, valid_lengths = full_k, full_vt, full_g, None, full_vl
+        base = self._raw_rec_base()
+        new_base, flushed = self.replay_ring.append_and_maybe_flush_ragged(
+            base,
+            k_acc,
+            vt_acc,
+            valid_lengths=valid_lengths,
+            g=g_acc,
+            log_g=log_g_acc,
+            state_mode=mode,
+            exact_order=False,
+        )
+        if flushed and new_base is not None:
+            self.write_slots(mx.arange(self.b_slots, dtype=mx.int32), new_base)
+        return flushed
+
     def reset_slots(self, slot_ids) -> None:
         slots = tuple(slot_ids)
         if not slots:
             return
         slots = _slot_ids(slots, len(slots), self.b_slots)
+        if self.replay_ring is not None and self.replay_ring.has_pending:
+            self.replay_ring.reset_slots(slots)
         idx = mx.array(slots, dtype=mx.int32)
         n = len(slots)
         self.conv_state[idx] = mx.zeros(
@@ -336,6 +500,7 @@ class RollingDeltaSlotCache:
 
     def snapshot_slot(self, slot_id: int, *, materialize: bool = True) -> DeltaSlotSnapshot:
         """Capture detached raw bytes for `slot_id` without dequantizing or requantizing."""
+        self.flush_replay_ring()
         s = _slot_ids((slot_id,), 1, self.b_slots)[0]
         conv = _detach_copy(self.conv_state[s : s + 1])
         if self.state_mode in GDN_BLK32_STATE_MODES:
@@ -353,6 +518,8 @@ class RollingDeltaSlotCache:
     def restore_slot(self, slot_id: int, snapshot: DeltaSlotSnapshot) -> None:
         """Restore raw snapshot bytes straight into `slot_id` without re-quantizing."""
         s = _slot_ids((slot_id,), 1, self.b_slots)[0]
+        if self.replay_ring is not None and self.replay_ring.has_pending:
+            self.replay_ring.reset_slots((s,))
         if not isinstance(snapshot, DeltaSlotSnapshot):
             raise TypeError("snapshot must be a DeltaSlotSnapshot")
         if snapshot.kind != self.snapshot_kind:
@@ -486,11 +653,226 @@ class Qwen4GatedDeltaNet(nn.Module):
         exact=None,
         exact_verify=False,
         gdn_sink=None,
+        tree_parent_ids=None,
+        verify_exact_order: bool | None = None,
+        deferred_replay: bool = False,
     ):
         b, t, _ = x.shape
         if t == 0:
             return x
+        eff_verify_exact = (
+            bool(verify_exact_order)
+            if verify_exact_order is not None
+            else not (
+                deferred_replay
+                or tree_parent_ids is not None
+                or isinstance(cache, RollingDeltaSlotCache)
+                or b > 1
+            )
+        )
+        if exact_verify and not eff_verify_exact:
+            if not (1 <= t <= 32):
+                raise ValueError(
+                    f"GDN Tree-WY verify requires 1 <= T <= 32; got {(b, t)}"
+                )
+            p = _project(x, self._projections(), self._packed, exact=(b == 1))
+            is_rolling = isinstance(cache, RollingDeltaSlotCache)
+            if is_rolling:
+                eff_slots = (
+                    _slot_ids(slot_ids, b, cache.b_slots)
+                    if slot_ids is not None
+                    else tuple(range(b))
+                )
+                s_idx = mx.array(eff_slots, dtype=mx.int32)
+                orig_conv = mx.take(cache.conv_state, s_idx, axis=0)
+                orig_rec = cache._raw_rec_base(eff_slots)
+            else:
+                eff_slots = None
+                orig_conv = None if cache is None else cache.conv_state
+                orig_rec = None if cache is None else cache._raw_rec_base()
+            conv_cur = (
+                mx.zeros((b, self.kernel_size - 1, self.channels), dtype=p["qkv"].dtype)
+                if orig_conv is None
+                else orig_conv
+            )
+            eff_mode = "fp32" if cache is None else self.state_mode(cache.state_mode)
+            if cache is not None:
+                cache._eff_state_mode = eff_mode
+            conv_window = mx.concatenate([conv_cur, p["qkv"]], axis=1)
+            if tree_parent_ids is not None:
+                from fast_shared.gdn_kernels import compute_gdn_gates, normalize_gdn_qk
+
+                hist_len = self.kernel_size - 1
+                if isinstance(tree_parent_ids, mx.array):
+                    p_arr = (
+                        tree_parent_ids
+                        if tree_parent_ids.dtype == mx.int32
+                        else tree_parent_ids.astype(mx.int32)
+                    )
+                    p_2d = (
+                        mx.broadcast_to(p_arr[None, :], (b, t))
+                        if p_arr.ndim == 1
+                        else mx.broadcast_to(p_arr, (b, t))
+                    )
+                else:
+                    p_np = np.asarray(tree_parent_ids, dtype=np.int32)
+                    if p_np.ndim == 1:
+                        p_np = np.broadcast_to(p_np[None, :], (b, t))
+                    p_2d = mx.array(np.ascontiguousarray(p_np, dtype=np.int32), dtype=mx.int32)
+                w_2d = self.conv1d.weight[..., 0].astype(mx.float32)  # guard: allow-fp32
+                cur = mx.broadcast_to(mx.arange(t, dtype=mx.int32)[None, :], (b, t))
+                past = mx.zeros((b, t), dtype=mx.int32)
+                acc = (
+                    mx.take_along_axis(conv_window, (hist_len + cur)[:, :, None], axis=1).astype(
+                        mx.float32
+                    )  # guard: allow-fp32
+                    * w_2d[:, self.kernel_size - 1][None, None, :]
+                )
+                neg_one = mx.array(-1, dtype=mx.int32)
+                zero_i = mx.array(0, dtype=mx.int32)
+                for step in range(1, self.kernel_size):
+                    in_tree = cur >= 0
+                    safe_cur = mx.maximum(cur, zero_i)
+                    next_p = mx.take_along_axis(p_2d, safe_cur, axis=1)
+                    cur = mx.where(in_tree, next_p, neg_one)
+                    past = mx.where(cur < 0, past + 1, zero_i)
+                    tap_idx = mx.where(cur >= 0, hist_len + cur, mx.maximum(hist_len - past, zero_i))
+                    tap_val = mx.take_along_axis(conv_window, tap_idx[:, :, None], axis=1).astype(
+                        mx.float32
+                    )  # guard: allow-fp32
+                    acc = acc + tap_val * w_2d[:, self.kernel_size - 1 - step][None, None, :]
+                cout = nn.silu(acc.astype(conv_window.dtype))
+                qr, kr, vr = mx.split(cout, [self.hk * self.dk, 2 * self.hk * self.dk], axis=-1)
+                q_all, k_all = normalize_gdn_qk(
+                    qr.reshape(b, t, self.hk, self.dk),
+                    kr.reshape(b, t, self.hk, self.dk),
+                    self.dk**-0.5,
+                    1e-6 / self.dk,
+                    bf16_exact=True,
+                )
+                v_all = vr.reshape(b, t, self.hv, self.dv)
+                g_all, beta_all = compute_gdn_gates(
+                    self.A_log, p["a"], self.dt_bias, p["b"], bf16_exact=True
+                )
+            elif self.dk == self.dv:
+                conv_w, alog, dtb = self._pre_params(p["qkv"].dtype)
+                q_all, k_all, v_all, g_all, beta_all, _ = fused_gdn_pre_recurrence(
+                    p["qkv"],
+                    conv_cur,
+                    _batch_slots(b),
+                    conv_w,
+                    p["a"],
+                    p["b"],
+                    alog,
+                    dtb,
+                    hk=self.hk,
+                    hv=self.hv,
+                    head_dim=self.dk,
+                    inv_scale=self.dk**-0.5,
+                    rms_eps=1e-6 / self.dk,
+                    valid_lengths=None,
+                    bf16_exact=True,
+                    conv_w_contiguous=True,
+                )
+            else:
+                q_all, k_all, v_all, g_all, beta_all, _ = self._unequal_heads(
+                    p, conv_cur, None
+                )
+            ring_buf = None if cache is None else cache.replay_ring
+            if is_rolling and ring_buf is not None and ring_buf.has_pending and eff_slots is not None:
+                sliced = ring_buf.slice_slots(eff_slots)
+                if sliced is not None:
+                    rk_s, rvt_s, rlg_s, rlens_s = sliced
+                    y, v_tilde = gdn_tree_wy_verify(
+                        q_all,
+                        k_all,
+                        v_all,
+                        g_all,
+                        beta_all,
+                        orig_rec,
+                        tree_parent_ids,
+                        state_mode=eff_mode,
+                        exact_order=False,
+                        ring_k=rk_s,
+                        ring_v_tilde=rvt_s,
+                        ring_log_g=rlg_s,
+                        ring_lengths=rlens_s,
+                    )
+                else:
+                    y, v_tilde = gdn_tree_wy_verify(
+                        q_all,
+                        k_all,
+                        v_all,
+                        g_all,
+                        beta_all,
+                        orig_rec,
+                        tree_parent_ids,
+                        state_mode=eff_mode,
+                        exact_order=False,
+                    )
+            else:
+                y, v_tilde = gdn_tree_wy_verify(
+                    q_all,
+                    k_all,
+                    v_all,
+                    g_all,
+                    beta_all,
+                    orig_rec,
+                    tree_parent_ids,
+                    state_mode=eff_mode,
+                    exact_order=False,
+                    ring_buffer=ring_buf,
+                )
+            if gdn_sink is not None:
+                log_g_all = mx.log(
+                    mx.maximum(
+                        g_all.astype(mx.float32),  # guard: allow-fp32
+                        mx.array(1e-30, dtype=mx.float32),  # guard: allow-fp32
+                    )
+                )
+                p_rec = (
+                    tree_parent_ids
+                    if (tree_parent_ids is None or isinstance(tree_parent_ids, mx.array))
+                    else mx.array(np.asarray(tree_parent_ids, dtype=np.int32), dtype=mx.int32)
+                )
+                gdn_sink[self.layer_idx] = _GdnVerifyRecord(
+                    orig_conv=orig_conv,
+                    orig_rec=orig_rec,
+                    conv_window=conv_window,
+                    q=q_all,
+                    k=k_all,
+                    v=v_all,
+                    g=g_all,
+                    beta=beta_all,
+                    kernel_size=self.kernel_size,
+                    eff_mode=eff_mode,
+                    exact_order=False,
+                    parent_ids=p_rec,
+                    deferred_replay=bool(deferred_replay),
+                    v_tilde=v_tilde,
+                    log_g=log_g_all,
+                )
+            z = p["z"].reshape(y.shape)
+            if (
+                b == 1
+                and y.dtype == mx.bfloat16
+                and z.dtype == mx.bfloat16
+                and self.hv == 32
+                and self.dv == 128
+                and self.norm.activation == "sigmoid"
+                and self.norm.bf16_exact
+                and mx.default_device() == mx.gpu
+                and mx.metal.is_available()
+            ):
+                normed = b1.gdn_rms_gate(y, z, self.norm)
+            else:
+                normed = self.norm(y, z)
+            if b == 1:
+                return _exact_linear(self.out_proj, normed.reshape(1, t, -1))
+            return self.out_proj(normed.reshape(b, t, -1))
         if exact_verify:
+            if isinstance(cache, DeltaSlotCache) and cache.replay_ring is not None and cache.replay_ring.has_pending:
+                cache.flush_replay_ring(eff_mode=self.state_mode(cache.state_mode))
             if b != 1 or not (1 <= t <= 5):
                 raise ValueError(
                     f"GDN exact_verify requires B == 1 and 1 <= T <= 5; got {(b, t)}"
@@ -618,6 +1000,8 @@ class Qwen4GatedDeltaNet(nn.Module):
                 normed = self.norm(y, z)
             return _exact_linear(self.out_proj, normed.reshape(1, t, -1))
         if isinstance(cache, RollingDeltaSlotCache):
+            if cache.replay_ring is not None and cache.replay_ring.has_pending:
+                cache.flush_replay_ring(eff_mode=self.state_mode(cache.state_mode))
             slots = _slot_ids(slot_ids, b, cache.b_slots)
             eff_lengths = _valid_lengths(valid_lengths, b, t, active_mask)
             active = [i for i, val in enumerate(eff_lengths) if val > 0]
@@ -700,6 +1084,8 @@ class Qwen4GatedDeltaNet(nn.Module):
                 out = mx.where(v_mask[..., None], out, 0)
             return out
 
+        if cache is not None and cache.replay_ring is not None and cache.replay_ring.has_pending:
+            cache.flush_replay_ring(eff_mode=self.state_mode(cache.state_mode))
         p = _project(x, self._projections(), self._packed)
         previous = cache.conv_state if cache is not None else None
         if previous is None:
@@ -1636,6 +2022,9 @@ class Qwen4DecoderLayer(nn.Module):
         exact_verify=False,
         gdn_sink=None,
         ple_window_out=None,
+        tree_parent_ids=None,
+        verify_exact_order: bool = True,
+        deferred_replay: bool = False,
     ):
         if self.ple is not None:
             if ple_embeds_override is None:
@@ -1660,6 +2049,9 @@ class Qwen4DecoderLayer(nn.Module):
                 exact=exact,
                 exact_verify=exact_verify,
                 gdn_sink=gdn_sink,
+                tree_parent_ids=tree_parent_ids,
+                verify_exact_order=verify_exact_order,
+                deferred_replay=deferred_replay,
             )
         else:
             branch = self.self_attn(
@@ -1802,6 +2194,20 @@ class _MtpTargetTransaction:
         self.slot_id = int(slot_id)
         self._committed = False
         self._rolled_back = False
+        self._gdn_ring_snapshots: dict[int, tuple[bool, object]] = {}
+        self._snapshot_gdn_rings()
+
+    def _snapshot_gdn_rings(self) -> None:
+        for layer_idx in self.gdn_sink:
+            if layer_idx in self._gdn_ring_snapshots:
+                continue
+            layer_cache = self.cache.layers[layer_idx]
+            if isinstance(layer_cache, DeltaSlotCache):
+                ring = layer_cache.replay_ring
+                if ring is None:
+                    self._gdn_ring_snapshots[layer_idx] = (False, None)
+                else:
+                    self._gdn_ring_snapshots[layer_idx] = (True, ring.snapshot())
 
     def _commit_qsa(self, keep_count: int) -> None:
         for layer_idx, (qsa_cache, saved_offset) in self.qsa_saved_offsets.items():
@@ -1819,27 +2225,112 @@ class _MtpTargetTransaction:
                         f"QSA layer {layer_idx} trim applied {applied_int}, expected {drop}"
                     )
 
-    def _commit_gdn(self, keep_count: int) -> None:
+    def _commit_gdn(self, keep_count: int, *, accepted_indices=None) -> None:
+        self._snapshot_gdn_rings()
         for layer_idx, states in self.gdn_sink.items():
             layer_cache = self.cache.layers[layer_idx]
             if isinstance(states, _GdnVerifyRecord):
-                if keep_count == self.seq_len:
-                    continue
-                k_hist = states.kernel_size - 1
-                layer_cache.conv_state = mx.contiguous(
-                    states.conv_window[:, keep_count : keep_count + k_hist, :]
-                )
-                _, rec_c = gdn_delta_update(
-                    states.q[:, :keep_count],
-                    states.k[:, :keep_count],
-                    states.v[:, :keep_count],
-                    states.g[:, :keep_count],
-                    states.beta[:, :keep_count],
-                    states.orig_rec,
-                    state_mode=states.eff_mode,
-                    exact_order=True,
-                )
-                layer_cache.rec_state = rec_c
+                if states.exact_order:
+                    if keep_count == self.seq_len:
+                        continue
+                    k_hist = states.kernel_size - 1
+                    layer_cache.conv_state = mx.contiguous(
+                        states.conv_window[:, keep_count : keep_count + k_hist, :]
+                    )
+                    _, rec_c = gdn_delta_update(
+                        states.q[:, :keep_count],
+                        states.k[:, :keep_count],
+                        states.v[:, :keep_count],
+                        states.g[:, :keep_count],
+                        states.beta[:, :keep_count],
+                        states.orig_rec,
+                        state_mode=states.eff_mode,
+                        exact_order=True,
+                    )
+                    layer_cache.rec_state = rec_c
+                else:
+                    layer_cache._eff_state_mode = states.eff_mode
+                    k_hist = states.kernel_size - 1
+                    if accepted_indices is None:
+                        layer_cache.conv_state = mx.contiguous(
+                            states.conv_window[:, keep_count : keep_count + k_hist, :]
+                        )
+                        k_acc = states.k[:, :keep_count]
+                        v_acc = states.v[:, :keep_count]
+                        g_acc = states.g[:, :keep_count]
+                        beta_acc = states.beta[:, :keep_count]
+                        vt_acc = None if states.v_tilde is None else states.v_tilde[:, :keep_count]
+                        lg_acc = None if states.log_g is None else states.log_g[:, :keep_count]
+                    else:
+                        idx_mx = mx.array([int(i) for i in accepted_indices], dtype=mx.int32)
+                        qkv_acc = mx.take(states.conv_window[:, k_hist:, :], idx_mx, axis=1)
+                        hist_qkv = mx.concatenate([states.conv_window[:, :k_hist, :], qkv_acc], axis=1)
+                        layer_cache.conv_state = mx.contiguous(hist_qkv[:, -k_hist:, :])
+                        k_acc = mx.take(states.k, idx_mx, axis=1)
+                        v_acc = mx.take(states.v, idx_mx, axis=1)
+                        g_acc = mx.take(states.g, idx_mx, axis=1)
+                        beta_acc = mx.take(states.beta, idx_mx, axis=1)
+                        vt_acc = None if states.v_tilde is None else mx.take(states.v_tilde, idx_mx, axis=1)
+                        lg_acc = None if states.log_g is None else mx.take(states.log_g, idx_mx, axis=1)
+                    if states.deferred_replay and vt_acc is not None:
+                        if layer_cache.replay_ring is None:
+                            layer_cache.replay_ring = ReplaySsmRingBuffer(
+                                window_size=layer_cache.replay_window
+                            )
+                        new_rec, flushed = layer_cache.replay_ring.append_and_maybe_flush(
+                            layer_cache._raw_rec_base(),
+                            k_acc,
+                            vt_acc,
+                            g=g_acc if lg_acc is None else None,
+                            log_g=lg_acc,
+                            state_mode=states.eff_mode,
+                            exact_order=False,
+                        )
+                        if flushed:
+                            layer_cache._set_raw_rec_base(new_rec)
+                    elif vt_acc is not None:
+                        if layer_cache.replay_ring is not None and layer_cache.replay_ring.has_pending:
+                            layer_cache.replay_ring.append(
+                                k_acc,
+                                vt_acc,
+                                g=g_acc if lg_acc is None else None,
+                                log_g=lg_acc,
+                            )
+                            layer_cache._set_raw_rec_base(
+                                layer_cache.replay_ring.flush(
+                                    layer_cache._raw_rec_base(),
+                                    state_mode=states.eff_mode,
+                                    exact_order=False,
+                                )
+                            )
+                        else:
+                            layer_cache._set_raw_rec_base(
+                                gdn_replay_ssm_flush(
+                                    k_acc,
+                                    vt_acc,
+                                    g_acc if lg_acc is None else None,
+                                    None,
+                                    layer_cache._raw_rec_base(),
+                                    state_mode=states.eff_mode,
+                                    exact_order=False,
+                                    is_v_tilde=True,
+                                    log_g_ring=lg_acc,
+                                )
+                            )
+                    else:
+                        layer_cache.flush_replay_ring(eff_mode=states.eff_mode)
+                        layer_cache._set_raw_rec_base(
+                            gdn_replay_ssm_flush(
+                                k_acc,
+                                v_acc,
+                                g_acc,
+                                beta_acc,
+                                layer_cache._raw_rec_base(),
+                                state_mode=states.eff_mode,
+                                exact_order=False,
+                                is_v_tilde=False,
+                            )
+                        )
             else:
                 conv_c, rec_c = states[keep_count]
                 layer_cache.conv_state = conv_c
@@ -1849,18 +2340,35 @@ class _MtpTargetTransaction:
         for ple_spec in self.ple_spec_states.values():
             ple_spec.commit(keep_count, committed_token_ids)
 
-    def commit(self, keep_count: int, committed_token_ids=None) -> None:
+    def commit(self, keep_count: int, committed_token_ids=None, *, accepted_indices=None) -> None:
         if self._committed or self._rolled_back:
             return
         c = int(keep_count)
         if not 0 <= c <= self.seq_len:
             raise ValueError(f"keep_count={c} out of range [0, {self.seq_len}]")
+        idx_list: list[int] | None = None
+        if accepted_indices is not None:
+            idx_list = [int(i) for i in accepted_indices]
+            if len(idx_list) != c:
+                raise ValueError(
+                    f"len(accepted_indices)={len(idx_list)} must equal keep_count={c}"
+                )
+            for idx_v in idx_list:
+                if not 0 <= idx_v < self.seq_len:
+                    raise ValueError(
+                        f"accepted_indices entry {idx_v} out of range [0, {self.seq_len})"
+                    )
+            if (self.qsa_saved_offsets or self.ple_spec_states) and idx_list != list(range(c)):
+                raise ValueError(
+                    f"Non-prefix accepted_indices={idx_list} are unsupported when QSA/PLE layers are active; "
+                    f"expected {list(range(c))}"
+                )
         if c == 0:
             self.rollback()
             return
         try:
             self._commit_qsa(c)
-            self._commit_gdn(c)
+            self._commit_gdn(c, accepted_indices=idx_list)
             self._commit_ple(c, committed_token_ids)
         except BaseException:
             self.rollback()
@@ -1882,13 +2390,28 @@ class _MtpTargetTransaction:
                     )
         for layer_idx, states in self.gdn_sink.items():
             layer_cache = self.cache.layers[layer_idx]
+            ring_entry = self._gdn_ring_snapshots.get(layer_idx)
             if isinstance(states, _GdnVerifyRecord):
                 layer_cache.conv_state = states.orig_conv
-                layer_cache.rec_state = states.orig_rec
+                layer_cache._set_raw_rec_base(states.orig_rec)
+                if ring_entry is not None:
+                    had_ring, ring_snap = ring_entry
+                    if not had_ring:
+                        layer_cache.replay_ring = None
+                    elif layer_cache.replay_ring is not None:
+                        layer_cache.replay_ring.restore(ring_snap)
+                if not states.exact_order and layer_cache.replay_ring is not None:
+                    layer_cache.replay_ring.record_rollback()
             else:
                 conv_0, rec_0 = states[0]
                 layer_cache.conv_state = conv_0
-                layer_cache.rec_state = rec_0
+                layer_cache._set_raw_rec_base(rec_0)
+                if ring_entry is not None:
+                    had_ring, ring_snap = ring_entry
+                    if not had_ring:
+                        layer_cache.replay_ring = None
+                    elif layer_cache.replay_ring is not None:
+                        layer_cache.replay_ring.restore(ring_snap)
         for ple_spec in self.ple_spec_states.values():
             ple_spec.rollback()
         self._committed = False
@@ -1899,6 +2422,23 @@ class _MtpTargetTransaction:
 class Qwen4Cache:
     layers: list
     ple_states: dict[int, PLEState]
+
+    def flush_replay_rings(self) -> None:
+        """Flush any deferred ReplaySSM rings across all `DeltaSlotCache` layers."""
+        for layer_idx, entry in enumerate(self.layers):
+            if isinstance(entry, DeltaSlotCache):
+                eff_mode = (
+                    entry._eff_state_mode
+                    if entry._eff_state_mode is not None
+                    else (
+                        "fp32"
+                        if layer_idx == 0
+                        else gdn_layer_state_mode(
+                            normalize_gdn_state_mode(entry.state_mode), layer_idx
+                        )
+                    )
+                )
+                entry.flush_replay_ring(eff_mode=eff_mode)
 
 
 class Qwen4LanguageModel(nn.Module):
@@ -2375,8 +2915,15 @@ class Qwen4LanguageModel(nn.Module):
         host_token_ids=None,
         ple_embeds_override=None,
         ple_packed_caches=None,
+        exact_order: bool = True,
+        tree_parent_ids: mx.array | None = None,
+        deferred_replay: bool = False,
     ) -> tuple[tuple[mx.array, mx.array], mx.array, _MtpTargetTransaction]:
-        """Exact `B=1, 1 <= R <= 5` target verifier returning `((mixed, streams), am_mx, transaction)`."""
+        """Exact `B=1, 1 <= R <= 5` target verifier (or opt-in `exact_order=False` Tree-WY + ReplaySSM)."""
+        if exact_order and (tree_parent_ids is not None or deferred_replay):
+            raise ValueError(
+                "forward_verify_mtp tree_parent_ids / deferred_replay requires exact_order=False"
+            )
         if inputs.ndim != 2:
             raise ValueError(
                 f"forward_verify_mtp requires [1, T] inputs, got {inputs.shape}"
@@ -2384,14 +2931,22 @@ class Qwen4LanguageModel(nn.Module):
         b, t = int(inputs.shape[0]), int(inputs.shape[1])
         if b != 1:
             raise ValueError(f"forward_verify_mtp requires B == 1; got B={b}")
-        if not (1 <= t <= 5):
+        max_r = 5 if exact_order else 32
+        if not (1 <= t <= max_r):
             raise ValueError(
-                f"forward_verify_mtp enforces 1 <= R <= 5; got R={t}"
+                f"forward_verify_mtp enforces 1 <= R <= {max_r}; got R={t}"
             )
         if cache is None:
             raise ValueError("forward_verify_mtp requires a live B=1 Qwen4Cache")
         if len(cache.layers) != len(self.layers):
             raise ValueError("cache layer count does not match model")
+        if not exact_order and tree_parent_ids is not None:
+            has_non_gdn = any((not layer.is_linear) or (layer.ple is not None) for layer in self.layers)
+            if has_non_gdn and not _is_linear_chain_parents(tree_parent_ids, t):
+                raise ValueError(
+                    "forward_verify_mtp on hybrid QSA/PLE models supports only linear-chain tree_parent_ids; "
+                    "branching trees require GDN-only layers or QSA tree-mask support"
+                )
 
         gdn_sink: dict[
             int, list[tuple[mx.array | None, mx.array | tuple[mx.array, ...] | None]]
@@ -2405,7 +2960,14 @@ class Qwen4LanguageModel(nn.Module):
                     raise ValueError(
                         "forward_verify_mtp requires DeltaSlotCache for linear layers"
                     )
-                gdn_sink[i] = [(entry.conv_state, entry.rec_state)]
+                eff_layer_mode = layer.linear_attn.state_mode(entry.state_mode)
+                entry._eff_state_mode = eff_layer_mode
+                if exact_order:
+                    if entry.replay_ring is not None and entry.replay_ring.has_pending:
+                        entry.flush_replay_ring(eff_mode=eff_layer_mode)
+                    gdn_sink[i] = [(entry.conv_state, entry.rec_state)]
+                else:
+                    gdn_sink[i] = [(entry.conv_state, entry._raw_rec_base())]
             else:
                 if not isinstance(entry, BatchQSAKVCache) or entry.b_slots != 1:
                     raise ValueError(
@@ -2452,7 +3014,8 @@ class Qwen4LanguageModel(nn.Module):
             embeddings = self.embed_tokens(inputs)
             hidden = mx.tile(embeddings, (1, 1, c.hc_count))
             use_fused_verify = (
-                hidden.ndim == 3
+                exact_order
+                and hidden.ndim == 3
                 and hidden.dtype == mx.bfloat16
                 and (c.hidden_size, c.hc_count, c.num_experts_per_tok) == (2048, 4, 8)
                 and mx.default_device() == mx.gpu
@@ -2519,6 +3082,9 @@ class Qwen4LanguageModel(nn.Module):
                         exact_verify=True,
                         gdn_sink=gdn_sink,
                         ple_window_out=ple_spec_states.get(i),
+                        tree_parent_ids=tree_parent_ids,
+                        verify_exact_order=exact_order,
+                        deferred_replay=deferred_replay,
                     )
                     if mx.default_device() == mx.gpu and (i + 1) % 8 == 0:
                         mx.async_eval(hidden)

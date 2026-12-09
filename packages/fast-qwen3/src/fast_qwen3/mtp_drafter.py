@@ -393,24 +393,32 @@ def verify_draft_sequence_b1(
             consumed_inputs = k_len + 1
 
     total_verify_len = k_len + 1
+    conv_k = target_model.cfg.linear_conv_kernel_dim
     if consumed_inputs == total_verify_len:
+        full_eval: list[mx.array] = []
         for entry in cache:
             if isinstance(entry, DeltaSlotCache):
-                entry.clear_verify_trace()
+                had_tree_wy = entry._tree_wy_pending is not None
+                entry.commit_full_accepted(conv_k)
+                if had_tree_wy:
+                    full_eval.extend(entry.eval_arrays())
+        if full_eval:
+            mx.eval(*full_eval)  # guard: allow-eval
     else:
         kv_idx = 0
-        conv_k = target_model.cfg.linear_conv_kernel_dim
         for entry in cache:
             if isinstance(entry, GrowingKVCache):
                 entry.rewind_to(kv_prev_offsets[kv_idx] + consumed_inputs)
                 kv_idx += 1
             elif isinstance(entry, DeltaSlotCache):
                 entry.rollback_to_accepted(consumed_inputs, conv_k)
-        # Ensure rolled-back GDN state is evaluated cleanly
-        rec_arrays = [e.rec_state for e in cache if isinstance(e, DeltaSlotCache) and e.rec_state is not None]
-        conv_arrays = [e.conv_state for e in cache if isinstance(e, DeltaSlotCache) and e.conv_state is not None]
-        if rec_arrays or conv_arrays:
-            mx.eval(*rec_arrays, *conv_arrays)
+        # Ensure rolled-back GDN state / pending ReplaySSM ring buffers are evaluated cleanly without flushing
+        to_eval: list[mx.array] = []
+        for e in cache:
+            if isinstance(e, DeltaSlotCache):
+                to_eval.extend(e.eval_arrays())
+        if to_eval:
+            mx.eval(*to_eval)  # guard: allow-eval
 
     accepted_hidden = hidden[:, :consumed_inputs, :]
     return emitted, accepted_hidden, consumed_inputs - 1

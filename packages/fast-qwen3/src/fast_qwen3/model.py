@@ -6,6 +6,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 import gc
 import glob
 import json
@@ -40,9 +41,12 @@ from fast_shared.kv_sketch import (
 from ._mpp_linear import install_qwen_mpp_linears
 from .gdn_kernels import (
     GDN_BLK32_STATE_MODES,
+    ReplaySsmRingBuffer,
     dequantize_gdn_state,
     gdn_delta_update,
     gdn_layer_state_mode,
+    gdn_replay_ssm_flush,
+    gdn_tree_wy_verify,
     normalize_gdn_state_mode,
     quantize_gdn_state_blk32,
     quantize_gdn_state_ef4,
@@ -231,12 +235,45 @@ def _use_gdn_metal_override() -> bool | None:
     return None
 
 
-_GDN_EXACT_ORDER: ContextVar[bool] = ContextVar("fast_qwen3_gdn_exact_order", default=False)
+_GDN_EXACT_ORDER: ContextVar[bool | None] = ContextVar("fast_qwen3_gdn_exact_order", default=None)
+_GDN_EXACT_AUTO_MAX_T: int = 16
+
+
+@lru_cache(maxsize=1)
+def _auto_exact_gdn_min_t() -> int:
+    """Minimum `s_len` for default auto `exact_order=True` FP32 Metal GDN (`fs-viwu`).
+
+    - Apple10 (M5) or MLX >= 0.32.5: `min_t = 1` (+2.0% Qwen3.5-4B / +2.5% OvisOCR2 on Base M5
+      and eliminates MLX 0.32.5 `mx.fast.gated_delta_update` drift).
+    - Earlier Apple Silicon on MLX < 0.32.5 (e.g., M4 Pro / MLX 0.32.4): `min_t = 2` so `T=1`
+      retains native `mx.fast.gated_delta_update` throughput (`1.00x`) while `T=2..16` verify
+      gets single-pass `exact_order=True` (`0.0 ULP`). Explicit `exact_gdn_order(True)` forces
+      `T>=1` everywhere.
+    """
+    ver_raw = str(getattr(mx, "__version__", "") or "")
+    ver_parts: list[int] = []
+    for tok in ver_raw.split(".")[:3]:
+        digits = "".join(ch for ch in tok if ch.isdigit())
+        if not digits:
+            break
+        ver_parts.append(int(digits))
+    while len(ver_parts) < 3:
+        ver_parts.append(0)
+    if tuple(ver_parts[:3]) >= (0, 32, 5):
+        return 1
+    try:
+        dev_info = mx.device_info() if hasattr(mx, "device_info") else {}
+        arch = str(dev_info.get("architecture", "") or "").lower()
+        if "applegpu_g17" in arch or "apple10" in arch or "m5" in arch:
+            return 1
+    except Exception:
+        pass
+    return 2
 
 
 @contextmanager
 def exact_gdn_order(enabled: bool = True) -> Iterator[None]:
-    """Enable bit-exact multi-token GDN recurrence and rollback (`0.0 ULP` vs `T=1`) within a block."""
+    """Force bit-exact multi-token GDN recurrence (`True`) or native fallback (`False`) within a block."""
     token = _GDN_EXACT_ORDER.set(bool(enabled))
     try:
         yield
@@ -244,8 +281,11 @@ def exact_gdn_order(enabled: bool = True) -> Iterator[None]:
         _GDN_EXACT_ORDER.reset(token)
 
 
-def _resolve_gdn_exact_order(exact_order: bool | None) -> bool:
-    return _GDN_EXACT_ORDER.get() if exact_order is None else bool(exact_order)
+def _resolve_gdn_exact_order(exact_order: bool | None) -> bool | None:
+    """Return explicit `True`/`False` when set by argument or `exact_gdn_order(...)`, else `None` (auto)."""
+    if exact_order is not None:
+        return bool(exact_order)
+    return _GDN_EXACT_ORDER.get()
 
 
 def _run_gdn_recurrence(
@@ -269,21 +309,23 @@ def _run_gdn_recurrence(
     s_len = int(q.shape[1]) if q.ndim >= 2 else 0
     dk = int(q.shape[-1]) if q.ndim >= 1 else 0
 
-    if eff_exact and s_len >= 1:
-        prev_is_fp32_compat = (
-            prev_rec is None
-            or isinstance(prev_rec, tuple)
-            or prev_rec.dtype == mx.float32
-        )
-        g_is_3d_compat = g.ndim == 3 or (g.ndim == 4 and int(g.shape[-1]) == 1)
-        metal_gpu_ok = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
-        if (
-            state_mode == "fp32"
-            and dk == 128
-            and prev_is_fp32_compat
-            and g_is_3d_compat
-            and metal_gpu_ok
-        ):
+    prev_is_fp32_compat = (
+        prev_rec is None
+        or isinstance(prev_rec, tuple)
+        or prev_rec.dtype == mx.float32
+    )
+    g_is_3d_compat = g.ndim == 3 or (g.ndim == 4 and int(g.shape[-1]) == 1)
+    metal_gpu_ok = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+    fp32_exact_metal_ok = (
+        state_mode == "fp32"
+        and dk == 128
+        and prev_is_fp32_compat
+        and g_is_3d_compat
+        and metal_gpu_ok
+    )
+
+    if eff_exact is True and s_len >= 1:
+        if fp32_exact_metal_ok:
             # Single-launch exact-order FP32 Metal kernel (`_gdn_exact_decode_kernel`, 1*(R+W) state DRAM)
             # preserves full FP32 `g` precision and routes both `T=1` and `T>1` through the identical
             # reduction tree (`0.0 ULP` across `T=1..16` on MLX 0.32.4/Apple9 and MLX 0.32.5/Apple10).
@@ -316,6 +358,26 @@ def _run_gdn_recurrence(
                 ys.append(yj)
             return mx.concatenate(ys, axis=1), rec
 
+    # fs-viwu: default FP32 dk==128 T<=16 decode/verify on Metal GPU to exact_order=True Metal kernel
+    # (min_t=1 on Apple10/MLX>=0.32.5 for +2.0-2.5% M5 decode + cross-MLX parity; min_t=2 on Apple9/MLX<0.32.5
+    # to preserve 1.00x M4 Pro T=1 decode; s_len>16/CPU/quant/False always fall back cleanly).
+    if (
+        eff_exact is None
+        and env_metal is not False
+        and _auto_exact_gdn_min_t() <= s_len <= _GDN_EXACT_AUTO_MAX_T
+        and fp32_exact_metal_ok
+    ):
+        return gdn_delta_update(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            prev_rec,
+            state_mode="fp32",
+            exact_order=True,
+        )
+
     if use_gdn_kernel:
         return gdn_delta_update(q, k, v, g, beta, prev_rec, state_mode=state_mode)
     if isinstance(prev_rec, tuple):
@@ -326,6 +388,47 @@ def _run_gdn_recurrence(
     if state_mode == "bf16" and new_rec.dtype != mx.bfloat16:
         new_rec = new_rec.astype(mx.bfloat16)
     return y, new_rec
+
+
+_VALID_GDN_VERIFY_STRATEGIES: frozenset[str] = frozenset({"exact_replay", "trace", "tree_wy_replay"})
+
+
+def _apply_tree_depthwise_conv1d(
+    conv_in: mx.array,
+    conv_weight: mx.array,
+    parent_ids: mx.array | Sequence[int] | np.ndarray,
+    conv_k: int,
+) -> mx.array:
+    """Apply depthwise causal `conv1d` along tree parent links `[B, N]` without host sync."""
+    b_sz = int(conv_in.shape[0])
+    hist_len = int(conv_k) - 1
+    n_len = int(conv_in.shape[1]) - hist_len
+    if isinstance(parent_ids, mx.array):
+        p = parent_ids if parent_ids.dtype == mx.int32 else parent_ids.astype(mx.int32)
+        p_2d = mx.broadcast_to(p[None, :], (b_sz, n_len)) if p.ndim == 1 else mx.broadcast_to(p, (b_sz, n_len))
+    else:
+        p_np = np.asarray(parent_ids, dtype=np.int32)
+        if p_np.ndim == 1:
+            p_np = np.broadcast_to(p_np[None, :], (b_sz, n_len))
+        p_2d = mx.array(np.ascontiguousarray(p_np, dtype=np.int32), dtype=mx.int32)
+
+    w_2d = conv_weight[..., 0].astype(mx.float32)  # [C, K]  # guard: allow-fp32
+    cur = mx.broadcast_to(mx.arange(n_len, dtype=mx.int32)[None, :], (b_sz, n_len))
+    past = mx.zeros((b_sz, n_len), dtype=mx.int32)
+    idx_last = hist_len + cur
+    acc = mx.take_along_axis(conv_in, idx_last[:, :, None], axis=1).astype(mx.float32) * w_2d[:, conv_k - 1][None, None, :]  # guard: allow-fp32
+    neg_one = mx.array(-1, dtype=mx.int32)
+    zero_i = mx.array(0, dtype=mx.int32)
+    for step in range(1, conv_k):
+        in_tree = cur >= 0
+        safe_cur = mx.maximum(cur, zero_i)
+        next_p = mx.take_along_axis(p_2d, safe_cur, axis=1)
+        cur = mx.where(in_tree, next_p, neg_one)
+        past = mx.where(cur < 0, past + 1, zero_i)
+        tap_idx = mx.where(cur >= 0, hist_len + cur, mx.maximum(hist_len - past, zero_i))
+        tap_val = mx.take_along_axis(conv_in, tap_idx[:, :, None], axis=1).astype(mx.float32)  # guard: allow-fp32
+        acc = acc + tap_val * w_2d[:, conv_k - 1 - step][None, None, :]
+    return acc.astype(conv_in.dtype)
 
 
 class DeltaSlotCache:
@@ -340,13 +443,28 @@ class DeltaSlotCache:
         rec_codes: mx.array | None = None,
         rec_scales: mx.array | None = None,
         rec_ef: mx.array | None = None,
+        verify_strategy: str = "exact_replay",
+        replay_window: int = 16,
     ) -> None:
+        if verify_strategy not in _VALID_GDN_VERIFY_STRATEGIES:
+            raise ValueError(
+                f"Unsupported verify_strategy={verify_strategy!r}; expected one of {sorted(_VALID_GDN_VERIFY_STRATEGIES)}"
+            )
+        if int(replay_window) < 1:
+            raise ValueError(f"replay_window must be >= 1, got {replay_window}")
         self.conv_state = conv_state
         self.state_mode: str = normalize_gdn_state_mode(state_mode)
+        self.verify_strategy: str = str(verify_strategy)
+        self.replay_window: int = int(replay_window)
         self._rec_state: mx.array | None = None
         self.rec_codes: mx.array | None = None
         self.rec_scales: mx.array | None = None
         self.rec_ef: mx.array | None = None
+        self._replay_ring: ReplaySsmRingBuffer | None = (
+            ReplaySsmRingBuffer(window_size=self.replay_window)
+            if self.verify_strategy == "tree_wy_replay"
+            else None
+        )
         self.record_verify_trace: bool = False
         self._verify_trace: (
             tuple[
@@ -357,6 +475,17 @@ class DeltaSlotCache:
                 mx.array,
                 mx.array,
                 mx.array | tuple[mx.array, ...] | None,
+            ]
+            | None
+        ) = None
+        self._tree_wy_pending: (
+            tuple[
+                mx.array,
+                mx.array | None,
+                mx.array,
+                mx.array,
+                mx.array,
+                mx.array | Sequence[int] | np.ndarray | None,
             ]
             | None
         ) = None
@@ -375,6 +504,9 @@ class DeltaSlotCache:
 
     @rec_state.setter
     def rec_state(self, value: mx.array | tuple[mx.array | None, ...] | None) -> None:
+        if self._replay_ring is not None:
+            self._replay_ring.reset()
+        self._tree_wy_pending = None
         mode = self.state_mode
         if value is None:
             self._store_rec_output(None)
@@ -407,12 +539,26 @@ class DeltaSlotCache:
         else:
             self._store_rec_output(value)
 
-    def _raw_rec_snapshot(self) -> mx.array | tuple[mx.array, ...] | None:
+    def _raw_rec_base(self) -> mx.array | tuple[mx.array, ...] | None:
         if self.state_mode in GDN_BLK32_STATE_MODES and self.rec_codes is not None and self.rec_scales is not None:
             if self.rec_ef is not None:
                 return (self.rec_codes, self.rec_scales, self.rec_ef)
             return (self.rec_codes, self.rec_scales)
         return self._rec_state
+
+    def flush_replay_ring(self) -> None:
+        """Flush any deferred ReplaySSM ring entries into base `rec_state` in FP32."""
+        if self._replay_ring is not None and self._replay_ring.has_pending:
+            flushed = self._replay_ring.flush(
+                self._raw_rec_base(),
+                state_mode=self.state_mode,
+                exact_order=False,
+            )
+            self._store_rec_output(flushed)
+
+    def _raw_rec_snapshot(self) -> mx.array | tuple[mx.array, ...] | None:
+        self.flush_replay_ring()
+        return self._raw_rec_base()
 
     def _store_rec_output(self, new_rec: mx.array | tuple[mx.array, ...] | None) -> None:
         if isinstance(new_rec, tuple):
@@ -425,10 +571,38 @@ class DeltaSlotCache:
             self.rec_scales = None
             self.rec_ef = None
 
-    def clear_verify_trace(self) -> None:
+    def eval_arrays(self) -> list[mx.array]:
+        """Return live MLX arrays (`conv_state`, base `rec_state`, and pending ring buffers) without flushing."""
+        arrs: list[mx.array] = []
+        if self.conv_state is not None:
+            arrs.append(self.conv_state)
+        base = self._raw_rec_base()
+        if isinstance(base, tuple):
+            arrs.extend(base)
+        elif base is not None:
+            arrs.append(base)
+        if self._replay_ring is not None and self._replay_ring.has_pending:
+            arrs.extend(self._replay_ring.arrays())
+        return arrs
+
+    def clear_verify_trace(self, *, discard_pending: bool = False) -> None:
+        if self._tree_wy_pending is not None and not discard_pending:
+            raise RuntimeError(
+                "DeltaSlotCache has uncommitted Tree-WY verify trace; "
+                "call commit_full_accepted() / rollback_to_accepted() or clear_verify_trace(discard_pending=True)"
+            )
         self._verify_trace = None
+        self._tree_wy_pending = None
         self.record_verify_trace = False
         self._verify_trace_exact_order = False
+
+    def commit_full_accepted(self, conv_k: int) -> None:
+        """Commit all tokens from a full-accept verify pass (`tree_wy_replay`) or clear legacy trace."""
+        if self._tree_wy_pending is not None:
+            n_full = int(self._tree_wy_pending[2].shape[1])
+            self.rollback_to_accepted(n_full, conv_k, exact_order=False)
+            return
+        self.clear_verify_trace()
 
     def rollback_to_accepted(
         self,
@@ -436,16 +610,79 @@ class DeltaSlotCache:
         conv_k: int,
         *,
         exact_order: bool | None = None,
+        accepted_indices: Sequence[int] | None = None,
     ) -> None:
         """Advance pre-verify state across `accepted_tokens` using already-computed `(q, k, v, g, beta)` (`0` GEMMs)."""
+        if self._tree_wy_pending is not None:
+            eff_exact_tw = (
+                bool(exact_order)
+                if exact_order is not None
+                else bool(self._verify_trace_exact_order or (_GDN_EXACT_ORDER.get() is True))
+            )
+            if eff_exact_tw:
+                raise ValueError(
+                    "DeltaSlotCache tree_wy_replay commit/rollback requires exact_order=False"
+                )
+            conv_in, orig_conv, k_all, vt_all, g_all, _ = self._tree_wy_pending
+            b_sz_tw = int(k_all.shape[0])
+            if self._replay_ring is None:
+                eff_w = min(self.replay_window, 8) if b_sz_tw >= 16 else self.replay_window
+                self._replay_ring = ReplaySsmRingBuffer(window_size=eff_w)
+            if accepted_indices is not None:
+                idx_list = [int(i) for i in accepted_indices]
+                if len(idx_list) != int(accepted_tokens):
+                    raise ValueError(
+                        f"len(accepted_indices)={len(idx_list)} must equal accepted_tokens={accepted_tokens}"
+                    )
+                n_acc = len(idx_list)
+            else:
+                idx_list = None
+                n_acc = int(accepted_tokens)
+            k_hist = int(conv_k) - 1
+            if n_acc <= 0:
+                self.conv_state = (
+                    orig_conv
+                    if orig_conv is not None
+                    else mx.contiguous(conv_in[:, :k_hist, :])
+                )
+                self._replay_ring.record_rollback()
+            else:
+                if idx_list is None:
+                    self.conv_state = mx.contiguous(conv_in[:, n_acc : n_acc + k_hist, :])
+                    k_acc = k_all[:, :n_acc]
+                    vt_acc = vt_all[:, :n_acc]
+                    g_acc = g_all[:, :n_acc]
+                else:
+                    idx_mx = mx.array(idx_list, dtype=mx.int32)
+                    qkv_acc = mx.take(conv_in[:, k_hist:, :], idx_mx, axis=1)
+                    hist_qkv = mx.concatenate([conv_in[:, :k_hist, :], qkv_acc], axis=1)
+                    self.conv_state = mx.contiguous(hist_qkv[:, -k_hist:, :])
+                    k_acc = mx.take(k_all, idx_mx, axis=1)
+                    vt_acc = mx.take(vt_all, idx_mx, axis=1)
+                    g_acc = mx.take(g_all, idx_mx, axis=1)
+                new_base, flushed = self._replay_ring.append_and_maybe_flush(
+                    self._raw_rec_base(),
+                    k_acc,
+                    vt_acc,
+                    g=g_acc,
+                    state_mode=self.state_mode,
+                    exact_order=False,
+                )
+                if flushed:
+                    self._store_rec_output(new_base)
+            self.clear_verify_trace(discard_pending=True)
+            return
+
         if self._verify_trace is None:
             raise RuntimeError("No verify trace recorded on DeltaSlotCache")
         conv_in, q, k, v, g, beta, prev_rec = self._verify_trace
-        eff_exact = (
-            bool(exact_order)
-            if exact_order is not None
-            else bool(self._verify_trace_exact_order or _GDN_EXACT_ORDER.get())
-        )
+        eff_exact: bool | None
+        if exact_order is not None:
+            eff_exact = bool(exact_order)
+        elif self._verify_trace_exact_order:
+            eff_exact = True
+        else:
+            eff_exact = _GDN_EXACT_ORDER.get()
         n_acc = int(accepted_tokens)
         if n_acc <= 0:
             self.conv_state = mx.contiguous(conv_in[:, : conv_k - 1, :])
@@ -464,6 +701,15 @@ class DeltaSlotCache:
             )
             self._store_rec_output(new_rec)
         self.clear_verify_trace()
+
+    def commit_tree_path(self, accepted_indices: Sequence[int], conv_k: int) -> None:
+        """Commit a root-anchored accepted tree path into the ReplaySSM ring (deferred FP32 flush)."""
+        self.rollback_to_accepted(
+            len(accepted_indices),
+            conv_k,
+            exact_order=False,
+            accepted_indices=accepted_indices,
+        )
 
 
 class GrowingKVCache:
@@ -1563,8 +1809,13 @@ class GatedDeltaLayer(nn.Module):
         valid_token_scale: mx.array | None = None,
         valid_lengths: mx.array | None = None,
         exact_order: bool | None = None,
+        tree_parent_ids: mx.array | Sequence[int] | np.ndarray | None = None,
     ) -> mx.array:
         b_sz, s_len, _ = x.shape
+        eff_exact = _resolve_gdn_exact_order(exact_order)
+        if (eff_exact is True) and tree_parent_ids is not None:
+            raise ValueError("GatedDeltaLayer tree_parent_ids requires exact_order=False")
+
         ins = self.in_group(x)
         qkv = ins["qkv"]
         z = ins["z"].reshape(b_sz, s_len, self.num_v_heads, self.head_v_dim)
@@ -1574,56 +1825,114 @@ class GatedDeltaLayer(nn.Module):
         if valid_token_scale is not None:
             qkv = qkv * valid_token_scale.astype(qkv.dtype)
 
-        prev_rec = None if cache is None else cache._raw_rec_snapshot()
-        if cache is None or cache.conv_state is None:
-            conv_in = mx.pad(qkv, [(0, 0), (self.conv_k - 1, 0), (0, 0)])
-        else:
-            conv_in = mx.concatenate([cache.conv_state, qkv], axis=1)
-
-        if cache is not None:
-            if valid_lengths is not None:
-                # Gather exact last (conv_k - 1) valid tokens per slot (works for len=0, 1..s_len without branching!)
-                tap_offsets = mx.arange(self.conv_k - 1, dtype=mx.int32)[None, :, None]
-                gather_idx = valid_lengths.astype(mx.int32)[:, None, None] + tap_offsets
-                cache.conv_state = mx.contiguous(mx.take_along_axis(conv_in, gather_idx, axis=1))
-            else:
-                cache.conv_state = mx.contiguous(conv_in[:, -(self.conv_k - 1) :, :])
-
-        conv_out = nn.silu(self.conv1d(conv_in))
-        if valid_token_scale is not None:
-            conv_out = conv_out * valid_token_scale.astype(conv_out.dtype)
-
-        q_raw, k_raw, v_raw = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
-        q = q_raw.reshape(b_sz, s_len, self.num_k_heads, self.head_k_dim)
-        k = k_raw.reshape(b_sz, s_len, self.num_k_heads, self.head_k_dim)
-        v = v_raw.reshape(b_sz, s_len, self.num_v_heads, self.head_v_dim)
-
-        q, k = normalize_gdn_qk(q, k, self._inv_scale, self._rms_eps)
-        g, beta = compute_gdn_gates(self.A_log, a_gate, self.dt_bias, b_gate)
-
-        if valid_token_scale is not None:
-            vmask = valid_token_scale
-            g = mx.where(vmask > 0, g, mx.ones_like(g))
-            beta = mx.where(vmask > 0, beta, mx.zeros_like(beta))
-
-        eff_exact = _resolve_gdn_exact_order(exact_order)
-        if cache is not None and cache.record_verify_trace:
-            cache._verify_trace = (conv_in, q, k, v, g, beta, prev_rec)
-            cache._verify_trace_exact_order = eff_exact
-
-        state_mode = cache.state_mode if cache is not None else "fp32"
-        y, new_rec = _run_gdn_recurrence(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            prev_rec,
-            state_mode=state_mode,
-            exact_order=eff_exact,
+        use_tree_wy = (eff_exact is not True) and (
+            tree_parent_ids is not None
+            or (
+                cache is not None
+                and cache.verify_strategy == "tree_wy_replay"
+                and cache.record_verify_trace
+            )
         )
-        if cache is not None:
-            cache._store_rec_output(new_rec)
+
+        if use_tree_wy:
+            orig_conv = None if cache is None else cache.conv_state
+            prev_base = None if cache is None else cache._raw_rec_base()
+            ring_buf = None if cache is None else cache._replay_ring
+            if orig_conv is None:
+                conv_in = mx.pad(qkv, [(0, 0), (self.conv_k - 1, 0), (0, 0)])
+            else:
+                conv_in = mx.concatenate([orig_conv, qkv], axis=1)
+            if tree_parent_ids is not None:
+                conv_lin = _apply_tree_depthwise_conv1d(
+                    conv_in, self.conv1d.weight, tree_parent_ids, self.conv_k
+                )
+            else:
+                conv_lin = self.conv1d(conv_in)
+            conv_out = nn.silu(conv_lin)
+            if valid_token_scale is not None:
+                conv_out = conv_out * valid_token_scale.astype(conv_out.dtype)
+
+            q_raw, k_raw, v_raw = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
+            q = q_raw.reshape(b_sz, s_len, self.num_k_heads, self.head_k_dim)
+            k = k_raw.reshape(b_sz, s_len, self.num_k_heads, self.head_k_dim)
+            v = v_raw.reshape(b_sz, s_len, self.num_v_heads, self.head_v_dim)
+
+            q, k = normalize_gdn_qk(q, k, self._inv_scale, self._rms_eps)
+            g, beta = compute_gdn_gates(self.A_log, a_gate, self.dt_bias, b_gate)
+
+            if valid_token_scale is not None:
+                vmask = valid_token_scale
+                g = mx.where(vmask > 0, g, mx.ones_like(g))
+                beta = mx.where(vmask > 0, beta, mx.zeros_like(beta))
+
+            state_mode = cache.state_mode if cache is not None else "fp32"
+            y, v_tilde = gdn_tree_wy_verify(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                prev_base,
+                tree_parent_ids,
+                state_mode=state_mode,
+                exact_order=False,
+                ring_buffer=ring_buf,
+            )
+            if cache is not None and (cache.record_verify_trace or tree_parent_ids is not None):
+                cache._verify_trace = None
+                cache._tree_wy_pending = (conv_in, orig_conv, k, v_tilde, g, tree_parent_ids)
+                cache._verify_trace_exact_order = False
+        else:
+            prev_rec = None if cache is None else cache._raw_rec_snapshot()
+            if cache is None or cache.conv_state is None:
+                conv_in = mx.pad(qkv, [(0, 0), (self.conv_k - 1, 0), (0, 0)])
+            else:
+                conv_in = mx.concatenate([cache.conv_state, qkv], axis=1)
+
+            if cache is not None:
+                if valid_lengths is not None:
+                    # Gather exact last (conv_k - 1) valid tokens per slot (works for len=0, 1..s_len without branching!)
+                    tap_offsets = mx.arange(self.conv_k - 1, dtype=mx.int32)[None, :, None]
+                    gather_idx = valid_lengths.astype(mx.int32)[:, None, None] + tap_offsets
+                    cache.conv_state = mx.contiguous(mx.take_along_axis(conv_in, gather_idx, axis=1))
+                else:
+                    cache.conv_state = mx.contiguous(conv_in[:, -(self.conv_k - 1) :, :])
+
+            conv_out = nn.silu(self.conv1d(conv_in))
+            if valid_token_scale is not None:
+                conv_out = conv_out * valid_token_scale.astype(conv_out.dtype)
+
+            q_raw, k_raw, v_raw = mx.split(conv_out, [self.key_dim, 2 * self.key_dim], axis=-1)
+            q = q_raw.reshape(b_sz, s_len, self.num_k_heads, self.head_k_dim)
+            k = k_raw.reshape(b_sz, s_len, self.num_k_heads, self.head_k_dim)
+            v = v_raw.reshape(b_sz, s_len, self.num_v_heads, self.head_v_dim)
+
+            q, k = normalize_gdn_qk(q, k, self._inv_scale, self._rms_eps)
+            g, beta = compute_gdn_gates(self.A_log, a_gate, self.dt_bias, b_gate)
+
+            if valid_token_scale is not None:
+                vmask = valid_token_scale
+                g = mx.where(vmask > 0, g, mx.ones_like(g))
+                beta = mx.where(vmask > 0, beta, mx.zeros_like(beta))
+
+            if cache is not None and cache.record_verify_trace:
+                cache._verify_trace = (conv_in, q, k, v, g, beta, prev_rec)
+                cache._tree_wy_pending = None
+                cache._verify_trace_exact_order = bool(eff_exact is True)
+
+            state_mode = cache.state_mode if cache is not None else "fp32"
+            y, new_rec = _run_gdn_recurrence(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                prev_rec,
+                state_mode=state_mode,
+                exact_order=eff_exact,
+            )
+            if cache is not None:
+                cache._store_rec_output(new_rec)
 
         normed = self.norm(y, z).reshape(b_sz, s_len, self.value_dim)
         res = self.out_proj(normed)
