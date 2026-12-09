@@ -265,12 +265,17 @@ def select_layer_a_tasa_prefixes(
     selected: list[dict[str, Any]] = []
     used_indices: set[int] = set()
     for domain, quota in LAYER_A_FAST_DOMAIN_QUOTAS.items():
-        taken = 0
-        for idx, entry in enumerate(raw_entries):
-            if taken >= quota:
-                break
-            if str(entry.get("domain", "")) != domain:
-                continue
+        domain_entries = [
+            (idx, entry) for idx, entry in enumerate(raw_entries) if str(entry.get("domain", "")) == domain
+        ]
+        if domain == "json_mid_array":
+            domain_entries.sort(
+                key=lambda pair: (
+                    0 if "qwen3_nested_array_pin" in (pair[1].get("tags") or ()) else 1,
+                    pair[0],
+                )
+            )
+        for idx, entry in domain_entries[:quota]:
             item = dict(entry)
             if domain == "long_needle_8k":
                 eff_toks = min(LAYER_A_FAST_NEEDLE_TOKENS, int(item.get("target_tokens", LAYER_A_FAST_NEEDLE_TOKENS)))
@@ -278,7 +283,6 @@ def select_layer_a_tasa_prefixes(
                 item["id"] = f"{item.get('id', f'tasa_needle_{idx}')}__2k"
             selected.append(item)
             used_indices.add(idx)
-            taken += 1
 
     target_fast_n = sum(LAYER_A_FAST_DOMAIN_QUOTAS.values())
     if len(selected) < min(target_fast_n, len(raw_entries)):
@@ -1994,13 +1998,19 @@ def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: An
     """Invoke `fn(*args, **filtered_kwargs)` passing only keyword arguments accepted by `fn`."""
     try:
         sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        call_kwargs = kwargs
+    else:
         accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         if accepts_var_kw:
-            return fn(*args, **kwargs)
-        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
-        return fn(*args, **filtered)
-    except (TypeError, ValueError):
-        return fn(*args, **kwargs)
+            call_kwargs = kwargs
+        else:
+            call_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k in sig.parameters and sig.parameters[k].kind != inspect.Parameter.POSITIONAL_ONLY
+            }
+    return fn(*args, **call_kwargs)
 
 
 def _run_layer_b_live(
@@ -2159,9 +2169,11 @@ def _run_layer_b_live(
 
 
 def _format_math_prompt(item: Mapping[str, Any]) -> str:
+    body = item.get("problem") if item.get("problem") is not None else item.get("prompt", "")
+    body = "" if body is None else body
     return (
         "Solve the following math problem step by step and put your final answer inside \\boxed{}.\n\n"
-        f"{item.get('problem', item.get('prompt', ''))}"
+        f"{body}"
     )
 
 
@@ -2351,7 +2363,7 @@ def _default_layer_c_suite_loader(
         per_len_q = max(4, stage1_n // len(ctx_lengths))
         for ctx_len in ctx_lengths:
             try:
-                per_len_packs[ctx_len] = hl.load_longembed_subset(
+                pack = hl.load_longembed_subset(
                     "passkey",
                     context_lengths=(ctx_len,),
                     max_queries=per_len_q,
@@ -2359,9 +2371,11 @@ def _default_layer_c_suite_loader(
                 )
             except Exception:
                 continue
+            if pack.get("queries"):
+                per_len_packs[ctx_len] = pack
         if not per_len_packs:
-            per_len_packs[8192] = hl.load_longembed_subset(
-                "passkey", max_queries=stage1_n, local_files_only=local_files_only
+            raise RuntimeError(
+                f"No non-empty LongEmbed passkey packs could be loaded for context lengths {ctx_lengths}"
             )
         return {"kind": "longembed", "packs_by_length": per_len_packs}
     if suite_name == "ragtruth":
@@ -2518,8 +2532,8 @@ def _score_live_suite_on_engine(
             prompts,
             max_tokens=512,
             batch_size=llm_bs,
-            reasoning_effort="low",
-            reasoning_budget=192,
+            reasoning_effort="low" if pkg == "fast-gpt-oss" else None,
+            reasoning_budget=192 if pkg == "fast-gpt-oss" else None,
         )
         ev = oe_chat.evaluate_instruction_following(items, txts, finish_reasons=frs, token_ids_list=tids)
         scores = [float(v) * float(s) for v, s in zip(ev["per_item_valid"], ev["per_item_scores"])]
@@ -2541,7 +2555,8 @@ def _score_live_suite_on_engine(
             prompts,
             max_tokens=768,
             batch_size=llm_bs,
-            reasoning_effort="low",
+            reasoning_effort="low" if pkg == "fast-gpt-oss" else None,
+            reasoning_budget=384 if pkg == "fast-gpt-oss" else None,
         )
         ev = oe_chat.evaluate_math_500(items, txts, finish_reasons=frs, token_ids_list=tids)
         scores = [float(v) * float(s) for v, s in zip(ev["per_item_valid"], ev["per_item_scores"])]

@@ -944,6 +944,7 @@ def _classify_quiescence_line(
     is_heavy_python_ml = (
         is_python_proc
         and "language_server" not in cmd_low
+        and "language-server" not in cmd_low
         and rss_kb >= _HEAVY_PYTHON_ML_RSS_KB
         and cpu >= 0.5
         and any(tok in cmd_low for tok in _HEAVY_PYTHON_ML_TOKENS)

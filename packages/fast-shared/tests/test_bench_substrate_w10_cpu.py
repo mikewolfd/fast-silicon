@@ -708,9 +708,11 @@ def test_classify_quiescence_heavy_python_ml_runner_and_ignores_cpu() -> None:
     mcp_line = "dev 60001 2.0 0.4 512000 102400 ?? S 10:00 0:05 /opt/venv/bin/python3 -m mcp_server --eval_mode"
     assert classify(mcp_line) is None
 
-    # IDE language_server MUST NOT be flagged by heavy-python rule even at 2 GB RSS.
+    # IDE language_server / language-server MUST NOT be flagged by heavy-python rule even at 2 GB RSS.
     lsp_line = "dev 60002 2.0 8.0 4000000 2097152 ?? S 10:00 0:20 /usr/bin/python3 -m language_server --eval_cache"
+    lsp_dash_line = "dev 60006 2.0 8.0 4000000 2097152 ?? S 10:00 0:20 /usr/bin/python3 -m language-server --eval_cache"
     assert classify(lsp_line) is None
+    assert classify(lsp_dash_line) is None
 
     # Non-ML Python server at 2 GB RSS and 2% CPU MUST NOT be flagged.
     http_line = "dev 60003 2.0 8.0 4000000 2097152 ?? S 10:00 0:20 /usr/bin/python3 -m http.server 8080"

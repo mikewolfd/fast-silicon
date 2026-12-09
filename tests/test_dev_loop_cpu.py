@@ -1969,7 +1969,7 @@ def test_llm_generate_texts_per_doc_grammars_and_stratification_cpu(monkeypatch:
 def test_dev_loop_math_ifbench_prompts_and_dev_depth_fast_vs_full_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. _format_math_prompt wraps both 'problem' and fallback 'prompt' with \boxed{} instruction.
+    # 1. _format_math_prompt wraps 'problem', None-problem fallback 'prompt', and None/None safely.
     p_prob = dl._format_math_prompt({"problem": "Compute 6 * 7."})
     assert p_prob == (
         "Solve the following math problem step by step and put your final answer inside \\boxed{}.\n\n"
@@ -1977,8 +1977,13 @@ def test_dev_loop_math_ifbench_prompts_and_dev_depth_fast_vs_full_cpu(
     )
     p_fallback = dl._format_math_prompt({"prompt": "Find 3 + 4."})
     assert "\\boxed{}" in p_fallback and p_fallback.endswith("Find 3 + 4.")
+    p_none_prob = dl._format_math_prompt({"problem": None, "prompt": "Find 9 + 1."})
+    assert p_none_prob.endswith("Find 9 + 1.") and "None" not in p_none_prob
+    p_both_none = dl._format_math_prompt({"problem": None, "prompt": None})
+    assert p_both_none.endswith("\n\n") and "None" not in p_both_none
 
-    # 2. Live math_500 and ifbench_test forward exact prompt, reasoning_effort, reasoning_budget, max_tokens.
+    # 2. Live math_500 and ifbench_test: ONLY fast-gpt-oss receives reasoning_effort/reasoning_budget;
+    #    fast-gemma4 stays non-thinking (no reasoning_effort/reasoning_budget passed!).
     seen_calls: list[dict[str, Any]] = []
 
     class _ReasoningAwareEngine:
@@ -2011,43 +2016,42 @@ def test_dev_loop_math_ifbench_prompts_and_dev_depth_fast_vs_full_cpu(
             ]
             return SimpleNamespace(items=items)
 
-    math_res = dl._score_live_suite_on_engine(
-        "fast-gemma4",
-        "math_500",
+    math_items = [
+        {"id": "m1", "level": 2, "problem": "Compute 6 * 7.", "answer": "42"},
+        {"id": "m2", "level": 3, "problem": "Solve x = 40 + 2.", "answer": "42"},
+    ]
+    ifb_items = [
         {
-            "kind": "math500",
-            "items": [
-                {"id": "m1", "level": 2, "problem": "Compute 6 * 7.", "answer": "42"},
-                {"id": "m2", "level": 3, "problem": "Solve x = 40 + 2.", "answer": "42"},
-            ],
-        },
+            "id": "if1",
+            "primary_family": "count",
+            "prompt": "Reply with two lowercase words.",
+            "instruction_id_list": [],
+            "kwargs": [],
+        }
+    ]
+
+    # 2a. fast-gpt-oss gets reasoning_effort="low" + reasoning_budget=384 (math_500) & 192 (ifbench_test).
+    math_gpt = dl._score_live_suite_on_engine(
+        "fast-gpt-oss",
+        "math_500",
+        {"kind": "math500", "items": math_items},
         _ReasoningAwareEngine(),
         host_mem_gb=24.0,
         triage_order="exchangeable",
         seed=1,
     )
-    assert math_res["mean_score"] == pytest.approx(1.0)
+    assert math_gpt["mean_score"] == pytest.approx(1.0)
     assert len(seen_calls) == 1
     assert all("put your final answer inside \\boxed{}." in p for p in seen_calls[0]["prompts"])
     assert seen_calls[0]["reasoning_effort"] == "low"
+    assert seen_calls[0]["reasoning_budget"] == 384
     assert seen_calls[0]["max_tokens"] == 768
 
     seen_calls.clear()
     dl._score_live_suite_on_engine(
-        "fast-gemma4",
+        "fast-gpt-oss",
         "ifbench_test",
-        {
-            "kind": "ifbench",
-            "items": [
-                {
-                    "id": "if1",
-                    "primary_family": "count",
-                    "prompt": "Reply with two lowercase words.",
-                    "instruction_id_list": [],
-                    "kwargs": [],
-                }
-            ],
-        },
+        {"kind": "ifbench", "items": ifb_items},
         _ReasoningAwareEngine(),
         host_mem_gb=24.0,
         triage_order="exchangeable",
@@ -2057,6 +2061,62 @@ def test_dev_loop_math_ifbench_prompts_and_dev_depth_fast_vs_full_cpu(
     assert seen_calls[0]["reasoning_effort"] == "low"
     assert seen_calls[0]["reasoning_budget"] == 192
     assert seen_calls[0]["max_tokens"] == 512
+
+    # 2b. fast-gemma4 MUST NOT receive reasoning_effort or reasoning_budget on math_500 or ifbench_test!
+    seen_raw_kw: list[dict[str, Any]] = []
+
+    class _KwSpyGemma4Engine:
+        def generate_batch(self, prompts: list[str], **kwargs: Any) -> Any:
+            seen_raw_kw.append(dict(kwargs))
+            items = [
+                SimpleNamespace(
+                    text="Therefore the answer is \\boxed{42}." if "\\boxed{}" in pr else "hello world",
+                    finish_reason="stop",
+                    token_ids=[1, 2, 3],
+                )
+                for pr in prompts
+            ]
+            return SimpleNamespace(items=items)
+
+    math_g4 = dl._score_live_suite_on_engine(
+        "fast-gemma4",
+        "math_500",
+        {"kind": "math500", "items": math_items},
+        _KwSpyGemma4Engine(),
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert math_g4["mean_score"] == pytest.approx(1.0)
+    assert seen_raw_kw[-1]["max_tokens"] == 768
+    assert "reasoning_effort" not in seen_raw_kw[-1]
+    assert "reasoning_budget" not in seen_raw_kw[-1]
+
+    dl._score_live_suite_on_engine(
+        "fast-gemma4",
+        "ifbench_test",
+        {"kind": "ifbench", "items": ifb_items},
+        _KwSpyGemma4Engine(),
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert seen_raw_kw[-1]["max_tokens"] == 512
+    assert "reasoning_effort" not in seen_raw_kw[-1]
+    assert "reasoning_budget" not in seen_raw_kw[-1]
+
+    # 2c. _call_with_supported_kwargs propagates runtime ValueError after exactly 1 call (never retries!)
+    #     and excludes POSITIONAL_ONLY parameters from keyword forwarding.
+    call_count = {"n": 0}
+
+    def _boom_fn(pos_only: int, /, *, allowed: int = 1) -> None:
+        del pos_only, allowed
+        call_count["n"] += 1
+        raise ValueError("runtime boom")
+
+    with pytest.raises(ValueError, match="runtime boom"):
+        dl._call_with_supported_kwargs(_boom_fn, 7, allowed=2, pos_only=99, extra_ignored=True)
+    assert call_count["n"] == 1
 
     # Engine without reasoning_effort / reasoning_budget parameters still works via _call_with_supported_kwargs.
     class _MinimalEngine:
@@ -2082,6 +2142,21 @@ def test_dev_loop_math_ifbench_prompts_and_dev_depth_fast_vs_full_cpu(
     assert len(fast_tasa) == 16
     assert len(full_tasa) == 24
     assert {e["domain"] for e in fast_tasa} == {"prose", "code", "math", "json_mid_array", "long_needle_8k"}
+    expected_q3_pin_ids = {
+        e["id"]
+        for e in lock_doc["tasa_prefixes"]
+        if "qwen3_nested_array_pin" in (e.get("tags") or ())
+    }
+    assert len(expected_q3_pin_ids) == 3
+    assert expected_q3_pin_ids.issubset({e["id"] for e in fast_tasa})
+    # Reordering json_mid_array so pins sit at the end still guarantees all 3 pins are selected.
+    reordered_lock = {
+        **lock_doc,
+        "tasa_prefixes": list(reversed(lock_doc["tasa_prefixes"])),
+    }
+    fast_tasa_reordered = dl.select_layer_a_tasa_prefixes(reordered_lock, dev_depth="fast")
+    assert expected_q3_pin_ids.issubset({e["id"] for e in fast_tasa_reordered})
+
     fast_needles = [e for e in fast_tasa if e["domain"] == "long_needle_8k"]
     full_needles = [e for e in full_tasa if e["domain"] == "long_needle_8k"]
     assert len(fast_needles) == 1 and int(fast_needles[0]["target_tokens"]) == 2048
@@ -2160,20 +2235,63 @@ def test_dev_loop_math_ifbench_prompts_and_dev_depth_fast_vs_full_cpu(
         "math_500",
     ]
 
-    # Verify longembed_passkey suite loader routes to hl.load_longembed_subset("passkey", ...).
+    # Verify _run_isolated_layer_subprocess forwards --dev-depth full cleanly.
+    seen_sub_cmds: list[list[str]] = []
+    real_sub_run = dl.subprocess.run
+
+    def _spy_sub_run(cmd: list[str], *a: Any, **kw: Any) -> Any:
+        seen_sub_cmds.append(list(cmd))
+        return real_sub_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "run", _spy_sub_run)
+    iso_a_full = dl._run_isolated_layer_subprocess(
+        "fast-qwen4",
+        "A",
+        track="kernel_parity",
+        triage_order="exchangeable",
+        lock_path=dl.DEFAULT_LOCK_PATH,
+        ref_dir=tmp_path / "iso_refs",
+        capture_ref=False,
+        host_mem_gb=24.0,
+        long_ctx=8192,
+        seed=20261209,
+        dev_depth="full",
+        dry_run=True,
+    )
+    assert len(seen_sub_cmds) == 1
+    cmd_iso = seen_sub_cmds[0]
+    assert "--dev-depth" in cmd_iso and cmd_iso[cmd_iso.index("--dev-depth") + 1] == "full"
+    assert iso_a_full["dev_depth"] == "full"
+    assert iso_a_full["tasa_prefix_count"] == 24
+
+    # Verify longembed_passkey suite loader routes to hl.load_longembed_subset("passkey", ...),
+    # skips empty packs, and raises RuntimeError (never unfiltered cross-length pooling) when empty.
     from fast_shared.outcome_eval import hub_loader as hl
 
-    seen_le_subs: list[tuple[str, tuple[int, ...]]] = []
+    seen_le_subs: list[tuple[str, tuple[int, ...] | None]] = []
 
-    def _fake_load_le(subset: str, *, context_lengths: tuple[int, ...] = (), **_kw: Any) -> dict[str, Any]:
-        seen_le_subs.append((subset, tuple(context_lengths)))
+    def _fake_load_le(subset: str, *, context_lengths: tuple[int, ...] | None = None, **_kw: Any) -> dict[str, Any]:
+        seen_le_subs.append((subset, tuple(context_lengths) if context_lengths is not None else None))
+        if context_lengths == (16384,):
+            return {"corpus": {}, "queries": {}, "qrels": {}}
         return {"corpus": {"d0": "doc"}, "queries": {"q0": "q"}, "qrels": {"q0": {"d0": 1.0}}}
 
     monkeypatch.setattr(hl, "load_longembed_subset", _fake_load_le)
     le_loaded = dl._default_layer_c_suite_loader("longembed_passkey", stage1_n=64, local_files_only=True)
     assert le_loaded["kind"] == "longembed"
     assert [sub for sub, _ in seen_le_subs] == ["passkey"] * 4
-    assert sorted(le_loaded["packs_by_length"].keys()) == [2048, 4096, 8192, 16384]
+    assert sorted(le_loaded["packs_by_length"].keys()) == [2048, 4096, 8192]
+
+    seen_le_subs.clear()
+
+    def _empty_load_le(subset: str, *, context_lengths: tuple[int, ...] | None = None, **_kw: Any) -> dict[str, Any]:
+        seen_le_subs.append((subset, tuple(context_lengths) if context_lengths is not None else None))
+        return {"corpus": {}, "queries": {}, "qrels": {}}
+
+    monkeypatch.setattr(hl, "load_longembed_subset", _empty_load_le)
+    with pytest.raises(RuntimeError, match="No non-empty LongEmbed passkey packs"):
+        dl._default_layer_c_suite_loader("longembed_passkey", stage1_n=64, local_files_only=True)
+    assert all(ctx is not None for _, ctx in seen_le_subs)
 
     with pytest.raises(ValueError, match="Unsupported dev_depth"):
         dl.normalize_dev_depth("turbo")
