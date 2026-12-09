@@ -6069,7 +6069,7 @@ def _build_gw1b_maxsim_kernel(dim: int) -> Any:
 {inner_loop}
         const float rd = float(d_norms[j]);
         const float sc = (rd < 0.0f) ? (isnan(q_rn) ? q_rn : -q_c) : fma(q_rn * rd, metal::fast::cos(float(h) * PI_OVER_D), -0.5f * rd * rd);
-        max_i = max(max_i, sc);
+        max_i = (isnan(sc) || sc > max_i) ? sc : max_i;
     }}
 
     const float final_i = (lane < Q_TOKS) ? (max_i + q_c) : 0.0f;
@@ -6226,23 +6226,26 @@ def _build_pq4d_c16_maxsim_kernel(dim: int, use_scale_bias: bool = False) -> Any
             f"""        {{
             const int jj = j + {k * 2} + (int)h_id;
             const float bd = float(scale_bias[(size_t)jj * 2u + 1u]);
-            max_i = max(max_i, (bd > 0.0f) ? (isnan(acc{k}) ? acc{k} : -q_c) : fma(acc{k}, float(scale_bias[(size_t)jj * 2u]), bd));
+            const float sc = (bd > 0.0f) ? (isnan(acc{k}) ? acc{k} : -q_c) : fma(acc{k}, float(scale_bias[(size_t)jj * 2u]), bd);
+            max_i = (isnan(sc) || sc > max_i) ? sc : max_i;
         }}"""
             for k in range(k_half)
         )
         upd_pair = """        {
             const int jj = j + (int)h_id;
             const float bd = float(scale_bias[(size_t)jj * 2u + 1u]);
-            max_i = max(max_i, (bd > 0.0f) ? (isnan(acc) ? acc : -q_c) : fma(acc, float(scale_bias[(size_t)jj * 2u]), bd));
+            const float sc = (bd > 0.0f) ? (isnan(acc) ? acc : -q_c) : fma(acc, float(scale_bias[(size_t)jj * 2u]), bd);
+            max_i = (isnan(sc) || sc > max_i) ? sc : max_i;
         }"""
         upd_odd = """            const float bd = float(scale_bias[(size_t)j * 2u + 1u]);
-            max_i = max(max_i, (bd > 0.0f) ? (isnan(acc) ? acc : -q_c) : fma(acc, float(scale_bias[(size_t)j * 2u]), bd));"""
+            const float sc = (bd > 0.0f) ? (isnan(acc) ? acc : -q_c) : fma(acc, float(scale_bias[(size_t)j * 2u]), bd);
+            max_i = (isnan(sc) || sc > max_i) ? sc : max_i;"""
         in_names = ["T_t", "q_const", "codes", "doc_offsets", "q_toks_param", "scale_bias"]
         k_suffix = "_sb"
     else:
-        upd_tile = "\n".join(f"        max_i = max(max_i, acc{k});" for k in range(k_half))
-        upd_pair = "        max_i = max(max_i, acc);"
-        upd_odd = "            max_i = max(max_i, acc);"
+        upd_tile = "\n".join(f"        max_i = (isnan(acc{k}) || acc{k} > max_i) ? acc{k} : max_i;" for k in range(k_half))
+        upd_pair = "        max_i = (isnan(acc) || acc > max_i) ? acc : max_i;"
+        upd_odd = "            max_i = (isnan(acc) || acc > max_i) ? acc : max_i;"
         in_names = ["T_t", "q_const", "codes", "doc_offsets", "q_toks_param"]
         k_suffix = ""
 

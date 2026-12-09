@@ -3973,6 +3973,10 @@ static void build_pq4d_luts_u8(
             out_scales[qi] = std::nanf("");
             out_biases[qi] = std::nanf("");
             std::memset(dst, 0, static_cast<size_t>(G) * 16);
+            if (out_f32_luts != nullptr) {
+                const float nanv = std::nanf("");
+                for (size_t i = 0; i < static_cast<size_t>(G) * 16; ++i) t_buf[i] = nanv;
+            }
             return;
         }
         const float sc = (max_span > 1e-12f) ? (max_span / qmax_f) : 0.0f;
@@ -5397,7 +5401,7 @@ static void pq4d_c16_maxsim_scores_impl(
                             }
                             for (int q = 0; q < 4; ++q) {
                                 float bm = pq4d_finalize_u16buf_to_f32_max(sums4 + q*32, blk_valid, l_sc[qt+q], l_bi[qt+q], q_const[qt+q], scale_bias_u16, blk_t0, nullptr);
-                                if (bm > cur_max[qt + q]) cur_max[qt + q] = bm;
+                                if (std::isnan(bm) || bm > cur_max[qt + q]) cur_max[qt + q] = bm;
                             }
                             continue;
                         }
@@ -5406,14 +5410,14 @@ static void pq4d_c16_maxsim_scores_impl(
                         for (int q = 0; q < 4; ++q) {
                             const float* row = strip_sc + q * 32;
                             float mx = cur_max[qt + q];
-                            for (int j = 0; j < blk_valid; ++j) if (row[j] > mx) mx = row[j];
+                            for (int j = 0; j < blk_valid; ++j) if (std::isnan(row[j]) || row[j] > mx) mx = row[j];
                             cur_max[qt + q] = mx;
                         }
                     }
                     for (; qt < Q_toks; ++qt) {
                         score_1q_block_fn(blk_ptr, blk_t0, blk_valid, qt, strip_sc);
                         float mx = cur_max[qt];
-                        for (int j = 0; j < blk_valid; ++j) if (strip_sc[j] > mx) mx = strip_sc[j];
+                        for (int j = 0; j < blk_valid; ++j) if (std::isnan(strip_sc[j]) || strip_sc[j] > mx) mx = strip_sc[j];
                         cur_max[qt] = mx;
                     }
                     if (blk_t0 + blk_valid == doc_t1) {
@@ -5455,7 +5459,7 @@ static void pq4d_c16_maxsim_scores_impl(
                         for (int q = qs0; q < qs1; ++q) {
                             const float* row = strip_sc + (q - qs0) * 32;
                             float mx = is_carry ? cur_max[q] : -1e30f;
-                            for (int l = sp.l0; l < sp.l1; ++l) if (row[l] > mx) mx = row[l];
+                            for (int l = sp.l0; l < sp.l1; ++l) if (std::isnan(row[l]) || row[l] > mx) mx = row[l];
                             if (sp.finishes) { span_totals[si] += mx; if (is_carry) cur_max[q] = -1e30f; }
                             else { cur_max[q] = mx; }
                         }
@@ -5511,7 +5515,7 @@ static void pq4d_c16_maxsim_scores_impl(
                     for (int qt = 0; qt < Q_toks; ++qt) {
                         const float* row = blk_cache.data() + static_cast<size_t>(qt) * 32;
                         float mx = doc_max[qt];
-                        for (int l = s0; l < s1; ++l) if (row[l] > mx) mx = row[l];
+                        for (int l = s0; l < s1; ++l) if (std::isnan(row[l]) || row[l] > mx) mx = row[l];
                         doc_max[qt] = mx;
                     }
                 }
@@ -5534,7 +5538,7 @@ static void pq4d_c16_maxsim_scores_impl(
         if (r_eff < n_pool) {
             struct DocScoreDesc {
                 const float* sc;
-                bool operator()(int32_t a, int32_t b) const { return sc[a] > sc[b]; }
+                bool operator()(int32_t a, int32_t b) const { return is_better_hit(sc[a], a, sc[b], b); }
             };
             std::nth_element(cand.begin(), cand.begin() + r_eff, cand.end(), DocScoreDesc{out_doc_scores});
             cand.resize(static_cast<size_t>(r_eff));
@@ -5567,7 +5571,7 @@ static void pq4d_c16_maxsim_scores_impl(
                     float mx = -1e30f;
                     for (int lt = 0; lt < n_dt; ++lt) {
                         float sc = pq4d_exact_row_score_f32(doc_rows + static_cast<size_t>(lt) * n_bytes, j0 + lt, n_bytes, flq, qc, scale_bias_u16);
-                        if (sc > mx) mx = sc;
+                        if (std::isnan(sc) || sc > mx) mx = sc;
                     }
                     total += mx;
                 }

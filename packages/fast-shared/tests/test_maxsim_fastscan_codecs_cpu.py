@@ -446,25 +446,28 @@ def test_p1_1_gw1b_1bq_maxsim_topk_descending_doc_ids_tie_breaking() -> None:
 
 
 def test_p1_3_pq4d_nan_query_on_zero_norm_docs_propagates_nan_and_excludes_topk() -> None:
-    """pq4d_c16 lut_bits in {6,7,8,21} + exact polish must propagate NaN on zero-norm docs and exclude from Top-K."""
+    """pq4d_c16 lut_bits in {6,7,8,21} + exact polish + MaxSim must propagate NaN on zero-norm docs and exclude from Top-K."""
     rng = np.random.default_rng(4242)
     dim = 128
-    n_docs = 40
+    # Doc 0 spans >= 32 tokens (exercises whole-block fastpath 4q+1q); remaining docs straddle 32-tok blocks.
+    offs = _straddling_doc_offsets([36, 4, 4, 4, 4, 4, 4, 4, 4, 4])
+    n_docs = int(offs[-1])
     vecs = _unit_vecs(rng, n_docs, dim)
-    zero_ids = [0, 3, 15, 31, 39]
+    zero_ids = [0, 3, 15, 31, 35, 39, 71]
     vecs[zero_ids] = 0.0
-    offs = _straddling_doc_offsets([4] * 10)
     idx = vc.CompressedVPackIndex.build(
         vecs, codec="pq4d_c16", doc_offsets=offs, include_rerank_fp16=False, pq_iters=6, use_metal=False
     )
     packed = idx._get_pq4d_fastscan_blocks()
-    q_good = _unit_vecs(rng, 2, dim)
+    q_good = _unit_vecs(rng, 5, dim)
     q_rot, _, _, q_const = vc.prepare_queries_cpu(q_good, idx.mu_f32, idx._r1_f32, idx._r2_f32)
 
     q_rot_nan = q_rot.copy()
     q_rot_nan[1, 7] = np.float32(np.nan)
+    q_rot_nan[4, 3] = np.float32(np.nan)
     q_const_nan = q_const.copy()
     q_const_nan[1] = np.float32(np.nan)
+    q_const_nan[4] = np.float32(np.nan)
 
     for backend in ("auto", "portable_cpp", "numpy"):
         for qr_case, qc_case in ((q_rot_nan, q_const), (q_rot, q_const_nan)):
@@ -484,6 +487,25 @@ def test_p1_3_pq4d_nan_query_on_zero_norm_docs_propagates_nan_and_excludes_topk(
                         lut_bits=lb, polish_extra=polish, cpu_backend=backend,
                     )
                     assert np.all(ti[1] == -1) and np.all(ts[1] == np.float32(-1e30)), f"{backend} lb={lb} p={polish}"
+
+                # MaxSim FastScan scores + Top-K (polish_top_r=4 < 10 exercises DocScoreDesc nth_element!)
+                for polish_r in (0, 4, 16):
+                    ms_sc = ck.pq4d_c16_score_maxsim_fastscan(
+                        qr_case, qc_case, idx.codebook_f32, packed, offs, idx.scale_bias_f16,
+                        raw_codes=idx.codes_u32, lut_bits=lb, polish_top_r=polish_r, cpu_backend=backend,
+                    )
+                    assert np.all(np.isnan(ms_sc)), f"maxsim {backend} lb={lb} pr={polish_r}"
+                    ms_i, ms_s = ck.pq4d_c16_maxsim_search_topk_fastscan(
+                        qr_case, qc_case, idx.codebook_f32, packed, offs, idx.scale_bias_f16,
+                        k=5, raw_codes=idx.codes_u32, lut_bits=lb, polish_top_r=polish_r, cpu_backend=backend,
+                    )
+                    assert np.all(ms_i == -1) and np.all(ms_s == np.float32(-1e30)), f"maxsim_topk {backend} lb={lb} pr={polish_r}"
+                    sub_ids = np.array([0, 3, 7, 9], dtype=np.int32)
+                    ms_sub = ck.pq4d_c16_score_maxsim_fastscan(
+                        qr_case, qc_case, idx.codebook_f32, packed, offs, idx.scale_bias_f16,
+                        raw_codes=idx.codes_u32, lut_bits=lb, polish_top_r=polish_r, doc_ids=sub_ids, cpu_backend=backend,
+                    )
+                    assert np.all(np.isnan(ms_sub[sub_ids])), f"maxsim_sub {backend} lb={lb} pr={polish_r}"
 
     # P2-2: NaN in codebook_f32 also propagates cleanly in int21 FastScan
     cb_nan = idx.codebook_f32.copy()
