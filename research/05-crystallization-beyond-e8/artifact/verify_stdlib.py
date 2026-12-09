@@ -29,6 +29,11 @@ zero numpy/sympy/mpmath):
       Delta_6 <= 43/2875), exact spherical 6/8-design tensor constants (1/91, 4/91,
       2/273, 12/273, 5/91, 1/13), 39,608/39,608 checks (37,200 direct hardware
       FE_UPWARD, 0 failures), and 4/4 negative controls.
+  [5] Exact Q rank-25 ADE shallow-hole stabilization census (13,530/13,530 diagrams
+      with W > 50, R_sh^2 > 1.98 satisfy theta_6_bar > 1/12 & M_loc > 0; D_25 exact
+      polar norm^2 = 1324225/36 vs D_24 = 4324), 23-hole Bachoc et al. reconciliation
+      (A_24 = 0, D_24 = 2 > 0), and U_18/U_20 exact harmonic & 80-dps p_max lift
+      audit (`verify_fs_25va_stdlib.py`).
 """
 import json
 import math
@@ -43,6 +48,7 @@ sys.path.insert(0, str(HERE))
 
 import exact_stab_leech_stdlib
 import leech_23holes_asymptotics
+import verify_fs_25va_stdlib
 
 
 def verify_bw16_exact_receipts():
@@ -301,6 +307,12 @@ def main():
 
     # [4] Exact rational audit of 24D Leech zero-MC unconditional receipts
     verify_leech_exact_receipts()
+
+    # [5] Live zero-float exact Q rank-25 shallow-hole census, Bachoc reconciliation, & U_18/U_20 audit
+    print("\n" + "=" * 88)
+    print("[5] LIVE ZERO-FLOAT EXACT Q SHALLOW-HOLE CENSUS, BACHOC RECONCILIATION & U_18/U_20 (fs-25va)")
+    print("=" * 88)
+    verify_fs_25va_stdlib.main()
 
     dt = time.time() - t0
     print("\n" + "=" * 88)
