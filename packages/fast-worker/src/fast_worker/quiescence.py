@@ -304,16 +304,29 @@ def _extract_cmd_base(command: str) -> str:
         return ""
     tokens = stripped.split()
     first = tokens[0]
-    low_cmd = stripped.lower()
-    # Handle macOS .app bundle executable paths that contain spaces (e.g. "Google Chrome")
+    norm = " ".join(tokens)
+    low_cmd = norm.lower()
+    # Handle macOS .app bundle executable paths that contain spaces (e.g. "Google Chrome"),
+    # matching only within the executable path prefix (before argument boundaries).
     marker = ".app/contents/macos/"
-    idx = low_cmd.find(marker)
+    arg_cut = len(norm)
+    for sep in (" -", " /", " ./", " ../", " ~"):
+        pos = norm.find(sep)
+        if pos != -1 and pos < arg_cut:
+            arg_cut = pos
+    idx = low_cmd.find(marker, 0, arg_cut)
     if idx != -1:
-        tail = stripped[idx + len(marker) :]
-        # Executable name ends at first flag or end of string
-        exe = tail.split(" -", 1)[0].strip()
-        if exe:
-            return os.path.basename(exe).lower()
+        prefix = norm[:idx]
+        if norm.startswith(("/", "./", "../")) or " " not in prefix:
+            tail = norm[idx + len(marker) :]
+            end = len(tail)
+            for sep in (" /", " -", "/"):
+                pos = tail.find(sep)
+                if pos != -1 and pos < end:
+                    end = pos
+            exe = tail[:end].strip()
+            if exe:
+                return exe.lower()
     return os.path.basename(first).lower()
 
 
@@ -334,7 +347,7 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
     cmd_base = _extract_cmd_base(cmd)
     cpu = float(proc.cpu_pct)
 
-    # 1. Browsers (Chromium family >= 0.5%, Firefox/Safari >= 15.0%)
+    # 1. Browsers (Chromium GPU/Helper >= 0.5% or active main >= 10.0%, Firefox/Safari >= 15.0%)
     is_chromium = (
         "chrome" in low
         or "chromium" in low
@@ -344,7 +357,7 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
         or cmd_base == "arc"
         or "brave" in low
     )
-    if is_chromium and cpu >= 0.5:
+    if is_chromium and ("gpu" in low or "helper" in low or cpu >= 10.0) and cpu >= 0.5:
         return "browser"
     if ("firefox" in low or "safari" in low) and cpu >= 15.0:
         return "browser"
@@ -542,8 +555,9 @@ def _evaluate_pressure_reasons(
 ) -> list[str]:
     reasons: list[str] = []
 
-    if telemetry.vm_pressure not in ("normal", "unknown"):
-        reasons.append(f"vm_pressure:{telemetry.vm_pressure}")
+    vm_pressure = (telemetry.vm_pressure or "unknown").strip().lower()
+    if vm_pressure not in ("normal", "unknown"):
+        reasons.append(f"vm_pressure:{vm_pressure}")
 
     if (
         telemetry.free_uma_gb is not None
@@ -574,10 +588,13 @@ def _evaluate_pressure_reasons(
             f"swap_delta_10s:{telemetry.swap_delta_10s_mib:.1f}MiB>{thresholds.swap_delta_halt_mib:.1f}MiB"
         )
 
-    therm_sev = _THERMAL_SEVERITY.get(telemetry.thermal_state.lower())
-    thresh_sev = _THERMAL_SEVERITY.get(thresholds.thermal_backpressure_level.lower(), 2)
+    thermal_state = (telemetry.thermal_state or "unknown").strip().lower()
+    therm_sev = _THERMAL_SEVERITY.get(thermal_state)
+    thresh_sev = _THERMAL_SEVERITY.get(
+        (thresholds.thermal_backpressure_level or "serious").strip().lower(), 2
+    )
     if therm_sev is not None and therm_sev >= thresh_sev:
-        reasons.append(f"thermal_state:{telemetry.thermal_state}")
+        reasons.append(f"thermal_state:{thermal_state}")
 
     if (
         telemetry.gpu_cltm_clamped_frac is not None
@@ -587,6 +604,33 @@ def _evaluate_pressure_reasons(
             f"gpu_cltm_clamped:{telemetry.gpu_cltm_clamped_frac:.2f}>{thresholds.cltm_clamp_threshold:.2f}"
         )
 
+    return reasons
+
+
+def _collect_external_contention_reasons(
+    quiescence: QuiescenceReport,
+    *,
+    ext_flock: bool,
+    external_agx_busy: bool,
+    effective_agx_util: float | None,
+) -> list[str]:
+    """Build exact external contention reasons without ever emitting ``"quiescent"``."""
+    reasons: list[str] = []
+    if ext_flock:
+        reasons.append("external_flock_held")
+    if external_agx_busy and effective_agx_util is not None:
+        reasons.append(f"external_agx_util:{float(effective_agx_util):.1f}%")
+    if quiescence.categories:
+        reasons.append(f"external_contenders:{','.join(quiescence.categories)}")
+    elif quiescence.contenders:
+        cats = sorted({c.category for c in quiescence.contenders})
+        reasons.append(f"external_contenders:{','.join(cats)}")
+    if not reasons and not quiescence.quiescent:
+        raw_reason = (quiescence.reason or "").strip()
+        if raw_reason and raw_reason.lower() != "quiescent":
+            reasons.append(raw_reason)
+        else:
+            reasons.append("external_contention")
     return reasons
 
 
@@ -604,13 +648,14 @@ def assess_host_burden(
 ) -> BurdenAssessment:
     """Classify host burden into the 6-state machine and compute admission permissions.
 
-    States:
+    States (in priority order):
     - ``draining``: operator drain requested; claim nothing new.
+    - ``pressured``: VM/UMA/swap/thermal/CLTM backpressure triggered; blocks new
+      admissions until pressure clears (also records ``"reserving_strict"`` in
+      ``reasons`` when a strict reservation is active).
     - ``reserving_strict``: node reserved for an ``exclusive_bench``; blocks new
       GPU/CPU/ANE jobs and sets ``allow_strict_bench=True`` only once managed
       jobs reach 0, quiescence holds, pressure is clear, and ``swap_delta <= 0``.
-    - ``pressured``: VM/UMA/swap/thermal/CLTM backpressure triggered; blocks new
-      admissions until pressure clears.
     - ``contended_external``: external flock, external AGX utilization >= 5%, or
       external Row-61 contenders detected; always blocks ``strict_bench``, and
       blocks ``gpu`` when external flock or external AGX is active.
@@ -649,14 +694,29 @@ def assess_host_burden(
         telemetry.swap_delta_10s_mib is not None
         and telemetry.swap_delta_10s_mib > cfg.strict_max_swap_delta_mib
     )
+    effective_agx_util = (
+        telemetry.agx_device_util_pct
+        if telemetry.agx_device_util_pct is not None
+        else quiescence.agx_util_pct
+    )
     external_agx_busy = (
         active_gpu_jobs == 0
-        and telemetry.agx_device_util_pct is not None
-        and telemetry.agx_device_util_pct >= cfg.agx_external_util_threshold_pct
+        and effective_agx_util is not None
+        and float(effective_agx_util) >= cfg.agx_external_util_threshold_pct
     )
     ext_flock = quiescence.external_flock_held or bool(external_flock_held)
     external_gpu_busy = ext_flock or external_agx_busy
     external_contended = (not quiescence.quiescent) or external_gpu_busy
+    ext_reasons = (
+        _collect_external_contention_reasons(
+            quiescence,
+            ext_flock=ext_flock,
+            external_agx_busy=external_agx_busy,
+            effective_agx_util=effective_agx_util,
+        )
+        if external_contended
+        else []
+    )
 
     # 1. Draining
     if draining:
@@ -671,22 +731,35 @@ def assess_host_burden(
             quiescence=quiescence,
         )
 
-    # 2. Reserving for strict exclusive benchmark
+    # 2. Pressured (UMA / VM pressure / swap spike / thermal / CLTM clamping)
+    if pressure_reasons:
+        p_reasons = list(pressure_reasons)
+        if reserving_strict:
+            p_reasons.append("reserving_strict")
+        return BurdenAssessment(
+            burden_state="pressured",
+            allow_gpu=False,
+            allow_cpu=False,
+            allow_ane=False,
+            allow_strict_bench=False,
+            reasons=p_reasons,
+            telemetry=telemetry,
+            quiescence=quiescence,
+        )
+
+    # 3. Reserving for strict exclusive benchmark
     if reserving_strict:
         reasons = ["reserving_strict"]
         if active_managed > 0:
             reasons.append(f"draining_managed_jobs:{active_managed}")
-        if pressure_reasons:
-            reasons.extend(pressure_reasons)
-        if external_contended:
-            reasons.append(quiescence.reason)
+        if ext_reasons:
+            reasons.extend(ext_reasons)
         if swap_growing_for_strict and telemetry.swap_delta_10s_mib is not None:
             reasons.append(
                 f"swap_delta_positive:{telemetry.swap_delta_10s_mib:.1f}MiB>{cfg.strict_max_swap_delta_mib:.1f}MiB"
             )
         strict_ready = (
             active_managed == 0
-            and not pressure_reasons
             and not external_contended
             and not swap_growing_for_strict
         )
@@ -701,37 +774,15 @@ def assess_host_burden(
             quiescence=quiescence,
         )
 
-    # 3. Pressured (UMA / VM pressure / swap spike / thermal / CLTM clamping)
-    if pressure_reasons:
-        return BurdenAssessment(
-            burden_state="pressured",
-            allow_gpu=False,
-            allow_cpu=False,
-            allow_ane=False,
-            allow_strict_bench=False,
-            reasons=pressure_reasons,
-            telemetry=telemetry,
-            quiescence=quiescence,
-        )
-
     # 4. External contention (raw flock, external AGX util >= 5%, or Row-61 contenders)
     if external_contended:
-        reasons: list[str] = []
-        if quiescence.reason and quiescence.reason != "quiescent":
-            reasons.append(quiescence.reason)
-        if ext_flock and not quiescence.external_flock_held:
-            reasons.append("external_flock_held")
-        if external_agx_busy and telemetry.agx_device_util_pct is not None and not any(
-            "external_agx_util" in r for r in reasons
-        ):
-            reasons.append(f"external_agx_util:{telemetry.agx_device_util_pct:.1f}%")
         return BurdenAssessment(
             burden_state="contended_external",
             allow_gpu=(not external_gpu_busy) and (active_gpu_jobs == 0),
             allow_cpu=True,
             allow_ane=True,
             allow_strict_bench=False,
-            reasons=reasons,
+            reasons=ext_reasons,
             telemetry=telemetry,
             quiescence=quiescence,
         )

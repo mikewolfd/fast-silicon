@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import http.client
 import json
 import socket
 import time
@@ -87,10 +88,23 @@ class ServerEvictionHook(Protocol):
 
 
 def _normalize_base_url(url: str) -> str:
-    raw = (url or "").strip().rstrip("/")
+    raw_in = url or ""
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_in):
+        raise ValueError(f"Unsupported eviction server URL (control characters): {url!r}")
+    raw = raw_in.strip().rstrip("/")
+    if not raw or any(ord(c) <= 0x20 or ord(c) == 0x7F or c.isspace() for c in raw):
+        raise ValueError(f"Unsupported eviction server URL (invalid characters): {url!r}")
     parsed = urllib.parse.urlparse(raw)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Unsupported eviction server URL (must be http/https): {url!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"Unsupported eviction server URL (query/fragment disallowed): {url!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Unsupported eviction server URL (invalid port): {url!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Unsupported eviction server URL (port out of range): {url!r}")
     return raw
 
 
@@ -106,7 +120,7 @@ def _extract_lifecycle_fields(payload: dict[str, Any]) -> tuple[str | None, int,
     lc = payload.get("lifecycle")
     source = lc if isinstance(lc, dict) else payload
     raw_state = source.get("state")
-    state = None if raw_state is None else str(raw_state).strip().upper()
+    state = None if raw_state is None else (str(raw_state).strip().upper() or None)
     raw_active = source.get("active_requests", 0)
     try:
         active_requests = max(0, int(raw_active))
@@ -136,6 +150,8 @@ def _is_connection_refused(exc: BaseException) -> bool:
             return True
         if isinstance(reason, OSError) and reason.errno == errno.ECONNREFUSED:
             return True
+    if isinstance(exc, OSError) and exc.errno == errno.ECONNREFUSED:
+        return True
     return False
 
 
@@ -190,7 +206,7 @@ class IdleEvictHttpHook:
         )
         opener = self._no_proxy_opener if _is_loopback_url(full_url) else self._default_opener
         with opener.open(req, timeout=max(0.05, float(timeout_sec))) as resp:
-            raw = resp.read()
+            raw = resp.read(1 << 20)
         if not raw:
             return {}
         parsed = json.loads(raw.decode("utf-8", errors="replace"))
@@ -209,7 +225,14 @@ class IdleEvictHttpHook:
         eff_timeout = self._http_timeout_sec if timeout_sec is None else float(timeout_sec)
         try:
             return self._request_json("GET", f"{base}/v1/lifecycle", timeout_sec=eff_timeout)
-        except (urllib.error.URLError, OSError, TimeoutError, ValueError, json.JSONDecodeError):
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            OSError,
+            TimeoutError,
+            ValueError,
+            json.JSONDecodeError,
+        ):
             return None
 
     def evict(
@@ -265,8 +288,13 @@ class IdleEvictHttpHook:
                     body=b"{}",
                 )
             except urllib.error.HTTPError as exc:
-                last_detail = f"HTTP {exc.code}: {exc.reason}"
-                if exc.code == 503 and time.monotonic() < deadline:
+                code = exc.code
+                last_detail = f"HTTP {code}: {exc.reason}"
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                if code == 503 and time.monotonic() < deadline:
                     sleep_for = min(backoff, max(0.0, deadline - time.monotonic()))
                     if sleep_for > 0.0:
                         time.sleep(sleep_for)
@@ -303,9 +331,9 @@ class IdleEvictHttpHook:
                         reason="timeout",
                         detail=last_detail,
                     )
-                # Connection refused or host unreachable -> server not running
-                not_running = _is_connection_refused(exc) or isinstance(exc, urllib.error.URLError)
-                if not_running and ignore_unreach:
+                # Only explicit ECONNREFUSED means the server is not running; TLS, DNS,
+                # proxy, or connection-reset errors must fail closed as server_unreachable.
+                if _is_connection_refused(exc) and ignore_unreach:
                     return EvictionResult(
                         url=base,
                         ok=True,
@@ -328,7 +356,7 @@ class IdleEvictHttpHook:
                     reason="server_unreachable",
                     detail=last_detail,
                 )
-            except (ValueError, json.JSONDecodeError) as exc:
+            except (http.client.HTTPException, ValueError, json.JSONDecodeError) as exc:
                 return EvictionResult(
                     url=base,
                     ok=False,
@@ -355,6 +383,12 @@ class IdleEvictHttpHook:
                         timeout_sec=min(self._http_timeout_sec, lc_rem),
                     )
                     state, active_reqs, _ = _extract_lifecycle_fields(lc_payload)
+                except urllib.error.HTTPError as exc:
+                    last_detail = f"HTTP {exc.code}: {exc.reason}"
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
                 except Exception as exc:
                     last_detail = str(exc)
 

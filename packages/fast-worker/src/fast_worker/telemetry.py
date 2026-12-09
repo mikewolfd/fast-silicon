@@ -237,8 +237,8 @@ class HostBurdenSample:
             swap_used_mib=_opt_float("swap_used_mib"),
             swap_total_mib=_opt_float("swap_total_mib"),
             swap_delta_10s_mib=_opt_float("swap_delta_10s_mib"),
-            vm_pressure=str(data.get("vm_pressure", "unknown")),
-            thermal_state=str(data.get("thermal_state", "unknown")),
+            vm_pressure=str(data.get("vm_pressure") or "unknown"),
+            thermal_state=str(data.get("thermal_state") or "unknown"),
             cpu_load_1m=_opt_float("cpu_load_1m"),
             cpu_util_pct=_opt_float("cpu_util_pct"),
             agx_device_util_pct=_opt_float("agx_device_util_pct"),
@@ -736,9 +736,12 @@ def parse_ps_axo_lines(lines: Iterable[str] | str) -> list[ProcessInfo]:
             pgid = int(parts[2])
             cpu_pct = float(parts[3])
             rss_kib = float(parts[4])
-            priority = int(parts[5])
         except ValueError:
             continue
+        try:
+            priority: int | None = int(parts[5])
+        except ValueError:
+            priority = None
         results.append(
             ProcessInfo(
                 pid=pid,
@@ -845,7 +848,9 @@ class _DarwinIOReportReader:
         return self._available
 
     def _cfstr_to_py(self, ptr: Any) -> str:
-        if not ptr:
+        if not ptr or not self._cf:
+            return ""
+        if self._cf.CFGetTypeID(ptr) != self._cf.CFStringGetTypeID():
             return ""
         buf = ctypes.create_string_buffer(256)
         if self._cf.CFStringGetCString(ptr, buf, 256, _KCF_STRING_ENCODING_UTF8):
@@ -910,7 +915,7 @@ class _DarwinIOReportReader:
         pruned_arr = 0
         try:
             ch_dict = iorep.IOReportCopyChannelsForDriver(agx_svc, 0, None)
-            if not ch_dict:
+            if not ch_dict or cf.CFGetTypeID(ch_dict) != cf.CFDictionaryGetTypeID():
                 return
             self._k_channels = cf.CFStringCreateWithCString(
                 None, b"IOReportChannels", _KCF_STRING_ENCODING_UTF8
@@ -931,6 +936,9 @@ class _DarwinIOReportReader:
             n = cf.CFArrayGetCount(pruned_arr)
             for idx in range(n - 1, -1, -1):
                 item = cf.CFArrayGetValueAtIndex(pruned_arr, idx)
+                if not item:
+                    cf.CFArrayRemoveValueAtIndex(pruned_arr, idx)
+                    continue
                 grp = self._cfstr_to_py(iorep.IOReportChannelGetGroup(item))
                 sgrp = self._cfstr_to_py(iorep.IOReportChannelGetSubGroup(item))
                 name = self._cfstr_to_py(iorep.IOReportChannelGetChannelName(item))
@@ -964,7 +972,6 @@ class _DarwinIOReportReader:
             self._prev_sample = iorep.IOReportCreateSamples(self._sub, self._sub_ch, None)
             self._prev_mono = time.monotonic()
             if not self._prev_sample:
-                self.close()
                 return
             self._available = True
         except Exception:
@@ -976,6 +983,8 @@ class _DarwinIOReportReader:
                 cf.CFRelease(pruned_dict)
             if ch_dict:
                 cf.CFRelease(ch_dict)
+            if not self._available:
+                self.close()
 
     def sample_delta(self) -> tuple[float | None, float | None, float | None]:
         """Return ``(gpu_active_mhz, gpu_cltm_clamped_frac, gpu_power_w)`` since prior sample."""
@@ -994,7 +1003,7 @@ class _DarwinIOReportReader:
             if not cur_sample:
                 return None, None, None
             delta = iorep.IOReportCreateSamplesDelta(self._prev_sample, cur_sample, None)
-            if not delta:
+            if not delta or cf.CFGetTypeID(delta) != cf.CFDictionaryGetTypeID():
                 cf.CFRelease(cur_sample)
                 cur_sample = 0
                 return None, None, None
@@ -1017,6 +1026,8 @@ class _DarwinIOReportReader:
             count = cf.CFArrayGetCount(arr)
             for i in range(count):
                 item = cf.CFArrayGetValueAtIndex(arr, i)
+                if not item:
+                    continue
                 grp = self._cfstr_to_py(iorep.IOReportChannelGetGroup(item))
                 sgrp = self._cfstr_to_py(iorep.IOReportChannelGetSubGroup(item))
                 name = self._cfstr_to_py(iorep.IOReportChannelGetChannelName(item))
@@ -1164,7 +1175,7 @@ class DarwinTelemetryProbe:
             lib.mach_task_self.restype = ctypes.c_uint32
             lib.mach_port_deallocate.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
             lib.mach_port_deallocate.restype = ctypes.c_int
-            lib.host_page_size.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint)]
+            lib.host_page_size.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_size_t)]
             lib.host_page_size.restype = ctypes.c_int
             lib.host_statistics.argtypes = [
                 ctypes.c_uint32,
@@ -1235,20 +1246,27 @@ class DarwinTelemetryProbe:
                 send_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(
                     msg_ptr
                 )
+                send_bool_sel = ctypes.CFUNCTYPE(
+                    ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+                )(msg_ptr)
                 cls_ptr = objc.objc_getClass(b"NSProcessInfo")
                 sel_proc = objc.sel_registerName(b"processInfo")
                 sel_therm = objc.sel_registerName(b"thermalState")
                 sel_lpm = objc.sel_registerName(b"isLowPowerModeEnabled")
+                sel_resp = objc.sel_registerName(b"respondsToSelector:")
                 if cls_ptr and sel_proc and sel_therm:
                     pinfo = send_id(cls_ptr, sel_proc)
                     if pinfo:
+                        lpm_supported = bool(
+                            sel_lpm and sel_resp and send_bool_sel(pinfo, sel_resp, sel_lpm)
+                        )
                         self._objc = objc
                         self._objc_send_id = send_id
                         self._objc_send_long = send_long
                         self._objc_send_bool = send_bool
                         self._ns_proc_info = pinfo
                         self._sel_thermal = sel_therm
-                        self._sel_low_power = sel_lpm or 0
+                        self._sel_low_power = sel_lpm if lpm_supported else 0
         except Exception:
             self._objc = None
 
@@ -1357,6 +1375,26 @@ class DarwinTelemetryProbe:
                         else:
                             reader.close()
         except Exception:
+            if self._ioreport is not None:
+                try:
+                    self._ioreport.close()
+                except Exception:
+                    pass
+                self._ioreport = None
+            if self._cf is not None:
+                for ptr in self._cf_keys.values():
+                    if ptr:
+                        try:
+                            self._cf.CFRelease(ptr)
+                        except Exception:
+                            pass
+                self._cf_keys.clear()
+            if self._agx_svc and self._iokit is not None:
+                try:
+                    self._iokit.IOObjectRelease(self._agx_svc)
+                except Exception:
+                    pass
+                self._agx_svc = 0
             self._iokit = None
             self._cf = None
 
@@ -1456,7 +1494,7 @@ class DarwinTelemetryProbe:
         host = lib.mach_host_self()
         task = lib.mach_task_self()
         try:
-            ps_c = ctypes.c_uint(0)
+            ps_c = ctypes.c_size_t(0)
             ps_kr = lib.host_page_size(host, ctypes.byref(ps_c))
             vm_buf = (ctypes.c_uint32 * _MACH_HOST_VM_INFO64_COUNT)()
             vm_cnt = ctypes.c_uint32(_MACH_HOST_VM_INFO64_COUNT)
@@ -1520,7 +1558,7 @@ class DarwinTelemetryProbe:
         if not cf or not dict_ptr or not key_ptr:
             return None
         val_ptr = cf.CFDictionaryGetValue(dict_ptr, key_ptr)
-        if not val_ptr:
+        if not val_ptr or cf.CFGetTypeID(val_ptr) != cf.CFNumberGetTypeID():
             return None
         v = ctypes.c_int64()
         if cf.CFNumberGetValue(val_ptr, _KCF_NUMBER_SINT64_TYPE, ctypes.byref(v)):
@@ -1556,6 +1594,8 @@ class DarwinTelemetryProbe:
         if not prop:
             return None
         try:
+            if cf.CFGetTypeID(prop) != cf.CFNumberGetTypeID():
+                return None
             v = ctypes.c_int64()
             if cf.CFNumberGetValue(prop, _KCF_NUMBER_SINT64_TYPE, ctypes.byref(v)):
                 return int(v.value)
@@ -1802,6 +1842,8 @@ class DarwinTelemetryProbe:
             if hint <= 0:
                 return []
             cap = max(64, hint + 32)
+            arr = (ctypes.c_int32 * 0)()
+            got = 0
             for _ in range(3):
                 arr = (ctypes.c_int32 * cap)()
                 got = int(lp.proc_listpgrppids(pgid, arr, ctypes.sizeof(arr)))
@@ -1810,7 +1852,7 @@ class DarwinTelemetryProbe:
                 if got < cap:
                     return sorted({int(arr[i]) for i in range(got) if int(arr[i]) > 0})
                 cap *= 2
-            return sorted({int(arr[i]) for i in range(min(got, cap)) if int(arr[i]) > 0})
+            return sorted({int(arr[i]) for i in range(min(got, len(arr))) if int(arr[i]) > 0})
         except Exception:
             return []
 
@@ -1833,7 +1875,10 @@ class DarwinTelemetryProbe:
                 return float(res_bytes) / _MIB
             # Fallback to PROC_PIDTASKINFO resident size
             ti_buf = ctypes.create_string_buffer(_PROC_PIDTASKINFO_SIZE)
-            if lp.proc_pidinfo(pid, _PROC_PIDTASKINFO, 0, ti_buf, _PROC_PIDTASKINFO_SIZE) > 0:
+            if (
+                lp.proc_pidinfo(pid, _PROC_PIDTASKINFO, 0, ti_buf, _PROC_PIDTASKINFO_SIZE)
+                >= _PROC_PIDTASKINFO_SIZE
+            ):
                 rss_bytes = int(struct.unpack_from("<Q", ti_buf.raw, 8)[0])
                 return float(rss_bytes) / _MIB
         except Exception:
@@ -1953,15 +1998,32 @@ class LinuxTelemetryProbe:
             return None
 
     def _read_cgroup_cpu_limit(self) -> float | None:
-        # cgroup v2
-        v2 = self._read_text(self._sys / "fs" / "cgroup" / "cpu.max")
-        if v2 is not None:
-            limit = parse_cgroup_cpu_max(v2)
-            if limit is not None:
-                return limit
+        cg_root = self._sys / "fs" / "cgroup"
+        # cgroup v2: check current process slice from /proc/self/cgroup (0::<relpath>) before root
+        v2_candidates: list[Path] = []
+        self_cg = self._read_text(self._proc / "self" / "cgroup")
+        if self_cg:
+            for line in self_cg.splitlines():
+                if line.startswith("0::"):
+                    rel = line[3:].strip().lstrip("/")
+                    if rel:
+                        rel_path = Path(rel)
+                        if ".." not in rel_path.parts:
+                            cur = cg_root / rel_path
+                            while cur != cg_root and cg_root in cur.parents:
+                                v2_candidates.append(cur / "cpu.max")
+                                cur = cur.parent
+                    break
+        v2_candidates.append(cg_root / "cpu.max")
+        for cand in v2_candidates:
+            v2 = self._read_text(cand)
+            if v2 is not None:
+                limit = parse_cgroup_cpu_max(v2)
+                if limit is not None:
+                    return limit
         # cgroup v1 fallback
-        q = self._read_text(self._sys / "fs" / "cgroup" / "cpu" / "cpu.cfs_quota_us")
-        p = self._read_text(self._sys / "fs" / "cgroup" / "cpu" / "cpu.cfs_period_us")
+        q = self._read_text(cg_root / "cpu" / "cpu.cfs_quota_us")
+        p = self._read_text(cg_root / "cpu" / "cpu.cfs_period_us")
         if q is not None and p is not None:
             return parse_cgroup_v1_cpu_quota(q, p)
         return None

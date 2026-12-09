@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import concurrent.futures
 import fcntl
+import http.client
 import http.server
 import json
 import os
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +30,7 @@ from fast_worker.quiescence import (
     BurdenThresholds,
     ContenderProcess,
     QuiescenceReport,
+    _extract_cmd_base,
     assess_host_burden,
     check_external_flock,
     classify_contender_process,
@@ -39,6 +43,7 @@ from fast_worker.telemetry import (
     LinuxTelemetryProbe,
     ProcessInfo,
     TelemetryProbe,
+    _DarwinIOReportReader,
     _SwapDeltaTracker,
     compute_cpu_util_pct,
     create_telemetry_probe,
@@ -384,15 +389,95 @@ root       394  18.0  0.5   500000  32768   ??  Ss   09:00AM   5:00.00 /System/L
     ps_axo = """
   501   500   500  25.0  131072  31 /usr/bin/python3 worker.py
   502   501   500  12.5   65536   4 /bin/sleep 10
+  503     1   503  99.0   16384   - /usr/bin/rt_worker
 """
     axo_procs = parse_ps_axo_lines(ps_axo)
-    assert len(axo_procs) == 2
+    assert len(axo_procs) == 3
     assert axo_procs[1].ppid == 501
     assert axo_procs[1].pgid == 500
     assert axo_procs[1].priority == 4
+    assert axo_procs[2].pid == 503
+    assert axo_procs[2].cpu_pct == 99.0
+    assert axo_procs[2].priority is None
 
     assert sanitize_node_id("Worker-Node_01.Example.Local") == "worker-node_01"
     assert sanitize_node_id("   ") == "node"
+
+
+def test_linux_cgroup_v2_non_root_slice_and_parent_fallback(tmp_path: Path) -> None:
+    proc_root = tmp_path / "proc"
+    sys_root = tmp_path / "sys"
+    (proc_root / "self").mkdir(parents=True)
+    slice_dir = sys_root / "fs" / "cgroup" / "system.slice" / "worker.service"
+    slice_dir.mkdir(parents=True)
+
+    # Root has unbounded max, leaf slice has 2.5 CPU quota
+    (sys_root / "fs" / "cgroup" / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+    (slice_dir / "cpu.max").write_text("250000 100000\n", encoding="utf-8")
+    (proc_root / "self" / "cgroup").write_text(
+        "0::/system.slice/worker.service\n", encoding="utf-8"
+    )
+    (proc_root / "cpuinfo").write_text("processor : 0\nmodel name : Test CPU\n", encoding="utf-8")
+    (proc_root / "meminfo").write_text("MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n", encoding="utf-8")
+
+    probe = LinuxTelemetryProbe(proc_root=proc_root, sys_root=sys_root)
+    assert probe.probe_hardware().cgroup_cpu_limit == 2.5
+
+    # When leaf slice is unbounded ("max"), walk up to parent slice before root
+    (slice_dir / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+    (sys_root / "fs" / "cgroup" / "system.slice" / "cpu.max").write_text(
+        "300000 100000\n", encoding="utf-8"
+    )
+    assert probe.probe_hardware(refresh=True).cgroup_cpu_limit == 3.0
+
+
+def test_host_burden_sample_from_dict_none_coalescing_and_cf_type_guards() -> None:
+    sample = HostBurdenSample.from_dict({"vm_pressure": None, "thermal_state": None})
+    assert sample.vm_pressure == "unknown"
+    assert sample.thermal_state == "unknown"
+
+    # Verify CFTypeID guards prevent calling CFNumberGetValue / CFStringGetCString on mismatched types
+    class _FakeCF:
+        def __init__(self) -> None:
+            self.released: list[int] = []
+
+        def CFDictionaryGetValue(self, _d: int, _k: int) -> int:
+            return 12345
+
+        def CFGetTypeID(self, _p: int) -> int:
+            return 999  # neither CFNumber nor CFString
+
+        def CFNumberGetTypeID(self) -> int:
+            return 1
+
+        def CFStringGetTypeID(self) -> int:
+            return 2
+
+        def CFNumberGetValue(self, *_args: Any) -> bool:
+            raise AssertionError("CFNumberGetValue must not be called on non-CFNumber")
+
+        def CFStringGetCString(self, *_args: Any) -> bool:
+            raise AssertionError("CFStringGetCString must not be called on non-CFString")
+
+        def CFRelease(self, ptr: int) -> None:
+            self.released.append(ptr)
+
+    class _FakeIOKit:
+        def IORegistryEntryCreateCFProperty(self, *_args: Any) -> int:
+            return 54321
+
+    fake_cf = _FakeCF()
+    probe = DarwinTelemetryProbe.__new__(DarwinTelemetryProbe)
+    probe._cf = fake_cf
+    probe._iokit = _FakeIOKit()
+    probe._cf_keys = {"k": 1}
+    assert probe._cf_dict_int(10, "k") is None
+    assert probe._cf_prop_int(10, "k") is None
+    assert fake_cf.released == [54321]
+
+    reader = _DarwinIOReportReader.__new__(_DarwinIOReportReader)
+    reader._cf = fake_cf
+    assert reader._cfstr_to_py(12345) == ""
 
 
 def test_mocked_linux_telemetry_probe_end_to_end(tmp_path: Path) -> None:
@@ -647,9 +732,15 @@ def test_darwin_probe_degrades_gracefully_without_native_handles() -> None:
 @pytest.mark.parametrize(
     ("cmd", "cpu", "expected"),
     [
+        ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", 0.7, None),
+        ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", 9.9, None),
+        ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", 10.5, "browser"),
         ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (GPU)", 0.4, None),
         ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (GPU)", 0.5, "browser"),
-        ("/Applications/Arc.app/Contents/MacOS/Arc", 1.2, "browser"),
+        ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (GPU)", 0.8, "browser"),
+        ("/Applications/Arc.app/Contents/MacOS/Arc", 0.7, None),
+        ("/Applications/Arc.app/Contents/MacOS/Arc", 10.5, "browser"),
+        ("/Applications/Arc.app/Contents/MacOS/Arc Helper (GPU)", 0.8, "browser"),
         ("/Applications/Safari.app/Contents/MacOS/Safari", 14.9, None),
         ("/Applications/Safari.app/Contents/MacOS/Safari", 15.0, "browser"),
         ("/Applications/Firefox.app/Contents/MacOS/firefox", 18.0, "browser"),
@@ -687,6 +778,62 @@ def test_row61_contender_classifier_boundaries(cmd: str, cpu: float, expected: s
     assert cat == expected
     if cat is not None:
         assert cat in CONTENDER_CATEGORIES
+
+
+def test_extract_cmd_base_ignores_app_and_slash_in_positional_args() -> None:
+    assert (
+        _extract_cmd_base("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --type=renderer")
+        == "google chrome"
+    )
+    assert (
+        _extract_cmd_base(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (GPU) --type=gpu"
+        )
+        == "google chrome helper (gpu)"
+    )
+    # .app/Contents/MacOS/ in positional or flag argument must not hijack executable basename
+    assert (
+        _extract_cmd_base("open /Applications/Fake.app/Contents/MacOS/WindowServer")
+        == "open"
+    )
+    assert (
+        _extract_cmd_base("open -a /Applications/Fake.app/Contents/MacOS/clang")
+        == "open"
+    )
+    assert (
+        _extract_cmd_base("python3 Fake.app/Contents/MacOS/mds_stores")
+        == "python3"
+    )
+    # Positional file path arguments containing '/' after .app executable must not corrupt basename
+    assert (
+        _extract_cmd_base("/Applications/MyApp.app/Contents/MacOS/MyApp /tmp/path/WindowServer")
+        == "myapp"
+    )
+    assert (
+        _extract_cmd_base("/Applications/MyApp.app/Contents/MacOS/MyApp relative/dir/clang")
+        != "clang"
+    )
+    # Verify classifier does not falsely tag open/MyApp as window_server
+    p_arg = ProcessInfo(
+        pid=6001,
+        ppid=1,
+        pgid=6001,
+        cpu_pct=20.0,
+        rss_mib=50.0,
+        phys_footprint_mib=None,
+        command="open /Applications/Fake.app/Contents/MacOS/WindowServer",
+    )
+    p_file = ProcessInfo(
+        pid=6002,
+        ppid=1,
+        pgid=6002,
+        cpu_pct=20.0,
+        rss_mib=50.0,
+        phys_footprint_mib=None,
+        command="/Applications/MyApp.app/Contents/MacOS/MyApp /tmp/path/WindowServer",
+    )
+    assert classify_contender_process(p_arg) is None
+    assert classify_contender_process(p_file) is None
 
 
 def test_quiescence_separates_managed_pgid_trees_and_catches_external() -> None:
@@ -902,6 +1049,92 @@ def test_six_state_burden_machine_transitions() -> None:
     assert seen_states == set(BURDEN_STATES)
 
 
+def test_burden_reserving_strict_precedence_reasons_and_agx_fallback() -> None:
+    # 1. pressured outranks reserving_strict, while preserving "reserving_strict" in reasons
+    a_pres_res = assess_host_burden(
+        _healthy_sample(thermal_state="SERIOUS"),
+        reserving_strict=True,
+    )
+    assert a_pres_res.burden_state == "pressured"
+    assert a_pres_res.allow_gpu is False
+    assert a_pres_res.allow_cpu is False
+    assert a_pres_res.allow_ane is False
+    assert a_pres_res.allow_strict_bench is False
+    assert "reserving_strict" in a_pres_res.reasons
+    assert "thermal_state:serious" in a_pres_res.reasons
+
+    # 2. reserving_strict + external_flock_held with quiescent report never appends "quiescent"
+    q_clean = QuiescenceReport(
+        quiescent=True,
+        contender_count=0,
+        categories=[],
+        contenders=[],
+        agx_util_pct=0.0,
+        external_flock_held=False,
+        reason="quiescent",
+    )
+    a_res_flock = assess_host_burden(
+        _healthy_sample(),
+        quiescence=q_clean,
+        reserving_strict=True,
+        external_flock_held=True,
+    )
+    assert a_res_flock.burden_state == "reserving_strict"
+    assert a_res_flock.allow_strict_bench is False
+    assert "reserving_strict" in a_res_flock.reasons
+    assert "external_flock_held" in a_res_flock.reasons
+    assert "quiescent" not in a_res_flock.reasons
+
+    # 3. Fallback to quiescence.agx_util_pct when telemetry.agx_device_util_pct is None
+    q_agx = QuiescenceReport(
+        quiescent=True,
+        contender_count=0,
+        categories=[],
+        contenders=[],
+        agx_util_pct=18.5,
+        external_flock_held=False,
+        reason="quiescent",
+    )
+    a_fallback_cont = assess_host_burden(
+        _healthy_sample(agx_device_util_pct=None),
+        quiescence=q_agx,
+    )
+    assert a_fallback_cont.burden_state == "contended_external"
+    assert a_fallback_cont.allow_gpu is False
+    assert a_fallback_cont.allow_strict_bench is False
+    assert "external_agx_util:18.5%" in a_fallback_cont.reasons
+    assert "quiescent" not in a_fallback_cont.reasons
+
+    a_fallback_res = assess_host_burden(
+        _healthy_sample(agx_device_util_pct=None),
+        quiescence=q_agx,
+        reserving_strict=True,
+    )
+    assert a_fallback_res.burden_state == "reserving_strict"
+    assert a_fallback_res.allow_strict_bench is False
+    assert "external_agx_util:18.5%" in a_fallback_res.reasons
+    assert "quiescent" not in a_fallback_res.reasons
+
+    # 4. Case normalization and None-coalesced from_dict do not falsely trigger pressure
+    from_none = HostBurdenSample.from_dict(
+        {
+            "timestamp": 1700000000.0,
+            "free_uma_gb": 30.0,
+            "total_mem_gb": 48.0,
+            "vm_pressure": None,
+            "thermal_state": None,
+        }
+    )
+    assert assess_host_burden(from_none).burden_state == "idle"
+    assert (
+        assess_host_burden(_healthy_sample(vm_pressure="NORMAL", thermal_state="NOMINAL")).burden_state
+        == "idle"
+    )
+    a_warn_upper = assess_host_burden(_healthy_sample(vm_pressure="WARNING"))
+    assert a_warn_upper.burden_state == "pressured"
+    assert "vm_pressure:warning" in a_warn_upper.reasons
+
+
 # ---------------------------------------------------------------------------
 # 5. IdleEvictHttpHook Loopback HTTP Mock Tests (Critical P1-5 Verification)
 # ---------------------------------------------------------------------------
@@ -1063,6 +1296,114 @@ def test_eviction_connection_refused_and_error_handling() -> None:
     res_scheme = hook_tolerant.evict("file:///etc/passwd", timeout_sec=0.5)
     assert res_scheme.ok is False
     assert res_scheme.reason == "invalid_url"
+
+    # Invalid URL / port / hostname / query / fragment / whitespace / control chars
+    for bad_url in (
+        "http://127.0.0.1:badport",
+        "http://:8080",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:8080?x=1",
+        "http://127.0.0.1:8080#frag",
+        "http://127.0.0.1:8080/foo bar",
+        "http://127.0.0.1:8080\r\n",
+    ):
+        res_u = hook_tolerant.evict(bad_url, timeout_sec=0.5)
+        assert res_u.ok is False, f"Expected failure for {bad_url!r}"
+        assert res_u.reason == "invalid_url", f"Unexpected reason for {bad_url!r}: {res_u.reason}"
+
+
+def test_eviction_malformed_http_tls_mismatch_and_empty_state_fallback() -> None:
+    hook = IdleEvictHttpHook(http_timeout_sec=0.5, poll_interval_sec=0.02, ignore_unreachable=True)
+
+    # 1. Raw loopback TCP server emitting malformed HTTP status line -> BadStatusLine caught
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(4)
+    bad_port = int(srv_sock.getsockname()[1])
+    stop_evt = threading.Event()
+
+    def _serve_garbage() -> None:
+        srv_sock.settimeout(0.1)
+        while not stop_evt.is_set():
+            try:
+                conn, _ = srv_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    conn.settimeout(0.2)
+                    conn.recv(1024)
+                except OSError:
+                    pass
+                try:
+                    conn.sendall(b"NOT_HTTP_GARBAGE\r\n\r\n")
+                except OSError:
+                    pass
+
+    t = threading.Thread(target=_serve_garbage, daemon=True)
+    t.start()
+    try:
+        bad_url = f"http://127.0.0.1:{bad_port}"
+        res_bad = hook.evict(bad_url, timeout_sec=1.0)
+        assert res_bad.ok is False
+        assert res_bad.reason == "invalid_response"
+        assert hook.get_lifecycle(bad_url) is None
+    finally:
+        stop_evt.set()
+        srv_sock.close()
+        t.join(timeout=2.0)
+
+    # 2. Non-ECONNREFUSED URLError (e.g. TLS mismatch against plain HTTP server) MUST fail closed
+    #    even when ignore_unreachable=True!
+    with _MockLifecycleServer(
+        [(200, {"evicted": True, "lifecycle": {"state": "UNLOADED", "active_requests": 0}})]
+    ) as plain_srv:
+        tls_url = plain_srv.url.replace("http://", "https://", 1)
+        res_tls = hook.evict(tls_url, timeout_sec=1.0, ignore_unreachable=True)
+        assert res_tls.ok is False
+        assert res_tls.state == "UNREACHABLE"
+        assert res_tls.reason == "server_unreachable"
+
+    # Explicit non-refused URLError(SSLError) & ConnectionResetError also fail closed
+    for err in (
+        urllib.error.URLError(ssl.SSLError("WRONG_VERSION_NUMBER")),
+        ConnectionResetError("peer reset"),
+    ):
+        hook_err = IdleEvictHttpHook(http_timeout_sec=0.5, ignore_unreachable=True)
+
+        def _raise_err(*_args: Any, _exc: BaseException = err, **_kwargs: Any) -> Any:
+            raise _exc
+
+        hook_err._request_json = _raise_err  # type: ignore[method-assign]
+        res_err = hook_err.evict("http://127.0.0.1:8080", timeout_sec=0.5, ignore_unreachable=True)
+        assert res_err.ok is False
+        assert res_err.reason == "server_unreachable"
+
+    # Explicit http.client.BadStatusLine via _request_json -> invalid_response & get_lifecycle -> None
+    hook_bsl = IdleEvictHttpHook(http_timeout_sec=0.5, ignore_unreachable=True)
+
+    def _raise_bsl(*_args: Any, **_kwargs: Any) -> Any:
+        raise http.client.BadStatusLine("GARBAGE")
+
+    hook_bsl._request_json = _raise_bsl  # type: ignore[method-assign]
+    res_bsl = hook_bsl.evict("http://127.0.0.1:8080", timeout_sec=0.5)
+    assert res_bsl.ok is False
+    assert res_bsl.reason == "invalid_response"
+    assert hook_bsl.get_lifecycle("http://127.0.0.1:8080") is None
+
+    # 3. Empty string state ("") triggers GET /v1/lifecycle fallback
+    with _MockLifecycleServer(
+        post_responses=[(200, {"evicted": True, "lifecycle": {"state": "", "active_requests": 0}})],
+        get_response=(200, {"lifecycle": {"state": "UNLOADED", "active_requests": 0}}),
+    ) as srv_empty:
+        res_empty = hook.evict(srv_empty.url, timeout_sec=1.0)
+        assert res_empty.ok is True
+        assert res_empty.state == "UNLOADED"
+        assert srv_empty.get_calls == 1
 
 
 def test_eviction_503_retry_state_check_and_evict_all() -> None:
