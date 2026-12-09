@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -18,6 +19,7 @@ import threading
 import time
 from typing import Any
 import uuid
+import weakref
 
 from .models import (
     ACTIVE_JOB_STATES,
@@ -183,6 +185,39 @@ def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
     return "locked" in msg or "busy" in msg
 
 
+def _close_quietly(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
+class _ThreadConn:
+    """Weak-referenceable holder closing its SQLite connection on GC or explicit close()."""
+
+    __slots__ = ("conn", "_finalizer", "__weakref__")
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn: sqlite3.Connection = conn
+        self._finalizer = weakref.finalize(self, _close_quietly, conn)
+
+    @property
+    def alive(self) -> bool:
+        return self._finalizer.alive
+
+    def close(self) -> None:
+        self._finalizer()
+
+
+def _validate_lease_ttl(lease_ttl_sec: Any) -> float:
+    if isinstance(lease_ttl_sec, bool) or not isinstance(lease_ttl_sec, (int, float)):
+        raise ValidationError("lease_ttl_sec must be a finite number > 0")
+    ttl = float(lease_ttl_sec)
+    if not math.isfinite(ttl) or ttl <= 0.0:
+        raise ValidationError("lease_ttl_sec must be a finite number > 0")
+    return ttl
+
+
 def _canonical_db_path(db_path: str | Path) -> str:
     raw = str(db_path)
     if raw == ":memory:":
@@ -201,8 +236,8 @@ class StateStore:
         self._is_memory: bool = self.db_path == ":memory:"
         self._lock = threading.RLock()
         self._local = threading.local()
-        self._connections: set[sqlite3.Connection] = set()
-        self._shared_mem_conn: sqlite3.Connection | None = None
+        self._connections: weakref.WeakSet[_ThreadConn] = weakref.WeakSet()
+        self._shared_mem_conn: _ThreadConn | None = None
         self._tx_depth: int = 0
         self._closed: bool = False
         self._init_database()
@@ -216,13 +251,14 @@ class StateStore:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            for conn in list(self._connections):
-                try:
-                    conn.close()
-                except sqlite3.Error:
-                    pass
+            for holder in list(self._connections):
+                holder.close()
             self._connections.clear()
-            self._shared_mem_conn = None
+            if self._shared_mem_conn is not None:
+                self._shared_mem_conn.close()
+                self._shared_mem_conn = None
+            if hasattr(self._local, "holder"):
+                delattr(self._local, "holder")
 
     def _open_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -242,17 +278,25 @@ class StateStore:
             raise RuntimeError("StateStore is closed")
         if self._is_memory:
             with self._lock:
-                if self._shared_mem_conn is None:
-                    self._shared_mem_conn = self._open_connection()
-                    self._connections.add(self._shared_mem_conn)
-                return self._shared_mem_conn
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is None:
+                if self._closed:
+                    raise RuntimeError("StateStore is closed")
+                if self._shared_mem_conn is None or not self._shared_mem_conn.alive:
+                    holder = _ThreadConn(self._open_connection())
+                    self._shared_mem_conn = holder
+                    self._connections.add(holder)
+                return self._shared_mem_conn.conn
+        holder: _ThreadConn | None = getattr(self._local, "holder", None)
+        if holder is None or not holder.alive:
             conn = self._open_connection()
-            self._local.conn = conn
+            new_holder = _ThreadConn(conn)
             with self._lock:
-                self._connections.add(conn)
-        return conn
+                if self._closed:
+                    new_holder.close()
+                    raise RuntimeError("StateStore is closed")
+                self._connections.add(new_holder)
+                self._local.holder = new_holder
+            return conn
+        return holder.conn
 
     def _init_database(self) -> None:
         with self._lock:
@@ -340,7 +384,26 @@ class StateStore:
             else:
                 self._tx_depth -= 1
                 if outermost:
-                    conn.execute("COMMIT;")
+                    max_commit_attempts = 12
+                    for attempt in range(max_commit_attempts):
+                        try:
+                            conn.execute("COMMIT;")
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if _is_busy_error(exc) and attempt + 1 < max_commit_attempts:
+                                time.sleep(min(0.05, 0.004 * (attempt + 1)))
+                                continue
+                            try:
+                                conn.execute("ROLLBACK;")
+                            except sqlite3.Error:
+                                pass
+                            raise
+                        except BaseException:
+                            try:
+                                conn.execute("ROLLBACK;")
+                            except sqlite3.Error:
+                                pass
+                            raise
 
     def _read_execute(
         self,
@@ -537,9 +600,9 @@ class StateStore:
             cfg_dict = node.config.to_dict()
             for key, val in updates.items():
                 if key == "status":
-                    if str(val) not in VALID_NODE_STATUSES:
+                    if not isinstance(val, str) or val not in VALID_NODE_STATUSES:
                         raise ValidationError(f"invalid node status {val!r}")
-                    new_status = str(val)
+                    new_status = val
                 else:
                     cfg_dict[key] = val
 
@@ -797,8 +860,7 @@ class StateStore:
         *,
         telemetry: NodeTelemetry | None = None,
     ) -> ClaimResult:
-        if lease_ttl_sec <= 0.0:
-            raise ValidationError("lease_ttl_sec must be > 0")
+        ttl_sec = _validate_lease_ttl(lease_ttl_sec)
         ts = float(now if now is not None else time.time())
         sched: SchedulingPolicy = policy if policy is not None else BoPFAgedSJFPolicy()
 
@@ -823,13 +885,21 @@ class StateStore:
                     (json.dumps(telemetry.to_dict(), sort_keys=True), ts, node_id),
                 )
 
-            # Clear stale strict reservation if that job is no longer queued.
+            # Clear stale strict reservation if that job is no longer queued/ready now.
             if node.reserved_strict_job_id is not None:
                 res_row = tx.execute(
-                    "SELECT state FROM jobs WHERE job_id = ?",
+                    "SELECT state, not_before FROM jobs WHERE job_id = ?",
                     (node.reserved_strict_job_id,),
                 ).fetchone()
-                if res_row is None or str(res_row["state"]) != str(JobState.QUEUED):
+                is_stale = (
+                    res_row is None
+                    or str(res_row["state"]) != str(JobState.QUEUED)
+                    or (
+                        res_row["not_before"] is not None
+                        and float(res_row["not_before"]) > ts
+                    )
+                )
+                if is_stale:
                     node.reserved_strict_job_id = None
                     tx.execute(
                         "UPDATE nodes SET reserved_strict_job_id = NULL WHERE node_id = ?",
@@ -864,6 +934,28 @@ class StateStore:
                 ts,
             )
 
+            # If a strict reservation is held yet the reserved job can neither be admitted
+            # nor still needs strict drain (e.g. its queue was paused or node state changed),
+            # clear the stale reservation and re-run selection once so eligible jobs proceed.
+            if (
+                node.reserved_strict_job_id is not None
+                and selection.selected_job is None
+                and not selection.needs_strict_drain
+            ):
+                node.reserved_strict_job_id = None
+                tx.execute(
+                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE node_id = ?",
+                    (node_id,),
+                )
+                selection = sched.select_next_job(
+                    node,
+                    queues,
+                    queued_jobs,
+                    active_on_node,
+                    all_active,
+                    ts,
+                )
+
             if selection.needs_strict_drain and selection.reserved_job is not None:
                 tx.execute(
                     "UPDATE nodes SET reserved_strict_job_id = ? WHERE node_id = ?",
@@ -887,7 +979,7 @@ class StateStore:
             claimed = selection.selected_job
             new_token = claimed.fencing_token + 1
             new_attempts = claimed.attempts + 1
-            lease_expires = ts + float(lease_ttl_sec)
+            lease_expires = ts + ttl_sec
 
             tx.execute(
                 """
@@ -914,11 +1006,12 @@ class StateStore:
                 ),
             )
 
-            if node.reserved_strict_job_id == claimed.job_id:
-                tx.execute(
-                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE node_id = ?",
-                    (node_id,),
-                )
+            # Unconditionally clear any strict reservation referencing the claimed job
+            # across all nodes (including sibling nodes).
+            tx.execute(
+                "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                (claimed.job_id,),
+            )
 
             # Persist exact BoPF jumps_suffered for eligible older same-queue waiters.
             if selection.jumped_job_ids:
@@ -991,8 +1084,7 @@ class StateStore:
         now: float | None = None,
         lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
     ) -> dict[str, Any]:
-        if lease_ttl_sec <= 0.0:
-            raise ValidationError("lease_ttl_sec must be > 0")
+        ttl_sec = _validate_lease_ttl(lease_ttl_sec)
         ts = float(now if now is not None else time.time())
 
         with self._write_tx() as tx:
@@ -1002,7 +1094,7 @@ class StateStore:
             job = self._row_to_job(row)
             self._assert_fencing(job, node_id, fencing_token, ts, check_expiry=True)
 
-            new_expiry = ts + float(lease_ttl_sec)
+            new_expiry = ts + ttl_sec
             tx.execute(
                 "UPDATE jobs SET lease_expires_at = ? WHERE job_id = ?",
                 (new_expiry, job_id),
@@ -1025,7 +1117,9 @@ class StateStore:
 
         Used when an agent hits BlockingIOError on a non-blocking legacy flock so
         sibling nodes can claim the job immediately while the old fencing token
-        remains permanently invalidated.
+        remains permanently invalidated. If cancellation was already requested
+        for the job, transitions directly to CANCELLED and cascades dependents
+        instead of resurrecting it.
         """
         ts = float(now if now is not None else time.time())
         with self._write_tx() as tx:
@@ -1035,28 +1129,59 @@ class StateStore:
             job = self._row_to_job(row)
             self._assert_fencing(job, node_id, fencing_token, ts, check_expiry=False)
 
-            restored_attempts = max(0, job.attempts - 1)
             next_token = job.fencing_token + 1
-            tx.execute(
-                """
-                UPDATE jobs
-                SET state = ?,
-                    node_id = NULL,
-                    started_at = NULL,
-                    lease_expires_at = NULL,
-                    attempts = ?,
-                    fencing_token = ?,
-                    failure_reason = ?
-                WHERE job_id = ?
-                """,
-                (
-                    str(JobState.QUEUED),
-                    restored_attempts,
-                    next_token,
-                    reason,
-                    job_id,
-                ),
-            )
+            if job.cancel_requested:
+                final_reason = job.failure_reason or reason or "cancelled"
+                tx.execute(
+                    """
+                    UPDATE jobs
+                    SET state = ?,
+                        node_id = NULL,
+                        finished_at = ?,
+                        lease_expires_at = NULL,
+                        fencing_token = ?,
+                        failure_reason = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        str(JobState.CANCELLED),
+                        ts,
+                        next_token,
+                        final_reason,
+                        job_id,
+                    ),
+                )
+                tx.execute(
+                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                    (job_id,),
+                )
+                self._resolve_dependents_locked(tx, job_id, JobState.CANCELLED, ts)
+            else:
+                restored_attempts = max(0, job.attempts - 1)
+                tx.execute(
+                    """
+                    UPDATE jobs
+                    SET state = ?,
+                        node_id = NULL,
+                        started_at = NULL,
+                        lease_expires_at = NULL,
+                        attempts = ?,
+                        fencing_token = ?,
+                        failure_reason = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        str(JobState.QUEUED),
+                        restored_attempts,
+                        next_token,
+                        reason,
+                        job_id,
+                    ),
+                )
+                tx.execute(
+                    "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                    (job_id,),
+                )
             updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             assert updated is not None
             return self._row_to_job(updated)
@@ -1335,17 +1460,18 @@ class StateStore:
                 if updated is not None:
                     affected.append(self._row_to_job(updated))
 
-            # Clear any strict reservation whose job is no longer queued.
+            # Clear any strict reservation whose job is no longer queued/ready now.
             tx.execute(
                 """
                 UPDATE nodes
                 SET reserved_strict_job_id = NULL
                 WHERE reserved_strict_job_id IS NOT NULL
                   AND reserved_strict_job_id NOT IN (
-                      SELECT job_id FROM jobs WHERE state = ?
+                      SELECT job_id FROM jobs
+                      WHERE state = ? AND (not_before IS NULL OR not_before <= ?)
                   )
                 """,
-                (str(JobState.QUEUED),),
+                (str(JobState.QUEUED), ts),
             )
 
         return affected
@@ -1410,6 +1536,10 @@ class StateStore:
                     new_jumps,
                     job_id,
                 ),
+            )
+            tx.execute(
+                "UPDATE nodes SET reserved_strict_job_id = NULL WHERE reserved_strict_job_id = ?",
+                (job_id,),
             )
             updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
             assert updated is not None
@@ -1540,7 +1670,17 @@ class StateStore:
                 "SELECT * FROM jobs WHERE state = ?", (str(JobState.RUNNING),)
             )
             active_jobs = [self._row_to_job(r) for r in active_rows]
-            queued_jobs = [j for j in jobs if j.state == JobState.QUEUED]
+            if queue is not None:
+                queued_rows = self._read_execute(
+                    "SELECT * FROM jobs WHERE state = ? AND queue = ?",
+                    (str(JobState.QUEUED), queue),
+                )
+            else:
+                queued_rows = self._read_execute(
+                    "SELECT * FROM jobs WHERE state = ?",
+                    (str(JobState.QUEUED),),
+                )
+            queued_jobs = [self._row_to_job(r) for r in queued_rows]
             rankings = sched.explain_ranking(
                 queued_jobs,
                 {q.name: q for q in queues},
@@ -1575,7 +1715,8 @@ class StateStore:
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(bundle_id) DO UPDATE SET
                     sha256 = excluded.sha256,
-                    size_bytes = excluded.size_bytes
+                    size_bytes = excluded.size_bytes,
+                    created_at = excluded.created_at
                 """,
                 (bundle_id, sha256, int(size_bytes), ts),
             )
@@ -1601,6 +1742,22 @@ class StateStore:
             "created_at": float(r["created_at"]),
         }
 
+    @staticmethod
+    def _is_bundle_active_locked(tx: sqlite3.Connection, bundle_id: str) -> bool:
+        placeholders = ",".join("?" for _ in ACTIVE_JOB_STATES)
+        rows = tx.execute(
+            f"SELECT spec_json FROM jobs WHERE state IN ({placeholders})",
+            tuple(str(s) for s in ACTIVE_JOB_STATES),
+        ).fetchall()
+        for r in rows:
+            try:
+                spec_d = json.loads(r["spec_json"])
+                if spec_d.get("bundle_id") == bundle_id:
+                    return True
+            except (ValueError, TypeError):
+                continue
+        return False
+
     def gc_completed_artifacts(
         self,
         storage_dir: str | Path,
@@ -1611,6 +1768,9 @@ class StateStore:
         """Prune completed job logs, artifacts, and unreferenced bundles (K11).
 
         Never deletes files belonging to active (pending, queued, running) jobs.
+        Scans disk before querying SQLite, protects fresh unlinked entries under
+        a 60s grace period, and re-verifies bundle liveness under the store lock
+        immediately prior to deleting each bundle file + metadata row.
         """
         root = Path(storage_dir)
         if not root.exists():
@@ -1624,8 +1784,51 @@ class StateStore:
         ts = float(now if now is not None else time.time())
         cutoff_ts = ts - max(0.0, float(retention_days)) * 86400.0
         max_bytes = int(max(0.0, float(max_total_mib)) * 1024 * 1024)
+        unlinked_grace_sec = 60.0
 
-        # Read active job IDs, referenced active bundle IDs, and finished timestamps.
+        def _entry_size_and_mtime(p: Path) -> tuple[int, float]:
+            if p.is_file() or p.is_symlink():
+                try:
+                    st = p.stat()
+                    return st.st_size, st.st_mtime
+                except OSError:
+                    return 0, ts
+            total = 0
+            try:
+                max_mtime = p.stat().st_mtime
+            except OSError:
+                max_mtime = ts
+            for child in p.rglob("*"):
+                try:
+                    cst = child.stat()
+                    if cst.st_mtime > max_mtime:
+                        max_mtime = cst.st_mtime
+                    if child.is_file():
+                        total += cst.st_size
+                except OSError:
+                    pass
+            return total, max_mtime
+
+        def _item_id_from_name(name: str) -> str:
+            for suffix in (".tar.gz", ".tgz", ".log", ".json", ".txt"):
+                if name.endswith(suffix):
+                    return name[: -len(suffix)]
+            return name
+
+        # 1. Scan disk entries FIRST (before querying SQLite) so concurrently
+        #    created active jobs/bundles cannot appear in the scan unseen by DB.
+        #    Tuple: (entry, kind, item_id, size_bytes, mtime)
+        scanned: list[tuple[Path, str, str, int, float]] = []
+        for kind in ("logs", "artifacts", "bundles"):
+            subdir = root / kind
+            if not subdir.is_dir():
+                continue
+            for entry in sorted(subdir.iterdir()):
+                item_id = _item_id_from_name(entry.name)
+                size, mtime = _entry_size_and_mtime(entry)
+                scanned.append((entry, kind, item_id, size, mtime))
+
+        # 2. Query SQLite active job IDs, referenced active bundle IDs, and timestamps.
         job_rows = self._read_execute(
             "SELECT job_id, state, finished_at, spec_json FROM jobs"
         )
@@ -1650,63 +1853,36 @@ class StateStore:
         bundle_rows = self._read_execute("SELECT bundle_id, created_at FROM bundles")
         bundle_times = {str(r["bundle_id"]): float(r["created_at"]) for r in bundle_rows}
 
-        def _entry_size(p: Path) -> int:
-            if p.is_file() or p.is_symlink():
-                try:
-                    return p.stat().st_size
-                except OSError:
-                    return 0
-            total = 0
-            for child in p.rglob("*"):
-                if child.is_file():
-                    try:
-                        total += child.stat().st_size
-                    except OSError:
-                        pass
-            return total
-
-        def _item_id_from_name(name: str) -> str:
-            for suffix in (".tar.gz", ".tgz", ".log", ".json", ".txt"):
-                if name.endswith(suffix):
-                    return name[: -len(suffix)]
-            return name
-
-        # Tuple: (sort_ts, size_bytes, path, kind, item_id)
-        deletable: list[tuple[float, int, Path, str, str]] = []
+        # Tuple: (sort_ts, size_bytes, path, kind, item_id, observed_bundle_ts)
+        deletable: list[tuple[float, int, Path, str, str, float | None]] = []
         protected_bytes = 0
 
-        for kind in ("logs", "artifacts", "bundles"):
-            subdir = root / kind
-            if not subdir.is_dir():
-                continue
-            for entry in sorted(subdir.iterdir()):
-                item_id = _item_id_from_name(entry.name)
-                size = _entry_size(entry)
-                is_active = (
-                    item_id in active_bundle_ids
-                    if kind == "bundles"
-                    else item_id in active_job_ids
-                )
-                if is_active:
+        for entry, kind, item_id, size, mtime in scanned:
+            if kind == "bundles":
+                if item_id in active_bundle_ids:
                     protected_bytes += size
                     continue
-
-                try:
-                    mtime = entry.stat().st_mtime
-                except OSError:
-                    mtime = ts
-
-                if kind == "bundles":
-                    sort_ts = bundle_times.get(item_id, mtime)
-                else:
-                    sort_ts = finished_times.get(item_id, mtime)
-                deletable.append((sort_ts, size, entry, kind, item_id))
+                obs_bundle_ts = bundle_times.get(item_id)
+                if obs_bundle_ts is None and (ts - mtime) < unlinked_grace_sec:
+                    protected_bytes += size
+                    continue
+                sort_ts = obs_bundle_ts if obs_bundle_ts is not None else mtime
+                deletable.append((sort_ts, size, entry, kind, item_id, obs_bundle_ts))
+            else:
+                if item_id in active_job_ids:
+                    protected_bytes += size
+                    continue
+                finished_ts = finished_times.get(item_id)
+                if finished_ts is None and (ts - mtime) < unlinked_grace_sec:
+                    protected_bytes += size
+                    continue
+                sort_ts = finished_ts if finished_ts is not None else mtime
+                deletable.append((sort_ts, size, entry, kind, item_id, None))
 
         deletable.sort(key=lambda item: (item[0], str(item[2])))
         total_bytes = protected_bytes + sum(item[1] for item in deletable)
         freed_bytes = 0
         deleted_paths: list[str] = []
-        deleted_bundle_ids: list[str] = []
 
         def _remove_entry(path: Path) -> bool:
             try:
@@ -1720,18 +1896,42 @@ class StateStore:
             except OSError:
                 return False
 
-        remaining_deletable: list[tuple[float, int, Path, str, str]] = []
+        def _delete_candidate(
+            entry: Path,
+            kind: str,
+            item_id: str,
+            observed_bundle_ts: float | None,
+        ) -> bool:
+            if kind == "bundles":
+                # Re-verify bundle liveness and created_at under self._lock before
+                # deleting the file and its DB metadata row atomically.
+                with self._write_tx() as tx:
+                    if self._is_bundle_active_locked(tx, item_id):
+                        return False
+                    b_row = tx.execute(
+                        "SELECT created_at FROM bundles WHERE bundle_id = ?",
+                        (item_id,),
+                    ).fetchone()
+                    if b_row is not None:
+                        live_created = float(b_row["created_at"])
+                        if observed_bundle_ts is None or live_created > observed_bundle_ts:
+                            return False
+                    if not _remove_entry(entry):
+                        return False
+                    tx.execute("DELETE FROM bundles WHERE bundle_id = ?", (item_id,))
+                    return True
+            return _remove_entry(entry)
+
+        remaining_deletable: list[tuple[float, int, Path, str, str, float | None]] = []
 
         # Pass 1: Retention days expiry.
         for item in deletable:
-            sort_ts, size, entry, kind, item_id = item
+            sort_ts, size, entry, kind, item_id, obs_bundle_ts = item
             if sort_ts < cutoff_ts:
-                if _remove_entry(entry):
+                if _delete_candidate(entry, kind, item_id, obs_bundle_ts):
                     freed_bytes += size
                     total_bytes -= size
                     deleted_paths.append(str(entry))
-                    if kind == "bundles":
-                        deleted_bundle_ids.append(item_id)
             else:
                 remaining_deletable.append(item)
 
@@ -1739,20 +1939,11 @@ class StateStore:
         for item in remaining_deletable:
             if total_bytes <= max_bytes:
                 break
-            _, size, entry, kind, item_id = item
-            if _remove_entry(entry):
+            _, size, entry, kind, item_id, obs_bundle_ts = item
+            if _delete_candidate(entry, kind, item_id, obs_bundle_ts):
                 freed_bytes += size
                 total_bytes -= size
                 deleted_paths.append(str(entry))
-                if kind == "bundles":
-                    deleted_bundle_ids.append(item_id)
-
-        if deleted_bundle_ids:
-            with self._write_tx() as tx:
-                tx.executemany(
-                    "DELETE FROM bundles WHERE bundle_id = ?",
-                    [(bid,) for bid in deleted_bundle_ids],
-                )
 
         return {
             "deleted_items": len(deleted_paths),

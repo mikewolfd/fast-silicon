@@ -8,9 +8,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import math
 from typing import Any, Protocol, runtime_checkable
 
 from .models import (
+    JobReceipt,
     JobRecord,
     JobSpec,
     JobState,
@@ -251,6 +253,46 @@ def error_from_http(
 # ---------------------------------------------------------------------------
 
 
+def _wire_bool(value: Any, field_name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ValidationError(f"{field_name} must be a boolean, got {value!r}")
+
+
+def _wire_float(
+    value: Any,
+    field_name: str,
+    *,
+    allow_none: bool = False,
+) -> float | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ValidationError(f"{field_name} must be a finite number, got None")
+    if isinstance(value, bool):
+        raise ValidationError(f"{field_name} must be a finite number, got boolean {value!r}")
+    try:
+        res = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{field_name} must be a valid number, got {value!r}") from exc
+    if not math.isfinite(res):
+        raise ValidationError(f"{field_name} must be a finite number, got {value!r}")
+    return res
+
+
+def _wire_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or value is None:
+        raise ValidationError(f"{field_name} must be an integer, got {value!r}")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValidationError(f"{field_name} must be an integer, got {value!r}")
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{field_name} must be a valid integer, got {value!r}") from exc
+
+
 @dataclass
 class ClaimResult:
     """Response payload for ``POST /v1/jobs/claim`` and ``StateStore.claim_next_job``."""
@@ -272,17 +314,26 @@ class ClaimResult:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ClaimResult:
+        if not isinstance(data, Mapping):
+            raise ValidationError("ClaimResult payload must be a mapping")
         raw_job = data.get("job")
-        job = (
-            raw_job
-            if isinstance(raw_job, JobRecord)
-            else (JobRecord.from_dict(raw_job) if isinstance(raw_job, Mapping) else None)
-        )
+        if raw_job is None:
+            job = None
+        elif isinstance(raw_job, JobRecord):
+            job = raw_job
+        elif isinstance(raw_job, Mapping):
+            job = JobRecord.from_dict(raw_job)
+        else:
+            raise ValidationError("ClaimResult.job must be a mapping or None")
+        retry_after = _wire_float(data.get("retry_after_sec", 1.0), "retry_after_sec")
+        assert retry_after is not None
         return cls(
             job=job,
-            needs_strict_drain=bool(data.get("needs_strict_drain", False)),
+            needs_strict_drain=_wire_bool(
+                data.get("needs_strict_drain", False), "needs_strict_drain"
+            ),
             reserved_job_id=data.get("reserved_job_id"),
-            retry_after_sec=float(data.get("retry_after_sec", 1.0)),
+            retry_after_sec=retry_after,
             reason=str(data.get("reason", "")),
         )
 
@@ -310,13 +361,15 @@ class LeaseHeartbeatResult:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LeaseHeartbeatResult:
+        if not isinstance(data, Mapping):
+            raise ValidationError("LeaseHeartbeatResult payload must be a mapping")
         return cls(
-            abort=bool(data.get("abort", False)),
-            cancel_requested=bool(data.get("cancel_requested", False)),
-            lease_expires_at=(
-                float(data["lease_expires_at"])
-                if data.get("lease_expires_at") is not None
-                else None
+            abort=_wire_bool(data.get("abort", False), "abort"),
+            cancel_requested=_wire_bool(
+                data.get("cancel_requested", False), "cancel_requested"
+            ),
+            lease_expires_at=_wire_float(
+                data.get("lease_expires_at"), "lease_expires_at", allow_none=True
             ),
             reason=str(data.get("reason", "")),
         )
@@ -343,12 +396,14 @@ class LogChunk:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LogChunk:
+        if not isinstance(data, Mapping):
+            raise ValidationError("LogChunk payload must be a mapping")
         return cls(
-            offset=int(data.get("offset", 0)),
-            next_offset=int(data.get("next_offset", 0)),
+            offset=_wire_int(data.get("offset", 0), "offset"),
+            next_offset=_wire_int(data.get("next_offset", 0), "next_offset"),
             data=str(data.get("data", "")),
-            eof=bool(data.get("eof", False)),
-            truncated=bool(data.get("truncated", False)),
+            eof=_wire_bool(data.get("eof", False), "eof"),
+            truncated=_wire_bool(data.get("truncated", False), "truncated"),
         )
 
 
@@ -373,21 +428,42 @@ class ClusterStatus:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ClusterStatus:
+        if not isinstance(data, Mapping):
+            raise ValidationError("ClusterStatus payload must be a mapping")
+        raw_nodes = data.get("nodes", [])
+        raw_queues = data.get("queues", [])
+        raw_jobs = data.get("jobs", [])
+        raw_rankings = data.get("rankings", [])
+        if not isinstance(raw_nodes, (list, tuple)):
+            raise ValidationError("ClusterStatus.nodes must be a list")
+        if not isinstance(raw_queues, (list, tuple)):
+            raise ValidationError("ClusterStatus.queues must be a list")
+        if not isinstance(raw_jobs, (list, tuple)):
+            raise ValidationError("ClusterStatus.jobs must be a list")
+        if not isinstance(raw_rankings, (list, tuple)):
+            raise ValidationError("ClusterStatus.rankings must be a list")
+        rankings: list[dict[str, Any]] = []
+        for r in raw_rankings:
+            if not isinstance(r, Mapping):
+                raise ValidationError("ClusterStatus.rankings entries must be mappings")
+            rankings.append(dict(r))
+        server_time = _wire_float(data.get("server_time", 0.0), "server_time")
+        assert server_time is not None
         return cls(
             nodes=[
                 n if isinstance(n, NodeRecord) else NodeRecord.from_dict(n)
-                for n in data.get("nodes", [])
+                for n in raw_nodes
             ],
             queues=[
                 q if isinstance(q, QueueConfig) else QueueConfig.from_dict(q)
-                for q in data.get("queues", [])
+                for q in raw_queues
             ],
             jobs=[
                 j if isinstance(j, JobRecord) else JobRecord.from_dict(j)
-                for j in data.get("jobs", [])
+                for j in raw_jobs
             ],
-            rankings=[dict(r) for r in data.get("rankings", [])],
-            server_time=float(data.get("server_time", 0.0)),
+            rankings=rankings,
+            server_time=server_time,
         )
 
 
@@ -541,7 +617,7 @@ class CoordinatorClient(Protocol):
         state: JobState | str,
         exit_code: int | None = None,
         failure_reason: str | None = None,
-        receipt: dict[str, Any] | None = None,
+        receipt: dict[str, Any] | JobReceipt | None = None,
         artifact_ids: list[str] | None = None,
     ) -> JobRecord:
         """POST /v1/jobs/{job_id}/complete."""

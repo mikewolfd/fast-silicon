@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import gc
+import inspect
 import json
 import os
 from pathlib import Path
@@ -1361,4 +1363,729 @@ def test_store_crud_fencing_artifacts_and_readonly_status(tmp_path: Path) -> Non
         assert store.get_job("j1").state == JobState.RUNNING
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Regression Tests for Blind Code Reviewer Findings (P0-1 through P2-9)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_thread_conn_cleanup_on_exit_and_close_race(tmp_path: Path) -> None:
+    """Exited worker threads must release and close their SQLite connections on GC."""
+    store = StateStore(tmp_path / "conn_leak.db")
+    captured_conns: list[sqlite3.Connection] = []
+    cap_lock = threading.Lock()
+    try:
+        def worker() -> None:
+            queues = store.list_queues()
+            assert len(queues) >= 3
+            holder = getattr(store._local, "holder", None)
+            assert holder is not None
+            with cap_lock:
+                captured_conns.append(holder.conn)
+
+        threads = [threading.Thread(target=worker) for _ in range(30)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+        del threads
+        gc.collect()
+
+        # Only the main thread's connection (<= 1) should remain tracked, NOT 31!
+        assert len(store._connections) <= 1
+        assert len(captured_conns) == 30
+        # Every worker thread's SQLite connection must actually have been closed by finalize.
+        for conn in captured_conns:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+    finally:
+        store.close()
+
+    assert len(store._connections) == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        store.list_queues()
+
+    # Verify close() race: if store closes after _open_connection() and before lock registration,
+    # the newly opened connection is closed immediately and RuntimeError is raised.
+    store2 = StateStore(tmp_path / "conn_race.db")
+    opened_in_race: list[sqlite3.Connection] = []
+    orig_open = store2._open_connection
+
+    def racing_open() -> sqlite3.Connection:
+        c = orig_open()
+        opened_in_race.append(c)
+        store2.close()
+        return c
+
+    store2._open_connection = racing_open  # type: ignore[method-assign]
+    err_holder: list[BaseException] = []
+
+    def racing_worker() -> None:
+        try:
+            store2.list_queues()
+        except BaseException as exc:
+            err_holder.append(exc)
+
+    t = threading.Thread(target=racing_worker)
+    t.start()
+    t.join(timeout=5.0)
+    assert len(err_holder) == 1 and isinstance(err_holder[0], RuntimeError)
+    assert len(opened_in_race) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened_in_race[0].execute("SELECT 1")
+    assert len(store2._connections) == 0
+
+
+def test_p1_2_stale_strict_reservation_cleared_on_pause_claim_tune_and_not_before(
+    tmp_path: Path,
+) -> None:
+    """Paused gpu queue, sibling claim, tune_job, and future not_before clear strict reservations."""
+    store = StateStore(tmp_path / "stale_res.db")
+    try:
+        store.register_node(
+            "m4-a",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=10.0,
+        )
+        store.register_node(
+            "m4-b",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=10.0,
+        )
+        # c1 running on m4-a; b1 (strict) and c2 (cpu) queued.
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "c1.py"], cpu_cores=2, mem_gb=2.0),
+            job_id="c1",
+            now=10.0,
+        )
+        c1_claim = store.claim_next_job("m4-a", now=11.0)
+        assert c1_claim.job is not None and c1_claim.job.job_id == "c1"
+
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "b1.py"], mem_gb=8.0),
+            job_id="b1",
+            now=12.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "c2.py"], cpu_cores=2, mem_gb=2.0),
+            job_id="c2",
+            now=13.0,
+        )
+
+        # m4-a reserves b1 for strict drain.
+        drain_res = store.claim_next_job("m4-a", now=14.0)
+        assert drain_res.needs_strict_drain is True
+        assert drain_res.reserved_job_id == "b1"
+        assert store.get_node("m4-a").reserved_strict_job_id == "b1"
+
+        # Case 1: Pause gpu queue -> stale strict reservation MUST clear so c2 is admitted immediately!
+        store.update_queue("gpu", {"paused": True}, now=15.0)
+        c2_claim = store.claim_next_job("m4-a", now=16.0)
+        assert c2_claim.job is not None and c2_claim.job.job_id == "c2"
+        assert store.get_node("m4-a").reserved_strict_job_id is None
+
+        # Unpause gpu queue, finish c2, re-reserve b1 on m4-a (while c1 still runs).
+        store.update_queue("gpu", {"paused": False}, now=17.0)
+        store.complete_job("c2", "m4-a", c2_claim.job.fencing_token, JobState.SUCCEEDED, 0, now=18.0)
+        drain_res2 = store.claim_next_job("m4-a", now=19.0)
+        assert drain_res2.needs_strict_drain is True
+        assert store.get_node("m4-a").reserved_strict_job_id == "b1"
+
+        # Case 2: tune_job clears any node reservations pointing at b1.
+        store.tune_job("b1", {"priority": -5}, now=20.0)
+        assert store.get_node("m4-a").reserved_strict_job_id is None
+
+        # Re-reserve b1 on m4-a, then sibling m4-b claims b1 -> m4-a's reservation MUST clear too!
+        drain_res3 = store.claim_next_job("m4-a", now=21.0)
+        assert drain_res3.needs_strict_drain is True
+        assert store.get_node("m4-a").reserved_strict_job_id == "b1"
+        b1_on_b = store.claim_next_job("m4-b", now=22.0)
+        assert b1_on_b.job is not None and b1_on_b.job.job_id == "b1"
+        assert store.get_node("m4-a").reserved_strict_job_id is None
+
+        # Case 3: Reserved job with not_before > now is treated as stale.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH, ["python", "b2.py"], mem_gb=8.0, retries=1, retry_backoff_sec=50.0
+            ),
+            job_id="b2",
+            now=23.0,
+        )
+        store.complete_job("b1", "m4-b", b1_on_b.job.fencing_token, JobState.SUCCEEDED, 0, now=24.0)
+        # m4-a reserves b2 while c1 runs, then m4-b claims & fails b2 -> backoff not_before=76.0.
+        assert store.claim_next_job("m4-a", now=25.0).needs_strict_drain is True
+        b2_on_b = store.claim_next_job("m4-b", now=25.5)
+        assert b2_on_b.job is not None and b2_on_b.job.job_id == "b2"
+        store.complete_job("b2", "m4-b", b2_on_b.job.fencing_token, JobState.FAILED, 1, now=26.0)
+        assert store.get_job("b2").not_before == 76.0
+        # Force a stale reservation on m4-a for b2 and confirm claim_next_job clears it immediately.
+        with store._write_tx() as tx:
+            tx.execute("UPDATE nodes SET reserved_strict_job_id = 'b2' WHERE node_id = 'm4-a'")
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "c3.py"], cpu_cores=2, mem_gb=2.0),
+            job_id="c3",
+            now=27.0,
+        )
+        c3_claim = store.claim_next_job("m4-a", now=28.0)
+        assert c3_claim.job is not None and c3_claim.job.job_id == "c3"
+        assert store.get_node("m4-a").reserved_strict_job_id is None
+    finally:
+        store.close()
+
+
+def test_p1_3_release_claim_respects_cancel_requested_and_cascades_dag(tmp_path: Path) -> None:
+    """cancel_job + release_claim must transition to CANCELLED and cascade on_dep_fail='cancel'."""
+    store = StateStore(tmp_path / "release_cancel.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=100.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "parent.py"]),
+            job_id="parent",
+            now=100.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU, ["python", "child.py"], depends_on=["parent"], on_dep_fail="cancel"
+            ),
+            job_id="child-cancel",
+            now=100.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU, ["python", "cleanup.py"], depends_on=["parent"], on_dep_fail="run"
+            ),
+            job_id="child-run",
+            now=100.0,
+        )
+
+        claimed = store.claim_next_job("m4-pro", now=101.0)
+        assert claimed.job is not None and claimed.job.job_id == "parent"
+        token = claimed.job.fencing_token
+
+        cancelling = store.cancel_job("parent", now=102.0, reason="operator_cancel")
+        assert cancelling.state == JobState.RUNNING
+        assert cancelling.cancel_requested is True
+
+        released = store.release_claim(
+            "parent", "m4-pro", token, reason="external_flock_busy", now=103.0
+        )
+        assert released.state == JobState.CANCELLED
+        assert released.finished_at == 103.0
+        assert released.node_id is None
+        assert released.lease_expires_at is None
+        assert released.fencing_token == token + 1
+        assert released.failure_reason == "operator_cancel"
+
+        # Dependents must cascade cleanly instead of staying pending forever.
+        assert store.get_job("child-cancel").state == JobState.DEP_FAILED
+        assert store.get_job("child-run").state == JobState.QUEUED
+
+        # Old token must remain permanently fenced off.
+        with pytest.raises(FencingAbortError):
+            store.renew_lease("parent", "m4-pro", token, now=104.0)
+    finally:
+        store.close()
+
+
+def test_p1_4_strict_bench_drains_ane_and_gpu_without_livelock(tmp_path: Path) -> None:
+    """Urgent exclusive_bench must set needs_strict_drain=True when ane_light or gpu_decode runs."""
+    policy = BoPFAgedSJFPolicy()
+    node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.BUSY_MANAGED,
+            free_uma_gb=30.0,
+            agx_util_pct=85.0,
+            swap_delta_10s_mib=0.0,
+        ),
+    )
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+
+    active_gpu = JobRecord(
+        job_id="gpu-running",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "dec.py"], mem_gb=6.0),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    active_ane = JobRecord(
+        job_id="ane-running",
+        spec=JobSpec.from_profile(Profile.ANE, ["python", "ocr.py"], mem_gb=0.8),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    urgent_bench = JobRecord(
+        job_id="bench-urgent",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], priority=-10, mem_gb=8.0),
+    )
+
+    # 1) Active gpu_decode (same gpu queue, max_concurrent=1, high managed AGX util):
+    #    urgent exclusive_bench MUST request strict drain rather than failing queue_max_concurrent.
+    dec_gpu = policy.can_node_admit(node, q_gpu, urgent_bench, [active_gpu])
+    assert dec_gpu.admitted is False
+    assert dec_gpu.needs_strict_drain is True
+    assert dec_gpu.reason == "strict_needs_drain"
+
+    # 2) Active ane_light (low AGX util): urgent exclusive_bench MUST request strict drain!
+    node_ane = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.BUSY_MANAGED,
+            free_uma_gb=35.0,
+            agx_util_pct=0.5,
+            swap_delta_10s_mib=0.0,
+        ),
+    )
+    dec_ane = policy.can_node_admit(node_ane, q_gpu, urgent_bench, [active_ane])
+    assert dec_ane.admitted is False
+    assert dec_ane.needs_strict_drain is True
+    assert dec_ane.reason == "strict_needs_drain"
+
+    # 3) End-to-end store test: while ane_light is active, urgent exclusive_bench prevents a
+    #    lower-priority gpu_decode from slipping ahead; and while gpu_decode is active, it prevents
+    #    ane_light from slipping ahead!
+    store = StateStore(tmp_path / "strict_livelock.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=10.0,
+        )
+        # Start an ane_light job.
+        store.submit_job(
+            JobSpec.from_profile(Profile.ANE, ["python", "ane1.py"], mem_gb=0.8),
+            job_id="ane-1",
+            now=10.0,
+        )
+        ane_claim = store.claim_next_job("m4-pro", now=11.0)
+        assert ane_claim.job is not None and ane_claim.job.job_id == "ane-1"
+
+        # Queue both urgent exclusive_bench and lower-priority gpu_decode.
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], priority=-10, mem_gb=8.0),
+            job_id="bench-1",
+            now=12.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "dec.py"], priority=0, mem_gb=6.0),
+            job_id="gpu-1",
+            now=12.5,
+        )
+
+        # Next claim MUST drain for bench-1 instead of letting gpu-1 slip ahead!
+        drain1 = store.claim_next_job("m4-pro", now=13.0)
+        assert drain1.job is None
+        assert drain1.needs_strict_drain is True
+        assert drain1.reserved_job_id == "bench-1"
+
+        # Finish ane-1 -> bench-1 is claimed immediately!
+        store.complete_job("ane-1", "m4-pro", ane_claim.job.fencing_token, JobState.SUCCEEDED, 0, now=14.0)
+        b_claim = store.claim_next_job("m4-pro", now=15.0)
+        assert b_claim.job is not None and b_claim.job.job_id == "bench-1"
+        store.complete_job("bench-1", "m4-pro", b_claim.job.fencing_token, JobState.SUCCEEDED, 0, now=16.0)
+
+        # Now start gpu-1, queue bench-2 (urgent) and ane-2 (normal): ane-2 MUST NOT slip ahead!
+        g_claim = store.claim_next_job("m4-pro", now=17.0)
+        assert g_claim.job is not None and g_claim.job.job_id == "gpu-1"
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], priority=-10, mem_gb=8.0),
+            job_id="bench-2",
+            now=18.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.ANE, ["python", "ane2.py"], priority=0, mem_gb=0.8),
+            job_id="ane-2",
+            now=18.5,
+        )
+        drain2 = store.claim_next_job(
+            "m4-pro",
+            now=19.0,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.BUSY_MANAGED,
+                free_uma_gb=30.0,
+                agx_util_pct=92.0,
+            ),
+        )
+        assert drain2.job is None
+        assert drain2.needs_strict_drain is True
+        assert drain2.reserved_job_id == "bench-2"
+        assert store.get_node("m4-pro").reserved_strict_job_id == "bench-2"
+    finally:
+        store.close()
+
+
+def test_p1_5_selector_validation_rejects_poison_pills_and_scheduler_guards(
+    tmp_path: Path,
+) -> None:
+    """Poison-pill require/prefer values must fail ValidationError at submit/tune and never crash scheduler."""
+    store = StateStore(tmp_path / "poison.db")
+    try:
+        bad_selectors: list[dict[str, object]] = [
+            {"min_mem_gb": "32GB"},
+            {"min_mem_gb": True},
+            {"min_mem_gb": -4.0},
+            {"min_mem_gb": float("nan")},
+            {"min_p_cores": "8"},
+            {"min_p_cores": True},
+            {"min_p_cores": 2.5},
+            {"min_perf_cores": -1},
+            {"min_cpu_cores": "all"},
+            {"min_gpu_cores": False},
+            {"min_ane_cores": "16"},
+            {"has_nax": "false"},
+            {"has_eff_cores": 1},
+            {"uses_sme2": "yes"},
+        ]
+        for bad in bad_selectors:
+            with pytest.raises(ValidationError):
+                store.submit_job(JobSpec(cmd=["echo", "x"], require=bad))
+            with pytest.raises(ValidationError):
+                store.submit_job(JobSpec(cmd=["echo", "x"], prefer=bad))
+
+        # Valid job submitted cleanly, then poison tune_job MUST fail ValidationError.
+        good = store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                ["echo", "ok"],
+                require={"min_mem_gb": 16, "min_p_cores": 4, "uses_sme2": True},
+                prefer={"min_mem_gb": 32.0, "has_nax": False},
+            ),
+            job_id="good-job",
+            now=10.0,
+        )
+        assert good.state == JobState.QUEUED
+        with pytest.raises(ValidationError):
+            store.tune_job("good-job", {"require": {"min_mem_gb": "32GB"}})
+        with pytest.raises(ValidationError):
+            store.tune_job("good-job", {"prefer": {"min_mem_gb": "32GB"}})
+
+        # Defense-in-depth: unvalidated JobRecord with bad require/prefer does not crash scheduler.
+        policy = BoPFAgedSJFPolicy()
+        node = NodeRecord(node_id="m4-pro", caps=_m4_pro_caps())
+        unvalidated = JobRecord(
+            job_id="raw",
+            spec=JobSpec(
+                cmd=["echo", "x"],
+                require={"min_mem_gb": "32GB"},
+                prefer={"min_mem_gb": "not-a-float"},
+            ),
+        )
+        ok, reason = policy.matches_capabilities(node, unvalidated)
+        assert ok is False
+        assert "invalid_require_min_mem_gb" in reason
+        nscore = policy.score_node_for_job(node, unvalidated)
+        assert isinstance(nscore.score, float)
+    finally:
+        store.close()
+
+
+def test_p1_6_record_bundle_refresh_and_gc_toctou_and_grace_period(tmp_path: Path) -> None:
+    """record_bundle re-upload refreshes created_at; GC respects grace period and lock-rechecks bundles."""
+    store = StateStore(tmp_path / "gc_safety.db")
+    try:
+        storage = tmp_path / "storage"
+        (storage / "bundles").mkdir(parents=True)
+        (storage / "logs").mkdir(parents=True)
+
+        # 1) record_bundle re-upload refreshes created_at so retention GC does not delete it.
+        store.record_bundle("bnd-reuse", "sha-v1", 1024, now=10.0)
+        assert store.get_bundle("bnd-reuse")["created_at"] == 10.0
+        store.record_bundle("bnd-reuse", "sha-v1", 1024, now=200_000.0)
+        assert store.get_bundle("bnd-reuse")["created_at"] == 200_000.0
+        (storage / "bundles" / "bnd-reuse.tar.gz").write_bytes(b"r" * 1024)
+
+        # 2) Unlinked/unknown log created within the 60s grace period survives GC even over cap.
+        fresh_log = storage / "logs" / "inflight-job.log"
+        fresh_log.write_bytes(b"f" * 4096)
+        os.utime(fresh_log, (199_980.0, 199_980.0))  # 25s old at now=200_005.0 (< 60s grace)
+
+        # 3) Aged unknown log older than 60s grace IS eligible for retention GC.
+        stale_log = storage / "logs" / "ancient-orphan.log"
+        stale_log.write_bytes(b"s" * 4096)
+        os.utime(stale_log, (10.0, 10.0))
+
+        gc1 = store.gc_completed_artifacts(
+            storage,
+            max_total_mib=1024.0,
+            retention_days=1.0,
+            now=200_005.0,
+        )
+        assert (storage / "bundles" / "bnd-reuse.tar.gz").exists()
+        assert fresh_log.exists()
+        assert not stale_log.exists()
+        assert gc1["deleted_items"] == 1
+
+        # 4) Simulated TOCTOU: bundle becomes referenced by a newly submitted active job AFTER
+        #    GC's initial SQLite snapshot, BEFORE bundle deletion -> lock re-check MUST save it!
+        store.record_bundle("bnd-race", "sha-race", 2048, now=10.0)
+        race_path = storage / "bundles" / "bnd-race.tar.gz"
+        race_path.write_bytes(b"x" * 2048)
+
+        orig_read = store._read_execute
+        injected = False
+
+        def hook_read(sql: str, params: tuple[object, ...] = ()) -> list[sqlite3.Row]:
+            nonlocal injected
+            rows = orig_read(sql, params)
+            if "FROM bundles" in sql and not injected:
+                injected = True
+                # Concurrent submit_job links bnd-race right after GC took its DB snapshot!
+                store.submit_job(
+                    JobSpec.from_profile(
+                        Profile.CPU,
+                        ["echo", "race"],
+                        sync_mode="bundle",
+                        bundle_id="bnd-race",
+                    ),
+                    job_id="race-job",
+                    now=200_010.0,
+                )
+            return rows
+
+        store._read_execute = hook_read  # type: ignore[method-assign]
+        gc2 = store.gc_completed_artifacts(
+            storage,
+            max_total_mib=0.0,
+            retention_days=1.0,
+            now=200_010.0,
+        )
+        store._read_execute = orig_read  # type: ignore[method-assign]
+
+        assert race_path.exists()
+        assert store.get_bundle("bnd-race")["bundle_id"] == "bnd-race"
+        assert str(race_path) not in gc2["deleted_paths"]
+    finally:
+        store.close()
+
+
+def test_p1_7_write_tx_commit_busy_retry_and_rollback_unwedges_connection(tmp_path: Path) -> None:
+    """Transient COMMIT busy errors retry; unrecoverable COMMIT failure rolls back cleanly."""
+    store = StateStore(tmp_path / "commit_tx.db")
+    try:
+        real_conn = store._get_conn()
+
+        class _ProxyConn:
+            def __init__(self, inner: sqlite3.Connection, fail_commits: int, fatal: bool) -> None:
+                self._inner = inner
+                self._remaining = fail_commits
+                self._fatal = fatal
+                self.commit_calls = 0
+
+            def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+                if sql.strip().upper().startswith("COMMIT"):
+                    self.commit_calls += 1
+                    if self._remaining > 0:
+                        self._remaining -= 1
+                        if self._fatal:
+                            raise sqlite3.OperationalError("disk I/O error")
+                        raise sqlite3.OperationalError("database is locked")
+                return self._inner.execute(sql, *args, **kwargs)  # type: ignore[arg-type]
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        # Case 1: Transient busy error twice on COMMIT -> retries and commits cleanly.
+        orig_get_conn = store._get_conn
+        proxy_retry = _ProxyConn(real_conn, fail_commits=2, fatal=False)
+        store._get_conn = lambda: proxy_retry  # type: ignore[method-assign, assignment]
+        store.record_bundle("bnd-retry", "sha", 10, now=1.0)
+        assert proxy_retry.commit_calls == 3
+        assert real_conn.in_transaction is False
+
+        # Case 2: Unrecoverable error on COMMIT -> ROLLBACK runs so conn is NOT wedged!
+        proxy_fatal = _ProxyConn(real_conn, fail_commits=1, fatal=True)
+        store._get_conn = lambda: proxy_fatal  # type: ignore[method-assign, assignment]
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+            store.record_bundle("bnd-fatal", "sha", 10, now=2.0)
+        assert real_conn.in_transaction is False
+
+        # Subsequent write on the SAME thread/connection must succeed immediately.
+        store._get_conn = orig_get_conn  # type: ignore[method-assign]
+        store.record_bundle("bnd-after", "sha", 10, now=3.0)
+        assert store.get_bundle("bnd-after")["size_bytes"] == 10
+        with pytest.raises(NotFoundError):
+            store.get_bundle("bnd-fatal")
+    finally:
+        store.close()
+
+
+def test_p2_8_strict_from_dict_bools_validation_errors_and_null_telemetry() -> None:
+    """from_dict rejects string bools / bad numbers with ValidationError and handles null telemetry."""
+    # String "false" MUST NOT coerce to True via bool("false")!
+    with pytest.raises(ValidationError):
+        QueueConfig.from_dict({"name": "gpu", "paused": "false"})
+    with pytest.raises(ValidationError):
+        QueueConfig.from_dict({"name": "gpu", "max_concurrent": "two"})
+    with pytest.raises(ValidationError):
+        NodeConfig.from_dict({"drain": "false"})
+    with pytest.raises(ValidationError):
+        NodeConfig.from_dict({"max_uma_fraction": "not-a-float"})
+    with pytest.raises(ValidationError):
+        NodeConfig.from_dict({"max_log_mib": "huge"})
+    with pytest.raises(ValidationError):
+        NodeCapabilities.from_dict({"mem_gb": "48GB"})
+    with pytest.raises(ValidationError):
+        NodeCapabilities.from_dict({"has_nax": "false"})
+    with pytest.raises(ValidationError):
+        JobRecord.from_dict({"job_id": "j1", "cmd": ["echo"], "fencing_token": "abc"})
+    with pytest.raises(ValidationError):
+        ClaimResult.from_dict({"needs_strict_drain": "false"})
+    with pytest.raises(ValidationError):
+        LeaseHeartbeatResult.from_dict({"abort": "false"})
+    with pytest.raises(ValidationError):
+        LogChunk.from_dict({"offset": "zero"})
+
+    # Explicit JSON null values on optional NodeTelemetry fields coalesce cleanly.
+    tel = NodeTelemetry.from_dict(
+        {
+            "burden_state": None,
+            "free_uma_gb": None,
+            "swap_used_mib": None,
+            "swap_delta_10s_mib": None,
+            "vm_pressure": None,
+            "thermal_state": None,
+            "agx_util_pct": None,
+            "gpu_cltm_frac": None,
+            "external_contenders": None,
+            "external_flock_held": None,
+            "active_jobs": None,
+            "active_mem_gb": None,
+            "active_cpu_cores": None,
+            "active_gpu_slots": None,
+            "active_ane_slots": None,
+            "sampled_at": None,
+        }
+    )
+    assert tel.burden_state == BurdenState.IDLE
+    assert tel.free_uma_gb is None
+    assert tel.swap_delta_10s_mib == 0.0
+    assert tel.vm_pressure == "unknown"
+    assert tel.thermal_state == "unknown"
+    assert tel.agx_util_pct == 0.0
+    assert tel.gpu_cltm_frac == 0.0
+    assert tel.external_contenders == 0
+    assert tel.external_flock_held is False
+
+    # Scheduler must also guard against directly constructed None telemetry fields.
+    policy = BoPFAgedSJFPolicy()
+    raw_none_tel = NodeTelemetry(
+        free_uma_gb=None,
+        swap_delta_10s_mib=None,  # type: ignore[arg-type]
+        vm_pressure=None,  # type: ignore[arg-type]
+        thermal_state=None,  # type: ignore[arg-type]
+        agx_util_pct=None,  # type: ignore[arg-type]
+        gpu_cltm_frac=None,  # type: ignore[arg-type]
+        external_contenders=None,  # type: ignore[arg-type]
+        external_flock_held=None,  # type: ignore[arg-type]
+    )
+    node = NodeRecord(node_id="m4-pro", caps=_m4_pro_caps(), telemetry=raw_none_tel)
+    bench = JobRecord(
+        job_id="b1",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "b.py"], mem_gb=4.0),
+    )
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+    assert policy.can_node_admit(node, q_gpu, bench, []).admitted is True
+    assert isinstance(policy.score_node_for_job(node, bench).score, float)
+
+
+def test_p2_9_sme2_stale_node_not_before_explain_full_rankings_ttl_and_protocol(
+    tmp_path: Path,
+) -> None:
+    """Verify SME2 matching, stale node blocking, explain_ranking backoff, full queued rankings,
+    non-finite lease_ttl_sec rejection, and CoordinatorClient.complete_job receipt annotation.
+    """
+    policy = BoPFAgedSJFPolicy()
+    linux_no_sme2 = NodeRecord(node_id="linux-x64", caps=_linux_cpu_caps())
+    m4_with_sme2 = NodeRecord(node_id="m4-pro", caps=_m4_pro_caps())
+    sme2_job = JobRecord(
+        job_id="sme2-job",
+        spec=JobSpec.from_profile(Profile.CPU, ["python", "gemm.py"], require={"uses_sme2": True}),
+    )
+    ok_linux, reason_linux = policy.matches_capabilities(linux_no_sme2, sme2_job)
+    assert ok_linux is False
+    assert reason_linux == "node_has_no_sme2"
+    assert policy.matches_capabilities(m4_with_sme2, sme2_job)[0] is True
+
+    # Stale node must not be treated as online!
+    stale_node = NodeRecord(
+        node_id="m4-stale",
+        caps=_m4_pro_caps(),
+        status="stale",
+        telemetry=NodeTelemetry(free_uma_gb=36.0),
+    )
+    dec_stale = policy.can_node_admit(
+        stale_node, QueueConfig(name="cpu", max_concurrent=4), sme2_job, []
+    )
+    assert dec_stale.admitted is False
+    assert dec_stale.reason == "node_stale"
+
+    # Store checks: non-finite lease_ttl_sec, not_before in explain_ranking, full queued rankings.
+    store = StateStore(tmp_path / "p2_9.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=100.0,
+        )
+        for bad_ttl in (0.0, -5.0, float("nan"), float("inf"), float("-inf"), True):
+            with pytest.raises(ValidationError):
+                store.claim_next_job("m4-pro", now=100.0, lease_ttl_sec=bad_ttl)  # type: ignore[arg-type]
+
+        # Submit an older job that retries with backoff, plus 5 newer jobs; build_cluster_status
+        # with limit=2 MUST still include all queued jobs (including oldest!) in rankings!
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU, ["python", "oldest.py"], retries=1, retry_backoff_sec=30.0
+            ),
+            job_id="j-oldest",
+            now=100.0,
+        )
+        c = store.claim_next_job("m4-pro", now=101.0)
+        assert c.job is not None
+        for bad_ttl in (0.0, -1.0, float("nan"), float("inf"), True):
+            with pytest.raises(ValidationError):
+                store.renew_lease(
+                    "j-oldest", "m4-pro", c.job.fencing_token, now=102.0, lease_ttl_sec=bad_ttl  # type: ignore[arg-type]
+                )
+        store.complete_job("j-oldest", "m4-pro", c.job.fencing_token, JobState.FAILED, 1, now=105.0)
+        assert store.get_job("j-oldest").not_before == 135.0
+
+        for idx in range(5):
+            store.submit_job(
+                JobSpec.from_profile(Profile.CPU, ["python", f"new{idx}.py"], est_sec=60.0),
+                job_id=f"j-new-{idx}",
+                now=110.0 + idx,
+            )
+
+        status = store.build_cluster_status(include_why=True, limit=2, now=120.0)
+        assert len(status.jobs) == 2  # jobs list respects limit=2
+        ranked_ids = {r["job_id"] for r in status.rankings}
+        assert len(status.rankings) == 6  # rankings includes ALL queued jobs!
+        assert "j-oldest" in ranked_ids
+
+        oldest_rank = next(r for r in status.rankings if r["job_id"] == "j-oldest")
+        assert oldest_rank["eligible_nodes"] == []
+        assert oldest_rank["backoff_remaining_sec"] == 15.0
+        assert "not_before_backoff" in oldest_rank["summary"]
+        assert oldest_rank["blocked_nodes"][0]["reason"].startswith("not_before_backoff")
+    finally:
+        store.close()
+
+    # Protocol: CoordinatorClient.complete_job receipt parameter accepts JobReceipt.
+    sig = inspect.signature(CoordinatorClient.complete_job)
+    receipt_ann = str(sig.parameters["receipt"].annotation)
+    assert "JobReceipt" in receipt_ann
+
 

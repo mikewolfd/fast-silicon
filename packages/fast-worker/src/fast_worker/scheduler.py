@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import math
 from typing import Any, Protocol, runtime_checkable
 
 from .models import (
@@ -40,8 +41,33 @@ ANE_LIGHT_COEXEC_MAX_MEM_GB = 1.0
 STRICT_MAX_AGX_UTIL_PCT = 5.0
 
 
-def _thermal_rank(state: str) -> int:
+def _thermal_rank(state: str | None) -> int:
+    if state is None:
+        return 0
     return _THERMAL_ORDER.get(str(state).lower(), 0)
+
+
+def _safe_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        res = float(value)
+    except (TypeError, ValueError):
+        return None
+    return res if math.isfinite(res) else None
+
+
+def _safe_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _match_str_or_list(actual: str, expected: Any, *, case_insensitive: bool = True) -> bool:
@@ -218,26 +244,46 @@ class BoPFAgedSJFPolicy:
             if bool(caps.has_nax) != bool(req["has_nax"]):
                 return False, f"require_has_nax({req['has_nax']!r})"
         if "min_mem_gb" in req and req["min_mem_gb"] is not None:
-            if caps.mem_gb + 1e-9 < float(req["min_mem_gb"]):
+            min_mem = _safe_float(req["min_mem_gb"])
+            if min_mem is None:
+                return False, f"invalid_require_min_mem_gb({req['min_mem_gb']!r})"
+            if caps.mem_gb + 1e-9 < min_mem:
                 return False, f"require_min_mem_gb({req['min_mem_gb']})"
         if "min_p_cores" in req and req["min_p_cores"] is not None:
-            if caps.perf_cores < int(req["min_p_cores"]):
+            need = _safe_int(req["min_p_cores"])
+            if need is None:
+                return False, f"invalid_require_min_p_cores({req['min_p_cores']!r})"
+            if caps.perf_cores < need:
                 return False, f"require_min_p_cores({req['min_p_cores']})"
         if "min_perf_cores" in req and req["min_perf_cores"] is not None:
-            if caps.perf_cores < int(req["min_perf_cores"]):
+            need = _safe_int(req["min_perf_cores"])
+            if need is None:
+                return False, f"invalid_require_min_perf_cores({req['min_perf_cores']!r})"
+            if caps.perf_cores < need:
                 return False, f"require_min_perf_cores({req['min_perf_cores']})"
         if "min_cpu_cores" in req and req["min_cpu_cores"] is not None:
-            if caps.cpu_cores < int(req["min_cpu_cores"]):
+            need = _safe_int(req["min_cpu_cores"])
+            if need is None:
+                return False, f"invalid_require_min_cpu_cores({req['min_cpu_cores']!r})"
+            if caps.cpu_cores < need:
                 return False, f"require_min_cpu_cores({req['min_cpu_cores']})"
         if "min_gpu_cores" in req and req["min_gpu_cores"] is not None:
-            if caps.gpu_cores < int(req["min_gpu_cores"]):
+            need = _safe_int(req["min_gpu_cores"])
+            if need is None:
+                return False, f"invalid_require_min_gpu_cores({req['min_gpu_cores']!r})"
+            if caps.gpu_cores < need:
                 return False, f"require_min_gpu_cores({req['min_gpu_cores']})"
         if "min_ane_cores" in req and req["min_ane_cores"] is not None:
-            if caps.ane_cores < int(req["min_ane_cores"]):
+            need = _safe_int(req["min_ane_cores"])
+            if need is None:
+                return False, f"invalid_require_min_ane_cores({req['min_ane_cores']!r})"
+            if caps.ane_cores < need:
                 return False, f"require_min_ane_cores({req['min_ane_cores']})"
         if "has_eff_cores" in req and req["has_eff_cores"] is not None:
             if bool(caps.has_eff_cores) != bool(req["has_eff_cores"]):
                 return False, f"require_has_eff_cores({req['has_eff_cores']!r})"
+        if req.get("uses_sme2") and caps.sme2_units <= 0:
+            return False, "node_has_no_sme2"
         if "tags" in req and req["tags"] is not None:
             needed_tags = _to_str_set(req["tags"])
             missing_tags = needed_tags - node.all_tags
@@ -255,27 +301,32 @@ class BoPFAgedSJFPolicy:
         """Return (is_pressured, is_critical, reason)."""
         tel = node.telemetry
         cfg = node.config
-        if str(tel.vm_pressure).lower() == "critical":
+        vm_pressure = str(tel.vm_pressure).lower() if tel.vm_pressure is not None else "unknown"
+        thermal_state = str(tel.thermal_state) if tel.thermal_state is not None else "unknown"
+        swap_delta = float(tel.swap_delta_10s_mib) if tel.swap_delta_10s_mib is not None else 0.0
+        gpu_cltm = float(tel.gpu_cltm_frac) if tel.gpu_cltm_frac is not None else 0.0
+
+        if vm_pressure == "critical":
             return True, True, "vm_pressure_critical"
-        if _thermal_rank(tel.thermal_state) >= _THERMAL_ORDER["critical"]:
+        if _thermal_rank(thermal_state) >= _THERMAL_ORDER["critical"]:
             return True, True, "thermal_critical"
         if tel.burden_state == BurdenState.PRESSURED:
             return True, False, "burden_pressured"
-        if str(tel.vm_pressure).lower() == "warn":
+        if vm_pressure == "warn":
             return True, False, "vm_pressure_warn"
-        if tel.swap_delta_10s_mib > cfg.swap_delta_halt_mib:
+        if swap_delta > cfg.swap_delta_halt_mib:
             return (
                 True,
                 False,
-                f"swap_delta({tel.swap_delta_10s_mib:.1f}>{cfg.swap_delta_halt_mib:.1f})",
+                f"swap_delta({swap_delta:.1f}>{cfg.swap_delta_halt_mib:.1f})",
             )
-        if _thermal_rank(tel.thermal_state) >= _thermal_rank(cfg.thermal_backpressure_level):
-            return True, False, f"thermal_backpressure({tel.thermal_state})"
-        if tel.gpu_cltm_frac > cfg.cltm_clamp_threshold:
+        if _thermal_rank(thermal_state) >= _thermal_rank(cfg.thermal_backpressure_level):
+            return True, False, f"thermal_backpressure({thermal_state})"
+        if gpu_cltm > cfg.cltm_clamp_threshold:
             return (
                 True,
                 False,
-                f"cltm_clamped({tel.gpu_cltm_frac:.2f}>{cfg.cltm_clamp_threshold:.2f})",
+                f"cltm_clamped({gpu_cltm:.2f}>{cfg.cltm_clamp_threshold:.2f})",
             )
         return False, False, ""
 
@@ -290,10 +341,14 @@ class BoPFAgedSJFPolicy:
     ) -> AdmissionDecision:
         tel = node.telemetry
         cfg = node.config
+        is_strict = (
+            job.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+            or job.quiesce == QuiesceMode.STRICT
+        )
 
         # 1. Node availability / drain / strict reservation.
-        if node.status == "offline":
-            return AdmissionDecision(False, "node_offline")
+        if node.status != "online":
+            return AdmissionDecision(False, f"node_{node.status}")
         if cfg.drain or tel.burden_state == BurdenState.DRAINING:
             return AdmissionDecision(False, "node_draining")
         if (
@@ -304,10 +359,7 @@ class BoPFAgedSJFPolicy:
         if (
             tel.burden_state == BurdenState.RESERVING_STRICT
             and node.reserved_strict_job_id != job.job_id
-            and not (
-                job.workload_class == WorkloadClass.EXCLUSIVE_BENCH
-                or job.quiesce == QuiesceMode.STRICT
-            )
+            and not is_strict
         ):
             return AdmissionDecision(False, "node_reserving_strict")
 
@@ -321,12 +373,17 @@ class BoPFAgedSJFPolicy:
             return AdmissionDecision(False, cap_reason)
 
         # 4. Per-node queue concurrency cap.
-        q_active = (
-            queue_active_count
-            if queue_active_count is not None
-            else sum(1 for j in active_jobs if j.queue == queue.name)
-        )
-        if q_active >= queue.max_concurrent:
+        # For strict jobs, do not let an active managed job ON THIS NODE short-circuit
+        # before strict-drain evaluation (prevents gpu_decode/ane_light livelock).
+        node_q_active = sum(1 for j in active_jobs if j.queue == queue.name)
+        q_active = queue_active_count if queue_active_count is not None else node_q_active
+        other_q_active = max(0, q_active - node_q_active)
+        if not is_strict:
+            if q_active >= queue.max_concurrent:
+                return AdmissionDecision(
+                    False, f"queue_max_concurrent({q_active}/{queue.max_concurrent})"
+                )
+        elif other_q_active >= queue.max_concurrent:
             return AdmissionDecision(
                 False, f"queue_max_concurrent({q_active}/{queue.max_concurrent})"
             )
@@ -339,13 +396,12 @@ class BoPFAgedSJFPolicy:
             if (
                 job.priority >= 0
                 or job.workload_class in CPU_WORKLOAD_CLASSES
-                or job.quiesce == QuiesceMode.STRICT
-                or job.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+                or is_strict
             ):
                 return AdmissionDecision(False, f"pressured_backpressure:{pressure_reason}")
 
         # 6. External legacy flock check for GPU / bench workloads.
-        if job.workload_class in GPU_WORKLOAD_CLASSES and tel.external_flock_held:
+        if job.workload_class in GPU_WORKLOAD_CLASSES and bool(tel.external_flock_held):
             return AdmissionDecision(False, "external_flock_held")
 
         # 7. Unified UMA memory budget & live free UMA floor.
@@ -394,28 +450,30 @@ class BoPFAgedSJFPolicy:
         active_cpu = [j for j in active_jobs if j.workload_class in CPU_WORKLOAD_CLASSES]
         active_cpu_cores = sum(j.cpu_cores for j in active_jobs)
 
-        is_strict = (
-            job.workload_class == WorkloadClass.EXCLUSIVE_BENCH
-            or job.quiesce == QuiesceMode.STRICT
-        )
+        ext_contenders = int(tel.external_contenders) if tel.external_contenders is not None else 0
+        agx_util = float(tel.agx_util_pct) if tel.agx_util_pct is not None else 0.0
+        swap_delta = float(tel.swap_delta_10s_mib) if tel.swap_delta_10s_mib is not None else 0.0
+
         if is_strict:
-            if tel.burden_state == BurdenState.CONTENDED_EXTERNAL or tel.external_contenders > 0:
+            if tel.burden_state == BurdenState.CONTENDED_EXTERNAL or ext_contenders > 0:
                 return AdmissionDecision(False, "strict_external_contenders")
-            if tel.agx_util_pct >= STRICT_MAX_AGX_UTIL_PCT:
+            if swap_delta > 0.0:
                 return AdmissionDecision(
-                    False, f"strict_agx_busy({tel.agx_util_pct:.1f}%)"
+                    False, f"strict_swap_delta({swap_delta:.1f}MiB)"
                 )
-            if tel.swap_delta_10s_mib > 0.0:
+            if not active_gpu and agx_util >= STRICT_MAX_AGX_UTIL_PCT:
                 return AdmissionDecision(
-                    False, f"strict_swap_delta({tel.swap_delta_10s_mib:.1f}MiB)"
+                    False, f"strict_agx_busy({agx_util:.1f}%)"
                 )
-            if active_gpu or active_ane:
-                return AdmissionDecision(False, "strict_active_gpu_or_ane")
-            if active_cpu:
+            if active_gpu or active_ane or active_cpu:
                 return AdmissionDecision(
                     False,
-                    "strict_needs_cpu_drain",
+                    "strict_needs_drain",
                     needs_strict_drain=True,
+                )
+            if q_active >= queue.max_concurrent:
+                return AdmissionDecision(
+                    False, f"queue_max_concurrent({q_active}/{queue.max_concurrent})"
                 )
             return AdmissionDecision(True, "admitted_strict")
 
@@ -558,13 +616,19 @@ class BoPFAgedSJFPolicy:
         breakdown: dict[str, float] = {}
 
         # 1. ETCInfer / TLB thermal + CLTM + swap coolness-first.
-        thermal_score = _THERMAL_PENALTY.get(str(tel.thermal_state).lower(), 0.0)
-        cltm_score = -50.0 * max(0.0, float(tel.gpu_cltm_frac))
-        swap_score = -min(30.0, max(0.0, float(tel.swap_delta_10s_mib)) * 0.5)
+        thermal_key = str(tel.thermal_state).lower() if tel.thermal_state is not None else "unknown"
+        gpu_cltm = float(tel.gpu_cltm_frac) if tel.gpu_cltm_frac is not None else 0.0
+        swap_delta = float(tel.swap_delta_10s_mib) if tel.swap_delta_10s_mib is not None else 0.0
+        ext_contenders = int(tel.external_contenders) if tel.external_contenders is not None else 0
+        agx_util = float(tel.agx_util_pct) if tel.agx_util_pct is not None else 0.0
+
+        thermal_score = _THERMAL_PENALTY.get(thermal_key, 0.0)
+        cltm_score = -50.0 * max(0.0, gpu_cltm)
+        swap_score = -min(30.0, max(0.0, swap_delta) * 0.5)
         contend_score = 0.0
-        if tel.burden_state == BurdenState.CONTENDED_EXTERNAL or tel.external_contenders > 0:
+        if tel.burden_state == BurdenState.CONTENDED_EXTERNAL or ext_contenders > 0:
             contend_score -= 15.0
-        if tel.agx_util_pct >= STRICT_MAX_AGX_UTIL_PCT:
+        if agx_util >= STRICT_MAX_AGX_UTIL_PCT:
             contend_score -= 10.0
         coolness = thermal_score + cltm_score + swap_score + contend_score
         breakdown["coolness"] = round(coolness, 4)
@@ -624,8 +688,11 @@ class BoPFAgedSJFPolicy:
         if "has_eff_cores" in pref and pref["has_eff_cores"] is not None:
             if bool(caps.has_eff_cores) == bool(pref["has_eff_cores"]):
                 locality += 10.0
+        if pref.get("uses_sme2") and caps.sme2_units > 0:
+            locality += 10.0
         if "min_mem_gb" in pref and pref["min_mem_gb"] is not None:
-            if caps.mem_gb >= float(pref["min_mem_gb"]):
+            pref_mem = _safe_float(pref["min_mem_gb"])
+            if pref_mem is not None and caps.mem_gb >= pref_mem:
                 locality += 10.0
         breakdown["locality"] = round(locality, 4)
 
@@ -676,8 +743,8 @@ class BoPFAgedSJFPolicy:
         admissible.sort(key=lambda pair: pair[0].sort_key)
         strict_drain.sort(key=lambda pair: pair[0].sort_key)
 
-        # If a strict/exclusive_bench job is waiting only on active CPU jobs to drain,
-        # reserve the node rather than admitting new CPU jobs that would starve it.
+        # If a strict/exclusive_bench job is waiting only on active managed jobs to drain,
+        # reserve the node rather than admitting new lower/equal-priority jobs that would starve it.
         if strict_drain:
             top_strict_score, top_strict_job = strict_drain[0]
             if not admissible or top_strict_score.priority <= admissible[0][0].priority:
@@ -686,7 +753,7 @@ class BoPFAgedSJFPolicy:
                     score=top_strict_score,
                     needs_strict_drain=True,
                     reserved_job=top_strict_job,
-                    reason="strict_needs_cpu_drain",
+                    reason="strict_needs_drain",
                 )
 
         if not admissible:
@@ -737,28 +804,44 @@ class BoPFAgedSJFPolicy:
             queue = queues.get(job.queue) or QueueConfig(name=job.queue)
             jscore = self.score_job(job, queue, now)
 
+            backoff_remaining = (
+                max(0.0, float(job.not_before) - float(now))
+                if job.not_before is not None and float(job.not_before) > float(now)
+                else 0.0
+            )
             eligible_nodes: list[dict[str, Any]] = []
             blocked_nodes: list[dict[str, Any]] = []
-            for node in nodes:
-                node_active = active_by_node.get(node.node_id, [])
-                decision = self.can_node_admit(node, queue, job, node_active)
-                if decision.admitted:
-                    nscore = self.score_node_for_job(node, job, node_active)
-                    eligible_nodes.append(
-                        {
-                            "node_id": node.node_id,
-                            "score": nscore.score,
-                            "breakdown": dict(nscore.breakdown),
-                        }
-                    )
-                else:
+            if backoff_remaining > 0.0:
+                backoff_reason = f"not_before_backoff({backoff_remaining:.1f}s)"
+                for node in nodes:
                     blocked_nodes.append(
                         {
                             "node_id": node.node_id,
-                            "reason": decision.reason,
-                            "needs_strict_drain": decision.needs_strict_drain,
+                            "reason": backoff_reason,
+                            "needs_strict_drain": False,
                         }
                     )
+            else:
+                for node in nodes:
+                    node_active = active_by_node.get(node.node_id, [])
+                    decision = self.can_node_admit(node, queue, job, node_active)
+                    if decision.admitted:
+                        nscore = self.score_node_for_job(node, job, node_active)
+                        eligible_nodes.append(
+                            {
+                                "node_id": node.node_id,
+                                "score": nscore.score,
+                                "breakdown": dict(nscore.breakdown),
+                            }
+                        )
+                    else:
+                        blocked_nodes.append(
+                            {
+                                "node_id": node.node_id,
+                                "reason": decision.reason,
+                                "needs_strict_drain": decision.needs_strict_drain,
+                            }
+                        )
 
             eligible_nodes.sort(key=lambda item: (-item["score"], item["node_id"]))
 
@@ -775,12 +858,14 @@ class BoPFAgedSJFPolicy:
                     f"jumps={jscore.jumps_suffered}/{jscore.effective_max_jumps})"
                 )
 
-            if eligible_nodes:
+            if backoff_remaining > 0.0:
+                node_desc = f"not_before_backoff({backoff_remaining:.1f}s)"
+            elif eligible_nodes:
                 best = eligible_nodes[0]
                 node_desc = f"best_node={best['node_id']} (score={best['score']:.1f})"
             elif any(b["needs_strict_drain"] for b in blocked_nodes):
                 drainers = [b["node_id"] for b in blocked_nodes if b["needs_strict_drain"]]
-                node_desc = f"waiting_strict_cpu_drain={drainers}"
+                node_desc = f"waiting_strict_drain={drainers}"
             elif blocked_nodes:
                 reasons = ", ".join(f"{b['node_id']}:{b['reason']}" for b in blocked_nodes)
                 node_desc = f"blocked=[{reasons}]"
@@ -802,6 +887,8 @@ class BoPFAgedSJFPolicy:
                 "max_wait_sec": jscore.max_wait_sec,
                 "starvation_promoted": jscore.starvation_promoted,
                 "promotion_reason": jscore.promotion_reason,
+                "not_before": job.not_before,
+                "backoff_remaining_sec": round(backoff_remaining, 2),
                 "eligible_nodes": eligible_nodes,
                 "blocked_nodes": blocked_nodes,
                 "summary": f"prio={jscore.priority} {rank_desc}; {node_desc}",

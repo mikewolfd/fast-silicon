@@ -202,6 +202,109 @@ def _is_real_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+_INT_SELECTOR_KEYS: frozenset[str] = frozenset(
+    {
+        "min_p_cores",
+        "min_perf_cores",
+        "min_cpu_cores",
+        "min_gpu_cores",
+        "min_ane_cores",
+    }
+)
+_BOOL_SELECTOR_KEYS: frozenset[str] = frozenset(
+    {
+        "has_nax",
+        "has_eff_cores",
+        "uses_sme2",
+    }
+)
+
+
+def _validate_selector_dict(field_name: str, mapping: Any) -> None:
+    if not isinstance(mapping, dict):
+        _raise_validation(f"{field_name} must be a dict")
+    for key, val in mapping.items():
+        if not isinstance(key, str):
+            _raise_validation(f"{field_name} keys must be strings")
+        if val is None:
+            continue
+        if key == "min_mem_gb":
+            if not _is_real_number(val) or not math.isfinite(float(val)) or float(val) < 0.0:
+                _raise_validation(
+                    f"{field_name}['min_mem_gb'] must be a finite number >= 0"
+                )
+        elif key in _INT_SELECTOR_KEYS:
+            if not _is_real_int(val) or val < 0:
+                _raise_validation(f"{field_name}[{key!r}] must be an integer >= 0")
+        elif key in _BOOL_SELECTOR_KEYS:
+            if not isinstance(val, bool):
+                _raise_validation(f"{field_name}[{key!r}] must be a boolean")
+
+
+def _parse_strict_bool(value: Any, field_name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    _raise_validation(f"{field_name} must be a boolean, got {value!r}")
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _parse_float(
+    value: Any,
+    field_name: str,
+    *,
+    allow_none: bool = False,
+    none_default: float | None = None,
+) -> float | None:
+    if value is None:
+        if allow_none:
+            return None
+        if none_default is not None:
+            return none_default
+        _raise_validation(f"{field_name} must be a finite number, got None")
+    if isinstance(value, bool):
+        _raise_validation(f"{field_name} must be a finite number, got boolean {value!r}")
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        _raise_validation(f"{field_name} must be a valid number, got {value!r}")
+        raise AssertionError("unreachable")  # pragma: no cover
+    if not math.isfinite(result):
+        _raise_validation(f"{field_name} must be a finite number, got {value!r}")
+    return result
+
+
+def _parse_int(
+    value: Any,
+    field_name: str,
+    *,
+    allow_none: bool = False,
+    none_default: int | None = None,
+) -> int | None:
+    if value is None:
+        if allow_none:
+            return None
+        if none_default is not None:
+            return none_default
+        _raise_validation(f"{field_name} must be an integer, got None")
+    if isinstance(value, bool):
+        _raise_validation(f"{field_name} must be an integer, got boolean {value!r}")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            _raise_validation(f"{field_name} must be an integer, got {value!r}")
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        _raise_validation(f"{field_name} must be a valid integer, got {value!r}")
+        raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _parse_list(value: Any, field_name: str) -> list[Any]:
+    if not isinstance(value, (list, tuple)):
+        _raise_validation(f"{field_name} must be a list, got {type(value).__name__}")
+    return list(value)
+
+
 def _coerce_enum_soft[E: StrEnum](enum_cls: type[E], value: Any) -> Any:
     """Convert valid string values to enum_cls; preserve invalid values for validate()."""
     if isinstance(value, enum_cls):
@@ -490,10 +593,8 @@ class JobSpec:
                 "only cpu_compute and cpu_io workloads may opt into SIGSTOP pausing"
             )
 
-        if not isinstance(self.require, dict):
-            _raise_validation("require must be a dict")
-        if not isinstance(self.prefer, dict):
-            _raise_validation("prefer must be a dict")
+        _validate_selector_dict("require", self.require)
+        _validate_selector_dict("prefer", self.prefer)
 
         if not isinstance(self.depends_on, list) or not all(
             isinstance(d, str) and d.strip() for d in self.depends_on
@@ -868,39 +969,66 @@ class JobRecord:
         else:
             # Support flattened payloads gracefully.
             spec = JobSpec.from_dict(data)
+
+        raw_state = data.get("state", JobState.QUEUED)
+        try:
+            state = (
+                raw_state
+                if isinstance(raw_state, JobState)
+                else JobState(str(raw_state))
+            )
+        except ValueError:
+            _raise_validation(f"invalid job state {raw_state!r}")
+            raise AssertionError("unreachable")  # pragma: no cover
+
+        created_at = _parse_float(data.get("created_at", 0.0), "created_at")
+        assert created_at is not None
+        enqueued_at = _parse_float(
+            data.get("enqueued_at", created_at), "enqueued_at"
+        )
+        assert enqueued_at is not None
+        fencing_token = _parse_int(data.get("fencing_token", 0), "fencing_token")
+        assert fencing_token is not None
+        attempts = _parse_int(data.get("attempts", 0), "attempts")
+        assert attempts is not None
+        jumps_suffered = _parse_int(data.get("jumps_suffered", 0), "jumps_suffered")
+        assert jumps_suffered is not None
+        cancel_requested = _parse_strict_bool(
+            data.get("cancel_requested", False), "cancel_requested"
+        )
+        raw_receipt = data.get("receipt")
+        if raw_receipt is not None and not isinstance(raw_receipt, Mapping):
+            _raise_validation("receipt must be a mapping or None")
+        raw_artifacts = data.get("artifact_ids", [])
+        artifact_ids = _parse_list(raw_artifacts, "artifact_ids")
+
         return cls(
             job_id=str(data["job_id"]),
             spec=spec,
-            state=JobState(str(data.get("state", JobState.QUEUED))),
-            created_at=float(data.get("created_at", 0.0)),
-            enqueued_at=float(data.get("enqueued_at", data.get("created_at", 0.0))),
-            started_at=(
-                float(data["started_at"]) if data.get("started_at") is not None else None
+            state=state,
+            created_at=created_at,
+            enqueued_at=enqueued_at,
+            started_at=_parse_float(
+                data.get("started_at"), "started_at", allow_none=True
             ),
-            finished_at=(
-                float(data["finished_at"]) if data.get("finished_at") is not None else None
+            finished_at=_parse_float(
+                data.get("finished_at"), "finished_at", allow_none=True
             ),
-            not_before=(
-                float(data["not_before"]) if data.get("not_before") is not None else None
+            not_before=_parse_float(
+                data.get("not_before"), "not_before", allow_none=True
             ),
             node_id=data.get("node_id"),
-            fencing_token=int(data.get("fencing_token", 0)),
-            lease_expires_at=(
-                float(data["lease_expires_at"])
-                if data.get("lease_expires_at") is not None
-                else None
+            fencing_token=fencing_token,
+            lease_expires_at=_parse_float(
+                data.get("lease_expires_at"), "lease_expires_at", allow_none=True
             ),
-            cancel_requested=bool(data.get("cancel_requested", False)),
-            attempts=int(data.get("attempts", 0)),
-            jumps_suffered=int(data.get("jumps_suffered", 0)),
-            exit_code=data.get("exit_code"),
+            cancel_requested=cancel_requested,
+            attempts=attempts,
+            jumps_suffered=jumps_suffered,
+            exit_code=_parse_int(data.get("exit_code"), "exit_code", allow_none=True),
             failure_reason=data.get("failure_reason"),
-            receipt=(
-                dict(data["receipt"])
-                if isinstance(data.get("receipt"), Mapping)
-                else None
-            ),
-            artifact_ids=list(data.get("artifact_ids", [])),
+            receipt=dict(raw_receipt) if raw_receipt is not None else None,
+            artifact_ids=artifact_ids,
         )
 
 
@@ -976,18 +1104,47 @@ class QueueConfig:
     def from_dict(cls, data: Mapping[str, Any]) -> QueueConfig:
         if not isinstance(data, Mapping) or "name" not in data:
             _raise_validation("QueueConfig payload must be a mapping containing 'name'")
+        raw_name = data["name"]
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            _raise_validation("queue name must be a non-empty string")
+        paused = _parse_strict_bool(data.get("paused", False), "paused")
+        max_concurrent = _parse_int(data.get("max_concurrent", 1), "max_concurrent")
+        assert max_concurrent is not None
+        aging_half_life_sec = _parse_float(
+            data.get("aging_half_life_sec", 600.0), "aging_half_life_sec"
+        )
+        assert aging_half_life_sec is not None
+        bopf_max_jumps = _parse_int(data.get("bopf_max_jumps", 4), "bopf_max_jumps")
+        assert bopf_max_jumps is not None
+        coexec_cpu_during_gpu_decode = _parse_int(
+            data.get("coexec_cpu_during_gpu_decode", 0),
+            "coexec_cpu_during_gpu_decode",
+        )
+        assert coexec_cpu_during_gpu_decode is not None
+        coexec_cpu_during_gpu_prefill = _parse_int(
+            data.get("coexec_cpu_during_gpu_prefill", 2),
+            "coexec_cpu_during_gpu_prefill",
+        )
+        assert coexec_cpu_during_gpu_prefill is not None
+        coexec_ane_light_during_gpu = _parse_int(
+            data.get("coexec_ane_light_during_gpu", 1),
+            "coexec_ane_light_during_gpu",
+        )
+        assert coexec_ane_light_during_gpu is not None
+        updated_at = _parse_float(data.get("updated_at", 0.0), "updated_at")
+        assert updated_at is not None
         return cls(
-            name=str(data["name"]),
-            paused=bool(data.get("paused", False)),
-            max_concurrent=data.get("max_concurrent", 1),
-            aging_half_life_sec=data.get("aging_half_life_sec", 600.0),
-            bopf_max_jumps=data.get("bopf_max_jumps", 4),
+            name=raw_name,
+            paused=paused,
+            max_concurrent=max_concurrent,
+            aging_half_life_sec=aging_half_life_sec,
+            bopf_max_jumps=bopf_max_jumps,
             default_quiesce=data.get("default_quiesce", QuiesceMode.NONE),
             default_core_tier=data.get("default_core_tier", CoreTier.AUTO),
-            coexec_cpu_during_gpu_decode=data.get("coexec_cpu_during_gpu_decode", 0),
-            coexec_cpu_during_gpu_prefill=data.get("coexec_cpu_during_gpu_prefill", 2),
-            coexec_ane_light_during_gpu=data.get("coexec_ane_light_during_gpu", 1),
-            updated_at=float(data.get("updated_at", 0.0)),
+            coexec_cpu_during_gpu_decode=coexec_cpu_during_gpu_decode,
+            coexec_cpu_during_gpu_prefill=coexec_cpu_during_gpu_prefill,
+            coexec_ane_light_during_gpu=coexec_ane_light_during_gpu,
+            updated_at=updated_at,
         )
 
 
@@ -1040,26 +1197,45 @@ class NodeCapabilities:
     def from_dict(cls, data: Mapping[str, Any]) -> NodeCapabilities:
         if not isinstance(data, Mapping):
             _raise_validation("NodeCapabilities payload must be a mapping")
+        mem_gb = _parse_float(data.get("mem_gb", 16.0), "mem_gb")
+        assert mem_gb is not None
+        cpu_cores = _parse_int(data.get("cpu_cores", 4), "cpu_cores")
+        assert cpu_cores is not None
+        perf_cores = _parse_int(data.get("perf_cores", 4), "perf_cores")
+        assert perf_cores is not None
+        eff_cores = _parse_int(data.get("eff_cores", 0), "eff_cores")
+        assert eff_cores is not None
+        raw_has_eff = data.get("has_eff_cores")
+        has_eff_cores = (
+            _parse_strict_bool(raw_has_eff, "has_eff_cores")
+            if raw_has_eff is not None
+            else None
+        )
+        gpu_cores = _parse_int(data.get("gpu_cores", 0), "gpu_cores")
+        assert gpu_cores is not None
+        has_nax = _parse_strict_bool(data.get("has_nax", False), "has_nax")
+        ane_cores = _parse_int(data.get("ane_cores", 0), "ane_cores")
+        assert ane_cores is not None
+        sme2_units = _parse_int(data.get("sme2_units", 0), "sme2_units")
+        assert sme2_units is not None
+        tags = _parse_list(data.get("tags", []), "tags")
+        has_weights = _parse_list(data.get("has_weights", []), "has_weights")
         return cls(
             os=str(data.get("os", "darwin")),
             arch=str(data.get("arch", "arm64")),
             chip_family=str(data.get("chip_family", "")),
             hw_model=str(data.get("hw_model", "")),
-            mem_gb=float(data.get("mem_gb", 16.0)),
-            cpu_cores=int(data.get("cpu_cores", 4)),
-            perf_cores=int(data.get("perf_cores", 4)),
-            eff_cores=int(data.get("eff_cores", 0)),
-            has_eff_cores=(
-                bool(data["has_eff_cores"])
-                if data.get("has_eff_cores") is not None
-                else None
-            ),
-            gpu_cores=int(data.get("gpu_cores", 0)),
-            has_nax=bool(data.get("has_nax", False)),
-            ane_cores=int(data.get("ane_cores", 0)),
-            sme2_units=int(data.get("sme2_units", 0)),
-            tags=list(data.get("tags", [])),
-            has_weights=list(data.get("has_weights", [])),
+            mem_gb=mem_gb,
+            cpu_cores=cpu_cores,
+            perf_cores=perf_cores,
+            eff_cores=eff_cores,
+            has_eff_cores=has_eff_cores,
+            gpu_cores=gpu_cores,
+            has_nax=has_nax,
+            ane_cores=ane_cores,
+            sme2_units=sme2_units,
+            tags=tags,
+            has_weights=has_weights,
         )
 
 
@@ -1113,33 +1289,111 @@ class NodeTelemetry:
     def from_dict(cls, data: Mapping[str, Any]) -> NodeTelemetry:
         if not isinstance(data, Mapping):
             _raise_validation("NodeTelemetry payload must be a mapping")
+
+        raw_burden = data.get("burden_state")
+        if raw_burden is None:
+            burden_state: BurdenState = BurdenState.IDLE
+        elif isinstance(raw_burden, BurdenState):
+            burden_state = raw_burden
+        elif isinstance(raw_burden, str):
+            try:
+                burden_state = BurdenState(raw_burden)
+            except ValueError:
+                _raise_validation(f"invalid burden_state {raw_burden!r}")
+                raise AssertionError("unreachable")  # pragma: no cover
+        else:
+            _raise_validation(f"invalid burden_state {raw_burden!r}")
+            raise AssertionError("unreachable")  # pragma: no cover
+
         raw_contenders = data.get("external_contenders", 0)
-        contender_count = (
-            len(raw_contenders)
-            if isinstance(raw_contenders, (list, tuple, set))
-            else int(raw_contenders)
+        if raw_contenders is None:
+            contender_count = 0
+        elif isinstance(raw_contenders, (list, tuple, set)):
+            contender_count = len(raw_contenders)
+        else:
+            parsed_contenders = _parse_int(raw_contenders, "external_contenders")
+            assert parsed_contenders is not None
+            contender_count = parsed_contenders
+
+        raw_flock = data.get("external_flock_held", False)
+        external_flock_held = (
+            False
+            if raw_flock is None
+            else _parse_strict_bool(raw_flock, "external_flock_held")
         )
+
+        if "vm_pressure" in data:
+            raw_vm = data["vm_pressure"]
+            vm_pressure = "unknown" if raw_vm is None else str(raw_vm)
+        else:
+            vm_pressure = "normal"
+
+        if "thermal_state" in data:
+            raw_thermal = data["thermal_state"]
+            thermal_state = "unknown" if raw_thermal is None else str(raw_thermal)
+        else:
+            thermal_state = "nominal"
+
+        swap_used_mib = _parse_float(
+            data.get("swap_used_mib", 0.0), "swap_used_mib", none_default=0.0
+        )
+        assert swap_used_mib is not None
+        swap_delta_10s_mib = _parse_float(
+            data.get("swap_delta_10s_mib", 0.0), "swap_delta_10s_mib", none_default=0.0
+        )
+        assert swap_delta_10s_mib is not None
+        agx_util_pct = _parse_float(
+            data.get("agx_util_pct", 0.0), "agx_util_pct", none_default=0.0
+        )
+        assert agx_util_pct is not None
+        gpu_cltm_frac = _parse_float(
+            data.get("gpu_cltm_frac", 0.0), "gpu_cltm_frac", none_default=0.0
+        )
+        assert gpu_cltm_frac is not None
+        active_jobs = _parse_int(
+            data.get("active_jobs", 0), "active_jobs", none_default=0
+        )
+        assert active_jobs is not None
+        active_mem_gb = _parse_float(
+            data.get("active_mem_gb", 0.0), "active_mem_gb", none_default=0.0
+        )
+        assert active_mem_gb is not None
+        active_cpu_cores = _parse_int(
+            data.get("active_cpu_cores", 0), "active_cpu_cores", none_default=0
+        )
+        assert active_cpu_cores is not None
+        active_gpu_slots = _parse_int(
+            data.get("active_gpu_slots", 0), "active_gpu_slots", none_default=0
+        )
+        assert active_gpu_slots is not None
+        active_ane_slots = _parse_int(
+            data.get("active_ane_slots", 0), "active_ane_slots", none_default=0
+        )
+        assert active_ane_slots is not None
+        sampled_at = _parse_float(
+            data.get("sampled_at", 0.0), "sampled_at", none_default=0.0
+        )
+        assert sampled_at is not None
+
         return cls(
-            burden_state=data.get("burden_state", BurdenState.IDLE),
-            free_uma_gb=(
-                float(data["free_uma_gb"])
-                if data.get("free_uma_gb") is not None
-                else None
+            burden_state=burden_state,
+            free_uma_gb=_parse_float(
+                data.get("free_uma_gb"), "free_uma_gb", allow_none=True
             ),
-            swap_used_mib=float(data.get("swap_used_mib", 0.0)),
-            swap_delta_10s_mib=float(data.get("swap_delta_10s_mib", 0.0)),
-            vm_pressure=str(data.get("vm_pressure", "normal")),
-            thermal_state=str(data.get("thermal_state", "nominal")),
-            agx_util_pct=float(data.get("agx_util_pct", 0.0)),
-            gpu_cltm_frac=float(data.get("gpu_cltm_frac", 0.0)),
+            swap_used_mib=swap_used_mib,
+            swap_delta_10s_mib=swap_delta_10s_mib,
+            vm_pressure=vm_pressure,
+            thermal_state=thermal_state,
+            agx_util_pct=agx_util_pct,
+            gpu_cltm_frac=gpu_cltm_frac,
             external_contenders=contender_count,
-            external_flock_held=bool(data.get("external_flock_held", False)),
-            active_jobs=int(data.get("active_jobs", 0)),
-            active_mem_gb=float(data.get("active_mem_gb", 0.0)),
-            active_cpu_cores=int(data.get("active_cpu_cores", 0)),
-            active_gpu_slots=int(data.get("active_gpu_slots", 0)),
-            active_ane_slots=int(data.get("active_ane_slots", 0)),
-            sampled_at=float(data.get("sampled_at", 0.0)),
+            external_flock_held=external_flock_held,
+            active_jobs=active_jobs,
+            active_mem_gb=active_mem_gb,
+            active_cpu_cores=active_cpu_cores,
+            active_gpu_slots=active_gpu_slots,
+            active_ane_slots=active_ane_slots,
+            sampled_at=sampled_at,
         )
 
 
@@ -1218,18 +1472,38 @@ class NodeConfig:
     def from_dict(cls, data: Mapping[str, Any]) -> NodeConfig:
         if not isinstance(data, Mapping):
             _raise_validation("NodeConfig payload must be a mapping")
+        drain = _parse_strict_bool(data.get("drain", False), "drain")
+        max_uma_fraction = _parse_float(
+            data.get("max_uma_fraction", 0.78), "max_uma_fraction"
+        )
+        assert max_uma_fraction is not None
+        swap_delta_halt_mib = _parse_float(
+            data.get("swap_delta_halt_mib", 64.0), "swap_delta_halt_mib"
+        )
+        assert swap_delta_halt_mib is not None
+        raw_thermal = data.get("thermal_backpressure_level", "serious")
+        if not isinstance(raw_thermal, str):
+            _raise_validation(f"invalid thermal_backpressure_level {raw_thermal!r}")
+        cltm_clamp_threshold = _parse_float(
+            data.get("cltm_clamp_threshold", 0.15), "cltm_clamp_threshold"
+        )
+        assert cltm_clamp_threshold is not None
+        evict_server_urls = _parse_list(
+            data.get("evict_server_urls", []), "evict_server_urls"
+        )
+        max_log_mib = _parse_int(data.get("max_log_mib", 50), "max_log_mib")
+        assert max_log_mib is not None
+        tags = _parse_list(data.get("tags", []), "tags")
         return cls(
-            drain=bool(data.get("drain", False)),
-            max_uma_fraction=float(data.get("max_uma_fraction", 0.78)),
-            swap_delta_halt_mib=float(data.get("swap_delta_halt_mib", 64.0)),
-            thermal_backpressure_level=str(
-                data.get("thermal_backpressure_level", "serious")
-            ),
-            cltm_clamp_threshold=float(data.get("cltm_clamp_threshold", 0.15)),
+            drain=drain,
+            max_uma_fraction=max_uma_fraction,
+            swap_delta_halt_mib=swap_delta_halt_mib,
+            thermal_backpressure_level=raw_thermal,
+            cltm_clamp_threshold=cltm_clamp_threshold,
             legacy_gpu_lock_path=data.get("legacy_gpu_lock_path"),
-            evict_server_urls=list(data.get("evict_server_urls", [])),
-            max_log_mib=int(data.get("max_log_mib", 50)),
-            tags=list(data.get("tags", [])),
+            evict_server_urls=evict_server_urls,
+            max_log_mib=max_log_mib,
+            tags=tags,
         )
 
 
@@ -1271,28 +1545,34 @@ class NodeRecord:
         caps = (
             caps_raw
             if isinstance(caps_raw, NodeCapabilities)
-            else NodeCapabilities.from_dict(caps_raw or {})
+            else NodeCapabilities.from_dict({} if caps_raw is None else caps_raw)
         )
         tel_raw = data.get("telemetry")
         telemetry = (
             tel_raw
             if isinstance(tel_raw, NodeTelemetry)
-            else NodeTelemetry.from_dict(tel_raw or {})
+            else NodeTelemetry.from_dict({} if tel_raw is None else tel_raw)
         )
         cfg_raw = data.get("config")
         config = (
             cfg_raw
             if isinstance(cfg_raw, NodeConfig)
-            else NodeConfig.from_dict(cfg_raw or {})
+            else NodeConfig.from_dict({} if cfg_raw is None else cfg_raw)
         )
+        registered_at = _parse_float(data.get("registered_at", 0.0), "registered_at")
+        assert registered_at is not None
+        last_heartbeat_at = _parse_float(
+            data.get("last_heartbeat_at", 0.0), "last_heartbeat_at"
+        )
+        assert last_heartbeat_at is not None
         return cls(
             node_id=str(data["node_id"]),
             caps=caps,
             telemetry=telemetry,
             config=config,
             status=str(data.get("status", "online")),
-            registered_at=float(data.get("registered_at", 0.0)),
-            last_heartbeat_at=float(data.get("last_heartbeat_at", 0.0)),
+            registered_at=registered_at,
+            last_heartbeat_at=last_heartbeat_at,
             reserved_strict_job_id=data.get("reserved_strict_job_id"),
         )
 
@@ -1385,43 +1665,92 @@ class JobReceipt:
         if not isinstance(data, Mapping):
             _raise_validation("JobReceipt payload must be a mapping")
         raw_pinned = data.get("pinned_cores")
+        pinned_cores = (
+            _parse_list(raw_pinned, "pinned_cores") if raw_pinned is not None else None
+        )
+        raw_extra = data.get("extra", {})
+        if not isinstance(raw_extra, Mapping):
+            _raise_validation("extra must be a mapping")
+        attempt = _parse_int(data.get("attempt", 1), "attempt")
+        assert attempt is not None
+        fencing_token = _parse_int(data.get("fencing_token", 0), "fencing_token")
+        assert fencing_token is not None
+        quiescence_contenders_start = _parse_int(
+            data.get("quiescence_contenders_start", 0),
+            "quiescence_contenders_start",
+        )
+        assert quiescence_contenders_start is not None
+        demotions_count = _parse_int(data.get("demotions_count", 0), "demotions_count")
+        assert demotions_count is not None
         return cls(
             schema_version=str(data.get("schema_version", RECEIPT_SCHEMA_VERSION)),
             job_id=str(data.get("job_id", "")),
             node_id=str(data.get("node_id", "")),
-            attempt=int(data.get("attempt", 1)),
-            fencing_token=int(data.get("fencing_token", 0)),
+            attempt=attempt,
+            fencing_token=fencing_token,
             queue=str(data.get("queue", "")),
             workload_class=str(data.get("workload_class", "")),
             state=str(data.get("state", "")),
-            exit_code=data.get("exit_code"),
+            exit_code=_parse_int(data.get("exit_code"), "exit_code", allow_none=True),
             failure_reason=data.get("failure_reason"),
-            started_at=data.get("started_at"),
-            finished_at=data.get("finished_at"),
-            duration_sec=data.get("duration_sec"),
-            queue_wait_sec=data.get("queue_wait_sec"),
-            swap_start_mib=data.get("swap_start_mib"),
-            swap_end_mib=data.get("swap_end_mib"),
-            swap_delta_mib=data.get("swap_delta_mib"),
-            free_uma_start_gb=data.get("free_uma_start_gb"),
-            free_uma_end_gb=data.get("free_uma_end_gb"),
-            peak_rss_mib=data.get("peak_rss_mib"),
-            peak_phys_footprint_mib=data.get("peak_phys_footprint_mib"),
-            agx_util_start_pct=data.get("agx_util_start_pct"),
-            agx_util_end_pct=data.get("agx_util_end_pct"),
-            gpu_cltm_frac=data.get("gpu_cltm_frac"),
+            started_at=_parse_float(
+                data.get("started_at"), "started_at", allow_none=True
+            ),
+            finished_at=_parse_float(
+                data.get("finished_at"), "finished_at", allow_none=True
+            ),
+            duration_sec=_parse_float(
+                data.get("duration_sec"), "duration_sec", allow_none=True
+            ),
+            queue_wait_sec=_parse_float(
+                data.get("queue_wait_sec"), "queue_wait_sec", allow_none=True
+            ),
+            swap_start_mib=_parse_float(
+                data.get("swap_start_mib"), "swap_start_mib", allow_none=True
+            ),
+            swap_end_mib=_parse_float(
+                data.get("swap_end_mib"), "swap_end_mib", allow_none=True
+            ),
+            swap_delta_mib=_parse_float(
+                data.get("swap_delta_mib"), "swap_delta_mib", allow_none=True
+            ),
+            free_uma_start_gb=_parse_float(
+                data.get("free_uma_start_gb"), "free_uma_start_gb", allow_none=True
+            ),
+            free_uma_end_gb=_parse_float(
+                data.get("free_uma_end_gb"), "free_uma_end_gb", allow_none=True
+            ),
+            peak_rss_mib=_parse_float(
+                data.get("peak_rss_mib"), "peak_rss_mib", allow_none=True
+            ),
+            peak_phys_footprint_mib=_parse_float(
+                data.get("peak_phys_footprint_mib"),
+                "peak_phys_footprint_mib",
+                allow_none=True,
+            ),
+            agx_util_start_pct=_parse_float(
+                data.get("agx_util_start_pct"), "agx_util_start_pct", allow_none=True
+            ),
+            agx_util_end_pct=_parse_float(
+                data.get("agx_util_end_pct"), "agx_util_end_pct", allow_none=True
+            ),
+            gpu_cltm_frac=_parse_float(
+                data.get("gpu_cltm_frac"), "gpu_cltm_frac", allow_none=True
+            ),
             thermal_state_start=data.get("thermal_state_start"),
             thermal_state_end=data.get("thermal_state_end"),
             quiesce_mode=str(data.get("quiesce_mode", "none")),
-            quiescence_contenders_start=int(
-                data.get("quiescence_contenders_start", 0)
+            quiescence_contenders_start=quiescence_contenders_start,
+            evicted_servers=_parse_list(
+                data.get("evicted_servers", []), "evicted_servers"
             ),
-            evicted_servers=list(data.get("evicted_servers", [])),
             placement_backend=str(data.get("placement_backend", "")),
             core_tier_applied=str(data.get("core_tier_applied", "")),
-            pinned_cores=list(raw_pinned) if raw_pinned is not None else None,
-            demotions_count=int(data.get("demotions_count", 0)),
+            pinned_cores=pinned_cores,
+            demotions_count=demotions_count,
             legacy_lock_path=data.get("legacy_lock_path"),
-            artifact_names=list(data.get("artifact_names", [])),
-            extra=dict(data.get("extra", {})),
+            artifact_names=_parse_list(
+                data.get("artifact_names", []), "artifact_names"
+            ),
+            extra=dict(raw_extra),
         )
