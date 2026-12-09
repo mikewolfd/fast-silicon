@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import gc
 import json
 import math
+import numbers
 import os
 from pathlib import Path
 import platform
@@ -111,6 +112,24 @@ _ROOFLINE_BW_METRIC_KEYS: tuple[str, ...] = (
     "cand_gbps",
 )
 _HOST_DRAM_ROOFLINE_CACHE: tuple[float | None, int | None] | None = None
+_APPLE_SILICON_MATCH_ORDER: tuple[str, ...] = (
+    "Apple M5 Max",
+    "Apple M5 Pro",
+    "Apple M5",
+    "Apple M4 Max",
+    "Apple M4 Pro",
+    "Apple M4",
+)
+_APPLE_SILICON_BRAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (
+        name,
+        re.compile(
+            rf"(?<![a-z0-9]){re.escape(name.lower())}(?![a-z0-9])(?!\s+(?:pro|max|ultra|extreme)\b)",
+            re.IGNORECASE,
+        ),
+    )
+    for name in _APPLE_SILICON_MATCH_ORDER
+)
 
 _LIBPROC_CACHE: Any = None
 _LIBSYSTEM_CACHE: Any = None
@@ -900,14 +919,19 @@ def wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
                 pass
 
 
+def _is_real_number(val: Any) -> bool:
+    return isinstance(val, numbers.Real) and not isinstance(val, (bool, np.bool_))
+
+
 def _match_apple_silicon_profile(hw: Mapping[str, Any]) -> dict[str, Any] | None:
     brand = str(hw.get("brand") or "").strip()
-    if brand in SUPPORTED_APPLE_SILICON_PROFILES:
-        return SUPPORTED_APPLE_SILICON_PROFILES[brand]
-    brand_low = brand.lower()
-    for name in ("Apple M5 Max", "Apple M5 Pro", "Apple M5", "Apple M4 Max", "Apple M4 Pro", "Apple M4"):
-        if name.lower() in brand_low:
-            return SUPPORTED_APPLE_SILICON_PROFILES[name]
+    if brand:
+        if brand in SUPPORTED_APPLE_SILICON_PROFILES:
+            return SUPPORTED_APPLE_SILICON_PROFILES[brand]
+        for name, pat in _APPLE_SILICON_BRAND_PATTERNS:
+            if pat.search(brand):
+                return SUPPORTED_APPLE_SILICON_PROFILES[name]
+        return None
     chip_family = str(hw.get("chip_family") or "").strip().lower()
     if chip_family:
         for profile in SUPPORTED_APPLE_SILICON_PROFILES.values():
@@ -932,14 +956,14 @@ def resolve_host_dram_roofline(hw: Mapping[str, Any] | None = None) -> tuple[flo
 
     explicit_peak: float | None = None
     raw_peak = hw.get("host_peak_dram_gb_s")
-    if isinstance(raw_peak, (int, float)) and not isinstance(raw_peak, bool):
+    if _is_real_number(raw_peak):
         pf = float(raw_peak)
         if math.isfinite(pf) and pf > 0.0:
             explicit_peak = pf
 
     explicit_slc: int | None = None
     raw_slc = hw.get("l2_slc_bytes")
-    if isinstance(raw_slc, (int, float)) and not isinstance(raw_slc, bool):
+    if _is_real_number(raw_slc):
         sf = float(raw_slc)
         if math.isfinite(sf) and sf >= 0.0:
             explicit_slc = int(sf)
@@ -950,14 +974,14 @@ def resolve_host_dram_roofline(hw: Mapping[str, Any] | None = None) -> tuple[flo
     if profile is not None:
         fam = str(profile["chip_family"])
         gpu_cores = hw.get("gpu_cores")
-        if fam in _LOW_BIN_MAX_ROOFLINE and gpu_cores == 32:
+        if fam in _LOW_BIN_MAX_ROOFLINE and _is_real_number(gpu_cores) and int(gpu_cores) == 32:
             prof_peak, prof_slc = _LOW_BIN_MAX_ROOFLINE[fam]
         else:
             prof_peak = float(profile["nominal_bw_gbs"])
             prof_slc = _CHIP_L2_SLC_BYTES.get(fam, _DEFAULT_FALLBACK_L2_SLC_BYTES)
         p_l2 = hw.get("perflevel0_l2_bytes")
-        if isinstance(p_l2, int) and not isinstance(p_l2, bool) and p_l2 > 0:
-            prof_slc = max(prof_slc, p_l2)
+        if isinstance(p_l2, numbers.Integral) and not isinstance(p_l2, (bool, np.bool_)) and int(p_l2) > 0:
+            prof_slc = max(prof_slc, int(p_l2))
 
     return (
         explicit_peak if explicit_peak is not None else prof_peak,
@@ -984,59 +1008,50 @@ def check_roofline_bw_sanity(
     (`working_set_bytes <= l2_slc_bytes`) and realistic DRAM readings (`<= 1.05x` nominal peak)
     stay silent.
     """
-    if isinstance(gb_s, bool) or not isinstance(gb_s, (int, float)):
+    if not _is_real_number(gb_s):
         raise ValueError(f"gb_s must be a finite non-negative number, got {gb_s!r}")
     measured_gb_s = float(gb_s)
     if not math.isfinite(measured_gb_s) or measured_gb_s < 0.0:
         raise ValueError(f"gb_s must be finite and >= 0.0, got {gb_s!r}")
 
-    if isinstance(working_set_bytes, bool) or not isinstance(working_set_bytes, (int, float)):
+    if not _is_real_number(working_set_bytes):
         raise ValueError(f"working_set_bytes must be a finite non-negative number, got {working_set_bytes!r}")
     ws_f = float(working_set_bytes)
     if not math.isfinite(ws_f) or ws_f < 0.0:
         raise ValueError(f"working_set_bytes must be finite and >= 0, got {working_set_bytes!r}")
     ws_bytes = int(ws_f)
 
-    if isinstance(max_ratio, bool) or not isinstance(max_ratio, (int, float)):
+    if not _is_real_number(max_ratio):
         raise ValueError(f"max_ratio must be finite and > 0.0, got {max_ratio!r}")
     ratio_limit = float(max_ratio)
     if not math.isfinite(ratio_limit) or ratio_limit <= 0.0:
         raise ValueError(f"max_ratio must be finite and > 0.0, got {max_ratio!r}")
 
-    peak_gb_s: float | None
-    cache_bytes: int | None
-    if host_peak_dram_gb_s is not None and l2_slc_bytes is not None:
-        if isinstance(host_peak_dram_gb_s, bool) or not isinstance(host_peak_dram_gb_s, (int, float)):
+    peak_gb_s: float | None = None
+    if host_peak_dram_gb_s is not None:
+        if not _is_real_number(host_peak_dram_gb_s):
             raise ValueError(f"host_peak_dram_gb_s must be finite and > 0.0, got {host_peak_dram_gb_s!r}")
         peak_gb_s = float(host_peak_dram_gb_s)
-        if isinstance(l2_slc_bytes, bool) or not isinstance(l2_slc_bytes, (int, float)):
+        if not math.isfinite(peak_gb_s) or peak_gb_s <= 0.0:
+            raise ValueError(f"host_peak_dram_gb_s must be finite and > 0.0, got {host_peak_dram_gb_s!r}")
+
+    cache_bytes: int | None = None
+    if l2_slc_bytes is not None:
+        if not _is_real_number(l2_slc_bytes):
             raise ValueError(f"l2_slc_bytes must be finite and >= 0, got {l2_slc_bytes!r}")
         slc_f = float(l2_slc_bytes)
         if not math.isfinite(slc_f) or slc_f < 0.0:
             raise ValueError(f"l2_slc_bytes must be finite and >= 0, got {l2_slc_bytes!r}")
         cache_bytes = int(slc_f)
-    else:
+
+    if peak_gb_s is None or cache_bytes is None:
         det_peak, det_slc = resolve_host_dram_roofline(hw)
-        if host_peak_dram_gb_s is not None:
-            if isinstance(host_peak_dram_gb_s, bool) or not isinstance(host_peak_dram_gb_s, (int, float)):
-                raise ValueError(f"host_peak_dram_gb_s must be finite and > 0.0, got {host_peak_dram_gb_s!r}")
-            peak_gb_s = float(host_peak_dram_gb_s)
-        else:
+        if peak_gb_s is None:
             peak_gb_s = det_peak
-        if l2_slc_bytes is not None:
-            if isinstance(l2_slc_bytes, bool) or not isinstance(l2_slc_bytes, (int, float)):
-                raise ValueError(f"l2_slc_bytes must be finite and >= 0, got {l2_slc_bytes!r}")
-            slc_f = float(l2_slc_bytes)
-            if not math.isfinite(slc_f) or slc_f < 0.0:
-                raise ValueError(f"l2_slc_bytes must be finite and >= 0, got {l2_slc_bytes!r}")
-            cache_bytes = int(slc_f)
-        else:
+        if cache_bytes is None:
             cache_bytes = det_slc if det_slc is not None else (
                 _DEFAULT_FALLBACK_L2_SLC_BYTES if peak_gb_s is not None else None
             )
-
-    if peak_gb_s is not None and (not math.isfinite(peak_gb_s) or peak_gb_s <= 0.0):
-        raise ValueError(f"host_peak_dram_gb_s must be finite and > 0.0, got {host_peak_dram_gb_s!r}")
 
     out_of_cache = bool(cache_bytes is not None and ws_bytes > cache_bytes)
     threshold_gb_s: float | None = None
@@ -1285,7 +1300,7 @@ def interleaved_abba(
             (a_runs if tag == "A" else b_runs).append(res)
 
     def _agg(runs: list[dict[str, Any]]) -> dict[str, Any]:
-        keys = [k for k, v in runs[0].items() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        keys = [k for k, v in runs[0].items() if _is_real_number(v)]
         return {k: round(float(np.median([r[k] for r in runs])), 4) for k in keys}
 
     def _drift(runs: list[dict[str, Any]]) -> dict[str, float | None]:
@@ -1322,7 +1337,7 @@ def interleaved_abba(
     hw_ctx = out.get("env_telemetry")
     for arm, med in (("A", out["A_median"]), ("B", out["B_median"])):
         arm_ws: Any = working_set_bytes if working_set_bytes is not None else med.get("working_set_bytes", med.get("weight_bytes"))
-        if arm_ws is None or isinstance(arm_ws, bool) or not isinstance(arm_ws, (int, float)):
+        if arm_ws is None or not _is_real_number(arm_ws):
             continue
         arm_ws_f = float(arm_ws)
         if not math.isfinite(arm_ws_f) or arm_ws_f < 0.0:
@@ -1331,7 +1346,7 @@ def interleaved_abba(
             if bw_key not in med:
                 continue
             bw_val = med[bw_key]
-            if isinstance(bw_val, bool) or not isinstance(bw_val, (int, float)):
+            if not _is_real_number(bw_val):
                 continue
             bw_f = float(bw_val)
             if not math.isfinite(bw_f) or bw_f < 0.0:

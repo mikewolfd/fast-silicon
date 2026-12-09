@@ -1028,4 +1028,105 @@ def good_cases(fn, x, chain_ops: int, idx: int):
         f.format() for f in rep_clean.findings
     ]
 
+    # Nested compound blocks inside loop body (`with`, `if/else`, `try`), `AnnAssign`, and step/const edge cases.
+    nested_and_edge_bad = """
+import mlx.core as mx
+
+def bad_nested_and_edges(fn, fn_a, fn_b, chain_ops: int, stream):
+    for s in range(chain_ops):
+        with mx.stream(stream):
+            out_w = fn(s)
+    mx.eval(out_w)
+
+    for s in range(chain_ops):
+        if s % 2 == 0:
+            out_if = fn_a(s)
+        else:
+            out_if = fn_b(s)
+    mx.eval(out_if)
+
+    for s in range(chain_ops):
+        try:
+            out_try = fn(s)
+        except RuntimeError:
+            out_try = fn_b(s)
+    mx.eval(out_try)
+
+    for s in range(10, 0, -2):
+        out_neg_step = fn(s)
+    mx.eval(out_neg_step)
+
+    for s in range(chain_ops):
+        out_ann: object = fn(s)
+    mx.eval(out_ann)
+
+    return out_w, out_if, out_try, out_neg_step, out_ann
+"""
+    rep_nested = check_mlx_source(nested_and_edge_bad, filename="bench_dce_nested_bad.py")
+    nested_warns = [f for f in rep_nested.warnings if f.rule_id == "MLX_BENCH_UNCHAINED_LOOP_DCE"]
+    assert [f.line for f in nested_warns] == [5, 10, 17, 24, 28], [f.format() for f in nested_warns]
+    assert "5 iterations" in nested_warns[3].message
+
+    edge_clean = """
+import mlx.core as mx
+
+def clean_edges(fn, x, out_arr, chain_ops: int, idx: int, stream):
+    # Invalid / empty / boolean / div-by-zero constant bounds never crash or false-trigger
+    for s in range(0, 10, 0):
+        c1 = fn(s)
+    mx.eval(c1)
+
+    for s in range(0, 10, -1):
+        c2 = fn(s)
+    mx.eval(c2)
+
+    for s in range(True):
+        c3 = fn(s)
+    mx.eval(c3)
+
+    for s in range(10 // 0):
+        c4 = fn(s)
+    mx.eval(c4)
+
+    # Trivial 0/1-iter dynamic ranges (3-arg step=1 and Ast.Sub)
+    for s in range(idx, idx + 1, 1):
+        c5 = fn(s)
+    mx.eval(c5)
+
+    for s in range(idx, idx - 1):
+        c6 = fn(s)
+    mx.eval(c6)
+
+    # Chained binary accumulation `acc = acc + out` and indexed store `out_arr[s] = fn(s)`
+    acc = x
+    for s in range(chain_ops):
+        tmp = fn(s)
+        acc = acc + tmp
+    mx.eval(acc)
+
+    for s in range(chain_ops):
+        out_arr[s] = fn(s)
+    mx.eval(out_arr)
+
+    # Exemption comment on enclosing `with` header and nested def isolation
+    for s in range(chain_ops):
+        with mx.stream(stream):  # guard: allow-dce
+            ex_w = fn(s)
+    mx.eval(ex_w)
+
+    outer_val = x
+    for s in range(chain_ops):
+        def _inner():
+            outer_val = fn(s)
+            return outer_val
+    mx.eval(outer_val)
+
+    return c1, c2, c3, c4, c5, c6, acc, out_arr, ex_w, outer_val
+"""
+    rep_edge_clean = check_mlx_source(edge_clean, filename="bench_dce_edge_clean.py")
+    assert not any(f.rule_id == "MLX_BENCH_UNCHAINED_LOOP_DCE" for f in rep_edge_clean.findings), [
+        f.format() for f in rep_edge_clean.findings
+    ]
+
+
 

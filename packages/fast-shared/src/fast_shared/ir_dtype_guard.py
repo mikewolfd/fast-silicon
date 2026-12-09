@@ -1684,7 +1684,7 @@ class _MlxAstChecker(ast.NodeVisitor):
 
     @staticmethod
     def _is_trivial_unit_dynamic_range(start: ast.AST, stop: ast.AST) -> bool:
-        """Return True if `range(start, stop)` is provably 0 or 1 iterations (e.g. `range(i, i + 1)`)."""
+        """Return True if `range(start, stop)` (with step 1) is provably 0 or 1 iterations."""
         start_dump = ast.dump(start, include_attributes=False)
         if ast.dump(stop, include_attributes=False) == start_dump:
             return True
@@ -1697,6 +1697,11 @@ class _MlxAstChecker(ast.NodeVisitor):
                 lhs = _MlxAstChecker._eval_const_int(stop.left)
                 if lhs is not None and lhs <= 1:
                     return True
+        elif isinstance(stop, ast.BinOp) and isinstance(stop.op, ast.Sub):
+            if ast.dump(stop.left, include_attributes=False) == start_dump:
+                rhs = _MlxAstChecker._eval_const_int(stop.right)
+                if rhs is not None and rhs >= -1:
+                    return True
         return False
 
     @staticmethod
@@ -1706,6 +1711,11 @@ class _MlxAstChecker(ast.NodeVisitor):
         if step < 0:
             return max(0, (start - stop - step - 1) // (-step))
         return 0
+
+    @staticmethod
+    def _has_dynamic_leaf(expr: ast.AST) -> bool:
+        """Return True if `expr` contains a non-constant runtime reference (e.g. Name/Attribute/Call/Subscript)."""
+        return any(isinstance(sub, (ast.Name, ast.Attribute, ast.Call, ast.Subscript)) for sub in ast.walk(expr))
 
     @classmethod
     def _parse_range_iteration_bound(cls, it: ast.AST) -> tuple[bool, int | None, str]:
@@ -1731,9 +1741,11 @@ class _MlxAstChecker(ast.NodeVisitor):
         for arg, cval in zip(it.args, const_args):
             if cval is not None:
                 continue
-            if not isinstance(arg, allowed_dynamic):
+            if not isinstance(arg, allowed_dynamic) or not cls._has_dynamic_leaf(arg):
                 return False, None, ""
-        if len(it.args) == 2 and cls._is_trivial_unit_dynamic_range(it.args[0], it.args[1]):
+        if (len(it.args) == 2 or (len(it.args) == 3 and const_args[2] == 1)) and cls._is_trivial_unit_dynamic_range(
+            it.args[0], it.args[1]
+        ):
             return False, None, ""
         if len(it.args) == 3 and const_args[2] == 0:
             return False, None, ""
@@ -1750,6 +1762,47 @@ class _MlxAstChecker(ast.NodeVisitor):
         while isinstance(cur, ast.Subscript):
             cur = cur.value
         return isinstance(cur, (ast.Call, ast.BinOp))
+
+    def _collect_overwritten_assigns(
+        self,
+        stmts: Sequence[ast.stmt],
+        loaded_in_body: set[str],
+        overwritten: set[str],
+    ) -> None:
+        """Recursively collect unchained compute assignments inside a loop body, skipping nested defs/classes."""
+        for bstmt in stmts:
+            if self._line_has_ignore(bstmt.lineno, "dce"):
+                continue
+            if isinstance(bstmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(bstmt, (ast.With, ast.AsyncWith, ast.If, ast.Try, ast.For, ast.AsyncFor, ast.While)):
+                self._collect_overwritten_assigns(bstmt.body, loaded_in_body, overwritten)
+                if isinstance(bstmt, (ast.If, ast.Try, ast.For, ast.AsyncFor, ast.While)) and bstmt.orelse:
+                    self._collect_overwritten_assigns(bstmt.orelse, loaded_in_body, overwritten)
+                if isinstance(bstmt, ast.Try):
+                    for h in bstmt.handlers:
+                        if not self._line_has_ignore(h.lineno, "dce"):
+                            self._collect_overwritten_assigns(h.body, loaded_in_body, overwritten)
+                    if bstmt.finalbody:
+                        self._collect_overwritten_assigns(bstmt.finalbody, loaded_in_body, overwritten)
+                continue
+            target_names: list[str] = []
+            rhs: ast.AST | None = None
+            if isinstance(bstmt, ast.Assign) and len(bstmt.targets) == 1:
+                tgt = bstmt.targets[0]
+                rhs = bstmt.value
+                if isinstance(tgt, ast.Name):
+                    target_names = [tgt.id]
+                elif isinstance(tgt, (ast.Tuple, ast.List)) and tgt.elts and all(isinstance(e, ast.Name) for e in tgt.elts):
+                    target_names = [e.id for e in tgt.elts if isinstance(e, ast.Name)]
+            elif isinstance(bstmt, ast.AnnAssign) and isinstance(bstmt.target, ast.Name) and bstmt.value is not None:
+                target_names = [bstmt.target.id]
+                rhs = bstmt.value
+            if target_names and self._is_compute_rhs(rhs):
+                # If any target of a tuple/single unpack is loaded in the body (e.g. `q, lse = fn(q)`),
+                # the call has a loop-carried dependency and its outputs are not silently DCE'd.
+                if not any(name in loaded_in_body for name in target_names):
+                    overwritten.update(target_names)
 
     def _check_unchained_loop_dce(self, stmts: Sequence[ast.stmt]) -> None:
         """Detect `for _ in range(N): out = op(x)` followed by `mx.eval(out)` (silent MLX lazy-DCE)."""
@@ -1806,26 +1859,7 @@ class _MlxAstChecker(ast.NodeVisitor):
                     loaded_in_body.add(sub.id)
             if body_has_sync_or_collect:
                 continue
-            for bstmt in st.body:
-                if self._line_has_ignore(bstmt.lineno, "dce"):
-                    continue
-                target_names: list[str] = []
-                rhs: ast.AST | None = None
-                if isinstance(bstmt, ast.Assign) and len(bstmt.targets) == 1:
-                    tgt = bstmt.targets[0]
-                    rhs = bstmt.value
-                    if isinstance(tgt, ast.Name):
-                        target_names = [tgt.id]
-                    elif isinstance(tgt, (ast.Tuple, ast.List)) and tgt.elts and all(isinstance(e, ast.Name) for e in tgt.elts):
-                        target_names = [e.id for e in tgt.elts if isinstance(e, ast.Name)]
-                elif isinstance(bstmt, ast.AnnAssign) and isinstance(bstmt.target, ast.Name) and bstmt.value is not None:
-                    target_names = [bstmt.target.id]
-                    rhs = bstmt.value
-                if target_names and self._is_compute_rhs(rhs):
-                    # If any target of a tuple/single unpack is loaded in the body (e.g. `q, lse = fn(q)`),
-                    # the call has a loop-carried dependency and its outputs are not silently DCE'd.
-                    if not any(name in loaded_in_body for name in target_names):
-                        overwritten.update(target_names)
+            self._collect_overwritten_assigns(st.body, loaded_in_body, overwritten)
             dce_vars = sorted((overwritten & eval_vars) - loaded_in_body)
             if dce_vars:
                 if n_val is not None:

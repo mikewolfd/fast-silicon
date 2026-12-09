@@ -368,8 +368,11 @@ def test_collect_daemon_four_bucket_metrics_and_cold_warm_split_cpu() -> None:
     assert res.returncode == 0, f"stderr={res.stderr}"
 
 
-def test_resolve_host_dram_roofline_and_check_roofline_bw_sanity_cpu() -> None:
+def test_resolve_host_dram_roofline_and_check_roofline_bw_sanity_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify `fs-jp3b`: DRAM BW sanity helper catches >1.05x out-of-cache DCE/cache-hit & stays silent otherwise."""
+    import numpy as np
+    import fast_shared.bench as bench_mod
+
     mib = 1024 * 1024
     assert DEFAULT_ROOFLINE_BW_SANITY_MULTIPLIER == pytest.approx(1.05)
     assert SUSPECT_DCE_OR_CACHE_HIT_CODE == "SUSPECT_DCE_OR_CACHE_HIT"
@@ -386,12 +389,18 @@ def test_resolve_host_dram_roofline_and_check_roofline_bw_sanity_cpu() -> None:
     assert resolve_host_dram_roofline({"host_peak_dram_gb_s": 800.0, "l2_slc_bytes": 64 * mib}) == (800.0, 64 * mib)
     assert resolve_host_dram_roofline({"brand": "Generic x86_64 CPU"}) == (None, None)
 
-    # 2. Triggers above 1.05x on out-of-cache working sets (reproducing fs-rl2s M4 Pro DCE cases).
+    # Unrecognized Ultra / future numeric SKUs must NEVER misclassify as Base M4/M5.
+    for unknown_brand in ("Apple M4 Ultra", "Apple M5 Ultra", "Apple M40", "Apple M4 Pro Max"):
+        assert resolve_host_dram_roofline({"brand": unknown_brand}) == (None, None)
+        res_unk = check_roofline_bw_sanity(700.0, 128 * mib, hw={"brand": unknown_brand})
+        assert res_unk["ok"] is True and res_unk["suspect"] is False and res_unk["host_peak_dram_gb_s"] is None
+
+    # 2. Triggers above 1.05x on out-of-cache working sets (reproducing fs-rl2s M4 Pro DCE cases + numpy scalars).
     dense_dce = check_roofline_bw_sanity(
-        623.14,
-        53 * mib,
-        host_peak_dram_gb_s=273.0,
-        l2_slc_bytes=24 * mib,
+        np.float32(623.14),
+        np.int64(53 * mib),
+        host_peak_dram_gb_s=np.float32(273.0),
+        l2_slc_bytes=np.int32(24 * mib),
         label="dense_down_2560x9216",
     )
     assert dense_dce["ok"] is False
@@ -462,18 +471,42 @@ def test_resolve_host_dram_roofline_and_check_roofline_bw_sanity_cpu() -> None:
     with pytest.warns(RuntimeWarning, match="SUSPECT_DCE_OR_CACHE_HIT"):
         check_roofline_bw_sanity(400.0, 64 * mib, host_peak_dram_gb_s=273.0, l2_slc_bytes=24 * mib, warn=True)
 
-    # 7. Invalid arguments raise ValueError.
+    # 7. Invalid arguments (including np.bool_ and float("inf")) raise ValueError upfront without probing hardware.
+    probe_calls = {"n": 0}
+
+    def _fake_probe() -> dict[str, object]:
+        probe_calls["n"] += 1
+        return {"brand": "Apple M4 Pro", "gpu_cores": 20}
+
+    monkeypatch.setattr(bench_mod, "_HOST_DRAM_ROOFLINE_CACHE", None)
+    monkeypatch.setattr(bench_mod, "probe_host_hardware", _fake_probe)
     for bad_kwargs in (
         {"gb_s": -1.0, "working_set_bytes": 64 * mib},
         {"gb_s": float("nan"), "working_set_bytes": 64 * mib},
+        {"gb_s": float("inf"), "working_set_bytes": 64 * mib},
         {"gb_s": True, "working_set_bytes": 64 * mib},
+        {"gb_s": np.bool_(True), "working_set_bytes": 64 * mib},
         {"gb_s": 100.0, "working_set_bytes": -1},
+        {"gb_s": 100.0, "working_set_bytes": float("inf")},
         {"gb_s": 100.0, "working_set_bytes": 64 * mib, "max_ratio": 0.0},
-        {"gb_s": 100.0, "working_set_bytes": 64 * mib, "host_peak_dram_gb_s": 0.0, "l2_slc_bytes": 24 * mib},
-        {"gb_s": 100.0, "working_set_bytes": 64 * mib, "host_peak_dram_gb_s": 273.0, "l2_slc_bytes": -1},
+        {"gb_s": 100.0, "working_set_bytes": 64 * mib, "max_ratio": float("inf")},
+        {"gb_s": 100.0, "working_set_bytes": 64 * mib, "host_peak_dram_gb_s": 0.0},
+        {"gb_s": 100.0, "working_set_bytes": 64 * mib, "host_peak_dram_gb_s": float("inf")},
+        {"gb_s": 100.0, "working_set_bytes": 64 * mib, "l2_slc_bytes": -1},
+        {"gb_s": 100.0, "working_set_bytes": 64 * mib, "l2_slc_bytes": float("inf")},
     ):
         with pytest.raises(ValueError):
             check_roofline_bw_sanity(**bad_kwargs)
+    assert probe_calls["n"] == 0
+
+    # 8. Single-probe caching on resolve_host_dram_roofline(None) and collect_env_telemetry roofline fields.
+    assert resolve_host_dram_roofline() == (273.0, 24 * mib)
+    assert resolve_host_dram_roofline() == (273.0, 24 * mib)
+    assert probe_calls["n"] == 1
+
+    telem = bench_mod.collect_env_telemetry()
+    assert telem["host_peak_dram_gb_s"] == 273.0
+    assert telem["l2_slc_bytes"] == 24 * mib
 
 
 def test_interleaved_abba_emits_roofline_bw_sanity_warnings_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -481,6 +514,7 @@ def test_interleaved_abba_emits_roofline_bw_sanity_warnings_cpu(monkeypatch: pyt
     import sys
     import types
     import warnings
+    import numpy as np
 
     fake_mx = types.ModuleType("mlx.core")
     fake_mx.synchronize = lambda: None  # type: ignore[attr-defined]
@@ -495,11 +529,11 @@ def test_interleaved_abba_emits_roofline_bw_sanity_warnings_cpu(monkeypatch: pyt
 
     mib = 1024 * 1024
 
-    # 1. Suspect out-of-cache DCE result (> 1.05x M4 Pro 273 GB/s) triggers warning + telemetry record.
+    # 1. Suspect out-of-cache DCE result (> 1.05x M4 Pro 273 GB/s, with numpy scalars) triggers warning + telemetry record.
     with pytest.warns(RuntimeWarning, match="SUSPECT_DCE_OR_CACHE_HIT"):
         res_bad = interleaved_abba(
-            lambda: {"gb_s": 210.0, "working_set_bytes": 53 * mib},
-            lambda: {"gb_s": 623.14, "working_set_bytes": 53 * mib},
+            lambda: {"gb_s": np.float32(210.0), "working_set_bytes": np.int64(53 * mib)},
+            lambda: {"gb_s": np.float32(623.14), "working_set_bytes": np.int64(53 * mib)},
             warmup=False,
             rounds=2,
             include_telemetry=False,
@@ -512,7 +546,23 @@ def test_interleaved_abba_emits_roofline_bw_sanity_warnings_cpu(monkeypatch: pyt
     assert w0["code"] == "SUSPECT_DCE_OR_CACHE_HIT"
     assert w0["suspect"] is True
 
-    # 2. Realistic DRAM BW and in-cache working sets remain completely silent.
+    # 2. warn_roofline_bw=False still populates telemetry warnings without emitting RuntimeWarning.
+    with warnings.catch_warnings(record=True) as caught_quiet:
+        warnings.simplefilter("always")
+        res_quiet = interleaved_abba(
+            lambda: {"gb_s": 210.0, "working_set_bytes": 53 * mib},
+            lambda: {"gb_s": 623.14, "working_set_bytes": 53 * mib},
+            warmup=False,
+            rounds=2,
+            include_telemetry=False,
+            host_peak_dram_gb_s=273.0,
+            l2_slc_bytes=24 * mib,
+            warn_roofline_bw=False,
+        )
+    assert len(res_quiet["roofline_bw_warnings"]) == 1
+    assert [w for w in caught_quiet if issubclass(w.category, RuntimeWarning)] == []
+
+    # 3. Realistic DRAM BW and in-cache working sets remain completely silent.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         res_ok = interleaved_abba(
