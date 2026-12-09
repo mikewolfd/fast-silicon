@@ -61,6 +61,7 @@ for _pkg_src in (
         sys.path.insert(0, str(_pkg_src))
 
 from fast_shared.bench import (
+    GPU_LOCK_HELD_PATH_ENV,
     InsufficientUmaHeadroomError,
     SwapWindowInfo,
     check_system_quiescence,
@@ -114,12 +115,15 @@ _DEFAULT_CAPABILITY_SUITES: tuple[str, ...] = (
 _PACKAGE_DEFAULT_EXTRA_FLAGS: dict[str, dict[str, str]] = {
     "standard": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "public-pplx": "--pplx-doc-pooling maxsim_1024",
     },
     "text-2m": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "public-pplx": "--pplx-doc-pooling maxsim_1024",
     },
     "medium-2m": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "public-pplx": "--pplx-doc-pooling maxsim_1024",
         # Keep 20B/35B inside the ~2-minute mixed budget (Cat 4 structured/tool-use wave;
         # pass --extra-args "--categories 3,4" to include Cat 3 as well).
         "fast-gpt-oss": "--categories 4",
@@ -129,6 +133,7 @@ _PACKAGE_DEFAULT_EXTRA_FLAGS: dict[str, dict[str, str]] = {
     },
     "long-context": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "public-pplx": "--pplx-doc-pooling maxsim_1024",
         "fast-gemma4": "--categories 6",
         "fast-qwen3": "--categories 6",
         "fast-gpt-oss": "--categories 6",
@@ -140,6 +145,7 @@ _PACKAGE_DEFAULT_EXTRA_FLAGS: dict[str, dict[str, str]] = {
     },
     "long-context-fast": {
         "fast-pplx": "--pplx-doc-pooling maxsim_1024",
+        "public-pplx": "--pplx-doc-pooling maxsim_1024",
         "fast-gemma4": "--categories 6",
         "fast-qwen3": "--categories 6",
         "fast-gpt-oss": "--categories 6",
@@ -182,25 +188,23 @@ def _outer_gpu_lock(
     min_free_mem_gib: float | None = None,
 ) -> Iterator[SwapWindowInfo | None]:
     eff_lock = str(lock_path) if lock_path is not None else _LOCK_PATH
-    inherited = (
-        os.environ.get("M4_GPU_LOCK_HELD") == "1"
-        and (lock_path is None or os.path.realpath(eff_lock) == os.path.realpath(_LOCK_PATH))
-    )
-    if inherited:
-        if min_free_mem_gib is not None and float(min_free_mem_gib) > 0.0:
-            check_uma_headroom(float(min_free_mem_gib), label="benchmark_hardest", lock_path=eff_lock)
-        yield None
-        return
+    resolved_eff = os.path.realpath(eff_lock)
     with locked_swap_window(eff_lock, label="benchmark_hardest", min_free_mem_gib=min_free_mem_gib) as info:
-        prev = os.environ.get("M4_GPU_LOCK_HELD")
+        prev_m4 = os.environ.get("M4_GPU_LOCK_HELD")
+        prev_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV)
+        os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_eff
         os.environ["M4_GPU_LOCK_HELD"] = "1"
         try:
             yield info
         finally:
-            if prev is None:
+            if prev_path is None:
+                os.environ.pop(GPU_LOCK_HELD_PATH_ENV, None)
+            else:
+                os.environ[GPU_LOCK_HELD_PATH_ENV] = prev_path
+            if prev_m4 is None:
                 os.environ.pop("M4_GPU_LOCK_HELD", None)
             else:
-                os.environ["M4_GPU_LOCK_HELD"] = prev
+                os.environ["M4_GPU_LOCK_HELD"] = prev_m4
 
 
 def run_cpu_vpack_kernel_leg(*, compact: bool = False) -> dict[str, Any]:
@@ -674,6 +678,26 @@ def _peak_mem_gb(rec: Mapping[str, Any]) -> float | None:
     return float(val) if isinstance(val, (int, float)) else None
 
 
+def _record_doc_pooling(rec: Mapping[str, Any]) -> str | None:
+    """Return effective LongEmbed doc-pooling mode recorded on ``rec``, or ``None`` if absent."""
+    diag = rec.get("diagnostics") or {}
+    if isinstance(diag, Mapping):
+        dp = diag.get("pplx_doc_pooling") or diag.get("doc_pooling")
+        if dp is not None and str(dp).strip():
+            return str(dp).strip()
+    subs = rec.get("sub_benchmarks") or {}
+    if isinstance(subs, Mapping):
+        found: set[str] = set()
+        for k, v in subs.items():
+            if str(k).startswith("longembed_") and isinstance(v, Mapping) and v.get("doc_pooling"):
+                found.add(str(v["doc_pooling"]).strip())
+        if len(found) == 1:
+            return next(iter(found))
+        if len(found) > 1:
+            return ",".join(sorted(found))
+    return None
+
+
 def compute_stock_mlx_comparisons(
     results: Sequence[Mapping[str, Any]],
     *,
@@ -692,8 +716,12 @@ def compute_stock_mlx_comparisons(
         ]
         stock_cands = [r for r in ok_rows if r.get("package") == stock_pkg]
         for fr in fast_cands:
+            f_pool = _record_doc_pooling(fr)
             for sr in stock_cands:
                 if any(fr.get(k) != sr.get(k) for k in ("category", "benchmark", "n_items")):
+                    continue
+                s_pool = _record_doc_pooling(sr)
+                if f_pool != s_pool:
                     continue
                 f_sc = float(fr.get("objective_score_e2e") or 0.0)
                 s_sc = float(sr.get("objective_score_e2e") or 0.0)
@@ -710,32 +738,33 @@ def compute_stock_mlx_comparisons(
                     host_mem_gb=host_mem_gb,
                 )
                 ev_d = ev.to_dict()
-                out.append(
-                    {
-                        "fast_package": fast_pkg,
-                        "fast_config": fr.get("config_label"),
-                        "stock_package": stock_pkg,
-                        "stock_config": sr.get("config_label"),
-                        "category": fr.get("category"),
-                        "benchmark": fr.get("benchmark"),
-                        "n_items": fr.get("n_items"),
-                        "fast_score": round(f_sc, 4),
-                        "stock_score": round(s_sc, 4),
-                        "delta_score": round(f_sc - s_sc, 4),
-                        "se_paired": ev_d.get("se_paired"),
-                        "fast_eot": round(f_eot, 3),
-                        "stock_eot": round(s_eot, 3),
-                        "eot_speedup_x": round(f_eot / max(s_eot, 1e-6), 3) if s_eot > 0 else None,
-                        "fast_wall_s": round(f_wall, 2),
-                        "stock_wall_s": round(s_wall, 2),
-                        "wall_speedup_x": round(s_wall / max(f_wall, 1e-6), 3) if (f_wall > 0 and s_wall > 0) else None,
-                        "fast_peak_gb": round(f_pk, 2) if f_pk is not None else None,
-                        "stock_peak_gb": round(s_pk, 2) if s_pk is not None else None,
-                        "quality_status": ev_d.get("quality_status"),
-                        "verdict": ev.verdict,
-                        "reasons": list(ev.reasons),
-                    }
-                )
+                row: dict[str, Any] = {
+                    "fast_package": fast_pkg,
+                    "fast_config": fr.get("config_label"),
+                    "stock_package": stock_pkg,
+                    "stock_config": sr.get("config_label"),
+                    "category": fr.get("category"),
+                    "benchmark": fr.get("benchmark"),
+                    "n_items": fr.get("n_items"),
+                    "fast_score": round(f_sc, 4),
+                    "stock_score": round(s_sc, 4),
+                    "delta_score": round(f_sc - s_sc, 4),
+                    "se_paired": ev_d.get("se_paired"),
+                    "fast_eot": round(f_eot, 3),
+                    "stock_eot": round(s_eot, 3),
+                    "eot_speedup_x": round(f_eot / max(s_eot, 1e-6), 3) if s_eot > 0 else None,
+                    "fast_wall_s": round(f_wall, 2),
+                    "stock_wall_s": round(s_wall, 2),
+                    "wall_speedup_x": round(s_wall / max(f_wall, 1e-6), 3) if (f_wall > 0 and s_wall > 0) else None,
+                    "fast_peak_gb": round(f_pk, 2) if f_pk is not None else None,
+                    "stock_peak_gb": round(s_pk, 2) if s_pk is not None else None,
+                    "quality_status": ev_d.get("quality_status"),
+                    "verdict": ev.verdict,
+                    "reasons": list(ev.reasons),
+                }
+                if f_pool is not None:
+                    row["doc_pooling"] = f_pool
+                out.append(row)
     return out
 
 
@@ -874,8 +903,12 @@ def _run_outcome_package_subprocess(
             cmd.append("--abba-compare")
             cmd.extend(list(args.abba_compare))
             cmd.extend(["--abba-rounds", str(int(args.abba_rounds))])
+        if getattr(args, "lock_path", None):
+            cmd.extend(["--lock-path", str(args.lock_path)])
 
         env = dict(os.environ)
+        eff_lock = str(args.lock_path) if getattr(args, "lock_path", None) else _LOCK_PATH
+        env[GPU_LOCK_HELD_PATH_ENV] = os.path.realpath(eff_lock)
         env["M4_GPU_LOCK_HELD"] = "1"
         t0 = time.perf_counter()
         proc = subprocess.run(
@@ -933,6 +966,7 @@ def _run_extra_script_leg(
 ) -> dict[str, Any]:
     env = dict(os.environ)
     env["M4_GPU_LOCK_HELD"] = "1"
+    env.setdefault(GPU_LOCK_HELD_PATH_ENV, os.path.realpath(_LOCK_PATH))
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(

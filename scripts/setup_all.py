@@ -136,6 +136,9 @@ VETTED_PREBUILT_HF_REPOS: dict[str, tuple[str, ...]] = {
         "mlx-community/Qwen3.5-4B-OptiQ-4bit",
         "mlx-community/Qwen3.5-0.8B-4bit",
     ),
+    "qwen4": (
+        _QWEN4_HF_REPO,
+    ),
     "ocr": (
         _OCR_HF_REPO,
     ),
@@ -149,6 +152,7 @@ _PREBUILT_APPROX_GB: dict[str, float] = {
     "gemma4": 10.40,
     "gpt-oss": 12.10,
     "qwen3": 3.10,
+    "qwen4": 20.00,
     "ocr": 2.60,
 }
 

@@ -1537,6 +1537,22 @@ def check_uma_headroom(
 
 _SWAP_WINDOW_LIVE_KEYS: frozenset[str] = frozenset({"hold_s", "swap_end_mib", "swap_delta_mib"})
 _SWAP_KEYS_PASS_WINDOW_S: float = 0.005
+GPU_LOCK_HELD_PATH_ENV: str = "FAST_SILICON_GPU_LOCK_HELD_PATH"
+_DEFAULT_M4_LOCK_PATH: str = "/tmp/m4_gpu_validation.lock"
+
+
+def is_gpu_lock_inherited(lock_path: str | Path) -> bool:
+    """Return True if an ancestor process already holds the exclusive GPU lock on ``lock_path``."""
+    resolved = os.path.realpath(str(lock_path))
+    held_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV, "").strip()
+    if held_path and os.path.realpath(held_path) == resolved:
+        return True
+    if (
+        os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        and resolved == os.path.realpath(_DEFAULT_M4_LOCK_PATH)
+    ):
+        return True
+    return False
 
 
 class SwapWindowInfo(dict[str, Any]):
@@ -1558,6 +1574,7 @@ class SwapWindowInfo(dict[str, Any]):
         swap_start_mib: float,
         min_free_mem_gib: float | None = None,
         free_mem_gib_start: float | None = None,
+        inherited: bool = False,
     ) -> None:
         init_data: dict[str, Any] = {
             "label": label,
@@ -1569,6 +1586,8 @@ class SwapWindowInfo(dict[str, Any]):
             "swap_delta_mib": 0.0,
             "finalized": False,
         }
+        if inherited:
+            init_data["inherited"] = True
         if min_free_mem_gib is not None:
             init_data["min_free_mem_gib"] = round(float(min_free_mem_gib), 3)
             init_data["free_mem_gib_start"] = (
@@ -1678,19 +1697,22 @@ def locked_swap_window(
     min_free_mem_gib: float | None = None,
     free_mem_reader: Callable[[], float | None] | None = None,
 ) -> Iterator[SwapWindowInfo]:
-    """Acquire exclusive `flock` FIRST, enforce optional `min_free_mem_gib` UMA headroom, then sample post-lock `swap_start_mib` (`fs-wvqg`, `fs-mdwd`, `fs-1u5t`)."""
+    """Acquire exclusive `flock` FIRST (or honor inherited ancestor lock), enforce optional `min_free_mem_gib` UMA headroom, then sample post-lock `swap_start_mib` (`fs-wvqg`, `fs-mdwd`, `fs-1u5t`)."""
     import fcntl
 
     req_min_free = _validate_min_free_mem_gib(min_free_mem_gib)
     lp = Path(lock_path)
-    lp.parent.mkdir(parents=True, exist_ok=True)
+    inherited = is_gpu_lock_inherited(lp)
     t_req = time.perf_counter()
-    fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o666)
+    fd: int | None = None
     locked = False
     info: SwapWindowInfo | None = None
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        locked = True
+        if not inherited:
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o666)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
         t_acq = time.perf_counter()
         free_mem_start: float | None = None
         if req_min_free is not None and req_min_free > 0.0:
@@ -1709,17 +1731,19 @@ def locked_swap_window(
             swap_start_mib=swap_start,
             min_free_mem_gib=req_min_free,
             free_mem_gib_start=free_mem_start,
+            inherited=inherited,
         )
         yield info
     finally:
         if info is not None:
             info.finalize()
-        if locked:
+        if locked and fd is not None:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
                 pass
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 @contextmanager
@@ -1782,6 +1806,7 @@ __all__ = [
     "DeviceMemorySnapshot",
     "EXIT_SKIP",
     "FourBucketMemoryProbe",
+    "GPU_LOCK_HELD_PATH_ENV",
     "InsufficientUmaHeadroomError",
     "SwapWindowInfo",
     "check_metal_working_set_headroom",
@@ -1795,6 +1820,7 @@ __all__ = [
     "evict_mapped_files",
     "get_unified_memory_footprint",
     "interleaved_abba",
+    "is_gpu_lock_inherited",
     "locked_swap_window",
     "main",
     "measure_device_memory_snapshot",
