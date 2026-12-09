@@ -1555,3 +1555,389 @@ def test_wave2d_cli_flags_markdown_advisory_and_package_validation_cpu(
     )
     assert dl.main(["--packages", "fast-gemma4", "--kl-track", "kernel"]) == 2
     assert dl.main(["--packages", "fast-gemma4", "--kl-track", "kernel", "--advisory-gates"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# 10. Real-Schema Live Layer-C Scorer & Adapter Verification (Re-Review Fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_score_live_suite_real_schemas_retrieval_cpu() -> None:
+    # Deterministic orthogonal unit-vector encoder keyed by keyword ("alpha" -> e0, "beta" -> e1).
+    class _OrthogonalEncoder:
+        def encode_texts(self, texts: list[str], *, is_query: bool = False) -> np.ndarray:
+            vecs = np.zeros((len(texts), 4), dtype=np.float32)
+            for i, txt in enumerate(texts):
+                low = txt.lower()
+                if "alpha" in low:
+                    vecs[i, 0] = 1.0
+                elif "beta" in low:
+                    vecs[i, 1] = 1.0
+                else:
+                    vecs[i, 2] = 1.0
+            return vecs
+
+    enc = _OrthogonalEncoder()
+
+    # 1) NanoBEIR exact hub_loader schema: NO "query_ids" or "doc_ids" keys!
+    nb_data = {
+        "kind": "nanobeir",
+        "target_n": 4,
+        "packs": {
+            "NanoSciFact": {
+                "corpus": {"d1": "alpha optics", "d2": "beta thermal"},
+                "queries": {"q1": "find alpha", "q2": "find beta"},
+                "qrels": {"q1": {"d1": 1.0}, "q2": {"d2": 1.0}},
+            },
+            "NanoArguAna": {
+                "corpus": {"d3": "alpha signal", "d4": "beta circuit"},
+                "queries": {"q3": "query alpha", "q4": "query beta"},
+                "qrels": {"q3": {"d3": 1.0}, "q4": {"d4": 1.0}},
+            },
+        },
+    }
+    nb_res = dl._score_live_suite_on_engine(
+        "fast-bge-small", "nanobeir_en3", nb_data, enc, host_mem_gb=24.0, triage_order="exchangeable", seed=1
+    )
+    assert len(nb_res["per_item_scores"]) == 4
+    assert nb_res["mean_score"] == pytest.approx(1.0)
+    assert set(nb_res["strata"]) == {"NanoSciFact", "NanoArguAna"}
+
+    # 2) LongEmbed exact hub_loader schema per length: NO "query_ids" or "doc_ids"!
+    le_data = {
+        "kind": "longembed",
+        "packs_by_length": {
+            2048: {
+                "corpus": {"d1": "alpha needle 2k", "d2": "beta noise 2k"},
+                "queries": {"q1": "alpha 2k"},
+                "qrels": {"q1": {"d1": 1.0}},
+            },
+            4096: {
+                "corpus": {"d3": "beta needle 4k", "d4": "alpha noise 4k"},
+                "queries": {"q2": "beta 4k"},
+                "qrels": {"q2": {"d3": 1.0}},
+            },
+        },
+    }
+    le_res = dl._score_live_suite_on_engine(
+        "fast-pplx", "longembed", le_data, enc, host_mem_gb=24.0, triage_order="exchangeable", seed=1
+    )
+    assert le_res["strata"] == ["ctx_2048", "ctx_4096"]
+    assert le_res["mean_score"] == pytest.approx(1.0)
+
+    # 3) LegalBench-RAG exact hub_loader schema: "corpus_texts" (NOT "corpus") + real evaluate_legalbench_rankings!
+    doc_a = "Clause 1: alpha indemnity covenant applies verbatim across all hardware leases."
+    doc_b = "Clause 2: beta confidentiality obligation expires after thirty-six months."
+    lb_data = {
+        "kind": "legalbench",
+        "coarse_2k": False,
+        "pack": {
+            "corpus_texts": {"doc_a.txt": doc_a, "doc_b.txt": doc_b},
+            "queries": [
+                {
+                    "id": "lb_q1",
+                    "subset": "contractnli",
+                    "query": "alpha indemnity",
+                    "gold_spans": [("doc_a.txt", 0, len(doc_a))],
+                },
+                {
+                    "id": "lb_q2",
+                    "subset": "cuad",
+                    "query": "beta confidentiality",
+                    "gold_spans": [("doc_b.txt", 0, len(doc_b))],
+                },
+            ],
+        },
+    }
+    lb_res = dl._score_live_suite_on_engine(
+        "fast-embeddinggemma-2",
+        "legalbench_rag_isolated",
+        lb_data,
+        enc,
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert lb_res["item_ids"] == ["lb_q1", "lb_q2"]
+    assert lb_res["strata"] == ["contractnli", "cuad"]
+    assert lb_res["mean_score"] == pytest.approx(1.0)
+
+
+def test_score_live_suite_real_schemas_decisions_and_probes_cpu() -> None:
+    from fast_shared.outcome_eval import decisions as oe_dec
+
+    seen_qdefs: list[dict[str, Any]] = []
+
+    class _ExactDecisionBackend:
+        def encode_item(self, state: dict[str, Any], qdef: dict[str, Any]) -> dict[str, Any]:
+            # Real LayaTokenizerHelper.encode_item strictly requires qdef["instructions"]!
+            assert "instructions" in qdef and str(qdef["instructions"]).strip()
+            seen_qdefs.append(dict(qdef))
+            return {"state": state, "qdef": qdef}
+
+        def score_noul_batch(self, encoded: list[dict[str, Any]]) -> list[float]:
+            out: list[float] = []
+            for item in encoded:
+                resp = str(item["state"].get("response", item["state"].get("text", "")))
+                out.append(0.95 if "faithful" in resp else 0.05)
+            return out
+
+        def score_choice_batch(self, encoded: list[dict[str, Any]]) -> list[list[float]]:
+            out: list[list[float]] = []
+            for item in encoded:
+                qdef = item["qdef"]
+                qid = str(qdef.get("id", ""))
+                if qid == "clinc_stage1_domain":
+                    txt = str(item["state"].get("text", ""))
+                    doms = list(oe_dec.CLINC_STAGE1_DOMAINS)
+                    probs = np.full(len(doms), 0.01, dtype=np.float64)
+                    target = "out_of_scope" if "alien" in txt else "banking"
+                    probs[doms.index(target)] = 0.90
+                    out.append((probs / probs.sum()).tolist())
+                elif qid.startswith("clinc_stage2_"):
+                    dom = qid[len("clinc_stage2_") :]
+                    intents = list(oe_dec.CLINC150_DOMAINS[dom])
+                    probs = np.full(len(intents), 0.01, dtype=np.float64)
+                    probs[0] = 0.90
+                    out.append((probs / probs.sum()).tolist())
+                elif qid == "rewardbench2_quality":
+                    resp = str(item["state"].get("response", ""))
+                    out.append([0.01, 0.01, 0.01, 0.07, 0.90] if "BEST" in resp else [0.90, 0.04, 0.02, 0.02, 0.02])
+                else:
+                    raise AssertionError(f"Unexpected qdef id {qid!r}")
+            return out
+
+    eng = _ExactDecisionBackend()
+
+    # P0-3: _score_decision_probes uses qdef["instructions"], NOT "question".
+    probe_vecs = dl._score_decision_probes(eng, ["faithful statement", "bad statement"])
+    assert probe_vecs.shape == (2, 2)
+    assert "instructions" in seen_qdefs[0] and "question" not in seen_qdefs[0]
+
+    # RAGTruth real schema & scorer
+    rt_res = dl._score_live_suite_on_engine(
+        "fast-decision-models",
+        "ragtruth",
+        {
+            "kind": "ragtruth",
+            "items": [
+                {
+                    "id": "rt1",
+                    "task_type": "QA",
+                    "context": "sky is blue",
+                    "query": "color?",
+                    "output": "faithful sky",
+                    "is_faithful": True,
+                },
+                {
+                    "id": "rt2",
+                    "task_type": "Summary",
+                    "context": "sky is blue",
+                    "query": "color?",
+                    "output": "wrong grass",
+                    "is_faithful": False,
+                },
+            ],
+        },
+        eng,
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert rt_res["mean_score"] == pytest.approx(1.0)
+
+    # P0-4: CLINC150 2-stage real schema & scorer (uses CLINC_STAGE1_DOMAINS / criteria, NOT options!)
+    first_banking_intent = oe_dec.CLINC150_DOMAINS["banking"][0]
+    cl_res = dl._score_live_suite_on_engine(
+        "fast-decision-models",
+        "clinc_oos",
+        {
+            "kind": "clinc",
+            "pack": {
+                "items": [
+                    {
+                        "id": "cl1",
+                        "text": "check bank transfer",
+                        "domain": "banking",
+                        "intent_name": first_banking_intent,
+                        "is_oos": False,
+                    },
+                    {
+                        "id": "cl2",
+                        "text": "call alien mothership",
+                        "domain": "out_of_scope",
+                        "intent_name": "oos",
+                        "is_oos": True,
+                    },
+                ]
+            },
+        },
+        eng,
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert cl_res["mean_score"] == pytest.approx(1.0)
+    assert cl_res["strata"] == ["in_scope", "out_of_scope"]
+
+    # RewardBench-2 real schema & scorer
+    rb_res = dl._score_live_suite_on_engine(
+        "fast-decision-models",
+        "reward_bench_2",
+        {
+            "kind": "reward_bench_2",
+            "items": [
+                {
+                    "id": "rb1",
+                    "subset": "Factuality",
+                    "prompt": "What is 2+2?",
+                    "candidates": ["bad1", "BEST answer 4", "bad2", "bad3"],
+                    "gold_idx": 1,
+                }
+            ],
+        },
+        eng,
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert rb_res["mean_score"] == pytest.approx(1.0)
+
+
+def test_score_live_suite_real_schemas_ocr_and_missing_pdf_cpu(tmp_path: Path) -> None:
+    pdf_file = tmp_path / "sample_page.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    pdf_calls: list[tuple[str, Any]] = []
+
+    class _OcrPdfEngine:
+        def ocr_pdf(self, pdf_path: str | Path, *, page_indices: list[int] | None = None) -> list[Any]:
+            pdf_calls.append((str(pdf_path), page_indices))
+            return [SimpleNamespace(text="Invoice Total: $42.50")]
+
+        def ocr_image(self, src: Any) -> Any:
+            raise AssertionError("ocr_image must NOT be called for .pdf paths when ocr_pdf exists!")
+
+    page_spec = {
+        "id": "olm_01",
+        "category": "tables",
+        "pdf_path": str(pdf_file),
+        "tests": [{"type": "present", "text": "Invoice Total: $42.50"}],
+    }
+    res = dl._score_live_suite_on_engine(
+        "fast-ocr",
+        "ocr_hard_slice_96",
+        {"kind": "ocr", "pages": [page_spec]},
+        _OcrPdfEngine(),
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert pdf_calls == [(str(pdf_file), [0])]
+    assert res["mean_score"] == pytest.approx(1.0)
+
+    # Missing PDF file must raise FileNotFoundError instead of silently grading synthetic text!
+    missing_spec = {"id": "olm_missing", "category": "tables", "pdf_path": str(tmp_path / "nope.pdf"), "tests": []}
+    with pytest.raises(FileNotFoundError, match="Missing OCR source file"):
+        dl._score_live_suite_on_engine(
+            "fast-ocr",
+            "ocr_hard_slice_96",
+            {"kind": "ocr", "pages": [missing_spec]},
+            _OcrPdfEngine(),
+            host_mem_gb=24.0,
+            triage_order="exchangeable",
+            seed=1,
+        )
+
+
+def test_llm_generate_texts_per_doc_grammars_and_stratification_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    # P1-1: FastGemma4Engine / FastGptOssEngine / FastQwen4Engine expose `per_doc_grammars`, NOT `json_schemas`.
+    batch_calls: list[dict[str, Any]] = []
+
+    class _PerDocGrammarBatchEngine:
+        def generate_batch(
+            self,
+            prompts: list[str],
+            *,
+            system_prompt: str | None = None,
+            per_doc_grammars: list[Any] | None = None,
+            max_tokens: int = 128,
+            temperature: float = 0.0,
+            batch_size: int = 32,
+            reasoning_effort: str | None = None,
+        ) -> Any:
+            batch_calls.append(
+                {
+                    "n": len(prompts),
+                    "per_doc_grammars": per_doc_grammars,
+                    "batch_size": batch_size,
+                    "reasoning_effort": reasoning_effort,
+                }
+            )
+            return SimpleNamespace(
+                items=[SimpleNamespace(text='{"ok":true}', finish_reason="stop", token_ids=[1]) for _ in prompts]
+            )
+
+        def generate(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Should batch via generate_batch(per_doc_grammars=...), not serial generate()!")
+
+    schemas = [{"type": "object"}, {"type": "object"}]
+    txts, frs, _ = dl._llm_generate_texts(
+        "fast-gemma4", _PerDocGrammarBatchEngine(), ["p1", "p2"], schemas=schemas, batch_size=32
+    )
+    assert txts == ['{"ok":true}', '{"ok":true}']
+    assert frs == ["stop", "stop"]
+    assert len(batch_calls) == 1 and batch_calls[0]["per_doc_grammars"] == schemas
+
+    # P2-1: liquidai stratifies on doc_type:language; ifbench stratifies on primary_family.
+    lq_schema = {"type": "object", "required": ["x"], "properties": {"x": {"type": "string"}}}
+    lq_res = dl._score_live_suite_on_engine(
+        "fast-gemma4",
+        "liquidai_extraction",
+        {
+            "kind": "liquidai",
+            "items": [
+                {
+                    "id": "l1",
+                    "doc_type": "invoice",
+                    "language": "en",
+                    "document": "x=ok",
+                    "schema": lq_schema,
+                    "extraction": {"x": "ok"},
+                },
+                {
+                    "id": "l2",
+                    "doc_type": "receipt",
+                    "language": "fr",
+                    "document": "x=ok",
+                    "schema": lq_schema,
+                    "extraction": {"x": "ok"},
+                },
+            ],
+        },
+        _PerDocGrammarBatchEngine(),
+        host_mem_gb=24.0,
+        triage_order="exchangeable",
+        seed=1,
+    )
+    assert lq_res["strata"] == ["invoice:en", "receipt:fr"]
+
+    # P2-1: _default_layer_c_suite_loader passes per_split=ceil(limit/5) to hl.load_bfcl_v3!
+    from fast_shared.outcome_eval import hub_loader as hl
+
+    seen_bfcl_kwargs: list[dict[str, Any]] = []
+    fake_bfcl_splits = ["simple", "multiple", "parallel", "parallel_multiple", "irrelevance"]
+
+    def _fake_load_bfcl_v3(**kw: Any) -> list[dict[str, Any]]:
+        seen_bfcl_kwargs.append(dict(kw))
+        ps = int(kw.get("per_split") or 1)
+        return [
+            {"id": f"{sp}_{i}", "split": sp, "question": [], "functions": []}
+            for sp in fake_bfcl_splits
+            for i in range(ps)
+        ]
+
+    monkeypatch.setattr(hl, "load_bfcl_v3", _fake_load_bfcl_v3)
+    loaded_bf = dl._default_layer_c_suite_loader("bfcl_v3", stage1_n=12, local_files_only=True)
+    assert seen_bfcl_kwargs == [{"tier": "tier1", "per_split": 3, "local_files_only": True}]
+    assert len(loaded_bf["items"]) == 12
+    assert set(it["split"] for it in loaded_bf["items"]) == set(fake_bfcl_splits)

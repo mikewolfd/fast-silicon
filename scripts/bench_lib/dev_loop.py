@@ -1378,8 +1378,12 @@ def _score_decision_probes(engine: Any, texts: Sequence[str]) -> np.ndarray:
     if callable(enc_fn) and callable(score_fn):
         qdef = {
             "id": "dev_loop_probe",
-            "question": "Is the statement factually supported and self-consistent?",
             "type": "noul",
+            "instructions": "Is the statement factually supported and self-consistent?",
+            "criteria": {
+                "false": "Contains unsupported or contradicted claims.",
+                "true": "Fully grounded and self-consistent.",
+            },
         }
         encoded = [enc_fn({"text": str(t)}, qdef) for t in texts]
         probs = np.asarray(score_fn(encoded), dtype=np.float32).reshape(-1)
@@ -2057,15 +2061,20 @@ def _llm_generate_texts(
                 gb_params = set(inspect.signature(gb).parameters.keys())
             except (TypeError, ValueError):
                 gb_params = set()
-        if callable(gb) and "json_schemas" in gb_params:
+        if callable(gb) and ("json_schemas" in gb_params or "per_doc_grammars" in gb_params):
+            schema_kw: dict[str, Any] = (
+                {"json_schemas": list(schemas)}
+                if "json_schemas" in gb_params
+                else {"per_doc_grammars": list(schemas)}
+            )
             res = _call_with_supported_kwargs(
                 gb,
                 list(prompts),
                 system_prompt=system_prompt,
-                json_schemas=list(schemas),
                 max_tokens=max_tokens,
                 temperature=0.0,
                 batch_size=eff_bs,
+                **schema_kw,
                 **extra_effort,
             )
             for item in getattr(res, "items", res):
@@ -2128,16 +2137,34 @@ def _default_layer_c_suite_loader(
     """Load real pinned canary items via `fast_shared.outcome_eval.hub_loader`."""
     from fast_shared.outcome_eval import hub_loader as hl  # noqa: PLC0415
 
+    def _stratified_bfcl_slice(raw_items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+        if len(raw_items) <= limit:
+            return raw_items
+        ids = [str(it.get("id", f"bfcl_{i}")) for i, it in enumerate(raw_items)]
+        splits = [str(it.get("split", "bfcl")) for it in raw_items]
+        picked = build_stratified_exchangeable_order(ids, splits, target_n=limit)
+        picked.sort()
+        return [raw_items[i] for i in picked]
+
     if suite_name == "liquidai_extraction":
         items = hl.load_liquidai_extraction(tier="tier1", max_items=stage1_n, local_files_only=local_files_only)
         return {"kind": "liquidai", "items": items}
     if suite_name == "bfcl_v3":
-        items = hl.load_bfcl_v3(tier="tier1", local_files_only=local_files_only)[:stage1_n]
+        bf_per_split = max(1, math.ceil(stage1_n / 5))
+        items = _stratified_bfcl_slice(
+            hl.load_bfcl_v3(tier="tier1", per_split=bf_per_split, local_files_only=local_files_only),
+            stage1_n,
+        )
         return {"kind": "bfcl", "items": items}
     if suite_name == "cat4_liquidai_bfcl":
         half = max(32, stage1_n // 2)
         lq = hl.load_liquidai_extraction(tier="tier1", max_items=half, local_files_only=local_files_only)
-        bf = hl.load_bfcl_v3(tier="tier1", local_files_only=local_files_only)[: max(1, stage1_n - len(lq))]
+        bf_limit = max(1, stage1_n - len(lq))
+        bf_per_split = max(1, math.ceil(bf_limit / 5))
+        bf = _stratified_bfcl_slice(
+            hl.load_bfcl_v3(tier="tier1", per_split=bf_per_split, local_files_only=local_files_only),
+            bf_limit,
+        )
         return {"kind": "cat4", "liquidai_items": lq, "bfcl_items": bf}
     if suite_name == "ifbench_test":
         items = hl.load_ifbench_test(tier="tier1", max_items=stage1_n, local_files_only=local_files_only)
@@ -2184,7 +2211,7 @@ def _default_layer_c_suite_loader(
         return {"kind": "reward_bench_2", "items": items}
     if suite_name == "ocr_hard_slice_96":
         pages = hl.load_olmocr_bench(
-            tier="tier1", max_pages=stage1_n, download_pdfs=False, local_files_only=local_files_only
+            tier="tier1", max_pages=stage1_n, download_pdfs=True, local_files_only=local_files_only
         )
         return {"kind": "ocr", "pages": pages}
     raise ValueError(f"Unsupported Layer-C suite {suite_name!r}")
@@ -2216,7 +2243,12 @@ def _score_live_suite_on_engine(
     if kind == "liquidai":
         items = list(loaded_data["items"])
         item_ids = [str(it.get("id", f"lq_{i}")) for i, it in enumerate(items)]
-        strata = [str(it.get("stratum", it.get("domain", "liquidai"))) for it in items]
+        strata = [
+            f"{it['doc_type']}:{it.get('language', 'en')}"
+            if "doc_type" in it
+            else str(it.get("stratum", it.get("domain", "liquidai")))
+            for it in items
+        ]
         order = (
             build_stratified_exchangeable_order(item_ids, strata, seed=seed)
             if triage_order == "exchangeable"
@@ -2311,7 +2343,10 @@ def _score_live_suite_on_engine(
     if kind == "ifbench":
         items = list(loaded_data["items"])
         item_ids = [str(it.get("id", f"if_{i}")) for i, it in enumerate(items)]
-        strata = [str(it.get("constraint_type", "ifbench")) for it in items]
+        strata = [
+            str(it.get("primary_family") or it.get("constraint_type") or "ifbench")
+            for it in items
+        ]
         prompts = [str(it.get("prompt", "")) for it in items]
         txts, frs, tids = _llm_generate_texts(pkg, engine, prompts, max_tokens=512, batch_size=llm_bs)
         ev = oe_chat.evaluate_instruction_following(items, txts, finish_reasons=frs, token_ids_list=tids)
@@ -2346,15 +2381,20 @@ def _score_live_suite_on_engine(
         target_n = int(loaded_data.get("target_n", 64))
         per_sub = max(1, math.ceil(target_n / max(1, len(packs))))
         for sub_name, pack in packs.items():
-            q_ids = list(pack["query_ids"])[:per_sub]
+            q_ids = list(pack.get("query_ids") or pack["queries"].keys())[:per_sub]
             q_texts = [pack["queries"][qid] for qid in q_ids]
-            d_ids = list(pack["doc_ids"])
+            d_ids = list(pack.get("doc_ids") or pack["corpus"].keys())
             d_texts = [pack["corpus"][did] for did in d_ids]
             q_vecs = _encode_texts_compat(engine, q_texts, is_query=True)
             d_vecs = _encode_texts_compat(engine, d_texts, is_query=False)
             ev = oe_ret.evaluate_retrieval_rankings(q_ids, q_vecs, d_ids, d_vecs, pack["qrels"], k=10)
-            per_q = ev.get("per_query_ndcg_at_k") or ev.get("per_item_scores") or [ev.get("ndcg_at_k", 0.0)] * len(q_ids)
-            for qid, sc in zip(q_ids, per_q):
+            ev_qids = list(ev.get("per_query_ids") or q_ids)
+            per_q = (
+                ev.get("per_query_ndcg")
+                or ev.get("per_query_ndcg_at_k")
+                or [ev.get("ndcg@10", 0.0)] * len(ev_qids)
+            )
+            for qid, sc in zip(ev_qids, per_q):
                 all_ids.append(f"{sub_name}:{qid}")
                 all_strata.append(sub_name)
                 all_scores.append(float(sc))
@@ -2370,7 +2410,8 @@ def _score_live_suite_on_engine(
         queries = list(pack["queries"])
         chunks = []
         chunk_chars = 2000 if loaded_data.get("coarse_2k") else 500
-        for doc_id, text in pack["corpus"].items():
+        corpus_map = pack.get("corpus_texts") if pack.get("corpus_texts") is not None else pack["corpus"]
+        for doc_id, text in corpus_map.items():
             chunks.extend(oe_ret.chunk_document_char_spans(doc_id, text, chunk_chars=chunk_chars))
         q_vecs = _encode_texts_compat(engine, [str(q["query"]) for q in queries], is_query=True)
         c_vecs = _encode_texts_compat(engine, [c.text for c in chunks], is_query=False)
@@ -2380,10 +2421,15 @@ def _score_live_suite_on_engine(
         k = min(10, sims.shape[1])
         top_idx = np.argsort(-sims, axis=1)[:, :k]
         ev = oe_ret.evaluate_legalbench_rankings(queries, chunks, top_idx, k=k)
-        scores = [float(x) for x in (ev.get("per_item_scores") or ev.get("per_query_span_ndcg") or [ev.get("span_ndcg_at_k", 0.0)] * len(queries))]
+        ev_qids = list(ev.get("per_query_ids") or [str(q.get("id", f"lb_{i}")) for i, q in enumerate(queries)])
+        subset_by_id = {str(q.get("id", f"lb_{i}")): str(q.get("subset", "legalbench")) for i, q in enumerate(queries)}
+        scores = [
+            float(x)
+            for x in (ev.get("per_query_span_ndcg") or [ev.get(f"span_ndcg@{k}", 0.0)] * len(ev_qids))
+        ]
         return {
-            "item_ids": [str(q.get("id", f"lb_{i}")) for i, q in enumerate(queries)],
-            "strata": [str(q.get("subset", "legalbench")) for q in queries],
+            "item_ids": ev_qids,
+            "strata": [subset_by_id.get(qid, "legalbench") for qid in ev_qids],
             "per_item_scores": scores,
             "mean_score": round(float(np.mean(scores)) if scores else 0.0, 6),
         }
@@ -2396,13 +2442,21 @@ def _score_live_suite_on_engine(
         le_strata: list[str] = []
         le_scores: list[float] = []
         for ctx_len, pack in sorted(packs_by_len.items()):
-            q_ids = list(pack["query_ids"])
-            d_ids = list(pack["doc_ids"])
+            q_ids = list(pack.get("query_ids") or pack["queries"].keys())
+            d_ids = list(pack.get("doc_ids") or pack["corpus"].keys())
             q_vecs = _encode_texts_compat(engine, [pack["queries"][qid] for qid in q_ids], is_query=True)
             d_vecs = _encode_texts_compat(engine, [pack["corpus"][did] for did in d_ids], is_query=False)
             ev = oe_ret.evaluate_retrieval_rankings(q_ids, q_vecs, d_ids, d_vecs, pack["qrels"], k=10)
-            sc_list = [float(x) for x in (ev.get("per_query_ndcg_at_k") or [ev.get("ndcg_at_k", 0.0)] * len(q_ids))]
-            for qid, sc in zip(q_ids, sc_list):
+            ev_qids = list(ev.get("per_query_ids") or q_ids)
+            sc_list = [
+                float(x)
+                for x in (
+                    ev.get("per_query_ndcg")
+                    or ev.get("per_query_ndcg_at_k")
+                    or [ev.get("ndcg@10", 0.0)] * len(ev_qids)
+                )
+            ]
+            for qid, sc in zip(ev_qids, sc_list):
                 le_ids.append(f"ctx{ctx_len}:{qid}")
                 le_strata.append(f"ctx_{ctx_len}")
                 le_scores.append(sc)
@@ -2433,7 +2487,7 @@ def _score_live_suite_on_engine(
         s1_qdef = oe_dec.build_clinc_stage1_qdef()
         s1_enc = [engine.encode_item({"text": str(it.get("text", ""))}, s1_qdef) for it in items]
         s1_probs = engine.score_choice_batch(s1_enc)
-        domains = list(s1_qdef.get("options") or [])
+        domains = list(getattr(oe_dec, "CLINC_STAGE1_DOMAINS", None) or (s1_qdef.get("criteria") or {}).keys())
         s2_preds: list[tuple[str, Sequence[float]] | None] = []
         for it, pr in zip(items, s1_probs):
             best_idx = int(np.argmax(np.asarray(pr)))
@@ -2445,7 +2499,10 @@ def _score_live_suite_on_engine(
                 s2_pr = engine.score_choice_batch([engine.encode_item({"text": str(it.get("text", ""))}, s2_qdef)])[0]
                 s2_preds.append((dom, s2_pr))
         ev = oe_dec.evaluate_clinc_two_stage(items, s1_probs, s2_preds)
-        scores = [float(x) for x in (ev.get("per_item_scores") or [ev.get("accuracy", 0.0)] * len(items))]
+        scores = [
+            float(x)
+            for x in (ev.get("per_item_scores") or [ev.get("end_to_end_151_acc", 0.0)] * len(items))
+        ]
         return {
             "item_ids": [str(it.get("id", f"cl_{i}")) for i, it in enumerate(items)],
             "strata": ["out_of_scope" if it.get("is_oos") else "in_scope" for it in items],
@@ -2462,7 +2519,10 @@ def _score_live_suite_on_engine(
             enc = [engine.encode_item({"prompt": str(it.get("prompt", "")), "response": str(c)}, qdef) for c in cands]
             cand_probs.append([list(p) for p in engine.score_choice_batch(enc)])
         ev = oe_dec.evaluate_reward_bench_2(items, cand_probs)
-        scores = [float(x) for x in (ev.get("per_item_scores") or [ev.get("macro_accuracy", 0.0)] * len(items))]
+        scores = [
+            float(x)
+            for x in (ev.get("per_item_scores") or [ev.get("macro_best_of_4_acc", 0.0)] * len(items))
+        ]
         return {
             "item_ids": [str(it.get("id", f"rb2_{i}")) for i, it in enumerate(items)],
             "strata": [str(it.get("subset", "reward_bench_2")) for it in items],
@@ -2474,13 +2534,25 @@ def _score_live_suite_on_engine(
         pages = list(loaded_data["pages"])
         preds: list[str] = []
         for pg in pages:
-            src = pg.get("image_path") or pg.get("pdf_path")
-            if src is not None and callable(getattr(engine, "ocr_image", None)):
-                res = engine.ocr_image(src)
+            src = pg.get("pdf_path") or pg.get("image_path")
+            if src is None or not Path(str(src)).is_file():
+                raise FileNotFoundError(
+                    f"Missing OCR source file for page {pg.get('id')!r}: {src!r}"
+                )
+            src_str = str(src)
+            if src_str.lower().endswith(".pdf") and callable(getattr(engine, "ocr_pdf", None)):
+                res = engine.ocr_pdf(src_str, page_indices=[0])
+                if isinstance(res, Sequence):
+                    preds.append("\n".join(str(getattr(r, "text", r)) for r in res))
+                else:
+                    preds.append(str(getattr(res, "text", res)))
+            elif not src_str.lower().endswith(".pdf") and callable(getattr(engine, "ocr_image", None)):
+                res = engine.ocr_image(src_str)
                 preds.append(str(getattr(res, "text", res)))
             else:
-                _, txts = _run_ocr_probes(engine, 1)
-                preds.append(txts[0])
+                raise RuntimeError(
+                    f"OCR engine {type(engine).__name__} cannot process source {src_str!r}"
+                )
         ev = oe_ocr.evaluate_olmocr_bench(pages, preds)
         scores = [float(v) * float(s) for v, s in zip(ev["per_item_valid"], ev["per_item_scores"])]
         return {
