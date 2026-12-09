@@ -2043,6 +2043,7 @@ class AutoOCRPipeline:
                     text_for_md,
                     vision_lines=ordered_lines,
                     dropped=native_furniture,
+                    pre_reflow=True,
                 )
             rendered = _format_native_pdf_markdown(text_for_md, table_mode=table_mode)
             validation = validate_markdown(rendered, allow_html_tables=(table_mode in ("html", "hybrid")))
