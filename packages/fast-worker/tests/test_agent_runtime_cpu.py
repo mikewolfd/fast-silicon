@@ -1592,14 +1592,14 @@ def test_soft_backpressure_leaves_running_jobs_untouched_and_pauses_claims(tmp_p
     try:
         _wait_until(lambda: "cpu-running" in mock_exec.handles)
 
-        # Trigger pressure (Darwin "warning" + thermal "serious") and enqueue job_2.
-        probe.update_sample(vm_pressure="warning", thermal_state="serious")
+        # Trigger critical pressure (vm_pressure="critical" + thermal="critical") and enqueue job_2.
+        probe.update_sample(vm_pressure="critical", thermal_state="critical")
         _wait_until(
             lambda: any(
-                tel.burden_state == BurdenState.PRESSURED and tel.vm_pressure == "warn"
+                tel.burden_state == BurdenState.PRESSURED and tel.vm_pressure == "critical"
                 for _, tel in client.node_heartbeats
             ),
-            message="expected PRESSURED heartbeat with normalized vm_pressure='warn'",
+            message="expected PRESSURED heartbeat with vm_pressure='critical'",
         )
 
         claims_while_pressured_start = len(client.claim_calls)
@@ -1607,7 +1607,7 @@ def test_soft_backpressure_leaves_running_jobs_untouched_and_pauses_claims(tmp_p
             ready_queue.append(job_2)
 
         time.sleep(0.15)
-        # Running job MUST be completely untouched, and job_2 MUST NOT be claimed!
+        # Running job MUST be completely untouched, and job_2 MUST NOT be claimed under critical pressure!
         assert mock_exec.handles["cpu-running"].is_running is True
         assert mock_exec.handles["cpu-running"].cancel_reasons == []
         assert mock_exec.handles["cpu-running"].pause_calls == 0
@@ -1627,6 +1627,180 @@ def test_soft_backpressure_leaves_running_jobs_untouched_and_pauses_claims(tmp_p
         for h in list(mock_exec.handles.values()):
             h.finish()
         agent.shutdown(grace_sec=1.0)
+
+
+def test_soft_pressure_single_authority_blocks_normal_but_admits_urgent_gpu(
+    tmp_path: Path,
+) -> None:
+    """Verify agent + real StateStore/scheduler parity under soft PRESSURED:
+    normal priority>=0 CPU/GPU and strict bench jobs stay blocked while running jobs stay
+    untouched, and an explicit urgent priority<0 non-strict GPU job (reported eligible by
+    `status --why`) is admitted immediately without split-brain stalling.
+    """
+    store = StateStore(tmp_path / "soft_pressure.db")
+
+    class _SoftStoreClient(FakeCoordinatorClient):
+        def register_node(
+            self,
+            node_id: str,
+            caps: NodeCapabilities,
+            *,
+            config: NodeConfig | None = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        ) -> LeaseHeartbeatResult:
+            raw = store.renew_lease(job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec)
+            return LeaseHeartbeatResult.from_dict(raw)
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "released",
+        ) -> JobRecord:
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=receipt,
+                artifact_ids=artifact_ids,
+            )
+
+    client = _SoftStoreClient()
+    probe = FakeProbe(
+        sample=HostBurdenSample(
+            timestamp=time.time(),
+            free_uma_gb=24.0,
+            total_mem_gb=48.0,
+            swap_used_mib=0.0,
+            swap_total_mib=0.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="warning",
+            thermal_state="serious",
+            cpu_load_1m=1.0,
+            cpu_util_pct=5.0,
+            agx_device_util_pct=0.0,
+            agx_renderer_util_pct=0.0,
+            agx_alloc_mem_gb=0.0,
+            agx_in_use_mem_gb=0.0,
+            agx_recovery_count=0,
+            gpu_active_mhz=0.0,
+            gpu_cltm_clamped_frac=0.5,
+            gpu_power_w=1.0,
+            power_mode="automatic",
+            sample_ms=0.2,
+        )
+    )
+    mock_exec = MockExecutor()
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            node_id="m4-soft",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.02,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(
+            lambda: (node := store.get_node("m4-soft")) is not None
+            and node.telemetry.burden_state == BurdenState.PRESSURED
+            and node.telemetry.vm_pressure == "warn",
+            message="expected node registered in soft PRESSURED state with normalized vm_pressure='warn'",
+        )
+        normal_cpu = store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["echo", "cpu"], priority=0, min_free_mem_gb=1.0),
+            job_id="normal-cpu",
+        )
+        normal_gpu = store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["echo", "gpu"], priority=0, min_free_mem_gb=1.0),
+            job_id="normal-gpu",
+        )
+        strict_urgent = store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["echo", "bench"], priority=-5, min_free_mem_gb=1.0),
+            job_id="strict-urgent",
+        )
+        time.sleep(0.15)
+        assert store.get_job(normal_cpu.job_id).state == JobState.QUEUED
+        assert store.get_job(normal_gpu.job_id).state == JobState.QUEUED
+        assert store.get_job(strict_urgent.job_id).state == JobState.QUEUED
+
+        # Urgent non-strict GPU job is eligible in status --why AND claimed by agent!
+        urgent_gpu = store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU,
+                ["echo", "urgent"],
+                priority=-5,
+                quiesce=QuiesceMode.SOFT,
+                min_free_mem_gb=1.0,
+            ),
+            job_id="urgent-gpu",
+        )
+        st = store.build_cluster_status(include_why=True)
+        urg_rank = next(r for r in st.rankings if r["job_id"] == urgent_gpu.job_id)
+        assert any(e["node_id"] == "m4-soft" for e in urg_rank["eligible_nodes"])
+
+        _wait_until(
+            lambda: urgent_gpu.job_id in mock_exec.handles,
+            timeout=3.0,
+            message="expected urgent priority<0 non-strict GPU job to be claimed under soft pressure",
+        )
+        assert store.get_job(normal_cpu.job_id).state == JobState.QUEUED
+        assert store.get_job(normal_gpu.job_id).state == JobState.QUEUED
+        assert store.get_job(strict_urgent.job_id).state == JobState.QUEUED
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=2.0)
+        store.close()
 
 
 # ---------------------------------------------------------------------------

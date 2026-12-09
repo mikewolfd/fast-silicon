@@ -1244,8 +1244,17 @@ class WorkerAgent:
                 self._wait_poll(self._config.claim_poll_sec)
                 continue
 
-            # Soft backpressure (PRESSURED) or DRAINING: keep running jobs untouched, stop claiming.
-            if assessment.burden_state in ("pressured", "draining"):
+            # Hard stop on DRAINING or CRITICAL pressure (running jobs remain untouched).
+            # Under soft PRESSURED, defer to coordinator scheduler.py as the single policy
+            # authority (which blocks priority>=0, CPU, and strict jobs while still allowing
+            # urgent priority<0 non-strict GPU/ANE overrides consistent with `status --why`).
+            is_critical_pressure = (
+                (telemetry.vm_pressure or "").lower() == "critical"
+                or (telemetry.thermal_state or "").lower() == "critical"
+            )
+            if assessment.burden_state == "draining" or (
+                assessment.burden_state == "pressured" and is_critical_pressure
+            ):
                 self._wait_poll(self._config.claim_poll_sec)
                 continue
 
