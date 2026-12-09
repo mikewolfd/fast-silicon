@@ -883,32 +883,46 @@ class FastGptOssEngine:
             has_cold_head = getattr(self.model, "_cold_lm_head", None) is not None
             n2o = np.asarray(getattr(self.model, "new_to_old", np.arange(v_full, dtype=np.int32)), dtype=np.int64)
             is_identity_full = len(n2o) == v_full and np.array_equal(n2o, np.arange(v_full, dtype=np.int64))
+            prefill_chunk = 512
             for start in range(0, n_total, eff_bs):
                 wave_ids = prompt_ids_list[start : start + eff_bs]
                 for ids in wave_ids:
                     c1 = self.model.make_b1_cache(len(ids) + 4)
-                    lg_mx = self.model.forward_b1(mx.array([ids], dtype=mx.int32), c1, last_only=True)[0, 0]
-                    lg_f32 = lg_mx.astype(mx.float32)
-                    mx.eval(lg_f32)  # guard: allow-eval
-                    raw = np.asarray(lg_f32, dtype=np.float32).reshape(-1)  # guard: allow-sync
-                    if has_cold_head:
-                        full_cand = self.model.compute_full_logits_1d(
-                            raw,
-                            row_idx=0,
-                            hf_2d=getattr(self.model, "_last_hf_2d", None),
-                        )
-                        if full_cand is not None:
-                            full = np.asarray(full_cand, dtype=np.float32).reshape(-1)[:v_full]
+                    try:
+                        lg_mx: Any = None
+                        for c0 in range(0, len(ids), prefill_chunk):
+                            chunk = ids[c0 : c0 + prefill_chunk]
+                            lg_mx = self.model.forward_b1(
+                                mx.array([chunk], dtype=mx.int32),
+                                c1,
+                                last_only=True,
+                            )
+                            mx.eval(lg_mx)  # guard: allow-eval
+                        assert lg_mx is not None
+                        lg_f32 = lg_mx[0, 0].astype(mx.float32)
+                        mx.eval(lg_f32)  # guard: allow-eval
+                        raw = np.asarray(lg_f32, dtype=np.float32).reshape(-1)  # guard: allow-sync
+                        if has_cold_head:
+                            full_cand = self.model.compute_full_logits_1d(
+                                raw,
+                                row_idx=0,
+                                hf_2d=getattr(self.model, "_last_hf_2d", None),
+                            )
+                            if full_cand is not None:
+                                full = np.asarray(full_cand, dtype=np.float32).reshape(-1)[:v_full]
+                            else:
+                                full = np.full(v_full, -1e9, dtype=np.float32)
+                                full[n2o] = raw[: len(n2o)]
+                        elif len(raw) == v_full and is_identity_full:
+                            full = raw
                         else:
-                            full = np.full(v_full, -np.inf, dtype=np.float32)
+                            full = np.full(v_full, -1e9, dtype=np.float32)
                             full[n2o] = raw[: len(n2o)]
-                    elif len(raw) == v_full and is_identity_full:
-                        full = raw
-                    else:
-                        full = np.full(v_full, -np.inf, dtype=np.float32)
-                        full[n2o] = raw[: len(n2o)]
-                    out_rows.append(full)
-                    del c1
+                        out_rows.append(full)
+                    finally:
+                        if hasattr(self.model, "_last_hf_2d"):
+                            self.model._last_hf_2d = None
+                        del c1
                 if n_total > eff_bs and callable(getattr(mx, "clear_cache", None)):
                     mx.clear_cache()
 

@@ -2566,33 +2566,34 @@ class FastQwen4Engine:
         batch_size: int = 1,
     ) -> np.ndarray:
         """Return exact next-token FP32 full-vocab logits of shape `(N, V_full)` aligned to original tokenizer IDs."""
-        v_full = int(self.model.active_vocab_size)
         prompt_list = list(prompts)
-        if not prompt_list:
-            return np.empty((0, v_full), dtype=np.float32)
-
         eff_bs = max(1, int(batch_size))
-        fallback_tok = int(getattr(self.tokenizer, "bos_token_id", None) or self.model.config.eos_id)
-        prompt_ids_list = [
-            self._encode_batch_prompt(
-                p,
-                system_prompt=system_prompt,
-                tools=None,
-                use_chat_template=True,
-                enable_thinking=False,
-                reasoning_effort="skip",
-                preserve_thinking=None,
-                think_open_ids=[],
-            )
-            or [fallback_tok]
-            for p in prompt_list
-        ]
 
-        out_rows: list[np.ndarray] = []
-
-        def _run_waves() -> None:
-            if getattr(self, "_closed", False):
+        def _run_locked() -> np.ndarray:
+            if getattr(self, "_closed", False) or getattr(self, "model", None) is None:
                 raise RuntimeError("FastQwen4Engine is closed")
+            v_full = int(self.model.active_vocab_size)
+            if not prompt_list:
+                return np.empty((0, v_full), dtype=np.float32)
+
+            fallback_tok = int(
+                getattr(self.tokenizer, "bos_token_id", None) or self.model.config.eos_id
+            )
+            prompt_ids_list = [
+                self._encode_batch_prompt(
+                    p,
+                    system_prompt=system_prompt,
+                    tools=None,
+                    use_chat_template=True,
+                    enable_thinking=False,
+                    reasoning_effort="off",
+                    preserve_thinking=None,
+                    think_open_ids=[],
+                )
+                or [fallback_tok]
+                for p in prompt_list
+            ]
+
             needs_pruned_scatter = (
                 getattr(self.model, "sample_indices", None) is not None
                 and getattr(self.model, "_cold_lm_head", None) is None
@@ -2602,6 +2603,7 @@ class FastQwen4Engine:
                 if needs_pruned_scatter
                 else None
             )
+            out_rows: list[np.ndarray] = []
             n_total = len(prompt_ids_list)
             for idx, ids in enumerate(prompt_ids_list):
                 cache = self._make_b1_cache(len(ids) + 4)
@@ -2610,7 +2612,7 @@ class FastQwen4Engine:
                 mx.eval(lg)  # guard: allow-eval
                 raw = np.asarray(lg, dtype=np.float32).reshape(-1)  # guard: allow-sync
                 if needs_pruned_scatter and n2o is not None:
-                    full = np.full(v_full, -np.inf, dtype=np.float32)
+                    full = np.full(v_full, -1e9, dtype=np.float32)
                     full[n2o] = raw[: len(n2o)]
                 else:
                     full = raw[:v_full]
@@ -2621,14 +2623,13 @@ class FastQwen4Engine:
                 ):
                     mx.clear_cache()
 
+            return np.ascontiguousarray(np.stack(out_rows, axis=0), dtype=np.float32)
+
         lock = getattr(self, "_lock", None)
         if lock is not None:
             with lock:
-                _run_waves()
-        else:
-            _run_waves()
-
-        return np.ascontiguousarray(np.stack(out_rows, axis=0), dtype=np.float32)
+                return _run_locked()
+        return _run_locked()
 
 
 def _is_repeat_abort(ids, matcher, tokenizer):

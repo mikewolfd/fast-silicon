@@ -648,7 +648,7 @@ def test_fast_qwen3_first_token_logits_all_three_head_modes_cpu() -> None:
     out_cold = eng_cold.first_token_logits(["p_0", "p_1", "p_2"], batch_size=3)
     assert np.allclose(out_cold, expected_orig, atol=1e-5)
 
-    # --- Case 3: standard lm_head + empty prompts ---
+    # --- Case 3: standard lm_head + empty prompts + pruned-without-cold finite -1e9 fallback ---
     class _StdModel:
         cfg = SimpleNamespace(vocab_size=v_full, tie_word_embeddings=False)
         embed_tokens = orig_emb
@@ -667,6 +667,30 @@ def test_fast_qwen3_first_token_logits_all_three_head_modes_cpu() -> None:
     assert eng_std.first_token_logits([]).shape == (0, v_full)
     out_std = eng_std.first_token_logits(["p_0", "p_1", "p_2"], batch_size=1)
     assert np.allclose(out_std, expected_orig, atol=1e-5)
+
+    pruned_n2o = np.asarray([1, 4, 9, 12], dtype=np.int32)
+
+    class _PrunedNoColdModel:
+        cfg = SimpleNamespace(vocab_size=v_full, tie_word_embeddings=False)
+        embed_tokens = orig_emb
+        lm_head = object()
+        _cold_lm_head = None
+        vocab_remap = object()
+        has_full_vocab_fallback = False
+
+        def make_cache(self, **kwargs: Any) -> list[Any]:
+            return []
+
+        def project_logits(self, h: Any, *, full_vocab: bool = False) -> Any:
+            return mx.matmul(h, mx.array(orig_w[pruned_n2o].T))
+
+    eng_pruned = _make_engine(_PrunedNoColdModel(), new_to_old=pruned_n2o)
+    out_pruned = eng_pruned.first_token_logits(["p_0", "p_1"], batch_size=2)
+    assert np.all(np.isfinite(out_pruned))
+    assert np.allclose(out_pruned[:, pruned_n2o], expected_orig[:2, pruned_n2o], atol=1e-5)
+    cold_mask = np.ones(v_full, dtype=bool)
+    cold_mask[pruned_n2o] = False
+    assert np.allclose(out_pruned[:, cold_mask], -1e9)
 
 
 def test_fast_gpt_oss_first_token_logits_cold_head_and_standard_cpu() -> None:
@@ -720,22 +744,47 @@ def test_fast_gpt_oss_first_token_logits_cold_head_and_standard_cpu() -> None:
     assert out_cold.shape == (2, v_full) and out_cold.dtype == np.float32
     assert np.allclose(out_cold, full_truth, atol=1e-5)
 
-    # Pruned without cold head -> scatters pruned values into original indices, -inf elsewhere.
+    # Pruned without cold head -> scatters pruned values into original indices, finite -1e9 elsewhere.
     eng.model._cold_lm_head = None
     out_scatter = eng.first_token_logits(["a", "b"], batch_size=2)
+    assert np.all(np.isfinite(out_scatter))
     assert np.allclose(out_scatter[:, pruned_n2o], full_truth[:, pruned_n2o], atol=1e-5)
     cold_mask = np.ones(v_full, dtype=bool)
     cold_mask[pruned_n2o] = False
-    assert np.all(np.isneginf(out_scatter[:, cold_mask]))
+    assert np.allclose(out_scatter[:, cold_mask], -1e9)
+    # Finite fallback must pass compute_per_file_kl cleanly without raising.
+    kl_res = dl.evaluate_layer_a_kl_gate(out_scatter, out_scatter.copy(), track="kernel_parity")
+    assert kl_res["verdict"] == "PASS"
+
+    # Chunked prefill (>512 tokens) + _last_hf_2d cleanup in finally.
+    chunk_lens: list[int] = []
+
+    def _chunk_encode(prompts: list[str], **kw: Any) -> list[list[int]]:
+        return [list(range(10, 10 + 1300)) for _ in prompts]
+
+    def _chunk_forward_b1(tokens: Any, cache: Any, last_only: bool = True) -> Any:
+        assert last_only is True
+        chunk_lens.append(int(tokens.shape[1]))
+        eng.model._last_hf_2d = mx.array([[0.0]], dtype=mx.float32)
+        return mx.array(full_truth[0, pruned_n2o].reshape(1, 1, -1))
+
+    eng.encode_prompts = _chunk_encode  # type: ignore[assignment]
+    eng.model.forward_b1 = _chunk_forward_b1  # type: ignore[assignment]
+    out_long = eng.first_token_logits(["long_prompt"], batch_size=1)
+    assert chunk_lens == [512, 512, 276]
+    assert out_long.shape == (1, v_full)
+    assert eng.model._last_hf_2d is None
 
 
 def test_fast_qwen4_first_token_logits_lock_and_cold_head_cpu() -> None:
     import mlx.core as mx
+    from fast_qwen4.chat import Qwen4ChatEncoder
     from fast_qwen4.engine import FastQwen4Engine
 
     v_full = 24
     rng = np.random.default_rng(73)
     full_truth = rng.normal(0.0, 1.0, size=(3, v_full)).astype(np.float32)
+    seen_efforts: list[str] = []
 
     class _TrackingLock:
         def __init__(self) -> None:
@@ -755,12 +804,14 @@ def test_fast_qwen4_first_token_logits_lock_and_cold_head_cpu() -> None:
     class _FakeQwen4Model:
         active_vocab_size = v_full
         sample_indices = np.asarray([0, 2, 4, 6], dtype=np.int32)
-        _cold_lm_head = object()
+        _cold_lm_head: Any = object()
         config = SimpleNamespace(eos_id=151645)
 
         def compute_full_logits_1d(self, hidden: Any) -> Any:
             assert lock.held is True
             idx = int(round(float(np.asarray(hidden)[0, 0])))
+            if self._cold_lm_head is None:
+                return mx.array(full_truth[idx, self.sample_indices])
             return mx.array(full_truth[idx])
 
     eng = FastQwen4Engine.__new__(FastQwen4Engine)
@@ -769,22 +820,41 @@ def test_fast_qwen4_first_token_logits_lock_and_cold_head_cpu() -> None:
     eng.model = _FakeQwen4Model()
     eng.tokenizer = SimpleNamespace(bos_token_id=1)
     eng.new_to_old = eng.model.sample_indices
-    eng._encode_batch_prompt = (  # type: ignore[assignment]
-        lambda p, **kw: [int(p.split("_")[1]), 99]
-    )
+
+    def _validated_encode(p: str, **kw: Any) -> list[int]:
+        effort = kw["reasoning_effort"]
+        # Validate against real Qwen4ChatEncoder.normalize_thinking_controls (P0-1 regression guard!).
+        norm = Qwen4ChatEncoder.normalize_thinking_controls(
+            enable_thinking=kw["enable_thinking"],
+            reasoning_effort=effort,
+        )
+        seen_efforts.append(norm)
+        return [int(p.split("_")[1]), 99]
+
+    eng._encode_batch_prompt = _validated_encode  # type: ignore[assignment]
     eng._make_b1_cache = lambda cap: {"cap": cap}  # type: ignore[assignment]
     eng._prefill = lambda ids, cache: mx.array([[float(ids[0])]], dtype=mx.float32)  # type: ignore[assignment]
 
     assert eng.first_token_logits([]).shape == (0, v_full)
     out = eng.first_token_logits(["q_0", "q_1", "q_2"], batch_size=2)
-    assert lock.entries == 1
+    assert lock.entries == 2  # empty + non-empty both acquire lock cleanly
+    assert seen_efforts == ["off", "off", "off"]
     assert out.shape == (3, v_full) and out.dtype == np.float32
     assert np.allclose(out, full_truth, atol=1e-5)
 
-    # Closed engine guard
+    # Pruned without cold head -> finite -1e9 scatter fallback (P1-5).
+    eng.model._cold_lm_head = None
+    out_pruned = eng.first_token_logits(["q_0"], batch_size=1)
+    assert np.all(np.isfinite(out_pruned))
+    assert np.allclose(out_pruned[0, eng.new_to_old], full_truth[0, eng.new_to_old], atol=1e-5)
+
+    # Real close() sets self._closed = True AND self.model = None (P1-3): must raise RuntimeError, not AttributeError!
     eng._closed = True
+    eng.model = None
     with pytest.raises(RuntimeError, match="closed"):
         eng.first_token_logits(["q_0"])
+    with pytest.raises(RuntimeError, match="closed"):
+        eng.first_token_logits([])
 
 
 # ---------------------------------------------------------------------------
@@ -988,3 +1058,500 @@ def test_dev_loop_live_single_load_ref_capture_and_kill_cpu(
         engine_factory=lambda _pkg: _MockLlmEngine(-base_logits),
     )
     assert r3["verdict"] == "KILL"
+
+
+# ---------------------------------------------------------------------------
+# 9. Review Fix Regressions (P0-2..P0-5, P1-1..P1-2, P2-1..P2-5 & Wave 2D CLI)
+# ---------------------------------------------------------------------------
+
+
+def test_live_run_dev_loop_with_real_swap_window_info_dict_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_shared.bench import SwapWindowInfo, read_host_swap_used_mib
+
+    cur_swap = read_host_swap_used_mib()
+    real_info = SwapWindowInfo(
+        label="test_dev_loop",
+        lock_path=str(tmp_path / "hw.lock"),
+        t_acq=0.0,
+        wait_s=0.0,
+        swap_start_mib=cur_swap,
+    )
+    real_info.finalize()
+    real_info["swap_delta_mib"] = 0.0
+    monkeypatch.setattr(dl, "gpu_validation_lock", lambda **kw: nullcontext(real_info))
+
+    logits = np.ones((24, 16), dtype=np.float32)
+
+    class _MockEng:
+        def first_token_logits(self, prompts: list[str], **kw: Any) -> np.ndarray:
+            return logits[: len(prompts)]
+
+        def encode_prompts(self, prompts: list[str], **kw: Any) -> list[list[int]]:
+            return [[1, 2, 3, 4, 10 + i] for i in range(len(prompts))]
+
+    r = dl.run_dev_loop(
+        packages=["fast-gemma4"],
+        layers=["A"],
+        ref_dir=tmp_path / "refs",
+        capture_ref=True,
+        host_mem_gb=24.0,
+        engine_factory=lambda _pkg: _MockEng(),
+    )
+    assert r["verdict"] == "CAPTURED_REF"
+    assert r["packages"][0]["swap_delta_mib"] == 0.0
+
+    # Second run validates truthful LCP shared-prefix exclusion telemetry (P2-2).
+    r2 = dl.run_dev_loop(
+        packages=["fast-gemma4"],
+        layers=["A"],
+        ref_dir=tmp_path / "refs",
+        host_mem_gb=24.0,
+        engine_factory=lambda _pkg: _MockEng(),
+    )
+    assert r2["verdict"] == "PASS"
+    excl = r2["packages"][0]["layers"]["A"]["shared_prefix_exclusion"]
+    assert excl["lcp_tokens"] == 4
+    assert excl["excluded_shared_prefix_tokens"] == 4 * 24
+
+    # Mismatched reference prompt_ids must raise ValueError (P2-2).
+    dl.save_layer_a_reference(
+        tmp_path / "refs",
+        "fast-gemma4",
+        r["lock_sha256"],
+        logits,
+        prompt_ids=["stale_id"] * 24,
+    )
+    with pytest.raises(ValueError, match="prompt_ids mismatch"):
+        dl.run_dev_loop(
+            packages=["fast-gemma4"],
+            layers=["A"],
+            ref_dir=tmp_path / "refs",
+            host_mem_gb=24.0,
+            engine_factory=lambda _pkg: _MockEng(),
+        )
+
+
+def test_live_engine_registry_all_nine_packages_and_non_llm_adapters_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected_classes = {
+        "fast-gemma4": "FastGemma4Engine",
+        "fast-qwen3": "FastQwen3Engine",
+        "fast-gpt-oss": "FastGptOssEngine",
+        "fast-qwen4": "FastQwen4Engine",
+        "fast-bge-small": "FastBgeSmall",
+        "fast-embeddinggemma-2": "FastEmbeddingGemma2",
+        "fast-pplx": "FastPplx",
+        "fast-ocr": "FastOCR",
+        "fast-decision-models": "LayaAneBackend",
+    }
+    assert set(dl.LIVE_ENGINE_REGISTRY.keys()) == set(expected_classes.keys())
+    for pkg, expected_cls_name in expected_classes.items():
+        cls, kwargs = dl.resolve_live_engine_class(pkg)
+        assert cls.__name__ == expected_cls_name
+        assert isinstance(kwargs, dict)
+
+    monkeypatch.setattr(dl, "gpu_validation_lock", lambda **kw: nullcontext(None))
+
+    # Encoder exposing ONLY .encode_texts() (matching FastBgeSmall & FastEmbeddingGemma2)
+    class _EncodeTextsOnlyEngine:
+        def encode_texts(self, texts: list[str], *, is_query: bool = False) -> np.ndarray:
+            return np.ones((len(texts), 16), dtype=np.float32)
+
+    r_enc = dl.run_dev_loop(
+        packages=["fast-bge-small"],
+        layers=["A", "B"],
+        ref_dir=tmp_path / "refs_enc",
+        capture_ref=True,
+        host_mem_gb=24.0,
+        engine_factory=lambda _pkg: _EncodeTextsOnlyEngine(),
+    )
+    assert r_enc["packages"][0]["layers"]["A"]["verdict"] == "CAPTURED_REF"
+    assert r_enc["packages"][0]["layers"]["B"]["verdict"] == "PASS"
+
+    # OCR engine exposing .ocr_images()
+    class _MockOcrEngine:
+        def ocr_images(self, images: list[Any]) -> list[Any]:
+            return [SimpleNamespace(text=f"INVOICE #{i} PAID") for i in range(len(images))]
+
+    r_ocr = dl.run_dev_loop(
+        packages=["fast-ocr"],
+        layers=["A", "B"],
+        ref_dir=tmp_path / "refs_ocr",
+        capture_ref=True,
+        host_mem_gb=24.0,
+        engine_factory=lambda _pkg: _MockOcrEngine(),
+    )
+    assert r_ocr["packages"][0]["layers"]["A"]["mode"] == "ocr_parity"
+    assert r_ocr["packages"][0]["layers"]["B"]["verdict"] == "PASS"
+
+    # Decision engine exposing .encode_item() + .score_noul_batch()
+    class _MockLayaEngine:
+        def encode_item(self, state: dict[str, Any], qdef: dict[str, Any]) -> dict[str, Any]:
+            return {"len": len(str(state.get("text", "")))}
+
+        def score_noul_batch(self, items: list[dict[str, Any]]) -> list[float]:
+            return [0.85 for _ in items]
+
+    r_dec = dl.run_dev_loop(
+        packages=["fast-decision-models"],
+        layers=["A", "B"],
+        ref_dir=tmp_path / "refs_dec",
+        capture_ref=True,
+        host_mem_gb=24.0,
+        engine_factory=lambda _pkg: _MockLayaEngine(),
+    )
+    assert r_dec["packages"][0]["layers"]["A"]["mode"] == "decision_parity"
+    assert r_dec["packages"][0]["layers"]["B"]["verdict"] == "PASS"
+
+
+def test_live_layer_b_nested_json_schema_rolling_cache_and_24gb_qwen4_cap_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock_doc, _ = dl.load_dev_loop_lock()
+    host_info = {"brand": "Apple M5", "mem_gb": 24.0, "empirical_dram_gbs": 153.6}
+
+    # P1-1: 22.2 decimal GB on 24 GiB M5 (25.77 decimal GB) PASSes for fast-qwen4 (92% = 23.71 GB) when swap=0,
+    # KILLs if swap > 0, and KILLs for non-large model at 21.0 GB (80% = 20.62 GB).
+    assert (
+        dl.evaluate_layer_b_shape_gate(
+            peak_combined_gb=22.2, swap_delta_mib=0.0, host_mem_gb=24.0, pkg="fast-qwen4"
+        )["verdict"]
+        == "PASS"
+    )
+    assert (
+        dl.evaluate_layer_b_shape_gate(
+            peak_combined_gb=22.2, swap_delta_mib=0.2, host_mem_gb=24.0, pkg="fast-qwen4"
+        )["verdict"]
+        == "KILL"
+    )
+    assert (
+        dl.evaluate_layer_b_shape_gate(
+            peak_combined_gb=21.0, swap_delta_mib=0.0, host_mem_gb=24.0, pkg="fast-gemma4"
+        )["verdict"]
+        == "KILL"
+    )
+
+    # P1-1 (_rolling_cache.clear), P1-2 (nested json_schema on shape 3), P2-4 (reasoning_effort="skip" for gpt-oss).
+    seen_schemas: list[Any] = []
+    seen_efforts: list[Any] = []
+    cache_sizes_at_call: list[int] = []
+
+    class _SpyBatchEngine:
+        def __init__(self) -> None:
+            self._rolling_cache: dict[str, Any] = {"stale": 1}
+
+        def generate_batch(
+            self,
+            prompts: list[str],
+            *,
+            system_prompt: str | None = None,
+            json_schema: dict[str, Any] | None = None,
+            max_tokens: int = 64,
+            temperature: float = 0.0,
+            batch_size: int = 1,
+            reasoning_effort: str | None = None,
+        ) -> Any:
+            cache_sizes_at_call.append(len(self._rolling_cache))
+            self._rolling_cache["populated"] = len(prompts)
+            seen_schemas.append(json_schema)
+            seen_efforts.append(reasoning_effort)
+            return SimpleNamespace(items=[SimpleNamespace(token_ids=[1, 2, 3]) for _ in prompts])
+
+    monkeypatch.setattr(
+        dl,
+        "measure_peak_memory",
+        lambda probe, include_mlx=False: {
+            "peak_combined_with_model_mapped_gb": 12.0,
+            "swap_used_mib": 100.0,
+        },
+    )
+    monkeypatch.setattr(dl, "read_host_swap_used_mib", lambda: 100.0)
+
+    eng = _SpyBatchEngine()
+    res_b = dl._run_layer_b_live(
+        "fast-gpt-oss",
+        eng,
+        host_info=host_info,
+        lock_doc=lock_doc,
+        long_ctx=8192,
+    )
+    assert res_b["verdict"] == "PASS"
+    assert res_b["n_shapes"] == 5
+    # Rolling cache was cleared before EVERY shape and after the final shape.
+    assert cache_sizes_at_call == [0, 0, 0, 0, 0]
+    assert len(eng._rolling_cache) == 0
+    # Shape 3 (index 2) passed the pinned nested-array json_schema!
+    assert seen_schemas[2] is not None and "properties" in seen_schemas[2]
+    assert all(s is None for idx, s in enumerate(seen_schemas) if idx != 2)
+    assert seen_efforts == ["skip"] * 5
+    assert res_b["shapes"][2]["schema_constrained"] is True
+    assert res_b["shapes"][2]["roofline"]["effective_batch_slots"] == 8
+    assert res_b["shapes"][2]["roofline"]["requested_batch_size"] == 32
+
+
+def test_live_layer_c_real_execution_cached_baseline_and_no_baseline_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dl, "gpu_validation_lock", lambda **kw: nullcontext(None))
+
+    schema = {
+        "type": "object",
+        "required": ["entity"],
+        "additionalProperties": False,
+        "properties": {"entity": {"type": "string"}},
+    }
+    synthetic_lq_items = [
+        {
+            "id": f"lq_{i:03d}",
+            "stratum": f"s{i % 4}",
+            "document": f"Entity name is Corp-{i}.",
+            "schema": schema,
+            "extraction": {"entity": f"Corp-{i}"},
+        }
+        for i in range(64)
+    ]
+
+    def _fake_loader(suite_name: str, stage1_n: int) -> dict[str, Any]:
+        if suite_name in ("cat4_liquidai_bfcl", "liquidai_extraction"):
+            return {"kind": "liquidai", "items": synthetic_lq_items}
+        raise FileNotFoundError(f"not staged: {suite_name}")
+
+    class _ExactLlmEngine:
+        def __init__(self, *, corrupt: bool = False) -> None:
+            self.corrupt = corrupt
+
+        def generate(self, prompt: str, **kw: Any) -> Any:
+            if self.corrupt:
+                return SimpleNamespace(text="not-json", finish_reason="stop", token_ids=[1])
+            m = re.search(r"Corp-(\d+)", prompt)
+            ent = f"Corp-{m.group(1)}" if m else "Unknown"
+            return SimpleNamespace(text=json.dumps({"entity": ent}), finish_reason="stop", token_ids=[1, 2])
+
+    key = StockCacheKey(
+        stock_pkg="public-gemma4",
+        model_snapshot_sha="snap_c",
+        manifest_sha="man_c",
+        lock_sha="lock_c",
+        chip="Apple M5",
+        mem_gb=24.0,
+        macos_ver="27.2",
+        mlx_ver="0.32.5",
+        backend_pkg_ver="0.3.1",
+        omlx_patched=False,
+        length_sorted=True,
+        batch_size=32,
+    )
+    store_stock_baseline(
+        key,
+        {"suites": {"cat4_liquidai_bfcl": {"per_item_effective_scores": [1.0] * 64}}},
+        local_cache_dir=tmp_path,
+    )
+
+    # 1) Cached baseline + exact candidate -> PASS via real evaluate_structured_extraction + aGRAPA + BB-EDGE Holm!
+    r_pass = dl.run_dev_loop(
+        packages=["fast-gemma4"],
+        layers=["C"],
+        host_mem_gb=24.0,
+        stock_cache_key=key,
+        stock_cache_dir=tmp_path,
+        engine_factory=lambda _pkg: _ExactLlmEngine(corrupt=False),
+        dataset_loader=_fake_loader,
+    )
+    lc_pass = r_pass["packages"][0]["layers"]["C"]
+    assert lc_pass["stock_baseline_status"] == "cache_hit"
+    assert lc_pass["verdict"] == "PASS"
+    assert lc_pass["suites"]["cat4_liquidai_bfcl"]["candidate_mean"] == pytest.approx(1.0)
+
+    # 2) Cached baseline + broken candidate -> KILL via real aGRAPA + BB-EDGE Holm!
+    r_kill = dl.run_dev_loop(
+        packages=["fast-gemma4"],
+        layers=["C"],
+        host_mem_gb=24.0,
+        stock_cache_key=key,
+        stock_cache_dir=tmp_path,
+        engine_factory=lambda _pkg: _ExactLlmEngine(corrupt=True),
+        dataset_loader=_fake_loader,
+    )
+    assert r_kill["verdict"] == "KILL"
+    assert r_kill["packages"][0]["layers"]["C"]["bb_edge_holm"]["any_rejected"] is True
+
+    # 3) Missing baseline (refresh_stock_baseline=True) -> runs & scores items, returns NO_BASELINE (NEVER PASS!).
+    r_miss = dl.run_dev_loop(
+        packages=["fast-gemma4"],
+        layers=["C"],
+        host_mem_gb=24.0,
+        stock_cache_key=key,
+        refresh_stock_baseline=True,
+        stock_cache_dir=tmp_path,
+        engine_factory=lambda _pkg: _ExactLlmEngine(corrupt=False),
+        dataset_loader=_fake_loader,
+    )
+    lc_miss = r_miss["packages"][0]["layers"]["C"]
+    assert lc_miss["stock_baseline_status"] == "cache_miss"
+    assert lc_miss["verdict"] == "NO_BASELINE"
+    assert lc_miss["candidate_suites"]["cat4_liquidai_bfcl"]["mean_score"] == pytest.approx(1.0)
+
+
+def test_layer_c_k3_early_kill_holm_bar_and_small_pool_ci_cpu() -> None:
+    # P0-5: K=3 suites with 1 regressing suite MUST clear Holm step-1 bar (e_kill >= 60) -> verdict KILL, never PASS!
+    n = 128
+    ids = [f"it_{i:03d}" for i in range(n)]
+    strata = [f"s{i % 4}" for i in range(n)]
+    res = dl.evaluate_layer_c_suites(
+        {
+            "suite_reg": {
+                "item_ids": ids,
+                "strata": strata,
+                "baseline_scores": np.full(n, 0.90),
+                "candidate_scores": np.full(n, 0.65),
+            },
+            "suite_ok_1": {
+                "item_ids": ids,
+                "strata": strata,
+                "baseline_scores": np.full(n, 0.85),
+                "candidate_scores": np.full(n, 0.85),
+            },
+            "suite_ok_2": {
+                "item_ids": ids,
+                "strata": strata,
+                "baseline_scores": np.full(n, 0.80),
+                "candidate_scores": np.full(n, 0.80),
+            },
+        },
+        alpha=0.05,
+        triage_order="exchangeable",
+    )
+    assert res["verdict"] == "KILL"
+    assert res["bb_edge_holm"]["any_rejected"] is True
+    assert "suite_reg" in res["bb_edge_holm"]["rejected_suites"]
+    assert res["suites"]["suite_reg"]["agrapa"]["e_kill"] >= 60.0
+
+    # P2-3: Small-pool (<64) noisy borderline (point estimate -0.001 >= -0.003, CI lower < -0.003) -> UNRESOLVED/WARN!
+    sp_deltas = np.asarray([0.04 if i % 2 == 0 else -0.042 for i in range(50)], dtype=np.float64)
+    res_sp = dl.evaluate_layer_c_suites(
+        {
+            "math_500": {
+                "item_ids": [f"m_{i}" for i in range(50)],
+                "strata": [f"m_{i}" for i in range(50)],
+                "baseline_scores": np.full(50, 0.50),
+                "candidate_scores": np.full(50, 0.50) + sp_deltas,
+                "small_pool_full_eval": True,
+            }
+        },
+        triage_order="exchangeable",
+    )
+    assert res_sp["suites"]["math_500"]["verdict"] == "UNRESOLVED"
+    assert res_sp["verdict"] == "WARN"
+
+
+def test_isolated_layer_subprocess_lock_reentrancy_and_stock_key_cpu(tmp_path: Path) -> None:
+    from fast_shared.bench import gpu_validation_lock
+
+    key = StockCacheKey(
+        stock_pkg="public-qwen4",
+        model_snapshot_sha="s_iso",
+        manifest_sha="m_iso",
+        lock_sha="l_iso",
+        chip="Apple M5",
+        mem_gb=24.0,
+        macos_ver="27.2",
+        mlx_ver="0.32.5",
+        backend_pkg_ver="0.3.1",
+        omlx_patched=False,
+        length_sorted=True,
+        batch_size=8,
+    )
+    store_stock_baseline(
+        key,
+        {
+            "suites": {
+                "cat4_liquidai_bfcl": {"per_item_effective_scores": [0.88] * 128},
+                "liquidai_extraction": {"per_item_effective_scores": [0.90] * 96},
+            }
+        },
+        local_cache_dir=tmp_path / "stock_cache",
+    )
+
+    lock_file = tmp_path / "isolated_reentrant.lock"
+    with gpu_validation_lock(lock_path=lock_file, label="parent_test"):
+        layer_c = dl._run_isolated_layer_subprocess(
+            "fast-qwen4",
+            "C",
+            track="kernel_parity",
+            triage_order="exchangeable",
+            lock_path=dl.DEFAULT_LOCK_PATH,
+            ref_dir=tmp_path / "refs",
+            capture_ref=False,
+            host_mem_gb=24.0,
+            long_ctx=8192,
+            seed=20261209,
+            stock_cache_key=key,
+            stock_cache_dir=tmp_path / "stock_cache",
+            dry_run=True,
+        )
+    assert layer_c["verdict"] == "PASS"
+    assert layer_c["stock_baseline_status"] == "cache_hit"
+
+
+def test_wave2d_cli_flags_markdown_advisory_and_package_validation_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # P2-1: Only the 9 native fast-* packages are accepted (reject public-* baselines).
+    with pytest.raises(ValueError, match="Unsupported dev-loop package"):
+        dl.run_dev_loop(packages=["public-gemma4"], dry_run=True)
+
+    # Wave 2D CLI aliases: --json-out, --markdown-out, --kl-track, --dev-layers, --refresh-stock-baseline,
+    # --public-python, --pplx-mlx-path, --advisory-gates.
+    json_out = tmp_path / "wave2d.json"
+    md_out = tmp_path / "wave2d.md"
+    rc = dl.main(
+        [
+            "--packages",
+            "fast-gemma4,fast-qwen4",
+            "--dev-layers",
+            "A,B",
+            "--kl-track",
+            "quant",
+            "--refresh-stock-baseline",
+            "--public-python",
+            "/usr/bin/python3",
+            "--pplx-mlx-path",
+            str(tmp_path),
+            "--host-mem-gb",
+            "24",
+            "--dry-run",
+            "--json-out",
+            str(json_out),
+            "--markdown-out",
+            str(md_out),
+        ]
+    )
+    assert rc == 0
+    rec = json.loads(json_out.read_text(encoding="utf-8"))
+    assert rec["track"] == "quantization"
+    assert rec["layers"] == ["A", "B"]
+    assert rec["refresh_stock_baseline"] is True
+    assert rec["public_python"] == "/usr/bin/python3"
+    md_txt = md_out.read_text(encoding="utf-8")
+    assert "# fast-silicon Tri-Modal Dev-Loop Report" in md_txt
+    assert "`fast-gemma4`" in md_txt and "`fast-qwen4`" in md_txt
+
+    # --advisory-gates returns exit code 0 even when receipt verdict is KILL.
+    monkeypatch.setattr(
+        dl,
+        "run_dev_loop",
+        lambda **kw: {
+            "verdict": "KILL",
+            "dry_run": False,
+            "gating": True,
+            "track": "kernel_parity",
+            "triage_order": "exchangeable",
+            "total_wall_sec": 0.1,
+            "packages": [],
+        },
+    )
+    assert dl.main(["--packages", "fast-gemma4", "--kl-track", "kernel"]) == 2
+    assert dl.main(["--packages", "fast-gemma4", "--kl-track", "kernel", "--advisory-gates"]) == 0

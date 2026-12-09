@@ -3008,7 +3008,7 @@ class FastQwen3Engine:
                 if is_permuted_tied:
                     raw = raw[:, self.model.embed_tokens.old_to_perm]
                 elif needs_pruned_scatter:
-                    full_wave = np.full((b_sz, v_full), -np.inf, dtype=np.float32)
+                    full_wave = np.full((b_sz, v_full), -1e9, dtype=np.float32)
                     n2o = np.asarray(self._new_to_old, dtype=np.int64)
                     full_wave[:, n2o] = raw[:, : len(n2o)]
                     raw = full_wave
@@ -3016,7 +3016,7 @@ class FastQwen3Engine:
                 if raw.shape[1] > v_full:
                     raw = raw[:, :v_full]
                 elif raw.shape[1] < v_full:
-                    padded = np.full((b_sz, v_full), -np.inf, dtype=np.float32)
+                    padded = np.full((b_sz, v_full), -1e9, dtype=np.float32)
                     padded[:, : raw.shape[1]] = raw
                     raw = padded
 

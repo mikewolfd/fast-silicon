@@ -26,6 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 import datetime as _dt
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -71,16 +72,29 @@ from fast_shared.outcome_eval.parity import (
 )
 
 if __package__:
-    from .registry import PACKAGE_SPECS, SPEC_BY_NAME, STOCK_MLX_FOR_FAST_PACKAGE
-    from .stock_cache import StockCacheKey, lookup_stock_baseline
+    from .registry import PACKAGE_SPECS, STOCK_MLX_FOR_FAST_PACKAGE
+    from .stock_cache import (
+        DEFAULT_COMMITTED_BASELINES_REL,
+        DEFAULT_LOCAL_CACHE_REL,
+        StockCacheKey,
+        chip_slug,
+        lookup_stock_baseline,
+    )
 else:
-    from bench_lib.registry import PACKAGE_SPECS, SPEC_BY_NAME, STOCK_MLX_FOR_FAST_PACKAGE
-    from bench_lib.stock_cache import StockCacheKey, lookup_stock_baseline
+    from bench_lib.registry import PACKAGE_SPECS, STOCK_MLX_FOR_FAST_PACKAGE
+    from bench_lib.stock_cache import (
+        DEFAULT_COMMITTED_BASELINES_REL,
+        DEFAULT_LOCAL_CACHE_REL,
+        StockCacheKey,
+        chip_slug,
+        lookup_stock_baseline,
+    )
 
 DEFAULT_LOCK_PATH: Path = _REPO_ROOT / "configs" / "dev_loop_canaries.lock.json"
 DEFAULT_REF_DIR: Path = _REPO_ROOT / "artifacts" / "dev_loop_refs"
 
 SUPPORTED_DEV_LOOP_PACKAGES: tuple[str, ...] = tuple(spec.name for spec in PACKAGE_SPECS)
+SUPPORTED_DEV_LOOP_PACKAGE_SET: frozenset[str] = frozenset(SUPPORTED_DEV_LOOP_PACKAGES)
 DEV_LOOP_LLM_PACKAGES: frozenset[str] = frozenset(
     {"fast-gemma4", "fast-qwen3", "fast-qwen4", "fast-gpt-oss"}
 )
@@ -92,6 +106,7 @@ DEV_LOOP_DECISION_PACKAGES: frozenset[str] = frozenset({"fast-decision-models"})
 DEV_LOOP_LARGE_MODEL_PACKAGES: frozenset[str] = frozenset({"fast-qwen4", "fast-gpt-oss"})
 
 LARGE_MODEL_ISOLATION_MEM_THRESHOLD_GB: float = 36.0
+GIB_TO_DECIMAL_GB: float = (1024.0**3) / 1e9
 TARGET_BUDGET_SEC: dict[str, float] = {
     "single": 60.0,
     "isolated": 120.0,
@@ -99,8 +114,38 @@ TARGET_BUDGET_SEC: dict[str, float] = {
 
 VALID_LAYERS: tuple[str, ...] = ("A", "B", "C")
 VALID_TRACKS: tuple[str, ...] = ("kernel_parity", "quantization", "auto")
+TRACK_ALIASES: dict[str, str] = {
+    "kernel": "kernel_parity",
+    "kernel_parity": "kernel_parity",
+    "quant": "quantization",
+    "quantization": "quantization",
+    "auto": "auto",
+}
 VALID_ISOLATION_MODES: tuple[str, ...] = ("auto", "single", "isolated")
 VALID_TRIAGE_ORDERS: tuple[str, ...] = ("exchangeable", "disagreement")
+
+# Canonical (rel_src_dir, module_name, class_name, default_init_kwargs) for all 9 native packages.
+LIVE_ENGINE_REGISTRY: dict[str, tuple[str, str, str, dict[str, Any]]] = {
+    "fast-gemma4": ("packages/fast-gemma4/src", "fast_gemma4.engine", "FastGemma4Engine", {"local_files_only": True}),
+    "fast-qwen3": ("packages/fast-qwen3/src", "fast_qwen3.engine", "FastQwen3Engine", {"local_files_only": True}),
+    "fast-gpt-oss": ("packages/fast-gpt-oss/src", "fast_gpt_oss.engine", "FastGptOssEngine", {"local_files_only": True}),
+    "fast-qwen4": ("packages/fast-qwen4/src", "fast_qwen4.engine", "FastQwen4Engine", {"local_files_only": True}),
+    "fast-bge-small": ("packages/fast-bge-small/src", "fast_bge_small", "FastBgeSmall", {"local_files_only": True}),
+    "fast-embeddinggemma-2": (
+        "packages/fast-embeddinggemma-2/src",
+        "fast_embeddinggemma_2",
+        "FastEmbeddingGemma2",
+        {"local_files_only": True},
+    ),
+    "fast-pplx": ("packages/fast-pplx/src", "fast_pplx", "FastPplx", {"local_files_only": True}),
+    "fast-ocr": ("packages/fast-ocr/src", "fast_ocr", "FastOCR", {}),
+    "fast-decision-models": (
+        "packages/fast-decision-models/src",
+        "fast_decision_models",
+        "LayaAneBackend",
+        {"local_files_only": True},
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -176,6 +221,16 @@ class BlockLockGeometry:
 # ---------------------------------------------------------------------------
 
 
+def normalize_kl_track(track: str) -> str:
+    """Normalize KL track aliases (`kernel` -> `kernel_parity`, `quant` -> `quantization`, `auto`)."""
+    raw = str(track).strip().lower()
+    if raw not in TRACK_ALIASES:
+        raise ValueError(
+            f"Unsupported KL track {track!r}; expected one of {tuple(sorted(TRACK_ALIASES.keys()))}"
+        )
+    return TRACK_ALIASES[raw]
+
+
 def load_dev_loop_lock(lock_path: str | Path | None = None) -> tuple[dict[str, Any], str]:
     """Load `configs/dev_loop_canaries.lock.json` and return `(parsed_dict, sha256_hex)`."""
     path = Path(lock_path).expanduser().resolve() if lock_path is not None else DEFAULT_LOCK_PATH
@@ -222,6 +277,17 @@ def resolve_budget_sec(isolation_mode: str) -> float:
     return TARGET_BUDGET_SEC[mode]
 
 
+def _extract_swap_delta_mib(swap_info: Any) -> float:
+    """Safely read `swap_delta_mib` from `SwapWindowInfo` (dict subclass) or attribute stub."""
+    if swap_info is None:
+        return 0.0
+    if isinstance(swap_info, Mapping):
+        val = swap_info.get("swap_delta_mib", 0.0)
+    else:
+        val = getattr(swap_info, "swap_delta_mib", 0.0)
+    return round(float(val or 0.0), 2)
+
+
 def _lightweight_host_info(host_mem_gb: float | None = None) -> dict[str, Any]:
     """Build lightweight CPU-only host summary without importing MLX."""
     mem_gb = float(host_mem_gb) if host_mem_gb is not None else float(host_phys_memory_gib(default=24.0))
@@ -249,6 +315,7 @@ def _lightweight_host_info(host_mem_gb: float | None = None) -> dict[str, Any]:
     return {
         "brand": brand,
         "mem_gb": round(mem_gb, 2),
+        "mem_decimal_gb": round(mem_gb * GIB_TO_DECIMAL_GB, 2),
         "system": platform.system(),
         "machine": platform.machine(),
         "empirical_gpu_tf": round(float(gpu_tf), 2),
@@ -272,7 +339,7 @@ def measure_peak_memory(
     model_directories: Sequence[str | Path] | None = None,
     include_mlx: bool = False,
 ) -> dict[str, Any]:
-    """Capture 4-bucket macOS unified-memory peak GB and host swap telemetry.
+    """Capture 4-bucket macOS unified-memory peak GB (decimal GB, matching `FourBucketMemoryProbe`) & swap telemetry.
 
     Zero MLX imports when `include_mlx=False` (CPU tests and `--dry-run`).
     """
@@ -320,10 +387,8 @@ def resolve_kl_thresholds(
     *,
     lock_doc: Mapping[str, Any] | None = None,
 ) -> KLGateThresholds:
-    """Resolve calibrated Stage-1 Layer-A thresholds for `track`."""
-    key = str(track).strip().lower()
-    if key not in LAYER_A_TRACK_THRESHOLDS:
-        raise ValueError(f"Unsupported KL track {track!r}; expected one of {VALID_TRACKS}")
+    """Resolve calibrated Stage-1 Layer-A thresholds for `track` (accepts aliases)."""
+    key = normalize_kl_track(track)
     base = LAYER_A_TRACK_THRESHOLDS[key]
     if lock_doc and isinstance(lock_doc.get("layer_a_kl_thresholds"), Mapping):
         raw = lock_doc["layer_a_kl_thresholds"].get(key)
@@ -356,7 +421,6 @@ def expand_tasa_prefix(entry: Mapping[str, Any]) -> tuple[str | None, str]:
         question = str(entry.get("question") or entry.get("prompt") or "").strip()
         pos_frac = min(0.95, max(0.05, float(entry.get("needle_position_fraction", 0.5))))
 
-        # Approximate 4 characters per token, reserving budget for needle + question.
         target_chars = max(1024, target_toks * 4 - len(needle) - len(question) - 64)
         unit = filler + "\n"
         n_blocks = max(2, target_chars // max(1, len(unit)))
@@ -377,17 +441,7 @@ def exclude_shared_prefix_logits(
     token_seqs: Sequence[Sequence[int]] | None = None,
     lcp_tokens: int | None = None,
 ) -> tuple[list[np.ndarray], list[np.ndarray], dict[str, Any]]:
-    """Exclude shared-prefix token positions (or pure shared-prefix rows) before computing KL.
-
-    Supports two input shapes:
-      1. Multi-position teacher-forced logits: `3D ndarray (N, S, V)` or sequence of
-         `2D (S_i, V)` arrays. Slices `[lcp:]` from every sequence (preserving `[-1:]` when
-         `S_i <= lcp`) so shared-prefix token positions are never double-counted in KL.
-      2. First-token next-step logits: `2D ndarray (N, V)` or sequence of `1D (V,)` vectors
-         from `first_token_logits(...)`. Computes LCP across `token_seqs` when provided,
-         reports excluded shared-prefix token counts, and drops any pure shared-prefix-only
-         rows (`len(seq) <= lcp`) whenever suffix-bearing rows exist.
-    """
+    """Exclude shared-prefix token positions (or pure shared-prefix rows) before computing KL."""
     prefix_stats: dict[str, float] = {"lcp_tokens": 0.0, "mean_prompt_tokens": 0.0, "prefix_hit_rate": 0.0}
     eff_lcp = 0
     if token_seqs is not None and len(token_seqs) >= 2:
@@ -475,11 +529,7 @@ def evaluate_layer_a_kl_gate(
     lcp_tokens: int | None = None,
     lock_doc: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate Layer-A logit-KL parity against calibrated `1D` track thresholds.
-
-    Returns structured verdict (`PASS` | `WARN` | `KILL`), KL metrics, and shared-prefix
-    exclusion telemetry.
-    """
+    """Evaluate Layer-A logit-KL parity against calibrated `1D` track thresholds."""
     thr = resolve_kl_thresholds(track, lock_doc=lock_doc)
     ref_kept, cand_kept, excl_meta = exclude_shared_prefix_logits(
         logits_ref,
@@ -537,7 +587,7 @@ def evaluate_layer_a_embedding_gate(
     track: str = "kernel_parity",
     lock_doc: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate Layer-A cosine similarity parity for encoder/decision packages."""
+    """Evaluate Layer-A cosine similarity parity for encoder, decision, and OCR packages."""
     thr = resolve_kl_thresholds(track, lock_doc=lock_doc)
     metrics = compute_embedding_parity(ref_vecs, cand_vecs)
     min_cos = float(metrics["min_cos"])
@@ -745,16 +795,34 @@ def compute_roofline_bw_pct(
     bytes_moved_per_step: float,
     steps_per_sec: float,
     dram_gbs: float,
-) -> dict[str, float]:
+    effective_batch_slots: int | None = None,
+    requested_batch_size: int | None = None,
+) -> dict[str, Any]:
     """Compute achieved DRAM bandwidth (GB/s) and Apple9/10 roofline utilization %."""
     achieved_gbs = (max(0.0, float(bytes_moved_per_step)) * max(0.0, float(steps_per_sec))) / 1e9
     ceiling = float(dram_gbs)
     pct = (100.0 * achieved_gbs / ceiling) if ceiling > 0.0 else 0.0
-    return {
+    out: dict[str, Any] = {
         "achieved_bw_gbs": round(achieved_gbs, 3),
         "ceiling_dram_gbs": round(ceiling, 2),
         "roofline_bw_pct": round(pct, 2),
     }
+    if effective_batch_slots is not None:
+        out["effective_batch_slots"] = int(effective_batch_slots)
+    if requested_batch_size is not None:
+        out["requested_batch_size"] = int(requested_batch_size)
+    return out
+
+
+def resolve_layer_b_mem_fraction(pkg: str | None, host_mem_gb: float) -> float:
+    """Return allowed peak-memory fraction (0.92 for large models on <36 GiB with strict swap=0; 0.80 otherwise)."""
+    if (
+        pkg is not None
+        and str(pkg).strip() in DEV_LOOP_LARGE_MODEL_PACKAGES
+        and float(host_mem_gb) < LARGE_MODEL_ISOLATION_MEM_THRESHOLD_GB
+    ):
+        return 0.92
+    return 0.80
 
 
 def evaluate_layer_b_shape_gate(
@@ -762,12 +830,25 @@ def evaluate_layer_b_shape_gate(
     peak_combined_gb: float,
     swap_delta_mib: float,
     host_mem_gb: float,
+    pkg: str | None = None,
     max_swap_delta_mib: float = 0.0,
-    max_mem_fraction: float = 0.80,
+    max_mem_fraction: float | None = None,
 ) -> dict[str, Any]:
-    """Enforce per-shape `swap_delta_mib == 0` and 4-bucket peak GB headroom gates."""
+    """Enforce per-shape `swap_delta_mib == 0` and decimal-GB consistent 4-bucket peak headroom gates.
+
+    `FourBucketMemoryProbe` reports `peak_combined_with_model_mapped_gb` in decimal GB (`bytes / 1e9`),
+    while `host_mem_gb` is nominal GiB (`1024**3`). Convert `host_mem_gb` to decimal GB (`* 1.073741824`)
+    before multiplying by `max_mem_fraction` (`0.92` for large models on `<36 GiB` with strict `swap=0`,
+    `0.80` otherwise) so units are strictly consistent.
+    """
     reasons: list[str] = []
-    mem_cap_gb = round(float(host_mem_gb) * float(max_mem_fraction), 4)
+    eff_frac = (
+        float(max_mem_fraction)
+        if max_mem_fraction is not None
+        else resolve_layer_b_mem_fraction(pkg, host_mem_gb)
+    )
+    host_decimal_gb = float(host_mem_gb) * GIB_TO_DECIMAL_GB
+    mem_cap_gb = round(host_decimal_gb * eff_frac, 4)
     swap_ok = float(swap_delta_mib) <= float(max_swap_delta_mib) + 1e-9
     mem_ok = float(peak_combined_gb) <= mem_cap_gb + 1e-9
     if not swap_ok:
@@ -776,7 +857,8 @@ def evaluate_layer_b_shape_gate(
         )
     if not mem_ok:
         reasons.append(
-            f"peak_combined_gb={peak_combined_gb:.3f} GB > {mem_cap_gb:.3f} GB ({int(max_mem_fraction * 100)}% cap)"
+            f"peak_combined_gb={peak_combined_gb:.3f} GB > {mem_cap_gb:.3f} GB "
+            f"({int(round(eff_frac * 100))}% of {host_decimal_gb:.2f} decimal GB)"
         )
     verdict = "PASS" if (swap_ok and mem_ok) else "KILL"
     return {
@@ -784,6 +866,8 @@ def evaluate_layer_b_shape_gate(
         "swap_delta_mib": round(float(swap_delta_mib), 2),
         "swap_gate_pass": swap_ok,
         "peak_combined_gb": round(float(peak_combined_gb), 4),
+        "host_decimal_gb": round(host_decimal_gb, 4),
+        "max_mem_fraction": eff_frac,
         "mem_cap_gb": mem_cap_gb,
         "mem_gate_pass": mem_ok,
         "reasons": reasons,
@@ -806,14 +890,7 @@ def build_stratified_exchangeable_order(
     seed: int = 20261209,
     target_n: int | None = None,
 ) -> list[int]:
-    """Return an exchangeable stratified-random item ordering independent of scores.
-
-    Guarantees:
-      - Zero dependence on candidate/baseline scores or historical disagreement (preserves
-        finite-population exchangeability required by `PairedBettingEProcess` / `aGRAPA`).
-      - Proportional stratum coverage at every prefix via deterministic largest-remainder
-        apportionment + seeded weighted interleaving across strata (cutting MAE 14%-65%!).
-    """
+    """Return an exchangeable stratified-random item ordering independent of scores."""
     n_total = len(item_ids)
     if len(strata) != n_total:
         raise ValueError(f"strata length ({len(strata)}) must match item_ids length ({n_total})")
@@ -828,7 +905,6 @@ def build_stratified_exchangeable_order(
     for idx, st in enumerate(strata):
         buckets[str(st)].append(idx)
 
-    # Deterministically permute each stratum using SHA-256 independent of any score.
     stratum_names = sorted(buckets.keys())
     permuted: dict[str, list[int]] = {}
     for st in stratum_names:
@@ -837,7 +913,6 @@ def build_stratified_exchangeable_order(
         idxs_sorted = sorted(idxs, key=lambda i: (_stable_hash_rank(tag, str(item_ids[i])), str(item_ids[i]), i))
         permuted[st] = idxs_sorted
 
-    # Proportional quota apportionment (Hamilton / largest-remainder) for eff_n.
     quotas: dict[str, int] = {}
     remainders: list[tuple[float, str]] = []
     allocated = 0
@@ -856,7 +931,6 @@ def build_stratified_exchangeable_order(
             quotas[st] += 1
             rem_need -= 1
 
-    # Seeded weighted draw without replacement across strata so prefixes stay balanced & exchangeable.
     rng = np.random.default_rng(int(seed))
     cursors = {st: 0 for st in stratum_names}
     active = [st for st in stratum_names if quotas[st] > 0]
@@ -880,11 +954,7 @@ def build_disagreement_triage_order(
     strata: Sequence[str] | None = None,
     seed: int = 20261209,
 ) -> list[int]:
-    """Return non-exchangeable disagreement-first ordering for DIAGNOSTIC TRIAGE ONLY.
-
-    WARNING: Never use for gating `aGRAPA` or FWER claims (Stage-0 1D showed 11.5%
-    near-null false-kill on RewardBench-2 under disagreement-first ordering).
-    """
+    """Return non-exchangeable disagreement-first ordering for DIAGNOSTIC TRIAGE ONLY."""
     n_total = len(item_ids)
     if len(disagreement_scores) != n_total:
         raise ValueError(
@@ -911,12 +981,14 @@ def evaluate_layer_c_suites(
 ) -> dict[str, Any]:
     """Evaluate Layer-C graded canary suites with `aGRAPA`, `BB-EDGE` Holm, and Miller CR1 SE.
 
-    - `triage_order="exchangeable"` (default): strictly gating (`gating=True, triage_only=False,
-      fwer_guarantee=True`), consumes stratified-random exchangeable order into
-      `PairedBettingEProcess` (`MIN_SEQUENTIAL_POOL_SIZE=64`) and aggregates kill e-values via
-      `bb_edge_holm_gate`.
-    - `triage_order="disagreement"`: strictly diagnostic non-gating triage (`gating=False,
-      triage_only=True, fwer_guarantee=False, bb_edge_holm=None, verdict="TRIAGE_ONLY"`).
+    - Pre-counts sequential-eligible suites `n_seq` (`N >= 64`) and scales each suite's
+      `alpha_kill = min(alpha / 2.0, alpha / max(1, n_seq))` so early-KILL stops only once
+      `e_kill >= n_seq / alpha` clears the step-1 Holm bar (never short-circuiting below Holm
+      for `K >= 3`).
+    - Defensively guards against any suite `KILL` falling through to `PASS` if custom weights
+      prevent Holm rejection.
+    - Applies consistent 95% Miller CR1 CI non-inferiority checks on both full-pool (`N >= 64`
+      unresolved) and small-pool (`N < 64`) suites.
     """
     order_mode = str(triage_order).strip().lower()
     if order_mode not in VALID_TRIAGE_ORDERS:
@@ -925,9 +997,25 @@ def evaluate_layer_c_suites(
         )
     is_gating = order_mode == "exchangeable"
 
+    seq_suite_names = [
+        name
+        for name, spec in suite_results.items()
+        if int(np.asarray(spec["baseline_scores"]).size) >= MIN_SEQUENTIAL_POOL_SIZE
+    ]
+    n_seq = len(seq_suite_names)
+    seq_w_norm: dict[str, float] = {}
+    if n_seq > 0:
+        if suite_weights is not None and all(k in suite_weights for k in seq_suite_names):
+            tot_w = sum(float(suite_weights[k]) for k in seq_suite_names)
+            seq_w_norm = {k: float(suite_weights[k]) / tot_w for k in seq_suite_names}
+        else:
+            seq_w_norm = {k: 1.0 / float(n_seq) for k in seq_suite_names}
+    eff_alpha_kill_default = min(float(alpha) / 2.0, float(alpha) / float(max(1, n_seq)))
+
     per_suite: dict[str, dict[str, Any]] = {}
     holm_e_kills: dict[str, float] = {}
     small_pool_kills: list[str] = []
+    suite_resolved_kills: list[str] = []
     any_unresolved = False
 
     for suite_name, spec in suite_results.items():
@@ -954,9 +1042,14 @@ def evaluate_layer_c_suites(
                     disagree = np.abs(cand - base).tolist()
                 order = build_disagreement_triage_order(item_ids, disagree, strata=strata, seed=seed)
 
+            w_i = seq_w_norm.get(suite_name, 1.0 / float(max(1, n_seq)))
+            suite_alpha_kill = min(float(alpha) / 2.0, float(alpha) * w_i)
+            suite_alpha_pass = min(float(alpha) / 2.0, float(alpha) - suite_alpha_kill)
             proc = PairedBettingEProcess(
                 tol=tol,
                 alpha=alpha,
+                alpha_pass=suite_alpha_pass if is_gating else None,
+                alpha_kill=suite_alpha_kill if is_gating else None,
                 pool_size=n_total,
                 min_items=min(16, n_total),
             )
@@ -966,14 +1059,13 @@ def evaluate_layer_c_suites(
                     break
             ag_res = proc.result(n_total=n_total)
             ag_dict = ag_res.to_dict()
-            # Keep finite JSON-safe e_kill for BB-EDGE Holm.
             e_kill_val = ag_res.e_kill if math.isfinite(ag_res.e_kill) else 1e12
             if is_gating:
                 holm_e_kills[suite_name] = float(e_kill_val)
-            # When aGRAPA finishes the full pool without stopping, resolve via full-pool
-            # Miller CR1 95% non-inferiority CI (matching evaluate_promotion_gates lossless rule).
             resolved_verdict = ag_res.verdict
-            if resolved_verdict == "UNRESOLVED":
+            if resolved_verdict == "KILL":
+                suite_resolved_kills.append(suite_name)
+            elif resolved_verdict == "UNRESOLVED":
                 if (delta_full - 1.96 * se_cluster) >= -float(tol) - 1e-12:
                     resolved_verdict = "PASS"
                 else:
@@ -995,12 +1087,13 @@ def evaluate_layer_c_suites(
                 "verdict": suite_verdict,
             }
         else:
-            # Small pool (<64, e.g. MATH-500 N=50): full-pool paired evaluation + Miller CR1 SE.
+            # Small pool (<64, e.g. MATH-500 N=50): consistent 95% CR1 CI evaluation.
             ci_hi = delta_full + 1.96 * se_cluster
+            ci_lo = delta_full - 1.96 * se_cluster
             if ci_hi < -float(tol):
                 sp_verdict = "KILL"
                 small_pool_kills.append(suite_name)
-            elif delta_full >= -float(tol):
+            elif ci_lo >= -float(tol) - 1e-12:
                 sp_verdict = "PASS"
             else:
                 sp_verdict = "UNRESOLVED"
@@ -1029,6 +1122,9 @@ def evaluate_layer_c_suites(
         )
         holm_result = bb_edge_holm_gate(holm_e_kills, alpha=alpha, weights=eff_weights)
 
+    if is_gating and suite_resolved_kills and not (holm_result is not None and holm_result["any_rejected"]):
+        any_unresolved = True
+
     if not is_gating:
         verdict = "TRIAGE_ONLY"
         reasons = [
@@ -1044,7 +1140,12 @@ def evaluate_layer_c_suites(
             reasons.append(f"Small-pool full-eval regression suites: {small_pool_kills}")
     elif any_unresolved:
         verdict = "WARN"
-        reasons = ["No regression rejected by BB-EDGE e-Holm, but one or more suites remained UNRESOLVED."]
+        if suite_resolved_kills:
+            reasons = [
+                f"Per-suite aGRAPA flagged {suite_resolved_kills} without BB-EDGE Holm rejection; marking unresolved WARN."
+            ]
+        else:
+            reasons = ["No regression rejected by BB-EDGE e-Holm, but one or more suites remained UNRESOLVED."]
     else:
         verdict = "PASS"
         reasons = ["All Layer-C suites passed exchangeable aGRAPA + BB-EDGE e-Holm FWER gate."]
@@ -1057,6 +1158,7 @@ def evaluate_layer_c_suites(
         "triage_only": not is_gating,
         "fwer_guarantee": is_gating,
         "alpha": float(alpha),
+        "alpha_kill_per_suite": round(eff_alpha_kill_default, 6) if is_gating else None,
         "tol": float(tol),
         "min_sequential_pool_size": MIN_SEQUENTIAL_POOL_SIZE,
         "bb_edge_holm": holm_result,
@@ -1065,29 +1167,89 @@ def evaluate_layer_c_suites(
     }
 
 
+def _scan_stock_baseline_dir(search_dir: Path, stock_pkg: str) -> dict[str, Any] | None:
+    if not search_dir.is_dir():
+        return None
+    prefix = f"{stock_pkg.strip().lower().replace('/', '-')}__"
+    candidates = sorted(
+        (p for p in search_dir.glob(f"{prefix}*.json") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for cand in candidates:
+        try:
+            doc = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(doc, dict) and doc.get("stock_pkg") == stock_pkg:
+            return {**doc, "cache_path": str(cand)}
+    return None
+
+
 def lookup_offline_stock_baseline(
     pkg: str,
     *,
     stock_cache_key: str | StockCacheKey | None = None,
     chip: str | None = None,
+    refresh: bool = False,
     repo_root: str | Path | None = None,
     local_cache_dir: str | Path | None = None,
     committed_baselines_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
-    """Look up cached stock MLX baseline offline via `bench_lib.stock_cache` (zero GPU work)."""
+    """Look up cached stock MLX baseline offline via `bench_lib.stock_cache` (zero GPU work).
+
+    When `stock_cache_key` is omitted and `refresh=False`, also checks the local cache and
+    committed baselines directory (`docs/benchmarks/baselines/<chip>/`) for the latest matching
+    baseline entry for `STOCK_MLX_FOR_FAST_PACKAGE[pkg][0]`.
+    """
+    if refresh:
+        return None
     stock_pkgs = STOCK_MLX_FOR_FAST_PACKAGE.get(pkg, ())
     primary_stock = stock_pkgs[0] if stock_pkgs else None
-    if stock_cache_key is None or primary_stock is None:
+    if primary_stock is None:
         return None
-    return lookup_stock_baseline(
-        stock_cache_key,
-        stock_pkg=primary_stock,
-        chip=chip,
-        refresh=False,
-        repo_root=repo_root,
-        local_cache_dir=local_cache_dir,
-        committed_baselines_dir=committed_baselines_dir,
+
+    if stock_cache_key is not None:
+        return lookup_stock_baseline(
+            stock_cache_key,
+            stock_pkg=primary_stock,
+            chip=chip,
+            refresh=False,
+            repo_root=repo_root,
+            local_cache_dir=local_cache_dir,
+            committed_baselines_dir=committed_baselines_dir,
+        )
+
+    root = Path(repo_root).expanduser().resolve() if repo_root is not None else _REPO_ROOT
+    loc_dir = (
+        Path(local_cache_dir).expanduser().resolve()
+        if local_cache_dir is not None
+        else (root / DEFAULT_LOCAL_CACHE_REL)
     )
+    hit = _scan_stock_baseline_dir(loc_dir, primary_stock)
+    if hit is not None:
+        return {**hit, "cache_source": "local_cache"}
+
+    comm_base = (
+        Path(committed_baselines_dir).expanduser().resolve()
+        if committed_baselines_dir is not None
+        else (root / DEFAULT_COMMITTED_BASELINES_REL)
+    )
+    if comm_base.is_dir():
+        search_dirs: list[Path] = []
+        if chip:
+            search_dirs.append(comm_base / chip_slug(chip))
+        search_dirs.append(comm_base)
+        search_dirs.extend(sorted(p for p in comm_base.iterdir() if p.is_dir()))
+        seen: set[Path] = set()
+        for sdir in search_dirs:
+            if sdir in seen:
+                continue
+            seen.add(sdir)
+            hit = _scan_stock_baseline_dir(sdir, primary_stock)
+            if hit is not None:
+                return {**hit, "cache_source": "committed_baseline"}
+    return None
 
 
 def extract_stock_suite_scores(
@@ -1103,17 +1265,20 @@ def extract_stock_suite_scores(
     suites_map = payload.get("suites")
     if isinstance(suites_map, Mapping):
         entry = suites_map.get(suite_name)
-        if isinstance(entry, Mapping) and isinstance(entry.get("per_item_effective_scores"), Sequence):
-            return [float(x) for x in entry["per_item_effective_scores"]]
+        if isinstance(entry, Mapping):
+            raw = entry.get("per_item_effective_scores") or entry.get("per_item_scores")
+            if isinstance(raw, Sequence) and raw:
+                return [float(x) for x in raw]
     records = payload.get("results")
     if isinstance(records, Sequence):
         for rec in records:
             if isinstance(rec, Mapping) and str(rec.get("benchmark", "")) == suite_name:
-                scores = rec.get("per_item_effective_scores")
+                scores = rec.get("per_item_effective_scores") or rec.get("per_item_scores")
                 if isinstance(scores, Sequence) and scores:
                     return [float(x) for x in scores]
-    if isinstance(payload.get("per_item_effective_scores"), Sequence):
-        return [float(x) for x in payload["per_item_effective_scores"]]
+    raw_top = payload.get("per_item_effective_scores") or payload.get("per_item_scores")
+    if isinstance(raw_top, Sequence) and raw_top:
+        return [float(x) for x in raw_top]
     return None
 
 
@@ -1158,7 +1323,186 @@ def evaluate_ipt_canary_slot(
 
 
 # ---------------------------------------------------------------------------
-# Dry-Run & Live Execution Engines
+# Engine Resolution & Non-LLM Compatibility Adapters
+# ---------------------------------------------------------------------------
+
+
+def resolve_live_engine_class(pkg: str) -> tuple[type[Any], dict[str, Any]]:
+    """Resolve `(EngineClass, init_kwargs)` for any of the 9 native `fast-*` packages."""
+    if pkg not in LIVE_ENGINE_REGISTRY:
+        raise ValueError(
+            f"No live engine registered for {pkg!r}; expected one of {tuple(LIVE_ENGINE_REGISTRY.keys())}"
+        )
+    rel_src, mod_name, cls_name, init_kwargs = LIVE_ENGINE_REGISTRY[pkg]
+    src_path = str(_REPO_ROOT / rel_src)
+    if src_path not in sys.path and Path(src_path).is_dir():
+        sys.path.insert(0, src_path)
+    mod = __import__(mod_name, fromlist=[cls_name])
+    cls = getattr(mod, cls_name)
+    return cls, dict(init_kwargs)
+
+
+def _load_live_engine(pkg: str) -> Any:
+    """Lazily instantiate the native `fast-*` engine for live GPU/ANE runs."""
+    cls, init_kwargs = resolve_live_engine_class(pkg)
+    return cls(**init_kwargs)
+
+
+def _encode_texts_compat(engine: Any, texts: Sequence[str], *, is_query: bool = False) -> np.ndarray:
+    """Encode texts through `encode_texts`, `encode`, `embed`, or `encode_documents`."""
+    text_list = list(texts)
+    for attr in ("encode_texts", "encode", "embed", "encode_documents"):
+        fn = getattr(engine, attr, None)
+        if not callable(fn):
+            continue
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(fn)
+            if "is_query" in sig.parameters:
+                kwargs["is_query"] = is_query
+        except (TypeError, ValueError):
+            pass
+        arr = np.asarray(fn(text_list, **kwargs), dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        return np.ascontiguousarray(arr, dtype=np.float32)
+    raise RuntimeError(
+        f"Engine {type(engine).__name__} exposes none of encode_texts / encode / embed / encode_documents"
+    )
+
+
+def _score_decision_probes(engine: Any, texts: Sequence[str]) -> np.ndarray:
+    """Score deterministic decision probes via `LayaAneBackend` (`encode_item` + `score_noul_batch`)."""
+    enc_fn = getattr(engine, "encode_item", None)
+    score_fn = getattr(engine, "score_noul_batch", None)
+    if callable(enc_fn) and callable(score_fn):
+        qdef = {
+            "id": "dev_loop_probe",
+            "question": "Is the statement factually supported and self-consistent?",
+            "type": "noul",
+        }
+        encoded = [enc_fn({"text": str(t)}, qdef) for t in texts]
+        probs = np.asarray(score_fn(encoded), dtype=np.float32).reshape(-1)
+        return np.ascontiguousarray(np.stack([1.0 - probs, probs], axis=1), dtype=np.float32)
+    return _encode_texts_compat(engine, texts)
+
+
+def _make_synthetic_ocr_images(n_pages: int, *, width: int = 384, height: int = 128) -> list[Any]:
+    """Generate deterministic high-contrast synthetic page images for Layer A/B OCR probes."""
+    pages: list[Any] = []
+    try:
+        from PIL import Image, ImageDraw  # noqa: PLC0415
+
+        for idx in range(max(1, int(n_pages))):
+            img = Image.new("RGB", (width, height), color=(255, 255, 255))
+            draw = ImageDraw.Draw(img)
+            draw.text((16, 20), f"INVOICE #{1000 + idx}  TOTAL: ${(idx + 1) * 42}.50", fill=(0, 0, 0))
+            draw.text((16, 60), f"STATUS: PAID  REF: FS-DEV-{idx:03d}", fill=(0, 0, 0))
+            pages.append(img)
+        return pages
+    except Exception:
+        for idx in range(max(1, int(n_pages))):
+            arr = np.full((height, width, 3), 255, dtype=np.uint8)
+            arr[20:40, 16 + (idx % 10) * 8 : 16 + (idx % 10) * 8 + 40, :] = 0
+            pages.append(arr)
+        return pages
+
+
+def _text_fingerprint_vec(text: str, dim: int = 64) -> np.ndarray:
+    """Convert OCR text output into a deterministic L2-normalized float32 parity vector."""
+    vec = np.zeros(dim, dtype=np.float32)
+    raw = str(text or "").encode("utf-8", errors="ignore")
+    if not raw:
+        vec[0] = 1.0
+        return vec
+    for i, b in enumerate(raw):
+        vec[(b + 7 * i) % dim] += 1.0
+    norm = float(np.linalg.norm(vec))
+    return (vec / norm) if norm > 0.0 else vec
+
+
+def _run_ocr_probes(engine: Any, n_pages: int) -> tuple[np.ndarray, list[str]]:
+    """Run `FastOCR` (`ocr_images` or `ocr_image`) on deterministic synthetic pages."""
+    images = _make_synthetic_ocr_images(n_pages)
+    ocr_batch = getattr(engine, "ocr_images", None)
+    ocr_one = getattr(engine, "ocr_image", None)
+    texts: list[str] = []
+    if callable(ocr_batch):
+        results = ocr_batch(images)
+        for res in results:
+            texts.append(str(getattr(res, "text", res)))
+    elif callable(ocr_one):
+        for img in images:
+            res = ocr_one(img)
+            texts.append(str(getattr(res, "text", res)))
+    else:
+        raise RuntimeError(f"OCR engine {type(engine).__name__} exposes neither ocr_images nor ocr_image")
+    vecs = np.stack([_text_fingerprint_vec(t) for t in texts], axis=0).astype(np.float32)
+    return np.ascontiguousarray(vecs, dtype=np.float32), texts
+
+
+def _extract_llm_token_seqs(engine: Any, prompts: Sequence[str], shared_sys: str | None) -> list[list[int]]:
+    """Extract prompt token sequences for truthful Layer-A `lcp_tokens` & shared-prefix exclusion telemetry."""
+    enc_prompts = getattr(engine, "encode_prompts", None)
+    if callable(enc_prompts):
+        try:
+            sig = inspect.signature(enc_prompts)
+            kw: dict[str, Any] = {}
+            if "system_prompt" in sig.parameters:
+                kw["system_prompt"] = shared_sys
+            if "use_chat_template" in sig.parameters:
+                kw["use_chat_template"] = True
+            if "enable_thinking" in sig.parameters:
+                kw["enable_thinking"] = False
+            if "reasoning_effort" in sig.parameters:
+                kw["reasoning_effort"] = "skip"
+            seqs = enc_prompts(list(prompts), **kw)
+            if isinstance(seqs, Sequence) and len(seqs) == len(prompts):
+                return [[int(t) for t in s] for s in seqs]
+        except Exception:
+            pass
+
+    tok = getattr(engine, "tokenizer", None)
+    enc_chat = getattr(tok, "encode_chat", None)
+    if callable(enc_chat):
+        try:
+            seqs = [enc_chat(p, system_prompt=shared_sys, enable_thinking=False) for p in prompts]
+            if len(seqs) == len(prompts):
+                return [[int(t) for t in s] for s in seqs]
+        except Exception:
+            pass
+
+    enc_batch = getattr(engine, "_encode_batch_prompt", None)
+    if callable(enc_batch):
+        try:
+            seqs = [
+                enc_batch(
+                    p,
+                    system_prompt=shared_sys,
+                    tools=None,
+                    use_chat_template=True,
+                    enable_thinking=False,
+                    reasoning_effort="off",
+                    preserve_thinking=None,
+                    think_open_ids=[],
+                )
+                for p in prompts
+            ]
+            if len(seqs) == len(prompts):
+                return [[int(t) for t in s] for s in seqs]
+        except Exception:
+            pass
+
+    # Deterministic token-hash fallback when engine stub has no tokenizer helper.
+    prefix_toks = [abs(hash(("sys", w))) % 65536 for w in (shared_sys or "").split()]
+    return [
+        prefix_toks + [abs(hash(("usr", w))) % 65536 for w in str(p).split()]
+        for p in prompts
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Dry-Run & Live Layer Runners
 # ---------------------------------------------------------------------------
 
 
@@ -1175,6 +1519,7 @@ def _synthetic_dry_run_package(
     seed: int,
     long_ctx: int | None,
     stock_cache_key: str | StockCacheKey | None,
+    refresh_stock_baseline: bool,
     local_cache_dir: str | Path | None,
     committed_baselines_dir: str | Path | None,
 ) -> dict[str, Any]:
@@ -1234,11 +1579,14 @@ def _synthetic_dry_run_package(
                 bytes_moved_per_step=approx_weight_gb * 1e9,
                 steps_per_sec=max(1.0, 80.0 / max(1.0, approx_weight_gb)),
                 dram_gbs=dram_gbs,
+                effective_batch_slots=geom.batch_size,
+                requested_batch_size=geom.requested_batch_size,
             )
             gate = evaluate_layer_b_shape_gate(
                 peak_combined_gb=min(approx_weight_gb + 0.5, host_mem_gb * 0.5),
                 swap_delta_mib=0.0,
                 host_mem_gb=host_mem_gb,
+                pkg=pkg,
             )
             shape_rows.append(
                 {
@@ -1263,6 +1611,7 @@ def _synthetic_dry_run_package(
             pkg,
             stock_cache_key=stock_cache_key,
             chip=str(host_info.get("brand", "")),
+            refresh=refresh_stock_baseline,
             local_cache_dir=local_cache_dir,
             committed_baselines_dir=committed_baselines_dir,
         )
@@ -1307,7 +1656,7 @@ def _synthetic_dry_run_package(
         overall = "KILL"
     elif "TRIAGE_ONLY" in verdicts:
         overall = "TRIAGE_ONLY"
-    elif "WARN" in verdicts:
+    elif "WARN" in verdicts or "NO_BASELINE" in verdicts:
         overall = "WARN"
     else:
         overall = "PASS"
@@ -1331,32 +1680,6 @@ def _synthetic_dry_run_package(
     }
 
 
-def _load_live_engine(pkg: str) -> Any:
-    """Lazily instantiate the native `fast-*` engine for live GPU runs."""
-    pkg_src_map = {
-        "fast-gemma4": ("packages/fast-gemma4/src", "fast_gemma4.engine", "FastGemma4Engine"),
-        "fast-qwen3": ("packages/fast-qwen3/src", "fast_qwen3.engine", "FastQwen3Engine"),
-        "fast-gpt-oss": ("packages/fast-gpt-oss/src", "fast_gpt_oss.engine", "FastGptOssEngine"),
-        "fast-qwen4": ("packages/fast-qwen4/src", "fast_qwen4.engine", "FastQwen4Engine"),
-        "fast-bge-small": ("packages/fast-bge-small/src", "fast_bge_small", "FastBgeSmallEngine"),
-        "fast-embeddinggemma-2": (
-            "packages/fast-embeddinggemma-2/src",
-            "fast_embeddinggemma_2",
-            "FastEmbeddingGemma2Engine",
-        ),
-        "fast-pplx": ("packages/fast-pplx/src", "fast_pplx", "FastPplxEngine"),
-    }
-    if pkg not in pkg_src_map:
-        raise ValueError(f"No direct live engine loader registered for {pkg!r}")
-    rel_src, mod_name, cls_name = pkg_src_map[pkg]
-    src_path = str(_REPO_ROOT / rel_src)
-    if src_path not in sys.path and Path(src_path).is_dir():
-        sys.path.insert(0, src_path)
-    mod = __import__(mod_name, fromlist=[cls_name])
-    cls = getattr(mod, cls_name)
-    return cls(local_files_only=True)
-
-
 def _run_layer_a_live(
     pkg: str,
     engine: Any,
@@ -1367,7 +1690,7 @@ def _run_layer_a_live(
     ref_dir: Path,
     capture_ref: bool,
 ) -> dict[str, Any]:
-    """Run live Layer-A `first_token_logits` (LLM) or embedding parity probe."""
+    """Run live Layer-A `first_token_logits` (LLM) or embedding/decision/OCR parity probe."""
     t0 = time.perf_counter()
     tasa_entries = list(lock_doc.get("tasa_prefixes") or [])
     shared_sys = str(lock_doc.get("tasa_shared_system_prompt") or "") or None
@@ -1375,6 +1698,7 @@ def _run_layer_a_live(
     prompts = [expand_tasa_prefix(e)[1] for e in tasa_entries]
 
     if pkg in DEV_LOOP_LLM_PACKAGES:
+        token_seqs = _extract_llm_token_seqs(engine, prompts, shared_sys)
         cand_logits = engine.first_token_logits(prompts, system_prompt=shared_sys, batch_size=1)
         if capture_ref:
             ref_path = save_layer_a_reference(
@@ -1414,29 +1738,52 @@ def _run_layer_a_live(
                 "wall_sec": round(time.perf_counter() - t0, 4),
                 "reasons": ["First run: saved baseline Layer-A reference logits."],
             }
-        ref_logits, _ref_pids, _meta, ref_path = loaded
-        res = evaluate_layer_a_kl_gate(ref_logits, cand_logits, track=track, lock_doc=lock_doc)
+        ref_logits, ref_pids, _meta, ref_path = loaded
+        if ref_pids != prompt_ids:
+            raise ValueError(
+                f"Layer-A reference prompt_ids mismatch for {pkg}: expected {len(prompt_ids)} pinned IDs "
+                f"matching lockfile, got {len(ref_pids)} ({ref_path}); re-capture with --capture-ref."
+            )
+        res = evaluate_layer_a_kl_gate(
+            ref_logits,
+            cand_logits,
+            track=track,
+            token_seqs=token_seqs,
+            lock_doc=lock_doc,
+        )
         res["ref_path"] = str(ref_path)
         res["wall_sec"] = round(time.perf_counter() - t0, 4)
         return res
 
-    # Encoder parity path (`compute_embedding_parity`).
-    encode_fn = getattr(engine, "encode", None) or getattr(engine, "embed", None)
-    if not callable(encode_fn):
-        raise RuntimeError(f"Engine for {pkg} does not expose .encode() or .embed()")
-    cand_vecs = np.asarray(encode_fn(prompts), dtype=np.float32)
+    # Non-LLM parity path: encoders, decision models, or OCR.
+    if pkg in DEV_LOOP_OCR_PACKAGES:
+        ocr_ids = [f"ocr_probe_{i:02d}" for i in range(4)]
+        cand_vecs, _texts = _run_ocr_probes(engine, len(ocr_ids))
+        eff_ids = ocr_ids
+        mode_name = "ocr_parity"
+    elif pkg in DEV_LOOP_DECISION_PACKAGES:
+        probe_texts = [p[:512] for p in prompts[:16]]
+        cand_vecs = _score_decision_probes(engine, probe_texts)
+        eff_ids = prompt_ids[: len(probe_texts)]
+        mode_name = "decision_parity"
+    else:
+        probe_texts = [p[:1024] for p in prompts]
+        cand_vecs = _encode_texts_compat(engine, probe_texts)
+        eff_ids = prompt_ids
+        mode_name = "embedding_parity"
+
     if capture_ref:
         ref_path = save_layer_a_reference(
             ref_dir,
             pkg,
             lock_sha,
             cand_vecs,
-            prompt_ids=prompt_ids,
-            metadata={"pkg": pkg, "mode": "embedding_parity", "track": track},
+            prompt_ids=eff_ids,
+            metadata={"pkg": pkg, "mode": mode_name, "track": track},
         )
         return {
             "layer": "A",
-            "mode": "embedding_parity",
+            "mode": mode_name,
             "verdict": "CAPTURED_REF",
             "captured_reference": True,
             "ref_path": str(ref_path),
@@ -1450,21 +1797,27 @@ def _run_layer_a_live(
             pkg,
             lock_sha,
             cand_vecs,
-            prompt_ids=prompt_ids,
-            metadata={"pkg": pkg, "mode": "embedding_parity", "track": track},
+            prompt_ids=eff_ids,
+            metadata={"pkg": pkg, "mode": mode_name, "track": track},
         )
         return {
             "layer": "A",
-            "mode": "embedding_parity",
+            "mode": mode_name,
             "verdict": "CAPTURED_REF",
             "captured_reference": True,
             "ref_path": str(ref_path),
             "shape": list(cand_vecs.shape),
             "wall_sec": round(time.perf_counter() - t0, 4),
-            "reasons": ["First run: saved baseline Layer-A reference embeddings."],
+            "reasons": [f"First run: saved baseline Layer-A reference ({mode_name})."],
         }
-    ref_vecs, _ref_pids, _meta, ref_path = loaded
+    ref_vecs, ref_pids, _meta, ref_path = loaded
+    if ref_pids != eff_ids:
+        raise ValueError(
+            f"Layer-A reference prompt_ids mismatch for {pkg}: expected {len(eff_ids)} IDs, "
+            f"got {len(ref_pids)} ({ref_path}); re-capture with --capture-ref."
+        )
     res = evaluate_layer_a_embedding_gate(ref_vecs, cand_vecs, track=track, lock_doc=lock_doc)
+    res["mode"] = mode_name
     res["ref_path"] = str(ref_path)
     res["wall_sec"] = round(time.perf_counter() - t0, 4)
     return res
@@ -1474,6 +1827,34 @@ def _make_synthetic_prompt(target_tokens: int, salt: int) -> str:
     unit = f"bench_block_{salt % 97:02d} metric alpha beta gamma delta "
     n_rep = max(1, (target_tokens * 4) // max(1, len(unit)))
     return (unit * n_rep)[: max(32, target_tokens * 4)]
+
+
+def _pinned_nested_json_schema(lock_doc: Mapping[str, Any]) -> dict[str, Any] | None:
+    pins = lock_doc.get("regression_pins")
+    if not isinstance(pins, Mapping):
+        return None
+    q3_pins = pins.get("qwen3_nested_array_json_pins")
+    if not isinstance(q3_pins, Mapping):
+        return None
+    cases = q3_pins.get("cases")
+    if isinstance(cases, Sequence) and cases and isinstance(cases[0], Mapping):
+        sch = cases[0].get("json_schema")
+        if isinstance(sch, Mapping):
+            return dict(sch)
+    return None
+
+
+def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke `fn(*args, **filtered_kwargs)` passing only keyword arguments accepted by `fn`."""
+    try:
+        sig = inspect.signature(fn)
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if accepts_var_kw:
+            return fn(*args, **kwargs)
+        filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        return fn(*args, **filtered)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
 
 
 def _run_layer_b_live(
@@ -1491,12 +1872,16 @@ def _run_layer_b_live(
     pkg_cfg = (lock_doc.get("package_canary_map") or {}).get(pkg) or {}
     approx_weight_gb = float(pkg_cfg.get("approx_active_weight_gb", 2.5))
     shapes = build_layer_b_matrix(pkg, host_mem_gb=host_mem_gb, long_ctx=long_ctx, lock_doc=lock_doc)
+    nested_schema = _pinned_nested_json_schema(lock_doc)
     probe = FourBucketMemoryProbe(evict_baseline=False)
 
     shape_rows: list[dict[str, Any]] = []
     anti_dce_sink = 0
     for idx, geom in enumerate(shapes):
         _clear_mlx_cache()
+        rcache = getattr(engine, "_rolling_cache", None)
+        if isinstance(rcache, dict):
+            rcache.clear()
         swap_start = read_host_swap_used_mib()
         t0 = time.perf_counter()
 
@@ -1514,16 +1899,23 @@ def _run_layer_b_live(
         shared_prefix = (
             _make_synthetic_prompt(geom.shared_prefix_tokens, 999) if geom.shared_prefix_tokens > 0 else None
         )
+        eff_schema = nested_schema if geom.structured_nested_json else None
 
         total_gen_tokens = 0
         if pkg in DEV_LOOP_LLM_PACKAGES and hasattr(engine, "generate_batch"):
-            res = engine.generate_batch(
-                prompts,
-                system_prompt=shared_prefix,
-                max_tokens=geom.gen_tokens,
-                temperature=0.0,
-                batch_size=geom.batch_size,
-            )
+            extra_kw: dict[str, Any] = {
+                "system_prompt": shared_prefix,
+                "max_tokens": geom.gen_tokens,
+                "temperature": 0.0,
+                "batch_size": geom.batch_size,
+            }
+            if eff_schema is not None:
+                extra_kw["json_schema"] = eff_schema
+            if pkg == "fast-gpt-oss":
+                extra_kw["reasoning_effort"] = "skip"
+            elif pkg == "fast-qwen4":
+                extra_kw["reasoning_effort"] = "off"
+            res = _call_with_supported_kwargs(engine.generate_batch, prompts, **extra_kw)
             items = getattr(res, "items", res)
             for item in items:
                 toks = getattr(item, "token_ids", ())
@@ -1531,34 +1923,56 @@ def _run_layer_b_live(
                 anti_dce_sink = (anti_dce_sink * 31 + len(toks) + (int(toks[-1]) if toks else 0)) & 0xFFFFFFFF
         elif pkg in DEV_LOOP_LLM_PACKAGES and hasattr(engine, "generate"):
             for p_txt in prompts:
-                item = engine.generate(p_txt, system_prompt=shared_prefix, max_tokens=geom.gen_tokens, temperature=0.0)
+                extra_kw = {
+                    "system_prompt": shared_prefix,
+                    "max_tokens": geom.gen_tokens,
+                    "temperature": 0.0,
+                }
+                if eff_schema is not None:
+                    extra_kw["json_schema"] = eff_schema
+                if pkg == "fast-gpt-oss":
+                    extra_kw["reasoning_effort"] = "skip"
+                elif pkg == "fast-qwen4":
+                    extra_kw["reasoning_effort"] = "off"
+                item = _call_with_supported_kwargs(engine.generate, p_txt, **extra_kw)
                 toks = getattr(item, "token_ids", ())
                 total_gen_tokens += len(toks)
                 anti_dce_sink = (anti_dce_sink * 31 + len(toks) + (int(toks[-1]) if toks else 0)) & 0xFFFFFFFF
+        elif pkg in DEV_LOOP_OCR_PACKAGES:
+            n_pages = min(geom.batch_size, 8)
+            vecs, texts = _run_ocr_probes(engine, n_pages)
+            total_gen_tokens = sum(max(1, len(t.split())) for t in texts)
+            anti_dce_sink = (anti_dce_sink * 31 + int(round(float(np.sum(np.abs(vecs)))))) & 0xFFFFFFFF
+        elif pkg in DEV_LOOP_DECISION_PACKAGES:
+            scores = _score_decision_probes(engine, [p[:512] for p in prompts])
+            total_gen_tokens = int(scores.shape[0])
+            anti_dce_sink = (anti_dce_sink * 31 + int(round(float(np.sum(np.abs(scores))) * 100.0))) & 0xFFFFFFFF
         else:
-            encode_fn = getattr(engine, "encode", None) or getattr(engine, "embed", None)
-            if callable(encode_fn):
-                vecs = np.asarray(encode_fn(prompts), dtype=np.float32)
-                total_gen_tokens = int(vecs.shape[0])
-                anti_dce_sink = (anti_dce_sink * 31 + int(round(float(np.sum(np.abs(vecs)))))) & 0xFFFFFFFF
+            vecs = _encode_texts_compat(engine, prompts)
+            total_gen_tokens = int(vecs.shape[0])
+            anti_dce_sink = (anti_dce_sink * 31 + int(round(float(np.sum(np.abs(vecs)))))) & 0xFFFFFFFF
 
         wall_s = max(1e-6, time.perf_counter() - t0)
-        mem = measure_peak_memory(probe, include_mlx=True)
+        mem = measure_peak_memory(probe, include_mlx=(pkg in DEV_LOOP_LLM_PACKAGES or pkg in DEV_LOOP_ENCODER_PACKAGES))
         swap_delta = max(0.0, float(mem["swap_used_mib"]) - float(swap_start))
         steps_per_sec = float(total_gen_tokens) / wall_s if total_gen_tokens > 0 else float(geom.batch_size) / wall_s
         bw = compute_roofline_bw_pct(
             bytes_moved_per_step=approx_weight_gb * 1e9,
             steps_per_sec=steps_per_sec / max(1.0, float(geom.batch_size)),
             dram_gbs=dram_gbs,
+            effective_batch_slots=geom.batch_size,
+            requested_batch_size=geom.requested_batch_size,
         )
         gate = evaluate_layer_b_shape_gate(
             peak_combined_gb=float(mem["peak_combined_with_model_mapped_gb"]),
             swap_delta_mib=swap_delta,
             host_mem_gb=host_mem_gb,
+            pkg=pkg,
         )
         shape_rows.append(
             {
                 "geometry": geom.to_dict(),
+                "schema_constrained": eff_schema is not None,
                 "wall_sec": round(wall_s, 4),
                 "completion_tokens": total_gen_tokens,
                 "tok_s": round(float(total_gen_tokens) / wall_s, 2),
@@ -1568,6 +1982,9 @@ def _run_layer_b_live(
                 "anti_dce_checksum": anti_dce_sink,
             }
         )
+        rcache = getattr(engine, "_rolling_cache", None)
+        if isinstance(rcache, dict):
+            rcache.clear()
         _clear_mlx_cache()
 
     verdict = "PASS" if all(r["memory_gate"]["verdict"] == "PASS" for r in shape_rows) else "KILL"
@@ -1581,6 +1998,501 @@ def _run_layer_b_live(
     }
 
 
+# ---------------------------------------------------------------------------
+# Layer C Live Dataset Evaluation Helpers (All 9 Packages)
+# ---------------------------------------------------------------------------
+
+
+def _format_liquidai_prompt_text(item: Mapping[str, Any]) -> str:
+    sch_str = json.dumps(item["schema"], ensure_ascii=False)
+    return (
+        f"Extract the requested fields from the document as a single valid JSON object matching this schema:\n"
+        f"{sch_str}\n\nDocument:\n{item['document']}"
+    )
+
+
+def _format_bfcl_prompt_text(item: Mapping[str, Any]) -> str:
+    q_turns = item.get("question") or []
+    user_txt = ""
+    if q_turns and isinstance(q_turns[0], list):
+        user_txt = "\n".join(str(m.get("content") or "") for m in q_turns[0] if isinstance(m, Mapping))
+    elif isinstance(q_turns, list):
+        user_txt = "\n".join(str(m) for m in q_turns)
+    tools_str = json.dumps(item.get("functions") or [], ensure_ascii=False)
+    return (
+        f"Available tools (JSON definitions):\n{tools_str}\n\n"
+        f"User request:\n{user_txt}\n\n"
+        f'Return a JSON object {{"tool_calls": [{{"name": "<tool>", "arguments": {{...}}}}]}}. '
+        f'If none of the tools match the user request, return {{"tool_calls": []}}.'
+    )
+
+
+def _llm_generate_texts(
+    pkg: str,
+    engine: Any,
+    prompts: Sequence[str],
+    *,
+    system_prompt: str | None = None,
+    schemas: Sequence[dict[str, Any] | None] | None = None,
+    max_tokens: int = 384,
+    batch_size: int = 32,
+) -> tuple[list[str], list[str], list[list[int]]]:
+    """Run batch-saturated LLM generation across any of the 4 LLM engines."""
+    texts: list[str] = []
+    finish_reasons: list[str] = []
+    token_ids_list: list[list[int]] = []
+    eff_bs = max(1, int(batch_size))
+    extra_effort: dict[str, Any] = {}
+    if pkg == "fast-gpt-oss":
+        extra_effort["reasoning_effort"] = "skip"
+    elif pkg == "fast-qwen4":
+        extra_effort["reasoning_effort"] = "off"
+
+    if schemas is not None and len(schemas) == len(prompts):
+        # Per-item JSON schemas: use generate_batch if it accepts per-doc schemas, else generate per item.
+        gb = getattr(engine, "generate_batch", None)
+        gb_params = set()
+        if callable(gb):
+            try:
+                gb_params = set(inspect.signature(gb).parameters.keys())
+            except (TypeError, ValueError):
+                gb_params = set()
+        if callable(gb) and "json_schemas" in gb_params:
+            res = _call_with_supported_kwargs(
+                gb,
+                list(prompts),
+                system_prompt=system_prompt,
+                json_schemas=list(schemas),
+                max_tokens=max_tokens,
+                temperature=0.0,
+                batch_size=eff_bs,
+                **extra_effort,
+            )
+            for item in getattr(res, "items", res):
+                texts.append(str(getattr(item, "text", "")))
+                finish_reasons.append(str(getattr(item, "finish_reason", "stop")))
+                token_ids_list.append(list(getattr(item, "token_ids", ())))
+            return texts, finish_reasons, token_ids_list
+        for p_txt, sch in zip(prompts, schemas):
+            item = _call_with_supported_kwargs(
+                engine.generate,
+                p_txt,
+                system_prompt=system_prompt,
+                json_schema=sch,
+                max_tokens=max_tokens,
+                temperature=0.0,
+                **extra_effort,
+            )
+            texts.append(str(getattr(item, "text", "")))
+            finish_reasons.append(str(getattr(item, "finish_reason", "stop")))
+            token_ids_list.append(list(getattr(item, "token_ids", ())))
+        return texts, finish_reasons, token_ids_list
+
+    if callable(getattr(engine, "generate_batch", None)):
+        res = _call_with_supported_kwargs(
+            engine.generate_batch,
+            list(prompts),
+            system_prompt=system_prompt,
+            max_tokens=max_tokens,
+            temperature=0.0,
+            batch_size=eff_bs,
+            **extra_effort,
+        )
+        for item in getattr(res, "items", res):
+            texts.append(str(getattr(item, "text", "")))
+            finish_reasons.append(str(getattr(item, "finish_reason", "stop")))
+            token_ids_list.append(list(getattr(item, "token_ids", ())))
+        return texts, finish_reasons, token_ids_list
+
+    for p_txt in prompts:
+        item = _call_with_supported_kwargs(
+            engine.generate,
+            p_txt,
+            system_prompt=system_prompt,
+            max_tokens=max_tokens,
+            temperature=0.0,
+            **extra_effort,
+        )
+        texts.append(str(getattr(item, "text", "")))
+        finish_reasons.append(str(getattr(item, "finish_reason", "stop")))
+        token_ids_list.append(list(getattr(item, "token_ids", ())))
+    return texts, finish_reasons, token_ids_list
+
+
+def _default_layer_c_suite_loader(
+    suite_name: str,
+    *,
+    stage1_n: int,
+    local_files_only: bool = True,
+) -> dict[str, Any]:
+    """Load real pinned canary items via `fast_shared.outcome_eval.hub_loader`."""
+    from fast_shared.outcome_eval import hub_loader as hl  # noqa: PLC0415
+
+    if suite_name == "liquidai_extraction":
+        items = hl.load_liquidai_extraction(tier="tier1", max_items=stage1_n, local_files_only=local_files_only)
+        return {"kind": "liquidai", "items": items}
+    if suite_name == "bfcl_v3":
+        items = hl.load_bfcl_v3(tier="tier1", local_files_only=local_files_only)[:stage1_n]
+        return {"kind": "bfcl", "items": items}
+    if suite_name == "cat4_liquidai_bfcl":
+        half = max(32, stage1_n // 2)
+        lq = hl.load_liquidai_extraction(tier="tier1", max_items=half, local_files_only=local_files_only)
+        bf = hl.load_bfcl_v3(tier="tier1", local_files_only=local_files_only)[: max(1, stage1_n - len(lq))]
+        return {"kind": "cat4", "liquidai_items": lq, "bfcl_items": bf}
+    if suite_name == "ifbench_test":
+        items = hl.load_ifbench_test(tier="tier1", max_items=stage1_n, local_files_only=local_files_only)
+        return {"kind": "ifbench", "items": items}
+    if suite_name == "math_500":
+        items = hl.load_math_500(tier="tier1", max_items=stage1_n, local_files_only=local_files_only)
+        return {"kind": "math500", "items": items}
+    if suite_name == "nanobeir_en3":
+        packs = {
+            sub: hl.load_nanobeir_subset(sub, local_files_only=local_files_only)
+            for sub in ("NanoSciFact", "NanoArguAna", "NanoHotpotQA")
+        }
+        return {"kind": "nanobeir", "packs": packs, "target_n": stage1_n}
+    if suite_name in ("legalbench_rag_isolated", "legalbench_rag_coarse2k"):
+        pack = hl.load_legalbench_rag(tier="tier1", max_queries=stage1_n, local_files_only=local_files_only)
+        return {"kind": "legalbench", "pack": pack, "coarse_2k": suite_name.endswith("coarse2k")}
+    if suite_name == "longembed":
+        per_len_packs: dict[int, dict[str, Any]] = {}
+        ctx_lengths = (2048, 4096, 8192, 16384)
+        per_len_q = max(4, stage1_n // len(ctx_lengths))
+        for ctx_len in ctx_lengths:
+            try:
+                per_len_packs[ctx_len] = hl.load_longembed_subset(
+                    "passkey",
+                    context_lengths=(ctx_len,),
+                    max_queries=per_len_q,
+                    local_files_only=local_files_only,
+                )
+            except Exception:
+                continue
+        if not per_len_packs:
+            per_len_packs[8192] = hl.load_longembed_subset(
+                "passkey", max_queries=stage1_n, local_files_only=local_files_only
+            )
+        return {"kind": "longembed", "packs_by_length": per_len_packs}
+    if suite_name == "ragtruth":
+        items = hl.load_ragtruth(tier="tier1", max_items=stage1_n, local_files_only=local_files_only)
+        return {"kind": "ragtruth", "items": items}
+    if suite_name == "clinc_oos":
+        pack = hl.load_clinc_oos(tier="tier1", max_items=stage1_n, local_files_only=local_files_only)
+        return {"kind": "clinc", "pack": pack}
+    if suite_name == "reward_bench_2":
+        items = hl.load_reward_bench_2(tier="tier1", max_items=stage1_n, local_files_only=local_files_only)
+        return {"kind": "reward_bench_2", "items": items}
+    if suite_name == "ocr_hard_slice_96":
+        pages = hl.load_olmocr_bench(
+            tier="tier1", max_pages=stage1_n, download_pdfs=False, local_files_only=local_files_only
+        )
+        return {"kind": "ocr", "pages": pages}
+    raise ValueError(f"Unsupported Layer-C suite {suite_name!r}")
+
+
+def _score_live_suite_on_engine(
+    pkg: str,
+    suite_name: str,
+    loaded_data: Mapping[str, Any],
+    engine: Any,
+    *,
+    host_mem_gb: float,
+    triage_order: str,
+    seed: int,
+) -> dict[str, Any]:
+    """Execute batch-saturated inference & objective grading for one live Layer-C suite."""
+    from fast_shared.outcome_eval import (  # noqa: PLC0415
+        chat_reasoning as oe_chat,
+        decisions as oe_dec,
+        ocr as oe_ocr,
+        retrieval as oe_ret,
+        structured as oe_struct,
+    )
+
+    kind = str(loaded_data["kind"])
+    low_ram = float(host_mem_gb) < LARGE_MODEL_ISOLATION_MEM_THRESHOLD_GB
+    llm_bs = 8 if (pkg in DEV_LOOP_LARGE_MODEL_PACKAGES and low_ram) else 32
+
+    if kind == "liquidai":
+        items = list(loaded_data["items"])
+        item_ids = [str(it.get("id", f"lq_{i}")) for i, it in enumerate(items)]
+        strata = [str(it.get("stratum", it.get("domain", "liquidai"))) for it in items]
+        order = (
+            build_stratified_exchangeable_order(item_ids, strata, seed=seed)
+            if triage_order == "exchangeable"
+            else list(range(len(items)))
+        )
+        ordered_items = [items[i] for i in order]
+        prompts = [_format_liquidai_prompt_text(it) for it in ordered_items]
+        schemas = [it.get("schema") for it in ordered_items]
+        txts, frs, tids = _llm_generate_texts(
+            pkg,
+            engine,
+            prompts,
+            system_prompt="Extract fields strictly from the document as compact JSON matching the schema.",
+            schemas=schemas,
+            max_tokens=384,
+            batch_size=llm_bs,
+        )
+        ev = oe_struct.evaluate_structured_extraction(ordered_items, txts, finish_reasons=frs, token_ids_list=tids)
+        ordered_scores = [float(v) * float(s) for v, s in zip(ev["per_item_valid"], ev["per_item_scores"])]
+        canonical_scores = [0.0] * len(items)
+        for pos, orig_idx in enumerate(order):
+            canonical_scores[orig_idx] = ordered_scores[pos]
+        return {
+            "item_ids": item_ids,
+            "strata": strata,
+            "per_item_scores": canonical_scores,
+            "mean_score": round(float(np.mean(canonical_scores)) if canonical_scores else 0.0, 6),
+        }
+
+    if kind == "bfcl":
+        items = list(loaded_data["items"])
+        item_ids = [str(it.get("id", f"bfcl_{i}")) for i, it in enumerate(items)]
+        strata = [str(it.get("split", "bfcl")) for it in items]
+        order = (
+            build_stratified_exchangeable_order(item_ids, strata, seed=seed)
+            if triage_order == "exchangeable"
+            else list(range(len(items)))
+        )
+        ordered_items = [items[i] for i in order]
+        prompts = [_format_bfcl_prompt_text(it) for it in ordered_items]
+        schemas = [oe_struct.build_bfcl_response_schema(it.get("functions") or []) for it in ordered_items]
+        txts, frs, tids = _llm_generate_texts(
+            pkg,
+            engine,
+            prompts,
+            system_prompt="Select matching tool calls or return empty tool_calls if none apply. Output raw JSON only.",
+            schemas=schemas,
+            max_tokens=320,
+            batch_size=llm_bs,
+        )
+        ev = oe_struct.evaluate_bfcl_v3(ordered_items, txts, finish_reasons=frs, token_ids_list=tids)
+        ordered_scores = [float(v) * float(s) for v, s in zip(ev["per_item_valid"], ev["per_item_scores"])]
+        canonical_scores = [0.0] * len(items)
+        for pos, orig_idx in enumerate(order):
+            canonical_scores[orig_idx] = ordered_scores[pos]
+        return {
+            "item_ids": item_ids,
+            "strata": strata,
+            "per_item_scores": canonical_scores,
+            "mean_score": round(float(np.mean(canonical_scores)) if canonical_scores else 0.0, 6),
+        }
+
+    if kind == "cat4":
+        lq_res = _score_live_suite_on_engine(
+            pkg,
+            "liquidai_extraction",
+            {"kind": "liquidai", "items": loaded_data["liquidai_items"]},
+            engine,
+            host_mem_gb=host_mem_gb,
+            triage_order=triage_order,
+            seed=seed,
+        )
+        bf_res = _score_live_suite_on_engine(
+            pkg,
+            "bfcl_v3",
+            {"kind": "bfcl", "items": loaded_data["bfcl_items"]},
+            engine,
+            host_mem_gb=host_mem_gb,
+            triage_order=triage_order,
+            seed=seed + 1,
+        )
+        comb_ids = lq_res["item_ids"] + bf_res["item_ids"]
+        comb_strata = ["liquidai_extraction"] * len(lq_res["item_ids"]) + ["bfcl_v3"] * len(bf_res["item_ids"])
+        comb_scores = lq_res["per_item_scores"] + bf_res["per_item_scores"]
+        return {
+            "item_ids": comb_ids,
+            "strata": comb_strata,
+            "per_item_scores": comb_scores,
+            "mean_score": round(float(np.mean(comb_scores)) if comb_scores else 0.0, 6),
+        }
+
+    if kind == "ifbench":
+        items = list(loaded_data["items"])
+        item_ids = [str(it.get("id", f"if_{i}")) for i, it in enumerate(items)]
+        strata = [str(it.get("constraint_type", "ifbench")) for it in items]
+        prompts = [str(it.get("prompt", "")) for it in items]
+        txts, frs, tids = _llm_generate_texts(pkg, engine, prompts, max_tokens=512, batch_size=llm_bs)
+        ev = oe_chat.evaluate_instruction_following(items, txts, finish_reasons=frs, token_ids_list=tids)
+        scores = [float(v) * float(s) for v, s in zip(ev["per_item_valid"], ev["per_item_scores"])]
+        return {
+            "item_ids": item_ids,
+            "strata": strata,
+            "per_item_scores": scores,
+            "mean_score": round(float(np.mean(scores)) if scores else 0.0, 6),
+        }
+
+    if kind == "math500":
+        items = list(loaded_data["items"])
+        item_ids = [str(it.get("id", f"math_{i}")) for i, it in enumerate(items)]
+        strata = [str(it.get("level", "math")) for it in items]
+        prompts = [str(it.get("problem", it.get("prompt", ""))) for it in items]
+        txts, frs, tids = _llm_generate_texts(pkg, engine, prompts, max_tokens=512, batch_size=llm_bs)
+        ev = oe_chat.evaluate_math_500(items, txts, finish_reasons=frs, token_ids_list=tids)
+        scores = [float(v) * float(s) for v, s in zip(ev["per_item_valid"], ev["per_item_scores"])]
+        return {
+            "item_ids": item_ids,
+            "strata": strata,
+            "per_item_scores": scores,
+            "mean_score": round(float(np.mean(scores)) if scores else 0.0, 6),
+        }
+
+    if kind == "nanobeir":
+        all_ids: list[str] = []
+        all_strata: list[str] = []
+        all_scores: list[float] = []
+        packs = loaded_data["packs"]
+        target_n = int(loaded_data.get("target_n", 64))
+        per_sub = max(1, math.ceil(target_n / max(1, len(packs))))
+        for sub_name, pack in packs.items():
+            q_ids = list(pack["query_ids"])[:per_sub]
+            q_texts = [pack["queries"][qid] for qid in q_ids]
+            d_ids = list(pack["doc_ids"])
+            d_texts = [pack["corpus"][did] for did in d_ids]
+            q_vecs = _encode_texts_compat(engine, q_texts, is_query=True)
+            d_vecs = _encode_texts_compat(engine, d_texts, is_query=False)
+            ev = oe_ret.evaluate_retrieval_rankings(q_ids, q_vecs, d_ids, d_vecs, pack["qrels"], k=10)
+            per_q = ev.get("per_query_ndcg_at_k") or ev.get("per_item_scores") or [ev.get("ndcg_at_k", 0.0)] * len(q_ids)
+            for qid, sc in zip(q_ids, per_q):
+                all_ids.append(f"{sub_name}:{qid}")
+                all_strata.append(sub_name)
+                all_scores.append(float(sc))
+        return {
+            "item_ids": all_ids[:target_n],
+            "strata": all_strata[:target_n],
+            "per_item_scores": all_scores[:target_n],
+            "mean_score": round(float(np.mean(all_scores[:target_n])) if all_scores else 0.0, 6),
+        }
+
+    if kind == "legalbench":
+        pack = loaded_data["pack"]
+        queries = list(pack["queries"])
+        chunks = []
+        chunk_chars = 2000 if loaded_data.get("coarse_2k") else 500
+        for doc_id, text in pack["corpus"].items():
+            chunks.extend(oe_ret.chunk_document_char_spans(doc_id, text, chunk_chars=chunk_chars))
+        q_vecs = _encode_texts_compat(engine, [str(q["query"]) for q in queries], is_query=True)
+        c_vecs = _encode_texts_compat(engine, [c.text for c in chunks], is_query=False)
+        q_norm = q_vecs / np.maximum(np.linalg.norm(q_vecs, axis=1, keepdims=True), 1e-12)
+        c_norm = c_vecs / np.maximum(np.linalg.norm(c_vecs, axis=1, keepdims=True), 1e-12)
+        sims = q_norm @ c_norm.T
+        k = min(10, sims.shape[1])
+        top_idx = np.argsort(-sims, axis=1)[:, :k]
+        ev = oe_ret.evaluate_legalbench_rankings(queries, chunks, top_idx, k=k)
+        scores = [float(x) for x in (ev.get("per_item_scores") or ev.get("per_query_span_ndcg") or [ev.get("span_ndcg_at_k", 0.0)] * len(queries))]
+        return {
+            "item_ids": [str(q.get("id", f"lb_{i}")) for i, q in enumerate(queries)],
+            "strata": [str(q.get("subset", "legalbench")) for q in queries],
+            "per_item_scores": scores,
+            "mean_score": round(float(np.mean(scores)) if scores else 0.0, 6),
+        }
+
+    if kind == "longembed":
+        packs_by_len = loaded_data.get("packs_by_length")
+        if not isinstance(packs_by_len, Mapping):
+            packs_by_len = {int(loaded_data["pack"].get("context_length", 8192)): loaded_data["pack"]}
+        le_ids: list[str] = []
+        le_strata: list[str] = []
+        le_scores: list[float] = []
+        for ctx_len, pack in sorted(packs_by_len.items()):
+            q_ids = list(pack["query_ids"])
+            d_ids = list(pack["doc_ids"])
+            q_vecs = _encode_texts_compat(engine, [pack["queries"][qid] for qid in q_ids], is_query=True)
+            d_vecs = _encode_texts_compat(engine, [pack["corpus"][did] for did in d_ids], is_query=False)
+            ev = oe_ret.evaluate_retrieval_rankings(q_ids, q_vecs, d_ids, d_vecs, pack["qrels"], k=10)
+            sc_list = [float(x) for x in (ev.get("per_query_ndcg_at_k") or [ev.get("ndcg_at_k", 0.0)] * len(q_ids))]
+            for qid, sc in zip(q_ids, sc_list):
+                le_ids.append(f"ctx{ctx_len}:{qid}")
+                le_strata.append(f"ctx_{ctx_len}")
+                le_scores.append(sc)
+        return {
+            "item_ids": le_ids,
+            "strata": le_strata,
+            "per_item_scores": le_scores,
+            "mean_score": round(float(np.mean(le_scores)) if le_scores else 0.0, 6),
+        }
+
+    if kind == "ragtruth":
+        items = list(loaded_data["items"])
+        qdef = oe_dec.build_ragtruth_noul_qdef()
+        enc_items = [engine.encode_item(oe_dec.build_ragtruth_state(it), qdef) for it in items]
+        probs = [float(p) for p in engine.score_noul_batch(enc_items)]
+        ev = oe_dec.evaluate_ragtruth_noul(items, probs)
+        scores = [float(x) for x in (ev.get("per_item_scores") or [1.0 - abs(float(it.get("label", 0)) - p) for it, p in zip(items, probs)])]
+        return {
+            "item_ids": [str(it.get("id", f"rt_{i}")) for i, it in enumerate(items)],
+            "strata": [str(it.get("task_type", "ragtruth")) for it in items],
+            "per_item_scores": scores,
+            "mean_score": round(float(np.mean(scores)) if scores else 0.0, 6),
+        }
+
+    if kind == "clinc":
+        pack = loaded_data["pack"]
+        items = list(pack.get("items") or [])
+        s1_qdef = oe_dec.build_clinc_stage1_qdef()
+        s1_enc = [engine.encode_item({"text": str(it.get("text", ""))}, s1_qdef) for it in items]
+        s1_probs = engine.score_choice_batch(s1_enc)
+        domains = list(s1_qdef.get("options") or [])
+        s2_preds: list[tuple[str, Sequence[float]] | None] = []
+        for it, pr in zip(items, s1_probs):
+            best_idx = int(np.argmax(np.asarray(pr)))
+            dom = str(domains[best_idx]) if best_idx < len(domains) else "out_of_scope"
+            if dom == "out_of_scope":
+                s2_preds.append(None)
+            else:
+                s2_qdef = oe_dec.build_clinc_stage2_qdef(dom)
+                s2_pr = engine.score_choice_batch([engine.encode_item({"text": str(it.get("text", ""))}, s2_qdef)])[0]
+                s2_preds.append((dom, s2_pr))
+        ev = oe_dec.evaluate_clinc_two_stage(items, s1_probs, s2_preds)
+        scores = [float(x) for x in (ev.get("per_item_scores") or [ev.get("accuracy", 0.0)] * len(items))]
+        return {
+            "item_ids": [str(it.get("id", f"cl_{i}")) for i, it in enumerate(items)],
+            "strata": ["out_of_scope" if it.get("is_oos") else "in_scope" for it in items],
+            "per_item_scores": scores,
+            "mean_score": round(float(np.mean(scores)) if scores else 0.0, 6),
+        }
+
+    if kind == "reward_bench_2":
+        items = list(loaded_data["items"])
+        qdef = oe_dec.build_rewardbench2_score_qdef()
+        cand_probs: list[list[list[float]]] = []
+        for it in items:
+            cands = list(it.get("candidates") or [])
+            enc = [engine.encode_item({"prompt": str(it.get("prompt", "")), "response": str(c)}, qdef) for c in cands]
+            cand_probs.append([list(p) for p in engine.score_choice_batch(enc)])
+        ev = oe_dec.evaluate_reward_bench_2(items, cand_probs)
+        scores = [float(x) for x in (ev.get("per_item_scores") or [ev.get("macro_accuracy", 0.0)] * len(items))]
+        return {
+            "item_ids": [str(it.get("id", f"rb2_{i}")) for i, it in enumerate(items)],
+            "strata": [str(it.get("subset", "reward_bench_2")) for it in items],
+            "per_item_scores": scores,
+            "mean_score": round(float(np.mean(scores)) if scores else 0.0, 6),
+        }
+
+    if kind == "ocr":
+        pages = list(loaded_data["pages"])
+        preds: list[str] = []
+        for pg in pages:
+            src = pg.get("image_path") or pg.get("pdf_path")
+            if src is not None and callable(getattr(engine, "ocr_image", None)):
+                res = engine.ocr_image(src)
+                preds.append(str(getattr(res, "text", res)))
+            else:
+                _, txts = _run_ocr_probes(engine, 1)
+                preds.append(txts[0])
+        ev = oe_ocr.evaluate_olmocr_bench(pages, preds)
+        scores = [float(v) * float(s) for v, s in zip(ev["per_item_valid"], ev["per_item_scores"])]
+        return {
+            "item_ids": [str(pg.get("id", f"ocr_{i}")) for i, pg in enumerate(pages)],
+            "strata": [str(pg.get("category", "ocr")) for pg in pages],
+            "per_item_scores": scores,
+            "mean_score": round(float(np.mean(scores)) if scores else 0.0, 6),
+        }
+
+    raise ValueError(f"Unsupported live Layer-C suite kind {kind!r} for {suite_name!r}")
+
+
 def _run_layer_c_live(
     pkg: str,
     engine: Any,
@@ -1590,24 +2502,80 @@ def _run_layer_c_live(
     lock_doc: Mapping[str, Any],
     seed: int,
     stock_cache_key: str | StockCacheKey | None,
+    refresh_stock_baseline: bool,
     local_cache_dir: str | Path | None,
     committed_baselines_dir: str | Path | None,
+    dataset_loader: Callable[[str, int], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run live Layer-C pinned canary verification against offline stock_cache baselines."""
+    """Run real live Layer-C pinned MINCE canary evaluation & offline stock_cache diffing."""
     t0 = time.perf_counter()
+    host_mem_gb = float(host_info["mem_gb"])
+    pkg_cfg = (lock_doc.get("package_canary_map") or {}).get(pkg) or {}
+    benchmarks_cfg = lock_doc.get("benchmarks") or {}
+    suite_names = list(pkg_cfg.get("suites") or ["cat4_liquidai_bfcl"])
+
     stock_hit = lookup_offline_stock_baseline(
         pkg,
         stock_cache_key=stock_cache_key,
         chip=str(host_info.get("brand", "")),
+        refresh=refresh_stock_baseline,
         local_cache_dir=local_cache_dir,
         committed_baselines_dir=committed_baselines_dir,
     )
+
+    candidate_suites: dict[str, dict[str, Any]] = {}
+    paired_suites: dict[str, dict[str, Any]] = {}
+    suite_load_errors: dict[str, str] = {}
+
+    for sname in suite_names:
+        bcfg = benchmarks_cfg.get(sname) or {}
+        stage1_n = int(bcfg.get("stage1_n") or bcfg.get("full_n") or 64)
+        try:
+            loaded = (
+                dataset_loader(sname, stage1_n)
+                if dataset_loader is not None
+                else _default_layer_c_suite_loader(sname, stage1_n=stage1_n, local_files_only=True)
+            )
+            scored = _score_live_suite_on_engine(
+                pkg,
+                sname,
+                loaded,
+                engine,
+                host_mem_gb=host_mem_gb,
+                triage_order=triage_order,
+                seed=seed,
+            )
+        except Exception as exc:
+            suite_load_errors[sname] = f"{type(exc).__name__}: {exc}"
+            continue
+
+        cand_scores = list(scored["per_item_scores"])
+        candidate_suites[sname] = {
+            "n_items": len(cand_scores),
+            "mean_score": scored["mean_score"],
+            "per_item_scores": cand_scores,
+            "item_ids": scored["item_ids"],
+            "strata": scored["strata"],
+        }
+        base_scores = extract_stock_suite_scores(stock_hit, sname)
+        if base_scores is not None and len(base_scores) >= len(cand_scores) and cand_scores:
+            paired_suites[sname] = {
+                "item_ids": scored["item_ids"],
+                "strata": scored["strata"],
+                "cluster_ids": scored["strata"],
+                "baseline_scores": base_scores[: len(cand_scores)],
+                "candidate_scores": cand_scores,
+                "small_pool_full_eval": bool(bcfg.get("small_pool_full_eval", False)),
+            }
+
+    # Always run Qwen3 nested-array strict JSON pins when evaluating fast-qwen3.
     pins = lock_doc.get("regression_pins") or {}
     qwen3_pin_results: list[dict[str, Any]] = []
     if pkg == "fast-qwen3" and hasattr(engine, "generate"):
         na_cases = (pins.get("qwen3_nested_array_json_pins") or {}).get("cases") or []
         for case in na_cases:
-            gen = engine.generate(
+            gen = _call_with_supported_kwargs(
+                engine.generate,
                 f"Extract into strict JSON matching the schema:\n{case['source_text']}",
                 json_schema=case["json_schema"],
                 max_tokens=256,
@@ -1615,31 +2583,63 @@ def _run_layer_c_live(
             )
             parsed = getattr(gen, "parsed", None)
             valid_schema = bool(getattr(gen, "valid_schema", False))
-            exact = parsed == case.get("expected")
             qwen3_pin_results.append(
                 {
                     "id": case["id"],
                     "valid_schema": valid_schema,
-                    "exact_match": exact,
+                    "exact_match": parsed == case.get("expected"),
                 }
             )
 
     ipt_status = evaluate_ipt_canary_slot(lock_doc)
-    out: dict[str, Any] = {
-        "layer": "C",
-        "verdict": "TRIAGE_ONLY" if triage_order != "exchangeable" else "PASS",
-        "triage_order": triage_order,
-        "gating": triage_order == "exchangeable",
-        "triage_only": triage_order != "exchangeable",
-        "fwer_guarantee": triage_order == "exchangeable",
-        "stock_baseline_status": "cache_hit" if stock_hit is not None else "cache_miss",
-        "ipt_canary_slot": ipt_status,
-        "wall_sec": round(time.perf_counter() - t0, 4),
-    }
+    is_gating = triage_order == "exchangeable"
+
+    if paired_suites:
+        out = evaluate_layer_c_suites(
+            paired_suites,
+            triage_order=triage_order,
+            seed=seed,
+        )
+        out["stock_baseline_status"] = "cache_hit"
+        if stock_hit is not None:
+            out["stock_cache_source"] = stock_hit.get("cache_source")
+            out["stock_cache_path"] = stock_hit.get("cache_path")
+        out["candidate_suites"] = candidate_suites
+    else:
+        # Never claim PASS without a cached baseline or evaluated suites!
+        verdict = "TRIAGE_ONLY" if not is_gating else ("NO_BASELINE" if candidate_suites else "WARN")
+        reasons: list[str] = []
+        if not candidate_suites and suite_load_errors:
+            reasons.append(f"No Layer-C suites could be loaded offline: {suite_load_errors}")
+        else:
+            reasons.append(
+                "Candidate canary suites executed and scored, but no matching offline stock_cache "
+                "baseline was found (NO_BASELINE; run stock baseline capture or pass --stock-cache-key)."
+            )
+        out = {
+            "layer": "C",
+            "verdict": verdict,
+            "triage_order": triage_order,
+            "gating": is_gating,
+            "triage_only": not is_gating,
+            "fwer_guarantee": False,
+            "stock_baseline_status": "cache_hit_no_suite_match" if stock_hit is not None else "cache_miss",
+            "bb_edge_holm": None,
+            "suites": candidate_suites,
+            "candidate_suites": candidate_suites,
+            "reasons": reasons,
+        }
+
+    if suite_load_errors:
+        out["suite_load_errors"] = suite_load_errors
+    out["ipt_canary_slot"] = ipt_status
+    out["wall_sec"] = round(time.perf_counter() - t0, 4)
+
     if qwen3_pin_results:
         out["qwen3_nested_array_json_pins"] = qwen3_pin_results
-        if not all(r["valid_schema"] for r in qwen3_pin_results) and out["gating"]:
+        if not all(r["valid_schema"] for r in qwen3_pin_results) and is_gating:
             out["verdict"] = "KILL"
+            out.setdefault("reasons", []).append("Qwen3 nested-array JSON regression pin failed schema validation.")
     return out
 
 
@@ -1655,8 +2655,14 @@ def _run_isolated_layer_subprocess(
     host_mem_gb: float,
     long_ctx: int | None,
     seed: int,
+    stock_cache_key: str | StockCacheKey | None = None,
+    refresh_stock_baseline: bool = False,
+    public_python: str | Path | None = None,
+    pplx_mlx_path: str | Path | None = None,
     stock_cache_dir: str | Path | None = None,
     committed_baselines_dir: str | Path | None = None,
+    advisory_gates: bool = False,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Spawn a fresh isolated child Python worker for one layer (`fast-qwen4`/`fast-gpt-oss` <36 GB)."""
     with tempfile.NamedTemporaryFile(prefix=f"devloop_{pkg}_{layer}_", suffix=".json", delete=False) as tf:
@@ -1690,10 +2696,24 @@ def _run_isolated_layer_subprocess(
         cmd.append("--capture-ref")
     if long_ctx is not None:
         cmd.extend(["--long-ctx", str(long_ctx)])
+    if stock_cache_key is not None:
+        key_str = stock_cache_key.digest() if isinstance(stock_cache_key, StockCacheKey) else str(stock_cache_key)
+        cmd.extend(["--stock-cache-key", key_str])
+    if refresh_stock_baseline:
+        cmd.append("--refresh-stock-baseline")
+    if public_python is not None:
+        cmd.extend(["--public-python", str(public_python)])
+    if pplx_mlx_path is not None:
+        cmd.extend(["--pplx-mlx-path", str(pplx_mlx_path)])
     if stock_cache_dir is not None:
         cmd.extend(["--stock-cache-dir", str(stock_cache_dir)])
     if committed_baselines_dir is not None:
         cmd.extend(["--committed-baselines-dir", str(committed_baselines_dir)])
+    if advisory_gates:
+        cmd.append("--advisory-gates")
+    if dry_run:
+        cmd.append("--dry-run")
+
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
     extra_pp = [str(_SCRIPTS_DIR), str(_FAST_SHARED_SRC)]
@@ -1719,7 +2739,7 @@ def _run_isolated_layer_subprocess(
 
 
 # ---------------------------------------------------------------------------
-# Public Callable Orchestrator (`run_dev_loop`) & CLI (`main`)
+# Public Callable Orchestrator (`run_dev_loop`), Markdown Renderer & CLI (`main`)
 # ---------------------------------------------------------------------------
 
 
@@ -1753,15 +2773,43 @@ def _parse_packages(raw: str | Sequence[str]) -> list[str]:
                     if p not in out:
                         out.append(p)
                 continue
-            if name not in SPEC_BY_NAME:
+            if name not in SUPPORTED_DEV_LOOP_PACKAGE_SET:
                 raise ValueError(
-                    f"Unknown package {name!r}; expected one of {SUPPORTED_DEV_LOOP_PACKAGES} or 'all'"
+                    f"Unsupported dev-loop package {name!r}; expected one of {SUPPORTED_DEV_LOOP_PACKAGES} or 'all'"
                 )
             if name not in out:
                 out.append(name)
     if not out:
         raise ValueError("At least one package must be requested")
     return out
+
+
+def render_dev_loop_markdown(receipt: Mapping[str, Any]) -> str:
+    """Render a crisp Markdown summary table for a Tri-Modal dev-loop receipt."""
+    mode_tag = "DRY-RUN" if receipt.get("dry_run") else "LIVE"
+    gating_tag = "GATING" if receipt.get("gating") else "TRIAGE-ONLY (non-gating)"
+    lines = [
+        f"# fast-silicon Tri-Modal Dev-Loop Report ({mode_tag})",
+        "",
+        f"- **Verdict:** `{receipt.get('verdict')}` ({gating_tag})",
+        f"- **Track:** `{receipt.get('track')}` | **Order:** `{receipt.get('triage_order')}` | **Layers:** `{','.join(receipt.get('layers') or ())}`",
+        f"- **Host:** `{(receipt.get('host') or {}).get('brand', 'unknown')}` (`{(receipt.get('host') or {}).get('mem_gb', '?')} GiB`) | **Total Wall:** `{receipt.get('total_wall_sec')} s`",
+        f"- **Lock SHA-256:** `{str(receipt.get('lock_sha256', ''))[:16]}`",
+        "",
+        "| Package | Isolation | Budget (s) | Wall (s) | Layer A | Layer B | Layer C | Verdict |",
+        "| :--- | :--- | ---: | ---: | :--- | :--- | :--- | :--- |",
+    ]
+    for rec in receipt.get("packages") or ():
+        lyrs = rec.get("layers") or {}
+        la = (lyrs.get("A") or {}).get("verdict", "-")
+        lb = (lyrs.get("B") or {}).get("verdict", "-")
+        lc = (lyrs.get("C") or {}).get("verdict", "-")
+        lines.append(
+            f"| `{rec['package']}` | `{rec['isolation_mode']}` | {float(rec['budget_sec']):.0f} | "
+            f"{float(rec['wall_sec']):.3f} | `{la}` | `{lb}` | `{lc}` | **`{rec['verdict']}`** |"
+        )
+    lines.append("")
+    return "\n".join(lines)
 
 
 def run_dev_loop(
@@ -1775,26 +2823,27 @@ def run_dev_loop(
     ref_dir: str | Path | None = None,
     capture_ref: bool = False,
     stock_cache_key: str | StockCacheKey | None = None,
+    refresh_stock_baseline: bool = False,
+    public_python: str | Path | None = None,
+    pplx_mlx_path: str | Path | None = None,
     stock_cache_dir: str | Path | None = None,
     committed_baselines_dir: str | Path | None = None,
     host_mem_gb: float | None = None,
     long_ctx: int | None = None,
     use_queue: bool = False,
     dry_run: bool = False,
+    advisory_gates: bool = False,
     seed: int = 20261209,
     output: str | Path | None = None,
+    markdown_out: str | Path | None = None,
     engine_factory: Callable[[str], Any] | None = None,
+    dataset_loader: Callable[[str, int], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run the Tri-Modal `<60 s` inner-loop across requested packages and layers.
-
-    Callable API designed for direct 5-line integration into `scripts/benchmark_hardest.py`
-    and `make bench-dev PKG=<pkg>`.
-    """
+    """Run the Tri-Modal `<60 s` inner-loop across requested packages and layers."""
     t_start = time.perf_counter()
     pkg_list = _parse_packages(packages)
     layer_tuple = _parse_csv_layers(layers)
-    if str(track).strip().lower() not in VALID_TRACKS:
-        raise ValueError(f"Unsupported track {track!r}; expected one of {VALID_TRACKS}")
+    norm_track = normalize_kl_track(track)
     if str(isolation).strip().lower() not in VALID_ISOLATION_MODES:
         raise ValueError(f"Unsupported isolation {isolation!r}; expected one of {VALID_ISOLATION_MODES}")
     if str(triage_order).strip().lower() not in VALID_TRIAGE_ORDERS:
@@ -1814,7 +2863,7 @@ def run_dev_loop(
                 _synthetic_dry_run_package(
                     pkg,
                     layers=layer_tuple,
-                    track=track,
+                    track=norm_track,
                     isolation_mode=iso_mode,
                     triage_order=triage_order,
                     host_info=host_info,
@@ -1823,23 +2872,25 @@ def run_dev_loop(
                     seed=seed,
                     long_ctx=long_ctx,
                     stock_cache_key=stock_cache_key,
+                    refresh_stock_baseline=refresh_stock_baseline,
                     local_cache_dir=stock_cache_dir,
                     committed_baselines_dir=committed_baselines_dir,
                 )
             )
             continue
 
-        # Live hardware run serialized under shared gpu_validation_lock.
         t_pkg = time.perf_counter()
         budget_sec = resolve_budget_sec(iso_mode)
         layer_reports: dict[str, Any] = {}
+        swap_info_captured: Any = None
         with gpu_validation_lock(label=f"dev_loop:{pkg}", use_queue=bool(use_queue), est_sec=budget_sec) as swap_info:
+            swap_info_captured = swap_info
             if iso_mode == "isolated" and engine_factory is None:
                 for lyr in layer_tuple:
                     layer_reports[lyr] = _run_isolated_layer_subprocess(
                         pkg,
                         lyr,
-                        track=track,
+                        track=norm_track,
                         triage_order=triage_order,
                         lock_path=eff_lock_path,
                         ref_dir=eff_ref_dir,
@@ -1847,8 +2898,13 @@ def run_dev_loop(
                         host_mem_gb=eff_mem_gb,
                         long_ctx=long_ctx,
                         seed=seed,
+                        stock_cache_key=stock_cache_key,
+                        refresh_stock_baseline=refresh_stock_baseline,
+                        public_python=public_python,
+                        pplx_mlx_path=pplx_mlx_path,
                         stock_cache_dir=stock_cache_dir,
                         committed_baselines_dir=committed_baselines_dir,
+                        advisory_gates=advisory_gates,
                     )
             else:
                 factory = engine_factory if engine_factory is not None else _load_live_engine
@@ -1858,7 +2914,7 @@ def run_dev_loop(
                         layer_reports["A"] = _run_layer_a_live(
                             pkg,
                             engine,
-                            track=track,
+                            track=norm_track,
                             lock_doc=lock_doc,
                             lock_sha=lock_sha,
                             ref_dir=eff_ref_dir,
@@ -1883,8 +2939,10 @@ def run_dev_loop(
                             lock_doc=lock_doc,
                             seed=seed,
                             stock_cache_key=stock_cache_key,
+                            refresh_stock_baseline=refresh_stock_baseline,
                             local_cache_dir=stock_cache_dir,
                             committed_baselines_dir=committed_baselines_dir,
+                            dataset_loader=dataset_loader,
                         )
                         _clear_mlx_cache()
                 finally:
@@ -1897,6 +2955,8 @@ def run_dev_loop(
             overall = "KILL"
         elif "TRIAGE_ONLY" in verdicts:
             overall = "TRIAGE_ONLY"
+        elif "NO_BASELINE" in verdicts:
+            overall = "NO_BASELINE"
         elif "WARN" in verdicts:
             overall = "WARN"
         elif "CAPTURED_REF" in verdicts and all(v in ("CAPTURED_REF", "PASS") for v in verdicts):
@@ -1915,9 +2975,9 @@ def run_dev_loop(
                 "budget_sec": budget_sec,
                 "wall_sec": wall_sec,
                 "within_budget": wall_sec <= budget_sec,
-                "swap_delta_mib": round(float(swap_info.swap_delta_mib), 2) if swap_info is not None else 0.0,
+                "swap_delta_mib": _extract_swap_delta_mib(swap_info_captured),
                 "lock_sha256": lock_sha,
-                "track": track,
+                "track": norm_track,
                 "triage_order": triage_order,
                 "gating": triage_order == "exchangeable",
                 "triage_only": triage_order != "exchangeable",
@@ -1931,6 +2991,8 @@ def run_dev_loop(
         final_verdict = "KILL"
     elif "TRIAGE_ONLY" in pkg_verdicts:
         final_verdict = "TRIAGE_ONLY"
+    elif "NO_BASELINE" in pkg_verdicts:
+        final_verdict = "NO_BASELINE"
     elif "WARN" in pkg_verdicts:
         final_verdict = "WARN"
     elif "CAPTURED_REF" in pkg_verdicts:
@@ -1942,13 +3004,15 @@ def run_dev_loop(
         "schema_version": "dev_loop_receipt.v1",
         "generated_at_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
         "dry_run": bool(dry_run),
+        "advisory_gates": bool(advisory_gates),
         "layers": list(layer_tuple),
-        "track": track,
+        "track": norm_track,
         "isolation_requested": isolation,
         "triage_order": triage_order,
         "gating": triage_order == "exchangeable",
         "triage_only": triage_order != "exchangeable",
         "use_queue": bool(use_queue),
+        "refresh_stock_baseline": bool(refresh_stock_baseline),
         "lockfile": str(eff_lock_path.name),
         "lock_sha256": lock_sha,
         "host": host_info,
@@ -1956,11 +3020,20 @@ def run_dev_loop(
         "verdict": final_verdict,
         "packages": pkg_reports,
     }
+    if public_python is not None:
+        receipt["public_python"] = str(public_python)
+    if pplx_mlx_path is not None:
+        receipt["pplx_mlx_path"] = str(pplx_mlx_path)
 
     if output is not None:
         out_path = Path(output).expanduser().resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(receipt, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+
+    if markdown_out is not None:
+        md_path = Path(markdown_out).expanduser().resolve()
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render_dev_loop_markdown(receipt), encoding="utf-8")
 
     return receipt
 
@@ -1998,14 +3071,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--layers",
+        "--dev-layers",
+        dest="layers",
         default="A,B,C",
         help="Comma-separated subset of A,B,C (default: A,B,C).",
     )
     p.add_argument(
         "--track",
-        choices=VALID_TRACKS,
+        "--kl-track",
+        dest="track",
+        choices=tuple(sorted(TRACK_ALIASES.keys())),
         default="kernel_parity",
-        help="Calibrated Stage-1 Layer-A KL threshold track (default: kernel_parity).",
+        help="Calibrated Stage-1 Layer-A KL track: kernel|kernel_parity|quant|quantization|auto.",
     )
     p.add_argument(
         "--isolation",
@@ -2022,9 +3099,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lockfile", default=None, help="Path to dev_loop_canaries.lock.json.")
     p.add_argument("--ref-dir", default=None, help="Directory for Layer-A reference logits/embeddings.")
     p.add_argument("--capture-ref", action="store_true", help="Capture and persist Layer-A reference artifacts.")
+    p.add_argument("--stock-cache-key", default=None, help="Explicit 64-char SHA-256 stock_cache key.")
+    p.add_argument(
+        "--refresh-stock-baseline",
+        action="store_true",
+        default=False,
+        help="Bypass offline stock_cache lookup and report cache refresh state.",
+    )
+    p.add_argument("--public-python", default=None, help="Optional public baseline Python path (Wave 2D parity).")
+    p.add_argument("--pplx-mlx-path", default=None, help="Optional pplx-context-mlx checkout path (Wave 2D parity).")
     p.add_argument("--stock-cache-dir", default=None, help="Override local stock_cache directory.")
     p.add_argument("--committed-baselines-dir", default=None, help="Override committed baselines directory.")
-    p.add_argument("--host-mem-gb", type=float, default=None, help="Override detected host RAM (GB).")
+    p.add_argument("--host-mem-gb", type=float, default=None, help="Override detected host RAM (GiB).")
     p.add_argument("--long-ctx", type=int, default=None, help="Override Layer-B long-context prompt length (8192/16384).")
     p.add_argument(
         "--use-queue",
@@ -2033,18 +3119,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Opt into SJF GPU queue inside gpu_validation_lock (default: False).",
     )
     p.add_argument(
+        "--advisory-gates",
+        action="store_true",
+        default=False,
+        help="Record gate verdicts without failing process exit code on KILL.",
+    )
+    p.add_argument(
         "--dry-run",
         action="store_true",
         help="Run end-to-end CPU dry-run with zero MLX imports and zero model downloads.",
     )
     p.add_argument("--seed", type=int, default=20261209, help="Deterministic stratification seed.")
-    p.add_argument("--output", default=None, help="Optional JSON receipt output path.")
+    p.add_argument("--output", "--json-out", dest="output", default=None, help="Optional JSON receipt output path.")
+    p.add_argument("--markdown-out", default=None, help="Optional Markdown summary report output path.")
     p.add_argument("--json", dest="emit_json", action="store_true", help="Emit full JSON receipt to stdout.")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint returning `0` on PASS/WARN/DRY-RUN/TRIAGE_ONLY, `2` on KILL."""
+    """CLI entrypoint returning `0` on PASS/WARN/DRY-RUN/TRIAGE_ONLY/advisory, `2` on KILL."""
     args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
     receipt = run_dev_loop(
         packages=args.packages,
@@ -2055,20 +3148,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         lockfile=args.lockfile,
         ref_dir=args.ref_dir,
         capture_ref=bool(args.capture_ref),
+        stock_cache_key=args.stock_cache_key,
+        refresh_stock_baseline=bool(args.refresh_stock_baseline),
+        public_python=args.public_python,
+        pplx_mlx_path=args.pplx_mlx_path,
         stock_cache_dir=args.stock_cache_dir,
         committed_baselines_dir=args.committed_baselines_dir,
         host_mem_gb=args.host_mem_gb,
         long_ctx=args.long_ctx,
         use_queue=bool(args.use_queue),
         dry_run=bool(args.dry_run),
+        advisory_gates=bool(args.advisory_gates),
         seed=int(args.seed),
         output=args.output,
+        markdown_out=args.markdown_out,
     )
     if args.emit_json:
         print(json.dumps(receipt, indent=2))
     else:
         print(format_terminal_summary(receipt))
-    return 2 if receipt.get("verdict") == "KILL" else 0
+    if receipt.get("verdict") == "KILL" and not args.advisory_gates:
+        return 2
+    return 0
 
 
 __all__ = [
@@ -2080,11 +3181,15 @@ __all__ = [
     "DEV_LOOP_LARGE_MODEL_PACKAGES",
     "DEV_LOOP_LLM_PACKAGES",
     "DEV_LOOP_OCR_PACKAGES",
+    "GIB_TO_DECIMAL_GB",
     "KLGateThresholds",
     "LARGE_MODEL_ISOLATION_MEM_THRESHOLD_GB",
     "LAYER_A_TRACK_THRESHOLDS",
+    "LIVE_ENGINE_REGISTRY",
     "SUPPORTED_DEV_LOOP_PACKAGES",
+    "SUPPORTED_DEV_LOOP_PACKAGE_SET",
     "TARGET_BUDGET_SEC",
+    "TRACK_ALIASES",
     "VALID_ISOLATION_MODES",
     "VALID_LAYERS",
     "VALID_TRACKS",
@@ -2108,9 +3213,13 @@ __all__ = [
     "lookup_offline_stock_baseline",
     "main",
     "measure_peak_memory",
+    "normalize_kl_track",
+    "render_dev_loop_markdown",
     "resolve_budget_sec",
     "resolve_isolation_mode",
     "resolve_kl_thresholds",
+    "resolve_layer_b_mem_fraction",
+    "resolve_live_engine_class",
     "run_dev_loop",
     "save_layer_a_reference",
 ]
