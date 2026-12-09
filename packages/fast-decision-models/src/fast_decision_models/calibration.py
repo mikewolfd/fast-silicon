@@ -230,6 +230,344 @@ def fit_multiclass_temperature(
     return float(best_t)
 
 
+def _normalize_logp_rows(
+    probs_or_logp: Any,
+    *,
+    from_probs: bool,
+    eps: float,
+) -> tuple[list[np.ndarray], bool]:
+    """Normalize rectangular 2D `[N, K]` or ragged `Sequence[Sequence[float]]` inputs to float64 logp rows."""
+    np = _np()
+    if isinstance(probs_or_logp, np.ndarray):
+        arr = np.asarray(probs_or_logp, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] < 2:
+            raise ValueError(f"Expected non-empty 2D [N, K>=2] multiclass inputs, got shape={arr.shape}")
+        if from_probs:
+            arr = check_probability_validity(arr, eps=eps)
+            logp_mat = np.log(np.clip(arr, float(eps), 1.0))
+        else:
+            if not bool(np.all(np.isfinite(arr))):
+                raise ValueError("Multiclass logits/logp contain NaN or Inf.")
+            logp_mat = arr
+        return [logp_mat[i] for i in range(logp_mat.shape[0])], True
+
+    raw_rows = list(probs_or_logp)
+    if not raw_rows:
+        raise ValueError("Cannot fit or apply multiclass temperature on empty data.")
+    rows: list[np.ndarray] = []
+    k_set: set[int] = set()
+    for row in raw_rows:
+        vec = np.asarray(row, dtype=np.float64)
+        if vec.ndim != 1 or vec.size < 2:
+            raise ValueError(f"Expected 1D row with K>=2 options, got shape={vec.shape}")
+        if from_probs:
+            vec = check_probability_validity(vec, eps=eps)
+            logp_row = np.log(np.clip(vec, float(eps), 1.0))
+        else:
+            if not bool(np.all(np.isfinite(vec))):
+                raise ValueError("Multiclass logits/logp contain NaN or Inf.")
+            logp_row = vec
+        rows.append(logp_row)
+        k_set.add(int(vec.size))
+    return rows, len(k_set) == 1
+
+
+def _normalize_soft_target_rows(
+    targets: Any,
+    row_ks: Sequence[int],
+    *,
+    hard_labels: Any = None,
+    soft_weight: float = 1.0,
+    eps: float = 1e-12,
+) -> list[np.ndarray]:
+    """Normalize hard labels (`[N]`), soft distributions (`[N, K_i]`), or blended targets to simplex rows."""
+    np = _np()
+    n = len(row_ks)
+    w_soft = float(soft_weight)
+    if not math.isfinite(w_soft) or w_soft < 0.0 or w_soft > 1.0:
+        raise ValueError(f"Expected finite soft_weight in [0, 1], got {soft_weight}")
+
+    def _one_hot_rows(raw_lbls: Any) -> list[np.ndarray]:
+        lbl = np.asarray(raw_lbls, dtype=np.int64).reshape(-1)
+        if lbl.shape[0] != n:
+            raise ValueError(f"Shape mismatch: hard_labels={lbl.shape[0]} vs N={n}")
+        out_oh: list[np.ndarray] = []
+        for i, k_i in enumerate(row_ks):
+            cls_i = int(lbl[i])
+            if cls_i < 0 or cls_i >= k_i:
+                raise ValueError(f"Class label {cls_i} out of bounds for row {i} with K={k_i}")
+            v = np.zeros((k_i,), dtype=np.float64)
+            v[cls_i] = 1.0
+            out_oh.append(v)
+        return out_oh
+
+    if targets is None:
+        if hard_labels is None:
+            raise ValueError("Must provide targets or hard_labels.")
+        return _one_hot_rows(hard_labels)
+
+    # Detect 1D integer hard labels passed directly as `targets`
+    is_1d_hard = False
+    if isinstance(targets, np.ndarray):
+        if targets.ndim == 1:
+            is_1d_hard = True
+    else:
+        t_seq = list(targets)
+        if len(t_seq) != n:
+            raise ValueError(f"Shape mismatch: targets={len(t_seq)} vs N={n}")
+        if t_seq and isinstance(t_seq[0], (int, np.integer)) and not isinstance(t_seq[0], bool):
+            is_1d_hard = True
+        targets = t_seq
+
+    if is_1d_hard:
+        if hard_labels is not None:
+            raise ValueError("Cannot pass both 1D hard targets and explicit hard_labels.")
+        return _one_hot_rows(targets)
+
+    # Soft probability distributions (2D array or ragged sequence of 1D probability vectors)
+    if isinstance(targets, np.ndarray):
+        if targets.ndim != 2 or targets.shape[0] != n:
+            raise ValueError(f"Shape mismatch: targets={targets.shape} vs N={n}")
+        soft_rows = [check_probability_validity(targets[i], eps=eps) for i in range(n)]
+    else:
+        soft_rows = [check_probability_validity(row, eps=eps) for row in targets]
+    for i, (s_row, k_i) in enumerate(zip(soft_rows, row_ks, strict=True)):
+        if s_row.ndim != 1 or s_row.size != k_i:
+            raise ValueError(f"Target width mismatch at row {i}: expected K={k_i}, got shape={s_row.shape}")
+
+    if hard_labels is not None and w_soft < 1.0:
+        oh_rows = _one_hot_rows(hard_labels)
+        if w_soft == 0.0:
+            return oh_rows
+        return [w_soft * s_row + (1.0 - w_soft) * h_row for s_row, h_row in zip(soft_rows, oh_rows, strict=True)]
+    return soft_rows
+
+
+def _optimize_log_temperature_rows(
+    logp_rows: Sequence[np.ndarray],
+    target_rows: Sequence[np.ndarray],
+    *,
+    is_rect: bool,
+    t_min: float,
+    t_max: float,
+    num_grid: int,
+) -> float:
+    """Minimize soft cross-entropy over `[t_min, t_max]` via log-grid + golden-section search in log(T)."""
+    np = _np()
+    t_lo = float(t_min)
+    t_hi = float(t_max)
+    if t_lo <= 0.0 or not math.isfinite(t_lo) or not math.isfinite(t_hi) or t_hi < t_lo:
+        raise ValueError(f"Expected positive finite temperature bounds t_min <= t_max, got [{t_min}, {t_max}]")
+    if not logp_rows:
+        raise ValueError("Cannot fit temperature on empty data.")
+    if t_hi == t_lo:
+        return t_lo
+
+    if is_rect:
+        logp_mat = np.stack(logp_rows, axis=0)
+        tgt_mat = np.stack(target_rows, axis=0)
+
+        def _loss_for_t(cand_t: float) -> float:
+            sc = logp_mat / cand_t
+            m = np.max(sc, axis=1, keepdims=True)
+            lse = m + np.log(np.sum(np.exp(sc - m), axis=1, keepdims=True))
+            return float(-np.mean(np.sum(tgt_mat * (sc - lse), axis=1)))
+    else:
+        n_rows = float(len(logp_rows))
+
+        def _loss_for_t(cand_t: float) -> float:
+            inv_t = 1.0 / cand_t
+            total = 0.0
+            for z_row, y_row in zip(logp_rows, target_rows, strict=True):
+                sc = z_row * inv_t
+                m = float(np.max(sc))
+                lse = m + math.log(float(np.sum(np.exp(sc - m))))
+                total -= float(np.dot(y_row, sc - lse))
+            return total / n_rows
+
+    grid = np.geomspace(t_lo, t_hi, max(5, int(num_grid)))
+    losses = [_loss_for_t(float(cand_t)) for cand_t in grid]
+    best_idx = int(np.argmin(np.asarray(losses, dtype=np.float64)))
+    left_t = float(grid[max(0, best_idx - 1)])
+    right_t = float(grid[min(len(grid) - 1, best_idx + 1)])
+
+    a = math.log(left_t)
+    b = math.log(right_t)
+    phi = 0.5 * (math.sqrt(5.0) - 1.0)
+    c = b - phi * (b - a)
+    d = a + phi * (b - a)
+    fc = _loss_for_t(math.exp(c))
+    fd = _loss_for_t(math.exp(d))
+    for _ in range(40):
+        if abs(b - a) < 1e-8:
+            break
+        if fc < fd:
+            b = d
+            d = c
+            fd = fc
+            c = b - phi * (b - a)
+            fc = _loss_for_t(math.exp(c))
+        else:
+            a = c
+            c = d
+            fc = fd
+            d = a + phi * (b - a)
+            fd = _loss_for_t(math.exp(d))
+
+    best_t = min(t_hi, max(t_lo, math.exp(0.5 * (a + b))))
+    if losses[best_idx] < _loss_for_t(best_t):
+        return float(grid[best_idx])
+    return float(best_t)
+
+
+def fit_soft_multiclass_temperature(
+    probs_or_logp: Any,
+    targets: Any,
+    *,
+    from_probs: bool = True,
+    hard_labels: Any = None,
+    soft_weight: float = 1.0,
+    t_min: float = 0.05,
+    t_max: float = 20.0,
+    num_grid: int = 81,
+    eps: float = 1e-30,
+) -> float:
+    """Fit positive temperature minimizing soft/hard/blended cross-entropy over `[t_min, t_max]` (pure NumPy).
+
+    Accepts rectangular 2D `[N, K]` arrays or ragged sequences of variable-`K` rows, and either 2D/ragged
+    soft teacher probability distributions `P*` or 1D integer hard class indices (plus optional
+    `soft_weight * soft + (1 - soft_weight) * one_hot(hard_labels)` blending).
+    """
+    logp_rows, is_rect = _normalize_logp_rows(probs_or_logp, from_probs=from_probs, eps=eps)
+    target_rows = _normalize_soft_target_rows(
+        targets,
+        [int(r.size) for r in logp_rows],
+        hard_labels=hard_labels,
+        soft_weight=soft_weight,
+    )
+    return _optimize_log_temperature_rows(
+        logp_rows,
+        target_rows,
+        is_rect=is_rect,
+        t_min=t_min,
+        t_max=t_max,
+        num_grid=num_grid,
+    )
+
+
+def fit_two_level_temperature(
+    probs_or_logp: Any,
+    targets: Any,
+    qtypes: Sequence[str],
+    *,
+    from_probs: bool = True,
+    hard_labels: Any = None,
+    soft_weight: float = 1.0,
+    t_head_bounds: tuple[float, float] = (0.05, 20.0),
+    t_type_bounds: tuple[float, float] = (0.5, 5.0),
+    min_type_samples: int = 10,
+    num_grid: int = 81,
+    eps: float = 1e-30,
+) -> tuple[float, dict[str, float], dict[str, float]]:
+    """Fit two-level soft-label temperature calibration (`arXiv:2611.15592` Sec. 3.5 Eq. 7).
+
+    Stage 1 fits global `t_head` in `t_head_bounds` (default `[0.05, 20.0]`) across all rows.
+    Stage 2 holds `t_head` fixed and fits per-type relative multipliers `t_tau` in `t_type_bounds`
+    (default `[0.5, 5.0]`) for every question type with at least `min_type_samples` rows (smaller
+    groups default to `1.0`). Returns `(t_head, type_multipliers, effective_temperatures)` where
+    `effective_temperatures[tau] = t_head * type_multipliers[tau]`.
+    """
+    logp_rows, is_rect = _normalize_logp_rows(probs_or_logp, from_probs=from_probs, eps=eps)
+    n = len(logp_rows)
+    qtype_list = [str(qt).strip() for qt in qtypes]
+    if len(qtype_list) != n:
+        raise ValueError(f"Shape mismatch: qtypes={len(qtype_list)} vs N={n}")
+    if any(not qt for qt in qtype_list):
+        raise ValueError("Expected non-empty question type keys in qtypes.")
+    min_n = max(1, int(min_type_samples))
+
+    target_rows = _normalize_soft_target_rows(
+        targets,
+        [int(r.size) for r in logp_rows],
+        hard_labels=hard_labels,
+        soft_weight=soft_weight,
+    )
+
+    t_head = _optimize_log_temperature_rows(
+        logp_rows,
+        target_rows,
+        is_rect=is_rect,
+        t_min=float(t_head_bounds[0]),
+        t_max=float(t_head_bounds[1]),
+        num_grid=num_grid,
+    )
+    scaled_rows = [r / t_head for r in logp_rows]
+
+    type_multipliers: dict[str, float] = {}
+    effective_temperatures: dict[str, float] = {}
+    for tau in sorted(set(qtype_list)):
+        idxs = [i for i, qt in enumerate(qtype_list) if qt == tau]
+        if len(idxs) >= min_n:
+            sub_logp = [scaled_rows[i] for i in idxs]
+            sub_tgt = [target_rows[i] for i in idxs]
+            sub_rect = len({int(r.size) for r in sub_logp}) == 1
+            t_tau = _optimize_log_temperature_rows(
+                sub_logp,
+                sub_tgt,
+                is_rect=sub_rect,
+                t_min=float(t_type_bounds[0]),
+                t_max=float(t_type_bounds[1]),
+                num_grid=num_grid,
+            )
+        else:
+            t_tau = 1.0
+        type_multipliers[tau] = float(t_tau)
+        effective_temperatures[tau] = float(t_head * t_tau)
+
+    return float(t_head), type_multipliers, effective_temperatures
+
+
+def apply_two_level_temperature(
+    probs_or_logp: Any,
+    qtypes: Sequence[str] | str,
+    t_head: float,
+    type_multipliers: Mapping[str, float] | None = None,
+    *,
+    from_probs: bool = True,
+    eps: float = 1e-30,
+) -> Any:
+    """Apply `softmax(z / (t_head * t_tau))` per question type with guaranteed `0` top-1 rank flips."""
+    np = _np()
+    th = float(t_head)
+    if th <= 0.0 or not math.isfinite(th):
+        raise ValueError(f"Expected positive finite t_head, got {t_head}")
+    mult_map: dict[str, float] = {}
+    if type_multipliers is not None:
+        for k, v in type_multipliers.items():
+            key = str(k).strip()
+            val = float(v)
+            if not key or val <= 0.0 or not math.isfinite(val):
+                raise ValueError(f"Expected positive finite type multiplier for {k!r}, got {v}")
+            mult_map[key] = val
+
+    if isinstance(qtypes, str):
+        eff_t = th * mult_map.get(qtypes.strip(), 1.0)
+        return apply_multiclass_temperature(probs_or_logp, eff_t, from_probs=from_probs, eps=eps)
+
+    qtype_list = [str(qt).strip() for qt in qtypes]
+    logp_rows, is_rect = _normalize_logp_rows(probs_or_logp, from_probs=from_probs, eps=eps)
+    if len(qtype_list) != len(logp_rows):
+        raise ValueError(f"Shape mismatch: qtypes={len(qtype_list)} vs N={len(logp_rows)}")
+
+    out_rows = [
+        apply_multiclass_temperature(row, th * mult_map.get(qt, 1.0), from_probs=False, eps=eps)
+        for row, qt in zip(logp_rows, qtype_list, strict=True)
+    ]
+    if is_rect:
+        return np.stack(out_rows, axis=0)
+    return out_rows
+
+
 def _sweep_binary_threshold(
     scores_in: Any,
     y_bin_in: Any,
@@ -608,6 +946,7 @@ class CalibrationProfile:
     platt_a: float = 1.0
     platt_b: float = 0.0
     temperature: float = 1.0
+    type_temperatures: Mapping[str, float] | None = field(default=None, hash=False)
     oos_index: int | None = None
     oos_threshold: float | None = None
     threshold: float | None = None
@@ -627,6 +966,14 @@ class CalibrationProfile:
             raise ValueError(f"Unsupported calibration method {self.method!r}")
         if self.method == "temperature" and (self.temperature <= 0.0 or not math.isfinite(self.temperature)):
             raise ValueError(f"Expected positive finite temperature, got {self.temperature}")
+        if self.type_temperatures is not None:
+            for q_key, t_val in self.type_temperatures.items():
+                key_s = str(q_key).strip()
+                tf = float(t_val)
+                if not key_s or tf <= 0.0 or not math.isfinite(tf):
+                    raise ValueError(
+                        f"Expected positive finite type temperature for {q_key!r}, got {t_val}"
+                    )
         if self.oos_index is not None and int(self.oos_index) < 0:
             raise ValueError(f"Expected non-negative oos_index, got {self.oos_index}")
         if self.oos_threshold is not None:
@@ -723,10 +1070,20 @@ class CalibrationProfile:
         reason = self._band_reason(lead, 0.0, band, margin=lead_margin) or ("tie" if lead == 0 else None)
         return self._decision(best, reason, evidence)
 
-    def apply(self, values: Any, *, from_probs: bool = True) -> np.ndarray:
+    def resolve_type_temperature(self, qtype: str | None = None) -> float:
+        """Resolve effective temperature for `qtype`, falling back cleanly to `self.temperature`."""
+        if qtype is not None and self.type_temperatures is not None:
+            key = str(qtype).strip()
+            if key in self.type_temperatures:
+                return float(self.type_temperatures[key])
+        return float(self.temperature)
+
+    def apply(self, values: Any, *, from_probs: bool = True, qtype: str | None = None) -> np.ndarray:
         if self.method == "platt":
             return apply_platt_scaling(values, self.platt_a, self.platt_b, from_probs=from_probs)
-        return apply_multiclass_temperature(values, self.temperature, from_probs=from_probs)
+        return apply_multiclass_temperature(
+            values, self.resolve_type_temperature(qtype), from_probs=from_probs
+        )
 
     def predict_oos(self, values: Any, *, from_probs: bool = True) -> np.ndarray:
         """Apply calibration and evaluate the calibrated OOS decision rule."""
@@ -761,6 +1118,10 @@ class CalibrationProfile:
             "platt_b": float(self.platt_b),
             "temperature": float(self.temperature),
         }
+        if self.type_temperatures is not None:
+            payload["type_temperatures"] = {
+                str(k).strip(): float(v) for k, v in self.type_temperatures.items()
+            }
         if self.oos_index is not None:
             payload["oos_index"] = int(self.oos_index)
         if self.oos_threshold is not None:
@@ -776,6 +1137,14 @@ class CalibrationProfile:
     def from_dict(cls, raw: Mapping[str, Any]) -> "CalibrationProfile":
         raw_idx = raw.get("oos_index")
         raw_tau = raw.get("oos_threshold")
+        raw_type_temps = raw.get("type_temperatures")
+        if raw_type_temps is not None and not isinstance(raw_type_temps, Mapping):
+            raise ValueError(f"Expected mapping for type_temperatures, got {type(raw_type_temps).__name__}")
+        type_temps = (
+            {str(k).strip(): float(v) for k, v in raw_type_temps.items()}
+            if raw_type_temps is not None
+            else None
+        )
         decision_fields = {key: raw[key] for key in _DECISION_FIELDS if key in raw}
         if decision_fields.keys() == {"threshold"} and raw.get("decision_profile_version") != 1:
             decision_fields.clear()
@@ -788,6 +1157,7 @@ class CalibrationProfile:
             platt_a=float(raw.get("platt_a", 1.0)),
             platt_b=float(raw.get("platt_b", 0.0)),
             temperature=float(raw.get("temperature", 1.0)),
+            type_temperatures=type_temps,
             oos_index=int(raw_idx) if raw_idx is not None else None,
             oos_threshold=float(raw_tau) if raw_tau is not None else None,
             **decision_fields,
@@ -1392,6 +1762,7 @@ __all__ = [
     "apply_multiclass_temperature",
     "apply_oos_decision",
     "apply_platt_scaling",
+    "apply_two_level_temperature",
     "check_probability_validity",
     "fit_calibrated_profile",
     "fit_conformal_margin",
@@ -1401,5 +1772,7 @@ __all__ = [
     "fit_oos_threshold",
     "fit_platt_scaling",
     "fit_score_threshold",
+    "fit_soft_multiclass_temperature",
+    "fit_two_level_temperature",
     "stratified_kfold_indices",
 ]

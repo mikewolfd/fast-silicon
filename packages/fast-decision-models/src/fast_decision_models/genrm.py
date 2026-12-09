@@ -38,6 +38,13 @@ BEST_OF_K_GENRM_SYSTEM = (
     "and direct helpful focus."
 )
 
+RERANK_CHOICE_GENRM_SYSTEM = (
+    "You are a precision multi-document reranker. "
+    "Given a user query and labeled candidate passages (preserving each candidate's document header and surrounding context), "
+    "select the single uppercase option letter that best answers or provides direct evidence for the query."
+)
+_RERANK_CHOICE_NONE_TEXT = "None of the candidates adequately answers the query."
+
 DEFAULT_YES_VARIANTS: tuple[str, ...] = (" Yes", " yes", "Yes", "yes")
 DEFAULT_NO_VARIANTS: tuple[str, ...] = (" No", " no", "No", "no")
 _VERDICT_SUFFIX = "Faithful (Yes or No):"
@@ -208,6 +215,16 @@ class GenRMBestOfKResult:
     abstain_reason: str | None = None
 
 
+@dataclass(frozen=True)
+class GenRMChoiceRerankResult:
+    """Result from :meth:`GenRMScorer.rerank_passages_choice`."""
+
+    scores: list[float]
+    ranked_indices: list[int]
+    none_prob: float | None = None
+    fwd_rev_top1_agree: bool | None = None
+
+
 def truncate_balanced(text: str, max_chars: int) -> str:
     """Truncate text preserving 65% head and 35% tail when exceeding ``max_chars``."""
     s = str(text or "")
@@ -355,6 +372,116 @@ def format_pairwise_prompt(
         max_prompt_chars=max_prompt_chars,
         max_cand_chars=max_cand_chars,
     )
+
+
+def _rerank_choice_labels(
+    num_candidates: int,
+    *,
+    include_none: bool,
+) -> tuple[tuple[str, ...], str | None]:
+    """Return strictly uppercase ``A..H`` candidate labels plus optional next uppercase ``None`` label."""
+    if isinstance(num_candidates, bool) or int(num_candidates) < 2 or int(num_candidates) > 8:
+        raise ValueError(f"candidates length must be in [2, 8], got {num_candidates}")
+    k = int(num_candidates)
+    cand_labels = tuple(chr(ord("A") + i) for i in range(k))
+    none_label = chr(ord("A") + k) if include_none else None
+    return cand_labels, none_label
+
+
+def _format_rerank_candidate_text(
+    candidate: str | Mapping[str, Any],
+    *,
+    max_cand_chars: int,
+) -> str:
+    """Format a candidate string or context-bearing mapping while preserving headers and neighbors."""
+    if isinstance(candidate, Mapping):
+        doc_label = str(candidate.get("label") or candidate.get("id") or "").strip()
+        header = str(candidate.get("header") or "").strip()
+        prev_ctx = str(candidate.get("prev_text") or "").strip()
+        next_ctx = str(candidate.get("next_text") or "").strip()
+        passage = str(candidate.get("definition") or candidate.get("text") or "").strip()
+
+        if max_cand_chars > 0:
+            hdr_cap = max(120, max_cand_chars // 4)
+            nbr_cap = max(80, max_cand_chars // 6)
+            if len(header) > hdr_cap:
+                header = header[:hdr_cap].strip()
+            if len(prev_ctx) > nbr_cap:
+                prev_ctx = prev_ctx[-nbr_cap:].strip()
+            if len(next_ctx) > nbr_cap:
+                next_ctx = next_ctx[:nbr_cap].strip()
+            overhead = (
+                (len(doc_label) + 12 if doc_label else 0)
+                + (len(header) + 10 if header else 0)
+                + (len(prev_ctx) + 10 if prev_ctx else 0)
+                + (len(next_ctx) + 9 if next_ctx else 0)
+            )
+            passage_budget = max(max(120, max_cand_chars // 2), max_cand_chars - overhead)
+            passage = truncate_balanced(passage, passage_budget)
+
+        parts: list[str] = []
+        if doc_label:
+            parts.append(f"Document: {doc_label}")
+        if header and header != passage[: len(header)]:
+            parts.append(f"Header: {header}")
+        if prev_ctx:
+            parts.append(f"Before: {prev_ctx}")
+        parts.append(passage if passage else "(empty candidate)")
+        if next_ctx:
+            parts.append(f"After: {next_ctx}")
+        return "\n".join(parts)
+
+    body = truncate_balanced(str(candidate or "").strip(), max_cand_chars)
+    return body if body else "(empty candidate)"
+
+
+def format_rerank_choice_prompt(
+    query: str,
+    candidates: Sequence[str | Mapping[str, Any]],
+    *,
+    include_none: bool = True,
+    max_query_chars: int = 800,
+    max_cand_chars: int = 800,
+    rubric: str | None = None,
+) -> str:
+    """Format a 1-pass listwise choice reranking prompt with uppercase ``A..H`` (+ optional ``None``).
+
+    Uses a prompt-first shared-prefix layout: any shared ``rubric`` is placed strictly
+    before the varying ``[User Query]`` and candidate blocks so ``PrefixTree`` achieves
+    real prefix reuse across batched queries. Uppercase single-letter labels ``A..H`` (and
+    the next uppercase letter e.g. ``I`` when ``include_none=True``) are enforced per
+    ``fs-mh9c`` Part C to avoid symbol drops and digit tokenization splits.
+    """
+    if isinstance(candidates, (str, bytes)):
+        raise ValueError("candidates must be a sequence of 2..8 passages, not str/bytes")
+    cand_labels, none_label = _rerank_choice_labels(len(candidates), include_none=include_none)
+    q_txt = truncate_balanced(str(query or "").strip(), max_query_chars)
+
+    parts: list[str] = []
+    rubric_txt = str(rubric).strip() if rubric is not None else ""
+    if rubric_txt:
+        parts.append(f"[Reranking Rubric]\n{rubric_txt}\n[/Reranking Rubric]")
+
+    parts.append(f"[User Query]\n{q_txt}")
+
+    for lbl, cand in zip(cand_labels, candidates, strict=True):
+        body = _format_rerank_candidate_text(cand, max_cand_chars=max_cand_chars)
+        parts.append(f"[Option {lbl}]\n{body}\n[/Option {lbl}]")
+
+    if none_label is not None:
+        parts.append(f"[Option {none_label}]\n{_RERANK_CHOICE_NONE_TEXT}\n[/Option {none_label}]")
+        joined = ", ".join(cand_labels) + f", or {none_label} for None"
+    else:
+        joined = (
+            ", ".join(cand_labels[:-1]) + f", or {cand_labels[-1]}"
+            if len(cand_labels) > 2
+            else f"{cand_labels[0]} or {cand_labels[1]}"
+        )
+
+    parts.append(
+        f"Which single option ({joined}) best answers the query? Reply with one uppercase letter."
+    )
+    return "\n\n".join(parts)
 
 
 def _resolve_genrm_prefix_tree(
@@ -1588,6 +1715,149 @@ class GenRMScorer:
             )
         return results
 
+    def rerank_passages_choice(
+        self,
+        queries: Sequence[str],
+        candidate_lists: Sequence[Sequence[str | Mapping[str, Any]]],
+        *,
+        include_none: bool = True,
+        two_order: bool = False,
+        batch_size: int | None = None,
+        max_query_chars: int = 800,
+        max_cand_chars: int = 800,
+        system_prompt: str = RERANK_CHOICE_GENRM_SYSTEM,
+        verdict_suffix: str = "Answer:",
+        rubric: str | None = None,
+    ) -> list[GenRMChoiceRerankResult]:
+        """Rerank 2..8 candidates per query in 1 listwise choice pass (``A..H`` + optional ``None``).
+
+        Groups queries by candidate count ``K in 2..8`` so variable-``K`` batches use exact
+        uppercase option sets while uniform-``K`` batches execute in a single ``B > 8``
+        (``B = 16..32``) batched call through :meth:`score_choice_logprob`. When
+        ``two_order=True``, forward ``[0..K-1]`` and reversed ``[K-1..0]`` orders are scored
+        together in one combined batched call, candidate probabilities (and ``none_prob``)
+        are averaged across both orders, and ``fwd_rev_top1_agree`` records top-1 stability.
+
+        Note: Pointwise :meth:`score_yes_no_logprob` (``-max P(Yes)``) remains available when
+        strict ``>= 90%`` No-Gold abstention AUROC is the primary requirement.
+        """
+        if batch_size is not None and (isinstance(batch_size, bool) or int(batch_size) <= 0):
+            raise ValueError(f"batch_size must be positive, got {batch_size!r}")
+        if len(queries) != len(candidate_lists):
+            raise ValueError(
+                f"queries length ({len(queries)}) != candidate_lists length ({len(candidate_lists)})"
+            )
+        if not queries:
+            return []
+
+        n = len(queries)
+        eff_batch = self.batch_size if batch_size is None else int(batch_size)
+        results: list[GenRMChoiceRerankResult | None] = [None] * n
+        groups_by_k: dict[int, list[tuple[int, str, list[str | Mapping[str, Any]]]]] = {}
+
+        for qi, (raw_q, raw_cands) in enumerate(zip(queries, candidate_lists, strict=True)):
+            if isinstance(raw_cands, (str, bytes)) or not isinstance(raw_cands, Sequence):
+                raise ValueError(
+                    f"candidate_lists[{qi}] must be a sequence of candidates, got {type(raw_cands).__name__}"
+                )
+            cands = list(raw_cands)
+            k = len(cands)
+            if k > 8:
+                raise ValueError(
+                    f"candidate_lists[{qi}] has {k} candidates; choice reranking supports at most 8 (A..H)"
+                )
+            if k == 0:
+                results[qi] = GenRMChoiceRerankResult(
+                    scores=[],
+                    ranked_indices=[],
+                    none_prob=1.0 if include_none else None,
+                    fwd_rev_top1_agree=True if two_order else None,
+                )
+                continue
+            if k == 1:
+                results[qi] = GenRMChoiceRerankResult(
+                    scores=[1.0],
+                    ranked_indices=[0],
+                    none_prob=0.0 if include_none else None,
+                    fwd_rev_top1_agree=True if two_order else None,
+                )
+                continue
+            groups_by_k.setdefault(k, []).append((qi, str(raw_q or ""), cands))
+
+        for k, group_items in groups_by_k.items():
+            cand_labels, none_label = _rerank_choice_labels(k, include_none=include_none)
+            option_labels = (*cand_labels, none_label) if none_label is not None else cand_labels
+
+            prompts: list[str] = []
+            for _qi, q_txt, cands in group_items:
+                prompts.append(
+                    format_rerank_choice_prompt(
+                        q_txt,
+                        cands,
+                        include_none=include_none,
+                        max_query_chars=max_query_chars,
+                        max_cand_chars=max_cand_chars,
+                        rubric=rubric,
+                    )
+                )
+                if two_order:
+                    prompts.append(
+                        format_rerank_choice_prompt(
+                            q_txt,
+                            list(reversed(cands)),
+                            include_none=include_none,
+                            max_query_chars=max_query_chars,
+                            max_cand_chars=max_cand_chars,
+                            rubric=rubric,
+                        )
+                    )
+
+            probs_batch = self.score_choice_logprob(
+                prompts,
+                option_labels,
+                system_prompt=system_prompt,
+                verdict_suffix=verdict_suffix,
+                _batch_size=eff_batch,
+            )
+
+            for pos, (qi, _q_txt, _cands) in enumerate(group_items):
+                if two_order:
+                    row_fwd = probs_batch[2 * pos]
+                    row_rev = probs_batch[2 * pos + 1]
+                    fwd_scores = [float(x) for x in row_fwd[:k]]
+                    rev_scores = [float(x) for x in reversed(row_rev[:k])]
+                    scores = [0.5 * (a + b) for a, b in zip(fwd_scores, rev_scores, strict=True)]
+                    none_prob = (
+                        0.5 * (float(row_fwd[k]) + float(row_rev[k]))
+                        if include_none
+                        else None
+                    )
+                    fwd_top1 = int(
+                        np.argsort(-np.asarray(fwd_scores, dtype=np.float64), kind="mergesort")[0]
+                    )
+                    rev_top1 = int(
+                        np.argsort(-np.asarray(rev_scores, dtype=np.float64), kind="mergesort")[0]
+                    )
+                    agree: bool | None = fwd_top1 == rev_top1
+                else:
+                    row = probs_batch[pos]
+                    scores = [float(x) for x in row[:k]]
+                    none_prob = float(row[k]) if include_none else None
+                    agree = None
+
+                ranked_indices = [
+                    int(idx)
+                    for idx in np.argsort(-np.asarray(scores, dtype=np.float64), kind="mergesort").tolist()
+                ]
+                results[qi] = GenRMChoiceRerankResult(
+                    scores=scores,
+                    ranked_indices=ranked_indices,
+                    none_prob=none_prob,
+                    fwd_rev_top1_agree=agree,
+                )
+
+        return [res for res in results if res is not None]
+
     def shed_prefix_cache(self) -> int:
         """Drop all cached prefix chunks and snapshots from ``prefix_tree``."""
         if self.prefix_tree is None:
@@ -1619,14 +1889,17 @@ __all__ = [
     "DEFAULT_YES_VARIANTS",
     "GenRMBestOfKResult",
     "GenRMBinaryResult",
+    "GenRMChoiceRerankResult",
     "GenRMPairwiseResult",
     "GenRMScorer",
     "RAGTRUTH_GENRM_PROFILE",
     "RAGTRUTH_GENRM_SYSTEM",
+    "RERANK_CHOICE_GENRM_SYSTEM",
     "default_option_variants",
     "format_best_of_k_prompt",
     "format_pairwise_prompt",
     "format_ragtruth_prompt",
+    "format_rerank_choice_prompt",
     "load_ragtruth_profile",
     "logsumexp_group_probs",
     "resolve_option_token_groups",

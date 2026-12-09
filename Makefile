@@ -96,6 +96,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
 		packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
 		packages/fast-shared/tests/test_gpu_queue_cpu.py \
+		packages/fast-shared/tests/test_embedding_rank_cpu.py \
 		packages/fast-gpt-oss/tests/test_h1w7_nax_mxfp4_and_hydragen_cpu.py \
 		packages/fast-shared/tests/test_hutchinson_kkt_calibrator_cpu.py \
 		packages/fast-shared/tests/test_gptq_and_mixed_bit_calibrator_cpu.py \
@@ -106,6 +107,8 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_wave2_steals_cpu.py \
 		packages/fast-decision-models/tests/test_decision_models_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_scorer_cpu.py \
+		packages/fast-decision-models/tests/test_genrm_choice_rerank_cpu.py \
+		packages/fast-decision-models/tests/test_two_level_calibration_cpu.py \
 		packages/fast-decision-models/tests/test_reward_model_cpu.py \
 		packages/fast-decision-models/tests/test_calibration_cascade_cpu.py \
 		packages/fast-decision-models/tests/test_prefix_tree_cpu.py \
@@ -158,6 +161,8 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_per_doc_grammar.py \
 		packages/fast-gemma4/tests/test_packager_cpu.py \
 		packages/fast-gemma4/tests/test_tier1_cpu.py \
+		packages/fast-gemma4/tests/test_block_isolated_cpu.py \
+		packages/fast-gemma4/tests/test_playbook_compiler_cpu.py \
 		packages/fast-gemma4/tests/test_mpp_int8_cpu.py \
 		packages/fast-gemma4/tests/test_mtp_drafter_cpu.py \
 		packages/fast-gemma4/tests/test_fast_gemma4_vision_cpu.py \

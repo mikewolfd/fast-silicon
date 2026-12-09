@@ -228,8 +228,26 @@ def encode_kev_questions(
         for sp in spans:
             cursor += len(sp)
             ends.append(min(cursor - 1, len(br) - 2))
-        rows.append({"ids": br, "decide": len(br) - 1, "opts": ends, "k": len(opts)})
+        rows.append({"ids": br, "decide": len(br) - 1, "opts": ends, "k": len(opts), "type": t})
     return state_ids, rows
+
+
+def _normalize_type_temperatures(raw: Mapping[str, Any] | None) -> dict[str, float] | None:
+    """Validate optional per-type effective temperatures (`{qtype: T_eff > 0}`) or return None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Expected mapping for type_temperatures, got {type(raw).__name__}")
+    if not raw:
+        return None
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        key = str(k).strip()
+        val = float(v)
+        if not key or not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Expected positive finite type temperature for {k!r}, got {v}")
+        out[key] = val
+    return out
 
 
 def _parse_ver_tuple(ver_str: str) -> tuple[int, ...]:
@@ -1154,6 +1172,7 @@ class KevMlxBackend:
         tokenizer_path: Path | str | None = None,
         auto_prebuilt: bool = True,
         local_files_only: bool = False,
+        type_temperatures: Mapping[str, float] | None = None,
     ) -> None:
         import mlx.core as mx
         import numpy as np
@@ -1161,6 +1180,7 @@ class KevMlxBackend:
 
         self._mx = mx
         self._np = np
+        explicit_type_temps = _normalize_type_temperatures(type_temperatures)
         eff_variant = str(model_variant or self._DEFAULT_VARIANT).strip().lower()
         self.model_variant = "4b" if "4b" in eff_variant else "0.8b"
         self.profile = str(profile).strip().lower()
@@ -1315,6 +1335,10 @@ class KevMlxBackend:
                 if int(text_cfg.get("hidden_size", 1024)) >= 2048:
                     self.model_variant = "4b"
                 self.native_temperature = float(meta["native_temperature"])
+                meta_type_temps = _normalize_type_temperatures(meta.get("type_temperatures"))
+                self.type_temperatures: dict[str, float] | None = (
+                    explicit_type_temps if explicit_type_temps is not None else meta_type_temps
+                )
                 delimiters = meta.get("special_tokens", KEV_SPECIAL_TOKENS)
                 self.pad_id = int(meta["pad_id"])
 
@@ -1342,6 +1366,10 @@ class KevMlxBackend:
                 q_bits = int(self.quantization.get("bits", 8)) if isinstance(self.quantization, Mapping) else 16
                 self.quant_mode = f"w{q_bits}" if isinstance(self.quantization, Mapping) else "bf16"
                 self.native_temperature = float(dec_cfg.get("temperature", 2.3510958125672174))
+                meta_type_temps = _normalize_type_temperatures(dec_cfg.get("type_temperatures"))
+                self.type_temperatures = (
+                    explicit_type_temps if explicit_type_temps is not None else meta_type_temps
+                )
                 delimiters = dec_cfg.get("delimiters", KEV_SPECIAL_TOKENS)
                 self.pad_id = int(text_cfg.get("eos_token_id", 248044))
 
@@ -1443,6 +1471,23 @@ class KevMlxBackend:
             max_branch_tokens=self.max_branch,
         )
 
+    def resolve_branch_temperature(
+        self,
+        branch_type: str | None = None,
+        *,
+        temperature: float | None = None,
+    ) -> float:
+        """Resolve effective pointer temperature: explicit override > per-type map > `native_temperature`."""
+        if temperature is not None:
+            return float(temperature)
+        if branch_type is not None:
+            type_temps = getattr(self, "type_temperatures", None)
+            if type_temps is not None:
+                key = str(branch_type).strip()
+                if key in type_temps:
+                    return float(type_temps[key])
+        return float(self.native_temperature)
+
     def _pointer_logits_and_probs(
         self,
         h_row_f32: Any,
@@ -1450,13 +1495,14 @@ class KevMlxBackend:
         opt_indices: list[int],
         *,
         temperature: float | None = None,
+        branch_type: str | None = None,
     ) -> tuple[list[float], list[float]]:
         h_dec = h_row_f32[decide_idx]
         h_opt = h_row_f32[opt_indices]
         q_vec = h_dec @ self.q_w.T + self.q_b
         k_mat = h_opt @ self.k_w.T + self.k_b
         raw_z = [float(x) for x in ((k_mat @ q_vec) * self.ptr_scale).tolist()]
-        temp = self.native_temperature if temperature is None else float(temperature)
+        temp = self.resolve_branch_temperature(branch_type, temperature=temperature)
         probs = softmax_vec(raw_z, temp)
         return probs, raw_z
 
@@ -1467,6 +1513,7 @@ class KevMlxBackend:
         opts_list: Sequence[list[int]],
         *,
         temperature: float | None = None,
+        branch_types: Sequence[str | None] | None = None,
     ) -> list[tuple[list[float], list[float]]]:
         """Score `[decide, *opts]` on GPU in FP32, copying only `B * K_max` scalars to CPU."""
         mx = self._mx
@@ -1476,7 +1523,13 @@ class KevMlxBackend:
             mx.eval(h_mx)
             h_np = np.asarray(h_mx.astype(mx.float32))
             return [
-                self._pointer_logits_and_probs(h_np[ri], int(decide_indices[ri]), list(opts_list[ri]), temperature=temperature)
+                self._pointer_logits_and_probs(
+                    h_np[ri],
+                    int(decide_indices[ri]),
+                    list(opts_list[ri]),
+                    temperature=temperature,
+                    branch_type=(branch_types[ri] if branch_types is not None else None),
+                )
                 for ri in range(len(decide_indices))
             ]
 
@@ -1503,11 +1556,12 @@ class KevMlxBackend:
         mx.eval(raw_logits_mx)
         raw_np = np.asarray(raw_logits_mx)
 
-        temp = self.native_temperature if temperature is None else float(temperature)
         outs: list[tuple[list[float], list[float]]] = []
         for ri in range(B):
             k_i = len(opts_list[ri])
             raw_z = [float(x) for x in raw_np[ri, :k_i].tolist()]
+            b_type = branch_types[ri] if branch_types is not None else None
+            temp = self.resolve_branch_temperature(b_type, temperature=temperature)
             outs.append((softmax_vec(raw_z, temp), raw_z))
         return outs
 
@@ -1714,6 +1768,7 @@ class KevMlxBackend:
                     [int(r["decide"]) for r in sub_rows],
                     [list(r["opts"]) for r in sub_rows],
                     temperature=temperature,
+                    branch_types=[r.get("type") for r in sub_rows],
                 )
             )
         return doc_outs
@@ -1782,7 +1837,10 @@ class KevMlxBackend:
             )
             dec_shifted = [pad_lens[b_i] + wave[b_i][2] for b_i in range(B)]
             opts_shifted = [[pad_lens[b_i] + p for p in wave[b_i][3]] for b_i in range(B)]
-            scored = self._score_pointer_fp32(h_mx, dec_shifted, opts_shifted, temperature=temperature)
+            b_types = [encoded_all[e[0]][1][0].get("type") for e in wave]
+            scored = self._score_pointer_fp32(
+                h_mx, dec_shifted, opts_shifted, temperature=temperature, branch_types=b_types
+            )
             for b_i, (orig_i, *_rest) in enumerate(wave):
                 out_by_orig[orig_i] = [scored[b_i]]
             del h_mx
@@ -1863,6 +1921,7 @@ class KevMlxBackend:
                         [int(x[2]["decide"]) for x in flat_q],
                         [list(x[2]["opts"]) for x in flat_q],
                         temperature=temperature,
+                        branch_types=[x[2].get("type") for x in flat_q],
                     )
                     for qi_idx, (r_i, q_i, _) in enumerate(flat_q):
                         orig_i = sub[r_i][0]
@@ -1934,6 +1993,7 @@ class KevMlxBackend:
                 [x[4] for x in sub],
                 [x[5] for x in sub],
                 temperature=temperature,
+                branch_types=[encoded_all[x[0]][1][x[1]].get("type") for x in sub],
             )
             for r_i, (orig_i, q_i, *_rest) in enumerate(sub):
                 out_by_orig[orig_i][q_i] = scored[r_i]
@@ -2204,6 +2264,10 @@ class KevMlxBackend:
         br_chunk_lim = max(eff_b, self.max_branch_batch)
 
         encoded_all = [self.encode_questions(st, qs) for st, qs in items]
+        for (_st, qs), (_sids, rows) in zip(items, encoded_all):
+            for qdef, r in zip(qs, rows):
+                if "type" not in r and isinstance(qdef, Mapping) and qdef.get("type") is not None:
+                    r["type"] = str(qdef["type"])
         out_by_orig: list[list[tuple[list[float], list[float]]]] = [[] for _ in items]
         batched_lcp = bool(getattr(self, "_batched_lcp_enabled", False))
         supports_fused_1pass = bool(getattr(self.backbone, "_supports_stateless_fused_pass", False))
@@ -2469,6 +2533,7 @@ class KevMlxBackend:
                         [int(r["decide"]) for r in sub_rows],
                         [list(r["opts"]) for r in sub_rows],
                         temperature=temperature,
+                        branch_types=[r.get("type") for r in sub_rows],
                     )
                 )
 

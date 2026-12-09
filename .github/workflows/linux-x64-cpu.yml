@@ -210,6 +210,7 @@ jobs:
             packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
             packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
             packages/fast-shared/tests/test_gpu_queue_cpu.py \
+            packages/fast-shared/tests/test_embedding_rank_cpu.py \
             packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py
@@ -224,6 +225,7 @@ jobs:
             packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
             packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
             packages/fast-shared/tests/test_gpu_queue_cpu.py \
+            packages/fast-shared/tests/test_embedding_rank_cpu.py \
             packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
             packages/fast-shared/tests/test_vpack_v3_cpu.py \
             packages/fast-shared/tests/test_hybrid_rerank_cpu.py

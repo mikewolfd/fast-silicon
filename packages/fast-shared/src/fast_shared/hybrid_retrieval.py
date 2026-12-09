@@ -53,6 +53,8 @@ VALID_RETRIEVAL_MODES: frozenset[str] = frozenset(
 )
 FusionMode = Literal["rrf", "tmm_cc"]
 VALID_FUSION_MODES: frozenset[str] = frozenset({"rrf", "tmm_cc"})
+GenRMMode = Literal["pointwise", "choice"]
+VALID_GENRM_MODES: frozenset[str] = frozenset({"pointwise", "choice"})
 
 # High-frequency function words only; deliberately retains negation and modal terms
 # ("no", "not", "without", "unless", "shall", "must") that govern legal/argument polarity.
@@ -1331,16 +1333,27 @@ DEFAULT_GENRM_RERANK_SYSTEM = (
     "contains direct evidence, facts, rules, or clauses that answer, support, refute, or directly address the query."
 )
 
+DEFAULT_GENRM_CHOICE_RERANK_SYSTEM = (
+    "You are a precision multi-document reranker. "
+    "Given a user query and labeled candidate passages (preserving each candidate's document header and surrounding context), "
+    "select the single uppercase option letter that best answers or provides direct evidence for the query."
+)
+
 
 class GenRMRerankFusion:
     """Context-preserving Generative Reward Model candidate reranker via 1-pass calibrated logprobs.
 
-    Accepts a ``GenRMScorer`` (or compatible scorer implementing ``score_yes_no_logprob``),
-    a ``FastQwen3Engine`` (wrapped automatically in ``GenRMScorer``), a lazy ``scorer_factory``,
-    or a simple callable ``scorer(query, candidates) -> Sequence[float]``.
+    Accepts a ``GenRMScorer`` (or compatible scorer implementing ``score_yes_no_logprob`` /
+    ``rerank_passages_choice``), a ``FastQwen3Engine`` (wrapped automatically in ``GenRMScorer``),
+    a lazy ``scorer_factory``, or a simple callable ``scorer(query, candidates) -> Sequence[float]``.
 
-    Unlike isolated snippet scorers, ``GenRMRerankFusion`` preserves each candidate's document
-    header anchor plus preceding and following context around ``[TARGET PASSAGE]``.
+    Supports two scoring modes via ``genrm_mode``:
+      - ``"pointwise"`` (default): scores each candidate independently via ``score_yes_no_logprob``
+        preserving document header anchor plus preceding/following context around ``[TARGET PASSAGE]``.
+        Recommended when strict ``>= 90%`` No-Gold abstention AUROC (via ``-max P(Yes)``) is primary.
+      - ``"choice"`` (opt-in): scores up to ``K = 2..8`` candidates in a single listwise uppercase
+        ``A..H`` (+ optional null-anchor ``None``) pass via ``rerank_passages_choice``, with optional
+        two-order swap averaging (``two_order=True``) and full ``B > 8`` batching via ``rerank_batch``.
     """
 
     def __init__(
@@ -1358,14 +1371,34 @@ class GenRMRerankFusion:
         max_neighbor_chars: int = 300,
         high_confidence_threshold: float = 0.70,
         low_confidence_threshold: float = 0.35,
-        system_prompt: str = DEFAULT_GENRM_RERANK_SYSTEM,
-        verdict_suffix: str = "Relevant (Yes or No):",
+        system_prompt: str | None = None,
+        verdict_suffix: str | None = None,
         fallback_on_error: bool = False,
+        genrm_mode: GenRMMode = "pointwise",
+        include_none: bool = True,
+        two_order: bool = False,
+        batch_size: int | None = None,
+        max_choice_cand_chars: int | None = None,
+        rubric: str | None = None,
     ) -> None:
         if scorer is not None and scorer_factory is not None:
             raise ValueError("Provide at most one of `scorer` or `scorer_factory`")
         if scorer_factory is not None and not callable(scorer_factory):
             raise TypeError("`scorer_factory` must be callable")
+        if genrm_mode not in VALID_GENRM_MODES:
+            raise ValueError(
+                f"genrm_mode must be one of {sorted(VALID_GENRM_MODES)}, got {genrm_mode!r}"
+            )
+        if batch_size is not None:
+            _validate_positive_int(batch_size, "batch_size")
+        if max_choice_cand_chars is not None and (
+            isinstance(max_choice_cand_chars, (bool, np.bool_))
+            or not isinstance(max_choice_cand_chars, (int, np.integer))
+            or int(max_choice_cand_chars) < 0
+        ):
+            raise ValueError(
+                f"max_choice_cand_chars must be a non-negative integer, got {max_choice_cand_chars!r}"
+            )
         prior_w = _validate_finite_nonneg(prior_weight, "prior_weight")
         if prior_w > 1.0:
             raise ValueError(f"prior_weight must be in [0.0, 1.0], got {prior_weight!r}")
@@ -1381,6 +1414,15 @@ class GenRMRerankFusion:
         self._owns_scorer: bool = False
         self._lock = threading.Lock()
 
+        self.genrm_mode: GenRMMode = genrm_mode
+        self.include_none: bool = bool(include_none)
+        self.two_order: bool = bool(two_order)
+        self.batch_size: int | None = int(batch_size) if batch_size is not None else None
+        self.max_choice_cand_chars: int | None = (
+            int(max_choice_cand_chars) if max_choice_cand_chars is not None else None
+        )
+        self.rubric: str | None = str(rubric) if rubric is not None else None
+
         self.max_rerank: int = _validate_positive_int(max_rerank, "max_rerank")
         self.prior_weight: float = prior_w
         self.deduplicate_labels: bool = bool(deduplicate_labels)
@@ -1391,8 +1433,18 @@ class GenRMRerankFusion:
         self.max_neighbor_chars: int = max(0, int(max_neighbor_chars))
         self.high_confidence_threshold: float = hi_thr
         self.low_confidence_threshold: float = lo_thr
-        self.system_prompt: str = str(system_prompt)
-        self.verdict_suffix: str = str(verdict_suffix)
+        if system_prompt is None:
+            self.system_prompt: str = (
+                DEFAULT_GENRM_CHOICE_RERANK_SYSTEM
+                if genrm_mode == "choice"
+                else DEFAULT_GENRM_RERANK_SYSTEM
+            )
+        else:
+            self.system_prompt = str(system_prompt)
+        if verdict_suffix is None:
+            self.verdict_suffix: str = "Answer:" if genrm_mode == "choice" else "Relevant (Yes or No):"
+        else:
+            self.verdict_suffix = str(verdict_suffix)
         self.fallback_on_error: bool = bool(fallback_on_error)
 
     @property
@@ -1409,21 +1461,23 @@ class GenRMRerankFusion:
                 return sc
             if self._scorer_factory is not None:
                 created = self._scorer_factory()
-                sc = self._wrap_if_engine(created)
+                sc = self._wrap_if_engine(created, batch_size=self.batch_size)
                 self._scorer = sc
                 self._owns_scorer = True
                 return sc
             from fast_decision_models.genrm import GenRMScorer
 
-            sc = GenRMScorer(batch_size=8)
+            sc = GenRMScorer(batch_size=8 if self.batch_size is None else self.batch_size)
             self._scorer = sc
             self._owns_scorer = True
             return sc
 
     @staticmethod
-    def _wrap_if_engine(obj: Any) -> Any:
-        if callable(getattr(obj, "score_yes_no_logprob", None)) or (
-            callable(obj) and not hasattr(obj, "encode_chat")
+    def _wrap_if_engine(obj: Any, *, batch_size: int | None = None) -> Any:
+        if (
+            callable(getattr(obj, "score_yes_no_logprob", None))
+            or callable(getattr(obj, "rerank_passages_choice", None))
+            or (callable(obj) and not hasattr(obj, "encode_chat"))
         ):
             return obj
         tok = getattr(obj, "tokenizer", None)
@@ -1434,7 +1488,7 @@ class GenRMRerankFusion:
                 )
             from fast_decision_models.genrm import GenRMScorer
 
-            return GenRMScorer(engine=obj, batch_size=8)
+            return GenRMScorer(engine=obj, batch_size=8 if batch_size is None else batch_size)
         if tok is not None and hasattr(obj, "model"):
             raise TypeError(
                 f"GenRMRerankFusion engine wrapper requires tokenizer.encode_chat, got {type(obj).__name__!r}"
@@ -1449,6 +1503,27 @@ class GenRMRerankFusion:
         if score < self.low_confidence_threshold:
             return "low_confidence"
         return "disambiguate"
+
+    def _dedup_head_labels(self, head: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not self.deduplicate_labels or len(head) <= 1:
+            return list(head)
+        counts: dict[str, int] = {}
+        for c in head:
+            lbl = str(c.get("label") or c.get("id") or "document")
+            counts[lbl] = counts.get(lbl, 0) + 1
+        if not any(cnt > 1 for cnt in counts.values()):
+            return list(head)
+        prompt_head: list[dict[str, Any]] = []
+        for pos, c in enumerate(head):
+            lbl = str(c.get("label") or c.get("id") or "document")
+            if counts[lbl] > 1:
+                c_copy = dict(c)
+                suffix = c.get("doc_idx", c.get("id", pos))
+                c_copy["label"] = f"{lbl} [#{suffix}]"
+                prompt_head.append(c_copy)
+            else:
+                prompt_head.append(c)
+        return prompt_head
 
     def format_candidate_prompt(self, query: str, cand: Mapping[str, Any]) -> str:
         """Build a context-preserving verification prompt with document header and neighbors."""
@@ -1479,6 +1554,284 @@ class GenRMRerankFusion:
         )
         return "\n\n".join(parts)
 
+    def format_choice_candidate(self, cand: Mapping[str, Any]) -> str:
+        """Build a compact context-preserving candidate block for 1-pass choice reranking."""
+        doc_label = str(cand.get("label") or cand.get("id") or "document")
+        eff_budget = (
+            self.max_choice_cand_chars
+            if self.max_choice_cand_chars is not None
+            else (min(self.max_passage_chars, 800) if self.max_passage_chars > 0 else 800)
+        )
+        header = str(cand.get("header") or "").strip()
+        hdr_cap = (
+            min(self.max_header_chars, max(120, eff_budget // 4))
+            if self.max_header_chars > 0 and eff_budget > 0
+            else self.max_header_chars
+        )
+        if hdr_cap > 0 and len(header) > hdr_cap:
+            header = header[:hdr_cap].strip()
+        nbr_cap = (
+            min(self.max_neighbor_chars, max(80, eff_budget // 6))
+            if self.max_neighbor_chars > 0 and eff_budget > 0
+            else self.max_neighbor_chars
+        )
+        prev_ctx = str(cand.get("prev_text") or "").strip()
+        if nbr_cap > 0 and len(prev_ctx) > nbr_cap:
+            prev_ctx = prev_ctx[-nbr_cap:].strip()
+        next_ctx = str(cand.get("next_text") or "").strip()
+        if nbr_cap > 0 and len(next_ctx) > nbr_cap:
+            next_ctx = next_ctx[:nbr_cap].strip()
+        passage = str(cand.get("definition") or cand.get("text") or "").strip()
+        if eff_budget > 0 and len(passage) > eff_budget:
+            head_n = int(eff_budget * 0.65)
+            tail_n = eff_budget - head_n - 15
+            if tail_n > 0:
+                passage = f"{passage[:head_n]}\n[...truncated...]\n{passage[-tail_n:]}"
+            else:
+                passage = passage[:eff_budget].strip()
+
+        parts = [f"Document: {doc_label}"]
+        if header and header != passage[: len(header)]:
+            parts.append(f"Header: {header}")
+        if prev_ctx:
+            parts.append(f"Before: {prev_ctx}")
+        parts.append(passage if passage else "(empty candidate)")
+        if next_ctx:
+            parts.append(f"After: {next_ctx}")
+        return "\n".join(parts)
+
+    def _finalize_scored_query(
+        self,
+        head: Sequence[dict[str, Any]],
+        tail: Sequence[dict[str, Any]],
+        probs: Sequence[float],
+        *,
+        eff_limit: int,
+        none_prob: float | None = None,
+        fwd_rev_agree: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        rerank_n = len(head)
+        w_g = 1.0 - self.prior_weight
+        scored_head: list[tuple[float, float, int, dict[str, Any]]] = []
+        for pos, (card, prob) in enumerate(zip(head, probs, strict=True)):
+            prior = 1.0 - (float(pos) / float(max(1, rerank_n)))
+            blended = w_g * prob + self.prior_weight * prior
+            if self.attach_score:
+                card["layaScore"] = prob
+                card["genrmScore"] = prob
+            if self.attach_confidence:
+                card["rerankConfidence"] = prob
+                card["rerankDecision"] = self._classify_decision(prob)
+                if none_prob is not None:
+                    card["genrmNoneProb"] = float(none_prob)
+                if fwd_rev_agree is not None:
+                    card["genrmFwdRevAgree"] = bool(fwd_rev_agree)
+            scored_head.append((blended, prob, -pos, card))
+
+        scored_head.sort(key=lambda tup: (-tup[0], -tup[1], -tup[2]))
+        ordered = [tup[3] for tup in scored_head] + list(tail)
+        return ordered[:eff_limit]
+
+    def _score_yes_no_compat(
+        self,
+        scorer: Any,
+        prompts: Sequence[str],
+        *,
+        system_prompt: str,
+        verdict_suffix: str,
+    ) -> list[float]:
+        extra: dict[str, Any] = {}
+        if self.batch_size is not None:
+            extra["batch_size"] = self.batch_size
+        raw_scores = scorer.score_yes_no_logprob(
+            prompts,
+            system_prompt=system_prompt,
+            verdict_suffix=verdict_suffix,
+            **extra,
+        )
+        return [
+            float(min(1.0, max(0.0, s))) if math.isfinite(float(s)) else 0.5
+            for s in raw_scores
+        ]
+
+    def rerank_batch(
+        self,
+        *,
+        queries: Sequence[str],
+        candidate_lists: Sequence[Sequence[Mapping[str, Any]]],
+        limit: int | None = None,
+    ) -> list[list[dict[str, Any]]]:
+        """Batch-rerank multiple queries together (enabling ``B > 8`` waves in choice & pointwise modes)."""
+        if len(queries) != len(candidate_lists):
+            raise ValueError(
+                f"queries length ({len(queries)}) != candidate_lists length ({len(candidate_lists)})"
+            )
+        if not queries:
+            return []
+        if self.genrm_mode == "pointwise" and len(queries) == 1:
+            return [self.rerank(query=queries[0], candidates=candidate_lists[0], limit=limit)]
+
+        q_n = len(queries)
+        prepared: list[tuple[list[dict[str, Any]], list[dict[str, Any]], int, list[dict[str, Any]]]] = []
+        max_k = min(self.max_rerank, 8) if self.genrm_mode == "choice" else self.max_rerank
+        for raw_cands in candidate_lists:
+            cand_list = [dict(c) for c in raw_cands]
+            eff_limit = len(cand_list) if limit is None else max(0, min(int(limit), len(cand_list)))
+            if not cand_list or eff_limit == 0:
+                prepared.append(([], [], 0, []))
+                continue
+            rerank_n = min(max_k, len(cand_list))
+            head = cand_list[:rerank_n]
+            tail = cand_list[rerank_n:]
+            prepared.append((head, tail, eff_limit, cand_list))
+
+        active_indices = [qi for qi, (head, _tail, eff_limit, _full) in enumerate(prepared) if head and eff_limit > 0]
+        outputs: list[list[dict[str, Any]]] = [[] for _ in range(q_n)]
+        if not active_indices:
+            return outputs
+
+        try:
+            scorer = self._wrap_if_engine(self._get_scorer(), batch_size=self.batch_size)
+            if self.genrm_mode == "choice":
+                if callable(getattr(scorer, "rerank_passages_choice", None)):
+                    choice_q_indices: list[int] = []
+                    choice_queries: list[str] = []
+                    choice_cand_blocks: list[list[str]] = []
+                    singleton_indices: list[int] = []
+                    singleton_prompts: list[str] = []
+
+                    for qi in active_indices:
+                        head = prepared[qi][0]
+                        prompt_head = self._dedup_head_labels(head)
+                        if len(head) == 1 and callable(getattr(scorer, "score_yes_no_logprob", None)):
+                            singleton_indices.append(qi)
+                            singleton_prompts.append(self.format_candidate_prompt(queries[qi], prompt_head[0]))
+                        else:
+                            choice_q_indices.append(qi)
+                            choice_queries.append(str(queries[qi]))
+                            choice_cand_blocks.append([self.format_choice_candidate(c) for c in prompt_head])
+
+                    if choice_q_indices:
+                        choice_results = scorer.rerank_passages_choice(
+                            choice_queries,
+                            choice_cand_blocks,
+                            include_none=self.include_none,
+                            two_order=self.two_order,
+                            batch_size=self.batch_size,
+                            max_cand_chars=0,
+                            system_prompt=self.system_prompt,
+                            verdict_suffix=self.verdict_suffix,
+                            rubric=self.rubric,
+                        )
+                        if len(choice_results) != len(choice_q_indices):
+                            raise ValueError(
+                                f"GenRM choice reranker returned {len(choice_results)} results for {len(choice_q_indices)} queries"
+                            )
+                        for qi, res in zip(choice_q_indices, choice_results, strict=True):
+                            head, tail, eff_limit, _full = prepared[qi]
+                            if len(res.scores) != len(head):
+                                raise ValueError(
+                                    f"GenRM returned {len(res.scores)} scores for {len(head)} candidates"
+                                )
+                            probs = [
+                                float(min(1.0, max(0.0, s))) if math.isfinite(float(s)) else 0.5
+                                for s in res.scores
+                            ]
+                            outputs[qi] = self._finalize_scored_query(
+                                head,
+                                tail,
+                                probs,
+                                eff_limit=eff_limit,
+                                none_prob=res.none_prob,
+                                fwd_rev_agree=res.fwd_rev_top1_agree,
+                            )
+
+                    if singleton_indices:
+                        s_probs = self._score_yes_no_compat(
+                            scorer,
+                            singleton_prompts,
+                            system_prompt=DEFAULT_GENRM_RERANK_SYSTEM,
+                            verdict_suffix="Relevant (Yes or No):",
+                        )
+                        for qi, prob in zip(singleton_indices, s_probs, strict=True):
+                            head, tail, eff_limit, _full = prepared[qi]
+                            outputs[qi] = self._finalize_scored_query(
+                                head, tail, [prob], eff_limit=eff_limit
+                            )
+                elif callable(scorer):
+                    for qi in active_indices:
+                        head, tail, eff_limit, _full = prepared[qi]
+                        prompt_head = self._dedup_head_labels(head)
+                        raw_scores = scorer(queries[qi], prompt_head)
+                        if len(raw_scores) != len(head):
+                            raise ValueError(
+                                f"GenRM returned {len(raw_scores)} scores for {len(head)} candidates"
+                            )
+                        probs = [
+                            float(min(1.0, max(0.0, s))) if math.isfinite(float(s)) else 0.5
+                            for s in raw_scores
+                        ]
+                        outputs[qi] = self._finalize_scored_query(head, tail, probs, eff_limit=eff_limit)
+                else:
+                    raise TypeError(
+                        f"GenRMScorer (rerank_passages_choice) / callable expected for genrm_mode='choice', "
+                        f"got {type(scorer).__name__!r}"
+                    )
+            else:
+                if callable(getattr(scorer, "score_yes_no_logprob", None)):
+                    flat_prompts: list[str] = []
+                    spans: list[tuple[int, int, int]] = []
+                    for qi in active_indices:
+                        head = prepared[qi][0]
+                        prompt_head = self._dedup_head_labels(head)
+                        p0 = len(flat_prompts)
+                        flat_prompts.extend(
+                            self.format_candidate_prompt(queries[qi], c) for c in prompt_head
+                        )
+                        spans.append((qi, p0, len(flat_prompts)))
+                    flat_probs = self._score_yes_no_compat(
+                        scorer,
+                        flat_prompts,
+                        system_prompt=self.system_prompt,
+                        verdict_suffix=self.verdict_suffix,
+                    )
+                    if len(flat_probs) != len(flat_prompts):
+                        raise ValueError(
+                            f"GenRM returned {len(flat_probs)} scores for {len(flat_prompts)} prompts"
+                        )
+                    for qi, p0, p1 in spans:
+                        head, tail, eff_limit, _full = prepared[qi]
+                        outputs[qi] = self._finalize_scored_query(
+                            head, tail, flat_probs[p0:p1], eff_limit=eff_limit
+                        )
+                elif callable(scorer):
+                    for qi in active_indices:
+                        head, tail, eff_limit, _full = prepared[qi]
+                        prompt_head = self._dedup_head_labels(head)
+                        raw_scores = scorer(queries[qi], prompt_head)
+                        if len(raw_scores) != len(head):
+                            raise ValueError(
+                                f"GenRM returned {len(raw_scores)} scores for {len(head)} candidates"
+                            )
+                        probs = [
+                            float(min(1.0, max(0.0, s))) if math.isfinite(float(s)) else 0.5
+                            for s in raw_scores
+                        ]
+                        outputs[qi] = self._finalize_scored_query(head, tail, probs, eff_limit=eff_limit)
+                else:
+                    raise TypeError(
+                        f"GenRMScorer / callable expected for GenRMRerankFusion, got {type(scorer).__name__!r}"
+                    )
+        except Exception:
+            if not self.fallback_on_error:
+                raise
+            for qi in active_indices:
+                _head, _tail, eff_limit, full = prepared[qi]
+                outputs[qi] = full[:eff_limit]
+            return outputs
+
+        return outputs
+
     def rerank(
         self,
         *,
@@ -1487,6 +1840,9 @@ class GenRMRerankFusion:
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """Score up to ``max_rerank`` candidates with GenRM and return cards sorted descending."""
+        if self.genrm_mode == "choice":
+            return self.rerank_batch(queries=[query], candidate_lists=[candidates], limit=limit)[0]
+
         cand_list = [dict(c) for c in candidates]
         if not cand_list:
             return []
@@ -1499,64 +1855,34 @@ class GenRMRerankFusion:
         tail = cand_list[rerank_n:]
 
         try:
-            scorer = self._wrap_if_engine(self._get_scorer())
-            prompt_head = head
-            if self.deduplicate_labels and len(head) > 1:
-                counts: dict[str, int] = {}
-                for c in head:
-                    lbl = str(c.get("label") or c.get("id") or "document")
-                    counts[lbl] = counts.get(lbl, 0) + 1
-                if any(cnt > 1 for cnt in counts.values()):
-                    prompt_head = []
-                    for pos, c in enumerate(head):
-                        lbl = str(c.get("label") or c.get("id") or "document")
-                        if counts[lbl] > 1:
-                            c_copy = dict(c)
-                            suffix = c.get("doc_idx", c.get("id", pos))
-                            c_copy["label"] = f"{lbl} [#{suffix}]"
-                            prompt_head.append(c_copy)
-                        else:
-                            prompt_head.append(c)
+            scorer = self._wrap_if_engine(self._get_scorer(), batch_size=self.batch_size)
+            prompt_head = self._dedup_head_labels(head)
             if callable(getattr(scorer, "score_yes_no_logprob", None)):
                 prompts = [self.format_candidate_prompt(query, c) for c in prompt_head]
-                raw_scores = scorer.score_yes_no_logprob(
+                probs = self._score_yes_no_compat(
+                    scorer,
                     prompts,
                     system_prompt=self.system_prompt,
                     verdict_suffix=self.verdict_suffix,
                 )
             elif callable(scorer):
                 raw_scores = scorer(query, prompt_head)
+                probs = [
+                    float(min(1.0, max(0.0, s))) if math.isfinite(float(s)) else 0.5
+                    for s in raw_scores
+                ]
             else:
                 raise TypeError(
                     f"GenRMScorer / callable expected for GenRMRerankFusion, got {type(scorer).__name__!r}"
                 )
-            if len(raw_scores) != len(head):
-                raise ValueError(f"GenRM returned {len(raw_scores)} scores for {len(head)} candidates")
-            probs = [
-                float(min(1.0, max(0.0, s))) if math.isfinite(float(s)) else 0.5
-                for s in raw_scores
-            ]
+            if len(probs) != len(head):
+                raise ValueError(f"GenRM returned {len(probs)} scores for {len(head)} candidates")
         except Exception:
             if not self.fallback_on_error:
                 raise
             return cand_list[:eff_limit]
 
-        w_g = 1.0 - self.prior_weight
-        scored_head: list[tuple[float, float, int, dict[str, Any]]] = []
-        for pos, (card, prob) in enumerate(zip(head, probs, strict=True)):
-            prior = 1.0 - (float(pos) / float(max(1, rerank_n)))
-            blended = w_g * prob + self.prior_weight * prior
-            if self.attach_score:
-                card["layaScore"] = prob
-                card["genrmScore"] = prob
-            if self.attach_confidence:
-                card["rerankConfidence"] = prob
-                card["rerankDecision"] = self._classify_decision(prob)
-            scored_head.append((blended, prob, -pos, card))
-
-        scored_head.sort(key=lambda tup: (-tup[0], -tup[1], -tup[2]))
-        ordered = [tup[3] for tup in scored_head] + tail
-        return ordered[:eff_limit]
+        return self._finalize_scored_query(head, tail, probs, eff_limit=eff_limit)
 
     def close(self) -> None:
         sc = self._scorer
@@ -1607,6 +1933,10 @@ class HybridRetrievalPipeline:
         rerank_margin_threshold: float | None = None,
         neighbor_context_chars: int = 300,
         fusion_mode: FusionMode = "rrf",
+        genrm_mode: GenRMMode = "pointwise",
+        genrm_include_none: bool = True,
+        genrm_two_order: bool = False,
+        genrm_batch_size: int | None = None,
     ) -> None:
         if bm25_index.num_docs != dense_index.num_docs:
             raise ValueError(
@@ -1680,6 +2010,18 @@ class HybridRetrievalPipeline:
             float(rerank_margin_threshold) if rerank_margin_threshold is not None else None
         )
         self.neighbor_context_chars: int = max(0, int(neighbor_context_chars))
+        if genrm_mode not in VALID_GENRM_MODES:
+            raise ValueError(
+                f"genrm_mode must be one of {sorted(VALID_GENRM_MODES)}, got {genrm_mode!r}"
+            )
+        if genrm_batch_size is not None:
+            _validate_positive_int(genrm_batch_size, "genrm_batch_size")
+        self.genrm_mode: GenRMMode = genrm_mode
+        self.genrm_include_none: bool = bool(genrm_include_none)
+        self.genrm_two_order: bool = bool(genrm_two_order)
+        self.genrm_batch_size: int | None = (
+            int(genrm_batch_size) if genrm_batch_size is not None else None
+        )
 
         self._reranker: Any | None = None
         self._reranker_factory: Callable[[], Any] | None = reranker_factory
@@ -1698,6 +2040,29 @@ class HybridRetrievalPipeline:
     def _wrap_reranker(self, obj: Any, *, owns_backend: bool = False) -> Any:
         if _is_laya_reranker_instance(obj):
             return obj
+        if (
+            (
+                callable(getattr(obj, "rerank_passages_choice", None))
+                or callable(getattr(obj, "score_yes_no_logprob", None))
+            )
+            and not callable(getattr(obj, "score_noul_batch", None))
+            and not callable(getattr(obj, "score_choice_batch", None))
+        ):
+            genrm_kwargs: dict[str, Any] = {
+                "max_rerank": min(self.rerank_top_k, 8) if self.genrm_mode == "choice" else self.rerank_top_k,
+                "prior_weight": self.rerank_prior_weight,
+                "deduplicate_labels": False,
+                "attach_score": True,
+                "attach_confidence": True,
+                "fallback_on_error": self.rerank_fallback_on_error,
+                "genrm_mode": self.genrm_mode,
+                "include_none": self.genrm_include_none,
+                "two_order": self.genrm_two_order,
+                "batch_size": self.genrm_batch_size,
+            }
+            if owns_backend:
+                return GenRMRerankFusion(scorer_factory=lambda: obj, **genrm_kwargs)
+            return GenRMRerankFusion(obj, **genrm_kwargs)
         kwargs: dict[str, Any] = {
             "max_rerank": self.rerank_top_k,
             "prior_weight": self.rerank_prior_weight,
@@ -1777,6 +2142,10 @@ class HybridRetrievalPipeline:
         rerank_margin_threshold: float | None = None,
         neighbor_context_chars: int = 300,
         fusion_mode: FusionMode = "rrf",
+        genrm_mode: GenRMMode = "pointwise",
+        genrm_include_none: bool = True,
+        genrm_two_order: bool = False,
+        genrm_batch_size: int | None = None,
     ) -> HybridRetrievalPipeline:
         """Build dense ``CompactRetrievalIndex`` + ``BM25Index`` + optional MaxSim & Laya/GenRM reranker."""
         if isinstance(vectors, CompactRetrievalIndex):
@@ -1873,6 +2242,10 @@ class HybridRetrievalPipeline:
             rerank_margin_threshold=rerank_margin_threshold,
             neighbor_context_chars=neighbor_context_chars,
             fusion_mode=fusion_mode,
+            genrm_mode=genrm_mode,
+            genrm_include_none=genrm_include_none,
+            genrm_two_order=genrm_two_order,
+            genrm_batch_size=genrm_batch_size,
         )
 
     def _effective_maxsim_index(self) -> CompactRetrievalIndex:
@@ -1956,15 +2329,14 @@ class HybridRetrievalPipeline:
             candidates.append(card)
         return candidates
 
-    def _rerank_candidates(
+    def _finalize_reranked_cards(
         self,
         *,
-        query_text: str,
+        reranked_cards: Sequence[Mapping[str, Any]],
         pool_scores: Sequence[tuple[int, float]],
         eff_k: int,
         eff_rr_k: int,
         reranker: Any,
-        dedup_labels: bool,
         w_laya: float,
         w_prior: float,
         d_rank_map: Mapping[int, tuple[int, float]],
@@ -1974,21 +2346,15 @@ class HybridRetrievalPipeline:
         rerank_pool = [int(di) for di, _ in pool_scores[:eff_rr_k]]
         tail_pool = [int(di) for di, _ in pool_scores[eff_rr_k:]]
         base_score_map = {int(di): float(sc) for di, sc in pool_scores}
-        cands = self._build_laya_candidates(rerank_pool, deduplicate_labels=dedup_labels)
         pos_by_doc = {di: pos for pos, di in enumerate(rerank_pool)}
         m = len(rerank_pool)
-
-        reranked_cards = reranker.rerank(
-            query=query_text,
-            candidates=cands,
-            limit=m,
-        )
 
         seen_docs: set[int] = set()
         reranked_head: list[tuple[int, float | None, str | None, float]] = []
         max_tail_sc = max((base_score_map[di] for di in tail_pool), default=0.0)
         head_offset = max_tail_sc + 1.0
         is_genrm = isinstance(reranker, GenRMRerankFusion)
+        has_any_scored = any(card.get("layaScore") is not None for card in reranked_cards)
         s1_vals = [float(sc) for _, sc in pool_scores[:eff_rr_k]]
         s1_min = min(s1_vals, default=0.0)
         s1_span = max(1e-6, max(s1_vals, default=0.0) - s1_min)
@@ -2011,6 +2377,8 @@ class HybridRetrievalPipeline:
                     prior = 1.0 - (float(orig_pos) / float(max(1, m)))
                 blended = w_laya * laya_sc + w_prior * prior
                 mono_sc = head_offset + blended
+            elif is_genrm and has_any_scored:
+                mono_sc = base_score_map[di]
             else:
                 mono_sc = head_offset + (1.0 / float(1 + len(reranked_head)))
             reranked_head.append((di, laya_sc, str(decision) if decision is not None else None, mono_sc))
@@ -2057,6 +2425,41 @@ class HybridRetrievalPipeline:
                     )
                 )
         return out_ids, out_scs, hits
+
+    def _rerank_candidates(
+        self,
+        *,
+        query_text: str,
+        pool_scores: Sequence[tuple[int, float]],
+        eff_k: int,
+        eff_rr_k: int,
+        reranker: Any,
+        dedup_labels: bool,
+        w_laya: float,
+        w_prior: float,
+        d_rank_map: Mapping[int, tuple[int, float]],
+        b_rank_map: Mapping[int, tuple[int, float]],
+        collect_details: bool,
+    ) -> tuple[list[int], list[float], list[HybridSearchHit]]:
+        rerank_pool = [int(di) for di, _ in pool_scores[:eff_rr_k]]
+        cands = self._build_laya_candidates(rerank_pool, deduplicate_labels=dedup_labels)
+        reranked_cards = reranker.rerank(
+            query=query_text,
+            candidates=cands,
+            limit=len(rerank_pool),
+        )
+        return self._finalize_reranked_cards(
+            reranked_cards=reranked_cards,
+            pool_scores=pool_scores,
+            eff_k=eff_k,
+            eff_rr_k=eff_rr_k,
+            reranker=reranker,
+            w_laya=w_laya,
+            w_prior=w_prior,
+            d_rank_map=d_rank_map,
+            b_rank_map=b_rank_map,
+            collect_details=collect_details,
+        )
 
     def _run_batch(
         self,
@@ -2290,6 +2693,12 @@ class HybridRetrievalPipeline:
                         if valid_cnt <= 1:
                             esc_mask[qi] = True
 
+            batch_choice_jobs: list[tuple[int, list[tuple[int, float]], dict[int, tuple[int, float]], list[dict[str, Any]]]] = []
+            use_batch_genrm = (
+                isinstance(reranker, GenRMRerankFusion)
+                and reranker.genrm_mode == "choice"
+                and q_n > 1
+            )
             for qi in range(q_n):
                 pool_scores: list[tuple[int, float]] = []
                 d_rank_map: dict[int, tuple[int, float]] = {}
@@ -2319,6 +2728,11 @@ class HybridRetrievalPipeline:
                             for pos, (di, sc) in enumerate(pool_scores[:take])
                         ]
                     continue
+                if use_batch_genrm:
+                    rerank_pool = [int(di) for di, _ in pool_scores[:eff_rr_k]]
+                    cands = self._build_laya_candidates(rerank_pool, deduplicate_labels=dedup_labels)
+                    batch_choice_jobs.append((qi, pool_scores, d_rank_map, cands))
+                    continue
                 r_ids, r_scs, r_hits = self._rerank_candidates(
                     query_text=q_list[qi],
                     pool_scores=pool_scores,
@@ -2337,6 +2751,32 @@ class HybridRetrievalPipeline:
                 out_sc[qi, :take] = np.asarray(r_scs, dtype=np.float32)
                 if collect_details:
                     details[qi] = r_hits
+            if batch_choice_jobs:
+                batched_cards = reranker.rerank_batch(
+                    queries=[q_list[qi] for qi, _, _, _ in batch_choice_jobs],
+                    candidate_lists=[cands for _, _, _, cands in batch_choice_jobs],
+                    limit=eff_rr_k,
+                )
+                for (qi, pool_scores, d_rank_map, _cands), reranked_cards in zip(
+                    batch_choice_jobs, batched_cards, strict=True
+                ):
+                    r_ids, r_scs, r_hits = self._finalize_reranked_cards(
+                        reranked_cards=reranked_cards,
+                        pool_scores=pool_scores,
+                        eff_k=eff_k,
+                        eff_rr_k=eff_rr_k,
+                        reranker=reranker,
+                        w_laya=w_laya,
+                        w_prior=w_prior,
+                        d_rank_map=d_rank_map,
+                        b_rank_map={},
+                        collect_details=collect_details,
+                    )
+                    take = len(r_ids)
+                    out_idx[qi, :take] = r_ids
+                    out_sc[qi, :take] = np.asarray(r_scs, dtype=np.float32)
+                    if collect_details:
+                        details[qi] = r_hits
             return out_idx, out_sc, details
 
         eff_d_k = min(
@@ -2362,6 +2802,21 @@ class HybridRetrievalPipeline:
             agg=eff_agg,
             hybrid_alpha=eff_alpha,
         )
+
+        use_batch_hybrid_genrm = (
+            isinstance(reranker, GenRMRerankFusion)
+            and reranker.genrm_mode == "choice"
+            and q_n > 1
+        )
+        hybrid_batch_jobs: list[
+            tuple[
+                int,
+                list[tuple[int, float]],
+                dict[int, tuple[int, float]],
+                dict[int, tuple[int, float]],
+                list[dict[str, Any]],
+            ]
+        ] = []
 
         for qi in range(q_n):
             d_row_ids = d_idx[qi]
@@ -2433,6 +2888,12 @@ class HybridRetrievalPipeline:
                         )
                 continue
 
+            if use_batch_hybrid_genrm:
+                rerank_pool = [int(di) for di, _ in fused[:eff_rr_k]]
+                cands = self._build_laya_candidates(rerank_pool, deduplicate_labels=dedup_labels)
+                hybrid_batch_jobs.append((qi, fused, d_rank_map, b_rank_map, cands))
+                continue
+
             r_ids, r_scs, r_hits = self._rerank_candidates(
                 query_text=q_list[qi],
                 pool_scores=fused,
@@ -2476,6 +2937,58 @@ class HybridRetrievalPipeline:
                         )
                         for h in r_hits
                     ]
+
+        if hybrid_batch_jobs and reranker is not None:
+            batched_cards = reranker.rerank_batch(
+                queries=[q_list[qi] for qi, _, _, _, _ in hybrid_batch_jobs],
+                candidate_lists=[cands for _, _, _, _, cands in hybrid_batch_jobs],
+                limit=eff_rr_k,
+            )
+            for (qi, fused, d_rank_map, b_rank_map, _cands), reranked_cards in zip(
+                hybrid_batch_jobs, batched_cards, strict=True
+            ):
+                r_ids, r_scs, r_hits = self._finalize_reranked_cards(
+                    reranked_cards=reranked_cards,
+                    pool_scores=fused,
+                    eff_k=eff_k,
+                    eff_rr_k=eff_rr_k,
+                    reranker=reranker,
+                    w_laya=w_laya,
+                    w_prior=w_prior,
+                    d_rank_map=d_rank_map,
+                    b_rank_map=b_rank_map,
+                    collect_details=collect_details,
+                )
+                take = len(r_ids)
+                out_idx[qi, :take] = r_ids
+                out_sc[qi, :take] = np.asarray(r_scs, dtype=np.float32)
+                if collect_details:
+                    if eff_fusion_mode == "rrf":
+                        details[qi] = r_hits
+                    else:
+                        details[qi] = [
+                            HybridSearchHit(
+                                doc_idx=h.doc_idx,
+                                doc_id=h.doc_id,
+                                score=h.score,
+                                rrf_score=_compute_rrf_score_from_ranks(
+                                    h.doc_idx,
+                                    d_rank_map,
+                                    b_rank_map,
+                                    rrf_k=self.rrf_k,
+                                    dense_weight=self.dense_weight,
+                                    bm25_weight=self.bm25_weight,
+                                ),
+                                dense_score=h.dense_score,
+                                dense_rank=h.dense_rank,
+                                bm25_score=h.bm25_score,
+                                bm25_rank=h.bm25_rank,
+                                laya_score=h.laya_score,
+                                rerank_decision=h.rerank_decision,
+                                fusion_mode=eff_fusion_mode,
+                            )
+                            for h in r_hits
+                        ]
 
         return out_idx, out_sc, details
 
@@ -2569,14 +3082,17 @@ class HybridRetrievalPipeline:
 
 __all__ = [
     "BM25Index",
+    "DEFAULT_GENRM_CHOICE_RERANK_SYSTEM",
     "DEFAULT_GENRM_RERANK_SYSTEM",
     "ENGLISH_STOPWORDS",
     "FusionMode",
+    "GenRMMode",
     "GenRMRerankFusion",
     "HybridRetrievalPipeline",
     "HybridSearchHit",
     "RetrievalMode",
     "VALID_FUSION_MODES",
+    "VALID_GENRM_MODES",
     "VALID_RETRIEVAL_MODES",
     "build_contextual_subchunk_index",
     "compute_margin_escalation_mask",
