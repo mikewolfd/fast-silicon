@@ -123,6 +123,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_vpack_engine_wiring_cpu.py \
 		packages/fast-shared/tests/test_vpack_dc_maxsim_cpu.py \
 		packages/fast-shared/tests/test_vpack_v3_cpu.py \
+		packages/fast-shared/tests/test_maxsim_fastscan_codecs_cpu.py \
 		packages/fast-shared/tests/test_wave4_moe_qmv_mixed_cpu.py \
 		packages/fast-shared/tests/test_wave5_gptq_fp16_scales_cpu.py \
 		packages/fast-shared/tests/test_hardening_fixes_cpu.py \
