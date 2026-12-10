@@ -72,7 +72,7 @@ _MATH_SYMBOL_RE = re.compile(
 _UNDERSCORE_RULE_RE = re.compile(r"_{2,}")
 _FILL_IN_BLANK_RE = re.compile(r"_{3,}")
 _FORM_CHECKBOX_RE = re.compile(r"[☐□☑☒]")
-_DOT_LEADER_RE = re.compile(r"\.{4,}|(?:\.\s){4,}")
+_DOT_LEADER_RE = re.compile(r"\.{4,}|(?:\.\s+){4,}")
 _ALGEBRAIC_EQ_RE = re.compile(
     r"(?<![A-Za-z0-9_/:?&])"
     r"(?:\([A-Za-z0-9+\-*/,\s]{1,10}\)[A-Za-z0-9']*|[A-Za-z]{1,2}[0-9']{0,2})"
@@ -948,12 +948,13 @@ def analyze_page_from_lines(
         if band_txt:
             fill_blanks = _FILL_IN_BLANK_RE.findall(band_txt)
             if fill_blanks:
+                has_checkbox = bool(_FORM_CHECKBOX_RE.search(band_txt))
+                if has_checkbox:
+                    checkbox_blank_bands += 1
                 non_blank = _FILL_IN_BLANK_RE.sub("", band_txt).strip()
                 if any(ch.isalnum() for ch in non_blank):
                     total_fill_blanks += len(fill_blanks)
-                    if _FORM_CHECKBOX_RE.search(band_txt):
-                        checkbox_blank_bands += 1
-                else:
+                elif not has_checkbox:
                     standalone_rule_bands += 1
             if _DOT_LEADER_RE.search(band_txt):
                 dot_leader_bands += 1

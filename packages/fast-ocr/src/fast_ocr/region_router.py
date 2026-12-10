@@ -758,7 +758,7 @@ def extract_escalation_regions(
 
     if vision_res.analysis is not None:
         reasons = set(vision_res.analysis.escalation_reasons)
-        if "low_vision_confidence" in reasons or "tiny_font_scan" in reasons:
+        if reasons & {"low_vision_confidence", "tiny_font_scan", "blank_fill_form", "dot_leader_toc"}:
             return [], False
 
     if not allow_multi_column and _detect_multi_column_prose(vision_res.lines):

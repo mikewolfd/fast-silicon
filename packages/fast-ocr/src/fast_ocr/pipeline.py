@@ -29,6 +29,8 @@ from .apple_vision import (
 from .markdown_struct import (
     _band_delimited_two_column_order,
     _group_visual_rows,
+    _peel_margin_three_cell_edge_rows,
+    _row_separated_cell_count,
     _sanitize_lines_for_order,
     _xy_cut_order,
     canonicalize_markdown,
@@ -95,7 +97,7 @@ _NATIVE_BULLET_RE = re.compile(r"^(?:[-*•·]|(?:\d{1,3}|[a-zA-Z])[.)])\s+")
 _NATIVE_ATX_RE = re.compile(r"^#{1,6}\s+")
 _ESCALATION_WORD_RE = re.compile(r"[A-Za-z0-9]+")
 _ALLOWED_TWO_COL_NATIVE_REASONS = frozenset({"two_column_layout", "multi_column_table", "tiny_font_scan"})
-_DOT_LEADER_RE = re.compile(r"\.{4,}|(?:\.\s){4,}")
+_DOT_LEADER_RE = re.compile(r"\.{4,}|(?:\.\s+){4,}")
 
 DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN: float = 2.5
 DEFAULT_CONFIDENCE_ESCALATE_MIN_VISION_WORDS: int = 10
@@ -877,16 +879,6 @@ def _reconstruct_ordered_native_text(lines: Sequence[OCRLine]) -> str:
     return "\n".join(out_lines)
 
 
-def _row_separated_cell_count(row: Sequence[OCRLine]) -> int:
-    """Count horizontally separated cells (`x0 > prev.x1 + 0.015`) within one visual row."""
-    if len(row) <= 1:
-        return len(row)
-    ordered = sorted(row, key=lambda c: c.box.x0)
-    return (
-        sum(1 for idx in range(1, len(ordered)) if ordered[idx].box.x0 > ordered[idx - 1].box.x1 + 0.015) + 1
-    )
-
-
 def _is_clean_two_column_native_prose(
     page: RenderedPDFPage,
     native_pa: PageAnalysis | None,
@@ -918,8 +910,9 @@ def _is_clean_two_column_native_prose(
     if any(_row_is_formula_like(row) for row in rows):
         return False
 
-    left = [ln for ln in clean_lines if ln.box.x1 <= 0.53 and ln.box.x0 < 0.47]
-    right = [ln for ln in clean_lines if ln.box.x0 >= 0.47 and ln.box.x1 > 0.53]
+    _top_hdr, body_lines, _bot_ftr = _peel_margin_three_cell_edge_rows(clean_lines, med_h)
+    left = [ln for ln in body_lines if ln.box.x1 <= 0.53 and ln.box.x0 < 0.47]
+    right = [ln for ln in body_lines if ln.box.x0 >= 0.47 and ln.box.x1 > 0.53]
     left_prose = sum(1 for ln in left if _is_narrative_prose_line(ln))
     right_prose = sum(1 for ln in right if _is_narrative_prose_line(ln))
 
@@ -949,9 +942,12 @@ def _is_clean_two_column_native_prose(
     if _row_separated_cell_count(rows[-1]) >= 3 and min(ln.box.y0 for ln in rows[-1]) < 0.85:
         return False
     interior_rows = rows[1:-1]
-    if any(_row_separated_cell_count(row) >= 3 for row in interior_rows):
+    if not interior_rows or any(_row_separated_cell_count(row) >= 3 for row in interior_rows):
         return False
     if sum(1 for row in interior_rows if _row_separated_cell_count(row) == 2) < 10:
+        return False
+    interior_table_rows = sum(1 for row in interior_rows if _row_is_table_like(row))
+    if interior_table_rows > 4 or (interior_table_rows / float(len(interior_rows))) > 0.25:
         return False
     if len(left) < 8 or len(right) < 8 or left_prose < 6 or right_prose < 6:
         return False
@@ -2767,7 +2763,10 @@ class AutoOCRPipeline:
                     else None
                 )
                 layout_needs_vlm = bool(native_pa is not None and native_pa.needs_vlm)
-                if layout_needs_vlm and is_clean and _is_clean_two_column_native_prose(p, native_pa):
+                two_col_bypassed = bool(
+                    layout_needs_vlm and is_clean and _is_clean_two_column_native_prose(p, native_pa)
+                )
+                if two_col_bypassed:
                     layout_needs_vlm = False
                 is_dense_outlined_vector = (
                     p.image_count == 0
@@ -2789,19 +2788,19 @@ class AutoOCRPipeline:
                         or (eff_chars > 0 and p.image_count == 0 and p.path_count < _NATIVE_OUTLINED_TEXT_MAX_PATHS)
                     )
                 )
+                native_reasons = set(native_pa.escalation_reasons) if native_pa is not None else set()
                 splice_handled = False
                 if (
                     self.region_routing
                     and fmt == "markdown"
                     and can_native_eligible
+                    and not two_col_bypassed
+                    and not (native_reasons & {"blank_fill_form", "dot_leader_toc"})
                     and p.lines
                     and p.image_count == 0
                 ):
                     specs, disp = analyze_digital_pdf_splice(p)
-                    native_reasons = set(native_pa.escalation_reasons) if native_pa is not None else set()
-                    if disp == "single_column_clean" and not (
-                        native_reasons & {"blank_fill_form", "dot_leader_toc"}
-                    ):
+                    if disp == "single_column_clean":
                         layout_needs_vlm = False
                     elif disp == "splice_tables" and specs:
                         hybrid_entries.append((p, native_pa, specs))
