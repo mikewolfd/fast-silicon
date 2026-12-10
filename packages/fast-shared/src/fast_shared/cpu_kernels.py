@@ -1573,6 +1573,11 @@ _RETRIEVAL_CPP_HEAD = r"""
 #define FS_ENABLE_DOTPROD 1
 #endif
 
+#if defined(__APPLE__) && FS_ARM64 && FS_ENABLE_DOTPROD
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
+
 #ifndef FS_ENABLE_AVX512
 #define FS_ENABLE_AVX512 0
 #endif
@@ -1866,6 +1871,25 @@ static inline void convert_fp16_array_to_f32(const uint16_t* __restrict__ src, i
     s128 = _mm_add_epi64(s128, _mm_unpackhi_epi64(s128, s128));
     return static_cast<uint32_t>(_mm_cvtsi128_si64(s128));
 }
+
+[[maybe_unused]] static inline float fs_hsum_ps256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(s);
+    s = _mm_add_ps(s, shuf);
+    shuf = _mm_movehl_ps(shuf, s);
+    s = _mm_add_ss(s, shuf);
+    return _mm_cvtss_f32(s);
+}
+#endif
+
+#if FS_X86_64 && FS_ENABLE_AVX512_BW
+[[maybe_unused]] static inline float fs_hsum_ps512(__m512 v) {
+    __m256 lo = _mm512_castps512_ps256(v);
+    __m256 hi = _mm512_extractf32x8_ps(v, 1);
+    return fs_hsum_ps256(_mm256_add_ps(lo, hi));
+}
 #endif
 
 #if FS_X86_64 && FS_ENABLE_SSE42
@@ -1878,6 +1902,14 @@ static inline void convert_fp16_array_to_f32(const uint16_t* __restrict__ src, i
 [[maybe_unused]] static inline uint32_t fs_hsum_epu64_128(__m128i v) {
     v = _mm_add_epi64(v, _mm_unpackhi_epi64(v, v));
     return static_cast<uint32_t>(_mm_cvtsi128_si64(v));
+}
+
+[[maybe_unused]] static inline float fs_hsum_ps128(__m128 s) {
+    __m128 shuf = _mm_movehdup_ps(s);
+    s = _mm_add_ps(s, shuf);
+    shuf = _mm_movehl_ps(shuf, s);
+    s = _mm_add_ss(s, shuf);
+    return _mm_cvtss_f32(s);
 }
 #endif
 
@@ -10872,6 +10904,732 @@ static void l5_r4_maxsim_topk_impl(
     topk_finalize(global_heap, eff_k, top_k, out_indices, out_scores);
 }
 
+// ============================================================================
+// Tiled Multi-ISA FP16 & FP32 Filtered Top-K Kernels (fs-shg1 Part B)
+// ============================================================================
+
+#if defined(__APPLE__) && FS_ARM64 && FS_ENABLE_DOTPROD
+using FsCblasSgemmFn = void (*)(
+    int, int, int, int, int, int, float,
+    const float*, int, const float*, int, float, float*, int
+);
+static pthread_once_t g_fs_cblas_once = PTHREAD_ONCE_INIT;
+static FsCblasSgemmFn g_fs_cblas_sgemm = nullptr;
+
+static void fs_init_cblas_sgemm_once() {
+    void* handle = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_LAZY | RTLD_LOCAL);
+    if (handle != nullptr) {
+        void* sym = dlsym(handle, "cblas_sgemm");
+        if (sym != nullptr) {
+            std::memcpy(&g_fs_cblas_sgemm, &sym, sizeof(g_fs_cblas_sgemm));
+        }
+    }
+}
+
+static inline FsCblasSgemmFn fs_get_cblas_sgemm() {
+    pthread_once(&g_fs_cblas_once, fs_init_cblas_sgemm_once);
+    return g_fs_cblas_sgemm;
+}
+
+#if defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__)
+static inline void fs_cvt_fp16_row_to_f32_neon(const uint16_t* __restrict__ src, float* __restrict__ dst, int D) {
+    int k = 0;
+    for (; k + 16 <= D; k += 16) {
+        float16x8_t v0 = vreinterpretq_f16_u16(vld1q_u16(src + k));
+        float16x8_t v1 = vreinterpretq_f16_u16(vld1q_u16(src + k + 8));
+        vst1q_f32(dst + k,      vcvt_f32_f16(vget_low_f16(v0)));
+        vst1q_f32(dst + k + 4,  vcvt_f32_f16(vget_high_f16(v0)));
+        vst1q_f32(dst + k + 8,  vcvt_f32_f16(vget_low_f16(v1)));
+        vst1q_f32(dst + k + 12, vcvt_f32_f16(vget_high_f16(v1)));
+    }
+    for (; k + 8 <= D; k += 8) {
+        float16x8_t v0 = vreinterpretq_f16_u16(vld1q_u16(src + k));
+        vst1q_f32(dst + k,     vcvt_f32_f16(vget_low_f16(v0)));
+        vst1q_f32(dst + k + 4, vcvt_f32_f16(vget_high_f16(v0)));
+    }
+    for (; k < D; ++k) dst[k] = fp16_bits_to_f32(src[k]);
+}
+#endif
+#endif
+
+static inline void push_topk_fast(FlatTopK& h, float score, int32_t id) {
+    if (h.size < h.cap || score > h.thresh || (score == h.thresh && id < h.data[0].id)) {
+        h.push(score, id);
+    }
+}
+
+static inline int extract_allowed_docs_exact(
+    const uint64_t* __restrict__ allow_bitset,
+    int bitset_words,
+    int N,
+    FsVec<int32_t>& allowed_docs,
+    bool& use_allowed
+) {
+    if (allow_bitset == nullptr) {
+        use_allowed = false;
+        return N;
+    }
+    if (bitset_words <= 0 || N <= 0) {
+        use_allowed = true;
+        return 0;
+    }
+    const int max_words = static_cast<int>(
+        fs_min<int64_t>(bitset_words, (static_cast<int64_t>(N) + 63) >> 6)
+    );
+    int total = 0;
+    for (int w = 0; w < max_words; ++w) {
+        uint64_t bits = allow_bitset[w];
+        const int64_t base = static_cast<int64_t>(w) << 6;
+        const int64_t rem = static_cast<int64_t>(N) - base;
+        if (rem < 64) bits &= ((1ULL << rem) - 1ULL);
+        total += static_cast<int>(popcnt64(bits));
+    }
+    if (total == 0) {
+        use_allowed = true;
+        return 0;
+    }
+    if (total == N) {
+        use_allowed = false;
+        return N;
+    }
+    allowed_docs.reserve(static_cast<size_t>(total));
+    for (int w = 0; w < max_words; ++w) {
+        uint64_t bits = allow_bitset[w];
+        const int64_t base = static_cast<int64_t>(w) << 6;
+        const int64_t rem = static_cast<int64_t>(N) - base;
+        if (rem < 64) bits &= ((1ULL << rem) - 1ULL);
+        while (bits != 0ULL) {
+            const int b = ctz64(bits);
+            bits &= (bits - 1ULL);
+            allowed_docs.push_back(static_cast<int32_t>(base + b));
+        }
+    }
+    use_allowed = true;
+    return total;
+}
+
+// ---- FP16 dot-product micro-kernels (q_f32 . d_f16_u16) ----
+
+static inline float dot_f16_1q_1d(const float* __restrict__ q0, const uint16_t* __restrict__ d0, int D) {
+    int k = 0;
+    float s0 = 0.0f;
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    for (; k + 8 <= D; k += 8) {
+        float16x8_t v = vreinterpretq_f16_u16(vld1q_u16(d0 + k));
+        a0 = vfmaq_f32(a0, vld1q_f32(q0 + k),     vcvt_f32_f16(vget_low_f16(v)));
+        a1 = vfmaq_f32(a1, vld1q_f32(q0 + k + 4), vcvt_f32_f16(vget_high_f16(v)));
+    }
+    s0 = vaddvq_f32(vaddq_f32(a0, a1));
+#elif FS_X86_64 && FS_ENABLE_AVX512_BW && FS_ENABLE_F16C
+    __m512 a0 = _mm512_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        __m512 dv = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + k)));
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q0 + k), dv, a0);
+    }
+    s0 = fs_hsum_ps512(a0);
+    if (k + 8 <= D) {
+        __m256 dv = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k)));
+        s0 += fs_hsum_ps256(_mm256_mul_ps(_mm256_loadu_ps(q0 + k), dv));
+        k += 8;
+    }
+#elif FS_X86_64 && FS_ENABLE_AVX2 && FS_ENABLE_F16C
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        __m256 d0v = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k)));
+        __m256 d1v = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k + 8)));
+        a0 = fs_fmadd_ps256(_mm256_loadu_ps(q0 + k),     d0v, a0);
+        a1 = fs_fmadd_ps256(_mm256_loadu_ps(q0 + k + 8), d1v, a1);
+    }
+    for (; k + 8 <= D; k += 8) {
+        __m256 d0v = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k)));
+        a0 = fs_fmadd_ps256(_mm256_loadu_ps(q0 + k), d0v, a0);
+    }
+    s0 = fs_hsum_ps256(_mm256_add_ps(a0, a1));
+#endif
+    for (; k < D; ++k) s0 += q0[k] * fp16_bits_to_f32(d0[k]);
+    return s0;
+}
+
+static inline void dot_f16_1q_2d(
+    const float* __restrict__ q0,
+    const uint16_t* __restrict__ d0,
+    const uint16_t* __restrict__ d1,
+    int D,
+    float& out0,
+    float& out1
+) {
+    int k = 0;
+    float s0 = 0.0f, s1 = 0.0f;
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+    float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f);
+    float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f);
+    for (; k + 8 <= D; k += 8) {
+        float32x4_t ql = vld1q_f32(q0 + k);
+        float32x4_t qh = vld1q_f32(q0 + k + 4);
+        float16x8_t v0 = vreinterpretq_f16_u16(vld1q_u16(d0 + k));
+        float16x8_t v1 = vreinterpretq_f16_u16(vld1q_u16(d1 + k));
+        a00 = vfmaq_f32(a00, ql, vcvt_f32_f16(vget_low_f16(v0)));
+        a01 = vfmaq_f32(a01, qh, vcvt_f32_f16(vget_high_f16(v0)));
+        a10 = vfmaq_f32(a10, ql, vcvt_f32_f16(vget_low_f16(v1)));
+        a11 = vfmaq_f32(a11, qh, vcvt_f32_f16(vget_high_f16(v1)));
+    }
+    s0 = vaddvq_f32(vaddq_f32(a00, a01));
+    s1 = vaddvq_f32(vaddq_f32(a10, a11));
+#elif FS_X86_64 && FS_ENABLE_AVX512_BW && FS_ENABLE_F16C
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        __m512 qv = _mm512_loadu_ps(q0 + k);
+        __m512 d0v = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + k)));
+        __m512 d1v = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d1 + k)));
+        a0 = _mm512_fmadd_ps(qv, d0v, a0);
+        a1 = _mm512_fmadd_ps(qv, d1v, a1);
+    }
+    s0 = fs_hsum_ps512(a0);
+    s1 = fs_hsum_ps512(a1);
+    if (k + 8 <= D) {
+        __m256 qv = _mm256_loadu_ps(q0 + k);
+        s0 += fs_hsum_ps256(_mm256_mul_ps(qv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k)))));
+        s1 += fs_hsum_ps256(_mm256_mul_ps(qv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d1 + k)))));
+        k += 8;
+    }
+#elif FS_X86_64 && FS_ENABLE_AVX2 && FS_ENABLE_F16C
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (; k + 8 <= D; k += 8) {
+        __m256 qv = _mm256_loadu_ps(q0 + k);
+        __m256 d0v = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k)));
+        __m256 d1v = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d1 + k)));
+        a0 = fs_fmadd_ps256(qv, d0v, a0);
+        a1 = fs_fmadd_ps256(qv, d1v, a1);
+    }
+    s0 = fs_hsum_ps256(a0);
+    s1 = fs_hsum_ps256(a1);
+#endif
+    for (; k < D; ++k) {
+        const float qv = q0[k];
+        s0 += qv * fp16_bits_to_f32(d0[k]);
+        s1 += qv * fp16_bits_to_f32(d1[k]);
+    }
+    out0 = s0;
+    out1 = s1;
+}
+
+static inline void dot_f16_4q_1d(
+    const float* __restrict__ q0, const float* __restrict__ q1,
+    const float* __restrict__ q2, const float* __restrict__ q3,
+    const uint16_t* __restrict__ d0,
+    int D,
+    float out4[4]
+) {
+    int k = 0;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f), a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f), b2 = vdupq_n_f32(0.0f), b3 = vdupq_n_f32(0.0f);
+    for (; k + 8 <= D; k += 8) {
+        float16x8_t v = vreinterpretq_f16_u16(vld1q_u16(d0 + k));
+        float32x4_t dl = vcvt_f32_f16(vget_low_f16(v));
+        float32x4_t dh = vcvt_f32_f16(vget_high_f16(v));
+        a0 = vfmaq_f32(a0, vld1q_f32(q0 + k), dl); b0 = vfmaq_f32(b0, vld1q_f32(q0 + k + 4), dh);
+        a1 = vfmaq_f32(a1, vld1q_f32(q1 + k), dl); b1 = vfmaq_f32(b1, vld1q_f32(q1 + k + 4), dh);
+        a2 = vfmaq_f32(a2, vld1q_f32(q2 + k), dl); b2 = vfmaq_f32(b2, vld1q_f32(q2 + k + 4), dh);
+        a3 = vfmaq_f32(a3, vld1q_f32(q3 + k), dl); b3 = vfmaq_f32(b3, vld1q_f32(q3 + k + 4), dh);
+    }
+    s0 = vaddvq_f32(vaddq_f32(a0, b0));
+    s1 = vaddvq_f32(vaddq_f32(a1, b1));
+    s2 = vaddvq_f32(vaddq_f32(a2, b2));
+    s3 = vaddvq_f32(vaddq_f32(a3, b3));
+#elif FS_X86_64 && FS_ENABLE_AVX512_BW && FS_ENABLE_F16C
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        __m512 dv = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + k)));
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q0 + k), dv, a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q1 + k), dv, a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q2 + k), dv, a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q3 + k), dv, a3);
+    }
+    s0 = fs_hsum_ps512(a0); s1 = fs_hsum_ps512(a1); s2 = fs_hsum_ps512(a2); s3 = fs_hsum_ps512(a3);
+    if (k + 8 <= D) {
+        __m256 dv = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k)));
+        s0 += fs_hsum_ps256(_mm256_mul_ps(_mm256_loadu_ps(q0 + k), dv));
+        s1 += fs_hsum_ps256(_mm256_mul_ps(_mm256_loadu_ps(q1 + k), dv));
+        s2 += fs_hsum_ps256(_mm256_mul_ps(_mm256_loadu_ps(q2 + k), dv));
+        s3 += fs_hsum_ps256(_mm256_mul_ps(_mm256_loadu_ps(q3 + k), dv));
+        k += 8;
+    }
+#elif FS_X86_64 && FS_ENABLE_AVX2 && FS_ENABLE_F16C
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    for (; k + 8 <= D; k += 8) {
+        __m256 dv = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k)));
+        a0 = fs_fmadd_ps256(_mm256_loadu_ps(q0 + k), dv, a0);
+        a1 = fs_fmadd_ps256(_mm256_loadu_ps(q1 + k), dv, a1);
+        a2 = fs_fmadd_ps256(_mm256_loadu_ps(q2 + k), dv, a2);
+        a3 = fs_fmadd_ps256(_mm256_loadu_ps(q3 + k), dv, a3);
+    }
+    s0 = fs_hsum_ps256(a0); s1 = fs_hsum_ps256(a1); s2 = fs_hsum_ps256(a2); s3 = fs_hsum_ps256(a3);
+#endif
+    for (; k < D; ++k) {
+        const float dv = fp16_bits_to_f32(d0[k]);
+        s0 += q0[k] * dv; s1 += q1[k] * dv; s2 += q2[k] * dv; s3 += q3[k] * dv;
+    }
+    out4[0] = s0; out4[1] = s1; out4[2] = s2; out4[3] = s3;
+}
+
+static inline void dot_f16_4q_2d(
+    const float* __restrict__ q0, const float* __restrict__ q1,
+    const float* __restrict__ q2, const float* __restrict__ q3,
+    const uint16_t* __restrict__ d0, const uint16_t* __restrict__ d1,
+    int D,
+    float out0[4], float out1[4]
+) {
+    int k = 0;
+    float s00 = 0.0f, s01 = 0.0f, s02 = 0.0f, s03 = 0.0f;
+    float s10 = 0.0f, s11 = 0.0f, s12 = 0.0f, s13 = 0.0f;
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+    float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f), a02 = vdupq_n_f32(0.0f), a03 = vdupq_n_f32(0.0f);
+    float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f), a12 = vdupq_n_f32(0.0f), a13 = vdupq_n_f32(0.0f);
+    for (; k + 8 <= D; k += 8) {
+        float16x8_t v0 = vreinterpretq_f16_u16(vld1q_u16(d0 + k));
+        float16x8_t v1 = vreinterpretq_f16_u16(vld1q_u16(d1 + k));
+        float32x4_t d0l = vcvt_f32_f16(vget_low_f16(v0)), d1l = vcvt_f32_f16(vget_low_f16(v1));
+        float32x4_t qv = vld1q_f32(q0 + k); a00 = vfmaq_f32(a00, qv, d0l); a10 = vfmaq_f32(a10, qv, d1l);
+        qv = vld1q_f32(q1 + k);             a01 = vfmaq_f32(a01, qv, d0l); a11 = vfmaq_f32(a11, qv, d1l);
+        qv = vld1q_f32(q2 + k);             a02 = vfmaq_f32(a02, qv, d0l); a12 = vfmaq_f32(a12, qv, d1l);
+        qv = vld1q_f32(q3 + k);             a03 = vfmaq_f32(a03, qv, d0l); a13 = vfmaq_f32(a13, qv, d1l);
+        float32x4_t d0h = vcvt_f32_f16(vget_high_f16(v0)), d1h = vcvt_f32_f16(vget_high_f16(v1));
+        qv = vld1q_f32(q0 + k + 4);         a00 = vfmaq_f32(a00, qv, d0h); a10 = vfmaq_f32(a10, qv, d1h);
+        qv = vld1q_f32(q1 + k + 4);         a01 = vfmaq_f32(a01, qv, d0h); a11 = vfmaq_f32(a11, qv, d1h);
+        qv = vld1q_f32(q2 + k + 4);         a02 = vfmaq_f32(a02, qv, d0h); a12 = vfmaq_f32(a12, qv, d1h);
+        qv = vld1q_f32(q3 + k + 4);         a03 = vfmaq_f32(a03, qv, d0h); a13 = vfmaq_f32(a13, qv, d1h);
+    }
+    s00 = vaddvq_f32(a00); s01 = vaddvq_f32(a01); s02 = vaddvq_f32(a02); s03 = vaddvq_f32(a03);
+    s10 = vaddvq_f32(a10); s11 = vaddvq_f32(a11); s12 = vaddvq_f32(a12); s13 = vaddvq_f32(a13);
+#elif FS_X86_64 && FS_ENABLE_AVX512_BW && FS_ENABLE_F16C
+    __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps(), a03 = _mm512_setzero_ps();
+    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        __m512 d0v = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0 + k)));
+        __m512 d1v = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(d1 + k)));
+        __m512 qv = _mm512_loadu_ps(q0 + k); a00 = _mm512_fmadd_ps(qv, d0v, a00); a10 = _mm512_fmadd_ps(qv, d1v, a10);
+        qv = _mm512_loadu_ps(q1 + k);        a01 = _mm512_fmadd_ps(qv, d0v, a01); a11 = _mm512_fmadd_ps(qv, d1v, a11);
+        qv = _mm512_loadu_ps(q2 + k);        a02 = _mm512_fmadd_ps(qv, d0v, a02); a12 = _mm512_fmadd_ps(qv, d1v, a12);
+        qv = _mm512_loadu_ps(q3 + k);        a03 = _mm512_fmadd_ps(qv, d0v, a03); a13 = _mm512_fmadd_ps(qv, d1v, a13);
+    }
+    s00 = fs_hsum_ps512(a00); s01 = fs_hsum_ps512(a01); s02 = fs_hsum_ps512(a02); s03 = fs_hsum_ps512(a03);
+    s10 = fs_hsum_ps512(a10); s11 = fs_hsum_ps512(a11); s12 = fs_hsum_ps512(a12); s13 = fs_hsum_ps512(a13);
+    if (k + 8 <= D) {
+        __m256 d0v = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k)));
+        __m256 d1v = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d1 + k)));
+        __m256 qv = _mm256_loadu_ps(q0 + k); s00 += fs_hsum_ps256(_mm256_mul_ps(qv, d0v)); s10 += fs_hsum_ps256(_mm256_mul_ps(qv, d1v));
+        qv = _mm256_loadu_ps(q1 + k);        s01 += fs_hsum_ps256(_mm256_mul_ps(qv, d0v)); s11 += fs_hsum_ps256(_mm256_mul_ps(qv, d1v));
+        qv = _mm256_loadu_ps(q2 + k);        s02 += fs_hsum_ps256(_mm256_mul_ps(qv, d0v)); s12 += fs_hsum_ps256(_mm256_mul_ps(qv, d1v));
+        qv = _mm256_loadu_ps(q3 + k);        s03 += fs_hsum_ps256(_mm256_mul_ps(qv, d0v)); s13 += fs_hsum_ps256(_mm256_mul_ps(qv, d1v));
+        k += 8;
+    }
+#elif FS_X86_64 && FS_ENABLE_AVX2 && FS_ENABLE_F16C
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+    for (; k + 8 <= D; k += 8) {
+        __m256 d0v = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d0 + k)));
+        __m256 d1v = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(d1 + k)));
+        __m256 qv = _mm256_loadu_ps(q0 + k); a00 = fs_fmadd_ps256(qv, d0v, a00); a10 = fs_fmadd_ps256(qv, d1v, a10);
+        qv = _mm256_loadu_ps(q1 + k);        a01 = fs_fmadd_ps256(qv, d0v, a01); a11 = fs_fmadd_ps256(qv, d1v, a11);
+        qv = _mm256_loadu_ps(q2 + k);        a02 = fs_fmadd_ps256(qv, d0v, a02); a12 = fs_fmadd_ps256(qv, d1v, a12);
+        qv = _mm256_loadu_ps(q3 + k);        a03 = fs_fmadd_ps256(qv, d0v, a03); a13 = fs_fmadd_ps256(qv, d1v, a13);
+    }
+    s00 = fs_hsum_ps256(a00); s01 = fs_hsum_ps256(a01); s02 = fs_hsum_ps256(a02); s03 = fs_hsum_ps256(a03);
+    s10 = fs_hsum_ps256(a10); s11 = fs_hsum_ps256(a11); s12 = fs_hsum_ps256(a12); s13 = fs_hsum_ps256(a13);
+#endif
+    for (; k < D; ++k) {
+        const float x0 = fp16_bits_to_f32(d0[k]), x1 = fp16_bits_to_f32(d1[k]);
+        const float vq0 = q0[k], vq1 = q1[k], vq2 = q2[k], vq3 = q3[k];
+        s00 += vq0 * x0; s01 += vq1 * x0; s02 += vq2 * x0; s03 += vq3 * x0;
+        s10 += vq0 * x1; s11 += vq1 * x1; s12 += vq2 * x1; s13 += vq3 * x1;
+    }
+    out0[0] = s00; out0[1] = s01; out0[2] = s02; out0[3] = s03;
+    out1[0] = s10; out1[1] = s11; out1[2] = s12; out1[3] = s13;
+}
+
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+static inline void dot_f16_4q_4d_neon(
+    const float* __restrict__ q0, const float* __restrict__ q1,
+    const float* __restrict__ q2, const float* __restrict__ q3,
+    const uint16_t* __restrict__ d0, const uint16_t* __restrict__ d1,
+    const uint16_t* __restrict__ d2, const uint16_t* __restrict__ d3,
+    int D,
+    float out[4][4]
+) {
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+    int k = 0;
+    for (; k + 8 <= D; k += 8) {
+        float16x8_t v0 = vreinterpretq_f16_u16(vld1q_u16(d0 + k));
+        float16x8_t v1 = vreinterpretq_f16_u16(vld1q_u16(d1 + k));
+        float16x8_t v2 = vreinterpretq_f16_u16(vld1q_u16(d2 + k));
+        float16x8_t v3 = vreinterpretq_f16_u16(vld1q_u16(d3 + k));
+
+        float32x4_t d0v = vcvt_f32_f16(vget_low_f16(v0));
+        float32x4_t d1v = vcvt_f32_f16(vget_low_f16(v1));
+        float32x4_t d2v = vcvt_f32_f16(vget_low_f16(v2));
+        float32x4_t d3v = vcvt_f32_f16(vget_low_f16(v3));
+
+        float32x4_t qv = vld1q_f32(q0 + k);
+        c00 = vfmaq_f32(c00, qv, d0v); c01 = vfmaq_f32(c01, qv, d1v); c02 = vfmaq_f32(c02, qv, d2v); c03 = vfmaq_f32(c03, qv, d3v);
+        qv = vld1q_f32(q1 + k);
+        c10 = vfmaq_f32(c10, qv, d0v); c11 = vfmaq_f32(c11, qv, d1v); c12 = vfmaq_f32(c12, qv, d2v); c13 = vfmaq_f32(c13, qv, d3v);
+        qv = vld1q_f32(q2 + k);
+        c20 = vfmaq_f32(c20, qv, d0v); c21 = vfmaq_f32(c21, qv, d1v); c22 = vfmaq_f32(c22, qv, d2v); c23 = vfmaq_f32(c23, qv, d3v);
+        qv = vld1q_f32(q3 + k);
+        c30 = vfmaq_f32(c30, qv, d0v); c31 = vfmaq_f32(c31, qv, d1v); c32 = vfmaq_f32(c32, qv, d2v); c33 = vfmaq_f32(c33, qv, d3v);
+
+        d0v = vcvt_f32_f16(vget_high_f16(v0));
+        d1v = vcvt_f32_f16(vget_high_f16(v1));
+        d2v = vcvt_f32_f16(vget_high_f16(v2));
+        d3v = vcvt_f32_f16(vget_high_f16(v3));
+
+        qv = vld1q_f32(q0 + k + 4);
+        c00 = vfmaq_f32(c00, qv, d0v); c01 = vfmaq_f32(c01, qv, d1v); c02 = vfmaq_f32(c02, qv, d2v); c03 = vfmaq_f32(c03, qv, d3v);
+        qv = vld1q_f32(q1 + k + 4);
+        c10 = vfmaq_f32(c10, qv, d0v); c11 = vfmaq_f32(c11, qv, d1v); c12 = vfmaq_f32(c12, qv, d2v); c13 = vfmaq_f32(c13, qv, d3v);
+        qv = vld1q_f32(q2 + k + 4);
+        c20 = vfmaq_f32(c20, qv, d0v); c21 = vfmaq_f32(c21, qv, d1v); c22 = vfmaq_f32(c22, qv, d2v); c23 = vfmaq_f32(c23, qv, d3v);
+        qv = vld1q_f32(q3 + k + 4);
+        c30 = vfmaq_f32(c30, qv, d0v); c31 = vfmaq_f32(c31, qv, d1v); c32 = vfmaq_f32(c32, qv, d2v); c33 = vfmaq_f32(c33, qv, d3v);
+    }
+    out[0][0] = vaddvq_f32(c00); out[0][1] = vaddvq_f32(c01); out[0][2] = vaddvq_f32(c02); out[0][3] = vaddvq_f32(c03);
+    out[1][0] = vaddvq_f32(c10); out[1][1] = vaddvq_f32(c11); out[1][2] = vaddvq_f32(c12); out[1][3] = vaddvq_f32(c13);
+    out[2][0] = vaddvq_f32(c20); out[2][1] = vaddvq_f32(c21); out[2][2] = vaddvq_f32(c22); out[2][3] = vaddvq_f32(c23);
+    out[3][0] = vaddvq_f32(c30); out[3][1] = vaddvq_f32(c31); out[3][2] = vaddvq_f32(c32); out[3][3] = vaddvq_f32(c33);
+    for (; k < D; ++k) {
+        const float x0 = fp16_bits_to_f32(d0[k]), x1 = fp16_bits_to_f32(d1[k]);
+        const float x2 = fp16_bits_to_f32(d2[k]), x3 = fp16_bits_to_f32(d3[k]);
+        const float a0 = q0[k], a1 = q1[k], a2 = q2[k], a3 = q3[k];
+        out[0][0] += a0 * x0; out[0][1] += a0 * x1; out[0][2] += a0 * x2; out[0][3] += a0 * x3;
+        out[1][0] += a1 * x0; out[1][1] += a1 * x1; out[1][2] += a1 * x2; out[1][3] += a1 * x3;
+        out[2][0] += a2 * x0; out[2][1] += a2 * x1; out[2][2] += a2 * x2; out[2][3] += a2 * x3;
+        out[3][0] += a3 * x0; out[3][1] += a3 * x1; out[3][2] += a3 * x2; out[3][3] += a3 * x3;
+    }
+}
+#endif
+
+// ---- FP32 dot-product micro-kernels (q_f32 . d_f32) ----
+
+static inline float dot_f32_1q_1d(const float* __restrict__ q0, const float* __restrict__ d0, int D) {
+    int k = 0;
+    float s0 = 0.0f;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    for (; k + 8 <= D; k += 8) {
+        a0 = vfmaq_f32(a0, vld1q_f32(q0 + k),     vld1q_f32(d0 + k));
+        a1 = vfmaq_f32(a1, vld1q_f32(q0 + k + 4), vld1q_f32(d0 + k + 4));
+    }
+    for (; k + 4 <= D; k += 4) {
+        a0 = vfmaq_f32(a0, vld1q_f32(q0 + k), vld1q_f32(d0 + k));
+    }
+    s0 = vaddvq_f32(vaddq_f32(a0, a1));
+#elif FS_X86_64 && FS_ENABLE_AVX512_BW
+    __m512 a0 = _mm512_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q0 + k), _mm512_loadu_ps(d0 + k), a0);
+    }
+    s0 = fs_hsum_ps512(a0);
+    if (k + 8 <= D) {
+        s0 += fs_hsum_ps256(_mm256_mul_ps(_mm256_loadu_ps(q0 + k), _mm256_loadu_ps(d0 + k)));
+        k += 8;
+    }
+#elif FS_X86_64 && FS_ENABLE_AVX2
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        a0 = fs_fmadd_ps256(_mm256_loadu_ps(q0 + k),     _mm256_loadu_ps(d0 + k),     a0);
+        a1 = fs_fmadd_ps256(_mm256_loadu_ps(q0 + k + 8), _mm256_loadu_ps(d0 + k + 8), a1);
+    }
+    for (; k + 8 <= D; k += 8) {
+        a0 = fs_fmadd_ps256(_mm256_loadu_ps(q0 + k), _mm256_loadu_ps(d0 + k), a0);
+    }
+    s0 = fs_hsum_ps256(_mm256_add_ps(a0, a1));
+#elif FS_X86_64 && FS_ENABLE_SSE42
+    __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps();
+    for (; k + 8 <= D; k += 8) {
+        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(q0 + k),     _mm_loadu_ps(d0 + k)));
+        a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(q0 + k + 4), _mm_loadu_ps(d0 + k + 4)));
+    }
+    for (; k + 4 <= D; k += 4) {
+        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(q0 + k), _mm_loadu_ps(d0 + k)));
+    }
+    s0 = fs_hsum_ps128(_mm_add_ps(a0, a1));
+#endif
+    for (; k < D; ++k) s0 += q0[k] * d0[k];
+    return s0;
+}
+
+static inline void dot_f32_1q_2d(
+    const float* __restrict__ q0,
+    const float* __restrict__ d0,
+    const float* __restrict__ d1,
+    int D,
+    float& out0,
+    float& out1
+) {
+    int k = 0;
+    float s0 = 0.0f, s1 = 0.0f;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f);
+    float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f);
+    for (; k + 8 <= D; k += 8) {
+        float32x4_t ql = vld1q_f32(q0 + k);
+        float32x4_t qh = vld1q_f32(q0 + k + 4);
+        a00 = vfmaq_f32(a00, ql, vld1q_f32(d0 + k));
+        a01 = vfmaq_f32(a01, qh, vld1q_f32(d0 + k + 4));
+        a10 = vfmaq_f32(a10, ql, vld1q_f32(d1 + k));
+        a11 = vfmaq_f32(a11, qh, vld1q_f32(d1 + k + 4));
+    }
+    for (; k + 4 <= D; k += 4) {
+        float32x4_t ql = vld1q_f32(q0 + k);
+        a00 = vfmaq_f32(a00, ql, vld1q_f32(d0 + k));
+        a10 = vfmaq_f32(a10, ql, vld1q_f32(d1 + k));
+    }
+    s0 = vaddvq_f32(vaddq_f32(a00, a01));
+    s1 = vaddvq_f32(vaddq_f32(a10, a11));
+#elif FS_X86_64 && FS_ENABLE_AVX512_BW
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        __m512 qv = _mm512_loadu_ps(q0 + k);
+        a0 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(d0 + k), a0);
+        a1 = _mm512_fmadd_ps(qv, _mm512_loadu_ps(d1 + k), a1);
+    }
+    s0 = fs_hsum_ps512(a0);
+    s1 = fs_hsum_ps512(a1);
+    if (k + 8 <= D) {
+        __m256 qv = _mm256_loadu_ps(q0 + k);
+        s0 += fs_hsum_ps256(_mm256_mul_ps(qv, _mm256_loadu_ps(d0 + k)));
+        s1 += fs_hsum_ps256(_mm256_mul_ps(qv, _mm256_loadu_ps(d1 + k)));
+        k += 8;
+    }
+#elif FS_X86_64 && FS_ENABLE_AVX2
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (; k + 8 <= D; k += 8) {
+        __m256 qv = _mm256_loadu_ps(q0 + k);
+        a0 = fs_fmadd_ps256(qv, _mm256_loadu_ps(d0 + k), a0);
+        a1 = fs_fmadd_ps256(qv, _mm256_loadu_ps(d1 + k), a1);
+    }
+    s0 = fs_hsum_ps256(a0);
+    s1 = fs_hsum_ps256(a1);
+#elif FS_X86_64 && FS_ENABLE_SSE42
+    __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps();
+    for (; k + 4 <= D; k += 4) {
+        __m128 qv = _mm_loadu_ps(q0 + k);
+        a0 = _mm_add_ps(a0, _mm_mul_ps(qv, _mm_loadu_ps(d0 + k)));
+        a1 = _mm_add_ps(a1, _mm_mul_ps(qv, _mm_loadu_ps(d1 + k)));
+    }
+    s0 = fs_hsum_ps128(a0);
+    s1 = fs_hsum_ps128(a1);
+#endif
+    for (; k < D; ++k) {
+        const float qv = q0[k];
+        s0 += qv * d0[k];
+        s1 += qv * d1[k];
+    }
+    out0 = s0;
+    out1 = s1;
+}
+
+static inline void dot_f32_4q_1d(
+    const float* __restrict__ q0, const float* __restrict__ q1,
+    const float* __restrict__ q2, const float* __restrict__ q3,
+    const float* __restrict__ d0,
+    int D,
+    float out4[4]
+) {
+    int k = 0;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f), a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f), b2 = vdupq_n_f32(0.0f), b3 = vdupq_n_f32(0.0f);
+    for (; k + 8 <= D; k += 8) {
+        float32x4_t dl = vld1q_f32(d0 + k);
+        float32x4_t dh = vld1q_f32(d0 + k + 4);
+        a0 = vfmaq_f32(a0, vld1q_f32(q0 + k), dl); b0 = vfmaq_f32(b0, vld1q_f32(q0 + k + 4), dh);
+        a1 = vfmaq_f32(a1, vld1q_f32(q1 + k), dl); b1 = vfmaq_f32(b1, vld1q_f32(q1 + k + 4), dh);
+        a2 = vfmaq_f32(a2, vld1q_f32(q2 + k), dl); b2 = vfmaq_f32(b2, vld1q_f32(q2 + k + 4), dh);
+        a3 = vfmaq_f32(a3, vld1q_f32(q3 + k), dl); b3 = vfmaq_f32(b3, vld1q_f32(q3 + k + 4), dh);
+    }
+    for (; k + 4 <= D; k += 4) {
+        float32x4_t dl = vld1q_f32(d0 + k);
+        a0 = vfmaq_f32(a0, vld1q_f32(q0 + k), dl);
+        a1 = vfmaq_f32(a1, vld1q_f32(q1 + k), dl);
+        a2 = vfmaq_f32(a2, vld1q_f32(q2 + k), dl);
+        a3 = vfmaq_f32(a3, vld1q_f32(q3 + k), dl);
+    }
+    s0 = vaddvq_f32(vaddq_f32(a0, b0));
+    s1 = vaddvq_f32(vaddq_f32(a1, b1));
+    s2 = vaddvq_f32(vaddq_f32(a2, b2));
+    s3 = vaddvq_f32(vaddq_f32(a3, b3));
+#elif FS_X86_64 && FS_ENABLE_AVX512_BW
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        __m512 dv = _mm512_loadu_ps(d0 + k);
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q0 + k), dv, a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q1 + k), dv, a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q2 + k), dv, a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q3 + k), dv, a3);
+    }
+    s0 = fs_hsum_ps512(a0); s1 = fs_hsum_ps512(a1); s2 = fs_hsum_ps512(a2); s3 = fs_hsum_ps512(a3);
+    if (k + 8 <= D) {
+        __m256 dv = _mm256_loadu_ps(d0 + k);
+        s0 += fs_hsum_ps256(_mm256_mul_ps(_mm256_loadu_ps(q0 + k), dv));
+        s1 += fs_hsum_ps256(_mm256_mul_ps(_mm256_loadu_ps(q1 + k), dv));
+        s2 += fs_hsum_ps256(_mm256_mul_ps(_mm256_loadu_ps(q2 + k), dv));
+        s3 += fs_hsum_ps256(_mm256_mul_ps(_mm256_loadu_ps(q3 + k), dv));
+        k += 8;
+    }
+#elif FS_X86_64 && FS_ENABLE_AVX2
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    for (; k + 8 <= D; k += 8) {
+        __m256 dv = _mm256_loadu_ps(d0 + k);
+        a0 = fs_fmadd_ps256(_mm256_loadu_ps(q0 + k), dv, a0);
+        a1 = fs_fmadd_ps256(_mm256_loadu_ps(q1 + k), dv, a1);
+        a2 = fs_fmadd_ps256(_mm256_loadu_ps(q2 + k), dv, a2);
+        a3 = fs_fmadd_ps256(_mm256_loadu_ps(q3 + k), dv, a3);
+    }
+    s0 = fs_hsum_ps256(a0); s1 = fs_hsum_ps256(a1); s2 = fs_hsum_ps256(a2); s3 = fs_hsum_ps256(a3);
+#elif FS_X86_64 && FS_ENABLE_SSE42
+    __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps(), a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
+    for (; k + 4 <= D; k += 4) {
+        __m128 dv = _mm_loadu_ps(d0 + k);
+        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(q0 + k), dv));
+        a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(q1 + k), dv));
+        a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(q2 + k), dv));
+        a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(q3 + k), dv));
+    }
+    s0 = fs_hsum_ps128(a0); s1 = fs_hsum_ps128(a1); s2 = fs_hsum_ps128(a2); s3 = fs_hsum_ps128(a3);
+#endif
+    for (; k < D; ++k) {
+        const float dv = d0[k];
+        s0 += q0[k] * dv; s1 += q1[k] * dv; s2 += q2[k] * dv; s3 += q3[k] * dv;
+    }
+    out4[0] = s0; out4[1] = s1; out4[2] = s2; out4[3] = s3;
+}
+
+static inline void dot_f32_4q_2d(
+    const float* __restrict__ q0, const float* __restrict__ q1,
+    const float* __restrict__ q2, const float* __restrict__ q3,
+    const float* __restrict__ d0, const float* __restrict__ d1,
+    int D,
+    float out0[4], float out1[4]
+) {
+    int k = 0;
+    float s00 = 0.0f, s01 = 0.0f, s02 = 0.0f, s03 = 0.0f;
+    float s10 = 0.0f, s11 = 0.0f, s12 = 0.0f, s13 = 0.0f;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f), a02 = vdupq_n_f32(0.0f), a03 = vdupq_n_f32(0.0f);
+    float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f), a12 = vdupq_n_f32(0.0f), a13 = vdupq_n_f32(0.0f);
+    for (; k + 4 <= D; k += 4) {
+        float32x4_t d0v = vld1q_f32(d0 + k), d1v = vld1q_f32(d1 + k);
+        float32x4_t qv = vld1q_f32(q0 + k); a00 = vfmaq_f32(a00, qv, d0v); a10 = vfmaq_f32(a10, qv, d1v);
+        qv = vld1q_f32(q1 + k);             a01 = vfmaq_f32(a01, qv, d0v); a11 = vfmaq_f32(a11, qv, d1v);
+        qv = vld1q_f32(q2 + k);             a02 = vfmaq_f32(a02, qv, d0v); a12 = vfmaq_f32(a12, qv, d1v);
+        qv = vld1q_f32(q3 + k);             a03 = vfmaq_f32(a03, qv, d0v); a13 = vfmaq_f32(a13, qv, d1v);
+    }
+    s00 = vaddvq_f32(a00); s01 = vaddvq_f32(a01); s02 = vaddvq_f32(a02); s03 = vaddvq_f32(a03);
+    s10 = vaddvq_f32(a10); s11 = vaddvq_f32(a11); s12 = vaddvq_f32(a12); s13 = vaddvq_f32(a13);
+#elif FS_X86_64 && FS_ENABLE_AVX512_BW
+    __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps(), a03 = _mm512_setzero_ps();
+    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
+    for (; k + 16 <= D; k += 16) {
+        __m512 d0v = _mm512_loadu_ps(d0 + k), d1v = _mm512_loadu_ps(d1 + k);
+        __m512 qv = _mm512_loadu_ps(q0 + k); a00 = _mm512_fmadd_ps(qv, d0v, a00); a10 = _mm512_fmadd_ps(qv, d1v, a10);
+        qv = _mm512_loadu_ps(q1 + k);        a01 = _mm512_fmadd_ps(qv, d0v, a01); a11 = _mm512_fmadd_ps(qv, d1v, a11);
+        qv = _mm512_loadu_ps(q2 + k);        a02 = _mm512_fmadd_ps(qv, d0v, a02); a12 = _mm512_fmadd_ps(qv, d1v, a12);
+        qv = _mm512_loadu_ps(q3 + k);        a03 = _mm512_fmadd_ps(qv, d0v, a03); a13 = _mm512_fmadd_ps(qv, d1v, a13);
+    }
+    s00 = fs_hsum_ps512(a00); s01 = fs_hsum_ps512(a01); s02 = fs_hsum_ps512(a02); s03 = fs_hsum_ps512(a03);
+    s10 = fs_hsum_ps512(a10); s11 = fs_hsum_ps512(a11); s12 = fs_hsum_ps512(a12); s13 = fs_hsum_ps512(a13);
+    if (k + 8 <= D) {
+        __m256 d0v = _mm256_loadu_ps(d0 + k), d1v = _mm256_loadu_ps(d1 + k);
+        __m256 qv = _mm256_loadu_ps(q0 + k); s00 += fs_hsum_ps256(_mm256_mul_ps(qv, d0v)); s10 += fs_hsum_ps256(_mm256_mul_ps(qv, d1v));
+        qv = _mm256_loadu_ps(q1 + k);        s01 += fs_hsum_ps256(_mm256_mul_ps(qv, d0v)); s11 += fs_hsum_ps256(_mm256_mul_ps(qv, d1v));
+        qv = _mm256_loadu_ps(q2 + k);        s02 += fs_hsum_ps256(_mm256_mul_ps(qv, d0v)); s12 += fs_hsum_ps256(_mm256_mul_ps(qv, d1v));
+        qv = _mm256_loadu_ps(q3 + k);        s03 += fs_hsum_ps256(_mm256_mul_ps(qv, d0v)); s13 += fs_hsum_ps256(_mm256_mul_ps(qv, d1v));
+        k += 8;
+    }
+#elif FS_X86_64 && FS_ENABLE_AVX2
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+    for (; k + 8 <= D; k += 8) {
+        __m256 d0v = _mm256_loadu_ps(d0 + k), d1v = _mm256_loadu_ps(d1 + k);
+        __m256 qv = _mm256_loadu_ps(q0 + k); a00 = fs_fmadd_ps256(qv, d0v, a00); a10 = fs_fmadd_ps256(qv, d1v, a10);
+        qv = _mm256_loadu_ps(q1 + k);        a01 = fs_fmadd_ps256(qv, d0v, a01); a11 = fs_fmadd_ps256(qv, d1v, a11);
+        qv = _mm256_loadu_ps(q2 + k);        a02 = fs_fmadd_ps256(qv, d0v, a02); a12 = fs_fmadd_ps256(qv, d1v, a12);
+        qv = _mm256_loadu_ps(q3 + k);        a03 = fs_fmadd_ps256(qv, d0v, a03); a13 = fs_fmadd_ps256(qv, d1v, a13);
+    }
+    s00 = fs_hsum_ps256(a00); s01 = fs_hsum_ps256(a01); s02 = fs_hsum_ps256(a02); s03 = fs_hsum_ps256(a03);
+    s10 = fs_hsum_ps256(a10); s11 = fs_hsum_ps256(a11); s12 = fs_hsum_ps256(a12); s13 = fs_hsum_ps256(a13);
+#elif FS_X86_64 && FS_ENABLE_SSE42
+    __m128 a00 = _mm_setzero_ps(), a01 = _mm_setzero_ps(), a02 = _mm_setzero_ps(), a03 = _mm_setzero_ps();
+    __m128 a10 = _mm_setzero_ps(), a11 = _mm_setzero_ps(), a12 = _mm_setzero_ps(), a13 = _mm_setzero_ps();
+    for (; k + 4 <= D; k += 4) {
+        __m128 d0v = _mm_loadu_ps(d0 + k), d1v = _mm_loadu_ps(d1 + k);
+        __m128 qv = _mm_loadu_ps(q0 + k); a00 = _mm_add_ps(a00, _mm_mul_ps(qv, d0v)); a10 = _mm_add_ps(a10, _mm_mul_ps(qv, d1v));
+        qv = _mm_loadu_ps(q1 + k);        a01 = _mm_add_ps(a01, _mm_mul_ps(qv, d0v)); a11 = _mm_add_ps(a11, _mm_mul_ps(qv, d1v));
+        qv = _mm_loadu_ps(q2 + k);        a02 = _mm_add_ps(a02, _mm_mul_ps(qv, d0v)); a12 = _mm_add_ps(a12, _mm_mul_ps(qv, d1v));
+        qv = _mm_loadu_ps(q3 + k);        a03 = _mm_add_ps(a03, _mm_mul_ps(qv, d0v)); a13 = _mm_add_ps(a13, _mm_mul_ps(qv, d1v));
+    }
+    s00 = fs_hsum_ps128(a00); s01 = fs_hsum_ps128(a01); s02 = fs_hsum_ps128(a02); s03 = fs_hsum_ps128(a03);
+    s10 = fs_hsum_ps128(a10); s11 = fs_hsum_ps128(a11); s12 = fs_hsum_ps128(a12); s13 = fs_hsum_ps128(a13);
+#endif
+    for (; k < D; ++k) {
+        const float x0 = d0[k], x1 = d1[k];
+        const float vq0 = q0[k], vq1 = q1[k], vq2 = q2[k], vq3 = q3[k];
+        s00 += vq0 * x0; s01 += vq1 * x0; s02 += vq2 * x0; s03 += vq3 * x0;
+        s10 += vq0 * x1; s11 += vq1 * x1; s12 += vq2 * x1; s13 += vq3 * x1;
+    }
+    out0[0] = s00; out0[1] = s01; out0[2] = s02; out0[3] = s03;
+    out1[0] = s10; out1[1] = s11; out1[2] = s12; out1[3] = s13;
+}
+
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+static inline void dot_f32_4q_4d_neon(
+    const float* __restrict__ q0, const float* __restrict__ q1,
+    const float* __restrict__ q2, const float* __restrict__ q3,
+    const float* __restrict__ d0, const float* __restrict__ d1,
+    const float* __restrict__ d2, const float* __restrict__ d3,
+    int D,
+    float out[4][4]
+) {
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+    int k = 0;
+    for (; k + 4 <= D; k += 4) {
+        float32x4_t d0v = vld1q_f32(d0 + k), d1v = vld1q_f32(d1 + k);
+        float32x4_t d2v = vld1q_f32(d2 + k), d3v = vld1q_f32(d3 + k);
+        float32x4_t qv = vld1q_f32(q0 + k);
+        c00 = vfmaq_f32(c00, qv, d0v); c01 = vfmaq_f32(c01, qv, d1v); c02 = vfmaq_f32(c02, qv, d2v); c03 = vfmaq_f32(c03, qv, d3v);
+        qv = vld1q_f32(q1 + k);
+        c10 = vfmaq_f32(c10, qv, d0v); c11 = vfmaq_f32(c11, qv, d1v); c12 = vfmaq_f32(c12, qv, d2v); c13 = vfmaq_f32(c13, qv, d3v);
+        qv = vld1q_f32(q2 + k);
+        c20 = vfmaq_f32(c20, qv, d0v); c21 = vfmaq_f32(c21, qv, d1v); c22 = vfmaq_f32(c22, qv, d2v); c23 = vfmaq_f32(c23, qv, d3v);
+        qv = vld1q_f32(q3 + k);
+        c30 = vfmaq_f32(c30, qv, d0v); c31 = vfmaq_f32(c31, qv, d1v); c32 = vfmaq_f32(c32, qv, d2v); c33 = vfmaq_f32(c33, qv, d3v);
+    }
+    out[0][0] = vaddvq_f32(c00); out[0][1] = vaddvq_f32(c01); out[0][2] = vaddvq_f32(c02); out[0][3] = vaddvq_f32(c03);
+    out[1][0] = vaddvq_f32(c10); out[1][1] = vaddvq_f32(c11); out[1][2] = vaddvq_f32(c12); out[1][3] = vaddvq_f32(c13);
+    out[2][0] = vaddvq_f32(c20); out[2][1] = vaddvq_f32(c21); out[2][2] = vaddvq_f32(c22); out[2][3] = vaddvq_f32(c23);
+    out[3][0] = vaddvq_f32(c30); out[3][1] = vaddvq_f32(c31); out[3][2] = vaddvq_f32(c32); out[3][3] = vaddvq_f32(c33);
+    for (; k < D; ++k) {
+        const float x0 = d0[k], x1 = d1[k], x2 = d2[k], x3 = d3[k];
+        const float a0 = q0[k], a1 = q1[k], a2 = q2[k], a3 = q3[k];
+        out[0][0] += a0 * x0; out[0][1] += a0 * x1; out[0][2] += a0 * x2; out[0][3] += a0 * x3;
+        out[1][0] += a1 * x0; out[1][1] += a1 * x1; out[1][2] += a1 * x2; out[1][3] += a1 * x3;
+        out[2][0] += a2 * x0; out[2][1] += a2 * x1; out[2][2] += a2 * x2; out[2][3] += a2 * x3;
+        out[3][0] += a3 * x0; out[3][1] += a3 * x1; out[3][2] += a3 * x2; out[3][3] += a3 * x3;
+    }
+}
+#endif
+
 } // namespace
 
 extern "C" {
@@ -11161,6 +11919,658 @@ FS_API void FS_EXPORT(int8_topk)(
     float* __restrict__ out_scores
 ) {
     FS_EXPORT(int8_topk_filtered)(q_i8, q_sc_u16, d_i8, d_sc_u16, Q, N, D, top_k, max_threads, nullptr, 0, out_indices, out_scores);
+}
+
+FS_API void FS_EXPORT(fp16_topk_filtered)(
+    const float* __restrict__ q_f32,
+    const uint16_t* __restrict__ d_f16_u16,
+    int Q,
+    int N,
+    int D,
+    int top_k,
+    int max_threads,
+    const uint64_t* __restrict__ allow_bitset,
+    int bitset_words,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    auto fill_empty = [&]() {
+        for (int qi = 0; qi < Q; ++qi) {
+            for (int k = 0; k < top_k; ++k) {
+                out_indices[static_cast<size_t>(qi) * top_k + k] = -1;
+                out_scores[static_cast<size_t>(qi) * top_k + k] = -1e30f;
+            }
+        }
+    };
+    if (N <= 0 || D < 0) { fill_empty(); return; }
+
+    FsVec<int32_t> allowed_docs;
+    bool use_allowed = false;
+    const int scan_n = extract_allowed_docs_exact(allow_bitset, bitset_words, N, allowed_docs, use_allowed);
+    if (scan_n <= 0) { fill_empty(); return; }
+
+    const int eff_k = fs_min(top_k, scan_n);
+    const int workers = detect_worker_threads(max_threads);
+    const int32_t* allowed_ptr = use_allowed ? allowed_docs.data() : nullptr;
+
+#if defined(__APPLE__) && FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+    if (Q >= 16 && D >= 32 && scan_n >= 64) {
+        FsCblasSgemmFn sgemm = fs_get_cblas_sgemm();
+        constexpr size_t kMaxPanelBytes = 1024ULL * 1024ULL;
+        const size_t row_bytes = static_cast<size_t>(D) * sizeof(float);
+        const size_t total_panel_rows = kMaxPanelBytes / row_bytes;
+        if (sgemm != nullptr && total_panel_rows >= 32ULL) {
+            int n_tasks = (workers <= 1) ? 1 : fs_min(workers, fs_max(1, scan_n / 512));
+            if (n_tasks > 1 && (total_panel_rows / static_cast<size_t>(n_tasks)) < 32ULL) {
+                n_tasks = fs_max(1, static_cast<int>(total_panel_rows / 32ULL));
+            }
+            const uint64_t amx_heap_elems =
+                static_cast<uint64_t>(n_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(eff_k);
+            if (amx_heap_elems <= (1ULL << 18)) {
+                int tile_n = fs_min(64, static_cast<int>(total_panel_rows / static_cast<size_t>(n_tasks)));
+                if (tile_n >= 16) tile_n = (tile_n / 16) * 16;
+                if (tile_n < 1) tile_n = 1;
+                const int q_tile = fs_min(Q, 64);
+
+                FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k));
+                FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q), 0);
+                parallel_for_chunks(n_tasks, [&](int tid) {
+                    const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_tasks);
+                    const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_tasks);
+                    if (s0 >= s1) return;
+                    FsVec<FlatTopK> heaps(static_cast<size_t>(Q));
+                    ScoreId* base_h = flat_heaps.data() + static_cast<size_t>(tid) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k);
+                    for (int qi = 0; qi < Q; ++qi) heaps[qi].init(base_h + static_cast<size_t>(qi) * static_cast<size_t>(eff_k), eff_k);
+                    FsVec<float> panel(static_cast<size_t>(tile_n) * static_cast<size_t>(D));
+                    FsVec<float> sc_buf(static_cast<size_t>(q_tile) * static_cast<size_t>(tile_n));
+                    for (int b0 = s0; b0 < s1; b0 += tile_n) {
+                        const int bn = fs_min(tile_n, s1 - b0);
+                        if (allowed_ptr != nullptr) {
+                            for (int i = 0; i < bn; ++i) {
+                                const int id = allowed_ptr[b0 + i];
+                                fs_cvt_fp16_row_to_f32_neon(
+                                    d_f16_u16 + static_cast<size_t>(id) * D,
+                                    panel.data() + static_cast<size_t>(i) * D,
+                                    D
+                                );
+                            }
+                        } else {
+                            for (int i = 0; i < bn; ++i) {
+                                fs_cvt_fp16_row_to_f32_neon(
+                                    d_f16_u16 + static_cast<size_t>(b0 + i) * D,
+                                    panel.data() + static_cast<size_t>(i) * D,
+                                    D
+                                );
+                            }
+                        }
+                        for (int q0 = 0; q0 < Q; q0 += q_tile) {
+                            const int qn = fs_min(q_tile, Q - q0);
+                            sgemm(
+                                101, 111, 112, qn, bn, D, 1.0f,
+                                q_f32 + static_cast<size_t>(q0) * D, D,
+                                panel.data(), D,
+                                0.0f, sc_buf.data(), bn
+                            );
+                            for (int lq = 0; lq < qn; ++lq) {
+                                const float* row = sc_buf.data() + static_cast<size_t>(lq) * bn;
+                                FlatTopK& h = heaps[q0 + lq];
+                                if (allowed_ptr != nullptr) {
+                                    for (int i = 0; i < bn; ++i) push_topk_fast(h, row[i], allowed_ptr[b0 + i]);
+                                } else {
+                                    for (int i = 0; i < bn; ++i) push_topk_fast(h, row[i], b0 + i);
+                                }
+                            }
+                        }
+                    }
+                    const size_t t_off = static_cast<size_t>(tid) * static_cast<size_t>(Q);
+                    for (int qi = 0; qi < Q; ++qi) heap_sizes[t_off + static_cast<size_t>(qi)] = heaps[qi].size;
+                });
+
+                FsVec<ScoreId> merged;
+                merged.reserve(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
+                for (int qi = 0; qi < Q; ++qi) {
+                    merged.clear();
+                    for (int tid = 0; tid < n_tasks; ++tid) {
+                        const size_t slot = static_cast<size_t>(tid) * static_cast<size_t>(Q) + static_cast<size_t>(qi);
+                        const int sz = heap_sizes[slot];
+                        const ScoreId* src = flat_heaps.data() + slot * static_cast<size_t>(eff_k);
+                        merged.append(src, static_cast<size_t>(sz));
+                    }
+                    topk_finalize_buf(
+                        merged.data(), static_cast<int>(merged.size()), eff_k, top_k,
+                        out_indices + static_cast<size_t>(qi) * top_k,
+                        out_scores + static_cast<size_t>(qi) * top_k
+                    );
+                }
+                return;
+            }
+        }
+    }
+#endif
+
+    const int64_t row_bytes_f16 = fs_max<int64_t>(1, static_cast<int64_t>(D) * 2);
+    int slab = static_cast<int>(fs_max<int64_t>(8, fs_min<int64_t>(64, (128LL * 1024LL) / row_bytes_f16)));
+    slab = (slab / 4) * 4;
+    if (slab < 4) slab = 4;
+
+    auto run_range = [&](int q0, int q1, int s0, int s1, ScoreId* dest_buf, int* dest_sz, int q_base_out, int do_finalize) {
+        const int q_cnt = q1 - q0;
+        if (q_cnt <= 0) return;
+        FsVec<ScoreId> local_buf;
+        ScoreId* h_base = dest_buf;
+        if (h_base == nullptr) {
+            local_buf.resize(static_cast<size_t>(q_cnt) * eff_k);
+            h_base = local_buf.data();
+        }
+        FsVec<FlatTopK> heaps(static_cast<size_t>(q_cnt));
+        for (int lq = 0; lq < q_cnt; ++lq) {
+            heaps[lq].init(h_base + static_cast<size_t>(lq) * eff_k, eff_k);
+        }
+
+        for (int b0 = s0; b0 < s1; b0 += slab) {
+            const int b1 = fs_min(s1, b0 + slab);
+            int qi = q0;
+            for (; qi + 4 <= q1; qi += 4) {
+                const int lq = qi - q0;
+                FlatTopK& h0 = heaps[lq + 0];
+                FlatTopK& h1 = heaps[lq + 1];
+                FlatTopK& h2 = heaps[lq + 2];
+                FlatTopK& h3 = heaps[lq + 3];
+                const float* qr0 = q_f32 + static_cast<size_t>(qi + 0) * D;
+                const float* qr1 = q_f32 + static_cast<size_t>(qi + 1) * D;
+                const float* qr2 = q_f32 + static_cast<size_t>(qi + 2) * D;
+                const float* qr3 = q_f32 + static_cast<size_t>(qi + 3) * D;
+                int si = b0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+                for (; si + 4 <= b1; si += 4) {
+                    const int id0 = (allowed_ptr != nullptr) ? allowed_ptr[si + 0] : (si + 0);
+                    const int id1 = (allowed_ptr != nullptr) ? allowed_ptr[si + 1] : (si + 1);
+                    const int id2 = (allowed_ptr != nullptr) ? allowed_ptr[si + 2] : (si + 2);
+                    const int id3 = (allowed_ptr != nullptr) ? allowed_ptr[si + 3] : (si + 3);
+                    float out44[4][4];
+                    dot_f16_4q_4d_neon(
+                        qr0, qr1, qr2, qr3,
+                        d_f16_u16 + static_cast<size_t>(id0) * D,
+                        d_f16_u16 + static_cast<size_t>(id1) * D,
+                        d_f16_u16 + static_cast<size_t>(id2) * D,
+                        d_f16_u16 + static_cast<size_t>(id3) * D,
+                        D, out44
+                    );
+                    push_topk_fast(h0, out44[0][0], id0); push_topk_fast(h0, out44[0][1], id1);
+                    push_topk_fast(h0, out44[0][2], id2); push_topk_fast(h0, out44[0][3], id3);
+                    push_topk_fast(h1, out44[1][0], id0); push_topk_fast(h1, out44[1][1], id1);
+                    push_topk_fast(h1, out44[1][2], id2); push_topk_fast(h1, out44[1][3], id3);
+                    push_topk_fast(h2, out44[2][0], id0); push_topk_fast(h2, out44[2][1], id1);
+                    push_topk_fast(h2, out44[2][2], id2); push_topk_fast(h2, out44[2][3], id3);
+                    push_topk_fast(h3, out44[3][0], id0); push_topk_fast(h3, out44[3][1], id1);
+                    push_topk_fast(h3, out44[3][2], id2); push_topk_fast(h3, out44[3][3], id3);
+                }
+#endif
+                for (; si + 2 <= b1; si += 2) {
+                    const int id0 = (allowed_ptr != nullptr) ? allowed_ptr[si + 0] : (si + 0);
+                    const int id1 = (allowed_ptr != nullptr) ? allowed_ptr[si + 1] : (si + 1);
+                    float s0_4[4], s1_4[4];
+                    dot_f16_4q_2d(
+                        qr0, qr1, qr2, qr3,
+                        d_f16_u16 + static_cast<size_t>(id0) * D,
+                        d_f16_u16 + static_cast<size_t>(id1) * D,
+                        D, s0_4, s1_4
+                    );
+                    push_topk_fast(h0, s0_4[0], id0); push_topk_fast(h0, s1_4[0], id1);
+                    push_topk_fast(h1, s0_4[1], id0); push_topk_fast(h1, s1_4[1], id1);
+                    push_topk_fast(h2, s0_4[2], id0); push_topk_fast(h2, s1_4[2], id1);
+                    push_topk_fast(h3, s0_4[3], id0); push_topk_fast(h3, s1_4[3], id1);
+                }
+                for (; si < b1; ++si) {
+                    const int id0 = (allowed_ptr != nullptr) ? allowed_ptr[si] : si;
+                    float s4[4];
+                    dot_f16_4q_1d(qr0, qr1, qr2, qr3, d_f16_u16 + static_cast<size_t>(id0) * D, D, s4);
+                    push_topk_fast(h0, s4[0], id0);
+                    push_topk_fast(h1, s4[1], id0);
+                    push_topk_fast(h2, s4[2], id0);
+                    push_topk_fast(h3, s4[3], id0);
+                }
+            }
+            for (; qi < q1; ++qi) {
+                FlatTopK& h = heaps[qi - q0];
+                const float* qr = q_f32 + static_cast<size_t>(qi) * D;
+                int si = b0;
+                for (; si + 2 <= b1; si += 2) {
+                    const int id0 = (allowed_ptr != nullptr) ? allowed_ptr[si + 0] : (si + 0);
+                    const int id1 = (allowed_ptr != nullptr) ? allowed_ptr[si + 1] : (si + 1);
+                    float v0 = 0.0f, v1 = 0.0f;
+                    dot_f16_1q_2d(
+                        qr,
+                        d_f16_u16 + static_cast<size_t>(id0) * D,
+                        d_f16_u16 + static_cast<size_t>(id1) * D,
+                        D, v0, v1
+                    );
+                    push_topk_fast(h, v0, id0);
+                    push_topk_fast(h, v1, id1);
+                }
+                for (; si < b1; ++si) {
+                    const int id0 = (allowed_ptr != nullptr) ? allowed_ptr[si] : si;
+                    const float v0 = dot_f16_1q_1d(qr, d_f16_u16 + static_cast<size_t>(id0) * D, D);
+                    push_topk_fast(h, v0, id0);
+                }
+            }
+        }
+
+        if (do_finalize) {
+            for (int lq = 0; lq < q_cnt; ++lq) {
+                topk_finalize_buf(
+                    heaps[lq].data, heaps[lq].size, eff_k, top_k,
+                    out_indices + static_cast<size_t>(q0 + lq) * top_k,
+                    out_scores + static_cast<size_t>(q0 + lq) * top_k
+                );
+            }
+        } else if (dest_sz != nullptr) {
+            for (int lq = 0; lq < q_cnt; ++lq) {
+                dest_sz[q0 - q_base_out + lq] = heaps[lq].size;
+            }
+        }
+    };
+
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(scan_n) * static_cast<uint64_t>(fs_max(1, D));
+    if (workers <= 1 || work < (512ULL << 10)) {
+        run_range(0, Q, 0, scan_n, nullptr, nullptr, 0, 1);
+        return;
+    }
+
+    const int n_doc_tasks = fs_min(workers, fs_max(1, scan_n / 256));
+    const bool prefer_q_par =
+        (n_doc_tasks <= 1 && Q >= 4) ||
+        (Q >= workers * 2 && static_cast<uint64_t>(n_doc_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(eff_k) > (1ULL << 18));
+    if (prefer_q_par) {
+        const int64_t q_blocks = (static_cast<int64_t>(Q) + 3) / 4;
+        const int n_tasks = static_cast<int>(fs_min<int64_t>(workers, q_blocks));
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int64_t b0 = (static_cast<int64_t>(tid) * q_blocks) / n_tasks;
+            const int64_t b1 = (static_cast<int64_t>(tid + 1) * q_blocks) / n_tasks;
+            const int q0 = static_cast<int>(b0 * 4);
+            const int q1 = static_cast<int>(fs_min<int64_t>(Q, b1 * 4));
+            if (q0 < q1) run_range(q0, q1, 0, scan_n, nullptr, nullptr, 0, 1);
+        });
+        return;
+    }
+
+    FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k));
+    FsVec<int> heap_sizes(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q), 0);
+    parallel_for_chunks(n_doc_tasks, [&](int tid) {
+        const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_doc_tasks);
+        const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_doc_tasks);
+        if (s0 < s1) {
+            const size_t t_off = static_cast<size_t>(tid) * static_cast<size_t>(Q);
+            run_range(
+                0, Q, s0, s1,
+                flat_heaps.data() + t_off * static_cast<size_t>(eff_k),
+                heap_sizes.data() + t_off,
+                0, 0
+            );
+        }
+    });
+
+    FsVec<ScoreId> merged;
+    merged.reserve(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(eff_k));
+    for (int qi = 0; qi < Q; ++qi) {
+        merged.clear();
+        for (int tid = 0; tid < n_doc_tasks; ++tid) {
+            const size_t slot = static_cast<size_t>(tid) * static_cast<size_t>(Q) + static_cast<size_t>(qi);
+            const int sz = heap_sizes[slot];
+            const ScoreId* src = flat_heaps.data() + slot * static_cast<size_t>(eff_k);
+            merged.append(src, static_cast<size_t>(sz));
+        }
+        topk_finalize_buf(
+            merged.data(), static_cast<int>(merged.size()), eff_k, top_k,
+            out_indices + static_cast<size_t>(qi) * top_k,
+            out_scores + static_cast<size_t>(qi) * top_k
+        );
+    }
+}
+
+FS_API void FS_EXPORT(fp16_topk)(
+    const float* __restrict__ q_f32,
+    const uint16_t* __restrict__ d_f16_u16,
+    int Q,
+    int N,
+    int D,
+    int top_k,
+    int max_threads,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_scores
+) {
+    FS_EXPORT(fp16_topk_filtered)(q_f32, d_f16_u16, Q, N, D, top_k, max_threads, nullptr, 0, out_indices, out_scores);
+}
+
+FS_API void FS_EXPORT(fp32_topk_filtered)(
+    const float* __restrict__ q_f32,
+    const float* __restrict__ d_f32,
+    int Q,
+    int N,
+    int D,
+    int top_k,
+    int max_threads,
+    const uint64_t* __restrict__ allow_bitset,
+    int bitset_words,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_scores
+) {
+    if (Q <= 0 || top_k <= 0) return;
+    auto fill_empty = [&]() {
+        for (int qi = 0; qi < Q; ++qi) {
+            for (int k = 0; k < top_k; ++k) {
+                out_indices[static_cast<size_t>(qi) * top_k + k] = -1;
+                out_scores[static_cast<size_t>(qi) * top_k + k] = -1e30f;
+            }
+        }
+    };
+    if (N <= 0 || D < 0) { fill_empty(); return; }
+
+    FsVec<int32_t> allowed_docs;
+    bool use_allowed = false;
+    const int scan_n = extract_allowed_docs_exact(allow_bitset, bitset_words, N, allowed_docs, use_allowed);
+    if (scan_n <= 0) { fill_empty(); return; }
+
+    const int eff_k = fs_min(top_k, scan_n);
+    const int workers = detect_worker_threads(max_threads);
+    const int32_t* allowed_ptr = use_allowed ? allowed_docs.data() : nullptr;
+
+#if defined(__APPLE__) && FS_ARM64 && FS_ENABLE_DOTPROD
+    const int amx_q_min = (allowed_ptr == nullptr) ? 8 : 12;
+    if (Q >= amx_q_min && D >= 32 && scan_n >= 64) {
+        FsCblasSgemmFn sgemm = fs_get_cblas_sgemm();
+        if (sgemm != nullptr) {
+            int n_tasks = (workers <= 1) ? 1 : fs_min(workers, fs_max(1, scan_n / 512));
+            int tile_n = 64;
+            bool ok_amx = true;
+            if (allowed_ptr != nullptr) {
+                constexpr size_t kMaxPanelBytes = 1024ULL * 1024ULL;
+                const size_t row_bytes = static_cast<size_t>(D) * sizeof(float);
+                const size_t total_panel_rows = kMaxPanelBytes / row_bytes;
+                if (total_panel_rows < 32ULL) {
+                    ok_amx = false;
+                } else {
+                    if (n_tasks > 1 && (total_panel_rows / static_cast<size_t>(n_tasks)) < 32ULL) {
+                        n_tasks = fs_max(1, static_cast<int>(total_panel_rows / 32ULL));
+                    }
+                    tile_n = fs_min(64, static_cast<int>(total_panel_rows / static_cast<size_t>(n_tasks)));
+                    if (tile_n >= 16) tile_n = (tile_n / 16) * 16;
+                    if (tile_n < 1) tile_n = 1;
+                }
+            }
+            if (ok_amx) {
+                const uint64_t amx_heap_elems =
+                    static_cast<uint64_t>(n_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(eff_k);
+                ok_amx = (amx_heap_elems <= (1ULL << 18));
+            }
+            if (ok_amx) {
+                const int q_tile = fs_min(Q, 64);
+                FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k));
+                FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q), 0);
+                parallel_for_chunks(n_tasks, [&](int tid) {
+                    const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_tasks);
+                    const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_tasks);
+                    if (s0 >= s1) return;
+                    FsVec<FlatTopK> heaps(static_cast<size_t>(Q));
+                    ScoreId* base_h = flat_heaps.data() + static_cast<size_t>(tid) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k);
+                    for (int qi = 0; qi < Q; ++qi) heaps[qi].init(base_h + static_cast<size_t>(qi) * static_cast<size_t>(eff_k), eff_k);
+                    FsVec<float> panel;
+                    if (allowed_ptr != nullptr) panel.resize(static_cast<size_t>(tile_n) * static_cast<size_t>(D));
+                    FsVec<float> sc_buf(static_cast<size_t>(q_tile) * static_cast<size_t>(tile_n));
+                    for (int b0 = s0; b0 < s1; b0 += tile_n) {
+                        const int bn = fs_min(tile_n, s1 - b0);
+                        const float* b_ptr = nullptr;
+                        if (allowed_ptr != nullptr) {
+                            const size_t row_sz = static_cast<size_t>(D) * sizeof(float);
+                            for (int i = 0; i < bn; ++i) {
+                                std::memcpy(
+                                    panel.data() + static_cast<size_t>(i) * D,
+                                    d_f32 + static_cast<size_t>(allowed_ptr[b0 + i]) * D,
+                                    row_sz
+                                );
+                            }
+                            b_ptr = panel.data();
+                        } else {
+                            b_ptr = d_f32 + static_cast<size_t>(b0) * D;
+                        }
+                        for (int q0 = 0; q0 < Q; q0 += q_tile) {
+                            const int qn = fs_min(q_tile, Q - q0);
+                            sgemm(
+                                101, 111, 112, qn, bn, D, 1.0f,
+                                q_f32 + static_cast<size_t>(q0) * D, D,
+                                b_ptr, D,
+                                0.0f, sc_buf.data(), bn
+                            );
+                            for (int lq = 0; lq < qn; ++lq) {
+                                const float* row = sc_buf.data() + static_cast<size_t>(lq) * bn;
+                                FlatTopK& h = heaps[q0 + lq];
+                                if (allowed_ptr != nullptr) {
+                                    for (int i = 0; i < bn; ++i) push_topk_fast(h, row[i], allowed_ptr[b0 + i]);
+                                } else {
+                                    for (int i = 0; i < bn; ++i) push_topk_fast(h, row[i], b0 + i);
+                                }
+                            }
+                        }
+                    }
+                    const size_t t_off = static_cast<size_t>(tid) * static_cast<size_t>(Q);
+                    for (int qi = 0; qi < Q; ++qi) heap_sizes[t_off + static_cast<size_t>(qi)] = heaps[qi].size;
+                });
+
+                FsVec<ScoreId> merged;
+                merged.reserve(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
+                for (int qi = 0; qi < Q; ++qi) {
+                    merged.clear();
+                    for (int tid = 0; tid < n_tasks; ++tid) {
+                        const size_t slot = static_cast<size_t>(tid) * static_cast<size_t>(Q) + static_cast<size_t>(qi);
+                        const int sz = heap_sizes[slot];
+                        const ScoreId* src = flat_heaps.data() + slot * static_cast<size_t>(eff_k);
+                        merged.append(src, static_cast<size_t>(sz));
+                    }
+                    topk_finalize_buf(
+                        merged.data(), static_cast<int>(merged.size()), eff_k, top_k,
+                        out_indices + static_cast<size_t>(qi) * top_k,
+                        out_scores + static_cast<size_t>(qi) * top_k
+                    );
+                }
+                return;
+            }
+        }
+    }
+#endif
+
+    const int64_t row_bytes_f32 = fs_max<int64_t>(1, static_cast<int64_t>(D) * 4);
+    int slab = static_cast<int>(fs_max<int64_t>(8, fs_min<int64_t>(64, (128LL * 1024LL) / row_bytes_f32)));
+    slab = (slab / 4) * 4;
+    if (slab < 4) slab = 4;
+
+    auto run_range = [&](int q0, int q1, int s0, int s1, ScoreId* dest_buf, int* dest_sz, int q_base_out, int do_finalize) {
+        const int q_cnt = q1 - q0;
+        if (q_cnt <= 0) return;
+        FsVec<ScoreId> local_buf;
+        ScoreId* h_base = dest_buf;
+        if (h_base == nullptr) {
+            local_buf.resize(static_cast<size_t>(q_cnt) * eff_k);
+            h_base = local_buf.data();
+        }
+        FsVec<FlatTopK> heaps(static_cast<size_t>(q_cnt));
+        for (int lq = 0; lq < q_cnt; ++lq) {
+            heaps[lq].init(h_base + static_cast<size_t>(lq) * eff_k, eff_k);
+        }
+
+        for (int b0 = s0; b0 < s1; b0 += slab) {
+            const int b1 = fs_min(s1, b0 + slab);
+            int qi = q0;
+            for (; qi + 4 <= q1; qi += 4) {
+                const int lq = qi - q0;
+                FlatTopK& h0 = heaps[lq + 0];
+                FlatTopK& h1 = heaps[lq + 1];
+                FlatTopK& h2 = heaps[lq + 2];
+                FlatTopK& h3 = heaps[lq + 3];
+                const float* qr0 = q_f32 + static_cast<size_t>(qi + 0) * D;
+                const float* qr1 = q_f32 + static_cast<size_t>(qi + 1) * D;
+                const float* qr2 = q_f32 + static_cast<size_t>(qi + 2) * D;
+                const float* qr3 = q_f32 + static_cast<size_t>(qi + 3) * D;
+                int si = b0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+                for (; si + 4 <= b1; si += 4) {
+                    const int id0 = (allowed_ptr != nullptr) ? allowed_ptr[si + 0] : (si + 0);
+                    const int id1 = (allowed_ptr != nullptr) ? allowed_ptr[si + 1] : (si + 1);
+                    const int id2 = (allowed_ptr != nullptr) ? allowed_ptr[si + 2] : (si + 2);
+                    const int id3 = (allowed_ptr != nullptr) ? allowed_ptr[si + 3] : (si + 3);
+                    float out44[4][4];
+                    dot_f32_4q_4d_neon(
+                        qr0, qr1, qr2, qr3,
+                        d_f32 + static_cast<size_t>(id0) * D,
+                        d_f32 + static_cast<size_t>(id1) * D,
+                        d_f32 + static_cast<size_t>(id2) * D,
+                        d_f32 + static_cast<size_t>(id3) * D,
+                        D, out44
+                    );
+                    push_topk_fast(h0, out44[0][0], id0); push_topk_fast(h0, out44[0][1], id1);
+                    push_topk_fast(h0, out44[0][2], id2); push_topk_fast(h0, out44[0][3], id3);
+                    push_topk_fast(h1, out44[1][0], id0); push_topk_fast(h1, out44[1][1], id1);
+                    push_topk_fast(h1, out44[1][2], id2); push_topk_fast(h1, out44[1][3], id3);
+                    push_topk_fast(h2, out44[2][0], id0); push_topk_fast(h2, out44[2][1], id1);
+                    push_topk_fast(h2, out44[2][2], id2); push_topk_fast(h2, out44[2][3], id3);
+                    push_topk_fast(h3, out44[3][0], id0); push_topk_fast(h3, out44[3][1], id1);
+                    push_topk_fast(h3, out44[3][2], id2); push_topk_fast(h3, out44[3][3], id3);
+                }
+#endif
+                for (; si + 2 <= b1; si += 2) {
+                    const int id0 = (allowed_ptr != nullptr) ? allowed_ptr[si + 0] : (si + 0);
+                    const int id1 = (allowed_ptr != nullptr) ? allowed_ptr[si + 1] : (si + 1);
+                    float s0_4[4], s1_4[4];
+                    dot_f32_4q_2d(
+                        qr0, qr1, qr2, qr3,
+                        d_f32 + static_cast<size_t>(id0) * D,
+                        d_f32 + static_cast<size_t>(id1) * D,
+                        D, s0_4, s1_4
+                    );
+                    push_topk_fast(h0, s0_4[0], id0); push_topk_fast(h0, s1_4[0], id1);
+                    push_topk_fast(h1, s0_4[1], id0); push_topk_fast(h1, s1_4[1], id1);
+                    push_topk_fast(h2, s0_4[2], id0); push_topk_fast(h2, s1_4[2], id1);
+                    push_topk_fast(h3, s0_4[3], id0); push_topk_fast(h3, s1_4[3], id1);
+                }
+                for (; si < b1; ++si) {
+                    const int id0 = (allowed_ptr != nullptr) ? allowed_ptr[si] : si;
+                    float s4[4];
+                    dot_f32_4q_1d(qr0, qr1, qr2, qr3, d_f32 + static_cast<size_t>(id0) * D, D, s4);
+                    push_topk_fast(h0, s4[0], id0);
+                    push_topk_fast(h1, s4[1], id0);
+                    push_topk_fast(h2, s4[2], id0);
+                    push_topk_fast(h3, s4[3], id0);
+                }
+            }
+            for (; qi < q1; ++qi) {
+                FlatTopK& h = heaps[qi - q0];
+                const float* qr = q_f32 + static_cast<size_t>(qi) * D;
+                int si = b0;
+                for (; si + 2 <= b1; si += 2) {
+                    const int id0 = (allowed_ptr != nullptr) ? allowed_ptr[si + 0] : (si + 0);
+                    const int id1 = (allowed_ptr != nullptr) ? allowed_ptr[si + 1] : (si + 1);
+                    float v0 = 0.0f, v1 = 0.0f;
+                    dot_f32_1q_2d(
+                        qr,
+                        d_f32 + static_cast<size_t>(id0) * D,
+                        d_f32 + static_cast<size_t>(id1) * D,
+                        D, v0, v1
+                    );
+                    push_topk_fast(h, v0, id0);
+                    push_topk_fast(h, v1, id1);
+                }
+                for (; si < b1; ++si) {
+                    const int id0 = (allowed_ptr != nullptr) ? allowed_ptr[si] : si;
+                    const float v0 = dot_f32_1q_1d(qr, d_f32 + static_cast<size_t>(id0) * D, D);
+                    push_topk_fast(h, v0, id0);
+                }
+            }
+        }
+
+        if (do_finalize) {
+            for (int lq = 0; lq < q_cnt; ++lq) {
+                topk_finalize_buf(
+                    heaps[lq].data, heaps[lq].size, eff_k, top_k,
+                    out_indices + static_cast<size_t>(q0 + lq) * top_k,
+                    out_scores + static_cast<size_t>(q0 + lq) * top_k
+                );
+            }
+        } else if (dest_sz != nullptr) {
+            for (int lq = 0; lq < q_cnt; ++lq) {
+                dest_sz[q0 - q_base_out + lq] = heaps[lq].size;
+            }
+        }
+    };
+
+    const uint64_t work = static_cast<uint64_t>(Q) * static_cast<uint64_t>(scan_n) * static_cast<uint64_t>(fs_max(1, D));
+    if (workers <= 1 || work < (512ULL << 10)) {
+        run_range(0, Q, 0, scan_n, nullptr, nullptr, 0, 1);
+        return;
+    }
+
+    const int n_doc_tasks = fs_min(workers, fs_max(1, scan_n / 256));
+    const bool prefer_q_par =
+        (n_doc_tasks <= 1 && Q >= 4) ||
+        (Q >= workers * 2 && static_cast<uint64_t>(n_doc_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(eff_k) > (1ULL << 18));
+    if (prefer_q_par) {
+        const int64_t q_blocks = (static_cast<int64_t>(Q) + 3) / 4;
+        const int n_tasks = static_cast<int>(fs_min<int64_t>(workers, q_blocks));
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int64_t b0 = (static_cast<int64_t>(tid) * q_blocks) / n_tasks;
+            const int64_t b1 = (static_cast<int64_t>(tid + 1) * q_blocks) / n_tasks;
+            const int q0 = static_cast<int>(b0 * 4);
+            const int q1 = static_cast<int>(fs_min<int64_t>(Q, b1 * 4));
+            if (q0 < q1) run_range(q0, q1, 0, scan_n, nullptr, nullptr, 0, 1);
+        });
+        return;
+    }
+
+    FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k));
+    FsVec<int> heap_sizes(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q), 0);
+    parallel_for_chunks(n_doc_tasks, [&](int tid) {
+        const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_doc_tasks);
+        const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_doc_tasks);
+        if (s0 < s1) {
+            const size_t t_off = static_cast<size_t>(tid) * static_cast<size_t>(Q);
+            run_range(
+                0, Q, s0, s1,
+                flat_heaps.data() + t_off * static_cast<size_t>(eff_k),
+                heap_sizes.data() + t_off,
+                0, 0
+            );
+        }
+    });
+
+    FsVec<ScoreId> merged;
+    merged.reserve(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(eff_k));
+    for (int qi = 0; qi < Q; ++qi) {
+        merged.clear();
+        for (int tid = 0; tid < n_doc_tasks; ++tid) {
+            const size_t slot = static_cast<size_t>(tid) * static_cast<size_t>(Q) + static_cast<size_t>(qi);
+            const int sz = heap_sizes[slot];
+            const ScoreId* src = flat_heaps.data() + slot * static_cast<size_t>(eff_k);
+            merged.append(src, static_cast<size_t>(sz));
+        }
+        topk_finalize_buf(
+            merged.data(), static_cast<int>(merged.size()), eff_k, top_k,
+            out_indices + static_cast<size_t>(qi) * top_k,
+            out_scores + static_cast<size_t>(qi) * top_k
+        );
+    }
+}
+
+FS_API void FS_EXPORT(fp32_topk)(
+    const float* __restrict__ q_f32,
+    const float* __restrict__ d_f32,
+    int Q,
+    int N,
+    int D,
+    int top_k,
+    int max_threads,
+    int32_t* __restrict__ out_indices,
+    float* __restrict__ out_scores
+) {
+    FS_EXPORT(fp32_topk_filtered)(q_f32, d_f32, Q, N, D, top_k, max_threads, nullptr, 0, out_indices, out_scores);
 }
 
 FS_API void FS_EXPORT(binary_topr_rerank_int8_filtered)(
@@ -13410,6 +14820,10 @@ extern "C" { \
 void P##int8_scores(const int8_t*, const uint16_t*, const int8_t*, const uint16_t*, int, int, int, int, float*); \
 void P##int8_topk(const int8_t*, const uint16_t*, const int8_t*, const uint16_t*, int, int, int, int, int, int32_t*, float*); \
 void P##int8_topk_filtered(const int8_t*, const uint16_t*, const int8_t*, const uint16_t*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*); \
+void P##fp16_topk(const float*, const uint16_t*, int, int, int, int, int, int32_t*, float*); \
+void P##fp16_topk_filtered(const float*, const uint16_t*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*); \
+void P##fp32_topk(const float*, const float*, int, int, int, int, int, int32_t*, float*); \
+void P##fp32_topk_filtered(const float*, const float*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*); \
 void P##binary_topr_rerank_int8(const uint8_t*, const int8_t*, const uint16_t*, const uint8_t*, const int8_t*, const uint16_t*, int, int, int, int, int, int, int, int32_t*, float*); \
 void P##binary_topr_rerank_int8_filtered(const uint8_t*, const int8_t*, const uint16_t*, const uint8_t*, const int8_t*, const uint16_t*, int, int, int, int, int, int, int, const uint64_t*, int, int32_t*, float*); \
 void P##int8_doc_topk(const int8_t*, const uint16_t*, const int8_t*, const uint16_t*, const int32_t*, int, int, int, int, float, int, int, int32_t*, float*); \
@@ -13533,6 +14947,30 @@ FS_DISP_API void fast_cpu_int8_topk_filtered(const int8_t* a, const uint16_t* b,
     using Fn = void(*)(const int8_t*, const uint16_t*, const int8_t*, const uint16_t*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*);
     FS_DISPATCH_TABLE(int8_topk_filtered, Fn);
     tbl[active_tier_idx()](a, b, c, d, e, f, g, h, i, bs, bw, j, k);
+}
+
+FS_DISP_API void fast_cpu_fp16_topk(const float* a, const uint16_t* b, int c, int d, int e, int f, int g, int32_t* h, float* i) {
+    using Fn = void(*)(const float*, const uint16_t*, int, int, int, int, int, int32_t*, float*);
+    FS_DISPATCH_TABLE(fp16_topk, Fn);
+    tbl[active_tier_idx()](a, b, c, d, e, f, g, h, i);
+}
+
+FS_DISP_API void fast_cpu_fp16_topk_filtered(const float* a, const uint16_t* b, int c, int d, int e, int f, int g, const uint64_t* bs, int bw, int32_t* h, float* i) {
+    using Fn = void(*)(const float*, const uint16_t*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*);
+    FS_DISPATCH_TABLE(fp16_topk_filtered, Fn);
+    tbl[active_tier_idx()](a, b, c, d, e, f, g, bs, bw, h, i);
+}
+
+FS_DISP_API void fast_cpu_fp32_topk(const float* a, const float* b, int c, int d, int e, int f, int g, int32_t* h, float* i) {
+    using Fn = void(*)(const float*, const float*, int, int, int, int, int, int32_t*, float*);
+    FS_DISPATCH_TABLE(fp32_topk, Fn);
+    tbl[active_tier_idx()](a, b, c, d, e, f, g, h, i);
+}
+
+FS_DISP_API void fast_cpu_fp32_topk_filtered(const float* a, const float* b, int c, int d, int e, int f, int g, const uint64_t* bs, int bw, int32_t* h, float* i) {
+    using Fn = void(*)(const float*, const float*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*);
+    FS_DISPATCH_TABLE(fp32_topk_filtered, Fn);
+    tbl[active_tier_idx()](a, b, c, d, e, f, g, bs, bw, h, i);
 }
 
 FS_DISP_API void fast_cpu_binary_topr_rerank_int8(const uint8_t* a, const int8_t* b, const uint16_t* c, const uint8_t* d, const int8_t* e, const uint16_t* f, int g, int h, int i, int j, int k, int l, int m, int32_t* n, float* o) {
@@ -15320,6 +16758,32 @@ def _bind_retrieval_argtypes(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_void_p,
     ]
     lib.fast_cpu_int8_topk_filtered.restype = None
+    lib.fast_cpu_fp16_topk.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_fp16_topk.restype = None
+    lib.fast_cpu_fp16_topk_filtered.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_fp16_topk_filtered.restype = None
+    lib.fast_cpu_fp32_topk.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_fp32_topk.restype = None
+    lib.fast_cpu_fp32_topk_filtered.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_fp32_topk_filtered.restype = None
     lib.fast_cpu_binary_topr_rerank_int8.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -18716,6 +20180,208 @@ def search_binary_nf4_topk(
     return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
 
+def _numpy_exact_topk_from_scores(
+    scores: "np.ndarray",
+    cand_ids: "np.ndarray",
+    k: int,
+) -> tuple["np.ndarray", "np.ndarray"]:
+    """NaN-safe exact top-k selection with deterministic smallest-doc-ID tie-breaking."""
+    import numpy as np
+
+    q_n = int(scores.shape[0])
+    out_i = np.full((q_n, k), -1, dtype=np.int32)
+    out_s = np.full((q_n, k), -1e30, dtype=np.float32)
+    if q_n == 0 or cand_ids.size == 0 or k <= 0:
+        return out_i, out_s
+    for q_idx in range(q_n):
+        row = scores[q_idx]
+        ids = cand_ids
+        if bool(np.isnan(row).any()):
+            valid = ~np.isnan(row)
+            row = row[valid]
+            ids = ids[valid]
+        n_valid = int(row.size)
+        if n_valid == 0:
+            continue
+        take = min(int(k), n_valid)
+        if take < n_valid:
+            thresh = np.partition(row, n_valid - take)[n_valid - take]
+            gt_pos = np.flatnonzero(row > thresh)
+            eq_pos = np.flatnonzero(row == thresh)
+            need_eq = take - int(gt_pos.size)
+            sel_pos = np.concatenate((gt_pos, eq_pos[:need_eq])) if need_eq > 0 else gt_pos[:take]
+            sub_ids = ids[sel_pos].astype(np.int32, copy=False)
+            sub_vals = row[sel_pos].astype(np.float32, copy=False)
+        else:
+            sub_ids = ids.astype(np.int32, copy=False)
+            sub_vals = row.astype(np.float32, copy=False)
+        order = np.lexsort((sub_ids, -sub_vals))
+        out_i[q_idx, :take] = sub_ids[order]
+        out_s[q_idx, :take] = sub_vals[order]
+    return out_i, out_s
+
+
+def search_fp16_topk(
+    q_f32: "np.ndarray",
+    d_f16: "np.ndarray",
+    *,
+    k: int = 10,
+    allow_bitset: "np.ndarray | None" = None,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> tuple["np.ndarray", "np.ndarray"]:
+    """Tiled FP16 top-K search (`q_f32 @ d_f16.T`) with optional C-level `allow_bitset` filtering."""
+    import numpy as np
+
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    q_raw = np.asarray(q_f32)
+    was_1d = q_raw.ndim == 1
+    if was_1d:
+        q_raw = q_raw[None, :]
+    if q_raw.ndim != 2:
+        raise ValueError(f"q_f32 must be 1D or 2D, got shape {q_raw.shape}")
+    q_n, dim = int(q_raw.shape[0]), int(q_raw.shape[1])
+
+    d_raw = d_f16 if isinstance(d_f16, np.ndarray) else np.asarray(d_f16)
+    if d_raw.ndim != 2 or int(d_raw.shape[1]) != dim:
+        raise ValueError(f"d_f16 must have shape [N, {dim}], got {d_raw.shape}")
+    n_docs = int(d_raw.shape[0])
+
+    if q_raw.dtype == np.float32 and q_raw.flags.c_contiguous and q_raw.flags.aligned:
+        qf = q_raw
+    else:
+        qf = np.array(q_raw, dtype=np.float32, order="C", copy=True)
+
+    if d_raw.dtype == np.float16 and d_raw.flags.c_contiguous and d_raw.flags.aligned:
+        df = d_raw
+    else:
+        df = np.array(d_raw, dtype=np.float16, order="C", copy=True)
+
+    bs_arr, bs_ptr, bs_words = _prepare_allow_bitset(allow_bitset, n_docs)
+    if q_n == 0 or n_docs == 0 or (allow_bitset is not None and bs_words == 0):
+        ei = np.full((q_n, k), -1, dtype=np.int32)
+        es = np.full((q_n, k), -1e30, dtype=np.float32)
+        return (ei[0], es[0]) if was_1d else (ei, es)
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        df_u16 = df.view(np.uint16)
+        out_i = np.empty((q_n, k), dtype=np.int32)
+        out_s = np.empty((q_n, k), dtype=np.float32)
+        if allow_bitset is None:
+            lib.fast_cpu_fp16_topk(
+                qf.ctypes.data, df_u16.ctypes.data,
+                int(q_n), int(n_docs), int(dim), int(k), int(max_threads),
+                out_i.ctypes.data, out_s.ctypes.data,
+            )
+        else:
+            lib.fast_cpu_fp16_topk_filtered(
+                qf.ctypes.data, df_u16.ctypes.data,
+                int(q_n), int(n_docs), int(dim), int(k), int(max_threads),
+                bs_ptr, int(bs_words),
+                out_i.ctypes.data, out_s.ctypes.data,
+            )
+        del bs_arr
+        return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
+
+    allowed_mask = _unpack_allow_bitset_mask(allow_bitset, n_docs)
+    cand_ids = (
+        np.arange(n_docs, dtype=np.int32)
+        if allowed_mask is None
+        else np.flatnonzero(allowed_mask).astype(np.int32)
+    )
+    if cand_ids.size == 0:
+        ei = np.full((q_n, k), -1, dtype=np.int32)
+        es = np.full((q_n, k), -1e30, dtype=np.float32)
+        return (ei[0], es[0]) if was_1d else (ei, es)
+    sub_f32 = df.astype(np.float32, copy=False) if allowed_mask is None else df[cand_ids].astype(np.float32, copy=False)
+    scores = np.ascontiguousarray(qf @ sub_f32.T, dtype=np.float32)
+    out_i, out_s = _numpy_exact_topk_from_scores(scores, cand_ids, int(k))
+    return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
+
+
+def search_fp32_topk(
+    q_f32: "np.ndarray",
+    d_f32: "np.ndarray",
+    *,
+    k: int = 10,
+    allow_bitset: "np.ndarray | None" = None,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> tuple["np.ndarray", "np.ndarray"]:
+    """Tiled FP32 top-K search (`q_f32 @ d_f32.T`) with optional C-level `allow_bitset` filtering."""
+    import numpy as np
+
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    q_raw = np.asarray(q_f32)
+    was_1d = q_raw.ndim == 1
+    if was_1d:
+        q_raw = q_raw[None, :]
+    if q_raw.ndim != 2:
+        raise ValueError(f"q_f32 must be 1D or 2D, got shape {q_raw.shape}")
+    q_n, dim = int(q_raw.shape[0]), int(q_raw.shape[1])
+
+    d_raw = d_f32 if isinstance(d_f32, np.ndarray) else np.asarray(d_f32)
+    if d_raw.ndim != 2 or int(d_raw.shape[1]) != dim:
+        raise ValueError(f"d_f32 must have shape [N, {dim}], got {d_raw.shape}")
+    n_docs = int(d_raw.shape[0])
+
+    if q_raw.dtype == np.float32 and q_raw.flags.c_contiguous and q_raw.flags.aligned:
+        qf = q_raw
+    else:
+        qf = np.array(q_raw, dtype=np.float32, order="C", copy=True)
+
+    if d_raw.dtype == np.float32 and d_raw.flags.c_contiguous and d_raw.flags.aligned:
+        df = d_raw
+    else:
+        df = np.array(d_raw, dtype=np.float32, order="C", copy=True)
+
+    bs_arr, bs_ptr, bs_words = _prepare_allow_bitset(allow_bitset, n_docs)
+    if q_n == 0 or n_docs == 0 or (allow_bitset is not None and bs_words == 0):
+        ei = np.full((q_n, k), -1, dtype=np.int32)
+        es = np.full((q_n, k), -1e30, dtype=np.float32)
+        return (ei[0], es[0]) if was_1d else (ei, es)
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        out_i = np.empty((q_n, k), dtype=np.int32)
+        out_s = np.empty((q_n, k), dtype=np.float32)
+        if allow_bitset is None:
+            lib.fast_cpu_fp32_topk(
+                qf.ctypes.data, df.ctypes.data,
+                int(q_n), int(n_docs), int(dim), int(k), int(max_threads),
+                out_i.ctypes.data, out_s.ctypes.data,
+            )
+        else:
+            lib.fast_cpu_fp32_topk_filtered(
+                qf.ctypes.data, df.ctypes.data,
+                int(q_n), int(n_docs), int(dim), int(k), int(max_threads),
+                bs_ptr, int(bs_words),
+                out_i.ctypes.data, out_s.ctypes.data,
+            )
+        del bs_arr
+        return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
+
+    allowed_mask = _unpack_allow_bitset_mask(allow_bitset, n_docs)
+    cand_ids = (
+        np.arange(n_docs, dtype=np.int32)
+        if allowed_mask is None
+        else np.flatnonzero(allowed_mask).astype(np.int32)
+    )
+    if cand_ids.size == 0:
+        ei = np.full((q_n, k), -1, dtype=np.int32)
+        es = np.full((q_n, k), -1e30, dtype=np.float32)
+        return (ei[0], es[0]) if was_1d else (ei, es)
+    sub_f32 = df if allowed_mask is None else df[cand_ids]
+    scores = np.ascontiguousarray(qf @ sub_f32.T, dtype=np.float32)
+    out_i, out_s = _numpy_exact_topk_from_scores(scores, cand_ids, int(k))
+    return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
+
+
 __all__ = [
     "CpuBackendMode",
     "LOOMKV_DEFAULT_CHUNK_ELEMS",
@@ -18769,6 +20435,8 @@ __all__ = [
     "rht_transform_cpu",
     "search_binary_int8_topk",
     "search_binary_nf4_topk",
+    "search_fp16_topk",
+    "search_fp32_topk",
     "search_int8_topk",
     "search_nf4_vqtbl_topk",
 ]

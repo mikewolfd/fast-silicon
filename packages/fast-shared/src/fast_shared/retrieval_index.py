@@ -2017,6 +2017,33 @@ class CompactRetrievalIndex:
                 return out_idx, out_sc
 
             assert self.dense_vecs is not None
+            eff_be, lib = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+            self.resolved_cpu_backend = eff_be
+            if lib is not None:
+                if self.dense_vecs.dtype == np.float16:
+                    fp16_fn = getattr(_cpu_kernels, "search_fp16_topk", None)
+                    if _fn_accepts_kwarg(fp16_fn, "allow_bitset"):
+                        return fp16_fn(
+                            q_trunc,
+                            self.dense_vecs,
+                            k=k,
+                            allow_bitset=allow_bitset,
+                            use_neon=self.use_neon,
+                            cpu_backend=self.cpu_backend,
+                            max_threads=self.max_threads,
+                        )
+                elif self.dense_vecs.dtype == np.float32:
+                    fp32_fn = getattr(_cpu_kernels, "search_fp32_topk", None)
+                    if _fn_accepts_kwarg(fp32_fn, "allow_bitset"):
+                        return fp32_fn(
+                            q_trunc,
+                            self.dense_vecs,
+                            k=k,
+                            allow_bitset=allow_bitset,
+                            use_neon=self.use_neon,
+                            cpu_backend=self.cpu_backend,
+                            max_threads=self.max_threads,
+                        )
             sub_dense = self.dense_vecs[allowed_docs].astype(np.float32, copy=False)
             scores_sub = np.ascontiguousarray(q_trunc @ sub_dense.T, dtype=np.float32)
             for qi in range(q_n):
@@ -2619,6 +2646,41 @@ class CompactRetrievalIndex:
                         q_trunc, out_idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
                     )
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
+
+        if self.doc_offsets is None and self.dense_vecs is not None and self.num_windows > 0:
+            eff_be, lib = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+            self.resolved_cpu_backend = eff_be
+            if lib is not None:
+                out_idx_dense: np.ndarray | None = None
+                out_sc_dense: np.ndarray | None = None
+                if self.dense_vecs.dtype == np.float16:
+                    fp16_fn = getattr(_cpu_kernels, "search_fp16_topk", None)
+                    if callable(fp16_fn):
+                        out_idx_dense, out_sc_dense = fp16_fn(
+                            q_trunc,
+                            self.dense_vecs,
+                            k=stage_k,
+                            use_neon=self.use_neon,
+                            cpu_backend=self.cpu_backend,
+                            max_threads=self.max_threads,
+                        )
+                elif self.dense_vecs.dtype == np.float32:
+                    fp32_fn = getattr(_cpu_kernels, "search_fp32_topk", None)
+                    if callable(fp32_fn):
+                        out_idx_dense, out_sc_dense = fp32_fn(
+                            q_trunc,
+                            self.dense_vecs,
+                            k=stage_k,
+                            use_neon=self.use_neon,
+                            cpu_backend=self.cpu_backend,
+                            max_threads=self.max_threads,
+                        )
+                if out_idx_dense is not None and out_sc_dense is not None:
+                    if use_f16_rerank:
+                        out_idx_dense, out_sc_dense = self._rerank_candidates_fp16(
+                            q_trunc, out_idx_dense, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
+                        )
+                    return (out_idx_dense[0], out_sc_dense[0]) if was_1d else (out_idx_dense, out_sc_dense)
 
         scores = self.score_all(
             q_trunc,

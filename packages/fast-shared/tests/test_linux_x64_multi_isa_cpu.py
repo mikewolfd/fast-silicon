@@ -471,6 +471,8 @@ const char* fast_cpu_active_isa_name(void);
 int fast_cpu_set_runtime_isa_override(const char*);
 void fast_cpu_int8_scores(const int8_t*, const uint16_t*, const int8_t*, const uint16_t*, int, int, int, int, float*);
 void fast_cpu_int8_topk_filtered(const int8_t*, const uint16_t*, const int8_t*, const uint16_t*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*);
+void fast_cpu_fp16_topk_filtered(const float*, const uint16_t*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*);
+void fast_cpu_fp32_topk_filtered(const float*, const float*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*);
 void fast_cpu_binary_topr_rerank_int8_filtered(const uint8_t*, const int8_t*, const uint16_t*, const uint8_t*, const int8_t*, const uint16_t*, int, int, int, int, int, int, int, const uint64_t*, int, int32_t*, float*);
 void fast_cpu_rht_transform(const float*, int, int, uint64_t, int, int, float*);
 void fast_cpu_pq4d_c16_pack_blocks(const uint8_t*, int, int, int, uint8_t*);
@@ -489,6 +491,10 @@ struct Outputs {
     std::vector<float> i8_sc;
     std::vector<int32_t> i8_idx;
     std::vector<float> i8_tk;
+    std::vector<int32_t> f16_idx;
+    std::vector<float> f16_tk;
+    std::vector<int32_t> f32_idx;
+    std::vector<float> f32_tk;
     std::vector<int32_t> bi8_idx;
     std::vector<float> bi8_sc;
     std::vector<float> rht_out;
@@ -534,11 +540,24 @@ static void run_suite(Outputs& o) {
 
     o.i8_sc.resize(Q * N);
     o.i8_idx.resize(Q * K); o.i8_tk.resize(Q * K);
+    o.f16_idx.resize(Q * K); o.f16_tk.resize(Q * K);
+    o.f32_idx.resize(Q * K); o.f32_tk.resize(Q * K);
     o.bi8_idx.resize(Q * K); o.bi8_sc.resize(Q * K);
     o.rht_out.resize(N * D);
 
+    std::vector<float> qf(Q * D);
+    for (int i = 0; i < Q * D; ++i) qf[i] = static_cast<float>(((i * 31 + 13) % 81) - 40) * 0.025f;
+    std::vector<uint16_t> df16(N * D);
+    for (int i = 0; i < N * D; ++i) {
+        // Exact IEEE-754 fp16 values in {-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5}
+        static const uint16_t vals[7] = {0xBE00u, 0xBC00u, 0xB800u, 0x0000u, 0x3800u, 0x3C00u, 0x3E00u};
+        df16[i] = vals[(i * 17 + 5) % 7];
+    }
+
     fast_cpu_int8_scores(qi.data(), qsc.data(), di.data(), dsc.data(), Q, N, D, 2, o.i8_sc.data());
     fast_cpu_int8_topk_filtered(qi.data(), qsc.data(), di.data(), dsc.data(), Q, N, D, K, 2, allow_bs.data(), static_cast<int>(allow_bs.size()), o.i8_idx.data(), o.i8_tk.data());
+    fast_cpu_fp16_topk_filtered(qf.data(), df16.data(), Q, N, D, K, 2, allow_bs.data(), static_cast<int>(allow_bs.size()), o.f16_idx.data(), o.f16_tk.data());
+    fast_cpu_fp32_topk_filtered(qf.data(), vecs.data(), Q, N, D, K, 2, allow_bs.data(), static_cast<int>(allow_bs.size()), o.f32_idx.data(), o.f32_tk.data());
     fast_cpu_binary_topr_rerank_int8_filtered(qb.data(), qi.data(), qsc.data(), db.data(), di.data(), dsc.data(), Q, N, D / 8, D, 24, K, 2, allow_bs.data(), static_cast<int>(allow_bs.size()), o.bi8_idx.data(), o.bi8_sc.data());
     fast_cpu_rht_transform(vecs.data(), N, D, 2026ULL, 0, 2, o.rht_out.data());
 
@@ -624,6 +643,8 @@ int main(int argc, char** argv) {
     run_suite(ref_out);
 
     float d_i8 = max_abs_diff(active_out.i8_sc, ref_out.i8_sc);
+    float d_f16 = max_abs_diff(active_out.f16_tk, ref_out.f16_tk);
+    float d_f32 = max_abs_diff(active_out.f32_tk, ref_out.f32_tk);
     float d_rht = max_abs_diff(active_out.rht_out, ref_out.rht_out);
     float d_pq6 = max_abs_diff(active_out.pq_sc6, ref_out.pq_sc6);
     float d_pq7 = max_abs_diff(active_out.pq_sc7, ref_out.pq_sc7);
@@ -631,14 +652,14 @@ int main(int argc, char** argv) {
     float d_gw = max_abs_diff(active_out.gw_sc, ref_out.gw_sc);
     float d_nf4 = max_abs_diff(active_out.nf4_sc, ref_out.nf4_sc);
     float d_ms = max_abs_diff(active_out.ms_sc, ref_out.ms_sc);
-    std::printf("DIFFS i8=%.2e rht=%.2e pq6=%.2e pq7=%.2e pq8=%.2e gw=%.2e nf4=%.2e ms=%.2e\n",
-                d_i8, d_rht, d_pq6, d_pq7, d_pq8, d_gw, d_nf4, d_ms);
+    std::printf("DIFFS i8=%.2e f16=%.2e f32=%.2e rht=%.2e pq6=%.2e pq7=%.2e pq8=%.2e gw=%.2e nf4=%.2e ms=%.2e\n",
+                d_i8, d_f16, d_f32, d_rht, d_pq6, d_pq7, d_pq8, d_gw, d_nf4, d_ms);
 
-    if (d_i8 > 1e-4f || d_rht > 1e-4f || d_pq6 > 1e-3f || d_pq7 > 1e-3f || d_pq8 > 1e-3f || d_gw > 1e-4f || d_nf4 > 1e-4f || d_ms > 1e-3f) return 20;
+    if (d_i8 > 1e-4f || d_f16 > 1e-4f || d_f32 > 1e-4f || d_rht > 1e-4f || d_pq6 > 1e-3f || d_pq7 > 1e-3f || d_pq8 > 1e-3f || d_gw > 1e-4f || d_nf4 > 1e-4f || d_ms > 1e-3f) return 20;
     if (active_out.pq_packed != ref_out.pq_packed) return 21;
     if (active_out.nf4_codes != ref_out.nf4_codes) return 22;
     if (active_out.nf4_scales != ref_out.nf4_scales) return 23;
-    if (active_out.i8_idx != ref_out.i8_idx || active_out.bi8_idx != ref_out.bi8_idx) return 24;
+    if (active_out.i8_idx != ref_out.i8_idx || active_out.f16_idx != ref_out.f16_idx || active_out.f32_idx != ref_out.f32_idx || active_out.bi8_idx != ref_out.bi8_idx) return 24;
     if (active_out.pq_idx != ref_out.pq_idx || active_out.ms_idx != ref_out.ms_idx) return 25;
     if (active_out.gw_idx != ref_out.gw_idx || active_out.nf4_idx != ref_out.nf4_idx || active_out.bnf4_idx != ref_out.bnf4_idx) return 26;
     return 0;
