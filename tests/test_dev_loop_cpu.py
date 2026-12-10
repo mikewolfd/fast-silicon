@@ -2428,3 +2428,101 @@ def test_dev_loop_gpu_worker_session_wires_limit_and_dvfs_prewarm_cpu(
     assert events == ["run_layer_a", "engine_close"]
 
 
+def test_layer_a_parity_gate_v2_track_and_benchmark_outcomes_cli(tmp_path: Path) -> None:
+    """Verify Gate v2 wiring in dev_loop Layer A and benchmark_outcomes parity-gate-v2 / compare."""
+    import benchmark_outcomes as bo
+
+    assert dl.normalize_kl_track("gate_v2") == "batch_invariance_v2"
+    assert dl.normalize_kl_track("v2") == "batch_invariance_v2"
+
+    # 1. Near-tie top-1 flip (margin 0.08 <= 0.75, |dlogit| 0.14 <= 1.5, mutual top-2, tiny KL):
+    #    kernel_parity kills on raw top1_agreement (0.50 < 0.98) while attaching parity_gate_v2=PASS;
+    #    batch_invariance_v2 passes because the flip is a benign near-tie.
+    ref = np.array(
+        [
+            [5.00, 4.92, 0.0, -2.0],  # near-tie margin=0.08
+            [6.00, 1.00, 0.0, -1.0],  # high-confidence
+        ],
+        dtype=np.float32,
+    )
+    cand_near_tie = np.array(
+        [
+            [4.92, 5.06, 0.0, -2.0],  # flipped #0 <-> #1, max|dlogit|=0.14
+            [6.02, 1.01, 0.0, -1.0],
+        ],
+        dtype=np.float32,
+    )
+    res_strict = dl.evaluate_layer_a_kl_gate(ref, cand_near_tie, track="kernel_parity")
+    assert res_strict["verdict"] == "KILL"
+    assert res_strict["parity_gate_v2"]["passed"] is True
+
+    res_v2 = dl.evaluate_layer_a_kl_gate(ref, cand_near_tie, track="batch_invariance_v2")
+    assert res_v2["verdict"] == "PASS"
+    assert res_v2["parity_gate_v2"]["passed"] is True
+
+    # 2. Large-margin corruption flip (|dlogit| > 1.5) MUST KILL batch_invariance_v2 too.
+    cand_corrupt = np.array(
+        [
+            [5.00, 4.92, 0.0, -2.0],
+            [1.00, 6.50, 0.0, -1.0],  # flips confident token (margin=5.0, |dlogit|=5.5)
+        ],
+        dtype=np.float32,
+    )
+    res_bad = dl.evaluate_layer_a_kl_gate(ref, cand_corrupt, track="batch_invariance_v2")
+    assert res_bad["verdict"] == "KILL"
+    assert res_bad["parity_gate_v2"]["passed"] is False
+
+    # 3. benchmark_outcomes.py parity-gate-v2 CLI subcommand (PASS -> rc=0, FAIL -> rc=1)
+    good_doc = {"parity_gate_v2": res_v2["parity_gate_v2"]}
+    good_path = tmp_path / "good_pg2.json"
+    good_out = tmp_path / "good_out.json"
+    good_path.write_text(json.dumps(good_doc), encoding="utf-8")
+    assert bo.main(["parity-gate-v2", str(good_path), "--json-out", str(good_out)]) == 0
+    assert json.loads(good_out.read_text(encoding="utf-8"))["passed"] is True
+
+    bad_doc = {"parity_gate_v2": res_bad["parity_gate_v2"]}
+    bad_path = tmp_path / "bad_pg2.json"
+    bad_path.write_text(json.dumps(bad_doc), encoding="utf-8")
+    assert bo.main(["parity-gate-v2", str(bad_path)]) == 1
+
+    # Missing required check inside an incomplete parity_gate_v2 payload fails closed.
+    incomplete_doc = {
+        "parity_gate_v2": {
+            "passed": False,
+            "gates": {"reuse_bit_exact_same_geometry": False},
+            "checks": {},
+        }
+    }
+    inc_path = tmp_path / "inc_pg2.json"
+    inc_path.write_text(json.dumps(incomplete_doc), encoding="utf-8")
+    assert bo.main(["parity-gate-v2", str(inc_path)]) == 1
+
+    # 4. benchmark_outcomes.py compare rejects a candidate whose parity_gate_v2 failed.
+    base_rec = {
+        "package": "fast-gemma4",
+        "category": 4,
+        "benchmark": "liquidai",
+        "status": "ok",
+        "config_label": "base",
+        "n_items": 4,
+        "objective_score_e2e": 0.9,
+        "per_item_effective_scores": [0.9, 0.9, 0.9, 0.9],
+        "effective_outcome_per_sec": 10.0,
+        "wall_sec": 1.0,
+        "memory_4bucket_gb": {"combined_with_model_mapped_gb": 6.0},
+        "diagnostics": {"backend": "mlx", "llguidance": True, "repeat_loop_count": 0},
+    }
+    cand_rec_bad = {
+        **base_rec,
+        "config_label": "cand",
+        "effective_outcome_per_sec": 12.0,
+        "parity_gate_v2": res_bad["parity_gate_v2"],
+    }
+    base_j = tmp_path / "base_outcomes.json"
+    cand_j = tmp_path / "cand_outcomes.json"
+    base_j.write_text(json.dumps({"environment": {"chip": "M4 Pro", "mem_gb": 48}, "results": [base_rec]}), encoding="utf-8")
+    cand_j.write_text(json.dumps({"environment": {"chip": "M4 Pro", "mem_gb": 48}, "results": [cand_rec_bad]}), encoding="utf-8")
+    assert bo.main(["compare", str(base_j), str(cand_j)]) == 1
+
+
+

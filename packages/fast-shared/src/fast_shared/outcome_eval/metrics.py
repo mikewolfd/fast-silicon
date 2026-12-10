@@ -502,6 +502,34 @@ def evaluate_promotion_gates(
             reasons.append(
                 f"Gate1(quantized) mask_fallback_rate={cand_fb:.4f} > limit {fb_limit:.4f} (baseline={base_fb:.4f})"
             )
+
+    cand_pg2 = (
+        candidate.get("parity_gate_v2")
+        if isinstance(candidate.get("parity_gate_v2"), Mapping)
+        else (
+            cand_diag.get("parity_gate_v2")
+            if isinstance(cand_diag.get("parity_gate_v2"), Mapping)
+            else None
+        )
+    )
+    if cand_pg2 is not None:
+        if "passed" in cand_pg2:
+            pg2_ok = bool(cand_pg2["passed"])
+        else:
+            pg2_ok = str(cand_pg2.get("verdict") or "").strip().upper() == "PASS"
+        if not pg2_ok:
+            diagnostics_ok = False
+            pg2_gates = cand_pg2.get("gates")
+            failed_sub: list[str] = []
+            if isinstance(pg2_gates, Mapping):
+                failed_sub = [str(k) for k, v in pg2_gates.items() if v is False]
+            if not failed_sub and isinstance(cand_pg2.get("failing_checks"), Sequence) and not isinstance(
+                cand_pg2.get("failing_checks"), (str, bytes)
+            ):
+                failed_sub = [str(x) for x in cand_pg2["failing_checks"]]
+            detail = ", ".join(failed_sub) if failed_sub else str(cand_pg2.get("verdict") or "FAIL")
+            reasons.append(f"Gate1(parity_gate_v2) failed: {detail}")
+
     g1_ok = quality_status == "PASS" and diagnostics_ok
 
     coverage_ok = None

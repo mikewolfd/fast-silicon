@@ -55,6 +55,9 @@ from fast_shared.bench import (
 from fast_shared.embeddings import accepts_kwarg
 from fast_shared.outcome_eval import (
     DEFAULT_LOSSLESS_TOLERANCE,
+    DEFAULT_TAU_LOGIT,
+    DEFAULT_TAU_MARGIN,
+    DEFAULT_TOP_K,
     CLINC150_DOMAINS,
     CLINC_STAGE1_DOMAINS,
     CLINC_STAGE1_LABELS,
@@ -88,6 +91,8 @@ from fast_shared.outcome_eval import (
     evaluate_multiclass_choice,
     evaluate_olmocr_bench,
     evaluate_omnidocbench,
+    evaluate_parity_gate_v2,
+    evaluate_parity_probe_receipt,
     evaluate_promotion_gates,
     evaluate_puredocbench,
     evaluate_ragtruth_noul,
@@ -7139,6 +7144,85 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 1 if (failed or gate_failed or comp_failed) else 0
 
 
+def _cmd_parity_gate_v2(args: argparse.Namespace) -> int:
+    """Evaluate batch-invariance-aware Parity Gate v2 on a saved probe or ABBA JSON receipt."""
+    receipt_path = Path(args.receipt)
+    doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, Mapping):
+        print(json.dumps({"verdict": "FAIL", "passed": False, "error": "Receipt JSON must be an object"}, indent=2))
+        return 1
+
+    if isinstance(doc.get("modes"), Mapping):
+        result = evaluate_parity_probe_receipt(
+            doc,
+            mode=str(args.mode),
+            tau_logit=float(args.tau_logit),
+            tau_margin=float(args.tau_margin),
+            top_k=int(args.top_k),
+            require_nonce_canary=bool(args.require_nonce),
+        )
+    elif isinstance(doc.get("parity_gate_v2"), Mapping):
+        pg2 = dict(doc["parity_gate_v2"])
+        checks = pg2.get("checks") if isinstance(pg2.get("checks"), Mapping) else {}
+        pg2_gates = pg2.get("gates") if isinstance(pg2.get("gates"), Mapping) else {}
+        req_reuse = (pg2_gates.get("reuse_bit_exact_same_geometry") is not None) or (
+            checks.get("reuse_exactness") is not None
+        )
+        req_tf = (pg2_gates.get("forced_logits_close") is not None) or (
+            checks.get("teacher_forced") is not None
+        )
+        req_fd = (pg2_gates.get("check_logprobs_close_top2") is not None) or (
+            checks.get("first_divergence") is not None
+        )
+        req_nonce = bool(
+            args.require_nonce
+            or (pg2_gates.get("nonce_canary_all_runs") is not None)
+            or (checks.get("nonce_canary") is not None)
+        )
+        if not any((req_reuse, req_tf, req_fd, req_nonce)):
+            result = {
+                "passed": False,
+                "verdict": "FAIL",
+                "failing_checks": ["empty_parity_gate_v2_payload"],
+            }
+        else:
+            result = evaluate_parity_gate_v2(
+                reuse_exactness=checks.get("reuse_exactness"),
+                teacher_forced=checks.get("teacher_forced"),
+                first_divergence=checks.get("first_divergence"),
+                nonce_canary=checks.get("nonce_canary"),
+                exact_string_parity=pg2.get("diagnostic_exact_string_parity"),
+                require_reuse_exactness=req_reuse,
+                require_teacher_forced=req_tf,
+                require_first_divergence=req_fd,
+                require_nonce_canary=req_nonce,
+            )
+    else:
+        print(
+            json.dumps(
+                {
+                    "verdict": "FAIL",
+                    "passed": False,
+                    "error": "Receipt JSON has neither 'modes' (probe receipt) nor 'parity_gate_v2' payload",
+                },
+                indent=2,
+            )
+        )
+        return 1
+
+    payload = {
+        "receipt": str(receipt_path),
+        **result,
+    }
+    text = json.dumps(payload, indent=2, ensure_ascii=False)
+    if args.json_out:
+        out_p = Path(args.json_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0 if bool(result.get("passed")) else 1
+
+
 def _parse_nonneg_float(raw: str) -> float:
     try:
         val = float(raw)
@@ -7256,6 +7340,19 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--markdown", action="store_true", help="Render cross-chip/cross-family Markdown tables instead of JSON")
     cp.add_argument("--markdown-out", default=None, help="Optional path to write Markdown comparison tables")
     cp.set_defaults(func=_cmd_compare)
+
+    pg = sub.add_parser(
+        "parity-gate-v2",
+        help="Evaluate batch-invariance-aware Parity Gate v2 on a saved probe or ABBA JSON receipt",
+    )
+    pg.add_argument("receipt", help="Path to probe_parity_margins or ABBA receipt JSON")
+    pg.add_argument("--mode", default="base", help="Probe receipt mode key (default: base)")
+    pg.add_argument("--tau-logit", type=float, default=DEFAULT_TAU_LOGIT, help="Max teacher-forced |dlogit| threshold")
+    pg.add_argument("--tau-margin", type=float, default=DEFAULT_TAU_MARGIN, help="Max ref top1-top2 margin for flips")
+    pg.add_argument("--top-k", type=int, default=DEFAULT_TOP_K, help="Mutual top-k rank requirement at flips/divergences")
+    pg.add_argument("--require-nonce", action="store_true", help="Require nonce canary check to be present and pass")
+    pg.add_argument("--json-out", default=None, help="Optional path to write Gate v2 JSON report")
+    pg.set_defaults(func=_cmd_parity_gate_v2)
 
     wk = sub.add_parser("_worker", help=argparse.SUPPRESS)
     wk.add_argument("--worker-package", required=True)

@@ -504,3 +504,57 @@ def test_evaluate_real_parity_probe_receipt_if_present() -> None:
     assert bad["passed"] is False
     assert bad["gates"]["reuse_bit_exact_same_geometry"] is False
     assert bad["checks"]["reuse_exactness"]["max_abs_kv_diff"] == pytest.approx(2.5)
+
+
+def test_evaluate_promotion_gates_enforces_parity_gate_v2_when_present() -> None:
+    from fast_shared.outcome_eval import evaluate_promotion_gates
+
+    base = {
+        "objective_score_e2e": 0.90,
+        "effective_outcome_per_sec": 10.0,
+        "n_items": 4,
+        "per_item_effective_scores": [0.9, 0.9, 0.9, 0.9],
+        "memory_4bucket_gb": {"combined_with_model_mapped_gb": 8.0},
+        "diagnostics": {"repeat_loop_count": 0},
+    }
+    cand_pass = {
+        **base,
+        "effective_outcome_per_sec": 12.0,
+        "diagnostics": {
+            "repeat_loop_count": 0,
+            "parity_gate_v2": {
+                "passed": True,
+                "verdict": "PASS",
+                "gates": {
+                    "reuse_bit_exact_same_geometry": True,
+                    "forced_logits_close": True,
+                    "check_logprobs_close_top2": True,
+                },
+            },
+        },
+    }
+    ev_ok = evaluate_promotion_gates(base, cand_pass, profile="lossless", host_mem_gb=48.0)
+    assert ev_ok.verdict == "PASS"
+    assert ev_ok.gate1_quality_pass is True
+
+    cand_fail = {
+        **base,
+        "effective_outcome_per_sec": 12.0,
+        "parity_gate_v2": {
+            "passed": False,
+            "verdict": "FAIL",
+            "gates": {
+                "reuse_bit_exact_same_geometry": False,
+                "forced_logits_close": True,
+                "nonce_canary_all_runs": False,
+            },
+        },
+    }
+    ev_fail = evaluate_promotion_gates(base, cand_fail, profile="lossless", host_mem_gb=48.0)
+    assert ev_fail.verdict == "FAIL"
+    assert ev_fail.gate1_quality_pass is False
+    assert any("parity_gate_v2" in r and "reuse_bit_exact_same_geometry" in r for r in ev_fail.reasons)
+
+    # Without parity_gate_v2 attached, behavior is unchanged.
+    ev_absent = evaluate_promotion_gates(base, {**base, "effective_outcome_per_sec": 12.0}, profile="lossless", host_mem_gb=48.0)
+    assert ev_absent.verdict == "PASS"

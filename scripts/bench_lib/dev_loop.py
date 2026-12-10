@@ -71,6 +71,13 @@ from fast_shared.outcome_eval.parity import (
     compute_per_file_kl,
     compute_shared_prefix_hit_rate,
 )
+from fast_shared.outcome_eval.parity_gate_v2 import (
+    DEFAULT_TAU_LOGIT,
+    DEFAULT_TAU_MARGIN,
+    DEFAULT_TOP_K,
+    evaluate_parity_gate_v2,
+    evaluate_teacher_forced_closeness,
+)
 
 if __package__:
     from .registry import PACKAGE_SPECS, STOCK_MLX_FOR_FAST_PACKAGE
@@ -116,13 +123,16 @@ TARGET_BUDGET_SEC: dict[str, float] = {
 }
 
 VALID_LAYERS: tuple[str, ...] = ("A", "B", "C")
-VALID_TRACKS: tuple[str, ...] = ("kernel_parity", "quantization", "auto")
+VALID_TRACKS: tuple[str, ...] = ("kernel_parity", "quantization", "auto", "batch_invariance_v2")
 TRACK_ALIASES: dict[str, str] = {
     "kernel": "kernel_parity",
     "kernel_parity": "kernel_parity",
     "quant": "quantization",
     "quantization": "quantization",
     "auto": "auto",
+    "batch_invariance_v2": "batch_invariance_v2",
+    "gate_v2": "batch_invariance_v2",
+    "v2": "batch_invariance_v2",
 }
 VALID_ISOLATION_MODES: tuple[str, ...] = ("auto", "single", "isolated")
 VALID_TRIAGE_ORDERS: tuple[str, ...] = ("exchangeable", "disagreement")
@@ -202,6 +212,15 @@ LAYER_A_TRACK_THRESHOLDS: dict[str, KLGateThresholds] = {
         tau_kill=0.035,
         p95_kl_kill=0.100,
         min_top1=0.95,
+        emb_min_cos_warn=0.998,
+        emb_min_cos_kill=0.990,
+    ),
+    "batch_invariance_v2": KLGateThresholds(
+        track="batch_invariance_v2",
+        tau_warn=0.005,
+        tau_kill=0.035,
+        p95_kl_kill=0.100,
+        min_top1=0.0,
         emb_min_cos_warn=0.998,
         emb_min_cos_kill=0.990,
     ),
@@ -657,13 +676,38 @@ def evaluate_layer_a_kl_gate(
     p95_kl = float(metrics["p95_kl"])
     top1 = float(metrics["top1_agreement"])
 
+    # Compute batch-invariance-aware Parity Gate v2 (teacher-forced closeness + near-tie top-2
+    # flip check) directly over the already-materialized FP32 logit arrays (zero extra GPU cost).
+    tf_check = evaluate_teacher_forced_closeness(
+        ref_logits={f"row_{i}": np.asarray(r, dtype=np.float32) for i, r in enumerate(ref_kept)},
+        cand_logits={f"row_{i}": np.asarray(c, dtype=np.float32) for i, c in enumerate(cand_kept)},
+        tau_logit=DEFAULT_TAU_LOGIT,
+        tau_margin=DEFAULT_TAU_MARGIN,
+        top_k=DEFAULT_TOP_K,
+    )
+    parity_gate_v2 = evaluate_parity_gate_v2(
+        teacher_forced=tf_check,
+        require_reuse_exactness=False,
+        require_teacher_forced=True,
+        require_first_divergence=False,
+        require_nonce_canary=False,
+    )
+
     kill_reasons: list[str] = []
     warn_reasons: list[str] = []
     if mean_kl > thr.tau_kill:
         kill_reasons.append(f"mean_kl={mean_kl:.6f} > tau_kill={thr.tau_kill:.6f} ({thr.track})")
     if p95_kl > thr.p95_kl_kill:
         kill_reasons.append(f"p95_kl={p95_kl:.6f} > p95_kl_kill={thr.p95_kl_kill:.6f} ({thr.track})")
-    if top1 < thr.min_top1:
+    if thr.track == "batch_invariance_v2":
+        if not bool(parity_gate_v2.get("passed")):
+            tf_fail = list(tf_check.get("failures") or ())[:3]
+            detail = "; ".join(str(x) for x in tf_fail) if tf_fail else (
+                f"worst_max_abs_dlogit={tf_check.get('worst_max_abs_dlogit')}, "
+                f"n_failing_flips={tf_check.get('n_failing_flips')}"
+            )
+            kill_reasons.append(f"parity_gate_v2 failed ({thr.track}): {detail}")
+    elif top1 < thr.min_top1:
         kill_reasons.append(f"top1_agreement={top1:.4f} < min_top1={thr.min_top1:.4f} ({thr.track})")
 
     if not kill_reasons and mean_kl > thr.tau_warn:
@@ -677,11 +721,20 @@ def evaluate_layer_a_kl_gate(
         reasons = warn_reasons
     else:
         verdict = "PASS"
-        reasons = [
-            f"mean_kl={mean_kl:.6f} <= tau_warn={thr.tau_warn:.6f}, "
-            f"p95_kl={p95_kl:.6f} <= {thr.p95_kl_kill:.6f}, "
-            f"top1={top1:.4f} >= {thr.min_top1:.4f}"
-        ]
+        if thr.track == "batch_invariance_v2":
+            reasons = [
+                f"mean_kl={mean_kl:.6f} <= tau_warn={thr.tau_warn:.6f}, "
+                f"p95_kl={p95_kl:.6f} <= {thr.p95_kl_kill:.6f}, "
+                f"parity_gate_v2=PASS (worst_dlogit={float(tf_check.get('worst_max_abs_dlogit') or 0.0):.4f}, "
+                f"flips={int(tf_check.get('n_flips') or 0)}/{int(tf_check.get('n_steps_checked') or 0)}, "
+                f"failing_flips={int(tf_check.get('n_failing_flips') or 0)})"
+            ]
+        else:
+            reasons = [
+                f"mean_kl={mean_kl:.6f} <= tau_warn={thr.tau_warn:.6f}, "
+                f"p95_kl={p95_kl:.6f} <= {thr.p95_kl_kill:.6f}, "
+                f"top1={top1:.4f} >= {thr.min_top1:.4f}"
+            ]
 
     return {
         "layer": "A",
@@ -690,6 +743,7 @@ def evaluate_layer_a_kl_gate(
         "track": thr.track,
         "thresholds": thr.to_dict(),
         "metrics": metrics,
+        "parity_gate_v2": parity_gate_v2,
         "shared_prefix_exclusion": excl_meta,
         "reasons": reasons,
     }
@@ -3411,7 +3465,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="track",
         choices=tuple(sorted(TRACK_ALIASES.keys())),
         default="kernel_parity",
-        help="Calibrated Stage-1 Layer-A KL track: kernel|kernel_parity|quant|quantization|auto.",
+        help="Calibrated Stage-1 Layer-A KL track: kernel|kernel_parity|quant|quantization|auto|batch_invariance_v2|gate_v2.",
     )
     p.add_argument(
         "--isolation",
