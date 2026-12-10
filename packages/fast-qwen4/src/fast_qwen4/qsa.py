@@ -40,22 +40,27 @@ from ._qsa_indexer_metal import (
     fused_qsa_indexer_score_and_mask_metal,
     should_use_qsa_indexer_score_metal,
 )
+from . import _qsa_prefill as _qsa_prefill_mod
 from ._qsa_prefill import indexed_prefill
 from .hc import Qwen4RMSNorm, _exact_linear, _pack_into, _project
 from .ple import _slot_ids
 
 _THETA = 10_000_000
 _SECTION = (11, 11, 10)
-# Up to 8K keys, Steel masked SDPA is both faster than per-query gather/scalar
-# indexed prefill (no K/V copy, hardware MMA) and bit-exact with canonical QSA.
+# Up to 8K keys, Steel masked SDPA is the fallback for non-MMA-eligible shapes
+# (T=1 without zero-copy gather, padded/ragged, exact, non-GQA-8, or L < 3072).
 _MASKED_SDPA_MAX_KEYS = 8192
 _MASKED_SDPA_MAX_MASK_ELEMS = 512 * 8192
 # `fs-h7eq` / `fs-lwg0`: for narrow B=1 bf16 multi-token appends (`2 <= T <= 16`)
 # on `2K < L <= 8K` (`exact=False`, unpadded, GQA-8 D=256 R=4), `fs-appn` Split-K
-# `indexed_prefill` beats `_masked_dense` 1.26x-7.64x isolated (1.08x-1.43x live
-# Qwen4-35B E2E), while `T > 16` stays on `_masked_dense` (hardware MMA) so TTFT
-# is untouched.
+# / `fs-nje0` MMA `indexed_prefill` beats `_masked_dense` 1.26x-9.28x isolated.
 _BF16_SMALL_T_SPARSE_MAX_T: int = 16
+# `fs-gty4` (post-`fs-nje0`): for bf16 MMA-eligible sparse prefill/append
+# (`sub_b * t >= _GQA8_MMA_MIN_BT`, `exact=False`, causal/unpadded, non-ragged,
+# GQA-8 D=256 R=4), routing `L >= 3072` directly to `indexed_prefill` MMA beats
+# `_masked_dense` 1.29x-3.22x isolated and cuts up to 1.37 GB peak dense mask RAM
+# while preserving `_masked_dense` for `L < 3072`.
+_BF16_MMA_SPARSE_MIN_KEYS: int = 3072
 _QSA_INDEXER_BASE_SEED: int = 20261206
 _QSA_INDEXER_LAYER_SEED_STRIDE: int = 1009
 _LAST_B1_POS: tuple[int, mx.array] | None = None
@@ -65,6 +70,51 @@ _ZERO_U32: mx.array | None = None
 
 def _has_32b_metal_backend() -> bool:
     return bool(mx.default_device() == mx.gpu and mx.metal.is_available())
+
+
+def _should_use_bf16_sparse_indexed_prefill(
+    *,
+    indexed_ok: bool,
+    is_quant_bank: bool,
+    exact: bool,
+    has_cache: bool,
+    any_padded: bool,
+    sub_ragged: bool,
+    q_dtype: Any,
+    n_heads: int,
+    n_kv_heads: int,
+    ratio: int,
+    b: int,
+    sub_b: int,
+    t: int,
+    sub_key_len: int,
+) -> bool:
+    """Return True when bf16 sparse prefill/append should bypass `_masked_dense` for `indexed_prefill`."""
+    if not (
+        indexed_ok
+        and t > 1
+        and not is_quant_bank
+        and not exact
+        and has_cache
+        and not any_padded
+        and not sub_ragged
+        and q_dtype == mx.bfloat16
+        and n_kv_heads > 0
+        and n_heads % n_kv_heads == 0
+        and (n_heads // n_kv_heads) == 8
+        and ratio == 4
+    ):
+        return False
+    small_t_bf16_sparse = (
+        b == 1
+        and 2 <= t <= _BF16_SMALL_T_SPARSE_MAX_T
+        and sub_key_len > 2048
+    )
+    mma_bf16_sparse = (
+        sub_b * t >= _qsa_prefill_mod._GQA8_MMA_MIN_BT
+        and sub_key_len >= _BF16_MMA_SPARSE_MIN_KEYS
+    )
+    return small_t_bf16_sparse or mma_bf16_sparse
 
 
 def _b1_pos_arr(pos: int) -> mx.array:
@@ -3706,25 +3756,25 @@ class Qwen4SparseAttention(nn.Module):
                 and sub_q.dtype == kv_dtype == v_dtype
                 and sub_q.dtype in (mx.bfloat16, mx.float16)
             )
-            small_t_bf16_sparse = (
-                indexed_ok
-                and not is_quant_bank
-                and not exact
-                and cache is not None
-                and b == 1
-                and not any(sub_pad_list)
-                and not sub_ragged
-                and sub_q.dtype == mx.bfloat16
-                and 2 <= t <= _BF16_SMALL_T_SPARSE_MAX_T
-                and sub_key_len > 2048
-                and self.n_kv_heads > 0
-                and self.n_heads % self.n_kv_heads == 0
-                and (self.n_heads // self.n_kv_heads) == 8
-                and ratio == 4
+            bf16_sparse_ip = _should_use_bf16_sparse_indexed_prefill(
+                indexed_ok=indexed_ok,
+                is_quant_bank=is_quant_bank,
+                exact=exact,
+                has_cache=cache is not None,
+                any_padded=any(sub_pad_list),
+                sub_ragged=sub_ragged,
+                q_dtype=sub_q.dtype,
+                n_heads=self.n_heads,
+                n_kv_heads=self.n_kv_heads,
+                ratio=ratio,
+                b=b,
+                sub_b=sub_b,
+                t=t,
+                sub_key_len=sub_key_len,
             )
             if (
                 not is_quant_bank
-                and not small_t_bf16_sparse
+                and not bf16_sparse_ip
                 and sub_key_len <= _MASKED_SDPA_MAX_KEYS
                 and t * sub_key_len <= _MASKED_SDPA_MAX_MASK_ELEMS
             ):

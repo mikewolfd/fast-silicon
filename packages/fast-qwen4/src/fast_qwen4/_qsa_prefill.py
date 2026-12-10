@@ -10,12 +10,12 @@ immediately before returning so callers apply `sigmoid(gate)` strictly post-inve
 2-block tiles with block-wise FP32 online softmax, zero cross-simdgroup transpose buffer, and
 adaptive Split-K for small `B * T <= 16`).
 
-`fs-nje0` promotes a dedup-free `Q_TILE=1` GQA-8 `simdgroup_matrix<half,8,8>` (`TILE_K=16`,
-`4` QSA blocks/tile) fast path for `B * T >= 32` (`BF16`/`FP16`, `Q8 g64`, `Q4-QuaRot g64`):
+`fs-nje0` / `fs-gty4` promotes a dedup-free `Q_TILE=1` GQA-8 `simdgroup_matrix<half,8,8>` (`TILE_K=16`,
+`4` QSA blocks/tile) fast path for `B * T >= 16` (`BF16`/`FP16`, `Q8 g64`, `Q4-QuaRot g64`):
 pinning `Q[8, 256]` in MMA fragments, loading/dequantizing `K^T`/`V` directly from L1-cached KV
 banks into `thread_elements()` (using `uchar`/`uchar2` byte loads for `Q8`), reducing partial
 scores in `1` TG barrier per `16` keys via double-buffered `Sw` (`2.0–4.0 KiB` TG SRAM), and
-running FP32 online softmax (`fast::exp2`) in registers. `B * T < 32` stays on `fs-appn` Part A,
+running FP32 online softmax (`fast::exp2`) in registers. `B * T < 16` stays on `fs-appn` Part A,
 and non-`(GQA=8, D=256, RATIO=4)` shapes route cleanly to `_kernel` / `_quant_kernel`.
 """
 
@@ -25,7 +25,7 @@ import mlx.core as mx
 
 from fast_shared.kv_quant import get_hadamard_bank
 
-_GQA8_MMA_MIN_BT: int = 32
+_GQA8_MMA_MIN_BT: int = 16
 _GQA8_MMA_NSG_BY_BITS: dict[int, int] = {16: 4, 8: 4, 4: 2}
 _GQA8_MMA_HEADER = """#include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
