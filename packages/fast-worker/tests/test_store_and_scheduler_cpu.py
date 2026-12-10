@@ -4671,6 +4671,28 @@ def test_strict_reservation_distinguishes_transient_settle_vs_os_daemon_fs_fvof(
     assert "strict_external_contenders(os_indexing_or_backup:mediaanalysisd(pid=43666,171%))" in bench_rank["summary"]
     assert "high_cpu_process" not in bench_rank["summary"]
 
+    # 3. External AGX utilization >= 5% with 0 process contenders surfaces strict_external_agx_busy(31.0%)
+    #    without triggering strict_settling to starve non-strict gpu_decode.
+    agx_only_node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=32.0,
+            agx_util_pct=31.0,
+            external_contenders=0,
+            external_contender_summary=None,
+        ),
+    )
+    dec_agx_only = policy.can_node_admit(agx_only_node, queues["gpu"], strict_bench, [])
+    assert dec_agx_only.admitted is False
+    assert dec_agx_only.reason == "strict_external_agx_busy(31.0%)"
+    sel_agx_only = policy.select_next_job(
+        agx_only_node, queues, [strict_bench, normal_gpu], [], [], now=2500.0
+    )
+    assert sel_agx_only.selected_job is not None
+    assert sel_agx_only.selected_job.job_id == "gpu-1"
+
 
 
 

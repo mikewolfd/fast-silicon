@@ -3572,6 +3572,27 @@ def test_status_why_surfaces_mediaanalysisd_and_os_daemon_notice_fs_fvof() -> No
     assert "compute_worker:python3.13(pid=27533,19%)" in rendered_compute
     assert "os_background_daemon_blocking_strict_bench" not in rendered_compute
 
+    st_agx_only = ClusterStatus(
+        nodes=[
+            NodeRecord(
+                node_id="m4-pro",
+                caps=NodeCapabilities(os="darwin", arch="arm64", chip_family="m4", mem_gb=48.0),
+                telemetry=NodeTelemetry(
+                    burden_state="contended_external",
+                    active_gpu_slots=0,
+                    agx_util_pct=31.0,
+                    external_contenders=0,
+                    external_contender_summary=None,
+                ),
+            )
+        ],
+        queues=[],
+        jobs=[],
+        rankings=[],
+    )
+    rendered_agx = cli._format_status_text(st_agx_only, include_why=True)
+    assert "m4-pro: external_agx_util=31.0%" in rendered_agx
+
 
 def test_nodes_set_ide_helper_block_cpu_pct_fs_rjg3(
     monkeypatch: pytest.MonkeyPatch,

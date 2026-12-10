@@ -884,11 +884,20 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
             holder = getattr(tel, "external_flock_holder", None)
             ext_cnt = int(getattr(tel, "external_contenders", 0) or 0)
             ext_summary = getattr(tel, "external_contender_summary", None)
+            agx_util = getattr(tel, "agx_util_pct", None)
+            active_gpu_slots = int(getattr(tel, "active_gpu_slots", 0) or 0)
+            burden_state = str(getattr(tel, "burden_state", "") or "").lower()
             parts: list[str] = []
             if held or holder:
                 parts.append(f"external_flock_held={str(held).lower()}")
                 if holder:
                     parts.append(f"external_flock_holder={holder}")
+            if (
+                active_gpu_slots == 0
+                and agx_util is not None
+                and float(agx_util) >= 5.0
+            ):
+                parts.append(f"external_agx_util={float(agx_util):.1f}%")
             if ext_cnt > 0 or ext_summary:
                 c_part = f"external_contenders={ext_cnt}"
                 if ext_summary:
@@ -902,6 +911,8 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
                         "note=os_background_daemon_blocking_strict_bench"
                         " (wait for daemon or tune <job_id> --quiesce soft)"
                     )
+            if not parts and burden_state == "contended_external":
+                parts.append("burden_state=contended_external")
             if parts:
                 contention_notes.append(f"  {n.node_id}: {' '.join(parts)}")
         if contention_notes:

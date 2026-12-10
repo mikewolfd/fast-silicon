@@ -583,11 +583,22 @@ class BoPFAgedSJFPolicy:
         swap_delta = float(tel.swap_delta_10s_mib) if tel.swap_delta_10s_mib is not None else 0.0
 
         if is_strict:
-            if tel.burden_state == BurdenState.CONTENDED_EXTERNAL or ext_contenders > 0:
+            if ext_contenders > 0:
                 summary = getattr(tel, "external_contender_summary", None)
                 if isinstance(summary, str) and summary.strip():
                     return AdmissionDecision(
                         False, f"strict_external_contenders({summary.strip()})"
+                    )
+                return AdmissionDecision(False, "strict_external_contenders")
+            if tel.burden_state == BurdenState.CONTENDED_EXTERNAL:
+                summary = getattr(tel, "external_contender_summary", None)
+                if isinstance(summary, str) and summary.strip():
+                    return AdmissionDecision(
+                        False, f"strict_external_contenders({summary.strip()})"
+                    )
+                if not active_gpu and agx_util >= STRICT_MAX_AGX_UTIL_PCT:
+                    return AdmissionDecision(
+                        False, f"strict_external_agx_busy({agx_util:.1f}%)"
                     )
                 return AdmissionDecision(False, "strict_external_contenders")
             if swap_delta > 0.0:
