@@ -94,6 +94,8 @@ _NATIVE_SCAN_IMAGE_AREA_RATIO = 0.70
 _NATIVE_BULLET_RE = re.compile(r"^(?:[-*•·]|(?:\d{1,3}|[a-zA-Z])[.)])\s+")
 _NATIVE_ATX_RE = re.compile(r"^#{1,6}\s+")
 _ESCALATION_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_ALLOWED_TWO_COL_NATIVE_REASONS = frozenset({"two_column_layout", "multi_column_table", "tiny_font_scan"})
+_DOT_LEADER_RE = re.compile(r"\.{4,}|(?:\.\s){4,}")
 
 DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN: float = 2.5
 DEFAULT_CONFIDENCE_ESCALATE_MIN_VISION_WORDS: int = 10
@@ -875,6 +877,16 @@ def _reconstruct_ordered_native_text(lines: Sequence[OCRLine]) -> str:
     return "\n".join(out_lines)
 
 
+def _row_separated_cell_count(row: Sequence[OCRLine]) -> int:
+    """Count horizontally separated cells (`x0 > prev.x1 + 0.015`) within one visual row."""
+    if len(row) <= 1:
+        return len(row)
+    ordered = sorted(row, key=lambda c: c.box.x0)
+    return (
+        sum(1 for idx in range(1, len(ordered)) if ordered[idx].box.x0 > ordered[idx - 1].box.x1 + 0.015) + 1
+    )
+
+
 def _is_clean_two_column_native_prose(
     page: RenderedPDFPage,
     native_pa: PageAnalysis | None,
@@ -882,9 +894,12 @@ def _is_clean_two_column_native_prose(
     """Return True iff a born-digital page is clean 2-column narrative prose safe for Tier-0 native bypass."""
     if page.image_count != 0 or native_pa is None or not page.lines:
         return False
-    if native_pa.escalation_reasons != ("two_column_layout",):
+    if int(getattr(page, "form_widget_count", 0) or 0) != 0:
         return False
-    if native_pa.currency_hits > 2 or native_pa.digit_ratio >= 0.15:
+    reasons = set(native_pa.escalation_reasons)
+    if not reasons or not reasons.issubset(_ALLOWED_TWO_COL_NATIVE_REASONS):
+        return False
+    if native_pa.digit_ratio >= 0.15:
         return False
     if not check_text_hygiene(page.native_text, min_alpha_chars=1).is_usable:
         return False
@@ -892,33 +907,55 @@ def _is_clean_two_column_native_prose(
     clean_lines = _sanitize_lines_for_order(page.lines)
     if len(clean_lines) < 6:
         return False
+    if sum(1 for ln in clean_lines if _DOT_LEADER_RE.search(ln.text)) >= 3:
+        return False
     heights = [ln.box.height for ln in clean_lines if ln.box.height > 0.0]
     med_h = float(np.median(heights)) if heights else 0.015
     if _band_delimited_two_column_order(clean_lines, med_h) is None:
         return False
 
     rows = _group_visual_rows(clean_lines, med_h)
-    table_rows = 0
-    for row in rows:
-        if _row_is_formula_like(row):
-            return False
-        if _row_is_table_like(row):
-            table_rows += 1
-    if table_rows >= 2:
+    if any(_row_is_formula_like(row) for row in rows):
         return False
 
     left = [ln for ln in clean_lines if ln.box.x1 <= 0.53 and ln.box.x0 < 0.47]
     right = [ln for ln in clean_lines if ln.box.x0 >= 0.47 and ln.box.x1 > 0.53]
-    if len(left) < 3 or len(right) < 3:
-        return False
     left_prose = sum(1 for ln in left if _is_narrative_prose_line(ln))
     right_prose = sum(1 for ln in right if _is_narrative_prose_line(ln))
-    return (
-        left_prose >= 3
-        and right_prose >= 3
-        and left_prose * 2 >= len(left)
-        and right_prose * 2 >= len(right)
-    )
+
+    # Preserve existing compact 2-column born-digital prose bypass (strictly `two_column_layout`).
+    if native_pa.escalation_reasons == ("two_column_layout",) and native_pa.currency_hits <= 2:
+        table_rows = sum(1 for row in rows if _row_is_table_like(row))
+        if (
+            table_rows < 2
+            and len(left) >= 3
+            and len(right) >= 3
+            and left_prose >= 3
+            and right_prose >= 3
+            and left_prose * 2 >= len(left)
+            and right_prose * 2 >= len(right)
+        ):
+            return True
+
+    # Body-band 2-column born-digital prose path (fs-42jv): handles clean vector-free 2-col prose
+    # where a 3-part running header/footer inflates `estimated_columns` to 3 (`multi_column_table`)
+    # and/or small born-digital typography triggers `tiny_font_scan`.
+    if page.path_count > 10 or native_pa.currency_hits > 4:
+        return False
+    if len(clean_lines) < 16 or len(rows) < 10:
+        return False
+    if _row_separated_cell_count(rows[0]) >= 3 and max(ln.box.y1 for ln in rows[0]) > 0.15:
+        return False
+    if _row_separated_cell_count(rows[-1]) >= 3 and min(ln.box.y0 for ln in rows[-1]) < 0.85:
+        return False
+    interior_rows = rows[1:-1]
+    if any(_row_separated_cell_count(row) >= 3 for row in interior_rows):
+        return False
+    if sum(1 for row in interior_rows if _row_separated_cell_count(row) == 2) < 10:
+        return False
+    if len(left) < 8 or len(right) < 8 or left_prose < 6 or right_prose < 6:
+        return False
+    return (left_prose / float(len(left))) >= 0.65 and (right_prose / float(len(right))) >= 0.65
 
 
 def _merge_vision_prepass_timing(result: OCRResult, vision_result: OCRResult | None) -> OCRResult:
@@ -2761,7 +2798,10 @@ class AutoOCRPipeline:
                     and p.image_count == 0
                 ):
                     specs, disp = analyze_digital_pdf_splice(p)
-                    if disp == "single_column_clean":
+                    native_reasons = set(native_pa.escalation_reasons) if native_pa is not None else set()
+                    if disp == "single_column_clean" and not (
+                        native_reasons & {"blank_fill_form", "dot_leader_toc"}
+                    ):
                         layout_needs_vlm = False
                     elif disp == "splice_tables" and specs:
                         hybrid_entries.append((p, native_pa, specs))

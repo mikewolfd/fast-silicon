@@ -41,6 +41,7 @@ _MATH_SYMBOL_RE = re.compile(
     r"[=±×÷≤≥≠≈∞∑∏∫∂∇√∈∉⊂⊃∪∩→←⇒⇔∀∃αβγδεζηθλμνξπρστφχψωΓΔΘΛΞΠΣΦΨΩ^_\\]|"
     r"\b(?:sin|cos|tan|log|ln|exp|lim|sup|inf|min|max|arg|det|dim|ker)\b"
 )
+_UNDERSCORE_RULE_RE = re.compile(r"_{2,}")
 _CURRENCY_OR_NUM_RE = re.compile(
     r"(?:\$|USD|€|£)\s*\d[\d,]*(?:\.\d+)?|\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d+\.\d{2,}\b|\b\d+(?:\.\d+)?%"
 )
@@ -301,7 +302,7 @@ def _row_is_formula_like(row: Sequence[OCRLine]) -> bool:
     if not joined:
         return False
     mean_conf = float(np.mean([float(l.confidence) for l in row]))
-    math_hits = len(_MATH_SYMBOL_RE.findall(joined))
+    math_hits = len(_MATH_SYMBOL_RE.findall(_UNDERSCORE_RULE_RE.sub(" ", joined)))
     if math_hits >= 3:
         return True
     if math_hits >= 1 and mean_conf < 0.72:
