@@ -67,7 +67,7 @@ Across \texttt{Qwen4-35B-A3B} (40L, 256E, Top-8), \texttt{Qwen3.5-4B} (32L), and
 (3) We prove a \emph{forking-token CoT inflation cliff} at $q_{\mathrm{crit}} = 1-(2p_{\mathrm{detect}})^{-1}$, operationalized into a $6\text{--}12$\,s $O(V)$ Hutchinson KKT calibrator and storage-constrained Per-Expert Zipf KKT.
 On \texttt{Qwen4-35B-A3B}, zero-sync mixed-bit Metal \texttt{gather\_qmm} ($0.993\times$ $B{=}1$, $0.768\times$ $B{=}8$ Zipf vs.\ MLX \texttt{Q3}) decodes \texttt{oQ3.2e} ($16.57$\,GiB) at $62.51$\,tok/s zero-swap ($62.80$ mirror) with $2.73\times$ lower KL and $74.0\%$ balanced \texttt{MATH-500}; fused \texttt{FP32} routing ($0\%$ ties) runs at $60.06$\,tok/s zero-swap (within $1.0\%$ of \texttt{oQ4e} $60.64$) with $2.94\times$ tie-invariant KL reduction and $66.7\%$ 45-prompt verbatim match.
 On \texttt{Qwen3.5-4B}, Hutchinson KKT matches 4-bit \texttt{MATH-500} Pass@1 ($84\%$ vs.\ $74\%$).
-On true-\texttt{BF16} \texttt{Gemma-4-E2B}, our $6.2$\,s probe tracks the $L_{5\text{--}14}$ KV-sharing bottleneck ($\mathrm{Spearman}=+0.958$), and KKT stacks multiplicatively on AWQ and GPTQ ($1.85\times$ on \texttt{Gemma-4} GPTQ, $1.65\times$ on \texttt{Qwen3.5} GPTQ; $2.68\text{--}3.62\times$ total cut vs.\ RTN 3-bit). We also falsify symmetric boundary heuristics, kurtosis proxies, and late-layer eigenbasis shaping.
+On true-\texttt{BF16} \texttt{Gemma-4-E2B}, our $6.2$\,s probe tracks the $L_{5\text{--}14}$ KV-sharing bottleneck ($\mathrm{Spearman}=+0.958$), and KKT stacks multiplicatively on AWQ and GPTQ ($1.85\times$ on \texttt{Gemma-4} GPTQ, $1.65\times$ on \texttt{Qwen3.5} GPTQ; $2.68\text{--}3.62\times$ total cut vs.\ RTN 3-bit). We also falsify symmetric boundary heuristics, kurtosis proxies, and late-layer eigenbasis shaping. Finally, we machine-check $20$ core theorems spanning Theorems~\ref{thm:singularity_free_rd}--\ref{thm:cot_inflation} and Lemmas~\ref{lem:vocab_free_kl} and~\ref{lem:renyi2} in pure-kernel Lean~4.36 (\texttt{artifact/lean/}, zero \texttt{sorry}, zero \texttt{native\_decide}, \texttt{leanchecker-paranoid} and blind-referee verified).
 \end{abstract}
 
 % ============================================================================
@@ -85,7 +85,8 @@ Compressing reasoning LLMs and sparse Mixture-of-Experts (MoE) checkpoints to 3-
   \item \textbf{Singularity-Free Functional RD (Thm.~\ref{thm:singularity_free_rd}, \S\ref{sec:singularity_free_rd}):} Fisher--Rao chord bound via \citet[Thm.~9]{sason2016fdivergence}, Hilbert Efron--Stein additivity, discrete KKT optimality, and PreNorm depth pullback theory.
   \item \textbf{Tight Two-Sided $3\,\mathrm{dB/bit}$ MoE Flip Law (Thm.~\ref{thm:moe_two_sided}, \S\ref{sec:moe_router_flips}):} Matching non-asymptotic $\Omega(2^{-R})$/$O(2^{-R})$ bounds and exact limit constant $C_{\mathrm{asymp}}$.
   \item \textbf{CoT Inflation Phase Transition \& Fast Calibrators (Thm.~\ref{thm:cot_inflation}, \S\ref{sec:cot_and_algs}):} Exact backtracking cliff $q_{\mathrm{crit}}=1-(2p_{\mathrm{detect}})^{-1}$, $6\text{--}12$\,s $O(V)$ \texttt{FP32}-hook Hutchinson KKT, and storage-constrained Per-Expert Zipf KKT.
-  \item \textbf{Cross-Architecture Validation \& Zero-Sync Metal Dispatch (\S\ref{sec:experiments}):} End-to-end validation on \texttt{Qwen4-35B-A3B}, \texttt{Qwen3.5-4B}, and true-\texttt{BF16} Google \texttt{Gemma-4-E2B} (including AWQ/GPTQ orthogonality, fused \texttt{FP32} routing, and three honest negative results).
+  \item \textbf{Cross-Architecture Validation \& Zero-Sync Metal Dispatch (\S\ref{sec:experiments}):} End-to-end validation on \texttt{Qwen4-35B-A3B}, \texttt{Qwen3.5-4B}, and true-\texttt{BF16} Google \texttt{Gemma-4-E2B} (including AWQ/GPTQ orthogonality, fused \texttt{FP32} routing, and four honest negative results).
+  \item \textbf{Pure-Kernel Lean~4.36 Formalization (Appendix~\ref{app:lean4_verification}):} $20/20$ frozen core theorems across Theorems~\ref{thm:singularity_free_rd}--\ref{thm:cot_inflation} and Lemmas~\ref{lem:vocab_free_kl} and~\ref{lem:renyi2} verified in \texttt{artifact/lean/Thm4D1Proofs.lean} (\texttt{leanprover/lean4:v4.36.0}, zero \texttt{sorry}/\texttt{native\_decide}/custom axioms, \texttt{leanchecker-paranoid} PASS, $20/20$ opaque-conclusion vacuity PASS, and comment-stripped blind-referee ACCEPT with $0$ P0 / $0$ P1 findings).
 \end{itemize}
 
 \paragraph{What This Means in Practice.}
@@ -377,6 +378,7 @@ Naive 2-bucket Python scatter incurs 40 GPU$\to$CPU syncs per step ($3.02\times$
 
 \paragraph{Pre-Cast \texttt{FP32} Router Ablation.}
 Pre-casting the $40$\,MiB routers once at load ($+40$\,MiB, $+6.82\,\mu\mathrm{s/L} = +0.273\,\mathrm{ms/tok}$ at $B{=}1$, vs.\ $+3.504$\,ms on the fly; full Table~\ref{tab:qwen4_fp32_router}, Appendix~\ref{app:tables}) eliminates $100\%$ of exact \texttt{BF16} ties ($29.65\%\to 0.00\%$), revealing the true continuous margin ($p_{10}=0.00430$, median $0.02937$). Against each router's matched 4-bit reference (which differ by $\KL=0.03381$), Uniform 3-bit $\KL_{\mathrm{flip}}$ persists ($0.04258\to 0.04480$), proving the $3\,\mathrm{dB/bit}$ floor is intrinsic geometry (Theorem~\ref{thm:moe_two_sided}), while offline $[\text{hot Q4}\mid\text{cold Q3}]$ permutation becomes $100\%$ tie-invariant: $\KL_{\mathrm{free}}=0.06630$ ($\mathbf{2.94\times}$ below U3 \texttt{FP32} $0.19472$), $\KL_{\mathrm{frozen}}=0.02619$ ($\mathbf{5.72\times}$), and $8.50\%$ top-1 flips ($-1.56$\,pp vs.\ permuted \texttt{BF16} $0.08019$).
+As a structural gauge remark, because $\mathrm{softmax}(g + c\mathbf{1}) = \mathrm{softmax}(g)$ for every scalar shift $c$, replacing a linear router weight $W_r \in \R^{E\times d}$ by its row-mean-projected gauge $W_r^\perp := (I_E - \frac{1}{E}\mathbf{1}\mathbf{1}^\top)W_r$ preserves every pairwise margin $\Delta_r(x)$ and Top-$k$ probability identically in exact arithmetic while removing common-mode weight energy that affects only quantized routers; keeping the $40$\,MiB routers unquantized in fused \texttt{FP32} over raw \texttt{BF16} leaves the exact gauge untouched and already eliminates $100\%$ of ties.
 
 \paragraph{Zero-Sync Metal v2 Kernel \& End-to-End Generation.}
 Our custom zero-sync Metal v2 \texttt{gather\_qmm} ($0$\,B threadgroup SRAM, $\mathrm{VPT}=16$, shift-free prescaled \texttt{Q4}+\texttt{Q3} unpacking, threadgroup-uniform \texttt{eid < n\_hot} branch with $0\%$ SIMD divergence, plus fused \texttt{gate\_up\_swiglu}) verifies $\le 1.0\times 10^{-7}$ \texttt{FP32} parity ($\cos\ge 0.99999994$) across all edge cases ($n_{\mathrm{hot}}\in\{0,1,51,103,256\}$). In paired \textsc{ABBA} \texttt{SwitchGLU} micro-benchmarks ($\text{chain\_ops}=32$, Figure~\ref{fig:zipf_metal_pareto}b and Table~\ref{tab:metal_mixed_gather_qmm}, Appendix~\ref{app:tables}), Metal v2 beats native MLX uniform \texttt{Q3} \emph{and} \texttt{Q4} in every $B\in\{1,8\}$ regime ($\mathbf{0.993\times}$ \texttt{Q3} at $B{=}1$ Zipf, $\mathbf{0.768\times}$ at $B{=}8$ Zipf), whereas clamped Dual-Call MLX runs $1.86\text{--}2.32\times$ slower and serves only as a hybrid $M>512$ prefill fallback. Production \texttt{fast-silicon} integration (\texttt{moe\_qmv\_mixed\_switch\_glu} + \texttt{fast-qwen4 pack-mixed}) replicates $B{=}8$ Zipf gains on both M4 Pro ($0.780\times$ vs.\ \texttt{Q3}, $1.28\times$ faster) and $24$\,GB M5 ($0.868\times$ vs.\ \texttt{Q3} / $0.762\times$ vs.\ \texttt{Q4}; $\cos\ge 0.999994$).
@@ -480,6 +482,7 @@ First, fuse the $40$\,MiB MoE routers in \texttt{FP32} to remove $29.65\%$ exact
 Second, replace blind depth heuristics with $6\text{--}12$\,s $O(V)$ \texttt{FP32}-hook Hutchinson KKT calibration, automatically discovering front-loaded, late-middle, and KV-sharing bottlenecks.
 Third, stack KKT allocation on top of AWQ and GPTQ ($2.68\text{--}3.62\times$ KL cut vs.\ RTN 3-bit).
 Fourth, allocate MoE storage at per-expert Zipf granularity via zero-sync offline-permuted Metal dispatch, reaching $60.1\text{--}62.8$\,tok/s decode, $2.73\text{--}2.94\times$ lower KL, and $74.0\%$ \texttt{MATH-500} Pass@1 in $16.6$\,GiB (and $5/6$ strict \texttt{NoLiMa 8K} parity in $16.84$\,GiB with $9$\,s 5-domain calibration plus $L_{24\text{--}25}$).
+To anchor the mathematical foundations independently of pen-and-paper checking, $20$ core theorems across Theorems~\ref{thm:singularity_free_rd}--\ref{thm:cot_inflation} and Lemmas~\ref{lem:vocab_free_kl} and~\ref{lem:renyi2} are archived as a pure-kernel Lean~4.36 formalization (\texttt{artifact/lean/}, Appendix~\ref{app:lean4_verification}).
 
 \section*{Acknowledgments and AI-Assistance Disclosure}
 This work was directed, verified, and authored by Michael Deeb, who takes full scholarly responsibility for all theorems, proofs, Metal kernels, and experimental receipts.
@@ -849,5 +852,42 @@ Two mathematical contrasts from recent literature further illuminate our theory:
   \item \emph{Unconstrained Top-$k$ MoE routing vs.\ Optimal-Transport / Brenier load-balanced routing:} Quantitative stability of quadratic optimal-transport (Brenier) maps~\citep{merigot2020stability} obeys a sharp $1/3$-H\"older exponent $\|T_\mu - T_\nu\|_{L^2} \lesssim W_2(\mu,\nu)^{1/3}$ with a three-atom obstruction~\citep{wang2026onethird}. By contrast, unconstrained Top-$k$ argmax routing suffers $\Theta(2^{-R})$ KL distortion ($\Theta(\sigma^{1/2})$ in $L^2$); imposing hard optimal-transport mass-balancing across Zipf-skewed MoE experts ($\mathrm{Gini}=0.75$) would incur even harsher $1/3$-stability jumps under router perturbations rather than removing boundary non-regularity.
   \item \emph{Log-concave rotated blocks vs.\ heavy-tailed structural skews:} By the entropy constraints of \citet{bobkov2011entropy}, the differential entropy per coordinate of any log-concave random vector differs from a variance-matched Gaussian by at most a small constant involving the isotropic constant $L_n$ (with the sharp one-dimensional and product-distribution ceiling $\frac{1}{2}\log_2(2\pi/e)\approx 0.604$\,bits/dim attained by $\mathrm{Exp}(1)$). Thus rotation-smoothed log-concave weight blocks~\citep{ashkboos2024quarot,tseng2024quipsharp} cannot dramatically beat Gaussian rate-distortion water-filling on their own, whereas genuinely non-log-concave structural skews---above all Zipf expert traffic skew across MoE experts---unlock multi-fold functional KL reductions.
 \end{enumerate}
+
+% ============================================================================
+\section{Pure-Kernel Lean~4.36 Formalization and Audit Receipts}
+\label{app:lean4_verification}
+% ============================================================================
+
+The directory \texttt{artifact/lean/} archives a self-contained pure-kernel Lean~4 formalization (\texttt{leanprover/lean4:v4.36.0}, cached Mathlib \texttt{v4.36.0}) covering $20/20$ frozen theorems supporting Paper~\#2 inside the shared 29-theorem \texttt{Thm4D1} module (\texttt{Thm4D1Defs.lean}, frozen \texttt{Thm4D1Spec.lean}, and \texttt{Thm4D1Proofs.lean}; the remaining $9$ theorems formalize companion results in Paper~\#3).
+
+\begin{table}[htbp]
+\centering
+\caption{Pure-kernel Lean~4.36 theorem inventory (\texttt{artifact/lean/Thm4D1Proofs.lean}) and 4-layer audit summary (\texttt{artifact/lean/verify/AUDIT\_4LAYER\_RECEIPT.md}, \texttt{BLIND\_REFEREE\_REPORT.md}). All $20/20$ theorems use strictly standard axioms \texttt{[propext, Classical.choice, Quot.sound]} with zero \texttt{sorry}, zero \texttt{admit}, and zero \texttt{native\_decide}.}
+\label{tab:lean4_paper2}
+\small
+\setlength{\tabcolsep}{4pt}
+\fitwidth{\begin{tabular}{@{}lcl@{}}
+\toprule
+\textbf{Paper Result} & \textbf{Count} & \textbf{Frozen Lean~4.36 Theorems (\texttt{Thm4D1Proofs.lean})} \\
+\midrule
+Thm.~\ref{thm:singularity_free_rd}(1)--(2) & 8 & \texttt{cH\_strictMono}, \texttt{cH\_ge\_one}, \texttt{cH\_lt\_linear}, \texttt{sason\_verdu\_pointwise\_kl\_hellinger}, \\
+ & & \texttt{softmax\_likelihood\_ratio\_le\_exp\_osc}, \texttt{softmax\_kl\_le\_cH\_hellinger}, \\
+ & & \texttt{chordLength\_sq\_le\_two\_chordEnergy}, \texttt{fisher\_rao\_chord\_bound} \\
+Lem.~\ref{lem:vocab_free_kl} \& Thm.~\ref{thm:moe_two_sided} & 4 & \texttt{vocab\_free\_softmax\_kl\_perturbation}, \texttt{moe\_layer\_cake\_integral\_cap}, \\
+ & & \texttt{moe\_single\_swap\_kl\_lower\_bound}, \texttt{moe\_router\_flip\_two\_sided\_scaling} \\
+Thm.~\ref{thm:cot_inflation}(2) \& Lem.~\ref{lem:renyi2}(1) & 8 & \texttt{qCrit\_mem\_Ioc}, \texttt{cot\_subcritical\_iff\_positive\_drift}, \texttt{cot\_inflation\_exact\_solution}, \\
+ & & \texttt{cot\_inflation\_satisfies\_fixed\_point}, \texttt{cot\_critical\_no\_finite\_excursion}, \\
+ & & \texttt{cot\_supercritical\_derailment\_prob}, \texttt{renyi2\_fisher\_trace\_bounds}, \texttt{renyi2\_fisher\_quad\_bound} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\paragraph{Mechanical Verification \& Scope Disclosure.}
+Across all $20/20$ Paper~\#2 declarations (and all $29/29$ declarations in \texttt{Thm4D1Proofs.lean}), the archived audit (\texttt{artifact/lean/verify/AUDIT\_4LAYER\_RECEIPT.md}) certifies:
+(i) \emph{Static \& Kernel \texttt{Expr} Equivalence:} zero forbidden constructs (\texttt{sorry}, \texttt{admit}, \texttt{native\_decide}, \texttt{Lean.ofReduceBool}, \texttt{Lean.trustCompiler}, custom axioms), $100\%$ alpha-equivalent raw Lean kernel \texttt{ConstantInfo.type} expressions and identical \texttt{levelParams} against frozen \texttt{Thm4D1Spec.lean}, and \texttt{\#print axioms} strictly within \texttt{[propext, Classical.choice, Quot.sound]};
+(ii) \emph{Independent Kernel Checkers:} both \texttt{lake env leanchecker Thm4D1Proofs} ($2.222$\,GiB max RSS) and \texttt{lake env leanchecker-paranoid Thm4D1Proofs} ($2.149$\,GiB max RSS, $+0.00$\,MiB swap delta) exit $0$ (note: the separate two-process \texttt{leanexport | nanoda\_bin} pipe exceeded the $4$\,GiB host RAM guardrail at $4.003$\,GiB on \texttt{Thm4D1Proofs} and is not claimed here);
+(iii) \emph{Exhaustive Vacuity \& Numerical Checks:} $20/20$ ($29/29$ shared) isolated opaque-conclusion vacuity probes fail cleanly inside their tactic blocks (zero contradictory hypotheses), and randomized boundary/property checks pass with $0$ failures; and
+(iv) \emph{Blind Referee:} fresh-context comment-stripped back-translation (\texttt{BLIND\_REFEREE\_REPORT.md}) returns \textbf{ACCEPT} ($0$ P0, $0$ P1).
+Explicitly respecting scope boundaries, the Lean suite formalizes finite discrete context spaces and $C^1$ logit paths for Theorem~\ref{thm:singularity_free_rd}(1)--(2), the deterministic post-expectation $\Theta(2^{-R})$ scaling sandwich together with the layer-cake integral and single-swap KL lemmas for Theorem~\ref{thm:moe_two_sided}, and the deterministic fixed-point equations and root structure for Theorem~\ref{thm:cot_inflation}(2) (while measure-theoretic probability spaces, Optional Stopping, Efron--Stein additivity, KKT water-filling, and Theorem~\ref{thm:cot_inflation}(1) remain proved in Appendix~\ref{app:proofs}).
 
 \end{document}

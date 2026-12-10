@@ -1,0 +1,1049 @@
+{
+  "ticket": "fs-bi2s",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "spec_notes": [
+    "Paper3Complete{Defs,Spec,Proofs}.lean: alpha-renamed Lean-4 reserved sigma-type prefix identifiers (`\u03a3Q`/`\u03a3K`/`\u03a3`/`\u03a3inv` -> `SigQ`/`SigK`/`Sig`/`SigInv`) with zero mathematical change.",
+    "Paper8OCR{Spec,Proofs}.lean: added missing domain bound `(h\u03c01 : \u03c0_sil \u2264 1)` to `emitted_token_blindness_fpr_and_escalation_floor` (without `\u03c0_sil \u2264 1`, counterexample `\u03c0_sil=2, TPR_vis=0, TPR_sil=0, \u03b2=0, \u03b7=0` falsifies the bound; in the paper `\u03c0_sil \u2208 (0, 1]` is the silent-error mixture weight)."
+  ],
+  "suites": {
+    "Paper4Barriers": {
+      "module": "Paper4Barriers",
+      "theorem_count": 10,
+      "theorems": [
+        "two_half_duality_sum_le_16",
+        "flip_cost_lemmas_w3_w4_w5",
+        "thm_4a1_pure_w4_covering_radius_le_28",
+        "thm_4a1_sharpened_pure_q_certificate",
+        "thm_4a1_l5_and_ns_pure_q_bounds",
+        "thm_4a3_proper_sublattice_floor",
+        "thm_4a3_griesmer_trellis_and_seq16_floor",
+        "aut_symmetrization_w2_dominance",
+        "markov_krein_odd_moment_collapse",
+        "markov_krein_3ball_collapses_to_2ball"
+      ],
+      "status": "PASS",
+      "spec_build": {
+        "rc": 0,
+        "wall_s": 13.45,
+        "max_rss_gib": 2.294,
+        "peak_fp_mib": 176.7,
+        "proc_swaps": 0,
+        "swap_before_mib": 27871.06,
+        "swap_after_mib": 27863.06,
+        "swap_delta_mib": -8.0
+      },
+      "layer1_static_defs": "AUDIT PASSED (0 errors, 0 warning(s))",
+      "layer1_official_audit": {
+        "rc": 0,
+        "wall_s": 9.07,
+        "max_rss_gib": 2.465,
+        "peak_fp_mib": 11.75,
+        "proc_swaps": 0,
+        "swap_before_mib": 27863.06,
+        "swap_after_mib": 27863.06,
+        "swap_delta_mib": 0.0,
+        "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+      },
+      "layer1_official_vacuity_headline": {
+        "theorem": "markov_krein_odd_moment_collapse",
+        "rc": 0,
+        "wall_s": 23.06,
+        "max_rss_gib": 2.465,
+        "peak_fp_mib": 11.8,
+        "proc_swaps": 0,
+        "swap_before_mib": 27863.06,
+        "swap_after_mib": 27847.06,
+        "swap_delta_mib": -16.0,
+        "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+      },
+      "layer1_exhaustive_vacuity": {
+        "checked": 10,
+        "rejected_opaque_conclusion": 10,
+        "outside_errors": 0,
+        "rc": 1,
+        "wall_s": 35.48,
+        "max_rss_gib": 2.536,
+        "peak_fp_mib": 123.26,
+        "proc_swaps": 0,
+        "swap_before_mib": 27847.06,
+        "swap_after_mib": 27847.06,
+        "swap_delta_mib": 0.0
+      },
+      "layer1_raw_kernel_expr_match": "10/10 BIT-FOR-BIT IDENTICAL",
+      "layer1_axioms": {
+        "checked": 10,
+        "all_standard": true,
+        "axioms": {
+          "two_half_duality_sum_le_16": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "flip_cost_lemmas_w3_w4_w5": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "thm_4a1_pure_w4_covering_radius_le_28": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "thm_4a1_sharpened_pure_q_certificate": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "thm_4a1_l5_and_ns_pure_q_bounds": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "thm_4a3_proper_sublattice_floor": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "thm_4a3_griesmer_trellis_and_seq16_floor": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "aut_symmetrization_w2_dominance": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "markov_krein_odd_moment_collapse": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "markov_krein_3ball_collapses_to_2ball": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ]
+        }
+      },
+      "layer2_leanchecker": {
+        "rc": 0,
+        "wall_s": 14.52,
+        "max_rss_gib": 2.017,
+        "peak_fp_mib": 123.14,
+        "proc_swaps": 0,
+        "swap_before_mib": 27847.06,
+        "swap_after_mib": 27847.06,
+        "swap_delta_mib": 0.0
+      },
+      "layer3_leanchecker_paranoid": {
+        "rc": 0,
+        "wall_s": 14.08,
+        "max_rss_gib": 1.976,
+        "peak_fp_mib": 123.65,
+        "proc_swaps": 0,
+        "swap_before_mib": 27847.06,
+        "swap_after_mib": 27839.06,
+        "swap_delta_mib": -8.0
+      },
+      "layer4_nanoda_rust": {
+        "leanexport": {
+          "rc": 0,
+          "wall_s": 8.34,
+          "max_rss_gib": 2.569,
+          "peak_fp_mib": 123.59,
+          "proc_swaps": 0,
+          "swap_before_mib": 27839.06,
+          "swap_after_mib": 27839.06,
+          "swap_delta_mib": 0.0
+        },
+        "ndjson_lines": 1616199,
+        "ndjson_size_mib": 82.07,
+        "nanoda_bin": {
+          "rc": 0,
+          "wall_s": 8.12,
+          "max_rss_gib": 0.659,
+          "peak_fp_mib": 123.15,
+          "proc_swaps": 0,
+          "swap_before_mib": 27839.06,
+          "swap_after_mib": 27839.06,
+          "swap_delta_mib": 0.0
+        },
+        "nanoda_out_tail": "nput operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                  68  voluntary context switches\n                2340  involuntary context switches\n          3478267620  instructions retired\n          1247083621  cycles elapsed\n           129135784  peak memory footprint"
+      },
+      "stripped_files": [
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper4BarriersDefs.stripped.lean",
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper4BarriersSpec.stripped.lean",
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper4BarriersProofs.stripped.lean"
+      ]
+    },
+    "Paper6Alg": {
+      "module": "Paper6Alg",
+      "theorem_count": 15,
+      "theorems": [
+        "clifford_A_symmetric_traceless_anticommute",
+        "clifford_Sq_involution_traceless_symm",
+        "clifford_block64_trace_frob_tr4",
+        "clifford_exp_closed_form_group_and_ode",
+        "clifford_exp_exact_unimodular",
+        "clifford_swap_antisymmetry",
+        "antithetic_strain_isometry_and_variance",
+        "eisenstein_ring_and_norm_mult",
+        "eisenstein_mod2_frobenius_schur_carry",
+        "eisenstein_mod_theta3_carry_skips_level1",
+        "eisenstein_coprime_crt_intersection",
+        "serre_oesterle_f4_genus_certificate",
+        "bw_trace_zero_strain_curvature_and_quartic",
+        "delta6_hadamard_isometry",
+        "variational_nsm_one_sided_upper_bound"
+      ],
+      "status": "PASS",
+      "spec_build": {
+        "rc": 0,
+        "wall_s": 3.66,
+        "max_rss_gib": 2.277,
+        "peak_fp_mib": 174.86,
+        "proc_swaps": 0,
+        "swap_before_mib": 27839.06,
+        "swap_after_mib": 27831.06,
+        "swap_delta_mib": -8.0
+      },
+      "layer1_static_defs": "AUDIT PASSED (0 errors, 0 warning(s))",
+      "layer1_official_audit": {
+        "rc": 0,
+        "wall_s": 10.99,
+        "max_rss_gib": 2.561,
+        "peak_fp_mib": 12.17,
+        "proc_swaps": 0,
+        "swap_before_mib": 27831.06,
+        "swap_after_mib": 27831.06,
+        "swap_delta_mib": 0.0,
+        "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+      },
+      "layer1_official_vacuity_headline": {
+        "theorem": "clifford_exp_exact_unimodular",
+        "rc": 0,
+        "wall_s": 22.22,
+        "max_rss_gib": 2.566,
+        "peak_fp_mib": 11.94,
+        "proc_swaps": 0,
+        "swap_before_mib": 27831.06,
+        "swap_after_mib": 27799.06,
+        "swap_delta_mib": -32.0,
+        "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+      },
+      "layer1_exhaustive_vacuity": {
+        "checked": 15,
+        "rejected_opaque_conclusion": 15,
+        "outside_errors": 0,
+        "rc": 1,
+        "wall_s": 17.98,
+        "max_rss_gib": 2.549,
+        "peak_fp_mib": 123.01,
+        "proc_swaps": 0,
+        "swap_before_mib": 27799.06,
+        "swap_after_mib": 27799.06,
+        "swap_delta_mib": 0.0
+      },
+      "layer1_raw_kernel_expr_match": "15/15 BIT-FOR-BIT IDENTICAL",
+      "layer1_axioms": {
+        "checked": 15,
+        "all_standard": true,
+        "axioms": {
+          "clifford_A_symmetric_traceless_anticommute": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "clifford_Sq_involution_traceless_symm": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "clifford_block64_trace_frob_tr4": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "clifford_exp_closed_form_group_and_ode": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "clifford_exp_exact_unimodular": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "clifford_swap_antisymmetry": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "antithetic_strain_isometry_and_variance": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "eisenstein_ring_and_norm_mult": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "eisenstein_mod2_frobenius_schur_carry": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "eisenstein_mod_theta3_carry_skips_level1": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "eisenstein_coprime_crt_intersection": [
+            "Quot.sound",
+            "propext"
+          ],
+          "serre_oesterle_f4_genus_certificate": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "bw_trace_zero_strain_curvature_and_quartic": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "delta6_hadamard_isometry": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "variational_nsm_one_sided_upper_bound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ]
+        }
+      },
+      "layer2_leanchecker": {
+        "rc": 0,
+        "wall_s": 10.83,
+        "max_rss_gib": 1.949,
+        "peak_fp_mib": 122.65,
+        "proc_swaps": 0,
+        "swap_before_mib": 27799.06,
+        "swap_after_mib": 27799.06,
+        "swap_delta_mib": 0.0
+      },
+      "layer3_leanchecker_paranoid": {
+        "rc": 0,
+        "wall_s": 12.41,
+        "max_rss_gib": 1.905,
+        "peak_fp_mib": 122.81,
+        "proc_swaps": 0,
+        "swap_before_mib": 27799.06,
+        "swap_after_mib": 27791.06,
+        "swap_delta_mib": -8.0
+      },
+      "layer4_nanoda_rust": {
+        "leanexport": {
+          "rc": 0,
+          "wall_s": 10.37,
+          "max_rss_gib": 2.611,
+          "peak_fp_mib": 124.68,
+          "proc_swaps": 0,
+          "swap_before_mib": 27791.06,
+          "swap_after_mib": 27791.06,
+          "swap_delta_mib": 0.0
+        },
+        "ndjson_lines": 3029355,
+        "ndjson_size_mib": 155.47,
+        "nanoda_bin": {
+          "rc": 0,
+          "wall_s": 13.14,
+          "max_rss_gib": 0.658,
+          "peak_fp_mib": 122.4,
+          "proc_swaps": 0,
+          "swap_before_mib": 27791.06,
+          "swap_after_mib": 27791.06,
+          "swap_delta_mib": 0.0
+        },
+        "nanoda_stdout": ""
+      },
+      "stripped_files": [
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper6AlgDefs.stripped.lean",
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper6AlgSpec.stripped.lean",
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper6AlgProofs.stripped.lean"
+      ]
+    },
+    "Paper8OCR": {
+      "module": "Paper8OCR",
+      "theorem_count": 14,
+      "theorems": [
+        "le_cam_silent_recall_floor",
+        "emitted_token_blindness_auroc_ceiling",
+        "emitted_token_blindness_3point_attainment",
+        "emitted_token_blindness_mixture_ceiling",
+        "emitted_token_blindness_fpr_and_escalation_floor",
+        "phi_envelope_boundary_and_monotone",
+        "softmax_subset_tv_le_phi_envelope",
+        "single_head_softmax_tv_perturbation",
+        "gated_attention_output_perturbation_bound",
+        "split_crc_finite_sample_exchangeable_bound",
+        "split_crc_negative_controls_violate",
+        "async_ane_overlap_roofline",
+        "raw_multiset_deficit_antitone",
+        "catalan_dyck_subcritical_bound"
+      ],
+      "status": "PASS",
+      "spec_build": {
+        "rc": 0,
+        "wall_s": 32.51,
+        "max_rss_gib": 2.209,
+        "peak_fp_mib": 171.01,
+        "proc_swaps": 0,
+        "swap_before_mib": 27832.56,
+        "swap_after_mib": 27744.56,
+        "swap_delta_mib": -88.0
+      },
+      "layer1_static_defs": "AUDIT PASSED (0 errors, 0 warning(s))",
+      "layer1_official_audit": {
+        "rc": 0,
+        "wall_s": 54.1,
+        "max_rss_gib": 2.108,
+        "peak_fp_mib": 13.2,
+        "proc_swaps": 0,
+        "swap_before_mib": 27744.56,
+        "swap_after_mib": 27766.12,
+        "swap_delta_mib": 21.56,
+        "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+      },
+      "layer1_official_vacuity_headline": {
+        "theorem": "split_crc_finite_sample_exchangeable_bound",
+        "rc": 0,
+        "wall_s": 44.41,
+        "max_rss_gib": 2.585,
+        "peak_fp_mib": 13.61,
+        "proc_swaps": 0,
+        "swap_before_mib": 27766.12,
+        "swap_after_mib": 27753.56,
+        "swap_delta_mib": -12.56,
+        "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+      },
+      "layer1_exhaustive_vacuity": {
+        "checked": 14,
+        "rejected_opaque_conclusion": 14,
+        "outside_errors": 0,
+        "rc": 1,
+        "wall_s": 59.87,
+        "max_rss_gib": 2.388,
+        "peak_fp_mib": 124.72,
+        "proc_swaps": 0,
+        "swap_before_mib": 27753.56,
+        "swap_after_mib": 27617.56,
+        "swap_delta_mib": -136.0
+      },
+      "layer1_raw_kernel_expr_match": "14/14 BIT-FOR-BIT IDENTICAL",
+      "layer1_axioms": {
+        "checked": 14,
+        "all_standard": true,
+        "axioms": {
+          "le_cam_silent_recall_floor": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "emitted_token_blindness_auroc_ceiling": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "emitted_token_blindness_3point_attainment": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "emitted_token_blindness_mixture_ceiling": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "emitted_token_blindness_fpr_and_escalation_floor": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "phi_envelope_boundary_and_monotone": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "softmax_subset_tv_le_phi_envelope": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "single_head_softmax_tv_perturbation": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "gated_attention_output_perturbation_bound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "split_crc_finite_sample_exchangeable_bound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "split_crc_negative_controls_violate": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "async_ane_overlap_roofline": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "raw_multiset_deficit_antitone": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "catalan_dyck_subcritical_bound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ]
+        }
+      },
+      "layer2_leanchecker": {
+        "rc": 0,
+        "wall_s": 20.41,
+        "max_rss_gib": 1.932,
+        "peak_fp_mib": 124.68,
+        "proc_swaps": 0,
+        "swap_before_mib": 27617.56,
+        "swap_after_mib": 27521.56,
+        "swap_delta_mib": -96.0
+      },
+      "layer3_leanchecker_paranoid": {
+        "rc": 0,
+        "wall_s": 9.86,
+        "max_rss_gib": 1.871,
+        "peak_fp_mib": 123.17,
+        "proc_swaps": 0,
+        "swap_before_mib": 27521.56,
+        "swap_after_mib": 27497.56,
+        "swap_delta_mib": -24.0
+      },
+      "layer4_nanoda_rust": {
+        "leanexport": {
+          "rc": 0,
+          "wall_s": 6.21,
+          "max_rss_gib": 2.475,
+          "peak_fp_mib": 125.53,
+          "proc_swaps": 0,
+          "swap_before_mib": 27497.56,
+          "swap_after_mib": 27489.56,
+          "swap_delta_mib": -8.0
+        },
+        "ndjson_lines": 1420724,
+        "ndjson_size_mib": 71.47,
+        "nanoda_bin": {
+          "rc": 0,
+          "wall_s": 4.99,
+          "max_rss_gib": 0.659,
+          "peak_fp_mib": 122.72,
+          "proc_swaps": 0,
+          "swap_before_mib": 27489.56,
+          "swap_after_mib": 27473.56,
+          "swap_delta_mib": -16.0
+        },
+        "nanoda_stdout": ""
+      },
+      "stripped_files": [
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper8OCRDefs.stripped.lean",
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper8OCRSpec.stripped.lean",
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper8OCRProofs.stripped.lean"
+      ]
+    },
+    "Paper7MaxSim": {
+      "module": "Paper7MaxSim",
+      "theorem_count": 19,
+      "theorems": [
+        "spherical_cap_chord_identities",
+        "spherical_cap_maxsim_upper_bound",
+        "spherical_cap_zero_sqrt_predicate_iff",
+        "spherical_cap_dominates_all_euclidean_balls",
+        "ellipsoid_support_bound_sound",
+        "naive_box_semi_axis_unsound_witness",
+        "min_trace_ellipsoid_duality_and_kkt",
+        "peeled_subspace_oracle_dominates_ellipsoid",
+        "gram_le_one_inv_ge_one",
+        "quantized_frame_re_enclosure_sound",
+        "dc_sound_envelopes_and_unsound_trap",
+        "bhatia_davis_variance_inequality",
+        "bhatia_davis_centered_enclosure_lower_bound",
+        "single_max_linear_hybrid_impossibility",
+        "dc_maxsim_multi_clause_separation_witness",
+        "coupon_collector_q4_jensen_and_breakeven",
+        "spherical_centroid_norm_variance_and_shortfall",
+        "popoviciu_spectral_coreset_wall",
+        "shifted_lp_self_support_monotone_submodular"
+      ],
+      "status": "PASS",
+      "spec_build": {
+        "rc": 0,
+        "wall_s": 8.57,
+        "max_rss_gib": 2.09,
+        "peak_fp_mib": 166.48,
+        "proc_swaps": 0,
+        "swap_before_mib": 27007.06,
+        "swap_after_mib": 27007.06,
+        "swap_delta_mib": 0.0
+      },
+      "layer1_static_defs": "AUDIT PASSED (0 errors, 0 warning(s))",
+      "layer1_official_audit": {
+        "rc": 0,
+        "wall_s": 24.03,
+        "max_rss_gib": 2.344,
+        "peak_fp_mib": 12.63,
+        "proc_swaps": 0,
+        "swap_before_mib": 27007.06,
+        "swap_after_mib": 26983.06,
+        "swap_delta_mib": -24.0,
+        "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+      },
+      "layer1_official_vacuity_headline": {
+        "theorem": "bhatia_davis_centered_enclosure_lower_bound",
+        "rc": 0,
+        "wall_s": 53.65,
+        "max_rss_gib": 2.342,
+        "peak_fp_mib": 13.61,
+        "proc_swaps": 0,
+        "swap_before_mib": 26983.06,
+        "swap_after_mib": 26943.06,
+        "swap_delta_mib": -40.0,
+        "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+      },
+      "layer1_exhaustive_vacuity": {
+        "checked": 19,
+        "rejected_opaque_conclusion": 19,
+        "outside_errors": 0,
+        "rc": 1,
+        "wall_s": 40.73,
+        "max_rss_gib": 2.39,
+        "peak_fp_mib": 125.06,
+        "proc_swaps": 0,
+        "swap_before_mib": 26943.06,
+        "swap_after_mib": 26879.38,
+        "swap_delta_mib": -63.68
+      },
+      "layer1_raw_kernel_expr_match": "19/19 BIT-FOR-BIT IDENTICAL",
+      "layer1_axioms": {
+        "checked": 19,
+        "all_standard": true,
+        "axioms": {
+          "spherical_cap_chord_identities": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "spherical_cap_maxsim_upper_bound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "spherical_cap_zero_sqrt_predicate_iff": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "spherical_cap_dominates_all_euclidean_balls": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "ellipsoid_support_bound_sound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "naive_box_semi_axis_unsound_witness": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "min_trace_ellipsoid_duality_and_kkt": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "peeled_subspace_oracle_dominates_ellipsoid": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "gram_le_one_inv_ge_one": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "quantized_frame_re_enclosure_sound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "dc_sound_envelopes_and_unsound_trap": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "bhatia_davis_variance_inequality": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "bhatia_davis_centered_enclosure_lower_bound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "single_max_linear_hybrid_impossibility": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "dc_maxsim_multi_clause_separation_witness": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "coupon_collector_q4_jensen_and_breakeven": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "spherical_centroid_norm_variance_and_shortfall": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "popoviciu_spectral_coreset_wall": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "shifted_lp_self_support_monotone_submodular": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ]
+        }
+      },
+      "layer2_leanchecker": {
+        "rc": 0,
+        "wall_s": 8.42,
+        "max_rss_gib": 1.765,
+        "peak_fp_mib": 124.84,
+        "proc_swaps": 0,
+        "swap_before_mib": 26879.38,
+        "swap_after_mib": 26823.38,
+        "swap_delta_mib": -56.0
+      },
+      "layer3_leanchecker_paranoid": {
+        "rc": 0,
+        "wall_s": 10.35,
+        "max_rss_gib": 1.703,
+        "peak_fp_mib": 123.45,
+        "proc_swaps": 0,
+        "swap_before_mib": 26823.38,
+        "swap_after_mib": 26823.38,
+        "swap_delta_mib": 0.0
+      },
+      "layer4_nanoda_rust": {
+        "leanexport": {
+          "rc": 0,
+          "wall_s": 5.33,
+          "max_rss_gib": 2.329,
+          "peak_fp_mib": 122.84,
+          "proc_swaps": 0,
+          "swap_before_mib": 26823.38,
+          "swap_after_mib": 26823.38,
+          "swap_delta_mib": 0.0
+        },
+        "ndjson_lines": 1479940,
+        "ndjson_size_mib": 74.99,
+        "nanoda_bin": {
+          "rc": 0,
+          "wall_s": 6.52,
+          "max_rss_gib": 0.659,
+          "peak_fp_mib": 123.28,
+          "proc_swaps": 0,
+          "swap_before_mib": 26823.38,
+          "swap_after_mib": 26823.38,
+          "swap_delta_mib": 0.0
+        },
+        "nanoda_stdout": ""
+      },
+      "stripped_files": [
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper7MaxSimDefs.stripped.lean",
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper7MaxSimSpec.stripped.lean",
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper7MaxSimProofs.stripped.lean"
+      ]
+    },
+    "Paper3Complete": {
+      "module": "Paper3Complete",
+      "theorem_count": 19,
+      "theorems": [
+        "gw_exponent_identity_and_bracket",
+        "gw_central_binom_lower_bound",
+        "gw_cone_chord_angle_identity",
+        "gw_norm_blindness_reversal_and_decay",
+        "query_weighted_axis_orthogonal_factorization",
+        "query_weighted_axis_beats_key_only_witness",
+        "forster_k_subset_gram_eigenvalues",
+        "gale_cyclic_polytope_realizability",
+        "moment_curve_r4_margin_collapse",
+        "mills_ratio_deriv_lt_gaussian",
+        "cross_plane_sigma2_inverse_and_psd",
+        "gauss_markov_whitened_optimality",
+        "zero_trig_trig_omission_bounds",
+        "zero_trig_residual_energy_ratios",
+        "zero_trig_subspace_variance_collapse",
+        "softmax_tv_le_tanh_osc_div_four",
+        "quant_sketch_noncompounding_error_bound",
+        "group_affine_quantization_l2_bound",
+        "wall_b_spherical_cap_covering_floor"
+      ],
+      "status": "PASS",
+      "spec_build": {
+        "rc": 0,
+        "wall_s": 6.12,
+        "max_rss_gib": 2.59,
+        "peak_fp_mib": 186.01,
+        "proc_swaps": 0,
+        "swap_before_mib": 27473.56,
+        "swap_after_mib": 27473.56,
+        "swap_delta_mib": 0.0
+      },
+      "layer1_static_defs": "AUDIT PASSED (0 errors, 0 warning(s))",
+      "layer1_official_audit": {
+        "rc": 0,
+        "wall_s": 10.03,
+        "max_rss_gib": 3.089,
+        "peak_fp_mib": 13.23,
+        "proc_swaps": 0,
+        "swap_before_mib": 27473.56,
+        "swap_after_mib": 27457.5,
+        "swap_delta_mib": -16.06,
+        "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+      },
+      "layer1_official_vacuity_headline": {
+        "theorem": "quant_sketch_noncompounding_error_bound",
+        "rc": 0,
+        "wall_s": 23.3,
+        "max_rss_gib": 3.083,
+        "peak_fp_mib": 13.73,
+        "proc_swaps": 0,
+        "swap_before_mib": 27457.5,
+        "swap_after_mib": 27449.5,
+        "swap_delta_mib": -8.0,
+        "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+      },
+      "layer1_exhaustive_vacuity": {
+        "checked": 19,
+        "rejected_opaque_conclusion": 19,
+        "outside_errors": 0,
+        "rc": 1,
+        "wall_s": 32.86,
+        "max_rss_gib": 3.187,
+        "peak_fp_mib": 123.4,
+        "proc_swaps": 0,
+        "swap_before_mib": 27449.5,
+        "swap_after_mib": 27433.5,
+        "swap_delta_mib": -16.0
+      },
+      "layer1_raw_kernel_expr_match": "19/19 BIT-FOR-BIT IDENTICAL",
+      "layer1_axioms": {
+        "checked": 19,
+        "all_standard": true,
+        "axioms": {
+          "gw_exponent_identity_and_bracket": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "gw_central_binom_lower_bound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "gw_cone_chord_angle_identity": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "gw_norm_blindness_reversal_and_decay": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "query_weighted_axis_orthogonal_factorization": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "query_weighted_axis_beats_key_only_witness": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "forster_k_subset_gram_eigenvalues": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "gale_cyclic_polytope_realizability": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "moment_curve_r4_margin_collapse": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "mills_ratio_deriv_lt_gaussian": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "cross_plane_sigma2_inverse_and_psd": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "gauss_markov_whitened_optimality": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "zero_trig_trig_omission_bounds": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "zero_trig_residual_energy_ratios": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "zero_trig_subspace_variance_collapse": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "softmax_tv_le_tanh_osc_div_four": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "quant_sketch_noncompounding_error_bound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "group_affine_quantization_l2_bound": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ],
+          "wall_b_spherical_cap_covering_floor": [
+            "Classical.choice",
+            "Quot.sound",
+            "propext"
+          ]
+        }
+      },
+      "layer2_leanchecker": {
+        "rc": 0,
+        "wall_s": 8.66,
+        "max_rss_gib": 2.223,
+        "peak_fp_mib": 122.73,
+        "proc_swaps": 0,
+        "swap_before_mib": 27433.5,
+        "swap_after_mib": 27425.5,
+        "swap_delta_mib": -8.0
+      },
+      "layer3_leanchecker_paranoid": {
+        "rc": 0,
+        "wall_s": 8.99,
+        "max_rss_gib": 2.173,
+        "peak_fp_mib": 122.64,
+        "proc_swaps": 0,
+        "swap_before_mib": 27425.5,
+        "swap_after_mib": 27425.5,
+        "swap_delta_mib": 0.0
+      },
+      "layer4_nanoda_rust": {
+        "leanexport": {
+          "rc": 0,
+          "wall_s": 12.31,
+          "max_rss_gib": 3.012,
+          "peak_fp_mib": 122.53,
+          "proc_swaps": 0,
+          "swap_before_mib": 27425.5,
+          "swap_after_mib": 27337.38,
+          "swap_delta_mib": -88.12
+        },
+        "ndjson_lines": 4938255,
+        "ndjson_size_mib": 254.09,
+        "nanoda_bin": {
+          "rc": 0,
+          "wall_s": 16.11,
+          "max_rss_gib": 0.659,
+          "peak_fp_mib": 122.78,
+          "proc_swaps": 0,
+          "swap_before_mib": 27337.38,
+          "swap_after_mib": 27329.38,
+          "swap_delta_mib": -8.0
+        },
+        "nanoda_stdout": ""
+      },
+      "stripped_files": [
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper3CompleteDefs.stripped.lean",
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper3CompleteSpec.stripped.lean",
+        "scratch/thm_4d_lean4/verify/stripped_bi2s/Paper3CompleteProofs.stripped.lean"
+      ]
+    }
+  },
+  "status": "COMPLETE_4LAYERS_AND_REFEREE_PASS",
+  "last_updated_swap_mib": 27329.38,
+  "total_theorems_verified": 77,
+  "blind_referee_layer_d": {
+    "report_path": "scratch/thm_4d_lean4/verify/WAVE2B_REFEREE_REPORT.md",
+    "phase_a_b_counts": {
+      "p0": 0,
+      "p1": 3,
+      "p2": 12
+    },
+    "phase_c_repaired_p1s": [
+      "P1-1: Added crcCalibrateRightContSup to Paper8OCRDefs and wired split_crc_negative_controls_violate conjunct 2 to calibrate via crcCalibrateRightContSup (Finset.univ.erase k) ![0, 0] ![1, 1] (1/2) 1",
+      "P1-2: Strengthened Paper3CompleteSpec.query_weighted_axis_beats_key_only_witness with symmetry and PSD constraints on SigQ and SigK",
+      "P1-3: Strengthened Paper3CompleteSpec.wall_b_spherical_cap_covering_floor with denominator lower bound pi/(d-1) <= integral_0^pi sin^(d-2) and normalized cap ratio <= r^(d-1)/pi"
+    ],
+    "final_counts": {
+      "p0": 0,
+      "p1": 0,
+      "p2": 12
+    },
+    "final_verdict": "PASS WITH P2 NOTES",
+    "theorems_passed": "77/77"
+  }
+}

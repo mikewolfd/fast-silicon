@@ -1,0 +1,150 @@
+{
+  "status": "PASS",
+  "base_swap_mib": 18263.62,
+  "final_swap_mib": 18223.62,
+  "total_wall_s": 181.26,
+  "global_peak_rss_gib": 1.714,
+  "max_step_swap_delta_mib": 0.0,
+  "results": [
+    {
+      "target": "BW16FarkasNormals",
+      "rc": 0,
+      "wall_s": 15.83,
+      "max_rss_gib": 1.493,
+      "peak_footprint_mib": 145.98,
+      "swap_before_mib": 18263.62,
+      "swap_after_mib": 18263.62,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "target": "BW16FarkasS00",
+      "rc": 0,
+      "wall_s": 11.1,
+      "max_rss_gib": 1.676,
+      "peak_footprint_mib": 146.5,
+      "swap_before_mib": 18263.62,
+      "swap_after_mib": 18263.62,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "target": "BW16FarkasS01",
+      "rc": 0,
+      "wall_s": 15.27,
+      "max_rss_gib": 1.681,
+      "peak_footprint_mib": 149.12,
+      "swap_before_mib": 18263.62,
+      "swap_after_mib": 18255.62,
+      "swap_delta_mib": -8.0
+    },
+    {
+      "target": "BW16FarkasS02",
+      "rc": 0,
+      "wall_s": 13.12,
+      "max_rss_gib": 1.683,
+      "peak_footprint_mib": 145.86,
+      "swap_before_mib": 18255.62,
+      "swap_after_mib": 18247.62,
+      "swap_delta_mib": -8.0
+    },
+    {
+      "target": "BW16FarkasS03",
+      "rc": 0,
+      "wall_s": 14.75,
+      "max_rss_gib": 1.682,
+      "peak_footprint_mib": 147.01,
+      "swap_before_mib": 18247.62,
+      "swap_after_mib": 18239.62,
+      "swap_delta_mib": -8.0
+    },
+    {
+      "target": "BW16FarkasS04",
+      "rc": 0,
+      "wall_s": 15.67,
+      "max_rss_gib": 1.714,
+      "peak_footprint_mib": 148.95,
+      "swap_before_mib": 18239.62,
+      "swap_after_mib": 18231.62,
+      "swap_delta_mib": -8.0
+    },
+    {
+      "target": "BW16FarkasS05",
+      "rc": 0,
+      "wall_s": 12.7,
+      "max_rss_gib": 1.683,
+      "peak_footprint_mib": 146.72,
+      "swap_before_mib": 18231.62,
+      "swap_after_mib": 18231.62,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "target": "BW16FarkasS06",
+      "rc": 0,
+      "wall_s": 10.97,
+      "max_rss_gib": 1.685,
+      "peak_footprint_mib": 145.76,
+      "swap_before_mib": 18231.62,
+      "swap_after_mib": 18223.62,
+      "swap_delta_mib": -8.0
+    },
+    {
+      "target": "BW16FarkasS07",
+      "rc": 0,
+      "wall_s": 11.55,
+      "max_rss_gib": 1.686,
+      "peak_footprint_mib": 147.7,
+      "swap_before_mib": 18223.62,
+      "swap_after_mib": 18223.62,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "target": "BW16FarkasS08",
+      "rc": 0,
+      "wall_s": 12.78,
+      "max_rss_gib": 1.671,
+      "peak_footprint_mib": 146.98,
+      "swap_before_mib": 18223.62,
+      "swap_after_mib": 18223.62,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "target": "BW16FarkasS09",
+      "rc": 0,
+      "wall_s": 19.5,
+      "max_rss_gib": 1.709,
+      "peak_footprint_mib": 144.5,
+      "swap_before_mib": 18223.62,
+      "swap_after_mib": 18223.62,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "target": "BW16FarkasAll1007Data",
+      "rc": 0,
+      "wall_s": 8.91,
+      "max_rss_gib": 1.439,
+      "peak_footprint_mib": 144.94,
+      "swap_before_mib": 18223.62,
+      "swap_after_mib": 18223.62,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "target": "BW16FarkasAll1007Spec",
+      "rc": 0,
+      "wall_s": 9.45,
+      "max_rss_gib": 1.436,
+      "peak_footprint_mib": 144.65,
+      "swap_before_mib": 18223.62,
+      "swap_after_mib": 18223.62,
+      "swap_delta_mib": 0.0
+    },
+    {
+      "target": "BW16FarkasAll1007",
+      "rc": 0,
+      "wall_s": 9.43,
+      "max_rss_gib": 1.438,
+      "peak_footprint_mib": 146.2,
+      "swap_before_mib": 18223.62,
+      "swap_after_mib": 18223.62,
+      "swap_delta_mib": 0.0
+    }
+  ]
+}

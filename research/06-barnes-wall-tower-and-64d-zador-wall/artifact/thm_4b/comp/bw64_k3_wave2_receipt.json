@@ -1,0 +1,138 @@
+{
+  "deliverable": "Wave-2 High-N Exact-CVP Certification of BW64_k3_cliff_iso1 (Paper #6)",
+  "elapsed_total_sec": 2017.87,
+  "n_workers": 2,
+  "scipy_used": false,
+  "results": {
+    "eps_028_n100k": {
+      "eps": 0.28,
+      "n_total": 100000,
+      "seed_base": 2026120900,
+      "elapsed_sec": 1425.68,
+      "swap_before_mib": 19849.38,
+      "swap_after_mib": 19707.38,
+      "swap_delta_mib": -142.0,
+      "unimodularity_pos": {
+        "is_involutory_Sq2_eq_I": true,
+        "max_block_eig_sum_abs": 0.0,
+        "max_block_det_err": 4.440892098500626e-16,
+        "total_logdet_M_abs": 4.9960036108132044e-15,
+        "max_closed_form_cosh_sinh_err": 2.220446049250313e-16
+      },
+      "unimodularity_neg": {
+        "is_involutory_Sq2_eq_I": true,
+        "max_block_eig_sum_abs": 0.0,
+        "max_block_det_err": 4.440892098500626e-16,
+        "total_logdet_M_abs": 5.662137425588298e-15,
+        "max_closed_form_cosh_sinh_err": 2.220446049250313e-16
+      },
+      "G_bw64_baseline": {
+        "mean": 0.06320224270537744,
+        "se": 8.705548836023758e-06
+      },
+      "G_cliff_antithetic": {
+        "mean": 0.06285165473564588,
+        "se": 5.876455228900828e-06
+      },
+      "dG_antithetic_vs_bw64": {
+        "mean": -0.0003505879697315648,
+        "se": 8.34265073732661e-06,
+        "z": -42.02357029798304
+      },
+      "anchored_G_vs_50k_ref": {
+        "mean": 0.06285395203026845,
+        "se": 1.4887199915532008e-05,
+        "gap_vs_zador": 0.0003279959524829096,
+        "z_vs_zador": 22.03207818420623
+      },
+      "whiteness_pos": {
+        "tr_W": 64.0,
+        "lam_min": 0.95045,
+        "lam_max": 1.0454,
+        "cond_W": 1.0999,
+        "frob_dev_norm": 0.02497,
+        "amgm_headroom": 0.000312
+      },
+      "whiteness_sym": {
+        "tr_W": 64.0,
+        "lam_min": 0.96534,
+        "lam_max": 1.03379,
+        "cond_W": 1.07091,
+        "frob_dev_norm": 0.01772,
+        "amgm_headroom": 0.000157
+      },
+      "nodes_total": {
+        "bw64": 72265404496,
+        "pos": 280813949140,
+        "neg": 275714465141
+      },
+      "rc_overflows": 0,
+      "in_lambda6_verified_100pct": true
+    },
+    "eps_032_n20k": {
+      "eps": 0.32,
+      "n_total": 20000,
+      "seed_base": 2026121900,
+      "elapsed_sec": 592.17,
+      "swap_before_mib": 19707.38,
+      "swap_after_mib": 19691.38,
+      "swap_delta_mib": -16.0,
+      "unimodularity_pos": {
+        "is_involutory_Sq2_eq_I": true,
+        "max_block_eig_sum_abs": 0.0,
+        "max_block_det_err": 4.440892098500626e-16,
+        "total_logdet_M_abs": 1.6653345369377348e-15,
+        "max_closed_form_cosh_sinh_err": 3.3306690738754696e-16
+      },
+      "unimodularity_neg": {
+        "is_involutory_Sq2_eq_I": true,
+        "max_block_eig_sum_abs": 0.0,
+        "max_block_det_err": 4.440892098500626e-16,
+        "total_logdet_M_abs": 5.551115123125783e-16,
+        "max_closed_form_cosh_sinh_err": 2.220446049250313e-16
+      },
+      "G_bw64_baseline": {
+        "mean": 0.06321872919456926,
+        "se": 1.9233967588910728e-05
+      },
+      "G_cliff_antithetic": {
+        "mean": 0.06284162976597424,
+        "se": 1.2972149668955166e-05
+      },
+      "dG_antithetic_vs_bw64": {
+        "mean": -0.00037709942859503695,
+        "se": 1.9858656231831816e-05,
+        "z": -18.989171482337113
+      },
+      "anchored_G_vs_50k_ref": {
+        "mean": 0.06282744057140496,
+        "se": 2.3375096306412785e-05,
+        "gap_vs_zador": 0.00030148449361942775,
+        "z_vs_zador": 12.897679208137324
+      },
+      "whiteness_pos": {
+        "tr_W": 64.0,
+        "lam_min": 0.89299,
+        "lam_max": 1.11052,
+        "cond_W": 1.24359,
+        "frob_dev_norm": 0.05759,
+        "amgm_headroom": 0.001661
+      },
+      "whiteness_sym": {
+        "tr_W": 64.0,
+        "lam_min": 0.92455,
+        "lam_max": 1.07699,
+        "cond_W": 1.16489,
+        "frob_dev_norm": 0.04013,
+        "amgm_headroom": 0.000806
+      },
+      "nodes_total": {
+        "bw64": 14443776427,
+        "pos": 152083789798,
+        "neg": 153206802190
+      },
+      "rc_overflows": 0,
+      "in_lambda6_verified_100pct": true
+    }
+  }
+}

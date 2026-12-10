@@ -1,0 +1,622 @@
+{
+  "runtime_seconds": 4.088,
+  "all_exact_checks_passed": true,
+  "benchmarks": {
+    "BW64_gamma": 5.656854249492381,
+    "L_D_gamma": 6.26564269,
+    "Ne64_gamma": 6.928203230275509
+  },
+  "carry_identities": {
+    "f4_frobenius_schur_identity": "phi(a) + phi(b) == phi(a +_F4 b) + 2*phi((a*b)^2) (mod 4*Z[omega])",
+    "f4_pairs_verified": 16,
+    "f3_balanced_lift_identity": "psi(a) + psi(b) == psi(a +_F3 b) + theta^2 * psi(a*b*(a+b)) (exact in Z[omega])",
+    "f3_pairs_verified": 9,
+    "hnf_cubic_closure_witness": {
+      "unclosed_det": 2187,
+      "unclosed_expected_without_collapse": 59049,
+      "closed_det": 2187,
+      "closed_expected": 2187
+    }
+  },
+  "family_a_f4_obstructions": {
+    "thresholds_by_d_min_sq": {
+      "8": {
+        "feasible_in_principle": true,
+        "d0_required": 8,
+        "d1_required": 2,
+        "k1_upper_bound": 31,
+        "min_k0_plus_k1_to_beat_BW64": 53,
+        "min_k0_required": 22,
+        "gamma_at_threshold": 5.735896
+      },
+      "12": {
+        "feasible_in_principle": true,
+        "d0_required": 12,
+        "d1_required": 3,
+        "k1_upper_bound": 28,
+        "min_k0_plus_k1_to_beat_BW64": 44,
+        "min_k0_required": 16,
+        "gamma_at_threshold": 5.825901
+      },
+      "16": {
+        "feasible_in_principle": true,
+        "d0_required": 16,
+        "d1_required": 4,
+        "k1_upper_bound": 27,
+        "min_k0_plus_k1_to_beat_BW64": 37,
+        "min_k0_required": 10,
+        "gamma_at_threshold": 5.735896
+      },
+      "20": {
+        "feasible": false,
+        "reason": "4*Z[omega]^32 contains norm-16 vectors (4*e_j), capping d_min^2 <= 16"
+      },
+      "24": {
+        "feasible": false,
+        "reason": "4*Z[omega]^32 contains norm-16 vectors (4*e_j), capping d_min^2 <= 16"
+      }
+    },
+    "RM_F4_1_5": {
+      "params": [
+        32,
+        6,
+        16
+      ],
+      "schur_square_dim": 16,
+      "max_k0_plus_k1": 33,
+      "max_gamma": 4.823294
+    },
+    "affine_F4xF4xF2_dim7": {
+      "params": [
+        32,
+        7,
+        12
+      ],
+      "schur_square_dim": 16,
+      "max_gamma": 3.77763
+    },
+    "plotkin_ceiling": {
+      "scope": "linear 2-part Plotkin (u | u+v) on n=32 (3-part Plotkin requires 3 | n, impossible at n=32)",
+      "kU_griesmer_max": 8,
+      "kV_griesmer_max": 1,
+      "k0_max": 9,
+      "gamma_ceiling": 5.492712,
+      "beats_BW64": false,
+      "by_d_min_sq": {
+        "d_min_sq_16": {
+          "dU_required": 8,
+          "dV_required": 16,
+          "kU_griesmer_max": 8,
+          "kV_griesmer_max": 1,
+          "k0_max": 9,
+          "k0_needed": 10,
+          "k1_upper_bound": 27,
+          "gamma_ceiling": 5.492712,
+          "beats_BW64": false
+        },
+        "d_min_sq_12": {
+          "dU_required": 6,
+          "dV_required": 12,
+          "kU_griesmer_max": 10,
+          "kV_griesmer_max": 3,
+          "k0_max": 13,
+          "k0_needed": 16,
+          "k1_upper_bound": 28,
+          "gamma_ceiling": 5.115876,
+          "beats_BW64": false
+        },
+        "d_min_sq_8": {
+          "dU_required": 4,
+          "dV_required": 8,
+          "kU_griesmer_max": 13,
+          "kV_griesmer_max": 8,
+          "k0_max": 21,
+          "k0_needed": 22,
+          "k1_upper_bound": 31,
+          "gamma_ceiling": 5.492712,
+          "beats_BW64": false
+        }
+      }
+    },
+    "ag_curve_exact_obstruction": {
+      "scope_statement": "Unconditionally rules out (1) all length-32 F_4 AG codes C_L(D,G) (and duals C_Omega) whose Goppa designed distance d* >= d_0 at d_0 in {8, 12, 16}, and (2) all divisors of degree <= 18 at d_0 = 16 via non-hyperelliptic strict Clifford. Does NOT claim elimination of hypothetical high-surplus divisors with deg(G) >= 19 (d(C_L) - d* >= 3) unless bounded separately.",
+      "fejer_riesz_a": [
+        4,
+        7,
+        7,
+        4
+      ],
+      "c_n_exact": [
+        "21/26",
+        "28/65",
+        "8/65"
+      ],
+      "Psi_2_exact": "281/65",
+      "Psi_half_exact": "137/260",
+      "N4_g12_exact_bound": "4381/137",
+      "N4_g12_floor": 31,
+      "proved_min_genus_for_n32": 13,
+      "proved_min_F4_gonality_for_n32": 7,
+      "non_hyperelliptic_proved": true,
+      "goppa_designed_distance_clifford_rr_ceilings": {
+        "d_star_ge_16": {
+          "max_deg_G": 16,
+          "k0_upper": 9,
+          "k0_needed": 10,
+          "ruled_out": true
+        },
+        "d_star_ge_12": {
+          "max_deg_G": 20,
+          "k0_upper": 11,
+          "k0_needed": 16,
+          "ruled_out": true
+        },
+        "d_star_ge_8": {
+          "max_deg_G": 24,
+          "k0_upper": 13,
+          "k0_needed": 22,
+          "ruled_out": true
+        }
+      },
+      "non_hyperelliptic_strict_clifford_d0_16": {
+        "max_deg_G_unconditionally_ruled_out": 18,
+        "k0_upper_at_deg18": 9,
+        "k0_needed": 10,
+        "ruled_out_up_to_deg18": true,
+        "hypothetical_escape_requirements": {
+          "min_deg_G": 19,
+          "max_goppa_d_star": 13,
+          "min_actual_minus_designed_surplus": 3,
+          "max_schur_square_dim_required": 27
+        }
+      }
+    },
+    "exact_bounds_summary": {
+      "PG3_4_max_cap": 17,
+      "PG3_4_max_cap_citation": "Bose (1947), Qvist (1952), Barlotti (1955): ovoid bound q^2 + 1 = 17 in PG(3, 4)",
+      "PG4_4_32_cap_exists": true,
+      "RM_F4_1_5_gamma": 4.823294,
+      "affine_dim7_gamma": 3.77763
+    }
+  },
+  "family_b_pure_ternary_benchmarks": {
+    "pure_3L_reference": {
+      "name": "pure_3L_ternary_pless36_p3s1",
+      "family": "Family B (Pure 3-Level Ternary theta-Construction D)",
+      "description": "L_3^(3)(<1>, [32,17,9]_3 p3s1-Pless-S36, [32,28,3]_3 Hamming); cubic closure 1^{*3}=1 in C_2",
+      "is_Z_omega_module": false,
+      "det_formula": "3^132",
+      "det_G0_exp2": 0,
+      "det_G0_exp3": 132,
+      "det_G0_exact": "955004950796825236893190701774414011919935138974343129836853841",
+      "det_B_index_in_Z_omega_32": "717897987691852588770249",
+      "scale_factor": 616.9394782499987,
+      "d_min_sq_eisenstein": 27,
+      "d_min_sq": 54,
+      "d_min_sq_G0": 54,
+      "gamma": 5.60184608351412,
+      "gamma_vs_BW64_pct": -0.9724161795965802,
+      "bkz_diagnostics": {
+        "bkz_beta": 20,
+        "bkz_tours": 4,
+        "min_diag_G0": 54,
+        "min_diag_equality_witness_basis_idx": 0,
+        "max_diag_G0": 94,
+        "gso_B0": 54.0,
+        "gso_B63": 2.249999999999555,
+        "gso_ratio_max_min": 24.000000000004746,
+        "harvest_found_pairs": 969,
+        "harvest_min_norm_exact": 54,
+        "harvest_count_at_dmin": 969,
+        "zero_shorter_vectors_confirmed": true
+      }
+    },
+    "pure_2L_reference": {
+      "name": "pure_2L_ternary_pless36_p3s1",
+      "family": "Family B (Pure 2-Level Ternary theta-Construction D)",
+      "description": "L_2^(3)([32,17,9]_3 p3s1-Pless-S36, [32,28,3]_3 Hamming); zero Schur constraint",
+      "is_Z_omega_module": false,
+      "det_formula": "3^70",
+      "det_G0_exp2": 0,
+      "det_G0_exp3": 70,
+      "det_G0_exact": "2503155504993241601315571986085849",
+      "det_B_index_in_Z_omega_32": "1162261467",
+      "scale_factor": 212.82926554956265,
+      "d_min_sq_eisenstein": 9,
+      "d_min_sq": 18,
+      "d_min_sq_G0": 18,
+      "gamma": 5.41278943488027,
+      "gamma_vs_BW64_pct": -4.314497136531525,
+      "bkz_diagnostics": {
+        "bkz_beta": 20,
+        "bkz_tours": 4,
+        "min_diag_G0": 18,
+        "min_diag_equality_witness_basis_idx": 0,
+        "max_diag_G0": 32,
+        "gso_B0": 18.0,
+        "gso_B63": 1.4999999999999976,
+        "gso_ratio_max_min": 12.000000000000203,
+        "harvest_found_pairs": 749,
+        "harvest_min_norm_exact": 18,
+        "harvest_count_at_dmin": 749,
+        "zero_shorter_vectors_confirmed": true
+      }
+    },
+    "semisimple_cyclic_x32m1_best": {
+      "params": [
+        32,
+        8,
+        10
+      ],
+      "note": "gcd(32,3)=1 semisimple, 2^9=512 codes swept"
+    },
+    "semisimple_negacyclic_x32p1_best": {
+      "params": [
+        32,
+        16,
+        3
+      ],
+      "note": "two degree-16 irreducible factors"
+    }
+  },
+  "family_c_crt_d_min_lower_bound_note": "In general, CRT M1 satisfies d_min^2 >= min(12, 4*d_3, 3*d_4, max(d_3, d_4)) and CRT M2 satisfies d_min^2 >= min(36, 9*d_4, 12*d_31, 4*d_30, 3*max(d_31, d_4), max(d_30, d_4)). Exact equality on each of the 5 saved champion lattices is proved by the algebraic lower bound together with an explicit minimal-norm diagonal basis vector in G0 (min_diag_G0 == 2*d_min_sq_eisenstein).",
+  "family_c_crt_champions": [
+    {
+      "name": "crt_m1_b_pless36_split_cap44_s17",
+      "family": "Family C (CRT M1 Branch B Variant 2: L_1^(3) cap L_1^(4), modulus 2*theta)",
+      "description": "L_1^(3)(Shortened Pless S_36 split {0,1,18,19} = [32,14,12]_3) cap L_1^(4)(PG(4,4) 32-cap seed=17 = [32,27,4]_4, A_4=3492)",
+      "is_Z_omega_module": true,
+      "det_formula": "2^20 * 3^68",
+      "det_G0_exp2": 20,
+      "det_G0_exp3": 68,
+      "det_G0_exact": "291638754089310367260119690097995022336",
+      "det_B_index_in_Z_omega_32": "396718580736",
+      "scale_factor": 255.38370354710008,
+      "d_min_sq_eisenstein": 12,
+      "d_min_sq": 24,
+      "d_min_sq_G0": 24,
+      "gamma": 6.014479305711523,
+      "gamma_vs_BW64_pct": 6.321977559369407,
+      "bkz_diagnostics": {
+        "bkz_beta": 24,
+        "bkz_tours": 6,
+        "min_diag_G0": 24,
+        "min_diag_equality_witness_basis_idx": 0,
+        "max_diag_G0": 42,
+        "gso_B0": 24.0,
+        "gso_B63": 1.5000000000000004,
+        "gso_ratio_max_min": 16.000000000000163,
+        "harvest_found_pairs": 1711,
+        "harvest_min_norm_exact": 24,
+        "harvest_count_at_dmin": 1711,
+        "zero_shorter_vectors_confirmed": true
+      }
+    },
+    {
+      "name": "crt_m1_b_pless36_cap44_minA4",
+      "family": "Family C (CRT M1 Branch B: L_1^(3) cap L_1^(4), modulus 2*theta)",
+      "description": "L_1^(3)(Shortened Pless S_36 {0,1,2,3} = [32,14,12]_3) cap L_1^(4)(PG(4,4) 32-cap seed=19 = [32,27,4]_4, A_4=3369)",
+      "is_Z_omega_module": true,
+      "det_formula": "2^20 * 3^68",
+      "det_G0_exp2": 20,
+      "det_G0_exp3": 68,
+      "det_G0_exact": "291638754089310367260119690097995022336",
+      "det_B_index_in_Z_omega_32": "396718580736",
+      "scale_factor": 255.38370354710008,
+      "d_min_sq_eisenstein": 12,
+      "d_min_sq": 24,
+      "d_min_sq_G0": 24,
+      "gamma": 6.014479305711523,
+      "gamma_vs_BW64_pct": 6.321977559369407,
+      "bkz_diagnostics": {
+        "bkz_beta": 24,
+        "bkz_tours": 6,
+        "min_diag_G0": 24,
+        "min_diag_equality_witness_basis_idx": 0,
+        "max_diag_G0": 42,
+        "gso_B0": 24.0,
+        "gso_B63": 1.5000000000000002,
+        "gso_ratio_max_min": 16.000000000001453,
+        "harvest_found_pairs": 1789,
+        "harvest_min_norm_exact": 24,
+        "harvest_count_at_dmin": 1789,
+        "zero_shorter_vectors_confirmed": true
+      }
+    },
+    {
+      "name": "crt_m2_12_pless36_cap53",
+      "family": "Family C (CRT M2: L_2^(3) cap L_1^(4), modulus 6 = 2*theta^2)",
+      "description": "L_2^(3)(Shortened Pless S_36 = [32,14,12]_3, PG(5,3) 32-cap = [32,26,4]_3) cap L_1^(4)([32,31,2]_4)",
+      "is_Z_omega_module": false,
+      "det_formula": "2^4 * 3^80",
+      "det_G0_exp2": 4,
+      "det_G0_exp3": 80,
+      "det_G0_exact": "2364941270629534773057331363302132761616",
+      "det_B_index_in_Z_omega_32": "1129718145924",
+      "scale_factor": 263.8735847923823,
+      "d_min_sq_eisenstein": 12,
+      "d_min_sq": 24,
+      "d_min_sq_G0": 24,
+      "gamma": 5.820969162974522,
+      "gamma_vs_BW64_pct": 2.901169205426646,
+      "bkz_diagnostics": {
+        "bkz_beta": 24,
+        "bkz_tours": 6,
+        "min_diag_G0": 24,
+        "min_diag_equality_witness_basis_idx": 0,
+        "max_diag_G0": 36,
+        "gso_B0": 24.0,
+        "gso_B63": 1.499999999999963,
+        "gso_ratio_max_min": 16.00000000000097,
+        "harvest_found_pairs": 728,
+        "harvest_min_norm_exact": 24,
+        "harvest_count_at_dmin": 728,
+        "zero_shorter_vectors_confirmed": true
+      }
+    },
+    {
+      "name": "crt_m1_a_hamming3_paley29",
+      "family": "Family C (CRT M1 Branch A: L_1^(3) cap L_1^(4), modulus 2*theta, quaternary-dominant)",
+      "description": "L_1^(3)(Ternary Hamming [32,28,3]_3) cap L_1^(4)(Full-Support Extended Paley Q_29 = [32,15,12]_4)",
+      "is_Z_omega_module": true,
+      "det_formula": "2^68 * 3^40",
+      "det_G0_exp2": 68,
+      "det_G0_exp3": 40,
+      "det_G0_exact": "3588309492112027467243055554235943878656",
+      "det_B_index_in_Z_omega_32": "1391569403904",
+      "scale_factor": 265.59820070418107,
+      "d_min_sq_eisenstein": 12,
+      "d_min_sq": 24,
+      "d_min_sq_G0": 24,
+      "gamma": 5.783171707969406,
+      "gamma_vs_BW64_pct": 2.2329982867838716,
+      "bkz_diagnostics": {
+        "bkz_beta": 24,
+        "bkz_tours": 6,
+        "min_diag_G0": 24,
+        "min_diag_equality_witness_basis_idx": 0,
+        "max_diag_G0": 40,
+        "gso_B0": 24.0,
+        "gso_B63": 2.9999999999999867,
+        "gso_ratio_max_min": 16.000000000000185,
+        "harvest_found_pairs": 1146,
+        "harvest_min_norm_exact": 24,
+        "harvest_count_at_dmin": 1146,
+        "zero_shorter_vectors_confirmed": true
+      }
+    },
+    {
+      "name": "crt_m2_15_pless48_d5",
+      "family": "Family C (CRT M2 Higher-Norm: L_2^(3) cap L_1^(4), modulus 6, d_min^2 = 15)",
+      "description": "L_2^(3)(Shortened Pless S_48 = [32,9,15]_3, [32,24,5]_3) cap L_1^(4)([32,31,2]_4)",
+      "is_Z_omega_module": false,
+      "det_formula": "2^4 * 3^94",
+      "det_G0_exp2": 4,
+      "det_G0_exp3": 94,
+      "det_G0_exact": "11311440784241675303955251133401838632693717904",
+      "det_B_index_in_Z_omega_32": "2470693585135788",
+      "scale_factor": 335.5569139184873,
+      "d_min_sq_eisenstein": 15,
+      "d_min_sq": 30,
+      "d_min_sq_G0": 30,
+      "gamma": 5.721831142082806,
+      "gamma_vs_BW64_pct": 1.1486400342779923,
+      "bkz_diagnostics": {
+        "bkz_beta": 24,
+        "bkz_tours": 6,
+        "min_diag_G0": 30,
+        "min_diag_equality_witness_basis_idx": 0,
+        "max_diag_G0": 54,
+        "gso_B0": 30.0,
+        "gso_B63": 1.4999999991188853,
+        "gso_ratio_max_min": 20.000000018479206,
+        "harvest_found_pairs": 1360,
+        "harvest_min_norm_exact": 30,
+        "harvest_count_at_dmin": 1360,
+        "zero_shorter_vectors_confirmed": true
+      }
+    }
+  ],
+  "component_codes_verified": {
+    "pless_S36_full": {
+      "field": "GF(3)",
+      "params": [
+        36,
+        18,
+        12
+      ],
+      "method": "Exact bit-sliced Brouwer-Zimmermann (r<=4) + self-duality (3|wt)",
+      "bz_half_min_weights": [
+        12,
+        12
+      ]
+    },
+    "shortened_pless_S36_0123": {
+      "field": "GF(3)",
+      "params": [
+        32,
+        14,
+        12
+      ],
+      "method": "Pless S_36 shortened on {0,1,2,3}"
+    },
+    "shortened_pless_S36_split": {
+      "field": "GF(3)",
+      "params": [
+        32,
+        14,
+        12
+      ],
+      "method": "Pless S_36 shortened on {0,1,18,19}"
+    },
+    "p3s1_pless_S36": {
+      "field": "GF(3)",
+      "params": [
+        32,
+        17,
+        9
+      ],
+      "method": "Pless S_36 shortened-1 + punctured-3 (d>=9 from exact BZ d(S_36)=12-3, explicit wt-9 witness verified)",
+      "wt9_witness": [
+        1,
+        2,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0
+      ]
+    },
+    "shortened_pless_S48": {
+      "field": "GF(3)",
+      "params": [
+        32,
+        9,
+        15
+      ],
+      "method": "Pless S_48 shortened on w15-support + 1",
+      "dropped_cols": [
+        2,
+        5,
+        11,
+        12,
+        14,
+        18,
+        21,
+        25,
+        26,
+        32,
+        34,
+        36,
+        39,
+        41,
+        42,
+        0
+      ]
+    },
+    "ternary_32_24_5": {
+      "field": "GF(3)",
+      "params": [
+        32,
+        24,
+        5
+      ],
+      "method": "Delta-SA parity check, exact d_H=5 verified"
+    },
+    "ternary_hamming_32_28_3": {
+      "field": "GF(3)",
+      "params": [
+        32,
+        28,
+        3
+      ],
+      "method": "32 zero-sum points in PG(3,3), contains all-1s"
+    },
+    "pg53_32_cap": {
+      "field": "GF(3)",
+      "params": [
+        32,
+        26,
+        4
+      ],
+      "method": "Greedy 32-cap in PG(5,3) (seed=7), exact d_H=4"
+    },
+    "pg44_32_cap_s19": {
+      "field": "GF(4)",
+      "params": [
+        32,
+        27,
+        4
+      ],
+      "A_4": 3369,
+      "method": "Min-A4 greedy 32-cap in PG(4,4) (seed=19)"
+    },
+    "pg44_32_cap_s17": {
+      "field": "GF(4)",
+      "params": [
+        32,
+        27,
+        4
+      ],
+      "A_4": 3492,
+      "method": "Greedy 32-cap in PG(4,4) (seed=17)"
+    },
+    "extended_paley_Q29": {
+      "field": "GF(4)",
+      "params": [
+        32,
+        15,
+        12
+      ],
+      "method": "Hermitian self-dual Paley Q_29 ([30,15,12]_4, exact B15*B15inv=I_15, BZ exact) + 2 full-support parity columns (explicit wt-12 witness verified)",
+      "wt12_witness": [
+        1,
+        0,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        3,
+        0,
+        0,
+        0,
+        2,
+        0,
+        0,
+        0,
+        1,
+        1,
+        2,
+        2,
+        0,
+        1,
+        1,
+        1,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "quaternary_parity_32_31_2": {
+      "field": "GF(4)",
+      "params": [
+        32,
+        31,
+        2
+      ],
+      "method": "All-1s parity check"
+    }
+  }
+}

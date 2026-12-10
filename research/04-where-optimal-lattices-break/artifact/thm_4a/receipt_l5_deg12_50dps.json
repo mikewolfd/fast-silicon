@@ -1,0 +1,87 @@
+{
+  "certifier": "certify_l5_deg12_50dps.py",
+  "verify_only_mode": true,
+  "internal_iv_dps": 55,
+  "certified_digits_min": 44,
+  "directed_decimal_rounding": true,
+  "load_time_parseval_psd_passed": true,
+  "zero_mc": true,
+  "zero_quadrature": true,
+  "zero_truncation": true,
+  "harmonics": [
+    "U4",
+    "U6",
+    "Z6",
+    "Z8",
+    "D8",
+    "A8",
+    "Z10",
+    "D10",
+    "A10",
+    "Z12",
+    "D12",
+    "A12"
+  ],
+  "grid": {
+    "G_r": 79,
+    "G_h": 26,
+    "dim": 391,
+    "t_end": "13/4"
+  },
+  "active_harmonic_shells_n2": [
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    72,
+    80
+  ],
+  "max_shell_n2_table": 128,
+  "max_diag_rel_width": 9.090624170634126e-45,
+  "max_rayleigh_width": 2.227462492347622e-45,
+  "w3_active_radii_count": 25,
+  "certified_bounds": {
+    "L_5": {
+      "R_cov_unit_sq_ub_50dps": "4.2341512639961876749",
+      "F_end_lb_50dps": "0.999975491815304",
+      "tail_contrib_G_ub": "3.685770991e-7",
+      "G_ub_50dps": "0.066433037221854603638",
+      "G_ub_44dps": "0.066433037221854603637908902919305149273142401"
+    },
+    "L_5_x5": {
+      "R_cov_unit_sq_ub_50dps": "4.2070100494897212680",
+      "F_end_lb_50dps": "0.999975491815304",
+      "tail_contrib_G_ub": "3.586079276e-7",
+      "G_ub_50dps": "0.066433027252683125753",
+      "G_ub_44dps": "0.066433027252683125752121166119479434591612498"
+    },
+    "L_5_pure_W2_zero_W3": {
+      "R_cov_unit_sq_ub_50dps": "4.2341512639961876749",
+      "F_end_lb_50dps": "0.999975491815304",
+      "tail_contrib_G_ub": "3.685770991e-7",
+      "G_ub_50dps": "0.066501746903820899431",
+      "G_ub_44dps": "0.066501746903820899430057123690765991868372214"
+    },
+    "clears_0_066450": true,
+    "clears_G_Zador_plus_0_001": true,
+    "clears_Agrell_Allen_0_06720": true,
+    "margin_below_Paper4_0_0678486011": "0.001415563907",
+    "margin_below_Agrell_Allen_0_06720": "0.0007669627781",
+    "gap_above_G_Zador_32": "0.0009806054269"
+  },
+  "barrier_floors_50dps": {
+    "G_Zador_32_iv_lo": "0.06545243179499842742458342",
+    "G_Zador_32_iv_hi": "0.06545243179499842742458343",
+    "G_B32_iv_lo": "0.06366634742803590066286980",
+    "G_B16_iv_lo": "0.06656833393798472477344347",
+    "G_B8_iv_lo": "0.07045355918029366668868166",
+    "index_2_proper_sublattice_floor_lb": "0.066485097442012900870",
+    "universal_16_16_sequential_floor_lb": "0.074270930494947606496",
+    "poisson_charlier_d1_exact_lb": "0.068082114879427194539",
+    "poisson_charlier_d2_rigorous_lb": "0.065985140114569229329",
+    "poisson_charlier_d3_rigorous_lb": "0.065584684203655954332"
+  },
+  "wall_seconds": 305.92
+}

@@ -1,0 +1,135 @@
+{
+  "mission": "C2.3",
+  "theorem": "Tier C All-p Continuous Real Curvature Positivity: kappa_p(Lambda_24) > 0 for ALL real p in (0, inf)",
+  "dependency_tier": "Tier C (307-Hole-Census-Backed, Zero-MC; conditional ONLY on McCullough Prop. 4: |Co_0| + 21 uncounted orbit stabilizer upper bounds g_0(P) <= g(P))",
+  "precision_dps": 80,
+  "zero_scipy": true,
+  "zero_monte_carlo": true,
+  "dumper_binary_audit": {
+    "fma_instruction_count": 0,
+    "has_fesetround_and_fegetround": true,
+    "has_noinline_sweep_step": true,
+    "has_fenv_add_vol_liveness": true
+  },
+  "input_provenance_sha256": {
+    "dag_iv_bin": {
+      "sha256": "eb82bab3ec7a3bd67f9835f7f3ab2233ea40923b6af52533a9eb8db6a2c6279e",
+      "bytes": 7249004
+    },
+    "state_shallow_140k_bin": {
+      "sha256": "dadbc360ac902b4d9777795cb0b09d92bf916907f05a1af71147865a34598141",
+      "bytes": 194728
+    },
+    "state_deep_140k_bin": {
+      "sha256": "52510150957513662457b44eaca21f69837e41ebb87398c7e2081de81f130569",
+      "bytes": 389400
+    }
+  },
+  "linearity_crosscheck_n100k": {
+    "U_deep_top_100k": [
+      1.8160559237591264e-68,
+      1.816055923800757e-68
+    ],
+    "U_sh_top_100k_hi": 2.2616688795907753e-71,
+    "U_tot_top_100k_from_bridge": [
+      1.8183175926359048e-68,
+      1.8183175926833834e-68
+    ],
+    "top_passed": true,
+    "U_deep_a2_100k": [
+      7.632025331673877e-65,
+      7.632025331856338e-65
+    ],
+    "U_sh_a2_100k_hi": 1.118819821948744e-67,
+    "J6_tot_100k_from_bridge": [
+      4.585928117928682e-64,
+      4.585928118053212e-64
+    ],
+    "a2_passed": true,
+    "passed": true
+  },
+  "production_tail_certificate": {
+    "label": "production_N0_140000",
+    "N0": 140000,
+    "P0_DAG": 280002,
+    "passed": true,
+    "M_true_tail_lb_80dps": "0.01930411246004076253499",
+    "theta6_inf_iv_lo_80dps": "0.12306305194176456198162189847766182138081141720616281727725437669431119431348443",
+    "theta6_inf_iv_hi_80dps": "0.12306305194176456198162189847766182138081141720616281727725437669431119431348451",
+    "theta6_inf_iv_mid": "0.12306305194176456198162189847766182",
+    "theta6_inf_iv_width": "8.35469e-80",
+    "theta6_inf_exact_q_enclosed_80dps": true,
+    "theta6_inf_iv_overlap_80dps": true,
+    "theta6_tail_lb_80dps": "0.12073225812722703434",
+    "min_rho_sh_lo": "2.00457316297e-5",
+    "min_rho4_lo": "0.000166987728265936",
+    "shallow_base_dominated_nodes": 19412,
+    "deep_base_dominated_nodes": 20433,
+    "relative_error_budget": {
+      "m4_top_over_N0_4_A": "0.00413184433263",
+      "m4_a2_over_N0_4_A": "0.00494488286512",
+      "sh_top_rstar_N0_over_A": "2.91245442614e-5",
+      "sh_a2_rstar_N0_over_A": "3.50173956402e-5",
+      "eps_E_hi": "0.00829257116487",
+      "eps_J1_hi": "0.00910558943969",
+      "eps_J2a_hi": "0.00992449342015",
+      "eps_J2b_hi": "0.00910571046217",
+      "lambda_J_lo": "0.981060165681244"
+    },
+    "asymptotic_normalized_coeffs": {
+      "b_top": "25027.2562184892",
+      "c_top": "660485116.302263",
+      "d_top": "22318219647209.4",
+      "b_a2": "26696.171983755",
+      "c_a2": "739366774.478618",
+      "d_a2": "25836687806167.0"
+    },
+    "wall_seconds": 21.038
+  },
+  "zero_gap_all_p_closure": {
+    "c1_range": [
+      0.0,
+      2.0
+    ],
+    "c2_2_bridge_range": [
+      2.0,
+      300000.0
+    ],
+    "combined_finite_range": [
+      0.0,
+      300000.0
+    ],
+    "tail_range": [
+      280002.0,
+      "inf"
+    ],
+    "overlap_range": [
+      280002.0,
+      300000.0
+    ],
+    "overlap_width": 19998,
+    "P0_DAG_over_p_low": 0.93334,
+    "zero_gap_closed": true,
+    "global_min_M_true_lb_on_2_to_inf": "0.0193041124600407625"
+  },
+  "negative_controls": {
+    "nc1_N0_15000_contraction_fail": {
+      "label": "nc1_N0_15000_contraction_fail",
+      "failed_stage": "shallow_contraction",
+      "node_idx": 1303,
+      "min_rho_sh_lo": "-7.26345240621013e-6"
+    },
+    "nc2_halved_theta6_below_1_12": {
+      "passed_as_negative_control": true,
+      "M_true_tail_lb_80dps": "-0.03864737144102821394886"
+    },
+    "nc3_corrupt_base_top_plus10pct": {
+      "passed_as_negative_control": true,
+      "failed_stage": "margin_negative",
+      "M_true_tail_lb_80dps": "-0.4848991704843539135779"
+    },
+    "all_passed": true
+  },
+  "peak_rss_mib": 320.11,
+  "total_wall_seconds": 70.171
+}
