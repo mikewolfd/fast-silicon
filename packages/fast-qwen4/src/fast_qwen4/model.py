@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, fields, replace
 import json
 import os
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -1549,7 +1549,7 @@ class _SharedExpert(nn.Module):
 
 
 class Qwen4SparseMoeBlock(nn.Module):
-    def __init__(self, config: Qwen4Config, *, fp32_router=False):
+    def __init__(self, config: Qwen4Config, *, fp32_router: bool = True):
         super().__init__()
         h = config.hidden_size
         self.gate = nn.Linear(h, config.num_experts, bias=False)
@@ -1558,9 +1558,9 @@ class Qwen4SparseMoeBlock(nn.Module):
         self.shared_expert_gate = nn.Linear(h, 1, bias=False)
         self.top_k = config.num_experts_per_tok
         self.norm_topk_prob = config.norm_topk_prob
-        self.fp32_router = fp32_router
-        object.__setattr__(self, "_gate_w_fp32_t", None)
+        self.fp32_router = bool(fp32_router)
         object.__setattr__(self, "_sg_w_bf16", None)
+        object.__setattr__(self, "_sg_w_bf16_key", None)
 
     def pack(self, *, release_sources=False):
         self.shared_expert.pack(release_sources=release_sources)
@@ -1568,7 +1568,7 @@ class Qwen4SparseMoeBlock(nn.Module):
         # without mutating `self.shared_expert_gate` so module-tree / 0.0 ULP pack() invariants hold
         # while fused `b1.moe_route_b1` / `b1.moe_route_b1_fp32` unlocks on all mlx-community checkpoints.
         sg = self.shared_expert_gate
-        if isinstance(sg, nn.QuantizedLinear) and sg.get("bias") is None:
+        if type(sg) is nn.QuantizedLinear and sg.get("bias") is None:
             w_deq = mx.dequantize(
                 sg.weight,
                 sg.scales,
@@ -1580,11 +1580,10 @@ class Qwen4SparseMoeBlock(nn.Module):
             )
             mx.eval(w_deq)  # guard: allow-eval
             object.__setattr__(self, "_sg_w_bf16", w_deq)
-        # Pre-cache transposed FP32 router weights once at pack time for `fp32_router=True`.
-        if self.fp32_router and isinstance(self.gate, nn.Linear) and self.gate.get("bias") is None:
-            w_f32_t = mx.contiguous(self.gate.weight.astype(mx.float32).T)  # guard: allow-fp32
-            mx.eval(w_f32_t)  # guard: allow-eval
-            object.__setattr__(self, "_gate_w_fp32_t", w_f32_t)
+            object.__setattr__(self, "_sg_w_bf16_key", (sg, sg.weight, sg.scales, sg.get("biases")))
+        else:
+            object.__setattr__(self, "_sg_w_bf16", None)
+            object.__setattr__(self, "_sg_w_bf16_key", None)
         return self
 
     def route(self, x, *, exact=False):
@@ -1599,24 +1598,22 @@ class Qwen4SparseMoeBlock(nn.Module):
                     scores.reshape(*x.shape[:-1], self.top_k),
                 )
             if self._can_fast_fp32_gate(flat):
-                logits = b1.moe_gate_logits_fp32(flat, self.gate.weight).reshape(
-                    *x.shape[:-1], 256
-                )
+                logits = b1.moe_gate_logits_fp32(
+                    flat, self.gate.weight, bias=self.gate.get("bias")
+                ).reshape(*x.shape[:-1], int(self.gate.weight.shape[0]))
             else:
-                w_t = getattr(self, "_gate_w_fp32_t", None)
-                if w_t is None or isinstance(self.gate, nn.QuantizedLinear):
-                    weight = self.gate.weight
-                    if isinstance(self.gate, nn.QuantizedLinear):
-                        weight = mx.dequantize(
-                            weight,
-                            self.gate.scales,
-                            self.gate.get("biases"),
-                            group_size=self.gate.group_size,
-                            bits=self.gate.bits,
-                            mode=self.gate.mode,
-                            dtype=mx.float32,
-                        )
-                    w_t = weight.astype(mx.float32).T
+                weight = self.gate.weight
+                if isinstance(self.gate, nn.QuantizedLinear):
+                    weight = mx.dequantize(
+                        weight,
+                        self.gate.scales,
+                        self.gate.get("biases"),
+                        group_size=self.gate.group_size,
+                        bits=self.gate.bits,
+                        mode=self.gate.mode,
+                        dtype=mx.float32,
+                    )
+                w_t = weight.astype(mx.float32).T
                 if exact and x.size > x.shape[-1]:
                     flat_f32 = flat.astype(mx.float32)
                     logits = mx.concatenate(
@@ -1625,6 +1622,8 @@ class Qwen4SparseMoeBlock(nn.Module):
                     ).reshape(*x.shape[:-1], int(w_t.shape[-1]))
                 else:
                     logits = x.astype(mx.float32) @ w_t
+                if self.gate.get("bias") is not None:
+                    logits = logits + self.gate.bias.astype(mx.float32)
         elif isinstance(self.gate, nn.QuantizedLinear):
             x_bf = x.astype(mx.bfloat16)
             logits = (
@@ -1661,30 +1660,104 @@ class Qwen4SparseMoeBlock(nn.Module):
         return indices, scores
 
     def _fast_sg_weight(self):
-        sg_cached = getattr(self, "_sg_w_bf16", None)
-        if sg_cached is not None:
-            return sg_cached
-        if isinstance(self.shared_expert_gate, nn.Linear) and self.shared_expert_gate.get("bias") is None:
-            return self.shared_expert_gate.weight
+        sg = self.shared_expert_gate
+        if type(sg) is nn.QuantizedLinear and sg.get("bias") is None:
+            sg_cached = getattr(self, "_sg_w_bf16", None)
+            sg_key = getattr(self, "_sg_w_bf16_key", None)
+            if (
+                sg_cached is not None
+                and sg_key is not None
+                and sg_key[0] is sg
+                and sg_key[1] is sg.weight
+                and sg_key[2] is sg.scales
+                and sg_key[3] is sg.get("biases")
+            ):
+                return sg_cached
+            return None
+        if type(sg) is nn.Linear and sg.get("bias") is None:
+            return sg.weight
         return None
 
+    def _project_shared_expert_gate_fp32(self, flat: mx.array, *, exact: bool = False) -> mx.array:
+        """Compute exact FP32 `shared_expert_gate` logits (`0.0` ULP batch-invariant) via hoisted FP32 router."""
+        sg = self.shared_expert_gate
+        supported = (mx.bfloat16, mx.float16, mx.float32)
+        if type(sg) is nn.Linear:
+            w = sg.weight
+            bias = sg.get("bias")
+            if (
+                flat.ndim == 2
+                and flat.dtype in supported
+                and w.ndim == 2
+                and w.shape[1] == flat.shape[1]
+                and w.dtype in supported
+                and (
+                    bias is None
+                    or (bias.ndim == 1 and bias.shape[0] == w.shape[0] and bias.dtype in supported)
+                )
+            ):
+                return b1.moe_gate_logits_fp32(flat, w, bias=bias)
+        elif type(sg) is nn.QuantizedLinear:
+            bias = sg.get("bias")
+            if flat.ndim == 2 and flat.dtype in supported:
+                w_deq = mx.dequantize(
+                    sg.weight,
+                    sg.scales,
+                    sg.get("biases"),
+                    group_size=sg.group_size,
+                    bits=sg.bits,
+                    mode=sg.mode,
+                    dtype=mx.float32,
+                )
+                if w_deq.ndim == 2 and w_deq.shape[1] == flat.shape[1] and (
+                    bias is None
+                    or (bias.ndim == 1 and bias.shape[0] == w_deq.shape[0] and bias.dtype in supported)
+                ):
+                    return b1.moe_gate_logits_fp32(flat, w_deq, bias=bias)
+        # Preserve `__call__` on subclasses (LoRA/adapters/test callables) without bypassing overrides.
+        if exact and int(flat.shape[0]) > 1:
+            raw = mx.concatenate(
+                [sg(flat[j : j + 1]) for j in range(int(flat.shape[0]))],
+                axis=0,
+            ).reshape(-1, 1)
+        else:
+            raw = _linear_rows(sg, flat).reshape(-1, 1)
+        return raw.astype(mx.float32)
+
     def _can_fast_fp32_gate(self, flat):
-        return (
-            self.fp32_router
-            and flat.ndim == 2
-            and flat.shape[0] >= 1
-            and flat.shape[1] == 2048
-            and flat.dtype == mx.bfloat16
-            and isinstance(self.gate, nn.Linear)
-            and self.gate.weight.shape == (256, 2048)
-            and self.gate.weight.dtype == mx.bfloat16
-            and self.gate.get("bias") is None
-            and mx.default_device() == mx.gpu
-            and mx.metal.is_available()
+        if (
+            not self.fp32_router
+            or flat.ndim != 2
+            or flat.shape[0] < 1
+            or flat.shape[1] < 1
+            or flat.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+            or not isinstance(self.gate, nn.Linear)
+            or self.gate.weight.ndim != 2
+            or self.gate.weight.shape[0] < 1
+            or self.gate.weight.shape[1] != flat.shape[1]
+            or self.gate.weight.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        ):
+            return False
+        bias = self.gate.get("bias")
+        return bias is None or (
+            bias.ndim == 1
+            and bias.shape[0] == self.gate.weight.shape[0]
+            and bias.dtype in (mx.bfloat16, mx.float16, mx.float32)
         )
 
     def _can_fast_fp32_route(self, flat):
-        if not self._can_fast_fp32_gate(flat) or self.top_k != 8 or not self.norm_topk_prob:
+        if (
+            not self._can_fast_fp32_gate(flat)
+            or mx.default_device() != mx.gpu
+            or not mx.metal.is_available()
+            or flat.shape[1] != 2048
+            or flat.dtype != mx.bfloat16
+            or self.gate.weight.shape != (256, 2048)
+            or self.gate.weight.dtype != mx.bfloat16
+            or self.gate.get("bias") is not None
+            or self.top_k != 8
+            or not self.norm_topk_prob
+        ):
             return False
         sg_w = self._fast_sg_weight()
         return (
@@ -1726,10 +1799,11 @@ class Qwen4SparseMoeBlock(nn.Module):
         indices, scores = self.route(flat)
         down, inv_order = self.switch_mlp.forward_sorted(flat, indices)
         shared = self.shared_expert(flat)
-        sg_raw = _linear_rows(self.shared_expert_gate, flat)
         if self.fp32_router:
-            shared_gate = mx.sigmoid(sg_raw.astype(mx.float32))
+            sg_raw = self._project_shared_expert_gate_fp32(flat)
+            shared_gate = mx.sigmoid(sg_raw)
             return down, inv_order, scores.astype(mx.float32), shared, shared_gate
+        sg_raw = _linear_rows(self.shared_expert_gate, flat)
         shared_gate = mx.sigmoid(sg_raw)
         return (
             down,
@@ -1755,14 +1829,15 @@ class Qwen4SparseMoeBlock(nn.Module):
             flat_scores = scores.reshape(-1, self.top_k)
             y = self.switch_mlp(flat, flat_idx, exact=True)
             shared = self.shared_expert(x_3d, exact=True).reshape(-1, x.shape[-1])
-            sg_raw = _exact_linear(self.shared_expert_gate, x_3d).reshape(-1, 1)
             if self.fp32_router:
+                sg_raw = self._project_shared_expert_gate_fp32(flat, exact=True)
                 return (
                     y,
                     flat_scores.astype(mx.float32),
                     shared,
-                    mx.sigmoid(sg_raw.astype(mx.float32)),
+                    mx.sigmoid(sg_raw),
                 )
+            sg_raw = _exact_linear(self.shared_expert_gate, x_3d).reshape(-1, 1)
             shared_gate = mx.sigmoid(sg_raw)
             return y, flat_scores.astype(y.dtype), shared, shared_gate
         flat = x.reshape(-1, x.shape[-1])
@@ -1773,7 +1848,7 @@ class Qwen4SparseMoeBlock(nn.Module):
             y = self.switch_mlp(flat, indices)
             shared = self.shared_expert(flat)
             return y, scores, shared, shared_gate
-        if fast_b1 and self._can_fast_b1_route(flat):
+        if not self.fp32_router and fast_b1 and self._can_fast_b1_route(flat):
             sg_w = self._fast_sg_weight()
             logits = self.gate(flat)
             indices, scores, shared_gate = b1.moe_route_b1(
@@ -1785,21 +1860,22 @@ class Qwen4SparseMoeBlock(nn.Module):
         indices, scores = self.route(flat)
         y = self.switch_mlp(flat, indices)
         shared = self.shared_expert(flat)
-        sg_raw = _linear_rows(self.shared_expert_gate, flat)
         if self.fp32_router:
+            sg_raw = self._project_shared_expert_gate_fp32(flat)
             return (
                 y,
                 scores.astype(mx.float32),
                 shared,
-                mx.sigmoid(sg_raw.astype(mx.float32)),
+                mx.sigmoid(sg_raw),
             )
+        sg_raw = _linear_rows(self.shared_expert_gate, flat)
         shared_gate = mx.sigmoid(sg_raw)
         return y, scores.astype(y.dtype), shared, shared_gate
 
     def __call__(self, x, *, fast_b1=False, exact=False):
         y, scores, shared, shared_gate = self.components(x, fast_b1=fast_b1, exact=exact)
         if self.fp32_router:
-            # Opt-in FP32 router+combine ablation: accumulate weighted experts and shared
+            # Exact FP32 router+combine: accumulate weighted experts and shared
             # expert in float32 before casting back to the residual activation dtype.
             routed = (
                 y.astype(mx.float32) * scores.astype(mx.float32)[..., None]
@@ -1818,7 +1894,7 @@ class Qwen4DecoderLayer(nn.Module):
         *,
         layer_type=None,
         enable_ple=True,
-        fp32_router=False,
+        fp32_router: bool = True,
     ):
         super().__init__()
         self.layer_type = layer_type or config.layer_types[layer_idx]
@@ -2113,7 +2189,7 @@ def _qsa_cache(
 class Qwen4MTPModule(nn.Module):
     """Predict from a new token embedding and the target's unmixed streams."""
 
-    def __init__(self, config: Qwen4Config, *, fp32_router=False):
+    def __init__(self, config: Qwen4Config, *, fp32_router: bool = True):
         super().__init__()
         h = config.hidden_size
         self.config = config
@@ -2448,18 +2524,158 @@ class Qwen4Cache:
                 )
                 entry.flush_replay_ring(eff_mode=eff_mode)
 
+    def snapshot_slot(self, slot_id: int = 0, *, materialize: bool = True) -> dict[str, Any]:
+        """Capture detached single-slot GDN, QSA, and PLE prefix snapshot."""
+        self.flush_replay_rings()
+        s = int(slot_id)
+        gdn_snaps: dict[int, Any] = {}
+        qsa_snaps: dict[int, Any] = {}
+        ple_snaps: dict[int, Any] = {}
+        to_eval: list[mx.array] = []
+        for i, entry in enumerate(self.layers):
+            if isinstance(entry, RollingDeltaSlotCache):
+                gs = entry.snapshot_slot(s, materialize=False)
+                gdn_snaps[i] = gs
+                to_eval.extend(gs.arrays())
+            elif isinstance(entry, DeltaSlotCache):
+                conv = _detach_copy(entry.conv_state[s : s + 1]) if entry.conv_state is not None else None
+                raw_rec = entry.rec_state
+                if isinstance(raw_rec, tuple):
+                    rec: Any = tuple(_detach_copy(p[s : s + 1]) for p in raw_rec)
+                    to_eval.extend(rec)
+                elif raw_rec is not None:
+                    rec = _detach_copy(raw_rec[s : s + 1])
+                    to_eval.append(rec)
+                else:
+                    rec = None
+                if conv is not None:
+                    to_eval.append(conv)
+                gdn_snaps[i] = ("delta_b1", entry.state_mode, conv, rec)
+            elif isinstance(entry, BatchQSAKVCache):
+                qs = entry.snapshot_slot(s, materialize=False)
+                qsa_snaps[i] = qs
+                to_eval.extend(qs.arrays())
+        for i, ple_state in self.ple_states.items():
+            ps = ple_state.snapshot(slot_ids=(s,), materialize=False)
+            ple_snaps[i] = ps
+            to_eval.append(ps.conv)
+        if materialize and to_eval:
+            mx.eval(*to_eval)  # guard: allow-eval
+        return {"gdn": gdn_snaps, "qsa": qsa_snaps, "ple": ple_snaps}
+
+    def restore_slot(
+        self,
+        slot_id: int,
+        snapshot: dict[str, Any],
+        *,
+        model: "Qwen4LanguageModel | None" = None,
+    ) -> None:
+        """Restore a `snapshot_slot` payload into `slot_id` (GDN, QSA, and PLE)."""
+        s = int(slot_id)
+        gdn_snaps = snapshot.get("gdn", {})
+        qsa_snaps = snapshot.get("qsa", {})
+        ple_snaps = snapshot.get("ple", {})
+        for i, entry in enumerate(self.layers):
+            if isinstance(entry, RollingDeltaSlotCache) and i in gdn_snaps:
+                entry.restore_slot(s, gdn_snaps[i])
+            elif isinstance(entry, DeltaSlotCache) and i in gdn_snaps:
+                gs = gdn_snaps[i]
+                if isinstance(gs, tuple) and len(gs) == 4 and gs[0] == "delta_b1":
+                    _, _mode, conv, rec = gs
+                    entry.conv_state = _detach_copy(conv) if conv is not None else None
+                    if isinstance(rec, tuple):
+                        entry.rec_state = tuple(_detach_copy(p) for p in rec)
+                    else:
+                        entry.rec_state = _detach_copy(rec) if rec is not None else None
+                elif isinstance(gs, DeltaSlotSnapshot):
+                    entry.conv_state = _detach_copy(gs.conv)
+                    entry.rec_state = (
+                        tuple(_detach_copy(p) for p in gs.rec)
+                        if isinstance(gs.rec, tuple)
+                        else _detach_copy(gs.rec)
+                    )
+            elif isinstance(entry, BatchQSAKVCache) and i in qsa_snaps:
+                idx_mod = (
+                    model.layers[i].self_attn.indexer
+                    if (model is not None and not model.layers[i].is_linear)
+                    else None
+                )
+                entry.restore_slot(s, qsa_snaps[i], indexer=idx_mod)
+        for i, ple_state in self.ple_states.items():
+            if i in ple_snaps:
+                ple_state.restore(ple_snaps[i], slot_ids=(s,))
+
+    def attach_shared_prefix(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        restore_gdn_ple: bool = True,
+    ) -> int:
+        """Attach `1x` zero-copy QSA shared prefix across all slots (and optionally seed GDN/PLE)."""
+        gdn_snaps = snapshot.get("gdn", {})
+        qsa_snaps = snapshot.get("qsa", {})
+        ple_snaps = snapshot.get("ple", {})
+        b_slots = 1
+        pfx_len = 0
+        for entry in self.layers:
+            if isinstance(entry, BatchQSAKVCache):
+                b_slots = entry.b_slots
+                break
+        for i, entry in enumerate(self.layers):
+            if isinstance(entry, BatchQSAKVCache) and i in qsa_snaps:
+                pfx_len = entry.attach_shared_prefix(qsa_snaps[i])
+        if restore_gdn_ple:
+            for i, entry in enumerate(self.layers):
+                if isinstance(entry, RollingDeltaSlotCache) and i in gdn_snaps:
+                    for s in range(entry.b_slots):
+                        entry.restore_slot(s, gdn_snaps[i])
+                elif isinstance(entry, DeltaSlotCache) and i in gdn_snaps:
+                    gs = gdn_snaps[i]
+                    if isinstance(gs, tuple) and len(gs) == 4 and gs[0] == "delta_b1":
+                        _, _mode, conv, rec = gs
+                        entry.conv_state = (
+                            mx.repeat(conv, b_slots, axis=0)
+                            if (conv is not None and b_slots > 1)
+                            else (_detach_copy(conv) if conv is not None else None)
+                        )
+                        if isinstance(rec, tuple):
+                            entry.rec_state = tuple(
+                                mx.repeat(p, b_slots, axis=0) if b_slots > 1 else _detach_copy(p)
+                                for p in rec
+                            )
+                        elif rec is not None:
+                            entry.rec_state = mx.repeat(rec, b_slots, axis=0) if b_slots > 1 else _detach_copy(rec)
+                        else:
+                            entry.rec_state = None
+                    elif isinstance(gs, DeltaSlotSnapshot):
+                        entry.conv_state = mx.repeat(gs.conv, b_slots, axis=0) if b_slots > 1 else _detach_copy(gs.conv)
+                        entry.rec_state = (
+                            tuple(
+                                mx.repeat(p, b_slots, axis=0) if b_slots > 1 else _detach_copy(p)
+                                for p in gs.rec
+                            )
+                            if isinstance(gs.rec, tuple)
+                            else (mx.repeat(gs.rec, b_slots, axis=0) if b_slots > 1 else _detach_copy(gs.rec))
+                        )
+            for i, ple_state in self.ple_states.items():
+                if i in ple_snaps:
+                    for s in range(int(ple_state.conv.shape[0])):
+                        ple_state.restore(ple_snaps[i], slot_ids=(s,))
+        return pfx_len
+
 
 class Qwen4LanguageModel(nn.Module):
-    def __init__(self, config: Qwen4Config, *, load_mtp=False, fp32_router=False):
+    def __init__(self, config: Qwen4Config, *, load_mtp=False, fp32_router: bool = True):
         super().__init__()
+        eff_fp32_router = bool(fp32_router)
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = [
-            Qwen4DecoderLayer(config, i, fp32_router=fp32_router)
+            Qwen4DecoderLayer(config, i, fp32_router=eff_fp32_router)
             for i in range(config.num_hidden_layers)
         ]
         self.hyper_connection_mixer = _mixer(config, use_combine=False)
-        self.mtp = Qwen4MTPModule(config, fp32_router=fp32_router) if load_mtp else None
+        self.mtp = Qwen4MTPModule(config, fp32_router=eff_fp32_router) if load_mtp else None
         self.active_vocab_size = min(ACTIVE_VOCAB_SIZE, config.vocab_size)
         self.lm_head = HeadRows(
             self.embed_tokens.weight[: self.active_vocab_size]
@@ -2471,7 +2687,7 @@ class Qwen4LanguageModel(nn.Module):
         self.ple_embeddings = {}
         self._fast_b1_weights = None
         self._model_dir = None
-        self._fp32_router = bool(fp32_router)
+        self._fp32_router = eff_fp32_router
         self._expert_offload_pool = None
         self._cold_expert_offload_ratio = 0.0
         self._e8_dir = None

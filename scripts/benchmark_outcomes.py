@@ -6116,7 +6116,38 @@ def _spawn_isolated_worker(
         ]
     payload = res.get("payload")
     if isinstance(payload, dict) and isinstance(payload.get("records"), list):
-        return list(payload["records"])
+        recs = list(payload["records"])
+        top_bw_warns = payload.get("roofline_bw_warnings")
+        if top_bw_warns is not None and recs:
+            warns = (
+                list(top_bw_warns)
+                if isinstance(top_bw_warns, (list, tuple))
+                else ([top_bw_warns] if isinstance(top_bw_warns, (dict, str)) else [])
+            )
+            dict_recs = [r for r in recs if isinstance(r, dict)]
+            for w in warns:
+                if not dict_recs:
+                    break
+                target = dict_recs[0]
+                if len(dict_recs) > 1 and isinstance(w, dict):
+                    w_pkg = str(w.get("package") or "").strip()
+                    if w_pkg:
+                        matched = [r for r in dict_recs if str(r.get("package") or "").strip() == w_pkg]
+                        if matched:
+                            w_cat = w.get("category")
+                            target = next(
+                                (r for r in matched if w_cat is not None and r.get("category") == w_cat),
+                                matched[0],
+                            )
+                raw_ex = target.get("roofline_bw_warnings")
+                existing = (
+                    list(raw_ex)
+                    if isinstance(raw_ex, (list, tuple))
+                    else ([raw_ex] if isinstance(raw_ex, (dict, str)) else [])
+                )
+                existing.append(w)
+                target["roofline_bw_warnings"] = existing
+        return recs
 
     rc = int(res.get("returncode") or 0)
     err_s = str(res.get("stderr") or "")

@@ -67,7 +67,8 @@ def test_pack_layer_unquantized_router_emits_zero_warnings_cpu(monkeypatch: pyte
         )
     assert len(rec) == 0
     assert packed["r_quant"] is False
-    assert packed["r_w_f32"] is not None
+    assert "r_w_f32" not in packed
+    assert packed["r_w"].dtype == np.float16
 
 
 def test_pack_layer_quantized_router_warns_and_strict_raises_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -167,5 +168,83 @@ def test_route_f32_direct_quantized_router_guard_cpu(monkeypatch: pytest.MonkeyP
         ld_q_strict.pop("_r_quant_checked", None)
         with pytest.raises(ValueError, match=r"3 dB/bit router tie-cliff"):
             stub._route_f32(h_in, ld_q_strict)
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_pack_layer_no_r_w_f32_and_exact_neg_inf_swa_mask_cpu() -> None:
+    """Verify dead `r_w_f32` copy is absent, BF16 router weight is preserved, and SWA mask uses exact `-inf`."""
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        w_np = _make_layer_weights(quantize_router=False)
+        w_mx: dict[str, mx.array] = {}
+        for k, v in w_np.items():
+            if k == "model.layers.0.mlp.router.weight":
+                w_mx[k] = mx.array(v.astype(np.float32), dtype=mx.bfloat16)
+            elif v.dtype == np.float16:
+                w_mx[k] = mx.array(v, dtype=mx.float16)
+            else:
+                w_mx[k] = mx.array(v)
+        packed = pack_gpt_oss_layer_tensors(
+            w_mx,
+            0,
+            "sliding_attention",
+            256,
+            512,
+            f16_dtype=mx.float16,
+            f32_dtype=mx.float32,
+            bf16_dtype=mx.bfloat16,
+            allow_quantized_router=False,
+        )
+        assert "r_w_f32" not in packed
+        assert packed["r_w"].dtype == mx.bfloat16
+
+        # `_route_f32` reads BF16 `r_w` directly via `moe_gate_logits_fp32` without `r_w_f32`
+        stub = object.__new__(FastGptOssModel)
+        stub._kernels = None
+        stub.H = 256
+        stub.eps = 1e-5
+        stub.num_local_experts = 8
+        stub.swa = 4
+        stub.scale = 64**-0.5
+        stub._is_m5_nax_moe = True
+        stub.allow_quantized_router = False
+        stub._route_c = lambda rl: (
+            mx.argpartition(rl, kth=-4, axis=-1)[..., -4:],
+            mx.softmax(
+                mx.take_along_axis(rl, mx.argpartition(rl, kth=-4, axis=-1)[..., -4:], axis=-1),
+                axis=-1,
+            ),
+        )
+        h_in = mx.ones((2, 256), dtype=mx.bfloat16) * 0.25
+        pn, inds, scores = stub._route_f32(h_in, packed)
+        mx.eval(pn, inds, scores)
+        assert scores.dtype == mx.float32
+        assert np.all(np.isfinite(np.asarray(scores)))
+
+        # `_make_swa_additive_mask`: 'causal' for kv_len <= swa, exact 0.0 / -inf for kv_len > swa
+        assert stub._make_swa_additive_mask(4, 4, mx.float16) == "causal"
+        for dt in (mx.float16, mx.bfloat16):
+            mask = stub._make_swa_additive_mask(3, 8, dt)
+            mx.eval(mask)
+            assert mask.dtype == dt
+            m_np = np.asarray(mask.astype(mx.float32))
+            assert m_np.shape == (3, 8)
+            # Every row has at least one unmasked 0.0 entry; all masked entries are exact -inf (never -40000.0).
+            assert np.all(np.any(m_np == 0.0, axis=-1))
+            masked_vals = m_np[m_np != 0.0]
+            assert masked_vals.size > 0 and np.all(np.isneginf(masked_vals))
+
+            # Verify SDPA with exact -inf SWA mask and sinks produces zero NaNs!
+            rng = np.random.default_rng(123)
+            q = mx.array(rng.normal(0.0, 0.2, (1, 4, 3, 64)).astype(np.float32), dtype=dt)
+            k = mx.array(rng.normal(0.0, 0.2, (1, 1, 8, 64)).astype(np.float32), dtype=dt)
+            v = mx.array(rng.normal(0.0, 0.2, (1, 1, 8, 64)).astype(np.float32), dtype=dt)
+            sinks = mx.zeros((4,), dtype=dt)
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=stub.scale, mask=mask, sinks=sinks)
+            mx.eval(out)
+            out_np = np.asarray(out.astype(mx.float32))
+            assert np.all(np.isfinite(out_np))
     finally:
         mx.set_default_device(prev_dev)

@@ -153,14 +153,13 @@ def build_additive_causal_mask(
     pl = mx.array([int(p) for p in pad_lens], dtype=mx.int32)[:, None, None, None]
     if q_len == 1 and eff_kv > 1:
         k_pos = mx.arange(eff_kv, dtype=mx.int32)[None, None, None, :]
-        allow = k_pos >= pl
+        allow = (k_pos >= pl) | (k_pos == (eff_kv - 1))
     else:
         offset = eff_kv - q_len
         q_pos = mx.arange(q_len, dtype=mx.int32)[None, None, :, None] + offset
         k_pos = mx.arange(eff_kv, dtype=mx.int32)[None, None, None, :]
         allow = ((q_pos >= pl) & (k_pos >= pl) & (k_pos <= q_pos)) | ((q_pos < pl) & (k_pos == q_pos))
-    neg = -65504.0 if act_dtype == mx.float16 else -1e9
-    return mx.where(allow, mx.array(0.0, dtype=act_dtype), mx.array(neg, dtype=act_dtype))
+    return mx.where(allow, mx.array(0.0, dtype=act_dtype), mx.array(-float("inf"), dtype=act_dtype))
 
 
 def safe_training_sdpa(
@@ -184,7 +183,7 @@ def safe_training_sdpa(
             offset = s_k - s_q
             qi = mx.arange(s_q, dtype=mx.int32)[:, None] + offset
             ki = mx.arange(s_k, dtype=mx.int32)[None, :]
-            scores = mx.where(ki <= qi, scores, mx.array(-1e9, dtype=mx.float32))
+            scores = mx.where(ki <= qi, scores, mx.array(-float("inf"), dtype=mx.float32))
     elif mask is not None:
         scores = scores + mask.astype(mx.float32)
     probs = mx.softmax(scores, axis=-1, precise=True)

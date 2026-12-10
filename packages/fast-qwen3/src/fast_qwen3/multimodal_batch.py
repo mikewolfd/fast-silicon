@@ -351,6 +351,21 @@ def _make_hybrid_cache(
         if supports_gdn or supports_bs or supports_win or supports_vs or supports_rw:
             raise
         cache = make_fn(kv_step=kv_step, kv_i8=kv_i8)
+    if kv_bf16_window is not None and not (supports_win or has_var_kw):
+        from fast_shared.kv_quant import QuantizedKVCache  # noqa: PLC0415
+
+        want_win = bool(kv_bf16_window)
+        for entry in cache:
+            if isinstance(entry, GrowingKVCache) and entry._qcache is not None:
+                qc = entry._qcache
+                if qc.has_bf16_window != want_win and qc.offset == 0:
+                    entry._qcache = QuantizedKVCache(
+                        step=qc.step,
+                        bits=qc.bits,
+                        group_size=qc.group_size,
+                        use_quarot=qc.use_quarot,
+                        bf16_window=(want_win and entry.kv_sketch_k is None),
+                    )
     if verify_strategy is not None and not (supports_vs or has_var_kw):
         from .gdn_kernels import ReplaySsmRingBuffer
 
@@ -818,11 +833,11 @@ def batched_multimodal_generate(
                 q_kpos = mx.arange(c0, c1, dtype=mx.int32)[None, None, :, None]
                 k_pos_c = mx.arange(c1, dtype=mx.int32)[None, None, None, :]
                 suf_end_c = mx.array(prompt_lens, dtype=mx.int32)[:, None, None, None]
-                allow_c = (k_pos_c < suf_end_c) & (k_pos_c <= q_kpos)
+                allow_c = ((k_pos_c < suf_end_c) & (k_pos_c <= q_kpos)) | ((suf_end_c <= 0) & (k_pos_c == q_kpos))
                 mask_c: str | mx.array = mx.where(
                     allow_c,
                     mx.array(0.0, dtype=mx.bfloat16),
-                    mx.array(-1e9, dtype=mx.bfloat16),
+                    mx.array(-float("inf"), dtype=mx.bfloat16),
                 )
             else:
                 mask_c = "causal"
@@ -1096,7 +1111,7 @@ def batched_multimodal_generate(
                 d_mask_s: str | mx.array = mx.where(
                     allow,
                     mx.array(0.0, dtype=mx.bfloat16),
-                    mx.array(-1e9, dtype=mx.bfloat16),
+                    mx.array(-float("inf"), dtype=mx.bfloat16),
                 )
             else:
                 d_mask_s = "causal"

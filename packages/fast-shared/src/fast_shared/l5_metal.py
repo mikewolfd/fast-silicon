@@ -61,6 +61,7 @@ from .l5_lattice import (
     L5_MAX_LEVEL,
     L5_SUBGAIN_LUT,
     L5_VALID_BOX_BITS,
+    _resolve_dual_grid,
     _validate_dual_grid,
     dequantize_l5_fused_g64_np,
     l5_coset_table,
@@ -1900,18 +1901,25 @@ def _quantize_l5_gpu_chunk(
     return out_fused, float(sig_sum.item()), float(err_sum.item()), t1 - t0, t2 - t1
 
 
+def _resolve_l5_input_transform(input_transform: str, *, h_diag: Any | None = None) -> str:
+    """Resolve ``input_transform='auto'`` to ``'none'`` when ``h_diag`` is supplied, else ``'fwht64'``."""
+    if input_transform == "auto":
+        return "none" if h_diag is not None else "fwht64"
+    return _validate_input_transform(input_transform)
+
+
 def quantize_l5_layer_weights(
     w: mx.array | np.ndarray,
     *,
     box_bits: int = DEFAULT_L5_BOX_BITS,
     encoder_mode: str = "fast",
-    input_transform: str = "fwht64",
+    input_transform: str = "auto",
     rht_sign_bits: mx.array | None = None,
     rht_seed: int = DEFAULT_L5_RHT_SEED,
     rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
     use_subgain: bool = True,
     symmetric: bool = True,
-    dual_grid: bool = False,
+    dual_grid: bool | str = False,
     alpha_grid: tuple[float, ...] | None = None,
     chunk_rows: int = 8192,
     return_stats: bool = False,
@@ -1919,19 +1927,23 @@ def quantize_l5_layer_weights(
     use_esg: bool = False,
     damp_ratio: float = 0.0,
 ) -> mx.array | tuple[mx.array, L5QuantLayerStats]:
-    """Quantize 2D ``(N, K)`` or 3D ``(E, N, K)`` weights into bit-planed fused-g64 ``L_5`` ``uint32``.
+    """Quantize 2D ``(N, K)`` or 3D ``(E, N, K)`` weights into headerless bit-planed fused-g64 ``L_5`` ``uint32``.
 
-    Defaults to the promoted production configuration:
+    Defaults to exact raw-buffer symmetry with headerless decoders (`qmm_l5`, `gather_qmm_l5*`,
+    `dequantize_l5_fused_g64_np`, `write_l5_manifest`):
       - ``box_bits=4`` (``3.000 bpw`` exact; ``box_bits=5`` gives ``4.000 bpw`` exact),
       - ``encoder_mode="fast"`` (``B2_4x2`` Plotkin-Dumer ``L=8``, ``<= 0.0001 dB`` loss vs exact CVP),
       - ``use_subgain=True`` (mandatory zero-byte 6-bit relative log-ratio sub-gain),
-      - ``input_transform="fwht64"`` (opt into ``"rht4096"`` on correlated ``o_proj``/``gdn.out`` layers,
-        or ``"none"`` + ``h_diag`` for diagonal-``H_ii`` weighted CVP per ``fs-gsny`` / ``fs-qiq5``).
+      - ``dual_grid=False`` (accepts ``True`` or ``"auto"`` -> ``True`` for symmetric ``box_bits in {4, 5}``;
+        self-describing factories `L5Linear.from_linear`, `L5ExpertProjection.from_weight`,
+        `FastL5SwitchGLUAdapter.from_switch_glu`, and `save_l5_model_dir` default to ``dual_grid="auto"``),
+      - ``input_transform="auto"`` (resolves to ``"none"`` when ``h_diag`` is provided, else ``"fwht64"``;
+        explicit ``input_transform="fwht64"`` alongside ``h_diag`` still fails closed with ``ValueError``).
     """
     r = _validate_box_bits(box_bits)
-    dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
+    dg = _resolve_dual_grid(r, dual_grid, symmetric=symmetric)
     enc_mode = _validate_encoder_mode(encoder_mode)
-    in_tf = _validate_input_transform(input_transform)
+    in_tf = _resolve_l5_input_transform(input_transform, h_diag=h_diag)
 
     w_mx = w if isinstance(w, mx.array) else mx.array(w)
     if w_mx.ndim not in (2, 3):
@@ -1943,24 +1955,41 @@ def quantize_l5_layer_weights(
     if in_tf == "rht4096" and k_dim % int(rht_block_size) != 0:
         raise ValueError(f"K={k_dim} must be divisible by rht_block_size={rht_block_size}")
     if h_diag is not None:
-        if r != 4 or dg or in_tf != "none":
+        if r not in (4, 5) or in_tf != "none":
             raise ValueError(
                 "Weighted CVP (h_diag) in quantize_l5_layer_weights requires "
-                f"box_bits=4, dual_grid=False, input_transform='none'; got box_bits={r}, dual_grid={dg}, input_transform={in_tf!r}"
+                f"box_bits in {{4, 5}} and input_transform='none'; got box_bits={r}, dual_grid={dg}, input_transform={in_tf!r}"
             )
-        from .weighted_cvp import quantize_l5_r4_weighted_cvp
-
         t0 = time.perf_counter()
-        fused_mx = quantize_l5_r4_weighted_cvp(
-            w_mx,
-            h_diag,
-            symmetric=symmetric,
-            alpha_grid=alpha_grid,
-            use_subgain=use_subgain,
-            use_esg=use_esg,
-            damp_ratio=damp_ratio,
-            return_mlx=True,
-        )
+        if r == 4 and not dg:
+            from .weighted_cvp import quantize_l5_r4_weighted_cvp
+
+            fused_mx = quantize_l5_r4_weighted_cvp(
+                w_mx,
+                h_diag,
+                symmetric=symmetric,
+                alpha_grid=alpha_grid,
+                use_subgain=use_subgain,
+                use_esg=use_esg,
+                damp_ratio=damp_ratio,
+                return_mlx=True,
+            )
+        else:
+            from .weighted_cvp import quantize_l5_weighted_cvp_stacked
+
+            fused_mx = quantize_l5_weighted_cvp_stacked(
+                w_mx,
+                h_diag,
+                box_bits=r,
+                dual_grid=dg,
+                symmetric=symmetric,
+                use_subgain=use_subgain,
+                gauge_mode="rms",
+                alpha_grid=alpha_grid,
+                use_esg=use_esg,
+                damp_ratio=damp_ratio,
+                return_mlx=True,
+            )
         mx.eval(fused_mx)  # guard: allow-eval
         t1 = time.perf_counter()
         if not return_stats:
@@ -1969,7 +1998,7 @@ def quantize_l5_layer_weights(
         mx.eval(w_f32)  # guard: allow-eval
         w_np = np.asarray(w_f32, dtype=np.float32)
         deq = dequantize_l5_fused_g64_np(
-            np.asarray(fused_mx), box_bits=4, symmetric=symmetric, use_subgain=use_subgain, dual_grid=False
+            np.asarray(fused_mx), box_bits=r, symmetric=symmetric, use_subgain=use_subgain, dual_grid=dg
         )
         sig_val = float(np.sum(w_np.astype(np.float64) ** 2))
         err_val = float(np.sum((w_np.astype(np.float64) - deq.astype(np.float64)) ** 2))
@@ -1978,7 +2007,7 @@ def quantize_l5_layer_weights(
             sig_sq=sig_val,
             err_sq=err_val,
             sqnr_db=sqnr,
-            effective_bpw=L5_FUSED_BPW[4],
+            effective_bpw=L5_FUSED_BPW[r],
             transform_sec=0.0,
             quant_sec=t1 - t0,
         )
@@ -5122,11 +5151,11 @@ class L5Linear(nn.Module):
         linear: nn.Module,
         *,
         box_bits: int = DEFAULT_L5_BOX_BITS,
-        input_transform: str = "fwht64",
+        input_transform: str = "auto",
         encoder_mode: str = "fast",
         use_subgain: bool = True,
         symmetric: bool = True,
-        dual_grid: bool = False,
+        dual_grid: bool | str = "auto",
         rht_sign_bits: mx.array | None = None,
         rht_seed: int = DEFAULT_L5_RHT_SEED,
         rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
@@ -5138,23 +5167,26 @@ class L5Linear(nn.Module):
         damp_ratio: float = 0.0,
     ) -> L5Linear:
         """Convert an ``nn.Linear`` (or ``nn.QuantizedLinear``) into a fused-g64 ``L5Linear``."""
+        r = _validate_box_bits(box_bits)
+        eff_dg = _resolve_dual_grid(r, dual_grid, symmetric=symmetric)
+        eff_tf = _resolve_l5_input_transform(input_transform, h_diag=h_diag)
         w, bias = _extract_module_weight_and_bias(linear)
         eff_sb = (
             make_rht_sign_bits(rht_block_size, seed=rht_seed)
-            if (input_transform == "rht4096" and rht_sign_bits is None)
+            if (eff_tf == "rht4096" and rht_sign_bits is None)
             else rht_sign_bits
         )
         fused = quantize_l5_layer_weights(
             w,
-            box_bits=box_bits,
+            box_bits=r,
             encoder_mode=encoder_mode,
-            input_transform=input_transform,
+            input_transform=eff_tf,
             rht_sign_bits=eff_sb,
             rht_seed=rht_seed,
             rht_block_size=rht_block_size,
             use_subgain=use_subgain,
             symmetric=symmetric,
-            dual_grid=dual_grid,
+            dual_grid=eff_dg,
             alpha_grid=alpha_grid,
             return_stats=False,
             h_diag=h_diag,
@@ -5165,11 +5197,11 @@ class L5Linear(nn.Module):
         return cls(
             fused,
             bias=bias,
-            box_bits=box_bits,
+            box_bits=r,
             symmetric=symmetric,
             use_subgain=use_subgain,
-            dual_grid=dual_grid,
-            input_transform=input_transform,
+            dual_grid=eff_dg,
+            input_transform=eff_tf,
             rht_sign_bits=eff_sb,
             rht_seed=rht_seed,
             rht_block_size=rht_block_size,
@@ -5312,11 +5344,11 @@ class L5ExpertProjection(nn.Module):
         weight: mx.array | np.ndarray,
         *,
         box_bits: int = DEFAULT_L5_BOX_BITS,
-        input_transform: str = "fwht64",
+        input_transform: str = "auto",
         encoder_mode: str = "fast",
         use_subgain: bool = True,
         symmetric: bool = True,
-        dual_grid: bool = False,
+        dual_grid: bool | str = "auto",
         rht_sign_bits: mx.array | None = None,
         rht_seed: int = DEFAULT_L5_RHT_SEED,
         rht_block_size: int = DEFAULT_L5_RHT_BLOCK_SIZE,
@@ -5328,22 +5360,25 @@ class L5ExpertProjection(nn.Module):
         damp_ratio: float = 0.0,
     ) -> L5ExpertProjection:
         """Quantize a 3D ``(E, N, K)`` expert weight tensor into an ``L5ExpertProjection``."""
+        r = _validate_box_bits(box_bits)
+        eff_dg = _resolve_dual_grid(r, dual_grid, symmetric=symmetric)
+        eff_tf = _resolve_l5_input_transform(input_transform, h_diag=h_diag)
         eff_sb = (
             make_rht_sign_bits(rht_block_size, seed=rht_seed)
-            if (input_transform == "rht4096" and rht_sign_bits is None)
+            if (eff_tf == "rht4096" and rht_sign_bits is None)
             else rht_sign_bits
         )
         fused = quantize_l5_layer_weights(
             weight,
-            box_bits=box_bits,
+            box_bits=r,
             encoder_mode=encoder_mode,
-            input_transform=input_transform,
+            input_transform=eff_tf,
             rht_sign_bits=eff_sb,
             rht_seed=rht_seed,
             rht_block_size=rht_block_size,
             use_subgain=use_subgain,
             symmetric=symmetric,
-            dual_grid=dual_grid,
+            dual_grid=eff_dg,
             alpha_grid=alpha_grid,
             chunk_rows=chunk_rows,
             return_stats=False,
@@ -5354,11 +5389,11 @@ class L5ExpertProjection(nn.Module):
         assert isinstance(fused, mx.array)
         return cls(
             fused,
-            box_bits=box_bits,
+            box_bits=r,
             symmetric=symmetric,
             use_subgain=use_subgain,
-            dual_grid=dual_grid,
-            input_transform=input_transform,
+            dual_grid=eff_dg,
+            input_transform=eff_tf,
             rht_sign_bits=eff_sb,
             rht_seed=rht_seed,
             rht_block_size=rht_block_size,
@@ -5528,7 +5563,7 @@ class FastL5SwitchGLUAdapter(nn.Module):
         encoder_mode: str = "fast",
         use_subgain: bool = True,
         symmetric: bool = True,
-        dual_grid: bool = False,
+        dual_grid: bool | str = "auto",
         input_transform: str = "fwht64",
         grouped_min_tokens: int = DEFAULT_L5_GROUPED_MIN_TOKENS,
         fused_swiglu_min_rows: int = DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS,
@@ -5538,6 +5573,8 @@ class FastL5SwitchGLUAdapter(nn.Module):
         act: str = "swiglu",
     ) -> FastL5SwitchGLUAdapter:
         """Convert a ``SwitchGLU`` / ``_SwitchGLU`` / ``Gemma4SwitchGLU`` module into a ``FastL5SwitchGLUAdapter``."""
+        r = _validate_box_bits(box_bits)
+        eff_dg = _resolve_dual_grid(r, dual_grid, symmetric=symmetric)
         if hasattr(switch_glu, "gate_up_proj"):
             w_gu, _ = _extract_module_weight_and_bias(switch_glu.gate_up_proj)
         elif hasattr(switch_glu, "gate_proj") and hasattr(switch_glu, "up_proj"):
@@ -5552,24 +5589,24 @@ class FastL5SwitchGLUAdapter(nn.Module):
 
         gu_proj = L5ExpertProjection.from_weight(
             w_gu,
-            box_bits=box_bits,
+            box_bits=r,
             input_transform=input_transform,
             encoder_mode=encoder_mode,
             use_subgain=use_subgain,
             symmetric=symmetric,
-            dual_grid=dual_grid,
+            dual_grid=eff_dg,
             backend=backend,
             alpha_grid=alpha_grid,
             chunk_rows=chunk_rows,
         )
         dn_proj = L5ExpertProjection.from_weight(
             w_dn,
-            box_bits=box_bits,
+            box_bits=r,
             input_transform=input_transform,
             encoder_mode=encoder_mode,
             use_subgain=use_subgain,
             symmetric=symmetric,
-            dual_grid=dual_grid,
+            dual_grid=eff_dg,
             backend=backend,
             alpha_grid=alpha_grid,
             chunk_rows=chunk_rows,

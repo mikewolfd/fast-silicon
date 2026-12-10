@@ -659,35 +659,45 @@ def test_server_schema_key_sse_error_and_prefix_tree_admission() -> None:
             yield {"delta": "hello ", "prompt_tokens": 2, "completion_tokens": 1}
             yield {"delta": "world", "finish_reason": "stop", "prompt_tokens": 2, "completion_tokens": 2}
 
+    import http.client
+
     adapter = OpenAIChatAdapter(_StreamErrEngine(), coalesce_ms=0.0)
     with ManagedHTTPServer(make_chat_handler(adapter), host="127.0.0.1", port=0) as srv:
-        url = f"http://{srv.host}:{srv.port}/v1/chat/completions"
-
-        bad_req = urllib.request.Request(
-            url,
-            data=json.dumps({"messages": [{"role": "user", "content": "fail-first"}], "stream": True}).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(bad_req, timeout=5)
-        assert exc_info.value.code == 500
-        err_body = json.loads(exc_info.value.read().decode())
+        conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"messages": [{"role": "user", "content": "fail-first"}], "stream": True}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            bad_resp = conn.getresponse()
+            bad_status = bad_resp.status
+            err_body = json.loads(bad_resp.read().decode())
+        finally:
+            conn.close()
+        assert bad_status == 500
         assert "prefill failed before token 0" in err_body["error"]["message"]
 
-        ok_req = urllib.request.Request(
-            url,
-            data=json.dumps({"messages": [{"role": "user", "content": "ok"}], "stream": True}).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(ok_req, timeout=5) as resp:
-            assert resp.status == 200
-            assert "text/event-stream" in resp.headers.get("Content-Type", "")
-            sse_text = resp.read().decode("utf-8")
-            assert '"role": "assistant"' in sse_text
-            assert '"hello "' in sse_text
-            assert "data: [DONE]" in sse_text
+        conn_ok = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+        try:
+            conn_ok.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"messages": [{"role": "user", "content": "ok"}], "stream": True}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            ok_resp = conn_ok.getresponse()
+            ok_status = ok_resp.status
+            ok_ct = ok_resp.getheader("Content-Type", "")
+            sse_text = ok_resp.read().decode("utf-8")
+        finally:
+            conn_ok.close()
+        assert ok_status == 200
+        assert "text/event-stream" in ok_ct
+        assert '"role": "assistant"' in sse_text
+        assert '"hello "' in sse_text
+        assert "data: [DONE]" in sse_text
 
     # 3. PrefixTree admit_prefix(..., admission_min_hits=2) & record(..., count_for_circuit_breaker=...)
     assert DEFAULT_ADMISSION_MIN_HITS == 1

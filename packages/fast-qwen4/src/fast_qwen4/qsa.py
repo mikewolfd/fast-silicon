@@ -11,8 +11,14 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from fast_shared._kv_decode_metal import merge_attention_lse_log2
 from fast_shared.hw_check import detect_apple10_d256_force_fused
-from fast_shared.kv_quant import fused_quantized_sdpa, get_hadamard_bank
+from fast_shared.kv_quant import (
+    _bf16_sdpa_with_lse,
+    _scores_softmax_and_lse,
+    fused_quantized_sdpa,
+    get_hadamard_bank,
+)
 from fast_shared.kv_sketch import (
     can_use_qsa_zero_copy_block_gather,
     can_use_qsa_zero_copy_block_gather_batched,
@@ -63,6 +69,11 @@ def _zero_u32() -> mx.array:
     if _ZERO_U32 is None:
         _ZERO_U32 = mx.zeros((1,), dtype=mx.uint32)
     return _ZERO_U32
+
+
+@lru_cache(maxsize=32)
+def _cached_u32_1(val: int) -> mx.array:
+    return mx.array([int(val)], dtype=mx.uint32)
 
 
 @mx.compile
@@ -203,6 +214,27 @@ def _valid_lengths(valid_lengths, batch: int, length: int, active_mask=None) -> 
     return lens
 
 
+def _combine_lse_log2(lse1: mx.array, lse2: mx.array) -> mx.array:
+    """Combine two FP32 base-2 log-sum-exp tensors safely (handling `-1e38` empty rows)."""
+    l1 = lse1.astype(mx.float32)  # guard: allow-fp32
+    l2 = lse2.astype(mx.float32)  # guard: allow-fp32
+    neg_thr = mx.array(-1e37, dtype=mx.float32)  # guard: allow-fp32
+    neg_inf = mx.array(-1e38, dtype=mx.float32)  # guard: allow-fp32
+    one_f = mx.array(1.0, dtype=mx.float32)  # guard: allow-fp32
+    v1 = l1 > neg_thr
+    v2 = l2 > neg_thr
+    m = mx.maximum(l1, l2)
+    diff = mx.minimum(mx.abs(l1 - l2), mx.array(80.0, dtype=mx.float32))  # guard: allow-fp32
+    both = m + mx.log2(one_f + mx.exp2(-diff))
+    return mx.where(v1 & v2, both, mx.where(v1, l1, mx.where(v2, l2, neg_inf)))
+
+
+def _concat_banks(a, b, *, axis: int = 1):
+    if isinstance(a, tuple):
+        return tuple(mx.concatenate([pa, pb], axis=axis) for pa, pb in zip(a, b))
+    return mx.concatenate([a, b], axis=axis)
+
+
 @dataclass(frozen=True)
 class QSASnapshot:
     """Detached single-slot QSA state (`[1, n, ...]`) accountable by `PrefixTree`."""
@@ -216,9 +248,19 @@ class QSASnapshot:
     group_size: int = 64
     compress_ratio: int = 4
     indexer_32b: QSAIndexer32BSnapshot | None = None
+    k_sink_bf16: mx.array | None = None
+    v_sink_bf16: mx.array | None = None
+    k_hot_bf16: mx.array | None = None
+    v_hot_bf16: mx.array | None = None
+    hot_start_rel: int = 0
 
     @property
     def nbytes(self) -> int:
+        win_bytes = sum(
+            int(arr.nbytes)
+            for arr in (self.k_sink_bf16, self.v_sink_bf16, self.k_hot_bf16, self.v_hot_bf16)
+            if arr is not None
+        )
         return (
             _bank_nbytes(self.k)
             + _bank_nbytes(self.v)
@@ -226,6 +268,7 @@ class QSASnapshot:
             + int(self.positions.nbytes)
             + int(self.pooled_keys.nbytes)
             + (self.indexer_32b.nbytes if self.indexer_32b is not None else 0)
+            + win_bytes
         )
 
     def arrays(self) -> list[mx.array]:
@@ -235,6 +278,9 @@ class QSASnapshot:
         out.extend((self.index_keys, self.positions, self.pooled_keys))
         if self.indexer_32b is not None:
             out.extend(self.indexer_32b.arrays())
+        for arr in (self.k_sink_bf16, self.v_sink_bf16, self.k_hot_bf16, self.v_hot_bf16):
+            if arr is not None:
+                out.append(arr)
         return out
 
 
@@ -354,6 +400,10 @@ class BatchQSAKVCache:
             if (self.has_bf16_window and self.n_hot > 0)
             else None
         )
+        self._sink_valid_len: list[int] = [0] * b_slots
+        self._hot_valid_start: list[int] = list(self.left_padding)
+        self._hot_valid_end: list[int] = list(self.left_padding)
+        self._hot_sealed_end: list[int] = list(self.left_padding)
         idx_cap = int(index_tail_ring) if self._use_index_ring and index_tail_ring is not None else cap
         self.index_keys = mx.zeros((b_slots, idx_cap, index_head_dim), dtype=dtype)
         _can_32b_drop = (
@@ -499,16 +549,67 @@ class BatchQSAKVCache:
             for o, p in zip(self.offsets, self.left_padding)
         )
 
-    def _write_kv(self, bank, idx, value):
+    def _effective_local_n_sinks(self) -> int:
+        if not self.has_bf16_window or self.n_sinks <= 0:
+            return 0
+        return max(0, self.n_sinks - self.shared_prefix_len)
+
+    def _slot_bf16_window_bounds(
+        self,
+        slots: Sequence[int],
+        *,
+        end: int | None = None,
+    ) -> tuple[list[int], list[int], list[int], bool]:
+        """Return per-row `(sink_lens, hot_starts, hot_ends, any_active)` for `slots` clamped at `end`."""
+        sink_lens: list[int] = []
+        hot_starts: list[int] = []
+        hot_ends: list[int] = []
+        any_active = False
+        if not self.has_bf16_window:
+            zeros = [0] * len(slots)
+            return zeros, zeros, zeros, False
+        has_sk = self.k_sink_bf16 is not None and self.v_sink_bf16 is not None and self.n_sinks > 0
+        has_ht = self.k_hot_bf16 is not None and self.v_hot_bf16 is not None and self.n_hot > 0
+        for s in slots:
+            pad = self.left_padding[s]
+            lim = self.offsets[s] if end is None else min(self.offsets[s], int(end))
+            n_sk = min(self._sink_valid_len[s], max(lim - pad, 0)) if has_sk else 0
+            if has_ht:
+                h_lo = max(pad + n_sk, self._hot_valid_start[s])
+                h_hi = min(lim, self._hot_valid_end[s])
+                if h_hi <= h_lo:
+                    h_lo = lim
+                    h_hi = lim
+            else:
+                h_lo = lim
+                h_hi = lim
+            sink_lens.append(n_sk)
+            hot_starts.append(h_lo)
+            hot_ends.append(h_hi)
+            if n_sk > 0 or h_hi > h_lo:
+                any_active = True
+        return sink_lens, hot_starts, hot_ends, any_active
+
+    def _write_kv(self, bank, idx, value, *, already_rotated: bool = False):
         value = value.astype(self.dtype)
         if self.kv_mode != "bf16":
-            if self.use_quarot:
+            if self.use_quarot and not already_rotated:
                 value = get_hadamard_bank(self.head_dim).transform(value, inverse=False)
             packed = mx.quantize(value, group_size=self.group_size, bits=self.kv_bits)
             for target, part in zip(bank, packed):
                 target[idx] = part
         else:
             bank[idx] = value
+
+    def _rotate_kv_pair(self, keys: mx.array, values: mx.array) -> tuple[mx.array, mx.array]:
+        """Single-launch fused FWHT-64 rotation of `(keys, values)` along head axis (`axis=-2`)."""
+        k_bf = keys.astype(self.dtype)
+        v_bf = values.astype(self.dtype)
+        if not self.use_quarot:
+            return k_bf, v_bf
+        bank = get_hadamard_bank(self.head_dim)
+        kv_rot = bank.transform(mx.concatenate([k_bf, v_bf], axis=-2), inverse=False)
+        return mx.split(kv_rot, [self.n_kv_heads], axis=-2)
 
     def _write_bf16_window(
         self,
@@ -517,35 +618,91 @@ class BatchQSAKVCache:
         eff_lengths: Sequence[int],
         keys: mx.array,
         values: mx.array,
+        *,
+        already_rotated: bool = False,
     ) -> None:
-        """Keep exact BF16 attention sinks [0..n_sinks) and rolling hot ring [end-n_hot..end) (`fs-gadf`, `fs-hnqq`)."""
+        """Keep exact BF16 attention sinks `[0..eff_sinks)` and rolling hot ring `[end-n_hot..end)` in the matching basis (`fs-8pru`)."""
         if not self.has_bf16_window:
             return
-        k_bf = keys.astype(self.dtype)
-        v_bf = values.astype(self.dtype)
+        if self.use_quarot and not already_rotated:
+            k_bf, v_bf = self._rotate_kv_pair(keys, values)
+        else:
+            k_bf = keys if keys.dtype == self.dtype else keys.astype(self.dtype)
+            v_bf = values if values.dtype == self.dtype else values.astype(self.dtype)
+        eff_sinks = self._effective_local_n_sinks()
         for r, (s, start, val) in enumerate(zip(slots, starts, eff_lengths)):
             if val <= 0:
                 continue
             pad = self.left_padding[s]
-            if self.k_sink_bf16 is not None and self.v_sink_bf16 is not None and self.n_sinks > 0:
-                sink_hi = pad + self.n_sinks
+            pos_end = start + val
+            if self.k_sink_bf16 is not None and self.v_sink_bf16 is not None and eff_sinks > 0:
+                sink_hi = pad + eff_sinks
                 if start < sink_hi:
-                    end_sink = min(start + val, sink_hi)
+                    end_sink = min(pos_end, sink_hi)
                     n_copy = end_sink - start
                     dst_a = max(0, start - pad)
                     src_a = max(0, pad - start)
-                    if dst_a < self.n_sinks and src_a < val:
-                        take = min(n_copy, self.n_sinks - dst_a, val - src_a)
+                    if dst_a < eff_sinks and src_a < val:
+                        take = min(n_copy, eff_sinks - dst_a, val - src_a)
                         if take > 0:
                             self.k_sink_bf16[s, dst_a : dst_a + take] = k_bf[r, src_a : src_a + take]
                             self.v_sink_bf16[s, dst_a : dst_a + take] = v_bf[r, src_a : src_a + take]
+                            if dst_a <= self._sink_valid_len[s]:
+                                self._sink_valid_len[s] = max(self._sink_valid_len[s], dst_a + take)
             if self.k_hot_bf16 is not None and self.v_hot_bf16 is not None and self.n_hot > 0:
-                keep = min(val, self.n_hot)
-                src_a = val - keep
-                pos_end = start + val
-                dst_cols = mx.remainder(mx.arange(pos_end - keep, pos_end, dtype=mx.int32), self.n_hot)
-                self.k_hot_bf16[s, dst_cols] = k_bf[r, src_a:val]
-                self.v_hot_bf16[s, dst_cols] = v_bf[r, src_a:val]
+                if val == 1:
+                    h_col = start % self.n_hot
+                    self.k_hot_bf16[s, h_col : h_col + 1] = k_bf[r, 0:1]
+                    self.v_hot_bf16[s, h_col : h_col + 1] = v_bf[r, 0:1]
+                    keep = 1
+                else:
+                    keep = min(val, self.n_hot)
+                    src_a = val - keep
+                    dst_cols = mx.remainder(mx.arange(pos_end - keep, pos_end, dtype=mx.int32), self.n_hot)
+                    self.k_hot_bf16[s, dst_cols] = k_bf[r, src_a:val]
+                    self.v_hot_bf16[s, dst_cols] = v_bf[r, src_a:val]
+                if self._hot_valid_end[s] == start and self._hot_valid_end[s] > self._hot_valid_start[s]:
+                    self._hot_valid_start[s] = max(pad, self._hot_valid_start[s], pos_end - self.n_hot)
+                    self._hot_valid_end[s] = pos_end
+                else:
+                    self._hot_valid_start[s] = max(pad, pos_end - keep)
+                    self._hot_valid_end[s] = pos_end
+
+    def _flush_hot_to_quant(self, s: int) -> None:
+        """Seal deferred `append_b1` BF16 hot-ring tokens `[self._hot_sealed_end[s], self.offsets[s])` into `k_buf`/`v_buf`."""
+        seal_hi = self.offsets[s]
+        seal_lo = self._hot_sealed_end[s]
+        if (
+            seal_hi <= seal_lo
+            or not self.has_bf16_window
+            or self.kv_mode == "bf16"
+            or self.k_hot_bf16 is None
+            or self.v_hot_bf16 is None
+            or self.n_hot <= 0
+        ):
+            self._hot_sealed_end[s] = seal_hi
+            return
+        seal_lo = max(seal_lo, self._hot_valid_start[s])
+        if seal_hi <= seal_lo:
+            self._hot_sealed_end[s] = seal_hi
+            return
+        n_seal = seal_hi - seal_lo
+        r_lo = seal_lo % self.n_hot
+        r_hi = seal_hi % self.n_hot
+        if n_seal == self.n_hot and r_lo == 0:
+            k_seg = self.k_hot_bf16[s]
+            v_seg = self.v_hot_bf16[s]
+        elif r_lo < r_hi and n_seal < self.n_hot:
+            k_seg = self.k_hot_bf16[s, r_lo:r_hi]
+            v_seg = self.v_hot_bf16[s, r_lo:r_hi]
+        else:
+            cols = mx.remainder(mx.arange(seal_lo, seal_hi, dtype=mx.int32), self.n_hot)
+            k_seg = self.k_hot_bf16[s, cols]
+            v_seg = self.v_hot_bf16[s, cols]
+        sl = slice(seal_lo, seal_hi)
+        self._write_kv(self.k_buf, (s, sl), k_seg, already_rotated=True)
+        self._write_kv(self.v_buf, (s, sl), v_seg, already_rotated=True)
+        self._hot_sealed_end[s] = seal_hi
 
     def apply_bf16_window_override(
         self,
@@ -554,29 +711,33 @@ class BatchQSAKVCache:
         *,
         is_value: bool = False,
         end: int | None = None,
+        rotated: bool = False,
     ) -> mx.array:
-        """Overlay exact BF16 sinks and hot tail onto dequantized `[B, T, H_kv, D]` KV tensors (`fs-gadf`)."""
+        """Overlay BF16 sinks and hot tail onto `[B, T, H_kv, D]` KV tensors (basis-consistent with `use_quarot`)."""
         if not self.has_bf16_window:
             return kv_bf16
         sink_bank = self.v_sink_bf16 if is_value else self.k_sink_bf16
         hot_bank = self.v_hot_bf16 if is_value else self.k_hot_bf16
         out = kv_bf16
         t_len = int(out.shape[1]) if end is None else min(int(out.shape[1]), int(end))
-        for r, s in enumerate(slots):
+        sink_lens, hot_starts, hot_ends, any_win = self._slot_bf16_window_bounds(slots, end=t_len)
+        if not any_win:
+            return out
+        need_inv = bool(self.use_quarot and not rotated)
+        h_bank = get_hadamard_bank(self.head_dim) if need_inv else None
+        for r, (s, n_sk, h_lo, h_hi) in enumerate(zip(slots, sink_lens, hot_starts, hot_ends)):
             pad = self.left_padding[s]
-            off = min(self.offsets[s], t_len)
-            if off <= pad:
-                continue
-            if sink_bank is not None and self.n_sinks > 0:
-                n_sk = min(self.n_sinks, off - pad)
-                if n_sk > 0:
-                    out[r, pad : pad + n_sk] = sink_bank[s, :n_sk]
-            if hot_bank is not None and self.n_hot > 0:
-                n_ht = min(self.n_hot, off - pad)
-                if n_ht > 0:
-                    h_start = off - n_ht
-                    src_cols = mx.remainder(mx.arange(h_start, off, dtype=mx.int32), self.n_hot)
-                    out[r, h_start:off] = hot_bank[s, src_cols]
+            if sink_bank is not None and n_sk > 0:
+                sk_val = sink_bank[s, :n_sk]
+                if h_bank is not None:
+                    sk_val = h_bank.transform(sk_val, inverse=True).astype(out.dtype)
+                out[r, pad : pad + n_sk] = sk_val
+            if hot_bank is not None and h_hi > h_lo:
+                src_cols = mx.remainder(mx.arange(h_lo, h_hi, dtype=mx.int32), self.n_hot)
+                ht_val = hot_bank[s, src_cols]
+                if h_bank is not None:
+                    ht_val = h_bank.transform(ht_val, inverse=True).astype(out.dtype)
+                out[r, h_lo:h_hi] = ht_val
         return out
 
     @property
@@ -585,8 +746,8 @@ class BatchQSAKVCache:
         sp = getattr(self, "_shared_prefix", None)
         return 0 if sp is None else int(sp.positions.shape[1])
 
-    def attach_shared_prefix(self, snapshot: QSASnapshot) -> None:
-        """Attach a read-only `[1, L_sys, ...]` QSASnapshot shared zero-copy across all `b_slots` (`fs-gadf`)."""
+    def attach_shared_prefix(self, snapshot: QSASnapshot) -> int:
+        """Attach a read-only `[1, L_sys, ...]` QSASnapshot shared zero-copy across all `b_slots` (`fs-gadf`, `fs-8pru`)."""
         if not isinstance(snapshot, QSASnapshot):
             raise TypeError("snapshot must be a QSASnapshot")
         if (
@@ -595,11 +756,60 @@ class BatchQSAKVCache:
             or snapshot.compress_ratio != self.compress_ratio
         ):
             raise ValueError("Shared prefix snapshot format does not match target BatchQSAKVCache")
+        if any(o > p for o, p in zip(self.offsets, self.left_padding)):
+            raise ValueError("Cannot attach shared prefix after local suffix tokens were appended")
+        l_sys = int(snapshot.positions.shape[1])
+        pre_comp = l_sys // self.compress_ratio
+        if pre_comp > 0 and int(snapshot.pooled_keys.shape[1]) != pre_comp:
+            raise ValueError(
+                f"Shared prefix snapshot requires materialized BF16 pooled_keys of length {pre_comp}, "
+                f"got {int(snapshot.pooled_keys.shape[1])}"
+            )
         self._shared_prefix = snapshot
+        return int(self.shared_prefix_len)
 
     def detach_shared_prefix(self) -> None:
         """Detach any attached zero-copy shared prefix."""
         self._shared_prefix = None
+
+    def shared_prefix_kv_nbytes(self) -> int:
+        """Byte footprint of attached read-only `[1, L_sys, ...]` shared-prefix K/V + BF16 window."""
+        sp = self._shared_prefix
+        if sp is None:
+            return 0
+        total = _bank_nbytes(sp.k) + _bank_nbytes(sp.v)
+        for arr in (sp.k_sink_bf16, sp.v_sink_bf16, sp.k_hot_bf16, sp.v_hot_bf16):
+            if arr is not None:
+                total += int(arr.nbytes)
+        return total
+
+    def active_kv_nbytes(self, *, include_shared_prefix: bool = False) -> int:
+        """Active K/V bytes across local slots (`1x` shared prefix when `include_shared_prefix=True`)."""
+        total = self.shared_prefix_kv_nbytes() if include_shared_prefix else 0
+        for s in range(self.b_slots):
+            n_s = max(self.offsets[s] - self.left_padding[s], 0)
+            if n_s <= 0:
+                continue
+            sl = slice(self.left_padding[s], self.offsets[s])
+            total += _bank_nbytes(_map_bank(self.k_buf, lambda b: b[s : s + 1, sl]))
+            total += _bank_nbytes(_map_bank(self.v_buf, lambda b: b[s : s + 1, sl]))
+            if self.has_bf16_window:
+                n_sk = self._sink_valid_len[s]
+                n_ht = max(0, self._hot_valid_end[s] - self._hot_valid_start[s])
+                if n_sk > 0 and self.k_sink_bf16 is not None and self.v_sink_bf16 is not None:
+                    total += int(self.k_sink_bf16[s : s + 1, :n_sk].nbytes + self.v_sink_bf16[s : s + 1, :n_sk].nbytes)
+                if n_ht > 0 and self.k_hot_bf16 is not None and self.v_hot_bf16 is not None:
+                    total += int(self.k_hot_bf16[s : s + 1, :n_ht].nbytes + self.v_hot_bf16[s : s + 1, :n_ht].nbytes)
+        return total
+
+    def allocated_kv_nbytes(self, *, include_shared_prefix: bool = False) -> int:
+        """Allocated K/V bytes for local capacity banks (+ `1x` shared prefix if requested)."""
+        total = self.shared_prefix_kv_nbytes() if include_shared_prefix else 0
+        total += _bank_nbytes(self.k_buf) + _bank_nbytes(self.v_buf)
+        for arr in (self.k_sink_bf16, self.v_sink_bf16, self.k_hot_bf16, self.v_hot_bf16):
+            if arr is not None:
+                total += int(arr.nbytes)
+        return total
 
     def shared_prefix_kv_broadcast(
         self,
@@ -629,28 +839,49 @@ class BatchQSAKVCache:
         *,
         include_shared_prefix: bool = True,
     ) -> tuple[mx.array, mx.array]:
-        """Dequantize `[len(slots), L, H_kv, D]` K/V applying QuaRot inverse, Sink/Hot BF16 window, and shared prefix."""
+        """Dequantize `[len(slots), L, H_kv, D]` K/V overlaying rotated Sink/Hot BEFORE inverse FWHT-64."""
         slots_t = tuple(slots)
+        h_bank = get_hadamard_bank(self.head_dim) if self.use_quarot else None
 
-        def _deq(bank: Any) -> mx.array:
+        def _deq_raw(bank: Any) -> mx.array:
             if not isinstance(bank, tuple):
                 return bank
             w, s, b = bank
-            out = mx.dequantize(w, s, b, group_size=self.group_size, bits=self.kv_bits).astype(self.dtype)
-            if self.use_quarot:
-                out = get_hadamard_bank(self.head_dim).transform(out, inverse=True).astype(self.dtype)
-            return out
+            return mx.dequantize(w, s, b, group_size=self.group_size, bits=self.kv_bits).astype(self.dtype)
 
+        for s in slots_t:
+            if self._hot_sealed_end[s] < self.offsets[s]:
+                self._flush_hot_to_quant(s)
         k_sel = _map_bank(self.k_buf, lambda bank: self._select_rows(bank, slots_t, end))
         v_sel = _map_bank(self.v_buf, lambda bank: self._select_rows(bank, slots_t, end))
-        k_suf = _deq(k_sel)
-        v_suf = _deq(v_sel)
+        k_suf = _deq_raw(k_sel)
+        v_suf = _deq_raw(v_sel)
         if self.has_bf16_window:
-            k_suf = self.apply_bf16_window_override(k_suf, slots_t, is_value=False, end=end)
-            v_suf = self.apply_bf16_window_override(v_suf, slots_t, is_value=True, end=end)
+            k_suf = self.apply_bf16_window_override(k_suf, slots_t, is_value=False, end=end, rotated=True)
+            v_suf = self.apply_bf16_window_override(v_suf, slots_t, is_value=True, end=end, rotated=True)
+        if h_bank is not None and int(k_suf.shape[1]) > 0:
+            k_suf = h_bank.transform(k_suf, inverse=True).astype(self.dtype)
+            v_suf = h_bank.transform(v_suf, inverse=True).astype(self.dtype)
+
         if include_shared_prefix and self._shared_prefix is not None and self.shared_prefix_len > 0:
-            k_pre = _deq(self.shared_prefix_kv_broadcast(slots_t, is_value=False))
-            v_pre = _deq(self.shared_prefix_kv_broadcast(slots_t, is_value=True))
+            sp = self._shared_prefix
+            k_pre = _deq_raw(sp.k)
+            v_pre = _deq_raw(sp.v)
+            if sp.k_sink_bf16 is not None and sp.v_sink_bf16 is not None and int(sp.k_sink_bf16.shape[1]) > 0:
+                n_sk = int(sp.k_sink_bf16.shape[1])
+                k_pre[0, :n_sk] = sp.k_sink_bf16[0]
+                v_pre[0, :n_sk] = sp.v_sink_bf16[0]
+            if sp.k_hot_bf16 is not None and sp.v_hot_bf16 is not None and int(sp.k_hot_bf16.shape[1]) > 0:
+                n_ht = int(sp.k_hot_bf16.shape[1])
+                h0 = int(sp.hot_start_rel)
+                k_pre[0, h0 : h0 + n_ht] = sp.k_hot_bf16[0]
+                v_pre[0, h0 : h0 + n_ht] = sp.v_hot_bf16[0]
+            if h_bank is not None and int(k_pre.shape[1]) > 0:
+                k_pre = h_bank.transform(k_pre, inverse=True).astype(self.dtype)
+                v_pre = h_bank.transform(v_pre, inverse=True).astype(self.dtype)
+            if len(slots_t) > 1:
+                k_pre = mx.broadcast_to(k_pre, (len(slots_t), *k_pre.shape[1:]))
+                v_pre = mx.broadcast_to(v_pre, (len(slots_t), *v_pre.shape[1:]))
             k_suf = mx.concatenate([k_pre, k_suf], axis=1)
             v_suf = mx.concatenate([v_pre, v_suf], axis=1)
         return k_suf, v_suf
@@ -695,12 +926,15 @@ class BatchQSAKVCache:
         ends = [start + val for start, val in zip(starts, eff_lengths)]
         if max(ends) > self.cap:
             raise ValueError("QSA KV capacity exceeded")
+        for s in slots:
+            if self._hot_sealed_end[s] < self.offsets[s]:
+                self._flush_hot_to_quant(s)
         self._indexer = indexer
         positions = mx.array(starts, dtype=mx.int32)[:, None] + _steps(length)
         raw_pos_in = position_ids
         if position_ids is None:
             padding = mx.array([self.left_padding[s] for s in slots], dtype=mx.int32)
-            delta = int(self.rope_offset_delta) if slots == (0,) else 0
+            delta = (int(self.rope_offset_delta) if slots == (0,) else 0) + self.shared_prefix_len
             position_ids = mx.maximum(positions - padding[:, None] + delta, 0)
         position_ids = _position_ids(position_ids, len(slots), length)
         if self._indexer_32b is not None and self.indexer_mode == "composed_jensen_32b":
@@ -713,20 +947,27 @@ class BatchQSAKVCache:
         else:
             position_ids = position_ids.transpose(1, 2, 0)
 
+        if self.use_quarot:
+            k_in, v_in = self._rotate_kv_pair(keys, values)
+            already_rot = True
+        else:
+            k_in, v_in = keys, values
+            already_rot = False
+
         uniform_len = eff_lengths[0] if len(set(eff_lengths)) == 1 else None
         if uniform_len is not None:
             slot_idx = mx.array(slots, dtype=mx.int32)
             if uniform_len == 1:
                 idx = (slot_idx, positions[:, 0])
-                self._write_kv(self.k_buf, idx, keys[:, 0])
-                self._write_kv(self.v_buf, idx, values[:, 0])
+                self._write_kv(self.k_buf, idx, k_in[:, 0], already_rotated=already_rot)
+                self._write_kv(self.v_buf, idx, v_in[:, 0], already_rotated=already_rot)
                 if not self._use_index_ring:
                     self.index_keys[idx] = index_keys[:, 0].astype(self.dtype)
                 self._positions[idx] = position_ids[:, 0]
             else:
                 idx = (slot_idx[:, None], positions[:, :uniform_len])
-                self._write_kv(self.k_buf, idx, keys[:, :uniform_len])
-                self._write_kv(self.v_buf, idx, values[:, :uniform_len])
+                self._write_kv(self.k_buf, idx, k_in[:, :uniform_len], already_rotated=already_rot)
+                self._write_kv(self.v_buf, idx, v_in[:, :uniform_len], already_rotated=already_rot)
                 if not self._use_index_ring:
                     self.index_keys[idx] = index_keys[:, :uniform_len].astype(self.dtype)
                 self._positions[idx] = position_ids[:, :uniform_len]
@@ -735,13 +976,13 @@ class BatchQSAKVCache:
                 zip(slots, starts, ends, eff_lengths)
             ):
                 sl = slice(start, end)
-                self._write_kv(self.k_buf, (s, sl), keys[r, :val])
-                self._write_kv(self.v_buf, (s, sl), values[r, :val])
+                self._write_kv(self.k_buf, (s, sl), k_in[r, :val], already_rotated=already_rot)
+                self._write_kv(self.v_buf, (s, sl), v_in[r, :val], already_rotated=already_rot)
                 if not self._use_index_ring:
                     self.index_keys[s, sl] = index_keys[r, :val].astype(self.dtype)
                 self._positions[s, sl] = position_ids[r, :val]
         if self.has_bf16_window:
-            self._write_bf16_window(slots, starts, eff_lengths, keys, values)
+            self._write_bf16_window(slots, starts, eff_lengths, k_in, v_in, already_rotated=already_rot)
 
         ratio = self.compress_ratio
         if self._use_index_ring and self.index_tail_ring is not None:
@@ -802,6 +1043,7 @@ class BatchQSAKVCache:
                 else:
                     self._tail_floor[s] = max(self._tail_floor[s], p, z - ring)
                 self.offsets[s] = z
+                self._hot_sealed_end[s] = z
             if batch_32b and self._indexer_32b is not None:
                 self._indexer_32b.append_slots_blocks(batch_32b)
         else:
@@ -844,6 +1086,7 @@ class BatchQSAKVCache:
                         self._indexer_32b.append_slots_blocks(batch_32b_nr)
             for s, end in zip(slots, ends):
                 self.offsets[s] = end
+                self._hot_sealed_end[s] = end
 
     def reset_slots(self, slot_ids, *, left_padding=None):
         """Reset slot offsets and left padding in place without touching capacity banks."""
@@ -866,6 +1109,10 @@ class BatchQSAKVCache:
             self.left_padding[s] = p
             self.offsets[s] = p
             self._tail_floor[s] = p
+            self._sink_valid_len[s] = 0
+            self._hot_valid_start[s] = p
+            self._hot_valid_end[s] = p
+            self._hot_sealed_end[s] = p
         if 0 in slots:
             self.rope_offset_delta = 0
         if self._indexer_32b is not None:
@@ -876,7 +1123,7 @@ class BatchQSAKVCache:
             self._indexer_32b.reset_slots(slots)
 
     def snapshot_slot(self, slot_id, *, stop=None, materialize=True) -> QSASnapshot:
-        """Capture a detached `[1, n, ...]` snapshot of valid columns `[pad, stop)`."""
+        """Capture a detached `[1, n, ...]` snapshot of valid columns `[pad, stop)` (+ shared prefix if attached)."""
         s = _slot_ids((slot_id,), 1, self.b_slots)[0]
         pad = self.left_padding[s]
         cur_end = self.offsets[s]
@@ -887,6 +1134,8 @@ class BatchQSAKVCache:
             )
         n = end - pad
         complete = n // self.compress_ratio
+        if self._hot_sealed_end[s] < cur_end:
+            self._flush_hot_to_quant(s)
         k_snap = _map_bank(self.k_buf, lambda bank: _detach_copy(bank[s : s + 1, pad:end]))
         v_snap = _map_bank(self.v_buf, lambda bank: _detach_copy(bank[s : s + 1, pad:end]))
         if self._use_index_ring and self.index_tail_ring is not None:
@@ -915,6 +1164,7 @@ class BatchQSAKVCache:
             and self._indexer_32b_slot_pos_ok[s]
             and (self.indexer_mode == "rb2_112_32b" or (s == 0 and self.left_padding[0] == 0))
             and self._indexer_32b.slot_n_blocks[s] >= complete
+            and self._shared_prefix is None
         ):
             idx32_snap = self._indexer_32b.snapshot_slot(s, complete)
         if self.pooled_keys.shape[1] == 0 and idx32_snap is not None:
@@ -922,6 +1172,83 @@ class BatchQSAKVCache:
         else:
             pool_bank = self._ensure_pooled_bf16() if self.pooled_keys.shape[1] == 0 else self.pooled_keys
             pool_snap = _detach_copy(pool_bank[s : s + 1, :complete])
+
+        k_sink_snap: mx.array | None = None
+        v_sink_snap: mx.array | None = None
+        k_hot_snap: mx.array | None = None
+        v_hot_snap: mx.array | None = None
+        hot_start_rel: int = 0
+        if self.has_bf16_window:
+            s_lens, h_starts, h_ends, _ = self._slot_bf16_window_bounds((s,), end=end)
+            n_sk = s_lens[0]
+            h_lo = h_starts[0]
+            h_hi = h_ends[0]
+            if n_sk > 0 and self.k_sink_bf16 is not None and self.v_sink_bf16 is not None:
+                k_sink_snap = _detach_copy(self.k_sink_bf16[s : s + 1, :n_sk])
+                v_sink_snap = _detach_copy(self.v_sink_bf16[s : s + 1, :n_sk])
+            if h_hi > h_lo and self.k_hot_bf16 is not None and self.v_hot_bf16 is not None:
+                h_cols = mx.remainder(mx.arange(h_lo, h_hi, dtype=mx.int32), self.n_hot)
+                k_hot_snap = mx.contiguous(self.k_hot_bf16[s : s + 1, h_cols])
+                v_hot_snap = mx.contiguous(self.v_hot_bf16[s : s + 1, h_cols])
+                hot_start_rel = h_lo - pad
+
+        sp = self._shared_prefix
+        if sp is not None and self.shared_prefix_len > 0:
+            l_sys = self.shared_prefix_len
+            if n == 0:
+                k_snap = _map_bank(sp.k, _detach_copy)
+                v_snap = _map_bank(sp.v, _detach_copy)
+                idx_snap = _detach_copy(sp.index_keys)
+                pos_snap = _detach_copy(sp.positions)
+                pool_snap = _detach_copy(sp.pooled_keys)
+                k_sink_snap = _detach_copy(sp.k_sink_bf16) if sp.k_sink_bf16 is not None else None
+                v_sink_snap = _detach_copy(sp.v_sink_bf16) if sp.v_sink_bf16 is not None else None
+                k_hot_snap = _detach_copy(sp.k_hot_bf16) if sp.k_hot_bf16 is not None else None
+                v_hot_snap = _detach_copy(sp.v_hot_bf16) if sp.v_hot_bf16 is not None else None
+                hot_start_rel = int(sp.hot_start_rel)
+            else:
+                k_snap = _concat_banks(sp.k, k_snap, axis=1)
+                v_snap = _concat_banks(sp.v, v_snap, axis=1)
+                pos_snap = mx.concatenate([sp.positions, pos_snap], axis=1)
+                idx_snap = mx.concatenate([sp.index_keys, idx_snap], axis=1)
+                if self._use_index_ring and self.index_tail_ring is not None and int(idx_snap.shape[1]) > self.index_tail_ring:
+                    idx_snap = mx.contiguous(idx_snap[:, -self.index_tail_ring :])
+                if int(sp.pooled_keys.shape[1]) == l_sys // self.compress_ratio and l_sys % self.compress_ratio == 0:
+                    pool_snap = mx.concatenate([sp.pooled_keys, pool_snap], axis=1)
+                else:
+                    pool_snap = mx.zeros((1, 0, self.index_head_dim), dtype=self.dtype)
+                # Merge sink window: shared prefix sinks + optional local sinks if l_sys < n_sinks
+                sk_k_parts = [a for a in (sp.k_sink_bf16, k_sink_snap) if a is not None and int(a.shape[1]) > 0]
+                sk_v_parts = [a for a in (sp.v_sink_bf16, v_sink_snap) if a is not None and int(a.shape[1]) > 0]
+                if sk_k_parts:
+                    k_sink_snap = mx.contiguous(
+                        (sk_k_parts[0] if len(sk_k_parts) == 1 else mx.concatenate(sk_k_parts, axis=1))[:, : self.n_sinks]
+                    )
+                    v_sink_snap = mx.contiguous(
+                        (sk_v_parts[0] if len(sk_v_parts) == 1 else mx.concatenate(sk_v_parts, axis=1))[:, : self.n_sinks]
+                    )
+                # Merge hot window: prefer local hot tail, prepend contiguous prefix hot if total < n_hot
+                if k_hot_snap is not None and v_hot_snap is not None and int(k_hot_snap.shape[1]) > 0:
+                    n_loc_h = int(k_hot_snap.shape[1])
+                    abs_loc_lo = l_sys + hot_start_rel
+                    if (
+                        n_loc_h < self.n_hot
+                        and sp.k_hot_bf16 is not None
+                        and sp.v_hot_bf16 is not None
+                        and int(sp.k_hot_bf16.shape[1]) > 0
+                        and int(sp.hot_start_rel) + int(sp.k_hot_bf16.shape[1]) == abs_loc_lo
+                    ):
+                        take_pre = min(int(sp.k_hot_bf16.shape[1]), self.n_hot - n_loc_h)
+                        k_hot_snap = mx.concatenate([sp.k_hot_bf16[:, -take_pre:], k_hot_snap], axis=1)
+                        v_hot_snap = mx.concatenate([sp.v_hot_bf16[:, -take_pre:], v_hot_snap], axis=1)
+                        hot_start_rel = abs_loc_lo - take_pre
+                    else:
+                        hot_start_rel = abs_loc_lo
+                elif sp.k_hot_bf16 is not None and sp.v_hot_bf16 is not None and int(sp.k_hot_bf16.shape[1]) > 0:
+                    k_hot_snap = _detach_copy(sp.k_hot_bf16)
+                    v_hot_snap = _detach_copy(sp.v_hot_bf16)
+                    hot_start_rel = int(sp.hot_start_rel)
+
         snap = QSASnapshot(
             k=k_snap,
             v=v_snap,
@@ -932,6 +1259,11 @@ class BatchQSAKVCache:
             group_size=self.group_size,
             compress_ratio=self.compress_ratio,
             indexer_32b=idx32_snap,
+            k_sink_bf16=k_sink_snap,
+            v_sink_bf16=v_sink_snap,
+            k_hot_bf16=k_hot_snap,
+            v_hot_bf16=v_hot_snap,
+            hot_start_rel=hot_start_rel,
         )
         if materialize:
             mx.eval(*snap.arrays())  # guard: allow-eval
@@ -1039,7 +1371,46 @@ class BatchQSAKVCache:
                     self.offsets[s] = pad + n
                     self.pooled_keys = mx.zeros((self.b_slots, 0, self.index_head_dim), dtype=self.dtype)
                     self._ensure_pooled_bf16(self._indexer)
+        # Restore BF16 Sink8+Hot32 window state cleanly (or invalidate if legacy snapshot lacked window)
+        self._sink_valid_len[s] = 0
+        self._hot_valid_start[s] = pad + n
+        self._hot_valid_end[s] = pad + n
+        if self.has_bf16_window and n > 0:
+            if (
+                self.k_sink_bf16 is not None
+                and self.v_sink_bf16 is not None
+                and snapshot.k_sink_bf16 is not None
+                and snapshot.v_sink_bf16 is not None
+            ):
+                n_sk = min(int(snapshot.k_sink_bf16.shape[1]), self._effective_local_n_sinks(), n)
+                if n_sk > 0:
+                    self.k_sink_bf16[s, :n_sk] = snapshot.k_sink_bf16[0, :n_sk].astype(self.dtype)
+                    self.v_sink_bf16[s, :n_sk] = snapshot.v_sink_bf16[0, :n_sk].astype(self.dtype)
+                    self._sink_valid_len[s] = n_sk
+            if (
+                self.k_hot_bf16 is not None
+                and self.v_hot_bf16 is not None
+                and self.n_hot > 0
+                and snapshot.k_hot_bf16 is not None
+                and snapshot.v_hot_bf16 is not None
+            ):
+                h_src = int(snapshot.k_hot_bf16.shape[1])
+                keep = min(h_src, self.n_hot)
+                if keep > 0:
+                    src_off = h_src - keep
+                    rel_lo = max(0, int(snapshot.hot_start_rel) + src_off)
+                    rel_hi = min(n, rel_lo + keep)
+                    eff_keep = rel_hi - rel_lo
+                    if eff_keep > 0:
+                        dst_lo = pad + rel_lo
+                        dst_hi = pad + rel_hi
+                        dst_cols = mx.remainder(mx.arange(dst_lo, dst_hi, dtype=mx.int32), self.n_hot)
+                        self.k_hot_bf16[s, dst_cols] = snapshot.k_hot_bf16[0, src_off : src_off + eff_keep].astype(self.dtype)
+                        self.v_hot_bf16[s, dst_cols] = snapshot.v_hot_bf16[0, src_off : src_off + eff_keep].astype(self.dtype)
+                        self._hot_valid_start[s] = dst_lo
+                        self._hot_valid_end[s] = dst_hi
         self.offsets[s] = pad + n
+        self._hot_sealed_end[s] = pad + n
         if self._indexer_32b is not None and (self.indexer_mode == "rb2_112_32b" or s == 0):
             slot_pad_ok = True if self.indexer_mode == "rb2_112_32b" else (pad == 0)
             self._indexer_32b_slot_pos_ok[s] = slot_pad_ok
@@ -1062,12 +1433,13 @@ class BatchQSAKVCache:
                     self._indexer_32b.append_slots_blocks(((s, pool_src),))
 
     def extract_b1_cache(self, slot_id, capacity, *, indexer=None) -> "QSAKVCache":
-        """Copy one slot's valid QSA history into an ordinary unpadded `B=1` `QSAKVCache`."""
+        """Copy one slot's valid QSA history (+ shared prefix if attached) into an unpadded `B=1` `QSAKVCache`."""
         s = _slot_ids((slot_id,), 1, self.b_slots)[0]
         pad = self.left_padding[s]
         cur_end = self.offsets[s]
         n = max(cur_end - pad, 0)
-        eff_cap = max(int(capacity), n, 1)
+        tot_n = self.shared_prefix_len + n
+        eff_cap = max(int(capacity), tot_n, 1)
         preserve_32b = self.b_slots == 1 or self.indexer_mode == "rb2_112_32b"
         out = QSAKVCache(
             eff_cap,
@@ -1080,9 +1452,12 @@ class BatchQSAKVCache:
             group_size=self.group_size,
             indexer_mode=self.indexer_mode if preserve_32b else "bf16",
             indexer_jensen_beta=self.indexer_jensen_beta if preserve_32b else None,
+            bf16_window=self.has_bf16_window,
+            n_sinks=self.n_sinks,
+            n_hot=self.n_hot,
         )
         eff_indexer = self._indexer if indexer is None else indexer
-        if n > 0:
+        if tot_n > 0:
             snap = self.snapshot_slot(s, stop=cur_end, materialize=False)
             out.restore_slot(0, snap, indexer=eff_indexer)
         else:
@@ -1097,11 +1472,29 @@ class BatchQSAKVCache:
         if self._indexer is not indexer and pos:
             raise ValueError("the same indexer must be used for a live cache")
         self._indexer = indexer
-        rot_pos = pos + int(self.rope_offset_delta)
-        self._write_kv(self.k_buf, (0, slice(pos, pos + 1)), keys[0])
-        self._write_kv(self.v_buf, (0, slice(pos, pos + 1)), values[0])
-        if self.has_bf16_window:
-            self._write_bf16_window((0,), (pos,), (1,), keys, values)
+        rot_pos = pos + self.shared_prefix_len + int(self.rope_offset_delta)
+        if self.use_quarot:
+            k_in, v_in = self._rotate_kv_pair(keys, values)
+            already_rot = True
+        else:
+            k_in, v_in = keys, values
+            already_rot = False
+        defer_quant = (
+            self.has_bf16_window
+            and self.kv_mode != "bf16"
+            and self.n_hot > 0
+            and pos >= self.left_padding[0] + self._effective_local_n_sinks()
+        )
+        if defer_quant:
+            if pos - self._hot_sealed_end[0] >= self.n_hot:
+                self._flush_hot_to_quant(0)
+            self._write_bf16_window((0,), (pos,), (1,), k_in, v_in, already_rotated=already_rot)
+        else:
+            self._write_kv(self.k_buf, (0, slice(pos, pos + 1)), k_in[0], already_rotated=already_rot)
+            self._write_kv(self.v_buf, (0, slice(pos, pos + 1)), v_in[0], already_rotated=already_rot)
+            if self.has_bf16_window:
+                self._write_bf16_window((0,), (pos,), (1,), k_in, v_in, already_rotated=already_rot)
+            self._hot_sealed_end[0] = pos + 1
         if self._use_index_ring and self.index_tail_ring is not None:
             ring = self.index_tail_ring
             rpos = pos % ring
@@ -1120,7 +1513,7 @@ class BatchQSAKVCache:
                 raw = self.index_keys[:, rstart : rstart + ratio]
             else:
                 raw = self.index_keys[:, start:end]
-            if self.rope_offset_delta == 0:
+            if self.rope_offset_delta == 0 and self.shared_prefix_len == 0:
                 pos_blk = mx.array([[start]], dtype=mx.int32)
             else:
                 pos_blk = self._positions[0:1, start].transpose(1, 0)[..., None]
@@ -1162,8 +1555,17 @@ class BatchQSAKVCache:
         for s in slots:
             k = min(n, self.offsets[s])
             self.offsets[s] -= k
-            if self.offsets[s] <= self.left_padding[s]:
-                self._tail_floor[s] = self.left_padding[s]
+            new_off = self.offsets[s]
+            p = self.left_padding[s]
+            if new_off <= p:
+                self._tail_floor[s] = p
+            self._sink_valid_len[s] = min(self._sink_valid_len[s], max(new_off - p, 0))
+            self._hot_valid_end[s] = min(self._hot_valid_end[s], new_off)
+            self._hot_sealed_end[s] = min(self._hot_sealed_end[s], new_off)
+            if self._hot_valid_end[s] <= self._hot_valid_start[s]:
+                clamped = max(new_off, p)
+                self._hot_valid_start[s] = clamped
+                self._hot_valid_end[s] = clamped
             taken.append(k)
         if self._indexer_32b is not None:
             for s in slots:
@@ -1178,6 +1580,41 @@ class BatchQSAKVCache:
         if len(slots) == 1:
             return bank[slots[0] : slots[0] + 1, :end]
         return bank[mx.array(slots, dtype=mx.int32), :end]
+
+    def _select_rows_slice(self, bank, slots, start: int, end: int):
+        if slots == tuple(range(self.b_slots)):
+            return bank[:, start:end]
+        if len(slots) == 1:
+            return bank[slots[0] : slots[0] + 1, start:end]
+        return bank[mx.array(slots, dtype=mx.int32), start:end]
+
+    def _select_hot_bf16(
+        self,
+        bank: mx.array,
+        slots: Sequence[int],
+        h_lo: int,
+        h_hi: int,
+        *,
+        chronological: bool,
+    ) -> mx.array:
+        """Select `[len(slots), H_kv, h_hi - h_lo, D]` from ring buffer `bank` (`0`-copy when full & unordered)."""
+        n_ht = h_hi - h_lo
+        if not chronological and n_ht == self.n_hot:
+            sel = self._select_rows(bank, slots, self.n_hot)
+        else:
+            r_lo = h_lo % self.n_hot
+            r_hi = h_hi % self.n_hot
+            if r_lo < r_hi:
+                sel = self._select_rows_slice(bank, slots, r_lo, r_hi)
+            else:
+                cols = mx.remainder(mx.arange(h_lo, h_hi, dtype=mx.int32), self.n_hot)
+                if len(slots) == 1:
+                    sel = bank[slots[0] : slots[0] + 1, cols]
+                elif slots == tuple(range(self.b_slots)):
+                    sel = bank[:, cols]
+                else:
+                    sel = bank[mx.array(slots, dtype=mx.int32)[:, None], cols[None, :]]
+        return sel.transpose(0, 2, 1, 3)
 
 
 class QSAKVCache(BatchQSAKVCache):
@@ -1561,16 +1998,16 @@ class Qwen4SparseAttention(nn.Module):
 
     fuse = pack
 
-    def _sdpa(self, q, k, v, mask, cache=None):
+    def _sdpa(self, q, k, v, mask, cache=None, *, return_lse: bool = False, q_already_rotated: bool = False):
         if isinstance(k, tuple):
             kv_bits = getattr(cache, "kv_bits", 8)
             use_quarot = bool(getattr(cache, "use_quarot", False))
             q_in = (
                 get_hadamard_bank(self.head_dim).transform(q, inverse=False)
-                if use_quarot
+                if (use_quarot and not q_already_rotated)
                 else q
             )
-            out = fused_quantized_sdpa(
+            res = fused_quantized_sdpa(
                 q_in,
                 k,
                 v,
@@ -1580,10 +2017,16 @@ class Qwen4SparseAttention(nn.Module):
                 v_group_size=cache.group_size,
                 k_bits=kv_bits,
                 v_bits=kv_bits,
+                return_lse=return_lse,
             )
-            if use_quarot:
+            if return_lse:
+                return res
+            out = res
+            if use_quarot and not q_already_rotated:
                 out = get_hadamard_bank(self.head_dim).transform(out, inverse=True)
             return out
+        if return_lse:
+            return _bf16_sdpa_with_lse(q, k, v, scale=self.scale, mask=mask)
         if (
             self._force_fused
             and mx.default_device() == mx.gpu
@@ -1596,19 +2039,334 @@ class Qwen4SparseAttention(nn.Module):
             q, k, v, scale=self.scale, mask=mask
         )
 
+    def _attend_shared_prefix_dense(
+        self,
+        q_in: mx.array,
+        cache: BatchQSAKVCache,
+        mask_pre: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Zero-copy `B_kv == 1` dense attention over `cache._shared_prefix`, returning `(out, lse_log2)` in `q_in`'s basis."""
+        sp = cache._shared_prefix
+        assert sp is not None
+        l_sys = int(sp.positions.shape[1])
+        if l_sys <= 0:
+            b_sz, h_q, t_q, _ = map(int, q_in.shape)
+            return (
+                mx.zeros_like(q_in),
+                mx.full((b_sz, h_q, t_q, 1), -1e38, dtype=mx.float32),  # guard: allow-fp32
+            )
+        if not isinstance(sp.k, tuple):
+            return _bf16_sdpa_with_lse(
+                q_in,
+                sp.k.transpose(0, 2, 1, 3),
+                sp.v.transpose(0, 2, 1, 3),
+                scale=self.scale,
+                mask=mask_pre,
+            )
+        n_sk = int(sp.k_sink_bf16.shape[1]) if (sp.k_sink_bf16 is not None and sp.v_sink_bf16 is not None) else 0
+        n_ht = int(sp.k_hot_bf16.shape[1]) if (sp.k_hot_bf16 is not None and sp.v_hot_bf16 is not None) else 0
+        h_lo = max(n_sk, int(sp.hot_start_rel)) if n_ht > 0 else l_sys
+        h_hi = (int(sp.hot_start_rel) + n_ht) if n_ht > 0 else l_sys
+        eff_ht = max(0, h_hi - h_lo)
+        if h_hi != l_sys:
+            eff_ht = 0
+            h_lo = l_sys
+        n_mid = max(0, h_lo - n_sk)
+
+        if n_mid == 0 and (n_sk > 0 or eff_ht > 0):
+            k_parts = []
+            v_parts = []
+            if n_sk > 0:
+                assert sp.k_sink_bf16 is not None and sp.v_sink_bf16 is not None
+                k_parts.append(sp.k_sink_bf16[:, :n_sk])
+                v_parts.append(sp.v_sink_bf16[:, :n_sk])
+            if eff_ht > 0:
+                assert sp.k_hot_bf16 is not None and sp.v_hot_bf16 is not None
+                h_trim = n_ht - eff_ht
+                k_parts.append(sp.k_hot_bf16[:, h_trim:])
+                v_parts.append(sp.v_hot_bf16[:, h_trim:])
+            k_bf = (k_parts[0] if len(k_parts) == 1 else mx.concatenate(k_parts, axis=1)).transpose(0, 2, 1, 3)
+            v_bf = (v_parts[0] if len(v_parts) == 1 else mx.concatenate(v_parts, axis=1)).transpose(0, 2, 1, 3)
+            return _bf16_sdpa_with_lse(q_in, k_bf, v_bf, scale=self.scale, mask=mask_pre)
+
+        k_mid = _map_bank(sp.k, lambda bank: bank[:, n_sk:h_lo].transpose(0, 2, 1, 3))
+        v_mid = _map_bank(sp.v, lambda bank: bank[:, n_sk:h_lo].transpose(0, 2, 1, 3))
+        k_sk = sp.k_sink_bf16[:, :n_sk].transpose(0, 2, 1, 3) if n_sk > 0 else None  # type: ignore[index]
+        v_sk = sp.v_sink_bf16[:, :n_sk].transpose(0, 2, 1, 3) if n_sk > 0 else None  # type: ignore[index]
+        if eff_ht > 0:
+            assert sp.k_hot_bf16 is not None and sp.v_hot_bf16 is not None
+            h_trim = n_ht - eff_ht
+            k_ht = sp.k_hot_bf16[:, h_trim:].transpose(0, 2, 1, 3)
+            v_ht = sp.v_hot_bf16[:, h_trim:].transpose(0, 2, 1, 3)
+        else:
+            k_ht, v_ht = None, None
+        res = fused_quantized_sdpa(
+            q_in,
+            k_mid,
+            v_mid,
+            scale=self.scale,
+            mask=mask_pre,
+            k_group_size=cache.group_size,
+            v_group_size=cache.group_size,
+            k_bits=cache.kv_bits,
+            v_bits=cache.kv_bits,
+            k_sink_bf16=k_sk,
+            v_sink_bf16=v_sk,
+            k_hot_bf16=k_ht,
+            v_hot_bf16=v_ht,
+            return_lse=True,
+        )
+        assert isinstance(res, tuple)
+        return res
+
+    def _dense_quant_sdpa(
+        self,
+        q: mx.array,
+        cache: BatchQSAKVCache,
+        slots: Sequence[int],
+        key_len: int,
+        causal_mask: str | mx.array | None,
+        *,
+        starts: Sequence[int],
+        paddings: Sequence[int],
+        is_ragged: bool,
+        return_lse: bool = False,
+        q_already_rotated: bool = False,
+    ) -> mx.array | tuple[mx.array, mx.array]:
+        """Zero-full-dequant dense quantized SDPA with active rotated Sink8+Hot32 BF16 window (`fs-8pru`)."""
+        b_sz, h_q, t_q, d = map(int, q.shape)
+        use_quarot = bool(cache.use_quarot)
+        q_in = (
+            get_hadamard_bank(self.head_dim).transform(q, inverse=False)
+            if (use_quarot and not q_already_rotated)
+            else q
+        )
+        if key_len <= 0:
+            z_out = mx.zeros_like(q_in)
+            if return_lse:
+                return z_out, mx.full((b_sz, h_q, t_q, 1), -1e38, dtype=mx.float32)  # guard: allow-fp32
+            return z_out
+
+        sink_lens, hot_starts, hot_ends, any_win = cache._slot_bf16_window_bounds(slots, end=key_len)
+        if not any_win:
+            k_dense = _map_bank(cache.k_buf, lambda bank: cache._select_rows(bank, slots, key_len).transpose(0, 2, 1, 3))
+            v_dense = _map_bank(cache.v_buf, lambda bank: cache._select_rows(bank, slots, key_len).transpose(0, 2, 1, 3))
+            res = fused_quantized_sdpa(
+                q_in,
+                k_dense,
+                v_dense,
+                scale=self.scale,
+                mask=causal_mask,
+                k_group_size=cache.group_size,
+                v_group_size=cache.group_size,
+                k_bits=cache.kv_bits,
+                v_bits=cache.kv_bits,
+                return_lse=return_lse,
+            )
+            if return_lse:
+                return res
+            assert isinstance(res, mx.array)
+            return (
+                get_hadamard_bank(self.head_dim).transform(res, inverse=True)
+                if (use_quarot and not q_already_rotated)
+                else res
+            )
+
+        uniform_fast = (
+            not isinstance(causal_mask, mx.array)
+            and not any(paddings)
+            and not is_ragged
+            and min(starts) == max(starts)
+            and len(set(sink_lens)) == 1
+            and len(set(hot_starts)) == 1
+            and len(set(hot_ends)) == 1
+            and (hot_ends[0] == key_len or hot_ends[0] == hot_starts[0])
+        )
+        if uniform_fast:
+            n_sk = sink_lens[0]
+            h_lo = hot_starts[0] if hot_ends[0] == key_len else key_len
+            h_hi = key_len
+            n_ht = h_hi - h_lo
+            n_mid = h_lo - n_sk
+
+            k_sk = (
+                cache._select_rows(cache.k_sink_bf16, slots, n_sk).transpose(0, 2, 1, 3)
+                if (n_sk > 0 and cache.k_sink_bf16 is not None)
+                else None
+            )
+            v_sk = (
+                cache._select_rows(cache.v_sink_bf16, slots, n_sk).transpose(0, 2, 1, 3)
+                if (n_sk > 0 and cache.v_sink_bf16 is not None)
+                else None
+            )
+            k_ht = (
+                cache._select_hot_bf16(cache.k_hot_bf16, slots, h_lo, h_hi, chronological=(t_q > 1))
+                if (n_ht > 0 and cache.k_hot_bf16 is not None)
+                else None
+            )
+            v_ht = (
+                cache._select_hot_bf16(cache.v_hot_bf16, slots, h_lo, h_hi, chronological=(t_q > 1))
+                if (n_ht > 0 and cache.v_hot_bf16 is not None)
+                else None
+            )
+            if n_mid == 0:
+                k_parts = [p for p in (k_sk, k_ht) if p is not None]
+                v_parts = [p for p in (v_sk, v_ht) if p is not None]
+                k_bf = k_parts[0] if len(k_parts) == 1 else mx.concatenate(k_parts, axis=2)
+                v_bf = v_parts[0] if len(v_parts) == 1 else mx.concatenate(v_parts, axis=2)
+                if return_lse:
+                    return _bf16_sdpa_with_lse(q_in, k_bf, v_bf, scale=self.scale, mask=causal_mask)
+                out_bf = self._sdpa(q_in, k_bf, v_bf, causal_mask, None)
+                return (
+                    get_hadamard_bank(self.head_dim).transform(out_bf, inverse=True)
+                    if (use_quarot and not q_already_rotated)
+                    else out_bf
+                )
+
+            k_mid = _map_bank(
+                cache.k_buf,
+                lambda bank: cache._select_rows_slice(bank, slots, n_sk, h_lo).transpose(0, 2, 1, 3),
+            )
+            v_mid = _map_bank(
+                cache.v_buf,
+                lambda bank: cache._select_rows_slice(bank, slots, n_sk, h_lo).transpose(0, 2, 1, 3),
+            )
+            res = fused_quantized_sdpa(
+                q_in,
+                k_mid,
+                v_mid,
+                scale=self.scale,
+                mask=causal_mask,
+                k_group_size=cache.group_size,
+                v_group_size=cache.group_size,
+                k_bits=cache.kv_bits,
+                v_bits=cache.kv_bits,
+                k_sink_bf16=k_sk,
+                v_sink_bf16=v_sk,
+                k_hot_bf16=k_ht,
+                v_hot_bf16=v_ht,
+                return_lse=return_lse,
+            )
+            if return_lse:
+                return res
+            assert isinstance(res, mx.array)
+            return (
+                get_hadamard_bank(self.head_dim).transform(res, inverse=True)
+                if (use_quarot and not q_already_rotated)
+                else res
+            )
+
+        # General dense quantized path (padded, ragged, uneven, or explicit mask):
+        # 2-pass exact LSE merge between non-window packed Q4 bank and <=40-token BF16 Sink+Hot window (0 full dequant!).
+        keys_ax = _steps(key_len)[None, :]  # [1, key_len]
+        pad_arr = mx.array(paddings, dtype=mx.int32)[:, None]
+        sk_end_arr = pad_arr + mx.array(sink_lens, dtype=mx.int32)[:, None]
+        ht_lo_arr = mx.array(hot_starts, dtype=mx.int32)[:, None]
+        ht_hi_arr = mx.array(hot_ends, dtype=mx.int32)[:, None]
+        in_bf16 = ((keys_ax >= pad_arr) & (keys_ax < sk_end_arr)) | ((keys_ax >= ht_lo_arr) & (keys_ax < ht_hi_arr))
+
+        if isinstance(causal_mask, mx.array):
+            if causal_mask.dtype == mx.bool_:
+                q4_mask: str | mx.array | None = causal_mask & (~in_bf16[:, None, None, :])
+            else:
+                q4_mask = mx.where(~in_bf16[:, None, None, :], causal_mask, -mx.inf)
+        elif causal_mask == "causal" and t_q > 1:
+            q_idx = mx.arange(key_len - t_q, key_len, dtype=mx.int32)[:, None]
+            cb = _steps(key_len)[None, :] <= q_idx
+            q4_mask = cb[None, None, :, :] & (~in_bf16[:, None, None, :])
+        else:
+            q4_mask = ~in_bf16[:, None, None, :]
+
+        k_q4 = _map_bank(cache.k_buf, lambda bank: cache._select_rows(bank, slots, key_len).transpose(0, 2, 1, 3))
+        v_q4 = _map_bank(cache.v_buf, lambda bank: cache._select_rows(bank, slots, key_len).transpose(0, 2, 1, 3))
+        o_q, lse_q = fused_quantized_sdpa(
+            q_in,
+            k_q4,
+            v_q4,
+            scale=self.scale,
+            mask=q4_mask,
+            k_group_size=cache.group_size,
+            v_group_size=cache.group_size,
+            k_bits=cache.kv_bits,
+            v_bits=cache.kv_bits,
+            return_lse=True,
+        )
+
+        # Build compact per-row BF16 window bank (<= n_sinks + n_hot <= 40 tokens/row)
+        win_counts = [sk + (he - hs) for sk, hs, he in zip(sink_lens, hot_starts, hot_ends)]
+        max_win = max(win_counts)
+        pos_rows: list[list[int]] = []
+        val_rows: list[list[bool]] = []
+        k_win_rows: list[mx.array] = []
+        v_win_rows: list[mx.array] = []
+        for s, p_s, n_sk, h_lo, h_hi in zip(slots, paddings, sink_lens, hot_starts, hot_ends):
+            p_list: list[int] = []
+            k_r_parts: list[mx.array] = []
+            v_r_parts: list[mx.array] = []
+            if n_sk > 0 and cache.k_sink_bf16 is not None and cache.v_sink_bf16 is not None:
+                p_list.extend(range(p_s, p_s + n_sk))
+                k_r_parts.append(cache.k_sink_bf16[s, :n_sk])
+                v_r_parts.append(cache.v_sink_bf16[s, :n_sk])
+            if h_hi > h_lo and cache.k_hot_bf16 is not None and cache.v_hot_bf16 is not None:
+                p_list.extend(range(h_lo, h_hi))
+                h_cols = mx.remainder(mx.arange(h_lo, h_hi, dtype=mx.int32), cache.n_hot)
+                k_r_parts.append(cache.k_hot_bf16[s, h_cols])
+                v_r_parts.append(cache.v_hot_bf16[s, h_cols])
+            cur_w = len(p_list)
+            pad_w = max_win - cur_w
+            v_list = [True] * cur_w + [False] * pad_w
+            if pad_w > 0:
+                p_list.extend([0] * pad_w)
+                k_r_parts.append(mx.zeros((pad_w, self.n_kv_heads, self.head_dim), dtype=q_in.dtype))
+                v_r_parts.append(mx.zeros((pad_w, self.n_kv_heads, self.head_dim), dtype=q_in.dtype))
+            pos_rows.append(p_list)
+            val_rows.append(v_list)
+            k_win_rows.append(k_r_parts[0] if len(k_r_parts) == 1 else mx.concatenate(k_r_parts, axis=0))
+            v_win_rows.append(v_r_parts[0] if len(v_r_parts) == 1 else mx.concatenate(v_r_parts, axis=0))
+
+        k_win = mx.stack(k_win_rows, axis=0).transpose(0, 2, 1, 3)
+        v_win = mx.stack(v_win_rows, axis=0).transpose(0, 2, 1, 3)
+        pos_mx = mx.array(pos_rows, dtype=mx.int32)  # [B, max_win]
+        win_valid = mx.array(val_rows, dtype=mx.bool_)[:, None, None, :]  # [B, 1, 1, max_win]
+
+        if isinstance(causal_mask, mx.array):
+            cm = causal_mask
+            if int(cm.shape[0]) == 1 and b_sz > 1:
+                cm = mx.broadcast_to(cm, (b_sz, *cm.shape[1:]))
+            gathered_m = mx.take_along_axis(cm, pos_mx[:, None, None, :], axis=-1)
+            win_mask: mx.array = _boolean_and_external(win_valid, gathered_m)
+        elif causal_mask == "causal" and t_q > 1:
+            q_idx = mx.arange(key_len - t_q, key_len, dtype=mx.int32)[None, None, :, None]
+            win_mask = win_valid & (pos_mx[:, None, None, :] <= q_idx)
+        else:
+            win_mask = win_valid
+
+        o_bf, lse_bf = _bf16_sdpa_with_lse(q_in, k_win, v_win, scale=self.scale, mask=win_mask)
+        out = merge_attention_lse_log2(o_q, lse_q, o_bf, lse_bf, out_dtype=q_in.dtype)
+        if return_lse:
+            return out, _combine_lse_log2(lse_q, lse_bf)
+        return (
+            get_hadamard_bank(self.head_dim).transform(out, inverse=True)
+            if (use_quarot and not q_already_rotated)
+            else out
+        )
+
     def _masked_dense(self, q, k, v, selection, mask, cache, slots, *, padded=False):
         b, _, t, _ = q.shape
         qsa_mask = _boolean_and_external(selection.build_mask(), mask)
 
         if cache is not None and getattr(cache, "has_bf16_window", False) and isinstance(k, tuple):
-            k_bf, v_bf = cache.dequantize_slot_kv(slots, selection.key_len, include_shared_prefix=False)
-            output = self._sdpa(
+            output = self._dense_quant_sdpa(
                 q,
-                k_bf.transpose(0, 2, 1, 3),
-                v_bf.transpose(0, 2, 1, 3),
+                cache,
+                slots,
+                selection.key_len,
                 qsa_mask,
-                None,
+                starts=[0] * b,
+                paddings=[cache.left_padding[s] for s in slots],
+                is_ragged=False,
             )
+            assert isinstance(output, mx.array)
         else:
             def dense(bank):
                 selected = (
@@ -1626,14 +2384,113 @@ class Qwen4SparseAttention(nn.Module):
             output = mx.where(mx.any(valid, axis=-1, keepdims=True), output, 0)
         return output.transpose(0, 2, 1, 3).reshape(b, t, -1)
 
-    def _sparse(self, q, k, v, selection, mask, cache, slots):
+    def _sparse(
+        self,
+        q,
+        k,
+        v,
+        selection,
+        mask,
+        cache,
+        slots,
+        *,
+        return_lse: bool = False,
+        q_already_rotated: bool = False,
+        sp_override: QSASnapshot | None = None,
+    ):
         # Flatten the query positions into the batch so SDPA sees only their
         # own gathered keys. Chunking bounds the size of each gather.
         b, h, t, d = q.shape
         indices, valid = selection.indices()
-        rows = mx.array(slots if cache is not None else tuple(range(b)), dtype=mx.int32)
+        if sp_override is not None:
+            rows = mx.zeros((b,), dtype=mx.int32)
+        else:
+            rows = mx.array(slots if cache is not None else tuple(range(b)), dtype=mx.int32)
         length = indices.shape[-1]
+
+        is_quant = isinstance(k, tuple)
+        use_quarot = bool(is_quant and cache is not None and cache.use_quarot)
+        q_work = (
+            get_hadamard_bank(self.head_dim).transform(q, inverse=False)
+            if (use_quarot and not q_already_rotated)
+            else q
+        )
+
+        # Prepare rotated BF16 Sink+Hot window (<= 40 tokens/row) without full-bank dequantization!
+        use_win = False
+        n_sinks_cap = 0
+        n_hot_cap = 0
+        hot_is_ring = True
+        k_win: mx.array | None = None
+        v_win: mx.array | None = None
+        pad_3d: mx.array | None = None
+        sk_end_3d: mx.array | None = None
+        ht_lo_3d: mx.array | None = None
+        ht_hi_3d: mx.array | None = None
+
+        if is_quant and cache is not None:
+            if sp_override is not None:
+                n_sk_sp = (
+                    int(sp_override.k_sink_bf16.shape[1])
+                    if (sp_override.k_sink_bf16 is not None and sp_override.v_sink_bf16 is not None)
+                    else 0
+                )
+                n_ht_sp = (
+                    int(sp_override.k_hot_bf16.shape[1])
+                    if (sp_override.k_hot_bf16 is not None and sp_override.v_hot_bf16 is not None)
+                    else 0
+                )
+                if n_sk_sp > 0 or n_ht_sp > 0:
+                    use_win = True
+                    hot_is_ring = False
+                    n_sinks_cap = n_sk_sp
+                    n_hot_cap = n_ht_sp
+                    kp = []
+                    vp = []
+                    if n_sk_sp > 0:
+                        assert sp_override.k_sink_bf16 is not None and sp_override.v_sink_bf16 is not None
+                        kp.append(sp_override.k_sink_bf16)
+                        vp.append(sp_override.v_sink_bf16)
+                    if n_ht_sp > 0:
+                        assert sp_override.k_hot_bf16 is not None and sp_override.v_hot_bf16 is not None
+                        kp.append(sp_override.k_hot_bf16)
+                        vp.append(sp_override.v_hot_bf16)
+                    k_win = (kp[0] if len(kp) == 1 else mx.concatenate(kp, axis=1)).transpose(0, 2, 1, 3)
+                    v_win = (vp[0] if len(vp) == 1 else mx.concatenate(vp, axis=1)).transpose(0, 2, 1, 3)
+                    if b > 1:
+                        k_win = mx.broadcast_to(k_win, (b, *k_win.shape[1:]))
+                        v_win = mx.broadcast_to(v_win, (b, *v_win.shape[1:]))
+                    pad_3d = mx.zeros((b, 1, 1), dtype=mx.int32)
+                    sk_end_3d = mx.full((b, 1, 1), n_sk_sp, dtype=mx.int32)
+                    ht_lo_3d = mx.full((b, 1, 1), int(sp_override.hot_start_rel), dtype=mx.int32)
+                    ht_hi_3d = mx.full((b, 1, 1), int(sp_override.hot_start_rel) + n_ht_sp, dtype=mx.int32)
+            elif cache.has_bf16_window:
+                s_lens, h_starts, h_ends, any_win = cache._slot_bf16_window_bounds(slots, end=selection.key_len)
+                if any_win:
+                    use_win = True
+                    hot_is_ring = True
+                    n_sinks_cap = cache.n_sinks if (cache.k_sink_bf16 is not None and cache.n_sinks > 0) else 0
+                    n_hot_cap = cache.n_hot if (cache.k_hot_bf16 is not None and cache.n_hot > 0) else 0
+                    kp = []
+                    vp = []
+                    if n_sinks_cap > 0 and cache.k_sink_bf16 is not None and cache.v_sink_bf16 is not None:
+                        kp.append(cache._select_rows(cache.k_sink_bf16, slots, n_sinks_cap))
+                        vp.append(cache._select_rows(cache.v_sink_bf16, slots, n_sinks_cap))
+                    if n_hot_cap > 0 and cache.k_hot_bf16 is not None and cache.v_hot_bf16 is not None:
+                        kp.append(cache._select_rows(cache.k_hot_bf16, slots, n_hot_cap))
+                        vp.append(cache._select_rows(cache.v_hot_bf16, slots, n_hot_cap))
+                    k_win = (kp[0] if len(kp) == 1 else mx.concatenate(kp, axis=1)).transpose(0, 2, 1, 3)
+                    v_win = (vp[0] if len(vp) == 1 else mx.concatenate(vp, axis=1)).transpose(0, 2, 1, 3)
+                    p_list = [cache.left_padding[s] for s in slots]
+                    pad_3d = mx.array(p_list, dtype=mx.int32)[:, None, None]
+                    sk_end_3d = mx.array([p + sk for p, sk in zip(p_list, s_lens)], dtype=mx.int32)[:, None, None]
+                    ht_lo_3d = mx.array(h_starts, dtype=mx.int32)[:, None, None]
+                    ht_hi_3d = mx.array(h_ends, dtype=mx.int32)[:, None, None]
+
+        n_win = n_sinks_cap + n_hot_cap
+        n_rep = h // self.n_kv_heads
         outputs = []
+        lses = []
         for start in range(0, t, self.gather_chunk_size):
             stop = min(t, start + self.gather_chunk_size)
             width = stop - start
@@ -1653,11 +2510,125 @@ class Qwen4SparseAttention(nn.Module):
                 ).transpose(0, 2, 1, 3)
 
             query = (
-                q[:, :, start:stop].transpose(0, 2, 1, 3).reshape(b * width, h, 1, d)
+                q_work[:, :, start:stop].transpose(0, 2, 1, 3).reshape(b * width, h, 1, d)
             )
-            output = self._sdpa(
-                query, _map_bank(k, gather), _map_bank(v, gather), allowed, cache
-            )
+            if use_win and k_win is not None and v_win is not None:
+                assert cache is not None and pad_3d is not None and sk_end_3d is not None
+                assert ht_lo_3d is not None and ht_hi_3d is not None
+                is_sink = (idx >= pad_3d) & (idx < sk_end_3d) if n_sinks_cap > 0 else mx.zeros(idx.shape, dtype=mx.bool_)
+                is_hot = (
+                    (~is_sink) & (idx >= ht_lo_3d) & (idx < ht_hi_3d)
+                    if n_hot_cap > 0
+                    else mx.zeros(idx.shape, dtype=mx.bool_)
+                )
+                is_bf16 = is_sink | is_hot
+                if hot_is_ring:
+                    hot_col = n_sinks_cap + mx.remainder(mx.maximum(idx, 0), max(n_hot_cap, 1))
+                else:
+                    hot_col = n_sinks_cap + mx.clip(idx - ht_lo_3d, 0, max(n_hot_cap - 1, 0))
+                sink_col = mx.clip(idx - pad_3d, 0, max(n_sinks_cap - 1, 0))
+                win_col = mx.where(
+                    is_sink,
+                    sink_col,
+                    mx.where(is_hot, hot_col, mx.array(0, dtype=mx.int32)),
+                )
+
+                bw = b * width
+                is_bf16_flat = is_bf16.reshape(bw, 1, 1, length)
+                win_col_flat = win_col.reshape(bw, 1, 1, length)
+
+                kq = _map_bank(k, gather)
+                vq = _map_bank(v, gather)
+                q_scaled = query * mx.array(self.scale, dtype=query.dtype)
+                if n_rep > 1:
+                    q_gqa = q_scaled.reshape(bw, self.n_kv_heads, n_rep, 1, d)
+                    kq_e = tuple(mx.expand_dims(part, axis=2) for part in kq)
+                    vq_e = tuple(mx.expand_dims(part, axis=2) for part in vq)
+                else:
+                    q_gqa = q_scaled
+                    kq_e, vq_e = kq, vq
+                scores_q = mx.quantized_matmul(
+                    q_gqa,
+                    kq_e[0],
+                    kq_e[1],
+                    kq_e[2],
+                    transpose=True,
+                    group_size=cache.group_size,
+                    bits=cache.kv_bits,
+                ).reshape(bw, h, 1, length)
+
+                # <= 40-token BF16 score projection
+                q_ch_s = q_work[:, :, start:stop] * mx.array(self.scale, dtype=q_work.dtype)
+                if n_rep > 1:
+                    s_win = mx.matmul(
+                        q_ch_s.reshape(b, self.n_kv_heads, n_rep, width, d),
+                        k_win[:, :, None, :, :].swapaxes(-1, -2),
+                    ).reshape(b, h, width, n_win)
+                else:
+                    s_win = mx.matmul(q_ch_s, k_win.swapaxes(-1, -2))
+                s_win_flat = s_win.transpose(0, 2, 1, 3).reshape(bw, h, 1, n_win)
+                scores_bf = mx.take_along_axis(s_win_flat, win_col_flat, axis=-1)
+                scores = mx.where(is_bf16_flat, scores_bf, scores_q)
+
+                if allowed.dtype == mx.bool_:
+                    valid_bool = allowed
+                else:
+                    valid_bool = allowed > -mx.inf
+                    scores = scores + mx.where(valid_bool, allowed.astype(scores.dtype), mx.array(0.0, dtype=scores.dtype))
+
+                probs, lse_ch = _scores_softmax_and_lse(scores, valid_bool=valid_bool, out_dtype=query.dtype)
+                probs_q = mx.where(is_bf16_flat, mx.array(0.0, dtype=probs.dtype), probs)
+                probs_q_gqa = probs_q.reshape(bw, self.n_kv_heads, n_rep, 1, length) if n_rep > 1 else probs_q
+                out_q = mx.quantized_matmul(
+                    probs_q_gqa,
+                    vq_e[0],
+                    vq_e[1],
+                    vq_e[2],
+                    transpose=False,
+                    group_size=cache.group_size,
+                    bits=cache.kv_bits,
+                ).reshape(bw, h, 1, d)
+
+                valid_bf = is_bf16_flat & valid_bool
+                safe_col = mx.where(valid_bf, win_col_flat, mx.array(n_win, dtype=mx.int32))
+                probs_bf = mx.where(valid_bf, probs, mx.array(0.0, dtype=probs.dtype))
+                probs_win = mx.zeros((bw, h, 1, n_win + 1), dtype=probs.dtype)
+                probs_win = mx.put_along_axis(
+                    probs_win,
+                    mx.broadcast_to(safe_col, probs.shape),
+                    probs_bf,
+                    axis=-1,
+                )[..., :n_win]
+                v_win_bw = mx.broadcast_to(
+                    v_win[:, None, :, :, :], (b, width, self.n_kv_heads, n_win, d)
+                ).reshape(bw, self.n_kv_heads, n_win, d)
+                if n_rep > 1:
+                    out_bf = mx.matmul(
+                        probs_win.reshape(bw, self.n_kv_heads, n_rep, 1, n_win),
+                        v_win_bw[:, :, None, :, :],
+                    ).reshape(bw, h, 1, d)
+                else:
+                    out_bf = mx.matmul(probs_win, v_win_bw)
+                output = out_q + out_bf
+                if return_lse:
+                    lses.append(lse_ch.reshape(b, width, h, 1).transpose(0, 2, 1, 3))
+            else:
+                res_ch = self._sdpa(
+                    query,
+                    _map_bank(k, gather),
+                    _map_bank(v, gather),
+                    allowed,
+                    cache,
+                    return_lse=return_lse,
+                    q_already_rotated=True,
+                )
+                if return_lse:
+                    assert isinstance(res_ch, tuple)
+                    output, lse_ch = res_ch
+                    lses.append(lse_ch.reshape(b, width, h, 1).transpose(0, 2, 1, 3))
+                else:
+                    assert isinstance(res_ch, mx.array)
+                    output = res_ch
             any_allowed = mx.any(
                 allowed if allowed.dtype == mx.bool_ else allowed > -mx.inf,
                 axis=-1,
@@ -1665,7 +2636,14 @@ class Qwen4SparseAttention(nn.Module):
             )
             output = mx.where(any_allowed, output, 0)
             outputs.append(output.reshape(b, width, h, d))
-        return mx.concatenate(outputs, axis=1).reshape(b, t, h * d)
+        out_cat = mx.concatenate(outputs, axis=1)
+        if return_lse:
+            out_4d = out_cat.transpose(0, 2, 1, 3)
+            lse_4d = mx.concatenate(lses, axis=2)
+            return out_4d, lse_4d
+        if use_quarot and not q_already_rotated:
+            out_cat = get_hadamard_bank(self.head_dim).transform(out_cat, inverse=True)
+        return out_cat.reshape(b, t, h * d)
 
     def _can_fast_b1(
         self, x, mask, cache, position_ids, slot_ids, active_mask, valid_lengths=None
@@ -1680,6 +2658,7 @@ class Qwen4SparseAttention(nn.Module):
             and valid_lengths is None
             and cache is not None
             and cache.b_slots == 1
+            and cache.shared_prefix_len == 0
             and cache.kv_mode in ("bf16", "q8", "q4_quarot")
             and cache.dtype == mx.bfloat16
             and not cache.left_padding[0]
@@ -1796,6 +2775,19 @@ class Qwen4SparseAttention(nn.Module):
                 group_size=cache.group_size,
             ):
                 z0 = _zero_u32()
+                win_kw: dict[str, Any] = {}
+                if is_quant and cache.has_bf16_window:
+                    s_lens, h_starts, h_ends, any_win = cache._slot_bf16_window_bounds((0,), end=key_len)
+                    if any_win:
+                        win_kw = {
+                            "k_sink_bf16": cache.k_sink_bf16,
+                            "v_sink_bf16": cache.v_sink_bf16,
+                            "k_hot_bf16": cache.k_hot_bf16,
+                            "v_hot_bf16": cache.v_hot_bf16,
+                            "sink_lens": _cached_u32_1(s_lens[0]),
+                            "hot_starts": mx.array(h_starts, dtype=mx.uint32),
+                            "hot_ends": mx.array(h_ends, dtype=mx.uint32),
+                        }
                 output = sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
                     mx.contiguous(q).reshape(1, self.n_heads, self.head_dim),
                     cache.k_buf,
@@ -1809,11 +2801,25 @@ class Qwen4SparseAttention(nn.Module):
                     ratio=ratio,
                     num_splits=8,
                     use_quarot=cache.use_quarot,
+                    **win_kw,
                 ).reshape(1, 1, self.n_heads * self.head_dim)
             else:
                 output = self._sparse(
                     q, cache.k_buf, cache.v_buf, selection, None, cache, (0,)
                 )
+        elif is_quant and cache.has_bf16_window:
+            output = self._dense_quant_sdpa(
+                q,
+                cache,
+                (0,),
+                key_len,
+                None,
+                starts=(pos,),
+                paddings=(0,),
+                is_ragged=False,
+            )
+            assert isinstance(output, mx.array)
+            output = output.reshape(1, 1, 4096)
         else:
             k_dense = _map_bank(
                 cache.k_buf, lambda bank: bank[:, :key_len].transpose(0, 2, 1, 3)
@@ -1902,6 +2908,7 @@ class Qwen4SparseAttention(nn.Module):
         is_ragged = any(val != t for val in eff_lengths)
         starts = [0] * b if cache is None else [cache.offsets[s] for s in slots]
         padding = [0] * b if cache is None else [cache.left_padding[s] for s in slots]
+        pre_len = 0 if cache is None else cache.shared_prefix_len
         row_ends = [start + val for start, val in zip(starts, eff_lengths)]
         key_len = max(row_ends)
         pad = mx.array(padding, dtype=mx.int32)
@@ -1912,12 +2919,12 @@ class Qwen4SparseAttention(nn.Module):
             else 0
         )
         positions = (
-            mx.maximum(columns - pad[:, None] + rope_delta, 0)
+            mx.maximum(columns - pad[:, None] + pre_len + rope_delta, 0)
             if position_ids is None
             else _position_ids(position_ids, b, t)
         )
         if mask is not None:
-            mask = mask[..., :key_len]
+            mask = mask[..., : pre_len + key_len]
 
         projected = _project(x, self._projections(), self._packed, exact=exact)
         if (
@@ -1962,19 +2969,22 @@ class Qwen4SparseAttention(nn.Module):
         v = projected["v"].reshape(k.shape)
         iq, ik = self.indexer.unpack(projected["index"])
         ratio = self.indexer.compress_ratio
-        row_complete = [
+        pre_comp = pre_len // ratio
+        row_local_complete = [
             max(end - p, 0) // ratio for end, p in zip(row_ends, padding)
         ]
-        if exact and b == 1 and t > 1 and cache is not None and not is_ragged:
+        row_complete = [pre_comp + c for c in row_local_complete]
+        if exact and b == 1 and t > 1 and cache is not None and not is_ragged and pre_len == 0:
             if cache.compress_ratio != ratio:
                 raise ValueError("QSA cache compression ratio differs from the indexer")
             # Append all T keys/values and newly completed pooled blocks once (0.0 ULP
             # identical to per-token appends). When all T verify rows are strictly in the
-            # sparse QSA regime (`comp_0 > block_topk`, unmasked, unpadded, GQA-8 D=256 R=4
-            # on Metal GPU), collapse T serial select+gather launches into ONE batched
-            # `select`/`select_32b` + ONE `fs-appn` GQA-8 `indexed_prefill` dispatch (`fs-zswe`).
-            # Dense (`comp_0 <= block_topk`), boundary-crossing, masked, padded, CPU, and
-            # non-GQA-8 shapes stay on the ordered singleton loop.
+            # sparse QSA regime (`comp_0 > block_topk`, unmasked, unpadded, non-windowed,
+            # GQA-8 D=256 R=4 on Metal GPU), collapse T serial select+gather launches into
+            # ONE batched `select`/`select_32b` + ONE `fs-appn` GQA-8 `indexed_prefill`
+            # dispatch (`fs-zswe`). Dense (`comp_0 <= block_topk`), boundary-crossing,
+            # masked, padded, BF16-windowed (`fs-8pru`), CPU, and non-GQA-8 shapes stay
+            # on the ordered singleton loop to preserve 0.0 ULP identity.
             slot_tuple = (slots[0],)
             slot_pad = padding[0]
             slot_pad_arr = mx.array([slot_pad], dtype=mx.int32)
@@ -2002,6 +3012,7 @@ class Qwen4SparseAttention(nn.Module):
                 isinstance(cache.v_buf, tuple)
                 and cache.group_size == 64
                 and cache.kv_bits in (4, 8)
+                and not cache.has_bf16_window
             )
             if (
                 comp_0 > self.indexer.block_topk
@@ -2080,14 +3091,6 @@ class Qwen4SparseAttention(nn.Module):
                         else mask[:, :, j : j + 1, :end_j]
                     )
                     if comp_j <= self.indexer.block_topk:
-                        k_dense = _map_bank(
-                            cache.k_buf,
-                            lambda bank: cache._select_rows(bank, slot_tuple, end_j).transpose(0, 2, 1, 3),
-                        )
-                        v_dense = _map_bank(
-                            cache.v_buf,
-                            lambda bank: cache._select_rows(bank, slot_tuple, end_j).transpose(0, 2, 1, 3),
-                        )
                         if mask_j is None and slot_pad == 0:
                             causal_j = None
                         else:
@@ -2096,7 +3099,28 @@ class Qwen4SparseAttention(nn.Module):
                                 keys_ax <= col_j[..., None]
                             )
                             causal_j = _boolean_and_external(valid_j[:, None], mask_j)
-                        out_j = self._sdpa(q_j, k_dense, v_dense, causal_j, cache)
+                        if is_quant_bank and cache.has_bf16_window:
+                            out_j = self._dense_quant_sdpa(
+                                q_j,
+                                cache,
+                                slot_tuple,
+                                end_j,
+                                causal_j,
+                                starts=(start_0 + j,),
+                                paddings=(slot_pad,),
+                                is_ragged=False,
+                            )
+                            assert isinstance(out_j, mx.array)
+                        else:
+                            k_dense = _map_bank(
+                                cache.k_buf,
+                                lambda bank: cache._select_rows(bank, slot_tuple, end_j).transpose(0, 2, 1, 3),
+                            )
+                            v_dense = _map_bank(
+                                cache.v_buf,
+                                lambda bank: cache._select_rows(bank, slot_tuple, end_j).transpose(0, 2, 1, 3),
+                            )
+                            out_j = self._sdpa(q_j, k_dense, v_dense, causal_j, cache)
                         if isinstance(causal_j, mx.array):
                             valid_m = (
                                 causal_j if causal_j.dtype == mx.bool_ else causal_j > -mx.inf
@@ -2133,7 +3157,7 @@ class Qwen4SparseAttention(nn.Module):
                                 iq_j, pooled_j, pos_j, ends_j, slot_pad_arr, end_j
                             )
                         if (
-                            not isinstance(cache.k_buf, tuple)
+                            not is_quant_bank
                             and end_j <= _MASKED_SDPA_MAX_KEYS
                         ):
                             out_j = self._masked_dense(
@@ -2148,7 +3172,7 @@ class Qwen4SparseAttention(nn.Module):
                             )
                         elif (
                             mask_j is None
-                            and not isinstance(cache.k_buf, tuple)
+                            and not is_quant_bank
                             and can_use_qsa_zero_copy_block_gather(
                                 q_j, cache.k_buf, cache.v_buf, sel_j.blocks, ratio=ratio
                             )
@@ -2167,7 +3191,7 @@ class Qwen4SparseAttention(nn.Module):
                             ).reshape(1, 1, self.n_heads * self.head_dim)
                         elif (
                             mask_j is None
-                            and isinstance(cache.k_buf, tuple)
+                            and is_quant_bank
                             and can_use_qsa_zero_copy_block_gather_batched(
                                 q_j,
                                 cache.k_buf,
@@ -2177,6 +3201,19 @@ class Qwen4SparseAttention(nn.Module):
                                 group_size=cache.group_size,
                             )
                         ):
+                            win_kw_j: dict[str, Any] = {}
+                            if cache.has_bf16_window:
+                                s_l, h_s, h_e, any_w = cache._slot_bf16_window_bounds(slot_tuple, end=end_j)
+                                if any_w:
+                                    win_kw_j = {
+                                        "k_sink_bf16": cache.k_sink_bf16,
+                                        "v_sink_bf16": cache.v_sink_bf16,
+                                        "k_hot_bf16": cache.k_hot_bf16,
+                                        "v_hot_bf16": cache.v_hot_bf16,
+                                        "sink_lens": mx.array(s_l, dtype=mx.uint32),
+                                        "hot_starts": mx.array(h_s, dtype=mx.uint32),
+                                        "hot_ends": mx.array(h_e, dtype=mx.uint32),
+                                    }
                             out_j = sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
                                 mx.contiguous(q_j).reshape(1, self.n_heads, self.head_dim),
                                 cache.k_buf,
@@ -2190,6 +3227,7 @@ class Qwen4SparseAttention(nn.Module):
                                 ratio=ratio,
                                 num_splits=8,
                                 use_quarot=cache.use_quarot,
+                                **win_kw_j,
                             ).reshape(1, 1, self.n_heads * self.head_dim)
                         else:
                             out_j = self._sparse(
@@ -2219,7 +3257,7 @@ class Qwen4SparseAttention(nn.Module):
         if cache is not None:
             if cache.compress_ratio != ratio:
                 raise ValueError("QSA cache compression ratio differs from the indexer")
-            if fast_b1 and not is_ragged and not padding[0]:
+            if fast_b1 and not is_ragged and not padding[0] and pre_len == 0:
                 cache.append_b1(k, v, ik, self.indexer)
             else:
                 cache.append(
@@ -2243,13 +3281,15 @@ class Qwen4SparseAttention(nn.Module):
 
         def _slice_mask(sub_idx, sub_key_len):
             if mask is None:
-                return None
+                return None, None
             m_sub = (
                 mask[mx.array(sub_idx, dtype=mx.int32)]
                 if len(sub_idx) != b and mask.shape[0] != 1
                 else mask
             )
-            return m_sub[..., :sub_key_len]
+            if pre_len > 0:
+                return m_sub[..., :pre_len], m_sub[..., pre_len : pre_len + sub_key_len]
+            return None, m_sub[..., :sub_key_len]
 
         def _run_dense(sub_idx):
             all_rows = len(sub_idx) == b
@@ -2263,8 +3303,9 @@ class Qwen4SparseAttention(nn.Module):
             sub_q = q if all_rows else q[rows_mx]
             sub_cols = columns if all_rows else columns[rows_mx]
             sub_pad = pad if all_rows else pad[rows_mx]
-            sub_mask = _slice_mask(sub_idx, sub_key_len)
+            sub_mask_pre, sub_mask = _slice_mask(sub_idx, sub_key_len)
             sub_ragged = any(val != t for val in sub_lens)
+            is_quant_d = isinstance(k, tuple)
 
             def dense(bank):
                 if cache is None:
@@ -2290,9 +3331,54 @@ class Qwen4SparseAttention(nn.Module):
                     q_valid = _steps(t)[None, :] < mx.array(sub_lens, dtype=mx.int32)[:, None]
                     valid = valid & q_valid[..., None]
                 causal = _boolean_and_external(valid[:, None], sub_mask)
-            out_sub = self._sdpa(
-                sub_q, _map_bank(k, dense), _map_bank(v, dense), causal, cache
-            )
+
+            if cache is not None and pre_len > 0:
+                use_qr = bool(is_quant_d and cache.use_quarot)
+                q_work = get_hadamard_bank(self.head_dim).transform(sub_q, inverse=False) if use_qr else sub_q
+                o_pre, lse_pre = self._attend_shared_prefix_dense(q_work, cache, mask_pre=sub_mask_pre)
+                if is_quant_d:
+                    loc_res = self._dense_quant_sdpa(
+                        q_work,
+                        cache,
+                        sub_slots,
+                        sub_key_len,
+                        causal,
+                        starts=sub_starts,
+                        paddings=sub_pad_list,
+                        is_ragged=sub_ragged,
+                        return_lse=True,
+                        q_already_rotated=True,
+                    )
+                    assert isinstance(loc_res, tuple)
+                    o_loc, lse_loc = loc_res
+                else:
+                    o_loc, lse_loc = _bf16_sdpa_with_lse(
+                        q_work, _map_bank(k, dense), _map_bank(v, dense), scale=self.scale, mask=causal
+                    )
+                out_sub = merge_attention_lse_log2(o_pre, lse_pre, o_loc, lse_loc, out_dtype=sub_q.dtype)
+                if use_qr:
+                    out_sub = get_hadamard_bank(self.head_dim).transform(out_sub, inverse=True)
+                if sub_ragged:
+                    q_v = (_steps(t)[None, :] < mx.array(sub_lens, dtype=mx.int32)[:, None])[:, None, :, None]
+                    out_sub = mx.where(q_v, out_sub, 0)
+                return out_sub.transpose(0, 2, 1, 3).reshape(sub_b, t, -1)
+
+            if cache is not None and is_quant_d and cache.has_bf16_window:
+                out_sub = self._dense_quant_sdpa(
+                    sub_q,
+                    cache,
+                    sub_slots,
+                    sub_key_len,
+                    causal,
+                    starts=sub_starts,
+                    paddings=sub_pad_list,
+                    is_ragged=sub_ragged,
+                )
+                assert isinstance(out_sub, mx.array)
+            else:
+                out_sub = self._sdpa(
+                    sub_q, _map_bank(k, dense), _map_bank(v, dense), causal, cache
+                )
             if isinstance(causal, mx.array):
                 valid = causal if causal.dtype == mx.bool_ else causal > -mx.inf
                 out_sub = mx.where(mx.any(valid, axis=-1, keepdims=True), out_sub, 0)
@@ -2301,10 +3387,12 @@ class Qwen4SparseAttention(nn.Module):
         def _run_sparse(sub_idx):
             all_rows = len(sub_idx) == b
             rows_mx = None if all_rows else mx.array(sub_idx, dtype=mx.int32)
+            sub_b = len(sub_idx)
             sub_slots = slots if all_rows else tuple(slots[i] for i in sub_idx)
             sub_pad_list = [padding[i] for i in sub_idx]
             sub_lens = [eff_lengths[i] for i in sub_idx]
             sub_ends_list = [row_ends[i] for i in sub_idx]
+            sub_local_complete = max(row_local_complete[i] for i in sub_idx)
             sub_complete = max(row_complete[i] for i in sub_idx)
             sub_key_len = max(sub_ends_list)
             sub_q = q if all_rows else q[rows_mx]
@@ -2313,13 +3401,96 @@ class Qwen4SparseAttention(nn.Module):
             sub_pos = positions if all_rows else positions[..., rows_mx, :]
             sub_cols = columns if all_rows else columns[rows_mx]
             sub_pad = pad if all_rows else pad[rows_mx]
-            sub_mask = _slice_mask(sub_idx, sub_key_len)
+            sub_mask_pre, sub_mask = _slice_mask(sub_idx, sub_key_len)
             sub_ragged = any(val != t for val in sub_lens)
             sub_ends = sub_cols + 1
             if sub_ragged:
                 sub_ends = mx.minimum(
                     sub_ends, mx.array(sub_ends_list, dtype=mx.int32)[:, None]
                 )
+            is_quant_bank = isinstance(k, tuple)
+
+            if cache is not None and pre_len > 0:
+                sp = cache._shared_prefix
+                assert sp is not None
+                if pre_len % ratio != 0:
+                    raise ValueError(
+                        f"Sparse QSA with attached shared prefix requires shared_prefix_len ({pre_len}) divisible by compress_ratio ({ratio})"
+                    )
+                pool_pre = mx.broadcast_to(sp.pooled_keys, (sub_b, pre_comp, cache.index_head_dim))
+                if sub_local_complete > 0:
+                    pool_loc = cache._select_rows(
+                        cache._ensure_pooled_bf16(self.indexer), sub_slots, sub_local_complete
+                    )
+                    pool_all = mx.concatenate([pool_pre, pool_loc], axis=1)
+                else:
+                    pool_all = pool_pre
+                tot_ends = sub_ends + pre_len
+                sel_all = self.indexer.select(
+                    sub_iq, pool_all, sub_pos, tot_ends, sub_pad, pre_len + sub_key_len
+                )
+                pre_blks = mx.where(
+                    (sel_all.blocks >= 0) & (sel_all.blocks < pre_comp),
+                    sel_all.blocks,
+                    mx.array(-1, dtype=mx.int32),
+                )
+                loc_blks = mx.where(
+                    sel_all.blocks >= pre_comp,
+                    sel_all.blocks - pre_comp,
+                    mx.array(-1, dtype=mx.int32),
+                )
+                zeros_b = mx.zeros((sub_b,), dtype=mx.int32)
+                pre_sel = QSASelection(
+                    pre_blks,
+                    mx.full((sub_b, t), pre_comp, dtype=mx.int32),
+                    mx.full((sub_b, t), pre_len, dtype=mx.int32),
+                    zeros_b,
+                    ratio,
+                    pre_len,
+                )
+                loc_comp_arr = mx.maximum(sub_ends - sub_pad[:, None], 0) // ratio
+                loc_sel = QSASelection(
+                    loc_blks,
+                    loc_comp_arr,
+                    sub_ends,
+                    sub_pad,
+                    ratio,
+                    sub_key_len,
+                )
+                use_qr = bool(is_quant_bank and cache.use_quarot)
+                q_work = get_hadamard_bank(self.head_dim).transform(sub_q, inverse=False) if use_qr else sub_q
+                o_pre, lse_pre = self._sparse(
+                    q_work,
+                    sp.k,
+                    sp.v,
+                    pre_sel,
+                    sub_mask_pre,
+                    cache,
+                    (0,) * sub_b,
+                    return_lse=True,
+                    q_already_rotated=True,
+                    sp_override=sp,
+                )
+                o_loc, lse_loc = self._sparse(
+                    q_work,
+                    k,
+                    v,
+                    loc_sel,
+                    sub_mask,
+                    cache,
+                    sub_slots,
+                    return_lse=True,
+                    q_already_rotated=True,
+                )
+                out_4d = merge_attention_lse_log2(o_pre, lse_pre, o_loc, lse_loc, out_dtype=sub_q.dtype)
+                if use_qr:
+                    out_4d = get_hadamard_bank(self.head_dim).transform(out_4d, inverse=True)
+                out_sub = out_4d.transpose(0, 2, 1, 3).reshape(sub_b, t, -1)
+                if sub_ragged:
+                    q_valid = _steps(t)[None, :] < mx.array(sub_lens, dtype=mx.int32)[:, None]
+                    out_sub = mx.where(q_valid[..., None], out_sub, 0)
+                return out_sub
+
             sub_row_complete = [row_complete[i] for i in sub_idx]
             if (
                 cache is not None
@@ -2356,7 +3527,6 @@ class Qwen4SparseAttention(nn.Module):
                 selection = self.indexer.select(
                     sub_iq, pooled, sub_pos, sub_ends, sub_pad, sub_key_len
                 )
-            is_quant_bank = isinstance(k, tuple)
             kv_dtype = k[1].dtype if is_quant_bank else k.dtype
             v_dtype = v[1].dtype if isinstance(v, tuple) else v.dtype
             indexed_quant_ok = (not is_quant_bank) or (
@@ -2403,6 +3573,19 @@ class Qwen4SparseAttention(nn.Module):
                     if (cache is not None or all_rows)
                     else _map_bank(v, lambda bank: bank[rows_mx, :sub_key_len])
                 )
+                ip_win_kw: dict[str, Any] = {}
+                if is_quant_bank and cache is not None and cache.has_bf16_window:
+                    s_l, h_s, h_e, any_w = cache._slot_bf16_window_bounds(sub_slots, end=sub_key_len)
+                    if any_w:
+                        ip_win_kw = {
+                            "k_sink_bf16": cache.k_sink_bf16,
+                            "v_sink_bf16": cache.v_sink_bf16,
+                            "k_hot_bf16": cache.k_hot_bf16,
+                            "v_hot_bf16": cache.v_hot_bf16,
+                            "sink_lens": mx.array(s_l, dtype=mx.int32),
+                            "hot_starts": mx.array(h_s, dtype=mx.int32),
+                            "hot_ends": mx.array(h_e, dtype=mx.int32),
+                        }
                 out_sub = indexed_prefill(
                     sub_q,
                     k_src,
@@ -2414,6 +3597,7 @@ class Qwen4SparseAttention(nn.Module):
                     selection,
                     bits=cache.kv_bits if (is_quant_bank and cache is not None) else None,
                     use_quarot=bool(cache.use_quarot) if (is_quant_bank and cache is not None) else False,
+                    **ip_win_kw,
                 )
             elif (
                 t == 1
@@ -2453,11 +3637,23 @@ class Qwen4SparseAttention(nn.Module):
                     group_size=cache.group_size,
                 )
             ):
-                sub_b = len(sub_idx)
                 tail_starts = [
                     sub_pad_list[i] + ((sub_ends_list[i] - sub_pad_list[i]) // ratio) * ratio
                     for i in range(sub_b)
                 ]
+                sp_win_kw: dict[str, Any] = {}
+                if is_quant_bank and cache.has_bf16_window:
+                    s_l, h_s, h_e, any_w = cache._slot_bf16_window_bounds(sub_slots, end=sub_key_len)
+                    if any_w:
+                        sp_win_kw = {
+                            "k_sink_bf16": cache.k_sink_bf16,
+                            "v_sink_bf16": cache.v_sink_bf16,
+                            "k_hot_bf16": cache.k_hot_bf16,
+                            "v_hot_bf16": cache.v_hot_bf16,
+                            "sink_lens": mx.array(s_l, dtype=mx.uint32),
+                            "hot_starts": mx.array(h_s, dtype=mx.uint32),
+                            "hot_ends": mx.array(h_e, dtype=mx.uint32),
+                        }
                 out_sub = sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
                     mx.contiguous(sub_q).reshape(sub_b, self.n_heads, self.head_dim),
                     k,
@@ -2471,6 +3667,7 @@ class Qwen4SparseAttention(nn.Module):
                     ratio=ratio,
                     num_splits=8,
                     use_quarot=cache.use_quarot,
+                    **sp_win_kw,
                 ).reshape(sub_b, 1, self.n_heads * self.head_dim)
             else:
                 k_src = k if (cache is not None or all_rows) else _map_bank(k, lambda bank: bank[rows_mx, :sub_key_len])

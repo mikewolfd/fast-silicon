@@ -3911,3 +3911,204 @@ def test_in_domain_decision_loader_rejects_bad_score_joins_and_missing_source(tm
     no_source.write_text(json.dumps(row) + "\n")
     with pytest.raises(ValueError, match="source ID"):
         app.load_split(no_source, labels)
+
+
+def test_public_baselines_preserves_roofline_bw_warnings_and_working_set_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import warnings
+    from fast_shared.bench import SUSPECT_DCE_OR_CACHE_HIT_CODE
+
+    pub = _load_script("test_pub_roofline_wiring", "public_baselines.py")
+    mib = 1024 * 1024
+
+    # 1. Execute _PUBLIC_RUNNER_HELPERS directly to test run_abba_pair and _snapshot_weight_bytes cleanly on CPU.
+    ns: dict[str, object] = {}
+    exec(compile(pub._PUBLIC_RUNNER_HELPERS, "<_PUBLIC_RUNNER_HELPERS>", "exec"), ns)
+    run_abba_pair = ns["run_abba_pair"]
+    snapshot_weight_bytes = ns["_snapshot_weight_bytes"]
+    assert callable(run_abba_pair) and callable(snapshot_weight_bytes)
+
+    snap_dir = tmp_path / "snap"
+    snap_dir.mkdir()
+    (snap_dir / "model-00001.safetensors").write_bytes(b"\x00" * 1024)
+    (snap_dir / "model-00002.safetensors").write_bytes(b"\x00" * 2048)
+    (snap_dir / "training_args.bin").write_bytes(b"\x00" * 512)
+    assert snapshot_weight_bytes(str(snap_dir)) == 3072
+    assert snapshot_weight_bytes(str(tmp_path / "missing")) is None
+
+    # Empty / directory .safetensors entries must be ignored so fallback .npz weights are measured.
+    fallback_snap = tmp_path / "fallback_snap"
+    fallback_snap.mkdir()
+    (fallback_snap / "dir.safetensors").mkdir()
+    (fallback_snap / "empty.safetensors").write_bytes(b"")
+    (fallback_snap / "weights.npz").write_bytes(b"\x00" * 2048)
+    assert snapshot_weight_bytes(str(fallback_snap)) == 2048
+
+    # 2. MLX ABBA path (mocked mlx.core, 0 GPU) preserves roofline_bw_warnings & existing keys from interleaved_abba.
+    fake_mx = types.ModuleType("mlx.core")
+    fake_mx.synchronize = lambda: None  # type: ignore[attr-defined]
+    fake_mx.reset_peak_memory = lambda: None  # type: ignore[attr-defined]
+    fake_mx.get_peak_memory = lambda: 0  # type: ignore[attr-defined]
+    fake_mx.get_cache_memory = lambda: 0  # type: ignore[attr-defined]
+    fake_mx.clear_cache = lambda: None  # type: ignore[attr-defined]
+    fake_mlx = types.ModuleType("mlx")
+    fake_mlx.core = fake_mx  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+
+    with pytest.warns(RuntimeWarning, match=SUSPECT_DCE_OR_CACHE_HIT_CODE):
+        res_bad = run_abba_pair(
+            lambda: {"gb_s": 210.0},
+            lambda: {"gb_s": 623.14},
+            rounds=2,
+            use_mlx_abba=True,
+            working_set_bytes=53 * mib,
+            host_peak_dram_gb_s=273.0,
+            l2_slc_bytes=24 * mib,
+        )
+    for req_key in ("order", "a_median_s", "b_median_s", "a_runs", "b_runs", "a_drift", "b_drift", "roofline_bw_warnings"):
+        assert req_key in res_bad
+    assert len(res_bad["roofline_bw_warnings"]) == 1
+    w0 = res_bad["roofline_bw_warnings"][0]
+    assert w0["code"] == SUSPECT_DCE_OR_CACHE_HIT_CODE
+    assert w0["label"] == "B.gb_s"
+    assert w0["working_set_bytes"] == 53 * mib
+    assert "env_telemetry" in res_bad
+    assert "host_peak_dram_gb_s" in res_bad["env_telemetry"]
+    assert "l2_slc_bytes" in res_bad["env_telemetry"]
+
+    with warnings.catch_warnings(record=True) as caught_clean:
+        warnings.simplefilter("always")
+        res_ok = run_abba_pair(
+            lambda: {"gb_s": 210.0},
+            lambda: {"gb_s": 240.0},
+            rounds=2,
+            use_mlx_abba=True,
+            working_set_bytes=53 * mib,
+            host_peak_dram_gb_s=273.0,
+            l2_slc_bytes=24 * mib,
+        )
+    assert res_ok["roofline_bw_warnings"] == []
+    assert [w for w in caught_clean if issubclass(w.category, RuntimeWarning)] == []
+
+    # 3. Non-MLX fallback ABBA path also preserves roofline_bw_warnings for out-of-cache suspect BW and stays silent in-cache.
+    fb_bad = run_abba_pair(
+        lambda: {"gb_s": 210.0},
+        lambda: {"gb_s": 623.14},
+        rounds=2,
+        use_mlx_abba=False,
+        working_set_bytes=53 * mib,
+        host_peak_dram_gb_s=273.0,
+        l2_slc_bytes=24 * mib,
+    )
+    assert len(fb_bad["roofline_bw_warnings"]) == 1
+    assert fb_bad["roofline_bw_warnings"][0]["code"] == SUSPECT_DCE_OR_CACHE_HIT_CODE
+    assert fb_bad["roofline_bw_warnings"][0]["label"] == "B.gb_s"
+
+    fb_in_cache = run_abba_pair(
+        lambda: {"gb_s": 950.0},
+        lambda: {"gb_s": 1100.0},
+        rounds=2,
+        use_mlx_abba=False,
+        working_set_bytes=8 * mib,
+        host_peak_dram_gb_s=273.0,
+        l2_slc_bytes=24 * mib,
+    )
+    assert fb_in_cache["roofline_bw_warnings"] == []
+
+    # 4. End-to-end _PUBLIC_RUNNER_SNIPPET subprocess with mocked mlx_embeddings emits working_set_bytes & roofline_bw_warnings.
+    hf_home = tmp_path / "hf_home"
+    model_snap = hf_home / "hub" / "models--mlx-community--bge-small-en-v1.5-8bit" / "snapshots" / "rev1"
+    model_snap.mkdir(parents=True)
+    (model_snap / "model.safetensors").write_bytes(b"\x00" * 4096)
+    fake_site = tmp_path / "fake_site"
+    (fake_site / "mlx").mkdir(parents=True)
+    (fake_site / "mlx" / "__init__.py").write_text("from . import core\n", encoding="utf-8")
+    (fake_site / "mlx" / "core.py").write_text(
+        "def synchronize(): pass\n"
+        "def reset_peak_memory(): pass\n"
+        "def get_peak_memory(): return 0\n"
+        "def get_cache_memory(): return 0\n"
+        "def clear_cache(): pass\n"
+        "def eval(*_a, **_kw): pass\n",
+        encoding="utf-8",
+    )
+    (fake_site / "mlx_embeddings").mkdir(parents=True)
+    (fake_site / "mlx_embeddings" / "__init__.py").write_text("from . import utils\n", encoding="utf-8")
+    (fake_site / "mlx_embeddings" / "utils.py").write_text(
+        "class _Out:\n"
+        "    text_embeds = None\n"
+        "def load(_snap): return object(), object()\n"
+        "def generate(_m, _t, _txts, max_length=512): return _Out()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    prev_pp = monkeypatch.setenv
+    import os as _os
+    old_pp = _os.environ.get("PYTHONPATH", "")
+    prev_pp("PYTHONPATH", f"{fake_site}:{old_pp}" if old_pp else str(fake_site))
+    out_res = pub.run_public_baseline(
+        pkg_name="fast-bge-small",
+        resolved_home=tmp_path,
+        public_python=sys.executable,
+        timeout_sec=30,
+        wired_limit=False,
+        cooldown_sec=0.0,
+    )
+    assert out_res["status"] == "ok", out_res
+    assert out_res["runtime"] == "mlx-embeddings"
+    assert out_res["working_set_bytes"] == 4096
+    assert out_res["roofline_bw_warnings"] == []
+
+
+def test_ab_bench_harness_reexports_roofline_bw_sanity_mlx_free_cpu() -> None:
+    import os
+    import subprocess
+
+    harness_path = (
+        _REPO_ROOT / "packages" / "fast-shared" / "skills" / "apple-silicon-ml-optimizer" / "scripts" / "ab_bench_harness.py"
+    )
+    assert harness_path.is_file()
+
+    code = (
+        "import importlib.util, sys\n"
+        "sys.modules['mlx'] = None\n"
+        "sys.modules['mlx.core'] = None\n"
+        f"spec = importlib.util.spec_from_file_location('ab_harness_test', {str(harness_path)!r})\n"
+        "assert spec is not None and spec.loader is not None\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "expected = (\n"
+        "    'check_roofline_bw_sanity',\n"
+        "    'resolve_host_dram_roofline',\n"
+        "    'DEFAULT_ROOFLINE_BW_SANITY_MULTIPLIER',\n"
+        "    'SUSPECT_DCE_OR_CACHE_HIT_CODE',\n"
+        ")\n"
+        "for sym in expected:\n"
+        "    assert hasattr(mod, sym), f'missing attribute {sym}'\n"
+        "    assert sym in mod.__all__, f'missing __all__ export {sym}'\n"
+        "assert mod.DEFAULT_ROOFLINE_BW_SANITY_MULTIPLIER == 1.05\n"
+        "assert mod.SUSPECT_DCE_OR_CACHE_HIT_CODE == 'SUSPECT_DCE_OR_CACHE_HIT'\n"
+        "mib = 1024 * 1024\n"
+        "assert mod.resolve_host_dram_roofline({'brand': 'Apple M4 Pro'}) == (273.0, 24 * mib)\n"
+        "chk = mod.check_roofline_bw_sanity(623.14, 53 * mib, host_peak_dram_gb_s=273.0, l2_slc_bytes=24 * mib)\n"
+        "assert chk['suspect'] is True and chk['code'] == mod.SUSPECT_DCE_OR_CACHE_HIT_CODE\n"
+        "assert sys.modules.get('mlx') is None and sys.modules.get('mlx.core') is None\n"
+    )
+    # Test BOTH with worktree PYTHONPATH and with an empty PYTHONPATH (exercising the ImportError fallback path).
+    for clear_pp in (False, True):
+        env = dict(os.environ)
+        if clear_pp:
+            env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(_REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"clear_pp={clear_pp} stderr={proc.stderr} stdout={proc.stdout}"

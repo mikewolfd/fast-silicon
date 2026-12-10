@@ -107,11 +107,12 @@ def _kernel():
     )
 
 
-@lru_cache(maxsize=4)
-def _quant_kernel(bits: int):
-    """General-shape quantized (`Q8 g64` / `Q4 g64`) fallback kernel (`fs-efa0`)."""
+@lru_cache(maxsize=8)
+def _quant_kernel(bits: int, has_bf16_window: bool = False):
+    """General-shape quantized (`Q8 g64` / `Q4 g64`) fallback & BF16 window overlay kernel (`fs-efa0`, `fs-8pru`)."""
     if bits not in (4, 8):
         raise ValueError(f"quantized indexed_prefill requires bits in (4, 8), got {bits}")
+    use_win = bool(has_bf16_window)
     if bits == 8:
         stride_decls = """
         const int kv_heads = kw_shape[2];
@@ -119,15 +120,14 @@ def _quant_kernel(bits: int):
         const size_t w_slot_base = size_t(slots[b]) * size_t(kw_shape[1]) * size_t(kv_heads) * 64u;
         const size_t s_slot_base = size_t(slots[b]) * size_t(kw_shape[1]) * size_t(kv_heads) * 4u;
         """
-        load_k_and_dot = """
+        q_load_k = """
             const size_t t_idx = size_t(key) * size_t(kv_heads) + size_t(kh);
-            const size_t w_base = w_slot_base + t_idx * 64u + size_t(lane) * 2u;
-            const size_t s_idx  = s_slot_base + t_idx * 4u + size_t(grp);
+            w_base = w_slot_base + t_idx * 64u + size_t(lane) * 2u;
+            s_idx  = s_slot_base + t_idx * 4u + size_t(grp);
             const float ksc = float(ks[s_idx]);
             const float kbi = float(kb[s_idx]);
             const uint w0 = kw[w_base + 0u];
             const uint w1 = kw[w_base + 1u];
-            float dot = 0.0f;
             dot = metal::fma(qr[0], metal::fma(float( w0        & 0xFFu), ksc, kbi), dot);
             dot = metal::fma(qr[1], metal::fma(float((w0 >>  8) & 0xFFu), ksc, kbi), dot);
             dot = metal::fma(qr[2], metal::fma(float((w0 >> 16) & 0xFFu), ksc, kbi), dot);
@@ -137,7 +137,7 @@ def _quant_kernel(bits: int):
             dot = metal::fma(qr[6], metal::fma(float((w1 >> 16) & 0xFFu), ksc, kbi), dot);
             dot = metal::fma(qr[7], metal::fma(float((w1 >> 24) & 0xFFu), ksc, kbi), dot);
         """
-        acc_v = """
+        q_acc_v = """
             const float vsc = float(vs[s_idx]);
             const float vbi = float(vb[s_idx]);
             const uint vw0 = vw[w_base + 0u];
@@ -158,21 +158,20 @@ def _quant_kernel(bits: int):
         const size_t w_slot_base = size_t(slots[b]) * size_t(kw_shape[1]) * size_t(kv_heads) * 32u;
         const size_t s_slot_base = size_t(slots[b]) * size_t(kw_shape[1]) * size_t(kv_heads) * 4u;
         """
-        load_k_and_dot = """
+        q_load_k = """
             const size_t t_idx = size_t(key) * size_t(kv_heads) + size_t(kh);
-            const size_t w_idx = w_slot_base + t_idx * 32u + size_t(lane);
-            const size_t s_idx = s_slot_base + t_idx * 4u + size_t(grp);
+            w_idx = w_slot_base + t_idx * 32u + size_t(lane);
+            s_idx = s_slot_base + t_idx * 4u + size_t(grp);
             const float ksc = float(ks[s_idx]);
             const float kbi = float(kb[s_idx]);
             const uint kw0 = kw[w_idx];
-            float dot = 0.0f;
             #pragma unroll
             for (uint d = 0u; d < 8u; ++d) {
                 float kf = metal::fma(float((kw0 >> (d * 4u)) & 0xFu), ksc, kbi);
                 dot = metal::fma(qr[d], kf, dot);
             }
         """
-        acc_v = """
+        q_acc_v = """
             const float vsc = float(vs[s_idx]);
             const float vbi = float(vb[s_idx]);
             const uint vw0 = vw[w_idx];
@@ -182,6 +181,58 @@ def _quant_kernel(bits: int):
                 partial[d] = metal::fma(partial[d], keep, add * vf);
             }
         """
+
+    in_names = ["q", "kw", "ks", "kb", "vw", "vs", "vb", "slots", "ends", "padding", "blocks", "scale"]
+    idx_decl = "size_t w_base = 0u; size_t s_idx = 0u;" if bits == 8 else "size_t w_idx = 0u; size_t s_idx = 0u;"
+    if use_win:
+        in_names = in_names + ["ksink", "vsink", "khot", "vhot", "sink_lens", "hot_starts", "hot_ends"]
+        win_decls = """
+        const int sink_len_b    = sink_lens[b];
+        const int sink_end_tok  = start + sink_len_b;
+        const int hot_start_tok = hot_starts[b];
+        const int hot_end_tok   = hot_ends[b];
+        const int n_sinks_cap   = ksink_shape[1];
+        const int n_hot_cap     = khot_shape[1];
+        const size_t sink_slot_base = size_t(slots[b]) * size_t(n_sinks_cap) * size_t(kv_heads) * D + size_t(kh) * D + size_t(lane) * E;
+        const size_t hot_slot_base  = size_t(slots[b]) * size_t(n_hot_cap)   * size_t(kv_heads) * D + size_t(kh) * D + size_t(lane) * E;
+        """
+        load_k_and_dot = f"""
+            const bool is_sink = (sink_len_b > 0) && (key >= start) && (key < sink_end_tok);
+            const bool is_hot  = (!is_sink) && (hot_end_tok > hot_start_tok) && (key >= hot_start_tok) && (key < hot_end_tok);
+            float dot = 0.0f;
+            size_t bf_base = 0u;
+            {idx_decl}
+            if (is_sink) {{
+                bf_base = sink_slot_base + size_t(key - start) * size_t(kv_heads) * D;
+                #pragma unroll
+                for (int d = 0; d < E; ++d)
+                    dot = metal::fma(qr[d], float(ksink[bf_base + d]), dot);
+            }} else if (is_hot) {{
+                bf_base = hot_slot_base + size_t(key % n_hot_cap) * size_t(kv_heads) * D;
+                #pragma unroll
+                for (int d = 0; d < E; ++d)
+                    dot = metal::fma(qr[d], float(khot[bf_base + d]), dot);
+            }} else {{
+                {q_load_k}
+            }}
+        """
+        acc_v = f"""
+            if (is_sink) {{
+                #pragma unroll
+                for (int d = 0; d < E; ++d)
+                    partial[d] = metal::fma(partial[d], keep, add * float(vsink[bf_base + d]));
+            }} else if (is_hot) {{
+                #pragma unroll
+                for (int d = 0; d < E; ++d)
+                    partial[d] = metal::fma(partial[d], keep, add * float(vhot[bf_base + d]));
+            }} else {{
+                {q_acc_v}
+            }}
+        """
+    else:
+        win_decls = ""
+        load_k_and_dot = f"float dot = 0.0f; {idx_decl}" + q_load_k
+        acc_v = q_acc_v
 
     source = f"""
         constexpr int D = 256;
@@ -197,6 +248,7 @@ def _quant_kernel(bits: int):
         {stride_decls}
         const int kh = qh / (heads / kv_heads);
         const int start = padding[b], end = ends[qt];
+        {win_decls}
         const int complete = max(0, end - start) / RATIO;
         const int keys = SPARSE ? min(complete, TOPK) * RATIO : max(0, end - start);
         const int tail = SPARSE ? max(0, end - start) - complete * RATIO : 0;
@@ -257,9 +309,10 @@ def _quant_kernel(bits: int):
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }}
     """
+    win_tag = "_win" if use_win else ""
     return mx.fast.metal_kernel(
-        name=f"qwen4_indexed_attention_prefill_q{bits}_g64",
-        input_names=["q", "kw", "ks", "kb", "vw", "vs", "vb", "slots", "ends", "padding", "blocks", "scale"],
+        name=f"qwen4_indexed_attention_prefill_q{bits}_g64{win_tag}",
+        input_names=in_names,
         output_names=["out"],
         source=source,
     )
@@ -850,6 +903,13 @@ def indexed_prefill(
     *,
     bits: int | None = None,
     use_quarot: bool = False,
+    k_sink_bf16=None,
+    v_sink_bf16=None,
+    k_hot_bf16=None,
+    v_hot_bf16=None,
+    sink_lens=None,
+    hot_starts=None,
+    hot_ends=None,
 ):
     b, h, t, d = q.shape
     if b == 0 or t == 0:
@@ -861,8 +921,21 @@ def indexed_prefill(
 
     h_kv = int(k[0].shape[2]) if is_quant else int(k.shape[2])
     ratio = int(selection.ratio) if selection is not None else 1
+    use_win = bool(
+        is_quant
+        and (
+            (k_sink_bf16 is not None and v_sink_bf16 is not None and sink_lens is not None)
+            or (
+                k_hot_bf16 is not None
+                and v_hot_bf16 is not None
+                and hot_starts is not None
+                and hot_ends is not None
+            )
+        )
+    )
     can_gqa8 = (
-        d == 256
+        not use_win
+        and d == 256
         and h_kv > 0
         and h % h_kv == 0
         and (h // h_kv) == 8
@@ -944,25 +1017,38 @@ def indexed_prefill(
             out = get_hadamard_bank(256).transform(out.reshape(b, t, h, d), inverse=True).reshape(b, t, h * d)
         return out
 
-    # General fallback for non-(GQA=8, D=256, RATIO=4) shapes
+    # General fallback for non-(GQA=8, D=256, RATIO=4) shapes or quantized Sink+Hot BF16 window overlay
     if is_quant:
         eff_bits = (4 if int(k[0].shape[3]) == 32 else 8) if bits is None else int(bits)
         q_in = get_hadamard_bank(256).transform(q, inverse=False) if use_quarot else q
-        out = _quant_kernel(eff_bits)(
-            inputs=[
-                mx.contiguous(q_in),
-                k[0],
-                k[1],
-                k[2],
-                v[0],
-                v[1],
-                v[2],
-                mx.array(slots, dtype=mx.int32),
-                mx.contiguous(ends.astype(mx.int32)),
-                mx.contiguous(padding.astype(mx.int32)),
-                blocks,
-                mx.array([float(scale)], dtype=mx.float32),  # guard: allow-fp32
-            ],
+        inputs = [
+            mx.contiguous(q_in),
+            k[0],
+            k[1],
+            k[2],
+            v[0],
+            v[1],
+            v[2],
+            mx.array(slots, dtype=mx.int32),
+            mx.contiguous(ends.astype(mx.int32)),
+            mx.contiguous(padding.astype(mx.int32)),
+            blocks,
+            mx.array([float(scale)], dtype=mx.float32),  # guard: allow-fp32
+        ]
+        if use_win:
+            h_kv = int(k[0].shape[2])
+            dummy_w = mx.zeros((1, 1, h_kv, 256), dtype=q.dtype)
+            zero_b = mx.zeros((b,), dtype=mx.int32)
+            ks_w = mx.contiguous(k_sink_bf16) if (k_sink_bf16 is not None and int(k_sink_bf16.shape[1]) > 0) else dummy_w
+            vs_w = mx.contiguous(v_sink_bf16) if (v_sink_bf16 is not None and int(v_sink_bf16.shape[1]) > 0) else dummy_w
+            kh_w = mx.contiguous(k_hot_bf16) if (k_hot_bf16 is not None and int(k_hot_bf16.shape[1]) > 0) else dummy_w
+            vh_w = mx.contiguous(v_hot_bf16) if (v_hot_bf16 is not None and int(v_hot_bf16.shape[1]) > 0) else dummy_w
+            sl_i = sink_lens.astype(mx.int32) if (sink_lens is not None and k_sink_bf16 is not None and int(k_sink_bf16.shape[1]) > 0) else zero_b
+            hs_i = hot_starts.astype(mx.int32) if (hot_starts is not None and k_hot_bf16 is not None and int(k_hot_bf16.shape[1]) > 0) else zero_b
+            he_i = hot_ends.astype(mx.int32) if (hot_ends is not None and k_hot_bf16 is not None and int(k_hot_bf16.shape[1]) > 0) else zero_b
+            inputs.extend([ks_w, vs_w, kh_w, vh_w, sl_i, hs_i, he_i])
+        out = _quant_kernel(eff_bits, has_bf16_window=use_win)(
+            inputs=inputs,
             template=[
                 ("T", q.dtype),
                 ("SPARSE", selection is not None),

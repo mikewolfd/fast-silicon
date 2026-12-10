@@ -383,9 +383,29 @@ def add_search_arguments(
     parser.add_argument("--rerank-top-r", type=int, default=32, help="Stage-2 FP16 rerank shortlist size")
     parser.add_argument(
         "--retrieval-mode",
-        choices=("dense", "bm25", "hybrid", "dense_rerank", "hybrid_rerank"),
+        choices=("dense", "bm25", "hybrid", "dense_rerank", "hybrid_rerank", "maxsim"),
         default="dense",
-        help="Search mode (default: dense; use hybrid for BM25 + Dense fusion)",
+        help="Search mode (default: dense; use hybrid for BM25 + Dense fusion, maxsim for multi-vector)",
+    )
+    parser.add_argument(
+        "--neg-query",
+        "--exclude",
+        dest="neg_queries",
+        action="append",
+        default=None,
+        help="Optional exclusion/negative query text for DC-MaxSim (repeatable for multi-clause exclusion on multi-vector .vpack v3 indexes)",
+    )
+    parser.add_argument(
+        "--neg-weight",
+        type=float,
+        default=1.0,
+        help="DC-MaxSim exclusion penalty weight alpha >= 0 (default: 1.0)",
+    )
+    parser.add_argument(
+        "--neg-agg",
+        choices=("sum", "mean", "max"),
+        default="sum",
+        help="DC-MaxSim negative clause aggregation mode (default: sum)",
     )
     parser.add_argument(
         "--fusion-mode",
@@ -534,6 +554,19 @@ def run_search_command(
         print("No query provided. Pass query arguments or --stdin.", file=sys.stderr)
         return 2
 
+    raw_neg_queries = getattr(args, "neg_queries", None)
+    neg_queries: list[str] = [str(s) for s in raw_neg_queries] if raw_neg_queries else []
+    neg_weight = getattr(args, "neg_weight", 1.0)
+    neg_agg = str(getattr(args, "neg_agg", "sum") or "sum")
+    has_dc_cli = bool(neg_queries) or (type(neg_weight) not in (int, float) or neg_weight != 1.0) or (neg_agg != "sum")
+    if has_dc_cli:
+        from .vpack_compressed import _validate_neg_weight, validate_dc_neg_agg  # noqa: PLC0415
+
+        neg_weight = _validate_neg_weight(neg_weight)
+        neg_agg = validate_dc_neg_agg(neg_agg)
+    if neg_queries and args.retrieval_mode == "bm25":
+        raise ValueError("--neg-query / --exclude (DC-MaxSim) cannot be used with --retrieval-mode bm25")
+
     reranker_opt = str(getattr(args, "reranker", "none") or "none")
     needs_reranker = args.retrieval_mode in ("dense_rerank", "hybrid_rerank")
     if needs_reranker and reranker is None and reranker_opt == "none":
@@ -545,12 +578,44 @@ def run_search_command(
 
     idx_path = Path(args.index).expanduser().resolve()
     is_ivf = idx_path.is_dir() and (idx_path / "manifest.json").is_file()
+    if neg_queries and is_ivf:
+        raise ValueError(
+            "--neg-query / --exclude (DC-MaxSim) requires a multi-vector .vpack v3 index, not an IVF index"
+        )
     eng = make_engine(args)
+
+    def _encode_cli_queries(
+        texts_in: list[str], *, idx_dim: int, idx_vs: str | None
+    ) -> tuple[np.ndarray, str | None]:
+        q_vs_out: str | None = None
+        if callable(getattr(eng, "encode_texts", None)):
+            q_kw: dict[str, Any] = {"is_query": True, "add_query_prefix": True, "mode": args.mode}
+            if accepts_kwarg(eng.encode_texts, "dimensions"):
+                q_kw["dimensions"] = idx_dim
+            if accepts_kwarg(eng.encode_texts, "vector_space"):
+                if idx_vs:
+                    q_kw["vector_space"] = idx_vs
+                    q_vs_out = str(idx_vs)
+                else:
+                    q_kw["vector_space"] = "mrl"
+            vecs_out = eng.encode_texts(texts_in, **q_kw)
+        else:
+            vecs_out = eng.encode_queries(texts_in, dimensions=idx_dim, mode=args.mode)
+        return np.asarray(vecs_out, dtype=np.float32), q_vs_out
     t0 = time.perf_counter()
     results_out: list[dict[str, Any]] = []
     try:
         idx_handle = open_ivf_index(idx_path) if is_ivf else open_compressed_index(idx_path)
         try:
+            if args.retrieval_mode == "maxsim":
+                target_idx = idx_handle if is_ivf else idx_handle.index
+                if not bool(
+                    getattr(target_idx, "is_multi_vector", False)
+                    or getattr(target_idx, "doc_offsets_i32", None) is not None
+                ):
+                    raise ValueError(
+                        "--retrieval-mode maxsim requires a multi-vector index with doc_offsets"
+                    )
             doc_ids: list[str] | None = None
             doc_texts: list[str] | None = None
             doc_titles: list[str | None] | None = None
@@ -572,6 +637,7 @@ def run_search_command(
                     )
                 dense_target = idx_handle if is_ivf else idx_handle.index
                 q_vs: str | None = None
+                q_neg_batch: np.ndarray | None = None
                 if args.retrieval_mode == "bm25":
                     q_vecs = None
                 else:
@@ -580,16 +646,17 @@ def run_search_command(
                         getattr(idx_handle, "vector_space", None)
                         or getattr(dense_target, "vector_space", None)
                     )
-                    q_kw: dict[str, Any] = {"is_query": True, "add_query_prefix": True, "mode": args.mode}
-                    if accepts_kwarg(eng.encode_texts, "dimensions"):
-                        q_kw["dimensions"] = idx_dim
-                    if accepts_kwarg(eng.encode_texts, "vector_space"):
-                        if idx_vs:
-                            q_kw["vector_space"] = idx_vs
-                            q_vs = str(idx_vs)
-                        else:
-                            q_kw["vector_space"] = "mrl"
-                    q_vecs = eng.encode_texts(queries, **q_kw)
+                    q_vecs, q_vs = _encode_cli_queries(queries, idx_dim=idx_dim, idx_vs=idx_vs)
+                    if neg_queries:
+                        qn_mat, _ = _encode_cli_queries(neg_queries, idx_dim=idx_dim, idx_vs=idx_vs)
+                        if qn_mat.ndim == 1:
+                            qn_mat = qn_mat[None, :]
+                        q_neg_batch = np.ascontiguousarray(
+                            np.broadcast_to(
+                                qn_mat[None, :, :], (len(queries), int(qn_mat.shape[0]), int(qn_mat.shape[1]))
+                            ).copy(),
+                            dtype=np.float32,
+                        )
 
                 eff_reranker_factory: Callable[[], Any] | None = None
                 eff_genrm_mode = "choice" if reranker_opt == "genrm_choice" else "pointwise"
@@ -611,14 +678,17 @@ def run_search_command(
                     dense_use_metal=False if args.no_metal else None,
                 )
                 try:
-                    hit_lists = pipe.search_detailed(
-                        queries,
-                        q_vecs,
-                        k=args.top_k,
-                        mode=args.retrieval_mode,
-                        fusion_mode=args.fusion_mode,
-                        query_vector_space=q_vs,
-                    )
+                    pipe_kw: dict[str, Any] = {
+                        "k": args.top_k,
+                        "mode": args.retrieval_mode,
+                        "fusion_mode": args.fusion_mode,
+                        "query_vector_space": q_vs,
+                    }
+                    if q_neg_batch is not None:
+                        pipe_kw["q_neg"] = q_neg_batch
+                        pipe_kw["neg_weight"] = neg_weight
+                        pipe_kw["neg_agg"] = neg_agg
+                    hit_lists = pipe.search_detailed(queries, q_vecs, **pipe_kw)
                 finally:
                     pipe.close()
                 for q_str, hits in zip(queries, hit_lists):
@@ -661,14 +731,32 @@ def run_search_command(
                         )
                     results_out.append({"query": q_str, "hits": row_hits})
             else:
-                top_i, top_s = eng.search_compressed(
-                    idx_handle,
-                    queries,
-                    k=args.top_k,
-                    rerank_top_r=args.rerank_top_r,
-                    use_metal=False if args.no_metal else None,
-                    encode_mode=args.mode,
-                )
+                sc_kw: dict[str, Any] = {
+                    "k": args.top_k,
+                    "rerank_top_r": args.rerank_top_r,
+                    "use_metal": False if args.no_metal else None,
+                    "encode_mode": args.mode,
+                }
+                if neg_queries:
+                    idx_dim_vp = int(idx_handle.index.dim)
+                    idx_vs_vp = getattr(idx_handle.index, "vector_space", None)
+                    qn_mat, qn_vs = _encode_cli_queries(
+                        neg_queries, idx_dim=idx_dim_vp, idx_vs=idx_vs_vp
+                    )
+                    if qn_mat.ndim == 1:
+                        qn_mat = qn_mat[None, :]
+                    q_neg_vp = np.ascontiguousarray(
+                        np.broadcast_to(
+                            qn_mat[None, :, :], (len(queries), int(qn_mat.shape[0]), int(qn_mat.shape[1]))
+                        ).copy(),
+                        dtype=np.float32,
+                    )
+                    sc_kw["q_neg"] = q_neg_vp
+                    sc_kw["neg_weight"] = neg_weight
+                    sc_kw["neg_agg"] = neg_agg
+                    if qn_vs is not None and accepts_kwarg(eng.search_compressed, "query_vector_space"):
+                        sc_kw["query_vector_space"] = qn_vs
+                top_i, top_s = eng.search_compressed(idx_handle, queries, **sc_kw)
                 cidx_ids = getattr(idx_handle.index, "doc_ids", None) or doc_ids
                 for qi, q_str in enumerate(queries):
                     row_hits = []

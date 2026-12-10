@@ -44,6 +44,7 @@ from .kv_quant import (
 from .l5_lattice import (
     L5_DUAL_GRID_VALID_BOX_BITS,
     L5_VALID_BOX_BITS,
+    _resolve_dual_grid,
     _validate_dual_grid,
 )
 from .l5_metal import (
@@ -158,6 +159,18 @@ def _validate_l5_dual_grid(
     except ValueError as exc:
         suffix = f" in {context}" if context else ""
         raise ValueError(f"{exc}{suffix}") from exc
+
+
+def _resolve_l5_dual_grid(
+    box_bits: int,
+    dual_grid: Any,
+    *,
+    symmetric: bool = True,
+    context: str = "",
+) -> bool:
+    if isinstance(dual_grid, str) and dual_grid == "auto":
+        return _resolve_dual_grid(box_bits, "auto", symmetric=symmetric)
+    return _validate_l5_dual_grid(box_bits, dual_grid, symmetric=symmetric, context=context)
 
 
 def _validate_l5_rel_filename(rel: Any) -> str:
@@ -1388,7 +1401,7 @@ def _select_l5_linear_with_optional_h_diag(
     # Forcing `use_esg=False` here prevents corrupting non-SwiGLU projections and guarantees
     # `adaptive_fwht_gate=True` never compares unpermuted `w_np` against permuted `deq_zero`.
     del use_esg
-    if h_diag is not None and box_bits == 4 and not dg:
+    if h_diag is not None and box_bits in (4, 5):
         if adaptive_fwht_gate:
             from .l5_lattice import dequantize_l5_fused_g64_np, fwht64_np
             from .weighted_cvp import select_fwht_vs_zero_fwht, weighted_h_error
@@ -1400,12 +1413,12 @@ def _select_l5_linear_with_optional_h_diag(
 
             cand_zero = L5Linear.from_linear(
                 m,
-                box_bits=4,
+                box_bits=box_bits,
                 input_transform="none",
                 encoder_mode=encoder_mode,
                 use_subgain=subgain,
                 symmetric=sym,
-                dual_grid=False,
+                dual_grid=dg,
                 rht_seed=int(spec["rht_seed"]),
                 rht_block_size=int(spec["rht_block_size"]),
                 backend=backend,
@@ -1416,12 +1429,12 @@ def _select_l5_linear_with_optional_h_diag(
             )
             cand_fwht = L5Linear.from_linear(
                 m,
-                box_bits=4,
+                box_bits=box_bits,
                 input_transform="fwht64",
                 encoder_mode=encoder_mode,
                 use_subgain=subgain,
                 symmetric=sym,
-                dual_grid=False,
+                dual_grid=dg,
                 rht_seed=int(spec["rht_seed"]),
                 rht_block_size=int(spec["rht_block_size"]),
                 backend=backend,
@@ -1429,11 +1442,11 @@ def _select_l5_linear_with_optional_h_diag(
             )
             mx.eval(cand_zero.fused, cand_fwht.fused)  # guard: allow-eval
             deq_zero = dequantize_l5_fused_g64_np(
-                np.asarray(cand_zero.fused), box_bits=4, symmetric=sym, use_subgain=subgain, dual_grid=False
+                np.asarray(cand_zero.fused), box_bits=box_bits, symmetric=sym, use_subgain=subgain, dual_grid=dg
             )
             deq_fwht = fwht64_np(
                 dequantize_l5_fused_g64_np(
-                    np.asarray(cand_fwht.fused), box_bits=4, symmetric=sym, use_subgain=subgain, dual_grid=False
+                    np.asarray(cand_fwht.fused), box_bits=box_bits, symmetric=sym, use_subgain=subgain, dual_grid=dg
                 )
             )
             err_zero = weighted_h_error(w_np, deq_zero, h_diag)
@@ -1443,12 +1456,12 @@ def _select_l5_linear_with_optional_h_diag(
         if in_tf == "none":
             return L5Linear.from_linear(
                 m,
-                box_bits=4,
+                box_bits=box_bits,
                 input_transform="none",
                 encoder_mode=encoder_mode,
                 use_subgain=subgain,
                 symmetric=sym,
-                dual_grid=False,
+                dual_grid=dg,
                 rht_seed=int(spec["rht_seed"]),
                 rht_block_size=int(spec["rht_block_size"]),
                 backend=backend,
@@ -1598,7 +1611,7 @@ def _quantize_or_reuse_l5_switch_glu(
         sg = bool(spec["use_subgain"])
         dg = bool(spec.get("dual_grid", False))
         itf = str(spec["input_transform"])
-        if h_vec is not None and bb == 4 and not dg:
+        if h_vec is not None and bb in (4, 5):
             if adaptive_fwht_gate:
                 from .l5_lattice import dequantize_l5_fused_g64_np, fwht64_np
                 from .weighted_cvp import select_fwht_vs_zero_fwht, weighted_h_error
@@ -1608,12 +1621,12 @@ def _quantize_or_reuse_l5_switch_glu(
                 w_np = np.asarray(w_f32, dtype=np.float32)
                 p_zero = L5ExpertProjection.from_weight(
                     w_arr,
-                    box_bits=4,
+                    box_bits=bb,
                     input_transform="none",
                     encoder_mode=encoder_mode,
                     use_subgain=sg,
                     symmetric=sym,
-                    dual_grid=False,
+                    dual_grid=dg,
                     rht_seed=int(spec["rht_seed"]),
                     rht_block_size=int(spec["rht_block_size"]),
                     backend=backend,
@@ -1625,12 +1638,12 @@ def _quantize_or_reuse_l5_switch_glu(
                 )
                 p_fwht = L5ExpertProjection.from_weight(
                     w_arr,
-                    box_bits=4,
+                    box_bits=bb,
                     input_transform="fwht64",
                     encoder_mode=encoder_mode,
                     use_subgain=sg,
                     symmetric=sym,
-                    dual_grid=False,
+                    dual_grid=dg,
                     rht_seed=int(spec["rht_seed"]),
                     rht_block_size=int(spec["rht_block_size"]),
                     backend=backend,
@@ -1639,11 +1652,11 @@ def _quantize_or_reuse_l5_switch_glu(
                 )
                 mx.eval(p_zero.fused, p_fwht.fused)  # guard: allow-eval
                 dz = dequantize_l5_fused_g64_np(
-                    np.asarray(p_zero.fused), box_bits=4, symmetric=sym, use_subgain=sg, dual_grid=False
+                    np.asarray(p_zero.fused), box_bits=bb, symmetric=sym, use_subgain=sg, dual_grid=dg
                 )
                 df = fwht64_np(
                     dequantize_l5_fused_g64_np(
-                        np.asarray(p_fwht.fused), box_bits=4, symmetric=sym, use_subgain=sg, dual_grid=False
+                        np.asarray(p_fwht.fused), box_bits=bb, symmetric=sym, use_subgain=sg, dual_grid=dg
                     )
                 )
                 gate = select_fwht_vs_zero_fwht(
@@ -1653,12 +1666,12 @@ def _quantize_or_reuse_l5_switch_glu(
             if itf == "none":
                 return L5ExpertProjection.from_weight(
                     w_arr,
-                    box_bits=4,
+                    box_bits=bb,
                     input_transform="none",
                     encoder_mode=encoder_mode,
                     use_subgain=sg,
                     symmetric=sym,
-                    dual_grid=False,
+                    dual_grid=dg,
                     rht_seed=int(spec["rht_seed"]),
                     rht_block_size=int(spec["rht_block_size"]),
                     backend=backend,
@@ -1743,7 +1756,7 @@ def save_l5_model_dir(
     grouped_min_tokens: int = DEFAULT_L5_GROUPED_MIN_TOKENS,
     fused_swiglu_min_rows: int = DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS,
     chunk_rows: int = 8192,
-    dual_grid: bool = False,
+    dual_grid: bool | str = "auto",
     extra_metadata: Mapping[str, Any] | None = None,
     h_diag_map: Mapping[str, Any] | None = None,
     adaptive_fwht_gate: bool = False,
@@ -1770,7 +1783,8 @@ def save_l5_model_dir(
         raise ValueError(f"Expected boolean for symmetric, got {symmetric!r}")
     if not isinstance(use_subgain, bool):
         raise ValueError(f"Expected boolean for use_subgain, got {use_subgain!r}")
-    v_dg = _validate_l5_dual_grid(
+    is_auto_dg = isinstance(dual_grid, str) and dual_grid == "auto"
+    v_dg = _resolve_l5_dual_grid(
         v_bits, dual_grid, symmetric=symmetric, context="save_l5_model_dir"
     )
     _validate_l5_backend(backend)
@@ -1811,13 +1825,24 @@ def save_l5_model_dir(
             validated_entry = _validate_projection_spec_entry(s, raw_entry)
             eff_bits = int(validated_entry.get("box_bits", v_bits))
             eff_sym = bool(validated_entry.get("symmetric", symmetric))
-            eff_dg = validated_entry.get("dual_grid", v_dg)
-            _validate_l5_dual_grid(
-                eff_bits,
-                eff_dg,
-                symmetric=eff_sym,
-                context=f"projection_specs[{s!r}]",
-            )
+            if "dual_grid" in validated_entry:
+                _validate_l5_dual_grid(
+                    eff_bits,
+                    validated_entry["dual_grid"],
+                    symmetric=eff_sym,
+                    context=f"projection_specs[{s!r}]",
+                )
+            elif is_auto_dg:
+                eff_dg = _resolve_dual_grid(eff_bits, "auto", symmetric=eff_sym)
+                if eff_dg != v_dg:
+                    validated_entry["dual_grid"] = eff_dg
+            else:
+                _validate_l5_dual_grid(
+                    eff_bits,
+                    v_dg,
+                    symmetric=eff_sym,
+                    context=f"projection_specs[{s!r}]",
+                )
             norm_overrides[s] = validated_entry
 
     layer_files: dict[int, str] = {}
@@ -2415,7 +2440,7 @@ def save_l5_model_dir(
         rht_block_size=v_rbs,
         rht_seed=v_seed,
         projection_specs=recorded_specs or None,
-        dual_grid=bool(dual_grid),
+        dual_grid=v_dg,
         extra_metadata=extra_metadata,
     )
     return discover_l5_layer_files(l5_root, layers=target_layers)

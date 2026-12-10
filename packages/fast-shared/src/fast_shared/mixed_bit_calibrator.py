@@ -606,6 +606,25 @@ def build_prefix_dedup_mask(
     return mask, eff_pfx
 
 
+def _resolve_calibrator_head(model: Any) -> Any:
+    """Resolve `model`'s `lm_head` / tied `embed_tokens` for single-pass chunked calibration."""
+    if (
+        getattr(model, "_cold_lm_head", None) is not None
+        or getattr(model, "final_logit_softcapping", None) is not None
+        or getattr(model, "softcap", None) is not None
+        or getattr(getattr(model, "cfg", None), "final_logit_softcapping", None) is not None
+    ):
+        return model.project_logits
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is not None and type(lm_head) in (nn.Linear, nn.QuantizedLinear):
+        return lm_head
+    if lm_head is None:
+        emb = getattr(model, "embed_tokens", None)
+        if type(emb) in (nn.Embedding, nn.QuantizedEmbedding):
+            return emb
+    return model.project_logits
+
+
 def calibrate_qwen3_hutchinson_kkt(
     model: Any,
     ids_batches: Sequence[mx.array],
@@ -618,35 +637,40 @@ def calibrate_qwen3_hutchinson_kkt(
     check_grad_parity: bool = True,
     deduplicate_shared_prefix: bool = True,
     shared_prefix_tokens: int | None = None,
+    chunk_tokens: int = 64,
 ) -> dict[str, Any]:
     """Exact unbiased batched ``O(V)`` Forking-Token Hutchinson Fisher sensitivity across dense MLP layers.
 
     Uses independent per-(sequence, token) Rademacher vectors in FP32 so ``E[||grad_W(phi)||^2]``
     equals the exact per-layer Fisher quantization sensitivity ``Lambda_l = 0.5 * Tr(F_l D_l)`` with
     zero cross-sequence or cross-token bias, enforcing :func:`assert_fp32_calibration_hooks`.
+    Streams `lm_head` entropies and Hutchinson probes in `chunk_tokens` slices via
+    `fast_shared.chunked_head` so full `[B*T, V]` logit tensors are never retained in RAM.
     """
+    from .chunked_head import chunked_hutchinson_head_grad, chunked_token_entropies
+
     if not ids_batches:
         raise ValueError("ids_batches must be non-empty")
     if int(k_probes) < 1:
         raise ValueError(f"k_probes must be >= 1, got {k_probes}")
+    eff_chunk_tokens = max(1, int(chunk_tokens))
 
     grad_parity_err = verify_output_hook_grad_parity(seed) if check_grad_parity else 0.0
+    cal_head = _resolve_calibrator_head(model)
 
     prev_gdn_metal = os.environ.get("FAST_QWEN3_USE_GDN_METAL")
     try:
-        # 1. Precompute reference hidden states & logits once (fast Metal GDN when available)
+        # 1. Precompute reference hidden states & streaming FP32 entropies (zero [B*T, V] ref_z_batches!)
         os.environ["FAST_QWEN3_USE_GDN_METAL"] = "1"
         t_ref0 = time.perf_counter()
         ref_h_batches: list[mx.array] = []
-        ref_z_batches: list[mx.array] = []
+        ref_ent_batches: list[np.ndarray] = []
         for ids_b in ids_batches:
             h = model.forward_hidden(ids_b, None)
-            z = model.project_logits(h.reshape(-1, int(h.shape[-1])))
-            if z.dtype == mx.float32 and h.dtype != mx.float32:
-                z = z.astype(mx.bfloat16)
-            mx.eval(h, z)  # guard: allow-eval
+            ent = chunked_token_entropies(cal_head, h, chunk_size=eff_chunk_tokens)
+            mx.eval(h, ent)  # guard: allow-eval
             ref_h_batches.append(h)
-            ref_z_batches.append(z)
+            ref_ent_batches.append(np.asarray(ent, dtype=np.float32))
         ref_sec = time.perf_counter() - t_ref0
 
         # 2. Precompute group-wise affine quantization variance factor D_{l,g} = (max - min)^2 / 12
@@ -692,7 +716,7 @@ def calibrate_qwen3_hutchinson_kkt(
 
         for _ in range(int(k_probes)):
             global_seq_idx = 0
-            for ids_b, h_ref, z_ref_flat in zip(ids_batches, ref_h_batches, ref_z_batches):
+            for ids_b, h_ref, ent_batch in zip(ids_batches, ref_h_batches, ref_ent_batches):
                 b_sz, t_len = int(ids_b.shape[0]), int(ids_b.shape[1])
                 h_dim = int(h_ref.shape[-1])
                 h_flat = h_ref.reshape(b_sz * t_len, h_dim)
@@ -700,13 +724,7 @@ def calibrate_qwen3_hutchinson_kkt(
                 masked_total = 0
 
                 for b_i in range(b_sz):
-                    z_seq = z_ref_flat[b_i * t_len : (b_i + 1) * t_len].astype(mx.float32)  # guard: allow-fp32
-                    lse = mx.logsumexp(z_seq, axis=-1, keepdims=True)
-                    log_p = z_seq - lse
-                    p = mx.exp(log_p)
-                    ent = -mx.sum(p * log_p, axis=-1)
-                    mx.eval(p, ent)  # guard: allow-eval
-                    ent_np = np.asarray(ent)
+                    ent_np = ent_batch[b_i]
                     start_tok = (
                         min(detected_pfx, max(0, t_len - 1))
                         if (deduplicate_shared_prefix and detected_pfx > 0 and global_seq_idx > 0)
@@ -725,14 +743,13 @@ def calibrate_qwen3_hutchinson_kkt(
                     m_cnt = int(m_idx.size)
                     masked_total += m_cnt
                     m_mx = mx.array(m_idx.astype(np.int32))
-                    p_m = mx.take(p, m_mx, axis=0)
-                    eps_m = (mx.random.randint(0, 2, shape=p_m.shape) * 2 - 1).astype(mx.float32)  # guard: allow-fp32
-                    sp = mx.sqrt(mx.maximum(p_m, 0.0)) * eps_m
-                    v_m = (sp - p_m * mx.sum(sp, axis=-1, keepdims=True)) / math.sqrt(float(b_sz * m_cnt))
                     h_m = mx.take(h_flat[b_i * t_len : (b_i + 1) * t_len], m_mx, axis=0)
-                    g_hm = mx.grad(
-                        lambda hm_: mx.sum(model.project_logits(hm_).astype(mx.float32) * v_m)  # guard: allow-fp32
-                    )(h_m).astype(mx.float32)  # guard: allow-fp32
+                    g_hm = chunked_hutchinson_head_grad(
+                        cal_head,
+                        h_m,
+                        inv_scale=1.0 / math.sqrt(float(b_sz * m_cnt)),
+                        chunk_size=eff_chunk_tokens,
+                    )
                     g_seq = mx.zeros((t_len, h_dim), dtype=mx.float32)  # guard: allow-fp32
                     g_seq[m_mx] = g_hm
                     mx.eval(g_seq)  # guard: allow-eval

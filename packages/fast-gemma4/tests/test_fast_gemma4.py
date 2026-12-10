@@ -424,7 +424,7 @@ def test_tuned_defaults_and_routing_cpu(paths: Gemma4Paths) -> None:
     matcher = fixed.new_matcher()
     assert matcher.try_consume_tokens(opening) == 1
     tail = tok.encode('Mereana Barlow"}', add_special_tokens=False)
-    assert matcher.validate_tokens(tail) == len(tail)
+    assert matcher.validate_tokens(tail) is True
     assert matcher.try_consume_tokens(tail) == len(tail)
     assert matcher.is_accepting()
     assert compact.new_matcher().try_consume_tokens(opening) == 0

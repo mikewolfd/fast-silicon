@@ -525,3 +525,85 @@ def test_decode_step_batch_hydragen_p1_nax_dispatch_and_apple9_fallback_cpu() ->
                 assert called[expected_p1] == expected_grid
     finally:
         mx.set_default_device(prev_dev)
+
+
+def test_n9uj_route_f32_nax_bf16_dispatch_and_extreme_bounds_cpu() -> None:
+    """`fs-n9uj`: `_route_f32` uses `rms_bf16_and_f32` when NAX MoE is active (0 FP16 overflow at |x|>65504) and keeps `rms_f16_and_f32` for L=1/Apple9."""
+    import mlx.core as mx
+    from fast_gpt_oss.model import FastGptOssModel, _get_compiled_route
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        h_dim, d_ff, n_exp = 64, 64, 8
+        m = FastGptOssModel.__new__(FastGptOssModel)
+        m.H = h_dim
+        m.d_ff = d_ff
+        m.eps = 1e-5
+        m.num_local_experts = n_exp
+        m.num_experts_per_tok = 4
+        m._route_c = _get_compiled_route(4)
+        m._moe_nax_min_tokens = 4
+        m._moe_nax_bm64_min_tokens = 32
+        m._is_m5_nax_moe = True
+        # Dummy NAX kernel keys so `_can_use_nax_moe` returns True for n_tok >= 4
+        m._kernels = {
+            "moe_build_nax_tiles": object(),
+            "moe_gu_swiglu_nax_bm32_bn16": object(),
+            "moe_dn_nax_bm32": object(),
+            "moe_reduce4_resid_bf16": object(),
+        }
+
+        rng = np.random.default_rng(91)
+        r_w = mx.array(rng.normal(0.0, 0.2, size=(n_exp, h_dim)).astype(np.float32))
+        r_b = mx.array(rng.normal(0.0, 0.05, size=(n_exp,)).astype(np.float32))
+        ld_big = {
+            "pa_ln": mx.full((h_dim,), 100000.0, dtype=mx.bfloat16),
+            "r_quant": False,
+            "r_w": r_w,
+            "r_bias": r_b,
+            "r_bias_f32": r_b,
+        }
+
+        # 1. NAX active (n_tok=4 >= 4): `_route_f32` dispatches `rms_bf16_and_f32` -> BF16 output with ZERO FP16 overflow at |x|=100000!
+        h_big = mx.full((4, h_dim), 100000.0, dtype=mx.bfloat16)
+        pn_nax, inds_nax, scores_nax = m._route_f32(h_big, ld_big)
+        mx.eval(pn_nax, inds_nax, scores_nax)
+        assert pn_nax.dtype == mx.bfloat16
+        assert np.all(np.isfinite(np.asarray(pn_nax.astype(mx.float32))))
+
+        # 2. Subnormal |x|=1e-6: `rms_bf16_and_f32` preserves positive normal BF16 values
+        h_sub_np = np.full((4, h_dim), 1e-6, dtype=np.float32)
+        h_sub_np[:, 1:] = 1.0
+        pn_sub, pn_sub_f32 = m.rms_bf16_and_f32(mx.array(h_sub_np, dtype=mx.bfloat16), mx.ones((h_dim,), dtype=mx.bfloat16))
+        mx.eval(pn_sub, pn_sub_f32)
+        assert pn_sub.dtype == mx.bfloat16 and pn_sub_f32.dtype == mx.float32
+        sub_vals = np.asarray(pn_sub.astype(mx.float32))
+        assert np.all(np.isfinite(sub_vals)) and np.all(sub_vals > 0.0)
+
+        # 3. L=1 (`n_tok=1`) ALWAYS stays on `rms_f16_and_f32` (`float16`), even if min_tokens=1
+        m._moe_nax_min_tokens = 1
+        h_1 = mx.array(rng.normal(0.0, 0.5, size=(1, 1, h_dim)).astype(np.float32), dtype=mx.bfloat16)
+        ld_norm = dict(ld_big, pa_ln=mx.ones((h_dim,), dtype=mx.bfloat16))
+        pn_1, inds_1, scores_1 = m._route_f32(h_1, ld_norm)
+        mx.eval(pn_1, inds_1, scores_1)
+        assert pn_1.dtype == mx.float16
+
+        # 4. Apple9 (`_is_m5_nax_moe=False`) stays on `rms_f16_and_f32` (`float16`)
+        m._is_m5_nax_moe = False
+        h_4 = mx.array(rng.normal(0.0, 0.5, size=(4, h_dim)).astype(np.float32), dtype=mx.bfloat16)
+        pn_a9, inds_a9, scores_a9 = m._route_f32(h_4, ld_norm)
+        mx.eval(pn_a9, inds_a9, scores_a9)
+        assert pn_a9.dtype == mx.float16
+
+        # 5. Unquantized `_route_f32` matches B=1 to 0.0 ULP via hoisted `moe_gate_logits_fp32`
+        b1_inds, b1_scores = [], []
+        for i in range(4):
+            _, ii, si = m._route_f32(h_4[i : i + 1], ld_norm)
+            mx.eval(ii, si)
+            b1_inds.append(np.asarray(ii[0]))
+            b1_scores.append(np.asarray(si[0]))
+        assert np.array_equal(np.asarray(inds_a9), np.stack(b1_inds, axis=0))
+        assert np.array_equal(np.asarray(scores_a9).view(np.uint32), np.stack(b1_scores, axis=0).view(np.uint32))
+    finally:
+        mx.set_default_device(prev_dev)

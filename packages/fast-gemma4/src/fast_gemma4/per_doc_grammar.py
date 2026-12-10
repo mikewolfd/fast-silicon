@@ -175,6 +175,18 @@ class PerDocGrammarHelper:
         self._separators = getattr(gh_std, "separators", (",", ":"))
         self._whitespace_flexible = bool(getattr(gh_std, "whitespace_flexible", False))
         self._max_whitespace_run = getattr(gh_std, "max_whitespace_run", 0)
+        self._eos_token_id = getattr(
+            gh_std,
+            "eos_token_id",
+            getattr(self.tok, "eos_token_id", getattr(self.ltok, "eos_token", None)),
+        )
+        self._canon_bpe_tier_a = bool(getattr(gh_std, "canon_bpe_tier_a", False))
+        self.canon_bpe_tier_a = self._canon_bpe_tier_a
+        self._canon_bpe_profile = getattr(gh_std, "_canon_bpe_profile", None) if self._canon_bpe_tier_a else None
+        if self._canon_bpe_tier_a and self._canon_bpe_profile is None:
+            from .grammar import get_canon_bpe_profile
+
+            self._canon_bpe_profile = get_canon_bpe_profile(self.ltok, include_other_valid=False)
         self._ws_profile = None
         if self._max_whitespace_run:
             from .grammar import get_whitespace_profile
@@ -231,7 +243,15 @@ class PerDocGrammarHelper:
         key = self._doc_schema_keys.get(d_i)
         if key is not None:
             gram, up_ff = self.get_grammar_entry(key)
-            m = self._llguidance.LLMatcher(self.ltok, gram)
+            m: Any = self._llguidance.LLMatcher(self.ltok, gram)
+            if self._canon_bpe_profile is not None:
+                from .grammar import CanonBPEGuardedMatcher, CanonBPEStaticGuard
+
+                m = CanonBPEGuardedMatcher(
+                    m,
+                    CanonBPEStaticGuard(self._canon_bpe_profile, eos_token_id=self._eos_token_id),
+                    enforce_dynamic=False,
+                )
             if self._ws_profile is not None:
                 from .grammar import WhitespaceGuard, WhitespaceGuardedMatcher
 

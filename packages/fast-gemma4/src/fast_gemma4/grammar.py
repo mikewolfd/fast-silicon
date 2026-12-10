@@ -1,18 +1,23 @@
-"""Gemma-4 `llguidance` grammar helper with zero-bloat runtime `WhitespaceGuard` for flexible JSON."""
+"""Gemma-4 `llguidance` grammar helper with default Tier-A `CanonBPE` guard and `WhitespaceGuard`."""
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
 from fast_shared.grammar import (
+    CanonBPEGuard,
+    CanonBPEGuardedMatcher,
+    CanonBPEProfile,
+    CanonBPEStaticGuard,
     DEFAULT_MAX_WHITESPACE_RUN,
     GrammarHelper as _BaseGrammarHelper,
     WhitespaceGuard,
     WhitespaceGuardedMatcher,
     WhitespaceProfile,
     _sample_from_logits,
+    get_canon_bpe_profile,
     get_whitespace_profile,
     normalize_json_schema as _normalize_schema,
     sample_unconstrained,
@@ -21,7 +26,7 @@ from fast_shared.grammar import (
 
 
 class GrammarHelper(_BaseGrammarHelper):
-    """Pruned-vocab `llguidance` helper with default `WhitespaceGuard` cap (`32`) in flexible JSON mode."""
+    """Pruned-vocab `llguidance` helper with Tier-A `CanonBPE` guard (`True` by default) and `WhitespaceGuard` (`32`)."""
 
     def __init__(
         self,
@@ -32,6 +37,7 @@ class GrammarHelper(_BaseGrammarHelper):
         whitespace_flexible: bool | None = None,
         max_whitespace_run: int | None = None,
         eos_token_id: int | None = None,
+        canon_bpe_tier_a: bool = True,
     ) -> None:
         super().__init__(
             tokenizer,
@@ -41,6 +47,7 @@ class GrammarHelper(_BaseGrammarHelper):
             separators=(",", ": ") if whitespace_flexible is None else (",", ":"),
             whitespace_flexible=bool(whitespace_flexible),
             eos_token_id=eos_token_id,
+            canon_bpe_tier_a=canon_bpe_tier_a,
         )
         self.whitespace_flexible = bool(whitespace_flexible)
         if not self.whitespace_flexible:
@@ -56,18 +63,25 @@ class GrammarHelper(_BaseGrammarHelper):
         )
 
     def new_matcher(self):
-        inner = self._llguidance.LLMatcher(self.ltok, self.gram)
+        m: Any = self._llguidance.LLMatcher(self.ltok, self.gram)
+        if self._canon_bpe_profile is not None:
+            m = CanonBPEGuardedMatcher(
+                m,
+                CanonBPEStaticGuard(self._canon_bpe_profile, eos_token_id=self.eos_token_id),
+                enforce_dynamic=False,
+            )
         if self._ws_profile is not None and self.max_whitespace_run > 0:
-            m: Any = WhitespaceGuardedMatcher(inner, WhitespaceGuard(self.max_whitespace_run, self._ws_profile))
-            if self.upfront_ff:
-                m.consume_tokens(self.upfront_ff)
-            return m
+            m = WhitespaceGuardedMatcher(m, WhitespaceGuard(self.max_whitespace_run, self._ws_profile))
         if self.upfront_ff:
-            inner.consume_tokens(self.upfront_ff)
-        return inner
+            m.consume_tokens(self.upfront_ff)
+        return m
 
 
 __all__ = [
+    "CanonBPEGuard",
+    "CanonBPEGuardedMatcher",
+    "CanonBPEProfile",
+    "CanonBPEStaticGuard",
     "DEFAULT_MAX_WHITESPACE_RUN",
     "GrammarHelper",
     "WhitespaceGuard",
@@ -75,6 +89,7 @@ __all__ = [
     "WhitespaceProfile",
     "_normalize_schema",
     "_sample_from_logits",
+    "get_canon_bpe_profile",
     "get_whitespace_profile",
     "sample_unconstrained",
     "validate_json_against_schema",

@@ -44,14 +44,24 @@ def main():
     print("=== PAPER #6 FULL DETERMINISTIC VERIFICATION SUITE ===", flush=True)
     rec = {"cert_heavy": args.cert_heavy, "steps": {}}
 
-    rec["steps"]["verify_stdlib"] = run_step([sys.executable, "-S", "-B", str(BASE / "verify_stdlib.py")], "Tier-1 pure-stdlib zero-float (6/6 modules)")
+    rec["steps"]["verify_stdlib"] = run_step([sys.executable, "-S", "-B", str(BASE / "verify_stdlib.py")], "Tier-1 pure-stdlib zero-float (7/7 modules)")
     rec["steps"]["benchmarks_50dps"] = run_step([sys.executable, str(BASE / "ordentlich_liu_benchmarks_50dps.py")], "50-dps saddle CS + Ordentlich + Liu bounds")
     rec["steps"]["bw64_cross_pairs"] = run_step([sys.executable, str(BASE / "track1_exact_cross_pairs.py")], "BW_64 7-design proof & (R_32, R_48) pairs")
     rec["steps"]["ne64_n64_zero_mc_85dps"] = run_step([sys.executable, str(BASE / "ne64_zero_mc_lb.py")], "85-dps zero-MC Ne_64 & N_64^(2) bounds")
     rec["steps"]["nondiag_oracle_parity"] = run_step([sys.executable, str(BASE / "test_oracle_parity.py")], "8/8 non-diagonal C CVP oracle parity")
+    rec["steps"]["blk4_oracle_parity"] = run_step([sys.executable, str(BASE / "run_fs_bu8c.py"), "--parity-only"], "BW_64 blk4 vs blk2/full-dense C CVP parity")
 
     # Clean duplicate emitted JSONs/compiled binaries from BASE while keeping canonical receipts/ and source files
-    for tmp in ["benchmarks_50dps.json", "bw64_exact_shell_and_cross_pairs.json", "librm26_split_we.so", "libcvp64_nondiag.so", "libcvp64_ref.so"]:
+    for tmp in [
+        "benchmarks_50dps.json",
+        "bw64_exact_shell_and_cross_pairs.json",
+        "librm26_split_we.so",
+        "libcvp64_nondiag.so",
+        "libcvp64_ref.so",
+        "libbw32_blk2_cvp.so",
+        "libbw64_blk4_cvp.so",
+        "libvar_cvp64.so",
+    ]:
         p = BASE / tmp
         if p.exists():
             p.unlink()

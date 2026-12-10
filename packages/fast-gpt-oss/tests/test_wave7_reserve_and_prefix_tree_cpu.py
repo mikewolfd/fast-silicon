@@ -108,6 +108,9 @@ def test_fs_7ykp_mock_all_trajectories() -> None:
     ]
     ana_words = list(dict.fromkeys(ana_words))
     assert len(ana_words) >= 32
+    # Deterministic non-periodic stream over ana_words (zero repeated 4-grams so default loop_abort stays clear)
+    _ana_rng = np.random.default_rng(77)
+    ana_stream = [ana_words[int(i)] for i in _ana_rng.integers(0, len(ana_words), size=1024)]
     fin_words = [tid for tid in tok.encode("OK_FINAL_ANSWER") if tid not in special_set]
     vocab_n = max(max(ana_words), max(fin_words), max(trans_ids), ret_id) + 32
 
@@ -145,30 +148,30 @@ def test_fs_7ykp_mock_all_trajectories() -> None:
                 if tag == "NAT_SHORT":
                     return fin_words[k % len(fin_words)] if k < len(fin_words) else ret_id
                 if tag == "NAT_LONG_FINAL":
-                    return ana_words[k % len(ana_words)] if k < 420 else ret_id
+                    return ana_stream[k] if k < 420 else ret_id
                 if tag == "TRUNC_MID":
                     return fin_words[k % len(fin_words)] if k < len(fin_words) else ret_id
                 if tag == "TRUNC_OVERLAP":
                     return fin_words[k % len(fin_words)] if k < len(fin_words) else ret_id
                 if tag == "TRUNC_LONG_P2":
-                    return ana_words[k % len(ana_words)] if k < 200 else ret_id
+                    return ana_stream[k] if k < 200 else ret_id
             k = len(gen)
             if tag == "NAT_SHORT":
                 if k < 6:
-                    return ana_words[k % len(ana_words)]
+                    return ana_stream[k]
                 return trans_ids[k - 6]
             if tag == "NAT_LONG_FINAL":
                 if k < 10:
-                    return ana_words[k % len(ana_words)]
+                    return ana_stream[k]
                 return trans_ids[k - 10]
             if tag == "TRUNC_OVERLAP":
                 # Emit 381 analysis tokens then trans_ids[:3] ending exactly at len=384
                 if k < 381:
-                    return ana_words[k % len(ana_words)]
+                    return ana_stream[k]
                 if k < 384:
                     return trans_ids[k - 381]
-                return ana_words[k % len(ana_words)]
-            return ana_words[k % len(ana_words)]
+                return ana_stream[k]
+            return ana_stream[k]
 
         def _logits_for(self, tids: list[int]) -> mx.array:
             arr = np.full((len(tids), vocab_n), -10.0, dtype=np.float32)

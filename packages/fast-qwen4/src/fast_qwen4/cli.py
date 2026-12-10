@@ -116,9 +116,9 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--kv-mode",
-        choices=("bf16", "q8", "q4_quarot", "auto"),
-        default="bf16",
-        help="QSA KV cache precision: bf16 (default, fastest <=8K), q8 (2x smaller), q4_quarot (4x smaller), or auto",
+        choices=("auto", "bf16", "q8", "q4_quarot"),
+        default="auto",
+        help="QSA KV cache precision: auto (default: bf16 <=8K, q4_quarot on long-context/heavy-batch), bf16, q8 (2x smaller), or q4_quarot (4x smaller)",
     )
     parser.add_argument(
         "--indexer-mode",
@@ -128,8 +128,9 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--fp32-router",
-        action="store_true",
-        help="Use fused FP32 MoE router logits, softmax, top-k, and combine across all B>=1 to eliminate BF16 tie flips",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use exact FP32 MoE router logits, softmax, top-k, and combine across all B>=1 to eliminate BF16 tie flips (default: enabled; pass --no-fp32-router to opt out)",
     )
     parser.add_argument(
         "--l5-dir",
@@ -338,7 +339,9 @@ def _effective_gdn_mode(mode: str) -> str:
     return "fp32" if mode == "auto" else mode
 
 
-def _engine_kwargs(args: argparse.Namespace, *, profile: str) -> dict[str, Any]:
+def _engine_kwargs(
+    args: argparse.Namespace, *, profile: str, load_vision: bool = False
+) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "model_dir": str(args.model) if args.model is not None else None,
         "local_files_only": not bool(args.download),
@@ -349,17 +352,19 @@ def _engine_kwargs(args: argparse.Namespace, *, profile: str) -> dict[str, Any]:
         "load_mtp": "auto" if args.mtp == "auto" else (args.mtp == "on"),
         "gdn_state_mode": _effective_gdn_mode(args.gdn_state_mode),
     }
+    if load_vision:
+        kwargs["load_vision"] = True
     offload = getattr(args, "cold_expert_offload", "auto")
     if offload != "auto":
         kwargs["cold_expert_offload_ratio"] = offload
-    kv_mode = getattr(args, "kv_mode", "bf16")
-    if kv_mode != "bf16":
+    kv_mode = getattr(args, "kv_mode", "auto")
+    if kv_mode != "auto":
         kwargs["kv_mode"] = kv_mode
     indexer_mode = getattr(args, "indexer_mode", "auto")
     if indexer_mode != "auto":
         kwargs["indexer_mode"] = indexer_mode
-    if bool(getattr(args, "fp32_router", False)):
-        kwargs["fp32_router"] = True
+    if not bool(getattr(args, "fp32_router", True)):
+        kwargs["fp32_router"] = False
     if getattr(args, "proud_basis", None):
         kwargs["proud_basis"] = str(args.proud_basis)
     if getattr(args, "l5_dir", None):
@@ -383,10 +388,12 @@ def _engine_kwargs(args: argparse.Namespace, *, profile: str) -> dict[str, Any]:
     return kwargs
 
 
-def _make_engine(args: argparse.Namespace, *, profile: str):
+def _make_engine(args: argparse.Namespace, *, profile: str, load_vision: bool = False):
     from .engine import FastQwen4Engine
 
-    return FastQwen4Engine(**_engine_kwargs(args, profile=profile))
+    return FastQwen4Engine(
+        **_engine_kwargs(args, profile=profile, load_vision=load_vision)
+    )
 
 
 def _thinking_extra_kwargs(
@@ -969,7 +976,7 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
                 out_dir,
                 box_bits=int(args.box_bits),
                 input_transform=str(args.input_transform),
-                dual_grid=bool(args.dual_grid),
+                dual_grid="auto" if args.dual_grid is None else bool(args.dual_grid),
                 h_diag_map=h_diag_map,
                 adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
                 use_esg=bool(args.use_esg),
@@ -980,6 +987,7 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
                         "format": "l5",
                         "root": str(man.root),
                         "box_bits": man.box_bits,
+                        "dual_grid": man.dual_grid,
                         "input_transform": man.input_transform,
                         "layers": len(man.layer_files),
                     },
@@ -993,7 +1001,6 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
 
 def _cmd_ocr(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     from PIL import Image
-    from .engine import FastQwen4Engine
     from .vision import QWEN4_OCR_PROMPT
 
     try:
@@ -1001,39 +1008,9 @@ def _cmd_ocr(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    kw: dict[str, Any] = {
-        "model_dir": args.model,
-        "local_files_only": not bool(args.download),
-        "vocab_out": args.vocab_profile,
-        "ple_path": args.ple_path,
-        "ple_mmap": args.ple_mmap,
-        "profile": "interactive",
-        "load_mtp": "auto" if args.mtp == "auto" else (args.mtp == "on"),
-        "load_vision": True,
-        "gdn_state_mode": _effective_gdn_mode(args.gdn_state_mode),
-    }
-    if getattr(args, "l5_dir", None):
-        kw["l5_dir"] = args.l5_dir
-        kw["l5_backend"] = str(getattr(args, "l5_backend", "auto"))
-    if getattr(args, "e8_dir", None):
-        kw["e8_dir"] = args.e8_dir
-        kw["e8_backend"] = str(getattr(args, "e8_backend", "auto"))
-    if getattr(args, "xort_dir", None):
-        kw["xort_dir"] = args.xort_dir
-    if getattr(args, "prefix_disk_dir", None):
-        kw["prefix_disk_dir"] = str(args.prefix_disk_dir)
-        kw["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
-        kw["prefix_disk_min_tokens"] = int(getattr(args, "prefix_disk_min_tokens", 2048))
-        kw["prefix_disk_admission_min_hits"] = int(
-            getattr(args, "prefix_disk_admission_min_hits", 2)
-        )
-        kw["prefix_disk_pin_sessions"] = bool(
-            getattr(args, "prefix_disk_pin_sessions", False)
-        )
-
     prompt = args.prompt or QWEN4_OCR_PROMPT
     results_out: list[dict[str, Any]] = []
-    with FastQwen4Engine(**kw) as eng:
+    with _make_engine(args, profile="interactive", load_vision=True) as eng:
         for img_path in args.images:
             pil_img = Image.open(img_path).convert("RGB")
             gen = eng.ocr_image(
@@ -1282,7 +1259,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--e8-bits", type=int, choices=(2, 3), default=2, help="E8 bit-width (2=wc1_c default, 3=E8-3b)")
     p_pl.add_argument("--compand-mode", choices=("auto", "wc1_c", "none"), default="auto", help="E8 companding mode (auto -> wc1_c for symmetric E8-2b)")
     p_pl.add_argument("--input-transform", choices=("fwht64", "rht4096", "none"), default="fwht64")
-    p_pl.add_argument("--dual-grid", action="store_true", help="Enable L5 dual-grid companding")
+    p_pl.add_argument(
+        "--dual-grid",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable L5 dual-grid companding (default: enabled for R4/R5, disabled for R3; pass --no-dual-grid to disable)",
+    )
     p_pl.add_argument("--h-diag-npz", default=None, help="Optional .npz mapping projection stems to diagonal H_ii curvature")
     p_pl.add_argument("--adaptive-fwht-gate", action="store_true", help="Auto-select zero-FWHT weighted CVP vs FWHT64 per projection")
     p_pl.add_argument("--use-esg", action="store_true", help="Apply SwiGLU ESG_d channel permutation when down_proj H_ii is given")

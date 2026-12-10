@@ -163,6 +163,18 @@ def _validate_dual_grid(box_bits: int, dual_grid: bool, *, symmetric: bool = Tru
     return dual_grid
 
 
+def _resolve_dual_grid(
+    box_bits: int,
+    dual_grid: bool | str,
+    *,
+    symmetric: bool = True,
+) -> bool:
+    """Resolve ``dual_grid`` (``'auto'`` -> ``True`` for symmetric R4/R5, ``False`` otherwise)."""
+    if isinstance(dual_grid, str) and dual_grid == "auto":
+        return bool(symmetric and int(box_bits) in L5_DUAL_GRID_VALID_BOX_BITS)
+    return _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
+
+
 def l5_dual_grid_plane_params(
     box_bits: int,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -2925,41 +2937,65 @@ def quantize_l5_fused_g64_np(
     fwht_block: int = 0,
     use_subgain: bool = True,
     mode: str = "fast",
-    dual_grid: bool = False,
+    dual_grid: bool | str = False,
     h_diag: Any | None = None,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
 ) -> np.ndarray:
-    """Pure-NumPy CPU quantizer emitting bit-planed fused-g64 ``L_5`` ``uint32`` weights.
+    """Pure-NumPy CPU quantizer emitting headerless bit-planed fused-g64 ``L_5`` ``uint32`` weights.
 
-    Defaults to the promoted production configuration (``box_bits=4`` at ``3.000 bpw`` exact,
-    mandatory 6-bit relative sub-gain ``use_subgain=True``, and Plotkin-Dumer ``mode="fast"``).
-    Pass ``dual_grid=True`` (``box_bits in {4, 5}``, ``symmetric=True``) to enable zero-byte
-    Arm C ``w3[15]`` overlapping-MSB companded dual-grid selection.
-    When ``h_diag`` is supplied (``fs-gsny`` / ``fs-qiq5``, requires ``box_bits=4``,
-    ``dual_grid=False``, ``fwht_block=0``), delegates directly to
-    ``fast_shared.weighted_cvp.quantize_l5_r4_weighted_cvp``.
+    Defaults to ``dual_grid=False`` to preserve exact encode/decode symmetry with raw headerless
+    decoders (`dequantize_l5_fused_g64_np`, `unpack_l5_fused_g64`, `qmm_l5`, `gather_qmm_l5*`).
+    Pass ``dual_grid=True`` or ``dual_grid="auto"`` (resolving to ``True`` for symmetric
+    ``box_bits in {4, 5}`` and ``False`` otherwise) to enable zero-byte Arm C ``w3[15]``
+    overlapping-MSB dual-grid; self-describing module/IO APIs (`L5Linear.from_linear`,
+    `FastL5SwitchGLUAdapter.from_switch_glu`, `save_l5_model_dir`) default to ``dual_grid="auto"``.
+    When ``h_diag`` is supplied (``fs-gsny`` / ``fs-qiq5`` / ``fs-kg14``, requires
+    ``box_bits in {4, 5}``, ``fwht_block=0``), delegates directly to
+    ``fast_shared.weighted_cvp.quantize_l5_r4_weighted_cvp`` (``box_bits=4, dual_grid=False``)
+    or ``fast_shared.weighted_cvp.quantize_l5_weighted_cvp_stacked`` (``dual_grid=True`` or
+    ``box_bits=5``).
     """
     r = _validate_box_bits(box_bits)
-    dg = _validate_dual_grid(r, dual_grid, symmetric=symmetric)
+    dg = _resolve_dual_grid(r, dual_grid, symmetric=symmetric)
     m_mode = _validate_mode(mode)
     if fwht_block not in (0, 32, 64):
         raise ValueError(f"Expected fwht_block in {{0, 32, 64}}, got {fwht_block}")
     if h_diag is not None:
-        if r != 4 or dg or fwht_block != 0:
+        if r not in (4, 5) or fwht_block != 0:
             raise ValueError(
                 "Weighted CVP (h_diag) in quantize_l5_fused_g64_np requires "
-                f"box_bits=4, dual_grid=False, fwht_block=0; got box_bits={r}, dual_grid={dg}, fwht_block={fwht_block}"
+                f"box_bits in {{4, 5}} and fwht_block=0; got box_bits={r}, dual_grid={dg}, fwht_block={fwht_block}"
             )
-        from .weighted_cvp import quantize_l5_r4_weighted_cvp
+        if r == 4 and not dg:
+            from .weighted_cvp import quantize_l5_r4_weighted_cvp
+
+            return np.asarray(
+                quantize_l5_r4_weighted_cvp(
+                    w,
+                    h_diag,
+                    symmetric=symmetric,
+                    alpha_grid=alpha_grid,
+                    use_subgain=use_subgain,
+                    use_esg=use_esg,
+                    damp_ratio=damp_ratio,
+                    use_gpu=False,
+                    return_mlx=False,
+                ),
+                dtype=np.uint32,
+            )
+        from .weighted_cvp import quantize_l5_weighted_cvp_stacked
 
         return np.asarray(
-            quantize_l5_r4_weighted_cvp(
+            quantize_l5_weighted_cvp_stacked(
                 w,
                 h_diag,
+                box_bits=r,
+                dual_grid=dg,
                 symmetric=symmetric,
-                alpha_grid=alpha_grid,
                 use_subgain=use_subgain,
+                gauge_mode="rms",
+                alpha_grid=alpha_grid,
                 use_esg=use_esg,
                 damp_ratio=damp_ratio,
                 use_gpu=False,

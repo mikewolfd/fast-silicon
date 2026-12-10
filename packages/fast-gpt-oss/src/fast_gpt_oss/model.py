@@ -428,6 +428,15 @@ def pack_gpt_oss_layer_tensors(
         in_ln_w = _as_dtype(in_ln_w, bf16_dtype)
         pa_ln_w = _as_dtype(pa_ln_w, bf16_dtype)
 
+    r_w_packed = r_w
+    if not r_quant:
+        if bf16_dtype is not None and r_w.dtype == bf16_dtype:
+            r_w_packed = r_w
+        elif r_w.dtype in (f16_dtype, f32_dtype):
+            r_w_packed = r_w
+        else:
+            r_w_packed = _as_dtype(r_w, bf16_dtype if bf16_dtype is not None else f16_dtype)
+
     return {
         "is_full": (layer_type == "full_attention"),
         "in_ln": in_ln_w,
@@ -448,8 +457,7 @@ def pack_gpt_oss_layer_tensors(
         "o_quant": o_quant,
         "o_bits": o_bits,
         "o_gs": o_gs,
-        "r_w": r_w if r_quant else _as_dtype(r_w, f16_dtype),
-        "r_w_f32": None if r_quant else _as_dtype(r_w, f32_dtype),
+        "r_w": r_w_packed,
         "r_s": _as_dtype(r_s_raw, f16_dtype) if r_quant else None,
         "r_b": _as_dtype(weights[p + "mlp.router.biases"], f16_dtype) if r_quant else None,
         "r_bias": _as_dtype(weights[p + "mlp.router.bias"], f16_dtype),
@@ -1175,11 +1183,39 @@ class FastGptOssModel:
         )
         return out16.reshape(shape), out32.reshape(shape)
 
-    def _route_f32(self, h: Any, ld: dict[str, Any]) -> tuple[Any, Any, Any]:
-        """Compute `(pn_f16, topk_inds, topk_scores_f32)` with exact `float32` router projection + softmax."""
+    def rms_bf16_and_f32(self, h: Any, w: Any) -> tuple[Any, Any]:
+        """Compute exact `bfloat16` NAXTile expert input alongside `fp32` router input from one `bfloat16` RMSNorm pass."""
         import mlx.core as mx
 
-        pn, pn_f32 = self.rms_f16_and_f32(h, ld["pa_ln"])
+        if (
+            self._kernels is None
+            or "rmsnorm_bf16_to_bf16_f32" not in self._kernels
+            or h.dtype != mx.bfloat16
+            or w.dtype != mx.bfloat16
+        ):
+            out_f32 = mx.fast.rms_norm(h.astype(mx.float32), w.astype(mx.float32), self.eps)
+            return out_f32.astype(mx.bfloat16), out_f32
+        shape = h.shape
+        n_tok = int(math.prod(shape[:-1]))
+        out_bf16, out_f32 = self._kernels["rmsnorm_bf16_to_bf16_f32"](  # guard: allow-fp32
+            inputs=[mx.contiguous(h.reshape(n_tok, self.H)), mx.contiguous(w), self.eps_arr],
+            grid=(n_tok * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(n_tok, self.H), (n_tok, self.H)],
+            output_dtypes=[mx.bfloat16, mx.float32],
+        )
+        return out_bf16.reshape(shape), out_f32.reshape(shape)
+
+    def _route_f32(self, h: Any, ld: dict[str, Any]) -> tuple[Any, Any, Any]:
+        """Compute `(pn, topk_inds, topk_scores_f32)` with exact `float32` router projection + softmax."""
+        import mlx.core as mx
+        from fast_shared.moe_router_metal import moe_gate_logits_fp32
+
+        n_tok = int(math.prod(h.shape[:-1]))
+        if n_tok > 1 and self._can_use_nax_moe(n_tok):
+            pn, pn_f32 = self.rms_bf16_and_f32(h, ld["pa_ln"])
+        else:
+            pn, pn_f32 = self.rms_f16_and_f32(h, ld["pa_ln"])
         bias_f32 = ld["r_bias_f32"] if ld.get("r_bias_f32") is not None else ld["r_bias"].astype(mx.float32)
         if ld["r_quant"]:
             if not ld.get("_r_quant_checked", False):
@@ -1204,8 +1240,7 @@ class FastGptOssModel:
                 + bias_f32
             )
         else:
-            r_w_f32 = ld["r_w_f32"] if ld.get("r_w_f32") is not None else ld["r_w"].astype(mx.float32)
-            rl = mx.matmul(pn_f32, r_w_f32.T) + bias_f32
+            rl = moe_gate_logits_fp32(pn_f32, ld["r_w"], bias=bias_f32)
         inds, scores = self._route_c(rl.reshape(-1, self.num_local_experts))
         return pn, inds, scores
 
@@ -1220,7 +1255,7 @@ class FastGptOssModel:
         k_pos = mx.arange(kv_len, dtype=mx.int32)[None, :]
         diff = q_pos - k_pos
         valid = (diff >= 0) & (diff < self.swa)
-        return mx.where(valid, mx.array(0.0, dtype=dtype), mx.array(-40000.0, dtype=dtype))
+        return mx.where(valid, mx.array(0.0, dtype=dtype), mx.array(-float("inf"), dtype=dtype))
 
     def _swa_prefill_attn(self, q: Any, k_att: Any, v_att: Any, ld: dict[str, Any]) -> Any:
         """Route `Apple10` (`NAX`) SWA prefill to `mx.fast.scaled_dot_product_attention(..., sinks=...)`

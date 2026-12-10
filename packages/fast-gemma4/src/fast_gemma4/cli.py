@@ -803,12 +803,23 @@ def _cmd_pack_lattice(args: argparse.Namespace) -> int:
                 out_dir,
                 box_bits=int(args.box_bits),
                 input_transform=str(args.input_transform),
-                dual_grid=bool(args.dual_grid),
+                dual_grid="auto" if args.dual_grid is None else bool(args.dual_grid),
                 h_diag_map=h_diag_map,
                 adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
                 use_esg=bool(args.use_esg),
             )
-            print(json.dumps({"format": "l5", "root": str(man.root), "box_bits": man.box_bits, "layers": len(man.layer_files)}, indent=2))
+            print(
+                json.dumps(
+                    {
+                        "format": "l5",
+                        "root": str(man.root),
+                        "box_bits": man.box_bits,
+                        "dual_grid": man.dual_grid,
+                        "layers": len(man.layer_files),
+                    },
+                    indent=2,
+                )
+            )
     finally:
         eng.close()
     return 0
@@ -973,7 +984,12 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--e8-bits", type=int, choices=(2, 3), default=2)
     pl.add_argument("--compand-mode", choices=("auto", "wc1_c", "none"), default="auto")
     pl.add_argument("--input-transform", choices=("fwht64", "rht4096", "none"), default="fwht64")
-    pl.add_argument("--dual-grid", action="store_true")
+    pl.add_argument(
+        "--dual-grid",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable L5 dual-grid companding (default: enabled for R4/R5, disabled for R3; pass --no-dual-grid to disable)",
+    )
     pl.add_argument("--h-diag-npz", default=None)
     pl.add_argument("--adaptive-fwht-gate", action="store_true")
     pl.add_argument("--use-esg", action="store_true")

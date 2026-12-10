@@ -435,21 +435,27 @@ def test_engine_planning_server_pipeline_and_cli_cpu(tmp_path: Path) -> None:
             ]
             return GenerationBatchResult(items=items, stats={"docs": len(prompts), "elapsed_sec": 0.01, "decode_sec": 0.005, "docs_per_sec": 100.0})
 
+    import http.client
+
     eng = _MockGptOssEngine()
     with FastGptOssServer(eng, port=0, coalesce_ms=25.0, max_batch_size=8) as srv:
-        base = f"http://127.0.0.1:{srv.port}"
-        with urllib.request.urlopen(f"{base}/health") as r:
-            hp = json.loads(r.read().decode("utf-8"))
+        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+        try:
+            conn.request("GET", "/health")
+            hp = json.loads(conn.getresponse().read().decode("utf-8"))
+        finally:
+            conn.close()
         assert hp["status"] == "ok" and hp["vocab_out"] == 131072
 
         def _post(path: str, body: dict):
-            req = urllib.request.Request(
-                f"{base}{path}",
-                data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req) as resp:
+            c = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+            try:
+                c.request("POST", path, body=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+                resp = c.getresponse()
+                assert resp.status == 200, f"HTTP {resp.status}"
                 return resp.read().decode("utf-8")
+            finally:
+                c.close()
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             futs = [
@@ -472,13 +478,17 @@ def test_engine_planning_server_pipeline_and_cli_cpu(tmp_path: Path) -> None:
         assert "chat.completion.chunk" in sse_body and "[DONE]" in sse_body
 
     with UnifiedOpenAIServer(chat_engines={"gpt-oss-20b": srv.adapter}, port=0) as usrv:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{usrv.port}/v1/chat/completions",
-            data=json.dumps({"model": "gpt-oss-20b", "messages": [{"role": "user", "content": "x"}]}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req) as r:
-            uresp = json.loads(r.read().decode("utf-8"))
+        uc = http.client.HTTPConnection("127.0.0.1", usrv.port, timeout=5)
+        try:
+            uc.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"model": "gpt-oss-20b", "messages": [{"role": "user", "content": "x"}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            uresp = json.loads(uc.getresponse().read().decode("utf-8"))
+        finally:
+            uc.close()
         assert "fast_gpt_oss" in uresp
 
     # JSONL + Parquet extraction
@@ -802,17 +812,24 @@ def test_http_adapter_whitespace_flexible_and_compact_contract_cpu(tmp_path: Pat
     adapter = FastGptOssOpenAIAdapter(eng)
     assert adapter.default_whitespace_flexible is True
 
+    import http.client
+
     with FastGptOssServer(eng, port=0) as srv:
-        base = f"http://127.0.0.1:{srv.port}"
 
         def _post(path: str, payload: dict) -> dict:
-            req = urllib.request.Request(
-                f"{base}{path}",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            c = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+            try:
+                c.request(
+                    "POST",
+                    path,
+                    body=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = c.getresponse()
+                assert resp.status == 200, f"HTTP {resp.status}"
                 return json.loads(resp.read().decode("utf-8"))
+            finally:
+                c.close()
 
         rf = {"type": "json_schema", "json_schema": {"name": "s", "schema": schema}}
 
@@ -2749,7 +2766,6 @@ def test_gpt_oss_route_f32_fp64_parity_cpu() -> None:
             "pa_ln": pa_ln,
             "r_quant": False,
             "r_w": r_w,
-            "r_w_f32": r_w.astype(mx.float32),
             "r_bias": r_bias,
             "r_bias_f32": r_bias.astype(mx.float32),
         }

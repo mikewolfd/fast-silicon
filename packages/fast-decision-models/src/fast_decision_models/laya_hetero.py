@@ -62,7 +62,8 @@ def _build_laya_packed_batch_tensors(
     """Build 2D `(B, S)` `ids`, `pos_2d`, `qtypes_2d`, and `BF16` `(B, 1, S, S)` block-diagonal masks.
 
     Avoids `mlx_embeddings` 1D `(B*S,)` `position_ids` bug and `FP32` `-1e9` dense mask upcasts:
-    every packed segment resets `pos_2d` to `0..len(seg)-1` and uses exact `mx.bfloat16` `-1e4` masks.
+    every packed segment resets `pos_2d` to `0..len(seg)-1` and uses exact `mx.bfloat16` `-inf` masks
+    (with diagonal self-attention on padded query rows so softmax never sees an all-`-inf` row).
     """
     B = len(lanes)
     raw_max = max(sum(len(items[idx]["ids"]) for idx in ln) for ln in lanes)
@@ -95,13 +96,15 @@ def _build_laya_packed_batch_tensors(
     seg_mx = mx.array(seg_np, dtype=mx.int32)
     qt_mx = mx.array(qt_np, dtype=mx.int32)
 
+    idx_mx = mx.array(np.arange(S, dtype=np.int32), dtype=mx.int32)
+    pad_self = (seg_mx[:, None, :, None] < 0) & (idx_mx[None, None, :, None] == idx_mx[None, None, None, :])
     same_seg = (seg_mx[:, None, :, None] == seg_mx[:, None, None, :]) & (seg_mx[:, None, None, :] >= 0)
     z_bf16 = mx.array(0.0, dtype=mx.bfloat16)
-    neg_bf16 = mx.array(-1e4, dtype=mx.bfloat16)
-    full_mask_bf16 = mx.where(same_seg, z_bf16, neg_bf16)
+    neg_bf16 = mx.array(-float("inf"), dtype=mx.bfloat16)
+    full_mask_bf16 = mx.where(same_seg | pad_self, z_bf16, neg_bf16)
 
     dist = mx.abs(pos_mx[:, None, :, None] - pos_mx[:, None, None, :])
-    in_win = same_seg & (dist <= int(local_half_win))
+    in_win = (same_seg & (dist <= max(0, int(local_half_win)))) | pad_self
     swa_mask_bf16 = mx.where(in_win, z_bf16, neg_bf16)
 
     return ids_mx, pos_mx, qt_mx, full_mask_bf16, swa_mask_bf16, marker_meta

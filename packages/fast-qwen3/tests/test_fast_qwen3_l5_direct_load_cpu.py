@@ -242,6 +242,9 @@ def test_qwen3_l5_direct_load_skips_linear_and_vision_shards_zero_ulp(
         in_place=True,
     )
     assert manifest.kind == "dense"
+    assert manifest.dual_grid is True
+    assert manifest.resolve_projection_spec("layers.0.mlp.down_proj")["dual_grid"] is True
+    assert manifest.resolve_projection_spec("layers.1.mlp.down_proj")["dual_grid"] is False
     assert sorted(manifest.layer_files) == [0, 1]
 
     # Spy on mx.load to verify linear-only and vision-only base shards are NEVER opened!
@@ -293,8 +296,11 @@ def test_qwen3_l5_direct_load_skips_linear_and_vision_shards_zero_ulp(
     assert direct.layers[1].self_attn.qkvg_group.num_gemms == 1
     assert isinstance(direct.layers[1].self_attn.qkvg_group.buckets[0], L5Linear)
     assert direct.layers[1].mlp.gate_up.num_gemms == 1
+    assert isinstance(direct.layers[0].mlp.down_proj, L5Linear)
+    assert direct.layers[0].mlp.down_proj.dual_grid is True
     assert isinstance(direct.layers[1].mlp.down_proj, L5Linear)
     assert direct.layers[1].mlp.down_proj.box_bits == 3
+    assert direct.layers[1].mlp.down_proj.dual_grid is False
     assert direct.layers[1].mlp.down_proj.input_transform == "none"
 
     # 0.0 ULP parity vs in-place quantized ref AND vs post-hoc install_l5_adapters_from_dir
@@ -445,7 +451,14 @@ def test_qwen3_l5_partial_layer_partial_projection_and_validation_errors(
             "layers.1.mlp.down_proj.fused": l5_down.fused,
         },
     )
-    write_l5_manifest(l5_partial_proj, kind="dense", layer_files={1: rel_pp}, box_bits=4)
+    assert l5_gate.dual_grid is True and l5_down.dual_grid is True
+    write_l5_manifest(
+        l5_partial_proj,
+        kind="dense",
+        layer_files={1: rel_pp},
+        box_bits=4,
+        dual_grid=l5_gate.dual_grid,
+    )
     pp_direct, _ = load_qwen3_model_with_l5_dir(
         base_dir,
         l5_dir=l5_partial_proj,
@@ -455,7 +468,18 @@ def test_qwen3_l5_partial_layer_partial_projection_and_validation_errors(
     )
     assert pp_direct.layers[1].mlp.gate_up.num_gemms == 2  # 1 L5Linear (gate) + 1 nn.Linear (up)
     assert isinstance(pp_direct.layers[1].mlp.down_proj, L5Linear)
+    assert pp_direct.layers[1].mlp.down_proj.dual_grid is True
     assert isinstance(pp_direct.layers[1].self_attn.o_proj, nn.Linear)
+    # Guard against garbage==garbage manifest mismatch: verify 0.0 ULP vs in-memory l5_down AND high cosine vs BF16 base!
+    x_probe = mx.random.normal((1, 3, cfg.intermediate_size), dtype=mx.bfloat16) * 0.25
+    y_pp_dn = pp_direct.layers[1].mlp.down_proj(x_probe)
+    y_mem_dn = l5_down(x_probe)
+    y_base_dn = ref_pp.layers[1].mlp.down_proj(x_probe)
+    mx.eval(y_pp_dn, y_mem_dn, y_base_dn)
+    assert np.array_equal(_bf16_u16(y_pp_dn), _bf16_u16(y_mem_dn))
+    a_dn = np.asarray(y_pp_dn.astype(mx.float32), dtype=np.float64).ravel()
+    b_dn = np.asarray(y_base_dn.astype(mx.float32), dtype=np.float64).ravel()
+    assert float(np.dot(a_dn, b_dn) / (np.linalg.norm(a_dn) * np.linalg.norm(b_dn) + 1e-12)) > 0.90
     install_l5_adapters_from_dir(ref_pp, l5_partial_proj, backend="simdgroup")
     assert np.array_equal(_bf16_u16(pp_direct(toks)), _bf16_u16(ref_pp(toks)))
 

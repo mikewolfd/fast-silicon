@@ -1321,31 +1321,62 @@ def _compute_distill_loss(
 
     use_kl = teacher_topk_ids is not None and teacher_topk_probs is not None and token_kl_weights is not None
     use_ce = token_ce_weights is not None
-    losses: list[mx.array] = []
-    for c0 in range(0, n_ans, int(chunk_size)):
-        c1 = min(n_ans, c0 + int(chunk_size))
-        logits = _lm_head_softcap_logits_f32(model, h_ans[c0:c1])
-        lse = mx.logsumexp(logits, axis=-1, keepdims=True)
-        c_loss = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
-        if use_kl:
-            assert teacher_topk_ids is not None and teacher_topk_probs is not None and token_kl_weights is not None
-            t_ids = teacher_topk_ids[c0:c1]
-            t_probs = teacher_topk_probs[c0:c1]
-            s_top_logp = mx.take_along_axis(logits, t_ids, axis=-1) - lse
-            kl_vec = -mx.sum(t_probs * s_top_logp, axis=-1)
-            c_loss = c_loss + mx.sum(kl_vec * token_kl_weights[c0:c1])
-        if use_ce:
-            assert token_ce_weights is not None
-            y_sub = targets[c0:c1]
-            y_logits = mx.take_along_axis(logits, y_sub[:, None], axis=-1)[:, 0]
-            ce_vec = lse[:, 0] - y_logits
-            c_loss = c_loss + mx.sum(ce_vec * token_ce_weights[c0:c1])
-        losses.append(c_loss)
+    if not use_kl and not use_ce:
+        return mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
 
-    tot = losses[0]
-    for cl in losses[1:]:
-        tot = tot + cl
-    return tot * (1.0 / float(n_ans))
+    from fast_shared.chunked_head import chunked_ce_loss, chunked_forward_kl_loss
+
+    raw_cap = float(getattr(model, "softcap", 0.0) or 0.0)
+    eff_cap = raw_cap if raw_cap > 0.0 else None
+    inv_n = mx.array(1.0 / float(n_ans), dtype=mx.float32)  # guard: allow-fp32
+
+    if use_kl and use_ce:
+        assert teacher_topk_ids is not None and teacher_topk_probs is not None
+        assert token_kl_weights is not None and token_ce_weights is not None
+        w_kl = token_kl_weights.astype(mx.float32) * inv_n  # guard: allow-fp32
+        w_ce = token_ce_weights.astype(mx.float32) * inv_n  # guard: allow-fp32
+        ids_all = mx.concatenate([teacher_topk_ids.astype(mx.int32), targets[:, None].astype(mx.int32)], axis=-1)
+        probs_all = mx.concatenate(
+            [teacher_topk_probs.astype(mx.float32) * w_kl[:, None], w_ce[:, None]],  # guard: allow-fp32
+            axis=-1,
+        )
+        return chunked_forward_kl_loss(
+            model.lm_head,
+            h_ans,
+            topk_ids=ids_all,
+            topk_probs=probs_all,
+            softcap=eff_cap,
+            reduction="sum",
+            include_teacher_entropy=False,
+            renormalize_topk=False,
+            chunk_size=int(chunk_size),
+        )
+
+    if use_kl:
+        assert teacher_topk_ids is not None and teacher_topk_probs is not None and token_kl_weights is not None
+        return chunked_forward_kl_loss(
+            model.lm_head,
+            h_ans,
+            topk_ids=teacher_topk_ids,
+            topk_probs=teacher_topk_probs,
+            softcap=eff_cap,
+            token_weights=token_kl_weights.astype(mx.float32) * inv_n,  # guard: allow-fp32
+            reduction="sum",
+            include_teacher_entropy=False,
+            renormalize_topk=False,
+            chunk_size=int(chunk_size),
+        )
+
+    assert token_ce_weights is not None
+    return chunked_ce_loss(
+        model.lm_head,
+        h_ans,
+        targets,
+        softcap=eff_cap,
+        token_weights=token_ce_weights.astype(mx.float32) * inv_n,  # guard: allow-fp32
+        reduction="sum",
+        chunk_size=int(chunk_size),
+    )
 
 
 @dataclass

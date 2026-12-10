@@ -54,6 +54,7 @@ from .packager import (
 )
 from .paths import Gemma4Paths, resolve_paths
 from .tokenizer import DEFAULT_KEPT_VOCAB_SIZE, FULL_VOCAB_SIZE, VocabRemapper
+from fast_shared.moe_router_metal import moe_gate_logits_fp32
 
 try:
     from fast_shared.moe_qmv_metal import (
@@ -756,10 +757,7 @@ class Gemma4Router:
         self.scaled_norm_w = self.scaled_norm_w_f32.astype(dtype)
         self.top_k = int(top_k)
         self.eps = float(eps)
-        self.proj_w_f32_t: mx.array | None = None
-        if isinstance(proj, nn.Linear):
-            self.proj_w_f32_t = mx.contiguous(proj.weight.astype(mx.float32).T)  # guard: allow-fp32
-        elif isinstance(proj, nn.QuantizedLinear):
+        if isinstance(proj, nn.QuantizedLinear):
             if os.environ.get("FAST_SILICON_ALLOW_QUANTIZED_ROUTER", "0") != "1":
                 msg = (
                     f"Quantized Gemma4Router.proj detected ({proj.bits}-bit); "
@@ -777,14 +775,17 @@ class Gemma4Router:
         x_f32 = x.astype(mx.float32)
         x_norm = mx.fast.rms_norm(x_f32, self.scaled_norm_w_f32, self.eps)
         if isinstance(self.proj, nn.Linear):
-            w_f32_t = self.proj_w_f32_t
-            if w_f32_t is None:
-                w_f32_t = self.proj.weight.astype(mx.float32).T
-            scores = mx.matmul(x_norm, w_f32_t)
-            if "bias" in self.proj and self.proj.bias is not None:
-                scores = scores + self.proj.bias.astype(mx.float32)
+            bias = self.proj.bias if ("bias" in self.proj and self.proj.bias is not None) else None
+            scores = moe_gate_logits_fp32(x_norm, self.proj.weight, bias=bias)
         elif isinstance(self.proj, nn.QuantizedLinear):
-            scores = self.proj(x_norm).astype(mx.float32)
+            if singleton and x_norm.size > x_norm.shape[-1]:
+                flat = x_norm.reshape(-1, x_norm.shape[-1])
+                scores = mx.concatenate(
+                    [self.proj(flat[j : j + 1]).astype(mx.float32) for j in range(int(flat.shape[0]))],
+                    axis=0,
+                ).reshape(*x_norm.shape[:-1], -1)
+            else:
+                scores = self.proj(x_norm).astype(mx.float32)
         else:
             scores = (_singleton_verify_linear(self.proj, x_norm) if singleton else self.proj(x_norm)).astype(mx.float32)
         top_k_idx = mx.argpartition(scores, kth=-self.top_k, axis=-1)[..., -self.top_k :]
@@ -3193,6 +3194,54 @@ class FastGemma4Model:
         out = np.full(cids.size, -np.inf, dtype=np.float32)
         out[in_bounds] = scored
         return out
+
+    def project_candidate_logits(
+        self,
+        x_in: mx.array,
+        candidate_ids: mx.array | Sequence[int] | np.ndarray,
+        *,
+        precision: str = "native",
+        apply_softcap: bool = True,
+        full_vocab: bool = True,
+    ) -> mx.array:
+        """Compute batched `O(K)` candidate logits `[..., K]` with `0.0 ULP` parity vs `_apply_lm_head` + `mx.take`.
+
+        Avoids scanning all `262,144` rows when scoring a small candidate token set (e.g. `score_multi_question`
+        choice labels). Uses `self._full_lm_head` when `full_vocab=True` (original tokenizer IDs, matching
+        `compute_candidate_vocab_logits_1d`) or `self.lm_head` when `full_vocab=False`.
+        """
+        from fast_shared.chunked_head import project_candidate_head_rows  # noqa: PLC0415
+
+        head = getattr(self, "_full_lm_head", self.embed_tokens) if full_vocab else self.lm_head
+        cap = float(self.softcap) if (apply_softcap and float(getattr(self, "softcap", 0.0) or 0.0) > 0.0) else None
+        sliced = project_candidate_head_rows(
+            head,
+            x_in,
+            candidate_ids,
+            precision=precision,  # type: ignore[arg-type]
+            softcap=cap,
+        )
+        if sliced is not None:
+            return sliced
+
+        # Safe fallback for unrecognized custom/wrapped heads
+        cids_np = np.asarray(candidate_ids, dtype=np.int64).reshape(-1)
+        if full_vocab and getattr(self, "remapper", None) is not None:
+            x_2d = x_in.reshape(-1, self.hidden_size)
+            rows = [
+                self.compute_candidate_vocab_logits_1d(x_2d[r], cids_np, apply_softcap=apply_softcap)
+                for r in range(int(x_2d.shape[0]))
+            ]
+            arr = np.stack(rows, axis=0) if rows else np.empty((0, cids_np.size), dtype=np.float32)
+            return mx.array(arr, dtype=mx.float32).reshape(*x_in.shape[:-1], cids_np.size)  # guard: allow-fp32
+        tids = (
+            candidate_ids.astype(mx.int32).reshape(-1)
+            if isinstance(candidate_ids, mx.array)
+            else mx.array(cids_np, dtype=mx.int32)
+        )
+        lg = self._apply_lm_head(x_in, apply_softcap=apply_softcap)
+        sub = mx.take(lg, tids, axis=-1)
+        return sub.astype(mx.float32) if precision == "fp32" else sub  # guard: allow-fp32
 
     def _apply_lm_head_argmax(
         self,
