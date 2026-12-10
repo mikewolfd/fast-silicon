@@ -10,7 +10,9 @@ Clean-room implementation combining:
       * ``GPU Throttler Counters`` (``HWPI``, ``DPE``, ``IVDM``, ``Misc``, ``Total``,
         ``IVDM: Max Throttle Percent``, ``IVDM: Min Active Throttle Percent``).
       * ``Spill Buffer Usage Histogram`` (total spill events delta + max spill KiB).
-      * ``Energy Model / GPU Energy`` (Joules & average Watts with dynamic unit scaling).
+      * ``Energy Model / GPU Energy`` (AGX nJ) + ``ApplePMGR`` total-SoC package energy
+        channels (``CPU Energy``, ``GPU``, ``GPU SRAM``, ``ANE``, ``DRAM``) for both
+        ``gpu_j_per_tok`` and ``soc_j_per_tok`` (defeating the GPU-only J/tok inversion trap).
   - ``AGXAccelerator.PerformanceStatistics`` via zero-subprocess IOKit ``CFProperty`` lookup
     (with ``ioreg`` subprocess fallback): ``Device Utilization %``, ``Renderer Utilization %``,
     ``Tiler Utilization %``, ``Alloc system memory``, ``In use system memory``,
@@ -51,6 +53,20 @@ _WANT_GPU_SUBGROUPS: frozenset[str] = frozenset(
         "Spill Buffer Usage Histogram",
     }
 )
+
+_WANT_SOC_ENERGY_CHANNELS: frozenset[str] = frozenset(
+    {
+        "CPU Energy",
+        "GPU",
+        "GPU SRAM",
+        "ANE",
+        "ANE Energy",
+        "DRAM",
+        "DRAM Energy",
+    }
+)
+
+_DEFAULT_SOC_SAMPLE_REUSE_S: float = 0.015
 
 _PERF_STAT_KEYS: tuple[tuple[str, str], ...] = (
     ("Device Utilization %", "device_utilization_pct"),
@@ -316,6 +332,86 @@ def scale_energy_to_joules(raw_value: int | float | None, unit_label: str | None
     return val * scale
 
 
+def compute_soc_energy_metrics(
+    *,
+    gpu_energy_j: float | None = None,
+    gpu_pmgr_energy_j: float | None = None,
+    gpu_sram_energy_j: float | None = None,
+    cpu_energy_j: float | None = None,
+    ane_energy_j: float | None = None,
+    dram_energy_j: float | None = None,
+    elapsed_s: float = 0.0,
+    tokens: int | None = None,
+) -> dict[str, Any]:
+    """Compute GPU + total-SoC package energy (J), average power (W), and J/tok without double-counting GPU.
+
+    Total-SoC package energy (``soc_energy_j``) sums ``GPU + CPU + ANE + DRAM`` (+ ``GPU SRAM`` when
+    present). To avoid both GPU double-counting and mJ-vs-nJ rounding inversion, the GPU contribution
+    to SoC energy uses ``max(gpu_agx, gpu_pmgr) + gpu_sram``. If no non-GPU package rails
+    (``cpu`` / ``ane`` / ``dram``) are available, ``soc_*`` fields degrade cleanly to ``None`` so
+    GPU-only energy is never misreported as total-SoC package energy.
+    """
+    def _clean(val: float | None) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        f = float(val)
+        return max(0.0, f) if (f == f and abs(f) != float("inf")) else None
+
+    g_agx = _clean(gpu_energy_j)
+    g_pmgr = _clean(gpu_pmgr_energy_j)
+    g_sram = _clean(gpu_sram_energy_j)
+    c_j = _clean(cpu_energy_j)
+    a_j = _clean(ane_energy_j)
+    d_j = _clean(dram_energy_j)
+
+    eff_gpu_j = g_agx if g_agx is not None else g_pmgr
+    has_non_gpu_soc = any(x is not None for x in (c_j, a_j, d_j))
+
+    soc_j: float | None = None
+    components: list[str] = []
+    if has_non_gpu_soc:
+        total = 0.0
+        if c_j is not None:
+            total += c_j
+            components.append("cpu")
+        if g_agx is not None or g_pmgr is not None:
+            total += max(g_agx or 0.0, g_pmgr or 0.0)
+            components.append("gpu")
+        if g_sram is not None:
+            total += g_sram
+            components.append("gpu_sram")
+        if a_j is not None:
+            total += a_j
+            components.append("ane")
+        if d_j is not None:
+            total += d_j
+            components.append("dram")
+        soc_j = total
+        components.sort()
+
+    eff_elapsed = float(elapsed_s) if elapsed_s is not None else 0.0
+    eff_toks = int(tokens) if (isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0) else None
+
+    gpu_power_w = round(eff_gpu_j / eff_elapsed, 3) if (eff_gpu_j is not None and eff_elapsed > 1e-6) else None
+    soc_power_w = round(soc_j / eff_elapsed, 3) if (soc_j is not None and eff_elapsed > 1e-6) else None
+    gpu_j_per_tok = round(eff_gpu_j / float(eff_toks), 6) if (eff_gpu_j is not None and eff_toks is not None) else None
+    soc_j_per_tok = round(soc_j / float(eff_toks), 6) if (soc_j is not None and eff_toks is not None) else None
+
+    return {
+        "gpu_energy_j": round(eff_gpu_j, 6) if eff_gpu_j is not None else None,
+        "gpu_power_w": gpu_power_w,
+        "gpu_j_per_tok": gpu_j_per_tok,
+        "gpu_sram_energy_j": round(g_sram, 6) if g_sram is not None else None,
+        "cpu_energy_j": round(c_j, 6) if c_j is not None else None,
+        "ane_energy_j": round(a_j, 6) if a_j is not None else None,
+        "dram_energy_j": round(d_j, 6) if d_j is not None else None,
+        "soc_energy_j": round(soc_j, 6) if soc_j is not None else None,
+        "soc_power_w": soc_power_w,
+        "soc_j_per_tok": soc_j_per_tok,
+        "soc_energy_components": components,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Native macOS CoreFoundation / IOKit / libIOReport ctypes handle
 # ---------------------------------------------------------------------------
@@ -329,8 +425,13 @@ class _NativeAgxHandle:
         self.iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
         self.ior: Any | None = None
         self.agx_service: int = 0
+        self.pmgr_service: int = 0
         self.sub: int | None = None
         self.sub_chans: int | None = None
+        self.soc_sub: int | None = None
+        self.soc_sub_chans: int | None = None
+        self._last_soc_sample: int | None = None
+        self._last_soc_ts: float = 0.0
         self._k_ior_channels: int = 0
         self._k_perf_stats: int = 0
         self._perf_cf_keys: list[tuple[int, str]] = []
@@ -348,6 +449,9 @@ class _NativeAgxHandle:
         matching = self.iokit.IOServiceMatching(b"AGXAccelerator")
         if matching:
             self.agx_service = int(self.iokit.IOServiceGetMatchingService(0, matching))
+        pmgr_match = self.iokit.IOServiceMatching(b"ApplePMGR")
+        if pmgr_match:
+            self.pmgr_service = int(self.iokit.IOServiceGetMatchingService(0, pmgr_match))
 
         self._init_ioreport()
 
@@ -357,6 +461,8 @@ class _NativeAgxHandle:
         cf.CFStringCreateWithCString.restype = ctypes.c_void_p
         cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
         cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFRetain.argtypes = [ctypes.c_void_p]
+        cf.CFRetain.restype = ctypes.c_void_p
         cf.CFRelease.argtypes = [ctypes.c_void_p]
         cf.CFRelease.restype = None
         cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
@@ -481,6 +587,11 @@ class _NativeAgxHandle:
         except Exception:
             self.sub = None
             self.sub_chans = None
+        try:
+            self._build_soc_energy_subscription()
+        except Exception:
+            self.soc_sub = None
+            self.soc_sub_chans = None
 
     def cfstr(self, s: str) -> int:
         return int(self.cf.CFStringCreateWithCString(None, s.encode("utf-8"), _K_CF_STRING_ENCODING_UTF8))
@@ -576,6 +687,79 @@ class _NativeAgxHandle:
                 if sub and sub_chans.value:
                     self.sub = int(sub)
                     self.sub_chans = int(sub_chans.value)
+                elif sub_chans.value:
+                    cf.CFRelease(sub_chans.value)
+            finally:
+                cf.CFRelease(fdict)
+        finally:
+            cf.CFRelease(kept)
+            for ref in to_release:
+                cf.CFRelease(ref)
+
+    def _build_soc_energy_subscription(self) -> None:
+        """Build a dedicated filtered ApplePMGR total-SoC Energy Model subscription (CPU+GPU+ANE+DRAM)."""
+        if self.ior is None:
+            return
+        ior = self.ior
+        cf = self.cf
+        array_cbs = ctypes.c_void_p.in_dll(cf, "kCFTypeArrayCallBacks")
+        kept = cf.CFArrayCreateMutable(None, 0, ctypes.byref(array_cbs))
+        template_dict: int | None = None
+        seen_names: set[str] = set()
+        to_release: list[int] = []
+
+        def _collect_soc(ch_dict: int | None) -> None:
+            nonlocal template_dict
+            if not ch_dict:
+                return
+            arr = cf.CFDictionaryGetValue(ch_dict, self._k_ior_channels)
+            if not arr:
+                return
+            if template_dict is None:
+                template_dict = ch_dict
+            cnt = int(cf.CFArrayGetCount(arr))
+            for i in range(cnt):
+                c = cf.CFArrayGetValueAtIndex(arr, i)
+                g = self.py_str(ior.IOReportChannelGetGroup(c))
+                if g != "Energy Model":
+                    continue
+                nm = self.py_str(ior.IOReportChannelGetChannelName(c)).strip()
+                if nm in _WANT_SOC_ENERGY_CHANNELS and nm not in seen_names:
+                    cf.CFArrayAppendValue(kept, c)
+                    seen_names.add(nm)
+
+        try:
+            # Fast driver-scoped path on ApplePMGR (~6 ms init vs ~85 ms global Energy Model scan)
+            if self.pmgr_service and hasattr(ior, "IOReportCopyChannelsForDriver"):
+                pch = ior.IOReportCopyChannelsForDriver(self.pmgr_service, 0, 0, 0, 0)
+                if pch:
+                    to_release.append(int(pch))
+                    _collect_soc(int(pch))
+
+            # Cross-chip fallback if ApplePMGR didn't expose Energy Model directly
+            if int(cf.CFArrayGetCount(kept)) == 0:
+                cg_e = self.cfstr("Energy Model")
+                try:
+                    ch_e = ior.IOReportCopyChannelsInGroup(cg_e, None, 0, 0, 0)
+                    if ch_e:
+                        to_release.append(int(ch_e))
+                        _collect_soc(int(ch_e))
+                finally:
+                    cf.CFRelease(cg_e)
+
+            if template_dict is None or int(cf.CFArrayGetCount(kept)) == 0:
+                return
+
+            fdict = cf.CFDictionaryCreateMutableCopy(None, 0, template_dict)
+            if not fdict:
+                return
+            try:
+                cf.CFDictionarySetValue(fdict, self._k_ior_channels, kept)
+                sub_chans = ctypes.c_void_p()
+                sub = ior.IOReportCreateSubscription(None, fdict, ctypes.byref(sub_chans), 0, None)
+                if sub and sub_chans.value:
+                    self.soc_sub = int(sub)
+                    self.soc_sub_chans = int(sub_chans.value)
                 elif sub_chans.value:
                     cf.CFRelease(sub_chans.value)
             finally:
@@ -682,6 +866,77 @@ class _NativeAgxHandle:
             return None
         s = self.ior.IOReportCreateSamples(self.sub, self.sub_chans, None)
         return int(s) if s else None
+
+    def create_soc_sample(self, *, max_reuse_age_s: float = 0.0) -> int | None:
+        if self.ior is None or self.soc_sub is None or self.soc_sub_chans is None:
+            return None
+        now = time.perf_counter()
+        if (
+            max_reuse_age_s > 0.0
+            and self._last_soc_sample is not None
+            and (now - self._last_soc_ts) <= max_reuse_age_s
+        ):
+            self.cf.CFRetain(self._last_soc_sample)
+            return int(self._last_soc_sample)
+        s = self.ior.IOReportCreateSamples(self.soc_sub, self.soc_sub_chans, None)
+        if not s:
+            return None
+        s_int = int(s)
+        # Retain a cached copy for immediate consecutive window handoff (keeps per-window overhead <= 5 ms)
+        prev = self._last_soc_sample
+        self.cf.CFRetain(s_int)
+        self._last_soc_sample = s_int
+        self._last_soc_ts = time.perf_counter()
+        if prev is not None:
+            self.cf.CFRelease(prev)
+        return s_int
+
+    def decode_soc_delta(self, s1: int, s2: int) -> dict[str, float | None] | None:
+        if self.ior is None or not s1 or not s2:
+            return None
+        delta = self.ior.IOReportCreateSamplesDelta(s1, s2, None)
+        if not delta:
+            return None
+        try:
+            arr = self.cf.CFDictionaryGetValue(delta, self._k_ior_channels)
+            if not arr:
+                return None
+            out: dict[str, float | None] = {
+                "cpu_energy_j": None,
+                "gpu_pmgr_energy_j": None,
+                "gpu_sram_energy_j": None,
+                "ane_energy_j": None,
+                "dram_energy_j": None,
+            }
+            ior = self.ior
+            cnt = int(self.cf.CFArrayGetCount(arr))
+            for i in range(cnt):
+                c = self.cf.CFArrayGetValueAtIndex(arr, i)
+                fmt = int(ior.IOReportChannelGetFormat(c))
+                if fmt != _IOREP_FORMAT_SIMPLE:
+                    continue
+                g = self.py_str(ior.IOReportChannelGetGroup(c))
+                if g != "Energy Model":
+                    continue
+                nm = self.py_str(ior.IOReportChannelGetChannelName(c)).strip()
+                raw_e = int(ior.IOReportSimpleGetIntegerValue(c, 0))
+                unit = self.py_str(ior.IOReportChannelGetUnitLabel(c))
+                joules = scale_energy_to_joules(raw_e, unit)
+                if joules is None:
+                    continue
+                if nm == "CPU Energy":
+                    out["cpu_energy_j"] = joules
+                elif nm == "GPU":
+                    out["gpu_pmgr_energy_j"] = joules
+                elif nm == "GPU SRAM":
+                    out["gpu_sram_energy_j"] = joules
+                elif nm in ("ANE", "ANE Energy"):
+                    out["ane_energy_j"] = joules
+                elif nm in ("DRAM", "DRAM Energy"):
+                    out["dram_energy_j"] = joules
+            return out
+        finally:
+            self.cf.CFRelease(delta)
 
     def release_sample(self, sample_ref: int | None) -> None:
         if sample_ref:
@@ -945,11 +1200,19 @@ def read_pmset_power_mode() -> dict[str, Any] | None:
 
 
 def warm_agx_telemetry() -> bool:
-    """Pre-initialize cached IOKit/IOReport handle and ``sgx`` P-states so timed windows stay < 1 ms."""
+    """Pre-initialize cached IOKit/IOReport handle, PMGR SoC baseline, and ``sgx`` P-states so timed windows stay <= 5 ms."""
     if not _is_darwin():
         return False
     handle = _get_native_handle()
     _ = read_sgx_perf_states(use_cache=True)
+    if handle is not None and handle.soc_sub is not None:
+        try:
+            with _STATE_LOCK:
+                s0 = handle.create_soc_sample(max_reuse_age_s=0.0)
+                if s0 is not None:
+                    handle.release_sample(s0)
+        except Exception:
+            pass
     return handle is not None and (handle.sub is not None or handle.agx_service != 0)
 
 
@@ -1019,11 +1282,20 @@ class AgxTelemetryWindow:
         metrics = win.result  # dict or None when unavailable
     """
 
-    def __init__(self, *, include_perf_stats: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        include_perf_stats: bool = True,
+        include_soc_energy: bool = True,
+        tokens: int | None = None,
+    ) -> None:
         self._include_perf_stats = bool(include_perf_stats)
+        self._include_soc_energy = bool(include_soc_energy)
+        self._tokens = int(tokens) if (isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0) else None
         self._handle: _NativeAgxHandle | None = None
         self._sgx: dict[str, Any] | None = None
         self._s1: int | None = None
+        self._soc_s1: int | None = None
         self._ps1: dict[str, Any] | None = None
         self._t_start: float = 0.0
         self._start_overhead_ms: float = 0.0
@@ -1045,10 +1317,13 @@ class AgxTelemetryWindow:
             try:
                 with _STATE_LOCK:
                     self._s1 = handle.create_sample()
+                    if self._include_soc_energy:
+                        self._soc_s1 = handle.create_soc_sample(max_reuse_age_s=_DEFAULT_SOC_SAMPLE_REUSE_S)
                     if self._include_perf_stats:
                         self._ps1 = handle.read_agx_perf_stats()
             except Exception:
                 self._s1 = None
+                self._soc_s1 = None
                 self._ps1 = None
         elif self._include_perf_stats:
             self._ps1 = read_agx_performance_stats()
@@ -1056,7 +1331,7 @@ class AgxTelemetryWindow:
         self._t_start = time.perf_counter()
         return self
 
-    def stop(self) -> dict[str, Any] | None:
+    def stop(self, *, tokens: int | None = None) -> dict[str, Any] | None:
         if self._stopped:
             return self.result
         self._stopped = True
@@ -1068,8 +1343,10 @@ class AgxTelemetryWindow:
         t_ov1 = time.perf_counter()
         handle = self._handle
         decoded: dict[str, Any] | None = None
+        soc_decoded: dict[str, float | None] | None = None
         ps2: dict[str, Any] | None = None
         s2: int | None = None
+        soc_s2: int | None = None
 
         try:
             if handle is not None:
@@ -1078,6 +1355,10 @@ class AgxTelemetryWindow:
                         s2 = handle.create_sample()
                         if s2 is not None:
                             decoded = handle.decode_delta(self._s1, s2)
+                    if self._include_soc_energy and self._soc_s1 is not None:
+                        soc_s2 = handle.create_soc_sample(max_reuse_age_s=0.0)
+                        if soc_s2 is not None:
+                            soc_decoded = handle.decode_soc_delta(self._soc_s1, soc_s2)
                     if self._include_perf_stats:
                         ps2 = handle.read_agx_perf_stats()
                     if s2 is not None:
@@ -1086,6 +1367,12 @@ class AgxTelemetryWindow:
                     if self._s1 is not None:
                         handle.release_sample(self._s1)
                         self._s1 = None
+                    if soc_s2 is not None:
+                        handle.release_sample(soc_s2)
+                        soc_s2 = None
+                    if self._soc_s1 is not None:
+                        handle.release_sample(self._soc_s1)
+                        self._soc_s1 = None
             elif self._include_perf_stats:
                 ps2 = read_agx_performance_stats()
         except Exception:
@@ -1096,14 +1383,19 @@ class AgxTelemetryWindow:
                             handle.release_sample(s2)
                         if self._s1 is not None:
                             handle.release_sample(self._s1)
-                        self._s1 = None
+                            self._s1 = None
+                        if soc_s2 is not None:
+                            handle.release_sample(soc_s2)
+                        if self._soc_s1 is not None:
+                            handle.release_sample(self._soc_s1)
+                            self._soc_s1 = None
                 except Exception:
                     pass
 
         stop_overhead_ms = (time.perf_counter() - t_ov1) * 1000.0
         total_overhead_ms = round(self._start_overhead_ms + stop_overhead_ms, 3)
 
-        if decoded is None and ps2 is None and self._ps1 is None:
+        if decoded is None and soc_decoded is None and ps2 is None and self._ps1 is None:
             self.result = None
             return None
 
@@ -1114,12 +1406,20 @@ class AgxTelemetryWindow:
         gpuph_m = compute_gpuph_metrics(gpuph_ticks, self._sgx)
         cltm_m = compute_cltm_metrics(cltm_ticks)
 
-        energy_j = decoded["gpu_energy_j"] if decoded else None
-        gpu_energy_j = round(float(energy_j), 6) if energy_j is not None else None
-        gpu_power_w = (
-            round(float(energy_j) / elapsed_s, 3)
-            if (energy_j is not None and elapsed_s > 1e-6)
-            else None
+        eff_tokens = (
+            int(tokens)
+            if (isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0)
+            else self._tokens
+        )
+        energy_m = compute_soc_energy_metrics(
+            gpu_energy_j=decoded["gpu_energy_j"] if decoded else None,
+            gpu_pmgr_energy_j=soc_decoded["gpu_pmgr_energy_j"] if soc_decoded else None,
+            gpu_sram_energy_j=soc_decoded["gpu_sram_energy_j"] if soc_decoded else None,
+            cpu_energy_j=soc_decoded["cpu_energy_j"] if soc_decoded else None,
+            ane_energy_j=soc_decoded["ane_energy_j"] if soc_decoded else None,
+            dram_energy_j=soc_decoded["dram_energy_j"] if soc_decoded else None,
+            elapsed_s=elapsed_s,
+            tokens=eff_tokens,
         )
 
         rec_start = self._ps1.get("recovery_count") if self._ps1 else None
@@ -1146,8 +1446,17 @@ class AgxTelemetryWindow:
             "ivdm_min_active_throttle_pct": throttlers.get("ivdm_min_active_throttle_pct"),
             "spill_events": decoded["spill_events"] if decoded else None,
             "spill_max_kib": decoded["spill_max_kib"] if decoded else None,
-            "gpu_energy_j": gpu_energy_j,
-            "gpu_power_w": gpu_power_w,
+            "gpu_energy_j": energy_m["gpu_energy_j"],
+            "gpu_power_w": energy_m["gpu_power_w"],
+            "gpu_j_per_tok": energy_m["gpu_j_per_tok"],
+            "gpu_sram_energy_j": energy_m["gpu_sram_energy_j"],
+            "cpu_energy_j": energy_m["cpu_energy_j"],
+            "ane_energy_j": energy_m["ane_energy_j"],
+            "dram_energy_j": energy_m["dram_energy_j"],
+            "soc_energy_j": energy_m["soc_energy_j"],
+            "soc_power_w": energy_m["soc_power_w"],
+            "soc_j_per_tok": energy_m["soc_j_per_tok"],
+            "soc_energy_components": energy_m["soc_energy_components"],
             "recovery_delta": recovery_delta,
             "recovery_count": rec_end,
             "last_recovery_time": ps2.get("last_recovery_time") if ps2 else None,
@@ -1182,11 +1491,15 @@ class AgxTelemetryWindow:
         self.stop()
 
     def __del__(self) -> None:
-        if self._s1 is not None and self._handle is not None:
+        if self._handle is not None and (self._s1 is not None or self._soc_s1 is not None):
             try:
                 with _STATE_LOCK:
-                    self._handle.release_sample(self._s1)
-                    self._s1 = None
+                    if self._s1 is not None:
+                        self._handle.release_sample(self._s1)
+                        self._s1 = None
+                    if self._soc_s1 is not None:
+                        self._handle.release_sample(self._soc_s1)
+                        self._soc_s1 = None
             except Exception:
                 pass
 
@@ -1195,6 +1508,7 @@ __all__ = [
     "AgxTelemetryWindow",
     "compute_cltm_metrics",
     "compute_gpuph_metrics",
+    "compute_soc_energy_metrics",
     "gpu_dvfs_prewarm",
     "has_dual_gfx_asc",
     "parse_agx_performance_statistics",

@@ -33,6 +33,7 @@ from typing import Any, Mapping, Sequence
 
 from fast_shared.hw_bench_cli import (
     MIN_CHAIN_OPS,
+    MIN_GPU_PEAK_MHZ_PCT,
     SCHEMA_VERSION,
     VALID_PROFILES,
     render_markdown_table_row,
@@ -47,9 +48,46 @@ _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "profile",
         "hardware",
         "roofline",
+        "agx_telemetry",
         "workloads",
         "outcomes",
         "hygiene",
+    }
+)
+
+_ALLOWED_SOC_ENERGY_COMPONENTS: frozenset[str] = frozenset(
+    {"ane", "cpu", "dram", "gpu", "gpu_sram"}
+)
+
+_ALLOWED_AGX_TELEMETRY_KEYS: frozenset[str] = frozenset(
+    {
+        "available",
+        "gpu_active_workload",
+        "dvfs_prewarm_ms",
+        "elapsed_s",
+        "active_mhz",
+        "peak_mhz",
+        "active_mhz_pct_of_peak",
+        "active_frac",
+        "cltm_clamped",
+        "cltm_clamped_frac",
+        "ivdm_throttles",
+        "total_throttles",
+        "spill_events",
+        "spill_max_kib",
+        "recovery_delta",
+        "gpu_energy_j",
+        "gpu_power_w",
+        "gpu_j_per_tok",
+        "gpu_sram_energy_j",
+        "cpu_energy_j",
+        "ane_energy_j",
+        "dram_energy_j",
+        "soc_energy_j",
+        "soc_power_w",
+        "soc_j_per_tok",
+        "soc_energy_components",
+        "sampler_overhead_ms",
     }
 )
 
@@ -122,6 +160,9 @@ _ALLOWED_ROOFLINE_KEYS: frozenset[str] = frozenset(
         "empirical_gpu_tf",
         "empirical_ridge_flop_per_byte",
         "profile_source",
+        "slc_mib",
+        "min_out_of_cache_mb",
+        "engine_rooflines",
     }
 )
 
@@ -129,6 +170,7 @@ _ALLOWED_HYGIENE_KEYS: frozenset[str] = frozenset(
     {
         "peak_phys_footprint_gb",
         "end_phys_footprint_gb",
+        "safe_wired_limit_gb",
         "swap_start_mib",
         "swap_end_mib",
         "swap_delta_mib",
@@ -159,6 +201,7 @@ _SAFE_RE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_RE_BRAND = re.compile(r"^[A-Za-z0-9 ()+_.-]{1,64}$")
 _SAFE_RE_HW_MODEL = re.compile(r"^[A-Za-z0-9,._-]{1,32}$")
 _SAFE_RE_VERSION = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
+_SAFE_RE_IDENTIFIER = re.compile(r"^[0-9A-Za-z._-]{1,64}$")
 _SAFE_RE_SHORT_LABEL = re.compile(r"^[A-Za-z0-9 _()./:+&,-]{1,80}$")
 _SAFE_RE_OUTCOME_TEXT = re.compile(r"^[A-Za-z0-9 _().,:;%/+~=|><&-]{1,240}$")
 
@@ -423,6 +466,177 @@ def _opt_int(mapping: Mapping[str, Any], key: str, path: str, *, min_val: int = 
     return int(val)
 
 
+def _opt_finite_float(
+    mapping: Mapping[str, Any],
+    key: str,
+    path: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> float | None:
+    val = mapping.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        raise SubmissionValidationError([f"`{path}.{key}` must be a finite number or null"])
+    fval = float(val)
+    if min_val is not None and fval < min_val:
+        raise SubmissionValidationError([f"`{path}.{key}`={fval} < minimum {min_val}"])
+    if max_val is not None and fval > max_val:
+        raise SubmissionValidationError([f"`{path}.{key}`={fval} > maximum {max_val}"])
+    return round(fval, 6)
+
+
+def _opt_bool(mapping: Mapping[str, Any], key: str, path: str) -> bool | None:
+    val = mapping.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, bool):
+        raise SubmissionValidationError([f"`{path}.{key}` must be a boolean or null"])
+    return bool(val)
+
+
+def _sanitize_bw_sanity(raw: Any, path: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise SubmissionValidationError([f"`{path}` must be an object"])
+    ok_v = _req_bool(raw, "ok", path)
+    suspect_v = _req_bool(raw, "suspect", path)
+    code_v = _opt_safe_str(raw, "code", path, _SAFE_RE_IDENTIFIER)
+    if suspect_v or not ok_v:
+        raise SubmissionValidationError(
+            [f"fail-closed roofline BW sanity gate: `{path}` flagged {code_v or 'SUSPECT_DCE_OR_CACHE_HIT'}"]
+        )
+    return {"ok": True, "suspect": False, "code": None}
+
+
+def _sanitize_engine_rooflines(raw: Any, path: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise SubmissionValidationError([f"`{path}` must be an object"])
+    out: dict[str, Any] = {}
+    if "gpu" in raw:
+        g = raw["gpu"]
+        if not isinstance(g, Mapping):
+            raise SubmissionValidationError([f"`{path}.gpu` must be an object"])
+        gp = f"{path}.gpu"
+        out["gpu"] = {
+            "engine": _req_safe_str(g, "engine", gp, re.compile(r"^gpu$")),
+            "roofline_domain": _req_safe_str(g, "roofline_domain", gp, _SAFE_RE_IDENTIFIER),
+            "gpu_family": _req_safe_str(g, "gpu_family", gp, _SAFE_RE_BRAND),
+            "gpu_cores": _opt_int(g, "gpu_cores", gp, min_val=0),
+            "empirical_gpu_tf": _req_finite_float(g, "empirical_gpu_tf", gp, min_val=0.1),
+            "empirical_dram_gbs": _req_finite_float(g, "empirical_dram_gbs", gp, min_val=1.0),
+            "slc_mib": _opt_finite_float(g, "slc_mib", gp, min_val=1.0),
+            "min_out_of_cache_mb": _opt_int(g, "min_out_of_cache_mb", gp, min_val=1),
+        }
+    if "ane" in raw:
+        a = raw["ane"]
+        if not isinstance(a, Mapping):
+            raise SubmissionValidationError([f"`{path}.ane` must be an object"])
+        ap = f"{path}.ane"
+        out["ane"] = {
+            "engine": _req_safe_str(a, "engine", ap, re.compile(r"^ane$")),
+            "roofline_domain": _req_safe_str(a, "roofline_domain", ap, _SAFE_RE_IDENTIFIER),
+            "ridge_model": _opt_safe_str(a, "ridge_model", ap, _SAFE_RE_IDENTIFIER),
+            "available": _req_bool(a, "available", ap),
+            "ane_cores": _opt_int(a, "ane_cores", ap, min_val=0),
+            "ane_arch": _opt_safe_str(a, "ane_arch", ap, _SAFE_RE_VERSION),
+        }
+    return out
+
+
+def _sanitize_agx_telemetry(
+    raw: Any,
+    *,
+    clean_workloads: Mapping[str, Any],
+    allow_drop_unknown_keys: bool = False,
+) -> dict[str, Any]:
+    """Allowlist-sanitize PII-free AGX + total-SoC telemetry and enforce fail-closed recovery/DVFS gates."""
+    p = "agx_telemetry"
+    if not isinstance(raw, Mapping):
+        raise SubmissionValidationError([f"`{p}` must be an object"])
+    if not allow_drop_unknown_keys:
+        unk = sorted(set(raw.keys()) - _ALLOWED_AGX_TELEMETRY_KEYS)
+        if unk:
+            raise SubmissionValidationError([f"disallowed agx_telemetry keys: {unk}"])
+
+    available = _req_bool(raw, "available", p)
+    gpu_active_workload = _opt_bool(raw, "gpu_active_workload", p)
+    eff_gpu_active_flag = bool(gpu_active_workload) if gpu_active_workload is not None else ("gpu_dram_probe" in clean_workloads)
+
+    raw_comps = raw.get("soc_energy_components", [])
+    if raw_comps is None:
+        raw_comps = []
+    if not isinstance(raw_comps, list):
+        raise SubmissionValidationError([f"`{p}.soc_energy_components` must be a list"])
+    clean_comps: list[str] = []
+    for item in raw_comps:
+        if not isinstance(item, str) or item not in _ALLOWED_SOC_ENERGY_COMPONENTS:
+            raise SubmissionValidationError([f"`{p}.soc_energy_components` contains invalid component"])
+        if item not in clean_comps:
+            clean_comps.append(item)
+    clean_comps.sort()
+
+    clean: dict[str, Any] = {
+        "available": available,
+        "gpu_active_workload": eff_gpu_active_flag,
+        "dvfs_prewarm_ms": _opt_finite_float(raw, "dvfs_prewarm_ms", p, min_val=0.0) or 0.0,
+        "elapsed_s": _opt_finite_float(raw, "elapsed_s", p, min_val=0.0),
+        "active_mhz": _opt_finite_float(raw, "active_mhz", p, min_val=0.0),
+        "peak_mhz": _opt_finite_float(raw, "peak_mhz", p, min_val=0.0),
+        "active_mhz_pct_of_peak": _opt_finite_float(raw, "active_mhz_pct_of_peak", p, min_val=0.0),
+        "active_frac": _opt_finite_float(raw, "active_frac", p, min_val=0.0, max_val=1.0),
+        "cltm_clamped": _opt_bool(raw, "cltm_clamped", p),
+        "cltm_clamped_frac": _opt_finite_float(raw, "cltm_clamped_frac", p, min_val=0.0, max_val=1.0),
+        "ivdm_throttles": _opt_int(raw, "ivdm_throttles", p, min_val=0),
+        "total_throttles": _opt_int(raw, "total_throttles", p, min_val=0),
+        "spill_events": _opt_int(raw, "spill_events", p, min_val=0),
+        "spill_max_kib": _opt_int(raw, "spill_max_kib", p, min_val=0),
+        "recovery_delta": _opt_int(raw, "recovery_delta", p, min_val=0),
+        "gpu_energy_j": _opt_finite_float(raw, "gpu_energy_j", p, min_val=0.0),
+        "gpu_power_w": _opt_finite_float(raw, "gpu_power_w", p, min_val=0.0),
+        "gpu_j_per_tok": _opt_finite_float(raw, "gpu_j_per_tok", p, min_val=0.0),
+        "gpu_sram_energy_j": _opt_finite_float(raw, "gpu_sram_energy_j", p, min_val=0.0),
+        "cpu_energy_j": _opt_finite_float(raw, "cpu_energy_j", p, min_val=0.0),
+        "ane_energy_j": _opt_finite_float(raw, "ane_energy_j", p, min_val=0.0),
+        "dram_energy_j": _opt_finite_float(raw, "dram_energy_j", p, min_val=0.0),
+        "soc_energy_j": _opt_finite_float(raw, "soc_energy_j", p, min_val=0.0),
+        "soc_power_w": _opt_finite_float(raw, "soc_power_w", p, min_val=0.0),
+        "soc_j_per_tok": _opt_finite_float(raw, "soc_j_per_tok", p, min_val=0.0),
+        "soc_energy_components": clean_comps,
+        "sampler_overhead_ms": _opt_finite_float(raw, "sampler_overhead_ms", p, min_val=0.0),
+    }
+
+    # Unconditional fail-closed official leaderboard gates on AGX telemetry (`fs-tj0s`)
+    gate_errors: list[str] = []
+    rec_delta = clean["recovery_delta"]
+    if rec_delta is not None and rec_delta > 0:
+        gate_errors.append(
+            f"fail-closed AGX recovery gate: recovery_delta={rec_delta} > 0 (GPU firmware reset detected)"
+        )
+
+    if available:
+        act_frac = clean["active_frac"]
+        gpu_active = bool(
+            eff_gpu_active_flag
+            or "gpu_dram_probe" in clean_workloads
+            or (gpu_active_workload is None and act_frac is not None and act_frac >= 0.25)
+        )
+        if gpu_active:
+            pct_pk = clean["active_mhz_pct_of_peak"]
+            if pct_pk is None and clean["active_mhz"] is not None and clean["peak_mhz"] is not None and clean["peak_mhz"] > 0.0:
+                pct_pk = round((clean["active_mhz"] / clean["peak_mhz"]) * 100.0, 2)
+                clean["active_mhz_pct_of_peak"] = pct_pk
+            if pct_pk is not None and pct_pk < MIN_GPU_PEAK_MHZ_PCT:
+                gate_errors.append(
+                    f"fail-closed DVFS P-state collapse gate: active GPU clock {pct_pk:.2f}% < "
+                    f"{MIN_GPU_PEAK_MHZ_PCT:.1f}% of peak MHz"
+                )
+
+    if gate_errors:
+        raise SubmissionValidationError(gate_errors)
+    return clean
+
+
 def _req_bool(mapping: Mapping[str, Any], key: str, path: str) -> bool:
     if key not in mapping or not isinstance(mapping[key], bool):
         raise SubmissionValidationError([f"`{path}.{key}` must be a boolean"])
@@ -489,7 +703,7 @@ def _sanitize_workloads(raw: Any) -> dict[str, Any]:
         if not isinstance(cs, Mapping):
             raise SubmissionValidationError(["`workloads.cpu_dram_stream` must be an object"])
         p = "workloads.cpu_dram_stream"
-        out["cpu_dram_stream"] = {
+        cs_out: dict[str, Any] = {
             "buffer_mib": _req_int(cs, "buffer_mib", p, min_val=1),
             "workers": _req_int(cs, "workers", p, min_val=1, max_val=512),
             "chain_ops": _req_int(cs, "chain_ops", p, min_val=MIN_CHAIN_OPS),
@@ -501,6 +715,9 @@ def _sanitize_workloads(raw: Any) -> dict[str, Any]:
             "parity_pass": _req_bool(cs, "parity_pass", p),
             "parity_sha256": _req_safe_str(cs, "parity_sha256", p, _SAFE_RE_SHA256),
         }
+        if "bw_sanity" in cs:
+            cs_out["bw_sanity"] = _sanitize_bw_sanity(cs["bw_sanity"], f"{p}.bw_sanity")
+        out["cpu_dram_stream"] = cs_out
         if out["cpu_dram_stream"]["parity_pass"] is not True:
             raise SubmissionValidationError([f"`{p}.parity_pass` must be true"])
 
@@ -509,7 +726,7 @@ def _sanitize_workloads(raw: Any) -> dict[str, Any]:
         if not isinstance(cr, Mapping):
             raise SubmissionValidationError(["`workloads.cpu_retrieval` must be an object"])
         p = "workloads.cpu_retrieval"
-        out["cpu_retrieval"] = {
+        cr_out: dict[str, Any] = {
             "status": _req_safe_str(cr, "status", p, re.compile(r"^ok$")),
             "num_docs": _req_int(cr, "num_docs", p, min_val=1),
             "dim": _req_int(cr, "dim", p, min_val=1),
@@ -550,6 +767,9 @@ def _sanitize_workloads(raw: Any) -> dict[str, Any]:
             "parity_pass": _req_bool(cr, "parity_pass", p),
             "parity_sha256": _req_safe_str(cr, "parity_sha256", p, _SAFE_RE_SHA256),
         }
+        if "fusion_mode" in cr:
+            cr_out["fusion_mode"] = _req_safe_str(cr, "fusion_mode", p, _SAFE_RE_VERSION)
+        out["cpu_retrieval"] = cr_out
         if out["cpu_retrieval"]["parity_pass"] is not True:
             raise SubmissionValidationError([f"`{p}.parity_pass` must be true"])
 
@@ -566,15 +786,22 @@ def _sanitize_workloads(raw: Any) -> dict[str, Any]:
             if not isinstance(row, Mapping):
                 raise SubmissionValidationError([f"`{p}.rows[{idx}]` must be an object"])
             rp = f"{p}.rows[{idx}]"
-            clean_rows.append(
-                {
-                    "mb": _req_int(row, "mb", rp, min_val=1),
-                    "mx_sum_gbs": _req_finite_float(row, "mx_sum_gbs", rp, min_val=0.0),
-                    "metal_f4_read_gbs": _req_finite_float(row, "metal_f4_read_gbs", rp, min_val=0.0),
-                    "metal_f4_copy_gbs": _req_finite_float(row, "metal_f4_copy_gbs", rp, min_val=0.0),
-                }
-            )
-        out["gpu_dram_probe"] = {
+            clean_row: dict[str, Any] = {
+                "mb": _req_int(row, "mb", rp, min_val=1),
+                "mx_sum_gbs": _req_finite_float(row, "mx_sum_gbs", rp, min_val=0.0),
+                "metal_f4_read_gbs": _req_finite_float(row, "metal_f4_read_gbs", rp, min_val=0.0),
+                "metal_f4_copy_gbs": _req_finite_float(row, "metal_f4_copy_gbs", rp, min_val=0.0),
+            }
+            if "rotation_slots" in row:
+                clean_row["rotation_slots"] = _req_int(row, "rotation_slots", rp, min_val=1)
+            if "working_set_mb" in row:
+                clean_row["working_set_mb"] = _req_int(row, "working_set_mb", rp, min_val=1)
+            if "exceeds_3x_slc" in row:
+                clean_row["exceeds_3x_slc"] = _req_bool(row, "exceeds_3x_slc", rp)
+            if "bw_sanity_ok" in row:
+                clean_row["bw_sanity_ok"] = _req_bool(row, "bw_sanity_ok", rp)
+            clean_rows.append(clean_row)
+        gp_out: dict[str, Any] = {
             "peak_read_gbs": _req_finite_float(gp, "peak_read_gbs", p, min_val=0.0),
             "peak_copy_gbs": _req_finite_float(gp, "peak_copy_gbs", p, min_val=0.0),
             "rows": clean_rows,
@@ -586,6 +813,19 @@ def _sanitize_workloads(raw: Any) -> dict[str, Any]:
             "parity_pass": _req_bool(gp, "parity_pass", p),
             "parity_sha256": _req_safe_str(gp, "parity_sha256", p, _SAFE_RE_SHA256),
         }
+        if "engine" in gp:
+            gp_out["engine"] = _req_safe_str(gp, "engine", p, _SAFE_RE_VERSION)
+        if "roofline_domain" in gp:
+            gp_out["roofline_domain"] = _req_safe_str(gp, "roofline_domain", p, _SAFE_RE_VERSION)
+        if "slc_bytes" in gp:
+            gp_out["slc_bytes"] = _req_int(gp, "slc_bytes", p, min_val=1)
+        if "min_out_of_cache_mb" in gp:
+            gp_out["min_out_of_cache_mb"] = _req_int(gp, "min_out_of_cache_mb", p, min_val=1)
+        if "dvfs_prewarm_ms" in gp:
+            gp_out["dvfs_prewarm_ms"] = _req_finite_float(gp, "dvfs_prewarm_ms", p, min_val=0.0)
+        if "bw_sanity" in gp:
+            gp_out["bw_sanity"] = _sanitize_bw_sanity(gp["bw_sanity"], f"{p}.bw_sanity")
+        out["gpu_dram_probe"] = gp_out
         if out["gpu_dram_probe"]["parity_pass"] is not True:
             raise SubmissionValidationError([f"`{p}.parity_pass` must be true"])
 
@@ -738,6 +978,14 @@ def validate_and_sanitize_receipt(
         "empirical_ridge_flop_per_byte": _req_finite_float(rf_raw, "empirical_ridge_flop_per_byte", "roofline", min_val=0.1),
         "profile_source": _req_safe_str(rf_raw, "profile_source", "roofline", _SAFE_RE_VERSION),
     }
+    if "slc_mib" in rf_raw:
+        clean_rf["slc_mib"] = _opt_finite_float(rf_raw, "slc_mib", "roofline", min_val=1.0)
+    if "min_out_of_cache_mb" in rf_raw:
+        clean_rf["min_out_of_cache_mb"] = _opt_int(rf_raw, "min_out_of_cache_mb", "roofline", min_val=1)
+    if "engine_rooflines" in rf_raw:
+        clean_rf["engine_rooflines"] = _sanitize_engine_rooflines(
+            rf_raw["engine_rooflines"], "roofline.engine_rooflines"
+        )
 
     # Hygiene section (unconditional fail-closed Row-61 enforcement!)
     hy_raw = raw.get("hygiene")
@@ -797,6 +1045,8 @@ def validate_and_sanitize_receipt(
         "parity_sha256": parity_sha,
         "submission_eligible": True,
     }
+    if "safe_wired_limit_gb" in hy_raw:
+        clean_hy["safe_wired_limit_gb"] = _opt_finite_float(hy_raw, "safe_wired_limit_gb", "hygiene", min_val=0.0)
 
     # Workloads & outcomes (strict allowlist)
     wl_raw = raw.get("workloads")
@@ -806,6 +1056,14 @@ def validate_and_sanitize_receipt(
             raise SubmissionValidationError([f"disallowed workloads keys: {unk_wl}"])
     clean_workloads = _sanitize_workloads(wl_raw)
     clean_outcomes = _sanitize_outcomes(raw.get("outcomes"))
+
+    clean_agx: dict[str, Any] | None = None
+    if "agx_telemetry" in raw and raw["agx_telemetry"] is not None:
+        clean_agx = _sanitize_agx_telemetry(
+            raw["agx_telemetry"],
+            clean_workloads=clean_workloads,
+            allow_drop_unknown_keys=allow_drop_unknown_keys,
+        )
 
     sanitized: dict[str, Any] = {
         "schema_version": schema_ver,
@@ -817,6 +1075,8 @@ def validate_and_sanitize_receipt(
         "outcomes": clean_outcomes,
         "hygiene": clean_hy,
     }
+    if clean_agx is not None:
+        sanitized["agx_telemetry"] = clean_agx
 
     # Post-reconstruction output verification barrier
     serialized = json.dumps(sanitized, indent=2, sort_keys=False) + "\n"
@@ -862,6 +1122,17 @@ def build_community_pr_bundle(
     ]
     row_md = render_markdown_table_row(sanitized)
 
+    agx_line_list: list[str] = []
+    agx_tel = sanitized.get("agx_telemetry")
+    if isinstance(agx_tel, Mapping) and agx_tel.get("available"):
+        agx_line_list.append(
+            f"- `agx_telemetry`: `active_mhz={agx_tel.get('active_mhz')}` / `peak_mhz={agx_tel.get('peak_mhz')}` "
+            f"(`{agx_tel.get('active_mhz_pct_of_peak')}%`) | `cltm_clamped={agx_tel.get('cltm_clamped')}` | "
+            f"`recovery_delta={agx_tel.get('recovery_delta')}` | `gpu_power_w={agx_tel.get('gpu_power_w')}` | "
+            f"`soc_power_w={agx_tel.get('soc_power_w')}` | `gpu_j_per_tok={agx_tel.get('gpu_j_per_tok')}` | "
+            f"`soc_j_per_tok={agx_tel.get('soc_j_per_tok')}`"
+        )
+
     pr_body_lines = [
         f"## Community Hardware Benchmark Receipt: {hw['brand']} ({mem_gb} GB UMA)",
         "",
@@ -887,6 +1158,7 @@ def build_community_pr_bundle(
         f"- `swap_delta_mib`: `{hy['swap_delta_mib']:.2f} MiB` (`finalized={hy['finalized']}`)",
         f"- `quiescent`: `{hy['quiescent']}` (`contenders={hy['quiescence_contender_count']}`)",
         f"- `chain_ops`: `{hy['chain_ops']}` | `parity_pass`: `{hy['parity_pass']}` | `parity_sha256`: `{hy['parity_sha256']}`",
+        *agx_line_list,
         f"- **PII Audit:** Verified zero usernames, home paths, hostnames, IP/MAC addresses, serials, or env secrets.",
         "",
         "### Leaderboard Table Row",

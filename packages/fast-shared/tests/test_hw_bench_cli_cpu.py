@@ -634,6 +634,8 @@ def test_open_community_pr_with_mocked_gh_runner(tmp_path: Path) -> None:
 
 def test_fast_ir_guard_clean_zero_errors_and_warnings() -> None:
     targets = (
+        _REPO_ROOT / "packages/fast-shared/src/fast_shared/agx_telemetry.py",
+        _REPO_ROOT / "packages/fast-shared/src/fast_shared/roofline.py",
         _REPO_ROOT / "packages/fast-shared/src/fast_shared/hw_bench_cli.py",
         _REPO_ROOT / "scripts/bench_submit.py",
         Path(__file__).resolve(),
@@ -787,4 +789,280 @@ def test_cpu_retrieval_uses_tmm_cc_fusion_mode(
     # Verify sanitized PR submission bundle stays 100% compliant with bench_submit.py
     bundle = bs.build_community_pr_bundle(rec)
     assert bundle["short_sha"] and len(bundle["short_sha"]) == 8
+
+
+# ---------------------------------------------------------------------------
+# 8. fs-tj0s: Zero-Eager-MLX, AGX Total-SoC J/tok, Safe wired_limit & Fail-Closed Gates
+# ---------------------------------------------------------------------------
+
+
+def test_zero_eager_mlx_import_for_agx_roofline_and_hw_bench_cli() -> None:
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys\n"
+        "class _BlockMLX:\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'mlx' or fullname.startswith('mlx.'):\n"
+        "            raise ImportError('MLX import forbidden on pure-CPU import')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockMLX())\n"
+        "import fast_shared\n"
+        "from fast_shared import agx_telemetry, roofline, hw_bench_cli\n"
+        "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules\n"
+        "pol = roofline.resolve_slc_rotation_policy({'brand': 'Apple M4 Pro', 'gpu_cores': 20, 'mem_gb': 48})\n"
+        "assert pol['min_out_of_cache_mb'] >= 72\n"
+        "eng = roofline.build_engine_rooflines({'brand': 'Apple M5', 'gpu_cores': 10, 'ane_cores': 16, 'mem_gb': 24})\n"
+        "assert eng['gpu']['engine'] == 'gpu' and eng['ane']['engine'] == 'ane'\n"
+        "en = agx_telemetry.compute_soc_energy_metrics(gpu_energy_j=0.5, cpu_energy_j=1.0, dram_energy_j=0.25, elapsed_s=0.5, tokens=50)\n"
+        "assert en['gpu_j_per_tok'] == 0.01 and en['soc_j_per_tok'] == 0.035\n"
+        "print('OK_ZERO_MLX')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Pure-CPU import pulled MLX: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert "OK_ZERO_MLX" in proc.stdout
+
+
+def test_hw_bench_cli_agx_soc_telemetry_slc_sizes_and_safe_wired_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fast_shared.worker_hooks as fs_hooks
+
+    class _StubAgxWin:
+        def __init__(self, payload: dict[str, Any] | None) -> None:
+            self._payload = payload
+
+        def start(self) -> _StubAgxWin:
+            return self
+
+        def stop(self) -> dict[str, Any] | None:
+            return self._payload
+
+    # 1. Non-macOS / unavailable telemetry degrades cleanly to None fields and remains submittable
+    rec_linux = cli.run_benchmark(
+        profile="roofline_only",
+        stream_buf_mib=4,
+        rounds=1,
+        chain_ops=16,
+        lock_path=tmp_path / "linux.lock",
+        hardware_prober=lambda: {
+            "brand": "Apple M4 Pro",
+            "gpu_cores": 20,
+            "mem_gb": 48,
+            "cpu_cores": 14,
+            "ane_cores": 16,
+            "system": "Linux",
+            "machine": "aarch64",
+        },
+        quiescence_checker=lambda: [],
+        agx_window_factory=lambda: _StubAgxWin(None),
+    )
+    assert rec_linux["agx_telemetry"]["available"] is False
+    assert rec_linux["agx_telemetry"]["gpu_j_per_tok"] is None
+    assert rec_linux["agx_telemetry"]["soc_j_per_tok"] is None
+    assert rec_linux["hygiene"]["safe_wired_limit_gb"] == pytest.approx(36.0)
+    assert rec_linux["roofline"]["slc_mib"] == pytest.approx(24.0)
+    assert rec_linux["roofline"]["min_out_of_cache_mb"] >= 72
+    assert rec_linux["roofline"]["engine_rooflines"]["gpu"]["roofline_domain"] == "gpu_unified_dram"
+    assert rec_linux["roofline"]["engine_rooflines"]["ane"]["roofline_domain"] == "ane_dual_ridge"
+    assert rec_linux["hygiene"]["submission_eligible"] is True
+    san_linux = bs.validate_and_sanitize_receipt(rec_linux)
+    assert san_linux["agx_telemetry"]["available"] is False
+
+    # 2. GPU probe wires recommended_safe_wired_limit_bytes, >=3x SLC sizes, fallback gpu_dvfs_prewarm(15.0),
+    #    and preserves GPU + total-SoC J/tok in receipt & outcome cards
+    seen_wired: list[int | None] = []
+    seen_gpu_sizes: list[list[int]] = []
+    fallback_prewarms: list[float] = []
+
+    @contextmanager
+    def _spy_wired(limit_bytes: int | None = None) -> Iterator[None]:
+        seen_wired.append(limit_bytes)
+        yield None
+
+    @contextmanager
+    def _spy_swap(_lock: Any, *, label: str = "test") -> Iterator[_FakeSwapWindow]:
+        win = _FakeSwapWindow(swap_delta=0.0, finalize_sets_true=True)
+        try:
+            yield win
+        finally:
+            win.finalize()
+
+    def _fake_dram_bw(sizes: list[int]) -> dict[str, Any]:
+        seen_gpu_sizes.append(list(sizes))
+        return {
+            "engine": "gpu",
+            "roofline_domain": "gpu_unified_dram",
+            "slc_bytes": 16 * 1024 * 1024,
+            "min_out_of_cache_mb": 48,
+            "dvfs_prewarm_ms": 15.0,
+            "bw_sanity": {"ok": True, "suspect": False, "warnings": [], "checks_count": 2},
+            "peak_read_gbs": 135.0,
+            "peak_copy_gbs": 122.0,
+            "rows": [
+                {
+                    "mb": sizes[0],
+                    "rotation_slots": 1,
+                    "working_set_mb": sizes[0],
+                    "exceeds_3x_slc": True,
+                    "mx_sum_gbs": 128.0,
+                    "metal_f4_read_gbs": 135.0,
+                    "metal_f4_copy_gbs": 122.0,
+                    "bw_sanity_ok": True,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(cli, "wired_limit", _spy_wired)
+    monkeypatch.setattr(cli, "measure_dram_bw", _fake_dram_bw)
+    monkeypatch.setattr(cli, "gpu_dvfs_prewarm", lambda ms, **_kw: fallback_prewarms.append(float(ms)) or True)
+    monkeypatch.setattr(fs_hooks, "maybe_dvfs_prewarm_from_env", lambda: {"ran": False})
+
+    rich_agx = {
+        "available": True,
+        "elapsed_s": 0.25,
+        "active_mhz": 1500.0,
+        "peak_mhz": 1578.0,
+        "active_mhz_pct_of_peak": 95.06,
+        "active_frac": 0.92,
+        "cltm_clamped": False,
+        "cltm_clamped_frac": 0.0,
+        "ivdm_throttles": 0,
+        "total_throttles": 0,
+        "spill_events": 0,
+        "spill_max_kib": 0,
+        "recovery_delta": 0,
+        "gpu_energy_j": 1.28,
+        "gpu_power_w": 5.12,
+        "gpu_sram_energy_j": 0.08,
+        "cpu_energy_j": 0.64,
+        "ane_energy_j": 0.0,
+        "dram_energy_j": 0.56,
+        "soc_energy_j": 2.56,
+        "soc_power_w": 10.24,
+        "soc_energy_components": ["ane", "cpu", "dram", "gpu", "gpu_sram"],
+        "sampler_overhead_ms": 3.5,
+    }
+    rec_m5 = cli.run_benchmark(
+        profile="roofline_only",
+        stream_buf_mib=4,
+        rounds=1,
+        chain_ops=16,
+        probe_gpu=True,
+        dvfs_prewarm_ms=5.0,  # clamped up to >=15.0 ms
+        tokens=128,
+        hardware_prober=lambda: {
+            "brand": "Apple M5",
+            "gpu_cores": 10,
+            "mem_gb": 24,
+            "cpu_cores": 10,
+            "ane_cores": 16,
+            "system": "Darwin",
+            "machine": "arm64",
+        },
+        quiescence_checker=lambda: [],
+        swap_window_factory=_spy_swap,
+        agx_window_factory=lambda: _StubAgxWin(rich_agx),
+    )
+    assert seen_gpu_sizes == [[48, 256]]
+    assert fallback_prewarms == [15.0]
+    assert len(seen_wired) == 1 and seen_wired[0] is not None and seen_wired[0] > 0
+    assert rec_m5["agx_telemetry"]["gpu_j_per_tok"] == pytest.approx(0.01)
+    assert rec_m5["agx_telemetry"]["soc_j_per_tok"] == pytest.approx(0.02)
+    assert rec_m5["agx_telemetry"]["active_mhz_pct_of_peak"] == pytest.approx(95.06)
+    assert rec_m5["hygiene"]["submission_eligible"] is True
+    assert any(c["id"] == "agx_power_and_dvfs" for c in rec_m5["outcomes"])
+    bundle = bs.build_community_pr_bundle(rec_m5)
+    assert "`agx_telemetry`:" in bundle["pr_body"]
+    assert "gpu_j_per_tok=0.01" in bundle["pr_body"]
+    assert "soc_j_per_tok=0.02" in bundle["pr_body"]
+    assert bs.scan_text_for_pii(bundle["pr_body"]) == []
+    assert bs.scan_object_for_pii(bundle["sanitized_receipt"]) == []
+
+
+def test_bench_submit_agx_telemetry_allowlist_and_fail_closed_gates(tmp_path: Path) -> None:
+    base = _make_clean_receipt(tmp_path)
+    base["agx_telemetry"] = {
+        "available": True,
+        "gpu_active_workload": True,
+        "dvfs_prewarm_ms": 15.0,
+        "elapsed_s": 0.5,
+        "active_mhz": 1500.0,
+        "peak_mhz": 1578.0,
+        "active_mhz_pct_of_peak": 95.06,
+        "active_frac": 0.9,
+        "cltm_clamped": False,
+        "cltm_clamped_frac": 0.0,
+        "ivdm_throttles": 0,
+        "total_throttles": 0,
+        "spill_events": 0,
+        "spill_max_kib": 0,
+        "recovery_delta": 0,
+        "gpu_energy_j": 1.0,
+        "gpu_power_w": 2.0,
+        "gpu_j_per_tok": 0.01,
+        "gpu_sram_energy_j": 0.1,
+        "cpu_energy_j": 1.5,
+        "ane_energy_j": 0.0,
+        "dram_energy_j": 0.4,
+        "soc_energy_j": 3.0,
+        "soc_power_w": 6.0,
+        "soc_j_per_tok": 0.03,
+        "soc_energy_components": ["ane", "cpu", "dram", "gpu", "gpu_sram"],
+        "sampler_overhead_ms": 3.2,
+    }
+    clean = bs.validate_and_sanitize_receipt(base)
+    assert clean["agx_telemetry"]["gpu_j_per_tok"] == pytest.approx(0.01)
+    assert clean["agx_telemetry"]["soc_j_per_tok"] == pytest.approx(0.03)
+    assert bs.scan_object_for_pii(clean) == []
+
+    # 1. Fail closed on recovery_delta > 0 (unconditional, even on CPU-only workload)
+    bad_recovery = copy.deepcopy(base)
+    bad_recovery["agx_telemetry"]["gpu_active_workload"] = False
+    bad_recovery["agx_telemetry"]["recovery_delta"] = 1
+    assert any("recovery_delta" in r for r in cli.evaluate_receipt_gates(bad_recovery))
+    with pytest.raises(bs.SubmissionValidationError, match="recovery_delta"):
+        bs.validate_and_sanitize_receipt(bad_recovery)
+
+    # 2. Fail closed on severe GPU P-state collapse (< 80% of peak MHz)
+    bad_pstate = copy.deepcopy(base)
+    bad_pstate["agx_telemetry"]["active_mhz"] = 750.0
+    bad_pstate["agx_telemetry"]["active_mhz_pct_of_peak"] = 47.53
+    assert any(
+        "P-state collapse" in r
+        for r in cli.evaluate_receipt_gates(bad_pstate, require_gpu_clock_health=True)
+    )
+    with pytest.raises(bs.SubmissionValidationError, match="P-state collapse"):
+        bs.validate_and_sanitize_receipt(bad_pstate)
+
+    # 3. Fail closed on roofline BW sanity suspect flag (DCE / SLC cache mirage)
+    bad_bw = copy.deepcopy(base)
+    bad_bw["workloads"]["cpu_dram_stream"]["bw_sanity"] = {
+        "ok": False,
+        "suspect": True,
+        "code": "SUSPECT_DCE_OR_CACHE_HIT",
+    }
+    assert any("SUSPECT_DCE_OR_CACHE_HIT" in r for r in cli.evaluate_receipt_gates(bad_bw))
+    with pytest.raises(bs.SubmissionValidationError, match="SUSPECT_DCE_OR_CACHE_HIT"):
+        bs.validate_and_sanitize_receipt(bad_bw)
+
+    # 4. Fail closed on unverified parity
+    bad_parity = copy.deepcopy(base)
+    bad_parity["hygiene"]["parity_pass"] = False
+    with pytest.raises(bs.SubmissionValidationError, match="parity"):
+        bs.validate_and_sanitize_receipt(bad_parity)
+
+    # 5. Fail closed on unknown/PII keys injected inside agx_telemetry
+    bad_pii = copy.deepcopy(base)
+    bad_pii["agx_telemetry"]["host_path"] = "/" + "Users/secretuser/bench.json"
+    with pytest.raises(bs.SubmissionValidationError):
+        bs.validate_and_sanitize_receipt(bad_pii)
+
 
