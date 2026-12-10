@@ -157,6 +157,7 @@ class SchedulingPolicy(Protocol):
         active_jobs: Sequence[JobRecord],
         *,
         queue_active_count: int | None = None,
+        now: float | None = None,
     ) -> AdmissionDecision:
         ...
 
@@ -414,6 +415,7 @@ class BoPFAgedSJFPolicy:
         active_jobs: Sequence[JobRecord],
         *,
         queue_active_count: int | None = None,
+        now: float | None = None,
     ) -> AdmissionDecision:
         tel = node.telemetry
         cfg = node.config
@@ -583,32 +585,61 @@ class BoPFAgedSJFPolicy:
         swap_delta = float(tel.swap_delta_10s_mib) if tel.swap_delta_10s_mib is not None else 0.0
 
         if is_strict:
+            eff_max_strict_wait = (
+                job.max_strict_wait_sec
+                if job.max_strict_wait_sec is not None
+                else cfg.max_strict_wait_sec
+            )
+            waited_strict = (
+                max(0.0, float(now) - float(job.enqueued_at))
+                if now is not None
+                else 0.0
+            )
+            allow_strict_degraded = (
+                eff_max_strict_wait is not None
+                and now is not None
+                and waited_strict >= float(eff_max_strict_wait)
+            )
+            degraded_strict_triggered = False
+
             if ext_contenders > 0:
-                summary = getattr(tel, "external_contender_summary", None)
-                if isinstance(summary, str) and summary.strip():
-                    return AdmissionDecision(
-                        False, f"strict_external_contenders({summary.strip()})"
-                    )
-                return AdmissionDecision(False, "strict_external_contenders")
+                if allow_strict_degraded:
+                    degraded_strict_triggered = True
+                else:
+                    summary = getattr(tel, "external_contender_summary", None)
+                    if isinstance(summary, str) and summary.strip():
+                        return AdmissionDecision(
+                            False, f"strict_external_contenders({summary.strip()})"
+                        )
+                    return AdmissionDecision(False, "strict_external_contenders")
             if tel.burden_state == BurdenState.CONTENDED_EXTERNAL:
-                summary = getattr(tel, "external_contender_summary", None)
-                if isinstance(summary, str) and summary.strip():
-                    return AdmissionDecision(
-                        False, f"strict_external_contenders({summary.strip()})"
-                    )
-                if not active_gpu and agx_util >= STRICT_MAX_AGX_UTIL_PCT:
-                    return AdmissionDecision(
-                        False, f"strict_external_agx_busy({agx_util:.1f}%)"
-                    )
-                return AdmissionDecision(False, "strict_external_contenders")
+                if allow_strict_degraded:
+                    degraded_strict_triggered = True
+                else:
+                    summary = getattr(tel, "external_contender_summary", None)
+                    if isinstance(summary, str) and summary.strip():
+                        return AdmissionDecision(
+                            False, f"strict_external_contenders({summary.strip()})"
+                        )
+                    if not active_gpu and agx_util >= STRICT_MAX_AGX_UTIL_PCT:
+                        return AdmissionDecision(
+                            False, f"strict_external_agx_busy({agx_util:.1f}%)"
+                        )
+                    return AdmissionDecision(False, "strict_external_contenders")
             if swap_delta > 0.0:
-                return AdmissionDecision(
-                    False, f"strict_swap_delta({swap_delta:.1f}MiB)"
-                )
+                if allow_strict_degraded and swap_delta <= float(cfg.swap_delta_halt_mib):
+                    degraded_strict_triggered = True
+                else:
+                    return AdmissionDecision(
+                        False, f"strict_swap_delta({swap_delta:.1f}MiB)"
+                    )
             if not active_gpu and agx_util >= STRICT_MAX_AGX_UTIL_PCT:
-                return AdmissionDecision(
-                    False, f"strict_agx_busy({agx_util:.1f}%)"
-                )
+                if allow_strict_degraded:
+                    degraded_strict_triggered = True
+                else:
+                    return AdmissionDecision(
+                        False, f"strict_agx_busy({agx_util:.1f}%)"
+                    )
             paused_cpu_only = (
                 bool(active_cpu)
                 and not active_gpu
@@ -644,6 +675,11 @@ class BoPFAgedSJFPolicy:
                     False,
                     f"strict_needs_drain_cltm_cooldown:{cltm_cooldown_reason}",
                     needs_strict_drain=True,
+                )
+            if degraded_strict_triggered and eff_max_strict_wait is not None:
+                return AdmissionDecision(
+                    True,
+                    f"admitted_quiesce_degraded(waited={waited_strict:.0f}s>={float(eff_max_strict_wait):.0f}s)",
                 )
             return AdmissionDecision(True, "admitted_strict")
 
@@ -1001,7 +1037,7 @@ class BoPFAgedSJFPolicy:
             queue = queues.get(job.queue)
             if queue is None:
                 continue
-            decision = self.can_node_admit(node, queue, job, active_jobs_on_node)
+            decision = self.can_node_admit(node, queue, job, active_jobs_on_node, now=now)
             if decision.admitted:
                 admissible.append((self.score_job(job, queue, now), job))
             elif decision.needs_strict_drain:
@@ -1155,16 +1191,17 @@ class BoPFAgedSJFPolicy:
             else:
                 for node in nodes:
                     node_active = active_by_node.get(node.node_id, [])
-                    decision = self.can_node_admit(node, queue, job, node_active)
+                    decision = self.can_node_admit(node, queue, job, node_active, now=now)
                     if decision.admitted:
                         nscore = self.score_node_for_job(node, job, node_active)
-                        eligible_nodes.append(
-                            {
-                                "node_id": node.node_id,
-                                "score": nscore.score,
-                                "breakdown": dict(nscore.breakdown),
-                            }
-                        )
+                        elig_item: dict[str, Any] = {
+                            "node_id": node.node_id,
+                            "score": nscore.score,
+                            "breakdown": dict(nscore.breakdown),
+                        }
+                        if decision.reason.startswith("admitted_quiesce_degraded("):
+                            elig_item["reason"] = decision.reason
+                        eligible_nodes.append(elig_item)
                     else:
                         blocked_nodes.append(
                             {
@@ -1193,7 +1230,11 @@ class BoPFAgedSJFPolicy:
                 node_desc = f"not_before_backoff({backoff_remaining:.1f}s)"
             elif eligible_nodes:
                 best = eligible_nodes[0]
-                node_desc = f"best_node={best['node_id']} (score={best['score']:.1f})"
+                best_reason = best.get("reason")
+                if isinstance(best_reason, str) and best_reason:
+                    node_desc = f"best_node={best['node_id']} (score={best['score']:.1f}, {best_reason})"
+                else:
+                    node_desc = f"best_node={best['node_id']} (score={best['score']:.1f})"
             elif any(b["needs_strict_drain"] for b in blocked_nodes):
                 drainers = [b["node_id"] for b in blocked_nodes if b["needs_strict_drain"]]
                 node_desc = f"waiting_strict_drain={drainers}"

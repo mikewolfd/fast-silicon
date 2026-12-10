@@ -534,6 +534,7 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         ("priority", args.priority),
         ("est_sec", args.est_sec),
         ("max_wait_sec", args.max_wait_sec),
+        ("max_strict_wait_sec", getattr(args, "max_strict_wait_sec", None)),
         ("max_jumps", args.max_jumps),
         ("timeout_sec", args.timeout_sec),
         ("kill_grace_sec", args.kill_grace_sec),
@@ -1838,6 +1839,10 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
             updates["browser_block_cpu_pct"] = args.browser_block_cpu_pct
         if getattr(args, "ide_helper_block_cpu_pct", None) is not None:
             updates["ide_helper_block_cpu_pct"] = args.ide_helper_block_cpu_pct
+        if getattr(args, "clear_max_strict_wait_sec", False):
+            updates["max_strict_wait_sec"] = None
+        elif getattr(args, "max_strict_wait_sec", None) is not None:
+            updates["max_strict_wait_sec"] = args.max_strict_wait_sec
         if args.no_legacy_lock:
             updates["legacy_gpu_lock_path"] = None
         elif args.legacy_lock is not None:
@@ -1924,6 +1929,7 @@ def _cmd_tune(args: argparse.Namespace) -> int:
         ("priority", args.priority),
         ("est_sec", args.est_sec),
         ("max_wait_sec", args.max_wait_sec),
+        ("max_strict_wait_sec", getattr(args, "max_strict_wait_sec", None)),
         ("max_jumps", args.max_jumps),
         ("queue", args.queue),
         ("quiesce", args.quiesce),
@@ -2464,6 +2470,16 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         help="Estimated runtime in seconds for Aged-SJF ranking (auto-calibrated from history if omitted).",
     )
     parser.add_argument("--max-wait-sec", type=float, default=None, help="Anti-starvation max wait seconds.")
+    parser.add_argument(
+        "--max-strict-wait-sec",
+        type=float,
+        default=None,
+        help=(
+            "Max wait seconds before a strict bench job degrades external-contender "
+            "blocking (still blocks on external GPU flock/critical pressure and marks "
+            "receipt quiesce_degraded=true, valid_row61=false)."
+        ),
+    )
     parser.add_argument("--max-jumps", type=int, default=None, help="BoPF max jumps before promotion.")
     parser.add_argument(
         "--timeout-sec",
@@ -2894,6 +2910,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Electron/IDE UI helper CPU%% threshold above which strict bench admission blocks (default: 60.0).",
     )
+    p_nodes_set.add_argument(
+        "--max-strict-wait-sec",
+        type=float,
+        default=None,
+        help=(
+            "Node-level default max wait seconds before strict bench jobs degrade external-contender "
+            "blocking (marks receipt quiesce_degraded=true, valid_row61=false)."
+        ),
+    )
+    p_nodes_set.add_argument(
+        "--clear-max-strict-wait-sec",
+        action="store_true",
+        default=False,
+        help="Clear node-level max_strict_wait_sec (restore fail-closed strict admission).",
+    )
     p_nodes_set.add_argument("--legacy-lock", default=None)
     p_nodes_set.add_argument("--no-legacy-lock", action="store_true", default=False)
     p_nodes_set.add_argument("--evict-server", action="append", default=None)
@@ -2959,6 +2990,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("-p", "--priority", type=int, default=None)
     p_tune.add_argument("--est-sec", "--est", dest="est_sec", type=float, default=None)
     p_tune.add_argument("--max-wait-sec", type=float, default=None)
+    p_tune.add_argument("--max-strict-wait-sec", type=float, default=None)
     p_tune.add_argument("--max-jumps", type=int, default=None)
     p_tune.add_argument("-q", "--queue", default=None)
     p_tune.add_argument("--quiesce", choices=("none", "soft", "strict"), default=None)

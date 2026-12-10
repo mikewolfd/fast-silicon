@@ -3768,6 +3768,64 @@ def test_strict_bench_quiescing_phase_and_probe_rejection_visibility_fs_392p(
         store.close()
 
 
+def test_cli_max_strict_wait_sec_flags_submit_tune_and_nodes_set_fs_y6o7(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-y6o7: CLI forwards --max-strict-wait-sec on submit, tune, and nodes set (including --clear-max-strict-wait-sec)."""
+    from fast_worker import cli
+    from fast_worker.models import NodeCapabilities, NodeRecord
+
+    fake = FakeCoordinatorClient()
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    # 1. submit --profile bench --max-strict-wait-sec 1800
+    rc_sub = cli.main(
+        ["submit", "--profile", "bench", "--max-strict-wait-sec", "1800", "--", "python", "b.py"]
+    )
+    assert rc_sub == 0
+    capsys.readouterr()
+    sub_job = next(iter(fake.jobs.values()))
+    assert sub_job.spec.max_strict_wait_sec == 1800.0
+
+    # 2. tune <job_id> --max-strict-wait-sec 600
+    tuned_calls: list[tuple[str, dict[str, Any]]] = []
+    orig_tune = getattr(fake, "tune_job", None)
+
+    def _rec_tune(jid: str, updates: dict[str, Any]) -> Any:
+        tuned_calls.append((jid, dict(updates)))
+        if callable(orig_tune):
+            return orig_tune(jid, updates)
+        return sub_job
+
+    fake.tune_job = _rec_tune  # type: ignore[method-assign]
+    rc_tune = cli.main(["tune", sub_job.job_id, "--max-strict-wait-sec", "600"])
+    assert rc_tune == 0
+    capsys.readouterr()
+    assert tuned_calls[-1] == (sub_job.job_id, {"max_strict_wait_sec": 600.0})
+
+    # 3. nodes set --max-strict-wait-sec 1200 and --clear-max-strict-wait-sec
+    node_updates: list[dict[str, Any]] = []
+
+    def _rec_update_node(node_id: str, updates: dict[str, Any]) -> NodeRecord:
+        node_updates.append(dict(updates))
+        rec = NodeRecord(node_id=node_id, caps=NodeCapabilities())
+        rec.config.max_strict_wait_sec = updates.get("max_strict_wait_sec")
+        return rec
+
+    fake.update_node = _rec_update_node  # type: ignore[method-assign]
+    assert cli.main(["nodes", "set", "m4-pro", "--max-strict-wait-sec", "1200", "--json"]) == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert node_updates[-1] == {"max_strict_wait_sec": 1200.0}
+    assert out1["config"]["max_strict_wait_sec"] == 1200.0
+
+    assert cli.main(["nodes", "set", "m4-pro", "--clear-max-strict-wait-sec", "--json"]) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert node_updates[-1] == {"max_strict_wait_sec": None}
+    assert out2["config"]["max_strict_wait_sec"] is None
+
+
+
 
 
 

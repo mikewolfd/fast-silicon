@@ -487,6 +487,7 @@ class JobSpec:
     priority: int = 0
     est_sec: float = 120.0
     max_wait_sec: float | None = None
+    max_strict_wait_sec: float | None = None
     max_jumps: int = 4
     timeout_sec: float | None = None
     kill_grace_sec: float = 15.0
@@ -660,6 +661,14 @@ class JobSpec:
                 _raise_validation("max_wait_sec must be a finite number >= 0")
             if float(self.max_wait_sec) < 0.0:
                 _raise_validation("max_wait_sec must be >= 0")
+
+        if self.max_strict_wait_sec is not None:
+            if not _is_real_number(self.max_strict_wait_sec) or not math.isfinite(
+                float(self.max_strict_wait_sec)
+            ):
+                _raise_validation("max_strict_wait_sec must be a finite number >= 0")
+            if float(self.max_strict_wait_sec) < 0.0:
+                _raise_validation("max_strict_wait_sec must be >= 0")
 
         if not _is_real_int(self.max_jumps) or self.max_jumps < 0:
             _raise_validation("max_jumps must be an integer >= 0")
@@ -897,6 +906,12 @@ class JobSpec:
             "cow_overlay": self.cow_overlay,
             "artifact_sync_mode": self.artifact_sync_mode,
             "est_sec_auto": self.est_sec_auto,
+            "max_strict_wait_sec": (
+                float(self.max_strict_wait_sec)
+                if self.max_strict_wait_sec is not None
+                and _is_real_number(self.max_strict_wait_sec)
+                else self.max_strict_wait_sec
+            ),
         }
 
     @classmethod
@@ -934,6 +949,7 @@ class JobSpec:
             priority=data.get("priority", 0),
             est_sec=data.get("est_sec", 120.0),
             max_wait_sec=data.get("max_wait_sec"),
+            max_strict_wait_sec=data.get("max_strict_wait_sec"),
             max_jumps=data.get("max_jumps", 4),
             timeout_sec=data.get("timeout_sec"),
             kill_grace_sec=data.get("kill_grace_sec", 15.0),
@@ -1057,6 +1073,10 @@ class JobRecord:
     @property
     def max_wait_sec(self) -> float:
         return self.spec.effective_max_wait_sec
+
+    @property
+    def max_strict_wait_sec(self) -> float | None:
+        return self.spec.max_strict_wait_sec
 
     @property
     def max_jumps(self) -> int:
@@ -1726,6 +1746,7 @@ class NodeConfig:
     window_server_block_cpu_pct: float = 80.0
     browser_block_cpu_pct: float = 15.0
     ide_helper_block_cpu_pct: float = 60.0
+    max_strict_wait_sec: float | None = None
     legacy_gpu_lock_path: str | None = None
     evict_server_urls: list[str] = field(default_factory=list)
     max_log_mib: int = 50
@@ -1784,6 +1805,13 @@ class NodeConfig:
             or float(self.ide_helper_block_cpu_pct) < 0.0
         ):
             _raise_validation("ide_helper_block_cpu_pct must be a finite number >= 0")
+        if self.max_strict_wait_sec is not None:
+            if (
+                not _is_real_number(self.max_strict_wait_sec)
+                or not math.isfinite(float(self.max_strict_wait_sec))
+                or float(self.max_strict_wait_sec) < 0.0
+            ):
+                _raise_validation("max_strict_wait_sec must be a finite number >= 0 or None")
         if self.legacy_gpu_lock_path is not None and not isinstance(
             self.legacy_gpu_lock_path, str
         ):
@@ -1810,6 +1838,11 @@ class NodeConfig:
             "window_server_block_cpu_pct": float(self.window_server_block_cpu_pct),
             "browser_block_cpu_pct": float(self.browser_block_cpu_pct),
             "ide_helper_block_cpu_pct": float(self.ide_helper_block_cpu_pct),
+            "max_strict_wait_sec": (
+                float(self.max_strict_wait_sec)
+                if self.max_strict_wait_sec is not None
+                else None
+            ),
             "legacy_gpu_lock_path": self.legacy_gpu_lock_path,
             "evict_server_urls": list(self.evict_server_urls),
             "max_log_mib": int(self.max_log_mib),
@@ -1855,6 +1888,11 @@ class NodeConfig:
             "ide_helper_block_cpu_pct",
         )
         assert ide_helper_block_cpu_pct is not None
+        max_strict_wait_sec = _parse_float(
+            data.get("max_strict_wait_sec"),
+            "max_strict_wait_sec",
+            allow_none=True,
+        )
         evict_server_urls = _parse_list(
             data.get("evict_server_urls", []), "evict_server_urls"
         )
@@ -1871,6 +1909,7 @@ class NodeConfig:
             window_server_block_cpu_pct=window_server_block_cpu_pct,
             browser_block_cpu_pct=browser_block_cpu_pct,
             ide_helper_block_cpu_pct=ide_helper_block_cpu_pct,
+            max_strict_wait_sec=max_strict_wait_sec,
             legacy_gpu_lock_path=data.get("legacy_gpu_lock_path"),
             evict_server_urls=evict_server_urls,
             max_log_mib=max_log_mib,
@@ -2186,6 +2225,8 @@ def compute_valid_row61(
 
     for container in (data, extra):
         if container.get("quiescence_passed") is False:
+            return False
+        if container.get("quiesce_degraded") is True:
             return False
 
     for val in (
