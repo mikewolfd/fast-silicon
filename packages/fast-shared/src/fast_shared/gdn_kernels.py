@@ -4429,6 +4429,21 @@ def _get_gdn_chunk_wy_scan_kernel(*, has_state: bool, dk: int = _GDN_CHUNK_WY_MA
     return kern
 
 
+def normalize_gdn_chunkwise_wy_mode(mode: bool | str) -> bool | str:
+    """Validate and normalize `chunkwise_wy` (`bool`, `'auto'`, `'on'`, `'off'`, or aliases)."""
+    if isinstance(mode, bool):
+        return mode
+    if isinstance(mode, str):
+        norm = mode.strip().lower()
+        if norm in ("on", "true", "1", "yes"):
+            return "on"
+        if norm in ("off", "false", "0", "no"):
+            return "off"
+        if norm == "auto":
+            return "auto"
+    raise ValueError(f"chunkwise_wy must be 'auto', 'on', 'off', or bool; got {mode!r}")
+
+
 def gdn_chunkwise_wy_should_auto(
     *,
     t_len: int,
@@ -4469,38 +4484,36 @@ def resolve_gdn_chunkwise_wy(
 
     Never engages when `exact_order=True`, `has_mask=True` (unmapped raw mask), `t_len < min_t`,
     or unsupported shapes. In `"auto"` mode, respects `FAST_SILICON_GDN_CHUNKWISE_WY` (or alias
-    `FAST_SILICON_GDN_WY`) and delegates the default policy to `gdn_chunkwise_wy_should_auto(...)`.
+    `FAST_SILICON_GDN_WY`), fails closed (`False`) on unrecognized env values, and delegates
+    unset/`"auto"` to `gdn_chunkwise_wy_should_auto(...)`.
     """
-    if isinstance(mode, bool):
-        requested: bool | None = mode
-    elif isinstance(mode, str):
-        norm = mode.strip().lower()
-        if norm in ("on", "true", "1", "yes"):
-            requested = True
-        elif norm in ("off", "false", "0", "no"):
-            requested = False
-        elif norm == "auto":
-            env = os.environ.get("FAST_SILICON_GDN_CHUNKWISE_WY", "").strip().lower()
-            if not env:
-                env = os.environ.get("FAST_SILICON_GDN_WY", "").strip().lower()
-            if env in ("1", "true", "on", "yes"):
-                requested = True
-            elif env in ("0", "false", "off", "no"):
-                requested = False
-            else:
-                requested = gdn_chunkwise_wy_should_auto(
-                    t_len=int(t_len),
-                    dk=int(dk),
-                    dv=int(dv),
-                    batch_size=int(batch_size),
-                    state_mode=str(state_mode),
-                    apple10_nax=apple10_nax,
-                    has_seg_flags=bool(has_seg_flags),
-                )
-        else:
-            raise ValueError(f"chunkwise_wy must be 'auto', 'on', 'off', or bool; got {mode!r}")
+    norm = normalize_gdn_chunkwise_wy_mode(mode)
+    if isinstance(norm, bool):
+        requested = norm
+    elif norm == "on":
+        requested = True
+    elif norm == "off":
+        requested = False
     else:
-        raise ValueError(f"chunkwise_wy must be 'auto', 'on', 'off', or bool; got {mode!r}")
+        env = os.environ.get("FAST_SILICON_GDN_CHUNKWISE_WY", "").strip().lower()
+        if not env:
+            env = os.environ.get("FAST_SILICON_GDN_WY", "").strip().lower()
+        if env in ("1", "true", "on", "yes"):
+            requested = True
+        elif env in ("0", "false", "off", "no"):
+            requested = False
+        elif env in ("", "auto"):
+            requested = gdn_chunkwise_wy_should_auto(
+                t_len=int(t_len),
+                dk=int(dk),
+                dv=int(dv),
+                batch_size=int(batch_size),
+                state_mode=str(state_mode),
+                apple10_nax=apple10_nax,
+                has_seg_flags=bool(has_seg_flags),
+            )
+        else:
+            requested = False
 
     if not requested:
         return False
@@ -4736,6 +4749,7 @@ __all__ = [
     "gdn_layer_state_mode",
     "gdn_replay_ssm_flush",
     "gdn_tree_wy_verify",
+    "normalize_gdn_chunkwise_wy_mode",
     "normalize_gdn_state_mode",
     "normalize_gdn_qk",
     "normalize_gdn_qk_l2",

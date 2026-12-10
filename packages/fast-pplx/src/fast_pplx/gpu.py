@@ -41,6 +41,7 @@ from fast_shared.embeddings import (
 )
 from fast_shared.gdn_kernels import (
     gdn_chunkwise_wy_prefill,
+    normalize_gdn_chunkwise_wy_mode,
     resolve_gdn_chunkwise_wy,
 )
 from fast_shared.hf import resolve_hf_model_dir
@@ -1208,6 +1209,9 @@ def _apply_wy_algebraic_flags(
 
     - `seg == 2` (doc reset before update): `g_eff = 0.0` (triggers `-1000.0f` reset sentinel in
       `gdn_kernels.py` for exact `0.0` cross-doc leak without breaking chunkwise associativity).
+      Precondition: carried `state` (when non-`None`) must be finite, since algebraic reset decays
+      `S_0` via IEEE-754 `0.0 * S_0` (`0.0 * NaN/Inf` yields `NaN`); uncarried `state=None` uses
+      the zero-initialized scan kernel and has no precondition.
     - `seg == 0` (pad token): `g_eff = 1.0`, `beta_eff = 0.0`, `k_eff = 0.0`, `v_eff = 0.0`
       (leaves recurrent state unchanged and prevents non-finite pad payloads from leaking).
     - `seg == 1` (normal token): `g_eff = g`, `beta_eff = beta`, `k_eff = k`, `v_eff = v`.
@@ -1245,7 +1249,12 @@ def gated_delta_update(
     tile_rows: int | None = None,
     chunkwise_wy: bool | str = "auto",
 ) -> tuple[mx.array, mx.array | tuple[mx.array, mx.array]]:
-    """Run GatedDeltaNet recurrence keeping ``q, k, v`` in activation dtype and configurable ``state_dtype``."""
+    """Run GatedDeltaNet recurrence keeping ``q, k, v`` in activation dtype and configurable ``state_dtype``.
+
+    When Chunkwise WY is active with ``seg_flags == 2`` and a carried ``state`` is supplied, the carried
+    state must be finite (algebraic reset zeros prior state via IEEE-754 ``0.0 * S_0``).
+    """
+    norm_chunkwise_wy = normalize_gdn_chunkwise_wy_mode(chunkwise_wy)
     # Promote FP16 sigmoid inputs to FP32 so GdnDecodeShared keeps high-precision beta without disturbing BF16 parity.
     beta = mx.sigmoid(b.astype(mx.float32)) if b.dtype == mx.float16 else mx.sigmoid(b)
     g = compute_g(A_log, a, dt_bias)
@@ -1348,7 +1357,7 @@ def gated_delta_update(
         and Hv > 0
         and (Hv % Hk == 0)
         and resolve_gdn_chunkwise_wy(
-            chunkwise_wy,
+            norm_chunkwise_wy,
             t_len=T,
             exact_order=False,
             has_mask=False,
@@ -1356,7 +1365,7 @@ def gated_delta_update(
             dv=Dv,
             batch_size=B,
             state_mode=wy_state_mode,
-            apple10_nax=_is_apple10_gdn_host(),
+            apple10_nax=None,
             has_seg_flags=is_seg,
         )
     ):
@@ -2220,11 +2229,11 @@ class PplxModel(nn.Module):
 
     def set_gdn_chunkwise_wy(self, mode: bool | str = "auto") -> None:
         """Set Chunkwise WY GDN prefill mode (`'auto'`, `'on'`, `'off'`, or bool) on all linear layers."""
-        resolve_gdn_chunkwise_wy(mode, t_len=0, exact_order=False, has_mask=False, dk=128, dv=128)
-        self._gdn_chunkwise_wy = mode
+        norm_mode = normalize_gdn_chunkwise_wy_mode(mode)
+        self._gdn_chunkwise_wy = norm_mode
         for layer in self.layers:
             if layer.is_linear:
-                layer.linear_attn.gdn_chunkwise_wy = mode
+                layer.linear_attn.gdn_chunkwise_wy = norm_mode
 
     def load_weights(self, file_or_weights: Any, strict: bool = True) -> "PplxModel":
         if not isinstance(file_or_weights, (str, Path)):

@@ -54,6 +54,7 @@ from .gdn_kernels import (
     gdn_layer_state_mode,
     gdn_replay_ssm_flush,
     gdn_tree_wy_verify,
+    normalize_gdn_chunkwise_wy_mode,
     normalize_gdn_state_mode,
     quantize_gdn_state_blk32,
     quantize_gdn_state_ef4,
@@ -246,7 +247,7 @@ def _use_gdn_metal_override() -> bool | None:
 
 _GDN_EXACT_ORDER: ContextVar[bool | None] = ContextVar("fast_qwen3_gdn_exact_order", default=None)
 _GDN_FORCE_NATIVE: ContextVar[bool] = ContextVar("fast_qwen3_gdn_force_native", default=False)
-_GDN_CHUNKWISE_WY: ContextVar[bool | str] = ContextVar("fast_qwen3_gdn_chunkwise_wy", default="auto")
+_GDN_CHUNKWISE_WY: ContextVar[bool | str | None] = ContextVar("fast_qwen3_gdn_chunkwise_wy", default=None)
 _EXACT_VERIFY_MODE: ContextVar[bool] = ContextVar("fast_qwen3_exact_verify_mode", default=False)
 _GDN_EXACT_AUTO_MAX_T: int = 16
 
@@ -296,8 +297,8 @@ def exact_gdn_order(enabled: bool = True) -> Iterator[None]:
 @contextmanager
 def chunkwise_wy_gdn(mode: bool | str = "on") -> Iterator[None]:
     """Set Chunkwise WY GDN prefill mode (`'auto'`, `'on'`, `'off'`, or bool) within a block."""
-    resolve_gdn_chunkwise_wy(mode, t_len=0, exact_order=False, has_mask=False, dk=128, dv=128)
-    token = _GDN_CHUNKWISE_WY.set(mode)
+    norm_mode = normalize_gdn_chunkwise_wy_mode(mode)
+    token = _GDN_CHUNKWISE_WY.set(norm_mode)
     try:
         yield
     finally:
@@ -471,7 +472,12 @@ def _run_gdn_recurrence(
     chunkwise_wy: bool | str | None = None,
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     eff_exact = _resolve_gdn_exact_order(exact_order)
-    eff_wy = _GDN_CHUNKWISE_WY.get() if chunkwise_wy is None else chunkwise_wy
+    if chunkwise_wy is None:
+        ctx_wy = _GDN_CHUNKWISE_WY.get()
+        raw_wy: bool | str = "auto" if ctx_wy is None else ctx_wy
+    else:
+        raw_wy = chunkwise_wy
+    eff_wy = normalize_gdn_chunkwise_wy_mode(raw_wy)
     force_native = _GDN_FORCE_NATIVE.get()
     env_metal = False if force_native else _use_gdn_metal_override()
     use_gdn_kernel = (
@@ -555,7 +561,9 @@ def _run_gdn_recurrence(
             exact_order=True,
         )
 
-    wy_blocked_by_env = force_native or (env_metal is False and eff_wy == "auto")
+    # Unconditionally block Chunkwise WY under `_GDN_FORCE_NATIVE` or `FAST_QWEN3_USE_GDN_METAL=0`
+    # (`env_metal is False`) so autograd/VJP callers never dispatch into non-differentiable Metal kernels.
+    wy_blocked_by_env = force_native or (env_metal is False)
     if (
         not wy_blocked_by_env
         and eff_exact is not True
@@ -2435,6 +2443,8 @@ class GatedDeltaLayer(nn.Module):
                 cache._verify_trace_exact_order = bool(eff_exact is True)
 
             state_mode = cache.state_mode if cache is not None else "fp32"
+            ctx_wy = _GDN_CHUNKWISE_WY.get()
+            eff_wy_arg = ctx_wy if ctx_wy is not None else self.gdn_chunkwise_wy
             y, new_rec = _run_gdn_recurrence(
                 q,
                 k,
@@ -2444,7 +2454,7 @@ class GatedDeltaLayer(nn.Module):
                 prev_rec,
                 state_mode=state_mode,
                 exact_order=eff_exact,
-                chunkwise_wy=(self.gdn_chunkwise_wy if self.gdn_chunkwise_wy != "auto" else None),
+                chunkwise_wy=eff_wy_arg,
             )
             if cache is not None:
                 cache._store_rec_output(new_rec)
@@ -3155,11 +3165,11 @@ class FastQwen3Model(nn.Module):
 
     def set_gdn_chunkwise_wy(self, mode: bool | str = "auto") -> None:
         """Set Chunkwise WY GDN prefill mode (`'auto'`, `'on'`, `'off'`, or bool) on all linear layers."""
-        resolve_gdn_chunkwise_wy(mode, t_len=0, exact_order=False, has_mask=False, dk=128, dv=128)
-        self._gdn_chunkwise_wy = mode
+        norm_mode = normalize_gdn_chunkwise_wy_mode(mode)
+        self._gdn_chunkwise_wy = norm_mode
         for layer in self.layers:
             if layer.is_linear:
-                layer.linear_attn.gdn_chunkwise_wy = mode
+                layer.linear_attn.gdn_chunkwise_wy = norm_mode
 
     def mpp_linear_stats(self) -> dict[str, Any]:
         """Return Apple10 NAX prefill MPP activation & lazy-pack telemetry."""

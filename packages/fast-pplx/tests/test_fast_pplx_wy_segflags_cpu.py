@@ -137,30 +137,38 @@ def test_pplx_algebraic_seg_flags_zero_leak_and_pad_zero_cpu(dtype: mx.Dtype, t_
 
 
 def test_pplx_algebraic_all_pad_nan_pad_and_int_mask_cpu() -> None:
-    """Verify all-pad row keeps carried state, NaN/Inf in pad k/v never leaks, and int mask=2 is NOT a reset."""
+    """Verify all-pad row keeps carried state, NaN/Inf in q/k/v/a/b on pads never leaks, and int/float masks act as 0/1."""
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
         q, k, v, a, b, A_log, dt_bias, s0 = _make_pplx_inputs(
             2, 40, hk=2, hv=4, dk=32, dv=32, dtype=mx.float32, seed=404, s0_scale=5.0
         )
-        # 1. All-pad row 1 + NaN/Inf payload injected at pad positions in k and v
+        # 1. All-pad row 1 + simultaneous NaN/Inf payload injected into q, k, v, a, b on pad positions
         seg_np = np.ones((2, 40), dtype=np.uint8)
         seg_np[0, 5] = 0
         seg_np[0, 32] = 0
         seg_np[1, :] = 0
         seg_mx = mx.array(seg_np, dtype=mx.uint8)
 
+        q_np = np.asarray(q).copy()
         k_np = np.asarray(k).copy()
         v_np = np.asarray(v).copy()
-        k_np[0, 5] = np.nan
-        v_np[0, 32] = np.inf
-        k_np[1, 10] = np.nan
-        v_np[1, 20] = -np.inf
+        a_np = np.asarray(a).copy()
+        b_np = np.asarray(b).copy()
+        for bi, ti in ((0, 5), (0, 32), (1, 10), (1, 20)):
+            q_np[bi, ti] = np.nan if ti % 2 else np.inf
+            k_np[bi, ti] = np.nan if ti % 2 else -np.inf
+            v_np[bi, ti] = np.inf if ti % 2 else np.nan
+            a_np[bi, ti] = np.nan
+            b_np[bi, ti] = -np.inf
+        q_bad = mx.array(q_np, dtype=mx.float32)  # guard: allow-fp32
         k_bad = mx.array(k_np, dtype=mx.float32)  # guard: allow-fp32
         v_bad = mx.array(v_np, dtype=mx.float32)  # guard: allow-fp32
+        a_bad = mx.array(a_np, dtype=mx.float32)  # guard: allow-fp32
+        b_bad = mx.array(b_np, dtype=mx.float32)  # guard: allow-fp32
 
-        y_wy, s_wy = _run_algebraic_wy_cpu(q, k_bad, v_bad, a, b, A_log, dt_bias, s0, seg_flags=seg_mx)
+        y_wy, s_wy = _run_algebraic_wy_cpu(q_bad, k_bad, v_bad, a_bad, b_bad, A_log, dt_bias, s0, seg_flags=seg_mx)
         y_clean, s_clean = _run_algebraic_wy_cpu(q, k, v, a, b, A_log, dt_bias, s0, seg_flags=seg_mx)
         mx.eval(y_wy, s_wy, y_clean, s_clean)
 
@@ -183,38 +191,103 @@ def test_pplx_algebraic_all_pad_nan_pad_and_int_mask_cpu() -> None:
         mx.eval(y_ref, s_ref, y_m, s_m)
         assert float(np.max(np.abs(np.asarray(y_m) - np.asarray(y_ref)))) < 2e-5
         assert float(np.max(np.abs(np.asarray(s_m) - np.asarray(s_ref)))) < 2e-5
+
+        # 3. Float mask containing truthy 0.5 and falsy 0.0 maps cleanly to 1/0 (never truncated to 0)
+        mask_flt = np.where(mask_bool, 0.5, 0.0).astype(np.float32)
+        y_mf, s_mf = _run_algebraic_wy_cpu(q, k, v, a, b, A_log, dt_bias, s0, mask=mx.array(mask_flt))
+        mx.eval(y_mf, s_mf)
+        assert float(np.max(np.abs(np.asarray(y_mf) - np.asarray(y_ref)))) < 2e-5
+        assert float(np.max(np.abs(np.asarray(s_mf) - np.asarray(s_ref)))) < 2e-5
     finally:
         mx.set_default_device(prev)
 
 
 @pytest.mark.parametrize("state_dtype", ["float32", "bfloat16", "int8"])
-def test_pplx_algebraic_wy_state_dtypes_cpu(state_dtype: str) -> None:
+@pytest.mark.parametrize("with_state", [False, True])
+def test_pplx_algebraic_wy_state_dtypes_parity_cpu(state_dtype: str, with_state: bool) -> None:
+    """Verify numerical parity vs gated_delta_ops for float32, bfloat16, int8 states and state=None."""
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
         q, k, v, a, b, A_log, dt_bias, s0 = _make_pplx_inputs(
-            1, 64, hk=2, hv=4, dk=32, dv=32, dtype=mx.float16, seed=77
+            1, 64, hk=2, hv=4, dk=32, dv=32, dtype=mx.float16, seed=77 + int(with_state)
         )
         assert s0 is not None
         seg_np = np.ones((1, 64), dtype=np.uint8)
         seg_np[0, 32] = 2
         seg_np[0, 60:] = 0
         seg_mx = mx.array(seg_np, dtype=mx.uint8)
-        st_in = quantize_gdn_state_i8(s0) if state_dtype == "int8" else (s0.astype(mx.bfloat16) if state_dtype == "bfloat16" else s0)
+
+        if not with_state:
+            st_in: mx.array | tuple[mx.array, mx.array] | None = None
+            st_ref_in: mx.array | None = None
+        elif state_dtype == "int8":
+            st_in = quantize_gdn_state_i8(s0)
+            st_ref_in = dequantize_gdn_state_i8(st_in[0], st_in[1], out_dtype=mx.float32)  # guard: allow-fp32
+        elif state_dtype == "bfloat16":
+            st_in = s0.astype(mx.bfloat16)
+            st_ref_in = st_in.astype(mx.float32)  # guard: allow-fp32
+        else:
+            st_in = s0
+            st_ref_in = s0
+
+        beta = mx.sigmoid(b.astype(mx.float32))  # guard: allow-fp32
+        g = compute_g(A_log, a, dt_bias)
+        y_ref, s_ref_f32 = gated_delta_ops(q, k, v, g, beta, st_ref_in, seg_flags=seg_mx)
         y_wy, s_wy = _run_algebraic_wy_cpu(
             q, k, v, a, b, A_log, dt_bias, st_in, seg_flags=seg_mx, state_dtype=state_dtype
         )
-        mx.eval(y_wy)
+        mx.eval(y_wy, y_ref, s_ref_f32)
         if state_dtype == "int8":
             assert isinstance(s_wy, tuple) and len(s_wy) == 2
             s_f32 = dequantize_gdn_state_i8(s_wy[0], s_wy[1], out_dtype=mx.float32)  # guard: allow-fp32
+            ref_codes, ref_scales = quantize_gdn_state_i8(s_ref_f32)
+            s_ref_cmp = dequantize_gdn_state_i8(ref_codes, ref_scales, out_dtype=mx.float32)  # guard: allow-fp32
         else:
             assert isinstance(s_wy, mx.array)
             assert s_wy.dtype == (mx.bfloat16 if state_dtype == "bfloat16" else mx.float32)
             s_f32 = s_wy.astype(mx.float32)  # guard: allow-fp32
-        mx.eval(s_f32)
-        assert np.isfinite(np.asarray(y_wy.astype(mx.float32))).all()  # guard: allow-fp32
-        assert np.isfinite(np.asarray(s_f32)).all()
+            s_ref_cmp = (
+                s_ref_f32.astype(mx.bfloat16).astype(mx.float32)  # guard: allow-fp32
+                if state_dtype == "bfloat16"
+                else s_ref_f32
+            )
+        mx.eval(s_f32, s_ref_cmp)
+        y_wy_np = np.asarray(y_wy.astype(mx.float32))  # guard: allow-fp32
+        y_ref_np = np.asarray(y_ref.astype(mx.float32))  # guard: allow-fp32
+        s_wy_np = np.asarray(s_f32)
+        s_ref_np = np.asarray(s_ref_cmp)
+        assert np.isfinite(y_wy_np).all() and np.isfinite(s_wy_np).all()
+        assert float(np.max(np.abs(y_wy_np[seg_np == 0]))) == 0.0
+        assert float(np.max(np.abs(y_wy_np - y_ref_np))) <= 5e-4
+        if state_dtype == "float32":
+            assert float(np.max(np.abs(s_wy_np - s_ref_np))) <= 1e-4
+        else:
+            cos = float(
+                np.dot(s_wy_np.ravel(), s_ref_np.ravel())
+                / (np.linalg.norm(s_wy_np) * np.linalg.norm(s_ref_np) + 1e-12)
+            )
+            assert cos >= 0.9999
+    finally:
+        mx.set_default_device(prev)
+
+
+def test_pplx_gated_delta_update_fail_fast_invalid_chunkwise_wy_cpu() -> None:
+    """Invalid chunkwise_wy fails fast even on CPU, T==0, or use_kernel=False."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        q = mx.zeros((1, 8, 2, 32), dtype=mx.float32)  # guard: allow-fp32
+        k = mx.zeros((1, 8, 2, 32), dtype=mx.float32)  # guard: allow-fp32
+        v = mx.zeros((1, 8, 4, 32), dtype=mx.float32)  # guard: allow-fp32
+        a = mx.zeros((1, 8, 4), dtype=mx.float32)  # guard: allow-fp32
+        b = mx.zeros((1, 8, 4), dtype=mx.float32)  # guard: allow-fp32
+        A_log = mx.zeros((4,), dtype=mx.float32)  # guard: allow-fp32
+        dt_bias = mx.zeros((4,), dtype=mx.float32)  # guard: allow-fp32
+        with pytest.raises(ValueError, match="chunkwise_wy"):
+            gated_delta_update(q, k, v, a, b, A_log, dt_bias, use_kernel=False, chunkwise_wy="bogus")
+        with pytest.raises(ValueError, match="chunkwise_wy"):
+            gated_delta_update(q[:, :0], k[:, :0], v[:, :0], a[:, :0], b[:, :0], A_log, dt_bias, chunkwise_wy="bogus")
     finally:
         mx.set_default_device(prev)
 
@@ -289,19 +362,25 @@ def test_pplx_gated_delta_update_wy_dispatch_and_model_setter_cpu(monkeypatch: p
     monkeypatch.delenv("FAST_SILICON_GDN_CHUNKWISE_WY", raising=False)
     monkeypatch.delenv("FAST_SILICON_GDN_WY", raising=False)
 
-    # 6. Future Apple10 calibration in gdn_chunkwise_wy_should_auto unlocks auto automatically
-    monkeypatch.setattr(pplx_gpu, "_is_apple10_gdn_host", lambda: True)
-    monkeypatch.setattr(gk, "gdn_chunkwise_wy_should_auto", lambda **kw: bool(kw.get("apple10_nax")))
+    # 6. Future Apple10 calibration in gdn_chunkwise_wy_should_auto unlocks auto automatically,
+    #    receiving centralized apple10_nax=None (so _host_is_apple10_nax() honors MLX_METAL_NO_NAX / macOS >= 26.2).
+    seen_apple10_arg: list[object] = []
+
+    def _fake_should_auto(**kw: object) -> bool:
+        seen_apple10_arg.append(kw.get("apple10_nax"))
+        return True
+
+    monkeypatch.setattr(gk, "gdn_chunkwise_wy_should_auto", _fake_should_auto)
     wy_calls.clear()
     gated_delta_update(q, k, v, a, b, A_log, dt_bias, seg_flags=seg)
-    assert len(wy_calls) == 1
+    assert len(wy_calls) == 1 and seen_apple10_arg == [None]
 
     # 7. Explicit tile_rows or short T < 128 bypasses WY
     gated_delta_update(q, k, v, a, b, A_log, dt_bias, tile_rows=16, chunkwise_wy="on")
     gated_delta_update(q[:, :64], k[:, :64], v[:, :64], a[:, :64], b[:, :64], A_log, dt_bias, chunkwise_wy="on")
     assert len(wy_calls) == 1
 
-    # 8. PplxModel.set_gdn_chunkwise_wy propagates to all linear layers and validates eagerly
+    # 8. PplxModel.set_gdn_chunkwise_wy normalizes strings, propagates to all linear layers, and validates eagerly
     cfg = PplxConfig(
         hidden_size=64,
         intermediate_size=128,
@@ -320,9 +399,9 @@ def test_pplx_gated_delta_update_wy_dispatch_and_model_setter_cpu(monkeypatch: p
         vocab_size=32,
     )
     model = PplxModel(cfg, has_embed_module=False)
-    model.set_gdn_chunkwise_wy("on")
+    model.set_gdn_chunkwise_wy(" ON ")
     assert model.layers[0].linear_attn.gdn_chunkwise_wy == "on"
-    model.set_gdn_chunkwise_wy("auto")
+    model.set_gdn_chunkwise_wy(" AUTO ")
     assert model.layers[0].linear_attn.gdn_chunkwise_wy == "auto"
     with pytest.raises(ValueError, match="chunkwise_wy"):
         model.set_gdn_chunkwise_wy("invalid_mode")

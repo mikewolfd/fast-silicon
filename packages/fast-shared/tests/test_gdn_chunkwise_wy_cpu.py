@@ -141,6 +141,7 @@ def test_gdn_chunkwise_wy_state_modes_and_slices_cpu(state_mode: str) -> None:
 
 def test_resolve_gdn_chunkwise_wy_policy_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FAST_SILICON_GDN_CHUNKWISE_WY", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GDN_WY", raising=False)
     # Default "auto" stays conservatively off (Row 214 + Apple9 ABBA KILL <1.10x vs GdnDecodeShared).
     assert resolve_gdn_chunkwise_wy("auto", t_len=512, exact_order=False, has_mask=False, dk=128, dv=128) is False
     for b_sz in (1, 4, 8):
@@ -179,6 +180,45 @@ def test_resolve_gdn_chunkwise_wy_policy_and_guards(monkeypatch: pytest.MonkeyPa
 
     with pytest.raises(ValueError, match="chunkwise_wy"):
         resolve_gdn_chunkwise_wy("bogus", t_len=512, exact_order=False, has_mask=False, dk=128, dv=128)
+
+
+def test_resolve_gdn_chunkwise_wy_env_fail_closed_and_normalize_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unrecognized/typo env values fail closed even when gdn_chunkwise_wy_should_auto returns True."""
+    monkeypatch.delenv("FAST_SILICON_GDN_CHUNKWISE_WY", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GDN_WY", raising=False)
+
+    assert gk.normalize_gdn_chunkwise_wy_mode(" AUTO ") == "auto"
+    assert gk.normalize_gdn_chunkwise_wy_mode("ON") == "on"
+    assert gk.normalize_gdn_chunkwise_wy_mode("1") == "on"
+    assert gk.normalize_gdn_chunkwise_wy_mode("OFF") == "off"
+    assert gk.normalize_gdn_chunkwise_wy_mode("0") == "off"
+    assert gk.normalize_gdn_chunkwise_wy_mode(True) is True
+    assert gk.normalize_gdn_chunkwise_wy_mode(False) is False
+    for bad in ("bogus", "of", "flase", 123):
+        with pytest.raises(ValueError, match="chunkwise_wy"):
+            gk.normalize_gdn_chunkwise_wy_mode(bad)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(gk, "gdn_chunkwise_wy_should_auto", lambda **_kw: True)
+    # Unset or explicit "auto" defers to gdn_chunkwise_wy_should_auto -> True
+    assert resolve_gdn_chunkwise_wy(" AUTO ", t_len=256, exact_order=False, has_mask=False, dk=128, dv=128) is True
+    monkeypatch.setenv("FAST_SILICON_GDN_CHUNKWISE_WY", "auto")
+    assert resolve_gdn_chunkwise_wy("auto", t_len=256, exact_order=False, has_mask=False, dk=128, dv=128) is True
+
+    # Typos / invalid env values on canonical env fail closed (and never fall through to alias)
+    monkeypatch.setenv("FAST_SILICON_GDN_WY", "1")
+    for typo in ("of", "flase", "bogus", "yes1"):
+        monkeypatch.setenv("FAST_SILICON_GDN_CHUNKWISE_WY", typo)
+        assert resolve_gdn_chunkwise_wy("auto", t_len=256, exact_order=False, has_mask=False, dk=128, dv=128) is False
+
+    # Typos / invalid env values on FAST_SILICON_GDN_WY alias also fail closed
+    monkeypatch.delenv("FAST_SILICON_GDN_CHUNKWISE_WY", raising=False)
+    for typo in ("of", "flase", "bogus"):
+        monkeypatch.setenv("FAST_SILICON_GDN_WY", typo)
+        assert resolve_gdn_chunkwise_wy("auto", t_len=256, exact_order=False, has_mask=False, dk=128, dv=128) is False
+
+    # Explicit "auto" on alias defers cleanly to gdn_chunkwise_wy_should_auto
+    monkeypatch.setenv("FAST_SILICON_GDN_WY", "AUTO")
+    assert resolve_gdn_chunkwise_wy("auto", t_len=256, exact_order=False, has_mask=False, dk=128, dv=128) is True
 
 
 def test_gdn_chunkwise_wy_zero_spill_codegen_invariants_cpu() -> None:

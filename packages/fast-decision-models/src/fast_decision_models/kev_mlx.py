@@ -430,6 +430,18 @@ def _pack_tight_length_waves(
     return waves
 
 
+_GDN_KERNELS_MOD: Any | None = None
+
+
+def _get_gdn_kernels_mod() -> Any:
+    global _GDN_KERNELS_MOD
+    if _GDN_KERNELS_MOD is None:
+        import fast_shared.gdn_kernels as _gk
+
+        _GDN_KERNELS_MOD = _gk
+    return _GDN_KERNELS_MOD
+
+
 def _run_kev_gdn_recurrence(
     q: Any,
     k: Any,
@@ -442,7 +454,8 @@ def _run_kev_gdn_recurrence(
     chunkwise_wy: bool | str = "auto",
 ) -> tuple[Any, Any]:
     """Dispatch Kev GDN prefill through zero-spill Chunkwise WY when enabled, else `mx.fast.gated_delta_update`."""
-    from fast_shared.gdn_kernels import gdn_chunkwise_wy_prefill, resolve_gdn_chunkwise_wy
+    gk_mod = _get_gdn_kernels_mod()
+    norm_wy = gk_mod.normalize_gdn_chunkwise_wy_mode(chunkwise_wy)
 
     b_sz = int(q.shape[0])
     t_len = int(q.shape[1])
@@ -459,8 +472,8 @@ def _run_kev_gdn_recurrence(
         and hk > 0
         and hv > 0
         and (hv % hk == 0)
-        and resolve_gdn_chunkwise_wy(
-            chunkwise_wy,
+        and gk_mod.resolve_gdn_chunkwise_wy(
+            norm_wy,
             t_len=t_len,
             exact_order=False,
             has_mask=False,
@@ -470,7 +483,7 @@ def _run_kev_gdn_recurrence(
             state_mode="fp32",
         )
     ):
-        return gdn_chunkwise_wy_prefill(
+        return gk_mod.gdn_chunkwise_wy_prefill(
             q, k, v, g, beta, init_st, state_mode="fp32", use_kernel=True
         )
     return mx_mod.fast.gated_delta_update(q, k, v, g, beta, init_st)
@@ -487,9 +500,9 @@ def _build_qwen35_backbone(
     """Build self-contained MLX `Qwen3_5TextModel` with horizontal linear fusion (`9 -> 3`), mixed `4b/8b` support, and Chunkwise WY / `mx.fast.gated_delta_update`."""
     import mlx.core as mx
     import mlx.nn as nn
-    from fast_shared.gdn_kernels import resolve_gdn_chunkwise_wy
 
-    resolve_gdn_chunkwise_wy(gdn_chunkwise_wy, t_len=0, exact_order=False, has_mask=False, dk=128, dv=128)
+    gk_mod = _get_gdn_kernels_mod()
+    norm_chunkwise_wy = gk_mod.normalize_gdn_chunkwise_wy_mode(gdn_chunkwise_wy)
 
     has_fast_gdn = hasattr(mx.fast, "gated_delta_update")
     gdn_packed_kernel = mx.fast.metal_kernel(
@@ -750,7 +763,7 @@ def _build_qwen35_backbone(
             self.out_proj = _make_single_linear(px + ".out_proj", self.value_dim, hidden_size)
             self._inv_scale = head_k_dim**-0.5
             self._rms_eps = 1e-6 * (self._inv_scale**2)
-            self.gdn_chunkwise_wy: bool | str = gdn_chunkwise_wy
+            self.gdn_chunkwise_wy: bool | str = norm_chunkwise_wy
 
         def __call__(
             self,
@@ -1072,15 +1085,15 @@ def _build_qwen35_backbone(
             self.norm = nn.RMSNorm(hidden_size, eps=rms_eps)
             self.norm.weight = norm_weights["norm.weight"].astype(mx.bfloat16)
             self.use_d256_force_fused = allow_d256_force_fused
-            self._gdn_chunkwise_wy: bool | str = gdn_chunkwise_wy
+            self._gdn_chunkwise_wy: bool | str = norm_chunkwise_wy
 
         def set_gdn_chunkwise_wy(self, mode: bool | str = "auto") -> None:
             """Set Chunkwise WY GDN prefill mode (`'auto'`, `'on'`, `'off'`, or bool) on all linear layers."""
-            resolve_gdn_chunkwise_wy(mode, t_len=0, exact_order=False, has_mask=False, dk=128, dv=128)
-            self._gdn_chunkwise_wy = mode
+            norm_mode = gk_mod.normalize_gdn_chunkwise_wy_mode(mode)
+            self._gdn_chunkwise_wy = norm_mode
             for blk in self.layers:
                 if blk.is_linear:
-                    blk.linear_attn.gdn_chunkwise_wy = mode
+                    blk.linear_attn.gdn_chunkwise_wy = norm_mode
 
         def make_cache(self) -> list[Any]:
             return [_DeltaCache() if blk.is_linear else _FullAttnCache() for blk in self.layers]
