@@ -211,6 +211,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_batch_parity_cpu.py \
 		packages/fast-ocr/tests/test_ocr_accuracy_cpu.py \
 		packages/fast-ocr/tests/test_ovis_candidate_fallback_cpu.py \
+		packages/fast-ocr/tests/test_s1_ocr_guard_cpu.py \
 		packages/fast-gemma4/tests/test_kie_cpu.py \
 		packages/fast-gemma4/tests/test_per_doc_grammar.py \
 		packages/fast-gemma4/tests/test_packager_cpu.py \
