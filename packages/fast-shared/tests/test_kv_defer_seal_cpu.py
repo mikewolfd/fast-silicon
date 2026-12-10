@@ -1,0 +1,368 @@
+"""Pure-CPU tests for `fs-3u0l` UMA-headroom-gated deferred-seal BF16 prefill in `QuantizedKVCache`."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+import fast_shared.kv_quant as kvq
+from fast_shared.kv_quant import (
+    DEFAULT_DEFER_SEAL_HEADROOM_MULT,
+    QuantizedKVCache,
+    estimate_uma_headroom_bytes,
+    should_defer_seal_bf16_kv,
+)
+
+
+def test_uma_headroom_and_defer_seal_gate_24gb_vs_48gb_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify 2.5x headroom gate allows 32K/68K on 48 GB and safely blocks >=64K / tight-RAM on 24 GB."""
+    assert DEFAULT_DEFER_SEAL_HEADROOM_MULT == 2.5
+    monkeypatch.delenv("FAST_SILICON_DISABLE_KV_DEFER_SEAL", raising=False)
+
+    # Exact 2.5x boundary checks
+    bf16_32k_8l = 8 * 32768 * 2 * 4 * 256 * 2  # 1,073,741,824 B (1.0 GiB)
+    bf16_64k_8l = 8 * 65536 * 2 * 4 * 256 * 2  # 2,147,483,648 B (2.0 GiB)
+    bf16_68k_8l = 8 * 68247 * 2 * 4 * 256 * 2  # ~2.236 GB (W4 ctx=32768 actual tokenizer count)
+
+    assert should_defer_seal_bf16_kv(bf16_32k_8l, uma_headroom_bytes=int(2.5 * bf16_32k_8l)) is True
+    assert should_defer_seal_bf16_kv(bf16_32k_8l, uma_headroom_bytes=int(2.5 * bf16_32k_8l) - 1) is False
+    assert should_defer_seal_bf16_kv(0, uma_headroom_bytes=16 << 30) is False
+
+    # Simulated 24 GiB Base M5 (`safe_wired = 0.72 * 24 GiB = 17.28 GiB`)
+    # Case A: Dense 4B + OS footprint -> 5.0 GiB healthy headroom:
+    #   32K (2.5 * 1.0 GiB = 2.5 GiB) -> True; 64K (2.5 * 2.0 GiB = 5.0 GiB) -> borderline / <5.0 GiB -> False
+    m5_tight_hr = estimate_uma_headroom_bytes(
+        host_bytes=24 << 30,
+        used_bytes=12 << 30,
+        available_bytes=4 << 30,
+    )
+    assert m5_tight_hr == 4 << 30
+    assert should_defer_seal_bf16_kv(bf16_32k_8l, uma_headroom_bytes=m5_tight_hr) is True
+    assert should_defer_seal_bf16_kv(bf16_64k_8l, uma_headroom_bytes=m5_tight_hr) is False
+
+    # Case B: 24 GiB Base M5 running heavy 15.5 GiB MoE (`wired headroom = 17.28 - 15.5 = 1.78 GiB`) -> False even at 32K
+    m5_moe_hr = estimate_uma_headroom_bytes(
+        host_bytes=24 << 30,
+        used_bytes=int(15.5 * (1 << 30)),
+        available_bytes=6 << 30,
+    )
+    assert m5_moe_hr < (2 << 30)
+    assert should_defer_seal_bf16_kv(bf16_32k_8l, uma_headroom_bytes=m5_moe_hr) is False
+
+    # Simulated 48 GiB M4 Pro (`safe_wired = 0.75 * 48 GiB = 36 GiB`, 4 GiB used, 20 GiB available) -> True at 32K & 68K
+    m4p_hr = estimate_uma_headroom_bytes(
+        host_bytes=48 << 30,
+        used_bytes=4 << 30,
+        available_bytes=20 << 30,
+    )
+    assert m4p_hr == 20 << 30
+    assert should_defer_seal_bf16_kv(bf16_32k_8l, uma_headroom_bytes=m4p_hr) is True
+    assert should_defer_seal_bf16_kv(bf16_68k_8l, uma_headroom_bytes=m4p_hr) is True
+
+    # OS warning/critical pressure immediately forces 0 headroom
+    for bad_level in ("warning", "critical"):
+        fake_snap = SimpleNamespace(
+            pressure_level=bad_level,
+            host_mem_bytes=48 << 30,
+            phys_footprint_bytes=4 << 30,
+            healthy_bytes=20 << 30,
+            available_bytes=20 << 30,
+            source="mach_host_statistics64",
+        )
+        monkeypatch.setattr(kvq, "sample_host_memory", lambda _s=fake_snap: _s)
+        assert estimate_uma_headroom_bytes() == 0
+        assert should_defer_seal_bf16_kv(bf16_32k_8l) is False
+
+    # Env kill-switch disables defer-seal even with ample headroom
+    monkeypatch.setenv("FAST_SILICON_DISABLE_KV_DEFER_SEAL", "1")
+    assert should_defer_seal_bf16_kv(bf16_32k_8l, uma_headroom_bytes=32 << 30) is False
+
+
+@pytest.mark.parametrize("bf16_window", [True, False])
+@pytest.mark.parametrize("seq_len,chunk_sz", [(300, 64), (260, 64)])
+def test_defer_seal_cold_prefill_zero_dequant_and_bit_exact_seal_cpu(
+    bf16_window: bool,
+    seq_len: int,
+    chunk_sz: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify cold defer-seal executes 0 fetch_dequantized / 0 forced evals, matches BF16 SDPA, and seals bit-exact."""
+    with mx.stream(mx.cpu):
+        rng = np.random.default_rng(202630 + int(bf16_window) * 1000 + seq_len)
+        b, h_q, h_kv, d = 1, 4, 2, 128
+        scale = 1.0 / math.sqrt(d)
+        bits = 4 if bf16_window else 8
+        use_quarot = bf16_window
+
+        q_full = mx.array((rng.standard_normal((b, h_q, seq_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        k_full = mx.array((rng.standard_normal((b, h_kv, seq_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        v_full = mx.array((rng.standard_normal((b, h_kv, seq_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        q_dec = mx.array((rng.standard_normal((b, h_q, 1, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        k_dec = mx.array((rng.standard_normal((b, h_kv, 1, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        v_dec = mx.array((rng.standard_normal((b, h_kv, 1, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(q_full, k_full, v_full, q_dec, k_dec, v_dec)
+
+        # Reference unquantized BF16 prefill SDPA (chunk-by-chunk causal vs full)
+        o_bf16_ref = mx.fast.scaled_dot_product_attention(q_full, k_full, v_full, scale=scale, mask="causal")
+        mx.eval(o_bf16_ref)
+
+        # Reference single-shot sealed cache
+        c_ref = QuantizedKVCache(
+            step=seq_len + 32,
+            bits=bits,
+            group_size=64,
+            use_quarot=use_quarot,
+            bf16_window=bf16_window,
+            dequant_eval_token_threshold=64,
+        )
+        c_ref.write(k_full, v_full)
+
+        # Deferred-seal chunked prefill (note: seq_len=260, chunk_sz=64 has final remainder chunk s_len=4 <= max_fused_q_len=8!)
+        c_def = QuantizedKVCache(
+            step=seq_len + 32,
+            bits=bits,
+            group_size=64,
+            use_quarot=use_quarot,
+            bf16_window=bf16_window,
+            dequant_eval_token_threshold=64,
+        )
+        assert c_def.begin_deferred_prefill(expected_total_tokens=seq_len) is True
+        assert c_def.defer_seal_active is True
+
+        deq_calls = [0]
+        orig_fd = c_def.fetch_dequantized
+
+        def _spy_fd(*args, **kwargs):  # type: ignore[no-untyped-def]
+            deq_calls[0] += 1
+            return orig_fd(*args, **kwargs)
+
+        c_def.fetch_dequantized = _spy_fd  # type: ignore[method-assign]
+
+        eval_calls: list[int] = []
+        orig_eval = mx.eval
+
+        def _spy_eval(*args, **kwargs):  # type: ignore[no-untyped-def]
+            eval_calls.append(len(args))
+            return orig_eval(*args, **kwargs)
+
+        monkeypatch.setattr(mx, "eval", _spy_eval)
+        chunk_outs: list[mx.array] = []
+        for c0 in range(0, seq_len, chunk_sz):
+            c1 = min(seq_len, c0 + chunk_sz)
+            chunk_outs.append(
+                c_def.attend(
+                    q_full[:, :, c0:c1, :],
+                    k_full[:, :, c0:c1, :],
+                    v_full[:, :, c0:c1, :],
+                    scale=scale,
+                    mask="causal",
+                )
+            )
+        assert deq_calls[0] == 0
+        assert len(eval_calls) == 0
+        assert c_def.offset == seq_len
+        assert c_def.active_nbytes() >= 2 * b * h_kv * seq_len * d * 2
+        assert c_def.allocated_nbytes() >= 2 * b * h_kv * seq_len * d * 2
+        monkeypatch.setattr(mx, "eval", orig_eval)
+
+        o_def = mx.concatenate(chunk_outs, axis=2)
+        mx.eval(o_def)
+        # Deferred prefill runs exact BF16 SDPA (matches unquantized BF16 reference within BF16 rounding)
+        assert float(mx.max(mx.abs(o_def.astype(mx.float32) - o_bf16_ref.astype(mx.float32))).item()) < 5e-3
+
+        # Seal with striped quantization (stripe=96) -> must be 100% bit-exact identical to single-shot write()
+        sealed_n = c_def.seal_deferred_prefill(eval_on_seal=True, seal_stripe=96)
+        assert sealed_n == seq_len
+        assert c_def.defer_seal_active is False
+        assert c_def._defer_k is None and c_def._defer_v is None
+        assert c_def.offset == c_ref.offset == seq_len
+        assert c_def.sink_len == c_ref.sink_len
+        assert c_def.n_sealed == c_ref.n_sealed
+        assert c_def.hot_len == c_ref.hot_len
+
+        for attr in ("k_sink", "v_sink", "k_w", "k_s", "k_b", "v_w", "v_s", "v_b", "k_hot", "v_hot"):
+            a_def = getattr(c_def, attr)
+            a_ref = getattr(c_ref, attr)
+            if a_ref is None:
+                assert a_def is None
+            else:
+                assert a_def is not None
+                lim = (
+                    c_def.sink_len
+                    if attr.endswith("_sink")
+                    else (c_def.hot_len if attr.endswith("_hot") else c_def.n_sealed)
+                )
+                assert float(mx.max(mx.abs(a_def[:, :, :lim, :].astype(mx.float32) - a_ref[:, :, :lim, :].astype(mx.float32))).item()) == 0.0
+
+        # Subsequent fused decode step matches bit-exact!
+        o_dec_def = c_def.attend(q_dec, k_dec, v_dec, scale=scale, mask="causal")
+        o_dec_ref = c_ref.attend(q_dec, k_dec, v_dec, scale=scale, mask="causal")
+        mx.eval(o_dec_def, o_dec_ref)
+        assert float(mx.max(mx.abs(o_dec_def.astype(mx.float32) - o_dec_ref.astype(mx.float32))).item()) == 0.0
+
+
+@pytest.mark.parametrize("bf16_window", [True, False])
+def test_defer_seal_warm_prefix_zero_double_quant_and_single_dequant_cpu(bf16_window: bool) -> None:
+    """Verify warm-prefix deferred tail materializes prefix once and leaves prefix quantized words bit-exact."""
+    with mx.stream(mx.cpu):
+        rng = np.random.default_rng(202640 + int(bf16_window))
+        b, h_q, h_kv, d = 1, 4, 2, 128
+        pre_len = 160
+        tail_len = 220
+        chunk_sz = 64
+        scale = 1.0 / math.sqrt(d)
+        bits = 4 if bf16_window else 8
+        use_quarot = bf16_window
+
+        k_pre = mx.array((rng.standard_normal((b, h_kv, pre_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        v_pre = mx.array((rng.standard_normal((b, h_kv, pre_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        q_tail = mx.array((rng.standard_normal((b, h_q, tail_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        k_tail = mx.array((rng.standard_normal((b, h_kv, tail_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        v_tail = mx.array((rng.standard_normal((b, h_kv, tail_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        q_dec = mx.array((rng.standard_normal((b, h_q, 1, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        k_dec = mx.array((rng.standard_normal((b, h_kv, 1, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        v_dec = mx.array((rng.standard_normal((b, h_kv, 1, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(k_pre, v_pre, q_tail, k_tail, v_tail, q_dec, k_dec, v_dec)
+
+        c_ref = QuantizedKVCache(step=512, bits=bits, group_size=64, use_quarot=use_quarot, bf16_window=bf16_window)
+        c_ref.write(k_pre, v_pre)
+        c_ref.write(k_tail, v_tail)
+
+        c_def = QuantizedKVCache(step=512, bits=bits, group_size=64, use_quarot=use_quarot, bf16_window=bf16_window)
+        c_def.write(k_pre, v_pre)
+        prev_sealed = c_def.n_sealed
+        assert c_def.k_w is not None and c_def.v_w is not None
+        pre_kw_snap = mx.contiguous(c_def.k_w[:, :, :prev_sealed, :])
+        pre_vw_snap = mx.contiguous(c_def.v_w[:, :, :prev_sealed, :])
+        mx.eval(pre_kw_snap, pre_vw_snap)
+
+        local_deq_calls = [0]
+        orig_local = c_def._fetch_local_dequantized_rows
+
+        def _spy_local(*args, **kwargs):  # type: ignore[no-untyped-def]
+            local_deq_calls[0] += 1
+            return orig_local(*args, **kwargs)
+
+        c_def._fetch_local_dequantized_rows = _spy_local  # type: ignore[method-assign]
+
+        assert c_def.begin_deferred_prefill(expected_total_tokens=pre_len + tail_len) is True
+        for c0 in range(0, tail_len, chunk_sz):
+            c1 = min(tail_len, c0 + chunk_sz)
+            out_c = c_def.attend(
+                q_tail[:, :, c0:c1, :],
+                k_tail[:, :, c0:c1, :],
+                v_tail[:, :, c0:c1, :],
+                scale=scale,
+                mask="causal",
+            )
+            mx.eval(out_c)
+
+        # Prefix was materialized EXACTLY ONCE across all 4 tail chunks!
+        assert local_deq_calls[0] == 1
+        assert c_def.seal_deferred_prefill(eval_on_seal=True) == tail_len
+        assert c_def.offset == pre_len + tail_len == c_ref.offset
+
+        # Original sealed prefix words were NEVER touched or re-quantized
+        assert float(mx.max(mx.abs(c_def.k_w[:, :, :prev_sealed, :].astype(mx.float32) - pre_kw_snap.astype(mx.float32))).item()) == 0.0
+        assert float(mx.max(mx.abs(c_def.v_w[:, :, :prev_sealed, :].astype(mx.float32) - pre_vw_snap.astype(mx.float32))).item()) == 0.0
+
+        # Post-seal decode matches single-shot reference bit-exact
+        o_def = c_def.attend(q_dec, k_dec, v_dec, scale=scale, mask="causal")
+        o_ref = c_ref.attend(q_dec, k_dec, v_dec, scale=scale, mask="causal")
+        mx.eval(o_def, o_ref)
+        assert float(mx.max(mx.abs(o_def.astype(mx.float32) - o_ref.astype(mx.float32))).item()) == 0.0
+
+
+def test_defer_seal_discard_rewind_and_autoseal_guards_cpu() -> None:
+    """Verify discard, rewind, ragged refusal, and auto-seal invariants on deferred QuantizedKVCache."""
+    with mx.stream(mx.cpu):
+        rng = np.random.default_rng(202650)
+        b, h_q, h_kv, d = 1, 4, 2, 128
+        k = mx.array((rng.standard_normal((b, h_kv, 96, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        v = mx.array((rng.standard_normal((b, h_kv, 96, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(k, v)
+
+        # 1. Discard restores exact base offset and drops staging buffers
+        c1 = QuantizedKVCache(step=128, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        c1.write(k[:, :, :32, :], v[:, :, :32, :])
+        assert c1.begin_deferred_prefill(expected_total_tokens=96) is True
+        c1.write(k[:, :, 32:80, :], v[:, :, 32:80, :])
+        assert c1.offset == 80
+        c1.discard_deferred_prefill()
+        assert c1.defer_seal_active is False
+        assert c1._defer_k is None and c1._defer_v is None
+        assert c1.offset == 32
+
+        # 2. Rewind inside deferred tail vs below base_offset
+        assert c1.begin_deferred_prefill(expected_total_tokens=96) is True
+        c1.write(k[:, :, 32:80, :], v[:, :, 32:80, :])
+        c1.rewind_to(64)
+        assert c1.defer_seal_active is True and c1.offset == 64
+        c1.rewind_to(16)
+        assert c1.defer_seal_active is False and c1.offset == 16 and c1._defer_k is None
+
+        # 3. Auto-seal on extract_window_payload()
+        c2 = QuantizedKVCache(step=128, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        assert c2.begin_deferred_prefill(expected_total_tokens=96) is True
+        c2.write(k, v)
+        pl = c2.extract_window_payload(0, 64)
+        assert pl[0] == b"kv_win_v1"
+        assert c2.defer_seal_active is False and c2._defer_k is None and c2.offset == 96
+
+        # 4. Shared prefix & ragged caches refuse deferred mode cleanly
+        c_pre = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        c_pre.write(k[:, :, :32, :], v[:, :, :32, :])
+        c_sp = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        c_sp.attach_shared_prefix(c_pre)
+        assert c_sp.begin_deferred_prefill(expected_total_tokens=96) is False
+
+        c_rag = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        c_rag.write_ragged(mx.repeat(k[:, :, :32, :], 2, axis=0), mx.repeat(v[:, :, :32, :], 2, axis=0), [16, 32])
+        assert c_rag.begin_deferred_prefill(expected_total_tokens=96) is False
+
+
+def test_sdpa_prefill_maybe_qtiled_exact_causal_parity_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Q-sub-tiled causal SDPA matches monolithic causal SDPA to 0.0 ULP on both cold & warm prefix."""
+    from fast_shared.kv_quant import _sdpa_prefill_maybe_qtiled
+
+    monkeypatch.delenv("FAST_SILICON_DISABLE_KV_DEQUANT_EVAL", raising=False)
+    with mx.stream(mx.cpu):
+        rng = np.random.default_rng(202660)
+        b, h_q, h_kv, d = 1, 4, 2, 256
+        scale = 1.0 / math.sqrt(d)
+        # Test both cold (kv_len == s_len = 600) and warm-prefix (kv_len = 800, s_len = 600)
+        for kv_len, s_len in ((600, 600), (800, 600)):
+            q = mx.array((rng.standard_normal((b, h_q, s_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+            k = mx.array((rng.standard_normal((b, h_kv, kv_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+            v = mx.array((rng.standard_normal((b, h_kv, kv_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+            mx.eval(q, k, v)
+
+            ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")
+            # Force q_tile splitting via low score_bytes_threshold
+            eval_cnt = [0]
+            orig_eval = mx.eval
+
+            def _spy_eval(*args, **kwargs):  # type: ignore[no-untyped-def]
+                eval_cnt[0] += 1
+                return orig_eval(*args, **kwargs)
+
+            monkeypatch.setattr(mx, "eval", _spy_eval)
+            out_qt = _sdpa_prefill_maybe_qtiled(
+                q,
+                k,
+                v,
+                scale=scale,
+                mask="causal",
+                force_fused_d256=False,
+                score_bytes_threshold=1024,
+                target_bytes=4 * b * h_q * kv_len * 256,
+            )
+            monkeypatch.setattr(mx, "eval", orig_eval)
+            assert eval_cnt[0] == math.ceil(s_len / 256)
+            mx.eval(ref, out_qt)
+            assert float(mx.max(mx.abs(out_qt.astype(mx.float32) - ref.astype(mx.float32))).item()) == 0.0
+

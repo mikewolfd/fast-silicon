@@ -155,7 +155,9 @@ def test_fast_qwen3_histate_disk_snapshot_stride2_branch_and_zero_ulp_cpu(tmp_pa
         branch_1536 = trunk[:1536] + [41, 42, 43, 44, 45, 46]
         branch_2048 = trunk[:2048] + [51, 52, 53, 54, 55, 56]
 
-        # Cold uncached reference logits at both branch offsets
+        # Cold uncached reference logits at both branch offsets:
+        # 1) Exact 256-tok non-deferred reference matching PrefixTree chunk-publish boundaries (0.0 ULP SSD check)
+        # 2) Default adaptive + defer-seal cold path (`fs-3u0l`) verified for greedy argmax & bounded Q4 tolerance
         eng_cold = FastQwen3Engine(
             model=model,
             tokenizer=tok,
@@ -166,11 +168,17 @@ def test_fast_qwen3_histate_disk_snapshot_stride2_branch_and_zero_ulp_cpu(tmp_pa
             mlx_cache_limit_mb=64,
         )
         try:
-            _, h_c1, _ = eng_cold._prefill_single_with_caches(branch_1536, prefix_snap=None, suffix_ids=branch_1536, max_tokens=4)
+            c_ref1 = model.make_cache(kv_step=max(256, len(branch_1536) + 68), kv_i8="q4_quarot")
+            h_c1 = eng_cold._prefill_tail_chunked(c_ref1, branch_1536, chunk_size=256, defer_seal=False)
             l_c1 = model.project_logits(h_c1[:, -1:, :])
-            _, h_c2, _ = eng_cold._prefill_single_with_caches(branch_2048, prefix_snap=None, suffix_ids=branch_2048, max_tokens=4)
+            c_ref2 = model.make_cache(kv_step=max(256, len(branch_2048) + 68), kv_i8="q4_quarot")
+            h_c2 = eng_cold._prefill_tail_chunked(c_ref2, branch_2048, chunk_size=256, defer_seal=False)
             l_c2 = model.project_logits(h_c2[:, -1:, :])
-            mx.eval(l_c1, l_c2)
+            _, h_def1, _ = eng_cold._prefill_single_with_caches(branch_1536, prefix_snap=None, suffix_ids=branch_1536, max_tokens=4)
+            l_def1 = model.project_logits(h_def1[:, -1:, :])
+            _, h_def2, _ = eng_cold._prefill_single_with_caches(branch_2048, prefix_snap=None, suffix_ids=branch_2048, max_tokens=4)
+            l_def2 = model.project_logits(h_def2[:, -1:, :])
+            mx.eval(l_c1, l_c2, l_def1, l_def2)
         finally:
             eng_cold.close()
 
@@ -212,6 +220,8 @@ def test_fast_qwen3_histate_disk_snapshot_stride2_branch_and_zero_ulp_cpu(tmp_pa
             assert eng.prefix_tree.reused_tokens - re0 == 1536
             assert eng.prefix_disk_store.disk_hits == dh0 + 1
             assert float(mx.max(mx.abs(l_c1.astype(mx.float32) - l_b1.astype(mx.float32))).item()) == 0.0
+            assert int(mx.argmax(l_def1[0, 0]).item()) == int(mx.argmax(l_b1[0, 0]).item())
+            assert float(mx.max(mx.abs(l_def1.astype(mx.float32) - l_b1.astype(mx.float32))).item()) < 0.05
 
             # Resume branch at 2048 (d=8): O(1) single SSD read & 0.0 ULP exact logits vs cold recompute!
             dh1 = eng.prefix_disk_store.disk_hits
@@ -222,6 +232,8 @@ def test_fast_qwen3_histate_disk_snapshot_stride2_branch_and_zero_ulp_cpu(tmp_pa
             assert eng.prefix_tree.reused_tokens - re1 == 2048
             assert eng.prefix_disk_store.disk_hits == dh1 + 1
             assert float(mx.max(mx.abs(l_c2.astype(mx.float32) - l_b2.astype(mx.float32))).item()) == 0.0
+            assert int(mx.argmax(l_def2[0, 0]).item()) == int(mx.argmax(l_b2[0, 0]).item())
+            assert float(mx.max(mx.abs(l_def2.astype(mx.float32) - l_b2.astype(mx.float32))).item()) < 0.05
 
             # release_prefix_session helper works cleanly
             assert eng.release_prefix_session("nonexistent") == 0

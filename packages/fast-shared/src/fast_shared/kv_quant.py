@@ -26,7 +26,13 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .runtime_lessons import MASK_NEG_VAL_FP16, get_active_mlx_cache_limit_mb
+from .hw_check import host_phys_memory_bytes
+from .runtime_lessons import (
+    MASK_NEG_VAL_FP16,
+    get_active_mlx_cache_limit_mb,
+    resolve_safe_wired_limit_bytes,
+    sample_host_memory,
+)
 
 DEFAULT_QUAROT_N_SINKS: int = 8
 DEFAULT_QUAROT_N_SINKS_LEGACY: int = 4
@@ -36,6 +42,13 @@ DEFAULT_QUAROT_PAGE_SIZE: int = 32
 DEFAULT_DEQUANT_EVAL_TOKEN_THRESHOLD: int = 8192
 DEFAULT_DEQUANT_EVAL_BYTES_THRESHOLD: int = 32 * 1024 * 1024
 DEFAULT_DEQUANT_BATCH_CHUNK_BYTES: int = 128 * 1024 * 1024
+DEFAULT_DEFER_SEAL_HEADROOM_MULT: float = 2.5
+DEFAULT_DEFER_SEAL_STRIPE_TOKENS: int = 16384
+# Unfused Apple9 D=256 SDPA materializes FP32 (4 B/elem) score matrices; keep <= 34K unsplit
+# at chunk=1024 (2133 MiB <= 2200 MiB) while capping >= 35K tiles to <= 1.0-1.25 GiB FP32.
+DEFAULT_SDPA_QTILE_SCORE_BYTES: int = 2200 * 1024 * 1024
+DEFAULT_SDPA_QTILE_TARGET_BYTES: int = 1024 * 1024 * 1024
+DEFAULT_SDPA_QTILE_MAX_256_BYTES: int = 1280 * 1024 * 1024
 _LOG2E: float = 1.4426950408889634
 
 
@@ -43,6 +56,147 @@ def kv_dequant_eval_disabled() -> bool:
     """Return True if `FAST_SILICON_DISABLE_KV_DEQUANT_EVAL` is set to a truthy value."""
     val = os.environ.get("FAST_SILICON_DISABLE_KV_DEQUANT_EVAL", "").strip().lower()
     return val in ("1", "true", "yes", "on")
+
+
+def kv_defer_seal_disabled() -> bool:
+    """Return True if `FAST_SILICON_DISABLE_KV_DEFER_SEAL` is set to a truthy value."""
+    val = os.environ.get("FAST_SILICON_DISABLE_KV_DEFER_SEAL", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def estimate_uma_headroom_bytes(
+    *,
+    host_bytes: int | None = None,
+    used_bytes: int | None = None,
+    available_bytes: int | None = None,
+    respect_env: bool | None = None,
+) -> int:
+    """Estimate safe unified-memory headroom (bytes) without spawning subprocesses (`fs-3u0l`).
+
+    Bounds headroom by both the ``<= 72–75%`` wired-memory ceiling (honoring
+    ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES``) and live Darwin Mach VM healthy/available memory,
+    returning ``0`` immediately under ``"warning"`` or ``"critical"`` OS memory pressure.
+    """
+    eff_respect_env = (host_bytes is None) if respect_env is None else bool(respect_env)
+    if host_bytes is not None or used_bytes is not None or available_bytes is not None:
+        eff_host = (
+            max(0, int(host_bytes))
+            if host_bytes is not None
+            else int(host_phys_memory_bytes(default=0))
+        )
+        safe_wired = resolve_safe_wired_limit_bytes(
+            host_bytes=eff_host if eff_host > 0 else None,
+            rec_max_bytes=0 if host_bytes is not None else None,
+            respect_env=eff_respect_env,
+            mx_mod=mx,
+        )
+        eff_used = max(0, int(used_bytes)) if used_bytes is not None else 0
+        wired_headroom = max(0, int(safe_wired or 0) - eff_used)
+        if available_bytes is not None:
+            return min(wired_headroom, max(0, int(available_bytes)))
+        return wired_headroom
+
+    snap = sample_host_memory()
+    if snap.pressure_level in ("warning", "critical"):
+        return 0
+    eff_host = int(snap.host_mem_bytes) if int(snap.host_mem_bytes) > 0 else int(host_phys_memory_bytes(default=0))
+    safe_wired = resolve_safe_wired_limit_bytes(
+        host_bytes=eff_host if eff_host > 0 else None,
+        respect_env=eff_respect_env,
+        mx_mod=mx,
+    )
+    mlx_active = 0
+    get_active = getattr(mx, "get_active_memory", None)
+    if callable(get_active):
+        try:
+            mlx_active = max(0, int(get_active()))
+        except Exception:
+            mlx_active = 0
+    eff_used = max(int(snap.phys_footprint_bytes), mlx_active)
+    wired_headroom = max(0, int(safe_wired or 0) - eff_used)
+    if snap.source == "mach_host_statistics64" and int(snap.host_mem_bytes) > 0:
+        vm_headroom = max(0, min(int(snap.healthy_bytes), int(snap.available_bytes)))
+        return min(wired_headroom, vm_headroom)
+    return wired_headroom
+
+
+def should_defer_seal_bf16_kv(
+    bf16_kv_bytes: int,
+    *,
+    uma_headroom_bytes: int | None = None,
+    headroom_mult: float = DEFAULT_DEFER_SEAL_HEADROOM_MULT,
+) -> bool:
+    """Return True iff `uma_headroom >= headroom_mult * bf16_kv_bytes` (`2.5x` default, `fs-3u0l`)."""
+    if kv_defer_seal_disabled():
+        return False
+    req = int(bf16_kv_bytes)
+    if req <= 0:
+        return False
+    headroom = (
+        int(uma_headroom_bytes)
+        if uma_headroom_bytes is not None
+        else estimate_uma_headroom_bytes()
+    )
+    return headroom >= int(math.ceil(float(headroom_mult) * req))
+
+
+def _sdpa_prefill_maybe_qtiled(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    *,
+    scale: float,
+    mask: str | mx.array | None,
+    force_fused_d256: bool,
+    score_bytes_threshold: int = DEFAULT_SDPA_QTILE_SCORE_BYTES,
+    target_bytes: int = DEFAULT_SDPA_QTILE_TARGET_BYTES,
+) -> mx.array:
+    """Run prefill SDPA, sub-tiling `Q` on large unfused Apple9 `D>=256` calls to cap score-matrix RAM.
+
+    On Apple9 (`MLX 0.32.4`), `D=256` causal SDPA falls back to materialized `O(S_q * L)` score
+    matrices (`2.4 GB` at `S_q=2048, L=32K`; `4.8 GB` at `L=65K`). Sub-tiling `Q` into `256/512`
+    causal tiles cuts peak SDPA RAM `5.2x-5.4x` while preserving exact `0.0` ULP causal parity.
+    """
+    if force_fused_d256:
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask, force_fused=True)
+    b, h_q, s_len, d = map(int, q.shape)
+    kv_len = int(k.shape[2])
+    # Unfused causal SDPA materializes FP32 (4 B/elem) attention score matrices.
+    row_score_bytes = max(1, b * h_q * kv_len * 4)
+    score_bytes_est = row_score_bytes * s_len
+    if (
+        d >= 256
+        and mask == "causal"
+        and s_len > 256
+        and kv_len >= s_len
+        and score_bytes_est > int(score_bytes_threshold)
+        and not kv_dequant_eval_disabled()
+    ):
+        raw_qt = int(target_bytes) // row_score_bytes
+        if raw_qt >= 1024:
+            q_tile = 1024
+        elif raw_qt >= 384:
+            q_tile = 512
+        elif raw_qt >= 192 or (row_score_bytes * 256) <= DEFAULT_SDPA_QTILE_MAX_256_BYTES:
+            q_tile = 256
+        else:
+            q_tile = 128
+        if q_tile < s_len:
+            q_base = kv_len - s_len
+            parts: list[mx.array] = []
+            for q0 in range(0, s_len, q_tile):
+                q1 = min(s_len, q0 + q_tile)
+                out_t = mx.fast.scaled_dot_product_attention(
+                    q[:, :, q0:q1, :],
+                    k[:, :, : q_base + q1, :],
+                    v[:, :, : q_base + q1, :],
+                    scale=scale,
+                    mask="causal",
+                )
+                mx.eval(out_t)  # guard: allow-eval
+                parts.append(out_t)
+            return mx.concatenate(parts, axis=2)
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
 
 KVMode = Literal["bf16", "q8", "q4_quarot"]
 VALID_KV_MODES: frozenset[str] = frozenset({"bf16", "q8", "q4_quarot"})
@@ -915,8 +1069,20 @@ class QuantizedKVCache:
         # Tiny 1-page BF16 backup for exact `0.0`-drift speculative rollback across a seal boundary
         self._last_seal_backup: tuple[int, int, mx.array, mx.array] | None = None
 
+        # Deferred-seal BF16 prefill staging (`fs-3u0l`): eliminates O(L^2 / C) dequant + eval churn
+        self._defer_seal: bool = False
+        self._defer_k: mx.array | None = None
+        self._defer_v: mx.array | None = None
+        self._defer_base_offset: int = 0
+        self._defer_new_len: int = 0
+        self._defer_expected_total: int = 0
+
         self.head_dim: int = 0
         self.offset: int = 0
+
+    @property
+    def defer_seal_active(self) -> bool:
+        return bool(self._defer_seal)
 
     @property
     def kv_mode(self) -> KVMode:
@@ -952,6 +1118,10 @@ class QuantizedKVCache:
 
     def attach_shared_prefix(self, prefix_cache: "QuantizedKVCache") -> None:
         """Attach a read-only `B=1` shared prefix cache with zero copies (`0` `mx.repeat`, `fs-k7w2`)."""
+        if self._defer_seal:
+            self.seal_deferred_prefill()
+        if prefix_cache._defer_seal:
+            prefix_cache.seal_deferred_prefill()
         if self.suffix_offset != 0:
             raise ValueError(
                 f"Cannot attach shared prefix after suffix tokens were written (suffix_offset={self.suffix_offset})"
@@ -977,11 +1147,152 @@ class QuantizedKVCache:
 
     def detach_shared_prefix(self) -> None:
         """Detach any attached zero-copy shared prefix, keeping local suffix state intact."""
+        if self._defer_seal:
+            self.seal_deferred_prefill()
         if self._shared_prefix is None:
             return
         local_off = self.suffix_offset
         self._shared_prefix = None
         self.offset = local_off
+
+    def begin_deferred_prefill(self, *, expected_total_tokens: int = 0) -> bool:
+        """Stage prefill tokens in contiguous BF16 and seal once at prefill end (`fs-3u0l`).
+
+        Eliminates repeated `O(L^2 / C)` `fetch_dequantized()` + `mx.concatenate` + per-layer
+        `mx.eval` barriers during multi-chunk prefill. Any already-committed prefix tokens
+        `[0 : offset)` are materialized once on the first write and left untouched when
+        `seal_deferred_prefill()` commits only the newly appended tail (`0` double-quantization).
+        """
+        if self._defer_seal:
+            self._defer_expected_total = max(self._defer_expected_total, int(expected_total_tokens))
+            return True
+        if self.row_ends is not None or self._shared_prefix is not None:
+            return False
+        self._defer_seal = True
+        self._defer_base_offset = int(self.offset)
+        self._defer_new_len = 0
+        self._defer_expected_total = max(int(expected_total_tokens), int(self.offset))
+        self._defer_k = None
+        self._defer_v = None
+        return True
+
+    def _ensure_defer_capacity(
+        self, b: int, h_kv: int, needed_total: int, d: int, dtype: mx.Dtype
+    ) -> int:
+        self.head_dim = int(d)
+        prev_total = self._defer_base_offset + self._defer_new_len
+        cur_cap = 0 if self._defer_k is None else int(self._defer_k.shape[2])
+        if self._defer_k is None or needed_total > cur_cap or int(self._defer_k.shape[0]) != b:
+            if self._defer_k is None:
+                target = max(needed_total, self._defer_expected_total)
+            else:
+                grow_step = max(2048, int(self.step) if 0 < int(self.step) <= 4096 else 2048)
+                target = ((needed_total + grow_step - 1) // grow_step) * grow_step
+            nk = mx.zeros((b, h_kv, target, d), dtype=dtype)
+            nv = mx.zeros((b, h_kv, target, d), dtype=dtype)
+            if self._defer_k is not None and prev_total > 0 and int(self._defer_k.shape[0]) == b:
+                nk[:, :, :prev_total, :] = self._defer_k[:, :, :prev_total, :]
+                nv[:, :, :prev_total, :] = self._defer_v[:, :, :prev_total, :]  # type: ignore[index]
+            elif self._defer_k is None and self._defer_base_offset > 0:
+                kp, vp = self._fetch_local_dequantized_rows(None, None, out_dtype=dtype)
+                assert kp is not None and vp is not None
+                if int(kp.shape[0]) == 1 and b > 1:
+                    kp = mx.broadcast_to(kp, (b, h_kv, int(kp.shape[2]), d))
+                    vp = mx.broadcast_to(vp, (b, h_kv, int(vp.shape[2]), d))
+                nk[:, :, : self._defer_base_offset, :] = kp
+                nv[:, :, : self._defer_base_offset, :] = vp
+            self._defer_k, self._defer_v = nk, nv
+        return prev_total
+
+    def _eval_live_buffers(self) -> None:
+        arrs = [
+            a
+            for a in (
+                self.k_sink,
+                self.v_sink,
+                self.k_w,
+                self.k_s,
+                self.k_b,
+                self.v_w,
+                self.v_s,
+                self.v_b,
+                self.k_hot,
+                self.v_hot,
+            )
+            if a is not None
+        ]
+        if self._last_seal_backup is not None:
+            arrs.extend((self._last_seal_backup[2], self._last_seal_backup[3]))
+        if arrs:
+            mx.eval(*arrs)  # guard: allow-eval
+
+    def seal_deferred_prefill(
+        self,
+        *,
+        eval_on_seal: bool = True,
+        seal_stripe: int = DEFAULT_DEFER_SEAL_STRIPE_TOKENS,
+    ) -> int:
+        """Quantize staged BF16 tail tokens once into packed KV (`Sink8+Hot32` / `q8`) and free staging buffers."""
+        if not self._defer_seal:
+            return 0
+        base_off = int(self._defer_base_offset)
+        new_len = int(self._defer_new_len)
+        dk = self._defer_k
+        dv = self._defer_v
+
+        self._defer_seal = False
+        self._defer_k = None
+        self._defer_v = None
+        self._defer_base_offset = 0
+        self._defer_new_len = 0
+        self._defer_expected_total = 0
+        self.offset = base_off
+
+        if new_len <= 0 or dk is None or dv is None:
+            return 0
+
+        b, h_kv, _, d = map(int, dk.shape)
+        kv_dtype = dk.dtype
+        if self.has_bf16_window:
+            eff_sinks = self._effective_local_n_sinks()
+            rem_after_sink = max(0, new_len - max(0, eff_sinks - self.sink_len))
+            tot_u = self.hot_len + rem_after_sink
+            avail = tot_u - self.n_hot
+            add_seal = (avail // self.page_size) * self.page_size if avail >= self.page_size else 0
+            target_sealed = self.n_sealed + add_seal
+        else:
+            target_sealed = self.suffix_offset + new_len
+        if target_sealed > 0:
+            self._ensure_capacity(b, h_kv, target_sealed, d, kv_dtype)
+
+        stripe = max(1, int(seal_stripe))
+        pos = 0
+        while pos < new_len:
+            end = min(new_len, pos + stripe)
+            ks_sl = dk[:, :, base_off + pos : base_off + end, :]
+            vs_sl = dv[:, :, base_off + pos : base_off + end, :]
+            self.write(ks_sl, vs_sl)
+            if eval_on_seal and end < new_len:
+                self._eval_live_buffers()
+            pos = end
+
+        del dk, dv
+        if eval_on_seal:
+            self._eval_live_buffers()
+        return new_len
+
+    def discard_deferred_prefill(self) -> None:
+        """Drop deferred BF16 staging buffers on abort without mutating committed KV state."""
+        if not self._defer_seal:
+            return
+        base_off = int(self._defer_base_offset)
+        self._defer_seal = False
+        self._defer_k = None
+        self._defer_v = None
+        self._defer_base_offset = 0
+        self._defer_new_len = 0
+        self._defer_expected_total = 0
+        self.offset = base_off
 
     def shared_prefix_nbytes(self) -> int:
         return 0 if self._shared_prefix is None else self._shared_prefix.allocated_nbytes()
@@ -1105,6 +1416,15 @@ class QuantizedKVCache:
         b, h_kv, s, d = k.shape
         if s == 0:
             return self.offset
+        if self._defer_seal:
+            needed_total = self._defer_base_offset + self._defer_new_len + s
+            prev_total = self._ensure_defer_capacity(b, h_kv, needed_total, d, k.dtype)
+            assert self._defer_k is not None and self._defer_v is not None
+            self._defer_k[:, :, prev_total:needed_total, :] = k
+            self._defer_v[:, :, prev_total:needed_total, :] = v
+            self._defer_new_len += s
+            self.offset = needed_total
+            return self.offset
         if not self.has_bf16_window:
             needed = self.suffix_offset + s
             prev = self._ensure_capacity(b, h_kv, needed, d, k.dtype)
@@ -1190,6 +1510,8 @@ class QuantizedKVCache:
         slot's own last `min(n_hot, L_b - s_b)` tokens in BF16 `k_hot` (0 Hot32 starvation on shorter files).
         When `page_align_hot=True`, seals multiples of `page_size` per slot identically to `B=1` `write()`.
         """
+        if self._defer_seal:
+            self.seal_deferred_prefill()
         if self.suffix_offset != 0:
             raise ValueError(
                 f"write_ragged requires an empty local suffix cache (suffix_offset={self.suffix_offset}); "
@@ -1275,6 +1597,8 @@ class QuantizedKVCache:
         valid_lengths: Sequence[int] | mx.array | None = None,
     ) -> int:
         """Append per-slot tokens (`valid_lengths[b]` or `s` on `active_mask`) to a right-padded ragged cache."""
+        if self._defer_seal:
+            self.seal_deferred_prefill()
         if self.row_ends is None:
             return self.write(k_step, v_step)
         b, h_kv, s, d = map(int, k_step.shape)
@@ -1443,6 +1767,8 @@ class QuantizedKVCache:
         vb: mx.array,
     ) -> None:
         """Append pre-quantized `(kw, ks, kb, vw, vs, vb)` slices directly (`0` double-quantization)."""
+        if self._defer_seal:
+            self.seal_deferred_prefill()
         b, h_kv, s, pack_d = kw.shape
         if s == 0:
             return
@@ -1500,6 +1826,8 @@ class QuantizedKVCache:
         self, start: int, end: int
     ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
         """Extract contiguous packed slice `[start:end]` for legacy callers."""
+        if self._defer_seal:
+            self.seal_deferred_prefill()
         s0, s1 = int(start), int(end)
         if not self.has_bf16_window:
             assert self.k_w is not None and self.k_s is not None and self.k_b is not None
@@ -1580,6 +1908,8 @@ class QuantizedKVCache:
 
         All metadata elements are `bytes` so `PrefixTree.payload_nbytes` measures exact footprint cleanly.
         """
+        if self._defer_seal:
+            self.seal_deferred_prefill()
         s0, s1 = int(start), int(end)
         if s0 < 0 or s1 < s0 or s1 > self.offset:
             raise ValueError(f"Invalid slice [{s0}:{s1}] for offset {self.offset}")
@@ -1623,6 +1953,8 @@ class QuantizedKVCache:
 
     def append_window_payloads(self, payloads: Sequence[tuple[Any, ...]], *, repeat_batch: int = 1) -> None:
         """Restore `extract_window_payload` chunks with `0` double-quantization and `0` premature sealing."""
+        if self._defer_seal:
+            self.seal_deferred_prefill()
         b_rep = max(1, int(repeat_batch))
         eff_sinks = self._effective_local_n_sinks()
         for pl in payloads:
@@ -1704,6 +2036,8 @@ class QuantizedKVCache:
 
     def compact_rows(self, idx_mx: mx.array) -> list[mx.array]:
         """Compact batch axis=0 across local sink, sealed quantized, hot tail, ragged lengths, and backup buffers."""
+        if self._defer_seal:
+            self.seal_deferred_prefill()
         to_eval: list[mx.array] = []
         for attr in ("k_sink", "v_sink", "k_w", "k_s", "k_b", "v_w", "v_s", "v_b", "k_hot", "v_hot"):
             arr = getattr(self, attr, None)
@@ -1732,7 +2066,7 @@ class QuantizedKVCache:
     ) -> tuple[mx.array | None, mx.array | None]:
         bsl = slice(start_b, end_b)
         if not self.has_bf16_window:
-            needed = self.suffix_offset
+            needed = self.n_sealed if self._defer_seal else self.suffix_offset
             if needed <= 0:
                 return None, None
             assert self.k_w is not None and self.k_s is not None and self.k_b is not None
@@ -1801,6 +2135,14 @@ class QuantizedKVCache:
         out_dtype: mx.Dtype = mx.bfloat16,
     ) -> tuple[mx.array, mx.array]:
         """Dequantize batch slice `[start_b:end_b]` (including broadcast shared prefix if attached)."""
+        if self._defer_seal and self._defer_k is not None and self._defer_v is not None:
+            tot = self._defer_base_offset + self._defer_new_len
+            k_sl = self._defer_k[start_b:end_b, :, :tot, :]
+            v_sl = self._defer_v[start_b:end_b, :, :tot, :]
+            return (
+                k_sl if k_sl.dtype == out_dtype else k_sl.astype(out_dtype),
+                v_sl if v_sl.dtype == out_dtype else v_sl.astype(out_dtype),
+            )
         k_loc, v_loc = self._fetch_local_dequantized_rows(start_b, end_b, out_dtype=out_dtype)
         if self._shared_prefix is None or self._shared_prefix.offset == 0:
             assert k_loc is not None and v_loc is not None
@@ -1817,6 +2159,14 @@ class QuantizedKVCache:
     def fetch_dequantized_row(self, row_idx: int, out_dtype: mx.Dtype = mx.bfloat16) -> tuple[mx.array, mx.array]:
         """Fetch exact dequantized logical tokens `[1, H_kv, row_len, D]` for a single batch row (ragged-aware)."""
         i = int(row_idx)
+        if self._defer_seal and self._defer_k is not None and self._defer_v is not None:
+            tot = self._defer_base_offset + self._defer_new_len
+            k_sl = self._defer_k[i : i + 1, :, :tot, :]
+            v_sl = self._defer_v[i : i + 1, :, :tot, :]
+            return (
+                k_sl if k_sl.dtype == out_dtype else k_sl.astype(out_dtype),
+                v_sl if v_sl.dtype == out_dtype else v_sl.astype(out_dtype),
+            )
         k_parts: list[mx.array] = []
         v_parts: list[mx.array] = []
         if self._shared_prefix is not None and self._shared_prefix.offset > 0:
@@ -1895,6 +2245,14 @@ class QuantizedKVCache:
         return mx.concatenate(k_parts, axis=2), mx.concatenate(v_parts, axis=2)
 
     def fetch_dequantized(self, out_dtype: mx.Dtype = mx.bfloat16) -> tuple[mx.array, mx.array]:
+        if self._defer_seal and self._defer_k is not None and self._defer_v is not None:
+            tot = self._defer_base_offset + self._defer_new_len
+            k_sl = self._defer_k[:, :, :tot, :]
+            v_sl = self._defer_v[:, :, :tot, :]
+            return (
+                k_sl if k_sl.dtype == out_dtype else k_sl.astype(out_dtype),
+                v_sl if v_sl.dtype == out_dtype else v_sl.astype(out_dtype),
+            )
         k_loc, v_loc = self._fetch_local_dequantized_rows(None, None, out_dtype=out_dtype)
         if self._shared_prefix is None or self._shared_prefix.offset == 0:
             assert k_loc is not None and v_loc is not None
@@ -1974,6 +2332,35 @@ class QuantizedKVCache:
             raise ValueError("Pass either seq_lens or row_ends, not both")
         b, _, s_len, d = map(int, q.shape)
         h_kv = int(k_new.shape[1])
+        if self._defer_seal:
+            if (
+                self.row_ends is not None
+                or seq_lens is not None
+                or row_starts is not None
+                or row_ends is not None
+                or row_hot_lens is not None
+                or active_mask is not None
+                or valid_lengths is not None
+            ):
+                self.seal_deferred_prefill()
+            else:
+                needed = self.write(k_new, v_new)
+                eff_mask_d: str | mx.array | None = None if (s_len == 1 and mask == "causal") else mask
+                assert self._defer_k is not None and self._defer_v is not None
+                k_all = self._defer_k[:, :, :needed, :]
+                v_all = self._defer_v[:, :, :needed, :]
+                if k_all.dtype != q.dtype:
+                    k_all = k_all.astype(q.dtype)
+                if v_all.dtype != q.dtype:
+                    v_all = v_all.astype(q.dtype)
+                return _sdpa_prefill_maybe_qtiled(
+                    q,
+                    k_all,
+                    v_all,
+                    scale=scale,
+                    mask=eff_mask_d,
+                    force_fused_d256=(use_apple10_force_fused and d == 256),
+                )
         use_ragged_vlen = valid_lengths is not None and (
             self.row_ends is not None or not isinstance(mask, mx.array)
         )
@@ -2225,12 +2612,14 @@ class QuantizedKVCache:
             return mx.concatenate(out_chunks, axis=0)
 
         k_dq, v_dq = self.fetch_dequantized(out_dtype=q.dtype)
-        if force_fused_d256:
-            out = mx.fast.scaled_dot_product_attention(
-                q, k_dq, v_dq, scale=scale, mask=prefill_mask, force_fused=True
-            )
-        else:
-            out = mx.fast.scaled_dot_product_attention(q, k_dq, v_dq, scale=scale, mask=prefill_mask)
+        out = _sdpa_prefill_maybe_qtiled(
+            q,
+            k_dq,
+            v_dq,
+            scale=scale,
+            mask=prefill_mask,
+            force_fused_d256=force_fused_d256,
+        )
         if should_flush:
             del k_dq, v_dq
             mx.eval(out)  # guard: allow-eval
@@ -2238,11 +2627,17 @@ class QuantizedKVCache:
 
     def active_nbytes(self, *, include_shared_prefix: bool = False) -> int:
         total = self._shared_prefix.active_nbytes() if (include_shared_prefix and self._shared_prefix is not None) else 0
+        if self._defer_seal and self._defer_k is not None and self._defer_v is not None:
+            tot_d = self._defer_base_offset + self._defer_new_len
+            if tot_d > 0:
+                total += int(
+                    self._defer_k[:, :, :tot_d, :].nbytes + self._defer_v[:, :, :tot_d, :].nbytes
+                )
         if self.suffix_offset <= 0:
             return total
         if self.sink_len > 0 and self.k_sink is not None and self.v_sink is not None:
             total += int(self.k_sink[:, :, : self.sink_len, :].nbytes + self.v_sink[:, :, : self.sink_len, :].nbytes)
-        n_s = self.n_sealed if self.has_bf16_window else self.suffix_offset
+        n_s = self.n_sealed if (self.has_bf16_window or self._defer_seal) else self.suffix_offset
         if n_s > 0 and self.k_w is not None:
             total += int(
                 self.k_w[:, :, :n_s, :].nbytes
@@ -2273,6 +2668,8 @@ class QuantizedKVCache:
             self.v_b,
             self.k_hot,
             self.v_hot,
+            self._defer_k,
+            self._defer_v,
         ):
             if arr is not None:
                 total += int(arr.nbytes)
@@ -2295,6 +2692,12 @@ class QuantizedKVCache:
             )
         if new_off == self.offset:
             return
+        if self._defer_seal:
+            if new_off >= self._defer_base_offset:
+                self._defer_new_len = new_off - self._defer_base_offset
+                self.offset = new_off
+                return
+            self.discard_deferred_prefill()
         local_new = new_off - pre_len
         prev_row_ends = list(self.row_ends) if self.row_ends is not None else None
         prev_row_hot = list(self.row_hot_lens) if self.row_hot_lens is not None else None
@@ -2395,6 +2798,8 @@ class QuantizedKVCache:
 
     def _infer_kv_layout(self) -> tuple[int, int, mx.Dtype] | None:
         """Infer `(h_kv, head_dim, kv_dtype)` from whichever local KV buffer is populated."""
+        if self._defer_k is not None:
+            return int(self._defer_k.shape[1]), int(self._defer_k.shape[3]), self._defer_k.dtype
         if self.k_sink is not None:
             return int(self.k_sink.shape[1]), int(self.k_sink.shape[3]), self.k_sink.dtype
         if self.k_hot is not None:
@@ -2413,6 +2818,8 @@ class QuantizedKVCache:
         out_dtype: mx.Dtype | None = None,
     ) -> tuple[mx.array, mx.array]:
         """Read logical local token slice `[start:end]` as dense BF16/float tensors across sink/sealed/hot."""
+        if self._defer_seal:
+            self.seal_deferred_prefill()
         s0, s1 = int(start), int(end)
         if s0 < 0 or s1 <= s0 or s1 > self.suffix_offset:
             raise ValueError(f"Invalid logical slice [{s0}:{s1}] for suffix_offset {self.suffix_offset}")
@@ -2496,6 +2903,10 @@ class QuantizedKVCache:
         min_cap: int = 0,
     ) -> list[mx.array]:
         """Scatter a `B=1` cache `src` (`new_len` tokens) into `slot_r` of `self`, preserving sinks/sealed/hot."""
+        if self._defer_seal:
+            self.seal_deferred_prefill()
+        if src._defer_seal:
+            src.seal_deferred_prefill()
         if self.shared_prefix_len != 0 or src.shared_prefix_len != 0:
             raise ValueError("scatter_slot_from does not support attached shared prefixes")
         if self.row_ends is not None or src.row_ends is not None:
@@ -2643,6 +3054,8 @@ class QuantizedKVCache:
         cur_b: int,
     ) -> list[mx.array]:
         """Scatter newly accepted `[kv_prev : kv_prev + n_acc[r])` rows into `[slot_kv_len[r] : ...)` and rewind."""
+        if self._defer_seal:
+            self.seal_deferred_prefill()
         if self.shared_prefix_len != 0:
             raise ValueError("scatter_decode_and_rewind does not support attached shared prefixes")
         if self.row_ends is not None:
