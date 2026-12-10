@@ -1765,13 +1765,12 @@ class Qwen4SparseAttention(nn.Module):
                     _zero_i32(),
                     key_len,
                 )
-            if (not is_quant) and key_len <= _MASKED_SDPA_MAX_KEYS:
-                output = self._masked_dense(
-                    q, cache.k_buf, cache.v_buf, selection, None, cache, (0,)
-                )
-            elif (not is_quant) and can_use_qsa_zero_copy_block_gather(
+            if (not is_quant) and can_use_qsa_zero_copy_block_gather(
                 q, cache.k_buf, cache.v_buf, selection.blocks, ratio=ratio
             ):
+                # `fs-lwg0` Part B: direct 4D zero-copy QSA block gather beats
+                # `_masked_dense` 1.46x-2.38x across 2.5K-8K bf16 T=1 decode
+                # (skipping mask materialization and excess key reads).
                 output = sparse_gather_sdpa_4d_th_qsa_blocks_metal(
                     q.reshape(self.n_heads, self.head_dim),
                     cache.k_buf,
@@ -1784,6 +1783,10 @@ class Qwen4SparseAttention(nn.Module):
                     pad_offset=0,
                     num_splits=8,
                 ).reshape(1, 1, self.n_heads * self.head_dim)
+            elif (not is_quant) and key_len <= _MASKED_SDPA_MAX_KEYS:
+                output = self._masked_dense(
+                    q, cache.k_buf, cache.v_buf, selection, None, cache, (0,)
+                )
             elif can_use_qsa_zero_copy_block_gather_batched(
                 q,
                 cache.k_buf,
@@ -1966,9 +1969,12 @@ class Qwen4SparseAttention(nn.Module):
             if cache.compress_ratio != ratio:
                 raise ValueError("QSA cache compression ratio differs from the indexer")
             # Append all T keys/values and newly completed pooled blocks once (0.0 ULP
-            # identical to per-token appends), then run ordered singleton causal attention
-            # per query row to preserve 0.0 ULP identity across dense/sparse and Q8 KV.
-            step_outs = []
+            # identical to per-token appends). When all T verify rows are strictly in the
+            # sparse QSA regime (`comp_0 > block_topk`, unmasked, unpadded, GQA-8 D=256 R=4
+            # on Metal GPU), collapse T serial select+gather launches into ONE batched
+            # `select`/`select_32b` + ONE `fs-appn` GQA-8 `indexed_prefill` dispatch (`fs-zswe`).
+            # Dense (`comp_0 <= block_topk`), boundary-crossing, masked, padded, CPU, and
+            # non-GQA-8 shapes stay on the ordered singleton loop.
             slot_tuple = (slots[0],)
             slot_pad = padding[0]
             slot_pad_arr = mx.array([slot_pad], dtype=mx.int32)
@@ -1982,146 +1988,221 @@ class Qwen4SparseAttention(nn.Module):
                 slot_ids=slot_tuple,
             )
             q_cast = q.astype(cache.dtype)
-            for j in range(t):
-                pos_j = (
-                    positions[..., j : j + 1]
-                    if positions.ndim == 3
-                    else positions[:, j : j + 1]
-                )
-                col_j = columns[:, j : j + 1]
-                q_j = q_cast[:, :, j : j + 1, :]
-                iq_j = iq[:, j : j + 1]
-                end_j = start_0 + j + 1
-                comp_j = max(end_j - slot_pad, 0) // ratio
-                mask_j = (
-                    None
-                    if mask is None
-                    else mask[:, :, j : j + 1, :end_j]
-                )
-                if comp_j <= self.indexer.block_topk:
-                    k_dense = _map_bank(
-                        cache.k_buf,
-                        lambda bank: cache._select_rows(bank, slot_tuple, end_j).transpose(0, 2, 1, 3),
+            end_last = start_0 + t
+            comp_0 = max(start_0 + 1 - slot_pad, 0) // ratio
+            comp_end = max(end_last - slot_pad, 0) // ratio
+            is_quant_bank = isinstance(cache.k_buf, tuple)
+            kv_dtype = cache.k_buf[1].dtype if is_quant_bank else cache.k_buf.dtype
+            v_dtype = (
+                cache.v_buf[1].dtype
+                if isinstance(cache.v_buf, tuple)
+                else cache.v_buf.dtype
+            )
+            indexed_quant_ok = (not is_quant_bank) or (
+                isinstance(cache.v_buf, tuple)
+                and cache.group_size == 64
+                and cache.kv_bits in (4, 8)
+            )
+            if (
+                comp_0 > self.indexer.block_topk
+                and mask is None
+                and slot_pad == 0
+                and self.head_dim == 256
+                and self.n_kv_heads > 0
+                and self.n_heads % self.n_kv_heads == 0
+                and (self.n_heads // self.n_kv_heads) == 8
+                and ratio == 4
+                and mx.default_device() == mx.gpu
+                and mx.metal.is_available()
+                and indexed_quant_ok
+                and q_cast.dtype == kv_dtype == v_dtype
+                and q_cast.dtype in (mx.bfloat16, mx.float16)
+            ):
+                ends_all = columns + 1
+                s0 = slot_tuple[0]
+                if (
+                    (
+                        cache.indexer_mode == "rb2_112_32b"
+                        or (slot_tuple == (0,) and slot_pad == 0)
                     )
-                    v_dense = _map_bank(
-                        cache.v_buf,
-                        lambda bank: cache._select_rows(bank, slot_tuple, end_j).transpose(0, 2, 1, 3),
+                    and self.indexer.can_use_32b(
+                        cache._indexer_32b,
+                        (comp_end,),
+                        pos_ok=(cache._indexer_32b_slot_pos_ok[s0],),
+                        slot_ids=slot_tuple,
                     )
-                    if mask_j is None and slot_pad == 0:
-                        causal_j = None
-                    else:
-                        keys_ax = _steps(end_j)
-                        valid_j = (keys_ax >= slot_pad_arr[:, None, None]) & (
-                            keys_ax <= col_j[..., None]
-                        )
-                        causal_j = _boolean_and_external(valid_j[:, None], mask_j)
-                    out_j = self._sdpa(q_j, k_dense, v_dense, causal_j, cache)
-                    if isinstance(causal_j, mx.array):
-                        valid_m = (
-                            causal_j if causal_j.dtype == mx.bool_ else causal_j > -mx.inf
-                        )
-                        out_j = mx.where(mx.any(valid_m, axis=-1, keepdims=True), out_j, 0)
-                    step_outs.append(out_j.transpose(0, 2, 1, 3).reshape(1, 1, -1))
+                ):
+                    assert cache._indexer_32b is not None
+                    selection = self.indexer.select_32b(
+                        iq,
+                        cache._indexer_32b,
+                        positions,
+                        ends_all,
+                        slot_pad_arr,
+                        end_last,
+                        slot_ids=slot_tuple,
+                        max_complete=comp_end,
+                    )
                 else:
-                    ends_j = col_j + 1
-                    s0 = slot_tuple[0]
-                    if (
-                        (cache.indexer_mode == "rb2_112_32b" or (slot_tuple == (0,) and slot_pad == 0))
-                        and self.indexer.can_use_32b(
-                            cache._indexer_32b,
-                            (comp_j,),
-                            pos_ok=(cache._indexer_32b_slot_pos_ok[s0],),
-                            slot_ids=slot_tuple,
+                    pooled_bank = cache._ensure_pooled_bf16(self.indexer)
+                    pooled_all = cache._select_rows(pooled_bank, slot_tuple, comp_end)
+                    selection = self.indexer.select(
+                        iq, pooled_all, positions, ends_all, slot_pad_arr, end_last
+                    )
+                output = indexed_prefill(
+                    q_cast,
+                    cache.k_buf,
+                    cache.v_buf,
+                    slot_tuple,
+                    ends_all,
+                    slot_pad_arr,
+                    self.scale,
+                    selection,
+                    bits=cache.kv_bits if is_quant_bank else None,
+                    use_quarot=bool(cache.use_quarot) if is_quant_bank else False,
+                )
+            else:
+                step_outs = []
+                for j in range(t):
+                    pos_j = (
+                        positions[..., j : j + 1]
+                        if positions.ndim == 3
+                        else positions[:, j : j + 1]
+                    )
+                    col_j = columns[:, j : j + 1]
+                    q_j = q_cast[:, :, j : j + 1, :]
+                    iq_j = iq[:, j : j + 1]
+                    end_j = start_0 + j + 1
+                    comp_j = max(end_j - slot_pad, 0) // ratio
+                    mask_j = (
+                        None
+                        if mask is None
+                        else mask[:, :, j : j + 1, :end_j]
+                    )
+                    if comp_j <= self.indexer.block_topk:
+                        k_dense = _map_bank(
+                            cache.k_buf,
+                            lambda bank: cache._select_rows(bank, slot_tuple, end_j).transpose(0, 2, 1, 3),
                         )
-                    ):
-                        assert cache._indexer_32b is not None
-                        sel_j = self.indexer.select_32b(
-                            iq_j,
-                            cache._indexer_32b,
-                            pos_j,
-                            ends_j,
-                            slot_pad_arr,
-                            end_j,
-                            slot_ids=slot_tuple,
-                            max_complete=comp_j,
+                        v_dense = _map_bank(
+                            cache.v_buf,
+                            lambda bank: cache._select_rows(bank, slot_tuple, end_j).transpose(0, 2, 1, 3),
                         )
+                        if mask_j is None and slot_pad == 0:
+                            causal_j = None
+                        else:
+                            keys_ax = _steps(end_j)
+                            valid_j = (keys_ax >= slot_pad_arr[:, None, None]) & (
+                                keys_ax <= col_j[..., None]
+                            )
+                            causal_j = _boolean_and_external(valid_j[:, None], mask_j)
+                        out_j = self._sdpa(q_j, k_dense, v_dense, causal_j, cache)
+                        if isinstance(causal_j, mx.array):
+                            valid_m = (
+                                causal_j if causal_j.dtype == mx.bool_ else causal_j > -mx.inf
+                            )
+                            out_j = mx.where(mx.any(valid_m, axis=-1, keepdims=True), out_j, 0)
+                        step_outs.append(out_j.transpose(0, 2, 1, 3).reshape(1, 1, -1))
                     else:
-                        pooled_bank = cache._ensure_pooled_bf16(self.indexer)
-                        pooled_j = cache._select_rows(pooled_bank, slot_tuple, comp_j)
-                        sel_j = self.indexer.select(
-                            iq_j, pooled_j, pos_j, ends_j, slot_pad_arr, end_j
-                        )
-                    if (
-                        not isinstance(cache.k_buf, tuple)
-                        and end_j <= _MASKED_SDPA_MAX_KEYS
-                    ):
-                        out_j = self._masked_dense(
-                            q_j,
-                            cache.k_buf,
-                            cache.v_buf,
-                            sel_j,
-                            mask_j,
-                            cache,
-                            slot_tuple,
-                            padded=bool(slot_pad),
-                        )
-                    elif (
-                        mask_j is None
-                        and not isinstance(cache.k_buf, tuple)
-                        and can_use_qsa_zero_copy_block_gather(
-                            q_j, cache.k_buf, cache.v_buf, sel_j.blocks, ratio=ratio
-                        )
-                    ):
-                        out_j = sparse_gather_sdpa_4d_th_qsa_blocks_metal(
-                            q_j.reshape(self.n_heads, self.head_dim),
-                            cache.k_buf,
-                            cache.v_buf,
-                            sel_j.blocks.reshape(-1),
-                            tail_start=slot_pad + comp_j * ratio,
-                            key_len=end_j,
-                            ratio=ratio,
-                            slot_id=slot_tuple[0],
-                            pad_offset=slot_pad,
-                            num_splits=8,
-                        ).reshape(1, 1, self.n_heads * self.head_dim)
-                    elif (
-                        mask_j is None
-                        and isinstance(cache.k_buf, tuple)
-                        and can_use_qsa_zero_copy_block_gather_batched(
-                            q_j,
-                            cache.k_buf,
-                            cache.v_buf,
-                            sel_j.blocks,
-                            ratio=ratio,
-                            group_size=cache.group_size,
-                        )
-                    ):
-                        out_j = sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
-                            mx.contiguous(q_j).reshape(1, self.n_heads, self.head_dim),
-                            cache.k_buf,
-                            cache.v_buf,
-                            mx.contiguous(sel_j.blocks).reshape(1, -1),
-                            mx.array([slot_tuple[0]], dtype=mx.uint32),
-                            mx.array([slot_pad], dtype=mx.uint32),
-                            mx.array([slot_pad + comp_j * ratio], dtype=mx.uint32),
-                            mx.array([end_j], dtype=mx.uint32),
-                            bits=cache.kv_bits,
-                            ratio=ratio,
-                            num_splits=8,
-                            use_quarot=cache.use_quarot,
-                        ).reshape(1, 1, self.n_heads * self.head_dim)
-                    else:
-                        out_j = self._sparse(
-                            q_j,
-                            cache.k_buf,
-                            cache.v_buf,
-                            sel_j,
-                            mask_j,
-                            cache,
-                            slot_tuple,
-                        )
-                    step_outs.append(out_j)
-            output = mx.concatenate(step_outs, axis=1)
+                        ends_j = col_j + 1
+                        s0 = slot_tuple[0]
+                        if (
+                            (cache.indexer_mode == "rb2_112_32b" or (slot_tuple == (0,) and slot_pad == 0))
+                            and self.indexer.can_use_32b(
+                                cache._indexer_32b,
+                                (comp_j,),
+                                pos_ok=(cache._indexer_32b_slot_pos_ok[s0],),
+                                slot_ids=slot_tuple,
+                            )
+                        ):
+                            assert cache._indexer_32b is not None
+                            sel_j = self.indexer.select_32b(
+                                iq_j,
+                                cache._indexer_32b,
+                                pos_j,
+                                ends_j,
+                                slot_pad_arr,
+                                end_j,
+                                slot_ids=slot_tuple,
+                                max_complete=comp_j,
+                            )
+                        else:
+                            pooled_bank = cache._ensure_pooled_bf16(self.indexer)
+                            pooled_j = cache._select_rows(pooled_bank, slot_tuple, comp_j)
+                            sel_j = self.indexer.select(
+                                iq_j, pooled_j, pos_j, ends_j, slot_pad_arr, end_j
+                            )
+                        if (
+                            not isinstance(cache.k_buf, tuple)
+                            and end_j <= _MASKED_SDPA_MAX_KEYS
+                        ):
+                            out_j = self._masked_dense(
+                                q_j,
+                                cache.k_buf,
+                                cache.v_buf,
+                                sel_j,
+                                mask_j,
+                                cache,
+                                slot_tuple,
+                                padded=bool(slot_pad),
+                            )
+                        elif (
+                            mask_j is None
+                            and not isinstance(cache.k_buf, tuple)
+                            and can_use_qsa_zero_copy_block_gather(
+                                q_j, cache.k_buf, cache.v_buf, sel_j.blocks, ratio=ratio
+                            )
+                        ):
+                            out_j = sparse_gather_sdpa_4d_th_qsa_blocks_metal(
+                                q_j.reshape(self.n_heads, self.head_dim),
+                                cache.k_buf,
+                                cache.v_buf,
+                                sel_j.blocks.reshape(-1),
+                                tail_start=slot_pad + comp_j * ratio,
+                                key_len=end_j,
+                                ratio=ratio,
+                                slot_id=slot_tuple[0],
+                                pad_offset=slot_pad,
+                                num_splits=8,
+                            ).reshape(1, 1, self.n_heads * self.head_dim)
+                        elif (
+                            mask_j is None
+                            and isinstance(cache.k_buf, tuple)
+                            and can_use_qsa_zero_copy_block_gather_batched(
+                                q_j,
+                                cache.k_buf,
+                                cache.v_buf,
+                                sel_j.blocks,
+                                ratio=ratio,
+                                group_size=cache.group_size,
+                            )
+                        ):
+                            out_j = sparse_gather_sdpa_4d_th_qsa_blocks_batched_metal(
+                                mx.contiguous(q_j).reshape(1, self.n_heads, self.head_dim),
+                                cache.k_buf,
+                                cache.v_buf,
+                                mx.contiguous(sel_j.blocks).reshape(1, -1),
+                                mx.array([slot_tuple[0]], dtype=mx.uint32),
+                                mx.array([slot_pad], dtype=mx.uint32),
+                                mx.array([slot_pad + comp_j * ratio], dtype=mx.uint32),
+                                mx.array([end_j], dtype=mx.uint32),
+                                bits=cache.kv_bits,
+                                ratio=ratio,
+                                num_splits=8,
+                                use_quarot=cache.use_quarot,
+                            ).reshape(1, 1, self.n_heads * self.head_dim)
+                        else:
+                            out_j = self._sparse(
+                                q_j,
+                                cache.k_buf,
+                                cache.v_buf,
+                                sel_j,
+                                mask_j,
+                                cache,
+                                slot_tuple,
+                            )
+                        step_outs.append(out_j)
+                output = mx.concatenate(step_outs, axis=1)
             gated_out = (
                 b1.qsa_gate_b1(output, gate)
                 if (

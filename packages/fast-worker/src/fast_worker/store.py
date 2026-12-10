@@ -38,6 +38,7 @@ from .models import (
     NodeTelemetry,
     QueueConfig,
     QuiesceMode,
+    WorkloadClass,
     sanitize_log_line,
 )
 from .protocol import (
@@ -74,6 +75,8 @@ _UPDATABLE_NODE_FIELDS: frozenset[str] = frozenset(
         "min_free_swap_mb",
         "thermal_backpressure_level",
         "cltm_clamp_threshold",
+        "window_server_block_cpu_pct",
+        "browser_block_cpu_pct",
         "legacy_gpu_lock_path",
         "evict_server_urls",
         "max_log_mib",
@@ -1822,6 +1825,14 @@ class StateStore:
             spec_dict = job.spec.to_dict()
             for key, value in updates.items():
                 spec_dict[key] = value
+            # fs-8yh1: Tuning --quiesce soft|none on an exclusive_bench job must relax
+            # strict admission instead of staying forced-strict via workload_class.
+            if (
+                "quiesce" in updates
+                and str(spec_dict.get("quiesce", "")).lower() in ("soft", "none")
+                and str(spec_dict.get("workload_class", "")).lower() == "exclusive_bench"
+            ):
+                spec_dict["workload_class"] = WorkloadClass.GPU_DECODE.value
             new_spec = JobSpec.from_dict(spec_dict)
             new_spec.validate()
 
@@ -1839,6 +1850,7 @@ class StateStore:
                     est_sec = ?,
                     max_wait_sec = ?,
                     max_jumps = ?,
+                    workload_class = ?,
                     spec_json = ?,
                     jumps_suffered = ?
                 WHERE job_id = ?
@@ -1849,6 +1861,7 @@ class StateStore:
                     float(new_spec.est_sec),
                     float(new_spec.effective_max_wait_sec),
                     int(new_spec.max_jumps),
+                    new_spec.workload_class.value,
                     json.dumps(new_spec.to_dict(), sort_keys=True),
                     new_jumps,
                     job_id,

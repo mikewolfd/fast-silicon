@@ -64,14 +64,15 @@ fast-worker agent \
   --base-repo-dir "$HOME/Work/fast-silicon" \
   --tag m5-base
 
-# Submit to a specific remote hardware tier with preflight check, bundle sync (+ APFS CoW overlay), & artifacts
+# Submit to a specific remote hardware tier with preflight check, bundle sync (+ APFS CoW overlay & --include for scratch/), & artifacts
 fast-worker run \
   --url http://<coord-ip>:7842 \
   --token-file "$HOME/.config/fast-worker/token" \
   --profile gpu --require has_nax=true --sync bundle --cow-overlay \
-  --preflight "test -f scripts/stage0_probe.py" \
+  --include scratch/my_probe \
+  --preflight "test -f scratch/my_probe/run.py" \
   --artifact "out/*.json" --artifact-out ./remote_out \
-  -- .venv/bin/python scripts/stage0_probe.py
+  -- .venv/bin/python scratch/my_probe/run.py
 
 # Generate OS service units (macOS launchd with ProcessType=Interactive, or rootless systemd --user)
 fast-worker install-service --role agent --print --coordinator http://<coord-ip>:7842 --token-file "$HOME/.config/fast-worker/token"

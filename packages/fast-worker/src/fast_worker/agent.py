@@ -37,6 +37,7 @@ import plistlib
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Literal
@@ -102,6 +103,7 @@ from .quiescence import (
     BurdenThresholds,
     QuiescenceReport,
     assess_host_burden,
+    format_contender_summary,
     scan_quiescence,
 )
 from .telemetry import (
@@ -585,6 +587,7 @@ class AgentConfig:
     cpu_slots: int | None = None
     ane_slots: int | None = None
     legacy_gpu_lock_path: str | None = "auto"
+    legacy_queue_root: str | Path = legacy_lock.DEFAULT_LEGACY_QUEUE_ROOT
     evict_server_urls: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     has_weights: tuple[str, ...] = ()
@@ -1218,6 +1221,11 @@ class WorkerAgent:
         self._shutdown_requested: bool = False
         self._external_flock_until: float = 0.0
         self._strict_contended_until: float = 0.0
+        self._legacy_ticket_bridge = legacy_lock.LegacyQueueTicketBridge(
+            node_id=self._node_id,
+            queue_root=config.legacy_queue_root,
+        )
+        self._legacy_ticket_handoff_until: float = 0.0
 
         self._cached_quiescence: QuiescenceReport | None = None
         self._cached_quiescence_mono: float = 0.0
@@ -1382,6 +1390,7 @@ class WorkerAgent:
             self._drain_event.set()
             self._run_wakeup_event.set()
             self._state_cv.notify_all()
+        self._legacy_ticket_bridge.clear()
 
         with self._shutdown_lock:
             with self._state_lock:
@@ -1502,6 +1511,8 @@ class WorkerAgent:
             swap_delta_halt_mib=cfg.swap_delta_halt_mib,
             thermal_backpressure_level=cfg.thermal_backpressure_level,
             cltm_clamp_threshold=cfg.cltm_clamp_threshold,
+            window_server_block_cpu_pct=cfg.window_server_block_cpu_pct,
+            browser_block_cpu_pct=cfg.browser_block_cpu_pct,
         )
 
     def _snapshot_managed_state(
@@ -1601,12 +1612,17 @@ class WorkerAgent:
         self_holds_lock: bool,
         external_flock: bool,
     ) -> QuiescenceReport:
+        with self._state_lock:
+            ws_block_cpu = float(self._node_config.window_server_block_cpu_pct)
+            browser_block_cpu = float(self._node_config.browser_block_cpu_pct)
         scan_kwargs: dict[str, Any] = {
             "probe": self._probe,
             "managed_pgids": managed_pgids,
             "managed_pids": managed_pids,
             "agx_device_util_pct": sample.agx_device_util_pct,
             "active_gpu_jobs": active_gpu_jobs,
+            "window_server_block_cpu_pct": ws_block_cpu,
+            "browser_block_cpu_pct": browser_block_cpu,
             "legacy_lock_path": lock_path,
             "legacy_lock_held_by_self": self_holds_lock,
             "external_flock_held": external_flock,
@@ -1764,6 +1780,8 @@ class WorkerAgent:
             except (TypeError, ValueError):
                 swap_free_mib = None
 
+        ext_contender_summary = format_contender_summary(assessment.quiescence.contenders)
+
         return NodeTelemetry(
             burden_state=state_val,
             free_uma_gb=sample.free_uma_gb,
@@ -1783,6 +1801,7 @@ class WorkerAgent:
                 else 0.0
             ),
             external_contenders=int(assessment.quiescence.contender_count),
+            external_contender_summary=ext_contender_summary,
             external_flock_held=ext_flock_held,
             external_flock_holder=ext_flock_holder,
             active_jobs=int(snap["active_jobs"]),
@@ -1980,14 +1999,119 @@ class WorkerAgent:
     # 2s Burden Heartbeat Loop
     # -----------------------------------------------------------------------
 
+    def _sync_legacy_queue_ticket(
+        self,
+        *,
+        assessment: BurdenAssessment,
+        snap: dict[str, Any],
+        external_flock: bool,
+    ) -> None:
+        """Cooperate with legacy ``fast_shared.gpu_queue`` SJF ticket handoff (fs-5fq9)."""
+        lock_path = snap.get("lock_path")
+        if (
+            not lock_path
+            or snap.get("self_holds_lock")
+            or snap.get("draining")
+            or self._shutdown_requested
+            or assessment.burden_state in ("draining", "pressured")
+        ):
+            self._legacy_ticket_handoff_until = 0.0
+            self._legacy_ticket_bridge.clear()
+            return
+
+        now_mono = time.monotonic()
+        if not external_flock:
+            # Keep bridge ticket briefly (<= 2.0s) after flock release so legacy SJF waiters
+            # stay yielded while _claim_loop acquires the lock; auto-clear after grace to prevent
+            # any mutual livelock if fast-worker cannot claim.
+            if self._legacy_ticket_bridge.active and now_mono < self._legacy_ticket_handoff_until:
+                with self._state_lock:
+                    self._state_cv.notify_all()
+                return
+            self._legacy_ticket_handoff_until = 0.0
+            self._legacy_ticket_bridge.clear()
+            return
+
+        if not legacy_lock.has_legacy_queue_tickets(
+            lock_path,
+            queue_root=self._config.legacy_queue_root,
+            ignore_ticket_id=self._legacy_ticket_bridge.ticket_id,
+        ):
+            self._legacy_ticket_handoff_until = 0.0
+            self._legacy_ticket_bridge.clear()
+            return
+
+        status_fn = getattr(self._client, "status", None)
+        if not callable(status_fn):
+            return
+        try:
+            st = status_fn(
+                include_why=False,
+                include_terminal=False,
+                queue="gpu",
+                limit=50,
+            )
+        except Exception:
+            return
+
+        now_ts = time.time()
+        candidates: list[tuple[tuple[int, int, float, float, str], JobRecord]] = []
+        for job in getattr(st, "jobs", ()) or ():
+            if getattr(job, "state", None) != JobState.QUEUED:
+                continue
+            req = getattr(job, "require", None) or {}
+            req_nid = req.get("node_id") or req.get("node")
+            if isinstance(req_nid, str) and req_nid != self._node_id:
+                continue
+            if isinstance(req_nid, (list, tuple, set)) and self._node_id not in req_nid:
+                continue
+            waited = max(0.0, now_ts - float(job.enqueued_at))
+            max_wait = float(getattr(job, "max_wait_sec", 1800.0) or 1800.0)
+            promoted = max_wait > 0.0 and waited >= max_wait
+            eff_prio = 0 if (int(job.priority) >= 1 and promoted) else int(job.priority)
+            est = max(1.0, float(getattr(job, "est_sec", 60.0) or 60.0))
+            aged_est = est / (1.0 + waited / 600.0)
+            sort_key = (
+                eff_prio,
+                0 if promoted else 1,
+                float(job.enqueued_at) if promoted else aged_est,
+                float(job.enqueued_at),
+                str(job.job_id),
+            )
+            candidates.append((sort_key, job))
+
+        if not candidates:
+            self._legacy_ticket_handoff_until = 0.0
+            self._legacy_ticket_bridge.clear()
+            return
+
+        candidates.sort(key=lambda item: item[0])
+        top = candidates[0][1]
+        self._legacy_ticket_bridge.upsert(
+            lock_path,
+            est_sec=float(top.est_sec),
+            enqueued_at=float(top.enqueued_at),
+            priority=int(top.priority),
+            label=f"fast-worker:{top.label or top.job_id}",
+        )
+        self._legacy_ticket_handoff_until = now_mono + 2.0
+
     def _burden_loop(self) -> None:
+        consecutive_failures = 0
+        last_warn_mono: float | None = None
+        warn_interval_sec = 60.0
         while not self._stop_event.wait(timeout=self._config.burden_interval_sec):
             if self._stop_event.is_set():
                 break
             try:
-                _, telemetry = self._sample_and_assess_burden(
+                assessment, telemetry = self._sample_and_assess_burden(
                     force_quiescence_scan=True,
                     allow_flock_holder_probe=True,
+                )
+                self._sync_legacy_queue_ticket(
+                    assessment=assessment,
+                    snap=self._snapshot_managed_state(),
+                    external_flock=bool(telemetry.external_flock_held),
                 )
                 # PGID fork-straggler guard: re-apply demotion to newly forked grandchildren.
                 self._sync_soft_demotion(reapply_for_stragglers=True)
@@ -1997,8 +2121,53 @@ class WorkerAgent:
                 except NotFoundError:
                     if not self._shutdown_requested and not self._stop_event.is_set():
                         self._register_once(telemetry=telemetry)
-            except Exception:
+                if consecutive_failures >= 3:
+                    msg = (
+                        f"[fast-worker] node {self._node_id}: coordinator heartbeat recovered "
+                        f"after {consecutive_failures} consecutive failure(s)\n"
+                    )
+                    logger.warning(msg.strip())
+                    try:
+                        sys.stderr.write(msg)
+                        sys.stderr.flush()
+                    except OSError:
+                        pass
+                consecutive_failures = 0
+                last_warn_mono = None
+            except Exception as exc:
+                consecutive_failures += 1
                 logger.debug("WorkerAgent(%s) burden heartbeat tick failed", self._node_id, exc_info=True)
+                now_mono = time.monotonic()
+                should_warn = consecutive_failures == 3 or (
+                    consecutive_failures > 3
+                    and last_warn_mono is not None
+                    and (now_mono - last_warn_mono) >= warn_interval_sec
+                )
+                if should_warn and not self._stop_event.is_set():
+                    last_warn_mono = now_mono
+                    err_text = str(exc)
+                    hint = ""
+                    low_err = err_text.lower()
+                    is_ehostunreach = (
+                        getattr(exc, "errno", None) == 65
+                        or "errno 65" in low_err
+                        or "no route to host" in low_err
+                    )
+                    if sys.platform == "darwin" and is_ehostunreach:
+                        hint = (
+                            " (macOS Local Network Privacy blocks user LaunchAgents/orphaned "
+                            "Python on LAN; use Tailscale or run inside Terminal/tmux)"
+                        )
+                    msg = (
+                        f"[fast-worker] WARNING: node {self._node_id} heartbeat failed "
+                        f"({consecutive_failures}x): {type(exc).__name__}: {err_text}{hint}\n"
+                    )
+                    logger.warning(msg.strip())
+                    try:
+                        sys.stderr.write(msg)
+                        sys.stderr.flush()
+                    except OSError:
+                        pass
 
     # -----------------------------------------------------------------------
     # Pull Claim Loop & Strict Reservation State Machine
@@ -2260,6 +2429,30 @@ class WorkerAgent:
                 return False, evicted_servers
         return True, evicted_servers
 
+    def _is_pure_cltm_cooldown(
+        self,
+        assessment: BurdenAssessment | None,
+        telemetry: NodeTelemetry | None,
+    ) -> bool:
+        """True when strict quiescence is waiting solely on non-critical GPU CLTM cooldown."""
+        if assessment is None or telemetry is None:
+            return False
+        if assessment.burden_state != "pressured":
+            return False
+        non_res = [r for r in assessment.reasons if r != "reserving_strict"]
+        if len(non_res) != 1 or not non_res[0].startswith("gpu_cltm_clamped:"):
+            return False
+        if not assessment.quiescence.quiescent:
+            return False
+        if bool(telemetry.external_flock_held) or int(telemetry.external_contenders) > 0:
+            return False
+        thresh = self._build_thresholds()
+        if float(telemetry.agx_util_pct) >= float(thresh.agx_external_util_threshold_pct):
+            return False
+        if float(telemetry.swap_delta_10s_mib) > float(thresh.strict_max_swap_delta_mib):
+            return False
+        return True
+
     def _wait_for_strict_quiescence(
         self,
         *,
@@ -2273,6 +2466,7 @@ class WorkerAgent:
             if self._config.strict_quiesce_wait_sec >= 2.0
             else min(0.5, max(0.02, self._config.strict_quiesce_wait_sec / 10.0))
         )
+        self._last_strict_quiesce_assessment: BurdenAssessment | None = None
 
         while True:
             if (
@@ -2292,6 +2486,7 @@ class WorkerAgent:
                 reserving_strict_override=True,
                 allow_flock_holder_probe=False,
             )
+            self._last_strict_quiesce_assessment = assessment
             if assessment.allow_strict_bench:
                 return True, telemetry
 
@@ -2422,12 +2617,26 @@ class WorkerAgent:
                 self._abort_strict_reservation(paused_handles, push_contended_heartbeat=True)
                 return
 
-            # 5. Wait for Row-61 strict quiescence.
+            # 5. Wait for Row-61 strict quiescence (including GPU CLTM cooldown).
             quiesce_ok, quiet_telemetry = self._wait_for_strict_quiescence(
                 min_free_mem_gb=min_free_mem_gb,
             )
             if not quiesce_ok:
-                self._abort_strict_reservation(paused_handles, push_contended_heartbeat=True)
+                pure_cltm = self._is_pure_cltm_cooldown(
+                    getattr(self, "_last_strict_quiesce_assessment", None),
+                    quiet_telemetry,
+                )
+                # fs-zk8k: If quiescence wait expired solely because GPU CLTM is still
+                # cooling down (zero external contenders/flock), do NOT push a bogus
+                # CONTENDED_EXTERNAL heartbeat that clears reserved_strict_job_id and lets
+                # gpu_decode cut ahead and re-heat the GPU.
+                self._abort_strict_reservation(
+                    paused_handles,
+                    push_contended_heartbeat=not pure_cltm,
+                )
+                if pure_cltm:
+                    self._push_status_heartbeat()
+                    self._wait_poll(min(self._config.claim_poll_sec, 0.25))
                 return
 
             # 6. Re-call claim_job now that node is drained, evicted, and quiescent.
@@ -2491,7 +2700,17 @@ class WorkerAgent:
                     min_free_mem_gb=min_free_mem_gb,
                 )
                 if not quiesce_ok:
-                    self._abort_strict_reservation(paused_handles, push_contended_heartbeat=True)
+                    pure_cltm = self._is_pure_cltm_cooldown(
+                        getattr(self, "_last_strict_quiesce_assessment", None),
+                        quiet_telemetry,
+                    )
+                    self._abort_strict_reservation(
+                        paused_handles,
+                        push_contended_heartbeat=not pure_cltm,
+                    )
+                    if pure_cltm:
+                        self._push_status_heartbeat()
+                        self._wait_poll(min(self._config.claim_poll_sec, 0.25))
                     return
 
                 try:

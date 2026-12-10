@@ -1705,3 +1705,272 @@ def test_eviction_503_retry_state_check_and_evict_all() -> None:
         assert results[1].ok is False
         assert results[1].state == "LOADED"
         assert results[1].reason == "eviction_incomplete"
+
+
+def test_window_server_desktop_threshold_and_agx_guard_fs_gxd3() -> None:
+    """fs-gxd3: routine desktop WindowServer (<80% CPU, idle AGX) is advisory, not a strict-bench blocker."""
+    ws_desktop = ProcessInfo(
+        pid=394,
+        ppid=1,
+        pgid=394,
+        cpu_pct=42.5,
+        rss_mib=180.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon",
+    )
+    ws_heavy = ProcessInfo(
+        pid=394,
+        ppid=1,
+        pgid=394,
+        cpu_pct=85.0,
+        rss_mib=220.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon",
+    )
+
+    # 1. Routine desktop WindowServer (42.5% CPU, AGX 0.5% idle) -> quiescent=True, advisory only.
+    rep_desktop = scan_quiescence(
+        processes=[ws_desktop],
+        exclude_self=False,
+        agx_device_util_pct=0.5,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_desktop.quiescent is True
+    assert rep_desktop.contender_count == 0
+    assert rep_desktop.contenders == []
+    assert len(rep_desktop.advisory_contenders) == 1
+    assert rep_desktop.advisory_contenders[0].category == "window_server"
+    assert QuiescenceReport.from_dict(rep_desktop.to_dict()) == rep_desktop
+
+    # 2. Routine desktop WindowServer WITH active external AGX (>= 5%) STILL blocks via AGX guard.
+    rep_agx = scan_quiescence(
+        processes=[ws_desktop],
+        exclude_self=False,
+        agx_device_util_pct=12.0,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_agx.quiescent is False
+    assert "external_agx_util:12.0%" in rep_agx.reason
+
+    # 3. Heavy WindowServer (>= 80% default) STILL blocks as window_server contender.
+    rep_heavy = scan_quiescence(
+        processes=[ws_heavy],
+        exclude_self=False,
+        agx_device_util_pct=0.5,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_heavy.quiescent is False
+    assert rep_heavy.contender_count == 1
+    assert rep_heavy.categories == ["window_server"]
+    assert rep_heavy.advisory_contenders == []
+
+    # 4. Operator can opt into stricter WindowServer blocking (e.g. headless Mac at 15%).
+    rep_strict = scan_quiescence(
+        processes=[ws_desktop],
+        exclude_self=False,
+        agx_device_util_pct=0.5,
+        active_gpu_jobs=0,
+        window_server_block_cpu_pct=15.0,
+        external_flock_held=False,
+    )
+    assert rep_strict.quiescent is False
+    assert rep_strict.contender_count == 1
+    assert rep_strict.categories == ["window_server"]
+
+    th = BurdenThresholds(window_server_block_cpu_pct=55.0, browser_block_cpu_pct=12.0)
+    th_rt = BurdenThresholds.from_dict(th.to_dict())
+    assert th_rt.window_server_block_cpu_pct == 55.0
+    assert th_rt.browser_block_cpu_pct == 12.0
+
+    # 5. Idle background browser helpers (<15% CPU, AGX idle) are advisory; active (>=15% or AGX>=5%) block.
+    chrome_idle_helper = ProcessInfo(
+        pid=39046,
+        ppid=38902,
+        pgid=38902,
+        cpu_pct=1.2,
+        rss_mib=210.0,
+        phys_footprint_mib=None,
+        command="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (Renderer) --type=renderer",
+    )
+    chrome_active_helper = ProcessInfo(
+        pid=39047,
+        ppid=38902,
+        pgid=38902,
+        cpu_pct=22.0,
+        rss_mib=400.0,
+        phys_footprint_mib=None,
+        command="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (GPU) --type=gpu-process",
+    )
+    rep_idle_browser = scan_quiescence(
+        processes=[chrome_idle_helper],
+        exclude_self=False,
+        agx_device_util_pct=0.4,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_idle_browser.quiescent is True
+    assert rep_idle_browser.contender_count == 0
+    assert len(rep_idle_browser.advisory_contenders) == 1
+    assert rep_idle_browser.advisory_contenders[0].category == "browser"
+
+    rep_active_browser = scan_quiescence(
+        processes=[chrome_active_helper],
+        exclude_self=False,
+        agx_device_util_pct=0.4,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_active_browser.quiescent is False
+    assert rep_active_browser.contender_count == 1
+    assert rep_active_browser.categories == ["browser"]
+
+    rep_strict_browser = scan_quiescence(
+        processes=[chrome_idle_helper],
+        exclude_self=False,
+        agx_device_util_pct=0.4,
+        active_gpu_jobs=0,
+        browser_block_cpu_pct=0.5,
+        external_flock_held=False,
+    )
+    assert rep_strict_browser.quiescent is False
+    assert rep_strict_browser.contender_count == 1
+
+
+def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
+    """fs-fvof: classify MediaAnalysis/photoanalysisd as os_indexing_or_backup and surface sanitized basenames."""
+    from fast_worker.quiescence import format_contender_summary, sanitize_contender_basename
+
+    media_proc = ProcessInfo(
+        pid=43666,
+        ppid=1,
+        pgid=43666,
+        cpu_pct=171.2,
+        rss_mib=230.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd",
+    )
+    photo_proc = ProcessInfo(
+        pid=43667,
+        ppid=1,
+        pgid=43667,
+        cpu_pct=12.4,
+        rss_mib=180.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/PhotoAnalysis.framework/Versions/A/Support/photoanalysisd",
+    )
+    truncated_media = ProcessInfo(
+        pid=43668,
+        ppid=1,
+        pgid=43668,
+        cpu_pct=55.0,
+        rss_mib=100.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versio",
+    )
+    quiet_media = ProcessInfo(
+        pid=43669,
+        ppid=1,
+        pgid=43669,
+        cpu_pct=1.2,
+        rss_mib=90.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd",
+    )
+    ide_helper = ProcessInfo(
+        pid=83666,
+        ppid=83926,
+        pgid=83926,
+        cpu_pct=48.3,
+        rss_mib=80.0,
+        phys_footprint_mib=None,
+        command=(
+            "/Applications/CodeEditor.app/Contents/Frameworks/CodeEditor Helper.app/"
+            "Contents/MacOS/CodeEditor Helper --type=gpu-process --user-data-dir=/private/secret_profile/data"
+        ),
+    )
+    ws_heavy = ProcessInfo(
+        pid=394,
+        ppid=1,
+        pgid=394,
+        cpu_pct=86.0,
+        rss_mib=400.0,
+        phys_footprint_mib=None,
+        command="/System/Library/Frameworks/CoreServices.framework/WindowServer -daemon",
+    )
+
+    assert classify_contender_process(media_proc) == "os_indexing_or_backup"
+    assert classify_contender_process(photo_proc) == "os_indexing_or_backup"
+    assert classify_contender_process(truncated_media) == "os_indexing_or_backup"
+    assert classify_contender_process(quiet_media) is None
+
+    rep = scan_quiescence(
+        processes=[media_proc, ide_helper, ws_heavy],
+        exclude_self=False,
+        agx_device_util_pct=0.5,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep.quiescent is False
+    assert rep.contender_count == 3
+    assert "os_indexing_or_backup" in rep.categories
+
+    summary = format_contender_summary(rep.contenders)
+    assert summary is not None
+    assert "os_indexing_or_backup:mediaanalysisd(pid=43666,171%)" in summary
+    assert "high_cpu_process:codeeditor_helper(pid=83666,48%)" in summary
+    assert "window_server(pid=394,86%)" in summary
+    # Never expose private paths or CLI arguments in telemetry summaries.
+    assert "secret_profile" not in summary
+    assert "/System/Library" not in summary
+    assert "--user-data-dir" not in summary
+    assert sanitize_contender_basename("/var/private/secret_dir/my_daemon --token=xyz") == "my_daemon"
+    assert sanitize_contender_basename("") is None
+
+    # Deep >120-char macOS framework paths must keep their full executable basename
+    # (not truncated at char 120 like "mdworker_s" or "anecompi"), and ANECompilerService
+    # classifies under compiler_toolchain.
+    deep_mdworker = ProcessInfo(
+        pid=11613,
+        ppid=1,
+        pgid=11613,
+        cpu_pct=8.5,
+        rss_mib=14.0,
+        phys_footprint_mib=None,
+        command=(
+            "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/"
+            "Metadata.framework/Versions/A/Support/mdworker_shared -s mdworker"
+        ),
+    )
+    deep_ane = ProcessInfo(
+        pid=35806,
+        ppid=1,
+        pgid=35806,
+        cpu_pct=98.6,
+        rss_mib=111.0,
+        phys_footprint_mib=None,
+        command=(
+            "/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/XPCServices/"
+            "ANECompilerService.xpc/Contents/MacOS/ANECompilerService"
+        ),
+    )
+    rep_deep = scan_quiescence(
+        processes=[deep_mdworker, deep_ane],
+        exclude_self=False,
+        agx_device_util_pct=0.2,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    deep_summary = format_contender_summary(rep_deep.contenders)
+    assert deep_summary is not None
+    assert "os_indexing_or_backup:mdworker_shared(pid=11613,8%)" in deep_summary or (
+        "os_indexing_or_backup:mdworker_shared(pid=11613,9%)" in deep_summary
+    )
+    assert "compiler_toolchain:anecompilerservice(pid=35806,99%)" in deep_summary
+    assert "mdworker_s(" not in deep_summary
+    assert "anecompi(" not in deep_summary
+
+
+

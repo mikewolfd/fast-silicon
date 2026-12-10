@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
+from contextlib import nullcontext
 from typing import Any
 
 import mlx.core as mx
@@ -17,6 +18,7 @@ from .model import (
     Qwen3Config,
     Qwen3DecoderBlock,
     build_linear_from_weights,
+    exact_verify_context,
 )
 
 MAX_MTP_BATCH_APPLE9: int = 4
@@ -264,6 +266,7 @@ def verify_draft_sequence_b1(
     on_slice_fallback: Callable[[], None] | None = None,
     on_slice_tail_hit: Callable[[], None] | None = None,
     exact_order: bool | None = None,
+    exact_verify: bool = False,
 ) -> tuple[list[int], mx.array, int]:
     """Verify `K` draft tokens on `target_model` (`B=1`) in one `L_q = K + 1` pass with exact GDN rollback.
 
@@ -292,10 +295,13 @@ def verify_draft_sequence_b1(
         elif isinstance(entry, DeltaSlotCache):
             entry.record_verify_trace = True
 
-    hidden = target_model.forward_hidden(
-        inp, cache, rope_offset_delta=rope_offset_delta, exact_order=exact_order
-    )
-    logits = target_model.project_logits(hidden)
+    eff_exact_order = True if (exact_verify and exact_order is None) else exact_order
+    verify_ctx = exact_verify_context(True) if exact_verify else nullcontext()
+    with verify_ctx:
+        hidden = target_model.forward_hidden(
+            inp, cache, rope_offset_delta=rope_offset_delta, exact_order=eff_exact_order
+        )
+        logits = target_model.project_logits(hidden)
 
     emitted: list[int] = []
     consumed_inputs = 0  # How many tokens of `seq` remain valid in `cache`
@@ -354,7 +360,11 @@ def verify_draft_sequence_b1(
                     row_mx = full_l2d[0]
                     if slice_leading_k is not None and raw_idx >= int(slice_leading_k) and on_slice_tail_hit is not None:
                         on_slice_tail_hit()
-            return int(pick_token_gpu_fn(step_i, raw_idx, st_i, lambda r=row_mx: _lazy_row_np(r)))
+            def _lazy_step_logits(r: mx.array = row_mx) -> np.ndarray:
+                return _lazy_row_np(r)
+
+            _lazy_step_logits.hidden_1d = hidden[0, step_i]  # type: ignore[attr-defined]
+            return int(pick_token_gpu_fn(step_i, raw_idx, st_i, _lazy_step_logits))
 
         for i in range(k_len):
             target_tok = _pick_step(i)
@@ -411,7 +421,8 @@ def verify_draft_sequence_b1(
                 entry.rewind_to(kv_prev_offsets[kv_idx] + consumed_inputs)
                 kv_idx += 1
             elif isinstance(entry, DeltaSlotCache):
-                entry.rollback_to_accepted(consumed_inputs, conv_k)
+                rb_exact = True if (exact_verify and entry._tree_wy_pending is None) else None
+                entry.rollback_to_accepted(consumed_inputs, conv_k, exact_order=rb_exact)
         # Ensure rolled-back GDN state / pending ReplaySSM ring buffers are evaluated cleanly without flushing
         to_eval: list[mx.array] = []
         for e in cache:

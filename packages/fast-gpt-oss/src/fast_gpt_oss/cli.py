@@ -16,18 +16,81 @@ from .server import FastGptOssServer
 from .tokenizer import DEFAULT_KEPT_VOCAB_SIZE, O200kVocabRemapper
 
 
-def _make_engine(args: argparse.Namespace) -> FastGptOssEngine:
+def _min_int(low: int):
+    def _parse(raw: str) -> int:
+        val = int(raw)
+        if val < low:
+            raise argparse.ArgumentTypeError(f"must be >= {low}, got {val}")
+        return val
+
+    return _parse
+
+
+def _add_prefix_disk_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--prefix-disk-dir",
+        default=None,
+        help="Opt-in F_NOCACHE L2 SSD directory for persistent PrefixTree KV+SWA cache (default: off)",
+    )
+    p.add_argument(
+        "--prefix-disk-budget-mb",
+        type=_min_int(0),
+        default=2048,
+        help="Maximum L2 SSD prefix cache budget in MiB (default: 2048)",
+    )
+    p.add_argument(
+        "--prefix-disk-min-tokens",
+        type=_min_int(1024),
+        default=2048,
+        help="Minimum prefix tokens required before L2 SSD spill (>=1024, default: 2048)",
+    )
+    p.add_argument(
+        "--prefix-disk-admission-min-hits",
+        type=_min_int(2),
+        default=2,
+        help="Minimum sightings before unpinned L2 SSD write-wear admission (>=2, default: 2)",
+    )
+    p.add_argument(
+        "--prefix-disk-pin-sessions",
+        action="store_true",
+        help="Pin session prefixes for 1st-turn L2 SSD persistence",
+    )
+
+
+def _format_prefix_disk_status(args: argparse.Namespace) -> str:
+    if not getattr(args, "prefix_disk_dir", None):
+        return "off"
+    return (
+        f"on(budget_mb={int(getattr(args, 'prefix_disk_budget_mb', 2048))},"
+        f"min_tokens={int(getattr(args, 'prefix_disk_min_tokens', 2048))},"
+        f"admission_min_hits={int(getattr(args, 'prefix_disk_admission_min_hits', 2))},"
+        f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))})"
+    )
+
+
+def _engine_kwargs(args: argparse.Namespace) -> dict[str, object]:
     vocab_out_arg = getattr(args, "vocab_out", DEFAULT_KEPT_VOCAB_SIZE)
     vocab_out = int(vocab_out_arg) if vocab_out_arg and int(vocab_out_arg) > 0 else None
-    return FastGptOssEngine(
-        home=args.home,
-        model_dir=getattr(args, "model_dir", None),
-        vocab_out=vocab_out,
-        default_reasoning_effort=getattr(args, "reasoning_effort", None) or "low",
-        default_mode=getattr(args, "mode", "auto"),
-        local_files_only=bool(getattr(args, "local_files_only", True)),
-        warmup=not bool(getattr(args, "no_warmup", False)),
-    )
+    kw: dict[str, object] = {
+        "home": args.home,
+        "model_dir": getattr(args, "model_dir", None),
+        "vocab_out": vocab_out,
+        "default_reasoning_effort": getattr(args, "reasoning_effort", None) or "low",
+        "default_mode": getattr(args, "mode", "auto"),
+        "local_files_only": bool(getattr(args, "local_files_only", True)),
+        "warmup": not bool(getattr(args, "no_warmup", False)),
+    }
+    if getattr(args, "prefix_disk_dir", None):
+        kw["prefix_disk_dir"] = str(args.prefix_disk_dir)
+        kw["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
+        kw["prefix_disk_min_tokens"] = int(getattr(args, "prefix_disk_min_tokens", 2048))
+        kw["prefix_disk_admission_min_hits"] = int(getattr(args, "prefix_disk_admission_min_hits", 2))
+        kw["prefix_disk_pin_sessions"] = bool(getattr(args, "prefix_disk_pin_sessions", False))
+    return kw
+
+
+def _make_engine(args: argparse.Namespace) -> FastGptOssEngine:
+    return FastGptOssEngine(**_engine_kwargs(args))  # type: ignore[arg-type]
 
 
 def _cmd_setup_weights(args: argparse.Namespace) -> int:
@@ -179,27 +242,90 @@ def _cmd_parquet(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_serve(args: argparse.Namespace) -> int:
-    eng = _make_engine(args)
-    srv = FastGptOssServer(
-        eng,
+def _build_serve_server(
+    args: argparse.Namespace,
+    eng: object,
+    *,
+    is_subprocess_idle: bool = False,
+):
+    if getattr(args, "rolling_sse", False):
+        from fast_shared.rolling_server import RollingChatHTTPServer, RollingOpenAIChatAdapter
+
+        adapter = RollingOpenAIChatAdapter(
+            eng,
+            model_name=args.model_name or getattr(eng, "model_name", "openai/gpt-oss-20b"),
+            owned_by="openai",
+            extra_key="fast_gpt_oss",
+            coalesce_ms=args.coalesce_ms,
+            max_batch_size=args.max_batch,
+            max_concurrent_streams=getattr(args, "max_concurrent_streams", None),
+            default_whitespace_flexible=True,
+        )
+        server_kw: dict[str, object] = {}
+        if is_subprocess_idle:
+            server_kw["mlx_cache_limit_mb"] = None
+            server_kw["use_wired_limit"] = False
+        return RollingChatHTTPServer(
+            adapter,
+            host=args.host,
+            port=args.port,
+            **server_kw,  # type: ignore[arg-type]
+        )
+    return FastGptOssServer(
+        eng,  # type: ignore[arg-type]
         host=args.host,
         port=args.port,
         model_name=args.model_name,
         coalesce_ms=args.coalesce_ms,
         max_batch_size=args.max_batch,
     )
-    print(
-        f"fast-gpt-oss listening on http://{srv.host}:{srv.port} "
-        f"(model={srv.adapter.model_name}, vocab_out={eng.model.vocab_n}, mode={eng.default_mode}, coalesce_ms={args.coalesce_ms})"
-    )
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    idle_sec = getattr(args, "idle_unload_sec", None)
+    use_subproc_idle = idle_sec is not None and float(idle_sec) > 0.0
+    if use_subproc_idle:
+        from fast_shared.idle_evict import SubprocessIdleEngineManager
+
+        idle_kw: dict[str, object] = {
+            "factory_kwargs": _engine_kwargs(args),
+            "idle_unload_sec": float(idle_sec),
+            "model_name": args.model_name or "openai/gpt-oss-20b",
+        }
+        if getattr(args, "max_concurrent_streams", None) is not None:
+            idle_kw["max_concurrent_streams"] = int(args.max_concurrent_streams)
+        if getattr(args, "prefix_disk_dir", None):
+            idle_kw["prefix_disk_dir"] = str(args.prefix_disk_dir)
+            idle_kw["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
+        eng: object = SubprocessIdleEngineManager(
+            "fast_gpt_oss.engine:FastGptOssEngine",
+            **idle_kw,  # type: ignore[arg-type]
+        )
+    else:
+        eng = _make_engine(args)
+
+    srv = None
     try:
+        srv = _build_serve_server(args, eng, is_subprocess_idle=use_subproc_idle)
+        vocab_n = getattr(getattr(eng, "model", None), "vocab_n", "lazy")
+        mode_lbl = getattr(eng, "default_mode", getattr(args, "mode", "auto"))
+        print(
+            f"fast-gpt-oss listening on http://{srv.host}:{srv.port} "
+            f"(model={srv.adapter.model_name}, vocab_out={vocab_n}, mode={mode_lbl}, "
+            f"coalesce_ms={args.coalesce_ms}, idle_unload_sec={idle_sec}, "
+            f"rolling_sse={bool(getattr(args, 'rolling_sse', False))}, "
+            f"prefix_disk={_format_prefix_disk_status(args)})"
+        )
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        srv.stop()
-        eng.close()
+        if srv is not None:
+            if hasattr(srv, "stop"):
+                srv.stop()
+            else:
+                srv.close()
+        eng.close()  # type: ignore[attr-defined]
     return 0
 
 
@@ -342,6 +468,7 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--model-dir", default=None)
     p.add_argument("--vocab-out", type=int, default=DEFAULT_KEPT_VOCAB_SIZE)
     p.add_argument("--local-files-only", action=argparse.BooleanOptionalAction, default=True)
+    _add_prefix_disk_args(p)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -436,6 +563,23 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--mode", choices=("auto", "b1", "batched"), default="auto")
     sv.add_argument("--reasoning-effort", choices=("skip", "none", "low", "medium", "high"), default="low")
     sv.add_argument("--no-warmup", action="store_true")
+    sv.add_argument(
+        "--idle-unload-sec",
+        type=float,
+        default=None,
+        help="Run engine in an isolated worker subprocess and auto-unload after N idle seconds (reclaims ~98.8%% UMA RAM)",
+    )
+    sv.add_argument(
+        "--rolling-sse",
+        action="store_true",
+        help="Enable continuous-batching rolling SSE dispatcher with SALT MoE admission control (HTTP 429 Retry-After)",
+    )
+    sv.add_argument(
+        "--max-concurrent-streams",
+        type=_min_int(1),
+        default=None,
+        help="Optional max concurrent rolling SSE streams (clamped safely by SALT MoE UMA ceilings)",
+    )
     sv.set_defaults(func=_cmd_serve)
 
     vf = sub.add_parser("verify", help="Verify DocumentExtractV1 B=1 and B=8 parity + strict schema compliance")

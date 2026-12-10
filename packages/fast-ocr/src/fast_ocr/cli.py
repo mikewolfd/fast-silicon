@@ -6,6 +6,7 @@ import argparse
 from collections import Counter
 from dataclasses import asdict
 import json
+import math
 from pathlib import Path
 import time
 from typing import Any, Sequence
@@ -90,6 +91,21 @@ def _parse_cli_zoom_recover(raw: str) -> ZoomRecoverMode:
         return coerce_zoom_recover_setting(raw)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _parse_cli_max_error_rate(raw: str) -> float:
+    """Parse and validate `--max-error-rate` strictly in `(0, 1)` without eagerly importing MLX."""
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --max-error-rate value {raw!r}; expected a float strictly in (0, 1)"
+        ) from exc
+    if not math.isfinite(val) or not (0.0 < val < 1.0):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --max-error-rate value {raw!r}; must lie strictly in (0, 1) (e.g. 0.05, 0.10, 0.15, 0.20)"
+        )
+    return val
 
 
 def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool = False) -> None:
@@ -284,6 +300,25 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
         help="Localized min-window margin trigger for --escalate-qwen4 (default: 2.5)",
     )
     p.add_argument(
+        "--max-error-rate",
+        type=_parse_cli_max_error_rate,
+        default=None,
+        help=(
+            "Opt-in Split-Conformal Risk Control target unescalated error rate alpha in (0, 1) "
+            "for OvisOCR3 min_window_margin escalation; supersedes heuristic escalation thresholds "
+            "(--qwen4-min-window-margin, low_conf_frac, mean_margin, word_disagree, mean_logprob) "
+            "with exact Split-CRC + truncation/loop escalation (fs-m03c)"
+        ),
+    )
+    p.add_argument(
+        "--conformal-calibration",
+        default=None,
+        help=(
+            "Optional path to custom Split-CRC calibration JSON for --max-error-rate "
+            "(default: built-in OvisOCR3-x4v N=64 calibration table)"
+        ),
+    )
+    p.add_argument(
         "--prompt-first",
         action="store_true",
         help="Opt-in shared-prefix prompt-first ordering for OvisOCR batches (fs-xzgh)",
@@ -339,6 +374,8 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
         qwen4_model_dir=getattr(args, "qwen4_model_dir", None),
         qwen4_low_conf_threshold=float(getattr(args, "qwen4_low_conf_threshold", 0.08)),
         qwen4_min_window_margin_threshold=getattr(args, "qwen4_min_window_margin", 2.5),
+        target_unescalated_risk=getattr(args, "max_error_rate", None),
+        conformal_calibration_path=getattr(args, "conformal_calibration", None),
         prompt_first=bool(getattr(args, "prompt_first", False)),
         memory_limit_gb=getattr(args, "memory_limit_gb", None),
         cache_limit_gb=getattr(args, "cache_limit_gb", None),
@@ -934,6 +971,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         _resolve_cli_model_arg(args)
+        if getattr(args, "conformal_calibration", None) is not None and getattr(args, "max_error_rate", None) is None:
+            raise ValueError("--conformal-calibration requires --max-error-rate to be set.")
     except ValueError as exc:
         parser.error(str(exc))
     return int(args.func(args))

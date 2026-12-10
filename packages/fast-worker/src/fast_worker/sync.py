@@ -88,6 +88,22 @@ DEFAULT_BUNDLE_EXCLUDES: tuple[str, ...] = (
     *DEFAULT_BUNDLE_EXCLUDE_GLOBS,
 )
 
+# Inside an explicitly force-included directory (e.g. ``--include scratch/my_probe``),
+# keep VCS/virtualenv/bytecode caches excluded while permitting ``scratch``/``build``/``dist``.
+_EXTRA_INCLUDE_EXCLUDE_DIRS: tuple[str, ...] = (
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".eggs",
+    ".fs-wt",
+)
+
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_REMOTE_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
@@ -133,6 +149,7 @@ class WorkspaceSyncer(Protocol):
         *,
         include_globs: Sequence[str] = (),
         exclude_globs: Sequence[str] = (),
+        extra_includes: Sequence[str] = (),
     ) -> str | None:
         """Prepare workspace before job submission; returns content-addressed bundle_id or None."""
         ...
@@ -360,17 +377,50 @@ def _make_deterministic_tarinfo(
     return ti
 
 
+def _normalize_extra_include_path(raw_path: str) -> str:
+    """Validate and normalize a workspace-relative ``--include`` path."""
+    if not isinstance(raw_path, str):
+        raise BundleSecurityError(f"invalid --include path: {raw_path!r}")
+    stripped = raw_path.strip()
+    if not stripped or "\x00" in stripped:
+        raise BundleSecurityError(f"invalid --include path: {raw_path!r}")
+    if "\\" in stripped:
+        raise BundleSecurityError(f"backslash not permitted in --include path: {raw_path!r}")
+    if stripped.startswith("/") or os.path.isabs(stripped) or PurePosixPath(stripped).is_absolute():
+        raise BundleSecurityError(f"absolute --include path rejected: {raw_path!r}")
+    clean_parts: list[str] = []
+    for part in PurePosixPath(stripped).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise BundleSecurityError(f"path traversal '..' rejected in --include: {raw_path!r}")
+        if ":" in part and not clean_parts:
+            if len(part) >= 2 and part[1] == ":" and part[0].isalpha():
+                raise BundleSecurityError(
+                    f"drive-prefixed --include path rejected: {raw_path!r}"
+                )
+        clean_parts.append(part)
+    if not clean_parts:
+        raise BundleSecurityError(f"--include path must name a file or subdirectory: {raw_path!r}")
+    return "/".join(clean_parts)
+
+
 def pack_bundle(
     source_dir: str | Path,
     *,
     include_globs: Sequence[str] = (),
     exclude_globs: Sequence[str] = (),
+    extra_includes: Sequence[str] = (),
     default_excludes: Sequence[str] = DEFAULT_BUNDLE_EXCLUDES,
     max_compressed_bytes: int = MAX_BUNDLE_BYTES,
     max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
     max_members: int = MAX_BUNDLE_MEMBERS,
 ) -> tuple[bytes, str]:
     """Pack ``source_dir`` into a deterministic bounded ``.tar.gz`` archive.
+
+    ``extra_includes`` additively force-includes specific workspace-relative files or
+    directories (e.g. ``scratch/my_probe``) even when matched by ``default_excludes``
+    or excluded by ``include_globs``.
 
     Returns ``(archive_bytes, sha256_hex)``.
     Raises ``BundleTooLargeError`` if compressed, uncompressed, or member caps are exceeded.
@@ -384,8 +434,34 @@ def pack_bundle(
 
     # Collect entries deterministically before writing archive.
     entries: list[tuple[str, str, Path, int, str]] = []
+    seen_rel: set[str] = set()
     # Tuple fields: (rel_posix, kind['file'|'symlink'], full_path, mode_or_size, link_target)
     total_uncompressed = 0
+
+    def _add_entry(
+        rel_posix: str,
+        kind: str,
+        full_path: Path,
+        mode: int,
+        link_target: str,
+        size_bytes: int = 0,
+    ) -> None:
+        nonlocal total_uncompressed
+        if rel_posix in seen_rel:
+            return
+        if kind == "file":
+            total_uncompressed += size_bytes
+            if total_uncompressed > max_uncompressed_bytes:
+                raise BundleTooLargeError(
+                    f"bundle uncompressed size exceeds {max_uncompressed_bytes} bytes "
+                    f"at {rel_posix!r}"
+                )
+        seen_rel.add(rel_posix)
+        entries.append((rel_posix, kind, full_path, mode, link_target))
+        if len(entries) > max_members:
+            raise BundleTooLargeError(
+                f"bundle exceeds max member limit ({max_members})"
+            )
 
     for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         cur_dir = Path(dirpath)
@@ -406,11 +482,7 @@ def pack_bundle(
                 # Never descend symlinked directories; include as symlink only if strictly in-tree.
                 ok, target = _is_safe_in_tree_symlink(full_d, rel_dir_posix, root)
                 if ok and _matches_include_patterns(rel_d, dname, includes):
-                    entries.append((rel_d, "symlink", full_d, 0o777, target))
-                    if len(entries) > max_members:
-                        raise BundleTooLargeError(
-                            f"bundle exceeds max member limit ({max_members})"
-                        )
+                    _add_entry(rel_d, "symlink", full_d, 0o777, target)
                 continue
             kept_dirs.append(dname)
         dirnames[:] = kept_dirs
@@ -432,26 +504,116 @@ def pack_bundle(
                 ok, target = _is_safe_in_tree_symlink(full_f, rel_dir_posix, root)
                 if not ok:
                     continue
-                entries.append((rel_f, "symlink", full_f, 0o777, target))
-                if len(entries) > max_members:
-                    raise BundleTooLargeError(
-                        f"bundle exceeds max member limit ({max_members})"
-                    )
+                _add_entry(rel_f, "symlink", full_f, 0o777, target)
             elif stat.S_ISREG(st.st_mode):
-                total_uncompressed += st.st_size
-                if total_uncompressed > max_uncompressed_bytes:
-                    raise BundleTooLargeError(
-                        f"bundle uncompressed size exceeds {max_uncompressed_bytes} bytes "
-                        f"at {rel_f!r}"
-                    )
-                entries.append((rel_f, "file", full_f, stat.S_IMODE(st.st_mode), ""))
-                if len(entries) > max_members:
-                    raise BundleTooLargeError(
-                        f"bundle exceeds max member limit ({max_members})"
-                    )
+                _add_entry(rel_f, "file", full_f, stat.S_IMODE(st.st_mode), "", st.st_size)
             else:
                 # Skip special files (FIFOs, sockets, block/char devices).
                 continue
+
+    # Additive force-includes (override default_excludes such as ``scratch/``).
+    extra_dir_excludes = (
+        *_EXTRA_INCLUDE_EXCLUDE_DIRS,
+        *DEFAULT_BUNDLE_EXCLUDE_GLOBS,
+        *tuple(exclude_globs),
+    )
+    user_excludes = tuple(exclude_globs)
+    for raw_inc in extra_includes:
+        rel_inc = _normalize_extra_include_path(raw_inc)
+        parts = rel_inc.split("/")
+        # Refuse intermediate symlink directories so force-include cannot jump out of root.
+        anc = root
+        for part in parts[:-1]:
+            anc = anc / part
+            if anc.is_symlink():
+                raise BundleSecurityError(
+                    f"--include traverses symlinked directory: {raw_inc!r}"
+                )
+        target_path = root.joinpath(*parts)
+        try:
+            st = os.lstat(target_path)
+        except OSError as exc:
+            raise ValidationError(
+                f"--include path does not exist inside workspace: {raw_inc!r}"
+            ) from exc
+
+        rel_parent = "/".join(parts[:-1])
+        if stat.S_ISLNK(st.st_mode):
+            ok, link_target = _is_safe_in_tree_symlink(target_path, rel_parent, root)
+            if not ok:
+                raise BundleSecurityError(
+                    f"--include symlink escapes workspace: {raw_inc!r}"
+                )
+            _add_entry(rel_inc, "symlink", target_path, 0o777, link_target)
+        elif stat.S_ISREG(st.st_mode):
+            if not _is_within(os.path.realpath(target_path), root):
+                raise BundleSecurityError(
+                    f"--include path resolves outside workspace: {raw_inc!r}"
+                )
+            if user_excludes and _matches_any_pattern(rel_inc, parts[-1], user_excludes):
+                continue
+            _add_entry(rel_inc, "file", target_path, stat.S_IMODE(st.st_mode), "", st.st_size)
+        elif stat.S_ISDIR(st.st_mode):
+            if not _is_within(os.path.realpath(target_path), root):
+                raise BundleSecurityError(
+                    f"--include directory resolves outside workspace: {raw_inc!r}"
+                )
+            for dirpath, dirnames, filenames in os.walk(
+                target_path, topdown=True, followlinks=False
+            ):
+                cur_dir = Path(dirpath)
+                rel_from_target = cur_dir.relative_to(target_path)
+                rel_sub_dir = "" if rel_from_target == Path(".") else rel_from_target.as_posix()
+                rel_dir_posix = f"{rel_inc}/{rel_sub_dir}" if rel_sub_dir else rel_inc
+
+                dirnames.sort()
+                filenames.sort()
+
+                kept_dirs = []
+                for dname in dirnames:
+                    rel_sub_d = f"{rel_sub_dir}/{dname}" if rel_sub_dir else dname
+                    rel_d = f"{rel_dir_posix}/{dname}"
+                    full_d = cur_dir / dname
+                    if _matches_any_pattern(rel_sub_d, dname, extra_dir_excludes) or (
+                        user_excludes and _matches_any_pattern(rel_d, dname, user_excludes)
+                    ):
+                        continue
+                    if full_d.is_symlink():
+                        ok, ltarget = _is_safe_in_tree_symlink(full_d, rel_dir_posix, root)
+                        if ok:
+                            _add_entry(rel_d, "symlink", full_d, 0o777, ltarget)
+                        continue
+                    kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+
+                for fname in filenames:
+                    rel_sub_f = f"{rel_sub_dir}/{fname}" if rel_sub_dir else fname
+                    rel_f = f"{rel_dir_posix}/{fname}"
+                    if _matches_any_pattern(rel_sub_f, fname, extra_dir_excludes) or (
+                        user_excludes and _matches_any_pattern(rel_f, fname, user_excludes)
+                    ):
+                        continue
+                    full_f = cur_dir / fname
+                    try:
+                        fst = os.lstat(full_f)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(fst.st_mode):
+                        ok, ltarget = _is_safe_in_tree_symlink(full_f, rel_dir_posix, root)
+                        if not ok:
+                            continue
+                        _add_entry(rel_f, "symlink", full_f, 0o777, ltarget)
+                    elif stat.S_ISREG(fst.st_mode):
+                        _add_entry(
+                            rel_f,
+                            "file",
+                            full_f,
+                            stat.S_IMODE(fst.st_mode),
+                            "",
+                            fst.st_size,
+                        )
+        else:
+            raise ValidationError(f"--include path is not a regular file or directory: {raw_inc!r}")
 
     entries.sort(key=lambda item: item[0])
 
@@ -1889,8 +2051,9 @@ class LocalCwdSyncer:
         *,
         include_globs: Sequence[str] = (),
         exclude_globs: Sequence[str] = (),
+        extra_includes: Sequence[str] = (),
     ) -> str | None:
-        del source_dir, client, include_globs, exclude_globs
+        del source_dir, client, include_globs, exclude_globs, extra_includes
         return None
 
     def materialize_for_job(
@@ -1981,11 +2144,13 @@ class HttpBundleSyncer:
         *,
         include_globs: Sequence[str] = (),
         exclude_globs: Sequence[str] = (),
+        extra_includes: Sequence[str] = (),
     ) -> str | None:
         data, sha256 = pack_bundle(
             source_dir,
             include_globs=include_globs,
             exclude_globs=exclude_globs,
+            extra_includes=extra_includes,
             default_excludes=self.default_excludes,
             max_compressed_bytes=self.max_bundle_bytes,
             max_uncompressed_bytes=self.max_uncompressed_bytes,

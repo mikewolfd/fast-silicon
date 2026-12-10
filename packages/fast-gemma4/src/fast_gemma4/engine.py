@@ -18,10 +18,13 @@ import numpy as np
 from fast_shared.grammar import detect_catastrophic_token_loop
 from fast_shared.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
+    ROOT_KEY,
     PrefixMatch,
     PrefixTree,
+    chain_key,
     recommended_prefix_budget_bytes,
 )
+from fast_shared.suffix_drafter import SessionSuffixTree
 
 from .ane_pipeline import (
     ANE_CHUNK_S,
@@ -51,9 +54,11 @@ from .paths import Gemma4Paths, resolve_paths
 from .speculative import (
     _host_ram_gib,
     _parse_use_ane_ring,
+    compute_safe_spec_swa_ring_cap,
     run_decode_batch,
     run_decode_prompt_lookup,
     run_decode_rolling,
+    run_decode_session_suffix_b1,
 )
 from .tokenizer import FastGemma4Tokenizer
 
@@ -315,6 +320,30 @@ def should_use_speculative(
     return (not use_ane) and batch_w <= 4
 
 
+def should_use_session_suffix_b1(
+    model: Any,
+    *,
+    batch_w: int,
+    use_ane: bool,
+    temperature: float,
+    speculative: bool | None,
+    mtp_drafter_active: bool,
+) -> bool:
+    """Strict `B == 1` dense-only gate for promoted `SessionSuffixTree(linear_only=True, adaptive_gate=True)`."""
+    if int(batch_w) != 1 or bool(use_ane) or bool(mtp_drafter_active):
+        return False
+    if bool(getattr(model, "enable_moe", False)):
+        return False
+    if not (
+        hasattr(model, "make_slot_cache")
+        and hasattr(model, "prefill_slots_lazy_lg")
+        and hasattr(model, "forward_verify_mtp_slot")
+        and hasattr(model, "forward_decode_step_slot")
+    ):
+        return False
+    return should_use_speculative(speculative, False, 1, temperature)
+
+
 def _probe_host_hardware_safe() -> dict[str, Any] | None:
     """Probe host hardware via `fast_shared.hw_check.probe_host_hardware()`, returning None on failure."""
     try:
@@ -445,11 +474,18 @@ class FastGemma4Engine:
         max_prefix_cache: int | None = None,
         prefix_cache_mb: int | str | None = "auto",
         prefix_chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
+        prefix_disk_dir: str | Path | None = None,
+        prefix_disk_budget_mb: int = 2048,
+        prefix_disk_min_tokens: int = 2048,
+        prefix_disk_admission_min_hits: int = 2,
+        prefix_disk_pin_sessions: bool = False,
         max_b_slots: int | None = None,
         allow_ane_on_low_ram: bool = False,
         mtp_drafter: str | Path | bool | None = "auto",
         mtp_top_k: int = DEFAULT_MTP_TOP_K,
         mtp_draft_k: int | None = None,
+        session_drafter_max_bytes: int = 4 * 1024 * 1024,
+        max_drafter_sessions: int = 8,
         playbook_adapter: str | Path | None = None,
         playbook_id: str | None = None,
         proud_basis: str | Path | None = None,
@@ -580,16 +616,32 @@ class FastGemma4Engine:
             else:
                 tree_budget = max(0, int(prefix_cache_mb)) << 20
                 tree_admission_min_hits = 1
+            self.prefix_disk_store: Any | None = None
+            if prefix_disk_dir is not None and tree_budget > 0:
+                from fast_shared.prefix_disk import PrefixDiskStore
+
+                self.prefix_disk_store = PrefixDiskStore(
+                    prefix_disk_dir,
+                    disk_byte_budget=max(0, int(prefix_disk_budget_mb)) << 20,
+                    min_disk_tokens=int(prefix_disk_min_tokens),
+                    admission_min_hits=int(prefix_disk_admission_min_hits),
+                    pin_session=bool(prefix_disk_pin_sessions),
+                )
             self.prefix_tree: PrefixTree | None = (
                 PrefixTree(
                     chunk_tokens=int(prefix_chunk_tokens),
                     byte_budget=tree_budget,
                     admission_min_hits=tree_admission_min_hits,
+                    disk_store=self.prefix_disk_store,
                 )
                 if tree_budget > 0
                 else None
             )
             self._last_prefix_stats: dict[str, Any] = {"hit": False, "reused_tokens": 0, "l_sys": 0}
+            self._session_drafter_max_bytes: int = max(65_536, int(session_drafter_max_bytes))
+            self._max_drafter_sessions: int = max(1, int(max_drafter_sessions))
+            self._session_drafters: OrderedDict[str, SessionSuffixTree] = OrderedDict()
+            self._ephemeral_suffix_drafter: SessionSuffixTree | None = None
             self._grammar_cache: dict[tuple[str, bool | None, int], GrammarHelper] = {}
             self._ane_runner: AnePrefixRunner | None = None
             self._ane_ring_runner: AnePrefixRunner | None = None
@@ -723,12 +775,25 @@ class FastGemma4Engine:
         self._w_pli14 = None
         gc.collect()
 
-    def clear_prefix_cache(self) -> int:
+    def pin_prefix_session(self, token_ids: Sequence[int] | str, *, pinned: bool = True) -> bool:
+        """Explicitly pin or unpin a prompt token prefix for 1st-turn L2 disk persistence."""
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is None:
+            return False
+        return bool(ptree.pin_session(token_ids, pinned=pinned))
+
+    def clear_prefix_cache(self, *, clear_disk: bool = False) -> int:
         """Clear all cached `PrefixTree` KV chunks and dependent ANE prefix workers/rings."""
         freed = 0
         ptree = getattr(self, "prefix_tree", None)
         if ptree is not None:
             freed = int(ptree.clear())
+        if clear_disk:
+            pds = getattr(self, "prefix_disk_store", None)
+            if pds is None and ptree is not None:
+                pds = getattr(ptree, "disk_store", None)
+            if pds is not None:
+                pds.clear()
         evicted_keys: list[tuple[int, ...]] = []
         tracked = getattr(self, "_prefix_ane_tree_keys", None)
         if tracked:
@@ -750,8 +815,66 @@ class FastGemma4Engine:
                 mx.clear_cache()
         return freed
 
-    def prefix_tree_stats(self) -> dict[str, int | float | bool]:
-        """Return live `PrefixTree` byte/hit/eviction statistics."""
+    def _ensure_session_drafter_state(self) -> OrderedDict[str, SessionSuffixTree]:
+        sessions = getattr(self, "_session_drafters", None)
+        if sessions is None:
+            sessions = OrderedDict()
+            self._session_drafters = sessions
+        if not hasattr(self, "_session_drafter_max_bytes"):
+            self._session_drafter_max_bytes = 4 * 1024 * 1024
+        if not hasattr(self, "_max_drafter_sessions"):
+            self._max_drafter_sessions = 8
+        if not hasattr(self, "_ephemeral_suffix_drafter"):
+            self._ephemeral_suffix_drafter = None
+        return sessions
+
+    def get_or_create_session_drafter(self, session_id: str) -> SessionSuffixTree:
+        """Return (or lazily allocate) a bounded-LRU `SessionSuffixTree` (`<=4 MiB`) for `session_id`."""
+        sessions = self._ensure_session_drafter_state()
+        sid = str(session_id)
+        existing = sessions.get(sid)
+        if existing is not None:
+            sessions.move_to_end(sid)
+            return existing
+        max_sess = max(1, int(getattr(self, "_max_drafter_sessions", 8)))
+        while len(sessions) >= max_sess:
+            sessions.popitem(last=False)
+        max_b = max(65_536, int(getattr(self, "_session_drafter_max_bytes", 4 * 1024 * 1024)))
+        drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
+        sessions[sid] = drafter
+        return drafter
+
+    def clear_session_drafters(self, session_id: str | None = None) -> int:
+        """Clear one `session_id` or all cached `SessionSuffixTree` buffers (and ephemeral buffer)."""
+        sessions = getattr(self, "_session_drafters", None)
+        if session_id is not None:
+            if sessions is None:
+                return 0
+            return 1 if sessions.pop(str(session_id), None) is not None else 0
+        freed = len(sessions) if sessions is not None else 0
+        if sessions is not None:
+            sessions.clear()
+        self._ephemeral_suffix_drafter = None
+        return freed
+
+    def _resolve_session_suffix_drafter(
+        self,
+        *,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
+    ) -> tuple[SessionSuffixTree, bool]:
+        if session_drafter is not None:
+            return session_drafter, True
+        if session_id is not None:
+            return self.get_or_create_session_drafter(session_id), True
+        self._ensure_session_drafter_state()
+        if self._ephemeral_suffix_drafter is None:
+            max_b = max(65_536, int(getattr(self, "_session_drafter_max_bytes", 4 * 1024 * 1024)))
+            self._ephemeral_suffix_drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
+        return self._ephemeral_suffix_drafter, False
+
+    def prefix_tree_stats(self) -> dict[str, Any]:
+        """Return live `PrefixTree` byte/hit/eviction statistics (with `prefix_disk` telemetry when enabled)."""
         ptree = getattr(self, "prefix_tree", None)
         if ptree is None:
             return {
@@ -771,14 +894,27 @@ class FastGemma4Engine:
                 "seen_first_chunks": 0,
                 "admission_min_hits": 2,
             }
-        return ptree.stats()
+        out: dict[str, Any] = dict(ptree.stats())
+        pds = getattr(self, "prefix_disk_store", None)
+        if pds is None:
+            pds = getattr(ptree, "disk_store", None)
+        if pds is not None:
+            out["prefix_disk"] = pds.stats()
+        return out
 
     def close(self) -> None:
         self.mtp_drafter = None
         self._mtp_drafter_auto_attempted = False
         self._vision_model = None
+        self.clear_session_drafters()
         ptree = getattr(self, "prefix_tree", None)
         if ptree is not None:
+            flush_fn = getattr(ptree, "flush_to_disk", None)
+            if callable(flush_fn):
+                try:
+                    flush_fn()
+                except Exception:
+                    pass
             ptree.clear()
         self.release_ane_resources()
         model = getattr(self, "model", None)
@@ -867,6 +1003,47 @@ class FastGemma4Engine:
             self._grammar_cache[key] = gh
         return gh
 
+    def _maybe_reclaim_wave_memory(
+        self,
+        *,
+        batch_w: int,
+        n_docs: int,
+        cap_full: int = 0,
+        prompt_tokens: int = 0,
+        clear_mlx_on_small_batch: bool = True,
+    ) -> bool:
+        """Reclaim Python/Metal memory after a wave, skipping synchronous stalls on steady-state `B=1` turns."""
+        gate_enabled = bool(getattr(self, "_gate_b1_wave_gc", True))
+        cache_bytes = 0
+        get_cm = getattr(mx, "get_cache_memory", None)
+        if callable(get_cm):
+            try:
+                cache_bytes = int(get_cm())
+            except Exception:
+                cache_bytes = 0
+        watermark = (128 << 20) if bool(getattr(self, "_is_low_ram", False)) else (256 << 20)
+        if gate_enabled:
+            high_pressure = (
+                int(batch_w) > 1
+                or int(n_docs) > 1
+                or int(cap_full) >= 2048
+                or int(prompt_tokens) >= 4096
+                or cache_bytes > watermark
+            )
+            if not high_pressure:
+                return False
+        gc.collect()
+        if (
+            not gate_enabled
+            or clear_mlx_on_small_batch
+            or int(n_docs) >= 8
+            or int(cap_full) >= 2048
+            or int(prompt_tokens) >= 4096
+            or cache_bytes > watermark
+        ) and callable(getattr(mx, "clear_cache", None)):
+            mx.clear_cache()
+        return True
+
     def _can_use_prefix_tree(self) -> bool:
         ptree = getattr(self, "prefix_tree", None)
         if ptree is None or int(getattr(ptree, "chunk_tokens", 0)) <= 0:
@@ -892,20 +1069,63 @@ class FastGemma4Engine:
         mx.eval(*k_list, *v_list)
         return {"l_sys": reused, "k_sys": k_list, "v_sys": v_list}
 
+    def _ram_chain_keys(self, ptree: PrefixTree, tokens: Sequence[int]) -> tuple[str, ...]:
+        """Return currently RAM-resident `PrefixTree` chain keys for `tokens` without triggering L2 disk reads."""
+        ct = int(ptree.chunk_tokens)
+        if ct <= 0 or len(tokens) < ct:
+            return ()
+        n_chunks = len(tokens) // ct
+        nodes = getattr(ptree, "_nodes", None)
+        if not isinstance(nodes, dict):
+            live = ptree.match(tokens, limit=n_chunks * ct, needs_snapshot=False)
+            return live.keys
+        lock = getattr(ptree, "_lock", None)
+        key = ROOT_KEY
+        ram_keys: list[str] = []
+        if lock is not None:
+            with lock:
+                for depth in range(n_chunks):
+                    chunk_tup = tuple(int(t) for t in tokens[depth * ct : (depth + 1) * ct])
+                    key = chain_key(key, chunk_tup)
+                    node = nodes.get(key)
+                    if node is not None and node.tokens == chunk_tup:
+                        ram_keys.append(key)
+        else:
+            for depth in range(n_chunks):
+                chunk_tup = tuple(int(t) for t in tokens[depth * ct : (depth + 1) * ct])
+                key = chain_key(key, chunk_tup)
+                node = nodes.get(key)
+                if node is not None and node.tokens == chunk_tup:
+                    ram_keys.append(key)
+        return tuple(ram_keys)
+
     def _prune_evicted_ane_entries(self, ptree: PrefixTree) -> list[tuple[int, ...]]:
-        """Drop cached ANE workers/rings whose underlying `PrefixTree` chain was evicted."""
+        """Drop cached ANE workers/rings whose underlying RAM `PrefixTree` chain was evicted (or spilled to SSD)."""
         tracked = getattr(self, "_prefix_ane_tree_keys", None)
         if not tracked:
             return []
-        ct = int(ptree.chunk_tokens)
         evicted_sys_keys: list[tuple[int, ...]] = []
-        for sys_key, expected_keys in list(tracked.items()):
-            if not expected_keys:
-                continue
-            limit = (len(sys_key) // ct) * ct
-            live = ptree.match(sys_key, limit=limit, needs_snapshot=False)
-            if live.keys[: len(expected_keys)] != expected_keys:
-                evicted_sys_keys.append(sys_key)
+        if getattr(ptree, "disk_store", None) is not None and isinstance(getattr(ptree, "_nodes", None), dict):
+            nodes = ptree._nodes
+            lock = getattr(ptree, "_lock", None)
+            if lock is not None:
+                with lock:
+                    for sys_key, expected_keys in list(tracked.items()):
+                        if expected_keys and not all(k in nodes for k in expected_keys):
+                            evicted_sys_keys.append(sys_key)
+            else:
+                for sys_key, expected_keys in list(tracked.items()):
+                    if expected_keys and not all(k in nodes for k in expected_keys):
+                        evicted_sys_keys.append(sys_key)
+        else:
+            ct = int(ptree.chunk_tokens)
+            for sys_key, expected_keys in list(tracked.items()):
+                if not expected_keys:
+                    continue
+                limit = (len(sys_key) // ct) * ct
+                live = ptree.match(sys_key, limit=limit, needs_snapshot=False)
+                if live.keys[: len(expected_keys)] != expected_keys:
+                    evicted_sys_keys.append(sys_key)
         if evicted_sys_keys:
             workers = getattr(self, "_ane_workers", None)
             rings = getattr(self, "_ane_rings", None)
@@ -923,17 +1143,21 @@ class FastGemma4Engine:
         return evicted_sys_keys
 
     def _track_ane_prefix_key(self, key: tuple[int, ...]) -> None:
-        """Bind an ANE worker/ring entry to its live `PrefixTree` chain keys for eviction invalidation."""
+        """Bind an ANE worker/ring entry to its live RAM `PrefixTree` chain keys for eviction invalidation."""
         ptree = getattr(self, "prefix_tree", None)
         if ptree is None or int(ptree.chunk_tokens) <= 0 or len(key) < int(ptree.chunk_tokens):
             return
-        ct = int(ptree.chunk_tokens)
-        limit = (len(key) // ct) * ct
-        live = ptree.match(key, limit=limit, needs_snapshot=False)
-        if live.keys:
+        if getattr(ptree, "disk_store", None) is not None:
+            keys = self._ram_chain_keys(ptree, key)
+        else:
+            ct = int(ptree.chunk_tokens)
+            limit = (len(key) // ct) * ct
+            live = ptree.match(key, limit=limit, needs_snapshot=False)
+            keys = live.keys
+        if keys:
             if not hasattr(self, "_prefix_ane_tree_keys"):
                 self._prefix_ane_tree_keys = {}
-            self._prefix_ane_tree_keys[key] = live.keys
+            self._prefix_ane_tree_keys[key] = keys
 
     def _resolve_prefix_kv(
         self,
@@ -1033,7 +1257,13 @@ class FastGemma4Engine:
             self._last_prefix_stats = {"hit": True, "reused_tokens": reused, "l_sys": l_sys}
             return pkv
 
-        should_write = bool(ptree.admit_prefix(ids_list, profile=profile, sightings=sightings))
+        pds = getattr(ptree, "disk_store", None)
+        if pds is not None and pds.is_pinned(chain_key(ROOT_KEY, ids_list[:ct])):
+            should_write = bool(
+                ptree.admit_prefix(ids_list, profile=profile, sightings=sightings, admission_min_hits=1)
+            )
+        else:
+            should_write = bool(ptree.admit_prefix(ids_list, profile=profile, sightings=sightings))
         ptree.record(
             match,
             restored=False,
@@ -2226,6 +2456,11 @@ class FastGemma4Engine:
                 "valid_schema_count": valid_schema_cnt,
                 "peak_gb": mx.get_peak_memory() / (1024**3),
             }
+            pds = getattr(self, "prefix_disk_store", None)
+            if pds is None and getattr(self, "prefix_tree", None) is not None:
+                pds = getattr(self.prefix_tree, "disk_store", None)
+            if pds is not None:
+                stats["prefix_disk"] = pds.stats()
             if n_docs >= 8 and callable(getattr(mx, "clear_cache", None)):
                 mx.clear_cache()
             return GenerationBatchResult(items=items_out, stats=stats)
@@ -2259,6 +2494,8 @@ class FastGemma4Engine:
         collect_valid_lse: bool = False,
         playbook_id: str | None = None,
         use_proud_adapter: bool = True,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
     ) -> GenerationItem:
         if images:
             return self._generate_multimodal(
@@ -2304,6 +2541,8 @@ class FastGemma4Engine:
             collect_valid_lse=collect_valid_lse,
             playbook_id=playbook_id,
             use_proud_adapter=use_proud_adapter,
+            session_drafter=session_drafter,
+            session_id=session_id,
         )
         return res.items[0]
 
@@ -2731,6 +2970,8 @@ class FastGemma4Engine:
         collect_valid_lse: bool = False,
         playbook_id: str | None = None,
         use_proud_adapter: bool = True,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
     ) -> GenerationBatchResult:
         if not prompts:
             return GenerationBatchResult(items=[], stats={"docs_per_sec": 0.0, "decode_tok_s": 0.0})
@@ -2772,6 +3013,8 @@ class FastGemma4Engine:
                 profile=profile,
                 collect_telemetry=collect_telemetry,
                 collect_valid_lse=collect_valid_lse,
+                session_drafter=session_drafter,
+                session_id=session_id,
             )
         finally:
             self._exit_batch_adapters(pb_gate, pr_rt)
@@ -2809,6 +3052,8 @@ class FastGemma4Engine:
         profile: str | None = None,
         collect_telemetry: bool = False,
         collect_valid_lse: bool = False,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
     ) -> GenerationBatchResult:
 
         if images_list is not None:
@@ -2994,9 +3239,22 @@ class FastGemma4Engine:
             has_empty_upfront = any(not u for u in upfront_by_doc)
             if has_empty_upfront and lcp >= min_raw_len:
                 lcp = max(0, min_raw_len - 1)
+            # Align B=1 GPU lcp to PrefixTree `chunk_tokens` boundary (or 0 when prefix tree
+            # is disabled) so uncacheable `< chunk_tokens` tails run once inside slot prefill
+            # instead of incurring a discarded `extend_prefix_kv` pass + 1-token `LastTok` pass.
+            if len(prompt_ids_list) == 1 and bool(getattr(self, "_align_b1_lcp", True)):
+                if self._can_use_prefix_tree():
+                    assert self.prefix_tree is not None
+                    ct = int(self.prefix_tree.chunk_tokens)
+                    if ct > 0:
+                        lcp = (lcp // ct) * ct
+                elif not (eff_mode == "hetero" and self.ane_available):
+                    lcp = 0
 
             sys_ids = prompt_ids_list[0][:lcp]
+            t_pkv0 = time.perf_counter()
             pkv = self._resolve_prefix_kv(sys_ids, sightings=len(prompts), profile=eff_profile)
+            pkv_sec = time.perf_counter() - t_pkv0
             prefix_stats = dict(getattr(self, "_last_prefix_stats", {}))
             full_prompts = [x + upfront_by_doc[i] for i, x in enumerate(prompt_ids_list)]
             suf_all = [x[lcp:] + upfront_by_doc[i] for i, x in enumerate(prompt_ids_list)]
@@ -3190,8 +3448,13 @@ class FastGemma4Engine:
                         all_gen_toks[doc_i] = dec_res["gen_toks"][r]
 
                     del cache
-                    gc.collect()
-                    mx.clear_cache()
+                    self._maybe_reclaim_wave_memory(
+                        batch_w=Bw,
+                        n_docs=n_docs,
+                        cap_full=cap_full,
+                        prompt_tokens=sum(len(prompt_ids_list[d]) for d in w_docs),
+                        clear_mlx_on_small_batch=True,
+                    )
 
                     if t_bg is not None:
                         t_wait0 = time.perf_counter()
@@ -3262,6 +3525,63 @@ class FastGemma4Engine:
                             apple10_nax=_apple10_nax,
                             decode_fn=self._loop_decode_fn(),
                         )
+                    elif should_use_session_suffix_b1(
+                        self.model,
+                        batch_w=Bw,
+                        use_ane=use_ane,
+                        temperature=temperature,
+                        speculative=eff_spec,
+                        mtp_drafter_active=False,
+                    ):
+                        any_spec_used = True
+                        actual_kv_i8_used = eff_kv_i8
+                        eff_drafter, keep_sess = self._resolve_session_suffix_drafter(
+                            session_drafter=session_drafter,
+                            session_id=session_id,
+                        )
+                        spec_swa_cap = max(
+                            min_swa,
+                            compute_safe_spec_swa_ring_cap(
+                                int(getattr(self.model, "window_size", 512)), max_draft_k=7
+                            ),
+                        )
+                        cache = self.model.make_slot_cache(
+                            pkv,
+                            batch_size=1,
+                            doc_cap_full=cap_full,
+                            swa_ring_cap=spec_swa_cap,
+                            kv_i8=eff_kv_i8,
+                            drain_slack=32,
+                            kv_sketch_k=getattr(self, "kv_sketch_k", None),
+                            kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
+                        )
+                        tp0 = time.perf_counter()
+                        x0, am0, next_offs = self.model.prefill_slots_lazy_lg(
+                            sufs_w,
+                            [0],
+                            cache,
+                            group_size=8,
+                            return_logits=False,
+                        )
+                        ob0 = mx.array(next_offs, dtype=mx.int32)
+                        tot_pre_sec += time.perf_counter() - tp0
+                        doc_g = w_doc_grammars[0] if w_doc_grammars is not None else grammar
+                        dec_res = run_decode_session_suffix_b1(
+                            self.model,
+                            self.tokenizer.stop_token_ids,
+                            doc_g,
+                            x0,
+                            ob0,
+                            cache,
+                            full_prompts[w_docs[0]],
+                            init_am=am0,
+                            max_tokens=max_tokens,
+                            max_verify_tokens=8,
+                            drafter=eff_drafter,
+                            preserve_session=keep_sess,
+                            enable_ff_jump=enable_ff_jump,
+                            decode_fn=self._loop_decode_fn(),
+                        )
                     else:
                         wave_swa_cap = max(
                             min_swa, 512 if cap_full <= self.model.window_size else 1024
@@ -3302,14 +3622,30 @@ class FastGemma4Engine:
                         extra_roll_stats["mtp_accept_rate"] = extra_roll_stats["mtp_accepted"] / max(
                             extra_roll_stats["mtp_proposed"], 1
                         )
+                    elif dec_res.get("speculative_backend") == "session_suffix_linear":
+                        extra_roll_stats["speculative_backend"] = "session_suffix_linear"
+                        extra_roll_stats["k0_steps"] = extra_roll_stats.get("k0_steps", 0) + int(
+                            dec_res.get("k0_steps", 0)
+                        )
+                        extra_roll_stats["spec_verify_calls"] = extra_roll_stats.get(
+                            "spec_verify_calls", 0
+                        ) + int(dec_res.get("spec_verify_calls", 0))
+                        extra_roll_stats["suffix_memory_bytes"] = int(
+                            dec_res.get("suffix_memory_bytes", 0)
+                        )
                     w_valids = dec_res.get("valid_schemas")
                     for r, doc_i in enumerate(w_docs):
                         all_gen_toks[doc_i] = dec_res["gen_toks"][r]
                         if w_valids is not None:
                             wave_valid_schemas[doc_i] = bool(w_valids[r])
                     del cache
-                    gc.collect()
-                    mx.clear_cache()
+                    self._maybe_reclaim_wave_memory(
+                        batch_w=Bw,
+                        n_docs=n_docs,
+                        cap_full=cap_full,
+                        prompt_tokens=sum(len(prompt_ids_list[d]) for d in w_docs),
+                        clear_mlx_on_small_batch=True,
+                    )
                 if all(v is not None for v in wave_valid_schemas):
                     roll_valid_schemas = [bool(v) for v in wave_valid_schemas]
             else:
@@ -3380,9 +3716,13 @@ class FastGemma4Engine:
                 }
                 if roll_res.get("used_speculative"):
                     any_spec_used = True
-                gc.collect()
-                if n_docs >= 8:
-                    mx.clear_cache()
+                self._maybe_reclaim_wave_memory(
+                    batch_w=roll_slots,
+                    n_docs=n_docs,
+                    cap_full=max_suf + max_tokens + 64,
+                    prompt_tokens=sum(len(x) for x in prompt_ids_list),
+                    clear_mlx_on_small_batch=False,
+                )
 
             items: list[GenerationItem] = []
             valid_json_cnt = 0
@@ -3438,6 +3778,7 @@ class FastGemma4Engine:
                 "lcp": lcp,
                 "prefix_cache_hit": bool(prefix_stats.get("hit", False)),
                 "prefix_reused_tokens": int(prefix_stats.get("reused_tokens", 0)),
+                "prefix_kv_sec": pkv_sec,
                 "prompt_tokens": prompt_tok_tot,
                 "completion_tokens": tot_out_toks,
                 "ff_tokens": tot_ff_toks,
@@ -3452,6 +3793,11 @@ class FastGemma4Engine:
                 "peak_gb": peak_gb,
                 **extra_roll_stats,
             }
+            pds = getattr(self, "prefix_disk_store", None)
+            if pds is None and getattr(self, "prefix_tree", None) is not None:
+                pds = getattr(self.prefix_tree, "disk_store", None)
+            if pds is not None:
+                stats["prefix_disk"] = pds.stats()
             if n_docs >= 8 and mx.get_cache_memory() > (256 << 20):
                 mx.clear_cache()
             return GenerationBatchResult(items=items, stats=stats)

@@ -877,18 +877,35 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
         ),
     ]
     if include_why:
-        flock_notes: list[str] = []
+        contention_notes: list[str] = []
         for n in st.nodes:
             tel = n.telemetry
             held = bool(getattr(tel, "external_flock_held", False))
             holder = getattr(tel, "external_flock_holder", None)
+            ext_cnt = int(getattr(tel, "external_contenders", 0) or 0)
+            ext_summary = getattr(tel, "external_contender_summary", None)
+            parts: list[str] = []
             if held or holder:
-                line = f"  {n.node_id}: external_flock_held={str(held).lower()}"
+                parts.append(f"external_flock_held={str(held).lower()}")
                 if holder:
-                    line += f" external_flock_holder={holder}"
-                flock_notes.append(line)
-        if flock_notes:
-            sections.extend(["", "Node Contention (--why):", *flock_notes])
+                    parts.append(f"external_flock_holder={holder}")
+            if ext_cnt > 0 or ext_summary:
+                c_part = f"external_contenders={ext_cnt}"
+                if ext_summary:
+                    c_part += f" ({ext_summary})"
+                parts.append(c_part)
+                if ext_summary and (
+                    "os_indexing_or_backup:" in ext_summary
+                    or "os_indexing_or_backup(" in ext_summary
+                ):
+                    parts.append(
+                        "note=os_background_daemon_blocking_strict_bench"
+                        " (wait for daemon or tune <job_id> --quiesce soft)"
+                    )
+            if parts:
+                contention_notes.append(f"  {n.node_id}: {' '.join(parts)}")
+        if contention_notes:
+            sections.extend(["", "Node Contention (--why):", *contention_notes])
     if include_why and st.rankings:
         rank_rows: list[list[str]] = []
         for idx, entry in enumerate(st.rankings, start=1):
@@ -1197,6 +1214,11 @@ def _prepare_and_submit(args: argparse.Namespace, cmd: list[str]) -> tuple[Any, 
 
     # Validate locally BEFORE hitting coordinator or packing any bundle!
     spec = _build_job_spec(args, cmd)
+    extra_includes = tuple(getattr(args, "bundle_extra_include", None) or ())
+    if extra_includes and spec.sync_mode != "bundle":
+        from .protocol import ValidationError
+
+        raise ValidationError("--include requires --sync bundle")
 
     client = _connect_client(args, auto_start=True)
     if client is None:
@@ -1228,6 +1250,7 @@ def _prepare_and_submit(args: argparse.Namespace, cmd: list[str]) -> tuple[Any, 
             client,
             include_globs=tuple(args.bundle_include or ()),
             exclude_globs=tuple(args.bundle_exclude or ()),
+            extra_includes=extra_includes,
         )
         spec.bundle_id = bundle_id
         spec.validate()
@@ -1761,6 +1784,10 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
             updates["thermal_backpressure_level"] = args.thermal_backpressure_level
         if args.cltm_clamp_threshold is not None:
             updates["cltm_clamp_threshold"] = args.cltm_clamp_threshold
+        if getattr(args, "window_server_block_cpu_pct", None) is not None:
+            updates["window_server_block_cpu_pct"] = args.window_server_block_cpu_pct
+        if getattr(args, "browser_block_cpu_pct", None) is not None:
+            updates["browser_block_cpu_pct"] = args.browser_block_cpu_pct
         if args.no_legacy_lock:
             updates["legacy_gpu_lock_path"] = None
         elif args.legacy_lock is not None:
@@ -2012,6 +2039,31 @@ def _cmd_receipt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_lan_or_mdns_url(url: str | None) -> bool:
+    """Return True iff ``url`` targets an RFC1918/link-local LAN IP or ``.local`` mDNS host."""
+    if not url or not isinstance(url, str):
+        return False
+    import ipaddress
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in ("localhost", "127.0.0.1", "::1"):
+        return False
+    if host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return False
+    # Exclude Tailscale CGNAT (100.64.0.0/10) which avoids macOS Local Network Privacy Errno 65.
+    if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.IPv4Network("100.64.0.0/10"):
+        return False
+    return bool(ip.is_private or ip.is_link_local)
+
+
 def _cmd_install_service(args: argparse.Namespace) -> int:
     from pathlib import Path
     import subprocess
@@ -2056,6 +2108,7 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
             program_args.extend(["--max-total-log-mib", str(args.max_total_log_mib)])
         if args.retention_days is not None:
             program_args.extend(["--retention-days", str(args.retention_days)])
+    coord_url: str | None = None
     if args.role == "agent":
         coord_url = args.coordinator or args.url
         if coord_url:
@@ -2156,6 +2209,14 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
                 )
                 return 1
             loaded = True
+
+    if platform_kind == "launchd" and args.role == "agent" and _is_lan_or_mdns_url(coord_url):
+        sys.stderr.write(
+            "[fast-worker] Note: macOS 15+ Local Network Privacy may block user LaunchAgents "
+            "reaching LAN/mDNS hosts with Errno 65 (No route to host). Prefer Tailscale, a "
+            "/Library/LaunchDaemons unit, or running 'fast-worker agent' inside Terminal/tmux.\n"
+        )
+        sys.stderr.flush()
 
     if args.json:
         _emit_json(
@@ -2506,6 +2567,14 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         help="Workspace sync mode: 'none' (local cwd) or 'bundle' (<= 20 MiB HTTP tar.gz).",
     )
     parser.add_argument(
+        "--include",
+        dest="bundle_extra_include",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Force-include workspace-relative file or directory in --sync bundle (overrides default excludes like scratch/; repeatable).",
+    )
+    parser.add_argument(
         "--bundle-include",
         action="append",
         default=None,
@@ -2750,6 +2819,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     p_nodes_set.add_argument("--cltm-clamp-threshold", type=float, default=None)
+    p_nodes_set.add_argument(
+        "--window-server-block-cpu-pct",
+        type=float,
+        default=None,
+        help="WindowServer CPU%% threshold above which strict bench admission blocks (default: 80.0).",
+    )
+    p_nodes_set.add_argument(
+        "--browser-block-cpu-pct",
+        type=float,
+        default=None,
+        help="Browser helper CPU%% threshold above which strict bench admission blocks (default: 15.0).",
+    )
     p_nodes_set.add_argument("--legacy-lock", default=None)
     p_nodes_set.add_argument("--no-legacy-lock", action="store_true", default=False)
     p_nodes_set.add_argument("--evict-server", action="append", default=None)

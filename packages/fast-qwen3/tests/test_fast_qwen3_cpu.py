@@ -2585,8 +2585,8 @@ def test_q2_grammar_speculative_verify_pld_and_mtp_exact_parity_cpu(
         assert res_scr_on.token_ids == res_scr_off.token_ids
         assert res_scr_on.parsed == {"tag": "alpz", "ok": True}
         assert len(verify_trace) >= 1
-        # Verify partial draft acceptance + mid-draft mismatch (drafted [l, p, h], matched [l, p], emitted [l, p, z])
-        assert any(n_m == 2 and len(d) == 3 and len(e) == 3 for d, e, n_m in verify_trace)
+        # Verify partial draft acceptance + mid-draft mismatch (drafted [l, p, h, ...] within L_q<=8, matched [l, p], emitted [l, p, z])
+        assert any(n_m == 2 and 3 <= len(d) <= 7 and len(e) == 3 for d, e, n_m in verify_trace)
     finally:
         eng_scr.close()
 

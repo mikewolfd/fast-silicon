@@ -24,6 +24,7 @@ from .ane_pipeline import (
     validate_slot_kv_scales_finite,
 )
 from fast_shared.grammar import gather_topk_stats_mlx, try_sample_topk_row
+from fast_shared.suffix_drafter import SessionSuffixTree
 
 from .grammar import GrammarHelper, sample_unconstrained
 from .model import FastGemma4Model, safe_argmax_with_nan_guard
@@ -117,6 +118,12 @@ def _resolve_loop_decode_fn(
 def _host_ram_gib() -> float:
     """Host RAM in GiB, or 0.0 (unknown) when `sysconf` fails."""
     return host_phys_memory_gib(default=0.0)
+
+
+def compute_safe_spec_swa_ring_cap(window_size: int, max_draft_k: int = 7) -> int:
+    """Return power-of-2 `swa_ring_cap >= window_size + max_draft_k` (1024 for Gemma-4 `window_size=512`, `k=7..8`)."""
+    req = max(1, int(window_size) + max(0, int(max_draft_k)))
+    return 1 << (req - 1).bit_length()
 
 
 def should_auto_dual_mlp_q4(
@@ -1088,6 +1095,443 @@ def run_decode_prompt_lookup(
         "ff_jump_tokens": ff_jump_tokens,
         "mask_fallbacks": mask_fallbacks,
         "decode_tok_s": tot_gen / max(dec_sec, 1e-9),
+    }
+
+
+def run_decode_session_suffix_b1(
+    model: FastGemma4Model,
+    stop_token_ids: frozenset[int],
+    grammar: GrammarHelper | None,
+    init_x_or_lg: mx.array,
+    init_off: mx.array,
+    cache: dict[str, Any],
+    doc_prompt: Sequence[int],
+    *,
+    init_am: mx.array | None = None,
+    max_tokens: int = 512,
+    max_verify_tokens: int = 8,
+    drafter: SessionSuffixTree | None = None,
+    preserve_session: bool = False,
+    enable_ff_jump: bool = True,
+    repeat_4gram_breaker: bool | None = None,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
+) -> dict[str, Any]:
+    """Lossless `B == 1` dense linear speculative decode via `SessionSuffixTree(linear_only=True, adaptive_gate=True)`.
+
+    Hard-clamps `L_q <= 8` (`max_draft_k <= 7`) so `forward_verify_mtp_slot`'s exact QMV stays single-pass,
+    tracks Python `off_int` with zero per-step `.item()` syncs, enforces step-time SWA ring safety even if a
+    caller passes a minimal `swa_ring_cap == window_size` cache, routes adaptive `K=0` cold-prose steps directly
+    to `forward_decode_step_slot`, preserves `llguidance` `compute_ff_tokens()` (`keep_from_col` FF jump + leaf
+    KV reuse) and `repeat_4gram_breaker` parity, and seals unindexed turn tails when `preserve_session=True`.
+    """
+    if int(init_off.shape[0]) != 1:
+        raise ValueError(f"run_decode_session_suffix_b1 requires B==1, got {int(init_off.shape[0])}")
+    if bool(getattr(model, "enable_moe", False)):
+        raise ValueError("run_decode_session_suffix_b1 is strictly excluded for MoE models")
+
+    # Enforce L_q <= 8 so `multi_row_qmv_exact_bf16` stays strictly single-pass (1x DRAM read, 0.0 ULP).
+    eff_max_verify = max(2, min(8, int(max_verify_tokens)))
+    max_draft_k = eff_max_verify - 1
+    eff_repeat_breaker = _REPEAT_4GRAM_BREAKER_DEFAULT if repeat_4gram_breaker is None else bool(repeat_4gram_breaker)
+    eff_decode_fn = (
+        _resolve_loop_decode_fn(decode_fn, model=model, grammar=grammar) if eff_repeat_breaker else None
+    )
+
+    t_dec0 = time.perf_counter()
+    new_to_old = model.new_to_old
+    old_to_new = getattr(model, "old_to_new", None)
+    vocab_size = int(getattr(model, "vocab_size", len(new_to_old)))
+    win = int(getattr(model, "window_size", 512))
+    is_slot_cache = "swa_cap" in cache
+    l_sys = int(cache["l_sys"])
+    cur_swa_cap = (
+        int(cache["swa_cap"])
+        if is_slot_cache
+        else int(cache["layers"][model.swa_layers[0]]["cap"])
+    )
+    full_cap = int(cache.get("full_cap", 0))
+    drain_slack = int(cache.get("drain_slack", 16))
+
+    if drafter is None:
+        drafter = SessionSuffixTree(adaptive_gate=True)
+    if not preserve_session:
+        drafter.reset_session()
+    drafter.begin_request(doc_prompt)
+    synced_len = len(doc_prompt)
+
+    matcher = grammar.new_matcher() if grammar is not None else None
+    gen_toks: list[int] = []
+    ctx: list[int] = [int(t) for t in doc_prompt]
+    queue: collections.deque[int] = collections.deque()
+    done = int(max_tokens) <= 0 or bool(
+        matcher is not None and matcher.is_stopped() and matcher.is_accepting()
+    )
+
+    if init_am is None:
+        am_mx0 = safe_argmax_with_nan_guard(init_x_or_lg[:, 0, :], axis=-1)
+        mx.eval(am_mx0, init_off)
+        am0_val = int(am_mx0[0].item())
+        if am0_val < 0:
+            raise FloatingPointError("NaN logits detected in run_decode_session_suffix_b1 init_lg")
+        last_x0 = cache.get("_last_x_in")
+        init_x_row: mx.array | None = last_x0[0, 0] if last_x0 is not None else None
+        init_lg_mx: mx.array | None = init_x_or_lg[:, 0, :]
+    else:
+        mx.eval(init_am, init_off)
+        am0_val = int(init_am[0].item())
+        if am0_val < 0:
+            raise FloatingPointError("NaN logits detected in run_decode_session_suffix_b1 init_am")
+        init_x_row = init_x_or_lg[0, 0]
+        init_lg_mx = None
+
+    off_int = int(init_off[0].item())
+    off_cur = init_off
+    slot_idx = mx.array([0], dtype=mx.int32)
+
+    verify_steps = 1
+    spec_verify_calls = 0
+    k0_steps = 0
+    ff_skipped = 0
+    ff_jump_steps = 0
+    ff_jump_tokens = 0
+    mask_fallbacks = 0
+    total_draft_proposed = 0
+    total_draft_accepted = 0
+    max_lq_observed = 1
+
+    def _safe_extra_k(pos_off: int, want_extra: int) -> int:
+        """Step-time SWA & full-KV safety clamp: never overwrite live SWA slots even with minimal swa_cap."""
+        cap_k = max(0, int(want_extra))
+        if drain_slack > 0:
+            cap_k = min(cap_k, max(0, drain_slack - 1))
+        if full_cap > 0:
+            cap_k = min(cap_k, max(0, full_cap - (pos_off - l_sys) - 1))
+        if cur_swa_cap >= win + cap_k:
+            return cap_k
+        priv = pos_off - l_sys
+        no_wrap_extra = max(0, cur_swa_cap - priv - 1)
+        headroom = max(0, cur_swa_cap - win)
+        return min(cap_k, max(no_wrap_extra, headroom))
+
+    def _repeat_penalties() -> dict[int, float]:
+        if not eff_repeat_breaker:
+            return {}
+        min_hits = _REPEAT_4GRAM_MIN_HITS_CONSTRAINED if grammar is not None else _REPEAT_4GRAM_MIN_HITS
+        return _repeated_4gram_penalties(
+            gen_toks,
+            min_prior_hits=min_hits,
+            stop_token_ids=stop_token_ids,
+            decode_fn=eff_decode_fn,
+        )
+
+    def _compute_row_logits_1d(
+        x_row_1d: mx.array | None,
+        precomputed_lg_mx: mx.array | None = None,
+    ) -> np.ndarray:
+        if precomputed_lg_mx is not None:
+            lg_f32 = precomputed_lg_mx.reshape(-1).astype(mx.float32)  # guard: allow-fp32 (lazy fallback D2H)
+            mx.eval(lg_f32)
+            return np.asarray(lg_f32, dtype=np.float32)
+        assert x_row_1d is not None
+        lg_1 = model._apply_lm_head(x_row_1d.reshape(1, 1, -1), apply_softcap=True)
+        lg_f32 = lg_1.reshape(-1).astype(mx.float32)  # guard: allow-fp32 (lazy fallback D2H)
+        mx.eval(lg_f32)
+        return np.asarray(lg_f32, dtype=np.float32)
+
+    def _resolve_pred_token(
+        x_row_1d: mx.array | None,
+        am_j: int,
+        precomputed_lg_mx: mx.array | None = None,
+    ) -> int:
+        nonlocal mask_fallbacks
+        cand = int(new_to_old[am_j])
+        pen = _repeat_penalties() if cand not in stop_token_ids else {}
+        need_pen = bool(pen and cand in pen)
+        if grammar is None:
+            if not need_pen:
+                return cand
+            row_lg = _compute_row_logits_1d(x_row_1d, precomputed_lg_mx)
+            _, pen_am_j = _apply_repeat_penalties_row(row_lg, pen, old_to_new)
+            return int(new_to_old[pen_am_j])
+
+        assert matcher is not None
+        if (not need_pen) and matcher.validate_tokens([cand]):
+            return cand
+        row_lg = _compute_row_logits_1d(x_row_1d, precomputed_lg_mx)
+        eff_am_j = am_j
+        if pen:
+            row_lg, eff_am_j = _apply_repeat_penalties_row(row_lg, pen, old_to_new)
+        t_orig, fell = _pick_valid_token_safe(grammar, model, matcher, row_lg, eff_am_j, x_row_mx=x_row_1d)
+        if fell:
+            mask_fallbacks += 1
+        return int(t_orig)
+
+    def _sample_single(
+        x_row_1d: mx.array | None,
+        am_j: int,
+        precomputed_lg_mx: mx.array | None = None,
+    ) -> None:
+        nonlocal done, ff_skipped
+        pred = _resolve_pred_token(x_row_1d, am_j, precomputed_lg_mx)
+        if grammar is None:
+            if pred in stop_token_ids:
+                done = True
+                queue.clear()
+                return
+            gen_toks.append(pred)
+            ctx.append(pred)
+            if len(gen_toks) >= max_tokens:
+                done = True
+                queue.clear()
+                return
+            queue.append(pred)
+            return
+
+        assert matcher is not None
+        matcher.consume_token(pred)
+        gen_toks.append(pred)
+        ctx.append(pred)
+        if matcher.is_stopped() and matcher.is_accepting():
+            done = True
+            queue.clear()
+            return
+        queue.append(pred)
+        ff = matcher.compute_ff_tokens()
+        if ff:
+            matcher.consume_tokens(ff)
+            gen_toks.extend(ff)
+            ctx.extend(ff)
+            ff_skipped += len(ff)
+            if (matcher.is_stopped() and matcher.is_accepting()) or len(gen_toks) >= max_tokens:
+                done = True
+                queue.clear()
+                return
+            queue.extend(ff)
+        if len(gen_toks) >= max_tokens:
+            done = True
+            queue.clear()
+
+    if not done:
+        _sample_single(init_x_row, am0_val, init_lg_mx)
+
+    while not done and queue:
+        # Branch A: Forced llguidance span (`len(queue) > 1`) via `keep_from_col` FF jump
+        if len(queue) > 1:
+            span = list(queue)
+            queue.clear()
+            pos_sp = 0
+            while pos_sp < len(span):
+                max_chunk = (1 + _safe_extra_k(off_int, max_draft_k)) if enable_ff_jump else 1
+                chunk = span[pos_sp : pos_sp + max(1, max_chunk)]
+                pos_sp += len(chunk)
+                is_last_chunk = pos_sp >= len(span)
+                k_c = len(chunk)
+                if k_c == 1:
+                    x_s, am_s = model.forward_decode_step_slot(
+                        mx.array([chunk], dtype=mx.int32),
+                        cache,
+                        off_cur,
+                        slot_idx,
+                        n_keep=1,
+                        return_logits=False,
+                    )
+                    off_int += 1
+                    off_cur = off_cur + 1
+                    verify_steps += 1
+                    if is_last_chunk:
+                        mx.eval(am_s)  # guard: allow-eval (B=1 forced token chunk argmax D2H)
+                        am_val = int(am_s[0].item())
+                        if am_val < 0:
+                            raise FloatingPointError("NaN logits detected in run_decode_session_suffix_b1 ff step")
+                        _sample_single(x_s[0, 0], am_val)
+                else:
+                    max_lq_observed = max(max_lq_observed, k_c)
+                    x_s, am_s = model.forward_verify_mtp_slot(
+                        mx.array([chunk], dtype=mx.int32),
+                        cache,
+                        off_cur,
+                        slot_idx,
+                        return_logits=False,
+                        keep_from_col=k_c - 1,
+                    )
+                    off_int += k_c
+                    off_cur = off_cur + k_c
+                    verify_steps += 1
+                    ff_jump_steps += 1
+                    ff_jump_tokens += k_c
+                    if is_last_chunk:
+                        mx.eval(am_s)  # guard: allow-eval (B=1 keep_from_col FF jump argmax D2H)
+                        am_val = int(am_s[0, 0].item())
+                        if am_val < 0:
+                            raise FloatingPointError("NaN logits detected in run_decode_session_suffix_b1 ff jump")
+                        _sample_single(x_s[0, 0], am_val)
+            continue
+
+        # Branch B: Single root token -> draft linear continuation or native K=0 fallback
+        root_tok = queue.popleft()
+        safe_k = _safe_extra_k(off_int, max_draft_k)
+        draft_toks: list[int] = []
+        if safe_k > 0:
+            cand = drafter.draft_tree(
+                ctx,
+                budget=1 + safe_k,
+                matcher=matcher,
+                stop_token_ids=stop_token_ids,
+                json_gram=grammar,
+                vocab_size=vocab_size,
+                new_to_old=new_to_old,
+                old_to_new=old_to_new,
+                strict_ff_boundary=False,
+                linear_only=True,
+            )
+            synced_len = len(ctx)
+            if cand.size > 1:
+                draft_toks = [int(t) for t in cand.tokens[1:]]
+
+        if not draft_toks:
+            k0_steps += 1
+            x_s, am_s = model.forward_decode_step_slot(
+                mx.array([[root_tok]], dtype=mx.int32),
+                cache,
+                off_cur,
+                slot_idx,
+                n_keep=1,
+                return_logits=False,
+            )
+            off_int += 1
+            off_cur = off_cur + 1
+            verify_steps += 1
+            mx.eval(am_s)  # guard: allow-eval (B=1 native K=0 decode step argmax D2H)
+            am_val = int(am_s[0].item())
+            if am_val < 0:
+                raise FloatingPointError("NaN logits detected in run_decode_session_suffix_b1 K=0 step")
+            _sample_single(x_s[0, 0], am_val)
+            continue
+
+        spec_verify_calls += 1
+        n_prop = len(draft_toks)
+        total_draft_proposed += n_prop
+        verify_seq = [root_tok] + draft_toks
+        max_lq_observed = max(max_lq_observed, len(verify_seq))
+        x_t, am_t = model.forward_verify_mtp_slot(
+            mx.array([verify_seq], dtype=mx.int32),
+            cache,
+            off_cur,
+            slot_idx,
+            return_logits=False,
+        )
+        mx.eval(am_t)  # guard: allow-eval (B=1 speculative linear verify argmax D2H)
+        am_list = [int(v) for v in am_t[0].tolist()]
+        if any(v < 0 for v in am_list):
+            raise FloatingPointError("NaN logits detected in run_decode_session_suffix_b1 verify step")
+        verify_steps += 1
+
+        n_draft_acc = 0
+        for pos in range(len(verify_seq)):
+            pred_orig = _resolve_pred_token(x_t[0, pos], am_list[pos])
+            if grammar is None:
+                if pred_orig in stop_token_ids:
+                    done = True
+                    queue.clear()
+                    break
+                gen_toks.append(pred_orig)
+                ctx.append(pred_orig)
+                matched_next = (pos + 1 < len(verify_seq)) and (int(verify_seq[pos + 1]) == pred_orig)
+                if matched_next:
+                    n_draft_acc += 1
+                    if len(gen_toks) >= max_tokens:
+                        done = True
+                        queue.clear()
+                        break
+                else:
+                    if len(gen_toks) >= max_tokens:
+                        done = True
+                        queue.clear()
+                    else:
+                        queue.append(pred_orig)
+                    break
+            else:
+                assert matcher is not None
+                matcher.consume_token(pred_orig)
+                gen_toks.append(pred_orig)
+                ctx.append(pred_orig)
+                matched_next = (pos + 1 < len(verify_seq)) and (int(verify_seq[pos + 1]) == pred_orig)
+                if matcher.is_stopped() and matcher.is_accepting():
+                    if matched_next:
+                        n_draft_acc += 1
+                    done = True
+                    queue.clear()
+                    break
+                ff = matcher.compute_ff_tokens()
+                if ff:
+                    matcher.consume_tokens(ff)
+                    gen_toks.extend(ff)
+                    ctx.extend(ff)
+                    ff_skipped += len(ff)
+                    if matched_next:
+                        # Reuse already-scattered KV for `verify_seq[pos + 1]` and queue ONLY `ff`.
+                        n_draft_acc += 1
+                        if (matcher.is_stopped() and matcher.is_accepting()) or len(gen_toks) >= max_tokens:
+                            done = True
+                            queue.clear()
+                        else:
+                            queue.extend(ff)
+                    else:
+                        if (matcher.is_stopped() and matcher.is_accepting()) or len(gen_toks) >= max_tokens:
+                            done = True
+                            queue.clear()
+                        else:
+                            queue.append(pred_orig)
+                            queue.extend(ff)
+                    break
+                if matched_next:
+                    n_draft_acc += 1
+                    if len(gen_toks) >= max_tokens:
+                        done = True
+                        queue.clear()
+                        break
+                else:
+                    if len(gen_toks) >= max_tokens:
+                        done = True
+                        queue.clear()
+                    else:
+                        queue.append(pred_orig)
+                    break
+
+        total_draft_accepted += n_draft_acc
+        adv = 1 + n_draft_acc
+        off_int += adv
+        off_cur = off_cur + adv
+        drafter.record_outcome(n_prop, n_draft_acc)
+
+    # Seal unindexed final turn tokens into persistent session ring for Turn N+1.
+    if preserve_session and len(ctx) > synced_len:
+        drafter.commit_tokens(ctx[synced_len:])
+
+    dec_sec = time.perf_counter() - t_dec0
+    upfront_len = len(getattr(grammar, "upfront_ff", ())) if grammar is not None else 0
+    tot_gen = len(gen_toks) + upfront_len
+    valid_schemas = [True if matcher is None else bool(matcher.is_stopped() and matcher.is_accepting())]
+    return {
+        "decode_sec": dec_sec,
+        "gen_toks": [gen_toks],
+        "valid_schemas": valid_schemas,
+        "tot_out_tok": tot_gen,
+        "verify_steps": verify_steps,
+        "acc_tok_per_step": tot_gen / max(verify_steps, 1),
+        "ff_tokens": ff_skipped + upfront_len,
+        "ff_jump_steps": ff_jump_steps,
+        "ff_jump_tokens": ff_jump_tokens,
+        "mask_fallbacks": mask_fallbacks,
+        "decode_tok_s": tot_gen / max(dec_sec, 1e-9),
+        "used_speculative": True,
+        "speculative_backend": "session_suffix_linear",
+        "k0_steps": k0_steps,
+        "spec_verify_calls": spec_verify_calls,
+        "total_draft_proposed": total_draft_proposed,
+        "total_draft_accepted": total_draft_accepted,
+        "max_lq_observed": max_lq_observed,
+        "suffix_memory_bytes": drafter.memory_bytes(),
     }
 
 

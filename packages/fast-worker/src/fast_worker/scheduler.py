@@ -363,6 +363,49 @@ class BoPFAgedSJFPolicy:
             return True, False, "burden_pressured"
         return False, False, ""
 
+    def _has_non_cltm_pressure(
+        self,
+        node: NodeRecord,
+        *,
+        has_active_managed: bool = False,
+    ) -> tuple[bool, str]:
+        """Check whether non-CLTM pressure conditions also hold alongside `cltm_clamped`.
+
+        Called only after `_is_node_pressured` already ruled out critical/warn VM pressure
+        and thermal_backpressure (>= thermal_backpressure_level), checking the remaining
+        pressure checks ordered after `gpu_cltm` (`uma_over_cap`, `low_free_swap`, `swap_delta`).
+        """
+        tel = node.telemetry
+        cfg = node.config
+        swap_delta = (
+            float(tel.swap_delta_10s_mib) if tel.swap_delta_10s_mib is not None else 0.0
+        )
+        uma_used_frac: float | None = None
+        if tel.free_uma_gb is not None and node.caps.mem_gb > 0.0:
+            uma_used_frac = (float(node.caps.mem_gb) - float(tel.free_uma_gb)) / float(
+                node.caps.mem_gb
+            )
+        uma_over_cap = (
+            uma_used_frac is not None and uma_used_frac > cfg.max_uma_fraction
+        )
+        if uma_over_cap and not has_active_managed and tel.burden_state == BurdenState.PRESSURED:
+            assert uma_used_frac is not None
+            return True, f"uma_over_cap({uma_used_frac:.2f}>{cfg.max_uma_fraction:.2f})"
+        swap_disabled = tel.swap_total_mib is not None and float(tel.swap_total_mib) <= 0.0
+        if (
+            not swap_disabled
+            and tel.swap_free_mib is not None
+            and cfg.min_free_swap_mb > 0.0
+            and float(tel.swap_free_mib) + 1e-9 < float(cfg.min_free_swap_mb)
+        ):
+            return (
+                True,
+                f"low_free_swap({float(tel.swap_free_mib):.1f}<{float(cfg.min_free_swap_mb):.1f})",
+            )
+        if swap_delta > cfg.swap_delta_halt_mib:
+            return True, f"swap_delta({swap_delta:.1f}>{cfg.swap_delta_halt_mib:.1f})"
+        return False, ""
+
     def can_node_admit(
         self,
         node: NodeRecord,
@@ -425,8 +468,10 @@ class BoPFAgedSJFPolicy:
         pressured, critical, pressure_reason = self._is_node_pressured(node)
         if critical:
             return AdmissionDecision(False, f"critical_pressure:{pressure_reason}")
+        cltm_cooldown_reason: str | None = None
         if pressured:
             is_swap_delta_only = pressure_reason.startswith("swap_delta(")
+            is_cltm_only = pressure_reason.startswith("cltm_clamped(")
             is_non_strict_accel = (
                 job.workload_class in GPU_WORKLOAD_CLASSES
                 or job.workload_class in ANE_WORKLOAD_CLASSES
@@ -436,6 +481,24 @@ class BoPFAgedSJFPolicy:
                 # swap-delta spikes as long as VM pressure, thermal/CLTM, UMA
                 # headroom, and the free-swap floor remain healthy.
                 pass
+            elif (
+                is_strict
+                and is_cltm_only
+                and not bool(tel.external_flock_held)
+                and (bool(active_jobs) or node.reserved_strict_job_id == job.job_id)
+            ):
+                # fs-zk8k: Do not let non-critical GPU CLTM clamping caused by an active
+                # managed job (or decaying right after drain while reserved) short-circuit
+                # strict-drain reservation; otherwise new gpu_decode jobs continuously cut
+                # ahead and re-heat the GPU indefinitely.
+                has_other_p, other_p_reason = self._has_non_cltm_pressure(
+                    node, has_active_managed=bool(active_jobs)
+                )
+                if has_other_p:
+                    return AdmissionDecision(
+                        False, f"pressured_backpressure:{other_p_reason}"
+                    )
+                cltm_cooldown_reason = pressure_reason
             elif (
                 job.priority >= 0
                 or job.workload_class in CPU_WORKLOAD_CLASSES
@@ -521,6 +584,11 @@ class BoPFAgedSJFPolicy:
 
         if is_strict:
             if tel.burden_state == BurdenState.CONTENDED_EXTERNAL or ext_contenders > 0:
+                summary = getattr(tel, "external_contender_summary", None)
+                if isinstance(summary, str) and summary.strip():
+                    return AdmissionDecision(
+                        False, f"strict_external_contenders({summary.strip()})"
+                    )
                 return AdmissionDecision(False, "strict_external_contenders")
             if swap_delta > 0.0:
                 return AdmissionDecision(
@@ -544,9 +612,14 @@ class BoPFAgedSJFPolicy:
                 )
             )
             if active_gpu or active_ane or active_mem or (active_cpu and not paused_cpu_only):
+                drain_reason = (
+                    f"strict_needs_drain_cltm_cooldown:{cltm_cooldown_reason}"
+                    if cltm_cooldown_reason is not None
+                    else "strict_needs_drain"
+                )
                 return AdmissionDecision(
                     False,
-                    "strict_needs_drain",
+                    drain_reason,
                     needs_strict_drain=True,
                 )
             effective_q_active = other_q_active if paused_cpu_only else q_active
@@ -554,6 +627,12 @@ class BoPFAgedSJFPolicy:
                 return AdmissionDecision(
                     False,
                     f"queue_max_concurrent({effective_q_active}/{queue.max_concurrent})",
+                )
+            if cltm_cooldown_reason is not None:
+                return AdmissionDecision(
+                    False,
+                    f"strict_needs_drain_cltm_cooldown:{cltm_cooldown_reason}",
+                    needs_strict_drain=True,
                 )
             return AdmissionDecision(True, "admitted_strict")
 
@@ -837,7 +916,13 @@ class BoPFAgedSJFPolicy:
         del all_active_jobs  # Concurrency & PhaseGate checks evaluate per-node active jobs.
 
         admissible: list[tuple[JobScore, JobRecord]] = []
-        strict_drain: list[tuple[JobScore, JobRecord]] = []
+        strict_drain: list[tuple[JobScore, JobRecord, str]] = []
+        strict_settling: list[tuple[JobScore, JobRecord, str]] = []
+        swap_delta_now = (
+            float(node.telemetry.swap_delta_10s_mib)
+            if node.telemetry.swap_delta_10s_mib is not None
+            else 0.0
+        )
 
         for job in queued_jobs:
             if job.state != JobState.QUEUED:
@@ -851,15 +936,32 @@ class BoPFAgedSJFPolicy:
             if decision.admitted:
                 admissible.append((self.score_job(job, queue, now), job))
             elif decision.needs_strict_drain:
-                strict_drain.append((self.score_job(job, queue, now), job))
+                strict_drain.append((self.score_job(job, queue, now), job, decision.reason))
+            elif (
+                not active_jobs_on_node
+                and (
+                    job.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+                    or job.quiesce == QuiesceMode.STRICT
+                )
+                and (
+                    decision.reason.startswith("strict_agx_busy(")
+                    or (
+                        decision.reason.startswith("strict_swap_delta(")
+                        and swap_delta_now <= float(node.config.swap_delta_halt_mib)
+                    )
+                    or decision.reason.startswith("pressured_backpressure:cltm_clamped(")
+                )
+            ):
+                strict_settling.append((self.score_job(job, queue, now), job, decision.reason))
 
         admissible.sort(key=lambda pair: pair[0].sort_key)
-        strict_drain.sort(key=lambda pair: pair[0].sort_key)
+        strict_drain.sort(key=lambda triple: triple[0].sort_key)
 
-        # If a strict/exclusive_bench job is waiting only on active managed jobs to drain,
-        # reserve the node rather than admitting new lower/equal-priority jobs that would starve it.
+        # If a strict/exclusive_bench job is waiting only on active managed jobs to drain
+        # (or on post-drain GPU CLTM cooldown while reserved), reserve the node rather than
+        # admitting new lower/equal-priority jobs that would starve and re-heat it.
         if strict_drain:
-            top_strict_score, top_strict_job = strict_drain[0]
+            top_strict_score, top_strict_job, top_strict_reason = strict_drain[0]
             if (
                 not admissible
                 or top_strict_score.effective_priority <= admissible[0][0].effective_priority
@@ -869,7 +971,28 @@ class BoPFAgedSJFPolicy:
                     score=top_strict_score,
                     needs_strict_drain=True,
                     reserved_job=top_strict_job,
-                    reason="strict_needs_drain",
+                    reason=top_strict_reason,
+                )
+
+        # When the node is idle and a promoted or strictly higher-urgency strict job is
+        # waiting only on brief post-job GPU/swap/CLTM settle (zero external contenders/flock),
+        # pause equal/lower-urgency admissions rather than letting non-strict jobs leapfrog it.
+        if strict_settling:
+            strict_settling.sort(key=lambda triple: triple[0].sort_key)
+            top_settle_score, _top_settle_job, top_settle_reason = strict_settling[0]
+            if not admissible or (
+                (
+                    top_settle_score.starvation_promoted
+                    and top_settle_score.effective_priority <= admissible[0][0].effective_priority
+                )
+                or top_settle_score.effective_priority < admissible[0][0].effective_priority
+            ):
+                return SelectionResult(
+                    selected_job=None,
+                    score=top_settle_score,
+                    needs_strict_drain=False,
+                    reserved_job=None,
+                    reason=f"strict_settling:{top_settle_reason}",
                 )
 
         if not admissible:
@@ -882,11 +1005,13 @@ class BoPFAgedSJFPolicy:
         #   1) were enqueued strictly earlier than the claimed job,
         #   2) have equal or lower effective urgency
         #      (other_score.effective_priority >= winner_score.effective_priority), AND
-        #   3) were eligible for THIS claiming node's capabilities & current burden state
-        #      (already guaranteed because `admissible` passed `can_node_admit`).
+        #   3) were either directly eligible on THIS node (`admissible`) OR waiting solely
+        #      on brief post-job settle (`strict_settling`, zero external contenders/flock).
+        jumped_candidates: list[tuple[JobScore, JobRecord]] = list(admissible[1:])
+        jumped_candidates.extend((sc, jb) for sc, jb, _ in strict_settling)
         jumped_job_ids = [
             other.job_id
-            for other_score, other in admissible[1:]
+            for other_score, other in jumped_candidates
             if other.queue == winner.queue
             and other.enqueued_at < winner.enqueued_at
             and other_score.effective_priority >= winner_score.effective_priority

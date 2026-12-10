@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import errno
 import os
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -61,6 +62,11 @@ _OS_INDEXING_OR_BACKUP_BINS = frozenset(
         "mdworker",
         "mdworker_shared",
         "backupd",
+        "mediaanalysisd",
+        "photoanalysisd",
+        "photolibraryd",
+        "corespotlightd",
+        "spotlightknowledged",
     }
 )
 
@@ -73,6 +79,7 @@ _COMPILER_TOOLCHAIN_BINS = frozenset(
         "swiftc",
         "metal",
         "metallib",
+        "anecompilerservice",
         "ld",
         "rustc",
         "cc1",
@@ -96,12 +103,14 @@ class ContenderProcess:
     cpu_pct: float
     category: str
     command: str
+    basename: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ContenderProcess:
+        raw_base = data.get("basename")
         return cls(
             pid=int(data["pid"]),
             ppid=int(data.get("ppid", 0)),
@@ -109,6 +118,7 @@ class ContenderProcess:
             cpu_pct=float(data.get("cpu_pct", 0.0)),
             category=str(data.get("category", "high_cpu_process")),
             command=str(data.get("command", "")),
+            basename=None if raw_base is None else str(raw_base),
         )
 
 
@@ -123,6 +133,7 @@ class QuiescenceReport:
     agx_util_pct: float | None
     external_flock_held: bool
     reason: str
+    advisory_contenders: list[ContenderProcess] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -130,6 +141,7 @@ class QuiescenceReport:
             "contender_count": self.contender_count,
             "categories": list(self.categories),
             "contenders": [c.to_dict() for c in self.contenders],
+            "advisory_contenders": [c.to_dict() for c in self.advisory_contenders],
             "agx_util_pct": self.agx_util_pct,
             "external_flock_held": self.external_flock_held,
             "reason": self.reason,
@@ -139,6 +151,7 @@ class QuiescenceReport:
     def from_dict(cls, data: dict[str, Any]) -> QuiescenceReport:
         agx_raw = data.get("agx_util_pct")
         contenders_raw = data.get("contenders") or []
+        advisory_raw = data.get("advisory_contenders") or []
         return cls(
             quiescent=bool(data.get("quiescent", False)),
             contender_count=int(data.get("contender_count", len(contenders_raw))),
@@ -146,6 +159,10 @@ class QuiescenceReport:
             contenders=[
                 c if isinstance(c, ContenderProcess) else ContenderProcess.from_dict(c)
                 for c in contenders_raw
+            ],
+            advisory_contenders=[
+                c if isinstance(c, ContenderProcess) else ContenderProcess.from_dict(c)
+                for c in advisory_raw
             ],
             agx_util_pct=None if agx_raw is None else float(agx_raw),
             external_flock_held=bool(data.get("external_flock_held", False)),
@@ -165,6 +182,8 @@ class BurdenThresholds:
     cltm_clamp_threshold: float = 0.15
     agx_external_util_threshold_pct: float = 5.0
     strict_max_swap_delta_mib: float = 0.0
+    window_server_block_cpu_pct: float = 80.0
+    browser_block_cpu_pct: float = 15.0
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -182,6 +201,10 @@ class BurdenThresholds:
                 data.get("agx_external_util_threshold_pct", 5.0)
             ),
             strict_max_swap_delta_mib=float(data.get("strict_max_swap_delta_mib", 0.0)),
+            window_server_block_cpu_pct=float(
+                data.get("window_server_block_cpu_pct", 80.0)
+            ),
+            browser_block_cpu_pct=float(data.get("browser_block_cpu_pct", 15.0)),
         )
 
 
@@ -332,6 +355,43 @@ def _extract_cmd_base(command: str) -> str:
     return os.path.basename(first).lower()
 
 
+_CONTENDER_BASE_UNSAFE_RE = re.compile(r"[^a-z0-9._+-]+")
+
+
+def sanitize_contender_basename(command: str) -> str | None:
+    """Return a PII-free, path-free sanitized executable basename for operator telemetry."""
+    raw = _extract_cmd_base(command)
+    if not raw:
+        return None
+    leaf = raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].strip().lower()
+    cleaned = _CONTENDER_BASE_UNSAFE_RE.sub("_", leaf).strip("_.-+")
+    if not cleaned or cleaned in (".", ".."):
+        return None
+    return cleaned[:32].rstrip("_.-+") or None
+
+
+def format_contender_summary(
+    contenders: Sequence[ContenderProcess],
+    *,
+    max_items: int = 4,
+) -> str | None:
+    """Format a compact PII-free contender summary including sanitized process basenames."""
+    if not contenders:
+        return None
+    parts: list[str] = []
+    limit = max(1, int(max_items))
+    for contender in contenders[:limit]:
+        base = contender.basename or sanitize_contender_basename(contender.command)
+        if base and base not in (contender.category, contender.category.replace("_", "")):
+            label = f"{contender.category}:{base}"
+        else:
+            label = contender.category
+        parts.append(f"{label}(pid={contender.pid},{contender.cpu_pct:.0f}%)")
+    if len(contenders) > limit:
+        parts.append(f"+{len(contenders) - limit}")
+    return ",".join(parts)
+
+
 def classify_contender_process(proc: ProcessInfo) -> str | None:
     """Classify a single ``ProcessInfo`` under Row-61 thresholds into a PII-free category.
 
@@ -368,8 +428,13 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
     if cmd_base == "windowserver" and cpu >= 15.0:
         return "window_server"
 
-    # 3. OS indexing / backup (mds/mdworker/backupd >= 5.0%)
-    if cmd_base in _OS_INDEXING_OR_BACKUP_BINS and cpu >= 5.0:
+    # 3. OS indexing / backup / media analysis (mds/mdworker/backupd/mediaanalysisd/photoanalysisd >= 5.0%)
+    is_os_indexing = (
+        cmd_base in _OS_INDEXING_OR_BACKUP_BINS
+        or "/mediaanalysis.framework/" in low
+        or "/photoanalysis.framework/" in low
+    )
+    if is_os_indexing and cpu >= 5.0:
         return "os_indexing_or_backup"
 
     # 4. Compiler / shader toolchain (>= 10.0%)
@@ -450,6 +515,8 @@ def scan_quiescence(
     agx_device_util_pct: float | None = None,
     active_gpu_jobs: int = 0,
     agx_external_util_threshold_pct: float = 5.0,
+    window_server_block_cpu_pct: float = 80.0,
+    browser_block_cpu_pct: float = 15.0,
     legacy_lock_path: str | os.PathLike[str] | None = None,
     legacy_lock_held_by_self: bool = False,
     external_flock_held: bool | None = None,
@@ -490,6 +557,7 @@ def scan_quiescence(
                 direct_ignore.add(ppid)
 
     contenders: list[ContenderProcess] = []
+    advisory_contenders: list[ContenderProcess] = []
     for proc in proc_list:
         if proc.pid in direct_ignore:
             continue
@@ -501,16 +569,29 @@ def scan_quiescence(
             continue
         category = classify_contender_process(proc)
         if category is not None:
-            contenders.append(
-                ContenderProcess(
-                    pid=proc.pid,
-                    ppid=proc.ppid,
-                    pgid=proc.pgid,
-                    cpu_pct=round(float(proc.cpu_pct), 2),
-                    category=category,
-                    command=proc.command[:120],
-                )
+            entry = ContenderProcess(
+                pid=proc.pid,
+                ppid=proc.ppid,
+                pgid=proc.pgid,
+                cpu_pct=round(float(proc.cpu_pct), 2),
+                category=category,
+                command=proc.command[:120],
+                basename=sanitize_contender_basename(proc.command),
             )
+            # Routine desktop WindowServer (< window_server_block_cpu_pct) and idle background
+            # browser helper tabs (< browser_block_cpu_pct) while AGX GPU util stays < 5% are
+            # recorded as advisory rather than permanently starving strict benchmarks; heavy CPU
+            # usage above those caps or active external AGX (>= 5%) still blocks strict admission.
+            if (
+                category == "window_server"
+                and float(proc.cpu_pct) < float(window_server_block_cpu_pct)
+            ) or (
+                category == "browser"
+                and float(proc.cpu_pct) < float(browser_block_cpu_pct)
+            ):
+                advisory_contenders.append(entry)
+            else:
+                contenders.append(entry)
 
     ext_flock = (
         bool(external_flock_held)
@@ -543,6 +624,7 @@ def scan_quiescence(
         agx_util_pct=agx_device_util_pct,
         external_flock_held=ext_flock,
         reason=reason,
+        advisory_contenders=advisory_contenders,
     )
 
 

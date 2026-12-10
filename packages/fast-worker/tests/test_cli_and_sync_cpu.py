@@ -3321,3 +3321,258 @@ def test_local_sync_none_auto_pins_to_local_node_and_opt_outs(
     assert submitted_specs[-1].require == {}
 
 
+def test_bundle_extra_includes_scratch_security_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --include force-includes scratch/ files/dirs safely while preserving exclusions and security."""
+    from fast_worker import cli
+    from fast_worker.models import JobRecord, JobState, NodeCapabilities, NodeRecord, NodeTelemetry
+    from fast_worker.protocol import ClusterStatus, ValidationError
+    from fast_worker.sync import BundleSecurityError, pack_bundle, unpack_bundle
+
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "lib.py").write_text("VALUE = 42\n", encoding="utf-8")
+    (repo / "scratch" / "probe_a" / "__pycache__").mkdir(parents=True)
+    (repo / "scratch" / "probe_a" / "run.py").write_text("print('probe_a')\n", encoding="utf-8")
+    (repo / "scratch" / "probe_a" / "tiny.npy").write_bytes(b"NPYDATA")
+    (repo / "scratch" / "probe_a" / "weights.safetensors").write_bytes(b"BIGWEIGHTS")
+    (repo / "scratch" / "probe_a" / "__pycache__" / "run.pyc").write_bytes(b"PYC")
+    (repo / "scratch" / "other").mkdir(parents=True)
+    (repo / "scratch" / "other" / "ignored.py").write_text("nope\n", encoding="utf-8")
+
+    # 1. Default bundle excludes scratch/ completely.
+    raw_default, _ = pack_bundle(repo)
+    out_default = tmp_path / "out_default"
+    unpack_bundle(raw_default, out_default)
+    assert (out_default / "pkg" / "lib.py").exists()
+    assert not (out_default / "scratch").exists()
+
+    # 2. extra_includes adds scratch/probe_a (skipping __pycache__/safetensors/npy in dir walk)
+    #    PLUS explicit single-file tiny.npy and deduplicated pkg/lib.py.
+    raw_inc, _ = pack_bundle(
+        repo,
+        extra_includes=("scratch/probe_a", "scratch/probe_a/tiny.npy", "pkg/lib.py"),
+    )
+    out_inc = tmp_path / "out_inc"
+    unpack_bundle(raw_inc, out_inc)
+    assert (out_inc / "pkg" / "lib.py").read_text(encoding="utf-8") == "VALUE = 42\n"
+    assert (out_inc / "scratch" / "probe_a" / "run.py").read_text(encoding="utf-8") == "print('probe_a')\n"
+    assert (out_inc / "scratch" / "probe_a" / "tiny.npy").read_bytes() == b"NPYDATA"
+    assert not (out_inc / "scratch" / "probe_a" / "weights.safetensors").exists()
+    assert not (out_inc / "scratch" / "probe_a" / "__pycache__").exists()
+    assert not (out_inc / "scratch" / "other").exists()
+
+    # 3. Security & validation checks: traversal, absolute path, missing path, escaping symlink.
+    with pytest.raises(BundleSecurityError):
+        pack_bundle(repo, extra_includes=("../outside",))
+    with pytest.raises(BundleSecurityError):
+        pack_bundle(repo, extra_includes=("/etc/hosts",))
+    with pytest.raises(BundleSecurityError):
+        pack_bundle(repo, extra_includes=(".",))
+    with pytest.raises(ValidationError):
+        pack_bundle(repo, extra_includes=("scratch/does_not_exist.py",))
+
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret", encoding="utf-8")
+    os.symlink(str(outside), repo / "scratch" / "escape_dir")
+    with pytest.raises(BundleSecurityError):
+        pack_bundle(repo, extra_includes=("scratch/escape_dir/secret.txt",))
+    with pytest.raises(BundleSecurityError):
+        pack_bundle(repo, extra_includes=("scratch/escape_dir",))
+
+    # 4. CLI: --include without --sync bundle fails fast locally without connecting.
+    connect_calls = 0
+
+    def _fail_if_connected(*_a: Any, **_kw: Any) -> Any:
+        nonlocal connect_calls
+        connect_calls += 1
+        raise AssertionError("should not connect on invalid --include with --sync none")
+
+    monkeypatch.setattr(cli, "_connect_client", _fail_if_connected)
+    rc_bad = cli.main(["submit", "--include", "scratch/probe_a", "--", "echo", "hi"])
+    assert rc_bad != 0
+    assert connect_calls == 0
+    assert "--include requires --sync bundle" in capsys.readouterr().err
+
+    # 5. CLI: --sync bundle --include packs & uploads the included scratch script,
+    #    and status --why displays external_contender_summary.
+    uploaded_bundles: list[bytes] = []
+
+    class _FakeBundleClient:
+        def upload_bundle(self, data: bytes, *, sha256: str | None = None) -> dict[str, Any]:
+            uploaded_bundles.append(data)
+            return {"bundle_id": sha256 or "bnd-1"}
+
+        def submit_job(self, spec: Any) -> JobRecord:
+            return JobRecord(
+                job_id="job-inc-1",
+                spec=spec,
+                state=JobState.QUEUED,
+                created_at=10.0,
+                enqueued_at=10.0,
+            )
+
+        def status(self, **_kw: Any) -> ClusterStatus:
+            return ClusterStatus(
+                nodes=[
+                    NodeRecord(
+                        node_id="m4-pro",
+                        caps=NodeCapabilities(os="darwin", arch="arm64", chip_family="m4", mem_gb=48.0),
+                        telemetry=NodeTelemetry(
+                            external_contenders=1,
+                            external_contender_summary="window_server(pid=394,85%)",
+                        ),
+                    )
+                ],
+                queues=[],
+                jobs=[],
+                rankings=[],
+            )
+
+        def update_node(self, node_id: str, updates: dict[str, Any]) -> NodeRecord:
+            rec = NodeRecord(node_id=node_id, caps=NodeCapabilities())
+            rec.config.window_server_block_cpu_pct = float(
+                updates["window_server_block_cpu_pct"]
+            )
+            return rec
+
+    fake_client = _FakeBundleClient()
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_kw: fake_client)
+    rc_ok = cli.main(
+        [
+            "submit",
+            "--sync",
+            "bundle",
+            "--include",
+            "scratch/probe_a",
+            "--cwd",
+            str(repo),
+            "--",
+            "python3",
+            "scratch/probe_a/run.py",
+        ]
+    )
+    assert rc_ok == 0
+    _ = capsys.readouterr()
+    assert len(uploaded_bundles) == 1
+    out_cli = tmp_path / "out_cli"
+    unpack_bundle(uploaded_bundles[0], out_cli)
+    assert (out_cli / "scratch" / "probe_a" / "run.py").exists()
+    assert (out_cli / "pkg" / "lib.py").exists()
+
+    rc_st = cli.main(["status", "--why"])
+    assert rc_st == 0
+    st_out = capsys.readouterr().out
+    assert "external_contenders=1 (window_server(pid=394,85%))" in st_out
+
+    rc_ns = cli.main(
+        ["nodes", "set", "m4-pro", "--window-server-block-cpu-pct", "35", "--json"]
+    )
+    assert rc_ns == 0
+    assert json.loads(capsys.readouterr().out)["config"]["window_server_block_cpu_pct"] == 35.0
+
+
+def test_install_service_launchd_lan_privacy_warning_fs_jnfe(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-jnfe: launchd agent targeting RFC1918 or .local emits Local Network Privacy note on stderr; Tailscale/loopback/systemd stay silent."""
+    from fast_worker import cli
+
+    # 1. RFC1918 LAN IP on launchd agent -> warns on stderr, stdout stays valid plist XML.
+    rc1 = cli.main(
+        [
+            "install-service",
+            "--role",
+            "agent",
+            "--platform",
+            "launchd",
+            "--print",
+            "--coordinator",
+            "http://192.168.1.20:7842",
+        ]
+    )
+    assert rc1 == 0
+    c1 = capsys.readouterr()
+    assert "<plist" in c1.out
+    assert "Local Network Privacy" in c1.err
+    assert "Errno 65" in c1.err
+
+    # 2. mDNS .local host on launchd agent -> warns on stderr.
+    rc2 = cli.main(
+        [
+            "install-service",
+            "--role",
+            "agent",
+            "--platform",
+            "launchd",
+            "--print",
+            "--coordinator",
+            "http://example-mac.local:7842",
+        ]
+    )
+    assert rc2 == 0
+    assert "Local Network Privacy" in capsys.readouterr().err
+
+    # 3. Tailscale CGNAT (100.64.0.0/10), loopback, and systemd -> no warning!
+    for argv in (
+        ["install-service", "--role", "agent", "--platform", "launchd", "--print", "--coordinator", "http://100.88.12.34:7842"],
+        ["install-service", "--role", "agent", "--platform", "launchd", "--print", "--coordinator", "http://127.0.0.1:7842"],
+        ["install-service", "--role", "agent", "--platform", "systemd", "--print", "--coordinator", "http://192.168.1.20:7842"],
+    ):
+        assert cli.main(argv) == 0
+        assert "Local Network Privacy" not in capsys.readouterr().err
+
+
+def test_status_why_surfaces_mediaanalysisd_and_os_daemon_notice_fs_fvof() -> None:
+    """fs-fvof: status --why shows mediaanalysisd basename and explicit OS-daemon operator notice."""
+    from fast_worker import cli
+    from fast_worker.models import NodeCapabilities, NodeRecord, NodeTelemetry
+    from fast_worker.protocol import ClusterStatus
+
+    st_os_daemon = ClusterStatus(
+        nodes=[
+            NodeRecord(
+                node_id="m4-pro",
+                caps=NodeCapabilities(os="darwin", arch="arm64", chip_family="m4", mem_gb=48.0),
+                telemetry=NodeTelemetry(
+                    external_contenders=1,
+                    external_contender_summary="os_indexing_or_backup:mediaanalysisd(pid=43666,171%)",
+                ),
+            )
+        ],
+        queues=[],
+        jobs=[],
+        rankings=[],
+    )
+    rendered = cli._format_status_text(st_os_daemon, include_why=True)
+    assert "os_indexing_or_backup:mediaanalysisd(pid=43666,171%)" in rendered
+    assert "note=os_background_daemon_blocking_strict_bench" in rendered
+    assert "tune <job_id> --quiesce soft" in rendered
+
+    st_compute = ClusterStatus(
+        nodes=[
+            NodeRecord(
+                node_id="m4-pro",
+                caps=NodeCapabilities(os="darwin", arch="arm64", chip_family="m4", mem_gb=48.0),
+                telemetry=NodeTelemetry(
+                    external_contenders=1,
+                    external_contender_summary="compute_worker:python3.13(pid=27533,19%)",
+                ),
+            )
+        ],
+        queues=[],
+        jobs=[],
+        rankings=[],
+    )
+    rendered_compute = cli._format_status_text(st_compute, include_why=True)
+    assert "compute_worker:python3.13(pid=27533,19%)" in rendered_compute
+    assert "os_background_daemon_blocking_strict_bench" not in rendered_compute
+
+
+
+
+
