@@ -8,9 +8,11 @@ description: >-
   proofs, eliminating `sorry` obligations, or verifying software/algorithm
   specifications; (3) autoformalizing papers, theorems, or specs into Lean 4
   without semantic drift or vacuous proofs; (4) auditing candidate proofs for
-  hidden errors, justification gaps, reward hacking, or statement weakening; or
+  hidden errors, justification gaps, reward hacking, or statement weakening;
   (5) designing, evaluating, or post-training LLM theorem-proving agents,
-  verifiers, test-time scaling loops, and RLVR pipelines.
+  verifiers, test-time scaling loops, and RLVR pipelines; or (6) drafting,
+  structuring, or auditing publication-grade math, information-theory, or
+  ML-theory/systems manuscripts and LaTeX preprints from verified proofs.
 ---
 
 # Frontier Math Prover & Proof Completion Engine
@@ -87,6 +89,15 @@ faithful proof.
    remaining obligations, or an honest failure instead of bluffing
    ([Aletheia](https://arxiv.org/abs/2602.10177);
    [First Proof Sprint](https://arxiv.org/abs/2602.13587)).
+8. **Separate Eternal Statements From Verification Receipts.** Never bury timeless
+   mathematics inside solver parameters, Wave/NDJSON logs, or referee tallies.
+   Across top-cited math and ML/systems papers ([Cohn et al. 2022](https://arxiv.org/abs/1902.05438);
+   [Agrell & Allen 2023](https://arxiv.org/abs/2202.09605);
+   [FlashAttention](https://arxiv.org/abs/2205.14135);
+   [Conformal Risk Control](https://arxiv.org/abs/2208.02814)), abstracts obey
+   arXiv's hard 1,920-character cap (`140–225w`, single 5-move paragraph), theorem
+   blocks stay pure math (`30–90w`), and all Lean 4 / interval / exact-CVP
+   receipts live in a dedicated 3-tier Verification Table or Appendix.
 
 ---
 
@@ -104,6 +115,7 @@ line or spawning subagents:
 | **Paper / Textbook / Algorithm Autoformalization** | **Proof-Obligation-Driven Construction** (`ProofLoom` / `PaperFormalizer` / `Paper2Lean` / `AIProver`): extract item DAG → verify statements first → prove in waves → Signature Contracts on any model edit | [autoformalization-and-soundness-audits.md](references/autoformalization-and-soundness-audits.md) | 4-layer audit (kernel, vacuity, numerical, comment-stripped back-translation) |
 | **Open Conjectures / Stuck Frontier Problems** | **Bottom-Up Conjecture Pool & Variant Exploration** (`Seed-Prover` Heavy / `AlphaProof` TTRL / `AI co-mathematician`): small-$n$ computational probes, property enumeration, easier variants → shared Lemma Pool/Wiki | [formal-lean-proving-and-harnesses.md](references/formal-lean-proving-and-harnesses.md) | Verified disproof/counterexample, proved intermediate lemmas, or full proof |
 | **Training / Evolving Prover Models or Verifiers** | **Anti-Hack RLVR + Harness Co-Evolution** (`MaxProof` 4-layer verifier + `CISPO`, `DeepSeekMath-V2` meta-verifier, `LeanPRM`, `STP`, `Seed-Prover 1.5`, `AIProver` `HarnessEvolve`) | [training-rl-and-dead-ends-registry.md](references/training-rl-and-dead-ends-registry.md) | Held-out OOD pass@k + reward-hacking dashboard + semantic audit |
+| **Drafting / Polishing Research Manuscript (Math/IT or ML Theory+Systems)** | **Track A (Math/IT) / Track B (ML/Systems) Playbook & Bundled Templates** (`assets/templates/`, 5-move abstract, Page 1–2 Hero Figure, eternal theorems, 3-tier verification separation) | [manuscript-style-and-templates.md](references/manuscript-style-and-templates.md) | `scripts/check_manuscript_style.py --strict` + `<= 1,920`-char abstract + clean offline TeX build |
 
 ---
 
@@ -256,14 +268,21 @@ Run the applicable verification stack:
      (e.g., 3–5 passes, `Huang & Yang`) or **pairwise tournament selection** over
      top candidates (`MaxProof`, `Nemotron IMO`).
 
-### Phase 6: Package Verified Artifacts & Harvest Reusable Knowledge
+### Phase 6: Package Verified Artifacts, Polish Manuscripts & Harvest Reusable Knowledge
 1. **Emit an honest Proof Status Certificate & Explicit Scope Card:**
    - Explicitly separate **Mathematical Status** (`Complete`, `Conditional`,
      `Partial — Verified Lemmas Only`, `Refuted with Counterexample`, or
      `Unsolved`) from **Verification Status** (which mechanical and semantic
      gates passed/failed).
    - For formalized or publication-bound results, attach an explicit **Formalization Scope Card** (and `formalization.yaml` `v0.4` metadata where applicable) naming *both* every theorem formally verified and every claim/uniqueness condition that remains *outside* the formal artifact.
-2. **Curate reusable lemmas & upstream quality (optional on multi-problem or Mathlib repos):**
+2. **Apply Top-Cited Manuscript Structure & Style Hygiene (for paper drafts and arXiv preprints):**
+   - Start from the bundled arXiv-safe & offline-compilable templates under `assets/templates/` (`track-a-math-it/` for *IEEE TIT* / *DCG* / pure math; `track-b-ml-systems/` for *NeurIPS* / *ICML* / *ICLR* / *MLSys* / *SIGIR*) and follow [references/manuscript-style-and-templates.md](references/manuscript-style-and-templates.md).
+   - Enforce the **Five Publication Gates**: (i) `<= 14`-word title and single-paragraph 5-move abstract strictly `<= 1,920` raw characters (`140–225w`, zero micro-receipts); (ii) eternal `30–90w` `\begin{theorem}` statements isolating Lean 4, outward-rounded interval, and exact-CVP evidence into a 3-tier **Verification Hierarchy Table** or Appendix; (iii) Page 1–2 **Hero Figure 1** (mandatory on Track B, recommended on Track A) using the Okabe–Ito palette and takeaway-first captions; (iv) compact **Notation Table** + numbered algorithm block (`fsalgorithm`) for Track B methods/kernels, with 1-paragraph proof sketches in main text and full proofs in Appendix; and (v) an explicit **Honest Negative Boundaries** subsection + end-of-paper **AI-Assistance Disclosure**.
+   - Run the deterministic pure-stdlib style auditor before publishing:
+     ```bash
+     python3 -S -B scripts/check_manuscript_style.py --track auto [--strict] <main.tex>
+     ```
+3. **Curate reusable lemmas & upstream quality (optional on multi-problem or Mathlib repos):**
    - Extract generally useful verified helper lemmas with exact Lean signatures,
      imports, and mathematical summaries into a local lemma library / wiki so
      subsequent tasks compound instead of re-proving foundations
@@ -292,6 +311,7 @@ Run the applicable verification stack:
 | **Logically sound theorem passes all referees yet fails completely at target scales** | Quantitative vacuity (e.g., uniform Euclidean ball encloses a norm singularity, or asymptotic redundancy threshold exceeds real bit budgets) | Evaluate every constant and remainder numerically at real operating parameters; run cross-model Optimistic Challenger review | Replace uniform-ball smoothness bounds with chord/geodesic or smoothness-free inequalities; explicitly report finite-$n$ tightness ratios |
 | **Applied-math / ML-theory theorem validated on synthetic models fails in production** | Synthetic surrogates hide real-world cliffs (e.g., 1-ULP low-precision tie plateaus, sub-additive multi-layer cascades, or hardware cache inversions) | Falsify directly on real trained checkpoints / target hardware via paired `ABBA` trials (`/mad-scientist`) | Scope the math theorem strictly to its proved hypotheses; issue honest `KILL` receipts for unverified synthetic extrapolations |
 | **RL-trained proof generator scores rise while real proof quality drops** | Single-judge verifier hacking: length bloat, template lock-in, semantic shortcuts ([MaxProof §2.5](https://arxiv.org/abs/2606.13473)) | Plot proof length, template rate, opener drift, and blind OOD grading | Deploy 4-layer defense-in-depth verifier (bad-case filter, normalizer, multi-judge, pessimistic-min) + meta-verification |
+| **Verified manuscript reads like a dense receipt ledger, exceeds arXiv's 1,920-char abstract cap, or buries theorems in solver parameters** | Multi-wave verification/Lean/NDJSON receipts accreted into Abstract and `\begin{theorem}`; missing Hero Figure 1, Notation Table, or main-vs-Appendix split | Run `python3 -S -B scripts/check_manuscript_style.py --strict <main.tex>` | Rewrite abstract to `<= 1,850` chars (5-move arc), keep `\begin{theorem}` to `30–90w` pure math, isolate Lean/IV/CVP evidence in a 3-tier Verification Table + Appendix, and add a Page 1–2 Hero Figure ([manuscript-style-and-templates.md](references/manuscript-style-and-templates.md)) |
 
 ---
 
@@ -316,14 +336,23 @@ Load only the reference file matching your active task:
   [references/training-rl-and-dead-ends-registry.md](references/training-rl-and-dead-ends-registry.md)
   when designing or auditing math/prover training pipelines, checking the 28
   refuted dead ends, or looking up primary arXiv/OpenAlex citations.
+- **Manuscript Style Guide, LaTeX Templates & Worked Examples:** Read
+  [references/manuscript-style-and-templates.md](references/manuscript-style-and-templates.md)
+  when drafting, restructuring, or polishing a research paper from verified
+  proofs (Track A Math/IT and Track B ML Theory+Systems playbooks calibrated
+  from 51 top-cited OpenAlex/arXiv papers, verbatim exemplar dissections,
+  Before→After rewrites, bundled templates in `assets/templates/`, and
+  `scripts/check_manuscript_style.py`).
 - **Repository-Local Research & Architecture Math Docs (When Present):**
   In repositories that maintain `research/MATH_SYNTHESIS.md`,
-  `research/ARCHITECTURE_MATH.md`, and `research/README.md`, read
-  `research/MATH_SYNTHESIS.md` first during Phase 1 triage (for already-proved
-  theorems, zero-float verifier entry points, resolved vs. still-open
-  conjectures, and empirically falsified applied-math boundaries) and consult
-  `research/ARCHITECTURE_MATH.md` whenever mapping proofs onto step-by-step
-  production equations and exact `file:line` code seams.
+  `research/ARCHITECTURE_MATH.md`, `research/style-guide/`, and
+  `research/README.md`, read `research/MATH_SYNTHESIS.md` first during Phase 1
+  triage (for already-proved theorems, zero-float verifier entry points,
+  resolved vs. still-open conjectures, and empirically falsified applied-math
+  boundaries), consult `research/ARCHITECTURE_MATH.md` whenever mapping proofs
+  onto step-by-step production equations and exact `file:line` code seams, and
+  consult `research/style-guide/{STYLE_GUIDE.md,EXAMPLES.md}` for repo-specific
+  paper rewrites and compiled template PDFs.
 
 ---
 

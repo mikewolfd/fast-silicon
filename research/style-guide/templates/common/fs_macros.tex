@@ -1,0 +1,90 @@
+% ============================================================================
+% fs_macros.tex — Shared arXiv-safe & offline-Tectonic-safe semantic macros
+% Required packages in main.tex (100% locally cached & lint_latex.py allowlisted):
+%   amsmath, amssymb, amsthm, mathtools, booktabs, enumitem, xcolor, hyperref
+% ============================================================================
+
+% --- Okabe-Ito Colorblind-Safe Palette (Unified across figures & tables) ----
+\definecolor{fsBlue}{HTML}{0072B2}       % Primary accent / Ours
+\definecolor{fsVermillion}{HTML}{D55E00} % Wall / Failure / Impossibility
+\definecolor{fsGreen}{HTML}{009E73}      % Secondary baseline / Verified pass
+\definecolor{fsAmber}{HTML}{E69F00}      % Caution / Phase boundary
+\definecolor{fsPurple}{HTML}{CC79A7}     % Auxiliary family
+\definecolor{fsGray}{HTML}{6E6E6E}       % Muted / Infeasible / Oracle rows
+\definecolor{fsHighlight}{HTML}{EEF5FC}  % Soft tint (with colortbl if loaded)
+\definecolor{fsComment}{HTML}{1B5E8A}    % Algorithm inline comment color
+
+% --- Table & Inline Semantics (SmoothQuant / AWQ / QuaRot conventions) ------
+% If colortbl is loaded (e.g. TeX Live / arXiv), you may also use \rowcolor{fsHighlight}.
+\newcommand{\textgray}[1]{\textcolor{fsGray}{#1}}
+\newcommand{\ours}[1]{\textcolor{fsBlue}{\textbf{#1}}}
+\newcommand{\best}[1]{\textbf{#1}}
+\newcommand{\second}[1]{\underline{#1}}
+\newcommand{\algcomment}[1]{\hfill{\footnotesize\ttfamily\textcolor{fsComment}{// #1}}}
+\newcommand{\algkw}[1]{\textbf{#1}}
+
+% --- Unified Mathematical Shorthand -----------------------------------------
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\Q}{\mathbb{Q}}
+\newcommand{\C}{\mathbb{C}}
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\E}{\mathbb{E}}
+\renewcommand{\P}{\mathbb{P}}
+
+\newcommand{\calA}{\mathcal{A}}
+\newcommand{\calB}{\mathcal{B}}
+\newcommand{\calC}{\mathcal{C}}
+\newcommand{\calD}{\mathcal{D}}
+\newcommand{\calE}{\mathcal{E}}
+\newcommand{\calH}{\mathcal{H}}
+\newcommand{\calK}{\mathcal{K}}
+\newcommand{\calL}{\mathcal{L}}
+\newcommand{\calN}{\mathcal{N}}
+\newcommand{\calO}{\mathcal{O}}
+\newcommand{\calP}{\mathcal{P}}
+\newcommand{\calQ}{\mathcal{Q}}
+\newcommand{\calV}{\mathcal{V}}
+\newcommand{\calX}{\mathcal{X}}
+
+\DeclareMathOperator{\Vol}{Vol}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\diag}{diag}
+\DeclareMathOperator{\dist}{dist}
+\DeclareMathOperator{\conv}{conv}
+\DeclareMathOperator{\Aut}{Aut}
+\DeclareMathOperator{\Stab}{Stab}
+\DeclareMathOperator{\Sym}{Sym}
+\DeclareMathOperator{\SL}{SL}
+\DeclareMathOperator{\SO}{SO}
+\DeclareMathOperator{\GL}{GL}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator{\sgn}{sgn}
+\DeclareMathOperator{\DKL}{D_{\mathrm{KL}}}
+\DeclareMathOperator{\softmax}{softmax}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+
+% --- Standard Proof-Sketch Environment (for Track B main text) --------------
+\newenvironment{proofsketch}{%
+  \par\noindent\textit{Proof sketch.}\ \ignorespaces
+}{%
+  \hfill$\square$\par\medskip
+}
+
+% --- Zero-Dependency Algorithm Box (booktabs + enumitem; no extra .sty) -----
+\newcounter{fsalg}
+\newenvironment{fsalgorithm}[1]{%
+  \refstepcounter{fsalg}%
+  \begin{figure}[t]%
+  \centering
+  \noindent\rule{\linewidth}{0.9pt}\par\vspace{2pt}%
+  \noindent\textbf{Algorithm~\thefsalg:} #1\par\vspace{2pt}%
+  \noindent\rule{\linewidth}{0.4pt}\par\vspace{3pt}%
+  \begin{minipage}{\linewidth}%
+}{%
+  \end{minipage}\par\vspace{3pt}%
+  \noindent\rule{\linewidth}{0.9pt}%
+  \end{figure}%
+}

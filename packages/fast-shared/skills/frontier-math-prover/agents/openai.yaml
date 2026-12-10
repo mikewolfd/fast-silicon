@@ -1,4 +1,4 @@
 interface:
   display_name: "Frontier Math Prover"
-  short_description: "Frontier LLM math proving, Lean completion, and proof audits"
-  default_prompt: "Use $frontier-math-prover to solve or formally complete this mathematical proof with verified rigor."
+  short_description: "Frontier math proving, Lean audits, and publication-grade manuscripts"
+  default_prompt: "Use $frontier-math-prover to solve, formally verify, or package this mathematical proof into a publication-grade manuscript."

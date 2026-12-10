@@ -7,6 +7,7 @@ Self-contained manuscripts, formal proofs, zero-dependency verification artifact
 **Cross-Paper & Production Synthesis:**
 - [MATH_SYNTHESIS.md](MATH_SYNTHESIS.md) — Executive theorem-to-code ledger mapping Papers 1–7 and 12 mathematical pillars onto `fast-silicon` production kernels, hardware-verified `KILL` boundaries, `B > 8` batching traps, and open conjectures.
 - [ARCHITECTURE_MATH.md](ARCHITECTURE_MATH.md) — Step-by-step equation-by-equation mathematical breakdown of all 6 core production architecture families (`fast-qwen4`, `fast-qwen3`, `fast-gemma4`, `fast-ocr`, Embeddings / `.vpack v3`, and `fast-decision-models`), with exact `file:line` citations, proofs, conditional scaling laws, and known breakpoints.
+- [style-guide/](style-guide/README.md) — Empirical research style guide ([`STYLE_GUIDE.md`](style-guide/STYLE_GUIDE.md)), annotated exemplar dissections and Before→After rewrites ([`EXAMPLES.md`](style-guide/EXAMPLES.md)), and ready-to-compile Track A (Math/IT) & Track B (ML/Systems) LaTeX templates benchmarked against 51 top-cited OpenAlex/arXiv papers.
 
 ---
 

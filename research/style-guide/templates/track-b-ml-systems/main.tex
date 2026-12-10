@@ -1,0 +1,306 @@
+% ============================================================================
+% Track B Template — ML Theory + Hardware Systems (NeurIPS/ICML/ICLR/MLSys/SIGIR)
+% 100% arXiv-safe & offline-Tectonic-safe two-column preprint layout.
+% Target main-body budget: 8-10 pages (~5,500-7,500 words) + unlimited Appendix.
+% ============================================================================
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.72in,columnsep=0.24in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[authoryear,round]{natbib}
+\PassOptionsToPackage{hyphens}{url}
+\usepackage[colorlinks=true,linkcolor=fsBlue,citecolor=fsBlue,urlcolor=fsBlue]{hyperref}
+
+\input{../common/fs_macros}
+
+% Prevent stretched justification in narrow two-column section titles
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}{-3.0ex \@plus -1ex \@minus -.2ex}{1.5ex \@plus .2ex}{\normalfont\large\bfseries\raggedright}}
+\makeatother
+
+% --- Theorem Environments (Keep main-text theorems 30-80 words; proofs -> App.)
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+% --- Method Name Macro (FlashAttention / SmoothQuant / ColBERT pattern) -----
+\newcommand{\sys}{\textsc{ConeDeflate}}
+
+% --- Title: 6-12 words; punchy thesis hook + scoped subtitle ----------------
+\title{\large\bfseries Keys Aren't Spheres:\\Geometry-Aware 1-Bit Compression for Long-Context Attention}
+
+\author{
+  First Author\thanks{Affiliation, City, Country. Email: \texttt{author@example.org}. Code, kernels, and Lean~4 artifacts: \url{https://github.com/example/repo}.}
+}
+\date{}
+
+\begin{document}
+\maketitle
+
+% --- Abstract: 160-225 words, STRICTLY <= 1,850 chars (arXiv limit 1,920) ---
+% 5-Move Arc: (1) Bottleneck -> (2) Why naive fails -> (3) Italicized core
+% principle -> (4) 3 headline results -> (5) 1-sentence code/proof release.
+\begin{abstract}
+Long-context Transformer decoding is bottlenecked by key--value (KV) cache bandwidth, yet naive 1-bit key quantization collapses retrieval accuracy by treating strongly anisotropic attention keys as uniform spheres.
+We show that post-RoPE attention keys lie on varying-radius multiplicative cones whose axial variance survives additive mean-centering and inflates 1-bit collision errors exponentially.
+We propose \sys{}, a training-free, zero-calibration compression method based on \emph{causal rank-1 cone deflation}: peeling each key's dominant directional projection into a single 8-bit scalar before Haar-rotated 1-bit hashing packs every key into one aligned 32-byte cache line ($8{\times}$--$16{\times}$ compression).
+Paired with a register-fused Metal scoring and exact histogram top-$k$ kernel, \sys{} eliminates out-of-memory crashes through 128K context on unified-memory Apple Silicon, accelerates end-to-end 32K decoding by up to $1.30{\times}$ ($4.5{\times}$--$15.7{\times}$ attention speedup), and retains $100\%$ long-context needle retrieval across \texttt{Llama-3.1}, \texttt{Qwen3.5}, and \texttt{Qwen4}.
+All geometric theorems are formally verified in pure-kernel Lean~4, and kernels and benchmarks are publicly released.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+% ============================================================================
+
+Autoregressive inference at $64\text{K}$--$128\text{K}$ context lengths is strictly memory-bandwidth bound~\citep{dao2022flashattention,hooper2024kvquant}.
+Streaming full-precision KV caches saturates unified memory even at batch size one, motivating sub-4-bit KV quantization~\citep{liu2024kivi,hooper2024kvquant,zandieh2026turboquant}.
+In principle, 1-bit key sketches pack an entire $D \in \{128, 256\}$ key vector into a single $32$-byte cache line scored via native bitwise \texttt{XOR+popcount}~\citep{gao2024rabitq}.
+In practice, naive 1-bit hashing collapses on associative long-context recall because post-RoPE~\citep{su2024roformer} keys concentrate tightly around a moving directional cone with varying vector norms~\citep{xiao2024streamingllm}.
+
+% --- MANDATORY Page 1-2 Dual-Panel Hero Figure 1 ----------------------------
+% Left: Mechanism schematic | Right: Headline Pareto / Speedup plot
+\begin{figure*}[t]
+  \centering
+  \begin{minipage}[c]{0.48\textwidth}
+    \centering
+    \begin{tikzpicture}[
+      box/.style={draw=fsBlue!80, fill=fsHighlight, rounded corners=2pt, minimum height=0.68cm, minimum width=2.15cm, font=\footnotesize, align=center},
+      bad/.style={draw=fsVermillion!85, fill=fsVermillion!10, rounded corners=2pt, minimum height=0.68cm, minimum width=2.15cm, font=\footnotesize, align=center},
+      arr/.style={->, thick, >=stealth, draw=fsBlue!80}
+    ]
+      \node[bad] (raw) at (0, 1.35) {Raw Key $k_t$\\{\scriptsize Anisotropic cone}};
+      \node[box] (defl) at (2.85, 1.35) {Rank-1 Deflate\\{\scriptsize Peel $a_t = \langle k_t, e_0^\star\rangle$}};
+      \node[box] (pack) at (5.7, 1.35) {32\,B Cache Line\\{\scriptsize FP8 $a_t$ + 1-bit Haar}};
+      \node[box] (kern) at (2.85, 0.0) {Fused Metal Kernel\\{\scriptsize Bitwise \texttt{popcount} + Exact Hist Top-$k$}};
+      \draw[arr] (raw) -- (defl);
+      \draw[arr] (defl) -- (pack);
+      \draw[arr] (pack) |- (kern);
+      \node[font=\scriptsize, text=fsGray] at (2.85, -0.72) {\textbf{(a)} Zero-calibration $8{\times}$--$16{\times}$ key compression pipeline};
+    \end{tikzpicture}
+  \end{minipage}
+  \hfill
+  \begin{minipage}[c]{0.48\textwidth}
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        width=0.96\linewidth,
+        height=3.6cm,
+        xlabel={Attention Latency Speedup vs.\ BF16 ($\times$, $\uparrow$)},
+        ylabel={128K Recall@64 (\%, $\uparrow$)},
+        xmin=0.5, xmax=16.5,
+        ymin=0, ymax=108,
+        grid=both,
+        grid style={line width=0.2pt, draw=gray!25},
+        axis lines=left,
+        tick label style={font=\scriptsize},
+        label style={font=\scriptsize},
+        legend style={font=\scriptsize, at={(0.98,0.12)}, anchor=south east, draw=gray!40, fill=white}
+      ]
+        \addplot[only marks, mark=square*, mark size=2.4pt, fsGray] coordinates {(1.0, 100.0)};
+        \addlegendentry{BF16 (OOM@128K)}
+        \addplot[only marks, mark=triangle*, mark size=2.8pt, fsVermillion] coordinates {(11.2, 0.5) (7.8, 84.4)};
+        \addlegendentry{Naive 1-bit / Centered}
+        \addplot[only marks, mark=*, mark size=2.8pt, fsBlue] coordinates {(4.5, 100.0) (12.1, 100.0) (15.7, 100.0)};
+        \addlegendentry{\sys{} (Ours, 32\,B)}
+      \end{axis}
+    \end{tikzpicture}
+  \end{minipage}
+  \caption{\textbf{\sys{} resolves the 1-bit KV-cache accuracy--bandwidth trade-off (template schematic).} \textbf{Left:} Stripping the dominant cone axis $e_0^\star$ into one FP8 scalar before Haar-rotated 1-bit hashing eliminates axial variance blow-up inside one aligned $32$-byte cache line. \textbf{Right:} Across $128\text{K}$ keys, naive 1-bit hashing collapses to $0.5\%$ recall, whereas \sys{} preserves $100\%$ exact recall at $4.5{\times}$--$15.7{\times}$ attention speedup with zero OOM.}
+  \label{fig:hero}
+\end{figure*}
+
+\paragraph{Contributions.}
+We resolve both the geometric failure mode and the GPU selection bottleneck (Figure~\ref{fig:hero}):
+\begin{enumerate}[leftmargin=*,itemsep=1pt,topsep=2pt]
+  \item \textbf{Geometric Diagnosis \& Deflation Theory (Section~\ref{sec:method}):} We prove that varying-radius cones leave a $1 + \kappa^2(1 - \bar{r}^2/\E[r^2])$ variance floor under additive centering (Theorem~\ref{thm:cone}) and eliminate it via causal rank-1 cone deflation at zero extra memory.
+  \item \textbf{Bandwidth-Optimal Fused Metal Kernel (Section~\ref{sec:systems}):} We pair single-line $32$-byte bitwise scoring (Algorithm~\ref{alg:deflate}) with an exact 11-bit histogram top-$k$ selector, eliminating \texttt{argpartition} stalls.
+  \item \textbf{Cross-Architecture Validation \& Honest Boundaries (Section~\ref{sec:experiments}):} Across three LLM families and two Apple Silicon tiers, \sys{} matches full-precision retrieval at $8{\times}$--$16{\times}$ lower key memory, while clearly documenting two negative regimes where deflation yields no gain.
+\end{enumerate}
+
+% ============================================================================
+\section{Background and Failure Diagnosis}
+\label{sec:background}
+% ============================================================================
+
+Table~\ref{tab:notations} defines all symbols used in our analysis.
+Existing post-training quantization methods~\citep{frantar2023gptq,xiao2023smoothquant,lin2024awq,ashkboos2024quarot} flatten outliers across weights and activations, but online KV keys exhibit two distinct anisotropies: a pre-RoPE static bias and a post-RoPE varying-radius cone.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Summary of notation} (modeled on~\citet{gao2024rabitq}).}
+  \label{tab:notations}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lp{0.62\linewidth}@{}}
+    \toprule
+    \textbf{Symbol} & \textbf{Definition} \\
+    \midrule
+    $d,\; N$ & Head dimension ($d \in \{128, 256\}$) and KV sequence length. \\
+    $q,\; k_t \in \R^d$ & Query vector and cached key at token position $t \in [N]$. \\
+    $e_0^\star \in S^{d-1}$ & Causal query-weighted unit cone axis. \\
+    $a_t,\; u_t$ & Axial coordinate $\langle k_t - \mu, e_0^\star\rangle$ and orthogonal residual. \\
+    $R \in O(d{-}1)$ & Fixed Haar-orthogonal rotation applied to residual $u_t$. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Theory and Method: \sys{}}
+\label{sec:method}
+% ============================================================================
+
+When keys follow a multiplicative cone $k_t = r_t (\kappa\hat{\mu} + v_t)/\sqrt{\kappa^2 + 1}$ with random radius $r_t > 0$ and orthogonal isotropic unit vector $v_t \perp \hat{\mu}$, any fixed additive offset leaves a strictly positive axial variance floor.
+Peeling the rank-1 projection $a_t = \langle k_t - \mu, e_0^\star\rangle$ before orthogonal rotation restores isotropy on the $(d-1)$-dimensional residual.
+
+% --- Clean 50-word Theorem Statement + 1-paragraph Proof Sketch -------------
+\begin{theorem}[Cone Variance Blow-Up and Rank-1 Deflation]
+  \label{thm:cone}
+  Let $k_t = r_t(\kappa\hat{\mu} + v_t)/\sqrt{\kappa^2 + 1}$ with independent $r_t > 0$ and $\E[v_t] = 0$, $\E[v_t v_t^\top] = \frac{1}{d-1}P_{\hat{\mu}^\perp}$.
+  Then for any static offset $\mu \in \R^d$, the post-centering axial-to-transverse variance ratio satisfies
+  \begin{equation}
+    \label{eq:blowup}
+    \frac{\E[\langle k_t - \mu, \hat{\mu}\rangle^2]}{\E[\|P_{\hat{\mu}^\perp}(k_t - \mu)\|_2^2]/(d-1)}
+    \;\ge\; (d-1)\,\kappa^2\!\left(1 - \frac{\displaystyle\E[r_t]^2}{\displaystyle\E[r_t^2]}\right).
+  \end{equation}
+  Conversely, storing $a_t = \langle k_t, \hat{\mu}\rangle$ explicitly removes the axial term identically and reduces 1-bit inner-product MSE by a factor of $1 + \kappa^2(1 - \E[r_t]^2/\E[r_t^2])$.
+\end{theorem}
+
+\begin{proofsketch}
+  Expanding $k_t - \mu$ orthogonally along $\hat{\mu}$ and $\hat{\mu}^\perp$ shows that $\E[\langle k_t - \mu, \hat{\mu}\rangle^2]$ is minimized at $\langle \mu, \hat{\mu}\rangle = \frac{\kappa}{\sqrt{\kappa^2+1}}\E[r_t]$, leaving irreducible variance proportional to $\kappa^2\Var(r_t)$.
+  Separating $a_t$ places the entire residual inside the isotropic subspace $\hat{\mu}^\perp$, matching the optimal unbiased 1-bit estimator of~\citet{gao2024rabitq}.
+  See Appendix~\ref{app:proofs} for the complete proof.
+\end{proofsketch}
+
+% --- Crisp Zero-Dependency Algorithm Box with Blue Inline Comments ----------
+\begin{fsalgorithm}{\sys{} Online Key Encoding and Scoring}\label{alg:deflate}
+  \noindent\algkw{Require:} Key $k_t \in \R^d$, axis $e_0^\star$, orthogonal matrix $R \in O(d{-}1)$.\\
+  \algkw{Ensure:} Packed 32-byte record $(a_t^{\mathrm{fp8}}, w_t^{\mathrm{ufp8}}, b_t \in \{0,1\}^{240})$.
+  \begin{enumerate}[label=\arabic*:,leftmargin=1.6em,itemsep=1pt,topsep=3pt]
+    \item $a_t \gets \langle k_t, e_0^\star \rangle$ \algcomment{Peel cone axis (1 dot)}
+    \item $u_t \gets k_t - a_t e_0^\star$ \algcomment{Residual in $(e_0^\star)^\perp$}
+    \item $w_t \gets \|u_t\|_2$; \ $b_t \gets \mathbf{1}[R u_t \ge 0]$ \algcomment{240-bit Haar code}
+    \item Pack $(Q_{\mathrm{FP8}}(a_t), Q_{\mathrm{UFP8}}(w_t), b_t)$ \algcomment{32.0\,B line}
+    \item \algkw{Score:} $\hat{s}_t \gets a_t \langle q, e_0^\star\rangle + w_t \|q_\perp\|_2 \widehat{\cos}(q_\perp, b_t)$
+  \end{enumerate}
+\end{fsalgorithm}
+
+% ============================================================================
+\section{Hardware Systems Architecture}
+\label{sec:systems}
+% ============================================================================
+
+Each encoded key fits inside a single aligned $32$-byte vector register (\texttt{ulong4}), eliminating unaligned memory transactions.
+During autoregressive decoding, one threadgroup streams compressed keys directly from unified memory into on-chip registers, computes exact 11-bit histogram thresholds in threadgroup SRAM without invoking global \texttt{argpartition}, and gathers only the surviving top-$k$ dense value blocks.
+
+% ============================================================================
+\section{Experiments}
+\label{sec:experiments}
+% ============================================================================
+
+\paragraph{Setup.}
+We evaluate across three model families (\texttt{Llama-3.1-8B}, \texttt{Qwen3.5-4B}, \texttt{Qwen4-35B-A3B}) on long-context needle retrieval and multi-query associative recall, comparing against dense \texttt{BF16}, \texttt{KIVI}~\citep{liu2024kivi}, \texttt{KVQuant}~\citep{hooper2024kvquant}, and uncalibrated 1-bit baselines on Apple M4 Pro ($48\,\mathrm{GiB}$) and Base M5 ($24\,\mathrm{GiB}$).
+
+% --- SmoothQuant/AWQ-Style Main Table (\textgray + \ours + bold/underline) --
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{End-to-end 128K retrieval retention and decode speedup on unified-memory Apple Silicon (illustrative template numbers).} \sys{} preserves full-precision retrieval while compressing key memory $8{\times}$--$16{\times}$ and eliminating OOM crashes. Rows in \textgray{gray} exceed 24\,GiB UMA or lack hardware-compatible bitwise scoring. \best{Bold} denotes best compressed result; \second{underline} denotes second-best.}
+  \label{tab:main-results}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lccccc@{}}
+    \toprule
+    \textbf{Method} & \textbf{Footprint} & \textbf{128K R@64 ($\uparrow$)} & \textbf{MQAR ($\uparrow$)} & \textbf{Speedup ($\uparrow$)} & \textbf{Swap ($\downarrow$)} \\
+    \midrule
+    \textgray{Dense BF16 (Oracle)} & \textgray{512\,B} & \textgray{100.0\%} & \textgray{100.0\%} & \textgray{$1.00{\times}$} & \textgray{OOM} \\
+    \midrule
+    GW 1-Bit (Uncentered) & 32\,B & 0.5\% $\pm$ 0.2\% & 4.1\% & \second{$11.2{\times}$} & 0\,MiB \\
+    Centered 1-Bit (\texttt{RaBitQ}~\citep{gao2024rabitq}) & 32\,B & \second{84.4\% $\pm$ 0.9\%} & \second{88.2\%} & $7.8{\times}$ & 0\,MiB \\
+    \ours{\sys{} (Ours)} & \ours{32\,B} & \ours{100.0\% $\pm$ 0.0\%} & \ours{100.0\%} & \ours{$15.7{\times}$} & \ours{0\,MiB} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\paragraph{Main Results and Ablations.}
+Table~\ref{tab:main-results} shows that causal cone deflation closes the entire $15.6\,\mathrm{pp}$ recall gap of centered 1-bit hashing while doubling throughput via register-fused histogram selection.
+Per-component ablations isolating cone deflation, pre-RoPE carrier removal, and histogram top-$k$ appear in Appendix~\ref{app:ablations}.
+
+% ============================================================================
+\section{Related Work, Honest Boundaries, and Conclusion}
+\label{sec:conclusion}
+% ============================================================================
+
+\paragraph{Related Work.}
+Weight-only and rotation-based PTQ~\citep{frantar2023gptq,xiao2023smoothquant,lin2024awq,ashkboos2024quarot} reduce static parameter footprints, while KV-cache methods~\citep{liu2024kivi,hooper2024kvquant,zandieh2026turboquant} and multi-vector retrieval indexes~\citep{khattab2020colbert,gao2024rabitq} target dynamic vector streams.
+\sys{} is orthogonal to weight PTQ and composes directly with rotated KV caches.
+
+\paragraph{Honest Negative Boundaries.}
+Two regimes bound the scope of cone deflation:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Isotropic L2-normalized embeddings:} Dense retrieval embeddings already exhibit $<1\%$ residual axial concentration after mean-centering; cone deflation offers no benefit there.
+  \item \textbf{Short contexts ($N < 8\text{K}$):} Kernel launch overhead outweighs bandwidth savings; dense FlashAttention remains optimal below $8\text{K}$ tokens.
+\end{enumerate}
+
+\paragraph{Conclusion.}
+Accounting for the multiplicative cone geometry of attention keys unlocks lossless $32$-byte 1-bit KV attention without retraining, turning long-context memory walls into practical speedups on unified-memory accelerators.
+
+\section*{Acknowledgments and AI-Assistance Disclosure}
+Replace with acknowledgments and AI-assistance disclosure.
+
+\setlength{\bibsep}{2pt}
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+% ============================================================================
+\clearpage
+\appendix
+\section{Complete Self-Contained Proofs}
+\label{app:proofs}
+% ============================================================================
+
+\begin{proof}[Proof of Theorem~\ref{thm:cone}]
+  Let $c := \langle \mu, \hat{\mu}\rangle$. By orthogonality of $\hat{\mu}$ and $v_t \in \hat{\mu}^\perp$ with $\E[v_t] = 0$,
+  \[
+    \E[\langle k_t - \mu, \hat{\mu}\rangle^2]
+    = \E\!\left[\left(\frac{\kappa r_t}{\sqrt{\kappa^2+1}} - c\right)^{\!2}\right]
+    \ge \frac{\kappa^2}{\kappa^2+1}\,\Var(r_t),
+  \]
+  with equality at $c = \frac{\kappa}{\sqrt{\kappa^2+1}}\E[r_t]$.
+  Meanwhile, the transverse per-coordinate variance is $\frac{1}{(d-1)(\kappa^2+1)}\E[r_t^2] + \frac{1}{d-1}\|P_{\hat{\mu}^\perp}\mu\|_2^2 \ge \E[r_t^2]/((d-1)(\kappa^2+1))$, whose ratio yields~\eqref{eq:blowup}.
+  Peeling $a_t = \langle k_t, \hat{\mu}\rangle$ removes the axial component identically before 1-bit quantization of the isotropic residual $u_t = \frac{r_t}{\sqrt{\kappa^2+1}}v_t$.
+\end{proof}
+
+\section{Extended Ablations and Pure-Kernel Lean~4 Ledger}
+\label{app:ablations}
+
+Move detailed per-dataset tables, byte-level kernel layouts, hardware receipts, and pure-kernel Lean~4 verification ledgers (Table~\ref{tab:lean-ledger}) here so the main text stays crisp and under the conference page limit.
+
+\begin{table}[h]
+  \centering
+  \caption{\textbf{Pure-kernel Lean~4 formalization ledger} (isolated from the abstract and main theorem statements).}
+  \label{tab:lean-ledger}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    \textbf{Claim} & \textbf{Lean Theorem} & \textbf{Status} \\
+    \midrule
+    Theorem~\ref{thm:cone} & \texttt{cone\_variance\_floor} & Verified \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\end{document}

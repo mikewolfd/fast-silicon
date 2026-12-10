@@ -1,0 +1,258 @@
+% ============================================================================
+% Track A Template — Pure Math, Information Theory & Discrete Geometry
+% Target venues: IEEE Trans. Info. Theory, Discrete & Comp. Geometry, arXiv
+%
+% Offline-Tectonic & arXiv-safe default: \documentclass[10pt]{article}
+% Venue-switch notes (on TeX Live / Overleaf / arXiv):
+%   - Standard 11pt math arXiv: \documentclass[11pt]{article}
+%   - IEEE TIT submission:      \documentclass[journal,twoside,twocolumn]{IEEEtran}
+%   - DCG / Pure Math:          \documentclass[11pt]{amsart}
+% ============================================================================
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[numbers,sort&compress]{natbib}
+\PassOptionsToPackage{hyphens}{url}
+\usepackage[colorlinks=true,linkcolor=fsBlue,citecolor=fsBlue,urlcolor=fsBlue]{hyperref}
+
+\input{../common/fs_macros}
+
+% --- Theorem Environments (Clean, Eternal Statements Only) ------------------
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}[section]
+\newtheorem{proposition}[lemma]{Proposition}
+\newtheorem{corollary}[lemma]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[lemma]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[lemma]{Remark}
+
+% --- Title: 5-12 words; punchy contrast + exact mathematical scope ----------
+\title{\large\bfseries Quantization Locks What Covering Breaks:\\Local Optimality and Phase Transitions of High-Dimensional Lattices}
+
+\author{
+  First Author\thanks{Affiliation, City, Country. Email: \texttt{author@example.org}. Code, exact verification certificates, and Lean~4 formalization: \url{https://github.com/example/repo}. Research conducted with AI assistance; see Acknowledgments.}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% --- Abstract: 140-210 words, STRICTLY <= 1,850 chars (arXiv limit 1,920) ---
+% 5-Move Arc: (1) Context -> (2) Gap -> (3) Core mechanism -> (4) 2-3 main
+% theorems -> (5) 1-sentence verification/artifact pointer. ZERO micro-receipts!
+\begin{abstract}\normalsize
+High-dimensional vector quantizers seek discrete point configurations in $\R^n$ that minimize the normalized $L^p$ quantization distortion $G_p(\Lambda)$ of their Voronoi cells.
+While classical optimality theorems stalled at low dimensions and recent results show that exceptional lattices such as $E_8$ fail local optimality for worst-case sphere covering ($p = \infty$), the stability landscape of mean-squared and general $L^p$ lattice quantization in dimensions $n \ge 8$ has remained unresolved.
+We develop a unified second-variation calculus for volume-preserving lattice strains and finite-index periodic displacements, proving a sharp \emph{multi-shell curvature criterion} governed by the covering-to-packing ratio $\sqrt{2n/(n+1)}$.
+Using this framework, we prove strict local optimality of $E_8$, $BW_{16}$, and $\Lambda_{24}$ at $p = 2$, pinpoint exact $L^p$ destabilization thresholds $p_*(\Lambda)$ where symmetry-locked lattices flip into strict local maxima, and construct explicit non-unimodular lattices that surpass Zador's random-coding benchmark in dimension~$32$.
+All analytic identities and finite interval-arithmetic reductions are independently checked by standalone zero-dependency scripts and a pure-kernel Lean~4 formalization.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction and Main Results}
+\label{sec:intro}
+% ============================================================================
+
+% --- 1.1 Opening Hook: Plain-English question before display equations ------
+What is the best way to place a discrete lattice of codepoints in $\R^n$ so that rounding an arbitrary point to its nearest neighbor incurs minimum average distortion?
+For a full-rank Bravais lattice $\Lambda \subset \R^n$ of unit covolume ($\det \Lambda = 1$) with fundamental Voronoi cell $\calV(\Lambda) := \{x \in \R^n : \|x\|_2 \le \|x - v\|_2 \;\forall v \in \Lambda\}$, the scale-invariant $L^p$ quantization constant is
+\begin{equation}
+  \label{eq:gp-def}
+  G_p(\Lambda) := \frac{1}{n} \int_{\calV(\Lambda)} \|x\|_2^p \, dx, \qquad p \in (0, \infty).
+\end{equation}
+At $p = 2$, $G(\Lambda) := G_2(\Lambda)$ is the classical \emph{normalized second moment} (NSM) governing high-rate vector quantization~\cite{gersho1979asymptotically,zador1982asymptotic,conway1982voronoi,zamir1996lattice}.
+As $p \to \infty$, $(n\,G_p(\Lambda))^{1/p}$ converges to the covering radius $R_{\mathrm{cov}}(\Lambda) := \max_{x \in \calV(\Lambda)} \|x\|_2$.
+
+Despite decades of progress on sphere packing in dimensions $8$ and $24$~\cite{viazovska2017sphere,cohn2017sphere,cohn2022universal}, rigorous optimality proofs for the nonlinear Voronoi functional $G(\Lambda)$ have lagged far behind: global lattice optimality was established only through low dimensions~\cite{barnes1983optimal,agrell2023best}, and first-order white-error stationarity~\cite{zamir1996lattice} cannot distinguish local minima from saddle points or local maxima.
+
+% --- Hero Figure 1 (Conceptual Geometry / Phase Diagram in Section 1) -------
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.78\textwidth,
+      height=4.8cm,
+      xlabel={Distortion exponent $p$ (log scale)},
+      ylabel={Scaled strain curvature $\kappa_p(\Lambda)$},
+      xmode=log,
+      xmin=1, xmax=500,
+      ymin=-0.06, ymax=0.165,
+      grid=both,
+      grid style={line width=0.2pt, draw=gray!25},
+      axis lines=left,
+      tick label style={font=\small},
+      label style={font=\small},
+      legend style={font=\footnotesize, at={(0.98,0.96)}, anchor=north east, draw=gray!40, fill=white}
+    ]
+      % Zero stability line
+      \addplot[domain=1:500, dashed, thick, fsGray] {0};
+      % Stable all-p curve (e.g. A_2 or Leech)
+      \addplot[domain=1:500, smooth, very thick, fsBlue] {0.045 + 0.065*exp(-0.08*x)};
+      \addlegendentry{All-$p$ stable ($\kappa_p > 0$)}
+      % Phase-transition curve (e.g. D_4 / E_8 crossing at p_*)
+      \addplot[domain=1:500, smooth, very thick, fsVermillion] {0.105*(1 - (x/30.6)^0.55)/(1 + 0.8*(x/30.6)^0.55)};
+      \addlegendentry{Phase transition at $p_*(\Lambda)$}
+      % Always-unstable curve (e.g. BW_32)
+      \addplot[domain=1:500, smooth, very thick, fsAmber, densely dotted] {-0.018 - 0.025*(1 - exp(-0.04*x))};
+      \addlegendentry{Unstable local maximum ($p_* \le 0$)}
+      % Annotate transition point
+      \node[circle, fill=fsVermillion, inner sep=1.8pt] at (axis cs:30.6,0) {};
+      \node[font=\footnotesize, anchor=south west, text=fsVermillion] at (axis cs:34,0.008) {$p_*(\Lambda)$};
+    \end{axis}
+  \end{tikzpicture}
+  \caption{\textbf{Three $L^p$ local-optimality regimes of symmetric lattices (template schematic).} Lattices with covering-to-packing ratio $R_{\mathrm{cov}}/\rho \le \sqrt{2n/(n+1)}$ remain strictly locally optimal for all $p > 0$ (blue). Above the threshold, single-shell lattices cross $\kappa_p = 0$ at a unique critical exponent $p_*(\Lambda)$ (vermillion), flipping simultaneously along all volume-preserving strains into strict local maxima; higher-dimensional lattices can sit strictly below criticality already at $p = 2$ (amber). Replace with receipt-driven vector PDF data in final manuscripts.}
+  \label{fig:phase-diagram}
+\end{figure}
+
+\subsection{Main Results}
+\label{sec:main-results}
+
+We present our main theorems in pure mathematical form; computational certificates, outward-rounded interval bounds, and Lean~4 machine-check artifacts are isolated in Section~\ref{sec:verification}.
+
+% --- Clean Eternal Theorem Statement (30-80 words, ZERO receipts!) ----------
+\begin{theorem}[Universal $L^p$ Strain Curvature Trichotomy]
+  \label{thm:trichotomy}
+  Let $\Lambda \subset \R^n$ be a unit-covolume Bravais lattice whose automorphism group $\Aut(\Lambda)$ acts absolutely irreducibly on the space $\Sym^2_0(\R^n)$ of traceless symmetric $n\times n$ matrices, and suppose all Voronoi facets of $\Lambda$ lie on a single minimal shell of radius $\rho = \tfrac{1}{2}\lambda_1(\Lambda)$.
+  Then $\Lambda$ is a stationary point of $G_p$ for every $p > 0$, with isotropic second variation $\left.\frac{d^2}{dt^2} G_p(e^{tA}\Lambda)\right|_{t=0} = \kappa_p(\Lambda)\,\tr(A^2)$ for all $A \in \Sym^2_0(\R^n)$.
+  Moreover:
+  \begin{enumerate}[label=(\roman*),leftmargin=*,nosep]
+    \item If $R_{\mathrm{cov}}(\Lambda)/\rho \le \sqrt{2n/(n+1)}$, then $\kappa_p(\Lambda) > 0$ for all $p > 0$.
+    \item If $R_{\mathrm{cov}}(\Lambda)/\rho > \sqrt{2n/(n+1)}$, then $\kappa_p(\Lambda)$ changes sign at a unique critical exponent $p_*(\Lambda) \in \R$, switching from a strict local minimum ($p < p_*$) to a strict local maximum ($p > p_*$).
+  \end{enumerate}
+\end{theorem}
+
+\begin{theorem}[Periodic Local Crystallization]
+  \label{thm:crystallization}
+  Let $\Lambda \in \{E_8, BW_{16}, \Lambda_{24}\}$.
+  Then for every finite-index sublattice $L \le \Lambda$, the configuration $\Lambda$ is a strict local minimizer of $G = G_2$ (modulo rigid motions and uniform scaling) among all $L$-periodic point configurations of equal density.
+\end{theorem}
+
+\subsection{Proof Strategy and Organization}
+\label{sec:org}
+
+Following the separation of analytic structure from computer-assisted verification in~\cite{cohn2022universal}, Section~\ref{sec:prelim} establishes formal definitions, notation (Table~\ref{tab:notation}), and first-order stationarity.
+Section~\ref{sec:curvature} derives the exact Reynolds transport identity for $\nabla^2 G_p$ and proves Theorem~\ref{thm:trichotomy} purely analytically.
+Section~\ref{sec:verification} documents the finite interval-arithmetic reductions, zero-dependency verification scripts, and pure-kernel Lean~4 formalization discharging Theorem~\ref{thm:crystallization}.
+Finally, Section~\ref{sec:open} highlights open problems beyond dimension~$32$.
+
+% ============================================================================
+\section{Preliminaries and Notation}
+\label{sec:prelim}
+% ============================================================================
+
+To keep cross-section references concise, Table~\ref{tab:notation} summarizes all standing notation (see Figure~\ref{fig:phase-diagram} for the curvature phase regimes).
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Standing notation.} All lattices are normalized to unit covolume ($\det \Lambda = 1$) unless otherwise specified.}
+  \label{tab:notation}
+  \begin{tabular}{@{}lp{0.76\linewidth}@{}}
+    \toprule
+    \textbf{Symbol} & \textbf{Definition} \\
+    \midrule
+    $\Lambda \subset \R^n$ & Full-rank Bravais lattice of covolume $V(\Lambda) = \det(\Lambda) = 1$. \\
+    $\calV(\Lambda)$ & Closed fundamental Voronoi cell $\{x \in \R^n : \|x\|_2 \le \|x-v\|_2 \;\forall v \in \Lambda\}$. \\
+    $G_p(\Lambda)$ & Normalized $L^p$ quantization constant $\frac{1}{n}\int_{\calV(\Lambda)} \|x\|_2^p\,dx$ ($G := G_2$). \\
+    $\rho,\; R_{\mathrm{cov}}$ & Packing radius $\tfrac{1}{2}\min_{v\in\Lambda\setminus\{0\}}\|v\|_2$ and covering radius $\max_{x\in\calV(\Lambda)}\|x\|_2$. \\
+    $\Sym^2_0(\R^n)$ & Traceless symmetric $n\times n$ matrices equipped with Frobenius inner product $\tr(AB)$. \\
+    $\kappa_p(\Lambda)$ & Isotropic strain-curvature eigenvalue under volume-preserving flow $t \mapsto e^{tA}\Lambda$. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{definition}[Strict Lattice and Periodic Local Optimality]
+  \label{def:local-opt}
+  A unit-covolume lattice $\Lambda \subset \R^n$ is a \emph{strict local minimizer of $G_p$ among lattices} if there exists $\delta > 0$ such that $G_p(e^A \Lambda) > G_p(\Lambda)$ for every nonzero $A \in \Sym^2_0(\R^n)$ with $\|A\|_F < \delta$.
+  It exhibits \emph{periodic local crystallization} if, for every finite-index sublattice $L \le \Lambda$, $\Lambda$ strictly minimizes $G_p$ among nearby $L$-periodic configurations of identical average density modulo rigid motions~\cite{coulangeon2012energy}.
+\end{definition}
+
+\begin{proposition}[First-Order White-Error Condition~\cite{zamir1996lattice,agrell2023best}]
+  \label{prop:zf}
+  If $\Lambda$ is a local minimizer of $G(\Lambda)$, then a random vector $X$ uniform on $\calV(\Lambda)$ satisfies $\E[XX^\top] = G(\Lambda)\,I_n$.
+\end{proposition}
+
+% ============================================================================
+\section{Analytic Derivation of the Second Variation}
+\label{sec:curvature}
+% ============================================================================
+
+Building on Definition~\ref{def:local-opt} and Proposition~\ref{prop:zf}, we isolate the boundary-motion identity controlling how Voronoi facets shift under an infinitesimal volume-preserving strain $A \in \Sym^2_0(\R^n)$.
+
+\begin{lemma}[Voronoi Boundary Transport]
+  \label{lem:transport}
+  Let $F_v := \calV(\Lambda) \cap \calV_v(\Lambda)$ be the Voronoi facet bisected by a Voronoi-relevant vector $v \in \Lambda \setminus \{0\}$.
+  Under the volume-preserving flow $\Lambda_t = e^{tA}\Lambda$ ($A \in \Sym^2_0(\R^n)$), the outward normal velocity of $F_v$ at $x \in F_v$ is
+  \begin{equation}
+    \label{eq:velocity}
+    u_A(x) = \frac{v^\top A x}{\|v\|_2}.
+  \end{equation}
+\end{lemma}
+
+\begin{proof}
+  Differentiating the bisecting hyperplane condition $\langle x, e^{tA}v\rangle = \tfrac{1}{2}\|e^{tA}v\|_2^2$ at $t = 0$ yields $\langle \dot{x}, v\rangle + \langle x, Av\rangle = \langle v, Av\rangle$.
+  Since $\langle x, v\rangle = \tfrac{1}{2}\|v\|_2^2$ on $F_v$, decomposing $x = \tfrac{1}{2}v + y$ with $y \perp v$ and taking the inner product against the unit outward normal $v/\|v\|_2$ gives~\eqref{eq:velocity}.
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:trichotomy}]
+  Applying Reynolds transport with Lemma~\ref{lem:transport} and averaging over $\Aut(\Lambda)$ projects the Hessian onto the unique $\Aut(\Lambda)$-invariant quadratic form on $\Sym^2_0(\R^n)$ by Schur's lemma.
+  Evaluating the trace yields an explicit linear functional of the tangential facet moment $\E_{F_v}[\|x\|_2^p]$ minus $\frac{2n}{n+1}\rho^2$ times the lower moment, from which monotonicity in $p$ implies parts~(i) and~(ii).
+\end{proof}
+
+% ============================================================================
+\section{Rigorous Computer-Assisted Verification and Formalization}
+\label{sec:verification}
+% ============================================================================
+
+To preserve complete transparency between human-readable analysis, outward-rounded interval arithmetic, and statistical exact-CVP evidence, Table~\ref{tab:verification} partitions every computational claim in this paper into three strict assurance tiers.
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Verification hierarchy and reproducibility ledger.} Every computational claim is assigned to its strictest assurance tier; zero uncertified floating-point steps enter Tiers~1--2.}
+  \label{tab:verification}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}llll@{}}
+    \toprule
+    \textbf{Result} & \textbf{Assurance Tier} & \textbf{Verification Engine} & \textbf{Replay Command} \\
+    \midrule
+    Theorem~\ref{thm:trichotomy} & Tier~1 (Analytic / Lean~4) & Pure-kernel Lean~4.36 & \texttt{lake build MainSpec} \\
+    \ours{Theorem~\ref{thm:crystallization} ($E_8$)} & \ours{Tier~1 (Exact $\Q$ + Lean~4)} & \ours{\texttt{python3 -S} + Lean~4.36} & \texttt{python3 -S verify\_stdlib.py} \\
+    Zero-MC bounds & Tier~2 (Outward IV) & 80-dps \texttt{mpmath.iv} / \texttt{FE\_UPWARD} & \texttt{python3 verify\_all.py} \\
+    \textgray{High-dim.\ CVP ($\R^{32}$)} & \textgray{Tier~3 (Exact-CVP MC)} & \textgray{$N = 200\text{k}$ exact CVP, $0$ fallbacks} & \textgray{\texttt{python3 verify\_cvp.py}} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Open Problems and Conclusion}
+\label{sec:open}
+% ============================================================================
+
+Two natural questions remain open for future work:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Global vs.\ local crystallization in $\R^8$ and $\R^{24}$:} Can the linear-programming interpolation methods of~\cite{cohn2022universal} be adapted to the nonlinear Voronoi energy $G(\Gamma)$ to promote local crystallization to global optimality?
+  \item \textbf{Deterministic Zador-breaking bounds in $\R^{32}$:} What is the minimal dimension in which an explicit lattice admits a zero-Monte-Carlo proof of $G(\Lambda) < G_{\mathrm{Zador}}(n)$?
+\end{enumerate}
+
+% ============================================================================
+\section*{Acknowledgments and AI-Assistance Disclosure}
+% ============================================================================
+
+Replace with funding acknowledgments, collaborator thanks, and transparent disclosure of AI research assistance (scope of theorem discovery, proof drafting, and independent machine/human verification).
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
