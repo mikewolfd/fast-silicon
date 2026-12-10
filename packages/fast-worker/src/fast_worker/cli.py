@@ -131,6 +131,19 @@ def _resolve_state_dir(state_dir: str | None = None) -> Any:
     return Path(os.path.realpath(candidate))
 
 
+def _resolve_base_repo_dir(base_repo_dir: str | None = None) -> Any:
+    """Resolve optional base repository directory for APFS CoW overlays."""
+    from pathlib import Path
+
+    raw = base_repo_dir if base_repo_dir is not None else os.environ.get("FAST_WORKER_BASE_REPO_DIR")
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    return Path(os.path.realpath(Path(cleaned).expanduser()))
+
+
 def _load_token(token_file: str | None = None) -> tuple[str | None, Any]:
     from pathlib import Path
 
@@ -504,7 +517,7 @@ def _infer_profile(args: argparse.Namespace) -> str:
 
 def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
     """Resolve profile + explicit overrides into a locally validated ``JobSpec``."""
-    from .models import JobSpec
+    from .models import PROFILE_PRESETS, JobSpec, Profile
     from .protocol import ValidationError
 
     if not cmd:
@@ -550,8 +563,13 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         if value is not None:
             overrides[field_name] = value
 
-    # Auto-calibrate est_sec from SQLite history iff caller omitted --est-sec.
-    overrides["est_sec_auto"] = args.est_sec is None
+    # Auto-calibrate est_sec from SQLite history iff caller omitted --est-sec
+    # AND the selected profile does not explicitly preset est_sec (e.g. Profile.EXPRESS).
+    try:
+        profile_preset = PROFILE_PRESETS.get(Profile(profile), {})
+    except ValueError:
+        profile_preset = {}
+    overrides["est_sec_auto"] = (args.est_sec is None) and ("est_sec" not in profile_preset)
     if args.unbounded:
         overrides["unbounded"] = True
     if args.cow_overlay:
@@ -631,24 +649,24 @@ def _exit_code_for_waited_jobs(jobs: Sequence[Any], *, timed_out: bool) -> int:
         if state == JobState.SUCCEEDED:
             continue
         any_non_succeeded = True
-        if (
-            first_nonzero is None
-            and isinstance(job.exit_code, int)
-            and not isinstance(job.exit_code, bool)
-            and job.exit_code != 0
-        ):
-            code = int(job.exit_code)
-            if code < 0:
-                first_nonzero = min(255, max(1, 128 + (-code)))
-            elif 1 <= code <= 255:
-                first_nonzero = code
-            else:
-                masked = code & 0xFF
-                first_nonzero = masked if masked != 0 else 1
-        elif first_nonzero is None and state == JobState.TIMED_OUT:
-            first_nonzero = 124
-        elif first_nonzero is None and state == JobState.MEM_LIMIT_EXCEEDED:
-            first_nonzero = 137
+        if first_nonzero is None:
+            if state == JobState.TIMED_OUT:
+                first_nonzero = 124
+            elif state == JobState.MEM_LIMIT_EXCEEDED:
+                first_nonzero = 137
+            elif (
+                isinstance(job.exit_code, int)
+                and not isinstance(job.exit_code, bool)
+                and job.exit_code != 0
+            ):
+                code = int(job.exit_code)
+                if code < 0:
+                    first_nonzero = min(255, max(1, 128 + (-code)))
+                elif 1 <= code <= 255:
+                    first_nonzero = code
+                else:
+                    masked = code & 0xFF
+                    first_nonzero = masked if masked != 0 else 1
     if not any_non_succeeded:
         return 0
     return first_nonzero if first_nonzero is not None else 1
@@ -1016,6 +1034,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
             tags=tuple(args.tag or ()),
             has_weights=tuple(args.has_weights or ()),
             weights_dirs=tuple(args.weights_dir or ()),
+            base_repo_dir=_resolve_base_repo_dir(getattr(args, "base_repo_dir", None)),
             max_uma_fraction=args.max_uma_fraction,
             lease_ttl_sec=args.lease_ttl_sec,
             drain_grace_sec=args.drain_grace_sec,
@@ -1137,6 +1156,7 @@ def _cmd_agent(args: argparse.Namespace) -> int:
         tags=tuple(args.tag or ()),
         has_weights=tuple(args.has_weights or ()),
         weights_dirs=tuple(args.weights_dir or ()),
+        base_repo_dir=_resolve_base_repo_dir(getattr(args, "base_repo_dir", None)),
         max_uma_fraction=args.max_uma_fraction,
         lease_ttl_sec=args.lease_ttl_sec,
         drain_grace_sec=args.drain_grace_sec,
@@ -1378,13 +1398,33 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
     assert final is not None
 
     downloaded: list[str] = []
+    art_sync_mode = str(getattr(final, "artifact_sync_mode", "http") or "http")
+    receipt_extra = (
+        final.receipt.get("extra", {})
+        if isinstance(getattr(final, "receipt", None), dict)
+        and isinstance(final.receipt.get("extra"), dict)
+        else {}
+    )
     if final.artifact_ids and (args.artifact or args.artifact_out):
-        from .sync import syncer_for_mode
+        if art_sync_mode == "rsync":
+            if not args.quiet and not args.json:
+                art_root = receipt_extra.get("artifact_root")
+                art_sha = receipt_extra.get("artifact_sha256")
+                sha_count = len(art_sha) if isinstance(art_sha, dict) else 0
+                root_note = f" artifact_root={art_root}" if art_root else ""
+                sys.stderr.write(
+                    f"[fast-worker] artifact_sync_mode=rsync: skipped HTTP download for "
+                    f"{len(final.artifact_ids)} artifact(s); see receipt extra['artifact_root'] / "
+                    f"extra['artifact_sha256'] ({sha_count} digest(s)){root_note}\n"
+                )
+                sys.stderr.flush()
+        else:
+            from .sync import syncer_for_mode
 
-        dest_dir = Path(os.path.realpath(args.artifact_out or "."))
-        syncer = syncer_for_mode(final.sync_mode)
-        paths = syncer.download_artifacts(final, dest_dir, client)
-        downloaded = [str(p) for p in paths]
+            dest_dir = Path(os.path.realpath(args.artifact_out or "."))
+            syncer = syncer_for_mode(final.sync_mode)
+            paths = syncer.download_artifacts(final, dest_dir, client)
+            downloaded = [str(p) for p in paths]
 
     rc = _exit_code_for_job(final)
     if args.json:
@@ -1395,6 +1435,12 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
         }
         if downloaded:
             payload["downloaded_artifacts"] = downloaded
+        elif art_sync_mode == "rsync" and final.artifact_ids:
+            payload["artifact_sync_mode"] = "rsync"
+            if "artifact_root" in receipt_extra:
+                payload["artifact_root"] = receipt_extra["artifact_root"]
+            if "artifact_sha256" in receipt_extra:
+                payload["artifact_sha256"] = receipt_extra["artifact_sha256"]
         _emit_json(payload)
     return rc
 
@@ -1526,6 +1572,7 @@ def _cmd_wait(args: argparse.Namespace) -> int:
         payload_wait: dict[str, Any] = {
             "jobs": [j.to_dict() for j in jobs_list],
             "receipts": receipts_map,
+            "interrupted": False,
             "timed_out": timed_out,
             "exit_code": rc,
         }
@@ -2016,6 +2063,9 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
             program_args.extend(["--tag", tag])
         for w in args.has_weights or ():
             program_args.extend(["--has-weights", w])
+        resolved_base_repo = _resolve_base_repo_dir(getattr(args, "base_repo_dir", None))
+        if resolved_base_repo is not None:
+            program_args.extend(["--base-repo-dir", str(resolved_base_repo)])
         if args.max_uma_fraction is not None:
             program_args.extend(["--max-uma-fraction", str(args.max_uma_fraction)])
         if args.drain_grace_sec is not None:
@@ -2205,6 +2255,12 @@ def _add_agent_flags(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         help="Directory to scan for locally cached model weights (repeatable).",
+    )
+    parser.add_argument(
+        "--base-repo-dir",
+        default=None,
+        metavar="PATH",
+        help="Base repository directory for APFS CoW overlay cloning (env: FAST_WORKER_BASE_REPO_DIR).",
     )
     parser.add_argument(
         "--max-uma-fraction",
@@ -2856,6 +2912,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--evict-server", action="append", default=None)
     p_inst.add_argument("--tag", action="append", default=None)
     p_inst.add_argument("--has-weights", action="append", default=None)
+    p_inst.add_argument("--base-repo-dir", default=None, metavar="PATH")
     p_inst.add_argument("--max-uma-fraction", type=float, default=None)
     p_inst.add_argument("--max-total-log-mib", type=float, default=None)
     p_inst.add_argument("--retention-days", type=float, default=None)

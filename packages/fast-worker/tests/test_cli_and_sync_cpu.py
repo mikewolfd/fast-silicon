@@ -721,7 +721,8 @@ def test_all_four_profiles_match_models_presets(
         assert actual_val == expected_val, (
             f"profile={profile_enum.value} field={field_name}: {actual_val!r} != {expected_val!r}"
         )
-    assert spec.est_sec_auto is True
+    expected_auto = "est_sec" not in expected
+    assert spec.est_sec_auto is expected_auto
 
 
 def test_profile_explicit_overrides_and_typed_selectors(
@@ -2371,7 +2372,8 @@ def test_cli_new_job_flags_profiles_autocal_and_dedupe(
     assert captured_dup.out.strip() == first_id
     assert "deduped" in captured_dup.err.lower()
 
-    # 3. Express profile defaults & est_sec_auto=True when --est-sec is omitted.
+    # 3. Express profile preserves explicit est_sec=20.0 preset (est_sec_auto=False);
+    #    other profiles without preset est_sec still default to est_sec_auto=True.
     rc_exp = cli.main(["submit", "--profile", "express", "--", "pytest", "gpu_smoke.py"])
     assert rc_exp == 0
     _ = capsys.readouterr()
@@ -2379,7 +2381,13 @@ def test_cli_new_job_flags_profiles_autocal_and_dedupe(
     assert exp_spec.queue == "gpu"
     assert exp_spec.est_sec == 20.0
     assert exp_spec.timeout_sec == 60.0
-    assert exp_spec.est_sec_auto is True
+    assert exp_spec.est_sec_auto is False
+
+    rc_cpu_auto = cli.main(["submit", "--profile", "cpu", "--", "pytest", "cpu_smoke.py"])
+    assert rc_cpu_auto == 0
+    _ = capsys.readouterr()
+    cpu_auto_spec: JobSpec = fake.calls[-1][1]["spec"]
+    assert cpu_auto_spec.est_sec_auto is True
 
     # 3b. Deduped `run --json` attaches to active job and sets deduped=True.
     fake.log_chunks[first_id] = [LogChunk(offset=0, next_offset=3, data="ok\n", eof=True)]
@@ -2705,4 +2713,525 @@ def test_cli_status_etas_overrun_liveness_flock_holder_nodes_swap_and_receipt(
     assert "git_head: abc123def456" in rec_out
     assert "git_dirty: True" in rec_out
     assert "valid_row61: False" in rec_out
+
+
+# ---------------------------------------------------------------------------
+# 10. Regression Tests for Blind Code Review Fixes (Sync, CoW, CLI)
+# ---------------------------------------------------------------------------
+
+
+def test_sync_openrsync_real_local_nested_paths_and_security_hardening(tmp_path: Path) -> None:
+    """Blind review P0: real local /usr/bin/rsync compat (no --protect-args crash), nested paths, host/path validation, atomic staging."""
+    import shutil as _shutil
+    from fast_worker.sync import (
+        BundleSecurityError,
+        build_artifact_sha256_manifest,
+        pull_artifacts_rsync,
+        verify_sha256_manifest,
+    )
+
+    # 1. Real local rsync execution via a fake-ssh shim testing the EXACT flags pull_artifacts_rsync generates.
+    rsync_bin = _shutil.which("rsync")
+    assert rsync_bin is not None, "rsync must be installed to verify local rsync compat"
+
+    src_root = tmp_path / "remote_work"
+    (src_root / "sub" / "a").mkdir(parents=True)
+    (src_root / "sub" / "b").mkdir(parents=True)
+    (src_root / "sub" / "a" / "model.safetensors").write_bytes(b"weights-A-1111")
+    (src_root / "sub" / "b" / "model.safetensors").write_bytes(b"weights-B-2222")
+    # Place an escaping symlink inside remote dir; --no-links must skip it cleanly!
+    os.symlink("/etc/hosts", src_root / "sub" / "a" / "evil_link")
+
+    manifest = build_artifact_sha256_manifest(src_root, ["sub/**/*.safetensors"])
+    assert set(manifest.keys()) == {
+        "sub/a/model.safetensors",
+        "sub/b/model.safetensors",
+    }
+
+    ssh_shim = tmp_path / "local_ssh_shim.sh"
+    ssh_shim.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+    ssh_shim.chmod(0o755)
+
+    captured_cmds: list[list[str]] = []
+
+    def _real_local_rsync_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(list(cmd))
+        patched = list(cmd)
+        if patched[0] == "rsync":
+            patched[0] = rsync_bin
+            if "-e" in patched:
+                e_idx = patched.index("-e")
+                patched[e_idx + 1] = str(ssh_shim)
+        return subprocess.run(patched, **kwargs)
+
+    # 1a. Pull individual nested files (same basename in two subdirs!) with auto-inferred common root.
+    dest_nested = tmp_path / "dest_nested"
+    res_nested = pull_artifacts_rsync(
+        "localhost",
+        [
+            f"{src_root}/sub/a/model.safetensors",
+            f"{src_root}/sub/b/model.safetensors",
+        ],
+        dest_nested,
+        expected_sha256=manifest,
+        runner=_real_local_rsync_runner,
+    )
+    assert res_nested["ok"] is True
+    assert res_nested["verified"] is True
+    assert res_nested["sha256"] == manifest
+    assert (dest_nested / "sub" / "a" / "model.safetensors").read_bytes() == b"weights-A-1111"
+    assert (dest_nested / "sub" / "b" / "model.safetensors").read_bytes() == b"weights-B-2222"
+    assert verify_sha256_manifest(dest_nested, manifest) == manifest
+    assert not any(p.name.startswith(".dest_nested.fw-stage-") for p in tmp_path.iterdir())
+
+    # 1b. Pull directory containing an escaping symlink -> real rsync with --no-links skips symlink cleanly!
+    dest_dir_pull = tmp_path / "dest_dir_pull"
+    res_dir = pull_artifacts_rsync(
+        "localhost",
+        [f"{src_root}/"],
+        dest_dir_pull,
+        expected_sha256=manifest,
+        runner=_real_local_rsync_runner,
+    )
+    assert res_dir["ok"] is True
+    assert not (dest_dir_pull / "sub" / "a" / "evil_link").exists()
+    assert not (dest_dir_pull / "sub" / "a" / "evil_link").is_symlink()
+
+    # 1c. Pull with explicit remote_root and relative remote_paths.
+    dest_root_arg = tmp_path / "dest_root_arg"
+    res_root_arg = pull_artifacts_rsync(
+        "localhost",
+        ["sub/a/model.safetensors", "sub/b/model.safetensors"],
+        dest_root_arg,
+        remote_root=str(src_root),
+        expected_sha256=manifest,
+        runner=_real_local_rsync_runner,
+    )
+    assert res_root_arg["ok"] is True
+    assert res_root_arg["sha256"] == manifest
+
+    # 2. Strict user@host & remote_path validation blocks SSH option injection, daemon :: downgrade, shell metachars.
+    never_called: list[list[str]] = []
+
+    def _never_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        never_called.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    bad_hosts = [
+        "user@-Fevil.cfg",
+        "-oProxyCommand=evil",
+        "attacker:",
+        "user@attacker:",
+        "user@host::module",
+        "a@b@c",
+        "@host",
+        "user@",
+        "-user@host",
+        "[not-an-ipv6]",
+        "[fe80::1%eth0]",
+        "bad host",
+    ]
+    for bad_host in bad_hosts:
+        with pytest.raises(BundleSecurityError, match="remote_host|'@'"):
+            pull_artifacts_rsync(
+                bad_host,
+                ["/var/tmp/fw/ok.bin"],
+                tmp_path / "dest_bad_host",
+                runner=_never_run,
+            )
+
+    bad_paths = [
+        "/var/tmp/with space.bin",
+        "/var/tmp/a;rm",
+        "/var/tmp/$(id)",
+        "/var/tmp/`id`",
+        "/var/tmp/'quote'",
+        '/var/tmp/"dquote"',
+        "/var/tmp/a|b",
+        "/var/tmp/a&b",
+        "/var/tmp/*.bin",
+        "/var/tmp/a?.bin",
+        "-e/evil",
+        "/var/tmp/../escape",
+    ]
+    for bad_path in bad_paths:
+        with pytest.raises(BundleSecurityError):
+            pull_artifacts_rsync(
+                "worker@10.0.0.12",
+                [bad_path],
+                tmp_path / "dest_bad_path",
+                runner=_never_run,
+            )
+    assert never_called == []
+
+    # Valid bracketed IPv6 host passes validation.
+    dest_ipv6 = tmp_path / "dest_ipv6"
+    res_v6 = pull_artifacts_rsync(
+        "worker@[2001:db8::1]",
+        ["/var/tmp/fw/ok.bin"],
+        dest_ipv6,
+        expected_sha256={"ok.bin": hashlib.sha256(b"v6").hexdigest()},
+        runner=lambda cmd, **kw: (
+            (Path(cmd[-1]) / "ok.bin").write_bytes(b"v6"),
+            subprocess.CompletedProcess(cmd, 0, "", ""),
+        )[1],
+    )
+    assert res_v6["ok"] is True
+
+    # 3. Atomic staging: symlink dropped into staging dir OR SHA-256 mismatch NEVER pollutes dest_root & cleans stage dir!
+    dest_pre = tmp_path / "dest_pre"
+    dest_pre.mkdir()
+    (dest_pre / "existing.txt").write_text("safe-original", encoding="utf-8")
+
+    def _drop_symlink_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        os.symlink("/etc/passwd", Path(cmd[-1]) / "sneaky")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with pytest.raises(BundleSecurityError, match="symlink"):
+        pull_artifacts_rsync(
+            "worker@10.0.0.12",
+            ["/var/tmp/fw/sneaky"],
+            dest_pre,
+            runner=_drop_symlink_runner,
+        )
+    assert not (dest_pre / "sneaky").exists()
+    assert not (dest_pre / "sneaky").is_symlink()
+    assert (dest_pre / "existing.txt").read_text(encoding="utf-8") == "safe-original"
+    assert not any(p.name.startswith(".dest_pre.fw-stage-") for p in tmp_path.iterdir())
+
+
+def test_cow_overlay_rejects_escape_a_escape_b_and_post_clone_tamper(tmp_path: Path) -> None:
+    """Blind review P0: overlay_cow_artifacts blocks Escape A (abs symlink inside base_repo), Escape B (depth-shifted relative), and post-clone escapes."""
+    from fast_worker.sync import BundleSecurityError, overlay_cow_artifacts
+
+    # Escape A: absolute symlink inside artifacts/ pointing to <base_repo>/secret.txt (inside base_repo!).
+    base_a = tmp_path / "base_a"
+    (base_a / "packages" / "pkg-a" / "artifacts").mkdir(parents=True)
+    secret_a = base_a / "secret.txt"
+    secret_a.write_text("repo-secret-a", encoding="utf-8")
+    os.symlink(str(secret_a.resolve()), base_a / "packages" / "pkg-a" / "artifacts" / "abs_leak.txt")
+    target_a = tmp_path / "target_a"
+    target_a.mkdir()
+    with pytest.raises(BundleSecurityError, match="absolute symlink"):
+        overlay_cow_artifacts(base_a, target_a)
+    assert not (target_a / "packages" / "pkg-a" / "artifacts").exists()
+
+    # Escape B1: relative symlink inside artifacts/ escaping artifacts/ to <base_repo>/secret.txt.
+    base_b1 = tmp_path / "base_b1"
+    (base_b1 / "packages" / "pkg-b" / "artifacts").mkdir(parents=True)
+    (base_b1 / "secret.txt").write_text("repo-secret-b1", encoding="utf-8")
+    os.symlink("../../../secret.txt", base_b1 / "packages" / "pkg-b" / "artifacts" / "rel_leak.txt")
+    target_b1 = tmp_path / "target_b1"
+    target_b1.mkdir()
+    with pytest.raises(BundleSecurityError, match="escapes tree root"):
+        overlay_cow_artifacts(base_b1, target_b1)
+    assert not (target_b1 / "packages" / "pkg-b" / "artifacts").exists()
+
+    # Escape B2: depth-shifted source symlink (packages/pkg-c/artifacts -> ../../deep/nested/dir/artifacts)
+    # where relative symlink ../../../../secret.txt stays inside base_repo at depth 4,
+    # but would escape ABOVE target_dir at depth 3!
+    base_b2 = tmp_path / "base_b2"
+    deep_art = base_b2 / "deep" / "nested" / "dir" / "artifacts"
+    deep_art.mkdir(parents=True)
+    (base_b2 / "secret.txt").write_text("repo-secret-b2", encoding="utf-8")
+    os.symlink("../../../../secret.txt", deep_art / "depth_escape.txt")
+    (base_b2 / "packages" / "pkg-c").mkdir(parents=True)
+    os.symlink(str(deep_art), base_b2 / "packages" / "pkg-c" / "artifacts")
+    target_b2 = tmp_path / "target_b2"
+    target_b2.mkdir()
+    with pytest.raises(BundleSecurityError, match="escapes tree root"):
+        overlay_cow_artifacts(base_b2, target_b2)
+    assert not (target_b2 / "packages" / "pkg-c" / "artifacts").exists()
+
+    # Post-clone audit: even if clone runner plants an escaping symlink into dst_dir,
+    # post-clone containment check rejects it AND removes partial dst_dir!
+    base_clean = tmp_path / "base_clean"
+    (base_clean / "packages" / "pkg-d" / "artifacts").mkdir(parents=True)
+    (base_clean / "packages" / "pkg-d" / "artifacts" / "ok.bin").write_bytes(b"ok")
+    target_post = tmp_path / "target_post"
+    target_post.mkdir()
+
+    def _tampering_cp_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        dst = Path(cmd[-1])
+        dst.mkdir(parents=True, exist_ok=True)
+        (dst / "ok.bin").write_bytes(b"ok")
+        os.symlink("/etc/hosts", dst / "planted_abs_link")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with pytest.raises(BundleSecurityError, match="absolute symlink"):
+        overlay_cow_artifacts(base_clean, target_post, runner=_tampering_cp_runner)
+    assert not (target_post / "packages" / "pkg-d" / "artifacts").exists()
+
+    # Valid relative symlink strictly inside artifacts/ still clones cleanly!
+    base_ok = tmp_path / "base_ok"
+    art_ok = base_ok / "packages" / "pkg-ok" / "artifacts"
+    art_ok.mkdir(parents=True)
+    (art_ok / "v1.bin").write_bytes(b"v1-payload")
+    os.symlink("v1.bin", art_ok / "latest.bin")
+    target_ok = tmp_path / "target_ok"
+    target_ok.mkdir()
+    cloned = overlay_cow_artifacts(base_ok, target_ok)
+    assert cloned == ["packages/pkg-ok/artifacts"]
+    assert (target_ok / "packages" / "pkg-ok" / "artifacts" / "latest.bin").read_bytes() == b"v1-payload"
+
+
+def test_cli_run_rsync_artifact_mode_skips_http_download_and_exits_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Blind review P1: run --artifact ... --artifact-sync-mode rsync skips HTTP 404 download and exits 0."""
+    fake = FakeCoordinatorClient()
+    fake.submit_final_state = JobState.SUCCEEDED
+    fake.submit_final_exit_code = 0
+
+    def _fail_http_download(job_id: str, name: str) -> bytes:
+        raise AssertionError(f"HTTP download_artifact must NOT be called in rsync mode ({job_id}, {name})")
+
+    fake.download_artifact = _fail_http_download  # type: ignore[method-assign]
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    sha = hashlib.sha256(b"big-weights").hexdigest()
+    orig_get = fake.get_job
+
+    def _get_with_rsync_receipt(job_id: str) -> JobRecord:
+        rec = orig_get(job_id)
+        rec.artifact_ids = ["big.safetensors"]
+        rec.receipt = JobReceipt(
+            job_id=job_id,
+            node_id="m5-node",
+            state="succeeded",
+            exit_code=0,
+            artifact_names=["big.safetensors"],
+            extra={
+                "artifact_sync_mode": "rsync",
+                "artifact_root": str(tmp_path / "remote_wd"),
+                "artifact_sha256": {"big.safetensors": sha},
+            },
+        ).to_dict()
+        return rec
+
+    fake.get_job = _get_with_rsync_receipt  # type: ignore[method-assign]
+
+    # 1. Text mode: exits 0 cleanly and prints concise note pointing to artifact_root / artifact_sha256.
+    rc_text = cli.main(
+        [
+            "run",
+            "--artifact",
+            "*.safetensors",
+            "--artifact-sync-mode",
+            "rsync",
+            "--",
+            "python",
+            "train.py",
+        ]
+    )
+    assert rc_text == 0
+    cap_text = capsys.readouterr()
+    assert "artifact_sync_mode=rsync" in cap_text.err
+    assert "artifact_root" in cap_text.err
+    assert "artifact_sha256" in cap_text.err
+
+    # 2. JSON mode: exits 0 cleanly and emits rsync artifact metadata without calling HTTP download.
+    rc_json = cli.main(
+        [
+            "--json",
+            "run",
+            "--artifact",
+            "*.safetensors",
+            "--artifact-sync-mode",
+            "rsync",
+            "--",
+            "python",
+            "train.py",
+        ]
+    )
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["exit_code"] == 0
+    assert payload["artifact_sync_mode"] == "rsync"
+    assert payload["artifact_root"] == str(tmp_path / "remote_wd")
+    assert payload["artifact_sha256"] == {"big.safetensors": sha}
+
+
+def test_cli_base_repo_dir_wiring_up_agent_env_and_install_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Blind review P1: --base-repo-dir (and FAST_WORKER_BASE_REPO_DIR fallback) wired into up, agent, and install-service."""
+    import types
+
+    repo_dir = tmp_path / "my_repo"
+    repo_dir.mkdir()
+    expected_repo = Path(os.path.realpath(repo_dir))
+
+    captured_agent_cfgs: list[dict[str, Any]] = []
+
+    class _FakeCoordConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    class _FakeCoordServer:
+        def __init__(self, config: _FakeCoordConfig) -> None:
+            self.url = "http://127.0.0.1:7842"
+            self.port = 7842
+            self.token = "tok"
+            self.instance_id = "inst-cow"
+
+        def start(self) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            pass
+
+    class _FakeAgentConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            captured_agent_cfgs.append(dict(kwargs))
+
+    class _FakeWorkerAgent:
+        def __init__(self, client: Any, config: _FakeAgentConfig) -> None:
+            self.node_id = "cow-node"
+
+        def start(self) -> None:
+            os.kill(os.getpid(), signal.SIGINT)
+
+        def shutdown(self, *, grace_sec: float | None = None) -> None:
+            pass
+
+    fake_coord_mod = types.ModuleType("fast_worker.coordinator")
+    fake_coord_mod.CoordinatorConfig = _FakeCoordConfig  # type: ignore[attr-defined]
+    fake_coord_mod.CoordinatorServer = _FakeCoordServer  # type: ignore[attr-defined]
+
+    fake_agent_mod = types.ModuleType("fast_worker.agent")
+    fake_agent_mod.AgentConfig = _FakeAgentConfig  # type: ignore[attr-defined]
+    fake_agent_mod.WorkerAgent = _FakeWorkerAgent  # type: ignore[attr-defined]
+
+    fake_client_mod = types.ModuleType("fast_worker.client")
+    fake_client_mod.HttpCoordinatorClient = lambda u, t: FakeCoordinatorClient()  # type: ignore[attr-defined]
+    fake_client_mod.resolve_state_dir = lambda p=None: Path(os.path.realpath(p or tmp_path))  # type: ignore[attr-defined]
+    fake_client_mod.load_token = lambda *, token_file=None, env=None: (None, None)  # type: ignore[attr-defined]
+    fake_client_mod.connect_or_autostart = lambda **_k: FakeCoordinatorClient()  # type: ignore[attr-defined]
+
+    # 0. `install-service` forwards --base-repo-dir into launchd plist and systemd unit (using real agent module).
+    monkeypatch.delenv("FAST_WORKER_BASE_REPO_DIR", raising=False)
+    rc_ld = cli.main(
+        [
+            "install-service",
+            "--platform",
+            "launchd",
+            "--role",
+            "up",
+            "--state-dir",
+            str(tmp_path / "st_svc"),
+            "--base-repo-dir",
+            str(repo_dir),
+            "--print",
+        ]
+    )
+    assert rc_ld == 0
+    plist = plistlib.loads(capsys.readouterr().out.encode("utf-8"))
+    pargs = plist["ProgramArguments"]
+    idx = pargs.index("--base-repo-dir")
+    assert pargs[idx + 1] == str(expected_repo)
+
+    rc_sd = cli.main(
+        [
+            "install-service",
+            "--platform",
+            "systemd",
+            "--role",
+            "agent",
+            "--coordinator",
+            "http://127.0.0.1:7842",
+            "--state-dir",
+            str(tmp_path / "st_svc"),
+            "--base-repo-dir",
+            str(repo_dir),
+            "--print",
+        ]
+    )
+    assert rc_sd == 0
+    unit_out = capsys.readouterr().out
+    assert f"--base-repo-dir {expected_repo}" in unit_out
+
+    monkeypatch.setitem(sys.modules, "fast_worker.coordinator", fake_coord_mod)
+    monkeypatch.setitem(sys.modules, "fast_worker.agent", fake_agent_mod)
+    monkeypatch.setitem(sys.modules, "fast_worker.client", fake_client_mod)
+
+    # 1. Explicit --base-repo-dir on `up`.
+    monkeypatch.delenv("FAST_WORKER_BASE_REPO_DIR", raising=False)
+    rc_up = cli.main(["up", "--state-dir", str(tmp_path / "st_up"), "--base-repo-dir", str(repo_dir)])
+    assert rc_up == 0
+    _ = capsys.readouterr()
+    assert captured_agent_cfgs[-1]["base_repo_dir"] == expected_repo
+
+    # 2. FAST_WORKER_BASE_REPO_DIR env fallback on `agent`.
+    monkeypatch.setenv("FAST_WORKER_BASE_REPO_DIR", str(repo_dir))
+    rc_ag = cli.main(
+        ["agent", "--coordinator", "http://127.0.0.1:7842", "--state-dir", str(tmp_path / "st_ag")]
+    )
+    assert rc_ag == 0
+    _ = capsys.readouterr()
+    assert captured_agent_cfgs[-1]["base_repo_dir"] == expected_repo
+
+
+def test_cli_wait_exit_code_parity_and_interrupted_json_field(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Blind review P1: wait returns 124 on TIMED_OUT (even exit_code=-15), 137 on MEM_LIMIT_EXCEEDED (even exit_code=-9/-15), and emits interrupted=False."""
+    fake = FakeCoordinatorClient()
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    fake.jobs["j-to-sigterm"] = JobRecord(
+        job_id="j-to-sigterm",
+        spec=JobSpec(cmd=["sleep", "60"]),
+        state=JobState.TIMED_OUT,
+        exit_code=-15,
+    )
+    rc_to = cli.main(["wait", "j-to-sigterm", "--json"])
+    assert rc_to == 124
+    p_to = json.loads(capsys.readouterr().out)
+    assert p_to["exit_code"] == 124
+    assert p_to["interrupted"] is False
+    assert p_to["timed_out"] is False
+
+    fake.jobs["j-oom-sigkill"] = JobRecord(
+        job_id="j-oom-sigkill",
+        spec=JobSpec(cmd=["python", "oom.py"]),
+        state=JobState.MEM_LIMIT_EXCEEDED,
+        exit_code=-9,
+    )
+    rc_oom9 = cli.main(["wait", "j-oom-sigkill", "--json"])
+    assert rc_oom9 == 137
+    p_oom9 = json.loads(capsys.readouterr().out)
+    assert p_oom9["exit_code"] == 137
+    assert p_oom9["interrupted"] is False
+
+    fake.jobs["j-oom-sigterm"] = JobRecord(
+        job_id="j-oom-sigterm",
+        spec=JobSpec(cmd=["python", "oom2.py"]),
+        state=JobState.MEM_LIMIT_EXCEEDED,
+        exit_code=-15,
+    )
+    rc_oom15 = cli.main(["wait", "j-oom-sigterm", "--json"])
+    assert rc_oom15 == 137
+    p_oom15 = json.loads(capsys.readouterr().out)
+    assert p_oom15["exit_code"] == 137
+    assert p_oom15["interrupted"] is False
+
+    # Wait timeout JSON also includes interrupted=False.
+    fake.jobs["j-running"] = JobRecord(
+        job_id="j-running",
+        spec=JobSpec(cmd=["sleep", "60"]),
+        state=JobState.RUNNING,
+    )
+    rc_wait_to = cli.main(["wait", "j-running", "--timeout-sec", "0.02", "--poll-interval", "0.01", "--json"])
+    assert rc_wait_to == 124
+    p_wait_to = json.loads(capsys.readouterr().out)
+    assert p_wait_to["timed_out"] is True
+    assert p_wait_to["interrupted"] is False
+    assert p_wait_to["exit_code"] == 124
 
