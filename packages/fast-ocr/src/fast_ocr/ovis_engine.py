@@ -1015,6 +1015,50 @@ def _filter_json_safe_drafts(
     return safe
 
 
+def _trim_stopping_suffix_from_gaad_plan(
+    json_matcher: Any,
+    plan: list[tuple[int, bool]],
+) -> list[tuple[int, bool]]:
+    """Trim any trailing stopping token (or stopping FF span + its triggering token) in-place with 0 clones.
+
+    Prevents feeding tokens leading directly into `json_matcher.is_stopped()` through `forward_hidden`:
+    `_verify_ovis_json_gaad_round`'s bonus slot + `ff_bonus` tail emits the triggering token and full
+    stopping FF suffix in the same single pass with exact AR `cache.offset` parity and 0 wasted forward tokens.
+    """
+    if not plan or json_matcher is None:
+        return plan
+    out = list(plan)
+    consumed = 0
+    try:
+        for tok, is_ff in out:
+            if is_ff:
+                if json_matcher.consume_tokens([int(tok)]) is False:
+                    break
+            else:
+                if int(json_matcher.try_consume_tokens([int(tok)])) != 1:
+                    break
+            consumed += 1
+        del out[consumed:]
+        while consumed > 0 and json_matcher.is_stopped():
+            if out[-1][1]:
+                while consumed > 0 and out[-1][1]:
+                    json_matcher.rollback(1)
+                    consumed -= 1
+                    out.pop()
+                if consumed > 0:
+                    json_matcher.rollback(1)
+                    consumed -= 1
+                    out.pop()
+            else:
+                json_matcher.rollback(1)
+                consumed -= 1
+                out.pop()
+    finally:
+        if consumed > 0:
+            json_matcher.rollback(consumed)
+    return out
+
+
 def _plan_ovis_json_gaad_drafts(
     verifier: ZeroCloneGaaDSpeculativeVerifier,
     json_matcher: Any,
@@ -1039,7 +1083,7 @@ def _plan_ovis_json_gaad_drafts(
         return []
     if ff_splice:
         max_total_k = min(max(int(k_draft) * 2, int(k_draft) + 8), int(rem) - 1, verify_room)
-        return verifier.build_gaad_draft_plan(
+        plan = verifier.build_gaad_draft_plan(
             json_matcher,
             gen_ids,
             lambda ctx, rk: drafter.draft(ctx, mode=mode, max_k=rk),
@@ -1047,6 +1091,7 @@ def _plan_ovis_json_gaad_drafts(
             max_total_tokens=max_total_k,
             pld_drafter=drafter,
         )
+        return _trim_stopping_suffix_from_gaad_plan(json_matcher, plan)
     raw_drafts = drafter.draft(gen_ids, mode=mode, max_k=max_model_k)
     if not raw_drafts:
         return []

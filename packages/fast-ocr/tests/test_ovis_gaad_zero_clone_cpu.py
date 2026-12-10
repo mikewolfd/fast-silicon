@@ -941,44 +941,49 @@ def test_ovis_gaad_wrapped_matchers_exception_rollback_and_tok_cap_excess_rollba
         assert spies[0].deep_copy_calls == 0
         assert spies[0].is_stopped() is True and spies[0].is_accepting() is True
 
-    # 4. Mid-verify exception atomically rolls back in-place `spec_json_consumed` advances!
+    # 4. Mid-verify exception atomically rolls back in-place GaaD matcher advances!
+    import fast_ocr.ovis_engine as ovis_mod
+
     exc_spies: list[_DeepCopyAndRollbackSpyMatcher] = []
     _patch_spy_grammar_helper(monkeypatch, exc_spies)
     lm_exc = _ScriptedOvisLM(tok.vocab_size, target_ids, eos_token_id=tok.eos_token_id, prompt_len=prompt_len)
     eng_exc = _build_engine(tok, lm_exc, monkeypatch, draft_k=4, max_tokens=64)
 
     pre_exc_mask: list[np.ndarray] = []
+    orig_verify_gaad = ovis_mod._verify_ovis_json_gaad_round
 
-    def _boom_verify(
-        _lm: Any,
-        _cache: Any,
-        _last_tok: int,
-        drafts: Sequence[int],
-        *,
-        pick_token_gpu_fn: Callable[..., int],
-        **_kwargs: Any,
-    ) -> tuple[list[int], mx.array, int]:
+    def _boom_verify_gaad(
+        verifier: Any,
+        jm: Any,
+        pending_tokens: Sequence[int],
+        draft_plan: Sequence[tuple[int, bool]],
+        pick_token_fn: Callable[[int, Any, list[int]], int],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         pre_exc_mask.append(_mask_u32(exc_spies[0], tok.vocab_size))
-        # Accept first 2 draft tokens in-place (advancing `spec_json_consumed == 2`), then raise!
-        assert len(drafts) >= 2
-        for i in range(2):
-            dt = int(drafts[i])
-            picked = pick_token_gpu_fn(i, dt, None, lambda _d=dt: np.eye(tok.vocab_size, dtype=np.float32)[_d] * 10.0)
-            assert picked == dt
-        raise RuntimeError("injected mid-verify failure")
+        pick_calls = {"n": 0}
 
-    monkeypatch.setattr("fast_ocr.ovis_engine.verify_draft_sequence_b1", _boom_verify)
+        def _failing_pick(slot_j: int, cur_m: Any, hist: list[int]) -> int:
+            pick_calls["n"] += 1
+            if pick_calls["n"] >= 2:
+                raise RuntimeError("injected mid-verify failure")
+            return pick_token_fn(slot_j, cur_m, hist)
+
+        return orig_verify_gaad(
+            verifier, jm, pending_tokens, draft_plan, _failing_pick, **kwargs
+        )
+
+    monkeypatch.setattr("fast_ocr.ovis_engine._verify_ovis_json_gaad_round", _boom_verify_gaad)
     with pytest.raises(RuntimeError, match="injected mid-verify failure"):
         eng_exc.ocr_image(img, schema=schema_str, speculative="vision+self", pre_analysis=pre_vis)
+    monkeypatch.setattr("fast_ocr.ovis_engine._verify_ovis_json_gaad_round", orig_verify_gaad)
     assert len(pre_exc_mask) == 1
     assert exc_spies[0].deep_copy_calls == 0
     assert np.array_equal(_mask_u32(exc_spies[0], tok.vocab_size), pre_exc_mask[0])
 
-    # 5. Defensive `tok_cap` excess rollback when `spec_json_consumed > kept_in_gen`!
+    # 5. Tight `tok_cap` enforcement on unified GaaD verify never advances matcher past emitted tokens!
     cap_spies: list[_DeepCopyAndRollbackSpyMatcher] = []
     _patch_spy_grammar_helper(monkeypatch, cap_spies)
-    # Upfront FF for `schema` is `{"first":"` (len 4); first_tok = `LATTE` (total 5) triggers FF `","second":"` (len 4 -> 9).
-    # Use a free-string schema so `len(pending_tokens) == 1` right after `first_tok`!
     schema_free = {
         "type": "object",
         "properties": {"first": {"type": "string"}},
@@ -987,40 +992,14 @@ def test_ovis_gaad_wrapped_matchers_exception_rollback_and_tok_cap_excess_rollba
     }
     free_json = '{"first":"LATTE"}'
     free_ids = tok.encode(free_json)
-    # Let `tok_cap` allow upfront + first_tok + 2 more tokens, then force `verify_draft_sequence_b1` to accept 3 drafts!
     gh_free = GrammarHelper(tok, schema_free)
     up_len = len(gh_free.upfront_ff)
-    cap_tight = up_len + 3  # upfront + first_tok + 2 tokens allowed in post-loop -> excess = 3 - 2 = 1 rollback!
+    cap_tight = up_len + 3  # upfront + first_tok + 2 more tokens allowed
 
     lm_cap = _ScriptedOvisLM(tok.vocab_size, free_ids, eos_token_id=tok.eos_token_id, prompt_len=prompt_len)
     eng_cap = _build_engine(tok, lm_cap, monkeypatch, draft_k=4, max_tokens=cap_tight)
-    extra_toks = tok.encode("LATTE") * 2  # repeated valid string chars so 3 drafts are valid
+    extra_toks = tok.encode("LATTE") * 2  # repeated valid string chars so multiple drafts are proposed
 
-    def _over_accept_verify(
-        _lm: Any,
-        _cache: Any,
-        _last_tok: int,
-        drafts: Sequence[int],
-        *,
-        pick_token_gpu_fn: Callable[..., int],
-        **_kwargs: Any,
-    ) -> tuple[list[int], mx.array, int]:
-        em: list[int] = []
-        # Consume 3 identical valid tokens (exceeding remaining `tok_cap` budget of 2 -> forces rollback(1)!).
-        fake_drafts = list(drafts)
-        while len(fake_drafts) < 3:
-            fake_drafts.append(fake_drafts[-1])
-        # Mutate caller's `drafts` list in-place so `_pick_spec_gpu` sees `step_idx < len(drafts)` for 3 steps!
-        if isinstance(drafts, list):
-            drafts[:] = fake_drafts[:3]
-        for i in range(3):
-            dt = int(drafts[i])
-            picked = pick_token_gpu_fn(i, dt, None, lambda _d=dt: np.eye(tok.vocab_size, dtype=np.float32)[_d] * 10.0)
-            em.append(picked)
-        em.append(int(drafts[-1]))
-        return em, mx.zeros((1, 4, 8), dtype=mx.float32), 3  # guard: allow-fp32
-
-    monkeypatch.setattr("fast_ocr.ovis_engine.verify_draft_sequence_b1", _over_accept_verify)
     res_cap = eng_cap.ocr_image(
         img,
         schema=schema_free,
@@ -1029,7 +1008,7 @@ def test_ovis_gaad_wrapped_matchers_exception_rollback_and_tok_cap_excess_rollba
         pre_analysis=_make_pre_vision('{"first":"' + tok.decode(extra_toks) + '"}'),
     )
     assert cap_spies[0].deep_copy_calls == 0
-    # Oracle matcher that consumed ONLY the exact emitted tokens must match bitmask identically (proving rollback(1) ran!).
+    # Oracle matcher that consumed ONLY the exact emitted tokens must match bitmask identically!
     oracle_m = gh_free.new_matcher()
     emitted_ids = tok.encode(res_cap.raw_text)
     assert len(emitted_ids) == cap_tight
