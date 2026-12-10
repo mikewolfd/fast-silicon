@@ -62,6 +62,7 @@ __all__ = [
     "VALID_ANTI_FORGETTING_MODES",
     "VALID_PROUD_SHRINKAGE_MODES",
     "apply_residual_norm_clamp",
+    "apply_rms_normalize",
     "compute_nullspace_projector_fp64",
     "compute_oas_shrinkage_fp64",
     "compute_proud_basis_fp64",
@@ -407,6 +408,8 @@ def project_lora_a_nullspace_np(
 
 
 _RESIDUAL_CLAMP_OPS: dict[str, Any] | None = None
+_RMS_NORM_OPS: dict[str, Any] | None = None
+_CPU_RMS_NORM_D1_OP: Any | None = None
 DEFAULT_CPU_CLAMP_CHUNK_ROWS: int = 4096
 
 
@@ -424,8 +427,8 @@ def _build_residual_norm_clamp_msl_sources() -> tuple[str, str]:
     float max_ratio = fparams[0];
     float eps = fparams[1];
 
-    const device T_D* d_row = delta + (size_t)row * D;
-    const device T_Y* y_row = y_base + (size_t)row * D;
+    auto d_row = delta + (size_t)row * D;
+    auto y_row = y_base + (size_t)row * D;
     device T_D* o_row = out + (size_t)row * D;
 
     float sum_d2 = 0.0f;
@@ -492,9 +495,9 @@ def _build_residual_norm_clamp_msl_sources() -> tuple[str, str]:
     float max_ratio = fparams[0];
     float eps = fparams[1];
 
-    const device T_D* d_row = delta + (size_t)row * D;
-    const device T_Y* y_row = y_base + (size_t)row * D;
-    const device T_D* g_row = grad_out + (size_t)row * D;
+    auto d_row = delta + (size_t)row * D;
+    auto y_row = y_base + (size_t)row * D;
+    auto g_row = grad_out + (size_t)row * D;
     device T_D* gd_row = grad_delta + (size_t)row * D;
 
     float sum_d2 = 0.0f;
@@ -723,6 +726,319 @@ def apply_residual_norm_clamp(
     return _clamp_block(delta, y_base)
 
 
+def _build_rms_normalize_msl_sources() -> tuple[str, str]:
+    """Return `(fwd_src, bwd_src)` fused zero-materialization Metal kernels for `apply_rms_normalize`.
+
+    Computes per-token FP32 RMS normalization `x / sqrt(mean(x^2) + eps)` in registers (zero
+    `[B, T, D]` FP32 activation copies) and exact analytical VJP preserving `x.dtype` (`fs-0z0j`).
+    """
+    fwd_src = r"""
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint tpg = threads_per_threadgroup.x;
+    uint D = params[0];
+    float eps = fparams[0];
+
+    auto x_row = x + (size_t)row * D;
+    device T_X* o_row = out + (size_t)row * D;
+
+    float sum_x2 = 0.0f;
+    uint d4 = D >> 2;
+    for (uint i = tid; i < d4; i += tpg) {
+        uint off = i << 2;
+        float4 xv = float4(float(x_row[off]), float(x_row[off + 1]), float(x_row[off + 2]), float(x_row[off + 3]));
+        sum_x2 += dot(xv, xv);
+    }
+    uint tail = d4 << 2;
+    for (uint i = tail + tid; i < D; i += tpg) {
+        float xv = float(x_row[i]);
+        sum_x2 = fma(xv, xv, sum_x2);
+    }
+
+    sum_x2 = simd_sum(sum_x2);
+    threadgroup float tg_x2[8];
+    uint sg = tid >> 5;
+    uint lane = thread_index_in_simdgroup;
+    uint num_sgs = tpg >> 5;
+    if (lane == 0u) {
+        tg_x2[sg] = sum_x2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float vx = (lane < num_sgs) ? tg_x2[lane] : 0.0f;
+        vx = simd_sum(vx);
+        if (lane == 0u) {
+            float inv_d = 1.0f / float(D);
+            tg_x2[0] = 1.0f / sqrt(vx * inv_d + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = tg_x2[0];
+    for (uint i = tid; i < d4; i += tpg) {
+        uint off = i << 2;
+        o_row[off]     = static_cast<T_X>(float(x_row[off])     * inv_rms);
+        o_row[off + 1] = static_cast<T_X>(float(x_row[off + 1]) * inv_rms);
+        o_row[off + 2] = static_cast<T_X>(float(x_row[off + 2]) * inv_rms);
+        o_row[off + 3] = static_cast<T_X>(float(x_row[off + 3]) * inv_rms);
+    }
+    for (uint i = tail + tid; i < D; i += tpg) {
+        o_row[i] = static_cast<T_X>(float(x_row[i]) * inv_rms);
+    }
+    """
+    bwd_src = r"""
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint tpg = threads_per_threadgroup.x;
+    uint D = params[0];
+    float eps = fparams[0];
+
+    auto x_row = x + (size_t)row * D;
+    auto g_row = grad_out + (size_t)row * D;
+    device T_X* gx_row = grad_x + (size_t)row * D;
+
+    if (D == 1u) {
+        if (tid == 0u) {
+            float xv = float(x_row[0]);
+            float gv = float(g_row[0]);
+            float m2 = fma(xv, xv, eps);
+            float inv_rms = 1.0f / sqrt(m2);
+            float out_g = isfinite(xv) ? ((gv * inv_rms) * (eps / m2)) : (xv * inv_rms);
+            gx_row[0] = static_cast<T_X>(out_g);
+        }
+        return;
+    }
+
+    float sum_x2 = 0.0f;
+    float sum_gx = 0.0f;
+    uint d4 = D >> 2;
+    for (uint i = tid; i < d4; i += tpg) {
+        uint off = i << 2;
+        float4 xv = float4(float(x_row[off]), float(x_row[off + 1]), float(x_row[off + 2]), float(x_row[off + 3]));
+        float4 gv = float4(float(g_row[off]), float(g_row[off + 1]), float(g_row[off + 2]), float(g_row[off + 3]));
+        sum_x2 += dot(xv, xv);
+        sum_gx += dot(gv, xv);
+    }
+    uint tail = d4 << 2;
+    for (uint i = tail + tid; i < D; i += tpg) {
+        float xv = float(x_row[i]);
+        float gv = float(g_row[i]);
+        sum_x2 = fma(xv, xv, sum_x2);
+        sum_gx = fma(gv, xv, sum_gx);
+    }
+
+    sum_x2 = simd_sum(sum_x2);
+    sum_gx = simd_sum(sum_gx);
+    threadgroup float tg_x2[8];
+    threadgroup float tg_gx[8];
+    uint sg = tid >> 5;
+    uint lane = thread_index_in_simdgroup;
+    uint num_sgs = tpg >> 5;
+    if (lane == 0u) {
+        tg_x2[sg] = sum_x2;
+        tg_gx[sg] = sum_gx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float vx = (lane < num_sgs) ? tg_x2[lane] : 0.0f;
+        float vgx = (lane < num_sgs) ? tg_gx[lane] : 0.0f;
+        vx = simd_sum(vx);
+        vgx = simd_sum(vgx);
+        if (lane == 0u) {
+            float inv_d = 1.0f / float(D);
+            float mean_x2_eps = vx * inv_d + eps;
+            tg_x2[0] = 1.0f / sqrt(mean_x2_eps);
+            tg_gx[0] = (vgx * inv_d) / mean_x2_eps;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = tg_x2[0];
+    float coeff = tg_gx[0];
+    for (uint i = tid; i < d4; i += tpg) {
+        uint off = i << 2;
+        gx_row[off]     = static_cast<T_X>(inv_rms * (float(g_row[off])     - coeff * float(x_row[off])));
+        gx_row[off + 1] = static_cast<T_X>(inv_rms * (float(g_row[off + 1]) - coeff * float(x_row[off + 1])));
+        gx_row[off + 2] = static_cast<T_X>(inv_rms * (float(g_row[off + 2]) - coeff * float(x_row[off + 2])));
+        gx_row[off + 3] = static_cast<T_X>(inv_rms * (float(g_row[off + 3]) - coeff * float(x_row[off + 3])));
+    }
+    for (uint i = tail + tid; i < D; i += tpg) {
+        gx_row[i] = static_cast<T_X>(inv_rms * (float(g_row[i]) - coeff * float(x_row[i])));
+    }
+    """
+    return fwd_src, bwd_src
+
+
+def _get_rms_normalize_ops() -> dict[str, Any]:
+    global _RMS_NORM_OPS
+    if _RMS_NORM_OPS is not None:
+        return _RMS_NORM_OPS
+
+    import mlx.core as mx  # noqa: PLC0415
+
+    fwd_src, bwd_src = _build_rms_normalize_msl_sources()
+    fwd_kern = mx.fast.metal_kernel(
+        name="fs_rms_normalize_fwd",
+        input_names=["x", "params", "fparams"],
+        output_names=["out"],
+        source=fwd_src,
+        ensure_row_contiguous=True,
+    )
+    bwd_kern = mx.fast.metal_kernel(
+        name="fs_rms_normalize_bwd",
+        input_names=["x", "grad_out", "params", "fparams"],
+        output_names=["grad_x"],
+        source=bwd_src,
+        ensure_row_contiguous=True,
+    )
+
+    def _tpg_for_d(d_dim: int) -> int:
+        if d_dim >= 1024:
+            return 256
+        if d_dim >= 256:
+            return 128
+        return 64
+
+    supported_g_dts = (mx.bfloat16, mx.float16, mx.float32)
+
+    @mx.custom_function
+    def _fused_metal_rms_normalize(x: Any, fparams: Any) -> Any:
+        orig_shape = x.shape
+        d_dim = int(orig_shape[-1])
+        rows = int(x.size) // d_dim
+        tpg = _tpg_for_d(d_dim)
+        params = mx.array([d_dim], dtype=mx.uint32)
+        (out,) = fwd_kern(
+            inputs=[x.reshape(rows, d_dim), params, fparams],
+            template=[("T_X", x.dtype)],
+            grid=(tpg, rows, 1),
+            threadgroup=(tpg, 1, 1),
+            output_shapes=[(rows, d_dim)],
+            output_dtypes=[x.dtype],
+        )
+        return out.reshape(orig_shape)
+
+    @_fused_metal_rms_normalize.vjp
+    def _fused_metal_rms_normalize_vjp(primals: Any, cotangents: Any, _outputs: Any) -> Any:
+        x, fparams = primals
+        grad_out = cotangents
+        orig_shape = x.shape
+        d_dim = int(orig_shape[-1])
+        rows = int(x.size) // d_dim
+        tpg = _tpg_for_d(d_dim)
+        params = mx.array([d_dim], dtype=mx.uint32)
+        g_in = grad_out if grad_out.dtype in supported_g_dts else grad_out.astype(mx.float32)  # guard: allow-fp32
+        (grad_x,) = bwd_kern(
+            inputs=[x.reshape(rows, d_dim), g_in.reshape(rows, d_dim), params, fparams],
+            template=[("T_X", x.dtype), ("T_G", g_in.dtype)],
+            grid=(tpg, rows, 1),
+            threadgroup=(tpg, 1, 1),
+            output_shapes=[(rows, d_dim)],
+            output_dtypes=[x.dtype],
+        )
+        return grad_x.reshape(orig_shape), mx.zeros_like(fparams)
+
+    _RMS_NORM_OPS = {
+        "fwd_kern": fwd_kern,
+        "bwd_kern": bwd_kern,
+        "fused_op": _fused_metal_rms_normalize,
+    }
+    return _RMS_NORM_OPS
+
+
+def _get_cpu_rms_norm_d1_op() -> Any:
+    global _CPU_RMS_NORM_D1_OP
+    if _CPU_RMS_NORM_D1_OP is not None:
+        return _CPU_RMS_NORM_D1_OP
+
+    import mlx.core as mx  # noqa: PLC0415
+
+    @mx.custom_function
+    def _cpu_rms_norm_d1(x: Any, fparams: Any) -> Any:
+        orig_dt = x.dtype
+        x_f32 = x if orig_dt == mx.float32 else x.astype(mx.float32)  # guard: allow-fp32 (D=1 RMS norm stability)
+        out_f32 = x_f32 / mx.sqrt(x_f32 * x_f32 + fparams)
+        return out_f32 if orig_dt == mx.float32 else out_f32.astype(orig_dt)
+
+    @_cpu_rms_norm_d1.vjp
+    def _cpu_rms_norm_d1_vjp(primals: Any, cotangents: Any, _outputs: Any) -> Any:
+        x, fparams = primals
+        grad_out = cotangents
+        orig_dt = x.dtype
+        x_f32 = x if orig_dt == mx.float32 else x.astype(mx.float32)  # guard: allow-fp32 (D=1 VJP stability)
+        g_f32 = grad_out if grad_out.dtype == mx.float32 else grad_out.astype(mx.float32)  # guard: allow-fp32
+        m2 = x_f32 * x_f32 + fparams
+        inv_rms = mx.array(1.0, dtype=mx.float32) / mx.sqrt(m2)  # guard: allow-fp32
+        gx_f32 = mx.where(mx.isfinite(x_f32), (g_f32 * inv_rms) * (fparams / m2), x_f32 * inv_rms)
+        gx = gx_f32 if orig_dt == mx.float32 else gx_f32.astype(orig_dt)
+        return gx, mx.zeros_like(fparams)
+
+    _CPU_RMS_NORM_D1_OP = _cpu_rms_norm_d1
+    return _CPU_RMS_NORM_D1_OP
+
+
+def apply_rms_normalize(
+    x: Any,
+    *,
+    eps: float = 1e-6,
+) -> Any:
+    """Zero-materialization per-token RMS normalization: `x / sqrt(mean(x^2) + eps)` (lazy MLX).
+
+    Preserves `x.dtype` (`BF16`/`FP16`/`FP32`) without materializing intermediate `[B, T, D]` FP32
+    activation copies on Metal GPU (fused register-FP32 `simd_sum` kernel with exact analytical VJP,
+    `fs-0z0j`) and uses bounded-memory row chunking on large non-FP32 CPU inputs.
+    """
+    if isinstance(eps, bool):
+        raise ValueError(f"eps must be finite and > 0, got {eps!r}")
+    ep = float(eps)
+    if not (math.isfinite(ep) and ep > 0.0):
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
+    with np.errstate(over="ignore", under="ignore"):
+        ep32 = float(np.float32(ep))
+    if not (math.isfinite(ep32) and ep32 > 0.0):
+        raise ValueError(f"eps={eps!r} is not representable as a positive finite float32 (got {ep32!r})")
+    import mlx.core as mx  # noqa: PLC0415
+
+    orig_dt = x.dtype
+    if not mx.issubdtype(orig_dt, mx.floating):
+        raise TypeError(f"apply_rms_normalize requires a floating-point tensor, got dtype={orig_dt}")
+    if int(x.ndim) < 1:
+        raise ValueError(f"apply_rms_normalize requires x.ndim >= 1, got shape={x.shape}")
+    if int(x.size) == 0:
+        return x
+
+    supported_dts = (mx.bfloat16, mx.float16, mx.float32)
+    if (
+        mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+        and int(x.shape[-1]) > 0
+        and orig_dt in supported_dts
+    ):
+        ops = _get_rms_normalize_ops()
+        fparams = mx.array([ep32], dtype=mx.float32)  # guard: allow-fp32
+        return ops["fused_op"](x, fparams)
+
+    if int(x.shape[-1]) == 1:
+        fparams = mx.array(ep32, dtype=mx.float32)  # guard: allow-fp32
+        return _get_cpu_rms_norm_d1_op()(x, fparams)
+
+    def _norm_block(x_blk: Any) -> Any:
+        x_f32 = x_blk if x_blk.dtype == mx.float32 else x_blk.astype(mx.float32)  # guard: allow-fp32 (RMS norm stability)
+        out_f32 = x_f32 / mx.sqrt(mx.mean(x_f32 * x_f32, axis=-1, keepdims=True) + ep32)
+        return out_f32 if orig_dt == mx.float32 else out_f32.astype(orig_dt)
+
+    if x.ndim >= 2 and orig_dt != mx.float32:
+        d_dim = int(x.shape[-1])
+        rows = int(x.size) // d_dim
+        if rows > DEFAULT_CPU_CLAMP_CHUNK_ROWS:
+            x_2d = x.reshape(rows, d_dim)
+            chunks = [
+                _norm_block(x_2d[i : i + DEFAULT_CPU_CLAMP_CHUNK_ROWS])
+                for i in range(0, rows, DEFAULT_CPU_CLAMP_CHUNK_ROWS)
+            ]
+            return mx.concatenate(chunks, axis=0).reshape(x.shape)
+
+    return _norm_block(x)
+
+
 def project_lora_grad_nullspace_mx(
     grad_a: Any,
     p_perp: Any,
@@ -920,19 +1236,48 @@ def _build_mlx_adapter_classes() -> dict[str, Any]:
             return self._frozen_basis[0]
 
         def __call__(self, u: Any, y_base: Any) -> tuple[Any, dict[str, Any]]:
-            u_f32 = u.astype(mx.float32)  # guard: allow-fp32
-            yb_f32 = mx.stop_gradient(y_base.astype(mx.float32))  # guard: allow-fp32
+            """Compute clamped MoL residual delta and routing telemetry (`reserve_gamma`, `kl_disagreement`).
 
-            u_hat = u_f32 / mx.sqrt(mx.mean(u_f32 * u_f32, axis=-1, keepdims=True) + 1e-6)
-            y_hat = yb_f32 / mx.sqrt(mx.mean(yb_f32 * yb_f32, axis=-1, keepdims=True) + 1e-6)
+            Returns `delta_final` in `y_base.dtype` for `bfloat16`/`float32` inputs (using fused
+            register-FP32 RMS normalization and residual clamping with zero full `[B, T, D]` FP32
+            activation copies) and upcasts `float16` (or non-BF16/FP32) inputs to `float32` to
+            prevent FP16 gradient underflow and pre-clamp overflow. Frozen `P_fixed` projection
+            always executes in exact FP32 via bounded row chunks (`<= DEFAULT_CPU_CLAMP_CHUNK_ROWS`)
+            to preserve Table S24 isometry (`<= 5e-4`).
+            """
+            # Keep native low-precision matmuls/output strictly to BF16/FP32 (FP16 overflows pre-clamp & collapses grads).
+            native_dts = (mx.bfloat16, mx.float32)
+            u_in = u if u.dtype in native_dts else u.astype(mx.float32)  # guard: allow-fp32 (FP16 safety)
+            yb_raw = mx.stop_gradient(y_base)
+            yb_in = yb_raw if yb_raw.dtype in native_dts else yb_raw.astype(mx.float32)  # guard: allow-fp32 (FP16 safety)
+            u_dt = u_in.dtype
+            y_dt = yb_in.dtype
 
-            logits_in = (mx.matmul(u_hat, self.w_in.T) + self.b_in) / self.tau
-            logits_out = (mx.matmul(y_hat, self.w_out.T) + self.b_out) / self.tau
+            u_hat = apply_rms_normalize(u_in, eps=1e-6)
+            y_hat = apply_rms_normalize(yb_in, eps=1e-6)
+
+            w_in_dt = self.w_in if self.w_in.dtype == u_dt else self.w_in.astype(u_dt)
+            w_out_dt = self.w_out if self.w_out.dtype == y_dt else self.w_out.astype(y_dt)
+            w_beta_dt = self.w_beta if self.w_beta.dtype == u_dt else self.w_beta.astype(u_dt)
+
+            logits_in = mx.matmul(u_hat, w_in_dt.T)
+            if logits_in.dtype != mx.float32:
+                logits_in = logits_in.astype(mx.float32)  # guard: allow-fp32 (tiny [..., G] gate logits)
+            logits_in = (logits_in + self.b_in) / self.tau
+
+            logits_out = mx.matmul(y_hat, w_out_dt.T)
+            if logits_out.dtype != mx.float32:
+                logits_out = logits_out.astype(mx.float32)  # guard: allow-fp32 (tiny [..., G] gate logits)
+            logits_out = (logits_out + self.b_out) / self.tau
+
             log_p1 = logits_in - mx.logsumexp(logits_in, axis=-1, keepdims=True)
             log_p2 = logits_out - mx.logsumexp(logits_out, axis=-1, keepdims=True)
             p1 = mx.exp(log_p1)
 
-            beta = mx.sigmoid(mx.sum(u_hat * self.w_beta, axis=-1, keepdims=True) + self.b_beta)
+            beta_dot = mx.matmul(u_hat, w_beta_dt[:, None])
+            if beta_dot.dtype != mx.float32:
+                beta_dot = beta_dot.astype(mx.float32)  # guard: allow-fp32 (tiny [..., 1] beta gate)
+            beta = mx.sigmoid(beta_dot + self.b_beta)
             log_q_unnorm = (1.0 - beta) * log_p1 + beta * log_p2
             log_q = log_q_unnorm - mx.logsumexp(log_q_unnorm, axis=-1, keepdims=True)
             q = mx.exp(log_q)
@@ -941,14 +1286,40 @@ def _build_mlx_adapter_classes() -> dict[str, Any]:
             w_d = mx.logaddexp(mx.array(0.0, dtype=mx.float32), self.w_d_raw)  # guard: allow-fp32
             gamma = mx.sigmoid(w_d * d_kl + self.b_d)
 
-            z = mx.matmul(u_f32, mx.stop_gradient(self.P_fixed))
+            p_sg = mx.stop_gradient(self.P_fixed)
+            if u_dt == mx.float32:
+                z = mx.matmul(u_in, p_sg)
+            else:
+                lead_u = u_in.shape[:-1]
+                d_in = int(u_in.shape[-1])
+                n_rows = int(u_in.size) // d_in if d_in > 0 else 0
+                if n_rows == 0:
+                    z = mx.zeros((*lead_u, self.rank), dtype=mx.float32)  # guard: allow-fp32
+                else:
+                    u_2d = u_in.reshape(n_rows, d_in)
+                    chunk_rows = DEFAULT_CPU_CLAMP_CHUNK_ROWS
+                    if n_rows <= chunk_rows:
+                        z_2d = mx.matmul(u_2d.astype(mx.float32), p_sg)  # guard: allow-fp32 (exact FP32 P_fixed isometry)
+                    else:
+                        z_chunks = [
+                            mx.matmul(u_2d[i : i + chunk_rows].astype(mx.float32), p_sg)  # guard: allow-fp32 (bounded chunk FP32 P_fixed)
+                            for i in range(0, n_rows, chunk_rows)
+                        ]
+                        z_2d = mx.concatenate(z_chunks, axis=0)
+                    z = z_2d.reshape(*lead_u, self.rank)
             lead_shape = z.shape[:-1]
             z_grp = z.reshape(*lead_shape, self.num_groups, self.group_dim)
             z_routed = (z_grp * (q[..., :, None] * float(self.num_groups))).reshape(*lead_shape, self.rank)
-            delta_raw = mx.matmul(z_routed, self.B.T)
 
-            delta_clamped = apply_residual_norm_clamp(delta_raw, yb_f32, max_ratio=self.norm_clamp_ratio)
-            delta_final = (1.0 - gamma) * delta_clamped
+            z_routed_dt = z_routed if z_routed.dtype == y_dt else z_routed.astype(y_dt)
+            b_dt = self.B if self.B.dtype == y_dt else self.B.astype(y_dt)
+            delta_raw = mx.matmul(z_routed_dt, b_dt.T)
+
+            delta_clamped = apply_residual_norm_clamp(delta_raw, yb_in, max_ratio=self.norm_clamp_ratio)
+            one_minus_gamma = 1.0 - gamma
+            if one_minus_gamma.dtype != delta_clamped.dtype:
+                one_minus_gamma = one_minus_gamma.astype(delta_clamped.dtype)
+            delta_final = one_minus_gamma * delta_clamped
             return delta_final, {"reserve_gamma": gamma, "kl_disagreement": d_kl}
 
         def isometric_reg_sq(self) -> Any:
