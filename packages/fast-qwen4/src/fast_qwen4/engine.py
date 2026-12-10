@@ -1,5 +1,6 @@
 """Single-request text, chat, batched rolling, and streaming generation for Qwen4."""
 
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from fast_shared.grammar import (
 )
 from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
 from fast_shared.runtime_lessons import resolve_safe_wired_limit_bytes
+from fast_shared.suffix_drafter import MOE_SUFFIX_MIN_MATCH_LEN, SessionSuffixTree
 
 from ._checkpoint import MTPWeightsMissingError, load_qwen4_mtp
 from ._head import _logit_tile
@@ -335,6 +337,10 @@ def _flush_utf8_delta(
     return "", emitted_chars
 
 
+_DEFAULT_AUTO_SUFFIX_CASCADE: bool = True
+_MAX_SESSION_DRAFTER_BYTES: int = 4 * 1024 * 1024
+
+
 def _normalize_speculative(speculative: bool | str | None) -> bool | None:
     if speculative is None or speculative == "auto":
         return None
@@ -342,6 +348,16 @@ def _normalize_speculative(speculative: bool | str | None) -> bool | None:
         return speculative
     raise ValueError(
         f"speculative must be None, 'auto', False, or True; got {speculative!r}"
+    )
+
+
+def _normalize_suffix_cascade(suffix_cascade: bool | str | None) -> bool | None:
+    if suffix_cascade is None or suffix_cascade == "auto":
+        return None
+    if isinstance(suffix_cascade, bool):
+        return suffix_cascade
+    raise ValueError(
+        f"suffix_cascade must be None, 'auto', False, or True; got {suffix_cascade!r}"
     )
 
 
@@ -470,6 +486,9 @@ class FastQwen4Engine:
         prefix_disk_pin_sessions: bool = False,
         prefix_disk_snapshot_stride: int = 2,
         prefix_disk_snapshot_codec: str = "auto",
+        suffix_cascade: bool | str | None = "auto",
+        session_drafter_max_bytes: int = _MAX_SESSION_DRAFTER_BYTES,
+        max_drafter_sessions: int = 8,
         **load_options,
     ):
         if prefill_chunk_size < 1:
@@ -520,6 +539,20 @@ class FastQwen4Engine:
         if isinstance(prefix_disk_snapshot_stride, bool) or int(prefix_disk_snapshot_stride) < 0:
             raise ValueError(
                 f"prefix_disk_snapshot_stride must be >= 0; got {prefix_disk_snapshot_stride!r}"
+            )
+        norm_suffix_cascade = _normalize_suffix_cascade(suffix_cascade)
+        if (
+            isinstance(session_drafter_max_bytes, (bool, np.bool_))
+            or int(session_drafter_max_bytes) < 65_536
+            or int(session_drafter_max_bytes) > _MAX_SESSION_DRAFTER_BYTES
+        ):
+            raise ValueError(
+                "session_drafter_max_bytes must be in [65536, 4194304]; "
+                f"got {session_drafter_max_bytes!r}"
+            )
+        if isinstance(max_drafter_sessions, (bool, np.bool_)) or int(max_drafter_sessions) < 1:
+            raise ValueError(
+                f"max_drafter_sessions must be >= 1; got {max_drafter_sessions!r}"
             )
         if prefix_cache_mb is None or prefix_cache_mb == 0:
             resolved_prefix_budget_bytes: int | None = 0
@@ -576,6 +609,12 @@ class FastQwen4Engine:
         )
         self.indexer_transient_bf16_prefill: bool = bool(indexer_transient_bf16_prefill)
         self._load_mtp_policy = load_mtp
+        self._suffix_cascade_policy: bool | None = norm_suffix_cascade
+        self._session_drafter_max_bytes: int = int(session_drafter_max_bytes)
+        self._max_drafter_sessions: int = int(max_drafter_sessions)
+        self._session_drafters: OrderedDict[str, SessionSuffixTree] = OrderedDict()
+        self._ephemeral_suffix_drafter: SessionSuffixTree | None = None
+        self._active_stream: bool = False
         self._mtp_unavailable = False
         self._model_dir = None
         self.last_mtp_stats = None
@@ -777,8 +816,145 @@ class FastQwen4Engine:
                 out["prefix_disk"] = self.prefix_disk_store.stats()
             return out
 
+    def _ensure_session_drafter_state(self) -> OrderedDict[str, SessionSuffixTree]:
+        sessions = getattr(self, "_session_drafters", None)
+        if sessions is None:
+            sessions = OrderedDict()
+            self._session_drafters = sessions
+        if not hasattr(self, "_session_drafter_max_bytes"):
+            self._session_drafter_max_bytes = _MAX_SESSION_DRAFTER_BYTES
+        if not hasattr(self, "_max_drafter_sessions"):
+            self._max_drafter_sessions = 8
+        if not hasattr(self, "_ephemeral_suffix_drafter"):
+            self._ephemeral_suffix_drafter = None
+        return sessions
+
+    def get_or_create_session_drafter(self, session_id: str) -> SessionSuffixTree:
+        """Return (or lazily allocate) a bounded-LRU `SessionSuffixTree` (`<= 4 MiB`) for `session_id`."""
+        with self._lock:
+            sessions = self._ensure_session_drafter_state()
+            sid = str(session_id)
+            existing = sessions.get(sid)
+            if existing is not None:
+                sessions.move_to_end(sid)
+                return existing
+            max_sess = max(1, int(getattr(self, "_max_drafter_sessions", 8)))
+            while len(sessions) >= max_sess:
+                sessions.popitem(last=False)
+            max_b = max(
+                65_536,
+                min(
+                    _MAX_SESSION_DRAFTER_BYTES,
+                    int(getattr(self, "_session_drafter_max_bytes", _MAX_SESSION_DRAFTER_BYTES)),
+                ),
+            )
+            drafter = SessionSuffixTree(
+                max_bytes=max_b,
+                min_ngram=MOE_SUFFIX_MIN_MATCH_LEN,
+                adaptive_gate=True,
+            )
+            sessions[sid] = drafter
+            return drafter
+
+    def _check_no_active_stream(self, op_name: str) -> None:
+        """Fail closed if a `generate_chat_stream` generator is currently active on this engine."""
+        if getattr(self, "_active_stream", False):
+            raise RuntimeError(
+                f"Cannot call {op_name} while a generate_chat_stream is active on this engine"
+            )
+
+    @contextmanager
+    def _no_active_stream_scope(self, op_name: str) -> Iterator[None]:
+        self._check_no_active_stream(op_name)
+        yield
+
+    def clear_session_drafters(self, session_id: str | None = None) -> int:
+        """Clear one `session_id` or all cached `SessionSuffixTree` buffers (and ephemeral buffer)."""
+        with self._lock:
+            self._check_no_active_stream("clear_session_drafters")
+            sessions = getattr(self, "_session_drafters", None)
+            if session_id is not None:
+                if sessions is None:
+                    return 0
+                return 1 if sessions.pop(str(session_id), None) is not None else 0
+            freed = len(sessions) if sessions is not None else 0
+            if sessions is not None:
+                sessions.clear()
+            self._ephemeral_suffix_drafter = None
+            return freed
+
+    @contextmanager
+    def _stream_scope(self) -> Iterator[None]:
+        """Fail closed on same-thread re-entrant `generate_chat_stream` interleaving."""
+        if getattr(self, "_active_stream", False):
+            raise RuntimeError(
+                "Concurrent or re-entrant generate_chat_stream iteration on the same "
+                "FastQwen4Engine is not supported"
+            )
+        self._active_stream = True
+        try:
+            yield
+        finally:
+            self._active_stream = False
+
+    def _resolve_cascade_drafter(
+        self,
+        *,
+        suffix_cascade: bool | str | None = None,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
+    ) -> tuple[SessionSuffixTree | None, bool]:
+        req_policy = _normalize_suffix_cascade(suffix_cascade)
+        if req_policy is False:
+            return None, False
+        with self._lock:
+            if req_policy is True:
+                eff_enabled = True
+            else:
+                eng_policy = getattr(self, "_suffix_cascade_policy", None)
+                if eng_policy is False:
+                    eff_enabled = False
+                elif (
+                    eng_policy is True
+                    or session_drafter is not None
+                    or session_id is not None
+                ):
+                    eff_enabled = True
+                else:
+                    eff_enabled = bool(_DEFAULT_AUTO_SUFFIX_CASCADE)
+            if not eff_enabled:
+                return None, False
+            if session_drafter is not None:
+                return session_drafter, True
+            if session_id is not None:
+                return self.get_or_create_session_drafter(session_id), True
+            self._ensure_session_drafter_state()
+            if self._ephemeral_suffix_drafter is None:
+                max_b = max(
+                    65_536,
+                    min(
+                        _MAX_SESSION_DRAFTER_BYTES,
+                        int(
+                            getattr(
+                                self,
+                                "_session_drafter_max_bytes",
+                                _MAX_SESSION_DRAFTER_BYTES,
+                            )
+                        ),
+                    ),
+                )
+                self._ephemeral_suffix_drafter = SessionSuffixTree(
+                    max_bytes=max_b,
+                    min_ngram=MOE_SUFFIX_MIN_MATCH_LEN,
+                    adaptive_gate=True,
+                )
+            else:
+                self._ephemeral_suffix_drafter.reset_session()
+            return self._ephemeral_suffix_drafter, False
+
     def close(self):
         with self._lock:
+            self._check_no_active_stream("close")
             if not self._closed:
                 self._closed = True
                 for rolling_obj in list(self._rolling_cache.values()):
@@ -789,6 +965,10 @@ class FastQwen4Engine:
                         except Exception:
                             pass
                 self._rolling_cache.clear()
+                sessions = getattr(self, "_session_drafters", None)
+                if sessions is not None:
+                    sessions.clear()
+                self._ephemeral_suffix_drafter = None
                 self.vision_model = None
                 try:
                     if self.model is not None:
@@ -911,6 +1091,9 @@ class FastQwen4Engine:
         top_p: float = 1.0,
         seed: int | None = None,
         speculative: bool | str | None = None,
+        suffix_cascade: bool | str | None = None,
+        session_id: str | None = None,
+        session_drafter: SessionSuffixTree | None = None,
         loop_abort: bool = True,
         strip_fences: bool = False,
         enable_thinking: bool = False,
@@ -930,18 +1113,21 @@ class FastQwen4Engine:
         from .vision import (
             QWEN4_IMAGE_TOKEN_ID,
             QWEN4_OCR_PROMPT,
+            QWEN4_VISION_END_ID,
+            QWEN4_VISION_START_ID,
             build_qwen4_multimodal_prompt,
             qwen4_multimodal_prefill,
             strip_ocr_wrapper,
         )
 
         speculative = _normalize_speculative(speculative)
+        _normalize_suffix_cascade(suffix_cascade)
         prompt_text = QWEN4_OCR_PROMPT if prompt is None else str(prompt)
         pil_img = image if isinstance(image, _PILImage.Image) else _PILImage.open(image).convert("RGB")
         if pil_img.mode != "RGB":
             pil_img = pil_img.convert("RGB")
 
-        with self._lock, self._proud_batch_scope(
+        with self._lock, self._no_active_stream_scope("generate_vlm"), self._proud_batch_scope(
             enable_thinking=bool(enable_thinking),
             use_proud_adapter=bool(use_proud_adapter),
         ):
@@ -1031,12 +1217,26 @@ class FastQwen4Engine:
                         loop_abort=bool(loop_abort),
                         telemetry=None,
                     )
+                    eff_suffix_drafter, preserve_sess = self._resolve_cascade_drafter(
+                        suffix_cascade=suffix_cascade,
+                        session_drafter=session_drafter,
+                        session_id=session_id,
+                    )
                     res = run_decode_mtp(
                         self,
                         b1_state,
                         draft_k=draft_k,
                         mtp_tracker=mtp_tracker,
                         adaptive_circuit_breaker=(speculative is None),
+                        suffix_drafter=eff_suffix_drafter,
+                        preserve_session=preserve_sess,
+                        suffix_excluded_ids=frozenset(
+                            (
+                                QWEN4_VISION_START_ID,
+                                QWEN4_VISION_END_ID,
+                                QWEN4_IMAGE_TOKEN_ID,
+                            )
+                        ),
                     )
                     res.prompt_tokens = len(prompt_ids)
                     res.completion_tokens = len(res.token_ids)
@@ -1183,6 +1383,7 @@ class FastQwen4Engine:
         results: list[GenerationItem] = []
 
         with self._lock:
+            self._check_no_active_stream("ocr_images_batch")
             if self._closed or self.model is None:
                 raise RuntimeError("Qwen4 engine is closed")
             vis = self.ensure_vision_loaded()
@@ -1752,6 +1953,9 @@ class FastQwen4Engine:
         collect_telemetry=False,
         loop_abort=True,
         speculative=None,
+        suffix_cascade=None,
+        session_id=None,
+        session_drafter=None,
         enable_thinking=False,
         use_proud_adapter=True,
     ):
@@ -1764,7 +1968,8 @@ class FastQwen4Engine:
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
         speculative = _normalize_speculative(speculative)
-        with self._lock, self._proud_batch_scope(
+        _normalize_suffix_cascade(suffix_cascade)
+        with self._lock, self._no_active_stream_scope("generate"), self._proud_batch_scope(
             enable_thinking=bool(enable_thinking),
             use_proud_adapter=bool(use_proud_adapter),
         ):
@@ -1847,12 +2052,21 @@ class FastQwen4Engine:
                             loop_abort=bool(loop_abort),
                             telemetry=None,
                         )
+                        eff_suffix_drafter, preserve_sess = (
+                            self._resolve_cascade_drafter(
+                                suffix_cascade=suffix_cascade,
+                                session_drafter=session_drafter,
+                                session_id=session_id,
+                            )
+                        )
                         res = run_decode_mtp(
                             self,
                             b1_state,
                             draft_k=draft_k,
                             mtp_tracker=mtp_tracker,
                             adaptive_circuit_breaker=(speculative is None),
+                            suffix_drafter=eff_suffix_drafter,
+                            preserve_session=preserve_sess,
                         )
                         res.prompt_tokens = len(tokens)
                         res.completion_tokens = len(res.token_ids)
@@ -2236,6 +2450,9 @@ class FastQwen4Engine:
         collect_telemetry=False,
         loop_abort=True,
         speculative=None,
+        suffix_cascade=None,
+        session_id=None,
+        session_drafter=None,
         use_proud_adapter=True,
     ):
         eff_enable, effort, eff_think_budget, eff_ans_max = resolve_thinking_controls(
@@ -2252,6 +2469,7 @@ class FastQwen4Engine:
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
         speculative = _normalize_speculative(speculative)
+        _normalize_suffix_cascade(suffix_cascade)
         tools = validate_tools_spec(tools)
         if tools and json_schema is not None:
             raise ValueError("Cannot combine `tools` with `json_schema`")
@@ -2268,7 +2486,7 @@ class FastQwen4Engine:
         )
         if eff_enable:
             assert eff_think_budget is not None
-            with self._lock, self._proud_batch_scope(
+            with self._lock, self._no_active_stream_scope("chat"), self._proud_batch_scope(
                 enable_thinking=True,
                 use_proud_adapter=bool(use_proud_adapter),
             ):
@@ -2300,6 +2518,9 @@ class FastQwen4Engine:
             collect_telemetry=collect_telemetry,
             loop_abort=loop_abort,
             speculative=speculative,
+            suffix_cascade=suffix_cascade,
+            session_id=session_id,
+            session_drafter=session_drafter,
             enable_thinking=False,
             use_proud_adapter=bool(use_proud_adapter),
         )
@@ -2475,12 +2696,13 @@ class FastQwen4Engine:
                 },
             )
 
-        with self._lock, self._proud_batch_scope(
+        with self._lock, self._no_active_stream_scope("generate_batch"), self._proud_batch_scope(
             enable_thinking=bool(eff_enable),
             use_proud_adapter=bool(use_proud_adapter),
         ):
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
+            self.last_mtp_stats = None
 
             think_open_ids = (
                 list(self.tokenizer.encode(THINK_O, allow_special=True))
@@ -2600,7 +2822,10 @@ class FastQwen4Engine:
         answer_max_tokens: int | None = None,
         preserve_thinking: bool | None = True,
         tools: Sequence[dict[str, Any]] | None = None,
-        speculative: bool | None = None,
+        speculative: bool | str | None = None,
+        suffix_cascade: bool | str | None = None,
+        session_id: str | None = None,
+        session_drafter: SessionSuffixTree | None = None,
         loop_abort: bool = True,
         mode: str | None = None,
         compact: bool | None = None,
@@ -2616,6 +2841,7 @@ class FastQwen4Engine:
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
         speculative = _normalize_speculative(speculative)
+        _normalize_suffix_cascade(suffix_cascade)
         eff_enable, eff_effort, eff_think_budget, eff_ans_max = (
             resolve_thinking_controls(
                 enable_thinking=enable_thinking,
@@ -2630,12 +2856,13 @@ class FastQwen4Engine:
         if tools and json_schema is not None:
             raise ValueError("Cannot combine `tools` with `json_schema`")
 
-        with self._lock, self._proud_batch_scope(
+        with self._lock, self._stream_scope(), self._proud_batch_scope(
             enable_thinking=bool(eff_enable),
             use_proud_adapter=bool(use_proud_adapter),
         ):
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
+            self.last_mtp_stats = None
 
             think_open_ids = (
                 list(self.tokenizer.encode(THINK_O, allow_special=True))
@@ -2707,6 +2934,10 @@ class FastQwen4Engine:
 
             think_ids: list[int] = []
             generated_close = 0
+            stream_mtp_draft_k = 0
+            stream_mtp_tracker = None
+            stream_last_streams = None
+            hidden = None
             if eff_enable:
                 assert eff_think_budget is not None and think_close_id is not None
                 hidden = self._prefill(prompt_ids, cache)
@@ -2781,13 +3012,30 @@ class FastQwen4Engine:
                     and (matcher is None or not matcher.is_stopped())
                     else None
                 )
-            else:
-                hidden = (
-                    self._prefill(prompt_ids + upfront, cache)
-                    if len(upfront) < eff_ans_max
-                    and (matcher is None or not matcher.is_stopped())
-                    else None
-                )
+            elif len(upfront) < eff_ans_max and (
+                matcher is None or not matcher.is_stopped()
+            ):
+                if (
+                    speculative is not False
+                    and float(temperature) == 0.0
+                    and (eff_ans_max - len(upfront)) > 1
+                ):
+                    stream_mtp_draft_k = self._resolve_mtp_draft_k(
+                        has_grammar=(helper is not None),
+                        speculative=speculative,
+                    )
+                if stream_mtp_draft_k > 0:
+                    from .mtp import MAX_MTP_DRAFT_K, _MtpDraftTracker
+
+                    prompt_in_stream = prompt_ids + upfront
+                    stream_mtp_tracker = _MtpDraftTracker(
+                        self.model, cap + MAX_MTP_DRAFT_K + 4
+                    )
+                    stream_last_streams = self._prefill_with_streams(
+                        prompt_in_stream, cache, stream_mtp_tracker
+                    )
+                else:
+                    hidden = self._prefill(prompt_ids + upfront, cache)
 
             output: list[int] = list(upfront)
             content_ids: list[int] = list(upfront)
@@ -2809,7 +3057,106 @@ class FastQwen4Engine:
                 self.stop_ids if matcher is None else frozenset((helper.eos_token_id,))
             )
 
-            if hidden is not None:
+            def _stream_token_events(tok_id: int) -> list[dict[str, Any]]:
+                nonlocal emitted_content, in_tool_call, tool_buf, emitted_tool_calls, incomplete_tool_markup
+                events: list[dict[str, Any]] = []
+                if tool_open_id is not None and tool_close_id is not None:
+                    if not in_tool_call and tok_id == tool_open_id:
+                        tail_c, emitted_content = _flush_utf8_delta(
+                            self.tokenizer,
+                            content_ids,
+                            emitted_content,
+                            final=True,
+                        )
+                        if tail_c:
+                            events.append({"content": tail_c})
+                        in_tool_call = True
+                        tool_buf = [tok_id]
+                    elif in_tool_call:
+                        tool_buf.append(tok_id)
+                        if tok_id == tool_close_id:
+                            try:
+                                parsed_tc = self.tokenizer.parse_assistant_response_ids(
+                                    tool_buf, tools=tools
+                                )
+                                raw_calls = parsed_tc.get("tool_calls") or []
+                            except ValueError:
+                                raw_calls = []
+                            if raw_calls:
+                                norm_calls = normalize_openai_tool_calls(raw_calls)
+                                emitted_tool_calls += len(norm_calls)
+                                events.append({"tool_calls": norm_calls})
+                            else:
+                                incomplete_tool_markup = True
+                            in_tool_call = False
+                            tool_buf = []
+                    else:
+                        content_ids.append(tok_id)
+                        delta_c, emitted_content = _flush_utf8_delta(
+                            self.tokenizer,
+                            content_ids,
+                            emitted_content,
+                            final=False,
+                        )
+                        if delta_c:
+                            events.append({"content": delta_c})
+                else:
+                    content_ids.append(tok_id)
+                    delta_c, emitted_content = _flush_utf8_delta(
+                        self.tokenizer,
+                        content_ids,
+                        emitted_content,
+                        final=False,
+                    )
+                    if delta_c:
+                        events.append({"content": delta_c})
+                return events
+
+            if stream_mtp_draft_k > 0 and stream_last_streams is not None:
+                from .mtp import _iter_decode_mtp
+                from .rolling import Qwen4B1State
+
+                prompt_in_stream = prompt_ids + upfront
+                eff_suffix_drafter, preserve_sess = self._resolve_cascade_drafter(
+                    suffix_cascade=suffix_cascade,
+                    session_drafter=session_drafter,
+                    session_id=session_id,
+                )
+                b1_state = Qwen4B1State(
+                    doc_index=0,
+                    phase="answer",
+                    cache=cache,
+                    next_position=len(prompt_in_stream),
+                    last_streams=stream_last_streams,
+                    context_ids=tuple(prompt_in_stream),
+                    output_ids=tuple(upfront),
+                    remaining_tokens=eff_ans_max - len(upfront),
+                    grammar=helper,
+                    matcher=matcher,
+                    rng=rng_ans,
+                    temperature=0.0,
+                    top_p=float(top_p),
+                    stop_ids=ans_stops,
+                    loop_abort=bool(loop_abort),
+                    telemetry=None,
+                )
+                for new_toks, final_item in _iter_decode_mtp(
+                    self,
+                    b1_state,
+                    draft_k=stream_mtp_draft_k,
+                    mtp_tracker=stream_mtp_tracker,
+                    adaptive_circuit_breaker=(speculative is None),
+                    suffix_drafter=eff_suffix_drafter,
+                    preserve_session=preserve_sess,
+                ):
+                    for tok_id in new_toks:
+                        output.append(tok_id)
+                        for ev in _stream_token_events(tok_id):
+                            yield ev
+                    if final_item is not None:
+                        output = list(final_item.token_ids)
+                        reason = str(final_item.finish_reason)
+            elif hidden is not None:
                 while len(output) < eff_ans_max:
                     if matcher is not None and matcher.is_stopped():
                         reason = "stop"
@@ -2837,58 +3184,8 @@ class FastQwen4Engine:
                     if matcher is not None:
                         matcher.consume_token(picked)
                     output.append(picked)
-
-                    if tool_open_id is not None and tool_close_id is not None:
-                        if not in_tool_call and picked == tool_open_id:
-                            # Flush any buffered content bytes before entering tool markup.
-                            tail_c, emitted_content = _flush_utf8_delta(
-                                self.tokenizer,
-                                content_ids,
-                                emitted_content,
-                                final=True,
-                            )
-                            if tail_c:
-                                yield {"content": tail_c}
-                            in_tool_call = True
-                            tool_buf = [picked]
-                        elif in_tool_call:
-                            tool_buf.append(picked)
-                            if picked == tool_close_id:
-                                try:
-                                    parsed_tc = self.tokenizer.parse_assistant_response_ids(
-                                        tool_buf, tools=tools
-                                    )
-                                    raw_calls = parsed_tc.get("tool_calls") or []
-                                except ValueError:
-                                    raw_calls = []
-                                if raw_calls:
-                                    norm_calls = normalize_openai_tool_calls(raw_calls)
-                                    emitted_tool_calls += len(norm_calls)
-                                    yield {"tool_calls": norm_calls}
-                                else:
-                                    incomplete_tool_markup = True
-                                in_tool_call = False
-                                tool_buf = []
-                        else:
-                            content_ids.append(picked)
-                            delta_c, emitted_content = _flush_utf8_delta(
-                                self.tokenizer,
-                                content_ids,
-                                emitted_content,
-                                final=False,
-                            )
-                            if delta_c:
-                                yield {"content": delta_c}
-                    else:
-                        content_ids.append(picked)
-                        delta_c, emitted_content = _flush_utf8_delta(
-                            self.tokenizer,
-                            content_ids,
-                            emitted_content,
-                            final=False,
-                        )
-                        if delta_c:
-                            yield {"content": delta_c}
+                    for ev in _stream_token_events(picked):
+                        yield ev
 
                     if loop_abort and _is_repeat_abort(
                         output, matcher, self.tokenizer
@@ -2951,6 +3248,7 @@ class FastQwen4Engine:
         eff_bs = max(1, int(batch_size))
 
         def _run_locked() -> np.ndarray:
+            self._check_no_active_stream("first_token_logits")
             if getattr(self, "_closed", False) or getattr(self, "model", None) is None:
                 raise RuntimeError("FastQwen4Engine is closed")
             v_full = int(self.model.active_vocab_size)

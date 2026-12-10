@@ -19,12 +19,17 @@ Clean-room synthesis for B=1 dense speculative verification (ticket `fs-da1y`):
 from __future__ import annotations
 
 from array import array
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import heapq
-from typing import AbstractSet, Any
+import math
+from types import MappingProxyType
+from typing import TYPE_CHECKING, AbstractSet, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .mtp_breaker import MtpCircuitBreaker
 
 from .grammar import (
     _effective_rollback_cap,
@@ -1205,10 +1210,349 @@ class SessionSuffixTree:
         )
 
 
+# Measured Qwen4-35B-A3B 256-expert MoE relative target verify cost C_tgt(w) for w drafted tokens
+# (L_q = w + 1 tokens verified in parallel). Shared across fs-e6uu (Suffix -> MTP Cascade) and
+# fs-3c4l (HybridSpec draft-side Dinkelbach dynamic length selector).
+MOE_C_TGT: Mapping[int, float] = MappingProxyType(
+    {
+        0: 1.00,
+        1: 1.20,
+        2: 1.48,
+        3: 1.73,
+        4: 2.02,
+        5: 2.18,
+        6: 2.38,
+        7: 2.55,
+    }
+)
+MOE_SUFFIX_MAX_DRAFT_K: int = 3  # L_q <= 4 default cap on 256E MoE (avoids L_q=5 expert-union cliff)
+MOE_SUFFIX_MIN_MATCH_LEN: int = 3
+MOE_CPU_SUFFIX_COST: float = 0.002  # ~0.047 ms CPU lookup vs ~22 ms target MoE verify step
+
+
+def _reject_bool_numeric(val: Any, name: str) -> None:
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a numeric value, not bool; got {val!r}")
+
+
+def select_dinkelbach_draft_len(
+    p_hat: float,
+    max_avail: int,
+    *,
+    cost_curve: Mapping[int, float] | None = None,
+    max_w: int = MOE_SUFFIX_MAX_DRAFT_K,
+    base_rows: int = 1,
+    draft_overhead_per_tok: float = 0.0,
+    fixed_overhead: float = MOE_CPU_SUFFIX_COST,
+    min_rate: float | None = None,
+) -> int:
+    """Select Dinkelbach marginal-utility draft length `w*(p_hat) = argmax_w E[tok(w, p_hat)] / C(w)`.
+
+    Under geometric per-token acceptance probability `p_hat in [0, 1]`, verifying `w` drafted
+    tokens on top of `base_rows >= 1` pending anchor rows (`L_q = base_rows + w`) emits
+    `E[tok(w, p_hat)] = sum_{i=0}^{w} p_hat^i` new tokens at relative cost
+    `cost_curve[(base_rows - 1) + w] + fixed_overhead + w * draft_overhead_per_tok`.
+
+    Returns `w* in [0, min(max_avail, max_w)]`. Fails closed (returns `0`) on non-finite / negative
+    overheads, `min_rate=NaN/+inf`, `base_rows < 1`, or when no `w >= 1` strictly beats baseline
+    `w = 0` (`1.0 / cost_curve[base_rows - 1]`) and `min_rate`. Rejects `bool` numeric arguments.
+    """
+    _reject_bool_numeric(p_hat, "p_hat")
+    _reject_bool_numeric(max_avail, "max_avail")
+    _reject_bool_numeric(max_w, "max_w")
+    _reject_bool_numeric(base_rows, "base_rows")
+    _reject_bool_numeric(draft_overhead_per_tok, "draft_overhead_per_tok")
+    _reject_bool_numeric(fixed_overhead, "fixed_overhead")
+    if min_rate is not None:
+        _reject_bool_numeric(min_rate, "min_rate")
+
+    eff_max_avail = int(max_avail)
+    eff_max_w = int(max_w)
+    eff_base_rows = int(base_rows)
+    if eff_max_avail <= 0 or eff_max_w <= 0 or eff_base_rows < 1:
+        return 0
+    try:
+        p_raw = float(p_hat)
+        per_tok_oh = float(draft_overhead_per_tok)
+        fix_oh = float(fixed_overhead)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(p_raw) or p_raw <= 0.0:
+        return 0
+    if not math.isfinite(per_tok_oh) or per_tok_oh < 0.0:
+        return 0
+    if not math.isfinite(fix_oh) or fix_oh < 0.0:
+        return 0
+    p = min(1.0, p_raw)
+
+    curve = MOE_C_TGT if cost_curve is None else cost_curve
+    base_idx = eff_base_rows - 1
+    base_cost = curve.get(base_idx)
+    if base_cost is None:
+        return 0
+    _reject_bool_numeric(base_cost, f"cost_curve[{base_idx}]")
+    try:
+        base_cost_f = float(base_cost)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(base_cost_f) or base_cost_f <= 0.0:
+        return 0
+
+    best_w = 0
+    best_rate = 1.0 / base_cost_f
+    if min_rate is not None:
+        try:
+            mr_val = float(min_rate)
+        except (TypeError, ValueError):
+            return 0
+        if math.isnan(mr_val) or (math.isinf(mr_val) and mr_val > 0.0):
+            return 0
+        best_rate = max(best_rate, mr_val)
+
+    cap = min(eff_max_avail, eff_max_w)
+    p_pow = 1.0
+    exp_tok = 1.0
+    for w in range(1, cap + 1):
+        c_raw = curve.get(base_idx + w)
+        if c_raw is None:
+            break
+        _reject_bool_numeric(c_raw, f"cost_curve[{base_idx + w}]")
+        try:
+            c_val = float(c_raw)
+        except (TypeError, ValueError):
+            break
+        if not math.isfinite(c_val) or c_val <= 0.0:
+            break
+        p_pow *= p
+        exp_tok += p_pow
+        total_cost = c_val + fix_oh + float(w) * per_tok_oh
+        if not math.isfinite(total_cost) or total_cost <= 0.0:
+            continue
+        rate = exp_tok / total_cost
+        if rate > best_rate:
+            best_rate = rate
+            best_w = w
+    return best_w
+
+
+@dataclass(frozen=True)
+class PendingMtpPair:
+    """One deferred `(token_id, prev_hidden, rope_pos)` input for stateful MTP KV catch-up (`fs-306e` / `fs-e6uu`)."""
+
+    token_id: int
+    prev_hidden: Any
+    rope_pos: int
+
+
+def _concat_hidden_axis1(arrays: Sequence[Any]) -> Any:
+    """Concatenate `[1, 1, D]` hidden tensors along axis 1 without importing MLX eagerly."""
+    h_list = [
+        a.reshape(1, 1, -1) if getattr(a, "ndim", 3) != 3 else a
+        for a in arrays
+    ]
+    if len(h_list) == 1:
+        return h_list[0]
+    first = h_list[0]
+    if isinstance(first, np.ndarray):
+        return np.concatenate(h_list, axis=1)
+    if type(first).__module__.startswith("mlx"):
+        import mlx.core as mx
+
+        return mx.concatenate(h_list, axis=1)
+    return np.concatenate([np.asarray(x) for x in h_list], axis=1)
+
+
+class LazyMtpCatchupTracker:
+    """Bounded lazy batched KV catch-up buffer (`<= 64` tail tokens) for stateful neural MTP drafters (`fs-306e` / `fs-e6uu`).
+
+    During `SessionSuffixTree` streaks, accepted `(token_id, prev_hidden, rope_pos)` pairs are queued
+    with `0` MTP forward passes. On a `suffix -> MTP` transition, `flush()` runs ONE batched catch-up
+    pass.
+
+    Overflow semantics:
+      - When `auto_flush_fn` is provided (either on `__init__` or on `enqueue`/`enqueue_many`), hitting
+        `max_pending` automatically flushes the full `<= max_pending` chunk in ONE batched pass so
+        stateful MTP KV stays `0.0 ULP` exact with zero truncation and `cache_resets == 0` across
+        arbitrary-length verbatim streaks (`>= 128` tokens).
+      - When `auto_flush_fn` is `None`, the buffer keeps the most recent `max_pending` pairs and sets
+        `overflowed=True` so the next `flush()` signals `reset_cache=True`.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_pending: int = 64,
+        auto_flush_fn: Callable[[list[int], Any, list[int], bool], None] | None = None,
+    ) -> None:
+        _reject_bool_numeric(max_pending, "max_pending")
+        if int(max_pending) <= 0:
+            raise ValueError(f"max_pending must be positive, got {max_pending}")
+        self.max_pending: int = int(max_pending)
+        self._auto_flush_fn: Callable[[list[int], Any, list[int], bool], None] | None = auto_flush_fn
+        self.pending_pairs: list[PendingMtpPair] = []
+        self.overflowed: bool = False
+        self.catchup_calls: int = 0
+        self.catchup_tokens: int = 0
+        self.cache_resets: int = 0
+        self.auto_flushes: int = 0
+
+    def enqueue(
+        self,
+        token_id: int,
+        prev_hidden: Any,
+        rope_pos: int,
+        *,
+        auto_flush_fn: Callable[[list[int], Any, list[int], bool], None] | None = None,
+    ) -> None:
+        """Queue one accepted token + pre-token hidden state without invoking the MTP drafter."""
+        cb = auto_flush_fn if auto_flush_fn is not None else self._auto_flush_fn
+        if cb is not None:
+            if len(self.pending_pairs) >= self.max_pending:
+                self.flush(cb)
+                self.auto_flushes += 1
+            self.pending_pairs.append(PendingMtpPair(int(token_id), prev_hidden, int(rope_pos)))
+            if len(self.pending_pairs) >= self.max_pending:
+                self.flush(cb)
+                self.auto_flushes += 1
+            return
+
+        self.pending_pairs.append(PendingMtpPair(int(token_id), prev_hidden, int(rope_pos)))
+        if len(self.pending_pairs) > self.max_pending:
+            del self.pending_pairs[: len(self.pending_pairs) - self.max_pending]
+            self.overflowed = True
+
+    def enqueue_many(
+        self,
+        tokens: Sequence[int],
+        hiddens: Sequence[Any],
+        start_pos: int,
+        *,
+        auto_flush_fn: Callable[[list[int], Any, list[int], bool], None] | None = None,
+    ) -> None:
+        """Queue a contiguous accepted span starting at `start_pos`."""
+        if len(tokens) != len(hiddens):
+            raise ValueError(f"Mismatched tokens ({len(tokens)}) vs hiddens ({len(hiddens)})")
+        cb = auto_flush_fn if auto_flush_fn is not None else self._auto_flush_fn
+        if cb is not None and self.pending_pairs and (len(self.pending_pairs) + len(tokens)) > self.max_pending:
+            self.flush(cb)
+            self.auto_flushes += 1
+        base = int(start_pos)
+        for idx, (tok, h_i) in enumerate(zip(tokens, hiddens)):
+            self.enqueue(int(tok), h_i, base + idx, auto_flush_fn=cb)
+
+    def flush(
+        self,
+        warm_fn: Callable[[list[int], Any, list[int], bool], None],
+    ) -> int:
+        """Execute ONE batched catch-up pass for all queued pairs; returns flushed token count."""
+        if not self.pending_pairs:
+            return 0
+        toks = [p.token_id for p in self.pending_pairs]
+        positions = [p.rope_pos for p in self.pending_pairs]
+        h_cat = _concat_hidden_axis1([p.prev_hidden for p in self.pending_pairs])
+        need_reset = self.overflowed
+        warm_fn(toks, h_cat, positions, need_reset)
+        n_flushed = len(toks)
+        self.catchup_calls += 1
+        self.catchup_tokens += n_flushed
+        if need_reset:
+            self.cache_resets += 1
+        self.pending_pairs.clear()
+        self.overflowed = False
+        return n_flushed
+
+    def clear(self) -> None:
+        self.pending_pairs.clear()
+        self.overflowed = False
+
+
+class CascadeRouterState:
+    """Cost-calibrated `SessionSuffixTree -> MTP -> L_q=1` per-step route & telemetry controller (`fs-306e` / `fs-e6uu`)."""
+
+    def __init__(
+        self,
+        *,
+        hysteresis_k0: int = 1,
+        mtp_breaker: MtpCircuitBreaker | Any | None = None,
+    ) -> None:
+        _reject_bool_numeric(hysteresis_k0, "hysteresis_k0")
+        if int(hysteresis_k0) < 1:
+            raise ValueError(f"hysteresis_k0 must be >= 1, got {hysteresis_k0}")
+        self.hysteresis_k0: int = int(hysteresis_k0)
+        self.mtp_breaker: MtpCircuitBreaker | Any | None = mtp_breaker
+        self.consec_suffix_misses: int = 0
+        self.suffix_verify_calls: int = 0
+        self.mtp_verify_calls: int = 0
+        self.k0_steps: int = 0
+        self.hysteresis_suppressed_steps: int = 0
+        self.suffix_proposed: int = 0
+        self.suffix_accepted: int = 0
+        self.mtp_proposed: int = 0
+        self.mtp_accepted: int = 0
+        self.transitions_suffix_to_mtp: int = 0
+        self.transitions_mtp_to_suffix: int = 0
+        self._last_spec_route: str | None = None
+
+    def choose_route(
+        self,
+        suffix_drafts: Sequence[int],
+        *,
+        has_mtp: bool,
+        seed_valid: bool,
+        safe_k_mtp: int,
+    ) -> str:
+        """Select `'suffix'`, `'mtp'`, or `'k0'` using cost-calibrated hysteresis + circuit breaker."""
+        if suffix_drafts:
+            if self._last_spec_route == "mtp":
+                self.transitions_mtp_to_suffix += 1
+            self._last_spec_route = "suffix"
+            self.consec_suffix_misses = 0
+            return "suffix"
+
+        self.consec_suffix_misses += 1
+        if not has_mtp or not seed_valid or int(safe_k_mtp) <= 0:
+            self.k0_steps += 1
+            return "k0"
+        if self.mtp_breaker is not None and self.mtp_breaker.tripped:
+            self.k0_steps += 1
+            return "k0"
+        if self.consec_suffix_misses < self.hysteresis_k0:
+            self.hysteresis_suppressed_steps += 1
+            self.k0_steps += 1
+            return "k0"
+
+        if self._last_spec_route == "suffix":
+            self.transitions_suffix_to_mtp += 1
+        self._last_spec_route = "mtp"
+        return "mtp"
+
+    def record_suffix(self, n_proposed: int, n_accepted: int, drafter: SessionSuffixTree | None = None) -> None:
+        self.suffix_verify_calls += 1
+        self.suffix_proposed += int(n_proposed)
+        self.suffix_accepted += int(n_accepted)
+        if drafter is not None:
+            drafter.record_outcome(int(n_proposed), int(n_accepted))
+
+    def record_mtp(self, n_proposed: int, n_accepted: int, *, observe_breaker: bool = True) -> None:
+        self.mtp_verify_calls += 1
+        self.mtp_proposed += int(n_proposed)
+        self.mtp_accepted += int(n_accepted)
+        if observe_breaker and self.mtp_breaker is not None:
+            self.mtp_breaker.observe(int(n_proposed), int(n_accepted))
+
+
 __all__ = [
+    "CascadeRouterState",
     "DraftTree",
+    "LazyMtpCatchupTracker",
+    "MOE_CPU_SUFFIX_COST",
+    "MOE_C_TGT",
+    "MOE_SUFFIX_MAX_DRAFT_K",
+    "MOE_SUFFIX_MIN_MATCH_LEN",
+    "PendingMtpPair",
     "SessionSuffixTree",
     "build_causal_mask",
     "prune_tree_with_grammar",
+    "select_dinkelbach_draft_len",
     "verify_tree_greedy",
 ]
