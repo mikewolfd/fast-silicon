@@ -72,6 +72,7 @@ from .region_router import (
     RegionKind,
     _find_vertical_gutter,
     _is_narrative_prose_line,
+    _normalize_escalation_reasons,
     _row_is_formula_like,
     _row_is_table_like,
     analyze_digital_pdf_splice,
@@ -110,6 +111,10 @@ _NATIVE_BULLET_RE = re.compile(r"^(?:[-*•·]|(?:\d{1,3}|[a-zA-Z])[.)])\s+")
 _NATIVE_ATX_RE = re.compile(r"^#{1,6}\s+")
 _ESCALATION_WORD_RE = re.compile(r"[A-Za-z0-9]+")
 _ALLOWED_TWO_COL_NATIVE_REASONS = frozenset({"two_column_layout", "multi_column_table", "tiny_font_scan"})
+_ALLOWED_SINGLE_COL_CLEAN_REASONS = frozenset({"two_column_layout", "multi_column_table"})
+_ALLOWED_DIGITAL_SPLICE_REASONS = frozenset(
+    {"two_column_layout", "multi_column_table", "financial_table", "high_digit_density"}
+)
 _DOT_LEADER_RE = re.compile(r"\.{4,}|(?:\.\s+){4,}")
 
 DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN: float = 2.5
@@ -903,13 +908,19 @@ def _reconstruct_ordered_native_text(lines: Sequence[OCRLine]) -> str:
 def _is_clean_two_column_native_prose(
     page: RenderedPDFPage,
     native_pa: PageAnalysis | None,
+    *,
+    native_reasons: frozenset[str] | None = None,
 ) -> bool:
     """Return True iff a born-digital page is clean 2-column narrative prose safe for Tier-0 native bypass."""
     if page.image_count != 0 or native_pa is None or not page.lines:
         return False
     if int(getattr(page, "form_widget_count", 0) or 0) != 0:
         return False
-    reasons = set(native_pa.escalation_reasons)
+    reasons = (
+        _normalize_escalation_reasons(getattr(native_pa, "escalation_reasons", None))
+        if native_reasons is None
+        else native_reasons
+    )
     if not reasons or not reasons.issubset(_ALLOWED_TWO_COL_NATIVE_REASONS):
         return False
     if native_pa.digit_ratio >= 0.15:
@@ -938,7 +949,7 @@ def _is_clean_two_column_native_prose(
     right_prose = sum(1 for ln in right if _is_narrative_prose_line(ln))
 
     # Preserve existing compact 2-column born-digital prose bypass (strictly `two_column_layout`).
-    if native_pa.escalation_reasons == ("two_column_layout",) and native_pa.currency_hits <= 2:
+    if reasons == {"two_column_layout"} and native_pa.currency_hits <= 2:
         table_rows = sum(1 for row in rows if _row_is_table_like(row))
         if (
             table_rows < 2
@@ -2928,8 +2939,12 @@ class AutoOCRPipeline:
             # only on escalated pages whose triage detection looks rotated, low-confidence, or sub-160px.
             refresh_pos: list[int] = []
             for pos_e, (v_res, low_sz) in enumerate(zip(esc_vis, esc_low_sizes)):
-                an = v_res.analysis
-                reasons = set(an.escalation_reasons) if an is not None else set()
+                an = getattr(v_res, "analysis", None)
+                reasons = (
+                    _normalize_escalation_reasons(getattr(an, "escalation_reasons", None))
+                    if an is not None
+                    else frozenset()
+                )
                 if (
                     an is None
                     or int(an.inferred_rotation_cw) % 360 != 0
@@ -3179,9 +3194,16 @@ class AutoOCRPipeline:
                     if (is_clean and p.lines)
                     else None
                 )
+                native_reasons = (
+                    _normalize_escalation_reasons(getattr(native_pa, "escalation_reasons", None))
+                    if native_pa is not None
+                    else frozenset()
+                )
                 layout_needs_vlm = bool(native_pa is not None and native_pa.needs_vlm)
                 two_col_bypassed = bool(
-                    layout_needs_vlm and is_clean and _is_clean_two_column_native_prose(p, native_pa)
+                    layout_needs_vlm
+                    and is_clean
+                    and _is_clean_two_column_native_prose(p, native_pa, native_reasons=native_reasons)
                 )
                 if two_col_bypassed:
                     layout_needs_vlm = False
@@ -3205,19 +3227,27 @@ class AutoOCRPipeline:
                         or (eff_chars > 0 and p.image_count == 0 and p.path_count < _NATIVE_OUTLINED_TEXT_MAX_PATHS)
                     )
                 )
-                native_reasons = set(native_pa.escalation_reasons) if native_pa is not None else set()
                 splice_handled = False
                 if (
                     self.region_routing
                     and fmt == "markdown"
                     and can_native_eligible
                     and not two_col_bypassed
-                    and not (native_reasons & {"blank_fill_form", "dot_leader_toc"})
+                    and (not layout_needs_vlm or bool(native_reasons))
+                    and native_reasons.issubset(_ALLOWED_DIGITAL_SPLICE_REASONS)
                     and p.lines
                     and p.image_count == 0
                 ):
                     specs, disp = analyze_digital_pdf_splice(p)
-                    if disp == "single_column_clean":
+                    # Fail closed: allow `single_column_clean` to override only non-empty benign
+                    # column-count false positives (`two_column_layout` / `multi_column_table`),
+                    # never `financial_table`, `high_digit_density`, `formula_or_math`, empty/missing
+                    # reasons when `needs_vlm=True`, or any future escalation reason.
+                    if (
+                        disp == "single_column_clean"
+                        and native_reasons
+                        and native_reasons.issubset(_ALLOWED_SINGLE_COL_CLEAN_REASONS)
+                    ):
                         layout_needs_vlm = False
                     elif disp == "splice_tables" and specs:
                         hybrid_entries.append((p, native_pa, specs))
