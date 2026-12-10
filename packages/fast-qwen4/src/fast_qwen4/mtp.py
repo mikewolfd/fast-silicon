@@ -725,6 +725,7 @@ def run_decode_mtp(
     breaker_config: MtpCircuitBreakerConfig | None = None,
     deferred_replay: bool | None = None,
     ff_splice: bool | None = None,
+    ple_packed_caches: dict[int, Any] | None = None,
 ) -> GenerationItem:
     """Run exact `B == 1` Lightning MTP speculative decode from a `Qwen4B1State`."""
     if state.temperature > 0.0:
@@ -875,6 +876,12 @@ def run_decode_mtp(
         tracker = mtp_tracker or _MtpDraftTracker(
             model, max(remaining + MAX_MTP_DRAFT_K + 4, 16)
         )
+        if ple_packed_caches is None:
+            get_ple_caches = getattr(engine, "_get_ple_packed_caches", None)
+            ple_packed_caches = get_ple_caches() if callable(get_ple_caches) else None
+        ple_cache_kw: dict[str, Any] = (
+            {"ple_packed_caches": ple_packed_caches} if ple_packed_caches else {}
+        )
         remap_mx = (
             mx.array(engine.new_to_old, dtype=mx.int32)
             if model.sample_indices is not None
@@ -941,6 +948,7 @@ def run_decode_mtp(
                         host_token_ids=chunk_np,
                         exact_order=eff_verify_exact,
                         deferred_replay=eff_deferred_replay,
+                        **ple_cache_kw,
                     )
                     try:
                         mx.eval(x_pre[1])  # guard: allow-eval
@@ -1002,6 +1010,7 @@ def run_decode_mtp(
                     host_token_ids=host_ids,
                     exact_order=eff_verify_exact,
                     deferred_replay=eff_deferred_replay,
+                    **ple_cache_kw,
                 )
                 matcher_consumed = 0
                 try:
@@ -1170,6 +1179,7 @@ def run_decode_mtp(
                             position_ids=pos_verify,
                             exact_order=eff_verify_exact,
                             deferred_replay=eff_deferred_replay,
+                            **ple_cache_kw,
                         )
                         mx.eval(drafts_mx, am_mx, x_step[0], x_step[1])  # guard: allow-eval
                         draft_ids = [int(v) for v in drafts_mx[0].tolist()]
@@ -1187,6 +1197,7 @@ def run_decode_mtp(
                             host_token_ids=verify_np,
                             exact_order=eff_verify_exact,
                             deferred_replay=eff_deferred_replay,
+                            **ple_cache_kw,
                         )
                         mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
 
@@ -1339,6 +1350,7 @@ def run_decode_mtp(
                         host_token_ids=verify_np,
                         exact_order=eff_verify_exact,
                         deferred_replay=eff_deferred_replay,
+                        **ple_cache_kw,
                     )
                     mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
                     am_host = [int(v) for v in am_mx[0].tolist()]
@@ -1450,6 +1462,7 @@ def run_decode_mtp(
                         cache,
                         host_token_ids=tok_np,
                         position_ids=mx.array([[p]], dtype=mx.int32),
+                        **ple_cache_kw,
                     )[:, -1, :]
                     mx.async_eval(hidden_step)
                     context.append(pending_tokens[0])
@@ -1470,6 +1483,7 @@ def run_decode_mtp(
                             host_token_ids=chunk_np,
                             exact_order=True,
                             deferred_replay=False,
+                            **ple_cache_kw,
                         )
                         try:
                             mx.eval(x_tail[0])  # guard: allow-eval

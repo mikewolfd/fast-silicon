@@ -3370,6 +3370,18 @@ class Qwen4LanguageModel(nn.Module):
                             )[0]
                         else:
                             precomputed = table.lookup_device(inputs, prev_host)
+                next_needs_ple = (
+                    i + 1 < len(self.layers)
+                    and self.layers[i + 1].ple is not None
+                    and host_token_ids is not None
+                    and (
+                        ple_embeds_override is None
+                        or (
+                            isinstance(ple_embeds_override, dict)
+                            and ple_embeds_override.get(i + 1) is None
+                        )
+                    )
+                )
                 if use_fused_verify:
                     next_hc = (
                         self.hyper_connection_mixer
@@ -3389,7 +3401,7 @@ class Qwen4LanguageModel(nn.Module):
                         ple_window_out=ple_spec_states.get(i),
                         next_norm=next_hc.hc_norm if next_hc is not None else None,
                     )
-                    if (i + 1) % 8 == 0:
+                    if next_needs_ple or (i + 1) % 8 == 0:
                         mx.async_eval(
                             hidden, normed
                         ) if normed is not None else mx.async_eval(hidden)
@@ -3407,7 +3419,9 @@ class Qwen4LanguageModel(nn.Module):
                         verify_exact_order=exact_order,
                         deferred_replay=deferred_replay,
                     )
-                    if mx.default_device() == mx.gpu and (i + 1) % 8 == 0:
+                    if mx.default_device() == mx.gpu and (
+                        next_needs_ple or (i + 1) % 8 == 0
+                    ):
                         mx.async_eval(hidden)
             if use_fused_verify:
                 if normed is None:
