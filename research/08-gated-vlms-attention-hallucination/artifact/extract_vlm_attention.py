@@ -1520,7 +1520,7 @@ def main() -> None:
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--max-longest-edge", type=int, default=1540)
     ap.add_argument("--pdf-dpi", type=int, default=150)
-    ap.add_argument("--parity-check", action="store_true", help="Run unhooked baseline pass and assert 100% parity")
+    ap.add_argument("--parity-check", action="store_true", help="Run unhooked baseline pass and assert 100%% parity")
     ap.add_argument("--enforce-zero-swap", action="store_true", help="Fail if swap_delta_mib > 0.0")
     ap.add_argument("--limit", type=int, default=None, help="Optional page limit")
     args = ap.parse_args()
