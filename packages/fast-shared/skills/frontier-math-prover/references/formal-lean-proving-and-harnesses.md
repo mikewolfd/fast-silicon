@@ -8,6 +8,7 @@
 5. [Hindsight Anchoring Rules: When to Repair vs. Clean-Slate Retry](#5-hindsight-anchoring-rules-when-to-repair-vs-clean-slate-retry)
 6. [3-Tier Test-Time Scaling, Conjecture Pools & Cost-Aware Routing](#6-3-tier-test-time-scaling-conjecture-pools--cost-aware-routing)
 7. [Premise Selection, Context Engineering & Specialized Sidecars](#7-premise-selection-context-engineering--specialized-sidecars)
+8. [Official `leanprover/skills` Companion Routing & Tactical Playbook](#8-official-leanproverskills-companion-routing--tactical-playbook)
 
 ---
 
@@ -32,7 +33,7 @@ Always start here for single-theorem Lean 4 proving or local `sorry` completion 
 1. **Persistent working file + targeted small edits:** Never ask the model to regenerate the whole `.lean` file after each error. In `h1`, targeted edits in a cached context solved 69/100 Putnam100 problems vs. 18/100 for whole-proof regeneration (`AxProverBase`) at half the cost, and spent 5× less than session-restarting loops (`Humanfia`) ([2610.35962 §4](https://arxiv.org/abs/2610.35962)).
 2. **Pre-configured valid imports & scratchpad workflow:** Eliminate avoidable import errors by construction (`42.2%` of `AxProverBase` compilation failures were invalid imports). Keep `import Mathlib` (or the repo's pinned imports) valid up front; test risky tactic sequences in a temporary scratch file or Lean REPL before editing the main file.
 3. **Fast, accurate Mathlib lookup:** Give the prover at least one fast lookup mechanism (`rg` over `.lake/packages/mathlib`, `Loogle`, `LeanExplore`, or `#check`/`exact?`/`apply?`). Without library lookup + fragment checking, `h1` dropped from 69 → 49 on Putnam100 and 63 → 49 on FATE-X; any one lookup/REPL tool recovers most of the gain ([2610.35962 §4](https://arxiv.org/abs/2610.35962)).
-4. **Immediate compiler + open-goal feedback:** Compile after every targeted edit (`lake env lean <file>`) and surface the exact line, error message, and remaining goal state at each `sorry`. Restore the file cleanly if Lean times out.
+4. **Immediate compiler + open-goal feedback (`lean-proof` + `mathlib-build`):** Pre-warm Mathlib oleans (`lake exe cache get`, or `cache get!` if corrupt) and compile targeted modules quietly (`lake build <Module> -q --log-level=info` or `lake env lean <file>`). Advance **one tactic step at a time** using `done` on active goals (and `by sorry` on deferred branches), resolve errors strictly in priority order (**syntax → type → tactic error on the lower line → `"unsolved goals"` on `by`/`=>` → linter warnings**), crack the **hardest theorem/branch first** before filling trivial cases, and restore the file cleanly if Lean times out.
 5. **Moderate-interval reflection compaction (context hygiene):** Keep context alive across turns to harvest ~10× prompt-cache savings, then reset context before drift sets in (moderate turn window $T$, not every turn and not unbounded). Carry over ONLY:
    - The current compiling working file (with verified sub-lemmas intact),
    - A compact reflection summary: **(a) verified progress, (b) concrete failed approaches & why they failed, (c) confirmed Mathlib lemma names & signatures** ([2610.35962 §2.2 & §4](https://arxiv.org/abs/2610.35962)).
@@ -146,3 +147,20 @@ Avoid fixed-step budgets that burn tokens on dead breakdowns:
 4. **Pure-Kernel Certificate Discharge & 3-Module Spec-Preserving Split:**
    - Never rely on `native_decide` (`Lean.ofReduceBool`) to discharge finite verification trees for publication-grade theorems. Instead, compress the certificate mathematically before writing Lean (tighten the analytic origin-ball radius via higher-order Taylor/design identities and replace coarse piecewise bounds with Jensen-tangent/Loewner sandwiches — cutting tree size `~20×–30×`, e.g., `5,510 -> 180` leaves) so pure-kernel `decide +kernel` closes within minutes and `< 6 GiB` RSS using strictly `[propext, Classical.choice, Quot.sound]`.
    - Split large formalizations into three clean modules: (1) a frozen `Spec.lean` (statement & core definitions, never edited during proof work), (2) a heavy `Cert.lean` (compiled once to discharge finite arithmetic/matrix leaves), and (3) an additive `Reduction.lean` (constructive nearest-point / finite symmetry-orbit maximization / exact rational barycentric reduction into the fundamental domain). Keeping algebraic reduction out of `Cert.lean` cuts edit-compile turnaround from `~8 min` to `15–35 s`.
+
+---
+
+## 8. Official `leanprover/skills` Companion Routing & Tactical Playbook
+
+When the official [`leanprover/skills`](https://github.com/leanprover/skills) suite is installed alongside `frontier-math-prover`, compose the skills rather than duplicating upstream conventions:
+
+| Companion Skill | Trigger / Use Case | Operational Rules Applied |
+| --- | --- | --- |
+| **`lean-proof`** | Active Lean 4 tactic writing & debugging (Phase 3) | One tactic step at a time (`done` for open active goals, `by sorry` for deferred cases); fix strictly in **Syntax → Type → Tactic/Unsolved goals → Linter** order (fix tactic errors on lower lines before `"unsolved goals"` on `by`/`=>`); prove the target theorem and hardest `match` branch first; resolve dependent-type `motive is not type correct` rewrites by generalizing first (`suffices ∀ s, ... by convert this ?_ <;> exact h`); simplify redundant `rw`/steps immediately once green. |
+| **`mathlib-build`** | Building Mathlib or Mathlib-dependent projects (Phase 3) | Run `lake exe cache get` (or `lake exe cache get!` if corrupted) first; compile only touched modules quietly (`lake build <Module> -q --log-level=info`); run `lake exe runLinter` for thorough local validation. |
+| **`mathlib-review`** | Polishing reusable Lean libraries or reviewing Mathlib PRs (Phase 5–6) | Ship `@[simp]`/`@[ext]` lemmas with new `def`s; guard against instance diamonds; prefer `FunLike`/`SetLike` and `s.Nonempty` / `hne : x ≠ ⊥` (hypotheses) / `hlt : ⊥ < x` (conclusions); do **not** squeeze terminal `simp` unless profiling shows a bottleneck; treat `erw` or `rfl` after `simp`/`rw` as missing API; split files `> ~1,000` lines. |
+| **`lean-mwe`** | Suspected Lean 4 / Mathlib elaborator, tactic, or kernel bug (Phase 4) | Capture exact output in `#guard_msgs` / `#guard_panic`, confirm `lake env lean` passes the guard, and minimize via `lake exe minimize <File.lean>` (with `--resume`, never `--no-import-inlining`) using `mathlib-minimizer` or `lean-minimizer`. |
+| **`lean-bisect`** | Pinpointing which Lean 4 commit or nightly broke behavior (Phase 4) | Start from a Mathlib-free MWE (`lean-mwe`) and run `script/lean-bisect <test.lean> [range]` (`--timeout`, `--nightly-only`, `--ignore-messages`) after verifying endpoint divergence. |
+| **`lean4-setup`** | Building/testing a local `leanprover/lean4` compiler clone | `cmake --preset release && make -j -C build/release`; link `stage1`/`stage0` via `elan toolchain link`; write new tests in `tests/lean/run/` with `#guard_msgs` and verify via `./test_single.sh`. |
+| **`nightly-testing`** | Toolchain bumps & nightly CI breakage | Track `leanprover-community/mathlib4-nightly-testing` (`nightly-testing`, `nightly-with-mathlib`, `bump/v4.X.Y`, `lean-pr-testing-NNNN`) and official branch/tag conventions. |
+| **`lean-pr`** / **`mathlib-pr`** | Upstreaming to `leanprover/lean4` or `leanprover-community/mathlib4` | Follow repo-specific commit prefixes (`<type>: <subject>`), `"This PR ..."` release-note lead, `changelog-*` / `t-*` / `easy` labels, `module`+`prelude` rules (`lean4` `src/`), and queueboard/Bors merge workflow. |

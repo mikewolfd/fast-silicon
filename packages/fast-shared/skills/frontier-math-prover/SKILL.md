@@ -161,7 +161,9 @@ Execute these six phases in order whenever solving a math problem, completing
      top-level composition compiles first.
 
 ### Phase 3: Focused Execution With Hindsight-Safe Repair
-1. **Lean 4 execution discipline:**
+1. **Lean 4 execution discipline (compose with installed `leanprover/skills`):**
+   - **Invoke `lean-proof` tactical discipline** on every active Lean goal: write **one tactic step at a time** (mark active frontiers with `done` and deferred sibling branches with `by sorry`), fix diagnostics in strict **4-level error priority** (`1. Syntax → 2. Type → 3. Unsolved goals / tactic failures → 4. Linter warnings`, fixing lower-line tactic errors before `"unsolved goals"` reported on `by`/`=>`), work **hardest case first** (prove the target theorem first while pushing `sorry` into simpler lemmas, and `sorry` easy `match` branches until the hardest case closes), handle `motive is not type correct` by **generalizing first and instantiating last** (`suffices ∀ s, ... by convert this ?_ <;> exact h`), and clean up redundant `rw`/tactic steps immediately once green.
+   - **Invoke `mathlib-build` build hygiene:** pre-warm olean caches (`lake exe cache get`, or `lake exe cache get!` if corrupt) before building, and run quiet targeted module builds (`lake build <Module> -q --log-level=info`) so compiler logs stay compact and token-efficient.
    - Edit a persistent working file in **targeted small diffs** (never rewrite
      the whole file on every compiler error—preserves working proofs and prompt
      cache; [h1 §4](https://arxiv.org/abs/2610.35962)).
@@ -201,6 +203,8 @@ classifying the failure into exactly one route:
 | **`PROOF_TOO_HARD`** | Statement holds on probes; single attempt runs out of steps/context | Propose 2–4 concrete intermediate helper lemmas (`Goedel-Architect` §4.4), pass Anti-Fake-Split check, update Blueprint DAG |
 | **`STATEMENT_WRONG`** | Suspected missing hypothesis, wrong sign/domain, or false claim | **Actively try to prove $\neg L$ in Lean** (`Goedel-Architect` §4.3) or construct a checked counterexample (`Maestro` §3.4); propagate fix upstream (with Signature Contract if touching a model/spec!) |
 | **`PLAN_OR_MATH_FLAW`** | Multiple siblings hit the same barrier, splits recreate the same hard core, or informal derivation has a Critical Error | **Globally retract the flawed subtree** (`Maestro` §3.2)—discard dead lemmas while keeping already-proved useful ones—and switch strategy or re-derive informally (`Magenta`) |
+
+**Lean 4 / Mathlib Toolchain Regression Hatch (`lean-mwe` + `lean-bisect`):** When an elaboration error, kernel panic, or tactic timeout appears to be a Lean 4 / Mathlib toolchain bug rather than a proof flaw, stop editing the main file: wrap the reproducer in `#guard_msgs` (or `#guard_panic`), run `lake exe minimize` (`lean-mwe`, never `--no-import-inlining`) to strip Mathlib imports, and bisect offending toolchains/commits with `script/lean-bisect` (`lean-bisect`). For toolchain bump / nightly adaptation failures, load `nightly-testing` (and `lean4-setup` if building Lean 4 from source).
 
 **Cross-Model Consult & Optimistic-Challenger Protocol:** Escalate to a cross-model read-only consult via `claude-codex-cli` (`-m fable --effort max --mode read-only`) in two distinct cases:
 1. **Stuck at a wall (Phase 4):** A theorem resists repair after 2 local cycles or a Phase 5 verifier exposes a stubborn `CRITICAL_ERROR`/`MAJOR_GAP` ([Nemotron IMO §5.1](https://arxiv.org/abs/2609.10712)).
@@ -259,12 +263,13 @@ Run the applicable verification stack:
      `Unsolved`) from **Verification Status** (which mechanical and semantic
      gates passed/failed).
    - For formalized or publication-bound results, attach an explicit **Formalization Scope Card** (and `formalization.yaml` `v0.4` metadata where applicable) naming *both* every theorem formally verified and every claim/uniqueness condition that remains *outside* the formal artifact.
-2. **Curate reusable lemmas (optional on multi-problem repos):**
+2. **Curate reusable lemmas & upstream quality (optional on multi-problem or Mathlib repos):**
    - Extract generally useful verified helper lemmas with exact Lean signatures,
      imports, and mathematical summaries into a local lemma library / wiki so
      subsequent tasks compound instead of re-proving foundations
      ([HOA §3.3](https://arxiv.org/abs/2610.13632);
      [ProofLoom §4](https://arxiv.org/abs/2609.34960)).
+   - When polishing reusable Lean/Mathlib modules or preparing upstream PRs, apply **`mathlib-review`** checks (accompany new `def`s with `@[simp]`/`@[ext]` lemmas, audit for instance diamonds, prefer `FunLike`/`SetLike`, keep terminal `simp` unsqueezed unless profiling demands it, replace `erw` or post-`rw` `rfl` with missing API lemmas, split files over `~1,000` lines, and run `lake exe runLinter`) and load **`mathlib-pr`** or **`lean-pr`** for upstream repository conventions.
 
 ---
 
@@ -273,6 +278,8 @@ Run the applicable verification stack:
 | Observed Symptom | Root Mechanism | Decisive Probe | Fix |
 | --- | --- | --- | --- |
 | **Lean compiles, but proof feels "too easy" or suspicious** | Vacuous hypotheses (`False`), silently weakened statement, `native_decide`, or transitive `sorryAx` | Run `audit_lean_proof.py --spec ... --emit-vacuity-probe ... --run-lean` | Restore frozen signature, fix contradictory hypotheses, eliminate custom axioms / `sorry` |
+| **Lean `rw` fails with `motive is not type correct`, or `"unsolved goals"` misleads debugging** | Dependent-type rewriting obstruction, or chasing downstream `"unsolved goals"` on `by`/`=>` before fixing an earlier tactic/type error (`lean-proof`) | Inspect line numbers for syntax/type/tactic errors below the `by` line; check whether rewritten term occurs in a hypothesis/type | Fix strictly in `syntax → type → tactic → linter` priority; for dependent `rw`, generalize (`suffices ∀ s, ...`) and instantiate last with `convert` |
+| **Lean 4 / Mathlib panic, tactic regression, or inexplicable elaborator failure** | Toolchain/kernel/Mathlib regression rather than mathematical error (`lean-mwe`, `lean-bisect`) | Capture exact message in `#guard_msgs` / `#guard_panic` and minimize with `lake exe minimize` | Strip Mathlib imports via `lean-mwe` and bisect commits/nightlies via `script/lean-bisect` (`lean-bisect`); check `nightly-testing` for active bump branches |
 | **Prover repeats the same broken Lean attempt across retries** | **Hindsight anchoring** from conditioning on own failed proof ([2610.22698](https://arxiv.org/abs/2610.22698)) | Compare diff similarity between attempt $t$ and $t-1$ | Strip failed proof body from context; pass only compact failure diagnosis or do a clean-slate retry |
 | **Recursive decomposition explodes into dozens of stuck lemmas** | Fake splits relocating the hard core, or flawed parent route ([Maestro](https://arxiv.org/abs/2610.25920)) | Run Anti-Fake-Split check + test **negation $\neg L$** of failing lemmas | Retract entire flawed subtree globally while keeping already-proved useful leaves; replan from scratch or seed with NL proof |
 | **Formal-only prover gets 0% on global combinatorial/algebraic problem** | Missing non-local strategy scaffold ([Goedel-Architect §4.2](https://arxiv.org/abs/2606.06468)) | Check if model can solve the problem in informal NL first | Solve & verify in NL first, then seed initial Lean Blueprint DAG from the NL proof |
@@ -329,4 +336,5 @@ Load only the reference file matching your active task:
 | **`greybeard`** | Running the mathematical proof, decomposition, and formal verification loops. | Blind, independent second opinion when a research formalization or proof-harness design bloats in complexity or loses sight of the core goal. |
 | **`semi-formal-code-review`** | Formal mathematical/Lean specification verification and counterexample-driven code repair (`Maestro` §3.4, `EasyProver`). | Evidence-based diff review, caller/callee tracing, and invariant auditing for ordinary software pull requests. |
 | **`claude-codex-cli`** | Formulating the exact stuck lemma/counterexample brief and verifying any returned mathematical claim mechanically. | Running cross-model read-only math consults (e.g., `-m fable --effort max --mode read-only`) or dual-model audits when a single model hits a hard mathematical wall. |
-| **`fast-worker`** *(when present)* | Defining Lean 4 build/check obligations, multi-lemma DAG leaves, and zero-float computer-assisted interval/certificate verifiers. | Running core-budgeted, UMA-safe CPU batches (`fast-worker run --profile cpu --cpu-cores N`) across local or remote machines without contending with GPU/ANE benchmarks or tripping swap cliffs. |
+| **`fast-worker`** *(when present)* | Defining Lean 4 build/check obligations, multi-lemma DAG leaves, and zero-float computer-assisted interval/certificate verifiers. | Running core-budgeted, UMA-safe CPU/mem batches (`fast-worker run --profile mem-heavy` for Lean/Mathlib builds; `--profile cpu --cpu-cores N` for pure-CPU sweeps) across local or remote machines without contending with GPU/ANE benchmarks or tripping swap cliffs. |
+| **`leanprover/skills`** (`lean-proof`, `mathlib-build`, `mathlib-review`, `lean-mwe`, `lean-bisect`, `lean4-setup`, `lean-pr`, `mathlib-pr`, `nightly-testing`) | Mathematical strategy discovery, Blueprint DAG decomposition, 4-way failure attribution, Hindsight-safe retries, and 4-layer soundness/vacuity/comparator audits. | Official Lean FRO tactical & workflow craft: step-by-step `done`/error-priority/hardest-case-first/dependent-`rw` proving (`lean-proof`), Mathlib cache & quiet module builds (`mathlib-build`), Mathlib API/style review (`mathlib-review`), `#guard_msgs` MWE minimization (`lean-mwe`), toolchain regression bisection (`lean-bisect`), and upstream `lean4`/`mathlib4` setup, nightly adaptation, and PR conventions (`lean4-setup`, `nightly-testing`, `lean-pr`, `mathlib-pr`). |
