@@ -617,12 +617,12 @@ class FastEmbeddingGemma2:
                 if (
                     eff_enable_ane
                     and not self.ane_available
-                    and default_mode == "gpu"
+                    and default_mode in ("gpu", "cpu")
                     and enable_ane is True
                 ):
                     warnings.warn(
-                        f"FastEmbeddingGemma2: enable_ane=True requested but ANE failed to initialize "
-                        f"({self.ane_fallback_reason}); ANE remains unavailable.",
+                        f"FastEmbeddingGemma2: enable_ane=True requested with default_mode={default_mode!r} "
+                        f"but ANE failed to initialize ({self.ane_fallback_reason}); ANE remains unavailable.",
                         RuntimeWarning,
                         stacklevel=2,
                     )

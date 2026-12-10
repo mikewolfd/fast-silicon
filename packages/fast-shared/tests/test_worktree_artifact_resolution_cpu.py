@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import subprocess
 import sys
 
@@ -10,6 +11,7 @@ import pytest
 
 from fast_shared.bench import resolve_package_home
 from fast_shared.paths import (
+    _dedupe_resolved_paths,
     artifact_completeness_score,
     resolve_git_worktree_primary_root,
     resolve_home_dir,
@@ -131,6 +133,97 @@ def test_resolve_git_worktree_primary_root_variants_and_edge_cases_cpu(
         setup(bad_dir)
         assert resolve_git_worktree_primary_root(bad_dir) is None, f"Expected None for {label}"
 
+    # 8. Bare repo worktree (common_dir ends with .git suffix, not named ".git") -> None
+    bare_repo = tmp_path / "origin.git"
+    bare_wt_gitdir = bare_repo / "worktrees" / "wt-bare"
+    bare_wt_gitdir.mkdir(parents=True)
+    (bare_wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    bare_wt = tmp_path / "wt-bare"
+    bare_wt.mkdir()
+    (bare_wt / ".git").write_text(f"gitdir: {bare_wt_gitdir}\n", encoding="utf-8")
+    assert resolve_git_worktree_primary_root(bare_wt) is None
+
+    # 9. CRLF line endings in .git and commondir resolve cleanly
+    wt_crlf_gitdir = primary / ".git" / "worktrees" / "wt-crlf"
+    wt_crlf_gitdir.mkdir(parents=True)
+    (wt_crlf_gitdir / "commondir").write_bytes(b"../..\r\n")
+    wt_crlf = tmp_path / "wt-crlf"
+    wt_crlf.mkdir()
+    (wt_crlf / ".git").write_bytes(f"gitdir: {wt_crlf_gitdir}\r\n".encode("utf-8"))
+    assert resolve_git_worktree_primary_root(wt_crlf) == primary.resolve()
+
+    # 10. Symlink loop in .git / gitdir returns None cleanly (no ELOOP crash)
+    loop_dir = tmp_path / "wt-loop"
+    loop_dir.mkdir()
+    loop_a = loop_dir / "loop_a"
+    loop_b = loop_dir / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    (loop_dir / ".git").symlink_to(loop_a)
+    assert resolve_git_worktree_primary_root(loop_dir) is None
+
+    # 11. Unresolvable ~user path (RuntimeError from expanduser) returns None / skipped cleanly
+    bogus_tilde_user = "~nonexistent_user_fs_ikad_99999/repo"
+    assert resolve_git_worktree_primary_root(bogus_tilde_user) is None
+    assert _dedupe_resolved_paths([Path(bogus_tilde_user), primary]) == [primary.resolve()]
+
+
+def test_unreadable_chmod_000_paths_handled_gracefully_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("chmod 000 permission test requires non-root user")
+    _forbid_subprocess(monkeypatch)
+
+    # 1. Unreadable .git pointer file and unreadable gitdir -> returns None (no PermissionError)
+    unreadable_wt = tmp_path / "wt_unreadable"
+    unreadable_wt.mkdir()
+    dot_git = unreadable_wt / ".git"
+    dot_git.write_text("gitdir: /nonexistent\n", encoding="utf-8")
+
+    # 2. Unreadable artifacts/ and artifacts/ane_models/ -> score cleanly without raising
+    locked_home = tmp_path / "locked_home"
+    locked_art = locked_home / "artifacts"
+    locked_ane = locked_art / "ane_models"
+    locked_ane.mkdir(parents=True)
+    locked_bundle = locked_ane / "s128.mlmodelc"
+    locked_bundle.mkdir()
+    (locked_bundle / "model.mil").write_text("program(1.0){}", encoding="utf-8")
+
+    locked_parent = tmp_path / "locked_parent"
+    locked_parent.mkdir()
+    locked_child = locked_parent / "sub"
+    locked_child.mkdir()
+
+    try:
+        dot_git.chmod(0o000)
+        assert resolve_git_worktree_primary_root(unreadable_wt) is None
+
+        locked_parent.chmod(0o000)
+        assert resolve_git_worktree_primary_root(locked_child) is None
+        assert artifact_completeness_score(locked_child) == (0, 0, 0)
+
+        locked_bundle.chmod(0o000)
+        assert artifact_completeness_score(locked_home) == (1, 0, 0)
+
+        locked_ane.chmod(0o000)
+        assert artifact_completeness_score(locked_home) == (1, 0, 0)
+
+        locked_art.chmod(0o000)
+        assert artifact_completeness_score(locked_home) == (1, 0, 0)
+    finally:
+        for p, mode in (
+            (dot_git, 0o644),
+            (locked_parent, 0o755),
+            (locked_art, 0o755),
+            (locked_ane, 0o755),
+            (locked_bundle, 0o755),
+        ):
+            try:
+                p.chmod(mode)
+            except OSError:
+                pass
+
 
 def test_artifact_completeness_score_ordering_and_partial_cache_detection_cpu(tmp_path: Path) -> None:
     missing = tmp_path / "missing"
@@ -153,16 +246,37 @@ def test_artifact_completeness_score_ordering_and_partial_cache_detection_cpu(tm
 
     weights_tok_empty_ane = tmp_path / "weights_tok_empty_ane"
     _touch_weights(weights_tok_empty_ane, with_tokenizer=True)
-    # Empty ane_models/, .DS_Store, and broken symlink must NOT inflate score above weights-only
+    # Empty ane_models/, .DS_Store, broken symlink, empty .mlmodelc dir, empty nested dir, and symlink loop
+    # must ALL fail to inflate score above weights-only (5, 1, 0)!
     empty_ane = weights_tok_empty_ane / "artifacts" / "ane_models"
     empty_ane.mkdir(parents=True)
     (empty_ane / ".DS_Store").write_bytes(b"junk")
     (empty_ane / "broken.mlmodelc").symlink_to(tmp_path / "no_such_bundle")
+    (empty_ane / "empty_bundle.mlmodelc").mkdir()
+    (empty_ane / "ckpt_empty" / "sub_empty").mkdir(parents=True)
+    (empty_ane / "ckpt_empty" / "nested_empty.mlmodelc").mkdir()
+    ane_loop_a = empty_ane / "loop_a.mlmodelc"
+    ane_loop_b = empty_ane / "loop_b.mlmodelc"
+    ane_loop_a.symlink_to(ane_loop_b)
+    ane_loop_b.symlink_to(ane_loop_a)
+
+    # Regular file named *.mlmodelc must NOT score as a compiled Core ML bundle (tier 6 level 1, NOT tier 7 level 2!)
+    weights_regfile_mlmodelc = tmp_path / "weights_regfile_mlmodelc"
+    _touch_weights(weights_regfile_mlmodelc, with_tokenizer=True)
+    (weights_regfile_mlmodelc / "artifacts" / "ane_models").mkdir(parents=True)
+    (weights_regfile_mlmodelc / "artifacts" / "ane_models" / "fake.mlmodelc").write_bytes(b"not-a-dir")
 
     weights_stub_ane = tmp_path / "weights_stub_ane"
     _touch_weights(weights_stub_ane, with_tokenizer=True)
     (weights_stub_ane / "artifacts" / "ane_models").mkdir(parents=True)
     (weights_stub_ane / "artifacts" / "ane_models" / "manifest.json").write_text("{}", encoding="utf-8")
+
+    # Standalone empty .mlmodelc / empty nested dirs inside artifacts/ score as tier 1 (empty artifacts/), not tier 2/4
+    only_empty_nested_ane = tmp_path / "only_empty_nested_ane"
+    (only_empty_nested_ane / "artifacts" / "ane_models" / "empty.mlmodelc").mkdir(parents=True)
+    (only_empty_nested_ane / "artifacts" / "ane_models" / "ckpt" / "nested_empty").mkdir(parents=True)
+    assert artifact_completeness_score(only_empty_nested_ane) == (1, 0, 0)
+    assert artifact_completeness_score(weights_regfile_mlmodelc) == (6, 1, 1)
 
     weights_full_ane = tmp_path / "weights_full_ane"
     _touch_weights(weights_full_ane, with_tokenizer=True)
@@ -339,6 +453,25 @@ def test_resolve_home_dir_worktree_partial_cache_precedence_and_symlinks_cpu(
         == primary_pplx.resolve()
     )
 
+    # 9. Mixed marker_dirs=("artifacts/weights", "native"): native/ must NOT trigger cand_has_artifacts!
+    mixed_pkg = tmp_path / "mixed_mono" / "packages" / "fast-mixed"
+    mixed_anchor = mixed_pkg / "src" / "fast_mixed" / "paths.py"
+    mixed_anchor.parent.mkdir(parents=True)
+    mixed_anchor.write_text("# anchor\n", encoding="utf-8")
+    (mixed_pkg / "native").mkdir()
+    mixed_art_root = tmp_path / "mixed_art_root"
+    monkeypatch.setenv("FAST_ARTIFACTS_ROOT", str(mixed_art_root))
+    assert (
+        resolve_home_dir(
+            mixed_anchor,
+            env_var="TEST_MIXED_HOME",
+            cache_name="fast-mixed",
+            marker_dirs=("artifacts/weights", "native"),
+        )
+        == (mixed_art_root / "fast-mixed").resolve()
+    )
+    monkeypatch.delenv("FAST_ARTIFACTS_ROOT", raising=False)
+
 
 def test_resolve_package_home_worktree_completeness_and_hermetic_env_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -416,7 +549,18 @@ def test_resolve_package_home_worktree_completeness_and_hermetic_env_cpu(
         == custom_missing.resolve()
     )
 
-    # 7. FAST_ARTIFACTS_ROOT with complete artifacts wins over partial worktree
+    # 7. Explicit FAST_ARTIFACTS_ROOT short-circuits sibling/primary/$HOME/.cache even when empty/nonexistent!
+    empty_art_root = tmp_path / "empty_shared_art_root"
+    bare_wt_for_art = _make_linked_worktree(primary_mono, work / ".fs-wt" / "wt-art-check", "wt-art-check")
+    assert (
+        resolve_package_home(
+            "fast-embeddinggemma-2",
+            repo_root=bare_wt_for_art,
+            base_env={"FAST_ARTIFACTS_ROOT": str(empty_art_root)},
+        )
+        == (empty_art_root / "fast-embeddinggemma-2").resolve()
+    )
+
     art_root = tmp_path / "shared_art_root"
     _touch_weights(art_root / "fast-embeddinggemma-2", with_tokenizer=True)
     _touch_ane_bundle(art_root / "fast-embeddinggemma-2")
@@ -428,6 +572,17 @@ def test_resolve_package_home_worktree_completeness_and_hermetic_env_cpu(
         )
         == (art_root / "fast-embeddinggemma-2").resolve()
     )
+
+    # 8. Whitespace and tilde values in base_env["HOME"] stay hermetic and never raise RuntimeError
+    for bad_home_env in ("   ", "~", "~nonexistent_user_fs_ikad_99999"):
+        assert (
+            resolve_package_home(
+                "fast-embeddinggemma-2",
+                repo_root=cache_only_mono,
+                base_env={"HOME": bad_home_env},
+            )
+            == (cache_only_mono / "packages" / "fast-embeddinggemma-2").resolve()
+        )
 
 
 def test_paths_module_zero_mlx_import_cpu() -> None:

@@ -2742,18 +2742,6 @@ def optional_locked_swap_window(
 
 DEFAULT_GPU_LOCK_PATH: str = "/tmp/m4_gpu_validation.lock"
 
-_STRONG_ARTIFACT_SUBDIRS: tuple[str, ...] = (
-    "weights",
-    "ane_models",
-    "kev_08b",
-    "laya_typed",
-    "models",
-)
-_ALL_ARTIFACT_SUBDIRS: tuple[str, ...] = (
-    *_STRONG_ARTIFACT_SUBDIRS,
-    "tokenizer",
-    "vocab",
-)
 _CANONICAL_HOME_PKG_MAP: dict[str, str] = {
     "public-bge-small": "fast-bge-small",
     "coreml-bge-small": "fast-bge-small",
@@ -2817,21 +2805,6 @@ def _find_monorepo_root(explicit_root: str | Path | None = None) -> Path:
     return here.parents[4] if len(here.parents) > 4 else cwd
 
 
-def _has_artifact_subdirs(home_dir: Path, subdirs: Sequence[str]) -> bool:
-    art = home_dir / "artifacts"
-    if not art.is_dir():
-        return False
-    for sub in subdirs:
-        sub_p = art / sub
-        if sub_p.is_dir():
-            try:
-                if any(sub_p.iterdir()):
-                    return True
-            except OSError:
-                continue
-    return False
-
-
 def resolve_package_home(
     pkg_name: str,
     *,
@@ -2843,12 +2816,15 @@ def resolve_package_home(
 
     Resolution order (pure filesystem, zero subprocesses):
       1. Explicit ``env_var`` (or canonical ``FAST_*_HOME``) wins unconditionally.
-      2. Score candidate homes by ``artifact_completeness_score`` (``weights + ane_models``
+      2. Explicit ``FAST_ARTIFACTS_ROOT`` short-circuits sibling/worktree/cache discovery
+         (comparing only ``mono_home`` vs ``art_target``, with higher completeness winning
+         and ties favoring ``mono_home`` when staged).
+      3. Score candidate homes by ``artifact_completeness_score`` (``weights + ane_models``
          strictly beats ``weights``-only partial caches; ties preserve precedence):
-         ``<repo_root>/packages/<base_pkg>``, optional ``FAST_ARTIFACTS_ROOT``, direct sibling
-         ``<repo_root>.parent/<base_pkg>``, linked git worktree primary-repo package & sibling,
-         and ``$HOME/.cache/<base_pkg>`` (when ``base_env is None`` or ``"HOME"`` is in ``base_env``).
-      3. Otherwise returns ``<repo_root>/packages/<base_pkg>``.
+         ``<repo_root>/packages/<base_pkg>``, direct sibling ``<repo_root>.parent/<base_pkg>``,
+         linked git worktree primary-repo package & sibling, and ``$HOME/.cache/<base_pkg>``
+         (when ``base_env is None`` or a concrete non-tilde ``"HOME"`` is in ``base_env``).
+      4. Otherwise returns ``<repo_root>/packages/<base_pkg>``.
     """
     env = os.environ if base_env is None else base_env
     base_pkg = _CANONICAL_HOME_PKG_MAP.get(pkg_name, pkg_name)
@@ -2859,18 +2835,26 @@ def resolve_package_home(
 
     root = _find_monorepo_root(repo_root)
     mono_home = root / "packages" / base_pkg
-    candidates: list[Path] = [mono_home]
 
     art_root_env = (env.get("FAST_ARTIFACTS_ROOT") or "").strip()
     if art_root_env:
         art_root = Path(art_root_env).expanduser().resolve()
         pkg_art = art_root / base_pkg
-        if (pkg_art / "artifacts").exists() or not (art_root / "artifacts").exists():
-            candidates.append(pkg_art)
-        else:
-            candidates.append(art_root)
+        try:
+            pkg_has_art = (pkg_art / "artifacts").exists()
+        except OSError:
+            pkg_has_art = False
+        try:
+            root_has_art = (art_root / "artifacts").exists()
+        except OSError:
+            root_has_art = False
+        art_target = pkg_art if (pkg_has_art or not root_has_art) else art_root
+        mono_score = artifact_completeness_score(mono_home)
+        if mono_score >= (2, 0, 0) and mono_score >= artifact_completeness_score(art_target):
+            return mono_home
+        return art_target
 
-    candidates.append(root.parent / base_pkg)
+    candidates: list[Path] = [mono_home, root.parent / base_pkg]
 
     primary_root = resolve_git_worktree_primary_root(root)
     if primary_root is not None:
@@ -2878,9 +2862,14 @@ def resolve_package_home(
         candidates.append(primary_root.parent / base_pkg)
 
     if base_env is None:
-        candidates.append(Path.home() / ".cache" / base_pkg)
-    elif env.get("HOME"):
-        candidates.append(Path(env["HOME"]).expanduser() / ".cache" / base_pkg)
+        try:
+            candidates.append(Path.home() / ".cache" / base_pkg)
+        except (OSError, RuntimeError):
+            pass
+    else:
+        home_env = (env.get("HOME") or "").strip()
+        if home_env and not home_env.startswith("~"):
+            candidates.append(Path(home_env) / ".cache" / base_pkg)
 
     seen: set[Path] = set()
     best_path: Path | None = None
@@ -2888,7 +2877,7 @@ def resolve_package_home(
     for raw in candidates:
         try:
             cand = raw.expanduser().resolve()
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             continue
         if cand in seen:
             continue

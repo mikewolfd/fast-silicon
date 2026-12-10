@@ -2368,7 +2368,7 @@ def evaluate_showcase_gates(
                             details.append("neural_nofootprint_bytes==0")
                         fb_reason = entry.get("ane_fallback_reason")
                         if fb_reason:
-                            details.append(f"reason={fb_reason}")
+                            details.append(f"reason={_redact_host_paths(str(fb_reason))}")
                         warnings.append(
                             f"{label} hetero ANE fallback/inactive ({', '.join(details)})"
                         )
@@ -2948,6 +2948,31 @@ def _extract_four_bucket_peak_gb(mem4: Mapping[str, Any] | None) -> float | None
     return round(float(val), 3) if isinstance(val, (int, float)) else None
 
 
+_HOST_HOME_PATH_RE = re.compile(r"(?i)(?:/private)?/(?:Users|home)/[^/\s,)\"']+")
+_NEURAL_VM_KEYS: tuple[str, ...] = (
+    "ledger_tag_neural_nofootprint_bytes",
+    "ledger_tag_neural_nofootprint_total_bytes",
+    "ledger_tag_neural_footprint_bytes",
+)
+
+
+def _redact_host_paths(text: str) -> str:
+    """Replace host home directory prefixes with ``$HOME`` so receipts & Markdown stay leak-clean."""
+    out = str(text)
+    home_prefixes: list[str] = []
+    try:
+        home_p = Path.home()
+        for cand in (home_p.resolve(), home_p):
+            s = str(cand).rstrip("/")
+            if s and s != "/" and s not in home_prefixes:
+                home_prefixes.append(s)
+    except (OSError, RuntimeError):
+        pass
+    for prefix in sorted(home_prefixes, key=len, reverse=True):
+        out = out.replace(prefix, "$HOME")
+    return _HOST_HOME_PATH_RE.sub("$HOME", out)
+
+
 def _extract_neural_nofootprint_bytes(mem4: Mapping[str, Any] | None) -> tuple[bool, int]:
     """Return ``(vm_available, max_neural_bytes)`` from a 4-bucket memory snapshot."""
     if not isinstance(mem4, Mapping):
@@ -2955,12 +2980,20 @@ def _extract_neural_nofootprint_bytes(mem4: Mapping[str, Any] | None) -> tuple[b
     vm = mem4.get("task_vm_info")
     if not isinstance(vm, Mapping) or vm.get("available") is not True:
         return False, 0
-    vals = (
-        int(vm.get("ledger_tag_neural_nofootprint_bytes") or 0),
-        int(vm.get("ledger_tag_neural_nofootprint_total_bytes") or 0),
-        int(vm.get("ledger_tag_neural_footprint_bytes") or 0),
-    )
-    return True, max(0, max(vals))
+    if not any(k in vm for k in _NEURAL_VM_KEYS):
+        return False, 0
+    parsed: list[int] = []
+    for k in _NEURAL_VM_KEYS:
+        raw = vm.get(k)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            parsed.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    if not parsed:
+        return False, 0
+    return True, max(0, max(parsed))
 
 
 def _resolve_worker_ane_encode_mode(
@@ -2971,8 +3004,8 @@ def _resolve_worker_ane_encode_mode(
     """Return truthful ``(encode_mode, ane_available, fallback_reason)`` for a fast-* embedding engine."""
     ane_attr = getattr(eng, "ane_available", None)
     ane_avail = bool(ane_attr) if isinstance(ane_attr, bool) else None
-    reason_raw = getattr(eng, "ane_fallback_reason", None)
-    reason = str(reason_raw) if reason_raw else None
+    reason_raw = getattr(eng, "ane_fallback_reason", None) or getattr(eng, "_ane_init_error", None)
+    reason = _redact_host_paths(str(reason_raw)) if reason_raw else None
 
     eff_attr = getattr(eng, "effective_encode_mode", None)
     if isinstance(eff_attr, str) and eff_attr.strip():
@@ -3071,7 +3104,9 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     if pplx_encode_mode == "gpu_fallback_no_ane":
                         warnings.warn(
                             f"[showcase] bulk_indexing fast-pplx degraded from hetero2 to GPU-only "
-                            f"(encode_mode='gpu_fallback_no_ane', home={home})",
+                            f"(encode_mode='gpu_fallback_no_ane', home={_redact_host_paths(str(home))}"
+                            + (f", reason={pplx_fallback_reason}" if pplx_fallback_reason else "")
+                            + ")",
                             RuntimeWarning,
                             stacklevel=2,
                         )

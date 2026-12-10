@@ -21,23 +21,56 @@ _IGNORED_ARTIFACT_NAMES: frozenset[str] = frozenset({".DS_Store", ".gitkeep"})
 _COREML_BUNDLE_SUFFIXES: tuple[str, ...] = (".mlmodelc", ".mlpackage")
 
 
-def _dir_has_real_entries(path: Path) -> bool:
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _is_coreml_bundle_dir(path: Path) -> bool:
+    """Return True only for a non-empty compiled Core ML bundle directory (``.mlmodelc`` / ``.mlpackage``)."""
+    if not path.name.endswith(_COREML_BUNDLE_SUFFIXES) or not _safe_is_dir(path):
+        return False
+    try:
+        for child in path.iterdir():
+            if child.name in _IGNORED_ARTIFACT_NAMES or not _safe_exists(child):
+                continue
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _dir_has_real_entries(path: Path, *, max_depth: int = 2) -> bool:
     """Return True when ``path`` is an existing directory with at least one non-placeholder valid entry."""
-    if not path.is_dir():
+    if max_depth < 0 or not _safe_is_dir(path):
         return False
     try:
         for entry in path.iterdir():
-            if entry.name in _IGNORED_ARTIFACT_NAMES or not entry.exists():
+            if entry.name in _IGNORED_ARTIFACT_NAMES or not _safe_exists(entry):
                 continue
-            if entry.is_dir() and not entry.name.endswith(_COREML_BUNDLE_SUFFIXES):
-                try:
-                    if any(
-                        child.name not in _IGNORED_ARTIFACT_NAMES and child.exists()
-                        for child in entry.iterdir()
-                    ):
-                        return True
-                except OSError:
-                    continue
+            if entry.name.endswith(_COREML_BUNDLE_SUFFIXES) and _safe_is_dir(entry):
+                if _is_coreml_bundle_dir(entry):
+                    return True
+                continue
+            if _safe_is_dir(entry):
+                if max_depth > 0 and _dir_has_real_entries(entry, max_depth=max_depth - 1):
+                    return True
                 continue
             return True
     except OSError:
@@ -48,23 +81,30 @@ def _dir_has_real_entries(path: Path) -> bool:
 def _ane_models_level(art_dir: Path) -> int:
     """Classify ``artifacts/ane_models`` completeness: 2=Core ML bundle(s), 1=other real entries, 0=missing/empty."""
     ane_dir = art_dir / "ane_models"
-    if not ane_dir.is_dir():
+    if not _safe_is_dir(ane_dir):
         return 0
     found_other = False
     try:
         for entry in ane_dir.iterdir():
-            if entry.name in _IGNORED_ARTIFACT_NAMES or not entry.exists():
+            if entry.name in _IGNORED_ARTIFACT_NAMES or not _safe_exists(entry):
                 continue
-            if entry.name.endswith(_COREML_BUNDLE_SUFFIXES):
+            if _is_coreml_bundle_dir(entry):
                 return 2
-            if entry.is_dir():
+            if _safe_is_dir(entry):
+                if entry.name.endswith(_COREML_BUNDLE_SUFFIXES):
+                    continue
                 try:
                     for child in entry.iterdir():
-                        if child.name in _IGNORED_ARTIFACT_NAMES or not child.exists():
+                        if child.name in _IGNORED_ARTIFACT_NAMES or not _safe_exists(child):
                             continue
-                        if child.name.endswith(_COREML_BUNDLE_SUFFIXES):
+                        if _is_coreml_bundle_dir(child):
                             return 2
-                        found_other = True
+                        if not _safe_is_dir(child):
+                            found_other = True
+                        elif not child.name.endswith(_COREML_BUNDLE_SUFFIXES) and _dir_has_real_entries(
+                            child, max_depth=1
+                        ):
+                            found_other = True
                 except OSError:
                     continue
             else:
@@ -88,11 +128,8 @@ def artifact_completeness_score(home_dir: str | Path) -> tuple[int, int, int]:
       - tier 1: empty ``artifacts/`` directory
       - tier 0: ``artifacts/`` missing or not a directory
     """
-    try:
-        art = Path(home_dir) / "artifacts"
-        if not art.is_dir():
-            return (0, 0, 0)
-    except OSError:
+    art = Path(home_dir) / "artifacts"
+    if not _safe_is_dir(art):
         return (0, 0, 0)
 
     has_weights = any(_dir_has_real_entries(art / sub) for sub in _WEIGHT_ARTIFACT_SUBDIRS)
@@ -126,10 +163,10 @@ def resolve_git_worktree_primary_root(checkout_root: str | Path) -> Path | None:
     """
     try:
         root = Path(checkout_root).expanduser().resolve()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
     dot_git = root / ".git"
-    if not dot_git.is_file():
+    if not _safe_is_file(dot_git):
         return None
 
     gitdir_raw = ""
@@ -152,14 +189,14 @@ def resolve_git_worktree_primary_root(checkout_root: str | Path) -> Path | None:
         if not gitdir.is_absolute():
             gitdir = root / gitdir
         gitdir = gitdir.resolve()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
-    if not gitdir.is_dir():
+    if not _safe_is_dir(gitdir):
         return None
 
     common_dir: Path | None = None
     commondir_file = gitdir / "commondir"
-    if commondir_file.is_file():
+    if _safe_is_file(commondir_file):
         try:
             common_raw = commondir_file.read_text(encoding="utf-8", errors="strict").strip()
             if common_raw:
@@ -167,22 +204,22 @@ def resolve_git_worktree_primary_root(checkout_root: str | Path) -> Path | None:
                 if not cd.is_absolute():
                     cd = gitdir / cd
                 common_dir = cd.resolve()
-        except (OSError, UnicodeDecodeError, ValueError):
+        except (OSError, UnicodeDecodeError, ValueError, RuntimeError):
             common_dir = None
     elif gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
         try:
             common_dir = gitdir.parent.parent.resolve()
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             common_dir = None
 
-    if common_dir is None or not common_dir.is_dir() or common_dir.name != ".git":
+    if common_dir is None or not _safe_is_dir(common_dir) or common_dir.name != ".git":
         return None
 
     try:
         primary_root = common_dir.parent.resolve()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
-    if primary_root == root or not primary_root.is_dir():
+    if primary_root == root or not _safe_is_dir(primary_root):
         return None
     return primary_root
 
@@ -193,12 +230,19 @@ def _dedupe_resolved_paths(paths: Sequence[Path]) -> list[Path]:
     for raw in paths:
         try:
             resolved = raw.expanduser().resolve()
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             continue
         if resolved not in seen:
             seen.add(resolved)
             out.append(resolved)
     return out
+
+
+def _safe_user_cache_home(cache_name: str) -> Path | None:
+    try:
+        return (Path.home() / ".cache" / cache_name).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def resolve_home_dir(
@@ -239,28 +283,33 @@ def resolve_home_dir(
 
     uses_artifacts = any(d == "artifacts" or d.startswith("artifacts/") for d in marker_dirs)
     if not uses_artifacts:
-        if any((cand / d).exists() for d in marker_dirs):
+        if any(_safe_exists(cand / d) for d in marker_dirs):
             return cand
         art_root_env = (os.environ.get("FAST_ARTIFACTS_ROOT") or "").strip()
         if art_root_env:
             art_root = Path(art_root_env).expanduser().resolve()
             pkg_root = art_root / cache_name
-            if (pkg_root / "artifacts").exists() or not (art_root / "artifacts").exists():
+            if _safe_exists(pkg_root / "artifacts") or not _safe_exists(art_root / "artifacts"):
                 return pkg_root
             return art_root
-        return (Path.home() / ".cache" / cache_name).resolve()
+        cache_home = _safe_user_cache_home(cache_name)
+        return cache_home if cache_home is not None else cand
 
     if "artifacts" in marker_dirs:
-        cand_has_artifacts = (cand / "artifacts").exists()
+        cand_has_artifacts = _safe_exists(cand / "artifacts")
     else:
-        cand_has_artifacts = any((cand / d).exists() for d in marker_dirs)
+        cand_has_artifacts = any(
+            _safe_exists(cand / d)
+            for d in marker_dirs
+            if d == "artifacts" or d.startswith("artifacts/")
+        )
 
     # 3. Shared FAST_ARTIFACTS_ROOT override (beats siblings & $HOME/.cache; ties with direct checkout favor cand).
     art_root_env = (os.environ.get("FAST_ARTIFACTS_ROOT") or "").strip()
     if art_root_env:
         art_root = Path(art_root_env).expanduser().resolve()
         pkg_root = art_root / cache_name
-        if (pkg_root / "artifacts").exists() or not (art_root / "artifacts").exists():
+        if _safe_exists(pkg_root / "artifacts") or not _safe_exists(art_root / "artifacts"):
             art_target = pkg_root
         else:
             art_target = art_root
@@ -294,8 +343,9 @@ def resolve_home_dir(
             candidates.append(primary_repo)
             candidates.append(primary_repo.parent / cache_name)
 
-    cache_home = (Path.home() / ".cache" / cache_name).resolve()
-    candidates.append(cache_home)
+    cache_home = _safe_user_cache_home(cache_name)
+    if cache_home is not None:
+        candidates.append(cache_home)
 
     best_path: Path | None = None
     best_score: tuple[int, int, int] = (0, 0, 0)
@@ -310,12 +360,12 @@ def resolve_home_dir(
 
     # 5. Standalone checkout with non-artifacts marker (e.g. `native/`), never monorepo packages
     if not is_monorepo_pkg and any(
-        (cand / d).exists() for d in marker_dirs if d != "artifacts" and not d.startswith("artifacts/")
+        _safe_exists(cand / d) for d in marker_dirs if d != "artifacts" and not d.startswith("artifacts/")
     ):
         return cand
 
     # 6. Default user cache
-    return cache_home
+    return cache_home if cache_home is not None else cand
 
 
 __all__ = [

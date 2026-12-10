@@ -165,13 +165,25 @@ def test_emb2_explicit_enable_ane_modes_and_healthy_hetero_zero_spurious_warning
         for w in caught_req_ane
     )
 
-    # 4. default_mode="cpu" on partial cache -> zero spurious GPU fallback warnings
+    # 4. default_mode="cpu" on partial cache -> zero spurious warnings when enable_ane=None,
+    #    but explicit enable_ane=True MUST emit RuntimeWarning when ANE fails to initialize!
     with warnings.catch_warnings(record=True) as caught_cpu:
         warnings.simplefilter("always")
         with FastEmbeddingGemma2(home=partial_home, default_mode="cpu", warmup=False) as eng_cpu:
             assert eng_cpu.default_mode == "cpu"
             assert eng_cpu.effective_encode_mode == "cpu"
     assert not [w for w in caught_cpu if issubclass(w.category, RuntimeWarning)]
+
+    with warnings.catch_warnings(record=True) as caught_cpu_req_ane:
+        warnings.simplefilter("always")
+        with FastEmbeddingGemma2(home=partial_home, default_mode="cpu", enable_ane=True, warmup=False) as eng_cpu_ane:
+            assert eng_cpu_ane.ane_available is False
+            assert eng_cpu_ane.default_mode == "cpu"
+            assert eng_cpu_ane.effective_encode_mode == "cpu"
+    assert any(
+        issubclass(w.category, RuntimeWarning) and "enable_ane=True" in str(w.message)
+        for w in caught_cpu_req_ane
+    )
 
     # 5. default_mode="ane" on partial cache -> still raises RuntimeError
     with pytest.raises(RuntimeError, match="ANE requested"):
@@ -228,7 +240,9 @@ def test_emb2_paths_resolve_home_worktree_beats_partial_user_cache_cpu(
     (primary_sib / "artifacts" / "weights" / "embeddinggemma_2_f16.npz").write_bytes(b"w")
     (primary_sib / "artifacts" / "tokenizer").mkdir(parents=True)
     (primary_sib / "artifacts" / "tokenizer" / "tokenizer.json").write_text("{}", encoding="utf-8")
-    (primary_sib / "artifacts" / "ane_models" / "emb2_pk_s128_w8.mlmodelc").mkdir(parents=True)
+    ane_bundle = primary_sib / "artifacts" / "ane_models" / "emb2_pk_s128_w8.mlmodelc"
+    ane_bundle.mkdir(parents=True)
+    (ane_bundle / "model.mil").write_text("program(1.0){}", encoding="utf-8")
 
     wt_root = work / ".fs-wt" / "par-b1-ikad"
     wt_root.mkdir(parents=True)

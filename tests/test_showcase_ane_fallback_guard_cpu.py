@@ -59,7 +59,8 @@ def test_w1_worker_records_truthful_gpu_fallback_no_ane_and_warns_cpu(
             self.ane_available = False
             self.default_mode = "gpu"
             self.effective_encode_mode = "gpu_fallback_no_ane"
-            self.ane_fallback_reason = "missing artifacts/ane_models under partial_cache"
+            fake_mac_home = "/" + "Users" + "/alice/.cache/fast-embeddinggemma-2"
+            self.ane_fallback_reason = f"missing artifacts/ane_models under {fake_mac_home}"
 
         def encode_texts(self, texts: list[str], **_kw: Any) -> np.ndarray:
             arr = np.ones((len(texts), 8), dtype=np.float32)
@@ -86,9 +87,13 @@ def test_w1_worker_records_truthful_gpu_fallback_no_ane_and_warns_cpu(
     assert res["status"] == "ok"
     assert res["encode_mode"] == "gpu_fallback_no_ane"
     assert res["ane_available"] is False
-    assert "missing artifacts/ane_models" in str(res.get("ane_fallback_reason"))
+    fb_str = str(res.get("ane_fallback_reason"))
+    assert "missing artifacts/ane_models under $HOME/.cache/fast-embeddinggemma-2" in fb_str
+    assert "alice" not in fb_str and ("/" + "Users" + "/") not in fb_str and ("~" + "/") not in fb_str
     assert any(
-        issubclass(w.category, RuntimeWarning) and "gpu_fallback_no_ane" in str(w.message)
+        issubclass(w.category, RuntimeWarning)
+        and "gpu_fallback_no_ane" in str(w.message)
+        and "alice" not in str(w.message)
         for w in caught
     )
 
@@ -174,6 +179,7 @@ def test_w1_fast_pplx_worker_flags_gpu_fallback_no_ane_cpu(monkeypatch: pytest.M
     class _DegradedPplx:
         def __init__(self, **_kw: Any) -> None:
             self.ane_available = False
+            self._ane_init_error = "missing pplx ane_models under " + ("/" + "home" + "/bob/.cache/fast-pplx")
 
         def encode_queries(self, txts: list[str], **_kw: Any) -> np.ndarray:
             return np.ones((len(txts), 4), dtype=np.float32) / 2.0
@@ -200,8 +206,13 @@ def test_w1_fast_pplx_worker_flags_gpu_fallback_no_ane_cpu(monkeypatch: pytest.M
     assert res["status"] == "ok"
     assert res["encode_mode"] == "gpu_fallback_no_ane"
     assert res["ane_available"] is False
+    assert "$HOME/.cache/fast-pplx" in str(res.get("ane_fallback_reason"))
+    assert "bob" not in str(res.get("ane_fallback_reason"))
     assert any(
-        issubclass(w.category, RuntimeWarning) and "gpu_fallback_no_ane" in str(w.message)
+        issubclass(w.category, RuntimeWarning)
+        and "gpu_fallback_no_ane" in str(w.message)
+        and "reason=" in str(w.message)
+        and "bob" not in str(w.message)
         for w in caught
     )
 
@@ -242,18 +253,42 @@ def test_evaluate_showcase_gates_warns_on_zero_neural_footprint_and_fallback_mod
                         "swap_delta_mib": 0.0,
                         "memory_4bucket_gb": _mem4(0),
                     },
-                    # 3. Explicit gpu_fallback_no_ane on non-Darwin (vm unavailable) -> MUST warn!
+                    # 3. Explicit gpu_fallback_no_ane on non-Darwin with raw host path -> redacted to $HOME!
                     {
                         "package": "fast-pplx",
                         "arm": "fast",
                         "status": "ok",
                         "encode_mode": "gpu_fallback_no_ane",
                         "ane_available": False,
-                        "ane_fallback_reason": "missing ane_models",
+                        "ane_fallback_reason": "missing ane_models under " + ("/" + "Users" + "/alice/.cache/fast-pplx"),
                         "swap_delta_mib": 0.0,
                         "memory_4bucket_gb": _mem4(0, available=False),
                     },
-                    # 4. CPU AMX arm with neural_nofootprint_bytes==0 -> ZERO warning!
+                    # 4. Partial task_vm_info lacking neural keys or with non-numeric values -> NO false warning / crash!
+                    {
+                        "package": "fast-bge-small",
+                        "arm": "fast",
+                        "status": "ok",
+                        "encode_mode": "hetero",
+                        "ane_available": True,
+                        "swap_delta_mib": 0.0,
+                        "memory_4bucket_gb": {"task_vm_info": {"available": True, "phys_footprint_bytes": 123}},
+                    },
+                    {
+                        "package": "fast-bge-small",
+                        "arm": "fast",
+                        "status": "ok",
+                        "encode_mode": "hetero",
+                        "ane_available": True,
+                        "swap_delta_mib": 0.0,
+                        "memory_4bucket_gb": {
+                            "task_vm_info": {
+                                "available": True,
+                                "ledger_tag_neural_nofootprint_bytes": "not_an_int",
+                            }
+                        },
+                    },
+                    # 5. CPU AMX arm with neural_nofootprint_bytes==0 -> ZERO warning!
                     {
                         "package": "fast-embeddinggemma-2",
                         "arm": "fast_cpu_amx",
@@ -262,7 +297,7 @@ def test_evaluate_showcase_gates_warns_on_zero_neural_footprint_and_fallback_mod
                         "swap_delta_mib": 0.0,
                         "memory_4bucket_gb": _mem4(0),
                     },
-                    # 5. Stock MLX arm with neural_nofootprint_bytes==0 -> ZERO warning!
+                    # 6. Stock MLX arm with neural_nofootprint_bytes==0 -> ZERO warning!
                     {
                         "package": "public-embeddinggemma-2",
                         "arm": "stock_length_sorted",
@@ -280,10 +315,10 @@ def test_evaluate_showcase_gates_warns_on_zero_neural_footprint_and_fallback_mod
     assert gs["failures"] == []
     assert len(gs["warnings"]) == 2
     assert any("fast-embeddinggemma-2:fast" in w and "neural_nofootprint_bytes==0" in w for w in gs["warnings"])
-    assert any(
-        "fast-pplx:fast" in w and "gpu_fallback_no_ane" in w and "missing ane_models" in w
-        for w in gs["warnings"]
-    )
+    pplx_warn = next(w for w in gs["warnings"] if "fast-pplx:fast" in w)
+    assert "gpu_fallback_no_ane" in pplx_warn
+    assert "$HOME/.cache/fast-pplx" in pplx_warn
+    assert "alice" not in pplx_warn and ("/" + "Users" + "/") not in pplx_warn and ("~" + "/") not in pplx_warn
 
     md = showcase.render_showcase_markdown(
         {
@@ -295,6 +330,8 @@ def test_evaluate_showcase_gates_warns_on_zero_neural_footprint_and_fallback_mod
     )
     assert "warnings=2" in md
     assert "- **Warning:**" in md
+    assert "$HOME/.cache/fast-pplx" in md
+    assert "alice" not in md and ("/" + "Users" + "/") not in md and ("~" + "/") not in md
 
 
 def test_evaluate_showcase_gates_catches_committed_m4pro_w1_bge_emb2_forensic_regression_cpu() -> None:
