@@ -406,6 +406,254 @@ def project_lora_a_nullspace_np(
     return out.astype(a_matrix.dtype, copy=False)
 
 
+_RESIDUAL_CLAMP_OPS: dict[str, Any] | None = None
+DEFAULT_CPU_CLAMP_CHUNK_ROWS: int = 4096
+
+
+def _build_residual_norm_clamp_msl_sources() -> tuple[str, str]:
+    """Return `(fwd_src, bwd_src)` fused zero-materialization Metal kernels for `apply_residual_norm_clamp`.
+
+    Computes per-token FP32 RMS norms in registers (zero `[B, T, D]` FP32 buffers) and writes
+    the clamped output directly in `delta.dtype` (`fs-6mte`: >=2x peak Metal RAM cut at B=32, T=4K).
+    """
+    fwd_src = r"""
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint tpg = threads_per_threadgroup.x;
+    uint D = params[0];
+    float max_ratio = fparams[0];
+    float eps = fparams[1];
+
+    const device T_D* d_row = delta + (size_t)row * D;
+    const device T_Y* y_row = y_base + (size_t)row * D;
+    device T_D* o_row = out + (size_t)row * D;
+
+    float sum_d2 = 0.0f;
+    float sum_y2 = 0.0f;
+    uint d4 = D >> 2;
+    for (uint i = tid; i < d4; i += tpg) {
+        uint off = i << 2;
+        float4 dv = float4(float(d_row[off]), float(d_row[off + 1]), float(d_row[off + 2]), float(d_row[off + 3]));
+        float4 yv = float4(float(y_row[off]), float(y_row[off + 1]), float(y_row[off + 2]), float(y_row[off + 3]));
+        sum_d2 += dot(dv, dv);
+        sum_y2 += dot(yv, yv);
+    }
+    uint tail = d4 << 2;
+    for (uint i = tail + tid; i < D; i += tpg) {
+        float dv = float(d_row[i]);
+        float yv = float(y_row[i]);
+        sum_d2 = fma(dv, dv, sum_d2);
+        sum_y2 = fma(yv, yv, sum_y2);
+    }
+
+    sum_d2 = simd_sum(sum_d2);
+    sum_y2 = simd_sum(sum_y2);
+    threadgroup float tg_d2[8];
+    threadgroup float tg_y2[8];
+    uint sg = tid >> 5;
+    uint lane = thread_index_in_simdgroup;
+    uint num_sgs = tpg >> 5;
+    if (lane == 0u) {
+        tg_d2[sg] = sum_d2;
+        tg_y2[sg] = sum_y2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float vd = (lane < num_sgs) ? tg_d2[lane] : 0.0f;
+        float vy = (lane < num_sgs) ? tg_y2[lane] : 0.0f;
+        vd = simd_sum(vd);
+        vy = simd_sum(vy);
+        if (lane == 0u) {
+            float inv_d = 1.0f / float(D);
+            float base_rms = sqrt(vy * inv_d + eps);
+            float delta_rms = sqrt(vd * inv_d + eps);
+            float cap = max_ratio * base_rms;
+            tg_d2[0] = min(1.0f, cap / (delta_rms + eps));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale = tg_d2[0];
+    for (uint i = tid; i < d4; i += tpg) {
+        uint off = i << 2;
+        o_row[off]     = static_cast<T_D>(float(d_row[off]) * scale);
+        o_row[off + 1] = static_cast<T_D>(float(d_row[off + 1]) * scale);
+        o_row[off + 2] = static_cast<T_D>(float(d_row[off + 2]) * scale);
+        o_row[off + 3] = static_cast<T_D>(float(d_row[off + 3]) * scale);
+    }
+    for (uint i = tail + tid; i < D; i += tpg) {
+        o_row[i] = static_cast<T_D>(float(d_row[i]) * scale);
+    }
+    """
+    bwd_src = r"""
+    uint row = threadgroup_position_in_grid.y;
+    uint tid = thread_position_in_threadgroup.x;
+    uint tpg = threads_per_threadgroup.x;
+    uint D = params[0];
+    float max_ratio = fparams[0];
+    float eps = fparams[1];
+
+    const device T_D* d_row = delta + (size_t)row * D;
+    const device T_Y* y_row = y_base + (size_t)row * D;
+    const device T_D* g_row = grad_out + (size_t)row * D;
+    device T_D* gd_row = grad_delta + (size_t)row * D;
+
+    float sum_d2 = 0.0f;
+    float sum_y2 = 0.0f;
+    float sum_gd = 0.0f;
+    uint d4 = D >> 2;
+    for (uint i = tid; i < d4; i += tpg) {
+        uint off = i << 2;
+        float4 dv = float4(float(d_row[off]), float(d_row[off + 1]), float(d_row[off + 2]), float(d_row[off + 3]));
+        float4 yv = float4(float(y_row[off]), float(y_row[off + 1]), float(y_row[off + 2]), float(y_row[off + 3]));
+        float4 gv = float4(float(g_row[off]), float(g_row[off + 1]), float(g_row[off + 2]), float(g_row[off + 3]));
+        sum_d2 += dot(dv, dv);
+        sum_y2 += dot(yv, yv);
+        sum_gd += dot(gv, dv);
+    }
+    uint tail = d4 << 2;
+    for (uint i = tail + tid; i < D; i += tpg) {
+        float dv = float(d_row[i]);
+        float yv = float(y_row[i]);
+        float gv = float(g_row[i]);
+        sum_d2 = fma(dv, dv, sum_d2);
+        sum_y2 = fma(yv, yv, sum_y2);
+        sum_gd = fma(gv, dv, sum_gd);
+    }
+
+    sum_d2 = simd_sum(sum_d2);
+    sum_y2 = simd_sum(sum_y2);
+    sum_gd = simd_sum(sum_gd);
+    threadgroup float tg_d2[8];
+    threadgroup float tg_y2[8];
+    threadgroup float tg_gd[8];
+    uint sg = tid >> 5;
+    uint lane = thread_index_in_simdgroup;
+    uint num_sgs = tpg >> 5;
+    if (lane == 0u) {
+        tg_d2[sg] = sum_d2;
+        tg_y2[sg] = sum_y2;
+        tg_gd[sg] = sum_gd;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float vd = (lane < num_sgs) ? tg_d2[lane] : 0.0f;
+        float vy = (lane < num_sgs) ? tg_y2[lane] : 0.0f;
+        float vgd = (lane < num_sgs) ? tg_gd[lane] : 0.0f;
+        vd = simd_sum(vd);
+        vy = simd_sum(vy);
+        vgd = simd_sum(vgd);
+        if (lane == 0u) {
+            float inv_d = 1.0f / float(D);
+            float base_rms = sqrt(vy * inv_d + eps);
+            float delta_rms = sqrt(vd * inv_d + eps);
+            float raw_scale = (max_ratio * base_rms) / (delta_rms + eps);
+            if (raw_scale >= 1.0f) {
+                tg_d2[0] = 1.0f;
+                tg_y2[0] = 0.0f;
+            } else {
+                tg_d2[0] = raw_scale;
+                tg_y2[0] = (vgd * inv_d) / (delta_rms * (delta_rms + eps));
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale = tg_d2[0];
+    float coeff = tg_y2[0];
+    for (uint i = tid; i < d4; i += tpg) {
+        uint off = i << 2;
+        gd_row[off]     = static_cast<T_D>(scale * (float(g_row[off])     - coeff * float(d_row[off])));
+        gd_row[off + 1] = static_cast<T_D>(scale * (float(g_row[off + 1]) - coeff * float(d_row[off + 1])));
+        gd_row[off + 2] = static_cast<T_D>(scale * (float(g_row[off + 2]) - coeff * float(d_row[off + 2])));
+        gd_row[off + 3] = static_cast<T_D>(scale * (float(g_row[off + 3]) - coeff * float(d_row[off + 3])));
+    }
+    for (uint i = tail + tid; i < D; i += tpg) {
+        gd_row[i] = static_cast<T_D>(scale * (float(g_row[i]) - coeff * float(d_row[i])));
+    }
+    """
+    return fwd_src, bwd_src
+
+
+def _get_residual_norm_clamp_ops() -> dict[str, Any]:
+    global _RESIDUAL_CLAMP_OPS
+    if _RESIDUAL_CLAMP_OPS is not None:
+        return _RESIDUAL_CLAMP_OPS
+
+    import mlx.core as mx  # noqa: PLC0415
+
+    fwd_src, bwd_src = _build_residual_norm_clamp_msl_sources()
+    fwd_kern = mx.fast.metal_kernel(
+        name="fs_residual_norm_clamp_fwd",
+        input_names=["delta", "y_base", "params", "fparams"],
+        output_names=["out"],
+        source=fwd_src,
+        ensure_row_contiguous=True,
+    )
+    bwd_kern = mx.fast.metal_kernel(
+        name="fs_residual_norm_clamp_bwd",
+        input_names=["delta", "y_base", "grad_out", "params", "fparams"],
+        output_names=["grad_delta"],
+        source=bwd_src,
+        ensure_row_contiguous=True,
+    )
+
+    def _tpg_for_d(d_dim: int) -> int:
+        if d_dim >= 1024:
+            return 256
+        if d_dim >= 256:
+            return 128
+        return 64
+
+    @mx.custom_function
+    def _fused_metal_clamp(delta: Any, y_base: Any, fparams: Any) -> Any:
+        orig_shape = delta.shape
+        d_dim = int(orig_shape[-1])
+        rows = int(delta.size) // d_dim
+        tpg = _tpg_for_d(d_dim)
+        params = mx.array([d_dim], dtype=mx.uint32)
+        (out,) = fwd_kern(
+            inputs=[delta.reshape(rows, d_dim), y_base.reshape(rows, d_dim), params, fparams],
+            template=[("T_D", delta.dtype), ("T_Y", y_base.dtype)],
+            grid=(tpg, rows, 1),
+            threadgroup=(tpg, 1, 1),
+            output_shapes=[(rows, d_dim)],
+            output_dtypes=[delta.dtype],
+        )
+        return out.reshape(orig_shape)
+
+    @_fused_metal_clamp.vjp
+    def _fused_metal_clamp_vjp(primals: Any, cotangents: Any, _outputs: Any) -> Any:
+        delta, y_base, fparams = primals
+        grad_out = cotangents
+        orig_shape = delta.shape
+        d_dim = int(orig_shape[-1])
+        rows = int(delta.size) // d_dim
+        tpg = _tpg_for_d(d_dim)
+        params = mx.array([d_dim], dtype=mx.uint32)
+        g_in = grad_out if grad_out.dtype == delta.dtype else grad_out.astype(delta.dtype)
+        (grad_delta,) = bwd_kern(
+            inputs=[
+                delta.reshape(rows, d_dim),
+                y_base.reshape(rows, d_dim),
+                g_in.reshape(rows, d_dim),
+                params,
+                fparams,
+            ],
+            template=[("T_D", delta.dtype), ("T_Y", y_base.dtype)],
+            grid=(tpg, rows, 1),
+            threadgroup=(tpg, 1, 1),
+            output_shapes=[(rows, d_dim)],
+            output_dtypes=[delta.dtype],
+        )
+        return grad_delta.reshape(orig_shape), mx.zeros_like(y_base), mx.zeros_like(fparams)
+
+    _RESIDUAL_CLAMP_OPS = {
+        "fwd_kern": fwd_kern,
+        "bwd_kern": bwd_kern,
+        "fused_op": _fused_metal_clamp,
+    }
+    return _RESIDUAL_CLAMP_OPS
+
+
 def apply_residual_norm_clamp(
     delta: Any,
     y_base: Any,
@@ -413,18 +661,66 @@ def apply_residual_norm_clamp(
     max_ratio: float = DEFAULT_RESIDUAL_CLAMP_RATIO,
     eps: float = 1e-6,
 ) -> Any:
-    """Hard per-token residual norm clamp: `||delta||_rms <= max_ratio * ||y_base||_rms` (lazy MLX)."""
-    if float(max_ratio) <= 0.0:
-        raise ValueError(f"max_ratio must be > 0, got {max_ratio}")
+    """Hard per-token residual norm clamp: `||delta||_rms <= max_ratio * ||y_base||_rms` (lazy MLX).
+
+    Preserves `delta.dtype` without materializing full `[B, T, D]` FP32 copies on Metal GPU
+    (fused register-FP32 RMS kernel with exact analytical VJP, cutting peak Metal RAM >=2x at
+    `B=32, T=4K`) and uses bounded-memory row chunking on large non-FP32 CPU inputs (`fs-6mte`).
+    """
+    mr = float(max_ratio)
+    if not (math.isfinite(mr) and mr > 0.0):
+        raise ValueError(f"max_ratio must be finite and > 0, got {max_ratio}")
+    ep = float(eps)
+    if not (math.isfinite(ep) and ep > 0.0):
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
     import mlx.core as mx  # noqa: PLC0415
 
-    d_f32 = delta.astype(mx.float32)  # guard: allow-fp32 (residual norm clamp stability)
-    yb = mx.stop_gradient(y_base.astype(mx.float32))  # guard: allow-fp32
-    base_rms = mx.sqrt(mx.mean(yb * yb, axis=-1, keepdims=True) + float(eps))
-    delta_rms = mx.sqrt(mx.mean(d_f32 * d_f32, axis=-1, keepdims=True) + float(eps))
-    cap = mx.array(float(max_ratio), dtype=mx.float32) * base_rms  # guard: allow-fp32
-    scale = mx.minimum(mx.array(1.0, dtype=mx.float32), cap / (delta_rms + float(eps)))  # guard: allow-fp32
-    return d_f32 * scale
+    orig_dt = delta.dtype
+    if int(delta.size) == 0:
+        return delta
+
+    supported_dts = (mx.bfloat16, mx.float16, mx.float32)
+    if (
+        mx.default_device() == mx.gpu
+        and mx.metal.is_available()
+        and delta.ndim >= 1
+        and delta.shape == y_base.shape
+        and int(delta.shape[-1]) > 0
+        and orig_dt in supported_dts
+        and y_base.dtype in supported_dts
+    ):
+        ops = _get_residual_norm_clamp_ops()
+        fparams = mx.array([mr, ep], dtype=mx.float32)  # guard: allow-fp32
+        return ops["fused_op"](delta, mx.stop_gradient(y_base), fparams)
+
+    def _clamp_block(d_blk: Any, y_blk: Any) -> Any:
+        d_f32 = d_blk if d_blk.dtype == mx.float32 else d_blk.astype(mx.float32)  # guard: allow-fp32 (residual norm clamp stability)
+        yb_raw = mx.stop_gradient(y_blk)
+        yb = yb_raw if yb_raw.dtype == mx.float32 else yb_raw.astype(mx.float32)  # guard: allow-fp32
+        base_rms = mx.sqrt(mx.mean(yb * yb, axis=-1, keepdims=True) + ep)
+        delta_rms = mx.sqrt(mx.mean(d_f32 * d_f32, axis=-1, keepdims=True) + ep)
+        cap = mx.array(mr, dtype=mx.float32) * base_rms  # guard: allow-fp32
+        scale = mx.minimum(mx.array(1.0, dtype=mx.float32), cap / (delta_rms + ep))  # guard: allow-fp32
+        out_f32 = d_f32 * scale
+        return out_f32 if orig_dt == mx.float32 else out_f32.astype(orig_dt)
+
+    if (
+        delta.shape == y_base.shape
+        and delta.ndim >= 2
+        and (orig_dt != mx.float32 or y_base.dtype != mx.float32)
+    ):
+        d_dim = int(delta.shape[-1])
+        rows = int(delta.size) // d_dim
+        if rows > DEFAULT_CPU_CLAMP_CHUNK_ROWS:
+            d_2d = delta.reshape(rows, d_dim)
+            y_2d = y_base.reshape(rows, d_dim)
+            chunks = [
+                _clamp_block(d_2d[i : i + DEFAULT_CPU_CLAMP_CHUNK_ROWS], y_2d[i : i + DEFAULT_CPU_CLAMP_CHUNK_ROWS])
+                for i in range(0, rows, DEFAULT_CPU_CLAMP_CHUNK_ROWS)
+            ]
+            return mx.concatenate(chunks, axis=0).reshape(delta.shape)
+
+    return _clamp_block(delta, y_base)
 
 
 def project_lora_grad_nullspace_mx(

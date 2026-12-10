@@ -2325,6 +2325,14 @@ def reconstruct_k_from_v_norm(
     return mx.concatenate(parts, axis=-1).astype(out_dt)
 
 
+def _resolve_keqv_v_only_splits(n_splits: int, rows: int, n_kv: int) -> int:
+    """Cap split-K overhead when `rows * n_kv >= 64` (e.g. `B=32, n_kv=2` or `B=16, n_kv=4`, `fs-6mte`)."""
+    eff = _validate_n_splits(n_splits)
+    if eff > 4 and int(rows) * int(n_kv) >= 64:
+        return 4
+    return eff
+
+
 def _build_keqv_v_only_v3c_source(
     *,
     head_dim: int,
@@ -2333,8 +2341,10 @@ def _build_keqv_v_only_v3c_source(
     rotary_dims: int,
     kv_i8: bool,
     single_pass: bool,
+    override_n_splits: int = 0,
 ) -> tuple[str, int]:
-    """Winning `VarA_v3c_T8` Metal kernel (`fs-eats`): `-50%` global KV RAM, 12 KB bank-conflict-free TG staging."""
+    """Winning `VarA_v3c_T8` Metal kernel (`fs-eats`, `fs-6mte`): `-50%` global KV RAM,
+    12 KB bank-conflict-free `TILE_T=8` TG staging across BOTH `v_sys` and `v_doc`, plus hoisted `w_kn`/`inv_freq`."""
     if head_dim != 512 or n_kv <= 0 or (n_q % n_kv) != 0 or (n_q // n_kv) != 8 or rotary_dims != 128:
         raise ValueError(
             f"mqa_sdpa_keqv_v_only_slot requires D=512, GQA=8, rotary_dims=128; "
@@ -2346,6 +2356,7 @@ def _build_keqv_v_only_v3c_source(
     tile_t = 8
     doc_ty = "int8_t" if kv_i8 else "bfloat"
     tg_ty = "half4" if kv_i8 else "bfloat4"
+    ns_decl = f"    constexpr int n_splits = {int(override_n_splits)};" if override_n_splits > 0 else "    int n_splits = meta[4];"
     split_bounds = (
         """
     int s0 = t_lo;
@@ -2404,6 +2415,31 @@ def _build_keqv_v_only_v3c_source(
         )
     )
     if kv_i8:
+        load_sys_one = """
+                int t = t0 + sg;
+                size_t off_v = (size_t)t * (N_KV * D);
+                bfloat4 v0 = *(const device bfloat4*)(vs_base + off_v);
+                bfloat4 v1 = *(const device bfloat4*)(vs_base + off_v + 128);
+                bfloat4 v2 = *(const device bfloat4*)(vs_base + off_v + 256);
+                bfloat4 v3 = *(const device bfloat4*)(vs_base + off_v + 384);
+                float4 fv0 = float4((float)v0[0], (float)v0[1], (float)v0[2], (float)v0[3]);
+                float4 fv1 = float4((float)v1[0], (float)v1[1], (float)v1[2], (float)v1[3]);
+                float4 fv2 = float4((float)v2[0], (float)v2[1], (float)v2[2], (float)v2[3]);
+                float4 fv3 = float4((float)v3[0], (float)v3[1], (float)v3[2], (float)v3[3]);
+                tg_v[sg][0][lane] = half4(fv0);
+                tg_v[sg][1][lane] = half4(fv1);
+                tg_v[sg][2][lane] = half4(fv2);
+                tg_v[sg][3][lane] = half4(fv3);
+                if (is_rot_lane) {
+                    float4 ang = (float)t * freq4;
+                    float4 c = metal::fast::cos(ang);
+                    float4 s = metal::fast::sin(ang);
+                    float4 a0 = fv0 * w0_rot, a2 = fv2 * w2_rot;
+                    fv0 = a0 * c - a2 * s;
+                    fv2 = a2 * c + a0 * s;
+                }
+                tg_k0[sg][lane] = half4(fv0);
+                tg_k2[sg][lane] = half4(fv2);"""
         load_one = """
                 int t = t0 + sg;
                 int priv = t - L_sys;
@@ -2423,21 +2459,40 @@ def _build_keqv_v_only_v3c_source(
                 tg_v[sg][3][lane] = h3;
                 if (lane == 0) tg_vs[sg] = (float)vs_d[(size_t)slot * N_KV];
                 if (is_rot_lane) {
-                    float4 freq4 = *(const device float4*)(inv_freq + lane * 4);
                     float4 ang = (float)t * freq4;
                     float4 c = metal::fast::cos(ang);
                     float4 s = metal::fast::sin(ang);
-                    bfloat4 wb0 = *(const device bfloat4*)(w_kn + lane * 4);
-                    bfloat4 wb2 = *(const device bfloat4*)(w_kn + lane * 4 + 256);
-                    float4 w0 = float4((float)wb0[0], (float)wb0[1], (float)wb0[2], (float)wb0[3]);
-                    float4 w2 = float4((float)wb2[0], (float)wb2[1], (float)wb2[2], (float)wb2[3]);
-                    float4 a0 = float4(h0) * w0, a2 = float4(h2) * w2;
+                    float4 a0 = float4(h0) * w0_rot, a2 = float4(h2) * w2_rot;
                     h0 = half4(a0 * c - a2 * s);
                     h2 = half4(a2 * c + a0 * s);
                 }
                 tg_k0[sg][lane] = h0;
                 tg_k2[sg][lane] = h2;"""
     else:
+        load_sys_one = """
+                int t = t0 + sg;
+                size_t off_v = (size_t)t * (N_KV * D);
+                bfloat4 v0 = *(const device bfloat4*)(vs_base + off_v);
+                bfloat4 v1 = *(const device bfloat4*)(vs_base + off_v + 128);
+                bfloat4 v2 = *(const device bfloat4*)(vs_base + off_v + 256);
+                bfloat4 v3 = *(const device bfloat4*)(vs_base + off_v + 384);
+                tg_v[sg][0][lane] = v0;
+                tg_v[sg][1][lane] = v1;
+                tg_v[sg][2][lane] = v2;
+                tg_v[sg][3][lane] = v3;
+                if (is_rot_lane) {
+                    float4 ang = (float)t * freq4;
+                    float4 c = metal::fast::cos(ang);
+                    float4 s = metal::fast::sin(ang);
+                    float4 a0 = float4((float)v0[0], (float)v0[1], (float)v0[2], (float)v0[3]) * w0_rot;
+                    float4 a2 = float4((float)v2[0], (float)v2[1], (float)v2[2], (float)v2[3]) * w2_rot;
+                    float4 k0f = a0 * c - a2 * s;
+                    float4 k2f = a2 * c + a0 * s;
+                    v0 = bfloat4((bfloat)k0f.x, (bfloat)k0f.y, (bfloat)k0f.z, (bfloat)k0f.w);
+                    v2 = bfloat4((bfloat)k2f.x, (bfloat)k2f.y, (bfloat)k2f.z, (bfloat)k2f.w);
+                }
+                tg_k0[sg][lane] = v0;
+                tg_k2[sg][lane] = v2;"""
         load_one = """
                 int t = t0 + sg;
                 int priv = t - L_sys;
@@ -2452,16 +2507,11 @@ def _build_keqv_v_only_v3c_source(
                 tg_v[sg][2][lane] = v2;
                 tg_v[sg][3][lane] = v3;
                 if (is_rot_lane) {
-                    float4 freq4 = *(const device float4*)(inv_freq + lane * 4);
                     float4 ang = (float)t * freq4;
                     float4 c = metal::fast::cos(ang);
                     float4 s = metal::fast::sin(ang);
-                    bfloat4 wb0 = *(const device bfloat4*)(w_kn + lane * 4);
-                    bfloat4 wb2 = *(const device bfloat4*)(w_kn + lane * 4 + 256);
-                    float4 w0 = float4((float)wb0[0], (float)wb0[1], (float)wb0[2], (float)wb0[3]);
-                    float4 w2 = float4((float)wb2[0], (float)wb2[1], (float)wb2[2], (float)wb2[3]);
-                    float4 a0 = float4((float)v0[0], (float)v0[1], (float)v0[2], (float)v0[3]) * w0;
-                    float4 a2 = float4((float)v2[0], (float)v2[1], (float)v2[2], (float)v2[3]) * w2;
+                    float4 a0 = float4((float)v0[0], (float)v0[1], (float)v0[2], (float)v0[3]) * w0_rot;
+                    float4 a2 = float4((float)v2[0], (float)v2[1], (float)v2[2], (float)v2[3]) * w2_rot;
                     float4 k0f = a0 * c - a2 * s;
                     float4 k2f = a2 * c + a0 * s;
                     v0 = bfloat4((bfloat)k0f.x, (bfloat)k0f.y, (bfloat)k0f.z, (bfloat)k0f.w);
@@ -2472,6 +2522,12 @@ def _build_keqv_v_only_v3c_source(
 
     k_scale = " * tg_vs[j]" if kv_i8 else ""
     wt_mul = " * tg_vs[j]" if kv_i8 else ""
+    dot_sys_j = f"""
+                float4 p = fma(q[0], {_to_f4("tg_k0[j][lane]")},
+                           fma(q[1], {_to_f4("tg_v[j][1][lane]")},
+                           fma(q[2], {_to_f4("tg_k2[j][lane]")},
+                               q[3] * {_to_f4("tg_v[j][3][lane]")})));
+                float dj = simd_sum(p.x + p.y + p.z + p.w);"""
     dot_j = f"""
                 float4 p = fma(q[0], {_to_f4("tg_k0[j][lane]")},
                            fma(q[1], {_to_f4("tg_v[j][1][lane]")},
@@ -2493,7 +2549,7 @@ def _build_keqv_v_only_v3c_source(
     int T_cap = meta[1];
     int win = meta[2];
     int ring = meta[3];
-    int n_splits = meta[4];
+{ns_decl}
     int ring_mask = meta[5];
 
     int tg_y_idx = (int)threadgroup_position_in_grid.y;
@@ -2512,6 +2568,17 @@ def _build_keqv_v_only_v3c_source(
     int t_lo = (win > 0 && q_pos - win + 1 > 0) ? (q_pos - win + 1) : 0;
 {split_bounds}
 {tg_decls}
+    float4 freq4 = float4(0.0f);
+    float4 w0_rot = float4(1.0f);
+    float4 w2_rot = float4(1.0f);
+    if (is_rot_lane) {{
+        freq4 = *(const device float4*)(inv_freq + lane * 4);
+        bfloat4 wb0 = *(const device bfloat4*)(w_kn + lane * 4);
+        bfloat4 wb2 = *(const device bfloat4*)(w_kn + lane * 4 + 256);
+        w0_rot = float4((float)wb0[0], (float)wb0[1], (float)wb0[2], (float)wb0[3]);
+        w2_rot = float4((float)wb2[0], (float)wb2[1], (float)wb2[2], (float)wb2[3]);
+    }}
+
     float4 q[DV];
     float4 acc[DV];
     const device bfloat* qb = q_in + ((size_t)row * N_Q + h) * D + lane * 4;
@@ -2530,36 +2597,72 @@ def _build_keqv_v_only_v3c_source(
     int sys_end = min(s1, L_sys);
     if (s0 < sys_end) {{
         const device bfloat* vs_base = v_sys + (size_t)kv_h * D + lane * 4;
-        for (int t = s0; t < sys_end; ++t) {{
-            size_t off_v = (size_t)t * (N_KV * D);
-            float4 vv_r[DV];
+        int t0 = s0;
+        for (; t0 + TILE_T <= sys_end; t0 += TILE_T) {{
+{load_sys_one}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float scores[TILE_T];
+            float bm = -1e38f;
             #pragma unroll
-            for (int r = 0; r < DV; ++r) {{
-                bfloat4 vv = *(const device bfloat4*)(vs_base + off_v + 128 * r);
-                vv_r[r] = float4((float)vv[0], (float)vv[1], (float)vv[2], (float)vv[3]);
+            for (int j = 0; j < TILE_T; ++j) {{
+{dot_sys_j}
+                scores[j] = dj;
+                bm = max(bm, dj);
             }}
-            float4 k0 = vv_r[0], k2 = vv_r[2];
-            if (is_rot_lane) {{
-                float4 freq4 = *(const device float4*)(inv_freq + lane * 4);
-                float4 ang = (float)t * freq4;
-                float4 c = metal::fast::cos(ang);
-                float4 s = metal::fast::sin(ang);
-                bfloat4 wb0 = *(const device bfloat4*)(w_kn + lane * 4);
-                bfloat4 wb2 = *(const device bfloat4*)(w_kn + lane * 4 + 256);
-                float4 w0 = float4((float)wb0[0], (float)wb0[1], (float)wb0[2], (float)wb0[3]);
-                float4 w2 = float4((float)wb2[0], (float)wb2[1], (float)wb2[2], (float)wb2[3]);
-                float4 a0 = vv_r[0] * w0, a2 = vv_r[2] * w2;
-                k0 = a0 * c - a2 * s;
-                k2 = a2 * c + a0 * s;
-            }}
-            float4 p = fma(q[0], k0, fma(q[1], vv_r[1], fma(q[2], k2, q[3] * vv_r[3])));
-            float d = simd_sum(p.x + p.y + p.z + p.w);
-            float nm = max(d, m);
-            float a_w = metal::fast::exp(m - nm), b_w = metal::fast::exp(d - nm);
-            l = l * a_w + b_w;
+            float nm = max(m, bm);
+            float a_w = (l > 0.0f) ? metal::fast::exp(m - nm) : 0.0f;
+            l *= a_w;
             #pragma unroll
-            for (int r = 0; r < DV; ++r) acc[r] = fma(vv_r[r], b_w, acc[r] * a_w);
+            for (int r = 0; r < DV; ++r) acc[r] *= a_w;
+            #pragma unroll
+            for (int j = 0; j < TILE_T; ++j) {{
+                float b_w = metal::fast::exp(scores[j] - nm);
+                l += b_w;
+                scores[j] = b_w;
+            }}
             m = nm;
+            #pragma unroll
+            for (int j = 0; j < TILE_T; ++j) {{
+                float wj = scores[j];
+                #pragma unroll
+                for (int r = 0; r < DV; ++r) {{
+                    acc[r] = fma({acc_j}, wj, acc[r]);
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        int n_tile = sys_end - t0;
+        if (n_tile > 0) {{
+            if (sg < n_tile) {{
+{load_sys_one}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float scores[TILE_T];
+            float bm = -1e38f;
+            for (int j = 0; j < n_tile; ++j) {{
+{dot_sys_j}
+                scores[j] = dj;
+                bm = max(bm, dj);
+            }}
+            float nm = max(m, bm);
+            float a_w = (l > 0.0f) ? metal::fast::exp(m - nm) : 0.0f;
+            l *= a_w;
+            #pragma unroll
+            for (int r = 0; r < DV; ++r) acc[r] *= a_w;
+            for (int j = 0; j < n_tile; ++j) {{
+                float b_w = metal::fast::exp(scores[j] - nm);
+                l += b_w;
+                scores[j] = b_w;
+            }}
+            m = nm;
+            for (int j = 0; j < n_tile; ++j) {{
+                float wj = scores[j];
+                #pragma unroll
+                for (int r = 0; r < DV; ++r) {{
+                    acc[r] = fma({acc_j}, wj, acc[r]);
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }}
     }}
 
@@ -2579,7 +2682,7 @@ def _build_keqv_v_only_v3c_source(
                 bm = max(bm, dj);
             }}
             float nm = max(m, bm);
-            float a_w = metal::fast::exp(m - nm);
+            float a_w = (l > 0.0f) ? metal::fast::exp(m - nm) : 0.0f;
             l *= a_w;
             #pragma unroll
             for (int r = 0; r < DV; ++r) acc[r] *= a_w;
@@ -2614,7 +2717,7 @@ def _build_keqv_v_only_v3c_source(
                 bm = max(bm, dj);
             }}
             float nm = max(m, bm);
-            float a_w = metal::fast::exp(m - nm);
+            float a_w = (l > 0.0f) ? metal::fast::exp(m - nm) : 0.0f;
             l *= a_w;
             #pragma unroll
             for (int r = 0; r < DV; ++r) acc[r] *= a_w;
@@ -2653,14 +2756,16 @@ def mqa_sdpa_keqv_v_only_slot(
     rotary_dims: int = 128,
     vec4_reduce: bool = True,
 ) -> mx.array:
-    """Single-buffer `k_eq_v` V-only SDPA (`-50%` global KV RAM, online 25% RoPE, `VarA_v3c_T8`, `fs-eats`)."""
+    """Single-buffer `k_eq_v` V-only SDPA (`-50%` global KV RAM, online 25% RoPE, `VarA_v3c_T8`, `fs-eats`, `fs-6mte`)."""
     B, L_q, n_q, D = (int(x) for x in q.shape)
-    n_splits = _validate_n_splits(n_splits)
     n_kv = int(v_doc.shape[2]) if v_doc.ndim == 4 else 1
     rows = B * L_q
+    req_splits = _validate_n_splits(n_splits)
+    eff_splits = _resolve_keqv_v_only_splits(req_splits, rows, n_kv)
+    override_ns = eff_splits if eff_splits != req_splits else 0
     kv_i8 = v_s_doc is not None
-    single_pass = n_splits == 1
-    key = (D, n_q, n_kv, int(rotary_dims), kv_i8, single_pass)
+    single_pass = eff_splits == 1
+    key = (D, n_q, n_kv, int(rotary_dims), kv_i8, single_pass, override_ns)
     entry = _KEQV_V_ONLY_SLOT_KERNELS.get(key)
     if entry is None:
         src, gqa = _build_keqv_v_only_v3c_source(
@@ -2670,6 +2775,7 @@ def mqa_sdpa_keqv_v_only_slot(
             rotary_dims=int(rotary_dims),
             kv_i8=kv_i8,
             single_pass=single_pass,
+            override_n_splits=override_ns,
         )
         in_names = ["q_in", "v_sys", "v_doc"] + (["v_s_doc"] if kv_i8 else []) + [
             "w_kn",
@@ -2680,7 +2786,7 @@ def mqa_sdpa_keqv_v_only_slot(
         ]
         out_names = ["out"] if single_pass else ["o_part", "ml_part"]
         dt_t = "i8" if kv_i8 else "bf16"
-        mode_tag = "sp" if single_pass else "part"
+        mode_tag = "sp" if single_pass else f"part{f'_ns{override_ns}' if override_ns else ''}"
         kern = mx.fast.metal_kernel(
             name=f"g4_keqv_v_only_v3c_{dt_t}_{mode_tag}_d{D}_q{n_q}_kv{n_kv}",
             input_names=in_names,
@@ -2703,9 +2809,9 @@ def mqa_sdpa_keqv_v_only_slot(
         )[0]
     o_part, ml_part = part_k(
         inputs=inputs,
-        output_shapes=[(rows, n_splits, n_q, D), (rows, n_splits, n_q, 2)],
+        output_shapes=[(rows, eff_splits, n_q, D), (rows, eff_splits, n_q, 2)],
         output_dtypes=[mx.bfloat16, mx.float32],
-        grid=(32, rows * n_kv * gqa, n_splits),
+        grid=(32, rows * n_kv * gqa, eff_splits),
         threadgroup=(32, gqa, 1),
     )
     return _reduce_split_kv(o_part, ml_part, B, L_q, D, vec4_reduce=vec4_reduce, n_q=n_q)
