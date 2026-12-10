@@ -1022,6 +1022,7 @@ def test_dev_loop_live_single_load_ref_capture_and_kill_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(dl, "gpu_validation_lock", lambda **kw: nullcontext(None))
+    monkeypatch.setattr(dl, "read_host_swap_used_mib", lambda: 0.0)
 
     rng = np.random.default_rng(55)
     base_logits = rng.normal(0.0, 2.0, size=(24, 32)).astype(np.float32)
@@ -1190,6 +1191,7 @@ def test_live_engine_registry_all_nine_packages_and_non_llm_adapters_cpu(
         assert isinstance(kwargs, dict)
 
     monkeypatch.setattr(dl, "gpu_validation_lock", lambda **kw: nullcontext(None))
+    monkeypatch.setattr(dl, "read_host_swap_used_mib", lambda: 0.0)
 
     # Encoder exposing ONLY .encode_texts() (matching FastBgeSmall & FastEmbeddingGemma2)
     class _EncodeTextsOnlyEngine:
@@ -1357,6 +1359,7 @@ def test_live_layer_c_real_execution_cached_baseline_and_no_baseline_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(dl, "gpu_validation_lock", lambda **kw: nullcontext(None))
+    monkeypatch.setattr(dl, "read_host_swap_used_mib", lambda: 0.0)
 
     schema = {
         "type": "object",
