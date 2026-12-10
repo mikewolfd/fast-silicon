@@ -2366,12 +2366,21 @@ class FastGemma4Engine:
         return_logits: bool = True,
         drop_state_after_kv_layers: bool = True,
         rope_mode: str = "auto",
+        candidate_ids: Sequence[int] | None = None,
     ) -> dict[str, Any]:
-        """Single-pass block-isolated `[State | Q_1 | ... | Q_K]` scoring on Gemma-4 (`fast_gemma4.block_isolated`, `fs-lscu`)."""
+        """Single-pass block-isolated `[State | Q_1 | ... | Q_K]` scoring on Gemma-4 (`fast_gemma4.block_isolated`, `fs-lscu`).
+
+        When `candidate_ids` is supplied (and `return_logits=True`), projects only the `K` requested token rows
+        via `O(K)` candidate slicing instead of all `262,144` vocab rows, keeping 100% backward compatibility
+        when `candidate_ids is None`.
+        """
         from .block_isolated import prefill_block_isolated_gemma4
 
         if not questions:
-            return {"num_questions": 0, "hidden": None, "logits": None}
+            empty_res: dict[str, Any] = {"num_questions": 0, "hidden": None, "logits": None}
+            if candidate_ids is not None:
+                empty_res["candidate_ids"] = [int(c) for c in candidate_ids]
+            return empty_res
         prefix_str = f"{system_prompt}\n\n{document_text}" if system_prompt else document_text
         state_ids = self.tokenizer.encode(prefix_str)
         branch_ids_list = [self.tokenizer.encode(q) for q in questions]
@@ -2384,19 +2393,23 @@ class FastGemma4Engine:
                 rope_mode=rope_mode,  # type: ignore[arg-type]
                 return_logits=return_logits,
                 return_layout=True,
+                candidate_ids=candidate_ids,
             )
         if return_logits:
             hidden, logits, layout = out  # type: ignore[misc]
         else:
             hidden, layout = out  # type: ignore[misc]
             logits = None
-        return {
+        res: dict[str, Any] = {
             "num_questions": len(questions),
             "state_len": int(layout.state_len),
             "total_len": int(layout.total_len),
             "hidden": hidden,
             "logits": logits,
         }
+        if candidate_ids is not None:
+            res["candidate_ids"] = [int(c) for c in candidate_ids]
+        return res
 
     def _enter_batch_adapters(
         self,

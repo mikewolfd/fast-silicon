@@ -891,6 +891,67 @@ def _prefill_single_with_prefix_tree(
     return h_tail[:, -1, :]
 
 
+def _try_slice_model_candidate_logits(
+    model: Any,
+    mx: Any,
+    h_3d: Any,
+    cand_mx: Any,
+    *,
+    precision: Literal["native", "fp32"],
+    use_full_vocab: bool,
+) -> Any | None:
+    """Slice only the `K` candidate rows of a recognized standard `lm_head` / tied `embed_tokens`.
+
+    Returns `None` for mock MLX arrays, unrecognized custom/wrapped heads, or ambiguous full-vocab
+    remapped layouts so `_project_candidate_logits` falls back safely to `model.project_logits`.
+    """
+    if not hasattr(mx, "quantized_matmul") or not hasattr(mx, "addmm"):
+        return None
+    arr_cls = getattr(mx, "array", None)
+    if not isinstance(arr_cls, type) or not isinstance(h_3d, arr_cls):
+        return None
+
+    proj: Any = None
+    if use_full_vocab:
+        cold = getattr(model, "_cold_lm_head", None)
+        full_head = getattr(model, "_full_lm_head", None)
+        cfg = getattr(model, "cfg", None)
+        if cold is not None:
+            proj = cold
+        elif full_head is not None:
+            proj = full_head
+        elif getattr(model, "vocab_remap", None) is not None and bool(
+            getattr(cfg, "tie_word_embeddings", getattr(model, "tie_word_embeddings", False))
+        ):
+            proj = getattr(model, "embed_tokens", None)
+        else:
+            return None
+    else:
+        lm_head = getattr(model, "lm_head", None)
+        proj = lm_head if lm_head is not None else getattr(model, "embed_tokens", None)
+
+    if proj is None:
+        return None
+
+    softcap = getattr(model, "final_logit_softcapping", None)
+    if softcap is None:
+        softcap = getattr(model, "softcap", None)
+    if softcap is None:
+        cfg = getattr(model, "cfg", None)
+        if cfg is not None:
+            softcap = getattr(cfg, "final_logit_softcapping", None)
+
+    from fast_shared.chunked_head import project_candidate_head_rows
+
+    return project_candidate_head_rows(
+        proj,
+        h_3d,
+        cand_mx,
+        precision=precision,
+        softcap=softcap,
+    )
+
+
 def _project_candidate_logits(
     engine: Any,
     mx: Any,
@@ -900,16 +961,42 @@ def _project_candidate_logits(
     fp32_candidate_head: bool,
     use_full_vocab: bool,
 ) -> tuple[Any, Any]:
-    cand_proj = getattr(engine.model, "project_candidate_logits_fp32", None) if fp32_candidate_head else None
+    model = engine.model
+    precision: Literal["native", "fp32"] = "fp32" if fp32_candidate_head else "native"
     logits_2d = None
+
+    if fp32_candidate_head:
+        cand_fp32 = getattr(model, "project_candidate_logits_fp32", None)
+        if callable(cand_fp32):
+            sub_logits = cand_fp32(cur_h[:, None, :], cand_mx, full_vocab=use_full_vocab)[:, 0, :]
+            return logits_2d, sub_logits
+
+    cand_proj = getattr(model, "project_candidate_logits", None)
     if callable(cand_proj):
-        sub_logits = cand_proj(cur_h[:, None, :], cand_mx, full_vocab=use_full_vocab)[:, 0, :]
+        sub_logits = cand_proj(
+            cur_h[:, None, :],
+            cand_mx,
+            precision=precision,
+            full_vocab=use_full_vocab,
+        )[:, 0, :].astype(mx.float32)  # guard: allow-fp32
+        return logits_2d, sub_logits
+
+    sliced = _try_slice_model_candidate_logits(
+        model,
+        mx,
+        cur_h[:, None, :],
+        cand_mx,
+        precision=precision,
+        use_full_vocab=use_full_vocab,
+    )
+    if sliced is not None:
+        return logits_2d, sliced[:, 0, :].astype(mx.float32)  # guard: allow-fp32
+
+    if use_full_vocab:
+        logits_2d = model.project_logits(cur_h[:, None, :], full_vocab=True)[:, 0, :]
     else:
-        if use_full_vocab:
-            logits_2d = engine.model.project_logits(cur_h[:, None, :], full_vocab=True)[:, 0, :]
-        else:
-            logits_2d = engine.model.project_logits(cur_h[:, None, :])[:, 0, :]
-        sub_logits = mx.take(logits_2d, cand_mx, axis=-1).astype(mx.float32)
+        logits_2d = model.project_logits(cur_h[:, None, :])[:, 0, :]
+    sub_logits = mx.take(logits_2d, cand_mx, axis=-1).astype(mx.float32)  # guard: allow-fp32
     return logits_2d, sub_logits
 
 

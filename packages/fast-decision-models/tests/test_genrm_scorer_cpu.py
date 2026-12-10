@@ -1085,3 +1085,182 @@ def test_genrm_binary_decisions_batched_parity_and_no_spurious_uncertain_cpu(
     finally:
         _binary_fingerprint.cache_clear()
         mx.set_default_device(prev_dev)
+
+
+def test_genrm_native_candidate_head_slicing_zero_ulp_and_custom_fallback_cpu() -> None:
+    """Verify `fs-3mg8`: default `fp32_candidate_head=False` slices `O(K)` rows at `0.0 ULP` parity."""
+    import threading
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    from fast_decision_models.genrm import score_next_token_logprobs_mlx
+    from fast_qwen3 import FastQwen3Model, Qwen3Config
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        v_dim, d_dim = 128, 64
+        cands_groups = [[10, 11], [20, 21]]
+
+        def _build_tiny_qwen3(*, tie: bool, quant_bits: int | None, seed: int) -> FastQwen3Model:
+            mx.random.seed(seed)
+            cfg = Qwen3Config(
+                vocab_size=v_dim,
+                hidden_size=d_dim,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                head_dim=32,
+                tie_word_embeddings=tie,
+                full_attention_interval=1,
+                linear_num_value_heads=2,
+                linear_num_key_heads=2,
+                linear_key_head_dim=16,
+                linear_value_head_dim=16,
+                layer_types=["full_attention"],
+                mtp_num_hidden_layers=0,
+            )
+            rw = lambda o, i: (mx.random.normal((o, i)) * 0.05).astype(mx.bfloat16)
+            rn = lambda d: mx.ones((d,), dtype=mx.bfloat16)
+            w: dict[str, mx.array] = {
+                "model.embed_tokens.weight": rw(v_dim, d_dim),
+                "model.norm.weight": rn(d_dim),
+                "model.layers.0.input_layernorm.weight": rn(d_dim),
+                "model.layers.0.post_attention_layernorm.weight": rn(d_dim),
+                "model.layers.0.self_attn.q_proj.weight": rw(128, d_dim),
+                "model.layers.0.self_attn.k_proj.weight": rw(32, d_dim),
+                "model.layers.0.self_attn.v_proj.weight": rw(32, d_dim),
+                "model.layers.0.self_attn.o_proj.weight": rw(d_dim, 64),
+                "model.layers.0.self_attn.q_norm.weight": rn(32),
+                "model.layers.0.self_attn.k_norm.weight": rn(32),
+                "model.layers.0.mlp.gate_proj.weight": rw(128, d_dim),
+                "model.layers.0.mlp.up_proj.weight": rw(128, d_dim),
+                "model.layers.0.mlp.down_proj.weight": rw(d_dim, 128),
+            }
+            if not tie:
+                w["lm_head.weight"] = rw(v_dim, d_dim)
+            mx.eval(*w.values())
+            return FastQwen3Model(
+                cfg,
+                w,
+                enable_fusion=False,
+                quantize_bf16_bits=quant_bits,
+                quantize_group_size=64,
+                enable_mpp_linear=False,
+            )
+
+        tok = _MockChoiceTokenizer()
+        tok.eos_token_id = 9
+        seqs = [[1, 5, 12, 33], [2, 7, 19]]
+
+        # 1. Dense BF16 untied, Q8 tied, Q8 untied, and Q4 tied (manual Q4 QuantizedEmbedding):
+        #    0 full project_logits calls AND 0.0 exact probability diff vs full project_logits!
+        for label, tie, qbits, force_q4 in (
+            ("dense_bf16_untied", False, None, False),
+            ("q8_tied", True, 8, False),
+            ("q8_untied", False, 8, False),
+            ("q4_tied", True, None, True),
+        ):
+            model = _build_tiny_qwen3(tie=tie, quant_bits=qbits, seed=42)
+            if force_q4:
+                model.embed_tokens = nn.QuantizedEmbedding.from_embedding(
+                    model.embed_tokens, group_size=64, bits=4, mode="affine"
+                )
+            mx.eval(model.parameters())
+
+            # Full-vocab reference via direct project_logits + mx.take
+            h_probe = (mx.random.normal((2, 1, d_dim)) * 0.5).astype(mx.bfloat16)
+            cand_mx = mx.array([10, 11, 20, 21], dtype=mx.int32)
+            full_sub = mx.take(model.project_logits(h_probe), cand_mx, axis=-1)
+            nat_sub = model.project_candidate_logits(h_probe, cand_mx, precision="native")
+            mx.eval(full_sub, nat_sub)
+            assert bool(mx.array_equal(nat_sub, full_sub).item()), f"{label}: non-zero ULP native slice!"
+
+            # End-to-end GenRM default (fp32_candidate_head=False) must NEVER invoke full project_logits
+            full_calls: list[int] = []
+            orig_proj = model.project_logits
+
+            def _ref_eng():
+                class _FullOnlyModel:
+                    vocab_remap = None
+                    has_full_vocab_fallback = False
+
+                    def make_cache(self, **kw):
+                        return model.make_cache(**kw)
+
+                    def forward_hidden(self, *a, **kw):
+                        return model.forward_hidden(*a, **kw)
+
+                    def project_logits(self, h_in, *, full_vocab: bool = False):
+                        return orig_proj(h_in, full_vocab=full_vocab)
+
+                return SimpleNamespace(
+                    _lock=threading.Lock(),
+                    tokenizer=tok,
+                    model=_FullOnlyModel(),
+                    _resolve_kv_i8=lambda *_: False,
+                )
+
+            ref_probs = score_next_token_logprobs_mlx(_ref_eng(), seqs, cands_groups, fp32_candidate_head=False)
+
+            def _spy_full(h_in, *, full_vocab: bool = False):
+                full_calls.append(1)
+                return orig_proj(h_in, full_vocab=full_vocab)
+
+            model.project_logits = _spy_full  # type: ignore[method-assign]
+            sliced_eng = SimpleNamespace(
+                _lock=threading.Lock(),
+                tokenizer=tok,
+                model=model,
+                _resolve_kv_i8=lambda *_: False,
+            )
+            got_probs = score_next_token_logprobs_mlx(sliced_eng, seqs, cands_groups, fp32_candidate_head=False)
+            assert full_calls == [], f"{label}: unexpectedly called full project_logits!"
+            for r_ref, r_got in zip(ref_probs, got_probs, strict=True):
+                assert max(abs(a - b) for a, b in zip(r_ref, r_got, strict=True)) == 0.0, f"{label}: prob drift!"
+
+        # 2. Unrecognized custom/wrapped lm_head MUST fall back safely to full project_logits
+        class _WrappedHead(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = (mx.random.normal((v_dim, d_dim)) * 0.05).astype(mx.bfloat16)
+
+            def __call__(self, x: mx.array) -> mx.array:
+                return mx.matmul(x, self.weight.T) * 1.5 + 0.25
+
+        fallback_calls: list[int] = []
+
+        class _CustomHeadModel:
+            vocab_remap = None
+            has_full_vocab_fallback = False
+
+            def __init__(self) -> None:
+                self.lm_head = _WrappedHead()
+                mx.eval(self.lm_head.weight)
+
+            def make_cache(self, **_kw):
+                return []
+
+            def forward_hidden(self, inp, _cache, **_kw):
+                return mx.ones((*inp.shape, d_dim), dtype=mx.bfloat16) * 0.1
+
+            def project_logits(self, h_in, *, full_vocab: bool = False):
+                _ = full_vocab
+                fallback_calls.append(1)
+                return self.lm_head(h_in)
+
+        custom_eng = SimpleNamespace(
+            _lock=threading.Lock(),
+            tokenizer=tok,
+            model=_CustomHeadModel(),
+            _resolve_kv_i8=lambda *_: False,
+        )
+        res_fb = score_next_token_logprobs_mlx(custom_eng, [[1, 2]], cands_groups, fp32_candidate_head=False)
+        assert fallback_calls == [1]
+        assert len(res_fb) == 1 and math.isclose(sum(res_fb[0]), 1.0, abs_tol=1e-9)
+    finally:
+        mx.set_default_device(prev_dev)
+

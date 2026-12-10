@@ -349,3 +349,54 @@ def test_public_exports_and_cli_parser() -> None:
     assert ns.target_bpw == pytest.approx(3.25)
     assert ns.fork_threshold == pytest.approx(DEFAULT_FORK_THRESHOLD)
     assert ns.verify_prop91 is True
+
+
+def test_hutchinson_chunked_streaming_parity_and_no_full_ref_z_materialization_cpu() -> None:
+    """Verify `fs-3mg8` streaming `chunk_tokens` calibration matches exact entropy/Fisher without full `ref_z`."""
+    from fast_shared.chunked_head import chunked_token_entropies
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(505)
+        model = _ToyHybridModel(vocab=32, hidden=16, inter=16, num_layers=2, use_buckets=False, quantized=False)
+        mx.eval(model.parameters())  # guard: allow-eval
+        ids_b = mx.array([[1, 2, 3, 4, 5, 6, 7, 8], [9, 10, 11, 12, 13, 14, 15, 16]], dtype=mx.int32)
+
+        # 1. Streaming `chunked_token_entropies` matches full-sequence FP32 entropy bit-for-bit across chunk sizes
+        h_ref = model.forward_hidden(ids_b, None)
+        z_full = model.project_logits(h_ref).astype(mx.float32)  # guard: allow-fp32
+        log_p = z_full - mx.logsumexp(z_full, axis=-1, keepdims=True)
+        ent_full = -mx.sum(mx.exp(log_p) * log_p, axis=-1)
+        ent_c2 = chunked_token_entropies(model.lm_head, h_ref, chunk_size=2)
+        ent_c7 = chunked_token_entropies(model.lm_head, h_ref, chunk_size=7)
+        mx.eval(ent_full, ent_c2, ent_c7)  # guard: allow-eval
+        assert float(mx.max(mx.abs(ent_full - ent_c2)).item()) <= 1e-6
+        assert float(mx.max(mx.abs(ent_full - ent_c7)).item()) <= 1e-6
+
+        # 2. Calibrator succeeds with small `chunk_tokens=3` while never calling full-batch `project_logits`
+        orig_proj = model.project_logits
+        proj_calls: list[int] = []
+
+        def _spy_proj(h_in: mx.array) -> mx.array:
+            proj_calls.append(int(h_in.size // h_in.shape[-1]))
+            return orig_proj(h_in)
+
+        model.project_logits = _spy_proj  # type: ignore[method-assign]
+        calib = calibrate_qwen3_hutchinson_kkt(
+            model,
+            [ids_b],
+            use_fork_mask=False,
+            k_probes=4,
+            seed=2026,
+            group_size=8,
+            chunk_tokens=3,
+        )
+        # Standard nn.Linear lm_head routes directly through chunked_head (zero full-batch project_logits calls)
+        assert proj_calls == []
+        assert calib["grad_parity_err"] <= 1e-5
+        assert len(calib["lambda_mlp"]) == 2
+        assert calib["lambda_mlp"][0] > calib["lambda_mlp"][1] > 0.0
+    finally:
+        mx.set_default_device(prev_dev)
+

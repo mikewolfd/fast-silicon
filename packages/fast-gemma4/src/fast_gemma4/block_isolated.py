@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
 import mlx.core as mx
+import numpy as np
 
 ALLOWED_2D_MASK_LAYER_TYPES: frozenset[str] = frozenset(
     {
@@ -830,6 +831,7 @@ def prefill_block_isolated_gemma4(
     return_logits: bool = False,
     apply_softcap: bool = True,
     return_layout: bool = False,
+    candidate_ids: Sequence[int] | np.ndarray | mx.array | None = None,
 ) -> mx.array | tuple[Any, ...]:
     """Execute single-pass block-isolated prefill `[State | Q_1 | ... | Q_K]` on a `FastGemma4Model`.
 
@@ -1035,9 +1037,75 @@ def prefill_block_isolated_gemma4(
     if not return_logits and not return_layout:
         return h_branches
     if return_logits:
-        lg_branches = model._apply_lm_head(h_branches[None, :, :], apply_softcap=apply_softcap)[0]
+        if candidate_ids is None:
+            lg_branches = model._apply_lm_head(h_branches[None, :, :], apply_softcap=apply_softcap)[0]
+        else:
+            lg_branches = _project_block_isolated_candidate_logits(
+                model,
+                h_branches,
+                candidate_ids,
+                apply_softcap=apply_softcap,
+            )
         return (h_branches, lg_branches, layout) if return_layout else (h_branches, lg_branches)
     return h_branches, layout
+
+
+def _project_block_isolated_candidate_logits(
+    model: Any,
+    h_branches: mx.array,
+    candidate_ids: Sequence[int] | np.ndarray | mx.array,
+    *,
+    apply_softcap: bool = True,
+) -> mx.array:
+    """Compute `O(K)` candidate logits `[N_branches, K]` without projecting all `262,144` vocab rows."""
+    proj_cand = getattr(model, "project_candidate_logits", None)
+    if callable(proj_cand):
+        return proj_cand(h_branches[None, :, :], candidate_ids, apply_softcap=apply_softcap)[0]
+
+    # Route through `compute_candidate_vocab_logits_1d` (UmaCandidateHeadView) if exposed on model/mock
+    cand_1d = getattr(model, "compute_candidate_vocab_logits_1d", None)
+    if callable(cand_1d):
+        cids_np = np.asarray(candidate_ids, dtype=np.int64).reshape(-1)
+        n_br = int(h_branches.shape[0])
+        if n_br == 0 or cids_np.size == 0:
+            return mx.zeros((n_br, int(cids_np.size)), dtype=mx.float32)  # guard: allow-fp32
+        rows = [
+            np.asarray(cand_1d(h_branches[b], cids_np, apply_softcap=apply_softcap), dtype=np.float32)
+            for b in range(n_br)
+        ]
+        return mx.array(np.stack(rows, axis=0), dtype=mx.float32)  # guard: allow-fp32
+
+    # Try exact native-dtype row slicing on recognized standard heads (`nn.Linear`, `nn.QuantizedLinear`, tied emb)
+    head = getattr(model, "_full_lm_head", None)
+    if head is None:
+        head = getattr(model, "lm_head", None)
+    if head is None:
+        head = getattr(model, "embed_tokens", None)
+    if head is not None:
+        from fast_shared.chunked_head import project_candidate_head_rows  # noqa: PLC0415
+
+        raw_cap = getattr(model, "softcap", None)
+        if raw_cap is None:
+            raw_cap = getattr(model, "final_logit_softcapping", None)
+        cap = float(raw_cap) if (apply_softcap and raw_cap is not None and float(raw_cap) > 0.0) else None
+        sliced = project_candidate_head_rows(
+            head,
+            h_branches[None, :, :],
+            candidate_ids,
+            precision="native",
+            softcap=cap,
+        )
+        if sliced is not None:
+            return sliced[0]
+
+    # Safe fallback for unrecognized custom/wrapped heads
+    tids = (
+        candidate_ids.astype(mx.int32).reshape(-1)
+        if isinstance(candidate_ids, mx.array)
+        else mx.array(np.asarray(candidate_ids, dtype=np.int32).reshape(-1), dtype=mx.int32)
+    )
+    full_lg = model._apply_lm_head(h_branches[None, :, :], apply_softcap=apply_softcap)[0]
+    return mx.take(full_lg, tids, axis=-1)
 
 
 __all__ = [
