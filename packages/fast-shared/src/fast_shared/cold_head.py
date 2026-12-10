@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 import fcntl
@@ -35,12 +36,17 @@ SAFETENSORS_DTYPES: dict[str, str] = {
 _TILE_ROWS = 4096
 UMA_CANDIDATE_MAX_K = 64
 
-_U8_LO_F32 = (np.arange(256, dtype=np.uint8) & 0x0F).astype(np.float32)
-_U8_HI_F32 = (np.arange(256, dtype=np.uint8) >> 4).astype(np.float32)
+_U8_F32 = np.arange(256, dtype=np.float32)
+_U8_LO_F32 = (np.arange(256, dtype=np.uint8) & np.uint8(0x0F)).astype(np.float32)
+_U8_HI_F32 = (np.arange(256, dtype=np.uint8) >> np.uint8(4)).astype(np.float32)
+_U8_LOW6_F32 = (np.arange(256, dtype=np.uint8) & np.uint8(0x3F)).astype(np.float32)
+_U8_HI6_F32 = (np.arange(256, dtype=np.uint8) >> np.uint8(2)).astype(np.float32)
 
 
 def _decode_mx_to_f32(arr_mx: object) -> np.ndarray:
-    """Zero-copy read of an MLX tensor (`bf16`/`fp16`/`fp32`) into `float32`."""
+    """Zero-copy read of an MLX tensor (`bf16`/`fp16`/`fp32`) or NumPy array into `float32`."""
+    if isinstance(arr_mx, np.ndarray):
+        return np.asarray(arr_mx, dtype=np.float32)
     x_c = mx.contiguous(arr_mx)
     mx.eval(x_c)  # guard: allow-eval (rare cold-vocab candidate fallback)
     dt = x_c.dtype
@@ -57,18 +63,69 @@ def _decode_mx_to_f32(arr_mx: object) -> np.ndarray:
 
 
 def _round_f32_to_bf16_f32(a: np.ndarray) -> np.ndarray:
-    u = a.astype(np.float32, copy=False).view(np.uint32)
+    u = np.ascontiguousarray(a, dtype=np.float32).view(np.uint32)
     rounding = np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
-    return ((u + rounding) & np.uint32(0xFFFF0000)).view(np.float32)
+    is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    rounded = np.where(is_nan, u | np.uint32(0x00400000), u + rounding)
+    return (rounded & np.uint32(0xFFFF0000)).view(np.float32)
+
+
+def _zero_copy_np_view(arr: object, np_dt: object, shape: tuple[int, ...]) -> np.ndarray | None:
+    """Return a zero-copy C-contiguous NumPy view over an MLX array, or `None` if strided/incompatible."""
+    mv = memoryview(arr)  # type: ignore[arg-type]
+    if not mv.c_contiguous:
+        return None
+    view = np.frombuffer(mv, dtype=np_dt)
+    if view.size != math.prod(shape):
+        return None
+    return view.reshape(shape)
+
+
+def _is_exact_mpp_linear(obj: object) -> bool:
+    t = type(obj)
+    return t.__name__ == "MppQuantizedLinear" and t.__module__ in (
+        "fast_shared.mpp_linear",
+        "fast_qwen3._mpp_linear",
+    )
+
+
+def _is_permuted_tied_embedding(obj: object) -> bool:
+    return (
+        type(obj).__name__ == "PermutedTiedEmbedding"
+        and hasattr(obj, "old_to_perm")
+        and hasattr(obj, "full_vocab")
+        and hasattr(obj, "is_quantized")
+    )
+
+
+def _resolve_uma_target(mod: object) -> object | None:
+    """Return the exact-type head target safe for direct UMA weight reading, else `None`."""
+    if isinstance(mod, ColdLMHead):
+        return None
+    if isinstance(mod, HeadRows):
+        return mod if type(mod) is HeadRows else None
+    if _is_exact_mpp_linear(mod):
+        inner = getattr(mod, "linear", None)
+        return inner if type(inner) is nn.QuantizedLinear else None
+    if isinstance(mod, nn.Module):
+        if type(mod) in (nn.Embedding, nn.Linear, nn.QuantizedEmbedding, nn.QuantizedLinear):
+            return mod
+        if _is_permuted_tied_embedding(mod):
+            return mod
+        return None
+    # Allow plain non-callable attribute structs (e.g. SimpleNamespace in unit tests)
+    return None if callable(mod) else mod
 
 
 class UmaCandidateHeadView:
-    """Zero-byte-copy UMA pointer view for `O(K)` small-`K` (`<= 64`) candidate logit scoring (`fs-9pxn`).
+    """Zero-byte-copy UMA pointer view for `O(K)` small-`K` (`<= 64`) candidate logit scoring (`fs-9pxn`, `fs-6n66`).
 
-    Eliminates Metal command-buffer round-trip overhead (`~0.20–0.35 ms`) on rare pruned-vocab
-    grammar fallbacks over contiguous unified-memory affine (`4`/`8`-bit) or dense (`bf16`/`fp16`/`fp32`)
-    unbiased heads. Returns `None` for any unsupported layout or `K > max_k` so callers fall back
-    cleanly to exact GPU MLX.
+    Eliminates Metal command-buffer round-trip overhead (`~0.20–0.35 ms`) on active-vocab and
+    pruned-vocab grammar fallbacks over contiguous unified-memory affine (`4`/`6`/`8`-bit) or
+    dense (`bf16`/`fp16`/`fp32`) unbiased heads (`HeadRows`, `nn.Embedding`, `nn.Linear`,
+    `nn.QuantizedEmbedding`, `nn.QuantizedLinear`, `PermutedTiedEmbedding`, `MppQuantizedLinear`).
+    Honors `HeadRows.size` (ignoring `pad_for_qmv(8)` padding rows) and rejects custom `nn.Module`
+    subclasses cleanly so callers fall back to exact GPU MLX.
     """
 
     def __init__(self, mod: object) -> None:
@@ -87,57 +144,133 @@ class UmaCandidateHeadView:
         self.s_is_f16 = False
         self.b_is_bf16 = False
         self.b_is_f16 = False
-        self.old_to_perm: np.ndarray | None = getattr(mod, "old_to_perm", None)
+        self.old_to_perm: np.ndarray | None = None
 
-        if getattr(mod, "bias", None) is not None:
+        target = _resolve_uma_target(mod)
+        if target is None or getattr(target, "bias", None) is not None:
             return
         try:
-            is_q = isinstance(mod, (nn.QuantizedEmbedding, nn.QuantizedLinear)) or bool(
-                getattr(mod, "is_quantized", False)
-            )
-            if is_q:
-                bits = int(getattr(mod, "bits", 0))
-                gs = int(getattr(mod, "group_size", 0))
-                mode = str(getattr(mod, "mode", ""))
-                if bits not in (4, 8) or mode != "affine" or gs <= 0:
+            is_head_rows = type(target) is HeadRows
+            if is_head_rows:
+                spec = target.spec
+                if spec is not None:
+                    if not isinstance(spec, Mapping):
+                        return
+                    is_q = True
+                    bits = int(spec.get("bits", 0))
+                    gs = int(spec.get("group_size", 0))
+                    mode = str(spec.get("mode", ""))
+                else:
+                    is_q = False
+                    bits = 0
+                    gs = 0
+                    mode = ""
+                active_vocab = int(target.size)
+            else:
+                is_q = type(target) in (nn.QuantizedEmbedding, nn.QuantizedLinear) or bool(
+                    getattr(target, "is_quantized", False)
+                )
+                bits = int(getattr(target, "bits", 0)) if is_q else 0
+                gs = int(getattr(target, "group_size", 0)) if is_q else 0
+                mode = str(getattr(target, "mode", "")) if is_q else ""
+                w_probe = getattr(target, "weight")
+                active_vocab = int(getattr(target, "full_vocab", w_probe.shape[0]))
+
+            if active_vocab < 0:
+                return
+
+            raw_perm = getattr(target, "old_to_perm", None)
+            perm_np: np.ndarray | None = None
+            if raw_perm is not None:
+                perm_np = np.asarray(raw_perm, dtype=np.int64)
+                if perm_np.ndim != 1 or perm_np.size < active_vocab:
                     return
-                w_arr = getattr(mod, "weight")
-                s_arr = getattr(mod, "scales")
-                b_raw = getattr(mod, "biases", None)
+
+            if is_q:
+                if bits not in (4, 6, 8) or mode != "affine" or gs <= 0:
+                    return
+                if (bits == 4 and gs % 2 != 0) or (bits == 6 and gs % 4 != 0):
+                    return
+                w_arr = getattr(target, "weight")
+                s_arr = getattr(target, "scales")
+                b_raw = getattr(target, "biases", None)
+                if w_arr is None or s_arr is None:
+                    return
+                if w_arr.dtype != mx.uint32 or w_arr.ndim != 2 or s_arr.ndim != 2:
+                    return
                 if s_arr.dtype not in (mx.bfloat16, mx.float16, mx.float32):
                     return
-                if b_raw is not None and b_raw.dtype not in (mx.bfloat16, mx.float16, mx.float32):
+                if b_raw is not None and (
+                    b_raw.ndim != 2
+                    or b_raw.shape != s_arr.shape
+                    or b_raw.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+                ):
                     return
-                self.w_view = np.frombuffer(memoryview(w_arr), dtype=np.uint32).reshape(w_arr.shape)
+                phys_rows = int(w_arr.shape[0])
+                if active_vocab > phys_rows or int(s_arr.shape[0]) < active_vocab:
+                    return
+                if perm_np is not None and active_vocab > 0:
+                    p_slice = perm_np[:active_vocab]
+                    if int(p_slice.min()) < 0 or int(p_slice.max()) >= phys_rows:
+                        return
+                    if int(p_slice.max()) >= int(s_arr.shape[0]):
+                        return
+                in_dim = int(s_arr.shape[1]) * gs
+                if in_dim <= 0 or (in_dim * bits) % 32 != 0 or int(w_arr.shape[1]) != (in_dim * bits) // 32:
+                    return
+
+                w_view = _zero_copy_np_view(w_arr, np.uint32, tuple(int(d) for d in w_arr.shape))
                 self.s_is_bf16 = s_arr.dtype == mx.bfloat16
                 self.s_is_f16 = s_arr.dtype == mx.float16
                 s_np_dt = np.uint16 if self.s_is_bf16 else (np.float16 if self.s_is_f16 else np.float32)
-                self.s_view = np.frombuffer(memoryview(s_arr), dtype=s_np_dt).reshape(s_arr.shape)
+                s_view = _zero_copy_np_view(s_arr, s_np_dt, tuple(int(d) for d in s_arr.shape))
+                b_view: np.ndarray | None = None
                 if b_raw is not None:
                     self.b_is_bf16 = b_raw.dtype == mx.bfloat16
                     self.b_is_f16 = b_raw.dtype == mx.float16
                     b_np_dt = np.uint16 if self.b_is_bf16 else (np.float16 if self.b_is_f16 else np.float32)
-                    self.b_view = np.frombuffer(memoryview(b_raw), dtype=b_np_dt).reshape(b_raw.shape)
+                    b_view = _zero_copy_np_view(b_raw, b_np_dt, tuple(int(d) for d in b_raw.shape))
+                    if b_view is None:
+                        return
+                if w_view is None or s_view is None:
+                    return
+                self.w_view = w_view
+                self.s_view = s_view
+                self.b_view = b_view
+                self.old_to_perm = perm_np
                 self.is_quant = True
                 self.bits = bits
                 self.group_size = gs
-                self.vocab_size = int(w_arr.shape[0])
-                self.in_dim = int(s_arr.shape[1]) * gs
+                self.vocab_size = active_vocab
+                self.in_dim = in_dim
                 self.supported = True
-            elif hasattr(mod, "weight") and getattr(mod, "weight").dtype in (
+            elif hasattr(target, "weight") and getattr(target, "weight").dtype in (
                 mx.bfloat16,
                 mx.float16,
                 mx.float32,
             ):
-                w_arr = getattr(mod, "weight")
+                w_arr = getattr(target, "weight")
+                if w_arr.ndim != 2:
+                    return
+                phys_rows = int(w_arr.shape[0])
+                if active_vocab > phys_rows:
+                    return
+                if perm_np is not None and active_vocab > 0:
+                    p_slice = perm_np[:active_vocab]
+                    if int(p_slice.min()) < 0 or int(p_slice.max()) >= phys_rows:
+                        return
                 self.w_dtype = w_arr.dtype
                 w_np_dt = (
                     np.uint16
                     if self.w_dtype == mx.bfloat16
                     else (np.float16 if self.w_dtype == mx.float16 else np.float32)
                 )
-                self.w_view = np.frombuffer(memoryview(w_arr), dtype=w_np_dt).reshape(w_arr.shape)
-                self.vocab_size = int(w_arr.shape[0])
+                w_view = _zero_copy_np_view(w_arr, w_np_dt, tuple(int(d) for d in w_arr.shape))
+                if w_view is None:
+                    return
+                self.w_view = w_view
+                self.old_to_perm = perm_np
+                self.vocab_size = active_vocab
                 self.in_dim = int(w_arr.shape[1])
                 self.supported = True
         except (AttributeError, BufferError, ValueError, TypeError):
@@ -204,13 +337,30 @@ class UmaCandidateHeadView:
                 xe = xg[:, 0::2, None]
                 xo = xg[:, 1::2, None]
                 qx = (_U8_LO_F32[bu_t] @ xe + _U8_HI_F32[bu_t] @ xo)[..., 0].T
+            elif self.bits == 6:
+                # MLX 6-bit affine packs 4 six-bit codes per 3 little-endian bytes (16 codes / 3 uint32).
+                bu = w_sub.view(np.uint8).reshape(k_rows, n_groups, gs // 4, 3)
+                bt = bu.transpose(1, 0, 2, 3)
+                b0 = bt[..., 0]
+                b1 = bt[..., 1]
+                b2 = bt[..., 2]
+                c0 = _U8_LOW6_F32[b0]
+                c1 = _U8_F32[(b0 >> np.uint8(6)) | ((b1 & np.uint8(0x0F)) << np.uint8(2))]
+                c2 = _U8_F32[(b1 >> np.uint8(4)) | ((b2 & np.uint8(0x03)) << np.uint8(4))]
+                c3 = _U8_HI6_F32[b2]
+                qx = (
+                    c0 @ xg[:, 0::4, None]
+                    + c1 @ xg[:, 1::4, None]
+                    + c2 @ xg[:, 2::4, None]
+                    + c3 @ xg[:, 3::4, None]
+                )[..., 0].T
             else:
-                q = w_sub.view(np.uint8).reshape(k_rows, n_groups, gs).astype(np.float32)
-                q *= xg
-                qx = q.sum(axis=2)
-            lg = np.sum(qx * s_sub, axis=1)
+                bu = w_sub.view(np.uint8).reshape(k_rows, n_groups, gs)
+                qx = (_U8_F32[bu.transpose(1, 0, 2)] @ xg[:, :, None])[..., 0].T
+            group_term = qx * s_sub
             if b_sub is not None:
-                lg = lg + (b_sub @ xg.sum(axis=1))
+                group_term = group_term + b_sub * xg.sum(axis=1)[None, :]
+            lg = np.sum(group_term, axis=1, dtype=np.float32)
         else:
             w_raw = self.w_view[row_idx]
             w_f32 = (
@@ -222,7 +372,7 @@ class UmaCandidateHeadView:
 
         if round_to_bf16:
             lg = _round_f32_to_bf16_f32(lg)
-        if softcap is not None:
+        if softcap is not None and float(softcap) > 0.0:
             sc = float(softcap)
             lg = (np.tanh(lg.astype(np.float32) * (1.0 / sc)) * sc).astype(np.float32)
         else:
@@ -235,6 +385,128 @@ class UmaCandidateHeadView:
         out = np.full(cids.size, -np.inf, dtype=np.float32)
         out[in_bounds] = lg
         return out
+
+
+def score_candidate_rows_1d(
+    head: object,
+    x_row: object,
+    valid_ids: object,
+    *,
+    uma_view: UmaCandidateHeadView | None = None,
+    softcap: float | None = None,
+    round_to_bf16: bool = False,
+    max_uma_k: int = UMA_CANDIDATE_MAX_K,
+) -> np.ndarray | None:
+    """Score `O(K)` candidate logits using zero-copy UMA (`K <= max_uma_k`) with exact MLX row-slice fallback (`fs-6n66`).
+
+    Returns `float32 [K]` (with `-inf` for out-of-bounds token IDs), or `None` when `head` is a
+    custom/unrecognized subclass or `x_row` is dimension-incompatible so callers fall back to full `head(x)`.
+    """
+    cids = np.asarray(valid_ids, dtype=np.int64).reshape(-1)
+    if cids.size == 0:
+        return np.empty(0, dtype=np.float32)
+
+    view = uma_view if uma_view is not None else UmaCandidateHeadView(head)
+    if view.supported:
+        uma_out = view.score_1d(
+            x_row,
+            cids,
+            softcap=softcap,
+            round_to_bf16=round_to_bf16,
+            max_k=max_uma_k,
+        )
+        if uma_out is not None:
+            return uma_out
+
+    if type(head) is HeadRows:
+        v_size = int(head.size)
+        in_bounds = (cids >= 0) & (cids < v_size)
+        if not bool(np.any(in_bounds)):
+            return np.full(cids.size, -np.inf, dtype=np.float32)
+        ids_in = cids if bool(np.all(in_bounds)) else cids[in_bounds]
+        uniq_ids, inv = np.unique(ids_in, return_inverse=True)
+        has_dups = uniq_ids.size != ids_in.size
+        score_ids = uniq_ids if has_dups else ids_in
+        x_mx = (
+            x_row
+            if isinstance(x_row, mx.array)
+            else mx.array(np.asarray(x_row, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+        )
+        x_1d = x_mx.reshape(-1)
+        expected_in = (
+            int(head.scales.shape[1]) * int(head.spec["group_size"])
+            if head.spec is not None and head.scales is not None
+            else int(head.weight.shape[1])
+        )
+        if int(x_1d.size) != expected_in:
+            return None
+        sub = head.select(score_ids.astype(np.int32))
+        if round_to_bf16:
+            y_mx = sub.exact_row(x_1d)
+            if y_mx.dtype != mx.bfloat16:
+                y_mx = y_mx.astype(mx.bfloat16)
+        else:
+            x_f32_mx = x_1d.astype(mx.float32)  # guard: allow-fp32
+            if sub.spec is not None:
+                is_affine = str(sub.spec.get("mode", "")) == "affine"
+                s_arg = (
+                    sub.scales.astype(mx.float32)  # guard: allow-fp32
+                    if (is_affine and sub.scales is not None)
+                    else sub.scales
+                )
+                b_arg = (
+                    sub.biases.astype(mx.float32)  # guard: allow-fp32
+                    if (is_affine and sub.biases is not None)
+                    else sub.biases
+                )
+                w_f32 = mx.dequantize(
+                    sub.weight,
+                    s_arg,
+                    b_arg,
+                    **sub.spec,
+                    dtype=mx.float32,  # guard: allow-fp32
+                )
+            else:
+                w_f32 = sub.weight.astype(mx.float32)  # guard: allow-fp32
+            y_mx = w_f32 @ x_f32_mx
+            if sub.bias is not None:
+                y_mx = y_mx + sub.bias.astype(mx.float32)  # guard: allow-fp32
+        lg = _decode_mx_to_f32(y_mx).reshape(-1)
+        if softcap is not None and float(softcap) > 0.0:
+            sc = float(softcap)
+            lg = (np.tanh(lg * (1.0 / sc)) * sc).astype(np.float32)
+        if has_dups:
+            lg = lg[inv]
+        if bool(np.all(in_bounds)):
+            return lg
+        out = np.full(cids.size, -np.inf, dtype=np.float32)
+        out[in_bounds] = lg
+        return out
+
+    # Fallback to exact O(K) MLX slicing for standard sliceable heads (nn.Linear/Embedding/Quantized/Permuted/Cold/MPP)
+    from .chunked_head import project_candidate_head_rows
+
+    x_mx = (
+        x_row
+        if isinstance(x_row, mx.array)
+        else mx.array(np.asarray(x_row, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+    )
+    x_1d = x_mx.reshape(-1)
+    try:
+        sliced = project_candidate_head_rows(
+            head,
+            x_1d.reshape(1, -1),
+            cids,
+            precision=("native" if round_to_bf16 else "fp32"),
+            softcap=softcap,
+        )
+    except ValueError:
+        return None
+    if sliced is None:
+        return None
+    if round_to_bf16 and sliced.dtype != mx.bfloat16 and not (softcap is not None and float(softcap) > 0.0):
+        sliced = sliced.astype(mx.bfloat16)
+    return _decode_mx_to_f32(sliced).reshape(-1)
 
 
 @dataclass(frozen=True)
@@ -607,4 +879,5 @@ __all__ = [
     "UMA_CANDIDATE_MAX_K",
     "UmaCandidateHeadView",
     "restore_fp8",
+    "score_candidate_rows_1d",
 ]
