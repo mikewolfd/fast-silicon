@@ -30,7 +30,14 @@ from .apple_vision import (
 )
 from .conformal_escalation import (
     ConformalEscalationRule,
+    ConformalGuaranteeType,
+    DEFAULT_CONFORMAL_DELTA,
+    DEFAULT_CONFORMAL_GRID_SIZE,
+    DEFAULT_CONFORMAL_GUARANTEE_TYPE,
     calibrate_conformal_escalation,
+    validate_conformal_delta,
+    validate_conformal_grid_size,
+    validate_conformal_guarantee_type,
 )
 from .markdown_struct import (
     _band_delimited_two_column_order,
@@ -1037,6 +1044,9 @@ class AutoOCRPipeline:
         qwen4_engine_factory: Any | None = None,
         target_unescalated_risk: float | None = None,
         conformal_calibration_path: str | Path | None = None,
+        conformal_guarantee: ConformalGuaranteeType = DEFAULT_CONFORMAL_GUARANTEE_TYPE,
+        conformal_delta: float = DEFAULT_CONFORMAL_DELTA,
+        conformal_grid_size: int = DEFAULT_CONFORMAL_GRID_SIZE,
         prompt_first: bool = False,
     ) -> None:
         if backend not in _VALID_BACKENDS:
@@ -1121,19 +1131,48 @@ class AutoOCRPipeline:
             else None
         )
         self._qwen4_engine_factory: Any | None = qwen4_engine_factory
+        eff_conformal_guarantee = validate_conformal_guarantee_type(conformal_guarantee)
+        eff_conformal_delta = validate_conformal_delta(conformal_delta)
+        eff_conformal_grid_size = validate_conformal_grid_size(conformal_grid_size)
         if conformal_calibration_path is not None and target_unescalated_risk is None:
             raise ValueError(
                 "conformal_calibration_path requires target_unescalated_risk (CLI: --max-error-rate) to be set."
+            )
+        if eff_conformal_guarantee != DEFAULT_CONFORMAL_GUARANTEE_TYPE and target_unescalated_risk is None:
+            raise ValueError(
+                "conformal_guarantee requires target_unescalated_risk (CLI: --max-error-rate) to be set."
+            )
+        if eff_conformal_delta != DEFAULT_CONFORMAL_DELTA and target_unescalated_risk is None:
+            raise ValueError(
+                "conformal_delta requires target_unescalated_risk (CLI: --max-error-rate) to be set."
+            )
+        if eff_conformal_grid_size != DEFAULT_CONFORMAL_GRID_SIZE and target_unescalated_risk is None:
+            raise ValueError(
+                "conformal_grid_size requires target_unescalated_risk (CLI: --max-error-rate) to be set."
+            )
+        if eff_conformal_delta != DEFAULT_CONFORMAL_DELTA and eff_conformal_guarantee == "marginal_split_crc":
+            raise ValueError(
+                "conformal_delta requires conformal_guarantee='pac_conditional_rcps' or 'pac_conditional_dkw'."
+            )
+        if eff_conformal_grid_size != DEFAULT_CONFORMAL_GRID_SIZE and eff_conformal_guarantee != "pac_conditional_rcps":
+            raise ValueError(
+                "conformal_grid_size is only valid when conformal_guarantee='pac_conditional_rcps'."
             )
         self.target_unescalated_risk: float | None = None
         self.conformal_calibration_path: Path | None = (
             Path(conformal_calibration_path).expanduser() if conformal_calibration_path is not None else None
         )
+        self.conformal_guarantee: ConformalGuaranteeType = eff_conformal_guarantee
+        self.conformal_delta: float = eff_conformal_delta
+        self.conformal_grid_size: int = eff_conformal_grid_size
         self.conformal_escalation_rule: ConformalEscalationRule | None = None
         if target_unescalated_risk is not None:
             rule = calibrate_conformal_escalation(
                 target_unescalated_risk,
                 calibration_path=self.conformal_calibration_path,
+                guarantee_type=self.conformal_guarantee,
+                delta=self.conformal_delta,
+                grid_size=self.conformal_grid_size,
             )
             self.target_unescalated_risk = rule.alpha
             self.conformal_escalation_rule = rule
@@ -2618,6 +2657,9 @@ class AutoOCRPipeline:
                     "base_dpi": int(base_dpi),
                     "escalate_dpi": int(esc_dpi),
                     "conformal_target_unescalated_risk": conformal_rule.alpha,
+                    "conformal_guarantee": conformal_rule.guarantee_type,
+                    "conformal_risk_semantics": conformal_rule.risk_semantics,
+                    "conformal_delta": conformal_rule.delta,
                     "conformal_min_window_margin_cutoff": conformal_rule.finite_min_window_margin_cutoff,
                     "conformal_threshold_kind": conformal_rule.threshold_kind,
                     **prior_info[pos],
@@ -3329,6 +3371,12 @@ class AutoOCRPipeline:
         }
         if self.conformal_escalation_rule is not None:
             run_config["target_unescalated_risk"] = self.conformal_escalation_rule.alpha
+            if self.conformal_escalation_rule.guarantee_type != DEFAULT_CONFORMAL_GUARANTEE_TYPE:
+                run_config["conformal_guarantee"] = self.conformal_escalation_rule.guarantee_type
+            if self.conformal_escalation_rule.delta is not None:
+                run_config["conformal_delta"] = self.conformal_escalation_rule.delta
+            if self.conformal_escalation_rule.grid_size is not None:
+                run_config["conformal_grid_size"] = self.conformal_escalation_rule.grid_size
             run_config["conformal_threshold_kind"] = self.conformal_escalation_rule.threshold_kind
             run_config["conformal_threshold"] = self.conformal_escalation_rule.threshold
             run_config["conformal_calibration_sha256"] = self.conformal_escalation_rule.calibration_sha256
@@ -3893,6 +3941,9 @@ def ocr_parquet(
     prompt_first: bool = False,
     target_unescalated_risk: float | None = None,
     conformal_calibration_path: str | Path | None = None,
+    conformal_guarantee: ConformalGuaranteeType = DEFAULT_CONFORMAL_GUARANTEE_TYPE,
+    conformal_delta: float = DEFAULT_CONFORMAL_DELTA,
+    conformal_grid_size: int = DEFAULT_CONFORMAL_GRID_SIZE,
     memory_limit_gb: float | None = None,
     cache_limit_gb: float | None = None,
     skip_errors: bool = False,
@@ -3937,6 +3988,9 @@ def ocr_parquet(
         prompt_first=prompt_first,
         target_unescalated_risk=target_unescalated_risk,
         conformal_calibration_path=conformal_calibration_path,
+        conformal_guarantee=conformal_guarantee,
+        conformal_delta=conformal_delta,
+        conformal_grid_size=conformal_grid_size,
         memory_limit_gb=memory_limit_gb,
         cache_limit_gb=cache_limit_gb,
     ) as pipe:
