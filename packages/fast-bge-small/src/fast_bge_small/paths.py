@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import platform
 import uuid
 
 import numpy as np
@@ -57,6 +58,7 @@ def resolve_paths(home: str | Path | None = None) -> RepoPaths:
     elif not build_dir.exists() and (checkout_root / "build").exists():
         build_dir = checkout_root / "build"
 
+    cpu_lib_name = "libbge_cpu_query.dylib" if platform.system() == "Darwin" else "libbge_cpu_query.so"
     return RepoPaths(
         home=root,
         weights_npz=artifacts / "weights" / "bge_small_f16.npz",
@@ -66,7 +68,7 @@ def resolve_paths(home: str | Path | None = None) -> RepoPaths:
         ane_models_dir=artifacts / "ane_models",
         build_dir=build_dir,
         ane_dylib=build_dir / "libbge_ane_runner.dylib",
-        cpu_dylib=build_dir / "libbge_cpu_query.dylib",
+        cpu_dylib=build_dir / cpu_lib_name,
         ane_cli=build_dir / "bge-ane-cli",
     )
 

@@ -1,4 +1,4 @@
-"""Unified Apple Silicon BGE-small-en-v1.5 inference engine combining Apple Neural Engine and Metal GPU."""
+"""Unified Apple Silicon & portable CPU BGE-small-en-v1.5 inference engine (Metal GPU + 16-core ANE + FP32 AMX CPU)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any, Literal, Sequence
 import warnings
 
-import mlx.core as mx
 import numpy as np
 
 from fast_shared.bench import clear_mlx_arena
@@ -28,9 +27,35 @@ from fast_shared.retrieval_index import (
     search_engine_compressed_vectors,
 )
 
-from .gpu import FastBgeSmallGPU, pack_sequences
 from .paths import ensure_prebuilt_artifacts, load_or_mmap_host_tables, require_runtime_paths, resolve_paths
 from .tokenizer import FastBgeTokenizer
+
+# Lazily populated only when GPU/hetero paths execute so `mode="cpu"` has zero MLX/Metal dependency.
+mx: Any = None
+FastBgeSmallGPU: Any = None
+pack_sequences: Any = None
+
+
+def _get_mx() -> Any:
+    global mx
+    if mx is not None:
+        return mx
+    try:
+        import mlx.core as _mx  # noqa: PLC0415
+    except ImportError:
+        return None
+    mx = _mx
+    return mx
+
+
+def _get_pack_sequences() -> Any:
+    global pack_sequences
+    if pack_sequences is not None:
+        return pack_sequences
+    from .gpu import pack_sequences as _pack  # noqa: PLC0415
+
+    pack_sequences = _pack
+    return pack_sequences
 
 _MULTIFUNCTION_CANDIDATES: tuple[str, ...] = (
     "bge_ane_w8a16.mlmodelc",
@@ -63,8 +88,11 @@ _LAST_BOUND_ANE_TABLE_KEY: tuple[int, int, int, int, int] | None = None
 
 def _apply_mlx_wired_limit() -> int | None:
     """Set MLX wired limit to max_recommended_working_set_size safely; return prior limit or None."""
-    set_wired = getattr(mx, "set_wired_limit", None)
-    dev_info_fn = getattr(mx, "device_info", None)
+    _mx = _get_mx()
+    if _mx is None:
+        return None
+    set_wired = getattr(_mx, "set_wired_limit", None)
+    dev_info_fn = getattr(_mx, "device_info", None)
     if not callable(set_wired) or not callable(dev_info_fn):
         return None
     try:
@@ -80,7 +108,10 @@ def _apply_mlx_wired_limit() -> int | None:
 def _restore_mlx_wired_limit(prev_limit: int | None) -> None:
     if prev_limit is None:
         return
-    set_wired = getattr(mx, "set_wired_limit", None)
+    _mx = _get_mx()
+    if _mx is None:
+        return
+    set_wired = getattr(_mx, "set_wired_limit", None)
     if callable(set_wired):
         try:
             set_wired(int(prev_limit))
@@ -89,6 +120,8 @@ def _restore_mlx_wired_limit(prev_limit: int | None) -> None:
 
 
 def _maybe_clear_mlx_arena(threshold_mib: int = 256) -> None:
+    if mx is None:
+        return
     get_cache = getattr(mx, "get_cache_memory", None)
     if callable(get_cache):
         try:
@@ -174,7 +207,7 @@ def _ane_err_detail(lib: ctypes.CDLL | None) -> str:
 
 
 class FastBgeSmall:
-    """Heterogeneous Apple Silicon BGE-small-en-v1.5 engine (Metal GPU + 16-core ANE)."""
+    """Heterogeneous Apple Silicon & portable CPU BGE-small-en-v1.5 engine (GPU + ANE + FP32 AMX CPU)."""
 
     dim: int = 384
     max_dim: int = 384
@@ -196,10 +229,12 @@ class FastBgeSmall:
         set_wired_limit: bool = True,
         auto_prebuilt: bool = True,
         local_files_only: bool = False,
+        cpu_threads: int = 0,
+        cpu_encoder: Any | None = None,
     ) -> None:
         if auto_prebuilt and home is None:
             cand = resolve_paths(None)
-            want_ane = (enable_ane is not False) and (default_mode != "gpu")
+            want_ane = (enable_ane is not False) and (default_mode not in ("gpu", "cpu"))
             if not cand.weights_npz.exists() or not cand.tokenizer_json.exists() or (
                 want_ane and not cand.ane_models_dir.exists()
             ):
@@ -213,8 +248,11 @@ class FastBgeSmall:
                     pass
         self.paths = require_runtime_paths(home, require_ane=False)
         self.tokenizer = FastBgeTokenizer(self.paths.tokenizer_json)
-        self._gpu: FastBgeSmallGPU | None = None
+        self._gpu: Any = None
         self._gpu_init_lock = threading.Lock()
+        self._cpu_encoder: Any | None = cpu_encoder
+        self._cpu_init_lock = threading.Lock()
+        self._cpu_threads: int = int(cpu_threads)
         self._mlx_cache_limit_mb = mlx_cache_limit_mb
         self._set_wired_limit = set_wired_limit
         self._prev_wired_limit: int | None = None
@@ -234,20 +272,25 @@ class FastBgeSmall:
         self._query_lock = threading.Lock()
         self._corpus_lock = threading.Lock()
         self.last_stats: dict[str, int] | None = None
-        self.cpu_sme_available = self.paths.cpu_dylib.exists()
+        self.cpu_sme_available = self.cpu_available
 
         norm_default = "hetero" if default_mode == "hetero2" else default_mode
-        if norm_default not in ("hetero", "gpu", "ane"):
-            raise ValueError(f"Unknown default_mode {default_mode!r}; expected 'hetero', 'hetero2', 'gpu', or 'ane'")
+        if norm_default not in ("hetero", "gpu", "ane", "cpu"):
+            raise ValueError(
+                f"Unknown default_mode {default_mode!r}; expected 'hetero', 'hetero2', 'gpu', 'ane', or 'cpu'"
+            )
 
-        eff_enable_ane = (norm_default != "gpu") if enable_ane is None else bool(enable_ane)
+        eff_enable_ane = (norm_default not in ("gpu", "cpu")) if enable_ane is None else bool(enable_ane)
         self._ane_enabled = eff_enable_ane
 
         if eff_enable_ane and self.paths.ane_dylib.exists() and self.paths.ane_models_dir.exists():
             self._init_ane(verify_plan=verify_ane_plan)
 
         if norm_default == "hetero" and not self.ane_available:
-            self.default_mode = "gpu"
+            if FastBgeSmallGPU is None and _get_mx() is None and self.cpu_available:
+                self.default_mode = "cpu"
+            else:
+                self.default_mode = "gpu"
         elif norm_default == "ane" and not self.ane_available:
             if not eff_enable_ane:
                 raise RuntimeError("ANE requested (default_mode='ane') but enable_ane=False")
@@ -257,8 +300,8 @@ class FastBgeSmall:
         else:
             self.default_mode = norm_default
 
-        # Skip eager GPU weight/kernel initialization when running pure-ANE mode.
-        if self.default_mode != "ane":
+        # Skip eager GPU weight/kernel initialization when running pure-ANE or pure-CPU mode.
+        if self.default_mode not in ("ane", "cpu"):
             _ = self.gpu
 
         if warmup:
@@ -274,14 +317,24 @@ class FastBgeSmall:
             self._prev_wired_limit = _apply_mlx_wired_limit()
 
     @property
-    def gpu(self) -> FastBgeSmallGPU:
+    def gpu(self) -> Any:
         if self._gpu is None:
             with self._gpu_init_lock:
                 if self._gpu is None:
+                    gpu_cls = FastBgeSmallGPU
+                    if gpu_cls is None:
+                        if _get_mx() is None:
+                            raise RuntimeError(
+                                "MLX GPU backend is unavailable on this platform; use mode='cpu' "
+                                "(FP32 Accelerate AMX / portable C++17 BgeCpuEncoder)."
+                            )
+                        from .gpu import FastBgeSmallGPU as _GPU  # noqa: PLC0415
+
+                        gpu_cls = _GPU
                     self._ensure_memory_hygiene()
                     if self._wt0_f16 is None or self._pos_f16 is None:
                         self._wt0_f16, self._pos_f16 = load_or_mmap_host_tables(self.paths.weights_npz)
-                    self._gpu = FastBgeSmallGPU(
+                    self._gpu = gpu_cls(
                         self.paths.weights_npz,
                         wt0_f16=self._wt0_f16,
                         pos_f16=self._pos_f16,
@@ -291,6 +344,46 @@ class FastBgeSmall:
     @gpu.setter
     def gpu(self, value: Any) -> None:
         self._gpu = value
+
+    @property
+    def cpu_available(self) -> bool:
+        """True when the zero-MLX FP32 Accelerate AMX / portable C++17 CPU encoder can run."""
+        if getattr(self, "_cpu_encoder", None) is not None:
+            return True
+        paths = getattr(self, "paths", None)
+        w = getattr(paths, "weights_npz", None) if paths is not None else None
+        return bool(w is not None and Path(w).is_file())
+
+    @property
+    def cpu_encoder(self) -> Any:
+        """Lazy zero-MLX FP32 Accelerate AMX / portable C++17 batched CPU encoder."""
+        enc = getattr(self, "_cpu_encoder", None)
+        if enc is not None:
+            return enc
+        lock = getattr(self, "_cpu_init_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._cpu_init_lock = lock
+        with lock:
+            enc = getattr(self, "_cpu_encoder", None)
+            if enc is not None:
+                return enc
+            from .cpu_query import BgeCpuEncoder  # noqa: PLC0415
+
+            w_npz = self.paths.weights_npz
+            if not Path(w_npz).is_file():
+                raise FileNotFoundError(
+                    f"BgeCpuEncoder requires exported weights_npz (bge_small_f16.npz); not found at {w_npz}"
+                )
+            dylib = self.paths.cpu_dylib if self.paths.cpu_dylib.is_file() else None
+            enc = BgeCpuEncoder.from_npz(
+                w_npz,
+                dylib_path=dylib,
+                n_threads=int(getattr(self, "_cpu_threads", 0)),
+            )
+            self._cpu_encoder = enc
+            self.cpu_sme_available = True
+            return enc
 
     def close(self) -> None:
         ane_lib = getattr(self, "ane", None)
@@ -316,6 +409,21 @@ class FastBgeSmall:
             self.query_buckets.clear()
             self.ane = None
         self.ane_available = False
+
+        cpu_lock = getattr(self, "_cpu_init_lock", None)
+        if cpu_lock is not None:
+            with cpu_lock:
+                cpu_enc = getattr(self, "_cpu_encoder", None)
+                self._cpu_encoder = None
+                self.cpu_sme_available = False
+        else:
+            cpu_enc = getattr(self, "_cpu_encoder", None)
+            self._cpu_encoder = None
+            self.cpu_sme_available = False
+        if cpu_enc is not None:
+            close_cpu = getattr(cpu_enc, "close", None)
+            if callable(close_cpu):
+                close_cpu()
 
         for attr in ("_wt0_f16", "_pos_f16"):
             arr = getattr(self, attr, None)
@@ -487,27 +595,54 @@ class FastBgeSmall:
         return plans
 
     def warmup(self) -> None:
+        if self.default_mode == "cpu":
+            _ = self.cpu_encoder.encode_single([101, 2054, 2003, 102])
+            return
         if self.ane_available:
             self.encode_query(list(range(10, 34)), prefer_ane=True)
         if self.default_mode == "ane" and self.ane_available:
             return
+        _mx = _get_mx()
+        _pack = _get_pack_sequences()
         w_seqs = [list(range(10, 266)) for _ in range(32)]
-        b0 = pack_sequences(w_seqs, max_tokens=8192)[0]
-        mx.eval(
+        b0 = _pack(w_seqs, max_tokens=8192)[0]
+        _mx.eval(
             self.gpu.forward_packed(
                 b0["tok_mx"], b0["pos_mx"], b0["tiles_mx"], b0["bounds_mx"], b0["cls_mx"], b0["M_tok"], b0["M_pad"]
             )
         )
         _maybe_clear_mlx_arena(256)
 
-    def encode_query(self, token_ids: Sequence[int] | np.ndarray, prefer_ane: bool = True) -> np.ndarray:
+    def encode_query(
+        self,
+        token_ids: Sequence[int] | np.ndarray,
+        prefer_ane: bool = True,
+        *,
+        mode: str | None = None,
+    ) -> np.ndarray:
         """Low-latency single-query encoder returning a `(384,)` L2-normalized float32 vector."""
+        norm_mode: str | None = None
+        if mode is not None:
+            norm_mode = "hetero" if mode == "hetero2" else mode
+            if norm_mode not in ("hetero", "gpu", "ane", "cpu"):
+                raise ValueError(
+                    f"Unknown mode {mode!r}; expected 'hetero', 'hetero2', 'gpu', 'ane', or 'cpu'"
+                )
         arr = np.ascontiguousarray(token_ids[:512], dtype=np.int32)
         if arr.shape[0] == 0:
             arr = np.array([101, 102], dtype=np.int32)
+        if norm_mode == "cpu" or (norm_mode is None and self.default_mode == "cpu"):
+            return self.cpu_encoder.encode_single(arr)
+        if norm_mode == "ane":
+            self._ensure_ane_ready()
+            use_ane = True
+        elif norm_mode == "gpu":
+            use_ane = False
+        else:
+            use_ane = bool(prefer_ane)
         sl = int(arr.shape[0])
         with self._query_lock:
-            if prefer_ane and self.ane_available and self.ane is not None:
+            if use_ane and self.ane_available and self.ane is not None:
                 self._bind_ane_tables()
                 q_map = getattr(self, "query_buckets", None) or self.buckets
                 for cap in _QUERY_CAPS:
@@ -517,6 +652,8 @@ class FastBgeSmall:
                             detail = _ane_err_detail(self.ane)
                             raise RuntimeError(f"bge_ane_query(cap={cap}) failed with {rc}: {detail}")
                         return self._q_buf.copy()
+                if norm_mode == "ane":
+                    raise RuntimeError(f"No ANE query bucket available for seq_len={sl}")
             return self.gpu.encode_single(arr)
 
     def _ensure_ane_ready(self) -> None:
@@ -542,15 +679,32 @@ class FastBgeSmall:
         eff_mode = mode or self.default_mode
         if eff_mode == "hetero2":
             eff_mode = "hetero"
-        if eff_mode not in ("hetero", "gpu", "ane"):
-            raise ValueError(f"Unknown mode {eff_mode!r}; expected 'hetero', 'hetero2', 'gpu', or 'ane'")
+        if eff_mode not in ("hetero", "gpu", "ane", "cpu"):
+            raise ValueError(
+                f"Unknown mode {eff_mode!r}; expected 'hetero', 'hetero2', 'gpu', 'ane', or 'cpu'"
+            )
         if eff_mode == "ane":
             self._ensure_ane_ready()
+        if eff_mode == "cpu":
+            if isinstance(texts, str):
+                ids = self.tokenizer.encode(texts, add_query_prefix=add_query_prefix, max_length=512)
+                return self.cpu_encoder.encode_single(ids)
+            items = list(texts)
+            if not items:
+                return np.empty((0, 384), dtype=np.float32)
+            tok_lists = self.tokenizer.encode_batch(items, add_query_prefix=add_query_prefix, max_length=512)
+            return self.encode_corpus(tok_lists, mode="cpu")
+
         prefer_ane = eff_mode != "gpu"
+
+        def _call_encode_query(ids: Sequence[int]) -> np.ndarray:
+            if self.default_mode == "cpu":
+                return self.encode_query(ids, prefer_ane=prefer_ane, mode=eff_mode)
+            return self.encode_query(ids, prefer_ane=prefer_ane)
 
         if isinstance(texts, str):
             ids = self.tokenizer.encode(texts, add_query_prefix=add_query_prefix, max_length=512)
-            return self.encode_query(ids, prefer_ane=prefer_ane)
+            return _call_encode_query(ids)
 
         items = list(texts)
         if not items:
@@ -559,10 +713,10 @@ class FastBgeSmall:
         if is_query or len(items) == 1:
             tok_lists = self.tokenizer.encode_batch(items, add_query_prefix=add_query_prefix, max_length=512)
             if len(tok_lists) == 1:
-                return self.encode_query(tok_lists[0], prefer_ane=prefer_ane)[None, :]
+                return _call_encode_query(tok_lists[0])[None, :]
             if len(tok_lists) >= _BGE_QUERY_BATCH_MIN_SIZE or eff_mode == "gpu" or not self.ane_available:
                 return self.encode_corpus(tok_lists, mode=eff_mode)
-            return np.stack([self.encode_query(ids, prefer_ane=prefer_ane) for ids in tok_lists], axis=0)
+            return np.stack([_call_encode_query(ids) for ids in tok_lists], axis=0)
 
         tok_lists = self.tokenizer.encode_batch(items, add_query_prefix=add_query_prefix, max_length=512)
         return self.encode_corpus(tok_lists, mode=eff_mode)
@@ -621,7 +775,7 @@ class FastBgeSmall:
         """Encode variable-length pre-tokenized corpus into `[N, 384]` L2-normalized float32 vectors."""
         n = len(token_lists)
         if n == 0:
-            self.last_stats = {"gpu_docs": 0, "ane_docs": 0, "gpu_toks": 0, "ane_toks": 0}
+            self.last_stats = {"gpu_docs": 0, "ane_docs": 0, "cpu_docs": 0, "gpu_toks": 0, "ane_toks": 0, "cpu_toks": 0}
             return np.empty((0, 384), dtype=np.float32)
 
         norm_toks: list[Sequence[int]] = [
@@ -631,12 +785,35 @@ class FastBgeSmall:
         if eff_mode == "hetero2":
             eff_mode = "hetero"
         if eff_mode == "hetero" and not self.ane_available:
-            eff_mode = "gpu"
+            if FastBgeSmallGPU is None and _get_mx() is None and self.cpu_available:
+                eff_mode = "cpu"
+            else:
+                eff_mode = "gpu"
+
+        if eff_mode == "cpu":
+            res = self.cpu_encoder.encode_batch(norm_toks)
+            tot_toks = sum(len(t) for t in norm_toks)
+            self.last_stats = {
+                "gpu_docs": 0,
+                "ane_docs": 0,
+                "cpu_docs": n,
+                "gpu_toks": 0,
+                "ane_toks": 0,
+                "cpu_toks": tot_toks,
+            }
+            return res
 
         with self._corpus_lock:
             if eff_mode == "gpu":
                 tot_toks = sum(len(t) for t in norm_toks)
-                self.last_stats = {"gpu_docs": n, "ane_docs": 0, "gpu_toks": tot_toks, "ane_toks": 0}
+                self.last_stats = {
+                    "gpu_docs": n,
+                    "ane_docs": 0,
+                    "cpu_docs": 0,
+                    "gpu_toks": tot_toks,
+                    "ane_toks": 0,
+                    "cpu_toks": 0,
+                }
                 res = self.gpu.encode_corpus(norm_toks, max_tokens=gpu_max_tokens)
                 _maybe_clear_mlx_arena(256)
                 return res
@@ -645,11 +822,20 @@ class FastBgeSmall:
             if eff_mode == "ane":
                 self._run_ane_subdocs(norm_toks, list(range(n)), out)
                 tot_toks = sum(len(t) for t in norm_toks)
-                self.last_stats = {"gpu_docs": 0, "ane_docs": n, "gpu_toks": 0, "ane_toks": tot_toks}
+                self.last_stats = {
+                    "gpu_docs": 0,
+                    "ane_docs": n,
+                    "cpu_docs": 0,
+                    "gpu_toks": 0,
+                    "ane_toks": tot_toks,
+                    "cpu_toks": 0,
+                }
                 return out
 
             if eff_mode != "hetero":
-                raise ValueError(f"Unknown mode {eff_mode!r}; expected 'hetero', 'hetero2', 'gpu', or 'ane'")
+                raise ValueError(
+                    f"Unknown mode {eff_mode!r}; expected 'hetero', 'hetero2', 'gpu', 'ane', or 'cpu'"
+                )
 
             order = sorted(range(n), key=lambda i: len(norm_toks[i]), reverse=True)
             lock = threading.Lock()
@@ -706,6 +892,8 @@ class FastBgeSmall:
 
             def gpu_worker() -> None:
                 try:
+                    _mx = _get_mx()
+                    _pack = _get_pack_sequences()
                     pending = None
                     while True:
                         batch_orig = take_gpu_batch()
@@ -713,19 +901,19 @@ class FastBgeSmall:
                             break
                         sub_toks = [norm_toks[i] for i in batch_orig]
                         batch_orig_arr = np.asarray(batch_orig, dtype=np.int32)
-                        for b in pack_sequences(sub_toks, max_tokens=gpu_max_tokens + 512):
+                        for b in _pack(sub_toks, max_tokens=gpu_max_tokens + 512):
                             vecs = self.gpu.forward_packed(
                                 b["tok_mx"], b["pos_mx"], b["tiles_mx"], b["bounds_mx"], b["cls_mx"], b["M_tok"], b["M_pad"]
                             )
-                            mx.async_eval(vecs)
+                            _mx.async_eval(vecs)
                             if pending is not None:
                                 pv, p_orig = pending
-                                mx.eval(pv)  # guard: allow-eval (materialize previous async-dispatched batch)
+                                _mx.eval(pv)  # guard: allow-eval (materialize previous async-dispatched batch)
                                 out[p_orig] = np.array(pv, dtype=np.float32)
                             pending = (vecs, batch_orig_arr[b["orig_idx"]])
                     if pending is not None:
                         pv, p_orig = pending
-                        mx.eval(pv)
+                        _mx.eval(pv)
                         out[p_orig] = np.array(pv, dtype=np.float32)
                     _maybe_clear_mlx_arena(256)
                 except Exception as exc:
@@ -751,8 +939,10 @@ class FastBgeSmall:
             self.last_stats = {
                 "gpu_docs": state["gpu_docs"],
                 "ane_docs": state["ane_docs"],
+                "cpu_docs": 0,
                 "gpu_toks": state["gpu_toks"],
                 "ane_toks": state["ane_toks"],
+                "cpu_toks": 0,
             }
             return out
 
