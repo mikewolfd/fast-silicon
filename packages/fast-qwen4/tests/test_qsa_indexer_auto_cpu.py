@@ -236,7 +236,42 @@ def test_rolling_scheduler_respects_auto_indexer_for_b1_vs_b4(monkeypatch: pytes
                 assert "indexer_mode" not in seen_calls[-1]
             else:
                 assert seen_calls[-1]["indexer_mode"] == expected_idx
+                assert seen_calls[-1]["indexer_transient_bf16_prefill"] is True
+                assert seen_calls[-1]["indexer_jensen_beta"] is None
             assert seen_calls[-1]["kv_mode"] == expected_kv
+
+        # Wrapper/stub engines lacking `indexer_transient_bf16_prefill` still default it to True for b_slots=1 (`fs-4v6l`).
+        stub_eng = SimpleNamespace(
+            model=model,
+            tokenizer=tok,
+            gdn_state_mode="fp32",
+            kv_mode="auto",
+            indexer_mode="auto",
+            _prefix_budget_bytes=0,
+            prefix_disk_store=None,
+            resolve_indexer_mode=eng.resolve_indexer_mode,
+            resolve_kv_mode=eng.resolve_kv_mode,
+        )
+        sched_stub = FastQwen4RollingEngine(stub_eng, b_slots=1)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="stop-after-alloc"):
+            sched_stub._run_pass(
+                [[1, 2, 3]],
+                [4],
+                phase="answer",
+                per_doc_grammar=None,
+                stop_ids_per_doc=[frozenset({2})],
+                think_close_id=None,
+                temperature=0.0,
+                top_p=1.0,
+                seed=None,
+                collect_telemetry=False,
+                loop_abort=False,
+                pass_capacity=8192,
+                stats={},
+            )
+        assert seen_calls[-1]["indexer_mode"] == "rb2_112_32b"
+        assert seen_calls[-1]["indexer_transient_bf16_prefill"] is True
+        assert seen_calls[-1]["indexer_jensen_beta"] is None
 
         sched_b4 = FastQwen4RollingEngine(eng, b_slots=4)
         for cap_b4, expected_kv in ((8192, "bf16"), (16384, "q4_quarot"), (32768, "q4_quarot")):
@@ -267,6 +302,15 @@ def test_cli_kv_mode_and_indexer_mode_flag_parsing(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(eng_mod, "FastQwen4Engine", lambda **kw: seen_kwargs.append(kw) or SimpleNamespace())
     parser = q4_cli.build_parser()
+    idx_help = next(
+        a.help or ""
+        for sp in parser._subparsers._group_actions[0].choices.values()
+        for a in sp._actions
+        if "--indexer-mode" in a.option_strings
+    )
+    assert "L>=8192" in idx_help
+    assert "<8192/B>=2" in idx_help
+    assert "32768" not in idx_help
 
     args_def = parser.parse_args(["generate", "hello"])
     assert args_def.kv_mode == "auto"
@@ -318,6 +362,7 @@ def test_server_health_exposes_kv_mode_and_indexer_mode() -> None:
             assert resp.status == 200
             assert body["kv_mode"] == "q8"
             assert body["indexer_mode"] == "auto"
+            assert body["resolved_indexer_mode_b1_8k"] == "rb2_112_32b"
             assert body["resolved_indexer_mode_b1_16k"] == "rb2_112_32b"
             assert body["resolved_indexer_mode_b1_32k"] == "rb2_112_32b"
 
@@ -332,6 +377,7 @@ def test_server_health_exposes_kv_mode_and_indexer_mode() -> None:
                 conn.close()
             assert resp.status == 200
             assert body["indexer_mode"] == "bf16"
+            assert body["resolved_indexer_mode_b1_8k"] == "bf16"
             assert body["resolved_indexer_mode_b1_16k"] == "bf16"
             assert body["resolved_indexer_mode_b1_32k"] == "bf16"
 

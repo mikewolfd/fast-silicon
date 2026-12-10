@@ -156,7 +156,7 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         "--indexer-mode",
         choices=("auto", "bf16", "rb2_112_32b", "composed_jensen_32b"),
         default="auto",
-        help="QSA Lightning Indexer cache mode: auto (default: rb2_112_32b at B=1 L>=32768, bf16 <=16K/B>=2), bf16, rb2_112_32b, or composed_jensen_32b",
+        help="QSA Lightning Indexer cache mode: auto (default: rb2_112_32b at B=1 L>=8192, bf16 <8192/B>=2), bf16, rb2_112_32b, or composed_jensen_32b",
     )
     parser.add_argument(
         "--fp32-router",

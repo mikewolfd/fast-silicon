@@ -1176,3 +1176,175 @@ def test_qsa_indexer_auto_8k_promotion_boundaries_cpu(
                 assert lc._indexer_32b.jensen_beta == pytest.approx(0.0)
                 assert lc._indexer_32b.seed == 20261206 + li * 1009
 
+
+def test_ocr_images_batch_mixed_8k_wave_prefix_share_and_restore_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression (`fs-4v6l` P1-1): `ocr_images_batch` with `pfx_cap >= 8192` keeps prefix cache BF16 so both `attach_shared_prefix` and mixed `< 8192` / `>= 8192` `restore_slot` waves succeed."""
+    from PIL import Image
+    import fast_shared.qwen35_vision as q35_vis
+    from fast_qwen4 import vision as vision_mod
+    from fast_qwen4.model import Qwen4Cache
+
+    monkeypatch.setattr(qsa_mod, "_has_32b_metal_backend", lambda: True)
+
+    vis_start_id, vis_end_id, img_tok_id = 90, 91, 92
+    monkeypatch.setattr(vision_mod, "QWEN4_VISION_START_ID", vis_start_id)
+    monkeypatch.setattr(vision_mod, "QWEN4_VISION_END_ID", vis_end_id)
+    monkeypatch.setattr(vision_mod, "QWEN4_IMAGE_TOKEN_ID", img_tok_id)
+
+    orig_build_prompt = vision_mod.build_qwen4_multimodal_prompt
+    orig_mm_prefill = vision_mod.qwen4_multimodal_prefill
+
+    def _patched_build_prompt(*args: Any, **kwargs: Any) -> list[int]:
+        kwargs.setdefault("vision_start_id", vis_start_id)
+        kwargs.setdefault("vision_end_id", vis_end_id)
+        kwargs.setdefault("image_token_id", img_tok_id)
+        return orig_build_prompt(*args, **kwargs)
+
+    def _patched_mm_prefill(*args: Any, **kwargs: Any):
+        kwargs.setdefault("image_token_id", img_tok_id)
+        kwargs.setdefault("use_fused_prefill", False)
+        return orig_mm_prefill(*args, **kwargs)
+
+    monkeypatch.setattr(vision_mod, "build_qwen4_multimodal_prompt", _patched_build_prompt)
+    monkeypatch.setattr(vision_mod, "qwen4_multimodal_prefill", _patched_mm_prefill)
+
+    def _stub_build_vision_inputs(pil_img: Any, **_kwargs: Any) -> SimpleNamespace:
+        # Small image -> 16 vis tokens (cap < 8192); large image -> 180 vis tokens (cap >= 8192).
+        grid = (1, 8, 8) if pil_img.size[0] <= 16 else (1, 20, 36)
+        return SimpleNamespace(pixel_values=np.zeros((1,), dtype=np.float32), grid_thw=grid)
+
+    monkeypatch.setattr(q35_vis, "build_qwen_vision_inputs", _stub_build_vision_inputs)
+
+    rng = np.random.default_rng(20261211)
+
+    class _StubVision:
+        cfg = SimpleNamespace(patch_size=16, spatial_merge_size=2)
+        spatial_merge_size = 2
+
+        def __call__(self, _px: mx.array, grid_list: list[tuple[int, int, int]]) -> mx.array:
+            _, gh, gw = grid_list[0]
+            n_vis = (gh // 2) * (gw // 2)
+            return mx.array(rng.standard_normal((n_vis, 64)).astype(np.float32) * 0.1, dtype=mx.bfloat16)
+
+    class _StubTokenizer:
+        eos_token_id = 2
+        endoftext_id = 1
+        mapped_vocab_size = 128
+
+        def encode(self, text: str, *, allow_special: bool = False) -> list[int]:
+            if text == "<|im_start|>":
+                return [10]
+            if text == "<|im_end|>":
+                return [11]
+            if text == "user\n":
+                return [12, 13]
+            if text == "\n":
+                return [14]
+            if text.startswith("assistant\n"):
+                return [15, 16, 17]
+            # Encode prompt body deterministically as `len(text)` tokens in [20..79].
+            return [20 + (i % 60) for i in range(len(text))]
+
+        def decode(self, token_ids: list[int], *, skip_special_tokens: bool = True) -> str:
+            return "ok"
+
+    model, _ = _tiny_qwen4_model(num_qsa_layers=2, indexer_head_dim=128, vocab_size=128)
+    qsa_indices = [i for i, l in enumerate(model.layers) if not l.is_linear]
+    img_small = Image.new("RGB", (16, 16), color=(10, 20, 30))
+    img_large = Image.new("RGB", (32, 32), color=(40, 50, 60))
+
+    orig_make_cache = model.make_cache
+    orig_attach = Qwen4Cache.attach_shared_prefix
+    orig_restore = Qwen4Cache.restore_slot
+
+    # Case 1 (unaligned pfx_len=41 > index_tail_ring=32, 41 % 4 != 0): exercises restore_slot across mixed <8K and >=8K pages.
+    # Case 2 (aligned pfx_len=40 > index_tail_ring=32, 40 % 4 == 0): exercises pfx_can_share / attach_shared_prefix across both pages.
+    for prompt_body, expect_share in (("p" * 36, False), ("p" * 35, True)):
+        expected_pfx_len = 5 + len(prompt_body)  # im_start(1) + user_hdr(2) + body + nl(1) + vision_start(1)
+        assert expected_pfx_len > 32  # exceeds QSA index_tail_ring=32 to guard against tail-ring eviction crash
+
+        alloc_log: list[tuple[int, str, Any]] = []
+        attach_events: list[tuple[int, int]] = []
+        restore_events: list[tuple[str, bool, int]] = []
+
+        def _spy_make_cache(capacity: int, *args: Any, **kwargs: Any):
+            c = orig_make_cache(capacity, *args, **kwargs)
+            alloc_log.append((int(capacity), str(kwargs.get("indexer_mode", "bf16")), c))
+            return c
+
+        def _spy_attach(self_cache: Qwen4Cache, snapshot: dict[str, Any], **kwargs: Any) -> int:
+            for li in qsa_indices:
+                qs = snapshot["qsa"][li]
+                assert int(qs.pooled_keys.shape[1]) == expected_pfx_len // 4
+            attach_events.append((int(self_cache.layers[qsa_indices[0]].cap), expected_pfx_len))
+            return orig_attach(self_cache, snapshot, **kwargs)
+
+        def _spy_restore(self_cache: Qwen4Cache, slot_id: int, snapshot: dict[str, Any], **kwargs: Any) -> None:
+            for li in qsa_indices:
+                qs = snapshot["qsa"][li]
+                assert int(qs.pooled_keys.shape[1]) == expected_pfx_len // 4
+            orig_restore(self_cache, slot_id, snapshot, **kwargs)
+            lc0 = self_cache.layers[qsa_indices[0]]
+            restore_events.append((str(lc0.indexer_mode), bool(lc0._transient_bf16_prefill), int(lc0.pooled_keys.nbytes)))
+
+        monkeypatch.setattr(model, "make_cache", _spy_make_cache)
+        monkeypatch.setattr(Qwen4Cache, "attach_shared_prefix", _spy_attach)
+        monkeypatch.setattr(Qwen4Cache, "restore_slot", _spy_restore)
+
+        with FastQwen4Engine(
+            model=model,
+            tokenizer=_StubTokenizer(),
+            vision_model=_StubVision(),
+            load_mtp=False,
+            indexer_mode="auto",
+            prefill_chunk_size=64,
+        ) as eng:
+            monkeypatch.setattr(eng, "_choose", lambda *a, **kw: (2, None))
+            items = eng.ocr_images_batch(
+                [img_small, img_large],
+                prompt=prompt_body,
+                max_tokens=8050,
+                batch_size=2,
+                prompt_first=True,
+            )
+
+        assert len(items) == 2
+        assert all(it.finish_reason == "stop" for it in items)
+
+        # First allocation is the ephemeral prefix-only cache: exact BF16 sized to pfx_len (NOT pfx_cap >= 8192).
+        assert len(alloc_log) == 3
+        pfx_alloc_cap, pfx_alloc_mode, _ = alloc_log[0]
+        assert pfx_alloc_cap == expected_pfx_len
+        assert pfx_alloc_mode == "bf16"
+
+        # Mixed wave: small page stays < 8192 (`bf16`), large page promotes >= 8192 (`rb2_112_32b`).
+        small_cap, small_mode, small_cache = alloc_log[1]
+        large_cap, large_mode, large_cache = alloc_log[2]
+        assert small_cap < 8192 and small_mode == "bf16"
+        assert large_cap >= 8192 and large_mode == "rb2_112_32b"
+
+        if expect_share:
+            assert len(attach_events) == 2
+            assert len(restore_events) == 0
+            for li in qsa_indices:
+                assert small_cache.layers[li]._shared_prefix is not None
+                assert large_cache.layers[li]._shared_prefix is not None
+        else:
+            assert len(attach_events) == 0
+            assert len(restore_events) == 2
+            assert restore_events[0][0] == "bf16"
+            assert restore_events[1][0] == "rb2_112_32b"
+            assert restore_events[1][1] is True
+            assert restore_events[1][2] > 0
+            # Post-prefill on >= 8192 restored page released transient BF16 pooled_keys cleanly to 0 B.
+            for li in qsa_indices:
+                lc = large_cache.layers[li]
+                assert lc._transient_bf16_prefill is False
+                assert lc.pooled_keys.shape == (1, 0, 128)
+                assert int(lc.pooled_keys.nbytes) == 0
+                assert lc._indexer_32b is not None
+                assert lc._indexer_32b.slot_n_blocks == [lc.complete_counts[0]]
+
+

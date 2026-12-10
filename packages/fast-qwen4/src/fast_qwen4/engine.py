@@ -1450,7 +1450,14 @@ class FastQwen4Engine:
                     if pfx_cap <= self.model.config.max_position_embeddings:
                         try:
                             pfx_kv_mode = self.resolve_kv_mode(pfx_cap, b_slots=1)
-                            pfx_cache = self._make_b1_cache(pfx_cap, mrope=True, kv_mode=pfx_kv_mode)
+                            # Keep the ephemeral prefix-only cache in exact BF16 indexer mode
+                            # (sized to `pfx_len`) so `pooled_keys` stays materialized for
+                            # `snapshot_slot(0)` across mixed `< 8192` / `>= 8192` wave pages.
+                            pfx_cache = self.model.make_cache(
+                                pfx_len,
+                                gdn_state_mode=self.gdn_state_mode,
+                                kv_mode=pfx_kv_mode,
+                            )
                             self._prefill(shared_prefix_ids, pfx_cache)
                             if hasattr(pfx_cache, "snapshot_slot"):
                                 prefix_snap = pfx_cache.snapshot_slot(0)
