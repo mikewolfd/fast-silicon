@@ -29,6 +29,7 @@ Provides two composable families for large-vocabulary (`150K–262K`) Apple Sili
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any, Callable, Literal, Sequence
 
 import mlx.core as mx
@@ -37,10 +38,16 @@ import numpy as np
 
 from .cold_head import ColdLMHead, HeadRows
 from .mpp_linear import MppQuantizedLinear
+from .topk_metal import hist11_fp16bin_topk_f32_metal, should_use_hist11_topk_metal
 
 DEFAULT_CHUNK_SIZE: int = 64
 VALID_HEAD_PRECISIONS: tuple[str, ...] = ("native", "fp32")
 VALID_DYNAMIC_KL_MODES: tuple[str, ...] = ("dynamic", "forward", "reverse")
+
+
+def _cpu_only_env() -> bool:
+    val = os.environ.get("FAST_SILICON_CPU_ONLY")
+    return bool(val and val.strip().lower() in ("1", "true", "yes", "on"))
 
 
 @dataclass(frozen=True)
@@ -1048,7 +1055,10 @@ def chunked_dynamic_kl_loss(
                 s_ids = mx.zeros((c, 1), dtype=mx.int32)
             else:
                 k_s = min(k_cand_req, v_dim - 1)
-                s_ids = mx.argpartition(-z_s, kth=k_s, axis=-1)[:, :k_s].astype(mx.int32)
+                if c > 1 and not _cpu_only_env() and should_use_hist11_topk_metal(c, v_dim, k_s):
+                    s_ids = hist11_fp16bin_topk_f32_metal(z_s, k=k_s)
+                else:
+                    s_ids = mx.argpartition(z_s, kth=-k_s, axis=-1)[:, -k_s:].astype(mx.int32)
 
             # 3. Exact teacher probs on s_ids via tiny [c, k_s, D] dot product
             if t_gather is not None:
