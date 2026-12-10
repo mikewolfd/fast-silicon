@@ -600,9 +600,9 @@ def make_fig3(rec_dir: Path, out_dir: Path, wave2b_audits: Mapping[str, Mapping[
 
     # Panel (a) causal-shift heatmap: use Wave 2B Blind N=40 pairs where available, else Wave 1B N=30 pairs
     cols_spec = [
-        ("score", "score", r"$\Delta\mathrm{score}$", ".3f"),
+        ("score", "score", r"$\Delta\mathrm{score}_{\mathrm{raw}}$", ".3f"),
         ("a_pre_mean", "a_pre", r"$\Delta a_{\mathrm{pre}}$", ".3f"),
-        ("alpha_vis_raw", "alpha_vis_raw", r"$\Delta\alpha_{\mathrm{vis}}$", ".3f"),
+        ("alpha_vis_nosink", "alpha_vis_nosink", r"$\Delta\alpha_{\mathrm{vis}}^{\mathrm{ns}}$", ".3f"),
         ("h_vis_nosink", "h_vis", r"$\Delta H_{\mathrm{vis}}$", ".3f"),
         ("vis_max", "vis_max", r"$\Delta\mathrm{vis}_{\max}$", ".3f"),
         ("mwm", "mwm", r"$\Delta\mathrm{mwm}$", ".2f"),
