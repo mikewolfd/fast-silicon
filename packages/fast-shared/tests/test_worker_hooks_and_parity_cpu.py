@@ -296,7 +296,10 @@ def test_apply_worker_wired_limit_from_env_cpu(monkeypatch) -> None:
         return 0
 
     fake_core.set_wired_limit = _set_wired_limit  # type: ignore[attr-defined]
-    fake_core.device_info = lambda: {"max_recommended_working_set_size": 8 * 1024**3}  # type: ignore[attr-defined]
+    fake_core.device_info = lambda: {  # type: ignore[attr-defined]
+        "memory_size": 24 * 1024**3,
+        "max_recommended_working_set_size": 8 * 1024**3,
+    }
     fake_mlx.core = fake_core  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
     monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
@@ -334,7 +337,10 @@ def test_apply_worker_wired_limit_from_env_cpu(monkeypatch) -> None:
     fake_metal = types.SimpleNamespace(
         is_available=lambda: True,
         set_wired_limit=lambda n: (metal_applied.append(int(n)), 0)[1],
-        device_info=lambda: {"max_recommended_working_set_size": 6 * 1024**3},
+        device_info=lambda: {
+            "memory_size": 24 * 1024**3,
+            "max_recommended_working_set_size": 6 * 1024**3,
+        },
     )
     fake_core_metal.metal = fake_metal  # type: ignore[attr-defined]
     fake_mlx.core = fake_core_metal  # type: ignore[attr-defined]
@@ -616,7 +622,10 @@ def test_worker_hooks_production_wiring_and_zero_mlx_eager_import_cpu(
     fake_mlx = types.ModuleType("mlx")
     fake_core = types.ModuleType("mlx.core")
     fake_core.set_wired_limit = lambda n: (applied_calls.append(int(n)), 999)[1]  # type: ignore[attr-defined]
-    fake_core.device_info = lambda: {"max_recommended_working_set_size": 16 * 1024**3}  # type: ignore[attr-defined]
+    fake_core.device_info = lambda: {  # type: ignore[attr-defined]
+        "memory_size": 24 * 1024**3,
+        "max_recommended_working_set_size": 16 * 1024**3,
+    }
     fake_mlx.core = fake_core  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
     monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
@@ -864,7 +873,10 @@ def test_worker_hooks_production_wiring_and_zero_mlx_eager_import_cpu(
 
         ch_mlx = types.ModuleType("mlx")
         ch_core = types.ModuleType("mlx.core")
-        ch_core.device_info = lambda: {"max_recommended_working_set_size": 16 * 1024**3}  # type: ignore[attr-defined]
+        ch_core.device_info = lambda: {  # type: ignore[attr-defined]
+            "memory_size": 24 * 1024**3,
+            "max_recommended_working_set_size": 16 * 1024**3,
+        }
         ch_core.set_wired_limit = lambda n: (wl_history.append(int(n)), events.append(f"wired:{int(n)}"), 777)[2]  # type: ignore[attr-defined]
         ch_core.reset_peak_memory = lambda: events.append("reset_peak")  # type: ignore[attr-defined]
         ch_core.synchronize = lambda: events.append("sync")  # type: ignore[attr-defined]
@@ -997,3 +1009,144 @@ def test_worker_hooks_safe_clamp_and_governor_never_raises_stricter_cpu(
     assert state["wired"] == stricter_8g
     assert gov._applied_worker_wired_limit_bytes == stricter_8g
     assert applied == [12 * gib, stricter_8g]
+
+
+def test_wired_limit_review_hardening_edge_cases_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify independent numeric guards, host_bytes probing symmetry, server monkeypatch, and prewarm_fn."""
+    import fast_shared
+    from fast_shared import bench
+    from fast_shared import runtime_lessons as rl
+    from fast_shared import server as srv_mod
+
+    gib = 1 << 30
+
+    # 1. resolve_safe_wired_limit_bytes exported cleanly in runtime_lessons & fast_shared.
+    assert "resolve_safe_wired_limit_bytes" in rl.__all__
+    assert "resolve_safe_wired_limit_bytes" in fast_shared.__all__
+    assert fast_shared.resolve_safe_wired_limit_bytes is rl.resolve_safe_wired_limit_bytes
+
+    # 2. Bad/NaN memory_size does NOT discard valid max_recommended_working_set_size.
+    bad_mem_mx = types.SimpleNamespace(
+        device_info=lambda: {
+            "max_recommended_working_set_size": 16 * gib,
+            "memory_size": float("nan"),
+        }
+    )
+    assert wh._probe_mlx_device_memory_info(bad_mem_mx) == (16 * gib, 0)
+
+    # 3. resolve_safe_wired_limit_bytes probes memory_size from mx_mod when host_bytes is None & rec_max_bytes is given.
+    dev_24_mx = types.SimpleNamespace(
+        device_info=lambda: {"memory_size": 24 * gib, "max_recommended_working_set_size": 20 * gib}
+    )
+    assert (
+        rl.resolve_safe_wired_limit_bytes(
+            host_bytes=None,
+            rec_max_bytes=19 * gib,
+            env={},
+            mx_mod=dev_24_mx,
+        )
+        == int(0.72 * (24 * gib))
+    )
+
+    # 4. Non-finite / non-int raw_prev from set_wired_limit fails soft without raising.
+    weird_prev_mx = types.SimpleNamespace(
+        metal=types.SimpleNamespace(is_available=lambda: True),
+        device_info=lambda: {"memory_size": 24 * gib, "max_recommended_working_set_size": 19 * gib},
+        set_wired_limit=lambda _n: float("inf"),
+    )
+    applied_b, prev_b = bench.apply_safe_wired_limit(env={}, mx_mod=weird_prev_mx)
+    assert applied_b == int(0.72 * (24 * gib))
+    assert prev_b is None
+
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=weird_prev_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", weird_prev_mx)
+    assert (
+        wh.apply_worker_wired_limit_from_env(
+            env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(12 * gib)},
+            never_raise_existing=True,
+        )
+        == 12 * gib
+    )
+
+    # 5. server.resolve_server_wired_limit_bytes respects monkeypatched host_phys_memory_bytes -> 0.
+    monkeypatch.setattr(srv_mod, "host_phys_memory_bytes", lambda default=0: 0)
+    monkeypatch.delenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
+    assert srv_mod.resolve_server_wired_limit_bytes(rec_max_bytes=19 * gib) == 19 * gib
+
+    # 6. prewarm_fn non-callable fails soft without importing agx_telemetry; keyword + positional fallback work.
+    agx_called: list[str] = []
+    fake_agx = types.ModuleType("fast_shared.agx_telemetry")
+    fake_agx.gpu_dvfs_prewarm = lambda duration_ms=15.0: (agx_called.append("agx"), True)[1]  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fast_shared.agx_telemetry", fake_agx)
+
+    res_bad_fn = wh.maybe_dvfs_prewarm_from_env(
+        duration_ms=5.0,
+        env={wh.DVFS_PREWARM_ENV: "1"},
+        prewarm_fn="not-callable",  # type: ignore[arg-type]
+    )
+    assert res_bad_fn["ran"] is False
+    assert "not callable" in str(res_bad_fn["error"])
+    assert agx_called == []
+
+    kw_seen: list[float] = []
+    res_kw = wh.maybe_dvfs_prewarm_from_env(
+        duration_ms=7.5,
+        env={wh.DVFS_PREWARM_ENV: "1"},
+        prewarm_fn=lambda *, duration_ms: (kw_seen.append(duration_ms), True)[1],
+    )
+    assert res_kw["ran"] is True and kw_seen == [7.5]
+
+    pos_seen: list[float] = []
+    res_pos = wh.maybe_dvfs_prewarm_from_env(
+        duration_ms=6.5,
+        env={wh.DVFS_PREWARM_ENV: "1"},
+        prewarm_fn=lambda d, /: (pos_seen.append(d), True)[1],
+    )
+    assert res_pos["ran"] is True and pos_seen == [6.5]
+
+    # 7. Explicit mx=None early returns in embedding engines & kev_mlx never touch real mlx.core.
+    import importlib
+
+    for mod_name in ("fast_embeddinggemma_2.engine", "fast_bge_small.engine"):
+        try:
+            eng_mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        monkeypatch.setattr(eng_mod, "mx", None, raising=False)
+        called_bench: list[str] = []
+        monkeypatch.setattr(
+            eng_mod,
+            "apply_safe_wired_limit",
+            lambda *_a, **_kw: (called_bench.append("apply"), (None, None))[1],
+        )
+        monkeypatch.setattr(
+            eng_mod,
+            "restore_wired_limit",
+            lambda *_a, **_kw: called_bench.append("restore"),
+        )
+        assert eng_mod._apply_mlx_wired_limit() is None
+        eng_mod._restore_mlx_wired_limit(12345)
+        assert called_bench == []
+
+    try:
+        kev_mod = importlib.import_module("fast_decision_models.kev_mlx")
+    except Exception:
+        kev_mod = None
+    if kev_mod is not None:
+        mock_kev = kev_mod.Kev08bMlxBackend.__new__(kev_mod.Kev08bMlxBackend)
+        mock_kev._mx = None
+        mock_kev._prev_wired_limit = 67890
+        mock_kev._prev_cache_limit = 12345
+        mock_kev._limits_restored = False
+        called_restore: list[str] = []
+        monkeypatch.setattr(
+            bench,
+            "restore_wired_limit",
+            lambda *_a, **_kw: called_restore.append("restore"),
+        )
+        mock_kev._restore_mlx_limits()
+        assert called_restore == []
+        assert mock_kev._prev_wired_limit is None
+        assert mock_kev._prev_cache_limit is None

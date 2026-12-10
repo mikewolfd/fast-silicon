@@ -114,9 +114,18 @@ def maybe_dvfs_prewarm_from_env(
         }
 
     t0 = time.perf_counter()
-    agx_prewarm: Any = prewarm_fn if callable(prewarm_fn) else None
+    agx_prewarm: Any = None
     agx_import_err: str | None = None
-    if agx_prewarm is None:
+    if prewarm_fn is not None:
+        if not callable(prewarm_fn):
+            return {
+                "ran": False,
+                "backend": "agx_telemetry",
+                "duration_ms": 0.0,
+                "error": f"prewarm_fn is not callable: {type(prewarm_fn).__name__}",
+            }
+        agx_prewarm = prewarm_fn
+    else:
         try:
             from fast_shared.agx_telemetry import gpu_dvfs_prewarm as _agx_prewarm
 
@@ -129,7 +138,14 @@ def maybe_dvfs_prewarm_from_env(
 
     if agx_prewarm is not None:
         try:
-            ok = bool(agx_prewarm(dur_ms))
+            try:
+                ok = bool(agx_prewarm(duration_ms=dur_ms))
+            except TypeError as exc:
+                msg = str(exc)
+                if "unexpected keyword" in msg or "positional" in msg:
+                    ok = bool(agx_prewarm(dur_ms))
+                else:
+                    raise
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             return {
                 "ran": ok,
@@ -183,6 +199,18 @@ def safe_wired_limit_bytes_from_env(env: Mapping[str, str] | None = None) -> int
 _MIN_REAL_WIRED_LIMIT_BYTES: int = 1 << 20  # 1 MiB (XNU iogpu.wired_limit_mb granularity)
 
 
+def _safe_finite_int(raw: Any) -> int | None:
+    """Convert numeric ``raw`` to ``int``, rejecting bools, NaN/inf, and invalid types."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _probe_mlx_device_memory_info(mx_mod: Any | None = None) -> tuple[int, int]:
     """Lazily read ``(max_recommended_working_set_size, memory_size)`` from MLX (fail-soft)."""
     mx = mx_mod
@@ -199,27 +227,21 @@ def _probe_mlx_device_memory_info(mx_mod: Any | None = None) -> tuple[int, int]:
         dev_info_fn = getattr(metal_mod, "device_info", None)
     if not callable(dev_info_fn):
         return 0, 0
-    rec_max_bytes = 0
-    dev_mem_bytes = 0
     try:
         dev_info = dev_info_fn()
-        if isinstance(dev_info, Mapping):
-            raw_max = dev_info.get("max_recommended_working_set_size")
-            if (
-                isinstance(raw_max, (int, float))
-                and not isinstance(raw_max, bool)
-                and int(raw_max) > 0
-            ):
-                rec_max_bytes = int(raw_max)
-            raw_mem = dev_info.get("memory_size")
-            if (
-                isinstance(raw_mem, (int, float))
-                and not isinstance(raw_mem, bool)
-                and int(raw_mem) > 0
-            ):
-                dev_mem_bytes = int(raw_mem)
     except Exception:
         return 0, 0
+    if not isinstance(dev_info, Mapping):
+        return 0, 0
+
+    rec_max_bytes = 0
+    dev_mem_bytes = 0
+    parsed_max = _safe_finite_int(dev_info.get("max_recommended_working_set_size"))
+    if parsed_max is not None and parsed_max > 0:
+        rec_max_bytes = parsed_max
+    parsed_mem = _safe_finite_int(dev_info.get("memory_size"))
+    if parsed_mem is not None and parsed_mem > 0:
+        dev_mem_bytes = parsed_mem
     return rec_max_bytes, dev_mem_bytes
 
 
@@ -301,13 +323,9 @@ def apply_worker_wired_limit_from_env(
         raw_prev = set_wired(target)
     except Exception:
         return None
-    if (
-        never_raise_existing
-        and isinstance(raw_prev, (int, float))
-        and not isinstance(raw_prev, bool)
-    ):
-        prev = int(raw_prev)
-        if _MIN_REAL_WIRED_LIMIT_BYTES <= prev < target:
+    if never_raise_existing:
+        prev = _safe_finite_int(raw_prev)
+        if prev is not None and _MIN_REAL_WIRED_LIMIT_BYTES <= prev < target:
             try:
                 set_wired(prev)
                 return prev

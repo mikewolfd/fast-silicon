@@ -1249,7 +1249,7 @@ def resolve_server_wired_limit_bytes(
     eff_host = (
         int(host_bytes)
         if host_bytes is not None
-        else (int(host_phys_memory_bytes(default=0)) or None)
+        else int(host_phys_memory_bytes(default=0))
     )
     return resolve_safe_wired_limit_bytes(
         host_bytes=eff_host,

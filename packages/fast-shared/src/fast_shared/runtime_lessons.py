@@ -2726,16 +2726,18 @@ def resolve_safe_wired_limit_bytes(
     eff_host = int(host_bytes) if host_bytes is not None else 0
     eff_rec = int(rec_max_bytes) if rec_max_bytes is not None else 0
 
-    if rec_max_bytes is None:
+    if rec_max_bytes is None or host_bytes is None:
         try:
             from .worker_hooks import _probe_mlx_device_memory_info
 
             probed_rec, probed_mem = _probe_mlx_device_memory_info(mx_mod)
-            eff_rec = probed_rec
+            if rec_max_bytes is None:
+                eff_rec = probed_rec
             if host_bytes is None and eff_host <= 0 and probed_mem > 0:
                 eff_host = probed_mem
         except Exception:
-            eff_rec = 0
+            if rec_max_bytes is None:
+                eff_rec = 0
 
     if host_bytes is None and eff_host <= 0:
         try:
@@ -3161,6 +3163,7 @@ __all__ = [
     "read_file_nocache",
     "recommend_silicon_budget",
     "resolve_dynamic_execution_plan",
+    "resolve_safe_wired_limit_bytes",
     "sample_host_memory",
     "select_speculative_policy",
     "set_fd_nocache",

@@ -160,11 +160,15 @@ def probe_cpu_topology() -> dict[str, Any]:
 
 def _apply_mlx_wired_limit() -> int | None:
     """Set MLX wired limit via the unified safe cap contract; return prior limit or None."""
+    if mx is None:
+        return None
     _applied, prev = apply_safe_wired_limit(mx_mod=mx)
     return prev
 
 
 def _restore_mlx_wired_limit(prev_limit: int | None) -> None:
+    if prev_limit is None or mx is None:
+        return
     restore_wired_limit(prev_limit, mx_mod=mx)
 
 

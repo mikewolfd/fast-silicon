@@ -1472,6 +1472,10 @@ class KevMlxBackend:
             return
         self._limits_restored = True
         mx = self._mx
+        if mx is None:
+            self._prev_wired_limit = None
+            self._prev_cache_limit = None
+            return
         if self._prev_wired_limit is not None:
             try:
                 from fast_shared.bench import restore_wired_limit

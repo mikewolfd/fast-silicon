@@ -944,28 +944,10 @@ def apply_safe_wired_limit(
         eff_rec = int(rec_max_bytes) if rec_max_bytes is not None else 0
         dev_mem_bytes = 0
         if (rec_max_bytes is None or host_bytes is None) and dev_info_fn is not None:
-            try:
-                dev = dev_info_fn()
-                if isinstance(dev, Mapping):
-                    if rec_max_bytes is None:
-                        raw_rec = dev.get("max_recommended_working_set_size", 0)
-                        if (
-                            isinstance(raw_rec, (int, float))
-                            and not isinstance(raw_rec, bool)
-                            and int(raw_rec) > 0
-                        ):
-                            eff_rec = int(raw_rec)
-                    raw_mem = dev.get("memory_size", 0)
-                    if (
-                        isinstance(raw_mem, (int, float))
-                        and not isinstance(raw_mem, bool)
-                        and int(raw_mem) > 0
-                    ):
-                        dev_mem_bytes = int(raw_mem)
-            except Exception:
-                if rec_max_bytes is None:
-                    eff_rec = 0
-                dev_mem_bytes = 0
+            probed_rec, probed_mem = _worker_hooks._probe_mlx_device_memory_info(mx)
+            if rec_max_bytes is None:
+                eff_rec = probed_rec
+            dev_mem_bytes = probed_mem
 
         if host_bytes is not None:
             eff_host = int(host_bytes)
@@ -989,7 +971,13 @@ def apply_safe_wired_limit(
     except Exception:
         return None, None
 
-    prev = int(raw_prev) if raw_prev is not None else None
+    prev: int | None = None
+    if raw_prev is not None and not isinstance(raw_prev, bool):
+        if not (isinstance(raw_prev, float) and not math.isfinite(raw_prev)):
+            try:
+                prev = int(raw_prev)
+            except (TypeError, ValueError, OverflowError):
+                prev = None
     return int(target), prev
 
 
