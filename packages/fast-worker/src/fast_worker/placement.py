@@ -634,19 +634,23 @@ def build_child_env(
         child_env["no_proxy"] = _merge_no_proxy(child_env.get("no_proxy"))
 
     # 3. Safe wired memory limit (preserve explicit caller/spec overrides).
+    # Precedence: spec_env/base_env > explicit safe_wired_limit_bytes kwarg >
+    # plan_wired (from PlacementBackend.plan()) > req.safe_wired_limit_bytes >
+    # fallback compute_safe_wired_limit_bytes(host_ram_gb, max_uma_fraction).
     if not (child_env.get(SAFE_WIRED_LIMIT_BYTES_ENV) or "").strip():
         resolved_limit = (
             explicit_wired
             if explicit_wired is not None
             else (
-                req.safe_wired_limit_bytes
-                if (req is not None and req.safe_wired_limit_bytes is not None)
+                plan_wired
+                if plan_wired is not None
                 else (
-                    compute_safe_wired_limit_bytes(
+                    req.safe_wired_limit_bytes
+                    if (req is not None and req.safe_wired_limit_bytes is not None)
+                    else compute_safe_wired_limit_bytes(
                         host_ram_gb,
                         max_uma_fraction=max_uma_fraction,
                     )
-                    or plan_wired
                 )
             )
         )

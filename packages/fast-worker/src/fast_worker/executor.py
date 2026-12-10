@@ -865,8 +865,8 @@ class RunningProcessHandle:
                         self._stall_last_output_mono = cur_out_mono
                         self._stall_anchor_mono = cur_out_mono
                     self._pause_started_mono = time.monotonic()
+                    self._paused_count += 1
                 self._paused = True
-                self._paused_count += 1
             return sent
 
     def resume(self) -> bool:

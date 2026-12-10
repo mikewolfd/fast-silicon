@@ -288,7 +288,9 @@ def inspect_external_flock_holder(
             return None
         cmd = [lsof_bin, "-n", "-P", "-w"]
         if hasattr(os, "getuid"):
-            cmd.extend(["-a", "-u", str(os.getuid())])
+            uid = os.getuid()
+            if uid != 0:
+                cmd.extend(["-a", "-u", str(uid)])
         cmd.extend(["-F", "pc", "--", real_path])
         res = subprocess.run(
             cmd,

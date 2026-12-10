@@ -582,8 +582,14 @@ def _evaluate_pressure_reasons(
                 f"uma_fraction:{used_frac:.2f}>{thresholds.max_uma_fraction:.2f}"
             )
 
+    zero_swap_pool = (
+        telemetry.swap_total_mib is not None
+        and telemetry.swap_total_mib <= 0.0
+        and (telemetry.swap_free_mib or 0.0) <= 0.0
+    )
     if (
         telemetry.swap_free_mib is not None
+        and not zero_swap_pool
         and thresholds.min_free_swap_mb > 0.0
         and telemetry.swap_free_mib < thresholds.min_free_swap_mb
     ):

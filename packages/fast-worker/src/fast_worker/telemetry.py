@@ -66,6 +66,7 @@ _DARWIN_VM_PRESSURE_MAP: dict[int, str] = {
     2: "warning",
     4: "critical",
 }
+_DARWIN_VM_SWAP_DISK_RESERVE_MIB = 4096.0
 
 # Darwin NSProcessInfoThermalState codes
 _DARWIN_THERMAL_STATE_MAP: dict[int, str] = {
@@ -244,6 +245,8 @@ class HostBurdenSample:
             ),
             "sampled_at": float(self.timestamp) if self.timestamp > 0.0 else time.time(),
         }
+        if "swap_total_mib" in {f.name for f in dataclasses.fields(NodeTelemetry)}:
+            kwargs["swap_total_mib"] = self.swap_total_mib
         kwargs.update(overrides)
         return NodeTelemetry(**kwargs)
 
@@ -437,18 +440,38 @@ def detect_apple_silicon_profile(
     }
 
 
+def read_vm_swap_disk_free_mib(path: str | os.PathLike[str] = "/private/var/vm") -> float | None:
+    """Return unprivileged free disk space (MiB) on the Darwin VM swap volume.
+
+    Uses ``os.statvfs(path)`` (zero subprocesses) and degrades cleanly to ``None``
+    when the path or ``statvfs`` syscall is unavailable.
+    """
+    if not hasattr(os, "statvfs"):
+        return None
+    try:
+        st = os.statvfs(path)
+        block_size = int(st.f_frsize) if int(st.f_frsize) > 0 else int(st.f_bsize)
+        avail_blocks = int(st.f_bavail)
+        if block_size <= 0 or avail_blocks < 0:
+            return None
+        return float(avail_blocks * block_size) / _MIB
+    except Exception:
+        return None
+
+
 def parse_xsw_usage(raw: bytes) -> dict[str, Any]:
     """Parse Darwin ``sysctlbyname("vm.swapusage")`` ``struct xsw_usage`` (``<QQQII``)."""
     if len(raw) < 32:
         raise ValueError(f"Expected >= 32 bytes for struct xsw_usage, got {len(raw)}")
     total_b, avail_b, used_b, pagesize, encrypted = struct.unpack_from("<QQQII", raw, 0)
+    avail_mib = round(float(avail_b) / _MIB, 2)
     return {
         "total_bytes": int(total_b),
         "avail_bytes": int(avail_b),
         "used_bytes": int(used_b),
         "swap_total_mib": round(float(total_b) / _MIB, 2),
-        "swap_avail_mib": round(float(avail_b) / _MIB, 2),
-        "swap_free_mib": round(float(avail_b) / _MIB, 2),
+        "swap_avail_mib": avail_mib,
+        "swap_free_mib": None if total_b == 0 else avail_mib,
         "swap_used_mib": round(float(used_b) / _MIB, 2),
         "pagesize": int(pagesize),
         "encrypted": bool(encrypted),
@@ -495,7 +518,7 @@ def parse_vm_stat64_bytes(
     return round(float(avail_bytes) / _GIB, 3)
 
 
-def parse_proc_meminfo(text: str) -> dict[str, float]:
+def parse_proc_meminfo(text: str) -> dict[str, float | None]:
     """Parse Linux ``/proc/meminfo`` text into GiB/MiB memory & swap metrics."""
     kv_kib: dict[str, float] = {}
     for line in text.splitlines():
@@ -535,13 +558,16 @@ def parse_proc_meminfo(text: str) -> dict[str, float]:
     swap_total_kib = kv_kib.get("SwapTotal", 0.0)
     swap_free_kib = kv_kib.get("SwapFree", swap_total_kib)
     swap_used_kib = max(0.0, swap_total_kib - swap_free_kib)
+    swap_free_mib: float | None = (
+        round(max(0.0, swap_free_kib) / 1024.0, 2) if swap_total_kib > 0.0 else None
+    )
 
     return {
         "total_mem_gb": round(total_kib / (1024.0 * 1024.0), 3),
         "free_uma_gb": round(avail_kib / (1024.0 * 1024.0), 3),
         "swap_total_mib": round(swap_total_kib / 1024.0, 2),
         "swap_used_mib": round(swap_used_kib / 1024.0, 2),
-        "swap_free_mib": round(swap_free_kib / 1024.0, 2),
+        "swap_free_mib": swap_free_mib,
     }
 
 
@@ -1810,7 +1836,25 @@ class DarwinTelemetryProbe:
         with self._lock:
             vm_pressure = self._read_vm_pressure()
             free_uma_gb = self._read_free_uma_gb(vm_pressure)
-            swap_used_mib, swap_total_mib, swap_free_mib = self._read_swap_usage()
+            swap_used_mib, swap_total_mib, xsu_avail_mib = self._read_swap_usage()
+            swap_free_mib: float | None = None
+            if swap_total_mib is not None or xsu_avail_mib is not None:
+                disk_free_mib = read_vm_swap_disk_free_mib()
+                if disk_free_mib is not None:
+                    swap_free_mib = round(
+                        (xsu_avail_mib or 0.0)
+                        + max(0.0, disk_free_mib - _DARWIN_VM_SWAP_DISK_RESERVE_MIB),
+                        2,
+                    )
+                    if swap_total_mib is not None and swap_total_mib <= 0.0:
+                        # Dynamic APFS swap is active even before swapfile0 is allocated;
+                        # avoid reporting swap_total_mib=0.0 so exhausted APFS disk
+                        # (swap_free_mib=0.0) is never misclassified as a swapless host.
+                        swap_total_mib = None
+                elif swap_total_mib is not None and swap_total_mib <= 0.0:
+                    swap_free_mib = None
+                else:
+                    swap_free_mib = xsu_avail_mib
             swap_delta_10s = (
                 self._swap_tracker.record(swap_used_mib) if swap_used_mib is not None else None
             )
@@ -2191,7 +2235,8 @@ class LinuxTelemetryProbe:
             raw_mem = self._read_text(self._proc / "meminfo")
             mem_gb = 0.0
             if raw_mem:
-                mem_gb = round(parse_proc_meminfo(raw_mem)["total_mem_gb"], 2)
+                parsed_total = parse_proc_meminfo(raw_mem)["total_mem_gb"]
+                mem_gb = round(float(parsed_total), 2) if parsed_total is not None else 0.0
             elif hasattr(os, "sysconf"):
                 try:
                     mem_gb = round(
@@ -2242,7 +2287,9 @@ class LinuxTelemetryProbe:
                 swap_used_mib = mem["swap_used_mib"]
                 swap_total_mib = mem["swap_total_mib"]
                 swap_free_mib = mem["swap_free_mib"]
-                swap_delta_10s = self._swap_tracker.record(swap_used_mib)
+                swap_delta_10s = (
+                    self._swap_tracker.record(swap_used_mib) if swap_used_mib is not None else None
+                )
 
             cpu_load_1m: float | None = None
             raw_load = self._read_text(self._proc / "loadavg")
