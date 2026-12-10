@@ -35,11 +35,15 @@ from fast_shared.kv_quant import KVMode, normalize_kv_mode
 from fast_shared.pld_drafter import PromptLookupDrafter, filter_drafts_with_grammar
 from fast_shared.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
+    ROOT_KEY,
     PrefixTree,
+    chain_key,
     dequantize_gdn_state_block32,
     recommended_prefix_budget_bytes,
+    snapshot_boundaries,
 )
 from fast_shared.runtime_lessons import LiveMemoryGovernor
+from fast_shared.suffix_drafter import SessionSuffixTree
 
 from .gdn_kernels import dequantize_gdn_state_ef4, quantize_gdn_state_ef4
 from .model import (
@@ -48,6 +52,7 @@ from .model import (
     GrowingKVCache,
     HybridPrefixSnapshot,
     compact_hybrid_cache,
+    exact_verify_context,
     restore_hybrid_cache,
     snapshot_hybrid_cache,
 )
@@ -328,6 +333,59 @@ def _resolve_qwen3_thinking_budget(
     return eff_budget, False
 
 
+def should_use_session_suffix_b1_qwen(
+    model: Any,
+    *,
+    batch_size: int,
+    temperature: float,
+    speculative: bool | None,
+    has_native_mtp: bool = False,
+    collect_telemetry: bool = False,
+    has_session_context: bool = False,
+) -> bool:
+    """Strict `B == 1` dense-only gate for promoted `SessionSuffixTree(linear_only=True, adaptive_gate=True)`.
+
+    Hard-excludes sparse MoE (`cfg.is_moe`), `B != 1`, `temperature > 0.0`, `speculative=False`, and
+    `collect_telemetry=True`. Yields to active native `Qwen3MtpDrafter` (`has_native_mtp=True`).
+    In `auto` mode (`speculative=None`), activates automatically on dense `>= 2B` Qwen3.5 (`hidden_size >= 2048`,
+    excluding `<= 0.8B` per kill-list) or when an explicit `session_id` / `session_drafter` is provided.
+    """
+    if int(batch_size) != 1 or float(temperature) > 0.0 or speculative is False or bool(collect_telemetry):
+        return False
+    cfg = getattr(model, "cfg", None)
+    if bool(getattr(cfg, "is_moe", False)):
+        return False
+    if bool(has_native_mtp):
+        return False
+    if speculative is True or bool(has_session_context):
+        return True
+    hidden_size = getattr(cfg, "hidden_size", None)
+    if hidden_size is not None and int(hidden_size) < 2048:
+        return False
+    return True
+
+
+def _call_forward_hidden_keep_from_col(
+    model: Any,
+    step_arr: mx.array,
+    cache: Any,
+    *,
+    rope_offset_delta: int = 0,
+    keep_from_col: int = 0,
+) -> mx.array:
+    if keep_from_col > 0:
+        try:
+            return model.forward_hidden(
+                step_arr,
+                cache,
+                rope_offset_delta=rope_offset_delta,
+                keep_from_col=int(keep_from_col),
+            )
+        except TypeError:
+            pass
+    return model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
+
+
 class FastQwen3Engine:
     """Unified Qwen3.5 / Qwen3.6 inference & structured-extraction engine (`M4` / `M5`)."""
 
@@ -347,6 +405,15 @@ class FastQwen3Engine:
         default_thinking_budget: int = 0,
         max_prefix_cache_entries: int = 8,
         prefix_cache_mb: int | str | None = "auto",
+        prefix_disk_dir: str | Path | None = None,
+        prefix_disk_budget_mb: int = 2048,
+        prefix_disk_min_tokens: int = 2048,
+        prefix_disk_admission_min_hits: int = 2,
+        prefix_disk_pin_sessions: bool = False,
+        prefix_disk_snapshot_stride: int = 2,
+        prefix_disk_snapshot_precision: str = "fp32",
+        session_drafter_max_bytes: int = 4 * 1024 * 1024,
+        max_drafter_sessions: int = 8,
         kv_i8: bool | str = "auto",
         kv_sketch_k: int | None = None,
         kv_sketch_min_len: int = 16384,
@@ -385,6 +452,10 @@ class FastQwen3Engine:
         self._lock = threading.RLock()
         self._grammar_cache: OrderedDict[tuple[str, bool | None], GrammarHelper] = OrderedDict()
         self._prefix_cache: OrderedDict[tuple[int, ...], HybridPrefixSnapshot] = OrderedDict()
+        self._session_drafter_max_bytes: int = max(65_536, int(session_drafter_max_bytes))
+        self._max_drafter_sessions: int = max(1, int(max_drafter_sessions))
+        self._session_drafters: OrderedDict[str, SessionSuffixTree] = OrderedDict()
+        self._ephemeral_suffix_drafter: SessionSuffixTree | None = None
         self._vision_model: Any | None = None
         self._memory_governor = LiveMemoryGovernor(min_b_slots=1)
 
@@ -409,11 +480,31 @@ class FastQwen3Engine:
         else:
             tree_budget = max(0, int(prefix_cache_mb)) << 20
             tree_admission_min_hits = 1
+        self.prefix_disk_snapshot_stride: int = max(0, int(prefix_disk_snapshot_stride))
+        snap_prec_norm = str(prefix_disk_snapshot_precision).strip().lower()
+        if snap_prec_norm not in ("fp32", "int8_ef4"):
+            raise ValueError(
+                f"Unsupported prefix_disk_snapshot_precision={prefix_disk_snapshot_precision!r}; "
+                "expected 'fp32' or 'int8_ef4'"
+            )
+        self.prefix_disk_snapshot_precision: str = snap_prec_norm
+        self.prefix_disk_store: Any | None = None
+        if prefix_disk_dir is not None and tree_budget > 0:
+            from fast_shared.prefix_disk import PrefixDiskStore
+
+            self.prefix_disk_store = PrefixDiskStore(
+                prefix_disk_dir,
+                disk_byte_budget=max(0, int(prefix_disk_budget_mb)) << 20,
+                min_disk_tokens=int(prefix_disk_min_tokens),
+                admission_min_hits=int(prefix_disk_admission_min_hits),
+                pin_session=bool(prefix_disk_pin_sessions),
+            )
         self.prefix_tree: PrefixTree | None = (
             PrefixTree(
                 chunk_tokens=DEFAULT_CHUNK_TOKENS,
                 byte_budget=tree_budget,
                 admission_min_hits=tree_admission_min_hits,
+                disk_store=self.prefix_disk_store,
             )
             if tree_budget > 0
             else None
@@ -522,6 +613,7 @@ class FastQwen3Engine:
     def _on_memory_shed(self, *_args: Any) -> None:
         self._grammar_cache.clear()
         self._prefix_cache.clear()
+        self.clear_session_drafters()
         if self.prefix_tree is not None:
             self.prefix_tree.clear()
         if hasattr(self, "model") and hasattr(self.model, "clear_mpp_packed_weights"):
@@ -532,7 +624,13 @@ class FastQwen3Engine:
         if cb is not None and hasattr(self, "_memory_governor"):
             self._memory_governor.unregister_shed_callback(cb)
         self._prefix_cache.clear()
+        self.clear_session_drafters()
         if self.prefix_tree is not None:
+            if getattr(self.prefix_tree, "disk_store", None) is not None:
+                try:
+                    self.prefix_tree.flush_to_disk()
+                except Exception:
+                    pass
             self.prefix_tree.clear()
         self._grammar_cache.clear()
         self._vision_model = None
@@ -648,6 +746,80 @@ class FastQwen3Engine:
             self._grammar_cache.popitem(last=False)
         return gh
 
+    def pin_prefix_session(self, token_ids: Sequence[int], *, pinned: bool = True) -> bool:
+        """Explicitly pin or unpin a prompt token prefix for 1st-turn L2 disk persistence."""
+        if self.prefix_tree is None:
+            return False
+        return bool(self.prefix_tree.pin_session(token_ids, pinned=pinned))
+
+    def release_prefix_session(self, session_id: str, *, evict: bool = False) -> int:
+        """Mark completed single-session prefix leaves reclaimable without disturbing shared multi-session prefixes."""
+        if self.prefix_tree is None:
+            return 0
+        return int(self.prefix_tree.release_session(session_id, evict=evict))
+
+    def _ensure_session_drafter_state(self) -> OrderedDict[str, SessionSuffixTree]:
+        sessions = getattr(self, "_session_drafters", None)
+        if sessions is None:
+            sessions = OrderedDict()
+            self._session_drafters = sessions
+        if not hasattr(self, "_session_drafter_max_bytes"):
+            self._session_drafter_max_bytes = 4 * 1024 * 1024
+        if not hasattr(self, "_max_drafter_sessions"):
+            self._max_drafter_sessions = 8
+        if not hasattr(self, "_ephemeral_suffix_drafter"):
+            self._ephemeral_suffix_drafter = None
+        return sessions
+
+    def get_or_create_session_drafter(self, session_id: str) -> SessionSuffixTree:
+        """Return (or lazily allocate) a bounded-LRU `SessionSuffixTree` (`<=4 MiB`) for `session_id`."""
+        sessions = self._ensure_session_drafter_state()
+        sid = str(session_id)
+        existing = sessions.get(sid)
+        if existing is not None:
+            sessions.move_to_end(sid)
+            return existing
+        max_sess = max(1, int(getattr(self, "_max_drafter_sessions", 8)))
+        while len(sessions) >= max_sess:
+            sessions.popitem(last=False)
+        max_b = max(65_536, int(getattr(self, "_session_drafter_max_bytes", 4 * 1024 * 1024)))
+        drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
+        sessions[sid] = drafter
+        return drafter
+
+    def clear_session_drafters(self, session_id: str | None = None) -> int:
+        """Clear one `session_id` or all cached `SessionSuffixTree` buffers (and ephemeral buffer)."""
+        sessions = getattr(self, "_session_drafters", None)
+        if session_id is not None:
+            if sessions is None:
+                return 0
+            return 1 if sessions.pop(str(session_id), None) is not None else 0
+        freed = len(sessions) if sessions is not None else 0
+        if sessions is not None:
+            sessions.clear()
+        self._ephemeral_suffix_drafter = None
+        return freed
+
+    def reset_session_drafters(self, session_id: str | None = None) -> int:
+        """Alias for `clear_session_drafters` resetting cached per-session suffix drafters."""
+        return self.clear_session_drafters(session_id=session_id)
+
+    def _resolve_session_suffix_drafter(
+        self,
+        *,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
+    ) -> tuple[SessionSuffixTree, bool]:
+        if session_drafter is not None:
+            return session_drafter, True
+        if session_id is not None:
+            return self.get_or_create_session_drafter(session_id), True
+        self._ensure_session_drafter_state()
+        if self._ephemeral_suffix_drafter is None:
+            max_b = max(65_536, int(getattr(self, "_session_drafter_max_bytes", 4 * 1024 * 1024)))
+            self._ephemeral_suffix_drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
+        return self._ephemeral_suffix_drafter, False
+
     def _restore_from_tree_and_advance_chunks(
         self,
         token_ids: Sequence[int],
@@ -665,7 +837,12 @@ class FastQwen3Engine:
             return self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **sketch_kw), 0
 
         ids_list = [int(t) for t in token_ids]
-        match = ptree.match(ids_list, limit=limit, needs_snapshot=True)
+        ds = ptree.disk_store
+        match = (
+            ptree.match(ids_list, limit=limit, needs_snapshot=True, restore_deepest_snapshot_from_disk=True)
+            if ds is not None
+            else ptree.match(ids_list, limit=limit, needs_snapshot=True)
+        )
         n_full_chunks = limit // ct
         if not match.is_empty and match.snapshot is not None:
             ptree.record(match, restored=True)
@@ -728,8 +905,69 @@ class FastQwen3Engine:
                 ),
             )
 
-        # Publish each newly crossed chunk atomically with its exact GDN snapshot (roll back if budget exceeded).
+        # Publish each newly crossed chunk atomically with strided GDN snapshots (roll back if budget exceeded).
         if should_write and n_full_chunks > depth:
+            total_tok = n_full_chunks * ct
+            disk_snap_depths: set[int] = set()
+            if total_tok <= 1024:
+                ram_snap_depths = set(range(depth + 1, n_full_chunks + 1))
+            else:
+                is_quant = bool(use_kvi8) and str(use_kvi8).strip().lower() not in ("false", "bf16", "0", "none")
+                snap_stride = 16 if is_quant else 8
+                snap_pos = snapshot_boundaries(
+                    depth * ct,
+                    total_tok,
+                    chunk_tokens=ct,
+                    snapshot_stride=snap_stride,
+                    include_deepest=True,
+                )
+                ram_snap_depths = {p // ct for p in snap_pos}
+                if (
+                    ds is not None
+                    and self.prefix_disk_snapshot_stride > 0
+                    and ds.is_admitted(
+                        first_chunk_key=chain_key(ROOT_KEY, ids_list[:ct]),
+                        total_tokens=total_tok,
+                    )
+                ):
+                    # HiState (arXiv:2610.41508): demote fine-grained stride=2 (512-tok) GDN checkpoints
+                    # straight to SSD while keeping RAM snapshots sparse (deepest-only) so KV chunks stay hot in RAM.
+                    d_pos = snapshot_boundaries(
+                        depth * ct,
+                        total_tok,
+                        chunk_tokens=ct,
+                        snapshot_stride=self.prefix_disk_snapshot_stride,
+                        include_deepest=True,
+                    )
+                    ram_snap_depths = {n_full_chunks}
+                    disk_snap_depths = {p // ct for p in d_pos} - ram_snap_depths
+
+            def _capture_gdn_snapshot(*, exact_fp32: bool) -> tuple[tuple[Any, ...], ...]:
+                gdn_snap: list[tuple[Any, ...]] = []
+                gdn_to_eval: list[mx.array] = []
+                for layer_idx, entry in enumerate(cache):
+                    if isinstance(entry, DeltaSlotCache):
+                        cv = mx.contiguous(entry.conv_state) if entry.conv_state is not None else None
+                        if cv is not None:
+                            gdn_to_eval.append(cv)
+                        rec = entry.rec_state
+                        if rec is None:
+                            gdn_snap.append((cv, None))
+                        elif exact_fp32 or layer_idx == 0 or int(rec.shape[-1]) < 32 or (int(rec.shape[-1]) % 32) != 0:
+                            # Keep model layer 0 (and non-multiple-of-32 Dk or exact SSD snapshots) FP32 (`fs-qwk2`, `fs-h2bc`).
+                            rec_f32 = mx.contiguous(rec if rec.dtype == mx.float32 else rec.astype(mx.float32))
+                            gdn_to_eval.append(rec_f32)
+                            gdn_snap.append((cv, rec_f32))
+                        else:
+                            q_c, s_c, ef_c = quantize_gdn_state_ef4(rec)
+                            gdn_to_eval.extend((q_c, s_c, ef_c))
+                            gdn_snap.append((cv, q_c, s_c, ef_c))
+                if gdn_to_eval:
+                    mx.eval(*gdn_to_eval)  # guard: allow-eval
+                return tuple(gdn_snap)
+
+            use_fp32_disk = self.prefix_disk_snapshot_precision == "fp32"
+            uncommitted_keys: list[str] = []
             for d in range(depth + 1, n_full_chunks + 1):
                 c_start = (d - 1) * ct
                 c_end = d * ct
@@ -741,32 +979,21 @@ class FastQwen3Engine:
                         kv_payload.append(entry.extract_chunk_payload(c_start, c_end))
                 new_key = ptree.insert(parent=parent_key, tokens=c_toks, depth=d, chunk=tuple(kv_payload))
                 if new_key is None:
+                    if uncommitted_keys:
+                        ptree.rollback_keys(uncommitted_keys)
                     start_pos = c_end
                     break
-                gdn_snap: list[tuple[Any, ...]] = []
-                gdn_to_eval: list[mx.array] = []
-                for layer_idx, entry in enumerate(cache):
-                    if isinstance(entry, DeltaSlotCache):
-                        cv = mx.contiguous(entry.conv_state) if entry.conv_state is not None else None
-                        if cv is not None:
-                            gdn_to_eval.append(cv)
-                        rec = entry.rec_state
-                        if rec is None:
-                            gdn_snap.append((cv, None))
-                        elif layer_idx == 0 or int(rec.shape[-1]) < 32 or (int(rec.shape[-1]) % 32) != 0:
-                            # Keep model layer 0 (and non-multiple-of-32 Dk) exact FP32 in PrefixTree (`fs-qwk2`).
-                            rec_f32 = mx.contiguous(rec if rec.dtype == mx.float32 else rec.astype(mx.float32))
-                            gdn_to_eval.append(rec_f32)
-                            gdn_snap.append((cv, rec_f32))
-                        else:
-                            q_c, s_c, ef_c = quantize_gdn_state_ef4(rec)
-                            gdn_to_eval.extend((q_c, s_c, ef_c))
-                            gdn_snap.append((cv, q_c, s_c, ef_c))
-                if gdn_to_eval:
-                    mx.eval(*gdn_to_eval)  # guard: allow-eval
-                if not ptree.attach_snapshot(new_key, tuple(gdn_snap), rollback_keys_on_fail=[new_key]):
-                    start_pos = c_end
-                    break
+                uncommitted_keys.append(new_key)
+                if d in disk_snap_depths:
+                    gdn_snap_t = _capture_gdn_snapshot(exact_fp32=use_fp32_disk)
+                    if ptree.demote_snapshot_to_disk(new_key, snapshot=gdn_snap_t, session_tokens=total_tok):
+                        uncommitted_keys.clear()
+                elif d in ram_snap_depths:
+                    gdn_snap_t = _capture_gdn_snapshot(exact_fp32=False)
+                    if not ptree.attach_snapshot(new_key, gdn_snap_t, rollback_keys_on_fail=uncommitted_keys):
+                        start_pos = c_end
+                        break
+                    uncommitted_keys.clear()
                 parent_key = new_key
                 start_pos = c_end
 
@@ -1387,6 +1614,11 @@ class FastQwen3Engine:
         rope_trig: tuple[mx.array, mx.array] | None = None,
         rope_offset_delta: int = 0,
         fallback_counter: list[int] | None = None,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
+        allow_ff_jump: bool = False,
+        allow_session_suffix: bool = True,
+        spec_stats: dict[str, Any] | None = None,
     ) -> GenerationItem:
         rng = np.random.default_rng(int(seed)) if seed is not None else None
         matcher = gram.new_matcher() if gram is not None else None
@@ -1551,22 +1783,52 @@ class FastQwen3Engine:
                 logits = self.model.project_logits(last_h)
                 mx.eval(last_h, logits)
 
-        use_spec = (
-            should_use_speculative_qwen(
+        use_native_mtp = (
+            self.mtp_drafter is not None
+            and should_use_speculative_qwen(
                 1,
                 temperature,
                 speculative=speculative,
                 has_drafter_or_lookup=True,
-                has_native_mtp=self.mtp_drafter is not None,
+                has_native_mtp=True,
                 hidden_size=self.model.cfg.hidden_size,
                 is_moe=self.model.cfg.is_moe,
             )
             and (matcher is None or (speculative is True and hasattr(matcher, "deep_copy")))
             and not collect_telemetry
         )
+        use_session_suffix = (
+            (not use_native_mtp)
+            and bool(allow_session_suffix)
+            and should_use_session_suffix_b1_qwen(
+                self.model,
+                batch_size=1,
+                temperature=temperature,
+                speculative=speculative,
+                has_native_mtp=False,
+                collect_telemetry=collect_telemetry,
+                has_session_context=(session_drafter is not None or session_id is not None),
+            )
+            and (matcher is None or hasattr(matcher, "deep_copy"))
+        )
+        use_spec = bool(use_native_mtp or use_session_suffix)
 
         old_to_new = self.model.vocab_remap.old_to_new if self.model.vocab_remap is not None else None
-        mtp_cache = self.mtp_drafter.make_cache() if (use_spec and self.mtp_drafter is not None) else None
+        mtp_cache = self.mtp_drafter.make_cache() if (use_native_mtp and self.mtp_drafter is not None) else None
+        mtp_breaker = (
+            self.mtp_drafter.make_circuit_breaker(
+                has_grammar=(matcher is not None),
+                single_submission=True,
+                apple10_nax=getattr(self, "_is_apple10", None),
+            )
+            if (
+                use_native_mtp
+                and speculative is None
+                and self.mtp_drafter is not None
+                and hasattr(self.mtp_drafter, "make_circuit_breaker")
+            )
+            else None
+        )
         history_ids = list(prompt_ids) + list(answer_ids)
         _decode_tokens = self._loop_decode_fn()
 
@@ -1650,19 +1912,31 @@ class FastQwen3Engine:
             seed_prev_h = hidden[:, -(tail_n + 1) : -1, :]
             _ = self.mtp_drafter.forward_hidden(seed_next, seed_prev_h, self.model, mtp_cache)
 
-        draft_k = recommended_draft_k(1, has_grammar=gram is not None) if use_spec else 0
-        pld_drafter = (
-            PromptLookupDrafter(
-                prompt_ids,
-                max_ngram=4,
-                min_ngram=2,
-                max_k=max(1, draft_k),
-                use_cursor=True,
-                window_relock=True,
+        draft_k = recommended_draft_k(1, has_grammar=gram is not None) if use_native_mtp else 0
+        suffix_drafter: SessionSuffixTree | None = None
+        keep_session = False
+        synced_hist_len = len(history_ids)
+        if use_session_suffix:
+            suffix_drafter, keep_session = self._resolve_session_suffix_drafter(
+                session_drafter=session_drafter,
+                session_id=session_id,
             )
-            if (use_spec and self.mtp_drafter is None)
-            else None
+            if not keep_session:
+                suffix_drafter.reset_session()
+            suffix_drafter.begin_request(history_ids)
+            synced_hist_len = len(history_ids)
+
+        spec_backend: str | None = (
+            "mtp" if use_native_mtp else ("session_suffix_linear" if use_session_suffix else None)
         )
+        k0_steps = 0
+        spec_verify_calls = 0
+        total_draft_proposed = 0
+        total_draft_accepted = 0
+        ff_jump_steps = 0
+        ff_jump_tokens = 0
+        n_vocab_eff = len(self._new_to_old)
+        use_exact_b1 = not bool(getattr(self.model.cfg, "is_moe", False))
 
         for _step in range(answer_max_tokens):
             if not pending_tokens or len(answer_ids) >= answer_max_tokens or (matcher is not None and matcher.is_stopped()):
@@ -1678,10 +1952,11 @@ class FastQwen3Engine:
                 and (matcher is None or not matcher.is_stopped())
             ):
                 last_tok = pending_tokens[0]
-                cap_k = min(draft_k, answer_max_tokens - len(answer_ids) - 1)
                 drafts: list[int] = []
                 mtp_prev_off = 0
-                if self.mtp_drafter is not None and mtp_cache is not None:
+                used_suffix_this_step = False
+                if use_native_mtp and self.mtp_drafter is not None and mtp_cache is not None:
+                    cap_k = min(draft_k, answer_max_tokens - len(answer_ids) - 1)
                     mtp_prev_off = mtp_cache.offset
                     pen_near = compute_loop_breaker_penalties(
                         answer_ids,
@@ -1754,38 +2029,93 @@ class FastQwen3Engine:
                             d_prev_h = dh
                         if not drafts:
                             mtp_cache.rewind_to(mtp_prev_off)
-                elif pld_drafter is not None:
-                    pld_ctx = answer_ids if len(answer_ids) >= 2 else history_ids[-min(len(history_ids), 4) :]
-                    drafts = pld_drafter.draft(pld_ctx, max_k=cap_k)
-
-                if matcher is not None and drafts:
-                    drafts = filter_drafts_with_grammar(
-                        drafts,
-                        matcher,
-                        self.tokenizer.stop_token_ids,
-                        json_gram=gram,
-                        vocab_size=self.model.vocab_n,
-                        new_to_old=self._new_to_old,
-                        old_to_new=old_to_new,
-                    )
-                    if not drafts and mtp_cache is not None and self.mtp_drafter is not None:
-                        mtp_cache.rewind_to(min(mtp_cache.offset, mtp_prev_off + 1))
+                    if matcher is not None and drafts:
+                        drafts = filter_drafts_with_grammar(
+                            drafts,
+                            matcher,
+                            self.tokenizer.stop_token_ids,
+                            json_gram=gram,
+                            vocab_size=self.model.vocab_n,
+                            new_to_old=self._new_to_old,
+                            old_to_new=old_to_new,
+                        )
+                        if not drafts:
+                            mtp_cache.rewind_to(min(mtp_cache.offset, mtp_prev_off + 1))
+                elif suffix_drafter is not None:
+                    # Enforce L_q <= 8 (`max_draft_k <= 7`) so `multi_row_qmv_exact_bf16` stays strictly single-pass.
+                    cap_k = min(7, answer_max_tokens - len(answer_ids) - 1)
+                    if cap_k > 0:
+                        cand = suffix_drafter.draft_tree(
+                            history_ids,
+                            budget=1 + cap_k,
+                            matcher=matcher,
+                            stop_token_ids=self.tokenizer.stop_token_ids,
+                            json_gram=gram,
+                            vocab_size=self.model.vocab_n,
+                            new_to_old=self._new_to_old,
+                            old_to_new=old_to_new,
+                            strict_ff_boundary=True,
+                            linear_only=True,
+                        )
+                        synced_hist_len = len(history_ids)
+                        if cand.size > 1:
+                            drafts = [int(t) for t in cand.tokens[1:]]
+                            # Adaptive W in {0, 4, 8}: single-hit 2-grams cap to W=4 (<=3 drafts);
+                            # >=3-gram / multi-hit matches use full single-pass W=8 (<=7 drafts).
+                            if cand.match_len <= 2 and cand.hit_count <= 1 and len(drafts) > 3:
+                                drafts = drafts[:3]
+                            used_suffix_this_step = True
+                        else:
+                            k0_steps += 1
 
                 if drafts:
+                    spec_verify_calls += 1
+                    total_draft_proposed += len(drafts)
                     spec_matcher = matcher.deep_copy() if matcher is not None else None
 
-                    def _pick_greedy(step_idx: int, step_logits: np.ndarray) -> int:
+                    def _pick_greedy_gpu(
+                        step_idx: int,
+                        top1_idx: int,
+                        _stats: tuple[float, float, float] | None,
+                        lazy_logits_fn: Callable[[], np.ndarray],
+                    ) -> int:
+                        nonlocal single_mask_fallbacks
                         hist_slice = answer_ids + drafts[:step_idx]
-                        t_out, _ = self._select_next_token(
-                            step_logits,
-                            full_hidden_1d=None,
-                            matcher=spec_matcher,
-                            gram=(gram if spec_matcher is not None else None),
-                            recent_tokens=hist_slice,
-                            temperature=0.0,
-                            repeat_penalty=True,
-                            collect_telemetry=False,
-                        )
+                        cand_ok = False
+                        t_out = -1
+                        if 0 <= top1_idx < n_vocab_eff:
+                            cand_tid = int(self._new_to_old[top1_idx])
+                            is_pen = False
+                            if cand_tid not in self.tokenizer.stop_token_ids:
+                                min_hits = 5 if spec_matcher is not None else 4
+                                pen = compute_loop_breaker_penalties(
+                                    hist_slice,
+                                    window=96,
+                                    min_prior_hits=min_hits,
+                                    base_penalty=8.0,
+                                    stop_token_ids=self.tokenizer.stop_token_ids,
+                                    decode_fn=_decode_tokens,
+                                )
+                                is_pen = bool(pen and cand_tid in pen)
+                            if (not is_pen) and (
+                                spec_matcher is None or bool(spec_matcher.validate_tokens([cand_tid]))
+                            ):
+                                t_out = cand_tid
+                                cand_ok = True
+                        if not cand_ok:
+                            step_logits = lazy_logits_fn()
+                            t_out, _, was_masked = self._select_next_token_with_meta(
+                                step_logits,
+                                full_hidden_1d=getattr(lazy_logits_fn, "hidden_1d", None),
+                                matcher=spec_matcher,
+                                gram=(gram if spec_matcher is not None else None),
+                                recent_tokens=hist_slice,
+                                temperature=0.0,
+                                repeat_penalty=True,
+                                collect_telemetry=False,
+                            )
+                            if was_masked:
+                                single_mask_fallbacks += 1
                         if (
                             step_idx < len(drafts)
                             and t_out == int(drafts[step_idx])
@@ -1800,10 +2130,38 @@ class FastQwen3Engine:
                         cache,
                         last_tok,
                         drafts,
-                        pick_token_fn=_pick_greedy,
+                        pick_token_gpu_fn=_pick_greedy_gpu,
                         stop_token_ids=self.tokenizer.stop_token_ids,
                         rope_offset_delta=rope_offset_delta,
+                        vocab_limit=(n_vocab_eff if self.model.vocab_remap is None else None),
+                        exact_order=(True if use_exact_b1 else None),
+                        exact_verify=use_exact_b1,
                     )
+                    total_draft_accepted += n_drafts_matched
+
+                    if used_suffix_this_step and suffix_drafter is not None:
+                        suffix_drafter.record_outcome(len(drafts), n_drafts_matched)
+                    elif mtp_breaker is not None and use_native_mtp:
+                        mtp_breaker.observe(len(drafts), n_drafts_matched)
+                        if mtp_breaker.tripped:
+                            use_native_mtp = False
+                            if (
+                                allow_session_suffix
+                                and use_exact_b1
+                                and (matcher is None or hasattr(matcher, "deep_copy"))
+                            ):
+                                use_session_suffix = True
+                                spec_backend = "session_suffix_linear_fallback"
+                                suffix_drafter, keep_session = self._resolve_session_suffix_drafter(
+                                    session_drafter=session_drafter,
+                                    session_id=session_id,
+                                )
+                                if not keep_session:
+                                    suffix_drafter.reset_session()
+                                suffix_drafter.begin_request(history_ids)
+                                synced_hist_len = len(history_ids)
+                            else:
+                                use_spec = False
 
                     cur_h_1d = acc_h[0, -1]
                     stopped = False
@@ -1849,7 +2207,7 @@ class FastQwen3Engine:
                                         stopped = True
                                         break
 
-                    if mtp_cache is not None and self.mtp_drafter is not None:
+                    if use_native_mtp and mtp_cache is not None and self.mtp_drafter is not None:
                         # Re-sync MTP cache cleanly with exact target hidden states `acc_h` (fixes offset/bonus drift).
                         mtp_cache.rewind_to(min(mtp_cache.offset, mtp_prev_off + 1))
                         if n_drafts_matched > 0 and not stopped:
@@ -1868,9 +2226,47 @@ class FastQwen3Engine:
                     continue
 
             # Standard 1-step (or multi-FF-token) advance
-            step_arr = mx.array([pending_tokens], dtype=mx.int32)
-            sh = self.model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
-            last_h = sh[:, -1:, :]
+            if len(pending_tokens) == 1:
+                step_arr = mx.array([pending_tokens], dtype=mx.int32)
+                sh = self.model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
+                last_h = sh[:, -1:, :]
+            elif allow_ff_jump:
+                # Opt-in fast FF jump: single native pass across pure `compute_ff_tokens()` span,
+                # slicing `keep_from_col` before final RMSNorm & `lm_head` (`0` wasted logit rows).
+                k_span = len(pending_tokens)
+                step_arr = mx.array([pending_tokens], dtype=mx.int32)
+                sh = _call_forward_hidden_keep_from_col(
+                    self.model,
+                    step_arr,
+                    cache,
+                    rope_offset_delta=rope_offset_delta,
+                    keep_from_col=k_span - 1,
+                )
+                last_h = sh[:, -1:, :]
+                ff_jump_steps += 1
+                ff_jump_tokens += k_span
+            elif use_exact_b1:
+                # Exact mode (`allow_ff_jump=False`): chunk forced span to `<= 8` inside `exact_verify_context`
+                # so `multi_row_qmv_exact_bf16` + `exact_gdn_order` + singleton SDPA preserve 0.0 ULP parity
+                # while still slicing `keep_from_col` before final RMSNorm & `lm_head`.
+                last_h = last_h
+                with exact_verify_context(True):
+                    for pos_sp in range(0, len(pending_tokens), 8):
+                        chunk = pending_tokens[pos_sp : pos_sp + 8]
+                        k_c = len(chunk)
+                        chunk_arr = mx.array([chunk], dtype=mx.int32)
+                        sh = _call_forward_hidden_keep_from_col(
+                            self.model,
+                            chunk_arr,
+                            cache,
+                            rope_offset_delta=rope_offset_delta,
+                            keep_from_col=k_c - 1,
+                        )
+                        last_h = sh[:, -1:, :]
+            else:
+                step_arr = mx.array([pending_tokens], dtype=mx.int32)
+                sh = self.model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
+                last_h = sh[:, -1:, :]
             h_2d = last_h[:, 0, :]
             tids_step, tels_step, step_fb = self._select_tokens_from_hidden(
                 h_2d,
@@ -1913,6 +2309,28 @@ class FastQwen3Engine:
                     pending_tokens = [nxt_tok]
             else:
                 pending_tokens = [nxt_tok]
+
+        # Seal unindexed final turn tokens into persistent session ring for Turn N+1.
+        if suffix_drafter is not None and keep_session and len(history_ids) > synced_hist_len:
+            suffix_drafter.commit_tokens(history_ids[synced_hist_len:])
+
+        if spec_stats is not None:
+            if spec_backend is not None:
+                spec_stats["speculative"] = True
+                spec_stats["speculative_backend"] = spec_backend
+                spec_stats["k0_steps"] = int(spec_stats.get("k0_steps", 0)) + k0_steps
+                spec_stats["spec_verify_calls"] = int(spec_stats.get("spec_verify_calls", 0)) + spec_verify_calls
+                spec_stats["total_draft_proposed"] = (
+                    int(spec_stats.get("total_draft_proposed", 0)) + total_draft_proposed
+                )
+                spec_stats["total_draft_accepted"] = (
+                    int(spec_stats.get("total_draft_accepted", 0)) + total_draft_accepted
+                )
+                if suffix_drafter is not None:
+                    spec_stats["suffix_memory_bytes"] = int(suffix_drafter.memory_bytes())
+            if ff_jump_steps > 0:
+                spec_stats["ff_jump_steps"] = int(spec_stats.get("ff_jump_steps", 0)) + ff_jump_steps
+                spec_stats["ff_jump_tokens"] = int(spec_stats.get("ff_jump_tokens", 0)) + ff_jump_tokens
 
         if len(answer_ids) >= answer_max_tokens and not (
             matcher is not None and matcher.is_stopped() and matcher.is_accepting()
@@ -2299,6 +2717,9 @@ class FastQwen3Engine:
         max_wave_tokens: int | None = None,
         rolling: bool | str = "auto",
         use_proud_adapter: bool = True,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
+        allow_ff_jump: bool = False,
         **_ignored_kwargs: Any,
     ) -> GenerationBatchResult:
         """Generate structured or free-text completions over a batch of prompts with LCP hybrid caching."""
@@ -2421,6 +2842,11 @@ class FastQwen3Engine:
                                 rope_trig=r_trig,
                                 rope_offset_delta=r_delta,
                                 fallback_counter=fb_counter,
+                                session_drafter=(session_drafter if n_docs == 1 else None),
+                                session_id=(session_id if n_docs == 1 else None),
+                                allow_ff_jump=bool(allow_ff_jump),
+                                allow_session_suffix=(n_docs == 1),
+                                spec_stats=(extra_stats if n_docs == 1 else None),
                             )
                         else:
                             enc_i = self.tokenizer.encode_chat(
@@ -2443,6 +2869,11 @@ class FastQwen3Engine:
                                 speculative=speculative,
                                 collect_telemetry=collect_telemetry,
                                 fallback_counter=fb_counter,
+                                session_drafter=(session_drafter if n_docs == 1 else None),
+                                session_id=(session_id if n_docs == 1 else None),
+                                allow_ff_jump=bool(allow_ff_jump),
+                                allow_session_suffix=(n_docs == 1),
+                                spec_stats=(extra_stats if n_docs == 1 else None),
                             )
                 else:
                     has_any_images = any(bool(xs) for xs in norm_images)
@@ -2587,6 +3018,11 @@ class FastQwen3Engine:
                             speculative=speculative,
                             collect_telemetry=collect_telemetry,
                             fallback_counter=fb_counter,
+                            session_drafter=(session_drafter if n_docs == 1 else None),
+                            session_id=(session_id if n_docs == 1 else None),
+                            allow_ff_jump=bool(allow_ff_jump),
+                            allow_session_suffix=(n_docs == 1),
+                            spec_stats=(extra_stats if n_docs == 1 else None),
                         )
                 elif can_roll:
                     roll_pfx_cache: list[DeltaSlotCache | GrowingKVCache] | None = None
@@ -2698,6 +3134,8 @@ class FastQwen3Engine:
                                 speculative=speculative,
                                 collect_telemetry=collect_telemetry,
                                 fallback_counter=fb_counter,
+                                allow_ff_jump=bool(allow_ff_jump),
+                                allow_session_suffix=(n_docs == 1),
                             )
                         else:
                             wave_encs = [encoded[i] for i in chunk_idx]
@@ -2749,6 +3187,8 @@ class FastQwen3Engine:
         }
         if extra_stats:
             stats.update(extra_stats)
+        if self.prefix_disk_store is not None:
+            stats["prefix_disk"] = self.prefix_disk_store.stats()
         return GenerationBatchResult(items=final_items, stats=stats)
 
     def _ensure_vision_model(self) -> Any:
@@ -2982,6 +3422,9 @@ class FastQwen3Engine:
         reasoning_prefix_field: str | None = None,
         collect_telemetry: bool = False,
         use_proud_adapter: bool = True,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
+        allow_ff_jump: bool = False,
         **extra_kwargs: Any,
     ) -> GenerationItem:
         if images:
@@ -3031,6 +3474,9 @@ class FastQwen3Engine:
                     inputs_embeds=inputs_embeds,
                     rope_trig=rope_trig,
                     rope_offset_delta=rope_delta,
+                    session_drafter=session_drafter,
+                    session_id=session_id,
+                    allow_ff_jump=bool(allow_ff_jump),
                 )
 
         batch_res = self.generate_batch(
@@ -3052,6 +3498,9 @@ class FastQwen3Engine:
             reasoning_prefix_field=reasoning_prefix_field,
             collect_telemetry=collect_telemetry,
             use_proud_adapter=use_proud_adapter,
+            session_drafter=session_drafter,
+            session_id=session_id,
+            allow_ff_jump=bool(allow_ff_jump),
             **extra_kwargs,
         )
         return batch_res.items[0]
