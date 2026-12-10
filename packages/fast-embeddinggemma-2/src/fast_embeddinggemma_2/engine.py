@@ -542,6 +542,10 @@ class FastEmbeddingGemma2:
         self._handle_locks: dict[tuple[str, int], threading.Lock] = {}
         self.ane_available = False
         self.cpu_sme_available = False
+        self.ane_fallback_reason: str | None = None
+        self._ane_fallback_warned = False
+        self._requested_default_mode = default_mode
+        self._ane_explicitly_disabled = enable_ane is False
 
         self._token_table: MmapTokenTable | None = None
         self._emb_scaled_np: np.ndarray | None = None
@@ -584,17 +588,46 @@ class FastEmbeddingGemma2:
             if default_mode not in ("ane", "cpu") and mx is not None:
                 _ = self.gpu
 
-            if (
-                (eff_enable_ane or eff_enable_cpu)
-                and self.paths.coreml_dylib.exists()
-                and self.paths.io_dylib.exists()
-                and self.paths.ane_models_dir.exists()
-            ):
-                self._init_coreml(
-                    enable_ane=eff_enable_ane,
-                    enable_cpu_sme=eff_enable_cpu,
-                    verify_plan=verify_ane_plan,
-                )
+            if eff_enable_ane or eff_enable_cpu:
+                missing_coreml_parts: list[str] = []
+                if not self.paths.coreml_dylib.exists():
+                    missing_coreml_parts.append(f"missing {self.paths.coreml_dylib.name}")
+                if not self.paths.io_dylib.exists():
+                    missing_coreml_parts.append(f"missing {self.paths.io_dylib.name}")
+                if not self.paths.ane_models_dir.exists():
+                    missing_coreml_parts.append("missing artifacts/ane_models")
+
+                if not missing_coreml_parts:
+                    self._init_coreml(
+                        enable_ane=eff_enable_ane,
+                        enable_cpu_sme=eff_enable_cpu,
+                        verify_plan=verify_ane_plan,
+                    )
+                    if eff_enable_ane and not self.ane_available and not self.ane_fallback_reason:
+                        detail = _coreml_err_detail(self._coreml)
+                        self.ane_fallback_reason = (
+                            f"no loadable Core ML ANE bundles under {self.paths.ane_models_dir}"
+                            + (f" ({detail})" if detail else "")
+                        )
+                elif eff_enable_ane:
+                    self.ane_fallback_reason = (
+                        f"{', '.join(missing_coreml_parts)} under {self.paths.home}"
+                    )
+
+                if (
+                    eff_enable_ane
+                    and not self.ane_available
+                    and default_mode in ("gpu", "cpu")
+                    and enable_ane is True
+                ):
+                    warnings.warn(
+                        f"FastEmbeddingGemma2: enable_ane=True requested with default_mode={default_mode!r} "
+                        f"but ANE failed to initialize ({self.ane_fallback_reason}); ANE remains unavailable.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+            elif self._ane_explicitly_disabled:
+                self.ane_fallback_reason = "ANE explicitly disabled (enable_ane=False)"
 
         self.default_mode = self._resolve_mode(default_mode)
         if self.default_mode not in ("ane", "cpu") and self._gpu is None and mx is not None and self.paths.weights_npz.exists():
@@ -796,6 +829,15 @@ class FastEmbeddingGemma2:
     def _resolve_dim(self, dimensions: int | None) -> int:
         return resolve_embedding_dim(dimensions, max_dim=EMBED_DIM, default_dim=self.dim)
 
+    @property
+    def effective_encode_mode(self) -> str:
+        """Truthful encode mode label for telemetry/receipts (flags silent hetero->GPU fallback)."""
+        req = getattr(self, "_requested_default_mode", getattr(self, "default_mode", "hetero"))
+        cur = str(getattr(self, "default_mode", "gpu"))
+        if req in ("hetero", "hetero2", "hetero3") and cur == "gpu" and not getattr(self, "ane_available", False):
+            return "gpu_fallback_no_ane"
+        return cur
+
     def _resolve_mode(self, mode: str) -> str:
         # Canonical 2-way heterogeneous execution ("hetero", "hetero2", and retired alias "hetero3" -> 2-way GPU + ANE)
         if mode in ("hetero", "hetero2", "hetero3"):
@@ -805,6 +847,20 @@ class FastEmbeddingGemma2:
                 return "hetero" if mx is not None else "ane"
             if mx is None and self.cpu_query_available:
                 return "cpu"
+            if not getattr(self, "_ane_explicitly_disabled", False) and not getattr(self, "_ane_fallback_warned", False):
+                self._ane_fallback_warned = True
+                home_hint = getattr(getattr(self, "paths", None), "home", "<unknown>")
+                reason = getattr(self, "ane_fallback_reason", None) or (
+                    "ANE was not initialized (default_mode='gpu')"
+                    if not getattr(self, "_ane_enabled", True)
+                    else f"ANE bundles or Core ML runner dylibs unavailable under {home_hint}"
+                )
+                warnings.warn(
+                    f"FastEmbeddingGemma2: mode={mode!r} requested GPU+ANE hetero execution, but ANE is unavailable "
+                    f"({reason}); degrading to GPU-only execution (encode_mode='gpu_fallback_no_ane').",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             return "gpu"
         if mode == "ane" and not self.ane_available:
             if not getattr(self, "_ane_enabled", True):
@@ -955,6 +1011,12 @@ class FastEmbeddingGemma2:
             self.cpu_sme_available = bool(self.cpu_handles)
             if verify_plan and self.ane_available:
                 self.inspect_ane_plans(warn_on_cpu_fallback=True)
+        elif enable_ane:
+            detail = _coreml_err_detail(coreml)
+            if detail:
+                self.ane_fallback_reason = (
+                    f"no loadable Core ML ANE bundles under {self.paths.ane_models_dir} ({detail})"
+                )
 
     def inspect_ane_plans(self, *, warn_on_cpu_fallback: bool = True) -> dict[int, dict[str, int]]:
         """Inspect MLComputePlan placement for loaded ANE bundles; warn if cpu_ops > 0 or ane_ops == 0."""

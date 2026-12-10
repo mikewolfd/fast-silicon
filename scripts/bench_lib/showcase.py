@@ -49,6 +49,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
+import warnings
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
@@ -2342,6 +2343,35 @@ def evaluate_showcase_gates(
                     )
             if entry.get("matched_length_status") == "unsupported_native_ignore_eos":
                 warnings.append(f"{label} does not natively support ignore_eos controlled decode")
+            if wname == "bulk_indexing" and st == "ok":
+                pkg_s = str(entry.get("package") or "")
+                arm_s = str(entry.get("arm") or "")
+                enc_mode = str(entry.get("encode_mode") or "").strip().lower()
+                is_ane_fast_pkg = pkg_s in ("fast-bge-small", "fast-embeddinggemma-2", "fast-pplx")
+                is_hetero_arm = is_ane_fast_pkg and (
+                    enc_mode == "gpu_fallback_no_ane"
+                    or (arm_s == "fast" and enc_mode not in ("cpu", "gpu"))
+                    or enc_mode in ("hetero", "hetero2", "hetero3")
+                )
+                if is_hetero_arm:
+                    ane_flag = entry.get("ane_available")
+                    vm_avail, neural_bytes = _extract_neural_nofootprint_bytes(entry.get("memory_4bucket_gb"))
+                    fallback_mode = (enc_mode == "gpu_fallback_no_ane") or (ane_flag is False)
+                    zero_neural = vm_avail and neural_bytes <= 0
+                    if fallback_mode or zero_neural:
+                        details: list[str] = []
+                        if fallback_mode:
+                            details.append(f"encode_mode={enc_mode or 'gpu_fallback_no_ane'}")
+                            if ane_flag is False:
+                                details.append("ane_available=False")
+                        if zero_neural:
+                            details.append("neural_nofootprint_bytes==0")
+                        fb_reason = entry.get("ane_fallback_reason")
+                        if fb_reason:
+                            details.append(f"reason={_redact_host_paths(str(fb_reason))}")
+                        warnings.append(
+                            f"{label} hetero ANE fallback/inactive ({', '.join(details)})"
+                        )
 
     for row in report.get("comparison") or ():
         if not isinstance(row, Mapping):
@@ -2492,6 +2522,8 @@ def render_showcase_markdown(report: Mapping[str, Any]) -> str:
     if isinstance(gs, Mapping):
         verdict = "PASS" if gs.get("passed") else ("ADVISORY_FAIL" if gs.get("advisory") else "FAIL")
         lines.append(f"**Gate Verdict:** `{verdict}` (failures={len(gs.get('failures') or ())}, warnings={len(gs.get('warnings') or ())})")
+        for warn_msg in gs.get("warnings") or ():
+            lines.append(f"- **Warning:** {warn_msg}")
         lines.append("")
     return "\n".join(lines)
 
@@ -2916,6 +2948,76 @@ def _extract_four_bucket_peak_gb(mem4: Mapping[str, Any] | None) -> float | None
     return round(float(val), 3) if isinstance(val, (int, float)) else None
 
 
+_HOST_HOME_PATH_RE = re.compile(r"(?i)(?:/private)?/(?:Users|home)/[^/\s,)\"']+")
+_NEURAL_VM_KEYS: tuple[str, ...] = (
+    "ledger_tag_neural_nofootprint_bytes",
+    "ledger_tag_neural_nofootprint_total_bytes",
+    "ledger_tag_neural_footprint_bytes",
+)
+
+
+def _redact_host_paths(text: str) -> str:
+    """Replace host home directory prefixes with ``$HOME`` so receipts & Markdown stay leak-clean."""
+    out = str(text)
+    home_prefixes: list[str] = []
+    try:
+        home_p = Path.home()
+        for cand in (home_p.resolve(), home_p):
+            s = str(cand).rstrip("/")
+            if s and s != "/" and s not in home_prefixes:
+                home_prefixes.append(s)
+    except (OSError, RuntimeError):
+        pass
+    for prefix in sorted(home_prefixes, key=len, reverse=True):
+        out = out.replace(prefix, "$HOME")
+    return _HOST_HOME_PATH_RE.sub("$HOME", out)
+
+
+def _extract_neural_nofootprint_bytes(mem4: Mapping[str, Any] | None) -> tuple[bool, int]:
+    """Return ``(vm_available, max_neural_bytes)`` from a 4-bucket memory snapshot."""
+    if not isinstance(mem4, Mapping):
+        return False, 0
+    vm = mem4.get("task_vm_info")
+    if not isinstance(vm, Mapping) or vm.get("available") is not True:
+        return False, 0
+    if not any(k in vm for k in _NEURAL_VM_KEYS):
+        return False, 0
+    parsed: list[int] = []
+    for k in _NEURAL_VM_KEYS:
+        raw = vm.get(k)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            parsed.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    if not parsed:
+        return False, 0
+    return True, max(0, max(parsed))
+
+
+def _resolve_worker_ane_encode_mode(
+    eng: Any,
+    *,
+    requested_mode: str,
+) -> tuple[str, bool | None, str | None]:
+    """Return truthful ``(encode_mode, ane_available, fallback_reason)`` for a fast-* embedding engine."""
+    ane_attr = getattr(eng, "ane_available", None)
+    ane_avail = bool(ane_attr) if isinstance(ane_attr, bool) else None
+    reason_raw = getattr(eng, "ane_fallback_reason", None) or getattr(eng, "_ane_init_error", None)
+    reason = _redact_host_paths(str(reason_raw)) if reason_raw else None
+
+    eff_attr = getattr(eng, "effective_encode_mode", None)
+    if isinstance(eff_attr, str) and eff_attr.strip():
+        return eff_attr.strip(), ane_avail, reason
+
+    if requested_mode in ("hetero", "hetero2", "hetero3"):
+        resolved = getattr(eng, "default_mode", None)
+        if ane_avail is False or resolved == "gpu":
+            return "gpu_fallback_no_ane", (False if ane_avail is None else ane_avail), reason
+    return requested_mode, ane_avail, reason
+
+
 def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
     """Execute one isolated Showcase GPU task in a dedicated worker subprocess."""
     from fast_shared.bench import DeviceMemoryGuard, FourBucketMemoryProbe, wired_limit
@@ -2987,12 +3089,27 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 pplx_res_obj: Any = None
                 enc_ctx_fn: Callable[[list[list[str]]], list[Any]] | None = None
                 eng_mv: Any = None
+                pplx_encode_mode: str | None = None
+                pplx_ane_avail: bool | None = None
+                pplx_fallback_reason: str | None = None
                 if pkg_name == "fast-pplx":
                     from fast_pplx.engine import FastPplx
 
                     home = resolve_package_home("fast-pplx")
                     eng = FastPplx(home=home, mode="hetero2", local_files_only=True)
                     pplx_res_obj = eng
+                    pplx_encode_mode, pplx_ane_avail, pplx_fallback_reason = _resolve_worker_ane_encode_mode(
+                        eng, requested_mode="hetero2"
+                    )
+                    if pplx_encode_mode == "gpu_fallback_no_ane":
+                        warnings.warn(
+                            f"[showcase] bulk_indexing fast-pplx degraded from hetero2 to GPU-only "
+                            f"(encode_mode='gpu_fallback_no_ane', home={_redact_host_paths(str(home))}"
+                            + (f", reason={pplx_fallback_reason}" if pplx_fallback_reason else "")
+                            + ")",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                     enc_q = lambda txts: eng.encode_queries(txts, mode="hetero2", output_dtype="float32", normalize=True)
                     enc_d = lambda txts: eng.encode_documents(txts, mode="hetero2", output_dtype="float32", normalize=True)
                     if req_doc_pooling != "single" and hasattr(eng, "encode_documents_multivector"):
@@ -3073,20 +3190,24 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                             break
                     wall = max(time.perf_counter() - t0, 1e-6)
                     est_tokens = max(1, tot_chars // 4)
-                    return _finish(
-                        {
-                            "status": "ok",
-                            "ndcg_at_10": round(sum(ndcg_scores) / max(1, len(ndcg_scores)), 4),
-                            "per_length_ndcg_at_10": per_len_ndcg,
-                            "n_docs": tot_docs,
-                            "n_gold_docs_seeded": tot_gold_seeded,
-                            "longembed_corpus_cap": longembed_corpus_cap,
-                            "doc_pooling": eff_doc_pooling,
-                            "wall_sec": round(wall, 4),
-                            "docs_per_sec": round(tot_docs / wall, 2),
-                            "tok_per_sec": round(est_tokens / wall, 2),
-                        }
-                    )
+                    pplx_body: dict[str, Any] = {
+                        "status": "ok",
+                        "ndcg_at_10": round(sum(ndcg_scores) / max(1, len(ndcg_scores)), 4),
+                        "per_length_ndcg_at_10": per_len_ndcg,
+                        "n_docs": tot_docs,
+                        "n_gold_docs_seeded": tot_gold_seeded,
+                        "longembed_corpus_cap": longembed_corpus_cap,
+                        "doc_pooling": eff_doc_pooling,
+                        "wall_sec": round(wall, 4),
+                        "docs_per_sec": round(tot_docs / wall, 2),
+                        "tok_per_sec": round(est_tokens / wall, 2),
+                    }
+                    if pkg_name == "fast-pplx" and pplx_ane_avail is not None:
+                        pplx_body["encode_mode"] = pplx_encode_mode or "hetero2"
+                        pplx_body["ane_available"] = pplx_ane_avail
+                        if pplx_fallback_reason is not None:
+                            pplx_body["ane_fallback_reason"] = pplx_fallback_reason
+                    return _finish(pplx_body)
                 finally:
                     _safe_close(pplx_res_obj)
 
@@ -3124,6 +3245,8 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
 
             close_obj: Any = None
             eff_encode_mode: str = req_encode_mode or "hetero"
+            ane_avail_flag: bool | None = None
+            ane_fallback_reason: str | None = None
             if pkg_name == "fast-bge-small":
                 from fast_bge_small.engine import FastBgeSmall
 
@@ -3151,6 +3274,19 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                         )
                     raise
                 close_obj = eng
+                if not is_cpu_amx_arm:
+                    eff_encode_mode, ane_avail_flag, ane_fallback_reason = _resolve_worker_ane_encode_mode(
+                        eng, requested_mode=target_bge_mode
+                    )
+                    if eff_encode_mode == "gpu_fallback_no_ane":
+                        warnings.warn(
+                            f"[showcase] bulk_indexing {pkg_name} degraded from hetero to GPU-only "
+                            f"(encode_mode='gpu_fallback_no_ane'"
+                            + (f", reason={ane_fallback_reason}" if ane_fallback_reason else "")
+                            + ")",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                 enc_q = lambda txts: eng.encode_texts(txts, is_query=True, add_query_prefix=True)
                 enc_d = lambda txts: eng.encode_texts(txts, is_query=False, add_query_prefix=False)
             elif pkg_name == "fast-embeddinggemma-2":
@@ -3180,6 +3316,19 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                         )
                     raise
                 close_obj = eng
+                if not is_cpu_amx_arm:
+                    eff_encode_mode, ane_avail_flag, ane_fallback_reason = _resolve_worker_ane_encode_mode(
+                        eng, requested_mode=target_emb2_mode
+                    )
+                    if eff_encode_mode == "gpu_fallback_no_ane":
+                        warnings.warn(
+                            f"[showcase] bulk_indexing {pkg_name} degraded from hetero to GPU-only "
+                            f"(encode_mode='gpu_fallback_no_ane'"
+                            + (f", reason={ane_fallback_reason}" if ane_fallback_reason else "")
+                            + ")",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                 enc_q = lambda txts: eng.encode_texts(
                     txts, is_query=True, add_query_prefix=True, max_length=eff_max_len
                 )
@@ -3228,6 +3377,10 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 }
                 if pkg_name in ("fast-bge-small", "fast-embeddinggemma-2"):
                     w1_body["encode_mode"] = eff_encode_mode
+                    if ane_avail_flag is not None:
+                        w1_body["ane_available"] = ane_avail_flag
+                    if ane_fallback_reason is not None:
+                        w1_body["ane_fallback_reason"] = ane_fallback_reason
                     if is_cpu_amx_arm:
                         w1_body["cpu_amx"] = True
                         w1_body["gpu_ram_gb"] = 0.0
