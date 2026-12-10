@@ -581,3 +581,146 @@ def test_hardest_modules_zero_mlx_eager_import() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_benchmark_hardest_preserves_roofline_telemetry_and_surfaces_warnings_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fast_shared.bench import SUSPECT_DCE_OR_CACHE_HIT_CODE, check_roofline_bw_sanity
+
+    bh = _load_script("test_bh_roofline_wiring", "benchmark_hardest.py")
+    mib = 1024 * 1024
+    fake_env = {
+        "hw_model": "Mac16,7",
+        "brand": "Apple M4 Pro",
+        "mem_gb": 48.0,
+        "host_peak_dram_gb_s": 273.0,
+        "l2_slc_bytes": 24 * mib,
+        "macos_version": "26.0",
+        "mlx_version": "0.31.1",
+    }
+    monkeypatch.setattr(bh, "collect_env_telemetry", lambda: dict(fake_env))
+    monkeypatch.setattr(bh, "check_system_quiescence", lambda: [])
+
+    clean_rec = {
+        "package": "fast-shared-cpu",
+        "category": 0,
+        "config_label": "cpu_neon",
+        "benchmark": "IVF-PQ4D-FastScan+Bitset+INT8-TopK",
+        "status": "ok",
+        "n_items": 4,
+        "valid_rate": 1.0,
+        "objective_score_e2e": 0.98,
+        "wall_sec": 0.5,
+        "effective_outcome_per_sec": 7.84,
+        "per_item_effective_scores": [1.0, 1.0, 1.0, 0.92],
+        "gate_verdict": "PASS",
+        "gate_reasons": [],
+        "memory_4bucket_gb": {},
+        "diagnostics": {},
+        "sub_benchmarks": {},
+    }
+    monkeypatch.setattr(bh, "run_cpu_vpack_kernel_leg", lambda **_kw: dict(clean_rec))
+
+    # 1. Dry-run and clean run preserve host_peak_dram_gb_s & l2_slc_bytes, and emit no warning section when clean.
+    assert bh.main(["--only-cpu", "--dry-run"]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["environment"]["host_peak_dram_gb_s"] == 273.0
+    assert dry["environment"]["l2_slc_bytes"] == 24 * mib
+
+    clean_json = tmp_path / "clean.json"
+    clean_md = tmp_path / "clean.md"
+    assert bh.main(["--only-cpu", "--text-2m", "--json-out", str(clean_json), "--markdown-out", str(clean_md)]) == 0
+    _ = capsys.readouterr()
+    clean_payload = json.loads(clean_json.read_text(encoding="utf-8"))
+    assert clean_payload["environment"]["host_peak_dram_gb_s"] == 273.0
+    assert clean_payload["environment"]["l2_slc_bytes"] == 24 * mib
+    assert clean_payload["roofline_bw_warnings"] == []
+    clean_md_text = clean_md.read_text(encoding="utf-8")
+    assert "Roofline BW Sanity Warnings" not in clean_md_text
+    assert SUSPECT_DCE_OR_CACHE_HIT_CODE not in clean_md_text
+
+    # 2. Carried roofline_bw_warnings (including nested ABBA copies) are preserved, deduplicated, and surfaced in Markdown.
+    bw_warn = check_roofline_bw_sanity(
+        623.14,
+        53 * mib,
+        host_peak_dram_gb_s=273.0,
+        l2_slc_bytes=24 * mib,
+        label="B.gb_s",
+    )
+    assert bw_warn["suspect"] is True
+    warn_rec = {
+        **clean_rec,
+        "roofline_bw_warnings": [bw_warn],
+        "diagnostics": {
+            "abba": {
+                "B_median": {"gb_s": 623.14, "working_set_bytes": 53 * mib},
+                "roofline_bw_warnings": [dict(bw_warn)],
+            }
+        },
+    }
+    monkeypatch.setattr(bh, "run_cpu_vpack_kernel_leg", lambda **_kw: dict(warn_rec))
+    warn_json = tmp_path / "warn.json"
+    warn_md = tmp_path / "warn.md"
+    assert bh.main(["--only-cpu", "--text-2m", "--json-out", str(warn_json), "--markdown-out", str(warn_md)]) == 0
+    _ = capsys.readouterr()
+    warn_payload = json.loads(warn_json.read_text(encoding="utf-8"))
+    assert len(warn_payload["roofline_bw_warnings"]) == 1
+    assert warn_payload["roofline_bw_warnings"][0]["code"] == SUSPECT_DCE_OR_CACHE_HIT_CODE
+    assert warn_payload["roofline_bw_warnings"][0]["package"] == "fast-shared-cpu"
+    assert warn_payload["roofline_bw_warnings"][0]["measured_gb_s"] == pytest.approx(623.14)
+    warn_md_text = warn_md.read_text(encoding="utf-8")
+    assert "## Roofline BW Sanity Warnings" in warn_md_text
+    assert SUSPECT_DCE_OR_CACHE_HIT_CODE in warn_md_text
+    assert "623.14 GB/s" in warn_md_text
+    assert "273.00 GB/s" in warn_md_text
+
+    # 3. Direct out-of-cache BW metric (>1.05x DRAM peak) without pre-computed warnings is caught; in-cache / realistic / unknown host stay silent.
+    direct_suspect = {
+        **clean_rec,
+        "package": "fast-qwen4",
+        "diagnostics": {"effective_gb_s": 400.0, "working_set_bytes": 64 * mib},
+        "sub_benchmarks": {
+            "in_cache_micro": {"gb_s": 1100.0, "working_set_bytes": 8 * mib},
+            "realistic_dram": {"gb_s": 250.0, "working_set_bytes": 64 * mib},
+        },
+    }
+    direct_warns = bh.collect_roofline_bw_warnings(
+        [direct_suspect],
+        env_meta={"chip": "Apple M4 Pro", "host_peak_dram_gb_s": 273.0, "l2_slc_bytes": 24 * mib},
+    )
+    assert len(direct_warns) == 1
+    assert direct_warns[0]["package"] == "fast-qwen4"
+    assert direct_warns[0]["label"] == "diagnostics.effective_gb_s"
+    assert direct_warns[0]["code"] == SUSPECT_DCE_OR_CACHE_HIT_CODE
+
+    direct_md = bh.render_scorecard_markdown(
+        {
+            "profile": "standard",
+            "gauntlet_manifest_sha256": "0123456789ab",
+            "total_wall_sec": 1.0,
+            "environment": {"chip": "Apple M4 Pro", "host_peak_dram_gb_s": 273.0, "l2_slc_bytes": 24 * mib},
+            "results": [direct_suspect],
+        }
+    )
+    assert "## Roofline BW Sanity Warnings" in direct_md
+    assert "400.00 GB/s" in direct_md
+
+    # Unknown host must stay fail-silent without probing the local Mac host.
+    assert bh.collect_roofline_bw_warnings(
+        [direct_suspect],
+        env_meta={"chip": "Generic x86_64 CPU", "host_peak_dram_gb_s": None, "l2_slc_bytes": None},
+    ) == []
+
+    # 4. --compare-only forwards roofline_bw_warnings when present and keeps clean output backward-compatible.
+    cmp_md = tmp_path / "cmp.md"
+    assert bh.main(["--compare-only", str(clean_json), str(warn_json), "--markdown-out", str(cmp_md)]) == 0
+    cmp_out = json.loads(capsys.readouterr().out)
+    assert len(cmp_out["roofline_bw_warnings"]) == 1
+    assert "## Roofline BW Sanity Warnings" in cmp_md.read_text(encoding="utf-8")
+
+    assert bh.main(["--compare-only", str(clean_json), str(clean_json)]) == 0
+    cmp_clean = json.loads(capsys.readouterr().out)
+    assert "roofline_bw_warnings" not in cmp_clean
