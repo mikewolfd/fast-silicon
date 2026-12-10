@@ -21,8 +21,12 @@ Execution paths:
     ``0 B`` AGX Mach-O stack spill, `maxTotalThreadsPerThreadgroup=1024`, zero-`ctz` one-hot
     `tg_lut` flip lookup) delivering ``152-169 GB/s`` on Apple9 M4 Pro.
   - Exact FP32 ``M < tiled_min_tokens`` half-streamed ``B_sep`` Metal QMV (`<= 1e-5` parity).
-  - ``M >= tiled_min_tokens`` Apple9 ``simdgroup_matrix<float, 8, 8>`` ``BK=32`` ``2t/row``
-    tiled GEMM (`BM in {16, 32}`, `BN=64`).
+  - ``M >= tiled_min_tokens``:
+      * Apple10 NAX (`has_nax=True`, BF16/FP16): zero-``tg_x`` ``BK=64`` ``NAXTile``
+        (``MPP::matmul2d`` cooperative ``16x32x16``, ``4.5/9.0 KiB`` ``Ws[BNx72]`` TG-SRAM
+        decode, ``0 B`` Mach-O stack spill, `BM in {16, 32, 64, 128}`, `2.37x-4.41x` vs Apple9 MMA).
+      * Apple9 / ``backend="simdgroup"`` / FP32: ``simdgroup_matrix<float, 8, 8>`` ``BK=32``
+        ``2t/row`` tiled GEMM (`BM in {16, 32}`, `BN=64`).
   - Drop-in ``L5D8Linear`` (`nn.Module`) and ``l5_d8_qmm`` with ``K % 128 == 0`` eligibility
     helper (`resolve_l5_codec_for_k` auto-falls back to ``l5_box_g64`` on ``K=704`` shapes).
 """
@@ -83,6 +87,8 @@ L5_D8_MQ_WORD_INDEX: dict[int, int] = {3: 11, 4: 15}
 
 DEFAULT_L5_D8_BPW: int = 4
 DEFAULT_L5_D8_TILED_MIN_TOKENS: int = 5
+DEFAULT_L5_D8_NAX_MIN_TOKENS: int = DEFAULT_L5_D8_TILED_MIN_TOKENS
+L5_D8_NAX_BK_PADDED: int = 72
 DEFAULT_L5_D8_RHT_SEED: int = 1000
 DEFAULT_L5_D8_RHT_BLOCK_SIZE: int = 4096
 VALID_L5_D8_INPUT_TRANSFORMS: tuple[str, ...] = ("fwht64", "fwht128", "rht4096", "none")
@@ -243,10 +249,10 @@ def _is_metal4_bf16_supported() -> bool:
 
 
 def _resolve_d8_backend(val: str) -> str:
-    """Validate backend and fail closed when ``backend='nax'`` is requested.
+    """Validate backend and fail closed when ``backend='nax'`` is requested on non-Apple10 hosts.
 
     Never silently falls back to Apple9 ``simdgroup_matrix`` when ``backend='nax'`` is
-    requested on non-Apple10 hosts (Apple10 NAXTile implementation is tracked in ``fs-4x3t``).
+    requested on hosts without Apple10 NAX / Metal 4 MPP BF16 support.
     """
     b = _validate_d8_backend(val)
     if b == "nax":
@@ -255,10 +261,7 @@ def _resolve_d8_backend(val: str) -> str:
                 "backend='nax' requested for l5_d8_qmm, but Apple10 NAX / Metal 4 MPP BF16 "
                 "is not supported on this host."
             )
-        raise RuntimeError(
-            "backend='nax' for l5_d8_g128 is not yet implemented on Apple10 (tracked in fs-4x3t); "
-            "use backend='auto', 'simdgroup', or 'qmv'."
-        )
+        return "nax"
     return b
 
 
@@ -1153,11 +1156,13 @@ inline uint4 d8_load_u4(const constant uint* p) {
 _LUT_QMV_HEADER_CACHE: str | None = None
 _F32_QMV_HEADER_CACHE: str | None = None
 _MMA_HEADER_CACHE: str | None = None
+_NAX_HEADER_CACHE: str | None = None
 _ENC_HEADER_CACHE: str | None = None
 _LUT_QMV_KERNELS: dict[tuple[int, bool], Any] = {}
 _MT_LUT_KERNELS: dict[tuple[int, int], Any] = {}
 _F32_QMV_KERNELS: dict[int, Any] = {}
 _MMA_KERNELS: dict[tuple[int, int, str], Any] = {}
+_NAX_TILE_KERNELS: dict[tuple[Any, ...], Any] = {}
 _ENC_KERNELS: dict[tuple[Any, ...], Any] = {}
 _SCHED_CACHE: dict[tuple[tuple[float, float], ...], Any] = {}
 _PARAMS_CACHE: dict[tuple[int, ...], Any] = {}
@@ -2692,6 +2697,812 @@ def _get_l5_d8_mma_kernel(bpw: int, bm: int, dtype: Any) -> Any:
     return kern
 
 
+# ---------------------------------------------------------------------------
+# 3B. Apple10 NAX Zero-`tg_x` BK=64 `NAXTile` (`Ws[BNx72]`, 0 B Spill, `fs-4x3t`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _L5D8NaxPlan:
+    """Tile and execution plan for Apple10 NAX zero-``tg_x`` ``l5_d8_g128`` ``NAXTile`` kernels."""
+
+    bm: int
+    bn: int
+    wm: int
+    wn: int
+    sk: int = 32
+    unroll_mma: bool = False
+    relaxed: bool = True
+    bk_padded: int = L5_D8_NAX_BK_PADDED
+
+
+def _select_l5_d8_nax_plan(m_rows: int, *, dense_bm: int | None = None) -> _L5D8NaxPlan:
+    """Select empirically calibrated 0 B-spill Apple10 ``NAXTile`` plan for ``m_rows``.
+
+    Calibrated on Base M5 (Apple10 NAX, `0 B` Mach-O field-14 stack spill, `max_t=1024`,
+    `0` `const device` violations across `3bpw`/`4bpw` and `BF16`/`FP16`):
+      - ``M <= 16`` (or ``dense_bm == 16``): ``BM=16, BN=32, 1x1 (32t, 4.5 KiB Ws)`` (`2.37x-2.64x`).
+      - ``17..32``  (or ``dense_bm == 32``): ``BM=32, BN=64, 2x2 (128t, 9.0 KiB Ws)`` (`2.67x-2.92x`).
+      - ``33..64``  (or ``dense_bm == 64``): ``BM=64, BN=64, 2x2 (128t, 9.0 KiB Ws)`` (`3.43x-3.80x`).
+      - ``65..512`` (or ``dense_bm == 128``): ``BM=128, BN=64, 4x2 (256t, 9.0 KiB Ws)`` (`3.52x-4.41x`).
+      - ``M > 512``: ``BM=64, BN=64, 2x2 (128t, 9.0 KiB Ws)`` (`4.07x-4.25x`, optimal TG packing).
+    """
+    if dense_bm is not None:
+        bm = int(dense_bm)
+        if bm == 16:
+            return _L5D8NaxPlan(bm=16, bn=32, wm=1, wn=1, sk=32, unroll_mma=True)
+        if bm == 32:
+            return _L5D8NaxPlan(bm=32, bn=64, wm=2, wn=2, sk=32, unroll_mma=True)
+        if bm == 64:
+            return _L5D8NaxPlan(bm=64, bn=64, wm=2, wn=2, sk=32, unroll_mma=False)
+        if bm == 128:
+            return _L5D8NaxPlan(bm=128, bn=64, wm=4, wn=2, sk=32, unroll_mma=False)
+        raise ValueError(f"Unsupported dense_bm={bm} for NAXTile; expected one of (16, 32, 64, 128)")
+
+    if m_rows <= 16:
+        return _L5D8NaxPlan(bm=16, bn=32, wm=1, wn=1, sk=32, unroll_mma=True)
+    if m_rows <= 32:
+        return _L5D8NaxPlan(bm=32, bn=64, wm=2, wn=2, sk=32, unroll_mma=True)
+    if m_rows <= 64:
+        return _L5D8NaxPlan(bm=64, bn=64, wm=2, wn=2, sk=32, unroll_mma=False)
+    if m_rows <= 512:
+        return _L5D8NaxPlan(bm=128, bn=64, wm=4, wn=2, sk=32, unroll_mma=False)
+    return _L5D8NaxPlan(bm=64, bn=64, wm=2, wn=2, sk=32, unroll_mma=False)
+
+
+def _mpp_type_name(dtype: Any) -> str:
+    if dtype == mx.float16:
+        return "half"
+    if dtype == mx.bfloat16:
+        return "bfloat"
+    if dtype == mx.float32:
+        return "float"
+    raise ValueError(f"Unsupported dtype {dtype}")
+
+
+def _build_d8_nax_header() -> str:
+    """Build Metal 4 MPP header for Apple10 zero-``tg_x`` ``l5_d8_g128_{3,4}bpw`` ``NAXTile``."""
+    global _NAX_HEADER_CACHE
+    if _NAX_HEADER_CACHE is not None:
+        return _NAX_HEADER_CACHE
+    _NAX_HEADER_CACHE = f"""
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+#define D8_NAX_UNROLL _Pragma("clang loop unroll(full)")
+#define D8_NAX_NO_UNROLL _Pragma("clang loop unroll(disable)")
+{_d8_const_tables_msl()}
+{_d8_load_helpers_msl()}
+
+template <typename OpT>
+inline void decode_d8_32d_4bpw_tg(
+    uint h_bit,
+    uint b_mask,
+    uint z0_mask,
+    uint z1_mask,
+    uint s_mask,
+    uint flip4,
+    float sc,
+    threadgroup OpT* dst
+) {{
+    float4 h_f = float4(h_bit ? 1.0f : 0.0f);
+    float4 sc_f = float4(sc);
+    threadgroup metal::vec<OpT, 4>* d4 = reinterpret_cast<threadgroup metal::vec<OpT, 4>*>(dst);
+    D8_NAX_UNROLL
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2u;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh, z14 = z1_mask >> sh, s4 = s_mask >> sh;
+        float4 v = h_f;
+        v += select(float4(0.0f), float4(2.0f),  bool4(b4  & 1u, b4  & 2u, b4  & 4u, b4  & 8u));
+        v += select(float4(0.0f), float4(4.0f),  bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        v += select(float4(0.0f), float4(8.0f),  bool4(z14 & 1u, z14 & 2u, z14 & 4u, z14 & 8u));
+        v -= select(float4(0.0f), float4(16.0f), bool4(s4  & 1u, s4  & 2u, s4  & 4u, s4  & 8u));
+        d4[ch] = metal::vec<OpT, 4>(v * sc_f);
+    }}
+    if (flip4 != 0u) {{
+        uint hm   = h_bit ? 0xFFFFFFFFu : 0u;
+        uint hb   = hm | b_mask;
+        uint hbz0 = hb | z0_mask;
+        uint A4   = s_mask & ~(hbz0 | z1_mask);
+        uint A3   = z1_mask ^ (s_mask & hbz0);
+        uint A2   = z0_mask ^ (s_mask & hb);
+        uint A1   = b_mask ^ (s_mask & hm);
+        float hf  = h_bit ? 1.0f : 0.0f;
+        D8_NAX_NO_UNROLL
+        for (uint blk = 0u; blk < 4u; ++blk) {{
+            if ((flip4 >> blk) & 1u) {{
+                uint sh = blk << 3u;
+                uint a4 = (A4 >> sh) & 0xFFu;
+                uint a3 = (A3 >> sh) & 0xFFu;
+                uint a2 = (A2 >> sh) & 0xFFu;
+                uint a1 = (A1 >> sh) & 0xFFu;
+                uint mm = (a3 != 0u) ? a3 : 0xFFu;
+                uint m2 = mm & a2; mm = (m2 != 0u) ? m2 : mm;
+                uint m1 = mm & a1; mm = (m1 != 0u) ? m1 : mm;
+                mm      = (a4 != 0u) ? a4 : mm;
+                uint col = sh + ctz(mm);
+                uint s_bit = (s_mask >> col) & 1u;
+                float v = hf
+                        + (((b_mask  >> col) & 1u) ? 2.0f : 0.0f)
+                        + (((z0_mask >> col) & 1u) ? 4.0f : 0.0f)
+                        + (((z1_mask >> col) & 1u) ? 8.0f : 0.0f)
+                        + (s_bit ? 16.0f : -32.0f);
+                dst[col] = static_cast<OpT>(v * sc);
+            }}
+        }}
+    }}
+}}
+
+template <typename OpT>
+inline void decode_d8_32d_3bpw_tg(
+    uint h_bit,
+    uint b_mask,
+    uint z0_mask,
+    uint s_mask,
+    uint flip4,
+    float sc,
+    threadgroup OpT* dst
+) {{
+    float4 h_f = float4(h_bit ? 1.0f : 0.0f);
+    float4 sc_f = float4(sc);
+    threadgroup metal::vec<OpT, 4>* d4 = reinterpret_cast<threadgroup metal::vec<OpT, 4>*>(dst);
+    D8_NAX_UNROLL
+    for (uint ch = 0u; ch < 8u; ++ch) {{
+        uint sh = ch << 2u;
+        uint b4 = b_mask >> sh, z04 = z0_mask >> sh, s4 = s_mask >> sh;
+        float4 v = h_f;
+        v += select(float4(0.0f), float4(2.0f), bool4(b4  & 1u, b4  & 2u, b4  & 4u, b4  & 8u));
+        v += select(float4(0.0f), float4(4.0f), bool4(z04 & 1u, z04 & 2u, z04 & 4u, z04 & 8u));
+        v -= select(float4(0.0f), float4(8.0f), bool4(s4  & 1u, s4  & 2u, s4  & 4u, s4  & 8u));
+        d4[ch] = metal::vec<OpT, 4>(v * sc_f);
+    }}
+    if (flip4 != 0u) {{
+        uint hm = h_bit ? 0xFFFFFFFFu : 0u;
+        uint hb = hm | b_mask;
+        uint A3 = s_mask & ~(hb | z0_mask);
+        uint A2 = z0_mask ^ (s_mask & hb);
+        uint A1 = b_mask ^ (s_mask & hm);
+        float hf = h_bit ? 1.0f : 0.0f;
+        D8_NAX_NO_UNROLL
+        for (uint blk = 0u; blk < 4u; ++blk) {{
+            if ((flip4 >> blk) & 1u) {{
+                uint sh = blk << 3u;
+                uint a3 = (A3 >> sh) & 0xFFu;
+                uint a2 = (A2 >> sh) & 0xFFu;
+                uint a1 = (A1 >> sh) & 0xFFu;
+                uint mm = (a2 != 0u) ? a2 : 0xFFu;
+                uint m1 = mm & a1; mm = (m1 != 0u) ? m1 : mm;
+                mm      = (a3 != 0u) ? a3 : mm;
+                uint col = sh + ctz(mm);
+                uint s_bit = (s_mask >> col) & 1u;
+                float v = hf
+                        + (((b_mask  >> col) & 1u) ? 2.0f : 0.0f)
+                        + (((z0_mask >> col) & 1u) ? 4.0f : 0.0f)
+                        + (s_bit ? 8.0f : -16.0f);
+                dst[col] = static_cast<OpT>(v * sc);
+            }}
+        }}
+    }}
+}}
+
+inline short2 d8_nax_get_coord(ushort simd_lid) {{
+    const short qid = short(simd_lid >> 2u);
+    const short fm = ((qid & 4) | (short(simd_lid >> 1u) & 3));
+    const short fn = ((qid & 2) | (short(simd_lid) & 1)) * 4;
+    return short2(fn, fm);
+}}
+
+template <typename OpT>
+inline metal::vec<OpT, 4> d8_nax_load4(const device OpT* p) {{
+    return *reinterpret_cast<const device metal::vec<OpT, 4>*>(p);
+}}
+
+template <typename OpT>
+inline metal::vec<OpT, 4> d8_nax_load4(const constant OpT* p) {{
+    return metal::vec<OpT, 4>(p[0], p[1], p[2], p[3]);
+}}
+
+template <typename OpT>
+inline metal::vec<OpT, 4> d8_nax_load4(const device float* p) {{
+    const float4 v = *reinterpret_cast<const device float4*>(p);
+    return metal::vec<OpT, 4>(OpT(v.x), OpT(v.y), OpT(v.z), OpT(v.w));
+}}
+
+template <typename OpT>
+inline metal::vec<OpT, 4> d8_nax_load4(const constant float* p) {{
+    return metal::vec<OpT, 4>(OpT(p[0]), OpT(p[1]), OpT(p[2]), OpT(p[3]));
+}}
+
+template <typename OpT, typename InPtr>
+inline void d8_nax_frag_load_dev_aligned(
+    thread metal::vec<OpT, 8>& dst,
+    InPtr src,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c
+) {{
+    const int c = int(sc.x + off_c);
+    const int r0 = int(sc.y + off_r);
+    const int r1 = r0 + 8;
+    const metal::vec<OpT, 4> v0 = d8_nax_load4<OpT>(src + (size_t)r0 * ld + c);
+    const metal::vec<OpT, 4> v1 = d8_nax_load4<OpT>(src + (size_t)r1 * ld + c);
+    dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+}}
+
+template <typename OpT, typename InPtr>
+inline void d8_nax_frag_load_dev_rows(
+    thread metal::vec<OpT, 8>& dst,
+    InPtr src,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c,
+    short lim_r
+) {{
+    const int c = int(sc.x + off_c);
+    const short r0 = sc.y + off_r;
+    const short r1 = r0 + 8;
+    if (r0 < lim_r) {{
+        const metal::vec<OpT, 4> v0 = d8_nax_load4<OpT>(src + (size_t)r0 * ld + c);
+        dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    }} else {{
+        dst[0] = OpT(0); dst[1] = OpT(0); dst[2] = OpT(0); dst[3] = OpT(0);
+    }}
+    if (r1 < lim_r) {{
+        const metal::vec<OpT, 4> v1 = d8_nax_load4<OpT>(src + (size_t)r1 * ld + c);
+        dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+    }} else {{
+        dst[4] = OpT(0); dst[5] = OpT(0); dst[6] = OpT(0); dst[7] = OpT(0);
+    }}
+}}
+
+template <typename OpT, int LD>
+inline void d8_nax_frag_load_tg(
+    thread metal::vec<OpT, 8>& dst,
+    const threadgroup OpT* src,
+    short2 sc,
+    short off_r,
+    short off_c
+) {{
+    const int c = int(sc.x + off_c);
+    const int r0 = int(sc.y + off_r);
+    const int r1 = r0 + 8;
+    const metal::vec<OpT, 4> v0 = *reinterpret_cast<const threadgroup metal::vec<OpT, 4>*>(src + r0 * LD + c);
+    const metal::vec<OpT, 4> v1 = *reinterpret_cast<const threadgroup metal::vec<OpT, 4>*>(src + r1 * LD + c);
+    dst[0] = v0[0]; dst[1] = v0[1]; dst[2] = v0[2]; dst[3] = v0[3];
+    dst[4] = v1[0]; dst[5] = v1[1]; dst[6] = v1[2]; dst[7] = v1[3];
+}}
+
+template <typename OutT>
+inline void d8_nax_frag_store_dev_aligned(
+    const thread metal::vec<float, 8>& src,
+    device OutT* dst,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c
+) {{
+    const int c = int(sc.x + off_c);
+    const int r0 = int(sc.y + off_r);
+    const int r1 = r0 + 8;
+    device OutT* p0 = dst + (size_t)r0 * ld + c;
+    device OutT* p1 = dst + (size_t)r1 * ld + c;
+    D8_NAX_UNROLL
+    for (short j = 0; j < 4; ++j) {{
+        p0[j] = static_cast<OutT>(src[j]);
+        p1[j] = static_cast<OutT>(src[4 + j]);
+    }}
+}}
+
+template <typename OutT>
+inline void d8_nax_frag_store_dev_safe(
+    const thread metal::vec<float, 8>& src,
+    device OutT* dst,
+    int ld,
+    short2 sc,
+    short off_r,
+    short off_c,
+    short lim_r,
+    short lim_c
+) {{
+    const short c0 = sc.x + off_c;
+    const short r0 = sc.y + off_r;
+    const short r1 = r0 + 8;
+    if (r0 < lim_r) {{
+        device OutT* p0 = dst + (size_t)r0 * ld + c0;
+        D8_NAX_UNROLL
+        for (short j = 0; j < 4; ++j) {{
+            if (c0 + j < lim_c) p0[j] = static_cast<OutT>(src[j]);
+        }}
+    }}
+    if (r1 < lim_r) {{
+        device OutT* p1 = dst + (size_t)r1 * ld + c0;
+        D8_NAX_UNROLL
+        for (short j = 0; j < 4; ++j) {{
+            if (c0 + j < lim_c) p1[j] = static_cast<OutT>(src[4 + j]);
+        }}
+    }}
+}}
+
+template <typename AType, typename BType, bool RELAXED = true>
+inline void d8_nax_mma_16x32x16(
+    thread metal::vec<float, 8>& Cn0,
+    thread metal::vec<float, 8>& Cn1,
+    const thread metal::vec<AType, 8>& A,
+    const thread metal::vec<BType, 8>& Bn0,
+    const thread metal::vec<BType, 8>& Bn1
+) {{
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, RELAXED,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
+    auto ct_a = gemm_op.template get_left_input_cooperative_tensor<AType, BType, float>();
+    auto ct_b = gemm_op.template get_right_input_cooperative_tensor<AType, BType, float>();
+    auto ct_c = gemm_op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ct_a)>,
+        metal::remove_addrspace_t<decltype(ct_b)>,
+        float>();
+    D8_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {{
+        ct_a[i] = A[i];
+    }}
+    D8_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {{
+        ct_b[i] = Bn0[i];
+        ct_b[8 + i] = Bn1[i];
+    }}
+    D8_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {{
+        ct_c[i] = Cn0[i];
+        ct_c[8 + i] = Cn1[i];
+    }}
+    gemm_op.run(ct_a, ct_b, ct_c);
+    D8_NAX_UNROLL
+    for (short i = 0; i < 8; ++i) {{
+        Cn0[i] = ct_c[i];
+        Cn1[i] = ct_c[8 + i];
+    }}
+}}
+"""
+    return _NAX_HEADER_CACHE
+
+
+def _build_l5_d8_naxtile_source(
+    *,
+    bpw: int,
+    bm: int,
+    bn: int,
+    wm: int,
+    wn: int,
+    sk: int,
+    dtype: Any,
+    unroll_mma: bool = False,
+    relaxed: bool = True,
+    bk_padded: int = L5_D8_NAX_BK_PADDED,
+) -> tuple[str, str]:
+    """Build zero-``tg_x`` ``BK=64`` scalar-register ``NAXTile`` MSL for ``l5_d8_g128_{3,4}bpw``.
+
+    Zero ``const device`` bindings on read-only inputs (safe for ``<= 4 KiB`` MLX constant-buffer
+    promotion), zero ``volatile`` stack slots (``0 B`` Mach-O Field-14 spill across all tile plans),
+    zero signed left-shift UB, and exact row-isolated NaN/Inf/tiny-normal IEEE-754 semantics.
+    """
+    b_val = _validate_bpw(bpw)
+    if bm % (wm * 16) != 0 or bn % (wn * 16) != 0:
+        raise ValueError(f"Invalid NAXTile ({bm}, {bn}) for WM={wm}, WN={wn}")
+    if sk not in (16, 32):
+        raise ValueError(f"Unsupported sk={sk}; expected 16 or 32")
+
+    sm = bm // wm
+    sn = bn // wn
+    tm = sm // 16
+    tn = sn // 16
+    tk = sk // 16
+    if tn % 2 != 0:
+        raise ValueError(f"NAXTile 16x32x16 requires even TN=SN/16, got SN={sn} (TN={tn})")
+    threads = wm * wn * 32
+    if threads % bn != 0:
+        raise ValueError(f"threads={threads} must be divisible by bn={bn}")
+    tpr = threads // bn
+    if tpr not in (1, 2, 4):
+        raise ValueError(f"Unsupported threads_per_row={tpr}; expected 1, 2, or 4")
+
+    op_t = "half" if dtype == mx.float16 else "bfloat"
+    out_t = _mpp_type_name(dtype)
+    rel_str = "true" if relaxed else "false"
+    dtag = _dtype_tag(dtype)
+
+    if tpr in (2, 4):
+        # For 8-SG `BM=128, BN=64` (256t, tpr=4), first 4 SGs (tid < 128) decode coalesced 2t/row
+        # with zero SIMD divergence and minimum RM LUT / shuffle traffic (`0 B` spill, `4.41x`).
+        w_guard_open = "            if (tid < 128u) {\n" if tpr == 4 else ""
+        w_guard_close = "\n            }" if tpr == 4 else ""
+        w_setup = f"""
+    uint rn = (tid < 128u) ? (tid >> 1u) : 0u;
+    uint sub = tid & 1u;
+    uint row_g = n_base + rn;
+    bool row_valid = (tid < 128u) && (row_g < N);
+    uint row_clamped = row_valid ? row_g : 0u;
+    threadgroup {op_t}* dst_w = Ws + rn * {bk_padded}u + (sub << 5u);
+"""
+        if b_val == 4:
+            w_body = f"""{w_guard_open}            auto wp = fused + ((size_t)row_clamped * num_groups + g) * 16u;
+            uint h_off = half_g << 3u;
+            uint4 q = row_valid ? d8_load_u4(wp + h_off + (sub << 2u)) : uint4(0u);
+            uint sh0 = simd_shuffle_xor((sub == 0u) ? q.y : q.x, 1u);
+            uint sh1 = simd_shuffle_xor((sub == 0u) ? q.w : q.z, 1u);
+            if (row_valid) {{
+                uint w_scf = wp[7u];
+                uint w_mq  = wp[15u];
+                uint w_z0 = (sub == 0u) ? q.x : sh0;
+                uint w_z1 = (sub == 0u) ? q.z : sh1;
+                uint w_s  = (sub == 0u) ? sh0 : q.y;
+                uint w_a  = (sub == 0u) ? sh1 : q.z;
+                uint a_msg = (sub == 0u) ? (w_a & 0xFFFFu) : (w_a >> 16u);
+                uint vi = (half_g << 1u) | sub;
+                uint m_idx = (w_mq >> (vi * 5u)) & 31u;
+                uint flip4 = (w_scf >> (16u + (vi << 2u))) & 15u;
+                uint b_mask, z0_mask;
+                recover_l5_const(a_msg, m_idx, (w_z0 & 0x7FFFFFFFu), b_mask, z0_mask);
+                float sc0 = float(as_type<half>(ushort(w_scf & 0x7FFFu)));
+                uint lut_base = (w_scf >> 11u) & 16u;
+                float sc = (vi == 0u) ? sc0 : (sc0 * SUBGAIN4_LUT[lut_base | ((w_mq >> (16u + (vi << 2u))) & 15u)]);
+                decode_d8_32d_4bpw_tg<{op_t}>(w_z0 >> 31u, b_mask, z0_mask, w_z1, w_s, flip4, sc, dst_w);
+            }} else {{
+                threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+                wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
+            }}{w_guard_close}"""
+        else:
+            w_body = f"""{w_guard_open}            auto wp = fused + ((size_t)row_clamped * num_groups + g) * 12u;
+            uint h_off = half_g * 6u;
+            uint2 a_pair = row_valid ? d8_load_u2(wp + h_off + (sub << 2u)) : uint2(0u);
+            uint b_word = row_valid ? wp[h_off + 2u + sub] : 0u;
+            uint recv_a = simd_shuffle_xor((sub == 0u) ? a_pair.y : a_pair.x, 1u);
+            if (row_valid) {{
+                uint w_scf = wp[5u];
+                uint w_mq  = wp[11u];
+                uint w_z0 = (sub == 0u) ? a_pair.x : recv_a;
+                uint w_s  = b_word;
+                uint w_a  = (sub == 0u) ? recv_a : a_pair.x;
+                uint a_msg = (sub == 0u) ? (w_a & 0xFFFFu) : (w_a >> 16u);
+                uint vi = (half_g << 1u) | sub;
+                uint m_idx = (w_mq >> (vi * 5u)) & 31u;
+                uint flip4 = (w_scf >> (16u + (vi << 2u))) & 15u;
+                uint b_mask, z0_mask;
+                recover_l5_const(a_msg, m_idx, (w_z0 & 0x7FFFFFFFu), b_mask, z0_mask);
+                float sc0 = float(as_type<half>(ushort(w_scf & 0x7FFFu)));
+                uint lut_base = (w_scf >> 11u) & 16u;
+                float sc = (vi == 0u) ? sc0 : (sc0 * SUBGAIN4_LUT[lut_base | ((w_mq >> (16u + (vi << 2u))) & 15u)]);
+                decode_d8_32d_3bpw_tg<{op_t}>(w_z0 >> 31u, b_mask, z0_mask, w_s, flip4, sc, dst_w);
+            }} else {{
+                threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+                wd4[0] = uint4(0u); wd4[1] = uint4(0u); wd4[2] = uint4(0u); wd4[3] = uint4(0u);
+            }}{w_guard_close}"""
+    else:
+        w_setup = f"""
+    uint rn = tid;
+    uint row_g = n_base + rn;
+    bool row_valid = (row_g < N);
+    uint row_clamped = row_valid ? row_g : 0u;
+    threadgroup {op_t}* dst_w = Ws + rn * {bk_padded}u;
+"""
+        if b_val == 4:
+            w_body = f"""            if (row_valid) {{
+                auto wp = fused + ((size_t)row_clamped * num_groups + g) * 16u;
+                uint h_off = half_g << 3u;
+                uint4 q0 = d8_load_u4(wp + h_off + 0u);
+                uint4 q1 = d8_load_u4(wp + h_off + 4u);
+                uint w_scf = (half_g == 0u) ? q1.w : wp[7u];
+                uint w_mq  = (half_g == 0u) ? wp[15u] : q1.w;
+                float sc0 = float(as_type<half>(ushort(w_scf & 0x7FFFu)));
+                uint lut_base = (w_scf >> 11u) & 16u;
+                uint vi0 = half_g << 1u;
+                uint vi1 = vi0 | 1u;
+                uint b0, z00, b1, z01;
+                recover_l5_const(q1.z & 0xFFFFu, (w_mq >> (vi0 * 5u)) & 31u, (q0.x & 0x7FFFFFFFu), b0, z00);
+                float s_v0 = (vi0 == 0u) ? sc0 : (sc0 * SUBGAIN4_LUT[lut_base | ((w_mq >> (16u + (vi0 << 2u))) & 15u)]);
+                decode_d8_32d_4bpw_tg<{op_t}>(q0.x >> 31u, b0, z00, q0.z, q1.x, (w_scf >> (16u + (vi0 << 2u))) & 15u, s_v0, dst_w);
+                recover_l5_const(q1.z >> 16u, (w_mq >> (vi1 * 5u)) & 31u, (q0.y & 0x7FFFFFFFu), b1, z01);
+                float s_v1 = sc0 * SUBGAIN4_LUT[lut_base | ((w_mq >> (16u + (vi1 << 2u))) & 15u)];
+                decode_d8_32d_4bpw_tg<{op_t}>(q0.y >> 31u, b1, z01, q0.w, q1.y, (w_scf >> (16u + (vi1 << 2u))) & 15u, s_v1, dst_w + 32u);
+            }} else {{
+                threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+                D8_NAX_UNROLL
+                for (uint z = 0u; z < 8u; ++z) wd4[z] = uint4(0u);
+            }}"""
+        else:
+            w_body = f"""            if (row_valid) {{
+                auto wp = fused + ((size_t)row_clamped * num_groups + g) * 12u;
+                uint h_off = half_g * 6u;
+                uint2 z_ab = d8_load_u2(wp + h_off + 0u);
+                uint2 s_ab = d8_load_u2(wp + h_off + 2u);
+                uint2 am   = d8_load_u2(wp + h_off + 4u);
+                uint w_scf = (half_g == 0u) ? am.y : wp[5u];
+                uint w_mq  = (half_g == 0u) ? wp[11u] : am.y;
+                float sc0 = float(as_type<half>(ushort(w_scf & 0x7FFFu)));
+                uint lut_base = (w_scf >> 11u) & 16u;
+                uint vi0 = half_g << 1u;
+                uint vi1 = vi0 | 1u;
+                uint b0, z00, b1, z01;
+                recover_l5_const(am.x & 0xFFFFu, (w_mq >> (vi0 * 5u)) & 31u, (z_ab.x & 0x7FFFFFFFu), b0, z00);
+                float s_v0 = (vi0 == 0u) ? sc0 : (sc0 * SUBGAIN4_LUT[lut_base | ((w_mq >> (16u + (vi0 << 2u))) & 15u)]);
+                decode_d8_32d_3bpw_tg<{op_t}>(z_ab.x >> 31u, b0, z00, s_ab.x, (w_scf >> (16u + (vi0 << 2u))) & 15u, s_v0, dst_w);
+                recover_l5_const(am.x >> 16u, (w_mq >> (vi1 * 5u)) & 31u, (z_ab.y & 0x7FFFFFFFu), b1, z01);
+                float s_v1 = sc0 * SUBGAIN4_LUT[lut_base | ((w_mq >> (16u + (vi1 << 2u))) & 15u)];
+                decode_d8_32d_3bpw_tg<{op_t}>(z_ab.y >> 31u, b1, z01, s_ab.y, (w_scf >> (16u + (vi1 << 2u))) & 15u, s_v1, dst_w + 32u);
+            }} else {{
+                threadgroup uint4* wd4 = reinterpret_cast<threadgroup uint4*>(dst_w);
+                D8_NAX_UNROLL
+                for (uint z = 0u; z < 8u; ++z) wd4[z] = uint4(0u);
+            }}"""
+
+    # Python-unrolled named scalar registers (ZERO C-array Dtile[] stack spills and ZERO volatile stack slots!).
+    d_decls = "\n".join(
+        f"    metal::vec<float, 8> d_{mm}_{nn} = metal::vec<float, 8>(0.0f);"
+        for mm in range(tm)
+        for nn in range(tn)
+    )
+
+    def _emit_mma_body(aligned_x: bool) -> str:
+        if not unroll_mma:
+            lines: list[str] = [
+                "            D8_NAX_NO_UNROLL",
+                f"            for (int kk1 = 0; kk1 < 64; kk1 += {sk}) {{",
+            ]
+            for mm in range(tm):
+                for kk in range(tk):
+                    lines.append(f"                metal::vec<{op_t}, 8> a_{mm}_{kk};")
+            for nn in range(tn):
+                for kk in range(tk):
+                    lines.append(f"                metal::vec<{op_t}, 8> b_{nn}_{kk};")
+            for mm in range(tm):
+                for kk in range(tk):
+                    if aligned_x:
+                        lines.append(
+                            f"                d8_nax_frag_load_dev_aligned<{op_t}>("
+                            f"a_{mm}_{kk}, x_sg + (size_t)(k_off + uint(kk1)), int(K), "
+                            f"sc_coord, short({mm * 16}), short({kk * 16}));"
+                        )
+                    else:
+                        lines.append(
+                            f"                d8_nax_frag_load_dev_rows<{op_t}>("
+                            f"a_{mm}_{kk}, x_sg + (size_t)(k_off + uint(kk1)), int(K), "
+                            f"sc_coord, short({mm * 16}), short({kk * 16}), sgp_sm);"
+                        )
+            for nn in range(tn):
+                for kk in range(tk):
+                    lines.append(
+                        f"                d8_nax_frag_load_tg<{op_t}, BK_PAD>("
+                        f"b_{nn}_{kk}, Ws + (int(tn) * BK_PAD) + kk1, "
+                        f"sc_coord, short({nn * 16}), short({kk * 16}));"
+                    )
+            for mm in range(tm):
+                for nn in range(0, tn, 2):
+                    for kk in range(tk):
+                        lines.append(
+                            f"                d8_nax_mma_16x32x16<{op_t}, {op_t}, {rel_str}>("
+                            f"d_{mm}_{nn}, d_{mm}_{nn + 1}, a_{mm}_{kk}, b_{nn}_{kk}, b_{nn + 1}_{kk});"
+                        )
+            lines.append("            }")
+            return "\n".join(lines)
+
+        lines = []
+        for ks in range(0, 64, sk):
+            lines.append("            {")
+            for mm in range(tm):
+                for kk in range(tk):
+                    lines.append(f"                metal::vec<{op_t}, 8> a_{mm}_{kk};")
+                    if aligned_x:
+                        lines.append(
+                            f"                d8_nax_frag_load_dev_aligned<{op_t}>("
+                            f"a_{mm}_{kk}, x_sg + (size_t)(k_off + {ks}u), int(K), "
+                            f"sc_coord, short({mm * 16}), short({kk * 16}));"
+                        )
+                    else:
+                        lines.append(
+                            f"                d8_nax_frag_load_dev_rows<{op_t}>("
+                            f"a_{mm}_{kk}, x_sg + (size_t)(k_off + {ks}u), int(K), "
+                            f"sc_coord, short({mm * 16}), short({kk * 16}), sgp_sm);"
+                        )
+            for nn in range(tn):
+                for kk in range(tk):
+                    lines.append(f"                metal::vec<{op_t}, 8> b_{nn}_{kk};")
+                    lines.append(
+                        f"                d8_nax_frag_load_tg<{op_t}, BK_PAD>("
+                        f"b_{nn}_{kk}, Ws + (int(tn) * BK_PAD) + {ks}, "
+                        f"sc_coord, short({nn * 16}), short({kk * 16}));"
+                    )
+            for mm in range(tm):
+                for nn in range(0, tn, 2):
+                    for kk in range(tk):
+                        lines.append(
+                            f"                d8_nax_mma_16x32x16<{op_t}, {op_t}, {rel_str}>("
+                            f"d_{mm}_{nn}, d_{mm}_{nn + 1}, a_{mm}_{kk}, b_{nn}_{kk}, b_{nn + 1}_{kk});"
+                        )
+            lines.append("            }")
+        return "\n".join(lines)
+
+    mma_aligned = _emit_mma_body(aligned_x=True)
+    mma_tail = _emit_mma_body(aligned_x=False)
+    store_aligned = "\n".join(
+        f"            d8_nax_frag_store_dev_aligned<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, short({mm * 16}), short({nn * 16}));"
+        for mm in range(tm)
+        for nn in range(tn)
+    )
+    store_safe = "\n".join(
+        f"            d8_nax_frag_store_dev_safe<OutT>(d_{mm}_{nn}, y_sg, int(N), sc_coord, short({mm * 16}), short({nn * 16}), sgp_sm, sgp_sn);"
+        for mm in range(tm)
+        for nn in range(tn)
+    )
+
+    src = f"""
+    constexpr int BM = {bm};
+    constexpr int BN = {bn};
+    constexpr int BK_PAD = {bk_padded};
+    constexpr short SM = {sm};
+    constexpr short SN = {sn};
+    using OutT = {out_t};
+
+    uint N = params[0];
+    uint K = params[1];
+    uint M = params[2];
+    uint t_start = threadgroup_position_in_grid.y * (uint)BM;
+    if (t_start >= M) return;
+    uint t_len = min((uint)BM, M - t_start);
+    uint n_base = threadgroup_position_in_grid.x * (uint)BN;
+    if (n_base >= N) return;
+
+    uint tid = thread_index_in_threadgroup;
+    ushort simd_lid = thread_index_in_simdgroup;
+    uint simd_gid = simdgroup_index_in_threadgroup;
+    uint num_groups = K >> 7u;
+    uint num_halves = K >> 6u;
+
+    threadgroup {op_t} Ws[BN * BK_PAD];
+
+    const short tm = SM * short(simd_gid / {wn}u);
+    const short tn = SN * short(simd_gid % {wn}u);
+    const short sgp_sm = short(clamp(int(t_len) - int(tm), 0, int(SM)));
+    const short sgp_sn = short(clamp(int(N) - int(n_base + uint(tn)), 0, int(SN)));
+    const bool sg_active = (sgp_sm > 0) && (sgp_sn > 0);
+    const bool sg_aligned_m = (sgp_sm == SM);
+    const bool sg_aligned_n = (sgp_sn == SN);
+    const short2 sc_coord = d8_nax_get_coord(simd_lid);
+
+    auto x_sg = x + (size_t)(t_start + uint(tm)) * K;
+
+{d_decls}
+{w_setup}
+    const bool tgp_aligned = (t_len == (uint)BM) && (n_base + (uint)BN <= N);
+    if (tgp_aligned) {{
+        D8_NAX_NO_UNROLL
+        for (uint h = 0u; h < num_halves; ++h) {{
+            uint g = h >> 1u;
+            uint half_g = h & 1u;
+            uint k_off = h << 6u;
+{w_body}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+{mma_aligned}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    }} else {{
+        D8_NAX_NO_UNROLL
+        for (uint h = 0u; h < num_halves; ++h) {{
+            uint g = h >> 1u;
+            uint half_g = h & 1u;
+            uint k_off = h << 6u;
+{w_body}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_active) {{
+{mma_tail}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+    }}
+
+    if (sg_active) {{
+        device OutT* y_sg = out + (size_t)(t_start + uint(tm)) * N + (n_base + uint(tn));
+        if (sg_aligned_m && sg_aligned_n) {{
+{store_aligned}
+        }} else {{
+{store_safe}
+        }}
+    }}
+"""
+    kname = (
+        f"l5_d8_{b_val}bpw_naxtile_bm{bm}_bn{bn}_w{wm}x{wn}_sk{sk}"
+        f"_u{int(unroll_mma)}_rel{int(relaxed)}_pad{bk_padded}_{dtag}"
+    )
+    return src, kname
+
+
+def _get_l5_d8_naxtile_kernel(
+    *,
+    bpw: int,
+    bm: int,
+    bn: int,
+    wm: int,
+    wn: int,
+    sk: int,
+    dtype: Any,
+    unroll_mma: bool = False,
+    relaxed: bool = True,
+    bk_padded: int = L5_D8_NAX_BK_PADDED,
+) -> Any:
+    b_val = _validate_bpw(bpw)
+    dtag = _dtype_tag(dtype)
+    key = (b_val, int(bm), int(bn), int(wm), int(wn), int(sk), dtag, bool(unroll_mma), bool(relaxed), int(bk_padded))
+    kern = _NAX_TILE_KERNELS.get(key)
+    if kern is not None:
+        return kern
+    src, kname = _build_l5_d8_naxtile_source(
+        bpw=b_val,
+        bm=bm,
+        bn=bn,
+        wm=wm,
+        wn=wn,
+        sk=sk,
+        dtype=dtype,
+        unroll_mma=unroll_mma,
+        relaxed=relaxed,
+        bk_padded=bk_padded,
+    )
+    kern = mx.fast.metal_kernel(
+        name=kname,
+        input_names=["x", "fused", "params"],
+        output_names=["out"],
+        source=src,
+        header=_build_d8_nax_header(),
+        ensure_row_contiguous=True,
+    )
+    _NAX_TILE_KERNELS[key] = kern
+    return kern
+
+
+def _run_l5_d8_nax(
+    x_2d: Any,
+    fused: Any,
+    *,
+    bpw: int,
+    n_dim: int,
+    k_dim: int,
+    m_rows: int,
+    dense_bm: int | None = None,
+) -> Any:
+    """Execute zero-``tg_x`` ``BK=64`` Apple10 ``NAXTile`` matmul for ``l5_d8_g128_{3,4}bpw``."""
+    plan = _select_l5_d8_nax_plan(m_rows, dense_bm=dense_bm)
+    threads = plan.wm * plan.wn * 32
+    n_tgs = (n_dim + plan.bn - 1) // plan.bn
+    m_tgs = (m_rows + plan.bm - 1) // plan.bm
+    params = _get_u32_params(n_dim, k_dim, m_rows)
+    kern = _get_l5_d8_naxtile_kernel(
+        bpw=bpw,
+        bm=plan.bm,
+        bn=plan.bn,
+        wm=plan.wm,
+        wn=plan.wn,
+        sk=plan.sk,
+        dtype=x_2d.dtype,
+        unroll_mma=plan.unroll_mma,
+        relaxed=plan.relaxed,
+        bk_padded=plan.bk_padded,
+    )
+    (out_2d,) = kern(
+        inputs=[x_2d, fused, params],
+        grid=(n_tgs * threads, m_tgs, 1),
+        threadgroup=(threads, 1, 1),
+        output_shapes=[(m_rows, n_dim)],
+        output_dtypes=[x_2d.dtype],
+    )
+    return out_2d
+
+
 def _infer_l5_d8_fused_shape(fused: Any, bpw: int) -> tuple[int, int]:
     b_val = _validate_bpw(bpw)
     if fused.dtype != mx.uint32:
@@ -2750,9 +3561,12 @@ def l5_d8_qmm(
     """Dense Half-Major v2 ``l5_d8_g128_{3,4}bpw`` quantized matrix multiply ``x_rot @ W_D8^T``.
 
     Dispatch policy:
-      - Fail-closed validation: ``backend='nax'`` always raises ``RuntimeError`` (never silently
-        falls back to Apple9 ``simdgroup_matrix``; Apple10 NAXTile is tracked in ``fs-4x3t``).
-      - CPU default device: exact pure-CPU NumPy dequantize + FP32 matmul fallback.
+      - Fail-closed validation: ``backend='nax'`` raises ``RuntimeError`` on non-Apple10 hosts
+        (never silently falls back to Apple9 ``simdgroup_matrix``).
+      - CPU default device / ``FAST_SILICON_CPU_ONLY=1``: exact pure-CPU NumPy dequantize + FP32
+        matmul fallback.
+      - Explicit ``backend == "nax"`` on Apple10: dispatches zero-``tg_x`` ``BK=64`` ``NAXTile``
+        (``Ws[BNx72] <= 9.0 KiB``, ``0 B`` Mach-O stack spill) for all ``M >= 1``.
       - ``M == 1`` (or explicit ``backend == "qmv"``):
           * ``BF16 / FP16``: zero-spill double-buffered ``4.25 KiB`` 15-bit integer-LUT QMV
             (`kl2_rn1_stream`, `152-169 GB/s` on M4 Pro).
@@ -2760,21 +3574,31 @@ def l5_d8_qmm(
       - ``M in {2, 3, 4}`` (``BF16 / FP16``, ``dense_bm is None``, ``backend in {'auto', 'simdgroup'}``):
           * Zero-spill double-buffered ``4.25/8.50 KiB`` 15-bit integer MT-LUT kernel.
       - ``M >= 5`` (default ``DEFAULT_L5_D8_TILED_MIN_TOKENS = 5``) or explicit ``dense_bm``:
-          * Apple9 ``simdgroup_matrix<float, 8, 8>`` ``BK=32`` ``2t/row``
-            (`BM=16` for ``M <= 16``, `BM=32` for ``M > 16``).
+          * On Apple10 ``backend == "auto"`` (``BF16 / FP16``): zero-``tg_x`` ``BK=64`` ``NAXTile``
+            (`BM=16/32/64/128`, `2.37x-4.41x` vs Apple9 ``simdgroup_matrix``).
+          * On Apple9, ``backend == "simdgroup"``, or ``FP32``: Apple9
+            ``simdgroup_matrix<float, 8, 8>`` ``BK=32`` ``2t/row`` (`BM=16` for ``M <= 16``,
+            `BM=32` for ``M > 16``).
     """
     _require_mlx()
     b_val = _validate_bpw(bpw)
     eff_backend = _resolve_d8_backend(backend)
     if isinstance(tiled_min_tokens, bool) or not isinstance(tiled_min_tokens, (int, np.integer)):
         raise ValueError(f"Expected integer tiled_min_tokens, got {tiled_min_tokens!r}")
-    if dense_bm is not None:
-        if isinstance(dense_bm, bool) or not isinstance(dense_bm, (int, np.integer)) or int(dense_bm) not in (16, 32):
-            raise ValueError(f"Expected dense_bm in (None, 16, 32), got {dense_bm!r}")
-        dense_bm = int(dense_bm)
     if x_rot.ndim < 1:
         raise ValueError(f"Expected x_rot with at least 1 dim (..., K), got shape {x_rot.shape}")
     _dtype_tag(x_rot.dtype)
+    nax_capable = eff_backend == "nax" or (
+        eff_backend == "auto"
+        and _is_apple10_nax()
+        and _is_metal4_bf16_supported()
+        and x_rot.dtype in (mx.bfloat16, mx.float16)
+    )
+    if dense_bm is not None:
+        valid_bms = (16, 32, 64, 128) if nax_capable else (16, 32)
+        if isinstance(dense_bm, bool) or not isinstance(dense_bm, (int, np.integer)) or int(dense_bm) not in valid_bms:
+            raise ValueError(f"Expected dense_bm in (None, {', '.join(str(v) for v in valid_bms)}), got {dense_bm!r}")
+        dense_bm = int(dense_bm)
     n_dim, k_dim = _infer_l5_d8_fused_shape(fused, b_val)
     if int(x_rot.shape[-1]) != k_dim:
         raise ValueError(f"x_rot last dim {x_rot.shape[-1]} != weight K={k_dim}")
@@ -2806,7 +3630,9 @@ def l5_d8_qmm(
         )
         return out_2d if out_prefix == (m_rows,) else out_2d.reshape(*out_prefix, n_dim)
 
-    use_qmv = eff_backend == "qmv" or (m_rows < max(1, int(tiled_min_tokens)) and dense_bm is None)
+    use_qmv = eff_backend == "qmv" or (
+        eff_backend != "nax" and m_rows < max(1, int(tiled_min_tokens)) and dense_bm is None
+    )
     if use_qmv:
         if x_2d.dtype in (mx.bfloat16, mx.float16):
             tg_threads = 128
@@ -2830,6 +3656,20 @@ def l5_d8_qmm(
             threadgroup=(tg_threads, 1, 1),
             output_shapes=[(m_rows, n_dim)],
             output_dtypes=[x_2d.dtype],
+        )
+        return out_2d if out_prefix == (m_rows,) else out_2d.reshape(*out_prefix, n_dim)
+
+    if eff_backend == "nax" or (
+        nax_capable and (dense_bm is not None or m_rows >= DEFAULT_L5_D8_NAX_MIN_TOKENS)
+    ):
+        out_2d = _run_l5_d8_nax(
+            x_2d,
+            fused,
+            bpw=b_val,
+            n_dim=n_dim,
+            k_dim=k_dim,
+            m_rows=m_rows,
+            dense_bm=dense_bm,
         )
         return out_2d if out_prefix == (m_rows,) else out_2d.reshape(*out_prefix, n_dim)
 

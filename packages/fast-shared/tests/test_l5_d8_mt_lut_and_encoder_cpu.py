@@ -179,6 +179,7 @@ def test_l5_d8_cpu_only_env_and_rht_fallback(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr(d8, "_quantize_l5_d8_gpu_chunk", _forbid)
     monkeypatch.setattr(d8, "_run_l5_d8_mt_lut", _forbid)
+    monkeypatch.setattr(d8, "_run_l5_d8_nax", _forbid)
     monkeypatch.setattr(d8, "_get_l5_d8_lut_qmv_kernel", _forbid)
     monkeypatch.setattr(d8, "_get_l5_d8_mma_kernel", _forbid)
     import fast_shared.l5_metal as l5_metal
@@ -218,6 +219,7 @@ def test_l5_d8_qmm_empty_n_dim_zero_no_metal_dispatch(monkeypatch: pytest.Monkey
         raise AssertionError("Kernel must not be dispatched when N == 0")
 
     monkeypatch.setattr(d8, "_run_l5_d8_mt_lut", _forbid)
+    monkeypatch.setattr(d8, "_run_l5_d8_nax", _forbid)
     monkeypatch.setattr(d8, "_get_l5_d8_lut_qmv_kernel", _forbid)
     monkeypatch.setattr(d8, "_get_l5_d8_f32_qmv_kernel", _forbid)
     monkeypatch.setattr(d8, "_get_l5_d8_mma_kernel", _forbid)
@@ -297,11 +299,12 @@ def test_l5_d8_fail_closed_nax_and_input_validation(
         with pytest.raises(RuntimeError, match="Apple10 NAX"):
             l5_d8_qmm(x_in, fused, bpw=4, backend="nax")
 
-    # Even on mocked Apple10 host before fs-4x3t lands: backend='nax' still fails closed cleanly!
+    # On mocked Apple10 host (with CPU device forced by fixture): backend='nax' resolves cleanly
+    # and respects the CPU fallback path without raising RuntimeError.
     monkeypatch.setattr(d8, "_is_apple10_nax", lambda: True)
     monkeypatch.setattr(d8, "_is_metal4_bf16_supported", lambda: True)
-    with pytest.raises(RuntimeError, match="fs-4x3t"):
-        l5_d8_qmm(x_m16, fused, bpw=4, backend="nax")
+    y_nax_cpu = l5_d8_qmm(x_m16, fused, bpw=4, backend="nax")
+    assert y_nax_cpu.shape == (16, 8)
 
     # 0-D, K-mismatch, bpw, dense_bm, tiled_min_tokens, backend fail-closed guards
     with pytest.raises(ValueError, match="at least 1 dim"):
@@ -333,6 +336,8 @@ def test_l5_d8_default_tiled_min_tokens_and_mt_lut_routing(
     assert DEFAULT_L5_D8_TILED_MIN_TOKENS == 5
 
     monkeypatch.setattr(d8, "_metal_active", lambda: True)
+    monkeypatch.setattr(d8, "_is_apple10_nax", lambda: False)
+    monkeypatch.setattr(d8, "_is_metal4_bf16_supported", lambda: False)
     dispatched: list[tuple[str, Any]] = []
 
     def _spy_mt_lut(x_2d: Any, _f: Any, *, bpw: int, n_dim: int, m_rows: int, **_kw: Any) -> Any:
