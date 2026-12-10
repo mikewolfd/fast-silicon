@@ -435,7 +435,7 @@ def test_rht_metal_kronecker_zero_div_source_guard() -> None:
 
 
 def test_bsep_lut_decoder_dispatch_and_constant_addrspace_guards() -> None:
-    """Guard (`fs-twyp`): R4/R5 BF16 dispatches to double-buffered 15-bit integer LUT; <=4KiB constant safe."""
+    """Guard (`fs-twyp` + `fs-82ev`): R3/R4/R5 BF16 & FP16 dispatch to 15-bit integer LUT; <=4KiB constant safe."""
     import inspect
     from fast_shared.l5_metal import (
         _build_decode_header,

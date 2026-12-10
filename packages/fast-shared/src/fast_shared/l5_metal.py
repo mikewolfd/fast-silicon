@@ -2282,6 +2282,14 @@ inline float dot4_select_f4(uint nib, float4 xv) {{
     return a + b;
 }}
 
+// Bitwise IEEE-754 NaN detector (safe even under Metal fast-math where `isnan`/`fmaxnm` may drop NaNs).
+inline uint l5_is_nan4(float4 xv) {{
+    return (((as_type<uint>(xv.x) & 0x7FFFFFFFu) > 0x7F800000u) ||
+            ((as_type<uint>(xv.y) & 0x7FFFFFFFu) > 0x7F800000u) ||
+            ((as_type<uint>(xv.z) & 0x7FFFFFFFu) > 0x7F800000u) ||
+            ((as_type<uint>(xv.w) & 0x7FFFFFFFu) > 0x7F800000u)) ? 1u : 0u;
+}}
+
 // Per-half max-scaled 15-bit integer-exact nibble LUT builder (2 threads/chunk: hi=0..1).
 // Quantizes only (q0..q3) in [-8191, +8191] so every 4-term subset sum fits losslessly in short.
 inline int fill_lut16_i16_fast_half(float4 xv, float inv_s, uint hi, threadgroup short* dst) {{
@@ -2753,13 +2761,20 @@ def _get_l5_b_sep_lut_kernel(
             float4 xv = (g_b < num_groups)
                 ? load_x4(x_ptr + (size_t)g_b * 64u + (hf << 5u) + (ch << 2u))
                 : float4(0.0f);
+            uint bad_nan = l5_is_nan4(xv);
+            bad_nan |= simd_shuffle_xor(bad_nan, 2u);
+            bad_nan |= simd_shuffle_xor(bad_nan, 4u);
+            bad_nan |= simd_shuffle_xor(bad_nan, 8u);
             float m = max(max(fabs(xv.x), fabs(xv.y)), max(fabs(xv.z), fabs(xv.w)));
             m = max(m, simd_shuffle_xor(m, 2u));
             m = max(m, simd_shuffle_xor(m, 4u));
             m = max(m, simd_shuffle_xor(m, 8u));
-            float h_sc = (m > 0.0f) ? (m * (1.0f / 8191.0f)) : 1.0f;
-            float inv_s = (m > 0.0f) ? (8191.0f / m) : 0.0f;
-            int qs = fill_lut16_i16_fast_half(xv, inv_s, hi, tg_lut[buf] + g_off * 264u + (hf << 7u) + (ch << 4u));
+            bool m_fin = (as_type<uint>(m) & 0x7FFFFFFFu) < 0x7F800000u;
+            bool m_valid = (bad_nan == 0u) && (m >= 1.0e-34f) && m_fin;
+            float h_sc = (bad_nan != 0u) ? as_type<float>(0x7FC00000u) : (m_valid ? (m * (1.0f / 8191.0f)) : (m_fin ? 1.0f : m));
+            float inv_s = m_valid ? (8191.0f / m) : 0.0f;
+            float4 qv = m_valid ? xv : float4(0.0f);
+            int qs = fill_lut16_i16_fast_half(qv, inv_s, hi, tg_lut[buf] + g_off * 264u + (hf << 7u) + (ch << 4u));
             qs += simd_shuffle_xor(qs, 2u);
             qs += simd_shuffle_xor(qs, 4u);
             qs += simd_shuffle_xor(qs, 8u);
@@ -3079,16 +3094,23 @@ def _get_l5_b_sep_mt_lut_kernel(
             float4 xv = (g_b < num_groups && tok_b < t_len)
                 ? load_x4(x + (size_t)(t_start + tok_b) * K + (size_t)g_b * 64u + (hf << 5u) + (ch << 2u))
                 : float4(0.0f);
+            uint bad_nan = l5_is_nan4(xv);
+            bad_nan |= simd_shuffle_xor(bad_nan, 1u);
+            bad_nan |= simd_shuffle_xor(bad_nan, 2u);
+            bad_nan |= simd_shuffle_xor(bad_nan, 4u);
             float m = max(max(fabs(xv.x), fabs(xv.y)), max(fabs(xv.z), fabs(xv.w)));
             m = max(m, simd_shuffle_xor(m, 1u));
             m = max(m, simd_shuffle_xor(m, 2u));
             m = max(m, simd_shuffle_xor(m, 4u));
-            float h_sc = (m > 0.0f) ? (m * (1.0f / 8191.0f)) : 1.0f;
-            float inv_s = (m > 0.0f) ? (8191.0f / m) : 0.0f;
+            bool m_fin = (as_type<uint>(m) & 0x7FFFFFFFu) < 0x7F800000u;
+            bool m_valid = (bad_nan == 0u) && (m >= 1.0e-34f) && m_fin;
+            float h_sc = (bad_nan != 0u) ? as_type<float>(0x7FC00000u) : (m_valid ? (m * (1.0f / 8191.0f)) : (m_fin ? 1.0f : m));
+            float inv_s = m_valid ? (8191.0f / m) : 0.0f;
+            float4 qv = m_valid ? xv : float4(0.0f);
             threadgroup short* dst = reinterpret_cast<threadgroup short*>(
                 tg_lut[{buf_idx}] + g_off * {grp_stride}u + (hf << 7u) + (ch << 4u)
             ) + tok_b;
-            int qs = fill_lut16_i16_strided<2u>(xv, inv_s, dst);
+            int qs = fill_lut16_i16_strided<2u>(qv, inv_s, dst);
             qs += simd_shuffle_xor(qs, 1u);
             qs += simd_shuffle_xor(qs, 2u);
             qs += simd_shuffle_xor(qs, 4u);
@@ -3114,16 +3136,23 @@ def _get_l5_b_sep_mt_lut_kernel(
                 float4 xv = tok_ok
                     ? load_x4(x + (size_t)(t_start + tok_b) * K + (size_t)g_b * 64u + (hf << 5u) + (ch << 2u))
                     : float4(0.0f);
+                uint bad_nan = l5_is_nan4(xv);
+                bad_nan |= simd_shuffle_xor(bad_nan, 1u);
+                bad_nan |= simd_shuffle_xor(bad_nan, 2u);
+                bad_nan |= simd_shuffle_xor(bad_nan, 4u);
                 float m = max(max(fabs(xv.x), fabs(xv.y)), max(fabs(xv.z), fabs(xv.w)));
                 m = max(m, simd_shuffle_xor(m, 1u));
                 m = max(m, simd_shuffle_xor(m, 2u));
                 m = max(m, simd_shuffle_xor(m, 4u));
-                float h_sc = (m > 0.0f) ? (m * (1.0f / 8191.0f)) : 1.0f;
-                float inv_s = (m > 0.0f) ? (8191.0f / m) : 0.0f;
+                bool m_fin = (as_type<uint>(m) & 0x7FFFFFFFu) < 0x7F800000u;
+                bool m_valid = (bad_nan == 0u) && (m >= 1.0e-34f) && m_fin;
+                float h_sc = (bad_nan != 0u) ? as_type<float>(0x7FC00000u) : (m_valid ? (m * (1.0f / 8191.0f)) : (m_fin ? 1.0f : m));
+                float inv_s = m_valid ? (8191.0f / m) : 0.0f;
+                float4 qv = m_valid ? xv : float4(0.0f);
                 threadgroup short* dst = reinterpret_cast<threadgroup short*>(
                     tg_lut[{buf_idx}] + g_off * {grp_stride}u + (hf << 7u) + (ch << 4u)
                 ) + tok_b;
-                int qs = fill_lut16_i16_strided<4u>(xv, inv_s, dst);
+                int qs = fill_lut16_i16_strided<4u>(qv, inv_s, dst);
                 qs += simd_shuffle_xor(qs, 1u);
                 qs += simd_shuffle_xor(qs, 2u);
                 qs += simd_shuffle_xor(qs, 4u);
@@ -3435,6 +3464,8 @@ def gather_qmm_l5(
     """
     _, n_dim, k_dim, is_2d = _infer_l5_fused_shape(fused, box_bits)
     dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
+    if x.ndim == 0 or int(x.shape[-1]) != k_dim:
+        raise ValueError(f"x last dim {x.shape[-1] if x.ndim > 0 else 'scalar'} != weight K={k_dim}")
     fused_3d = fused[None, :, :] if is_2d else fused
     x_2d = x if x.ndim == 2 else x.reshape(-1, k_dim)
     out_prefix = rhs_indices.shape
@@ -5477,6 +5508,7 @@ def _build_l5_sparse_grouped_source(
     """Build zero-spill scalar-register MSL for sparse grouped L5 (`b_tile in 1..4`)."""
     if b_tile not in (1, 2, 3, 4):
         raise ValueError(f"Unsupported b_tile={b_tile}; expected one of (1, 2, 3, 4)")
+    box_bits = _validate_box_bits(box_bits)
     dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
     subs_per_simd = 32 // k_lanes
     k_shift = int(math.log2(k_lanes))
@@ -5846,14 +5878,21 @@ def _build_l5_sparse_grouped_lut_source(
                 float4 xv = (g_b < num_groups)
                     ? load_x4(x_ptr + (size_t)g_b * 64u + (hf << 5u) + (ch << 2u))
                     : float4(0.0f);
+                uint bad_nan = l5_is_nan4(xv);
+                bad_nan |= simd_shuffle_xor(bad_nan, 2u);
+                bad_nan |= simd_shuffle_xor(bad_nan, 4u);
+                bad_nan |= simd_shuffle_xor(bad_nan, 8u);
                 float m = max(max(fabs(xv.x), fabs(xv.y)), max(fabs(xv.z), fabs(xv.w)));
                 m = max(m, simd_shuffle_xor(m, 2u));
                 m = max(m, simd_shuffle_xor(m, 4u));
                 m = max(m, simd_shuffle_xor(m, 8u));
-                float h_sc = (m > 0.0f) ? (m * (1.0f / 8191.0f)) : 1.0f;
-                float inv_s = (m > 0.0f) ? (8191.0f / m) : 0.0f;
+                bool m_fin = (as_type<uint>(m) & 0x7FFFFFFFu) < 0x7F800000u;
+                bool m_valid = (bad_nan == 0u) && (m >= 1.0e-34f) && m_fin;
+                float h_sc = (bad_nan != 0u) ? as_type<float>(0x7FC00000u) : (m_valid ? (m * (1.0f / 8191.0f)) : (m_fin ? 1.0f : m));
+                float inv_s = m_valid ? (8191.0f / m) : 0.0f;
+                float4 qv = m_valid ? xv : float4(0.0f);
                 int qs = fill_lut16_i16_fast_half(
-                    xv, inv_s, hi, lut1 + buf * {buf_stride}u + g_off * {grp_stride}u + (hf << 7u) + (ch << 4u)
+                    qv, inv_s, hi, lut1 + buf * {buf_stride}u + g_off * {grp_stride}u + (hf << 7u) + (ch << 4u)
                 );
                 qs += simd_shuffle_xor(qs, 2u);
                 qs += simd_shuffle_xor(qs, 4u);
@@ -5935,16 +5974,23 @@ def _build_l5_sparse_grouped_lut_source(
                 float4 xv = (g_b < num_groups)
                     ? load_x4(x_tok + (size_t)g_b * 64u + (hf << 5u) + (ch << 2u))
                     : float4(0.0f);
+                uint bad_nan = l5_is_nan4(xv);
+                bad_nan |= simd_shuffle_xor(bad_nan, 1u);
+                bad_nan |= simd_shuffle_xor(bad_nan, 2u);
+                bad_nan |= simd_shuffle_xor(bad_nan, 4u);
                 float m = max(max(fabs(xv.x), fabs(xv.y)), max(fabs(xv.z), fabs(xv.w)));
                 m = max(m, simd_shuffle_xor(m, 1u));
                 m = max(m, simd_shuffle_xor(m, 2u));
                 m = max(m, simd_shuffle_xor(m, 4u));
-                float h_sc = (m > 0.0f) ? (m * (1.0f / 8191.0f)) : 1.0f;
-                float inv_s = (m > 0.0f) ? (8191.0f / m) : 0.0f;
+                bool m_fin = (as_type<uint>(m) & 0x7FFFFFFFu) < 0x7F800000u;
+                bool m_valid = (bad_nan == 0u) && (m >= 1.0e-34f) && m_fin;
+                float h_sc = (bad_nan != 0u) ? as_type<float>(0x7FC00000u) : (m_valid ? (m * (1.0f / 8191.0f)) : (m_fin ? 1.0f : m));
+                float inv_s = m_valid ? (8191.0f / m) : 0.0f;
+                float4 qv = m_valid ? xv : float4(0.0f);
                 threadgroup short* dst = reinterpret_cast<threadgroup short*>(
                     lut2 + buf * {buf_stride}u + simd_id * {grp_stride}u + (hf << 7u) + (ch << 4u)
                 ) + tok_b;
-                int qs = fill_lut16_i16_strided<2u>(xv, inv_s, dst);
+                int qs = fill_lut16_i16_strided<2u>(qv, inv_s, dst);
                 qs += simd_shuffle_xor(qs, 1u);
                 qs += simd_shuffle_xor(qs, 2u);
                 qs += simd_shuffle_xor(qs, 4u);
@@ -6042,16 +6088,23 @@ def _build_l5_sparse_grouped_lut_source(
                     float4 xv = tok_ok
                         ? load_x4(x_tok + (size_t)g_b * 64u + (hf << 5u) + (ch << 2u))
                         : float4(0.0f);
+                    uint bad_nan = l5_is_nan4(xv);
+                    bad_nan |= simd_shuffle_xor(bad_nan, 1u);
+                    bad_nan |= simd_shuffle_xor(bad_nan, 2u);
+                    bad_nan |= simd_shuffle_xor(bad_nan, 4u);
                     float m = max(max(fabs(xv.x), fabs(xv.y)), max(fabs(xv.z), fabs(xv.w)));
                     m = max(m, simd_shuffle_xor(m, 1u));
                     m = max(m, simd_shuffle_xor(m, 2u));
                     m = max(m, simd_shuffle_xor(m, 4u));
-                    float h_sc = (m > 0.0f) ? (m * (1.0f / 8191.0f)) : 1.0f;
-                    float inv_s = (m > 0.0f) ? (8191.0f / m) : 0.0f;
+                    bool m_fin = (as_type<uint>(m) & 0x7FFFFFFFu) < 0x7F800000u;
+                    bool m_valid = (bad_nan == 0u) && (m >= 1.0e-34f) && m_fin;
+                    float h_sc = (bad_nan != 0u) ? as_type<float>(0x7FC00000u) : (m_valid ? (m * (1.0f / 8191.0f)) : (m_fin ? 1.0f : m));
+                    float inv_s = m_valid ? (8191.0f / m) : 0.0f;
+                    float4 qv = m_valid ? xv : float4(0.0f);
                     threadgroup short* dst = reinterpret_cast<threadgroup short*>(
                         tg_lut + simd_id * {grp_stride}u + (hf << 7u) + (ch << 4u)
                     ) + tok_b;
-                    int qs = fill_lut16_i16_strided<4u>(xv, inv_s, dst);
+                    int qs = fill_lut16_i16_strided<4u>(qv, inv_s, dst);
                     qs += simd_shuffle_xor(qs, 1u);
                     qs += simd_shuffle_xor(qs, 2u);
                     qs += simd_shuffle_xor(qs, 4u);
@@ -6181,6 +6234,10 @@ def gather_qmm_l5_grouped(
     """
     e_dim, n_dim, k_dim, is_2d = _infer_l5_fused_shape(fused, box_bits)
     dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
+    if x_rot.ndim == 0 or int(x_rot.shape[-1]) != k_dim:
+        raise ValueError(
+            f"x_rot last dim {x_rot.shape[-1] if x_rot.ndim > 0 else 'scalar'} != weight K={k_dim}"
+        )
     fused_3d = fused[None, :, :] if is_2d else fused
     x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(-1, k_dim)
     out_prefix = rhs_indices.shape

@@ -223,6 +223,9 @@ def test_l5_sparse_grouped_scalar_and_lut_msl_zero_stack_arrays(
     assert "bool row_active = (row0 < N);" in src_lut
     assert "if (t_len == 0u) return;" in src_lut
     assert "const device" not in src_lut
+    assert "l5_is_nan4(xv)" in src_lut
+    assert "m >= 1.0e-34f" in src_lut
+    assert "0x7FC00000u" in src_lut
 
     if b_tile == 1:
         assert "threadgroup short tg_lut[2 * 1056];" in src_lut
@@ -243,12 +246,39 @@ def test_l5_sparse_grouped_validation_guards() -> None:
         _build_l5_sparse_grouped_source(0, 4, 8, 2, True, True, True)
     with pytest.raises(ValueError, match="Unsupported b_tile"):
         _build_l5_sparse_grouped_source(5, 4, 8, 2, True, True, True)
+    with pytest.raises(ValueError, match="Unsupported box_bits"):
+        _build_l5_sparse_grouped_source(2, 2, 8, 2, True, True, True)
+    with pytest.raises(ValueError, match="Unsupported box_bits"):
+        _build_l5_sparse_grouped_source(2, 6, 8, 2, True, True, True)
     with pytest.raises(ValueError, match="Unsupported b_tile"):
         _build_l5_sparse_grouped_lut_source(0, 4, True, True, True)
     with pytest.raises(ValueError, match="Unsupported b_tile"):
         _build_l5_sparse_grouped_lut_source(5, 4, True, True, True)
     with pytest.raises(ValueError, match="dual_grid"):
         _build_l5_sparse_grouped_lut_source(2, 3, True, True, True, dual_grid=True)
+
+    # K-dim mismatch validation in gather_qmm_l5 and gather_qmm_l5_grouped (before reshape)
+    f4_k64 = mx.zeros((2, 8, 6), dtype=mx.uint32)
+    rhs = mx.zeros((2,), dtype=mx.uint32)
+    with pytest.raises(ValueError, match="!= weight K=64"):
+        gather_qmm_l5(mx.zeros((2, 128), dtype=mx.bfloat16), f4_k64, rhs, box_bits=4)
+    with pytest.raises(ValueError, match="!= weight K=64"):
+        gather_qmm_l5(mx.zeros((2, 1, 128), dtype=mx.bfloat16), f4_k64, rhs, box_bits=4)
+    with pytest.raises(ValueError, match="!= weight K=64"):
+        gather_qmm_l5_grouped(mx.zeros((2, 128), dtype=mx.bfloat16), f4_k64, None, rhs, box_bits=4)
+    with pytest.raises(ValueError, match="!= weight K=64"):
+        gather_qmm_l5_grouped(mx.zeros((2, 1, 128), dtype=mx.bfloat16), f4_k64, None, rhs, box_bits=4)
+
+    # All LUT kernels (b_sep_lut, b_sep_mt_lut, sparse_grouped_lut) carry NaN & tiny-normal guards
+    import inspect
+
+    hdr = l5_mod._build_decode_header()
+    assert "inline uint l5_is_nan4(float4 xv)" in hdr
+    for fn in (l5_mod._get_l5_b_sep_lut_kernel, l5_mod._get_l5_b_sep_mt_lut_kernel):
+        py_src = inspect.getsource(fn)
+        assert "l5_is_nan4(xv)" in py_src
+        assert "m >= 1.0e-34f" in py_src
+        assert "0x7FC00000u" in py_src
 
 
 # ---------------------------------------------------------------------------
@@ -493,10 +523,10 @@ def test_l5_sorted_path_sorts_and_dispatches_lut_vs_scalar_and_mma(
     reason="Metal GPU parity runs only when GPU lock or FAST_SILICON_RUN_METAL_PARITY=1 is active",
 )
 def test_l5_sparse_grouped_lut_and_scalar_parity_gpu() -> None:
-    """Verify live Metal GPU parity for L5 sparse grouped MT-LUT & scalar across ragged cnt=1..7."""
+    """Verify live Metal GPU parity across multi-iteration K={192, 576, 1024}, ragged cnt=1..7, and b_tile=1..4."""
     rng = np.random.default_rng(20261214)
     edge_counts = [1, 2, 3, 4, 5, 6, 7]
-    e_dim, n_dim, k_dim = len(edge_counts), 133, 192
+    e_dim, n_dim = len(edge_counts), 133
     rhs_list: list[int] = []
     for eid, cnt in enumerate(edge_counts):
         rhs_list.extend([eid] * cnt)
@@ -509,20 +539,30 @@ def test_l5_sparse_grouped_lut_and_scalar_parity_gpu() -> None:
         lhs_exp = mx.array(rng.integers(0, 8, size=m_tasks, dtype=np.uint32), dtype=mx.uint32)
         mx.eval(rhs_sorted, lhs_exp)  # guard: allow-eval
 
+        # k_dim=192 (3 groups < 4), k_dim=576 (9 groups -> buf=0,1,0 + partial tail),
+        # k_dim=1024 (16 groups -> buf=0,1,0,1 & scalar k_lanes=16).
         cases = [
-            (3, True, True, False, mx.bfloat16),
-            (3, False, False, False, mx.float16),
-            (4, True, True, False, mx.bfloat16),
-            (4, True, True, True, mx.bfloat16),
-            (4, True, True, True, mx.float16),
-            (4, True, True, True, mx.float32),  # guard: allow-fp32
-            (5, True, True, False, mx.bfloat16),
-            (5, True, True, True, mx.bfloat16),
-            (5, True, False, True, mx.float16),
-            (5, True, True, True, mx.float32),  # guard: allow-fp32
+            (192, 3, True, True, False, mx.bfloat16),
+            (192, 3, False, False, False, mx.float16),
+            (576, 3, True, True, False, mx.bfloat16),
+            (576, 3, True, True, False, mx.float16),
+            (576, 4, True, True, False, mx.bfloat16),
+            (576, 4, True, True, True, mx.bfloat16),
+            (576, 4, True, True, True, mx.float16),
+            (576, 4, True, True, True, mx.float32),  # guard: allow-fp32
+            (576, 5, True, True, False, mx.bfloat16),
+            (576, 5, True, True, True, mx.bfloat16),
+            (576, 5, True, False, True, mx.float16),
+            (576, 5, True, True, True, mx.float32),  # guard: allow-fp32
+            (1024, 3, True, True, False, mx.float16),
+            (1024, 4, True, True, True, mx.bfloat16),
+            (1024, 4, True, True, True, mx.float16),
+            (1024, 4, True, True, True, mx.float32),  # guard: allow-fp32
+            (1024, 5, True, True, True, mx.bfloat16),
+            (1024, 5, True, True, True, mx.float32),  # guard: allow-fp32
         ]
-        for bb, sym, sub, dg, dt in cases:
-            w_np = (rng.standard_normal((e_dim, n_dim, k_dim)) * 0.05).astype(np.float32)
+        for k_dim, bb, sym, sub, dg, dt in cases:
+            w_np = (rng.standard_normal((e_dim, n_dim, k_dim)) * 0.03).astype(np.float32)
             fused = quantize_l5_layer_weights(
                 mx.array(w_np, dtype=mx.float32),  # guard: allow-fp32
                 box_bits=bb,
@@ -533,7 +573,7 @@ def test_l5_sparse_grouped_lut_and_scalar_parity_gpu() -> None:
                 dual_grid=dg,
             )
             assert isinstance(fused, mx.array)
-            x_full = mx.array((rng.standard_normal((m_tasks, k_dim)) * 0.2).astype(np.float32), dtype=dt)
+            x_full = mx.array((rng.standard_normal((m_tasks, k_dim)) * 0.15).astype(np.float32), dtype=dt)
             mx.eval(fused, x_full)  # guard: allow-eval
             w_deq = dequantize_l5_fused_g64_np(
                 np.asarray(fused), box_bits=bb, symmetric=sym, use_subgain=sub, dual_grid=dg
@@ -554,6 +594,23 @@ def test_l5_sparse_grouped_lut_and_scalar_parity_gpu() -> None:
                         dtype=dt,
                     ).astype(mx.float32)  # guard: allow-fp32
                 )
+
+                # Direct gather_qmm_l5 parity across R3/R4/R5 x BF16/FP16/FP32 & multi-iter K
+                y_dir = gather_qmm_l5(
+                    x_in,
+                    fused,
+                    rhs_sorted,
+                    box_bits=bb,
+                    symmetric=sym,
+                    use_subgain=sub,
+                    dual_grid=dg,
+                    lhs_indices=lhs_in,
+                )
+                mx.eval(y_dir)  # guard: allow-eval
+                y_dir_np = np.asarray(y_dir.astype(mx.float32))  # guard: allow-fp32
+                assert int(np.sum(~np.isfinite(y_dir_np))) == 0
+                assert float(np.max(np.abs(y_dir_np - y_ref))) <= tol
+
                 for bt in (1, 2, 3, 4):
                     y_got = gather_qmm_l5_grouped(
                         x_in,
@@ -571,5 +628,153 @@ def test_l5_sparse_grouped_lut_and_scalar_parity_gpu() -> None:
                     y_np = np.asarray(y_got.astype(mx.float32))  # guard: allow-fp32
                     assert int(np.sum(~np.isfinite(y_np))) == 0
                     assert float(np.max(np.abs(y_np - y_ref))) <= tol
+    finally:
+        mx.set_default_device(prev)
+
+
+@pytest.mark.skipif(
+    not _gpu_parity_enabled(),
+    reason="Metal GPU parity runs only when GPU lock or FAST_SILICON_RUN_METAL_PARITY=1 is active",
+)
+def test_l5_lut_nan_tiny_normal_and_extreme_edge_cases_gpu() -> None:
+    """Verify N==1, all-zero, large FP16/BF16, tiny normal BF16 (2^-120), and NaN propagation on GPU."""
+    from fast_shared.l5_metal import qmm_l5
+
+    rng = np.random.default_rng(20261215)
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        # 1. N==1 & multi-iteration K=576 across gather_qmm_l5 & sparse grouped bt=1..4
+        k_dim = 576
+        w_n1 = (rng.standard_normal((2, 1, k_dim)) * 0.05).astype(np.float32)
+        f_n1 = quantize_l5_layer_weights(
+            mx.array(w_n1, dtype=mx.float32), box_bits=4, dual_grid=True, input_transform="none"  # guard: allow-fp32
+        )
+        assert isinstance(f_n1, mx.array)
+        rhs_n1 = mx.array([0, 0, 0, 1, 1, 1, 1], dtype=mx.uint32)
+        x_n1 = mx.array((rng.standard_normal((7, k_dim)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(f_n1, rhs_n1, x_n1)  # guard: allow-eval
+        w_n1_deq = dequantize_l5_fused_g64_np(np.asarray(f_n1), box_bits=4, dual_grid=True).astype(np.float64)
+        x_n1_f64 = np.asarray(x_n1.astype(mx.float32), dtype=np.float64)  # guard: allow-fp32
+        y_n1_ref = np.asarray(
+            mx.array(
+                np.einsum("mk,mnk->mn", x_n1_f64, w_n1_deq[np.asarray(rhs_n1)], optimize=True).astype(np.float32),
+                dtype=mx.bfloat16,
+            ).astype(mx.float32)  # guard: allow-fp32
+        )
+        for bt in (1, 2, 3, 4):
+            y_g = gather_qmm_l5_grouped(x_n1, f_n1, None, rhs_n1, box_bits=4, dual_grid=True, sorted_indices=True, b_tile=bt)
+            mx.eval(y_g)  # guard: allow-eval
+            assert float(np.max(np.abs(np.asarray(y_g.astype(mx.float32)) - y_n1_ref))) <= 2e-2  # guard: allow-fp32
+
+        # Shared E=2, N=37, K=576 weights for edge-value tests
+        n_dim = 37
+        w_e = (rng.standard_normal((2, n_dim, k_dim)) * 0.02).astype(np.float32)
+        f4_e = quantize_l5_layer_weights(
+            mx.array(w_e, dtype=mx.float32), box_bits=4, dual_grid=True, input_transform="none"  # guard: allow-fp32
+        )
+        assert isinstance(f4_e, mx.array)
+        mx.eval(f4_e)  # guard: allow-eval
+        w_e_deq = dequantize_l5_fused_g64_np(np.asarray(f4_e), box_bits=4, dual_grid=True).astype(np.float64)
+        rhs_e = mx.array([0, 0, 0, 0, 1, 1], dtype=mx.uint32)
+        mx.eval(rhs_e)  # guard: allow-eval
+
+        # 2. All-zero input -> exact 0.0 across gather_qmm_l5, qmm_l5 M=2..4, and sparse grouped bt=1..4
+        for dt in (mx.bfloat16, mx.float16):
+            xz = mx.zeros((6, k_dim), dtype=dt)
+            y_dir = gather_qmm_l5(xz, f4_e, rhs_e, box_bits=4, dual_grid=True)
+            mx.eval(y_dir)  # guard: allow-eval
+            assert np.all(np.asarray(y_dir.astype(mx.float32)) == 0.0)  # guard: allow-fp32
+            for bt in (1, 2, 3, 4):
+                yg = gather_qmm_l5_grouped(xz, f4_e, None, rhs_e, box_bits=4, dual_grid=True, sorted_indices=True, b_tile=bt)
+                mx.eval(yg)  # guard: allow-eval
+                assert np.all(np.asarray(yg.astype(mx.float32)) == 0.0)  # guard: allow-fp32
+
+        # 3. Large FP16 (65504.0 outlier) and large BF16 (5000.0) -> finite & accurate
+        x_fp16_big = np.zeros((6, k_dim), dtype=np.float32)
+        x_fp16_big[:, 0] = 65504.0
+        x_fp16_big[:, 32] = -32768.0
+        x_fp16_mx = mx.array(x_fp16_big, dtype=mx.float16)
+        x_bf16_big = mx.array((rng.standard_normal((6, k_dim)) * 5000.0).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(x_fp16_mx, x_bf16_big)  # guard: allow-eval
+        for x_big, dt in ((x_fp16_mx, mx.float16), (x_bf16_big, mx.bfloat16)):
+            xb_f64 = np.asarray(x_big.astype(mx.float32), dtype=np.float64)  # guard: allow-fp32
+            y_ref_b = np.asarray(
+                mx.array(
+                    np.einsum("mk,mnk->mn", xb_f64, w_e_deq[np.asarray(rhs_e)], optimize=True).astype(np.float32),
+                    dtype=dt,
+                ).astype(mx.float32)  # guard: allow-fp32
+            )
+            scale_ref = max(float(np.max(np.abs(y_ref_b))), 1e-6)
+            for bt in (1, 2, 3, 4):
+                yg = gather_qmm_l5_grouped(x_big, f4_e, None, rhs_e, box_bits=4, dual_grid=True, sorted_indices=True, b_tile=bt)
+                mx.eval(yg)  # guard: allow-eval
+                yg_np = np.asarray(yg.astype(mx.float32))  # guard: allow-fp32
+                assert int(np.sum(~np.isfinite(yg_np))) == 0
+                assert float(np.max(np.abs(yg_np - y_ref_b))) / scale_ref <= 2e-2
+
+        # 4. Tiny normal BF16 (2^-120 ~= 7.52e-37 < 2.407e-35): zero +Inf/short(-1) wraparound!
+        tiny_val = float(2.0**-120)
+        x_tiny_np = np.full((6, k_dim), tiny_val, dtype=np.float32)
+        x_tiny_np[:, 1::2] = -tiny_val
+        x_tiny = mx.array(x_tiny_np, dtype=mx.bfloat16)
+        mx.eval(x_tiny)  # guard: allow-eval
+        for y_tiny in (
+            gather_qmm_l5(x_tiny, f4_e, rhs_e, box_bits=4, dual_grid=True),
+            qmm_l5(x_tiny[:2], f4_e[0], box_bits=4, dual_grid=True),
+            qmm_l5(x_tiny[:3], f4_e[0], box_bits=4, dual_grid=True),
+            qmm_l5(x_tiny[:4], f4_e[0], box_bits=4, dual_grid=True),
+            *[
+                gather_qmm_l5_grouped(x_tiny, f4_e, None, rhs_e, box_bits=4, dual_grid=True, sorted_indices=True, b_tile=bt)
+                for bt in (1, 2, 3, 4)
+            ],
+        ):
+            mx.eval(y_tiny)  # guard: allow-eval
+            yt_np = np.asarray(y_tiny.astype(mx.float32))  # guard: allow-fp32
+            assert int(np.sum(~np.isfinite(yt_np))) == 0, "Tiny normal BF16 produced non-finite output!"
+            assert float(np.max(np.abs(yt_np))) <= 1e-30, f"Tiny normal BF16 overflowed: max={float(np.max(np.abs(yt_np)))}"
+
+        # 5. NaN propagation (single NaN & all-NaN half-group) without contaminating sibling tokens
+        for dt in (mx.bfloat16, mx.float16):
+            x_nan_np = (rng.standard_normal((6, k_dim)) * 0.2).astype(np.float32)
+            x_nan_np[0, 35] = np.nan        # single NaN in finite half-group (expert 0, slot 0)
+            x_nan_np[2, 256:288] = np.nan   # all-NaN half-group in buf=1 (expert 0, slot 2)
+            x_nan_np[4, 515] = np.nan       # single NaN in last partial group (expert 1, slot 0)
+            x_nan = mx.array(x_nan_np, dtype=dt)
+            mx.eval(x_nan)  # guard: allow-eval
+
+            # gather_qmm_l5
+            y_dir_n = gather_qmm_l5(x_nan, f4_e, rhs_e, box_bits=4, dual_grid=True)
+            mx.eval(y_dir_n)  # guard: allow-eval
+            yd_np = np.asarray(y_dir_n.astype(mx.float32))  # guard: allow-fp32
+            for bad_i in (0, 2, 4):
+                assert bool(np.all(np.isnan(yd_np[bad_i]))), f"gather_qmm_l5 dropped NaN at row {bad_i} ({dt})"
+            for ok_i in (1, 3, 5):
+                assert bool(np.all(np.isfinite(yd_np[ok_i]))), f"gather_qmm_l5 corrupted clean row {ok_i} ({dt})"
+
+            # gather_qmm_l5_grouped across b_tile=1..4
+            for bt in (1, 2, 3, 4):
+                yg_n = gather_qmm_l5_grouped(
+                    x_nan, f4_e, None, rhs_e, box_bits=4, dual_grid=True, sorted_indices=True, b_tile=bt
+                )
+                mx.eval(yg_n)  # guard: allow-eval
+                yn_np = np.asarray(yg_n.astype(mx.float32))  # guard: allow-fp32
+                for bad_i in (0, 2, 4):
+                    assert bool(np.all(np.isnan(yn_np[bad_i]))), f"sparse_lut bt={bt} dropped NaN at row {bad_i} ({dt})"
+                for ok_i in (1, 3, 5):
+                    assert bool(np.all(np.isfinite(yn_np[ok_i]))), f"sparse_lut bt={bt} corrupted clean row {ok_i} ({dt})"
+
+            # qmm_l5 M=2, 3, 4 MT-LUT (BF16)
+            if dt == mx.bfloat16:
+                for m_mt in (2, 3, 4):
+                    ym = qmm_l5(x_nan[:m_mt], f4_e[0], box_bits=4, dual_grid=True)
+                    mx.eval(ym)  # guard: allow-eval
+                    ym_np = np.asarray(ym.astype(mx.float32))  # guard: allow-fp32
+                    assert bool(np.all(np.isnan(ym_np[0]))), f"qmm_l5 M={m_mt} dropped single NaN"
+                    assert bool(np.all(np.isfinite(ym_np[1]))), f"qmm_l5 M={m_mt} corrupted clean row 1"
+                    if m_mt >= 3:
+                        assert bool(np.all(np.isnan(ym_np[2]))), f"qmm_l5 M={m_mt} dropped all-NaN half-group"
+                    if m_mt == 4:
+                        assert bool(np.all(np.isfinite(ym_np[3]))), f"qmm_l5 M={m_mt} corrupted clean row 3"
     finally:
         mx.set_default_device(prev)
