@@ -55,8 +55,8 @@ from .hc import (
     _project,
     hc_write,
 )
-from .ple import PLEState, _PLESpeculativeState, _slot_ids
-from .qsa import BatchQSAKVCache, Qwen4SparseAttention, _detach_copy, _valid_lengths
+from .ple import PLESnapshot, PLEState, _PLESpeculativeState, _slot_ids
+from .qsa import BatchQSAKVCache, QSASnapshot, Qwen4SparseAttention, _detach_copy, _valid_lengths
 
 
 _BATCH_SLOTS_CACHE: dict[int, mx.array] = {}
@@ -280,6 +280,97 @@ def _validate_slot_id(slot_id: int, b_slots: int) -> int:
     return _slot_ids((int(slot_id),), 1, b_slots)[0]
 
 
+def _validate_min_snr_db(min_snr_db: float | None) -> float | None:
+    if min_snr_db is None:
+        return None
+    if isinstance(min_snr_db, (bool, np.bool_)) or not isinstance(
+        min_snr_db, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"min_snr_db must be a finite float, got {min_snr_db!r}")
+    val = float(min_snr_db)
+    if not math.isfinite(val):
+        raise ValueError(f"min_snr_db must be finite, got {min_snr_db!r}")
+    return val
+
+
+def _expected_gdn_snapshot_kind(state_mode: str) -> str:
+    norm = normalize_gdn_state_mode(state_mode)
+    if norm == "int8_ef4":
+        return "gdn_i8ef4"
+    if norm == "int8_blk32":
+        return "gdn_i8"
+    return "gdn_raw"
+
+
+def _detach_or_repeat_mx(arr: mx.array, repeat_b: int) -> mx.array:
+    return mx.repeat(arr, repeat_b, axis=0) if repeat_b > 1 else _detach_copy(arr)
+
+
+def _prepare_delta_b1_restore(
+    entry: "DeltaSlotCache",
+    gs: Any,
+    *,
+    repeat_b: int = 1,
+) -> tuple[mx.array | None, mx.array | tuple[mx.array, ...] | None]:
+    """Validate and prepare a `DeltaSlotCache` restore payload without mutating `entry`."""
+    if isinstance(gs, tuple) and len(gs) == 4 and gs[0] == "delta_b1":
+        _, _mode, conv, rec = gs
+        if conv is not None and not isinstance(conv, mx.array):
+            raise TypeError(f"Legacy delta_b1 conv must be mx.array or None, got {type(conv).__name__}")
+        if rec is None:
+            new_rec: mx.array | tuple[mx.array, ...] | None = None
+        elif isinstance(rec, mx.array):
+            new_rec = _detach_or_repeat_mx(rec, repeat_b)
+        elif isinstance(rec, tuple):
+            if not all(isinstance(p, mx.array) for p in rec):
+                raise TypeError("Legacy delta_b1 tuple rec parts must all be mx.array")
+            new_rec = tuple(_detach_or_repeat_mx(p, repeat_b) for p in rec)
+        else:
+            raise TypeError(f"Legacy delta_b1 rec must be mx.array, tuple[mx.array, ...], or None, got {type(rec).__name__}")
+        new_conv = _detach_or_repeat_mx(conv, repeat_b) if conv is not None else None
+        return new_conv, new_rec
+
+    if isinstance(gs, DeltaSlotSnapshot):
+        if gs.conv is not None and not isinstance(gs.conv, mx.array):
+            raise TypeError(f"GDN snapshot conv must be mx.array or None, got {type(gs.conv).__name__}")
+        if gs.kind in _COMPRESSED_GDN_SNAPSHOT_KINDS:
+            if normalize_gdn_state_mode(entry.state_mode) != "fp32":
+                raise ValueError(
+                    f"Compressed GDN snapshot kind {gs.kind!r} requires live fp32 "
+                    f"DeltaSlotCache, got mode={entry.state_mode!r}"
+                )
+            rec_f32 = _decode_resting_gdn_snapshot_rec(gs)
+            new_conv = _detach_or_repeat_mx(gs.conv, repeat_b) if gs.conv is not None else None
+            new_rec = mx.repeat(rec_f32, repeat_b, axis=0) if repeat_b > 1 else rec_f32
+            return new_conv, new_rec
+        if gs.kind in _UNCOMPRESSED_GDN_SNAPSHOT_KINDS:
+            expected_kind = _expected_gdn_snapshot_kind(entry.state_mode)
+            if gs.kind != expected_kind:
+                raise ValueError(
+                    f"GDN snapshot kind {gs.kind!r} does not match DeltaSlotCache mode {entry.state_mode!r} "
+                    f"(expected {expected_kind!r})"
+                )
+            if gs.kind in ("gdn_i8", "gdn_i8ef4"):
+                exp_len = 3 if gs.kind == "gdn_i8ef4" else 2
+                if not isinstance(gs.rec, tuple) or len(gs.rec) != exp_len:
+                    raise ValueError(f"GDN packed snapshot {gs.kind!r} requires a {exp_len}-tuple of mx.array")
+                if not all(isinstance(p, mx.array) for p in gs.rec):
+                    raise TypeError("GDN packed snapshot rec parts must all be mx.array")
+                new_rec = tuple(_detach_or_repeat_mx(p, repeat_b) for p in gs.rec)
+            else:
+                if gs.rec is None:
+                    new_rec = None
+                elif isinstance(gs.rec, mx.array):
+                    new_rec = _detach_or_repeat_mx(gs.rec, repeat_b)
+                else:
+                    raise TypeError(f"GDN raw snapshot rec must be mx.array or None, got {type(gs.rec).__name__}")
+            new_conv = _detach_or_repeat_mx(gs.conv, repeat_b) if gs.conv is not None else None
+            return new_conv, new_rec
+        raise ValueError(f"Unsupported GDN snapshot kind: {gs.kind!r}")
+
+    raise TypeError(f"Unsupported GDN snapshot payload type for DeltaSlotCache: {type(gs).__name__}")
+
+
 def _import_resting_state_codec():
     """Lazily import `fast_shared._state_codec_neon` so module import stays zero-overhead."""
     from fast_shared import _state_codec_neon as sc
@@ -338,10 +429,12 @@ def _encode_resting_gdn_slot_fp32(
         s = None
 
     sc = _import_resting_state_codec()
-    eff_min_snr = sc.RHT128_DEFAULT_MIN_SNR_DB if min_snr_db is None else float(min_snr_db)
+    valid_min_snr = _validate_min_snr_db(min_snr_db)
+    eff_min_snr = sc.RHT128_DEFAULT_MIN_SNR_DB if valid_min_snr is None else valid_min_snr
 
     mv: memoryview | None = None
     full_np: np.ndarray | None = None
+    cand_np: np.ndarray | None = None
     slot_np: np.ndarray | None = None
     try:
         try:
@@ -354,6 +447,7 @@ def _encode_resting_gdn_slot_fp32(
             if cand_np.flags.c_contiguous:
                 slot_np = cand_np
         if slot_np is None:
+            cand_np = None
             full_np = None
             if mv is not None:
                 mv.release()
@@ -371,6 +465,7 @@ def _encode_resting_gdn_slot_fp32(
         )
     finally:
         slot_np = None
+        cand_np = None
         full_np = None
         if mv is not None:
             mv.release()
@@ -454,17 +549,20 @@ def _decode_resting_gdn_snapshot_rec(
             or not isinstance(seed_raw, (int, np.integer))
             or isinstance(rph_raw, (bool, np.bool_))
             or not isinstance(rph_raw, (int, np.integer))
-            or int(rph_raw) < 0
         ):
             raise ValueError(f"Invalid GDN RHT-128 codec_meta: {meta!r}")
+        seed_int = int(seed_raw)
+        rph_int = int(rph_raw)
+        if not (0 <= seed_int <= 0xFFFFFFFFFFFFFFFF) or not (0 <= rph_int <= 0x7FFFFFFFFFFFFFFF):
+            raise ValueError(f"GDN RHT-128 codec_meta out of range: {meta!r}")
 
         scratch = _get_decode_scratch_f32(target_shape, codes_np, scales_np)
         sc.rht128_decode(
             codes_np,
             scales_np,
             shape=target_shape,
-            seed=int(seed_raw),
-            rows_per_head=int(rph_raw),
+            seed=seed_int,
+            rows_per_head=rph_int,
             out=scratch,
         )
         return mx.array(scratch)
@@ -527,7 +625,7 @@ def _decode_resting_gdn_snapshot_rec(
 
 def snapshot_nbytes(obj: Any) -> int:
     """Recursively measure exact byte footprint of a Qwen4 prefix snapshot payload."""
-    if obj is None or isinstance(obj, (int, float, bool, str)):
+    if obj is None or isinstance(obj, (int, float, bool, str, np.generic)):
         return 0
     if isinstance(obj, (bytes, bytearray)):
         return len(obj)
@@ -539,13 +637,15 @@ def snapshot_nbytes(obj: Any) -> int:
     ):
         return 0
     nb = getattr(obj, "nbytes", None)
-    if isinstance(nb, int):
+    if isinstance(nb, int) and not isinstance(nb, bool):
         return nb
     if isinstance(obj, (tuple, list)):
         return sum(snapshot_nbytes(item) for item in obj)
     if isinstance(obj, dict):
         return sum(snapshot_nbytes(val) for val in obj.values())
-    return 0
+    raise TypeError(
+        f"Cannot determine exact byte size for snapshot payload of type {type(obj).__name__}"
+    )
 
 
 class DeltaSlotCache:
@@ -854,12 +954,13 @@ class RollingDeltaSlotCache:
         layer_idx: int | None = None,
     ) -> DeltaSlotSnapshot:
         """Capture detached single-slot GDN state; compresses resting FP32 Dk=128 via RHT-128 when enabled."""
-        self.flush_replay_ring()
         s = _validate_slot_id(slot_id, self.b_slots)
         eff_layer_idx = self.layer_idx if layer_idx is None else _validate_layer_idx(layer_idx)
         eff_codec = resolve_resting_gdn_codec(
             self.resting_snapshot_codec if compress_gdn_state is None else compress_gdn_state
         )
+        eff_min_snr = _validate_min_snr_db(min_snr_db)
+        self.flush_replay_ring()
         conv = _detach_copy(self.conv_state[s : s + 1])
         if self.state_mode in GDN_BLK32_STATE_MODES:
             rec: Any = tuple(
@@ -873,7 +974,7 @@ class RollingDeltaSlotCache:
                     self.rec_state,
                     slot_id=s,
                     layer_idx=eff_layer_idx,
-                    min_snr_db=min_snr_db,
+                    min_snr_db=eff_min_snr,
                 )
                 if (
                     eff_codec == RESTING_GDN_CODEC_RHT128
@@ -894,9 +995,10 @@ class RollingDeltaSlotCache:
                 mx.eval(*arrs)  # guard: allow-eval
         return snap
 
-    def restore_slot(self, slot_id: int, snapshot: DeltaSlotSnapshot) -> None:
-        """Restore raw or RHT-128/FP16 resting snapshot into `slot_id` (active state stays exact FP32)."""
-        s = _validate_slot_id(slot_id, self.b_slots)
+    def _prepare_restore(
+        self, snapshot: DeltaSlotSnapshot
+    ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
+        """Validate and decode `snapshot` without mutating this cache's banks or replay ring."""
         if not isinstance(snapshot, DeltaSlotSnapshot):
             raise TypeError("snapshot must be a DeltaSlotSnapshot")
         if (
@@ -914,11 +1016,7 @@ class RollingDeltaSlotCache:
             rec_f32 = _decode_resting_gdn_snapshot_rec(
                 snapshot, expected_shape=(1, self.hv, self.dv, self.dk)
             )
-            if self.replay_ring is not None and self.replay_ring.has_pending:
-                self.replay_ring.reset_slots((s,))
-            self.conv_state[s] = snapshot.conv[0]
-            self.rec_state[s] = rec_f32[0]
-            return
+            return snapshot.conv, rec_f32
         if snapshot.kind != self.snapshot_kind:
             raise ValueError(
                 f"GDN snapshot kind {snapshot.kind!r} does not match live mode {self.snapshot_kind!r}"
@@ -934,23 +1032,44 @@ class RollingDeltaSlotCache:
                     or part.dtype != pool.dtype
                 ):
                     raise ValueError("GDN packed snapshot part shape/dtype mismatch")
-            if self.replay_ring is not None and self.replay_ring.has_pending:
-                self.replay_ring.reset_slots((s,))
-            self.conv_state[s] = snapshot.conv[0]
-            for pool, part in zip(pools, snapshot.rec):
-                pool[s] = part[0]
+            return snapshot.conv, snapshot.rec
+        assert self.rec_state is not None
+        if (
+            not isinstance(snapshot.rec, mx.array)
+            or snapshot.rec.shape != (1, self.hv, self.dv, self.dk)
+            or snapshot.rec.dtype != self.rec_state.dtype
+        ):
+            raise ValueError("GDN dense snapshot shape/dtype mismatch")
+        return snapshot.conv, snapshot.rec
+
+    def _apply_prepared_restore(
+        self,
+        slots: Sequence[int],
+        conv: mx.array,
+        rec: mx.array | tuple[mx.array, ...],
+    ) -> None:
+        if not slots:
+            return
+        if self.replay_ring is not None and self.replay_ring.has_pending:
+            self.replay_ring.reset_slots(tuple(slots))
+        if self.state_mode in GDN_BLK32_STATE_MODES:
+            pools = self._blk32_pools()
+            assert isinstance(rec, tuple)
+            for s in slots:
+                self.conv_state[s] = conv[0]
+                for pool, part in zip(pools, rec):
+                    pool[s] = part[0]
         else:
-            assert self.rec_state is not None
-            if (
-                not isinstance(snapshot.rec, mx.array)
-                or snapshot.rec.shape != (1, self.hv, self.dv, self.dk)
-                or snapshot.rec.dtype != self.rec_state.dtype
-            ):
-                raise ValueError("GDN dense snapshot shape/dtype mismatch")
-            if self.replay_ring is not None and self.replay_ring.has_pending:
-                self.replay_ring.reset_slots((s,))
-            self.conv_state[s] = snapshot.conv[0]
-            self.rec_state[s] = snapshot.rec[0]
+            assert self.rec_state is not None and isinstance(rec, mx.array)
+            for s in slots:
+                self.conv_state[s] = conv[0]
+                self.rec_state[s] = rec[0]
+
+    def restore_slot(self, slot_id: int, snapshot: DeltaSlotSnapshot) -> None:
+        """Restore raw or RHT-128/FP16 resting snapshot into `slot_id` (active state stays exact FP32)."""
+        s = _validate_slot_id(slot_id, self.b_slots)
+        conv, rec = self._prepare_restore(snapshot)
+        self._apply_prepared_restore((s,), conv, rec)
 
     def extract_b1_cache(self, slot_id: int) -> DeltaSlotCache:
         """Copy one slot's active uncompressed GDN state into an ordinary `B=1` `DeltaSlotCache`."""
@@ -2979,12 +3098,32 @@ class Qwen4Cache:
         default_b1_codec = (
             resolve_resting_gdn_codec("auto") if override_codec is None else override_codec
         )
-        self.flush_replay_rings()
+        eff_min_snr = _validate_min_snr_db(min_snr_db)
         if isinstance(slot_id, (bool, np.bool_)) or not isinstance(slot_id, (int, np.integer)):
             raise ValueError(f"slot_id must be a non-negative integer, got {slot_id!r}")
         s = int(slot_id)
         if s < 0:
             raise ValueError(f"slot_id must be >= 0, got {slot_id!r}")
+        # Validate slot bounds and layer codecs BEFORE flushing any replay ring or evaluating arrays.
+        for entry in self.layers:
+            if isinstance(entry, RollingDeltaSlotCache):
+                _validate_slot_id(s, entry.b_slots)
+                if override_codec is None:
+                    resolve_resting_gdn_codec(entry.resting_snapshot_codec)
+            elif isinstance(entry, DeltaSlotCache):
+                if entry.conv_state is not None and entry.conv_state.ndim >= 1:
+                    _validate_slot_id(s, int(entry.conv_state.shape[0]))
+                raw_b = entry._raw_rec_base()
+                if isinstance(raw_b, tuple) and raw_b and raw_b[0].ndim >= 1:
+                    _validate_slot_id(s, int(raw_b[0].shape[0]))
+                elif isinstance(raw_b, mx.array) and raw_b.ndim >= 1:
+                    _validate_slot_id(s, int(raw_b.shape[0]))
+            elif isinstance(entry, BatchQSAKVCache):
+                _validate_slot_id(s, entry.b_slots)
+        for ple_state in self.ple_states.values():
+            _validate_slot_id(s, int(ple_state.conv.shape[0]))
+
+        self.flush_replay_rings()
         # Flush rolling rings and batch-eval eligible FP32 GDN states once before NEON encoding.
         pre_eval: list[mx.array] = []
         for entry in self.layers:
@@ -3016,7 +3155,7 @@ class Qwen4Cache:
                     s,
                     materialize=False,
                     compress_gdn_state=override_codec,
-                    min_snr_db=min_snr_db,
+                    min_snr_db=eff_min_snr,
                     layer_idx=i,
                 )
                 gdn_snaps[i] = gs
@@ -3039,7 +3178,7 @@ class Qwen4Cache:
                         raw_rec,
                         slot_id=s,
                         layer_idx=i,
-                        min_snr_db=min_snr_db,
+                        min_snr_db=eff_min_snr,
                     )
                     if (
                         default_b1_codec == RESTING_GDN_CODEC_RHT128
@@ -3085,56 +3224,65 @@ class Qwen4Cache:
         *,
         model: "Qwen4LanguageModel | None" = None,
     ) -> None:
-        """Restore a `snapshot_slot` payload into `slot_id` (GDN, QSA, and PLE)."""
+        """Atomically validate/decode and restore a `snapshot_slot` payload into `slot_id` (GDN, QSA, and PLE)."""
         if isinstance(slot_id, (bool, np.bool_)) or not isinstance(slot_id, (int, np.integer)):
             raise ValueError(f"slot_id must be a non-negative integer, got {slot_id!r}")
         s = int(slot_id)
         if s < 0:
             raise ValueError(f"slot_id must be >= 0, got {slot_id!r}")
+        if not isinstance(snapshot, dict):
+            raise TypeError(f"snapshot must be a dict, got {type(snapshot).__name__}")
         gdn_snaps = snapshot.get("gdn", {})
         qsa_snaps = snapshot.get("qsa", {})
         ple_snaps = snapshot.get("ple", {})
+        if not isinstance(gdn_snaps, dict) or not isinstance(qsa_snaps, dict) or not isinstance(ple_snaps, dict):
+            raise TypeError("snapshot 'gdn', 'qsa', and 'ple' entries must be dicts")
+
+        # Phase 1: Validate every layer & decode all compressed/copied GDN payloads before ANY mutation.
+        prepared_rolling: dict[int, tuple[mx.array, mx.array | tuple[mx.array, ...]]] = {}
+        prepared_b1: dict[int, tuple[mx.array | None, mx.array | tuple[mx.array, ...] | None]] = {}
+        qsa_targets: list[tuple[int, BatchQSAKVCache, Any]] = []
+        ple_targets: list[tuple[int, PLEState, Any]] = []
+
         for i, entry in enumerate(self.layers):
             if isinstance(entry, RollingDeltaSlotCache) and i in gdn_snaps:
-                entry.restore_slot(s, gdn_snaps[i])
+                _validate_slot_id(s, entry.b_slots)
+                prepared_rolling[i] = entry._prepare_restore(gdn_snaps[i])
             elif isinstance(entry, DeltaSlotCache) and i in gdn_snaps:
-                gs = gdn_snaps[i]
-                if isinstance(gs, tuple) and len(gs) == 4 and gs[0] == "delta_b1":
-                    _, _mode, conv, rec = gs
-                    entry.conv_state = _detach_copy(conv) if conv is not None else None
-                    if isinstance(rec, tuple):
-                        entry.rec_state = tuple(_detach_copy(p) for p in rec)
-                    else:
-                        entry.rec_state = _detach_copy(rec) if rec is not None else None
-                elif isinstance(gs, DeltaSlotSnapshot):
-                    if gs.kind in _COMPRESSED_GDN_SNAPSHOT_KINDS:
-                        if entry.state_mode != "fp32":
-                            raise ValueError(
-                                f"Compressed GDN snapshot kind {gs.kind!r} requires live fp32 "
-                                f"DeltaSlotCache, got mode={entry.state_mode!r}"
-                            )
-                        rec_f32 = _decode_resting_gdn_snapshot_rec(gs)
-                        entry.conv_state = _detach_copy(gs.conv) if gs.conv is not None else None
-                        entry.rec_state = rec_f32
-                    elif gs.kind in _UNCOMPRESSED_GDN_SNAPSHOT_KINDS:
-                        entry.conv_state = _detach_copy(gs.conv) if gs.conv is not None else None
-                        entry.rec_state = (
-                            tuple(_detach_copy(p) for p in gs.rec)
-                            if isinstance(gs.rec, tuple)
-                            else (_detach_copy(gs.rec) if gs.rec is not None else None)
-                        )
-                    else:
-                        raise ValueError(f"Unsupported GDN snapshot kind: {gs.kind!r}")
+                prepared_b1[i] = _prepare_delta_b1_restore(entry, gdn_snaps[i], repeat_b=1)
             elif isinstance(entry, BatchQSAKVCache) and i in qsa_snaps:
-                idx_mod = (
-                    model.layers[i].self_attn.indexer
-                    if (model is not None and not model.layers[i].is_linear)
-                    else None
-                )
-                entry.restore_slot(s, qsa_snaps[i], indexer=idx_mod)
+                _validate_slot_id(s, entry.b_slots)
+                qs = qsa_snaps[i]
+                if not isinstance(qs, QSASnapshot):
+                    raise TypeError(f"QSA snapshot for layer {i} must be QSASnapshot, got {type(qs).__name__}")
+                qsa_targets.append((i, entry, qs))
         for i, ple_state in self.ple_states.items():
             if i in ple_snaps:
-                ple_state.restore(ple_snaps[i], slot_ids=(s,))
+                _validate_slot_id(s, int(ple_state.conv.shape[0]))
+                ps = ple_snaps[i]
+                if not isinstance(ps, PLESnapshot):
+                    raise TypeError(f"PLE snapshot for layer {i} must be PLESnapshot, got {type(ps).__name__}")
+                ple_targets.append((i, ple_state, ps))
+
+        # Phase 2: Commit validated updates across all banks.
+        for i, entry, qs in qsa_targets:
+            idx_mod = (
+                model.layers[i].self_attn.indexer
+                if (model is not None and not model.layers[i].is_linear)
+                else None
+            )
+            entry.restore_slot(s, qs, indexer=idx_mod)
+        for i, (conv, rec) in prepared_rolling.items():
+            entry = self.layers[i]
+            assert isinstance(entry, RollingDeltaSlotCache)
+            entry._apply_prepared_restore((s,), conv, rec)
+        for i, (conv, rec) in prepared_b1.items():
+            entry = self.layers[i]
+            assert isinstance(entry, DeltaSlotCache)
+            entry.conv_state = conv
+            entry.rec_state = rec
+        for _i, ple_state, ps in ple_targets:
+            ple_state.restore(ps, slot_ids=(s,))
 
     def attach_shared_prefix(
         self,
@@ -3142,112 +3290,62 @@ class Qwen4Cache:
         *,
         restore_gdn_ple: bool = True,
     ) -> int:
-        """Attach `1x` zero-copy QSA shared prefix across all slots (and optionally seed GDN/PLE)."""
+        """Atomically validate/decode and attach `1x` zero-copy QSA shared prefix across all slots (plus optional GDN/PLE)."""
+        if not isinstance(snapshot, dict):
+            raise TypeError(f"snapshot must be a dict, got {type(snapshot).__name__}")
         gdn_snaps = snapshot.get("gdn", {})
         qsa_snaps = snapshot.get("qsa", {})
         ple_snaps = snapshot.get("ple", {})
+        if not isinstance(gdn_snaps, dict) or not isinstance(qsa_snaps, dict) or not isinstance(ple_snaps, dict):
+            raise TypeError("snapshot 'gdn', 'qsa', and 'ple' entries must be dicts")
         b_slots = 1
         pfx_len = 0
         for entry in self.layers:
             if isinstance(entry, BatchQSAKVCache):
                 b_slots = entry.b_slots
                 break
+
+        # Phase 1: Validate every QSA/GDN/PLE payload and decode compressed GDN once BEFORE ANY mutation.
+        qsa_targets: list[tuple[BatchQSAKVCache, Any]] = []
+        prepared_rolling: dict[int, tuple[mx.array, mx.array | tuple[mx.array, ...]]] = {}
+        prepared_b1: dict[int, tuple[mx.array | None, mx.array | tuple[mx.array, ...] | None]] = {}
+        ple_targets: list[tuple[PLEState, Any]] = []
+
         for i, entry in enumerate(self.layers):
             if isinstance(entry, BatchQSAKVCache) and i in qsa_snaps:
-                pfx_len = entry.attach_shared_prefix(qsa_snaps[i])
+                qs = qsa_snaps[i]
+                if not isinstance(qs, QSASnapshot):
+                    raise TypeError(f"QSA snapshot for layer {i} must be QSASnapshot, got {type(qs).__name__}")
+                qsa_targets.append((entry, qs))
         if restore_gdn_ple:
             for i, entry in enumerate(self.layers):
                 if isinstance(entry, RollingDeltaSlotCache) and i in gdn_snaps:
-                    gs = gdn_snaps[i]
-                    if isinstance(gs, DeltaSlotSnapshot) and gs.kind in _COMPRESSED_GDN_SNAPSHOT_KINDS:
-                        if (
-                            entry.state_mode != "fp32"
-                            or entry.rec_state is None
-                            or entry.rec_state.dtype != mx.float32
-                        ):
-                            raise ValueError(
-                                f"Compressed GDN snapshot kind {gs.kind!r} requires live fp32 state, "
-                                f"got mode={entry.state_mode!r}"
-                            )
-                        if (
-                            not isinstance(gs.conv, mx.array)
-                            or gs.conv.shape != (1, entry.conv_depth, entry.channels)
-                            or gs.conv.dtype != entry.conv_dtype
-                        ):
-                            raise ValueError("GDN snapshot conv shape/dtype mismatch")
-                        rec_f32 = _decode_resting_gdn_snapshot_rec(
-                            gs, expected_shape=(1, entry.hv, entry.dv, entry.dk)
-                        )
-                        if entry.replay_ring is not None and entry.replay_ring.has_pending:
-                            entry.replay_ring.reset_slots(tuple(range(entry.b_slots)))
-                        for s in range(entry.b_slots):
-                            entry.conv_state[s] = gs.conv[0]
-                            entry.rec_state[s] = rec_f32[0]
-                    else:
-                        for s in range(entry.b_slots):
-                            entry.restore_slot(s, gs)
+                    prepared_rolling[i] = entry._prepare_restore(gdn_snaps[i])
                 elif isinstance(entry, DeltaSlotCache) and i in gdn_snaps:
-                    gs = gdn_snaps[i]
-                    if isinstance(gs, tuple) and len(gs) == 4 and gs[0] == "delta_b1":
-                        _, _mode, conv, rec = gs
-                        entry.conv_state = (
-                            mx.repeat(conv, b_slots, axis=0)
-                            if (conv is not None and b_slots > 1)
-                            else (_detach_copy(conv) if conv is not None else None)
-                        )
-                        if isinstance(rec, tuple):
-                            entry.rec_state = tuple(
-                                mx.repeat(p, b_slots, axis=0) if b_slots > 1 else _detach_copy(p)
-                                for p in rec
-                            )
-                        elif rec is not None:
-                            entry.rec_state = mx.repeat(rec, b_slots, axis=0) if b_slots > 1 else _detach_copy(rec)
-                        else:
-                            entry.rec_state = None
-                    elif isinstance(gs, DeltaSlotSnapshot):
-                        if gs.kind in _COMPRESSED_GDN_SNAPSHOT_KINDS:
-                            if entry.state_mode != "fp32":
-                                raise ValueError(
-                                    f"Compressed GDN snapshot kind {gs.kind!r} requires live fp32 "
-                                    f"DeltaSlotCache, got mode={entry.state_mode!r}"
-                                )
-                            rec_f32 = _decode_resting_gdn_snapshot_rec(gs)
-                            entry.conv_state = (
-                                mx.repeat(gs.conv, b_slots, axis=0)
-                                if (gs.conv is not None and b_slots > 1)
-                                else (_detach_copy(gs.conv) if gs.conv is not None else None)
-                            )
-                            entry.rec_state = (
-                                mx.repeat(rec_f32, b_slots, axis=0) if b_slots > 1 else rec_f32
-                            )
-                        elif gs.kind in _UNCOMPRESSED_GDN_SNAPSHOT_KINDS:
-                            entry.conv_state = (
-                                mx.repeat(gs.conv, b_slots, axis=0)
-                                if (gs.conv is not None and b_slots > 1)
-                                else (_detach_copy(gs.conv) if gs.conv is not None else None)
-                            )
-                            entry.rec_state = (
-                                tuple(
-                                    mx.repeat(p, b_slots, axis=0) if b_slots > 1 else _detach_copy(p)
-                                    for p in gs.rec
-                                )
-                                if isinstance(gs.rec, tuple)
-                                else (
-                                    (
-                                        mx.repeat(gs.rec, b_slots, axis=0)
-                                        if b_slots > 1
-                                        else _detach_copy(gs.rec)
-                                    )
-                                    if gs.rec is not None
-                                    else None
-                                )
-                            )
-                        else:
-                            raise ValueError(f"Unsupported GDN snapshot kind: {gs.kind!r}")
+                    prepared_b1[i] = _prepare_delta_b1_restore(entry, gdn_snaps[i], repeat_b=b_slots)
             for i, ple_state in self.ple_states.items():
                 if i in ple_snaps:
-                    for s in range(int(ple_state.conv.shape[0])):
-                        ple_state.restore(ple_snaps[i], slot_ids=(s,))
+                    ps = ple_snaps[i]
+                    if not isinstance(ps, PLESnapshot):
+                        raise TypeError(f"PLE snapshot for layer {i} must be PLESnapshot, got {type(ps).__name__}")
+                    ple_targets.append((ple_state, ps))
+
+        # Phase 2: Commit validated QSA, GDN, and PLE updates across all slots.
+        for entry, qs in qsa_targets:
+            pfx_len = entry.attach_shared_prefix(qs)
+        if restore_gdn_ple:
+            for i, (conv, rec) in prepared_rolling.items():
+                entry = self.layers[i]
+                assert isinstance(entry, RollingDeltaSlotCache)
+                entry._apply_prepared_restore(tuple(range(entry.b_slots)), conv, rec)
+            for i, (conv, rec) in prepared_b1.items():
+                entry = self.layers[i]
+                assert isinstance(entry, DeltaSlotCache)
+                entry.conv_state = conv
+                entry.rec_state = rec
+            for ple_state, ps in ple_targets:
+                for s in range(int(ple_state.conv.shape[0])):
+                    ple_state.restore(ps, slot_ids=(s,))
         return pfx_len
 
 

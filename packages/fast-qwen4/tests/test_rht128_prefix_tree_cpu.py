@@ -605,3 +605,349 @@ def test_rht128_concurrent_thread_safety_cpu() -> None:
         assert parallel[i][0] == golden[i][0]
         assert parallel[i][1] == golden[i][1]
         assert parallel[i][2] >= 45.0
+
+
+def _attach_pending_replay_ring(
+    cache_obj: RollingDeltaSlotCache | DeltaSlotCache,
+    *,
+    b_slots: int,
+    hv: int,
+    dv: int,
+    dk: int,
+) -> None:
+    """Attach a synthetic pending ReplaySsmRingBuffer entry without flushing."""
+    from fast_shared.gdn_kernels import ReplaySsmRingBuffer
+
+    ring = ReplaySsmRingBuffer(window_size=8)
+    k_acc = mx.ones((b_slots, 1, max(1, hv // 2), dk), dtype=mx.bfloat16) * 0.05
+    vt_acc = mx.ones((b_slots, 1, hv, dv), dtype=mx.bfloat16) * 0.05
+    g_acc = mx.ones((b_slots, 1, hv), dtype=mx.float32) * 0.95  # guard: allow-fp32
+    if isinstance(cache_obj, RollingDeltaSlotCache):
+        ring.append_ragged(k_acc, vt_acc, valid_lengths=[1] * b_slots, g=g_acc)
+    else:
+        ring.append(k_acc, vt_acc, g=g_acc)
+    assert ring.has_pending
+    cache_obj.replay_ring = ring
+
+
+def test_rht128_two_phase_multilayer_atomicity_restore_and_attach_cpu() -> None:
+    """P1-1: Mid-way failure in Qwen4Cache.restore_slot & attach_shared_prefix mutates ZERO prior layers (GDN/ring/QSA)."""
+    from fast_qwen4.qsa import BatchQSAKVCache
+
+    rng = np.random.default_rng(611)
+    hv, dv, dk = 4, 32, 128
+
+    def _make_4layer_cache(b_slots: int, *, fill_qsa: bool) -> Qwen4Cache:
+        l0 = RollingDeltaSlotCache(b_slots, 3, 64, hv, dv, dk, state_mode="fp32", layer_idx=0)
+        l0.rec_state = mx.array(_make_heavy_tail_state(rng, (b_slots, hv, dv, dk)))
+        l0.conv_state = mx.array(rng.standard_normal((b_slots, 3, 64)).astype(np.float32)).astype(mx.bfloat16)
+        l1 = BatchQSAKVCache(
+            b_slots,
+            32,
+            n_kv_heads=1,
+            head_dim=32,
+            index_head_dim=16,
+            compress_ratio=4,
+            dtype=mx.bfloat16,
+            kv_mode="bf16",
+        )
+        if fill_qsa:
+            k_in = mx.array(rng.standard_normal((b_slots, 8, 1, 32)).astype(np.float32)).astype(mx.bfloat16)
+            v_in = mx.array(rng.standard_normal((b_slots, 8, 1, 32)).astype(np.float32)).astype(mx.bfloat16)
+            ik_in = mx.array(rng.standard_normal((b_slots, 8, 16)).astype(np.float32)).astype(mx.bfloat16)
+            l1.append(k_in, v_in, ik_in)
+        l2 = DeltaSlotCache(
+            "fp32",
+            conv_state=mx.array(rng.standard_normal((b_slots, 3, 64)).astype(np.float32)).astype(mx.bfloat16),
+            rec_state=mx.array(_make_heavy_tail_state(rng, (b_slots, hv, dv, dk))),
+            layer_idx=2,
+        )
+        l3 = RollingDeltaSlotCache(b_slots, 3, 64, hv, dv, dk, state_mode="fp32", layer_idx=3)
+        l3.rec_state = mx.array(_make_heavy_tail_state(rng, (b_slots, hv, dv, dk)))
+        l3.conv_state = mx.array(rng.standard_normal((b_slots, 3, 64)).astype(np.float32)).astype(mx.bfloat16)
+        mx.eval(l0.rec_state, l0.conv_state, l2.conv_state, l2._raw_rec_base(), l3.rec_state, l3.conv_state)
+        return Qwen4Cache(layers=[l0, l1, l2, l3], ple_states={})
+
+    # Capture a valid compressed snapshot from a source cache (with 8 QSA tokens)
+    src = _make_4layer_cache(1, fill_qsa=True)
+    good_snap = snapshot_cache_prefix(src, 0, compress_gdn_state=True)
+    assert good_snap["gdn"][0].kind == "gdn_fp16"
+    assert good_snap["gdn"][2].kind == "gdn_rht128"
+    assert good_snap["gdn"][3].kind == "gdn_rht128"
+
+    # Corrupt ONLY layer 3 (last layer) with out-of-range codec_meta
+    bad_l3 = DeltaSlotSnapshot(
+        "gdn_rht128",
+        good_snap["gdn"][3].conv,
+        good_snap["gdn"][3].rec,
+        codec_meta=(-1, 32),
+    )
+    bad_snap = {
+        "gdn": {0: good_snap["gdn"][0], 2: good_snap["gdn"][2], 3: bad_l3},
+        "qsa": dict(good_snap["qsa"]),
+        "ple": {},
+    }
+
+    # 1. restore_slot atomicity with pending replay rings on L0 & L2 and live QSA on L1
+    dst_r = _make_4layer_cache(2, fill_qsa=True)
+    _attach_pending_replay_ring(dst_r.layers[0], b_slots=2, hv=hv, dv=dv, dk=dk)
+    _attach_pending_replay_ring(dst_r.layers[2], b_slots=2, hv=hv, dv=dv, dk=dk)
+    l0_rec_before = np.array(dst_r.layers[0].rec_state, dtype=np.float32).copy()
+    l0_conv_before = np.array(dst_r.layers[0].conv_state.astype(mx.float32), dtype=np.float32).copy()
+    l1_off_before = list(dst_r.layers[1].offsets)
+    l1_k_before = np.array(dst_r.layers[1].k_buf.astype(mx.float32), dtype=np.float32).copy()
+    l2_rec_before = np.array(dst_r.layers[2]._raw_rec_base(), dtype=np.float32).copy()
+    l2_conv_before = np.array(dst_r.layers[2].conv_state.astype(mx.float32), dtype=np.float32).copy()
+
+    with pytest.raises(ValueError, match="out of range"):
+        dst_r.restore_slot(0, bad_snap)
+
+    assert dst_r.layers[0].replay_ring is not None and dst_r.layers[0].replay_ring.has_pending
+    assert dst_r.layers[2].replay_ring is not None and dst_r.layers[2].replay_ring.has_pending
+    assert np.array_equal(np.array(dst_r.layers[0].rec_state, dtype=np.float32), l0_rec_before)
+    assert np.array_equal(np.array(dst_r.layers[0].conv_state.astype(mx.float32), dtype=np.float32), l0_conv_before)
+    assert list(dst_r.layers[1].offsets) == l1_off_before
+    assert np.array_equal(np.array(dst_r.layers[1].k_buf.astype(mx.float32), dtype=np.float32), l1_k_before)
+    assert np.array_equal(np.array(dst_r.layers[2]._raw_rec_base(), dtype=np.float32), l2_rec_before)
+    assert np.array_equal(np.array(dst_r.layers[2].conv_state.astype(mx.float32), dtype=np.float32), l2_conv_before)
+
+    # 2. attach_shared_prefix atomicity: empty QSA on L1 must NOT be attached when L3 fails!
+    dst_a = _make_4layer_cache(2, fill_qsa=False)
+    _attach_pending_replay_ring(dst_a.layers[0], b_slots=2, hv=hv, dv=dv, dk=dk)
+    _attach_pending_replay_ring(dst_a.layers[2], b_slots=2, hv=hv, dv=dv, dk=dk)
+    a0_rec_before = np.array(dst_a.layers[0].rec_state, dtype=np.float32).copy()
+    a2_rec_before = np.array(dst_a.layers[2]._raw_rec_base(), dtype=np.float32).copy()
+
+    with pytest.raises(ValueError, match="out of range"):
+        dst_a.attach_shared_prefix(bad_snap)
+
+    assert dst_a.layers[1].shared_prefix_len == 0
+    assert dst_a.layers[1]._shared_prefix is None
+    assert dst_a.layers[0].replay_ring is not None and dst_a.layers[0].replay_ring.has_pending
+    assert dst_a.layers[2].replay_ring is not None and dst_a.layers[2].replay_ring.has_pending
+    assert np.array_equal(np.array(dst_a.layers[0].rec_state, dtype=np.float32), a0_rec_before)
+    assert np.array_equal(np.array(dst_a.layers[2]._raw_rec_base(), dtype=np.float32), a2_rec_before)
+
+
+def test_rht128_codec_meta_bounds_and_delta_b1_fail_closed_cpu() -> None:
+    """P1-2 & P1-3: Validate seed/rph integer bounds and fail-closed DeltaSlotCache kind/container/type checks."""
+    rng = np.random.default_rng(707)
+    hv, dv, dk = 4, 32, 128
+    st = _make_heavy_tail_state(rng, (1, hv, dv, dk))
+    cv = mx.array(rng.standard_normal((1, 3, 64)).astype(np.float32)).astype(mx.bfloat16)
+    mx.eval(cv)
+
+    src_rc = RollingDeltaSlotCache(1, 3, 64, hv, dv, dk, state_mode="fp32", layer_idx=2)
+    src_rc.rec_state = mx.array(st)
+    src_rc.conv_state = cv
+    mx.eval(src_rc.rec_state)
+    valid_sn = src_rc.snapshot_slot(0, compress_gdn_state=True)
+    assert valid_sn.kind == "gdn_rht128"
+
+    # P1-2: Out-of-bounds seed/rows_per_head rejected fail-closed
+    for bad_meta in (
+        (-1, 32),
+        (1 << 64, 32),
+        (42, -1),
+        (42, 1 << 63),
+        (True, 32),
+        (42, False),
+    ):
+        bad_sn = DeltaSlotSnapshot("gdn_rht128", cv, valid_sn.rec, codec_meta=bad_meta)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            src_rc.restore_slot(0, bad_sn)
+
+    # Boundary valid values (seed=0, seed=2^64-1, rph=0) decode cleanly
+    from fast_shared._state_codec_neon import rht128_encode
+
+    for edge_seed, edge_rph in ((0, 0), ((1 << 64) - 1, dv)):
+        enc = rht128_encode(st, seed=edge_seed, rows_per_head=edge_rph, compute_snr=True)
+        sn_edge = DeltaSlotSnapshot("gdn_rht128", cv, (enc.codes_i8, enc.scales_u16), codec_meta=(edge_seed, edge_rph))
+        dst_rc = RollingDeltaSlotCache(1, 3, 64, hv, dv, dk, state_mode="fp32", layer_idx=2)
+        dst_rc.restore_slot(0, sn_edge)
+        mx.eval(dst_rc.rec_state)
+        assert _snr_db(st, np.array(dst_rc.rec_state, dtype=np.float32)) >= 45.0
+
+    # P1-3: DeltaSlotCache fail-closed validation (unknown container, kind mismatch, non-mx.array conv/rec)
+    orig_conv = mx.ones((1, 3, 64), dtype=mx.bfloat16) * 2.0
+    orig_rec = mx.ones((1, hv, dv, dk), dtype=mx.float32) * 3.0
+    mx.eval(orig_conv, orig_rec)
+    b1_fp32 = DeltaSlotCache("fp32", conv_state=orig_conv, rec_state=orig_rec, layer_idx=1)
+    q4_b1 = Qwen4Cache(layers=[b1_fp32], ple_states={})
+
+    for bad_container in ({"unexpected": 1}, 12345, ("wrong_tag", "fp32", orig_conv, orig_rec), "bad"):
+        with pytest.raises(TypeError):
+            q4_b1.restore_slot(0, {"gdn": {0: bad_container}, "qsa": {}, "ple": {}})
+        with pytest.raises(TypeError):
+            q4_b1.attach_shared_prefix({"gdn": {0: bad_container}, "qsa": {}, "ple": {}})
+
+    # Kind mismatch: packed snapshot into fp32 DeltaSlotCache, raw snapshot into int8_ef4 DeltaSlotCache
+    packed_i8 = DeltaSlotSnapshot("gdn_i8", cv, (mx.zeros((1, hv, dv, dk), dtype=mx.int8), mx.zeros((1, hv, dv, dk // 32), dtype=mx.bfloat16)))
+    with pytest.raises(ValueError, match="does not match DeltaSlotCache mode"):
+        q4_b1.restore_slot(0, {"gdn": {0: packed_i8}, "qsa": {}, "ple": {}})
+
+    b1_ef4 = DeltaSlotCache("int8_ef4", layer_idx=1)
+    q4_ef4 = Qwen4Cache(layers=[b1_ef4], ple_states={})
+    raw_sn = DeltaSlotSnapshot("gdn_raw", cv, mx.array(st))
+    with pytest.raises(ValueError, match="does not match DeltaSlotCache mode"):
+        q4_ef4.restore_slot(0, {"gdn": {0: raw_sn}, "qsa": {}, "ple": {}})
+    with pytest.raises(ValueError, match="does not match DeltaSlotCache mode"):
+        q4_ef4.attach_shared_prefix({"gdn": {0: packed_i8}, "qsa": {}, "ple": {}})
+
+    # Non-mx.array conv or rec on uncompressed DeltaSlotSnapshot / legacy delta_b1 rejected BEFORE mutating conv_state
+    bad_rec_snap = DeltaSlotSnapshot("gdn_raw", cv, np.zeros((1, hv, dv, dk), dtype=np.float32))
+    with pytest.raises(TypeError):
+        q4_b1.restore_slot(0, {"gdn": {0: bad_rec_snap}, "qsa": {}, "ple": {}})
+    bad_conv_snap = DeltaSlotSnapshot("gdn_raw", np.zeros((1, 3, 64), dtype=np.float32), mx.array(st))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        q4_b1.restore_slot(0, {"gdn": {0: bad_conv_snap}, "qsa": {}, "ple": {}})
+    bad_legacy = ("delta_b1", "fp32", cv, np.zeros((1, hv, dv, dk), dtype=np.float32))
+    with pytest.raises(TypeError):
+        q4_b1.restore_slot(0, {"gdn": {0: bad_legacy}, "qsa": {}, "ple": {}})
+    # Original conv_state and rec_state remained completely untouched
+    assert float(mx.mean(b1_fp32.conv_state.astype(mx.float32))) == pytest.approx(2.0)
+    assert float(mx.mean(b1_fp32.rec_state)) == pytest.approx(3.0)
+
+
+def test_rht128_pre_flush_validation_min_snr_and_snapshot_nbytes_cpu() -> None:
+    """P2-1, P2-2, P2-3: Validate args before flushing replay rings, reject bool min_snr_db, and fail-closed snapshot_nbytes."""
+    hv, dv, dk = 4, 32, 128
+    rc = RollingDeltaSlotCache(2, 3, 64, hv, dv, dk, state_mode="fp32", layer_idx=1)
+    _attach_pending_replay_ring(rc, b_slots=2, hv=hv, dv=dv, dk=dk)
+
+    # P2-1 & P2-3: Invalid slot_id, layer_idx, compress_gdn_state, or min_snr_db MUST NOT flush replay_ring!
+    for bad_kwargs in (
+        {"slot_id": 2},
+        {"slot_id": True},
+        {"slot_id": 0, "layer_idx": -1},
+        {"slot_id": 0, "compress_gdn_state": "invalid_codec"},
+        {"slot_id": 0, "compress_gdn_state": True, "min_snr_db": True},
+        {"slot_id": 0, "compress_gdn_state": True, "min_snr_db": False},
+        {"slot_id": 0, "compress_gdn_state": True, "min_snr_db": float("nan")},
+        {"slot_id": 0, "compress_gdn_state": True, "min_snr_db": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            rc.snapshot_slot(**bad_kwargs)  # type: ignore[arg-type]
+        assert rc.replay_ring is not None and rc.replay_ring.has_pending
+
+    # Same pre-flush guarantee on Qwen4Cache.snapshot_slot
+    b1 = DeltaSlotCache("fp32", conv_state=mx.zeros((1, 3, 64), dtype=mx.bfloat16), rec_state=mx.zeros((1, hv, dv, dk), dtype=mx.float32), layer_idx=1)
+    _attach_pending_replay_ring(b1, b_slots=1, hv=hv, dv=dv, dk=dk)
+    q4c = Qwen4Cache(layers=[rc, b1], ple_states={})
+    for bad_call in (
+        {"slot_id": 1},  # out-of-bounds for b1 (batch=1)
+        {"slot_id": 0, "compress_gdn_state": "nope"},
+        {"slot_id": 0, "compress_gdn_state": True, "min_snr_db": True},
+    ):
+        with pytest.raises(ValueError):
+            q4c.snapshot_slot(**bad_call)  # type: ignore[arg-type]
+        assert rc.replay_ring is not None and rc.replay_ring.has_pending
+        assert b1.replay_ring is not None and b1.replay_ring.has_pending
+
+    # P2-2: snapshot_nbytes handles NumPy scalars cleanly and raises TypeError on unknown / bool-nbytes objects
+    assert snapshot_nbytes(None) == 0
+    assert snapshot_nbytes(np.float32(1.5)) == 0
+    assert snapshot_nbytes(np.int64(9)) == 0
+    assert snapshot_nbytes(np.bool_(True)) == 0
+    assert snapshot_nbytes(mx.float32) == 0
+    assert snapshot_nbytes(np.dtype("float32")) == 0
+    assert snapshot_nbytes(b"abcd") == 4
+    with pytest.raises(TypeError):
+        snapshot_nbytes(object())
+
+    class _BoolNbytes:
+        nbytes = True
+
+    with pytest.raises(TypeError):
+        snapshot_nbytes(_BoolNbytes())
+
+
+def test_rht128_scratch_bypass_mx_array_decode_and_legacy_delta_b1_cpu() -> None:
+    """P2-4: Exercise >8 MiB scratch-bypass path, mx.array decode branches, and non-empty legacy delta_b1 restore/attach."""
+    rng = np.random.default_rng(808)
+
+    # 1. > 8 MiB scratch-bypass decode path (32 * 513 * 128 = 2,101,248 elems > 2,097,152 = 8 MiB cap)
+    hv_big, dv_big, dk_big = 32, 513, 128
+    assert hv_big * dv_big * dk_big > q4_model._MAX_THREAD_SCRATCH_ELEMS
+    big_x = rng.standard_normal((1, hv_big, dv_big, dk_big)).astype(np.float32) * np.float32(0.2)
+    c_big_src = RollingDeltaSlotCache(1, 3, 16, hv_big, dv_big, dk_big, state_mode="fp32", layer_idx=2)
+    c_big_src.rec_state = mx.array(big_x)
+    mx.eval(c_big_src.rec_state, c_big_src.conv_state)
+    sn_big = c_big_src.snapshot_slot(0, compress_gdn_state=True)
+    assert sn_big.kind == "gdn_rht128"
+    c_big_dst = RollingDeltaSlotCache(1, 3, 16, hv_big, dv_big, dk_big, state_mode="fp32", layer_idx=2)
+    c_big_dst.restore_slot(0, sn_big)
+    mx.eval(c_big_dst.rec_state)
+    assert _snr_db(big_x, np.array(c_big_dst.rec_state, dtype=np.float32)) >= 45.0
+
+    # 2. mx.array decode branches in _decode_resting_gdn_snapshot_rec (both gdn_rht128 and gdn_fp16, uint16 & float16)
+    hv, dv, dk = 4, 32, 128
+    st = _make_heavy_tail_state(rng, (1, hv, dv, dk))
+    cv = mx.array(rng.standard_normal((1, 3, 64)).astype(np.float32)).astype(mx.bfloat16)
+    mx.eval(cv)
+
+    c_rht = RollingDeltaSlotCache(1, 3, 64, hv, dv, dk, state_mode="fp32", layer_idx=2)
+    c_rht.rec_state = mx.array(st)
+    c_rht.conv_state = cv
+    mx.eval(c_rht.rec_state)
+    sn_rht_np = c_rht.snapshot_slot(0, compress_gdn_state=True)
+    sn_f16_np = c_rht.snapshot_slot(0, compress_gdn_state=True, layer_idx=0)
+    assert sn_rht_np.kind == "gdn_rht128" and sn_f16_np.kind == "gdn_fp16"
+
+    for sn_mx, min_expected_snr in (
+        (
+            DeltaSlotSnapshot(
+                "gdn_rht128",
+                cv,
+                (mx.array(sn_rht_np.rec[0]), mx.array(sn_rht_np.rec[1])),
+                codec_meta=sn_rht_np.codec_meta,
+            ),
+            45.0,
+        ),
+        (
+            DeltaSlotSnapshot(
+                "gdn_rht128",
+                cv,
+                (mx.array(sn_rht_np.rec[0]), mx.array(sn_rht_np.rec[1].view(np.float16))),
+                codec_meta=sn_rht_np.codec_meta,
+            ),
+            45.0,
+        ),
+        (DeltaSlotSnapshot("gdn_fp16", cv, mx.array(sn_f16_np.rec)), 70.0),
+        (DeltaSlotSnapshot("gdn_fp16", cv, mx.array(sn_f16_np.rec.view(np.float16))), 70.0),
+    ):
+        dst_mx = RollingDeltaSlotCache(1, 3, 64, hv, dv, dk, state_mode="fp32", layer_idx=2)
+        dst_mx.restore_slot(0, sn_mx)
+        mx.eval(dst_mx.rec_state)
+        assert _snr_db(st, np.array(dst_mx.rec_state, dtype=np.float32)) >= min_expected_snr
+
+    # 3. Non-empty legacy ("delta_b1", "fp32", conv_mx, rec_mx) restore & attach_shared_prefix (B=1 and B=3)
+    from fast_qwen4.qsa import BatchQSAKVCache
+
+    rec_mx = mx.array(st)
+    mx.eval(rec_mx)
+    legacy_payload = {"gdn": {0: ("delta_b1", "fp32", cv, rec_mx)}, "qsa": {}, "ple": {}}
+
+    dst_b1 = Qwen4Cache(layers=[DeltaSlotCache("fp32", layer_idx=0)], ple_states={})
+    restore_cache_prefix(dst_b1, 0, legacy_payload)
+    mx.eval(dst_b1.layers[0].conv_state, dst_b1.layers[0].rec_state)
+    assert np.array_equal(np.array(dst_b1.layers[0].rec_state, dtype=np.float32), st)
+    assert np.array_equal(
+        np.array(dst_b1.layers[0].conv_state.astype(mx.float32), dtype=np.float32),
+        np.array(cv.astype(mx.float32), dtype=np.float32),
+    )
+
+    # attach_shared_prefix broadcasts legacy delta_b1 across B=3 slots (driven by BatchQSAKVCache.b_slots=3)
+    dst_b3 = Qwen4Cache(
+        layers=[
+            DeltaSlotCache("fp32", layer_idx=0),
+            BatchQSAKVCache(3, 16, n_kv_heads=1, head_dim=32, index_head_dim=16, compress_ratio=4, dtype=mx.bfloat16),
+        ],
+        ple_states={},
+    )
+    dst_b3.attach_shared_prefix(legacy_payload)
+    mx.eval(dst_b3.layers[0].conv_state, dst_b3.layers[0].rec_state)
+    assert dst_b3.layers[0].conv_state.shape == (3, 3, 64)
+    assert dst_b3.layers[0].rec_state.shape == (3, hv, dv, dk)
+    for s in range(3):
+        assert np.array_equal(np.array(dst_b3.layers[0].rec_state[s : s + 1], dtype=np.float32), st)
