@@ -285,7 +285,7 @@ test-cpu: hw-check
 	fi
 
 test-cpu-pausable:
-	$(VENV)/bin/fast-worker run --profile cpu --pausable --label "test-cpu" -- $(MAKE) test-cpu
+	$(PYTHON) -m fast_worker.cli run --profile cpu --pausable --label "test-cpu" -- $(MAKE) test-cpu
 
 test-hw: hw-check
 	@for pkg in fast-shared fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker; do \
