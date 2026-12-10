@@ -112,8 +112,12 @@ def chunked_softcap_ce_loss(
 ) -> mx.array:
     """Compute answer-only chunked softcap cross-entropy via single-pass `@mx.custom_function` VJP.
 
-    Routes through `fast_shared.chunked_head.chunked_ce_loss` so backward never retains all
-    `[chunk, V]` logit tensors simultaneously in MLX's autograd graph (`O(1)` transient RAM in `N_ans`).
+    Assumes ``lm_head_fn`` uses **frozen** head weights (differentiating w.r.t. ``h_ans_2d`` via
+    ``fast_shared.chunked_head.chunked_ce_loss`` so backward never retains all ``[chunk, V]`` logit
+    tensors simultaneously in MLX's autograd graph, keeping transient RAM ``O(1)`` in ``N_ans``).
+    If ``lm_head_fn`` is a LoRA-wrapped trainable head module (exposing ``lora_a``/``lora_b`` or
+    ``lora_A``/``lora_B``), falls back cleanly to standard MLX autograd chunking so adapter weights
+    on ``lm_head`` still receive exact gradients.
 
     When ``token_weights`` is ``None``, returns the mean over all answer tokens.
     When ``token_weights`` is provided (shape ``(N_ans,)``, ``float32``), returns
@@ -124,8 +128,40 @@ def chunked_softcap_ce_loss(
     if n_tot_ans == 0:
         return mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
 
-    _ = compiled  # Custom-VJP single-pass chunked head already avoids full [S, V] autograd retention.
-    from fast_shared.chunked_head import chunked_ce_loss
+    from fast_shared.chunked_head import _is_lora_wrapped_head, chunked_ce_loss
+
+    if _is_lora_wrapped_head(lm_head_fn):
+        softcap_arr = mx.array(float(softcap), dtype=mx.float32) if softcap is not None else None  # guard: allow-fp32
+        chunk_losses: list[mx.array] = []
+        for c0 in range(0, n_tot_ans, chunk_size):
+            c1 = min(n_tot_ans, c0 + chunk_size)
+            lg_sub = lm_head_fn(h_ans_2d[c0:c1])
+            y_sub = y_flat[c0:c1]
+            w_sub = token_weights[c0:c1] if token_weights is not None else None
+            if compiled:
+                if softcap_arr is not None:
+                    c_loss = (
+                        compiled_softcap_ce_weighted(lg_sub, y_sub, w_sub, softcap_arr)
+                        if w_sub is not None
+                        else compiled_softcap_ce_sum(lg_sub, y_sub, softcap_arr)
+                    )
+                else:
+                    c_loss = (
+                        compiled_ce_weighted(lg_sub, y_sub, w_sub)
+                        if w_sub is not None
+                        else compiled_ce_sum(lg_sub, y_sub)
+                    )
+            else:
+                c_loss = _uncompiled_softcap_ce(
+                    lg_sub, y_sub, softcap=softcap, weights_f32=w_sub
+                )
+            chunk_losses.append(c_loss)
+        total = chunk_losses[0]
+        for cl in chunk_losses[1:]:
+            total = total + cl
+        if token_weights is not None:
+            return total
+        return total * (1.0 / float(n_tot_ans))
 
     return chunked_ce_loss(
         lm_head_fn,

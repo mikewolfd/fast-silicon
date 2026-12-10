@@ -686,6 +686,55 @@ def test_block_isolated_candidate_ids_zero_ulp_and_score_multi_question_cpu() ->
             )
             <= 1e-6
         )
+
+        # 5. FastGemma4Model.project_candidate_logits with active vocab remapper (pruned lm_head vs full_vocab)
+        from fast_gemma4.model import FastGemma4Model
+
+        mx.random.seed(909)
+        full_v, pruned_v, d_dim = 128, 32, 64
+        full_emb = nn.Embedding(full_v, d_dim)
+        full_emb.weight = (mx.random.normal((full_v, d_dim)) * 0.08).astype(mx.bfloat16)
+        pruned_lin = nn.Linear(d_dim, pruned_v, bias=False)
+        pruned_lin.weight = full_emb.weight[:pruned_v]
+        mx.eval(full_emb.weight, pruned_lin.weight)
+
+        m_pruned = FastGemma4Model.__new__(FastGemma4Model)
+        m_pruned.hidden_size = d_dim
+        m_pruned.vocab_size = pruned_v
+        m_pruned.softcap = 30.0
+        m_pruned.embed_tokens = full_emb
+        m_pruned._full_lm_head = full_emb
+        m_pruned.lm_head = pruned_lin
+        m_pruned.w_lm_bf16_pad = None
+        m_pruned.remapper = SimpleNamespace(kept_old_ids=np.arange(pruned_v, dtype=np.int32))  # type: ignore[assignment]
+
+        x_p = (mx.random.normal((2, 1, d_dim)) * 0.5).astype(mx.bfloat16)
+        # Include original token IDs > pruned_v (e.g. 95, 127) plus OOB (-1, 500)!
+        orig_cids = mx.array([5, 95, 127, -1, 500], dtype=mx.int32)
+        got_full_remapped = m_pruned.project_candidate_logits(x_p, orig_cids, apply_softcap=True, full_vocab=True)
+        ref_full_remapped = logit_softcap(30.0, mx.matmul(x_p, full_emb.weight.T))
+        mx.eval(got_full_remapped, ref_full_remapped)
+        gf_np = np.asarray(got_full_remapped.astype(mx.float32))  # guard: allow-fp32
+        rf_np = np.asarray(mx.take(ref_full_remapped, mx.array([5, 95, 127], dtype=mx.int32), axis=-1).astype(mx.float32))  # guard: allow-fp32
+        assert np.all(np.isneginf(gf_np[..., 3])) and np.all(np.isneginf(gf_np[..., 4]))
+        assert float(np.max(np.abs(gf_np[..., :3] - rf_np))) <= 1e-6
+
+        # Unrecognized custom wrapped head with 2D mx.array candidate_ids fallback (verifies .reshape(-1))
+        class _CustomUnprunedHead(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = pruned_lin.weight
+
+            def __call__(self, x: mx.array) -> mx.array:
+                return pruned_lin(x)
+
+        m_pruned.remapper = None
+        m_pruned.lm_head = _CustomUnprunedHead()  # type: ignore[assignment]
+        m_pruned._full_lm_head = m_pruned.lm_head
+        cids_2d = mx.array([[1, 7, 15]], dtype=mx.int32)
+        got_2d = m_pruned.project_candidate_logits(x_p, cids_2d, apply_softcap=False, full_vocab=False)
+        mx.eval(got_2d)
+        assert got_2d.shape == (2, 1, 3)
     finally:
         mx.set_default_device(prev_dev)
 

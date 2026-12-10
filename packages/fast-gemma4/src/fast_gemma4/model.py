@@ -3234,7 +3234,11 @@ class FastGemma4Model:
             ]
             arr = np.stack(rows, axis=0) if rows else np.empty((0, cids_np.size), dtype=np.float32)
             return mx.array(arr, dtype=mx.float32).reshape(*x_in.shape[:-1], cids_np.size)  # guard: allow-fp32
-        tids = candidate_ids.astype(mx.int32) if isinstance(candidate_ids, mx.array) else mx.array(cids_np, dtype=mx.int32)
+        tids = (
+            candidate_ids.astype(mx.int32).reshape(-1)
+            if isinstance(candidate_ids, mx.array)
+            else mx.array(cids_np, dtype=mx.int32)
+        )
         lg = self._apply_lm_head(x_in, apply_softcap=apply_softcap)
         sub = mx.take(lg, tids, axis=-1)
         return sub.astype(mx.float32) if precision == "fp32" else sub  # guard: allow-fp32

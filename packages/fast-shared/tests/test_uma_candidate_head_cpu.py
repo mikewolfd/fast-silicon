@@ -760,3 +760,439 @@ def test_chunked_head_analytical_and_live_peak_memory_reduction_cpu() -> None:
 
     _with_cpu_device(_run)
 
+
+def test_review_p0_mx_array_oob_and_p1_permuted_cold_headrows_mpp_cpu(tmp_path) -> None:
+    """Verify P0 (mx.array OOB masking, zero -1 wrap/SIGSEGV), P1 #3 (permuted/cold bias), P2 exact-type guards."""
+    from fast_shared.chunked_head import is_sliceable_lm_head, project_candidate_head_rows
+    from fast_shared.cold_head import ColdLMHead, HeadRows
+    from fast_shared.mpp_linear import MppPackState, MppQuantizedLinear
+
+    def _run() -> None:
+        mx.random.seed(606)
+        v_dim, d_dim = 64, 64
+        h = (mx.random.normal((2, 1, d_dim)) * 0.4).astype(mx.bfloat16)
+        oob_mx = mx.array([-1, 5, 999999, 0, -50], dtype=mx.int32)
+        valid_id = mx.array([5, 0], dtype=mx.int32)
+
+        # 1. Dense + Q4 mx.array OOB masking (zero -1 wrap-around to V-1, zero crash, exact -inf)
+        lin = nn.Linear(d_dim, v_dim, bias=True)
+        lin.weight = (mx.random.normal((v_dim, d_dim)) * 0.1).astype(mx.bfloat16)
+        lin.bias = (mx.random.normal((v_dim,)) * 0.2).astype(mx.bfloat16)
+        ql4 = nn.QuantizedLinear.from_linear(lin, group_size=64, bits=4, mode="affine")
+        mx.eval(h, lin.weight, lin.bias, ql4.weight, ql4.scales, ql4.biases, ql4.bias)
+
+        for mod in (lin, ql4):
+            ref_full = mod(h)
+            got_oob = project_candidate_head_rows(mod, h, oob_mx, precision="native")
+            assert got_oob is not None
+            mx.eval(ref_full, got_oob)
+            got_np = np.asarray(got_oob.astype(mx.float32))  # guard: allow-fp32
+            ref_np = np.asarray(mx.take(ref_full, valid_id, axis=-1).astype(mx.float32))  # guard: allow-fp32
+            assert np.all(np.isneginf(got_np[..., 0]))
+            assert np.all(np.isneginf(got_np[..., 2]))
+            assert np.all(np.isneginf(got_np[..., 4]))
+            np.testing.assert_array_equal(got_np[..., 1], ref_np[..., 0])
+            np.testing.assert_array_equal(got_np[..., 3], ref_np[..., 1])
+
+        # 2. PermutedTiedEmbedding + explicit caller bias (indexed by original `tids`, NOT permuted `row_ids`!)
+        rng = np.random.default_rng(77)
+        perm_to_old = rng.permutation(v_dim).astype(np.int32)
+        old_to_perm = np.empty(v_dim, dtype=np.int32)
+        old_to_perm[perm_to_old] = np.arange(v_dim, dtype=np.int32)
+        w_orig = (mx.random.normal((v_dim, d_dim)) * 0.1).astype(mx.bfloat16)
+        bias_orig = (mx.random.normal((v_dim,)) * 0.3).astype(mx.bfloat16)
+        perm_mx = mx.array(perm_to_old, dtype=mx.int32)
+        w_perm = mx.take(w_orig, perm_mx, axis=0)
+        wq_p, sq_p, bq_p = mx.quantize(w_perm, group_size=64, bits=4, mode="affine")
+        mx.eval(w_orig, bias_orig, w_perm, wq_p, sq_p, bq_p)
+
+        class PermutedTiedEmbedding:
+            def __init__(self, is_quantized: bool) -> None:
+                self.is_quantized = is_quantized
+                self.full_vocab = v_dim
+                self.old_to_perm_mx = mx.array(old_to_perm, dtype=mx.int32)
+                if is_quantized:
+                    self.weight = wq_p
+                    self.scales = sq_p
+                    self.biases = bq_p
+                    self.group_size = 64
+                    self.bits = 4
+                    self.mode = "affine"
+                else:
+                    self.weight = w_perm
+
+        perm_dense = PermutedTiedEmbedding(is_quantized=False)
+        perm_quant = PermutedTiedEmbedding(is_quantized=True)
+        cids_perm = mx.array([3, 19, 42, -1, 999], dtype=mx.int32)
+        for p_mod, w_ref_fn in (
+            (perm_dense, lambda x: mx.matmul(x, w_orig.T) + bias_orig),
+            (
+                perm_quant,
+                lambda x: mx.take(
+                    mx.quantized_matmul(
+                        x, wq_p, scales=sq_p, biases=bq_p, transpose=True, group_size=64, bits=4, mode="affine"
+                    ),
+                    mx.array(old_to_perm, dtype=mx.int32),
+                    axis=-1,
+                )
+                + bias_orig,
+            ),
+        ):
+            for prec in ("native", "fp32"):
+                got_p = project_candidate_head_rows(p_mod, h, cids_perm, precision=prec, bias=bias_orig)
+                assert got_p is not None
+                ref_p = mx.take(w_ref_fn(h), mx.array([3, 19, 42], dtype=mx.int32), axis=-1)
+                mx.eval(got_p, ref_p)
+                got_p_np = np.asarray(got_p.astype(mx.float32))  # guard: allow-fp32
+                ref_p_np = np.asarray(ref_p.astype(mx.float32))  # guard: allow-fp32
+                assert np.all(np.isneginf(got_p_np[..., 3])) and np.all(np.isneginf(got_p_np[..., 4]))
+                tol = 0.0 if (prec == "native" and p_mod is perm_quant) else 2e-2
+                assert float(np.max(np.abs(got_p_np[..., :3] - ref_p_np))) <= tol
+
+        # 3. ColdLMHead + explicit caller bias + mx.array OOB (zero IndexError!)
+        sf_path = tmp_path / "cold_head_test.safetensors"
+        mx.save_safetensors(str(sf_path), {"lm_head.weight": w_orig})
+        with ColdLMHead({"weight": (str(sf_path), "lm_head.weight")}, active_vocab_size=v_dim) as cold:
+            assert is_sliceable_lm_head(cold)
+            for prec in ("native", "fp32"):
+                got_c = project_candidate_head_rows(cold, h, oob_mx, precision=prec, bias=bias_orig)
+                assert got_c is not None
+                ref_c = mx.take(mx.matmul(h, w_orig.T) + bias_orig, valid_id, axis=-1)
+                mx.eval(got_c, ref_c)
+                gc_np = np.asarray(got_c.astype(mx.float32))  # guard: allow-fp32
+                rc_np = np.asarray(ref_c.astype(mx.float32))  # guard: allow-fp32
+                assert np.all(np.isneginf(gc_np[..., 0]))
+                assert np.all(np.isneginf(gc_np[..., 2]))
+                assert np.all(np.isneginf(gc_np[..., 4]))
+                tol = 0.0 if prec == "native" else 2e-2
+                assert float(np.max(np.abs(gc_np[..., 1] - rc_np[..., 0]))) <= tol
+                assert float(np.max(np.abs(gc_np[..., 3] - rc_np[..., 1]))) <= tol
+
+            # Custom subclass of ColdLMHead MUST be rejected by strict exact-type guard
+            class _SubCold(ColdLMHead):
+                pass
+
+            sub_cold = _SubCold({"weight": (str(sf_path), "lm_head.weight")}, active_vocab_size=v_dim)
+            try:
+                assert not is_sliceable_lm_head(sub_cold)
+                assert project_candidate_head_rows(sub_cold, h, valid_id) is None
+            finally:
+                sub_cold.close()
+
+        # 4. HeadRows padded with pad_for_qmv(8) (logical vocab 13 < padded 16 -> id 14 is OOB!)
+        wq13, sq13, bq13 = mx.quantize(w_orig[:13], group_size=64, bits=4, mode="affine")
+        mx.eval(wq13, sq13, bq13)
+        hr_pad = HeadRows(
+            wq13, sq13, bq13, spec={"group_size": 64, "bits": 4, "mode": "affine"}, bias=bias_orig[:13]
+        ).pad_for_qmv(8)
+        assert hr_pad.weight.shape[0] == 16 and hr_pad.size == 13
+        assert is_sliceable_lm_head(hr_pad)
+        got_hr = project_candidate_head_rows(hr_pad, h, mx.array([0, 12, 14], dtype=mx.int32), precision="native")
+        ref_hr = mx.take(hr_pad(h), mx.array([0, 12], dtype=mx.int32), axis=-1)
+        assert got_hr is not None
+        mx.eval(got_hr, ref_hr)
+        assert np.all(np.isneginf(np.asarray(got_hr.astype(mx.float32))[..., 2]))  # guard: allow-fp32
+        assert bool(mx.array_equal(got_hr[..., :2], ref_hr).item())
+
+        class _SubHeadRows(HeadRows):
+            pass
+
+        assert not is_sliceable_lm_head(_SubHeadRows(w_orig[:13]))
+
+        # 5. MppQuantizedLinear & custom subclass rejection
+        mpp_mod = MppQuantizedLinear(ql4, bits=4, k=d_dim, n=v_dim, state=MppPackState(apple10_nax=False))
+        assert is_sliceable_lm_head(mpp_mod)
+        got_mpp = project_candidate_head_rows(mpp_mod, h, valid_id, precision="native")
+        ref_mpp = mx.take(ql4(h), valid_id, axis=-1)
+        assert got_mpp is not None
+        mx.eval(got_mpp, ref_mpp)
+        assert bool(mx.array_equal(got_mpp, ref_mpp).item())
+
+        class _SubMpp(MppQuantizedLinear):
+            pass
+
+        assert not is_sliceable_lm_head(
+            _SubMpp(ql4, bits=4, k=d_dim, n=v_dim, state=MppPackState(apple10_nax=False))
+        )
+
+    _with_cpu_device(_run)
+
+
+def test_review_p1_dynamic_kl_empty_tail_v1_qbot0_and_distinct_teacher_cpu() -> None:
+    """Verify P1 #2: `|S_cand|==V` empty tail, `v_dim==1`, `q_bot==0`, all-zero mask, distinct `teacher_head`."""
+    import math
+
+    from fast_shared.chunked_head import chunked_dynamic_kl_loss
+
+    def _run() -> None:
+        mx.random.seed(707)
+        d_dim = 32
+
+        # 1. Mixed empty-tail (`|S_cand| == V`) and non-empty-tail tokens (`V=10, k_t=6, k_cand=6`)
+        m_tot, v_small, k_t, k_s = 8, 10, 6, 6
+        h_s = mx.random.normal((m_tot, d_dim)).astype(mx.float32) * 0.5  # guard: allow-fp32
+        h_t = mx.random.normal((m_tot, d_dim)).astype(mx.float32) * 0.5  # guard: allow-fp32
+        lin_s = nn.Linear(d_dim, v_small, bias=True)
+        lin_s.weight = (mx.random.normal((v_small, d_dim)) * 0.2).astype(mx.float32)  # guard: allow-fp32
+        lin_s.bias = (mx.random.normal((v_small,)) * 0.1).astype(mx.float32)  # guard: allow-fp32
+        # Distinct teacher head + teacher_bias!
+        lin_t = nn.Linear(d_dim, v_small, bias=False)
+        lin_t.weight = (mx.random.normal((v_small, d_dim)) * 0.2).astype(mx.float32)  # guard: allow-fp32
+        t_bias = (mx.random.normal((v_small,)) * 0.15).astype(mx.float32)  # guard: allow-fp32
+        zt = lin_t(h_t) + t_bias
+        t_lse = mx.logsumexp(zt, axis=-1)
+        pt = mx.exp(zt - t_lse[:, None])
+        # Force rows 0..3 to cover all V=10 tokens (|S_cand| == V -> empty tail!) while rows 4..7 have non-empty tail
+        zs_probe = lin_s(h_s)
+        s_probe = mx.argpartition(-zs_probe, kth=k_s, axis=-1)[:, :k_s].astype(mx.int32)
+        mx.eval(s_probe)
+        s_probe_np = np.asarray(s_probe)
+        t_ids_rows = []
+        for r in range(m_tot):
+            s_set = set(int(x) for x in s_probe_np[r])
+            if r < 4:
+                # Include ALL tokens outside s_set so S_T U S_S == {0..9} (|S_cand| == V == 10!)
+                rem = [v for v in range(v_small) if v not in s_set]
+                fill = [v for v in range(v_small) if v in s_set][: (k_t - len(rem))]
+                t_ids_rows.append(rem + fill)
+            else:
+                # Identical to s_set so |S_cand| == 6 < 10 (non-empty tail!)
+                t_ids_rows.append([int(x) for x in s_probe_np[r]])
+        t_ids = mx.array(t_ids_rows, dtype=mx.int32)
+        t_probs = mx.take_along_axis(pt, t_ids, axis=-1)
+        mx.eval(h_s, h_t, lin_s.weight, lin_s.bias, lin_t.weight, t_bias, zt, t_lse, pt, t_ids, t_probs)
+        # Sanity-check our test fixture genuinely tests BOTH empty-tail and non-empty-tail rows!
+        is_new_chk = mx.all(s_probe[:, :, None] != t_ids[:, None, :], axis=-1).astype(mx.float32)  # guard: allow-fp32
+        card_chk = np.asarray(mx.sum(is_new_chk, axis=-1) + float(k_t))
+        assert np.all(card_chk[:4] == float(v_small)) and np.all(card_chk[4:] < float(v_small))
+
+        def _ref_exact_tail(hx: mx.array, mode: str) -> mx.array:
+            zs = lin_s(hx)
+            lse_s = mx.logsumexp(zs, axis=-1)
+            s_ids = mx.stop_gradient(mx.argpartition(-zs, kth=k_s, axis=-1)[:, :k_s].astype(mx.int32))
+            p_on_s = mx.stop_gradient(mx.take_along_axis(pt, s_ids, axis=-1))
+            is_new = mx.stop_gradient(mx.all(s_ids[:, :, None] != t_ids[:, None, :], axis=-1).astype(mx.float32))  # guard: allow-fp32
+            m_cand = mx.concatenate([mx.ones((m_tot, k_t), dtype=mx.float32), is_new], axis=-1)  # guard: allow-fp32
+            cand_ids = mx.concatenate([t_ids, s_ids], axis=-1)
+            p_cand = mx.concatenate([t_probs, p_on_s], axis=-1) * m_cand
+
+            z_c = mx.take_along_axis(zs, cand_ids, axis=-1)
+            log_qc = z_c - lse_s[:, None]
+            qc = mx.exp(log_qc) * m_cand
+
+            card_c = mx.sum(m_cand, axis=-1)
+            has_t = card_c < float(v_small)
+            has_tf = has_t.astype(mx.float32)  # guard: allow-fp32
+            z_tail = mx.put_along_axis(zs, cand_ids, mx.full(cand_ids.shape, -mx.inf, dtype=mx.float32), axis=-1)  # guard: allow-fp32
+            lse_t_safe = mx.where(has_t, mx.logsumexp(z_tail, axis=-1), mx.array(0.0, dtype=mx.float32))  # guard: allow-fp32
+            log_qb = mx.where(has_t, lse_t_safe - lse_s, mx.array(0.0, dtype=mx.float32))  # guard: allow-fp32
+            qb = mx.where(has_t, mx.exp(log_qb), mx.array(0.0, dtype=mx.float32))  # guard: allow-fp32
+
+            eps = 1e-8
+            pb_raw = mx.where(has_t, mx.maximum(mx.array(0.0, dtype=mx.float32), 1.0 - mx.sum(p_cand, axis=-1)), mx.array(0.0, dtype=mx.float32))  # guard: allow-fp32
+            norm = 1.0 + (card_c + has_tf) * eps
+            pbc = ((p_cand + eps) / norm[:, None]) * m_cand
+            pbb = mx.where(has_t, (pb_raw + eps) / norm, mx.array(0.0, dtype=mx.float32))  # guard: allow-fp32
+            lpbc = mx.log(mx.maximum(pbc, mx.array(1e-30, dtype=mx.float32))) * m_cand  # guard: allow-fp32
+            lpbb = mx.where(has_t, mx.log(mx.maximum(pbb, mx.array(1e-30, dtype=mx.float32))), mx.array(0.0, dtype=mx.float32))  # guard: allow-fp32
+            if mode == "dynamic":
+                ac = mx.stop_gradient(pbc / mx.maximum(pbc + qc, mx.array(1e-30, dtype=mx.float32))) * m_cand  # guard: allow-fp32
+                ab = mx.stop_gradient(mx.where(has_t, pbb / mx.maximum(pbb + qb, mx.array(1e-30, dtype=mx.float32)), mx.array(0.0, dtype=mx.float32)))  # guard: allow-fp32
+            elif mode == "forward":
+                ac, ab = m_cand, has_tf
+            else:
+                ac, ab = mx.zeros_like(m_cand), mx.zeros((m_tot,), dtype=mx.float32)  # guard: allow-fp32
+            dc = lpbc - log_qc
+            lc = mx.sum(m_cand * (ac * pbc * dc - (1.0 - ac) * qc * dc), axis=-1)
+            db = mx.where(has_t, lpbb - log_qb, mx.array(0.0, dtype=mx.float32))  # guard: allow-fp32
+            lb = mx.where(has_t, ab * pbb * db - (1.0 - ab) * qb * db, mx.array(0.0, dtype=mx.float32))  # guard: allow-fp32
+            return mx.mean(lc + lb)
+
+        for mode in ("dynamic", "forward", "reverse"):
+            v_r, g_r = mx.value_and_grad(lambda hx: _ref_exact_tail(hx, mode))(h_s)
+            v_g, g_g = mx.value_and_grad(
+                lambda hx: chunked_dynamic_kl_loss(
+                    lin_s,
+                    hx,
+                    h_t,
+                    t_lse,
+                    t_ids,
+                    t_probs,
+                    teacher_head=lin_t,
+                    teacher_bias=t_bias,
+                    k_cand=k_s,
+                    mode=mode,
+                    chunk_size=3,
+                )
+            )(h_s)
+            mx.eval(v_r, g_r, v_g, g_g)
+            assert math.isfinite(float(v_g.item())) and float(v_g.item()) < 10.0
+            assert abs(float(v_r.item()) - float(v_g.item())) <= 1e-5, f"empty-tail mode={mode}"
+            assert float(mx.max(mx.abs(g_r - g_g)).item()) <= 1e-5, f"empty-tail grad mode={mode}"
+
+        # Also verify teacher_head=None + explicit teacher_bias works cleanly
+        zt_tb = mx.matmul(h_t, lin_s.weight.T) + t_bias
+        t_lse_tb = mx.logsumexp(zt_tb, axis=-1)
+        pt_tb = mx.exp(zt_tb - t_lse_tb[:, None])
+        tid_tb = mx.argpartition(-zt_tb, kth=4, axis=-1)[:, :4].astype(mx.int32)
+        tp_tb = mx.take_along_axis(pt_tb, tid_tb, axis=-1)
+        v_tb, g_tb = mx.value_and_grad(
+            lambda hx: chunked_dynamic_kl_loss(
+                lin_s, hx, h_t, t_lse_tb, tid_tb, tp_tb, teacher_bias=t_bias, k_cand=4, chunk_size=4
+            )
+        )(h_s)
+        v_tb_exp, g_tb_exp = mx.value_and_grad(
+            lambda hx: chunked_dynamic_kl_loss(
+                lin_s, hx, h_t, t_lse_tb, tid_tb, tp_tb, teacher_head=lin_s.weight, teacher_bias=t_bias, k_cand=4, chunk_size=4
+            )
+        )(h_s)
+        mx.eval(v_tb, g_tb, v_tb_exp, g_tb_exp)
+        assert abs(float(v_tb.item()) - float(v_tb_exp.item())) <= 1e-6
+        assert float(mx.max(mx.abs(g_tb - g_tb_exp)).item()) <= 1e-6
+
+        # 2. v_dim == 1 (no argpartition crash, exact 0.0 loss & 0.0 grad)
+        lin1 = nn.Linear(d_dim, 1, bias=False)
+        lin1.weight = mx.ones((1, d_dim), dtype=mx.float32) * 0.1  # guard: allow-fp32
+        t_lse1 = mx.squeeze(lin1(h_t), axis=-1)
+        t_ids1 = mx.zeros((m_tot, 1), dtype=mx.int32)
+        t_probs1 = mx.ones((m_tot, 1), dtype=mx.float32)  # guard: allow-fp32
+        v1, g1 = mx.value_and_grad(
+            lambda hx: chunked_dynamic_kl_loss(lin1, hx, h_t, t_lse1, t_ids1, t_probs1, k_cand=4, chunk_size=3)
+        )(h_s)
+        mx.eval(v1, g1)
+        assert abs(float(v1.item())) <= 1e-6 and float(mx.max(mx.abs(g1)).item()) <= 1e-6
+
+        # 3. Extreme logit gap causing q_bot == 0.0 in FP32 (zero NaN/Inf, finite exact grad)
+        lin_ext = nn.Linear(d_dim, 16, bias=True)
+        lin_ext.weight = (mx.random.normal((16, d_dim)) * 0.05).astype(mx.float32)  # guard: allow-fp32
+        ext_b = np.full((16,), -250.0, dtype=np.float32)
+        ext_b[:4] = 250.0
+        lin_ext.bias = mx.array(ext_b, dtype=mx.float32)  # guard: allow-fp32
+        zt_e = lin_ext(h_t)
+        lse_e = mx.logsumexp(zt_e, axis=-1)
+        pt_e = mx.exp(zt_e - lse_e[:, None])
+        tid_e = mx.argpartition(-zt_e, kth=4, axis=-1)[:, :4].astype(mx.int32)
+        tp_e = mx.take_along_axis(pt_e, tid_e, axis=-1)
+        v_e, g_e = mx.value_and_grad(
+            lambda hx: chunked_dynamic_kl_loss(lin_ext, hx, h_t, lse_e, tid_e, tp_e, k_cand=4, chunk_size=4)
+        )(h_s)
+        mx.eval(v_e, g_e)
+        assert math.isfinite(float(v_e.item())) and bool(mx.all(mx.isfinite(g_e)).item())
+
+        # 4. All-zero valid_mask -> exact 0.0 loss & 0.0 grad (zero NaN)
+        z_mask = mx.zeros((m_tot,), dtype=mx.float32)  # guard: allow-fp32
+        v_m0, g_m0 = mx.value_and_grad(
+            lambda hx: chunked_dynamic_kl_loss(
+                lin_s, hx, h_t, t_lse, t_ids, t_probs, teacher_head=lin_t, teacher_bias=t_bias, valid_mask=z_mask, k_cand=4
+            )
+        )(h_s)
+        mx.eval(v_m0, g_m0)
+        assert float(v_m0.item()) == 0.0 and float(mx.max(mx.abs(g_m0)).item()) == 0.0
+
+    _with_cpu_device(_run)
+
+
+def test_review_p1_all_zero_topk_non_unit_cotangent_and_lora_head_guard_cpu() -> None:
+    """Verify P1 #4 (all-zero topk_probs), P1 #5 (LoRA-wrapped head guard & fallback), and non-unit cotangents."""
+    import pytest
+
+    from fast_gemma4.lora_accel import chunked_softcap_ce_loss
+    from fast_shared.chunked_head import (
+        chunked_ce_loss,
+        chunked_dynamic_kl_loss,
+        chunked_forward_kl_loss,
+    )
+
+    def _run() -> None:
+        mx.random.seed(808)
+        m_tot, d_dim, v_dim = 12, 32, 48
+        h = mx.random.normal((m_tot, d_dim)).astype(mx.float32) * 0.4  # guard: allow-fp32
+        h_t = mx.random.normal((m_tot, d_dim)).astype(mx.float32) * 0.4  # guard: allow-fp32
+        y = mx.random.randint(0, v_dim, (m_tot,)).astype(mx.int32)
+        lin = nn.Linear(d_dim, v_dim, bias=True)
+        lin.weight = (mx.random.normal((v_dim, d_dim)) * 0.1).astype(mx.float32)  # guard: allow-fp32
+        lin.bias = (mx.random.normal((v_dim,)) * 0.1).astype(mx.float32)  # guard: allow-fp32
+        mx.eval(h, h_t, y, lin.weight, lin.bias)
+
+        # 1. P1 #4: renormalize_topk=True with all-zero unmasked topk_probs rows -> exact 0.0 loss & 0.0 grad!
+        zero_ids = mx.zeros((m_tot, 4), dtype=mx.int32)
+        zero_probs = mx.zeros((m_tot, 4), dtype=mx.float32)  # guard: allow-fp32
+        v_z, g_z = mx.value_and_grad(
+            lambda hx: chunked_forward_kl_loss(
+                lin, hx, topk_ids=zero_ids, topk_probs=zero_probs, renormalize_topk=True, chunk_size=5
+            )
+        )(h)
+        mx.eval(v_z, g_z)
+        assert float(v_z.item()) == 0.0
+        assert float(mx.max(mx.abs(g_z)).item()) == 0.0
+
+        # 2. Non-unit cotangents via weighted multi-loss combination (0.3*CE + 0.7*FKL + 0.5*DynKL)
+        zt = lin(h_t)
+        lse_t = mx.logsumexp(zt, axis=-1)
+        pt = mx.exp(zt - lse_t[:, None])
+        t_ids = mx.argpartition(-zt, kth=6, axis=-1)[:, :6].astype(mx.int32)
+        t_probs = mx.take_along_axis(pt, t_ids, axis=-1)
+        mx.eval(zt, lse_t, pt, t_ids, t_probs)
+
+        def _multi_chunked(hx: mx.array) -> mx.array:
+            l_ce = chunked_ce_loss(lin, hx, y, chunk_size=5)
+            l_fkl = chunked_forward_kl_loss(lin, hx, teacher_h=h_t, chunk_size=5)
+            l_dkl = chunked_dynamic_kl_loss(lin, hx, h_t, lse_t, t_ids, t_probs, k_cand=6, mode="forward", chunk_size=5)
+            return 0.3 * l_ce + 0.7 * l_fkl + 0.5 * l_dkl
+
+        _, g_ce = mx.value_and_grad(lambda hx: chunked_ce_loss(lin, hx, y, chunk_size=5))(h)
+        _, g_fkl = mx.value_and_grad(lambda hx: chunked_forward_kl_loss(lin, hx, teacher_h=h_t, chunk_size=5))(h)
+        _, g_dkl = mx.value_and_grad(
+            lambda hx: chunked_dynamic_kl_loss(lin, hx, h_t, lse_t, t_ids, t_probs, k_cand=6, mode="forward", chunk_size=5)
+        )(h)
+        _, g_multi = mx.value_and_grad(_multi_chunked)(h)
+        mx.eval(g_ce, g_fkl, g_dkl, g_multi)
+        expected_g = 0.3 * g_ce + 0.7 * g_fkl + 0.5 * g_dkl
+        mx.eval(expected_g)
+        assert float(mx.max(mx.abs(g_multi - expected_g)).item()) <= 1e-5
+
+        # 3. P1 #5: LoRA-wrapped head raises ValueError in chunked_head AND falls back cleanly in lora_accel
+        class _LoRAHead(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.base_w = mx.stop_gradient(lin.weight)
+                self.lora_a = (mx.random.normal((d_dim, 4)) * 0.1).astype(mx.float32)  # guard: allow-fp32
+                self.lora_b = (mx.random.normal((4, v_dim)) * 0.1).astype(mx.float32)  # guard: allow-fp32
+
+            def __call__(self, x: mx.array) -> mx.array:
+                return x @ self.base_w.T + (x @ self.lora_a) @ self.lora_b
+
+            def as_linear(self, x: mx.array) -> mx.array:
+                return self(x)
+
+        lora_head = _LoRAHead()
+        mx.eval(lora_head.parameters())
+
+        for bad_head in (lora_head, lora_head.as_linear):
+            with pytest.raises(ValueError, match="LoRA-wrapped"):
+                chunked_ce_loss(bad_head, h, y, chunk_size=5)
+            with pytest.raises(ValueError, match="LoRA-wrapped"):
+                chunked_forward_kl_loss(bad_head, h, teacher_logits=zt, chunk_size=5)
+            with pytest.raises(ValueError, match="LoRA-wrapped"):
+                chunked_dynamic_kl_loss(bad_head, h, h_t, lse_t, t_ids, t_probs, k_cand=6, chunk_size=5)
+
+        # lora_accel.chunked_softcap_ce_loss falls back to standard autograd -> non-zero exact grads on lora_a/lora_b!
+        def _ref_lora(m: _LoRAHead) -> mx.array:
+            z = mx.tanh(m(h) * (1.0 / 30.0)) * 30.0
+            return nn.losses.cross_entropy(z, y, reduction="mean")
+
+        v_lr, g_lr = nn.value_and_grad(lora_head, _ref_lora)(lora_head)
+        v_la, g_la = nn.value_and_grad(
+            lora_head,
+            lambda m: chunked_softcap_ce_loss(m, h, y, softcap=30.0, chunk_size=5, compiled=False),
+        )(lora_head)
+        mx.eval(v_lr, g_lr, v_la, g_la)
+        assert abs(float(v_lr.item()) - float(v_la.item())) <= 1e-5
+        assert float(mx.max(mx.abs(g_la["lora_a"])).item()) > 1e-4
+        assert float(mx.max(mx.abs(g_la["lora_b"])).item()) > 1e-4
+        assert float(mx.max(mx.abs(g_lr["lora_a"] - g_la["lora_a"])).item()) <= 1e-5
+        assert float(mx.max(mx.abs(g_lr["lora_b"] - g_la["lora_b"])).item()) <= 1e-5
+
+    _with_cpu_device(_run)
+
+
