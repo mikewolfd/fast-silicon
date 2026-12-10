@@ -2373,14 +2373,20 @@ static inline uint encode_ufp8_e4m4_defl240_metal(float xf) {{
         float sh = s_heads[kv_h];
         ulong a_u8 = ulong(encode_fp8_e4m3_defl240_metal(a_exact / sh));
         ulong w_u8 = ulong(encode_ufp8_e4m4_defl240_metal(w_ex / sh));
-        ulong word = 0ULL;
+        uint lo = 0u;
+        uint hi = 0u;
         if (tid < 3u) {{
             uint base = tid * 64u;
-            for (uint i = 0; i < 64u; ++i) word |= (ulong(s_sh[base + i]) << i);
+            for (uint i = 0u; i < 32u; ++i) {{
+                lo |= (s_sh[base + i] << i);
+                hi |= (s_sh[base + 32u + i] << i);
+            }}
         }} else {{
-            for (uint i = 0; i < 48u; ++i) word |= (ulong(s_sh[192u + i]) << i);
-            word |= (a_u8 << 48) | (w_u8 << 56);
+            for (uint i = 0u; i < 32u; ++i) lo |= (s_sh[192u + i] << i);
+            for (uint i = 0u; i < 16u; ++i) hi |= (s_sh[224u + i] << i);
+            hi |= (uint(a_u8) << 16) | (uint(w_u8) << 24);
         }}
+        ulong word = ulong(lo) | (ulong(hi) << 32);
         out_u64[(size_t(kv_h) * t_len + t) * 4u + tid] = word;
     }}
     """
@@ -2769,6 +2775,17 @@ def _build_defl240_hist11_stage1_kernel(
     )
 
 
+def _choose_hist11_compact_splits(bh: int, mid_len: int, strict_cap: int, bnd_cap: int) -> int:
+    """Choose bounded disjoint split count ``1 <= S <= 32`` for zero-atomic Hist11 Stage-2 compaction."""
+    if bh <= 0 or mid_len <= 1024:
+        return 1
+    n_blk = (mid_len + 1023) // 1024
+    par_splits = max(1, (32 + bh - 1) // bh)
+    bytes_per_split = max(1, bh * (strict_cap * 4 + bnd_cap * 6 + 8))
+    mem_splits = max(1, (4 * 1024 * 1024) // bytes_per_split)
+    return max(1, min(32, n_blk, par_splits, mem_splits))
+
+
 @lru_cache(maxsize=4)
 def _build_hist11_compact_split_kernel():
     source = f"""
@@ -2785,17 +2802,29 @@ def _build_hist11_compact_split_kernel():
     const uint n_sinks = uint(cfg[2]);
     const uint local_start = uint(cfg[3]);
     const uint n_local = uint(cfg[4]);
-    const uint total_k = n_sinks + k_mid + n_local;
+    const uint n_splits = max(1u, uint(cfg[5]));
+    const uint strict_cap = max(1u, uint(cfg[6]));
+    const uint bnd_cap = max(MAX_BND, uint(cfg[7]));
+
+    const uint n_blk_total = (L + 1023u) >> 10;
+    const uint blk_per_split = (n_blk_total + n_splits - 1u) / n_splits;
+    const uint blk_start = tg_id * blk_per_split;
+    const uint blk_end = min(n_blk_total, blk_start + blk_per_split);
+    const size_t s_row = size_t(kv_h) * n_splits + tg_id;
+
+    if (tg_id > 0u && (k_mid == 0u || blk_start >= blk_end)) {{
+        if (tid == 0u) {{
+            split_cnt[s_row * 2u + 0u] = 0u;
+            split_cnt[s_row * 2u + 1u] = 0u;
+        }}
+        return;
+    }}
 
     auto h_row = hist + size_t(kv_h) * 2048u;
-    uint c_loc[8];
     uint my_sum = 0u;
     #pragma unroll
-    for (uint j = 0; j < 8u; ++j) {{
-        uint b = 2047u - (tid * 8u + j);
-        uint v = h_row[b];
-        c_loc[j] = v;
-        my_sum += v;
+    for (uint j = 0u; j < 8u; ++j) {{
+        my_sum += h_row[2047u - (tid * 8u + j)];
     }}
     uint sg_excl = simd_prefix_exclusive_sum(my_sum);
     uint sg_tot = simd_sum(my_sum);
@@ -2805,7 +2834,7 @@ def _build_hist11_compact_split_kernel():
     threadgroup uint sh_nbnd;
     if (lane == 0u) sg_sums[sg] = sg_tot;
     if (tid == 0u) {{
-        sh_bthresh = 0u;
+        sh_bthresh = 2048u;
         sh_nstrict = 0u;
         sh_nbnd = 0u;
     }}
@@ -2813,18 +2842,20 @@ def _build_hist11_compact_split_kernel():
 
     uint tg_off = 0u;
     #pragma unroll
-    for (uint s = 0; s < 8u; ++s) {{
+    for (uint s = 0u; s < 8u; ++s) {{
         if (s < sg) tg_off += sg_sums[s];
     }}
     uint run = tg_off + sg_excl;
-    if (k_mid > 0u) {{
-        #pragma unroll
-        for (uint j = 0; j < 8u; ++j) {{
-            uint nxt = run + c_loc[j];
+    if (k_mid > 0u && run < k_mid && (run + my_sum) >= k_mid) {{
+        for (uint j = 0u; j < 8u; ++j) {{
+            uint b = 2047u - (tid * 8u + j);
+            uint v = h_row[b];
+            uint nxt = run + v;
             if (run < k_mid && nxt >= k_mid) {{
-                sh_bthresh = 2047u - (tid * 8u + j);
+                sh_bthresh = b;
                 sh_nstrict = run;
-                sh_nbnd = c_loc[j];
+                sh_nbnd = v;
+                break;
             }}
             run = nxt;
         }}
@@ -2835,8 +2866,6 @@ def _build_hist11_compact_split_kernel():
     threadgroup ushort tg_bnd_ord[1024];
     threadgroup atomic_uint tg_strict_cnt;
     threadgroup atomic_uint tg_bnd_cnt;
-    threadgroup uint g_strict_base;
-    threadgroup uint g_bnd_base;
     if (tid == 0u) {{
         atomic_store_explicit(&tg_strict_cnt, 0u, memory_order_relaxed);
         atomic_store_explicit(&tg_bnd_cnt, 0u, memory_order_relaxed);
@@ -2849,140 +2878,255 @@ def _build_hist11_compact_split_kernel():
     const uint need_bnd = (k_mid > n_strict) ? (k_mid - n_strict) : 0u;
     const bool use_exact_bnd = (need_bnd > 0u && n_bnd_tot <= MAX_BND);
 
-    const size_t surv_base = size_t(kv_h) * total_k;
-    if (tg_id == 0u) {{
-        if (tid == 0u) {{
-            bnd_meta[kv_h * 4u + 0u] = n_strict;
-            bnd_meta[kv_h * 4u + 1u] = need_bnd;
-            bnd_meta[kv_h * 4u + 2u] = use_exact_bnd ? n_bnd_tot : 0u;
-            bnd_meta[kv_h * 4u + 3u] = n_sinks;
-        }}
-        for (uint i = tid; i < n_sinks; i += 256u) survivors[surv_base + i] = int(i);
-        for (uint i = tid; i < n_local; i += 256u) survivors[surv_base + n_sinks + k_mid + i] = int(local_start + i);
+    if (tg_id == 0u && tid == 0u) {{
+        const size_t bm = size_t(kv_h) * 8u;
+        bnd_meta[bm + 0u] = n_strict;
+        bnd_meta[bm + 1u] = need_bnd;
+        bnd_meta[bm + 2u] = use_exact_bnd ? n_bnd_tot : 0u;
+        bnd_meta[bm + 3u] = n_sinks;
+        bnd_meta[bm + 4u] = k_mid;
+        bnd_meta[bm + 5u] = local_start;
+        bnd_meta[bm + 6u] = n_local;
+        bnd_meta[bm + 7u] = n_sinks + k_mid + n_local;
     }}
 
-    const uint t_base = tg_id * 1024u + tid * 4u;
+    const size_t sc_base = s_row * strict_cap;
+    const size_t bc_base = s_row * bnd_cap;
+    const uint bnd_lim = use_exact_bnd ? bnd_cap : min(need_bnd, bnd_cap);
+    const bool fast_single_flush =
+        (n_strict <= 1024u) && (use_exact_bnd ? (n_bnd_tot <= 1024u) : (need_bnd <= 1024u));
     auto ord_row = kv_ord16 + size_t(kv_h) * L;
-    if (t_base + 4u <= L) {{
-        ushort vs[4] = {{ord_row[t_base], ord_row[t_base + 1u], ord_row[t_base + 2u], ord_row[t_base + 3u]}};
-        #pragma unroll
-        for (uint j = 0; j < 4u; ++j) {{
-            uint b = uint(vs[j] >> 5);
-            if (b > b_thresh) {{
-                uint s = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
-                tg_strict_idx[s] = t_base + j + idx_offset;
-            }} else if (b == b_thresh && need_bnd > 0u) {{
-                uint s = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
-                tg_bnd_idx[s] = t_base + j + idx_offset;
-                tg_bnd_ord[s] = vs[j];
+    uint out_sc = 0u;
+    uint out_bc = 0u;
+
+    if (k_mid > 0u && blk_start < blk_end) {{
+        if (fast_single_flush) {{
+            for (uint blk = blk_start; blk < blk_end; ++blk) {{
+                const uint t_base = (blk << 10) + tid * 4u;
+                if (t_base + 4u <= L) {{
+                    ushort vs[4] = {{ord_row[t_base], ord_row[t_base + 1u], ord_row[t_base + 2u], ord_row[t_base + 3u]}};
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j) {{
+                        uint b = uint(vs[j] >> 5);
+                        if (b > b_thresh) {{
+                            uint s = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
+                            if (s < 1024u) tg_strict_idx[s] = t_base + j + idx_offset;
+                        }} else if (b == b_thresh && need_bnd > 0u) {{
+                            if (use_exact_bnd || atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed) < bnd_lim) {{
+                                uint s = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
+                                if (s < 1024u) {{
+                                    tg_bnd_idx[s] = t_base + j + idx_offset;
+                                    if (use_exact_bnd) tg_bnd_ord[s] = vs[j];
+                                }}
+                            }}
+                        }}
+                    }}
+                }} else if (t_base < L) {{
+                    for (uint j = 0u; j < 4u && (t_base + j) < L; ++j) {{
+                        ushort v = ord_row[t_base + j];
+                        uint b = uint(v >> 5);
+                        if (b > b_thresh) {{
+                            uint s = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
+                            if (s < 1024u) tg_strict_idx[s] = t_base + j + idx_offset;
+                        }} else if (b == b_thresh && need_bnd > 0u) {{
+                            if (use_exact_bnd || atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed) < bnd_lim) {{
+                                uint s = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
+                                if (s < 1024u) {{
+                                    tg_bnd_idx[s] = t_base + j + idx_offset;
+                                    if (use_exact_bnd) tg_bnd_ord[s] = v;
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
             }}
-        }}
-    }} else if (t_base < L) {{
-        for (uint j = 0; j < 4u && (t_base + j) < L; ++j) {{
-            ushort v = ord_row[t_base + j];
-            uint b = uint(v >> 5);
-            if (b > b_thresh) {{
-                uint s = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
-                tg_strict_idx[s] = t_base + j + idx_offset;
-            }} else if (b == b_thresh && need_bnd > 0u) {{
-                uint s = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
-                tg_bnd_idx[s] = t_base + j + idx_offset;
-                tg_bnd_ord[s] = v;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            out_sc = min(atomic_load_explicit(&tg_strict_cnt, memory_order_relaxed), min(1024u, strict_cap));
+            out_bc = min(atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed), min(1024u, bnd_lim));
+            for (uint i = tid; i < out_sc; i += 256u) {{
+                split_strict[sc_base + i] = int(tg_strict_idx[i]);
+            }}
+            for (uint i = tid; i < out_bc; i += 256u) {{
+                split_bnd_idx[bc_base + i] = int(tg_bnd_idx[i]);
+                if (use_exact_bnd) split_bnd_ord[bc_base + i] = tg_bnd_ord[i];
+            }}
+        }} else {{
+            for (uint blk = blk_start; blk < blk_end; ++blk) {{
+                if (blk > blk_start) {{
+                    if (tid == 0u) {{
+                        atomic_store_explicit(&tg_strict_cnt, 0u, memory_order_relaxed);
+                        atomic_store_explicit(&tg_bnd_cnt, 0u, memory_order_relaxed);
+                    }}
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }}
+                const uint t_base = (blk << 10) + tid * 4u;
+                if (t_base < L) {{
+                    const uint lim = min(4u, L - t_base);
+                    for (uint j = 0u; j < lim; ++j) {{
+                        ushort v = ord_row[t_base + j];
+                        uint b = uint(v >> 5);
+                        if (b > b_thresh) {{
+                            uint s = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
+                            tg_strict_idx[s] = t_base + j + idx_offset;
+                        }} else if (b == b_thresh && need_bnd > 0u && out_bc < bnd_lim) {{
+                            uint s = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
+                            tg_bnd_idx[s] = t_base + j + idx_offset;
+                            if (use_exact_bnd) tg_bnd_ord[s] = v;
+                        }}
+                    }}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint n_sc = atomic_load_explicit(&tg_strict_cnt, memory_order_relaxed);
+                uint n_bc = atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed);
+                uint take_sc = (out_sc < strict_cap) ? min(n_sc, strict_cap - out_sc) : 0u;
+                for (uint i = tid; i < take_sc; i += 256u) {{
+                    split_strict[sc_base + out_sc + i] = int(tg_strict_idx[i]);
+                }}
+                out_sc += take_sc;
+                uint take_bc = (out_bc < bnd_lim) ? min(n_bc, bnd_lim - out_bc) : 0u;
+                for (uint i = tid; i < take_bc; i += 256u) {{
+                    split_bnd_idx[bc_base + out_bc + i] = int(tg_bnd_idx[i]);
+                    if (use_exact_bnd) split_bnd_ord[bc_base + out_bc + i] = tg_bnd_ord[i];
+                }}
+                out_bc += take_bc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }}
         }}
     }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint n_sc = atomic_load_explicit(&tg_strict_cnt, memory_order_relaxed);
-    uint n_bc = atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed);
     if (tid == 0u) {{
-        device atomic_uint* cnt_a = (device atomic_uint*)(counters + size_t(kv_h) * 2u);
-        g_strict_base = (n_sc > 0u) ? atomic_fetch_add_explicit(&cnt_a[0], n_sc, memory_order_relaxed) : 0u;
-        g_bnd_base    = (n_bc > 0u) ? atomic_fetch_add_explicit(&cnt_a[1], n_bc, memory_order_relaxed) : 0u;
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint i = tid; i < n_sc; i += 256u) {{
-        uint dst = g_strict_base + i;
-        if (dst < n_strict) survivors[surv_base + n_sinks + dst] = int(tg_strict_idx[i]);
-    }}
-    if (use_exact_bnd) {{
-        const size_t b_base = size_t(kv_h) * MAX_BND;
-        for (uint i = tid; i < n_bc; i += 256u) {{
-            uint dst = g_bnd_base + i;
-            if (dst < MAX_BND) {{
-                bnd_idx[b_base + dst] = int(tg_bnd_idx[i]);
-                bnd_ord[b_base + dst] = tg_bnd_ord[i];
-            }}
-        }}
-    }} else if (g_bnd_base < need_bnd) {{
-        uint take_b = min(n_bc, need_bnd - g_bnd_base);
-        for (uint i = tid; i < take_b; i += 256u) {{
-            survivors[surv_base + n_sinks + n_strict + g_bnd_base + i] = int(tg_bnd_idx[i]);
-        }}
+        split_cnt[s_row * 2u + 0u] = out_sc;
+        split_cnt[s_row * 2u + 1u] = out_bc;
     }}
     """
     return mx.fast.metal_kernel(
         name="fast_shared_hist11_compact_split",
         input_names=["kv_ord16", "hist", "cfg"],
-        output_names=["survivors", "counters", "bnd_idx", "bnd_ord", "bnd_meta"],
+        output_names=["split_strict", "split_bnd_idx", "split_bnd_ord", "split_cnt", "bnd_meta"],
         source=source,
     )
 
 
 @lru_cache(maxsize=4)
 def _build_hist11_bnd_finalize_kernel():
-    source = f"""
-    constexpr uint MAX_BND = {MAX_EXACT_BND}u;
+    source = """
     const uint tid = thread_position_in_threadgroup.x;
     const uint kv_h = thread_position_in_grid.y;
-    const uint total_k = survivors_in_shape[1];
+
+    const size_t bm_base = size_t(kv_h) * 8u;
+    const uint n_strict    = bnd_meta[bm_base + 0u];
+    const uint need_bnd    = bnd_meta[bm_base + 1u];
+    const uint n_bnd_exact = bnd_meta[bm_base + 2u];
+    const uint n_sinks     = bnd_meta[bm_base + 3u];
+    const uint k_mid       = bnd_meta[bm_base + 4u];
+    const uint local_start = bnd_meta[bm_base + 5u];
+    const uint n_local     = bnd_meta[bm_base + 6u];
+    const uint total_k     = bnd_meta[bm_base + 7u];
     const size_t surv_base = size_t(kv_h) * total_k;
 
-    const size_t bm_base = size_t(kv_h) * 4u;
-    const uint n_strict = bnd_meta[bm_base + 0u];
-    const uint need_bnd = bnd_meta[bm_base + 1u];
-    const uint n_bnd    = bnd_meta[bm_base + 2u];
-    const uint n_sinks  = bnd_meta[bm_base + 3u];
+    if (n_strict == 0xFFFFFFFFu) {
+        const uint short_len = need_bnd;
+        for (uint i = tid; i < total_k; i += 256u) {
+            survivors_out[surv_base + i] = (i < short_len) ? int(i) : -1;
+        }
+        return;
+    }
 
-    for (uint i = tid; i < total_k; i += 256u) {{
-        survivors_out[surv_base + i] = survivors_in[surv_base + i];
-    }}
-    if (n_bnd == 0u || need_bnd == 0u) return;
+    for (uint i = tid; i < n_sinks; i += 256u) {
+        survivors_out[surv_base + i] = int(i);
+    }
+    for (uint i = tid; i < n_local; i += 256u) {
+        survivors_out[surv_base + n_sinks + k_mid + i] = int(local_start + i);
+    }
+    const uint filled = n_sinks + k_mid + n_local;
+    for (uint i = filled + tid; i < total_k; i += 256u) {
+        survivors_out[surv_base + i] = -1;
+    }
+    if (k_mid == 0u) return;
 
+    const uint n_splits = uint(split_cnt_shape[1]);
+    const uint strict_cap = uint(split_strict_shape[2]);
+    const uint bnd_cap = uint(split_bnd_idx_shape[2]);
+
+    threadgroup uint sh_sc_cnt[32];
+    threadgroup uint sh_sc_off[32];
+    threadgroup uint sh_bc_cnt[32];
+    threadgroup uint sh_bc_off[32];
     threadgroup atomic_uint sub_hist[32];
     threadgroup uint sub_off[32];
     threadgroup atomic_uint sub_cur[32];
-    if (tid < 32u) {{
+
+    if (tid < 32u) {
+        uint sc = (tid < n_splits) ? split_cnt[(size_t(kv_h) * n_splits + tid) * 2u + 0u] : 0u;
+        uint bc = (tid < n_splits) ? split_cnt[(size_t(kv_h) * n_splits + tid) * 2u + 1u] : 0u;
+        sh_sc_cnt[tid] = sc;
+        sh_sc_off[tid] = simd_prefix_exclusive_sum(sc);
+        sh_bc_cnt[tid] = bc;
+        sh_bc_off[tid] = simd_prefix_exclusive_sum(bc);
         atomic_store_explicit(&sub_hist[tid], 0u, memory_order_relaxed);
         atomic_store_explicit(&sub_cur[tid], 0u, memory_order_relaxed);
-    }}
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const size_t b_base = size_t(kv_h) * MAX_BND;
-    for (uint i = tid; i < n_bnd; i += 256u) {{
-        uint sub_desc = 31u - uint(bnd_ord[b_base + i] & 31u);
-        atomic_fetch_add_explicit(&sub_hist[sub_desc], 1u, memory_order_relaxed);
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0u; s < n_splits; ++s) {
+        const uint cnt = sh_sc_cnt[s];
+        const uint off = sh_sc_off[s];
+        if (cnt == 0u || off >= n_strict) continue;
+        const uint take = min(cnt, n_strict - off);
+        const size_t src_b = (size_t(kv_h) * n_splits + s) * strict_cap;
+        for (uint i = tid; i < take; i += 256u) {
+            survivors_out[surv_base + n_sinks + off + i] = split_strict[src_b + i];
+        }
+    }
 
-    if (tid < 32u) {{
-        uint c = atomic_load_explicit(&sub_hist[tid], memory_order_relaxed);
-        sub_off[tid] = simd_prefix_exclusive_sum(c);
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (need_bnd == 0u) return;
 
-    for (uint i = tid; i < n_bnd; i += 256u) {{
-        uint sub_desc = 31u - uint(bnd_ord[b_base + i] & 31u);
-        uint pos = sub_off[sub_desc] + atomic_fetch_add_explicit(&sub_cur[sub_desc], 1u, memory_order_relaxed);
-        if (pos < need_bnd) {{
-            survivors_out[surv_base + n_sinks + n_strict + pos] = bnd_idx[b_base + i];
-        }}
-    }}
+    if (n_bnd_exact > 0u) {
+        for (uint s = 0u; s < n_splits; ++s) {
+            const uint cnt = sh_bc_cnt[s];
+            if (cnt == 0u) continue;
+            const size_t src_b = (size_t(kv_h) * n_splits + s) * bnd_cap;
+            for (uint i = tid; i < cnt; i += 256u) {
+                uint sub_desc = 31u - uint(split_bnd_ord[src_b + i] & 31u);
+                atomic_fetch_add_explicit(&sub_hist[sub_desc], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < 32u) {
+            uint c = atomic_load_explicit(&sub_hist[tid], memory_order_relaxed);
+            sub_off[tid] = simd_prefix_exclusive_sum(c);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint s = 0u; s < n_splits; ++s) {
+            const uint cnt = sh_bc_cnt[s];
+            if (cnt == 0u) continue;
+            const size_t src_b = (size_t(kv_h) * n_splits + s) * bnd_cap;
+            for (uint i = tid; i < cnt; i += 256u) {
+                uint sub_desc = 31u - uint(split_bnd_ord[src_b + i] & 31u);
+                uint pos = sub_off[sub_desc] + atomic_fetch_add_explicit(&sub_cur[sub_desc], 1u, memory_order_relaxed);
+                if (pos < need_bnd) {
+                    survivors_out[surv_base + n_sinks + n_strict + pos] = split_bnd_idx[src_b + i];
+                }
+            }
+        }
+    } else {
+        for (uint s = 0u; s < n_splits; ++s) {
+            const uint cnt = sh_bc_cnt[s];
+            const uint off = sh_bc_off[s];
+            if (cnt == 0u || off >= need_bnd) continue;
+            const uint take = min(cnt, need_bnd - off);
+            const size_t src_b = (size_t(kv_h) * n_splits + s) * bnd_cap;
+            for (uint i = tid; i < take; i += 256u) {
+                survivors_out[surv_base + n_sinks + n_strict + off + i] = split_bnd_idx[src_b + i];
+            }
+        }
+    }
     """
     return mx.fast.metal_kernel(
         name="fast_shared_hist11_bnd_finalize",
-        input_names=["survivors_in", "bnd_idx", "bnd_ord", "bnd_meta"],
+        input_names=["split_strict", "split_bnd_idx", "split_bnd_ord", "split_cnt", "bnd_meta"],
         output_names=["survivors_out"],
         source=source,
     )
@@ -3059,20 +3203,30 @@ def hist11_exact_shortlist_defl240(
     )
 
     s2_k = _build_hist11_compact_split_kernel()
-    cfg2 = mx.array([k_mid, eff_ns, eff_ns, local_start, eff_nl], dtype=mx.uint32)
-    n_tg2 = (mid_len + 1023) // 1024
-    surv_raw, _cnt, bnd_idx, bnd_ord, bnd_meta = s2_k(
+    strict_cap = max(1, k_mid)
+    bnd_cap = max(MAX_EXACT_BND, k_mid)
+    n_splits = 1 if k_mid == 0 else _choose_hist11_compact_splits(h_kv, mid_len, strict_cap, bnd_cap)
+    cfg2 = mx.array(
+        [k_mid, eff_ns, eff_ns, local_start, eff_nl, n_splits, strict_cap, bnd_cap],
+        dtype=mx.uint32,
+    )
+    split_strict, split_bnd_idx, split_bnd_ord, split_cnt, bnd_meta = s2_k(
         inputs=[kv_ord16, hist, cfg2],
-        output_shapes=[(h_kv, total_k), (h_kv, 2), (h_kv, MAX_EXACT_BND), (h_kv, MAX_EXACT_BND), (h_kv, 4)],
-        output_dtypes=[mx.int32, mx.uint32, mx.int32, mx.uint16, mx.uint32],
-        grid=(n_tg2 * 256, h_kv, 1),
+        output_shapes=[
+            (h_kv, n_splits, strict_cap),
+            (h_kv, n_splits, bnd_cap),
+            (h_kv, n_splits, bnd_cap),
+            (h_kv, n_splits, 2),
+            (h_kv, 8),
+        ],
+        output_dtypes=[mx.int32, mx.int32, mx.uint16, mx.uint32, mx.uint32],
+        grid=(n_splits * 256, h_kv, 1),
         threadgroup=(256, 1, 1),
-        init_value=0,
     )
 
     s3_k = _build_hist11_bnd_finalize_kernel()
     surv = s3_k(
-        inputs=[surv_raw, bnd_idx, bnd_ord, bnd_meta],
+        inputs=[split_strict, split_bnd_idx, split_bnd_ord, split_cnt, bnd_meta],
         output_shapes=[(h_kv, total_k)],
         output_dtypes=[mx.int32],
         grid=(256, h_kv, 1),
@@ -3743,14 +3897,20 @@ def _build_encode_keys_defl240_batched_gpu_kernel(profile: RoPEProfile = ROPE_QW
         float sh = s_heads[sh_head];
         ulong a_u8 = ulong(encode_fp8_e4m3_metal(a_exact / sh));
         ulong w_u8 = ulong(encode_ufp8_e4m4_metal(w_ex / sh));
-        ulong word = 0ULL;
+        uint lo = 0u;
+        uint hi = 0u;
         if (tid < 3u) {{
             uint base = tid * 64u;
-            for (uint i = 0u; i < 64u; ++i) word |= (ulong(s_sh[base + i]) << i);
+            for (uint i = 0u; i < 32u; ++i) {{
+                lo |= (s_sh[base + i] << i);
+                hi |= (s_sh[base + 32u + i] << i);
+            }}
         }} else {{
-            for (uint i = 0u; i < 48u; ++i) word |= (ulong(s_sh[192u + i]) << i);
-            word |= (a_u8 << 48) | (w_u8 << 56);
+            for (uint i = 0u; i < 32u; ++i) lo |= (s_sh[192u + i] << i);
+            for (uint i = 0u; i < 16u; ++i) hi |= (s_sh[224u + i] << i);
+            hi |= (uint(a_u8) << 16) | (uint(w_u8) << 24);
         }}
+        ulong word = ulong(lo) | (ulong(hi) << 32);
         out_u64[(size_t(bh) * t_len + t) * 4u + tid] = word;
     }}
     """
@@ -3914,17 +4074,27 @@ def _build_encode_keys_defl128_batched_gpu_kernel(profile: RoPEProfile = ROPE_LL
         float sh = s_heads[sh_head];
         ulong a_u8 = ulong(encode_fp8_e4m3_metal(a_exact / sh));
         ulong w_u8 = ulong(encode_ufp8_e4m4_metal(w_ex / sh));
-        ulong word = 0ULL;
+        uint lo = 0u;
+        uint hi = 0u;
         if (tid == 0u) {{
-            for (uint i = 0u; i < 64u; ++i) word |= (ulong(s0_sh[i]) << i);
+            for (uint i = 0u; i < 32u; ++i) {{
+                lo |= (s0_sh[i] << i);
+                hi |= (s0_sh[32u + i] << i);
+            }}
         }} else if (tid == 1u) {{
-            for (uint i = 0u; i < 63u; ++i) word |= (ulong(s0_sh[64u + i]) << i);
+            for (uint i = 0u; i < 32u; ++i) lo |= (s0_sh[64u + i] << i);
+            for (uint i = 0u; i < 31u; ++i) hi |= (s0_sh[96u + i] << i);
         }} else if (tid == 2u) {{
-            for (uint i = 0u; i < 64u; ++i) word |= (ulong(s1_sh[i]) << i);
+            for (uint i = 0u; i < 32u; ++i) {{
+                lo |= (s1_sh[i] << i);
+                hi |= (s1_sh[32u + i] << i);
+            }}
         }} else {{
-            for (uint i = 0u; i < 48u; ++i) word |= (ulong(s1_sh[64u + i]) << i);
-            word |= (a_u8 << 48) | (w_u8 << 56);
+            for (uint i = 0u; i < 32u; ++i) lo |= (s1_sh[64u + i] << i);
+            for (uint i = 0u; i < 16u; ++i) hi |= (s1_sh[96u + i] << i);
+            hi |= (uint(a_u8) << 16) | (uint(w_u8) << 24);
         }}
+        ulong word = ulong(lo) | (ulong(hi) << 32);
         out_u64[(size_t(bh) * t_len + t) * 4u + tid] = word;
     }}
     """
@@ -5406,19 +5576,17 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
     if two_zone:
         in_names = ["ord16_pre", "hist_pre", "ord16_suf", "hist_suf", "slot_lengths", "cfg"]
         h_kv_expr = "uint(hist_pre_shape[1])"
-        hist_load = """
+        hist_sum_code = """
     auto hp_row = hist_pre + size_t(bh) * 2048u;
     auto hs_row = hist_suf + size_t(bh) * 2048u;
-    uint c_loc[8];
     uint my_sum = 0u;
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
         uint b = 2047u - (tid * 8u + j);
-        uint v = hp_row[b] + hs_row[b];
-        c_loc[j] = v;
-        my_sum += v;
+        my_sum += hp_row[b] + hs_row[b];
     }
         """
+        hist_bin_expr = "(hp_row[b] + hs_row[b])"
         ord_setup = """
     const uint pre_stride = uint(ord16_pre_shape[2]);
     const uint suf_stride = uint(ord16_suf_shape[2]);
@@ -5434,18 +5602,15 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
     else:
         in_names = ["kv_ord16", "hist", "slot_lengths", "cfg"]
         h_kv_expr = "uint(hist_shape[1])"
-        hist_load = """
+        hist_sum_code = """
     auto h_row = hist + size_t(bh) * 2048u;
-    uint c_loc[8];
     uint my_sum = 0u;
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
-        uint b = 2047u - (tid * 8u + j);
-        uint v = h_row[b];
-        c_loc[j] = v;
-        my_sum += v;
+        my_sum += h_row[2047u - (tid * 8u + j)];
     }
         """
+        hist_bin_expr = "h_row[b]"
         ord_setup = """
     const uint ord_stride = uint(kv_ord16_shape[2]);
     const uint max_ord_mid = ord_stride;
@@ -5468,20 +5633,26 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
     const uint n_sinks_cfg = uint(cfg[1]);
     const uint n_local_cfg = uint(cfg[2]);
     const uint pre_mid = uint(cfg[3]);
-    const size_t surv_base = size_t(bh) * out_k;
+    const uint n_splits = max(1u, uint(cfg[4]));
+    const uint strict_cap = max(1u, uint(cfg[5]));
+    const uint bnd_cap = max(MAX_BND, uint(cfg[6]));
+    const size_t s_row = size_t(bh) * n_splits + tg_id;
 
     if (L_b <= out_k) {{
-        if (tg_id == 0u) {{
-            if (tid == 0u) {{
-                const size_t bm = size_t(bh) * 4u;
-                bnd_meta[bm + 0u] = 0u;
-                bnd_meta[bm + 1u] = 0u;
-                bnd_meta[bm + 2u] = 0u;
-                bnd_meta[bm + 3u] = 0u;
-            }}
-            for (uint i = tid; i < out_k; i += 256u) {{
-                survivors[surv_base + i] = (i < L_b) ? int(i) : -1;
-            }}
+        if (tg_id == 0u && tid == 0u) {{
+            const size_t bm = size_t(bh) * 8u;
+            bnd_meta[bm + 0u] = 0xFFFFFFFFu;
+            bnd_meta[bm + 1u] = L_b;
+            bnd_meta[bm + 2u] = 0u;
+            bnd_meta[bm + 3u] = 0u;
+            bnd_meta[bm + 4u] = 0u;
+            bnd_meta[bm + 5u] = 0u;
+            bnd_meta[bm + 6u] = 0u;
+            bnd_meta[bm + 7u] = out_k;
+        }}
+        if (tid == 0u) {{
+            split_cnt[s_row * 2u + 0u] = 0u;
+            split_cnt[s_row * 2u + 1u] = 0u;
         }}
         return;
     }}
@@ -5492,8 +5663,20 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
 {ord_setup}
     const uint mid_len = min(local_start - eff_sinks, max_ord_mid);
     const uint k_mid = min(out_k - eff_sinks - eff_local, mid_len);
-    if (tg_id > 0u && tg_id * 1024u >= mid_len) return;
-{hist_load}
+
+    const uint n_blk_total = (mid_len + 1023u) >> 10;
+    const uint blk_per_split = (n_blk_total + n_splits - 1u) / n_splits;
+    const uint blk_start = tg_id * blk_per_split;
+    const uint blk_end = min(n_blk_total, blk_start + blk_per_split);
+
+    if (tg_id > 0u && (k_mid == 0u || blk_start >= blk_end)) {{
+        if (tid == 0u) {{
+            split_cnt[s_row * 2u + 0u] = 0u;
+            split_cnt[s_row * 2u + 1u] = 0u;
+        }}
+        return;
+    }}
+{hist_sum_code}
 
     uint sg_excl = simd_prefix_exclusive_sum(my_sum);
     uint sg_tot = simd_sum(my_sum);
@@ -5515,14 +5698,16 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
         if (s < sg) tg_off += sg_sums[s];
     }}
     uint run = tg_off + sg_excl;
-    if (k_mid > 0u) {{
-        #pragma unroll
+    if (k_mid > 0u && run < k_mid && (run + my_sum) >= k_mid) {{
         for (uint j = 0u; j < 8u; ++j) {{
-            uint nxt = run + c_loc[j];
+            uint b = 2047u - (tid * 8u + j);
+            uint v = {hist_bin_expr};
+            uint nxt = run + v;
             if (run < k_mid && nxt >= k_mid) {{
-                sh_bthresh = 2047u - (tid * 8u + j);
+                sh_bthresh = b;
                 sh_nstrict = run;
-                sh_nbnd = c_loc[j];
+                sh_nbnd = v;
+                break;
             }}
             run = nxt;
         }}
@@ -5533,8 +5718,6 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
     threadgroup ushort tg_bnd_ord[1024];
     threadgroup atomic_uint tg_strict_cnt;
     threadgroup atomic_uint tg_bnd_cnt;
-    threadgroup uint g_strict_base;
-    threadgroup uint g_bnd_base;
     if (tid == 0u) {{
         atomic_store_explicit(&tg_strict_cnt, 0u, memory_order_relaxed);
         atomic_store_explicit(&tg_bnd_cnt, 0u, memory_order_relaxed);
@@ -5547,74 +5730,116 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
     const uint need_bnd = (k_mid > n_strict) ? (k_mid - n_strict) : 0u;
     const bool use_exact_bnd = (need_bnd > 0u && n_bnd_tot <= MAX_BND);
 
-    if (tg_id == 0u) {{
-        if (tid == 0u) {{
-            const size_t bm = size_t(bh) * 4u;
-            bnd_meta[bm + 0u] = n_strict;
-            bnd_meta[bm + 1u] = need_bnd;
-            bnd_meta[bm + 2u] = use_exact_bnd ? n_bnd_tot : 0u;
-            bnd_meta[bm + 3u] = eff_sinks;
-        }}
-        for (uint i = tid; i < eff_sinks; i += 256u) survivors[surv_base + i] = int(i);
-        for (uint i = tid; i < eff_local; i += 256u) {{
-            survivors[surv_base + eff_sinks + k_mid + i] = int(local_start + i);
-        }}
-        const uint filled = eff_sinks + k_mid + eff_local;
-        for (uint i = filled + tid; i < out_k; i += 256u) survivors[surv_base + i] = -1;
+    if (tg_id == 0u && tid == 0u) {{
+        const size_t bm = size_t(bh) * 8u;
+        bnd_meta[bm + 0u] = n_strict;
+        bnd_meta[bm + 1u] = need_bnd;
+        bnd_meta[bm + 2u] = use_exact_bnd ? n_bnd_tot : 0u;
+        bnd_meta[bm + 3u] = eff_sinks;
+        bnd_meta[bm + 4u] = k_mid;
+        bnd_meta[bm + 5u] = local_start;
+        bnd_meta[bm + 6u] = eff_local;
+        bnd_meta[bm + 7u] = out_k;
     }}
 
-    const uint t_base = tg_id * 1024u + tid * 4u;
-    if (k_mid > 0u && t_base < mid_len) {{
-        for (uint j = 0u; j < 4u && (t_base + j) < mid_len; ++j) {{
-            const uint t_cur = t_base + j;
-            {ord_fetch}
-            uint b = uint(v >> 5);
-            if (b > b_thresh) {{
-                uint s = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
-                tg_strict_idx[s] = t_cur + eff_sinks;
-            }} else if (b == b_thresh && need_bnd > 0u) {{
-                uint s = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
-                tg_bnd_idx[s] = t_cur + eff_sinks;
-                tg_bnd_ord[s] = v;
+    const size_t sc_base = s_row * strict_cap;
+    const size_t bc_base = s_row * bnd_cap;
+    const uint bnd_lim = use_exact_bnd ? bnd_cap : min(need_bnd, bnd_cap);
+    const bool fast_single_flush =
+        (n_strict <= 1024u) && (use_exact_bnd ? (n_bnd_tot <= 1024u) : (need_bnd <= 1024u));
+    uint out_sc = 0u;
+    uint out_bc = 0u;
+
+    if (k_mid > 0u && blk_start < blk_end) {{
+        if (fast_single_flush) {{
+            for (uint blk = blk_start; blk < blk_end; ++blk) {{
+                const uint t_base = (blk << 10) + tid * 4u;
+                if (t_base < mid_len) {{
+                    const uint lim = min(4u, mid_len - t_base);
+                    for (uint j = 0u; j < lim; ++j) {{
+                        const uint t_cur = t_base + j;
+                        {ord_fetch}
+                        uint b = uint(v >> 5);
+                        if (b > b_thresh) {{
+                            uint s = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
+                            if (s < 1024u) tg_strict_idx[s] = t_cur + eff_sinks;
+                        }} else if (b == b_thresh && need_bnd > 0u) {{
+                            if (use_exact_bnd || atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed) < bnd_lim) {{
+                                uint s = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
+                                if (s < 1024u) {{
+                                    tg_bnd_idx[s] = t_cur + eff_sinks;
+                                    if (use_exact_bnd) tg_bnd_ord[s] = v;
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            out_sc = min(atomic_load_explicit(&tg_strict_cnt, memory_order_relaxed), min(1024u, strict_cap));
+            out_bc = min(atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed), min(1024u, bnd_lim));
+            for (uint i = tid; i < out_sc; i += 256u) {{
+                split_strict[sc_base + i] = int(tg_strict_idx[i]);
+            }}
+            for (uint i = tid; i < out_bc; i += 256u) {{
+                split_bnd_idx[bc_base + i] = int(tg_bnd_idx[i]);
+                if (use_exact_bnd) split_bnd_ord[bc_base + i] = tg_bnd_ord[i];
+            }}
+        }} else {{
+            for (uint blk = blk_start; blk < blk_end; ++blk) {{
+                if (blk > blk_start) {{
+                    if (tid == 0u) {{
+                        atomic_store_explicit(&tg_strict_cnt, 0u, memory_order_relaxed);
+                        atomic_store_explicit(&tg_bnd_cnt, 0u, memory_order_relaxed);
+                    }}
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }}
+                const uint t_base = (blk << 10) + tid * 4u;
+                if (t_base < mid_len) {{
+                    const uint lim = min(4u, mid_len - t_base);
+                    for (uint j = 0u; j < lim; ++j) {{
+                        const uint t_cur = t_base + j;
+                        {ord_fetch}
+                        uint b = uint(v >> 5);
+                        if (b > b_thresh) {{
+                            uint s = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
+                            tg_strict_idx[s] = t_cur + eff_sinks;
+                        }} else if (b == b_thresh && need_bnd > 0u && out_bc < bnd_lim) {{
+                            uint s = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
+                            tg_bnd_idx[s] = t_cur + eff_sinks;
+                            if (use_exact_bnd) tg_bnd_ord[s] = v;
+                        }}
+                    }}
+                }}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint n_sc = atomic_load_explicit(&tg_strict_cnt, memory_order_relaxed);
+                uint n_bc = atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed);
+                uint take_sc = (out_sc < strict_cap) ? min(n_sc, strict_cap - out_sc) : 0u;
+                for (uint i = tid; i < take_sc; i += 256u) {{
+                    split_strict[sc_base + out_sc + i] = int(tg_strict_idx[i]);
+                }}
+                out_sc += take_sc;
+                uint take_bc = (out_bc < bnd_lim) ? min(n_bc, bnd_lim - out_bc) : 0u;
+                for (uint i = tid; i < take_bc; i += 256u) {{
+                    split_bnd_idx[bc_base + out_bc + i] = int(tg_bnd_idx[i]);
+                    if (use_exact_bnd) split_bnd_ord[bc_base + out_bc + i] = tg_bnd_ord[i];
+                }}
+                out_bc += take_bc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }}
         }}
     }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint n_sc = atomic_load_explicit(&tg_strict_cnt, memory_order_relaxed);
-    uint n_bc = atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed);
     if (tid == 0u) {{
-        device atomic_uint* cnt_a = (device atomic_uint*)(counters + size_t(bh) * 2u);
-        g_strict_base = (n_sc > 0u) ? atomic_fetch_add_explicit(&cnt_a[0], n_sc, memory_order_relaxed) : 0u;
-        g_bnd_base    = (n_bc > 0u) ? atomic_fetch_add_explicit(&cnt_a[1], n_bc, memory_order_relaxed) : 0u;
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint i = tid; i < n_sc; i += 256u) {{
-        uint dst = g_strict_base + i;
-        if (dst < n_strict) survivors[surv_base + eff_sinks + dst] = int(tg_strict_idx[i]);
-    }}
-    if (use_exact_bnd) {{
-        const size_t b_base = size_t(bh) * MAX_BND;
-        for (uint i = tid; i < n_bc; i += 256u) {{
-            uint dst = g_bnd_base + i;
-            if (dst < MAX_BND) {{
-                bnd_idx[b_base + dst] = int(tg_bnd_idx[i]);
-                bnd_ord[b_base + dst] = tg_bnd_ord[i];
-            }}
-        }}
-    }} else if (g_bnd_base < need_bnd) {{
-        uint take_b = min(n_bc, need_bnd - g_bnd_base);
-        for (uint i = tid; i < take_b; i += 256u) {{
-            survivors[surv_base + eff_sinks + n_strict + g_bnd_base + i] = int(tg_bnd_idx[i]);
-        }}
+        split_cnt[s_row * 2u + 0u] = out_sc;
+        split_cnt[s_row * 2u + 1u] = out_bc;
     }}
     """
     tag = "twozone" if two_zone else "single"
     return mx.fast.metal_kernel(
         name=f"fast_shared_hist11_compact_split_batched_{tag}",
         input_names=in_names,
-        output_names=["survivors", "counters", "bnd_idx", "bnd_ord", "bnd_meta"],
+        output_names=["split_strict", "split_bnd_idx", "split_bnd_ord", "split_cnt", "bnd_meta"],
         source=source,
     )
 
@@ -5638,30 +5863,34 @@ def _run_hist11_batched_finalize(
     bh = b_act * h_kv
     two_zone = ord16_pre is not None and hist_pre is not None and pre_mid > 0
     s2_k = _build_hist11_compact_split_batched_kernel(two_zone=two_zone)
-    cfg2 = mx.array([out_k, n_sinks, n_local, pre_mid if two_zone else 0], dtype=mx.uint32)
-    n_tg2 = max(1, (max_mid_len + 1023) // 1024)
+    strict_cap = max(1, out_k)
+    bnd_cap = max(MAX_EXACT_BND, out_k)
+    n_splits = _choose_hist11_compact_splits(bh, max_mid_len, strict_cap, bnd_cap)
+    cfg2 = mx.array(
+        [out_k, n_sinks, n_local, pre_mid if two_zone else 0, n_splits, strict_cap, bnd_cap],
+        dtype=mx.uint32,
+    )
     s2_inputs = (
         [ord16_pre, hist_pre, ord16_suf, hist_suf, slot_lengths_u32, cfg2]
         if two_zone
         else [ord16_suf, hist_suf, slot_lengths_u32, cfg2]
     )
-    surv_raw, _cnt, bnd_idx, bnd_ord, bnd_meta = s2_k(
+    split_strict, split_bnd_idx, split_bnd_ord, split_cnt, bnd_meta = s2_k(
         inputs=s2_inputs,
         output_shapes=[
-            (b_act, h_kv, out_k),
-            (bh, 2),
-            (bh, MAX_EXACT_BND),
-            (bh, MAX_EXACT_BND),
-            (bh, 4),
+            (bh, n_splits, strict_cap),
+            (bh, n_splits, bnd_cap),
+            (bh, n_splits, bnd_cap),
+            (bh, n_splits, 2),
+            (bh, 8),
         ],
-        output_dtypes=[mx.int32, mx.uint32, mx.int32, mx.uint16, mx.uint32],
-        grid=(n_tg2 * 256, bh, 1),
+        output_dtypes=[mx.int32, mx.int32, mx.uint16, mx.uint32, mx.uint32],
+        grid=(n_splits * 256, bh, 1),
         threadgroup=(256, 1, 1),
-        init_value=0,
     )
     s3_k = _build_hist11_bnd_finalize_kernel()
     (surv_flat,) = s3_k(
-        inputs=[surv_raw.reshape(bh, out_k), bnd_idx, bnd_ord, bnd_meta],
+        inputs=[split_strict, split_bnd_idx, split_bnd_ord, split_cnt, bnd_meta],
         output_shapes=[(bh, out_k)],
         output_dtypes=[mx.int32],
         grid=(256, bh, 1),
@@ -8707,20 +8936,30 @@ def hist11_exact_shortlist_defl496_notrig(
     )
 
     s2_k = _build_hist11_compact_split_kernel()
-    cfg2 = mx.array([k_mid, eff_ns, eff_ns, local_start, eff_nl], dtype=mx.uint32)
-    n_tg2 = (mid_len + 1023) // 1024
-    surv_raw, _cnt, bnd_idx, bnd_ord, bnd_meta = s2_k(
+    strict_cap = max(1, k_mid)
+    bnd_cap = max(MAX_EXACT_BND, k_mid)
+    n_splits = 1 if k_mid == 0 else _choose_hist11_compact_splits(h_kv, mid_len, strict_cap, bnd_cap)
+    cfg2 = mx.array(
+        [k_mid, eff_ns, eff_ns, local_start, eff_nl, n_splits, strict_cap, bnd_cap],
+        dtype=mx.uint32,
+    )
+    split_strict, split_bnd_idx, split_bnd_ord, split_cnt, bnd_meta = s2_k(
         inputs=[kv_ord16, hist, cfg2],
-        output_shapes=[(h_kv, total_k), (h_kv, 2), (h_kv, MAX_EXACT_BND), (h_kv, MAX_EXACT_BND), (h_kv, 4)],
-        output_dtypes=[mx.int32, mx.uint32, mx.int32, mx.uint16, mx.uint32],
-        grid=(n_tg2 * 256, h_kv, 1),
+        output_shapes=[
+            (h_kv, n_splits, strict_cap),
+            (h_kv, n_splits, bnd_cap),
+            (h_kv, n_splits, bnd_cap),
+            (h_kv, n_splits, 2),
+            (h_kv, 8),
+        ],
+        output_dtypes=[mx.int32, mx.int32, mx.uint16, mx.uint32, mx.uint32],
+        grid=(n_splits * 256, h_kv, 1),
         threadgroup=(256, 1, 1),
-        init_value=0,
     )
 
     s3_k = _build_hist11_bnd_finalize_kernel()
     (surv,) = s3_k(
-        inputs=[surv_raw, bnd_idx, bnd_ord, bnd_meta],
+        inputs=[split_strict, split_bnd_idx, split_bnd_ord, split_cnt, bnd_meta],
         output_shapes=[(h_kv, total_k)],
         output_dtypes=[mx.int32],
         grid=(256, h_kv, 1),

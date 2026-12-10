@@ -68,7 +68,19 @@ def build_parser() -> argparse.ArgumentParser:
         const="",
         default=None,
         metavar="PATH",
-        help="Write/update the baseline JSON for the host GPU generation (preserves other architectures).",
+        help="Write/update the baseline JSON for the host GPU generation (shrink-only by default; preserves other architectures).",
+    )
+    parser.add_argument(
+        "--allow-loosen",
+        action="store_true",
+        help="Permit --update-baseline to loosen an existing architecture baseline (requires non-empty --loosen-reason).",
+    )
+    parser.add_argument(
+        "--loosen-reason",
+        type=str,
+        default=None,
+        metavar="REASON",
+        help="Non-empty justification required with --allow-loosen; recorded in baseline metadata and stderr.",
     )
     parser.add_argument(
         "--packages",
@@ -128,6 +140,16 @@ def main(argv: list[str] | None = None) -> int:
 
     packages = _parse_csv_or_list(args.packages)
     modules = _parse_csv_or_list(args.modules)
+
+    if args.allow_loosen and not update_baseline:
+        print("Error: --allow-loosen can only be used with --update-baseline.", file=sys.stderr)
+        return 2
+    if args.loosen_reason is not None and not args.allow_loosen:
+        print("Error: --loosen-reason requires --allow-loosen.", file=sys.stderr)
+        return 2
+    if args.allow_loosen and (args.loosen_reason is None or not args.loosen_reason.strip()):
+        print("Error: --allow-loosen requires a non-empty --loosen-reason justification.", file=sys.stderr)
+        return 2
 
     if update_baseline:
         forbidden: list[str] = []
@@ -225,7 +247,39 @@ def main(argv: list[str] | None = None) -> int:
         existing: dict[str, Any] | None = None
         if args.baseline.exists():
             existing = sg.load_baseline(args.baseline)
-        doc = sg.build_baseline_document(results, host_info=host_info, existing_baseline=existing)
+        loosen_violations = sg.check_baseline_update_monotonicity(
+            results,
+            gpu_generation=host_info.gpu_generation,
+            existing_baseline=existing,
+        )
+        try:
+            doc = sg.build_baseline_document(
+                results,
+                host_info=host_info,
+                existing_baseline=existing,
+                allow_loosen=args.allow_loosen,
+                loosen_reason=args.loosen_reason,
+            )
+        except sg.BaselineLoosenError as exc:
+            verdict = sg.evaluate_ratchet(
+                results,
+                mode="baseline" if existing is not None else "strict",
+                baseline=existing,
+                gpu_generation=host_info.gpu_generation,
+                unregistered_modules=unregistered,
+            )
+            print(sg.format_audit_report(results, verdict, host_info=host_info, elapsed_sec=elapsed, verbose=args.verbose))
+            print(f"\n{exc}", file=sys.stderr)
+            return 1
+
+        if loosen_violations and args.allow_loosen:
+            keys_str = ", ".join(sorted({str(v["key"]) for v in loosen_violations}))
+            print(
+                f"WARNING: Loosening '{host_info.gpu_generation}' baseline for {len(loosen_violations)} entry/entries "
+                f"({keys_str}) with --allow-loosen reason: {args.loosen_reason.strip()}",
+                file=sys.stderr,
+            )
+
         args.baseline.parent.mkdir(parents=True, exist_ok=True)
         args.baseline.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
