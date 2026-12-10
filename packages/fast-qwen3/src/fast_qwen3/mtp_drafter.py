@@ -363,6 +363,69 @@ class Qwen3MtpDrafter(nn.Module):
         )
 
 
+def _snapshot_kv_cache(cache: Any) -> tuple[Any, ...]:
+    """Capture O(1) zero-copy COW snapshot of a `GrowingKVCache` (or stub) for atomic rollback.
+
+    Uses `arr[:]` to obtain an independent Python `mx.array` wrapper around the underlying
+    copy-on-write MLX buffer so subsequent `keys[:, :, start:end, :] = ...` slice-assignments
+    never mutate the saved view.
+    """
+    mock_hist = getattr(cache, "_mock_history", None)
+    hist_copy = [list(row) for row in mock_hist] if mock_hist is not None else None
+    if isinstance(cache, GrowingKVCache):
+        k_ref = cache.keys[:] if cache.keys is not None else None
+        v_ref = cache.values[:] if cache.values is not None else None
+        ks_ref = cache.k_scales[:] if cache.k_scales is not None else None
+        vs_ref = cache.v_scales[:] if cache.v_scales is not None else None
+        return (
+            "growing",
+            int(cache.offset),
+            int(cache._offset),
+            k_ref,
+            v_ref,
+            ks_ref,
+            vs_ref,
+            cache._shared_prefix_bf16,
+            hist_copy,
+        )
+    return ("stub", int(cache.offset), hist_copy)
+
+
+def _restore_kv_cache(cache: Any, snap: tuple[Any, ...]) -> None:
+    """Atomically restore a `GrowingKVCache` (or stub) without ever calling `rewind_to` forward."""
+    kind = snap[0]
+    if kind == "growing" and isinstance(cache, GrowingKVCache):
+        _, full_off, local_off, k_ref, v_ref, ks_ref, vs_ref, shared_bf16, hist_copy = snap
+        if cache._qcache is not None:
+            if int(cache.offset) > full_off:
+                cache.rewind_to(full_off)
+            elif int(cache.offset) != full_off:
+                cache.offset = full_off
+        else:
+            cache.keys = k_ref
+            cache.values = v_ref
+            cache.k_scales = ks_ref
+            cache.v_scales = vs_ref
+            cache._shared_prefix_bf16 = shared_bf16
+            cache._offset = int(local_off)
+            if cache._sketch is not None and full_off < cache._sketch.offset:
+                cache._sketch.rewind_to(full_off)
+        if hist_copy is not None:
+            cache._mock_history = [list(row) for row in hist_copy]  # type: ignore[attr-defined]
+    else:
+        _, full_off, hist_copy = snap
+        cur_off = int(cache.offset)
+        if cur_off > full_off and hasattr(cache, "rewind_to"):
+            cache.rewind_to(full_off)
+        elif cur_off != full_off:
+            if hasattr(cache, "_offset"):
+                cache._offset = int(full_off)
+            else:
+                cache.offset = int(full_off)
+        if hist_copy is not None:
+            cache._mock_history = [list(row) for row in hist_copy]  # type: ignore[attr-defined]
+
+
 class Qwen3MtpCatchupController:
     """Bounded lazy batched KV catch-up + atomic round rollback controller for `Qwen3MtpDrafter` (`fs-e6uu`).
 
@@ -402,12 +465,13 @@ class Qwen3MtpCatchupController:
             max_pending=eff_max_pending,
             auto_flush_fn=self._warm_batch_async,
         )
-        self._saved_state: tuple[int, list[Any], bool, int, int, int, int] | None = None
+        self._saved_state: tuple[tuple[Any, ...], list[Any], bool, int, int, int, int] | None = None
 
-    def _snapshot(self) -> tuple[int, list[Any], bool, int, int, int, int]:
+    def snapshot(self) -> tuple[tuple[Any, ...], list[Any], bool, int, int, int, int]:
+        """Capture O(1) COW snapshot of MTP KV cache and `LazyMtpCatchupTracker` for atomic rollback."""
         tr = self.tracker
         return (
-            int(self.cache.offset),
+            _snapshot_kv_cache(self.cache),
             list(tr.pending_pairs),
             bool(tr.overflowed),
             int(tr.catchup_calls),
@@ -416,11 +480,10 @@ class Qwen3MtpCatchupController:
             int(tr.auto_flushes),
         )
 
-    def _restore(self, snap: tuple[int, list[Any], bool, int, int, int, int]) -> None:
-        off, pending, overflowed, calls, toks, resets, auto_f = snap
-        cur_off = int(self.cache.offset)
-        if cur_off != off:
-            self.cache.rewind_to(off)
+    def restore(self, snap: tuple[tuple[Any, ...], list[Any], bool, int, int, int, int]) -> None:
+        """Atomically restore MTP KV cache (buffers + offset) and `LazyMtpCatchupTracker`."""
+        kv_snap, pending, overflowed, calls, toks, resets, auto_f = snap
+        _restore_kv_cache(self.cache, kv_snap)
         tr = self.tracker
         tr.pending_pairs = list(pending)
         tr.overflowed = bool(overflowed)
@@ -428,6 +491,12 @@ class Qwen3MtpCatchupController:
         tr.catchup_tokens = int(toks)
         tr.cache_resets = int(resets)
         tr.auto_flushes = int(auto_f)
+
+    def _snapshot(self) -> tuple[tuple[Any, ...], list[Any], bool, int, int, int, int]:
+        return self.snapshot()
+
+    def _restore(self, snap: tuple[tuple[Any, ...], list[Any], bool, int, int, int, int]) -> None:
+        self.restore(snap)
 
     def _call_forward_hidden(self, tok_mx: mx.array, h_cat: mx.array) -> mx.array:
         kw: dict[str, Any] = {}
@@ -451,6 +520,7 @@ class Qwen3MtpCatchupController:
         if not toks:
             return
         pre_off = int(self.cache.offset)
+        kv_snap = _snapshot_kv_cache(self.cache)
         try:
             if need_reset and pre_off > 0:
                 self.cache.rewind_to(0)
@@ -459,8 +529,7 @@ class Qwen3MtpCatchupController:
             if async_eval and isinstance(out, mx.array):
                 getattr(mx, "async_eval", mx.eval)(out)
         except BaseException:
-            if int(self.cache.offset) != pre_off:
-                self.cache.rewind_to(pre_off)
+            _restore_kv_cache(self.cache, kv_snap)
             raise
 
     def _warm_batch_async(
@@ -530,11 +599,17 @@ class Qwen3MtpCatchupController:
         stopped: bool = False,
     ) -> None:
         """Retain exact root KV column at `draft_base_offset`, trim speculative drafts, queue exact accepted pairs."""
-        target_off = min(int(self.cache.offset), int(draft_base_offset) + 1)
-        if int(self.cache.offset) != target_off:
-            self.cache.rewind_to(target_off)
-        if accepted_drafts and not stopped:
-            self.enqueue_pairs(accepted_drafts, accepted_target_hiddens, int(start_pos))
+        fallback_snap = self._saved_state if self._saved_state is not None else self._snapshot()
+        try:
+            target_off = min(int(self.cache.offset), int(draft_base_offset) + 1)
+            if int(self.cache.offset) != target_off:
+                self.cache.rewind_to(target_off)
+            if accepted_drafts and not stopped:
+                self.enqueue_pairs(accepted_drafts, accepted_target_hiddens, int(start_pos))
+        except BaseException:
+            self._saved_state = None
+            self._restore(fallback_snap)
+            raise
         self._saved_state = None
 
     def clear_round_checkpoint(self) -> None:
@@ -604,7 +679,7 @@ def draft_suffix_candidates_qwen3(
         raise ValueError(f"base_rows must be >= 1, got {base_rows}")
 
     req_k = min(eff_cap_k, eff_max_k)
-    if req_k < 1 or not suffix_ctx or int(suffix_ctx[-1]) < 0:
+    if req_k < 1 or len(suffix_ctx) < eff_min_match_len or int(suffix_ctx[-1]) < 0:
         return []
 
     guard = getattr(matcher, "whitespace_guard", None) if matcher is not None else None
@@ -613,6 +688,15 @@ def draft_suffix_candidates_qwen3(
     if guard is not None:
         pre_live = (guard.in_string, guard.escaped, guard.run)
         pre_hist = list(guard._history)
+    orig_min_ngram = getattr(suffix_drafter, "min_ngram", None)
+    max_ngram = getattr(suffix_drafter, "max_ngram", None)
+    clamped_min = False
+    if orig_min_ngram is not None and max_ngram is not None:
+        eff_lookup_min = max(int(orig_min_ngram), min(eff_min_match_len, int(max_ngram)))
+        if eff_lookup_min != int(orig_min_ngram):
+            suffix_drafter.min_ngram = eff_lookup_min
+            clamped_min = True
+    succeeded = False
     try:
         cand = suffix_drafter.draft_tree(
             suffix_ctx,
@@ -627,13 +711,20 @@ def draft_suffix_candidates_qwen3(
             auto_sync=False,
             linear_only=True,
         )
+        succeeded = True
     finally:
+        if clamped_min:
+            suffix_drafter.min_ngram = int(orig_min_ngram)
         if guard is not None and pre_hist is not None:
-            if (guard.in_string, guard.escaped, guard.run) != pre_live:
-                raise RuntimeError(
-                    "WhitespaceGuard live state drifted across speculative suffix rollback"
-                )
             guard._history[:] = pre_hist
+            if not succeeded and pre_live is not None:
+                guard.in_string, guard.escaped, guard.run = pre_live
+
+    if succeeded and guard is not None and pre_live is not None:
+        if (guard.in_string, guard.escaped, guard.run) != pre_live:
+            raise RuntimeError(
+                "WhitespaceGuard live state drifted across speculative suffix rollback"
+            )
 
     if cand.num_drafts <= 0 or cand.match_len < eff_min_match_len:
         return []
@@ -664,9 +755,7 @@ def _snapshot_target_cache(
     snap: list[tuple[str, Any]] = []
     for entry in cache:
         if isinstance(entry, GrowingKVCache):
-            mock_hist = getattr(entry, "_mock_history", None)
-            hist_copy = [list(row) for row in mock_hist] if mock_hist is not None else None
-            snap.append(("kv", (int(entry.offset), hist_copy)))
+            snap.append(("kv", _snapshot_kv_cache(entry)))
         elif isinstance(entry, DeltaSlotCache):
             ring = entry._replay_ring
             ring_snap = (
@@ -706,11 +795,7 @@ def _restore_target_cache(
     """Atomically restore hybrid KV + GDN target cache to a snapshot captured by `_snapshot_target_cache`."""
     for entry, (kind, state) in zip(cache, snap):
         if kind == "kv" and isinstance(entry, GrowingKVCache):
-            prev_off, hist_copy = state
-            if int(entry.offset) != prev_off:
-                entry.rewind_to(prev_off)
-            if hist_copy is not None:
-                entry._mock_history = [list(row) for row in hist_copy]  # type: ignore[attr-defined]
+            _restore_kv_cache(entry, state)
         elif kind == "gdn" and isinstance(entry, DeltaSlotCache):
             conv_s, rec_base, ring_snap = state
             entry.conv_state = conv_s

@@ -383,6 +383,100 @@ def _normalize_suffix_cascade(suffix_cascade: bool | str | None) -> bool | None:
     )
 
 
+class _MatcherRoundTx:
+    """Atomic round transaction for a grammar matcher (`zero-clone` fast path + `deep_copy` cap fallback)."""
+
+    __slots__ = (
+        "_orig",
+        "work",
+        "_using_live",
+        "_zc_consumed",
+        "_staged_tokens",
+        "_guard",
+        "_pre_live",
+        "_pre_hist",
+    )
+
+    def __init__(self, matcher: Any | None) -> None:
+        self._orig = matcher
+        self._zc_consumed = 0
+        self._staged_tokens: list[int] = []
+        self._guard = None
+        self._pre_live: tuple[Any, Any, Any] | None = None
+        self._pre_hist: list[Any] | None = None
+        if matcher is None:
+            self.work = None
+            self._using_live = False
+        elif supports_zero_clone_rollback(matcher, 1):
+            self.work = matcher
+            self._using_live = True
+            guard = getattr(matcher, "whitespace_guard", None)
+            if guard is not None:
+                self._guard = guard
+                self._pre_live = (guard.in_string, guard.escaped, guard.run)
+                self._pre_hist = list(guard._history)
+        elif supports_deep_copy(matcher):
+            self.work = matcher.deep_copy()
+            self._using_live = False
+        else:
+            self.work = matcher
+            self._using_live = True
+
+    def _promote_to_copy_if_needed(self, add_count: int) -> None:
+        if not self._using_live or self.work is None:
+            return
+        if supports_zero_clone_rollback(self._orig, self._zc_consumed + add_count):
+            return
+        if not supports_deep_copy(self._orig):
+            return
+        # Roll back live matcher while still within its rollback window, then replay on a deep_copy.
+        if self._zc_consumed > 0:
+            rollback_matcher_exact(self._orig, self._zc_consumed)
+        if self._guard is not None and self._pre_hist is not None and self._pre_live is not None:
+            self._guard.in_string, self._guard.escaped, self._guard.run = self._pre_live
+            self._guard._history[:] = self._pre_hist
+        self._zc_consumed = 0
+        self._using_live = False
+        clone = self._orig.deep_copy()
+        if self._staged_tokens:
+            clone.consume_tokens(self._staged_tokens)
+        self.work = clone
+
+    def consume_token(self, tok_id: int) -> None:
+        if self.work is None:
+            return
+        self._promote_to_copy_if_needed(1)
+        self.work.consume_token(int(tok_id))
+        self._staged_tokens.append(int(tok_id))
+        if self._using_live:
+            self._zc_consumed += 1
+
+    def consume_tokens(self, tok_ids: Sequence[int]) -> None:
+        if self.work is None or not tok_ids:
+            return
+        toks = [int(t) for t in tok_ids]
+        self._promote_to_copy_if_needed(len(toks))
+        self.work.consume_tokens(toks)
+        self._staged_tokens.extend(toks)
+        if self._using_live:
+            self._zc_consumed += len(toks)
+
+    def rollback(self) -> None:
+        if self._using_live and self._orig is not None:
+            if self._zc_consumed > 0 and supports_zero_clone_rollback(self._orig, self._zc_consumed):
+                rollback_matcher_exact(self._orig, self._zc_consumed)
+            if self._guard is not None and self._pre_hist is not None and self._pre_live is not None:
+                self._guard.in_string, self._guard.escaped, self._guard.run = self._pre_live
+                self._guard._history[:] = self._pre_hist
+        self._zc_consumed = 0
+        self._staged_tokens.clear()
+
+    def commit(self) -> Any:
+        self._zc_consumed = 0
+        self._staged_tokens.clear()
+        return self.work
+
+
 def should_use_session_suffix_b1_qwen(
     model: Any,
     *,
@@ -876,28 +970,33 @@ class FastQwen3Engine:
             self._ephemeral_suffix_drafter = None
         return sessions
 
+    def _get_or_create_session_drafter_locked(self, session_id: str) -> SessionSuffixTree:
+        """Internal helper (caller holds `_engine_lock()`): return or lazily allocate a session drafter."""
+        sessions = self._ensure_session_drafter_state()
+        sid = str(session_id)
+        existing = sessions.get(sid)
+        if existing is not None:
+            sessions.move_to_end(sid)
+            return existing
+        max_sess = max(1, int(getattr(self, "_max_drafter_sessions", 8)))
+        while len(sessions) >= max_sess:
+            sessions.popitem(last=False)
+        max_b = max(
+            65_536,
+            min(
+                _MAX_SESSION_DRAFTER_BYTES,
+                int(getattr(self, "_session_drafter_max_bytes", _MAX_SESSION_DRAFTER_BYTES)),
+            ),
+        )
+        drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
+        sessions[sid] = drafter
+        return drafter
+
     def get_or_create_session_drafter(self, session_id: str) -> SessionSuffixTree:
         """Return (or lazily allocate) a bounded-LRU `SessionSuffixTree` (`<=4 MiB`) for `session_id`."""
         with self._engine_lock():
-            sessions = self._ensure_session_drafter_state()
-            sid = str(session_id)
-            existing = sessions.get(sid)
-            if existing is not None:
-                sessions.move_to_end(sid)
-                return existing
-            max_sess = max(1, int(getattr(self, "_max_drafter_sessions", 8)))
-            while len(sessions) >= max_sess:
-                sessions.popitem(last=False)
-            max_b = max(
-                65_536,
-                min(
-                    _MAX_SESSION_DRAFTER_BYTES,
-                    int(getattr(self, "_session_drafter_max_bytes", _MAX_SESSION_DRAFTER_BYTES)),
-                ),
-            )
-            drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
-            sessions[sid] = drafter
-            return drafter
+            self._check_no_active_stream("get_or_create_session_drafter")
+            return self._get_or_create_session_drafter_locked(session_id)
 
     def clear_session_drafters(self, session_id: str | None = None) -> int:
         """Clear one `session_id` or all cached `SessionSuffixTree` buffers (and ephemeral buffer)."""
@@ -928,7 +1027,7 @@ class FastQwen3Engine:
             if session_drafter is not None:
                 return session_drafter, True
             if session_id is not None:
-                return self.get_or_create_session_drafter(session_id), True
+                return self._get_or_create_session_drafter_locked(session_id), True
             self._ensure_session_drafter_state()
             if self._ephemeral_suffix_drafter is None:
                 max_b = max(
@@ -1962,9 +2061,9 @@ class FastQwen3Engine:
         matcher = gram.new_matcher() if gram is not None else None
         telemetry: list[dict[str, float]] | None = [] if collect_telemetry else None
         single_mask_fallbacks = 0
+        self.last_spec_stats = None
 
         if eff_max_tokens <= 0:
-            self.last_spec_stats = None
             yield [], self._finalize_item(
                 prompt_tokens=len(prompt_ids),
                 answer_ids=[],
@@ -2226,8 +2325,6 @@ class FastQwen3Engine:
             if eff_user_min_match is not None
             else (CASCADE_SUFFIX_MIN_MATCH_LEN if use_native_mtp else 2)
         )
-        if use_native_mtp and eff_user_min_match is None:
-            eff_suffix_min_match_len = max(CASCADE_SUFFIX_MIN_MATCH_LEN, eff_suffix_min_match_len)
 
         old_to_new = self.model.vocab_remap.old_to_new if self.model.vocab_remap is not None else None
         mtp_cache = self.mtp_drafter.make_cache() if (use_native_mtp and self.mtp_drafter is not None) else None
@@ -2380,10 +2477,9 @@ class FastQwen3Engine:
             if step0_emitted:
                 yield step0_emitted, None
 
-            mtp_accepts_rope = bool(
-                self.mtp_drafter is not None
-                and _fn_accepts_kwarg(getattr(self.mtp_drafter, "forward_hidden", None), "rope_offset_delta")
-            )
+            mtp_fh = getattr(self.mtp_drafter, "forward_hidden", None) if self.mtp_drafter is not None else None
+            mtp_accepts_rope = bool(mtp_fh is not None and _fn_accepts_kwarg(mtp_fh, "rope_offset_delta"))
+            mtp_accepts_exact = bool(mtp_fh is not None and _fn_accepts_kwarg(mtp_fh, "exact_verify"))
             if (
                 not stopped_final
                 and mtp_cache is not None
@@ -2396,14 +2492,13 @@ class FastQwen3Engine:
                 tail_n = min(len(prefill_in) - 1, int(hidden.shape[1]) - 1, 128)
                 seed_next = mx.array([prefill_in[-tail_n:]], dtype=mx.int32)
                 seed_prev_h = hidden[:, -(tail_n + 1) : -1, :]
+                seed_kw: dict[str, Any] = {}
                 if mtp_accepts_rope and rope_offset_delta != 0:
-                    _ = self.mtp_drafter.forward_hidden(
-                        seed_next,
-                        seed_prev_h,
-                        self.model,
-                        mtp_cache,
-                        rope_offset_delta=rope_offset_delta,
-                    )
+                    seed_kw["rope_offset_delta"] = rope_offset_delta
+                if mtp_accepts_exact and mtp_exact_catchup:
+                    seed_kw["exact_verify"] = True
+                if seed_kw:
+                    _ = self.mtp_drafter.forward_hidden(seed_next, seed_prev_h, self.model, mtp_cache, **seed_kw)
                 else:
                     _ = self.mtp_drafter.forward_hidden(seed_next, seed_prev_h, self.model, mtp_cache)
 
@@ -2492,14 +2587,22 @@ class FastQwen3Engine:
                         target_snap = _snapshot_target_cache(cache)
                         mtp_round_active = False
                         mtp_draft_base_off = 0
-                        matcher_committed = 0
+                        mtp_suffix_snap = (
+                            mtp_catchup.snapshot()
+                            if (is_suffix_route and use_native_mtp and mtp_catchup is not None)
+                            else None
+                        )
+                        matcher_tx: _MatcherRoundTx | None = None
                         staged_to_yield: list[int] = []
                         round_stopped = False
                         round_hit_max = False
                         round_next_pending: list[int] = []
+                        round_mask_fallbacks = 0
                         fell_through_to_k0 = False
+                        drafts: list[int] = []
+                        acc_h: mx.array | None = None
+                        n_drafts_matched = 0
                         try:
-                            drafts: list[int] = []
                             if is_suffix_route:
                                 drafts = list(suffix_drafts)
                             else:
@@ -2610,14 +2713,8 @@ class FastQwen3Engine:
                                     mtp_cache.rewind_to(mtp_draft_base_off)
                                     mtp_catchup.clear_round_checkpoint()
                                     mtp_round_active = False
-                                extra_k0_steps += 1
                                 fell_through_to_k0 = True
                             else:
-                                lq_cur = 1 + len(drafts)
-                                max_lq_observed = max(max_lq_observed, lq_cur)
-                                if is_suffix_route:
-                                    max_suffix_lq_observed = max(max_suffix_lq_observed, lq_cur)
-
                                 use_zc_spec = (
                                     matcher is not None
                                     and supports_zero_clone_rollback(matcher, len(drafts))
@@ -2633,6 +2730,11 @@ class FastQwen3Engine:
                                     if (use_zc_spec and matcher is not None)
                                     else None
                                 )
+                                pre_guard_live = (
+                                    (guard_spec.in_string, guard_spec.escaped, guard_spec.run)
+                                    if guard_spec is not None
+                                    else None
+                                )
                                 pre_guard_hist = list(guard_spec._history) if guard_spec is not None else None
 
                                 def _pick_greedy_gpu(
@@ -2641,7 +2743,7 @@ class FastQwen3Engine:
                                     _stats: tuple[float, float, float] | None,
                                     lazy_logits_fn: Callable[[], np.ndarray],
                                 ) -> int:
-                                    nonlocal single_mask_fallbacks, spec_consumed
+                                    nonlocal round_mask_fallbacks, spec_consumed
                                     hist_slice = answer_ids + drafts[:step_idx]
                                     cand_ok = False
                                     t_out = -1
@@ -2677,7 +2779,7 @@ class FastQwen3Engine:
                                             collect_telemetry=False,
                                         )
                                         if was_masked:
-                                            single_mask_fallbacks += 1
+                                            round_mask_fallbacks += 1
                                     if (
                                         step_idx < len(drafts)
                                         and t_out >= 0
@@ -2715,8 +2817,11 @@ class FastQwen3Engine:
                                     if use_zc_spec and spec_consumed > 0 and matcher is not None:
                                         rollback_matcher_exact(matcher, spec_consumed)
                                     if guard_spec is not None and pre_guard_hist is not None:
+                                        if pre_guard_live is not None:
+                                            guard_spec.in_string, guard_spec.escaped, guard_spec.run = pre_guard_live
                                         guard_spec._history[:] = pre_guard_hist
 
+                                matcher_tx = _MatcherRoundTx(matcher)
                                 cand_answer_ids = list(answer_ids)
                                 last_emitted: int | None = None
                                 for idx_e, etok in enumerate(emitted):
@@ -2732,10 +2837,9 @@ class FastQwen3Engine:
                                     staged_to_yield.append(etok)
                                     last_emitted = etok
                                     round_next_pending = [etok]
-                                    if matcher is not None:
-                                        matcher.consume_token(etok)
-                                        matcher_committed += 1
-                                        if matcher.is_stopped():
+                                    if matcher_tx.work is not None:
+                                        matcher_tx.consume_token(etok)
+                                        if matcher_tx.work.is_stopped():
                                             if last_e:
                                                 round_next_pending = []
                                                 round_stopped = True
@@ -2744,26 +2848,29 @@ class FastQwen3Engine:
                                         if last_e:
                                             ff_more = [
                                                 int(t)
-                                                for t in matcher.compute_ff_tokens()
+                                                for t in matcher_tx.work.compute_ff_tokens()
                                                 if int(t) not in self.tokenizer.stop_token_ids
                                             ]
                                             if ff_more:
                                                 rem_toks = max(0, answer_max_tokens - len(cand_answer_ids))
                                                 used_ff = ff_more[:rem_toks]
                                                 if used_ff:
-                                                    matcher.consume_tokens(used_ff)
-                                                    matcher_committed += len(used_ff)
+                                                    matcher_tx.consume_tokens(used_ff)
                                                     cand_answer_ids.extend(used_ff)
                                                     staged_to_yield.extend(used_ff)
                                                     round_next_pending.extend(used_ff)
-                                                if matcher.is_stopped():
+                                                if matcher_tx.work.is_stopped():
                                                     round_next_pending = []
                                                     round_stopped = True
                                                     break
                                 if not round_stopped and len(cand_answer_ids) >= answer_max_tokens:
                                     round_stopped = True
                                     round_next_pending = []
-                                    if not (matcher is not None and matcher.is_stopped() and matcher.is_accepting()):
+                                    if not (
+                                        matcher_tx.work is not None
+                                        and matcher_tx.work.is_stopped()
+                                        and matcher_tx.work.is_accepting()
+                                    ):
                                         round_hit_max = True
                                 elif not round_stopped and (
                                     len(cand_answer_ids) >= 24
@@ -2777,7 +2884,7 @@ class FastQwen3Engine:
                                     round_stopped = True
                                     round_next_pending = []
 
-                                # Lazy catch-up / commit MTP state BEFORE finalizing round telemetry.
+                                # Lazy catch-up / commit MTP state inside `try` so any failure rolls back atomically.
                                 if is_suffix_route:
                                     if (
                                         use_native_mtp
@@ -2785,13 +2892,14 @@ class FastQwen3Engine:
                                         and not round_stopped
                                         and not (mtp_breaker is not None and mtp_breaker.tripped)
                                     ):
+                                        assert acc_h is not None
                                         committed_inputs = [last_tok] + [int(d) for d in drafts[:n_drafts_matched]]
                                         h_pairs = [cur_h_1d[None, None, :]] + [
                                             acc_h[:, i : i + 1, :] for i in range(n_drafts_matched)
                                         ]
                                         mtp_catchup.enqueue_pairs(committed_inputs, h_pairs, start_pos=mtp_pos)
                                 else:
-                                    assert mtp_catchup is not None
+                                    assert mtp_catchup is not None and acc_h is not None
                                     accepted_h_list = [acc_h[:, i : i + 1, :] for i in range(n_drafts_matched)]
                                     mtp_catchup.commit_after_mtp_verify(
                                         mtp_draft_base_off,
@@ -2801,55 +2909,64 @@ class FastQwen3Engine:
                                         stopped=round_stopped,
                                     )
                                     mtp_round_active = False
-
-                                # All fallible operations succeeded: commit host state & router stats.
-                                matcher_committed = 0
-                                spec_verify_calls += 1
-                                total_draft_proposed += len(drafts)
-                                total_draft_accepted += n_drafts_matched
-                                cur_h_1d = acc_h[0, -1]
-                                mtp_pos += 1 + n_drafts_matched
-                                answer_ids.extend(staged_to_yield)
-                                history_ids.extend(staged_to_yield)
-                                _commit_suffix_tokens(staged_to_yield)
-                                if round_hit_max:
-                                    hit_max_tokens = True
-
-                                if is_suffix_route:
-                                    ewma_suffix_p = 0.70 * ewma_suffix_p + 0.30 * (
-                                        float(n_drafts_matched) / float(max(1, len(drafts)))
-                                    )
-                                    router.record_suffix(len(drafts), n_drafts_matched, suffix_drafter)
-                                else:
-                                    router.record_mtp(len(drafts), n_drafts_matched, observe_breaker=False)
-                                    if mtp_breaker is not None and use_native_mtp:
-                                        tripped = mtp_breaker.observe(
-                                            len(drafts),
-                                            n_drafts_matched,
-                                            allow_trip=bool(not round_stopped and len(answer_ids) < answer_max_tokens),
-                                        )
-                                        if tripped:
-                                            use_native_mtp = False
-                                            if suffix_drafter is not None and not is_moe:
-                                                spec_backend = "session_suffix_linear_fallback"
-                                            elif suffix_drafter is None:
-                                                use_spec = False
-                                            if not round_stopped and (
-                                                suffix_drafter is None
-                                                or router.suffix_verify_calls == 0
-                                                or router.consec_suffix_misses >= 4
-                                            ):
-                                                breaker_handoff = True
                         except BaseException:
-                            if matcher_committed > 0 and matcher is not None:
-                                if supports_zero_clone_rollback(matcher, matcher_committed):
-                                    rollback_matcher_exact(matcher, matcher_committed)
+                            if matcher_tx is not None:
+                                matcher_tx.rollback()
                             _restore_target_cache(cache, target_snap)
-                            if mtp_round_active and mtp_catchup is not None:
-                                mtp_catchup.rollback()
+                            if mtp_catchup is not None:
+                                if mtp_round_active:
+                                    mtp_catchup.rollback()
+                                elif mtp_suffix_snap is not None:
+                                    mtp_catchup.restore(mtp_suffix_snap)
                             raise
 
-                        if not fell_through_to_k0:
+                        # Pure host-state commit strictly OUTSIDE `try ... except BaseException:`!
+                        if fell_through_to_k0:
+                            extra_k0_steps += 1
+                        else:
+                            if matcher_tx is not None:
+                                matcher = matcher_tx.commit()
+                            assert acc_h is not None
+                            lq_cur = 1 + len(drafts)
+                            max_lq_observed = max(max_lq_observed, lq_cur)
+                            if is_suffix_route:
+                                max_suffix_lq_observed = max(max_suffix_lq_observed, lq_cur)
+                            single_mask_fallbacks += round_mask_fallbacks
+                            spec_verify_calls += 1
+                            total_draft_proposed += len(drafts)
+                            total_draft_accepted += n_drafts_matched
+                            cur_h_1d = acc_h[0, -1]
+                            mtp_pos += 1 + n_drafts_matched
+                            answer_ids.extend(staged_to_yield)
+                            history_ids.extend(staged_to_yield)
+                            _commit_suffix_tokens(staged_to_yield)
+                            if round_hit_max:
+                                hit_max_tokens = True
+
+                            if is_suffix_route:
+                                ewma_suffix_p = 0.70 * ewma_suffix_p + 0.30 * (
+                                    float(n_drafts_matched) / float(max(1, len(drafts)))
+                                )
+                                router.record_suffix(len(drafts), n_drafts_matched, suffix_drafter)
+                            else:
+                                router.record_mtp(len(drafts), n_drafts_matched, observe_breaker=False)
+                                if mtp_breaker is not None and use_native_mtp:
+                                    tripped = mtp_breaker.observe(
+                                        len(drafts),
+                                        n_drafts_matched,
+                                        allow_trip=bool(not round_stopped and len(answer_ids) < answer_max_tokens),
+                                    )
+                                    if tripped:
+                                        use_native_mtp = False
+                                        if suffix_drafter is not None and not is_moe:
+                                            spec_backend = "session_suffix_linear_fallback"
+                                            if eff_user_min_match is None:
+                                                eff_suffix_min_match_len = 2
+                                        else:
+                                            use_spec = False
+                                            if not round_stopped:
+                                                breaker_handoff = True
+
                             if staged_to_yield:
                                 yield staged_to_yield, None
                             if round_stopped:
@@ -2861,18 +2978,25 @@ class FastQwen3Engine:
                                 break
                             continue
 
-                # Standard 1-step (or multi-FF-token) `K=0` advance — atomic rollback, yield strictly outside `try`!
+                # Standard 1-step (or multi-FF-token) `K=0` advance — atomic rollback, commit & yield strictly outside `try`!
                 target_snap_k0 = _snapshot_target_cache(cache)
-                matcher_committed_k0 = 0
+                mtp_snap_k0 = (
+                    mtp_catchup.snapshot() if (use_native_mtp and mtp_catchup is not None) else None
+                )
+                matcher_tx_k0: _MatcherRoundTx | None = None
                 staged_k0: list[int] = []
                 k0_stopped = False
                 k0_hit_max = False
                 k0_next_pending: list[int] = []
                 prev_h_before = cur_h_1d
                 k0_span = list(pending_tokens)
+                k_span = len(k0_span)
+                k0_ff_jump_steps = 0
+                k0_ff_jump_tokens = 0
+                step_fb = 0
+                nxt_tel: dict[str, float] | None = None
+                h_2d: mx.array | None = None
                 try:
-                    k_span = len(k0_span)
-                    max_lq_observed = max(max_lq_observed, k_span)
                     all_h_k0: mx.array | None = None
                     if k_span == 1:
                         step_arr = mx.array([k0_span], dtype=mx.int32)
@@ -2895,8 +3019,8 @@ class FastQwen3Engine:
                             )
                             last_h = all_h_k0[:, -1:, :]
                             if allow_ff_jump:
-                                ff_jump_steps += 1
-                                ff_jump_tokens += k_span
+                                k0_ff_jump_steps = 1
+                                k0_ff_jump_tokens = k_span
                         else:
                             parts_h: list[mx.array] = []
                             with exact_verify_context(True):
@@ -2923,8 +3047,8 @@ class FastQwen3Engine:
                             keep_from_col=k_span - 1,
                         )
                         last_h = sh[:, -1:, :]
-                        ff_jump_steps += 1
-                        ff_jump_tokens += k_span
+                        k0_ff_jump_steps = 1
+                        k0_ff_jump_tokens = k_span
                     elif use_exact_b1:
                         # Exact mode (`allow_ff_jump=False`): chunk forced span to `<= 8` inside `exact_verify_context`
                         # so `multi_row_qmv_exact_bf16` + `exact_gdn_order` + singleton SDPA preserve 0.0 ULP parity
@@ -2961,34 +3085,32 @@ class FastQwen3Engine:
                         repeat_penalty=True,
                         collect_telemetry=collect_telemetry,
                     )
-                    single_mask_fallbacks += step_fb
                     nxt_tok, nxt_tel = tids_step[0], tels_step[0]
+                    matcher_tx_k0 = _MatcherRoundTx(matcher)
                     if nxt_tok < 0 or nxt_tok in self.tokenizer.stop_token_ids:
                         k0_stopped = True
                     else:
                         cand_ans_k0 = list(answer_ids)
                         cand_ans_k0.append(nxt_tok)
                         staged_k0.append(nxt_tok)
-                        if matcher is not None:
-                            matcher.consume_token(nxt_tok)
-                            matcher_committed_k0 += 1
-                            if matcher.is_stopped():
+                        if matcher_tx_k0.work is not None:
+                            matcher_tx_k0.consume_token(nxt_tok)
+                            if matcher_tx_k0.work.is_stopped():
                                 k0_stopped = True
                             else:
                                 ff_more = [
                                     int(t)
-                                    for t in matcher.compute_ff_tokens()
+                                    for t in matcher_tx_k0.work.compute_ff_tokens()
                                     if int(t) not in self.tokenizer.stop_token_ids
                                 ]
                                 if ff_more and len(cand_ans_k0) < answer_max_tokens:
                                     rem = answer_max_tokens - len(cand_ans_k0)
                                     used_ff = ff_more[:rem]
                                     if used_ff:
-                                        matcher.consume_tokens(used_ff)
-                                        matcher_committed_k0 += len(used_ff)
+                                        matcher_tx_k0.consume_tokens(used_ff)
                                         cand_ans_k0.extend(used_ff)
                                         staged_k0.extend(used_ff)
-                                    if matcher.is_stopped():
+                                    if matcher_tx_k0.work.is_stopped():
                                         k0_stopped = True
                                     else:
                                         k0_next_pending = [nxt_tok] + used_ff
@@ -3000,7 +3122,11 @@ class FastQwen3Engine:
                         if not k0_stopped and len(cand_ans_k0) >= answer_max_tokens:
                             k0_stopped = True
                             k0_next_pending = []
-                            if not (matcher is not None and matcher.is_stopped() and matcher.is_accepting()):
+                            if not (
+                                matcher_tx_k0.work is not None
+                                and matcher_tx_k0.work.is_stopped()
+                                and matcher_tx_k0.work.is_accepting()
+                            ):
                                 k0_hit_max = True
                         elif not k0_stopped and (
                             len(cand_ans_k0) >= 24
@@ -3021,25 +3147,32 @@ class FastQwen3Engine:
                             all_h_k0[:, i : i + 1, :] for i in range(k_span - 1)
                         ]
                         mtp_catchup.enqueue_pairs(k0_span, h_pairs_k0, start_pos=mtp_pos)
-
-                    # Commit host state
-                    matcher_committed_k0 = 0
-                    cur_h_1d = h_2d[0]
-                    mtp_pos += k_span
-                    if nxt_tel is not None and telemetry is not None:
-                        telemetry.append(nxt_tel)
-                    if staged_k0:
-                        answer_ids.extend(staged_k0)
-                        history_ids.extend(staged_k0)
-                        _commit_suffix_tokens(staged_k0)
-                    if k0_hit_max:
-                        hit_max_tokens = True
                 except BaseException:
-                    if matcher_committed_k0 > 0 and matcher is not None:
-                        if supports_zero_clone_rollback(matcher, matcher_committed_k0):
-                            rollback_matcher_exact(matcher, matcher_committed_k0)
+                    if matcher_tx_k0 is not None:
+                        matcher_tx_k0.rollback()
                     _restore_target_cache(cache, target_snap_k0)
+                    if mtp_snap_k0 is not None and mtp_catchup is not None:
+                        mtp_catchup.restore(mtp_snap_k0)
                     raise
+
+                # Pure host-state commit strictly OUTSIDE `try ... except BaseException:`!
+                if matcher_tx_k0 is not None:
+                    matcher = matcher_tx_k0.commit()
+                assert h_2d is not None
+                max_lq_observed = max(max_lq_observed, k_span)
+                ff_jump_steps += k0_ff_jump_steps
+                ff_jump_tokens += k0_ff_jump_tokens
+                single_mask_fallbacks += step_fb
+                cur_h_1d = h_2d[0]
+                mtp_pos += k_span
+                if nxt_tel is not None and telemetry is not None:
+                    telemetry.append(nxt_tel)
+                if staged_k0:
+                    answer_ids.extend(staged_k0)
+                    history_ids.extend(staged_k0)
+                    _commit_suffix_tokens(staged_k0)
+                if k0_hit_max:
+                    hit_max_tokens = True
 
                 if staged_k0:
                     yield staged_k0, None
@@ -3051,11 +3184,7 @@ class FastQwen3Engine:
                 if (
                     mtp_breaker is not None
                     and mtp_breaker.tripped
-                    and (
-                        suffix_drafter is None
-                        or router.suffix_verify_calls == 0
-                        or router.consec_suffix_misses >= 4
-                    )
+                    and (is_moe or suffix_drafter is None)
                 ):
                     breaker_handoff = True
                     break
@@ -3083,15 +3212,18 @@ class FastQwen3Engine:
                         pending_tokens = []
                         break
                     target_snap_bh = _snapshot_target_cache(cache)
-                    matcher_committed_bh = 0
+                    matcher_tx_bh: _MatcherRoundTx | None = None
                     staged_bh: list[int] = []
                     bh_stopped = False
                     bh_hit_max = False
                     bh_next_pending: list[int] = []
                     bh_span = list(pending_tokens)
+                    k_span = len(bh_span)
+                    bh_ff_jump_steps = 0
+                    bh_ff_jump_tokens = 0
+                    step_fb = 0
+                    nxt_tel = None
                     try:
-                        k_span = len(bh_span)
-                        max_lq_observed = max(max_lq_observed, k_span)
                         if k_span == 1:
                             sh = self.model.forward_hidden(
                                 mx.array([bh_span], dtype=mx.int32),
@@ -3109,8 +3241,8 @@ class FastQwen3Engine:
                                 keep_from_col=k_span - 1,
                             )
                             last_h = sh[:, -1:, :]
-                            ff_jump_steps += 1
-                            ff_jump_tokens += k_span
+                            bh_ff_jump_steps = 1
+                            bh_ff_jump_tokens = k_span
                         elif use_exact_b1:
                             with exact_verify_context(True):
                                 for pos_sp in range(0, k_span, 8):
@@ -3146,34 +3278,32 @@ class FastQwen3Engine:
                             repeat_penalty=True,
                             collect_telemetry=collect_telemetry,
                         )
-                        single_mask_fallbacks += step_fb
                         nxt_tok, nxt_tel = tids_step[0], tels_step[0]
+                        matcher_tx_bh = _MatcherRoundTx(matcher)
                         if nxt_tok < 0 or nxt_tok in self.tokenizer.stop_token_ids:
                             bh_stopped = True
                         else:
                             cand_ans_bh = list(answer_ids)
                             cand_ans_bh.append(nxt_tok)
                             staged_bh.append(nxt_tok)
-                            if matcher is not None:
-                                matcher.consume_token(nxt_tok)
-                                matcher_committed_bh += 1
-                                if matcher.is_stopped():
+                            if matcher_tx_bh.work is not None:
+                                matcher_tx_bh.consume_token(nxt_tok)
+                                if matcher_tx_bh.work.is_stopped():
                                     bh_stopped = True
                                 else:
                                     ff_more = [
                                         int(t)
-                                        for t in matcher.compute_ff_tokens()
+                                        for t in matcher_tx_bh.work.compute_ff_tokens()
                                         if int(t) not in self.tokenizer.stop_token_ids
                                     ]
                                     if ff_more and len(cand_ans_bh) < answer_max_tokens:
                                         rem = answer_max_tokens - len(cand_ans_bh)
                                         used_ff = ff_more[:rem]
                                         if used_ff:
-                                            matcher.consume_tokens(used_ff)
-                                            matcher_committed_bh += len(used_ff)
+                                            matcher_tx_bh.consume_tokens(used_ff)
                                             cand_ans_bh.extend(used_ff)
                                             staged_bh.extend(used_ff)
-                                        if matcher.is_stopped():
+                                        if matcher_tx_bh.work.is_stopped():
                                             bh_stopped = True
                                         else:
                                             bh_next_pending = [nxt_tok] + used_ff
@@ -3185,7 +3315,11 @@ class FastQwen3Engine:
                             if not bh_stopped and len(cand_ans_bh) >= answer_max_tokens:
                                 bh_stopped = True
                                 bh_next_pending = []
-                                if not (matcher is not None and matcher.is_stopped() and matcher.is_accepting()):
+                                if not (
+                                    matcher_tx_bh.work is not None
+                                    and matcher_tx_bh.work.is_stopped()
+                                    and matcher_tx_bh.work.is_accepting()
+                                ):
                                     bh_hit_max = True
                             elif not bh_stopped and (
                                 len(cand_ans_bh) >= 24
@@ -3194,24 +3328,29 @@ class FastQwen3Engine:
                                 bh_stopped = True
                                 bh_hit_max = True
                                 bh_next_pending = []
-
-                        matcher_committed_bh = 0
-                        if nxt_tel is not None and telemetry is not None:
-                            telemetry.append(nxt_tel)
-                        if staged_bh:
-                            answer_ids.extend(staged_bh)
-                            history_ids.extend(staged_bh)
-                            if keep_session:
-                                _commit_suffix_tokens(staged_bh)
-                        if bh_hit_max:
-                            hit_max_tokens = True
-                        extra_k0_steps += 1
                     except BaseException:
-                        if matcher_committed_bh > 0 and matcher is not None:
-                            if supports_zero_clone_rollback(matcher, matcher_committed_bh):
-                                rollback_matcher_exact(matcher, matcher_committed_bh)
+                        if matcher_tx_bh is not None:
+                            matcher_tx_bh.rollback()
                         _restore_target_cache(cache, target_snap_bh)
                         raise
+
+                    # Pure host-state commit strictly OUTSIDE `try ... except BaseException:`!
+                    if matcher_tx_bh is not None:
+                        matcher = matcher_tx_bh.commit()
+                    max_lq_observed = max(max_lq_observed, k_span)
+                    ff_jump_steps += bh_ff_jump_steps
+                    ff_jump_tokens += bh_ff_jump_tokens
+                    single_mask_fallbacks += step_fb
+                    extra_k0_steps += 1
+                    if nxt_tel is not None and telemetry is not None:
+                        telemetry.append(nxt_tel)
+                    if staged_bh:
+                        answer_ids.extend(staged_bh)
+                        history_ids.extend(staged_bh)
+                        if keep_session:
+                            _commit_suffix_tokens(staged_bh)
+                    if bh_hit_max:
+                        hit_max_tokens = True
 
                     if staged_bh:
                         yield staged_bh, None
@@ -3812,11 +3951,26 @@ class FastQwen3Engine:
             _require_non_bool_int(suffix_min_match_len, "suffix_min_match_len")
         _require_non_bool_int(cascade_hysteresis_k0, "cascade_hysteresis_k0")
         _require_non_bool_int(max_pending_catchup, "max_pending_catchup")
+        n_docs = len(prompts)
+        if per_doc_grammars is not None and len(per_doc_grammars) != n_docs:
+            raise ValueError(f"per_doc_grammars len {len(per_doc_grammars)} != prompts len {n_docs}")
+        if per_doc_grammars is None and json_schemas is not None and len(json_schemas) != n_docs:
+            raise ValueError(f"json_schemas len {len(json_schemas)} != prompts len {n_docs}")
+        if images is not None and len(images) != n_docs:
+            raise ValueError(f"images len {len(images)} != prompts len {n_docs}")
+
         if not prompts:
-            return GenerationBatchResult(
-                items=[],
-                stats={"docs": 0, "prompt_tokens": 0, "completion_tokens": 0, "mask_fallbacks": 0, "elapsed_sec": 0.0},
-            )
+            with self._engine_lock(), self._no_active_stream_scope("generate_batch"):
+                return GenerationBatchResult(
+                    items=[],
+                    stats={
+                        "docs": 0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "mask_fallbacks": 0,
+                        "elapsed_sec": 0.0,
+                    },
+                )
 
         t0 = time.perf_counter()
         eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
@@ -3830,50 +3984,8 @@ class FastQwen3Engine:
         )
         use_two_phase = eff_budget > 0
 
-        n_docs = len(prompts)
-        grammars: list[GrammarHelper | None] = []
-        schema_objs: list[dict[str, Any] | None] = []
-        if per_doc_grammars is not None:
-            if len(per_doc_grammars) != n_docs:
-                raise ValueError(f"per_doc_grammars len {len(per_doc_grammars)} != prompts len {n_docs}")
-            for g_spec in per_doc_grammars:
-                if g_spec is None:
-                    grammars.append(None)
-                    schema_objs.append(None)
-                elif isinstance(g_spec, GrammarHelper):
-                    grammars.append(g_spec)
-                    schema_objs.append(g_spec.schema_obj)
-                else:
-                    gh = self._get_grammar_helper(g_spec, whitespace_flexible)
-                    grammars.append(gh)
-                    schema_objs.append(gh.schema_obj)
-        else:
-            per_item_schemas: list[str | Mapping[str, Any] | None]
-            if json_schemas is not None:
-                if len(json_schemas) != n_docs:
-                    raise ValueError(f"json_schemas len {len(json_schemas)} != prompts len {n_docs}")
-                per_item_schemas = list(json_schemas)
-            else:
-                per_item_schemas = [json_schema] * n_docs
-
-            for sch in per_item_schemas:
-                if sch is None:
-                    grammars.append(None)
-                    schema_objs.append(None)
-                else:
-                    eff_sch = (
-                        inject_reasoning_prefix_property(sch, field_name=reasoning_prefix_field)
-                        if reasoning_prefix_field
-                        else sch
-                    )
-                    gh = self._get_grammar_helper(eff_sch, whitespace_flexible)
-                    grammars.append(gh)
-                    schema_objs.append(gh.schema_obj)
-
         norm_images: list[list[Any]] | None = None
         if images is not None:
-            if len(images) != n_docs:
-                raise ValueError(f"images len {len(images)} != prompts len {n_docs}")
 
             def _norm_item_images(raw: Any) -> list[Any]:
                 if raw is None:
@@ -3888,10 +4000,41 @@ class FastQwen3Engine:
         if bound_answer_to_total:
             extra_stats["auto_answer_reserve"] = True
             extra_stats["thinking_budget"] = eff_budget
-        with self._lock, self._no_active_stream_scope("generate_batch"), self._proud_batch_scope(
+        with self._engine_lock(), self._no_active_stream_scope("generate_batch"), self._proud_batch_scope(
             enable_thinking=bool(eff_think or use_two_phase),
             use_proud_adapter=bool(use_proud_adapter),
         ):
+            grammars: list[GrammarHelper | None] = []
+            schema_objs: list[dict[str, Any] | None] = []
+            if per_doc_grammars is not None:
+                for g_spec in per_doc_grammars:
+                    if g_spec is None:
+                        grammars.append(None)
+                        schema_objs.append(None)
+                    elif isinstance(g_spec, GrammarHelper):
+                        grammars.append(g_spec)
+                        schema_objs.append(g_spec.schema_obj)
+                    else:
+                        gh = self._get_grammar_helper(g_spec, whitespace_flexible)
+                        grammars.append(gh)
+                        schema_objs.append(gh.schema_obj)
+            else:
+                per_item_schemas: list[str | Mapping[str, Any] | None] = (
+                    list(json_schemas) if json_schemas is not None else [json_schema] * n_docs
+                )
+                for sch in per_item_schemas:
+                    if sch is None:
+                        grammars.append(None)
+                        schema_objs.append(None)
+                    else:
+                        eff_sch = (
+                            inject_reasoning_prefix_property(sch, field_name=reasoning_prefix_field)
+                            if reasoning_prefix_field
+                            else sch
+                        )
+                        gh = self._get_grammar_helper(eff_sch, whitespace_flexible)
+                        grammars.append(gh)
+                        schema_objs.append(gh.schema_obj)
             base_wave_bs = int(batch_size) if batch_size is not None else min(n_docs, self.default_max_b_slots)
             eff_wave_bs = self._memory_governor.adapt(
                 max(1, base_wave_bs),
@@ -4642,6 +4785,12 @@ class FastQwen3Engine:
         """Stream verified `(token_ids_batch, final_item_or_none)` chunks for `B == 1` generation."""
         _normalize_suffix_cascade(suffix_cascade)
         eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
+        if suffix_max_draft_k is not None:
+            _require_non_bool_int(suffix_max_draft_k, "suffix_max_draft_k")
+        if suffix_min_match_len is not None:
+            _require_non_bool_int(suffix_min_match_len, "suffix_min_match_len")
+        _require_non_bool_int(cascade_hysteresis_k0, "cascade_hysteresis_k0")
+        _require_non_bool_int(max_pending_catchup, "max_pending_catchup")
         eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
         eff_budget, bound_answer_to_total = _resolve_qwen3_thinking_budget(
             max_tokens=eff_max_tokens,
@@ -4651,21 +4800,21 @@ class FastQwen3Engine:
             allow_short_thinking_budget=allow_short_thinking_budget,
             auto_answer_reserve=auto_answer_reserve,
         )
-        gram: GrammarHelper | None = None
-        schema_obj: dict[str, Any] | None = None
-        if json_schema is not None:
-            eff_sch = (
-                inject_reasoning_prefix_property(json_schema, field_name=reasoning_prefix_field)
-                if reasoning_prefix_field
-                else json_schema
-            )
-            gram = self._get_grammar_helper(eff_sch, whitespace_flexible)
-            schema_obj = gram.schema_obj
 
         with self._engine_lock(), self._stream_scope(), self._proud_batch_scope(
             enable_thinking=bool(eff_think or eff_budget > 0),
             use_proud_adapter=bool(use_proud_adapter),
         ):
+            gram: GrammarHelper | None = None
+            schema_obj: dict[str, Any] | None = None
+            if json_schema is not None:
+                eff_sch = (
+                    inject_reasoning_prefix_property(json_schema, field_name=reasoning_prefix_field)
+                    if reasoning_prefix_field
+                    else json_schema
+                )
+                gram = self._get_grammar_helper(eff_sch, whitespace_flexible)
+                schema_obj = gram.schema_obj
             if images:
                 prompt_ids, inputs_embeds, rope_trig, rope_delta = self._prepare_multimodal_prefill(
                     prompt,
@@ -4748,8 +4897,14 @@ class FastQwen3Engine:
         **extra_kwargs: Any,
     ) -> GenerationItem:
         _normalize_suffix_cascade(suffix_cascade)
+        eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
+        if suffix_max_draft_k is not None:
+            _require_non_bool_int(suffix_max_draft_k, "suffix_max_draft_k")
+        if suffix_min_match_len is not None:
+            _require_non_bool_int(suffix_min_match_len, "suffix_min_match_len")
+        _require_non_bool_int(cascade_hysteresis_k0, "cascade_hysteresis_k0")
+        _require_non_bool_int(max_pending_catchup, "max_pending_catchup")
         if images:
-            eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
             eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
             eff_budget, bound_answer_to_total = _resolve_qwen3_thinking_budget(
                 max_tokens=eff_max_tokens,
@@ -4759,20 +4914,20 @@ class FastQwen3Engine:
                 allow_short_thinking_budget=allow_short_thinking_budget,
                 auto_answer_reserve=auto_answer_reserve,
             )
-            gram: GrammarHelper | None = None
-            schema_obj: dict[str, Any] | None = None
-            if json_schema is not None:
-                eff_sch = (
-                    inject_reasoning_prefix_property(json_schema, field_name=reasoning_prefix_field)
-                    if reasoning_prefix_field
-                    else json_schema
-                )
-                gram = self._get_grammar_helper(eff_sch, whitespace_flexible)
-                schema_obj = gram.schema_obj
-            with self._lock, self._no_active_stream_scope("generate"), self._proud_batch_scope(
+            with self._engine_lock(), self._no_active_stream_scope("generate"), self._proud_batch_scope(
                 enable_thinking=bool(eff_think or eff_budget > 0),
                 use_proud_adapter=bool(use_proud_adapter),
             ):
+                gram: GrammarHelper | None = None
+                schema_obj: dict[str, Any] | None = None
+                if json_schema is not None:
+                    eff_sch = (
+                        inject_reasoning_prefix_property(json_schema, field_name=reasoning_prefix_field)
+                        if reasoning_prefix_field
+                        else json_schema
+                    )
+                    gram = self._get_grammar_helper(eff_sch, whitespace_flexible)
+                    schema_obj = gram.schema_obj
                 prompt_ids, inputs_embeds, rope_trig, rope_delta = self._prepare_multimodal_prefill(
                     prompt,
                     list(images),

@@ -50,7 +50,7 @@ from fast_qwen3 import (
     Qwen3MtpDrafter,
     verify_draft_sequence_b1,
 )
-from fast_qwen3.engine import should_use_session_suffix_b1_qwen
+from fast_qwen3.engine import _MatcherRoundTx, should_use_session_suffix_b1_qwen
 from fast_qwen3.mtp_drafter import (
     DENSE_SUFFIX_MAX_DRAFT_K,
     QWEN3_VISION_TOKEN_IDS,
@@ -59,6 +59,7 @@ from fast_qwen3.mtp_drafter import (
     resolve_qwen3_vision_excluded_ids,
     sanitize_suffix_tokens,
 )
+from fast_shared.gdn_kernels import ReplaySsmRingBuffer
 from fast_shared.grammar import GrammarHelper
 from fast_shared.mtp_breaker import MtpCircuitBreaker, MtpCircuitBreakerConfig
 from fast_shared.suffix_drafter import MOE_SUFFIX_MAX_DRAFT_K, SessionSuffixTree
@@ -412,23 +413,32 @@ class _ScriptedMtpDrafter:
 
 
 class _SpyZeroCloneMatcher:
-    """Wraps a real `llguidance` matcher and tracks `deep_copy` vs `rollback` calls."""
+    """Wraps a real `llguidance` matcher and tracks `deep_copy`, `rollback`, and consume calls."""
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
         self.deep_copy_calls = 0
         self.rollback_calls = 0
+        self.try_consume_calls = 0
+        self.consume_calls = 0
+
+    @property
+    def whitespace_guard(self) -> Any:
+        return getattr(self._inner, "whitespace_guard", None)
 
     def validate_tokens(self, tokens: list[int]) -> Any:
         return self._inner.validate_tokens(tokens)
 
     def try_consume_tokens(self, tokens: list[int]) -> int:
+        self.try_consume_calls += 1
         return int(self._inner.try_consume_tokens(tokens))
 
     def consume_token(self, tok_id: int) -> bool:
+        self.consume_calls += 1
         return bool(self._inner.consume_token(tok_id))
 
     def consume_tokens(self, tokens: list[int]) -> bool:
+        self.consume_calls += 1
         return bool(self._inner.consume_tokens(tokens))
 
     def rollback(self, count: int) -> Any:
@@ -450,6 +460,91 @@ class _SpyZeroCloneMatcher:
     def deep_copy(self) -> Any:
         self.deep_copy_calls += 1
         return _SpyZeroCloneMatcher(self._inner.deep_copy())
+
+
+class _DeepCopyOnlyMatcher:
+    """Minimal matcher implementing ONLY `deep_copy` (no `rollback` / `try_consume_tokens`)."""
+
+    def __init__(self, consumed: list[int] | None = None, ff_after: list[int] | None = None) -> None:
+        self.consumed: list[int] = list(consumed or [])
+        self._ff_after: list[int] = list(ff_after or [])
+
+    def consume_token(self, tok_id: int) -> bool:
+        self.consumed.append(int(tok_id))
+        return True
+
+    def consume_tokens(self, tokens: Sequence[int]) -> bool:
+        self.consumed.extend(int(t) for t in tokens)
+        return True
+
+    def compute_ff_tokens(self) -> list[int]:
+        return list(self._ff_after)
+
+    def is_stopped(self) -> bool:
+        return False
+
+    def is_accepting(self) -> bool:
+        return False
+
+    def deep_copy(self) -> _DeepCopyOnlyMatcher:
+        return _DeepCopyOnlyMatcher(self.consumed, self._ff_after)
+
+
+class _CappedZeroCloneMatcher:
+    """Zero-clone matcher with a tight rollback cap (tests `_MatcherRoundTx` cap-exceeded deep_copy promotion)."""
+
+    def __init__(self, cap: int = 2, consumed: list[int] | None = None) -> None:
+        self._cap = int(cap)
+        self.consumed: list[int] = list(consumed or [])
+        self.deep_copy_calls = 0
+        self.rollback_calls = 0
+        self.whitespace_guard = types.SimpleNamespace(
+            in_string=False,
+            escaped=False,
+            run=0,
+            _history=[(False, False, 0)],
+            _HISTORY_LIMIT=self._cap,
+        )
+
+    def rollback_capacity(self) -> int:
+        return self._cap
+
+    def try_consume_tokens(self, tokens: Sequence[int]) -> int:
+        self.consume_tokens(tokens)
+        return len(tokens)
+
+    def consume_token(self, tok_id: int) -> bool:
+        self.consumed.append(int(tok_id))
+        self.whitespace_guard.run += 1
+        self.whitespace_guard._history.append((False, False, self.whitespace_guard.run))
+        return True
+
+    def consume_tokens(self, tokens: Sequence[int]) -> bool:
+        for t in tokens:
+            self.consume_token(int(t))
+        return True
+
+    def rollback(self, count: int) -> bool:
+        if count > self._cap:
+            raise RuntimeError(f"rollback count {count} exceeds cap {self._cap}")
+        self.rollback_calls += 1
+        del self.consumed[-count:]
+        return True
+
+    def is_stopped(self) -> bool:
+        return False
+
+    def is_accepting(self) -> bool:
+        return False
+
+    def deep_copy(self) -> _CappedZeroCloneMatcher:
+        self.deep_copy_calls += 1
+        clone = _CappedZeroCloneMatcher(self._cap, self.consumed)
+        clone.whitespace_guard.in_string = self.whitespace_guard.in_string
+        clone.whitespace_guard.escaped = self.whitespace_guard.escaped
+        clone.whitespace_guard.run = self.whitespace_guard.run
+        clone.whitespace_guard._history = list(self.whitespace_guard._history)
+        return clone
 
 
 # ---------------------------------------------------------------------------
@@ -797,11 +892,38 @@ def test_moe_dinkelbach_k_le_3_cap_and_weak_2gram_isolation(tmp_path: Path) -> N
         )
 
     # C. Weak 2-gram match (`match_len == 2`) NEVER steals from active native MTP (`min_match_len >= 3`)
-    safe = [t for t in range(40, 110)]
-    # Session has [40, 41, 42, 43, 44, 45]; generation hits only 2-gram [40, 41] preceded by different token 99!
-    sched_weak = [99, 40, 41, 42, 43, 44, 45, tok.eos_token_id]
+    #    AND skips unnecessary 2-gram grammar probing when `min_match_len >= 3`!
+    sd_2g = SessionSuffixTree(max_bytes=256 * 1024, min_ngram=2, adaptive_gate=False)
+    sd_2g.add_session_tokens([88, 40, 41, 42, 43, 44, 45])
+    sd_2g.begin_request([99, 40, 41])
+    schema_2g = {
+        "type": "object",
+        "properties": {"k": {"type": "string"}},
+        "required": ["k"],
+        "additionalProperties": False,
+    }
+    gh_2g = GrammarHelper(tok, schema_2g, new_to_old=np.arange(tok.vocab_size, dtype=np.int32), whitespace_flexible=False)
+    spy_2g = _SpyZeroCloneMatcher(gh_2g.new_matcher())
+    drafts_2g = draft_suffix_candidates_qwen3(
+        sd_2g,
+        [99, 40, 41],
+        cap_k=4,
+        is_moe=False,
+        min_match_len=3,
+        max_draft_k=7,
+        matcher=spy_2g,
+        gram=gh_2g,
+        vocab_size=tok.vocab_size,
+        new_to_old=np.arange(tok.vocab_size, dtype=np.int32),
+    )
+    assert drafts_2g == []
+    assert sd_2g.min_ngram == 2  # Restored cleanly!
+    assert spy_2g.try_consume_calls == 0 and spy_2g.consume_calls == 0 and spy_2g.deep_copy_calls == 0
+
+    # End-to-end strictly 2-gram-only schedule (no 3-gram match forms): `suffix_rounds` MUST stay 0!
+    sched_weak = [99, 40, 41, 77, 78, 79, tok.eos_token_id]
     dense_target = _ScriptedCascadeTargetModel(tok.vocab_size, tok.eos_token_id, sched_weak, hidden_size=4096)
-    mtp_weak = _ScriptedMtpDrafter(lambda _pos, tid: safe[0])
+    mtp_weak = _ScriptedMtpDrafter(lambda _pos, _tid: 40)
     with FastQwen3Engine(model=dense_target, tokenizer=tok, mtp_drafter=mtp_weak, warmup=False, prefix_cache_mb=0) as eng_w:
         sd_w = eng_w.get_or_create_session_drafter("weak-2g")
         sd_w.add_session_tokens([88, 40, 41, 42, 43, 44, 45])  # differs at -3 (88 vs 99) -> max_match_len == 2!
@@ -814,7 +936,7 @@ def test_moe_dinkelbach_k_le_3_cap_and_weak_2gram_isolation(tmp_path: Path) -> N
             session_id="weak-2g",
         )
         assert res_w.items[0].token_ids == sched_weak[:-1]
-        # Weak 2-gram match at [99, 40, 41] must NOT trigger suffix; once [40, 41, 42] forms a 3-gram, suffix may fire!
+        assert res_w.stats["suffix_rounds"] == 0
         assert res_w.stats["mtp_rounds"] >= 1
 
 
@@ -868,6 +990,41 @@ def test_exact_gdn_order_true_on_both_k0_and_k_gt_0_in_cascade(
         assert t1_on and all(v is True for v in t1_on), f"Expected exact_order=True on all K=0 steps, got {t1_on}"
         assert tgt1_on and all(v is True for v in tgt1_on), f"Expected exact_order=True on all K>0 steps, got {tgt1_on}"
 
+        # 3. `breaker_handoff=True` (dense no-suffix + fast-tripping breaker) MUST preserve `exact_order=True` on tail!
+        orig_cb = drafter.make_circuit_breaker
+        real_should = q3_engine_mod.should_use_speculative_qwen
+        monkeypatch.setattr(
+            q3_engine_mod,
+            "should_use_speculative_qwen",
+            lambda b, temp, **kw: real_should(b, temp, **{**kw, "hidden_size": 4096}),
+        )
+        monkeypatch.setattr(
+            drafter,
+            "make_circuit_breaker",
+            lambda **_kw: MtpCircuitBreaker(
+                MtpCircuitBreakerConfig(min_rounds=1, window_size=1, min_tokens_per_round=10.0, max_zero_accept_streak=1)
+            ),
+        )
+        try:
+            seen_calls.clear()
+            bh_res = eng.generate_batch(
+                ["cold prompt abcdefg"],
+                max_tokens=10,
+                temperature=0.0,
+                speculative=None,
+                suffix_cascade=False,
+            )
+            assert _sha256_ids(bh_res.items[0].token_ids) == _sha256_ids(base.items[0].token_ids)
+            assert bh_res.stats["circuit_breaker_tripped"] is True
+            assert bh_res.stats["breaker_handoff"] is True
+            assert bh_res.stats["speculative_backend"] == "mtp"
+            bh_t1 = [eo for s, eo in seen_calls if s == 1]
+            assert len(bh_t1) >= 3 and all(v is True for v in bh_t1), (
+                f"Expected exact_order=True on all breaker_handoff tail steps, got {bh_t1}"
+            )
+        finally:
+            monkeypatch.setattr(drafter, "make_circuit_breaker", orig_cb)
+
 
 # ---------------------------------------------------------------------------
 # 6. Full Atomic Rollback on `BaseException` (Cache, GDN, MTP, Tracker, Matcher)
@@ -885,16 +1042,29 @@ def test_atomic_rollback_on_mid_step_base_exception(
     model = FastQwen3Model(cfg, w)
     drafter = Qwen3MtpDrafter(cfg, w, norm_add_one=False)
 
-    # A. `verify_draft_sequence_b1` mid-step failure inside `pick_token_gpu_fn` restores GrowingKVCache + DeltaSlotCache
+    # A. `verify_draft_sequence_b1` mid-step failure inside `pick_token_gpu_fn` restores GrowingKVCache,
+    #    DeltaSlotCache, AND populated `ReplaySsmRingBuffer`!
     cache = model.make_cache(kv_step=64)
     _ = model.forward_hidden(mx.array([[5, 11, 17, 23]], dtype=mx.int32), cache)
     mx.eval(*[a for c in cache if isinstance(c, DeltaSlotCache) for a in c.eval_arrays()])
+    # Populate ReplaySsmRingBuffer on GDN layer 0 to verify ring-buffer snapshot/restore atomicity
+    ring = ReplaySsmRingBuffer(window_size=16)
+    k_ring = mx.ones((1, 2, cfg.linear_num_key_heads, cfg.linear_key_head_dim), dtype=mx.bfloat16)
+    vt_ring = mx.ones((1, 2, cfg.linear_num_value_heads, cfg.linear_value_head_dim), dtype=mx.bfloat16) * 2.0
+    lg_ring = mx.zeros((1, 2, cfg.linear_num_value_heads), dtype=mx.float32)  # guard: allow-fp32
+    ring.append(k_ring, vt_ring, log_g=lg_ring)
+    cache[0]._replay_ring = ring
+    pre_ring_len = int(ring._length)
+    pre_ring_chunks = len(ring._k_chunks)
+    pre_ring_appended = int(ring.total_appended_tokens)
     pre_kv_off = cache[1].offset
     pre_conv = np.asarray(cache[0].conv_state.astype(mx.float32)).copy()  # guard: allow-fp32
-    pre_rec = np.asarray(cache[0].rec_state.astype(mx.float32)).copy()  # guard: allow-fp32
+    pre_rec_base = np.asarray(cache[0]._raw_rec_base().astype(mx.float32)).copy()  # guard: allow-fp32
 
     def _boom_pick(step_i: int, top1: int, _st: Any, _lazy: Any) -> int:
         if step_i == 1:
+            # Mutate replay ring before raising to confirm `_restore_target_cache` restores it!
+            ring.append(k_ring, vt_ring, log_g=lg_ring)
             raise RuntimeError("injected verify failure")
         return 12  # matches draft[0] so step_i=1 is reached
 
@@ -911,32 +1081,58 @@ def test_atomic_rollback_on_mid_step_base_exception(
     assert cache[1].offset == pre_kv_off
     assert cache[0].record_verify_trace is False
     assert np.array_equal(np.asarray(cache[0].conv_state.astype(mx.float32)), pre_conv)  # guard: allow-fp32
-    assert np.array_equal(np.asarray(cache[0].rec_state.astype(mx.float32)), pre_rec)  # guard: allow-fp32
+    assert np.array_equal(np.asarray(cache[0]._raw_rec_base().astype(mx.float32)), pre_rec_base)  # guard: allow-fp32
+    assert int(ring._length) == pre_ring_len
+    assert len(ring._k_chunks) == pre_ring_chunks
+    assert int(ring.total_appended_tokens) == pre_ring_appended
+    cache[0]._replay_ring = None
 
-    # B. `Qwen3MtpCatchupController` atomic rollback on auto-flush and begin_round failure
+    # B. `Qwen3MtpCatchupController` atomic rollback on auto-flush, begin_round,
+    #    `_warm_batch(..., need_reset=True)` failure AFTER KV overwrite, AND `commit_after_mtp_verify`!
     mtp_c = drafter.make_cache(kv_step=64)
-    h1 = mx.zeros((1, 1, cfg.hidden_size), dtype=mx.bfloat16)
-    _ = drafter.forward_hidden(mx.array([[1, 2]], dtype=mx.int32), mx.zeros((1, 2, cfg.hidden_size), dtype=mx.bfloat16), model, mtp_c)
-    assert mtp_c.offset == 2
+    rng_kv = np.random.default_rng(123)
+    h8 = mx.array((rng_kv.standard_normal((1, 8, cfg.hidden_size)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+    _ = drafter.forward_hidden(mx.array([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=mx.int32), h8, model, mtp_c)
+    mx.eval(mtp_c.keys, mtp_c.values)
+    assert mtp_c.offset == 8
+    pre_k8 = np.asarray(mtp_c.keys[:, :, :8, :].astype(mx.float32)).copy()  # guard: allow-fp32
+    pre_v8 = np.asarray(mtp_c.values[:, :, :8, :].astype(mx.float32)).copy()  # guard: allow-fp32
 
-    fail_flag = {"boom": False}
+    h1 = mx.zeros((1, 1, cfg.hidden_size), dtype=mx.bfloat16)
+    fail_mode: dict[str, str | None] = {"mode": None}
     orig_mtp_fh = drafter.forward_hidden
 
     def _flaky_mtp_fh(*a: Any, **kw: Any) -> mx.array:
-        if fail_flag["boom"]:
+        if fail_mode["mode"] == "before":
             raise RuntimeError("mtp flush boom")
-        return orig_mtp_fh(*a, **kw)
+        out = orig_mtp_fh(*a, **kw)
+        if fail_mode["mode"] == "after_overwrite":
+            mx.eval(out, mtp_c.keys, mtp_c.values)
+            raise RuntimeError("boom after need_reset overwrite")
+        return out
 
     monkeypatch.setattr(drafter, "forward_hidden", _flaky_mtp_fh)
     ctrl = Qwen3MtpCatchupController(drafter, model, mtp_c, max_pending=4)
-    ctrl.enqueue_pairs([10, 11], [h1, h1], start_pos=2)
-    assert ctrl.pending_count == 2 and mtp_c.offset == 2
+
+    # P1-2: `_warm_batch(..., need_reset=True)` fails AFTER overwriting slots 0..3 (`offset=4 < 8`)!
+    # Must NOT raise ValueError from forward `rewind_to(8)`, and MUST restore exact K/V slots 0..7!
+    fail_mode["mode"] = "after_overwrite"
+    h4_new = mx.array((rng_kv.standard_normal((1, 4, cfg.hidden_size)) * 0.5).astype(np.float32), dtype=mx.bfloat16)
+    with pytest.raises(RuntimeError, match="boom after need_reset overwrite"):
+        ctrl._warm_batch([50, 51, 52, 53], h4_new, [0, 1, 2, 3], True, async_eval=False)
+    assert mtp_c.offset == 8
+    assert np.array_equal(np.asarray(mtp_c.keys[:, :, :8, :].astype(mx.float32)), pre_k8)  # guard: allow-fp32
+    assert np.array_equal(np.asarray(mtp_c.values[:, :, :8, :].astype(mx.float32)), pre_v8)  # guard: allow-fp32
 
     # Auto-flush fails when adding 3 more pairs (2 + 3 > 4) -> rolls back to exact pre-call state!
-    fail_flag["boom"] = True
+    fail_mode["mode"] = None
+    ctrl.enqueue_pairs([10, 11], [h1, h1], start_pos=8)
+    assert ctrl.pending_count == 2 and mtp_c.offset == 8
+
+    fail_mode["mode"] = "before"
     with pytest.raises(RuntimeError, match="mtp flush boom"):
-        ctrl.enqueue_pairs([12, 13, 14], [h1, h1, h1], start_pos=4)
-    assert mtp_c.offset == 2
+        ctrl.enqueue_pairs([12, 13, 14], [h1, h1, h1], start_pos=10)
+    assert mtp_c.offset == 8
     assert ctrl.pending_count == 2
     assert [p.token_id for p in ctrl.tracker.pending_pairs] == [10, 11]
     assert ctrl.auto_flushes == 0 and ctrl.catchup_calls == 0
@@ -944,21 +1140,91 @@ def test_atomic_rollback_on_mid_step_base_exception(
     # `begin_round()` fails on flush -> rolls back to exact pre-round state!
     with pytest.raises(RuntimeError, match="mtp flush boom"):
         ctrl.begin_round()
-    assert mtp_c.offset == 2
+    assert mtp_c.offset == 8
     assert ctrl.pending_count == 2
     assert ctrl.catchup_calls == 0
 
     # Restore MTP forward -> `begin_round()` succeeds and manual `rollback()` restores round start!
-    fail_flag["boom"] = False
+    fail_mode["mode"] = None
     base_off = ctrl.begin_round()
-    assert base_off == 4 and ctrl.pending_count == 0 and ctrl.catchup_calls == 1
+    assert base_off == 10 and ctrl.pending_count == 0 and ctrl.catchup_calls == 1
     _ = drafter.forward_hidden(mx.array([[20, 21]], dtype=mx.int32), mx.zeros((1, 2, cfg.hidden_size), dtype=mx.bfloat16), model, mtp_c)
-    assert mtp_c.offset == 6
+    assert mtp_c.offset == 12
     ctrl.rollback()
-    assert mtp_c.offset == 2
+    assert mtp_c.offset == 8
     assert ctrl.pending_count == 2
     assert [p.token_id for p in ctrl.tracker.pending_pairs] == [10, 11]
     assert ctrl.catchup_calls == 0 and ctrl.catchup_tokens == 0
+    assert np.array_equal(np.asarray(mtp_c.keys[:, :, :8, :].astype(mx.float32)), pre_k8)  # guard: allow-fp32
+
+    # P1-3: `commit_after_mtp_verify` is self-atomic when `enqueue_pairs` raises!
+    base_off2 = ctrl.begin_round()
+    assert base_off2 == 10 and ctrl.pending_count == 0 and ctrl.catchup_calls == 1
+    _ = drafter.forward_hidden(mx.array([[20, 21, 22]], dtype=mx.int32), mx.zeros((1, 3, cfg.hidden_size), dtype=mx.bfloat16), model, mtp_c)
+    assert mtp_c.offset == 13
+    orig_enq_ctrl = ctrl.enqueue_pairs
+
+    def _boom_enq_ctrl(*a: Any, **kw: Any) -> int:
+        raise RuntimeError("commit_after_mtp_verify boom")
+
+    monkeypatch.setattr(ctrl, "enqueue_pairs", _boom_enq_ctrl)
+    with pytest.raises(RuntimeError, match="commit_after_mtp_verify boom"):
+        ctrl.commit_after_mtp_verify(base_off2, [20, 21], [h1, h1], start_pos=11, stopped=False)
+    monkeypatch.setattr(ctrl, "enqueue_pairs", orig_enq_ctrl)
+    assert mtp_c.offset == 8
+    assert ctrl.pending_count == 2
+    assert [p.token_id for p in ctrl.tracker.pending_pairs] == [10, 11]
+    assert ctrl.catchup_calls == 0 and ctrl.catchup_tokens == 0
+    assert np.array_equal(np.asarray(mtp_c.keys[:, :, :8, :].astype(mx.float32)), pre_k8)  # guard: allow-fp32
+
+    # P1-3: `_MatcherRoundTx` handles `deep_copy`-only AND rollback-cap-exceeded FF spans without mutating live matcher!
+    dc_matcher = _DeepCopyOnlyMatcher(consumed=[1, 2])
+    tx_dc = _MatcherRoundTx(dc_matcher)
+    tx_dc.consume_token(3)
+    tx_dc.consume_tokens([4, 5])
+    assert dc_matcher.consumed == [1, 2]  # Live matcher NEVER mutated inside tx!
+    tx_dc.rollback()
+    assert dc_matcher.consumed == [1, 2]
+
+    cap_matcher = _CappedZeroCloneMatcher(cap=2, consumed=[1])
+    tx_cap = _MatcherRoundTx(cap_matcher)
+    tx_cap.consume_token(2)  # Within cap -> zero-clone
+    assert cap_matcher.deep_copy_calls == 0 and cap_matcher.consumed == [1, 2]
+    tx_cap.consume_tokens([3, 4, 5])  # Exceeds cap=2 -> rolls back live & promotes to deep_copy!
+    assert cap_matcher.deep_copy_calls == 1
+    assert cap_matcher.consumed == [1]  # Live matcher already rolled back cleanly!
+    assert cap_matcher.whitespace_guard.run == 0
+    assert cap_matcher.whitespace_guard._history == [(False, False, 0)]
+    tx_cap.rollback()
+    assert cap_matcher.consumed == [1]
+
+    # P2-2: `draft_suffix_candidates_qwen3` NEVER masks a `draft_tree` exception with WhitespaceGuard drift error!
+    sd_exc = SessionSuffixTree(max_bytes=256 * 1024, min_ngram=2, adaptive_gate=False)
+    sd_exc.add_session_tokens([10, 11, 12, 13, 14])
+    sd_exc.begin_request([10, 11, 12])
+    exc_matcher = _CappedZeroCloneMatcher(cap=4)
+
+    def _boom_draft_tree(*a: Any, **kw: Any) -> Any:
+        exc_matcher.whitespace_guard.in_string = True
+        exc_matcher.whitespace_guard.run = 99
+        exc_matcher.whitespace_guard._history.append((True, False, 99))
+        raise ValueError("original draft_tree failure")
+
+    monkeypatch.setattr(sd_exc, "draft_tree", _boom_draft_tree)
+    with pytest.raises(ValueError, match="original draft_tree failure"):
+        draft_suffix_candidates_qwen3(
+            sd_exc,
+            [10, 11, 12],
+            cap_k=3,
+            is_moe=False,
+            min_match_len=2,
+            max_draft_k=7,
+            matcher=exc_matcher,
+            vocab_size=tok.vocab_size,
+        )
+    assert exc_matcher.whitespace_guard.in_string is False
+    assert exc_matcher.whitespace_guard.run == 0
+    assert exc_matcher.whitespace_guard._history == [(False, False, 0)]
 
     # C. End-to-end `_iter_decode_single` mid-round failure rolls back ephemeral drafter cleanly
     with FastQwen3Engine(model=model, tokenizer=tok, mtp_drafter=drafter, warmup=False, prefix_cache_mb=0) as eng:
@@ -976,7 +1242,7 @@ def test_atomic_rollback_on_mid_step_base_exception(
         finally:
             monkeypatch.setattr(q3_engine_mod, "verify_draft_sequence_b1", orig_ver)
 
-        # D. Post-verify `enqueue_pairs` failure rolls back BOTH `matcher` (via zero-clone rollback) AND target cache!
+        # D. Post-verify `enqueue_pairs` failure rolls back BOTH `matcher` (state + zero-clone) AND target cache offset!
         schema = {
             "type": "object",
             "properties": {"k": {"type": "string", "minLength": 2, "maxLength": 12}},
@@ -1000,24 +1266,62 @@ def test_atomic_rollback_on_mid_step_base_exception(
         sd_rb.add_session_tokens(enc_j[-6:] + list(j_ref.token_ids))
         spies_rb.clear()
 
+        captured_caches: list[Any] = []
+        orig_make_cache = model.make_cache
+
+        def _spy_mc(*a: Any, **kw: Any) -> Any:
+            c = orig_make_cache(*a, **kw)
+            captured_caches.append(c)
+            return c
+
+        monkeypatch.setattr(model, "make_cache", _spy_mc)
+        pre_fail_kv_off: dict[str, int] = {}
+        orig_snap_tc = q3_engine_mod._snapshot_target_cache
+
+        def _spy_snap_tc(c: Any) -> Any:
+            snap = orig_snap_tc(c)
+            for entry in c:
+                if isinstance(entry, GrowingKVCache):
+                    pre_fail_kv_off["off"] = int(entry.offset)
+            return snap
+
+        monkeypatch.setattr(q3_engine_mod, "_snapshot_target_cache", _spy_snap_tc)
+        orig_enq_cls = Qwen3MtpCatchupController.enqueue_pairs
+
         def _boom_enqueue(self_c: Any, *a: Any, **kw: Any) -> int:
             raise RuntimeError("post-verify catchup boom")
 
         monkeypatch.setattr(Qwen3MtpCatchupController, "enqueue_pairs", _boom_enqueue)
-        with pytest.raises(RuntimeError, match="post-verify catchup boom"):
-            eng.generate(
-                "emit key",
-                json_schema=schema,
-                whitespace_flexible=False,
-                max_tokens=24,
-                temperature=0.0,
-                speculative=True,
-                suffix_cascade=True,
-                session_id="post-verify-rb",
-            )
+        try:
+            with pytest.raises(RuntimeError, match="post-verify catchup boom"):
+                eng.generate(
+                    "emit key",
+                    json_schema=schema,
+                    whitespace_flexible=False,
+                    max_tokens=24,
+                    temperature=0.0,
+                    speculative=True,
+                    suffix_cascade=True,
+                    session_id="post-verify-rb",
+                )
+        finally:
+            monkeypatch.setattr(Qwen3MtpCatchupController, "enqueue_pairs", orig_enq_cls)
+            monkeypatch.setattr(model, "make_cache", orig_make_cache)
+            monkeypatch.setattr(q3_engine_mod, "_snapshot_target_cache", orig_snap_tc)
+
         assert len(spies_rb) == 1
         assert spies_rb[0].deep_copy_calls == 0
         assert spies_rb[0].rollback_calls >= 1
+        assert spies_rb[0].is_stopped() is False
+        # Verify target KV cache offset was restored to exact pre-round offset!
+        assert captured_caches
+        kv_after = [int(e.offset) for e in captured_caches[-1] if isinstance(e, GrowingKVCache)]
+        assert kv_after and kv_after[-1] == pre_fail_kv_off["off"]
+        # Verify matcher still accepts the exact next token expected at the start of the rolled-back round!
+        ref_gh = eng._get_grammar_helper(schema, False)
+        if len(j_ref.token_ids) > len(ref_gh.upfront_ff) + 1:
+            next_tok_after_step0 = int(j_ref.token_ids[len(ref_gh.upfront_ff) + 1])
+            assert bool(spies_rb[0].validate_tokens([next_tok_after_step0])) is True
 
 
 # ---------------------------------------------------------------------------
@@ -1055,20 +1359,32 @@ def test_early_stream_generator_exit_never_rolls_back_and_reentrancy_guards(
         assert c1_toks and c1_item is None
         assert eng._active_stream is True
 
-        # Active stream MUST fail closed on same-thread re-entrant entrypoints!
-        g2 = eng.generate_stream("other", max_tokens=4, speculative=True)
+        # Active stream MUST fail closed on same-thread re-entrant entrypoints WITHOUT mutating `_grammar_cache`!
+        gram_cache_len_before = len(eng._grammar_cache)
+        reentrant_schema = {
+            "type": "object",
+            "properties": {"reentrant_only_key": {"type": "integer"}},
+            "required": ["reentrant_only_key"],
+            "additionalProperties": False,
+        }
+        g2 = eng.generate_stream("other", json_schema=reentrant_schema, max_tokens=4, speculative=True)
         with pytest.raises(RuntimeError, match="re-entrant"):
             next(g2)
         with pytest.raises(RuntimeError, match="generate_stream is active"):
-            eng.generate("other", max_tokens=4, speculative=True)
+            eng.generate("other", json_schema=reentrant_schema, max_tokens=4, speculative=True)
         with pytest.raises(RuntimeError, match="generate_stream is active"):
-            eng.generate_batch(["other"], max_tokens=4, speculative=True)
+            eng.generate_batch(["other"], json_schema=reentrant_schema, max_tokens=4, speculative=True)
+        with pytest.raises(RuntimeError, match="generate_stream is active"):
+            eng.generate_batch([], max_tokens=4)
+        with pytest.raises(RuntimeError, match="generate_stream is active"):
+            eng.get_or_create_session_drafter("reentrant-sid")
         with pytest.raises(RuntimeError, match="generate_stream is active"):
             eng.clear_session_drafters()
         with pytest.raises(RuntimeError, match="generate_stream is active"):
             eng.first_token_logits(["other"])
         with pytest.raises(RuntimeError, match="generate_stream is active"):
             eng.close()
+        assert len(eng._grammar_cache) == gram_cache_len_before
 
         gen.close()
         assert eng._active_stream is False
@@ -1118,7 +1434,10 @@ def test_early_stream_generator_exit_never_rolls_back_and_reentrancy_guards(
 # ---------------------------------------------------------------------------
 
 
-def test_breaker_handoff_eos_invalid_logits_loop_and_short_max_tokens(tmp_path: Path) -> None:
+def test_breaker_handoff_eos_invalid_logits_loop_and_short_max_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Post-breaker EOS / invalid_logits / loop exit NEVER resurrect tokens; cold tail hands off cleanly."""
     tok = _make_byte_tokenizer(tmp_path)
     safe = [t for t in range(40, 120) if t not in tok.stop_token_ids]
@@ -1177,23 +1496,82 @@ def test_breaker_handoff_eos_invalid_logits_loop_and_short_max_tokens(tmp_path: 
             assert res_nan.items[0].token_ids == ver_span + [miss1, miss2]
             assert res_nan.stats["breaker_handoff"] is False
 
-        # C. Cold tail after breaker trip reaches `consec_suffix_misses >= 4` -> clean `breaker_handoff=True` with 100% parity!
-        cold_tail = [safe[40 + i] for i in range(14)]
-        target.schedule = ver_span + cold_tail + [tok.eos_token_id]
-        base2 = eng.generate_batch([prompt_str], max_tokens=64, temperature=0.0, speculative=False)
-        sd2 = eng.get_or_create_session_drafter("cold-handoff")
-        sd2.add_session_tokens(enc_p[-6:] + ver_span)
-        res2 = eng.generate_batch(
+        # C1. Dense cold-intro breaker trip (`suffix_verify_calls == 0` at trip) followed by verbatim body:
+        #     `SessionSuffixTree` MUST stay active (dropping `min_match_len` to 2), NOT abandon via `breaker_handoff`!
+        cold_intro = [safe[40 + i] for i in range(6)]
+        verbatim_body = safe[4:16]
+        target.schedule = cold_intro + verbatim_body + [tok.eos_token_id]
+        base_ci = eng.generate_batch([prompt_str], max_tokens=64, temperature=0.0, speculative=False)
+        sd_ci = eng.get_or_create_session_drafter("cold-intro-body")
+        # Seed ONLY the verbatim body (NOT cold_intro) so suffix_verify_calls == 0 when MTP trips on cold_intro!
+        sd_ci.add_session_tokens([cold_intro[-2], cold_intro[-1]] + verbatim_body)
+        res_ci = eng.generate_batch(
             [prompt_str],
             max_tokens=64,
             temperature=0.0,
             speculative=None,
             suffix_cascade=True,
-            session_id="cold-handoff",
+            session_id="cold-intro-body",
+        )
+        assert res_ci.items[0].token_ids == base_ci.items[0].token_ids
+        assert res_ci.stats["circuit_breaker_tripped"] is True
+        assert res_ci.stats["breaker_handoff"] is False
+        assert res_ci.stats["speculative_backend"] == "session_suffix_linear_fallback"
+        assert res_ci.stats["suffix_rounds"] >= 1
+        assert res_ci.stats["suffix_accepted"] >= 4
+
+        # C2. Dense without suffix (`suffix_cascade=False`) -> clean `breaker_handoff=True`, backend stays `"mtp"`!
+        cold_tail = [safe[40 + i] for i in range(14)]
+        target.schedule = ver_span + cold_tail + [tok.eos_token_id]
+        base2 = eng.generate_batch([prompt_str], max_tokens=64, temperature=0.0, speculative=False)
+        res2 = eng.generate_batch(
+            [prompt_str],
+            max_tokens=64,
+            temperature=0.0,
+            speculative=None,
+            suffix_cascade=False,
         )
         assert res2.items[0].token_ids == base2.items[0].token_ids
         assert res2.stats["circuit_breaker_tripped"] is True
         assert res2.stats["breaker_handoff"] is True
+        assert res2.stats["speculative_backend"] == "mtp"
+
+        # C3. MoE post-breaker guard (`is_moe=True`): even after `suffix_verify_calls >= 1`, once MTP trips,
+        #     standalone `SessionSuffixTree` MUST disable (`use_spec=False`, `breaker_handoff=True`) and NEVER
+        #     report `"session_suffix_linear_fallback"` or run post-breaker suffix drafts on MoE!
+        moe_sched = ver_span + [miss1, miss2] + ver_span + [tok.eos_token_id]
+        moe_t = _ScriptedCascadeTargetModel(
+            tok.vocab_size, tok.eos_token_id, moe_sched, hidden_size=4096, is_moe=True, num_experts=128
+        )
+        orig_should_spec = q3_engine_mod.should_use_speculative_qwen
+        monkeypatch.setattr(
+            q3_engine_mod,
+            "should_use_speculative_qwen",
+            lambda b, temp, **kw: orig_should_spec(b, temp, **{**kw, "is_moe": False}),
+        )
+        try:
+            with FastQwen3Engine(model=moe_t, tokenizer=tok, mtp_drafter=mtp_bad, warmup=False, prefix_cache_mb=0) as eng_moe_cb:
+                base_moe = eng_moe_cb.generate_batch([prompt_str], max_tokens=64, temperature=0.0, speculative=False)
+                sd_m = eng_moe_cb.get_or_create_session_drafter("moe-cb")
+                sd_m.add_session_tokens(enc_p[-6:] + ver_span)
+                sd_m.add_session_tokens([miss1, miss2] + ver_span)
+                res_moe = eng_moe_cb.generate_batch(
+                    [prompt_str],
+                    max_tokens=64,
+                    temperature=0.0,
+                    speculative=None,
+                    suffix_cascade=True,
+                    session_id="moe-cb",
+                )
+                assert res_moe.items[0].token_ids == base_moe.items[0].token_ids
+                assert res_moe.stats["suffix_rounds"] >= 1  # Hit before MTP tripped
+                assert res_moe.stats["circuit_breaker_tripped"] is True
+                assert res_moe.stats["breaker_handoff"] is True
+                assert res_moe.stats["speculative_backend"] == "suffix_mtp_cascade"  # Never linear fallback on MoE!
+                # Suffix rounds occurred ONLY on first ver_span (before MTP tripped), never on second ver_span!
+                assert res_moe.stats["suffix_accepted"] <= len(ver_span)
+        finally:
+            monkeypatch.setattr(q3_engine_mod, "should_use_speculative_qwen", orig_should_spec)
 
         # D. Short `max_tokens in (0, 1, 2)` and mid-draft EOS parity
         target.schedule = ver_span + [tok.eos_token_id]
@@ -1402,3 +1780,62 @@ def test_session_lru_thread_safety_precedence_and_bool_rejection(tmp_path: Path)
             t.join()
         assert errors == []
         assert len(eng_off._session_drafters) <= 3
+
+
+# ---------------------------------------------------------------------------
+# 11. P2-3 Polish: Early `upfront_ff` Clears `last_spec_stats` & Exact Prompt-Tail Seed
+# ---------------------------------------------------------------------------
+
+
+def test_upfront_ff_early_return_clears_last_spec_stats_and_exact_prompt_seed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Early `upfront_ff` return resets `last_spec_stats=None`; `mtp_exact_catchup=True` seeds with `exact_verify=True`."""
+    tok = _make_byte_tokenizer(tmp_path)
+    cfg = _make_hybrid_cfg(vocab_size=tok.vocab_size, hidden_size=128, intermediate_size=256, head_dim=64, tie=True)
+    w = _make_synthetic_weights(cfg, seed=107, include_mtp=True)
+    model = FastQwen3Model(cfg, w)
+    drafter = Qwen3MtpDrafter(cfg, w, norm_add_one=False)
+
+    seed_exact_flags: list[tuple[int, bool]] = []
+    orig_mtp_fh = drafter.forward_hidden
+
+    def _spy_mtp_fh(next_ids: mx.array, *a: Any, **kw: Any) -> mx.array:
+        seed_exact_flags.append((int(next_ids.shape[1]), bool(kw.get("exact_verify", False))))
+        return orig_mtp_fh(next_ids, *a, **kw)
+
+    monkeypatch.setattr(drafter, "forward_hidden", _spy_mtp_fh)
+
+    with FastQwen3Engine(model=model, tokenizer=tok, mtp_drafter=drafter, warmup=False, prefix_cache_mb=0) as eng:
+        # 1. `mtp_exact_catchup=True` forwards `exact_verify=True` to the initial multi-token prompt-tail MTP seed!
+        _ = eng.generate(
+            "seed prompt tokens here",
+            max_tokens=6,
+            temperature=0.0,
+            speculative=True,
+            suffix_cascade=True,
+            mtp_exact_catchup=True,
+        )
+        assert eng.last_spec_stats is not None
+        prompt_seed_calls = [ev for s, ev in seed_exact_flags if s > 1]
+        assert prompt_seed_calls and prompt_seed_calls[0] is True
+
+        # 2. Early `upfront_ff` return (`len(folded_ff) >= max_tokens`) MUST clear stale `last_spec_stats`!
+        schema = {
+            "type": "object",
+            "properties": {"fixed_prefix_key": {"type": "string"}},
+            "required": ["fixed_prefix_key"],
+            "additionalProperties": False,
+        }
+        r_early = eng.generate(
+            "emit json",
+            json_schema=schema,
+            whitespace_flexible=False,
+            max_tokens=1,
+            temperature=0.0,
+            speculative=True,
+            suffix_cascade=True,
+        )
+        assert len(r_early.token_ids) == 1
+        assert eng.last_spec_stats is None
