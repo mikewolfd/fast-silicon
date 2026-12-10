@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 import ctypes
 from dataclasses import asdict, replace
 import json
@@ -14,7 +15,7 @@ import re
 import sys
 import threading
 import time
-from typing import AbstractSet, Any, Callable, Mapping, Sequence
+from typing import AbstractSet, Any, Callable, Iterator, Mapping, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -42,6 +43,7 @@ from fast_shared.pld_drafter import (
     _matcher_has_any_pruned_token as _shared_matcher_has_any_pruned_token,
     filter_drafts_with_grammar,
 )
+from fast_shared.suffix_drafter import SessionSuffixTree
 from fast_shared.kv_quant import KVMode, normalize_kv_mode
 from fast_qwen3.kernels import gpu_argmax_conf, gpu_argmax_nan, stats_to_logprob_margin
 from fast_qwen3.model import DeltaSlotCache, FastQwen3Model, GrowingKVCache, Qwen3Config
@@ -809,6 +811,156 @@ class _BypassFilteredFFMatcher:
         return getattr(self._inner, name)
 
 
+_DEFAULT_PDF_SUFFIX_MAX_BYTES: int = 4 * 1024 * 1024  # 4 MiB hard cap (fs-xg7a)
+
+
+class _DocumentSessionPLDDrafter:
+    """Composite per-page `OCRPLDDrafter` + bounded per-PDF `SessionSuffixTree` (`fs-xg7a`).
+
+    Priority & ReCue safety invariants (`arXiv:2611.40301v1`):
+      1. Always queries the page-local `OCRPLDDrafter` (Vision/native hints + current-page self)
+         FIRST so visual content on the current page is never overridden by prior-page text.
+      2. Falls back to the document-scoped `SessionSuffixTree` (`linear_only=True`,
+         `auto_sync=False`, `adaptive_gate=True`) ONLY when the page-local drafter returns `[]`,
+         capturing recurring cross-page table/form/header markup at base `max_k` (`K=4`).
+      3. Never mutates `session_tree` with speculative or unverified tokens (`auto_sync=False`);
+         completed pages are ingested only after clean decode via `add_session_tokens()`.
+      4. Routes `record_outcome()` to `session_tree` strictly when the last draft originated from
+         `session_tree`, letting `adaptive_gate=True` drop heterogeneous pages to `K=0`.
+    """
+
+    __slots__ = (
+        "local",
+        "session_tree",
+        "max_k",
+        "last_draft_source",
+        "_round_used_session",
+        "local_draft_calls",
+        "session_draft_calls",
+        "session_draft_tokens",
+        "session_accepted_tokens",
+        "session_k0_fallbacks",
+    )
+
+    def __init__(
+        self,
+        local: OCRPLDDrafter,
+        session_tree: SessionSuffixTree | None,
+        *,
+        max_k: int = 4,
+    ) -> None:
+        self.local = local
+        self.session_tree = session_tree
+        self.max_k = max(1, int(max_k))
+        self.last_draft_source: str = "none"
+        self._round_used_session: bool = False
+        self.local_draft_calls: int = 0
+        self.session_draft_calls: int = 0
+        self.session_draft_tokens: int = 0
+        self.session_accepted_tokens: int = 0
+        self.session_k0_fallbacks: int = 0
+
+    @property
+    def _vision_ids(self) -> Any:
+        return getattr(self.local, "_vision_ids", None)
+
+    @property
+    def _vision_index(self) -> Any:
+        return getattr(self.local, "_vision_index", None)
+
+    @property
+    def use_cursor(self) -> bool:
+        return bool(getattr(self.local, "use_cursor", False))
+
+    @property
+    def min_ngram(self) -> int:
+        return int(getattr(self.local, "min_ngram", 2))
+
+    @property
+    def max_ngram(self) -> int:
+        return int(getattr(self.local, "max_ngram", 4))
+
+    @property
+    def _cursor(self) -> int:
+        return int(getattr(self.local, "_cursor", 0))
+
+    @_cursor.setter
+    def _cursor(self, value: int) -> None:
+        self.local._cursor = int(value)
+
+    def _sync_self_index(self, gen_ids: Sequence[int]) -> None:
+        sync_fn = getattr(self.local, "_sync_self_index", None)
+        if callable(sync_fn):
+            sync_fn(gen_ids)
+
+    def draft(
+        self,
+        gen_ids: Sequence[int],
+        *,
+        mode: str = "vision+self",
+        max_k: int | None = None,
+    ) -> list[int]:
+        eff_k = self.max_k if max_k is None else max(0, int(max_k))
+        if eff_k <= 0 or mode == "off":
+            self.last_draft_source = "none"
+            return []
+
+        local_drafts = self.local.draft(gen_ids, mode=mode, max_k=eff_k)
+        if local_drafts:
+            self.last_draft_source = "local"
+            self.local_draft_calls += 1
+            return list(local_drafts)
+
+        st = self.session_tree
+        if (
+            st is not None
+            and mode in ("self", "vision+self")
+            and len(gen_ids) >= st.min_ngram
+            and st.total_tokens_streamed > st.min_ngram
+        ):
+            tree = st.draft_tree(
+                gen_ids,
+                budget=eff_k + 1,
+                linear_only=True,
+                auto_sync=False,
+            )
+            if tree.size > 1:
+                drafts = [int(t) for t in tree.tokens[1 : eff_k + 1]]
+                self.last_draft_source = "session_suffix"
+                self._round_used_session = True
+                self.session_draft_calls += 1
+                self.session_draft_tokens += len(drafts)
+                return drafts
+            self.session_k0_fallbacks += 1
+
+        self.last_draft_source = "none"
+        return []
+
+    def record_outcome(self, n_proposed: int, n_accepted: int) -> None:
+        used_session = self._round_used_session or self.last_draft_source == "session_suffix"
+        self._round_used_session = False
+        if used_session and self.session_tree is not None and int(n_proposed) > 0:
+            acc = max(0, int(n_accepted))
+            self.session_accepted_tokens += acc
+            self.session_tree.record_outcome(int(n_proposed), acc)
+
+    def summary(self) -> dict[str, Any]:
+        st = self.session_tree
+        st_stats = st.stats() if st is not None else {}
+        return {
+            "active": st is not None,
+            "memory_bytes": int(st_stats.get("memory_bytes", 0)),
+            "max_bytes": int(st_stats.get("max_bytes", 0)),
+            "turns_ingested": int(st_stats.get("turns_ingested", 0)),
+            "local_draft_calls": int(self.local_draft_calls),
+            "session_draft_calls": int(self.session_draft_calls),
+            "session_draft_tokens": int(self.session_draft_tokens),
+            "session_accepted_tokens": int(self.session_accepted_tokens),
+            "session_k0_fallbacks": int(self.session_k0_fallbacks),
+            "ema_accept": float(st_stats.get("ema_accept", 1.0)),
+        }
+
+
 def _sync_pld_committed_state(
     drafter: Any,
     gen_ids: Sequence[int],
@@ -1492,6 +1644,8 @@ class FastOvisOCREngine:
         deskew: bool | str = "auto",
         speculative: SpeculativeMode = "auto",
         draft_k: int = 4,
+        cross_page_suffix: bool = True,
+        session_suffix_max_bytes: int = _DEFAULT_PDF_SUFFIX_MAX_BYTES,
         vocab_size: int | None = None,
         vit_quant_bits: int | None = None,
         prefill_chunk_size: int = 1024,
@@ -1546,6 +1700,13 @@ class FastOvisOCREngine:
         self.deskew: str = normalize_deskew_mode(deskew)
         self.speculative: SpeculativeMode = speculative
         self.draft_k: int = max(1, int(draft_k))
+        self.cross_page_suffix: bool = bool(cross_page_suffix)
+        self.session_suffix_max_bytes: int = min(
+            _DEFAULT_PDF_SUFFIX_MAX_BYTES,
+            max(65_536, int(session_suffix_max_bytes)),
+        )
+        self._doc_suffix_tree: SessionSuffixTree | None = None
+        self._doc_suffix_active: bool = False
         self.vit_quant_bits: int | None = vit_quant_bits
         self.prefill_chunk_size: int = max(0, int(prefill_chunk_size))
         self.max_tokens: int = max(1, int(max_tokens))
@@ -1756,6 +1917,65 @@ class FastOvisOCREngine:
         out = np.full(cids.size, -np.inf, dtype=np.float32)
         out[in_bounds] = scored
         return out
+
+    def begin_document(self, *, reset: bool = True) -> SessionSuffixTree | None:
+        """Open a per-PDF bounded `SessionSuffixTree` scope (<= 4 MiB, `adaptive_gate=True`).
+
+        Always resets prior document state when `reset=True` (default) so there is zero
+        cross-PDF leakage across back-to-back documents (ReCue invariant).
+        """
+        if not bool(getattr(self, "cross_page_suffix", True)):
+            self._doc_suffix_active = False
+            self._doc_suffix_tree = None
+            return None
+        max_b = min(
+            _DEFAULT_PDF_SUFFIX_MAX_BYTES,
+            max(65_536, int(getattr(self, "session_suffix_max_bytes", _DEFAULT_PDF_SUFFIX_MAX_BYTES))),
+        )
+        existing = getattr(self, "_doc_suffix_tree", None)
+        if existing is None or int(getattr(existing, "max_bytes", 0)) != max_b:
+            self._doc_suffix_tree = SessionSuffixTree(
+                max_bytes=max_b,
+                max_ngram=4,
+                min_ngram=2,
+                adaptive_gate=True,
+            )
+        elif reset:
+            existing.reset_session()
+        self._doc_suffix_active = True
+        return self._doc_suffix_tree
+
+    def reset_document_suffix_tree(self) -> None:
+        """Clear and deactivate the per-PDF `SessionSuffixTree` (0 residual cross-PDF state)."""
+        existing = getattr(self, "_doc_suffix_tree", None)
+        if existing is not None:
+            existing.reset_session()
+        self._doc_suffix_tree = None
+        self._doc_suffix_active = False
+
+    @contextmanager
+    def document_suffix_scope(self) -> Iterator[SessionSuffixTree | None]:
+        """Re-entrant per-PDF scope that always resets the suffix tree on outer exit."""
+        if bool(getattr(self, "_doc_suffix_active", False)):
+            yield getattr(self, "_doc_suffix_tree", None)
+            return
+        tree = self.begin_document(reset=True)
+        try:
+            yield tree
+        finally:
+            self.reset_document_suffix_tree()
+
+    def _active_document_suffix_tree(self) -> SessionSuffixTree | None:
+        if not bool(getattr(self, "cross_page_suffix", True)):
+            return None
+        if not bool(getattr(self, "_doc_suffix_active", False)):
+            return None
+        return getattr(self, "_doc_suffix_tree", None)
+
+    def _ingest_document_suffix_tokens(self, gen_ids: Sequence[int]) -> None:
+        st = self._active_document_suffix_tree()
+        if st is not None and len(gen_ids) >= st.min_ngram:
+            st.add_session_tokens(gen_ids)
 
     def ocr_image(
         self,
@@ -2215,7 +2435,11 @@ class FastOvisOCREngine:
         else:
             eff_spec = spec_req
 
-        drafter = (
+        doc_suffix_tree = self._active_document_suffix_tree()
+        if doc_suffix_tree is not None:
+            doc_suffix_tree.begin_request(())
+
+        local_drafter = (
             OCRPLDDrafter(
                 primary_pld_ids if eff_spec == "vision+self" else (),
                 extra_token_ids=extra_pld_ids if eff_spec == "vision+self" else (),
@@ -2225,6 +2449,11 @@ class FastOvisOCREngine:
             )
             if eff_spec != "off"
             else None
+        )
+        drafter: Any = (
+            _DocumentSessionPLDDrafter(local_drafter, doc_suffix_tree, max_k=k_draft)
+            if (local_drafter is not None and doc_suffix_tree is not None)
+            else local_drafter
         )
 
         def _decode_tokens(tids: Sequence[int]) -> str:
@@ -2688,6 +2917,8 @@ class FastOvisOCREngine:
                         raise
 
                     accepted_draft_tokens += int(gaad_res["accepted_drafts"])
+                    if isinstance(drafter, _DocumentSessionPLDDrafter):
+                        drafter.record_outcome(k_len, int(gaad_res["accepted_drafts"]))
                     gen_ids.extend(gaad_res["emitted"])
                     if eff_ff_splice:
                         _advance_pld_cursor_committed(drafter, gen_ids, mode=eff_spec)
@@ -2782,6 +3013,8 @@ class FastOvisOCREngine:
                         on_slice_tail_hit=_on_slice_tail_hit,
                     )
                     accepted_draft_tokens += int(n_matched)
+                    if isinstance(drafter, _DocumentSessionPLDDrafter):
+                        drafter.record_outcome(len(drafts), int(n_matched))
                     next_pending: list[int] = []
                     for idx_e, etok in enumerate(emitted):
                         last_e = idx_e == (len(emitted) - 1)
@@ -3348,6 +3581,18 @@ class FastOvisOCREngine:
                 "k_latin": int(script_head_k),
             }
 
+        if (
+            aborted_loop is None
+            and int(_loop_retry_depth) == 0
+            and int(_continuation_depth) == 0
+            and int(_vertical_split_retry_depth) == 0
+            and gen_ids
+        ):
+            self._ingest_document_suffix_tokens(gen_ids)
+
+        if isinstance(drafter, _DocumentSessionPLDDrafter):
+            metadata["speculative_session_suffix"] = drafter.summary()
+
         finish_reason = (
             "stop"
             if (hit_eos or loop_trim is not None or (json_matcher is not None and json_matcher.is_stopped()))
@@ -3706,10 +3951,49 @@ class FastOvisOCREngine:
         continue_on_truncation: bool | None = None,
         collect_logprob_confidence: bool | str | None = None,
         ff_splice: bool | None = None,
+        same_document: bool = False,
     ) -> list[OCRResult]:
         """Process multiple images: true `B >= 2` batched VLM waves or double-buffered ANE+PLD when `B=1`."""
         if not sources:
             return []
+        if same_document and not bool(getattr(self, "_doc_suffix_active", False)):
+            with self.document_suffix_scope():
+                return self.ocr_images(
+                    sources,
+                    page_indices=page_indices,
+                    prompt=prompt,
+                    prompts=prompts,
+                    schema=schema,
+                    schemas=schemas,
+                    output_format=output_format,
+                    table_mode=table_mode,
+                    strict_markdown_grammar=strict_markdown_grammar,
+                    zoom_recover=zoom_recover,
+                    crop_margins=crop_margins,
+                    auto_orient=auto_orient,
+                    adaptive_resolution=adaptive_resolution,
+                    deskew=deskew,
+                    min_pixels=min_pixels,
+                    max_pixels=max_pixels,
+                    drop_white_patches=drop_white_patches,
+                    native_pdf_texts=native_pdf_texts,
+                    speculative=speculative,
+                    draft_k=draft_k,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    pre_analyses=pre_analyses,
+                    batch_size=batch_size,
+                    compact_active=compact_active,
+                    max_pad_ratio=max_pad_ratio,
+                    max_wave_tokens=max_wave_tokens,
+                    auto_loop_recover=auto_loop_recover,
+                    strip_headers_footers=strip_headers_footers,
+                    normalize_faded_scans=normalize_faded_scans,
+                    continue_on_truncation=continue_on_truncation,
+                    collect_logprob_confidence=collect_logprob_confidence,
+                    ff_splice=ff_splice,
+                    same_document=False,
+                )
         n_sources = len(sources)
         indices = list(range(n_sources)) if page_indices is None else [int(i) for i in page_indices]
         if len(indices) != n_sources:
@@ -4165,7 +4449,10 @@ class FastOvisOCREngine:
 
         has_any_native = any(bool(n and str(n).strip()) for n in native_seq)
         batch_k_draft = max(k_draft, 6) if (draft_k is None and has_any_native) else k_draft
-        batch_drafters: list[OCRPLDDrafter | None] | None = None
+        doc_suffix_tree_batch = self._active_document_suffix_tree()
+        if doc_suffix_tree_batch is not None:
+            doc_suffix_tree_batch.begin_request(())
+        batch_drafters: list[Any | None] | None = None
         batch_spec_modes: list[str] | None = None
         if use_batch_pld:
             batch_drafters = []
@@ -4186,14 +4473,17 @@ class FastOvisOCREngine:
                             extra_ids.append(eids)
                 eff_sp = "vision+self" if primary_ids else "self"
                 batch_spec_modes.append(eff_sp)
+                local_dr = OCRPLDDrafter(
+                    primary_ids if eff_sp == "vision+self" else (),
+                    extra_token_ids=extra_ids if eff_sp == "vision+self" else (),
+                    max_ngram=4,
+                    min_ngram=2,
+                    max_k=batch_k_draft,
+                )
                 batch_drafters.append(
-                    OCRPLDDrafter(
-                        primary_ids if eff_sp == "vision+self" else (),
-                        extra_token_ids=extra_ids if eff_sp == "vision+self" else (),
-                        max_ngram=4,
-                        min_ngram=2,
-                        max_k=batch_k_draft,
-                    )
+                    _DocumentSessionPLDDrafter(local_dr, doc_suffix_tree_batch, max_k=batch_k_draft)
+                    if doc_suffix_tree_batch is not None
+                    else local_dr
                 )
 
         can_loop_recover_per_item = [
@@ -4690,6 +4980,10 @@ class FastOvisOCREngine:
                 )
             if conf_summary_i is not None:
                 metadata["logprob_confidence"] = conf_summary_i.to_dict()
+            if doc_suffix_tree_batch is not None and aborted_loop is None and gen_ids:
+                self._ingest_document_suffix_tokens(gen_ids)
+            if batch_drafters is not None and i < len(batch_drafters) and isinstance(batch_drafters[i], _DocumentSessionPLDDrafter):
+                metadata["speculative_session_suffix"] = batch_drafters[i].summary()
 
             item_total_ms = prep_ms + vision_ms_arr[i] + vit_ms + prefill_ms + dec_ms + post_ms
             results.append(
@@ -4757,20 +5051,22 @@ class FastOvisOCREngine:
             else None
             for rp in valid_pages
         ]
-        return self.ocr_images(
-            imgs,
-            page_indices=idxs,
-            prompt=prompt,
-            schema=schema,
-            output_format=output_format,
-            table_mode=table_mode,
-            strict_markdown_grammar=strict_markdown_grammar,
-            zoom_recover=zoom_recover,
-            native_pdf_texts=nat_hints if any(nat_hints) else None,
-        )
+        with self.document_suffix_scope():
+            return self.ocr_images(
+                imgs,
+                page_indices=idxs,
+                prompt=prompt,
+                schema=schema,
+                output_format=output_format,
+                table_mode=table_mode,
+                strict_markdown_grammar=strict_markdown_grammar,
+                zoom_recover=zoom_recover,
+                native_pdf_texts=nat_hints if any(nat_hints) else None,
+            )
 
     def close(self) -> None:
         """Clear MLX caches and restore any host memory/cache limits applied at init."""
+        self.reset_document_suffix_tree()
         worker = getattr(self, "_confidence_worker", None)
         if worker is not None:
             worker.close()
