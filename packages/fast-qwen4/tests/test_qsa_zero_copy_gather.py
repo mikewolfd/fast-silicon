@@ -1059,5 +1059,350 @@ def test_qsa_fast_b1_bf16_dense_2048_stays_untouched_metal(
     assert not bool(mx.any(mx.isnan(out)).item())
 
 
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Requires Apple Silicon Metal GPU",
+)
+@pytest.mark.parametrize("end_len", [2560, 4096, 8192])
+@pytest.mark.parametrize("t_q", [2, 5, 16])
+def test_qsa_small_t_bf16_2k_to_8k_routes_indexed_prefill_with_parity_metal(
+    monkeypatch: pytest.MonkeyPatch,
+    end_len: int,
+    t_q: int,
+) -> None:
+    """Verify `fs-h7eq`: B=1 bf16 small-T (2<=T<=16) append on 2K<L<=8K routes to `indexed_prefill` with <=2e-4 parity."""
+    import fast_qwen4.qsa as qsa_mod  # noqa: PLC0415
+
+    assert qsa_mod._BF16_SMALL_T_SPARSE_MAX_T == 16
+    layer = _make_qsa_layer()
+    layer.set_dtype(mx.bfloat16)
+    layer.pack(release_sources=True)
+
+    pre_len = end_len - t_q
+    cap = end_len + 16
+    c_sparse = _seed_cache_b1(layer, pre_len, cap, seed=7100 + end_len + t_q)
+    c_oracle = _seed_cache_b1(layer, pre_len, cap, seed=7100 + end_len + t_q)
+
+    rng = np.random.default_rng(7200 + end_len + t_q)
+    x = mx.array(rng.standard_normal((1, t_q, 2048)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+
+    ip_calls = 0
+    md_calls = 0
+    orig_ip = qsa_mod.indexed_prefill
+    orig_md = layer._masked_dense
+
+    def _spy_ip(*args, **kwargs):
+        nonlocal ip_calls
+        ip_calls += 1
+        return orig_ip(*args, **kwargs)
+
+    def _spy_md(*args, **kwargs):
+        nonlocal md_calls
+        md_calls += 1
+        return orig_md(*args, **kwargs)
+
+    monkeypatch.setattr(qsa_mod, "indexed_prefill", _spy_ip)
+    monkeypatch.setattr(layer, "_masked_dense", _spy_md)
+
+    out_sparse = layer(x, cache=c_sparse, exact=False)
+    mx.eval(out_sparse)  # guard: allow-eval
+    assert ip_calls == 1 and md_calls == 0
+
+    # Oracle: force `_masked_dense` via `_BF16_SMALL_T_SPARSE_MAX_T = 0`
+    ip_calls = 0
+    md_calls = 0
+    monkeypatch.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 0)
+    out_oracle = layer(x, cache=c_oracle, exact=False)
+    mx.eval(out_oracle)  # guard: allow-eval
+    assert ip_calls == 0 and md_calls == 1
+
+    assert not bool(mx.any(mx.isnan(out_sparse)).item())
+    diff = float(
+        mx.max(mx.abs(out_sparse.astype(mx.float32) - out_oracle.astype(mx.float32))).item()  # guard: allow-fp32
+    )
+    assert diff <= 2e-4, f"fs-h7eq L={end_len} T={t_q} diff={diff:.4e} > 2e-4"
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Requires Apple Silicon Metal GPU",
+)
+def test_qsa_small_t_bf16_ragged_crossing_causal_32b_and_slot1_metal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `fs-h7eq`: ragged L%4!=0, 2048-crossing, mask='causal', 32B indexer, and slot_id=1 parity."""
+    import fast_qwen4.qsa as qsa_mod  # noqa: PLC0415
+
+    layer = _make_qsa_layer()
+    layer.set_dtype(mx.bfloat16)
+    layer.pack(release_sources=True)
+
+    ip_calls = 0
+    md_calls = 0
+    orig_ip = qsa_mod.indexed_prefill
+    orig_md = layer._masked_dense
+
+    def _spy_ip(*args, **kwargs):
+        nonlocal ip_calls
+        ip_calls += 1
+        return orig_ip(*args, **kwargs)
+
+    def _spy_md(*args, **kwargs):
+        nonlocal md_calls
+        md_calls += 1
+        return orig_md(*args, **kwargs)
+
+    monkeypatch.setattr(qsa_mod, "indexed_prefill", _spy_ip)
+    monkeypatch.setattr(layer, "_masked_dense", _spy_md)
+
+    # 1. Ragged L%4 in {1, 2, 3} + crossing L=2048 (`start=2044, T=16 -> end=2060`) + mask="causal"
+    cases = [
+        (2561, 5, None),
+        (2562, 5, None),
+        (2563, 5, None),
+        (4097, 16, "causal"),
+        (8191, 2, "causal"),
+        (2060, 16, None),
+    ]
+    for idx, (end_len, t_q, mask_arg) in enumerate(cases):
+        pre_len = end_len - t_q
+        cap = end_len + 16
+        c_sparse = _seed_cache_b1(layer, pre_len, cap, seed=7300 + idx)
+        c_oracle = _seed_cache_b1(layer, pre_len, cap, seed=7300 + idx)
+        rng = np.random.default_rng(7400 + idx)
+        x = mx.array(rng.standard_normal((1, t_q, 2048)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+
+        ip_calls = 0
+        md_calls = 0
+        monkeypatch.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 16)
+        out_sparse = layer(x, mask=mask_arg, cache=c_sparse, exact=False)
+        mx.eval(out_sparse)  # guard: allow-eval
+        assert ip_calls == 1 and md_calls == 0, f"expected sparse for L={end_len} T={t_q} mask={mask_arg}"
+
+        ip_calls = 0
+        md_calls = 0
+        monkeypatch.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 0)
+        out_oracle = layer(x, mask=mask_arg, cache=c_oracle, exact=False)
+        mx.eval(out_oracle)  # guard: allow-eval
+        assert ip_calls == 0 and md_calls == 1
+
+        assert not bool(mx.any(mx.isnan(out_sparse)).item())
+        diff = float(
+            mx.max(mx.abs(out_sparse.astype(mx.float32) - out_oracle.astype(mx.float32))).item()  # guard: allow-fp32
+        )
+        assert diff <= 2e-4, f"fs-h7eq L={end_len} T={t_q} mask={mask_arg} diff={diff:.4e} > 2e-4"
+
+    # 2. 32B indexer (`rb2_112_32b`) + multi-slot B=1 (`slot_ids=(1,)`, unpadded)
+    rng = np.random.default_rng(7500)
+    pre_len = 4091
+    k_pre = mx.array(rng.standard_normal((1, pre_len, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    v_pre = mx.array(rng.standard_normal((1, pre_len, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    ik_pre = mx.array(rng.standard_normal((1, pre_len, 128)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    x5 = mx.array(rng.standard_normal((1, 5, 2048)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+
+    c32_s = BatchQSAKVCache(
+        2, 4128, n_kv_heads=2, head_dim=256, index_head_dim=128,
+        kv_mode="bf16", indexer_mode="rb2_112_32b",
+    )
+    c32_o = BatchQSAKVCache(
+        2, 4128, n_kv_heads=2, head_dim=256, index_head_dim=128,
+        kv_mode="bf16", indexer_mode="rb2_112_32b",
+    )
+    c32_s.append(k_pre, v_pre, ik_pre, indexer=layer.indexer, slot_ids=(1,))
+    c32_o.append(k_pre, v_pre, ik_pre, indexer=layer.indexer, slot_ids=(1,))
+    mx.eval(c32_s.k_buf, c32_s.v_buf, c32_o.k_buf, c32_o.v_buf)  # guard: allow-eval
+
+    ip_calls = 0
+    md_calls = 0
+    monkeypatch.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 16)
+    out32_s = layer(x5, cache=c32_s, slot_ids=(1,), exact=False)
+    mx.eval(out32_s)  # guard: allow-eval
+    assert ip_calls == 1 and md_calls == 0
+
+    ip_calls = 0
+    md_calls = 0
+    monkeypatch.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 0)
+    out32_o = layer(x5, cache=c32_o, slot_ids=(1,), exact=False)
+    mx.eval(out32_o)  # guard: allow-eval
+    assert ip_calls == 0 and md_calls == 1
+    assert not bool(mx.any(mx.isnan(out32_s)).item())
+    diff32 = float(
+        mx.max(mx.abs(out32_s.astype(mx.float32) - out32_o.astype(mx.float32))).item()  # guard: allow-fp32
+    )
+    assert diff32 <= 2e-4, f"fs-h7eq 32b slot=1 diff={diff32:.4e} > 2e-4"
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Requires Apple Silicon Metal GPU",
+)
+def test_qsa_small_t_bf16_guards_large_t_dense_exact_quant_and_b2_padded_metal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `fs-h7eq` boundary guards: T>16, T=1, L<=2048, exact=True, masks, non-GQA-8, quant KV, and B=2/padded."""
+    import fast_qwen4.qsa as qsa_mod  # noqa: PLC0415
+
+    layer = _make_qsa_layer()
+    layer.set_dtype(mx.bfloat16)
+    layer.pack(release_sources=True)
+    rng = np.random.default_rng(7600)
+
+    ip_calls = 0
+    md_calls = 0
+    orig_ip = qsa_mod.indexed_prefill
+    orig_md = layer._masked_dense
+
+    def _spy_ip(*args, **kwargs):
+        nonlocal ip_calls
+        ip_calls += 1
+        return orig_ip(*args, **kwargs)
+
+    def _spy_md(*args, **kwargs):
+        nonlocal md_calls
+        md_calls += 1
+        return orig_md(*args, **kwargs)
+
+    monkeypatch.setattr(qsa_mod, "indexed_prefill", _spy_ip)
+    monkeypatch.setattr(layer, "_masked_dense", _spy_md)
+
+    # 1. T in {24, 64} at L=4096 must stay on `_masked_dense` (zero TTFT regression guard)
+    for t_large in (24, 64):
+        c_l = _seed_cache_b1(layer, 4096 - t_large, 4128, seed=7610 + t_large)
+        x_l = mx.array(rng.standard_normal((1, t_large, 2048)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+        ip_calls = 0
+        md_calls = 0
+        out_l = layer(x_l, cache=c_l, exact=False)
+        mx.eval(out_l)  # guard: allow-eval
+        assert md_calls == 1 and ip_calls == 0
+        assert not bool(mx.any(mx.isnan(out_l)).item())
+
+    # 2. T=1 (fast_b1=False) at L=4096 stays on `_masked_dense`
+    c_t1 = _seed_cache_b1(layer, 4095, 4128, seed=7620)
+    x1 = mx.array(rng.standard_normal((1, 1, 2048)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    ip_calls = 0
+    md_calls = 0
+    out_t1 = layer(x1, cache=c_t1, fast_b1=False, exact=False)
+    mx.eval(out_t1)  # guard: allow-eval
+    assert md_calls == 1 and ip_calls == 0
+    assert not bool(mx.any(mx.isnan(out_t1)).item())
+
+    # 3. L=2048 with T=5 (`pre_len=2043 -> end=2048`, `comp=512 <= block_topk`) stays strictly dense
+    c_dense = _seed_cache_b1(layer, 2043, 2064, seed=7630)
+    x5 = mx.array(rng.standard_normal((1, 5, 2048)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    ip_calls = 0
+    md_calls = 0
+    layer.indexer.sparse_select_calls = 0
+    out_dense = layer(x5, cache=c_dense, exact=False)
+    mx.eval(out_dense)  # guard: allow-eval
+    assert ip_calls == 0 and md_calls == 0 and int(layer.indexer.sparse_select_calls) == 0
+    assert not bool(mx.any(mx.isnan(out_dense)).item())
+
+    # 4. exact=True with T=5, L=4096:
+    #    (a) `_run_sparse` reached via ragged valid_lengths=[4] -> `not exact` keeps `_masked_dense`
+    c_ex_rag = _seed_cache_b1(layer, 4091, 4128, seed=7640)
+    ip_calls = 0
+    md_calls = 0
+    out_ex_rag = layer(x5, cache=c_ex_rag, valid_lengths=[4], exact=True)
+    mx.eval(out_ex_rag)  # guard: allow-eval
+    assert md_calls == 1 and ip_calls == 0
+    assert not bool(mx.any(mx.isnan(out_ex_rag)).item())
+
+    #    (b) L2065 exact serial path (`left_padding=7`) -> keeps `_masked_dense` per token
+    c_ex_pad = QSAKVCache(4128, n_kv_heads=2, head_dim=256, index_head_dim=128, left_padding=7, kv_mode="bf16")
+    k_p = mx.array(rng.standard_normal((1, 4091, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    v_p = mx.array(rng.standard_normal((1, 4091, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    ik_p = mx.array(rng.standard_normal((1, 4091, 128)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    c_ex_pad.append(k_p, v_p, ik_p, indexer=layer.indexer)
+    ip_calls = 0
+    md_calls = 0
+    out_ex_pad = layer(x5, cache=c_ex_pad, exact=True)
+    mx.eval(out_ex_pad)  # guard: allow-eval
+    assert md_calls == 5 and ip_calls == 0
+    assert not bool(mx.any(mx.isnan(out_ex_pad)).item())
+
+    #    (c) `fs-zswe` unpadded B=1 exact=True verify path remains undisturbed (`ip_calls == 1`)
+    c_ex_zswe = _seed_cache_b1(layer, 4091, 4128, seed=7641)
+    ip_calls = 0
+    md_calls = 0
+    out_ex_zswe = layer(x5, cache=c_ex_zswe, exact=True)
+    mx.eval(out_ex_zswe)  # guard: allow-eval
+    assert ip_calls == 1 and md_calls == 0
+    assert not bool(mx.any(mx.isnan(out_ex_zswe)).item())
+
+    # 5. Explicit tensor mask + B=1 padded (`left_padding=7`) stay on `_masked_dense`
+    c_mask = _seed_cache_b1(layer, 4091, 4128, seed=7650)
+    ext_m = mx.ones((1, 1, 5, 4096), dtype=mx.bool_)
+    ip_calls = 0
+    md_calls = 0
+    out_mask = layer(x5, mask=ext_m, cache=c_mask, exact=False)
+    mx.eval(out_mask)  # guard: allow-eval
+    assert md_calls == 1 and ip_calls == 0
+    assert not bool(mx.any(mx.isnan(out_mask)).item())
+
+    ip_calls = 0
+    md_calls = 0
+    out_b1_pad = layer(x5, cache=c_ex_pad, exact=False)
+    mx.eval(out_b1_pad)  # guard: allow-eval
+    assert md_calls == 1 and ip_calls == 0
+    assert not bool(mx.any(mx.isnan(out_b1_pad)).item())
+
+    # 6. Non-GQA-8 (GQA=4) stays on `_masked_dense`
+    layer_g4 = Qwen4SparseAttention(
+        hidden_size=512, n_heads=8, n_kv_heads=2, head_dim=256,
+        index_heads=4, index_head_dim=128, compress_ratio=4, block_topk=512,
+    )
+    layer_g4.set_dtype(mx.bfloat16)
+    md_g4 = 0
+    orig_md_g4 = layer_g4._masked_dense
+
+    def _spy_md_g4(*args, **kwargs):
+        nonlocal md_g4
+        md_g4 += 1
+        return orig_md_g4(*args, **kwargs)
+
+    monkeypatch.setattr(layer_g4, "_masked_dense", _spy_md_g4)
+    c_g4 = QSAKVCache(4128, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode="bf16")
+    c_g4.append(k_p, v_p, ik_p, indexer=layer_g4.indexer)
+    x5_512 = mx.array(rng.standard_normal((1, 5, 512)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    ip_calls = 0
+    out_g4 = layer_g4(x5_512, cache=c_g4, exact=False)
+    mx.eval(out_g4)  # guard: allow-eval
+    assert md_g4 == 1 and ip_calls == 0
+    assert not bool(mx.any(mx.isnan(out_g4)).item())
+
+    # 7. Quantized KV (`q8` and `q4_quarot`) at T=5, L=4096 continues cleanly via `indexed_prefill`
+    for qmode in ("q8", "q4_quarot"):
+        c_q = QSAKVCache(
+            4128, n_kv_heads=2, head_dim=256, index_head_dim=128, kv_mode=qmode, group_size=64,
+        )
+        c_q.append(k_p, v_p, ik_p, indexer=layer.indexer)
+        mx.eval(c_q.k_buf, c_q.v_buf)  # guard: allow-eval
+        ip_calls = 0
+        md_calls = 0
+        out_q = layer(x5, cache=c_q, exact=False)
+        mx.eval(out_q)  # guard: allow-eval
+        assert ip_calls == 1 and md_calls == 0
+        assert not bool(mx.any(mx.isnan(out_q)).item())
+
+    # 8. B=2 padded (`slots=(1, 0), left_padding=[3, 11]`) stays strictly on `_masked_dense` with zero breakage
+    c_b2 = BatchQSAKVCache(
+        2, 4160, n_kv_heads=2, head_dim=256, index_head_dim=128,
+        left_padding=[3, 11], kv_mode="bf16",
+    )
+    k_b2 = mx.array(rng.standard_normal((2, 4091, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    v_b2 = mx.array(rng.standard_normal((2, 4091, 2, 256)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    ik_b2 = mx.array(rng.standard_normal((2, 4091, 128)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    c_b2.append(k_b2, v_b2, ik_b2, indexer=layer.indexer, slot_ids=(0, 1))
+    mx.eval(c_b2.k_buf, c_b2.v_buf)  # guard: allow-eval
+    x_b2 = mx.array(rng.standard_normal((2, 5, 2048)).astype(np.float32) * 0.25, dtype=mx.bfloat16)
+    ip_calls = 0
+    md_calls = 0
+    out_b2 = layer(x_b2, cache=c_b2, slot_ids=(1, 0), exact=False)
+    mx.eval(out_b2)  # guard: allow-eval
+    assert md_calls == 1 and ip_calls == 0
+    assert not bool(mx.any(mx.isnan(out_b2)).item())
+
+
+
 
 

@@ -36,6 +36,12 @@ _SECTION = (11, 11, 10)
 # indexed prefill (no K/V copy, hardware MMA) and bit-exact with canonical QSA.
 _MASKED_SDPA_MAX_KEYS = 8192
 _MASKED_SDPA_MAX_MASK_ELEMS = 512 * 8192
+# `fs-h7eq` / `fs-lwg0`: for narrow B=1 bf16 multi-token appends (`2 <= T <= 16`)
+# on `2K < L <= 8K` (`exact=False`, unpadded, GQA-8 D=256 R=4), `fs-appn` Split-K
+# `indexed_prefill` beats `_masked_dense` 1.26x-7.64x isolated (1.08x-1.43x live
+# Qwen4-35B E2E), while `T > 16` stays on `_masked_dense` (hardware MMA) so TTFT
+# is untouched.
+_BF16_SMALL_T_SPARSE_MAX_T: int = 16
 _LAST_B1_POS: tuple[int, mx.array] | None = None
 _ZERO_I32: mx.array | None = None
 _ZERO_U32: mx.array | None = None
@@ -2375,8 +2381,25 @@ class Qwen4SparseAttention(nn.Module):
                 and sub_q.dtype == kv_dtype == v_dtype
                 and sub_q.dtype in (mx.bfloat16, mx.float16)
             )
+            small_t_bf16_sparse = (
+                indexed_ok
+                and not is_quant_bank
+                and not exact
+                and cache is not None
+                and b == 1
+                and not any(sub_pad_list)
+                and not sub_ragged
+                and sub_q.dtype == mx.bfloat16
+                and 2 <= t <= _BF16_SMALL_T_SPARSE_MAX_T
+                and sub_key_len > 2048
+                and self.n_kv_heads > 0
+                and self.n_heads % self.n_kv_heads == 0
+                and (self.n_heads // self.n_kv_heads) == 8
+                and ratio == 4
+            )
             if (
                 not is_quant_bank
+                and not small_t_bf16_sparse
                 and sub_key_len <= _MASKED_SDPA_MAX_KEYS
                 and t * sub_key_len <= _MASKED_SDPA_MAX_MASK_ELEMS
             ):
