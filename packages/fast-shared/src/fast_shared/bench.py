@@ -32,7 +32,12 @@ from .agx_telemetry import (
     read_pmset_power_mode,
     warm_agx_telemetry,
 )
-from .hw_check import probe_host_hardware, supports_apple10_nax, supports_metal4_bf16
+from .hw_check import (
+    host_phys_memory_bytes,
+    probe_host_hardware,
+    supports_apple10_nax,
+    supports_metal4_bf16,
+)
 
 _RUSAGE_INFO_V4 = 4
 _RUSAGE_INFO_V4_SIZE = 296
@@ -824,41 +829,169 @@ def check_metal_working_set_headroom(
     }
 
 
+FAST_WORKER_DVFS_PREWARM_ENV: str = "FAST_WORKER_DVFS_PREWARM"
+FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV: str = "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
+
+def _is_env_dvfs_prewarm_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``FAST_WORKER_DVFS_PREWARM`` is set to a truthy flag (1/true/yes/on)."""
+    source = os.environ if env is None else env
+    raw = source.get(FAST_WORKER_DVFS_PREWARM_ENV)
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _parse_safe_wired_limit_env(env: Mapping[str, str] | None = None) -> int | None:
+    """Parse a positive integer byte cap from ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES``, or ``None``."""
+    source = os.environ if env is None else env
+    raw = source.get(FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV)
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        value = int(text, 10)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def maybe_auto_dvfs_prewarm_from_env(
+    *,
+    duration_ms: float = 15.0,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Auto-run ``gpu_dvfs_prewarm`` ONLY when ``FAST_WORKER_DVFS_PREWARM`` is truthy.
+
+    Fast no-op returning ``None`` (with zero MLX import) whenever the env flag is unset
+    or falsy, preserving zero pre-warm overhead outside ``fast-worker --profile bench``.
+    """
+    if not _is_env_dvfs_prewarm_enabled(env):
+        return None
+
+    try:
+        dur_ms = float(duration_ms)
+    except (TypeError, ValueError) as exc:
+        return {
+            "triggered": True,
+            "ran": False,
+            "requested_duration_ms": 0.0,
+            "elapsed_ms": 0.0,
+            "source": FAST_WORKER_DVFS_PREWARM_ENV,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if not math.isfinite(dur_ms) or dur_ms <= 0.0:
+        return {
+            "triggered": True,
+            "ran": False,
+            "requested_duration_ms": 0.0,
+            "elapsed_ms": 0.0,
+            "source": FAST_WORKER_DVFS_PREWARM_ENV,
+            "error": "duration_ms must be finite and > 0",
+        }
+
+    t0 = time.perf_counter()
+    try:
+        ok = bool(gpu_dvfs_prewarm(duration_ms=dur_ms))
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "triggered": True,
+            "ran": ok,
+            "requested_duration_ms": round(dur_ms, 2),
+            "elapsed_ms": elapsed_ms,
+            "source": FAST_WORKER_DVFS_PREWARM_ENV,
+            "error": None if ok else "gpu_dvfs_prewarm returned False",
+        }
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "triggered": True,
+            "ran": False,
+            "requested_duration_ms": round(dur_ms, 2),
+            "elapsed_ms": elapsed_ms,
+            "source": FAST_WORKER_DVFS_PREWARM_ENV,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
 @contextmanager
 def wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
     """Context manager applying `mx.set_wired_limit(...)` and restoring the previous limit on exit.
 
-    When `limit_bytes` is `None`, honors `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES` when set
-    (clamped to `mx.device_info()["max_recommended_working_set_size"]`), otherwise uses
-    `max_recommended_working_set_size`.
+    When `limit_bytes` is `None`:
+      - If `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES` is set to a positive integer, honors it clamped to
+        `min(env_bytes, recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes))` when host
+        or device limits are available (and strictly `<= rec_max_bytes` when reported).
+      - Otherwise falls back to `mx.device_info()["max_recommended_working_set_size"]`.
+    Explicit `limit_bytes` always overrides `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`.
     Yields the applied limit in bytes, or `None` if MLX / `set_wired_limit` is unavailable.
     """
-    from .worker_hooks import safe_wired_limit_bytes_from_env
-
     try:
         import mlx.core as mx
     except ImportError:
         yield None
         return
 
+    metal_mod = getattr(mx, "metal", None)
+    is_available = getattr(metal_mod, "is_available", None) if metal_mod is not None else None
+    if callable(is_available):
+        try:
+            if not is_available():
+                yield None
+                return
+        except Exception:
+            yield None
+            return
+
     set_wired = getattr(mx, "set_wired_limit", None)
+    if not callable(set_wired) and metal_mod is not None:
+        set_wired = getattr(metal_mod, "set_wired_limit", None)
     if not callable(set_wired):
         yield None
         return
 
     if limit_bytes is None:
-        try:
-            dev = mx.device_info()
-            rec_max = int(dev.get("max_recommended_working_set_size", 0)) if isinstance(dev, dict) else 0
-        except Exception:
-            rec_max = 0
-        env_cap = safe_wired_limit_bytes_from_env()
-        if env_cap is not None and rec_max > 0:
-            target = min(env_cap, rec_max)
-        elif env_cap is not None:
-            target = env_cap
+        rec_max_bytes = 0
+        dev_mem_bytes = 0
+        dev_info_fn = getattr(mx, "device_info", None)
+        if not callable(dev_info_fn) and metal_mod is not None:
+            dev_info_fn = getattr(metal_mod, "device_info", None)
+        if callable(dev_info_fn):
+            try:
+                dev = dev_info_fn()
+                if isinstance(dev, Mapping):
+                    raw_rec = dev.get("max_recommended_working_set_size", 0)
+                    if (
+                        isinstance(raw_rec, (int, float))
+                        and not isinstance(raw_rec, bool)
+                        and int(raw_rec) > 0
+                    ):
+                        rec_max_bytes = int(raw_rec)
+                    raw_mem = dev.get("memory_size", 0)
+                    if (
+                        isinstance(raw_mem, (int, float))
+                        and not isinstance(raw_mem, bool)
+                        and int(raw_mem) > 0
+                    ):
+                        dev_mem_bytes = int(raw_mem)
+            except Exception:
+                rec_max_bytes = 0
+                dev_mem_bytes = 0
+
+        env_bytes = _parse_safe_wired_limit_env()
+        if env_bytes is not None:
+            from .runtime_lessons import recommended_safe_wired_limit_bytes
+
+            host_bytes = dev_mem_bytes if dev_mem_bytes > 0 else int(host_phys_memory_bytes(default=0))
+            safe_cap = recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes)
+            target = min(env_bytes, safe_cap) if safe_cap > 0 else env_bytes
+            if rec_max_bytes > 0:
+                target = min(target, rec_max_bytes)
         else:
-            target = rec_max
+            target = rec_max_bytes
     else:
         target = int(limit_bytes)
 
@@ -1182,6 +1315,7 @@ def _summarize_abba_agx_telemetry(
     b_runs: Sequence[Mapping[str, Any]],
     *,
     dvfs_prewarm_ms: float = 0.0,
+    dvfs_prewarm_auto_from_env: bool = False,
 ) -> dict[str, Any]:
     """Aggregate per-arm AGX telemetry deltas and flag GPU recoveries or >10% DVFS MHz mismatches."""
 
@@ -1257,6 +1391,7 @@ def _summarize_abba_agx_telemetry(
     return {
         "available": available,
         "dvfs_prewarm_ms": round(float(dvfs_prewarm_ms), 2),
+        "dvfs_prewarm_auto_from_env": bool(dvfs_prewarm_auto_from_env),
         "A_median": a_med,
         "B_median": b_med,
         "mhz_ratio_b_over_a": mhz_ratio,
@@ -1296,7 +1431,13 @@ def interleaved_abba(
     if collect_agx_telemetry:
         warm_agx_telemetry()
 
-    eff_prewarm_ms: float = max(0.0, float(dvfs_prewarm_ms)) if dvfs_prewarm_ms is not None else 0.0
+    auto_prewarm_from_env = dvfs_prewarm_ms is None and _is_env_dvfs_prewarm_enabled()
+    if dvfs_prewarm_ms is not None:
+        eff_prewarm_ms: float = max(0.0, float(dvfs_prewarm_ms))
+    elif auto_prewarm_from_env:
+        eff_prewarm_ms = 15.0
+    else:
+        eff_prewarm_ms = 0.0
     pw_a: Any = None
     pw_b: Any = None
 
@@ -1397,6 +1538,7 @@ def interleaved_abba(
             a_runs,
             b_runs,
             dvfs_prewarm_ms=eff_prewarm_ms,
+            dvfs_prewarm_auto_from_env=auto_prewarm_from_env,
         )
     if include_telemetry:
         out["env_telemetry"] = collect_env_telemetry()
@@ -1891,6 +2033,7 @@ class SwapWindowInfo(dict[str, Any]):
         min_free_mem_gib: float | None = None,
         free_mem_gib_start: float | None = None,
         inherited: bool = False,
+        dvfs_prewarm: dict[str, Any] | None = None,
     ) -> None:
         init_data: dict[str, Any] = {
             "label": label,
@@ -1909,6 +2052,8 @@ class SwapWindowInfo(dict[str, Any]):
             init_data["free_mem_gib_start"] = (
                 round(float(free_mem_gib_start), 3) if free_mem_gib_start is not None else None
             )
+        if dvfs_prewarm is not None:
+            init_data["dvfs_prewarm"] = dvfs_prewarm
         super().__init__(init_data)
         self._t_acq = float(t_acq)
         self._finalized = False
@@ -2039,6 +2184,19 @@ def locked_swap_window(
                 reader=free_mem_reader,
             )
         swap_start = read_host_swap_used_mib()
+        dvfs_prewarm_info: dict[str, Any] | None = None
+        if _is_env_dvfs_prewarm_enabled():
+            try:
+                dvfs_prewarm_info = maybe_auto_dvfs_prewarm_from_env()
+            except Exception as exc:
+                dvfs_prewarm_info = {
+                    "triggered": True,
+                    "ran": False,
+                    "requested_duration_ms": 15.0,
+                    "elapsed_ms": 0.0,
+                    "source": FAST_WORKER_DVFS_PREWARM_ENV,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
         info = SwapWindowInfo(
             label=str(label),
             lock_path=str(lp),
@@ -2048,6 +2206,7 @@ def locked_swap_window(
             min_free_mem_gib=req_min_free,
             free_mem_gib_start=free_mem_start,
             inherited=inherited,
+            dvfs_prewarm=dvfs_prewarm_info,
         )
         yield info
     finally:
@@ -2458,6 +2617,8 @@ __all__ = [
     "DeviceMemoryGuard",
     "DeviceMemorySnapshot",
     "EXIT_SKIP",
+    "FAST_WORKER_DVFS_PREWARM_ENV",
+    "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV",
     "FourBucketMemoryProbe",
     "GPU_LOCK_HELD_PATH_ENV",
     "InsufficientUmaHeadroomError",
@@ -2477,6 +2638,7 @@ __all__ = [
     "is_gpu_lock_inherited",
     "locked_swap_window",
     "main",
+    "maybe_auto_dvfs_prewarm_from_env",
     "measure_device_memory_snapshot",
     "optional_locked_swap_window",
     "peak_footprint_gb",

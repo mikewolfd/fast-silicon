@@ -38,8 +38,10 @@ from fast_shared.grammar import (
 )
 from fast_shared.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
+    ROOT_KEY,
     PrefixMatch,
     PrefixTree,
+    chain_key,
     recommended_prefix_budget_bytes,
 )
 
@@ -282,6 +284,11 @@ class FastGptOssEngine:
         max_prefix_cache_entries: int = 4,
         prefix_cache_mb: int | str | None = "auto",
         prefix_chunk_tokens: int = DEFAULT_CHUNK_TOKENS,
+        prefix_disk_dir: str | Path | None = None,
+        prefix_disk_budget_mb: int = 2048,
+        prefix_disk_min_tokens: int = 2048,
+        prefix_disk_admission_min_hits: int = 2,
+        prefix_disk_pin_sessions: bool = False,
         max_grammar_cache_entries: int = 64,
         use_cold_lm_head: bool = True,
     ) -> None:
@@ -348,11 +355,27 @@ class FastGptOssEngine:
             else:
                 tree_budget = max(0, int(prefix_cache_mb)) << 20
                 tree_admission_min_hits = 1
+            self.prefix_disk_store: Any | None = None
+            if prefix_disk_dir is not None and tree_budget > 0:
+                if int(prefix_disk_budget_mb) < 0:
+                    raise ValueError(
+                        f"prefix_disk_budget_mb must be >= 0, got {prefix_disk_budget_mb!r}"
+                    )
+                from fast_shared.prefix_disk import PrefixDiskStore
+
+                self.prefix_disk_store = PrefixDiskStore(
+                    prefix_disk_dir,
+                    disk_byte_budget=int(prefix_disk_budget_mb) << 20,
+                    min_disk_tokens=int(prefix_disk_min_tokens),
+                    admission_min_hits=int(prefix_disk_admission_min_hits),
+                    pin_session=bool(prefix_disk_pin_sessions),
+                )
             self.prefix_tree: PrefixTree | None = (
                 PrefixTree(
                     chunk_tokens=int(prefix_chunk_tokens),
                     byte_budget=tree_budget,
                     admission_min_hits=tree_admission_min_hits,
+                    disk_store=self.prefix_disk_store,
                 )
                 if tree_budget > 0
                 else None
@@ -403,10 +426,63 @@ class FastGptOssEngine:
                 pass
             self._prev_wired_limit = None
 
+    def pin_prefix_session(self, token_ids: Sequence[int] | str, *, pinned: bool = True) -> bool:
+        """Explicitly pin or unpin a prompt token prefix for 1st-turn L2 disk persistence."""
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is None:
+            return False
+        return bool(ptree.pin_session(token_ids, pinned=pinned))
+
+    def clear_prefix_cache(self, *, clear_disk: bool = False) -> int:
+        """Clear all cached `PrefixTree` KV chunks + SWA snapshots (and optionally L2 disk)."""
+        freed = 0
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is not None:
+            freed = int(ptree.clear())
+        if clear_disk:
+            pds = getattr(self, "prefix_disk_store", None)
+            if pds is None and ptree is not None:
+                pds = getattr(ptree, "disk_store", None)
+            if pds is not None:
+                pds.clear()
+        return freed
+
+    def prefix_tree_stats(self) -> dict[str, Any]:
+        """Return live `PrefixTree` byte/hit/eviction statistics (with `prefix_disk` telemetry when enabled)."""
+        ptree = getattr(self, "prefix_tree", None)
+        if ptree is None:
+            return {
+                "chunk_tokens": DEFAULT_CHUNK_TOKENS,
+                "byte_budget": 0,
+                "bytes_held": 0,
+                "node_count": 0,
+                "snapshot_count": 0,
+                "hits": 0,
+                "misses": 0,
+                "reused_tokens": 0,
+                "matched_but_replayed_tokens": 0,
+                "evicted_nodes": 0,
+                "rolling_hit_rate": 0.0,
+                "circuit_breaker_open": False,
+                "admission_min_hits": 2,
+            }
+        out: dict[str, Any] = dict(ptree.stats())
+        pds = getattr(self, "prefix_disk_store", None)
+        if pds is None:
+            pds = getattr(ptree, "disk_store", None)
+        if pds is not None:
+            out["prefix_disk"] = pds.stats()
+        return out
+
     def close(self) -> None:
         with self._lock:
             ptree = getattr(self, "prefix_tree", None)
             if ptree is not None:
+                if getattr(ptree, "disk_store", None) is not None:
+                    try:
+                        ptree.flush_to_disk()
+                    except Exception:
+                        pass
                 ptree.clear()
             pc = getattr(self, "_prefix_cache", None)
             if pc is not None:
@@ -686,7 +762,13 @@ class FastGptOssEngine:
                 )
             return c1, start_pos, True
 
-        should_write = bool(ptree.admit_prefix(ids_list, profile="auto", sightings=sightings)) if n_full_chunks > 0 else False
+        pds = getattr(ptree, "disk_store", None)
+        if pds is not None and n_full_chunks > 0 and pds.is_pinned(chain_key(ROOT_KEY, ids_list[:ct])):
+            should_write = bool(
+                ptree.admit_prefix(ids_list, profile="auto", sightings=sightings, admission_min_hits=1)
+            )
+        else:
+            should_write = bool(ptree.admit_prefix(ids_list, profile="auto", sightings=sightings)) if n_full_chunks > 0 else False
         ptree.record(
             match,
             restored=False,
@@ -767,7 +849,13 @@ class FastGptOssEngine:
             del c1
             return sp, time.perf_counter() - t0, True
 
-        should_write = bool(ptree.admit_prefix(ids_list, profile="auto", sightings=sightings))
+        pds = getattr(ptree, "disk_store", None)
+        if pds is not None and pds.is_pinned(chain_key(ROOT_KEY, ids_list[:ct])):
+            should_write = bool(
+                ptree.admit_prefix(ids_list, profile="auto", sightings=sightings, admission_min_hits=1)
+            )
+        else:
+            should_write = bool(ptree.admit_prefix(ids_list, profile="auto", sightings=sightings))
         ptree.record(
             match,
             restored=False,
@@ -2856,6 +2944,11 @@ class FastGptOssEngine:
             ptree_stat = getattr(self, "prefix_tree", None)
             if ptree_stat is not None:
                 stats["prefix_tree"] = ptree_stat.stats()
+            pds_stat = getattr(self, "prefix_disk_store", None)
+            if pds_stat is None and ptree_stat is not None:
+                pds_stat = getattr(ptree_stat, "disk_store", None)
+            if pds_stat is not None:
+                stats["prefix_disk"] = pds_stat.stats()
             if getattr(mx, "get_cache_memory", lambda: 0)() > (256 << 20):
                 mx.clear_cache()
             return GenerationBatchResult(items=items, stats=stats)

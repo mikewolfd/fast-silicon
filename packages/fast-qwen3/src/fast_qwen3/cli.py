@@ -15,6 +15,58 @@ from .pipeline import extract_jsonl, extract_parquet
 from .server import FastQwen3Server
 
 
+def _min_int(low: int):
+    def _parse(raw: str) -> int:
+        val = int(raw)
+        if val < low:
+            raise argparse.ArgumentTypeError(f"must be >= {low}, got {val}")
+        return val
+
+    return _parse
+
+
+def _add_prefix_disk_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--prefix-disk-dir",
+        default=None,
+        help="Opt-in F_NOCACHE L2 SSD directory for persistent PrefixTree KV/GDN cache (default: off)",
+    )
+    p.add_argument(
+        "--prefix-disk-budget-mb",
+        type=_min_int(0),
+        default=2048,
+        help="Maximum L2 SSD prefix cache budget in MiB (default: 2048)",
+    )
+    p.add_argument(
+        "--prefix-disk-min-tokens",
+        type=_min_int(1024),
+        default=2048,
+        help="Minimum prefix tokens required before L2 SSD spill (>=1024, default: 2048)",
+    )
+    p.add_argument(
+        "--prefix-disk-admission-min-hits",
+        type=_min_int(2),
+        default=2,
+        help="Minimum sightings before unpinned L2 SSD write-wear admission (>=2, default: 2)",
+    )
+    p.add_argument(
+        "--prefix-disk-pin-sessions",
+        action="store_true",
+        help="Pin session prefixes for 1st-turn L2 SSD persistence",
+    )
+
+
+def _format_prefix_disk_status(args: argparse.Namespace) -> str:
+    if not getattr(args, "prefix_disk_dir", None):
+        return "off"
+    return (
+        f"on(budget_mb={int(getattr(args, 'prefix_disk_budget_mb', 2048))},"
+        f"min_tokens={int(getattr(args, 'prefix_disk_min_tokens', 2048))},"
+        f"admission_min_hits={int(getattr(args, 'prefix_disk_admission_min_hits', 2))},"
+        f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))})"
+    )
+
+
 def _add_common_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--home", default=None)
     p.add_argument("--model-dir", default=None, help=f"Local path, HF repo, or preset ({', '.join(sorted(MODEL_PRESETS))})")
@@ -46,37 +98,48 @@ def _add_common_model_args(p: argparse.ArgumentParser) -> None:
         default=16384,
         help="Minimum sequence length before 32B KV sketch shortlisting activates (default: 16384)",
     )
+    _add_prefix_disk_args(p)
 
 
-def _make_engine(args: argparse.Namespace) -> FastQwen3Engine:
+def _engine_kwargs(args: argparse.Namespace) -> dict[str, object]:
     vocab_out = int(args.vocab_out) if getattr(args, "vocab_out", 0) and int(args.vocab_out) > 0 else None
     kv_i8_raw = str(getattr(args, "kv_i8", "auto") or "auto").strip().lower()
     kv_i8_val: bool | str = (
         True if kv_i8_raw == "on" else (False if kv_i8_raw == "off" else kv_i8_raw)
     )
-    extra_kw: dict[str, object] = {"kv_i8": kv_i8_val}
+    kw: dict[str, object] = {
+        "home": str(args.home) if args.home is not None else None,
+        "model_dir": str(args.model_dir) if args.model_dir is not None else None,
+        "repo_id": args.repo_id,
+        "lora_adapter": str(args.lora) if args.lora is not None else None,
+        "vocab_out": vocab_out,
+        "default_mode": args.mode,
+        "local_files_only": not bool(args.allow_download),
+        "warmup": not bool(args.no_warmup),
+        "kv_i8": kv_i8_val,
+    }
     kv_sketch_k = int(getattr(args, "kv_sketch_k", 0) or 0)
     if kv_sketch_k > 0:
-        extra_kw["kv_sketch_k"] = kv_sketch_k
-        extra_kw["kv_sketch_min_len"] = int(getattr(args, "kv_sketch_min_len", 16384))
+        kw["kv_sketch_k"] = kv_sketch_k
+        kw["kv_sketch_min_len"] = int(getattr(args, "kv_sketch_min_len", 16384))
     if getattr(args, "proud_basis", None):
-        extra_kw["proud_basis"] = args.proud_basis
+        kw["proud_basis"] = str(args.proud_basis)
     if getattr(args, "l5_dir", None):
-        extra_kw["l5_dir"] = args.l5_dir
-        extra_kw["l5_backend"] = str(getattr(args, "l5_backend", "auto"))
+        kw["l5_dir"] = str(args.l5_dir)
+        kw["l5_backend"] = str(getattr(args, "l5_backend", "auto"))
     if getattr(args, "xort_dir", None):
-        extra_kw["xort_dir"] = args.xort_dir
-    return FastQwen3Engine(
-        home=args.home,
-        model_dir=args.model_dir,
-        repo_id=args.repo_id,
-        lora_adapter=args.lora,
-        vocab_out=vocab_out,
-        default_mode=args.mode,
-        local_files_only=not bool(args.allow_download),
-        warmup=not bool(args.no_warmup),
-        **extra_kw,  # type: ignore[arg-type]
-    )
+        kw["xort_dir"] = str(args.xort_dir)
+    if getattr(args, "prefix_disk_dir", None):
+        kw["prefix_disk_dir"] = str(args.prefix_disk_dir)
+        kw["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
+        kw["prefix_disk_min_tokens"] = int(getattr(args, "prefix_disk_min_tokens", 2048))
+        kw["prefix_disk_admission_min_hits"] = int(getattr(args, "prefix_disk_admission_min_hits", 2))
+        kw["prefix_disk_pin_sessions"] = bool(getattr(args, "prefix_disk_pin_sessions", False))
+    return kw
+
+
+def _make_engine(args: argparse.Namespace) -> FastQwen3Engine:
+    return FastQwen3Engine(**_engine_kwargs(args))  # type: ignore[arg-type]
 
 
 def _cmd_setup_weights(args: argparse.Namespace) -> int:
@@ -228,16 +291,85 @@ def _cmd_parquet(args: argparse.Namespace) -> int:
     return 0
 
 
+def _build_serve_server(
+    args: argparse.Namespace,
+    eng: object,
+    *,
+    is_subprocess_idle: bool = False,
+):
+    if getattr(args, "rolling_sse", False):
+        from fast_shared.rolling_server import RollingChatHTTPServer, RollingOpenAIChatAdapter
+
+        adapter = RollingOpenAIChatAdapter(
+            eng,
+            model_name=getattr(args, "model_name", None)
+            or getattr(eng, "model_name", "mlx-community/Qwen3.5-4B-OptiQ-4bit"),
+            owned_by="qwen",
+            extra_key="fast_qwen3",
+            coalesce_ms=float(getattr(args, "coalesce_ms", 0.0)),
+            max_batch_size=int(args.max_batch_size),
+            max_concurrent_streams=getattr(args, "max_concurrent_streams", None),
+            default_whitespace_flexible=None,
+        )
+        server_kw: dict[str, object] = {}
+        if is_subprocess_idle:
+            server_kw["mlx_cache_limit_mb"] = None
+            server_kw["use_wired_limit"] = False
+        return RollingChatHTTPServer(
+            adapter,
+            host=args.host,
+            port=args.port,
+            **server_kw,  # type: ignore[arg-type]
+        )
+    srv_kw: dict[str, object] = {
+        "host": args.host,
+        "port": args.port,
+        "max_batch_size": args.max_batch_size,
+    }
+    if getattr(args, "model_name", None):
+        srv_kw["model_name"] = args.model_name
+    if float(getattr(args, "coalesce_ms", 0.0)) > 0.0:
+        srv_kw["coalesce_ms"] = float(args.coalesce_ms)
+    return FastQwen3Server(eng, **srv_kw)  # type: ignore[arg-type]
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
-    eng = _make_engine(args)
+    idle_sec = getattr(args, "idle_unload_sec", None)
+    use_subproc_idle = idle_sec is not None and float(idle_sec) > 0.0
+    if use_subproc_idle:
+        from fast_shared.idle_evict import SubprocessIdleEngineManager
+
+        idle_kw: dict[str, object] = {
+            "factory_kwargs": _engine_kwargs(args),
+            "idle_unload_sec": float(idle_sec),
+            "model_name": getattr(args, "model_name", None) or "mlx-community/Qwen3.5-4B-OptiQ-4bit",
+        }
+        if getattr(args, "max_concurrent_streams", None) is not None:
+            idle_kw["max_concurrent_streams"] = int(args.max_concurrent_streams)
+        if getattr(args, "prefix_disk_dir", None):
+            idle_kw["prefix_disk_dir"] = str(args.prefix_disk_dir)
+            idle_kw["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
+        eng: object = SubprocessIdleEngineManager(
+            "fast_qwen3.engine:FastQwen3Engine",
+            **idle_kw,  # type: ignore[arg-type]
+        )
+    else:
+        eng = _make_engine(args)
+    srv = None
     try:
-        with FastQwen3Server(eng, host=args.host, port=args.port, max_batch_size=args.max_batch_size) as srv:
-            print(f"Serving fast-qwen3 ({eng.model_name}) on http://{srv.host}:{srv.port}", flush=True)
+        srv = _build_serve_server(args, eng, is_subprocess_idle=use_subproc_idle)
+        with srv:
+            print(
+                f"Serving fast-qwen3 ({srv.adapter.model_name}) on http://{srv.host}:{srv.port} "
+                f"(idle_unload_sec={idle_sec}, rolling_sse={bool(getattr(args, 'rolling_sse', False))}, "
+                f"prefix_disk={_format_prefix_disk_status(args)})",
+                flush=True,
+            )
             srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        eng.close()
+        eng.close()  # type: ignore[attr-defined]
     return 0
 
 
@@ -411,7 +543,26 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_model_args(p_srv)
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8080)
+    p_srv.add_argument("--model-name", default=None)
+    p_srv.add_argument("--coalesce-ms", type=float, default=0.0)
     p_srv.add_argument("--max-batch-size", type=int, default=64)
+    p_srv.add_argument(
+        "--idle-unload-sec",
+        type=float,
+        default=None,
+        help="Run engine in an isolated worker subprocess and auto-unload after N idle seconds (reclaims ~98.8%% UMA RAM)",
+    )
+    p_srv.add_argument(
+        "--rolling-sse",
+        action="store_true",
+        help="Enable continuous-batching rolling SSE dispatcher with SALT admission control (HTTP 429 Retry-After) & RadixFlow state-ready traversal",
+    )
+    p_srv.add_argument(
+        "--max-concurrent-streams",
+        type=_min_int(1),
+        default=None,
+        help="Optional max concurrent rolling SSE streams (clamped safely by SALT UMA/GDN ceilings)",
+    )
     p_srv.set_defaults(func=_cmd_serve)
 
     p_bench = sub.add_parser("bench")

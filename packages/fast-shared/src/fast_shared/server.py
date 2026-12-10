@@ -5,13 +5,19 @@ from __future__ import annotations
 import base64
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
+import ctypes
 from dataclasses import dataclass, field
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
+from pathlib import Path
+import platform
+import re
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 import weakref
 
@@ -19,6 +25,8 @@ import numpy as np
 
 from .bench import clear_mlx_arena, wired_limit
 from .embeddings import accepts_kwarg, resolve_embedding_dim, set_mlx_cache_limit, truncate_and_normalize
+from .hw_check import host_phys_memory_bytes
+from .runtime_lessons import recommended_safe_wired_limit_bytes
 
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
 
@@ -172,18 +180,40 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             self._send_error(400, f"Invalid JSON request: {exc}")
             return None
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+    def _read_optional_json_body(self) -> dict[str, Any] | None:
+        """Parse an optional JSON object body (treats empty / Content-Length: 0 body as `{}`)."""
+        te = str(self.headers.get("Transfer-Encoding", "")).lower()
+        raw_len = self.headers.get("Content-Length")
+        if "chunked" not in te and (raw_len is None or str(raw_len).strip() in ("", "0")):
+            return {}
+        return self._read_json_body()
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                self.send_header(str(hk), str(hv))
         self.end_headers()
         self.wfile.write(raw)
 
     def _send_error(self, status: int, message: str, *, err_type: str = "invalid_request_error") -> None:
         self._send_json(status, {"error": {"message": message, "type": err_type}})
 
-    def _send_sse(self, events: Iterable[dict[str, Any]]) -> None:
+    def _send_sse(
+        self,
+        events: Iterable[dict[str, Any]],
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> None:
         it = iter(events)
         headers_sent = False
         try:
@@ -199,6 +229,9 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(str(hk), str(hv))
             self.end_headers()
             self.close_connection = True
             headers_sent = True
@@ -235,7 +268,7 @@ class ManagedHTTPServer:
         port: int = 8080,
         *,
         mlx_cache_limit_mb: int | None = 512,
-        use_wired_limit: bool = False,
+        use_wired_limit: bool | None = None,
     ) -> None:
         self.httpd = _ReuseAddrThreadingHTTPServer((host, port), handler_cls)
         addr = self.httpd.server_address
@@ -244,7 +277,8 @@ class ManagedHTTPServer:
         self._thread: threading.Thread | None = None
         self._closed = False
         self._mlx_cache_limit_mb = mlx_cache_limit_mb
-        self._use_wired_limit = bool(use_wired_limit)
+        self._use_wired_limit: bool | None = None if use_wired_limit is None else bool(use_wired_limit)
+        self.applied_wired_limit_bytes: int | None = None
         self._runtime_stack: ExitStack | None = None
         self._prev_cache_limit_bytes: int | None = None
 
@@ -263,13 +297,25 @@ class ManagedHTTPServer:
                         self._prev_cache_limit_bytes = prev
             except Exception:
                 set_mlx_cache_limit(int(self._mlx_cache_limit_mb))
-        if self._use_wired_limit:
-            stack.enter_context(wired_limit())
+        enable_wired = (
+            False
+            if self._use_wired_limit is False
+            else (
+                True
+                if self._use_wired_limit is True
+                else (self._mlx_cache_limit_mb is not None and _should_auto_enable_wired_limit())
+            )
+        )
+        if enable_wired:
+            safe_limit = resolve_server_wired_limit_bytes()
+            if safe_limit is not None:
+                self.applied_wired_limit_bytes = stack.enter_context(wired_limit(safe_limit))
         self._runtime_stack = stack
 
     def _exit_runtime_limits(self) -> None:
         stack = self._runtime_stack
         self._runtime_stack = None
+        self.applied_wired_limit_bytes = None
         if stack is not None:
             stack.close()
         if self._prev_cache_limit_bytes is not None:
@@ -324,7 +370,13 @@ class ManagedHTTPServer:
         self.close()
 
 
-def embedding_health_payload(engine: Any, model_name: str | None = None, *, default_mode: str | None = None) -> dict[str, Any]:
+def embedding_health_payload(
+    engine: Any,
+    model_name: str | None = None,
+    *,
+    default_mode: str | None = None,
+    include_agx_telemetry: bool = True,
+) -> dict[str, Any]:
     eff_model = model_name or getattr(engine, "model_name", "fast-embedding")
     payload: dict[str, Any] = {
         "status": "ok",
@@ -338,6 +390,10 @@ def embedding_health_payload(engine: Any, model_name: str | None = None, *, defa
         payload["max_dim"] = int(getattr(engine, "max_dim"))
     if getattr(engine, "mrl_dimensions", None):
         payload["mrl_dimensions"] = list(getattr(engine, "mrl_dimensions"))
+    if include_agx_telemetry:
+        agx_snap = collect_agx_health_telemetry()
+        if agx_snap is not None:
+            payload["agx_telemetry"] = agx_snap
     return payload
 
 
@@ -463,6 +519,7 @@ def make_embedding_handler(
     model_name: str | None = None,
     mode: str | None = None,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    include_agx_telemetry: bool = True,
 ):
     eff_model = model_name or getattr(engine, "model_name", "fast-embedding")
     eng_lock = get_engine_lock(engine)
@@ -474,7 +531,15 @@ def make_embedding_handler(
 
     def do_GET(self: JsonHTTPHandler) -> None:
         if self.path in ("/health", "/v1/health"):
-            self._send_json(200, embedding_health_payload(engine, eff_model, default_mode=mode))
+            self._send_json(
+                200,
+                embedding_health_payload(
+                    engine,
+                    eff_model,
+                    default_mode=mode,
+                    include_agx_telemetry=include_agx_telemetry,
+                ),
+            )
         elif self.path == "/v1/models":
             self._send_json(
                 200,
@@ -528,7 +593,8 @@ class EmbeddingHTTPServer(ManagedHTTPServer):
         *,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         mlx_cache_limit_mb: int | None = 512,
-        use_wired_limit: bool = False,
+        use_wired_limit: bool | None = None,
+        include_agx_telemetry: bool = True,
     ) -> None:
         self.engine = engine
         self.mode = mode
@@ -538,6 +604,7 @@ class EmbeddingHTTPServer(ManagedHTTPServer):
                 model_name=model_name,
                 mode=mode,
                 max_body_bytes=max_body_bytes,
+                include_agx_telemetry=include_agx_telemetry,
             ),
             host=host,
             port=port,
@@ -578,6 +645,22 @@ def build_chat_completion(
     reasoning = getattr(item, "reasoning", None)
     if reasoning:
         msg["reasoning"] = reasoning
+    usage_obj: dict[str, Any] = {
+        "prompt_tokens": int(item.prompt_tokens),
+        "completion_tokens": int(item.completion_tokens),
+        "total_tokens": int(item.prompt_tokens + item.completion_tokens),
+    }
+    if isinstance(stats, Mapping):
+        raw_cached = stats.get(
+            "cache_read_input_tokens",
+            stats.get("reused_tokens", stats.get("prefix_reused_tokens", 0)),
+        )
+        try:
+            cached_toks = max(0, int(raw_cached or 0))
+        except (TypeError, ValueError):
+            cached_toks = 0
+        if cached_toks > 0:
+            usage_obj["prompt_tokens_details"] = {"cached_tokens": min(cached_toks, int(item.prompt_tokens))}
     payload: dict[str, Any] = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
         "object": "chat.completion",
@@ -590,11 +673,7 @@ def build_chat_completion(
                 "finish_reason": item.finish_reason,
             }
         ],
-        "usage": {
-            "prompt_tokens": int(item.prompt_tokens),
-            "completion_tokens": int(item.completion_tokens),
-            "total_tokens": int(item.prompt_tokens + item.completion_tokens),
-        },
+        "usage": usage_obj,
     }
     if extra_key and stats is not None:
         payload[extra_key] = stats
@@ -718,11 +797,24 @@ def iter_chat_sse_events(
             "ttft_ms": ttft_ms,
         }
         if include_usage:
-            final_ev["usage"] = {
+            usage_ev: dict[str, Any] = {
                 "prompt_tokens": prompt_toks,
                 "completion_tokens": comp_toks,
                 "total_tokens": prompt_toks + comp_toks,
             }
+            cached_toks = 0
+            if stats_out is not None:
+                raw_c = stats_out.get(
+                    "cache_read_input_tokens",
+                    stats_out.get("reused_tokens", stats_out.get("prefix_reused_tokens", 0)),
+                )
+                try:
+                    cached_toks = max(0, int(raw_c or 0))
+                except (TypeError, ValueError):
+                    cached_toks = 0
+            if cached_toks > 0:
+                usage_ev["prompt_tokens_details"] = {"cached_tokens": min(cached_toks, prompt_toks)}
+            final_ev["usage"] = usage_ev
         yield final_ev
         return
 
@@ -978,6 +1070,857 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
     if answer_max_tokens is not None:
         kw["answer_max_tokens"] = int(answer_max_tokens)
     return kw
+
+
+_OPENAI_RESPONSE_HEADERS = threading.local()
+_FALLBACK_PREFILL_TRACKER: Any = None
+_FALLBACK_TRACKER_LOCK = threading.Lock()
+
+
+def _get_fallback_prefill_tracker() -> Any:
+    global _FALLBACK_PREFILL_TRACKER
+    if _FALLBACK_PREFILL_TRACKER is None:
+        with _FALLBACK_TRACKER_LOCK:
+            if _FALLBACK_PREFILL_TRACKER is None:
+                from .anthropic_api import PrefillRateTracker
+
+                _FALLBACK_PREFILL_TRACKER = PrefillRateTracker()
+    return _FALLBACK_PREFILL_TRACKER
+
+
+def _set_openai_response_headers(headers: dict[str, str] | None) -> None:
+    _OPENAI_RESPONSE_HEADERS.headers = dict(headers) if headers else None
+
+
+def _pop_openai_response_headers() -> dict[str, str] | None:
+    hdrs = getattr(_OPENAI_RESPONSE_HEADERS, "headers", None)
+    _OPENAI_RESPONSE_HEADERS.headers = None
+    return hdrs
+
+
+def _has_lifecycle_api(obj: Any) -> Any | None:
+    """Return underlying lifecycle-capable engine (`status()` + `evict_now()`), else `None`."""
+    eng = getattr(obj, "engine", obj)
+    if eng is not None and callable(getattr(eng, "status", None)) and callable(getattr(eng, "evict_now", None)):
+        return eng
+    return None
+
+
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._:@+=~-]{1,256}$")
+_AGX_TRACE_VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+_SAFE_SUBDIR_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_PREFIX_DISK_SUM_INT_KEYS: tuple[str, ...] = (
+    "disk_entries",
+    "disk_segment_entries",
+    "disk_snapshot_entries",
+    "disk_bytes_held",
+    "disk_byte_budget",
+    "written_bytes",
+    "read_bytes",
+    "disk_hits",
+    "disk_misses",
+    "disk_evictions",
+    "disk_corruptions",
+    "disk_writes",
+    "disk_admission_rejects",
+    "disk_reclaimable_entries",
+    "disk_reclaimable_bytes",
+    "disk_session_reclaimed",
+)
+
+_AGX_TRACE_LOCK = threading.Lock()
+_AGX_TRACE_VERSION_CHECKED: bool = False
+_AGX_TRACE_VERSION_VALUE: str | None = None
+
+
+def _reset_agx_health_cache() -> None:
+    """Reset process-wide cached `AGXTraceCodeVersion` lookup (intended for unit tests)."""
+    global _AGX_TRACE_VERSION_CHECKED, _AGX_TRACE_VERSION_VALUE
+    with _AGX_TRACE_LOCK:
+        _AGX_TRACE_VERSION_CHECKED = False
+        _AGX_TRACE_VERSION_VALUE = None
+
+
+def _sanitize_agx_trace_version(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cand = raw.strip()
+    if not cand or not _AGX_TRACE_VERSION_RE.match(cand):
+        return None
+    return cand
+
+
+def _read_agx_trace_code_version() -> str | None:
+    """Read and cache `AGXAccelerator.AGXTraceCodeVersion` with zero-subprocess IOKit fast path."""
+    global _AGX_TRACE_VERSION_CHECKED, _AGX_TRACE_VERSION_VALUE
+    if _AGX_TRACE_VERSION_CHECKED:
+        return _AGX_TRACE_VERSION_VALUE
+    if platform.system() != "Darwin":
+        with _AGX_TRACE_LOCK:
+            _AGX_TRACE_VERSION_CHECKED = True
+            _AGX_TRACE_VERSION_VALUE = None
+        return None
+
+    val: str | None = None
+    try:
+        from . import agx_telemetry as _agx
+
+        handle = _agx._get_native_handle()
+        if handle is not None and getattr(handle, "agx_service", 0):
+            with _agx._STATE_LOCK:
+                cf = handle.cf
+                iokit = handle.iokit
+                k_ref = handle.cfstr("AGXTraceCodeVersion")
+                try:
+                    v_ref = iokit.IORegistryEntryCreateCFProperty(handle.agx_service, k_ref, None, 0)
+                    if v_ref:
+                        try:
+                            str_tid_fn = getattr(cf, "CFStringGetTypeID", None)
+                            if str_tid_fn is not None:
+                                str_tid_fn.argtypes = []
+                                str_tid_fn.restype = ctypes.c_ulong
+                                if int(cf.CFGetTypeID(v_ref)) == int(str_tid_fn()):
+                                    val = _sanitize_agx_trace_version(handle.py_str(v_ref))
+                        finally:
+                            cf.CFRelease(v_ref)
+                finally:
+                    cf.CFRelease(k_ref)
+    except Exception:
+        val = None
+
+    if val is None:
+        try:
+            from .hw_check import _ioreg_first_plist
+
+            agx_dict = _ioreg_first_plist("AGXAccelerator")
+            val = _sanitize_agx_trace_version(agx_dict.get("AGXTraceCodeVersion"))
+        except Exception:
+            val = None
+
+    with _AGX_TRACE_LOCK:
+        _AGX_TRACE_VERSION_VALUE = val
+        _AGX_TRACE_VERSION_CHECKED = True
+    return val
+
+
+def collect_agx_health_telemetry() -> dict[str, Any] | None:
+    """Collect a PII-free, zero-sudo AGX telemetry snapshot for `/health` (`None` off-macOS/unavailable)."""
+    if platform.system() != "Darwin":
+        return None
+    perf: dict[str, Any] | None = None
+    try:
+        from .agx_telemetry import read_agx_performance_stats
+
+        raw_perf = read_agx_performance_stats()
+        if isinstance(raw_perf, Mapping):
+            perf = dict(raw_perf)
+    except Exception:
+        perf = None
+
+    trace_ver = _read_agx_trace_code_version()
+    if perf is None and trace_ver is None:
+        return None
+
+    def _opt_int(key: str) -> int | None:
+        if perf is None:
+            return None
+        v = perf.get(key)
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    return {
+        "device_utilization_pct": _opt_int("device_utilization_pct"),
+        "renderer_utilization_pct": _opt_int("renderer_utilization_pct"),
+        "tiler_utilization_pct": _opt_int("tiler_utilization_pct"),
+        "recovery_count": _opt_int("recovery_count"),
+        "last_recovery_time": _opt_int("last_recovery_time"),
+        "alloc_system_memory_bytes": _opt_int("alloc_system_memory_bytes"),
+        "in_use_system_memory_bytes": _opt_int("in_use_system_memory_bytes"),
+        "agx_trace_code_version": trace_ver,
+    }
+
+
+def resolve_server_wired_limit_bytes(
+    *,
+    host_bytes: int | None = None,
+    rec_max_bytes: int | None = None,
+) -> int | None:
+    """Compute a crash-safe Metal `wired_limit` ceiling in bytes via `recommended_safe_wired_limit_bytes`."""
+    eff_host = int(host_bytes) if host_bytes is not None else int(host_phys_memory_bytes(default=0))
+    eff_rec = int(rec_max_bytes) if rec_max_bytes is not None else 0
+    if rec_max_bytes is None:
+        try:
+            import mlx.core as mx
+
+            dev = mx.device_info()
+            if isinstance(dev, Mapping):
+                eff_rec = int(dev.get("max_recommended_working_set_size", 0) or 0)
+                if eff_host <= 0:
+                    eff_host = int(dev.get("memory_size", 0) or 0)
+        except Exception:
+            eff_rec = 0
+    safe = recommended_safe_wired_limit_bytes(eff_host, eff_rec)
+    return safe if safe > 0 else None
+
+
+def _should_auto_enable_wired_limit() -> bool:
+    """Return True when safe Metal `wired_limit` should auto-enable on Apple Silicon runtimes."""
+    if platform.system() != "Darwin":
+        return False
+    try:
+        import mlx.core as mx
+
+        if not callable(getattr(mx, "set_wired_limit", None)):
+            return False
+        metal = getattr(mx, "metal", None)
+        is_avail = getattr(metal, "is_available", None)
+        if callable(is_avail):
+            return bool(is_avail())
+        return True
+    except Exception:
+        return False
+
+
+def _collect_all_engine_prefix_trees(engine_or_adapter: Any) -> list[Any]:
+    """Collect all deduplicated `PrefixTree`-like objects across an adapter, engine, rolling cache, and backend."""
+    from .anthropic_api import _collect_engine_prefix_trees
+
+    found = list(_collect_engine_prefix_trees(engine_or_adapter))
+    seen_ids = {id(t) for t in found}
+
+    def _add(cand: Any) -> None:
+        if cand is None:
+            return
+        if not (callable(getattr(cand, "release_session", None)) or callable(getattr(cand, "pin_tokens", None))):
+            return
+        cid = id(cand)
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            found.append(cand)
+
+    disp = getattr(engine_or_adapter, "dispatcher", None)
+    if disp is not None:
+        _add(getattr(disp, "prefix_tree", None))
+        backend = getattr(disp, "backend", None)
+        if backend is not None:
+            _add(getattr(backend, "prefix_tree", None))
+    return found
+
+
+def collect_prefix_disk_health(engine_or_adapter: Any) -> dict[str, Any] | None:
+    """Aggregate PII-free `PrefixDiskStore` counters (strictly excluding filesystem paths) for `/health`."""
+    stores: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _add_store(ds: Any) -> None:
+        if ds is None or not callable(getattr(ds, "stats", None)):
+            return
+        sid = id(ds)
+        if sid not in seen_ids:
+            seen_ids.add(sid)
+            stores.append(ds)
+
+    for tree in _collect_all_engine_prefix_trees(engine_or_adapter):
+        _add_store(getattr(tree, "disk_store", None))
+
+    engine = getattr(engine_or_adapter, "engine", engine_or_adapter)
+    _add_store(getattr(engine, "prefix_disk_store", None))
+    if engine_or_adapter is not engine:
+        _add_store(getattr(engine_or_adapter, "prefix_disk_store", None))
+
+    if not stores:
+        return None
+
+    totals: dict[str, Any] = {k: 0 for k in _PREFIX_DISK_SUM_INT_KEYS}
+    for ds in stores:
+        try:
+            st = ds.stats()
+        except Exception:
+            continue
+        if not isinstance(st, Mapping):
+            continue
+        for k in _PREFIX_DISK_SUM_INT_KEYS:
+            val = st.get(k, 0)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                totals[k] += int(val)
+
+    totals["enabled"] = True
+    totals["store_count"] = len(stores)
+    return totals
+
+
+def _safe_model_subdir_name(model_id: str) -> str:
+    clean = _SAFE_SUBDIR_RE.sub("_", str(model_id).strip()).strip("._-") or "model"
+    digest = hashlib.sha256(str(model_id).encode("utf-8")).hexdigest()[:8]
+    return f"{clean[:48]}_{digest}"
+
+
+def attach_prefix_disk_store(
+    engine_or_adapter: Any,
+    prefix_disk_dir: str | Path | None,
+    *,
+    prefix_disk_budget_mb: int = 2048,
+    model_subdir: str | None = None,
+) -> list[Any]:
+    """Attach optional `PrefixDiskStore` to any `PrefixTree` on `engine_or_adapter` with `disk_store is None`.
+
+    Preserves any already-configured `disk_store` untouched. No-op when `prefix_disk_dir is None`.
+    """
+    if prefix_disk_dir is None:
+        return []
+    budget_mb = int(prefix_disk_budget_mb)
+    if budget_mb < 0:
+        raise ValueError(f"prefix_disk_budget_mb must be >= 0, got {prefix_disk_budget_mb!r}")
+
+    base_dir = Path(prefix_disk_dir)
+    if model_subdir is not None:
+        base_dir = base_dir / _safe_model_subdir_name(model_subdir)
+
+    engine = getattr(engine_or_adapter, "engine", engine_or_adapter)
+    cfg_hook = getattr(engine, "configure_prefix_disk", None)
+    if callable(cfg_hook):
+        cfg_hook(prefix_disk_dir=base_dir, prefix_disk_budget_mb=budget_mb)
+
+    trees = _collect_all_engine_prefix_trees(engine_or_adapter)
+    unattached = [
+        t
+        for t in trees
+        if getattr(t, "disk_store", None) is None and not getattr(t, "_is_subprocess_proxy", False)
+    ]
+    if not unattached:
+        return []
+
+    from .prefix_disk import PrefixDiskStore
+
+    budget_bytes = budget_mb << 20
+    created: list[Any] = []
+    for idx, tree in enumerate(unattached):
+        target_dir = base_dir if len(unattached) == 1 else (base_dir / f"tree_{idx}")
+        store = PrefixDiskStore(target_dir, disk_byte_budget=budget_bytes)
+        tree.disk_store = store
+        created.append(store)
+    if created and getattr(engine, "prefix_disk_store", None) is None:
+        try:
+            setattr(engine, "prefix_disk_store", created[0])
+        except Exception:
+            pass
+    return created
+
+
+def _validate_session_id(raw_segment: str) -> str:
+    """Fail-closed validation for `DELETE /v1/sessions/{session_id}` path segment."""
+    if "/" in raw_segment or "\\" in raw_segment:
+        raise ValueError("`session_id` must not contain path separators")
+    sid = unquote(raw_segment)
+    if not sid or sid != sid.strip():
+        raise ValueError("`session_id` must be a non-empty string without leading or trailing whitespace")
+    if sid in (".", "..") or ".." in sid or "/" in sid or "\\" in sid:
+        raise ValueError("`session_id` contains disallowed path traversal characters")
+    if not _SESSION_ID_RE.match(sid):
+        raise ValueError("`session_id` contains invalid characters or exceeds 256 characters")
+    return sid
+
+
+def _parse_evict_query_param(query: str) -> bool:
+    """Parse optional `?evict=true|false` query parameter (defaults to `True`, fail-closed on invalid values)."""
+    if not query:
+        return True
+    qs = parse_qs(query, keep_blank_values=True)
+    if "evict" not in qs:
+        return True
+    vals = qs["evict"]
+    if len(vals) != 1:
+        raise ValueError("`evict` query parameter must be specified at most once")
+    raw = str(vals[0]).strip().lower()
+    if raw in ("true", "1", "yes"):
+        return True
+    if raw in ("false", "0", "no"):
+        return False
+    raise ValueError(f"Invalid `evict` query parameter {vals[0]!r}; expected 'true' or 'false'")
+
+
+def _parse_delete_session_path(raw_path: str) -> tuple[bool, str | None, str, str]:
+    """Check whether `raw_path` targets `/v1/sessions/{id}` or `/sessions/{id}`."""
+    parts = urlsplit(raw_path)
+    clean_path = parts.path
+    for prefix in ("/v1/sessions/", "/sessions/"):
+        if clean_path.startswith(prefix):
+            return True, clean_path[len(prefix) :], parts.query, clean_path
+    if clean_path in ("/v1/sessions", "/sessions"):
+        return True, "", parts.query, clean_path
+    return False, None, parts.query, clean_path
+
+
+def release_engine_session(
+    engine_or_adapter: Any,
+    session_id: str,
+    *,
+    evict: bool = True,
+) -> dict[str, Any]:
+    """Reclaim completed single-session `PrefixTree` / `PrefixDiskStore` / drafter state for `session_id`.
+
+    Preserves shared multi-session prefixes and SALT `_pinned_entries`.
+    """
+    sid = _validate_session_id(session_id)
+    eff_evict = bool(evict)
+    trees = _collect_all_engine_prefix_trees(engine_or_adapter)
+
+    released_entries = 0
+    ram_before = 0
+    ram_after = 0
+    disk_before = 0
+    disk_after = 0
+    reclaimable_nodes = 0
+    disk_reclaimable_entries = 0
+    pinned_entries_preserved = 0
+
+    for tree in trees:
+        st_before = tree.stats() if callable(getattr(tree, "stats", None)) else {}
+        ram_before += int(st_before.get("bytes_held", 0) or 0)
+        disk_before += int(st_before.get("disk_bytes_held", 0) or 0)
+
+        rel_fn = getattr(tree, "release_session", None)
+        if callable(rel_fn):
+            released_entries += int(rel_fn(sid, evict=eff_evict))
+
+        st_after = tree.stats() if callable(getattr(tree, "stats", None)) else {}
+        ram_after += int(st_after.get("bytes_held", 0) or 0)
+        disk_after += int(st_after.get("disk_bytes_held", 0) or 0)
+        reclaimable_nodes += int(st_after.get("reclaimable_nodes", 0) or 0)
+        disk_reclaimable_entries += int(st_after.get("disk_reclaimable_entries", 0) or 0)
+        pinned_entries_preserved += int(
+            st_after.get("pinned_keys_count", st_after.get("pinned_entries", 0)) or 0
+        )
+
+    engine = getattr(engine_or_adapter, "engine", engine_or_adapter)
+    if not trees:
+        eng_rel = getattr(engine, "release_session", None)
+        if callable(eng_rel):
+            if accepts_kwarg(eng_rel, "evict"):
+                released_entries += int(eng_rel(sid, evict=eff_evict) or 0)
+            else:
+                released_entries += int(eng_rel(sid) or 0)
+
+    drafters_cleared = 0
+    clear_drafters = getattr(engine, "clear_session_drafters", None)
+    if callable(clear_drafters):
+        try:
+            drafters_cleared = int(clear_drafters(sid) or 0)
+        except Exception:
+            drafters_cleared = 0
+
+    return {
+        "status": "ok",
+        "session_id": sid,
+        "evict": eff_evict,
+        "trees_scanned": len(trees),
+        "released_entries": released_entries,
+        "ram_bytes_before": ram_before,
+        "ram_bytes_after": ram_after,
+        "ram_bytes_reclaimed": max(0, ram_before - ram_after),
+        "disk_bytes_before": disk_before,
+        "disk_bytes_after": disk_after,
+        "disk_bytes_reclaimed": max(0, disk_before - disk_after),
+        "reclaimable_nodes": reclaimable_nodes,
+        "disk_reclaimable_entries": disk_reclaimable_entries,
+        "pinned_entries_preserved": pinned_entries_preserved,
+        "drafters_cleared": drafters_cleared,
+        "reclaimed": bool(released_entries > 0 or drafters_cleared > 0),
+    }
+
+
+def dispatch_delete_session_http(
+    handler: JsonHTTPHandler,
+    *,
+    adapter: Any | None = None,
+    chat_engines: Mapping[str, Any] | None = None,
+) -> None:
+    """Shared HTTP `do_DELETE` handler for `DELETE /v1/sessions/{session_id}` across server handlers."""
+    is_sess, raw_seg, query_str, clean_path = _parse_delete_session_path(handler.path)
+    if not is_sess:
+        handler._send_error(404, f"Not found: {clean_path}")
+        return
+    try:
+        sid = _validate_session_id(raw_seg or "")
+        evict = _parse_evict_query_param(query_str)
+    except ValueError as exc:
+        handler._send_error(400, str(exc))
+        return
+
+    try:
+        if adapter is not None:
+            payload = release_engine_session(adapter, sid, evict=evict)
+            payload["model"] = getattr(adapter, "model_name", "fast-chat")
+            handler._send_json(200, payload)
+            return
+
+        engines_map = dict(chat_engines or {})
+        qs = parse_qs(query_str, keep_blank_values=True) if query_str else {}
+        if "model" in qs:
+            mvals = qs["model"]
+            if len(mvals) != 1 or not str(mvals[0]).strip():
+                handler._send_error(400, "`model` query parameter must be a non-empty model ID")
+                return
+            req_mid = str(mvals[0]).strip()
+            if req_mid not in engines_map:
+                handler._send_error(404, f"Model `{req_mid}` not found in chat registry")
+                return
+            payload = release_engine_session(engines_map[req_mid], sid, evict=evict)
+            payload["model"] = req_mid
+            handler._send_json(200, payload)
+            return
+
+        per_model: dict[str, dict[str, Any]] = {}
+        agg_keys = (
+            "trees_scanned",
+            "released_entries",
+            "ram_bytes_before",
+            "ram_bytes_after",
+            "ram_bytes_reclaimed",
+            "disk_bytes_before",
+            "disk_bytes_after",
+            "disk_bytes_reclaimed",
+            "reclaimable_nodes",
+            "disk_reclaimable_entries",
+            "pinned_entries_preserved",
+            "drafters_cleared",
+        )
+        totals: dict[str, int] = {k: 0 for k in agg_keys}
+        for mid, obj in engines_map.items():
+            res = release_engine_session(obj, sid, evict=evict)
+            per_model[mid] = res
+            for k in agg_keys:
+                totals[k] += int(res.get(k, 0))
+        payload = {
+            "status": "ok",
+            "session_id": sid,
+            "evict": evict,
+            **totals,
+            "reclaimed": bool(totals["released_entries"] > 0 or totals["drafters_cleared"] > 0),
+            "models": per_model,
+        }
+        handler._send_json(200, payload)
+    except ValueError as exc:
+        handler._send_error(400, str(exc))
+    except Exception as exc:
+        handler._send_error(500, str(exc), err_type="server_error")
+
+
+def canonicalize_openai_tools(tools: Sequence[Any]) -> list[dict[str, Any]]:
+    """Deterministically canonicalize OpenAI `tools` definitions for stable `PrefixTree` hashes.
+
+    Preserves exact OpenAI function-tool structure while sorting nested JSON keys and ordering
+    tools deterministically by `(tool_name, canonical_json)` so permuted MCP / SDK clients
+    produce bit-identical KV prefix hashes.
+    """
+    from .anthropic_api import canonicalize_json_value
+
+    if not isinstance(tools, Sequence) or isinstance(tools, (str, bytes)):
+        raise ValueError("`tools` must be a list of tool definition objects")
+    normalized: list[tuple[str, str, dict[str, Any]]] = []
+    for raw_tool in tools:
+        if not isinstance(raw_tool, Mapping):
+            raise ValueError("Each item in `tools` must be a JSON object")
+        canon = canonicalize_json_value(dict(raw_tool))
+        fn = canon.get("function") if isinstance(canon.get("function"), Mapping) else None
+        tname = str(fn.get("name", "")) if fn is not None else str(canon.get("name", ""))
+        ser = json.dumps(canon, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        normalized.append((tname, ser, canon))
+    normalized.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in normalized]
+
+
+def _inject_openai_tools_into_messages(
+    messages: Sequence[Mapping[str, Any]],
+    canon_tools: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Inject canonical OpenAI tool JSON into the leading system message without mutating input."""
+    tools_json = json.dumps(list(canon_tools), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    block = f"Available tools (JSON):\n{tools_json}"
+    out = [dict(m) for m in messages]
+    if out and out[0].get("role") in ("system", "developer"):
+        existing = out[0].get("content")
+        if isinstance(existing, str):
+            out[0]["content"] = f"{existing}\n\n{block}" if existing else block
+            return out
+    out.insert(0, {"role": "system", "content": block})
+    return out
+
+
+def _extract_openai_cache_ttl(req: Mapping[str, Any], messages: Sequence[Mapping[str, Any]]) -> tuple[bool, str, int]:
+    """Validate optional `prompt_cache_key`, `prompt_cache_retention`, and message `cache_control`.
+
+    Returns `(should_pin, ttl_str, breakpoint_count)`. Raises `ValueError` fail-closed on invalid inputs.
+    """
+    from .prefix_tree import parse_cache_control
+
+    raw_key = extract_request_param(dict(req), "prompt_cache_key")
+    if raw_key is not None and (not isinstance(raw_key, str) or not raw_key.strip()):
+        raise ValueError("`prompt_cache_key` must be a non-empty string")
+
+    raw_ret = extract_request_param(dict(req), "prompt_cache_retention")
+    ttl = "5m"
+    if raw_ret is not None:
+        if not isinstance(raw_ret, str):
+            raise ValueError("`prompt_cache_retention` must be a string ('in_memory', '24h', '5m', or '1h')")
+        ret_norm = raw_ret.strip().lower()
+        if ret_norm in ("in_memory", "5m"):
+            ttl = "5m"
+        elif ret_norm in ("24h", "1h"):
+            ttl = "1h"
+        else:
+            raise ValueError(
+                f"Unsupported `prompt_cache_retention`={raw_ret!r}; expected 'in_memory', '24h', '5m', or '1h'"
+            )
+
+    bp_count = 0
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            continue
+        if "cache_control" in msg and msg["cache_control"] is not None:
+            d = parse_cache_control(msg["cache_control"])
+            if d is not None:
+                bp_count += 1
+                if d.ttl == "1h":
+                    ttl = "1h"
+        content = msg.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, Mapping) and blk.get("cache_control") is not None:
+                    d = parse_cache_control(blk["cache_control"])
+                    if d is not None:
+                        bp_count += 1
+                        if d.ttl == "1h":
+                            ttl = "1h"
+
+    should_pin = bool(raw_key) or bp_count > 0
+    if raw_key and bp_count == 0:
+        bp_count = 1
+    return should_pin, ttl, bp_count
+
+
+def _compute_openai_prefix_hash(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    system_prompt: str | None = None,
+    canon_tools: Sequence[Mapping[str, Any]] | None = None,
+    prompt_cache_key: str | None = None,
+) -> str | None:
+    if not canon_tools and not prompt_cache_key:
+        return None
+    sys_parts: list[str] = []
+    if system_prompt:
+        sys_parts.append(str(system_prompt))
+    for m in messages:
+        if isinstance(m, Mapping) and m.get("role") in ("system", "developer"):
+            c = m.get("content")
+            if isinstance(c, str):
+                sys_parts.append(c)
+    payload = {
+        "cache_key": prompt_cache_key or "",
+        "system": "\n".join(sys_parts),
+        "tools": list(canon_tools) if canon_tools else [],
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _fn_has_explicit_kwarg(fn: Any, name: str) -> bool:
+    """Return True iff `fn` explicitly declares parameter `name` (ignoring `**kwargs` catch-alls)."""
+    if fn is None or not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    p = sig.parameters.get(name)
+    return p is not None and p.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _prepare_openai_chat_request(
+    engine: Any,
+    req: dict[str, Any],
+    msgs: list[dict[str, Any]],
+    kw: dict[str, Any],
+    *,
+    is_stream: bool,
+    stream_fn: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    """Canonicalize OpenAI `tools`, wire optional `session_id`, and prepare prefix pinning context."""
+    target_fn = stream_fn if (is_stream and callable(stream_fn)) else getattr(engine, "generate_batch", None)
+    eff_msgs = msgs
+    canon_tools: list[dict[str, Any]] | None = None
+
+    if "tools" in kw and isinstance(kw["tools"], Sequence) and not isinstance(kw["tools"], (str, bytes)):
+        canon_tools = canonicalize_openai_tools(kw["tools"])
+        kw["tools"] = canon_tools
+    else:
+        raw_tools = extract_request_param(req, "tools")
+        if raw_tools is not None:
+            if not isinstance(raw_tools, list):
+                raise ValueError("`tools` must be a list of tool definition objects")
+            if raw_tools:
+                canon_tools = canonicalize_openai_tools(raw_tools)
+                if _fn_has_explicit_kwarg(target_fn, "tools"):
+                    kw["tools"] = canon_tools
+                else:
+                    eff_msgs = _inject_openai_tools_into_messages(msgs, canon_tools)
+
+    raw_session_id = extract_request_param(req, "session_id")
+    if raw_session_id is not None and (not isinstance(raw_session_id, str) or not raw_session_id.strip()):
+        raise ValueError("`session_id` must be a non-empty string")
+    raw_cache_key = extract_request_param(req, "prompt_cache_key")
+    should_pin, pin_ttl, bp_count = _extract_openai_cache_ttl(req, eff_msgs)
+
+    eff_session_id = (raw_session_id.strip() if isinstance(raw_session_id, str) else None) or (
+        raw_cache_key.strip() if isinstance(raw_cache_key, str) and raw_cache_key.strip() else None
+    )
+    if eff_session_id and _fn_has_explicit_kwarg(target_fn, "session_id"):
+        kw["session_id"] = eff_session_id
+
+    prefix_hash = _compute_openai_prefix_hash(
+        eff_msgs,
+        system_prompt=kw.get("system_prompt"),
+        canon_tools=canon_tools,
+        prompt_cache_key=(raw_cache_key.strip() if isinstance(raw_cache_key, str) and raw_cache_key.strip() else None),
+    )
+    ctx = {
+        "should_pin": should_pin,
+        "pin_ttl": pin_ttl,
+        "cache_breakpoints": bp_count,
+        "prefix_hash": prefix_hash,
+        "canon_tools": canon_tools,
+        "prompt_cache_key": raw_cache_key,
+        "session_id": eff_session_id,
+    }
+    return eff_msgs, kw, ctx
+
+
+def _openai_pin_prefix_best_effort(
+    engine: Any,
+    messages: Sequence[Mapping[str, Any]],
+    kw: Mapping[str, Any],
+    ctx: Mapping[str, Any],
+    *,
+    phase: str,
+) -> None:
+    """Best-effort SALT-bounded `PrefixTree` / `PrefixDiskStore` pinning for OpenAI requests."""
+    if not ctx.get("should_pin"):
+        return
+    try:
+        from .anthropic_api import _collect_engine_prefix_trees, _encode_engine_prompt_ids
+        from .prefix_tree import ROOT_KEY, chain_key
+
+        trees = _collect_engine_prefix_trees(engine)
+        if not trees:
+            return
+        if phase == "pre":
+            has_pre_disk_cand = any(
+                callable(getattr(t, "pin_session", None))
+                and (
+                    getattr(t, "disk_store", None) is not None
+                    or (
+                        getattr(t, "_is_subprocess_proxy", False)
+                        and getattr(t, "has_disk_store_hint", None) is not False
+                    )
+                )
+                for t in trees
+            )
+            if not has_pre_disk_cand:
+                return
+        ids = _encode_engine_prompt_ids(engine, [dict(m) for m in messages], kw)
+        if not ids:
+            return
+        ttl = str(ctx.get("pin_ttl") or "5m")
+        # If there are system/developer messages followed by user turns, compute the system+tools
+        # prefix boundary so pinning stays focused on the reusable prefix; otherwise pin deepest cached chunk.
+        sys_msgs = [dict(m) for m in messages if isinstance(m, Mapping) and m.get("role") in ("system", "developer")]
+        bp_tokens: int | None = None
+        if phase != "pre" and sys_msgs and len(sys_msgs) < len(messages):
+            probe_ids = _encode_engine_prompt_ids(
+                engine,
+                sys_msgs + [{"role": "user", "content": "__pin_probe__"}],
+                kw,
+            )
+            if probe_ids:
+                lcp = 0
+                lim = min(len(ids), len(probe_ids))
+                while lcp < lim and int(ids[lcp]) == int(probe_ids[lcp]):
+                    lcp += 1
+                if lcp > 0:
+                    bp_tokens = lcp
+
+        sid = ctx.get("session_id")
+        eff_sid = str(sid).strip() if isinstance(sid, str) and sid.strip() else None
+
+        for ptree in trees:
+            ct = int(getattr(ptree, "chunk_tokens", 0) or 0)
+            if ct <= 0 or len(ids) < ct:
+                continue
+            if phase == "pre":
+                pin_sess = getattr(ptree, "pin_session", None)
+                if callable(pin_sess) and getattr(ptree, "disk_store", None) is not None:
+                    first_key = chain_key(ROOT_KEY, tuple(int(t) for t in ids[:ct]))
+                    pin_sess(first_key, pinned=True)
+            else:
+                pin_fn = getattr(ptree, "pin_tokens", None)
+                if callable(pin_fn):
+                    use_sys_bp = bp_tokens is not None and bp_tokens >= ct
+                    eff_bp = bp_tokens if use_sys_bp else len(ids)
+                    pin_kw: dict[str, Any] = {
+                        "breakpoint_tokens": eff_bp,
+                        "cache_control": {"type": "ephemeral", "ttl": ttl},
+                    }
+                    if eff_sid and accepts_kwarg(pin_fn, "session_id"):
+                        pin_kw["session_id"] = eff_sid
+                        if accepts_kwarg(pin_fn, "pin_slot"):
+                            pin_kw["pin_slot"] = "system" if use_sys_bp else "tip"
+                    pin_fn(ids, **pin_kw)
+    except Exception:
+        return
+
+
+def _build_openai_telemetry_headers(
+    item: Any,
+    stats: Mapping[str, Any] | None,
+    *,
+    ttft_ms: float,
+    total_ms: float | None,
+    tracker: Any,
+    ctx: Mapping[str, Any],
+) -> tuple[dict[str, str], int]:
+    """Compute OpenAI wait-saved `X-FastSilicon-*` headers and `cached_tokens` count."""
+    from .anthropic_api import _extract_cache_and_perf_metrics, compute_wait_saved_telemetry
+
+    perf = _extract_cache_and_perf_metrics(item, stats)
+    prompt_toks = int(getattr(item, "prompt_tokens", 0) or 0) if item is not None else 0
+    comp_toks = int(getattr(item, "completion_tokens", 0) or 0) if item is not None else 0
+    telem = compute_wait_saved_telemetry(
+        prompt_tokens=prompt_toks,
+        output_tokens=comp_toks,
+        cache_read_input_tokens=int(perf["cache_read"]),
+        cache_creation_input_tokens=int(perf["cache_create"]),
+        ttft_ms=ttft_ms,
+        total_ms=total_ms,
+        measured_prefill_tok_s=perf["prefill_tok_s"],
+        prefill_ms=perf["prefill_ms"],
+        tracker=tracker,
+        prefix_hash=ctx.get("prefix_hash"),
+        cache_breakpoints=int(ctx.get("cache_breakpoints", 0)),
+    )
+    headers: dict[str, str] = {
+        "X-FastSilicon-TTFT-Ms": f"{float(telem['ttft_ms']):.3f}",
+        "X-FastSilicon-Estimated-Prefill-Saved-Ms": f"{float(telem['estimated_prefill_saved_ms']):.3f}",
+        "X-FastSilicon-Cache-Read-Tokens": str(int(telem["cache_read_input_tokens"])),
+        "X-FastSilicon-Cache-Creation-Tokens": str(int(telem["cache_creation_input_tokens"])),
+    }
+    if telem.get("prefill_tok_s") is not None:
+        headers["X-FastSilicon-Prefill-Tok-S"] = f"{float(telem['prefill_tok_s']):.3f}"
+    if telem.get("canonical_prefix_hash"):
+        headers["X-FastSilicon-Prefix-Hash"] = str(telem["canonical_prefix_hash"])
+    return headers, int(telem["cache_read_input_tokens"])
 
 
 def _extra_key_value(value: Any) -> Any:
@@ -1266,6 +2209,9 @@ class OpenAIChatAdapter:
         max_batch_size: int = 128,
         default_whitespace_flexible: bool | None = True,
         extra_health: Callable[[Any], dict[str, Any]] | None = None,
+        prefix_disk_dir: str | Path | None = None,
+        prefix_disk_budget_mb: int = 2048,
+        include_agx_telemetry: bool = True,
     ) -> None:
         self.engine = engine
         self.model_name = model_name or getattr(engine, "model_name", "fast-chat")
@@ -1273,8 +2219,18 @@ class OpenAIChatAdapter:
         self.extra_key = extra_key
         self.default_whitespace_flexible = default_whitespace_flexible
         self._extra_health = extra_health
+        self.include_agx_telemetry: bool = bool(include_agx_telemetry)
+        self._prefix_disk_budget_mb: int = int(prefix_disk_budget_mb)
+        self._attached_prefix_disk_stores = attach_prefix_disk_store(
+            engine,
+            prefix_disk_dir,
+            prefix_disk_budget_mb=prefix_disk_budget_mb,
+        )
         self.batcher = ChatMicroBatcher(engine, coalesce_ms=coalesce_ms, max_batch_size=max_batch_size)
         self.last_stream_stats: dict[str, Any] | None = None
+        from .anthropic_api import PrefillRateTracker
+
+        self._prefill_tracker = PrefillRateTracker()
         if callable(getattr(engine, "generate_chat_stream", None)) and "generate_chat_stream" not in type(self).__dict__:
             self.generate_chat_stream = self._engine_generate_chat_stream  # type: ignore[method-assign]
 
@@ -1285,7 +2241,7 @@ class OpenAIChatAdapter:
             finally:
                 clear_mlx_arena(256)
 
-    def health_info(self) -> dict[str, Any]:
+    def health_info(self, *, include_agx: bool | None = None) -> dict[str, Any]:
         model_obj = getattr(self.engine, "model", None)
         payload: dict[str, Any] = {
             "status": "ok",
@@ -1300,6 +2256,14 @@ class OpenAIChatAdapter:
             payload["lm_head_mode"] = getattr(model_obj, "lm_head_mode")
         if self.last_stream_stats and "ttft_ms" in self.last_stream_stats:
             payload["last_ttft_ms"] = self.last_stream_stats["ttft_ms"]
+        prefix_disk = collect_prefix_disk_health(self)
+        if prefix_disk is not None:
+            payload["prefix_disk"] = prefix_disk
+        want_agx = self.include_agx_telemetry if include_agx is None else bool(include_agx)
+        if want_agx:
+            agx_snap = collect_agx_health_telemetry()
+            if agx_snap is not None:
+                payload["agx_telemetry"] = agx_snap
         if self._extra_health is not None:
             payload.update(self._extra_health(self.engine))
         return payload
@@ -1323,35 +2287,78 @@ class OpenAIChatAdapter:
             return 400, {"error": {"message": "`messages` must be a non-empty list", "type": "invalid_request_error"}}, False
 
         req_model = str(req.get("model") or model_name or self.model_name)
+        is_stream = bool(req.get("stream", False))
+        stream_fn = getattr(self, "generate_chat_stream", None) if is_stream else None
         kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
         kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
         kw.pop("batch_size", None)
         try:
             kw = self.prepare_chat_kwargs(req, kw)
+            eff_msgs, kw, ctx = _prepare_openai_chat_request(
+                self.engine,
+                req,
+                msgs,
+                kw,
+                is_stream=is_stream,
+                stream_fn=(getattr(self.engine, "generate_chat_stream", None) if is_stream else None),
+            )
         except ValueError as exc:
+            _set_openai_response_headers(None)
             return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}, False
-        if bool(req.get("stream", False)):
-            t0 = time.perf_counter()
+
+        _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="pre")
+        t0 = time.perf_counter()
+
+        if is_stream:
             sopts = req.get("stream_options") or {}
             include_usage = bool(sopts.get("include_usage", False))
-            stream_fn = getattr(self, "generate_chat_stream", None)
             if callable(stream_fn):
                 stats_box: dict[str, Any] = {}
                 self.last_stream_stats = stats_box
+                hdrs: dict[str, str] = {}
+                if ctx.get("prefix_hash"):
+                    hdrs["X-FastSilicon-Prefix-Hash"] = str(ctx["prefix_hash"])
+                _set_openai_response_headers(hdrs or None)
+
+                def _pinned_stream() -> Iterator[Any]:
+                    yielded = False
+                    try:
+                        for chunk in stream_fn(eff_msgs, **kw):
+                            yielded = True
+                            yield chunk
+                    finally:
+                        if yielded:
+                            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
+
                 return (
                     200,
                     iter_chat_sse_events(
                         req_model,
-                        stream_fn(msgs, **kw),
+                        _pinned_stream(),
                         include_usage=include_usage,
                         request_start_perf=t0,
                         stats_out=stats_box,
                     ),
                     True,
                 )
-            item, stats = self.batcher.submit(msgs, **kw)
+            item, stats = self.batcher.submit(eff_msgs, **kw)
+            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             stats_box = dict(stats)
             self.last_stream_stats = stats_box
+            raw_ttft = getattr(item, "ttft_ms", None)
+            ttft_ms = float(raw_ttft) if raw_ttft is not None else elapsed_ms
+            hdrs, cached_toks = _build_openai_telemetry_headers(
+                item,
+                stats_box,
+                ttft_ms=ttft_ms,
+                total_ms=elapsed_ms,
+                tracker=self._prefill_tracker,
+                ctx=ctx,
+            )
+            if cached_toks > 0:
+                stats_box.setdefault("cache_read_input_tokens", cached_toks)
+            _set_openai_response_headers(hdrs)
             return (
                 200,
                 iter_chat_sse_events(
@@ -1364,8 +2371,24 @@ class OpenAIChatAdapter:
                 True,
             )
 
-        item, stats = self.batcher.submit(msgs, **kw)
-        return 200, build_chat_completion(req_model, item, stats=stats, extra_key=self.extra_key), False
+        item, stats = self.batcher.submit(eff_msgs, **kw)
+        _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        raw_ttft = getattr(item, "ttft_ms", None)
+        ttft_ms = float(raw_ttft) if raw_ttft is not None else elapsed_ms
+        eff_stats = dict(stats) if isinstance(stats, Mapping) else {}
+        hdrs, cached_toks = _build_openai_telemetry_headers(
+            item,
+            eff_stats,
+            ttft_ms=ttft_ms,
+            total_ms=elapsed_ms,
+            tracker=self._prefill_tracker,
+            ctx=ctx,
+        )
+        if cached_toks > 0:
+            eff_stats.setdefault("cache_read_input_tokens", cached_toks)
+        _set_openai_response_headers(hdrs)
+        return 200, build_chat_completion(req_model, item, stats=eff_stats, extra_key=self.extra_key), False
 
     def handle_completion(
         self,
@@ -1391,17 +2414,31 @@ class OpenAIChatAdapter:
         return 200, build_text_completion(req_model, items, stats=stats, extra_key=self.extra_key), False
 
 
-def make_chat_handler(adapter: OpenAIChatAdapter, *, max_body_bytes: int = DEFAULT_MAX_BODY_BYTES):
-    """Build standalone OpenAI chat/completion HTTP handler from an `OpenAIChatAdapter`."""
+def make_chat_handler(
+    adapter: OpenAIChatAdapter,
+    *,
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    enable_anthropic: bool = True,
+):
+    """Build standalone OpenAI + Anthropic chat/completion HTTP handler from an `OpenAIChatAdapter`."""
 
     class ChatHandler(JsonHTTPHandler):
         pass
 
     ChatHandler.max_body_bytes = int(max_body_bytes)
+    _eng = getattr(adapter, "engine", None)
+    _has_lifecycle = bool(
+        _eng is not None and callable(getattr(_eng, "status", None)) and callable(getattr(_eng, "evict_now", None))
+    )
 
     def do_GET(self: JsonHTTPHandler) -> None:
         if self.path in ("/health", "/v1/health"):
-            self._send_json(200, adapter.health_info())
+            info = dict(adapter.health_info())
+            if _has_lifecycle:
+                info["lifecycle"] = _eng.status()
+            self._send_json(200, info)
+        elif _has_lifecycle and self.path == "/v1/lifecycle":
+            self._send_json(200, {"lifecycle": _eng.status()})
         elif self.path == "/v1/models":
             self._send_json(
                 200,
@@ -1420,29 +2457,48 @@ def make_chat_handler(adapter: OpenAIChatAdapter, *, max_body_bytes: int = DEFAU
             self._send_error(404, f"Not found: {self.path}")
 
     def do_POST(self: JsonHTTPHandler) -> None:
+        if _has_lifecycle and self.path == "/v1/lifecycle/evict":
+            body = self._read_optional_json_body()
+            if body is None:
+                return
+            evicted = bool(_eng.evict_now())
+            self._send_json(200, {"evicted": evicted, "lifecycle": _eng.status()})
+            return
         if self.path not in ("/v1/chat/completions", "/v1/completions", "/chat/completions", "/completions"):
             self._send_error(404, f"Not found: {self.path}")
             return
         req = self._read_json_body()
         if req is None:
             return
+        _set_openai_response_headers(None)
         try:
             if self.path.endswith("/chat/completions"):
                 status, payload, is_sse = adapter.handle_chat_completion(req)
             else:
                 status, payload, is_sse = adapter.handle_completion(req)
+            resp_headers = _pop_openai_response_headers()
 
             if is_sse and status == 200:
-                self._send_sse(payload)  # type: ignore[arg-type]
+                self._send_sse(payload, extra_headers=resp_headers)  # type: ignore[arg-type]
             else:
-                self._send_json(status, payload)  # type: ignore[arg-type]
+                self._send_json(status, payload, extra_headers=resp_headers)  # type: ignore[arg-type]
         except ValueError as exc:
+            _pop_openai_response_headers()
             self._send_error(400, str(exc))
         except Exception as exc:
+            _pop_openai_response_headers()
             self._send_error(500, str(exc), err_type="server_error")
+
+    def do_DELETE(self: JsonHTTPHandler) -> None:
+        dispatch_delete_session_http(self, adapter=adapter)
 
     ChatHandler.do_GET = do_GET  # type: ignore[method-assign]
     ChatHandler.do_POST = do_POST  # type: ignore[method-assign]
+    ChatHandler.do_DELETE = do_DELETE  # type: ignore[method-assign]
+    if enable_anthropic:
+        from .anthropic_api import attach_anthropic_routes
+
+        return attach_anthropic_routes(ChatHandler, adapter=adapter)
     return ChatHandler
 
 
@@ -1467,26 +2523,66 @@ def dispatch_chat_completion(
     kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
     eng_lock = lock if lock is not None else get_engine_lock(engine_or_adapter)
     stream = bool(req.get("stream", False))
+    stream_fn = getattr(engine_or_adapter, "generate_chat_stream", None) if stream else None
+    try:
+        eff_msgs, kw, ctx = _prepare_openai_chat_request(
+            engine_or_adapter,
+            req,
+            msgs,
+            kw,
+            is_stream=stream,
+            stream_fn=stream_fn,
+        )
+    except ValueError as exc:
+        _set_openai_response_headers(None)
+        return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}, False
+
+    _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="pre")
     if stream:
         t0 = time.perf_counter()
         sopts = req.get("stream_options") or {}
         include_usage = bool(sopts.get("include_usage", False))
-        stream_fn = getattr(engine_or_adapter, "generate_chat_stream", None)
         if callable(stream_fn):
+            hdrs: dict[str, str] = {}
+            if ctx.get("prefix_hash"):
+                hdrs["X-FastSilicon-Prefix-Hash"] = str(ctx["prefix_hash"])
+            _set_openai_response_headers(hdrs or None)
+
             def _locked_gen() -> Iterator[Any]:
+                yielded = False
                 with eng_lock:
                     try:
-                        yield from stream_fn(msgs, **kw)
+                        for chunk in stream_fn(eff_msgs, **kw):
+                            yielded = True
+                            yield chunk
                     finally:
+                        if yielded:
+                            _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="post")
                         clear_mlx_arena(256)
 
             return 200, iter_chat_sse_events(eff_model, _locked_gen(), include_usage=include_usage, request_start_perf=t0), True
 
     t0_batch = time.perf_counter()
     with eng_lock:
-        res = engine_or_adapter.generate_batch([msgs], **kw)
+        res = engine_or_adapter.generate_batch([eff_msgs], **kw)
+        _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="post")
         clear_mlx_arena(256)
+    elapsed_ms = (time.perf_counter() - t0_batch) * 1000.0
     item = res.items[0]
+    eff_stats = dict(getattr(res, "stats", {}) or {})
+    raw_ttft = getattr(item, "ttft_ms", None)
+    ttft_ms = float(raw_ttft) if raw_ttft is not None else elapsed_ms
+    hdrs, cached_toks = _build_openai_telemetry_headers(
+        item,
+        eff_stats,
+        ttft_ms=ttft_ms,
+        total_ms=elapsed_ms,
+        tracker=_get_fallback_prefill_tracker(),
+        ctx=ctx,
+    )
+    if cached_toks > 0:
+        eff_stats.setdefault("cache_read_input_tokens", cached_toks)
+    _set_openai_response_headers(hdrs)
     if stream:
         sopts = req.get("stream_options") or {}
         return (
@@ -1496,10 +2592,11 @@ def dispatch_chat_completion(
                 item,
                 include_usage=bool(sopts.get("include_usage", False)),
                 request_start_perf=t0_batch,
+                stats_out=eff_stats,
             ),
             True,
         )
-    return 200, build_chat_completion(eff_model, item, stats=res.stats, extra_key=extra_key), False
+    return 200, build_chat_completion(eff_model, item, stats=eff_stats, extra_key=extra_key), False
 
 
 def dispatch_completion(
@@ -1563,6 +2660,8 @@ def make_unified_handler(
     default_embedding_model: str | None = None,
     default_chat_model: str | None = None,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    enable_anthropic: bool = True,
+    include_agx_telemetry: bool = True,
 ):
     """Build an OpenAI-compatible HTTP handler routing embeddings and chat/completions on one port."""
     emb_map = dict(embedding_engines or {})
@@ -1572,6 +2671,15 @@ def make_unified_handler(
         mid: get_engine_lock(getattr(obj, "engine", obj))
         for mid, obj in chat_map.items()
     }
+    lifecycle_map: dict[str, Any] = {}
+    for mid, eng in emb_map.items():
+        lc = _has_lifecycle_api(eng)
+        if lc is not None:
+            lifecycle_map[mid] = lc
+    for mid, obj in chat_map.items():
+        lc = _has_lifecycle_api(obj)
+        if lc is not None:
+            lifecycle_map[mid] = lc
 
     class UnifiedHandler(JsonHTTPHandler):
         pass
@@ -1580,25 +2688,46 @@ def make_unified_handler(
 
     def do_GET(self: JsonHTTPHandler) -> None:
         if self.path in ("/health", "/v1/health"):
-            emb_info = {mid: embedding_health_payload(eng, mid) for mid, eng in emb_map.items()}
+            emb_info: dict[str, Any] = {}
+            for mid, eng in emb_map.items():
+                info_e = dict(embedding_health_payload(eng, mid, include_agx_telemetry=False))
+                if mid in lifecycle_map:
+                    info_e["lifecycle"] = lifecycle_map[mid].status()
+                emb_info[mid] = info_e
             chat_info: dict[str, Any] = {}
             for mid, obj in chat_map.items():
                 if hasattr(obj, "health_info"):
-                    chat_info[mid] = obj.health_info()
+                    if accepts_kwarg(obj.health_info, "include_agx"):
+                        info_c = dict(obj.health_info(include_agx=False))
+                    else:
+                        info_c = dict(obj.health_info())
                 else:
-                    chat_info[mid] = {
+                    info_c = {
                         "status": "ok",
                         "model": mid,
                         "ane": bool(getattr(obj, "ane_available", False)),
                         "default_mode": getattr(obj, "default_mode", "auto"),
                     }
+                    prefix_disk = collect_prefix_disk_health(obj)
+                    if prefix_disk is not None:
+                        info_c["prefix_disk"] = prefix_disk
+                if mid in lifecycle_map:
+                    info_c["lifecycle"] = lifecycle_map[mid].status()
+                chat_info[mid] = info_c
+            health_payload: dict[str, Any] = {
+                "status": "ok",
+                "embedding_models": emb_info,
+                "chat_models": chat_info,
+            }
+            if include_agx_telemetry:
+                agx_snap = collect_agx_health_telemetry()
+                if agx_snap is not None:
+                    health_payload["agx_telemetry"] = agx_snap
+            self._send_json(200, health_payload)
+        elif lifecycle_map and self.path == "/v1/lifecycle":
             self._send_json(
                 200,
-                {
-                    "status": "ok",
-                    "embedding_models": emb_info,
-                    "chat_models": chat_info,
-                },
+                {"models": {mid: eng.status() for mid, eng in lifecycle_map.items()}},
             )
         elif self.path == "/v1/models":
             data = [
@@ -1621,10 +2750,44 @@ def make_unified_handler(
             self._send_error(404, f"Not found: {self.path}")
 
     def do_POST(self: JsonHTTPHandler) -> None:
+        if lifecycle_map and self.path == "/v1/lifecycle/evict":
+            body = self._read_optional_json_body()
+            if body is None:
+                return
+            target_mid = body.get("model")
+            if target_mid is not None:
+                mid_str = str(target_mid)
+                if mid_str not in lifecycle_map:
+                    self._send_error(404, f"Lifecycle-managed model `{mid_str}` not found")
+                    return
+                evicted_map = {mid_str: bool(lifecycle_map[mid_str].evict_now())}
+            else:
+                evicted_map = {mid: bool(eng.evict_now()) for mid, eng in lifecycle_map.items()}
+            self._send_json(
+                200,
+                {
+                    "evicted": evicted_map,
+                    "models": {mid: eng.status() for mid, eng in lifecycle_map.items()},
+                },
+            )
+            return
+
+        if self.path not in (
+            "/v1/embeddings",
+            "/embeddings",
+            "/v1/chat/completions",
+            "/chat/completions",
+            "/v1/completions",
+            "/completions",
+        ):
+            self._send_error(404, f"Not found: {self.path}")
+            return
+
         req = self._read_json_body()
         if req is None:
             return
         req_model = req.get("model")
+        _set_openai_response_headers(None)
         try:
             if self.path in ("/v1/embeddings", "/embeddings"):
                 mid, eng, err = _resolve_route_target(emb_map, default_embedding_model, req_model, "embedding")
@@ -1643,10 +2806,11 @@ def make_unified_handler(
                     return
                 assert mid is not None
                 status, payload, is_sse = dispatch_chat_completion(obj, req, model_name=mid, lock=chat_locks[mid])
+                resp_headers = _pop_openai_response_headers()
                 if is_sse and status == 200:
-                    self._send_sse(payload)  # type: ignore[arg-type]
+                    self._send_sse(payload, extra_headers=resp_headers)  # type: ignore[arg-type]
                 else:
-                    self._send_json(status, payload)  # type: ignore[arg-type]
+                    self._send_json(status, payload, extra_headers=resp_headers)  # type: ignore[arg-type]
                 return
 
             if self.path in ("/v1/completions", "/completions"):
@@ -1664,12 +2828,26 @@ def make_unified_handler(
 
             self._send_error(404, f"Not found: {self.path}")
         except ValueError as exc:
+            _pop_openai_response_headers()
             self._send_error(400, str(exc))
         except Exception as exc:
+            _pop_openai_response_headers()
             self._send_error(500, str(exc), err_type="server_error")
+
+    def do_DELETE(self: JsonHTTPHandler) -> None:
+        dispatch_delete_session_http(self, chat_engines=chat_map)
 
     UnifiedHandler.do_GET = do_GET  # type: ignore[method-assign]
     UnifiedHandler.do_POST = do_POST  # type: ignore[method-assign]
+    UnifiedHandler.do_DELETE = do_DELETE  # type: ignore[method-assign]
+    if enable_anthropic and chat_map:
+        from .anthropic_api import attach_anthropic_routes
+
+        return attach_anthropic_routes(
+            UnifiedHandler,
+            chat_engines=chat_map,
+            default_chat_model=default_chat_model,
+        )
     return UnifiedHandler
 
 
@@ -1687,16 +2865,28 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
         port: int = 8080,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         mlx_cache_limit_mb: int | None = 512,
-        use_wired_limit: bool = False,
+        use_wired_limit: bool | None = None,
+        prefix_disk_dir: str | Path | None = None,
+        prefix_disk_budget_mb: int = 2048,
+        include_agx_telemetry: bool = True,
     ) -> None:
         self.embedding_engines = dict(embedding_engines or {})
         self.chat_engines = dict(chat_engines or {})
+        if prefix_disk_dir is not None:
+            for mid, obj in self.chat_engines.items():
+                attach_prefix_disk_store(
+                    obj,
+                    prefix_disk_dir,
+                    prefix_disk_budget_mb=prefix_disk_budget_mb,
+                    model_subdir=mid,
+                )
         handler_cls = make_unified_handler(
             embedding_engines=self.embedding_engines,
             chat_engines=self.chat_engines,
             default_embedding_model=default_embedding_model,
             default_chat_model=default_chat_model,
             max_body_bytes=max_body_bytes,
+            include_agx_telemetry=include_agx_telemetry,
         )
         super().__init__(
             handler_cls,
@@ -1715,10 +2905,15 @@ __all__ = [
     "ManagedHTTPServer",
     "OpenAIChatAdapter",
     "UnifiedOpenAIServer",
+    "attach_prefix_disk_store",
     "build_chat_completion",
     "build_text_completion",
+    "canonicalize_openai_tools",
+    "collect_agx_health_telemetry",
+    "collect_prefix_disk_health",
     "dispatch_chat_completion",
     "dispatch_completion",
+    "dispatch_delete_session_http",
     "embedding_health_payload",
     "extract_json_schema",
     "extract_request_param",
@@ -1728,6 +2923,8 @@ __all__ = [
     "make_chat_handler",
     "make_embedding_handler",
     "make_unified_handler",
+    "release_engine_session",
+    "resolve_server_wired_limit_bytes",
     "run_embedding_request",
     "schema_cache_key",
 ]

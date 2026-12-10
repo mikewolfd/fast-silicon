@@ -33,6 +33,7 @@ vision = [
 
 [project.scripts]
 fast-silicon-hw-check = "fast_shared.hw_check:main"
+fast-silicon-bench = "fast_shared.hw_bench_cli:main"
 fast-silicon-probe = "fast_shared.roofline:main_probe"
 fast-silicon-audit = "fast_shared.roofline:main_audit"
 fast-bench-check = "fast_shared.bench:main"

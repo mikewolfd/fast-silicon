@@ -103,6 +103,7 @@ from .quiescence import (
     BurdenThresholds,
     QuiescenceReport,
     assess_host_burden,
+    format_contender_summary,
     scan_quiescence,
 )
 from .telemetry import (
@@ -1779,15 +1780,7 @@ class WorkerAgent:
             except (TypeError, ValueError):
                 swap_free_mib = None
 
-        ext_contender_summary: str | None = None
-        if assessment.quiescence.contenders:
-            parts = [
-                f"{c.category}(pid={c.pid},{c.cpu_pct:.0f}%)"
-                for c in assessment.quiescence.contenders[:4]
-            ]
-            if len(assessment.quiescence.contenders) > 4:
-                parts.append(f"+{len(assessment.quiescence.contenders) - 4}")
-            ext_contender_summary = ",".join(parts)
+        ext_contender_summary = format_contender_summary(assessment.quiescence.contenders)
 
         return NodeTelemetry(
             burden_state=state_val,

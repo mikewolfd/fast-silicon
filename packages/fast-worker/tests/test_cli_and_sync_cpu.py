@@ -3527,5 +3527,52 @@ def test_install_service_launchd_lan_privacy_warning_fs_jnfe(
         assert "Local Network Privacy" not in capsys.readouterr().err
 
 
+def test_status_why_surfaces_mediaanalysisd_and_os_daemon_notice_fs_fvof() -> None:
+    """fs-fvof: status --why shows mediaanalysisd basename and explicit OS-daemon operator notice."""
+    from fast_worker import cli
+    from fast_worker.models import NodeCapabilities, NodeRecord, NodeTelemetry
+    from fast_worker.protocol import ClusterStatus
+
+    st_os_daemon = ClusterStatus(
+        nodes=[
+            NodeRecord(
+                node_id="m4-pro",
+                caps=NodeCapabilities(os="darwin", arch="arm64", chip_family="m4", mem_gb=48.0),
+                telemetry=NodeTelemetry(
+                    external_contenders=1,
+                    external_contender_summary="os_indexing_or_backup:mediaanalysisd(pid=43666,171%)",
+                ),
+            )
+        ],
+        queues=[],
+        jobs=[],
+        rankings=[],
+    )
+    rendered = cli._format_status_text(st_os_daemon, include_why=True)
+    assert "os_indexing_or_backup:mediaanalysisd(pid=43666,171%)" in rendered
+    assert "note=os_background_daemon_blocking_strict_bench" in rendered
+    assert "tune <job_id> --quiesce soft" in rendered
+
+    st_compute = ClusterStatus(
+        nodes=[
+            NodeRecord(
+                node_id="m4-pro",
+                caps=NodeCapabilities(os="darwin", arch="arm64", chip_family="m4", mem_gb=48.0),
+                telemetry=NodeTelemetry(
+                    external_contenders=1,
+                    external_contender_summary="compute_worker:python3.13(pid=27533,19%)",
+                ),
+            )
+        ],
+        queues=[],
+        jobs=[],
+        rankings=[],
+    )
+    rendered_compute = cli._format_status_text(st_compute, include_why=True)
+    assert "compute_worker:python3.13(pid=27533,19%)" in rendered_compute
+    assert "os_background_daemon_blocking_strict_bench" not in rendered_compute
+
+
+
 
 

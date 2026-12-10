@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import errno
 import os
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -61,6 +62,11 @@ _OS_INDEXING_OR_BACKUP_BINS = frozenset(
         "mdworker",
         "mdworker_shared",
         "backupd",
+        "mediaanalysisd",
+        "photoanalysisd",
+        "photolibraryd",
+        "corespotlightd",
+        "spotlightknowledged",
     }
 )
 
@@ -345,6 +351,43 @@ def _extract_cmd_base(command: str) -> str:
     return os.path.basename(first).lower()
 
 
+_CONTENDER_BASE_UNSAFE_RE = re.compile(r"[^a-z0-9._+-]+")
+
+
+def sanitize_contender_basename(command: str) -> str | None:
+    """Return a PII-free, path-free sanitized executable basename for operator telemetry."""
+    raw = _extract_cmd_base(command)
+    if not raw:
+        return None
+    leaf = raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].strip().lower()
+    cleaned = _CONTENDER_BASE_UNSAFE_RE.sub("_", leaf).strip("_.-+")
+    if not cleaned or cleaned in (".", ".."):
+        return None
+    return cleaned[:32].rstrip("_.-+") or None
+
+
+def format_contender_summary(
+    contenders: Sequence[ContenderProcess],
+    *,
+    max_items: int = 4,
+) -> str | None:
+    """Format a compact PII-free contender summary including sanitized process basenames."""
+    if not contenders:
+        return None
+    parts: list[str] = []
+    limit = max(1, int(max_items))
+    for contender in contenders[:limit]:
+        base = sanitize_contender_basename(contender.command)
+        if base and base not in (contender.category, contender.category.replace("_", "")):
+            label = f"{contender.category}:{base}"
+        else:
+            label = contender.category
+        parts.append(f"{label}(pid={contender.pid},{contender.cpu_pct:.0f}%)")
+    if len(contenders) > limit:
+        parts.append(f"+{len(contenders) - limit}")
+    return ",".join(parts)
+
+
 def classify_contender_process(proc: ProcessInfo) -> str | None:
     """Classify a single ``ProcessInfo`` under Row-61 thresholds into a PII-free category.
 
@@ -381,8 +424,13 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
     if cmd_base == "windowserver" and cpu >= 15.0:
         return "window_server"
 
-    # 3. OS indexing / backup (mds/mdworker/backupd >= 5.0%)
-    if cmd_base in _OS_INDEXING_OR_BACKUP_BINS and cpu >= 5.0:
+    # 3. OS indexing / backup / media analysis (mds/mdworker/backupd/mediaanalysisd/photoanalysisd >= 5.0%)
+    is_os_indexing = (
+        cmd_base in _OS_INDEXING_OR_BACKUP_BINS
+        or "/mediaanalysis.framework/" in low
+        or "/photoanalysis.framework/" in low
+    )
+    if is_os_indexing and cpu >= 5.0:
         return "os_indexing_or_backup"
 
     # 4. Compiler / shader toolchain (>= 10.0%)
