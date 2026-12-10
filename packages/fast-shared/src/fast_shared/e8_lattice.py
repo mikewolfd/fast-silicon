@@ -5070,7 +5070,8 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
         header_src = _SPARSE_HEADER
         kname_mid = ""
 
-    merge_m1_into_bn = False
+    merge_m1_into_bn = (b_tile > 2) and (not cl1152) and (compand_mode == "none")
+    compact_h4_m1 = (b_tile == 2) and (not cl1152) and (compand_mode == "none")
     if b_tile == 1:
         multi_section = ""
     elif b_tile == 2:
@@ -5114,10 +5115,22 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
         ["        y_ptr[row0] = static_cast<T>(acc0);"]
         + [f"        if (row0 + {r}u < N) y_ptr[row0 + {r}u] = static_cast<T>(acc{r});" for r in range(1, rn)]
     )
-    m1_section = (
-        ""
-        if merge_m1_into_bn
-        else f"""if (t_len == 1u) {{
+    if merge_m1_into_bn:
+        m1_section = ""
+    elif compact_h4_m1:
+        m1_h4 = _emit_sparse_multi_token_block(
+            1,
+            cl1152=False,
+            bits=bits,
+            compand_mode="none",
+            use_explicit_lhs=use_explicit_lhs,
+            red=red,
+            exact_len=True,
+            rn=rn,
+        )
+        m1_section = f"if (t_len == 1u) {{\n{m1_h4}\n    return;\n}}\n"
+    else:
+        m1_section = f"""if (t_len == 1u) {{
     uint tok = {tok_m1_expr};
     auto x_ptr = x + (size_t)tok * K;
     float {m1_acc_decl};
@@ -5133,7 +5146,6 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
     return;
 }}
 """
-    )
 
     src = f"""
 constexpr uint K_LANES = {k_lanes}u;

@@ -142,7 +142,11 @@ def test_e8_sparse_grouped_msl_zero_const_device_and_empty_tile_guard(
         else:
             assert "decode_e8_16b_h4_grp(" in src
             assert "dot_e8_h4_exact_grp(" in src
-        assert "if (t_len == 1u)" in src
+        if cl1152 or compand_mode != "none" or b_tile == 2:
+            assert "if (t_len == 1u)" in src
+        else:
+            assert "if (t_len == 1u)" not in src
+            assert "if (t_len > 1u)" in src
 
 
 def test_sparse_grouped_rn_matches_kernel_layout() -> None:
