@@ -1171,11 +1171,16 @@ def test_bool_args_moe_k_cap_chat_thinking_and_engine_false_precedence_p1_4_p1_5
     model = _ScriptedMtpTargetModel(
         vocab_size=tok.mapped_vocab_size, eos_id=tok.eos_token_id, schedule=[10, 11, tok.eos_token_id]
     )
-    # P1-4: _MtpDraftTracker bool rejection
-    with pytest.raises(ValueError, match="bool"):
-        _MtpDraftTracker(model, True)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="bool"):
-        _MtpDraftTracker(model, 32, max_pending_catchup=True)  # type: ignore[arg-type]
+    # P1-4 + R2 P2-2: _MtpDraftTracker & FastQwen4Engine reject bool and np.bool_
+    for bad_bool in (True, np.bool_(True), False, np.bool_(False)):
+        with pytest.raises(ValueError, match="bool"):
+            _MtpDraftTracker(model, bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="bool"):
+            _MtpDraftTracker(model, 32, max_pending_catchup=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="session_drafter_max_bytes"):
+            FastQwen4Engine(model=model, tokenizer=tok, session_drafter_max_bytes=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_drafter_sessions"):
+            FastQwen4Engine(model=model, tokenizer=tok, max_drafter_sessions=bad_bool)  # type: ignore[arg-type]
 
     # P1-5 + P2-5: engine suffix_cascade=False honored even with session_id (overridden only by explicit True)
     with FastQwen4Engine(
@@ -1220,10 +1225,14 @@ def test_bool_args_moe_k_cap_chat_thinking_and_engine_false_precedence_p1_4_p1_5
         )
         for bad_kw in (
             {"draft_k": True},
+            {"draft_k": np.bool_(True)},
             {"draft_k": 2, "suffix_max_draft_k": True},
+            {"draft_k": 2, "suffix_max_draft_k": np.bool_(True)},
             {"draft_k": 2, "suffix_max_draft_k": 4},  # > MOE_SUFFIX_MAX_DRAFT_K == 3!
             {"draft_k": 2, "cascade_hysteresis_k0": True},
+            {"draft_k": 2, "cascade_hysteresis_k0": np.bool_(True)},
             {"draft_k": 2, "max_pending_catchup": True},
+            {"draft_k": 2, "max_pending_catchup": np.bool_(True)},
         ):
             with pytest.raises(ValueError):
                 run_decode_mtp(eng_off, st, mtp_tracker=tr, **bad_kw)  # type: ignore[arg-type]
@@ -1290,4 +1299,339 @@ def test_short_max_tokens_0_1_2_and_mid_draft_stop_ids_parity_p2_6(
         assert casc_stop.token_ids == base_stop.token_ids
         assert casc_stop.finish_reason == base_stop.finish_reason == "stop"
         assert eng.last_mtp_stats["suffix_rounds"] >= 1
+
+
+def test_active_stream_blocks_all_locked_entrypoints_r2_p1_1(
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """R2 P1-1 (+ P2-1): paused `generate_chat_stream` blocks ALL locked inference/lifecycle entrypoints."""
+    from PIL import Image
+
+    tok = Qwen4Tokenizer(toy_dir)
+    body = "ab" * 12
+    prose_ids = tok.encode(body) + [tok.eos_token_id]
+    model = _ScriptedMtpTargetModel(
+        vocab_size=tok.mapped_vocab_size, eos_id=tok.eos_token_id, schedule=prose_ids
+    )
+    img1 = Image.new("RGB", (16, 16), color=(10, 20, 30))
+    img2 = Image.new("RGB", (16, 16), color=(40, 50, 60))
+
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=4096, suffix_cascade=True
+    ) as eng:
+        g1 = eng.generate_chat_stream(
+            [{"role": "user", "content": body}],
+            max_tokens=40,
+            speculative=True,
+            suffix_cascade=True,
+            loop_abort=False,
+        )
+        try:
+            _ = next(g1)
+            snap_stats = dict(eng.last_mtp_stats or {})
+            with pytest.raises(RuntimeError, match="Cannot call chat while a generate_chat_stream is active"):
+                eng.chat(
+                    [{"role": "user", "content": "hi"}],
+                    enable_thinking=True,
+                    max_tokens=8,
+                )
+            with pytest.raises(
+                RuntimeError,
+                match="Cannot call ocr_images_batch while a generate_chat_stream is active",
+            ):
+                eng.ocr_images_batch([img1, img2], max_tokens=4)
+            with pytest.raises(
+                RuntimeError,
+                match="Cannot call generate_vlm while a generate_chat_stream is active",
+            ):
+                eng.generate_vlm(img1, max_tokens=4)
+            with pytest.raises(
+                RuntimeError,
+                match="Cannot call generate_batch while a generate_chat_stream is active",
+            ):
+                eng.generate_batch([[{"role": "user", "content": "hi"}]], max_tokens=4)
+            with pytest.raises(
+                RuntimeError,
+                match="Cannot call first_token_logits while a generate_chat_stream is active",
+            ):
+                eng.first_token_logits(["hi"])
+            with pytest.raises(
+                RuntimeError,
+                match="Cannot call clear_session_drafters while a generate_chat_stream is active",
+            ):
+                eng.clear_session_drafters()
+            with pytest.raises(
+                RuntimeError,
+                match="Cannot call close while a generate_chat_stream is active",
+            ):
+                eng.close()
+
+            # Engine state remained completely intact across every rejected re-entry.
+            assert eng._closed is False
+            assert eng.model is model
+            assert dict(eng.last_mtp_stats or {}) == snap_stats
+        finally:
+            g1.close()
+
+        assert eng._active_stream is False
+        assert eng.clear_session_drafters() == 0
+
+
+def test_mtp_tracker_atomic_rollback_flush_begin_enqueue_and_ff_prefix_r2_p1_2(
+    tmp_path: Path,
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """R2 P1-2 & P2-3: atomic rollback across `flush_pending`, `begin_round`, `enqueue_committed_pairs`, and `ff_prefix_flushes`."""
+    tok = Qwen4Tokenizer(toy_dir)
+    cfg = _g128_cfg(vocab_size=tok.mapped_vocab_size, with_ple=False)
+    model = _build_quantized_ple_model(tmp_path, cfg, seed=59, load_mtp=True)
+    h_dim = cfg.hc_count * cfg.hidden_size
+    seed_s = mx.ones((1, 1, h_dim), dtype=mx.bfloat16)
+    tgt_s = mx.ones((1, 4, h_dim), dtype=mx.bfloat16)
+
+    class _FailMtp:
+        def __init__(self, inner, fail_on_call: int):
+            self._inner = inner
+            self._fail_on = fail_on_call
+            self.calls = 0
+
+        def make_cache(self, *a, **kw):
+            return self._inner.make_cache(*a, **kw)
+
+        def __call__(self, emb, h_streams, *, cache=None, position_ids=None):
+            self.calls += 1
+            out = self._inner(emb, h_streams, cache=cache, position_ids=position_ids)
+            if self.calls == self._fail_on:
+                raise RuntimeError(f"mtp boom call={self.calls}")
+            return out
+
+    # A. P2-3: `enqueue_committed_pairs` rejects max_pending <= 0 and bool/np.bool_
+    tr_val = _MtpDraftTracker(model, 64, max_pending_catchup=8)
+    for bad_mp in (0, -1, True, False, np.bool_(True), np.bool_(False)):
+        with pytest.raises(ValueError):
+            tr_val.enqueue_committed_pairs([5, 6], seed_s, tgt_s, 3, max_pending=bad_mp)  # type: ignore[arg-type]
+
+    # B. `flush_pending` rolls back cache offsets, pending_pairs, and counters when model.mtp raises mid-step
+    tr_f = _MtpDraftTracker(model, 64, max_pending_catchup=8)
+    tr_f.enqueue_committed_pairs([5, 6], seed_s, tgt_s, 3, max_pending=8)
+    assert len(tr_f.pending_pairs) == 2
+    orig_mtp = model.mtp
+    pre_off = int(tr_f.cache.offsets[0])
+    pre_pending = list(tr_f.pending_pairs)
+    try:
+        for async_flag in (False, True):
+            model.mtp = _FailMtp(orig_mtp, fail_on_call=1)  # type: ignore[assignment]
+            with pytest.raises(RuntimeError, match="mtp boom call=1"):
+                tr_f.flush_pending(async_eval=async_flag)
+            assert int(tr_f.cache.offsets[0]) == pre_off
+            assert tr_f.pending_pairs == pre_pending
+            assert tr_f.catchup_calls == 0
+            assert tr_f.catchup_tokens == 0
+
+        # C. `begin_round` rolls back cache offsets, pending_pairs, counters, and clears saved snapshot
+        model.mtp = _FailMtp(orig_mtp, fail_on_call=1)  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="mtp boom call=1"):
+            tr_f.begin_round()
+        assert int(tr_f.cache.offsets[0]) == pre_off
+        assert tr_f.pending_pairs == pre_pending
+        assert tr_f.catchup_calls == 0
+        assert tr_f.catchup_tokens == 0
+        assert tr_f._saved_phys is None
+        assert tr_f._saved_pending is None
+
+        # D. `enqueue_committed_pairs` rolls back ALL state (including earlier successful auto-flush)
+        #    when a 2nd auto-flush inside the same call fails mid-step!
+        tr_e = _MtpDraftTracker(model, 64, max_pending_catchup=2)
+        tr_e.enqueue_committed_pairs([5], seed_s, tgt_s, 3, max_pending=2)
+        assert len(tr_e.pending_pairs) == 1
+        assert int(tr_e.cache.offsets[0]) == 0
+        assert tr_e.auto_flushes == 0
+        # 1st auto-flush flushes `[5]` (succeeds, cache offset -> 1, auto_flushes -> 1),
+        # then appending `[6, 7]` hits limit=2 and triggers 2nd auto-flush -> booms after offset -> 3!
+        model.mtp = _FailMtp(orig_mtp, fail_on_call=2)  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="mtp boom call=2"):
+            tr_e.enqueue_committed_pairs([6, 7, 8], seed_s, tgt_s, 4, max_pending=2)
+        assert int(tr_e.cache.offsets[0]) == 0
+        assert [p[0] for p in tr_e.pending_pairs] == [5]
+        assert tr_e.catchup_calls == 0
+        assert tr_e.catchup_tokens == 0
+        assert tr_e.auto_flushes == 0
+    finally:
+        model.mtp = orig_mtp
+
+    # E. End-to-end `run_decode_mtp` rollback on mid-step `begin_round` boom (unconstrained + constrained)
+    #    AND `ff_prefix_flushes` boom keeping target `tx_pre` and `tracker` atomic!
+    with FastQwen4Engine(model=model, tokenizer=tok, prefill_chunk_size=4096) as eng:
+        prompt = [5, 6, 7, 8]
+        # E1: Unconstrained `begin_round` boom inside round 1 (with 2 pending pairs from a suffix streak)
+        c_u = eng._make_b1_cache(64)
+        tr_u = _MtpDraftTracker(model, 64)
+        last_u = eng._prefill_with_streams(prompt, c_u, tr_u)
+        tr_u.enqueue_committed_pairs([5, 6], last_u.reshape(1, 1, -1), tgt_s, len(prompt), max_pending=8)
+        pre_tgt_off_u = [int(lc.offsets[0]) for lc in c_u.layers if isinstance(lc, BatchQSAKVCache)]
+        pre_mtp_off_u = int(tr_u.cache.offsets[0])
+        pre_pend_u = list(tr_u.pending_pairs)
+        assert len(pre_pend_u) == 2
+        st_u = Qwen4B1State(
+            doc_index=0,
+            phase="answer",
+            cache=c_u,
+            next_position=len(prompt),
+            last_streams=last_u,
+            context_ids=tuple(prompt),
+            output_ids=(),
+            remaining_tokens=8,
+            grammar=None,
+            matcher=None,
+            rng=np.random.default_rng(0),
+            temperature=0.0,
+            top_p=1.0,
+            stop_ids=frozenset(),
+            loop_abort=False,
+            telemetry=None,
+        )
+        try:
+            model.mtp = _FailMtp(orig_mtp, fail_on_call=1)  # type: ignore[assignment]
+            with pytest.raises(RuntimeError, match="mtp boom call=1"):
+                run_decode_mtp(eng, st_u, draft_k=2, mtp_tracker=tr_u)
+        finally:
+            model.mtp = orig_mtp
+        assert [int(lc.offsets[0]) for lc in c_u.layers if isinstance(lc, BatchQSAKVCache)] == pre_tgt_off_u
+        assert int(tr_u.cache.offsets[0]) == pre_mtp_off_u
+        assert len(tr_u.pending_pairs) == len(pre_pend_u)
+        assert tr_u._saved_phys is None
+
+        # E2: Constrained `begin_round` boom leaves target cache, tracker, AND matcher rolled back
+        schema = {
+            "type": "object",
+            "properties": {"a": {"type": "integer"}, "long_key": {"type": "integer"}},
+            "required": ["a", "long_key"],
+            "additionalProperties": False,
+        }
+        helper = Qwen4GrammarHelper(tok, schema, eng.new_to_old)
+        matcher_c = helper.new_matcher()
+        p_c = prompt + list(helper.upfront_ff)
+        c_c = eng._make_b1_cache(80)
+        tr_c = _MtpDraftTracker(model, 80)
+        last_c = eng._prefill_with_streams(p_c, c_c, tr_c)
+        tr_c.enqueue_committed_pairs([5, 6], last_c.reshape(1, 1, -1), tgt_s, len(p_c), max_pending=8)
+        pre_tgt_off_c = [int(lc.offsets[0]) for lc in c_c.layers if isinstance(lc, BatchQSAKVCache)]
+        pre_mtp_off_c = int(tr_c.cache.offsets[0])
+        pre_pend_c = list(tr_c.pending_pairs)
+        assert len(pre_pend_c) == 2
+        m_ref = helper.new_matcher()
+        mixed_0 = model.hyper_connection_mixer(last_c.reshape(1, 1, -1), exact=True)[:, 0, :]
+        anc0, _ = eng._choose(
+            mixed_0[0],
+            list(helper.upfront_ff),
+            helper,
+            m_ref,
+            temperature=0.0,
+            top_p=1.0,
+            rng=np.random.default_rng(0),
+            telemetry=False,
+        )
+        m_ref.consume_token(anc0)
+        ref_mask = helper.active_valid_mask(m_ref).copy()
+        st_c = Qwen4B1State(
+            doc_index=0,
+            phase="answer",
+            cache=c_c,
+            next_position=len(p_c),
+            last_streams=last_c,
+            context_ids=tuple(p_c),
+            output_ids=tuple(helper.upfront_ff),
+            remaining_tokens=8,
+            grammar=helper,
+            matcher=matcher_c,
+            rng=np.random.default_rng(0),
+            temperature=0.0,
+            top_p=1.0,
+            stop_ids=frozenset((helper.eos_token_id,)),
+            loop_abort=False,
+            telemetry=None,
+        )
+        try:
+            model.mtp = _FailMtp(orig_mtp, fail_on_call=1)  # type: ignore[assignment]
+            with pytest.raises(RuntimeError, match="mtp boom call=1"):
+                run_decode_mtp(eng, st_c, draft_k=2, mtp_tracker=tr_c)
+        finally:
+            model.mtp = orig_mtp
+        assert [int(lc.offsets[0]) for lc in c_c.layers if isinstance(lc, BatchQSAKVCache)] == pre_tgt_off_c
+        assert int(tr_c.cache.offsets[0]) == pre_mtp_off_c
+        assert len(tr_c.pending_pairs) == len(pre_pend_c)
+        np.testing.assert_array_equal(helper.active_valid_mask(matcher_c), ref_mask)
+
+        # E3: `ff_prefix_flushes` boom in `enqueue_committed_pairs` rolls back `tx_pre` atomically
+        #     so target cache and MTP tracker never diverge!
+        long_schema = {
+            "type": "object",
+            "properties": {
+                "a": {"type": "integer"},
+                "very_long_forced_field_name": {"type": "integer"},
+            },
+            "required": ["a", "very_long_forced_field_name"],
+            "additionalProperties": False,
+        }
+        helper_long = Qwen4GrammarHelper(tok, long_schema, eng.new_to_old)
+        m_long = helper_long.new_matcher()
+        digit_tok = int(tok.encode("1", allow_special=False)[0])
+        comma_tok = int(tok.encode(",", allow_special=False)[0])
+        assert m_long.consume_token(digit_tok)
+        m_probe = m_long.deep_copy()
+        assert m_probe.consume_token(comma_tok)
+        ff_span = list(m_probe.compute_ff_tokens())
+        assert len(ff_span) >= 5
+        s_model = _ScriptedMtpTargetModel(
+            vocab_size=tok.mapped_vocab_size,
+            eos_id=tok.eos_token_id,
+            schedule=[digit_tok, comma_tok, digit_tok, tok.eos_token_id],
+            mtp_predict_fn=lambda _pos, _tok: digit_tok,
+        )
+        with FastQwen4Engine(model=s_model, tokenizer=tok, prefill_chunk_size=4096) as s_eng:
+            c_s = s_eng._make_b1_cache(128)
+            tr_s = _MtpDraftTracker(s_model, 128, max_pending_catchup=8)
+            p_s = prompt + list(helper_long.upfront_ff)
+            last_s = s_eng._prefill_with_streams(p_s, c_s, tr_s)
+            m_s = helper_long.new_matcher()
+            st_s = Qwen4B1State(
+                doc_index=0,
+                phase="answer",
+                cache=c_s,
+                next_position=len(p_s),
+                last_streams=last_s,
+                context_ids=tuple(p_s),
+                output_ids=tuple(helper_long.upfront_ff),
+                remaining_tokens=64,
+                grammar=helper_long,
+                matcher=m_s,
+                rng=np.random.default_rng(0),
+                temperature=0.0,
+                top_p=1.0,
+                stop_ids=frozenset((helper_long.eos_token_id,)),
+                loop_abort=False,
+                telemetry=None,
+            )
+            orig_enq = tr_s.enqueue_committed_pairs
+            captured_pre_tgt_off: list[int] = []
+
+            def _boom_ff_enqueue(*args, **kwargs):
+                captured_pre_tgt_off.extend(
+                    int(lc.offsets[0]) for lc in c_s.layers if isinstance(lc, BatchQSAKVCache)
+                )
+                raise RuntimeError("ff prefix enqueue boom")
+
+            tr_s.enqueue_committed_pairs = _boom_ff_enqueue  # type: ignore[method-assign]
+            try:
+                with pytest.raises(RuntimeError, match="ff prefix enqueue boom"):
+                    run_decode_mtp(s_eng, st_s, draft_k=2, mtp_tracker=tr_s, ff_splice=True)
+            finally:
+                tr_s.enqueue_committed_pairs = orig_enq  # type: ignore[method-assign]
+            # Target cache must have rolled back `tx_pre` (`c_len` columns!) rather than keeping it committed!
+            assert captured_pre_tgt_off, "Expected ff_prefix_flushes to invoke enqueue_committed_pairs"
+            post_tgt_off = [
+                int(lc.offsets[0]) for lc in c_s.layers if isinstance(lc, BatchQSAKVCache)
+            ]
+            assert all(post < pre for post, pre in zip(post_tgt_off, captured_pre_tgt_off))
+
 

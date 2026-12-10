@@ -1231,7 +1231,7 @@ MOE_CPU_SUFFIX_COST: float = 0.002  # ~0.047 ms CPU lookup vs ~22 ms target MoE 
 
 
 def _reject_bool_numeric(val: Any, name: str) -> None:
-    if isinstance(val, bool):
+    if isinstance(val, (bool, np.bool_)):
         raise ValueError(f"{name} must be a numeric value, not bool; got {val!r}")
 
 
@@ -1288,11 +1288,18 @@ def select_dinkelbach_draft_len(
     curve = MOE_C_TGT if cost_curve is None else cost_curve
     base_idx = eff_base_rows - 1
     base_cost = curve.get(base_idx)
-    if base_cost is None or not math.isfinite(float(base_cost)) or float(base_cost) <= 0.0:
+    if base_cost is None:
+        return 0
+    _reject_bool_numeric(base_cost, f"cost_curve[{base_idx}]")
+    try:
+        base_cost_f = float(base_cost)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(base_cost_f) or base_cost_f <= 0.0:
         return 0
 
     best_w = 0
-    best_rate = 1.0 / float(base_cost)
+    best_rate = 1.0 / base_cost_f
     if min_rate is not None:
         try:
             mr_val = float(min_rate)
@@ -1309,7 +1316,11 @@ def select_dinkelbach_draft_len(
         c_raw = curve.get(base_idx + w)
         if c_raw is None:
             break
-        c_val = float(c_raw)
+        _reject_bool_numeric(c_raw, f"cost_curve[{base_idx + w}]")
+        try:
+            c_val = float(c_raw)
+        except (TypeError, ValueError):
+            break
         if not math.isfinite(c_val) or c_val <= 0.0:
             break
         p_pow *= p

@@ -181,15 +181,32 @@ def test_dinkelbach_moe_selector_exact_monotonic_and_caps() -> None:
 
     for bad_kw in (
         {"p_hat": True, "max_avail": 3},
+        {"p_hat": np.bool_(True), "max_avail": 3},
         {"p_hat": 0.9, "max_avail": True},
+        {"p_hat": 0.9, "max_avail": np.bool_(True)},
         {"p_hat": 0.9, "max_avail": 3, "max_w": True},
+        {"p_hat": 0.9, "max_avail": 3, "max_w": np.bool_(True)},
         {"p_hat": 0.9, "max_avail": 3, "base_rows": True},
+        {"p_hat": 0.9, "max_avail": 3, "base_rows": np.bool_(False)},
         {"p_hat": 0.9, "max_avail": 3, "draft_overhead_per_tok": False},
+        {"p_hat": 0.9, "max_avail": 3, "draft_overhead_per_tok": np.bool_(False)},
         {"p_hat": 0.9, "max_avail": 3, "fixed_overhead": True},
+        {"p_hat": 0.9, "max_avail": 3, "fixed_overhead": np.bool_(True)},
         {"p_hat": 0.9, "max_avail": 3, "min_rate": True},
+        {"p_hat": 0.9, "max_avail": 3, "min_rate": np.bool_(True)},
+        {"p_hat": 0.9, "max_avail": 3, "cost_curve": {0: True, 1: 1.2}},
+        {"p_hat": 0.9, "max_avail": 3, "cost_curve": {0: np.bool_(True), 1: 1.2}},
+        {"p_hat": 0.9, "max_avail": 3, "cost_curve": {0: 1.0, 1: True}},
+        {"p_hat": 0.9, "max_avail": 3, "cost_curve": {0: 1.0, 1: np.bool_(True)}},
     ):
         with pytest.raises(ValueError, match="bool"):
             select_dinkelbach_draft_len(**bad_kw)  # type: ignore[arg-type]
+
+    # Non-numeric cost_curve entries fail closed cleanly without uncaught TypeError/ValueError.
+    assert select_dinkelbach_draft_len(0.95, 3, cost_curve={0: "bad", 1: 1.2}) == 0  # type: ignore[dict-item]
+    assert select_dinkelbach_draft_len(0.95, 3, cost_curve={0: object(), 1: 1.2}) == 0  # type: ignore[dict-item]
+    assert select_dinkelbach_draft_len(0.95, 3, cost_curve={0: 1.0, 1: "bad"}) == 0  # type: ignore[dict-item]
+    assert select_dinkelbach_draft_len(0.95, 3, cost_curve={0: 1.0, 1: 1.2, 2: object()}) == 1  # type: ignore[dict-item]
 
 
 def test_cascade_router_state_isolation_and_hysteresis() -> None:
@@ -235,10 +252,14 @@ def test_lazy_mtp_catchup_and_router_validation() -> None:
         LazyMtpCatchupTracker(max_pending=0)
     with pytest.raises(ValueError, match="bool"):
         LazyMtpCatchupTracker(max_pending=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bool"):
+        LazyMtpCatchupTracker(max_pending=np.bool_(True))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="hysteresis_k0"):
         CascadeRouterState(hysteresis_k0=0)
     with pytest.raises(ValueError, match="bool"):
         CascadeRouterState(hysteresis_k0=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bool"):
+        CascadeRouterState(hysteresis_k0=np.bool_(True))  # type: ignore[arg-type]
     tr = LazyMtpCatchupTracker(max_pending=4)
     with pytest.raises(ValueError, match="Mismatched"):
         tr.enqueue_many([1, 2], [np.zeros((1, 4))], start_pos=0)

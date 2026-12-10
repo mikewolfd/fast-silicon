@@ -542,7 +542,7 @@ class FastQwen4Engine:
             )
         norm_suffix_cascade = _normalize_suffix_cascade(suffix_cascade)
         if (
-            isinstance(session_drafter_max_bytes, bool)
+            isinstance(session_drafter_max_bytes, (bool, np.bool_))
             or int(session_drafter_max_bytes) < 65_536
             or int(session_drafter_max_bytes) > _MAX_SESSION_DRAFTER_BYTES
         ):
@@ -550,7 +550,7 @@ class FastQwen4Engine:
                 "session_drafter_max_bytes must be in [65536, 4194304]; "
                 f"got {session_drafter_max_bytes!r}"
             )
-        if isinstance(max_drafter_sessions, bool) or int(max_drafter_sessions) < 1:
+        if isinstance(max_drafter_sessions, (bool, np.bool_)) or int(max_drafter_sessions) < 1:
             raise ValueError(
                 f"max_drafter_sessions must be >= 1; got {max_drafter_sessions!r}"
             )
@@ -856,9 +856,22 @@ class FastQwen4Engine:
             sessions[sid] = drafter
             return drafter
 
+    def _check_no_active_stream(self, op_name: str) -> None:
+        """Fail closed if a `generate_chat_stream` generator is currently active on this engine."""
+        if getattr(self, "_active_stream", False):
+            raise RuntimeError(
+                f"Cannot call {op_name} while a generate_chat_stream is active on this engine"
+            )
+
+    @contextmanager
+    def _no_active_stream_scope(self, op_name: str) -> Iterator[None]:
+        self._check_no_active_stream(op_name)
+        yield
+
     def clear_session_drafters(self, session_id: str | None = None) -> int:
         """Clear one `session_id` or all cached `SessionSuffixTree` buffers (and ephemeral buffer)."""
         with self._lock:
+            self._check_no_active_stream("clear_session_drafters")
             sessions = getattr(self, "_session_drafters", None)
             if session_id is not None:
                 if sessions is None:
@@ -941,6 +954,7 @@ class FastQwen4Engine:
 
     def close(self):
         with self._lock:
+            self._check_no_active_stream("close")
             if not self._closed:
                 self._closed = True
                 for rolling_obj in list(self._rolling_cache.values()):
@@ -1113,16 +1127,12 @@ class FastQwen4Engine:
         if pil_img.mode != "RGB":
             pil_img = pil_img.convert("RGB")
 
-        with self._lock, self._proud_batch_scope(
+        with self._lock, self._no_active_stream_scope("generate_vlm"), self._proud_batch_scope(
             enable_thinking=bool(enable_thinking),
             use_proud_adapter=bool(use_proud_adapter),
         ):
             if self._closed or self.model is None:
                 raise RuntimeError("Qwen4 engine is closed")
-            if getattr(self, "_active_stream", False):
-                raise RuntimeError(
-                    "Cannot call generate_vlm while a generate_chat_stream is active on this engine"
-                )
             self.last_mtp_stats = None
             vis = self.ensure_vision_loaded()
             patch_sz = int(getattr(getattr(vis, "cfg", None), "patch_size", 16))
@@ -1373,6 +1383,7 @@ class FastQwen4Engine:
         results: list[GenerationItem] = []
 
         with self._lock:
+            self._check_no_active_stream("ocr_images_batch")
             if self._closed or self.model is None:
                 raise RuntimeError("Qwen4 engine is closed")
             vis = self.ensure_vision_loaded()
@@ -1958,16 +1969,12 @@ class FastQwen4Engine:
             raise ValueError("Invalid generation limits or sampling parameters")
         speculative = _normalize_speculative(speculative)
         _normalize_suffix_cascade(suffix_cascade)
-        with self._lock, self._proud_batch_scope(
+        with self._lock, self._no_active_stream_scope("generate"), self._proud_batch_scope(
             enable_thinking=bool(enable_thinking),
             use_proud_adapter=bool(use_proud_adapter),
         ):
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
-            if getattr(self, "_active_stream", False):
-                raise RuntimeError(
-                    "Cannot call generate while a generate_chat_stream is active on this engine"
-                )
             self.last_mtp_stats = None
             tokens = (
                 self.tokenizer.encode(prompt)
@@ -2479,7 +2486,7 @@ class FastQwen4Engine:
         )
         if eff_enable:
             assert eff_think_budget is not None
-            with self._lock, self._proud_batch_scope(
+            with self._lock, self._no_active_stream_scope("chat"), self._proud_batch_scope(
                 enable_thinking=True,
                 use_proud_adapter=bool(use_proud_adapter),
             ):
@@ -2689,16 +2696,12 @@ class FastQwen4Engine:
                 },
             )
 
-        with self._lock, self._proud_batch_scope(
+        with self._lock, self._no_active_stream_scope("generate_batch"), self._proud_batch_scope(
             enable_thinking=bool(eff_enable),
             use_proud_adapter=bool(use_proud_adapter),
         ):
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
-            if getattr(self, "_active_stream", False):
-                raise RuntimeError(
-                    "Cannot call generate_batch while a generate_chat_stream is active on this engine"
-                )
             self.last_mtp_stats = None
 
             think_open_ids = (
@@ -3245,6 +3248,7 @@ class FastQwen4Engine:
         eff_bs = max(1, int(batch_size))
 
         def _run_locked() -> np.ndarray:
+            self._check_no_active_stream("first_token_logits")
             if getattr(self, "_closed", False) or getattr(self, "model", None) is None:
                 raise RuntimeError("FastQwen4Engine is closed")
             v_full = int(self.model.active_vocab_size)

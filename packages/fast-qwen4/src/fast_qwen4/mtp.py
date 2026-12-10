@@ -53,7 +53,7 @@ _QWEN4_VISION_TOKEN_IDS: frozenset[int] = frozenset((248053, 248054, 248056))
 
 
 def _require_non_bool_int(val: Any, name: str) -> int:
-    if isinstance(val, bool):
+    if isinstance(val, (bool, np.bool_)):
         raise ValueError(f"{name} must be an integer, not bool; got {val!r}")
     return int(val)
 
@@ -670,10 +670,22 @@ class _MtpDraftTracker:
             return
         self.model.mtp(embeds, target_streams, cache=self.cache, position_ids=position_ids)
 
+    def _trim_cache_to(self, target_phys: int) -> None:
+        cur_phys = int(self.cache.offsets[0])
+        drop = cur_phys - int(target_phys)
+        if drop > 0:
+            applied = self.cache.trim(drop, slot_ids=(0,))
+            applied_int = applied[0] if isinstance(applied, tuple) else int(applied)
+            if applied_int != drop:
+                raise RuntimeError(
+                    f"MTP cache rollback trim applied {applied_int}, expected {drop}"
+                )
+
     def flush_pending(self, *, async_eval: bool = False) -> int:
         """Flush all queued `(tok, prev_stream, rot_pos)` pairs in ONE batched MTP forward pass."""
         if not self.pending_pairs:
             return 0
+        pre_phys = int(self.cache.offsets[0])
         n_flushed = len(self.pending_pairs)
         toks = [pair[0] for pair in self.pending_pairs]
         streams = (
@@ -684,15 +696,19 @@ class _MtpDraftTracker:
         pos_mx = mx.array(
             [[pair[2] for pair in self.pending_pairs]], dtype=mx.int32
         )
-        emb = self.model.embed_tokens(mx.array([toks], dtype=mx.int32))
-        res = self.model.mtp(emb, streams, cache=self.cache, position_ids=pos_mx)
+        try:
+            emb = self.model.embed_tokens(mx.array([toks], dtype=mx.int32))
+            res = self.model.mtp(emb, streams, cache=self.cache, position_ids=pos_mx)
+            if async_eval:
+                out_h = res[1] if isinstance(res, tuple) and len(res) >= 2 else res
+                if isinstance(out_h, mx.array):
+                    mx.async_eval(out_h)
+        except BaseException:
+            self._trim_cache_to(pre_phys)
+            raise
         self.pending_pairs.clear()
         self.catchup_calls += 1
         self.catchup_tokens += n_flushed
-        if async_eval:
-            out_h = res[1] if isinstance(res, tuple) and len(res) >= 2 else res
-            if isinstance(out_h, mx.array):
-                mx.async_eval(out_h)
         return n_flushed
 
     def enqueue_committed_pairs(
@@ -705,30 +721,44 @@ class _MtpDraftTracker:
         max_pending: int | None = None,
     ) -> int:
         """Queue committed `(tok, prev_stream, rot_pos)` pairs with <=64-tok auto-flush-on-full."""
-        limit = (
-            self.max_pending_catchup
-            if max_pending is None
-            else max(1, _require_non_bool_int(max_pending, "max_pending"))
-        )
+        if max_pending is None:
+            limit = self.max_pending_catchup
+        else:
+            limit = _require_non_bool_int(max_pending, "max_pending")
+            if limit <= 0:
+                raise ValueError(f"max_pending must be positive, got {max_pending}")
         n_new = len(committed_inputs)
         if n_new <= 0:
             return 0
-        flushed = 0
-        if self.pending_pairs and (len(self.pending_pairs) + n_new) > limit:
-            flushed += self.flush_pending(async_eval=True)
-            self.auto_flushes += 1
-        base_pos = int(round_start_pos)
-        for idx_p, ptok in enumerate(committed_inputs):
-            stream_i = (
-                seed_streams
-                if idx_p == 0
-                else target_streams[:, idx_p - 1 : idx_p, :]
-            )
-            self.pending_pairs.append((int(ptok), stream_i, base_pos + idx_p - 1))
-            if len(self.pending_pairs) >= limit:
+        pre_phys = int(self.cache.offsets[0])
+        pre_pending = list(self.pending_pairs)
+        pre_catchup_calls = self.catchup_calls
+        pre_catchup_tokens = self.catchup_tokens
+        pre_auto_flushes = self.auto_flushes
+        try:
+            flushed = 0
+            if self.pending_pairs and (len(self.pending_pairs) + n_new) > limit:
                 flushed += self.flush_pending(async_eval=True)
                 self.auto_flushes += 1
-        return flushed
+            base_pos = int(round_start_pos)
+            for idx_p, ptok in enumerate(committed_inputs):
+                stream_i = (
+                    seed_streams
+                    if idx_p == 0
+                    else target_streams[:, idx_p - 1 : idx_p, :]
+                )
+                self.pending_pairs.append((int(ptok), stream_i, base_pos + idx_p - 1))
+                if len(self.pending_pairs) >= limit:
+                    flushed += self.flush_pending(async_eval=True)
+                    self.auto_flushes += 1
+            return flushed
+        except BaseException:
+            self._trim_cache_to(pre_phys)
+            self.pending_pairs = pre_pending
+            self.catchup_calls = pre_catchup_calls
+            self.catchup_tokens = pre_catchup_tokens
+            self.auto_flushes = pre_auto_flushes
+            raise
 
     def begin_round(self) -> None:
         """Save round-start boundary and lazily flush any pending committed pairs."""
@@ -736,7 +766,11 @@ class _MtpDraftTracker:
         self._saved_pending = list(self.pending_pairs)
         self._saved_catchup_calls = self.catchup_calls
         self._saved_catchup_tokens = self.catchup_tokens
-        self.flush_pending(async_eval=False)
+        try:
+            self.flush_pending(async_eval=False)
+        except BaseException:
+            self.rollback()
+            raise
 
     def commit(
         self,
@@ -790,15 +824,7 @@ class _MtpDraftTracker:
         """Atomically restore MTP QSA physical offset and pending pairs to round start."""
         if self._saved_phys is None:
             return
-        cur_phys = int(self.cache.offsets[0])
-        drop = cur_phys - self._saved_phys
-        if drop > 0:
-            applied = self.cache.trim(drop, slot_ids=(0,))
-            applied_int = applied[0] if isinstance(applied, tuple) else int(applied)
-            if applied_int != drop:
-                raise RuntimeError(
-                    f"MTP cache rollback trim applied {applied_int}, expected {drop}"
-                )
+        self._trim_cache_to(self._saved_phys)
         if self._saved_pending is not None:
             self.pending_pairs = list(self._saved_pending)
         self.catchup_calls = self._saved_catchup_calls
@@ -1294,22 +1320,22 @@ def _iter_decode_mtp(
                             mx.eval(x_pre[1])  # guard: allow-eval
                             streams_pre = x_pre[1]
                             tx_pre.commit(c_len, chunk)
+                            if not (breaker is not None and breaker.tripped):
+                                if not mtp_exhausted and c_len <= (
+                                    tracker.free_columns() - len(tracker.pending_pairs)
+                                ):
+                                    tracker.enqueue_committed_pairs(
+                                        chunk,
+                                        seed_streams,
+                                        streams_pre,
+                                        p,
+                                        max_pending=eff_max_pending_catchup,
+                                    )
+                                else:
+                                    mtp_exhausted = True
                         except BaseException:
                             tx_pre.rollback()
                             raise
-                        if not (breaker is not None and breaker.tripped):
-                            if not mtp_exhausted and c_len <= (
-                                tracker.free_columns() - len(tracker.pending_pairs)
-                            ):
-                                tracker.enqueue_committed_pairs(
-                                    chunk,
-                                    seed_streams,
-                                    streams_pre,
-                                    p,
-                                    max_pending=eff_max_pending_catchup,
-                                )
-                            else:
-                                mtp_exhausted = True
                         context.extend(chunk)
                         p += c_len
                         seed_streams = streams_pre[:, -1:, :]
@@ -1556,14 +1582,14 @@ def _iter_decode_mtp(
                     # --- Unconstrained prose: zero-cost Suffix linear verify OR Lightning MTP ---
                     anchor = pending_tokens[0]
                     tracker_active = False
-                    if not is_suffix_route:
-                        tracker.begin_round()
-                        tracker_active = True
                     tx = None
                     staged_to_yield = []
                     round_done = False
                     round_reason = reason
                     try:
+                        if not is_suffix_route:
+                            tracker_active = True
+                            tracker.begin_round()
                         drafts_mx: mx.array | None = None
                         if is_suffix_route:
                             draft_ids = list(suffix_drafts)
@@ -1817,15 +1843,15 @@ def _iter_decode_mtp(
                     # --- Constrained JSON path: zero-cost Suffix linear verify OR `_ConstrainedMtpWalker` ---
                     assert walker is not None and matcher is not None
                     tracker_active = False
-                    if not is_suffix_route:
-                        tracker.begin_round()
-                        tracker_active = True
                     tx = None
                     matcher_consumed = 0
                     staged_to_yield = []
                     round_done = False
                     round_reason = reason
                     try:
+                        if not is_suffix_route:
+                            tracker_active = True
+                            tracker.begin_round()
                         fed_inputs: list[int] = []
                         if is_suffix_route:
                             draft_path = list(suffix_drafts)
