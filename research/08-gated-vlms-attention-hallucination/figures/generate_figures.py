@@ -486,18 +486,18 @@ def make_fig2(rec_dir: Path, out_dir: Path, wave2b_audits: Mapping[str, Mapping[
     ax1.set_yticks(y_pos_a)
     ax1.set_yticklabels([lbl for _, lbl in w1b_dets])
     ax1.set_xlim(0.24, 0.94)
-    ax1.set_ylim(-0.6, len(w1b_dets) - 0.3)
+    ax1.set_ylim(-0.98, len(w1b_dets) - 0.3)
     ax1.set_xlabel("Error Detection AUROC (Filled = ALL N=60, Open = HC>2)")
-    ax1.set_title("(a) Wave 1B Canary (6 VLMs, Hard-60 Slice)")
+    ax1.set_title("(a) Exploratory Pilot (6 VLMs, Hard-60 Slice)")
     ax1.text(
         tpos_mean_a,
-        -0.52,
+        -0.88,
         f"mean tok_pos={tpos_mean_a:.2f}",
         fontsize=6.6,
         color=C_GRAY,
         ha="center",
         va="bottom",
-        bbox={"boxstyle": "round,pad=0.16", "facecolor": "white", "edgecolor": "#CCCCCC", "alpha": 0.92},
+        bbox={"boxstyle": "round,pad=0.16", "facecolor": "white", "edgecolor": "#CCCCCC", "alpha": 0.94},
     )
 
     # --- Panel (b): Wave 2B Pre-Registered Blind (N=120, exact DeLong 95% CIs) ---
@@ -556,19 +556,19 @@ def make_fig2(rec_dir: Path, out_dir: Path, wave2b_audits: Mapping[str, Mapping[
     ax2.set_yticks(y_pos_b)
     ax2.set_yticklabels([lbl for _, lbl in w2b_dets])
     ax2.set_xlim(0.24, 0.96)
-    ax2.set_ylim(-0.65, len(w2b_dets) - 0.3)
-    ax2.set_xlabel(r"Pre-Registered Blind AUROC $\pm$ Exact DeLong 95% CI (N=120)")
-    ax2.set_title("(b) Wave 2B Single-Shot Blind Audit (DeLong 95% CIs)")
+    ax2.set_ylim(-1.02, len(w2b_dets) - 0.3)
+    ax2.set_xlabel(r"Pre-Registered Blind AUROC $\pm$ Exact DeLong 95% CI (N=120; U4 N=60)")
+    ax2.set_title("(b) Pre-Registered Blind Audit (DeLong 95% CIs)")
     if tpos_mean_b is not None:
         ax2.text(
             tpos_mean_b,
-            -0.56,
+            -0.92,
             f"mean tok_pos={tpos_mean_b:.2f}",
             fontsize=6.6,
             color=C_GRAY,
             ha="center",
             va="bottom",
-            bbox={"boxstyle": "round,pad=0.16", "facecolor": "white", "edgecolor": "#CCCCCC", "alpha": 0.92},
+            bbox={"boxstyle": "round,pad=0.16", "facecolor": "white", "edgecolor": "#CCCCCC", "alpha": 0.94},
         )
 
     # Shared figure-level legend strip centered below both panels (zero overlap with data/CIs!)
@@ -696,8 +696,8 @@ def make_fig3(rec_dir: Path, out_dir: Path, wave2b_audits: Mapping[str, Mapping[
     ax2.axvline(0.50, color=C_LIGHT_GRAY, linestyle=":", linewidth=0.8, zorder=1)
     ax2.set_xlim(0.24, 0.88)
     ax2.set_ylim(0.24, 0.88)
-    ax2.set_xlabel("Fit Split Attention AUROC (N=120)")
-    ax2.set_ylabel("Blind Split AUROC (N=120)")
+    ax2.set_xlabel("Fit Split Attention AUROC (N=120; U4 N=60)")
+    ax2.set_ylabel("Blind Split AUROC (N=120; U4 N=60)")
     ax2.set_title("(b) BH-FDR Winner's Curse (Fit vs. Blind)", fontsize=9.0)
     ax2.text(
         0.26,
@@ -713,8 +713,8 @@ def make_fig3(rec_dir: Path, out_dir: Path, wave2b_audits: Mapping[str, Mapping[
     # --- Panel (c): Dedicated CORD-v2 Simpson's-Paradox Inflation Bar Panel ---
     cord_models = [mk for mk in w2b_models if (wave2b_audits[mk].get("cord_v2_simpson_ablation") or {}).get("detectors")]
     inset_dets = [
-        ("raw_neg_alpha_vis_nosink", r"$-\alpha_{\mathrm{vis}}$"),
         ("raw_neg_lookback_chuang_vis", r"$-\mathrm{LB}_{\mathrm{Ch}}$"),
+        ("raw_neg_vis_max_nosink", r"$-\mathrm{vis}_{\max}$"),
         ("raw_opera_renorm_log_prod_last_max", r"$+\mathrm{OPERA}$"),
         ("base_neg_mwm", r"$-\mathrm{mwm}$"),
     ]
@@ -761,50 +761,90 @@ def make_fig4(rec_dir: Path, out_dir: Path, wave2b_audits: Mapping[str, Mapping[
     w2b_models = [mk for mk in LADDER_ORDER if mk in wave2b_audits]
     assert len(w2b_models) >= 1, "No Wave 2B audits found for Fig 4"
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.35), gridspec_kw={"width_ratios": [1.08, 1.0]}, constrained_layout=True)
+    fig, (ax1, ax_au, ax2) = plt.subplots(
+        1, 3, figsize=(12.0, 4.25), gridspec_kw={"width_ratios": [1.18, 0.78, 1.12]}, constrained_layout=True
+    )
 
-    # --- Panel (a): Zero-Shot Blind Split-CRC, SCRC-I-DKW & SCRC-PAC ---
+    # --- Panel (a): Zero-Shot Blind Split-CRC & Honest SCRC Safe-Abstention ---
     alphas = np.array([0.05, 0.10, 0.15, 0.20], dtype=np.float64)
-    grid_x = np.linspace(0.0, 0.23, 50)
-    ax1.fill_between(grid_x, 0.0, grid_x, color=C_GREEN, alpha=0.09, zorder=0, label=r"Valid control ($\hat{R}_{\mathrm{blind}} \leq \alpha$)")
+    grid_x = np.linspace(0.0, 0.23, 60)
+    ax1.fill_between(grid_x, 0.0, grid_x, color=C_GREEN, alpha=0.09, zorder=0, label=r"Valid zone ($\hat{R} \leq \alpha$)")
     ax1.plot(grid_x, grid_x, color=C_GRAY, linestyle="--", linewidth=1.0, zorder=1)
 
+    split_matrix: list[list[float]] = []
+    n_scrc_total = 0
+    n_scrc_finite = 0
     for mk in w2b_models:
         st = MODEL_STYLE[mk]
         cb = wave2b_audits[mk]["models"]["base_neg_mwm"]["conformal_binary"]
         sc_map = cb.get("split_crc") or {}
         ys_split = [float(sc_map[f"alpha_{a:.2f}"]["blind_marginal_risk"]) for a in alphas if f"alpha_{a:.2f}" in sc_map]
         xs_split = [float(a) for a in alphas if f"alpha_{a:.2f}" in sc_map]
-        ax1.plot(xs_split, ys_split, color=st["color"], marker=st["marker"], markersize=5.0, linewidth=1.35, markeredgecolor="black", markeredgewidth=0.35, zorder=3, label=f"{st['short']} (Split-CRC)")
+        if len(ys_split) == len(alphas):
+            split_matrix.append(ys_split)
+        ax1.plot(
+            xs_split,
+            ys_split,
+            color=st["color"],
+            marker=st["marker"],
+            markersize=4.6,
+            linewidth=1.25,
+            alpha=0.88,
+            markeredgecolor="black",
+            markeredgewidth=0.35,
+            zorder=3,
+            label=st["short"],
+        )
+        # Count finite vs abstain cells across all 3 SCRC methods and all frozen detectors
+        for dcfg in wave2b_audits[mk]["models"].values():
+            for loss_k in ("conformal_binary", "conformal_continuous"):
+                for mmap in ((dcfg.get(loss_k) or {}).get("scrc") or {}).values():
+                    for r in mmap.values():
+                        n_scrc_total += 1
+                        if r.get("lam_kind") == "finite":
+                            n_scrc_finite += 1
 
-        # Overlay feasible SCRC-PAC (xi=0.60) as open markers for visual comparison
-        scrc_pac = (cb.get("scrc") or {}).get("SCRC-PAC") or {}
-        xs_p, ys_p = [], []
-        for a in alphas:
-            rec = scrc_pac.get(f"alpha_{a:.2f}_xi_0.60")
-            if rec and rec.get("lam_kind") != "neg_inf":
-                xs_p.append(float(a) + 0.0035)
-                ys_p.append(float(rec["blind_selective_risk"]))
-        if xs_p:
-            ax1.scatter(xs_p, ys_p, facecolors="none", edgecolors=st["color"], marker=st["marker"], s=34, linewidths=1.1, zorder=4)
+    if split_matrix:
+        mean_split = np.mean(np.asarray(split_matrix, dtype=np.float64), axis=0)
+        ax1.plot(
+            alphas,
+            mean_split,
+            color="black",
+            linestyle="-",
+            linewidth=2.0,
+            marker="o",
+            markersize=4.0,
+            zorder=5,
+            label="6-VLM Mean",
+        )
 
-    ax1.set_xlim(0.035, 0.22)
-    ax1.set_ylim(-0.005, 0.24)
+    ax1.set_xlim(0.038, 0.215)
+    ax1.set_ylim(-0.012, 0.305)
     ax1.set_xticks(alphas)
-    ax1.set_xlabel(r"Target Risk Level $\alpha$ (Calibrated on Independent Cal N=120)")
-    ax1.set_ylabel(r"Empirical Blind Risk (Filled: Split-CRC, Open: SCRC-PAC $\xi\!=\!0.6$)")
-    ax1.set_title("(a) Zero-Shot Blind Conformal Risk Control (N=120)")
-    ax1.legend(loc="lower right", fontsize=6.6, frameon=True, framealpha=0.92, edgecolor="#CCCCCC")
+    ax1.set_xlabel(r"Target Risk $\alpha$ (Calibrated on Independent Cal)")
+    ax1.set_ylabel(r"Empirical Blind Marginal Risk ($\mathrm{err}<0.85$)")
+    ax1.set_title("(a) Zero-Shot Blind Split-CRC (N=120; U4 N=60)", fontsize=9.0)
+    ax1.text(
+        0.043,
+        0.294,
+        f"SCRC (I-DKW, PAC-RCPS, PAC-DKW):\n{n_scrc_finite}/{n_scrc_total:,} finite (100% safe-abstain;\noracle risk ≥ 0.25 > α at ξ ≥ 0.60)",
+        ha="left",
+        va="top",
+        fontsize=6.4,
+        bbox={"boxstyle": "round,pad=0.25", "facecolor": "white", "edgecolor": C_GRAY, "linewidth": 0.6, "alpha": 0.94},
+    )
+    ax1.legend(loc="lower right", fontsize=6.1, ncol=2, frameon=True, framealpha=0.93, edgecolor="#CCCCCC", columnspacing=0.8)
 
-    # Compact upper-left inset: Mean Blind AUARC across Wave 2B models
+    # --- Panel (b): Dedicated Mean Blind Binary AUARC Bar Panel (zero clipping!) ---
     auarc_specs = [
         ("base_neg_mwm", r"$-\mathrm{mwm}$", C_GREEN),
+        ("raw_neg_min_window_logprob", r"$-\mathrm{winLP}$", "#2B8CBE"),
         ("joint_mwm_plus_prereg_all", r"Joint", C_BLUE),
-        ("raw_token_pos", r"$\mathrm{tok}$", C_GRAY),
-        ("raw_neg_lookback_chuang_vis", r"$\mathrm{LB}_{\mathrm{Ch}}$", C_ORANGE),
-        ("raw_opera_renorm_log_prod_last_max", r"$\mathrm{OPERA}$", C_PURPLE),
+        ("raw_token_pos", r"$+\mathrm{tok}$", C_GRAY),
+        ("raw_neg_lookback_chuang_vis", r"$-\mathrm{LB}_{\mathrm{Ch}}$", C_ORANGE),
+        ("raw_opera_renorm_log_prod_last_max", r"$+\mathrm{OPERA}$", C_PURPLE),
     ]
-    auarc_vals, auarc_lbls, auarc_cols = [], [], []
+    auarc_means, auarc_sds, auarc_lbls, auarc_cols = [], [], [], []
     for dk, lbl, col in auarc_specs:
         vs = []
         for mk in w2b_models:
@@ -817,22 +857,32 @@ def make_fig4(rec_dir: Path, out_dir: Path, wave2b_audits: Mapping[str, Mapping[
             if ent and ent.get("all_blind", {}).get("auarc_binary") is not None:
                 vs.append(float(ent["all_blind"]["auarc_binary"]))
         if vs:
-            auarc_vals.append(float(np.mean(vs)))
+            auarc_means.append(float(np.mean(vs)))
+            auarc_sds.append(float(np.std(vs, ddof=1)) if len(vs) > 1 else 0.0)
             auarc_lbls.append(lbl)
             auarc_cols.append(col)
-    if auarc_vals:
-        ax_in = ax1.inset_axes([0.09, 0.61, 0.43, 0.34])
-        xi = np.arange(len(auarc_vals))
-        ax_in.bar(xi, auarc_vals, width=0.62, color=auarc_cols, edgecolor="black", linewidth=0.45)
-        ax_in.set_xticks(xi)
-        ax_in.set_xticklabels(auarc_lbls, fontsize=6.0)
-        ax_in.tick_params(axis="y", labelsize=6.0)
-        ax_in.set_ylim(max(0.45, min(auarc_vals) - 0.08), min(1.0, max(auarc_vals) + 0.09))
-        ax_in.set_title("Mean Blind AUARC", fontsize=6.8, pad=2.0)
-        for bi, bv in enumerate(auarc_vals):
-            ax_in.text(bi, bv + 0.008, f"{bv:.2f}", ha="center", va="bottom", fontsize=5.8)
+    if auarc_means:
+        xi = np.arange(len(auarc_means))
+        ax_au.bar(
+            xi,
+            auarc_means,
+            yerr=auarc_sds,
+            capsize=2.0,
+            width=0.62,
+            color=auarc_cols,
+            edgecolor="black",
+            linewidth=0.5,
+            error_kw={"lw": 0.8},
+        )
+        ax_au.set_xticks(xi)
+        ax_au.set_xticklabels(auarc_lbls, fontsize=6.7, rotation=18, ha="right")
+        ax_au.set_ylim(0.0, max(m + s for m, s in zip(auarc_means, auarc_sds)) * 1.22)
+        ax_au.set_ylabel("Mean Blind Binary AUARC (Higher = Better)")
+        ax_au.set_title("(b) Blind Risk-Coverage AUARC", fontsize=9.0)
+        for bi, (bv, bs) in enumerate(zip(auarc_means, auarc_sds)):
+            ax_au.text(bi, bv + bs + 0.015, f"{bv:.2f}", ha="center", va="bottom", fontsize=6.8, fontweight="bold")
 
-    # --- Panel (b): Deterministic 4-Way Confident-Error (HC>2) Taxonomy ---
+    # --- Panel (c): Deterministic 4-Way Confident-Error (HC>2) Taxonomy ---
     bucket_specs = [
         ("truncation_or_repetition_loop", "Truncation / Loop", C_GRAY),
         ("structure_format_or_furniture", "Structure / Format", C_YELLOW),
@@ -851,20 +901,20 @@ def make_fig4(rec_dir: Path, out_dir: Path, wave2b_audits: Mapping[str, Mapping[
         for i, wv in enumerate(widths):
             if wv >= 7.5:
                 txt_c = "white" if bcol in (C_GRAY, C_BLUE, C_ORANGE) else "black"
-                ax2.text(left[i] + 0.5 * wv, y_pos[i], f"{wv:.0f}%", ha="center", va="center", fontsize=7.0, color=txt_c, fontweight="bold")
+                ax2.text(left[i] + 0.5 * wv, y_pos[i], f"{wv:.0f}%", ha="center", va="center", fontsize=6.8, color=txt_c, fontweight="bold")
         left += widths
 
     for i, mk in enumerate(w2b_models):
         n_hc = int(wave2b_audits[mk]["confident_error_taxonomy_4way"]["n_hc2_errors"])
-        ax2.text(101.5, y_pos[i], f"n={n_hc}", ha="left", va="center", fontsize=7.3, color=C_GRAY)
+        ax2.text(101.5, y_pos[i], f"n={n_hc}", ha="left", va="center", fontsize=7.0, color=C_GRAY)
 
     ax2.set_yticks(y_pos)
-    ax2.set_yticklabels([MODEL_STYLE[mk]["short"] for mk in w2b_models])
-    ax2.set_xlim(0.0, 113.0)
+    ax2.set_yticklabels([MODEL_STYLE[mk]["short"] for mk in w2b_models], fontsize=7.5)
+    ax2.set_xlim(0.0, 114.5)
     ax2.set_xticks([0, 20, 40, 60, 80, 100])
     ax2.set_xlabel("Share of Confident (HC>2) Blind Errors (%)")
-    ax2.set_title("(b) Mutually Exclusive 4-Way HC>2 Error Taxonomy")
-    ax2.legend(loc="upper center", bbox_to_anchor=(0.46, -0.17), ncol=2, frameon=False, fontsize=7.1)
+    ax2.set_title("(c) Mutually Exclusive 4-Way HC>2 Taxonomy", fontsize=9.0)
+    ax2.legend(loc="upper center", bbox_to_anchor=(0.45, -0.17), ncol=2, frameon=False, fontsize=6.8)
     ax2.grid(axis="y", visible=False)
 
     return _save_fig(fig, out_dir, "fig4_split_crc_and_taxonomy", png_dir=png_dir)
