@@ -3204,8 +3204,9 @@ class FastQwen3Engine:
         }
         if extra_stats:
             stats.update(extra_stats)
-        if self.prefix_disk_store is not None:
-            stats["prefix_disk"] = self.prefix_disk_store.stats()
+        pds = getattr(self, "prefix_disk_store", None)
+        if pds is not None:
+            stats["prefix_disk"] = pds.stats()
         return GenerationBatchResult(items=final_items, stats=stats)
 
     def _ensure_vision_model(self) -> Any:

@@ -81,7 +81,6 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_bench_memory.py \
 		packages/fast-shared/tests/test_bench_substrate_w10_cpu.py \
 		packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
-		packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py \
 		packages/fast-shared/tests/test_tmm_cc_fusion_cpu.py \
 		packages/fast-shared/tests/test_maxsim_genrm_cpu.py \
 		packages/fast-shared/tests/test_metal_mpp_int8_cpu.py \
@@ -287,8 +286,8 @@ test-cpu: hw-check
 	echo "==> [test-cpu 4/7] fast-pplx CPU"; \
 	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"; \
 	rc4=$$?; \
-	echo "==> [test-cpu 5/7] REAPO & Showcase import isolation (no MLX)"; \
-	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py tests/test_showcase_cpu.py; \
+	echo "==> [test-cpu 5/7] REAPO, Showcase & CPU Hybrid import isolation (no MLX)"; \
+	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py tests/test_showcase_cpu.py; \
 	rc5=$$?; \
 	echo "==> [test-cpu 6/7] fast-worker pure-stdlib CPU & import isolation"; \
 	$(PYTHON) -m pytest -v \

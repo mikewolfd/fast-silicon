@@ -17,7 +17,15 @@ import numpy as np
 from PIL import Image
 import pytest
 
-mx.set_default_device(mx.cpu)
+
+@pytest.fixture(autouse=True)
+def _force_cpu_device():
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
 
 
 def test_fast_ocr_hard_page_qwen4_escalation_and_sequential_handoff(tmp_path: Path) -> None:

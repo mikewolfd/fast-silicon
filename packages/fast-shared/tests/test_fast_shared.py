@@ -1834,7 +1834,7 @@ def test_roofline_quant_audit_and_hybrid_moe_models_cpu() -> None:
         assert key in hw_id
 
 
-def test_metal_mpp_guards_and_tail_tiles() -> None:
+def test_metal_mpp_guards_and_tail_tiles_gpu() -> None:
     import fast_shared.metal_mpp as mmpp
     import fast_shared.metal_mpp_bf16 as mmpp_bf
 

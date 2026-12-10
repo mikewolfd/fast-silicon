@@ -474,12 +474,20 @@ def test_server_concurrent_coalescing_and_batch_isolation() -> None:
     )
     assert len(calls) == 2
 
-    # 3. Different tool definitions AND same tools in different order MUST split.
+    # 3a. Different tool definitions MUST split.
+    calls, _ = _run_pair(
+        {"messages": [{"role": "user", "content": "a"}], "tools": [WEATHER_TOOL]},
+        {"messages": [{"role": "user", "content": "b"}], "tools": [TIME_TOOL]},
+    )
+    assert len(calls) == 2
+
+    # 3b. Same tools in permuted order canonicalize deterministically (fs-ck9l) and coalesce cleanly.
     calls, _ = _run_pair(
         {"messages": [{"role": "user", "content": "a"}], "tools": [WEATHER_TOOL, TIME_TOOL]},
         {"messages": [{"role": "user", "content": "b"}], "tools": [TIME_TOOL, WEATHER_TOOL]},
     )
-    assert len(calls) == 2
+    assert len(calls) == 1
+    assert [t["function"]["name"] for t in calls[0][1]["tools"]] == ["get_time", "get_weather"]
 
     # 4. Different max_tokens split.
     calls, _ = _run_pair(

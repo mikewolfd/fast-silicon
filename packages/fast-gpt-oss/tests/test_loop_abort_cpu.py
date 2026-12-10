@@ -7,10 +7,19 @@ from typing import Any
 
 import mlx.core as mx
 import numpy as np
-
-mx.set_default_device(mx.cpu)
+import pytest
 
 from fast_gpt_oss.engine import FastGptOssEngine
+
+
+@pytest.fixture(autouse=True)
+def _force_cpu_device():
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
 
 
 class _FakeHarmonyTokenizer:

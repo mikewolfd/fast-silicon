@@ -1973,6 +1973,7 @@ class _VectorIndexDispatch:
     has_use_metal: bool
     has_agg: bool
     has_hybrid_alpha: bool
+    has_q_neg: bool = False
 
 
 class HybridRetrievalPipeline:
@@ -2440,6 +2441,7 @@ class HybridRetrievalPipeline:
             has_use_metal=False,
             has_agg=_fn_accepts_kwarg(sig_fn, "agg"),
             has_hybrid_alpha=_fn_accepts_kwarg(sig_fn, "hybrid_alpha"),
+            has_q_neg=_fn_accepts_kwarg(sig_fn, "q_neg"),
         )
 
     @classmethod
@@ -2575,21 +2577,16 @@ class HybridRetrievalPipeline:
                 scores_f32 = np.asarray(scores_f32, dtype=np.float32)
             return ids_i64, scores_f32
 
-        sig_fn = (
-            search_fn
-            if _fn_accepts_kwarg(search_fn, "k")
-            else getattr(type(idx_obj), "search", search_fn)
-        )
         if q_neg is not None or q_arr.ndim == 3:
-            if _fn_accepts_kwarg(sig_fn, "q_neg"):
+            if dispatch.has_q_neg:
                 kw_dc: dict[str, Any] = {"k": k, "q_neg": q_neg, "neg_weight": neg_weight, "neg_agg": neg_agg}
-                if _fn_accepts_kwarg(sig_fn, "rerank_top_r"):
+                if dispatch.has_rerank_top_r:
                     kw_dc["rerank_top_r"] = rerank_top_r
-                if _fn_accepts_kwarg(sig_fn, "agg"):
+                if dispatch.has_agg:
                     kw_dc["agg"] = agg
-                if _fn_accepts_kwarg(sig_fn, "hybrid_alpha"):
+                if dispatch.has_hybrid_alpha:
                     kw_dc["hybrid_alpha"] = hybrid_alpha
-                if query_vector_space is not None and _fn_accepts_kwarg(sig_fn, "query_vector_space"):
+                if query_vector_space is not None and dispatch.has_query_vector_space:
                     kw_dc["query_vector_space"] = query_vector_space
                 return search_fn(q_arr, **kw_dc)
             if isinstance(idx_obj, CompactRetrievalIndex):

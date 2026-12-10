@@ -19,6 +19,7 @@ from fast_shared.grammar import (
     is_repeat_loop_abort,
     safe_argmax_1d,
     sample_unconstrained,
+    take_ff_prefix,
     try_sample_topk_row,
     validate_json_against_schema,
 )
@@ -1790,6 +1791,29 @@ class FastQwen4Engine:
                 cache = self._make_b1_cache(cap)
                 hidden = self._prefill(tokens + output, cache)
                 rng = np.random.default_rng(seed)
+                ar_stop_ids = (
+                    self.stop_ids
+                    if matcher is None
+                    else frozenset((helper.eos_token_id,))
+                )
+                eff_ff_splice = (
+                    matcher is not None
+                    and float(temperature) <= 0.0
+                    and not collect_telemetry
+                )
+                has_cold_head = (
+                    getattr(self.model, "sample_indices", None) is not None
+                    and getattr(self.model, "_cold_lm_head", None) is not None
+                )
+                eng_old_to_new = getattr(self, "old_to_new", None)
+                raw_vocab_sz = getattr(
+                    getattr(self.model, "config", None), "vocab_size", None
+                )
+                model_vocab_sz = (
+                    int(raw_vocab_sz)
+                    if raw_vocab_sz is not None
+                    else int(len(getattr(self, "new_to_old", ())))
+                )
                 pipelined = (
                     temperature == 0
                     and helper is None
@@ -1843,9 +1867,7 @@ class FastQwen4Engine:
                     if matcher is not None and not matcher.validate_tokens([picked]):
                         reason = "no_valid_token"
                         break
-                    if picked in (
-                        self.stop_ids if matcher is None else {helper.eos_token_id}
-                    ):
+                    if picked in ar_stop_ids:
                         reason = "stop"
                         break
                     if matcher is not None:
@@ -1859,6 +1881,35 @@ class FastQwen4Engine:
                     if matcher is not None and matcher.is_stopped():
                         reason = "stop"
                         break
+                    step_feed = [picked]
+                    if eff_ff_splice and len(output) < max_tokens:
+                        for raw_ft in take_ff_prefix(matcher, ar_stop_ids):
+                            ftok = int(raw_ft)
+                            if ftok in ar_stop_ids or not (0 <= ftok < model_vocab_sz):
+                                break
+                            if (
+                                eng_old_to_new is not None
+                                and not (
+                                    0 <= ftok < len(eng_old_to_new)
+                                    and int(eng_old_to_new[ftok]) >= 0
+                                )
+                                and not has_cold_head
+                            ):
+                                break
+                            if not matcher.validate_tokens([ftok]) or not matcher.consume_token(ftok):
+                                break
+                            output.append(ftok)
+                            step_feed.append(ftok)
+                            if loop_abort and _is_repeat_abort(output, matcher, self.tokenizer):
+                                reason = "loop"
+                                break
+                            if matcher.is_stopped():
+                                reason = "stop"
+                                break
+                            if len(output) >= max_tokens:
+                                break
+                        if reason in ("loop", "stop") or len(output) >= max_tokens:
+                            break
                     if next_layer is not None:
                         hidden = self.model.finish_decode_b1(
                             next_layer, cache, np.asarray([[picked]], dtype=np.int32)
@@ -1866,7 +1917,8 @@ class FastQwen4Engine:
                         _, tok_arr = self.model.lm_head_argmax(hidden)
                         mx.async_eval(tok_arr)
                     elif len(output) < max_tokens:
-                        hidden = self._decode(picked, cache)
+                        for feed_tok in step_feed:
+                            hidden = self._decode(feed_tok, cache)
             if (
                 reason == "length"
                 and matcher is not None
