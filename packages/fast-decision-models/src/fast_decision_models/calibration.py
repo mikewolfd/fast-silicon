@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
+from fractions import Fraction
 from itertools import combinations
 import math
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from ._common import compare_runtime_setup, margin_for_cutoff
 
@@ -841,6 +843,78 @@ def _clopper_pearson_upper(k: int, n: int, delta: float) -> float:
     return float(hi)
 
 
+def _is_bool_like(value: Any) -> bool:
+    """Reject Python ``bool`` and NumPy 1.x/2.x ``bool_``/``bool`` scalars without importing ``numpy``."""
+    return isinstance(value, bool) or type(value).__name__ in ("bool", "bool_")
+
+
+def _coerce_correct_flag(value: Any, *, idx: int) -> bool:
+    """Strictly parse a correctness label from bool / numpy.bool_ / exact {0, 1} int."""
+    if _is_bool_like(value):
+        return bool(value)
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        raise ValueError(f"correct[{idx}] must be boolean or 0/1, got {value!r}.")
+    # Support numpy integer scalars (e.g. np.int64(0/1)) without importing numpy.
+    if hasattr(value, "__index__") and not isinstance(value, (str, bytes, bytearray)):
+        iv = int(value.__index__())
+        if iv in (0, 1):
+            return bool(iv)
+        raise ValueError(f"correct[{idx}] must be boolean or 0/1, got {value!r}.")
+    raise ValueError(f"correct[{idx}] must be boolean or 0/1, got {type(value).__name__}: {value!r}.")
+
+
+def _margin_at_least_cutoff(cutoff: float, *, noise_band: float = 0.0) -> float:
+    """Return the smallest non-negative IEEE-754 margin keeping ``noise_band + margin >= cutoff``."""
+    if cutoff <= noise_band:
+        return 0.0
+    margin = max(0.0, cutoff - noise_band)
+    while noise_band + margin < cutoff and math.isfinite(margin):
+        margin = math.nextafter(margin, math.inf)
+    return float(margin)
+
+
+def _min_n_exact_binom(target_error: float, delta: float) -> int:
+    """Smallest integer ``n >= 1`` such that ``P(Binomial(n, target_error) == 0) <= delta``."""
+    log_inv_d = -math.log(delta)
+    use_exact = target_error < 1e-15
+    ratio = math.inf
+    if not use_exact:
+        denom = -math.log1p(-target_error)
+        ratio = log_inv_d / denom if denom > 0.0 else math.inf
+        use_exact = (not math.isfinite(ratio)) or ratio >= float(1 << 53)
+    if use_exact:
+        # For tiny p = target_error, -log1p(-p) == p to 15+ digits -> ceil(-log(delta) / p).
+        frac = Fraction(str(log_inv_d)) / Fraction(str(target_error))
+        q, rem = divmod(frac.numerator, frac.denominator)
+        return max(1, int(q + (1 if rem else 0)))
+    k = max(1, int(math.ceil(ratio)))
+    if k < (1 << 53):
+        while k > 1 and _binom_cdf_stdlib(0, k - 1, target_error) <= delta:
+            k -= 1
+        while k < (1 << 53) and _binom_cdf_stdlib(0, k, target_error) > delta:
+            k += 1
+    return int(k)
+
+
+def _order_stat_bonferroni_k_start(n_total: int, target_error: float, delta: float) -> int | None:
+    """Unique deterministic smallest rank ``k in 1..n_total`` where ``BinomCDF(0, k, target_error) <= delta/(n_total-k+1)``.
+
+    Depends strictly on ``(n_total, target_error, delta)`` (zero data peeking).
+    """
+    if n_total <= 0 or _binom_cdf_stdlib(0, n_total, target_error) > delta:
+        return None
+    lo, hi = 1, n_total
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _binom_cdf_stdlib(0, mid, target_error) <= delta / float(n_total - mid + 1):
+            hi = mid
+        else:
+            lo = mid + 1
+    return int(lo)
+
+
 def fit_conformal_margin(
     distances: Sequence[float],
     correct: Sequence[bool],
@@ -848,48 +922,349 @@ def fit_conformal_margin(
     target_error: float = 0.10,
     delta: float = 0.05,
     noise_band: float = 0.0,
+    multiple_testing: Literal["bonferroni", "dkw", "rcps_grid", "legacy_unadjusted"] = "bonferroni",
+    grid_cutoffs: Sequence[float] | None = None,
+    rcps_ucb_method: Literal["clopper_pearson", "hoeffding_kl"] = "clopper_pearson",
 ) -> tuple[float, dict[str, Any]]:
-    """Select minimum confidence margin above ``noise_band`` with binomial error UCB <= ``target_error``.
+    """Select minimum confidence margin above ``noise_band`` with PAC error UCB <= ``target_error``.
+
+    Eliminates unadjusted data-dependent prefix-peeking (which violates nominal ``delta`` by up to
+    4.5x under null distributions) via finite-sample multiple-testing control:
+
+    - ``"bonferroni"`` (default): Exact order-statistic Clopper-Pearson Bonferroni over deterministic
+      ranks ``k in [k_start, n]`` with threshold ``T_k = max(noise_band, D_(k+1))`` (zero Fit/Cal
+      split, exact conditional Binomial distribution even under arbitrary ties or non-monotone risk).
+    - ``"dkw"``: Zero-Fit-split simultaneous Massart-DKW ratio UCB via ``fast_shared._selective_risk``.
+    - ``"rcps_grid"``: Fit-frozen fixed-grid RCPS Bonferroni via ``fast_shared._selective_risk``
+      (requires explicit ``grid_cutoffs`` frozen on an independent split).
+    - ``"legacy_unadjusted"``: Deprecated unadjusted prefix scan retained only for explicit opt-in
+      reproduction (``pac_valid=False``).
 
     Returns ``(confidence_margin, metadata)`` using pure stdlib math so callers keep fast lazy imports.
     """
-    dists = [float(d) for d in distances]
-    flags = [bool(c) for c in correct]
+    if _is_bool_like(noise_band) or not math.isfinite(float(noise_band)) or float(noise_band) < 0.0:
+        raise ValueError("Expected finite, non-negative noise_band.")
+    if _is_bool_like(target_error) or not math.isfinite(float(target_error)) or not (0.0 < float(target_error) < 1.0):
+        raise ValueError("target_error must lie strictly in (0, 1).")
+    if _is_bool_like(delta) or not math.isfinite(float(delta)) or not (0.0 < float(delta) < 1.0):
+        raise ValueError("delta must lie strictly in (0, 1).")
+    if multiple_testing not in ("bonferroni", "dkw", "rcps_grid", "legacy_unadjusted"):
+        raise ValueError(
+            f"Unsupported multiple_testing={multiple_testing!r}; "
+            "expected 'bonferroni', 'dkw', 'rcps_grid', or 'legacy_unadjusted'."
+        )
+    if rcps_ucb_method not in ("clopper_pearson", "hoeffding_kl"):
+        raise ValueError(f"Unsupported rcps_ucb_method={rcps_ucb_method!r}; expected 'clopper_pearson' or 'hoeffding_kl'.")
+
+    noise_band_f = float(noise_band)
+    target_error_f = float(target_error)
+    delta_f = float(delta)
+
+    if multiple_testing == "rcps_grid":
+        if grid_cutoffs is None:
+            raise ValueError("grid_cutoffs is required when multiple_testing='rcps_grid' (must be Fit-frozen).")
+        norm_cutoffs: list[float] = []
+        for idx, val in enumerate(grid_cutoffs):
+            if _is_bool_like(val):
+                raise ValueError(f"grid_cutoffs[{idx}] cannot be bool.")
+            vf = float(val)
+            if not math.isfinite(vf) or vf < 0.0:
+                raise ValueError(f"grid_cutoffs[{idx}] must be finite and non-negative, got {val!r}.")
+            norm_cutoffs.append(vf)
+        if not norm_cutoffs:
+            raise ValueError("grid_cutoffs must be non-empty when multiple_testing='rcps_grid'.")
+    elif grid_cutoffs is not None:
+        raise ValueError("grid_cutoffs is only valid when multiple_testing='rcps_grid'.")
+    else:
+        norm_cutoffs = []
+
+    raw_dists = list(distances)
+    if any(_is_bool_like(d) for d in raw_dists):
+        raise ValueError("Expected finite, non-negative decision distances (bool not allowed).")
+    dists = [float(d) for d in raw_dists]
+    raw_correct = list(correct)
     n_total = len(dists)
-    if n_total == 0 or len(flags) != n_total:
+    if n_total == 0 or len(raw_correct) != n_total:
         raise ValueError("distances and correct must be non-empty and the same length.")
+    flags = [_coerce_correct_flag(c, idx=idx) for idx, c in enumerate(raw_correct)]
     if not all(math.isfinite(d) and d >= 0.0 for d in dists):
         raise ValueError("Expected finite, non-negative decision distances.")
-    if not math.isfinite(noise_band) or noise_band < 0.0:
-        raise ValueError("Expected finite, non-negative noise_band.")
-    if not math.isfinite(target_error) or not (0.0 < target_error < 1.0):
-        raise ValueError("target_error must lie strictly in (0, 1).")
-    if not math.isfinite(delta) or not (0.0 < delta < 1.0):
-        raise ValueError("delta must lie strictly in (0, 1).")
 
     # Sort descending by distance so each distinct distance cutoff admits a monotone prefix.
     paired = sorted(zip(dists, flags, strict=True), key=lambda row: row[0], reverse=True)
-    total_above_band = sum(1 for d, _ in paired if d > noise_band)
-    if total_above_band == 0:
-        return 0.0, {
+    neg_sorted_d = [-row[0] for row in paired]
+    pref_errs = [0] * (n_total + 1)
+    for i, (_, ok) in enumerate(paired):
+        pref_errs[i + 1] = pref_errs[i] + (0 if ok else 1)
+    total_above_band = bisect.bisect_left(neg_sorted_d, -noise_band_f)
+
+    def _meta(
+        *,
+        n_answered: int,
+        n_errors: int,
+        error_ucb: float,
+        achieved: bool,
+        n_hypotheses: int,
+        delta_adjusted: float,
+        feasible: bool,
+        min_n_required: int,
+    ) -> dict[str, Any]:
+        return {
             "n_total": n_total,
-            "n_answered": 0,
-            "n_errors": 0,
-            "empirical_error": None,
-            "error_ucb": 1.0,
-            "target_error": float(target_error),
-            "delta": float(delta),
-            "achieved": False,
+            "n_answered": n_answered,
+            "n_errors": n_errors,
+            "empirical_error": (float(n_errors) / float(n_answered)) if n_answered > 0 else None,
+            "error_ucb": float(error_ucb),
+            "target_error": target_error_f,
+            "delta": delta_f,
+            "achieved": achieved,
+            "multiple_testing": multiple_testing,
+            "pac_valid": multiple_testing != "legacy_unadjusted",
+            "n_hypotheses": int(n_hypotheses),
+            "delta_adjusted": float(delta_adjusted),
+            "feasible": bool(feasible),
+            "min_n_required": int(min_n_required),
         }
 
-    # Walk blocks of identical distance from largest to smallest (growing coverage).
-    # We keep the smallest margin (largest answered prefix) whose Clopper-Pearson UCB <= target_error.
+    if multiple_testing == "bonferroni":
+        min_n_req = _min_n_exact_binom(target_error_f, delta_f)
+        k_start = _order_stat_bonferroni_k_start(n_total, target_error_f, delta_f)
+        if k_start is None:
+            margin_fail = 0.0 if total_above_band == 0 else _margin_at_least_cutoff(paired[0][0], noise_band=noise_band_f)
+            return float(margin_fail), _meta(
+                n_answered=0,
+                n_errors=0,
+                error_ucb=1.0,
+                achieved=False,
+                n_hypotheses=0,
+                delta_adjusted=delta_f,
+                feasible=False,
+                min_n_required=min_n_req,
+            )
+        n_hyp = n_total - k_start + 1
+        delta_adj = delta_f / float(n_hyp)
+        if total_above_band == 0:
+            return 0.0, _meta(
+                n_answered=0,
+                n_errors=0,
+                error_ucb=1.0,
+                achieved=False,
+                n_hypotheses=n_hyp,
+                delta_adjusted=delta_adj,
+                feasible=True,
+                min_n_required=min_n_req,
+            )
+
+        # Scan descending from widest coverage (k = n_total) down to k_start and break on first pass.
+        # For each fixed k, T_k = max(noise_band, D_(k+1)) (D_(n+1) := -inf) and t_eff = noise_band + margin(T_k)
+        # is a deterministic function of (T_k, noise_band) alone, so conditioned on (T_k, |{i: d_i > t_eff}| = p),
+        # accepted errors follow Binomial(p, R(t_eff)) exactly even under arbitrary ties or non-monotone risk.
+        chosen: tuple[float, int, int] | None = None
+        prev_margin: float | None = None
+        for k in range(n_total, k_start - 1, -1):
+            raw_t = noise_band_f if k == n_total else max(noise_band_f, paired[k][0])
+            cand_margin = _margin_at_least_cutoff(raw_t, noise_band=noise_band_f)
+            if prev_margin is not None and cand_margin == prev_margin:
+                continue
+            prev_margin = cand_margin
+            t_eff = noise_band_f + cand_margin
+            p = bisect.bisect_left(neg_sorted_d, -t_eff) if math.isfinite(t_eff) else 0
+            errs_p = pref_errs[p]
+            if (
+                p > 0
+                and (float(errs_p) / float(p)) < target_error_f
+                and _binom_cdf_stdlib(errs_p, p, target_error_f) <= delta_adj
+            ):
+                chosen = (cand_margin, p, errs_p)
+                break
+
+        if chosen is not None:
+            margin, n_ans, n_err = chosen
+            ucb = min(target_error_f, _clopper_pearson_upper(n_err, n_ans, delta_adj))
+            return float(margin), _meta(
+                n_answered=n_ans,
+                n_errors=n_err,
+                error_ucb=ucb,
+                achieved=True,
+                n_hypotheses=n_hyp,
+                delta_adjusted=delta_adj,
+                feasible=True,
+                min_n_required=min_n_req,
+            )
+
+        margin_fail = _margin_at_least_cutoff(paired[0][0], noise_band=noise_band_f)
+        return float(margin_fail), _meta(
+            n_answered=0,
+            n_errors=0,
+            error_ucb=1.0,
+            achieved=False,
+            n_hypotheses=n_hyp,
+            delta_adjusted=delta_adj,
+            feasible=True,
+            min_n_required=min_n_req,
+        )
+
+    if multiple_testing == "dkw":
+        from fast_shared._selective_risk import calibrate_scrc_pac_dkw
+
+        scores = [-d for d in dists]
+        losses = [0.0 if ok else 1.0 for ok in flags]
+        cal = calibrate_scrc_pac_dkw(
+            scores,
+            losses,
+            alpha=target_error_f,
+            delta=delta_f,
+            xi=0.0,
+            bound_b=1.0,
+            is_binary=True,
+            max_threshold=-noise_band_f,
+        )
+        min_n_req = int(cal.min_n_required or 1)
+        delta_adj = 0.5 * delta_f
+        if total_above_band == 0:
+            return 0.0, _meta(
+                n_answered=0,
+                n_errors=0,
+                error_ucb=1.0,
+                achieved=False,
+                n_hypotheses=0,
+                delta_adjusted=delta_adj,
+                feasible=cal.feasible,
+                min_n_required=min_n_req,
+            )
+        if not cal.abstained:
+            eps_f = float(cal.details["dkw_eps"])
+            eps_l = float(cal.details["dkw_eps_loss"])
+            raw_cutoff = noise_band_f if cal.threshold is None else max(noise_band_f, -float(cal.threshold))
+            # Check primary cutoff first; if 1-ULP rounding in `noise_band + margin` dropped a borderline
+            # cluster, fall back cleanly to stricter cutoffs (still valid under simultaneous Massart-DKW).
+            cand_cutoffs = [raw_cutoff]
+            start_idx = bisect.bisect_left(neg_sorted_d, -raw_cutoff)
+            if start_idx > 0:
+                cand_cutoffs.extend(paired[i][0] for i in range(start_idx - 1, -1, -1))
+            seen_margins: set[float] = set()
+            for cand_c in cand_cutoffs:
+                margin = _margin_at_least_cutoff(cand_c, noise_band=noise_band_f)
+                if margin in seen_margins:
+                    continue
+                seen_margins.add(margin)
+                t_eff = noise_band_f + margin
+                actual_ans = bisect.bisect_left(neg_sorted_d, -t_eff) if math.isfinite(t_eff) else 0
+                actual_err = pref_errs[actual_ans]
+                c_lcb = (float(actual_ans) / float(n_total)) - eps_f
+                if actual_ans > 0 and c_lcb > 0.0:
+                    ucb = ((float(actual_err) / float(n_total)) + eps_l) / c_lcb
+                    if ucb <= target_error_f:
+                        return float(margin), _meta(
+                            n_answered=actual_ans,
+                            n_errors=actual_err,
+                            error_ucb=min(1.0, ucb),
+                            achieved=True,
+                            n_hypotheses=0,
+                            delta_adjusted=delta_adj,
+                            feasible=cal.feasible,
+                            min_n_required=min_n_req,
+                        )
+        margin_fail = _margin_at_least_cutoff(paired[0][0], noise_band=noise_band_f)
+        return float(margin_fail), _meta(
+            n_answered=0,
+            n_errors=0,
+            error_ucb=1.0,
+            achieved=False,
+            n_hypotheses=0,
+            delta_adjusted=delta_adj,
+            feasible=cal.feasible,
+            min_n_required=min_n_req,
+        )
+
+    if multiple_testing == "rcps_grid":
+        import sys
+        from fast_shared._selective_risk import calibrate_scrc_pac
+
+        # Deterministically normalize each Fit-frozen cutoff to exact IEEE-754 `noise_band + margin`
+        # so `-d < -t_eff` matches `d > noise_band + margin` bit-for-bit without peeking at calibration data.
+        # If `noise_band + margin` overflows float64 near FLT_MAX, cap to `sys.float_info.max` (strictly
+        # rejects all finite distances under `-d < -FLT_MAX` while preserving the Bonferroni grid slot).
+        eff_cutoffs: list[float] = []
+        for c in norm_cutoffs:
+            t_eff = noise_band_f + _margin_at_least_cutoff(c, noise_band=noise_band_f)
+            eff_cutoffs.append(t_eff if math.isfinite(t_eff) else sys.float_info.max)
+        cand_thresholds = [-t_eff for t_eff in eff_cutoffs]
+        scores = [-d for d in dists]
+        losses = [0.0 if ok else 1.0 for ok in flags]
+        cal = calibrate_scrc_pac(
+            scores,
+            losses,
+            candidate_thresholds=cand_thresholds,
+            alpha=target_error_f,
+            delta=delta_f,
+            xi=0.0,
+            bound_b=1.0,
+            is_binary=(rcps_ucb_method == "clopper_pearson"),
+        )
+        n_hyp = int(cal.details["n_grid"])
+        delta_adj = float(cal.details["delta_per_grid"])
+        min_n_req = int(cal.min_n_required or 1)
+        if total_above_band == 0:
+            return 0.0, _meta(
+                n_answered=0,
+                n_errors=0,
+                error_ucb=1.0,
+                achieved=False,
+                n_hypotheses=n_hyp,
+                delta_adjusted=delta_adj,
+                feasible=cal.feasible,
+                min_n_required=min_n_req,
+            )
+        if not cal.abstained and cal.threshold is not None:
+            raw_cutoff = max(noise_band_f, -float(cal.threshold))
+            margin = _margin_at_least_cutoff(raw_cutoff, noise_band=noise_band_f)
+            t_eff = noise_band_f + margin
+            actual_ans = bisect.bisect_left(neg_sorted_d, -t_eff) if math.isfinite(t_eff) else 0
+            actual_err = pref_errs[actual_ans]
+            if actual_ans == cal.cal_n_accepted and cal.cal_risk_bound is not None:
+                return float(margin), _meta(
+                    n_answered=actual_ans,
+                    n_errors=actual_err,
+                    error_ucb=float(cal.cal_risk_bound),
+                    achieved=True,
+                    n_hypotheses=n_hyp,
+                    delta_adjusted=delta_adj,
+                    feasible=cal.feasible,
+                    min_n_required=min_n_req,
+                )
+        margin_fail = _margin_at_least_cutoff(paired[0][0], noise_band=noise_band_f)
+        return float(margin_fail), _meta(
+            n_answered=0,
+            n_errors=0,
+            error_ucb=1.0,
+            achieved=False,
+            n_hypotheses=n_hyp,
+            delta_adjusted=delta_adj,
+            feasible=cal.feasible,
+            min_n_required=min_n_req,
+        )
+
+    # Deprecated `multiple_testing == "legacy_unadjusted"` path (retained strictly for explicit opt-in).
+    min_n_unadj = _min_n_exact_binom(target_error_f, delta_f)
+    if total_above_band == 0:
+        return 0.0, _meta(
+            n_answered=0,
+            n_errors=0,
+            error_ucb=1.0,
+            achieved=False,
+            n_hypotheses=1,
+            delta_adjusted=delta_f,
+            feasible=n_total >= min_n_unadj,
+            min_n_required=min_n_unadj,
+        )
+
     blocks: list[tuple[float, int, int]] = []
     idx = 0
     errors_so_far = 0
     while idx < n_total:
         cur_d = paired[idx][0]
-        if cur_d <= noise_band:
+        if cur_d <= noise_band_f:
             break
         j = idx
         while j < n_total and paired[j][0] == cur_d:
@@ -899,40 +1274,36 @@ def fit_conformal_margin(
         blocks.append((cur_d, j, errors_so_far))
         idx = j
 
-    chosen: tuple[float, int, int] | None = None
-    # Check widest coverage first (reverse order over blocks) or walk descending and keep latest passing:
-    # walking descending and updating `chosen` whenever UCB <= target_error naturally selects max coverage
-    # (smallest margin), even though empirical UCB can cross target_error non-monotonically.
+    chosen_leg: tuple[float, int, int] | None = None
     for cur_d, n_ans, n_err in blocks:
-        if (float(n_err) / float(n_ans)) < target_error and _binom_cdf_stdlib(n_err, n_ans, target_error) <= delta:
-            chosen = (cur_d, n_ans, n_err)
+        if (float(n_err) / float(n_ans)) < target_error_f and _binom_cdf_stdlib(n_err, n_ans, target_error_f) <= delta_f:
+            chosen_leg = (cur_d, n_ans, n_err)
 
-    achieved = chosen is not None
-    if chosen is not None:
-        cutoff, _, _ = chosen
-        margin = margin_for_cutoff(cutoff, noise_band=noise_band)
-        actual_ans = sum(1 for d in dists if d > noise_band + margin)
-        actual_err = sum(1 for d, ok in paired if d > noise_band + margin and not ok)
+    achieved = chosen_leg is not None
+    if chosen_leg is not None:
+        cutoff, _, _ = chosen_leg
+        margin = margin_for_cutoff(cutoff, noise_band=noise_band_f)
+        actual_ans = sum(1 for d in dists if d > noise_band_f + margin)
+        actual_err = sum(1 for d, ok in paired if d > noise_band_f + margin and not ok)
         n_ans, n_err = actual_ans, actual_err
     else:
-        # Strictest non-empty prefix (largest distance block) couldn't satisfy target_error at (1 - delta).
         max_d = blocks[0][0]
-        margin = max(0.0, max_d - noise_band)
-        actual_ans = sum(1 for d in dists if d > noise_band + margin)
-        actual_err = sum(1 for d, ok in paired if d > noise_band + margin and not ok)
+        margin = _margin_at_least_cutoff(max_d, noise_band=noise_band_f)
+        actual_ans = sum(1 for d in dists if d > noise_band_f + margin)
+        actual_err = sum(1 for d, ok in paired if d > noise_band_f + margin and not ok)
         n_ans, n_err = actual_ans, actual_err
 
-    ucb = _clopper_pearson_upper(n_err, n_ans, delta) if n_ans > 0 else 1.0
-    return float(margin), {
-        "n_total": n_total,
-        "n_answered": n_ans,
-        "n_errors": n_err,
-        "empirical_error": (float(n_err) / float(n_ans)) if n_ans > 0 else None,
-        "error_ucb": ucb,
-        "target_error": float(target_error),
-        "delta": float(delta),
-        "achieved": achieved,
-    }
+    ucb = _clopper_pearson_upper(n_err, n_ans, delta_f) if n_ans > 0 else 1.0
+    return float(margin), _meta(
+        n_answered=n_ans,
+        n_errors=n_err,
+        error_ucb=ucb,
+        achieved=achieved,
+        n_hypotheses=1,
+        delta_adjusted=delta_f,
+        feasible=n_total >= min_n_unadj,
+        min_n_required=min_n_unadj,
+    )
 
 
 def fit_noise_band(paired_scores: Any, *, score_step: float) -> float:

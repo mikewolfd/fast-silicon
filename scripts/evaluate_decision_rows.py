@@ -213,6 +213,7 @@ def _fit_profile(
     routing_coverage: float | None = None,
     target_error: float | None = None,
     delta: float = 0.05,
+    multiple_testing: str = "bonferroni",
 ) -> CalibrationProfile:
     fit_record: dict[str, Any] = {"n": len(rows), "ids_sha256": _digest([row["id"] for row in rows])}
     if task == "groundedness":
@@ -223,7 +224,12 @@ def _fit_profile(
         if target_error is not None:
             correct_flags = [(value >= cut) == truth for value, truth in zip(log_odds, truths, strict=True)]
             margin, conformal_info = fit_conformal_margin(
-                distances, correct_flags, target_error=target_error, delta=delta, noise_band=0.0,
+                distances,
+                correct_flags,
+                target_error=target_error,
+                delta=delta,
+                noise_band=0.0,
+                multiple_testing=multiple_testing,  # type: ignore[arg-type]
             )
             fit_record["conformal_risk"] = conformal_info
         else:
@@ -239,7 +245,12 @@ def _fit_profile(
                 for row, scores in zip(rows, trial, strict=True)
             ]
             margin, conformal_info = fit_conformal_margin(
-                leads, correct_flags, target_error=target_error, delta=delta, noise_band=0.0,
+                leads,
+                correct_flags,
+                target_error=target_error,
+                delta=delta,
+                noise_band=0.0,
+                multiple_testing=multiple_testing,  # type: ignore[arg-type]
             )
             fit_record["conformal_risk"] = conformal_info
         else:
@@ -341,6 +352,7 @@ def evaluate(
     routing_coverage: float | None = None,
     target_error: float | None = None,
     delta: float = 0.05,
+    multiple_testing: str = "bonferroni",
 ) -> dict[str, Any]:
     names = sorted(labels)
     tasks = {}
@@ -353,6 +365,7 @@ def evaluate(
         profile = _fit_profile(
             task, fit, [scores[row["id"]] for row in fit], names,
             routing_coverage=routing_coverage, target_error=target_error, delta=delta,
+            multiple_testing=multiple_testing,
         )
         if task == "routing":
             profile = replace(profile, fit_record={**profile.fit_record, "labels_sha256": _digest(labels)})
@@ -370,6 +383,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--routing-coverage", type=float, default=None, help="Optional floor coverage target in (0, 1]")
     parser.add_argument("--target-error", type=float, default=None, help="Optional conformal risk target error in (0, 1)")
     parser.add_argument("--delta", type=float, default=0.05, help="Conformal UCB confidence failure probability")
+    parser.add_argument(
+        "--multiple-testing",
+        choices=("bonferroni", "dkw", "legacy_unadjusted"),
+        default="bonferroni",
+        help="Multiple-testing PAC control for --target-error (default: bonferroni)",
+    )
     args = parser.parse_args(argv)
     source = os.environ.get(ROWS_ENV)
     if not source:
@@ -393,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
                 routing_coverage=args.routing_coverage,
                 target_error=args.target_error,
                 delta=args.delta,
+                multiple_testing=args.multiple_testing,
             )
     except (OSError, ValueError) as exc:
         parser.exit(2, f"{exc}\n")

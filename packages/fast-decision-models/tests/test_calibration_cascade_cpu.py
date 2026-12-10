@@ -652,17 +652,32 @@ def test_fit_score_threshold_and_conformal_margin_and_decoupled_lead_margin_cpu(
     labels = [0, 0, 1, 1]
     assert fit_score_threshold(log_odds, labels, metric="macro_f1") == pytest.approx(-1.5)
 
-    # Exact Clopper-Pearson UCB margin: outer 40 clean points (UCB <= 0.072 <= 0.10), inner 10 errors rejected.
-    dists = [5.0 - 0.01 * i for i in range(40)] + [0.5 - 0.01 * i for i in range(10)]
-    ok = [True] * 40 + [False] * 10
+    # PAC-valid order-statistic Bonferroni UCB margin: outer 70 clean points certified, inner 10 errors rejected.
+    dists = [5.0 - 0.01 * i for i in range(70)] + [0.5 - 0.01 * i for i in range(10)]
+    ok = [True] * 70 + [False] * 10
     margin, info = fit_conformal_margin(dists, ok, target_error=0.10, delta=0.05, noise_band=0.10)
     assert info["achieved"] is True
-    assert info["n_answered"] == 40
+    assert info["pac_valid"] is True
+    assert info["multiple_testing"] == "bonferroni"
+    assert info["n_answered"] == 70
     assert info["n_errors"] == 0
     assert info["error_ucb"] <= 0.10
     prof_conf = CalibrationProfile("toy", "grounded", "platt", threshold=0.0, noise_band=0.10, confidence_margin=margin)
-    assert prof_conf.decide(min(dists[:40])).verdict == "yes"
-    assert prof_conf.decide(max(dists[40:])).verdict == "uncertain"
+    assert prof_conf.decide(min(dists[:70])).verdict == "yes"
+    assert prof_conf.decide(max(dists[70:])).verdict == "uncertain"
+
+    # Underpowered 40-clean/10-error split honestly fails closed under default PAC Bonferroni,
+    # and only passes when explicitly opting into deprecated legacy_unadjusted.
+    dists_small = [5.0 - 0.01 * i for i in range(40)] + [0.5 - 0.01 * i for i in range(10)]
+    ok_small = [True] * 40 + [False] * 10
+    _, bonf_small = fit_conformal_margin(dists_small, ok_small, target_error=0.10, delta=0.05, noise_band=0.10)
+    assert bonf_small["achieved"] is False
+    _, leg_small = fit_conformal_margin(
+        dists_small, ok_small, target_error=0.10, delta=0.05, noise_band=0.10, multiple_testing="legacy_unadjusted"
+    )
+    assert leg_small["achieved"] is True
+    assert leg_small["pac_valid"] is False
+    assert leg_small["n_answered"] == 40
 
     # Impossible target returns achieved=False gracefully.
     _, fail_info = fit_conformal_margin([1.0, 2.0, 3.0], [True, False, True], target_error=0.10, delta=0.05)
