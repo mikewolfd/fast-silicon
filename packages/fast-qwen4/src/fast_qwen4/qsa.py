@@ -42,9 +42,15 @@ _SECTION = (11, 11, 10)
 # indexed prefill (no K/V copy, hardware MMA) and bit-exact with canonical QSA.
 _MASKED_SDPA_MAX_KEYS = 8192
 _MASKED_SDPA_MAX_MASK_ELEMS = 512 * 8192
+_QSA_INDEXER_BASE_SEED: int = 20261206
+_QSA_INDEXER_LAYER_SEED_STRIDE: int = 1009
 _LAST_B1_POS: tuple[int, mx.array] | None = None
 _ZERO_I32: mx.array | None = None
 _ZERO_U32: mx.array | None = None
+
+
+def _has_32b_metal_backend() -> bool:
+    return bool(mx.default_device() == mx.gpu and mx.metal.is_available())
 
 
 def _b1_pos_arr(pos: int) -> mx.array:
@@ -312,6 +318,9 @@ class BatchQSAKVCache:
         bf16_window: bool | None = None,
         n_sinks: int = 8,
         n_hot: int = 32,
+        layer_idx: int = 0,
+        indexer_seed: int | None = None,
+        transient_bf16_prefill: bool = True,
     ):
         if min(b_slots, cap, n_kv_heads, head_dim, index_head_dim, compress_ratio) <= 0:
             raise ValueError("cache dimensions must be positive")
@@ -331,6 +340,12 @@ class BatchQSAKVCache:
             raise ValueError(
                 "composed_jensen_32b QSA indexer requires b_slots=1; use rb2_112_32b for batched caches"
             )
+        if isinstance(layer_idx, bool) or not isinstance(layer_idx, int) or layer_idx < 0:
+            raise ValueError(f"layer_idx must be a non-negative integer; got {layer_idx!r}")
+        if indexer_seed is not None and (
+            isinstance(indexer_seed, bool) or not isinstance(indexer_seed, int)
+        ):
+            raise ValueError(f"indexer_seed must be None or an integer; got {indexer_seed!r}")
         if index_tail_ring is not None:
             if (
                 isinstance(index_tail_ring, bool)
@@ -365,6 +380,8 @@ class BatchQSAKVCache:
         self._shared_prefix: QSASnapshot | None = None
         self.indexer_mode: IndexerMode32B = indexer_mode
         self.indexer_jensen_beta: float | None = indexer_jensen_beta
+        self.layer_idx: int = int(layer_idx)
+        self.indexer_seed: int | None = None if indexer_seed is None else int(indexer_seed)
         self.index_tail_ring: int | None = index_tail_ring
         self._use_index_ring: bool = index_tail_ring is not None and cap > index_tail_ring
         self.offsets = [0] * b_slots
@@ -417,11 +434,15 @@ class BatchQSAKVCache:
         self._drop_pooled_bf16: bool = bool(
             indexer_mode != "bf16"
             and _can_32b_drop
-            and mx.default_device() == mx.gpu
-            and mx.metal.is_available()
+            and _has_32b_metal_backend()
         )
+        self._transient_bf16_prefill_init: bool = bool(
+            transient_bf16_prefill and self._drop_pooled_bf16 and b_slots == 1
+        )
+        self._transient_bf16_prefill: bool = self._transient_bf16_prefill_init
+        alloc_pooled_bf16 = (not self._drop_pooled_bf16) or self._transient_bf16_prefill
         self.pooled_keys = mx.zeros(
-            (b_slots, 0 if self._drop_pooled_bf16 else (cap // compress_ratio), index_head_dim),
+            (b_slots, (cap // compress_ratio) if alloc_pooled_bf16 else 0, index_head_dim),
             dtype=dtype,
         )
         self._positions = mx.zeros((b_slots, cap, 3), dtype=mx.int32)
@@ -430,16 +451,36 @@ class BatchQSAKVCache:
             True if indexer_mode == "rb2_112_32b" else (p == 0)
             for p in self.left_padding
         ]
+        resolved_indexer_seed = (
+            _QSA_INDEXER_BASE_SEED + self.layer_idx * _QSA_INDEXER_LAYER_SEED_STRIDE
+            if self.indexer_seed is None
+            else self.indexer_seed
+        )
         self._indexer_32b: QSAIndexer32BCache | None = (
             QSAIndexer32BCache(
                 mode=indexer_mode,
                 compress_ratio=compress_ratio,
                 jensen_beta=indexer_jensen_beta,
+                jensen_mode="linear",
+                seed=resolved_indexer_seed,
                 b_slots=b_slots,
             )
             if indexer_mode != "bf16"
             else None
         )
+
+    def release_prefill_pooled_bf16(self) -> int:
+        """Free transient BF16 `pooled_keys` post-prefill so decode holds only `32 B/block` keys."""
+        if not self._drop_pooled_bf16:
+            return 0
+        self._transient_bf16_prefill = False
+        if self.pooled_keys.shape[1] == 0:
+            return 0
+        freed = int(self.pooled_keys.nbytes)
+        self.pooled_keys = mx.zeros(
+            (self.b_slots, 0, self.index_head_dim), dtype=self.dtype
+        )
+        return freed
 
     @property
     def _indexer_32b_pos_ok(self) -> bool:
@@ -1088,6 +1129,10 @@ class BatchQSAKVCache:
                 self.offsets[s] = end
                 self._hot_sealed_end[s] = end
 
+    def reset(self, *, left_padding=None) -> None:
+        """Reset all slots and re-arm transient BF16 prefill state for the next request."""
+        self.reset_slots(tuple(range(self.b_slots)), left_padding=left_padding)
+
     def reset_slots(self, slot_ids, *, left_padding=None):
         """Reset slot offsets and left padding in place without touching capacity banks."""
         slots = tuple(slot_ids)
@@ -1121,6 +1166,15 @@ class BatchQSAKVCache:
                     True if self.indexer_mode == "rb2_112_32b" else (self.left_padding[s] == 0)
                 )
             self._indexer_32b.reset_slots(slots)
+        if self._transient_bf16_prefill_init and all(
+            o <= p for o, p in zip(self.offsets, self.left_padding)
+        ):
+            self._transient_bf16_prefill = True
+            want_blocks = self.cap // self.compress_ratio
+            if self.pooled_keys.shape[1] != want_blocks:
+                self.pooled_keys = mx.zeros(
+                    (self.b_slots, want_blocks, self.index_head_dim), dtype=self.dtype
+                )
 
     def snapshot_slot(self, slot_id, *, stop=None, materialize=True) -> QSASnapshot:
         """Capture a detached `[1, n, ...]` snapshot of valid columns `[pad, stop)` (+ shared prefix if attached)."""
@@ -1367,6 +1421,17 @@ class BatchQSAKVCache:
             if complete > 0 and self.pooled_keys.shape[1] > 0:
                 if snapshot.pooled_keys.shape[1] == complete:
                     self.pooled_keys[s, :complete] = snapshot.pooled_keys[0]
+                elif (
+                    compact_32b_snap
+                    and self._drop_pooled_bf16
+                    and self._indexer_32b is not None
+                    and snapshot.indexer_32b is not None
+                    and snapshot.indexer_32b.mode == self.indexer_mode
+                    and snapshot.indexer_32b.compress_ratio == self.compress_ratio
+                    and (self.indexer_mode == "rb2_112_32b" or (s == 0 and pad == 0))
+                    and (self.b_slots == 1 or int(snapshot.indexer_32b.seed) == self._indexer_32b.seed)
+                ):
+                    self.release_prefill_pooled_bf16()
                 else:
                     self.offsets[s] = pad + n
                     self.pooled_keys = mx.zeros((self.b_slots, 0, self.index_head_dim), dtype=self.dtype)
@@ -1455,6 +1520,9 @@ class BatchQSAKVCache:
             bf16_window=self.has_bf16_window,
             n_sinks=self.n_sinks,
             n_hot=self.n_hot,
+            layer_idx=self.layer_idx,
+            indexer_seed=self.indexer_seed if preserve_32b else None,
+            transient_bf16_prefill=bool(self._transient_bf16_prefill) if preserve_32b else False,
         )
         eff_indexer = self._indexer if indexer is None else indexer
         if tot_n > 0:
@@ -1799,7 +1867,7 @@ class Qwen4QSAIndexer(nn.Module):
             indexer_32b is None
             or self.n_heads != 4
             or self.head_dim != 128
-            or not (mx.default_device() == mx.gpu and mx.metal.is_available())
+            or not _has_32b_metal_backend()
         ):
             return False
         if slot_ids is None:
@@ -3032,7 +3100,8 @@ class Qwen4SparseAttention(nn.Module):
                 ends_all = columns + 1
                 s0 = slot_tuple[0]
                 if (
-                    (
+                    not (cache._transient_bf16_prefill and cache.pooled_keys.shape[1] > 0)
+                    and (
                         cache.indexer_mode == "rb2_112_32b"
                         or (slot_tuple == (0,) and slot_pad == 0)
                     )
@@ -3131,7 +3200,8 @@ class Qwen4SparseAttention(nn.Module):
                         ends_j = col_j + 1
                         s0 = slot_tuple[0]
                         if (
-                            (cache.indexer_mode == "rb2_112_32b" or (slot_tuple == (0,) and slot_pad == 0))
+                            not (cache._transient_bf16_prefill and cache.pooled_keys.shape[1] > 0)
+                            and (cache.indexer_mode == "rb2_112_32b" or (slot_tuple == (0,) and slot_pad == 0))
                             and self.indexer.can_use_32b(
                                 cache._indexer_32b,
                                 (comp_j,),
@@ -3492,8 +3562,15 @@ class Qwen4SparseAttention(nn.Module):
                 return out_sub
 
             sub_row_complete = [row_complete[i] for i in sub_idx]
+            use_transient_bf16 = bool(
+                t > 1
+                and cache is not None
+                and cache._transient_bf16_prefill
+                and cache.pooled_keys.shape[1] > 0
+            )
             if (
-                cache is not None
+                not use_transient_bf16
+                and cache is not None
                 and (
                     cache.indexer_mode == "rb2_112_32b"
                     or (len(sub_idx) == 1 and sub_slots == (0,) and sub_pad_list[0] == 0)
@@ -3521,7 +3598,11 @@ class Qwen4SparseAttention(nn.Module):
                     self.indexer.pool(sub_ik, sub_pos)
                     if cache is None
                     else cache._select_rows(
-                        cache._ensure_pooled_bf16(self.indexer), sub_slots, sub_complete
+                        cache.pooled_keys
+                        if cache.pooled_keys.shape[1] >= sub_complete
+                        else cache._ensure_pooled_bf16(self.indexer),
+                        sub_slots,
+                        sub_complete,
                     )
                 )
                 selection = self.indexer.select(

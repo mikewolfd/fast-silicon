@@ -903,6 +903,10 @@ class FastQwen4RollingEngine:
         # Stage B: prefill remaining suffixes, packed within the admitted window by schema & length.
         remaining_slots = [s for s in window_slots if suffix_queues[s.slot_id]]
         if not remaining_slots:
+            if len(window_slots) == 1 and all(
+                lc.b_slots == 1 for lc in cache.layers if isinstance(lc, BatchQSAKVCache)
+            ):
+                cache.release_prefill_pooled_bf16()
             return
         remaining_slots.sort(
             key=lambda s: (
@@ -1123,6 +1127,10 @@ class FastQwen4RollingEngine:
                         stats["prefix_published"] += 1
                     else:
                         stats["prefix_publish_rejected"] += 1
+        if len(window_slots) == 1 and all(
+            lc.b_slots == 1 for lc in cache.layers if isinstance(lc, BatchQSAKVCache)
+        ):
+            cache.release_prefill_pooled_bf16()
 
     def _run_pass(
         self,
@@ -1240,6 +1248,10 @@ class FastQwen4RollingEngine:
                 kv_mode=eff_kv_mode,
                 indexer_mode=eff_idx_mode,
                 indexer_jensen_beta=getattr(self.engine, "indexer_jensen_beta", None),
+                indexer_seed=getattr(self.engine, "indexer_seed", None),
+                indexer_transient_bf16_prefill=getattr(
+                    self.engine, "indexer_transient_bf16_prefill", True
+                ),
             )
         if shared_qsa_snaps is not None:
             for li, (layer, layer_cache) in enumerate(zip(model.layers, cache.layers)):

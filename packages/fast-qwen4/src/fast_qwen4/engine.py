@@ -433,6 +433,8 @@ class FastQwen4Engine:
         kv_mode="auto",
         indexer_mode="auto",
         indexer_jensen_beta: float | None = None,
+        indexer_seed: int | None = None,
+        indexer_transient_bf16_prefill: bool = True,
         load_mtp="auto",
         load_vision: bool = False,
         vision_model=None,
@@ -468,6 +470,12 @@ class FastQwen4Engine:
         ):
             raise ValueError(
                 f"indexer_jensen_beta must be finite and >= 0; got {indexer_jensen_beta!r}"
+            )
+        if indexer_seed is not None and (
+            isinstance(indexer_seed, bool) or not isinstance(indexer_seed, int)
+        ):
+            raise ValueError(
+                f"indexer_seed must be None or an integer; got {indexer_seed!r}"
             )
         if load_mtp not in ("auto", False, True):
             raise ValueError(
@@ -537,6 +545,10 @@ class FastQwen4Engine:
         self.indexer_jensen_beta = (
             None if indexer_jensen_beta is None else float(indexer_jensen_beta)
         )
+        self.indexer_seed: int | None = (
+            None if indexer_seed is None else int(indexer_seed)
+        )
+        self.indexer_transient_bf16_prefill: bool = bool(indexer_transient_bf16_prefill)
         self._load_mtp_policy = load_mtp
         self._mtp_unavailable = False
         self._model_dir = None
@@ -840,6 +852,8 @@ class FastQwen4Engine:
             kv_mode=eff_kv,
             indexer_mode=eff_indexer,
             indexer_jensen_beta=self.indexer_jensen_beta,
+            indexer_seed=self.indexer_seed,
+            indexer_transient_bf16_prefill=self.indexer_transient_bf16_prefill,
         )
 
     def ensure_vision_loaded(self):
@@ -1366,6 +1380,18 @@ class FastQwen4Engine:
         mx.async_eval(hidden)
         return hidden
 
+    @staticmethod
+    def _release_prefill_pooled_bf16(cache) -> int:
+        rel = getattr(cache, "release_prefill_pooled_bf16", None)
+        if callable(rel):
+            return int(rel())
+        freed = 0
+        for entry in getattr(cache, "layers", ()):
+            entry_rel = getattr(entry, "release_prefill_pooled_bf16", None)
+            if callable(entry_rel):
+                freed += int(entry_rel())
+        return freed
+
     def _prefill(self, ids, cache):
         tokens = np.asarray([ids], dtype=np.int32)
         size = self.prefill_chunk_size
@@ -1389,6 +1415,7 @@ class FastQwen4Engine:
                 for i, plan in plans.items():
                     _, embeds[i], cache.ple_states[i].prev_tokens = next(plan)
                 hidden = self._forward(tokens[:, sl], cache, embeds)
+            self._release_prefill_pooled_bf16(cache)
             return hidden
 
     def _prefill_with_streams(self, ids, cache, mtp_tracker):
@@ -1443,6 +1470,7 @@ class FastQwen4Engine:
                     )
                     mtp_pos += w - 1
                 prev_stream = streams_chunk[:, -1:, :]
+            self._release_prefill_pooled_bf16(cache)
             return prev_stream
 
     def _decode(self, token_id, cache):

@@ -287,10 +287,19 @@ def qwen4_multimodal_prefill(
         if stop == total_len:
             last_mixed = model.hyper_connection_mixer(last_streams)
 
-    if cache is not None and rope_offset_delta != 0:
-        for entry in cache.layers:
-            if hasattr(entry, "rope_offset_delta"):
-                entry.rope_offset_delta = int(rope_offset_delta)
+    if cache is not None:
+        if rope_offset_delta != 0:
+            for entry in cache.layers:
+                if hasattr(entry, "rope_offset_delta"):
+                    entry.rope_offset_delta = int(rope_offset_delta)
+        rel = getattr(cache, "release_prefill_pooled_bf16", None)
+        if callable(rel):
+            rel()
+        else:
+            for entry in getattr(cache, "layers", ()):
+                entry_rel = getattr(entry, "release_prefill_pooled_bf16", None)
+                if callable(entry_rel):
+                    entry_rel()
 
     assert last_streams is not None and last_mixed is not None
     if return_streams:

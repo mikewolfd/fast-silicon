@@ -1286,7 +1286,7 @@ def indexer_composed_single_launch_metal(
 # 3. Stateful `QSAIndexer32BCache` (8x Compressed Pooled Index Block Mirror)
 # ---------------------------------------------------------------------------
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=64)
 def _sample_haar_orthogonal_cached(n: int, seed: int) -> np.ndarray:
     rng = np.random.default_rng(int(seed))
     g = rng.standard_normal((n, n), dtype=np.float64)
@@ -1438,6 +1438,7 @@ class QSAIndexer32BCache:
         mode: Literal["rb2_112_32b", "composed_jensen_32b"] = "rb2_112_32b",
         compress_ratio: int = 4,
         jensen_beta: float | None = None,
+        jensen_mode: Literal["linear"] = "linear",
         axis_mode: Literal["pc1", "mu", "e0_star"] = "pc1",
         profile: RoPEProfile = ROPE_QWEN4_INDEXER_D128,
         cal_blocks: int = 512,
@@ -1447,6 +1448,10 @@ class QSAIndexer32BCache:
     ) -> None:
         if mode not in ("rb2_112_32b", "composed_jensen_32b"):
             raise ValueError(f"Unsupported 32B indexer mode {mode!r}")
+        if jensen_mode != "linear":
+            raise ValueError(
+                f"Unsupported jensen_mode {jensen_mode!r}; only 'linear' is supported"
+            )
         if cal_blocks < 1:
             raise ValueError("cal_blocks must be positive")
         if isinstance(b_slots, bool) or not isinstance(b_slots, int) or b_slots < 1:
@@ -1460,6 +1465,7 @@ class QSAIndexer32BCache:
         self.jensen_beta = float(
             (0.25 if mode == "composed_jensen_32b" else 0.0) if jensen_beta is None else jensen_beta
         )
+        self.jensen_mode: Literal["linear"] = jensen_mode
         self.axis_mode = axis_mode
         self.profile = profile
         self.cal_blocks = int(cal_blocks)
@@ -1904,6 +1910,7 @@ class QSAIndexer32BCache:
             jensen_beta=self.jensen_beta,
             out_len=eff_len,
             k_tile=kt,
+            jensen_mode=self.jensen_mode,
         )
 
     def score_blocks(self, iq_4d: mx.array, complete_per_t: mx.array) -> mx.array:
@@ -1941,6 +1948,7 @@ class QSAIndexer32BCache:
                 jensen_beta=self.jensen_beta,
                 out_len=self.slot_n_blocks[0],
                 k_tile=kt,
+                jensen_mode=self.jensen_mode,
             )
         assert self.c_pre_mx is not None and self.e0_mx is not None and self.s_head_mx is not None
         return indexer_composed_single_launch_metal(
@@ -1956,6 +1964,7 @@ class QSAIndexer32BCache:
             out_len=self.slot_n_blocks[0],
             pos_stride=self.compress_ratio,
             k_tile=kt,
+            jensen_mode=self.jensen_mode,
             profile=self.profile,
         )
 

@@ -193,6 +193,7 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_fast_qwen4_l5_direct_load_cpu.py \
 		packages/fast-qwen4/tests/test_b_gt_8_qsa_router_floor_cpu.py \
 		packages/fast-qwen4/tests/test_qsa_indexer_auto_cpu.py \
+		packages/fast-qwen4/tests/test_qsa_indexer_4v6l_cpu.py \
 		packages/fast-qwen4/tests/test_wave4_mtp_loop_breaker_cpu.py \
 		packages/fast-qwen4/tests/test_wave4_switch_glu_mixed_cpu.py \
 		packages/fast-qwen4/tests/test_wave5_qwen4_packager_cpu.py \
