@@ -3997,6 +3997,112 @@ def test_cli_tune_relax_require_to_prefer_fs_akyv(
     assert out2["spec"]["prefer"] == {"hostname": "m4-pro"}
 
 
+def test_cli_external_lock_banner_status_why_and_nodes_why_fs_u41c(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-u41c: status --why holder age/ownership formatting, blocked_by_external_lock banner threshold, and nodes why <node>."""
+    from fast_worker import cli
+    from fast_worker.models import (
+        BurdenState,
+        NodeCapabilities,
+        NodeConfig,
+        NodeRecord,
+        NodeTelemetry,
+    )
+    from fast_worker.store import StateStore
+
+    store = StateStore(tmp_path / "u41c_cli.db")
+    try:
+        # 1. Under warn threshold (1200s < 1800s): NO blocked_by_external_lock banner, but status --why still shows age/ownership.
+        store.register_node(
+            "m5-base",
+            NodeCapabilities(
+                os="darwin",
+                arch="arm64",
+                chip_family="M5",
+                mem_gb=24.0,
+                cpu_cores=10,
+                perf_cores=4,
+                eff_cores=6,
+                gpu_cores=10,
+                has_nax=True,
+                ane_cores=16,
+            ),
+            config=NodeConfig(external_lock_warn_sec=1800.0, legacy_gpu_lock_path="/tmp/m5_gpu_validation.lock"),
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.CONTENDED_EXTERNAL,
+                free_uma_gb=16.0,
+                agx_util_pct=91.0,
+                external_flock_held=True,
+                external_flock_holder="pid=56578 cmd=python3.12",
+                external_flock_holder_first_seen_at=1000.0,
+                external_flock_holder_age_sec=1200.0,
+                external_flock_holder_cwd="eval-proj",
+                external_flock_holder_ownership="external",
+            ),
+            now=2200.0,
+        )
+        st_under = store.build_cluster_status(include_why=True, now=2200.0)
+        txt_under = cli._format_status_text(st_under, include_why=True)
+        assert "blocked_by_external_lock" not in txt_under
+        assert "external lock held for 20m by python3.12 (external) cwd=eval-proj" in txt_under
+
+        # 2. Above warn threshold (3h12m = 11520s >= 1800s): banner SHOWN and status --why shows '3h12m'.
+        store.heartbeat_node(
+            "m5-base",
+            NodeTelemetry(
+                burden_state=BurdenState.CONTENDED_EXTERNAL,
+                free_uma_gb=16.0,
+                agx_util_pct=91.0,
+                external_flock_held=True,
+                external_flock_holder="pid=56578 cmd=python3.12",
+                external_flock_holder_first_seen_at=1000.0,
+                external_flock_holder_age_sec=11520.0,
+                external_flock_holder_cwd="fast-silicon",
+                external_flock_holder_ownership="orphaned fast-worker child",
+            ),
+            now=12520.0,
+        )
+        st_over = store.build_cluster_status(include_why=True, now=12520.0)
+        txt_over = cli._format_status_text(st_over, include_why=True)
+        assert "blocked_by_external_lock" in txt_over
+        assert "external lock held for 3h12m by python3.12 (orphaned fast-worker child) cwd=fast-silicon" in txt_over
+
+        # 3. fast-worker nodes why <node> prints full holder details (text + JSON) & nodes set --external-lock-warn-sec works.
+        fake = FakeCoordinatorClient()
+        node_rec = store.get_node("m5-base")
+        fake.list_nodes = lambda: [node_rec]  # type: ignore[method-assign]
+        monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+        assert cli.main(["nodes", "why", "m5-base"]) == 0
+        why_txt = capsys.readouterr().out
+        assert "external lock held for 3h12m by python3.12 (orphaned fast-worker child)" in why_txt
+        assert "holder_cwd_basename: fast-silicon" in why_txt
+        assert "never auto-kills external processes" in why_txt
+
+        assert cli.main(["nodes", "why", "m5-base", "--json"]) == 0
+        why_json = json.loads(capsys.readouterr().out)
+        assert why_json["blocked_by_external_lock"] is True
+        assert why_json["external_flock_holder_age_sec"] == 11520.0
+        assert why_json["external_flock_holder_ownership"] == "orphaned fast-worker child"
+        assert why_json["external_flock_holder_cwd"] == "fast-silicon"
+
+        captured_updates: list[dict[str, Any]] = []
+        fake.update_node = lambda nid, upd: (  # type: ignore[method-assign]
+            captured_updates.append(dict(upd))
+            or NodeRecord(node_id=nid, caps=NodeCapabilities(), config=NodeConfig(external_lock_warn_sec=float(upd["external_lock_warn_sec"])))
+        )
+        assert cli.main(["nodes", "set", "m5-base", "--external-lock-warn-sec", "900", "--json"]) == 0
+        set_json = json.loads(capsys.readouterr().out)
+        assert captured_updates[-1] == {"external_lock_warn_sec": 900.0}
+        assert set_json["config"]["external_lock_warn_sec"] == 900.0
+    finally:
+        store.close()
+
+
+
 
 
 

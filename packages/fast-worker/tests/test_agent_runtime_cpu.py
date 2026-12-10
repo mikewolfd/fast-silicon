@@ -5753,6 +5753,99 @@ def test_agent_midrun_own_agx_valid_and_sustained_contender_invalidates_fs_k8ad(
         agent_bad.shutdown(grace_sec=0.5)
 
 
+def test_agent_external_flock_holder_age_ownership_and_cwd_basename_fs_u41c(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fs-u41c: tracks external flock holder first-seen/age, resets on PID change or release, detects orphan vs external ownership, and keeps cwd PII-safe."""
+    from fast_worker import agent as agent_mod
+    from fast_worker import legacy_lock as ll
+
+    # 1. Pure helper checks: PII-safe cwd basename & ownership classification.
+    assert ll._sanitize_cwd_basename("/var/tmp/workspace/fast-silicon/") == "fast-silicon"  # noqa: SLF001
+    assert ll._classify_env_text_ownership("python3.12 PATH=/usr/bin FAST_SILICON_GPU_LOCK_HELD=1") == "orphaned fast-worker child"  # noqa: SLF001
+    assert ll._classify_env_text_ownership("PATH=/usr/bin\x00FAST_SILICON_GPU_LOCK_HELD_PATH=/tmp/m5.lock\x00") == "orphaned fast-worker child"  # noqa: SLF001
+    assert ll._classify_env_text_ownership("python3.12 PATH=/usr/bin HOME=/var/empty") == "external"  # noqa: SLF001
+    assert ll._classify_env_text_ownership("python3.12 run.py") == "unknown"  # noqa: SLF001
+
+    # 2. Fake external lock holder tracked across heartbeats in WorkerAgent.
+    lock_file = tmp_path / "m5_fake.lock"
+    lock_file.write_text("", encoding="utf-8")
+
+    state = {
+        "busy": True,
+        "info": ll.ExternalFlockHolderInfo(
+            summary="pid=56578 cmd=python3.12",
+            pid=56578,
+            cmd="python3.12",
+            cwd_basename="my-project",
+            ownership="orphaned fast-worker child",
+        ),
+    }
+    monkeypatch.setattr(agent_mod, "is_lock_busy", lambda _p: bool(state["busy"]))
+    monkeypatch.setattr(ll, "is_lock_busy", lambda _p: bool(state["busy"]))
+    monkeypatch.setattr(
+        ll,
+        "inspect_external_flock_holder_details",
+        lambda _p, timeout_sec=2.0: state["info"] if state["busy"] else None,
+    )
+
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "u41c",
+            legacy_gpu_lock_path=str(lock_file),
+            burden_interval_sec=0.5,
+            claim_poll_sec=0.5,
+        ),
+        probe=probe,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+
+    _, tel1 = agent._sample_and_assess_burden(force_quiescence_scan=True, allow_flock_holder_probe=True)  # noqa: SLF001
+    assert tel1.external_flock_held is True
+    assert tel1.external_flock_holder == "pid=56578 cmd=python3.12"
+    assert tel1.external_flock_holder_cwd == "my-project"
+    assert tel1.external_flock_holder_ownership == "orphaned fast-worker child"
+    assert tel1.external_flock_holder_first_seen_at is not None
+    assert tel1.external_flock_holder_age_sec is not None
+    first_seen_1 = tel1.external_flock_holder_first_seen_at
+
+    # Backdate internal monotonic clock by 200s to verify age advances without sleeping.
+    agent._flock_holder_first_seen_mono = time.monotonic() - 200.0  # noqa: SLF001
+    _, tel2 = agent._sample_and_assess_burden(force_quiescence_scan=True, allow_flock_holder_probe=True)  # noqa: SLF001
+    assert tel2.external_flock_holder_first_seen_at == first_seen_1
+    assert tel2.external_flock_holder_age_sec is not None and tel2.external_flock_holder_age_sec >= 199.0
+
+    # PID change resets first_seen / age and updates ownership cleanly.
+    state["info"] = ll.ExternalFlockHolderInfo(
+        summary="pid=59910 cmd=python3.13",
+        pid=59910,
+        cmd="python3.13",
+        cwd_basename="other-repo",
+        ownership="external",
+    )
+    agent._cached_flock_holder_mono = 0.0  # force cache refresh  # noqa: SLF001
+    _, tel3 = agent._sample_and_assess_burden(force_quiescence_scan=True, allow_flock_holder_probe=True)  # noqa: SLF001
+    assert tel3.external_flock_holder == "pid=59910 cmd=python3.13"
+    assert tel3.external_flock_holder_ownership == "external"
+    assert tel3.external_flock_holder_cwd == "other-repo"
+    assert tel3.external_flock_holder_age_sec is not None and tel3.external_flock_holder_age_sec < 5.0
+
+    # Lock release clears all holder telemetry cleanly.
+    state["busy"] = False
+    _, tel4 = agent._sample_and_assess_burden(force_quiescence_scan=True, allow_flock_holder_probe=True)  # noqa: SLF001
+    assert tel4.external_flock_held is False
+    assert tel4.external_flock_holder is None
+    assert tel4.external_flock_holder_first_seen_at is None
+    assert tel4.external_flock_holder_age_sec is None
+    assert tel4.external_flock_holder_cwd is None
+    assert tel4.external_flock_holder_ownership is None
+
+
+
 
 
 

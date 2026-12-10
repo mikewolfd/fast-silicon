@@ -1243,9 +1243,14 @@ class WorkerAgent:
         self._cached_quiescence: QuiescenceReport | None = None
         self._cached_quiescence_mono: float = 0.0
         self._cached_flock_holder: str | None = None
+        self._cached_flock_holder_info: legacy_lock.ExternalFlockHolderInfo | None = None
         self._cached_flock_holder_path: str | None = None
         self._cached_flock_holder_mono: float = 0.0
         self._flock_holder_refreshing: bool = False
+        self._flock_holder_first_seen_wall: float | None = None
+        self._flock_holder_first_seen_mono: float | None = None
+        self._flock_holder_tracked_path: str | None = None
+        self._flock_holder_tracked_pid: int | None = None
         self._latest_assessment: BurdenAssessment | None = None
         self._latest_telemetry: NodeTelemetry | None = None
 
@@ -1695,23 +1700,44 @@ class WorkerAgent:
             return None
         return None
 
-    def _refresh_flock_holder_sync(self, lock_path_str: str) -> str | None:
+    def _probe_flock_holder_info(
+        self,
+        lock_path_str: str,
+    ) -> legacy_lock.ExternalFlockHolderInfo | None:
+        details_fn = getattr(legacy_lock, "inspect_external_flock_holder_details", None)
+        if callable(details_fn):
+            try:
+                info = details_fn(lock_path_str)
+                if isinstance(info, legacy_lock.ExternalFlockHolderInfo) and info.summary.strip():
+                    return info
+            except Exception:
+                pass
+        raw = self._probe_flock_holder_value(lock_path_str)
+        if not raw:
+            return None
+        pid, cmd = legacy_lock.extract_primary_holder_pid_cmd(raw)
+        return legacy_lock.ExternalFlockHolderInfo(summary=raw, pid=pid, cmd=cmd)
+
+    def _refresh_flock_holder_sync(
+        self, lock_path_str: str
+    ) -> legacy_lock.ExternalFlockHolderInfo | None:
         with self._state_lock:
             if self._flock_holder_refreshing:
                 return (
-                    self._cached_flock_holder
+                    self._cached_flock_holder_info
                     if self._cached_flock_holder_path == lock_path_str
                     else None
                 )
             self._flock_holder_refreshing = True
-        holder: str | None = None
+        info: legacy_lock.ExternalFlockHolderInfo | None = None
         try:
-            holder = self._probe_flock_holder_value(lock_path_str)
-            return holder
+            info = self._probe_flock_holder_info(lock_path_str)
+            return info
         finally:
             now_done = time.monotonic()
             with self._state_lock:
-                self._cached_flock_holder = holder
+                self._cached_flock_holder_info = info
+                self._cached_flock_holder = info.summary if info is not None else None
                 self._cached_flock_holder_path = lock_path_str
                 self._cached_flock_holder_mono = now_done
                 self._flock_holder_refreshing = False
@@ -1723,13 +1749,14 @@ class WorkerAgent:
             self._flock_holder_refreshing = True
 
         def _worker() -> None:
-            holder: str | None = None
+            info: legacy_lock.ExternalFlockHolderInfo | None = None
             try:
-                holder = self._probe_flock_holder_value(lock_path_str)
+                info = self._probe_flock_holder_info(lock_path_str)
             finally:
                 now_done = time.monotonic()
                 with self._state_lock:
-                    self._cached_flock_holder = holder
+                    self._cached_flock_holder_info = info
+                    self._cached_flock_holder = info.summary if info is not None else None
                     self._cached_flock_holder_path = lock_path_str
                     self._cached_flock_holder_mono = now_done
                     self._flock_holder_refreshing = False
@@ -1766,25 +1793,66 @@ class WorkerAgent:
                 state_val = BurdenState(assessment.burden_state)
         ext_flock_held = bool(external_flock or assessment.quiescence.external_flock_held)
         ext_flock_holder: str | None = None
+        ext_flock_holder_info: legacy_lock.ExternalFlockHolderInfo | None = None
+        ext_flock_first_seen: float | None = None
+        ext_flock_age_sec: float | None = None
+        ext_flock_cwd: str | None = None
+        ext_flock_ownership: str | None = None
         lock_path_str = snap.get("lock_path")
         if ext_flock_held and lock_path_str:
             now_mono = time.monotonic()
+            now_wall = float(sample.timestamp) if sample.timestamp > 0.0 else time.time()
             with self._state_lock:
                 same_path = self._cached_flock_holder_path == lock_path_str
                 cache_valid = same_path and (now_mono - self._cached_flock_holder_mono) < 10.0
-                cached_val = self._cached_flock_holder if same_path else None
+                cached_info = self._cached_flock_holder_info if same_path else None
             if cache_valid:
-                ext_flock_holder = cached_val
+                ext_flock_holder_info = cached_info
             elif allow_flock_holder_probe:
-                ext_flock_holder = self._refresh_flock_holder_sync(lock_path_str)
+                ext_flock_holder_info = self._refresh_flock_holder_sync(lock_path_str)
             else:
-                ext_flock_holder = cached_val
+                ext_flock_holder_info = cached_info
                 self._schedule_flock_holder_refresh_async(lock_path_str)
+            if ext_flock_holder_info is not None:
+                ext_flock_holder = ext_flock_holder_info.summary
+                ext_flock_cwd = ext_flock_holder_info.cwd_basename
+                ext_flock_ownership = ext_flock_holder_info.ownership
+                holder_pid = ext_flock_holder_info.pid
+            else:
+                holder_pid = None
+            with self._state_lock:
+                path_changed = self._flock_holder_tracked_path != lock_path_str
+                pid_changed = (
+                    self._flock_holder_tracked_pid is not None
+                    and holder_pid is not None
+                    and self._flock_holder_tracked_pid != holder_pid
+                )
+                if (
+                    self._flock_holder_first_seen_mono is None
+                    or path_changed
+                    or pid_changed
+                ):
+                    self._flock_holder_first_seen_mono = now_mono
+                    self._flock_holder_first_seen_wall = now_wall
+                    self._flock_holder_tracked_path = lock_path_str
+                    self._flock_holder_tracked_pid = holder_pid
+                elif self._flock_holder_tracked_pid is None and holder_pid is not None:
+                    self._flock_holder_tracked_pid = holder_pid
+                ext_flock_first_seen = self._flock_holder_first_seen_wall
+                ext_flock_age_sec = round(
+                    max(0.0, now_mono - self._flock_holder_first_seen_mono),
+                    1,
+                )
         else:
             with self._state_lock:
                 self._cached_flock_holder = None
+                self._cached_flock_holder_info = None
                 self._cached_flock_holder_path = None
                 self._cached_flock_holder_mono = 0.0
+                self._flock_holder_first_seen_wall = None
+                self._flock_holder_first_seen_mono = None
+                self._flock_holder_tracked_path = None
+                self._flock_holder_tracked_pid = None
 
         raw_swap_free = getattr(sample, "swap_free_mib", None)
         swap_free_mib: float | None = None
@@ -1820,6 +1888,10 @@ class WorkerAgent:
             external_contender_summary=ext_contender_summary,
             external_flock_held=ext_flock_held,
             external_flock_holder=ext_flock_holder,
+            external_flock_holder_first_seen_at=ext_flock_first_seen,
+            external_flock_holder_age_sec=ext_flock_age_sec,
+            external_flock_holder_cwd=ext_flock_cwd,
+            external_flock_holder_ownership=ext_flock_ownership,
             active_jobs=int(snap["active_jobs"]),
             active_mem_gb=float(snap["active_mem_gb"]),
             active_cpu_cores=int(snap["active_cpu_cores"]),

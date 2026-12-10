@@ -20,6 +20,7 @@ Key guarantees:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import errno
 import fcntl
 import hashlib
@@ -30,6 +31,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -310,6 +312,164 @@ def inspect_external_flock_holder(
         return _parse_lsof_flock_output(res.stdout, self_pid=os.getpid())
     except Exception:
         return None
+
+
+_HOLDER_PID_RE = re.compile(r"\bpid=(\d+)\b")
+_HOLDER_CMD_RE = re.compile(r"\bcmd=([^\s]+)")
+_ENV_TOKEN_RE = re.compile(r"(?:^|\s)[A-Z_][A-Z0-9_]{1,40}=")
+
+
+@dataclass(frozen=True)
+class ExternalFlockHolderInfo:
+    """Sanitized inspection details for an external legacy-flock holder (fs-u41c)."""
+
+    summary: str
+    pid: int | None = None
+    cmd: str | None = None
+    cwd_basename: str | None = None
+    ownership: str = "unknown"  # "orphaned fast-worker child" | "external" | "unknown"
+
+
+def extract_primary_holder_pid_cmd(holder_summary: str | None) -> tuple[int | None, str | None]:
+    """Extract ``(pid, cmd)`` from a formatted holder summary such as ``'pid=123 cmd=python3.12'``."""
+    if not isinstance(holder_summary, str) or not holder_summary.strip():
+        return None, None
+    pid: int | None = None
+    cmd: str | None = None
+    m_pid = _HOLDER_PID_RE.search(holder_summary)
+    if m_pid:
+        try:
+            parsed = int(m_pid.group(1))
+            if parsed > 0:
+                pid = parsed
+        except ValueError:
+            pid = None
+    m_cmd = _HOLDER_CMD_RE.search(holder_summary)
+    if m_cmd:
+        raw_c = m_cmd.group(1).strip()
+        if "/" in raw_c:
+            raw_c = os.path.basename(raw_c)
+        cmd = sanitize_log_line(raw_c, max_len=80) or None
+    return pid, cmd
+
+
+def _sanitize_cwd_basename(raw_path: str | None) -> str | None:
+    """Extract only the final directory basename so user home paths are never leaked."""
+    if not isinstance(raw_path, str):
+        return None
+    cleaned = raw_path.replace("\\x20", " ").strip()
+    if not cleaned:
+        return None
+    stripped = cleaned.rstrip("/\\")
+    if not stripped:
+        return "/"
+    base = os.path.basename(stripped)
+    return sanitize_log_line(base, max_len=80) or None
+
+
+def inspect_process_cwd_basename(pid: int, *, timeout_sec: float = 1.0) -> str | None:
+    """Best-effort, PII-safe basename of ``pid``'s current working directory."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    # Linux fast path via /proc/<pid>/cwd (no subprocess).
+    proc_cwd = f"/proc/{pid}/cwd"
+    if os.path.exists(proc_cwd):
+        try:
+            return _sanitize_cwd_basename(os.readlink(proc_cwd))
+        except OSError:
+            pass
+    # macOS / POSIX fallback via lsof -a -p <pid> -d cwd -Fn.
+    try:
+        lsof_bin = shutil.which("lsof")
+        if not lsof_bin:
+            return None
+        res = subprocess.run(
+            [lsof_bin, "-n", "-P", "-w", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(0.1, float(timeout_sec)),
+        )
+        for line in (res.stdout or "").splitlines():
+            if line.startswith("n") and len(line) > 1:
+                return _sanitize_cwd_basename(line[1:])
+    except Exception:
+        return None
+    return None
+
+
+def _classify_env_text_ownership(env_text: str) -> str:
+    """Classify process ownership from environment text (``'orphaned fast-worker child'`` | ``'external'`` | ``'unknown'``)."""
+    if not env_text:
+        return "unknown"
+    has_marker = bool(
+        re.search(
+            rf"(?:^|[\s\x00])(?:{GENERIC_GPU_LOCK_HELD_ENV}=1\b|{GPU_LOCK_HELD_PATH_ENV}=\S+)",
+            env_text,
+        )
+    )
+    if has_marker:
+        return "orphaned fast-worker child"
+    if "\x00" in env_text:
+        if any("=" in entry for entry in env_text.split("\x00") if entry):
+            return "external"
+        return "unknown"
+    if _ENV_TOKEN_RE.search(env_text):
+        return "external"
+    return "unknown"
+
+
+def inspect_process_lock_ownership(pid: int, *, timeout_sec: float = 1.0) -> str:
+    """Detect whether ``pid`` has ``FAST_SILICON_GPU_LOCK_HELD`` set (orphaned fast-worker child) when readable."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return "unknown"
+    proc_env = f"/proc/{pid}/environ"
+    if os.path.exists(proc_env):
+        try:
+            raw = Path(proc_env).read_bytes()
+            text = raw.decode("utf-8", errors="replace")
+            return _classify_env_text_ownership(text)
+        except OSError:
+            return "unknown"
+    if sys.platform == "darwin":
+        try:
+            ps_bin = shutil.which("ps") or "/bin/ps"
+            res = subprocess.run(
+                [ps_bin, "eww", "-o", "command=", "-p", str(pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=max(0.1, float(timeout_sec)),
+            )
+            if res.returncode == 0 and res.stdout:
+                return _classify_env_text_ownership(res.stdout)
+        except Exception:
+            return "unknown"
+    return "unknown"
+
+
+def inspect_external_flock_holder_details(
+    lock_path: str | Path,
+    *,
+    timeout_sec: float = 2.0,
+) -> ExternalFlockHolderInfo | None:
+    """Inspect external holder summary plus PII-safe cwd basename and ownership when readable (fs-u41c)."""
+    summary = inspect_external_flock_holder(lock_path, timeout_sec=timeout_sec)
+    if not summary:
+        return None
+    pid, cmd = extract_primary_holder_pid_cmd(summary)
+    sub_timeout = min(1.0, max(0.2, float(timeout_sec) * 0.5))
+    cwd_base = inspect_process_cwd_basename(pid, timeout_sec=sub_timeout) if pid is not None else None
+    ownership = inspect_process_lock_ownership(pid, timeout_sec=sub_timeout) if pid is not None else "unknown"
+    return ExternalFlockHolderInfo(
+        summary=summary,
+        pid=pid,
+        cmd=cmd,
+        cwd_basename=cwd_base,
+        ownership=ownership,
+    )
 
 
 def legacy_queue_dir_for_lock(

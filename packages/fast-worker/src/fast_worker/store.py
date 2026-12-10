@@ -82,6 +82,7 @@ _UPDATABLE_NODE_FIELDS: frozenset[str] = frozenset(
         "browser_block_cpu_pct",
         "ide_helper_block_cpu_pct",
         "max_strict_wait_sec",
+        "external_lock_warn_sec",
         "legacy_gpu_lock_path",
         "evict_server_urls",
         "max_log_mib",
