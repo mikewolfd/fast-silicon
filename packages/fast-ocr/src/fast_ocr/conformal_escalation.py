@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import warnings
 
 if TYPE_CHECKING:
-    from fast_shared.croq import SelectiveRiskCalibration
+    from fast_shared._selective_risk import SelectiveRiskCalibration
 
 _logger = logging.getLogger(__name__)
 
@@ -369,6 +369,7 @@ class ConformalCalibrationDataset:
         delta: float = DEFAULT_CONFORMAL_DELTA,
         grid_size: int = DEFAULT_CONFORMAL_GRID_SIZE,
         candidate_margins: Sequence[float] | None = None,
+        is_binary: bool | None = None,
         warn: bool = True,
     ) -> ConformalEscalationRule:
         """Calibrate an exact conformal escalation rule (`marginal_split_crc`, `pac_conditional_rcps`, or `pac_conditional_dkw`)."""
@@ -380,6 +381,7 @@ class ConformalCalibrationDataset:
             delta=delta,
             grid_size=grid_size,
             candidate_margins=candidate_margins,
+            is_binary=is_binary,
             warn=warn,
         )
 
@@ -788,6 +790,7 @@ class ConformalEscalationRule:
                 parsed_mwm = None
 
         method_tag = f"conformal_{self.calibration.method}"
+        delta_str = f"{self.delta:g}" if self.delta is not None else "none"
         if self.escalate_all:
             if self.calibration.method == "split_crc":
                 esc_all_reason = (
@@ -797,7 +800,7 @@ class ConformalEscalationRule:
             else:
                 esc_all_reason = (
                     f"{method_tag}_escalate_all("
-                    f"alpha={self.alpha:g},delta={self.delta:g},n_cal={self.n_cal},"
+                    f"alpha={self.alpha:g},delta={delta_str},n_cal={self.n_cal},"
                     f"min_n_required={self.min_n_required},feasible={self.feasible})"
                 )
             return self._make_decision(
@@ -841,7 +844,13 @@ class ConformalEscalationRule:
                     reason="conformal_invalid_n_tokens",
                     evaluated=True,
                 )
-            if nt_val <= 0:
+            if nt_val < 0:
+                return self._make_decision(
+                    should_escalate=True,
+                    reason="conformal_invalid_n_tokens",
+                    evaluated=True,
+                )
+            if nt_val == 0:
                 if self.pac_valid and raw_mwm is not None:
                     if _is_bool_like(raw_mwm):
                         return self._make_decision(
@@ -905,7 +914,7 @@ class ConformalEscalationRule:
             params = (
                 f"alpha={self.alpha:g}"
                 if self.calibration.method == "split_crc"
-                else f"alpha={self.alpha:g},delta={self.delta:g}"
+                else f"alpha={self.alpha:g},delta={delta_str}"
             )
             if cutoff is not None and math.isfinite(mwm_f):
                 reason = f"{method_tag}({params}):min_window_margin={mwm_f:.6f}<={cutoff:.6f}"
@@ -921,7 +930,7 @@ class ConformalEscalationRule:
         acc_params = (
             f"alpha={self.alpha:g}"
             if self.calibration.method == "split_crc"
-            else f"alpha={self.alpha:g},delta={self.delta:g}"
+            else f"alpha={self.alpha:g},delta={delta_str}"
         )
         return self._make_decision(
             should_escalate=False,
@@ -1019,13 +1028,94 @@ def _exact_min_n_pac_rcps_from_log_inv_dp(alpha: float, bound_b: float, log_inv_
     return max(1, int(math.ceil(ratio)))
 
 
+def _validate_optional_is_binary(is_binary: bool | None) -> bool | None:
+    if is_binary is None:
+        return None
+    if not _is_bool_like(is_binary):
+        raise ValueError(f"is_binary must be None or bool, got {is_binary!r}.")
+    return bool(is_binary)
+
+
+def _resolve_is_binary_losses(losses: Sequence[float], bound_b: float, is_binary: bool | None) -> bool:
+    if is_binary is False:
+        return False
+    tol = 1e-12 * bound_b
+    uniq_l = set(losses)
+    if len(uniq_l) <= 2 and all((lv <= tol) or (abs(lv - bound_b) <= tol) for lv in uniq_l):
+        return True
+    if is_binary is True:
+        raise ValueError(f"is_binary=True requires all losses in {{0, {bound_b}}}.")
+    return False
+
+
+def _make_subnormal_underflow_rcps_cal(
+    *,
+    cls_cal: type[SelectiveRiskCalibration],
+    ds: ConformalCalibrationDataset,
+    alpha: float,
+    delta: float,
+    k_unique: int,
+    k_bonf: int,
+    is_binary: bool | None,
+) -> SelectiveRiskCalibration:
+    log_inv_dp = -math.log(delta) + math.log(k_bonf)
+    min_n_sub = _exact_min_n_pac_rcps_from_log_inv_dp(alpha, ds.bound_b, log_inv_dp)
+    is_bin = _resolve_is_binary_losses(ds.losses, ds.bound_b, is_binary)
+    return cls_cal(
+        method="scrc_pac_rcps",
+        guarantee_type="pac_conditional_selective_risk_le_alpha_with_prob_ge_1_minus_delta",
+        threshold_kind="neg_inf",
+        threshold=None,
+        feasible=False,
+        min_n_required=min_n_sub,
+        coverage_gate_passed=False,
+        alpha=alpha,
+        delta=delta,
+        xi=0.0,
+        bound_b=ds.bound_b,
+        n_cal=ds.n_cal,
+        cal_n_accepted=0,
+        cal_coverage=0.0,
+        cal_empirical_selective_risk=None,
+        cal_risk_bound=None,
+        ucb_bound="clopper_pearson" if is_bin else "hoeffding_kl",
+        details={
+            "n_grid": k_unique,
+            "n_grid_requested": k_bonf,
+            "delta_per_grid": 0.0,
+            "is_binary": is_bin,
+            "min_accepted_required": min_n_sub,
+            "subnormal_delta_underflow": True,
+        },
+    )
+
+
 def _build_conformal_warnings(
     cal: SelectiveRiskCalibration,
     *,
     guarantee_type: ConformalGuaranteeType,
 ) -> tuple[dict[str, Any], ...]:
     items: list[dict[str, Any]] = []
-    if not cal.feasible:
+    if cal.details.get("subnormal_delta_underflow"):
+        n_grid_req = int(cal.details.get("n_grid_requested") or cal.details.get("n_grid") or 0)
+        delta_str = f"{cal.delta:g}" if cal.delta is not None else "none"
+        items.append(
+            {
+                "code": "subnormal_delta_underflow",
+                "severity": "warning",
+                "guarantee_type": str(guarantee_type),
+                "n_cal": int(cal.n_cal),
+                "min_n_required": int(cal.min_n_required) if cal.min_n_required is not None else None,
+                "alpha": float(cal.alpha),
+                "delta": float(cal.delta) if cal.delta is not None else None,
+                "grid_size": n_grid_req,
+                "message": (
+                    f"{guarantee_type} underflowed IEEE-754 float64 when dividing delta={delta_str} "
+                    f"across {n_grid_req} grid slots; failing closed (escalating all pages)."
+                ),
+            }
+        )
+    elif not cal.feasible:
         delta_part = f", delta={cal.delta:g}" if cal.delta is not None else ""
         items.append(
             {
@@ -1111,18 +1201,22 @@ def calibrate_conformal_escalation(
     delta: float = DEFAULT_CONFORMAL_DELTA,
     grid_size: int = DEFAULT_CONFORMAL_GRID_SIZE,
     candidate_margins: Sequence[float] | None = None,
+    is_binary: bool | None = None,
     warn: bool = True,
     _calibration_source: str | None = None,
 ) -> ConformalEscalationRule:
     """Calibrate an exact conformal escalation rule for `OvisOCR3` `min_window_margin`.
 
-    Supports three finite-sample modes on `S = -min_window_margin` for `target_unescalated_risk` in `(0, 1)`:
-      - `marginal_split_crc` (default): `fast_shared.croq.calibrate_split_crc` (`+B/(n+1)`, strict `<`).
-      - `pac_conditional_rcps`: `fast_shared.croq.calibrate_scrc_pac` over a fixed pre-specified
+    Supports three finite-sample pure-stdlib modes on `S = -min_window_margin` for `target_unescalated_risk` in `(0, 1)`:
+      - `marginal_split_crc` (default): `calibrate_split_crc` (`+B/(n+1)`, strict `<`).
+      - `pac_conditional_rcps`: `calibrate_scrc_pac` over a fixed pre-specified
         (`candidate_margins`) or deterministic order-statistic `grid_size`-grid with exact
         Clopper-Pearson (binary) / Hoeffding-KL (bounded) UCB at Bonferroni level `delta / G`.
-      - `pac_conditional_dkw`: `fast_shared.croq.calibrate_scrc_pac_dkw` zero-Fit-split simultaneous
+      - `pac_conditional_dkw`: `calibrate_scrc_pac_dkw` zero-Fit-split simultaneous
         Massart-DKW ratio UCB across all thresholds at level `delta`.
+
+    Pass `is_binary=False` when continuous `[0, B]` losses can take exact `0` or `B` with
+    non-negligible probability so PAC UCB bound selection never depends on `cal_losses`.
     """
     if calibration is not None and calibration_path is not None:
         raise ValueError("Pass at most one of 'calibration' or 'calibration_path', not both.")
@@ -1130,6 +1224,7 @@ def calibrate_conformal_escalation(
     gt = validate_conformal_guarantee_type(guarantee_type)
     d_val = validate_conformal_delta(delta)
     g_val = validate_conformal_grid_size(grid_size)
+    is_bin_clean = _validate_optional_is_binary(is_binary)
     if candidate_margins is not None and gt != "pac_conditional_rcps":
         raise ValueError(
             f"candidate_margins is only valid when guarantee_type='pac_conditional_rcps', got {gt!r}."
@@ -1145,7 +1240,7 @@ def calibrate_conformal_escalation(
     else:
         ds, source = load_conformal_calibration(calibration_path)
 
-    from fast_shared.croq import (
+    from fast_shared._selective_risk import (
         SelectiveRiskCalibration,
         calibrate_scrc_pac,
         calibrate_scrc_pac_dkw,
@@ -1156,6 +1251,8 @@ def calibrate_conformal_escalation(
     eff_cands: tuple[tuple[Literal["pos_inf", "finite"], float | None], ...] | None = None
 
     if gt == "marginal_split_crc":
+        if is_bin_clean is True:
+            _resolve_is_binary_losses(ds.losses, ds.bound_b, True)
         cal = calibrate_split_crc(
             ds.cal_scores,
             ds.losses,
@@ -1169,6 +1266,7 @@ def calibrate_conformal_escalation(
             alpha=alpha,
             delta=d_val,
             bound_b=ds.bound_b,
+            is_binary=is_bin_clean,
         )
     else:
         # `pac_conditional_rcps`
@@ -1193,41 +1291,20 @@ def calibrate_conformal_escalation(
         k_unique = len(dedup_cands)
         eff_grid_size = k_bonf
         eff_cands = dedup_cands
-        target_dp = d_val / float(k_bonf)
+        try:
+            target_dp = d_val / float(k_bonf)
+        except OverflowError:
+            target_dp = 0.0
 
         if target_dp <= 0.0:
-            # Subnormal delta underflow under Bonferroni division: fail closed with exact min_n_required.
-            log_inv_dp = -math.log(d_val) + math.log(float(k_bonf))
-            min_n_sub = _exact_min_n_pac_rcps_from_log_inv_dp(alpha, ds.bound_b, log_inv_dp)
-            tol = 1e-12 * ds.bound_b
-            uniq_l = set(ds.losses)
-            is_bin = len(uniq_l) <= 2 and all((lv <= tol) or (abs(lv - ds.bound_b) <= tol) for lv in uniq_l)
-            cal = SelectiveRiskCalibration(
-                method="scrc_pac_rcps",
-                guarantee_type="pac_conditional_selective_risk_le_alpha_with_prob_ge_1_minus_delta",
-                threshold_kind="neg_inf",
-                threshold=None,
-                feasible=False,
-                min_n_required=min_n_sub,
-                coverage_gate_passed=False,
+            cal = _make_subnormal_underflow_rcps_cal(
+                cls_cal=SelectiveRiskCalibration,
+                ds=ds,
                 alpha=alpha,
                 delta=d_val,
-                xi=0.0,
-                bound_b=ds.bound_b,
-                n_cal=ds.n_cal,
-                cal_n_accepted=0,
-                cal_coverage=0.0,
-                cal_empirical_selective_risk=None,
-                cal_risk_bound=None,
-                ucb_bound="clopper_pearson" if is_bin else "hoeffding_kl",
-                details={
-                    "n_grid": k_unique,
-                    "n_grid_requested": k_bonf,
-                    "delta_per_grid": 0.0,
-                    "is_binary": is_bin,
-                    "min_accepted_required": min_n_sub,
-                    "subnormal_delta_underflow": True,
-                },
+                k_unique=k_unique,
+                k_bonf=k_bonf,
+                is_binary=is_bin_clean,
             )
         elif k_unique == k_bonf:
             cal = calibrate_scrc_pac(
@@ -1237,43 +1314,21 @@ def calibrate_conformal_escalation(
                 alpha=alpha,
                 delta=d_val,
                 bound_b=ds.bound_b,
+                is_binary=is_bin_clean,
             )
         else:
             delta_adj = d_val * (float(k_unique) / float(k_bonf))
             while delta_adj > 0.0 and (delta_adj / float(k_unique)) > target_dp:
                 delta_adj = math.nextafter(delta_adj, 0.0)
             if delta_adj <= 0.0 or (delta_adj / float(k_unique)) <= 0.0:
-                log_inv_dp = -math.log(d_val) + math.log(float(k_bonf))
-                min_n_sub = _exact_min_n_pac_rcps_from_log_inv_dp(alpha, ds.bound_b, log_inv_dp)
-                tol = 1e-12 * ds.bound_b
-                uniq_l = set(ds.losses)
-                is_bin = len(uniq_l) <= 2 and all((lv <= tol) or (abs(lv - ds.bound_b) <= tol) for lv in uniq_l)
-                cal = SelectiveRiskCalibration(
-                    method="scrc_pac_rcps",
-                    guarantee_type="pac_conditional_selective_risk_le_alpha_with_prob_ge_1_minus_delta",
-                    threshold_kind="neg_inf",
-                    threshold=None,
-                    feasible=False,
-                    min_n_required=min_n_sub,
-                    coverage_gate_passed=False,
+                cal = _make_subnormal_underflow_rcps_cal(
+                    cls_cal=SelectiveRiskCalibration,
+                    ds=ds,
                     alpha=alpha,
                     delta=d_val,
-                    xi=0.0,
-                    bound_b=ds.bound_b,
-                    n_cal=ds.n_cal,
-                    cal_n_accepted=0,
-                    cal_coverage=0.0,
-                    cal_empirical_selective_risk=None,
-                    cal_risk_bound=None,
-                    ucb_bound="clopper_pearson" if is_bin else "hoeffding_kl",
-                    details={
-                        "n_grid": k_unique,
-                        "n_grid_requested": k_bonf,
-                        "delta_per_grid": 0.0,
-                        "is_binary": is_bin,
-                        "min_accepted_required": min_n_sub,
-                        "subnormal_delta_underflow": True,
-                    },
+                    k_unique=k_unique,
+                    k_bonf=k_bonf,
+                    is_binary=is_bin_clean,
                 )
             else:
                 cal_raw = calibrate_scrc_pac(
@@ -1283,6 +1338,7 @@ def calibrate_conformal_escalation(
                     alpha=alpha,
                     delta=delta_adj,
                     bound_b=ds.bound_b,
+                    is_binary=is_bin_clean,
                 )
                 cal = replace(
                     cal_raw,
@@ -1327,6 +1383,7 @@ def build_conformal_threshold_table(
     delta: float = DEFAULT_CONFORMAL_DELTA,
     grid_size: int = DEFAULT_CONFORMAL_GRID_SIZE,
     candidate_margins: Sequence[float] | None = None,
+    is_binary: bool | None = None,
     warn: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Build a JSON-serializable conformal threshold table across target risk levels `alphas`."""
@@ -1340,6 +1397,7 @@ def build_conformal_threshold_table(
             delta=delta,
             grid_size=grid_size,
             candidate_margins=candidate_margins,
+            is_binary=is_binary,
             warn=warn,
         )
         out[str(rule.alpha)] = rule.summary_dict()

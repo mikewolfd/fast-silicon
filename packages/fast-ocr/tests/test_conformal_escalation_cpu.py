@@ -1312,29 +1312,40 @@ def test_cli_and_pipeline_conformal_guarantee_and_delta_wiring_cpu(tmp_path: Pat
 
     parser = build_parser()
 
-    # 1. Defaults preserved
+    # 1. Defaults preserved (CLI flags default to None so explicit flag combinations can be validated fail-closed)
     args_def = parser.parse_args(["run", "doc.png"])
-    assert args_def.conformal_guarantee == DEFAULT_CONFORMAL_GUARANTEE_TYPE == "marginal_split_crc"
-    assert args_def.conformal_delta == pytest.approx(DEFAULT_CONFORMAL_DELTA)
+    assert args_def.conformal_guarantee is None
+    assert args_def.conformal_delta is None
+    ocr_def = _build_ocr_from_args(args_def)
+    assert ocr_def.conformal_guarantee == DEFAULT_CONFORMAL_GUARANTEE_TYPE == "marginal_split_crc"
+    assert ocr_def.conformal_delta == pytest.approx(DEFAULT_CONFORMAL_DELTA)
+    assert ocr_def.conformal_escalation_rule is None
     sig = inspect.signature(AutoOCRPipeline.__init__).parameters
     assert sig["conformal_guarantee"].default == "marginal_split_crc"
     assert sig["conformal_delta"].default == pytest.approx(0.05)
     assert sig["conformal_grid_size"].default == DEFAULT_CONFORMAL_GRID_SIZE == 8
+    run_help = " ".join(parser._subparsers._group_actions[0].choices["run"].format_help().split())  # type: ignore[union-attr]
+    assert "--conformal-guarantee" in run_help
 
     # 2. Valid CLI flags across run, bench, and parquet
     for argv in (
         ["run", "doc.png", "--max-error-rate", "0.10", "--conformal-guarantee", "pac_conditional_dkw", "--conformal-delta", "0.02"],
         ["bench", "doc.png", "--max-error-rate", "0.10", "--conformal-guarantee", "pac_conditional_rcps", "--conformal-delta", "0.01"],
         ["parquet", "in.parquet", "out.parquet", "--max-error-rate", "0.15", "--conformal-guarantee", "pac_conditional_dkw", "--conformal-delta", "0.05"],
+        ["run", "doc.png", "--max-error-rate", "0.10", "--conformal-guarantee", "marginal_split_crc"],
     ):
         parsed = parser.parse_args(argv)
         built = _build_ocr_from_args(parsed)
         assert built.conformal_escalation_rule is not None
         assert built.conformal_escalation_rule.guarantee_type == parsed.conformal_guarantee
-        assert built.conformal_escalation_rule.delta == pytest.approx(parsed.conformal_delta)
-        assert built.conformal_escalation_rule.pac_valid is True
+        if parsed.conformal_guarantee == "marginal_split_crc":
+            assert built.conformal_escalation_rule.delta is None
+            assert built.conformal_escalation_rule.pac_valid is False
+        else:
+            assert built.conformal_escalation_rule.delta == pytest.approx(parsed.conformal_delta)
+            assert built.conformal_escalation_rule.pac_valid is True
 
-    # 3. Invalid CLI flags & missing --max-error-rate rejected cleanly with SystemExit(2) / ValueError
+    # 3. Invalid CLI flags & incompatible mode/delta/grid_size combinations rejected fail-closed across run/bench/parquet
     for bad_delta in ("0", "0.0", "-0.05", "1", "1.0", "1.5", "nan", "inf", "-inf", "abc"):
         with pytest.raises(SystemExit) as exc_info:
             parser.parse_args(["run", "doc.png", "--max-error-rate", "0.10", "--conformal-delta", bad_delta])
@@ -1343,18 +1354,43 @@ def test_cli_and_pipeline_conformal_guarantee_and_delta_wiring_cpu(tmp_path: Pat
         parser.parse_args(["run", "doc.png", "--max-error-rate", "0.10", "--conformal-guarantee", "bogus"])
     assert exc_info.value.code == 2
 
-    with pytest.raises(SystemExit) as exc_info:
-        cli_main(["run", "doc.png", "--conformal-guarantee", "pac_conditional_dkw"])
-    assert exc_info.value.code == 2
-    with pytest.raises(SystemExit) as exc_info:
-        cli_main(["run", "doc.png", "--conformal-delta", "0.01"])
-    assert exc_info.value.code == 2
+    invalid_cli_argvs = (
+        # Missing --max-error-rate (even with default values explicitly passed!)
+        ["run", "doc.png", "--conformal-guarantee", "marginal_split_crc"],
+        ["run", "doc.png", "--conformal-guarantee", "pac_conditional_dkw"],
+        ["run", "doc.png", "--conformal-delta", "0.05"],
+        ["run", "doc.png", "--conformal-delta", "0.01"],
+        ["bench", "doc.png", "--conformal-guarantee", "pac_conditional_rcps"],
+        ["bench", "doc.png", "--conformal-delta", "0.05"],
+        ["parquet", "in.parquet", "out.parquet", "--conformal-guarantee", "pac_conditional_dkw"],
+        ["parquet", "in.parquet", "out.parquet", "--conformal-delta", "0.01"],
+        # --conformal-delta with marginal_split_crc (implicit or explicit)
+        ["run", "doc.png", "--max-error-rate", "0.10", "--conformal-delta", "0.05"],
+        ["run", "doc.png", "--max-error-rate", "0.10", "--conformal-guarantee", "marginal_split_crc", "--conformal-delta", "0.01"],
+        ["bench", "doc.png", "--max-error-rate", "0.10", "--conformal-delta", "0.02"],
+        ["parquet", "in.parquet", "out.parquet", "--max-error-rate", "0.10", "--conformal-guarantee", "marginal_split_crc", "--conformal-delta", "0.05"],
+    )
+    for bad_argv in invalid_cli_argvs:
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(bad_argv)
+        assert exc_info.value.code == 2, f"Expected SystemExit(2) for {bad_argv!r}"
+        with pytest.raises(ValueError):
+            _build_ocr_from_args(parser.parse_args(bad_argv))
+
     with pytest.raises(ValueError, match="target_unescalated_risk"):
         FastOCR(conformal_guarantee="pac_conditional_rcps")
     with pytest.raises(ValueError, match="target_unescalated_risk"):
         FastOCR(conformal_delta=0.01)
     with pytest.raises(ValueError, match="target_unescalated_risk"):
         FastOCR(conformal_grid_size=4)
+    with pytest.raises(ValueError, match="conformal_delta"):
+        FastOCR(target_unescalated_risk=0.10, conformal_delta=0.01)
+    with pytest.raises(ValueError, match="conformal_delta"):
+        FastOCR(target_unescalated_risk=0.10, conformal_guarantee="marginal_split_crc", conformal_delta=0.01)
+    with pytest.raises(ValueError, match="conformal_grid_size"):
+        FastOCR(target_unescalated_risk=0.10, conformal_grid_size=12)
+    with pytest.raises(ValueError, match="conformal_grid_size"):
+        FastOCR(target_unescalated_risk=0.10, conformal_guarantee="pac_conditional_dkw", conformal_grid_size=12)
 
     # 4. End-to-end FastOCR PAC-DKW on N=64 (infeasible -> escalates all pages safely with warning)
     class _FakeOvis:
@@ -1435,12 +1471,12 @@ def test_cli_and_pipeline_conformal_guarantee_and_delta_wiring_cpu(tmp_path: Pat
     # +inf margin MUST fail closed in PAC mode!
     assert outs_rcps[2].text == "Q4_1" and outs_rcps[2].metadata["conformal_escalation"]["should_escalate"] is True
 
-    # 6. Parquet resume invalidates stale shards when conformal_guarantee or conformal_delta changes
+    # 6. Parquet resume: legacy 9353565 manifests resume cleanly under default marginal_split_crc,
+    #    while changing conformal_guarantee, conformal_delta, OR conformal_grid_size invalidates cleanly!
     img_p = tmp_path / "p0.png"
     Image.new("RGB", (32, 32), "white").save(img_p)
     in_pq = tmp_path / "in.parquet"
     pq.write_table(pa.table({"image_path": [str(img_p)]}), in_pq)
-    out_pq = tmp_path / "out_pac"
 
     class _CountOvis:
         def __init__(self) -> None:
@@ -1450,6 +1486,37 @@ def test_cli_and_pipeline_conformal_guarantee_and_delta_wiring_cpu(tmp_path: Pat
             self.calls += 1
             return [_make_result(0, f"run_{self.calls}", min_window_margin=10.5)]
 
+    # 6a. Legacy 9353565 manifest parity: default marginal_split_crc writes NO conformal_guarantee/delta/grid_size keys
+    out_legacy = tmp_path / "out_legacy_crc"
+    eng_l1 = _CountOvis()
+    with FastOCR(backend="ovis", ovis_engine=eng_l1, target_unescalated_risk=0.10) as o_l1:
+        s_l1 = o_l1.ocr_parquet(in_pq, out_legacy, shard_rows=1, batch_size=1, resume=True)
+    assert s_l1["processed_rows"] == 1 and eng_l1.calls == 1
+    man_leg = json.loads((out_legacy / "manifest.json").read_text(encoding="utf-8"))
+    assert "conformal_guarantee" not in man_leg["config"]
+    assert "conformal_delta" not in man_leg["config"]
+    assert "conformal_grid_size" not in man_leg["config"]
+    assert man_leg["config"]["target_unescalated_risk"] == pytest.approx(0.10)
+
+    # Resuming with default marginal_split_crc against that legacy manifest skips cleanly (0 reprocessing)
+    eng_l2 = _CountOvis()
+    with FastOCR(backend="ovis", ovis_engine=eng_l2, target_unescalated_risk=0.10) as o_l2:
+        s_l2 = o_l2.ocr_parquet(in_pq, out_legacy, shard_rows=1, batch_size=1, resume=True)
+    assert s_l2["skipped_rows"] == 1 and eng_l2.calls == 0
+
+    # Switching from default marginal_split_crc -> pac_conditional_dkw invalidates legacy checkpoint!
+    eng_l3 = _CountOvis()
+    with FastOCR(
+        backend="ovis",
+        ovis_engine=eng_l3,
+        target_unescalated_risk=0.10,
+        conformal_guarantee="pac_conditional_dkw",
+    ) as o_l3:
+        s_l3 = o_l3.ocr_parquet(in_pq, out_legacy, shard_rows=1, batch_size=1, resume=True)
+    assert s_l3["processed_rows"] == 1 and eng_l3.calls == 1
+
+    # 6b. PAC checkpoint resume + invalidation on delta, grid_size, and guarantee change
+    out_pq = tmp_path / "out_pac"
     eng1 = _CountOvis()
     with FastOCR(
         backend="ovis",
@@ -1464,6 +1531,7 @@ def test_cli_and_pipeline_conformal_guarantee_and_delta_wiring_cpu(tmp_path: Pat
     man1 = json.loads((out_pq / "manifest.json").read_text(encoding="utf-8"))
     assert man1["config"]["conformal_guarantee"] == "pac_conditional_rcps"
     assert man1["config"]["conformal_delta"] == pytest.approx(0.05)
+    assert man1["config"]["conformal_grid_size"] == 8
 
     # Same PAC config resumes cleanly
     eng2 = _CountOvis()
@@ -1491,13 +1559,43 @@ def test_cli_and_pipeline_conformal_guarantee_and_delta_wiring_cpu(tmp_path: Pat
         s3 = o3.ocr_parquet(in_pq, out_pq, shard_rows=1, batch_size=1, resume=True)
     assert s3["processed_rows"] == 1 and eng3.calls == 1
 
-    # 7. Zero eager `mlx` imports across all 3 guarantee modes
+    # Changing grid_size invalidates and reprocesses!
+    eng4 = _CountOvis()
+    with FastOCR(
+        backend="ovis",
+        ovis_engine=eng4,
+        target_unescalated_risk=0.10,
+        conformal_calibration_path=cal_path,
+        conformal_guarantee="pac_conditional_rcps",
+        conformal_delta=0.01,
+        conformal_grid_size=12,
+    ) as o4:
+        s4 = o4.ocr_parquet(in_pq, out_pq, shard_rows=1, batch_size=1, resume=True)
+    assert s4["processed_rows"] == 1 and eng4.calls == 1
+    man4 = json.loads((out_pq / "manifest.json").read_text(encoding="utf-8"))
+    assert man4["config"]["conformal_grid_size"] == 12
+
+    # 7. Pure-stdlib lazy isolation: importing `conformal_escalation.py` loads ZERO `mlx`/`numpy`/`fast_shared`,
+    #    its source imports directly from `fast_shared._selective_risk` (not `fast_shared.croq`), and calibrating
+    #    all 3 guarantee modes stays 100% `mlx`-free!
     src_dir = Path(__file__).resolve().parents[1] / "src"
+    ce_path = src_dir / "fast_ocr" / "conformal_escalation.py"
+    ce_source = ce_path.read_text(encoding="utf-8")
+    assert "from fast_shared._selective_risk import" in ce_source
+    assert "from fast_shared.croq import" not in ce_source
     shared_src = Path(__file__).resolve().parents[2] / "fast-shared" / "src"
     sub_code = (
-        "import sys\n"
-        f"sys.path.insert(0, {str(src_dir)!r})\n"
+        "import importlib.util, sys\n"
         f"sys.path.insert(0, {str(shared_src)!r})\n"
+        f"spec = importlib.util.spec_from_file_location('_ce_probe', {str(ce_path)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['_ce_probe'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "assert 'mlx' not in sys.modules and 'numpy' not in sys.modules and 'fast_shared' not in sys.modules\n"
+        "for gt in ('marginal_split_crc', 'pac_conditional_rcps', 'pac_conditional_dkw'):\n"
+        "    mod.calibrate_conformal_escalation(0.10, guarantee_type=gt, delta=0.05, warn=False)\n"
+        "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules\n"
+        f"sys.path.insert(0, {str(src_dir)!r})\n"
         "from fast_ocr.conformal_escalation import calibrate_conformal_escalation\n"
         "for gt in ('marginal_split_crc', 'pac_conditional_rcps', 'pac_conditional_dkw'):\n"
         "    calibrate_conformal_escalation(0.10, guarantee_type=gt, delta=0.05, warn=False)\n"
@@ -1505,3 +1603,139 @@ def test_cli_and_pipeline_conformal_guarantee_and_delta_wiring_cpu(tmp_path: Pat
     )
     proc = subprocess.run([sys.executable, "-B", "-c", sub_code], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_round1_review_p2_hardening_is_binary_subnormal_neg_ntokens_and_dpi_pac_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round-1 P2 regressions: `is_binary` override, dedicated `subnormal_delta_underflow` warning, negative `n_tokens` fail-closed, defensive `delta=None`, and PAC PDF DPI metadata."""
+    from dataclasses import replace as dc_replace
+
+    # P2-1: Explicit `is_binary=False` forces Hoeffding-KL / 20-slice DKW even on {0, 1} data;
+    # `is_binary=True` rejects continuous losses cleanly across all modes.
+    ds_bin = ConformalCalibrationDataset(
+        model="bin-override",
+        min_window_margins=tuple(12.0 - 0.04 * i for i in range(250)),
+        losses=tuple(0.0 if i < 180 else 1.0 for i in range(250)),
+    )
+    r_rcps_cont = ds_bin.calibrate(0.10, guarantee_type="pac_conditional_rcps", delta=0.05, is_binary=False, warn=False)
+    assert r_rcps_cont.calibration.ucb_bound == "hoeffding_kl"
+    assert r_rcps_cont.calibration.details["is_binary"] is False
+
+    r_dkw_cont = ds_bin.calibrate(0.20, guarantee_type="pac_conditional_dkw", delta=0.05, is_binary=False, warn=False)
+    assert r_dkw_cont.calibration.ucb_bound == "simultaneous_massart_dkw_20slice"
+    assert r_dkw_cont.calibration.details["is_binary"] is False
+
+    tbl_cont = build_conformal_threshold_table(
+        (0.10,), calibration=ds_bin, guarantee_type="pac_conditional_rcps", delta=0.05, is_binary=False, warn=False
+    )
+    assert tbl_cont["0.1"]["guarantee_type"] == "pac_conditional_rcps"
+
+    ds_cont = ConformalCalibrationDataset(
+        model="cont-loss",
+        min_window_margins=(10.0, 9.0, 8.0, 7.0),
+        losses=(0.0, 0.25, 0.5, 1.0),
+    )
+    for gt in VALID_CONFORMAL_GUARANTEE_TYPES:
+        with pytest.raises(ValueError, match="is_binary=True"):
+            ds_cont.calibrate(0.10, guarantee_type=gt, is_binary=True, warn=False)
+    with pytest.raises(ValueError, match="is_binary"):
+        ds_bin.calibrate(0.10, guarantee_type="pac_conditional_rcps", is_binary=1, warn=False)  # type: ignore[arg-type]
+
+    # P2-2: Dedicated `subnormal_delta_underflow` warning (even when alpha >= bound_b makes min_n_required == 1 <= n_cal!)
+    sub = math.nextafter(0.0, 1.0)
+    ds_small_b = ConformalCalibrationDataset(
+        model="small-b",
+        min_window_margins=(9.0, 8.0, 7.0),
+        losses=(0.0, 0.0, 0.0),
+        bound_b=0.05,
+    )
+    with pytest.warns(UserWarning, match="underflowed"):
+        r_sub = ds_small_b.calibrate(
+            0.10, guarantee_type="pac_conditional_rcps", delta=sub, grid_size=8, is_binary=False, warn=True
+        )
+    assert r_sub.feasible is False and r_sub.escalate_all is True
+    assert r_sub.calibration.ucb_bound == "hoeffding_kl"
+    assert [w["code"] for w in r_sub.warnings] == ["subnormal_delta_underflow"]
+    assert "requires at least min_n_required=1" not in r_sub.warnings[0]["message"]
+    json.dumps(r_sub.summary_dict(), allow_nan=False)
+
+    # Subnormal underflow with is_binary=True on continuous losses still fails closed with ValueError
+    with pytest.raises(ValueError, match="is_binary=True"):
+        ds_cont.calibrate(0.10, guarantee_type="pac_conditional_rcps", delta=sub, grid_size=8, is_binary=True, warn=False)
+
+    # P2-3: Negative `n_tokens` fails closed (`conformal_invalid_n_tokens`); only `n_tokens == 0` is exempt
+    rule_crc = calibrate_conformal_escalation(0.15, warn=False)
+    rule_pac = ds_bin.calibrate(0.10, guarantee_type="pac_conditional_rcps", delta=0.05, warn=False)
+    for r_cur in (rule_crc, rule_pac):
+        for neg_nt in (-1, -5, -1.0):
+            res_neg = OCRResult(
+                text="sample",
+                raw_text="sample",
+                backend_used="ovis:ovisocr3_x4v",
+                page_index=0,
+                metadata={"logprob_confidence": {"n_tokens": neg_nt, "min_window_margin": 11.5}},
+            )
+            dec_neg = r_cur.evaluate_result(res_neg)
+            assert dec_neg.evaluated is True
+            assert dec_neg.should_escalate is True
+            assert dec_neg.reason == "conformal_invalid_n_tokens"
+        res_zero = OCRResult(
+            text="",
+            raw_text="",
+            backend_used="ovis:ovisocr3_x4v",
+            page_index=0,
+            metadata={"logprob_confidence": {"n_tokens": 0, "min_window_margin": 0.0}},
+        )
+        dec_zero = r_cur.evaluate_result(res_zero)
+        assert dec_zero.evaluated is True and dec_zero.should_escalate is False and dec_zero.reason == "empty_confidence_metadata"
+
+    # Defensive `delta=None` formatting in evaluate_result never raises TypeError
+    rule_pac_nodelta = dc_replace(rule_pac, calibration=dc_replace(rule_pac.calibration, delta=None))
+    dec_acc_nd = rule_pac_nodelta.evaluate_result(_make_result(0, "hi", min_window_margin=11.9))
+    dec_esc_nd = rule_pac_nodelta.evaluate_result(_make_result(1, "lo", min_window_margin=1.0))
+    assert "delta=none" in dec_acc_nd.reason and "delta=none" in dec_esc_nd.reason
+
+    # P2-4: PDF DPI retry (`_maybe_escalate_low_confidence_pdf_pages`) records PAC metadata fields cleanly
+    cal_p = tmp_path / "cal_dpi_pac.json"
+    ds_bin.save_json(cal_p)
+
+    def _fake_render(_pdf: Any, *, dpi: int, page_indices: Any = None, **_kw: Any):
+        idxs = [int(i) for i in (page_indices or [])]
+        return [Image.new("RGB", (32, 32), "white") for _ in idxs], idxs, 1.0
+
+    class _FakeRetryOvis:
+        def ocr_images(self, sources: Sequence[Any], **kw: Any) -> list[OCRResult]:
+            return [_make_result(int(idx), f"DPI_PAC_{idx}", min_window_margin=11.5) for idx in kw["page_indices"]]
+
+    pipe_dpi_pac = AutoOCRPipeline(
+        backend="ovis",
+        confidence_escalate_dpi=300,
+        target_unescalated_risk=0.10,
+        conformal_calibration_path=cal_p,
+        conformal_guarantee="pac_conditional_rcps",
+        conformal_delta=0.05,
+        ovis_engine=_FakeRetryOvis(),
+    )
+    monkeypatch.setattr(pipe_dpi_pac, "_render_pdf_subset", _fake_render)
+    dpi_pac_outs = pipe_dpi_pac._maybe_escalate_low_confidence_pdf_pages(
+        tmp_path / "dummy.pdf",
+        [
+            _make_result(0, "p0_hi", min_window_margin=11.5),
+            _make_result(1, "p1_lo", min_window_margin=2.0),
+        ],
+        base_dpi=180,
+        output_format="markdown",
+        table_mode="hybrid",
+        batch_size=4,
+        max_pixels=None,
+    )
+    assert dpi_pac_outs[0].text == "p0_hi"
+    assert dpi_pac_outs[1].text == "DPI_PAC_1"
+    ce = dpi_pac_outs[1].metadata["confidence_escalation"]
+    assert ce["conformal_guarantee"] == "pac_conditional_rcps"
+    assert ce["conformal_risk_semantics"] == "pac_conditional_selective_risk_le_alpha_with_prob_ge_1_minus_delta"
+    assert ce["conformal_delta"] == pytest.approx(0.05)
+    assert ce["conformal_escalation"]["method"] == "scrc_pac_rcps"
+    assert ce["conformal_escalation"]["should_escalate"] is True

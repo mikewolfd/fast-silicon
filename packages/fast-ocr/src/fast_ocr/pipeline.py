@@ -1150,6 +1150,14 @@ class AutoOCRPipeline:
             raise ValueError(
                 "conformal_grid_size requires target_unescalated_risk (CLI: --max-error-rate) to be set."
             )
+        if eff_conformal_delta != DEFAULT_CONFORMAL_DELTA and eff_conformal_guarantee == "marginal_split_crc":
+            raise ValueError(
+                "conformal_delta requires conformal_guarantee='pac_conditional_rcps' or 'pac_conditional_dkw'."
+            )
+        if eff_conformal_grid_size != DEFAULT_CONFORMAL_GRID_SIZE and eff_conformal_guarantee != "pac_conditional_rcps":
+            raise ValueError(
+                "conformal_grid_size is only valid when conformal_guarantee='pac_conditional_rcps'."
+            )
         self.target_unescalated_risk: float | None = None
         self.conformal_calibration_path: Path | None = (
             Path(conformal_calibration_path).expanduser() if conformal_calibration_path is not None else None
@@ -3363,7 +3371,8 @@ class AutoOCRPipeline:
         }
         if self.conformal_escalation_rule is not None:
             run_config["target_unescalated_risk"] = self.conformal_escalation_rule.alpha
-            run_config["conformal_guarantee"] = self.conformal_escalation_rule.guarantee_type
+            if self.conformal_escalation_rule.guarantee_type != DEFAULT_CONFORMAL_GUARANTEE_TYPE:
+                run_config["conformal_guarantee"] = self.conformal_escalation_rule.guarantee_type
             if self.conformal_escalation_rule.delta is not None:
                 run_config["conformal_delta"] = self.conformal_escalation_rule.delta
             if self.conformal_escalation_rule.grid_size is not None:
