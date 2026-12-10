@@ -43,6 +43,7 @@ from .protocol import (
     HEADER_AUTHORIZATION,
     MAX_LOG_READ_LIMIT,
     ROUTE_BUNDLES,
+    ROUTE_GC,
     ROUTE_HEALTH,
     ROUTE_JOBS,
     ROUTE_JOBS_CLAIM,
@@ -54,8 +55,12 @@ from .protocol import (
     ClaimResult,
     ClusterStatus,
     FastWorkerError,
+    GcRequest,
+    GcResult,
+    JobHeartbeatPayload,
     LeaseHeartbeatResult,
     LogChunk,
+    SubmitJobResult,
     bundle_path,
     error_from_http,
     job_artifact_path,
@@ -423,7 +428,7 @@ class HttpCoordinatorClient:
         return parsed
 
     # ------------------------------------------------------------------
-    # CoordinatorClient Protocol Implementation (All 24 Methods)
+    # CoordinatorClient Protocol Implementation (All 26 Methods)
     # ------------------------------------------------------------------
 
     def health(self) -> dict[str, Any]:
@@ -436,6 +441,7 @@ class HttpCoordinatorClient:
         include_why: bool = False,
         include_terminal: bool = False,
         queue: str | None = None,
+        tag: str | None = None,
         limit: int = 100,
     ) -> ClusterStatus:
         """GET /v1/status (strictly read-only)."""
@@ -446,6 +452,8 @@ class HttpCoordinatorClient:
         }
         if queue is not None:
             query["queue"] = queue
+        if tag is not None:
+            query["tag"] = tag
         data = self._request_json("GET", ROUTE_STATUS, query=query)
         return ClusterStatus.from_dict(data)
 
@@ -521,8 +529,12 @@ class HttpCoordinatorClient:
 
     def submit_job(self, spec: JobSpec) -> JobRecord:
         """POST /v1/jobs."""
+        return self.submit_job_result(spec).job
+
+    def submit_job_result(self, spec: JobSpec) -> SubmitJobResult:
+        """POST /v1/jobs returning job record and idempotent dedupe metadata."""
         data = self._request_json("POST", ROUTE_JOBS, json_body=spec.to_dict())
-        return JobRecord.from_dict(data)
+        return SubmitJobResult.from_dict(data)
 
     def list_jobs(
         self,
@@ -531,6 +543,7 @@ class HttpCoordinatorClient:
         queue: str | None = None,
         node_id: str | None = None,
         group: str | None = None,
+        tag: str | None = None,
         include_terminal: bool = True,
         limit: int = 100,
     ) -> list[JobRecord]:
@@ -547,6 +560,8 @@ class HttpCoordinatorClient:
             query["node_id"] = node_id
         if group is not None:
             query["group"] = group
+        if tag is not None:
+            query["tag"] = tag
         data = self._request_json("GET", ROUTE_JOBS, query=query)
         raw_jobs = data.get("jobs", [])
         return [JobRecord.from_dict(item) for item in raw_jobs]
@@ -602,14 +617,20 @@ class HttpCoordinatorClient:
         fencing_token: int,
         *,
         lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        last_output_at: float | None = None,
+        last_log_line: str | None = None,
     ) -> LeaseHeartbeatResult:
         """POST /v1/jobs/{job_id}/heartbeat."""
-        body = {
-            "node_id": node_id,
-            "fencing_token": int(fencing_token),
-            "lease_ttl_sec": float(lease_ttl_sec),
-        }
-        data = self._request_json("POST", job_heartbeat_path(job_id), json_body=body)
+        payload = JobHeartbeatPayload(
+            node_id=node_id,
+            fencing_token=int(fencing_token),
+            lease_ttl_sec=float(lease_ttl_sec),
+            last_output_at=last_output_at,
+            last_log_line=last_log_line,
+        )
+        data = self._request_json(
+            "POST", job_heartbeat_path(job_id), json_body=payload.to_dict()
+        )
         return LeaseHeartbeatResult.from_dict(data)
 
     def release_job(
@@ -748,6 +769,17 @@ class HttpCoordinatorClient:
         """GET /v1/jobs/{job_id}/artifacts/{name}."""
         _, raw = self._request_raw("GET", job_artifact_path(job_id, name))
         return raw
+
+    def gc(
+        self,
+        *,
+        older_than_sec: float = 7.0 * 86400.0,
+        dry_run: bool = False,
+    ) -> GcResult:
+        """POST /v1/gc."""
+        req = GcRequest(older_than_sec=float(older_than_sec), dry_run=bool(dry_run))
+        data = self._request_json("POST", ROUTE_GC, json_body=req.to_dict())
+        return GcResult.from_dict(data)
 
 
 # ---------------------------------------------------------------------------

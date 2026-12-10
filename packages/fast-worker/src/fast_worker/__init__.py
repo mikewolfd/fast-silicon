@@ -14,7 +14,10 @@ if TYPE_CHECKING:
         AgentConfig as AgentConfig,
         WorkerAgent as WorkerAgent,
     )
-    from .cli import main as main
+    from .cli import (
+        main as main,
+        parse_duration_spec as parse_duration_spec,
+    )
     from .client import (
         HttpCoordinatorClient as HttpCoordinatorClient,
         connect_or_autostart as connect_or_autostart,
@@ -29,6 +32,7 @@ if TYPE_CHECKING:
         CPU_WORKLOAD_CLASSES as CPU_WORKLOAD_CLASSES,
         FAILED_JOB_STATES as FAILED_JOB_STATES,
         GPU_WORKLOAD_CLASSES as GPU_WORKLOAD_CLASSES,
+        MEM_WORKLOAD_CLASSES as MEM_WORKLOAD_CLASSES,
         NON_PAUSABLE_WORKLOAD_CLASSES as NON_PAUSABLE_WORKLOAD_CLASSES,
         PROFILE_PRESETS as PROFILE_PRESETS,
         RECEIPT_SCHEMA_VERSION as RECEIPT_SCHEMA_VERSION,
@@ -48,6 +52,9 @@ if TYPE_CHECKING:
         QuiesceMode as QuiesceMode,
         WorkloadClass as WorkloadClass,
         apply_profile as apply_profile,
+        compute_valid_row61 as compute_valid_row61,
+        effective_wall_timeout_sec as effective_wall_timeout_sec,
+        sanitize_log_line as sanitize_log_line,
     )
     from .protocol import (
         API_PREFIX as API_PREFIX,
@@ -58,6 +65,7 @@ if TYPE_CHECKING:
         DEFAULT_LEASE_TTL_SEC as DEFAULT_LEASE_TTL_SEC,
         MAX_BUNDLE_BYTES as MAX_BUNDLE_BYTES,
         MAX_LOG_READ_LIMIT as MAX_LOG_READ_LIMIT,
+        ROUTE_GC as ROUTE_GC,
         AuthError as AuthError,
         ClaimResult as ClaimResult,
         ClusterStatus as ClusterStatus,
@@ -65,9 +73,13 @@ if TYPE_CHECKING:
         CoordinatorClient as CoordinatorClient,
         FastWorkerError as FastWorkerError,
         FencingAbortError as FencingAbortError,
+        GcRequest as GcRequest,
+        GcResult as GcResult,
+        JobHeartbeatPayload as JobHeartbeatPayload,
         LeaseHeartbeatResult as LeaseHeartbeatResult,
         LogChunk as LogChunk,
         NotFoundError as NotFoundError,
+        SubmitJobResult as SubmitJobResult,
         ValidationError as ValidationError,
         error_from_http as error_from_http,
     )
@@ -78,6 +90,7 @@ if TYPE_CHECKING:
         NodeScore as NodeScore,
         SchedulingPolicy as SchedulingPolicy,
         SelectionResult as SelectionResult,
+        estimate_queue_etas as estimate_queue_etas,
     )
     from .store import StateStore as StateStore
     from .sync import (
@@ -98,6 +111,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "JobRecord": ("models", "JobRecord"),
     "JobSpec": ("models", "JobSpec"),
     "JobState": ("models", "JobState"),
+    "MEM_WORKLOAD_CLASSES": ("models", "MEM_WORKLOAD_CLASSES"),
     "NON_PAUSABLE_WORKLOAD_CLASSES": ("models", "NON_PAUSABLE_WORKLOAD_CLASSES"),
     "NodeCapabilities": ("models", "NodeCapabilities"),
     "NodeConfig": ("models", "NodeConfig"),
@@ -111,6 +125,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "TERMINAL_JOB_STATES": ("models", "TERMINAL_JOB_STATES"),
     "WorkloadClass": ("models", "WorkloadClass"),
     "apply_profile": ("models", "apply_profile"),
+    "compute_valid_row61": ("models", "compute_valid_row61"),
+    "effective_wall_timeout_sec": ("models", "effective_wall_timeout_sec"),
+    "sanitize_log_line": ("models", "sanitize_log_line"),
     # protocol
     "API_PREFIX": ("protocol", "API_PREFIX"),
     "API_VERSION": ("protocol", "API_VERSION"),
@@ -125,11 +142,16 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "DEFAULT_LEASE_TTL_SEC": ("protocol", "DEFAULT_LEASE_TTL_SEC"),
     "FastWorkerError": ("protocol", "FastWorkerError"),
     "FencingAbortError": ("protocol", "FencingAbortError"),
+    "GcRequest": ("protocol", "GcRequest"),
+    "GcResult": ("protocol", "GcResult"),
+    "JobHeartbeatPayload": ("protocol", "JobHeartbeatPayload"),
     "LeaseHeartbeatResult": ("protocol", "LeaseHeartbeatResult"),
     "LogChunk": ("protocol", "LogChunk"),
     "MAX_BUNDLE_BYTES": ("protocol", "MAX_BUNDLE_BYTES"),
     "MAX_LOG_READ_LIMIT": ("protocol", "MAX_LOG_READ_LIMIT"),
     "NotFoundError": ("protocol", "NotFoundError"),
+    "ROUTE_GC": ("protocol", "ROUTE_GC"),
+    "SubmitJobResult": ("protocol", "SubmitJobResult"),
     "ValidationError": ("protocol", "ValidationError"),
     "error_from_http": ("protocol", "error_from_http"),
     # scheduler
@@ -139,6 +161,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "NodeScore": ("scheduler", "NodeScore"),
     "SchedulingPolicy": ("scheduler", "SchedulingPolicy"),
     "SelectionResult": ("scheduler", "SelectionResult"),
+    "estimate_queue_etas": ("scheduler", "estimate_queue_etas"),
     # store
     "StateStore": ("store", "StateStore"),
     # coordinator & client (Wave 2A)
@@ -153,6 +176,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "HttpBundleSyncer": ("sync", "HttpBundleSyncer"),
     "LocalCwdSyncer": ("sync", "LocalCwdSyncer"),
     "main": ("cli", "main"),
+    "parse_duration_spec": ("cli", "parse_duration_spec"),
 }
 
 __all__ = ["__version__", *sorted(_EXPORTS.keys())]

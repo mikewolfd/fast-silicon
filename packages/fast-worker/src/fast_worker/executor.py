@@ -38,10 +38,12 @@ import time
 from typing import Any, BinaryIO, Callable, Mapping
 
 from fast_worker.legacy_lock import LegacyFlockGuard, M4_LOCK_HELD_ENV, canonical_lock_path
+from fast_worker.models import sanitize_log_line
 from fast_worker.placement import (
     PlacementBackend,
     PlacementPlan,
     PlacementRequest,
+    build_child_env,
     create_placement_backend,
     list_pgid_pids,
     read_pgid_footprint_mib,
@@ -58,6 +60,8 @@ VALID_RECEIPT_STATES: tuple[str, ...] = (
 )
 DEFAULT_MAX_LOG_BYTES = 50 * 1024 * 1024
 DEFAULT_WATCHDOG_INTERVAL_SEC = 2.0
+DEFAULT_LIVENESS_THROTTLE_SEC = 0.5
+_MAX_PARTIAL_LINE_BYTES = 4096
 _POLL_SLICE_SEC = 0.05
 _TEARDOWN_POLL_SEC = 0.02
 _SIGKILL_WAIT_SEC = 5.0
@@ -83,6 +87,12 @@ class ExecutionSpec:
     watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC
     legacy_lock_retry_sec: float = 0.2
     inherit_env: bool = True
+    stall_timeout_sec: float | None = None
+    on_output_liveness: Callable[[float, str], None] | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
         if not self.job_id or not isinstance(self.job_id, str):
@@ -137,6 +147,19 @@ class ExecutionSpec:
                 f"legacy_lock_retry_sec must be finite >= 0, got {self.legacy_lock_retry_sec!r}"
             )
         object.__setattr__(self, "legacy_lock_retry_sec", float(self.legacy_lock_retry_sec))
+        if self.stall_timeout_sec is not None:
+            if (
+                isinstance(self.stall_timeout_sec, bool)
+                or not isinstance(self.stall_timeout_sec, (int, float))
+                or not math.isfinite(self.stall_timeout_sec)
+                or self.stall_timeout_sec <= 0.0
+            ):
+                raise ValueError(
+                    f"stall_timeout_sec must be finite > 0, got {self.stall_timeout_sec!r}"
+                )
+            object.__setattr__(self, "stall_timeout_sec", float(self.stall_timeout_sec))
+        if self.on_output_liveness is not None and not callable(self.on_output_liveness):
+            raise ValueError("on_output_liveness must be callable or None")
 
     def effective_mem_limit_gb(self) -> float | None:
         if self.mem_limit_gb is not None:
@@ -161,6 +184,7 @@ class ExecutionSpec:
             "watchdog_interval_sec": self.watchdog_interval_sec,
             "legacy_lock_retry_sec": self.legacy_lock_retry_sec,
             "inherit_env": self.inherit_env,
+            "stall_timeout_sec": self.stall_timeout_sec,
         }
 
     @classmethod
@@ -173,6 +197,7 @@ class ExecutionSpec:
         )
         timeout_raw = data.get("timeout_sec")
         mem_raw = data.get("mem_limit_gb")
+        stall_raw = data.get("stall_timeout_sec")
         return cls(
             job_id=str(data["job_id"]),
             cmd=[str(x) for x in data["cmd"]],
@@ -192,6 +217,7 @@ class ExecutionSpec:
             watchdog_interval_sec=float(data.get("watchdog_interval_sec", DEFAULT_WATCHDOG_INTERVAL_SEC)),
             legacy_lock_retry_sec=float(data.get("legacy_lock_retry_sec", 0.2)),
             inherit_env=bool(data.get("inherit_env", True)),
+            stall_timeout_sec=(float(stall_raw) if stall_raw is not None else None),
         )
 
 
@@ -216,6 +242,8 @@ class ExecutionReceipt:
     log_truncated: bool = False
     demoted_count: int = 0
     paused_count: int = 0
+    last_output_at: float | None = None
+    last_log_line: str | None = None
 
     def __post_init__(self) -> None:
         if self.state not in VALID_RECEIPT_STATES:
@@ -242,11 +270,15 @@ class ExecutionReceipt:
             "log_truncated": self.log_truncated,
             "demoted_count": self.demoted_count,
             "paused_count": self.paused_count,
+            "last_output_at": self.last_output_at,
+            "last_log_line": self.last_log_line,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExecutionReceipt:
         exit_raw = data.get("exit_code")
+        last_out_raw = data.get("last_output_at")
+        last_line_raw = data.get("last_log_line")
         return cls(
             schema_version=str(data.get("schema_version", RECEIPT_SCHEMA_VERSION)),
             job_id=str(data.get("job_id", "")),
@@ -269,6 +301,8 @@ class ExecutionReceipt:
             log_truncated=bool(data.get("log_truncated", False)),
             demoted_count=int(data.get("demoted_count", 0)),
             paused_count=int(data.get("paused_count", 0)),
+            last_output_at=(float(last_out_raw) if last_out_raw is not None else None),
+            last_log_line=(str(last_line_raw) if last_line_raw is not None else None),
         )
 
 
@@ -287,6 +321,10 @@ class CappedLogWriter:
         max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
         *,
         file_obj: BinaryIO | None = None,
+        started_at: float | None = None,
+        started_mono: float | None = None,
+        on_output_liveness: Callable[[float, str], None] | None = None,
+        liveness_throttle_sec: float = DEFAULT_LIVENESS_THROTTLE_SEC,
     ) -> None:
         self._log_path = Path(log_path)
         self._max_log_bytes = max(0, int(max_log_bytes))
@@ -294,6 +332,13 @@ class CappedLogWriter:
         self._bytes_written = 0
         self._job_bytes_written = 0
         self._truncated = False
+        self._last_output_at: float = float(started_at) if started_at is not None else time.time()
+        self._last_output_mono: float = (
+            float(started_mono) if started_mono is not None else time.monotonic()
+        )
+        self._last_log_line: str | None = None
+        self._on_output_liveness: Callable[[float, str], None] | None = on_output_liveness
+        self._liveness_throttle_sec: float = max(0.0, float(liveness_throttle_sec))
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._pipe: Any = None
@@ -307,6 +352,72 @@ class CappedLogWriter:
     def truncated(self) -> bool:
         with self._lock:
             return self._truncated
+
+    @property
+    def last_output_at(self) -> float:
+        with self._lock:
+            return self._last_output_at
+
+    @property
+    def last_output_mono(self) -> float:
+        with self._lock:
+            return self._last_output_mono
+
+    @property
+    def last_log_line(self) -> str | None:
+        with self._lock:
+            return self._last_log_line
+
+    def set_start_timestamps(self, started_at: float, started_mono: float) -> None:
+        with self._lock:
+            self._last_output_at = float(started_at)
+            self._last_output_mono = float(started_mono)
+
+    def set_output_liveness_callback(
+        self, callback: Callable[[float, str], None] | None
+    ) -> None:
+        with self._lock:
+            self._on_output_liveness = callback
+
+    def _invoke_liveness(self, ts: float, line: str) -> None:
+        with self._lock:
+            cb = self._on_output_liveness
+        if cb is None:
+            return
+        try:
+            cb(ts, line)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _extract_last_completed_line(chunk: bytes, line_buf: bytearray) -> str | None:
+        parts = chunk.replace(b"\r", b"\n").split(b"\n")
+        if len(parts) == 1:
+            rem = _MAX_PARTIAL_LINE_BYTES - len(line_buf)
+            if rem > 0:
+                line_buf.extend(parts[0][:rem])
+            return None
+
+        rem = _MAX_PARTIAL_LINE_BYTES - len(line_buf)
+        if rem > 0:
+            line_buf.extend(parts[0][:rem])
+        first_complete = bytes(line_buf)
+        line_buf.clear()
+        line_buf.extend(parts[-1][:_MAX_PARTIAL_LINE_BYTES])
+
+        # Scan completed segments from newest to oldest to find the latest non-empty sanitized line.
+        for idx in range(len(parts) - 2, 0, -1):
+            raw_seg = parts[idx]
+            if not raw_seg:
+                continue
+            cleaned = sanitize_log_line(raw_seg.decode("utf-8", errors="replace"))
+            if cleaned:
+                return cleaned
+        if first_complete:
+            cleaned = sanitize_log_line(first_complete.decode("utf-8", errors="replace"))
+            if cleaned:
+                return cleaned
+        return None
 
     def close(self) -> None:
         """Close any pre-opened file handle if the drain thread was never started."""
@@ -339,6 +450,9 @@ class CappedLogWriter:
         pipe = self._pipe
         out = self._file_obj
         self._file_obj = None
+        line_buf = bytearray()
+        last_cb_mono: float | None = None
+        pending_cb: tuple[float, str] | None = None
         try:
             if pipe is None or out is None:
                 return
@@ -362,25 +476,58 @@ class CappedLogWriter:
                     if not chunk:
                         break
 
+                    now_mono = time.monotonic()
+                    now_wall = time.time()
+                    completed_line = self._extract_last_completed_line(chunk, line_buf)
+
                     with self._lock:
-                        if self._truncated:
-                            continue
-                        remaining = self._max_log_bytes - self._job_bytes_written
-                        if len(chunk) <= remaining:
-                            out.write(chunk)
-                            out.flush()
-                            self._job_bytes_written += len(chunk)
-                            self._bytes_written += len(chunk)
+                        if now_mono > self._last_output_mono:
+                            self._last_output_mono = now_mono
+                        if now_wall > self._last_output_at:
+                            self._last_output_at = now_wall
+                        emit_ts = self._last_output_at
+                        if completed_line:
+                            self._last_log_line = completed_line
+
+                        if not self._truncated:
+                            remaining = self._max_log_bytes - self._job_bytes_written
+                            if len(chunk) <= remaining:
+                                out.write(chunk)
+                                out.flush()
+                                self._job_bytes_written += len(chunk)
+                                self._bytes_written += len(chunk)
+                            else:
+                                if remaining > 0:
+                                    part = chunk[:remaining]
+                                    out.write(part)
+                                    self._job_bytes_written += len(part)
+                                    self._bytes_written += len(part)
+                                out.write(notice)
+                                out.flush()
+                                self._bytes_written += len(notice)
+                                self._truncated = True
+
+                    if completed_line:
+                        if (
+                            last_cb_mono is None
+                            or (now_mono - last_cb_mono) >= self._liveness_throttle_sec
+                        ):
+                            self._invoke_liveness(emit_ts, completed_line)
+                            last_cb_mono = now_mono
+                            pending_cb = None
                         else:
-                            if remaining > 0:
-                                part = chunk[:remaining]
-                                out.write(part)
-                                self._job_bytes_written += len(part)
-                                self._bytes_written += len(part)
-                            out.write(notice)
-                            out.flush()
-                            self._bytes_written += len(notice)
-                            self._truncated = True
+                            pending_cb = (emit_ts, completed_line)
+
+            if line_buf:
+                trailing = sanitize_log_line(bytes(line_buf).decode("utf-8", errors="replace"))
+                if trailing:
+                    with self._lock:
+                        self._last_log_line = trailing
+                        emit_ts = self._last_output_at
+                    pending_cb = (emit_ts, trailing)
+            if pending_cb is not None:
+                self._invoke_liveness(pending_cb[0], pending_cb[1])
+                pending_cb = None
         finally:
             if out is not None:
                 try:
@@ -598,6 +745,7 @@ class RunningProcessHandle:
         started_at: float,
         started_mono: float,
         effective_mem_limit_gb: float | None,
+        on_output_liveness: Callable[[float, str], None] | None = None,
     ) -> None:
         self._spec = spec
         self._plan = plan
@@ -607,6 +755,8 @@ class RunningProcessHandle:
         self._placement = placement_backend
         self._lock_guard = lock_guard
         self._log_writer = log_writer
+        if on_output_liveness is not None:
+            self._log_writer.set_output_liveness_callback(on_output_liveness)
         self._caffeinate_proc = caffeinate_proc
         self._started_at = started_at
         self._started_mono = started_mono
@@ -620,6 +770,9 @@ class RunningProcessHandle:
         self._terminating = False
         self._done = False
         self._paused = False
+        self._pause_started_mono: float | None = None
+        self._stall_last_output_mono: float = started_mono
+        self._stall_anchor_mono: float = started_mono
         self._demoted = False
         self._demoted_count = 0
         self._paused_count = 0
@@ -663,6 +816,14 @@ class RunningProcessHandle:
         with self._state_lock:
             return self._demoted
 
+    @property
+    def last_output_at(self) -> float:
+        return self._log_writer.last_output_at
+
+    @property
+    def last_log_line(self) -> str | None:
+        return self._log_writer.last_log_line
+
     def demote(self) -> list[int]:
         if not self._spec.demotable:
             raise RuntimeError(f"Job {self._spec.job_id!r} is not demotable")
@@ -698,8 +859,14 @@ class RunningProcessHandle:
                 return False
             sent = self._placement.pause_pgid(self._pgid)
             if sent:
+                if not self._paused:
+                    cur_out_mono = self._log_writer.last_output_mono
+                    if cur_out_mono > self._stall_last_output_mono:
+                        self._stall_last_output_mono = cur_out_mono
+                        self._stall_anchor_mono = cur_out_mono
+                    self._pause_started_mono = time.monotonic()
+                    self._paused_count += 1
                 self._paused = True
-                self._paused_count += 1
             return sent
 
     def resume(self) -> bool:
@@ -707,6 +874,15 @@ class RunningProcessHandle:
             if self._done or self._terminating:
                 return False
             sent = self._placement.resume_pgid(self._pgid)
+            if self._paused:
+                now_m = time.monotonic()
+                cur_out_mono = self._log_writer.last_output_mono
+                if cur_out_mono > self._stall_last_output_mono:
+                    self._stall_last_output_mono = cur_out_mono
+                    self._stall_anchor_mono = now_m
+                elif self._pause_started_mono is not None:
+                    self._stall_anchor_mono += max(0.0, now_m - self._pause_started_mono)
+                self._pause_started_mono = None
             self._paused = False
             return sent
 
@@ -815,6 +991,24 @@ class RunningProcessHandle:
                     failure_reason = "timed_out"
                     break
 
+                stall_deadline: float | None = None
+                if self._spec.stall_timeout_sec is not None:
+                    with self._state_lock:
+                        if not self._paused:
+                            cur_out_mono = self._log_writer.last_output_mono
+                            if cur_out_mono > self._stall_last_output_mono:
+                                self._stall_last_output_mono = cur_out_mono
+                                self._stall_anchor_mono = cur_out_mono
+                            stall_deadline = (
+                                self._stall_anchor_mono + self._spec.stall_timeout_sec
+                            )
+                            if now_mono >= stall_deadline:
+                                self._terminating = True
+                                termination_trigger = "stall_timeout"
+                                failure_reason = "stall_timeout"
+                    if termination_trigger == "stall_timeout":
+                        break
+
                 if now_mono >= next_watchdog_mono:
                     fp_mib = read_pgid_footprint_mib(self._pgid)
                     end_mib = fp_mib
@@ -831,6 +1025,8 @@ class RunningProcessHandle:
                 sleep_s = min(_POLL_SLICE_SEC, max(0.005, next_watchdog_mono - time.monotonic()))
                 if timeout_deadline is not None:
                     sleep_s = min(sleep_s, max(0.0, timeout_deadline - time.monotonic()))
+                if stall_deadline is not None:
+                    sleep_s = min(sleep_s, max(0.0, stall_deadline - time.monotonic()))
                 self._cancel_event.wait(timeout=sleep_s)
 
             # Lock out concurrent pause/resume/demote/promote before teardown or lock release.
@@ -899,6 +1095,9 @@ class RunningProcessHandle:
             elif termination_trigger == "timed_out":
                 state = "timed_out"
                 final_reason = "timed_out"
+            elif termination_trigger == "stall_timeout":
+                state = "timed_out"
+                final_reason = "stall_timeout"
             elif termination_trigger == "mem_limit_exceeded":
                 state = "mem_limit_exceeded"
                 final_reason = "mem_limit_exceeded"
@@ -947,6 +1146,8 @@ class RunningProcessHandle:
                     log_truncated=self._log_writer.truncated,
                     demoted_count=demoted_count,
                     paused_count=paused_count,
+                    last_output_at=self._log_writer.last_output_at,
+                    last_log_line=self._log_writer.last_log_line,
                 )
                 self._done = True
             self._done_event.set()
@@ -964,11 +1165,19 @@ class JobExecutor:
     def placement_backend(self) -> PlacementBackend:
         return self._placement
 
-    def launch(self, spec: ExecutionSpec) -> RunningProcessHandle:
+    def launch(
+        self,
+        spec: ExecutionSpec,
+        *,
+        on_output_liveness: Callable[[float, str], None] | None = None,
+    ) -> RunningProcessHandle:
         """Acquire optional legacy flock, plan placement, and start the job subprocess."""
         if not spec.log_path:
             raise ValueError("ExecutionSpec.log_path must be a non-empty file path")
 
+        effective_liveness_cb = (
+            on_output_liveness if on_output_liveness is not None else spec.on_output_liveness
+        )
         effective_mem_limit_gb = spec.effective_mem_limit_gb()
         placement_req = spec.placement
         if effective_mem_limit_gb is not None and placement_req.mem_limit_gb != effective_mem_limit_gb:
@@ -990,18 +1199,17 @@ class JobExecutor:
             # 2. Plan OS placement (core tier / Linux disjoint core set / thread env vars).
             plan = self._placement.plan(placement_req)
 
-            child_env: dict[str, str] = dict(os.environ) if spec.inherit_env else {}
-            child_env.update(plan.env_overrides)
-            if lock_guard is not None:
-                lock_env = lock_guard.child_env_vars()
-                # Clear ambient M4_GPU_LOCK_HELD when holding a non-M4 lock so child
-                # processes never falsely assume the M4 default lock is held.
-                if M4_LOCK_HELD_ENV not in lock_env:
-                    child_env.pop(M4_LOCK_HELD_ENV, None)
-                child_env.update(spec.env)
-                child_env.update(lock_env)
-            else:
-                child_env.update(spec.env)
+            caps = getattr(self._placement, "caps", None)
+            child_env = build_child_env(
+                placement_req,
+                base_env=(os.environ if spec.inherit_env else None),
+                plan_env=plan.env_overrides,
+                spec_env=spec.env,
+                lock_env=(lock_guard.child_env_vars() if lock_guard is not None else None),
+                system=(getattr(caps, "system", None) if caps is not None else None),
+                host_ram_gb=(getattr(caps, "mem_gb", None) if caps is not None else None),
+                clear_m4_lock_env_key=(M4_LOCK_HELD_ENV if lock_guard is not None else None),
+            )
 
             full_cmd = [*plan.argv_prefix, *spec.cmd]
             preexec_fn = _make_preexec_fn(plan)
@@ -1014,10 +1222,12 @@ class JobExecutor:
                 log_file_path,
                 max_log_bytes=spec.max_log_bytes,
                 file_obj=log_file,
+                on_output_liveness=effective_liveness_cb,
             )
 
             started_at = time.time()
             started_mono = time.monotonic()
+            log_writer.set_start_timestamps(started_at, started_mono)
             proc = subprocess.Popen(
                 full_cmd,
                 cwd=spec.cwd,
@@ -1103,9 +1313,14 @@ class JobExecutor:
                     pass
             raise
 
-    def run(self, spec: ExecutionSpec) -> ExecutionReceipt:
+    def run(
+        self,
+        spec: ExecutionSpec,
+        *,
+        on_output_liveness: Callable[[float, str], None] | None = None,
+    ) -> ExecutionReceipt:
         """Launch ``spec`` and wait synchronously for its finalized ``ExecutionReceipt``."""
-        handle = self.launch(spec)
+        handle = self.launch(spec, on_output_liveness=on_output_liveness)
         return handle.wait()
 
 
@@ -1113,22 +1328,31 @@ def launch_job(
     spec: ExecutionSpec,
     *,
     placement_backend: PlacementBackend | None = None,
+    on_output_liveness: Callable[[float, str], None] | None = None,
 ) -> RunningProcessHandle:
     """Convenience wrapper launching a job via a ``JobExecutor``."""
-    return JobExecutor(placement_backend=placement_backend).launch(spec)
+    return JobExecutor(placement_backend=placement_backend).launch(
+        spec,
+        on_output_liveness=on_output_liveness,
+    )
 
 
 def execute_job(
     spec: ExecutionSpec,
     *,
     placement_backend: PlacementBackend | None = None,
+    on_output_liveness: Callable[[float, str], None] | None = None,
 ) -> ExecutionReceipt:
     """Convenience wrapper running a job synchronously and returning its ``ExecutionReceipt``."""
-    return JobExecutor(placement_backend=placement_backend).run(spec)
+    return JobExecutor(placement_backend=placement_backend).run(
+        spec,
+        on_output_liveness=on_output_liveness,
+    )
 
 
 __all__ = [
     "CappedLogWriter",
+    "DEFAULT_LIVENESS_THROTTLE_SEC",
     "DEFAULT_MAX_LOG_BYTES",
     "DEFAULT_WATCHDOG_INTERVAL_SEC",
     "ExecutionReceipt",

@@ -66,6 +66,7 @@ _DARWIN_VM_PRESSURE_MAP: dict[int, str] = {
     2: "warning",
     4: "critical",
 }
+_DARWIN_VM_SWAP_DISK_RESERVE_MIB = 4096.0
 
 # Darwin NSProcessInfoThermalState codes
 _DARWIN_THERMAL_STATE_MAP: dict[int, str] = {
@@ -197,6 +198,7 @@ class HostBurdenSample:
     total_mem_gb: float | None = None
     swap_used_mib: float | None = None
     swap_total_mib: float | None = None
+    swap_free_mib: float | None = None
     swap_delta_10s_mib: float | None = None
     vm_pressure: str = "unknown"
     thermal_state: str = "unknown"
@@ -215,6 +217,38 @@ class HostBurdenSample:
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
+
+    def to_node_telemetry(self, **overrides: Any) -> Any:
+        """Build a ``fast_worker.models.NodeTelemetry`` snapshot from this burden sample."""
+        from .models import NodeTelemetry
+
+        vm_raw = (self.vm_pressure or "unknown").strip().lower()
+        vm_pressure = "warn" if vm_raw == "warning" else (vm_raw or "unknown")
+        thermal_raw = (self.thermal_state or "unknown").strip().lower()
+        thermal_state = thermal_raw or "unknown"
+        kwargs: dict[str, Any] = {
+            "free_uma_gb": self.free_uma_gb,
+            "swap_used_mib": float(self.swap_used_mib) if self.swap_used_mib is not None else 0.0,
+            "swap_free_mib": self.swap_free_mib,
+            "swap_delta_10s_mib": (
+                float(self.swap_delta_10s_mib) if self.swap_delta_10s_mib is not None else 0.0
+            ),
+            "vm_pressure": vm_pressure,
+            "thermal_state": thermal_state,
+            "agx_util_pct": (
+                float(self.agx_device_util_pct) if self.agx_device_util_pct is not None else 0.0
+            ),
+            "gpu_cltm_frac": (
+                float(self.gpu_cltm_clamped_frac)
+                if self.gpu_cltm_clamped_frac is not None
+                else 0.0
+            ),
+            "sampled_at": float(self.timestamp) if self.timestamp > 0.0 else time.time(),
+        }
+        if "swap_total_mib" in {f.name for f in dataclasses.fields(NodeTelemetry)}:
+            kwargs["swap_total_mib"] = self.swap_total_mib
+        kwargs.update(overrides)
+        return NodeTelemetry(**kwargs)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> HostBurdenSample:
@@ -236,6 +270,7 @@ class HostBurdenSample:
             total_mem_gb=_opt_float("total_mem_gb"),
             swap_used_mib=_opt_float("swap_used_mib"),
             swap_total_mib=_opt_float("swap_total_mib"),
+            swap_free_mib=_opt_float("swap_free_mib"),
             swap_delta_10s_mib=_opt_float("swap_delta_10s_mib"),
             vm_pressure=str(data.get("vm_pressure") or "unknown"),
             thermal_state=str(data.get("thermal_state") or "unknown"),
@@ -405,17 +440,38 @@ def detect_apple_silicon_profile(
     }
 
 
+def read_vm_swap_disk_free_mib(path: str | os.PathLike[str] = "/private/var/vm") -> float | None:
+    """Return unprivileged free disk space (MiB) on the Darwin VM swap volume.
+
+    Uses ``os.statvfs(path)`` (zero subprocesses) and degrades cleanly to ``None``
+    when the path or ``statvfs`` syscall is unavailable.
+    """
+    if not hasattr(os, "statvfs"):
+        return None
+    try:
+        st = os.statvfs(path)
+        block_size = int(st.f_frsize) if int(st.f_frsize) > 0 else int(st.f_bsize)
+        avail_blocks = int(st.f_bavail)
+        if block_size <= 0 or avail_blocks < 0:
+            return None
+        return float(avail_blocks * block_size) / _MIB
+    except Exception:
+        return None
+
+
 def parse_xsw_usage(raw: bytes) -> dict[str, Any]:
     """Parse Darwin ``sysctlbyname("vm.swapusage")`` ``struct xsw_usage`` (``<QQQII``)."""
     if len(raw) < 32:
         raise ValueError(f"Expected >= 32 bytes for struct xsw_usage, got {len(raw)}")
     total_b, avail_b, used_b, pagesize, encrypted = struct.unpack_from("<QQQII", raw, 0)
+    avail_mib = round(float(avail_b) / _MIB, 2)
     return {
         "total_bytes": int(total_b),
         "avail_bytes": int(avail_b),
         "used_bytes": int(used_b),
         "swap_total_mib": round(float(total_b) / _MIB, 2),
-        "swap_avail_mib": round(float(avail_b) / _MIB, 2),
+        "swap_avail_mib": avail_mib,
+        "swap_free_mib": None if total_b == 0 else avail_mib,
         "swap_used_mib": round(float(used_b) / _MIB, 2),
         "pagesize": int(pagesize),
         "encrypted": bool(encrypted),
@@ -462,7 +518,7 @@ def parse_vm_stat64_bytes(
     return round(float(avail_bytes) / _GIB, 3)
 
 
-def parse_proc_meminfo(text: str) -> dict[str, float]:
+def parse_proc_meminfo(text: str) -> dict[str, float | None]:
     """Parse Linux ``/proc/meminfo`` text into GiB/MiB memory & swap metrics."""
     kv_kib: dict[str, float] = {}
     for line in text.splitlines():
@@ -502,13 +558,16 @@ def parse_proc_meminfo(text: str) -> dict[str, float]:
     swap_total_kib = kv_kib.get("SwapTotal", 0.0)
     swap_free_kib = kv_kib.get("SwapFree", swap_total_kib)
     swap_used_kib = max(0.0, swap_total_kib - swap_free_kib)
+    swap_free_mib: float | None = (
+        round(max(0.0, swap_free_kib) / 1024.0, 2) if swap_total_kib > 0.0 else None
+    )
 
     return {
         "total_mem_gb": round(total_kib / (1024.0 * 1024.0), 3),
         "free_uma_gb": round(avail_kib / (1024.0 * 1024.0), 3),
         "swap_total_mib": round(swap_total_kib / 1024.0, 2),
         "swap_used_mib": round(swap_used_kib / 1024.0, 2),
-        "swap_free_mib": round(swap_free_kib / 1024.0, 2),
+        "swap_free_mib": swap_free_mib,
     }
 
 
@@ -1465,21 +1524,25 @@ class DarwinTelemetryProbe:
         except Exception:
             return ""
 
-    def _read_swap_usage(self) -> tuple[float | None, float | None]:
+    def _read_swap_usage(self) -> tuple[float | None, float | None, float | None]:
         lib = self._libsystem
         if lib is None:
-            return None, None
+            return None, None, None
         try:
             buf = ctypes.create_string_buffer(32)
             sz = ctypes.c_size_t(32)
             if lib.sysctlbyname(b"vm.swapusage", ctypes.byref(buf), ctypes.byref(sz), None, 0) != 0:
-                return None, None
+                return None, None, None
             if sz.value < 32:
-                return None, None
+                return None, None, None
             parsed = parse_xsw_usage(buf.raw[: sz.value])
-            return float(parsed["swap_used_mib"]), float(parsed["swap_total_mib"])
+            return (
+                float(parsed["swap_used_mib"]),
+                float(parsed["swap_total_mib"]),
+                float(parsed["swap_avail_mib"]),
+            )
         except Exception:
-            return None, None
+            return None, None, None
 
     def _read_vm_pressure(self) -> str:
         raw = self._sysctl_int(b"kern.memorystatus_vm_pressure_level")
@@ -1773,7 +1836,25 @@ class DarwinTelemetryProbe:
         with self._lock:
             vm_pressure = self._read_vm_pressure()
             free_uma_gb = self._read_free_uma_gb(vm_pressure)
-            swap_used_mib, swap_total_mib = self._read_swap_usage()
+            swap_used_mib, swap_total_mib, xsu_avail_mib = self._read_swap_usage()
+            swap_free_mib: float | None = None
+            if swap_total_mib is not None or xsu_avail_mib is not None:
+                disk_free_mib = read_vm_swap_disk_free_mib()
+                if disk_free_mib is not None:
+                    swap_free_mib = round(
+                        (xsu_avail_mib or 0.0)
+                        + max(0.0, disk_free_mib - _DARWIN_VM_SWAP_DISK_RESERVE_MIB),
+                        2,
+                    )
+                    if swap_total_mib is not None and swap_total_mib <= 0.0:
+                        # Dynamic APFS swap is active even before swapfile0 is allocated;
+                        # avoid reporting swap_total_mib=0.0 so exhausted APFS disk
+                        # (swap_free_mib=0.0) is never misclassified as a swapless host.
+                        swap_total_mib = None
+                elif swap_total_mib is not None and swap_total_mib <= 0.0:
+                    swap_free_mib = None
+                else:
+                    swap_free_mib = xsu_avail_mib
             swap_delta_10s = (
                 self._swap_tracker.record(swap_used_mib) if swap_used_mib is not None else None
             )
@@ -1813,6 +1894,7 @@ class DarwinTelemetryProbe:
                 total_mem_gb=self._total_mem_gb,
                 swap_used_mib=swap_used_mib,
                 swap_total_mib=swap_total_mib,
+                swap_free_mib=swap_free_mib,
                 swap_delta_10s_mib=swap_delta_10s,
                 vm_pressure=vm_pressure,
                 thermal_state=thermal_state,
@@ -2153,7 +2235,8 @@ class LinuxTelemetryProbe:
             raw_mem = self._read_text(self._proc / "meminfo")
             mem_gb = 0.0
             if raw_mem:
-                mem_gb = round(parse_proc_meminfo(raw_mem)["total_mem_gb"], 2)
+                parsed_total = parse_proc_meminfo(raw_mem)["total_mem_gb"]
+                mem_gb = round(float(parsed_total), 2) if parsed_total is not None else 0.0
             elif hasattr(os, "sysconf"):
                 try:
                     mem_gb = round(
@@ -2195,6 +2278,7 @@ class LinuxTelemetryProbe:
             total_mem_gb: float | None = None
             swap_used_mib: float | None = None
             swap_total_mib: float | None = None
+            swap_free_mib: float | None = None
             swap_delta_10s: float | None = None
             if raw_mem:
                 mem = parse_proc_meminfo(raw_mem)
@@ -2202,7 +2286,10 @@ class LinuxTelemetryProbe:
                 total_mem_gb = mem["total_mem_gb"]
                 swap_used_mib = mem["swap_used_mib"]
                 swap_total_mib = mem["swap_total_mib"]
-                swap_delta_10s = self._swap_tracker.record(swap_used_mib)
+                swap_free_mib = mem["swap_free_mib"]
+                swap_delta_10s = (
+                    self._swap_tracker.record(swap_used_mib) if swap_used_mib is not None else None
+                )
 
             cpu_load_1m: float | None = None
             raw_load = self._read_text(self._proc / "loadavg")
@@ -2244,6 +2331,7 @@ class LinuxTelemetryProbe:
                 total_mem_gb=total_mem_gb,
                 swap_used_mib=swap_used_mib,
                 swap_total_mib=swap_total_mib,
+                swap_free_mib=swap_free_mib,
                 swap_delta_10s_mib=swap_delta_10s,
                 vm_pressure=vm_pressure,
                 thermal_state=thermal_state,

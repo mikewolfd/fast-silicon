@@ -19,17 +19,18 @@ if TYPE_CHECKING:
 _TOP_LEVEL_HELP = """\
 usage: fast-worker [-h] [--url URL] [--token-file TOKEN_FILE]
                    [--state-dir STATE_DIR] [--json]
-                   {up,serve,agent,submit,run,status,watch,nodes,node,queues,queue,tune,pause,resume,drain,cancel,logs,receipt,install-service} ...
+                   {up,serve,agent,submit,run,wait,status,watch,nodes,node,queues,queue,tune,pause,resume,drain,cancel,logs,receipt,gc,install-service} ...
 
 Hardware-aware zero-dependency job queue for Apple Silicon and Linux.
 
 positional arguments:
-  {up,serve,agent,submit,run,status,watch,nodes,node,queues,queue,tune,pause,resume,drain,cancel,logs,receipt,install-service}
+  {up,serve,agent,submit,run,wait,status,watch,nodes,node,queues,queue,tune,pause,resume,drain,cancel,logs,receipt,gc,install-service}
     up                  Run coordinator and embedded local worker agent in one process.
     serve               Run the coordinator HTTP daemon only.
     agent               Run a pull worker agent against an existing coordinator.
     submit              Submit a job to the coordinator and print its job ID.
     run                 Submit a job, stream live logs, propagate exit code, and cancel on Ctrl-C.
+    wait                Wait for one or more jobs (by ID and/or --tag) to finish.
     status              Show read-only cluster status (never auto-starts or creates files).
     watch               Continuously poll and display read-only cluster status.
     nodes (node)        List or configure worker nodes.
@@ -41,6 +42,7 @@ positional arguments:
     cancel              Cancel a queued or running job.
     logs                Fetch or follow job logs.
     receipt             Display the structured execution receipt for a completed job.
+    gc                  Prune old terminal jobs and their logs, artifacts, and orphan bundles.
     install-service     Render, install, or load a launchd or rootless systemd --user service unit.
 
 options:
@@ -127,6 +129,19 @@ def _resolve_state_dir(state_dir: str | None = None) -> Any:
         else:
             candidate = Path.home() / ".local" / "state" / "fast-worker"
     return Path(os.path.realpath(candidate))
+
+
+def _resolve_base_repo_dir(base_repo_dir: str | None = None) -> Any:
+    """Resolve optional base repository directory for APFS CoW overlays."""
+    from pathlib import Path
+
+    raw = base_repo_dir if base_repo_dir is not None else os.environ.get("FAST_WORKER_BASE_REPO_DIR")
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    return Path(os.path.realpath(Path(cleaned).expanduser()))
 
 
 def _load_token(token_file: str | None = None) -> tuple[str | None, Any]:
@@ -413,6 +428,65 @@ def _parse_depends_on(items: Sequence[str] | None) -> list[str]:
     return deps
 
 
+def parse_duration_spec(spec: str) -> float:
+    """Parse a human duration spec (e.g. '7d', '24h', '30m', '3600s', '86400') into seconds."""
+    import math
+    from .protocol import ValidationError
+
+    if not isinstance(spec, str):
+        raise ValidationError(f"invalid duration spec {spec!r}")
+    raw = spec.strip()
+    if not raw:
+        raise ValidationError("duration spec cannot be empty")
+    suffix_multipliers = {
+        "s": 1.0,
+        "m": 60.0,
+        "h": 3600.0,
+        "d": 86400.0,
+        "w": 604800.0,
+    }
+    last = raw[-1].lower()
+    if last.isalpha():
+        if last not in suffix_multipliers:
+            raise ValidationError(
+                f"invalid duration unit in {spec!r}; expected s, m, h, d, w, or plain seconds"
+            )
+        num_str = raw[:-1].strip()
+        mult = suffix_multipliers[last]
+    else:
+        num_str = raw
+        mult = 1.0
+    if not num_str:
+        raise ValidationError(f"invalid duration spec {spec!r}")
+    try:
+        val = float(num_str)
+    except ValueError as exc:
+        raise ValidationError(
+            f"invalid duration spec {spec!r}; expected e.g. '7d', '24h', '30m', '3600s', or seconds"
+        ) from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValidationError(f"duration spec must be a finite number >= 0, got {spec!r}")
+    result = val * mult
+    if not math.isfinite(result):
+        raise ValidationError(f"duration spec overflowed: {spec!r}")
+    return result
+
+
+def _format_compact_duration(seconds: float) -> str:
+    sec = max(0.0, float(seconds))
+    if round(sec) < 60:
+        return f"{int(round(sec))}s"
+    if sec < 3600.0:
+        mins = sec / 60.0
+        if abs(mins - round(mins)) < 0.05 or mins >= 10.0:
+            return f"{int(round(mins))}m"
+        return f"{mins:.1f}m"
+    hrs = sec / 3600.0
+    if abs(hrs - round(hrs)) < 0.05 and hrs >= 10.0:
+        return f"{int(round(hrs))}h"
+    return f"{hrs:.1f}h"
+
+
 def _infer_profile(args: argparse.Namespace) -> str:
     if args.profile is not None:
         return str(args.profile)
@@ -424,6 +498,8 @@ def _infer_profile(args: argparse.Namespace) -> str:
             return "cpu"
         if q == "ane" or q.startswith("ane"):
             return "ane"
+        if q == "mem" or q.startswith("mem"):
+            return "mem-heavy"
         if q == "gpu" or q.startswith("gpu"):
             return "gpu"
     if args.workload_class:
@@ -434,12 +510,14 @@ def _infer_profile(args: argparse.Namespace) -> str:
             return "cpu"
         if wc in ("ane_light", "ane_heavy"):
             return "ane"
+        if wc == "mem_heavy":
+            return "mem-heavy"
     return "gpu"
 
 
 def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
     """Resolve profile + explicit overrides into a locally validated ``JobSpec``."""
-    from .models import JobSpec
+    from .models import PROFILE_PRESETS, JobSpec, Profile
     from .protocol import ValidationError
 
     if not cmd:
@@ -465,6 +543,7 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         ("mem_gb", args.mem_gb),
         ("mem_limit_gb", args.mem_limit_gb),
         ("min_free_mem_gb", args.min_free_mem_gb),
+        ("min_free_swap_mb", args.min_free_swap_mb),
         ("quiesce", args.quiesce),
         ("demotable", args.demotable),
         ("pausable", args.pausable),
@@ -475,10 +554,28 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         ("retry_on_lease_loss", args.retry_on_lease_loss),
         ("sync_mode", args.sync_mode),
         ("python_mode", args.python_mode),
+        ("dedupe_key", args.dedupe_key),
+        ("stall_timeout_sec", args.stall_timeout_sec),
+        ("preflight_cmd", args.preflight_cmd),
+        ("artifact_sync_mode", args.artifact_sync_mode),
     )
     for field_name, value in simple_fields:
         if value is not None:
             overrides[field_name] = value
+
+    # Auto-calibrate est_sec from SQLite history iff caller omitted --est-sec
+    # AND the selected profile does not explicitly preset est_sec (e.g. Profile.EXPRESS).
+    try:
+        profile_preset = PROFILE_PRESETS.get(Profile(profile), {})
+    except ValueError:
+        profile_preset = {}
+    overrides["est_sec_auto"] = (args.est_sec is None) and ("est_sec" not in profile_preset)
+    if args.unbounded:
+        overrides["unbounded"] = True
+    if args.cow_overlay:
+        overrides["cow_overlay"] = True
+    if args.tags is not None:
+        overrides["tags"] = tuple(args.tags)
 
     if args.pin_cores is not None:
         overrides["pin_cores"] = _parse_pin_cores(args.pin_cores)
@@ -537,6 +634,42 @@ def _exit_code_for_job(job: Any) -> int:
     if state == JobState.DEP_FAILED:
         return 1
     return 1
+
+
+def _exit_code_for_waited_jobs(jobs: Sequence[Any], *, timed_out: bool) -> int:
+    """Exit code mapping for ``fast-worker wait``."""
+    from .models import JobState
+
+    if timed_out:
+        return 124
+    first_nonzero: int | None = None
+    any_non_succeeded = False
+    for job in jobs:
+        state = job.state if isinstance(job.state, JobState) else JobState(str(job.state))
+        if state == JobState.SUCCEEDED:
+            continue
+        any_non_succeeded = True
+        if first_nonzero is None:
+            if state == JobState.TIMED_OUT:
+                first_nonzero = 124
+            elif state == JobState.MEM_LIMIT_EXCEEDED:
+                first_nonzero = 137
+            elif (
+                isinstance(job.exit_code, int)
+                and not isinstance(job.exit_code, bool)
+                and job.exit_code != 0
+            ):
+                code = int(job.exit_code)
+                if code < 0:
+                    first_nonzero = min(255, max(1, 128 + (-code)))
+                elif 1 <= code <= 255:
+                    first_nonzero = code
+                else:
+                    masked = code & 0xFF
+                    first_nonzero = masked if masked != 0 else 1
+    if not any_non_succeeded:
+        return 0
+    return first_nonzero if first_nonzero is not None else 1
 
 
 def _rewrite_wildcard_loopback_url(url: str) -> str:
@@ -658,15 +791,58 @@ def _format_queues_text(queues: Sequence[Any]) -> str:
     )
 
 
-def _format_jobs_text(jobs: Sequence[Any]) -> str:
+def _format_job_eta_live(
+    job: Any,
+    eta: dict[str, Any] | None,
+    *,
+    server_time: float | None = None,
+) -> str:
+    state_str = str(job.state)
+    if state_str == "queued":
+        if not eta:
+            return "-"
+        start_s = _format_compact_duration(float(eta.get("start_eta_sec", 0.0)))
+        done_s = _format_compact_duration(float(eta.get("done_eta_sec", 0.0)))
+        return f"start~+{start_s} / done~+{done_s}"
+    if state_str == "running":
+        parts: list[str] = []
+        if eta:
+            overrun = float(eta.get("overrun_sec", 0.0))
+            if overrun > 0.0:
+                parts.append(f"overrun (+{_format_compact_duration(overrun)})")
+            else:
+                parts.append(f"rem~+{_format_compact_duration(float(eta.get('done_eta_sec', 0.0)))}")
+        last_output_at = getattr(job, "last_output_at", None)
+        if last_output_at is not None:
+            import time
+
+            now_ref = float(server_time) if server_time and float(server_time) > 0.0 else time.time()
+            idle_sec = max(0.0, now_ref - float(last_output_at))
+            parts.append(f"idle={int(round(idle_sec))}s")
+        last_line = getattr(job, "last_log_line", None)
+        if isinstance(last_line, str) and last_line:
+            preview = last_line if len(last_line) <= 48 else (last_line[:45] + "...")
+            parts.append(f'last="{preview}"')
+        return " ".join(parts) if parts else "-"
+    return "-"
+
+
+def _format_jobs_text(
+    jobs: Sequence[Any],
+    *,
+    etas: dict[str, dict[str, float]] | None = None,
+    server_time: float | None = None,
+) -> str:
     if not jobs:
         return "(no jobs)"
+    eta_map = etas or {}
     rows: list[list[str]] = []
     for j in jobs:
         cmd_preview = " ".join(j.cmd)
         if len(cmd_preview) > 48:
             cmd_preview = cmd_preview[:45] + "..."
         label_or_cmd = j.label or cmd_preview
+        eta_live = _format_job_eta_live(j, eta_map.get(str(j.job_id)), server_time=server_time)
         rows.append(
             [
                 str(j.job_id),
@@ -675,11 +851,12 @@ def _format_jobs_text(jobs: Sequence[Any]) -> str:
                 str(j.priority),
                 str(j.workload_class),
                 str(j.node_id or "-"),
+                eta_live,
                 label_or_cmd,
             ]
         )
     return _format_table(
-        ["JOB_ID", "STATE", "QUEUE", "PRIO", "CLASS", "NODE", "LABEL/CMD"],
+        ["JOB_ID", "STATE", "QUEUE", "PRIO", "CLASS", "NODE", "ETA/LIVE", "LABEL/CMD"],
         rows,
     )
 
@@ -693,8 +870,25 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
         _format_queues_text(st.queues),
         "",
         "Jobs:",
-        _format_jobs_text(st.jobs),
+        _format_jobs_text(
+            st.jobs,
+            etas=getattr(st, "etas", None),
+            server_time=getattr(st, "server_time", None),
+        ),
     ]
+    if include_why:
+        flock_notes: list[str] = []
+        for n in st.nodes:
+            tel = n.telemetry
+            held = bool(getattr(tel, "external_flock_held", False))
+            holder = getattr(tel, "external_flock_holder", None)
+            if held or holder:
+                line = f"  {n.node_id}: external_flock_held={str(held).lower()}"
+                if holder:
+                    line += f" external_flock_holder={holder}"
+                flock_notes.append(line)
+        if flock_notes:
+            sections.extend(["", "Node Contention (--why):", *flock_notes])
     if include_why and st.rankings:
         rank_rows: list[list[str]] = []
         for idx, entry in enumerate(st.rankings, start=1):
@@ -752,6 +946,9 @@ def _format_receipt_text(receipt: dict[str, Any]) -> str:
         "demotions_count",
         "legacy_lock_path",
         "artifact_names",
+        "git_head",
+        "git_dirty",
+        "valid_row61",
     )
     seen: set[str] = set()
     for key in preferred_order:
@@ -837,6 +1034,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
             tags=tuple(args.tag or ()),
             has_weights=tuple(args.has_weights or ()),
             weights_dirs=tuple(args.weights_dir or ()),
+            base_repo_dir=_resolve_base_repo_dir(getattr(args, "base_repo_dir", None)),
             max_uma_fraction=args.max_uma_fraction,
             lease_ttl_sec=args.lease_ttl_sec,
             drain_grace_sec=args.drain_grace_sec,
@@ -958,6 +1156,7 @@ def _cmd_agent(args: argparse.Namespace) -> int:
         tags=tuple(args.tag or ()),
         has_weights=tuple(args.has_weights or ()),
         weights_dirs=tuple(args.weights_dir or ()),
+        base_repo_dir=_resolve_base_repo_dir(getattr(args, "base_repo_dir", None)),
         max_uma_fraction=args.max_uma_fraction,
         lease_ttl_sec=args.lease_ttl_sec,
         drain_grace_sec=args.drain_grace_sec,
@@ -990,7 +1189,7 @@ def _cmd_agent(args: argparse.Namespace) -> int:
     return 0
 
 
-def _prepare_and_submit(args: argparse.Namespace, cmd: list[str]) -> tuple[Any, Any]:
+def _prepare_and_submit(args: argparse.Namespace, cmd: list[str]) -> tuple[Any, Any, bool]:
     """Build & validate JobSpec locally FIRST, then connect, pack/upload bundle, and submit."""
     from pathlib import Path
 
@@ -1017,15 +1216,23 @@ def _prepare_and_submit(args: argparse.Namespace, cmd: list[str]) -> tuple[Any, 
         spec.bundle_id = bundle_id
         spec.validate()
 
+    if hasattr(client, "submit_job_result"):
+        sub_res = client.submit_job_result(spec)
+        return client, sub_res.job, bool(sub_res.deduped)
     job = client.submit_job(spec)
-    return client, job
+    return client, job, False
 
 
 def _cmd_submit(args: argparse.Namespace, cmd: list[str]) -> int:
-    _client, job = _prepare_and_submit(args, cmd)
+    _client, job, deduped = _prepare_and_submit(args, cmd)
     if args.json:
-        _emit_json(job.to_dict())
+        payload = job.to_dict()
+        payload["deduped"] = bool(deduped)
+        _emit_json(payload)
     else:
+        if deduped:
+            sys.stderr.write(f"[fast-worker] deduped: reusing active job {job.job_id}\n")
+            sys.stderr.flush()
         sys.stdout.write(f"{job.job_id}\n")
         sys.stdout.flush()
     return 0
@@ -1040,8 +1247,11 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
     from .models import TERMINAL_JOB_STATES
     from .protocol import MAX_LOG_READ_LIMIT, FastWorkerError
 
-    client, job = _prepare_and_submit(args, cmd)
+    client, job, deduped = _prepare_and_submit(args, cmd)
     job_id = job.job_id
+    if deduped and not args.quiet and not args.json:
+        sys.stderr.write(f"[fast-worker] deduped: attaching to active job {job_id}\n")
+        sys.stderr.flush()
 
     interrupted_event = threading.Event()
     received_sig: list[int] = []
@@ -1188,24 +1398,245 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
     assert final is not None
 
     downloaded: list[str] = []
+    art_sync_mode = str(getattr(final, "artifact_sync_mode", "http") or "http")
+    receipt_extra = (
+        final.receipt.get("extra", {})
+        if isinstance(getattr(final, "receipt", None), dict)
+        and isinstance(final.receipt.get("extra"), dict)
+        else {}
+    )
     if final.artifact_ids and (args.artifact or args.artifact_out):
-        from .sync import syncer_for_mode
+        if art_sync_mode == "rsync":
+            if not args.quiet and not args.json:
+                art_root = receipt_extra.get("artifact_root")
+                art_sha = receipt_extra.get("artifact_sha256")
+                sha_count = len(art_sha) if isinstance(art_sha, dict) else 0
+                root_note = f" artifact_root={art_root}" if art_root else ""
+                sys.stderr.write(
+                    f"[fast-worker] artifact_sync_mode=rsync: skipped HTTP download for "
+                    f"{len(final.artifact_ids)} artifact(s); see receipt extra['artifact_root'] / "
+                    f"extra['artifact_sha256'] ({sha_count} digest(s)){root_note}\n"
+                )
+                sys.stderr.flush()
+        else:
+            from .sync import syncer_for_mode
 
-        dest_dir = Path(os.path.realpath(args.artifact_out or "."))
-        syncer = syncer_for_mode(final.sync_mode)
-        paths = syncer.download_artifacts(final, dest_dir, client)
-        downloaded = [str(p) for p in paths]
+            dest_dir = Path(os.path.realpath(args.artifact_out or "."))
+            syncer = syncer_for_mode(final.sync_mode)
+            paths = syncer.download_artifacts(final, dest_dir, client)
+            downloaded = [str(p) for p in paths]
 
     rc = _exit_code_for_job(final)
     if args.json:
         payload: dict[str, Any] = {
             "job": final.to_dict(),
             "exit_code": rc,
+            "deduped": bool(deduped),
         }
         if downloaded:
             payload["downloaded_artifacts"] = downloaded
+        elif art_sync_mode == "rsync" and final.artifact_ids:
+            payload["artifact_sync_mode"] = "rsync"
+            if "artifact_root" in receipt_extra:
+                payload["artifact_root"] = receipt_extra["artifact_root"]
+            if "artifact_sha256" in receipt_extra:
+                payload["artifact_sha256"] = receipt_extra["artifact_sha256"]
         _emit_json(payload)
     return rc
+
+
+def _cmd_wait(args: argparse.Namespace) -> int:
+    import math
+    import signal
+    import threading
+    import time
+
+    from .models import TERMINAL_JOB_STATES
+    from .protocol import FastWorkerError, NotFoundError, ValidationError
+
+    explicit_ids: list[str] = []
+    for raw_id in getattr(args, "job_ids", []) or []:
+        jid = str(raw_id).strip()
+        if jid and jid not in explicit_ids:
+            explicit_ids.append(jid)
+    raw_tag = getattr(args, "tag", None)
+    tag = raw_tag.strip() if isinstance(raw_tag, str) and raw_tag.strip() else None
+
+    if not explicit_ids and tag is None:
+        raise ValidationError("wait requires at least one job_id or --tag")
+
+    timeout_sec = args.timeout_sec
+    if timeout_sec is not None:
+        if not math.isfinite(float(timeout_sec)) or float(timeout_sec) < 0.0:
+            raise ValidationError("--timeout-sec must be a finite number >= 0")
+
+    poll_interval = float(args.poll_interval)
+    if not math.isfinite(poll_interval) or poll_interval <= 0.0:
+        raise ValidationError("--poll-interval must be a finite number > 0")
+    poll_interval = max(0.01, poll_interval)
+
+    client = _require_client(args, auto_start=False)
+    if client is None:
+        return 1
+
+    target_jobs: dict[str, Any] = {}
+    for jid in explicit_ids:
+        target_jobs[jid] = client.get_job(jid)
+    if tag is not None:
+        tagged = client.list_jobs(tag=tag, include_terminal=True, limit=1000)
+        for job in tagged:
+            target_jobs.setdefault(job.job_id, job)
+
+    if not target_jobs:
+        raise NotFoundError(f"no jobs found matching tag {tag!r}")
+
+    stop_event = threading.Event()
+    received_sig: list[int] = []
+    prev_signals = _install_stop_signals(stop_event, received_sig)
+    deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec is not None else None
+    timed_out = False
+    consecutive_errors = 0
+
+    try:
+        while not stop_event.is_set():
+            pending_ids = [
+                jid for jid, job in target_jobs.items() if job.state not in TERMINAL_JOB_STATES
+            ]
+            if not pending_ids:
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
+
+            sleep_for = poll_interval
+            if deadline is not None:
+                sleep_for = min(sleep_for, max(0.0, deadline - time.monotonic()))
+            if stop_event.wait(timeout=sleep_for):
+                break
+
+            try:
+                for jid in pending_ids:
+                    if stop_event.is_set():
+                        break
+                    target_jobs[jid] = client.get_job(jid)
+                consecutive_errors = 0
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                if not _is_transient_run_error(exc):
+                    raise
+                consecutive_errors += 1
+                if consecutive_errors >= _RUN_MAX_TRANSIENT_ATTEMPTS:
+                    raise FastWorkerError(
+                        f"lost connection to coordinator while waiting ({exc})",
+                        status_code=503,
+                        error_code="coordinator_unreachable",
+                    ) from exc
+                backoff = min(
+                    _RUN_TRANSIENT_BACKOFF_MAX_SEC,
+                    _RUN_TRANSIENT_BACKOFF_BASE_SEC * (2 ** (consecutive_errors - 1)),
+                )
+                stop_event.wait(timeout=backoff)
+    except KeyboardInterrupt:
+        if not received_sig:
+            received_sig.append(signal.SIGINT)
+        stop_event.set()
+    finally:
+        _restore_signals(prev_signals)
+
+    jobs_list = list(target_jobs.values())
+    receipts_map = {j.job_id: j.receipt for j in jobs_list}
+
+    if stop_event.is_set():
+        sig = received_sig[0] if received_sig else signal.SIGINT
+        sig_exit = 143 if sig == signal.SIGTERM else 130
+        if args.json:
+            payload_int: dict[str, Any] = {
+                "jobs": [j.to_dict() for j in jobs_list],
+                "receipts": receipts_map,
+                "interrupted": True,
+                "timed_out": False,
+                "exit_code": sig_exit,
+            }
+            if len(jobs_list) == 1:
+                payload_int["job"] = jobs_list[0].to_dict()
+                payload_int["receipt"] = jobs_list[0].receipt
+            _emit_json(payload_int)
+        else:
+            sys.stderr.write("[fast-worker] Wait interrupted (remote jobs left running)\n")
+            sys.stderr.flush()
+        return sig_exit
+
+    rc = _exit_code_for_waited_jobs(jobs_list, timed_out=timed_out)
+    if args.json:
+        payload_wait: dict[str, Any] = {
+            "jobs": [j.to_dict() for j in jobs_list],
+            "receipts": receipts_map,
+            "interrupted": False,
+            "timed_out": timed_out,
+            "exit_code": rc,
+        }
+        if len(jobs_list) == 1:
+            payload_wait["job"] = jobs_list[0].to_dict()
+            payload_wait["receipt"] = jobs_list[0].receipt
+        _emit_json(payload_wait)
+    else:
+        rows: list[list[str]] = []
+        for j in jobs_list:
+            rec = j.receipt if isinstance(j.receipt, dict) else {}
+            dur = rec.get("duration_sec")
+            dur_str = f"{float(dur):.2f}s" if isinstance(dur, (int, float)) else "-"
+            valid_r61 = rec.get("valid_row61")
+            r61_str = "-" if valid_r61 is None else str(valid_r61).lower()
+            rows.append(
+                [
+                    str(j.job_id),
+                    str(j.state),
+                    "-" if j.exit_code is None else str(j.exit_code),
+                    str(j.node_id or "-"),
+                    dur_str,
+                    r61_str,
+                    j.label or " ".join(j.cmd),
+                ]
+            )
+        sys.stdout.write(
+            _format_table(
+                ["JOB_ID", "STATE", "EXIT", "NODE", "DURATION", "ROW61", "LABEL/CMD"],
+                rows,
+            )
+            + "\n"
+        )
+        sys.stdout.flush()
+        if timed_out:
+            pending_names = [
+                j.job_id for j in jobs_list if j.state not in TERMINAL_JOB_STATES
+            ]
+            sys.stderr.write(
+                f"[fast-worker] Timed out after {float(timeout_sec):.1f}s waiting for: "
+                f"{', '.join(pending_names)}\n"
+            )
+            sys.stderr.flush()
+    return rc
+
+
+def _cmd_gc(args: argparse.Namespace) -> int:
+    older_than_sec = parse_duration_spec(args.older_than)
+    client = _require_client(args, auto_start=False)
+    if client is None:
+        return 1
+
+    res = client.gc(older_than_sec=older_than_sec, dry_run=bool(args.dry_run))
+    if args.json:
+        _emit_json(res.to_dict())
+    else:
+        prefix = "gc (dry-run):" if res.dry_run else "gc:"
+        freed_mib = res.freed_bytes / (1024.0 * 1024.0)
+        sys.stdout.write(
+            f"{prefix} pruned_jobs={res.pruned_jobs} removed_files={res.removed_files} "
+            f"freed={res.freed_bytes}B ({freed_mib:.2f} MiB) older_than={args.older_than}\n"
+        )
+        sys.stdout.flush()
+    return 0
 
 
 def _render_status_once(args: argparse.Namespace) -> int:
@@ -1222,6 +1653,7 @@ def _render_status_once(args: argparse.Namespace) -> int:
                     "queues": [],
                     "jobs": [],
                     "rankings": [],
+                    "etas": {},
                 }
             )
         else:
@@ -1233,6 +1665,7 @@ def _render_status_once(args: argparse.Namespace) -> int:
         include_why=args.why,
         include_terminal=args.include_terminal,
         queue=args.queue,
+        tag=getattr(args, "tag", None),
         limit=args.limit,
     )
     if args.json:
@@ -1306,6 +1739,8 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
             updates["max_uma_fraction"] = args.max_uma_fraction
         if args.swap_delta_halt_mib is not None:
             updates["swap_delta_halt_mib"] = args.swap_delta_halt_mib
+        if args.min_free_swap_mb is not None:
+            updates["min_free_swap_mb"] = args.min_free_swap_mb
         if args.thermal_backpressure_level is not None:
             updates["thermal_backpressure_level"] = args.thermal_backpressure_level
         if args.cltm_clamp_threshold is not None:
@@ -1628,6 +2063,9 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
             program_args.extend(["--tag", tag])
         for w in args.has_weights or ():
             program_args.extend(["--has-weights", w])
+        resolved_base_repo = _resolve_base_repo_dir(getattr(args, "base_repo_dir", None))
+        if resolved_base_repo is not None:
+            program_args.extend(["--base-repo-dir", str(resolved_base_repo)])
         if args.max_uma_fraction is not None:
             program_args.extend(["--max-uma-fraction", str(args.max_uma_fraction)])
         if args.drain_grace_sec is not None:
@@ -1819,6 +2257,12 @@ def _add_agent_flags(parser: argparse.ArgumentParser) -> None:
         help="Directory to scan for locally cached model weights (repeatable).",
     )
     parser.add_argument(
+        "--base-repo-dir",
+        default=None,
+        metavar="PATH",
+        help="Base repository directory for APFS CoW overlay cloning (env: FAST_WORKER_BASE_REPO_DIR).",
+    )
+    parser.add_argument(
         "--max-uma-fraction",
         type=float,
         default=0.78,
@@ -1844,9 +2288,9 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
     # Every per-knob flag MUST default to None so JobSpec.from_profile() preserves presets!
     parser.add_argument(
         "--profile",
-        choices=("bench", "gpu", "cpu", "ane"),
+        choices=("bench", "gpu", "cpu", "ane", "mem-heavy", "express"),
         default=None,
-        help="Preset hardware profile (bench, gpu, cpu, ane).",
+        help="Preset hardware profile (bench, gpu, cpu, ane, mem-heavy, express).",
     )
     parser.add_argument("-q", "--queue", default=None, help="Target queue name.")
     parser.add_argument(
@@ -1862,12 +2306,27 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
             "ane_heavy",
             "cpu_compute",
             "cpu_io",
+            "mem_heavy",
         ),
         default=None,
         help="Explicit workload classification.",
     )
     parser.add_argument("-l", "--label", default=None, help="Human-readable job label.")
     parser.add_argument("--group", default=None, help="Logical job group identifier.")
+    parser.add_argument(
+        "--tag",
+        dest="tags",
+        action="append",
+        default=None,
+        metavar="TAG",
+        help="Attach a job tag for filtering and waiting (repeatable).",
+    )
+    parser.add_argument(
+        "--dedupe-key",
+        default=None,
+        metavar="KEY",
+        help="Idempotent deduplication key; reuses an active job with the same key.",
+    )
     parser.add_argument("-p", "--priority", type=int, default=None, help="Priority (lower runs first).")
     parser.add_argument(
         "--est-sec",
@@ -1875,7 +2334,7 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         dest="est_sec",
         type=float,
         default=None,
-        help="Estimated runtime in seconds for Aged-SJF ranking.",
+        help="Estimated runtime in seconds for Aged-SJF ranking (auto-calibrated from history if omitted).",
     )
     parser.add_argument("--max-wait-sec", type=float, default=None, help="Anti-starvation max wait seconds.")
     parser.add_argument("--max-jumps", type=int, default=None, help="BoPF max jumps before promotion.")
@@ -1886,6 +2345,25 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="Hard job timeout in seconds.",
+    )
+    parser.add_argument(
+        "--unbounded",
+        action="store_true",
+        default=False,
+        help="Disable default wall-clock overrun cap when --timeout-sec is not set.",
+    )
+    parser.add_argument(
+        "--stall-timeout-sec",
+        type=float,
+        default=None,
+        help="Kill job if no output arrives for this many seconds.",
+    )
+    parser.add_argument(
+        "--preflight",
+        dest="preflight_cmd",
+        default=None,
+        metavar="CMD",
+        help="Zero-lock preflight shell command run before acquiring hardware locks.",
     )
     parser.add_argument("--kill-grace-sec", type=float, default=None, help="SIGTERM-to-SIGKILL grace seconds.")
     parser.add_argument(
@@ -1921,6 +2399,12 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--mem-limit-gb", type=float, default=None, help="Hard memory watchdog ceiling in GiB.")
     parser.add_argument("--min-free-mem-gb", type=float, default=None, help="Required free UMA headroom before launch.")
+    parser.add_argument(
+        "--min-free-swap-mb",
+        type=float,
+        default=None,
+        help="Required free swap headroom in MiB before launch.",
+    )
     parser.add_argument(
         "--quiesce",
         choices=("none", "soft", "strict"),
@@ -2019,6 +2503,18 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="GLOB",
         help="Output artifact glob relative to workdir (repeatable).",
+    )
+    parser.add_argument(
+        "--cow-overlay",
+        action="store_true",
+        default=False,
+        help="Execute job in a copy-on-write overlay workdir when supported.",
+    )
+    parser.add_argument(
+        "--artifact-sync-mode",
+        choices=("http", "rsync"),
+        default=None,
+        help="Artifact transfer mode: 'http' (default) or 'rsync'.",
     )
     parser.add_argument(
         "--python-mode",
@@ -2129,6 +2625,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_job_spec_flags(p_run)
 
+    # wait
+    p_wait = sub.add_parser(
+        "wait",
+        parents=[sub_shared],
+        help="Wait for one or more jobs (by ID and/or --tag) to finish.",
+    )
+    p_wait.add_argument(
+        "job_ids",
+        nargs="*",
+        metavar="JOB_ID",
+        help="One or more job IDs to wait for.",
+    )
+    p_wait.add_argument(
+        "--tag",
+        default=None,
+        help="Wait for all jobs matching this tag.",
+    )
+    p_wait.add_argument(
+        "--timeout-sec",
+        "--timeout",
+        dest="timeout_sec",
+        type=float,
+        default=None,
+        help="Maximum wait time in seconds before returning exit code 124.",
+    )
+    p_wait.add_argument(
+        "--poll-interval",
+        type=float,
+        default=0.25,
+        help="Polling interval in seconds (default: 0.25).",
+    )
+
     # status (strictly read-only)
     p_status = sub.add_parser(
         "status",
@@ -2136,6 +2664,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show read-only cluster status (never auto-starts or creates files).",
     )
     p_status.add_argument("--queue", default=None, help="Filter jobs by queue name.")
+    p_status.add_argument("--tag", default=None, help="Filter jobs by job tag.")
     p_status.add_argument(
         "--all",
         "--include-terminal",
@@ -2161,6 +2690,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds.")
     p_watch.add_argument("--once", action="store_true", default=False, help="Render once and exit.")
     p_watch.add_argument("--queue", default=None, help="Filter jobs by queue name.")
+    p_watch.add_argument("--tag", default=None, help="Filter jobs by job tag.")
     p_watch.add_argument(
         "--all",
         "--include-terminal",
@@ -2191,6 +2721,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_nodes_set.add_argument("--drain", action=argparse.BooleanOptionalAction, default=None)
     p_nodes_set.add_argument("--max-uma-fraction", type=float, default=None)
     p_nodes_set.add_argument("--swap-delta-halt-mib", type=float, default=None)
+    p_nodes_set.add_argument("--min-free-swap-mb", type=float, default=None)
     p_nodes_set.add_argument(
         "--thermal-backpressure-level",
         choices=("nominal", "fair", "serious", "critical"),
@@ -2308,6 +2839,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_receipt.add_argument("job_id", help="Job ID.")
 
+    # gc
+    p_gc = sub.add_parser(
+        "gc",
+        parents=[sub_shared],
+        help="Prune old terminal jobs and their logs, artifacts, and orphan bundles.",
+    )
+    p_gc.add_argument(
+        "--older-than",
+        default="7d",
+        metavar="DURATION",
+        help="Prune terminal jobs older than this duration (e.g. 7d, 24h, 30m, 3600s, 86400; default: 7d).",
+    )
+    p_gc.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Show what would be pruned without deleting rows or files.",
+    )
+
     # install-service
     p_inst = sub.add_parser(
         "install-service",
@@ -2362,6 +2912,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--evict-server", action="append", default=None)
     p_inst.add_argument("--tag", action="append", default=None)
     p_inst.add_argument("--has-weights", action="append", default=None)
+    p_inst.add_argument("--base-repo-dir", default=None, metavar="PATH")
     p_inst.add_argument("--max-uma-fraction", type=float, default=None)
     p_inst.add_argument("--max-total-log-mib", type=float, default=None)
     p_inst.add_argument("--retention-days", type=float, default=None)
@@ -2425,6 +2976,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if command == "submit":
                 return _cmd_submit(args, cmd)
             return _cmd_run(args, cmd)
+        if command == "wait":
+            return _cmd_wait(args)
         if command == "status":
             return _cmd_status(args)
         if command == "watch":
@@ -2447,6 +3000,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_logs(args)
         if command == "receipt":
             return _cmd_receipt(args)
+        if command == "gc":
+            return _cmd_gc(args)
         if command == "install-service":
             return _cmd_install_service(args)
         sys.stderr.write(f"Error: unknown subcommand {command!r}\n")

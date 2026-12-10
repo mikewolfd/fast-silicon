@@ -19,6 +19,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -49,7 +50,9 @@ from fast_worker.legacy_lock import (
     LegacyFlockGuard,
     LegacyLockBusyError,
     M4_LOCK_HELD_ENV,
+    _parse_lsof_flock_output,
     canonical_lock_path,
+    inspect_external_flock_holder,
     is_lock_busy,
 )
 from fast_worker.placement import (
@@ -62,11 +65,14 @@ from fast_worker.placement import (
     PlacementDecision,
     PlacementPlan,
     PlacementRequest,
+    SAFE_WIRED_LIMIT_BYTES_ENV,
     THREAD_ENV_KEYS,
     TOKENIZERS_PARALLELISM_ENV,
     _list_pgid_pids_procfs,
     _read_linux_proc_status_kb,
+    build_child_env,
     build_placement_env,
+    compute_safe_wired_limit_bytes,
     create_placement_backend,
     detect_host_placement_caps,
     list_pgid_pids,
@@ -149,6 +155,7 @@ def test_dataclass_round_trips_and_validation() -> None:
         preserve_thread_env=False,
         prevent_sleep=True,
         dvfs_prewarm_hint=True,
+        safe_wired_limit_bytes=8 * (1 << 30),
     )
     assert req.pin_cores == [3, 1]
     assert req.effective_threads() == 4
@@ -165,6 +172,7 @@ def test_dataclass_round_trips_and_validation() -> None:
         has_taskset=False,
         has_ionice=False,
         has_systemd_run=False,
+        mem_gb=48.0,
     )
     assert HostPlacementCaps.from_dict(json.loads(json.dumps(caps.to_dict()))) == caps
 
@@ -195,8 +203,13 @@ def test_dataclass_round_trips_and_validation() -> None:
         pausable=True,
         demotable=True,
         watchdog_interval_sec=0.25,
+        stall_timeout_sec=12.5,
+        on_output_liveness=lambda _ts, _line: None,
     )
-    assert ExecutionSpec.from_dict(json.loads(json.dumps(spec.to_dict()))) == spec
+    serialized_spec = spec.to_dict()
+    assert "on_output_liveness" not in serialized_spec
+    assert serialized_spec["stall_timeout_sec"] == 12.5
+    assert ExecutionSpec.from_dict(json.loads(json.dumps(serialized_spec))) == spec
 
     receipt = ExecutionReceipt(
         job_id="job-roundtrip",
@@ -215,6 +228,8 @@ def test_dataclass_round_trips_and_validation() -> None:
         log_truncated=False,
         demoted_count=1,
         paused_count=0,
+        last_output_at=101.25,
+        last_log_line="final line",
     )
     assert receipt.schema_version == RECEIPT_SCHEMA_VERSION
     assert ExecutionReceipt.from_dict(json.loads(json.dumps(receipt.to_dict()))) == receipt
@@ -229,6 +244,14 @@ def test_dataclass_round_trips_and_validation() -> None:
         PlacementRequest(mem_limit_gb=float("nan"))
     with pytest.raises(ValueError):
         PlacementRequest(nice=25)
+    with pytest.raises(ValueError):
+        PlacementRequest(safe_wired_limit_bytes=0)
+    with pytest.raises(ValueError):
+        ExecutionSpec(job_id="bad-stall", cmd=["true"], stall_timeout_sec=0.0)
+    with pytest.raises(ValueError):
+        ExecutionSpec(job_id="bad-stall-nan", cmd=["true"], stall_timeout_sec=float("nan"))
+    with pytest.raises(ValueError):
+        ExecutionSpec(job_id="bad-stall-bool", cmd=["true"], stall_timeout_sec=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         ExecutionReceipt(state="bogus")
 
@@ -1372,3 +1395,505 @@ def test_p1_p2_hardening_regressions(tmp_path: Path) -> None:
         release_demote.set()
         demote_thread.join(timeout=5.0)
         assert slow_handle.is_demoted is False
+
+
+# ---------------------------------------------------------------------------
+# 11. Child env hooks (fs-l2nv): TMPDIR, NO_PROXY, SAFE_WIRED_LIMIT_BYTES
+# ---------------------------------------------------------------------------
+
+
+def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert SAFE_WIRED_LIMIT_BYTES_ENV == "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
+
+    # compute_safe_wired_limit_bytes clamps max_uma_fraction <= 0.78 and honors stricter caps.
+    expected_48g_78 = int(48.0 * 0.78 * (1 << 30))
+    expected_48g_70 = int(48.0 * 0.70 * (1 << 30))
+    assert compute_safe_wired_limit_bytes(48.0) == expected_48g_78
+    assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.95) == expected_48g_78
+    assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.70) == expected_48g_70
+    assert compute_safe_wired_limit_bytes(None) is None
+    assert compute_safe_wired_limit_bytes(0.0) is None
+    assert compute_safe_wired_limit_bytes(float("nan")) is None
+
+    # Darwin TMPDIR normalization: unset, empty, /tmp, /tmp/ -> /private/tmp; custom preserved.
+    for raw_tmp in (None, "", "   ", "/tmp", "/tmp/"):
+        base = {} if raw_tmp is None else {"TMPDIR": raw_tmp}
+        env = build_child_env(
+            PlacementRequest(cpu_cores=1, dvfs_prewarm_hint=True),
+            base_env=base,
+            system="Darwin",
+            host_ram_gb=48.0,
+        )
+        assert env["TMPDIR"] == "/private/tmp"
+        assert env[DVFS_PREWARM_ENV] == "1"
+        assert env[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_78)
+        assert env["NO_PROXY"] == "127.0.0.1,localhost"
+
+    custom_env = build_child_env(
+        PlacementRequest(cpu_cores=2),
+        base_env={
+            "TMPDIR": "/custom/work/tmp",
+            "HTTP_PROXY": "http://proxy.example:8080",
+            "NO_PROXY": "corp.internal, 127.0.0.1, corp.internal",
+            SAFE_WIRED_LIMIT_BYTES_ENV: "987654321",
+        },
+        system="Darwin",
+        host_ram_gb=48.0,
+    )
+    assert custom_env["TMPDIR"] == "/custom/work/tmp"
+    assert custom_env["HTTP_PROXY"] == "http://proxy.example:8080"
+    assert custom_env["NO_PROXY"] == "corp.internal,127.0.0.1,localhost"
+    assert custom_env[SAFE_WIRED_LIMIT_BYTES_ENV] == "987654321"
+
+    # Linux never injects macOS /private/tmp, but still populates NO_PROXY and wired limit.
+    linux_env = build_child_env(
+        PlacementRequest(cpu_cores=2),
+        base_env={"NO_PROXY": "LOCALHOST,internal.lan"},
+        system="Linux",
+        safe_wired_limit_bytes=4 * (1 << 30),
+    )
+    assert "TMPDIR" not in linux_env
+    assert linux_env["NO_PROXY"] == "LOCALHOST,internal.lan,127.0.0.1"
+    assert linux_env[SAFE_WIRED_LIMIT_BYTES_ENV] == str(4 * (1 << 30))
+
+    # Placement backend plan propagates HostPlacementCaps.mem_gb into env_overrides.
+    m4_caps = HostPlacementCaps(
+        system="Darwin",
+        cpu_cores=14,
+        perf_cores=10,
+        eff_cores=4,
+        has_taskpolicy=True,
+        has_caffeinate=True,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+        mem_gb=48.0,
+    )
+    plan = DarwinTaskpolicyPlacement(m4_caps).plan(PlacementRequest(dvfs_prewarm_hint=True))
+    assert plan.env_overrides["TMPDIR"] == "/private/tmp"
+    assert plan.env_overrides["NO_PROXY"] == "127.0.0.1,localhost"
+    assert plan.env_overrides[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_78)
+    assert plan.env_overrides[DVFS_PREWARM_ENV] == "1"
+
+    # End-to-end live subprocess verification through JobExecutor.
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9999")
+    monkeypatch.setenv("NO_PROXY", "mesh.internal")
+    monkeypatch.delenv(SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
+
+    out_json = tmp_path / "child_hooks_env.json"
+    code = (
+        "import json, os, pathlib, sys; "
+        "keys = ['TMPDIR', 'NO_PROXY', 'HTTP_PROXY', 'FAST_WORKER_SAFE_WIRED_LIMIT_BYTES', 'FAST_WORKER_DVFS_PREWARM']; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({k: os.environ.get(k) for k in keys}))"
+    )
+    receipt = execute_job(
+        ExecutionSpec(
+            job_id="child-env-hooks-live",
+            cmd=[sys.executable, "-c", code, str(out_json)],
+            placement=PlacementRequest(cpu_cores=1, dvfs_prewarm_hint=True),
+            log_path=str(tmp_path / "hooks.log"),
+        )
+    )
+    assert receipt.state == "succeeded"
+    dumped = json.loads(out_json.read_text(encoding="utf-8"))
+    if sys.platform == "darwin":
+        assert dumped["TMPDIR"] == "/private/tmp"
+    assert dumped["HTTP_PROXY"] == "http://127.0.0.1:9999"
+    no_proxy_parts = [p.strip().lower() for p in (dumped["NO_PROXY"] or "").split(",") if p.strip()]
+    assert "mesh.internal" in no_proxy_parts
+    assert "127.0.0.1" in no_proxy_parts
+    assert "localhost" in no_proxy_parts
+    assert dumped[DVFS_PREWARM_ENV] == "1"
+    wired_raw = dumped[SAFE_WIRED_LIMIT_BYTES_ENV]
+    assert wired_raw is not None and wired_raw.isdigit() and int(wired_raw) > 0
+
+    # Custom non-/tmp TMPDIR override in caller env MUST be preserved end-to-end.
+    custom_tmp_dir = str(tmp_path / "custom_tmp")
+    Path(custom_tmp_dir).mkdir()
+    monkeypatch.setenv("TMPDIR", custom_tmp_dir)
+    out_json2 = tmp_path / "child_hooks_custom_tmp.json"
+    receipt2 = execute_job(
+        ExecutionSpec(
+            job_id="child-env-custom-tmp",
+            cmd=[sys.executable, "-c", code, str(out_json2)],
+            log_path=str(tmp_path / "hooks_custom.log"),
+        )
+    )
+    assert receipt2.state == "succeeded"
+    dumped2 = json.loads(out_json2.read_text(encoding="utf-8"))
+    assert dumped2["TMPDIR"] == custom_tmp_dir
+
+
+# ---------------------------------------------------------------------------
+# 12. Silent-stall detection & live output liveness (fs-tvaw)
+# ---------------------------------------------------------------------------
+
+
+def test_stall_timeout_kills_silent_pgid_and_records_sanitized_last_line(tmp_path: Path) -> None:
+    gc_pid_file = tmp_path / "stall_gc.pid"
+    script = (
+        f"printf '\\033[32mboot\\tready\\033[0m\\n'; "
+        f"sleep 30 & echo $! > '{gc_pid_file}'; wait"
+    )
+    t0 = time.monotonic()
+    receipt = execute_job(
+        ExecutionSpec(
+            job_id="stall-silent-pgid",
+            cmd=["sh", "-c", script],
+            stall_timeout_sec=0.35,
+            kill_grace_sec=0.5,
+            log_path=str(tmp_path / "stall.log"),
+        )
+    )
+    elapsed = time.monotonic() - t0
+    assert receipt.state == "timed_out"
+    assert receipt.failure_reason == "stall_timeout"
+    assert elapsed < 5.0
+    assert receipt.last_output_at is not None and receipt.last_output_at >= receipt.started_at
+    assert receipt.last_log_line == "boot ready"
+    if gc_pid_file.exists():
+        gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+        assert not _pid_alive(gc_pid)
+
+
+def test_periodic_output_resets_stall_timer_including_after_log_truncation(tmp_path: Path) -> None:
+    code = (
+        "import sys, time\n"
+        "for i in range(6):\n"
+        "    print(f'tick {i} ' + ('X' * 30), flush=True)\n"
+        "    time.sleep(0.14)\n"
+        "print('final tick', flush=True)\n"
+    )
+    receipt = execute_job(
+        ExecutionSpec(
+            job_id="periodic-output-alive",
+            cmd=[sys.executable, "-c", code],
+            stall_timeout_sec=0.45,
+            max_log_bytes=64,
+            log_path=str(tmp_path / "periodic.log"),
+        )
+    )
+    assert receipt.state == "succeeded"
+    assert receipt.exit_code == 0
+    assert receipt.log_truncated is True
+    assert receipt.last_log_line == "final tick"
+    assert receipt.last_output_at is not None and receipt.last_output_at >= receipt.started_at
+
+
+def test_sigstop_pause_freezes_stall_timeout_clock(tmp_path: Path) -> None:
+    code = (
+        "import time\n"
+        "print('phase-start', flush=True)\n"
+        "time.sleep(0.25)\n"
+        "print('phase-complete', flush=True)\n"
+    )
+    executor = JobExecutor()
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="pause-freezes-stall-clock",
+            cmd=[sys.executable, "-c", code],
+            stall_timeout_sec=0.5,
+            pausable=True,
+            log_path=str(tmp_path / "pause_stall.log"),
+        )
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and handle.last_log_line != "phase-start":
+        time.sleep(0.01)
+    assert handle.last_log_line == "phase-start"
+
+    assert handle.pause() is True
+    assert handle.is_paused is True
+    # Remain paused longer than stall_timeout_sec: stall clock MUST stay frozen!
+    time.sleep(0.75)
+    assert handle.is_running is True
+    assert handle.is_paused is True
+
+    assert handle.resume() is True
+    receipt = handle.wait(timeout=5.0)
+    assert receipt.state == "succeeded"
+    assert receipt.exit_code == 0
+    assert receipt.paused_count == 1
+    assert receipt.last_log_line == "phase-complete"
+
+
+def test_output_liveness_callback_sanitizes_throttles_and_survives_exceptions(tmp_path: Path) -> None:
+    events: list[tuple[float, str]] = []
+
+    def _on_liveness(ts: float, line: str) -> None:
+        events.append((ts, line))
+
+    burst_code = (
+        "import sys, time\n"
+        "for i in range(40):\n"
+        "    print(f'\\x1b[36mline-{i}\\x1b[0m', flush=True)\n"
+        "time.sleep(0.55)\n"
+        "print('after-throttle', flush=True)\n"
+    )
+    spec = ExecutionSpec(
+        job_id="liveness-throttle",
+        cmd=[sys.executable, "-c", burst_code],
+        log_path=str(tmp_path / "liveness.log"),
+        on_output_liveness=_on_liveness,
+    )
+    receipt = execute_job(spec)
+    assert receipt.state == "succeeded"
+    assert receipt.last_log_line == "after-throttle"
+    assert len(events) >= 2
+    assert len(events) < 20  # throttled well below 41 raw lines
+    assert all("\x1b" not in line for _, line in events)
+    assert events[-1][1] == "after-throttle"
+
+    # Raising callback passed via execute_job(..., on_output_liveness=...) must not break log pump.
+    cb_calls = 0
+
+    def _exploding_cb(_ts: float, _line: str) -> None:
+        nonlocal cb_calls
+        cb_calls += 1
+        raise RuntimeError("injected callback error")
+
+    log_path2 = tmp_path / "exploding_cb.log"
+    receipt2 = execute_job(
+        ExecutionSpec(
+            job_id="liveness-exploding-cb",
+            cmd=[sys.executable, "-c", "print('hello-1'); print('hello-2')"],
+            log_path=str(log_path2),
+        ),
+        on_output_liveness=_exploding_cb,
+    )
+    assert receipt2.state == "succeeded"
+    assert cb_calls >= 1
+    assert receipt2.last_log_line == "hello-2"
+    text = log_path2.read_text(encoding="utf-8")
+    assert "hello-1" in text and "hello-2" in text
+
+
+# ---------------------------------------------------------------------------
+# 13. External flock holder inspection (fs-tvaw)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_lsof_flock_output_deterministic() -> None:
+    assert _parse_lsof_flock_output("", self_pid=100) is None
+    assert _parse_lsof_flock_output("p100\ncpython3\nf3\n", self_pid=100) is None
+
+    single = "p12345\ncpython3\nf4\n"
+    assert _parse_lsof_flock_output(single, self_pid=100) == "pid=12345 cmd=python3"
+
+    multi = (
+        "p100\ncfast-worker\nf3\n"
+        "p200\nc/opt/tools/bin/python3.12\nf5\n"
+        "p200\nc/opt/tools/bin/python3.12\nf6\n"
+        "p201\ncGoogle\\x20Chrome\nf7\n"
+        "p202\nc\x1b[31mbench\x1b[0m\nf8\n"
+    )
+    parsed = _parse_lsof_flock_output(multi, self_pid=100)
+    assert parsed == "pid=200 cmd=python3.12 (+2)"
+    assert "/" not in parsed
+    assert len(parsed) <= 120
+
+    missing_cmd = "p555\nf3\n"
+    assert _parse_lsof_flock_output(missing_cmd, self_pid=100) == "pid=555 cmd=unknown"
+
+
+def test_inspect_external_flock_holder_live_and_fail_soft(tmp_path: Path) -> None:
+    # Missing file and invalid timeouts fail soft with None.
+    missing = tmp_path / "no_such_lock.lock"
+    assert inspect_external_flock_holder(missing) is None
+    assert inspect_external_flock_holder(missing, timeout_sec=0.0) is None
+    assert inspect_external_flock_holder(missing, timeout_sec=float("nan")) is None
+
+    lock_file = tmp_path / "inspect_holder.lock"
+    lock_file.write_bytes(b"")
+
+    # Missing lsof or subprocess timeout never raises.
+    with mock.patch("fast_worker.legacy_lock.shutil.which", return_value=None):
+        assert inspect_external_flock_holder(lock_file) is None
+
+    with mock.patch(
+        "fast_worker.legacy_lock.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd=["lsof"], timeout=0.05),
+    ):
+        assert inspect_external_flock_holder(lock_file, timeout_sec=0.05) is None
+
+    # Live child holding exclusive flock -> reported with PID and sanitized command.
+    if not shutil.which("lsof"):
+        pytest.skip("lsof binary unavailable on host")
+
+    ready_file = tmp_path / "inspect_ready"
+    holder_script = (
+        "import fcntl, os, pathlib, sys, time; "
+        "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o666); "
+        "fcntl.flock(fd, fcntl.LOCK_EX); "
+        "pathlib.Path(sys.argv[2]).write_text(str(os.getpid())); "
+        "time.sleep(15)"
+    )
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(lock_file), str(ready_file)],
+        start_new_session=True,
+    )
+    try:
+        holder_pid = _wait_for_file_int(ready_file, timeout_sec=5.0)
+        summary = inspect_external_flock_holder(lock_file, timeout_sec=5.0)
+        assert summary is not None
+        assert f"pid={holder_pid} cmd=" in summary
+        assert "/" not in summary
+        assert len(summary) <= 120
+    finally:
+        os.killpg(holder.pid, signal.SIGKILL)
+        holder.wait(timeout=5.0)
+
+    assert inspect_external_flock_holder(lock_file, timeout_sec=5.0) is None
+
+
+# ---------------------------------------------------------------------------
+# 14. Review regressions: plan_wired precedence, pause idempotency, root lsof
+# ---------------------------------------------------------------------------
+
+
+def test_build_child_env_and_executor_preserve_backend_plan_wired_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
+    expected_50 = int(48.0 * 0.50 * (1 << 30))
+    expected_78 = int(48.0 * 0.78 * (1 << 30))
+    explicit_kwarg = 16 * (1 << 30)
+
+    # Unit precedence: spec_env/base_env > explicit kwarg > plan_wired > fallback 0.78.
+    plan_env_50 = {SAFE_WIRED_LIMIT_BYTES_ENV: str(expected_50)}
+    env_plan_wins = build_child_env(
+        PlacementRequest(cpu_cores=1),
+        base_env={},
+        plan_env=plan_env_50,
+        system="Darwin",
+        host_ram_gb=48.0,
+    )
+    assert env_plan_wins[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_50)
+
+    env_kwarg_wins = build_child_env(
+        PlacementRequest(cpu_cores=1),
+        base_env={},
+        plan_env=plan_env_50,
+        system="Darwin",
+        host_ram_gb=48.0,
+        safe_wired_limit_bytes=explicit_kwarg,
+    )
+    assert env_kwarg_wins[SAFE_WIRED_LIMIT_BYTES_ENV] == str(explicit_kwarg)
+
+    env_spec_wins = build_child_env(
+        PlacementRequest(cpu_cores=1),
+        base_env={},
+        plan_env=plan_env_50,
+        spec_env={SAFE_WIRED_LIMIT_BYTES_ENV: "123456789"},
+        system="Darwin",
+        host_ram_gb=48.0,
+        safe_wired_limit_bytes=explicit_kwarg,
+    )
+    assert env_spec_wins[SAFE_WIRED_LIMIT_BYTES_ENV] == "123456789"
+
+    env_fallback = build_child_env(
+        PlacementRequest(cpu_cores=1),
+        base_env={},
+        plan_env={},
+        system="Darwin",
+        host_ram_gb=48.0,
+    )
+    assert env_fallback[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_78)
+
+    # End-to-end: DarwinTaskpolicyPlacement(caps, max_uma_fraction=0.50) through JobExecutor
+    # preserves the 0.50 plan_wired limit instead of clobbering it with 0.78.
+    caps_48g = HostPlacementCaps(
+        system="Darwin",
+        cpu_cores=14,
+        perf_cores=10,
+        eff_cores=4,
+        has_taskpolicy=(sys.platform == "darwin"),
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+        mem_gb=48.0,
+    )
+    backend = DarwinTaskpolicyPlacement(caps_48g, max_uma_fraction=0.50)
+    executor = JobExecutor(placement_backend=backend)
+    out_json = tmp_path / "wired_50.json"
+    code = (
+        "import json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text("
+        "json.dumps({'wired': os.environ.get('FAST_WORKER_SAFE_WIRED_LIMIT_BYTES')}))"
+    )
+    receipt = executor.run(
+        ExecutionSpec(
+            job_id="plan-wired-50-pct",
+            cmd=[sys.executable, "-c", code, str(out_json)],
+            placement=PlacementRequest(core_tier="perf", cpu_cores=1),
+            log_path=str(tmp_path / "wired_50.log"),
+        )
+    )
+    assert receipt.state == "succeeded"
+    dumped = json.loads(out_json.read_text(encoding="utf-8"))
+    assert dumped["wired"] == str(expected_50)
+
+
+def test_double_pause_increments_paused_count_only_once(tmp_path: Path) -> None:
+    executor = JobExecutor()
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="double-pause-count",
+            cmd=[sys.executable, "-c", "import time; time.sleep(0.2); print('done')"],
+            log_path=str(tmp_path / "double_pause.log"),
+            pausable=True,
+        )
+    )
+    try:
+        time.sleep(0.06)
+        assert handle.pause() is True
+        assert handle.is_paused is True
+        # Second pause while already paused must NOT double-count _paused_count!
+        assert handle.pause() is True
+        assert handle.is_paused is True
+        assert handle._paused_count == 1
+
+        assert handle.resume() is True
+        assert handle.is_paused is False
+
+        # Pausing again after a resume DOES count as a second pause cycle.
+        assert handle.pause() is True
+        assert handle._paused_count == 2
+        assert handle.resume() is True
+    finally:
+        receipt = handle.wait(timeout=5.0)
+    assert receipt.state == "succeeded"
+    assert receipt.paused_count == 2
+
+
+def test_inspect_external_flock_holder_omits_uid_filter_when_root(tmp_path: Path) -> None:
+    lock_file = tmp_path / "uid_filter.lock"
+    lock_file.write_bytes(b"")
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="p99999\ncpython3\n", stderr="")
+
+    with (
+        mock.patch("fast_worker.legacy_lock.shutil.which", return_value="/usr/sbin/lsof"),
+        mock.patch("fast_worker.legacy_lock.subprocess.run", side_effect=_fake_run),
+        mock.patch("fast_worker.legacy_lock.os.getuid", return_value=501),
+    ):
+        assert inspect_external_flock_holder(lock_file) == "pid=99999 cmd=python3"
+
+    with (
+        mock.patch("fast_worker.legacy_lock.shutil.which", return_value="/usr/sbin/lsof"),
+        mock.patch("fast_worker.legacy_lock.subprocess.run", side_effect=_fake_run),
+        mock.patch("fast_worker.legacy_lock.os.getuid", return_value=0),
+    ):
+        assert inspect_external_flock_holder(lock_file) == "pid=99999 cmd=python3"
+
+    assert len(seen_cmds) == 2
+    assert "-a" in seen_cmds[0] and "-u" in seen_cmds[0] and "501" in seen_cmds[0]
+    assert "-u" not in seen_cmds[1] and "-a" not in seen_cmds[1]
