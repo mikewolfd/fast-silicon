@@ -781,15 +781,20 @@ def test_vpack_v3_l5_r4_cpu_score_parity_and_quality_vs_e8() -> None:
     idx_e8 = CompressedVPackIndex.build(docs, codec="e8_2b", include_rerank_fp16=True, use_metal=False)
     idx_l5 = CompressedVPackIndex.build(docs, codec="l5_r4", include_rerank_fp16=True, use_metal=False)
 
+    assert idx_l5.l5_compand_mode == "dg_55_75"
     assert idx_l5.codes_u32.shape == (256, 44)
     assert idx_l5.scale_bias_f16 is not None and idx_l5.scale_bias_f16.shape == (256, 2)
     assert idx_l5.nbytes == dim * 4 + 256 * 180
 
     # Exact parity between l5_r4_score_dense_cpu and FP32 dequantized dot product
     q_rot, _, _, q_const = prepare_queries_cpu(queries, idx_l5.mu_f32, idx_l5._r1_f32, idx_l5._r2_f32)
-    d_hat_l5, bias_l5 = dequantize_l5_r4(idx_l5.codes_u32, idx_l5.scale_bias_f16, dim=dim)
+    d_hat_l5, bias_l5 = dequantize_l5_r4(
+        idx_l5.codes_u32, idx_l5.scale_bias_f16, dim=dim, compand_mode=idx_l5.l5_compand_mode
+    )
     ref_scores = (q_const[:, None] + q_rot @ d_hat_l5.T + bias_l5[None, :]).astype(np.float32)
-    got_scores = l5_r4_score_dense_cpu(q_rot, q_const, idx_l5.codes_u32, idx_l5.scale_bias_f16)
+    got_scores = l5_r4_score_dense_cpu(
+        q_rot, q_const, idx_l5.codes_u32, idx_l5.scale_bias_f16, compand_mode=idx_l5.l5_compand_mode
+    )
     assert float(np.max(np.abs(got_scores - ref_scores))) <= 1e-5
 
     # Compare SQNR in centered-rotated space: l5_r4 must strongly beat e8_2b

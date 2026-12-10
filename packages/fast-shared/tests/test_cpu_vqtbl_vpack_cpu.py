@@ -1120,3 +1120,144 @@ def test_fastscan_small_dim_fallback_c_abi_guards_and_1d_query_consistency() -> 
         e8_2b_score_dense_cpu(np.zeros((1, 2, dim), dtype=np.float32), np.array([0.5], dtype=np.float32), e8_c16, sb16)
     with pytest.raises(ValueError, match="q_const size"):
         l5_r4_score_dense_cpu(q1d[None, :], np.array([0.5, 0.6], dtype=np.float32), l5_c16, sb16)
+
+
+def test_compact_retrieval_index_allow_bitset_fastpath_parity_and_dispatch_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `fs-shg1` Part A: `CompactRetrievalIndex` filtered search invokes shipped C++17 `allow_bitset` kernels
+    across all 4 quantized modes (`int8`, `nf4_vqtbl`, `binary_int8`, `binary_nf4`), selectivities `0%/1%/10%/50%/80%/100%`,
+    1D/2D queries, backends (`neon`, `portable_cpp`, `numpy`), and deterministic smallest-doc-ID tie-breaking."""
+    import functools
+    import fast_shared.cpu_kernels as ck
+    from fast_shared.retrieval_index import CompactRetrievalIndex
+
+    rng = np.random.default_rng(20261210)
+    n_docs, dim, k, top_r = 512, 128, 10, 32
+    docs = _unit_vecs(rng, n_docs, dim)
+    # Inject exact duplicate rows to exercise deterministic smallest-doc-ID tie-breaking across allowed sets
+    for dup_i in (17, 91, 203, 411):
+        docs[dup_i] = docs[5]
+    q_16 = _unit_vecs(rng, 16, dim)
+    q_1 = q_16[:1]
+    q_1d = q_16[0]
+
+    # Selectivities: 0% (empty), 1% (n_allowed=5 < k=10), 10% (51 > top_r=32), 50%, 80%, 100%
+    selectivity_masks: dict[str, np.ndarray] = {}
+    for name, count in (("0%", 0), ("1%", 5), ("10%", 51), ("50%", 256), ("80%", 410), ("100%", n_docs)):
+        mask = np.zeros((n_docs,), dtype=np.bool_)
+        if count == n_docs:
+            mask[:] = True
+        elif count > 0:
+            # Ensure duplicate tie group is included for >= 10% so ties are actively exercised
+            chosen = rng.choice(n_docs, size=count, replace=False)
+            mask[chosen] = True
+            if count >= 10:
+                mask[[5, 17, 91, 203, 411]] = True
+        selectivity_masks[name] = mask
+
+    # Detect available C++ backends alongside numpy
+    backends: list[str] = ["numpy"]
+    for cand_be in ("portable_cpp", "neon"):
+        eff_be, lib = ck.get_cpu_retrieval_lib(cpu_backend=cand_be, use_neon=(cand_be == "neon"))
+        if lib is not None and eff_be not in backends:
+            backends.append(eff_be)
+    assert len(backends) >= 2, f"Expected compiled C++ backend alongside numpy, got {backends}"
+
+    for mode, expected_fn_gt_r, expected_fn_le_r in (
+        ("int8", "search_int8_topk", "search_int8_topk"),
+        ("nf4_vqtbl", "search_nf4_vqtbl_topk", "search_nf4_vqtbl_topk"),
+        ("binary_int8", "search_binary_int8_topk", "search_int8_topk"),
+        ("binary_nf4", "search_binary_nf4_topk", "search_nf4_vqtbl_topk"),
+    ):
+        idx_by_be = {
+            be: CompactRetrievalIndex(
+                docs,
+                mode=mode,  # type: ignore[arg-type]
+                use_neon=(be == "neon"),
+                cpu_backend=be,  # type: ignore[arg-type]
+                max_threads=2,
+            )
+            for be in backends
+        }
+        # Exact reference via numpy backend (unfiltered for 100% check too)
+        ref_unfilt_i, ref_unfilt_s = idx_by_be["numpy"].search(q_16, k=k, rerank_top_r=top_r)
+
+        for sel_name, mask in selectivity_masks.items():
+            allowed_ids = np.flatnonzero(mask).astype(np.int32)
+            n_allowed = int(allowed_ids.size)
+            allowed_set = set(allowed_ids.tolist())
+
+            ref_i, ref_s = idx_by_be["numpy"].search(q_16, k=k, rerank_top_r=top_r, allow_mask=mask)
+            assert ref_i.shape == (16, k) and ref_s.shape == (16, k)
+
+            if n_allowed == 0:
+                assert np.all(ref_i == -1) and np.all(ref_s == np.float32(-1e30))
+            elif n_allowed < k:
+                assert np.all(ref_i[:, :n_allowed] >= 0)
+                assert np.all(ref_i[:, n_allowed:] == -1)
+                assert np.all(ref_s[:, n_allowed:] == np.float32(-1e30))
+            elif n_allowed == n_docs:
+                np.testing.assert_array_equal(ref_i, ref_unfilt_i)
+                np.testing.assert_allclose(ref_s, ref_unfilt_s, atol=1e-6, rtol=0.0)
+
+            for be in backends:
+                idx = idx_by_be[be]
+                # Spy on the shipped C++ allow_bitset wrapper to PROVE it is called for every non-empty selectivity
+                fn_name = expected_fn_le_r if n_allowed <= top_r else expected_fn_gt_r
+                orig_fn = getattr(ck, fn_name)
+                spy_calls: list[tuple[str, bool, np.dtype | None]] = []
+
+                @functools.wraps(orig_fn)
+                def _spy(*args, _orig=orig_fn, _name=fn_name, **kwargs):
+                    bs = kwargs.get("allow_bitset")
+                    spy_calls.append((_name, bs is not None, bs.dtype if isinstance(bs, np.ndarray) else None))
+                    return _orig(*args, **kwargs)
+
+                monkeypatch.setattr(ck, fn_name, _spy)
+                got_16_i, got_16_s = idx.search(q_16, k=k, rerank_top_r=top_r, allow_mask=mask)
+                got_1_i, got_1_s = idx.search(q_1, k=k, rerank_top_r=top_r, allow_ids=allowed_ids)
+                got_1d_i, got_1d_s = idx.search(q_1d, k=k, rerank_top_r=top_r, allow_mask=mask)
+                monkeypatch.setattr(ck, fn_name, orig_fn)
+
+                if n_allowed > 0:
+                    assert len(spy_calls) == 3, f"mode={mode} be={be} sel={sel_name} did not invoke {fn_name}"
+                    assert all(ok and dt == np.uint64 for _, ok, dt in spy_calls), f"Bad allow_bitset spy: {spy_calls}"
+                else:
+                    assert spy_calls == []
+
+                # Bit-exact doc-ID parity (including ties & sentinels) and <= 1e-6 (0.0 on C++ vs ref) float32 parity
+                np.testing.assert_array_equal(
+                    got_16_i, ref_i, err_msg=f"ID mismatch mode={mode} be={be} sel={sel_name}"
+                )
+                np.testing.assert_allclose(
+                    got_16_s, ref_s, atol=1e-6, rtol=0.0, err_msg=f"Score mismatch mode={mode} be={be} sel={sel_name}"
+                )
+                # 1D and Q=1 queries match row 0 of Q=16 bit-identically
+                assert got_1_i.shape == (1, k) and got_1d_i.shape == (k,)
+                np.testing.assert_array_equal(got_1_i[0], got_16_i[0])
+                np.testing.assert_array_equal(got_1_s[0], got_16_s[0])
+                np.testing.assert_array_equal(got_1d_i, got_16_i[0])
+                np.testing.assert_array_equal(got_1d_s, got_16_s[0])
+                # Every returned non-sentinel ID must belong to allowed_set
+                valid_ids = got_16_i[got_16_i >= 0]
+                assert set(valid_ids.tolist()).issubset(allowed_set)
+
+        # Deterministic smallest-doc-ID tie-break check when querying the duplicated vector docs[5]
+        tie_mask = np.zeros((n_docs,), dtype=np.bool_)
+        tie_mask[[5, 17, 91, 203, 411]] = True
+        for be in backends:
+            ti, ts = idx_by_be[be].search(docs[5], k=5, rerank_top_r=top_r, allow_mask=tie_mask)
+            np.testing.assert_array_equal(ti, np.array([5, 17, 91, 203, 411], dtype=np.int32))
+            assert float(np.max(ts) - np.min(ts)) == 0.0
+
+    # Multi-window filtered search regression sanity check across all 4 quantized modes
+    offs = np.array([0, 3, 7, 10, 14, 18, 22, 26, 30], dtype=np.int32)
+    mw_docs = _unit_vecs(rng, int(offs[-1]), dim)
+    mw_allow = np.array([1, 3, 5, 7], dtype=np.int32)
+    for mode in ("int8", "nf4_vqtbl", "binary_int8", "binary_nf4"):
+        mw_idx = CompactRetrievalIndex(mw_docs, doc_offsets=offs, mode=mode, max_threads=2)  # type: ignore[arg-type]
+        mi, ms = mw_idx.search(mw_docs[10], k=3, rerank_top_r=8, allow_ids=mw_allow)
+        assert mi.shape == (3,) and ms.shape == (3,)
+        assert set(mi.tolist()).issubset({1, 3, 5, 7})
+        assert int(mi[0]) == 3

@@ -66,6 +66,14 @@ _VECTOR_SPACE_EXPECTED_DIM: dict[str, int] = {
     EMB2_Q512_QR_VECTOR_SPACE: 512,
 }
 L5EncoderMode = Literal["B2_4x2", "B2_1x1"]
+L5_R4_DEFAULT_COMPAND_MODE: Literal["none", "dg_55_75", "dg_65_75"] = "dg_55_75"
+
+
+class _ImplicitDefaultL5CompandMode(str):
+    """Sentinel default string distinguishing omitted vs explicit `l5_compand_mode` kwargs."""
+
+
+_IMPLICIT_DEFAULT_L5_COMPAND_MODE: Any = _ImplicitDefaultL5CompandMode(L5_R4_DEFAULT_COMPAND_MODE)
 _SMALL_CORPUS_BYPASS_MAX_VECS: int = 8192
 VALID_WINDOW_AGGS: frozenset[str] = frozenset({"maxsim", "hybrid", "top2_mean", "mean"})
 _AGG_MODE_TO_ID: dict[str, int] = {
@@ -1635,10 +1643,24 @@ class CompactRetrievalIndex:
                     else q_trunc
                 )
                 q_i8, q_sc = quantize_int8_symmetric(q_eff)
-                sub_nf4 = np.ascontiguousarray(self.codes_nf4[allowed_docs], dtype=np.uint8)
-                sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
                 eff_r = max(int(rerank_top_r), int(k))
                 if n_allowed <= eff_r:
+                    nf4_fn = getattr(_cpu_kernels, "search_nf4_vqtbl_topk", None)
+                    if _fn_accepts_kwarg(nf4_fn, "allow_bitset"):
+                        return nf4_fn(
+                            q_i8,
+                            q_sc,
+                            self.codes_nf4,
+                            self.scales_f16,
+                            self.dim,
+                            k=k,
+                            allow_bitset=allow_bitset,
+                            use_neon=self.use_neon,
+                            cpu_backend=self.cpu_backend,
+                            max_threads=self.max_threads,
+                        )
+                    sub_nf4 = np.ascontiguousarray(self.codes_nf4[allowed_docs], dtype=np.uint8)
+                    sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
                     scores = _nf4_dot_scores(
                         q_i8,
                         q_sc,
@@ -1659,6 +1681,25 @@ class CompactRetrievalIndex:
                         out_sc[qi, :eff_k] = sub_vals[order]
                     return out_idx, out_sc
                 q_bits = pack_binary_bits(q_eff, bits=self.binary_bits)
+                bin_nf4_fn = getattr(_cpu_kernels, "search_binary_nf4_topk", None)
+                if _fn_accepts_kwarg(bin_nf4_fn, "allow_bitset"):
+                    return bin_nf4_fn(
+                        q_bits,
+                        q_i8,
+                        q_sc,
+                        self.binary_u8,
+                        self.codes_nf4,
+                        self.scales_f16,
+                        self.dim,
+                        top_r=eff_r,
+                        k=k,
+                        allow_bitset=allow_bitset,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                sub_nf4 = np.ascontiguousarray(self.codes_nf4[allowed_docs], dtype=np.uint8)
+                sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
                 sub_bits = np.ascontiguousarray(self.binary_u8[allowed_docs], dtype=np.uint8)
                 loc_i, loc_s = _binary_topr_rerank_nf4(
                     q_bits,
@@ -1684,10 +1725,23 @@ class CompactRetrievalIndex:
                 eff_be, _ = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
                 self.resolved_cpu_backend = eff_be
                 q_i8, q_sc = quantize_int8_symmetric(q_trunc)
-                sub_i8 = np.ascontiguousarray(self.codes_i8[allowed_docs], dtype=np.int8)
-                sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
                 eff_r = max(int(rerank_top_r), int(k))
                 if n_allowed <= eff_r:
+                    i8_fn = getattr(_cpu_kernels, "search_int8_topk", None)
+                    if _fn_accepts_kwarg(i8_fn, "allow_bitset"):
+                        return i8_fn(
+                            q_i8,
+                            q_sc,
+                            self.codes_i8,
+                            self.scales_f16,
+                            k=k,
+                            allow_bitset=allow_bitset,
+                            use_neon=self.use_neon,
+                            cpu_backend=self.cpu_backend,
+                            max_threads=self.max_threads,
+                        )
+                    sub_i8 = np.ascontiguousarray(self.codes_i8[allowed_docs], dtype=np.int8)
+                    sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
                     scores = _int8_dot_scores(
                         q_i8,
                         q_sc,
@@ -1708,6 +1762,24 @@ class CompactRetrievalIndex:
                     return out_idx, out_sc
                 src_q = raw_q if self.binary_bits > self.dim else q_trunc
                 q_bits = pack_binary_bits(src_q, bits=self.binary_bits)
+                bin_i8_fn = getattr(_cpu_kernels, "search_binary_int8_topk", None)
+                if _fn_accepts_kwarg(bin_i8_fn, "allow_bitset"):
+                    return bin_i8_fn(
+                        q_bits,
+                        q_i8,
+                        q_sc,
+                        self.binary_u8,
+                        self.codes_i8,
+                        self.scales_f16,
+                        top_r=eff_r,
+                        k=k,
+                        allow_bitset=allow_bitset,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
+                sub_i8 = np.ascontiguousarray(self.codes_i8[allowed_docs], dtype=np.int8)
+                sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
                 sub_bits = np.ascontiguousarray(self.binary_u8[allowed_docs], dtype=np.uint8)
                 loc_i, loc_s = _binary_topr_rerank_int8(
                     q_bits,
@@ -1728,34 +1800,8 @@ class CompactRetrievalIndex:
                 return out_idx, out_sc
 
             if self.codes_nf4 is not None and self.scales_f16 is not None:
-                # Feature-detect Wave 1 C++ allow_bitset wrapper when dense filter
-                nf4_fn = getattr(_cpu_kernels, "nf4_topk_dense", None)
-                if n_allowed * 4 > self.num_docs and _fn_accepts_kwarg(nf4_fn, "allow_bitset"):
-                    q_eff = (
-                        rht_transform_cpu(
-                            q_trunc,
-                            seed=self.nf4_rht_seed,
-                            inverse=False,
-                            use_neon=self.use_neon,
-                            cpu_backend=self.cpu_backend,
-                            max_threads=self.max_threads,
-                        )
-                        if self.nf4_use_rht
-                        else q_trunc
-                    )
-                    q_i8, q_sc = quantize_int8_symmetric(q_eff)
-                    return nf4_fn(
-                        q_i8,
-                        q_sc,
-                        self.codes_nf4,
-                        self.scales_f16,
-                        self.dim,
-                        k=k,
-                        allow_bitset=allow_bitset,
-                        use_neon=self.use_neon,
-                        cpu_backend=self.cpu_backend,
-                        max_threads=self.max_threads,
-                    )
+                eff_be, lib = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+                self.resolved_cpu_backend = eff_be
                 q_eff = (
                     rht_transform_cpu(
                         q_trunc,
@@ -1769,9 +1815,21 @@ class CompactRetrievalIndex:
                     else q_trunc
                 )
                 q_i8, q_sc = quantize_int8_symmetric(q_eff)
+                nf4_fn = getattr(_cpu_kernels, "search_nf4_vqtbl_topk", None)
+                if _fn_accepts_kwarg(nf4_fn, "allow_bitset"):
+                    return nf4_fn(
+                        q_i8,
+                        q_sc,
+                        self.codes_nf4,
+                        self.scales_f16,
+                        self.dim,
+                        k=k,
+                        allow_bitset=allow_bitset,
+                        use_neon=self.use_neon,
+                        cpu_backend=self.cpu_backend,
+                        max_threads=self.max_threads,
+                    )
                 if n_allowed * 4 <= self.num_docs * 3:
-                    eff_be, lib = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
-                    self.resolved_cpu_backend = eff_be
                     sub_nf4 = np.ascontiguousarray(self.codes_nf4[allowed_docs], dtype=np.uint8)
                     sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
                     if lib is not None:
@@ -1830,9 +1888,11 @@ class CompactRetrievalIndex:
                 return out_idx, out_sc
 
             if self.codes_i8 is not None and self.scales_f16 is not None:
-                i8_fn = getattr(_cpu_kernels, "int8_topk_dense", None)
-                if n_allowed * 4 > self.num_docs and _fn_accepts_kwarg(i8_fn, "allow_bitset"):
-                    q_i8, q_sc = quantize_int8_symmetric(q_trunc)
+                eff_be, lib = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
+                self.resolved_cpu_backend = eff_be
+                q_i8, q_sc = quantize_int8_symmetric(q_trunc)
+                i8_fn = getattr(_cpu_kernels, "search_int8_topk", None)
+                if _fn_accepts_kwarg(i8_fn, "allow_bitset"):
                     return i8_fn(
                         q_i8,
                         q_sc,
@@ -1844,10 +1904,7 @@ class CompactRetrievalIndex:
                         cpu_backend=self.cpu_backend,
                         max_threads=self.max_threads,
                     )
-                q_i8, q_sc = quantize_int8_symmetric(q_trunc)
                 if n_allowed * 4 <= self.num_docs * 3:
-                    eff_be, lib = get_cpu_retrieval_lib(cpu_backend=self.cpu_backend, use_neon=self.use_neon)
-                    self.resolved_cpu_backend = eff_be
                     sub_i8 = np.ascontiguousarray(self.codes_i8[allowed_docs], dtype=np.int8)
                     sub_sc = np.ascontiguousarray(self.scales_f16[allowed_docs], dtype=np.float16)
                     if lib is not None:
@@ -2397,9 +2454,16 @@ class CompactRetrievalIndex:
         for qi in range(q_n):
             row = scores[qi]
             if eff_k < self.num_docs:
-                part = np.argpartition(-row, eff_k - 1)[:eff_k]
-                sub_sc = row[part]
-                sub_id = doc_ids[part]
+                thresh = np.partition(row, self.num_docs - eff_k)[self.num_docs - eff_k]
+                gt_ids = np.flatnonzero(row > thresh)
+                eq_ids = np.flatnonzero(row == thresh)
+                need_eq = eff_k - int(gt_ids.size)
+                sub_id = (
+                    np.concatenate((gt_ids, eq_ids[:need_eq])).astype(np.int32)
+                    if need_eq > 0
+                    else gt_ids[:eff_k].astype(np.int32)
+                )
+                sub_sc = row[sub_id]
                 order = np.lexsort((sub_id, -sub_sc))
                 out_idx[qi, :eff_k] = sub_id[order]
                 out_sc[qi, :eff_k] = sub_sc[order]
@@ -2540,6 +2604,7 @@ def build_compressed_index(
     include_rerank_fp16: bool = True,
     pq_iters: int = 12,
     l5_encoder: L5EncoderMode = "B2_4x2",
+    l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] = _IMPLICIT_DEFAULT_L5_COMPAND_MODE,
     fallback_to_e8: bool = False,
     use_metal: bool | Literal["auto"] | None = None,
     vector_space: str | None = None,
@@ -2555,6 +2620,7 @@ def build_compressed_index(
         include_rerank_fp16=include_rerank_fp16,
         pq_iters=pq_iters,
         l5_encoder=l5_encoder,
+        l5_compand_mode=l5_compand_mode,
         fallback_to_e8=fallback_to_e8,
         use_metal=use_metal,
         vector_space=vector_space,

@@ -27,6 +27,7 @@ from fast_shared.retrieval_index import (
     IndexMode,
     L5EncoderMode,
     WindowAgg,
+    _IMPLICIT_DEFAULT_L5_COMPAND_MODE,
     _attach_compressed_metadata,
     _fn_accepts_kwarg,
     _normalize_and_validate_doc_metadata,
@@ -2130,26 +2131,21 @@ class FastEmbeddingGemma2:
         include_rerank_fp16: bool = True,
         pq_iters: int = 12,
         l5_encoder: L5EncoderMode = "B2_4x2",
-        l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] = "none",
+        l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] = _IMPLICIT_DEFAULT_L5_COMPAND_MODE,
         fallback_to_e8: bool = False,
         use_metal: bool | None = None,
         encode_mode: str | None = None,
         add_document_prefix: bool = False,
         vector_space: Emb2VectorSpace = "auto",
     ) -> Any:
-        """Build a `.vpack v3` `CompressedVPackIndex` (defaults to lossless `emb2_q512_qr_v1` at 512d + `l5_r4`; `fs-pr2h`, `fs-8sy6`, `fs-rpto`)."""
+        """Build a `.vpack v3` `CompressedVPackIndex` (defaults to lossless `emb2_q512_qr_v1` at 512d + `l5_r4` `dg_55_75`; `fs-pr2h`, `fs-8sy6`, `fs-rpto`, `fs-mlla`)."""
         from fast_shared.vpack_compressed import (  # noqa: PLC0415
-            CompressedVPackIndex,
-            validate_l5_r4_compand_mode,
+            _resolve_l5_compand_mode_for_codec,
             validate_v3_codec,
         )
 
-        validate_v3_codec(codec)
-        eff_l5_cm = validate_l5_r4_compand_mode(l5_compand_mode)
-        if codec != "l5_r4" and eff_l5_cm != "none":
-            raise ValueError(
-                f"l5_compand_mode={eff_l5_cm!r} is only valid for codec='l5_r4', got codec={codec!r}"
-            )
+        raw_codec = validate_v3_codec(codec)
+        eff_l5_cm = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
         if titles is not None and doc_titles is not None:
             raise ValueError("Pass at most one of `titles` or `doc_titles`")
         eff_titles = titles if titles is not None else doc_titles
@@ -2257,33 +2253,19 @@ class FastEmbeddingGemma2:
             if eff_offsets is not None and not isinstance(eff_offsets, np.ndarray)
             else eff_offsets
         )
-        if eff_l5_cm != "none":
-            idx = CompressedVPackIndex.build(
-                vecs,
-                codec=codec,
-                doc_offsets=build_offsets,
-                fwht_seed=fwht_seed,
-                include_rerank_fp16=include_rerank_fp16,
-                pq_iters=pq_iters,
-                l5_encoder=l5_encoder,
-                l5_compand_mode=eff_l5_cm,
-                fallback_to_e8=fallback_to_e8,
-                use_metal=use_metal,
-                vector_space=abi_vs,
-            )
-        else:
-            idx = _build_compressed_index(
-                vecs,
-                codec=codec,
-                doc_offsets=build_offsets,
-                fwht_seed=fwht_seed,
-                include_rerank_fp16=include_rerank_fp16,
-                pq_iters=pq_iters,
-                l5_encoder=l5_encoder,
-                fallback_to_e8=fallback_to_e8,
-                use_metal=use_metal,
-                vector_space=abi_vs,
-            )
+        idx = _build_compressed_index(
+            vecs,
+            codec=codec,
+            doc_offsets=build_offsets,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            pq_iters=pq_iters,
+            l5_encoder=l5_encoder,
+            l5_compand_mode=eff_l5_cm,
+            fallback_to_e8=fallback_to_e8,
+            use_metal=use_metal,
+            vector_space=abi_vs,
+        )
         return _attach_compressed_metadata(idx, doc_ids=doc_ids, doc_titles=eff_titles)
 
     def search_compressed(

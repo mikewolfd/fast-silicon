@@ -2649,6 +2649,8 @@ class LiveMemoryGovernor:
         self._last_adaptation: MemoryAdaptation | None = None
         self._clean_streak: int = 0
         self._last_applied_cache_mb: int | None = None
+        self._worker_wired_limit_checked: bool = False
+        self._applied_worker_wired_limit_bytes: int | None = None
         self._shed_callbacks: list[Any] = [cb for cb in shed_callbacks if callable(cb)]
         self.polls: int = 0
         self.adaptations_triggered: int = 0
@@ -2672,6 +2674,16 @@ class LiveMemoryGovernor:
             self._shed_callbacks = [c for c in self._shed_callbacks if c is not cb]
 
     def _apply_mlx_limits(self, adaptation: MemoryAdaptation) -> None:
+        if not self._worker_wired_limit_checked:
+            self._worker_wired_limit_checked = True
+            try:
+                from .worker_hooks import apply_worker_wired_limit_from_env
+
+                applied_wired = apply_worker_wired_limit_from_env()
+                if applied_wired is not None:
+                    self._applied_worker_wired_limit_bytes = applied_wired
+            except Exception:
+                pass
         changed_cache = self._last_applied_cache_mb != adaptation.cache_limit_mb
         should_shed = adaptation.throttle_tier in ("warn", "critical")
         if not (changed_cache or should_shed):

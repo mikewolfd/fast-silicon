@@ -5777,6 +5777,9 @@ def _run_worker_main(args: argparse.Namespace) -> int:
     use_wl = not bool(args.no_wired_limit)
     ctx = wired_limit() if use_wl else _null_ctx()
     with ctx:
+        from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+
+        maybe_dvfs_prewarm_from_env()
         if pkg_name in (
             "fast-bge-small",
             "fast-embeddinggemma-2",
@@ -6827,6 +6830,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     lock_info: SwapWindowInfo | None = None
     try:
         with lock_ctx as lock_info:
+            from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+
+            maybe_dvfs_prewarm_from_env()
             for idx, pkg in enumerate(pkg_names, 1):
                 if idx > 1 and cooldown > 0.0:
                     time.sleep(cooldown)

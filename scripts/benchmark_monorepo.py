@@ -47,14 +47,28 @@ try:
     import mlx.core as mx
     mx_mod = mx
     if use_wired and hasattr(mx, "set_wired_limit"):
+        from fast_shared.worker_hooks import safe_wired_limit_bytes_from_env
         max_rec = int(mx.device_info().get("max_recommended_working_set_size", 0) or 0)
-        if max_rec > 0:
-            prev_wired = int(mx.set_wired_limit(max_rec))
-            applied_wired = max_rec
-    if hasattr(mx, "reset_peak_memory"):
-        mx.reset_peak_memory()
+        env_lim = safe_wired_limit_bytes_from_env()
+        target_wired = (
+            min(max_rec, env_lim)
+            if (max_rec > 0 and env_lim is not None)
+            else (env_lim if env_lim is not None else max_rec)
+        )
+        if target_wired > 0:
+            prev_wired = int(mx.set_wired_limit(target_wired))
+            applied_wired = target_wired
 except Exception:
     mx_mod = None
+
+from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+maybe_dvfs_prewarm_from_env()
+
+if mx_mod is not None and hasattr(mx_mod, "reset_peak_memory"):
+    try:
+        mx_mod.reset_peak_memory()
+    except Exception:
+        pass
 
 t0 = time.perf_counter()
 rc = 0
@@ -1039,6 +1053,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     results: list[dict[str, Any]] = []
     total_specs = len(specs)
     with _hw_lock():
+        from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+
+        maybe_dvfs_prewarm_from_env()
         for idx, spec in enumerate(specs, 1):
             if idx > 1:
                 _cooldown()
