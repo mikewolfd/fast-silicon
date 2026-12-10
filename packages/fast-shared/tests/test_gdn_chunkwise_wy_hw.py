@@ -77,7 +77,9 @@ def _make_inputs(
     [
         (2, 127, 4, 8, 128, 128, mx.float32, True),
         (2, 256, 4, 8, 128, 128, mx.float32, False),
+        (1, 35, 2, 4, 32, 37, mx.float32, True),
         (1, 35, 2, 4, 32, 40, mx.float32, True),
+        (1, 33, 2, 4, 64, 1, mx.bfloat16, True),
         (1, 67, 2, 4, 64, 64, mx.float32, True),
         (1, 95, 2, 4, 96, 96, mx.float32, True),
         (1, 1, 2, 4, 128, 128, mx.float32, True),
@@ -209,3 +211,26 @@ def test_gdn_chunkwise_wy_metal_seg_flags_zero_leak_hw() -> None:
     assert float(np.max(np.abs(np.where(active, y_wy_np - y_ref, 0.0)))) <= 8e-6
     assert float(np.max(np.abs(s_wy_np - st))) <= 8e-6
     assert float(np.max(np.abs(np.where(active[:, 19:], y_p_np[:, 19:] - y_wy_np[:, 19:], 0.0)))) == 0.0
+
+
+def test_gdn_chunkwise_wy_metal_nan_decay_propagation_hw() -> None:
+    """Verify live Metal prep propagates g=NaN (bitwise IEEE NaN guard) without affecting prior chunks or sibling heads."""
+    q, k, v, g, beta, s0 = _make_inputs(1, 64, hk=2, hv=4, dk=64, dv=37, dtype=mx.float32, seed=808)
+    assert s0 is not None
+    g_np = np.asarray(g).copy()
+    g_np[0, 42, 0] = np.float32(float("nan"))
+    g_nan = mx.contiguous(mx.array(g_np, dtype=mx.float32))  # guard: allow-fp32
+
+    y_ref, s_ref = gated_delta_update_fallback(q, k, v, g_nan, beta, s0, state_mode="fp32")
+    y_wy, s_wy = gdn_chunkwise_wy_prefill(q, k, v, g_nan, beta, s0, state_mode="fp32", use_kernel=True)
+    mx.eval(y_ref, s_ref, y_wy, s_wy)
+
+    y_wy_np, y_ref_np = np.asarray(y_wy), np.asarray(y_ref)
+    s_wy_np, s_ref_np = np.asarray(s_wy), np.asarray(s_ref)
+    assert np.isfinite(y_wy_np[0, :32, 0]).all()
+    assert float(np.max(np.abs(y_wy_np[0, :32, 0] - y_ref_np[0, :32, 0]))) <= 8e-6
+    assert np.isnan(y_wy_np[0, 42:, 0]).all()
+    assert np.isnan(s_wy_np[0, 0]).all()
+    assert np.isfinite(y_wy_np[0, :, 1:]).all() and np.isfinite(s_wy_np[0, 1:]).all()
+    assert float(np.max(np.abs(y_wy_np[0, :, 1:] - y_ref_np[0, :, 1:]))) <= 8e-6
+    assert float(np.max(np.abs(s_wy_np[0, 1:] - s_ref_np[0, 1:]))) <= 8e-6

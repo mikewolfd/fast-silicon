@@ -190,8 +190,10 @@ def test_gdn_chunkwise_wy_zero_spill_codegen_invariants_cpu() -> None:
     assert "if (sg == 0)" not in prep_src
     assert "simd_broadcast(" in prep_src
     assert "simd_shuffle_down(" in prep_src
-    # Exact zero-decay flush-to-zero reset guard (unblocks algebraic seg_flags resets).
-    assert "(gv <= 0.0f) ? -104.0f" in prep_src
+    # Bitwise NaN propagation + wide -1000.0f zero-decay reset guard (never swallows NaN via fmaxnm).
+    assert "(as_type<uint>(gv) & 0x7fffffffu) > 0x7f800000u" in prep_src
+    assert "(gv <= 0.0f) ? -1000.0f" in prep_src
+    assert "metal::max(gv," not in prep_src
     # Associative zero-W/U prep: never allocates sh_c/sh_d or materializes W/U.
     assert "out_W" not in prep_src and "out_U" not in prep_src and "out_Ab" in prep_src
 
@@ -242,7 +244,9 @@ def test_gdn_chunkwise_wy_scan_kernel_cache_keyed_by_dk_cpu(monkeypatch: pytest.
 @pytest.mark.parametrize(
     "dk,dv,t_len,dtype",
     [
+        (32, 37, 35, mx.float32),
         (32, 40, 35, mx.float32),
+        (64, 1, 33, mx.bfloat16),
         (64, 64, 67, mx.float16),
         (96, 96, 95, mx.bfloat16),
         (128, 128, 65, mx.float32),
@@ -345,6 +349,64 @@ def test_gdn_chunkwise_wy_algebraic_seg_flags_zero_leak_cpu() -> None:
         assert float(np.max(np.abs(s_wy_np - st))) < 1e-5
         # Exact 0.0 cross-document leakage after doc-0 +100.0 perturbation!
         assert float(np.max(np.abs(np.where(active[:, 19:], y_p_np[:, 19:] - y_wy_np[:, 19:], 0.0)))) == 0.0
+    finally:
+        mx.set_default_device(prev)
+
+
+def test_gdn_chunkwise_wy_nan_decay_propagation_cpu() -> None:
+    """Verify g=NaN propagates cleanly without swallowing into 1e-30 while prior chunks & sibling heads stay finite."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        q, k, v, g, beta, s0 = _make_inputs(1, 64, hk=2, hv=4, dk=64, dv=37, seed=404, include_zero_reset=False)
+        g_np = np.asarray(g).copy()
+        g_np[0, 42, 0] = np.float32(float("nan"))  # Chunk 1 (t=42): Chunk 0 (t<32) stays finite; t>=42 & state -> NaN
+        q_f = q.astype(mx.float32)  # guard: allow-fp32
+        k_f = k.astype(mx.float32)  # guard: allow-fp32
+        v_f = v.astype(mx.float32)  # guard: allow-fp32
+        b_f = beta.astype(mx.float32)  # guard: allow-fp32
+        g_nan = mx.array(g_np, dtype=mx.float32)  # guard: allow-fp32
+
+        y_ref, s_ref = gated_delta_update_fallback(q_f, k_f, v_f, g_nan, b_f, s0, state_mode="fp32")
+        y_wy, s_wy = gdn_chunkwise_wy_prefill(q_f, k_f, v_f, g_nan, b_f, s0, state_mode="fp32", use_kernel=False)
+        mx.eval(y_ref, s_ref, y_wy, s_wy)
+
+        y_wy_np, y_ref_np = np.asarray(y_wy), np.asarray(y_ref)
+        s_wy_np, s_ref_np = np.asarray(s_wy), np.asarray(s_ref)
+        # Head 0 prior chunk (t < 32) is finite and exact; at/after NaN (t >= 42) and final state are all NaN.
+        assert np.isfinite(y_wy_np[0, :32, 0]).all()
+        assert float(np.max(np.abs(y_wy_np[0, :32, 0] - y_ref_np[0, :32, 0]))) <= 1e-5
+        assert np.isnan(y_wy_np[0, 42:, 0]).all()
+        assert np.isnan(s_wy_np[0, 0]).all()
+        # Unaffected sibling heads remain finite and exact.
+        assert np.isfinite(y_wy_np[0, :, 1:]).all() and np.isfinite(s_wy_np[0, 1:]).all()
+        assert float(np.max(np.abs(y_wy_np[0, :, 1:] - y_ref_np[0, :, 1:]))) <= 1e-5
+        assert float(np.max(np.abs(s_wy_np[0, 1:] - s_ref_np[0, 1:]))) <= 1e-5
+    finally:
+        mx.set_default_device(prev)
+
+
+def test_gdn_chunkwise_wy_unsupported_dk_falls_back_on_mocked_gpu_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify gdn_chunkwise_wy_prefill(..., dk=48, use_kernel=True) falls back cleanly on mocked GPU."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        q, k, v, g, beta, s0 = _make_inputs(1, 40, hk=2, hv=4, dk=48, dv=37, seed=505)
+        y_ref, s_ref = gated_delta_update_fallback(q, k, v, g, beta, s0, state_mode="fp32")
+        mx.eval(y_ref, s_ref)
+
+        def _forbid_kernel(*_args, **_kwargs):
+            raise AssertionError("Metal WY kernel must not be invoked for unsupported dk=48")
+
+        monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+        monkeypatch.setattr(mx, "default_device", lambda: SimpleNamespace(type=mx.DeviceType.gpu))
+        monkeypatch.setattr(gk, "_get_gdn_chunk_wy_prep_kernel", _forbid_kernel)
+        monkeypatch.setattr(gk, "_get_gdn_chunk_wy_scan_kernel", _forbid_kernel)
+
+        y_wy, s_wy = gdn_chunkwise_wy_prefill(q, k, v, g, beta, s0, state_mode="fp32", use_kernel=True)
+        mx.eval(y_wy, s_wy)
+        assert float(np.max(np.abs(np.asarray(y_wy.astype(mx.float32)) - np.asarray(y_ref.astype(mx.float32))))) < 5e-4  # guard: allow-fp32
+        assert float(np.max(np.abs(np.asarray(s_wy) - np.asarray(s_ref)))) < 1e-4
     finally:
         mx.set_default_device(prev)
 

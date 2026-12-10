@@ -3929,7 +3929,8 @@ _GDN_CHUNK_WY_HEADER = """
 using namespace metal;
 """
 
-_GDN_CHUNK_WY_ZERO_LOG_G: float = -104.0
+_GDN_CHUNK_WY_ZERO_LOG_G: float = -1000.0
+_GDN_CHUNK_WY_FTZ_LOG_G: float = -104.0
 
 _GDN_CHUNK_WY_PREP_SOURCE = r"""
 constexpr int C = 32;
@@ -3967,7 +3968,8 @@ if (int(tid) < C) {
     int tt = t0 + int(tid);
     if (tt < T) {
         float gv = g_base[size_t(tt) * Hv];
-        sh_log_g[tid] = (gv <= 0.0f) ? -104.0f : metal::log(metal::max(gv, 1e-30f));
+        bool g_nan = (as_type<uint>(gv) & 0x7fffffffu) > 0x7f800000u;
+        sh_log_g[tid] = g_nan ? gv : ((gv <= 0.0f) ? -1000.0f : metal::log((gv < 1e-30f) ? 1e-30f : gv));
         sh_beta[tid] = beta_base[size_t(tt) * Hv];
     } else {
         sh_log_g[tid] = 0.0f;
@@ -4544,13 +4546,13 @@ def _gdn_chunkwise_wy_fallback(
                     acc_lg = 0.0
                     for col_j in range(row_i - 1, -1, -1):
                         acc_lg += float(lg[col_j + 1])
-                        gam = 0.0 if acc_lg <= _GDN_CHUNK_WY_ZERO_LOG_G else math.exp(acc_lg)
+                        gam = 0.0 if acc_lg <= _GDN_CHUNK_WY_FTZ_LOG_G else math.exp(acc_lg)
                         m_mat[row_i, col_j] = bc[row_i] * gam * kk[row_i, col_j]
                         qkg[row_i, col_j] = gam * qk[row_i, col_j]
                         if row_i == c_sz - 1:
                             tail[col_j] = gam
                     h_lg = acc_lg + float(lg[0])
-                    head[row_i] = 0.0 if h_lg <= _GDN_CHUNK_WY_ZERO_LOG_G else math.exp(h_lg)
+                    head[row_i] = 0.0 if h_lg <= _GDN_CHUNK_WY_FTZ_LOG_G else math.exp(h_lg)
                 tail[c_sz - 1] = 1.0
                 c_decay = float(head[c_sz - 1])
 
@@ -4583,8 +4585,9 @@ def gdn_chunkwise_wy_prefill(
     """Run GatedDeltaNet prefill via zero-spill associative Metal Chunkwise WY (`C=32`, FP32 `g` & `S`).
 
     - Kernel 1 (`prep`, `0 B` spill, `8.7 KiB` TG): 4-SG parallel `KK^T`, `QK^T`, strictly-forward
-      log-decay `Gamma` (with exact `g <= 0 -> -104` reset flush-to-zero), and SIMD-broadcast unit
-      lower-triangular inversion `A_beta = M^{-1} * diag(beta)` without materializing `W` or `U`.
+      log-decay `Gamma` (with bitwise NaN propagation and `g <= 0 -> -1000` reset flush-to-zero),
+      and SIMD-broadcast unit lower-triangular inversion `A_beta = M^{-1} * diag(beta)` without
+      materializing `W` or `U`.
     - Kernel 2 (`scan`, `0 B` spill, `8.4 KiB` TG): holds `S` resident in named FP32
       `simdgroup_matrix<float, 8, 8>` registers across all `Nc` chunks with `.thread_elements()`
       scalar decay and associative `Delta^T = (V^T - (S @ K^T) * head) @ A_beta^T` + `10/16`
