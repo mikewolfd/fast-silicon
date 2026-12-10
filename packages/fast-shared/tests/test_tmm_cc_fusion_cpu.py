@@ -1,4 +1,4 @@
-"""Deterministic pure-CPU tests for opt-in TMM+CC hybrid search fusion."""
+"""Deterministic pure-CPU tests for default TMM+CC and opt-in RRF hybrid search fusion."""
 
 from __future__ import annotations
 
@@ -326,18 +326,21 @@ def test_hybrid_pipeline_rrf_bit_identical_and_tmm_cc_opt_in() -> None:
         dense_top_k=12,
         bm25_top_k=12,
     )
-    assert pipe_default.fusion_mode == "rrf"
+    assert pipe_default.fusion_mode == "tmm_cc"
+    assert (
+        HybridRetrievalPipeline.from_corpus(
+            doc_texts,
+            vectors=dense_idx,
+            doc_ids=doc_ids,
+            dense_weight=1.0,
+            bm25_weight=0.25,
+            dense_top_k=12,
+            bm25_top_k=12,
+        ).fusion_mode
+        == "tmm_cc"
+    )
 
-    # Default fusion_mode="rrf" is 100% bit-identical to explicit fusion_mode="rrf" and rrf_fuse
-    rrf_i_def, rrf_s_def = pipe_default.search(query, q_vec, k=10, mode="hybrid")
-    rrf_i_exp, rrf_s_exp = pipe_default.search(query, q_vec, k=10, mode="hybrid", fusion_mode="rrf")
-    assert np.array_equal(rrf_i_def, rrf_i_exp)
-    assert np.array_equal(rrf_s_def, rrf_s_exp)
-    rrf_hits = pipe_default.search_detailed(query, q_vec, k=10, mode="hybrid")
-    assert all(h.fusion_mode is None for h in rrf_hits)
-    assert all(h.score == h.rrf_score for h in rrf_hits)
-
-    # Compare against direct dense/bm25 + tmm_cc_fuse
+    # Compare against direct dense/bm25 + tmm_cc_fuse and rrf_fuse
     d_row_ids, d_row_sc = dense_idx.search(q_vec[None, :], k=12)
     b_row_ids, b_row_sc = bm25_idx.search([query], k=12, positive_only=True)
     expected_tmm = tmm_cc_fuse(
@@ -346,12 +349,47 @@ def test_hybrid_pipeline_rrf_bit_identical_and_tmm_cc_opt_in() -> None:
         top_k=10,
         theoretical_mins=(None, 0.0),
     )
+    expected_rrf = rrf_fuse([d_row_ids[0], b_row_ids[0]], rrf_k=60.0, weights=[1.0, 0.25], top_k=10)
     expected_rrf_map = dict(
         rrf_fuse([d_row_ids[0], b_row_ids[0]], rrf_k=60.0, weights=[1.0, 0.25])
     )
 
-    # Opt-in via per-call override and via __init__ / from_corpus
+    # Default fusion_mode="tmm_cc" is 100% bit-identical to explicit fusion_mode="tmm_cc" and tmm_cc_fuse
+    tmm_i_def, tmm_s_def = pipe_default.search(query, q_vec, k=10, mode="hybrid")
     tmm_i_ovr, tmm_s_ovr = pipe_default.search(query, q_vec, k=10, mode="hybrid", fusion_mode="tmm_cc")
+    assert np.array_equal(tmm_i_def, tmm_i_ovr)
+    assert np.array_equal(tmm_s_def, tmm_s_ovr)
+
+    # Explicit fusion_mode="rrf" (via __init__, from_corpus, or per-call override) stays bit-identical to rrf_fuse
+    pipe_rrf = HybridRetrievalPipeline(
+        dense_index=dense_idx,
+        bm25_index=bm25_idx,
+        doc_texts=doc_texts,
+        doc_ids=doc_ids,
+        dense_weight=1.0,
+        bm25_weight=0.25,
+        dense_top_k=12,
+        bm25_top_k=12,
+        fusion_mode="rrf",
+    )
+    assert pipe_rrf.fusion_mode == "rrf"
+    rrf_i_init, rrf_s_init = pipe_rrf.search(query, q_vec, k=10, mode="hybrid")
+    rrf_i_exp, rrf_s_exp = pipe_default.search(query, q_vec, k=10, mode="hybrid", fusion_mode="rrf")
+    assert np.array_equal(rrf_i_init, rrf_i_exp)
+    assert np.array_equal(rrf_s_init, rrf_s_exp)
+    assert list(rrf_i_init) == [di for di, _ in expected_rrf]
+    np.testing.assert_allclose(
+        rrf_s_init,
+        np.asarray([sc for _, sc in expected_rrf], dtype=np.float32),
+        atol=1e-6,
+    )
+    rrf_hits = pipe_rrf.search_detailed(query, q_vec, k=10, mode="hybrid")
+    rrf_hits_ovr = pipe_default.search_detailed(query, q_vec, k=10, mode="hybrid", fusion_mode="rrf")
+    assert rrf_hits == rrf_hits_ovr
+    assert all(h.fusion_mode is None for h in rrf_hits)
+    assert all(h.score == h.rrf_score for h in rrf_hits)
+
+    # Explicit from_corpus(..., fusion_mode="tmm_cc") parity
     pipe_tmm = HybridRetrievalPipeline.from_corpus(
         doc_texts,
         vectors=dense_idx,
@@ -373,8 +411,9 @@ def test_hybrid_pipeline_rrf_bit_identical_and_tmm_cc_opt_in() -> None:
         atol=1e-6,
     )
 
-    # Detailed provenance under tmm_cc: truthful rrf_score + fusion_mode=="tmm_cc" + score==tmm_sc
-    tmm_hits = pipe_tmm.search_detailed(query, q_vec, k=10, mode="hybrid")
+    # Detailed provenance under default tmm_cc: truthful rrf_score + fusion_mode=="tmm_cc" + score==tmm_sc
+    tmm_hits = pipe_default.search_detailed(query, q_vec, k=10, mode="hybrid")
+    assert tmm_hits == pipe_tmm.search_detailed(query, q_vec, k=10, mode="hybrid")
     assert len(tmm_hits) == 10
     for h, (exp_di, exp_sc) in zip(tmm_hits, expected_tmm, strict=True):
         assert h.doc_idx == exp_di
@@ -426,8 +465,25 @@ def test_hybrid_pipeline_rrf_bit_identical_and_tmm_cc_opt_in() -> None:
             bm25_index=bm25_idx,
             dense_weight=0.0,
             bm25_weight=0.0,
+        )
+    with pytest.raises(ValueError, match="dense_weight \\+ bm25_weight"):
+        HybridRetrievalPipeline(
+            dense_index=dense_idx,
+            bm25_index=bm25_idx,
+            dense_weight=0.0,
+            bm25_weight=0.0,
             fusion_mode="tmm_cc",
         )
+    pipe_zero_rrf = HybridRetrievalPipeline(
+        dense_index=dense_idx,
+        bm25_index=bm25_idx,
+        dense_weight=0.0,
+        bm25_weight=0.0,
+        fusion_mode="rrf",
+    )
+    assert pipe_zero_rrf.fusion_mode == "rrf"
+    z_idx, z_sc = pipe_zero_rrf.search(query, q_vec, k=5, mode="hybrid")
+    assert z_idx.shape == (5,) and z_sc.shape == (5,)
 
 
 def test_tmm_cc_fuse_cpu_latency_budget() -> None:
