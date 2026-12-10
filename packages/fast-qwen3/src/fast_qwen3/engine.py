@@ -25,9 +25,13 @@ from fast_shared.grammar import (
     compute_loop_breaker_penalties,
     detect_catastrophic_token_loop,
     gather_topk_stats_mlx,
+    _effective_rollback_cap,
     normalize_json_schema,
+    rollback_matcher_exact,
     safe_argmax_1d,
     sample_unconstrained,
+    supports_deep_copy,
+    supports_zero_clone_rollback,
     try_sample_topk_row,
     validate_json_against_schema,
 )
@@ -414,6 +418,7 @@ class FastQwen3Engine:
         prefix_disk_pin_sessions: bool = False,
         prefix_disk_snapshot_stride: int = 2,
         prefix_disk_snapshot_precision: str = "fp32",
+        prefix_disk_snapshot_codec: str = "auto",
         session_drafter_max_bytes: int = 4 * 1024 * 1024,
         max_drafter_sessions: int = 8,
         kv_i8: bool | str = "auto",
@@ -490,6 +495,11 @@ class FastQwen3Engine:
                 "expected 'fp32' or 'int8_ef4'"
             )
         self.prefix_disk_snapshot_precision: str = snap_prec_norm
+        from fast_shared.prefix_disk import resolve_snapshot_codec
+
+        snap_codec_norm = str(prefix_disk_snapshot_codec).strip().lower()
+        resolve_snapshot_codec(snap_codec_norm)
+        self.prefix_disk_snapshot_codec: str = snap_codec_norm
         self.prefix_disk_store: Any | None = None
         if prefix_disk_dir is not None and tree_budget > 0:
             from fast_shared.prefix_disk import PrefixDiskStore
@@ -500,6 +510,7 @@ class FastQwen3Engine:
                 min_disk_tokens=int(prefix_disk_min_tokens),
                 admission_min_hits=int(prefix_disk_admission_min_hits),
                 pin_session=bool(prefix_disk_pin_sessions),
+                snapshot_codec=self.prefix_disk_snapshot_codec,
             )
         self.prefix_tree: PrefixTree | None = (
             PrefixTree(
@@ -1786,7 +1797,13 @@ class FastQwen3Engine:
                 hidden_size=self.model.cfg.hidden_size,
                 is_moe=self.model.cfg.is_moe,
             )
-            and (matcher is None or (speculative is True and hasattr(matcher, "deep_copy")))
+            and (
+                matcher is None
+                or (
+                    speculative is True
+                    and (supports_zero_clone_rollback(matcher) or supports_deep_copy(matcher))
+                )
+            )
             and not collect_telemetry
         )
         use_session_suffix = (
@@ -1801,7 +1818,7 @@ class FastQwen3Engine:
                 collect_telemetry=collect_telemetry,
                 has_session_context=(session_drafter is not None or session_id is not None),
             )
-            and (matcher is None or hasattr(matcher, "deep_copy"))
+            and (matcher is None or supports_zero_clone_rollback(matcher) or supports_deep_copy(matcher))
         )
         use_spec = bool(use_native_mtp or use_session_suffix)
 
@@ -2060,10 +2077,22 @@ class FastQwen3Engine:
                         else:
                             k0_steps += 1
 
+                if drafts and matcher is not None and not supports_zero_clone_rollback(matcher, len(drafts)) and not supports_deep_copy(matcher):
+                    drafts = drafts[: _effective_rollback_cap(matcher, len(drafts))]
+
                 if drafts:
                     spec_verify_calls += 1
                     total_draft_proposed += len(drafts)
-                    spec_matcher = matcher.deep_copy() if matcher is not None else None
+                    use_zc_spec = (
+                        matcher is not None
+                        and supports_zero_clone_rollback(matcher, len(drafts))
+                    )
+                    spec_matcher = (
+                        matcher
+                        if use_zc_spec
+                        else (matcher.deep_copy() if matcher is not None else None)
+                    )
+                    spec_consumed = 0
 
                     def _pick_greedy_gpu(
                         step_idx: int,
@@ -2071,7 +2100,7 @@ class FastQwen3Engine:
                         _stats: tuple[float, float, float] | None,
                         lazy_logits_fn: Callable[[], np.ndarray],
                     ) -> int:
-                        nonlocal single_mask_fallbacks
+                        nonlocal single_mask_fallbacks, spec_consumed
                         hist_slice = answer_ids + drafts[:step_idx]
                         cand_ok = False
                         t_out = -1
@@ -2114,21 +2143,35 @@ class FastQwen3Engine:
                             and t_out not in self.tokenizer.stop_token_ids
                             and spec_matcher is not None
                         ):
-                            spec_matcher.consume_token(t_out)
+                            if use_zc_spec:
+                                if int(spec_matcher.try_consume_tokens([t_out])) != 1:
+                                    raise RuntimeError(
+                                        f"Speculative grammar matcher failed to consume verified token {t_out}"
+                                    )
+                                spec_consumed += 1
+                            else:
+                                if spec_matcher.consume_token(t_out) is False:
+                                    raise RuntimeError(
+                                        f"Speculative grammar matcher failed to consume verified token {t_out}"
+                                    )
                         return t_out
 
-                    emitted, acc_h, n_drafts_matched = verify_draft_sequence_b1(
-                        self.model,
-                        cache,
-                        last_tok,
-                        drafts,
-                        pick_token_gpu_fn=_pick_greedy_gpu,
-                        stop_token_ids=self.tokenizer.stop_token_ids,
-                        rope_offset_delta=rope_offset_delta,
-                        vocab_limit=(n_vocab_eff if self.model.vocab_remap is None else None),
-                        exact_order=(True if use_exact_b1 else None),
-                        exact_verify=use_exact_b1,
-                    )
+                    try:
+                        emitted, acc_h, n_drafts_matched = verify_draft_sequence_b1(
+                            self.model,
+                            cache,
+                            last_tok,
+                            drafts,
+                            pick_token_gpu_fn=_pick_greedy_gpu,
+                            stop_token_ids=self.tokenizer.stop_token_ids,
+                            rope_offset_delta=rope_offset_delta,
+                            vocab_limit=(n_vocab_eff if self.model.vocab_remap is None else None),
+                            exact_order=(True if use_exact_b1 else None),
+                            exact_verify=use_exact_b1,
+                        )
+                    finally:
+                        if use_zc_spec and spec_consumed > 0 and matcher is not None:
+                            rollback_matcher_exact(matcher, spec_consumed)
                     total_draft_accepted += n_drafts_matched
 
                     if used_suffix_this_step and suffix_drafter is not None:
@@ -2140,7 +2183,11 @@ class FastQwen3Engine:
                             if (
                                 allow_session_suffix
                                 and use_exact_b1
-                                and (matcher is None or hasattr(matcher, "deep_copy"))
+                                and (
+                                    matcher is None
+                                    or supports_zero_clone_rollback(matcher)
+                                    or supports_deep_copy(matcher)
+                                )
                             ):
                                 use_session_suffix = True
                                 spec_backend = "session_suffix_linear_fallback"
@@ -2220,7 +2267,12 @@ class FastQwen3Engine:
             # Standard 1-step (or multi-FF-token) advance
             if len(pending_tokens) == 1:
                 step_arr = mx.array([pending_tokens], dtype=mx.int32)
-                sh = self.model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
+                sh = self.model.forward_hidden(
+                    step_arr,
+                    cache,
+                    rope_offset_delta=rope_offset_delta,
+                    exact_order=(True if (use_spec and use_exact_b1) else None),
+                )
                 last_h = sh[:, -1:, :]
             elif allow_ff_jump:
                 # Opt-in fast FF jump: single native pass across pure `compute_ff_tokens()` span,

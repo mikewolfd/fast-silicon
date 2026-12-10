@@ -104,6 +104,12 @@ def _engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     }
     if getattr(args, "allow_english_vocab_prune", False):
         kw["allow_english_vocab_prune"] = True
+    spec_mode = getattr(args, "speculative_mode", None)
+    if spec_mode and str(spec_mode).strip().lower() != "auto":
+        kw["speculative_mode"] = str(spec_mode).strip().lower()
+    hyst_k0 = getattr(args, "cascade_hysteresis_k0", None)
+    if hyst_k0 is not None and int(hyst_k0) != 1:
+        kw["cascade_hysteresis_k0"] = int(hyst_k0)
     _apply_prefix_disk_kwargs(args, kw)
     return kw
 
@@ -213,6 +219,9 @@ def _cmd_generate(args: argparse.Namespace) -> int:
                 whitespace_flexible=args.whitespace_flexible,
                 max_whitespace_run=getattr(args, "json_max_whitespace", None),
                 playbook_id=getattr(args, "playbook_id", None),
+                session_id=getattr(args, "session_id", None),
+                speculative_mode=getattr(args, "speculative_mode", None),
+                cascade_hysteresis_k0=getattr(args, "cascade_hysteresis_k0", None),
             )
         if args.json:
             payload: dict[str, object] = {
@@ -706,6 +715,18 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
         help="Opt-in local path or HF repo for the Gemma-4 E2B MTP drafter (strictly gated to B=1..4, T=0)",
     )
     subparser.add_argument(
+        "--speculative-mode",
+        choices=("auto", "cascade", "mtp", "suffix"),
+        default="auto",
+        help="B=1 dense speculative strategy: auto (composes SessionSuffixTree->MTP cascade on sessions), cascade, mtp, or suffix (fs-306e)",
+    )
+    subparser.add_argument(
+        "--cascade-hysteresis-k0",
+        type=_min_int(1),
+        default=1,
+        help="Consecutive suffix K==0 misses before routing to MTP in cascade mode (>=1, default: 1 for stateless Gemma-4 MTP)",
+    )
+    subparser.add_argument(
         "--playbook-adapter",
         default=None,
         help="Opt-in compiled scoped playbook adapter (.safetensors) with reversible batch merge (fs-6d0m, fs-bdfx)",
@@ -1183,6 +1204,11 @@ def build_parser() -> argparse.ArgumentParser:
     gn.add_argument("--ane-variant", choices=("auto", "fp16", "w8"), default="fp16", action=_ExplicitSetAction)
     gn.add_argument("--speculative", action="store_true")
     gn.add_argument("--no-speculative", action="store_true")
+    gn.add_argument(
+        "--session-id",
+        default=None,
+        help="Optional session ID for bounded-LRU SessionSuffixTree reuse & auto Suffix->MTP cascade",
+    )
     gn.add_argument("--enable-thinking", action="store_true", help="Enable Gemma-4 <|channel>thought reasoning output")
     gn.add_argument("--thinking-budget-tokens", type=int, default=None, help="Two-pass Pass-1 thinking token budget")
     gn.add_argument("--answer-max-tokens", type=int, default=None, help="Pass-2 post-channel answer token cap")

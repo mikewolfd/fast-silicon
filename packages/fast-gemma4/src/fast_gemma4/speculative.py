@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+from dataclasses import dataclass
 import queue
 import threading
 import time
@@ -24,6 +25,7 @@ from .ane_pipeline import (
     validate_slot_kv_scales_finite,
 )
 from fast_shared.grammar import gather_topk_stats_mlx, try_sample_topk_row
+from fast_shared.mtp_breaker import MtpCircuitBreaker, recommended_mtp_breaker_config
 from fast_shared.suffix_drafter import SessionSuffixTree
 
 from .grammar import GrammarHelper, sample_unconstrained
@@ -1532,6 +1534,907 @@ def run_decode_session_suffix_b1(
         "total_draft_accepted": total_draft_accepted,
         "max_lq_observed": max_lq_observed,
         "suffix_memory_bytes": drafter.memory_bytes(),
+    }
+
+
+@dataclass(frozen=True)
+class PendingMtpPair:
+    """One deferred `(token_id, prev_hidden, rope_pos)` input for stateful MTP KV catch-up (`fs-306e`)."""
+
+    token_id: int
+    prev_hidden: mx.array
+    rope_pos: int
+
+
+class LazyMtpCatchupTracker:
+    """Bounded lazy batched KV catch-up buffer (`<= 64` tail tokens) for stateful neural MTP drafters (`fs-306e`).
+
+    During `SessionSuffixTree` streaks, accepted `(token_id, prev_hidden, rope_pos)` pairs are queued
+    with `0` MTP forward passes. On a `suffix -> MTP` transition, `flush()` runs ONE batched catch-up
+    pass (truncating stale history beyond `max_pending` and signaling `reset_cache=True`).
+    Note: `Gemma4MtpDrafter` is stateless (attends directly in-place to target KV cache), so its
+    `suffix -> MTP` transition costs `0 ms` with no catch-up buffer required.
+    """
+
+    def __init__(self, *, max_pending: int = 64) -> None:
+        if int(max_pending) <= 0:
+            raise ValueError(f"max_pending must be positive, got {max_pending}")
+        self.max_pending: int = int(max_pending)
+        self.pending_pairs: list[PendingMtpPair] = []
+        self.overflowed: bool = False
+        self.catchup_calls: int = 0
+        self.catchup_tokens: int = 0
+        self.cache_resets: int = 0
+
+    def enqueue(self, token_id: int, prev_hidden: mx.array, rope_pos: int) -> None:
+        """Queue one accepted token + pre-token hidden state without invoking the MTP drafter."""
+        self.pending_pairs.append(PendingMtpPair(int(token_id), prev_hidden, int(rope_pos)))
+        if len(self.pending_pairs) > self.max_pending:
+            del self.pending_pairs[: len(self.pending_pairs) - self.max_pending]
+            self.overflowed = True
+
+    def enqueue_many(
+        self,
+        tokens: Sequence[int],
+        hiddens: Sequence[mx.array],
+        start_pos: int,
+    ) -> None:
+        """Queue a contiguous accepted span starting at `start_pos`."""
+        if len(tokens) != len(hiddens):
+            raise ValueError(f"Mismatched tokens ({len(tokens)}) vs hiddens ({len(hiddens)})")
+        base = int(start_pos)
+        for idx, (tok, h_i) in enumerate(zip(tokens, hiddens)):
+            self.enqueue(int(tok), h_i, base + idx)
+
+    def flush(
+        self,
+        warm_fn: Callable[[list[int], mx.array, list[int], bool], None],
+    ) -> int:
+        """Execute ONE batched catch-up pass for all queued pairs; returns flushed token count."""
+        if not self.pending_pairs:
+            return 0
+        toks = [p.token_id for p in self.pending_pairs]
+        positions = [p.rope_pos for p in self.pending_pairs]
+        h_list = [
+            p.prev_hidden.reshape(1, 1, -1) if p.prev_hidden.ndim != 3 else p.prev_hidden
+            for p in self.pending_pairs
+        ]
+        h_cat = h_list[0] if len(h_list) == 1 else mx.concatenate(h_list, axis=1)
+        need_reset = self.overflowed
+        warm_fn(toks, h_cat, positions, need_reset)
+        n_flushed = len(toks)
+        self.catchup_calls += 1
+        self.catchup_tokens += n_flushed
+        if need_reset:
+            self.cache_resets += 1
+        self.pending_pairs.clear()
+        self.overflowed = False
+        return n_flushed
+
+    def clear(self) -> None:
+        self.pending_pairs.clear()
+        self.overflowed = False
+
+
+class CascadeRouterState:
+    """Cost-calibrated `SessionSuffixTree -> MTP -> L_q=1` per-step route & telemetry controller (`fs-306e`)."""
+
+    def __init__(
+        self,
+        *,
+        hysteresis_k0: int = 1,
+        mtp_breaker: MtpCircuitBreaker | None = None,
+    ) -> None:
+        if int(hysteresis_k0) < 1:
+            raise ValueError(f"hysteresis_k0 must be >= 1, got {hysteresis_k0}")
+        self.hysteresis_k0: int = int(hysteresis_k0)
+        self.mtp_breaker: MtpCircuitBreaker | None = mtp_breaker
+        self.consec_suffix_misses: int = 0
+        self.suffix_verify_calls: int = 0
+        self.mtp_verify_calls: int = 0
+        self.k0_steps: int = 0
+        self.hysteresis_suppressed_steps: int = 0
+        self.suffix_proposed: int = 0
+        self.suffix_accepted: int = 0
+        self.mtp_proposed: int = 0
+        self.mtp_accepted: int = 0
+        self.transitions_suffix_to_mtp: int = 0
+        self.transitions_mtp_to_suffix: int = 0
+        self._last_spec_route: str | None = None
+
+    def choose_route(
+        self,
+        suffix_drafts: Sequence[int],
+        *,
+        has_mtp: bool,
+        seed_valid: bool,
+        safe_k_mtp: int,
+    ) -> str:
+        """Select `'suffix'`, `'mtp'`, or `'k0'` using cost-calibrated hysteresis + circuit breaker."""
+        if suffix_drafts:
+            if self._last_spec_route == "mtp":
+                self.transitions_mtp_to_suffix += 1
+            self._last_spec_route = "suffix"
+            self.consec_suffix_misses = 0
+            return "suffix"
+
+        self.consec_suffix_misses += 1
+        if not has_mtp or not seed_valid or int(safe_k_mtp) <= 0:
+            self.k0_steps += 1
+            return "k0"
+        if self.mtp_breaker is not None and self.mtp_breaker.tripped:
+            self.k0_steps += 1
+            return "k0"
+        if self.consec_suffix_misses < self.hysteresis_k0:
+            self.hysteresis_suppressed_steps += 1
+            self.k0_steps += 1
+            return "k0"
+
+        if self._last_spec_route == "suffix":
+            self.transitions_suffix_to_mtp += 1
+        self._last_spec_route = "mtp"
+        return "mtp"
+
+    def record_suffix(self, n_proposed: int, n_accepted: int, drafter: SessionSuffixTree | None = None) -> None:
+        self.suffix_verify_calls += 1
+        self.suffix_proposed += int(n_proposed)
+        self.suffix_accepted += int(n_accepted)
+        if drafter is not None:
+            drafter.record_outcome(int(n_proposed), int(n_accepted))
+
+    def record_mtp(self, n_proposed: int, n_accepted: int) -> None:
+        self.mtp_verify_calls += 1
+        self.mtp_proposed += int(n_proposed)
+        self.mtp_accepted += int(n_accepted)
+        if self.mtp_breaker is not None:
+            self.mtp_breaker.observe(int(n_proposed), int(n_accepted))
+
+
+def run_decode_suffix_mtp_cascade_b1(
+    model: FastGemma4Model,
+    stop_token_ids: frozenset[int],
+    grammar: GrammarHelper | Any | None,
+    init_x: mx.array,
+    init_am: mx.array | None,
+    init_off: mx.array,
+    cache: dict[str, Any],
+    prompt_ids: Sequence[int],
+    *,
+    suffix_drafter: SessionSuffixTree | None = None,
+    mtp_drafter: Any | None = None,
+    max_tokens: int = 512,
+    max_verify_tokens: int = 8,
+    mtp_draft_k: int | None = None,
+    constrained_top_m: int = 16,
+    hysteresis_k0: int | None = None,
+    enable_ff_jump: bool = True,
+    preserve_session: bool = False,
+    enable_mtp_breaker: bool = True,
+    mtp_breaker: MtpCircuitBreaker | None = None,
+    apple10_nax: bool | None = None,
+    repeat_4gram_breaker: bool | None = None,
+    decode_fn: Callable[[Sequence[int]], str] | None = None,
+    catchup_tracker: LazyMtpCatchupTracker | None = None,
+    mtp_catchup_fn: Callable[[list[int], mx.array, list[int], bool], None] | None = None,
+) -> dict[str, Any]:
+    """Exact `B == 1` dense Gemma-4 cascade: `0 ms SessionSuffixTree -> stateless Gemma4MtpDrafter -> L_q=1` (`fs-306e`).
+
+    Enforces `L_q <= 8` (`max_draft_k <= 7`, single-pass exact QMV) and SWA ring-wrap safety
+    (`swa_ring_cap >= window_size + max_draft_k`, `1024` for Gemma-4 `window_size=512`), delivering
+    `100%` SHA-256 bit-exact greedy parity with `L_q = 1` vanilla decode across unconstrained prose,
+    code-edit/QA sessions, `llguidance` JSON grammar + FF jump, and `repeat_4gram_breaker`.
+    """
+    if int(cache.get("batch_size", 1)) != 1:
+        raise ValueError(f"run_decode_suffix_mtp_cascade_b1 requires batch_size==1, got {cache.get('batch_size')}")
+    if bool(getattr(model, "enable_moe", False)):
+        raise ValueError("run_decode_suffix_mtp_cascade_b1 is strictly gated to dense non-MoE models")
+
+    from .mtp_drafter import _ConstrainedMtpWalker, recommended_mtp_draft_k
+
+    t_dec0 = time.perf_counter()
+    new_to_old = model.new_to_old
+    old_to_new = getattr(model, "old_to_new", None)
+    vocab_size = int(getattr(model, "vocab_size", len(new_to_old)))
+    if mtp_drafter is not None:
+        vocab_size = max(vocab_size, int(getattr(mtp_drafter, "vocab_size", 0)))
+    max_verify = max(2, min(int(max_verify_tokens), 8))
+    max_draft_k = max_verify - 1
+
+    eff_mtp_k = (
+        max(1, min(int(mtp_draft_k), max_draft_k))
+        if mtp_draft_k is not None
+        else min(
+            max_draft_k,
+            recommended_mtp_draft_k(1, has_grammar=(grammar is not None), apple10_nax=apple10_nax),
+        )
+    )
+    eff_hysteresis = (
+        int(hysteresis_k0)
+        if hysteresis_k0 is not None
+        else (2 if (catchup_tracker is not None and mtp_catchup_fn is not None) else 1)
+    )
+
+    eff_breaker: MtpCircuitBreaker | None = None
+    if mtp_drafter is not None and enable_mtp_breaker:
+        if mtp_breaker is not None:
+            eff_breaker = mtp_breaker
+        elif hasattr(mtp_drafter, "make_circuit_breaker"):
+            eff_breaker = mtp_drafter.make_circuit_breaker(
+                has_grammar=(grammar is not None),
+                single_submission=(grammar is None),
+                apple10_nax=apple10_nax,
+            )
+        else:
+            eff_breaker = MtpCircuitBreaker(
+                recommended_mtp_breaker_config(
+                    has_grammar=(grammar is not None),
+                    single_submission=(grammar is None),
+                    apple10_nax=apple10_nax,
+                )
+            )
+
+    router = CascadeRouterState(hysteresis_k0=eff_hysteresis, mtp_breaker=eff_breaker)
+
+    eff_repeat_breaker = _REPEAT_4GRAM_BREAKER_DEFAULT if repeat_4gram_breaker is None else bool(repeat_4gram_breaker)
+    eff_decode_fn = (
+        _resolve_loop_decode_fn(decode_fn, model=model, grammar=grammar) if eff_repeat_breaker else None
+    )
+
+    matcher = grammar.new_matcher() if grammar is not None else None
+    slot_idx = mx.array([0], dtype=mx.int32)
+    off_cur = init_off.reshape(1).astype(mx.int32)
+
+    l_sys = int(cache.get("l_sys", 0))
+    swa_cap = int(cache.get("swa_cap", 0))
+    if swa_cap <= 0 and cache.get("layers"):
+        swa_layers = getattr(model, "swa_layers", None) or [0]
+        swa_cap = int(cache["layers"][swa_layers[0]]["cap"])
+    win_size = int(getattr(model, "window_size", 512))
+    full_cap = int(cache.get("full_cap", 0))
+    if full_cap <= 0 and cache.get("layers"):
+        full_layers = getattr(model, "full_layers", None) or [len(cache["layers"]) - 1]
+        full_cap = int(cache["layers"][full_layers[0]]["cap"])
+
+    def _safe_extra_k(cur_off_int: int, req_k: int) -> int:
+        if req_k <= 0:
+            return 0
+        k_lim = min(int(req_k), max_draft_k)
+        if full_cap > 0:
+            priv_cur = max(0, cur_off_int - l_sys)
+            rem_full = full_cap - priv_cur - 1
+            if rem_full <= 0:
+                return 0
+            k_lim = min(k_lim, rem_full)
+        if swa_cap > 0 and swa_cap < win_size + k_lim:
+            priv_cur = max(0, cur_off_int - l_sys)
+            if priv_cur + 1 + k_lim > swa_cap:
+                safe_wrap = max(0, swa_cap - win_size)
+                safe_prewrap = max(0, swa_cap - priv_cur - 1)
+                k_lim = min(k_lim, max(safe_wrap, safe_prewrap))
+        return max(0, k_lim)
+
+    # Evaluate initial argmax & offset once (zero per-step .item() syncs on off_cur afterwards).
+    init_x_row: mx.array | None = None
+    init_lg_mx: mx.array | None = None
+    if init_am is None:
+        if init_x.ndim == 3 and int(init_x.shape[-1]) == len(new_to_old):
+            init_lg_mx = init_x[0, 0]
+            am0_mx = mx.argmax(init_lg_mx, axis=-1).astype(mx.int32)
+            has_nan0 = mx.any(mx.isnan(init_lg_mx))
+            mx.eval(am0_mx, has_nan0, off_cur)
+            if bool(has_nan0.item()):
+                raise FloatingPointError("NaN logits detected in run_decode_suffix_mtp_cascade_b1 init")
+            am0_val = int(am0_mx.item())
+        else:
+            init_x_row = init_x[0, 0]
+            lg0_mx = model._apply_lm_head(init_x_row.reshape(1, 1, -1), apply_softcap=True)[0, 0]
+            init_lg_mx = lg0_mx
+            am0_mx = mx.argmax(lg0_mx, axis=-1).astype(mx.int32)
+            has_nan0 = mx.any(mx.isnan(lg0_mx))
+            mx.eval(am0_mx, has_nan0, off_cur, init_x_row)
+            if bool(has_nan0.item()):
+                raise FloatingPointError("NaN logits detected in run_decode_suffix_mtp_cascade_b1 init")
+            am0_val = int(am0_mx.item())
+    else:
+        init_x_row = init_x[0, 0] if init_x.ndim == 3 else init_x[0]
+        mx.eval(init_am, off_cur, init_x_row)
+        am0_val = int(init_am[0].item())
+        if am0_val < 0:
+            raise FloatingPointError("NaN logits detected in run_decode_suffix_mtp_cascade_b1 init_am")
+    if init_x_row is None and cache.get("_last_x_in") is not None:
+        lx = cache["_last_x_in"]
+        init_x_row = lx[0, 0] if lx.ndim == 3 else lx[0]
+    off_int = int(off_cur[0].item())
+
+    ctx: list[int] = [int(t) for t in prompt_ids]
+    if suffix_drafter is not None:
+        suffix_drafter.begin_request(ctx)
+    synced_len = len(ctx)
+
+    # Prompt n-gram tables for `_ConstrainedMtpWalker` when constrained MTP runs.
+    prompt_t3: dict[tuple[int, int, int], list[int]] = {}
+    prompt_t2: dict[tuple[int, int], list[int]] = {}
+    n_indexed_walker = len(ctx)
+    if grammar is not None and mtp_drafter is not None:
+        prompt_t3, prompt_t2 = _seed_tables([ctx])[0]
+
+    def _append_ctx_tok(tok: int) -> None:
+        nonlocal n_indexed_walker
+        ctx.append(tok)
+        if grammar is not None and mtp_drafter is not None:
+            n_indexed_walker = _update_ngrams_from_tail(prompt_t3, prompt_t2, ctx, n_indexed_walker)
+
+    def _append_ctx_toks(toks: Sequence[int]) -> None:
+        nonlocal n_indexed_walker
+        if not toks:
+            return
+        ctx.extend(toks)
+        if grammar is not None and mtp_drafter is not None:
+            n_indexed_walker = _update_ngrams_from_tail(prompt_t3, prompt_t2, ctx, n_indexed_walker)
+
+    gen_toks: list[int] = []
+    queue: collections.deque[int] = collections.deque()
+    done = bool(max_tokens <= 0)
+    verify_steps = 1
+    ff_skipped = 0
+    ff_jump_steps = 0
+    ff_jump_tokens = 0
+    mask_fallbacks = 0
+    max_lq_observed = 1
+    seed_h: mx.array | None = init_x_row[None, :] if init_x_row is not None else None
+    seed_valid: bool = False
+
+    def _compute_row_logits_1d(x_row_1d: mx.array | None, precomputed_lg_mx: mx.array | None = None) -> np.ndarray:
+        if precomputed_lg_mx is not None:
+            lg_f32 = precomputed_lg_mx.reshape(-1).astype(mx.float32)  # guard: allow-fp32 (lazy fallback D2H)
+        else:
+            assert x_row_1d is not None
+            lg_1 = model._apply_lm_head(x_row_1d.reshape(1, 1, -1), apply_softcap=True)
+            lg_f32 = lg_1.reshape(-1).astype(mx.float32)  # guard: allow-fp32 (lazy fallback D2H)
+        mx.eval(lg_f32)  # guard: allow-eval (rare grammar/repeat-breaker fallback logits)
+        return np.asarray(lg_f32, dtype=np.float32)
+
+    def _row_repeat_penalties() -> dict[int, float]:
+        if not eff_repeat_breaker:
+            return {}
+        return _repeated_4gram_penalties(
+            gen_toks,
+            window=_REPEAT_4GRAM_WINDOW,
+            min_prior_hits=_REPEAT_4GRAM_MIN_HITS_CONSTRAINED if grammar is not None else _REPEAT_4GRAM_MIN_HITS,
+            base_penalty=_REPEAT_4GRAM_PENALTY,
+            stop_token_ids=stop_token_ids,
+            decode_fn=eff_decode_fn,
+        )
+
+    def _resolve_pred_token(
+        x_row_1d: mx.array | None,
+        am_j: int,
+        precomputed_lg_mx: mx.array | None = None,
+    ) -> int:
+        nonlocal mask_fallbacks
+        cand = int(new_to_old[am_j])
+        pen = _row_repeat_penalties() if (grammar is not None or cand not in stop_token_ids) else {}
+        if grammar is None:
+            if pen and cand in pen:
+                row_lg = _compute_row_logits_1d(x_row_1d, precomputed_lg_mx)
+                _, pen_am_j = _apply_repeat_penalties_row(row_lg, pen, old_to_new)
+                return int(new_to_old[pen_am_j])
+            return cand
+
+        assert matcher is not None
+        if (not (pen and cand in pen)) and matcher.validate_tokens([cand]):
+            return cand
+        row_lg = _compute_row_logits_1d(x_row_1d, precomputed_lg_mx)
+        eff_am_j = am_j
+        if pen:
+            row_lg, eff_am_j = _apply_repeat_penalties_row(row_lg, pen, old_to_new)
+        t_orig, fell = _pick_valid_token_safe(grammar, model, matcher, row_lg, eff_am_j, x_row_mx=x_row_1d)
+        if fell:
+            mask_fallbacks += 1
+        return int(t_orig)
+
+    def _sample_single(
+        x_row_1d: mx.array | None,
+        am_j: int,
+        precomputed_lg_mx: mx.array | None = None,
+    ) -> None:
+        nonlocal done, ff_skipped, seed_h, seed_valid
+        pred = _resolve_pred_token(x_row_1d, am_j, precomputed_lg_mx)
+        if grammar is None:
+            if pred in stop_token_ids:
+                done = True
+                queue.clear()
+                seed_valid = False
+                return
+            gen_toks.append(pred)
+            _append_ctx_tok(pred)
+            if len(gen_toks) >= max_tokens:
+                done = True
+                queue.clear()
+                seed_valid = False
+                return
+            queue.append(pred)
+            if x_row_1d is not None:
+                seed_h = x_row_1d.reshape(1, -1)
+                seed_valid = True
+            else:
+                seed_valid = False
+            return
+
+        assert matcher is not None
+        matcher.consume_token(pred)
+        gen_toks.append(pred)
+        _append_ctx_tok(pred)
+        if matcher.is_stopped() and matcher.is_accepting():
+            done = True
+            queue.clear()
+            seed_valid = False
+            return
+        queue.append(pred)
+        ff = matcher.compute_ff_tokens()
+        if ff:
+            matcher.consume_tokens(ff)
+            gen_toks.extend(ff)
+            _append_ctx_toks(ff)
+            ff_skipped += len(ff)
+            if (matcher.is_stopped() and matcher.is_accepting()) or len(gen_toks) >= max_tokens:
+                done = True
+                queue.clear()
+                seed_valid = False
+                return
+            queue.extend(ff)
+        if len(gen_toks) >= max_tokens:
+            done = True
+            queue.clear()
+            seed_valid = False
+            return
+        if len(queue) == 1 and x_row_1d is not None:
+            seed_h = x_row_1d.reshape(1, -1)
+            seed_valid = True
+        else:
+            seed_valid = False
+
+    def _verify_and_accept_sequence(
+        verify_seq: list[int],
+        x_t: mx.array,
+        am_list: list[int],
+        *,
+        prev_seed_h: mx.array | None,
+        prev_off_int: int,
+        is_suffix_route: bool,
+    ) -> int:
+        """Exact root-to-leaf verification over `verify_seq = [root] + drafts`, returning `n_draft_acc`."""
+        nonlocal done, ff_skipped, seed_h, seed_valid
+        n_draft_acc = 0
+        last_seed_col = 0
+        pos = 0
+        seq_len = len(verify_seq)
+        while pos < seq_len:
+            pred_orig = _resolve_pred_token(x_t[0, pos], am_list[pos])
+            if grammar is None:
+                if pred_orig in stop_token_ids:
+                    done = True
+                    queue.clear()
+                    seed_valid = False
+                    last_seed_col = pos
+                    break
+                gen_toks.append(pred_orig)
+                _append_ctx_tok(pred_orig)
+                matched_next = (pos + 1 < seq_len) and (int(verify_seq[pos + 1]) == pred_orig)
+                if matched_next:
+                    n_draft_acc += 1
+                    if len(gen_toks) >= max_tokens:
+                        done = True
+                        queue.clear()
+                        seed_valid = False
+                        last_seed_col = pos + 1
+                        break
+                    pos += 1
+                    continue
+                if len(gen_toks) >= max_tokens:
+                    done = True
+                    queue.clear()
+                    seed_valid = False
+                else:
+                    queue.append(pred_orig)
+                    seed_h = x_t[0, pos : pos + 1, :]
+                    seed_valid = True
+                last_seed_col = pos
+                break
+
+            assert matcher is not None
+            matcher.consume_token(pred_orig)
+            gen_toks.append(pred_orig)
+            _append_ctx_tok(pred_orig)
+            matched_next = (pos + 1 < seq_len) and (int(verify_seq[pos + 1]) == pred_orig)
+            if matcher.is_stopped() and matcher.is_accepting():
+                if matched_next:
+                    n_draft_acc += 1
+                done = True
+                queue.clear()
+                seed_valid = False
+                last_seed_col = pos
+                break
+            ff = matcher.compute_ff_tokens()
+            if ff:
+                matcher.consume_tokens(ff)
+                gen_toks.extend(ff)
+                _append_ctx_toks(ff)
+                ff_skipped += len(ff)
+                if matched_next:
+                    n_draft_acc += 1
+                    n_ff_in_dr = 0
+                    rem_ver = seq_len - (pos + 2)
+                    while (
+                        n_ff_in_dr < len(ff)
+                        and n_ff_in_dr < rem_ver
+                        and int(verify_seq[pos + 2 + n_ff_in_dr]) == int(ff[n_ff_in_dr])
+                    ):
+                        n_ff_in_dr += 1
+                    n_draft_acc += n_ff_in_dr
+                    if (matcher.is_stopped() and matcher.is_accepting()) or len(gen_toks) >= max_tokens:
+                        done = True
+                        queue.clear()
+                        seed_valid = False
+                        last_seed_col = pos + 1 + n_ff_in_dr
+                        break
+                    ff_rem = ff[n_ff_in_dr:]
+                    if not ff_rem:
+                        pos = pos + 1 + n_ff_in_dr
+                        continue
+                    queue.extend(ff_rem)
+                    last_seed_col = pos + 1 + n_ff_in_dr
+                    if len(queue) == 1 and last_seed_col < int(x_t.shape[1]):
+                        seed_h = x_t[0, last_seed_col : last_seed_col + 1, :]
+                        seed_valid = True
+                    else:
+                        seed_valid = False
+                    break
+                if (matcher.is_stopped() and matcher.is_accepting()) or len(gen_toks) >= max_tokens:
+                    done = True
+                    queue.clear()
+                    seed_valid = False
+                else:
+                    queue.append(pred_orig)
+                    queue.extend(ff)
+                    seed_valid = False
+                last_seed_col = pos
+                break
+            if matched_next:
+                n_draft_acc += 1
+                if len(gen_toks) >= max_tokens:
+                    done = True
+                    queue.clear()
+                    seed_valid = False
+                    last_seed_col = pos + 1
+                    break
+                pos += 1
+                continue
+            if len(gen_toks) >= max_tokens:
+                done = True
+                queue.clear()
+                seed_valid = False
+            else:
+                queue.append(pred_orig)
+                seed_h = x_t[0, pos : pos + 1, :]
+                seed_valid = True
+            last_seed_col = pos
+            break
+
+        # For stateful MTP catch-up tracker: queue accepted target `(tok, prev_h, pos)` pairs
+        # with ZERO MTP passes during suffix streaks (flushed lazily in 1 batched pass on MTP entry).
+        if catchup_tracker is not None and prev_seed_h is not None:
+            adv_toks = verify_seq[: 1 + n_draft_acc]
+            h_pairs = [prev_seed_h.reshape(1, 1, -1)] + [
+                x_t[0 : 1, k - 1 : k, :] for k in range(1, 1 + n_draft_acc)
+            ]
+            catchup_tracker.enqueue_many(adv_toks, h_pairs, start_pos=prev_off_int - 1)
+        _ = last_seed_col, is_suffix_route
+        return n_draft_acc
+
+    if not done:
+        _sample_single(init_x_row, am0_val, init_lg_mx)
+
+    while not done and queue:
+        # Branch A: Forced llguidance span (`len(queue) > 1`) via `keep_from_col` FF jump
+        if len(queue) > 1:
+            span = list(queue)
+            queue.clear()
+            pos_sp = 0
+            while pos_sp < len(span):
+                max_chunk = (1 + _safe_extra_k(off_int, max_draft_k)) if enable_ff_jump else 1
+                chunk = span[pos_sp : pos_sp + max(1, max_chunk)]
+                pos_sp += len(chunk)
+                is_last_chunk = pos_sp >= len(span)
+                k_c = len(chunk)
+                if k_c == 1:
+                    prev_h_ff = seed_h
+                    prev_off_ff = off_int
+                    x_s, am_s = model.forward_decode_step_slot(
+                        mx.array([chunk], dtype=mx.int32),
+                        cache,
+                        off_cur,
+                        slot_idx,
+                        n_keep=1,
+                        return_logits=False,
+                    )
+                    off_int += 1
+                    off_cur = off_cur + 1
+                    verify_steps += 1
+                    if catchup_tracker is not None and prev_h_ff is not None:
+                        catchup_tracker.enqueue(chunk[0], prev_h_ff, prev_off_ff - 1)
+                    if is_last_chunk:
+                        mx.eval(am_s, x_s)  # guard: allow-eval (B=1 forced token chunk argmax D2H)
+                        am_val = int(am_s[0].item())
+                        if am_val < 0:
+                            raise FloatingPointError("NaN logits detected in run_decode_suffix_mtp_cascade_b1 ff step")
+                        _sample_single(x_s[0, 0], am_val)
+                    else:
+                        seed_h = x_s[0, 0:1, :]
+                else:
+                    max_lq_observed = max(max_lq_observed, k_c)
+                    keep_c = 0 if (catchup_tracker is not None and mtp_catchup_fn is not None) else (k_c - 1)
+                    prev_h_ff = seed_h
+                    prev_off_ff = off_int
+                    x_s, am_s = model.forward_verify_mtp_slot(
+                        mx.array([chunk], dtype=mx.int32),
+                        cache,
+                        off_cur,
+                        slot_idx,
+                        return_logits=False,
+                        keep_from_col=keep_c,
+                    )
+                    off_int += k_c
+                    off_cur = off_cur + k_c
+                    verify_steps += 1
+                    ff_jump_steps += 1
+                    ff_jump_tokens += k_c
+                    if catchup_tracker is not None and prev_h_ff is not None and keep_c == 0:
+                        h_pairs = [prev_h_ff.reshape(1, 1, -1)] + [
+                            x_s[0 : 1, j - 1 : j, :] for j in range(1, k_c)
+                        ]
+                        catchup_tracker.enqueue_many(chunk, h_pairs, start_pos=prev_off_ff - 1)
+                    if is_last_chunk:
+                        mx.eval(am_s, x_s)  # guard: allow-eval (B=1 keep_from_col FF jump argmax D2H)
+                        last_col = int(x_s.shape[1]) - 1
+                        am_val = int(am_s[0, last_col].item())
+                        if am_val < 0:
+                            raise FloatingPointError("NaN logits detected in run_decode_suffix_mtp_cascade_b1 ff jump")
+                        _sample_single(x_s[0, last_col], am_val)
+                    else:
+                        seed_h = x_s[0, -1:, :]
+            continue
+
+        # Branch B: Single root token -> 1) Zero-cost SessionSuffixTree, 2) Neural MTP, 3) L_q=1
+        root_tok = queue.popleft()
+        safe_k = _safe_extra_k(off_int, max_draft_k)
+        suffix_drafts: list[int] = []
+        if suffix_drafter is not None and safe_k > 0:
+            cand = suffix_drafter.draft_tree(
+                ctx,
+                budget=1 + safe_k,
+                matcher=matcher,
+                stop_token_ids=stop_token_ids,
+                json_gram=grammar,
+                vocab_size=vocab_size,
+                new_to_old=new_to_old,
+                old_to_new=old_to_new,
+                strict_ff_boundary=False,
+                linear_only=True,
+            )
+            synced_len = len(ctx)
+            if cand.size > 1:
+                suffix_drafts = [int(t) for t in cand.tokens[1:]]
+
+        safe_k_mtp = min(eff_mtp_k, safe_k)
+        route = router.choose_route(
+            suffix_drafts,
+            has_mtp=(mtp_drafter is not None),
+            seed_valid=(seed_valid and seed_h is not None),
+            safe_k_mtp=safe_k_mtp,
+        )
+
+        # Route 1: Zero-Cost Suffix Linear Verify (`0 ms` draft compute, up to `L_q <= 8`)
+        if route == "suffix":
+            n_prop = len(suffix_drafts)
+            verify_seq = [root_tok] + suffix_drafts
+            max_lq_observed = max(max_lq_observed, len(verify_seq))
+            prev_h = seed_h
+            prev_off = off_int
+            x_t, am_t = model.forward_verify_mtp_slot(
+                mx.array([verify_seq], dtype=mx.int32),
+                cache,
+                off_cur,
+                slot_idx,
+                return_logits=False,
+            )
+            mx.eval(am_t, x_t)  # guard: allow-eval (B=1 suffix linear verify D2H)
+            am_list = [int(v) for v in am_t[0].tolist()]
+            if any(v < 0 for v in am_list):
+                raise FloatingPointError("NaN logits detected in run_decode_suffix_mtp_cascade_b1 suffix verify")
+            verify_steps += 1
+            n_draft_acc = _verify_and_accept_sequence(
+                verify_seq,
+                x_t,
+                am_list,
+                prev_seed_h=prev_h,
+                prev_off_int=prev_off,
+                is_suffix_route=True,
+            )
+            adv = 1 + n_draft_acc
+            off_int += adv
+            off_cur = off_cur + adv
+            router.record_suffix(n_prop, n_draft_acc, suffix_drafter)
+            continue
+
+        # Route 2: Neural MTP Draft -> Verify (`0 ms` catch-up on stateless Gemma-4; 1 batched pass if stateful!)
+        if route == "mtp":
+            assert mtp_drafter is not None and seed_h is not None
+            if catchup_tracker is not None and mtp_catchup_fn is not None and catchup_tracker.pending_pairs:
+                catchup_tracker.flush(mtp_catchup_fn)
+
+            anchor_mx = mx.array([[root_tok]], dtype=mx.int32)
+            prev_h = seed_h
+            prev_off = off_int
+
+            if grammar is None:
+                # Fused single-submission draft_k + forward_verify_mtp_slot (zero extra sync vs mtp_only).
+                drafts_mx = mtp_drafter.draft_k(
+                    anchor_mx,
+                    seed_h,
+                    cache,
+                    off_cur,
+                    safe_k_mtp,
+                    slot_idx=slot_idx,
+                )
+                verify_toks_mx = mx.concatenate([anchor_mx, drafts_mx], axis=1)
+                max_lq_observed = max(max_lq_observed, 1 + safe_k_mtp)
+                x_t, am_t = model.forward_verify_mtp_slot(
+                    verify_toks_mx,
+                    cache,
+                    off_cur,
+                    slot_idx,
+                    return_logits=False,
+                )
+                mx.eval(drafts_mx, am_t, x_t)  # guard: allow-eval (fused MTP draft+verify single submission)
+                draft_list = [int(t) for t in drafts_mx[0].tolist()]
+                am_list = [int(v) for v in am_t[0].tolist()]
+                if any(v < 0 for v in am_list):
+                    raise FloatingPointError("NaN logits detected in run_decode_suffix_mtp_cascade_b1 unconstrained MTP")
+                verify_steps += 1
+                verify_seq = [root_tok] + draft_list
+                n_draft_acc = _verify_and_accept_sequence(
+                    verify_seq,
+                    x_t,
+                    am_list,
+                    prev_seed_h=prev_h,
+                    prev_off_int=prev_off,
+                    is_suffix_route=False,
+                )
+                adv = 1 + n_draft_acc
+                off_int += adv
+                off_cur = off_cur + adv
+                router.record_mtp(len(draft_list), n_draft_acc)
+                continue
+
+            # Constrained grammar MTP path: top-M neural candidates + `_ConstrainedMtpWalker` DFS
+            assert matcher is not None
+            mtp_cands = mtp_drafter.draft_k_candidates(
+                anchor_mx,
+                seed_h,
+                cache,
+                off_cur,
+                safe_k_mtp,
+                top_m=max(1, int(constrained_top_m)),
+                slot_idx=slot_idx,
+            )
+            mx.eval(mtp_cands)  # guard: allow-eval (constrained MTP top-M candidate readback)
+            walker = _ConstrainedMtpWalker(matcher, vocab_size, stop_token_ids, prompt_t3, prompt_t2)
+            row_dr = walker.build_draft(mtp_cands.tolist()[0][:safe_k_mtp], ctx, safe_k_mtp)
+            if row_dr:
+                verify_seq = [root_tok] + [int(t) for t in row_dr[:safe_k_mtp]]
+                max_lq_observed = max(max_lq_observed, len(verify_seq))
+                x_t, am_t = model.forward_verify_mtp_slot(
+                    mx.array([verify_seq], dtype=mx.int32),
+                    cache,
+                    off_cur,
+                    slot_idx,
+                    return_logits=False,
+                )
+                mx.eval(am_t, x_t)  # guard: allow-eval (constrained MTP verify argmax D2H)
+                am_list = [int(v) for v in am_t[0].tolist()]
+                if any(v < 0 for v in am_list):
+                    raise FloatingPointError("NaN logits detected in run_decode_suffix_mtp_cascade_b1 constrained MTP")
+                verify_steps += 1
+                n_draft_acc = _verify_and_accept_sequence(
+                    verify_seq,
+                    x_t,
+                    am_list,
+                    prev_seed_h=prev_h,
+                    prev_off_int=prev_off,
+                    is_suffix_route=False,
+                )
+                adv = 1 + n_draft_acc
+                off_int += adv
+                off_cur = off_cur + adv
+                router.record_mtp(len(verify_seq) - 1, n_draft_acc)
+                continue
+            router.k0_steps += 1
+
+        # Route 3: Native `L_q = 1` Decode Step (`forward_decode_step_slot`)
+        prev_h = seed_h
+        prev_off = off_int
+        x_s, am_s = model.forward_decode_step_slot(
+            mx.array([[root_tok]], dtype=mx.int32),
+            cache,
+            off_cur,
+            slot_idx,
+            n_keep=1,
+            return_logits=False,
+        )
+        off_int += 1
+        off_cur = off_cur + 1
+        verify_steps += 1
+        if catchup_tracker is not None and prev_h is not None:
+            catchup_tracker.enqueue(root_tok, prev_h, prev_off - 1)
+        mx.eval(am_s, x_s)  # guard: allow-eval (B=1 native L_q=1 step argmax D2H)
+        am_val = int(am_s[0].item())
+        if am_val < 0:
+            raise FloatingPointError("NaN logits detected in run_decode_suffix_mtp_cascade_b1 K=0 step")
+        _sample_single(x_s[0, 0], am_val)
+
+    # Seal unindexed final turn tokens into persistent session ring for Turn N+1.
+    if suffix_drafter is not None and preserve_session and len(ctx) > synced_len:
+        suffix_drafter.commit_tokens(ctx[synced_len:])
+
+    dec_sec = time.perf_counter() - t_dec0
+    upfront_len = len(getattr(grammar, "upfront_ff", ())) if grammar is not None else 0
+    tot_gen = len(gen_toks) + upfront_len
+    valid_schemas = [True if matcher is None else bool(matcher.is_stopped() and matcher.is_accepting())]
+    backend_name = (
+        "suffix_mtp_cascade"
+        if (suffix_drafter is not None and mtp_drafter is not None)
+        else (
+            "session_suffix_linear"
+            if suffix_drafter is not None
+            else ("mtp" if mtp_drafter is not None else "vanilla_b1")
+        )
+    )
+    return {
+        "decode_sec": dec_sec,
+        "gen_toks": [gen_toks],
+        "valid_schemas": valid_schemas,
+        "tot_out_tok": tot_gen,
+        "verify_steps": verify_steps,
+        "acc_tok_per_step": tot_gen / max(verify_steps, 1),
+        "ff_tokens": ff_skipped + upfront_len,
+        "ff_jump_steps": ff_jump_steps,
+        "ff_jump_tokens": ff_jump_tokens,
+        "mask_fallbacks": mask_fallbacks,
+        "decode_tok_s": tot_gen / max(dec_sec, 1e-9),
+        "used_speculative": bool(suffix_drafter is not None or mtp_drafter is not None),
+        "speculative_backend": backend_name,
+        "k0_steps": router.k0_steps,
+        "hysteresis_suppressed_steps": router.hysteresis_suppressed_steps,
+        "suffix_verify_calls": router.suffix_verify_calls,
+        "mtp_verify_calls": router.mtp_verify_calls,
+        "mtp_rounds": router.mtp_verify_calls,
+        "suffix_proposed": router.suffix_proposed,
+        "suffix_accepted": router.suffix_accepted,
+        "mtp_proposed": router.mtp_proposed,
+        "mtp_accepted": router.mtp_accepted,
+        "mtp_accept_rate": router.mtp_accepted / max(router.mtp_proposed, 1),
+        "spec_verify_calls": router.suffix_verify_calls + router.mtp_verify_calls,
+        "total_draft_proposed": router.suffix_proposed + router.mtp_proposed,
+        "total_draft_accepted": router.suffix_accepted + router.mtp_accepted,
+        "transitions_suffix_to_mtp": router.transitions_suffix_to_mtp,
+        "transitions_mtp_to_suffix": router.transitions_mtp_to_suffix,
+        "mtp_breaker_tripped": bool(eff_breaker.tripped) if eff_breaker is not None else False,
+        "catchup_calls": catchup_tracker.catchup_calls if catchup_tracker is not None else 0,
+        "catchup_tokens": catchup_tracker.catchup_tokens if catchup_tracker is not None else 0,
+        "catchup_cache_resets": catchup_tracker.cache_resets if catchup_tracker is not None else 0,
+        "max_lq_observed": max_lq_observed,
+        "suffix_memory_bytes": suffix_drafter.memory_bytes() if suffix_drafter is not None else 0,
     }
 
 

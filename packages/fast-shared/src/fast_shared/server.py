@@ -1356,6 +1356,7 @@ def attach_prefix_disk_store(
     prefix_disk_dir: str | Path | None,
     *,
     prefix_disk_budget_mb: int = 2048,
+    prefix_disk_snapshot_codec: str = "auto",
     model_subdir: str | None = None,
 ) -> list[Any]:
     """Attach optional `PrefixDiskStore` to any `PrefixTree` on `engine_or_adapter` with `disk_store is None`.
@@ -1367,6 +1368,10 @@ def attach_prefix_disk_store(
     budget_mb = int(prefix_disk_budget_mb)
     if budget_mb < 0:
         raise ValueError(f"prefix_disk_budget_mb must be >= 0, got {prefix_disk_budget_mb!r}")
+
+    from .prefix_disk import PrefixDiskStore, resolve_snapshot_codec
+
+    resolve_snapshot_codec(prefix_disk_snapshot_codec)
 
     base_dir = Path(prefix_disk_dir)
     if model_subdir is not None:
@@ -1386,13 +1391,15 @@ def attach_prefix_disk_store(
     if not unattached:
         return []
 
-    from .prefix_disk import PrefixDiskStore
-
     budget_bytes = budget_mb << 20
     created: list[Any] = []
     for idx, tree in enumerate(unattached):
         target_dir = base_dir if len(unattached) == 1 else (base_dir / f"tree_{idx}")
-        store = PrefixDiskStore(target_dir, disk_byte_budget=budget_bytes)
+        store = PrefixDiskStore(
+            target_dir,
+            disk_byte_budget=budget_bytes,
+            snapshot_codec=prefix_disk_snapshot_codec,
+        )
         tree.disk_store = store
         created.append(store)
     if created and getattr(engine, "prefix_disk_store", None) is None:
@@ -2208,6 +2215,7 @@ class OpenAIChatAdapter:
         extra_health: Callable[[Any], dict[str, Any]] | None = None,
         prefix_disk_dir: str | Path | None = None,
         prefix_disk_budget_mb: int = 2048,
+        prefix_disk_snapshot_codec: str = "auto",
         include_agx_telemetry: bool = True,
     ) -> None:
         self.engine = engine
@@ -2218,10 +2226,12 @@ class OpenAIChatAdapter:
         self._extra_health = extra_health
         self.include_agx_telemetry: bool = bool(include_agx_telemetry)
         self._prefix_disk_budget_mb: int = int(prefix_disk_budget_mb)
+        self._prefix_disk_snapshot_codec: str = str(prefix_disk_snapshot_codec)
         self._attached_prefix_disk_stores = attach_prefix_disk_store(
             engine,
             prefix_disk_dir,
             prefix_disk_budget_mb=prefix_disk_budget_mb,
+            prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
         )
         self.batcher = ChatMicroBatcher(engine, coalesce_ms=coalesce_ms, max_batch_size=max_batch_size)
         self.last_stream_stats: dict[str, Any] | None = None
@@ -2865,6 +2875,7 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
         use_wired_limit: bool | None = None,
         prefix_disk_dir: str | Path | None = None,
         prefix_disk_budget_mb: int = 2048,
+        prefix_disk_snapshot_codec: str = "auto",
         include_agx_telemetry: bool = True,
     ) -> None:
         self.embedding_engines = dict(embedding_engines or {})
@@ -2875,6 +2886,7 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
                     obj,
                     prefix_disk_dir,
                     prefix_disk_budget_mb=prefix_disk_budget_mb,
+                    prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
                     model_subdir=mid,
                 )
         handler_cls = make_unified_handler(

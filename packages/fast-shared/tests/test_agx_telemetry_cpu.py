@@ -265,10 +265,10 @@ def test_live_non_sudo_agx_telemetry_smoke_cpu() -> None:
 
     assert agx.has_dual_gfx_asc() in (True, False)
 
-    # Context-manager window smoke + <= 5 ms steady-state overhead gate
+    # Context-manager window smoke + total-SoC J/tok + <= 5 ms steady-state overhead gate
     overheads: list[float] = []
     for _ in range(10):
-        with agx.AgxTelemetryWindow() as win:
+        with agx.AgxTelemetryWindow(include_soc_energy=True, tokens=64) as win:
             time.sleep(0.002)
         m = win.result
         assert m is not None and m["available"] is True
@@ -276,6 +276,12 @@ def test_live_non_sudo_agx_telemetry_smoke_cpu() -> None:
         assert m["spill_events"] is not None and m["spill_events"] >= 0
         assert m["gpu_energy_j"] is not None and m["gpu_energy_j"] >= 0.0
         assert m["recovery_delta"] is not None and m["recovery_delta"] >= 0
+        assert m["gpu_j_per_tok"] is not None and m["gpu_j_per_tok"] >= 0.0
+        if m["soc_energy_j"] is not None:
+            assert m["soc_energy_j"] >= m["gpu_energy_j"]
+            assert m["soc_power_w"] is not None and m["soc_power_w"] >= 0.0
+            assert m["soc_j_per_tok"] is not None and m["soc_j_per_tok"] >= m["gpu_j_per_tok"]
+            assert isinstance(m["soc_energy_components"], list) and len(m["soc_energy_components"]) >= 2
         overheads.append(float(m["sampler_overhead_ms"]))
     overheads.sort()
     assert overheads[len(overheads) // 2] <= 5.0, f"Median sampler overhead > 5 ms: {overheads}"
@@ -795,4 +801,178 @@ def test_roofline_measure_gemm_ceilings_prewarm_and_telemetry_wiring_cpu(
         assert row["gpuph_active_mhz"] == pytest.approx(1578.0)
         assert row["gpu_cltm_clamped_frac"] == 0.0
         assert row["gpu_cltm_clamped"] is False
+
+
+def test_compute_soc_energy_metrics_gpu_vs_total_soc_j_per_tok_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Full GPU + CPU + ANE + DRAM total-SoC rollup avoids double-counting GPU (uses max(agx, pmgr) + gpu_sram)
+    full = agx.compute_soc_energy_metrics(
+        gpu_energy_j=1.2,
+        gpu_pmgr_energy_j=1.0,
+        gpu_sram_energy_j=0.1,
+        cpu_energy_j=2.5,
+        ane_energy_j=0.4,
+        dram_energy_j=0.8,
+        elapsed_s=0.5,
+        tokens=100,
+    )
+    assert full["gpu_energy_j"] == pytest.approx(1.2)
+    assert full["gpu_power_w"] == pytest.approx(2.4)
+    assert full["gpu_j_per_tok"] == pytest.approx(0.012)
+    # 1.2 (max GPU) + 0.1 (GPU SRAM) + 2.5 (CPU) + 0.4 (ANE) + 0.8 (DRAM) = 5.0 J
+    assert full["soc_energy_j"] == pytest.approx(5.0)
+    assert full["soc_power_w"] == pytest.approx(10.0)
+    assert full["soc_j_per_tok"] == pytest.approx(0.05)
+    assert full["soc_energy_j"] >= full["gpu_energy_j"]
+    assert full["soc_j_per_tok"] >= full["gpu_j_per_tok"]
+    assert full["soc_energy_components"] == ["ane", "cpu", "dram", "gpu", "gpu_sram"]
+
+    # 2. GPU-only rails MUST NOT mislabel GPU energy as total-SoC package energy
+    gpu_only = agx.compute_soc_energy_metrics(
+        gpu_energy_j=0.8,
+        gpu_pmgr_energy_j=None,
+        gpu_sram_energy_j=None,
+        cpu_energy_j=None,
+        ane_energy_j=None,
+        dram_energy_j=None,
+        elapsed_s=0.2,
+        tokens=40,
+    )
+    assert gpu_only["gpu_energy_j"] == pytest.approx(0.8)
+    assert gpu_only["gpu_j_per_tok"] == pytest.approx(0.02)
+    assert gpu_only["soc_energy_j"] is None
+    assert gpu_only["soc_power_w"] is None
+    assert gpu_only["soc_j_per_tok"] is None
+
+    # 3. Missing or zero tokens yield None J/tok without ZeroDivisionError
+    no_tok = agx.compute_soc_energy_metrics(
+        gpu_energy_j=1.0,
+        cpu_energy_j=2.0,
+        dram_energy_j=0.5,
+        elapsed_s=0.5,
+        tokens=0,
+    )
+    assert no_tok["gpu_j_per_tok"] is None
+    assert no_tok["soc_j_per_tok"] is None
+    assert no_tok["soc_energy_j"] == pytest.approx(3.5)
+
+    # 4. Graceful None off-macOS with include_soc_energy=True and tokens set
+    monkeypatch.setattr(agx.platform, "system", lambda: "Linux")
+    with agx.AgxTelemetryWindow(include_soc_energy=True, tokens=64) as win_linux:
+        pass
+    assert win_linux.result is None
+
+
+def test_roofline_slc_rotation_dual_engine_and_measure_dram_bw_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_shared import roofline
+
+    # 1. >=3x chip SLC out-of-cache policy across Apple Silicon tiers
+    pol_m4_pro = roofline.resolve_slc_rotation_policy({"brand": "Apple M4 Pro", "gpu_cores": 20, "mem_gb": 48})
+    assert pol_m4_pro["slc_bytes"] == 24 * 1024 * 1024
+    assert pol_m4_pro["min_out_of_cache_mb"] >= 72
+
+    pol_m5_base = roofline.resolve_slc_rotation_policy({"brand": "Apple M5", "gpu_cores": 10, "mem_gb": 24})
+    assert pol_m5_base["slc_bytes"] == 16 * 1024 * 1024
+    assert pol_m5_base["min_out_of_cache_mb"] >= 48
+
+    pol_m4_max = roofline.resolve_slc_rotation_policy({"brand": "Apple M4 Max", "gpu_cores": 40, "mem_gb": 128})
+    assert pol_m4_max["slc_bytes"] == 48 * 1024 * 1024
+    assert pol_m4_max["min_out_of_cache_mb"] >= 144
+
+    # 2. Multi-buffer rotation defeats single-buffer SLC mirages and ensures an out-of-cache size is probed
+    plan = roofline.plan_dram_bw_probe_sizes([16], min_out_of_cache_mb=72, enforce_slc_rotation=True)
+    assert len(plan) == 2
+    assert plan[0]["mb"] == 16 and plan[0]["rotation_slots"] == 5 and plan[0]["working_set_mb"] == 80
+    assert plan[0]["exceeds_3x_slc"] is True
+    assert plan[1]["mb"] == 72 and plan[1]["rotation_slots"] == 1 and plan[1]["working_set_mb"] == 72
+
+    # 3. Distinct GPU unified-DRAM vs ANE dual-ridge roofline descriptors
+    eng = roofline.build_engine_rooflines(
+        {"brand": "Apple M4 Pro", "gpu_cores": 20, "gpu_family": "Apple9", "ane_cores": 16, "ane_arch": "H16G", "mem_gb": 48}
+    )
+    assert eng["gpu"]["engine"] == "gpu"
+    assert eng["gpu"]["roofline_domain"] == "gpu_unified_dram"
+    assert eng["gpu"]["min_out_of_cache_mb"] >= 72
+    assert eng["ane"]["engine"] == "ane"
+    assert eng["ane"]["roofline_domain"] == "ane_dual_ridge"
+    assert eng["ane"]["ridge_model"] == "dual_ridge_activation_vs_weight_stream"
+    assert eng["ane"]["available"] is True and eng["ane"]["ane_cores"] == 16
+
+    # 4. Mocked pure-CPU `measure_dram_bw`: >=15 ms DVFS prewarm, >=3x SLC rotation, AGX SoC telemetry, BW sanity gate
+    import mlx.core as mx
+
+    prewarm_calls: list[float] = []
+    alloc_counts: list[int] = []
+
+    class _FakeWin:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def start(self) -> _FakeWin:
+            return self
+
+        def stop(self) -> dict[str, Any]:
+            return {
+                "available": True,
+                "active_mhz": 1578.0,
+                "peak_mhz": 1578.0,
+                "active_mhz_pct_of_peak": 100.0,
+                "cltm_clamped": False,
+                "recovery_delta": 0,
+                "gpu_energy_j": 0.25,
+                "soc_energy_j": 0.60,
+                "soc_energy_components": ["ane", "cpu", "dram", "gpu"],
+                "sampler_overhead_ms": 3.4,
+            }
+
+    def _fake_ones(shape: Any, dtype: Any = None) -> tuple[Any, Any]:
+        alloc_counts.append(len(shape) if isinstance(shape, tuple) else 1)
+        return (shape, dtype)
+
+    def _fake_kernel(**_kw: Any) -> Any:
+        def _call(**_ckw: Any) -> list[int]:
+            return [0]
+
+        return _call
+
+    monkeypatch.setattr(roofline, "warm_agx_telemetry", lambda: True)
+    monkeypatch.setattr(roofline, "AgxTelemetryWindow", _FakeWin)
+    monkeypatch.setattr(roofline, "gpu_dvfs_prewarm", lambda dur, **_kw: prewarm_calls.append(float(dur)) or True)
+    monkeypatch.setattr(mx.fast, "metal_kernel", _fake_kernel)
+    monkeypatch.setattr(mx, "ones", _fake_ones)
+    monkeypatch.setattr(mx, "sum", lambda x: x)
+    monkeypatch.setattr(mx, "eval", lambda *args: None)
+    monkeypatch.setattr(mx, "synchronize", lambda: None)
+    monkeypatch.setattr(mx, "clear_cache", lambda: None)
+
+    # Realistic ~230 GB/s read on M4 Pro (273 GB/s nominal): bw_sanity MUST pass
+    bench_ms_realistic = iter([0.075, 0.072, 0.160, 0.340, 0.330, 0.700])
+    monkeypatch.setattr(roofline, "_bench_ms", lambda _fn, **_kw: next(bench_ms_realistic))
+    m4_host = {"brand": "Apple M4 Pro", "gpu_cores": 20, "mem_gb": 48}
+    out_ok = roofline.measure_dram_bw([16, 72], dvfs_prewarm_ms=5.0, host=m4_host)
+    assert out_ok["engine"] == "gpu"
+    assert out_ok["roofline_domain"] == "gpu_unified_dram"
+    assert out_ok["dvfs_prewarm_ms"] == 15.0
+    assert out_ok["dvfs_prewarm_ran"] is True
+    assert len(prewarm_calls) == 2 and all(d == 15.0 for d in prewarm_calls)
+    assert out_ok["rows"][0]["rotation_slots"] == 5
+    assert out_ok["rows"][0]["working_set_mb"] == 80
+    assert out_ok["rows"][1]["rotation_slots"] == 1
+    assert out_ok["bw_sanity"]["ok"] is True
+    assert out_ok["bw_sanity"]["suspect"] is False
+    assert out_ok["agx_telemetry"]["soc_energy_j"] == pytest.approx(0.60)
+    # 5 slots * 2 rings (a_ring + u4_ring) for 16 MiB + 1 slot * 2 rings for 72 MiB = 12 allocations
+    assert len(alloc_counts) == 12
+
+    # Impossible ~750 GB/s on 72 MiB (>1.05x M4 Pro 273 GB/s DRAM peak) MUST trigger SUSPECT_DCE_OR_CACHE_HIT
+    bench_ms_mirage = iter([0.100, 0.100, 0.200])
+    monkeypatch.setattr(roofline, "_bench_ms", lambda _fn, **_kw: next(bench_ms_mirage))
+    out_bad = roofline.measure_dram_bw([72], dvfs_prewarm_ms=15.0, host=m4_host)
+    assert out_bad["bw_sanity"]["suspect"] is True
+    assert out_bad["bw_sanity"]["ok"] is False
+    assert out_bad["rows"][0]["bw_sanity_ok"] is False
+    assert any("SUSPECT_DCE_OR_CACHE_HIT" in w for w in out_bad["bw_sanity"]["warnings"])
 

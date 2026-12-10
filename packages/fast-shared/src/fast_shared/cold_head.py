@@ -298,14 +298,25 @@ class SafeTensorRange:
 class SafeTensorMMap:
     """Read only the safetensors header and requested byte ranges. Positional reads share no cursor."""
 
-    def __init__(self, path: str | Path, *, use_mmap: bool = True) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        use_mmap: bool = True,
+        nocache: bool = False,
+    ) -> None:
         self.path = Path(path)
         self._fd: int | None = os.open(self.path, os.O_RDONLY)
+        self.rdahead_disabled: bool = False
+        self.nocache: bool = False
         if sys.platform == "darwin":
             try:
                 fcntl.fcntl(self._fd, 45, 0)  # F_RDAHEAD = 0 for random row reads
+                self.rdahead_disabled = True
             except OSError:
                 pass
+            if nocache:
+                self.set_nocache(True)
         self._map: mmap.mmap | None = None
         try:
             st = os.fstat(self._fd)
@@ -344,6 +355,18 @@ class SafeTensorMMap:
         if len(data) != size:
             raise OSError("short safetensors read")
         return data
+
+    def set_nocache(self, enabled: bool) -> bool:
+        """Toggle Darwin `F_NOCACHE` on the open descriptor to spare UBC/UMA."""
+        if sys.platform != "darwin" or self._fd is None:
+            self.nocache = False
+            return False
+        try:
+            fcntl.fcntl(self._fd, 48, 1 if enabled else 0)  # F_NOCACHE
+            self.nocache = bool(enabled)
+            return self.nocache
+        except OSError:
+            return False
 
     def map(self) -> "SafeTensorMMap":
         """Use read-only mmap instead of pread for this file."""

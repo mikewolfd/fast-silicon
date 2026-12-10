@@ -7,7 +7,8 @@ All Metal kernel parity, paired-ABBA throughput, and real-model E2E gates run se
 from __future__ import annotations
 
 import math
-from typing import Iterator
+import os
+from typing import Any, Iterator
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -475,5 +476,227 @@ def test_bsep_lut_decoder_dispatch_and_constant_addrspace_guards() -> None:
     assert "fill_lut16_i16_fast_half" in lut_src
     assert "dot_mask_lut16_i16_int" in lut_src
     assert lut_src.count("threadgroup_barrier") == 1
+
+
+def test_bsep_mt_unroll_removed_and_mt_lut_source_guards() -> None:
+    """Guard (`fs-3gia`): `_get_l5_b_sep_mt_kernel` drops spill-prone ch-unroll; MT-LUT covers M=2..4 R4/R5 BF16."""
+    import inspect
+    import fast_shared.l5_metal as l5_mod
+    from fast_shared.l5_metal import (
+        _build_decode_header,
+        _get_l5_b_sep_mt_kernel,
+        _get_l5_b_sep_mt_lut_kernel,
+        _should_use_bsep_mt_lut,
+    )
+
+    # 1. `_get_l5_b_sep_mt_kernel` no longer emits `#pragma unroll` over ch=0..7
+    mt_py_src = inspect.getsource(_get_l5_b_sep_mt_kernel)
+    assert "#pragma unroll" not in mt_py_src
+
+    # 2. Decode header exposes strided 16-entry builder and vectorized short2/short4 dot helpers
+    hdr = _build_decode_header()
+    assert "fill_lut16_i16_strided" in hdr
+    assert "dot_mask_lut16_i16_int2" in hdr
+    assert "dot_mask_lut16_i16_int3" in hdr
+    assert "dot_mask_lut16_i16_int4" in hdr
+
+    # 3. Dispatch matrix preserves NAX, R3, FP16/FP32, explicit dense_bm, non-auto backend, and M not in 2..4
+    for m in (2, 3, 4):
+        for r in (4, 5):
+            assert _should_use_bsep_mt_lut(m, r, mx.bfloat16, eff_backend="simdgroup", backend="auto", dense_bm=None)
+            assert not _should_use_bsep_mt_lut(m, r, mx.bfloat16, eff_backend="nax", backend="auto", dense_bm=None)
+            assert not _should_use_bsep_mt_lut(m, r, mx.bfloat16, eff_backend="simdgroup", backend="simdgroup", dense_bm=None)
+            assert not _should_use_bsep_mt_lut(m, r, mx.bfloat16, eff_backend="simdgroup", backend="auto", dense_bm=16)
+            assert not _should_use_bsep_mt_lut(m, r, mx.float16, eff_backend="simdgroup", backend="auto", dense_bm=None)
+            assert not _should_use_bsep_mt_lut(m, r, mx.float32, eff_backend="simdgroup", backend="auto", dense_bm=None)
+        assert not _should_use_bsep_mt_lut(m, 3, mx.bfloat16, eff_backend="simdgroup", backend="auto", dense_bm=None)
+    for m in (1, 5, 6, 8):
+        assert not _should_use_bsep_mt_lut(m, 4, mx.bfloat16, eff_backend="simdgroup", backend="auto", dense_bm=None)
+
+    # 4. Validation & generated Metal source structure for bm in (2, 3, 4)
+    with pytest.raises(ValueError, match="Unsupported bm"):
+        _get_l5_b_sep_mt_lut_kernel(bm=5, box_bits=4, symmetric=True, use_subgain=True)
+    with pytest.raises(ValueError, match="Unsupported box_bits"):
+        _get_l5_b_sep_mt_lut_kernel(bm=2, box_bits=3, symmetric=True, use_subgain=True)
+
+    captured: dict[int, str] = {}
+    orig_mk = l5_mod.mx.fast.metal_kernel
+
+    def _capture(**kw: Any) -> Any:
+        captured[len(captured)] = str(kw["source"])
+        return object()
+
+    l5_mod._BSEP_MT_LUT_KERNELS.clear()
+    l5_mod.mx.fast.metal_kernel = _capture  # type: ignore[assignment]
+    try:
+        _get_l5_b_sep_mt_lut_kernel(bm=2, box_bits=4, symmetric=True, use_subgain=True, dual_grid=True)
+        _get_l5_b_sep_mt_lut_kernel(bm=3, box_bits=4, symmetric=True, use_subgain=True, dual_grid=True)
+        _get_l5_b_sep_mt_lut_kernel(bm=4, box_bits=5, symmetric=True, use_subgain=True, dual_grid=True)
+    finally:
+        l5_mod.mx.fast.metal_kernel = orig_mk
+        l5_mod._BSEP_MT_LUT_KERNELS.clear()
+
+    assert "threadgroup short2 tg_lut[2][4 * 264];" in captured[0]
+    assert captured[0].count("threadgroup_barrier") == 1
+    assert "dot_mask_lut16_i16_int2" in captured[0]
+    assert "threadgroup short4 tg_lut[1][4 * 264];" in captured[1]
+    assert "dot_mask_lut16_i16_int3" in captured[1]
+    assert "threadgroup short4 tg_lut[1][4 * 264];" in captured[2]
+    assert "dot_mask_lut16_i16_int4" in captured[2]
+
+
+def test_qmm_l5_and_grouped_e1_mt_lut_dispatch_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Apple9 `qmm_l5` and `E=1` `gather_qmm_l5_grouped` route M=2..4 R4/R5 BF16 to MT-LUT cleanly."""
+    import fast_shared.l5_metal as l5_mod
+
+    monkeypatch.setattr(l5_mod, "_metal_active", lambda: True)
+    monkeypatch.setattr(l5_mod, "resolve_l5_grouped_backend", lambda _b, _dt: "simdgroup")
+
+    def _forbid_tiles(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("e8_build_sorted_tiles must NOT run on E=1 M=2..4 MT-LUT bypass!")
+
+    monkeypatch.setattr(l5_mod, "e8_build_sorted_tiles", _forbid_tiles)
+
+    mt_lut_calls: list[tuple[int, int, mx.array]] = []
+    mt_scalar_calls: list[tuple[int, mx.Dtype]] = []
+    mma_calls: list[tuple[int, int]] = []
+
+    def _spy_mt_lut(
+        x_2d: mx.array,
+        fused: mx.array,
+        *,
+        n_dim: int,
+        m_rows: int,
+        box_bits: int,
+        **_kw: Any,
+    ) -> mx.array:
+        mt_lut_calls.append((m_rows, box_bits, fused))
+        return mx.zeros((m_rows, n_dim), dtype=x_2d.dtype)
+
+    def _spy_mt_scalar(**kw: Any) -> Any:
+        def _run(inputs: list[mx.array], **_rkw: Any) -> tuple[mx.array]:
+            mt_scalar_calls.append((int(kw["box_bits"]), inputs[0].dtype))
+            return (mx.zeros((int(inputs[0].shape[0]), 64), dtype=inputs[0].dtype),)
+
+        return _run
+
+    def _spy_mma(_mode: str, bm: int, _bn: int, box_bits: int, *_a: Any, **_kw: Any) -> Any:
+        def _run(inputs: list[mx.array], **_rkw: Any) -> tuple[mx.array]:
+            mma_calls.append((int(inputs[0].shape[0]), int(box_bits)))
+            return (mx.zeros((int(inputs[0].shape[0]), 64), dtype=inputs[0].dtype),)
+
+        return _run
+
+    monkeypatch.setattr(l5_mod, "_run_l5_b_sep_mt_lut", _spy_mt_lut)
+    monkeypatch.setattr(l5_mod, "_get_l5_b_sep_mt_kernel", _spy_mt_scalar)
+    monkeypatch.setattr(l5_mod, "_get_l5_mma_kernel", _spy_mma)
+
+    f3_2d = mx.zeros((64, 8), dtype=mx.uint32)
+    f4_2d = mx.zeros((64, 12), dtype=mx.uint32)
+    f4_3d = mx.zeros((1, 64, 12), dtype=mx.uint32)
+    f5_3d = mx.zeros((1, 64, 16), dtype=mx.uint32)
+
+    # M in {2, 3, 4} x {R4, R5} BF16 -> MT-LUT (zero [0] slice on 3D weights)
+    for m in (2, 3, 4):
+        y4 = qmm_l5(mx.zeros((m, 128), dtype=mx.bfloat16), f4_3d, box_bits=4)
+        assert y4.shape == (m, 64) and mt_lut_calls[-1] == (m, 4, f4_3d)
+        y5 = qmm_l5(mx.zeros((m, 128), dtype=mx.bfloat16), f5_3d, box_bits=5)
+        assert y5.shape == (m, 64) and mt_lut_calls[-1] == (m, 5, f5_3d)
+        y2d = qmm_l5(mx.zeros((m, 128), dtype=mx.bfloat16), f4_2d, box_bits=4)
+        assert y2d.shape == (m, 64) and mt_lut_calls[-1] == (m, 4, f4_2d)
+
+    # gather_qmm_l5_grouped E=1 M=2..4 bypasses tile builder and hits MT-LUT directly
+    for m in (2, 3, 4):
+        yg = gather_qmm_l5_grouped(
+            mx.zeros((m, 128), dtype=mx.bfloat16),
+            f4_3d,
+            None,
+            mx.zeros((m,), dtype=mx.uint32),
+            box_bits=4,
+        )
+        assert yg.shape == (m, 64) and mt_lut_calls[-1] == (m, 4, f4_3d)
+
+    # M=2 R3 BF16 and R4 FP16/FP32 stay on scalar B_sep_mt
+    qmm_l5(mx.zeros((2, 128), dtype=mx.bfloat16), f3_2d, box_bits=3)
+    assert mt_scalar_calls[-1] == (3, mx.bfloat16)
+    qmm_l5(mx.zeros((2, 128), dtype=mx.float16), f4_2d, box_bits=4)
+    assert mt_scalar_calls[-1] == (4, mx.float16)
+    qmm_l5(mx.zeros((2, 128), dtype=mx.float32), f4_2d, box_bits=4)  # guard: allow-fp32
+    assert mt_scalar_calls[-1] == (4, mx.float32)  # guard: allow-fp32
+
+    # M=5, M=8, explicit dense_bm, and explicit backend="simdgroup" route to MMA
+    qmm_l5(mx.zeros((5, 128), dtype=mx.bfloat16), f4_2d, box_bits=4)
+    assert mma_calls[-1] == (5, 4)
+    qmm_l5(mx.zeros((8, 128), dtype=mx.bfloat16), f5_3d, box_bits=5)
+    assert mma_calls[-1] == (8, 5)
+    qmm_l5(mx.zeros((4, 128), dtype=mx.bfloat16), f4_2d, box_bits=4, dense_bm=16)
+    assert mma_calls[-1] == (4, 4)
+    qmm_l5(mx.zeros((2, 128), dtype=mx.bfloat16), f4_2d, box_bits=4, backend="simdgroup")
+    assert mma_calls[-1] == (2, 4)
+
+
+@pytest.mark.skipif(
+    not (
+        (os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1" or os.environ.get("FAST_SILICON_RUN_METAL_PARITY") == "1")
+        and mx.metal.is_available()
+    ),
+    reason="Metal GPU parity runs only when GPU lock or FAST_SILICON_RUN_METAL_PARITY=1 is active",
+)
+def test_bsep_mt_lut_metal_gpu_parity() -> None:
+    """Verify live Metal GPU parity of MT-LUT (`M=2..4`) and unroll-fixed `B_sep_mt` vs CPU FP64 oracle."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        rng = np.random.default_rng(3614)
+        cases = [
+            (1, 64, 2, 4, True, True, True, mx.bfloat16, 0.05, 0.1),
+            (1, 64, 4, 5, True, True, True, mx.bfloat16, 0.05, 0.1),
+            (133, 192, 2, 4, True, True, False, mx.bfloat16, 0.03, 0.1),
+            (133, 192, 2, 4, True, True, True, mx.bfloat16, 0.03, 0.1),
+            (133, 192, 2, 5, True, False, True, mx.bfloat16, 0.03, 0.1),
+            (133, 192, 3, 4, True, True, True, mx.bfloat16, 0.03, 0.1),
+            (133, 192, 3, 5, False, False, False, mx.bfloat16, 0.03, 0.1),
+            (133, 192, 4, 4, True, True, True, mx.bfloat16, 0.03, 0.1),
+            (133, 192, 4, 5, True, True, True, mx.bfloat16, 0.03, 0.1),
+            (133, 192, 2, 3, True, True, False, mx.bfloat16, 0.03, 0.1),
+            (133, 192, 2, 4, True, True, False, mx.float16, 0.03, 0.1),
+            (133, 192, 2, 4, True, True, False, mx.float32, 0.03, 0.1),  # guard: allow-fp32
+            (128, 256, 4, 4, True, True, True, mx.bfloat16, 0.05, 5000.0),
+        ]
+        for n, k, m_rows, r, sym, sub, dg, dt, ws, xs in cases:
+            w_np = (rng.standard_normal((n, k)) * ws).astype(np.float32)
+            fused = quantize_l5_layer_weights(
+                mx.array(w_np, dtype=mx.float32),  # guard: allow-fp32
+                box_bits=r,
+                encoder_mode="fast",
+                input_transform="none",
+                use_subgain=sub,
+                symmetric=sym,
+                dual_grid=dg,
+            )
+            assert isinstance(fused, mx.array)
+            x_mx = mx.array((rng.standard_normal((m_rows, k)) * xs).astype(np.float32), dtype=dt)
+            mx.eval(fused, x_mx)  # guard: allow-eval
+            y_mx = qmm_l5(x_mx, fused, box_bits=r, symmetric=sym, use_subgain=sub, dual_grid=dg)
+            mx.eval(y_mx)  # guard: allow-eval
+            x_f64 = np.asarray(x_mx.astype(mx.float32), dtype=np.float64)  # guard: allow-fp32
+            w_deq = dequantize_l5_fused_g64_np(
+                np.asarray(fused), box_bits=r, symmetric=sym, use_subgain=sub, dual_grid=dg
+            ).astype(np.float64)
+            y_ref = np.asarray(
+                mx.array((x_f64 @ w_deq.T).astype(np.float32), dtype=dt).astype(mx.float32)  # guard: allow-fp32
+            )
+            y_got = np.asarray(y_mx.astype(mx.float32))  # guard: allow-fp32
+            assert int(np.sum(~np.isfinite(y_got))) == 0
+            diff = float(np.max(np.abs(y_got - y_ref)))
+            if xs > 100.0:
+                assert diff / max(float(np.max(np.abs(y_ref))), 1e-6) <= 2e-2
+            elif dt == mx.float32:  # guard: allow-fp32
+                assert diff <= 1e-5
+            else:
+                assert diff <= 1e-3
+    finally:
+        mx.set_default_device(prev)
+
 
 

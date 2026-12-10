@@ -668,3 +668,37 @@ def test_calibration_latency_under_1ms_at_n500() -> None:
         median_ms = samples_ms[repeats // 2]
         assert median_ms < 1.0, f"{name} median_ms={median_ms:.4f} >= 1.0"
         assert mean_cpu_ms < 1.0, f"{name} mean_cpu_ms={mean_cpu_ms:.4f} >= 1.0"
+
+
+def test_split_crc_subnormal_and_extreme_alpha_no_overflow() -> None:
+    """Subnormal alpha <= 1e-308 and huge B/alpha ratios stay O(1) and exact without overflow or hanging."""
+    from fractions import Fraction
+
+    subnormal = math.nextafter(0.0, 1.0)
+    for alpha_val, bound_b in ((1e-320, 1.0), (subnormal, 1.0), (1e-100, 1e100), (1e-20, 1.0)):
+        cal = calibrate_split_crc([0.1, 0.2, 0.3], [0.0, 0.0, 0.0], alpha=alpha_val, bound_b=bound_b)
+        assert cal.feasible is False
+        assert cal.abstained is True
+        assert cal.min_n_required is not None and cal.min_n_required > 3
+        fb = Fraction(str(bound_b))
+        fa = Fraction(str(alpha_val))
+        n_req = cal.min_n_required
+        assert fb <= fa * (n_req + 1)
+        assert fb > fa * n_req
+
+    # Regression for subnormal bound_b fail-open bug: n_cal=8 < min_n_required=9 must stay infeasible & abstain.
+    cal_sub = calibrate_split_crc([0.1] * 8, [0.0] * 8, alpha=1.11e-321, bound_b=1e-320)
+    assert cal_sub.min_n_required == 9
+    assert cal_sub.feasible is False
+    assert cal_sub.abstained is True
+    cal_sub_ok = calibrate_split_crc([0.1] * 9, [0.0] * 9, alpha=1.11e-321, bound_b=1e-320)
+    assert cal_sub_ok.feasible is True
+    assert cal_sub_ok.abstained is False
+
+    # Subnormal delta and tiny alpha on SCRC-PAC-RCPS & SCRC-PAC-DKW must not overflow or hang.
+    cal_rcps = calibrate_scrc_pac([0.1, 0.2], [0.0, 0.0], candidate_thresholds=[0.15], alpha=1e-100, delta=subnormal)
+    assert cal_rcps.feasible is False and cal_rcps.abstained is True and cal_rcps.min_n_required is not None
+    cal_dkw = calibrate_scrc_pac_dkw([0.1, 0.2], [0.0, 0.0], alpha=1e-100, delta=subnormal)
+    assert cal_dkw.feasible is False and cal_dkw.abstained is True and cal_dkw.min_n_required is not None
+    assert math.isfinite(float(cal_dkw.details["dkw_eps"]))
+    assert cal_dkw.to_json()

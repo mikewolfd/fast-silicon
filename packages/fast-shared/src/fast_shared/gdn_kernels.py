@@ -10,6 +10,7 @@ in units of `scale / 14` (4 nibbles per `uint16`, `0.5 B/elem`, no extra scale a
 from __future__ import annotations
 
 from functools import lru_cache, partial
+import math
 import os
 from typing import Any
 
@@ -1659,6 +1660,7 @@ def gdn_delta_update_slot_indexed(
     use_kernel: bool = True,
     valid_lengths: mx.array | Sequence[int] | None = None,
     exact_order: bool = False,
+    chunkwise_wy: bool | str = "auto",
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     """Zero-copy slot-indexed `GdnDecodeShared` reading `[slot_ids]` with Apple10 `B=1,T>1` native crossover."""
     mode = normalize_gdn_state_mode(state_mode)
@@ -1699,6 +1701,31 @@ def gdn_delta_update_slot_indexed(
         return None
 
     is_nax = _host_is_apple10_nax() if apple10_nax is None else bool(apple10_nax)
+    if (
+        use_kernel
+        and mx.metal.is_available()
+        and mx.default_device().type == mx.DeviceType.gpu
+        and g_f32.ndim == 3
+        and (hv % hk) == 0
+        and resolve_gdn_chunkwise_wy(
+            chunkwise_wy,
+            t_len=t_len,
+            exact_order=exact_order,
+            has_mask=(v_lens is not None),
+            dk=dk,
+            dv=dv,
+        )
+    ):
+        return gdn_chunkwise_wy_prefill(
+            q,
+            k_in,
+            v_in,
+            g_f32,
+            beta,
+            _slot_state(),
+            state_mode=mode,
+            use_kernel=True,
+        )
     native_b1_tgt1 = bool(
         b_act == 1
         and t_len > 1
@@ -1833,6 +1860,7 @@ def gdn_delta_update(
     use_kernel: bool = True,
     exact_order: bool = False,
     apple10_nax: bool | None = None,
+    chunkwise_wy: bool | str = "auto",
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     """Run GatedDeltaNet recurrence via `GdnDecodeShared` (`FP32` `g`; `FP32`/`BF16`/block-32 state) or fallback."""
     mode = normalize_gdn_state_mode(state_mode)
@@ -1856,6 +1884,30 @@ def gdn_delta_update(
     is_seg = mask is not None
     ef4 = mode == "int8_ef4"
     on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+    if (
+        use_kernel
+        and on_gpu
+        and g_f32.ndim == 3
+        and (hv % hk) == 0
+        and resolve_gdn_chunkwise_wy(
+            chunkwise_wy,
+            t_len=t_len,
+            exact_order=exact_order,
+            has_mask=is_seg,
+            dk=dk,
+            dv=dv,
+        )
+    ):
+        return gdn_chunkwise_wy_prefill(
+            q,
+            k_in,
+            v_in,
+            g_f32,
+            beta,
+            state,
+            state_mode=mode,
+            use_kernel=True,
+        )
     if on_gpu:
         if mode in GDN_BLK32_STATE_MODES:
             kern = _GDN_DECODE_SHARED[(is_seg, "i8_ef4" if ef4 else "i8")]
@@ -3856,8 +3908,788 @@ def gdn_replay_ssm_flush(
     return _state_for_mode(b_sz, hv, dv, dk, cur_f32, mode)
 
 
+# ---------------------------------------------------------------------------
+# Fused 2-Kernel Metal Chunkwise WY GDN Prefill (C = 32, FP32 g & FP32 S)
+# ---------------------------------------------------------------------------
+
+GDN_CHUNKWISE_WY_MIN_T: int = 128
+_GDN_CHUNK_WY_C: int = 32
+_GDN_CHUNK_WY_MAX_DK: int = 128
+
+_GDN_CHUNK_WY_HEADER = """
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+"""
+
+_GDN_CHUNK_WY_PREP_SOURCE = r"""
+constexpr int C = 32;
+constexpr int kThreads = 128;
+uint tid = thread_position_in_threadgroup.x;
+uint sg = tid >> 5;
+uint lane = tid & 31u;
+uint c_idx = thread_position_in_grid.y;
+uint n = thread_position_in_grid.z;
+
+int T = int(dims[0]);
+int Nc = int(dims[1]);
+uint b_idx = n / Hv;
+uint hv_idx = n % Hv;
+uint hk_idx = hv_idx / (Hv / Hk);
+int t0 = int(c_idx) * C;
+
+size_t chunk_flat = size_t(n) * size_t(Nc) + size_t(c_idx);
+
+threadgroup float sh_a[C * C];
+threadgroup float sh_b[C * C];
+threadgroup float sh_c[C * C];
+threadgroup float sh_d[C * C];
+threadgroup float sh_log_g[C];
+threadgroup float sh_beta[C];
+threadgroup float sh_head[C];
+threadgroup float sh_tail[C];
+threadgroup float sh_chunk_decay;
+
+int qk_t_stride = Hk * Dk;
+int v_t_stride = Hv * Dv;
+auto q_base = q + (size_t(b_idx) * size_t(T) * Hk + hk_idx) * Dk;
+auto k_base = k + (size_t(b_idx) * size_t(T) * Hk + hk_idx) * Dk;
+auto v_base = v + (size_t(b_idx) * size_t(T) * Hv + hv_idx) * Dv;
+auto g_base = g + size_t(b_idx) * size_t(T) * Hv + hv_idx;
+auto beta_base = beta + size_t(b_idx) * size_t(T) * Hv + hv_idx;
+
+if (int(tid) < C) {
+    int tt = t0 + int(tid);
+    if (tt < T) {
+        float gv = g_base[size_t(tt) * Hv];
+        sh_log_g[tid] = metal::log(metal::max(gv, 1e-30f));
+        sh_beta[tid] = beta_base[size_t(tt) * Hv];
+    } else {
+        sh_log_g[tid] = 0.0f;
+        sh_beta[tid] = 0.0f;
+    }
+}
+
+simdgroup_matrix<float, 8, 8> acc_kk[4];
+simdgroup_matrix<float, 8, 8> acc_qk[4];
+#pragma unroll
+for (int jb = 0; jb < 4; ++jb) {
+    acc_kk[jb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    acc_qk[jb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+}
+
+for (int kb = 0; kb < Dk; kb += 32) {
+    for (int idx = int(tid); idx < C * 32; idx += kThreads) {
+        int ci = idx >> 5;
+        int dl = idx & 31;
+        int tt = t0 + ci;
+        if (tt < T && (kb + dl) < Dk) {
+            sh_a[idx] = float(q_base[size_t(tt) * qk_t_stride + kb + dl]);
+            sh_b[idx] = float(k_base[size_t(tt) * qk_t_stride + kb + dl]);
+        } else {
+            sh_a[idx] = 0.0f;
+            sh_b[idx] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (int kk = 0; kk < 32; kk += 8) {
+        simdgroup_matrix<float, 8, 8> mq;
+        simdgroup_matrix<float, 8, 8> mk;
+        simdgroup_load(mq, &sh_a[sg * 8 * 32 + kk], 32);
+        simdgroup_load(mk, &sh_b[sg * 8 * 32 + kk], 32);
+        #pragma unroll
+        for (int jb = 0; jb < 4; ++jb) {
+            simdgroup_matrix<float, 8, 8> mkt;
+            simdgroup_load(mkt, &sh_b[jb * 8 * 32 + kk], 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc_kk[jb], mk, mkt, acc_kk[jb]);
+            simdgroup_multiply_accumulate(acc_qk[jb], mq, mkt, acc_qk[jb]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+#pragma unroll
+for (int jb = 0; jb < 4; ++jb) {
+    simdgroup_store(acc_kk[jb], &sh_a[sg * 8 * 32 + jb * 8], 32);
+    simdgroup_store(acc_qk[jb], &sh_b[sg * 8 * 32 + jb * 8], 32);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (sg == 0) {
+    int i = int(lane);
+    float bi = sh_beta[i];
+    sh_a[i * 32 + i] = 1.0f;
+    for (int j = i + 1; j < 32; ++j) {
+        sh_a[i * 32 + j] = 0.0f;
+        sh_b[i * 32 + j] = 0.0f;
+    }
+    float acc_lg = 0.0f;
+    for (int j = i - 1; j >= 0; --j) {
+        acc_lg += sh_log_g[j + 1];
+        float gam = metal::exp(acc_lg);
+        sh_a[i * 32 + j] = bi * gam * sh_a[i * 32 + j];
+        sh_b[i * 32 + j] = gam * sh_b[i * 32 + j];
+        if (i == 31) {
+            sh_tail[j] = gam;
+        }
+    }
+    float head_gam = metal::exp(acc_lg + sh_log_g[0]);
+    sh_head[i] = head_gam;
+    if (i == 31) {
+        sh_tail[31] = 1.0f;
+        sh_chunk_decay = head_gam;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+auto qkg_out_ptr = out_QK_g + chunk_flat * size_t(C * C);
+for (int idx = int(tid); idx < C * C; idx += kThreads) {
+    qkg_out_ptr[idx] = sh_b[idx];
+}
+if (int(tid) < C) {
+    out_head[chunk_flat * C + tid] = sh_head[tid];
+    out_tail[chunk_flat * C + tid] = sh_tail[tid];
+    if (tid == 0) {
+        out_chunk_decay[chunk_flat] = sh_chunk_decay;
+    }
+}
+
+if (sg == 0) {
+    int i = int(lane);
+    float a_row[32];
+    a_row[i] = 1.0f;
+    for (int j = i + 1; j < 32; ++j) a_row[j] = 0.0f;
+    for (int j = i - 1; j >= 0; --j) {
+        float s = 0.0f;
+        for (int m = j + 1; m <= i; ++m) {
+            s = metal::fma(a_row[m], sh_a[m * 32 + j], s);
+        }
+        a_row[j] = -s;
+    }
+    for (int j = 0; j < 32; ++j) {
+        float ab = a_row[j] * sh_beta[j];
+        sh_c[i * 32 + j] = ab;
+        sh_d[i * 32 + j] = ab * sh_head[j];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+auto w_out_base = out_W + chunk_flat * size_t(C * Dk);
+for (int db = 0; db < Dk; db += 32) {
+    for (int idx = int(tid); idx < C * 32; idx += kThreads) {
+        int ci = idx >> 5;
+        int dl = idx & 31;
+        int tt = t0 + ci;
+        sh_a[idx] = (tt < T && (db + dl) < Dk)
+            ? float(k_base[size_t(tt) * qk_t_stride + db + dl])
+            : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<float, 8, 8> acc_w[4];
+    #pragma unroll
+    for (int jb = 0; jb < 4; ++jb) {
+        acc_w[jb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    #pragma unroll
+    for (int kk = 0; kk < 32; kk += 8) {
+        simdgroup_matrix<float, 8, 8> ma;
+        simdgroup_load(ma, &sh_d[sg * 8 * 32 + kk], 32);
+        #pragma unroll
+        for (int jb = 0; jb < 4; ++jb) {
+            simdgroup_matrix<float, 8, 8> mk;
+            simdgroup_load(mk, &sh_a[kk * 32 + jb * 8], 32);
+            simdgroup_multiply_accumulate(acc_w[jb], ma, mk, acc_w[jb]);
+        }
+    }
+    #pragma unroll
+    for (int jb = 0; jb < 4; ++jb) {
+        simdgroup_store(acc_w[jb], &sh_b[sg * 8 * 32 + jb * 8], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = int(tid); idx < C * 32; idx += kThreads) {
+        int ci = idx >> 5;
+        int dl = idx & 31;
+        if (db + dl < Dk) {
+            w_out_base[ci * Dk + db + dl] = sh_b[idx];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+auto u_out_base = out_U + chunk_flat * size_t(C * Dv);
+for (int db = 0; db < Dv; db += 32) {
+    for (int idx = int(tid); idx < C * 32; idx += kThreads) {
+        int ci = idx >> 5;
+        int dl = idx & 31;
+        int tt = t0 + ci;
+        sh_a[idx] = (tt < T && (db + dl) < Dv)
+            ? float(v_base[size_t(tt) * v_t_stride + db + dl])
+            : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<float, 8, 8> acc_u[4];
+    #pragma unroll
+    for (int jb = 0; jb < 4; ++jb) {
+        acc_u[jb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    #pragma unroll
+    for (int kk = 0; kk < 32; kk += 8) {
+        simdgroup_matrix<float, 8, 8> ma;
+        simdgroup_load(ma, &sh_c[sg * 8 * 32 + kk], 32);
+        #pragma unroll
+        for (int jb = 0; jb < 4; ++jb) {
+            simdgroup_matrix<float, 8, 8> mv;
+            simdgroup_load(mv, &sh_a[kk * 32 + jb * 8], 32);
+            simdgroup_multiply_accumulate(acc_u[jb], ma, mv, acc_u[jb]);
+        }
+    }
+    #pragma unroll
+    for (int jb = 0; jb < 4; ++jb) {
+        simdgroup_store(acc_u[jb], &sh_b[sg * 8 * 32 + jb * 8], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = int(tid); idx < C * 32; idx += kThreads) {
+        int ci = idx >> 5;
+        int dl = idx & 31;
+        if (db + dl < Dv) {
+            u_out_base[ci * Dv + db + dl] = sh_b[idx];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+"""
+
+
+def _build_gdn_chunk_wy_scan_source(*, has_state: bool) -> str:
+    if has_state:
+        init_block = """
+auto st_in_ptr = state_in + size_t(n) * size_t(Dv) * size_t(Dk);
+for (int kb = 0; kb < Dk; kb += 32) {
+    for (int idx = int(tid); idx < 32 * 32; idx += kThreads) {
+        int dvl = idx >> 5;
+        int dkl = idx & 31;
+        int gdv = dv_base + dvl;
+        sh_x[idx] = (gdv < Dv && (kb + dkl) < Dk)
+            ? float(st_in_ptr[size_t(gdv) * Dk + kb + dkl])
+            : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        simdgroup_load(S_reg[(kb >> 3) + kk], &sh_x[sg * 8 * 32 + kk * 8], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+"""
+    else:
+        init_block = """
+#pragma unroll
+for (int kt = 0; kt < kDkTiles; ++kt) {
+    S_reg[kt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+}
+"""
+    return (
+        r"""
+constexpr int C = 32;
+constexpr int kThreads = 128;
+constexpr int kDkTiles = Dk / 8;
+uint tid = thread_position_in_threadgroup.x;
+uint sg = tid >> 5;
+uint dv_tile = thread_position_in_grid.y;
+uint n = thread_position_in_grid.z;
+
+int T = int(dims[0]);
+int Nc = int(dims[1]);
+uint b_idx = n / Hv;
+uint hv_idx = n % Hv;
+uint hk_idx = hv_idx / (Hv / Hk);
+int dv_base = int(dv_tile) * 32;
+
+threadgroup float sh_x[C * 32];
+threadgroup float sh_dt[32 * C];
+threadgroup float sh_qkg[C * C];
+threadgroup float sh_diag[64];
+threadgroup float sh_head[C];
+threadgroup float sh_tail[C];
+
+int qk_t_stride = Hk * Dk;
+int y_t_stride = Hv * Dv;
+auto q_base = q + (size_t(b_idx) * size_t(T) * Hk + hk_idx) * Dk;
+auto k_base = k + (size_t(b_idx) * size_t(T) * Hk + hk_idx) * Dk;
+auto y_base = y + (size_t(b_idx) * size_t(T) * Hv + hv_idx) * Dv;
+
+simdgroup_matrix<float, 8, 8> S_reg[kDkTiles];
+"""
+        + init_block
+        + r"""
+for (int c = 0; c < Nc; ++c) {
+    int t0 = c * C;
+    size_t chunk_flat = size_t(n) * size_t(Nc) + size_t(c);
+    auto w_ptr = in_W + chunk_flat * size_t(C * Dk);
+    auto u_ptr = in_U + chunk_flat * size_t(C * Dv);
+    auto qkg_ptr = in_QK_g + chunk_flat * size_t(C * C);
+
+    if (int(tid) < C) {
+        sh_head[tid] = in_head[chunk_flat * C + tid];
+        sh_tail[tid] = in_tail[chunk_flat * C + tid];
+    }
+    if (int(tid) < 64) {
+        int r = int(tid) >> 3;
+        int col = int(tid) & 7;
+        sh_diag[tid] = (r == col) ? in_chunk_decay[chunk_flat] : 0.0f;
+    }
+
+    simdgroup_matrix<float, 8, 8> acc_ws[4];
+    #pragma unroll
+    for (int cb = 0; cb < 4; ++cb) {
+        acc_ws[cb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    for (int kb = 0; kb < Dk; kb += 32) {
+        for (int idx = int(tid); idx < C * 32; idx += kThreads) {
+            int ci = idx >> 5;
+            int dl = idx & 31;
+            sh_x[idx] = w_ptr[ci * Dk + kb + dl];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            int kt = (kb >> 3) + kk;
+            #pragma unroll
+            for (int cb = 0; cb < 4; ++cb) {
+                simdgroup_matrix<float, 8, 8> wt;
+                simdgroup_load(wt, &sh_x[cb * 8 * 32 + kk * 8], 32, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc_ws[cb], S_reg[kt], wt, acc_ws[cb]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (int cb = 0; cb < 4; ++cb) {
+        simdgroup_store(acc_ws[cb], &sh_dt[sg * 8 * 32 + cb * 8], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = int(tid); idx < 32 * C; idx += kThreads) {
+        int dvl = idx >> 5;
+        int ci = idx & 31;
+        int gdv = dv_base + dvl;
+        float uv = (gdv < Dv) ? u_ptr[ci * Dv + gdv] : 0.0f;
+        sh_dt[idx] = uv - sh_dt[idx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<float, 8, 8> acc_y[4];
+    #pragma unroll
+    for (int cb = 0; cb < 4; ++cb) {
+        acc_y[cb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    for (int kb = 0; kb < Dk; kb += 32) {
+        for (int idx = int(tid); idx < C * 32; idx += kThreads) {
+            int ci = idx >> 5;
+            int dl = idx & 31;
+            int tt = t0 + ci;
+            sh_x[idx] = (tt < T && (kb + dl) < Dk)
+                ? (float(q_base[size_t(tt) * qk_t_stride + kb + dl]) * sh_head[ci])
+                : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            int kt = (kb >> 3) + kk;
+            #pragma unroll
+            for (int cb = 0; cb < 4; ++cb) {
+                simdgroup_matrix<float, 8, 8> qt;
+                simdgroup_load(qt, &sh_x[cb * 8 * 32 + kk * 8], 32, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc_y[cb], S_reg[kt], qt, acc_y[cb]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (int idx = int(tid); idx < C * C; idx += kThreads) {
+        sh_qkg[idx] = qkg_ptr[idx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (int cin = 0; cin < 4; ++cin) {
+        simdgroup_matrix<float, 8, 8> dm;
+        simdgroup_load(dm, &sh_dt[sg * 8 * 32 + cin * 8], 32);
+        #pragma unroll
+        for (int cout = 0; cout < 4; ++cout) {
+            simdgroup_matrix<float, 8, 8> qm;
+            simdgroup_load(qm, &sh_qkg[cout * 8 * 32 + cin * 8], 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc_y[cout], dm, qm, acc_y[cout]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (int cb = 0; cb < 4; ++cb) {
+        simdgroup_store(acc_y[cb], &sh_qkg[sg * 8 * 32 + cb * 8], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int idx = int(tid); idx < 32 * C; idx += kThreads) {
+        int ci = idx >> 5;
+        int dvl = idx & 31;
+        int tt = t0 + ci;
+        int gdv = dv_base + dvl;
+        if (tt < T && gdv < Dv) {
+            y_base[size_t(tt) * y_t_stride + gdv] = static_cast<InT>(sh_qkg[dvl * 32 + ci]);
+        }
+    }
+
+    for (int idx = int(tid); idx < 32 * C; idx += kThreads) {
+        int ci = idx & 31;
+        sh_dt[idx] *= sh_tail[ci];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<float, 8, 8> diag_m;
+    simdgroup_load(diag_m, sh_diag, 8);
+    #pragma unroll
+    for (int kt = 0; kt < kDkTiles; ++kt) {
+        simdgroup_matrix<float, 8, 8> tmp;
+        simdgroup_multiply(tmp, diag_m, S_reg[kt]);
+        S_reg[kt] = tmp;
+    }
+
+    for (int kb = 0; kb < Dk; kb += 32) {
+        for (int idx = int(tid); idx < C * 32; idx += kThreads) {
+            int ci = idx >> 5;
+            int dl = idx & 31;
+            int tt = t0 + ci;
+            sh_x[idx] = (tt < T && (kb + dl) < Dk)
+                ? float(k_base[size_t(tt) * qk_t_stride + kb + dl])
+                : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int cb = 0; cb < 4; ++cb) {
+            simdgroup_matrix<float, 8, 8> dtm;
+            simdgroup_load(dtm, &sh_dt[sg * 8 * 32 + cb * 8], 32);
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                simdgroup_matrix<float, 8, 8> km;
+                simdgroup_load(km, &sh_x[cb * 8 * 32 + kk * 8], 32);
+                int kt = (kb >> 3) + kk;
+                simdgroup_multiply_accumulate(S_reg[kt], dtm, km, S_reg[kt]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+auto st_out_ptr = state_out + size_t(n) * size_t(Dv) * size_t(Dk);
+for (int kb = 0; kb < Dk; kb += 32) {
+    #pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        simdgroup_store(S_reg[(kb >> 3) + kk], &sh_x[sg * 8 * 32 + kk * 8], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int idx = int(tid); idx < 32 * 32; idx += kThreads) {
+        int dvl = idx >> 5;
+        int dkl = idx & 31;
+        int gdv = dv_base + dvl;
+        if (gdv < Dv && (kb + dkl) < Dk) {
+            st_out_ptr[size_t(gdv) * Dk + kb + dkl] = static_cast<StT>(sh_x[idx]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+"""
+    )
+
+
+_GDN_CHUNK_WY_PREP_KERNEL: Any = None
+_GDN_CHUNK_WY_SCAN_KERNELS: dict[bool, Any] = {}
+
+
+def _get_gdn_chunk_wy_prep_kernel() -> Any:
+    global _GDN_CHUNK_WY_PREP_KERNEL
+    if _GDN_CHUNK_WY_PREP_KERNEL is None and mx.metal.is_available():
+        _GDN_CHUNK_WY_PREP_KERNEL = mx.fast.metal_kernel(
+            name="fast_gdn_chunk_wy_prep_c32",
+            input_names=["q", "k", "v", "g", "beta", "dims"],
+            output_names=["out_U", "out_W", "out_QK_g", "out_head", "out_tail", "out_chunk_decay"],
+            header=_GDN_CHUNK_WY_HEADER,
+            source=_GDN_CHUNK_WY_PREP_SOURCE,
+        )
+    return _GDN_CHUNK_WY_PREP_KERNEL
+
+
+def _get_gdn_chunk_wy_scan_kernel(*, has_state: bool) -> Any:
+    key = bool(has_state)
+    kern = _GDN_CHUNK_WY_SCAN_KERNELS.get(key)
+    if kern is None and mx.metal.is_available():
+        in_names = ["q", "k", "in_U", "in_W", "in_QK_g", "in_head", "in_tail", "in_chunk_decay"]
+        if key:
+            in_names.append("state_in")
+        in_names.append("dims")
+        kern = mx.fast.metal_kernel(
+            name=f"fast_gdn_chunk_wy_scan_c32{'_s' if key else '_z'}",
+            input_names=in_names,
+            output_names=["y", "state_out"],
+            header=_GDN_CHUNK_WY_HEADER,
+            source=_build_gdn_chunk_wy_scan_source(has_state=key),
+        )
+        _GDN_CHUNK_WY_SCAN_KERNELS[key] = kern
+    return kern
+
+
+def resolve_gdn_chunkwise_wy(
+    mode: bool | str = "auto",
+    *,
+    t_len: int,
+    exact_order: bool,
+    has_mask: bool,
+    dk: int,
+    dv: int,
+    min_t: int = GDN_CHUNKWISE_WY_MIN_T,
+) -> bool:
+    """Resolve whether to route unmasked GDN prefill through fused Chunkwise WY Metal kernels.
+
+    Never engages when `exact_order=True`, `has_mask=True`, `t_len < min_t`, or unsupported shapes.
+    In `"auto"` mode, respects `FAST_SILICON_GDN_CHUNKWISE_WY` (`1`/`on` to enable) and stays
+    conservatively off until hardware ABBA receipts verify the chip-specific crossover.
+    """
+    if isinstance(mode, bool):
+        requested: bool | None = mode
+    elif isinstance(mode, str):
+        norm = mode.strip().lower()
+        if norm in ("on", "true", "1", "yes"):
+            requested = True
+        elif norm in ("off", "false", "0", "no"):
+            requested = False
+        elif norm == "auto":
+            env = os.environ.get("FAST_SILICON_GDN_CHUNKWISE_WY", "").strip().lower()
+            if env in ("1", "true", "on", "yes"):
+                requested = True
+            elif env in ("0", "false", "off", "no"):
+                requested = False
+            else:
+                requested = False
+        else:
+            raise ValueError(f"chunkwise_wy must be 'auto', 'on', 'off', or bool; got {mode!r}")
+    else:
+        raise ValueError(f"chunkwise_wy must be 'auto', 'on', 'off', or bool; got {mode!r}")
+
+    if not requested:
+        return False
+    if exact_order or has_mask:
+        return False
+    if int(t_len) < int(min_t):
+        return False
+    if not (32 <= int(dk) <= _GDN_CHUNK_WY_MAX_DK and int(dk) % 32 == 0 and int(dv) >= 1):
+        return False
+    return True
+
+
+def _gdn_chunkwise_wy_fallback(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g_f32: mx.array,
+    beta_f32: mx.array,
+    state_f32: mx.array | None,
+    *,
+    in_dtype: mx.Dtype,
+    chunk_size: int = _GDN_CHUNK_WY_C,
+) -> tuple[mx.array, mx.array]:
+    """Exact FP32 Chunkwise WY reference (CPU/fallback) with strictly forward log-decay."""
+    q_np = np.asarray(q.astype(mx.float32))  # guard: allow-fp32
+    k_np = np.asarray(k.astype(mx.float32))  # guard: allow-fp32
+    v_np = np.asarray(v.astype(mx.float32))  # guard: allow-fp32
+    g_np = np.asarray(g_f32)
+    b_np = np.asarray(beta_f32)
+    b_sz, t_len, hk, dk = q_np.shape
+    hv, dv = v_np.shape[2], v_np.shape[3]
+    s_arr = (
+        np.zeros((b_sz, hv, dv, dk), dtype=np.float32)
+        if state_f32 is None
+        else np.asarray(state_f32).copy()
+    )
+    y_arr = np.zeros((b_sz, t_len, hv, dv), dtype=np.float32)
+    c_sz = int(chunk_size)
+    n_chunks = (t_len + c_sz - 1) // c_sz
+    ratio = hv // hk
+    for b_i in range(b_sz):
+        for hv_i in range(hv):
+            hk_i = hv_i // ratio
+            s_cur = s_arr[b_i, hv_i]
+            for c_i in range(n_chunks):
+                t0 = c_i * c_sz
+                t1 = min(t_len, t0 + c_sz)
+                seg_l = t1 - t0
+                qc = np.zeros((c_sz, dk), dtype=np.float32)
+                kc = np.zeros((c_sz, dk), dtype=np.float32)
+                vc = np.zeros((c_sz, dv), dtype=np.float32)
+                lg = np.zeros((c_sz,), dtype=np.float32)
+                bc = np.zeros((c_sz,), dtype=np.float32)
+                qc[:seg_l] = q_np[b_i, t0:t1, hk_i]
+                kc[:seg_l] = k_np[b_i, t0:t1, hk_i]
+                vc[:seg_l] = v_np[b_i, t0:t1, hv_i]
+                lg[:seg_l] = np.log(np.maximum(g_np[b_i, t0:t1, hv_i], _TREE_WY_LOG_G_FLOOR))
+                bc[:seg_l] = b_np[b_i, t0:t1, hv_i]
+
+                kk = kc @ kc.T
+                qk = qc @ kc.T
+                m_mat = np.eye(c_sz, dtype=np.float32)
+                qkg = np.zeros((c_sz, c_sz), dtype=np.float32)
+                head = np.zeros((c_sz,), dtype=np.float32)
+                tail = np.zeros((c_sz,), dtype=np.float32)
+                for row_i in range(c_sz):
+                    qkg[row_i, row_i] = qk[row_i, row_i]
+                    acc_lg = 0.0
+                    for col_j in range(row_i - 1, -1, -1):
+                        acc_lg += float(lg[col_j + 1])
+                        gam = math.exp(acc_lg)
+                        m_mat[row_i, col_j] = bc[row_i] * gam * kk[row_i, col_j]
+                        qkg[row_i, col_j] = gam * qk[row_i, col_j]
+                        if row_i == c_sz - 1:
+                            tail[col_j] = gam
+                    head[row_i] = math.exp(acc_lg + float(lg[0]))
+                tail[c_sz - 1] = 1.0
+                c_decay = float(head[c_sz - 1])
+
+                a_inv = np.eye(c_sz, dtype=np.float32)
+                for row_i in range(c_sz):
+                    for col_j in range(row_i - 1, -1, -1):
+                        a_inv[row_i, col_j] = -float(
+                            np.dot(a_inv[row_i, col_j + 1 : row_i + 1], m_mat[col_j + 1 : row_i + 1, col_j])
+                        )
+                ab = a_inv * bc[None, :]
+                abg = ab * head[None, :]
+                w_mat = abg @ kc
+                u_mat = ab @ vc
+                delta = u_mat - w_mat @ s_cur.T
+                y_c = (qc * head[:, None]) @ s_cur.T + qkg @ delta
+                y_arr[b_i, t0:t1, hv_i] = y_c[:seg_l]
+                s_cur = c_decay * s_cur + (delta * tail[:, None]).T @ kc
+            s_arr[b_i, hv_i] = s_cur
+    return mx.array(y_arr, dtype=mx.float32).astype(in_dtype), mx.array(s_arr, dtype=mx.float32)  # guard: allow-fp32
+
+
+def gdn_chunkwise_wy_prefill(
+    q: mx.array,
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    state: mx.array | tuple[mx.array, ...] | None = None,
+    *,
+    state_mode: str = "fp32",
+    use_kernel: bool = True,
+) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
+    """Run GatedDeltaNet prefill via fused 2-kernel Metal Chunkwise WY (`C=32`, FP32 `g` & `S`).
+
+    - Kernel 1 (`prep`): computes `KK^T`, `QK^T`, strictly-forward log-decay `Gamma`, exact 1-warp
+      left-inverse `A * M = I_32`, `W = A_beta_g @ K`, and `U = A_beta @ V` in parallel across all
+      `(B * Hv * Nc)` chunks with zero padded copies and zero prefix-subtraction cancellation.
+    - Kernel 2 (`scan`): holds `S` resident in FP32 `simdgroup_matrix<float, 8, 8>` registers across
+      all `Nc` chunks with inline intra-chunk `QK_gamma @ Delta` output (zero intermediate `S`,
+      `Delta`, or `Y_inter` DRAM traffic).
+    """
+    mode = normalize_gdn_state_mode(state_mode)
+    if g.ndim == 4 and int(g.shape[-1]) == 1:
+        g = mx.squeeze(g, axis=-1)
+    if beta.ndim == 4 and int(beta.shape[-1]) == 1:
+        beta = mx.squeeze(beta, axis=-1)
+
+    b_sz, t_len, hk, dk = (int(d) for d in q.shape)
+    hv, dv = int(v.shape[2]), int(v.shape[3])
+    in_dtype = q.dtype
+    if t_len == 0 or b_sz == 0:
+        return mx.zeros((b_sz, t_len, hv, dv), dtype=in_dtype), _state_for_mode(
+            b_sz, hv, dv, dk, state, mode
+        )
+    if hv % hk != 0:
+        raise ValueError(f"Hv ({hv}) must be divisible by Hk ({hk})")
+
+    q_c = mx.contiguous(q)
+    k_c = mx.contiguous(k if k.dtype == in_dtype else k.astype(in_dtype))
+    v_c = mx.contiguous(v if v.dtype == in_dtype else v.astype(in_dtype))
+    g_f32 = mx.contiguous(g if g.dtype == mx.float32 else g.astype(mx.float32))  # guard: allow-fp32
+    beta_f32 = mx.contiguous(beta if beta.dtype == mx.float32 else beta.astype(mx.float32))  # guard: allow-fp32
+
+    if state is None:
+        state_f32: mx.array | None = None
+    elif isinstance(state, tuple):
+        state_f32 = mx.contiguous(dequantize_gdn_state(state, dtype=mx.float32))  # guard: allow-fp32
+    else:
+        state_f32 = mx.contiguous(state if state.dtype == mx.float32 else state.astype(mx.float32))  # guard: allow-fp32
+
+    on_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+    can_metal = (
+        use_kernel
+        and on_gpu
+        and 32 <= dk <= _GDN_CHUNK_WY_MAX_DK
+        and (dk % 32 == 0)
+        and dv >= 1
+        and g_f32.ndim == 3
+    )
+    if not can_metal:
+        y_fb, st_fb_f32 = _gdn_chunkwise_wy_fallback(
+            q_c, k_c, v_c, g_f32, beta_f32, state_f32, in_dtype=in_dtype
+        )
+        return y_fb, _state_for_mode(b_sz, hv, dv, dk, st_fb_f32, mode)
+
+    prep = _get_gdn_chunk_wy_prep_kernel()
+    has_state = state_f32 is not None
+    scan = _get_gdn_chunk_wy_scan_kernel(has_state=has_state)
+    assert prep is not None and scan is not None
+
+    c_sz = _GDN_CHUNK_WY_C
+    n_chunks = (t_len + c_sz - 1) // c_sz
+    n_heads = b_sz * hv
+    dims = mx.array([t_len, n_chunks], dtype=mx.int32)
+
+    u_arr, w_arr, qkg_arr, head_arr, tail_arr, cdec_arr = prep(  # guard: allow-fp32
+        inputs=[q_c, k_c, v_c, g_f32, beta_f32, dims],
+        template=[("InT", in_dtype), ("Dk", dk), ("Dv", dv), ("Hk", hk), ("Hv", hv)],
+        grid=(128, n_chunks, n_heads),
+        threadgroup=(128, 1, 1),
+        output_shapes=[
+            (n_heads * n_chunks, c_sz, dv),
+            (n_heads * n_chunks, c_sz, dk),
+            (n_heads * n_chunks, c_sz, c_sz),
+            (n_heads * n_chunks, c_sz),
+            (n_heads * n_chunks, c_sz),
+            (n_heads * n_chunks,),
+        ],
+        output_dtypes=[mx.float32] * 6,
+    )
+
+    st_out_dt = mx.bfloat16 if mode == "bf16" else mx.float32  # guard: allow-fp32
+    scan_inputs: list[Any] = [q_c, k_c, u_arr, w_arr, qkg_arr, head_arr, tail_arr, cdec_arr]
+    if has_state:
+        assert state_f32 is not None
+        scan_inputs.append(state_f32)
+    scan_inputs.append(dims)
+
+    y_out, st_out = scan(  # guard: allow-fp32
+        inputs=scan_inputs,
+        template=[("InT", in_dtype), ("StT", st_out_dt), ("Dk", dk), ("Dv", dv), ("Hk", hk), ("Hv", hv)],
+        grid=(128, (dv + 31) // 32, n_heads),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(b_sz, t_len, hv, dv), (b_sz, hv, dv, dk)],
+        output_dtypes=[in_dtype, st_out_dt],
+    )
+    if mode in GDN_BLK32_STATE_MODES:
+        return y_out, _state_for_mode(b_sz, hv, dv, dk, st_out, mode)
+    return y_out, st_out
+
+
 __all__ = [
     "GDN_BLK32_STATE_MODES",
+    "GDN_CHUNKWISE_WY_MIN_T",
     "GDN_EF4_DECAY",
     "RMSNormGated",
     "ReplaySsmRingBuffer",
@@ -3872,6 +4704,7 @@ __all__ = [
     "fused_sigmoid_attn_gate",
     "fused_swiglu",
     "gated_delta_update_fallback",
+    "gdn_chunkwise_wy_prefill",
     "gdn_delta_update",
     "gdn_delta_update_slot_indexed",
     "gdn_layer_state_mode",
@@ -3884,6 +4717,7 @@ __all__ = [
     "quantize_gdn_state_blk32",
     "quantize_gdn_state_ef4",
     "quantize_gdn_state_int8",
+    "resolve_gdn_chunkwise_wy",
     "resolve_gdn_state_mode",
     "split_linear_q_proj_to_q_gate",
 ]

@@ -40,7 +40,11 @@ from .chat import (
 from .grammar import Qwen4GrammarHelper
 from .model import load_qwen4_model
 from .paths import resolve_paths
-from .ple import PrefillPLEPrefetcher
+from .ple import (
+    PrefillPLEPrefetcher,
+    ZipfianPackedPLECache,
+    recommended_ple_cache_bytes,
+)
 from .tokenizer import Qwen4Tokenizer
 from .vocab import Qwen4VocabRemapper
 
@@ -465,6 +469,7 @@ class FastQwen4Engine:
         prefix_disk_admission_min_hits: int = 2,
         prefix_disk_pin_sessions: bool = False,
         prefix_disk_snapshot_stride: int = 2,
+        prefix_disk_snapshot_codec: str = "auto",
         **load_options,
     ):
         if prefill_chunk_size < 1:
@@ -536,6 +541,11 @@ class FastQwen4Engine:
         self.prefix_disk_admission_min_hits: int = int(prefix_disk_admission_min_hits)
         self.prefix_disk_pin_sessions: bool = bool(prefix_disk_pin_sessions)
         self.prefix_disk_snapshot_stride: int = int(prefix_disk_snapshot_stride)
+        from fast_shared.prefix_disk import resolve_snapshot_codec
+
+        snap_codec_norm = str(prefix_disk_snapshot_codec).strip().lower()
+        resolve_snapshot_codec(snap_codec_norm)
+        self.prefix_disk_snapshot_codec: str = snap_codec_norm
         self.prefix_disk_store: Any | None = None
         if prefix_disk_dir is not None and resolved_prefix_budget_bytes != 0:
             from fast_shared.prefix_disk import PrefixDiskStore
@@ -546,6 +556,7 @@ class FastQwen4Engine:
                 min_disk_tokens=self.prefix_disk_min_tokens,
                 admission_min_hits=self.prefix_disk_admission_min_hits,
                 pin_session=self.prefix_disk_pin_sessions,
+                snapshot_codec=self.prefix_disk_snapshot_codec,
             )
         self._lock = RLock()
         self._limits = Qwen4MemoryLimits()
@@ -569,6 +580,7 @@ class FastQwen4Engine:
         self._model_dir = None
         self.last_mtp_stats = None
         self._rolling_cache: dict[tuple[int, str], Any] = {}
+        self._ple_packed_caches: dict[int, ZipfianPackedPLECache] | None = None
         self.model_name = "fast-qwen4"
         self._limits.__enter__()
         try:
@@ -1384,14 +1396,40 @@ class FastQwen4Engine:
             return 0
         return chip_k
 
+    def _get_ple_packed_caches(self) -> dict[int, ZipfianPackedPLECache]:
+        """Lazily create a shared bounded packed PLE cache for mapped Q4 tables."""
+        if self._ple_packed_caches is not None:
+            return self._ple_packed_caches
+        caches: dict[int, ZipfianPackedPLECache] = {}
+        tables = getattr(self.model, "ple_embeddings", None) or {}
+        eligible = [
+            (layer_idx, tbl)
+            for layer_idx, tbl in tables.items()
+            if getattr(tbl, "use_mmap", True)
+            and getattr(tbl, "_all_q4", False)
+            and int(getattr(tbl, "row_count", 0)) < 0xFFFFFFFF
+        ]
+        if eligible:
+            budget = recommended_ple_cache_bytes()
+            per_table = budget // len(eligible)
+            if per_table > 0:
+                for layer_idx, tbl in eligible:
+                    built = ZipfianPackedPLECache.for_table(tbl, budget_bytes=per_table)
+                    if built is not None:
+                        caches[layer_idx] = built
+        self._ple_packed_caches = caches
+        return caches
+
     def _forward(self, tokens, cache, precomputed=None):
         inputs = mx.array(tokens, dtype=mx.int32)
-        hidden = self.model.forward_hidden(
-            inputs,
-            cache,
-            host_token_ids=tokens,
-            ple_embeds_override=precomputed,
-        )[:, -1, :]
+        packed_caches = self._get_ple_packed_caches()
+        fwd_kw: dict[str, Any] = {
+            "host_token_ids": tokens,
+            "ple_embeds_override": precomputed,
+        }
+        if packed_caches:
+            fwd_kw["ple_packed_caches"] = packed_caches
+        hidden = self.model.forward_hidden(inputs, cache, **fwd_kw)[:, -1, :]
         mx.async_eval(hidden)
         return hidden
 
@@ -1410,6 +1448,7 @@ class FastQwen4Engine:
     def _prefill(self, ids, cache):
         tokens = np.asarray([ids], dtype=np.int32)
         size = self.prefill_chunk_size
+        packed_caches = self._get_ple_packed_caches()
         with ExitStack() as stack:
             plans = {
                 i: iter(
@@ -1419,6 +1458,7 @@ class FastQwen4Engine:
                             tokens,
                             cache.ple_states[i].prev_tokens,
                             chunk_size=size,
+                            packed_cache=packed_caches.get(i),
                         )
                     )
                 )
@@ -1439,6 +1479,7 @@ class FastQwen4Engine:
         size = self.prefill_chunk_size
         prev_stream = None
         mtp_pos = 0
+        packed_caches = self._get_ple_packed_caches()
         with ExitStack() as stack:
             plans = {
                 i: iter(
@@ -1448,6 +1489,7 @@ class FastQwen4Engine:
                             tokens,
                             cache.ple_states[i].prev_tokens,
                             chunk_size=size,
+                            packed_cache=packed_caches.get(i),
                         )
                     )
                 )
@@ -1941,8 +1983,10 @@ class FastQwen4Engine:
                         if reason in ("loop", "stop") or len(output) >= max_tokens:
                             break
                     if next_layer is not None:
+                        packed_caches = self._get_ple_packed_caches()
+                        fin_kw = {"ple_packed_caches": packed_caches} if packed_caches else {}
                         hidden = self.model.finish_decode_b1(
-                            next_layer, cache, np.asarray([[picked]], dtype=np.int32)
+                            next_layer, cache, np.asarray([[picked]], dtype=np.int32), **fin_kw
                         )
                         _, tok_arr = self.model.lm_head_argmax(hidden)
                         mx.async_eval(tok_arr)
@@ -2473,6 +2517,7 @@ class FastQwen4Engine:
                     prefix_disk_admission_min_hits=self.prefix_disk_admission_min_hits,
                     prefix_disk_pin_sessions=self.prefix_disk_pin_sessions,
                     prefix_disk_snapshot_stride=self.prefix_disk_snapshot_stride,
+                    prefix_disk_snapshot_codec=self.prefix_disk_snapshot_codec,
                     prefix_disk_store=self.prefix_disk_store,
                     speculative=speculative,
                 )

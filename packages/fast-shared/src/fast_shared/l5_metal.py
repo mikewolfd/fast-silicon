@@ -108,6 +108,7 @@ _ENC_KERNELS: dict[tuple[Any, ...], Any] = {}
 _BSEP_KERNELS: dict[tuple[Any, ...], Any] = {}
 _BSEP_LUT_KERNELS: dict[tuple[Any, ...], Any] = {}
 _BSEP_MT_KERNELS: dict[tuple[Any, ...], Any] = {}
+_BSEP_MT_LUT_KERNELS: dict[tuple[Any, ...], Any] = {}
 _SPARSE_GRP_KERNELS: dict[tuple[Any, ...], Any] = {}
 _NAX_MPP_KERNELS: dict[tuple[Any, ...], Any] = {}
 _NAX_TILE_KERNELS: dict[tuple[Any, ...], Any] = {}
@@ -2307,6 +2308,50 @@ inline int dot_mask_lut16_i16_int(uint mask, const threadgroup short* t) {{
     int s3 = int(t[ 96u + ((mask >> 24u) & 0xFu)]) + int(t[112u + ((mask >> 28u)       )]);
     return (s0 + s1) + (s2 + s3);
 }}
+
+// Strided 15-bit integer-exact 16-entry LUT builder for token-interleaved short2/short4 MT-LUTs.
+template <uint STRIDE>
+inline int fill_lut16_i16_strided(float4 xv, float inv_s, threadgroup short* dst) {{
+    int q0 = int(rint(xv.x * inv_s));
+    int q1 = int(rint(xv.y * inv_s));
+    int q2 = int(rint(xv.z * inv_s));
+    int q3 = int(rint(xv.w * inv_s));
+    int q01 = q0 + q1;
+    int q23 = q2 + q3;
+    dst[ 0u * STRIDE] = short(0);        dst[ 1u * STRIDE] = short(q0);
+    dst[ 2u * STRIDE] = short(q1);       dst[ 3u * STRIDE] = short(q01);
+    dst[ 4u * STRIDE] = short(q2);       dst[ 5u * STRIDE] = short(q0 + q2);
+    dst[ 6u * STRIDE] = short(q1 + q2);  dst[ 7u * STRIDE] = short(q01 + q2);
+    dst[ 8u * STRIDE] = short(q3);       dst[ 9u * STRIDE] = short(q0 + q3);
+    dst[10u * STRIDE] = short(q1 + q3);  dst[11u * STRIDE] = short(q01 + q3);
+    dst[12u * STRIDE] = short(q23);      dst[13u * STRIDE] = short(q0 + q23);
+    dst[14u * STRIDE] = short(q1 + q23); dst[15u * STRIDE] = short(q01 + q23);
+    return q01 + q23;
+}}
+
+inline int2 dot_mask_lut16_i16_int2(uint mask, const threadgroup short2* t) {{
+    int2 s0 = int2(t[  0u + ((mask      ) & 0xFu)]) + int2(t[ 16u + ((mask >>  4u) & 0xFu)]);
+    int2 s1 = int2(t[ 32u + ((mask >>  8u) & 0xFu)]) + int2(t[ 48u + ((mask >> 12u) & 0xFu)]);
+    int2 s2 = int2(t[ 64u + ((mask >> 16u) & 0xFu)]) + int2(t[ 80u + ((mask >> 20u) & 0xFu)]);
+    int2 s3 = int2(t[ 96u + ((mask >> 24u) & 0xFu)]) + int2(t[112u + ((mask >> 28u)       )]);
+    return (s0 + s1) + (s2 + s3);
+}}
+
+inline int3 dot_mask_lut16_i16_int3(uint mask, const threadgroup short4* t) {{
+    int3 s0 = int3(t[  0u + ((mask      ) & 0xFu)].xyz) + int3(t[ 16u + ((mask >>  4u) & 0xFu)].xyz);
+    int3 s1 = int3(t[ 32u + ((mask >>  8u) & 0xFu)].xyz) + int3(t[ 48u + ((mask >> 12u) & 0xFu)].xyz);
+    int3 s2 = int3(t[ 64u + ((mask >> 16u) & 0xFu)].xyz) + int3(t[ 80u + ((mask >> 20u) & 0xFu)].xyz);
+    int3 s3 = int3(t[ 96u + ((mask >> 24u) & 0xFu)].xyz) + int3(t[112u + ((mask >> 28u)       )].xyz);
+    return (s0 + s1) + (s2 + s3);
+}}
+
+inline int4 dot_mask_lut16_i16_int4(uint mask, const threadgroup short4* t) {{
+    int4 s0 = int4(t[  0u + ((mask      ) & 0xFu)]) + int4(t[ 16u + ((mask >>  4u) & 0xFu)]);
+    int4 s1 = int4(t[ 32u + ((mask >>  8u) & 0xFu)]) + int4(t[ 48u + ((mask >> 12u) & 0xFu)]);
+    int4 s2 = int4(t[ 64u + ((mask >> 16u) & 0xFu)]) + int4(t[ 80u + ((mask >> 20u) & 0xFu)]);
+    int4 s3 = int4(t[ 96u + ((mask >> 24u) & 0xFu)]) + int4(t[112u + ((mask >> 28u)       )]);
+    return (s0 + s1) + (s2 + s3);
+}}
 """
     return _DECODE_HEADER_CACHE
 
@@ -2828,7 +2873,6 @@ def _get_l5_b_sep_mt_kernel(
                     lines.append(f"            float s8_{r} = 8.0f * sce_{r};")
                 if box_bits == 5:
                     lines.append(f"            float s16_{r} = 16.0f * sce_{r};")
-        lines.append("            #pragma unroll")
         lines.append("            for (uint ch = 0u; ch < 8u; ++ch) {")
         lines.append("                uint sh = ch << 2;")
         for r in range(rn):
@@ -2950,6 +2994,389 @@ def _get_l5_b_sep_mt_kernel(
     )
     _BSEP_MT_KERNELS[key] = kern
     return kern
+
+
+def _should_use_bsep_mt_lut(
+    m_rows: int,
+    box_bits: int,
+    dtype: mx.Dtype,
+    *,
+    eff_backend: str,
+    backend: str,
+    dense_bm: int | None,
+) -> bool:
+    """Dispatch small-batch (``M in {2, 3, 4}``) Apple9 ``L5-R4``/``R5`` BF16 matmuls to MT-LUT.
+
+    Preserves Apple10 NAX (``eff_backend == "nax"``), ``R3``, ``FP16``/``FP32``, explicit
+    ``dense_bm``, non-``"auto"`` backend overrides, and ``M >= 5`` MMA cleanly.
+    """
+    return (
+        eff_backend != "nax"
+        and backend == "auto"
+        and dense_bm is None
+        and m_rows in (2, 3, 4)
+        and _should_use_bsep_lut(box_bits, dtype)
+    )
+
+
+def _bsep_mt_lut_rn(bm: int) -> int:
+    return 2 if bm == 2 else 1
+
+
+def _get_l5_b_sep_mt_lut_kernel(
+    *,
+    bm: int,
+    box_bits: int,
+    symmetric: bool,
+    use_subgain: bool,
+    dual_grid: bool = False,
+) -> Any:
+    """Zero-spill 8.5 KiB 15-bit integer activation-LUT multi-token ``B_sep`` kernel (``bm in {2, 3, 4}``).
+
+    Token-interleaved ``short2`` (``bm=2``, double-buffered, ``rn=2`` preload) and ``short4``
+    (``bm=3, 4``, single-buffered, ``rn=1``) 16-entry LUTs amortize weight DRAM reads and RM(2,5)
+    decoding across ``M in {2, 3, 4}`` tokens at ``8,704 B`` TG-SRAM, ``0 B`` Mach-O spill, and
+    ``maxTotalThreadsPerThreadgroup = 1024``.
+    """
+    if bm not in (2, 3, 4):
+        raise ValueError(f"Unsupported bm={bm} for _get_l5_b_sep_mt_lut_kernel; expected one of (2, 3, 4)")
+    if box_bits not in (4, 5):
+        raise ValueError(f"Unsupported box_bits={box_bits} for _get_l5_b_sep_mt_lut_kernel; expected one of (4, 5)")
+    dg = _validate_dual_grid(box_bits, dual_grid, symmetric=symmetric)
+    key = (bm, box_bits, symmetric, use_subgain, dg)
+    kern = _BSEP_MT_LUT_KERNELS.get(key)
+    if kern is not None:
+        return kern
+
+    k_lanes = 4
+    subs_per_simd = 8
+    tg_simds = 4
+    rn = _bsep_mt_lut_rn(bm)
+    double_buf = bm == 2
+    preload = bm == 2
+    wpg = L5_FUSED_WORDS_PER_G64[box_bits]
+    shift_consts = _dual_grid_metal_consts(box_bits, dg, symmetric)
+    sc_mask = " & 0x7FFFu" if dg else ""
+
+    half_entries = 128
+    grp_stride = 264
+    n_bufs = 2 if double_buf else 1
+    buf_idx = "buf" if double_buf else "0u"
+
+    if bm == 2:
+        vec_s, vec_i, vec_f, store_w = "short2", "int2", "float2", 2
+        dot_fn = "dot_mask_lut16_i16_int2"
+        builder_code = f"""        {{
+            uint g_off = simd_id;
+            uint tok_b = (lane >> 4u) & 1u;
+            uint hf    = (lane >> 3u) & 1u;
+            uint ch    = lane & 7u;
+            uint g_b   = g_base + g_off;
+            float4 xv = (g_b < num_groups && tok_b < t_len)
+                ? load_x4(x + (size_t)(t_start + tok_b) * K + (size_t)g_b * 64u + (hf << 5u) + (ch << 2u))
+                : float4(0.0f);
+            float m = max(max(fabs(xv.x), fabs(xv.y)), max(fabs(xv.z), fabs(xv.w)));
+            m = max(m, simd_shuffle_xor(m, 1u));
+            m = max(m, simd_shuffle_xor(m, 2u));
+            m = max(m, simd_shuffle_xor(m, 4u));
+            float h_sc = (m > 0.0f) ? (m * (1.0f / 8191.0f)) : 1.0f;
+            float inv_s = (m > 0.0f) ? (8191.0f / m) : 0.0f;
+            threadgroup short* dst = reinterpret_cast<threadgroup short*>(
+                tg_lut[{buf_idx}] + g_off * {grp_stride}u + (hf << 7u) + (ch << 4u)
+            ) + tok_b;
+            int qs = fill_lut16_i16_strided<2u>(xv, inv_s, dst);
+            qs += simd_shuffle_xor(qs, 1u);
+            qs += simd_shuffle_xor(qs, 2u);
+            qs += simd_shuffle_xor(qs, 4u);
+            if (ch == 0u) {{
+                uint hs_idx = (g_off * 2u + hf) * 2u + tok_b;
+                tg_hscale[{buf_idx}][hs_idx] = h_sc;
+                tg_xsum[{buf_idx}][hs_idx] = qs;
+            }}
+        }}"""
+    else:
+        vec_s, vec_i, vec_f, store_w = (
+            ("short4", "int3", "float3", 4) if bm == 3 else ("short4", "int4", "float4", 4)
+        )
+        dot_fn = "dot_mask_lut16_i16_int3" if bm == 3 else "dot_mask_lut16_i16_int4"
+        builder_code = f"""        {{
+            uint g_off = simd_id;
+            uint tok_b = (lane >> 3u) & 3u;
+            uint ch    = lane & 7u;
+            uint g_b   = g_base + g_off;
+            bool tok_ok = (tok_b < t_len) && (g_b < num_groups);
+            #pragma unroll
+            for (uint hf = 0u; hf < 2u; ++hf) {{
+                float4 xv = tok_ok
+                    ? load_x4(x + (size_t)(t_start + tok_b) * K + (size_t)g_b * 64u + (hf << 5u) + (ch << 2u))
+                    : float4(0.0f);
+                float m = max(max(fabs(xv.x), fabs(xv.y)), max(fabs(xv.z), fabs(xv.w)));
+                m = max(m, simd_shuffle_xor(m, 1u));
+                m = max(m, simd_shuffle_xor(m, 2u));
+                m = max(m, simd_shuffle_xor(m, 4u));
+                float h_sc = (m > 0.0f) ? (m * (1.0f / 8191.0f)) : 1.0f;
+                float inv_s = (m > 0.0f) ? (8191.0f / m) : 0.0f;
+                threadgroup short* dst = reinterpret_cast<threadgroup short*>(
+                    tg_lut[{buf_idx}] + g_off * {grp_stride}u + (hf << 7u) + (ch << 4u)
+                ) + tok_b;
+                int qs = fill_lut16_i16_strided<4u>(xv, inv_s, dst);
+                qs += simd_shuffle_xor(qs, 1u);
+                qs += simd_shuffle_xor(qs, 2u);
+                qs += simd_shuffle_xor(qs, 4u);
+                if (ch == 0u) {{
+                    uint hs_idx = (g_off * 2u + hf) * 4u + tok_b;
+                    tg_hscale[{buf_idx}][hs_idx] = h_sc;
+                    tg_xsum[{buf_idx}][hs_idx] = qs;
+                }}
+            }}
+        }}"""
+
+    def _emit_meta_load(half_idx: int) -> str:
+        hs_arr = f"tg_hscale[{buf_idx}]"
+        xs_arr = f"tg_xsum[{buf_idx}]"
+        if bm == 2:
+            off = half_idx * 2
+            return (
+                f"                    uint hsb = lane_k * 4u + {off}u;\n"
+                f"                    float2 hsc = float2({hs_arr}[hsb], {hs_arr}[hsb + 1u]);\n"
+                f"                    int2 xsum_i = int2({xs_arr}[hsb], {xs_arr}[hsb + 1u]);"
+            )
+        off = half_idx * 4
+        if bm == 3:
+            return (
+                f"                    uint hsb = lane_k * 8u + {off}u;\n"
+                f"                    float3 hsc = float3({hs_arr}[hsb], {hs_arr}[hsb + 1u], {hs_arr}[hsb + 2u]);\n"
+                f"                    int3 xsum_i = int3({xs_arr}[hsb], {xs_arr}[hsb + 1u], {xs_arr}[hsb + 2u]);"
+            )
+        return (
+            f"                    uint hsb = lane_k * 8u + {off}u;\n"
+            f"                    float4 hsc = float4({hs_arr}[hsb], {hs_arr}[hsb + 1u], {hs_arr}[hsb + 2u], {hs_arr}[hsb + 3u]);\n"
+            f"                    int4 xsum_i = int4({xs_arr}[hsb], {xs_arr}[hsb + 1u], {xs_arr}[hsb + 2u], {xs_arr}[hsb + 3u]);"
+        )
+
+    def _emit_int_comb(half_idx: int, r_idx: int, t_ptr: str) -> str:
+        w0 = f"w{half_idx}_{r_idx}"
+        w3 = f"w3_{r_idx}"
+        h_var = f"({w0} >> 31)"
+        sc_base = (
+            f"sc_{r_idx}"
+            if (half_idx == 0 or not use_subgain)
+            else f"(sc_{r_idx} * SUBGAIN_LUT[{w3} >> 26])"
+        )
+        sc_eff = f"({sc_base} * hsc)"
+        if dg:
+            if box_bits == 4:
+                return (
+                    f"                    {vec_i} dv2 = ({h_var} ? -5 : -7) * xsum_i;\n"
+                    f"                    dv2 += ({dot_fn}(b_0, {t_ptr}) << 2);\n"
+                    f"                    dv2 += ({dot_fn}(z0_0, {t_ptr}) << 3);\n"
+                    f"                    {vec_i} dz1 = {dot_fn}(z{half_idx}m_{r_idx}, {t_ptr});\n"
+                    f"                    {vec_f} dv = fma(0.5f, {vec_f}(dv2), "
+                    f"(({w3} & 0x8000u) ? M1_CZ1 : M0_CZ1) * fma(-0.5f, {vec_f}(xsum_i), {vec_f}(dz1)));\n"
+                    f"                    acc{r_idx} = fma(dv, {sc_eff}, acc{r_idx});"
+                )
+            return (
+                f"                    {vec_i} dv2 = ({h_var} ? -13 : -15) * xsum_i;\n"
+                f"                    dv2 += ({dot_fn}(b_0, {t_ptr}) << 2);\n"
+                f"                    dv2 += ({dot_fn}(z0_0, {t_ptr}) << 3);\n"
+                f"                    dv2 += ({dot_fn}(z{half_idx}mid_{r_idx}, {t_ptr}) << 4);\n"
+                f"                    {vec_i} dz2 = {dot_fn}(z{half_idx}m_{r_idx}, {t_ptr});\n"
+                f"                    {vec_f} dv = fma(0.5f, {vec_f}(dv2), "
+                f"(({w3} & 0x8000u) ? M1_CZ2 : M0_CZ2) * fma(-0.5f, {vec_f}(xsum_i), {vec_f}(dz2)));\n"
+                f"                    acc{r_idx} = fma(dv, {sc_eff}, acc{r_idx});"
+            )
+        if symmetric:
+            s0_2 = -((1 << box_bits) - 1)
+            s1_2 = s0_2 + 2
+            lines = [
+                f"                    {vec_i} dv2 = ({h_var} ? {s1_2} : {s0_2}) * xsum_i;",
+                f"                    dv2 += ({dot_fn}(b_0, {t_ptr}) << 2);",
+                f"                    dv2 += ({dot_fn}(z0_0, {t_ptr}) << 3);",
+            ]
+            if box_bits == 4:
+                lines.append(f"                    dv2 += ({dot_fn}(z{half_idx}m_{r_idx}, {t_ptr}) << 4);")
+            else:
+                lines.append(f"                    dv2 += ({dot_fn}(z{half_idx}mid_{r_idx}, {t_ptr}) << 4);")
+                lines.append(f"                    dv2 += ({dot_fn}(z{half_idx}m_{r_idx}, {t_ptr}) << 5);")
+            lines.append(f"                    acc{r_idx} = fma({vec_f}(dv2), 0.5f * {sc_eff}, acc{r_idx});")
+            return "\n".join(lines)
+        lines = [
+            f"                    {vec_i} dv_i = ({h_var} ? xsum_i : {vec_i}(0));",
+            f"                    dv_i += ({dot_fn}(b_0, {t_ptr}) << 1);",
+            f"                    dv_i += ({dot_fn}(z0_0, {t_ptr}) << 2);",
+        ]
+        if box_bits == 4:
+            lines.append(f"                    dv_i += ({dot_fn}(z{half_idx}m_{r_idx}, {t_ptr}) << 3);")
+        else:
+            lines.append(f"                    dv_i += ({dot_fn}(z{half_idx}mid_{r_idx}, {t_ptr}) << 3);")
+            lines.append(f"                    dv_i += ({dot_fn}(z{half_idx}m_{r_idx}, {t_ptr}) << 4);")
+        lines.append(f"                    acc{r_idx} = fma({vec_f}(dv_i), {sc_eff}, acc{r_idx});")
+        return "\n".join(lines)
+
+    preload_lines = (
+        "\n".join(
+            _emit_load_g64(
+                box_bits,
+                r,
+                f"fused + ((size_t)min(row0 + {r}u, N - 1u) * num_groups + g) * {wpg}u",
+                indent="            ",
+            )
+            for r in range(rn)
+        )
+        if preload
+        else ""
+    )
+    acc_decls = "\n".join(f"    {vec_f} acc{r} = {vec_f}(0.0f);" for r in range(rn))
+    row_blocks: list[str] = []
+    for r in range(rn):
+        row_ld = (
+            ""
+            if preload
+            else _emit_load_g64(
+                box_bits,
+                r,
+                f"fused + ((size_t)min(row0 + {r}u, N - 1u) * num_groups + g) * {wpg}u",
+                indent="                ",
+            )
+        )
+        row_blocks.append(f"""            {{ // row {r}
+{row_ld}                float sc_{r} = float(as_type<half>(ushort(w3_{r}{sc_mask})));
+                {{
+{_emit_meta_load(0)}
+                    uint b_0, z0_0;
+                    recover_l5_const((w2_{r} & 0xFFFFu), ((w3_{r} >> 16) & 31u), (w0_{r} & 0x7FFFFFFFu), b_0, z0_0);
+{_emit_int_comb(0, r, "t0")}
+                }}
+                {{
+{_emit_meta_load(1)}
+                    uint b_0, z0_0;
+                    recover_l5_const((w2_{r} >> 16), ((w3_{r} >> 21) & 31u), (w1_{r} & 0x7FFFFFFFu), b_0, z0_0);
+{_emit_int_comb(1, r, "t1")}
+                }}
+            }}""")
+
+    reduce_lines = [
+        f"    acc{r} += simd_shuffle_xor(acc{r}, {step});"
+        for step in (2, 1)
+        for r in range(rn)
+    ]
+    comps = ("x", "y", "z", "w")[:bm]
+    store_lines: list[str] = []
+    for m, comp in enumerate(comps):
+        store_lines.append(f"        if ({m}u < t_len) {{")
+        store_lines.append(f"            device T* y_ptr = out + (size_t)(t_start + {m}u) * N;")
+        for r in range(rn):
+            store_lines.append(f"            if (row0 + {r}u < N) y_ptr[row0 + {r}u] = static_cast<T>(acc{r}.{comp});")
+        store_lines.append("        }")
+
+    buf_decl = "        uint buf = (g_base >> 2u) & 1u;\n" if double_buf else ""
+    end_barrier = "" if double_buf else "\n        threadgroup_barrier(mem_flags::mem_threadgroup);"
+
+    src = f"""
+    constexpr uint K_LANES = {k_lanes}u;
+    constexpr uint SUBS_PER_SIMD = {subs_per_simd}u;
+    constexpr uint RN = {rn}u;
+    constexpr uint BM = {bm}u;
+{shift_consts}
+
+    uint N = params[0];
+    uint K = params[1];
+    uint M = params[2];
+
+    uint t_start = threadgroup_position_in_grid.y * BM;
+    if (t_start >= M) return;
+    uint t_len = min(BM, M - t_start);
+
+    uint tid_in_tg = thread_position_in_threadgroup.x;
+    uint simd_id = tid_in_tg >> 5;
+    uint lane = thread_index_in_simdgroup;
+    uint lane_k = lane & 3u;
+    uint sub_in_simd = lane >> 2u;
+
+    uint row_block = (threadgroup_position_in_grid.x * {tg_simds}u + simd_id) * SUBS_PER_SIMD + sub_in_simd;
+    uint row0 = row_block * RN;
+    bool row_active = (row0 < N);
+
+    uint num_groups = K >> 6;
+
+    threadgroup {vec_s} tg_lut[{n_bufs}][4 * {grp_stride}];
+    threadgroup float tg_hscale[{n_bufs}][8 * {store_w}];
+    threadgroup int tg_xsum[{n_bufs}][8 * {store_w}];
+
+{acc_decls}
+
+    for (uint g_base = 0u; g_base < num_groups; g_base += K_LANES) {{
+{buf_decl}{builder_code}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint g = g_base + lane_k;
+        if (row_active && g < num_groups) {{
+            const threadgroup {vec_s}* t0 = tg_lut[{buf_idx}] + lane_k * {grp_stride}u;
+            const threadgroup {vec_s}* t1 = t0 + {half_entries}u;
+{preload_lines}
+{chr(10).join(row_blocks)}
+        }}{end_barrier}
+    }}
+
+{chr(10).join(reduce_lines)}
+
+    if (row_active && lane_k == 0u) {{
+{chr(10).join(store_lines)}
+    }}
+"""
+    tag = (
+        f"l5_bsep_mt_lut_bm{bm}_r{box_bits}_rn{rn}_db{int(double_buf)}"
+        f"_sym{int(symmetric)}_sub{int(use_subgain)}_dg{int(dg)}"
+    )
+    kern = mx.fast.metal_kernel(
+        name=tag,
+        input_names=["x", "fused", "params"],
+        output_names=["out"],
+        source=src,
+        header=_build_decode_header(),
+        ensure_row_contiguous=True,
+    )
+    _BSEP_MT_LUT_KERNELS[key] = kern
+    return kern
+
+
+def _run_l5_b_sep_mt_lut(
+    x_2d: mx.array,
+    fused: mx.array,
+    *,
+    n_dim: int,
+    k_dim: int,
+    m_rows: int,
+    box_bits: int,
+    symmetric: bool,
+    use_subgain: bool,
+    dual_grid: bool,
+) -> mx.array:
+    """Execute small-batch (``M in {2, 3, 4}``) MT-LUT dense matmul without ``[0]`` weight slicing."""
+    bm = m_rows
+    rn = _bsep_mt_lut_rn(bm)
+    tg_simds = 4
+    tg_threads = tg_simds * 32
+    rows_per_tg = tg_simds * 8 * rn
+    n_tgs = (n_dim + rows_per_tg - 1) // rows_per_tg
+    m_tgs = (m_rows + bm - 1) // bm
+    params = _get_u32_params(n_dim, k_dim, m_rows)
+    kern = _get_l5_b_sep_mt_lut_kernel(
+        bm=bm,
+        box_bits=box_bits,
+        symmetric=symmetric,
+        use_subgain=use_subgain,
+        dual_grid=dual_grid,
+    )
+    (out_2d,) = kern(
+        inputs=[x_2d, fused, params],
+        template=[("T", x_2d.dtype)],
+        grid=(n_tgs * tg_threads, m_tgs, 1),
+        threadgroup=(tg_threads, 1, 1),
+        output_shapes=[(m_rows, n_dim)],
+        output_dtypes=[x_2d.dtype],
+    )
+    return out_2d
 
 
 def _gather_qmm_l5_cpu(
@@ -5150,6 +5577,34 @@ def gather_qmm_l5_grouped(
             out_flat = out_flat[inv_order]
         return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
 
+    if (
+        e_dim == 1
+        and not use_explicit_lhs
+        and b_tile is None
+        and _should_use_bsep_mt_lut(
+            m_tasks,
+            box_bits,
+            x_2d.dtype,
+            eff_backend=eff_backend,
+            backend=backend,
+            dense_bm=None,
+        )
+    ):
+        out_flat = _run_l5_b_sep_mt_lut(
+            x_2d,
+            fused,
+            n_dim=n_dim,
+            k_dim=k_dim,
+            m_rows=m_tasks,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            dual_grid=dg,
+        )
+        if inv_order is not None:
+            out_flat = out_flat[inv_order]
+        return out_flat if len(out_prefix) == 1 else out_flat.reshape(*out_prefix, n_dim)
+
     avg_per_exp = float(m_tasks) / float(max(e_dim, 1))
     if b_tile is None and backend == "auto" and avg_per_exp < 1.0:
         # Very sparse MoE dispatch (`< 1.0` tasks per expert, e.g. E=128, M<=8):
@@ -5308,8 +5763,30 @@ def qmm_l5(
         )
         return out_2d.reshape(*out_prefix, n_dim)
 
+    eff_backend = resolve_l5_grouped_backend(backend, x_2d.dtype)
+    if _should_use_bsep_mt_lut(
+        m_rows,
+        box_bits,
+        x_2d.dtype,
+        eff_backend=eff_backend,
+        backend=backend,
+        dense_bm=dense_bm,
+    ):
+        out_2d = _run_l5_b_sep_mt_lut(
+            x_2d,
+            fused,
+            n_dim=n_dim,
+            k_dim=k_dim,
+            m_rows=m_rows,
+            box_bits=box_bits,
+            symmetric=symmetric,
+            use_subgain=use_subgain,
+            dual_grid=dg,
+        )
+        return out_2d.reshape(*out_prefix, n_dim)
+
     if m_rows == 2 and box_bits <= 4 and dense_bm is None and backend == "auto":
-        # Zero-TG-SRAM 2-token register-tiled `B_sep` beats NAX by `1.34x` and `E8-3b` by `1.12x` at M=2.
+        # Zero-TG-SRAM 2-token register-tiled `B_sep` (R3, R4 FP16/FP32, and Apple10 NAX M=2).
         k_lanes = _select_k_lanes(k_dim, max_k_lanes=32)
         rn = 2 if box_bits <= 4 else 1
         tg_simds = 4
@@ -5338,7 +5815,6 @@ def qmm_l5(
         )
         return out_2d.reshape(*out_prefix, n_dim)
 
-    eff_backend = resolve_l5_grouped_backend(backend, x_2d.dtype)
     if eff_backend == "nax":
         # Pass `fused` directly (2D or 3D `E=1`) without `[0]` slicing so MLX never copies weights.
         dg_kw = {"dual_grid": True} if dg else {}

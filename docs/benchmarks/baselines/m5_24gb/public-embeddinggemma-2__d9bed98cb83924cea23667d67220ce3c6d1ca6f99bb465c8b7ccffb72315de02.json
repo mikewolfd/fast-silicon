@@ -1,0 +1,86 @@
+{
+  "cache_key": "d9bed98cb83924cea23667d67220ce3c6d1ca6f99bb465c8b7ccffb72315de02",
+  "key_fields": {
+    "backend_pkg_ver": "mlx-vlm==0.8.0",
+    "batch_size": 64,
+    "chip": "Apple M5",
+    "length_sorted": false,
+    "lock_sha": "077b8488305eb89aca35fbc4443112dc267bce77f51d23e342924f33e67e3283",
+    "macos_ver": "27.2.1",
+    "manifest_sha": "e9b712580888da02543a72ea1c4db13563b5d36fce9a29f38bd9dbda649bdb36",
+    "mem_gb": 24.0,
+    "mlx_ver": "0.32.4",
+    "model_snapshot_sha": "7505ef2f8ddef45efef6d060865f27989b3c9cec",
+    "omlx_patched": false,
+    "stock_pkg": "public-embeddinggemma-2"
+  },
+  "payload": {
+    "docs_per_sec": 46.0,
+    "guard_tripped": false,
+    "max_length": 2048,
+    "memory_4bucket_gb": {
+      "ane_daemons": {
+        "inaccessible_pids": [
+          {
+            "name": "ANECompilerService",
+            "pid": 14911
+          },
+          {
+            "name": "aned",
+            "pid": 877
+          }
+        ],
+        "permission_limited": true,
+        "processes": [],
+        "total_footprint_bytes": 0,
+        "total_footprint_delta_bytes": 0,
+        "total_rss_bytes": 0,
+        "total_rss_delta_bytes": 0
+      },
+      "combined_with_all_mapped_bytes": 2450098912,
+      "combined_with_all_mapped_gb": 2.4501,
+      "combined_with_model_mapped_bytes": 2284079840,
+      "combined_with_model_mapped_gb": 2.2841,
+      "mapped_files": {
+        "available": true,
+        "eviction": null,
+        "file_count": 167,
+        "model_bytes": 0,
+        "model_directories": [],
+        "shared_bytes": 166019072,
+        "total_bytes": 166019072
+      },
+      "peak_combined_with_model_mapped_bytes": 3521907424,
+      "peak_combined_with_model_mapped_gb": 3.5219,
+      "peak_footprint_gb": 3.5219,
+      "phys_footprint": {
+        "lifetime_max_phys_footprint_bytes": 3521907424,
+        "peak_footprint_gb": 3.521907424,
+        "phys_footprint_bytes": 2284079840,
+        "phys_footprint_gb": 2.28407984,
+        "rss_bytes": 2576564224
+      },
+      "task_vm_info": {
+        "available": true,
+        "compressed_bytes": 0,
+        "external_bytes": 103546880,
+        "internal_bytes": 1974681600,
+        "ledger_tag_neural_footprint_bytes": 0,
+        "ledger_tag_neural_nofootprint_bytes": 0,
+        "ledger_tag_neural_nofootprint_total_bytes": 0,
+        "phys_footprint_bytes": 2284079840
+      }
+    },
+    "n_docs": 1500,
+    "n_gold_docs_seeded": 55,
+    "ndcg_at_10": 0.9356,
+    "peak_gb": 3.522,
+    "status": "ok",
+    "swap_delta_mib": 0.0,
+    "tok_per_sec": 14230.76,
+    "wall_sec": 32.6113
+  },
+  "schema_version": 1,
+  "stock_pkg": "public-embeddinggemma-2",
+  "stored_at_epoch": 1796887255
+}

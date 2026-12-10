@@ -56,16 +56,25 @@ def _add_prefix_disk_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Pin session prefixes for 1st-turn L2 SSD persistence",
     )
+    parser.add_argument(
+        "--prefix-disk-snapshot-codec",
+        default="auto",
+        choices=("auto", "statetier_vint8", "none"),
+        help="Resting .pfxs GDN snapshot compression codec (auto->none lossless, opt-in statetier_vint8, none)",
+    )
 
 
 def _format_prefix_disk_status(args: argparse.Namespace) -> str:
     if not getattr(args, "prefix_disk_dir", None):
         return "off"
+    snap_codec = str(getattr(args, "prefix_disk_snapshot_codec", "auto"))
+    codec_part = "" if snap_codec == "auto" else f",snapshot_codec={snap_codec}"
     return (
         f"on(budget_mb={int(getattr(args, 'prefix_disk_budget_mb', 2048))},"
         f"min_tokens={int(getattr(args, 'prefix_disk_min_tokens', 2048))},"
         f"admission_min_hits={int(getattr(args, 'prefix_disk_admission_min_hits', 2))},"
-        f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))})"
+        f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))}"
+        f"{codec_part})"
     )
 
 
@@ -92,6 +101,12 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         help="Memory-map policy for PLE tables (default: auto)",
     )
     parser.add_argument(
+        "--ple-nocache",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Darwin F_NOCACHE policy for PLE reads: auto (on <=36GB UMA, off >=48GB), on, or off",
+    )
+    parser.add_argument(
         "--vocab-profile",
         choices=("full", "ascii_128k", "latin_141k"),
         default="full",
@@ -108,6 +123,12 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         choices=("auto", "fp32", "int8_blk32", "int8_ef4"),
         default="auto",
         help="Live GDN recurrent state precision (default: auto -> fp32)",
+    )
+    parser.add_argument(
+        "--gdn-chunkwise-wy",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Chunkwise WY Metal matrix-engine GDN prefill (default: auto; 'on' enables T>=128 unmasked prefill)",
     )
     parser.add_argument(
         "--cold-expert-offload",
@@ -272,6 +293,11 @@ def _validate_common_args(args: argparse.Namespace) -> None:
             raise ValueError(f"--prefix-disk-min-tokens must be >= 1024, got {min_tok}")
         if min_hits < 2:
             raise ValueError(f"--prefix-disk-admission-min-hits must be >= 2, got {min_hits}")
+        snap_codec = str(getattr(args, "prefix_disk_snapshot_codec", "auto")).strip().lower()
+        if snap_codec not in ("auto", "statetier_vint8", "none"):
+            raise ValueError(
+                f"--prefix-disk-snapshot-codec must be 'auto', 'statetier_vint8', or 'none', got {snap_codec!r}"
+            )
 
 
 def _load_schema_file(path_str: str | None) -> dict[str, Any] | None:
@@ -354,6 +380,12 @@ def _engine_kwargs(
     }
     if load_vision:
         kwargs["load_vision"] = True
+    ple_nocache = getattr(args, "ple_nocache", "auto")
+    if ple_nocache != "auto":
+        kwargs["ple_nocache"] = ple_nocache
+    gdn_chunkwise_wy = getattr(args, "gdn_chunkwise_wy", "auto")
+    if gdn_chunkwise_wy != "auto":
+        kwargs["gdn_chunkwise_wy"] = gdn_chunkwise_wy
     offload = getattr(args, "cold_expert_offload", "auto")
     if offload != "auto":
         kwargs["cold_expert_offload_ratio"] = offload
@@ -384,6 +416,9 @@ def _engine_kwargs(
         )
         kwargs["prefix_disk_pin_sessions"] = bool(
             getattr(args, "prefix_disk_pin_sessions", False)
+        )
+        kwargs["prefix_disk_snapshot_codec"] = str(
+            getattr(args, "prefix_disk_snapshot_codec", "auto")
         )
     return kwargs
 

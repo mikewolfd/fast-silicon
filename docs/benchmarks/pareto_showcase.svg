@@ -35,10 +35,13 @@
 <circle cx="475.9" cy="94.9" r="8.3" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public-embeddinggemma-2 (stock_vanilla): x=1804.2, y=0.936, peak=3.33 GB</title></circle>
 <circle cx="483.2" cy="94.9" r="8.4" fill="#f59e0b" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public-embeddinggemma-2 (stock_length_sorted): x=2071.8, y=0.936, peak=3.39 GB</title></circle>
 <circle cx="487.2" cy="94.9" r="7.8" fill="#22c55e" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>fast-embeddinggemma-2 (fast): x=2229.6, y=0.936, peak=2.42 GB</title></circle>
-<circle cx="208.5" cy="140.5" r="10.9" fill="#22c55e" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>fast_ocr_auto: x=12.0, y=0.811, peak=9.27 GB</title></circle>
-<circle cx="205.8" cy="132.5" r="10.9" fill="#22c55e" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>fast_ocr_raster: x=11.4, y=0.833, peak=9.19 GB</title></circle>
-<circle cx="165.9" cy="167.3" r="11.8" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public_ovis_mlx_vlm: x=5.4, y=0.738, peak=12.12 GB</title></circle>
-<circle cx="572.3" cy="320.6" r="5.4" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public_pypdfium2: x=11007.0, y=0.320, peak=0.18 GB</title></circle>
+<circle cx="231.9" cy="72.4" r="7.3" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public-pplx (stock_vanilla): x=18.6, y=0.997, peak=1.83 GB</title></circle>
+<circle cx="228.3" cy="72.4" r="7.3" fill="#f59e0b" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public-pplx (stock_length_sorted): x=17.4, y=0.997, peak=1.84 GB</title></circle>
+<circle cx="250.6" cy="71.3" r="8.7" fill="#22c55e" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>fast-pplx (fast): x=26.4, y=1.000, peak=4.02 GB</title></circle>
+<circle cx="202.9" cy="136.1" r="10.6" fill="#22c55e" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>fast_ocr_auto: x=10.8, y=0.823, peak=8.31 GB</title></circle>
+<circle cx="189.5" cy="132.3" r="10.7" fill="#22c55e" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>fast_ocr_raster: x=8.4, y=0.834, peak=8.64 GB</title></circle>
+<circle cx="122.7" cy="153.9" r="11.9" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public_ovis_mlx_vlm: x=2.4, y=0.775, peak=12.46 GB</title></circle>
+<circle cx="555.9" cy="320.6" r="5.4" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public_pypdfium2: x=8094.6, y=0.320, peak=0.18 GB</title></circle>
 <g stroke="#ef4444" stroke-width="2.5"><line x1="291.8" y1="413.7" x2="303.8" y2="425.7"/><line x1="291.8" y1="425.7" x2="303.8" y2="413.7"/><title>public-gemma4 B=64 [SWAP_CLIFF]</title></g>
 <g stroke="#ef4444" stroke-width="2.5"><line x1="328.8" y1="413.7" x2="340.8" y2="425.7"/><line x1="328.8" y1="425.7" x2="340.8" y2="413.7"/><title>public-qwen3.5 B=128 [SWAP_CLIFF]</title></g>
 <g stroke="#ef4444" stroke-width="2.5"><line x1="70.0" y1="413.7" x2="82.0" y2="425.7"/><line x1="70.0" y1="425.7" x2="82.0" y2="413.7"/><title>fast-gpt-oss B=1 [GUARD_TRIP]</title></g>
