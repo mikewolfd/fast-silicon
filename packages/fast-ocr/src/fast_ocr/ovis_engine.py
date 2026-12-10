@@ -30,6 +30,7 @@ from fast_shared.grammar import (
     normalize_json_schema,
     safe_argmax_1d,
     sample_unconstrained,
+    take_ff_prefix,
 )
 from fast_shared.pld_drafter import filter_drafts_with_grammar
 from fast_shared.kv_quant import KVMode, normalize_kv_mode
@@ -677,6 +678,113 @@ def _consume_table_token_and_ff(
     return [int(t) for t in table_gram.advance_text_and_maybe_lock(delta, int(token_id)) if int(t) not in stop_ids]
 
 
+def _matcher_supports_zero_clone(matcher: Any) -> bool:
+    """Return True when `matcher` exposes atomic `try_consume_tokens`, `consume_tokens`, and `rollback`."""
+    return (
+        matcher is not None
+        and callable(getattr(matcher, "try_consume_tokens", None))
+        and callable(getattr(matcher, "consume_tokens", None))
+        and callable(getattr(matcher, "rollback", None))
+    )
+
+
+def _matcher_has_any_pruned_token(
+    matcher: Any,
+    json_gram: Any,
+    new_to_old: np.ndarray | None,
+) -> bool:
+    """Return True if at least one token in `new_to_old` is legal under `matcher`."""
+    _ = new_to_old
+    if json_gram is None:
+        return True
+    mask_lock = getattr(json_gram, "_mask_lock", None)
+    mask_ptr = getattr(json_gram, "_mask_ptr", None)
+    mask_nbytes = getattr(json_gram, "_mask_nbytes", None)
+    mask_buf = getattr(json_gram, "_mask_buf", None)
+    k_word = getattr(json_gram, "k_word", None)
+    k_bit = getattr(json_gram, "k_bit", None)
+    if (
+        mask_lock is not None
+        and mask_ptr is not None
+        and mask_nbytes is not None
+        and mask_buf is not None
+        and k_word is not None
+        and k_bit is not None
+    ):
+        with mask_lock:
+            matcher.unsafe_compute_mask_ptr(mask_ptr, mask_nbytes)
+            allowed = ((mask_buf[k_word] >> k_bit) & 1) != 0
+            return bool(np.any(allowed))
+    probe_fn = getattr(json_gram, "has_any_allowed", None)
+    if callable(probe_fn):
+        return bool(probe_fn(matcher))
+    return True
+
+
+def _trim_json_drafts_for_verify_b1(
+    json_matcher: Any,
+    json_gram: Any,
+    drafts: list[int],
+    *,
+    stop_ids: AbstractSet[int],
+    new_to_old: np.ndarray,
+) -> list[int]:
+    """Trim trailing draft tokens that stop the matcher or expose a pruned-vocab dead-end at the bonus slot.
+
+    Operates strictly in-place via non-poisoning FF replay + `try_consume_tokens` + `rollback()`
+    (zero `deep_copy()` calls). Safe even if called directly with arbitrary candidate tokens.
+    """
+    if not drafts or json_matcher is None:
+        return drafts
+    trimmed: list[int] = []
+    consumed = 0
+    try:
+        idx = 0
+        n_d = len(drafts)
+        while idx < n_d and not json_matcher.is_stopped():
+            ff = take_ff_prefix(json_matcher, stop_ids)
+            if ff:
+                m_ff = 0
+                while m_ff < len(ff) and (idx + m_ff) < n_d and int(drafts[idx + m_ff]) == ff[m_ff]:
+                    m_ff += 1
+                if m_ff > 0:
+                    chunk = ff[:m_ff]
+                    if json_matcher.consume_tokens(chunk) is False:
+                        break
+                    consumed += m_ff
+                    trimmed.extend(chunk)
+                    idx += m_ff
+                    continue
+            dt = int(drafts[idx])
+            if int(json_matcher.try_consume_tokens([dt])) != 1:
+                break
+            consumed += 1
+            trimmed.append(dt)
+            idx += 1
+
+        while consumed > 0:
+            if json_matcher.is_stopped():
+                # Let `verify_draft_sequence_b1`'s bonus slot emit the final stopping token directly
+                # (1 fewer forward-pass token and exact AR KV-cache offset parity).
+                json_matcher.rollback(1)
+                consumed -= 1
+                trimmed.pop()
+                continue
+            if take_ff_prefix(json_matcher, stop_ids):
+                break
+            if _matcher_has_any_pruned_token(json_matcher, json_gram, new_to_old):
+                break
+            # Bonus slot after `trimmed` has neither deterministic FF nor any pruned-vocab allowed token,
+            # so `verify_draft_sequence_b1` (`hidden_1d=None`) cannot run full-vocab fallback there.
+            json_matcher.rollback(1)
+            consumed -= 1
+            trimmed.pop()
+    finally:
+        if consumed > 0:
+            json_matcher.rollback(consumed)
+    return trimmed
+
+
 def _filter_json_safe_drafts(
     json_matcher: Any,
     json_gram: Any,
@@ -686,9 +794,18 @@ def _filter_json_safe_drafts(
     stop_ids: AbstractSet[int] = (),
     new_to_old: np.ndarray,
     old_to_new: np.ndarray | None = None,
+    splice_ff: bool = False,
+    max_total_len: int | None = None,
+    require_safe_bonus_slot: bool = False,
 ) -> list[int]:
-    """Prefix-filter `drafts` so every speculative step matches greedy `json_matcher` semantics."""
-    return filter_drafts_with_grammar(
+    """Prefix-filter `drafts` so every speculative step matches greedy `json_matcher` semantics.
+
+    When `splice_ff=True` and `json_matcher` supports atomic `try_consume_tokens` + `rollback`,
+    splices deterministic multi-token `compute_ff_tokens()` spans with zero `deep_copy()` calls.
+    Falls back cleanly to `splice_ff=False` for minimal custom/mock matchers lacking rollback.
+    """
+    use_splice = bool(splice_ff) and _matcher_supports_zero_clone(json_matcher)
+    safe = filter_drafts_with_grammar(
         drafts,
         json_matcher,
         stop_ids,
@@ -696,7 +813,18 @@ def _filter_json_safe_drafts(
         vocab_size=vocab_size,
         new_to_old=new_to_old,
         old_to_new=old_to_new,
+        splice_ff=use_splice,
+        max_total_len=(max_total_len if use_splice else None),
     )
+    if use_splice and require_safe_bonus_slot and safe:
+        safe = _trim_json_drafts_for_verify_b1(
+            json_matcher,
+            json_gram,
+            safe,
+            stop_ids=stop_ids,
+            new_to_old=new_to_old,
+        )
+    return safe
 
 
 def _normalize_per_item_int(
@@ -1890,12 +2018,15 @@ class FastOvisOCREngine:
                 if json_matcher is not None:
                     json_matcher.consume_token(first_tok)
                     if not json_matcher.is_stopped():
-                        ff = [int(t) for t in json_matcher.compute_ff_tokens() if int(t) not in stop_ids]
+                        ff = take_ff_prefix(json_matcher, stop_ids)
                         if ff:
                             used = ff[: max(0, tok_cap - len(gen_ids))]
-                            json_matcher.consume_tokens(used)
-                            gen_ids.extend(used)
-                            pending_tokens.extend(used)
+                            if used:
+                                json_matcher.consume_tokens(used)
+                                gen_ids.extend(used)
+                                pending_tokens.extend(used)
+                                if json_matcher.is_stopped():
+                                    pending_tokens = []
                     else:
                         pending_tokens = []
                 elif table_gram is not None:
@@ -1959,7 +2090,13 @@ class FastOvisOCREngine:
             rem = tok_cap - len(gen_ids)
             if drafter is not None and len(pending_tokens) == 1 and rem >= 2:
                 drafts = drafter.draft(gen_ids, mode=eff_spec, max_k=min(k_draft, rem - 1))
+                use_zero_clone_json = (
+                    json_matcher is not None
+                    and json_gram is not None
+                    and _matcher_supports_zero_clone(json_matcher)
+                )
                 if json_matcher is not None and json_gram is not None and drafts:
+                    max_splice_total = min(rem - 1, min(128, max(int(k_draft) * 4, 32)))
                     drafts = _filter_json_safe_drafts(
                         json_matcher,
                         json_gram,
@@ -1968,6 +2105,9 @@ class FastOvisOCREngine:
                         stop_ids=stop_ids,
                         new_to_old=self._new_to_old,
                         old_to_new=self._old_to_new,
+                        splice_ff=use_zero_clone_json,
+                        max_total_len=(max_splice_total if use_zero_clone_json else None),
+                        require_safe_bonus_slot=use_zero_clone_json,
                     )
                 elif table_gram is not None and drafts:
                     drafts = _filter_table_safe_drafts(
@@ -1983,7 +2123,18 @@ class FastOvisOCREngine:
                     drafted_tokens += len(drafts)
                     verify_passes += 1
                     spec_gram = table_gram.clone() if table_gram is not None else None
-                    spec_json_matcher = json_matcher.deep_copy() if json_matcher is not None else None
+                    if use_zero_clone_json:
+                        spec_json_matcher = json_matcher
+                    else:
+                        spec_json_matcher = json_matcher.deep_copy() if json_matcher is not None else None
+                    spec_json_consumed = 0
+                    spec_json_stopped_early = False
+                    spec_ff_buf: list[int] = []
+                    json_stop_sentinel: int = (
+                        int(json_gram.eos_token_id)
+                        if (json_gram is not None and int(getattr(json_gram, "eos_token_id", -1)) in stop_ids)
+                        else (next(iter(stop_ids)) if stop_ids else -1)
+                    )
 
                     def _pick_spec_gpu(
                         step_idx: int,
@@ -1991,6 +2142,24 @@ class FastOvisOCREngine:
                         stats: tuple[float, float, float] | None,
                         lazy_fn: Callable[[], np.ndarray],
                     ) -> int:
+                        nonlocal spec_json_consumed, spec_json_stopped_early
+                        if spec_json_matcher is not None:
+                            if spec_json_matcher.is_stopped():
+                                spec_json_stopped_early = True
+                                return json_stop_sentinel
+                            if use_zero_clone_json:
+                                if not spec_ff_buf:
+                                    spec_ff_buf.extend(take_ff_prefix(spec_json_matcher, stop_ids))
+                                if spec_ff_buf:
+                                    ff_tok = spec_ff_buf.pop(0)
+                                    if step_idx < len(drafts) and ff_tok == int(drafts[step_idx]):
+                                        if spec_json_matcher.consume_token(ff_tok) is False:
+                                            raise RuntimeError(
+                                                f"Deterministic FF consume failed on token {ff_tok}"
+                                            )
+                                        spec_json_consumed += 1
+                                    return ff_tok
+
                         tok = _pick_token_gpu(
                             top1_idx,
                             stats,
@@ -2004,65 +2173,95 @@ class FastOvisOCREngine:
                             if spec_gram is not None:
                                 _ = spec_gram.advance_text_and_maybe_lock(_decode_tokens([tok]), tok)
                             if spec_json_matcher is not None:
-                                spec_json_matcher.consume_token(tok)
+                                if spec_json_matcher.consume_token(tok) is False:
+                                    raise RuntimeError(
+                                        f"Speculative JSON matcher failed to consume verified token {tok}"
+                                    )
+                                if use_zero_clone_json:
+                                    spec_json_consumed += 1
                         return tok
 
-                    emitted, _acc_h, n_matched = verify_draft_sequence_b1(
-                        self.lm,
-                        cache,
-                        last_tok,
-                        drafts,
-                        pick_token_gpu_fn=_pick_spec_gpu,
-                        need_conf=need_conf,
-                        vocab_limit=vocab_limit,
-                        stop_token_ids=stop_ids,
-                        rope_offset_delta=rope_delta,
-                        slice_fallback_margin=(_SCRIPT_HEAD_FALLBACK_MARGIN if page_slice_active else None),
-                        slice_leading_k=script_head_k,
-                        slice_byte_fallback_ids=(byte_fb_ids if page_slice_active else None),
-                        on_slice_fallback=_on_slice_fallback,
-                        on_slice_tail_hit=_on_slice_tail_hit,
-                    )
+                    try:
+                        emitted, _acc_h, n_matched = verify_draft_sequence_b1(
+                            self.lm,
+                            cache,
+                            last_tok,
+                            drafts,
+                            pick_token_gpu_fn=_pick_spec_gpu,
+                            need_conf=need_conf,
+                            vocab_limit=vocab_limit,
+                            stop_token_ids=stop_ids,
+                            rope_offset_delta=rope_delta,
+                            slice_fallback_margin=(_SCRIPT_HEAD_FALLBACK_MARGIN if page_slice_active else None),
+                            slice_leading_k=script_head_k,
+                            slice_byte_fallback_ids=(byte_fb_ids if page_slice_active else None),
+                            on_slice_fallback=_on_slice_fallback,
+                            on_slice_tail_hit=_on_slice_tail_hit,
+                        )
+                    except BaseException:
+                        if use_zero_clone_json and json_matcher is not None and spec_json_consumed > 0:
+                            json_matcher.rollback(spec_json_consumed)
+                        raise
                     accepted_draft_tokens += int(n_matched)
                     next_pending: list[int] = []
-                    for idx_e, etok in enumerate(emitted):
-                        last_e = idx_e == (len(emitted) - 1)
-                        if etok in stop_ids:
-                            hit_eos = True
-                            break
-                        if len(gen_ids) >= tok_cap:
-                            break
-                        gen_ids.append(etok)
-                        next_pending = [etok]
-                        if json_matcher is not None:
-                            json_matcher.consume_token(etok)
-                            if json_matcher.is_stopped():
+                    kept_in_gen = 0
+                    try:
+                        for idx_e, etok in enumerate(emitted):
+                            last_e = idx_e == (len(emitted) - 1)
+                            if last_e and spec_json_stopped_early:
+                                next_pending = []
+                                break
+                            if etok in stop_ids:
+                                hit_eos = True
+                                break
+                            if len(gen_ids) >= tok_cap:
+                                break
+                            gen_ids.append(etok)
+                            kept_in_gen += 1
+                            next_pending = [etok]
+                            if json_matcher is not None:
+                                if not (use_zero_clone_json and idx_e < spec_json_consumed):
+                                    json_matcher.consume_token(etok)
+                                if json_matcher.is_stopped():
+                                    if last_e:
+                                        next_pending = []
+                                        break
+                                    continue
                                 if last_e:
-                                    next_pending = []
-                                    break
-                                continue
-                            if last_e:
-                                ff = [int(t) for t in json_matcher.compute_ff_tokens() if int(t) not in stop_ids]
-                                if ff:
+                                    if use_zero_clone_json and spec_ff_buf:
+                                        used = spec_ff_buf[: max(0, tok_cap - len(gen_ids))]
+                                        if used:
+                                            json_matcher.consume_tokens(used)
+                                            gen_ids.extend(used)
+                                            next_pending.extend(used)
+                                            if json_matcher.is_stopped():
+                                                next_pending = []
+                                                break
+                                    if not json_matcher.is_stopped() and len(gen_ids) < tok_cap:
+                                        ff = take_ff_prefix(json_matcher, stop_ids)
+                                        if ff:
+                                            used = ff[: max(0, tok_cap - len(gen_ids))]
+                                            if used:
+                                                json_matcher.consume_tokens(used)
+                                                gen_ids.extend(used)
+                                                next_pending.extend(used)
+                                                if json_matcher.is_stopped():
+                                                    next_pending = []
+                                                    break
+                            elif table_gram is not None:
+                                ff = _consume_table_token_and_ff(
+                                    table_gram,
+                                    etok,
+                                    decode_fn=_decode_tokens,
+                                    stop_ids=stop_ids,
+                                )
+                                if last_e and ff:
                                     used = ff[: max(0, tok_cap - len(gen_ids))]
-                                    if used:
-                                        json_matcher.consume_tokens(used)
-                                        gen_ids.extend(used)
-                                        next_pending.extend(used)
-                                        if json_matcher.is_stopped():
-                                            next_pending = []
-                                            break
-                        elif table_gram is not None:
-                            ff = _consume_table_token_and_ff(
-                                table_gram,
-                                etok,
-                                decode_fn=_decode_tokens,
-                                stop_ids=stop_ids,
-                            )
-                            if last_e and ff:
-                                used = ff[: max(0, tok_cap - len(gen_ids))]
-                                gen_ids.extend(used)
-                                next_pending.extend(used)
+                                    gen_ids.extend(used)
+                                    next_pending.extend(used)
+                    finally:
+                        if use_zero_clone_json and json_matcher is not None and spec_json_consumed > kept_in_gen:
+                            json_matcher.rollback(spec_json_consumed - kept_in_gen)
                     if hit_eos or not next_pending or len(gen_ids) >= tok_cap:
                         break
                     pending_tokens = next_pending
@@ -2097,12 +2296,16 @@ class FastOvisOCREngine:
                 if json_matcher.is_stopped():
                     pending_tokens = []
                     break
-                ff = [int(t) for t in json_matcher.compute_ff_tokens() if int(t) not in stop_ids]
+                ff = take_ff_prefix(json_matcher, stop_ids)
                 if ff:
                     used = ff[: max(0, tok_cap - len(gen_ids))]
-                    json_matcher.consume_tokens(used)
-                    gen_ids.extend(used)
-                    pending_tokens.extend(used)
+                    if used:
+                        json_matcher.consume_tokens(used)
+                        gen_ids.extend(used)
+                        pending_tokens.extend(used)
+                        if json_matcher.is_stopped():
+                            pending_tokens = []
+                            break
             elif table_gram is not None:
                 ff = _consume_table_token_and_ff(
                     table_gram,
