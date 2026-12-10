@@ -5244,4 +5244,65 @@ def test_legacy_gpu_queue_sjf_ticket_bridge_handoff_fs_5fq9(tmp_path: Path) -> N
         store.close()
 
 
+def test_burden_loop_skips_stale_pre_transition_heartbeat_after_status_push(
+    tmp_path: Path,
+) -> None:
+    """In-flight _burden_loop sample taken before _push_status_heartbeat(CONTENDED_EXTERNAL) must not overwrite it."""
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.03,
+            claim_poll_sec=1.0,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+
+    entered_soft_demotion = threading.Event()
+    release_soft_demotion = threading.Event()
+    orig_sync_soft = agent._sync_soft_demotion
+    paused_once = {"done": False}
+
+    def _blocking_sync_soft(*, reapply_for_stragglers: bool = False) -> None:
+        if reapply_for_stragglers and not paused_once["done"]:
+            paused_once["done"] = True
+            entered_soft_demotion.set()
+            release_soft_demotion.wait(timeout=2.0)
+        orig_sync_soft(reapply_for_stragglers=reapply_for_stragglers)
+
+    agent._sync_soft_demotion = _blocking_sync_soft  # type: ignore[method-assign]
+    agent.start()
+    try:
+        assert entered_soft_demotion.wait(timeout=2.0), "_burden_loop did not reach sampling window"
+        # Simulate strict precheck failure occurring while _burden_loop holds a pre-cooldown IDLE sample.
+        with agent._state_lock:
+            agent._strict_contended_until = time.monotonic() + 5.0
+            agent._heartbeat_epoch += 1
+        agent._push_status_heartbeat(override_state=BurdenState.CONTENDED_EXTERNAL)
+        hb_idx_after_push = len(client.node_heartbeats)
+        assert hb_idx_after_push >= 1
+        assert client.node_heartbeats[-1][1].burden_state == BurdenState.CONTENDED_EXTERNAL
+
+        # Unblock the stale _burden_loop tick and wait for subsequent fresh heartbeats.
+        release_soft_demotion.set()
+        _wait_until(
+            lambda: len(client.node_heartbeats) >= hb_idx_after_push + 2,
+            timeout=2.0,
+            message="expected fresh post-cooldown heartbeats",
+        )
+        post_states = [t.burden_state for _, t in client.node_heartbeats[hb_idx_after_push - 1 :]]
+        assert all(st == BurdenState.CONTENDED_EXTERNAL for st in post_states), (
+            f"Stale pre-cooldown heartbeat overwrote CONTENDED_EXTERNAL: {post_states}"
+        )
+    finally:
+        release_soft_demotion.set()
+        agent.shutdown(grace_sec=0.5)
+
+
 

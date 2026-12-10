@@ -1212,6 +1212,8 @@ class WorkerAgent:
         self._state_cv = threading.Condition(self._state_lock)
         self._demotion_lock = threading.Lock()
         self._shutdown_lock = threading.Lock()
+        self._heartbeat_send_lock = threading.Lock()
+        self._heartbeat_epoch: int = 0
 
         self._active_jobs: dict[str, _ActiveJob] = {}
         self._job_threads: set[threading.Thread] = set()
@@ -1904,6 +1906,8 @@ class WorkerAgent:
         exclude_job_id: str | None = None,
     ) -> None:
         try:
+            with self._state_lock:
+                self._heartbeat_epoch += 1
             snap = self._snapshot_managed_state(exclude_job_id=exclude_job_id)
             sample = self._probe.sample_burden()
             ext_flock = (
@@ -1943,12 +1947,15 @@ class WorkerAgent:
                 override_state=override_state,
                 allow_flock_holder_probe=False,
             )
-            try:
-                rec = self._client.heartbeat_node(self._node_id, telemetry)
+            rec: NodeRecord | None = None
+            with self._heartbeat_send_lock:
+                try:
+                    rec = self._client.heartbeat_node(self._node_id, telemetry)
+                except NotFoundError:
+                    if not self._shutdown_requested and not self._stop_event.is_set():
+                        self._register_once(telemetry=telemetry)
+            if rec is not None:
                 self._apply_node_record(rec)
-            except NotFoundError:
-                if not self._shutdown_requested and not self._stop_event.is_set():
-                    self._register_once(telemetry=telemetry)
         except Exception:
             logger.debug("WorkerAgent(%s) status heartbeat failed", self._node_id, exc_info=True)
 
@@ -2104,6 +2111,8 @@ class WorkerAgent:
             if self._stop_event.is_set():
                 break
             try:
+                with self._state_lock:
+                    hb_epoch = self._heartbeat_epoch
                 assessment, telemetry = self._sample_and_assess_burden(
                     force_quiescence_scan=True,
                     allow_flock_holder_probe=True,
@@ -2115,12 +2124,21 @@ class WorkerAgent:
                 )
                 # PGID fork-straggler guard: re-apply demotion to newly forked grandchildren.
                 self._sync_soft_demotion(reapply_for_stragglers=True)
-                try:
-                    rec = self._client.heartbeat_node(self._node_id, telemetry)
+                rec: NodeRecord | None = None
+                stale_tick = False
+                with self._heartbeat_send_lock:
+                    with self._state_lock:
+                        stale_tick = self._heartbeat_epoch != hb_epoch
+                    if not stale_tick:
+                        try:
+                            rec = self._client.heartbeat_node(self._node_id, telemetry)
+                        except NotFoundError:
+                            if not self._shutdown_requested and not self._stop_event.is_set():
+                                self._register_once(telemetry=telemetry)
+                if rec is not None:
                     self._apply_node_record(rec)
-                except NotFoundError:
-                    if not self._shutdown_requested and not self._stop_event.is_set():
-                        self._register_once(telemetry=telemetry)
+                if stale_tick:
+                    continue
                 if consecutive_failures >= 3:
                     msg = (
                         f"[fast-worker] node {self._node_id}: coordinator heartbeat recovered "
@@ -2568,6 +2586,7 @@ class WorkerAgent:
                 self._strict_contended_until = (
                     time.monotonic() + _STRICT_CONTENDED_COOLDOWN_SEC
                 )
+                self._heartbeat_epoch += 1
                 should_mark_contended = True
             self._state_cv.notify_all()
         if should_mark_contended:
@@ -3178,6 +3197,7 @@ class WorkerAgent:
             self._strict_contended_until = (
                 time.monotonic() + _STRICT_CONTENDED_COOLDOWN_SEC
             )
+            self._heartbeat_epoch += 1
         self._push_status_heartbeat(
             override_state=BurdenState.CONTENDED_EXTERNAL,
             exclude_job_id=entry.job.job_id,
@@ -3602,6 +3622,7 @@ class WorkerAgent:
                 with self._state_lock:
                     entry.acquiring_legacy_lock = False
                     self._external_flock_until = time.monotonic() + _EXTERNAL_FLOCK_COOLDOWN_SEC
+                    self._heartbeat_epoch += 1
                 self._push_status_heartbeat(
                     override_state=BurdenState.CONTENDED_EXTERNAL,
                     external_flock_override=True,
