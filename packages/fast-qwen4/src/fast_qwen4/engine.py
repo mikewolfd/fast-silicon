@@ -614,6 +614,7 @@ class FastQwen4Engine:
         self._max_drafter_sessions: int = int(max_drafter_sessions)
         self._session_drafters: OrderedDict[str, SessionSuffixTree] = OrderedDict()
         self._ephemeral_suffix_drafter: SessionSuffixTree | None = None
+        self._active_stream: bool = False
         self._mtp_unavailable = False
         self._model_dir = None
         self.last_mtp_stats = None
@@ -869,6 +870,20 @@ class FastQwen4Engine:
             self._ephemeral_suffix_drafter = None
             return freed
 
+    @contextmanager
+    def _stream_scope(self) -> Iterator[None]:
+        """Fail closed on same-thread re-entrant `generate_chat_stream` interleaving."""
+        if getattr(self, "_active_stream", False):
+            raise RuntimeError(
+                "Concurrent or re-entrant generate_chat_stream iteration on the same "
+                "FastQwen4Engine is not supported"
+            )
+        self._active_stream = True
+        try:
+            yield
+        finally:
+            self._active_stream = False
+
     def _resolve_cascade_drafter(
         self,
         *,
@@ -879,40 +894,50 @@ class FastQwen4Engine:
         req_policy = _normalize_suffix_cascade(suffix_cascade)
         if req_policy is False:
             return None, False
-        if req_policy is True:
-            eff_enabled = True
-        elif session_drafter is not None or session_id is not None:
-            eff_enabled = True
-        else:
-            eng_policy = getattr(self, "_suffix_cascade_policy", None)
-            eff_enabled = (
-                bool(eng_policy)
-                if eng_policy is not None
-                else bool(_DEFAULT_AUTO_SUFFIX_CASCADE)
-            )
-        if not eff_enabled:
-            return None, False
-        if session_drafter is not None:
-            return session_drafter, True
-        if session_id is not None:
-            return self.get_or_create_session_drafter(session_id), True
-        self._ensure_session_drafter_state()
-        if self._ephemeral_suffix_drafter is None:
-            max_b = max(
-                65_536,
-                min(
-                    _MAX_SESSION_DRAFTER_BYTES,
-                    int(getattr(self, "_session_drafter_max_bytes", _MAX_SESSION_DRAFTER_BYTES)),
-                ),
-            )
-            self._ephemeral_suffix_drafter = SessionSuffixTree(
-                max_bytes=max_b,
-                min_ngram=MOE_SUFFIX_MIN_MATCH_LEN,
-                adaptive_gate=True,
-            )
-        else:
-            self._ephemeral_suffix_drafter.reset_session()
-        return self._ephemeral_suffix_drafter, False
+        with self._lock:
+            if req_policy is True:
+                eff_enabled = True
+            else:
+                eng_policy = getattr(self, "_suffix_cascade_policy", None)
+                if eng_policy is False:
+                    eff_enabled = False
+                elif (
+                    eng_policy is True
+                    or session_drafter is not None
+                    or session_id is not None
+                ):
+                    eff_enabled = True
+                else:
+                    eff_enabled = bool(_DEFAULT_AUTO_SUFFIX_CASCADE)
+            if not eff_enabled:
+                return None, False
+            if session_drafter is not None:
+                return session_drafter, True
+            if session_id is not None:
+                return self.get_or_create_session_drafter(session_id), True
+            self._ensure_session_drafter_state()
+            if self._ephemeral_suffix_drafter is None:
+                max_b = max(
+                    65_536,
+                    min(
+                        _MAX_SESSION_DRAFTER_BYTES,
+                        int(
+                            getattr(
+                                self,
+                                "_session_drafter_max_bytes",
+                                _MAX_SESSION_DRAFTER_BYTES,
+                            )
+                        ),
+                    ),
+                )
+                self._ephemeral_suffix_drafter = SessionSuffixTree(
+                    max_bytes=max_b,
+                    min_ngram=MOE_SUFFIX_MIN_MATCH_LEN,
+                    adaptive_gate=True,
+                )
+            else:
+                self._ephemeral_suffix_drafter.reset_session()
+            return self._ephemeral_suffix_drafter, False
 
     def close(self):
         with self._lock:
@@ -1074,6 +1099,8 @@ class FastQwen4Engine:
         from .vision import (
             QWEN4_IMAGE_TOKEN_ID,
             QWEN4_OCR_PROMPT,
+            QWEN4_VISION_END_ID,
+            QWEN4_VISION_START_ID,
             build_qwen4_multimodal_prompt,
             qwen4_multimodal_prefill,
             strip_ocr_wrapper,
@@ -1092,6 +1119,10 @@ class FastQwen4Engine:
         ):
             if self._closed or self.model is None:
                 raise RuntimeError("Qwen4 engine is closed")
+            if getattr(self, "_active_stream", False):
+                raise RuntimeError(
+                    "Cannot call generate_vlm while a generate_chat_stream is active on this engine"
+                )
             self.last_mtp_stats = None
             vis = self.ensure_vision_loaded()
             patch_sz = int(getattr(getattr(vis, "cfg", None), "patch_size", 16))
@@ -1189,6 +1220,13 @@ class FastQwen4Engine:
                         adaptive_circuit_breaker=(speculative is None),
                         suffix_drafter=eff_suffix_drafter,
                         preserve_session=preserve_sess,
+                        suffix_excluded_ids=frozenset(
+                            (
+                                QWEN4_VISION_START_ID,
+                                QWEN4_VISION_END_ID,
+                                QWEN4_IMAGE_TOKEN_ID,
+                            )
+                        ),
                     )
                     res.prompt_tokens = len(prompt_ids)
                     res.completion_tokens = len(res.token_ids)
@@ -1926,6 +1964,10 @@ class FastQwen4Engine:
         ):
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
+            if getattr(self, "_active_stream", False):
+                raise RuntimeError(
+                    "Cannot call generate while a generate_chat_stream is active on this engine"
+                )
             self.last_mtp_stats = None
             tokens = (
                 self.tokenizer.encode(prompt)
@@ -2420,6 +2462,7 @@ class FastQwen4Engine:
         ):
             raise ValueError("Invalid generation limits or sampling parameters")
         speculative = _normalize_speculative(speculative)
+        _normalize_suffix_cascade(suffix_cascade)
         tools = validate_tools_spec(tools)
         if tools and json_schema is not None:
             raise ValueError("Cannot combine `tools` with `json_schema`")
@@ -2652,6 +2695,10 @@ class FastQwen4Engine:
         ):
             if self._closed:
                 raise RuntimeError("Qwen4 engine is closed")
+            if getattr(self, "_active_stream", False):
+                raise RuntimeError(
+                    "Cannot call generate_batch while a generate_chat_stream is active on this engine"
+                )
             self.last_mtp_stats = None
 
             think_open_ids = (
@@ -2806,7 +2853,7 @@ class FastQwen4Engine:
         if tools and json_schema is not None:
             raise ValueError("Cannot combine `tools` with `json_schema`")
 
-        with self._lock, self._proud_batch_scope(
+        with self._lock, self._stream_scope(), self._proud_batch_scope(
             enable_thinking=bool(eff_enable),
             use_proud_adapter=bool(use_proud_adapter),
         ):

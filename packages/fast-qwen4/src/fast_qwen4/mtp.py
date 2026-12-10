@@ -47,6 +47,36 @@ if TYPE_CHECKING:
 MAX_MTP_DRAFT_K = 4
 MAX_MTP_VERIFY_ROWS = 5
 _TOP_M_CONSTRAINED = 16
+# Canonical Qwen4 vision control/pad IDs (`QWEN4_VISION_START_ID`, `QWEN4_VISION_END_ID`,
+# `QWEN4_IMAGE_TOKEN_ID` from `.vision`, kept inline here to avoid importing PIL on text paths).
+_QWEN4_VISION_TOKEN_IDS: frozenset[int] = frozenset((248053, 248054, 248056))
+
+
+def _require_non_bool_int(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer, not bool; got {val!r}")
+    return int(val)
+
+
+def _sanitize_suffix_tokens(
+    tokens: Sequence[int],
+    excluded_ids: AbstractSet[int],
+) -> list[int]:
+    """Collapse contiguous vision/control spans into a single `-1` sentinel boundary."""
+    if not excluded_ids:
+        return [int(t) for t in tokens]
+    out: list[int] = []
+    in_excluded = False
+    for raw_t in tokens:
+        t = int(raw_t)
+        if t in excluded_ids:
+            if not in_excluded:
+                out.append(-1)
+                in_excluded = True
+        else:
+            out.append(t)
+            in_excluded = False
+    return out
 
 _CACHED_HOST_HW: dict[str, Any] | None = None
 
@@ -587,15 +617,19 @@ class _MtpDraftTracker:
     ) -> None:
         if model.mtp is None:
             raise ValueError("MTP tracker requires model.mtp to be loaded")
-        if int(max_pending_catchup) <= 0:
+        eff_capacity = _require_non_bool_int(capacity, "capacity")
+        eff_max_pending = _require_non_bool_int(
+            max_pending_catchup, "max_pending_catchup"
+        )
+        if eff_max_pending <= 0:
             raise ValueError(
                 f"max_pending_catchup must be positive, got {max_pending_catchup}"
             )
         self.model = model
         self.cache = model.mtp.make_cache(
-            max(int(capacity), 16), batch_size=1, dtype=model._activation_dtype()
+            max(eff_capacity, 16), batch_size=1, dtype=model._activation_dtype()
         )
-        self.max_pending_catchup: int = int(max_pending_catchup)
+        self.max_pending_catchup: int = eff_max_pending
         self.pending_pairs: list[tuple[int, mx.array, int]] = []
         self.catchup_calls: int = 0
         self.catchup_tokens: int = 0
@@ -674,7 +708,7 @@ class _MtpDraftTracker:
         limit = (
             self.max_pending_catchup
             if max_pending is None
-            else max(1, int(max_pending))
+            else max(1, _require_non_bool_int(max_pending, "max_pending"))
         )
         n_new = len(committed_inputs)
         if n_new <= 0:
@@ -826,7 +860,7 @@ def _draft_suffix_candidates(
     old_to_new: np.ndarray | None,
 ) -> list[int]:
     """Build MoE Dinkelbach-optimal linear suffix drafts with zero-clone `WhitespaceGuard` preservation."""
-    if suffix_avail < 1 or not draft_ctx:
+    if suffix_avail < 1 or not draft_ctx or int(draft_ctx[-1]) < 0:
         return []
     guard = getattr(matcher, "whitespace_guard", None) if matcher is not None else None
     pre_live = None
@@ -859,7 +893,7 @@ def _draft_suffix_candidates(
     if cand.num_drafts <= 0 or cand.match_len < eff_suffix_min_match_len:
         return []
     raw_drafts = [int(t) for t in cand.tokens[1:]]
-    p_hat = min(0.97, max(0.35, 0.5 * ewma_suffix_p + 0.5 * float(cand.confidence)))
+    p_hat = min(0.97, max(0.0, 0.5 * ewma_suffix_p + 0.5 * float(cand.confidence)))
     w_opt = select_dinkelbach_draft_len(
         p_hat,
         min(len(raw_drafts), suffix_avail),
@@ -889,6 +923,7 @@ def _iter_decode_mtp(
     suffix_min_match_len: int = MOE_SUFFIX_MIN_MATCH_LEN,
     cascade_hysteresis_k0: int = 1,
     max_pending_catchup: int = 64,
+    suffix_excluded_ids: AbstractSet[int] | None = None,
 ) -> Iterator[tuple[list[int], GenerationItem | None]]:
     """Stream verified token batches for exact `B == 1` Lightning MTP (+ optional `SessionSuffixTree` cascade)."""
     if state.temperature > 0.0:
@@ -900,27 +935,38 @@ def _iter_decode_mtp(
             "ple_packed_caches must be a dict or None; "
             f"got {type(ple_packed_caches).__name__}"
         )
-    k_cfg = int(draft_k)
+    k_cfg = _require_non_bool_int(draft_k, "draft_k")
     if not (1 <= k_cfg <= MAX_MTP_DRAFT_K):
         raise ValueError(
             f"draft_k must be in [1, {MAX_MTP_DRAFT_K}]; got {draft_k}"
         )
-    eff_suffix_max_k = int(suffix_max_draft_k)
-    if not (1 <= eff_suffix_max_k <= MAX_MTP_DRAFT_K):
+    eff_suffix_max_k = _require_non_bool_int(suffix_max_draft_k, "suffix_max_draft_k")
+    if not (1 <= eff_suffix_max_k <= MOE_SUFFIX_MAX_DRAFT_K):
         raise ValueError(
-            f"suffix_max_draft_k must be in [1, {MAX_MTP_DRAFT_K}]; got {suffix_max_draft_k}"
+            f"suffix_max_draft_k must be in [1, {MOE_SUFFIX_MAX_DRAFT_K}]; got {suffix_max_draft_k}"
         )
-    eff_suffix_min_match_len = max(2, int(suffix_min_match_len))
-    eff_hysteresis_k0 = int(cascade_hysteresis_k0)
+    eff_suffix_min_match_len = max(
+        2, _require_non_bool_int(suffix_min_match_len, "suffix_min_match_len")
+    )
+    eff_hysteresis_k0 = _require_non_bool_int(
+        cascade_hysteresis_k0, "cascade_hysteresis_k0"
+    )
     if eff_hysteresis_k0 < 1:
         raise ValueError(
             f"cascade_hysteresis_k0 must be >= 1; got {cascade_hysteresis_k0}"
         )
-    eff_max_pending_catchup = int(max_pending_catchup)
+    eff_max_pending_catchup = _require_non_bool_int(
+        max_pending_catchup, "max_pending_catchup"
+    )
     if eff_max_pending_catchup < 1:
         raise ValueError(
             f"max_pending_catchup must be >= 1; got {max_pending_catchup}"
         )
+    eff_excluded_suffix_ids: frozenset[int] = (
+        _QWEN4_VISION_TOKEN_IDS
+        if suffix_excluded_ids is None
+        else (frozenset(int(t) for t in suffix_excluded_ids) | _QWEN4_VISION_TOKEN_IDS)
+    )
 
     with engine._lock:
         if engine._closed:
@@ -1023,6 +1069,8 @@ def _iter_decode_mtp(
             ),
         }
         engine.last_mtp_stats = mtp_stats
+        if suffix_drafter is not None and not preserve_session:
+            suffix_drafter.reset_session()
 
         output = list(state.output_ids)
         init_out_len = len(output)
@@ -1084,8 +1132,15 @@ def _iter_decode_mtp(
             ):
                 reason = "stop"
             new_step0 = output[init_out_len:]
-            if suffix_drafter is not None and preserve_session:
-                suffix_drafter.begin_request(context + new_step0)
+            if suffix_drafter is not None:
+                if preserve_session:
+                    suffix_drafter.begin_request(
+                        _sanitize_suffix_tokens(
+                            context + new_step0, eff_excluded_suffix_ids
+                        )
+                    )
+                else:
+                    suffix_drafter.reset_session()
             if new_step0:
                 yield list(new_step0), None
             text = engine.tokenizer.decode(output, skip_special_tokens=True)
@@ -1168,10 +1223,23 @@ def _iter_decode_mtp(
 
         pending_tokens: list[int] = [int(anchor)]
         draft_ctx: list[int] = list(context) + list(pending_tokens)
-        if suffix_drafter is not None:
-            suffix_drafter.begin_request(draft_ctx)
+        suffix_stop_ids: frozenset[int] = stop_ids | eff_excluded_suffix_ids
+        suffix_ctx: list[int] = (
+            _sanitize_suffix_tokens(draft_ctx, eff_excluded_suffix_ids)
+            if suffix_drafter is not None
+            else []
+        )
         max_verify_rows = MAX_MTP_VERIFY_ROWS if eff_verify_exact else 32
         mtp_exhausted = False
+        breaker_handoff = False
+
+        def _commit_suffix_tokens(new_toks: Sequence[int]) -> None:
+            if suffix_drafter is None or not new_toks:
+                return
+            san = _sanitize_suffix_tokens(new_toks, eff_excluded_suffix_ids)
+            if san:
+                suffix_ctx.extend(san)
+                suffix_drafter.commit_tokens(san)
 
         def _sync_cascade_stats() -> None:
             mtp_stats["suffix_rounds"] = router.suffix_verify_calls
@@ -1191,6 +1259,10 @@ def _iter_decode_mtp(
             mtp_stats["max_suffix_lq_observed"] = max_suffix_lq_observed
 
         try:
+            if suffix_drafter is not None:
+                if not preserve_session:
+                    suffix_drafter.reset_session()
+                suffix_drafter.begin_request(suffix_ctx)
             while remaining > 0:
                 if matcher is not None and matcher.is_stopped():
                     reason = "stop"
@@ -1225,18 +1297,19 @@ def _iter_decode_mtp(
                         except BaseException:
                             tx_pre.rollback()
                             raise
-                        if not mtp_exhausted and c_len <= (
-                            tracker.free_columns() - len(tracker.pending_pairs)
-                        ):
-                            tracker.enqueue_committed_pairs(
-                                chunk,
-                                seed_streams,
-                                streams_pre,
-                                p,
-                                max_pending=eff_max_pending_catchup,
-                            )
-                        else:
-                            mtp_exhausted = True
+                        if not (breaker is not None and breaker.tripped):
+                            if not mtp_exhausted and c_len <= (
+                                tracker.free_columns() - len(tracker.pending_pairs)
+                            ):
+                                tracker.enqueue_committed_pairs(
+                                    chunk,
+                                    seed_streams,
+                                    streams_pre,
+                                    p,
+                                    max_pending=eff_max_pending_catchup,
+                                )
+                            else:
+                                mtp_exhausted = True
                         context.extend(chunk)
                         p += c_len
                         seed_streams = streams_pre[:, -1:, :]
@@ -1273,14 +1346,14 @@ def _iter_decode_mtp(
                     if suffix_avail >= 1:
                         suffix_drafts = _draft_suffix_candidates(
                             suffix_drafter,
-                            draft_ctx,
+                            suffix_ctx,
                             suffix_avail=suffix_avail,
                             m_pend=m_pend,
                             eff_suffix_max_k=eff_suffix_max_k,
                             eff_suffix_min_match_len=eff_suffix_min_match_len,
                             ewma_suffix_p=ewma_suffix_p,
                             matcher=matcher,
-                            stop_ids=stop_ids,
+                            stop_ids=suffix_stop_ids,
                             helper=helper,
                             vocab_size=model_vocab_sz,
                             new_to_old=suffix_n2o,
@@ -1318,6 +1391,9 @@ def _iter_decode_mtp(
                         **ple_cache_kw,
                     )
                     matcher_consumed = 0
+                    staged_to_yield: list[int] = []
+                    k0_done = False
+                    k0_reason = reason
                     try:
                         mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
                         act_last = int(am_mx[0, m_pend - 1].item())
@@ -1365,26 +1441,27 @@ def _iter_decode_mtp(
                                     )
                                 else:
                                     mtp_exhausted = True
+                            tx = None
+                            matcher_consumed = 0
                             staged_ord = list(v_ord["staged_output"])
                             output.extend(staged_ord)
                             remaining -= len(staged_ord)
                             context.extend(verify_inputs)
                             draft_ctx.extend(staged_ord)
-                            if suffix_drafter is not None and staged_ord:
-                                suffix_drafter.commit_tokens(staged_ord)
+                            _commit_suffix_tokens(staged_ord)
                             p += m_pend
                             mtp_stats["ordinary_steps"] += 1
                             mtp_stats["ff_bypassed"] += int(v_ord["ff_bypassed"])
                             mtp_stats["ff_spliced"] += int(v_ord["ff_spliced"])
-                            if staged_ord:
-                                yield staged_ord, None
+                            staged_to_yield = staged_ord
                             if v_ord["done"]:
-                                reason = str(v_ord["reason"])
-                                break
-                            next_pend = list(v_ord["next_pending"])
-                            assert next_pend
-                            pending_tokens = next_pend
-                            seed_streams = streams_step[:, m_pend - 1 : m_pend, :]
+                                k0_done = True
+                                k0_reason = str(v_ord["reason"])
+                            else:
+                                next_pend = list(v_ord["next_pending"])
+                                assert next_pend
+                                pending_tokens = next_pend
+                                seed_streams = streams_step[:, m_pend - 1 : m_pend, :]
                         else:
                             picked = _choose_verify_row(
                                 engine,
@@ -1432,28 +1509,45 @@ def _iter_decode_mtp(
                                     )
                                 else:
                                     mtp_exhausted = True
+                            tx = None
                             if staged_tok is not None:
                                 output.append(staged_tok)
                                 remaining -= 1
                                 draft_ctx.append(staged_tok)
-                                if suffix_drafter is not None:
-                                    suffix_drafter.commit_tokens([staged_tok])
+                                _commit_suffix_tokens([staged_tok])
+                                staged_to_yield = [staged_tok]
                             context.extend(verify_inputs)
                             p += m_pend
                             mtp_stats["ordinary_steps"] += 1
-                            if staged_tok is not None:
-                                yield [staged_tok], None
                             if done:
-                                reason = staged_reason
-                                break
-                            assert staged_tok is not None
-                            pending_tokens = [staged_tok]
-                            seed_streams = streams_step[:, m_pend - 1 : m_pend, :]
+                                k0_done = True
+                                k0_reason = staged_reason
+                            else:
+                                assert staged_tok is not None
+                                pending_tokens = [staged_tok]
+                                seed_streams = streams_step[:, m_pend - 1 : m_pend, :]
                     except BaseException:
                         if matcher_consumed > 0 and matcher is not None:
                             matcher.rollback(matcher_consumed)
-                        tx.rollback()
+                        if tx is not None:
+                            tx.rollback()
                         raise
+                    if staged_to_yield:
+                        yield staged_to_yield, None
+                    if k0_done:
+                        reason = k0_reason
+                        break
+                    if (
+                        breaker is not None
+                        and breaker.tripped
+                        and (
+                            suffix_drafter is None
+                            or router.suffix_verify_calls == 0
+                            or router.consec_suffix_misses >= 4
+                        )
+                    ):
+                        breaker_handoff = True
+                        break
                     continue
 
                 is_suffix_route = route == "suffix"
@@ -1461,9 +1555,14 @@ def _iter_decode_mtp(
                 if helper is None:
                     # --- Unconstrained prose: zero-cost Suffix linear verify OR Lightning MTP ---
                     anchor = pending_tokens[0]
+                    tracker_active = False
                     if not is_suffix_route:
                         tracker.begin_round()
+                        tracker_active = True
                     tx = None
+                    staged_to_yield = []
+                    round_done = False
+                    round_reason = reason
                     try:
                         drafts_mx: mx.array | None = None
                         if is_suffix_route:
@@ -1636,6 +1735,7 @@ def _iter_decode_mtp(
                                     )
                                 else:
                                     mtp_exhausted = True
+                            tx = None
                             ewma_suffix_p = 0.70 * ewma_suffix_p + 0.30 * (
                                 float(accepted_drafts) / float(max(1, n_draft))
                             )
@@ -1651,6 +1751,8 @@ def _iter_decode_mtp(
                                 target_streams=streams_step,
                                 round_start_pos=p,
                             )
+                            tx = None
+                            tracker_active = False
                             router.record_mtp(
                                 n_draft, accepted_drafts, observe_breaker=False
                             )
@@ -1658,8 +1760,7 @@ def _iter_decode_mtp(
                         remaining -= len(staged_output)
                         context.extend(committed_inputs)
                         draft_ctx.extend(staged_output)
-                        if suffix_drafter is not None and staged_output:
-                            suffix_drafter.commit_tokens(staged_output)
+                        _commit_suffix_tokens(staged_output)
                         p += keep_c
                         mtp_stats["rounds"] += 1
                         mtp_stats["drafted"] += n_draft
@@ -1682,38 +1783,48 @@ def _iter_decode_mtp(
                                 mtp_stats["circuit_breaker_reason"] = (
                                     breaker.trip_reason
                                 )
-                        if staged_output:
-                            yield staged_output, None
-                        if done:
-                            reason = staged_reason
-                            break
-                        assert next_anchor is not None and next_seed is not None
-                        pending_tokens = [next_anchor]
-                        seed_streams = next_seed
-                        if (
-                            not is_suffix_route
-                            and breaker is not None
-                            and breaker.tripped
-                            and (
-                                suffix_drafter is None
-                                or router.suffix_verify_calls == 0
-                                or router.consec_suffix_misses >= 4
-                            )
-                        ):
-                            break
+                        staged_to_yield = staged_output
+                        round_done = done
+                        round_reason = staged_reason
+                        if not done:
+                            assert next_anchor is not None and next_seed is not None
+                            pending_tokens = [next_anchor]
+                            seed_streams = next_seed
                     except BaseException:
                         if tx is not None:
                             tx.rollback()
-                        if not is_suffix_route:
+                        if tracker_active:
                             tracker.rollback()
                         raise
+                    if staged_to_yield:
+                        yield staged_to_yield, None
+                    if round_done:
+                        reason = round_reason
+                        break
+                    if (
+                        not is_suffix_route
+                        and breaker is not None
+                        and breaker.tripped
+                        and (
+                            suffix_drafter is None
+                            or router.suffix_verify_calls == 0
+                            or router.consec_suffix_misses >= 4
+                        )
+                    ):
+                        breaker_handoff = True
+                        break
                 else:
                     # --- Constrained JSON path: zero-cost Suffix linear verify OR `_ConstrainedMtpWalker` ---
                     assert walker is not None and matcher is not None
+                    tracker_active = False
                     if not is_suffix_route:
                         tracker.begin_round()
+                        tracker_active = True
                     tx = None
                     matcher_consumed = 0
+                    staged_to_yield = []
+                    round_done = False
+                    round_reason = reason
                     try:
                         fed_inputs: list[int] = []
                         if is_suffix_route:
@@ -1844,6 +1955,8 @@ def _iter_decode_mtp(
                                     )
                                 else:
                                     mtp_exhausted = True
+                            tx = None
+                            matcher_consumed = 0
                             ewma_suffix_p = 0.70 * ewma_suffix_p + 0.30 * (
                                 float(accepted_drafts)
                                 / float(max(1, len(draft_path)))
@@ -1859,6 +1972,9 @@ def _iter_decode_mtp(
                                 target_streams=streams_step,
                                 round_start_pos=p,
                             )
+                            tx = None
+                            matcher_consumed = 0
+                            tracker_active = False
                             router.record_mtp(
                                 len(draft_path), accepted_drafts, observe_breaker=False
                             )
@@ -1866,8 +1982,7 @@ def _iter_decode_mtp(
                         remaining -= len(staged_output)
                         context.extend(committed_inputs)
                         draft_ctx.extend(staged_output)
-                        if suffix_drafter is not None and staged_output:
-                            suffix_drafter.commit_tokens(staged_output)
+                        _commit_suffix_tokens(staged_output)
                         p += keep_c
                         mtp_stats["rounds"] += 1
                         mtp_stats["drafted"] += len(draft_path)
@@ -1892,39 +2007,44 @@ def _iter_decode_mtp(
                                 mtp_stats["circuit_breaker_reason"] = (
                                     breaker.trip_reason
                                 )
-                        if staged_output:
-                            yield staged_output, None
-                        if done:
-                            reason = staged_reason
-                            break
-                        next_pending_list = list(v_res["next_pending"])
-                        assert next_pending_list
-                        next_seed_row = int(v_res["next_seed_row"])
-                        pending_tokens = next_pending_list
-                        seed_streams = streams_step[
-                            :, next_seed_row : next_seed_row + 1, :
-                        ]
-                        if (
-                            not is_suffix_route
-                            and breaker is not None
-                            and breaker.tripped
-                            and (
-                                suffix_drafter is None
-                                or router.suffix_verify_calls == 0
-                                or router.consec_suffix_misses >= 4
-                            )
-                        ):
-                            break
+                        staged_to_yield = staged_output
+                        round_done = done
+                        round_reason = staged_reason
+                        if not done:
+                            next_pending_list = list(v_res["next_pending"])
+                            assert next_pending_list
+                            next_seed_row = int(v_res["next_seed_row"])
+                            pending_tokens = next_pending_list
+                            seed_streams = streams_step[
+                                :, next_seed_row : next_seed_row + 1, :
+                            ]
                     except BaseException:
                         if matcher_consumed > 0:
                             matcher.rollback(matcher_consumed)
                         if tx is not None:
                             tx.rollback()
-                        if not is_suffix_route:
+                        if tracker_active:
                             tracker.rollback()
                         raise
+                    if staged_to_yield:
+                        yield staged_to_yield, None
+                    if round_done:
+                        reason = round_reason
+                        break
+                    if (
+                        not is_suffix_route
+                        and breaker is not None
+                        and breaker.tripped
+                        and (
+                            suffix_drafter is None
+                            or router.suffix_verify_calls == 0
+                            or router.consec_suffix_misses >= 4
+                        )
+                    ):
+                        breaker_handoff = True
+                        break
 
-            if remaining > 0 and breaker is not None and breaker.tripped:
+            if breaker_handoff and remaining > 0:
                 # Circuit breaker suspended MTP drafting for the remainder of the request:
                 # continue cleanly on the fast ordinary B=1 decode path with 100% bit-exact parity.
                 if eff_deferred_replay and hasattr(cache, "flush_replay_rings"):
@@ -2027,7 +2147,7 @@ def _iter_decode_mtp(
                         output.extend(staged_tail)
                         remaining -= len(staged_tail)
                         if suffix_drafter is not None and preserve_session and staged_tail:
-                            suffix_drafter.commit_tokens(staged_tail)
+                            _commit_suffix_tokens(staged_tail)
                         mtp_stats["ff_bypassed"] += int(v_tail["ff_bypassed"])
                         mtp_stats["ff_spliced"] += int(v_tail["ff_spliced"])
                         if staged_tail:
@@ -2058,7 +2178,7 @@ def _iter_decode_mtp(
                         output.append(picked)
                         remaining -= 1
                         if suffix_drafter is not None and preserve_session:
-                            suffix_drafter.commit_tokens([picked])
+                            _commit_suffix_tokens([picked])
                         yield [int(picked)], None
                         if state.loop_abort and _is_repeat_abort(
                             output, matcher, engine.tokenizer
@@ -2071,6 +2191,8 @@ def _iter_decode_mtp(
                         pending_tokens = [int(picked)]
         finally:
             _sync_cascade_stats()
+            if suffix_drafter is not None and not preserve_session:
+                suffix_drafter.reset_session()
             if eff_deferred_replay and hasattr(cache, "flush_replay_rings"):
                 cache.flush_replay_rings()
 
@@ -2103,6 +2225,7 @@ def run_decode_mtp(
     suffix_min_match_len: int = MOE_SUFFIX_MIN_MATCH_LEN,
     cascade_hysteresis_k0: int = 1,
     max_pending_catchup: int = 64,
+    suffix_excluded_ids: AbstractSet[int] | None = None,
 ) -> GenerationItem:
     """Run exact `B == 1` Lightning MTP (+ optional MoE-calibrated `SessionSuffixTree` cascade) decode."""
     final_item: GenerationItem | None = None
@@ -2123,6 +2246,7 @@ def run_decode_mtp(
         suffix_min_match_len=suffix_min_match_len,
         cascade_hysteresis_k0=cascade_hysteresis_k0,
         max_pending_catchup=max_pending_catchup,
+        suffix_excluded_ids=suffix_excluded_ids,
     ):
         if item is not None:
             final_item = item

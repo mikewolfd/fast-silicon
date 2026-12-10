@@ -412,6 +412,8 @@ def test_real_qwen4_cascade_sha256_parity_unconstrained_and_zero_clone_json(
             assert stats_c["suffix_ring_bytes"] <= 4 * 1024 * 1024
 
             # B. Constrained JSON with real WhitespaceGuardedMatcher and ALL cloning forbidden!
+            from fast_shared.grammar import WhitespaceGuardedMatcher
+
             schema = {
                 "type": "object",
                 "properties": {
@@ -422,7 +424,7 @@ def test_real_qwen4_cascade_sha256_parity_unconstrained_and_zero_clone_json(
                 "additionalProperties": False,
             }
             base_j = eng.generate(
-                "extract", max_tokens=14, json_schema=schema, speculative=False
+                "extract", max_tokens=24, json_schema=schema, speculative=False
             )
             sd_j = eng.get_or_create_session_drafter("json-sess")
             sd_j.add_session_tokens(tok.encode("extract") + list(base_j.token_ids))
@@ -432,10 +434,11 @@ def test_real_qwen4_cascade_sha256_parity_unconstrained_and_zero_clone_json(
 
             monkeypatch.setattr(copy, "copy", _forbid_clone)
             monkeypatch.setattr(copy, "deepcopy", _forbid_clone)
+            monkeypatch.setattr(WhitespaceGuardedMatcher, "deep_copy", _forbid_clone)
 
             casc_j = eng.generate(
                 "extract",
-                max_tokens=14,
+                max_tokens=24,
                 json_schema=schema,
                 speculative=True,
                 suffix_cascade=True,
@@ -445,7 +448,50 @@ def test_real_qwen4_cascade_sha256_parity_unconstrained_and_zero_clone_json(
             assert _sha256_ids(casc_j.token_ids) == _sha256_ids(base_j.token_ids)
             assert casc_j.finish_reason == base_j.finish_reason
             assert stats_j["cascade_enabled"] is True
+            assert stats_j["suffix_rounds"] >= 1
+            assert stats_j["max_suffix_lq_observed"] <= 4
             assert stats_j["max_lq_observed"] <= 5
+
+            # C. deferred_replay=True + explicit ple_packed_caches cascade parity
+            cache_dr = eng._make_b1_cache(len(prompt_ids) + 24)
+            tr_dr = _MtpDraftTracker(model, len(prompt_ids) + 32)
+            last_s_dr = eng._prefill_with_streams(prompt_ids, cache_dr, tr_dr)
+            b1_dr = Qwen4B1State(
+                doc_index=0,
+                phase="answer",
+                cache=cache_dr,
+                next_position=len(prompt_ids),
+                last_streams=last_s_dr,
+                context_ids=tuple(prompt_ids),
+                output_ids=(),
+                remaining_tokens=16,
+                grammar=None,
+                matcher=None,
+                rng=np.random.default_rng(0),
+                temperature=0.0,
+                top_p=1.0,
+                stop_ids=eng.stop_ids,
+                loop_abort=True,
+                telemetry=None,
+            )
+            sd_dr = SessionSuffixTree(
+                max_bytes=256 * 1024, min_ngram=MOE_SUFFIX_MIN_MATCH_LEN, adaptive_gate=True
+            )
+            sd_dr.add_session_tokens(prompt_ids[-8:] + list(base.token_ids))
+            ple_caches = eng._get_ple_packed_caches()
+            res_dr = run_decode_mtp(
+                eng,
+                b1_dr,
+                draft_k=3,
+                mtp_tracker=tr_dr,
+                deferred_replay=True,
+                ple_packed_caches=ple_caches,
+                suffix_drafter=sd_dr,
+                preserve_session=True,
+            )
+            assert _sha256_ids(res_dr.token_ids) == _sha256_ids(base.token_ids)
+            assert eng.last_mtp_stats["deferred_replay"] is True
+            assert eng.last_mtp_stats["suffix_rounds"] >= 1
     finally:
         model.close()
 
@@ -778,3 +824,470 @@ def test_generate_vlm_threads_cascade_drafter_with_exact_parity(
         assert eng.last_mtp_stats is not None
         assert eng.last_mtp_stats["cascade_enabled"] is True
         assert eng.last_mtp_stats["suffix_rounds"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# 5. Round-1 Blind Review Regressions (P0-1, P1-1..P1-5, P2-1..P2-6)
+# ---------------------------------------------------------------------------
+
+
+def test_post_breaker_eos_and_k0_handoff_never_resurrect_p0_1_p2_1(
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """P0-1 & P2-1: post-breaker EOS/loop exit NEVER falls into ordinary fallback; k0 hands off at >=4 misses."""
+    tok = Qwen4Tokenizer(toy_dir)
+    v_sz = tok.mapped_vocab_size
+    safe = [t for t in range(5, min(v_sz, 240)) if t not in (tok.eos_token_id, tok.endoftext_id)]
+    # A. Suffix hits (anchor_prefix + verbatim_span), then 1 MTP miss trips min_rounds=1 breaker
+    #    (consec_suffix_misses==1 < 4, so loop stays alive), then NEXT k0 round hits EOS while remaining > 0!
+    anchor_prefix = safe[0:4]
+    ver_span = safe[4:12]
+    miss_tok = safe[30]
+    miss_tok2 = safe[31]
+    eos_schedule = ver_span + [miss_tok, miss_tok2, tok.eos_token_id, safe[35], safe[36], safe[37]]
+    prompt = anchor_prefix + ver_span + anchor_prefix
+
+    model = _ScriptedMtpTargetModel(
+        vocab_size=v_sz,
+        eos_id=tok.eos_token_id,
+        schedule=eos_schedule,
+        mtp_predict_fn=lambda _pos, _tok: safe[80],  # guaranteed MTP mismatch to trip breaker
+    )
+    fast_trip = MtpCircuitBreakerConfig(
+        min_rounds=1, window_size=1, min_tokens_per_round=10.0, max_zero_accept_streak=1
+    )
+    with FastQwen4Engine(model=model, tokenizer=tok, prefill_chunk_size=4096) as eng:
+        base = eng.generate(prompt, max_tokens=64, speculative=False, loop_abort=False)
+        assert base.token_ids == ver_span + [miss_tok, miss_tok2]
+        assert base.finish_reason == "stop"
+
+        cache = eng._make_b1_cache(len(prompt) + 80)
+        tr = _MtpDraftTracker(model, len(prompt) + 96)
+        last_s = eng._prefill_with_streams(prompt, cache, tr)
+        st = Qwen4B1State(
+            doc_index=0,
+            phase="answer",
+            cache=cache,
+            next_position=len(prompt),
+            last_streams=last_s,
+            context_ids=tuple(prompt),
+            output_ids=(),
+            remaining_tokens=64,
+            grammar=None,
+            matcher=None,
+            rng=np.random.default_rng(0),
+            temperature=0.0,
+            top_p=1.0,
+            stop_ids=eng.stop_ids,
+            loop_abort=False,
+            telemetry=None,
+        )
+        sd = SessionSuffixTree(max_bytes=256 * 1024, min_ngram=3, adaptive_gate=True)
+        res = run_decode_mtp(
+            eng,
+            st,
+            draft_k=3,
+            mtp_tracker=tr,
+            breaker_config=fast_trip,
+            suffix_drafter=sd,
+            preserve_session=False,
+        )
+        assert res.token_ids == base.token_ids  # MUST NOT resurrect safe[35..37] past EOS!
+        assert res.finish_reason == "stop"
+        assert eng.last_mtp_stats["suffix_rounds"] >= 1
+        assert eng.last_mtp_stats["circuit_breaker_tripped"] is True
+        assert eng.last_mtp_stats["ordinary_steps"] == 1  # single k0 EOS step, zero double-feed
+        # Ephemeral drafter wiped on exit (P1-3)
+        assert sd.total_tokens_streamed == 0
+
+        # B. P2-1: after breaker trips at consec_suffix_misses==1, 3 more k0 misses reach >=4 -> hands off to _decode!
+        decode_calls = 0
+        orig_decode = eng._decode
+
+        def _spy_decode(tid, c):
+            nonlocal decode_calls
+            decode_calls += 1
+            return orig_decode(tid, c)
+
+        eng._decode = _spy_decode  # type: ignore[method-assign]
+        cold_tail = [safe[40 + i] for i in range(12)]
+        model.schedule = ver_span + cold_tail + [tok.eos_token_id]
+        base2 = eng.generate(prompt, max_tokens=64, speculative=False, loop_abort=False)
+        decode_calls = 0
+
+        cache2 = eng._make_b1_cache(len(prompt) + 80)
+        tr2 = _MtpDraftTracker(model, len(prompt) + 96)
+        last_s2 = eng._prefill_with_streams(prompt, cache2, tr2)
+        st2 = Qwen4B1State(
+            doc_index=0,
+            phase="answer",
+            cache=cache2,
+            next_position=len(prompt),
+            last_streams=last_s2,
+            context_ids=tuple(prompt),
+            output_ids=(),
+            remaining_tokens=64,
+            grammar=None,
+            matcher=None,
+            rng=np.random.default_rng(0),
+            temperature=0.0,
+            top_p=1.0,
+            stop_ids=eng.stop_ids,
+            loop_abort=False,
+            telemetry=None,
+        )
+        sd2 = SessionSuffixTree(max_bytes=256 * 1024, min_ngram=3, adaptive_gate=True)
+        res2 = run_decode_mtp(
+            eng,
+            st2,
+            draft_k=3,
+            mtp_tracker=tr2,
+            breaker_config=fast_trip,
+            suffix_drafter=sd2,
+            preserve_session=False,
+        )
+        assert res2.token_ids == base2.token_ids
+        assert res2.finish_reason == "stop"
+        assert eng.last_mtp_stats["circuit_breaker_tripped"] is True
+        assert decode_calls >= 1  # cleanly handed off from k0 to fast engine._decode!
+
+
+def test_early_stream_generator_exit_never_rolls_back_committed_state_p1_1(
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """P1-1: breaking out of `generate_chat_stream` (`GeneratorExit`) must never roll back committed tx/tracker/matcher."""
+    tok = Qwen4Tokenizer(toy_dir)
+    body = "ab" * 16
+    prose_ids = tok.encode(body) + [tok.eos_token_id]
+    model = _ScriptedMtpTargetModel(
+        vocab_size=tok.mapped_vocab_size, eos_id=tok.eos_token_id, schedule=prose_ids
+    )
+    tx_rollbacks = 0
+    orig_verify = model.forward_verify_mtp
+
+    def _spy_verify(*args, **kwargs):
+        out, am, tx = orig_verify(*args, **kwargs)
+        orig_rb = tx.rollback
+
+        def _rb():
+            nonlocal tx_rollbacks
+            tx_rollbacks += 1
+            return orig_rb()
+
+        tx.rollback = _rb
+        return out, am, tx
+
+    model.forward_verify_mtp = _spy_verify  # type: ignore[method-assign]
+
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=4096, suffix_cascade=True
+    ) as eng:
+        # 1. Unconstrained early close
+        gen = eng.generate_chat_stream(
+            [{"role": "user", "content": body}],
+            max_tokens=48,
+            speculative=True,
+            suffix_cascade=True,
+            loop_abort=False,
+        )
+        first = next(gen)
+        second = next(gen)
+        assert "content" in first and "content" in second
+        gen.close()
+        assert tx_rollbacks == 0
+        # Ephemeral drafter wiped in finally even after GeneratorExit!
+        assert eng._ephemeral_suffix_drafter is not None
+        assert eng._ephemeral_suffix_drafter.total_tokens_streamed == 0
+
+        # 2. Constrained JSON early close (verifies matcher rollback is NOT fired on GeneratorExit!)
+        schema = {
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "integer"}},
+            "required": ["a", "b"],
+            "additionalProperties": False,
+        }
+        helper = Qwen4GrammarHelper(tok, schema)
+        target_j = tok.encode('{"a": "ababab", "b": 12}')
+        model.schedule = target_j[len(helper.upfront_ff) :] + [tok.eos_token_id]
+        gen_j = eng.generate_chat_stream(
+            [{"role": "user", "content": "extract"}],
+            json_schema=schema,
+            max_tokens=32,
+            speculative=True,
+            suffix_cascade=True,
+            loop_abort=False,
+        )
+        _ = next(gen_j)
+        _ = next(gen_j)
+        gen_j.close()
+        assert tx_rollbacks == 0
+
+
+def test_vlm_vision_token_sanitization_prompt_first_256_pads_p1_2(
+    toy_dir: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2: VLM prompts with >= 256 `QWEN4_IMAGE_TOKEN_ID` pads collapse to 1 sentinel without flooding ring."""
+    from PIL import Image
+    from fast_qwen4 import vision as vision_mod
+    from fast_qwen4.vision import (
+        QWEN4_IMAGE_TOKEN_ID,
+        QWEN4_VISION_END_ID,
+        QWEN4_VISION_START_ID,
+    )
+
+    tok = Qwen4Tokenizer(toy_dir)
+    prompt_body = "ab" * 10
+    out_toks = tok.encode(prompt_body)
+    n_vis_pads = 256
+    model = _ScriptedMtpTargetModel(
+        vocab_size=tok.mapped_vocab_size,
+        eos_id=tok.eos_token_id,
+        schedule=out_toks + [tok.eos_token_id],
+        max_pos=2048,
+    )
+
+    class _StubVision256:
+        spatial_merge_size = 2
+        cfg = SimpleNamespace(patch_size=16, spatial_merge_size=2)
+
+        def __call__(self, _px, _grid):
+            return mx.zeros((n_vis_pads, model.config.hidden_size), dtype=mx.bfloat16)
+
+    def _build_real_pads_prompt(_tok, n_vis, prompt_text, *, prompt_first=False, **_kw):
+        text_ids = list(_tok.encode(prompt_text))
+        vis_span = [QWEN4_VISION_START_ID] + [QWEN4_IMAGE_TOKEN_ID] * int(n_vis) + [QWEN4_VISION_END_ID]
+        if prompt_first:
+            return text_ids + vis_span + [1, 2]
+        return [1, 2] + vis_span + text_ids
+
+    def _stub_mrope(prompt_ids, **_kw):
+        n = len(prompt_ids)
+        return mx.broadcast_to(mx.arange(n, dtype=mx.int32)[None, None, :], (3, 1, n)), 0
+
+    def _stub_vlm_prefill(m, prompt_ids, _v_emb, _pos_3d, cache, *, mtp_tracker=None, return_streams=False, **_kw):
+        ids_mx = mx.array([prompt_ids], dtype=mx.int32)
+        mixed, streams = m.forward_hidden(ids_mx, cache, return_streams=True)
+        if mtp_tracker is not None and len(prompt_ids) > 1:
+            mtp_tracker.warm_chunk(prompt_ids[1:], streams[:, :-1, :], 0)
+        return (mixed[:, -1:, :], streams[:, -1:, :]) if return_streams else mixed
+
+    monkeypatch.setattr(vision_mod, "build_qwen4_multimodal_prompt", _build_real_pads_prompt)
+    monkeypatch.setattr(vision_mod, "qwen4_multimodal_prefill", _stub_vlm_prefill)
+    import fast_shared.qwen35_vision as qv_mod
+
+    monkeypatch.setattr(qv_mod, "compute_mrope_positions", _stub_mrope)
+    monkeypatch.setattr(
+        qv_mod,
+        "build_qwen_vision_inputs",
+        lambda *_a, **_kw: SimpleNamespace(
+            pixel_values=np.zeros((16, 12), dtype=np.float32), grid_thw=(1, 16, 16)
+        ),
+    )
+
+    img = Image.new("RGB", (64, 64), color=(100, 120, 140))
+    with FastQwen4Engine(
+        model=model,
+        tokenizer=tok,
+        vision_model=_StubVision256(),
+        prefill_chunk_size=4096,
+        suffix_cascade=True,
+    ) as eng:
+        base = eng.generate_vlm(
+            img, prompt=prompt_body, max_tokens=40, speculative=False, loop_abort=False, prompt_first=True
+        )
+        sd = eng.get_or_create_session_drafter("vlm-256")
+        casc = eng.generate_vlm(
+            img,
+            prompt=prompt_body,
+            max_tokens=40,
+            speculative=True,
+            suffix_cascade=True,
+            session_id="vlm-256",
+            loop_abort=False,
+            prompt_first=True,
+        )
+        assert _sha256_ids(casc.token_ids) == _sha256_ids(base.token_ids)
+        assert eng.last_mtp_stats["suffix_rounds"] >= 1
+        # 258 vision tokens collapsed into 1 sentinel -> total_tokens_streamed stays small (<< 256)!
+        assert sd.total_tokens_streamed < 120
+        assert QWEN4_IMAGE_TOKEN_ID not in list(sd._ring)
+        assert QWEN4_VISION_START_ID not in list(sd._ring)
+        assert QWEN4_VISION_END_ID not in list(sd._ring)
+
+
+def test_reentrant_stream_guard_and_ephemeral_finally_cleanup_p1_3(
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """P1-3: same-thread re-entrant stream/generate fails closed; ephemeral drafter always wipes on finish/error."""
+    tok = Qwen4Tokenizer(toy_dir)
+    body = "ab" * 12
+    prose_ids = tok.encode(body) + [tok.eos_token_id]
+    model = _ScriptedMtpTargetModel(
+        vocab_size=tok.mapped_vocab_size, eos_id=tok.eos_token_id, schedule=prose_ids
+    )
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=4096, suffix_cascade=True
+    ) as eng:
+        g1 = eng.generate_chat_stream(
+            [{"role": "user", "content": body}],
+            max_tokens=40,
+            speculative=True,
+            suffix_cascade=True,
+            loop_abort=False,
+        )
+        _ = next(g1)
+        # Same-thread concurrent stream must fail closed with RuntimeError
+        g2 = eng.generate_chat_stream(
+            [{"role": "user", "content": "other"}],
+            max_tokens=8,
+            speculative=True,
+        )
+        with pytest.raises(RuntimeError, match="re-entrant"):
+            next(g2)
+        # Same-thread generate while stream is active must also fail closed
+        with pytest.raises(RuntimeError, match="generate_chat_stream is active"):
+            eng.generate([10, 11, 12], max_tokens=8, speculative=True)
+
+        # Closing g1 cleanly releases stream lock and wipes ephemeral drafter
+        g1.close()
+        assert eng._active_stream is False
+        assert eng._ephemeral_suffix_drafter is not None
+        assert eng._ephemeral_suffix_drafter.total_tokens_streamed == 0
+
+        # Subsequent normal ephemeral generate succeeds and wipes ephemeral drafter in finally
+        res = eng.generate(tok.encode(body), max_tokens=20, speculative=True, loop_abort=False)
+        assert len(res.token_ids) > 0
+        assert eng._ephemeral_suffix_drafter.total_tokens_streamed == 0
+
+
+def test_bool_args_moe_k_cap_chat_thinking_and_engine_false_precedence_p1_4_p1_5_p2(
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """P1-4, P1-5, P2-2, P2-4, P2-5: bool rejection, k_suffix<=3 cap, chat validation, engine suffix_cascade=False precedence."""
+    from fast_qwen4.mtp import _draft_suffix_candidates
+
+    tok = Qwen4Tokenizer(toy_dir)
+    model = _ScriptedMtpTargetModel(
+        vocab_size=tok.mapped_vocab_size, eos_id=tok.eos_token_id, schedule=[10, 11, tok.eos_token_id]
+    )
+    # P1-4: _MtpDraftTracker bool rejection
+    with pytest.raises(ValueError, match="bool"):
+        _MtpDraftTracker(model, True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bool"):
+        _MtpDraftTracker(model, 32, max_pending_catchup=True)  # type: ignore[arg-type]
+
+    # P1-5 + P2-5: engine suffix_cascade=False honored even with session_id (overridden only by explicit True)
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=4096, suffix_cascade=False
+    ) as eng_off:
+        d_none, keep_none = eng_off._resolve_cascade_drafter(session_id="s-off")
+        assert d_none is None and keep_none is False
+        d_on, keep_on = eng_off._resolve_cascade_drafter(
+            suffix_cascade=True, session_id="s-off"
+        )
+        assert d_on is not None and keep_on is True
+
+        # P1-5: chat(..., enable_thinking=True, suffix_cascade="bogus") fails closed with ValueError!
+        with pytest.raises(ValueError, match="suffix_cascade"):
+            eng_off.chat(
+                [{"role": "user", "content": "hi"}],
+                enable_thinking=True,
+                suffix_cascade="bogus",
+            )
+
+        # P1-4 + P2-4: run_decode_mtp bool rejection & suffix_max_draft_k <= MOE_SUFFIX_MAX_DRAFT_K (3)
+        cache = eng_off._make_b1_cache(64)
+        tr = _MtpDraftTracker(model, 64)
+        last_s = eng_off._prefill_with_streams([10, 11, 12], cache, tr)
+        st = Qwen4B1State(
+            doc_index=0,
+            phase="answer",
+            cache=cache,
+            next_position=3,
+            last_streams=last_s,
+            context_ids=(10, 11, 12),
+            output_ids=(),
+            remaining_tokens=4,
+            grammar=None,
+            matcher=None,
+            rng=np.random.default_rng(0),
+            temperature=0.0,
+            top_p=1.0,
+            stop_ids=eng_off.stop_ids,
+            loop_abort=False,
+            telemetry=None,
+        )
+        for bad_kw in (
+            {"draft_k": True},
+            {"draft_k": 2, "suffix_max_draft_k": True},
+            {"draft_k": 2, "suffix_max_draft_k": 4},  # > MOE_SUFFIX_MAX_DRAFT_K == 3!
+            {"draft_k": 2, "cascade_hysteresis_k0": True},
+            {"draft_k": 2, "max_pending_catchup": True},
+        ):
+            with pytest.raises(ValueError):
+                run_decode_mtp(eng_off, st, mtp_tracker=tr, **bad_kw)  # type: ignore[arg-type]
+
+    # P2-2: removing 0.35 floor lets Dinkelbach return 0 on low ewma_suffix_p + ambiguous 3-gram!
+    sd_low = SessionSuffixTree(max_bytes=256 * 1024, min_ngram=3, adaptive_gate=False)
+    # 3 distinct continuations after [10, 11, 12] -> top_share = 1/3, match_len = 3 -> confidence = 0.25
+    sd_low.add_session_tokens([10, 11, 12, 20, 21, 22])
+    sd_low.add_session_tokens([10, 11, 12, 30, 31, 32])
+    sd_low.add_session_tokens([10, 11, 12, 40, 41, 42])
+    sd_low.begin_request([10, 11, 12])
+    # With ewma_suffix_p = 0.05 -> p_hat = 0.5*0.05 + 0.5*0.25 = 0.15 < 0.202 -> w_opt == 0!
+    drafts_low = _draft_suffix_candidates(
+        sd_low,
+        [10, 11, 12],
+        suffix_avail=3,
+        m_pend=1,
+        eff_suffix_max_k=3,
+        eff_suffix_min_match_len=3,
+        ewma_suffix_p=0.05,
+        matcher=None,
+        stop_ids=frozenset({0}),
+        helper=None,
+        vocab_size=200,
+        new_to_old=None,
+        old_to_new=None,
+    )
+    assert drafts_low == []
+
+
+def test_short_max_tokens_0_1_2_and_mid_draft_stop_ids_parity_p2_6(
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """P2-6: exact parity for max_tokens in (0, 1, 2) and mid-draft EOS stop_ids."""
+    tok = Qwen4Tokenizer(toy_dir)
+    v_sz = tok.mapped_vocab_size
+    safe = [t for t in range(5, min(v_sz, 200)) if t not in (tok.eos_token_id, tok.endoftext_id)]
+    prefix = safe[0:4]
+    span = safe[4:12]
+    prompt = prefix + span + prefix
+
+    # A. max_tokens in (0, 1, 2)
+    model = _ScriptedMtpTargetModel(
+        vocab_size=v_sz, eos_id=tok.eos_token_id, schedule=span + [tok.eos_token_id]
+    )
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=4096, suffix_cascade=True
+    ) as eng:
+        for mt in (0, 1, 2):
+            base = eng.generate(prompt, max_tokens=mt, speculative=False, loop_abort=False)
+            casc = eng.generate(
+                prompt, max_tokens=mt, speculative=True, suffix_cascade=True, loop_abort=False
+            )
+            assert _sha256_ids(casc.token_ids) == _sha256_ids(base.token_ids)
+            assert casc.finish_reason == base.finish_reason
+
+        # B. Mid-draft stop_ids: suffix proposes [span[1], span[2], span[3]], target emits span[1] then EOS at j=1!
+        model.schedule = [span[0], span[1], tok.eos_token_id, span[3], span[4]]
+        base_stop = eng.generate(prompt, max_tokens=16, speculative=False, loop_abort=False)
+        casc_stop = eng.generate(
+            prompt, max_tokens=16, speculative=True, suffix_cascade=True, loop_abort=False
+        )
+        assert base_stop.token_ids == [span[0], span[1]]
+        assert casc_stop.token_ids == base_stop.token_ids
+        assert casc_stop.finish_reason == base_stop.finish_reason == "stop"
+        assert eng.last_mtp_stats["suffix_rounds"] >= 1
+

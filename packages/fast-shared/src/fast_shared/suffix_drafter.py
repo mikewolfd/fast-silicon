@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import heapq
 import math
+from types import MappingProxyType
 from typing import TYPE_CHECKING, AbstractSet, Any
 
 import numpy as np
@@ -1212,19 +1213,26 @@ class SessionSuffixTree:
 # Measured Qwen4-35B-A3B 256-expert MoE relative target verify cost C_tgt(w) for w drafted tokens
 # (L_q = w + 1 tokens verified in parallel). Shared across fs-e6uu (Suffix -> MTP Cascade) and
 # fs-3c4l (HybridSpec draft-side Dinkelbach dynamic length selector).
-MOE_C_TGT: dict[int, float] = {
-    0: 1.00,
-    1: 1.20,
-    2: 1.48,
-    3: 1.73,
-    4: 2.02,
-    5: 2.18,
-    6: 2.38,
-    7: 2.55,
-}
+MOE_C_TGT: Mapping[int, float] = MappingProxyType(
+    {
+        0: 1.00,
+        1: 1.20,
+        2: 1.48,
+        3: 1.73,
+        4: 2.02,
+        5: 2.18,
+        6: 2.38,
+        7: 2.55,
+    }
+)
 MOE_SUFFIX_MAX_DRAFT_K: int = 3  # L_q <= 4 default cap on 256E MoE (avoids L_q=5 expert-union cliff)
 MOE_SUFFIX_MIN_MATCH_LEN: int = 3
 MOE_CPU_SUFFIX_COST: float = 0.002  # ~0.047 ms CPU lookup vs ~22 ms target MoE verify step
+
+
+def _reject_bool_numeric(val: Any, name: str) -> None:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a numeric value, not bool; got {val!r}")
 
 
 def select_dinkelbach_draft_len(
@@ -1245,34 +1253,55 @@ def select_dinkelbach_draft_len(
     `E[tok(w, p_hat)] = sum_{i=0}^{w} p_hat^i` new tokens at relative cost
     `cost_curve[(base_rows - 1) + w] + fixed_overhead + w * draft_overhead_per_tok`.
 
-    Returns `w* in [0, min(max_avail, max_w)]`. Returns `0` when no `w >= 1` strictly beats
-    the `w = 0` baseline rate (`1.0 / cost_curve[base_rows - 1]`) or `min_rate` (when supplied).
+    Returns `w* in [0, min(max_avail, max_w)]`. Fails closed (returns `0`) on non-finite / negative
+    overheads, `min_rate=NaN/+inf`, `base_rows < 1`, or when no `w >= 1` strictly beats baseline
+    `w = 0` (`1.0 / cost_curve[base_rows - 1]`) and `min_rate`. Rejects `bool` numeric arguments.
     """
+    _reject_bool_numeric(p_hat, "p_hat")
+    _reject_bool_numeric(max_avail, "max_avail")
+    _reject_bool_numeric(max_w, "max_w")
+    _reject_bool_numeric(base_rows, "base_rows")
+    _reject_bool_numeric(draft_overhead_per_tok, "draft_overhead_per_tok")
+    _reject_bool_numeric(fixed_overhead, "fixed_overhead")
+    if min_rate is not None:
+        _reject_bool_numeric(min_rate, "min_rate")
+
     eff_max_avail = int(max_avail)
     eff_max_w = int(max_w)
-    if eff_max_avail <= 0 or eff_max_w <= 0:
+    eff_base_rows = int(base_rows)
+    if eff_max_avail <= 0 or eff_max_w <= 0 or eff_base_rows < 1:
         return 0
     try:
         p_raw = float(p_hat)
+        per_tok_oh = float(draft_overhead_per_tok)
+        fix_oh = float(fixed_overhead)
     except (TypeError, ValueError):
         return 0
     if not math.isfinite(p_raw) or p_raw <= 0.0:
         return 0
+    if not math.isfinite(per_tok_oh) or per_tok_oh < 0.0:
+        return 0
+    if not math.isfinite(fix_oh) or fix_oh < 0.0:
+        return 0
     p = min(1.0, p_raw)
 
     curve = MOE_C_TGT if cost_curve is None else cost_curve
-    base_idx = max(0, int(base_rows) - 1)
+    base_idx = eff_base_rows - 1
     base_cost = curve.get(base_idx)
     if base_cost is None or not math.isfinite(float(base_cost)) or float(base_cost) <= 0.0:
         return 0
 
     best_w = 0
     best_rate = 1.0 / float(base_cost)
-    if min_rate is not None and math.isfinite(float(min_rate)):
-        best_rate = max(best_rate, float(min_rate))
+    if min_rate is not None:
+        try:
+            mr_val = float(min_rate)
+        except (TypeError, ValueError):
+            return 0
+        if math.isnan(mr_val) or (math.isinf(mr_val) and mr_val > 0.0):
+            return 0
+        best_rate = max(best_rate, mr_val)
 
-    per_tok_oh = max(0.0, float(draft_overhead_per_tok))
-    fix_oh = max(0.0, float(fixed_overhead))
     cap = min(eff_max_avail, eff_max_w)
     p_pow = 1.0
     exp_tok = 1.0
@@ -1286,7 +1315,7 @@ def select_dinkelbach_draft_len(
         p_pow *= p
         exp_tok += p_pow
         total_cost = c_val + fix_oh + float(w) * per_tok_oh
-        if total_cost <= 0.0:
+        if not math.isfinite(total_cost) or total_cost <= 0.0:
             continue
         rate = exp_tok / total_cost
         if rate > best_rate:
@@ -1344,6 +1373,7 @@ class LazyMtpCatchupTracker:
         max_pending: int = 64,
         auto_flush_fn: Callable[[list[int], Any, list[int], bool], None] | None = None,
     ) -> None:
+        _reject_bool_numeric(max_pending, "max_pending")
         if int(max_pending) <= 0:
             raise ValueError(f"max_pending must be positive, got {max_pending}")
         self.max_pending: int = int(max_pending)
@@ -1434,6 +1464,7 @@ class CascadeRouterState:
         hysteresis_k0: int = 1,
         mtp_breaker: MtpCircuitBreaker | Any | None = None,
     ) -> None:
+        _reject_bool_numeric(hysteresis_k0, "hysteresis_k0")
         if int(hysteresis_k0) < 1:
             raise ValueError(f"hysteresis_k0 must be >= 1, got {hysteresis_k0}")
         self.hysteresis_k0: int = int(hysteresis_k0)

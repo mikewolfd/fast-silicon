@@ -166,6 +166,31 @@ def test_dinkelbach_moe_selector_exact_monotonic_and_caps() -> None:
         select_dinkelbach_draft_len(0.50, 3, draft_overhead_per_tok=0.50) == 0
     )
 
+    # P1-4 hardening: immutable MOE_C_TGT, NaN/+inf min_rate, NaN/negative overheads, base_rows < 1, bool rejection
+    with pytest.raises(TypeError):
+        MOE_C_TGT[0] = 9.0  # type: ignore[index]
+    assert select_dinkelbach_draft_len(0.95, 3, min_rate=math.nan) == 0
+    assert select_dinkelbach_draft_len(0.95, 3, min_rate=math.inf) == 0
+    assert select_dinkelbach_draft_len(0.95, 3, min_rate=-math.inf) == 3
+    assert select_dinkelbach_draft_len(0.95, 3, fixed_overhead=math.nan) == 0
+    assert select_dinkelbach_draft_len(0.95, 3, fixed_overhead=-0.01) == 0
+    assert select_dinkelbach_draft_len(0.95, 3, draft_overhead_per_tok=math.nan) == 0
+    assert select_dinkelbach_draft_len(0.95, 3, draft_overhead_per_tok=-0.01) == 0
+    assert select_dinkelbach_draft_len(0.95, 3, base_rows=0) == 0
+    assert select_dinkelbach_draft_len(0.95, 3, base_rows=-2) == 0
+
+    for bad_kw in (
+        {"p_hat": True, "max_avail": 3},
+        {"p_hat": 0.9, "max_avail": True},
+        {"p_hat": 0.9, "max_avail": 3, "max_w": True},
+        {"p_hat": 0.9, "max_avail": 3, "base_rows": True},
+        {"p_hat": 0.9, "max_avail": 3, "draft_overhead_per_tok": False},
+        {"p_hat": 0.9, "max_avail": 3, "fixed_overhead": True},
+        {"p_hat": 0.9, "max_avail": 3, "min_rate": True},
+    ):
+        with pytest.raises(ValueError, match="bool"):
+            select_dinkelbach_draft_len(**bad_kw)  # type: ignore[arg-type]
+
 
 def test_cascade_router_state_isolation_and_hysteresis() -> None:
     """Verify `CascadeRouterState` hysteresis, transitions, and `observe_breaker=False` isolation."""
@@ -208,8 +233,12 @@ def test_cascade_router_state_isolation_and_hysteresis() -> None:
 def test_lazy_mtp_catchup_and_router_validation() -> None:
     with pytest.raises(ValueError, match="max_pending"):
         LazyMtpCatchupTracker(max_pending=0)
+    with pytest.raises(ValueError, match="bool"):
+        LazyMtpCatchupTracker(max_pending=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="hysteresis_k0"):
         CascadeRouterState(hysteresis_k0=0)
+    with pytest.raises(ValueError, match="bool"):
+        CascadeRouterState(hysteresis_k0=True)  # type: ignore[arg-type]
     tr = LazyMtpCatchupTracker(max_pending=4)
     with pytest.raises(ValueError, match="Mismatched"):
         tr.enqueue_many([1, 2], [np.zeros((1, 4))], start_pos=0)
