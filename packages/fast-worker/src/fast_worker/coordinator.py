@@ -35,6 +35,7 @@ from .models import (
     NodeConfig,
     NodeTelemetry,
     QueueConfig,
+    compute_code_fingerprint,
 )
 from .protocol import (
     API_VERSION,
@@ -47,7 +48,10 @@ from .protocol import (
     MAX_BUNDLE_BYTES,
     MAX_LOG_READ_LIMIT,
     ROUTE_GC,
+    ROUTE_RESTART,
     AuthError,
+    ClaimResult,
+    ConflictError,
     FastWorkerError,
     GcRequest,
     GcResult,
@@ -908,8 +912,8 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             if any(part in (".", "..") for part in raw_parts):
                 raise ValidationError("Dot segments are not allowed in request path")
 
-            # Route /v1/health before mandatory bearer check (supports minimal unauth liveness).
-            if raw_parts == ["v1", "health"]:
+            # Route /v1/health and /healthz before mandatory bearer check (supports minimal unauth liveness).
+            if raw_parts in (["v1", "health"], ["healthz"]):
                 if method != "GET":
                     self._check_bearer_auth(allow_unauth=False)
                     raise FastWorkerError(
@@ -917,7 +921,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                         status_code=405,
                         error_code="method_not_allowed",
                     )
-                self._handle_health()
+                self._handle_health(is_healthz=(raw_parts == ["healthz"]))
                 return
 
             # All other routes require valid constant-time bearer authentication.
@@ -962,6 +966,13 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             if method != "POST":
                 raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
             self._handle_gc()
+            return
+
+        # /v1/restart
+        if f"/{parts[0]}/{section}" == ROUTE_RESTART and n == 2:
+            if method != "POST":
+                raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
+            self._handle_restart()
             return
 
         # /v1/nodes...
@@ -1095,18 +1106,21 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
     # Route Handlers
     # ------------------------------------------------------------------
 
-    def _handle_health(self) -> None:
+    def _handle_health(self, *, is_healthz: bool = False) -> None:
         authenticated = self._check_bearer_auth(allow_unauth=True)
+        coord = self.server.coordinator
         payload: dict[str, Any] = {
             "ok": True,
             "service": SERVICE_NAME,
             "api_version": API_VERSION,
         }
+        if is_healthz:
+            payload["code_fingerprint"] = coord.code_fingerprint
         if authenticated:
-            coord = self.server.coordinator
             payload["authenticated"] = True
             payload["pid"] = os.getpid()
             payload["instance_id"] = coord.instance_id
+            payload["code_fingerprint"] = coord.code_fingerprint
             payload["uptime_sec"] = round(max(0.0, time.monotonic() - coord._started_mono), 3)
         self._send_json(200, payload)
 
@@ -1129,11 +1143,35 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             tag=tag,
             limit=limit,
         )
+        status.coordinator_code_fingerprint = coord.code_fingerprint
         stale_sec = coord._config.node_stale_sec
         for node in status.nodes:
             if node.status == "online" and (status.server_time - node.last_heartbeat_at) > stale_sec:
                 node.status = "stale"
         self._send_json(200, status.to_dict())
+
+    def _handle_restart(self) -> None:
+        body = self._read_json_body(allow_empty=True)
+        raw_when_idle = body.get("when_idle", True)
+        if not isinstance(raw_when_idle, bool):
+            raise ValidationError("when_idle must be a boolean")
+        raw_force = body.get("force", False)
+        if not isinstance(raw_force, bool):
+            raise ValidationError("force must be a boolean")
+        raw_timeout = body.get("timeout_sec", 600.0)
+        if (
+            isinstance(raw_timeout, bool)
+            or not isinstance(raw_timeout, (int, float))
+            or not math.isfinite(float(raw_timeout))
+            or float(raw_timeout) < 0.0
+        ):
+            raise ValidationError("timeout_sec must be a finite number >= 0")
+        result = self.server.coordinator.request_restart(
+            when_idle=raw_when_idle,
+            timeout_sec=float(raw_timeout),
+            force=raw_force,
+        )
+        self._send_json(200, result)
 
     def _handle_gc(self) -> None:
         body = self._read_json_body(allow_empty=True)
@@ -1275,6 +1313,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         job = coord.store.cancel_job(job_id, reason=reason)
         if job.state in TERMINAL_JOB_STATES:
             coord._log_hub.notify_all()
+            coord._notify_job_state_change()
         self._send_json(200, job.to_dict())
 
     def _handle_claim_job(self) -> None:
@@ -1284,6 +1323,20 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         lease_ttl_sec = body.get("lease_ttl_sec", DEFAULT_LEASE_TTL_SEC)
         raw_tel = body.get("telemetry")
         telemetry = NodeTelemetry.from_dict(raw_tel) if raw_tel is not None else None
+        if coord.draining_for_restart:
+            if telemetry is not None:
+                try:
+                    coord.store.heartbeat_node(node_id, telemetry)
+                except Exception:
+                    pass
+            res = ClaimResult(
+                job=None,
+                needs_strict_drain=False,
+                retry_after_sec=1.0,
+                reason="coordinator_restarting",
+            )
+            self._send_json(200, res.to_dict())
+            return
         result = coord.store.claim_next_job(
             node_id,
             lease_ttl_sec=lease_ttl_sec,
@@ -1324,6 +1377,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         job = coord.store.release_claim(job_id, node_id, fencing_token, reason=reason)
         if job.state in TERMINAL_JOB_STATES:
             coord._log_hub.notify_all()
+        coord._notify_job_state_change()
         self._send_json(200, job.to_dict())
 
     def _handle_complete_job(self, job_id: str) -> None:
@@ -1363,6 +1417,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         )
         if job.state in TERMINAL_JOB_STATES:
             coord._log_hub.notify_all()
+        coord._notify_job_state_change()
         self._send_json(200, job.to_dict())
 
     def _handle_append_job_logs(self, job_id: str) -> None:
@@ -1563,6 +1618,7 @@ class CoordinatorServer:
         self._bind_host: str = _strip_ipv6_brackets(config.bind_host)
         self._actual_port: int = int(config.port)
         self._instance_id: str = secrets.token_hex(16)
+        self._code_fingerprint: str = compute_code_fingerprint()
         self._started_at: float = 0.0
         self._started_mono: float = 0.0
 
@@ -1585,6 +1641,11 @@ class CoordinatorServer:
         self._maint_thread: threading.Thread | None = None
         self._shutdown_event = threading.Event()
         self._lifecycle_lock = threading.RLock()
+        self._restart_cond = threading.Condition(self._lifecycle_lock)
+        self._restart_event = threading.Event()
+        self._draining_for_restart: bool = False
+        self._restart_requested: bool = False
+        self._restart_force: bool = False
         self._started: bool = False
         self._closed: bool = False
         self._wrote_daemon_json: bool = False
@@ -1657,6 +1718,87 @@ class CoordinatorServer:
         return self._instance_id
 
     @property
+    def code_fingerprint(self) -> str:
+        return self._code_fingerprint
+
+    @property
+    def draining_for_restart(self) -> bool:
+        with self._lifecycle_lock:
+            return bool(self._draining_for_restart)
+
+    @property
+    def restart_requested(self) -> bool:
+        with self._lifecycle_lock:
+            return bool(self._restart_requested)
+
+    @property
+    def restart_force(self) -> bool:
+        with self._lifecycle_lock:
+            return bool(self._restart_force)
+
+    @property
+    def restart_event(self) -> threading.Event:
+        return self._restart_event
+
+    def _notify_job_state_change(self) -> None:
+        with self._restart_cond:
+            self._restart_cond.notify_all()
+
+    def request_restart(
+        self,
+        *,
+        when_idle: bool = True,
+        timeout_sec: float = 600.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Stop admitting new jobs, optionally wait for active jobs to finish, then signal restart (fs-bj2o)."""
+        start_mono = time.monotonic()
+        running = self.store.list_jobs(state=JobState.RUNNING, limit=1000)
+        if not when_idle and not force and running:
+            raise ConflictError(
+                f"cannot restart while {len(running)} job(s) are running; "
+                "pass --when-idle to wait for completion or --force to interrupt"
+            )
+
+        with self._lifecycle_lock:
+            self._draining_for_restart = True
+
+        if when_idle and not force:
+            deadline = start_mono + max(0.0, float(timeout_sec))
+            while True:
+                running = self.store.list_jobs(state=JobState.RUNNING, limit=1000)
+                if not running or self._shutdown_event.is_set():
+                    break
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    with self._lifecycle_lock:
+                        self._draining_for_restart = False
+                    raise ConflictError(
+                        f"timed out after {float(timeout_sec):.1f}s waiting for "
+                        f"{len(running)} running job(s) to finish; running jobs were not interrupted"
+                    )
+                with self._restart_cond:
+                    self._restart_cond.wait(timeout=min(rem, 0.1))
+
+        waited_sec = round(max(0.0, time.monotonic() - start_mono), 3)
+        with self._lifecycle_lock:
+            self._restart_requested = True
+            self._restart_force = bool(force)
+        timer = threading.Timer(0.05, self._restart_event.set)
+        timer.daemon = True
+        timer.start()
+        return {
+            "restarting": True,
+            "when_idle": bool(when_idle),
+            "force": bool(force),
+            "waited_sec": waited_sec,
+            "active_jobs": len(running),
+            "pid": os.getpid(),
+            "instance_id": self._instance_id,
+            "code_fingerprint": self._code_fingerprint,
+        }
+
+    @property
     def store(self) -> StateStore:
         if self._store is None:
             raise RuntimeError("CoordinatorServer has not been started")
@@ -1696,6 +1838,7 @@ class CoordinatorServer:
             "port": self._actual_port,
             "pid": os.getpid(),
             "instance_id": self._instance_id,
+            "code_fingerprint": self._code_fingerprint,
             "started_at": self._started_at,
             "token_path": str(self._token_path) if self._token_path is not None else None,
             "db_path": str(self._db_path),
@@ -1732,6 +1875,8 @@ class CoordinatorServer:
                 break
             try:
                 reaped = self.store.reap_expired_leases(now=time.time())
+                if reaped:
+                    self._notify_job_state_change()
                 if any(job.state in TERMINAL_JOB_STATES for job in reaped):
                     self._log_hub.notify_all()
             except Exception:

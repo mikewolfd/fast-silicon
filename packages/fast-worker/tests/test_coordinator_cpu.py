@@ -1971,4 +1971,120 @@ def test_wildcard_bind_daemon_json_loopback_url_and_local_node_id(tmp_path: Path
         assert client.health()["ok"] is True
 
 
+def test_code_fingerprint_healthz_status_and_safe_restart_when_idle_fs_bj2o(
+    tmp_path: Path,
+) -> None:
+    """fs-bj2o: code fingerprint exposed in /healthz, /v1/health, /v1/status; restart --when-idle drains, waits for running job, never kills it, and preserves queued jobs."""
+    from fast_worker.models import BurdenState, Profile, compute_code_fingerprint
+
+    # 1. Deterministic fingerprint changes iff *.py contents change.
+    fake_pkg = tmp_path / "pkg"
+    fake_pkg.mkdir()
+    (fake_pkg / "a.py").write_text("x = 1\n", encoding="utf-8")
+    fp1 = compute_code_fingerprint(fake_pkg)
+    assert fp1 == compute_code_fingerprint(fake_pkg)
+    (fake_pkg / "a.py").write_text("x = 2\n", encoding="utf-8")
+    fp2 = compute_code_fingerprint(fake_pkg)
+    assert fp1 != fp2
+
+    state_dir = tmp_path / "state"
+    with _make_server(state_dir) as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        expected_fp = srv.code_fingerprint
+        assert "+" in expected_fp
+
+        # 2. /healthz and authenticated /v1/health both expose code_fingerprint.
+        hz_status, _, hz_body = _raw_http_request(f"{srv.url}/healthz")
+        assert hz_status == 200
+        assert json.loads(hz_body.decode("utf-8"))["code_fingerprint"] == expected_fp
+        assert client.health()["code_fingerprint"] == expected_fp
+
+        # 3. Register node with fingerprint, submit 2 jobs: claim job1 (running), leave job2 queued.
+        caps = NodeCapabilities(
+            os="darwin",
+            arch="arm64",
+            chip_family="M4 Pro",
+            mem_gb=48.0,
+            cpu_cores=14,
+            perf_cores=10,
+            eff_cores=4,
+            gpu_cores=20,
+            ane_cores=16,
+            code_fingerprint=expected_fp,
+        )
+        client.register_node(
+            "m4-pro",
+            caps,
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+        )
+        st = client.status()
+        assert st.coordinator_code_fingerprint == expected_fp
+        assert st.nodes[0].caps.code_fingerprint == expected_fp
+
+        j1 = client.submit_job(JobSpec.from_profile(Profile.GPU, ["python", "run1.py"], est_sec=60.0))
+        j2 = client.submit_job(JobSpec.from_profile(Profile.GPU, ["python", "run2.py"], est_sec=60.0))
+        claim1 = client.claim_job("m4-pro", lease_ttl_sec=60.0)
+        assert claim1.job is not None and claim1.job.job_id == j1.job_id
+
+        # 4. Restart without --when-idle and without --force MUST refuse (409) and keep j1 running.
+        with pytest.raises(ConflictError):
+            client.restart(when_idle=False, timeout_sec=5.0, force=False)
+        assert client.get_job(j1.job_id).state == JobState.RUNNING
+
+        # 5. Restart with --when-idle and short timeout expires without killing j1 and restores admission.
+        with pytest.raises(ConflictError):
+            client.restart(when_idle=True, timeout_sec=0.15, force=False)
+        assert srv.draining_for_restart is False
+        assert srv.restart_requested is False
+        assert client.get_job(j1.job_id).state == JobState.RUNNING
+
+        # 6. Restart --when-idle blocks new claims, waits until j1 finishes, then signals restart_event.
+        restart_out: dict[str, Any] = {}
+        restart_err: list[BaseException] = []
+
+        def _do_restart() -> None:
+            try:
+                restart_out.update(client.restart(when_idle=True, timeout_sec=5.0, force=False))
+            except BaseException as exc:  # pragma: no cover
+                restart_err.append(exc)
+
+        t_restart = threading.Thread(target=_do_restart, daemon=True)
+        t_restart.start()
+
+        # Wait until coordinator enters draining_for_restart.
+        deadline = time.monotonic() + 2.0
+        while not srv.draining_for_restart and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert srv.draining_for_restart is True
+
+        # While draining for restart, claiming job2 MUST be blocked (coordinator_restarting).
+        blocked_claim = client.claim_job("m4-pro", lease_ttl_sec=60.0)
+        assert blocked_claim.job is None
+        assert blocked_claim.reason == "coordinator_restarting"
+        assert srv.restart_event.is_set() is False
+
+        # Complete running job1 -> restart unblocks promptly and sets restart_event.
+        client.complete_job(
+            j1.job_id,
+            "m4-pro",
+            claim1.job.fencing_token,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+        )
+        t_restart.join(timeout=3.0)
+        assert not restart_err
+        assert restart_out.get("restarting") is True
+        assert restart_out.get("active_jobs") == 0
+        assert srv.restart_event.wait(timeout=1.0) is True
+        assert srv.restart_requested is True
+
+    # 7. After server restarts against the same state_dir, queued job2 survives intact!
+    with _make_server(state_dir) as srv2:
+        client2 = HttpCoordinatorClient(srv2.url, srv2.token)
+        reloaded_j2 = client2.get_job(j2.job_id)
+        assert reloaded_j2.state == JobState.QUEUED
+        assert reloaded_j2.spec.cmd == ["python", "run2.py"]
+
+
+
 
