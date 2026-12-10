@@ -5845,6 +5845,147 @@ def test_agent_external_flock_holder_age_ownership_and_cwd_basename_fs_u41c(
     assert tel4.external_flock_holder_ownership is None
 
 
+def test_agent_preemptible_victim_terminates_and_releases_lock_only_after_exit_fs_yard(
+    tmp_path: Path,
+) -> None:
+    """fs-yard & $HOME fix: $HOME cwd redacts username; preempted victim receives cancel/SIGTERM, holds lock until PGID exits, then requeues via release_job."""
+    from fast_worker import legacy_lock as ll
+
+    # 1. $HOME redaction prevents OS username leaks in external_flock_holder_cwd.
+    assert ll._sanitize_cwd_basename(str(Path.home())) == "$HOME"  # noqa: SLF001
+    assert ll._sanitize_cwd_basename(os.path.join(os.sep, "Users", "someuser")) == "$HOME"  # noqa: SLF001
+    assert ll._sanitize_cwd_basename("/home/someuser/") == "$HOME"  # noqa: SLF001
+    assert ll._sanitize_cwd_basename(os.path.join(os.sep, "Users", "someuser", "Work", "my-repo")) == "my-repo"  # noqa: SLF001
+
+    # 2. Fake executor holding a real LegacyFlockGuard until the child exits:
+    #    verify lock stays held during SIGTERM grace and is released STRICTLY after PGID exit
+    #    before the agent calls release_job(..., reason="preempted_by:job-urgent").
+    lock_file = tmp_path / "gpu_preempt.lock"
+    events: list[str] = []
+    cancel_seen = threading.Event()
+    allow_exit = threading.Event()
+
+    class _LockHoldingHandle:
+        def __init__(self, spec: ExecutionSpec) -> None:
+            self.job_id = spec.job_id
+            self.pgid = 77777
+            self.plan = type("Plan", (), {"preexec_affinity": None})()
+            self._guard = ll.LegacyFlockGuard(lock_file)
+            self._guard.acquire_nonblocking()
+            self.is_running = True
+            self.cancel_reasons: list[str] = []
+            self.last_output_at = time.time()
+            self.last_log_line = "step 1"
+
+        def cancel(self, reason: str = "cancelled") -> None:
+            self.cancel_reasons.append(reason)
+            events.append(f"cancel:{reason}")
+            cancel_seen.set()
+
+        def wait(self) -> ExecutionReceipt:
+            assert cancel_seen.wait(timeout=3.0)
+            # While the child process group is still checkpointing/exiting, the lock MUST still be held!
+            assert ll.is_lock_busy(lock_file) is True
+            allow_exit.wait(timeout=3.0)
+            # Child exits first, THEN guard releases the lock.
+            events.append("pgid_exited")
+            self.is_running = False
+            self._guard.release()
+            events.append("lock_released")
+            return ExecutionReceipt(
+                job_id=self.job_id,
+                state="cancelled",
+                exit_code=-15,
+                failure_reason="preempted_by:job-urgent",
+                started_at=time.time() - 1.0,
+                finished_at=time.time(),
+                duration_s=1.0,
+                legacy_lock_path=str(lock_file),
+            )
+
+    handle_box: list[_LockHoldingHandle] = []
+
+    class _PreemptExecutor:
+        def launch(self, spec: ExecutionSpec) -> _LockHoldingHandle:
+            assert spec.env.get("FAST_WORKER_PREEMPTIBLE") == "1"
+            assert spec.env.get("FAST_WORKER_PREEMPT_EXIT_CODE") == "75"
+            h = _LockHoldingHandle(spec)
+            handle_box.append(h)
+            return h
+
+    client = FakeCoordinatorClient()
+    victim = JobRecord(
+        job_id="job-victim",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "train.py"], preemptible=True, owner="batch-1"),
+        state=JobState.RUNNING,
+        created_at=time.time() - 5.0,
+        enqueued_at=time.time() - 5.0,
+        fencing_token=1,
+    )
+    sent = {"done": False}
+    client.claim_handler = lambda _n, _ttl, _tel: (
+        ClaimResult(job=victim)
+        if not sent["done"] and not sent.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    client.heartbeat_job_handler = lambda _jid, _nid, _ft, _ttl: LeaseHeartbeatResult(
+        abort=False,
+        cancel_requested=False,
+        preempt_requested=True,
+        preempted_by="job-urgent",
+    )
+
+    orig_release = client.release_job
+
+    def _spy_release(job_id: str, node_id: str, fencing_token: int, *, reason: str = "external_flock_busy") -> JobRecord:
+        assert ll.is_lock_busy(lock_file) is False
+        events.append(f"release_job:{reason}")
+        return orig_release(job_id, node_id, fencing_token, reason=reason)
+
+    client.release_job = _spy_release  # type: ignore[method-assign]
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "yard_agent",
+            legacy_gpu_lock_path=str(lock_file),
+            burden_interval_sec=0.2,
+            claim_poll_sec=0.02,
+            lease_ttl_sec=0.6,
+            lease_heartbeat_sec=0.03,
+        ),
+        probe=FakeProbe(),
+        executor=_PreemptExecutor(),  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        assert cancel_seen.wait(timeout=3.0)
+        # Lock MUST still be held and job MUST NOT be released while process group is still exiting.
+        assert ll.is_lock_busy(lock_file) is True
+        assert client.releases == []
+        assert client.completions == []
+
+        allow_exit.set()
+        _wait_until(
+            lambda: len(client.releases) == 1,
+            timeout=3.0,
+            message="preempted victim did not requeue via release_job",
+        )
+        assert client.completions == []
+        assert client.releases[0][0] == "job-victim"
+        assert client.releases[0][3] == "preempted_by:job-urgent"
+        assert events == [
+            "cancel:preempted_by:job-urgent",
+            "pgid_exited",
+            "lock_released",
+            "release_job:preempted_by:job-urgent",
+        ]
+    finally:
+        allow_exit.set()
+        agent.shutdown(grace_sec=0.5)
+
+
+
 
 
 

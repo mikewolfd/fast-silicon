@@ -66,6 +66,7 @@ from .models import (
     CPU_WORKLOAD_CLASSES,
     GPU_WORKLOAD_CLASSES,
     MEM_WORKLOAD_CLASSES,
+    PREEMPT_REQUEUE_EXIT_CODE,
     RECEIPT_SCHEMA_VERSION,
     BurdenState,
     JobReceipt,
@@ -1019,6 +1020,8 @@ class _ActiveJob:
     abort_event: threading.Event = field(default_factory=threading.Event)
     fencing_aborted: bool = False
     cancel_requested: bool = False
+    preempt_requested: bool = False
+    preempted_by: str | None = None
     thread: threading.Thread | None = None
     last_output_at: float | None = None
     last_log_line: str | None = None
@@ -3243,6 +3246,21 @@ class WorkerAgent:
             except Exception:
                 pass
 
+    def _trigger_job_preempt(self, entry: _ActiveJob, *, preempted_by: str | None = None) -> None:
+        with self._state_lock:
+            entry.preempt_requested = True
+            if preempted_by and not entry.preempted_by:
+                entry.preempted_by = str(preempted_by)
+            entry.abort_event.set()
+            handle = entry.handle
+        if handle is not None and handle.is_running:
+            who = entry.preempted_by or "preempted"
+            reason = who if who.startswith("preempted_by:") else f"preempted_by:{who}"
+            try:
+                handle.cancel(reason=reason)
+            except Exception:
+                pass
+
     def _job_lease_heartbeat_loop(
         self,
         entry: _ActiveJob,
@@ -3275,6 +3293,11 @@ class WorkerAgent:
                 break
             if res.cancel_requested and not entry.cancel_requested:
                 self._trigger_job_abort(entry, fencing=False)
+            elif getattr(res, "preempt_requested", False) and not entry.preempt_requested:
+                self._trigger_job_preempt(
+                    entry,
+                    preempted_by=getattr(res, "preempted_by", None),
+                )
 
     def _spawn_job(
         self,
@@ -3953,7 +3976,12 @@ class WorkerAgent:
                 **job.env,
                 "FAST_WORKER_JOB_ID": job.job_id,
                 "FAST_WORKER_NODE_ID": self._node_id,
+                "FAST_WORKER_PREEMPT_EXIT_CODE": str(PREEMPT_REQUEUE_EXIT_CODE),
             }
+            if job.preemptible:
+                exec_env["FAST_WORKER_PREEMPTIBLE"] = "1"
+            if job.owner:
+                exec_env["FAST_WORKER_OWNER"] = job.owner
             def _on_exec_liveness(*args: Any, **kwargs: Any) -> None:
                 ts = kwargs.get(
                     "last_output_at",
@@ -4066,7 +4094,12 @@ class WorkerAgent:
 
             if aborted_now:
                 try:
-                    handle.cancel(reason="fencing_abort" if fencing_now else "cancelled")
+                    if entry.preempt_requested and not fencing_now and not entry.cancel_requested:
+                        who = entry.preempted_by or "preempted"
+                        p_reason = who if who.startswith("preempted_by:") else f"preempted_by:{who}"
+                        handle.cancel(reason=p_reason)
+                    else:
+                        handle.cancel(reason="fencing_abort" if fencing_now else "cancelled")
                 except Exception:
                     pass
 
@@ -4201,11 +4234,31 @@ class WorkerAgent:
                 extra=extra_receipt,
             )
 
-            # Stop lease heartbeat thread before final completion report.
+            # Stop lease heartbeat thread before final completion or preemption requeue.
             hb_stop.set()
             hb_thread.join(timeout=5.0)
 
-            if not entry.fencing_aborted:
+            with self._state_lock:
+                was_preempted = bool(entry.preempt_requested)
+                preempted_by_who = entry.preempted_by
+                was_cancelled = bool(entry.cancel_requested)
+            cooperative_requeue = (
+                bool(job.preemptible)
+                and exec_receipt.exit_code == PREEMPT_REQUEUE_EXIT_CODE
+                and not was_cancelled
+            )
+            if (was_preempted or cooperative_requeue) and not entry.fencing_aborted and not was_cancelled:
+                # handle.wait() has already reaped the full PGID and released the legacy GPU flock.
+                if preempted_by_who:
+                    p_reason = (
+                        preempted_by_who
+                        if preempted_by_who.startswith("preempted_by:")
+                        else f"preempted_by:{preempted_by_who}"
+                    )
+                else:
+                    p_reason = "preempted_by:cooperative_checkpoint"
+                self._safe_release_job(entry, reason=p_reason)
+            elif not entry.fencing_aborted:
                 self._safe_complete_job(
                     entry,
                     state=final_state,

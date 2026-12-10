@@ -4273,6 +4273,100 @@ def test_cli_code_fingerprint_warning_and_restart_reexec_fs_bj2o(
         store_check.close()
 
 
+def test_cli_owner_identity_owners_set_and_manual_preempt_fs_yard(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-yard: --owner & env default, OWNER column in status, owners set/list, and manual preempt --requeue with confirmation & audit note."""
+    from fast_worker import cli
+    from fast_worker.models import JobState, OwnerConfig
+    from fast_worker.protocol import ClusterStatus
+
+    fake = FakeCoordinatorClient()
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    # 1. Default owner from FAST_WORKER_OWNER env var (sanitized), plus --preemptible flag.
+    monkeypatch.setenv("FAST_WORKER_OWNER", "agent@mybox.local")
+    assert cli.main(["submit", "--profile", "gpu", "--preemptible", "--", "python", "train.py"]) == 0
+    capsys.readouterr()
+    j1 = next(iter(fake.jobs.values()))
+    assert j1.spec.owner == "agent"
+    assert j1.spec.preemptible is True
+
+    # Explicit --owner overrides env var and appears in status Jobs OWNER column.
+    assert cli.main(["submit", "--profile", "gpu", "--owner", "conv-42", "--", "python", "probe.py"]) == 0
+    capsys.readouterr()
+    j2 = [j for j in fake.jobs.values() if j.job_id != j1.job_id][0]
+    assert j2.spec.owner == "conv-42"
+
+    fake.status = lambda **_kw: ClusterStatus(nodes=[], queues=[], jobs=[j1, j2], server_time=100.0)  # type: ignore[method-assign]
+    assert cli.main(["status"]) == 0
+    st_out = capsys.readouterr().out
+    assert "OWNER" in st_out
+    assert "conv-42" in st_out
+
+    # 2. owners set & owners list CLI.
+    owners_db: dict[str, OwnerConfig] = {}
+
+    def _upd_owner(owner: str, updates: dict[str, Any]) -> OwnerConfig:
+        cur = owners_db.get(owner, OwnerConfig(owner=owner))
+        if "priority_offset" in updates:
+            cur.priority_offset = int(updates["priority_offset"])
+        if "weight" in updates:
+            cur.weight = float(updates["weight"])
+        owners_db[owner] = cur
+        return cur
+
+    fake.update_owner = _upd_owner  # type: ignore[method-assign]
+    fake.list_owners = lambda: list(owners_db.values())  # type: ignore[method-assign]
+
+    assert cli.main(["owners", "set", "conv-42", "--priority-offset", "-5", "--weight", "2.5", "--json"]) == 0
+    o_json = json.loads(capsys.readouterr().out)
+    assert o_json["owner"] == "conv-42"
+    assert o_json["priority_offset"] == -5
+    assert o_json["weight"] == 2.5
+
+    assert cli.main(["owners", "list"]) == 0
+    ol_out = capsys.readouterr().out
+    assert "conv-42" in ol_out and "-5" in ol_out and "2.5" in ol_out
+
+    # 3. manual preempt --requeue requires --yes in non-interactive mode and records audit note.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert cli.main(["preempt", j1.job_id, "--requeue"]) == 2
+    assert "--yes" in capsys.readouterr().err
+
+    preempt_calls: list[tuple[str, bool, str | None]] = []
+
+    def _preempt(jid: str, *, requeue: bool = True, reason: str | None = None) -> JobRecord:
+        preempt_calls.append((jid, requeue, reason))
+        rec = fake.jobs[jid]
+        rec.state = JobState.RUNNING
+        rec.preempt_requested = True
+        rec.preempted_by = reason
+        return rec
+
+    fake.preempt_job = _preempt  # type: ignore[method-assign]
+    assert (
+        cli.main(
+            [
+                "preempt",
+                j1.job_id,
+                "--requeue",
+                "--yes",
+                "--note",
+                "urgent interactive probe",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    p_json = json.loads(capsys.readouterr().out)
+    assert preempt_calls == [(j1.job_id, True, "preempted_by:operator (urgent interactive probe)")]
+    assert p_json["preempt_requested"] is True
+    assert p_json["preempted_by"] == "preempted_by:operator (urgent interactive probe)"
+
+
+
 
 
 

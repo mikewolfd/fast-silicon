@@ -24,7 +24,7 @@ usage: fast-worker [-h] [--url URL] [--token-file TOKEN_FILE]
 Hardware-aware zero-dependency job queue for Apple Silicon and Linux.
 
 positional arguments:
-  {up,serve,agent,submit,run,wait,status,watch,nodes,node,queues,queue,tune,pause,resume,drain,cancel,logs,receipt,gc,install-service}
+  {up,serve,agent,submit,run,wait,status,watch,nodes,node,queues,queue,owners,owner,tune,preempt,pause,resume,drain,cancel,logs,receipt,gc,restart,install-service}
     up                  Run coordinator and embedded local worker agent in one process.
     serve               Run the coordinator HTTP daemon only.
     agent               Run a pull worker agent against an existing coordinator.
@@ -35,7 +35,9 @@ positional arguments:
     watch               Continuously poll and display read-only cluster status.
     nodes (node)        List or configure worker nodes.
     queues (queue)      List or configure scheduling queues.
+    owners (owner)      List or configure per-owner priority offsets and fair-share weights.
     tune                Live-tune scheduling knobs on a queued or pending job.
+    preempt             Cooperatively preempt and requeue a running job (manual override).
     pause               Pause a queue.
     resume              Resume a paused queue.
     drain               Drain or undrain a worker node.
@@ -516,6 +518,25 @@ def _infer_profile(args: argparse.Namespace) -> str:
     return "gpu"
 
 
+def _resolve_default_owner() -> str:
+    """Resolve a sanitized default owner from FAST_WORKER_OWNER or active agent session env vars."""
+    from .models import sanitize_owner
+
+    for env_key in (
+        "FAST_WORKER_OWNER",
+        "AGENT_CONVERSATION_ID",
+        "CONVERSATION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+    ):
+        raw = os.environ.get(env_key)
+        if raw and raw.strip():
+            cleaned = sanitize_owner(raw)
+            if cleaned:
+                return cleaned
+    return ""
+
+
 def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
     """Resolve profile + explicit overrides into a locally validated ``JobSpec``."""
     from .models import PROFILE_PRESETS, JobSpec, Profile
@@ -532,6 +553,7 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         ("workload_class", args.workload_class),
         ("label", args.label),
         ("group", args.group),
+        ("owner", getattr(args, "owner", None)),
         ("priority", args.priority),
         ("est_sec", args.est_sec),
         ("max_wait_sec", args.max_wait_sec),
@@ -549,6 +571,7 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         ("quiesce", args.quiesce),
         ("demotable", args.demotable),
         ("pausable", args.pausable),
+        ("preemptible", getattr(args, "preemptible", None)),
         ("dvfs_prewarm_hint", args.dvfs_prewarm),
         ("on_dep_fail", args.on_dep_fail),
         ("retries", args.retries),
@@ -577,6 +600,10 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         overrides["unbounded"] = True
     if args.cow_overlay:
         overrides["cow_overlay"] = True
+    if "owner" not in overrides:
+        default_owner = _resolve_default_owner()
+        if default_owner:
+            overrides["owner"] = default_owner
     if args.tags is not None:
         overrides["tags"] = tuple(args.tags)
 
@@ -1015,6 +1042,7 @@ def _format_jobs_text(
                 display_state,
                 str(j.queue),
                 str(j.priority),
+                str(getattr(j, "owner", "") or "-"),
                 str(j.workload_class),
                 str(j.node_id or "-"),
                 eta_live,
@@ -1022,7 +1050,7 @@ def _format_jobs_text(
             ]
         )
     return _format_table(
-        ["JOB_ID", "STATE", "QUEUE", "PRIO", "CLASS", "NODE", "ETA/LIVE", "LABEL/CMD"],
+        ["JOB_ID", "STATE", "QUEUE", "PRIO", "OWNER", "CLASS", "NODE", "ETA/LIVE", "LABEL/CMD"],
         rows,
     )
 
@@ -2188,6 +2216,7 @@ def _cmd_queues(args: argparse.Namespace) -> int:
             ("coexec_cpu_during_gpu_prefill", args.coexec_cpu_during_gpu_prefill),
             ("coexec_ane_light_during_gpu", args.coexec_ane_light_during_gpu),
             ("default_rerun_on_contention", getattr(args, "rerun_on_contention", None)),
+            ("preempt_priority_margin", getattr(args, "preempt_margin", None)),
         )
         for key, val in mapping:
             if val is not None:
@@ -2204,6 +2233,93 @@ def _cmd_queues(args: argparse.Namespace) -> int:
         return 0
 
     raise ValidationError(f"unknown queues action: {action!r}")
+
+
+def _format_owners_text(owners: Sequence[Any]) -> str:
+    if not owners:
+        return "(no configured owners)"
+    rows = [
+        [str(o.owner), f"{int(o.priority_offset):+d}", f"{float(o.weight):g}"]
+        for o in owners
+    ]
+    return _format_table(["OWNER", "PRIO_OFFSET", "WEIGHT"], rows)
+
+
+def _cmd_owners(args: argparse.Namespace) -> int:
+    from .protocol import ValidationError
+
+    client = _require_client(args, auto_start=False)
+    if client is None:
+        return 1
+
+    action = getattr(args, "owners_action", None) or "list"
+    if action == "list":
+        owners = client.list_owners()
+        if args.json:
+            _emit_json({"owners": [o.to_dict() for o in owners]})
+        else:
+            sys.stdout.write(_format_owners_text(owners) + "\n")
+            sys.stdout.flush()
+        return 0
+
+    if action == "set":
+        updates: dict[str, Any] = {}
+        if args.priority_offset is not None:
+            updates["priority_offset"] = args.priority_offset
+        if args.weight is not None:
+            updates["weight"] = args.weight
+        if not updates:
+            raise ValidationError("owners set requires --priority-offset and/or --weight")
+        cfg = client.update_owner(args.owner, updates)
+        if args.json:
+            _emit_json(cfg.to_dict())
+        else:
+            sys.stdout.write(
+                f"updated owner {cfg.owner}: priority_offset={cfg.priority_offset:+d} weight={cfg.weight:g}\n"
+            )
+            sys.stdout.flush()
+        return 0
+
+    raise ValidationError(f"unknown owners action: {action!r}")
+
+
+def _cmd_preempt(args: argparse.Namespace) -> int:
+    from .protocol import ValidationError
+
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise ValidationError(
+                f"manual preemption of {args.job_id} requires --yes in non-interactive mode"
+            )
+        sys.stderr.write(
+            f"Preempt running job {args.job_id} and requeue it? [y/N]: "
+        )
+        sys.stderr.flush()
+        answer = sys.stdin.readline().strip().lower()
+        if answer not in ("y", "yes"):
+            sys.stderr.write("Preemption aborted.\n")
+            return 1
+
+    client = _require_client(args, auto_start=False)
+    if client is None:
+        return 1
+
+    note = (getattr(args, "note", None) or "").strip()
+    reason = f"preempted_by:operator ({note})" if note else "preempted_by:operator"
+    rec = client.preempt_job(
+        args.job_id,
+        requeue=bool(args.requeue),
+        reason=reason,
+    )
+    if args.json:
+        _emit_json(rec.to_dict())
+    else:
+        mode = "requeue" if args.requeue else "cancel"
+        sys.stdout.write(
+            f"preempt requested for job {rec.job_id} (mode={mode}, reason={reason})\n"
+        )
+        sys.stdout.flush()
+    return 0
 
 
 def _cmd_tune(args: argparse.Namespace) -> int:
@@ -2763,6 +2879,14 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-l", "--label", default=None, help="Human-readable job label.")
     parser.add_argument("--group", default=None, help="Logical job group identifier.")
     parser.add_argument(
+        "--owner",
+        default=None,
+        help=(
+            "Job/session owner identifier for per-owner priority offsets and fair-share ranking "
+            "(defaults from FAST_WORKER_OWNER or active conversation ID env var; sanitized)."
+        ),
+    )
+    parser.add_argument(
         "--tag",
         dest="tags",
         action="append",
@@ -2884,6 +3008,15 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Allow SIGSTOP/SIGCONT pausing during strict bench drains (CPU workloads only).",
+    )
+    parser.add_argument(
+        "--preemptible",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Opt in to safe cooperative preemption (SIGTERM -> kill_grace_sec -> killpg + requeue) "
+            "when a higher-priority job arrives. Forbidden on strict/bench jobs."
+        ),
     )
     parser.add_argument(
         "--dvfs-prewarm",
@@ -3329,6 +3462,69 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Queue default max automatic reruns for strict bench jobs invalidated by mid-run contention.",
     )
+    p_queues_set.add_argument(
+        "--preempt-margin",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Priority margin required for a queued job to preempt a running --preemptible job (default: 5).",
+    )
+
+    # owners (alias owner)
+    p_owners = sub.add_parser(
+        "owners",
+        aliases=["owner"],
+        parents=[sub_shared],
+        help="List or configure per-owner/session priority offsets and fair-share weights.",
+    )
+    owners_sub = p_owners.add_subparsers(dest="owners_action", required=False)
+    owners_sub.add_parser("list", parents=[sub_shared], help="List configured owners.")
+
+    p_owners_set = owners_sub.add_parser(
+        "set",
+        parents=[sub_shared],
+        help="Set priority offset and/or fair-share weight for an owner/session.",
+    )
+    p_owners_set.add_argument("owner", help="Sanitized owner/session identifier.")
+    p_owners_set.add_argument(
+        "--priority-offset",
+        type=int,
+        default=None,
+        help="Signed priority offset added to this owner's job priorities (negative runs first).",
+    )
+    p_owners_set.add_argument(
+        "--weight",
+        type=float,
+        default=None,
+        help="Positive fair-share weight across owners (default: 1.0; higher gets more share).",
+    )
+
+    # preempt (explicit manual override)
+    p_preempt = sub.add_parser(
+        "preempt",
+        parents=[sub_shared],
+        help="Manually preempt a running job cooperatively and requeue it (with confirmation and audit note).",
+    )
+    p_preempt.add_argument("job_id", help="Running job ID to preempt.")
+    p_preempt.add_argument(
+        "--requeue",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Requeue the preempted job after its process group exits (default: true).",
+    )
+    p_preempt.add_argument(
+        "--note",
+        default=None,
+        metavar="TEXT",
+        help="Audit note recorded in preempted_by / failure_reason.",
+    )
+    p_preempt.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        default=False,
+        help="Confirm manual preemption non-interactively.",
+    )
 
     # tune (strictly aligned with store._TUNABLE_JOB_FIELDS)
     p_tune = sub.add_parser(
@@ -3580,6 +3776,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_nodes(args)
         if command in ("queues", "queue"):
             return _cmd_queues(args)
+        if command in ("owners", "owner"):
+            return _cmd_owners(args)
+        if command == "preempt":
+            return _cmd_preempt(args)
         if command == "tune":
             return _cmd_tune(args)
         if command == "pause":

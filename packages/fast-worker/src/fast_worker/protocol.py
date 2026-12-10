@@ -20,6 +20,7 @@ from .models import (
     NodeConfig,
     NodeRecord,
     NodeTelemetry,
+    OwnerConfig,
     QueueConfig,
     sanitize_log_line,
 )
@@ -61,10 +62,13 @@ ROUTE_NODE_HEARTBEAT = "/v1/nodes/{node_id}/heartbeat"
 
 ROUTE_QUEUES = "/v1/queues"
 ROUTE_QUEUE = "/v1/queues/{name}"
+ROUTE_OWNERS = "/v1/owners"
+ROUTE_OWNER = "/v1/owners/{owner}"
 
 ROUTE_JOBS = "/v1/jobs"
 ROUTE_JOB = "/v1/jobs/{job_id}"
 ROUTE_JOB_CANCEL = "/v1/jobs/{job_id}/cancel"
+ROUTE_JOB_PREEMPT = "/v1/jobs/{job_id}/preempt"
 ROUTE_JOBS_CLAIM = "/v1/jobs/claim"
 ROUTE_JOB_HEARTBEAT = "/v1/jobs/{job_id}/heartbeat"
 ROUTE_JOB_RELEASE = "/v1/jobs/{job_id}/release"
@@ -97,12 +101,20 @@ def queue_path(name: str) -> str:
     return f"/v1/queues/{_q(name)}"
 
 
+def owner_path(owner: str) -> str:
+    return f"/v1/owners/{_q(owner)}"
+
+
 def job_path(job_id: str) -> str:
     return f"/v1/jobs/{_q(job_id)}"
 
 
 def job_cancel_path(job_id: str) -> str:
     return f"/v1/jobs/{_q(job_id)}/cancel"
+
+
+def job_preempt_path(job_id: str) -> str:
+    return f"/v1/jobs/{_q(job_id)}/preempt"
 
 
 def job_heartbeat_path(job_id: str) -> str:
@@ -524,13 +536,16 @@ class LeaseHeartbeatResult:
 
     abort: bool = False
     cancel_requested: bool = False
+    preempt_requested: bool = False
+    preempted_by: str | None = None
     lease_expires_at: float | None = None
     reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "abort": bool(self.abort),
             "cancel_requested": bool(self.cancel_requested),
+            "preempt_requested": bool(self.preempt_requested),
             "lease_expires_at": (
                 float(self.lease_expires_at)
                 if self.lease_expires_at is not None
@@ -538,16 +553,24 @@ class LeaseHeartbeatResult:
             ),
             "reason": self.reason,
         }
+        if self.preempted_by is not None:
+            payload["preempted_by"] = str(self.preempted_by)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LeaseHeartbeatResult:
         if not isinstance(data, Mapping):
             raise ValidationError("LeaseHeartbeatResult payload must be a mapping")
+        raw_pb = data.get("preempted_by")
         return cls(
             abort=_wire_bool(data.get("abort", False), "abort"),
             cancel_requested=_wire_bool(
                 data.get("cancel_requested", False), "cancel_requested"
             ),
+            preempt_requested=_wire_bool(
+                data.get("preempt_requested", False), "preempt_requested"
+            ),
+            preempted_by=str(raw_pb) if isinstance(raw_pb, str) and raw_pb.strip() else None,
             lease_expires_at=_wire_float(
                 data.get("lease_expires_at"), "lease_expires_at", allow_none=True
             ),

@@ -354,7 +354,7 @@ def extract_primary_holder_pid_cmd(holder_summary: str | None) -> tuple[int | No
 
 
 def _sanitize_cwd_basename(raw_path: str | None) -> str | None:
-    """Extract only the final directory basename so user home paths are never leaked."""
+    """Extract only the final directory basename so user home paths/usernames are never leaked."""
     if not isinstance(raw_path, str):
         return None
     cleaned = raw_path.replace("\\x20", " ").strip()
@@ -363,6 +363,18 @@ def _sanitize_cwd_basename(raw_path: str | None) -> str | None:
     stripped = cleaned.rstrip("/\\")
     if not stripped:
         return "/"
+    try:
+        home_real = os.path.realpath(str(Path.home()))
+        cand_real = os.path.realpath(stripped)
+        if cand_real == home_real:
+            return "$HOME"
+    except OSError:
+        pass
+    # Also redact direct two-segment macOS/Linux home root paths even for synthetic paths.
+    norm_slash = stripped.replace("\\", "/")
+    parts = [p for p in norm_slash.split("/") if p]
+    if len(parts) == 2 and parts[0].lower() in ("users", "home"):
+        return "$HOME"
     base = os.path.basename(stripped)
     return sanitize_log_line(base, max_len=80) or None
 

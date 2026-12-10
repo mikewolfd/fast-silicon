@@ -19,6 +19,7 @@ from .models import (
     JobRecord,
     JobState,
     NodeRecord,
+    OwnerConfig,
     QueueConfig,
     QuiesceMode,
     WorkloadClass,
@@ -128,6 +129,10 @@ class JobScore:
     promotion_reason: str | None
     sort_key: tuple[int, int, float, float, str]
     effective_priority: int = 0
+    owner: str = ""
+    owner_priority_offset: int = 0
+    owner_weight: float = 1.0
+    fair_share_factor: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -804,6 +809,9 @@ class BoPFAgedSJFPolicy:
         job: JobRecord,
         queue: QueueConfig,
         now: float,
+        *,
+        owner_configs: Mapping[str, OwnerConfig] | None = None,
+        owner_usage_sec: Mapping[str, float] | None = None,
     ) -> JobScore:
         waited = max(0.0, float(now) - float(job.enqueued_at))
         effective_max_jumps = min(int(job.max_jumps), int(queue.bopf_max_jumps))
@@ -811,9 +819,21 @@ class BoPFAgedSJFPolicy:
         half_life = max(1.0, float(queue.aging_half_life_sec))
         est_floor = max(1.0, float(job.est_sec))
 
-        # Non-clamping hyperbolic Aged-SJF: asymptotically approaches 0 without
-        # ever clamping to 0.0 and collapsing to FIFO.
-        aged_est = est_floor / (1.0 + waited / half_life)
+        owner_name = str(job.owner or "")
+        oc = owner_configs.get(owner_name) if (owner_name and owner_configs) else None
+        owner_offset = int(oc.priority_offset) if oc is not None else 0
+        owner_weight = float(oc.weight) if (oc is not None and float(oc.weight) > 0.0) else 1.0
+        usage_sec = (
+            max(0.0, float(owner_usage_sec.get(owner_name, 0.0)))
+            if (owner_name and owner_usage_sec)
+            else 0.0
+        )
+        fair_share_factor = 1.0 + (
+            (usage_sec / max(1e-6, owner_weight)) / max(60.0, half_life)
+        )
+
+        # Non-clamping hyperbolic Aged-SJF scaled by weighted fair-share factor.
+        aged_est = (est_floor * fair_share_factor) / (1.0 + waited / half_life)
 
         promotion_reason: str | None = None
         if effective_max_jumps > 0 and job.jumps_suffered >= effective_max_jumps:
@@ -823,7 +843,8 @@ class BoPFAgedSJFPolicy:
 
         starvation_promoted = promotion_reason is not None
         raw_priority = int(job.priority)
-        effective_priority = 0 if (starvation_promoted and raw_priority >= 1) else raw_priority
+        offset_priority = raw_priority + owner_offset
+        effective_priority = 0 if (starvation_promoted and offset_priority >= 1) else offset_priority
 
         if starvation_promoted or effective_max_jumps == 0:
             # Effective priority band FIRST (starved priority >= 1 promotes to 0 so it
@@ -854,6 +875,10 @@ class BoPFAgedSJFPolicy:
             promotion_reason=promotion_reason,
             sort_key=sort_key,
             effective_priority=effective_priority,
+            owner=owner_name,
+            owner_priority_offset=owner_offset,
+            owner_weight=owner_weight,
+            fair_share_factor=fair_share_factor,
         )
 
     def score_node_for_job(
@@ -991,6 +1016,8 @@ class BoPFAgedSJFPolicy:
         *,
         strict_job_id: str,
         strict_effective_priority: int,
+        owner_configs: Mapping[str, OwnerConfig] | None = None,
+        owner_usage_sec: Mapping[str, float] | None = None,
     ) -> bool:
         """True if a strictly higher-urgency non-strict job can run on ``node`` once active jobs finish."""
         tel = node.telemetry
@@ -1033,11 +1060,129 @@ class BoPFAgedSJFPolicy:
             queue = queues.get(job.queue)
             if queue is None:
                 continue
-            if self.score_job(job, queue, now).effective_priority >= strict_effective_priority:
+            if (
+                self.score_job(
+                    job,
+                    queue,
+                    now,
+                    owner_configs=owner_configs,
+                    owner_usage_sec=owner_usage_sec,
+                ).effective_priority
+                >= strict_effective_priority
+            ):
                 continue
             if self.can_node_admit(idle_node, queue, job, ()).admitted:
                 return True
         return False
+
+    def find_preemption_victim(
+        self,
+        node: NodeRecord,
+        queues: Mapping[str, QueueConfig],
+        queued_jobs: Sequence[JobRecord],
+        active_jobs_on_node: Sequence[JobRecord],
+        now: float,
+        *,
+        owner_configs: Mapping[str, OwnerConfig] | None = None,
+        owner_usage_sec: Mapping[str, float] | None = None,
+    ) -> tuple[JobRecord, JobRecord] | None:
+        """Select a running ``--preemptible`` non-strict victim if a higher-priority waiter outranks it by >= margin (fs-yard)."""
+        if node.status != "online" or node.config.drain:
+            return None
+        preemptible_victims = [
+            v
+            for v in active_jobs_on_node
+            if v.state == JobState.RUNNING
+            and v.preemptible
+            and not v.preempt_requested
+            and not v.cancel_requested
+            and v.workload_class != WorkloadClass.EXCLUSIVE_BENCH
+            and v.quiesce != QuiesceMode.STRICT
+        ]
+        if not preemptible_victims:
+            return None
+
+        scored_waiters: list[tuple[JobScore, JobRecord, QueueConfig]] = []
+        for job in queued_jobs:
+            if job.state != JobState.QUEUED:
+                continue
+            if job.not_before is not None and job.not_before > now:
+                continue
+            queue = queues.get(job.queue)
+            if queue is None or queue.paused:
+                continue
+            cap_ok, _ = self.matches_capabilities(node, job)
+            if not cap_ok:
+                continue
+            sc = self.score_job(
+                job,
+                queue,
+                now,
+                owner_configs=owner_configs,
+                owner_usage_sec=owner_usage_sec,
+            )
+            scored_waiters.append((sc, job, queue))
+        if not scored_waiters:
+            return None
+        scored_waiters.sort(key=lambda item: item[0].sort_key)
+
+        tel = node.telemetry
+        for cand_score, cand, cand_q in scored_waiters:
+            margin = max(1, int(cand_q.preempt_priority_margin))
+            eligible_victims: list[tuple[int, float, JobRecord]] = []
+            for victim in preemptible_victims:
+                vic_oc = (
+                    owner_configs.get(victim.owner)
+                    if (victim.owner and owner_configs)
+                    else None
+                )
+                vic_eff_prio = int(victim.priority) + (
+                    int(vic_oc.priority_offset) if vic_oc is not None else 0
+                )
+                if (vic_eff_prio - cand_score.effective_priority) < margin:
+                    continue
+                remaining_active = [a for a in active_jobs_on_node if a.job_id != victim.job_id]
+                sim_free_uma = (
+                    min(node.caps.mem_gb, tel.free_uma_gb + victim.mem_gb)
+                    if tel.free_uma_gb is not None
+                    else None
+                )
+                sim_burden = (
+                    BurdenState.IDLE
+                    if (not remaining_active and tel.burden_state in (BurdenState.BUSY_MANAGED, BurdenState.RESERVING_STRICT))
+                    else tel.burden_state
+                )
+                sim_node = replace(
+                    node,
+                    reserved_strict_job_id=None,
+                    telemetry=replace(
+                        tel,
+                        burden_state=sim_burden,
+                        free_uma_gb=sim_free_uma,
+                        active_jobs=len(remaining_active),
+                        active_mem_gb=sum(a.mem_gb for a in remaining_active),
+                        active_cpu_cores=sum(a.cpu_cores for a in remaining_active),
+                        active_gpu_slots=sum(
+                            1 for a in remaining_active if a.workload_class in GPU_WORKLOAD_CLASSES
+                        ),
+                        active_ane_slots=sum(
+                            1 for a in remaining_active if a.workload_class in ANE_WORKLOAD_CLASSES
+                        ),
+                    ),
+                )
+                sim_dec = self.can_node_admit(sim_node, cand_q, cand, remaining_active, now=now)
+                if sim_dec.admitted or (
+                    sim_dec.needs_strict_drain
+                    and (
+                        cand.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+                        or cand.quiesce == QuiesceMode.STRICT
+                    )
+                ):
+                    eligible_victims.append((-vic_eff_prio, -float(victim.started_at or 0.0), victim))
+            if eligible_victims:
+                eligible_victims.sort(key=lambda t: (t[0], t[1]))
+                return eligible_victims[0][2], cand
+        return None
 
     def select_next_job(
         self,
@@ -1047,6 +1192,9 @@ class BoPFAgedSJFPolicy:
         active_jobs_on_node: Sequence[JobRecord],
         all_active_jobs: Sequence[JobRecord],
         now: float,
+        *,
+        owner_configs: Mapping[str, OwnerConfig] | None = None,
+        owner_usage_sec: Mapping[str, float] | None = None,
     ) -> SelectionResult:
         del all_active_jobs  # Concurrency & PhaseGate checks evaluate per-node active jobs.
 
@@ -1069,9 +1217,32 @@ class BoPFAgedSJFPolicy:
                 continue
             decision = self.can_node_admit(node, queue, job, active_jobs_on_node, now=now)
             if decision.admitted:
-                admissible.append((self.score_job(job, queue, now), job))
+                admissible.append(
+                    (
+                        self.score_job(
+                            job,
+                            queue,
+                            now,
+                            owner_configs=owner_configs,
+                            owner_usage_sec=owner_usage_sec,
+                        ),
+                        job,
+                    )
+                )
             elif decision.needs_strict_drain:
-                strict_drain.append((self.score_job(job, queue, now), job, decision.reason))
+                strict_drain.append(
+                    (
+                        self.score_job(
+                            job,
+                            queue,
+                            now,
+                            owner_configs=owner_configs,
+                            owner_usage_sec=owner_usage_sec,
+                        ),
+                        job,
+                        decision.reason,
+                    )
+                )
             elif (
                 not active_jobs_on_node
                 and (
@@ -1087,7 +1258,19 @@ class BoPFAgedSJFPolicy:
                     or decision.reason.startswith("pressured_backpressure:cltm_clamped(")
                 )
             ):
-                strict_settling.append((self.score_job(job, queue, now), job, decision.reason))
+                strict_settling.append(
+                    (
+                        self.score_job(
+                            job,
+                            queue,
+                            now,
+                            owner_configs=owner_configs,
+                            owner_usage_sec=owner_usage_sec,
+                        ),
+                        job,
+                        decision.reason,
+                    )
+                )
 
         admissible.sort(key=lambda pair: pair[0].sort_key)
         strict_drain.sort(key=lambda triple: triple[0].sort_key)
@@ -1118,6 +1301,8 @@ class BoPFAgedSJFPolicy:
                         now,
                         strict_job_id=top_strict_job.job_id,
                         strict_effective_priority=top_strict_score.effective_priority,
+                        owner_configs=owner_configs,
+                        owner_usage_sec=owner_usage_sec,
                     )
                 )
             ):
@@ -1187,6 +1372,9 @@ class BoPFAgedSJFPolicy:
         nodes: Sequence[NodeRecord],
         active_jobs: Sequence[JobRecord],
         now: float,
+        *,
+        owner_configs: Mapping[str, OwnerConfig] | None = None,
+        owner_usage_sec: Mapping[str, float] | None = None,
     ) -> list[dict[str, Any]]:
         """Explain effective queue rank and per-node eligibility for ``status --why``."""
         active_by_node: dict[str, list[JobRecord]] = {}
@@ -1199,7 +1387,13 @@ class BoPFAgedSJFPolicy:
             if job.state != JobState.QUEUED:
                 continue
             queue = queues.get(job.queue) or QueueConfig(name=job.queue)
-            jscore = self.score_job(job, queue, now)
+            jscore = self.score_job(
+                job,
+                queue,
+                now,
+                owner_configs=owner_configs,
+                owner_usage_sec=owner_usage_sec,
+            )
 
             backoff_remaining = (
                 max(0.0, float(job.not_before) - float(now))
@@ -1352,13 +1546,27 @@ class BoPFAgedSJFPolicy:
                     )
 
             hint_desc = f"; hint: {pin_blocker_hint}" if pin_blocker_hint else ""
+            if jscore.owner_priority_offset != 0 or abs(jscore.owner_weight - 1.0) > 1e-6:
+                sign = "+" if jscore.owner_priority_offset >= 0 else ""
+                prio_desc = (
+                    f"prio={jscore.priority}{sign}{jscore.owner_priority_offset}"
+                    f"(owner={jscore.owner},weight={jscore.owner_weight:g})={jscore.effective_priority}"
+                )
+            elif jscore.owner:
+                prio_desc = f"prio={jscore.priority} (owner={jscore.owner})"
+            else:
+                prio_desc = f"prio={jscore.priority}"
 
             entry = {
                 "job_id": job.job_id,
                 "label": job.label,
+                "owner": job.owner,
                 "queue": job.queue,
                 "state": str(job.state),
                 "priority": jscore.priority,
+                "owner_priority_offset": jscore.owner_priority_offset,
+                "owner_weight": jscore.owner_weight,
+                "fair_share_factor": round(jscore.fair_share_factor, 4),
                 "effective_priority": jscore.effective_priority,
                 "workload_class": str(job.workload_class),
                 "est_sec": jscore.est_sec,
@@ -1377,7 +1585,7 @@ class BoPFAgedSJFPolicy:
                 "blocked_nodes": blocked_nodes,
                 "pin_blocker_hint": pin_blocker_hint,
                 "pin_unblocked_nodes": pin_unblocked_nodes,
-                "summary": f"prio={jscore.priority} {rank_desc}; {node_desc}{last_probe_desc}{hint_desc}",
+                "summary": f"{prio_desc} {rank_desc}; {node_desc}{last_probe_desc}{hint_desc}",
             }
             scored_entries.append((jscore.sort_key, entry))
 

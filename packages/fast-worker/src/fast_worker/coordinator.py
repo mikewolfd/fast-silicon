@@ -34,6 +34,7 @@ from .models import (
     NodeCapabilities,
     NodeConfig,
     NodeTelemetry,
+    OwnerConfig,
     QueueConfig,
     compute_code_fingerprint,
 )
@@ -1016,6 +1017,21 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                 raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
             raise NotFoundError("Route not found")
 
+        # /v1/owners...
+        if section == "owners":
+            if n == 2:
+                if method != "GET":
+                    raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
+                self._handle_list_owners()
+                return
+            if n == 3:
+                owner_name = _validate_segment(unquote(parts[2]), "owner")
+                if method in ("PATCH", "PUT"):
+                    self._handle_update_owner(owner_name)
+                    return
+                raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
+            raise NotFoundError("Route not found")
+
         # /v1/jobs...
         if section == "jobs":
             if n == 2:
@@ -1046,6 +1062,11 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                     if method != "POST":
                         raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
                     self._handle_cancel_job(job_id)
+                    return
+                if action == "preempt":
+                    if method != "POST":
+                        raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
+                    self._handle_preempt_job(job_id)
                     return
                 if action == "heartbeat":
                     if method != "POST":
@@ -1304,6 +1325,34 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         job = self.server.coordinator.store.tune_job(job_id, body)
         self._send_json(200, job.to_dict())
 
+    def _handle_list_owners(self) -> None:
+        owners = self.server.coordinator.store.list_owners()
+        self._send_json(200, {"owners": [o.to_dict() for o in owners]})
+
+    def _handle_update_owner(self, owner: str) -> None:
+        body = self._read_json_body()
+        cfg = self.server.coordinator.store.update_owner(owner, body)
+        self._send_json(200, cfg.to_dict())
+
+    def _handle_preempt_job(self, job_id: str) -> None:
+        body = self._read_json_body(allow_empty=True)
+        raw_requeue = body.get("requeue", True)
+        if not isinstance(raw_requeue, bool):
+            raise ValidationError("requeue must be a boolean")
+        reason = body.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise ValidationError("reason must be a string or null")
+        coord = self.server.coordinator
+        job = coord.store.preempt_job(
+            job_id,
+            requeue=raw_requeue,
+            reason=reason or "preempted_by:operator",
+        )
+        if job.state in TERMINAL_JOB_STATES:
+            coord._log_hub.notify_all()
+            coord._notify_job_state_change()
+        self._send_json(200, job.to_dict())
+
     def _handle_cancel_job(self, job_id: str) -> None:
         body = self._read_json_body(allow_empty=True)
         reason = body.get("reason")
@@ -1362,6 +1411,8 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         payload = LeaseHeartbeatResult(
             abort=bool(res["abort"]),
             cancel_requested=bool(res["cancel_requested"]),
+            preempt_requested=bool(res.get("preempt_requested", False)),
+            preempted_by=res.get("preempted_by"),
             lease_expires_at=res["lease_expires_at"],
         )
         self._send_json(200, payload.to_dict())
