@@ -430,16 +430,66 @@ def _pack_tight_length_waves(
     return waves
 
 
+def _run_kev_gdn_recurrence(
+    q: Any,
+    k: Any,
+    v: Any,
+    g: Any,
+    beta: Any,
+    init_st: Any | None,
+    *,
+    mx_mod: Any,
+    chunkwise_wy: bool | str = "auto",
+) -> tuple[Any, Any]:
+    """Dispatch Kev GDN prefill through zero-spill Chunkwise WY when enabled, else `mx.fast.gated_delta_update`."""
+    from fast_shared.gdn_kernels import gdn_chunkwise_wy_prefill, resolve_gdn_chunkwise_wy
+
+    b_sz = int(q.shape[0])
+    t_len = int(q.shape[1])
+    hk = int(q.shape[2])
+    dk = int(q.shape[3])
+    hv = int(v.shape[2])
+    dv = int(v.shape[3])
+    dev = mx_mod.default_device()
+    dev_type = getattr(dev, "type", dev)
+    on_gpu = bool(mx_mod.metal.is_available() and dev_type == mx_mod.DeviceType.gpu)
+    if (
+        on_gpu
+        and g.ndim == 3
+        and hk > 0
+        and hv > 0
+        and (hv % hk == 0)
+        and resolve_gdn_chunkwise_wy(
+            chunkwise_wy,
+            t_len=t_len,
+            exact_order=False,
+            has_mask=False,
+            dk=dk,
+            dv=dv,
+            batch_size=b_sz,
+            state_mode="fp32",
+        )
+    ):
+        return gdn_chunkwise_wy_prefill(
+            q, k, v, g, beta, init_st, state_mode="fp32", use_kernel=True
+        )
+    return mx_mod.fast.gated_delta_update(q, k, v, g, beta, init_st)
+
+
 def _build_qwen35_backbone(
     text_cfg: Mapping[str, Any],
     weights: dict[str, Any],
     *,
     quant_cfg: Mapping[str, Any] | None = None,
     use_d256_force_fused: bool | None = None,
+    gdn_chunkwise_wy: bool | str = "auto",
 ) -> Any:
-    """Build self-contained MLX `Qwen3_5TextModel` with horizontal linear fusion (`9 -> 3`), mixed `4b/8b` support, and `mx.fast.gated_delta_update`."""
+    """Build self-contained MLX `Qwen3_5TextModel` with horizontal linear fusion (`9 -> 3`), mixed `4b/8b` support, and Chunkwise WY / `mx.fast.gated_delta_update`."""
     import mlx.core as mx
     import mlx.nn as nn
+    from fast_shared.gdn_kernels import resolve_gdn_chunkwise_wy
+
+    resolve_gdn_chunkwise_wy(gdn_chunkwise_wy, t_len=0, exact_order=False, has_mask=False, dk=128, dv=128)
 
     has_fast_gdn = hasattr(mx.fast, "gated_delta_update")
     gdn_packed_kernel = mx.fast.metal_kernel(
@@ -700,6 +750,7 @@ def _build_qwen35_backbone(
             self.out_proj = _make_single_linear(px + ".out_proj", self.value_dim, hidden_size)
             self._inv_scale = head_k_dim**-0.5
             self._rms_eps = 1e-6 * (self._inv_scale**2)
+            self.gdn_chunkwise_wy: bool | str = gdn_chunkwise_wy
 
         def __call__(
             self,
@@ -770,7 +821,9 @@ def _build_qwen35_backbone(
                     init_st = mx.broadcast_to(cache.rec_state, (B, *cache.rec_state.shape[1:]))
                 else:
                     init_st = mx.take(cache.rec_state, owner_idx, axis=0)
-                y, new_state = mx.fast.gated_delta_update(q, k, v, g, beta, init_st)
+                y, new_state = _run_kev_gdn_recurrence(
+                    q, k, v, g, beta, init_st, mx_mod=mx, chunkwise_wy=self.gdn_chunkwise_wy
+                )
                 if write_state and cache is not None:
                     cache.rec_state = new_state
             else:
@@ -1019,6 +1072,15 @@ def _build_qwen35_backbone(
             self.norm = nn.RMSNorm(hidden_size, eps=rms_eps)
             self.norm.weight = norm_weights["norm.weight"].astype(mx.bfloat16)
             self.use_d256_force_fused = allow_d256_force_fused
+            self._gdn_chunkwise_wy: bool | str = gdn_chunkwise_wy
+
+        def set_gdn_chunkwise_wy(self, mode: bool | str = "auto") -> None:
+            """Set Chunkwise WY GDN prefill mode (`'auto'`, `'on'`, `'off'`, or bool) on all linear layers."""
+            resolve_gdn_chunkwise_wy(mode, t_len=0, exact_order=False, has_mask=False, dk=128, dv=128)
+            self._gdn_chunkwise_wy = mode
+            for blk in self.layers:
+                if blk.is_linear:
+                    blk.linear_attn.gdn_chunkwise_wy = mode
 
         def make_cache(self) -> list[Any]:
             return [_DeltaCache() if blk.is_linear else _FullAttnCache() for blk in self.layers]

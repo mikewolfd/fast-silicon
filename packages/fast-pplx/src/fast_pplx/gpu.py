@@ -39,6 +39,10 @@ from fast_shared.embeddings import (
     tile_aligned_slices,
     truncate_and_normalize,
 )
+from fast_shared.gdn_kernels import (
+    gdn_chunkwise_wy_prefill,
+    resolve_gdn_chunkwise_wy,
+)
 from fast_shared.hf import resolve_hf_model_dir
 from fast_shared.hw_check import supports_apple10_nax
 from fast_shared.metal_mpp import HEADER_STD
@@ -1192,6 +1196,37 @@ def _effective_gdn_tile_rows(dk: int, input_type: Any, tile_rows: int | None) ->
     return min(req, max_rows)
 
 
+@partial(mx.compile, shapeless=True)
+def _apply_wy_algebraic_flags(
+    k: mx.array,
+    v: mx.array,
+    g: mx.array,
+    beta: mx.array,
+    eff_flags: mx.array,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+    """Map `eff_flags` (`0=pad`, `1=valid`, `2=doc_reset`) algebraically for Chunkwise WY GDN.
+
+    - `seg == 2` (doc reset before update): `g_eff = 0.0` (triggers `-1000.0f` reset sentinel in
+      `gdn_kernels.py` for exact `0.0` cross-doc leak without breaking chunkwise associativity).
+    - `seg == 0` (pad token): `g_eff = 1.0`, `beta_eff = 0.0`, `k_eff = 0.0`, `v_eff = 0.0`
+      (leaves recurrent state unchanged and prevents non-finite pad payloads from leaking).
+    - `seg == 1` (normal token): `g_eff = g`, `beta_eff = beta`, `k_eff = k`, `v_eff = v`.
+    """
+    f3 = eff_flags[:, :, None]
+    is_pad = f3 == 0
+    is_reset = f3 == 2
+    active_4d = (eff_flags != 0)[:, :, None, None]
+    g_f32 = g if g.dtype == mx.float32 else g.astype(mx.float32)  # guard: allow-fp32
+    b_f32 = beta if beta.dtype == mx.float32 else beta.astype(mx.float32)  # guard: allow-fp32
+    zero_f32 = mx.array(0.0, dtype=mx.float32)  # guard: allow-fp32
+    one_f32 = mx.array(1.0, dtype=mx.float32)  # guard: allow-fp32
+    g_eff = mx.where(is_reset, zero_f32, mx.where(is_pad, one_f32, g_f32))
+    beta_eff = mx.where(is_pad, zero_f32, b_f32)
+    k_eff = mx.where(active_4d, k, mx.array(0.0, dtype=k.dtype))
+    v_eff = mx.where(active_4d, v, mx.array(0.0, dtype=v.dtype))
+    return k_eff, v_eff, g_eff, beta_eff, active_4d
+
+
 def gated_delta_update(
     q: mx.array,
     k: mx.array,
@@ -1208,6 +1243,7 @@ def gated_delta_update(
     state_fp32: bool = True,
     state_dtype: str | None = None,
     tile_rows: int | None = None,
+    chunkwise_wy: bool | str = "auto",
 ) -> tuple[mx.array, mx.array | tuple[mx.array, mx.array]]:
     """Run GatedDeltaNet recurrence keeping ``q, k, v`` in activation dtype and configurable ``state_dtype``."""
     # Promote FP16 sigmoid inputs to FP32 so GdnDecodeShared keeps high-precision beta without disturbing BF16 parity.
@@ -1289,6 +1325,74 @@ def gated_delta_update(
             out_st_f32 = out_st_f32.astype(state_out_target_dtype)
         return out_y, out_st_f32
 
+    eff_flags = (
+        seg_flags.astype(mx.uint8)
+        if seg_flags is not None
+        else ((mask != 0).astype(mx.uint8) if mask is not None else None)
+    )
+    is_seg = eff_flags is not None
+
+    # 0. Zero-spill Associative Chunkwise WY GDN prefill (`fs-3b5m` / `fs-r4vz`), with algebraic
+    #    `seg_flags`/`mask` reset (`seg==2 -> g_eff=0.0` hitting `-1000.0f` reset sentinel;
+    #    `seg==0 -> g_eff=1.0, beta_eff=0.0`, post-zeroing `y[pad]`). Auto stays fail-closed on
+    #    Apple9 (`gdn_chunkwise_wy_should_auto`) and unlocks automatically once Apple10 NAX is calibrated.
+    wy_state_mode = (
+        "int8_blk32"
+        if is_i8
+        else ("bf16" if state_out_target_dtype == mx.bfloat16 else "fp32")
+    )
+    if (
+        tile_rows is None
+        and g.ndim == 3
+        and Hk > 0
+        and Hv > 0
+        and (Hv % Hk == 0)
+        and resolve_gdn_chunkwise_wy(
+            chunkwise_wy,
+            t_len=T,
+            exact_order=False,
+            has_mask=False,
+            dk=Dk,
+            dv=Dv,
+            batch_size=B,
+            state_mode=wy_state_mode,
+            apple10_nax=_is_apple10_gdn_host(),
+            has_seg_flags=is_seg,
+        )
+    ):
+        if eff_flags is not None:
+            k_wy, v_wy, g_wy, beta_wy, active_4d = _apply_wy_algebraic_flags(
+                k, v, g, beta, eff_flags
+            )
+        else:
+            k_wy, v_wy, g_wy, beta_wy, active_4d = k, v, g, beta, None
+        if not has_carried_state:
+            wy_state_in: mx.array | tuple[mx.array, mx.array] | None = None
+        elif is_i8:
+            assert codes_in is not None and scales_in is not None
+            wy_state_in = (codes_in, scales_in)
+        else:
+            wy_state_in = dense_state
+        out_y, out_st = gdn_chunkwise_wy_prefill(
+            q,
+            k_wy,
+            v_wy,
+            g_wy,
+            beta_wy,
+            wy_state_in,
+            state_mode=wy_state_mode,
+            use_kernel=True,
+        )
+        if active_4d is not None:
+            out_y = mx.where(active_4d, out_y, mx.array(0.0, dtype=out_y.dtype))
+        if is_i8:
+            assert isinstance(out_st, tuple) and len(out_st) == 2
+            return out_y, (out_st[0], out_st[1])
+        assert isinstance(out_st, mx.array) and state_out_target_dtype is not None
+        if out_st.dtype != state_out_target_dtype:
+            out_st = out_st.astype(state_out_target_dtype)
+        return out_y, out_st
+
     # 1. Native C++ mlx mx.fast.gated_delta_update on Apple10 hosts for single-pass unmasked/unsegmented FP16 (T <= 2048).
     #    For carried state (has_carried_state=True), T > 2048, BF16, masked/segmented batches, INT8 state, or Apple9 (M4),
     #    GdnDecodeShared keeps recurrent state strictly in FP32 registers and beats mx.fast on Apple9 (1.69 ms vs 1.96 ms).
@@ -1316,12 +1420,6 @@ def gated_delta_update(
 
     # 2. Threadgroup-staged GdnDecodeShared Metal kernel (128 threads, TG_DV=16, TILE_ROWS=16 default).
     staged_shape_ok = g.ndim == 3 and Dk >= 32 and Dk % 32 == 0 and _ENABLE_GDN_PACKED
-    eff_flags = (
-        seg_flags.astype(mx.uint8)
-        if seg_flags is not None
-        else (mask.astype(mx.uint8) if mask is not None else None)
-    )
-    is_seg = eff_flags is not None
 
     if is_i8:
         kernel = _GATED_DELTA_KERNEL_STAGED_SEG_I8 if is_seg else _GATED_DELTA_KERNEL_STAGED_I8
@@ -1853,6 +1951,7 @@ class PplxGatedDeltaNet(nn.Module):
         self.norm = PplxGatedRMSNorm(self.head_v_dim, eps=cfg.rms_norm_eps)
         self.out_proj = nn.Linear(self.value_dim, cfg.hidden_size, bias=False)
         self.use_kernel = True
+        self.gdn_chunkwise_wy: bool | str = "auto"
 
     def _run_step(
         self,
@@ -1950,6 +2049,7 @@ class PplxGatedDeltaNet(nn.Module):
             seg_flags=seg_flags_slice,
             use_kernel=self.use_kernel,
             state_dtype=self.state_dtype,
+            chunkwise_wy=self.gdn_chunkwise_wy,
         )
         normed = self.norm(out, z).reshape(B, S_sub, self.value_dim)
         return self.out_proj(normed), new_conv_state, new_rec_state
@@ -2116,6 +2216,15 @@ class PplxModel(nn.Module):
         ]
         self.norm = PplxRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         self.contextual_projection = nn.Linear(cfg.hidden_size, cfg.embedding_dim, bias=False)
+        self._gdn_chunkwise_wy: bool | str = "auto"
+
+    def set_gdn_chunkwise_wy(self, mode: bool | str = "auto") -> None:
+        """Set Chunkwise WY GDN prefill mode (`'auto'`, `'on'`, `'off'`, or bool) on all linear layers."""
+        resolve_gdn_chunkwise_wy(mode, t_len=0, exact_order=False, has_mask=False, dk=128, dv=128)
+        self._gdn_chunkwise_wy = mode
+        for layer in self.layers:
+            if layer.is_linear:
+                layer.linear_attn.gdn_chunkwise_wy = mode
 
     def load_weights(self, file_or_weights: Any, strict: bool = True) -> "PplxModel":
         if not isinstance(file_or_weights, (str, Path)):
