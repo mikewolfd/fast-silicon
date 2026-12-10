@@ -306,6 +306,215 @@ def _detach_or_repeat_mx(arr: mx.array, repeat_b: int) -> mx.array:
     return mx.repeat(arr, repeat_b, axis=0) if repeat_b > 1 else _detach_copy(arr)
 
 
+def _validate_b1_mx_tensor(
+    arr: Any,
+    *,
+    name: str,
+    expected_dtype: mx.Dtype | None = None,
+) -> None:
+    if not isinstance(arr, mx.array):
+        raise TypeError(f"{name} must be mx.array, got {type(arr).__name__}")
+    if arr.ndim < 1 or int(arr.shape[0]) != 1:
+        raise ValueError(f"{name} must have ndim >= 1 and batch dim 1, got shape {arr.shape}")
+    if expected_dtype is not None and arr.dtype != expected_dtype:
+        raise ValueError(f"{name} dtype {arr.dtype!r} does not match expected {expected_dtype!r}")
+
+
+def _delta_b1_existing_batch_size(entry: "DeltaSlotCache") -> int | None:
+    """Return the existing batch dimension of `entry` (inspecting conv, raw rec, and pending replay ring)."""
+    dims: list[int] = []
+    if entry.conv_state is not None and entry.conv_state.ndim >= 1:
+        dims.append(int(entry.conv_state.shape[0]))
+    raw_b = entry._raw_rec_base()
+    if isinstance(raw_b, tuple):
+        for p in raw_b:
+            if isinstance(p, mx.array) and p.ndim >= 1:
+                dims.append(int(p.shape[0]))
+    elif isinstance(raw_b, mx.array) and raw_b.ndim >= 1:
+        dims.append(int(raw_b.shape[0]))
+    if entry.replay_ring is not None and entry.replay_ring.has_pending:
+        packed = entry.replay_ring.packed_arrays()
+        if packed is not None and len(packed) > 0 and isinstance(packed[0], mx.array) and packed[0].ndim >= 1:
+            dims.append(int(packed[0].shape[0]))
+    if not dims:
+        return None
+    first = dims[0]
+    if any(d != first for d in dims[1:]):
+        raise ValueError(f"Inconsistent DeltaSlotCache batch dimensions: {dims}")
+    return first
+
+
+def _validate_qsa_attach_shared_prefix(entry: BatchQSAKVCache, snapshot: Any) -> None:
+    """Non-mutating Phase-1 validator mirroring `BatchQSAKVCache.attach_shared_prefix`."""
+    if not isinstance(snapshot, QSASnapshot):
+        raise TypeError(f"QSA snapshot must be a QSASnapshot, got {type(snapshot).__name__}")
+    if (
+        snapshot.kv_mode != entry.kv_mode
+        or snapshot.group_size != entry.group_size
+        or snapshot.compress_ratio != entry.compress_ratio
+    ):
+        raise ValueError("Shared prefix snapshot format does not match target BatchQSAKVCache")
+    if any(o > p for o, p in zip(entry.offsets, entry.left_padding)):
+        raise ValueError("Cannot attach shared prefix after local suffix tokens were appended")
+    if not isinstance(snapshot.positions, mx.array) or snapshot.positions.ndim < 2:
+        raise ValueError("Shared prefix snapshot positions layout mismatch")
+    if not isinstance(snapshot.pooled_keys, mx.array) or snapshot.pooled_keys.ndim < 2:
+        raise ValueError("Shared prefix snapshot pooled_keys layout mismatch")
+    l_sys = int(snapshot.positions.shape[1])
+    pre_comp = l_sys // entry.compress_ratio
+    if pre_comp > 0 and int(snapshot.pooled_keys.shape[1]) != pre_comp:
+        raise ValueError(
+            f"Shared prefix snapshot requires materialized BF16 pooled_keys of length {pre_comp}, "
+            f"got {int(snapshot.pooled_keys.shape[1])}"
+        )
+
+
+def _validate_qsa_restore_slot(
+    entry: BatchQSAKVCache,
+    slot_id: int,
+    snapshot: Any,
+    *,
+    indexer: Any = None,
+) -> None:
+    """Non-mutating Phase-1 validator mirroring `BatchQSAKVCache.restore_slot` + `indexer_32b` preconditions."""
+    s = _validate_slot_id(slot_id, entry.b_slots)
+    if not isinstance(snapshot, QSASnapshot):
+        raise TypeError(f"QSA snapshot must be a QSASnapshot, got {type(snapshot).__name__}")
+    if (
+        snapshot.kv_mode != entry.kv_mode
+        or snapshot.group_size != entry.group_size
+        or snapshot.compress_ratio != entry.compress_ratio
+    ):
+        raise ValueError("QSA snapshot format does not match target cache")
+    if not isinstance(snapshot.positions, mx.array) or snapshot.positions.ndim != 3:
+        raise ValueError("QSA snapshot index/position/pool layout mismatch")
+    if not isinstance(snapshot.index_keys, mx.array) or not isinstance(snapshot.pooled_keys, mx.array):
+        raise ValueError("QSA snapshot index/position/pool layout mismatch")
+    n = int(snapshot.positions.shape[1])
+    pad = entry.left_padding[s]
+    if pad + n > entry.cap:
+        raise ValueError("QSA snapshot exceeds slot capacity")
+    complete = n // entry.compress_ratio
+    rem = n % entry.compress_ratio
+    k_tail = int(snapshot.index_keys.shape[1]) if snapshot.index_keys.ndim == 3 else -1
+    compact_32b_snap = (
+        snapshot.indexer_32b is not None
+        and snapshot.indexer_32b.n_blocks == complete
+        and snapshot.pooled_keys.shape == (1, 0, entry.index_head_dim)
+        and snapshot.pooled_keys.dtype == entry.dtype
+    )
+    if (
+        snapshot.index_keys.ndim != 3
+        or snapshot.index_keys.shape[0] != 1
+        or snapshot.index_keys.shape[2] != entry.index_head_dim
+        or k_tail < rem
+        or k_tail > n
+        or snapshot.index_keys.dtype != entry.dtype
+        or snapshot.positions.shape != (1, n, 3)
+        or snapshot.positions.dtype != mx.int32
+        or (
+            not compact_32b_snap
+            and (
+                snapshot.pooled_keys.shape != (1, complete, entry.index_head_dim)
+                or snapshot.pooled_keys.dtype != entry.dtype
+            )
+        )
+    ):
+        raise ValueError("QSA snapshot index/position/pool layout mismatch")
+    if entry.kv_mode != "bf16":
+        if (
+            not isinstance(snapshot.k, tuple)
+            or not isinstance(snapshot.v, tuple)
+            or len(snapshot.k) != 3
+            or len(snapshot.v) != 3
+        ):
+            raise ValueError(f"{entry.kv_mode} QSA snapshot must contain packed 3-tuples")
+        for target_bank, src_bank in ((entry.k_buf, snapshot.k), (entry.v_buf, snapshot.v)):
+            for target, part in zip(target_bank, src_bank):
+                if (
+                    not isinstance(part, mx.array)
+                    or part.shape != (1, n, *target.shape[2:])
+                    or part.dtype != target.dtype
+                ):
+                    raise ValueError(f"{entry.kv_mode} QSA snapshot tensor shape/dtype mismatch")
+    else:
+        if isinstance(snapshot.k, tuple) or isinstance(snapshot.v, tuple):
+            raise ValueError("BF16 QSA cache cannot restore packed quantized snapshot")
+        want_kv = (1, n, entry.n_kv_heads, entry.head_dim)
+        if (
+            not isinstance(snapshot.k, mx.array)
+            or not isinstance(snapshot.v, mx.array)
+            or snapshot.k.shape != want_kv
+            or snapshot.v.shape != want_kv
+            or snapshot.k.dtype != entry.dtype
+            or snapshot.v.dtype != entry.dtype
+        ):
+            raise ValueError("BF16 QSA snapshot K/V shape/dtype mismatch")
+    if indexer is not None:
+        if entry._indexer is not None and entry._indexer is not indexer and any(
+            o > p for j, (o, p) in enumerate(zip(entry.offsets, entry.left_padding)) if j != s
+        ):
+            raise ValueError("the same indexer must be used for a live cache")
+    if entry._indexer_32b is not None and (entry.indexer_mode == "rb2_112_32b" or s == 0):
+        slot_pad_ok = True if entry.indexer_mode == "rb2_112_32b" else (pad == 0)
+        if snapshot.indexer_32b is not None:
+            from fast_shared.qsa_indexer_32b import QSAIndexer32BSnapshot
+
+            if not isinstance(snapshot.indexer_32b, QSAIndexer32BSnapshot):
+                raise TypeError(
+                    f"QSA snapshot indexer_32b must be QSAIndexer32BSnapshot, "
+                    f"got {type(snapshot.indexer_32b).__name__}"
+                )
+            if (
+                snapshot.indexer_32b.mode == entry.indexer_mode
+                and snapshot.indexer_32b.compress_ratio == entry.compress_ratio
+                and slot_pad_ok
+                and (entry.b_slots == 1 or int(snapshot.indexer_32b.seed) == entry._indexer_32b.seed)
+            ):
+                if (
+                    entry._indexer_32b.b_slots > 1
+                    and snapshot.indexer_32b.calibrated
+                    and int(snapshot.indexer_32b.seed) != entry._indexer_32b.seed
+                ):
+                    raise ValueError(
+                        f"Cannot restore snapshot with seed={snapshot.indexer_32b.seed} "
+                        f"into multi-slot cache with seed={entry._indexer_32b.seed}"
+                    )
+                if (
+                    snapshot.indexer_32b.calibrated
+                    and snapshot.indexer_32b.n_blocks > 0
+                    and snapshot.indexer_32b.keys_u64 is None
+                ):
+                    raise ValueError("Calibrated QSAIndexer32BSnapshot with n_blocks > 0 requires keys_u64")
+
+
+def _validate_ple_restore(
+    ple_state: PLEState,
+    snapshot: Any,
+    *,
+    slot_ids: Sequence[int],
+) -> None:
+    """Non-mutating Phase-1 validator mirroring `PLEState.restore`."""
+    if not isinstance(snapshot, PLESnapshot):
+        raise TypeError(f"PLE snapshot must be a PLESnapshot, got {type(snapshot).__name__}")
+    total_slots = int(ple_state.conv.shape[0])
+    for sid in slot_ids:
+        _validate_slot_id(sid, total_slots)
+    batch = len(slot_ids)
+    if not isinstance(snapshot.conv, mx.array):
+        raise TypeError(f"PLE snapshot conv must be mx.array, got {type(snapshot.conv).__name__}")
+    if not isinstance(snapshot.prev_tokens, np.ndarray):
+        raise TypeError(
+            f"PLE snapshot prev_tokens must be np.ndarray, got {type(snapshot.prev_tokens).__name__}"
+        )
+    if (
+        snapshot.conv.shape != (batch, *ple_state.conv.shape[1:])
+        or snapshot.conv.dtype != ple_state.conv.dtype
+        or snapshot.prev_tokens.shape != (batch, ple_state.prev_tokens.shape[1])
+    ):
+        raise ValueError("PLE snapshot has a different slot layout")
+
+
 def _prepare_delta_b1_restore(
     entry: "DeltaSlotCache",
     gs: Any,
@@ -313,28 +522,54 @@ def _prepare_delta_b1_restore(
     repeat_b: int = 1,
 ) -> tuple[mx.array | None, mx.array | tuple[mx.array, ...] | None]:
     """Validate and prepare a `DeltaSlotCache` restore payload without mutating `entry`."""
+    norm_live = normalize_gdn_state_mode(entry.state_mode)
     if isinstance(gs, tuple) and len(gs) == 4 and gs[0] == "delta_b1":
-        _, _mode, conv, rec = gs
-        if conv is not None and not isinstance(conv, mx.array):
-            raise TypeError(f"Legacy delta_b1 conv must be mx.array or None, got {type(conv).__name__}")
-        if rec is None:
-            new_rec: mx.array | tuple[mx.array, ...] | None = None
-        elif isinstance(rec, mx.array):
-            new_rec = _detach_or_repeat_mx(rec, repeat_b)
-        elif isinstance(rec, tuple):
-            if not all(isinstance(p, mx.array) for p in rec):
-                raise TypeError("Legacy delta_b1 tuple rec parts must all be mx.array")
-            new_rec = tuple(_detach_or_repeat_mx(p, repeat_b) for p in rec)
+        _, snap_mode, conv, rec = gs
+        if not isinstance(snap_mode, str):
+            raise ValueError(f"Legacy delta_b1 state_mode must be str, got {snap_mode!r}")
+        norm_snap = normalize_gdn_state_mode(snap_mode)
+        if norm_snap != norm_live:
+            raise ValueError(
+                f"Legacy delta_b1 mode {snap_mode!r} does not match DeltaSlotCache mode {entry.state_mode!r}"
+            )
+        if conv is not None:
+            _validate_b1_mx_tensor(conv, name="Legacy delta_b1 conv")
+        if norm_live in GDN_BLK32_STATE_MODES:
+            exp_len = 3 if norm_live == "int8_ef4" else 2
+            if rec is None:
+                new_rec: mx.array | tuple[mx.array, ...] | None = None
+            elif isinstance(rec, tuple):
+                if len(rec) != exp_len:
+                    raise ValueError(
+                        f"Legacy delta_b1 {norm_live!r} rec requires a {exp_len}-tuple, got len={len(rec)}"
+                    )
+                for idx_p, p in enumerate(rec):
+                    _validate_b1_mx_tensor(p, name=f"Legacy delta_b1 {norm_live} rec[{idx_p}]")
+                new_rec = tuple(_detach_or_repeat_mx(p, repeat_b) for p in rec)
+            else:
+                raise ValueError(
+                    f"Legacy delta_b1 {norm_live!r} rec must be a {exp_len}-tuple of mx.array or None, "
+                    f"got {type(rec).__name__}"
+                )
         else:
-            raise TypeError(f"Legacy delta_b1 rec must be mx.array, tuple[mx.array, ...], or None, got {type(rec).__name__}")
+            exp_dt = mx.bfloat16 if norm_live == "bf16" else mx.float32
+            if rec is None:
+                new_rec = None
+            elif isinstance(rec, tuple):
+                raise ValueError(
+                    f"Legacy delta_b1 {norm_live!r} rec must be mx.array or None, not tuple"
+                )
+            else:
+                _validate_b1_mx_tensor(rec, name="Legacy delta_b1 rec", expected_dtype=exp_dt)
+                new_rec = _detach_or_repeat_mx(rec, repeat_b)
         new_conv = _detach_or_repeat_mx(conv, repeat_b) if conv is not None else None
         return new_conv, new_rec
 
     if isinstance(gs, DeltaSlotSnapshot):
-        if gs.conv is not None and not isinstance(gs.conv, mx.array):
-            raise TypeError(f"GDN snapshot conv must be mx.array or None, got {type(gs.conv).__name__}")
+        if gs.conv is not None:
+            _validate_b1_mx_tensor(gs.conv, name="GDN snapshot conv")
         if gs.kind in _COMPRESSED_GDN_SNAPSHOT_KINDS:
-            if normalize_gdn_state_mode(entry.state_mode) != "fp32":
+            if norm_live != "fp32":
                 raise ValueError(
                     f"Compressed GDN snapshot kind {gs.kind!r} requires live fp32 "
                     f"DeltaSlotCache, got mode={entry.state_mode!r}"
@@ -344,7 +579,7 @@ def _prepare_delta_b1_restore(
             new_rec = mx.repeat(rec_f32, repeat_b, axis=0) if repeat_b > 1 else rec_f32
             return new_conv, new_rec
         if gs.kind in _UNCOMPRESSED_GDN_SNAPSHOT_KINDS:
-            expected_kind = _expected_gdn_snapshot_kind(entry.state_mode)
+            expected_kind = _expected_gdn_snapshot_kind(norm_live)
             if gs.kind != expected_kind:
                 raise ValueError(
                     f"GDN snapshot kind {gs.kind!r} does not match DeltaSlotCache mode {entry.state_mode!r} "
@@ -354,16 +589,16 @@ def _prepare_delta_b1_restore(
                 exp_len = 3 if gs.kind == "gdn_i8ef4" else 2
                 if not isinstance(gs.rec, tuple) or len(gs.rec) != exp_len:
                     raise ValueError(f"GDN packed snapshot {gs.kind!r} requires a {exp_len}-tuple of mx.array")
-                if not all(isinstance(p, mx.array) for p in gs.rec):
-                    raise TypeError("GDN packed snapshot rec parts must all be mx.array")
+                for idx_p, p in enumerate(gs.rec):
+                    _validate_b1_mx_tensor(p, name=f"GDN packed snapshot {gs.kind} rec[{idx_p}]")
                 new_rec = tuple(_detach_or_repeat_mx(p, repeat_b) for p in gs.rec)
             else:
+                exp_dt = mx.bfloat16 if norm_live == "bf16" else mx.float32
                 if gs.rec is None:
                     new_rec = None
-                elif isinstance(gs.rec, mx.array):
-                    new_rec = _detach_or_repeat_mx(gs.rec, repeat_b)
                 else:
-                    raise TypeError(f"GDN raw snapshot rec must be mx.array or None, got {type(gs.rec).__name__}")
+                    _validate_b1_mx_tensor(gs.rec, name="GDN raw snapshot rec", expected_dtype=exp_dt)
+                    new_rec = _detach_or_repeat_mx(gs.rec, repeat_b)
             new_conv = _detach_or_repeat_mx(gs.conv, repeat_b) if gs.conv is not None else None
             return new_conv, new_rec
         raise ValueError(f"Unsupported GDN snapshot kind: {gs.kind!r}")
@@ -3111,13 +3346,9 @@ class Qwen4Cache:
                 if override_codec is None:
                     resolve_resting_gdn_codec(entry.resting_snapshot_codec)
             elif isinstance(entry, DeltaSlotCache):
-                if entry.conv_state is not None and entry.conv_state.ndim >= 1:
-                    _validate_slot_id(s, int(entry.conv_state.shape[0]))
-                raw_b = entry._raw_rec_base()
-                if isinstance(raw_b, tuple) and raw_b and raw_b[0].ndim >= 1:
-                    _validate_slot_id(s, int(raw_b[0].shape[0]))
-                elif isinstance(raw_b, mx.array) and raw_b.ndim >= 1:
-                    _validate_slot_id(s, int(raw_b.shape[0]))
+                existing_b = _delta_b1_existing_batch_size(entry)
+                if existing_b is not None:
+                    _validate_slot_id(s, existing_b)
             elif isinstance(entry, BatchQSAKVCache):
                 _validate_slot_id(s, entry.b_slots)
         for ple_state in self.ple_states.values():
@@ -3140,7 +3371,7 @@ class Qwen4Cache:
             elif isinstance(entry, DeltaSlotCache):
                 if default_b1_codec == RESTING_GDN_CODEC_RHT128:
                     raw_r = entry.rec_state
-                    if entry.state_mode == "fp32" and _is_rht128_fp32_eligible(raw_r):
+                    if normalize_gdn_state_mode(entry.state_mode) == "fp32" and _is_rht128_fp32_eligible(raw_r):
                         pre_eval.append(raw_r)
         if pre_eval:
             mx.eval(*pre_eval)  # guard: allow-eval
@@ -3161,13 +3392,10 @@ class Qwen4Cache:
                 gdn_snaps[i] = gs
                 to_eval.extend(gs.arrays())
             elif isinstance(entry, DeltaSlotCache):
-                if entry.conv_state is not None and entry.conv_state.ndim >= 1:
-                    _validate_slot_id(s, int(entry.conv_state.shape[0]))
+                existing_b = _delta_b1_existing_batch_size(entry)
+                if existing_b is not None:
+                    _validate_slot_id(s, existing_b)
                 raw_rec = entry.rec_state
-                if isinstance(raw_rec, tuple) and raw_rec and raw_rec[0].ndim >= 1:
-                    _validate_slot_id(s, int(raw_rec[0].shape[0]))
-                elif isinstance(raw_rec, mx.array) and raw_rec.ndim >= 1:
-                    _validate_slot_id(s, int(raw_rec.shape[0]))
                 conv = (
                     _detach_copy(entry.conv_state[s : s + 1])
                     if entry.conv_state is not None
@@ -3182,7 +3410,7 @@ class Qwen4Cache:
                     )
                     if (
                         default_b1_codec == RESTING_GDN_CODEC_RHT128
-                        and entry.state_mode == "fp32"
+                        and normalize_gdn_state_mode(entry.state_mode) == "fp32"
                         and raw_rec is not None
                         and not isinstance(raw_rec, tuple)
                     )
@@ -3238,39 +3466,44 @@ class Qwen4Cache:
         if not isinstance(gdn_snaps, dict) or not isinstance(qsa_snaps, dict) or not isinstance(ple_snaps, dict):
             raise TypeError("snapshot 'gdn', 'qsa', and 'ple' entries must be dicts")
 
-        # Phase 1: Validate every layer & decode all compressed/copied GDN payloads before ANY mutation.
+        # Phase 1: Validate every GDN/QSA/PLE layer & decode all compressed/copied GDN payloads before ANY mutation.
         prepared_rolling: dict[int, tuple[mx.array, mx.array | tuple[mx.array, ...]]] = {}
         prepared_b1: dict[int, tuple[mx.array | None, mx.array | tuple[mx.array, ...] | None]] = {}
-        qsa_targets: list[tuple[int, BatchQSAKVCache, Any]] = []
-        ple_targets: list[tuple[int, PLEState, Any]] = []
+        qsa_targets: list[tuple[BatchQSAKVCache, QSASnapshot, Any]] = []
+        ple_targets: list[tuple[PLEState, PLESnapshot]] = []
 
         for i, entry in enumerate(self.layers):
             if isinstance(entry, RollingDeltaSlotCache) and i in gdn_snaps:
                 _validate_slot_id(s, entry.b_slots)
                 prepared_rolling[i] = entry._prepare_restore(gdn_snaps[i])
             elif isinstance(entry, DeltaSlotCache) and i in gdn_snaps:
+                existing_b = _delta_b1_existing_batch_size(entry)
+                if existing_b is not None and existing_b != 1:
+                    raise ValueError(
+                        f"DeltaSlotCache restore_slot requires a B=1 cache, got existing batch size {existing_b}"
+                    )
+                _validate_slot_id(s, 1)
                 prepared_b1[i] = _prepare_delta_b1_restore(entry, gdn_snaps[i], repeat_b=1)
             elif isinstance(entry, BatchQSAKVCache) and i in qsa_snaps:
-                _validate_slot_id(s, entry.b_slots)
+                if model is not None:
+                    if i >= len(model.layers):
+                        raise ValueError(
+                            f"QSA cache layer {i} out of range for model with {len(model.layers)} layers"
+                        )
+                    idx_mod = None if model.layers[i].is_linear else model.layers[i].self_attn.indexer
+                else:
+                    idx_mod = None
                 qs = qsa_snaps[i]
-                if not isinstance(qs, QSASnapshot):
-                    raise TypeError(f"QSA snapshot for layer {i} must be QSASnapshot, got {type(qs).__name__}")
-                qsa_targets.append((i, entry, qs))
+                _validate_qsa_restore_slot(entry, s, qs, indexer=idx_mod)
+                qsa_targets.append((entry, qs, idx_mod))
         for i, ple_state in self.ple_states.items():
             if i in ple_snaps:
-                _validate_slot_id(s, int(ple_state.conv.shape[0]))
                 ps = ple_snaps[i]
-                if not isinstance(ps, PLESnapshot):
-                    raise TypeError(f"PLE snapshot for layer {i} must be PLESnapshot, got {type(ps).__name__}")
-                ple_targets.append((i, ple_state, ps))
+                _validate_ple_restore(ple_state, ps, slot_ids=(s,))
+                ple_targets.append((ple_state, ps))
 
         # Phase 2: Commit validated updates across all banks.
-        for i, entry, qs in qsa_targets:
-            idx_mod = (
-                model.layers[i].self_attn.indexer
-                if (model is not None and not model.layers[i].is_linear)
-                else None
-            )
+        for entry, qs, idx_mod in qsa_targets:
             entry.restore_slot(s, qs, indexer=idx_mod)
         for i, (conv, rec) in prepared_rolling.items():
             entry = self.layers[i]
@@ -3281,7 +3514,7 @@ class Qwen4Cache:
             assert isinstance(entry, DeltaSlotCache)
             entry.conv_state = conv
             entry.rec_state = rec
-        for _i, ple_state, ps in ple_targets:
+        for ple_state, ps in ple_targets:
             ple_state.restore(ps, slot_ids=(s,))
 
     def attach_shared_prefix(
@@ -3306,16 +3539,15 @@ class Qwen4Cache:
                 break
 
         # Phase 1: Validate every QSA/GDN/PLE payload and decode compressed GDN once BEFORE ANY mutation.
-        qsa_targets: list[tuple[BatchQSAKVCache, Any]] = []
+        qsa_targets: list[tuple[BatchQSAKVCache, QSASnapshot]] = []
         prepared_rolling: dict[int, tuple[mx.array, mx.array | tuple[mx.array, ...]]] = {}
         prepared_b1: dict[int, tuple[mx.array | None, mx.array | tuple[mx.array, ...] | None]] = {}
-        ple_targets: list[tuple[PLEState, Any]] = []
+        ple_targets: list[tuple[PLEState, PLESnapshot]] = []
 
         for i, entry in enumerate(self.layers):
             if isinstance(entry, BatchQSAKVCache) and i in qsa_snaps:
                 qs = qsa_snaps[i]
-                if not isinstance(qs, QSASnapshot):
-                    raise TypeError(f"QSA snapshot for layer {i} must be QSASnapshot, got {type(qs).__name__}")
+                _validate_qsa_attach_shared_prefix(entry, qs)
                 qsa_targets.append((entry, qs))
         if restore_gdn_ple:
             for i, entry in enumerate(self.layers):
@@ -3326,8 +3558,9 @@ class Qwen4Cache:
             for i, ple_state in self.ple_states.items():
                 if i in ple_snaps:
                     ps = ple_snaps[i]
-                    if not isinstance(ps, PLESnapshot):
-                        raise TypeError(f"PLE snapshot for layer {i} must be PLESnapshot, got {type(ps).__name__}")
+                    n_ple_slots = int(ple_state.conv.shape[0])
+                    if n_ple_slots > 0:
+                        _validate_ple_restore(ple_state, ps, slot_ids=(0,))
                     ple_targets.append((ple_state, ps))
 
         # Phase 2: Commit validated QSA, GDN, and PLE updates across all slots.
