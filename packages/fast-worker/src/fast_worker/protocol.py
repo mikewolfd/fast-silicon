@@ -49,8 +49,10 @@ DEFAULT_LOG_WAIT_MS = 1000
 # ---------------------------------------------------------------------------
 
 ROUTE_HEALTH = "/v1/health"
+ROUTE_HEALTHZ = "/healthz"
 ROUTE_STATUS = "/v1/status"
 ROUTE_GC = "/v1/gc"
+ROUTE_RESTART = "/v1/restart"
 
 ROUTE_NODES = "/v1/nodes"
 ROUTE_NODES_REGISTER = "/v1/nodes/register"
@@ -595,9 +597,10 @@ class ClusterStatus:
     rankings: list[dict[str, Any]] = field(default_factory=list)
     server_time: float = 0.0
     etas: dict[str, dict[str, float]] = field(default_factory=dict)
+    coordinator_code_fingerprint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "nodes": [n.to_dict() for n in self.nodes],
             "queues": [q.to_dict() for q in self.queues],
             "jobs": [j.to_dict() for j in self.jobs],
@@ -608,6 +611,9 @@ class ClusterStatus:
                 for jid, vals in self.etas.items()
             },
         }
+        if self.coordinator_code_fingerprint is not None:
+            payload["coordinator_code_fingerprint"] = str(self.coordinator_code_fingerprint)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ClusterStatus:
@@ -647,6 +653,8 @@ class ClusterStatus:
             rankings.append(dict(r))
         server_time = _wire_float(data.get("server_time", 0.0), "server_time")
         assert server_time is not None
+        raw_fp = data.get("coordinator_code_fingerprint")
+        coord_fp = str(raw_fp).strip() if isinstance(raw_fp, str) and raw_fp.strip() else None
         return cls(
             nodes=[
                 n if isinstance(n, NodeRecord) else NodeRecord.from_dict(n)
@@ -663,6 +671,7 @@ class ClusterStatus:
             rankings=rankings,
             server_time=server_time,
             etas=etas,
+            coordinator_code_fingerprint=coord_fp,
         )
 
 

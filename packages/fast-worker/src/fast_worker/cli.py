@@ -43,6 +43,7 @@ positional arguments:
     logs                Fetch or follow job logs.
     receipt             Display the structured execution receipt for a completed job.
     gc                  Prune old terminal jobs and their logs, artifacts, and orphan bundles.
+    restart             Safely drain and re-exec the daemon (default --when-idle).
     install-service     Render, install, or load a launchd or rootless systemd --user service unit.
 
 options:
@@ -796,6 +797,44 @@ def _is_node_blocked_by_external_lock(node: Any, *, server_time: float | None = 
     return age_sec >= warn_sec
 
 
+def _short_code_fp(fp: str | None) -> str:
+    if not isinstance(fp, str) or not fp.strip():
+        return "-"
+    cleaned = fp.strip()
+    if "+" in cleaned:
+        _, h = cleaned.split("+", 1)
+        return h[:8] or cleaned[:12]
+    return cleaned[:12]
+
+
+def _check_code_fingerprint_warning(
+    st: Any,
+    *,
+    cli_fp: str | None = None,
+) -> str | None:
+    """Return a single-line warning if coordinator or any online node runs different code (fs-bj2o)."""
+    from .models import compute_code_fingerprint
+
+    local_fp = cli_fp if cli_fp is not None else compute_code_fingerprint()
+    mismatches: list[str] = []
+    coord_fp = getattr(st, "coordinator_code_fingerprint", None)
+    if isinstance(coord_fp, str) and coord_fp.strip() and coord_fp.strip() != local_fp:
+        mismatches.append(f"coordinator={_short_code_fp(coord_fp)}")
+    for n in getattr(st, "nodes", ()) or ():
+        if str(getattr(n, "status", "")) != "online":
+            continue
+        node_fp = getattr(getattr(n, "caps", None), "code_fingerprint", "")
+        if isinstance(node_fp, str) and node_fp.strip() and node_fp.strip() != local_fp:
+            mismatches.append(f"{n.node_id}={_short_code_fp(node_fp)}")
+    if not mismatches:
+        return None
+    detail = ", ".join(mismatches)
+    return (
+        f"Warning: daemon running older fast-worker code ({detail} != {_short_code_fp(local_fp)}); "
+        "run fast-worker restart --when-idle"
+    )
+
+
 def _format_nodes_text(nodes: Sequence[Any], *, server_time: float | None = None) -> str:
     if not nodes:
         return "(no registered nodes)"
@@ -805,6 +844,7 @@ def _format_nodes_text(nodes: Sequence[Any], *, server_time: float | None = None
         tel = n.telemetry
         free_uma = f"{tel.free_uma_gb:.1f}G" if tel.free_uma_gb is not None else "-"
         drain_flag = "yes" if n.config.drain else "no"
+        code_col = _short_code_fp(getattr(n.caps, "code_fingerprint", ""))
         rows.append(
             [
                 str(n.node_id),
@@ -816,6 +856,7 @@ def _format_nodes_text(nodes: Sequence[Any], *, server_time: float | None = None
                 str(tel.thermal_state),
                 str(tel.active_jobs),
                 drain_flag,
+                code_col,
             ]
         )
         if _is_node_blocked_by_external_lock(n, server_time=server_time):
@@ -829,7 +870,7 @@ def _format_nodes_text(nodes: Sequence[Any], *, server_time: float | None = None
                 f"run 'fast-worker nodes why {n.node_id}')"
             )
     table = _format_table(
-        ["NODE", "STATUS", "BURDEN", "OS/ARCH", "CHIP", "FREE_UMA", "THERMAL", "ACTIVE", "DRAIN"],
+        ["NODE", "STATUS", "BURDEN", "OS/ARCH", "CHIP", "FREE_UMA", "THERMAL", "ACTIVE", "DRAIN", "CODE"],
         rows,
     )
     if banners:
@@ -1170,6 +1211,20 @@ def _restore_signals(previous: Sequence[tuple[int, Any]]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _build_reexec_command() -> tuple[str, list[str]]:
+    """Build ``(executable, argv)`` for in-place ``os.execve`` preserving original args/env."""
+    if sys.argv and sys.argv[0].endswith("__main__.py"):
+        return sys.executable, [sys.executable, "-m", "fast_worker", *sys.argv[1:]]
+    if sys.argv and os.path.isfile(sys.argv[0]):
+        return sys.executable, [sys.executable, *sys.argv]
+    return sys.executable, [sys.executable, "-m", "fast_worker", *sys.argv[1:]]
+
+
+def _reexec_process(executable: str, argv: list[str], env: dict[str, str]) -> None:
+    """Replace the current daemon process in-place with fresh code (mockable in tests)."""
+    os.execve(executable, argv, env)
+
+
 def _cmd_up(args: argparse.Namespace) -> int:
     from pathlib import Path
     import threading
@@ -1197,6 +1252,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
 
     agent: Any | None = None
     prev_signals: list[tuple[int, Any]] = []
+    should_reexec = False
     try:
         legacy_lock = None if args.no_legacy_lock else args.legacy_lock
         agent_cfg = AgentConfig(
@@ -1226,6 +1282,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
         received_sig: list[int] = []
         prev_signals = _install_stop_signals(stop_event, received_sig)
         agent.start()
+        coord_fp = str(getattr(server, "code_fingerprint", "") or "")
         if args.json:
             _emit_json(
                 {
@@ -1235,15 +1292,20 @@ def _cmd_up(args: argparse.Namespace) -> int:
                     "node_id": agent.node_id,
                     "state_dir": str(state_dir),
                     "instance_id": server.instance_id,
+                    "code_fingerprint": coord_fp,
                 }
             )
         else:
+            code_suffix = f" code={_short_code_fp(coord_fp)}" if coord_fp else ""
             sys.stdout.write(
-                f"fast-worker up: coordinator={server.url} node={agent.node_id} state_dir={state_dir}\n"
+                f"fast-worker up: coordinator={server.url} node={agent.node_id} "
+                f"state_dir={state_dir}{code_suffix}\n"
             )
             sys.stdout.flush()
-        while not stop_event.wait(timeout=0.5):
-            pass
+        restart_ev = getattr(server, "restart_event", None)
+        while not stop_event.is_set() and not (restart_ev is not None and restart_ev.is_set()):
+            stop_event.wait(timeout=0.05)
+        should_reexec = bool(getattr(server, "restart_requested", False))
     except KeyboardInterrupt:
         pass
     finally:
@@ -1251,9 +1313,13 @@ def _cmd_up(args: argparse.Namespace) -> int:
             _restore_signals(prev_signals)
         try:
             if agent is not None:
-                agent.shutdown(grace_sec=args.drain_grace_sec)
+                grace = 0.0 if bool(getattr(server, "restart_force", False)) else args.drain_grace_sec
+                agent.shutdown(grace_sec=grace)
         finally:
             server.shutdown()
+    if should_reexec:
+        exe, reexec_argv = _build_reexec_command()
+        _reexec_process(exe, reexec_argv, dict(os.environ))
     return 0
 
 
@@ -1281,10 +1347,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     server.start()
 
     prev_signals: list[tuple[int, Any]] = []
+    should_reexec = False
     try:
         stop_event = threading.Event()
         received_sig: list[int] = []
         prev_signals = _install_stop_signals(stop_event, received_sig)
+        coord_fp = str(getattr(server, "code_fingerprint", "") or "")
         if args.json:
             _emit_json(
                 {
@@ -1293,21 +1361,29 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                     "port": server.port,
                     "state_dir": str(state_dir),
                     "instance_id": server.instance_id,
+                    "code_fingerprint": coord_fp,
                 }
             )
         else:
+            code_suffix = f", code={_short_code_fp(coord_fp)}" if coord_fp else ""
             sys.stdout.write(
-                f"fast-worker coordinator listening on {server.url} (state_dir={state_dir})\n"
+                f"fast-worker coordinator listening on {server.url} "
+                f"(state_dir={state_dir}{code_suffix})\n"
             )
             sys.stdout.flush()
-        while not stop_event.wait(timeout=0.5):
-            pass
+        restart_ev = getattr(server, "restart_event", None)
+        while not stop_event.is_set() and not (restart_ev is not None and restart_ev.is_set()):
+            stop_event.wait(timeout=0.05)
+        should_reexec = bool(getattr(server, "restart_requested", False))
     except KeyboardInterrupt:
         pass
     finally:
         if prev_signals:
             _restore_signals(prev_signals)
         server.shutdown()
+    if should_reexec:
+        exe, reexec_argv = _build_reexec_command()
+        _reexec_process(exe, reexec_argv, dict(os.environ))
     return 0
 
 
@@ -1817,6 +1893,31 @@ def _cmd_wait(args: argparse.Namespace) -> int:
     return rc
 
 
+def _cmd_restart(args: argparse.Namespace) -> int:
+    from .protocol import ValidationError
+
+    client = _require_client(args, auto_start=False)
+    if client is None:
+        return 1
+    timeout_sec = float(args.timeout)
+    if timeout_sec < 0.0:
+        raise ValidationError("--timeout must be >= 0")
+    res = client.restart(
+        when_idle=bool(args.when_idle),
+        timeout_sec=timeout_sec,
+        force=bool(args.force),
+    )
+    if args.json:
+        _emit_json(res)
+    else:
+        sys.stdout.write(
+            f"restarting fast-worker daemon (pid={res.get('pid')}, "
+            f"waited={res.get('waited_sec', 0.0)}s, when_idle={str(bool(res.get('when_idle'))).lower()})\n"
+        )
+        sys.stdout.flush()
+    return 0
+
+
 def _cmd_gc(args: argparse.Namespace) -> int:
     older_than_sec = parse_duration_spec(args.older_than)
     client = _require_client(args, auto_start=False)
@@ -1866,13 +1967,21 @@ def _render_status_once(args: argparse.Namespace) -> int:
         tag=getattr(args, "tag", None),
         limit=args.limit,
     )
+    fp_warning = _check_code_fingerprint_warning(st)
     if args.json:
+        from .models import compute_code_fingerprint
+
         payload = st.to_dict()
         payload["running"] = True
+        payload["cli_code_fingerprint"] = compute_code_fingerprint()
+        payload["code_fingerprint_mismatch"] = fp_warning is not None
         _emit_json(payload)
     else:
         sys.stdout.write(_format_status_text(st, include_why=args.why) + "\n")
         sys.stdout.flush()
+        if fp_warning is not None:
+            sys.stderr.write(fp_warning + "\n")
+            sys.stderr.flush()
     return 0
 
 
@@ -3317,6 +3426,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show what would be pruned without deleting rows or files.",
     )
 
+    # restart
+    p_restart = sub.add_parser(
+        "restart",
+        parents=[sub_shared],
+        help="Safely stop admitting, wait for running jobs, and re-exec the daemon with fresh code.",
+    )
+    p_restart.add_argument(
+        "--when-idle",
+        action="store_true",
+        default=False,
+        help="Wait until all running jobs finish before re-execing (never kills running jobs).",
+    )
+    p_restart.add_argument(
+        "--timeout",
+        type=float,
+        default=600.0,
+        metavar="SEC",
+        help="Max seconds to wait for running jobs when --when-idle is set (default: 600).",
+    )
+    p_restart.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="Force immediate restart even if jobs are running.",
+    )
+
     # install-service
     p_inst = sub.add_parser(
         "install-service",
@@ -3461,6 +3596,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_receipt(args)
         if command == "gc":
             return _cmd_gc(args)
+        if command == "restart":
+            return _cmd_restart(args)
         if command == "install-service":
             return _cmd_install_service(args)
         sys.stderr.write(f"Error: unknown subcommand {command!r}\n")

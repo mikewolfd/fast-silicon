@@ -77,6 +77,7 @@ from .models import (
     NodeTelemetry,
     QuiesceMode,
     WorkloadClass,
+    compute_code_fingerprint,
     compute_valid_row61,
     effective_wall_timeout_sec,
     sanitize_log_line,
@@ -947,6 +948,8 @@ def _run_preflight_cmd(
 def _build_node_capabilities(
     hw: HostHardwareProfile,
     config: AgentConfig,
+    *,
+    code_fingerprint: str = "",
 ) -> NodeCapabilities:
     gpu_cores = 0 if config.gpu_slots == 0 else int(hw.gpu_cores or 0)
     if config.gpu_slots is not None and config.gpu_slots > 0 and gpu_cores == 0:
@@ -999,6 +1002,7 @@ def _build_node_capabilities(
         ane_cores=ane_cores,
         tags=list(config.tags),
         has_weights=merged_weights,
+        code_fingerprint=code_fingerprint,
     )
 
 
@@ -1205,7 +1209,12 @@ class WorkerAgent:
             chip=self._hw.chip_family or self._hw.arch or None,
             ram_gb=self._hw.mem_gb if (self._hw.mem_gb and self._hw.mem_gb > 0.0) else None,
         )
-        self._caps: NodeCapabilities = _build_node_capabilities(self._hw, config)
+        self._code_fingerprint: str = compute_code_fingerprint()
+        self._caps: NodeCapabilities = _build_node_capabilities(
+            self._hw,
+            config,
+            code_fingerprint=self._code_fingerprint,
+        )
         resolved_lock = _resolve_legacy_lock_path(
             config.legacy_gpu_lock_path,
             self._hw,

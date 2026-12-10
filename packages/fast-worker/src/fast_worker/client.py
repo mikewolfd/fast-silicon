@@ -50,6 +50,7 @@ from .protocol import (
     ROUTE_NODES,
     ROUTE_NODES_REGISTER,
     ROUTE_QUEUES,
+    ROUTE_RESTART,
     ROUTE_STATUS,
     AuthError,
     ClaimResult,
@@ -434,6 +435,22 @@ class HttpCoordinatorClient:
     def health(self) -> dict[str, Any]:
         """GET /v1/health."""
         return self._request_json("GET", ROUTE_HEALTH)
+
+    def restart(
+        self,
+        *,
+        when_idle: bool = True,
+        timeout_sec: float = 600.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """POST /v1/restart (safe drain-and-reexec when idle unless force=True)."""
+        body = {
+            "when_idle": bool(when_idle),
+            "timeout_sec": float(timeout_sec),
+            "force": bool(force),
+        }
+        req_timeout = max(self._timeout_sec, float(timeout_sec) + 15.0) if when_idle and not force else max(self._timeout_sec, 30.0)
+        return self._request_json("POST", ROUTE_RESTART, json_body=body, timeout_sec=req_timeout)
 
     def status(
         self,

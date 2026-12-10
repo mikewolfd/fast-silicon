@@ -8,7 +8,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+import hashlib
 import math
+from pathlib import Path
 from typing import Any
 
 
@@ -1494,6 +1496,26 @@ class QueueConfig:
         )
 
 
+def compute_code_fingerprint(package_dir: Path | str | None = None) -> str:
+    """Compute a deterministic startup fingerprint: ``<__version__>+<sha256[:12]>`` over ``fast_worker/*.py`` (fs-bj2o)."""
+    from . import __version__
+
+    root = Path(package_dir) if package_dir is not None else Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    h.update(str(__version__).encode("utf-8"))
+    h.update(b"\x00")
+    try:
+        py_files = sorted(p for p in root.glob("*.py") if p.is_file())
+        for py_file in py_files:
+            h.update(py_file.name.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(py_file.read_bytes())
+            h.update(b"\x00")
+    except OSError:
+        h.update(b"unreadable")
+    return f"{__version__}+{h.hexdigest()[:12]}"
+
+
 def infer_gpu_family(
     *,
     chip_family: str = "",
@@ -1536,6 +1558,7 @@ class NodeCapabilities:
     sme2_units: int = 0
     tags: list[str] = field(default_factory=list)
     has_weights: list[str] = field(default_factory=list)
+    code_fingerprint: str = ""
 
     def __post_init__(self) -> None:
         if self.has_eff_cores is None:
@@ -1568,6 +1591,7 @@ class NodeCapabilities:
             "sme2_units": int(self.sme2_units),
             "tags": list(self.tags),
             "has_weights": list(self.has_weights),
+            "code_fingerprint": str(self.code_fingerprint),
         }
 
     @classmethod
@@ -1614,6 +1638,7 @@ class NodeCapabilities:
             sme2_units=sme2_units,
             tags=tags,
             has_weights=has_weights,
+            code_fingerprint=str(data.get("code_fingerprint") or ""),
         )
 
 

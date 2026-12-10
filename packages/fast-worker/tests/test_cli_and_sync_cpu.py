@@ -4102,6 +4102,178 @@ def test_cli_external_lock_banner_status_why_and_nodes_why_fs_u41c(
         store.close()
 
 
+def test_cli_code_fingerprint_warning_and_restart_reexec_fs_bj2o(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-bj2o: CLI shows/hides stale-daemon warning accurately, renders CODE column, and serve re-execs after restart --when-idle preserving queued jobs."""
+    import threading
+    import time
+
+    from fast_worker import cli
+    from fast_worker.client import HttpCoordinatorClient
+    from fast_worker.models import (
+        BurdenState,
+        JobSpec,
+        JobState,
+        NodeCapabilities,
+        NodeRecord,
+        NodeTelemetry,
+        Profile,
+        compute_code_fingerprint,
+    )
+    from fast_worker.protocol import ClusterStatus
+
+    live_fp = compute_code_fingerprint()
+    old_fp = "0.1.0+deadbeef0000"
+
+    # 1. Matching fingerprint -> NO warning; Nodes table includes CODE column.
+    fake = FakeCoordinatorClient()
+    node_match = NodeRecord(
+        node_id="m4-pro",
+        caps=NodeCapabilities(chip_family="M4 Pro", code_fingerprint=live_fp),
+        telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+        status="online",
+    )
+    fake.status = lambda **_kw: ClusterStatus(  # type: ignore[method-assign]
+        nodes=[node_match],
+        queues=[],
+        jobs=[],
+        server_time=100.0,
+        coordinator_code_fingerprint=live_fp,
+    )
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    assert cli.main(["status"]) == 0
+    cap_match = capsys.readouterr()
+    assert "CODE" in cap_match.out
+    assert live_fp.split("+")[1][:8] in cap_match.out
+    assert "daemon running older fast-worker code" not in cap_match.err
+
+    # 2. Mismatched coordinator/node fingerprint -> single-line warning on stderr.
+    node_old = NodeRecord(
+        node_id="m5-base",
+        caps=NodeCapabilities(chip_family="M5", code_fingerprint=old_fp),
+        telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=18.0),
+        status="online",
+    )
+    fake.status = lambda **_kw: ClusterStatus(  # type: ignore[method-assign]
+        nodes=[node_old],
+        queues=[],
+        jobs=[],
+        server_time=100.0,
+        coordinator_code_fingerprint=old_fp,
+    )
+    assert cli.main(["status"]) == 0
+    cap_old = capsys.readouterr()
+    assert "deadbeef" in cap_old.out
+    assert "daemon running older fast-worker code" in cap_old.err
+    assert "fast-worker restart --when-idle" in cap_old.err
+    assert len(cap_old.err.strip().splitlines()) == 1
+
+    # 3. End-to-end _cmd_serve + CLI 'restart --when-idle': waits for a running job, re-execs via stubbed _reexec_process, queued job survives!
+    monkeypatch.undo()
+    reexec_calls: list[tuple[str, list[str], dict[str, str]]] = []
+    monkeypatch.setattr(
+        cli,
+        "_reexec_process",
+        lambda exe, argv, env: reexec_calls.append((exe, list(argv), dict(env))),
+    )
+    state_dir = tmp_path / "serve_restart"
+    serve_rc: list[int] = []
+
+    def _run_serve() -> None:
+        rc = cli.main(
+            [
+                "serve",
+                "--state-dir",
+                str(state_dir),
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ]
+        )
+        serve_rc.append(rc)
+
+    t_serve = threading.Thread(target=_run_serve, daemon=True)
+    t_serve.start()
+
+    # Wait for daemon.json to appear.
+    daemon_json = state_dir / "daemon.json"
+    deadline = time.monotonic() + 5.0
+    while not daemon_json.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert daemon_json.exists()
+    info = json.loads(daemon_json.read_text(encoding="utf-8"))
+    tok = Path(info["token_path"]).read_text(encoding="utf-8").strip()
+    http_client = HttpCoordinatorClient(info["url"], tok)
+
+    # Register fake worker, submit running job + queued job.
+    http_client.register_node(
+        "m4-pro",
+        NodeCapabilities(chip_family="M4 Pro", gpu_cores=20, mem_gb=48.0, code_fingerprint=live_fp),
+        telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+    )
+    j_run = http_client.submit_job(JobSpec.from_profile(Profile.GPU, ["python", "active.py"]))
+    j_queued = http_client.submit_job(JobSpec.from_profile(Profile.GPU, ["python", "queued.py"]))
+    claim = http_client.claim_job("m4-pro", lease_ttl_sec=60.0)
+    assert claim.job is not None and claim.job.job_id == j_run.job_id
+
+    # Invoke CLI 'restart --when-idle' in background thread while j_run is running.
+    restart_rc: list[int] = []
+
+    def _run_restart_cli() -> None:
+        restart_rc.append(
+            cli.main(
+                [
+                    "restart",
+                    "--when-idle",
+                    "--timeout",
+                    "5",
+                    "--state-dir",
+                    str(state_dir),
+                    "--json",
+                ]
+            )
+        )
+
+    t_cli = threading.Thread(target=_run_restart_cli, daemon=True)
+    t_cli.start()
+
+    # Give restart CLI a brief moment to enter draining wait; must NOT have re-execed yet!
+    time.sleep(0.15)
+    assert reexec_calls == []
+    assert t_serve.is_alive()
+
+    # Finish running job -> CLI restart succeeds and serve cleanly shuts down & calls _reexec_process!
+    http_client.complete_job(
+        j_run.job_id,
+        "m4-pro",
+        claim.job.fencing_token,
+        state=JobState.SUCCEEDED,
+        exit_code=0,
+    )
+    t_cli.join(timeout=5.0)
+    t_serve.join(timeout=5.0)
+    assert restart_rc == [0]
+    assert serve_rc == [0]
+    assert len(reexec_calls) == 1
+
+    # Verify queued job survived in queue.db!
+    from fast_worker.store import StateStore
+
+    store_check = StateStore(state_dir / "queue.db")
+    try:
+        surviving = store_check.get_job(j_queued.job_id)
+        assert surviving.state == JobState.QUEUED
+        assert surviving.spec.cmd == ["python", "queued.py"]
+    finally:
+        store_check.close()
+
+
+
 
 
 
