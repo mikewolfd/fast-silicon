@@ -537,3 +537,381 @@ def test_cross_package_live_agx_telemetry_parity_cpu() -> None:
         close_fn = getattr(probe, "close", None)
         if callable(close_fn):
             close_fn()
+
+
+def test_worker_hooks_production_wiring_and_zero_mlx_eager_import_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Verify production wiring of `apply_worker_wired_limit_from_env` and `maybe_dvfs_prewarm_from_env`
+    with zero eager MLX import across `runtime_lessons`, `bench`, and all 3 benchmark scripts."""
+    from contextlib import nullcontext
+    import importlib.util
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    scripts_dir = repo_root / "scripts"
+
+    # 1. Subprocess zero-MLX eager import check across all 5 wired modules
+    code = (
+        "import importlib.util, sys\n"
+        f"scripts_dir = {str(scripts_dir)!r}\n"
+        "sys.path.insert(0, scripts_dir)\n"
+        "import fast_shared.runtime_lessons\n"
+        "import fast_shared.bench\n"
+        "for name in ('benchmark_hardest', 'benchmark_outcomes', 'benchmark_monorepo'):\n"
+        "    spec = importlib.util.spec_from_file_location(f'_zero_mlx_{name}', f'{scripts_dir}/{name}.py')\n"
+        "    mod = importlib.util.module_from_spec(spec)\n"
+        "    sys.modules[f'_zero_mlx_{name}'] = mod\n"
+        "    spec.loader.exec_module(mod)\n"
+        "leaked = [m for m in sys.modules if m == 'mlx' or m.startswith('mlx.')]\n"
+        "assert not leaked, f'Unexpected eager MLX import: {leaked}'\n"
+        "print('ZERO_MLX_ALL5_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert "ZERO_MLX_ALL5_OK" in proc.stdout
+
+    # 2. LiveMemoryGovernor applies FAST_WORKER_SAFE_WIRED_LIMIT_BYTES once on first apply_mlx=True
+    from fast_shared.runtime_lessons import HostMemorySnapshot, LiveMemoryGovernor
+
+    fake_snap = HostMemorySnapshot(
+        platform="darwin",
+        page_size_bytes=16384,
+        host_mem_bytes=24 << 30,
+        available_bytes=16 << 30,
+        healthy_bytes=14 << 30,
+        phys_footprint_bytes=4 << 30,
+        compressed_bytes=0,
+        file_backed_bytes=2 << 30,
+        inactive_bytes=4 << 30,
+        file_cache_minimum_bytes=1 << 30,
+        free_pages=1000,
+        speculative_pages=0,
+        external_pages=100,
+        purgeable_pages=100,
+        internal_pages=100,
+        compressor_pages=0,
+        compressed_pages=0,
+        compression_credit_bytes=0,
+        pressure_level="normal",
+        pressure_code=1,
+        uma_fraction=4.0 / 24.0,
+        host_headroom_fraction=14.0 / 24.0,
+        source="synthetic_unit_test",
+    )
+    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda _mb: None)
+    monkeypatch.delenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
+    gov_unset = LiveMemoryGovernor(poll_interval_sec=0.0)
+    gov_unset.adapt(base_b_slots=8, base_cache_limit_mb=256, apply_mlx=True, snapshot=fake_snap)
+    assert gov_unset._applied_worker_wired_limit_bytes is None
+
+    applied_calls: list[int] = []
+    fake_mlx = types.ModuleType("mlx")
+    fake_core = types.ModuleType("mlx.core")
+    fake_core.set_wired_limit = lambda n: (applied_calls.append(int(n)), 999)[1]  # type: ignore[attr-defined]
+    fake_core.device_info = lambda: {"max_recommended_working_set_size": 16 * 1024**3}  # type: ignore[attr-defined]
+    fake_mlx.core = fake_core  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
+
+    cap_10g = 10 * 1024**3
+    monkeypatch.setenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, str(cap_10g))
+    gov_set = LiveMemoryGovernor(poll_interval_sec=0.0)
+    gov_set.adapt(base_b_slots=8, base_cache_limit_mb=256, apply_mlx=True, snapshot=fake_snap)
+    gov_set.adapt(base_b_slots=8, base_cache_limit_mb=256, apply_mlx=True, snapshot=fake_snap)
+    assert gov_set._applied_worker_wired_limit_bytes == cap_10g
+    assert applied_calls == [cap_10g]
+
+    # 3. fast_shared.bench.wired_limit() honors FAST_WORKER_SAFE_WIRED_LIMIT_BYTES, clamps, explicit precedence, & invalid env
+    from fast_shared.bench import wired_limit
+
+    applied_calls.clear()
+    with wired_limit() as eff:
+        assert eff == cap_10g
+    assert applied_calls == [cap_10g, 999]
+
+    # Explicit limit_bytes takes precedence over FAST_WORKER_SAFE_WIRED_LIMIT_BYTES
+    explicit_4g = 4 * 1024**3
+    applied_calls.clear()
+    with wired_limit(explicit_4g) as eff_explicit:
+        assert eff_explicit == explicit_4g
+    assert applied_calls == [explicit_4g, 999]
+
+    # env_cap > rec_max clamps to rec_max (16 GiB)
+    monkeypatch.setenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, str(32 * 1024**3))
+    applied_calls.clear()
+    with wired_limit() as eff_clamped:
+        assert eff_clamped == 16 * 1024**3
+    assert applied_calls == [16 * 1024**3, 999]
+
+    # Invalid / non-positive env values fall back cleanly to rec_max (16 GiB)
+    for bad_env in ("0", "-5", "abc"):
+        monkeypatch.setenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, bad_env)
+        applied_calls.clear()
+        with wired_limit() as eff_bad:
+            assert eff_bad == 16 * 1024**3
+        assert applied_calls == [16 * 1024**3, 999]
+
+    # Unset -> falls back to max_recommended_working_set_size (16 GiB)
+    monkeypatch.delenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
+    applied_calls.clear()
+    with wired_limit() as eff_default:
+        assert eff_default == 16 * 1024**3
+    assert applied_calls == [16 * 1024**3, 999]
+
+    # 4. Parent orchestrators must NOT prewarm MLX; child GPU worker entrypoints DO invoke maybe_dvfs_prewarm_from_env
+    def _load_bench_script(alias: str, filename: str) -> Any:
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        spec = importlib.util.spec_from_file_location(alias, scripts_dir / filename)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[alias] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    prewarm_hits: list[str] = []
+
+    def _spy_prewarm(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        prewarm_hits.append("called")
+        return {"ran": True, "backend": "spy", "duration_ms": 0.1, "error": None}
+
+    monkeypatch.setattr(wh, "maybe_dvfs_prewarm_from_env", _spy_prewarm)
+    monkeypatch.setenv(wh.DVFS_PREWARM_ENV, "1")
+
+    # (a) benchmark_hardest.py parent orchestrator: NEVER prewarms (neither --dry-run, --only-cpu, nor live orchestration)
+    bh = _load_bench_script("_test_wh_bh", "benchmark_hardest.py")
+    assert bh.main(["--text-2m", "--dry-run"]) == 0
+    assert prewarm_hits == []
+    assert bh.main(["--only-cpu", "--text-2m", "--skip-cpu-vpack", "--json-out", str(tmp_path / "bh_cpu.json")]) == 0
+    assert prewarm_hits == []
+
+    monkeypatch.setattr(bh, "check_system_quiescence", lambda: [])
+    monkeypatch.setattr(bh, "_outer_gpu_lock", lambda *_a, **_kw: nullcontext(None))
+    monkeypatch.setattr(
+        bh,
+        "_run_outcome_package_subprocess",
+        lambda **kw: [
+            {
+                "package": kw["pkg_name"],
+                "category": 1,
+                "config_label": "stub",
+                "benchmark": "stub",
+                "status": "ok",
+                "n_items": 1,
+                "n_valid": 1,
+                "wall_sec": 0.1,
+                "peak_mem_gb": 0.1,
+                "objective_score_e2e": 1.0,
+                "effective_outcome_per_sec": 10.0,
+                "gate_verdict": "PASS",
+            }
+        ],
+    )
+    rc_bh = bh.main(
+        [
+            "--text-2m",
+            "--packages",
+            "fast-bge-small",
+            "--skip-cpu-vpack",
+            "--allow-contended",
+            "--json-out",
+            str(tmp_path / "bh.json"),
+        ]
+    )
+    assert rc_bh == 0
+    assert prewarm_hits == []
+
+    # (b) benchmark_outcomes.py: parent _cmd_run does NOT prewarm; child _run_worker_main DOES prewarm
+    bo = _load_bench_script("_test_wh_bo", "benchmark_outcomes.py")
+    prewarm_hits.clear()
+    assert bo.main(["run", "--dry-run", "--packages", "fast-bge-small"]) == 0
+    assert prewarm_hits == []
+
+    monkeypatch.setattr(bo, "check_system_quiescence", lambda: [])
+    monkeypatch.setattr(bo, "_hw_lock", lambda *_a, **_kw: nullcontext(None))
+    monkeypatch.setattr(
+        bo,
+        "_spawn_isolated_worker",
+        lambda **kw: [
+            {
+                "package": kw["pkg_name"],
+                "category": 1,
+                "config_label": kw["label"] or "stub",
+                "benchmark": "stub",
+                "status": "ok",
+                "n_items": 1,
+                "n_valid": 1,
+                "wall_sec": 0.1,
+                "peak_mem_gb": 0.1,
+                "objective_score_e2e": 1.0,
+                "effective_outcome_per_sec": 10.0,
+                "gate_verdict": "PASS",
+            }
+        ],
+    )
+    rc_bo = bo.main(
+        ["run", "--packages", "fast-bge-small", "--allow-contended", "--json-out", str(tmp_path / "bo.json")]
+    )
+    assert rc_bo == 0
+    assert prewarm_hits == []
+
+    # Child worker entrypoint _run_worker_main MUST invoke maybe_dvfs_prewarm_from_env()
+    monkeypatch.setattr(bo, "load_lockfile", lambda *_a, **_kw: ({}, "deadbeef"))
+    monkeypatch.setattr(bo, "collect_env_telemetry", lambda: {"mem_gb": 24.0})
+    monkeypatch.setattr(bo, "_resolve_gauntlet_slice", lambda *_a, **_kw: (None, None, None))
+    monkeypatch.setattr(bo, "wired_limit", lambda *_a, **_kw: nullcontext(None))
+    monkeypatch.setattr(
+        bo,
+        "_run_cat1_worker",
+        lambda *_a, **_kw: [
+            {
+                "package": "fast-bge-small",
+                "category": 1,
+                "config_label": "stub",
+                "benchmark": "stub",
+                "status": "ok",
+                "n_items": 1,
+                "n_valid": 1,
+                "wall_sec": 0.1,
+                "peak_mem_gb": 0.1,
+                "objective_score_e2e": 1.0,
+                "effective_outcome_per_sec": 10.0,
+                "gate_verdict": "PASS",
+            }
+        ],
+    )
+    worker_args = types.SimpleNamespace(
+        lockfile=None,
+        cache_dir=None,
+        worker_package="fast-bge-small",
+        worker_extra_flags="",
+        worker_label="stub",
+        slice="default",
+        gauntlet_manifest=None,
+        max_coarse_tokens=None,
+        no_wired_limit=False,
+        tier="tier1",
+        local_files_only=True,
+        max_items=1,
+        smoke=True,
+        coreai_python=None,
+        pplx_mlx_path=None,
+    )
+    rc_worker = bo._run_worker_main(worker_args)
+    assert rc_worker == 0
+    assert len(prewarm_hits) == 1
+
+    # (c) benchmark_monorepo.py: parent main() does NOT prewarm; _CHILD_HARNESS DOES prewarm & applies wired cap safely
+    bm = _load_bench_script("_test_wh_bm", "benchmark_monorepo.py")
+    prewarm_hits.clear()
+    assert bm.main(["--packages", "fast-bge-small", "--dry-run"]) == 0
+    assert prewarm_hits == []
+
+    monkeypatch.setattr(bm, "_hw_lock", lambda *_a, **_kw: nullcontext(None))
+    monkeypatch.setattr("fast_shared.bench.check_system_quiescence", lambda: [])
+    monkeypatch.setattr(
+        bm,
+        "_run_isolated_step",
+        lambda *_a, **_kw: {
+            "rc": 0,
+            "status": "ok",
+            "resolved_home": str(tmp_path),
+            "elapsed_s": 0.1,
+            "mlx_peak_gb": 0.0,
+            "peak_footprint_gb": 0.1,
+            "phys_footprint_gb": 0.1,
+            "rss_gb": 0.1,
+            "wired_limit_bytes": None,
+            "highlight": "stub ok",
+            "stderr_tail": "",
+            "error": None,
+        },
+    )
+    rc_bm = bm.main(
+        [
+            "--packages",
+            "fast-bge-small",
+            "--skip-extra-baselines",
+            "--skip-public-baselines",
+            "--allow-contended",
+            "--abba-rounds",
+            "1",
+            "--json-out",
+            str(tmp_path / "bm.json"),
+        ]
+    )
+    assert rc_bm == 0
+    assert prewarm_hits == []
+
+    # Execute benchmark_monorepo._CHILD_HARNESS directly with mocked mlx (both healthy & failing worker_hooks)
+    import io
+    import json as _json
+
+    target_py = tmp_path / "dummy_bench_target.py"
+    target_py.write_text("x = 1 + 1\n", encoding="utf-8")
+
+    def _exec_child_harness(*, raise_in_hooks: bool) -> tuple[dict[str, Any], list[str], list[int]]:
+        events: list[str] = []
+        wl_history: list[int] = []
+
+        ch_mlx = types.ModuleType("mlx")
+        ch_core = types.ModuleType("mlx.core")
+        ch_core.device_info = lambda: {"max_recommended_working_set_size": 16 * 1024**3}  # type: ignore[attr-defined]
+        ch_core.set_wired_limit = lambda n: (wl_history.append(int(n)), events.append(f"wired:{int(n)}"), 777)[2]  # type: ignore[attr-defined]
+        ch_core.reset_peak_memory = lambda: events.append("reset_peak")  # type: ignore[attr-defined]
+        ch_core.synchronize = lambda: events.append("sync")  # type: ignore[attr-defined]
+        ch_core.get_peak_memory = lambda: 123_000_000  # type: ignore[attr-defined]
+        ch_core.clear_cache = lambda: events.append("clear_cache")  # type: ignore[attr-defined]
+        ch_mlx.core = ch_core  # type: ignore[attr-defined]
+
+        def _hook_wired(*_a: Any, **_kw: Any) -> int | None:
+            if raise_in_hooks:
+                raise RuntimeError("wired env boom")
+            events.append("read_wired_env")
+            return 10 * 1024**3
+
+        def _hook_prewarm(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            if raise_in_hooks:
+                raise RuntimeError("prewarm boom")
+            events.append("prewarm")
+            return {"ran": True}
+
+        monkeypatch.setitem(sys.modules, "mlx", ch_mlx)
+        monkeypatch.setitem(sys.modules, "mlx.core", ch_core)
+        monkeypatch.setattr(wh, "safe_wired_limit_bytes_from_env", _hook_wired)
+        monkeypatch.setattr(wh, "maybe_dvfs_prewarm_from_env", _hook_prewarm)
+        monkeypatch.setattr(sys, "argv", ["_child_harness", "path", str(target_py), "[]"])
+        buf = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", buf)
+        ns: dict[str, Any] = {"__name__": "__main__"}
+        with pytest.raises(SystemExit) as exc_info:
+            exec(compile(bm._CHILD_HARNESS, "<_CHILD_HARNESS>", "exec"), ns)
+        assert exc_info.value.code == 0
+        metric_lines = [ln for ln in buf.getvalue().splitlines() if ln.startswith("__MONOREPO_METRICS__=")]
+        assert len(metric_lines) == 1
+        return _json.loads(metric_lines[0].split("=", 1)[1]), events, wl_history
+
+    # (i) Healthy hooks: clamped wired cap applied, prewarm runs BEFORE reset_peak, prev_wired restored
+    summary_ok, events_ok, wl_ok = _exec_child_harness(raise_in_hooks=False)
+    assert summary_ok["rc"] == 0
+    assert summary_ok["wired_limit_bytes"] == 10 * 1024**3
+    assert summary_ok["mlx_peak_gb"] == pytest.approx(0.123, abs=1e-4)
+    assert wl_ok == [10 * 1024**3, 777]
+    assert events_ok.index("prewarm") < events_ok.index("reset_peak")
+    assert "sync" in events_ok and "clear_cache" in events_ok
+
+    # (ii) Failing hooks: mx_mod is NOT clobbered, fallback max_rec still applied, reset_peak/sync/peak still run!
+    summary_err, events_err, wl_err = _exec_child_harness(raise_in_hooks=True)
+    assert summary_err["rc"] == 0
+    assert summary_err["wired_limit_bytes"] == 16 * 1024**3
+    assert summary_err["mlx_peak_gb"] == pytest.approx(0.123, abs=1e-4)
+    assert wl_err == [16 * 1024**3, 777]
+    assert "reset_peak" in events_err and "sync" in events_err and "clear_cache" in events_err

@@ -828,9 +828,13 @@ def check_metal_working_set_headroom(
 def wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
     """Context manager applying `mx.set_wired_limit(...)` and restoring the previous limit on exit.
 
-    When `limit_bytes` is `None`, uses `mx.device_info()["max_recommended_working_set_size"]`.
+    When `limit_bytes` is `None`, honors `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES` when set
+    (clamped to `mx.device_info()["max_recommended_working_set_size"]`), otherwise uses
+    `max_recommended_working_set_size`.
     Yields the applied limit in bytes, or `None` if MLX / `set_wired_limit` is unavailable.
     """
+    from .worker_hooks import safe_wired_limit_bytes_from_env
+
     try:
         import mlx.core as mx
     except ImportError:
@@ -845,9 +849,16 @@ def wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
     if limit_bytes is None:
         try:
             dev = mx.device_info()
-            target = int(dev.get("max_recommended_working_set_size", 0)) if isinstance(dev, dict) else 0
+            rec_max = int(dev.get("max_recommended_working_set_size", 0)) if isinstance(dev, dict) else 0
         except Exception:
-            target = 0
+            rec_max = 0
+        env_cap = safe_wired_limit_bytes_from_env()
+        if env_cap is not None and rec_max > 0:
+            target = min(env_cap, rec_max)
+        elif env_cap is not None:
+            target = env_cap
+        else:
+            target = rec_max
     else:
         target = int(limit_bytes)
 

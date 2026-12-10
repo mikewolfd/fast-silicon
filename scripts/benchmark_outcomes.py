@@ -5777,6 +5777,12 @@ def _run_worker_main(args: argparse.Namespace) -> int:
     use_wl = not bool(args.no_wired_limit)
     ctx = wired_limit() if use_wl else _null_ctx()
     with ctx:
+        try:
+            from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+
+            maybe_dvfs_prewarm_from_env()
+        except Exception:
+            pass
         if pkg_name in (
             "fast-bge-small",
             "fast-embeddinggemma-2",

@@ -343,8 +343,8 @@ def add_index_arguments(
     parser.add_argument(
         "--l5-compand-mode",
         choices=("none", "dg_55_75", "dg_65_75"),
-        default="none",
-        help="Optional l5_r4 dual-grid companding profile (default: none; dg_55_75 or dg_65_75)",
+        default=None,
+        help="Optional l5_r4 dual-grid companding profile (default: dg_55_75 for --codec l5_r4, none otherwise)",
     )
     parser.add_argument("--text-col", default=None, help="Text field/column name")
     parser.add_argument("--id-col", default=None, help="Document ID field/column name")
@@ -450,16 +450,22 @@ def run_index_command(args: argparse.Namespace, make_engine: Callable[[argparse.
                 "elapsed_s": round(time.perf_counter() - t0, 3),
             }
         else:
-            l5_cm = str(getattr(args, "l5_compand_mode", "none") or "none")
-            if l5_cm != "none" and args.codec != "l5_r4":
-                raise ValueError(
-                    f"--l5-compand-mode {l5_cm!r} is only valid with --codec l5_r4, got --codec {args.codec!r}"
-                )
+            from .retrieval_index import L5_R4_DEFAULT_COMPAND_MODE  # noqa: PLC0415
+
+            raw_l5_cm = getattr(args, "l5_compand_mode", None)
+            if raw_l5_cm is None:
+                l5_cm = L5_R4_DEFAULT_COMPAND_MODE if args.codec == "l5_r4" else "none"
+            else:
+                l5_cm = str(raw_l5_cm)
+                if l5_cm != "none" and args.codec != "l5_r4":
+                    raise ValueError(
+                        f"--l5-compand-mode {l5_cm!r} is only valid with --codec l5_r4, got --codec {args.codec!r}"
+                    )
             kw_vp: dict[str, Any] = {
                 "codec": args.codec,
                 "doc_ids": doc_ids,
                 "use_metal": False if args.no_metal else None,
-                "fallback_to_e8": bool(args.no_metal and args.codec == "l5_r4" and l5_cm == "none"),
+                "fallback_to_e8": False,
                 "encode_mode": args.mode,
             }
             if accepts_kwarg(eng.build_compressed_index, "l5_compand_mode"):

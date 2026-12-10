@@ -798,6 +798,14 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
         "list_tickets",
         "reap_stale_tickets",
     ),
+    ".worker_hooks": (
+        "DVFS_PREWARM_ENV",
+        "SAFE_WIRED_LIMIT_BYTES_ENV",
+        "apply_worker_wired_limit_from_env",
+        "dvfs_prewarm_requested",
+        "maybe_dvfs_prewarm_from_env",
+        "safe_wired_limit_bytes_from_env",
+    ),
     ".vpack_ivf": (
         "IVFMaxSimIndex",
         "IVFPQ4DIndex",
@@ -1834,6 +1842,12 @@ __all__ = [
     "gpu_queue_lock",
     "list_tickets",
     "reap_stale_tickets",
+    "DVFS_PREWARM_ENV",
+    "SAFE_WIRED_LIMIT_BYTES_ENV",
+    "apply_worker_wired_limit_from_env",
+    "dvfs_prewarm_requested",
+    "maybe_dvfs_prewarm_from_env",
+    "safe_wired_limit_bytes_from_env",
 ]
 
 

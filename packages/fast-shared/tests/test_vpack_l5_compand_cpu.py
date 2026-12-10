@@ -91,7 +91,7 @@ def _vec_sqnr_db(x: np.ndarray, x_hat: np.ndarray) -> float:
 
 def test_l5_r4_compand_spec_and_lut_invariants() -> None:
     """Verify promoted dual-grid profiles, LUT centering, and strict rejection of killed 0-bit modes."""
-    assert L5_R4_DEFAULT_COMPAND_MODE == "none"
+    assert L5_R4_DEFAULT_COMPAND_MODE == "dg_55_75"
     assert L5_R4_DEFAULT_ALPHA_MODE == "1a"
     assert VALID_L5_R4_COMPAND_MODES == frozenset({"none", "dg_55_75", "dg_65_75"})
     assert VALID_L5_R4_ALPHA_MODES == frozenset({"1a", "4a"})
@@ -569,3 +569,219 @@ def test_vpack_v3_l5_compand_fallback_to_e8_and_validation_zero_fd_leak(
     if fds_before is not None:
         fds_after = len(list(fd_dir.iterdir()))
         assert fds_after <= fds_before
+
+
+def test_vpack_v3_l5_r4_default_dg_55_75_and_legacy_none_compat_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `dg_55_75` is default across `vpack_compressed`, CLI, and all 3 embedding engines, with legacy `none` & CPU-only compat."""
+    import argparse
+    import inspect
+
+    from fast_bge_small.engine import FastBgeSmall
+    from fast_embeddinggemma_2.engine import FastEmbeddingGemma2
+    from fast_pplx.engine import FastPplx
+    from fast_shared.cli_common import add_index_arguments, run_index_command
+    from fast_shared.retrieval_index import build_compressed_index
+    from fast_shared.vpack_compressed import _resolve_use_metal, metal_available
+
+    assert L5_R4_DEFAULT_COMPAND_MODE == "dg_55_75"
+    assert type(L5_R4_DEFAULT_COMPAND_MODE) is str
+
+    # High-level builder signatures default `l5_compand_mode=None` (resolving to `dg_55_75` for l5_r4, `none` otherwise)
+    for fn in (
+        CompressedVPackIndex.build,
+        CompressedVPackIndex.from_vectors,
+        write_vpack_v3,
+        build_compressed_index,
+        FastBgeSmall.build_compressed_index,
+        FastEmbeddingGemma2.build_compressed_index,
+        FastPplx.build_compressed_index,
+    ):
+        assert inspect.signature(fn).parameters["l5_compand_mode"].default is None
+
+    docs_384 = _make_embeddings(16, 384, seed=4401)
+    queries_384 = _make_embeddings(4, 384, seed=4402)
+
+    # 1. Default build & write_vpack_v3 use dg_55_75 for l5_r4 and persist l5CompandMode in header
+    cidx_def = CompressedVPackIndex.build(docs_384, codec="l5_r4", l5_encoder="B2_1x1", use_metal=False)
+    assert cidx_def.l5_compand_mode == "dg_55_75"
+    assert type(cidx_def.l5_compand_mode) is str
+    vp_def = tmp_path / "default_l5.vpack"
+    write_vpack_v3(vp_def, docs_384, codec="l5_r4", l5_encoder="B2_1x1", use_metal=False)
+    with open_vpack_v3(vp_def) as h_def:
+        assert h_def.l5_compand_mode == "dg_55_75"
+        assert h_def.index.l5_compand_mode == "dg_55_75"
+        assert h_def.header.get("l5CompandMode") == "dg_55_75"
+        np.testing.assert_array_equal(
+            h_def.index.score_dense(queries_384, use_metal=False),
+            cidx_def.score_dense(queries_384, use_metal=False),
+        )
+
+    # 1b. Raw dataclass constructor keeps l5_compand_mode="none" default matching low-level encode_l5_r4()
+    mu_raw = docs_384.mean(axis=0).astype(np.float32)
+    r1_raw, r2_raw = cidx_def._r1_f32, cidx_def._r2_f32
+    d_rot_raw = fwht128x2(docs_384 - mu_raw[None, :], r1_raw, r2_raw)
+    raw_codes, raw_sb = encode_l5_r4(d_rot_raw, encoder="B2_1x1", use_metal=False)
+    raw_cidx = CompressedVPackIndex(
+        codec="l5_r4",
+        dim=384,
+        fwht_seed=cidx_def.fwht_seed,
+        mu_f32=mu_raw,
+        codes_u32=raw_codes,
+        scale_bias_f16=raw_sb,
+    )
+    assert raw_cidx.l5_compand_mode == "none"
+    q_rot_raw, _, _, q_const_raw = prepare_queries_cpu(queries_384, mu_raw, r1_raw, r2_raw)
+    ref_raw_sc = l5_r4_score_dense_cpu(q_rot_raw, q_const_raw, raw_codes, raw_sb, compand_mode="none")
+    np.testing.assert_allclose(raw_cidx.score_dense(queries_384, use_metal=False), ref_raw_sc, atol=1e-5)
+
+    # 2. Non-l5_r4 codecs cleanly default to "none" when l5_compand_mode is omitted, but reject explicit non-"none"
+    for other_codec in ("gw1b_fwht", "pq4d_c16", "e8_2b"):
+        other_idx = CompressedVPackIndex.build(docs_384, codec=other_codec, use_metal=False)  # type: ignore[arg-type]
+        assert other_idx.l5_compand_mode == "none"
+        other_vp = tmp_path / f"default_{other_codec}.vpack"
+        write_vpack_v3(other_vp, docs_384, codec=other_codec, use_metal=False)  # type: ignore[arg-type]
+        with open_vpack_v3(other_vp) as h_other:
+            assert h_other.l5_compand_mode == "none"
+            assert "l5CompandMode" not in h_other.header
+        with pytest.raises(ValueError, match="only valid for codec='l5_r4'"):
+            CompressedVPackIndex.build(
+                docs_384, codec=other_codec, l5_compand_mode=L5_R4_DEFAULT_COMPAND_MODE, use_metal=False  # type: ignore[arg-type]
+            )
+
+    # 3. Explicit legacy l5_compand_mode="none" builds & persists without l5CompandMode header, opens bit-identically
+    cidx_none = CompressedVPackIndex.build(
+        docs_384, codec="l5_r4", l5_encoder="B2_1x1", l5_compand_mode="none", use_metal=False
+    )
+    assert cidx_none.l5_compand_mode == "none"
+    sc_none = cidx_none.score_dense(queries_384, use_metal=False)
+    vp_none = tmp_path / "legacy_none.vpack"
+    write_vpack_v3(vp_none, cidx_none)
+    with open_vpack_v3(vp_none) as h_none:
+        assert h_none.l5_compand_mode == "none"
+        assert "l5CompandMode" not in h_none.header
+        np.testing.assert_array_equal(h_none.index.score_dense(queries_384, use_metal=False), sc_none)
+    with pytest.raises(ValueError, match="disagrees"):
+        write_vpack_v3(tmp_path / "disagree_none.vpack", cidx_none, l5_compand_mode="dg_55_75")
+
+    # 4. All 3 embedding engines default l5_r4 -> dg_55_75, honor explicit "none", and allow non-l5_r4 omission
+    bge = FastBgeSmall.__new__(FastBgeSmall)
+    bge.is_mrl_trained = False
+    bge.dim = 384
+    bge_def = bge.build_compressed_index(docs_384, l5_encoder="B2_1x1", use_metal=False)
+    assert bge_def.codec == "l5_r4" and bge_def.l5_compand_mode == "dg_55_75"
+    bge_none = bge.build_compressed_index(docs_384, l5_encoder="B2_1x1", l5_compand_mode="none", use_metal=False)
+    assert bge_none.codec == "l5_r4" and bge_none.l5_compand_mode == "none"
+    bge_e8 = bge.build_compressed_index(docs_384, codec="e8_2b", use_metal=False)
+    assert bge_e8.codec == "e8_2b" and bge_e8.l5_compand_mode == "none"
+    with pytest.raises(ValueError, match="only valid for codec='l5_r4'"):
+        bge.build_compressed_index(docs_384, codec="e8_2b", l5_compand_mode="dg_55_75", use_metal=False)
+
+    docs_512 = _make_embeddings(16, 512, seed=4403)
+    emb2 = FastEmbeddingGemma2.__new__(FastEmbeddingGemma2)
+    emb2.is_mrl_trained = True
+    emb2.max_dim = 768
+    emb2_def = emb2.build_compressed_index(docs_512, vector_space="mrl", l5_encoder="B2_1x1", use_metal=False)
+    assert emb2_def.codec == "l5_r4" and emb2_def.l5_compand_mode == "dg_55_75"
+    emb2_none = emb2.build_compressed_index(
+        docs_512, vector_space="mrl", l5_encoder="B2_1x1", l5_compand_mode="none", use_metal=False
+    )
+    assert emb2_none.codec == "l5_r4" and emb2_none.l5_compand_mode == "none"
+    emb2_e8 = emb2.build_compressed_index(docs_512, codec="e8_2b", vector_space="mrl", use_metal=False)
+    assert emb2_e8.codec == "e8_2b" and emb2_e8.l5_compand_mode == "none"
+    with pytest.raises(ValueError, match="only valid for codec='l5_r4'"):
+        emb2.build_compressed_index(
+            docs_512, codec="e8_2b", vector_space="mrl", l5_compand_mode="dg_55_75", use_metal=False
+        )
+
+    docs_1024 = _make_embeddings(16, 1024, seed=4404)
+    pplx = FastPplx.__new__(FastPplx)
+    pplx.is_mrl_trained = False
+    pplx.max_dim = 1024
+    pplx_def = pplx.build_compressed_index(docs_1024, l5_encoder="B2_1x1", use_metal=False)
+    assert pplx_def.codec == "l5_r4" and pplx_def.l5_compand_mode == "dg_55_75"
+    pplx_none = pplx.build_compressed_index(docs_1024, l5_encoder="B2_1x1", l5_compand_mode="none", use_metal=False)
+    assert pplx_none.codec == "l5_r4" and pplx_none.l5_compand_mode == "none"
+    pplx_e8 = pplx.build_compressed_index(docs_1024, codec="e8_2b", use_metal=False)
+    assert pplx_e8.codec == "e8_2b" and pplx_e8.l5_compand_mode == "none"
+    with pytest.raises(ValueError, match="only valid for codec='l5_r4'"):
+        pplx.build_compressed_index(docs_1024, codec="e8_2b", l5_compand_mode="dg_55_75", use_metal=False)
+
+    # 5. CLI cli_common default resolution & explicit --l5-compand-mode none --no-metal NEVER downgrades to e8_2b
+    bge.encode_documents = lambda texts, *, mode=None: docs_384[: len(texts)]  # type: ignore[method-assign]
+    corpus_jsonl = tmp_path / "cli_corpus.jsonl"
+    corpus_jsonl.write_text(
+        "\n".join(json.dumps({"id": f"d-{i}", "text": f"doc {i}"}) for i in range(8)) + "\n",
+        encoding="utf-8",
+    )
+    parser = argparse.ArgumentParser()
+    add_index_arguments(parser, mode_choices=("cpu",), default_mode="cpu")
+
+    # (a) Default --codec l5_r4 --no-metal -> l5_r4 + dg_55_75
+    out_cli_def = tmp_path / "cli_l5_def.vpack"
+    args_def = parser.parse_args(
+        ["--input", str(corpus_jsonl), "--output", str(out_cli_def), "--codec", "l5_r4", "--no-metal", "--json"]
+    )
+    assert args_def.l5_compand_mode is None
+    assert run_index_command(args_def, lambda _a: bge) == 0
+    with open_vpack_v3(out_cli_def) as h_cli_def:
+        assert h_cli_def.index.codec == "l5_r4"
+        assert h_cli_def.l5_compand_mode == "dg_55_75"
+
+    # (b) Explicit --codec l5_r4 --l5-compand-mode none --no-metal -> l5_r4 + none (NO silent downgrade to e8_2b!)
+    out_cli_none = tmp_path / "cli_l5_none.vpack"
+    args_none = parser.parse_args(
+        [
+            "--input",
+            str(corpus_jsonl),
+            "--output",
+            str(out_cli_none),
+            "--codec",
+            "l5_r4",
+            "--l5-compand-mode",
+            "none",
+            "--no-metal",
+            "--json",
+        ]
+    )
+    assert run_index_command(args_none, lambda _a: bge) == 0
+    with open_vpack_v3(out_cli_none) as h_cli_none:
+        assert h_cli_none.index.codec == "l5_r4"
+        assert h_cli_none.l5_compand_mode == "none"
+        assert "l5CompandMode" not in h_cli_none.header
+
+    # (c) Omitted --l5-compand-mode with --codec e8_2b -> e8_2b + none; explicit dg_55_75 with e8_2b -> ValueError
+    out_cli_e8 = tmp_path / "cli_e8.vpack"
+    args_e8 = parser.parse_args(
+        ["--input", str(corpus_jsonl), "--output", str(out_cli_e8), "--codec", "e8_2b", "--no-metal", "--json"]
+    )
+    assert run_index_command(args_e8, lambda _a: bge) == 0
+    with open_vpack_v3(out_cli_e8) as h_cli_e8:
+        assert h_cli_e8.index.codec == "e8_2b"
+        assert h_cli_e8.l5_compand_mode == "none"
+
+    args_bad_e8 = parser.parse_args(
+        [
+            "--input",
+            str(corpus_jsonl),
+            "--output",
+            str(tmp_path / "cli_bad_e8.vpack"),
+            "--codec",
+            "e8_2b",
+            "--l5-compand-mode",
+            "dg_55_75",
+            "--no-metal",
+        ]
+    )
+    with pytest.raises(ValueError, match="only valid with --codec l5_r4"):
+        run_index_command(args_bad_e8, lambda _a: bge)
+
+    # 6. FAST_SILICON_CPU_ONLY=1 disables Metal cleanly and rejects explicit use_metal=True
+    monkeypatch.setenv("FAST_SILICON_CPU_ONLY", "1")
+    assert metal_available() is False
+    assert _resolve_use_metal("auto") is None
+    assert _resolve_use_metal(None) is None
+    with pytest.raises(RuntimeError, match="FAST_SILICON_CPU_ONLY"):
+        _resolve_use_metal(True)

@@ -46,15 +46,43 @@ applied_wired = None
 try:
     import mlx.core as mx
     mx_mod = mx
-    if use_wired and hasattr(mx, "set_wired_limit"):
-        max_rec = int(mx.device_info().get("max_recommended_working_set_size", 0) or 0)
-        if max_rec > 0:
-            prev_wired = int(mx.set_wired_limit(max_rec))
-            applied_wired = max_rec
-    if hasattr(mx, "reset_peak_memory"):
-        mx.reset_peak_memory()
 except Exception:
     mx_mod = None
+
+if mx_mod is not None and use_wired and hasattr(mx_mod, "set_wired_limit"):
+    try:
+        max_rec = int(mx_mod.device_info().get("max_recommended_working_set_size", 0) or 0)
+    except Exception:
+        max_rec = 0
+    env_lim = None
+    try:
+        from fast_shared.worker_hooks import safe_wired_limit_bytes_from_env
+        env_lim = safe_wired_limit_bytes_from_env()
+    except Exception:
+        env_lim = None
+    target_wired = (
+        min(max_rec, env_lim)
+        if (max_rec > 0 and env_lim is not None)
+        else (env_lim if env_lim is not None else max_rec)
+    )
+    if target_wired > 0:
+        try:
+            prev_wired = int(mx_mod.set_wired_limit(target_wired))
+            applied_wired = target_wired
+        except Exception:
+            pass
+
+try:
+    from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+    maybe_dvfs_prewarm_from_env()
+except Exception:
+    pass
+
+if mx_mod is not None and hasattr(mx_mod, "reset_peak_memory"):
+    try:
+        mx_mod.reset_peak_memory()
+    except Exception:
+        pass
 
 t0 = time.perf_counter()
 rc = 0

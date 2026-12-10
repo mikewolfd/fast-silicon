@@ -2712,6 +2712,8 @@ class LiveMemoryGovernor:
         self._last_applied_tier: ThrottleTier = "none"
         self._last_shed_mono: float = -1e9
         self._last_clear_mono: float = -1e9
+        self._worker_wired_limit_checked: bool = False
+        self._applied_worker_wired_limit_bytes: int | None = None
         self._shed_callbacks: list[Any] = [cb for cb in shed_callbacks if callable(cb)]
         self.polls: int = 0
         self.adaptations_triggered: int = 0
@@ -2744,7 +2746,11 @@ class LiveMemoryGovernor:
     def _apply_mlx_limits(self, adaptation: MemoryAdaptation, *, now: float | None = None) -> None:
         now_mono = time.monotonic() if now is None else float(now)
         is_hysteresis_hold = adaptation.reason.startswith("hysteresis_hold:")
+        do_check_wired = False
         with self._lock:
+            if not self._worker_wired_limit_checked:
+                self._worker_wired_limit_checked = True
+                do_check_wired = True
             changed_cache = self._last_applied_cache_mb != adaptation.cache_limit_mb
             prev_sev = _TIER_SEVERITY[self._last_applied_tier]
             cur_sev = _TIER_SEVERITY[adaptation.throttle_tier]
@@ -2774,6 +2780,17 @@ class LiveMemoryGovernor:
             if do_clear:
                 self._last_clear_mono = now_mono
             callbacks = list(self._shed_callbacks) if do_shed else []
+
+        if do_check_wired:
+            try:
+                from .worker_hooks import apply_worker_wired_limit_from_env
+
+                applied_wired = apply_worker_wired_limit_from_env()
+                if applied_wired is not None:
+                    with self._lock:
+                        self._applied_worker_wired_limit_bytes = applied_wired
+            except Exception:
+                pass
 
         if not (changed_cache or do_shed or do_clear):
             return

@@ -59,6 +59,7 @@ from .cpu_kernels import (
 )
 from .retrieval_index import (
     EMB2_Q512_QR_VECTOR_SPACE,
+    L5_R4_DEFAULT_COMPAND_MODE,
     VALID_VECTOR_SPACES,
     VectorSpace,
     _fn_accepts_kwarg,
@@ -86,7 +87,6 @@ E8_DIM: int = 8
 L5_DIM: int = 32
 L5_R4_WORDS_PER_128D: int = 11
 L5_R4_DEFAULT_ALPHA: float = 3.65
-L5_R4_DEFAULT_COMPAND_MODE: L5R4CompandMode = "none"
 L5_R4_DEFAULT_ALPHA_MODE: L5R4AlphaMode = "1a"
 _MISSING_VIDX: int = 0xFFFFFFFF
 
@@ -112,8 +112,17 @@ def _has_mlx() -> bool:
     return _try_import_mlx() is not None
 
 
+def _cpu_only_env() -> bool:
+    val = os.environ.get("FAST_SILICON_CPU_ONLY")
+    if not val:
+        return False
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
 def metal_available() -> bool:
-    """Return True iff `mlx.core` is importable and its default device is GPU."""
+    """Return True iff `mlx.core` is importable, its default device is GPU, and `FAST_SILICON_CPU_ONLY` is not enabled."""
+    if _cpu_only_env():
+        return False
     mx = _try_import_mlx()
     if mx is None:
         return False
@@ -129,6 +138,10 @@ def _resolve_use_metal(use_metal: bool | Literal["auto"] | None) -> Any | None:
         return None
     if use_metal not in (None, True, "auto"):
         raise ValueError(f"use_metal must be True, False, 'auto', or None; got {use_metal!r}")
+    if _cpu_only_env():
+        if use_metal is True:
+            raise RuntimeError("use_metal=True requested, but FAST_SILICON_CPU_ONLY=1 disables Metal")
+        return None
     mx = _try_import_mlx()
     if mx is None:
         if use_metal is True:
@@ -1032,7 +1045,22 @@ def validate_l5_r4_compand_mode(compand_mode: str) -> L5R4CompandMode:
         raise ValueError(
             f"Unsupported l5_r4 compand_mode {compand_mode!r}; expected one of {sorted(VALID_L5_R4_COMPAND_MODES)}"
         )
-    return compand_mode  # type: ignore[return-value]
+    return str(compand_mode)  # type: ignore[return-value]
+
+
+def _resolve_l5_compand_mode_for_codec(
+    raw_codec: VPackV3Codec,
+    l5_compand_mode: str | None,
+) -> L5R4CompandMode:
+    """Resolve `l5_compand_mode` for `raw_codec` (`None` -> `L5_R4_DEFAULT_COMPAND_MODE` for `l5_r4`, `'none'` otherwise)."""
+    if l5_compand_mode is None:
+        return L5_R4_DEFAULT_COMPAND_MODE if raw_codec == "l5_r4" else "none"
+    eff = validate_l5_r4_compand_mode(l5_compand_mode)
+    if raw_codec != "l5_r4" and eff != "none":
+        raise ValueError(
+            f"l5_compand_mode={eff!r} is only valid for codec='l5_r4', got codec={raw_codec!r}"
+        )
+    return eff
 
 
 def validate_l5_r4_alpha_mode(alpha_mode: str) -> L5R4AlphaMode:
@@ -6072,7 +6100,7 @@ class CompressedVPackIndex:
     rerank_fp16: np.ndarray | None = None
     rerank_sidecar_name: str | None = None
     vector_space: str | None = None
-    l5_compand_mode: L5R4CompandMode = L5_R4_DEFAULT_COMPAND_MODE
+    l5_compand_mode: L5R4CompandMode = "none"
     _r1_f32: np.ndarray = field(init=False, repr=False)
     _r2_f32: np.ndarray = field(init=False, repr=False)
     _mlx_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
@@ -6175,7 +6203,7 @@ class CompressedVPackIndex:
         include_rerank_fp16: bool = True,
         pq_iters: int = 12,
         l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
-        l5_compand_mode: L5R4CompandMode = L5_R4_DEFAULT_COMPAND_MODE,
+        l5_compand_mode: L5R4CompandMode | None = None,
         l5_alpha_mode: L5R4AlphaMode = L5_R4_DEFAULT_ALPHA_MODE,
         fallback_to_e8: bool = False,
         use_metal: bool | Literal["auto"] | None = "auto",
@@ -6183,13 +6211,9 @@ class CompressedVPackIndex:
     ) -> CompressedVPackIndex:
         """Build a `CompressedVPackIndex` from `[N, D]` embeddings (L2-normalized automatically)."""
         validate_vector_space(vector_space)
-        eff_l5_cm = validate_l5_r4_compand_mode(l5_compand_mode)
-        eff_l5_am = validate_l5_r4_alpha_mode(l5_alpha_mode)
         raw_codec = validate_v3_codec(codec)
-        if raw_codec != "l5_r4" and eff_l5_cm != "none":
-            raise ValueError(
-                f"l5_compand_mode={eff_l5_cm!r} is only valid for codec='l5_r4', got codec={raw_codec!r}"
-            )
+        eff_l5_cm = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
+        eff_l5_am = validate_l5_r4_alpha_mode(l5_alpha_mode)
         eff_codec = resolve_v3_codec(raw_codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
         applied_l5_cm: L5R4CompandMode = eff_l5_cm if eff_codec == "l5_r4" else "none"
         arr = np.asarray(vectors, dtype=np.float32)
@@ -6387,7 +6411,7 @@ class CompressedVPackIndex:
         include_rerank_fp16: bool = True,
         pq_iters: int = 12,
         l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
-        l5_compand_mode: L5R4CompandMode = L5_R4_DEFAULT_COMPAND_MODE,
+        l5_compand_mode: L5R4CompandMode | None = None,
         l5_alpha_mode: L5R4AlphaMode = L5_R4_DEFAULT_ALPHA_MODE,
         fallback_to_e8: bool = False,
         use_metal: bool | Literal["auto"] | None = "auto",
@@ -7688,7 +7712,7 @@ def write_vpack_v3(
     rerank_sidecar: bool = False,
     pq_iters: int = 12,
     l5_encoder: Literal["B2_4x2", "B2_1x1"] = "B2_4x2",
-    l5_compand_mode: L5R4CompandMode = L5_R4_DEFAULT_COMPAND_MODE,
+    l5_compand_mode: L5R4CompandMode | None = None,
     l5_alpha_mode: L5R4AlphaMode = L5_R4_DEFAULT_ALPHA_MODE,
     fallback_to_e8: bool = False,
     pack_sha256: str = "sha256:" + "0" * 64,
@@ -7705,7 +7729,6 @@ def write_vpack_v3(
     to a sibling `<stem>.rerank.f16` file so the primary `.vpack` remains 15.7x-16.0x compressed.
     """
     validate_vector_space(vector_space)
-    eff_l5_cm_arg = validate_l5_r4_compand_mode(l5_compand_mode)
     eff_l5_am_arg = validate_l5_r4_alpha_mode(l5_alpha_mode)
     target = Path(out_path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -7713,11 +7736,13 @@ def write_vpack_v3(
     if isinstance(vectors, CompressedVPackIndex):
         cidx = vectors
         eff_codec = cidx.codec
-        if eff_l5_cm_arg != "none" and eff_l5_cm_arg != cidx.l5_compand_mode:
-            raise ValueError(
-                f"write_vpack_v3 l5_compand_mode ({eff_l5_cm_arg!r}) disagrees with "
-                f"index.l5_compand_mode ({cidx.l5_compand_mode!r})"
-            )
+        if l5_compand_mode is not None:
+            eff_l5_cm_arg = validate_l5_r4_compand_mode(l5_compand_mode)
+            if eff_l5_cm_arg != cidx.l5_compand_mode:
+                raise ValueError(
+                    f"write_vpack_v3 l5_compand_mode ({eff_l5_cm_arg!r}) disagrees with "
+                    f"index.l5_compand_mode ({cidx.l5_compand_mode!r})"
+                )
         cidx_vs = validate_vector_space(cidx.vector_space, dim=cidx.dim)
         arg_vs = validate_vector_space(vector_space, dim=cidx.dim) if vector_space is not None else None
         if arg_vs is not None and cidx_vs is not None and arg_vs != cidx_vs:
@@ -7727,10 +7752,7 @@ def write_vpack_v3(
         eff_vector_space = arg_vs if arg_vs is not None else cidx_vs
     else:
         raw_codec = validate_v3_codec(codec)
-        if raw_codec != "l5_r4" and eff_l5_cm_arg != "none":
-            raise ValueError(
-                f"l5_compand_mode={eff_l5_cm_arg!r} is only valid for codec='l5_r4', got codec={raw_codec!r}"
-            )
+        eff_l5_cm_arg = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
         eff_codec = resolve_v3_codec(raw_codec, use_metal=use_metal, fallback_to_e8=fallback_to_e8)
         applied_l5_cm: L5R4CompandMode = eff_l5_cm_arg if eff_codec == "l5_r4" else "none"
         cidx = CompressedVPackIndex.build(

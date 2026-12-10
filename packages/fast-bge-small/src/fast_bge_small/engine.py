@@ -841,24 +841,19 @@ class FastBgeSmall:
         include_rerank_fp16: bool = True,
         pq_iters: int = 12,
         l5_encoder: L5EncoderMode = "B2_4x2",
-        l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] = "none",
+        l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] | None = None,
         fallback_to_e8: bool = False,
         use_metal: bool | None = None,
         encode_mode: str | None = None,
     ) -> Any:
-        """Build a `.vpack v3` `CompressedVPackIndex` (defaults to full `384d` + `l5_r4`; `fs-pr2h`)."""
+        """Build a `.vpack v3` `CompressedVPackIndex` (defaults to full `384d` + `l5_r4` `dg_55_75`; `fs-pr2h`, `fs-mlla`)."""
         from fast_shared.vpack_compressed import (  # noqa: PLC0415
-            CompressedVPackIndex,
-            validate_l5_r4_compand_mode,
+            _resolve_l5_compand_mode_for_codec,
             validate_v3_codec,
         )
 
-        validate_v3_codec(codec)
-        eff_l5_cm = validate_l5_r4_compand_mode(l5_compand_mode)
-        if codec != "l5_r4" and eff_l5_cm != "none":
-            raise ValueError(
-                f"l5_compand_mode={eff_l5_cm!r} is only valid for codec='l5_r4', got codec={codec!r}"
-            )
+        raw_codec = validate_v3_codec(codec)
+        eff_l5_cm = _resolve_l5_compand_mode_for_codec(raw_codec, l5_compand_mode)
         base_dim = int(getattr(self, "dim", 384))
         if isinstance(corpus, np.ndarray):
             if corpus.ndim != 2:
@@ -921,31 +916,18 @@ class FastBgeSmall:
             if eff_offsets is not None and not isinstance(eff_offsets, np.ndarray)
             else eff_offsets
         )
-        if eff_l5_cm != "none":
-            idx = CompressedVPackIndex.build(
-                vecs,
-                codec=codec,
-                doc_offsets=build_offsets,
-                fwht_seed=fwht_seed,
-                include_rerank_fp16=include_rerank_fp16,
-                pq_iters=pq_iters,
-                l5_encoder=l5_encoder,
-                l5_compand_mode=eff_l5_cm,
-                fallback_to_e8=fallback_to_e8,
-                use_metal=use_metal,
-            )
-        else:
-            idx = _build_compressed_index(
-                vecs,
-                codec=codec,
-                doc_offsets=build_offsets,
-                fwht_seed=fwht_seed,
-                include_rerank_fp16=include_rerank_fp16,
-                pq_iters=pq_iters,
-                l5_encoder=l5_encoder,
-                fallback_to_e8=fallback_to_e8,
-                use_metal=use_metal,
-            )
+        idx = _build_compressed_index(
+            vecs,
+            codec=codec,
+            doc_offsets=build_offsets,
+            fwht_seed=fwht_seed,
+            include_rerank_fp16=include_rerank_fp16,
+            pq_iters=pq_iters,
+            l5_encoder=l5_encoder,
+            l5_compand_mode=eff_l5_cm,
+            fallback_to_e8=fallback_to_e8,
+            use_metal=use_metal,
+        )
         return _attach_compressed_metadata(idx, doc_ids=doc_ids, doc_titles=doc_titles)
 
     def search_compressed(
