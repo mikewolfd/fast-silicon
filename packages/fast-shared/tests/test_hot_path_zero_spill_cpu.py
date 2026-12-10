@@ -125,7 +125,8 @@ def test_hot_path_zero_spill_source_invariants_cpu(monkeypatch: pytest.MonkeyPat
         g4k._VEC4_REDUCE_KERNELS.clear()
         g4k._PREFIX_RAGGED_REDUCE_KERNELS.clear()
 
-    # 3. fast-shared QSA composed indexer: unrolled g + unroll_count(2) bp + cv4[g] + address-space clean
+    # 3. fast-shared QSA composed indexer: fully unrolled g & bp (`#pragma unroll`) + weighted-popcount
+    #    integer identity + cv4[g] direct indexing + address-space clean.
     from fast_shared import qsa_indexer_32b as qi  # noqa: PLC0415
 
     qi._build_single_launch_indexer_composed_kernel.cache_clear()
@@ -195,10 +196,23 @@ def test_hot_path_seven_kernels_zero_macho_spill_cpu(tmp_path: Path) -> None:
         text=True,
         check=False,
     )
+    assert proc.returncode == 0, (
+        f"spill_guard CLI exited {proc.returncode}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
     assert json_out.exists(), f"spill_guard CLI failed to emit JSON:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     report = json.loads(json_out.read_text(encoding="utf-8"))
+    assert report.get("verdict", {}).get("passed") is True, (
+        f"spill_guard ratchet verdict failed: {report.get('verdict')}"
+    )
     results = report["results"]
     res_by_key = {r["key"]: r for r in results}
+
+    non_ok = [
+        (r["key"], r["status"], r.get("compile_error") or r.get("const_device_error"))
+        for r in results
+        if r["status"] not in ("ok", "skipped")
+    ]
+    assert not non_ok, f"Non-ok audited kernels in target modules: {non_ok}"
 
     for key in _TARGET_ZERO_SPILL_KEYS:
         assert key in res_by_key, f"Target kernel missing from spill_guard registry: {key}"
@@ -247,22 +261,71 @@ extra_specs = []
 base_g4 = by_key["fast_gemma4.kernels::g4_slot_reduce_vec4_d256"]
 for d in (64, 128, 512):
     rec = sg._capture_kernels(lambda dd=d: g4k._get_slot_reduce_kernel_vec4(dd, 8))[0]
-    extra_specs.append(replace(base_g4, label=f"g4_slot_reduce_vec4_d{d}", source=rec["source"], header=rec["header"]))
+    extra_specs.append(
+        replace(
+            base_g4,
+            key=f"fast_gemma4.kernels::g4_slot_reduce_vec4_d{d}",
+            label=f"g4_slot_reduce_vec4_d{d}",
+            source=rec["source"],
+            header=rec["header"],
+        )
+    )
 
 base_qi = by_key["fast_shared.qsa_indexer_32b::qsa_idx_composed_kt4"]
 for kt in (2, 4):
     for jm in ("linear", "gauss"):
         rec = sg._capture_kernels(lambda k=kt, j=jm: qi._build_single_launch_indexer_composed_kernel(k_tile=k, jensen_mode=j))[0]
-        extra_specs.append(replace(base_qi, label=f"qsa_idx_composed_kt{kt}_{jm}", source=rec["source"], header=rec["header"]))
+        extra_specs.append(
+            replace(
+                base_qi,
+                key=f"fast_shared.qsa_indexer_32b::qsa_idx_composed_kt{kt}_{jm}",
+                label=f"qsa_idx_composed_kt{kt}_{jm}",
+                source=rec["source"],
+                header=rec["header"],
+            )
+        )
 
 base_qp = by_key["fast_qwen4._qsa_prefill::qsa_prefill_mma_b4_sg2"]
 rec_b8 = sg._capture_kernels(lambda: qpf._gqa8_mma_kernel(8, 2))[0]
-extra_specs.append(replace(base_qp, key="fast_qwen4._qsa_prefill::qsa_prefill_mma_b8_sg2", label="qsa_prefill_mma_b8_sg2", source=rec_b8["source"], header=rec_b8["header"]))
+extra_specs.append(
+    replace(
+        base_qp,
+        key="fast_qwen4._qsa_prefill::qsa_prefill_mma_b8_sg2",
+        label="qsa_prefill_mma_b8_sg2",
+        source=rec_b8["source"],
+        header=rec_b8["header"],
+    )
+)
 
 base_el = by_key["fast_shared.exact_linear_kernels::exact_qmv_b4_r8"]
-for bits, nr in ((4, 4), (4, 8), (8, 4), (8, 8), (2, 4)):
-    rec = sg._capture_kernels(lambda b=bits, n=nr: elk._get_multi_row_qmv_kernel(n, 2048, 2048, 64, b, "qmv_fast"))[0]
-    extra_specs.append(replace(base_el, label=f"exact_qmv_b{bits}_r{nr}", source=rec["source"], header=rec["header"]))
+el_matrix = (
+    ("fast_stream", 4, 8),
+    ("fast_stream", 2, 8),
+    ("fast_stream", 8, 8),
+    ("plain_stream", 2, 4),
+    ("plain_stream", 2, 8),
+    ("plain_stream", 4, 8),
+    ("plain", 2, 8),
+    ("qmv_fast", 2, 4),
+    ("qmv_fast", 2, 8),
+    ("qmv_fast", 4, 4),
+    ("qmv_fast", 4, 8),
+    ("qmv_fast", 8, 4),
+    ("qmv_fast", 8, 8),
+)
+for variant, bits, nr in el_matrix:
+    rec = sg._capture_kernels(
+        lambda v=variant, b=bits, n=nr: elk._get_multi_row_qmv_kernel(n, 2048, 2048, 64, b, v)
+    )[0]
+    extra_specs.append(
+        replace(
+            base_el,
+            key=f"fast_shared.exact_linear_kernels::exact_qmv_{variant}_b{bits}_r{nr}",
+            label=f"exact_qmv_{variant}_b{bits}_r{nr}",
+            source=rec["source"],
+            header=rec["header"],
+        )
+    )
 
 results = sg.audit_kernel_specs(extra_specs, max_workers=6, host_info=host_info)
 out = [
@@ -289,7 +352,7 @@ print("EXTENDED_JSON:" + json.dumps(out))
     )
     payload_line = next(ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith("EXTENDED_JSON:"))
     results = json.loads(payload_line[len("EXTENDED_JSON:") :])
-    assert len(results) == 13
+    assert len(results) == 21
     for r in results:
         assert r["status"] == "ok", f"{r['key']} failed: {r['compile_error']}"
         assert r["spill_bytes"] == 0, f"{r['key']} spilled {r['spill_bytes']} B"

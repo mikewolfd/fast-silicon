@@ -1027,13 +1027,14 @@ def _mma_qk_half(
 
 
 def _gqa8_mma_b4_sg2_source() -> str:
-    """Zero-spill (`0 B` on Apple9 & Apple10), `6224 B` TG SRAM `Q4` 2-SG GQA-8 MMA source.
+    """Zero-spill (`0 B` on Apple9 & Apple10), `6192 B` TG SRAM `Q4` 2-SG GQA-8 MMA source.
 
-    Stages `Q` (`Qs[2][16][32]`) and uniform per-TG metadata (`tg_u[12]`, `tg_blk[2][4]`) in
-    threadgroup SRAM so all 16 FP32 output accumulators (`o_0..o_15`, 32 GPRs) stay live under
-    Apple9's 64-GPR (`maxTotalThreadsPerThreadgroup == 1024`) cliff while Q@K^T runs a `g`-outer
-    interleaved 2-accumulator (`s_acc_0`, `s_acc_1`) loop with 64-bit `uint2` K loads and 128-bit
-    `uint4` V loads (1× Qs read per tile, 2× MMA ILP, zero extra cross-SG barriers).
+    Stages `Q` (`Qs[2][16][32]`) and uniform per-TG metadata (`tg_u[12]`) in threadgroup SRAM
+    so all 16 FP32 output accumulators (`o_0..o_15`, 32 GPRs) stay live under Apple9's 64-GPR
+    (`maxTotalThreadsPerThreadgroup == 1024`) cliff while Q@K^T runs a `g`-outer interleaved
+    2-accumulator (`s_acc_0`, `s_acc_1`) loop with 64-bit `uint2` K loads, 128-bit `uint4` V
+    loads, and barrier-free `simd_all`/`simd_shuffle` sparse block broadcasts (1× Qs read/tile,
+    2× MMA ILP, zero extra cross-SG barriers).
     """
     o_decls = "\n".join(
         f"        simdgroup_float8x8 o_{k} = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);"
@@ -1086,17 +1087,17 @@ def _gqa8_mma_b4_sg2_source() -> str:
             "                #pragma clang loop unroll(disable)",
             "                for (int g = 0; g < 2; ++g) {",
             "                    const uint go = uint(sg * 2 + g);",
-            "                    const half ksc0_0 = half(ks[(_wsb >> 3) + size_t(ti0_0 * 4u + go)]), kbi0_0 = half(kb[(_wsb >> 3) + size_t(ti0_0 * 4u + go)]);",
-            "                    const half ksc1_0 = half(ks[(_wsb >> 3) + size_t((ti0_0 + _kvh) * 4u + go)]), kbi1_0 = half(kb[(_wsb >> 3) + size_t((ti0_0 + _kvh) * 4u + go)]);",
-            "                    const half ksc0_1 = half(ks[(_wsb >> 3) + size_t(ti0_1 * 4u + go)]), kbi0_1 = half(kb[(_wsb >> 3) + size_t(ti0_1 * 4u + go)]);",
-            "                    const half ksc1_1 = half(ks[(_wsb >> 3) + size_t((ti0_1 + _kvh) * 4u + go)]), kbi1_1 = half(kb[(_wsb >> 3) + size_t((ti0_1 + _kvh) * 4u + go)]);",
+            "                    const half ksc0_0 = half(ks[(_wsb >> 3) + size_t(ti0_0) * 4u + size_t(go)]), kbi0_0 = half(kb[(_wsb >> 3) + size_t(ti0_0) * 4u + size_t(go)]);",
+            "                    const half ksc1_0 = half(ks[(_wsb >> 3) + size_t(ti0_0 + _kvh) * 4u + size_t(go)]), kbi1_0 = half(kb[(_wsb >> 3) + size_t(ti0_0 + _kvh) * 4u + size_t(go)]);",
+            "                    const half ksc0_1 = half(ks[(_wsb >> 3) + size_t(ti0_1) * 4u + size_t(go)]), kbi0_1 = half(kb[(_wsb >> 3) + size_t(ti0_1) * 4u + size_t(go)]);",
+            "                    const half ksc1_1 = half(ks[(_wsb >> 3) + size_t(ti0_1 + _kvh) * 4u + size_t(go)]), kbi1_1 = half(kb[(_wsb >> 3) + size_t(ti0_1 + _kvh) * 4u + size_t(go)]);",
             "                    #pragma unroll",
             "                    for (uint j = 0u; j < 4u; ++j) {",
             "                        const uint q2i = uint(g * 4) + j;",
-            "                        const uint2 w00 = kw2[(_wsb >> 1) + size_t(ti0_0 * 16u + uint(sg * 8) + q2i)];",
-            "                        const uint2 w10 = kw2[(_wsb >> 1) + size_t((ti0_0 + _kvh) * 16u + uint(sg * 8) + q2i)];",
-            "                        const uint2 w01 = kw2[(_wsb >> 1) + size_t(ti0_1 * 16u + uint(sg * 8) + q2i)];",
-            "                        const uint2 w11 = kw2[(_wsb >> 1) + size_t((ti0_1 + _kvh) * 16u + uint(sg * 8) + q2i)];",
+            "                        const uint2 w00 = kw2[(_wsb >> 1) + size_t(ti0_0) * 16u + size_t(uint(sg * 8) + q2i)];",
+            "                        const uint2 w10 = kw2[(_wsb >> 1) + size_t(ti0_0 + _kvh) * 16u + size_t(uint(sg * 8) + q2i)];",
+            "                        const uint2 w01 = kw2[(_wsb >> 1) + size_t(ti0_1) * 16u + size_t(uint(sg * 8) + q2i)];",
+            "                        const uint2 w11 = kw2[(_wsb >> 1) + size_t(ti0_1 + _kvh) * 16u + size_t(uint(sg * 8) + q2i)];",
         ]
         for ci, comp in enumerate(("x", "y")):
             qk += [
@@ -1290,9 +1291,9 @@ def _gqa8_mma_b4_sg2_source() -> str:
                 #pragma clang loop unroll(disable)
                 for (int g = 0; g < 2; ++g) {{
                     const uint go = uint(sg * 2 + g);
-                    const half ksc0 = v0 ? half(ks[(_wsb >> 3) + size_t(ti0 * 4u + go)]) : half(0.0f), kbi0 = v0 ? half(kb[(_wsb >> 3) + size_t(ti0 * 4u + go)]) : half(0.0f);
-                    const half ksc1 = v1 ? half(ks[(_wsb >> 3) + size_t(ti1 * 4u + go)]) : half(0.0f), kbi1 = v1 ? half(kb[(_wsb >> 3) + size_t(ti1 * 4u + go)]) : half(0.0f);
-                    #pragma unroll
+                    const half ksc0 = v0 ? half(ks[(_wsb >> 3) + size_t(ti0) * 4u + size_t(go)]) : half(0.0f), kbi0 = v0 ? half(kb[(_wsb >> 3) + size_t(ti0) * 4u + size_t(go)]) : half(0.0f);
+                    const half ksc1 = v1 ? half(ks[(_wsb >> 3) + size_t(ti1) * 4u + size_t(go)]) : half(0.0f), kbi1 = v1 ? half(kb[(_wsb >> 3) + size_t(ti1) * 4u + size_t(go)]) : half(0.0f);
+                    #pragma clang loop unroll(disable)
                     for (uint kk = 0u; kk < 8u; ++kk) {{
                         const uint ki = uint(g * 8) + kk;
                         const half2 _qv = Qs[sg][ki][lane]; qm.thread_elements()[0] = _qv.x; qm.thread_elements()[1] = _qv.y;
@@ -1367,11 +1368,11 @@ def _gqa8_mma_sg2_source(bits: int) -> str:
                 for (uint ki = 0u; ki < 16u; ++ki) {
                     const uint off = ki * 8u;
                     const size_t qo = qbase + size_t(off); qm.thread_elements()[0] = half(q[qo]); qm.thread_elements()[1] = half(q[qo + 1u]);
-                    km.thread_elements()[0] = half(k[slot_base + size_t(ti0_0 * 256u + d_off + off)]);
-                    km.thread_elements()[1] = half(k[slot_base + size_t((ti0_0 + uint(kv_heads)) * 256u + d_off + off)]);
+                    km.thread_elements()[0] = half(k[slot_base + size_t(ti0_0) * 256u + size_t(d_off + off)]);
+                    km.thread_elements()[1] = half(k[slot_base + size_t(ti0_0 + uint(kv_heads)) * 256u + size_t(d_off + off)]);
                     simdgroup_multiply_accumulate(s_acc_0, qm, km, s_acc_0);
-                    km.thread_elements()[0] = half(k[slot_base + size_t(ti0_1 * 256u + d_off + off)]);
-                    km.thread_elements()[1] = half(k[slot_base + size_t((ti0_1 + uint(kv_heads)) * 256u + d_off + off)]);
+                    km.thread_elements()[0] = half(k[slot_base + size_t(ti0_1) * 256u + size_t(d_off + off)]);
+                    km.thread_elements()[1] = half(k[slot_base + size_t(ti0_1 + uint(kv_heads)) * 256u + size_t(d_off + off)]);
                     simdgroup_multiply_accumulate(s_acc_1, qm, km, s_acc_1);
                 }"""
         masked_qk_body = """                const uint d_off = uint(sg * 128 + my_row);
@@ -1380,8 +1381,8 @@ def _gqa8_mma_sg2_source(bits: int) -> str:
                 for (uint ki = 0u; ki < 16u; ++ki) {
                     const uint off = ki * 8u;
                     const size_t qo = qbase + size_t(off); qm.thread_elements()[0] = half(q[qo]); qm.thread_elements()[1] = half(q[qo + 1u]);
-                    km.thread_elements()[0] = v0 ? half(k[slot_base + size_t(ti0 * 256u + d_off + off)]) : half(0.0f);
-                    km.thread_elements()[1] = v1 ? half(k[slot_base + size_t(ti1 * 256u + d_off + off)]) : half(0.0f);
+                    km.thread_elements()[0] = v0 ? half(k[slot_base + size_t(ti0) * 256u + size_t(d_off + off)]) : half(0.0f);
+                    km.thread_elements()[1] = v1 ? half(k[slot_base + size_t(ti1) * 256u + size_t(d_off + off)]) : half(0.0f);
                     simdgroup_multiply_accumulate(s_acc, qm, km, s_acc);
                 }"""
         fast_pv_body = "\n".join(
@@ -1404,7 +1405,7 @@ def _gqa8_mma_sg2_source(bits: int) -> str:
                 for k in range(n_tiles)
             ]
         )
-    elif bits == 8:
+    else:  # bits == 8 (bits == 4 returns above)
         stride_decl = """        const int kv_heads = kw_shape[2];
         const size_t w_slot_base = size_t(slots[qt / q_shape[2]]) * size_t(kw_shape[1]) * size_t(kv_heads) * 64u;
         auto kw_u8 = _mma_as_u8(kw + w_slot_base);
@@ -1412,37 +1413,38 @@ def _gqa8_mma_sg2_source(bits: int) -> str:
         fast_qk_body = """                const uint d_off = uint(sg * 128 + my_row);
                 simdgroup_half8x8 km, qm;
                 #pragma clang loop unroll(disable)
-                for (int g = 0; g < 2; ++g) {
-                    const uint go = uint(sg * 2 + g);
-                    const half ksc0_0 = half(ks[(w_slot_base >> 4) + size_t(ti0_0 * 4u + go)]), kbi0_0 = half(kb[(w_slot_base >> 4) + size_t(ti0_0 * 4u + go)]);
-                    const half ksc1_0 = half(ks[(w_slot_base >> 4) + size_t((ti0_0 + uint(kv_heads)) * 4u + go)]), kbi1_0 = half(kb[(w_slot_base >> 4) + size_t((ti0_0 + uint(kv_heads)) * 4u + go)]);
-                    const half ksc0_1 = half(ks[(w_slot_base >> 4) + size_t(ti0_1 * 4u + go)]), kbi0_1 = half(kb[(w_slot_base >> 4) + size_t(ti0_1 * 4u + go)]);
-                    const half ksc1_1 = half(ks[(w_slot_base >> 4) + size_t((ti0_1 + uint(kv_heads)) * 4u + go)]), kbi1_1 = half(kb[(w_slot_base >> 4) + size_t((ti0_1 + uint(kv_heads)) * 4u + go)]);
+                for (int h = 0; h < 2; ++h) {
+                    const uint th = (h == 0) ? ti0_0 : ti0_1;
+                    simdgroup_float8x8 sa = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                     #pragma clang loop unroll(disable)
-                    for (int kk = 0; kk < 8; ++kk) {
-                        const uint ki = uint(g * 8 + kk); const uint off = ki * 8u;
-                        const size_t qo = qbase + size_t(off); qm.thread_elements()[0] = half(q[qo]); qm.thread_elements()[1] = half(q[qo + 1u]);
-                        km.thread_elements()[0] = metal::fma(half(kw_u8[size_t(ti0_0 * 256u + d_off + off)]), ksc0_0, kbi0_0);
-                        km.thread_elements()[1] = metal::fma(half(kw_u8[size_t((ti0_0 + uint(kv_heads)) * 256u + d_off + off)]), ksc1_0, kbi1_0);
-                        simdgroup_multiply_accumulate(s_acc_0, qm, km, s_acc_0);
-                        km.thread_elements()[0] = metal::fma(half(kw_u8[size_t(ti0_1 * 256u + d_off + off)]), ksc0_1, kbi0_1);
-                        km.thread_elements()[1] = metal::fma(half(kw_u8[size_t((ti0_1 + uint(kv_heads)) * 256u + d_off + off)]), ksc1_1, kbi1_1);
-                        simdgroup_multiply_accumulate(s_acc_1, qm, km, s_acc_1);
+                    for (int g = 0; g < 2; ++g) {
+                        const uint go = uint(sg * 2 + g);
+                        const half ksc0 = half(ks[(w_slot_base >> 4) + size_t(th) * 4u + size_t(go)]), kbi0 = half(kb[(w_slot_base >> 4) + size_t(th) * 4u + size_t(go)]);
+                        const half ksc1 = half(ks[(w_slot_base >> 4) + size_t(th + uint(kv_heads)) * 4u + size_t(go)]), kbi1 = half(kb[(w_slot_base >> 4) + size_t(th + uint(kv_heads)) * 4u + size_t(go)]);
+                        #pragma clang loop unroll(disable)
+                        for (int kk = 0; kk < 8; ++kk) {
+                            const uint ki = uint(g * 8 + kk); const uint off = ki * 8u;
+                            const size_t qo = qbase + size_t(off); qm.thread_elements()[0] = half(q[qo]); qm.thread_elements()[1] = half(q[qo + 1u]);
+                            km.thread_elements()[0] = metal::fma(half(kw_u8[size_t(th) * 256u + size_t(d_off + off)]), ksc0, kbi0);
+                            km.thread_elements()[1] = metal::fma(half(kw_u8[size_t(th + uint(kv_heads)) * 256u + size_t(d_off + off)]), ksc1, kbi1);
+                            simdgroup_multiply_accumulate(sa, qm, km, sa);
+                        }
                     }
+                    if (h == 0) s_acc_0 = sa; else s_acc_1 = sa;
                 }"""
         masked_qk_body = """                const uint d_off = uint(sg * 128 + my_row);
                 simdgroup_half8x8 km, qm;
                 #pragma clang loop unroll(disable)
                 for (int g = 0; g < 2; ++g) {
                     const uint go = uint(sg * 2 + g);
-                    const half ksc0 = v0 ? half(ks[(w_slot_base >> 4) + size_t(ti0 * 4u + go)]) : half(0.0f), kbi0 = v0 ? half(kb[(w_slot_base >> 4) + size_t(ti0 * 4u + go)]) : half(0.0f);
-                    const half ksc1 = v1 ? half(ks[(w_slot_base >> 4) + size_t(ti1 * 4u + go)]) : half(0.0f), kbi1 = v1 ? half(kb[(w_slot_base >> 4) + size_t(ti1 * 4u + go)]) : half(0.0f);
+                    const half ksc0 = v0 ? half(ks[(w_slot_base >> 4) + size_t(ti0) * 4u + size_t(go)]) : half(0.0f), kbi0 = v0 ? half(kb[(w_slot_base >> 4) + size_t(ti0) * 4u + size_t(go)]) : half(0.0f);
+                    const half ksc1 = v1 ? half(ks[(w_slot_base >> 4) + size_t(ti1) * 4u + size_t(go)]) : half(0.0f), kbi1 = v1 ? half(kb[(w_slot_base >> 4) + size_t(ti1) * 4u + size_t(go)]) : half(0.0f);
                     #pragma clang loop unroll(disable)
                     for (int kk = 0; kk < 8; ++kk) {
                         const uint ki = uint(g * 8 + kk); const uint off = ki * 8u;
                         const size_t qo = qbase + size_t(off); qm.thread_elements()[0] = half(q[qo]); qm.thread_elements()[1] = half(q[qo + 1u]);
-                        km.thread_elements()[0] = v0 ? metal::fma(half(kw_u8[size_t(ti0 * 256u + d_off + off)]), ksc0, kbi0) : half(0.0f);
-                        km.thread_elements()[1] = v1 ? metal::fma(half(kw_u8[size_t(ti1 * 256u + d_off + off)]), ksc1, kbi1) : half(0.0f);
+                        km.thread_elements()[0] = v0 ? metal::fma(half(kw_u8[size_t(ti0) * 256u + size_t(d_off + off)]), ksc0, kbi0) : half(0.0f);
+                        km.thread_elements()[1] = v1 ? metal::fma(half(kw_u8[size_t(ti1) * 256u + size_t(d_off + off)]), ksc1, kbi1) : half(0.0f);
                         simdgroup_multiply_accumulate(s_acc, qm, km, s_acc);
                     }
                 }"""
@@ -1460,70 +1462,6 @@ def _gqa8_mma_sg2_source(bits: int) -> str:
                 off2 = k * 4
                 fast_pv_lines.append(f"                    {{ const uchar2 v2 = vw_u8_2[wb + {off2}u]; vm.thread_elements()[0] = metal::fma(half(v2.x), vsc, vbi); vm.thread_elements()[1] = metal::fma(half(v2.y), vsc, vbi); simdgroup_multiply_accumulate(o_{k}, p_mat, vm, o_{k}); }}")
                 masked_pv_lines.append(f"                    {{ const uchar2 v2 = vv ? vw_u8_2[wb + {off2}u] : uchar2(0); vm.thread_elements()[0] = vv ? metal::fma(half(v2.x), vsc, vbi) : half(0.0f); vm.thread_elements()[1] = vv ? metal::fma(half(v2.y), vsc, vbi) : half(0.0f); simdgroup_multiply_accumulate(o_{k}, p_mat, vm, o_{k}); }}")
-            fast_pv_lines.append("                }")
-            masked_pv_lines.append("                }")
-        fast_pv_body = "\n".join(fast_pv_lines)
-        masked_pv_body = "\n".join(masked_pv_lines)
-    else:
-        stride_decl = """        const int kv_heads = kw_shape[2];
-        const size_t w_slot_base = size_t(slots[qt / q_shape[2]]) * size_t(kw_shape[1]) * size_t(kv_heads) * 32u;"""
-        fast_qk_body = """                const uint nsh = uint(my_row) * 4u; const uint sg_w = uint(sg * 16);
-                simdgroup_half8x8 km, qm;
-                #pragma unroll
-                for (int g = 0; g < 2; ++g) {
-                    const uint go = uint(sg * 2 + g);
-                    const half ksc0_0 = half(ks[(w_slot_base >> 3) + size_t(ti0_0 * 4u + go)]), kbi0_0 = half(kb[(w_slot_base >> 3) + size_t(ti0_0 * 4u + go)]);
-                    const half ksc1_0 = half(ks[(w_slot_base >> 3) + size_t((ti0_0 + uint(kv_heads)) * 4u + go)]), kbi1_0 = half(kb[(w_slot_base >> 3) + size_t((ti0_0 + uint(kv_heads)) * 4u + go)]);
-                    const half ksc0_1 = half(ks[(w_slot_base >> 3) + size_t(ti0_1 * 4u + go)]), kbi0_1 = half(kb[(w_slot_base >> 3) + size_t(ti0_1 * 4u + go)]);
-                    const half ksc1_1 = half(ks[(w_slot_base >> 3) + size_t((ti0_1 + uint(kv_heads)) * 4u + go)]), kbi1_1 = half(kb[(w_slot_base >> 3) + size_t((ti0_1 + uint(kv_heads)) * 4u + go)]);
-                    #pragma clang loop unroll_count(2)
-                    for (int kk = 0; kk < 8; ++kk) {
-                        const uint ki = uint(g * 8 + kk);
-                        const size_t qo = qbase + size_t(ki * 8u); qm.thread_elements()[0] = half(q[qo]); qm.thread_elements()[1] = half(q[qo + 1u]);
-                        const uint w00 = kw[w_slot_base + size_t(ti0_0 * 32u + sg_w + ki)];
-                        const uint w10 = kw[w_slot_base + size_t((ti0_0 + uint(kv_heads)) * 32u + sg_w + ki)];
-                        km.thread_elements()[0] = metal::fma(half((w00 >> nsh) & 0xFu), ksc0_0, kbi0_0);
-                        km.thread_elements()[1] = metal::fma(half((w10 >> nsh) & 0xFu), ksc1_0, kbi1_0);
-                        simdgroup_multiply_accumulate(s_acc_0, qm, km, s_acc_0);
-                        const uint w01 = kw[w_slot_base + size_t(ti0_1 * 32u + sg_w + ki)];
-                        const uint w11 = kw[w_slot_base + size_t((ti0_1 + uint(kv_heads)) * 32u + sg_w + ki)];
-                        km.thread_elements()[0] = metal::fma(half((w01 >> nsh) & 0xFu), ksc0_1, kbi0_1);
-                        km.thread_elements()[1] = metal::fma(half((w11 >> nsh) & 0xFu), ksc1_1, kbi1_1);
-                        simdgroup_multiply_accumulate(s_acc_1, qm, km, s_acc_1);
-                    }
-                }"""
-        masked_qk_body = """                const uint nsh = uint(my_row) * 4u; const uint sg_w = uint(sg * 16);
-                simdgroup_half8x8 km, qm;
-                #pragma clang loop unroll(disable)
-                for (int g = 0; g < 2; ++g) {
-                    const uint go = uint(sg * 2 + g);
-                    const half ksc0 = v0 ? half(ks[(w_slot_base >> 3) + size_t(ti0 * 4u + go)]) : half(0.0f), kbi0 = v0 ? half(kb[(w_slot_base >> 3) + size_t(ti0 * 4u + go)]) : half(0.0f);
-                    const half ksc1 = v1 ? half(ks[(w_slot_base >> 3) + size_t(ti1 * 4u + go)]) : half(0.0f), kbi1 = v1 ? half(kb[(w_slot_base >> 3) + size_t(ti1 * 4u + go)]) : half(0.0f);
-                    #pragma clang loop unroll(disable)
-                    for (int kk = 0; kk < 8; ++kk) {
-                        const uint ki = uint(g * 8 + kk);
-                        const size_t qo = qbase + size_t(ki * 8u); qm.thread_elements()[0] = half(q[qo]); qm.thread_elements()[1] = half(q[qo + 1u]);
-                        const uint w0 = v0 ? kw[w_slot_base + size_t(ti0 * 32u + sg_w + ki)] : 0u;
-                        const uint w1 = v1 ? kw[w_slot_base + size_t(ti1 * 32u + sg_w + ki)] : 0u;
-                        km.thread_elements()[0] = v0 ? metal::fma(half((w0 >> nsh) & 0xFu), ksc0, kbi0) : half(0.0f);
-                        km.thread_elements()[1] = v1 ? metal::fma(half((w1 >> nsh) & 0xFu), ksc1, kbi1) : half(0.0f);
-                        simdgroup_multiply_accumulate(s_acc, qm, km, s_acc);
-                    }
-                }"""
-        fast_pv_lines = [
-            "                const size_t wb = w_slot_base + ti * 32u + size_t(sg * 16);",
-            "                const uint nsh0 = uint(my_col) * 4u;",
-            "                simdgroup_half8x8 vm;",
-        ]
-        masked_pv_lines = list(fast_pv_lines)
-        for g in range(n_groups):
-            fast_pv_lines.append("                {")
-            fast_pv_lines.append(f"                    const half vsc = half(vs[(w_slot_base >> 3) + ti * 4u + size_t(sg * 2 + {g})]), vbi = half(vb[(w_slot_base >> 3) + ti * 4u + size_t(sg * 2 + {g})]);")
-            masked_pv_lines.append("                {")
-            masked_pv_lines.append(f"                    const half vsc = vv ? half(vs[(w_slot_base >> 3) + ti * 4u + size_t(sg * 2 + {g})]) : half(0.0f), vbi = vv ? half(vb[(w_slot_base >> 3) + ti * 4u + size_t(sg * 2 + {g})]) : half(0.0f);")
-            for k in range(g * 8, g * 8 + 8):
-                fast_pv_lines.append(f"                    {{ const uint sh = vw[wb + {k}u] >> nsh0; vm.thread_elements()[0] = metal::fma(half(sh & 0xFu), vsc, vbi); vm.thread_elements()[1] = metal::fma(half((sh >> 4) & 0xFu), vsc, vbi); simdgroup_multiply_accumulate(o_{k}, p_mat, vm, o_{k}); }}")
-                masked_pv_lines.append(f"                    {{ const uint sh = (vv ? vw[wb + {k}u] : 0u) >> nsh0; vm.thread_elements()[0] = vv ? metal::fma(half(sh & 0xFu), vsc, vbi) : half(0.0f); vm.thread_elements()[1] = vv ? metal::fma(half((sh >> 4) & 0xFu), vsc, vbi) : half(0.0f); simdgroup_multiply_accumulate(o_{k}, p_mat, vm, o_{k}); }}")
             fast_pv_lines.append("                }")
             masked_pv_lines.append("                }")
         fast_pv_body = "\n".join(fast_pv_lines)

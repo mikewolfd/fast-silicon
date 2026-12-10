@@ -1296,10 +1296,13 @@ if (ty < nh) {{
             wu_h3 = unpack4_e2m1(wu2.y >> 16);
           }}
           for (uint r = 0u; r < m_cnt; ++r) {{
-            const threadgroup half4* xp = (const threadgroup half4*)(Xs + r * 480u + k_loc);
-            float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
-            float dg = (dot(x0, float4(wg_h0)) + dot(x1, float4(wg_h1)) + dot(x2, float4(wg_h2)) + dot(x3, float4(wg_h3))) * fg;
-            float du = (dot(x0, float4(wu_h0)) + dot(x1, float4(wu_h1)) + dot(x2, float4(wu_h2)) + dot(x3, float4(wu_h3))) * fu;
+            float dg = 0.0f, du = 0.0f;
+            if (active) {{
+              const threadgroup half4* xp = (const threadgroup half4*)(Xs + r * 480u + k_loc);
+              float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
+              dg = (dot(x0, float4(wg_h0)) + dot(x1, float4(wg_h1)) + dot(x2, float4(wg_h2)) + dot(x3, float4(wg_h3))) * fg;
+              du = (dot(x0, float4(wu_h0)) + dot(x1, float4(wu_h1)) + dot(x2, float4(wu_h2)) + dot(x3, float4(wu_h3))) * fu;
+            }}
             float gs = simd_sum(dg);
             float us = simd_sum(du);
             if (lane == 0u) {{
@@ -1542,9 +1545,12 @@ if (ty < nh) {{
             wd_h3 = unpack4_e2m1(wd2.y >> 16);
           }}
           for (uint r = 0u; r < m_cnt; ++r) {{
-            const threadgroup half4* xp = (const threadgroup half4*)(Xs + r * 480u + k_loc);
-            float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
-            float dd = (dot(x0, float4(wd_h0)) + dot(x1, float4(wd_h1)) + dot(x2, float4(wd_h2)) + dot(x3, float4(wd_h3))) * fd;
+            float dd = 0.0f;
+            if (active) {{
+              const threadgroup half4* xp = (const threadgroup half4*)(Xs + r * 480u + k_loc);
+              float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
+              dd = (dot(x0, float4(wd_h0)) + dot(x1, float4(wd_h1)) + dot(x2, float4(wd_h2)) + dot(x3, float4(wd_h3))) * fd;
+            }}
             float ds = simd_sum(dd);
             if (lane == 0u) {{
               cold_acc[c * {HOT_THRESH}u + r] += ds;
