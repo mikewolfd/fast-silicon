@@ -2220,7 +2220,12 @@ class FastQwen3Engine:
             # Standard 1-step (or multi-FF-token) advance
             if len(pending_tokens) == 1:
                 step_arr = mx.array([pending_tokens], dtype=mx.int32)
-                sh = self.model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
+                sh = self.model.forward_hidden(
+                    step_arr,
+                    cache,
+                    rope_offset_delta=rope_offset_delta,
+                    exact_order=(True if (use_spec and use_exact_b1) else None),
+                )
                 last_h = sh[:, -1:, :]
             elif allow_ff_jump:
                 # Opt-in fast FF jump: single native pass across pure `compute_ff_tokens()` span,
