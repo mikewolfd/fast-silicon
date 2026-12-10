@@ -278,6 +278,10 @@ class PrefixTree:
             raise ValueError(f"byte_budget must be non-negative, got {byte_budget}")
         if int(rolling_window) <= 0:
             raise ValueError(f"rolling_window must be positive, got {rolling_window}")
+        if int(admission_min_hits) < 1:
+            raise ValueError(f"admission_min_hits must be >= 1, got {admission_min_hits}")
+        if int(admission_window) < 1:
+            raise ValueError(f"admission_window must be >= 1, got {admission_window}")
         if int(max_header_entries) < 0:
             raise ValueError(f"max_header_entries must be non-negative, got {max_header_entries}")
         if int(max_header_bytes) < 0:
@@ -287,8 +291,8 @@ class PrefixTree:
         self.rolling_window = int(rolling_window)
         self.min_hit_rate = float(min_hit_rate)
         self.circuit_breaker_min_lookups = max(1, int(circuit_breaker_min_lookups))
-        self.admission_min_hits = max(1, int(admission_min_hits))
-        self.admission_window = max(1, int(admission_window))
+        self.admission_min_hits = int(admission_min_hits)
+        self.admission_window = int(admission_window)
         self.max_header_entries = int(max_header_entries)
         self.max_header_bytes = int(max_header_bytes)
         self.min_header_tokens = max(1, int(min_header_tokens))
@@ -739,24 +743,38 @@ class PrefixTree:
         sightings: int = 1,
         admission_min_hits: int | None = None,
     ) -> bool:
-        """Gate prefix snapshot writes on repeated chunk sightings to block cold-cache thrash."""
+        """Gate prefix snapshot writes on repeated chunk sightings to block cold-cache thrash.
+
+        When ``profile == "interactive"`` and ``byte_budget > 0``, returns ``True`` immediately
+        (bypassing ``admission_min_hits`` and ``circuit_breaker_open`` while still calling
+        ``disk_store.observe(...)`` when a disk store is attached and ``len(tokens) >= self.chunk_tokens``).
+        Callers should still check ``len(tokens) >= self.chunk_tokens`` before calling ``insert()``.
+        """
         prof_norm = str(profile).strip().lower()
         if prof_norm in ("off", "never", "disabled", "none"):
             return False
         if not self.should_write_snapshots(profile):
             return False
         ct = self.chunk_tokens
+        step = max(1, int(sightings))
+        if prof_norm == "interactive":
+            if self.disk_store is not None and ct > 0 and len(tokens) >= ct:
+                key = chain_key(ROOT_KEY, tokens[:ct])
+                with self._lock:
+                    ds = self.disk_store
+                    if ds is not None:
+                        ds.observe(key, count=step)
+                        self._last_admitted_disk_key = key
+            return True
         if ct <= 0 or len(tokens) < ct:
             return False
-        key = chain_key("", tokens[:ct])
+        key = chain_key(ROOT_KEY, tokens[:ct])
         eff_min = self.admission_min_hits if admission_min_hits is None else max(1, int(admission_min_hits))
-        step = max(1, int(sightings))
         with self._lock:
             ds = self.disk_store
             if ds is not None:
-                disk_fkey = chain_key(ROOT_KEY, tokens[:ct])
-                ds.observe(disk_fkey, count=step)
-                self._last_admitted_disk_key = disk_fkey
+                ds.observe(key, count=step)
+                self._last_admitted_disk_key = key
             if key in self._nodes:
                 return True
             cnt = self._seen_first_chunks.get(key, 0) + step

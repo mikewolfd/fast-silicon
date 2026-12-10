@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
-from typing import Any, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 
 from ._common import softmax_vec
 from .paths import (
@@ -21,12 +21,11 @@ from .paths import (
     resolve_kev_4b_dir,
     resolve_kev_dir,
 )
-from .prefix_tree import (
-    DEFAULT_CHUNK_TOKENS,
-    PrefixTree,
-    recommended_prefix_budget_bytes,
-    snapshot_boundaries,
-)
+
+if TYPE_CHECKING:
+    from fast_shared.prefix_tree import PrefixTree
+
+DEFAULT_CHUNK_TOKENS: int = 256
 
 _KEV_SPECIAL_RE = re.compile(r"<\|([A-Za-z0-9_]+)\|>")
 _KEV_CACHE_LIMIT_BYTES = 512 << 20
@@ -1148,6 +1147,8 @@ class KevMlxBackend:
     ) -> tuple[PrefixTree | None, bool]:
         if prefix_tree is not None:
             return prefix_tree, False
+        from fast_shared.prefix_tree import PrefixTree, recommended_prefix_budget_bytes
+
         eff_prof = str(profile).strip().lower()
         eff_min_hits = (
             max(1, int(prefix_admission_min_hits))
@@ -1693,6 +1694,8 @@ class KevMlxBackend:
 
         full_end = (s_len // chunk_sz) * chunk_sz
         if pos < full_end:
+            from fast_shared.prefix_tree import snapshot_boundaries
+
             snap_positions = set(
                 snapshot_boundaries(
                     pos,

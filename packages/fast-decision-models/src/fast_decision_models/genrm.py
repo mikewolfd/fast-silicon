@@ -18,7 +18,7 @@ import numpy as np
 from ._common import runtime_fingerprint
 from ._determinism_cases import JUDGE_DIGEST
 from .calibration import CalibrationProfile
-from .prefix_tree import (
+from fast_shared.prefix_tree import (
     PrefixTree,
     recommended_prefix_budget_bytes,
     snapshot_boundaries,

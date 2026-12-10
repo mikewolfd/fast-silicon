@@ -60,8 +60,13 @@ def _assert_tree_invariants(tree: DecisionPrefixTree) -> None:
 
 
 def test_decision_prefix_tree_delegates_to_fast_shared_cpu() -> None:
-    """`fast_decision_models.prefix_tree` delegates cleanly to `fast_shared.prefix_tree` with `rollback_keys`."""
-    assert issubclass(DecisionPrefixTree, SharedPrefixTree)
+    """`fast_decision_models.prefix_tree` re-exports canonical `fast_shared.prefix_tree` symbols directly."""
+    import fast_decision_models
+
+    assert DecisionPrefixTree is SharedPrefixTree
+    assert fast_decision_models.PrefixTree is SharedPrefixTree
+    assert fast_decision_models.PrefixMatch is SharedPrefixMatch
+    assert fast_decision_models.recommended_prefix_budget_bytes is shared_recommended_budget
     assert DecisionPrefixMatch is SharedPrefixMatch
     assert decision_chain_key is shared_chain_key
     assert decision_payload_nbytes is shared_payload_nbytes

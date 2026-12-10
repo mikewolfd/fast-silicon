@@ -11,7 +11,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pytest
 
-import fast_decision_models.prefix_tree as pt_mod
+import fast_shared.prefix_tree as shared_pt_mod
 from fast_decision_models.kev_mlx import Kev08bMlxBackend
 from fast_decision_models.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
@@ -29,7 +29,7 @@ def _repo_root() -> Path:
 
 
 def test_prefix_tree_stdlib_only_import_cpu() -> None:
-    """Importing `fast_decision_models.prefix_tree` stays 100% Python stdlib under `-B -I -S`."""
+    """Importing `fast_decision_models.prefix_tree` and top-level `PrefixTree` exports stays 100% stdlib under `-B -I -S`."""
     src_dir = _repo_root() / "src"
     code = (
         "import sys; "
@@ -38,6 +38,12 @@ def test_prefix_tree_stdlib_only_import_cpu() -> None:
         "banned = {'numpy', 'mlx', 'tokenizers', 'fast_shared', 'huggingface_hub', 'coremltools', 'torch'}; "
         "leaked = sorted(banned.intersection(sys.modules)); "
         "assert not leaked, f'Unexpected non-stdlib imports: {leaked}'; "
+        "from fast_decision_models import PrefixTree, PrefixMatch, recommended_prefix_budget_bytes; "
+        "assert PrefixTree is fast_decision_models.prefix_tree.PrefixTree; "
+        "assert PrefixMatch is fast_decision_models.prefix_tree.PrefixMatch; "
+        "assert recommended_prefix_budget_bytes(24 << 30) == (128 << 20); "
+        "leaked_after = sorted(banned.intersection(sys.modules)); "
+        "assert not leaked_after, f'Unexpected non-stdlib imports after lazy lookup: {leaked_after}'; "
         "print('OK')"
     )
     proc = subprocess.run(
@@ -66,7 +72,7 @@ def test_prefix_tree_chain_hash_and_collision_guard_cpu(monkeypatch) -> None:
 
     # Force an artificial SHA-256 key collision and prove token-tuple verification rejects both insert and match!
     tree = PrefixTree(chunk_tokens=4, byte_budget=4096)
-    monkeypatch.setattr(pt_mod, "chain_key", lambda _parent, _toks: "deadbeef" * 8)
+    monkeypatch.setattr(shared_pt_mod, "chain_key", lambda _parent, _toks: "deadbeef" * 8)
 
     k_first = tree.insert(parent=None, tokens=[1, 2, 3, 4], depth=1, chunk=b"aaaa")
     assert k_first == "deadbeef" * 8
