@@ -1020,6 +1020,11 @@ class _ActiveJob:
     last_log_line: str | None = None
     git_head: str | None = None
     git_dirty: bool | None = None
+    quiesce_degraded: bool = False
+    quiesce_degraded_wait_sec: float | None = None
+    contender_samples: list[dict[str, Any]] = field(default_factory=list)
+    contenders_seen: set[str] = field(default_factory=set)
+    run_started_mono: float | None = None
 
 
 class _LocalLogShipper:
@@ -2120,6 +2125,24 @@ class WorkerAgent:
                     force_quiescence_scan=True,
                     allow_flock_holder_probe=True,
                 )
+                with self._state_lock:
+                    strict_running = [
+                        e
+                        for e in self._active_jobs.values()
+                        if e.phase == "running" and (_is_strict_job(e.job) or e.quiesce_degraded)
+                    ]
+                for s_entry in strict_running:
+                    if (
+                        assessment.quiescence.contender_count > 0
+                        or float(assessment.telemetry.agx_device_util_pct or 0.0) >= 5.0
+                        or s_entry.quiesce_degraded
+                    ):
+                        self._record_contender_sample(
+                            s_entry,
+                            sample=assessment.telemetry,
+                            q_report=assessment.quiescence,
+                            phase_label="during",
+                        )
                 self._sync_legacy_queue_ticket(
                     assessment=assessment,
                     snap=self._snapshot_managed_state(),
@@ -2474,12 +2497,97 @@ class WorkerAgent:
             return False
         return True
 
+    def _record_contender_sample(
+        self,
+        entry: _ActiveJob,
+        *,
+        sample: HostBurdenSample | None,
+        q_report: QuiescenceReport | None,
+        phase_label: str,
+    ) -> None:
+        """Append a bounded, leak-free contender telemetry sample for strict receipt auditing (fs-y6o7)."""
+        contenders_list: list[str] = []
+        if q_report is not None and q_report.contenders:
+            for c in q_report.contenders:
+                summary_piece = format_contender_summary([c])
+                if summary_piece:
+                    contenders_list.append(summary_piece)
+        agx_pct = (
+            round(float(sample.agx_device_util_pct), 2)
+            if (sample is not None and sample.agx_device_util_pct is not None)
+            else None
+        )
+        now_mono = time.monotonic()
+        with self._state_lock:
+            for label in contenders_list:
+                entry.contenders_seen.add(label)
+            if len(entry.contender_samples) < 64:
+                t_sec = (
+                    round(max(0.0, now_mono - entry.run_started_mono), 2)
+                    if entry.run_started_mono is not None
+                    else 0.0
+                )
+                entry.contender_samples.append(
+                    {
+                        "t_sec": t_sec,
+                        "phase": phase_label,
+                        "agx_util_pct": agx_pct,
+                        "contender_count": int(q_report.contender_count) if q_report is not None else 0,
+                        "contenders": contenders_list,
+                    }
+                )
+
+    def _effective_max_strict_wait_sec(self, job: JobRecord | None) -> float | None:
+        if job is not None and job.max_strict_wait_sec is not None:
+            return float(job.max_strict_wait_sec)
+        with self._state_lock:
+            node_val = self._node_config.max_strict_wait_sec
+        return float(node_val) if node_val is not None else None
+
+    def _can_admit_strict_degraded(
+        self,
+        *,
+        assessment: BurdenAssessment,
+        telemetry: NodeTelemetry,
+        min_free_mem_gb: float | None,
+        job: JobRecord | None,
+    ) -> tuple[bool, float]:
+        """True if ``job`` exceeded ``max_strict_wait_sec`` and hard host safety gates remain green."""
+        del assessment
+        eff_max_strict = self._effective_max_strict_wait_sec(job)
+        if eff_max_strict is None or job is None:
+            return False, 0.0
+        waited = max(0.0, time.time() - float(job.enqueued_at))
+        if waited < eff_max_strict:
+            return False, waited
+        if bool(telemetry.external_flock_held):
+            return False, waited
+        if (telemetry.vm_pressure or "").lower() == "critical":
+            return False, waited
+        if (telemetry.thermal_state or "").lower() == "critical":
+            return False, waited
+        if (
+            min_free_mem_gb is not None
+            and min_free_mem_gb > 0.0
+            and telemetry.free_uma_gb is not None
+            and float(telemetry.free_uma_gb) < float(min_free_mem_gb)
+        ):
+            return False, waited
+        thresh = self._build_thresholds(min_free_mem_gb=min_free_mem_gb)
+        if float(telemetry.swap_delta_10s_mib) > float(thresh.swap_delta_halt_mib):
+            return False, waited
+        if int(telemetry.active_jobs) > 0:
+            return False, waited
+        return True, waited
+
     def _wait_for_strict_quiescence(
         self,
         *,
         min_free_mem_gb: float | None,
         abort_event: threading.Event | None = None,
         exclude_job_id: str | None = None,
+        job: JobRecord | None = None,
+        entry: _ActiveJob | None = None,
     ) -> tuple[bool, NodeTelemetry | None]:
         deadline = time.monotonic() + self._config.strict_quiesce_wait_sec
         poll_sec = (
@@ -2488,6 +2596,8 @@ class WorkerAgent:
             else min(0.5, max(0.02, self._config.strict_quiesce_wait_sec / 10.0))
         )
         self._last_strict_quiesce_assessment: BurdenAssessment | None = None
+        self._last_strict_quiesce_degraded: bool = False
+        self._last_strict_quiesce_degraded_wait_sec: float | None = None
         agx_min_interval = max(
             0.0, float(getattr(self._probe, "agx_perf_min_interval_sec", 0.0) or 0.0)
         )
@@ -2535,6 +2645,27 @@ class WorkerAgent:
                     continue
                 return True, telemetry
             confirmed_zero_agx = False
+
+            degraded_ok, waited_sec = self._can_admit_strict_degraded(
+                assessment=assessment,
+                telemetry=telemetry,
+                min_free_mem_gb=min_free_mem_gb,
+                job=job,
+            )
+            if degraded_ok:
+                self._last_strict_quiesce_degraded = True
+                self._last_strict_quiesce_degraded_wait_sec = round(waited_sec, 2)
+                if entry is not None:
+                    with self._state_lock:
+                        entry.quiesce_degraded = True
+                        entry.quiesce_degraded_wait_sec = round(waited_sec, 2)
+                    self._record_contender_sample(
+                        entry,
+                        sample=assessment.telemetry,
+                        q_report=assessment.quiescence,
+                        phase_label="admit_degraded",
+                    )
+                return True, telemetry
 
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
@@ -2630,7 +2761,16 @@ class WorkerAgent:
 
         # Notify coordinator immediately that we entered reserving_strict.
         self._push_status_heartbeat(override_state=BurdenState.RESERVING_STRICT)
-        min_free_mem_gb = self._fetch_job_min_free_mem_gb(reserved_job_id)
+        reserved_job: JobRecord | None = None
+        try:
+            reserved_job = self._client.get_job(reserved_job_id)
+        except Exception:
+            reserved_job = None
+        min_free_mem_gb = (
+            float(reserved_job.min_free_mem_gb)
+            if reserved_job is not None
+            else self._fetch_job_min_free_mem_gb(reserved_job_id)
+        )
 
         try:
             # 1-3. Pause pausable=True CPU jobs and drain remaining non-paused jobs to 0.
@@ -2667,6 +2807,7 @@ class WorkerAgent:
             # 5. Wait for Row-61 strict quiescence (including GPU CLTM cooldown).
             quiesce_ok, quiet_telemetry = self._wait_for_strict_quiescence(
                 min_free_mem_gb=min_free_mem_gb,
+                job=reserved_job,
             )
             if not quiesce_ok:
                 pure_cltm = self._is_pure_cltm_cooldown(
@@ -2745,6 +2886,7 @@ class WorkerAgent:
 
                 quiesce_ok, quiet_telemetry = self._wait_for_strict_quiescence(
                     min_free_mem_gb=min_free_mem_gb,
+                    job=reserved_job,
                 )
                 if not quiesce_ok:
                     pure_cltm = self._is_pure_cltm_cooldown(
@@ -2790,11 +2932,17 @@ class WorkerAgent:
             # Hand ownership of paused_handles & evicted_servers to the claimed job thread,
             # clearing paused_handles ONLY AFTER _spawn_job succeeds.
             if _is_strict_job(claim2.job):
+                was_degraded = bool(getattr(self, "_last_strict_quiesce_degraded", False))
+                degraded_wait = getattr(self, "_last_strict_quiesce_degraded_wait_sec", None)
+                last_assess = getattr(self, "_last_strict_quiesce_assessment", None)
                 entry = self._spawn_job(
                     claim2.job,
                     paused_handles=list(paused_handles),
                     evicted_servers=evicted_servers,
                     skip_strict_precheck=True,
+                    quiesce_degraded=was_degraded,
+                    quiesce_degraded_wait_sec=degraded_wait if was_degraded else None,
+                    initial_degraded_assessment=last_assess if was_degraded else None,
                 )
                 if entry is not None:
                     paused_handles.clear()
@@ -2972,13 +3120,25 @@ class WorkerAgent:
         paused_handles: list[RunningProcessHandle] | None = None,
         evicted_servers: list[str] | None = None,
         skip_strict_precheck: bool = False,
+        quiesce_degraded: bool = False,
+        quiesce_degraded_wait_sec: float | None = None,
+        initial_degraded_assessment: BurdenAssessment | None = None,
     ) -> _ActiveJob | None:
         entry = _ActiveJob(
             job=job,
             fencing_token=int(job.fencing_token),
             paused_handles=list(paused_handles or ()),
             evicted_servers=list(evicted_servers or ()),
+            quiesce_degraded=bool(quiesce_degraded),
+            quiesce_degraded_wait_sec=quiesce_degraded_wait_sec,
         )
+        if quiesce_degraded and initial_degraded_assessment is not None:
+            self._record_contender_sample(
+                entry,
+                sample=initial_degraded_assessment.telemetry,
+                q_report=initial_degraded_assessment.quiescence,
+                phase_label="admit_degraded",
+            )
         thread = threading.Thread(
             target=self._run_job,
             args=(entry,),
@@ -3442,6 +3602,8 @@ class WorkerAgent:
                     min_free_mem_gb=job.min_free_mem_gb,
                     abort_event=entry.abort_event,
                     exclude_job_id=job.job_id,
+                    job=job,
+                    entry=entry,
                 )
                 if not quiesce_ok:
                     self._handle_strict_precheck_failure(entry)
@@ -3552,6 +3714,13 @@ class WorkerAgent:
                     external_flock=False,
                 )
                 pre_contenders = int(pre_q.contender_count)
+                if _is_strict_job(job) or entry.quiesce_degraded or pre_contenders > 0:
+                    self._record_contender_sample(
+                        entry,
+                        sample=pre_sample,
+                        q_report=pre_q,
+                        phase_label="start",
+                    )
             except Exception:
                 pre_contenders = 0
                 pre_quiescence_error = True
@@ -3705,6 +3874,7 @@ class WorkerAgent:
                 entry.handle = handle
                 entry.acquiring_legacy_lock = False
                 entry.phase = "running"
+                entry.run_started_mono = time.monotonic()
                 aborted_now = entry.abort_event.is_set()
                 fencing_now = entry.fencing_aborted
                 self._state_cv.notify_all()
@@ -3757,12 +3927,44 @@ class WorkerAgent:
 
             # 6. Post-run telemetry, artifacts, receipt assembly, and complete_job.
             post_sample = self._probe.sample_burden()
+            if _is_strict_job(job) or entry.quiesce_degraded:
+                try:
+                    snap_post = self._snapshot_managed_state(exclude_job_id=job.job_id)
+                    post_q = self._run_quiescence_scan(
+                        sample=post_sample,
+                        managed_pgids=snap_post["managed_pgids"],
+                        managed_pids=snap_post["managed_pids"],
+                        active_gpu_jobs=snap_post["active_gpu"],
+                        lock_path=snap_post["lock_path"],
+                        self_holds_lock=snap_post["self_holds_lock"],
+                        external_flock=False,
+                    )
+                    if post_q.contender_count > 0 or entry.quiesce_degraded:
+                        self._record_contender_sample(
+                            entry,
+                            sample=post_sample,
+                            q_report=post_q,
+                            phase_label="end",
+                        )
+                except Exception:
+                    pass
 
             artifact_names: list[str] = []
             artifact_error: str | None = None
             extra_receipt: dict[str, Any] = {}
             if pre_quiescence_error:
                 extra_receipt["quiescence_passed"] = False
+            with self._state_lock:
+                rec_degraded = bool(entry.quiesce_degraded)
+                rec_degraded_wait = entry.quiesce_degraded_wait_sec
+                rec_contenders_seen = sorted(entry.contenders_seen)
+                rec_contender_samples = list(entry.contender_samples)
+            if _is_strict_job(job) or rec_degraded or rec_contender_samples:
+                extra_receipt["quiesce_degraded"] = rec_degraded
+                if rec_degraded_wait is not None:
+                    extra_receipt["quiesce_degraded_wait_sec"] = rec_degraded_wait
+                extra_receipt["contenders_seen"] = rec_contenders_seen
+                extra_receipt["contender_samples"] = rec_contender_samples
             if job.artifacts and not entry.fencing_aborted:
                 try:
                     art_root = (

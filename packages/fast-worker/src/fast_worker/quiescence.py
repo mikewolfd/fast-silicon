@@ -68,6 +68,12 @@ _OS_INDEXING_OR_BACKUP_BINS = frozenset(
         "photolibraryd",
         "corespotlightd",
         "spotlightknowledged",
+        "bird",
+        "contactsd",
+        "knowledgeconstructiond",
+        "xprotectremediator",
+        "xprotectservice",
+        "xprotect",
     }
 )
 
@@ -459,9 +465,10 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
     if cmd_base == "windowserver" and cpu >= 15.0:
         return "window_server"
 
-    # 3. OS indexing / backup / media analysis (mds/mdworker/backupd/mediaanalysisd/photoanalysisd >= 5.0%)
+    # 3. OS indexing / backup / media analysis / XProtect / iCloud sync (>= 5.0%)
     is_os_indexing = (
         cmd_base in _OS_INDEXING_OR_BACKUP_BINS
+        or cmd_base.startswith("xprotect")
         or "/mediaanalysis.framework/" in low
         or "/photoanalysis.framework/" in low
     )

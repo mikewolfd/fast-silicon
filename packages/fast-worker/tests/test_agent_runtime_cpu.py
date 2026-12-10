@@ -5439,6 +5439,147 @@ def test_strict_precheck_failure_clears_reserving_strict_before_release_heartbea
         agent.shutdown(grace_sec=0.5)
 
 
+def test_rotating_macos_contenders_degrade_admission_and_annotate_receipt_fs_y6o7(
+    tmp_path: Path,
+) -> None:
+    """fs-y6o7: rotating OS daemons degrade after max_strict_wait_sec and annotate receipt with quiesce_degraded + contender_samples."""
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+
+    # Rotate macOS idle daemons continuously: mds -> bird -> XProtectRemediator -> knowledgeconstructiond.
+    probe.set_processes(
+        [
+            ProcessInfo(
+                pid=349,
+                ppid=1,
+                pgid=349,
+                cpu_pct=65.0,
+                rss_mib=40.0,
+                phys_footprint_mib=30.0,
+                command="/System/Library/Frameworks/CoreServices.framework/mds",
+            ),
+        ]
+    )
+    probe.update_sample(agx_device_util_pct=22.0)
+
+    # Strict bench job that has already waited > max_strict_wait_sec=10s.
+    spec = JobSpec.from_profile(
+        Profile.BENCH,
+        ["python", "bench.py"],
+        max_strict_wait_sec=10.0,
+        est_sec=60.0,
+    )
+    bench_job = JobRecord(
+        job_id="bench-degraded-rot",
+        spec=spec,
+        state=JobState.RUNNING,
+        created_at=time.time() - 120.0,
+        enqueued_at=time.time() - 120.0,
+        fencing_token=1,
+    )
+    dispatched = {"done": False}
+
+    def _claim_once(_nid: str, _ttl: float, _tel: NodeTelemetry | None) -> ClaimResult:
+        if not dispatched["done"]:
+            dispatched["done"] = True
+            return ClaimResult(job=bench_job)
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    client.claim_handler = _claim_once
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.03,
+            claim_poll_sec=0.03,
+            strict_quiesce_wait_sec=0.25,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(
+            lambda: "bench-degraded-rot" in mock_exec.handles,
+            timeout=3.0,
+            message="degraded strict bench job failed to launch after exceeding max_strict_wait_sec",
+        )
+        # Rotate contenders while the job is running so _burden_loop captures mid-run samples.
+        probe.set_processes(
+            [
+                ProcessInfo(
+                    pid=711,
+                    ppid=1,
+                    pgid=711,
+                    cpu_pct=35.0,
+                    rss_mib=25.0,
+                    phys_footprint_mib=20.0,
+                    command="/System/Library/PrivateFrameworks/CloudDocsDaemon.framework/bird",
+                ),
+            ]
+        )
+        time.sleep(0.08)
+        probe.set_processes(
+            [
+                ProcessInfo(
+                    pid=922,
+                    ppid=1,
+                    pgid=922,
+                    cpu_pct=52.0,
+                    rss_mib=30.0,
+                    phys_footprint_mib=25.0,
+                    command="/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtectRemediatorSnowflake",
+                ),
+                ProcessInfo(
+                    pid=998,
+                    ppid=1,
+                    pgid=998,
+                    cpu_pct=41.0,
+                    rss_mib=35.0,
+                    phys_footprint_mib=30.0,
+                    command="/System/Library/PrivateFrameworks/IntelligencePlatformCore.framework/knowledgeconstructiond",
+                ),
+            ]
+        )
+        time.sleep(0.08)
+        mock_exec.handles["bench-degraded-rot"].finish()
+
+        _wait_until(
+            lambda: len(client.completions) == 1,
+            timeout=3.0,
+            message="degraded strict bench job did not report completion",
+        )
+        comp = client.completions[0]
+        assert comp["state"] == JobState.SUCCEEDED
+        receipt = comp["receipt"]
+        assert receipt is not None
+        assert receipt["valid_row61"] is False
+        extra = receipt.get("extra") or {}
+        assert extra.get("quiesce_degraded") is True
+        assert float(extra.get("quiesce_degraded_wait_sec", 0.0)) >= 10.0
+        contenders_seen = extra.get("contenders_seen") or []
+        samples = extra.get("contender_samples") or []
+        assert len(samples) >= 2
+        joined_seen = " ".join(contenders_seen)
+        assert "os_indexing_or_backup:mds" in joined_seen
+        assert any(
+            token in joined_seen
+            for token in (
+                "os_indexing_or_backup:bird",
+                "os_indexing_or_backup:xprotectremediatorsnowflake",
+                "os_indexing_or_backup:knowledgeconstructiond",
+            )
+        ), f"Expected rotating OS daemons in contenders_seen, got: {contenders_seen}"
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=0.5)
+
+
+
 
 
 

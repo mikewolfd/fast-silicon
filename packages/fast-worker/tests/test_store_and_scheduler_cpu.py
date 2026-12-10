@@ -4888,6 +4888,163 @@ def test_profile_bench_quiesce_soft_relaxes_strict_external_contender_blocking_f
     assert "strict_external_contenders" in dec_explicit.reason
 
 
+def test_max_strict_wait_sec_degrades_rotating_contenders_and_keeps_hard_guards_fs_y6o7(
+    tmp_path: Path,
+) -> None:
+    """fs-y6o7: max_strict_wait_sec unblocks starving strict bench under rotating contenders while keeping flock/critical/drain guards."""
+    from fast_worker.models import JobReceipt, compute_valid_row61
+
+    policy = BoPFAgedSJFPolicy()
+    queues = {"gpu": QueueConfig(name="gpu", max_concurrent=1)}
+    rotating_contenders = [
+        ("os_indexing_or_backup:mds(pid=349,62%)", 2.0),
+        ("os_indexing_or_backup:bird(pid=711,31%)", 1.0),
+        ("os_indexing_or_backup:xprotectremediator(pid=922,54%)", 0.5),
+        ("os_indexing_or_backup:contactsd(pid=815,28%)", 0.5),
+        ("os_indexing_or_backup:knowledgeconstructiond(pid=998,44%)", 38.0),
+    ]
+
+    # 1. Default max_strict_wait_sec=None stays strictly fail-closed even after 3+ hours.
+    strict_default = JobRecord(
+        job_id="bench-default",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"]),
+        enqueued_at=1000.0,
+    )
+    node_rot = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=32.0,
+            agx_util_pct=38.0,
+            external_contenders=1,
+            external_contender_summary=rotating_contenders[-1][0],
+        ),
+    )
+    dec_default = policy.can_node_admit(node_rot, queues["gpu"], strict_default, [], now=15000.0)
+    assert dec_default.admitted is False
+    assert "strict_external_contenders" in dec_default.reason
+
+    # 2. Job-level max_strict_wait_sec=1800 blocks while waited < 1800s across rotating contenders,
+    #    then admits with admitted_quiesce_degraded once waited >= 1800s.
+    strict_bounded = JobRecord(
+        job_id="bench-bounded",
+        spec=JobSpec.from_profile(
+            Profile.BENCH, ["python", "bench.py"], max_strict_wait_sec=1800.0
+        ),
+        enqueued_at=1000.0,
+    )
+    for idx, (summary, agx_val) in enumerate(rotating_contenders):
+        n_tick = NodeRecord(
+            node_id="m4-pro",
+            caps=_m4_pro_caps(),
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.CONTENDED_EXTERNAL,
+                free_uma_gb=32.0,
+                agx_util_pct=agx_val,
+                external_contenders=1,
+                external_contender_summary=summary,
+            ),
+        )
+        t_before = 1000.0 + (idx + 1) * 300.0  # 300s..1500s < 1800s
+        dec_pre = policy.can_node_admit(n_tick, queues["gpu"], strict_bounded, [], now=t_before)
+        assert dec_pre.admitted is False
+        assert "strict_external_contenders" in dec_pre.reason
+
+    dec_post = policy.can_node_admit(node_rot, queues["gpu"], strict_bounded, [], now=2805.0)
+    assert dec_post.admitted is True
+    assert dec_post.reason == "admitted_quiesce_degraded(waited=1805s>=1800s)"
+
+    # 3. Hard safety invariants STILL block even after max_strict_wait_sec is exceeded:
+    #    (a) external legacy GPU flock, (b) critical thermal/VM pressure, (c) active managed job drain.
+    node_flock = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=32.0,
+            external_flock_held=True,
+            external_contenders=1,
+        ),
+    )
+    dec_flock = policy.can_node_admit(node_flock, queues["gpu"], strict_bounded, [], now=5000.0)
+    assert dec_flock.admitted is False
+    assert "external_flock_held" in dec_flock.reason
+
+    node_crit = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=32.0,
+            thermal_state="critical",
+        ),
+    )
+    dec_crit = policy.can_node_admit(node_crit, queues["gpu"], strict_bounded, [], now=5000.0)
+    assert dec_crit.admitted is False
+    assert "critical_pressure" in dec_crit.reason
+
+    active_gpu = JobRecord(
+        job_id="gpu-running",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "run.py"]),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    dec_drain = policy.can_node_admit(node_rot, queues["gpu"], strict_bounded, [active_gpu], now=5000.0)
+    assert dec_drain.admitted is False
+    assert dec_drain.needs_strict_drain is True
+
+    # 4. Node-level max_strict_wait_sec applies when job omits max_strict_wait_sec, and tune_job supports it live.
+    store = StateStore(tmp_path / "y6o7_store.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            config=NodeConfig(max_strict_wait_sec=900.0),
+            telemetry=node_rot.telemetry,
+            now=1000.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"]),
+            job_id="bench-node-opt",
+            now=1000.0,
+        )
+        c_early = store.claim_next_job("m4-pro", now=1500.0)
+        assert c_early.job is None
+        c_late = store.claim_next_job("m4-pro", now=1950.0)
+        assert c_late.job is not None and c_late.job.job_id == "bench-node-opt"
+
+        # Live tune_job can set max_strict_wait_sec on an already-queued strict job.
+        store.update_node_config("m4-pro", {"max_strict_wait_sec": None}, now=2000.0)
+        store.complete_job("bench-node-opt", "m4-pro", c_late.job.fencing_token, JobState.SUCCEEDED, 0, now=2001.0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"]),
+            job_id="bench-tuned",
+            now=2000.0,
+        )
+        assert store.claim_next_job("m4-pro", now=2600.0).job is None
+        store.tune_job("bench-tuned", {"max_strict_wait_sec": 300.0}, now=2601.0)
+        c_tuned = store.claim_next_job("m4-pro", now=2602.0)
+        assert c_tuned.job is not None and c_tuned.job.job_id == "bench-tuned"
+    finally:
+        store.close()
+
+    # 5. compute_valid_row61 MUST return False when quiesce_degraded=True.
+    degraded_receipt = JobReceipt(
+        job_id="bench-bounded",
+        node_id="m4-pro",
+        state="succeeded",
+        exit_code=0,
+        quiesce_mode="strict",
+        quiescence_contenders_start=0,
+        agx_util_start_pct=1.0,
+        swap_delta_mib=0.0,
+        extra={"quiesce_degraded": True, "contenders_seen": [rotating_contenders[0][0]]},
+    )
+    assert compute_valid_row61(degraded_receipt) is False
+
+
+
 
 
 
