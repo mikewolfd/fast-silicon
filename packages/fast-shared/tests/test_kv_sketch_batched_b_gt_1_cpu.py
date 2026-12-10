@@ -862,8 +862,12 @@ def test_p0_p1_p2_bounds_slot_validation_and_state_machine_cpu() -> None:
             assert cache._r_eff_slot_np[0] is None
             with pytest.raises(ValueError, match="negative"):
                 cache.shortlist(q_batch, slot_idx=[0, 1], slot_lengths=[-1, 0])
-            with pytest.raises(ValueError, match="capacity"):
+            with pytest.raises(ValueError, match="populated length"):
                 cache.shortlist(q_batch, slot_idx=[0, 1], slot_lengths=[cache.capacity + 100, 0])
+            # P2-4: tightened upper bound rejects slot_lengths > populated length even when <= capacity
+            assert int(cache.slot_lengths[0]) < cache.capacity
+            with pytest.raises(ValueError, match="populated length"):
+                cache.shortlist(q_batch, slot_idx=[0, 1], slot_lengths=[int(cache.slot_lengths[0]) + 1, 0])
             with pytest.raises(ValueError, match="n_sinks"):
                 cache.shortlist(q_batch, slot_idx=[0, 1], k_total=64)
             # Run CPU fallback shortlist & verify _r_eff_slot_np STILL remains None for B > 1
@@ -1110,3 +1114,349 @@ def test_p0_p1_gpu_edge_cases_broadcast_store_sketched_and_stage2_q8_metal() -> 
     )
     mx.eval(out_i8_oob, out_i8_cln)  # guard: allow-eval
     assert float(mx.max(mx.abs(out_i8_oob.astype(mx.float32) - out_i8_cln.astype(mx.float32))).item()) == 0.0  # guard: allow-fp32
+
+
+def test_round2_p1_p2_validation_atomicity_and_seed_fidelity_cpu() -> None:
+    """Round-2 CPU regressions: P1-1 mixed cal/staged shared-prefix, P1-2 fail-closed missing prefix buffers,
+    P1-3 atomic positions normalization, P2-5 Stage-2/wrapper guards, P2-6 atomicity, prefill-after-staging, & seed fidelity."""
+    rng = np.random.default_rng(8181)
+    h_kv, h_q = 2, 8
+
+    with mx.stream(mx.cpu):
+        # P1-1 (CPU): slot 0 calibrated (32 toks, chunk_step=64 -> l_cap=64) + slot 1 staged (100 toks inside n_local=128)
+        l_pre = 640
+        for head_dim, cls in ((256, ks.SketchKVCache), (512, ks.SketchKVCacheD512)):
+            q_d = rng.standard_normal((2, h_q, head_dim)).astype(np.float32)
+            q_d /= np.linalg.norm(q_d, axis=-1, keepdims=True)
+            k_pre_np = rng.standard_normal((h_kv, l_pre, head_dim)).astype(np.float32) * 0.25
+            for h in range(h_kv):
+                k_pre_np[h, 220, :] += 14.0 * q_d[1, h * (h_q // h_kv)]
+            if cls is ks.SketchKVCacheD512:
+                c = cls(n_kv_heads=h_kv, batch_size=2, chunk_step=64, k_total=512, n_sinks=16, n_local=128, cal_tokens=256)
+            else:
+                c = cls(
+                    n_kv_heads=h_kv, head_dim=256, batch_size=2, chunk_step=64, k_total=512, n_sinks=16, n_local=128, cal_tokens=256
+                )
+            c.attach_shared_prefix(mx.array(k_pre_np, dtype=mx.float16), store_fp16_keys=True)
+            k_32 = mx.array(rng.standard_normal((h_kv, 32, head_dim)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+            k_100 = mx.array(rng.standard_normal((h_kv, 100, head_dim)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+            if cls is ks.SketchKVCacheD512:
+                c.append_slot_mx(0, k_32)
+                c._flush_staging_slot(0)
+            else:
+                c.append_prefill_mx(k_32, slot=0)
+            c.append_slot_mx(1, k_100)
+            assert bool(c.slot_calibrated[0]) and not bool(c.slot_calibrated[1])
+            assert c.capacity == 64 and int(c.slot_lengths[1]) == l_pre + 100 > l_pre + c.capacity
+            surv = np.asarray(c.shortlist(mx.array(q_d, dtype=mx.bfloat16), k_total=512))
+            assert surv.shape == (2, h_kv, 512)
+            assert not bool(c.slot_calibrated[1])
+            assert 220 in set(surv[1, 0].tolist())
+            assert (l_pre + 99) in set(surv[1, 0].tolist())
+
+        # P1-2: fail closed when pre_mid > 0 without backing prefix buffers OR shared_prefix_u64/u32 without cal
+        q256 = mx.zeros((2, h_q, 256), dtype=mx.bfloat16)
+        q128 = mx.zeros((2, h_q, 128), dtype=mx.bfloat16)
+        q512 = mx.zeros((2, h_q, 512), dtype=mx.bfloat16)
+        mu256 = mx.zeros((2, h_kv, 256), dtype=mx.float32)  # guard: allow-fp32
+        mu128 = mx.zeros((2, h_kv, 128), dtype=mx.float32)  # guard: allow-fp32
+        mu512 = mx.zeros((2, h_kv, 512), dtype=mx.float32)  # guard: allow-fp32
+        sh2 = mx.ones((2, h_kv), dtype=mx.float32)  # guard: allow-fp32
+        rp240 = ks.pad_r_base_f16(ks.make_orthogonal_projection(h_kv, 256, 240, seed=1))
+        rp128 = ks.pad_r_base_f16(ks.make_orthogonal_projection(h_kv, 128, 127, seed=2))
+        rp496 = ks.pad_r_base_f16(ks.make_orthogonal_projection(h_kv, 512, 496, seed=3))
+        ku64 = mx.zeros((2, h_kv, 64, 4), dtype=mx.uint64)
+        ku32 = mx.zeros((2, h_kv, 64, 16), dtype=mx.uint32)
+        pre_u64 = mx.zeros((1, h_kv, 640, 4), dtype=mx.uint64)
+        pre_u32 = mx.zeros((1, h_kv, 640, 16), dtype=mx.uint32)
+
+        with pytest.raises(ValueError, match="requires shared_prefix"):
+            ks.hist11_exact_shortlist_defl240_batched(
+                q256, mu256, mu256, sh2, rp240, mu256, ku64,
+                slot_lengths=[680, 680], k_total=512, n_sinks=16, n_local=128, shared_prefix_len=640,
+            )
+        with pytest.raises(ValueError, match="shared_prefix_cal"):
+            ks.hist11_exact_shortlist_defl240_batched(
+                q256, mu256, mu256, sh2, rp240, mu256, ku64,
+                slot_lengths=[680, 680], k_total=512, n_sinks=16, n_local=128,
+                shared_prefix_len=640, shared_prefix_u64=pre_u64, shared_prefix_cal=None,
+            )
+        with pytest.raises(ValueError, match="requires shared_prefix"):
+            ks.hist11_exact_shortlist_defl128_batched(
+                q128, mu128, mu128, sh2, rp128, mu128, ku64,
+                slot_lengths=[680, 680], k_total=512, n_sinks=16, n_local=128, shared_prefix_len=640,
+            )
+        with pytest.raises(ValueError, match="shared_prefix_cal"):
+            ks.hist11_exact_shortlist_defl128_batched(
+                q128, mu128, mu128, sh2, rp128, mu128, ku64,
+                slot_lengths=[680, 680], k_total=512, n_sinks=16, n_local=128,
+                shared_prefix_len=640, shared_prefix_u64=pre_u64, shared_prefix_cal=None,
+            )
+        with pytest.raises(ValueError, match="requires shared_prefix"):
+            ks.hist11_exact_shortlist_defl496_notrig_batched(
+                q512, mu512, mu512, sh2, rp496, ku32,
+                slot_lengths=[680, 680], k_total=512, n_sinks=16, n_local=128, shared_prefix_len=640,
+            )
+        with pytest.raises(ValueError, match="shared_prefix_cal"):
+            ks.hist11_exact_shortlist_defl496_notrig_batched(
+                q512, mu512, mu512, sh2, rp496, ku32,
+                slot_lengths=[680, 680], k_total=512, n_sinks=16, n_local=128,
+                shared_prefix_len=640, shared_prefix_u32=pre_u32, shared_prefix_cal=None,
+            )
+
+        # P1-3: append_batch_mx pre-validates & normalizes positions BEFORE mutating cache
+        cb = ks.SketchKVCache(n_kv_heads=h_kv, head_dim=256, batch_size=2, chunk_step=64, cal_tokens=32)
+        k_init = mx.array(rng.standard_normal((2, h_kv, 40, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+        cb.append_batch_mx(k_init)
+        assert all(cb.slot_calibrated)
+        k_step = mx.array(rng.standard_normal((2, h_kv, 4, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+
+        # (1, t_len) broadcast and (b_act, t_len + 4) wide slice succeed cleanly
+        cb.append_batch_mx(k_step, positions=mx.array([[100, 101, 102, 103]], dtype=mx.int32))
+        assert np.array_equal(cb._positions_np[0, 40:44], np.array([100, 101, 102, 103], dtype=np.uint32))
+        assert np.array_equal(cb._positions_np[1, 40:44], np.array([100, 101, 102, 103], dtype=np.uint32))
+        wide_pos = np.array([[200, 201, 202, 203, 999, 999, 999, 999], [300, 301, 302, 303, 888, 888, 888, 888]], dtype=np.int32)
+        cb.append_batch_mx(k_step, positions=wide_pos)
+        assert np.array_equal(cb._positions_np[0, 44:48], np.array([200, 201, 202, 203], dtype=np.uint32))
+        assert np.array_equal(cb._positions_np[1, 44:48], np.array([300, 301, 302, 303], dtype=np.uint32))
+
+        # Negative / bool / float / bad-shape positions fail closed WITHOUT mutating cache state
+        lens_before = cb.slot_lengths.copy()
+        keys_before = np.asarray(cb._keys_u64).copy()
+        for bad_pos, exc_cls in (
+            (mx.array([[-1, 1, 2, 3]], dtype=mx.int32), ValueError),
+            (mx.array([[True, False, True, False]], dtype=mx.bool_), TypeError),
+            (np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32), TypeError),
+            ([[True, 1, 2, 3]], TypeError),
+            (np.zeros((3, 4), dtype=np.int32), ValueError),
+            (np.zeros((2, 2), dtype=np.int32), ValueError),
+        ):
+            with pytest.raises(exc_cls):
+                cb.append_batch_mx(k_step, positions=bad_pos)
+            assert np.array_equal(cb.slot_lengths, lens_before)
+            assert np.array_equal(np.asarray(cb._keys_u64), keys_before)
+
+        # Atomic check: mixed calibrated slot 0 + uncalibrated slot 1 with custom positions mutates NEITHER slot
+        cb.reset_slot(1)
+        lens_mix_before = cb.slot_lengths.copy()
+        with pytest.raises(ValueError, match="uncalibrated"):
+            cb.append_batch_mx(k_step, positions=np.array([[400, 401, 402, 403]], dtype=np.int32))
+        assert np.array_equal(cb.slot_lengths, lens_mix_before)
+
+        # P2-5: Stage-2 wrapper guards, _prepare_positions_2d_u32, score_composed, sparse_gather slot_id, q_prep b_act==0
+        k2 = mx.zeros((2, h_kv, 16, 256), dtype=mx.bfloat16)
+        k2_q = tuple(mx.quantize(k2, group_size=64, bits=4))
+        v512_th = mx.zeros((2, 16, h_kv, 512), dtype=mx.bfloat16)
+        vi8_th = mx.zeros((2, 16, h_kv, 512), dtype=mx.int8)
+        vs_th = mx.ones((2, 16, h_kv), dtype=mx.float16)
+        w_kn = mx.ones((512,), dtype=mx.bfloat16)
+        inv_f = mx.ones((64,), dtype=mx.float32)  # guard: allow-fp32
+        s_2d = mx.zeros((h_kv, 4), dtype=mx.int32)
+        s_bad_b = mx.zeros((3, h_kv, 4), dtype=mx.int32)
+        s_bad_h = mx.zeros((2, 3, 4), dtype=mx.int32)
+        s_ok = mx.zeros((2, h_kv, 4), dtype=mx.int32)
+        pre_a = mx.zeros((1, h_kv, 8, 256), dtype=mx.bfloat16)
+        pre_b = mx.zeros((1, h_kv, 12, 256), dtype=mx.bfloat16)
+        pre512_a = mx.zeros((1, 8, h_kv, 512), dtype=mx.bfloat16)
+        pre512_b = mx.zeros((1, 12, h_kv, 512), dtype=mx.bfloat16)
+
+        for bad_s in (s_2d, s_bad_b, s_bad_h):
+            with pytest.raises(ValueError, match="survivors_i32"):
+                ks.sparse_gather_sdpa_4d_batched_metal(q256, k2, k2, bad_s, layout="ht")
+            with pytest.raises(ValueError, match="survivors_i32"):
+                ks.sparse_gather_sdpa_4d_quant_ht_batched_metal(q256, k2_q, k2_q, bad_s, bits=4)
+            with pytest.raises(ValueError, match="survivors_i32"):
+                ks.sparse_gather_sdpa_4d_d512_kvi8_th_batched_metal(q512, vi8_th, vs_th, vi8_th, vs_th, bad_s)
+            with pytest.raises(ValueError, match="survivors_i32"):
+                ks.sparse_gather_sdpa_4d_d512_v_only_batched_metal(q512, v512_th, w_kn, inv_f, bad_s)
+        with pytest.raises(ValueError, match="k_prefix_bf16 shape"):
+            ks.sparse_gather_sdpa_4d_batched_metal(q256, k2, k2, s_ok, layout="ht", k_prefix_bf16=pre_a, v_prefix_bf16=pre_b)
+        with pytest.raises(ValueError, match="k_prefix_bf16 shape"):
+            ks.sparse_gather_sdpa_4d_quant_ht_batched_metal(q256, k2_q, k2_q, s_ok, bits=4, k_prefix_bf16=pre_a, v_prefix_bf16=pre_b)
+        with pytest.raises(ValueError, match="k_prefix_bf16 shape"):
+            ks.sparse_gather_sdpa_4d_d512_kvi8_th_batched_metal(
+                q512, vi8_th, vs_th, vi8_th, vs_th, s_ok, k_prefix_bf16=pre512_a, v_prefix_bf16=pre512_b
+            )
+        with pytest.raises(TypeError):
+            ks.sparse_gather_sdpa_4d_metal(q256[0], k2, k2, s_ok[0], layout="ht", slot_id=True)  # type: ignore[arg-type]
+        with pytest.raises(IndexError):
+            ks.sparse_gather_sdpa_4d_metal(q256[0], k2, k2, s_ok[0], layout="ht", slot_id=9)
+
+        # _prepare_positions_2d_u32 rejects bool & float
+        with pytest.raises(TypeError):
+            ks._prepare_positions_2d_u32(mx.array([True, False], dtype=mx.bool_), 2, 2)
+        with pytest.raises(TypeError):
+            ks._prepare_positions_2d_u32(mx.array([1.0, 2.0], dtype=mx.float32), 2, 2)  # guard: allow-fp32
+
+        # score_composed_defl240_metal rejects negative pos_offset, invalid pos_stride, & bools
+        qp0 = mx.zeros((2, h_q, 16), dtype=mx.uint64)
+        qm0 = mx.zeros((2, h_q, 4), dtype=mx.float32)  # guard: allow-fp32
+        qab0 = mx.zeros((2, h_q, 64), dtype=mx.float32)  # guard: allow-fp32
+        with pytest.raises(ValueError, match="pos_offset"):
+            ks.score_composed_defl240_metal(qp0, qm0, qab0, ku64, out_len=16, pos_offset=-1)
+        with pytest.raises(ValueError, match="pos_stride"):
+            ks.score_composed_defl240_metal(qp0, qm0, qab0, ku64, out_len=16, pos_stride=0)
+        with pytest.raises(TypeError):
+            ks.score_composed_defl240_metal(qp0, qm0, qab0, ku64, out_len=16, pos_stride=True)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            ks.score_composed_defl240_metal(qp0, qm0, qab0, ku64, out_len=16, pos_offset=False)  # type: ignore[arg-type]
+
+        # q_prep_*_batched_metal early return on b_act == 0
+        e_u32 = mx.zeros((0,), dtype=mx.uint32)
+        qp240_0, qm240_0, qab240_0 = ks.q_prep_defl240_batched_metal(
+            mx.zeros((0, h_q, 256), dtype=mx.bfloat16), e_u32, mu256, mu256, sh2, rp240, mu256
+        )
+        assert qp240_0.shape == (0, h_q, 16) and qm240_0.shape == (0, h_q, 4) and qab240_0.shape == (0, h_q, 64)
+        qp128_0, qm128_0, qab128_0 = ks.q_prep_defl128_batched_metal(
+            mx.zeros((0, h_q, 128), dtype=mx.bfloat16), e_u32, mu128, mu128, sh2, rp128, mu128
+        )
+        assert qp128_0.shape == (0, h_q, 12) and qm128_0.shape == (0, h_q, 4) and qab128_0.shape == (0, h_q, 128)
+        qp496_0, qm496_0 = ks.q_prep_defl496_batched_metal(
+            mx.zeros((0, h_q, 512), dtype=mx.bfloat16), e_u32, mu512, mu512, sh2, rp496, q_bits=4
+        )
+        assert qp496_0.shape == (0, h_q, 64) and qm496_0.shape == (0, h_q, 3)
+
+        # P2-6a: attach_shared_prefix atomicity on error (D=256 & D=512)
+        for head_dim, cls in ((256, ks.SketchKVCache), (512, ks.SketchKVCacheD512)):
+            if cls is ks.SketchKVCacheD512:
+                tgt = cls(n_kv_heads=h_kv, batch_size=2, k_total=512, n_sinks=16, n_local=128)
+                broken = cls(n_kv_heads=h_kv, batch_size=1, k_total=512, n_sinks=16, n_local=128)
+            else:
+                tgt = cls(n_kv_heads=h_kv, head_dim=256, batch_size=2, k_total=512, n_sinks=16, n_local=128)
+                broken = cls(n_kv_heads=h_kv, head_dim=256, batch_size=1, k_total=512, n_sinks=16, n_local=128)
+            k_good = mx.array(rng.standard_normal((h_kv, 128, head_dim)).astype(np.float32) * 0.2, dtype=mx.float16)
+            tgt.attach_shared_prefix(k_good, store_fp16_keys=True)
+            old_kc = tgt._shared_prefix_k_centered
+            broken._shared_prefix_len = 99
+            with pytest.raises(ValueError, match="without backing keys"):
+                tgt.attach_shared_prefix(broken)
+            assert tgt.shared_prefix_len == 128 and tgt._shared_prefix_k_centered is old_kc
+
+        # P2-6b: append_prefill_mx & append_prefill with pre-existing staged keys (no stranded zeros!)
+        q_pf = rng.standard_normal((h_q, 256)).astype(np.float32)
+        q_pf /= np.linalg.norm(q_pf, axis=-1, keepdims=True)
+        k_st_np = rng.standard_normal((h_kv, 64, 256)).astype(np.float32) * 0.25
+        for h in range(h_kv):
+            k_st_np[h, 25, :] += 16.0 * q_pf[h * (h_q // h_kv)]  # needle in staged chunk!
+        k_rest_np = rng.standard_normal((h_kv, 600, 256)).astype(np.float32) * 0.25
+
+        c_pf_mx = ks.SketchKVCache(n_kv_heads=h_kv, head_dim=256, batch_size=2, k_total=256, n_sinks=16, n_local=64, cal_tokens=128)
+        c_pf_mx.append_slot_mx(0, mx.array(k_st_np, dtype=mx.bfloat16))
+        assert not bool(c_pf_mx.slot_calibrated[0]) and int(c_pf_mx._slot_n_staged[0]) == 64
+        c_pf_mx.append_prefill_mx(mx.array(k_rest_np, dtype=mx.bfloat16), slot=0)
+        assert bool(c_pf_mx.slot_calibrated[0]) and int(c_pf_mx.slot_lengths[0]) == 664
+        surv_pf_mx = np.asarray(c_pf_mx.shortlist(mx.array(q_pf[None, ...], dtype=mx.bfloat16), slot_idx=[0], k_total=256))
+        for h in range(h_kv):
+            assert 25 in set(surv_pf_mx[0, h].tolist()), f"Staged needle lost after append_prefill_mx on head {h}"
+
+        c_pf_np = ks.SketchKVCache(n_kv_heads=h_kv, head_dim=256, batch_size=2, k_total=256, n_sinks=16, n_local=64, cal_tokens=128)
+        c_pf_np.append_slot_mx(0, mx.array(k_st_np, dtype=mx.bfloat16))
+        with pytest.raises(ValueError, match="k_pre_np"):
+            c_pf_np.append_prefill(k_rest_np, k_rest_np, slot=0)
+        c_pf_np.append_prefill(None, k_rest_np, slot=0)
+        assert bool(c_pf_np.slot_calibrated[0]) and int(c_pf_np.slot_lengths[0]) == 664
+        surv_pf_np = np.asarray(c_pf_np.shortlist(mx.array(q_pf[None, ...], dtype=mx.bfloat16), slot_idx=[0], k_total=256))
+        for h in range(h_kv):
+            assert 25 in set(surv_pf_np[0, h].tolist()), f"Staged needle lost after append_prefill on head {h}"
+
+        # P2-6c: mismatched-seed sketched prefix CPU fallback uses prefix's own r_base (D=256 & D=512)
+        for head_dim, cls in ((256, ks.SketchKVCache), (512, ks.SketchKVCacheD512)):
+            q_sd = rng.standard_normal((1, h_q, head_dim)).astype(np.float32)
+            q_sd /= np.linalg.norm(q_sd, axis=-1, keepdims=True)
+            k_pre_sd = rng.standard_normal((h_kv, 640, head_dim)).astype(np.float32) * 0.25
+            for h in range(h_kv):
+                k_pre_sd[h, 300, :] += 16.0 * q_sd[0, h * (h_q // h_kv)]
+            if cls is ks.SketchKVCacheD512:
+                pre_c = cls(n_kv_heads=h_kv, batch_size=1, seed=111, k_total=512, n_sinks=16, n_local=128)
+                main_c = cls(n_kv_heads=h_kv, batch_size=2, seed=222, k_total=512, n_sinks=16, n_local=128)
+                pre_c.append_mx(mx.array(k_pre_sd, dtype=mx.bfloat16))
+                pre_c._flush_staging_slot(0)
+            else:
+                pre_c = cls(n_kv_heads=h_kv, head_dim=256, batch_size=1, seed=111, k_total=512, n_sinks=16, n_local=128)
+                main_c = cls(n_kv_heads=h_kv, head_dim=256, batch_size=2, seed=222, k_total=512, n_sinks=16, n_local=128)
+                pre_c.append_prefill_mx(mx.array(k_pre_sd, dtype=mx.bfloat16))
+            main_c.attach_shared_prefix(pre_c)
+            assert main_c._shared_prefix_cal is not None
+            # Force lazy reconstruction from r_base_np & also verify r_base_pad_f16 fallback
+            main_c._shared_prefix_cal["r_eff_np"] = None
+            surv_a = np.asarray(main_c.shortlist(mx.array(q_sd, dtype=mx.bfloat16), slot_idx=[0], k_total=512))
+            main_c._shared_prefix_cal.pop("r_base_np", None)
+            surv_b = np.asarray(main_c.shortlist(mx.array(q_sd, dtype=mx.bfloat16), slot_idx=[0], k_total=512))
+            for h in range(h_kv):
+                assert 300 in set(surv_a[0, h].tolist()), f"D={head_dim} mismatched-seed prefix needle missed (r_base_np)"
+                assert 300 in set(surv_b[0, h].tolist()), f"D={head_dim} mismatched-seed prefix needle missed (r_base_pad_f16)"
+
+
+@pytest.mark.skipif(not _gpu_ok(), reason="Requires Apple Silicon Metal GPU")
+def test_round2_p1_gpu_mixed_cal_staged_and_positions_metal() -> None:
+    """Live Metal GPU regressions: P1-1 mixed calibrated (l_cap=64) + staged-in-n_local (100 toks) shared-prefix
+    shortlist on D=256 & D=512, P1-3 GPU append_batch_mx (1,T) & (B,T+4) positions, & single-batch positions guard."""
+    rng = np.random.default_rng(9292)
+    h_kv, h_q = 2, 8
+    l_pre = 640
+
+    # 1. P1-1 on live GPU: slot 0 calibrated (32 toks, chunk_step=64 -> l_cap=64), slot 1 staged (100 toks inside n_local=128)
+    for head_dim, cls in ((256, ks.SketchKVCache), (512, ks.SketchKVCacheD512)):
+        q_d = rng.standard_normal((2, h_q, head_dim)).astype(np.float32)
+        q_d /= np.linalg.norm(q_d, axis=-1, keepdims=True)
+        k_pre_np = rng.standard_normal((h_kv, l_pre, head_dim)).astype(np.float32) * 0.25
+        for h in range(h_kv):
+            k_pre_np[h, 240, :] += 14.0 * q_d[1, h * (h_q // h_kv)]
+        if cls is ks.SketchKVCacheD512:
+            c = cls(n_kv_heads=h_kv, batch_size=2, chunk_step=64, k_total=512, n_sinks=16, n_local=128, cal_tokens=256)
+        else:
+            c = cls(
+                n_kv_heads=h_kv, head_dim=256, batch_size=2, chunk_step=64, k_total=512, n_sinks=16, n_local=128, cal_tokens=256
+            )
+        c.attach_shared_prefix(mx.array(k_pre_np, dtype=mx.bfloat16), store_fp16_keys=True)
+        k_32 = mx.array(rng.standard_normal((h_kv, 32, head_dim)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+        k_100 = mx.array(rng.standard_normal((h_kv, 100, head_dim)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+        if cls is ks.SketchKVCacheD512:
+            c.append_slot_mx(0, k_32)
+            c._flush_staging_slot(0)
+        else:
+            c.append_prefill_mx(k_32, slot=0)
+        c.append_slot_mx(1, k_100)
+        assert bool(c.slot_calibrated[0]) and not bool(c.slot_calibrated[1])
+        assert c.capacity == 64 and int(c.slot_lengths[1]) == l_pre + 100 > l_pre + c.capacity
+        surv = np.asarray(c.shortlist(mx.array(q_d, dtype=mx.bfloat16), k_total=512))
+        assert surv.shape == (2, h_kv, 512)
+        assert not bool(c.slot_calibrated[1]), f"D={head_dim} GPU flushed staged slot inside n_local!"
+        for h in range(h_kv):
+            assert 240 in set(surv[1, h].tolist())
+            assert (l_pre + 99) in set(surv[1, h].tolist())
+
+    # 2. P1-3 on live GPU: calibrated B=2 append_batch_mx with (1, t_len) and (2, t_len + 4) positions + atomic failure
+    cb = ks.SketchKVCache(n_kv_heads=h_kv, head_dim=256, batch_size=2, chunk_step=64, cal_tokens=32)
+    cb.append_batch_mx(mx.array(rng.standard_normal((2, h_kv, 40, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16))
+    k_step = mx.array(rng.standard_normal((2, h_kv, 4, 256)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    cb.append_batch_mx(k_step, positions=mx.array([[500, 501, 502, 503]], dtype=mx.int32))
+    cb.append_batch_mx(
+        k_step,
+        positions=mx.array([[600, 601, 602, 603, 7, 8, 9, 10], [700, 701, 702, 703, 1, 2, 3, 4]], dtype=mx.int32),
+    )
+    assert np.array_equal(cb._positions_np[0, 40:48], np.array([500, 501, 502, 503, 600, 601, 602, 603], dtype=np.uint32))
+    assert np.array_equal(cb._positions_np[1, 40:48], np.array([500, 501, 502, 503, 700, 701, 702, 703], dtype=np.uint32))
+    mx.eval(cb._keys_u64)  # guard: allow-eval
+    keys_snap = np.asarray(cb._keys_u64).copy()
+    lens_snap = cb.slot_lengths.copy()
+    with pytest.raises(ValueError, match="non-negative"):
+        cb.append_batch_mx(k_step, positions=mx.array([[-5, 1, 2, 3]], dtype=mx.int32))
+    assert np.array_equal(cb.slot_lengths, lens_snap) and np.array_equal(np.asarray(cb._keys_u64), keys_snap)
+
+    # 3. P2-5 single-batch hist11_exact_shortlist_defl240 positions length & dtype validation
+    q1 = mx.zeros((h_q, 256), dtype=mx.bfloat16)
+    mu1 = mx.zeros((h_kv, 256), dtype=mx.float32)  # guard: allow-fp32
+    sh1 = mx.ones((h_kv,), dtype=mx.float32)  # guard: allow-fp32
+    reff1 = mx.zeros((h_kv, 240, 256), dtype=mx.float16)
+    ku1 = mx.zeros((h_kv, 600, 4), dtype=mx.uint64)
+    with pytest.raises(TypeError):
+        ks.hist11_exact_shortlist_defl240(
+            q1, mu1, mu1, sh1, reff1, mu1, ku1, seq_len=600, k_total=512, n_sinks=16, n_local=128,
+            positions=mx.ones((456,), dtype=mx.bool_),
+        )
+    with pytest.raises(ValueError, match="mid_len"):
+        ks.hist11_exact_shortlist_defl240(
+            q1, mu1, mu1, sh1, reff1, mu1, ku1, seq_len=600, k_total=512, n_sinks=16, n_local=128,
+            positions=mx.arange(100, dtype=mx.uint32),
+        )
