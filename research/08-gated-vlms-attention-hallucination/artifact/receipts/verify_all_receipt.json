@@ -1,0 +1,16 @@
+{
+  "verifier": "verify_all.py",
+  "numpy_version": "2.3.5",
+  "theorem1_numpy_monte_carlo": {
+    "n_tv_trials": 15000,
+    "max_tv_violation": 3.3306690738754696e-16,
+    "max_tv_ratio_observed": 1.0,
+    "n_tightness_grid_points": 49,
+    "worst_tightness_gap": 4.440892098500626e-16,
+    "n_gated_output_trials": 2000,
+    "max_gated_output_violation": -0.14917873850590305,
+    "max_gated_output_ratio_observed": 0.290718,
+    "passed": true
+  },
+  "all_passed": true
+}

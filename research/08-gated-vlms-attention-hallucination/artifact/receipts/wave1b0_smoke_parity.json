@@ -1,0 +1,876 @@
+{
+  "gate": "wave1b0_smoke_parity",
+  "n_smoke_pages": 2,
+  "all_passed": true,
+  "models": {
+    "U1_lightonocr2": {
+      "model_key": "U1_lightonocr2",
+      "group": "ungated",
+      "family": "mistral3_qwen3",
+      "split": "wave1b0_smoke",
+      "n_pages": 2,
+      "load_s": 0.346,
+      "mean_s_per_page": 22.2179,
+      "total_infer_s": 44.436,
+      "any_p_vis_overflow": false,
+      "arch": {
+        "model_type": "mistral3",
+        "text_model_type": "qwen3",
+        "n_total_layers": 28,
+        "n_tracked_full_attn_layers": 28,
+        "tracked_layer_indices": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27
+        ],
+        "attn_output_gate_config": null,
+        "q_proj_is_doubled": false,
+        "is_gated": false,
+        "image_token_id": 151655
+      },
+      "lock_telemetry": {
+        "label": "paper08_wave1b0_smoke_U1_lightonocr2",
+        "lock_path": "/tmp/m5_gpu_validation.lock",
+        "wait_s": 0.0,
+        "free_mem_gib_start": 17.819,
+        "min_free_mem_gib": 8.0,
+        "swap_start_mib": 726.62,
+        "swap_end_mib": 726.62,
+        "swap_delta_mib": 0.0,
+        "free_mem_gib_end": 15.214,
+        "peak_phys_footprint_gb": 9.9874,
+        "mlx_peak_memory_gb": 8.1273
+      },
+      "parity_check": {
+        "enabled": true,
+        "all_exact": true,
+        "max_abs_logprob_diff": 0.0,
+        "pages": [
+          {
+            "item_id": "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof",
+            "n_tokens_hooked": 1025,
+            "n_tokens_unhooked": 1025,
+            "t_attn": 1025,
+            "n_vis": 2310,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 30.6129,
+            "wall_s_unhooked": 15.8767
+          },
+          {
+            "item_id": "old_scans:old_scans/75.pdf",
+            "n_tokens_hooked": 427,
+            "n_tokens_unhooked": 427,
+            "t_attn": 427,
+            "n_vis": 2310,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 13.8229,
+            "wall_s_unhooked": 7.9561
+          }
+        ]
+      },
+      "smoke_ocr_scores": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": 0.686809,
+        "old_scans:old_scans/75.pdf": 0.666667
+      },
+      "smoke_attn_snapshot": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": {
+          "alpha_vis_raw_mean": 0.191726,
+          "top4_vis_sink": 0.007308,
+          "a_pre_mean": 0.387995,
+          "lookback_mean": 0.352912,
+          "gate_mean": null,
+          "mwm": 6.457031
+        },
+        "old_scans:old_scans/75.pdf": {
+          "alpha_vis_raw_mean": 0.237454,
+          "top4_vis_sink": 0.010636,
+          "a_pre_mean": 0.382162,
+          "lookback_mean": 0.419836,
+          "gate_mean": null,
+          "mwm": 7.261719
+        }
+      },
+      "gate_passed": true
+    },
+    "U2_glm_ocr": {
+      "model_key": "U2_glm_ocr",
+      "group": "ungated",
+      "family": "glm_ocr",
+      "split": "wave1b0_smoke",
+      "n_pages": 2,
+      "load_s": 0.479,
+      "mean_s_per_page": 14.5997,
+      "total_infer_s": 29.199,
+      "any_p_vis_overflow": false,
+      "arch": {
+        "model_type": "glm_ocr",
+        "text_model_type": "glm_ocr_text",
+        "n_total_layers": 16,
+        "n_tracked_full_attn_layers": 16,
+        "tracked_layer_indices": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "attn_output_gate_config": null,
+        "q_proj_is_doubled": false,
+        "is_gated": false,
+        "image_token_id": 59280
+      },
+      "lock_telemetry": {
+        "label": "paper08_wave1b0_smoke_U2_glm_ocr",
+        "lock_path": "/tmp/m5_gpu_validation.lock",
+        "wait_s": 0.0,
+        "free_mem_gib_start": 17.792,
+        "min_free_mem_gib": 8.0,
+        "swap_start_mib": 726.62,
+        "swap_end_mib": 726.62,
+        "swap_delta_mib": 0.0,
+        "free_mem_gib_end": 15.239,
+        "peak_phys_footprint_gb": 8.5747,
+        "mlx_peak_memory_gb": 3.1119
+      },
+      "parity_check": {
+        "enabled": true,
+        "all_exact": true,
+        "max_abs_logprob_diff": 0.0,
+        "pages": [
+          {
+            "item_id": "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof",
+            "n_tokens_hooked": 1025,
+            "n_tokens_unhooked": 1025,
+            "t_attn": 1025,
+            "n_vis": 2255,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 20.9774,
+            "wall_s_unhooked": 13.4447
+          },
+          {
+            "item_id": "old_scans:old_scans/75.pdf",
+            "n_tokens_hooked": 358,
+            "n_tokens_unhooked": 358,
+            "t_attn": 358,
+            "n_vis": 2255,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 8.222,
+            "wall_s_unhooked": 5.632
+          }
+        ]
+      },
+      "smoke_ocr_scores": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": 0.677398,
+        "old_scans:old_scans/75.pdf": 0.666667
+      },
+      "smoke_attn_snapshot": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": {
+          "alpha_vis_raw_mean": 0.157343,
+          "top4_vis_sink": 0.003736,
+          "a_pre_mean": 0.324537,
+          "lookback_mean": 0.228344,
+          "gate_mean": null,
+          "mwm": 6.722656
+        },
+        "old_scans:old_scans/75.pdf": {
+          "alpha_vis_raw_mean": 0.213642,
+          "top4_vis_sink": 0.006704,
+          "a_pre_mean": 0.332629,
+          "lookback_mean": 0.320039,
+          "gate_mean": null,
+          "mwm": 9.703125
+        }
+      },
+      "gate_passed": true
+    },
+    "U3_gemma4_e2b": {
+      "model_key": "U3_gemma4_e2b",
+      "group": "ungated",
+      "family": "gemma4",
+      "split": "wave1b0_smoke",
+      "n_pages": 2,
+      "load_s": 1.588,
+      "mean_s_per_page": 15.5741,
+      "total_infer_s": 31.148,
+      "any_p_vis_overflow": false,
+      "arch": {
+        "model_type": "gemma4",
+        "text_model_type": "gemma4_text",
+        "n_total_layers": 35,
+        "n_tracked_full_attn_layers": 7,
+        "tracked_layer_indices": [
+          4,
+          9,
+          14,
+          19,
+          24,
+          29,
+          34
+        ],
+        "attn_output_gate_config": null,
+        "q_proj_is_doubled": false,
+        "is_gated": false,
+        "image_token_id": 258880
+      },
+      "lock_telemetry": {
+        "label": "paper08_wave1b0_smoke_U3_gemma4_e2b",
+        "lock_path": "/tmp/m5_gpu_validation.lock",
+        "wait_s": 0.0,
+        "free_mem_gib_start": 17.913,
+        "min_free_mem_gib": 8.0,
+        "swap_start_mib": 726.62,
+        "swap_end_mib": 726.62,
+        "swap_delta_mib": 0.0,
+        "free_mem_gib_end": 14.53,
+        "peak_phys_footprint_gb": 8.9477,
+        "mlx_peak_memory_gb": 6.2361
+      },
+      "parity_check": {
+        "enabled": true,
+        "all_exact": true,
+        "max_abs_logprob_diff": 0.0,
+        "pages": [
+          {
+            "item_id": "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof",
+            "n_tokens_hooked": 1025,
+            "n_tokens_unhooked": 1025,
+            "t_attn": 1025,
+            "n_vis": 1064,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 22.8143,
+            "wall_s_unhooked": 21.3332
+          },
+          {
+            "item_id": "old_scans:old_scans/75.pdf",
+            "n_tokens_hooked": 338,
+            "n_tokens_unhooked": 338,
+            "t_attn": 338,
+            "n_vis": 1064,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 8.3339,
+            "wall_s_unhooked": 7.756
+          }
+        ]
+      },
+      "smoke_ocr_scores": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": 0.53632,
+        "old_scans:old_scans/75.pdf": 0.5
+      },
+      "smoke_attn_snapshot": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": {
+          "alpha_vis_raw_mean": 0.412104,
+          "top4_vis_sink": 0.023267,
+          "a_pre_mean": 0.168176,
+          "lookback_mean": 0.499661,
+          "gate_mean": null,
+          "mwm": 2.789062
+        },
+        "old_scans:old_scans/75.pdf": {
+          "alpha_vis_raw_mean": 0.58039,
+          "top4_vis_sink": 0.031218,
+          "a_pre_mean": 0.176824,
+          "lookback_mean": 0.709845,
+          "gate_mean": null,
+          "mwm": 5.848633
+        }
+      },
+      "gate_passed": true
+    },
+    "U4_qwen3_vl_4b": {
+      "model_key": "U4_qwen3_vl_4b",
+      "group": "ungated",
+      "family": "qwen3_vl",
+      "split": "wave1b0_smoke",
+      "n_pages": 2,
+      "load_s": 0.702,
+      "mean_s_per_page": 29.2048,
+      "total_infer_s": 58.41,
+      "any_p_vis_overflow": false,
+      "arch": {
+        "model_type": "qwen3_vl",
+        "text_model_type": "qwen3_vl_text",
+        "n_total_layers": 36,
+        "n_tracked_full_attn_layers": 36,
+        "tracked_layer_indices": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          34,
+          35
+        ],
+        "attn_output_gate_config": null,
+        "q_proj_is_doubled": false,
+        "is_gated": false,
+        "image_token_id": 151655
+      },
+      "lock_telemetry": {
+        "label": "paper08_wave1b0_smoke_U4_qwen3_vl_4b",
+        "lock_path": "/tmp/m5_gpu_validation.lock",
+        "wait_s": 0.0,
+        "free_mem_gib_start": 19.704,
+        "min_free_mem_gib": 8.0,
+        "swap_start_mib": 726.62,
+        "swap_end_mib": 718.62,
+        "swap_delta_mib": -8.0,
+        "free_mem_gib_end": 16.556,
+        "peak_phys_footprint_gb": 5.9046,
+        "mlx_peak_memory_gb": 4.0188
+      },
+      "parity_check": {
+        "enabled": true,
+        "all_exact": true,
+        "max_abs_logprob_diff": 0.0,
+        "pages": [
+          {
+            "item_id": "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof",
+            "n_tokens_hooked": 1025,
+            "n_tokens_unhooked": 1025,
+            "t_attn": 1025,
+            "n_vis": 1728,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 40.835,
+            "wall_s_unhooked": 25.2919
+          },
+          {
+            "item_id": "old_scans:old_scans/75.pdf",
+            "n_tokens_hooked": 425,
+            "n_tokens_unhooked": 425,
+            "t_attn": 425,
+            "n_vis": 1728,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 17.5746,
+            "wall_s_unhooked": 11.4597
+          }
+        ]
+      },
+      "smoke_ocr_scores": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": 0.596801,
+        "old_scans:old_scans/75.pdf": 0.666667
+      },
+      "smoke_attn_snapshot": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": {
+          "alpha_vis_raw_mean": 0.223169,
+          "top4_vis_sink": 0.09355,
+          "a_pre_mean": 0.327184,
+          "lookback_mean": 0.376141,
+          "gate_mean": null,
+          "mwm": 6.640625
+        },
+        "old_scans:old_scans/75.pdf": {
+          "alpha_vis_raw_mean": 0.285937,
+          "top4_vis_sink": 0.109326,
+          "a_pre_mean": 0.313583,
+          "lookback_mean": 0.448714,
+          "gate_mean": null,
+          "mwm": 10.273438
+        }
+      },
+      "gate_passed": true
+    },
+    "G1_ovisocr3_x4v": {
+      "model_key": "G1_ovisocr3_x4v",
+      "group": "gated",
+      "family": "qwen3_5",
+      "split": "wave1b0_smoke",
+      "n_pages": 2,
+      "load_s": 0.609,
+      "mean_s_per_page": 6.4483,
+      "total_infer_s": 12.897,
+      "any_p_vis_overflow": false,
+      "arch": {
+        "model_type": "qwen3_5",
+        "text_model_type": "qwen3_5_text",
+        "n_total_layers": 24,
+        "n_tracked_full_attn_layers": 6,
+        "tracked_layer_indices": [
+          3,
+          7,
+          11,
+          15,
+          19,
+          23
+        ],
+        "attn_output_gate_config": true,
+        "q_proj_is_doubled": true,
+        "is_gated": true,
+        "image_token_id": 248056
+      },
+      "lock_telemetry": {
+        "label": "paper08_wave1b0_smoke_G1_ovisocr3_x4v",
+        "lock_path": "/tmp/m5_gpu_validation.lock",
+        "wait_s": 0.0,
+        "free_mem_gib_start": 19.496,
+        "min_free_mem_gib": 8.0,
+        "swap_start_mib": 726.62,
+        "swap_end_mib": 726.62,
+        "swap_delta_mib": 0.0,
+        "free_mem_gib_end": 18.286,
+        "peak_phys_footprint_gb": 4.1126,
+        "mlx_peak_memory_gb": 2.0245
+      },
+      "parity_check": {
+        "enabled": true,
+        "all_exact": true,
+        "max_abs_logprob_diff": 0.0,
+        "pages": [
+          {
+            "item_id": "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof",
+            "n_tokens_hooked": 1025,
+            "n_tokens_unhooked": 1025,
+            "t_attn": 1025,
+            "n_vis": 1728,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 8.8403,
+            "wall_s_unhooked": 7.4402
+          },
+          {
+            "item_id": "old_scans:old_scans/75.pdf",
+            "n_tokens_hooked": 434,
+            "n_tokens_unhooked": 434,
+            "t_attn": 434,
+            "n_vis": 1728,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 4.0564,
+            "wall_s_unhooked": 3.4987
+          }
+        ]
+      },
+      "smoke_ocr_scores": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": 0.661458,
+        "old_scans:old_scans/75.pdf": 0.666667
+      },
+      "smoke_attn_snapshot": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": {
+          "alpha_vis_raw_mean": 0.503524,
+          "top4_vis_sink": 0.01125,
+          "a_pre_mean": 0.065921,
+          "lookback_mean": 0.557651,
+          "gate_mean": 0.216198,
+          "mwm": 8.363281
+        },
+        "old_scans:old_scans/75.pdf": {
+          "alpha_vis_raw_mean": 0.604783,
+          "top4_vis_sink": 0.014723,
+          "a_pre_mean": 0.079143,
+          "lookback_mean": 0.6855,
+          "gate_mean": 0.241463,
+          "mwm": 8.777344
+        }
+      },
+      "gate_passed": true
+    },
+    "G1_ovisocr3_bf16": {
+      "model_key": "G1_ovisocr3_bf16",
+      "group": "gated",
+      "family": "qwen3_5",
+      "split": "wave1b0_smoke",
+      "n_pages": 2,
+      "load_s": 0.661,
+      "mean_s_per_page": 11.4454,
+      "total_infer_s": 22.891,
+      "any_p_vis_overflow": false,
+      "arch": {
+        "model_type": "qwen3_5",
+        "text_model_type": "qwen3_5_text",
+        "n_total_layers": 24,
+        "n_tracked_full_attn_layers": 6,
+        "tracked_layer_indices": [
+          3,
+          7,
+          11,
+          15,
+          19,
+          23
+        ],
+        "attn_output_gate_config": true,
+        "q_proj_is_doubled": true,
+        "is_gated": true,
+        "image_token_id": 248056
+      },
+      "lock_telemetry": {
+        "label": "paper08_wave1b0_smoke_G1_ovisocr3_bf16",
+        "lock_path": "/tmp/m5_gpu_validation.lock",
+        "wait_s": 0.0,
+        "free_mem_gib_start": 19.483,
+        "min_free_mem_gib": 8.0,
+        "swap_start_mib": 726.62,
+        "swap_end_mib": 726.62,
+        "swap_delta_mib": 0.0,
+        "free_mem_gib_end": 17.699,
+        "peak_phys_footprint_gb": 4.7746,
+        "mlx_peak_memory_gb": 2.8329
+      },
+      "parity_check": {
+        "enabled": true,
+        "all_exact": true,
+        "max_abs_logprob_diff": 0.0,
+        "pages": [
+          {
+            "item_id": "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof",
+            "n_tokens_hooked": 1025,
+            "n_tokens_unhooked": 1025,
+            "t_attn": 1025,
+            "n_vis": 1728,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 15.8684,
+            "wall_s_unhooked": 14.4672
+          },
+          {
+            "item_id": "old_scans:old_scans/75.pdf",
+            "n_tokens_hooked": 434,
+            "n_tokens_unhooked": 434,
+            "t_attn": 434,
+            "n_vis": 1728,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 7.0224,
+            "wall_s_unhooked": 6.4792
+          }
+        ]
+      },
+      "smoke_ocr_scores": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": 0.66199,
+        "old_scans:old_scans/75.pdf": 0.666667
+      },
+      "smoke_attn_snapshot": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": {
+          "alpha_vis_raw_mean": 0.5088,
+          "top4_vis_sink": 0.011494,
+          "a_pre_mean": 0.067025,
+          "lookback_mean": 0.565544,
+          "gate_mean": 0.214787,
+          "mwm": 8.444336
+        },
+        "old_scans:old_scans/75.pdf": {
+          "alpha_vis_raw_mean": 0.606468,
+          "top4_vis_sink": 0.014797,
+          "a_pre_mean": 0.08272,
+          "lookback_mean": 0.68997,
+          "gate_mean": 0.240431,
+          "mwm": 8.818359
+        }
+      },
+      "gate_passed": true
+    },
+    "G2_lightonocr3_4b": {
+      "model_key": "G2_lightonocr3_4b",
+      "group": "gated",
+      "family": "qwen3_5",
+      "split": "wave1b0_smoke",
+      "n_pages": 2,
+      "load_s": 1.02,
+      "mean_s_per_page": 20.075,
+      "total_infer_s": 40.15,
+      "any_p_vis_overflow": false,
+      "arch": {
+        "model_type": "qwen3_5",
+        "text_model_type": "qwen3_5_text",
+        "n_total_layers": 32,
+        "n_tracked_full_attn_layers": 8,
+        "tracked_layer_indices": [
+          3,
+          7,
+          11,
+          15,
+          19,
+          23,
+          27,
+          31
+        ],
+        "attn_output_gate_config": true,
+        "q_proj_is_doubled": true,
+        "is_gated": true,
+        "image_token_id": 248056
+      },
+      "lock_telemetry": {
+        "label": "paper08_wave1b0_smoke_G2_lightonocr3_4b",
+        "lock_path": "/tmp/m5_gpu_validation.lock",
+        "wait_s": 0.0,
+        "free_mem_gib_start": 19.253,
+        "min_free_mem_gib": 8.0,
+        "swap_start_mib": 702.62,
+        "swap_end_mib": 702.62,
+        "swap_delta_mib": 0.0,
+        "free_mem_gib_end": 15.952,
+        "peak_phys_footprint_gb": 6.5993,
+        "mlx_peak_memory_gb": 4.5374
+      },
+      "parity_check": {
+        "enabled": true,
+        "all_exact": true,
+        "max_abs_logprob_diff": 0.0,
+        "pages": [
+          {
+            "item_id": "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof",
+            "n_tokens_hooked": 1025,
+            "n_tokens_unhooked": 1025,
+            "t_attn": 1025,
+            "n_vis": 1728,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 27.5081,
+            "wall_s_unhooked": 24.191
+          },
+          {
+            "item_id": "old_scans:old_scans/75.pdf",
+            "n_tokens_hooked": 433,
+            "n_tokens_unhooked": 433,
+            "t_attn": 433,
+            "n_vis": 1728,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 12.6419,
+            "wall_s_unhooked": 11.3199
+          }
+        ]
+      },
+      "smoke_ocr_scores": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": 0.618434,
+        "old_scans:old_scans/75.pdf": 0.666667
+      },
+      "smoke_attn_snapshot": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": {
+          "alpha_vis_raw_mean": 0.490348,
+          "top4_vis_sink": 0.015894,
+          "a_pre_mean": 0.036842,
+          "lookback_mean": 0.517186,
+          "gate_mean": 0.266703,
+          "mwm": 7.9375
+        },
+        "old_scans:old_scans/75.pdf": {
+          "alpha_vis_raw_mean": 0.643399,
+          "top4_vis_sink": 0.02077,
+          "a_pre_mean": 0.036367,
+          "lookback_mean": 0.680229,
+          "gate_mean": 0.288296,
+          "mwm": 6.789062
+        }
+      },
+      "gate_passed": true
+    },
+    "G3_xiaomi_ocr0": {
+      "model_key": "G3_xiaomi_ocr0",
+      "group": "gated",
+      "family": "qwen3_5",
+      "split": "wave1b0_smoke",
+      "n_pages": 2,
+      "load_s": 0.85,
+      "mean_s_per_page": 11.4074,
+      "total_infer_s": 22.815,
+      "any_p_vis_overflow": false,
+      "arch": {
+        "model_type": "qwen3_5",
+        "text_model_type": "qwen3_5_text",
+        "n_total_layers": 24,
+        "n_tracked_full_attn_layers": 6,
+        "tracked_layer_indices": [
+          3,
+          7,
+          11,
+          15,
+          19,
+          23
+        ],
+        "attn_output_gate_config": true,
+        "q_proj_is_doubled": true,
+        "is_gated": true,
+        "image_token_id": 248056
+      },
+      "lock_telemetry": {
+        "label": "paper08_wave1b0_smoke_G3_xiaomi_ocr0",
+        "lock_path": "/tmp/m5_gpu_validation.lock",
+        "wait_s": 0.0,
+        "free_mem_gib_start": 19.491,
+        "min_free_mem_gib": 8.0,
+        "swap_start_mib": 726.62,
+        "swap_end_mib": 726.62,
+        "swap_delta_mib": 0.0,
+        "free_mem_gib_end": 17.714,
+        "peak_phys_footprint_gb": 4.9656,
+        "mlx_peak_memory_gb": 2.8742
+      },
+      "parity_check": {
+        "enabled": true,
+        "all_exact": true,
+        "max_abs_logprob_diff": 0.0,
+        "pages": [
+          {
+            "item_id": "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof",
+            "n_tokens_hooked": 1025,
+            "n_tokens_unhooked": 1025,
+            "t_attn": 1025,
+            "n_vis": 1728,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 15.7857,
+            "wall_s_unhooked": 14.4386
+          },
+          {
+            "item_id": "old_scans:old_scans/75.pdf",
+            "n_tokens_hooked": 435,
+            "n_tokens_unhooked": 435,
+            "t_attn": 435,
+            "n_vis": 1728,
+            "token_ids_exact": true,
+            "text_exact": true,
+            "max_abs_logprob_diff": 0.0,
+            "p_vis_overflow": false,
+            "wall_s_hooked": 7.0291,
+            "wall_s_unhooked": 6.4545
+          }
+        ]
+      },
+      "smoke_ocr_scores": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": 0.580347,
+        "old_scans:old_scans/75.pdf": 0.666667
+      },
+      "smoke_attn_snapshot": {
+        "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": {
+          "alpha_vis_raw_mean": 0.540637,
+          "top4_vis_sink": 0.013678,
+          "a_pre_mean": 0.088559,
+          "lookback_mean": 0.603976,
+          "gate_mean": 0.228134,
+          "mwm": 6.320312
+        },
+        "old_scans:old_scans/75.pdf": {
+          "alpha_vis_raw_mean": 0.658398,
+          "top4_vis_sink": 0.01663,
+          "a_pre_mean": 0.100035,
+          "lookback_mean": 0.749955,
+          "gate_mean": 0.248249,
+          "mwm": 6.859375
+        }
+      },
+      "gate_passed": true
+    }
+  },
+  "quant_check_g1_x4v_vs_bf16": {
+    "puredocbench_en:real:01_academic/02_thesis/thesis_022_PhD_Math_proof": {
+      "score_x4v": 0.661458,
+      "score_bf16": 0.66199,
+      "abs_score_diff": 0.000532,
+      "top4_sink_x4v": 0.01125,
+      "top4_sink_bf16": 0.011494,
+      "alpha_vis_x4v": 0.503524,
+      "alpha_vis_bf16": 0.5088
+    },
+    "old_scans:old_scans/75.pdf": {
+      "score_x4v": 0.666667,
+      "score_bf16": 0.666667,
+      "abs_score_diff": 0.0,
+      "top4_sink_x4v": 0.014723,
+      "top4_sink_bf16": 0.014797,
+      "alpha_vis_x4v": 0.604783,
+      "alpha_vis_bf16": 0.606468
+    }
+  }
+}
