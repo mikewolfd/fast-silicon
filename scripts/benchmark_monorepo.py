@@ -249,28 +249,10 @@ _SPEC_BY_NAME: dict[str, PackageSpec] = {spec.name: spec for spec in DEFAULT_PAC
 
 @contextmanager
 def _hw_lock() -> Iterator[None]:
-    if os.environ.get("M4_GPU_LOCK_HELD") == "1":
-        yield
-        return
-    import fcntl
+    from fast_shared.bench import gpu_validation_lock
 
-    fd = os.open(_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        prev = os.environ.get("M4_GPU_LOCK_HELD")
-        os.environ["M4_GPU_LOCK_HELD"] = "1"
-        try:
-            yield
-        finally:
-            if prev is None:
-                os.environ.pop("M4_GPU_LOCK_HELD", None)
-            else:
-                os.environ["M4_GPU_LOCK_HELD"] = prev
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+    with gpu_validation_lock(lock_path=_LOCK_PATH, label="benchmark_monorepo"):
+        yield
 
 
 def select_specs(raw_packages: str) -> list[PackageSpec]:

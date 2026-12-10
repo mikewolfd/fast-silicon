@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 import statistics
 from typing import Any, Mapping, Sequence
+import warnings
 
 from .hub_loader import (
     load_banking77,
@@ -932,6 +933,16 @@ def build_hardest_manifest(
     med_ds: dict[str, Any] = {}
     lc_ds: dict[str, Any] = {}
     gov_ocr_ds: dict[str, Any] = {}
+    skipped_missing_datasets: list[dict[str, str]] = []
+
+    def _record_missing_dataset(ds_name: str, exc: Exception) -> None:
+        reason = f"{type(exc).__name__}: {exc}"
+        warnings.warn(
+            f"Skipping optional dataset {ds_name!r} while building hardest manifest: {reason}",
+            UserWarning,
+            stacklevel=2,
+        )
+        skipped_missing_datasets.append({"dataset": ds_name, "reason": reason})
 
     def _store_list(
         ds_name: str,
@@ -1157,8 +1168,8 @@ def build_hardest_manifest(
             },
         }
         lc_ds["longembed_passkey"] = std_ds["longembed_passkey"]
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_missing_dataset("longembed_passkey", exc)
 
     # --- Cat 1D: LongEmbed 2wikimqa (real multi-hop 4K-32K long-document retrieval) ---
     try:
@@ -1217,8 +1228,8 @@ def build_hardest_manifest(
                 },
             }
             lc_ds["longembed_2wikimqa"] = std_ds["longembed_2wikimqa"]
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_missing_dataset("longembed_2wikimqa", exc)
 
     # --- Cat 2: Decision Models (standard only; omitted from text-2m) ---
     rt_items = load_ragtruth(tier="tier1", **kw)
@@ -1346,8 +1357,8 @@ def build_hardest_manifest(
                 std_max_per_stratum=1,
                 med_max_per_stratum=1,
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_missing_dataset("banking77", exc)
 
     # --- Cat 3: General Chat, Instruction Following & Reasoning (batch-amortized waves for max accuracy/min) ---
     ifb_items = load_ifbench_test(tier="tier1", **kw)
@@ -1553,8 +1564,8 @@ def build_hardest_manifest(
             ife_rows.append({"id": iid, "rank_score": rs, "meta_score": round(meta_s, 4), **estats})
         if ife_rows:
             _store_list("ifeval", ife_rows, std_k=12, t2m_k=None, med_k=4)
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_missing_dataset("ifeval", exc)
 
     try:
         lbr_items = load_livebench_reasoning(tier="tier2", **kw)
@@ -1567,8 +1578,8 @@ def build_hardest_manifest(
             lbr_rows.append({"id": iid, "task": task, "rank_score": rs, "meta_score": round(meta_s, 4), **estats})
         if lbr_rows:
             _store_list("livebench_reasoning", lbr_rows, std_k=10, t2m_k=None, med_k=4, stratum_key="task", std_max_per_stratum=4, med_max_per_stratum=2)
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_missing_dataset("livebench_reasoning", exc)
 
     # --- Cat 6: Cross-LLM Long-Context (8K/16K NoLiMa + MQAR from configs/qwen4-rung2-inputs.json) ---
     q4_r2_path = repo_root / "configs" / DEFAULT_QWEN4_RUNG2_FILENAME
@@ -1872,8 +1883,8 @@ def build_hardest_manifest(
                 "item_ids": [r["id"] for r in gov_dl_pick],
                 "stats": _summarize_selection(dl_rows, gov_dl_pick),
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_missing_dataset("doclaynet_gov", exc)
 
     try:
         pdb_lg_items = load_puredocbench_legal_gov(track="clean", **kw)
@@ -1902,8 +1913,8 @@ def build_hardest_manifest(
                 "item_ids": [r["id"] for r in gov_pdb_pick],
                 "stats": _summarize_selection(pdb_lg_rows, gov_pdb_pick),
             }
-    except Exception:
-        pass
+    except Exception as exc:
+        _record_missing_dataset("puredocbench_legal_gov", exc)
 
     # Assemble dedicated `gov-ocr` (68p) and `gov-ocr-fast` (18p) profiles across all public Gov OCR, Layout & KIE suites
     if "us_gov_ocr" in ocr_hard_full_ds:
@@ -1956,6 +1967,7 @@ def build_hardest_manifest(
         "source_lockfile_sha256": str(lock_sha),
         "ocr_hard_slice_source": ocr_slice_meta,
         "empirical_receipt_files_mined": files_mined,
+        "skipped_missing_datasets": skipped_missing_datasets,
         "selection_policy": (
             "Per-model empirical+metadata ranking maximizing accuracy-signal per minute: "
             "1.35*(1-max_pkg_mean) + 1.80*within_pkg_std + 0.45*(1-overall_mean) + frontier_bonus + 0.30*meta "

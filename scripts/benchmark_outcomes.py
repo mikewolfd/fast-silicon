@@ -6027,8 +6027,7 @@ def _spawn_isolated_worker(
         pkg_name,
         "--worker-label",
         label,
-        "--worker-extra-flags",
-        extra_flags,
+        f"--worker-extra-flags={extra_flags}",
         "--tier",
         args.tier,
     ]

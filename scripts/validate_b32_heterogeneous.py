@@ -24,7 +24,14 @@ from typing import Any
 
 import numpy as np
 
-DEFAULT_FIXTURE_PATH = Path(__file__).resolve().parents[1] / "configs" / "b32_heterogeneous_docs_32.json"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_FAST_SHARED_SRC = _REPO_ROOT / "packages" / "fast-shared" / "src"
+if _FAST_SHARED_SRC.is_dir() and str(_FAST_SHARED_SRC) not in sys.path:
+    sys.path.insert(0, str(_FAST_SHARED_SRC))
+
+from fast_shared.outcome_eval.parity import compute_per_file_kl, compute_shared_prefix_hit_rate
+
+DEFAULT_FIXTURE_PATH = _REPO_ROOT / "configs" / "b32_heterogeneous_docs_32.json"
 
 
 def load_heterogeneous_fixture(path: str | Path = DEFAULT_FIXTURE_PATH) -> dict[str, Any]:
@@ -33,60 +40,6 @@ def load_heterogeneous_fixture(path: str | Path = DEFAULT_FIXTURE_PATH) -> dict[
     if not isinstance(docs, list) or len(docs) < 32:
         raise ValueError(f"Fixture must contain >= 32 documents, got {0 if not isinstance(docs, list) else len(docs)}")
     return data
-
-
-def compute_shared_prefix_hit_rate(token_seqs: Sequence[Sequence[int]], prompt_lens: Sequence[int]) -> dict[str, float]:
-    """Compute exact LCP token count and fraction of shared-prompt tokens reused across a batch."""
-    if len(token_seqs) < 2:
-        return {"lcp_tokens": 0.0, "mean_prompt_tokens": 0.0, "prefix_hit_rate": 0.0}
-    ref = token_seqs[0]
-    lim = min(len(s) for s in token_seqs)
-    lcp = 0
-    while lcp < lim and all(s[lcp] == ref[lcp] for s in token_seqs[1:]):
-        lcp += 1
-    mean_p = float(np.mean(np.asarray(prompt_lens, dtype=np.float64)))
-    hit_rate = float(min(lcp, mean_p) / max(1.0, mean_p))
-    return {
-        "lcp_tokens": float(lcp),
-        "mean_prompt_tokens": round(mean_p, 2),
-        "prefix_hit_rate": round(hit_rate, 6),
-    }
-
-
-def compute_per_file_kl(
-    logits_b1: Sequence[np.ndarray],
-    logits_batched: Sequence[np.ndarray],
-) -> dict[str, Any]:
-    """Compute per-file KL(P_b1 || P_batched), p95 KL, max KL, and greedy argmax invariance."""
-    if len(logits_b1) != len(logits_batched) or not logits_b1:
-        raise ValueError("logits_b1 and logits_batched must be non-empty and equal length")
-    per_file_kl: list[float] = []
-    greedy_matches = 0
-    for la, lb in zip(logits_b1, logits_batched):
-        a = np.asarray(la, dtype=np.float64).reshape(-1)
-        b = np.asarray(lb, dtype=np.float64).reshape(-1)
-        if a.shape != b.shape:
-            raise ValueError(f"Logit shape mismatch: {a.shape} vs {b.shape}")
-        a_shift = a - float(np.max(a))
-        b_shift = b - float(np.max(b))
-        pa = np.exp(a_shift)
-        pa /= float(np.sum(pa))
-        pb = np.exp(b_shift)
-        pb /= float(np.sum(pb))
-        kl = float(max(0.0, np.sum(pa * (np.log(np.clip(pa, 1e-12, 1.0)) - np.log(np.clip(pb, 1e-12, 1.0))))))
-        per_file_kl.append(kl)
-        if int(np.argmax(a)) == int(np.argmax(b)):
-            greedy_matches += 1
-    kl_arr = np.asarray(per_file_kl, dtype=np.float64)
-    return {
-        "n_files": len(per_file_kl),
-        "per_file_kl": [round(float(x), 8) for x in per_file_kl],
-        "mean_kl": round(float(np.mean(kl_arr)), 8),
-        "p95_kl": round(float(np.percentile(kl_arr, 95)), 8),
-        "max_kl": round(float(np.max(kl_arr)), 8),
-        "greedy_invariance": round(float(greedy_matches) / float(len(per_file_kl)), 6),
-        "greedy_matches": greedy_matches,
-    }
 
 
 def evaluate_template_prefix_hits(fixture: Mapping[str, Any]) -> dict[str, dict[str, float]]:

@@ -41,6 +41,7 @@ _MATH_SYMBOL_RE = re.compile(
     r"[=±×÷≤≥≠≈∞∑∏∫∂∇√∈∉⊂⊃∪∩→←⇒⇔∀∃αβγδεζηθλμνξπρστφχψωΓΔΘΛΞΠΣΦΨΩ^_\\]|"
     r"\b(?:sin|cos|tan|log|ln|exp|lim|sup|inf|min|max|arg|det|dim|ker)\b"
 )
+_UNDERSCORE_RULE_RE = re.compile(r"_{2,}")
 _CURRENCY_OR_NUM_RE = re.compile(
     r"(?:\$|USD|€|£)\s*\d[\d,]*(?:\.\d+)?|\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d+\.\d{2,}\b|\b\d+(?:\.\d+)?%"
 )
@@ -301,7 +302,7 @@ def _row_is_formula_like(row: Sequence[OCRLine]) -> bool:
     if not joined:
         return False
     mean_conf = float(np.mean([float(l.confidence) for l in row]))
-    math_hits = len(_MATH_SYMBOL_RE.findall(joined))
+    math_hits = len(_MATH_SYMBOL_RE.findall(_UNDERSCORE_RULE_RE.sub(" ", joined)))
     if math_hits >= 3:
         return True
     if math_hits >= 1 and mean_conf < 0.72:
@@ -757,7 +758,7 @@ def extract_escalation_regions(
 
     if vision_res.analysis is not None:
         reasons = set(vision_res.analysis.escalation_reasons)
-        if "low_vision_confidence" in reasons or "tiny_font_scan" in reasons:
+        if reasons & {"low_vision_confidence", "tiny_font_scan", "blank_fill_form", "dot_leader_toc"}:
             return [], False
 
     if not allow_multi_column and _detect_multi_column_prose(vision_res.lines):

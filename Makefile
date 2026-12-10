@@ -3,7 +3,7 @@ VENV ?= .venv
 PYTHON ?= $(shell if [ -x $(VENV)/bin/python ]; then echo $(VENV)/bin/python; else echo python3; fi)
 NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-embeddinggemma-2 packages/fast-gemma4 packages/fast-decision-models packages/fast-pplx
 
-.PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard test-cpu test-cpu-pausable test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check
+.PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard test-cpu test-cpu-pausable test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
 
 uv-sync:
 	$(UV) sync --extra dev
@@ -44,7 +44,7 @@ guard:
 		packages/fast-gemma4/src packages/fast-gemma4/tests packages/fast-gemma4/scripts \
 		packages/fast-gpt-oss/src packages/fast-gpt-oss/tests \
 		packages/fast-pplx/src packages/fast-pplx/tests packages/fast-pplx/scripts \
-		packages/fast-qwen3/src packages/fast-qwen3/tests packages/fast-qwen3/scripts \
+		packages/fast-qwen3/src packages/fast-qwen3/tests \
 		packages/fast-qwen4/src packages/fast-qwen4/tests \
 		packages/fast-ocr/src packages/fast-ocr/tests \
 		packages/fast-decision-models/src packages/fast-decision-models/tests packages/fast-decision-models/scripts \
@@ -77,7 +77,9 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_v23_track_b_cpu.py \
 		packages/fast-shared/tests/test_rd_winners_cpu.py \
 		packages/fast-shared/tests/test_bench_memory.py \
+		packages/fast-shared/tests/test_bench_substrate_w10_cpu.py \
 		packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
+		packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py \
 		packages/fast-shared/tests/test_tmm_cc_fusion_cpu.py \
 		packages/fast-shared/tests/test_maxsim_genrm_cpu.py \
 		packages/fast-shared/tests/test_metal_mpp_int8_cpu.py \
@@ -194,6 +196,8 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_forms_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_headers_packets_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_native_bypass_cpu.py \
+		packages/fast-ocr/tests/test_fast_ocr_2col_underscore_bypass_cpu.py \
+		packages/fast-ocr/tests/test_native_hf_pre_reflow_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_ovisocr3_default_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_reading_order_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_script_head_cpu.py \
@@ -241,6 +245,8 @@ test-cpu: hw-check
 		tests/test_fs_xzgh_b32_prefix_cal_ocr_cpu.py \
 		tests/test_benchmark_suites_cpu.py \
 		tests/test_benchmark_hardest_cpu.py \
+		tests/test_bench_lib_w10_cpu.py \
+		tests/test_dev_loop_cpu.py \
 		tests/test_bench_ocr9_tier2_cpu.py \
 		tests/test_leak_check_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \
@@ -260,8 +266,8 @@ test-cpu: hw-check
 	echo "==> [test-cpu 4/7] fast-pplx CPU"; \
 	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"; \
 	rc4=$$?; \
-	echo "==> [test-cpu 5/7] REAPO import isolation (no MLX)"; \
-	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py; \
+	echo "==> [test-cpu 5/7] REAPO & Showcase import isolation (no MLX)"; \
+	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py tests/test_showcase_cpu.py; \
 	rc5=$$?; \
 	echo "==> [test-cpu 6/7] fast-worker pure-stdlib CPU & import isolation"; \
 	$(PYTHON) -m pytest -v \
@@ -278,7 +284,7 @@ test-cpu: hw-check
 	echo "  group 2 (prefix_tree CPU): exit $$rc2"; \
 	echo "  group 3 (bge/emb2/gemma4 _cpu): exit $$rc3"; \
 	echo "  group 4 (fast-pplx CPU): exit $$rc4"; \
-	echo "  group 5 (REAPO import isolation): exit $$rc5"; \
+	echo "  group 5 (REAPO & Showcase no-MLX isolation): exit $$rc5"; \
 	echo "  group 6 (fast-worker CPU + import isolation): exit $$rc6"; \
 	if [ $$rc1a -ne 0 ] || [ $$rc1b -ne 0 ] || [ $$rc2 -ne 0 ] || [ $$rc3 -ne 0 ] || [ $$rc4 -ne 0 ] || [ $$rc5 -ne 0 ] || [ $$rc6 -ne 0 ]; then \
 		exit 1; \
@@ -335,6 +341,16 @@ bench-qwen4-hard:
 
 bench-qwen4-fast:
 	$(PYTHON) scripts/benchmark_hardest.py --profile qwen4-fast
+
+PKG ?= fast-qwen3
+DEV_ARGS ?=
+SHOWCASE_ARGS ?=
+
+bench-dev:
+	$(PYTHON) scripts/benchmark_hardest.py --dev-loop --packages $(PKG) $(DEV_ARGS)
+
+bench-showcase:
+	$(PYTHON) scripts/benchmark_hardest.py --showcase $(SHOWCASE_ARGS)
 
 sync:
 	$(PYTHON) scripts/sync_from_siblings.py

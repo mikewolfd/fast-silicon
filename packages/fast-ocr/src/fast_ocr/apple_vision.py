@@ -67,6 +67,12 @@ _MATH_SYMBOL_RE = re.compile(
     r"[=±×÷≤≥≠≈∞∑∏∫∂∇√∈∉⊂⊃∪∩→←⇒⇔∀∃αβγδεζηθλμνξπρστφχψωΓΔΘΛΞΠΣΦΨΩ^_\\]|"
     r"\b(?:sin|cos|tan|log|ln|exp|lim|sup|inf|min|max|arg|det|dim|ker)\b"
 )
+# Repeated underscores (`__`, `____`, `___________`) denote citation placeholders, horizontal divider
+# rules, fill-in form blanks, or code dunders rather than LaTeX math subscripts (single `_`).
+_UNDERSCORE_RULE_RE = re.compile(r"_{2,}")
+_FILL_IN_BLANK_RE = re.compile(r"_{3,}")
+_FORM_CHECKBOX_RE = re.compile(r"[☐□☑☒]")
+_DOT_LEADER_RE = re.compile(r"\.{4,}|(?:\.\s+){4,}")
 _ALGEBRAIC_EQ_RE = re.compile(
     r"(?<![A-Za-z0-9_/:?&])"
     r"(?:\([A-Za-z0-9+\-*/,\s]{1,10}\)[A-Za-z0-9']*|[A-Za-z]{1,2}[0-9']{0,2})"
@@ -917,11 +923,17 @@ def analyze_page_from_lines(
     operator_bands = 0
     display_equation_bands = 0
     total_math_hits = 0
+    total_fill_blanks = 0
+    checkbox_blank_bands = 0
+    standalone_rule_bands = 0
+    dot_leader_bands = 0
 
     def _accumulate_band(band: Sequence[OCRLine]) -> None:
         nonlocal formula_bands, equation_bands, operator_bands, display_equation_bands, total_math_hits
+        nonlocal total_fill_blanks, checkbox_blank_bands, standalone_rule_bands, dot_leader_bands
         band_txt = " ".join(c.text.strip() for c in band if c.text.strip())
-        m_hits = len(_MATH_SYMBOL_RE.findall(band_txt))
+        math_txt = _UNDERSCORE_RULE_RE.sub(" ", band_txt)
+        m_hits = len(_MATH_SYMBOL_RE.findall(math_txt))
         total_math_hits += m_hits
         if band_txt:
             b_conf = float(np.mean([float(c.confidence) for c in band]))
@@ -931,8 +943,21 @@ def analyze_page_from_lines(
             equation_bands += 1
         if len(_STANDALONE_OPERATOR_RE.findall(band_txt)) >= 2:
             operator_bands += 1
-        if _is_display_equation_band(band_txt):
+        if _is_display_equation_band(math_txt):
             display_equation_bands += 1
+        if band_txt:
+            fill_blanks = _FILL_IN_BLANK_RE.findall(band_txt)
+            if fill_blanks:
+                has_checkbox = bool(_FORM_CHECKBOX_RE.search(band_txt))
+                if has_checkbox:
+                    checkbox_blank_bands += 1
+                non_blank = _FILL_IN_BLANK_RE.sub("", band_txt).strip()
+                if any(ch.isalnum() for ch in non_blank):
+                    total_fill_blanks += len(fill_blanks)
+                elif not has_checkbox:
+                    standalone_rule_bands += 1
+            if _DOT_LEADER_RE.search(band_txt):
+                dot_leader_bands += 1
 
     if len(layout_lines) >= 6:
         # Count distinct horizontal bands that contain multiple horizontally separated detections
@@ -1007,6 +1032,14 @@ def analyze_page_from_lines(
         or (not native_text and display_equation_bands >= 2)
     ):
         reasons.append("formula_or_math")
+    if (
+        total_fill_blanks >= 3
+        or checkbox_blank_bands >= 2
+        or standalone_rule_bands >= 4
+    ):
+        reasons.append("blank_fill_form")
+    if dot_leader_bands >= 3:
+        reasons.append("dot_leader_toc")
     if (
         width > 0
         and height > 0

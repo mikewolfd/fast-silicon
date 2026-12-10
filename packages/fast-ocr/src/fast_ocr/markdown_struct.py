@@ -671,13 +671,55 @@ def _sanitize_lines_for_order(lines: Sequence[OCRLine]) -> list[OCRLine]:
     return sanitized
 
 
+def _row_separated_cell_count(row: Sequence[OCRLine]) -> int:
+    """Count horizontally separated cells (`x0 > prev.x1 + 0.015`) within one visual row."""
+    if len(row) <= 1:
+        return len(row)
+    ordered = sorted(row, key=lambda c: c.box.x0)
+    return (
+        sum(1 for idx in range(1, len(ordered)) if ordered[idx].box.x0 > ordered[idx - 1].box.x1 + 0.015) + 1
+    )
+
+
+def _peel_margin_three_cell_edge_rows(
+    items: Sequence[OCRLine],
+    med_h: float,
+) -> tuple[list[OCRLine], list[OCRLine], list[OCRLine]]:
+    """Peel intact 3+ cell top/bottom margin running header/footer rows before 2-column ordering.
+
+    Only peels `rows[0]` (`y1 <= 0.15`) and/or `rows[-1]` (`y0 >= 0.85`) when `>= 3` separated cells
+    sit in the running margin and all remaining interior rows have `< 3` separated cells (leaving
+    genuine 3-column body pages/tables completely untouched).
+    """
+    rows = _group_visual_rows(items, med_h)
+    if len(rows) < 4:
+        return [], list(items), []
+
+    peel_top = _row_separated_cell_count(rows[0]) >= 3 and max(ln.box.y1 for ln in rows[0]) <= 0.15
+    peel_bot = _row_separated_cell_count(rows[-1]) >= 3 and min(ln.box.y0 for ln in rows[-1]) >= 0.85
+    if not (peel_top or peel_bot):
+        return [], list(items), []
+
+    interior_start = 1 if peel_top else 0
+    interior_end = len(rows) - 1 if peel_bot else len(rows)
+    interior_rows = rows[interior_start:interior_end]
+    if not interior_rows or any(_row_separated_cell_count(r) >= 3 for r in interior_rows):
+        return [], list(items), []
+
+    top_row = sorted(rows[0], key=lambda c: c.box.x0) if peel_top else []
+    bot_row = sorted(rows[-1], key=lambda c: c.box.x0) if peel_bot else []
+    body = [ln for r in interior_rows for ln in r]
+    return top_row, body, bot_row
+
+
 def _band_delimited_two_column_order(items: Sequence[OCRLine], med_h: float) -> list[OCRLine] | None:
     """Order lines in two-column reading order within bands delimited by spanning blocks.
 
     Returns `None` when the region lacks a clean side-by-side two-column split or when
     center-crossing blocks overlap left and right rows (e.g. a 3-column middle column).
     """
-    ordered = sorted(items, key=lambda l: (l.box.y0, l.box.x0))
+    top_row, body_items, bot_row = _peel_margin_three_cell_edge_rows(items, med_h)
+    ordered = sorted(body_items, key=lambda l: (l.box.y0, l.box.x0))
     left: list[OCRLine] = []
     right: list[OCRLine] = []
     spanning: list[OCRLine] = []
@@ -738,7 +780,7 @@ def _band_delimited_two_column_order(items: Sequence[OCRLine], med_h: float) -> 
 
     if side_by_side_left < 3 or side_by_side_right < 3:
         return None
-    return result
+    return top_row + result + bot_row
 
 
 def _xy_cut_order(lines: Sequence[OCRLine], *, min_gutter: float = 0.03) -> list[OCRLine]:
@@ -750,6 +792,12 @@ def _xy_cut_order(lines: Sequence[OCRLine], *, min_gutter: float = 0.03) -> list
     med_h = float(np.median(heights)) if heights else 0.015
     if len(items) <= 2:
         return [ln for row in _group_visual_rows(items, med_h) for ln in row]
+
+    # 0. Peel intact 3+ cell top/bottom margin running header/footer rows before column splitting
+    #    so outer header/footer cells never split onto column tops or trip 2-col overlap guards.
+    top_row, body_items, bot_row = _peel_margin_three_cell_edge_rows(items, med_h)
+    if top_row or bot_row:
+        return top_row + _xy_cut_order(body_items, min_gutter=min_gutter) + bot_row
 
     # 1. Try strong full-height vertical gutter splitting left/right (and recursive 3+ column) blocks
     min_x = min(l.box.x0 for l in items)

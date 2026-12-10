@@ -1,0 +1,1691 @@
+{
+  "schema_version": 1,
+  "manifest_id": "showcase_128_public_etl",
+  "workload": "shared_prefix_etl",
+  "description": "Pinned 128-document heterogeneous public ETL corpus (ID-referenced only, zero embedded prose, verified leak-clean across IDs, paths, and full document text) paired with one shared system prompt and one 15-field grounded JSON schema using tokenizer-friendly JSON formatting.",
+  "cache_root_env": "FAST_SILICON_OUTCOME_CACHE_DIR",
+  "default_batch_sizes": [
+    32,
+    64,
+    128
+  ],
+  "default_max_tokens": 768,
+  "controlled_decode_max_tokens": 256,
+  "json_formatting": {
+    "style": "tokenizer_friendly",
+    "indent": null,
+    "item_separator": ", ",
+    "key_separator": ": ",
+    "prompt_schema_separators": [
+      ",",
+      ":"
+    ],
+    "compact_separators_forbidden": true
+  },
+  "corpus_counts": {
+    "total": 128,
+    "olmocr_bench": 41,
+    "us_gov_ocr": 21,
+    "legalbench_rag": 50,
+    "liquidai_extraction": 16
+  },
+  "shared_system_prompt": "You are a precision document extraction engine. Read the provided document carefully and extract all requested fields grounded strictly in the source text. Preserve verbatim identifiers, dates, numeric values, entities, and short evidence quotes. Return a single valid JSON object matching the provided JSON Schema using standard readable JSON formatting (standard ': ' and ', ' spacing) with no markdown code fences and no commentary.",
+  "shared_json_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "document_title": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Primary title or heading of the document if explicitly present."
+      },
+      "document_category": {
+        "type": "string",
+        "enum": [
+          "scientific_paper",
+          "legal_contract",
+          "regulatory_notice",
+          "statute_or_code",
+          "court_opinion",
+          "budget_or_financial",
+          "archival_record",
+          "structured_record",
+          "form_or_table",
+          "other"
+        ],
+        "description": "Broad document classification."
+      },
+      "language_code": {
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 8,
+        "description": "ISO 639-1 primary language code (e.g. 'en', 'fr', 'de', 'es', 'ja')."
+      },
+      "primary_entity": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Main issuing organization, party, author group, or subject entity."
+      },
+      "secondary_entities": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 8,
+        "description": "Additional counterparties, agencies, institutions, or named persons."
+      },
+      "effective_or_issue_date": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Primary issue, filing, or effective date as stated in the source."
+      },
+      "document_identifiers": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 8,
+        "description": "Verbatim docket, statute, contract, paper, or record identifiers."
+      },
+      "jurisdiction_or_venue": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Governing jurisdiction, court, agency venue, or publication venue."
+      },
+      "key_monetary_amounts": {
+        "type": "array",
+        "maxItems": 6,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "amount": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "currency": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "label",
+            "amount",
+            "currency"
+          ]
+        },
+        "description": "Notable monetary figures or financial totals grounded in the document."
+      },
+      "key_dates": {
+        "type": "array",
+        "maxItems": 6,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "event": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "date"
+          ]
+        },
+        "description": "Other significant milestones, deadlines, or referenced dates."
+      },
+      "has_tabular_data": {
+        "type": "boolean",
+        "description": "True if the document contains structured tables, schedules, or ledgers."
+      },
+      "has_mathematical_notation": {
+        "type": "boolean",
+        "description": "True if the document contains equations, formulas, or symbolic math."
+      },
+      "key_obligations_or_findings": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 6,
+        "description": "Concise grounded obligations, holdings, rules, or main results."
+      },
+      "evidence_quotes": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 5,
+        "description": "Short verbatim substrings copied directly from the source text."
+      },
+      "extraction_confidence": {
+        "type": "string",
+        "enum": [
+          "high",
+          "medium",
+          "low"
+        ],
+        "description": "Self-assessed grounding completeness given available source text."
+      }
+    },
+    "required": [
+      "document_title",
+      "document_category",
+      "language_code",
+      "primary_entity",
+      "secondary_entities",
+      "effective_or_issue_date",
+      "document_identifiers",
+      "jurisdiction_or_venue",
+      "key_monetary_amounts",
+      "key_dates",
+      "has_tabular_data",
+      "has_mathematical_notation",
+      "key_obligations_or_findings",
+      "evidence_quotes",
+      "extraction_confidence"
+    ]
+  },
+  "items": [
+    {
+      "id": "olmocr_bench:arxiv_math/2503.05960_pg4.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "arxiv_math:arxiv_math/2503.05960_pg4.pdf",
+      "category": "arxiv_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/arxiv_math/2503.05960_pg4.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 2809,
+      "sha256": "211e44392d483b4af651964ac17b29d6a2bb576f97973a1c1355a0e36b7b0153"
+    },
+    {
+      "id": "olmocr_bench:arxiv_math/2503.07398_pg15.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "arxiv_math:arxiv_math/2503.07398_pg15.pdf",
+      "category": "arxiv_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/arxiv_math/2503.07398_pg15.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 3831,
+      "sha256": "76826783264cd09d84f87376fe66a5cb42770f31b41b4eeaa73a3cc60207e5e1"
+    },
+    {
+      "id": "olmocr_bench:arxiv_math/2503.07410_pg12.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "arxiv_math:arxiv_math/2503.07410_pg12.pdf",
+      "category": "arxiv_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/arxiv_math/2503.07410_pg12.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 4220,
+      "sha256": "c3395d52a6d915347a090ac333bfb5f149153d7788b5e49ee53fcc0e985ff1aa"
+    },
+    {
+      "id": "olmocr_bench:arxiv_math/2503.09367_pg9.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "arxiv_math:arxiv_math/2503.09367_pg9.pdf",
+      "category": "arxiv_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/arxiv_math/2503.09367_pg9.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 1754,
+      "sha256": "8ade04ec28e4280e3d08cdf1162d277412bb1c0ee7f8aafeca967fa47e66a36b"
+    },
+    {
+      "id": "olmocr_bench:arxiv_math/2503.09550_pg2.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "arxiv_math:arxiv_math/2503.09550_pg2.pdf",
+      "category": "arxiv_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/arxiv_math/2503.09550_pg2.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 2395,
+      "sha256": "f055e99b918f13eef78aba7a3e9fc82dc1811ad9eb8eb5d4411be6fbaefdfd3a"
+    },
+    {
+      "id": "olmocr_bench:arxiv_math/2503.09588_pg25.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "arxiv_math:arxiv_math/2503.09588_pg25.pdf",
+      "category": "arxiv_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/arxiv_math/2503.09588_pg25.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 3805,
+      "sha256": "8044da8f2c62a6328e35d2e7d82fedbdfc15c86d1127345f403f66fdf506ea09"
+    },
+    {
+      "id": "olmocr_bench:headers_footers/0ccc00a50d5e4ab6920b2b6490b27d0c0f30df9d_page_29_processed.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "headers_footers:headers_footers/0ccc00a50d5e4ab6920b2b6490b27d0c0f30df9d_page_29_processed.pdf",
+      "category": "headers_footers",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/headers_footers/0ccc00a50d5e4ab6920b2b6490b27d0c0f30df9d_page_29_processed.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 1562,
+      "sha256": "b10ee21ca14ca7d69d02be18559e76132e90639c8e1ba6cbe06277f25bd6c0cb"
+    },
+    {
+      "id": "olmocr_bench:headers_footers/2f6acb03d54deb12611032a78079d40857f90415_page_8.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "headers_footers:headers_footers/2f6acb03d54deb12611032a78079d40857f90415_page_8.pdf",
+      "category": "headers_footers",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/headers_footers/2f6acb03d54deb12611032a78079d40857f90415_page_8.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 567,
+      "sha256": "d9461619d514b83c9efe09d6bac7f84d11867f880d3e9d26e72301fa6a256283"
+    },
+    {
+      "id": "olmocr_bench:headers_footers/4b6eb432bc6c5d780bd95418be74a5f98ad00feb_page_3.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "headers_footers:headers_footers/4b6eb432bc6c5d780bd95418be74a5f98ad00feb_page_3.pdf",
+      "category": "headers_footers",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/headers_footers/4b6eb432bc6c5d780bd95418be74a5f98ad00feb_page_3.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 3611,
+      "sha256": "e4b0a402889dc68dbbce95648ebe3f927d6f905bb4fd6b369000a85e8befd918"
+    },
+    {
+      "id": "olmocr_bench:headers_footers/b08d6039375093f81a42aafefc33454e5d0fdf30_page_13.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "headers_footers:headers_footers/b08d6039375093f81a42aafefc33454e5d0fdf30_page_13.pdf",
+      "category": "headers_footers",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/headers_footers/b08d6039375093f81a42aafefc33454e5d0fdf30_page_13.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 1806,
+      "sha256": "121d851fbc6e4a20cb3f50353d739e4fff0c08b31ac550d6754f67e2a26f5233"
+    },
+    {
+      "id": "olmocr_bench:headers_footers/fe8c6edb71bea08b67e7f8cdca813a0bbba04e6e_page_3.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "headers_footers:headers_footers/fe8c6edb71bea08b67e7f8cdca813a0bbba04e6e_page_3.pdf",
+      "category": "headers_footers",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/headers_footers/fe8c6edb71bea08b67e7f8cdca813a0bbba04e6e_page_3.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 1596,
+      "sha256": "2da3a54c243d40f16bc94775b53b84b8b697d888b7dd35bacb069402c9b653d4"
+    },
+    {
+      "id": "olmocr_bench:long_tiny_text/11_pg146_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "long_tiny_text:long_tiny_text/11_pg146_pg1.pdf",
+      "category": "long_tiny_text",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/long_tiny_text/11_pg146_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 5017,
+      "sha256": "87f7bd91246a087bf00607c6e3146b3d4622e4ed2b03c448e493d86808cde1db"
+    },
+    {
+      "id": "olmocr_bench:long_tiny_text/12_pg81_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "long_tiny_text:long_tiny_text/12_pg81_pg1.pdf",
+      "category": "long_tiny_text",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/long_tiny_text/12_pg81_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 9410,
+      "sha256": "56844ec53665139663c5a9f206faa6cabb4ee62e867fec6e2ee241e52de94708"
+    },
+    {
+      "id": "olmocr_bench:long_tiny_text/13_pg32_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "long_tiny_text:long_tiny_text/13_pg32_pg1.pdf",
+      "category": "long_tiny_text",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/long_tiny_text/13_pg32_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 9118,
+      "sha256": "0dd4ec0c70d3217cbe46d76eee9451d435b1fbb7fa4a2867eb5c2e94ccfaa4a6"
+    },
+    {
+      "id": "olmocr_bench:long_tiny_text/13_pg531_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "long_tiny_text:long_tiny_text/13_pg531_pg1.pdf",
+      "category": "long_tiny_text",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/long_tiny_text/13_pg531_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 9072,
+      "sha256": "3b0ba23e06932486183ce53224df4ebe710026674ae12deb057547453d3a6b79"
+    },
+    {
+      "id": "olmocr_bench:long_tiny_text/17_pg17_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "long_tiny_text:long_tiny_text/17_pg17_pg1.pdf",
+      "category": "long_tiny_text",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/long_tiny_text/17_pg17_pg1.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "73b3d0248ef1fb35fbd5787fd891994dd624da809126d7442fd0eeab73e3ca2a"
+    },
+    {
+      "id": "olmocr_bench:long_tiny_text/20_pg35_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "long_tiny_text:long_tiny_text/20_pg35_pg1.pdf",
+      "category": "long_tiny_text",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/long_tiny_text/20_pg35_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 7566,
+      "sha256": "67baffc46a18289b7cb97d9dd87ebf349dbc2f1b72b1fe5325bafe9b15c5562b"
+    },
+    {
+      "id": "olmocr_bench:multi_column/0083fb2109e58be50aec2eca07fcbfe1230b_page_1_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "multi_column:multi_column/0083fb2109e58be50aec2eca07fcbfe1230b_page_1_pg1.pdf",
+      "category": "multi_column",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/multi_column/0083fb2109e58be50aec2eca07fcbfe1230b_page_1_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 5428,
+      "sha256": "4c85f76dae5d17106e6cfe4fea1208eeff62b75c902e3ab2323c2cf80a9d9c83"
+    },
+    {
+      "id": "olmocr_bench:multi_column/00f6c2eea6b51fb1bf637b5f8a850588d7e2_page_8_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "multi_column:multi_column/00f6c2eea6b51fb1bf637b5f8a850588d7e2_page_8_pg1.pdf",
+      "category": "multi_column",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/multi_column/00f6c2eea6b51fb1bf637b5f8a850588d7e2_page_8_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 4672,
+      "sha256": "814142dc6492b5c8ff8e12cf9079c33098a51f920397dbba65144bf0800c0e50"
+    },
+    {
+      "id": "olmocr_bench:multi_column/03b953c18a4f7d2bbe390940dec839395cdd_page_20_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "multi_column:multi_column/03b953c18a4f7d2bbe390940dec839395cdd_page_20_pg1.pdf",
+      "category": "multi_column",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/multi_column/03b953c18a4f7d2bbe390940dec839395cdd_page_20_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 3394,
+      "sha256": "cfddbf0eb0b9f9e96602576f70cbd12ca09c6595364812c65f544540bf76251d"
+    },
+    {
+      "id": "olmocr_bench:multi_column/06df5e530c2ccb0310a3205586a37d4b9b7d_page_4_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "multi_column:multi_column/06df5e530c2ccb0310a3205586a37d4b9b7d_page_4_pg1.pdf",
+      "category": "multi_column",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/multi_column/06df5e530c2ccb0310a3205586a37d4b9b7d_page_4_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 6748,
+      "sha256": "111da0fcfade6a306cbda22756536cf92f24d91342d8c519503a1893c961f390"
+    },
+    {
+      "id": "olmocr_bench:multi_column/0b128decb905a38700baf486672b8634c308_page_4_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "multi_column:multi_column/0b128decb905a38700baf486672b8634c308_page_4_pg1.pdf",
+      "category": "multi_column",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/multi_column/0b128decb905a38700baf486672b8634c308_page_4_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 4673,
+      "sha256": "fc87bd2e6ae7992d2b5800112ac28873e7941497b9d230f02a51f8f5056fe645"
+    },
+    {
+      "id": "olmocr_bench:multi_column/0b65b6a5c9e4533f7c7859dcbb1eede86907_page_4_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "multi_column:multi_column/0b65b6a5c9e4533f7c7859dcbb1eede86907_page_4_pg1.pdf",
+      "category": "multi_column",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/multi_column/0b65b6a5c9e4533f7c7859dcbb1eede86907_page_4_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 6001,
+      "sha256": "5be9cb638f3d7714f21765f75f2bdfa94d9bced81ff24f7014a958a3336b8207"
+    },
+    {
+      "id": "olmocr_bench:old_scans/22.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans:old_scans/22.pdf",
+      "category": "old_scans",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans/22.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "a943b9c08ff63aa631cc10ff91f94e34e3e3778ded9a7ec0b1a3285911f8df2c"
+    },
+    {
+      "id": "olmocr_bench:old_scans/24.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans:old_scans/24.pdf",
+      "category": "old_scans",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans/24.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "4b8f9f39bbd692d8b0f55cf5d530c5c5404a9bd8ee5a48d59b5e010d22fff7da"
+    },
+    {
+      "id": "olmocr_bench:old_scans/54.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans:old_scans/54.pdf",
+      "category": "old_scans",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans/54.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "90a05317e2454e475e903866fb94074be2b05750b150aaef37f00c875c235c08"
+    },
+    {
+      "id": "olmocr_bench:old_scans/7.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans:old_scans/7.pdf",
+      "category": "old_scans",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans/7.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "3ae784c8b29204d729f8f3b531ae49b010d66e2a5ea7999fbdfa9788297ab9a6"
+    },
+    {
+      "id": "olmocr_bench:old_scans/87.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans:old_scans/87.pdf",
+      "category": "old_scans",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans/87.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "9a34ebbc28efeb0b1c1e6aa932b10f94a2c8d34bba24ab112fdf838aaaa6e748"
+    },
+    {
+      "id": "olmocr_bench:old_scans/98.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans:old_scans/98.pdf",
+      "category": "old_scans",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans/98.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "98508f67fab36014c6a004db1687ac7eb30834fc83c4b877c48a6e4896a2fa1d"
+    },
+    {
+      "id": "olmocr_bench:old_scans_math/1_pg40.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans_math:old_scans_math/1_pg40.pdf",
+      "category": "old_scans_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans_math/1_pg40.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "5cc9fa528540404003e21de83ec212c41d330cae7e873ac6aa780505e3a0e39d"
+    },
+    {
+      "id": "olmocr_bench:old_scans_math/2_pg65.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans_math:old_scans_math/2_pg65.pdf",
+      "category": "old_scans_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans_math/2_pg65.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 1213,
+      "sha256": "fa9e582024f9fe06dae94fbd981b6b37720fbbb58305b205797b3d89d6a7651a"
+    },
+    {
+      "id": "olmocr_bench:old_scans_math/3_pg101.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans_math:old_scans_math/3_pg101.pdf",
+      "category": "old_scans_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans_math/3_pg101.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "207712c73171ca8f7887177db5c4bbffe163671ded290aa1a417889b1e932a7a"
+    },
+    {
+      "id": "olmocr_bench:old_scans_math/3_pg148.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans_math:old_scans_math/3_pg148.pdf",
+      "category": "old_scans_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans_math/3_pg148.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "eac864e33dca56b087bea21fee09ee8875c84b8a1361e8607bb57270deb22492"
+    },
+    {
+      "id": "olmocr_bench:old_scans_math/4_pg396.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans_math:old_scans_math/4_pg396.pdf",
+      "category": "old_scans_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans_math/4_pg396.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 1119,
+      "sha256": "f4cb862375d1b4b567a02b0fca5a1da01f4a34bfc2a14396589e44071ae5cf14"
+    },
+    {
+      "id": "olmocr_bench:old_scans_math/5_pg281.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "old_scans_math:old_scans_math/5_pg281.pdf",
+      "category": "old_scans_math",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/old_scans_math/5_pg281.pdf",
+      "modality": "pdf_scanned",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "e05dbf084c9450481f795cb45335bf847abe505c02fc1bf274a073b1952df6bd"
+    },
+    {
+      "id": "olmocr_bench:tables/008d1dbe3c5a5fd2bac6e4f29acc45e711aa_pg8_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "table_tests:tables/008d1dbe3c5a5fd2bac6e4f29acc45e711aa_pg8_pg1.pdf",
+      "category": "tables",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/008d1dbe3c5a5fd2bac6e4f29acc45e711aa_pg8_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 3017,
+      "sha256": "7aa7de33e726a7f61053f376a90088537fd9b238aa99b07fc5ebf82f961da51e"
+    },
+    {
+      "id": "olmocr_bench:tables/1801ca1db8bc496d17aeb2ea9e21c685443c_pg5_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "table_tests:tables/1801ca1db8bc496d17aeb2ea9e21c685443c_pg5_pg1.pdf",
+      "category": "tables",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/1801ca1db8bc496d17aeb2ea9e21c685443c_pg5_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 6035,
+      "sha256": "0c25eed27c23cfaf2769479b39a83b7e977cf0fd031cac435769dfc05dbfe8bd"
+    },
+    {
+      "id": "olmocr_bench:tables/2d932ac96ad0d8ccf81a56bd105fa18fdcbb_pg7.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "table_tests:tables/2d932ac96ad0d8ccf81a56bd105fa18fdcbb_pg7.pdf",
+      "category": "tables",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/2d932ac96ad0d8ccf81a56bd105fa18fdcbb_pg7.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 1973,
+      "sha256": "d5d5300941f23311fc0ad5048eac8ed2165b1a4b4ab3b98f5abaa7e1611578b8"
+    },
+    {
+      "id": "olmocr_bench:tables/9e3b179dbced6899e1b218300fed24a1b00d_pg2_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "table_tests:tables/9e3b179dbced6899e1b218300fed24a1b00d_pg2_pg1.pdf",
+      "category": "tables",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/9e3b179dbced6899e1b218300fed24a1b00d_pg2_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 3017,
+      "sha256": "47ed5c97b851cef5ea46daa7ea19c85fce3dfc096cfc339e7e56551caa84e20f"
+    },
+    {
+      "id": "olmocr_bench:tables/f5e5d540d2d21fb259a00bbbfbed7abacdf2_pg12.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "table_tests:tables/f5e5d540d2d21fb259a00bbbfbed7abacdf2_pg12.pdf",
+      "category": "tables",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/f5e5d540d2d21fb259a00bbbfbed7abacdf2_pg12.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 1490,
+      "sha256": "5eef8a98879115336f5b3c5306fb9273fc88d40e90c0d79ca7117a49f67597d4"
+    },
+    {
+      "id": "olmocr_bench:tables/fa18a15c1dbbfcb71b1f1ea1b8f116e24b8a_pg2_pg1.pdf",
+      "dataset": "olmocr_bench",
+      "source_id": "table_tests:tables/fa18a15c1dbbfcb71b1f1ea1b8f116e24b8a_pg2_pg1.pdf",
+      "category": "tables",
+      "cache_rel_path": "olmocr_bench/bench_data/pdfs/tables/fa18a15c1dbbfcb71b1f1ea1b8f116e24b8a_pg2_pg1.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 5374,
+      "sha256": "663ada5e6a5c21fe5cf275d20ec1530df280ee86311eaa2a1583afe68a36dd8c"
+    },
+    {
+      "id": "us_gov_ocr:uscode:USCODE-2024-title45-chap8",
+      "dataset": "us_gov_ocr",
+      "source_id": "uscode:USCODE-2024-title45-chap8",
+      "category": "govinfo_uscode",
+      "cache_rel_path": "us_gov_ocr/files/uscode/USCODE-2024-title45-chap8.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 1,
+      "page_count": 21,
+      "text_layer_chars": 6828,
+      "sha256": "6f192cb78f2d5957d9d564fbe0ceecf9a3a5c1ce52e4fa677b9f82004b8307ec"
+    },
+    {
+      "id": "us_gov_ocr:uscode:USCODE-2024-title43-chap3",
+      "dataset": "us_gov_ocr",
+      "source_id": "uscode:USCODE-2024-title43-chap3",
+      "category": "govinfo_uscode",
+      "cache_rel_path": "us_gov_ocr/files/uscode/USCODE-2024-title43-chap3.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 1,
+      "page_count": 4,
+      "text_layer_chars": 6383,
+      "sha256": "8da0cfb3da52615b2b6fe6fa5a2698be1665e45049e4b66bab9a53a8f965e712"
+    },
+    {
+      "id": "us_gov_ocr:uscode:USCODE-2024-title42-chap21",
+      "dataset": "us_gov_ocr",
+      "source_id": "uscode:USCODE-2024-title42-chap21",
+      "category": "govinfo_uscode",
+      "cache_rel_path": "us_gov_ocr/files/uscode/USCODE-2024-title42-chap21.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 3,
+      "page_count": 86,
+      "text_layer_chars": 5487,
+      "sha256": "9d679c3dfc05695de612f952f651ee2360ae6f08c8c0caa2f57376b75c80f2df"
+    },
+    {
+      "id": "us_gov_ocr:fr:2026-23732",
+      "dataset": "us_gov_ocr",
+      "source_id": "fr:2026-23732",
+      "category": "govinfo_fr",
+      "cache_rel_path": "us_gov_ocr/files/fr/2026-23732.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 3,
+      "text_layer_chars": 6561,
+      "sha256": "03f41a7adb1e045921858dbb0f1383adbe658a2257c31eec4fbaa598e223724b"
+    },
+    {
+      "id": "us_gov_ocr:fr:2026-23729",
+      "dataset": "us_gov_ocr",
+      "source_id": "fr:2026-23729",
+      "category": "govinfo_fr",
+      "cache_rel_path": "us_gov_ocr/files/fr/2026-23729.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 2,
+      "text_layer_chars": 7310,
+      "sha256": "f2e94ac36546376ce9e004436b8c8f4f65f5e5686d2c936fb608c4aa0650f989"
+    },
+    {
+      "id": "us_gov_ocr:fr:2026-23679",
+      "dataset": "us_gov_ocr",
+      "source_id": "fr:2026-23679",
+      "category": "govinfo_fr",
+      "cache_rel_path": "us_gov_ocr/files/fr/2026-23679.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 4,
+      "text_layer_chars": 7771,
+      "sha256": "15511684a16ab7b493e924f3d6e5317b9afdbe9fe925f9cd05fdb1f74b3f27f6"
+    },
+    {
+      "id": "us_gov_ocr:budget:BUDGET-2027-PER-4-9_p1",
+      "dataset": "us_gov_ocr",
+      "source_id": "budget:BUDGET-2027-PER-4-9_p1",
+      "category": "govinfo_budget",
+      "cache_rel_path": "us_gov_ocr/files/budget/BUDGET-2027-PER-4-9.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 1,
+      "page_count": 6,
+      "text_layer_chars": 6438,
+      "sha256": "614cbf8ac9fc180ff4ef0cfba1bd4b96fb763fc201505c5223ecccc5fc7ee2a1"
+    },
+    {
+      "id": "us_gov_ocr:budget:BUDGET-2027-PER-4-9_p3",
+      "dataset": "us_gov_ocr",
+      "source_id": "budget:BUDGET-2027-PER-4-9_p3",
+      "category": "govinfo_budget",
+      "cache_rel_path": "us_gov_ocr/files/budget/BUDGET-2027-PER-4-9.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 3,
+      "page_count": 6,
+      "text_layer_chars": 7428,
+      "sha256": "614cbf8ac9fc180ff4ef0cfba1bd4b96fb763fc201505c5223ecccc5fc7ee2a1"
+    },
+    {
+      "id": "us_gov_ocr:budget:BUDGET-2027-PER-4-6_p36",
+      "dataset": "us_gov_ocr",
+      "source_id": "budget:BUDGET-2027-PER-4-6_p36",
+      "category": "govinfo_budget",
+      "cache_rel_path": "us_gov_ocr/files/budget/BUDGET-2027-PER-4-6.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 36,
+      "page_count": 38,
+      "text_layer_chars": 3400,
+      "sha256": "3e40eac6048acdc9ec60743204fe9606c7a6a9848224fb5c3a28d68c23019ffd"
+    },
+    {
+      "id": "us_gov_ocr:loc_btp:183412",
+      "dataset": "us_gov_ocr",
+      "source_id": "loc_btp:183412",
+      "category": "loc_btp",
+      "cache_rel_path": "us_gov_ocr/files/loc_btp/8811d7270c2a5290.jpg",
+      "modality": "image_scan",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "d4ed82d34fffe78eaeb7bbf16fb1f1431bfc4ee8efdc8faeaf0b41e985902417"
+    },
+    {
+      "id": "us_gov_ocr:loc_btp:183605",
+      "dataset": "us_gov_ocr",
+      "source_id": "loc_btp:183605",
+      "category": "loc_btp",
+      "cache_rel_path": "us_gov_ocr/files/loc_btp/5e1702731e4b0fcf.jpg",
+      "modality": "image_scan",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "2de156fe3bef7ab1595c772b98c9b07b4040b999c9aa49b78324880194661359"
+    },
+    {
+      "id": "us_gov_ocr:loc_btp:181386",
+      "dataset": "us_gov_ocr",
+      "source_id": "loc_btp:181386",
+      "category": "loc_btp",
+      "cache_rel_path": "us_gov_ocr/files/loc_btp/2be465bb9d9d45d3.jpg",
+      "modality": "image_scan",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "9a3cafdda354eda2141d96078a144075851d6d673b4992f382e1e458b99d678c"
+    },
+    {
+      "id": "us_gov_ocr:loc_btp:182906",
+      "dataset": "us_gov_ocr",
+      "source_id": "loc_btp:182906",
+      "category": "loc_btp",
+      "cache_rel_path": "us_gov_ocr/files/loc_btp/83f53418dc54bcd9.jpg",
+      "modality": "image_scan",
+      "expected_route": "ocr",
+      "page_index": 0,
+      "page_count": 1,
+      "text_layer_chars": 0,
+      "sha256": "a104750f0cec2eb1d3545d70b044855b0c6956817473652bab6e3d1e5cbe73b8"
+    },
+    {
+      "id": "us_gov_ocr:uscourts:USCOURTS-insd-1_23-cv-00357",
+      "dataset": "us_gov_ocr",
+      "source_id": "uscourts:USCOURTS-insd-1_23-cv-00357",
+      "category": "govinfo_uscourts",
+      "cache_rel_path": "us_gov_ocr/files/uscourts/USCOURTS-insd-1_23-cv-00357.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 8,
+      "text_layer_chars": 1600,
+      "sha256": "f5125babddae137790425126348f420ea0524a5eee3fce0434a5a2a3167073f5"
+    },
+    {
+      "id": "us_gov_ocr:uscourts:USCOURTS-insd-2_23-cv-00474",
+      "dataset": "us_gov_ocr",
+      "source_id": "uscourts:USCOURTS-insd-2_23-cv-00474",
+      "category": "govinfo_uscourts",
+      "cache_rel_path": "us_gov_ocr/files/uscourts/USCOURTS-insd-2_23-cv-00474.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 6,
+      "text_layer_chars": 1484,
+      "sha256": "3ddf7da255b5da1068d54e3a4376a1e531743c37af153d44902c964c9bfa1685"
+    },
+    {
+      "id": "us_gov_ocr:uscourts:USCOURTS-insd-2_11-cr-00007",
+      "dataset": "us_gov_ocr",
+      "source_id": "uscourts:USCOURTS-insd-2_11-cr-00007",
+      "category": "govinfo_uscourts",
+      "cache_rel_path": "us_gov_ocr/files/uscourts/USCOURTS-insd-2_11-cr-00007.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 11,
+      "text_layer_chars": 751,
+      "sha256": "af7c7f331ad964797674af3c2016664d0e823dc06eb7372717d9d0888dffe422"
+    },
+    {
+      "id": "us_gov_ocr:uscourts:USCOURTS-insd-2_23-cv-00517",
+      "dataset": "us_gov_ocr",
+      "source_id": "uscourts:USCOURTS-insd-2_23-cv-00517",
+      "category": "govinfo_uscourts",
+      "cache_rel_path": "us_gov_ocr/files/uscourts/USCOURTS-insd-2_23-cv-00517.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 9,
+      "text_layer_chars": 1641,
+      "sha256": "a712808f6f43fcf1288e7d7cf477d315849c98df4914aa227520a1a6b8836fbe"
+    },
+    {
+      "id": "us_gov_ocr:scotus:opinions_25pdf_25-95_dc8e.pdf",
+      "dataset": "us_gov_ocr",
+      "source_id": "scotus:opinions_25pdf_25-95_dc8e.pdf",
+      "category": "scotus_opinions",
+      "cache_rel_path": "us_gov_ocr/files/scotus/opinions_25pdf_25-95_dc8e.pdf.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 31,
+      "text_layer_chars": 2216,
+      "sha256": "d4db4fb7164892957fbf17b98860148e82ee4cbd4269a4a8b283c366dbdd271c"
+    },
+    {
+      "id": "us_gov_ocr:scotus:opinions_25pdf_607us2r22_k4lo.pdf",
+      "dataset": "us_gov_ocr",
+      "source_id": "scotus:opinions_25pdf_607us2r22_k4lo.pdf",
+      "category": "scotus_opinions",
+      "cache_rel_path": "us_gov_ocr/files/scotus/opinions_25pdf_607us2r22_k4lo.pdf.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 28,
+      "text_layer_chars": 491,
+      "sha256": "4b3003bcd76a3f25e1bdcfa2ad26a2bc7b326c447f07cbe9ab7a340743bdb9c9"
+    },
+    {
+      "id": "us_gov_ocr:scotus:opinions_26pdf_26a560_onkq.pdf",
+      "dataset": "us_gov_ocr",
+      "source_id": "scotus:opinions_26pdf_26a560_onkq.pdf",
+      "category": "scotus_opinions",
+      "cache_rel_path": "us_gov_ocr/files/scotus/opinions_26pdf_26a560_onkq.pdf.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 5,
+      "text_layer_chars": 1684,
+      "sha256": "c8dcdbba8c419cded45bd9e042b8b53ab8c7b3002a3345633700994c10e7327b"
+    },
+    {
+      "id": "us_gov_ocr:scotus:opinions_25pdf_607us2r16_869c.pdf",
+      "dataset": "us_gov_ocr",
+      "source_id": "scotus:opinions_25pdf_607us2r16_869c.pdf",
+      "category": "scotus_opinions",
+      "cache_rel_path": "us_gov_ocr/files/scotus/opinions_25pdf_607us2r16_869c.pdf.pdf",
+      "modality": "pdf_native",
+      "expected_route": "native_text",
+      "page_index": 0,
+      "page_count": 29,
+      "text_layer_chars": 494,
+      "sha256": "36dbd5f6e1a8e4bcbd6b4aa542bf5997e9d9d4a17e78c44785a223faca5fbc75"
+    },
+    {
+      "id": "legalbench_rag:contractnli/AGProjects-NDA.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/AGProjects-NDA.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/AGProjects-NDA.txt",
+      "modality": "text",
+      "char_length": 8418,
+      "sha256": "af8288e85baeb727e176bbfa849aab989e2a8d0bc9f89a171ffec9faa4ff44e8"
+    },
+    {
+      "id": "legalbench_rag:contractnli/Data Use Agreement New York City.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/Data Use Agreement New York City.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/Data Use Agreement New York City.txt",
+      "modality": "text",
+      "char_length": 23380,
+      "sha256": "3d830d33723fdde4bfb52cf398295b597b9e5b61814641b9d93b6996a846dc00"
+    },
+    {
+      "id": "legalbench_rag:contractnli/Geheimhaltungsvereinbarung_Abschlussarbeiten_HFU_englisch.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/Geheimhaltungsvereinbarung_Abschlussarbeiten_HFU_englisch.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/Geheimhaltungsvereinbarung_Abschlussarbeiten_HFU_englisch.txt",
+      "modality": "text",
+      "char_length": 5254,
+      "sha256": "0f91b1dfdd771f4f5c1eab5fe5cb1ad4eeb41f14d324aa6e6213bc2a2b09787d"
+    },
+    {
+      "id": "legalbench_rag:contractnli/GreenStorm%20NDCSC.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/GreenStorm%20NDCSC.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/GreenStorm%20NDCSC.txt",
+      "modality": "text",
+      "char_length": 10967,
+      "sha256": "b4d8826bb1fd902812d67ae8f1effd3276fe6a54eee264a96d23bd9c9c08019d"
+    },
+    {
+      "id": "legalbench_rag:contractnli/NDA-ROI-Corporation.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/NDA-ROI-Corporation.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/NDA-ROI-Corporation.txt",
+      "modality": "text",
+      "char_length": 4810,
+      "sha256": "17305b33b9f0b8883e8a39f71e7a7bdb5932f681367cfd8cf2b98ca213eea9c1"
+    },
+    {
+      "id": "legalbench_rag:contractnli/NDA_-_GWI_-_Technohubs_version_V1.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/NDA_-_GWI_-_Technohubs_version_V1.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/NDA_-_GWI_-_Technohubs_version_V1.txt",
+      "modality": "text",
+      "char_length": 6373,
+      "sha256": "6b0589b2cb3d069e93486ee78f03bc6ff0e9ecefe38271bb3f6306c834bc1ede"
+    },
+    {
+      "id": "legalbench_rag:contractnli/QuickBooks-NDA-template.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/QuickBooks-NDA-template.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/QuickBooks-NDA-template.txt",
+      "modality": "text",
+      "char_length": 8105,
+      "sha256": "2a31e966331c82dd0041cef3c434a8e10e2f5d73152bb2f3cf57e084ac6ade92"
+    },
+    {
+      "id": "legalbench_rag:contractnli/Roundhouse-Creative-Mutual-NDA.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/Roundhouse-Creative-Mutual-NDA.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/Roundhouse-Creative-Mutual-NDA.txt",
+      "modality": "text",
+      "char_length": 6615,
+      "sha256": "ea470881a0efae63ef30fcd4f00653b4d8d35be5f33c8255c686d22db49aa059"
+    },
+    {
+      "id": "legalbench_rag:contractnli/SupplementOne-NDA.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/SupplementOne-NDA.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/SupplementOne-NDA.txt",
+      "modality": "text",
+      "char_length": 8959,
+      "sha256": "12af642c368961c7ed38fb345fe0614207e9fbbc42324def22ec868681116fc0"
+    },
+    {
+      "id": "legalbench_rag:contractnli/TSE-TSE-OK-WHK-Mutual-NDA-Fill-in-Blanks-4-29-2019.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/TSE-TSE-OK-WHK-Mutual-NDA-Fill-in-Blanks-4-29-2019.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/TSE-TSE-OK-WHK-Mutual-NDA-Fill-in-Blanks-4-29-2019.txt",
+      "modality": "text",
+      "char_length": 11634,
+      "sha256": "2c4735b8e53f89a9f9c5310786a773d7fba47abcd94402f1c01bef45b86f673c"
+    },
+    {
+      "id": "legalbench_rag:contractnli/epsteen_nda.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/epsteen_nda.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/epsteen_nda.txt",
+      "modality": "text",
+      "char_length": 6476,
+      "sha256": "09364a4fdc1e1088018d35d1e3f80ed03016d852ff76bfb3f027ee27611b1c07"
+    },
+    {
+      "id": "legalbench_rag:contractnli/mcgill_mitacs_terms-january2013.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/mcgill_mitacs_terms-january2013.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/mcgill_mitacs_terms-january2013.txt",
+      "modality": "text",
+      "char_length": 24294,
+      "sha256": "ccf049c89e2971d30ffb235b79fa5e0c97a006ce598ceda3962f6254d7c99ed2"
+    },
+    {
+      "id": "legalbench_rag:contractnli/thoughtbot-mutual-nda.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "contractnli/thoughtbot-mutual-nda.txt",
+      "category": "contractnli",
+      "cache_rel_path": "legalbench_rag/corpus/contractnli/thoughtbot-mutual-nda.txt",
+      "modality": "text",
+      "char_length": 6112,
+      "sha256": "95b83e8a2e139aa28f548d75f6958ac2321343f71af52d2fd604c2cf0f16c6a5"
+    },
+    {
+      "id": "legalbench_rag:cuad/2ThemartComInc_19990826_10-12G_EX-10.10_6700288_EX-10.10_Co-Branding Agreement_ Agency Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/2ThemartComInc_19990826_10-12G_EX-10.10_6700288_EX-10.10_Co-Branding Agreement_ Agency Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/2ThemartComInc_19990826_10-12G_EX-10.10_6700288_EX-10.10_Co-Branding Agreement_ Agency Agreement.txt",
+      "modality": "text",
+      "char_length": 29454,
+      "sha256": "6cdfab95eb5b30c0d2d4860c8204b96b36a54cb9e2025c5ceb1457d223afac41"
+    },
+    {
+      "id": "legalbench_rag:cuad/ABILITYINC_06_15_2020-EX-4.25-SERVICES AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/ABILITYINC_06_15_2020-EX-4.25-SERVICES AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/ABILITYINC_06_15_2020-EX-4.25-SERVICES AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 26346,
+      "sha256": "e335c24cfd77dd661c0c18aa9277ea3f526ac9540b7d3af96ef0deaa0fd2938a"
+    },
+    {
+      "id": "legalbench_rag:cuad/ACCELERATEDTECHNOLOGIESHOLDINGCORP_04_24_2003-EX-10.13-JOINT VENTURE AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/ACCELERATEDTECHNOLOGIESHOLDINGCORP_04_24_2003-EX-10.13-JOINT VENTURE AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/ACCELERATEDTECHNOLOGIESHOLDINGCORP_04_24_2003-EX-10.13-JOINT VENTURE AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 13038,
+      "sha256": "85182a8d5506adf149a0c8ea479167d6c11b979a821fa33a5da2ce1cdcd13c31"
+    },
+    {
+      "id": "legalbench_rag:cuad/ADUROBIOTECH,INC_06_02_2020-EX-10.7-CONSULTING AGREEMENT(1).txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/ADUROBIOTECH,INC_06_02_2020-EX-10.7-CONSULTING AGREEMENT(1).txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/ADUROBIOTECH,INC_06_02_2020-EX-10.7-CONSULTING AGREEMENT(1).txt",
+      "modality": "text",
+      "char_length": 12020,
+      "sha256": "23255988c8f39e0b67d7ff8a2b316a17c3bf4cc0557141d6a7e6e9cc7d770ad3"
+    },
+    {
+      "id": "legalbench_rag:cuad/AIRSPANNETWORKSINC_04_11_2000-EX-10.5-Distributor Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/AIRSPANNETWORKSINC_04_11_2000-EX-10.5-Distributor Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/AIRSPANNETWORKSINC_04_11_2000-EX-10.5-Distributor Agreement.txt",
+      "modality": "text",
+      "char_length": 70444,
+      "sha256": "ef5d06f1cc291342f84bfff8a40d561cdd843a025475ec71d78ebbd5b687f0b8"
+    },
+    {
+      "id": "legalbench_rag:cuad/AULAMERICANUNITTRUST_04_24_2020-EX-99.8.77-SERVICING AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/AULAMERICANUNITTRUST_04_24_2020-EX-99.8.77-SERVICING AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/AULAMERICANUNITTRUST_04_24_2020-EX-99.8.77-SERVICING AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 36019,
+      "sha256": "ae207bb16f35b516ee3de6523291a3b5b62cc5733a048839cd8d909278aae022"
+    },
+    {
+      "id": "legalbench_rag:cuad/AimmuneTherapeuticsInc_20200205_8-K_EX-10.3_11967170_EX-10.3_Development Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/AimmuneTherapeuticsInc_20200205_8-K_EX-10.3_11967170_EX-10.3_Development Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/AimmuneTherapeuticsInc_20200205_8-K_EX-10.3_11967170_EX-10.3_Development Agreement.txt",
+      "modality": "text",
+      "char_length": 167973,
+      "sha256": "3060a01d1ea3766e43cfc623f3aa3d5563bccac7c2364fffb84cbd7d49dee1ad"
+    },
+    {
+      "id": "legalbench_rag:cuad/BNCMORTGAGEINC_05_17_1999-EX-10.4-LICENSING AND WEB SITE HOSTING AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/BNCMORTGAGEINC_05_17_1999-EX-10.4-LICENSING AND WEB SITE HOSTING AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/BNCMORTGAGEINC_05_17_1999-EX-10.4-LICENSING AND WEB SITE HOSTING AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 32680,
+      "sha256": "dd81dd4162ec1cdc868071ccd0ccf214d68e24d35a5ff5e3a703f324dd47f4b8"
+    },
+    {
+      "id": "legalbench_rag:cuad/BORROWMONEYCOM,INC_06_11_2020-EX-10.1-JOINT VENTURE AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/BORROWMONEYCOM,INC_06_11_2020-EX-10.1-JOINT VENTURE AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/BORROWMONEYCOM,INC_06_11_2020-EX-10.1-JOINT VENTURE AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 21450,
+      "sha256": "61a7d17bc4cba4531dc64d18cb48153499b3fa978f54b5c3583208146897703f"
+    },
+    {
+      "id": "legalbench_rag:cuad/BUFFALOWILDWINGSINC_06_05_1998-EX-10.3-FRANCHISE AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/BUFFALOWILDWINGSINC_06_05_1998-EX-10.3-FRANCHISE AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/BUFFALOWILDWINGSINC_06_05_1998-EX-10.3-FRANCHISE AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 154495,
+      "sha256": "b036cf3e6c48510f9123562b2826c82a205db9077d7837d31710265ef20635ea"
+    },
+    {
+      "id": "legalbench_rag:cuad/BellringBrandsInc_20190920_S-1_EX-10.12_11817081_EX-10.12_Manufacturing Agreement2.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/BellringBrandsInc_20190920_S-1_EX-10.12_11817081_EX-10.12_Manufacturing Agreement2.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/BellringBrandsInc_20190920_S-1_EX-10.12_11817081_EX-10.12_Manufacturing Agreement2.txt",
+      "modality": "text",
+      "char_length": 2274,
+      "sha256": "f7c0f6916366509e9e27a7e89ff4658bf08533469d01b633a9ecb903eb856e0b"
+    },
+    {
+      "id": "legalbench_rag:cuad/BravatekSolutionsInc_20170418_8-K_EX-10.1_10205739_EX-10.1_Reseller Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/BravatekSolutionsInc_20170418_8-K_EX-10.1_10205739_EX-10.1_Reseller Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/BravatekSolutionsInc_20170418_8-K_EX-10.1_10205739_EX-10.1_Reseller Agreement.txt",
+      "modality": "text",
+      "char_length": 15871,
+      "sha256": "53c391863c306a2343f40af3d387d0e1559bf5bf534a0bab4401cc8608c65815"
+    },
+    {
+      "id": "legalbench_rag:cuad/CENTRACKINTERNATIONALINC_10_29_1999-EX-10.3-WEB SITE HOSTING AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/CENTRACKINTERNATIONALINC_10_29_1999-EX-10.3-WEB SITE HOSTING AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/CENTRACKINTERNATIONALINC_10_29_1999-EX-10.3-WEB SITE HOSTING AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 15176,
+      "sha256": "8532356d811b76bd7ae536cf22910742ba61815dc39741fd9b295d7bc80c99f1"
+    },
+    {
+      "id": "legalbench_rag:cuad/CORIOINC_07_20_2000-EX-10.5-LICENSE AND HOSTING AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/CORIOINC_07_20_2000-EX-10.5-LICENSE AND HOSTING AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/CORIOINC_07_20_2000-EX-10.5-LICENSE AND HOSTING AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 62324,
+      "sha256": "01ce3afc80c5e4c08465c0f361e4c19bf2989d4e9657091af2cb32ecd9aea4c0"
+    },
+    {
+      "id": "legalbench_rag:cuad/CcRealEstateIncomeFundadv_20181205_POS 8C_EX-99.(H)(3)_11447739_EX-99.(H)(3)_Marketing Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/CcRealEstateIncomeFundadv_20181205_POS 8C_EX-99.(H)(3)_11447739_EX-99.(H)(3)_Marketing Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/CcRealEstateIncomeFundadv_20181205_POS 8C_EX-99.(H)(3)_11447739_EX-99.(H)(3)_Marketing Agreement.txt",
+      "modality": "text",
+      "char_length": 30127,
+      "sha256": "4a3e5cdd6270a41de613dd009d247d83debd7302680cfb60d887bd00246af8a8"
+    },
+    {
+      "id": "legalbench_rag:cuad/CnsPharmaceuticalsInc_20200326_8-K_EX-10.1_12079626_EX-10.1_Development Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/CnsPharmaceuticalsInc_20200326_8-K_EX-10.1_12079626_EX-10.1_Development Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/CnsPharmaceuticalsInc_20200326_8-K_EX-10.1_12079626_EX-10.1_Development Agreement.txt",
+      "modality": "text",
+      "char_length": 20791,
+      "sha256": "fcf374a48a92fa8c689861905d2d8cc89cbbbd613ae3ae32dc7e61b71bda1fe7"
+    },
+    {
+      "id": "legalbench_rag:cuad/DYNTEKINC_07_30_1999-EX-10-ONLINE HOSTING AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/DYNTEKINC_07_30_1999-EX-10-ONLINE HOSTING AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/DYNTEKINC_07_30_1999-EX-10-ONLINE HOSTING AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 25214,
+      "sha256": "75cb8dce69c94723ec13f9414fc50d7712a20574ea077674d359447edb709a14"
+    },
+    {
+      "id": "legalbench_rag:cuad/DataCallTechnologies_20060918_SB-2A_EX-10.9_944510_EX-10.9_Content License Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/DataCallTechnologies_20060918_SB-2A_EX-10.9_944510_EX-10.9_Content License Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/DataCallTechnologies_20060918_SB-2A_EX-10.9_944510_EX-10.9_Content License Agreement.txt",
+      "modality": "text",
+      "char_length": 14171,
+      "sha256": "20f0f1630d8ae7ba221fbbf9d0449a593605989dfa3c779cafdb9c233bb6ebe7"
+    },
+    {
+      "id": "legalbench_rag:cuad/EmbarkComInc_19991008_S-1A_EX-10.10_6487661_EX-10.10_Co-Branding Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/EmbarkComInc_19991008_S-1A_EX-10.10_6487661_EX-10.10_Co-Branding Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/EmbarkComInc_19991008_S-1A_EX-10.10_6487661_EX-10.10_Co-Branding Agreement.txt",
+      "modality": "text",
+      "char_length": 35136,
+      "sha256": "dcf8bd0c57eedb12d08927bf9c7cb66fbf30310394e4fbf01fea27b414e85a8f"
+    },
+    {
+      "id": "legalbench_rag:cuad/GentechHoldingsInc_20190808_1-A_EX1A-6 MAT CTRCT_11776814_EX1A-6 MAT CTRCT_Distributor Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/GentechHoldingsInc_20190808_1-A_EX1A-6 MAT CTRCT_11776814_EX1A-6 MAT CTRCT_Distributor Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/GentechHoldingsInc_20190808_1-A_EX1A-6 MAT CTRCT_11776814_EX1A-6 MAT CTRCT_Distributor Agreement.txt",
+      "modality": "text",
+      "char_length": 26733,
+      "sha256": "d227de8dd0e5e03ed4b7dee2b451f01aa6ea195295539ab6453cb220acb6a930"
+    },
+    {
+      "id": "legalbench_rag:cuad/GpaqAcquisitionHoldingsInc_20200123_S-4A_EX-10.8_11951679_EX-10.8_Service Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/GpaqAcquisitionHoldingsInc_20200123_S-4A_EX-10.8_11951679_EX-10.8_Service Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/GpaqAcquisitionHoldingsInc_20200123_S-4A_EX-10.8_11951679_EX-10.8_Service Agreement.txt",
+      "modality": "text",
+      "char_length": 55075,
+      "sha256": "9d8942925e1900a35876bf5398d788b28095ea16e207899b0e7d60afb9e44857"
+    },
+    {
+      "id": "legalbench_rag:cuad/HEALTHGATEDATACORP_11_24_1999-EX-10.1-HOSTING AND MANAGEMENT AGREEMENT - Escrow Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/HEALTHGATEDATACORP_11_24_1999-EX-10.1-HOSTING AND MANAGEMENT AGREEMENT - Escrow Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/HEALTHGATEDATACORP_11_24_1999-EX-10.1-HOSTING AND MANAGEMENT AGREEMENT - Escrow Agreement.txt",
+      "modality": "text",
+      "char_length": 35612,
+      "sha256": "a882b126b747c9f0fbdd79a2d197e132d6b06ca49335e3f02291557d324c10fd"
+    },
+    {
+      "id": "legalbench_rag:cuad/HUBEIMINKANGPHARMACEUTICALLTD_09_19_2006-EX-10.1-OUTSOURCING AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/HUBEIMINKANGPHARMACEUTICALLTD_09_19_2006-EX-10.1-OUTSOURCING AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/HUBEIMINKANGPHARMACEUTICALLTD_09_19_2006-EX-10.1-OUTSOURCING AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 11322,
+      "sha256": "a2b8a190b52643fe2dbfa748acca9ef8d40b455779627306680bd657cb963a98"
+    },
+    {
+      "id": "legalbench_rag:cuad/HealthcareIntegratedTechnologiesInc_20190812_8-K_EX-10.1_11776966_EX-10.1_Reseller Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/HealthcareIntegratedTechnologiesInc_20190812_8-K_EX-10.1_11776966_EX-10.1_Reseller Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/HealthcareIntegratedTechnologiesInc_20190812_8-K_EX-10.1_11776966_EX-10.1_Reseller Agreement.txt",
+      "modality": "text",
+      "char_length": 22288,
+      "sha256": "d172327b68fd725ed5c08ba20640023bb56b6e0904d75c65d53bb4acc97092d8"
+    },
+    {
+      "id": "legalbench_rag:cuad/IMAGEWARESYSTEMSINC_12_20_1999-EX-10.22-MAINTENANCE AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/IMAGEWARESYSTEMSINC_12_20_1999-EX-10.22-MAINTENANCE AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/IMAGEWARESYSTEMSINC_12_20_1999-EX-10.22-MAINTENANCE AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 21778,
+      "sha256": "a3434e0b2e5eb0f8d1548c6d7ba40a4f7f46d26f6f7381dbb8831bb929226444"
+    },
+    {
+      "id": "legalbench_rag:cuad/IntegrityFunds_20200121_485BPOS_EX-99.E UNDR CONTR_11948727_EX-99.E UNDR CONTR_Service Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/IntegrityFunds_20200121_485BPOS_EX-99.E UNDR CONTR_11948727_EX-99.E UNDR CONTR_Service Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/IntegrityFunds_20200121_485BPOS_EX-99.E UNDR CONTR_11948727_EX-99.E UNDR CONTR_Service Agreement.txt",
+      "modality": "text",
+      "char_length": 23845,
+      "sha256": "2135a565bb91e5f7a162f64ff162e18cb9e1235993c1874be87ccdf5060e0f04"
+    },
+    {
+      "id": "legalbench_rag:cuad/InvendaCorp_20000828_S-1A_EX-10.2_2588206_EX-10.2_Co-Branding Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/InvendaCorp_20000828_S-1A_EX-10.2_2588206_EX-10.2_Co-Branding Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/InvendaCorp_20000828_S-1A_EX-10.2_2588206_EX-10.2_Co-Branding Agreement.txt",
+      "modality": "text",
+      "char_length": 114759,
+      "sha256": "4db68fb78e12cf32dc661bfdbd17b177783b3af2570f0341efaae1bff0122e3e"
+    },
+    {
+      "id": "legalbench_rag:cuad/LOYALTYPOINTINC_11_16_2004-EX-10.2-RESELLER AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/LOYALTYPOINTINC_11_16_2004-EX-10.2-RESELLER AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/LOYALTYPOINTINC_11_16_2004-EX-10.2-RESELLER AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 117478,
+      "sha256": "290ce4508e7d680d1a8422c7149b8b928c6b5121a9b7e8df711ffc2c78804158"
+    },
+    {
+      "id": "legalbench_rag:cuad/LUCIDINC_04_15_2011-EX-10.9-DISTRIBUTOR AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/LUCIDINC_04_15_2011-EX-10.9-DISTRIBUTOR AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/LUCIDINC_04_15_2011-EX-10.9-DISTRIBUTOR AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 15540,
+      "sha256": "85676ae23975c26b41b9bc868f278c17addb353cf956628ad3c6c6d6108ce716"
+    },
+    {
+      "id": "legalbench_rag:cuad/LegacyEducationAllianceInc_20200330_10-K_EX-10.18_12090678_EX-10.18_Development Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/LegacyEducationAllianceInc_20200330_10-K_EX-10.18_12090678_EX-10.18_Development Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/LegacyEducationAllianceInc_20200330_10-K_EX-10.18_12090678_EX-10.18_Development Agreement.txt",
+      "modality": "text",
+      "char_length": 46255,
+      "sha256": "b7a8cea1bb15131ce75906b63a977426b7aef9300215424caf5c25bb8c92d337"
+    },
+    {
+      "id": "legalbench_rag:cuad/MidwestEnergyEmissionsCorp_20080604_8-K_EX-10.2_3093976_EX-10.2_Content License Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/MidwestEnergyEmissionsCorp_20080604_8-K_EX-10.2_3093976_EX-10.2_Content License Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/MidwestEnergyEmissionsCorp_20080604_8-K_EX-10.2_3093976_EX-10.2_Content License Agreement.txt",
+      "modality": "text",
+      "char_length": 33917,
+      "sha256": "23c6922eb12fba24d2317a693ca12bd18764ec113ec78c4a716e2e6fd455f094"
+    },
+    {
+      "id": "legalbench_rag:cuad/NETGEAR,INC_04_21_2003-EX-10.16-DISTRIBUTOR AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/NETGEAR,INC_04_21_2003-EX-10.16-DISTRIBUTOR AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/NETGEAR,INC_04_21_2003-EX-10.16-DISTRIBUTOR AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 41501,
+      "sha256": "1b4a0744754138176a7a3081a9c89a859248df2013a56f6ef13eeccbc264c9a1"
+    },
+    {
+      "id": "legalbench_rag:cuad/NOVOINTEGRATEDSCIENCES,INC_12_23_2019-EX-10.1-JOINT VENTURE AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/NOVOINTEGRATEDSCIENCES,INC_12_23_2019-EX-10.1-JOINT VENTURE AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/NOVOINTEGRATEDSCIENCES,INC_12_23_2019-EX-10.1-JOINT VENTURE AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 21955,
+      "sha256": "ed8ec45674420e7e9d118f9141a3d0ad67b283c76ff1e2a703d339f731d65c2b"
+    },
+    {
+      "id": "legalbench_rag:cuad/NmfSlfIInc_20200115_10-12GA_EX-10.5_11946987_EX-10.5_Trademark License Agreement.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/NmfSlfIInc_20200115_10-12GA_EX-10.5_11946987_EX-10.5_Trademark License Agreement.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/NmfSlfIInc_20200115_10-12GA_EX-10.5_11946987_EX-10.5_Trademark License Agreement.txt",
+      "modality": "text",
+      "char_length": 17064,
+      "sha256": "4faa34333f1d42ec92b45de88a07eedba7e345d62bb1a2abe0a374662256b27f"
+    },
+    {
+      "id": "legalbench_rag:cuad/OASYSMOBILE,INC_07_05_2001-EX-10.17-OUTSOURCING AGREEMENT.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "cuad/OASYSMOBILE,INC_07_05_2001-EX-10.17-OUTSOURCING AGREEMENT.txt",
+      "category": "cuad",
+      "cache_rel_path": "legalbench_rag/corpus/cuad/OASYSMOBILE,INC_07_05_2001-EX-10.17-OUTSOURCING AGREEMENT.txt",
+      "modality": "text",
+      "char_length": 58860,
+      "sha256": "7c6e1cf6dd98979a0f32ffca628d15a3b51e560ed675bb7ae051a088c8a89fc7"
+    },
+    {
+      "id": "legalbench_rag:privacy_qa/Fiverr.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "privacy_qa/Fiverr.txt",
+      "category": "privacy_qa",
+      "cache_rel_path": "legalbench_rag/corpus/privacy_qa/Fiverr.txt",
+      "modality": "text",
+      "char_length": 25422,
+      "sha256": "ec00856006e0881345a21f133d79d374e00169325f2ddf37dc3e824f06398ac3"
+    },
+    {
+      "id": "legalbench_rag:privacy_qa/Groupon.txt",
+      "dataset": "legalbench_rag",
+      "source_id": "privacy_qa/Groupon.txt",
+      "category": "privacy_qa",
+      "cache_rel_path": "legalbench_rag/corpus/privacy_qa/Groupon.txt",
+      "modality": "text",
+      "char_length": 27447,
+      "sha256": "578cb23d14675062b43c7855729c3f6ef5b4e480a93b7e992d6c9e7f2b8b4c91"
+    },
+    {
+      "id": "liquidai_extraction:ext-06506",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06506",
+      "category": "pet_vaccination_record",
+      "language": "ja",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 972,
+      "doc_sha256": "f8ab0d82721d7fd3d24cc5f9142aed94c7124cca6e4559d4cd5183c173a83ebe"
+    },
+    {
+      "id": "liquidai_extraction:ext-06507",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06507",
+      "category": "vehicle_accident_report",
+      "language": "en",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 1631,
+      "doc_sha256": "3ffb9eb3d3396953da276767538d3e7dc087d8302903ebe7ef205ae3382cebb5"
+    },
+    {
+      "id": "liquidai_extraction:ext-06508",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06508",
+      "category": "pet_vaccination_record",
+      "language": "ar",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 2551,
+      "doc_sha256": "3e422eb864f6db16303412d22ef23ee6d3c616017780d73ed72aa37714ccc078"
+    },
+    {
+      "id": "liquidai_extraction:ext-06509",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06509",
+      "category": "vehicle_accident_report",
+      "language": "ko",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 933,
+      "doc_sha256": "c1e6f816f52208a99b7af79ef8b77a89b986b324f35302e7b26f8398f04b155a"
+    },
+    {
+      "id": "liquidai_extraction:ext-06510",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06510",
+      "category": "subscription_renewal_notice",
+      "language": "en",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 1490,
+      "doc_sha256": "2964cc773ad32351d7ac0e22eb9af857cdac6528c5f5583229a8930a65ecf84f"
+    },
+    {
+      "id": "liquidai_extraction:ext-06511",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06511",
+      "category": "real_estate_listing",
+      "language": "hi",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 1898,
+      "doc_sha256": "ef417532c1e41884293a61961ce27d01a995e1f4c728a2d9147397ac03eda601"
+    },
+    {
+      "id": "liquidai_extraction:ext-06513",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06513",
+      "category": "subscription_renewal_notice",
+      "language": "pt",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 744,
+      "doc_sha256": "956e8b9d593df3791ae7debb279fe673088305c6ba4304a2dba9d9e44e254e60"
+    },
+    {
+      "id": "liquidai_extraction:ext-06515",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06515",
+      "category": "subscription_renewal_notice",
+      "language": "zh",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 684,
+      "doc_sha256": "86c46c7a30df255d902b63dc8a04c31c4104185f32ccc13ee1daf64bb1b90901"
+    },
+    {
+      "id": "liquidai_extraction:ext-06516",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06516",
+      "category": "course_enrollment_confirmation",
+      "language": "fr",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 1343,
+      "doc_sha256": "2b02beef13adc9d70cf7b45f5b21b1c5506512f1e3a00b0e0e932df2d297571c"
+    },
+    {
+      "id": "liquidai_extraction:ext-06519",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06519",
+      "category": "subscription_renewal_notice",
+      "language": "es",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 952,
+      "doc_sha256": "285ab41e9a22d34390baf920cb5d4ce58dc344d817bccfc3b0be3856a6e1e5a9"
+    },
+    {
+      "id": "liquidai_extraction:ext-06520",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06520",
+      "category": "pet_vaccination_record",
+      "language": "de",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 1507,
+      "doc_sha256": "72e566a1071326a853bfb2e9d32bb6e493bf8eccb93217e554b3f078e8ffab21"
+    },
+    {
+      "id": "liquidai_extraction:ext-06521",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06521",
+      "category": "vehicle_accident_report",
+      "language": "es",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 2073,
+      "doc_sha256": "6cec6e2e34575de53667c2c8c3cc686ec4d985cb7a6a6f9f4525e0d8f98e89fc"
+    },
+    {
+      "id": "liquidai_extraction:ext-06522",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06522",
+      "category": "real_estate_listing",
+      "language": "en",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 2746,
+      "doc_sha256": "152172ab08478dce4f660fbc5f43f982268bc493ef08b51a293aa2122f25d2b3"
+    },
+    {
+      "id": "liquidai_extraction:ext-06527",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06527",
+      "category": "vehicle_accident_report",
+      "language": "pt",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 2269,
+      "doc_sha256": "44f9ab799e2752df678c958ff345bb99803bf651da9c9ba699f167c7edc149c5"
+    },
+    {
+      "id": "liquidai_extraction:ext-06528",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06528",
+      "category": "subscription_renewal_notice",
+      "language": "ru",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 1214,
+      "doc_sha256": "1c2feb177dc1242d55d0b9237cfacf22c3625b75c0302b221cf0fc43eb391c86"
+    },
+    {
+      "id": "liquidai_extraction:ext-06529",
+      "dataset": "liquidai_extraction",
+      "source_id": "ext-06529",
+      "category": "real_estate_listing",
+      "language": "th",
+      "cache_rel_path": "liquidai_extraction/test_unseen.parquet",
+      "modality": "text",
+      "char_length": 560,
+      "doc_sha256": "bfc84fe0514113a86191ece4345ba4920f130ed259615fb6116f0b8b09bb5c72"
+    }
+  ]
+}

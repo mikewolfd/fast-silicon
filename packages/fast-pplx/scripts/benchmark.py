@@ -236,28 +236,10 @@ def _wired_limit_ctx() -> Iterator[int | None]:
 
 @contextmanager
 def _hw_lock() -> Iterator[None]:
-    if os.environ.get("M4_GPU_LOCK_HELD") == "1":
-        yield
-        return
-    import fcntl
+    from fast_shared.bench import gpu_validation_lock
 
-    fd = os.open(_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        prev = os.environ.get("M4_GPU_LOCK_HELD")
-        os.environ["M4_GPU_LOCK_HELD"] = "1"
-        try:
-            yield
-        finally:
-            if prev is None:
-                os.environ.pop("M4_GPU_LOCK_HELD", None)
-            else:
-                os.environ["M4_GPU_LOCK_HELD"] = prev
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+    with gpu_validation_lock(lock_path=_LOCK_PATH, label="fast_pplx_benchmark"):
+        yield
 
 
 def _preflight_quiescence(*, allow_contended: bool) -> list[str]:
