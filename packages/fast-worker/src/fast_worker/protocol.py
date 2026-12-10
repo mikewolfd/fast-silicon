@@ -671,6 +671,7 @@ class CoordinatorClient(Protocol):
         include_why: bool = False,
         include_terminal: bool = False,
         queue: str | None = None,
+        tag: str | None = None,
         limit: int = 100,
     ) -> ClusterStatus:
         """GET /v1/status (strictly read-only)."""
@@ -727,6 +728,10 @@ class CoordinatorClient(Protocol):
         """POST /v1/jobs."""
         ...
 
+    def submit_job_result(self, spec: JobSpec) -> SubmitJobResult:
+        """POST /v1/jobs returning job record and idempotent dedupe metadata."""
+        ...
+
     def list_jobs(
         self,
         *,
@@ -734,6 +739,7 @@ class CoordinatorClient(Protocol):
         queue: str | None = None,
         node_id: str | None = None,
         group: str | None = None,
+        tag: str | None = None,
         include_terminal: bool = True,
         limit: int = 100,
     ) -> list[JobRecord]:
@@ -778,6 +784,8 @@ class CoordinatorClient(Protocol):
         fencing_token: int,
         *,
         lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        last_output_at: float | None = None,
+        last_log_line: str | None = None,
     ) -> LeaseHeartbeatResult:
         """POST /v1/jobs/{job_id}/heartbeat."""
         ...
@@ -856,4 +864,13 @@ class CoordinatorClient(Protocol):
 
     def download_artifact(self, job_id: str, name: str) -> bytes:
         """GET /v1/jobs/{job_id}/artifacts/{name}."""
+        ...
+
+    def gc(
+        self,
+        *,
+        older_than_sec: float = 7.0 * 86400.0,
+        dry_run: bool = False,
+    ) -> GcResult:
+        """POST /v1/gc."""
         ...

@@ -25,6 +25,7 @@ import pytest
 
 from fast_worker import cli, sync
 from fast_worker.models import (
+    ACTIVE_JOB_STATES,
     PROFILE_PRESETS,
     BurdenState,
     CoreTier,
@@ -48,8 +49,10 @@ from fast_worker.protocol import (
     ConflictError,
     CoordinatorClient,
     FastWorkerError,
+    GcResult,
     LogChunk,
     NotFoundError,
+    SubmitJobResult,
     ValidationError,
 )
 from fast_worker.store import _TUNABLE_JOB_FIELDS
@@ -91,11 +94,15 @@ class FakeCoordinatorClient:
         self.artifacts: dict[tuple[str, str], bytes] = {}
         self.log_chunks: dict[str, list[LogChunk]] = {}
         self.rankings: list[dict[str, Any]] = []
+        self.etas: dict[str, dict[str, float]] = {}
+        self.server_time: float = 1765290000.0
+        self.gc_result: GcResult | None = None
         self.next_job_seq: int = 1
         self.submit_final_state: JobState = JobState.SUCCEEDED
         self.submit_exit_code: int | None = 0
         self.submit_artifact_ids: list[str] = []
         self.on_read_job_logs: Any | None = None
+        self.on_get_job: Any | None = None
 
     def health(self) -> dict[str, Any]:
         self.calls.append(("health", {}))
@@ -107,6 +114,7 @@ class FakeCoordinatorClient:
         include_why: bool = False,
         include_terminal: bool = False,
         queue: str | None = None,
+        tag: str | None = None,
         limit: int = 100,
     ) -> ClusterStatus:
         self.calls.append(
@@ -116,6 +124,7 @@ class FakeCoordinatorClient:
                     "include_why": include_why,
                     "include_terminal": include_terminal,
                     "queue": queue,
+                    "tag": tag,
                     "limit": limit,
                 },
             )
@@ -123,12 +132,16 @@ class FakeCoordinatorClient:
         jobs = list(self.jobs.values())
         if queue is not None:
             jobs = [j for j in jobs if j.queue == queue]
+        if tag is not None:
+            cleaned = tag.strip()
+            jobs = [j for j in jobs if cleaned in j.tags]
         return ClusterStatus(
             nodes=list(self.nodes.values()),
             queues=list(self.queues.values()),
             jobs=jobs[:limit],
             rankings=list(self.rankings) if include_why else [],
-            server_time=1765290000.0,
+            server_time=self.server_time,
+            etas={jid: dict(vals) for jid, vals in self.etas.items()},
         )
 
     def register_node(
@@ -202,6 +215,17 @@ class FakeCoordinatorClient:
         self.jobs[jid] = rec
         return rec
 
+    def submit_job_result(self, spec: JobSpec) -> SubmitJobResult:
+        if spec.dedupe_key is not None:
+            for existing in self.jobs.values():
+                if (
+                    existing.dedupe_key == spec.dedupe_key
+                    and existing.state in ACTIVE_JOB_STATES
+                ):
+                    self.calls.append(("submit_job", {"spec": spec, "deduped": True}))
+                    return SubmitJobResult(job=existing, deduped=True)
+        return SubmitJobResult(job=self.submit_job(spec), deduped=False)
+
     def list_jobs(
         self,
         *,
@@ -209,14 +233,44 @@ class FakeCoordinatorClient:
         queue: str | None = None,
         node_id: str | None = None,
         group: str | None = None,
+        tag: str | None = None,
         include_terminal: bool = True,
         limit: int = 100,
     ) -> list[JobRecord]:
-        del state, queue, node_id, group, include_terminal
-        return list(self.jobs.values())[:limit]
+        self.calls.append(
+            (
+                "list_jobs",
+                {
+                    "state": state,
+                    "queue": queue,
+                    "node_id": node_id,
+                    "group": group,
+                    "tag": tag,
+                    "include_terminal": include_terminal,
+                    "limit": limit,
+                },
+            )
+        )
+        jobs = list(self.jobs.values())
+        if state is not None:
+            jobs = [j for j in jobs if str(j.state) == str(state)]
+        elif not include_terminal:
+            jobs = [j for j in jobs if j.state in ACTIVE_JOB_STATES]
+        if queue is not None:
+            jobs = [j for j in jobs if j.queue == queue]
+        if node_id is not None:
+            jobs = [j for j in jobs if j.node_id == node_id]
+        if group is not None:
+            jobs = [j for j in jobs if j.group == group]
+        if tag is not None:
+            cleaned = tag.strip()
+            jobs = [j for j in jobs if cleaned in j.tags]
+        return jobs[:limit]
 
     def get_job(self, job_id: str) -> JobRecord:
         self.calls.append(("get_job", {"job_id": job_id}))
+        if self.on_get_job is not None:
+            return self.on_get_job(job_id)
         if job_id not in self.jobs:
             raise NotFoundError(f"job {job_id!r} not found")
         return self.jobs[job_id]
@@ -254,7 +308,10 @@ class FakeCoordinatorClient:
         fencing_token: int,
         *,
         lease_ttl_sec: float = 30.0,
+        last_output_at: float | None = None,
+        last_log_line: str | None = None,
     ) -> Any:
+        del job_id, node_id, fencing_token, lease_ttl_sec, last_output_at, last_log_line
         raise NotImplementedError
 
     def release_job(
@@ -360,6 +417,26 @@ class FakeCoordinatorClient:
         if key not in self.artifacts:
             raise NotFoundError(f"artifact {name!r} not found for job {job_id!r}")
         return self.artifacts[key]
+
+    def gc(
+        self,
+        *,
+        older_than_sec: float = 7.0 * 86400.0,
+        dry_run: bool = False,
+    ) -> GcResult:
+        self.calls.append(
+            ("gc", {"older_than_sec": older_than_sec, "dry_run": dry_run})
+        )
+        if self.gc_result is not None:
+            return self.gc_result
+        return GcResult(
+            dry_run=dry_run,
+            older_than_sec=older_than_sec,
+            pruned_jobs=0,
+            pruned_job_ids=[],
+            removed_files=0,
+            freed_bytes=0,
+        )
 
 
 def _make_raw_tar_gz(members: list[tuple[tarfile.TarInfo, bytes | None]]) -> bytes:
@@ -616,7 +693,17 @@ def test_run_detach_on_interrupt_skips_cancel_and_exits_130(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("profile_enum", [Profile.BENCH, Profile.GPU, Profile.CPU, Profile.ANE])
+@pytest.mark.parametrize(
+    "profile_enum",
+    [
+        Profile.BENCH,
+        Profile.GPU,
+        Profile.CPU,
+        Profile.ANE,
+        Profile.MEM_HEAVY,
+        Profile.EXPRESS,
+    ],
+)
 def test_all_four_profiles_match_models_presets(
     profile_enum: Profile,
     monkeypatch: pytest.MonkeyPatch,
@@ -634,6 +721,7 @@ def test_all_four_profiles_match_models_presets(
         assert actual_val == expected_val, (
             f"profile={profile_enum.value} field={field_name}: {actual_val!r} != {expected_val!r}"
         )
+    assert spec.est_sec_auto is True
 
 
 def test_profile_explicit_overrides_and_typed_selectors(
@@ -1532,7 +1620,7 @@ def test_cli_help_cold_start_and_zero_forbidden_imports(tmp_path: Path) -> None:
         stdout_text = proc.stdout
 
     assert min(timings_ms) < 150.0, f"subprocess --help too slow: {timings_ms}"
-    for subcmd in ("up", "serve", "agent", "submit", "run", "status", "tune", "install-service"):
+    for subcmd in ("up", "serve", "agent", "submit", "run", "wait", "status", "tune", "gc", "install-service"):
         assert subcmd in stdout_text
 
     # Also verify subprocess `status --state-dir <empty>` creates zero files and exits 0.
@@ -2184,3 +2272,437 @@ def test_cli_p2_8_up_wildcard_loopback_rewrite_and_try_finally_shutdown(
 
     assert cli.main(["up", "--state-dir", str(tmp_path / "st")]) == 1
     assert events == ["server.start", "server.shutdown"]
+
+
+# ---------------------------------------------------------------------------
+# 10. Iteration CLI Tests: Profiles, Flags, Dedupe, Wait, GC, Status ETAs/Live
+# ---------------------------------------------------------------------------
+
+
+def test_cli_new_job_flags_profiles_autocal_and_dedupe(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeCoordinatorClient()
+    fake.submit_final_state = JobState.QUEUED
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    # 1. All new submit flags wired into JobSpec cleanly (explicit --est-sec -> est_sec_auto=False).
+    rc = cli.main(
+        [
+            "submit",
+            "--profile",
+            "mem-heavy",
+            "--tag",
+            "eval",
+            "--tag",
+            "nightly",
+            "--dedupe-key",
+            "build-key-1",
+            "--unbounded",
+            "--stall-timeout-sec",
+            "180",
+            "--preflight",
+            "git status --short",
+            "--min-free-swap-mb",
+            "3072",
+            "--cow-overlay",
+            "--artifact-sync-mode",
+            "rsync",
+            "--est-sec",
+            "45",
+            "--json",
+            "--",
+            "cargo",
+            "build",
+        ]
+    )
+    assert rc == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["deduped"] is False
+    first_id = out1["job_id"]
+    spec: JobSpec = fake.calls[-1][1]["spec"]
+    assert spec.queue == "mem"
+    assert spec.workload_class == WorkloadClass.MEM_HEAVY
+    assert spec.tags == ("eval", "nightly")
+    assert spec.dedupe_key == "build-key-1"
+    assert spec.unbounded is True
+    assert spec.stall_timeout_sec == 180.0
+    assert spec.preflight_cmd == "git status --short"
+    assert spec.min_free_swap_mb == 3072.0
+    assert spec.cow_overlay is True
+    assert spec.artifact_sync_mode == "rsync"
+    assert spec.est_sec == 45.0
+    assert spec.est_sec_auto is False
+
+    # 2. Idempotent submit with same --dedupe-key reuses active job (JSON and text output).
+    rc_dup_json = cli.main(
+        [
+            "submit",
+            "--profile",
+            "mem-heavy",
+            "--dedupe-key",
+            "build-key-1",
+            "--json",
+            "--",
+            "cargo",
+            "build",
+        ]
+    )
+    assert rc_dup_json == 0
+    out_dup = json.loads(capsys.readouterr().out)
+    assert out_dup["deduped"] is True
+    assert out_dup["job_id"] == first_id
+
+    rc_dup_text = cli.main(
+        [
+            "submit",
+            "--profile",
+            "mem-heavy",
+            "--dedupe-key",
+            "build-key-1",
+            "--",
+            "cargo",
+            "build",
+        ]
+    )
+    assert rc_dup_text == 0
+    captured_dup = capsys.readouterr()
+    assert captured_dup.out.strip() == first_id
+    assert "deduped" in captured_dup.err.lower()
+
+    # 3. Express profile defaults & est_sec_auto=True when --est-sec is omitted.
+    rc_exp = cli.main(["submit", "--profile", "express", "--", "pytest", "gpu_smoke.py"])
+    assert rc_exp == 0
+    _ = capsys.readouterr()
+    exp_spec: JobSpec = fake.calls[-1][1]["spec"]
+    assert exp_spec.queue == "gpu"
+    assert exp_spec.est_sec == 20.0
+    assert exp_spec.timeout_sec == 60.0
+    assert exp_spec.est_sec_auto is True
+
+    # 3b. Deduped `run --json` attaches to active job and sets deduped=True.
+    fake.log_chunks[first_id] = [LogChunk(offset=0, next_offset=3, data="ok\n", eof=True)]
+    fake.jobs[first_id].state = JobState.RUNNING
+
+    def _finish_on_get(jid: str) -> JobRecord:
+        rec = fake.jobs[jid]
+        if jid == first_id:
+            rec.state = JobState.SUCCEEDED
+            rec.exit_code = 0
+        return rec
+
+    fake.on_get_job = _finish_on_get
+    rc_run_dup = cli.main(
+        [
+            "--json",
+            "run",
+            "--profile",
+            "mem-heavy",
+            "--dedupe-key",
+            "build-key-1",
+            "--",
+            "cargo",
+            "build",
+        ]
+    )
+    assert rc_run_dup == 0
+    run_dup_out = json.loads(capsys.readouterr().out)
+    assert run_dup_out["deduped"] is True
+    assert run_dup_out["job"]["job_id"] == first_id
+    fake.on_get_job = None
+
+    # 4. --profile mem-heavy --pausable rejected locally before network.
+    monkeypatch.setattr(
+        cli,
+        "_connect_client",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should fail locally")),
+    )
+    assert cli.main(["submit", "--profile", "mem-heavy", "--pausable", "--", "true"]) == 2
+    _ = capsys.readouterr()
+
+
+def test_cli_wait_by_id_tag_json_exit_codes_timeout_and_sigint(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Validation: wait without job_id or --tag fails locally with exit 2.
+    monkeypatch.setattr(
+        cli,
+        "_connect_client",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must validate locally")),
+    )
+    assert cli.main(["wait"]) == 2
+    assert "wait requires" in capsys.readouterr().err
+
+    # 2. Single job wait transitions QUEUED -> SUCCEEDED and returns receipt in --json.
+    fake = FakeCoordinatorClient()
+    receipt_1 = JobReceipt(
+        job_id="j-ok",
+        node_id="m4-node",
+        state="succeeded",
+        exit_code=0,
+        duration_sec=2.5,
+        git_head="deadbeef",
+        git_dirty=False,
+        valid_row61=True,
+    ).to_dict()
+    fake.jobs["j-ok"] = JobRecord(
+        job_id="j-ok",
+        spec=JobSpec(cmd=["python", "eval.py"], tags=("batch-1",)),
+        state=JobState.QUEUED,
+    )
+    poll_count = 0
+
+    def _progress_get_job(jid: str) -> JobRecord:
+        nonlocal poll_count
+        poll_count += 1
+        rec = fake.jobs[jid]
+        if jid == "j-ok" and poll_count >= 2:
+            rec.state = JobState.SUCCEEDED
+            rec.exit_code = 0
+            rec.receipt = receipt_1
+        return rec
+
+    fake.on_get_job = _progress_get_job
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    rc_single = cli.main(["wait", "j-ok", "--poll-interval", "0.01", "--json"])
+    assert rc_single == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["exit_code"] == 0
+    assert payload["timed_out"] is False
+    assert payload["job"]["job_id"] == "j-ok"
+    assert payload["receipt"]["valid_row61"] is True
+    assert payload["receipts"]["j-ok"]["git_head"] == "deadbeef"
+    assert len(payload["jobs"]) == 1
+
+    # 3. Multi-job wait by --tag propagates first non-zero exit_code; missing tag returns 1.
+    fake.on_get_job = None
+    fake.jobs["j-fail"] = JobRecord(
+        job_id="j-fail",
+        spec=JobSpec(cmd=["python", "bad.py"], tags=("batch-1",)),
+        state=JobState.FAILED,
+        exit_code=7,
+    )
+    fake.jobs["j-cancel"] = JobRecord(
+        job_id="j-cancel",
+        spec=JobSpec(cmd=["python", "stop.py"], tags=("batch-cancel",)),
+        state=JobState.CANCELLED,
+        exit_code=None,
+    )
+    rc_tag_fail = cli.main(["wait", "--tag", "batch-1", "--json"])
+    assert rc_tag_fail == 7
+    multi = json.loads(capsys.readouterr().out)
+    assert multi["exit_code"] == 7
+    assert "job" not in multi
+    assert {j["job_id"] for j in multi["jobs"]} == {"j-ok", "j-fail"}
+
+    rc_cancel = cli.main(["wait", "--tag", "batch-cancel"])
+    assert rc_cancel == 1
+    _ = capsys.readouterr()
+
+    rc_missing_tag = cli.main(["wait", "--tag", "no-such-tag"])
+    assert rc_missing_tag == 1
+    _ = capsys.readouterr()
+
+    # 4. Wait timeout returns 124 without cancelling remote job.
+    fake.jobs["j-slow"] = JobRecord(
+        job_id="j-slow",
+        spec=JobSpec(cmd=["sleep", "60"]),
+        state=JobState.RUNNING,
+    )
+    rc_to = cli.main(
+        ["wait", "j-slow", "--timeout-sec", "0.04", "--poll-interval", "0.01", "--json"]
+    )
+    assert rc_to == 124
+    to_payload = json.loads(capsys.readouterr().out)
+    assert to_payload["timed_out"] is True
+    assert to_payload["exit_code"] == 124
+    assert [name for name, _ in fake.calls if name == "cancel_job"] == []
+
+    # 5. SIGINT during wait exits 130 cleanly WITHOUT cancelling remote jobs.
+    sig_calls = 0
+
+    def _sigint_on_second_poll(jid: str) -> JobRecord:
+        nonlocal sig_calls
+        sig_calls += 1
+        if sig_calls == 2:
+            os.kill(os.getpid(), signal.SIGINT)
+        return fake.jobs[jid]
+
+    fake.on_get_job = _sigint_on_second_poll
+    rc_sig = cli.main(["wait", "j-slow", "--poll-interval", "0.01"])
+    captured_sig = capsys.readouterr()
+    assert rc_sig == 130
+    assert "left running" in captured_sig.err
+    assert [name for name, _ in fake.calls if name == "cancel_job"] == []
+
+
+def test_cli_gc_and_parse_duration_spec(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.parse_duration_spec("7d") == pytest.approx(7.0 * 86400.0)
+    assert cli.parse_duration_spec("24h") == pytest.approx(86400.0)
+    assert cli.parse_duration_spec("30m") == pytest.approx(1800.0)
+    assert cli.parse_duration_spec("3600s") == pytest.approx(3600.0)
+    assert cli.parse_duration_spec("2w") == pytest.approx(2.0 * 604800.0)
+    assert cli.parse_duration_spec("86400") == pytest.approx(86400.0)
+    assert cli.parse_duration_spec("1.5h") == pytest.approx(5400.0)
+    assert cli.parse_duration_spec("0") == 0.0
+    assert cli.parse_duration_spec("0s") == 0.0
+
+    for bad in ("", "   ", "-5d", "-1", "nan", "inf", "10y", "10ms", "abc", "d"):
+        with pytest.raises(ValidationError):
+            cli.parse_duration_spec(bad)
+
+    fake = FakeCoordinatorClient()
+    fake.gc_result = GcResult(
+        dry_run=True,
+        older_than_sec=86400.0,
+        pruned_jobs=3,
+        pruned_job_ids=["j1", "j2", "j3"],
+        removed_files=5,
+        freed_bytes=2 * 1024 * 1024,
+    )
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    rc_dry = cli.main(["gc", "--older-than", "24h", "--dry-run", "--json"])
+    assert rc_dry == 0
+    gc_json = json.loads(capsys.readouterr().out)
+    assert gc_json["dry_run"] is True
+    assert gc_json["pruned_jobs"] == 3
+    assert fake.calls[-1] == ("gc", {"older_than_sec": 86400.0, "dry_run": True})
+
+    fake.gc_result = GcResult(
+        dry_run=False,
+        older_than_sec=7.0 * 86400.0,
+        pruned_jobs=2,
+        pruned_job_ids=["j1", "j2"],
+        removed_files=4,
+        freed_bytes=1048576,
+    )
+    rc_default = cli.main(["gc"])
+    assert rc_default == 0
+    gc_text = capsys.readouterr().out
+    assert "pruned_jobs=2" in gc_text
+    assert "removed_files=4" in gc_text
+    assert fake.calls[-1] == ("gc", {"older_than_sec": 7.0 * 86400.0, "dry_run": False})
+
+    # Invalid --older-than fails locally with exit 2 before contacting coordinator.
+    monkeypatch.setattr(
+        cli,
+        "_connect_client",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must fail locally")),
+    )
+    assert cli.main(["gc", "--older-than", "bogus"]) == 2
+    _ = capsys.readouterr()
+
+    # Unreachable local coordinator returns exit 1 cleanly (auto_start=False).
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: None)
+    assert cli.main(["gc"]) == 1
+    assert "not running" in capsys.readouterr().err
+
+
+def test_cli_status_etas_overrun_liveness_flock_holder_nodes_swap_and_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeCoordinatorClient()
+    fake.server_time = 2000.0
+    fake.nodes["m4-pro"] = NodeRecord(
+        node_id="m4-pro",
+        caps=NodeCapabilities(chip_family="M4 Pro", mem_gb=48.0, gpu_cores=20),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=30.0,
+            external_flock_held=True,
+            external_flock_holder="pid=12345 cmd=python3",
+        ),
+    )
+    fake.jobs["j-run"] = JobRecord(
+        job_id="j-run",
+        spec=JobSpec(cmd=["python", "train.py"], queue="gpu", tags=("eval",), est_sec=60.0),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+        started_at=1900.0,
+        last_output_at=1988.0,
+        last_log_line="epoch 4 loss=0.312 " + ("x" * 60),
+    )
+    fake.jobs["j-run-ok"] = JobRecord(
+        job_id="j-run-ok",
+        spec=JobSpec(cmd=["python", "eval2.py"], queue="cpu", tags=("eval",), est_sec=60.0),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+        started_at=1970.0,
+    )
+    fake.jobs["j-queued"] = JobRecord(
+        job_id="j-queued",
+        spec=JobSpec(cmd=["python", "next.py"], queue="gpu", tags=("eval",), est_sec=240.0),
+        state=JobState.QUEUED,
+    )
+    fake.jobs["j-other"] = JobRecord(
+        job_id="j-other",
+        spec=JobSpec(cmd=["python", "other.py"], queue="cpu", tags=("other",)),
+        state=JobState.QUEUED,
+    )
+    fake.jobs["j-done"] = JobRecord(
+        job_id="j-done",
+        spec=JobSpec(cmd=["python", "bench.py"], queue="gpu"),
+        state=JobState.SUCCEEDED,
+        exit_code=0,
+        receipt=JobReceipt(
+            job_id="j-done",
+            node_id="m4-pro",
+            state="succeeded",
+            exit_code=0,
+            duration_sec=10.5,
+            git_head="abc123def456",
+            git_dirty=True,
+            valid_row61=False,
+        ).to_dict(),
+    )
+    fake.etas = {
+        "j-run": {"start_eta_sec": 0.0, "done_eta_sec": 0.0, "overrun_sec": 40.0},
+        "j-run-ok": {"start_eta_sec": 0.0, "done_eta_sec": 30.0, "overrun_sec": 0.0},
+        "j-queued": {"start_eta_sec": 12.0, "done_eta_sec": 252.0, "overrun_sec": 0.0},
+    }
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    # status --why --tag eval: filters jobs, displays ETA/overrun/idle/last + external_flock_holder!
+    rc = cli.main(["status", "--why", "--tag", "eval"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert fake.calls[-1][0] == "status"
+    assert fake.calls[-1][1]["tag"] == "eval"
+    assert "j-run" in out
+    assert "j-run-ok" in out
+    assert "j-queued" in out
+    assert "j-other" not in out
+    assert "overrun (+40s)" in out
+    assert "rem~+30s" in out
+    assert "idle=12s" in out
+    assert 'last="epoch 4 loss=0.312 ' in out
+    assert "start~+12s / done~+4.2m" in out
+    assert "external_flock_held=true" in out
+    assert "external_flock_holder=pid=12345 cmd=python3" in out
+
+    # nodes set --min-free-swap-mb
+    rc_node = cli.main(["nodes", "set", "m4-pro", "--min-free-swap-mb", "2048", "--json"])
+    assert rc_node == 0
+    node_payload = json.loads(capsys.readouterr().out)
+    assert node_payload["config"]["min_free_swap_mb"] == 2048.0
+    assert fake.calls[-1] == (
+        "update_node",
+        {"node_id": "m4-pro", "updates": {"min_free_swap_mb": 2048.0}},
+    )
+
+    # receipt text includes git_head, git_dirty, and valid_row61
+    rc_rec = cli.main(["receipt", "j-done"])
+    assert rc_rec == 0
+    rec_out = capsys.readouterr().out
+    assert "git_head: abc123def456" in rec_out
+    assert "git_dirty: True" in rec_out
+    assert "valid_row61: False" in rec_out
+

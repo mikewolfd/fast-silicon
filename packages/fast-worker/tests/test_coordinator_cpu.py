@@ -55,11 +55,14 @@ from fast_worker.models import (
 )
 from fast_worker.protocol import (
     API_VERSION,
+    ROUTE_GC,
     AuthError,
     ConflictError,
     CoordinatorClient,
     FencingAbortError,
+    GcResult,
     NotFoundError,
+    SubmitJobResult,
     ValidationError,
 )
 
@@ -233,7 +236,9 @@ def test_http_client_matches_frozen_protocol_and_no_heavy_imports(tmp_path: Path
         for name, member in inspect.getmembers(CoordinatorClient, predicate=inspect.isfunction)
         if not name.startswith("_")
     ]
-    assert len(proto_methods) == 24
+    assert len(proto_methods) == 26
+    assert "gc" in proto_methods
+    assert "submit_job_result" in proto_methods
     for name in proto_methods:
         proto_sig = inspect.signature(getattr(CoordinatorClient, name))
         impl_sig = inspect.signature(getattr(HttpCoordinatorClient, name))
@@ -241,10 +246,26 @@ def test_http_client_matches_frozen_protocol_and_no_heavy_imports(tmp_path: Path
             f"Signature mismatch on {name}: {proto_sig} vs {impl_sig}"
         )
 
+    assert "tag" in inspect.signature(CoordinatorClient.status).parameters
+    assert "tag" in inspect.signature(CoordinatorClient.list_jobs).parameters
+    hb_params = inspect.signature(CoordinatorClient.heartbeat_job).parameters
+    assert "last_output_at" in hb_params
+    assert "last_log_line" in hb_params
+
     env = dict(os.environ)
     env["PYTHONPATH"] = _SRC_DIR
     script = (
-        "import sys\n"
+        "import sys, time\n"
+        "t0 = time.perf_counter()\n"
+        "import fast_worker\n"
+        "bare_ms = (time.perf_counter() - t0) * 1000.0\n"
+        "assert bare_ms < 25.0, f'bare import too slow: {bare_ms:.2f}ms'\n"
+        "for sym in (\n"
+        "    'effective_wall_timeout_sec', 'compute_valid_row61', 'sanitize_log_line',\n"
+        "    'estimate_queue_etas', 'GcRequest', 'GcResult', 'SubmitJobResult',\n"
+        "    'JobHeartbeatPayload', 'ROUTE_GC', 'MEM_WORKLOAD_CLASSES', 'parse_duration_spec',\n"
+        "):\n"
+        "    assert getattr(fast_worker, sym) is not None, f'missing export: {sym}'\n"
         "import fast_worker.coordinator\n"
         "import fast_worker.client\n"
         "assert 'mlx' not in sys.modules, 'mlx unexpectedly loaded'\n"
@@ -1717,4 +1738,186 @@ def test_p2_5_strict_content_length_client_port_validation_and_incomplete_read(
                 "{}"
             ).encode("ascii")
             assert _send_raw_http(bad_req) == 400, f"Expected 400 for Content-Length: {bad_cl!r}"
+
+
+# ---------------------------------------------------------------------------
+# Iteration Tests: /v1/gc, Dedupe Submit, Tag Filtering, ETAs, Heartbeat Liveness
+# ---------------------------------------------------------------------------
+
+
+def test_coordinator_gc_dedupe_tags_etas_and_liveness_heartbeat(tmp_path: Path) -> None:
+    with _make_server(tmp_path) as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        auth_hdr = {"Authorization": f"Bearer {srv.token}"}
+        client.register_node("m4-node", _gpu_caps())
+
+        # 1. Auth & method enforcement on POST /v1/gc.
+        code_unauth, hdrs_unauth, _ = _raw_http_request(
+            f"{srv.url}{ROUTE_GC}", method="POST", body=b"{}"
+        )
+        assert code_unauth == 401
+        assert hdrs_unauth.get("WWW-Authenticate") == "Bearer"
+
+        code_get, _, _ = _raw_http_request(
+            f"{srv.url}{ROUTE_GC}", method="GET", headers=auth_hdr
+        )
+        assert code_get == 405
+
+        with pytest.raises(ValidationError):
+            client.gc(older_than_sec=-10.0)
+
+        # 2. Idempotent POST /v1/jobs with dedupe_key (SubmitJobResult + backward-compatible submit_job).
+        spec_dedupe = JobSpec(
+            cmd=["echo", "gpu-1"],
+            queue="gpu",
+            workload_class=WorkloadClass.GPU_DECODE,
+            est_sec=90.0,
+            tags=("eval", "nightly"),
+            dedupe_key="nightly-eval-01",
+        )
+        sub1 = client.submit_job_result(spec_dedupe)
+        assert isinstance(sub1, SubmitJobResult)
+        assert sub1.deduped is False
+        j1 = sub1.job
+
+        # Second submission with same dedupe_key returns existing job and deduped=True (HTTP 200).
+        status_dup, _, body_dup = _raw_http_request(
+            f"{srv.url}/v1/jobs",
+            method="POST",
+            headers={**auth_hdr, "Content-Type": "application/json"},
+            body=json.dumps(spec_dedupe.to_dict()).encode("utf-8"),
+        )
+        assert status_dup == 200
+        dup_wire = json.loads(body_dup.decode("utf-8"))
+        assert dup_wire["deduped"] is True
+        assert dup_wire["job"]["job_id"] == j1.job_id
+
+        sub2 = client.submit_job_result(spec_dedupe)
+        assert sub2.deduped is True
+        assert sub2.job.job_id == j1.job_id
+
+        # Backward-compatible submit_job() still returns JobRecord directly.
+        j1_compat = client.submit_job(spec_dedupe)
+        assert j1_compat.job_id == j1.job_id
+
+        # Submit two more tagged jobs (one GPU queued behind j1, one CPU with distinct tag).
+        j2 = client.submit_job(
+            JobSpec(
+                cmd=["echo", "gpu-2"],
+                queue="gpu",
+                workload_class=WorkloadClass.GPU_DECODE,
+                est_sec=45.0,
+                tags=("eval", "m4"),
+            )
+        )
+        j3 = client.submit_job(
+            JobSpec(
+                cmd=["echo", "cpu-other"],
+                queue="cpu",
+                workload_class=WorkloadClass.CPU_COMPUTE,
+                est_sec=120.0,
+                tags=("other",),
+            )
+        )
+
+        # 3. Tag filtering on GET /v1/jobs & GET /v1/status.
+        eval_jobs = client.list_jobs(tag="eval")
+        assert {j.job_id for j in eval_jobs} == {j1.job_id, j2.job_id}
+        m4_jobs = client.list_jobs(tag="m4")
+        assert [j.job_id for j in m4_jobs] == [j2.job_id]
+
+        st_eval = client.status(tag="eval")
+        assert {j.job_id for j in st_eval.jobs} == {j1.job_id, j2.job_id}
+        assert j3.job_id not in {j.job_id for j in st_eval.jobs}
+
+        # Reject tag query containing control character with 400.
+        code_bad_tag, _, _ = _raw_http_request(
+            f"{srv.url}/v1/jobs?tag=bad%00tag", headers=auth_hdr
+        )
+        assert code_bad_tag == 400
+
+        # 4. Heartbeat forwards last_output_at + last_log_line & status returns ETAs.
+        claim = client.claim_job("m4-node")
+        assert claim.job is not None
+        running_job = claim.job
+        assert running_job.job_id == j2.job_id  # shortest est_sec=45.0 claimed first
+        tok = running_job.fencing_token
+
+        hb1 = client.heartbeat_job(
+            running_job.job_id,
+            "m4-node",
+            tok,
+            lease_ttl_sec=30.0,
+            last_output_at=1700000000.5,
+            last_log_line="\x1b[32mstep 10 loss=0.42\n",
+        )
+        assert hb1.abort is False
+        live = client.get_job(running_job.job_id)
+        assert live.last_output_at == pytest.approx(1700000000.5)
+        assert live.last_log_line == "step 10 loss=0.42"
+
+        # Subsequent heartbeat without liveness fields preserves previous values.
+        hb2 = client.heartbeat_job(running_job.job_id, "m4-node", tok, lease_ttl_sec=30.0)
+        assert hb2.abort is False
+        live_after = client.get_job(running_job.job_id)
+        assert live_after.last_output_at == pytest.approx(1700000000.5)
+        assert live_after.last_log_line == "step 10 loss=0.42"
+
+        st_etas = client.status()
+        assert running_job.job_id in st_etas.etas
+        assert st_etas.etas[running_job.job_id]["start_eta_sec"] == 0.0
+        assert j1.job_id in st_etas.etas
+        assert st_etas.etas[j1.job_id]["start_eta_sec"] > 0.0
+        assert st_etas.etas[j1.job_id]["done_eta_sec"] > st_etas.etas[j1.job_id]["start_eta_sec"]
+
+        # 5. Complete running job with logs/artifacts, backdate finished_at, and test POST /v1/gc.
+        client.append_job_logs(running_job.job_id, "m4-node", tok, "done line\n")
+        client.upload_artifact(
+            running_job.job_id,
+            "summary.txt",
+            b"ok-result",
+            node_id="m4-node",
+            fencing_token=tok,
+        )
+        client.complete_job(
+            running_job.job_id,
+            "m4-node",
+            tok,
+            state=JobState.SUCCEEDED,
+            exit_code=0,
+        )
+
+        # Backdate finished_at so older_than_sec=3600 selects only the completed job.
+        old_ts = time.time() - 7200.0
+        with srv.store._write_tx() as tx:
+            tx.execute(
+                "UPDATE jobs SET finished_at = ? WHERE job_id = ?",
+                (old_ts, running_job.job_id),
+            )
+
+        dry = client.gc(older_than_sec=3600.0, dry_run=True)
+        assert isinstance(dry, GcResult)
+        assert dry.dry_run is True
+        assert dry.pruned_jobs == 1
+        assert dry.pruned_job_ids == [running_job.job_id]
+        assert dry.removed_files >= 2
+        assert dry.freed_bytes > 0
+        # Dry run must NOT delete DB row or files!
+        assert client.get_job(running_job.job_id).job_id == running_job.job_id
+        assert (srv._logs_dir / f"{running_job.job_id}.log").is_file()
+
+        real_gc = client.gc(older_than_sec=3600.0, dry_run=False)
+        assert real_gc.dry_run is False
+        assert real_gc.pruned_jobs == 1
+        assert real_gc.pruned_job_ids == [running_job.job_id]
+        assert real_gc.removed_files >= 2
+        assert real_gc.freed_bytes > 0
+        with pytest.raises(NotFoundError):
+            client.get_job(running_job.job_id)
+        assert not (srv._logs_dir / f"{running_job.job_id}.log").exists()
+        assert not (srv._artifacts_dir / running_job.job_id).exists()
+        # Active queued jobs MUST survive GC!
+        assert client.get_job(j1.job_id).state == JobState.QUEUED
+        assert client.get_job(j3.job_id).state == JobState.QUEUED
+
 

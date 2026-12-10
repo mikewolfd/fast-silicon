@@ -27,6 +27,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
 
 from .models import (
+    MAX_JOB_TAG_LENGTH,
     TERMINAL_JOB_STATES,
     JobSpec,
     JobState,
@@ -45,11 +46,16 @@ from .protocol import (
     HEADER_AUTHORIZATION,
     MAX_BUNDLE_BYTES,
     MAX_LOG_READ_LIMIT,
+    ROUTE_GC,
     AuthError,
     FastWorkerError,
+    GcRequest,
+    GcResult,
+    JobHeartbeatPayload,
     LeaseHeartbeatResult,
     LogChunk,
     NotFoundError,
+    SubmitJobResult,
     ValidationError,
 )
 from .scheduler import BoPFAgedSJFPolicy, SchedulingPolicy
@@ -179,6 +185,20 @@ def _parse_query_int(params: dict[str, list[str]], key: str, default: int) -> in
         return int(raw, 10)
     except ValueError as exc:
         raise ValidationError(f"query parameter {key!r} must be an integer") from exc
+
+
+def _parse_query_tag(params: dict[str, list[str]]) -> str | None:
+    raw_tag = params.get("tag", [None])[-1]
+    if raw_tag is None:
+        return None
+    cleaned = raw_tag.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_JOB_TAG_LENGTH or any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in cleaned
+    ):
+        raise ValidationError("invalid tag filter")
+    return cleaned
 
 
 def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -927,6 +947,13 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             self._handle_status(query)
             return
 
+        # /v1/gc
+        if f"/{parts[0]}/{section}" == ROUTE_GC and n == 2:
+            if method != "POST":
+                raise FastWorkerError("Method not allowed", status_code=405, error_code="method_not_allowed")
+            self._handle_gc()
+            return
+
         # /v1/nodes...
         if section == "nodes":
             if n == 2:
@@ -1082,12 +1109,14 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             raise ValidationError("limit must be >= 0")
         raw_queue = query.get("queue", [None])[-1]
         queue_name = _validate_segment(raw_queue, "queue") if raw_queue else None
+        tag = _parse_query_tag(query)
 
         status = coord.store.build_cluster_status(
             policy=coord._policy,
             include_why=include_why,
             include_terminal=include_terminal,
             queue=queue_name,
+            tag=tag,
             limit=limit,
         )
         stale_sec = coord._config.node_stale_sec
@@ -1095,6 +1124,18 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             if node.status == "online" and (status.server_time - node.last_heartbeat_at) > stale_sec:
                 node.status = "stale"
         self._send_json(200, status.to_dict())
+
+    def _handle_gc(self) -> None:
+        body = self._read_json_body(allow_empty=True)
+        req = GcRequest.from_dict(body)
+        coord = self.server.coordinator
+        raw_res = coord.store.gc_terminal_jobs(
+            req.older_than_sec,
+            state_dir=coord._state_dir,
+            dry_run=req.dry_run,
+        )
+        result = GcResult.from_dict(raw_res)
+        self._send_json(200, result.to_dict())
 
     def _handle_register_node(self) -> None:
         body = self._read_json_body()
@@ -1165,8 +1206,9 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             if not bundle_file.is_file():
                 raise NotFoundError(f"bundle {bundle_id!r} missing from storage")
 
-        job = coord.store.submit_job(spec)
-        self._send_json(201, job.to_dict())
+        job, deduped = coord.store.submit_job_with_dedupe(spec)
+        result = SubmitJobResult(job=job, deduped=deduped)
+        self._send_json(200 if deduped else 201, result.to_dict())
 
     def _handle_list_jobs(self, query: dict[str, list[str]]) -> None:
         raw_state = query.get("state", [None])[-1]
@@ -1185,6 +1227,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
 
         raw_group = query.get("group", [None])[-1]
         group = raw_group if raw_group else None
+        tag = _parse_query_tag(query)
 
         include_terminal = _parse_query_bool(query, "include_terminal", True)
         limit = _parse_query_int(query, "limit", 100)
@@ -1196,6 +1239,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             queue=queue_name,
             node_id=node_id,
             group=group,
+            tag=tag,
             include_terminal=include_terminal,
             limit=limit,
         )
@@ -1240,14 +1284,15 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_heartbeat_job(self, job_id: str) -> None:
         body = self._read_json_body()
-        node_id = _validate_segment(body.get("node_id"), "node_id")
-        fencing_token = _parse_strict_int(body.get("fencing_token"), "fencing_token")
-        lease_ttl_sec = body.get("lease_ttl_sec", DEFAULT_LEASE_TTL_SEC)
+        hb = JobHeartbeatPayload.from_dict(body)
+        node_id = _validate_segment(hb.node_id, "node_id")
         res = self.server.coordinator.store.renew_lease(
             job_id,
             node_id,
-            fencing_token,
-            lease_ttl_sec=lease_ttl_sec,
+            hb.fencing_token,
+            lease_ttl_sec=hb.lease_ttl_sec,
+            last_output_at=hb.last_output_at,
+            last_log_line=hb.last_log_line,
         )
         payload = LeaseHeartbeatResult(
             abort=bool(res["abort"]),
