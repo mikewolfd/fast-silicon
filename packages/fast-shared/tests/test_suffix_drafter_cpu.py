@@ -867,3 +867,300 @@ def test_suffix_drafter_zero_clone_bit_exact_parity_and_exception_safety(
 
     with pytest.raises(RuntimeError, match="returned False"):
         rollback_matcher_exact(_FailingRollbackMatcher(), 2)
+
+
+def test_zero_clone_wrappers_rollback_propagation_cap_overflow_and_oov_safety(
+    tokenizer: FastGemma4Tokenizer,
+) -> None:
+    """Cover P1/P2 blind-review invariants: wrapper rollback propagation, recursive capability checks,
+    rollback-cap overflow without `deep_copy`, OOV guard with `vocab_size=None`, `draft_tree` exception
+    rollback, and unpruned-vocab bitmask skip."""
+    from fast_gemma4.per_doc_grammar import SyncMatcher as Gemma4SyncMatcher
+    from fast_shared.grammar import (
+        CanonBPEGuard,
+        CanonBPEGuardedMatcher,
+        CanonBPEStaticGuard,
+        GrammarHelper,
+        SyncMatcher as SharedSyncMatcher,
+        WhitespaceGuard,
+        WhitespaceGuardedMatcher,
+        get_canon_bpe_profile,
+        get_whitespace_profile,
+        rollback_matcher_exact,
+        supports_deep_copy,
+        supports_zero_clone_rollback,
+    )
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "enum": ["approved", "rejected"]},
+            "note": {"type": "string"},
+        },
+        "required": ["status", "note"],
+        "additionalProperties": False,
+    }
+    gh = GrammarHelper(tokenizer, schema, whitespace_flexible=True)
+    vocab_n = int(tokenizer.vocab_size)
+    stop_ids = frozenset({int(tokenizer.eos_token_id)})
+    ws_prof = get_whitespace_profile(gh.ltok)
+    canon_prof = get_canon_bpe_profile(gh.ltok, include_other_valid=False)
+
+    # 1. Recursive capability detection (`supports_zero_clone_rollback` & `supports_deep_copy`) across wrappers.
+    class _CloneOnlyInner:
+        def deep_copy(self) -> Any:
+            return _CloneOnlyInner()
+
+        def validate_tokens(self, _t: Sequence[int]) -> bool:
+            return True
+
+        def consume_token(self, _t: int) -> bool:
+            return True
+
+        def compute_ff_tokens(self) -> list[int]:
+            return []
+
+        def is_stopped(self) -> bool:
+            return False
+
+    class _RollbackOnlyInner:
+        def __init__(self, inner: Any) -> None:
+            self._base = inner
+            self.rollback_calls = 0
+
+        def try_consume_tokens(self, tokens: Sequence[int]) -> int:
+            return int(self._base.try_consume_tokens(tokens))
+
+        def consume_token(self, tok_id: int) -> bool:
+            return bool(self._base.consume_token(tok_id))
+
+        def consume_tokens(self, tokens: Sequence[int]) -> bool:
+            return bool(self._base.consume_tokens(tokens))
+
+        def validate_tokens(self, tokens: Sequence[int]) -> Any:
+            return self._base.validate_tokens(tokens)
+
+        def rollback(self, count: int) -> Any:
+            self.rollback_calls += 1
+            return self._base.rollback(count)
+
+        def compute_ff_tokens(self) -> list[int]:
+            return [int(t) for t in self._base.compute_ff_tokens()]
+
+        def is_stopped(self) -> bool:
+            return bool(self._base.is_stopped())
+
+        def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+            self._base.unsafe_compute_mask_ptr(ptr, nbytes)
+
+    wrapped_clone_only = WhitespaceGuardedMatcher(_CloneOnlyInner(), WhitespaceGuard(limit=8, profile=ws_prof))
+    assert supports_zero_clone_rollback(wrapped_clone_only, 1) is False
+    assert supports_deep_copy(wrapped_clone_only) is True
+
+    wrapped_rb_only = WhitespaceGuardedMatcher(
+        _RollbackOnlyInner(gh.new_matcher()), WhitespaceGuard(limit=8, profile=ws_prof)
+    )
+    assert supports_zero_clone_rollback(wrapped_rb_only, 4) is True
+    assert supports_deep_copy(wrapped_rb_only) is False
+
+    # 2. Wrapper `rollback()` propagation: inner `False` returns `False` and leaves `_guard` uncorrupted.
+    class _FailingInner:
+        def try_consume_tokens(self, _t: Sequence[int]) -> int:
+            return 1
+
+        def consume_token(self, _t: int) -> bool:
+            return True
+
+        def rollback(self, _n: int) -> bool:
+            return False
+
+    space_tok = tokenizer.encode(" ")[0]
+    ws_guard = WhitespaceGuard(limit=8, profile=ws_prof)
+    ws_m = WhitespaceGuardedMatcher(_FailingInner(), ws_guard)
+    assert ws_m.consume_token(space_tok) is True
+    run_before = ws_guard.run
+    assert run_before > 0
+    assert ws_m.rollback(1) is False
+    assert ws_guard.run == run_before  # guard untouched when inner rollback failed!
+    with pytest.raises(RuntimeError, match="returned False"):
+        rollback_matcher_exact(ws_m, 1)
+
+    cb_guard = CanonBPEGuard(canon_prof, max_window_tokens=4)
+    cb_m = CanonBPEGuardedMatcher(_FailingInner(), cb_guard, enforce_dynamic=False)
+    assert cb_m.consume_token(space_tok) is True
+    hist_before = len(cb_guard._tokens)
+    assert hist_before == 1
+    assert cb_m.rollback(1) is False
+    assert len(cb_guard._tokens) == hist_before
+    with pytest.raises(RuntimeError, match="returned False"):
+        rollback_matcher_exact(cb_m, 1)
+
+    for sync_cls in (SharedSyncMatcher, Gemma4SyncMatcher):
+        sm = sync_cls(_FailingInner(), _FailingInner())
+        assert sm.consume_token(space_tok) is True
+        assert sm.rollback(1) is False
+        with pytest.raises(RuntimeError, match="returned False"):
+            rollback_matcher_exact(sm, 1)
+
+    # 3. Wrapped production matchers (`WhitespaceGuardedMatcher`, `CanonBPEGuardedMatcher`, `SyncMatcher`)
+    #    work cleanly through `draft_tree` (linear + tree) and `prune_tree_with_grammar` with 0 `deep_copy`
+    #    and 0 `unsafe_compute_mask_ptr` calls on unpruned vocab!
+    class _MaskAndCopySpy:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.deep_copy_calls = 0
+            self.mask_ptr_calls = 0
+
+        def validate_tokens(self, tokens: Sequence[int]) -> Any:
+            return self._inner.validate_tokens(tokens)
+
+        def try_consume_tokens(self, tokens: Sequence[int]) -> int:
+            return int(self._inner.try_consume_tokens(tokens))
+
+        def consume_token(self, tok_id: int) -> bool:
+            return bool(self._inner.consume_token(tok_id))
+
+        def consume_tokens(self, tokens: Sequence[int]) -> bool:
+            return bool(self._inner.consume_tokens(tokens))
+
+        def rollback(self, count: int) -> Any:
+            return self._inner.rollback(count)
+
+        def compute_ff_tokens(self) -> list[int]:
+            return [int(t) for t in self._inner.compute_ff_tokens()]
+
+        def is_stopped(self) -> bool:
+            return bool(self._inner.is_stopped())
+
+        def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+            self.mask_ptr_calls += 1
+            self._inner.unsafe_compute_mask_ptr(ptr, nbytes)
+
+        def deep_copy(self) -> Any:
+            self.deep_copy_calls += 1
+            return _MaskAndCopySpy(self._inner.deep_copy())
+
+    ctx = tokenizer.encode('{"status": "approved", "note": "')
+    drafter = SessionSuffixTree(adaptive_gate=False)
+    for txt in (
+        '{"status": "approved", "note": "alpha_one_two_three"}',
+        '{"status": "approved", "note": "beta_four_five_six"}',
+        '{"status": "approved", "note": "gamma_seven_eight"}',
+        '{"status": "approved", "note": "delta_nine_ten"}',
+    ):
+        drafter.add_session_tokens(tokenizer.encode(txt))
+
+    for wrapper_kind in ("ws", "canon_static", "sync"):
+        base_spy = _MaskAndCopySpy(gh.new_matcher())
+        if wrapper_kind == "ws":
+            wm: Any = WhitespaceGuardedMatcher(base_spy, WhitespaceGuard(limit=16, profile=ws_prof))
+        elif wrapper_kind == "canon_static":
+            wm = CanonBPEGuardedMatcher(base_spy, CanonBPEStaticGuard(canon_prof, eos_token_id=tokenizer.eos_token_id))
+        else:
+            wm = SharedSyncMatcher(base_spy, gh.new_matcher())
+        assert wm.consume_tokens(ctx)
+        t_lin = drafter.draft_tree(ctx, budget=10, matcher=wm, stop_token_ids=stop_ids, json_gram=gh, linear_only=True)
+        t_tr = drafter.draft_tree(ctx, budget=10, matcher=wm, stop_token_ids=stop_ids, json_gram=gh, linear_only=False)
+        raw_t = drafter.draft_tree(ctx, budget=10, matcher=None, stop_token_ids=stop_ids, linear_only=False)
+        p_tr = prune_tree_with_grammar(raw_t, wm, stop_ids, json_gram=gh)
+        assert t_lin.size > 1 and t_tr.size > 1 and p_tr.size > 1
+        assert base_spy.deep_copy_calls == 0
+        # Unpruned vocab skips full 262K bitmask scans!
+        assert base_spy.mask_ptr_calls == 0
+
+    # Pruned `new_to_old` MUST still invoke `unsafe_compute_mask_ptr`!
+    pruned_n2o = np.asarray(sorted(set(tokenizer.encode('{"status": "approved", "note": "alpha_one"}'))), dtype=np.int32)
+    gh_pruned = GrammarHelper(tokenizer, schema, whitespace_flexible=True, new_to_old=pruned_n2o)
+    pruned_spy = _MaskAndCopySpy(gh_pruned.new_matcher())
+    assert pruned_spy.consume_tokens(ctx)
+    _ = drafter.draft_tree(
+        ctx, budget=8, matcher=pruned_spy, stop_token_ids=stop_ids, json_gram=gh_pruned, new_to_old=pruned_n2o
+    )
+    assert pruned_spy.deep_copy_calls == 0
+    assert pruned_spy.mask_ptr_calls >= 1
+
+    # 4. Rollback-cap overflow WITHOUT `deep_copy`: wide tree keeps > rb_cap+1 nodes (depth <= rb_cap),
+    #    and `prune_tree_with_grammar` clamps depth cleanly without AttributeError!
+    class _TightCapGuard:
+        _HISTORY_LIMIT = 3
+        _buf_limit = 3
+        max_window_tokens = 0
+
+    class _TightCapRollbackOnlyMatcher(_RollbackOnlyInner):
+        def __init__(self, inner: Any) -> None:
+            super().__init__(inner)
+            self._guard = _TightCapGuard()
+
+    m_tight = _TightCapRollbackOnlyMatcher(gh.new_matcher())
+    assert m_tight.consume_tokens(ctx)
+    assert supports_deep_copy(m_tight) is False
+    assert supports_zero_clone_rollback(m_tight, 11) is False
+    assert supports_zero_clone_rollback(m_tight, 3) is True
+
+    wide_tree = drafter.draft_tree(
+        ctx, budget=12, matcher=m_tight, stop_token_ids=stop_ids, json_gram=gh, linear_only=False
+    )
+    assert wide_tree.max_depth <= 3
+    assert wide_tree.size > 4  # wide multi-branch tree is NOT shrunk to rb_cap + 1!
+
+    deep_raw = drafter.draft_tree(ctx, budget=12, matcher=None, stop_token_ids=stop_ids, linear_only=True)
+    assert deep_raw.max_depth > 3
+    pruned_tight = prune_tree_with_grammar(deep_raw, m_tight, stop_ids, json_gram=gh)
+    assert pruned_tight.max_depth <= 3
+    assert pruned_tight.size >= 2
+
+    # 5. OOV guard when `vocab_size=None` with `json_gram`: OOV token must NOT poison live LLMatcher!
+    m_oov = gh.new_matcher()
+    assert m_oov.consume_tokens(ctx)
+    oov_id = vocab_n + 99
+    valid_next = tokenizer.encode("alpha")[0]
+    oov_tree = DraftTree(
+        tokens=(ctx[-1], oov_id, valid_next),
+        parent_ids=(-1, 0, 0),
+        depths=(0, 1, 1),
+        causal_mask=build_causal_mask((-1, 0, 0)),
+        confidence=1.0,
+        match_len=1,
+        hit_count=1,
+        is_linear=False,
+        mode="tree",
+    )
+    p_oov = prune_tree_with_grammar(oov_tree, m_oov, stop_ids, json_gram=gh, vocab_size=None)
+    assert oov_id not in p_oov.tokens
+    assert valid_next in p_oov.tokens
+    assert m_oov.is_stopped() is False
+    assert int(m_oov.try_consume_tokens([valid_next])) == 1
+    rollback_matcher_exact(m_oov, 1)
+
+    # 6. Exception rollback inside `SessionSuffixTree.draft_tree` (both linear and best-first).
+    for lin_flag in (True, False):
+        m_ex = _MaskAndCopySpy(gh.new_matcher())
+        assert m_ex.consume_tokens(ctx)
+        words = (vocab_n + 31) // 32
+        buf_b = np.zeros(words, dtype=np.uint32)
+        m_ex.unsafe_compute_mask_ptr(int(buf_b.ctypes.data), int(buf_b.nbytes))
+
+        class _BombGram:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def has_any_allowed(self, _m: Any) -> bool:
+                self.n += 1
+                if self.n >= 3:
+                    raise ValueError("draft_tree boom")
+                return True
+
+        with pytest.raises(ValueError, match="draft_tree boom"):
+            drafter.draft_tree(
+                ctx,
+                budget=10,
+                matcher=m_ex,
+                stop_token_ids=stop_ids,
+                json_gram=_BombGram(),
+                vocab_size=vocab_n,
+                linear_only=lin_flag,
+            )
+        buf_a = np.zeros(words, dtype=np.uint32)
+        m_ex.unsafe_compute_mask_ptr(int(buf_a.ctypes.data), int(buf_a.nbytes))
+        assert np.array_equal(buf_a, buf_b)
+        assert m_ex.deep_copy_calls == 0

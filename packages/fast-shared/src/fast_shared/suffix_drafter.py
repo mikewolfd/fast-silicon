@@ -26,7 +26,13 @@ from typing import AbstractSet, Any
 
 import numpy as np
 
-from .grammar import _effective_rollback_cap, rollback_matcher_exact, supports_zero_clone_rollback
+from .grammar import (
+    _effective_rollback_cap,
+    matcher_has_any_pruned_token as _matcher_has_any_pruned_token,
+    rollback_matcher_exact,
+    supports_deep_copy,
+    supports_zero_clone_rollback,
+)
 
 _SENTINEL: int = -1
 _DEFAULT_MAX_BYTES: int = 4 * 1024 * 1024  # 4 MiB hard cap
@@ -118,37 +124,15 @@ def _is_linear_parents(parent_ids: Sequence[int]) -> bool:
     return True
 
 
-def _matcher_has_any_pruned_token(
-    matcher: Any,
-    json_gram: Any,
-    new_to_old: np.ndarray | None,
-) -> bool:
-    """Return True if at least one token in `new_to_old` is legal under `matcher`."""
-    _ = new_to_old
-    if json_gram is None:
-        return True
-    mask_lock = getattr(json_gram, "_mask_lock", None)
-    mask_ptr = getattr(json_gram, "_mask_ptr", None)
-    mask_nbytes = getattr(json_gram, "_mask_nbytes", None)
-    mask_buf = getattr(json_gram, "_mask_buf", None)
-    k_word = getattr(json_gram, "k_word", None)
-    k_bit = getattr(json_gram, "k_bit", None)
-    if (
-        mask_lock is not None
-        and mask_ptr is not None
-        and mask_nbytes is not None
-        and mask_buf is not None
-        and k_word is not None
-        and k_bit is not None
-    ):
-        with mask_lock:
-            matcher.unsafe_compute_mask_ptr(mask_ptr, mask_nbytes)
-            allowed = ((mask_buf[k_word] >> k_bit) & 1) != 0
-            return bool(np.any(allowed))
-    probe_fn = getattr(json_gram, "has_any_allowed", None)
-    if callable(probe_fn):
-        return bool(probe_fn(matcher))
-    return True
+def _resolve_eff_vocab_size(vocab_size: int | None, json_gram: Any) -> int | None:
+    if vocab_size is not None:
+        return int(vocab_size)
+    if json_gram is not None:
+        ltok = getattr(json_gram, "ltok", None)
+        v = getattr(ltok, "vocab_size", None) if ltok is not None else None
+        if v is not None:
+            return int(v)
+    return None
 
 
 def _token_in_bounds(
@@ -217,11 +201,21 @@ def prune_tree_with_grammar(
             kept_depths.append(kept_depths[p_new] + 1)
         return _rebuild_tree(tree, kept_toks, kept_parents, kept_depths)
 
+    eff_vocab_size = _resolve_eff_vocab_size(vocab_size, json_gram)
     if matcher.is_stopped() or not _matcher_has_any_pruned_token(matcher, json_gram, new_to_old):
         return _singleton_tree(root_tok, match_len=tree.match_len, hit_count=tree.hit_count)
 
     max_d = tree.max_depth
-    if supports_zero_clone_rollback(matcher, max_d):
+    use_zc = supports_zero_clone_rollback(matcher, max_d)
+    eff_max_d = max_d
+    if not use_zc and not supports_deep_copy(matcher):
+        rb_cap = _effective_rollback_cap(matcher, max_d)
+        if rb_cap <= 0 or not supports_zero_clone_rollback(matcher, rb_cap):
+            return _singleton_tree(root_tok, match_len=tree.match_len, hit_count=tree.hit_count)
+        eff_max_d = rb_cap
+        use_zc = True
+
+    if use_zc:
         children = tree.children_map()
         survived: set[int] = {0}
         stack: list[tuple[int, int]] = [(0, 0)]
@@ -239,7 +233,7 @@ def prune_tree_with_grammar(
                 stack[-1] = (u, pos + 1)
                 j = ch[pos]
                 dt = int(tree.tokens[j])
-                if not _token_in_bounds(dt, stop_token_ids, vocab_size, old_to_new):
+                if not _token_in_bounds(dt, stop_token_ids, eff_vocab_size, old_to_new):
                     continue
                 if int(matcher.try_consume_tokens([dt])) != 1:
                     continue
@@ -257,7 +251,7 @@ def prune_tree_with_grammar(
                     consumed_depth -= 1
                     continue
                 survived.add(j)
-                if is_terminal or not children[j]:
+                if is_terminal or not children[j] or consumed_depth >= eff_max_d:
                     rollback_matcher_exact(matcher, 1)
                     consumed_depth -= 1
                 else:
@@ -303,7 +297,7 @@ def prune_tree_with_grammar(
             continue
 
         dt = int(tree.tokens[j])
-        if not _token_in_bounds(dt, stop_token_ids, vocab_size, old_to_new):
+        if not _token_in_bounds(dt, stop_token_ids, eff_vocab_size, old_to_new):
             continue
         if not sim_parent.validate_tokens([dt]):
             continue
@@ -923,6 +917,7 @@ class SessionSuffixTree:
             return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
 
         # Check grammar root precondition before spending time expanding the trie.
+        eff_vocab_size = _resolve_eff_vocab_size(vocab_size, json_gram)
         max_depth = eff_budget - 1
         use_zc_matcher = False
         root_sim: Any = None
@@ -931,13 +926,12 @@ class SessionSuffixTree:
                 self._k0_fallbacks += 1
                 return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
             use_zc_matcher = supports_zero_clone_rollback(matcher, max_depth)
-            if not use_zc_matcher and not hasattr(matcher, "deep_copy"):
+            if not use_zc_matcher and not supports_deep_copy(matcher):
                 rb_cap = _effective_rollback_cap(matcher, max_depth)
                 if rb_cap <= 0 or not supports_zero_clone_rollback(matcher, rb_cap):
                     self._k0_fallbacks += 1
                     return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
                 max_depth = rb_cap
-                eff_budget = min(eff_budget, max_depth + 1)
                 use_zc_matcher = True
             if not use_zc_matcher:
                 root_sim = matcher.deep_copy()
@@ -990,7 +984,7 @@ class SessionSuffixTree:
                         best_child = -1
                         best_terminal = False
                         for tok, cnid in ordered_ch:
-                            if not _token_in_bounds(tok, stop_token_ids, vocab_size, old_to_new):
+                            if not _token_in_bounds(tok, stop_token_ids, eff_vocab_size, old_to_new):
                                 continue
                             if int(matcher.try_consume_tokens([tok])) != 1:
                                 continue
@@ -1042,7 +1036,7 @@ class SessionSuffixTree:
                         cw = trie_w[cnid]
                         if cw <= best_w:
                             continue
-                        if not _token_in_bounds(tok, stop_token_ids, vocab_size, old_to_new):
+                        if not _token_in_bounds(tok, stop_token_ids, eff_vocab_size, old_to_new):
                             continue
                         if matcher is not None:
                             p_sim = sim_by_out[cur_out]
@@ -1088,7 +1082,7 @@ class SessionSuffixTree:
                     while heap and len(out_tokens) < eff_budget:
                         _neg_sc, depth, _ts, cnid, parent_out = heapq.heappop(heap)
                         tok = trie_tok[cnid]
-                        if not _token_in_bounds(tok, stop_token_ids, vocab_size, old_to_new):
+                        if not _token_in_bounds(tok, stop_token_ids, eff_vocab_size, old_to_new):
                             continue
                         if not out_can_expand[parent_out]:
                             continue
@@ -1154,7 +1148,7 @@ class SessionSuffixTree:
                 while heap and len(out_tokens) < eff_budget:
                     _neg_sc, depth, _ts, cnid, parent_out = heapq.heappop(heap)
                     tok = trie_tok[cnid]
-                    if not _token_in_bounds(tok, stop_token_ids, vocab_size, old_to_new):
+                    if not _token_in_bounds(tok, stop_token_ids, eff_vocab_size, old_to_new):
                         continue
 
                     child_sim: Any = None

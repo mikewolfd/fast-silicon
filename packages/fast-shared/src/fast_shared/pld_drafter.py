@@ -8,7 +8,14 @@ from typing import AbstractSet, Any
 
 import numpy as np
 
-from .grammar import ZeroCloneGaaDSpeculativeVerifier, _effective_rollback_cap, take_ff_prefix
+from .grammar import (
+    ZeroCloneGaaDSpeculativeVerifier,
+    _effective_rollback_cap,
+    matcher_has_any_pruned_token as _matcher_has_any_pruned_token,
+    rollback_matcher_exact,
+    supports_zero_clone_rollback,
+    take_ff_prefix,
+)
 
 _CORPUS_SENTINEL = -1
 
@@ -206,39 +213,6 @@ class PromptLookupDrafter:
         return []
 
 
-def _matcher_has_any_pruned_token(
-    matcher: Any,
-    json_gram: Any,
-    new_to_old: np.ndarray | None,
-) -> bool:
-    """Return True if at least one token in `new_to_old` is legal under `matcher`."""
-    _ = new_to_old
-    if json_gram is None:
-        return True
-    mask_lock = getattr(json_gram, "_mask_lock", None)
-    mask_ptr = getattr(json_gram, "_mask_ptr", None)
-    mask_nbytes = getattr(json_gram, "_mask_nbytes", None)
-    mask_buf = getattr(json_gram, "_mask_buf", None)
-    k_word = getattr(json_gram, "k_word", None)
-    k_bit = getattr(json_gram, "k_bit", None)
-    if (
-        mask_lock is not None
-        and mask_ptr is not None
-        and mask_nbytes is not None
-        and mask_buf is not None
-        and k_word is not None
-        and k_bit is not None
-    ):
-        with mask_lock:
-            matcher.unsafe_compute_mask_ptr(mask_ptr, mask_nbytes)
-            allowed = ((mask_buf[k_word] >> k_bit) & 1) != 0
-            return bool(np.any(allowed))
-    probe_fn = getattr(json_gram, "has_any_allowed", None)
-    if callable(probe_fn):
-        return bool(probe_fn(matcher))
-    return True
-
-
 def _token_in_draft_bounds(
     dt: int,
     stop_token_ids: AbstractSet[int],
@@ -313,7 +287,7 @@ def _splice_ff_drafts_zero_clone(
             idx += 1
     finally:
         if consumed > 0:
-            matcher.rollback(consumed)
+            rollback_matcher_exact(matcher, consumed)
     return safe
 
 
@@ -367,9 +341,7 @@ def filter_drafts_with_grammar(
     if matcher.is_stopped():
         return []
 
-    has_zero_clone = callable(getattr(matcher, "try_consume_tokens", None)) and callable(
-        getattr(matcher, "rollback", None)
-    )
+    has_zero_clone = supports_zero_clone_rollback(matcher, 0)
     if splice_ff:
         if not has_zero_clone:
             raise TypeError("filter_drafts_with_grammar(splice_ff=True) requires try_consume_tokens and rollback")
@@ -414,7 +386,7 @@ def filter_drafts_with_grammar(
                 safe.append(dt)
         finally:
             if consumed > 0:
-                matcher.rollback(consumed)
+                rollback_matcher_exact(matcher, consumed)
         return safe
 
     # Legacy fallback for minimal test mocks lacking `try_consume_tokens`/`rollback`.

@@ -1090,5 +1090,58 @@ def test_engine_b1_speculative_grammar_zero_clone_verify_and_suffix_parity(
         assert len(spies) >= 1
         assert sum(s.deep_copy_calls for s in spies) == 0
         assert sum(s.rollback_calls for s in spies) >= 1
+
+        # Rollback-only matcher (NO `deep_copy` attribute) must ALSO succeed via zero-clone capability guards!
+        class _RollbackOnlyMatcher:
+            def __init__(self, inner: Any) -> None:
+                self._base = inner
+                self.rollback_calls = 0
+
+            def validate_tokens(self, tokens: list[int]) -> Any:
+                return self._base.validate_tokens(tokens)
+
+            def try_consume_tokens(self, tokens: list[int]) -> int:
+                return int(self._base.try_consume_tokens(tokens))
+
+            def consume_token(self, tok_id: int) -> bool:
+                return bool(self._base.consume_token(tok_id))
+
+            def consume_tokens(self, tokens: list[int]) -> bool:
+                return bool(self._base.consume_tokens(tokens))
+
+            def rollback(self, count: int) -> Any:
+                self.rollback_calls += 1
+                return self._base.rollback(count)
+
+            def compute_ff_tokens(self) -> list[int]:
+                return [int(t) for t in self._base.compute_ff_tokens()]
+
+            def is_stopped(self) -> bool:
+                return bool(self._base.is_stopped())
+
+            def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+                self._base.unsafe_compute_mask_ptr(ptr, nbytes)
+
+        rb_only_spies: list[_RollbackOnlyMatcher] = []
+
+        def _rb_only_new_matcher(self: GrammarHelper) -> _RollbackOnlyMatcher:
+            m = _RollbackOnlyMatcher(orig_new_matcher(self))
+            rb_only_spies.append(m)
+            return m
+
+        monkeypatch.setattr(GrammarHelper, "new_matcher", _rb_only_new_matcher)
+        r_rb = eng.generate_batch(
+            [prompt],
+            json_schema=schema,
+            whitespace_flexible=False,
+            max_tokens=128,
+            temperature=0.0,
+            speculative=True,
+            session_id="zc-q3-rbonly",
+        )
+        assert r_rb.items[0].valid_schema is True
+        assert r_rb.items[0].token_ids == r_off.items[0].token_ids
+        assert r_rb.stats.get("spec_verify_calls", 0) >= 1
+        assert len(rb_only_spies) >= 1 and sum(s.rollback_calls for s in rb_only_spies) >= 1
     finally:
         eng.close()

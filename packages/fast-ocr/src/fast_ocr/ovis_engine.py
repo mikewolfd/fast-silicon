@@ -33,6 +33,7 @@ from fast_shared.grammar import (
     rollback_matcher_exact,
     safe_argmax_1d,
     sample_unconstrained,
+    supports_deep_copy,
     supports_zero_clone_rollback,
     take_ff_prefix,
 )
@@ -793,8 +794,11 @@ class _BypassFilteredFFMatcher:
     def consume_tokens(self, tokens: Sequence[int]) -> bool:
         return bool(self._inner.consume_tokens(tokens))
 
-    def rollback(self, count: int) -> None:
-        self._inner.rollback(count)
+    def rollback(self, count: int) -> bool:
+        n = int(count)
+        if n <= 0:
+            return True
+        return self._inner.rollback(n) is not False
 
     def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
         self._inner.unsafe_compute_mask_ptr(ptr, nbytes)
@@ -2725,7 +2729,7 @@ class FastOvisOCREngine:
                         stop_ids=stop_ids,
                         old_to_new=self._old_to_new,
                     )
-                if drafts and json_matcher is not None and not supports_zero_clone_rollback(json_matcher, len(drafts)) and not hasattr(json_matcher, "deep_copy"):
+                if drafts and json_matcher is not None and not supports_zero_clone_rollback(json_matcher, len(drafts)) and not supports_deep_copy(json_matcher):
                     drafts = drafts[: _effective_rollback_cap(json_matcher, len(drafts))]
                 if drafts:
                     last_tok = pending_tokens[0]
@@ -2773,11 +2777,17 @@ class FastOvisOCREngine:
                             if spec_gram is not None:
                                 _ = spec_gram.advance_text_and_maybe_lock(_decode_tokens([tok]), tok)
                             if spec_json_matcher is not None:
-                                if spec_json_matcher.consume_token(tok) is False:
-                                    raise RuntimeError(
-                                        f"Speculative JSON matcher failed to consume verified token {tok}"
-                                    )
-                                spec_json_consumed += 1
+                                if use_zc_json:
+                                    if int(spec_json_matcher.try_consume_tokens([tok])) != 1:
+                                        raise RuntimeError(
+                                            f"Speculative JSON matcher failed to consume verified token {tok}"
+                                        )
+                                    spec_json_consumed += 1
+                                else:
+                                    if spec_json_matcher.consume_token(tok) is False:
+                                        raise RuntimeError(
+                                            f"Speculative JSON matcher failed to consume verified token {tok}"
+                                        )
                         return tok
 
                     try:

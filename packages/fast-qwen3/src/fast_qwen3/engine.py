@@ -30,6 +30,7 @@ from fast_shared.grammar import (
     rollback_matcher_exact,
     safe_argmax_1d,
     sample_unconstrained,
+    supports_deep_copy,
     supports_zero_clone_rollback,
     try_sample_topk_row,
     validate_json_against_schema,
@@ -1793,7 +1794,7 @@ class FastQwen3Engine:
                 matcher is None
                 or (
                     speculative is True
-                    and (supports_zero_clone_rollback(matcher) or hasattr(matcher, "deep_copy"))
+                    and (supports_zero_clone_rollback(matcher) or supports_deep_copy(matcher))
                 )
             )
             and not collect_telemetry
@@ -1810,7 +1811,7 @@ class FastQwen3Engine:
                 collect_telemetry=collect_telemetry,
                 has_session_context=(session_drafter is not None or session_id is not None),
             )
-            and (matcher is None or supports_zero_clone_rollback(matcher) or hasattr(matcher, "deep_copy"))
+            and (matcher is None or supports_zero_clone_rollback(matcher) or supports_deep_copy(matcher))
         )
         use_spec = bool(use_native_mtp or use_session_suffix)
 
@@ -2069,7 +2070,7 @@ class FastQwen3Engine:
                         else:
                             k0_steps += 1
 
-                if drafts and matcher is not None and not supports_zero_clone_rollback(matcher, len(drafts)) and not hasattr(matcher, "deep_copy"):
+                if drafts and matcher is not None and not supports_zero_clone_rollback(matcher, len(drafts)) and not supports_deep_copy(matcher):
                     drafts = drafts[: _effective_rollback_cap(matcher, len(drafts))]
 
                 if drafts:
@@ -2135,8 +2136,17 @@ class FastQwen3Engine:
                             and t_out not in self.tokenizer.stop_token_ids
                             and spec_matcher is not None
                         ):
-                            if spec_matcher.consume_token(t_out) is not False:
+                            if use_zc_spec:
+                                if int(spec_matcher.try_consume_tokens([t_out])) != 1:
+                                    raise RuntimeError(
+                                        f"Speculative grammar matcher failed to consume verified token {t_out}"
+                                    )
                                 spec_consumed += 1
+                            else:
+                                if spec_matcher.consume_token(t_out) is False:
+                                    raise RuntimeError(
+                                        f"Speculative grammar matcher failed to consume verified token {t_out}"
+                                    )
                         return t_out
 
                     try:
@@ -2169,7 +2179,7 @@ class FastQwen3Engine:
                                 and (
                                     matcher is None
                                     or supports_zero_clone_rollback(matcher)
-                                    or hasattr(matcher, "deep_copy")
+                                    or supports_deep_copy(matcher)
                                 )
                             ):
                                 use_session_suffix = True

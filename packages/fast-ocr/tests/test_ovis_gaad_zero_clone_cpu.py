@@ -1428,3 +1428,20 @@ def test_ovis_fallback_pld_json_verify_zero_clone_parity(
     assert len(zc_spies) == 1
     assert zc_spies[0].deep_copy_calls == 0
     assert zc_spies[0].rollback_calls >= 1
+
+    # Also verify `_BypassFilteredFFMatcher.rollback` propagates inner `False` to `rollback_matcher_exact`.
+    from fast_shared.grammar import rollback_matcher_exact
+
+    class _FailRollbackInner:
+        def rollback(self, _n: int) -> bool:
+            return False
+
+    bf_m = ovis_mod._BypassFilteredFFMatcher(
+        _FailRollbackInner(),
+        stop_ids=tok.stop_token_ids,
+        vocab_size=tok.vocab_size,
+        old_to_new=None,
+    )
+    assert bf_m.rollback(1) is False
+    with pytest.raises(RuntimeError, match="returned False"):
+        rollback_matcher_exact(bf_m, 1)
