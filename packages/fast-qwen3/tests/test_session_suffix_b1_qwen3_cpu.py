@@ -982,6 +982,171 @@ def test_engine_strict_bypass_for_b_gt_1_moe_temp_gt_0_and_spec_false(
         eng_m.close()
 
 
+def test_engine_b1_speculative_grammar_zero_clone_verify_and_suffix_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `FastQwen3Engine` B=1 speculative JSON decode uses zero `LLMatcher.deep_copy()` calls."""
+    from fast_shared.grammar import GrammarHelper
+
+    tok = _make_byte_tokenizer(tmp_path)
+    schema = {
+        "type": "object",
+        "properties": {
+            "service_name": {"type": "string", "minLength": 3, "maxLength": 20},
+            "status_code": {"type": "integer", "enum": [200, 503]},
+            "remediation_note": {"type": "string", "minLength": 4, "maxLength": 20},
+        },
+        "required": ["service_name", "status_code", "remediation_note"],
+        "additionalProperties": False,
+    }
+    target_json = '{"service_name":"billing","status_code":503,"remediation_note":"scale_up"}'
+    target_bytes = list(tok.encode(target_json, add_special_tokens=False))
+    prefix_next: dict[tuple[int, ...], int] = {}
+    for idx in range(len(target_bytes) - 1):
+        prefix_next[tuple(target_bytes[: idx + 1])] = target_bytes[idx + 1]
+
+    def _pred(hist: list[int], _prev_off: int, _s: int, _pos: int) -> int:
+        for plen in range(min(len(hist), len(target_bytes) - 1), 0, -1):
+            key = tuple(hist[-plen:])
+            if key in prefix_next:
+                return prefix_next[key]
+        return tok.eos_token_id
+
+    class _SpyMatcher:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.deep_copy_calls = 0
+            self.rollback_calls = 0
+
+        def validate_tokens(self, tokens: list[int]) -> Any:
+            return self._inner.validate_tokens(tokens)
+
+        def try_consume_tokens(self, tokens: list[int]) -> int:
+            return int(self._inner.try_consume_tokens(tokens))
+
+        def consume_token(self, tok_id: int) -> bool:
+            return bool(self._inner.consume_token(tok_id))
+
+        def consume_tokens(self, tokens: list[int]) -> bool:
+            return bool(self._inner.consume_tokens(tokens))
+
+        def rollback(self, count: int) -> Any:
+            self.rollback_calls += 1
+            return self._inner.rollback(count)
+
+        def compute_ff_tokens(self) -> list[int]:
+            return [int(t) for t in self._inner.compute_ff_tokens()]
+
+        def is_stopped(self) -> bool:
+            return bool(self._inner.is_stopped())
+
+        def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+            self._inner.unsafe_compute_mask_ptr(ptr, nbytes)
+
+        def deep_copy(self) -> Any:
+            self.deep_copy_calls += 1
+            return _SpyMatcher(self._inner.deep_copy())
+
+    spies: list[_SpyMatcher] = []
+    orig_new_matcher = GrammarHelper.new_matcher
+
+    def _spy_new_matcher(self: GrammarHelper) -> _SpyMatcher:
+        m = _SpyMatcher(orig_new_matcher(self))
+        spies.append(m)
+        return m
+
+    monkeypatch.setattr(GrammarHelper, "new_matcher", _spy_new_matcher)
+
+    model = _ScriptedQwenModel(tok.vocab_size, _pred, hidden_size=2560, is_moe=False)
+    eng = FastQwen3Engine(model=model, tokenizer=tok, mtp_drafter=None, warmup=False, prefix_cache_mb=0)
+    try:
+        # Seed session with an overlapping + partially-mismatched prior JSON turn to exercise both
+        # accepted drafts and partial rejection rollbacks inside `verify_draft_sequence_b1`.
+        prior_turn = '{"service_name":"billing","status_code":200,"remediation_note":"scale_down"}'
+        prompt = f'Prior: {prior_turn}\nNow emit billing 503 scale_up.'
+        r_off = eng.generate_batch(
+            [prompt],
+            json_schema=schema,
+            whitespace_flexible=False,
+            max_tokens=128,
+            temperature=0.0,
+            speculative=False,
+        )
+        spies.clear()
+        r_zc = eng.generate_batch(
+            [prompt],
+            json_schema=schema,
+            whitespace_flexible=False,
+            max_tokens=128,
+            temperature=0.0,
+            speculative=True,
+            session_id="zc-q3",
+        )
+        assert r_zc.items[0].valid_schema is True
+        assert r_zc.items[0].token_ids == r_off.items[0].token_ids
+        assert r_zc.items[0].parsed == r_off.items[0].parsed
+        assert r_zc.stats.get("spec_verify_calls", 0) >= 1
+        assert len(spies) >= 1
+        assert sum(s.deep_copy_calls for s in spies) == 0
+        assert sum(s.rollback_calls for s in spies) >= 1
+
+        # Rollback-only matcher (NO `deep_copy` attribute) must ALSO succeed via zero-clone capability guards!
+        class _RollbackOnlyMatcher:
+            def __init__(self, inner: Any) -> None:
+                self._base = inner
+                self.rollback_calls = 0
+
+            def validate_tokens(self, tokens: list[int]) -> Any:
+                return self._base.validate_tokens(tokens)
+
+            def try_consume_tokens(self, tokens: list[int]) -> int:
+                return int(self._base.try_consume_tokens(tokens))
+
+            def consume_token(self, tok_id: int) -> bool:
+                return bool(self._base.consume_token(tok_id))
+
+            def consume_tokens(self, tokens: list[int]) -> bool:
+                return bool(self._base.consume_tokens(tokens))
+
+            def rollback(self, count: int) -> Any:
+                self.rollback_calls += 1
+                return self._base.rollback(count)
+
+            def compute_ff_tokens(self) -> list[int]:
+                return [int(t) for t in self._base.compute_ff_tokens()]
+
+            def is_stopped(self) -> bool:
+                return bool(self._base.is_stopped())
+
+            def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+                self._base.unsafe_compute_mask_ptr(ptr, nbytes)
+
+        rb_only_spies: list[_RollbackOnlyMatcher] = []
+
+        def _rb_only_new_matcher(self: GrammarHelper) -> _RollbackOnlyMatcher:
+            m = _RollbackOnlyMatcher(orig_new_matcher(self))
+            rb_only_spies.append(m)
+            return m
+
+        monkeypatch.setattr(GrammarHelper, "new_matcher", _rb_only_new_matcher)
+        r_rb = eng.generate_batch(
+            [prompt],
+            json_schema=schema,
+            whitespace_flexible=False,
+            max_tokens=128,
+            temperature=0.0,
+            speculative=True,
+            session_id="zc-q3-rbonly",
+        )
+        assert r_rb.items[0].valid_schema is True
+        assert r_rb.items[0].token_ids == r_off.items[0].token_ids
+        assert r_rb.stats.get("spec_verify_calls", 0) >= 1
+        assert len(rb_only_spies) >= 1 and sum(s.rollback_calls for s in rb_only_spies) >= 1
+    finally:
+        eng.close()
+
+
 def test_b1_dense_k0_steps_preserve_exact_gdn_order_cpu(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

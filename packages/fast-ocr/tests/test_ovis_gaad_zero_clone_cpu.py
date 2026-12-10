@@ -1375,3 +1375,73 @@ def test_ovis_gaad_blind_review_p1_rollback_cap_const_tail_and_unpruned_mask_ski
     assert lm_ct_zc.last_cache is not None and lm_ct_ar.last_cache is not None
     assert lm_ct_zc.last_cache.offset == lm_ct_ar.last_cache.offset
     assert zc_ct_spies[0].deep_copy_calls == 0
+
+
+def test_ovis_fallback_pld_json_verify_zero_clone_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `ovis_engine.py`'s non-GaaD PLD JSON verify branch uses zero-clone `rollback` with 0 `deep_copy` calls."""
+    tok = _MergedOCRByteTokenizer()
+    schema = {
+        "type": "object",
+        "properties": {
+            "merchant": {"type": "string"},
+            "item": {"type": "string"},
+            "total": {"type": "string"},
+        },
+        "required": ["merchant", "item", "total"],
+        "additionalProperties": False,
+    }
+    target_json = '{"merchant":"BLUE BOTTLE","item":"LATTE","total":"5.50"}'
+    # Vision text partially matches and diverges mid-field so verify exercises both accepted tokens and rejection rollback.
+    vision_text = '{"merchant":"BLUE BOTTLE","item":"MOCHA","total":"5.50"}'
+    target_ids = tok.encode(target_json)
+    img = Image.new("RGB", (64, 64), (255, 255, 255))
+    pre_vis = _make_pre_vision(vision_text)
+    prompt_len = 8
+
+    # Force `gaad_verifier = None` while keeping full rollback-capable `json_matcher` so `ovis_engine.py`'s
+    # non-GaaD PLD JSON verify branch executes directly and uses zero-clone `rollback` with 0 `deep_copy()` calls.
+    from fast_ocr import ovis_engine as ovis_mod
+
+    monkeypatch.setattr(ovis_mod, "_matcher_supports_zero_clone", lambda _m: False)
+
+    ar_spies: list[_DeepCopyAndRollbackSpyMatcher] = []
+    _patch_spy_grammar_helper(monkeypatch, ar_spies)
+    lm_ar = _ScriptedOvisLM(tok.vocab_size, target_ids, eos_token_id=tok.eos_token_id, prompt_len=prompt_len)
+    res_ar = _build_engine(tok, lm_ar, monkeypatch, draft_k=4, max_tokens=96).ocr_image(
+        img, schema=schema, speculative="off", pre_analysis=pre_vis
+    )
+
+    zc_spies: list[_DeepCopyAndRollbackSpyMatcher] = []
+    _patch_spy_grammar_helper(monkeypatch, zc_spies)
+    lm_zc = _ScriptedOvisLM(tok.vocab_size, target_ids, eos_token_id=tok.eos_token_id, prompt_len=prompt_len)
+    res_zc = _build_engine(tok, lm_zc, monkeypatch, draft_k=4, max_tokens=96).ocr_image(
+        img, schema=schema, speculative="vision+self", pre_analysis=pre_vis
+    )
+
+    assert res_zc.raw_text == res_ar.raw_text == target_json
+    assert res_zc.finish_reason == res_ar.finish_reason == "stop"
+    assert res_zc.timings.generated_tokens == res_ar.timings.generated_tokens
+    assert res_zc.timings.drafted_tokens >= 1
+    assert res_zc.timings.accepted_draft_tokens >= 1
+    assert len(zc_spies) == 1
+    assert zc_spies[0].deep_copy_calls == 0
+    assert zc_spies[0].rollback_calls >= 1
+
+    # Also verify `_BypassFilteredFFMatcher.rollback` propagates inner `False` to `rollback_matcher_exact`.
+    from fast_shared.grammar import rollback_matcher_exact
+
+    class _FailRollbackInner:
+        def rollback(self, _n: int) -> bool:
+            return False
+
+    bf_m = ovis_mod._BypassFilteredFFMatcher(
+        _FailRollbackInner(),
+        stop_ids=tok.stop_token_ids,
+        vocab_size=tok.vocab_size,
+        old_to_new=None,
+    )
+    assert bf_m.rollback(1) is False
+    with pytest.raises(RuntimeError, match="returned False"):
+        rollback_matcher_exact(bf_m, 1)

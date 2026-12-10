@@ -71,24 +71,28 @@ class SyncMatcher:
             self._record_consumed(toks)
         return ok
 
-    def rollback(self, count: int) -> None:
+    def rollback(self, count: int) -> bool:
         n = int(count)
         if n <= 0:
-            return
-        self.kind_m.rollback(n)
+            return True
+        if self.kind_m.rollback(n) is False:
+            return False
         if n <= len(self._sync_history):
             popped = self._sync_history[-n:]
-            del self._sync_history[-n:]
             std_rb = sum(1 for _, did_std in popped if did_std)
             if std_rb > 0 and self.std_m is not None:
-                self.std_m.rollback(std_rb)
+                if self.std_m.rollback(std_rb) is False:
+                    return False
+            del self._sync_history[-n:]
             self._synced = popped[0][0]
         else:
             all_std_rb = sum(1 for _, did_std in self._sync_history if did_std)
             if all_std_rb > 0 and self.std_m is not None:
-                self.std_m.rollback(all_std_rb)
+                if self.std_m.rollback(all_std_rb) is False:
+                    return False
             self._sync_history.clear()
             self._synced = self.std_m is not None
+        return True
 
     def compute_ff_tokens(self) -> list[int]:
         k_ff = list(self.kind_m.compute_ff_tokens())
