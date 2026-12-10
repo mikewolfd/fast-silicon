@@ -1175,18 +1175,17 @@ def test_qsa_small_t_bf16_ragged_crossing_causal_32b_and_slot1_metal(
 
         ip_calls = 0
         md_calls = 0
-        monkeypatch.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 16)
-        monkeypatch.setattr(qsa_mod, "_BF16_MMA_SPARSE_MIN_KEYS", 3072)
         out_sparse = layer(x, mask=mask_arg, cache=c_sparse, exact=False)
         mx.eval(out_sparse)  # guard: allow-eval
         assert ip_calls == 1 and md_calls == 0, f"expected sparse for L={end_len} T={t_q} mask={mask_arg}"
 
         ip_calls = 0
         md_calls = 0
-        monkeypatch.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 0)
-        monkeypatch.setattr(qsa_mod, "_BF16_MMA_SPARSE_MIN_KEYS", 10**9)
-        out_oracle = layer(x, mask=mask_arg, cache=c_oracle, exact=False)
-        mx.eval(out_oracle)  # guard: allow-eval
+        with monkeypatch.context() as mp:
+            mp.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 0)
+            mp.setattr(qsa_mod, "_BF16_MMA_SPARSE_MIN_KEYS", 10**9)
+            out_oracle = layer(x, mask=mask_arg, cache=c_oracle, exact=False)
+            mx.eval(out_oracle)  # guard: allow-eval
         assert ip_calls == 0 and md_calls == 1
 
         assert not bool(mx.any(mx.isnan(out_sparse)).item())
@@ -1217,16 +1216,17 @@ def test_qsa_small_t_bf16_ragged_crossing_causal_32b_and_slot1_metal(
 
     ip_calls = 0
     md_calls = 0
-    monkeypatch.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 16)
     out32_s = layer(x5, cache=c32_s, slot_ids=(1,), exact=False)
     mx.eval(out32_s)  # guard: allow-eval
     assert ip_calls == 1 and md_calls == 0
 
     ip_calls = 0
     md_calls = 0
-    monkeypatch.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 0)
-    out32_o = layer(x5, cache=c32_o, slot_ids=(1,), exact=False)
-    mx.eval(out32_o)  # guard: allow-eval
+    with monkeypatch.context() as mp:
+        mp.setattr(qsa_mod, "_BF16_SMALL_T_SPARSE_MAX_T", 0)
+        mp.setattr(qsa_mod, "_BF16_MMA_SPARSE_MIN_KEYS", 10**9)
+        out32_o = layer(x5, cache=c32_o, slot_ids=(1,), exact=False)
+        mx.eval(out32_o)  # guard: allow-eval
     assert ip_calls == 0 and md_calls == 1
     assert not bool(mx.any(mx.isnan(out32_s)).item())
     diff32 = float(
@@ -1443,6 +1443,7 @@ def test_qsa_gqa8_mma_source_and_dispatch_config_cpu() -> None:
         (1, 2080, 32, [0], (0,)),
         (1, 4099, 64, [0], (0,)),
         (1, 4101, 128, [0], (0,)),
+        (2, 2307, 8, [3, 11], (1, 0)),
         (2, 2307, 17, [3, 11], (1, 0)),
     ],
 )
@@ -1455,7 +1456,7 @@ def test_qsa_gqa8_mma_prefill_dispatch_and_parity_metal(
     pads: list[int],
     slots: tuple[int, ...],
 ) -> None:
-    """Verify `fs-nje0`: `b*t >= 32` routes to `_gqa8_mma_kernel` and matches Part A + `_sparse` within <=2.5e-4."""
+    """Verify `fs-nje0` / `fs-gty4`: `b*t >= 16` routes to `_gqa8_mma_kernel` and matches Part A + `_sparse` within <=2.5e-4."""
     from fast_qwen4 import _qsa_prefill as qsa_pf  # noqa: PLC0415
     from fast_qwen4.qsa import QSASelection  # noqa: PLC0415
 
@@ -1882,10 +1883,3 @@ def test_qsa_bf16_mma_cutoff_batched_mixed_and_guards_metal(
     out_b2_7 = layer(x_b2_7, cache=c_b2_7, slot_ids=(0, 1), exact=False)
     mx.eval(out_b2_7)  # guard: allow-eval
     assert md_calls == 1 and ip_calls == 0 and not bool(mx.any(mx.isnan(out_b2_7)).item())
-
-
-
-
-
-
-
