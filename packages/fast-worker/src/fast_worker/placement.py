@@ -46,9 +46,18 @@ THREAD_ENV_KEYS: tuple[str, ...] = (
 )
 TOKENIZERS_PARALLELISM_ENV = "TOKENIZERS_PARALLELISM"
 DVFS_PREWARM_ENV = "FAST_WORKER_DVFS_PREWARM"
+SAFE_WIRED_LIMIT_BYTES_ENV = "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
+DEFAULT_MAX_UMA_FRACTION = 0.78
+
+_DARWIN_CANONICAL_TMPDIR = "/private/tmp"
+_LOOPBACK_NO_PROXY_ENTRIES: tuple[str, ...] = ("127.0.0.1", "localhost")
+_HOOK_MANAGED_ENV_KEYS: frozenset[str] = frozenset(
+    {"TMPDIR", "NO_PROXY", "no_proxy", SAFE_WIRED_LIMIT_BYTES_ENV}
+)
 
 _RUSAGE_INFO_V4 = 4
 _MIB = 1024.0 * 1024.0
+_GIB = 1024.0 * 1024.0 * 1024.0
 
 
 class _RusageInfoV4(ctypes.Structure):
@@ -189,6 +198,7 @@ class PlacementRequest:
     preserve_thread_env: bool = False
     prevent_sleep: bool = False
     dvfs_prewarm_hint: bool = False
+    safe_wired_limit_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.core_tier not in VALID_CORE_TIERS:
@@ -237,6 +247,16 @@ class PlacementRequest:
                 or self.nice > 20
             ):
                 raise ValueError(f"nice must be an integer in [-20, 20], got {self.nice!r}")
+        if self.safe_wired_limit_bytes is not None:
+            if (
+                not isinstance(self.safe_wired_limit_bytes, int)
+                or isinstance(self.safe_wired_limit_bytes, bool)
+                or self.safe_wired_limit_bytes <= 0
+            ):
+                raise ValueError(
+                    "safe_wired_limit_bytes must be a positive integer, "
+                    f"got {self.safe_wired_limit_bytes!r}"
+                )
 
     def effective_threads(self) -> int:
         if self.cpu_threads is not None:
@@ -255,6 +275,7 @@ class PlacementRequest:
             "preserve_thread_env": self.preserve_thread_env,
             "prevent_sleep": self.prevent_sleep,
             "dvfs_prewarm_hint": self.dvfs_prewarm_hint,
+            "safe_wired_limit_bytes": self.safe_wired_limit_bytes,
         }
 
     @classmethod
@@ -264,6 +285,7 @@ class PlacementRequest:
         mem_raw = data.get("mem_limit_gb")
         threads_raw = data.get("cpu_threads")
         nice_raw = data.get("nice")
+        wired_raw = data.get("safe_wired_limit_bytes")
         return cls(
             core_tier=str(data.get("core_tier", "auto")),
             cpu_cores=int(data.get("cpu_cores", 1)),
@@ -275,6 +297,7 @@ class PlacementRequest:
             preserve_thread_env=bool(data.get("preserve_thread_env", False)),
             prevent_sleep=bool(data.get("prevent_sleep", False)),
             dvfs_prewarm_hint=bool(data.get("dvfs_prewarm_hint", False)),
+            safe_wired_limit_bytes=(int(wired_raw) if wired_raw is not None else None),
         )
 
 
@@ -291,6 +314,7 @@ class HostPlacementCaps:
     has_taskset: bool
     has_ionice: bool
     has_systemd_run: bool
+    mem_gb: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -303,10 +327,12 @@ class HostPlacementCaps:
             "has_taskset": self.has_taskset,
             "has_ionice": self.has_ionice,
             "has_systemd_run": self.has_systemd_run,
+            "mem_gb": self.mem_gb,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> HostPlacementCaps:
+        mem_raw = data.get("mem_gb")
         return cls(
             system=str(data["system"]),
             cpu_cores=int(data["cpu_cores"]),
@@ -317,6 +343,7 @@ class HostPlacementCaps:
             has_taskset=bool(data["has_taskset"]),
             has_ionice=bool(data["has_ionice"]),
             has_systemd_run=bool(data["has_systemd_run"]),
+            mem_gb=(float(mem_raw) if mem_raw is not None else None),
         )
 
 
@@ -370,6 +397,7 @@ def detect_host_placement_caps() -> HostPlacementCaps:
     cpu_cores = max(1, os.cpu_count() or 1)
     perf_cores = cpu_cores
     eff_cores = 0
+    mem_gb: float | None = None
 
     if system == "Darwin":
         n_levels = _darwin_sysctl_int("hw.nperflevels")
@@ -394,6 +422,18 @@ def detect_host_placement_caps() -> HostPlacementCaps:
             if p0 is not None and p0 > 0:
                 perf_cores = p0
                 eff_cores = max(0, p1 or 0)
+        mem_bytes = _darwin_sysctl_int("hw.memsize")
+        if mem_bytes is not None and mem_bytes > 0:
+            mem_gb = float(mem_bytes) / _GIB
+
+    if mem_gb is None and hasattr(os, "sysconf"):
+        try:
+            phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            if phys_pages > 0 and page_size > 0:
+                mem_gb = float(phys_pages * page_size) / _GIB
+        except (OSError, ValueError):
+            mem_gb = None
 
     return HostPlacementCaps(
         system=system,
@@ -405,11 +445,101 @@ def detect_host_placement_caps() -> HostPlacementCaps:
         has_taskset=shutil.which("taskset") is not None,
         has_ionice=shutil.which("ionice") is not None,
         has_systemd_run=shutil.which("systemd-run") is not None,
+        mem_gb=mem_gb,
     )
 
 
-def build_placement_env(req: PlacementRequest) -> dict[str, str]:
-    """Build deterministic thread-cap and prewarm environment variable overrides."""
+def _is_darwin_platform(system: str | None = None) -> bool:
+    if system is not None:
+        return system.strip().lower() == "darwin"
+    return sys.platform == "darwin"
+
+
+def _needs_darwin_tmpdir_normalization(raw_tmpdir: str | None) -> bool:
+    if raw_tmpdir is None:
+        return True
+    stripped = raw_tmpdir.strip()
+    if not stripped:
+        return True
+    return stripped.rstrip("/") == "/tmp"
+
+
+def _merge_no_proxy(existing: str | None) -> str:
+    entries: list[str] = []
+    seen: set[str] = set()
+    if existing:
+        for raw in existing.split(","):
+            item = raw.strip()
+            if not item:
+                continue
+            key = item.lower()
+            if key not in seen:
+                seen.add(key)
+                entries.append(item)
+    for host in _LOOPBACK_NO_PROXY_ENTRIES:
+        key = host.lower()
+        if key not in seen:
+            seen.add(key)
+            entries.append(host)
+    return ",".join(entries)
+
+
+def compute_safe_wired_limit_bytes(
+    host_ram_gb: float | None,
+    *,
+    max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
+) -> int | None:
+    """Compute a conservative wired memory limit in bytes (clamped to <= 0.78 of RAM)."""
+    if (
+        host_ram_gb is None
+        or isinstance(host_ram_gb, bool)
+        or not isinstance(host_ram_gb, (int, float))
+        or not math.isfinite(float(host_ram_gb))
+        or float(host_ram_gb) <= 0.0
+    ):
+        return None
+    if (
+        isinstance(max_uma_fraction, bool)
+        or not isinstance(max_uma_fraction, (int, float))
+        or not math.isfinite(float(max_uma_fraction))
+        or float(max_uma_fraction) <= 0.0
+    ):
+        eff_frac = DEFAULT_MAX_UMA_FRACTION
+    else:
+        eff_frac = min(float(max_uma_fraction), DEFAULT_MAX_UMA_FRACTION)
+    limit = int(float(host_ram_gb) * eff_frac * float(1 << 30))
+    return limit if limit > 0 else None
+
+
+def _validate_optional_wired_limit(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"safe_wired_limit_bytes must be a positive integer, got {value!r}")
+    return value
+
+
+def _parse_positive_int_env(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def build_placement_env(
+    req: PlacementRequest,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    system: str | None = None,
+    host_ram_gb: float | None = None,
+    max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
+    safe_wired_limit_bytes: int | None = None,
+) -> dict[str, str]:
+    """Build deterministic thread-cap, prewarm, and runtime safety env overrides."""
+    explicit_wired = _validate_optional_wired_limit(safe_wired_limit_bytes)
     env: dict[str, str] = {}
     if not req.preserve_thread_env:
         threads = req.effective_threads()
@@ -420,7 +550,110 @@ def build_placement_env(req: PlacementRequest) -> dict[str, str]:
             env[TOKENIZERS_PARALLELISM_ENV] = "false"
     if req.dvfs_prewarm_hint:
         env[DVFS_PREWARM_ENV] = "1"
+
+    existing = base_env if base_env is not None else {}
+
+    if _is_darwin_platform(system) and _needs_darwin_tmpdir_normalization(existing.get("TMPDIR")):
+        env["TMPDIR"] = _DARWIN_CANONICAL_TMPDIR
+
+    existing_no_proxy = existing.get("NO_PROXY") or existing.get("no_proxy")
+    env["NO_PROXY"] = _merge_no_proxy(existing_no_proxy)
+
+    if not (existing.get(SAFE_WIRED_LIMIT_BYTES_ENV) or "").strip():
+        resolved_limit = (
+            explicit_wired
+            if explicit_wired is not None
+            else (
+                req.safe_wired_limit_bytes
+                if req.safe_wired_limit_bytes is not None
+                else compute_safe_wired_limit_bytes(
+                    host_ram_gb,
+                    max_uma_fraction=max_uma_fraction,
+                )
+            )
+        )
+        if resolved_limit is not None and resolved_limit > 0:
+            env[SAFE_WIRED_LIMIT_BYTES_ENV] = str(resolved_limit)
+
     return env
+
+
+def build_child_env(
+    req: PlacementRequest | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    plan_env: Mapping[str, str] | None = None,
+    spec_env: Mapping[str, str] | None = None,
+    lock_env: Mapping[str, str] | None = None,
+    system: str | None = None,
+    host_ram_gb: float | None = None,
+    max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
+    safe_wired_limit_bytes: int | None = None,
+    clear_m4_lock_env_key: str | None = None,
+) -> dict[str, str]:
+    """Assemble final child process environment with placement, TMPDIR, NO_PROXY, and wired limits."""
+    explicit_wired = _validate_optional_wired_limit(safe_wired_limit_bytes)
+    child_env: dict[str, str] = dict(base_env) if base_env is not None else {}
+
+    if plan_env is not None:
+        placement_overrides = dict(plan_env)
+    elif req is not None:
+        placement_overrides = build_placement_env(
+            req,
+            base_env=child_env,
+            system=system,
+            host_ram_gb=host_ram_gb,
+            max_uma_fraction=max_uma_fraction,
+            safe_wired_limit_bytes=explicit_wired,
+        )
+    else:
+        placement_overrides = {}
+
+    plan_wired = _parse_positive_int_env(placement_overrides.get(SAFE_WIRED_LIMIT_BYTES_ENV))
+    for key, value in placement_overrides.items():
+        if key in _HOOK_MANAGED_ENV_KEYS:
+            continue
+        child_env[key] = value
+
+    if clear_m4_lock_env_key and (lock_env is None or clear_m4_lock_env_key not in lock_env):
+        child_env.pop(clear_m4_lock_env_key, None)
+
+    if spec_env:
+        child_env.update(spec_env)
+    if lock_env:
+        child_env.update(lock_env)
+
+    # 1. Darwin TMPDIR normalization (preserve custom non-/tmp overrides).
+    if _is_darwin_platform(system) and _needs_darwin_tmpdir_normalization(child_env.get("TMPDIR")):
+        child_env["TMPDIR"] = _DARWIN_CANONICAL_TMPDIR
+
+    # 2. Loopback NO_PROXY entries (preserve existing entries; never touch HTTP_PROXY).
+    existing_no_proxy = child_env.get("NO_PROXY") or child_env.get("no_proxy")
+    child_env["NO_PROXY"] = _merge_no_proxy(existing_no_proxy)
+    if "no_proxy" in child_env:
+        child_env["no_proxy"] = _merge_no_proxy(child_env.get("no_proxy"))
+
+    # 3. Safe wired memory limit (preserve explicit caller/spec overrides).
+    if not (child_env.get(SAFE_WIRED_LIMIT_BYTES_ENV) or "").strip():
+        resolved_limit = (
+            explicit_wired
+            if explicit_wired is not None
+            else (
+                req.safe_wired_limit_bytes
+                if (req is not None and req.safe_wired_limit_bytes is not None)
+                else (
+                    compute_safe_wired_limit_bytes(
+                        host_ram_gb,
+                        max_uma_fraction=max_uma_fraction,
+                    )
+                    or plan_wired
+                )
+            )
+        )
+        if resolved_limit is not None and resolved_limit > 0:
+            child_env[SAFE_WIRED_LIMIT_BYTES_ENV] = str(resolved_limit)
+
+    return child_env
 
 
 class CoreSetAllocator:
@@ -798,16 +1031,26 @@ class DarwinTaskpolicyPlacement:
         caps: HostPlacementCaps | None = None,
         *,
         enable_mem_limit_hint: bool = True,
+        max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
+        safe_wired_limit_bytes: int | None = None,
     ) -> None:
         self._caps = caps if caps is not None else detect_host_placement_caps()
         self._enable_mem_limit_hint = bool(enable_mem_limit_hint)
+        self._max_uma_fraction = float(max_uma_fraction)
+        self._safe_wired_limit_bytes = _validate_optional_wired_limit(safe_wired_limit_bytes)
 
     @property
     def caps(self) -> HostPlacementCaps:
         return self._caps
 
     def plan(self, req: PlacementRequest) -> PlacementPlan:
-        env_overrides = build_placement_env(req)
+        env_overrides = build_placement_env(
+            req,
+            system=self._caps.system,
+            host_ram_gb=self._caps.mem_gb,
+            max_uma_fraction=self._max_uma_fraction,
+            safe_wired_limit_bytes=self._safe_wired_limit_bytes,
+        )
         warnings: list[str] = []
         tp_flags: list[str] = []
         preexec_nice: int | None = req.nice
@@ -923,6 +1166,8 @@ class LinuxAffinityPlacement:
         allocator: CoreSetAllocator | None = None,
         available_cores: Sequence[int] | None = None,
         use_systemd_run_mem: bool = False,
+        max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
+        safe_wired_limit_bytes: int | None = None,
     ) -> None:
         self._caps = caps if caps is not None else detect_host_placement_caps()
         if allocator is not None:
@@ -934,6 +1179,8 @@ class LinuxAffinityPlacement:
         else:
             self._allocator = CoreSetAllocator(list(range(max(1, self._caps.cpu_cores))))
         self._use_systemd_run_mem = bool(use_systemd_run_mem)
+        self._max_uma_fraction = float(max_uma_fraction)
+        self._safe_wired_limit_bytes = _validate_optional_wired_limit(safe_wired_limit_bytes)
 
     @property
     def caps(self) -> HostPlacementCaps:
@@ -944,7 +1191,13 @@ class LinuxAffinityPlacement:
         return self._allocator
 
     def plan(self, req: PlacementRequest) -> PlacementPlan:
-        env_overrides = build_placement_env(req)
+        env_overrides = build_placement_env(
+            req,
+            system=self._caps.system,
+            host_ram_gb=self._caps.mem_gb,
+            max_uma_fraction=self._max_uma_fraction,
+            safe_wired_limit_bytes=self._safe_wired_limit_bytes,
+        )
         warnings: list[str] = []
         argv_prefix: list[str] = []
 
@@ -1011,8 +1264,16 @@ class LinuxAffinityPlacement:
 class NoopPlacement:
     """Fallback placement backend injecting thread env vars without OS-specific wrappers."""
 
-    def __init__(self, caps: HostPlacementCaps | None = None) -> None:
+    def __init__(
+        self,
+        caps: HostPlacementCaps | None = None,
+        *,
+        max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
+        safe_wired_limit_bytes: int | None = None,
+    ) -> None:
         self._caps = caps if caps is not None else detect_host_placement_caps()
+        self._max_uma_fraction = float(max_uma_fraction)
+        self._safe_wired_limit_bytes = _validate_optional_wired_limit(safe_wired_limit_bytes)
 
     @property
     def caps(self) -> HostPlacementCaps:
@@ -1024,7 +1285,13 @@ class NoopPlacement:
             warnings.append("prevent_sleep is not supported by NoopPlacement")
         return PlacementPlan(
             argv_prefix=[],
-            env_overrides=build_placement_env(req),
+            env_overrides=build_placement_env(
+                req,
+                system=self._caps.system,
+                host_ram_gb=self._caps.mem_gb,
+                max_uma_fraction=self._max_uma_fraction,
+                safe_wired_limit_bytes=self._safe_wired_limit_bytes,
+            ),
             preexec_affinity=None,
             preexec_nice=req.nice,
             effective_tier=req.core_tier,
@@ -1055,6 +1322,8 @@ def create_placement_backend(
     allocator: CoreSetAllocator | None = None,
     available_cores: Sequence[int] | None = None,
     use_systemd_run_mem: bool = False,
+    max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
+    safe_wired_limit_bytes: int | None = None,
 ) -> PlacementBackend:
     """Instantiate the appropriate ``PlacementBackend`` for ``caps`` (or current host)."""
     resolved = caps if caps is not None else detect_host_placement_caps()
@@ -1062,6 +1331,8 @@ def create_placement_backend(
         return DarwinTaskpolicyPlacement(
             resolved,
             enable_mem_limit_hint=enable_mem_limit_hint,
+            max_uma_fraction=max_uma_fraction,
+            safe_wired_limit_bytes=safe_wired_limit_bytes,
         )
     if resolved.system == "Linux":
         if (
@@ -1076,12 +1347,19 @@ def create_placement_backend(
             allocator=allocator,
             available_cores=available_cores,
             use_systemd_run_mem=use_systemd_run_mem,
+            max_uma_fraction=max_uma_fraction,
+            safe_wired_limit_bytes=safe_wired_limit_bytes,
         )
-    return NoopPlacement(resolved)
+    return NoopPlacement(
+        resolved,
+        max_uma_fraction=max_uma_fraction,
+        safe_wired_limit_bytes=safe_wired_limit_bytes,
+    )
 
 
 __all__ = [
     "CoreSetAllocator",
+    "DEFAULT_MAX_UMA_FRACTION",
     "DVFS_PREWARM_ENV",
     "DarwinTaskpolicyPlacement",
     "HostPlacementCaps",
@@ -1091,11 +1369,14 @@ __all__ = [
     "PlacementDecision",
     "PlacementPlan",
     "PlacementRequest",
+    "SAFE_WIRED_LIMIT_BYTES_ENV",
     "THREAD_ENV_KEYS",
     "TOKENIZERS_PARALLELISM_ENV",
     "VALID_CORE_TIERS",
     "VALID_IO_CLASSES",
+    "build_child_env",
     "build_placement_env",
+    "compute_safe_wired_limit_bytes",
     "create_placement_backend",
     "demote_process_group",
     "detect_host_placement_caps",

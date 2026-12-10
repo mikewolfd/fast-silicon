@@ -121,6 +121,7 @@ def test_all_dataclasses_json_round_trip() -> None:
         total_mem_gb=48.0,
         swap_used_mib=128.25,
         swap_total_mib=1024.0,
+        swap_free_mib=895.75,
         swap_delta_10s_mib=0.0,
         vm_pressure="normal",
         thermal_state="nominal",
@@ -138,6 +139,10 @@ def test_all_dataclasses_json_round_trip() -> None:
         sample_ms=0.85,
     )
     assert HostBurdenSample.from_dict(json.loads(json.dumps(sample.to_dict()))) == sample
+    node_tel = sample.to_node_telemetry()
+    assert node_tel.swap_free_mib == 895.75
+    assert node_tel.swap_used_mib == 128.25
+    assert node_tel.free_uma_gb == 24.5
 
     proc = ProcessInfo(
         pid=1234,
@@ -172,7 +177,11 @@ def test_all_dataclasses_json_round_trip() -> None:
     )
     assert QuiescenceReport.from_dict(json.loads(json.dumps(qrep.to_dict()))) == qrep
 
-    thresholds = BurdenThresholds(max_uma_fraction=0.75, min_free_mem_gb=6.0)
+    thresholds = BurdenThresholds(
+        max_uma_fraction=0.75,
+        min_free_mem_gb=6.0,
+        min_free_swap_mb=2048.0,
+    )
     assert BurdenThresholds.from_dict(json.loads(json.dumps(thresholds.to_dict()))) == thresholds
 
     assessment = BurdenAssessment(
@@ -288,6 +297,7 @@ def test_parse_xsw_usage_and_vm_stat64() -> None:
     parsed = parse_xsw_usage(raw)
     assert parsed["swap_total_mib"] == 4096.0
     assert parsed["swap_avail_mib"] == 3072.0
+    assert parsed["swap_free_mib"] == 3072.0
     assert parsed["swap_used_mib"] == 1024.0
     assert parsed["pagesize"] == 16384
     assert parsed["encrypted"] is True
@@ -336,6 +346,7 @@ SwapFree:        6291456 kB
     assert m["free_uma_gb"] == 32.0
     assert m["swap_total_mib"] == 8192.0
     assert m["swap_used_mib"] == 2048.0
+    assert m["swap_free_mib"] == 6144.0
 
     stat1 = parse_proc_stat("cpu  100 0 50 850 0 0 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0 0 0\n")
     stat2 = parse_proc_stat("cpu  140 0 70 890 0 0 0 0 0 0\n")
@@ -559,6 +570,7 @@ def test_mocked_linux_telemetry_probe_end_to_end(tmp_path: Path) -> None:
     assert sample.total_mem_gb == 32.0
     assert sample.free_uma_gb == 24.0
     assert sample.swap_used_mib == 0.0
+    assert sample.swap_free_mib == 4096.0
     assert sample.swap_delta_10s_mib == 0.0
     assert sample.cpu_load_1m == 0.42
     assert sample.cpu_util_pct == 50.0  # 100 busy / 200 total
@@ -635,6 +647,7 @@ def test_darwin_live_hardware_and_fast_burden_probe() -> None:
         assert last.free_uma_gb is not None and last.free_uma_gb > 0.0
         assert last.total_mem_gb is not None and last.total_mem_gb >= 8.0
         assert last.swap_used_mib is not None and last.swap_used_mib >= 0.0
+        assert last.swap_free_mib is not None and last.swap_free_mib >= 0.0
         assert last.swap_delta_10s_mib is not None
         assert last.vm_pressure in {"normal", "warning", "critical"}
         assert last.thermal_state in {"nominal", "fair", "serious", "critical"}
@@ -713,6 +726,7 @@ def test_darwin_probe_degrades_gracefully_without_native_handles() -> None:
         sample = probe.sample_burden()
         assert sample.free_uma_gb is None
         assert sample.swap_used_mib is None
+        assert sample.swap_free_mib is None
         assert sample.vm_pressure == "unknown"
         assert sample.thermal_state == "unknown"
         assert sample.agx_device_util_pct is None
@@ -917,6 +931,7 @@ def _healthy_sample(**overrides: Any) -> HostBurdenSample:
         "total_mem_gb": 48.0,
         "swap_used_mib": 128.0,
         "swap_total_mib": 4096.0,
+        "swap_free_mib": 3968.0,
         "swap_delta_10s_mib": 0.0,
         "vm_pressure": "normal",
         "thermal_state": "nominal",
@@ -1015,13 +1030,13 @@ def test_six_state_burden_machine_transitions() -> None:
     assert a_browser.allow_gpu is True
     assert a_browser.allow_strict_bench is False
 
-    # 5. pressured (verify every single backpressure trigger!)
+    # 5. pressured (verify every single real backpressure trigger!)
     pressure_cases = [
         _healthy_sample(vm_pressure="warning"),
         _healthy_sample(vm_pressure="critical"),
         _healthy_sample(free_uma_gb=3.5),
         _healthy_sample(free_uma_gb=8.0, total_mem_gb=48.0),  # 83.3% > 78%
-        _healthy_sample(swap_delta_10s_mib=128.0),
+        _healthy_sample(swap_free_mib=512.0),  # < 1024 MiB free swap floor
         _healthy_sample(thermal_state="serious"),
         _healthy_sample(thermal_state="critical"),
         _healthy_sample(gpu_cltm_clamped_frac=0.35),
@@ -1132,6 +1147,89 @@ def test_burden_reserving_strict_precedence_reasons_and_agx_fallback() -> None:
     a_warn_upper = assess_host_burden(_healthy_sample(vm_pressure="WARNING"))
     assert a_warn_upper.burden_state == "pressured"
     assert "vm_pressure:warning" in a_warn_upper.reasons
+
+
+def test_swap_free_floor_and_transient_swap_delta_spike_policy() -> None:
+    # 1. swap_free_mib < min_free_swap_mb -> real pressure, blocks all admissions.
+    a_low_swap = assess_host_burden(_healthy_sample(swap_free_mib=512.0))
+    assert a_low_swap.burden_state == "pressured"
+    assert a_low_swap.allow_gpu is False
+    assert a_low_swap.allow_cpu is False
+    assert a_low_swap.allow_ane is False
+    assert a_low_swap.allow_strict_bench is False
+    assert any(r.startswith("low_free_swap:") for r in a_low_swap.reasons)
+
+    # Disabling min_free_swap_mb=0.0 or unknown swap_free_mib=None does not trigger low_free_swap.
+    a_floor_off = assess_host_burden(
+        _healthy_sample(swap_free_mib=256.0),
+        thresholds=BurdenThresholds(min_free_swap_mb=0.0),
+    )
+    assert a_floor_off.burden_state == "idle"
+    assert a_floor_off.allow_gpu is True
+
+    a_unknown_swap = assess_host_burden(_healthy_sample(swap_free_mib=None))
+    assert a_unknown_swap.burden_state == "idle"
+    assert a_unknown_swap.allow_gpu is True
+
+    # 2. Transient swap_delta_10s_mib > swap_delta_halt_mib with healthy UMA & swap_free_mib:
+    #    blocks strict_bench and cpu, but allows normal non-strict gpu (not pressured!).
+    for swap_free_val in (3968.0, None):
+        a_spike = assess_host_burden(
+            _healthy_sample(swap_delta_10s_mib=128.0, swap_free_mib=swap_free_val)
+        )
+        assert a_spike.burden_state == "idle"
+        assert a_spike.allow_gpu is True
+        assert a_spike.allow_cpu is False
+        assert a_spike.allow_strict_bench is False
+        assert any(r.startswith("swap_delta_spike:") for r in a_spike.reasons)
+
+    # Active GPU job or external GPU contention still blocks GPU during a swap spike.
+    a_spike_busy_gpu = assess_host_burden(
+        _healthy_sample(swap_delta_10s_mib=128.0),
+        active_gpu_jobs=1,
+    )
+    assert a_spike_busy_gpu.burden_state == "busy_managed"
+    assert a_spike_busy_gpu.allow_gpu is False
+    assert a_spike_busy_gpu.allow_cpu is False
+    assert a_spike_busy_gpu.allow_strict_bench is False
+
+    a_spike_busy_cpu = assess_host_burden(
+        _healthy_sample(swap_delta_10s_mib=128.0),
+        active_cpu_jobs=1,
+    )
+    assert a_spike_busy_cpu.burden_state == "busy_managed"
+    assert a_spike_busy_cpu.allow_gpu is True
+    assert a_spike_busy_cpu.allow_cpu is False
+    assert a_spike_busy_cpu.allow_strict_bench is False
+
+    a_spike_flock = assess_host_burden(
+        _healthy_sample(swap_delta_10s_mib=128.0),
+        external_flock_held=True,
+    )
+    assert a_spike_flock.burden_state == "contended_external"
+    assert a_spike_flock.allow_gpu is False
+    assert a_spike_flock.allow_cpu is False
+    assert a_spike_flock.allow_strict_bench is False
+
+    a_spike_res = assess_host_burden(
+        _healthy_sample(swap_delta_10s_mib=128.0),
+        reserving_strict=True,
+    )
+    assert a_spike_res.burden_state == "reserving_strict"
+    assert a_spike_res.allow_strict_bench is False
+    assert any(r.startswith("swap_delta_spike:") for r in a_spike_res.reasons)
+
+    # 3. Swap spike combined with real pressure (low swap_free, VM pressure, or thermal) -> pressured.
+    for combined in (
+        _healthy_sample(swap_delta_10s_mib=128.0, swap_free_mib=512.0),
+        _healthy_sample(swap_delta_10s_mib=128.0, vm_pressure="warning"),
+        _healthy_sample(swap_delta_10s_mib=128.0, thermal_state="serious"),
+    ):
+        a_comb = assess_host_burden(combined)
+        assert a_comb.burden_state == "pressured"
+        assert a_comb.allow_gpu is False
+        assert a_comb.allow_cpu is False
+        assert a_comb.allow_strict_bench is False
 
 
 # ---------------------------------------------------------------------------

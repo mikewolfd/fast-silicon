@@ -22,10 +22,15 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import math
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import threading
 import time
+
+from .models import sanitize_log_line
 
 DEFAULT_M4_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
 DEFAULT_M5_LOCK_PATH = "/tmp/m5_gpu_validation.lock"
@@ -203,6 +208,99 @@ def is_lock_busy(lock_path: str | Path) -> bool:
                 pass
 
 
+def _parse_lsof_flock_output(stdout: str, *, self_pid: int) -> str | None:
+    """Parse ``lsof -n -P -F pc`` output into a concise sanitized external holder summary."""
+    if not stdout:
+        return None
+
+    holders: list[tuple[int, str]] = []
+    seen_pids: set[int] = set()
+    cur_pid: int | None = None
+    cur_cmd = ""
+
+    def _flush() -> None:
+        nonlocal cur_pid, cur_cmd
+        if cur_pid is None or cur_pid <= 0 or cur_pid == self_pid or cur_pid in seen_pids:
+            cur_pid = None
+            cur_cmd = ""
+            return
+        seen_pids.add(cur_pid)
+        raw_cmd = cur_cmd.replace("\\x20", " ").strip()
+        if "/" in raw_cmd:
+            raw_cmd = os.path.basename(raw_cmd)
+        clean_cmd = sanitize_log_line(raw_cmd, max_len=80) or "unknown"
+        holders.append((cur_pid, clean_cmd))
+        cur_pid = None
+        cur_cmd = ""
+
+    for raw_line in stdout.splitlines():
+        if not raw_line:
+            continue
+        tag = raw_line[0]
+        val = raw_line[1:]
+        if tag == "p":
+            _flush()
+            try:
+                cur_pid = int(val.strip())
+            except ValueError:
+                cur_pid = None
+        elif tag == "c" and cur_pid is not None:
+            cur_cmd = val
+    _flush()
+
+    if not holders:
+        return None
+
+    first_pid, first_cmd = holders[0]
+    summary = f"pid={first_pid} cmd={first_cmd}"
+    if len(holders) > 1:
+        summary = f"{summary} (+{len(holders) - 1})"
+    cleaned = sanitize_log_line(summary, max_len=120)
+    return cleaned or None
+
+
+def inspect_external_flock_holder(
+    lock_path: str | Path,
+    *,
+    timeout_sec: float = 0.3,
+) -> str | None:
+    """Best-effort, strictly non-blocking inspection of external holder(s) of ``lock_path``.
+
+    Canonicalizes ``lock_path`` via ``os.path.realpath`` and runs
+    ``lsof -n -P -F pc -- <real_path>`` bounded by ``timeout_sec`` when ``lsof``
+    is available. Skips ``os.getpid()`` and formats a concise sanitized string
+    such as ``"pid=12345 cmd=python3"`` (or ``"pid=12345 cmd=python3 (+2)"``).
+    Never raises and never hangs past ``timeout_sec``.
+    """
+    try:
+        if not lock_path:
+            return None
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
+            return None
+        eff_timeout = float(timeout_sec)
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0.0:
+            return None
+        real_path = canonical_lock_path(lock_path)
+        if not os.path.exists(real_path):
+            return None
+        lsof_bin = shutil.which("lsof")
+        if not lsof_bin:
+            return None
+        res = subprocess.run(
+            [lsof_bin, "-n", "-P", "-F", "pc", "--", real_path],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=eff_timeout,
+        )
+        if not res.stdout:
+            return None
+        return _parse_lsof_flock_output(res.stdout, self_pid=os.getpid())
+    except Exception:
+        return None
+
+
 __all__ = [
     "DEFAULT_M4_LOCK_PATH",
     "DEFAULT_M5_LOCK_PATH",
@@ -211,6 +309,8 @@ __all__ = [
     "LegacyFlockGuard",
     "LegacyLockBusyError",
     "M4_LOCK_HELD_ENV",
+    "_parse_lsof_flock_output",
     "canonical_lock_path",
+    "inspect_external_flock_holder",
     "is_lock_busy",
 ]

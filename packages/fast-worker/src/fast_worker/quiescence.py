@@ -160,6 +160,7 @@ class BurdenThresholds:
     max_uma_fraction: float = 0.78
     min_free_mem_gb: float = 4.0
     swap_delta_halt_mib: float = 64.0
+    min_free_swap_mb: float = 1024.0
     thermal_backpressure_level: str = "serious"
     cltm_clamp_threshold: float = 0.15
     agx_external_util_threshold_pct: float = 5.0
@@ -174,6 +175,7 @@ class BurdenThresholds:
             max_uma_fraction=float(data.get("max_uma_fraction", 0.78)),
             min_free_mem_gb=float(data.get("min_free_mem_gb", 4.0)),
             swap_delta_halt_mib=float(data.get("swap_delta_halt_mib", 64.0)),
+            min_free_swap_mb=float(data.get("min_free_swap_mb", 1024.0)),
             thermal_backpressure_level=str(data.get("thermal_backpressure_level", "serious")),
             cltm_clamp_threshold=float(data.get("cltm_clamp_threshold", 0.15)),
             agx_external_util_threshold_pct=float(
@@ -581,11 +583,12 @@ def _evaluate_pressure_reasons(
             )
 
     if (
-        telemetry.swap_delta_10s_mib is not None
-        and telemetry.swap_delta_10s_mib > thresholds.swap_delta_halt_mib
+        telemetry.swap_free_mib is not None
+        and thresholds.min_free_swap_mb > 0.0
+        and telemetry.swap_free_mib < thresholds.min_free_swap_mb
     ):
         reasons.append(
-            f"swap_delta_10s:{telemetry.swap_delta_10s_mib:.1f}MiB>{thresholds.swap_delta_halt_mib:.1f}MiB"
+            f"low_free_swap:{telemetry.swap_free_mib:.1f}MiB<{thresholds.min_free_swap_mb:.1f}MiB"
         )
 
     thermal_state = (telemetry.thermal_state or "unknown").strip().lower()
@@ -690,6 +693,15 @@ def assess_host_burden(
 
     active_managed = int(active_gpu_jobs) + int(active_cpu_jobs) + int(active_ane_jobs)
     pressure_reasons = _evaluate_pressure_reasons(telemetry, cfg)
+    swap_delta_spike = (
+        telemetry.swap_delta_10s_mib is not None
+        and telemetry.swap_delta_10s_mib > cfg.swap_delta_halt_mib
+    )
+    swap_spike_reason = (
+        f"swap_delta_spike:{telemetry.swap_delta_10s_mib:.1f}MiB>{cfg.swap_delta_halt_mib:.1f}MiB"
+        if swap_delta_spike and telemetry.swap_delta_10s_mib is not None
+        else None
+    )
     swap_growing_for_strict = (
         telemetry.swap_delta_10s_mib is not None
         and telemetry.swap_delta_10s_mib > cfg.strict_max_swap_delta_mib
@@ -731,9 +743,11 @@ def assess_host_burden(
             quiescence=quiescence,
         )
 
-    # 2. Pressured (UMA / VM pressure / swap spike / thermal / CLTM clamping)
+    # 2. Pressured (UMA / VM pressure / low free swap / thermal / CLTM clamping)
     if pressure_reasons:
         p_reasons = list(pressure_reasons)
+        if swap_spike_reason is not None:
+            p_reasons.append(swap_spike_reason)
         if reserving_strict:
             p_reasons.append("reserving_strict")
         return BurdenAssessment(
@@ -754,7 +768,9 @@ def assess_host_burden(
             reasons.append(f"draining_managed_jobs:{active_managed}")
         if ext_reasons:
             reasons.extend(ext_reasons)
-        if swap_growing_for_strict and telemetry.swap_delta_10s_mib is not None:
+        if swap_spike_reason is not None:
+            reasons.append(swap_spike_reason)
+        elif swap_growing_for_strict and telemetry.swap_delta_10s_mib is not None:
             reasons.append(
                 f"swap_delta_positive:{telemetry.swap_delta_10s_mib:.1f}MiB>{cfg.strict_max_swap_delta_mib:.1f}MiB"
             )
@@ -762,6 +778,7 @@ def assess_host_burden(
             active_managed == 0
             and not external_contended
             and not swap_growing_for_strict
+            and not swap_delta_spike
         )
         return BurdenAssessment(
             burden_state="reserving_strict",
@@ -776,44 +793,53 @@ def assess_host_burden(
 
     # 4. External contention (raw flock, external AGX util >= 5%, or Row-61 contenders)
     if external_contended:
+        c_reasons = list(ext_reasons)
+        if swap_spike_reason is not None:
+            c_reasons.append(swap_spike_reason)
         return BurdenAssessment(
             burden_state="contended_external",
             allow_gpu=(not external_gpu_busy) and (active_gpu_jobs == 0),
-            allow_cpu=True,
+            allow_cpu=not swap_delta_spike,
             allow_ane=True,
             allow_strict_bench=False,
-            reasons=ext_reasons,
+            reasons=c_reasons,
             telemetry=telemetry,
             quiescence=quiescence,
         )
 
     # 5. Busy with managed fast-worker jobs only
     if active_managed > 0:
+        b_reasons = [
+            f"managed_jobs:gpu={active_gpu_jobs},cpu={active_cpu_jobs},ane={active_ane_jobs}"
+        ]
+        if swap_spike_reason is not None:
+            b_reasons.append(swap_spike_reason)
         return BurdenAssessment(
             burden_state="busy_managed",
             allow_gpu=(active_gpu_jobs == 0),
-            allow_cpu=True,
+            allow_cpu=not swap_delta_spike,
             allow_ane=True,
             allow_strict_bench=False,
-            reasons=[
-                f"managed_jobs:gpu={active_gpu_jobs},cpu={active_cpu_jobs},ane={active_ane_jobs}"
-            ],
+            reasons=b_reasons,
             telemetry=telemetry,
             quiescence=quiescence,
         )
 
-    # 6. Idle & quiescent
+    # 6. Idle & quiescent (a pure transient swap_delta spike pauses CPU & strict bench,
+    #    while allowing normal non-strict GPU jobs when UMA/swap_free/VM/thermal are healthy)
     idle_reasons = ["idle_quiescent"]
-    if swap_growing_for_strict and telemetry.swap_delta_10s_mib is not None:
+    if swap_spike_reason is not None:
+        idle_reasons.append(swap_spike_reason)
+    elif swap_growing_for_strict and telemetry.swap_delta_10s_mib is not None:
         idle_reasons.append(
             f"swap_delta_positive:{telemetry.swap_delta_10s_mib:.1f}MiB>{cfg.strict_max_swap_delta_mib:.1f}MiB"
         )
     return BurdenAssessment(
         burden_state="idle",
         allow_gpu=True,
-        allow_cpu=True,
+        allow_cpu=not swap_delta_spike,
         allow_ane=True,
-        allow_strict_bench=not swap_growing_for_strict,
+        allow_strict_bench=(not swap_growing_for_strict) and (not swap_delta_spike),
         reasons=idle_reasons,
         telemetry=telemetry,
         quiescence=quiescence,

@@ -197,6 +197,7 @@ class HostBurdenSample:
     total_mem_gb: float | None = None
     swap_used_mib: float | None = None
     swap_total_mib: float | None = None
+    swap_free_mib: float | None = None
     swap_delta_10s_mib: float | None = None
     vm_pressure: str = "unknown"
     thermal_state: str = "unknown"
@@ -215,6 +216,36 @@ class HostBurdenSample:
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
+
+    def to_node_telemetry(self, **overrides: Any) -> Any:
+        """Build a ``fast_worker.models.NodeTelemetry`` snapshot from this burden sample."""
+        from .models import NodeTelemetry
+
+        vm_raw = (self.vm_pressure or "unknown").strip().lower()
+        vm_pressure = "warn" if vm_raw == "warning" else (vm_raw or "unknown")
+        thermal_raw = (self.thermal_state or "unknown").strip().lower()
+        thermal_state = thermal_raw or "unknown"
+        kwargs: dict[str, Any] = {
+            "free_uma_gb": self.free_uma_gb,
+            "swap_used_mib": float(self.swap_used_mib) if self.swap_used_mib is not None else 0.0,
+            "swap_free_mib": self.swap_free_mib,
+            "swap_delta_10s_mib": (
+                float(self.swap_delta_10s_mib) if self.swap_delta_10s_mib is not None else 0.0
+            ),
+            "vm_pressure": vm_pressure,
+            "thermal_state": thermal_state,
+            "agx_util_pct": (
+                float(self.agx_device_util_pct) if self.agx_device_util_pct is not None else 0.0
+            ),
+            "gpu_cltm_frac": (
+                float(self.gpu_cltm_clamped_frac)
+                if self.gpu_cltm_clamped_frac is not None
+                else 0.0
+            ),
+            "sampled_at": float(self.timestamp) if self.timestamp > 0.0 else time.time(),
+        }
+        kwargs.update(overrides)
+        return NodeTelemetry(**kwargs)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> HostBurdenSample:
@@ -236,6 +267,7 @@ class HostBurdenSample:
             total_mem_gb=_opt_float("total_mem_gb"),
             swap_used_mib=_opt_float("swap_used_mib"),
             swap_total_mib=_opt_float("swap_total_mib"),
+            swap_free_mib=_opt_float("swap_free_mib"),
             swap_delta_10s_mib=_opt_float("swap_delta_10s_mib"),
             vm_pressure=str(data.get("vm_pressure") or "unknown"),
             thermal_state=str(data.get("thermal_state") or "unknown"),
@@ -416,6 +448,7 @@ def parse_xsw_usage(raw: bytes) -> dict[str, Any]:
         "used_bytes": int(used_b),
         "swap_total_mib": round(float(total_b) / _MIB, 2),
         "swap_avail_mib": round(float(avail_b) / _MIB, 2),
+        "swap_free_mib": round(float(avail_b) / _MIB, 2),
         "swap_used_mib": round(float(used_b) / _MIB, 2),
         "pagesize": int(pagesize),
         "encrypted": bool(encrypted),
@@ -1465,21 +1498,25 @@ class DarwinTelemetryProbe:
         except Exception:
             return ""
 
-    def _read_swap_usage(self) -> tuple[float | None, float | None]:
+    def _read_swap_usage(self) -> tuple[float | None, float | None, float | None]:
         lib = self._libsystem
         if lib is None:
-            return None, None
+            return None, None, None
         try:
             buf = ctypes.create_string_buffer(32)
             sz = ctypes.c_size_t(32)
             if lib.sysctlbyname(b"vm.swapusage", ctypes.byref(buf), ctypes.byref(sz), None, 0) != 0:
-                return None, None
+                return None, None, None
             if sz.value < 32:
-                return None, None
+                return None, None, None
             parsed = parse_xsw_usage(buf.raw[: sz.value])
-            return float(parsed["swap_used_mib"]), float(parsed["swap_total_mib"])
+            return (
+                float(parsed["swap_used_mib"]),
+                float(parsed["swap_total_mib"]),
+                float(parsed["swap_avail_mib"]),
+            )
         except Exception:
-            return None, None
+            return None, None, None
 
     def _read_vm_pressure(self) -> str:
         raw = self._sysctl_int(b"kern.memorystatus_vm_pressure_level")
@@ -1773,7 +1810,7 @@ class DarwinTelemetryProbe:
         with self._lock:
             vm_pressure = self._read_vm_pressure()
             free_uma_gb = self._read_free_uma_gb(vm_pressure)
-            swap_used_mib, swap_total_mib = self._read_swap_usage()
+            swap_used_mib, swap_total_mib, swap_free_mib = self._read_swap_usage()
             swap_delta_10s = (
                 self._swap_tracker.record(swap_used_mib) if swap_used_mib is not None else None
             )
@@ -1813,6 +1850,7 @@ class DarwinTelemetryProbe:
                 total_mem_gb=self._total_mem_gb,
                 swap_used_mib=swap_used_mib,
                 swap_total_mib=swap_total_mib,
+                swap_free_mib=swap_free_mib,
                 swap_delta_10s_mib=swap_delta_10s,
                 vm_pressure=vm_pressure,
                 thermal_state=thermal_state,
@@ -2195,6 +2233,7 @@ class LinuxTelemetryProbe:
             total_mem_gb: float | None = None
             swap_used_mib: float | None = None
             swap_total_mib: float | None = None
+            swap_free_mib: float | None = None
             swap_delta_10s: float | None = None
             if raw_mem:
                 mem = parse_proc_meminfo(raw_mem)
@@ -2202,6 +2241,7 @@ class LinuxTelemetryProbe:
                 total_mem_gb = mem["total_mem_gb"]
                 swap_used_mib = mem["swap_used_mib"]
                 swap_total_mib = mem["swap_total_mib"]
+                swap_free_mib = mem["swap_free_mib"]
                 swap_delta_10s = self._swap_tracker.record(swap_used_mib)
 
             cpu_load_1m: float | None = None
@@ -2244,6 +2284,7 @@ class LinuxTelemetryProbe:
                 total_mem_gb=total_mem_gb,
                 swap_used_mib=swap_used_mib,
                 swap_total_mib=swap_total_mib,
+                swap_free_mib=swap_free_mib,
                 swap_delta_10s_mib=swap_delta_10s,
                 vm_pressure=vm_pressure,
                 thermal_state=thermal_state,
