@@ -28,7 +28,7 @@ Key guarantees:
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -39,18 +39,19 @@ from pathlib import Path
 import re
 import shutil
 import struct
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from fast_shared.mixed_bit_calibrator import allocate_moe_zipf_kkt
+from fast_shared.bench import optional_locked_swap_window
 from fast_shared.moe_router_preprocess import (
     ALLOWED_QUANT_BITS,
     center_softmax_moe_router_weights,
     resolve_router_activation,
 )
 
-from .model import Qwen4Config
+if TYPE_CHECKING:
+    from .model import Qwen4Config
 
 DEFAULT_TARGET_AVG_BITS: float = 3.25
 DEFAULT_GROUP_SIZE: int = 64
@@ -338,9 +339,10 @@ class PackMixedReport:
     manifest_path: str
     router_centering_applied_layers: int = 0
     quantize_router_bits: int | None = None
+    lock_telemetry: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "source_dir": self.source_dir,
             "output_dir": self.output_dir,
             "num_layers": self.num_layers,
@@ -366,6 +368,9 @@ class PackMixedReport:
             "router_centering_applied_layers": self.router_centering_applied_layers,
             "quantize_router_bits": self.quantize_router_bits,
         }
+        if self.lock_telemetry is not None:
+            out["lock_telemetry"] = dict(self.lock_telemetry)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1038,16 +1043,44 @@ def _slice_or_quantize_experts(
     return (wq, sq, bq), False
 
 
+def _validate_min_free_mem_gib_arg(min_free_mem_gib: float | None) -> float | None:
+    if isinstance(min_free_mem_gib, bool):
+        raise ValueError(
+            f"min_free_mem_gib must be a finite float >= 0.0 or None, not bool ({min_free_mem_gib!r})"
+        )
+    return min_free_mem_gib
+
+
 def compute_expert_distortion_from_shards(
     source_dir: str | Path,
     *,
     device: str = "cpu",
+    lock_path: str | Path | None = None,
+    min_free_mem_gib: float | None = None,
+    free_mem_reader: Callable[[], float | None] | None = None,
 ) -> np.ndarray:
     """Stream source shards layer-by-layer to compute exact `[L, E]` `(Q4 -> Q3)` distortion.
 
     Peak RAM is bounded to a single decoder layer (~400 MiB on Qwen4-35B).
     """
+    _validate_min_free_mem_gib_arg(min_free_mem_gib)
+    with optional_locked_swap_window(
+        lock_path,
+        label="fast_qwen4_distortion",
+        min_free_mem_gib=min_free_mem_gib,
+        free_mem_reader=free_mem_reader,
+    ):
+        return _compute_expert_distortion_from_shards_guarded(source_dir, device=device)
+
+
+def _compute_expert_distortion_from_shards_guarded(
+    source_dir: str | Path,
+    *,
+    device: str = "cpu",
+) -> np.ndarray:
     import mlx.core as mx
+
+    from .model import Qwen4Config
 
     sdir = Path(source_dir)
     config = Qwen4Config.from_model_dir(sdir)
@@ -1146,6 +1179,9 @@ def calibrate_qwen4_mixed_bit(
     rtaq_reserve_frac: float = DEFAULT_RTAQ_RESERVE_FRAC,
     ple_mmap: str = "auto",
     device: str = "cpu",
+    lock_path: str | Path | None = None,
+    min_free_mem_gib: float | None = None,
+    free_mem_reader: Callable[[], float | None] | None = None,
 ) -> MixedBitCalibration:
     """Lightweight multi-domain Zipf traffic, `</think>` RTAQ, and shard distortion calibrator.
 
@@ -1154,10 +1190,39 @@ def calibrate_qwen4_mixed_bit(
     think_end_counts[L, E])`, then streams source shards layer-by-layer for exact `(Q4 -> Q3)`
     distortion `expert_distortion[L, E]`.
     """
+    _validate_min_free_mem_gib_arg(min_free_mem_gib)
+    with optional_locked_swap_window(
+        lock_path,
+        label="fast_qwen4_calibrate",
+        min_free_mem_gib=min_free_mem_gib,
+        free_mem_reader=free_mem_reader,
+    ):
+        return _calibrate_qwen4_mixed_bit_guarded(
+            model_dir,
+            prompts=prompts,
+            token_sequences=token_sequences,
+            max_seq_len=max_seq_len,
+            rtaq_reserve_frac=rtaq_reserve_frac,
+            ple_mmap=ple_mmap,
+            device=device,
+        )
+
+
+def _calibrate_qwen4_mixed_bit_guarded(
+    model_dir: str | Path,
+    *,
+    prompts: Sequence[str] | None = None,
+    token_sequences: Sequence[Sequence[int]] | None = None,
+    max_seq_len: int = 192,
+    rtaq_reserve_frac: float = DEFAULT_RTAQ_RESERVE_FRAC,
+    ple_mmap: str = "auto",
+    device: str = "cpu",
+) -> MixedBitCalibration:
     import mlx.core as mx
 
     from ._checkpoint import load_qwen4_model
     from .chat import THINK_C
+    from .model import Qwen4Config
     from .tokenizer import Qwen4Tokenizer
 
     sdir = Path(model_dir)
@@ -1343,6 +1408,8 @@ def _solve_allocation_plan(
                 raise ValueError(f"force_full_layers index {li} out of range [0, {l_cnt})")
 
     # Resolve total_hot_slots and RTAQ reserve mask
+    from fast_shared.mixed_bit_calibrator import allocate_moe_zipf_kkt
+
     if n_hot_per_layer is not None:
         n_hot_override = [int(v) for v in n_hot_per_layer]
         if len(n_hot_override) != l_cnt or any(v < 0 or v > e_cnt for v in n_hot_override):
@@ -1489,10 +1556,11 @@ def pack_mixed_bit_checkpoint(
     device: str = "cpu",
     scale_dtype: str = "bfloat16",
     gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
+    lock_path: str | Path | None = None,
+    min_free_mem_gib: float | None = None,
+    free_mem_reader: Callable[[], float | None] | None = None,
 ) -> PackMixedReport:
     """Stream-pack a Qwen4 checkpoint into offline-permuted `[0, n_hot) Q4_g64 | [n_hot, E) Q3_g64`."""
-    import mlx.core as mx
-
     sdir = Path(source_dir).resolve()
     odir = Path(output_dir).resolve()
     if sdir == odir:
@@ -1519,6 +1587,76 @@ def pack_mixed_bit_checkpoint(
             raise ValueError(
                 "quantize_router_bits and center_router_for_bf16_output=True are mutually exclusive."
             )
+
+    _validate_min_free_mem_gib_arg(min_free_mem_gib)
+    with optional_locked_swap_window(
+        lock_path,
+        label="fast_qwen4_pack_mixed",
+        min_free_mem_gib=min_free_mem_gib,
+        free_mem_reader=free_mem_reader,
+    ) as lock_info:
+        return _pack_mixed_bit_checkpoint_guarded(
+            sdir=sdir,
+            odir=odir,
+            target_avg_bits=target_avg_bits,
+            calibration_path=calibration_path,
+            calibration=calibration,
+            run_calibration=run_calibration,
+            calibration_prompts=calibration_prompts,
+            n_hot_per_layer=n_hot_per_layer,
+            permutations=permutations,
+            budget_regime=budget_regime,
+            pi_gamma=pi_gamma,
+            impute_unvisited=impute_unvisited,
+            force_full_layers=force_full_layers,
+            rtaq_reserve_frac=rtaq_reserve_frac,
+            allow_quantized_router=allow_quantized_router,
+            quantize_router_bits=quantize_router_bits,
+            center_quantized_router=center_quantized_router,
+            center_router_for_bf16_output=center_router_for_bf16_output,
+            min_router_common_mode_energy_frac=min_router_common_mode_energy_frac,
+            strip_vision=strip_vision,
+            max_shard_bytes=max_shard_bytes,
+            verify_routing=verify_routing,
+            device=device,
+            scale_dtype=scale_dtype,
+            gptq_damp_ratio=gptq_damp_ratio,
+            lock_info=lock_info,
+        )
+
+
+def _pack_mixed_bit_checkpoint_guarded(
+    *,
+    sdir: Path,
+    odir: Path,
+    target_avg_bits: float,
+    calibration_path: str | Path | None,
+    calibration: MixedBitCalibration | Mapping[str, Any] | None,
+    run_calibration: bool | None,
+    calibration_prompts: Sequence[str] | None,
+    n_hot_per_layer: Sequence[int] | None,
+    permutations: Sequence[Sequence[int]] | np.ndarray | None,
+    budget_regime: str,
+    pi_gamma: float,
+    impute_unvisited: str,
+    force_full_layers: Sequence[int] | None,
+    rtaq_reserve_frac: float,
+    allow_quantized_router: bool,
+    quantize_router_bits: int | None,
+    center_quantized_router: bool,
+    center_router_for_bf16_output: bool,
+    min_router_common_mode_energy_frac: float | None,
+    strip_vision: bool,
+    max_shard_bytes: int,
+    verify_routing: bool,
+    device: str,
+    scale_dtype: str,
+    gptq_damp_ratio: float,
+    lock_info: Any,
+) -> PackMixedReport:
+    import mlx.core as mx
+
+    from .model import Qwen4Config
 
     cfg_raw = json.loads((sdir / "config.json").read_text(encoding="utf-8"))
     eff_scale_dtype = (
@@ -1938,6 +2076,9 @@ def pack_mixed_bit_checkpoint(
         manifest["quantize_router_bits"] = (
             int(quantize_router_bits) if quantize_router_bits is not None else None
         )
+    final_lock_telemetry = lock_info.finalize() if lock_info is not None else None
+    if final_lock_telemetry is not None:
+        manifest["lock_telemetry"] = final_lock_telemetry
     manifest_path = odir / "expert_permutation.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
@@ -2013,6 +2154,7 @@ def pack_mixed_bit_checkpoint(
         manifest_path=str(manifest_path),
         router_centering_applied_layers=router_centering_applied,
         quantize_router_bits=(int(quantize_router_bits) if quantize_router_bits is not None else None),
+        lock_telemetry=final_lock_telemetry,
     )
 
 

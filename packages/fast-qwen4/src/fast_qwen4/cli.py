@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -25,6 +26,16 @@ def _min_int(low: int):
         return val
 
     return _parse
+
+
+def _parse_nonneg_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {raw!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise argparse.ArgumentTypeError(f"must be finite and >= 0, got {raw!r}")
+    return val
 
 
 def _add_prefix_disk_args(parser: argparse.ArgumentParser) -> None:
@@ -932,6 +943,7 @@ def _cmd_pack_mixed(
     except (FileNotFoundError, ValueError) as exc:
         parser.error(str(exc))
 
+    from fast_shared.bench import InsufficientUmaHeadroomError
     from .packager import pack_mixed_bit_checkpoint
 
     eff_run_cal = (
@@ -939,98 +951,110 @@ def _cmd_pack_mixed(
         if (args.calibration is not None or args.no_calibrate)
         else True
     )
-    report = pack_mixed_bit_checkpoint(
-        source_dir,
-        args.output,
-        target_avg_bits=float(args.target_bits),
-        calibration_path=args.calibration,
-        run_calibration=eff_run_cal,
-        budget_regime=args.budget_regime,
-        pi_gamma=float(args.pi_gamma),
-        impute_unvisited=args.impute_unvisited,
-        force_full_layers=force_full,
-        rtaq_reserve_frac=float(args.rtaq_reserve_frac),
-        allow_quantized_router=bool(args.allow_quantized_router),
-        strip_vision=bool(args.strip_vision),
-        max_shard_bytes=max(1, int(round(float(args.max_shard_gb) * (1024**3)))),
-        verify_routing=not bool(args.no_verify_routing),
-        device=args.device,
-    )
+    try:
+        report = pack_mixed_bit_checkpoint(
+            source_dir,
+            args.output,
+            target_avg_bits=float(args.target_bits),
+            calibration_path=args.calibration,
+            run_calibration=eff_run_cal,
+            budget_regime=args.budget_regime,
+            pi_gamma=float(args.pi_gamma),
+            impute_unvisited=args.impute_unvisited,
+            force_full_layers=force_full,
+            rtaq_reserve_frac=float(args.rtaq_reserve_frac),
+            allow_quantized_router=bool(args.allow_quantized_router),
+            strip_vision=bool(args.strip_vision),
+            max_shard_bytes=max(1, int(round(float(args.max_shard_gb) * (1024**3)))),
+            verify_routing=not bool(args.no_verify_routing),
+            device=args.device,
+            lock_path=args.lock_path,
+            min_free_mem_gib=args.min_free_mem_gib,
+        )
+    except InsufficientUmaHeadroomError as exc:
+        print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(report.to_dict(), indent=2))
     return 0
 
 
 def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     import numpy as np
+    from fast_shared.bench import (
+        InsufficientUmaHeadroomError,
+        optional_locked_swap_window,
+    )
 
     try:
         _validate_common_args(args)
     except ValueError as exc:
         parser.error(str(exc))
 
-    eng = _make_engine(args, profile="interactive")
     try:
-        h_diag_map = None
-        if getattr(args, "h_diag_npz", None):
-            z = np.load(str(args.h_diag_npz), allow_pickle=False)
-            h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
-        out_dir = Path(args.output).expanduser().resolve()
-        if args.format == "e8":
-            from fast_shared.e8_lattice import save_e8_model_dir
+        with optional_locked_swap_window(
+            args.lock_path,
+            label="fast_qwen4_pack_lattice",
+            min_free_mem_gib=args.min_free_mem_gib,
+        ) as lock_info:
+            eng = _make_engine(args, profile="interactive")
+            try:
+                h_diag_map = None
+                if getattr(args, "h_diag_npz", None):
+                    z = np.load(str(args.h_diag_npz), allow_pickle=False)
+                    h_diag_map = {str(k): np.asarray(z[k], dtype=np.float32) for k in z.files}
+                out_dir = Path(args.output).expanduser().resolve()
+                if args.format == "e8":
+                    from fast_shared.e8_lattice import save_e8_model_dir
 
-            man = save_e8_model_dir(
-                eng.model,
-                out_dir,
-                bits=int(args.e8_bits),
-                compand_mode=str(args.compand_mode),
-                h_diag_map=h_diag_map,
-                use_esg=bool(args.use_esg),
-            )
-            print(
-                json.dumps(
-                    {
+                    man = save_e8_model_dir(
+                        eng.model,
+                        out_dir,
+                        bits=int(args.e8_bits),
+                        compand_mode=str(args.compand_mode),
+                        h_diag_map=h_diag_map,
+                        use_esg=bool(args.use_esg),
+                    )
+                    payload: dict[str, Any] = {
                         "format": "e8",
                         "root": str(man.root),
                         "bits": man.bits,
                         "compand_mode": man.compand_mode,
                         "layers": len(man.layer_files),
-                    },
-                    indent=2,
-                )
-            )
-        elif args.format == "xort":
-            from fast_shared.xort_io import save_xort_model_dir
+                    }
+                elif args.format == "xort":
+                    from fast_shared.xort_io import save_xort_model_dir
 
-            man = save_xort_model_dir(eng.model, out_dir, h_diag_map=h_diag_map)
-            print(json.dumps({"format": "xort", "root": str(man.root), "layers": len(man.layer_files)}, indent=2))
-        else:
-            from fast_shared.l5_io import save_l5_model_dir
+                    man = save_xort_model_dir(eng.model, out_dir, h_diag_map=h_diag_map)
+                    payload = {"format": "xort", "root": str(man.root), "layers": len(man.layer_files)}
+                else:
+                    from fast_shared.l5_io import save_l5_model_dir
 
-            man = save_l5_model_dir(
-                eng.model,
-                out_dir,
-                box_bits=int(args.box_bits),
-                input_transform=str(args.input_transform),
-                dual_grid="auto" if args.dual_grid is None else bool(args.dual_grid),
-                h_diag_map=h_diag_map,
-                adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
-                use_esg=bool(args.use_esg),
-            )
-            print(
-                json.dumps(
-                    {
+                    man = save_l5_model_dir(
+                        eng.model,
+                        out_dir,
+                        box_bits=int(args.box_bits),
+                        input_transform=str(args.input_transform),
+                        dual_grid="auto" if args.dual_grid is None else bool(args.dual_grid),
+                        h_diag_map=h_diag_map,
+                        adaptive_fwht_gate=bool(args.adaptive_fwht_gate),
+                        use_esg=bool(args.use_esg),
+                    )
+                    payload = {
                         "format": "l5",
                         "root": str(man.root),
                         "box_bits": man.box_bits,
                         "dual_grid": man.dual_grid,
                         "input_transform": man.input_transform,
                         "layers": len(man.layer_files),
-                    },
-                    indent=2,
-                )
-            )
-    finally:
-        eng.close()
+                    }
+                if lock_info is not None:
+                    payload["lock_telemetry"] = lock_info.finalize()
+                print(json.dumps(payload, indent=2))
+            finally:
+                eng.close()
+    except InsufficientUmaHeadroomError as exc:
+        print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -1281,6 +1305,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="cpu",
         help="Device for offline distortion/quantization math (default: cpu)",
     )
+    p_pm.add_argument(
+        "--lock-path",
+        default=None,
+        help="Optional exclusive flock path wrapped with post-lock swap telemetry (fs-7c1l)",
+    )
+    p_pm.add_argument(
+        "--min-free-mem-gib",
+        type=_parse_nonneg_float,
+        default=None,
+        help="Optional pre-load minimum available host UMA memory in GiB required before loading weights (0 disables)",
+    )
     p_pm.set_defaults(func=_cmd_pack_mixed)
 
     p_pl = sub.add_parser(
@@ -1303,6 +1338,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--h-diag-npz", default=None, help="Optional .npz mapping projection stems to diagonal H_ii curvature")
     p_pl.add_argument("--adaptive-fwht-gate", action="store_true", help="Auto-select zero-FWHT weighted CVP vs FWHT64 per projection")
     p_pl.add_argument("--use-esg", action="store_true", help="Apply SwiGLU ESG_d channel permutation when down_proj H_ii is given")
+    p_pl.add_argument(
+        "--lock-path",
+        default=None,
+        help="Optional exclusive flock path wrapped with post-lock swap telemetry (fs-7c1l)",
+    )
+    p_pl.add_argument(
+        "--min-free-mem-gib",
+        type=_parse_nonneg_float,
+        default=None,
+        help="Optional pre-load minimum available host UMA memory in GiB required before loading weights (0 disables)",
+    )
     p_pl.set_defaults(func=_cmd_pack_lattice)
 
     p_ocr = sub.add_parser("ocr", help="Run Qwen4-35B-A3B 27L VLM OCR on one or more document images (fs-xtav)")

@@ -28,12 +28,16 @@ from pathlib import Path
 import shutil
 import struct
 import sys
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 import uuid
 import warnings
 
 import numpy as np
 
+from fast_shared.bench import (
+    InsufficientUmaHeadroomError,
+    optional_locked_swap_window,
+)
 from fast_shared.moe_router_preprocess import (
     center_softmax_moe_router_weights,
     is_moe_router_weight_key,
@@ -161,6 +165,7 @@ class PackReport:
     ple_sidecar_path: str | None = None
     ple_tiered_meta: dict[str, Any] | None = None
     router_centering_receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    lock_telemetry: dict[str, Any] | None = None
 
 
 def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
@@ -1846,6 +1851,9 @@ def pack_checkpoint_dir(
     center_router_for_bf16_output: bool = False,
     router_activation: str | None = None,
     min_router_common_mode_energy_frac: float | None = None,
+    lock_path: str | Path | None = None,
+    min_free_mem_gib: float | None = None,
+    free_mem_reader: Callable[[], float | None] | None = None,
 ) -> PackReport:
     """Stream-pack a safetensors checkpoint shard-by-shard with atomic staging & provenance manifest."""
     if center_router_for_bf16_output and allow_unsafe_low_bit_sensitive:
@@ -1854,7 +1862,6 @@ def pack_checkpoint_dir(
         )
     sdir = Path(src_dir)
     ddir = Path(dst_dir)
-    ddir.parent.mkdir(parents=True, exist_ok=True)
 
     eff_mode = _resolve_quant_mode(quant_mode, sdir)
     eff_gs = int(group_size) if group_size is not None else (32 if eff_mode == "qat_q4_0" else DEFAULT_GROUP_SIZE)
@@ -1876,6 +1883,97 @@ def pack_checkpoint_dir(
         raise ValueError("ple_tier_profile cannot be combined with ple_sidecar_int8")
     if ple_tier_profile is not None and ple_asym_tail_bits is not None:
         raise ValueError("ple_tier_profile cannot be combined with explicit ple_asym_tail_bits")
+    if isinstance(min_free_mem_gib, bool):
+        raise ValueError(
+            f"min_free_mem_gib must be a finite float >= 0.0 or None, not bool ({min_free_mem_gib!r})"
+        )
+
+    with optional_locked_swap_window(
+        lock_path,
+        label="fast_gemma4_pack",
+        min_free_mem_gib=min_free_mem_gib,
+        free_mem_reader=free_mem_reader,
+    ) as lock_info:
+        return _pack_checkpoint_dir_guarded(
+            sdir=sdir,
+            ddir=ddir,
+            strip_multimodal=strip_multimodal,
+            eff_mode=eff_mode,
+            eff_gs=eff_gs,
+            eff_bits=eff_bits,
+            eff_keep_mlp_bf16=eff_keep_mlp_bf16,
+            enable_quant=enable_quant,
+            ple_sidecar_int8=ple_sidecar_int8,
+            ple_sidecar_scale_mode=ple_sidecar_scale_mode,
+            ple_asym_tail_bits=ple_asym_tail_bits,
+            ple_split_layer=ple_split_layer,
+            ple_tier_profile=ple_tier_profile,
+            kept_old_ids=kept_old_ids,
+            vocab_remap_npz=vocab_remap_npz,
+            vocab_out=vocab_out,
+            max_shard_bytes=max_shard_bytes,
+            prune_multimodal_config=prune_multimodal_config,
+            materialize_pruned_lm_head=materialize_pruned_lm_head,
+            extra_files=extra_files,
+            eff_bits_override=eff_bits_override,
+            bits_override_arg=bits_override_arg,
+            allocation_json=allocation_json,
+            gptq_hessians=gptq_hessians,
+            gptq_sequential=gptq_sequential,
+            gptq_damp_ratio=gptq_damp_ratio,
+            qep_alpha=qep_alpha,
+            drq_beta=drq_beta,
+            cal_prompts_json=cal_prompts_json,
+            prequantized_modules=prequantized_modules,
+            allow_unsafe_low_bit_sensitive=allow_unsafe_low_bit_sensitive,
+            center_quantized_router=center_quantized_router,
+            center_router_for_bf16_output=center_router_for_bf16_output,
+            router_activation=router_activation,
+            min_router_common_mode_energy_frac=min_router_common_mode_energy_frac,
+            lock_info=lock_info,
+        )
+
+
+def _pack_checkpoint_dir_guarded(
+    *,
+    sdir: Path,
+    ddir: Path,
+    strip_multimodal: bool,
+    eff_mode: str,
+    eff_gs: int,
+    eff_bits: int,
+    eff_keep_mlp_bf16: bool,
+    enable_quant: bool,
+    ple_sidecar_int8: bool,
+    ple_sidecar_scale_mode: str,
+    ple_asym_tail_bits: int | None,
+    ple_split_layer: int | None,
+    ple_tier_profile: str | None,
+    kept_old_ids: Sequence[int] | np.ndarray | None,
+    vocab_remap_npz: str | Path | None,
+    vocab_out: int | None,
+    max_shard_bytes: int,
+    prune_multimodal_config: bool,
+    materialize_pruned_lm_head: bool,
+    extra_files: Sequence[str],
+    eff_bits_override: dict[str, int],
+    bits_override_arg: Mapping[str, int] | None,
+    allocation_json: str | Path | None,
+    gptq_hessians: Mapping[str, np.ndarray] | None,
+    gptq_sequential: bool,
+    gptq_damp_ratio: float,
+    qep_alpha: float,
+    drq_beta: float,
+    cal_prompts_json: str | Path | None,
+    prequantized_modules: Mapping[str, tuple[RawTensor, RawTensor, RawTensor, int]] | None,
+    allow_unsafe_low_bit_sensitive: bool,
+    center_quantized_router: bool,
+    center_router_for_bf16_output: bool,
+    router_activation: str | None,
+    min_router_common_mode_energy_frac: float | None,
+    lock_info: Any,
+) -> PackReport:
+    ddir.parent.mkdir(parents=True, exist_ok=True)
 
     cfg_src = sdir / "config.json"
     cfg: dict[str, Any] | None = None
@@ -2326,6 +2424,10 @@ def pack_checkpoint_dir(
             "output_total_bytes": output_total_bytes,
             "shard_sha256": shard_sha256s,
         }
+        final_lock_telemetry = lock_info.finalize() if lock_info is not None else None
+        if final_lock_telemetry is not None:
+            report.lock_telemetry = final_lock_telemetry
+            provenance["lock_telemetry"] = final_lock_telemetry
         (staging_dir / "provenance.json").write_text(
             json.dumps(provenance, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -2365,6 +2467,16 @@ def reload_and_dequantize_dir_cpu(ckpt_dir: str | Path) -> tuple[dict[str, np.nd
                 continue
         deq[k] = t.to_float32()
     return deq, raw, cfg
+
+
+def _parse_nonneg_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {raw!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise argparse.ArgumentTypeError(f"must be finite and >= 0, got {raw!r}")
+    return val
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2455,6 +2567,17 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Optional sidecar file inside src_dir to copy into dst_dir (repeatable)",
     )
+    parser.add_argument(
+        "--lock-path",
+        default=None,
+        help="Optional exclusive flock path wrapped with post-lock swap telemetry (fs-7c1l)",
+    )
+    parser.add_argument(
+        "--min-free-mem-gib",
+        type=_parse_nonneg_float,
+        default=None,
+        help="Optional pre-load minimum available host UMA memory in GiB required before loading weights (0 disables)",
+    )
     args = parser.parse_args(argv)
 
     if args.inspect_only or args.dst_dir is None:
@@ -2465,27 +2588,33 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     eff_qmode = "qat_q4_0" if args.qat_q4_0 else args.quant_mode
-    rep = pack_checkpoint_dir(
-        args.src_dir,
-        args.dst_dir,
-        quantize_non_mlp_8bit=not args.no_quantize,
-        quant_mode=eff_qmode,
-        ple_sidecar_int8=args.ple_sidecar_int8,
-        ple_sidecar_scale_mode=args.ple_sidecar_scale_mode,
-        ple_asym_tail_bits=args.ple_asym_tail_bits,
-        ple_split_layer=args.ple_split_layer,
-        ple_tier_profile=args.ple_tier_profile,
-        vocab_remap_npz=args.vocab_remap_npz,
-        vocab_out=None if args.no_vocab_remap else args.vocab_out,
-        extra_files=args.extra_file,
-        allocation_json=args.allocation_json,
-        gptq_sequential=args.gptq_sequential,
-        gptq_damp_ratio=args.gptq_damp_ratio,
-        cal_prompts_json=args.cal_prompts_json,
-        qep_alpha=args.qep_alpha,
-        drq_beta=args.drq_beta,
-        allow_unsafe_low_bit_sensitive=bool(args.allow_unsafe_low_bit_sensitive),
-    )
+    try:
+        rep = pack_checkpoint_dir(
+            args.src_dir,
+            args.dst_dir,
+            quantize_non_mlp_8bit=not args.no_quantize,
+            quant_mode=eff_qmode,
+            ple_sidecar_int8=args.ple_sidecar_int8,
+            ple_sidecar_scale_mode=args.ple_sidecar_scale_mode,
+            ple_asym_tail_bits=args.ple_asym_tail_bits,
+            ple_split_layer=args.ple_split_layer,
+            ple_tier_profile=args.ple_tier_profile,
+            vocab_remap_npz=args.vocab_remap_npz,
+            vocab_out=None if args.no_vocab_remap else args.vocab_out,
+            extra_files=args.extra_file,
+            allocation_json=args.allocation_json,
+            gptq_sequential=args.gptq_sequential,
+            gptq_damp_ratio=args.gptq_damp_ratio,
+            cal_prompts_json=args.cal_prompts_json,
+            qep_alpha=args.qep_alpha,
+            drq_beta=args.drq_beta,
+            allow_unsafe_low_bit_sensitive=bool(args.allow_unsafe_low_bit_sensitive),
+            lock_path=args.lock_path,
+            min_free_mem_gib=args.min_free_mem_gib,
+        )
+    except InsufficientUmaHeadroomError as exc:
+        print(f"UMA HEADROOM GUARD FAILED: {exc}", file=sys.stderr)
+        return 2
     print(
         f"Packed -> {args.dst_dir}: mode={rep.quant_mode}, shards={rep.output_shards}, bytes={rep.output_total_bytes:,}, "
         f"stripped={rep.strip_report.bytes_removed:,} ({rep.strip_report.gib_removed:.3f} GiB), "
