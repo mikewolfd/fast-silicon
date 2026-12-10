@@ -3007,6 +3007,7 @@ class CompactRetrievalIndex:
         query_vector_spaces: Sequence[str | None] | None = None,
         allow_ids: Any | None = None,
         allow_mask: Any | None = None,
+        use_metal: bool | None = None,
         return_details: bool = False,
     ) -> (
         tuple[np.ndarray, np.ndarray]
@@ -3021,7 +3022,7 @@ class CompactRetrievalIndex:
         """
         eff_k = _validate_potas_int_arg(k, "k", min_value=1)
         eff_cand_k = (
-            _validate_potas_int_arg(candidate_k, "candidate_k", min_value=1)
+            max(eff_k, _validate_potas_int_arg(candidate_k, "candidate_k", min_value=1))
             if candidate_k is not None
             else max(eff_k, 200)
         )
@@ -3097,6 +3098,11 @@ class CompactRetrievalIndex:
         for pid, (part_obj, q_p, qvs_p, lmask_p) in enumerate(
             zip(unwrapped_parts, part_queries, eff_qvs, local_masks, strict=True)
         ):
+            validate_vector_space_match(
+                getattr(part_obj, "vector_space", None),
+                qvs_p,
+                context=f"partitions[{pid}]",
+            )
             if lmask_p is not None and not _partition_supports_filter(part_obj):
                 raise TypeError(
                     f"partitions[{pid}] of type {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
@@ -3105,7 +3111,16 @@ class CompactRetrievalIndex:
                 part_obj._prepare_queries(q_p, query_vector_space=qvs_p)
 
         if q_n == 0:
-            empty_i = np.empty((0, eff_k), dtype=np.int32)
+            has_i64_ids = any(
+                dm is not None and dm.size > 0 and int(dm.max()) > _INT32_MAX for dm in norm_maps
+            ) or any(
+                isinstance(getattr(p, "doc_ids_i64", None), np.ndarray)
+                and getattr(p, "doc_ids_i64").size > 0
+                and int(getattr(p, "doc_ids_i64").max()) > _INT32_MAX
+                for p in unwrapped_parts
+            )
+            empty_id_dtype = np.int64 if has_i64_ids else np.int32
+            empty_i = np.empty((0, eff_k), dtype=empty_id_dtype)
             empty_s = np.empty((0, eff_k), dtype=np.float32)
             if return_details:
                 return empty_i, empty_s, []
@@ -3136,6 +3151,7 @@ class CompactRetrievalIndex:
                 hybrid_alpha=hybrid_alpha,
                 query_vector_space=qvs_p,
                 allow_mask=eff_lmask,
+                use_metal=use_metal,
             )
             part_results.append((p_idx, p_sc, n_eff))
 
@@ -3217,6 +3233,10 @@ def _contains_bool_element(seq: Sequence[Any]) -> bool:
     for item in seq:
         if isinstance(item, (bool, np.bool_)):
             return True
+        if isinstance(item, np.ndarray):
+            if item.dtype == np.bool_:
+                return True
+            continue
         if isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray)):
             if _contains_bool_element(item):
                 return True
@@ -3621,10 +3641,17 @@ def _resolve_partition_filters(
     )
     for part_obj, dmap in zip(partitions, doc_id_maps, strict=True):
         n_p = int(part_obj.num_docs)
+        part_native_ids = getattr(part_obj, "doc_ids_i64", None)
         if n_p == 0 or valid_global.size == 0:
             lm = np.zeros((n_p,), dtype=np.bool_)
         elif dmap is not None:
             lm = np.ascontiguousarray(np.isin(dmap, valid_global), dtype=np.bool_)
+        elif (
+            isinstance(part_native_ids, np.ndarray)
+            and part_native_ids.ndim == 1
+            and int(part_native_ids.shape[0]) == n_p
+        ):
+            lm = np.ascontiguousarray(np.isin(part_native_ids, valid_global), dtype=np.bool_)
         else:
             in_range = valid_global[valid_global < n_p]
             lm = np.zeros((n_p,), dtype=np.bool_)
@@ -3660,6 +3687,7 @@ def _search_single_partition_index(
     hybrid_alpha: float | None,
     query_vector_space: str | None,
     allow_mask: np.ndarray | None,
+    use_metal: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     if isinstance(part_obj, CompactRetrievalIndex):
         return part_obj.search(
@@ -3677,15 +3705,20 @@ def _search_single_partition_index(
     if callable(search_fn):
         is_ivf_search = _fn_accepts_kwarg(search_fn, "top_k") and not _fn_accepts_kwarg(search_fn, "k")
         if is_ivf_search:
-            if allow_mask is not None:
-                raise TypeError(
-                    f"Partition index {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
-                )
             kw_ivf: dict[str, Any] = {"top_k": k}
             if _fn_accepts_kwarg(search_fn, "rerank_k"):
                 kw_ivf["rerank_k"] = max(int(k), min(int(rerank_top_r), max(120, int(k))))
             if query_vector_space is not None and _fn_accepts_kwarg(search_fn, "query_vector_space"):
                 kw_ivf["query_vector_space"] = query_vector_space
+            if allow_mask is not None:
+                if _fn_accepts_kwarg(search_fn, "allow_mask"):
+                    kw_ivf["allow_mask"] = allow_mask
+                elif _fn_accepts_kwarg(search_fn, "allow_ids"):
+                    kw_ivf["allow_ids"] = np.flatnonzero(allow_mask).astype(np.int32)
+                else:
+                    raise TypeError(
+                        f"Partition index {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
+                    )
             scs, ids = search_fn(q_2d, **kw_ivf)
         else:
             kw: dict[str, Any] = {"k": k}
@@ -3699,6 +3732,8 @@ def _search_single_partition_index(
                 kw["hybrid_alpha"] = hybrid_alpha
             if query_vector_space is not None and _fn_accepts_kwarg(search_fn, "query_vector_space"):
                 kw["query_vector_space"] = query_vector_space
+            if use_metal is not None and _fn_accepts_kwarg(search_fn, "use_metal"):
+                kw["use_metal"] = use_metal
             if allow_mask is not None:
                 if _fn_accepts_kwarg(search_fn, "allow_mask"):
                     kw["allow_mask"] = allow_mask
@@ -3720,6 +3755,8 @@ def _search_single_partition_index(
             kw_d["rerank_top_r"] = rerank_top_r
         if query_vector_space is not None and _fn_accepts_kwarg(search_dense_fn, "query_vector_space"):
             kw_d["query_vector_space"] = query_vector_space
+        if use_metal is not None and _fn_accepts_kwarg(search_dense_fn, "use_metal"):
+            kw_d["use_metal"] = use_metal
         if allow_mask is not None:
             if _fn_accepts_kwarg(search_dense_fn, "allow_mask"):
                 kw_d["allow_mask"] = allow_mask
@@ -3731,7 +3768,7 @@ def _search_single_partition_index(
                 )
         ids, scs = search_dense_fn(q_2d, **kw_d)
 
-    ids_arr = np.asarray(ids, dtype=np.int32)
+    ids_arr = np.asarray(ids, dtype=np.int64)
     scs_arr = np.asarray(scs, dtype=np.float32)
     if ids_arr.ndim == 1:
         ids_arr = ids_arr[None, :]

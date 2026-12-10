@@ -37,6 +37,8 @@ from .retrieval_index import (
     _validate_potas_int_arg,
     build_engine_index,
     score_document_windows,
+    validate_vector_space,
+    validate_vector_space_match,
 )
 
 RetrievalMode = Literal[
@@ -2402,7 +2404,8 @@ class HybridRetrievalPipeline:
         self.potas_candidate_k: int | None = eff_potas_cand_k
         self.potas_update_state: bool = bool(potas_update_state)
         self.potas_enabled: bool = False
-        self.last_potas_results: list[MultiMergedTopKResult] = []
+        self._potas_lock = threading.Lock()
+        self._last_potas_results: list[MultiMergedTopKResult] = []
 
         if dense_partitions is None:
             if dense_partition_doc_ids is not None:
@@ -2411,6 +2414,16 @@ class HybridRetrievalPipeline:
                 raise ValueError("dense_partition_query_vector_spaces requires `dense_partitions`")
             if potas_calibrator is not None:
                 raise ValueError("potas_calibrator requires `dense_partitions`")
+            if potas_config is not None:
+                raise ValueError("potas_config requires `dense_partitions`")
+            if potas_candidate_k is not None:
+                raise ValueError("potas_candidate_k requires `dense_partitions`")
+            if _validate_potas_int_arg(potas_target_partition, "potas_target_partition") != -1:
+                raise ValueError("potas_target_partition requires `dense_partitions`")
+            if potas_dedup_policy != "prefer_target":
+                raise ValueError("potas_dedup_policy requires `dense_partitions`")
+            if not isinstance(potas_update_state, bool) or potas_update_state is not True:
+                raise ValueError("potas_update_state requires `dense_partitions`")
             assert dense_index is not None
             if (
                 not hasattr(dense_index, "num_docs")
@@ -2498,6 +2511,10 @@ class HybridRetrievalPipeline:
                     norm_maps.append(None)
 
             if dense_partition_query_vector_spaces is not None:
+                if query_vector_space is not None:
+                    raise ValueError(
+                        "Specify at most one of `query_vector_space` or `dense_partition_query_vector_spaces`, not both"
+                    )
                 if isinstance(dense_partition_query_vector_spaces, (str, bytes, bytearray)) or not isinstance(
                     dense_partition_query_vector_spaces, Sequence
                 ):
@@ -2508,7 +2525,20 @@ class HybridRetrievalPipeline:
                     raise ValueError(
                         f"dense_partition_query_vector_spaces length ({len(dense_partition_query_vector_spaces)}) != dense_partitions length ({n_parts})"
                     )
-                self.dense_partition_query_vector_spaces = tuple(dense_partition_query_vector_spaces)
+                validated_qvs: list[str | None] = []
+                for pid, (part_obj, qvs_p) in enumerate(
+                    zip(unwrapped_parts, dense_partition_query_vector_spaces, strict=True)
+                ):
+                    norm_vs = validate_vector_space(qvs_p)
+                    validate_vector_space_match(
+                        getattr(part_obj, "vector_space", None),
+                        norm_vs,
+                        context=f"dense_partitions[{pid}]",
+                    )
+                    validated_qvs.append(norm_vs)
+                self.dense_partition_query_vector_spaces = tuple(validated_qvs)
+            elif query_vector_space is not None:
+                validate_vector_space(query_vector_space)
 
             self._dense_partitions = tuple(unwrapped_parts)
             self._dense_partition_dispatches = tuple(
@@ -2707,6 +2737,15 @@ class HybridRetrievalPipeline:
     @property
     def dense_partition_doc_ids(self) -> tuple[np.ndarray | None, ...] | None:
         return self._dense_partition_doc_ids
+
+    @property
+    def last_potas_results(self) -> list[MultiMergedTopKResult]:
+        with self._potas_lock:
+            return list(self._last_potas_results)
+
+    def _set_last_potas_results(self, results: list[MultiMergedTopKResult]) -> None:
+        with self._potas_lock:
+            self._last_potas_results = results
 
     @staticmethod
     def merge_partition_results(
@@ -3421,6 +3460,41 @@ class HybridRetrievalPipeline:
             )
         return [q_arr] * n_parts
 
+    def _validate_dense_partitions_call(
+        self,
+        part_queries: Sequence[np.ndarray],
+        *,
+        query_vector_space: str | None,
+        global_bool_mask: np.ndarray | None,
+    ) -> None:
+        assert self._dense_partitions is not None
+        for pid, (part_obj, disp, q_p) in enumerate(
+            zip(
+                self._dense_partitions,
+                self._dense_partition_dispatches,
+                part_queries,
+                strict=True,
+            )
+        ):
+            qvs_p = (
+                self.dense_partition_query_vector_spaces[pid]
+                if self.dense_partition_query_vector_spaces is not None
+                else query_vector_space
+            )
+            validate_vector_space_match(
+                getattr(part_obj, "vector_space", None),
+                qvs_p,
+                context=f"dense_partitions[{pid}]",
+            )
+            if isinstance(part_obj, CompactRetrievalIndex) and q_p.ndim == 2:
+                part_obj._prepare_queries(q_p, query_vector_space=qvs_p)
+            if global_bool_mask is not None and not isinstance(part_obj, CompactRetrievalIndex):
+                eff_disp = disp if disp is not None else self._try_build_vector_index_dispatch(part_obj)
+                if eff_disp is not None and not (eff_disp.has_allow_mask or eff_disp.has_allow_ids):
+                    raise TypeError(
+                        f"dense_partitions[{pid}] of type {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
+                    )
+
     def _search_dense_partitions(
         self,
         part_queries: Sequence[np.ndarray],
@@ -3443,12 +3517,17 @@ class HybridRetrievalPipeline:
         potas_dedup_policy: DedupPolicy,
         potas_candidate_k: int | None,
         potas_update_state: bool,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, list[MultiMergedTopKResult]]:
         assert self._dense_partitions is not None
         assert self._dense_partition_doc_ids is not None
+        self._validate_dense_partitions_call(
+            part_queries,
+            query_vector_space=query_vector_space,
+            global_bool_mask=global_bool_mask,
+        )
         q_n = int(part_queries[0].shape[0])
         eff_cand_k = (
-            int(potas_candidate_k)
+            max(int(k), int(potas_candidate_k))
             if potas_candidate_k is not None
             else max(int(k), self.dense_top_k, 200)
         )
@@ -3474,12 +3553,6 @@ class HybridRetrievalPipeline:
                     else global_bool_mask
                 )
                 n_eff_p = int(np.count_nonzero(lmask_p))
-                if not isinstance(part_obj, CompactRetrievalIndex):
-                    eff_disp = disp if disp is not None else self._try_build_vector_index_dispatch(part_obj)
-                    if eff_disp is not None and not (eff_disp.has_allow_mask or eff_disp.has_allow_ids):
-                        raise TypeError(
-                            f"dense_partitions[{pid}] of type {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
-                        )
             else:
                 lmask_p = None
                 n_eff_p = int(part_obj.num_docs)
@@ -3530,8 +3603,11 @@ class HybridRetrievalPipeline:
             doc_id_maps=self._dense_partition_doc_ids,
             return_details=True,
         )
-        self.last_potas_results = list(details_list)  # type: ignore[arg-type]
-        return np.asarray(merged_idx, dtype=np.int32), np.asarray(merged_sc, dtype=np.float32)
+        return (
+            np.asarray(merged_idx, dtype=np.int32),
+            np.asarray(merged_sc, dtype=np.float32),
+            list(details_list),  # type: ignore[arg-type]
+        )
 
     def _search_bm25_stage(
         self,
@@ -3543,7 +3619,7 @@ class HybridRetrievalPipeline:
         hybrid_alpha: float | None,
         allowed_docs: np.ndarray | None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        if allowed_docs is None:
+        if allowed_docs is None or int(allowed_docs.size) == self.num_docs:
             return self.bm25_index.search(
                 q_list,
                 k=k,
@@ -3848,7 +3924,124 @@ class HybridRetrievalPipeline:
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, list[list[HybridSearchHit]]]:
+        if self._dense_partitions is None:
+            out_idx, out_sc, details, _ = self._run_batch_impl(
+                q_list,
+                query_vecs,
+                eff_k,
+                eff_mode,
+                dense_top_k=dense_top_k,
+                bm25_top_k=bm25_top_k,
+                rerank_top_k=rerank_top_k,
+                agg=agg,
+                hybrid_alpha=hybrid_alpha,
+                collect_details=collect_details,
+                fusion_mode=fusion_mode,
+                query_vector_space=query_vector_space,
+                q_neg=q_neg,
+                neg_weight=neg_weight,
+                neg_agg=neg_agg,
+                query_bits=query_bits,
+                prune_mode=prune_mode,
+                siftmax_t_sigma=siftmax_t_sigma,
+                partition_query_vecs=partition_query_vecs,
+                potas_config=potas_config,
+                potas_calibrator=potas_calibrator,
+                potas_target_partition=potas_target_partition,
+                potas_dedup_policy=potas_dedup_policy,
+                potas_candidate_k=potas_candidate_k,
+                potas_update_state=potas_update_state,
+                allow_ids=allow_ids,
+                allow_mask=allow_mask,
+            )
+            return out_idx, out_sc, details
+        try:
+            out_idx, out_sc, details, potas_results = self._run_batch_impl(
+                q_list,
+                query_vecs,
+                eff_k,
+                eff_mode,
+                dense_top_k=dense_top_k,
+                bm25_top_k=bm25_top_k,
+                rerank_top_k=rerank_top_k,
+                agg=agg,
+                hybrid_alpha=hybrid_alpha,
+                collect_details=collect_details,
+                fusion_mode=fusion_mode,
+                query_vector_space=query_vector_space,
+                q_neg=q_neg,
+                neg_weight=neg_weight,
+                neg_agg=neg_agg,
+                query_bits=query_bits,
+                prune_mode=prune_mode,
+                siftmax_t_sigma=siftmax_t_sigma,
+                partition_query_vecs=partition_query_vecs,
+                potas_config=potas_config,
+                potas_calibrator=potas_calibrator,
+                potas_target_partition=potas_target_partition,
+                potas_dedup_policy=potas_dedup_policy,
+                potas_candidate_k=potas_candidate_k,
+                potas_update_state=potas_update_state,
+                allow_ids=allow_ids,
+                allow_mask=allow_mask,
+            )
+        except BaseException:
+            self._set_last_potas_results([])
+            raise
+        self._set_last_potas_results(potas_results)
+        return out_idx, out_sc, details
+
+    def _run_batch_impl(
+        self,
+        q_list: list[str],
+        query_vecs: np.ndarray | Sequence[np.ndarray] | None,
+        eff_k: int,
+        eff_mode: Literal[
+            "dense",
+            "bm25",
+            "hybrid",
+            "dense_rerank",
+            "hybrid_rerank",
+            "maxsim",
+            "margin_maxsim",
+            "maxsim_rerank",
+            "margin_maxsim_rerank",
+        ],
+        *,
+        dense_top_k: int | None,
+        bm25_top_k: int | None,
+        rerank_top_k: int | None,
+        agg: WindowAgg | None,
+        hybrid_alpha: float | None,
+        collect_details: bool,
+        fusion_mode: FusionMode | None = None,
+        query_vector_space: str | None = None,
+        q_neg: np.ndarray | None = None,
+        neg_weight: float = 1.0,
+        neg_agg: str = "sum",
+        query_bits: int | None = None,
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
+        partition_query_vecs: Sequence[np.ndarray] | None = None,
+        potas_config: PoTASConfig | None = None,
+        potas_calibrator: (
+            PoTASCalibrator
+            | Sequence[PoTASCalibrator | None]
+            | Mapping[int, PoTASCalibrator | None]
+            | None
+        ) = None,
+        potas_target_partition: int | None = None,
+        potas_dedup_policy: DedupPolicy | None = None,
+        potas_candidate_k: int | None = None,
+        potas_update_state: bool | None = None,
+        allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
+        allow_mask: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, list[list[HybridSearchHit]], list[MultiMergedTopKResult]]:
         eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
+        if self.dense_partition_query_vector_spaces is not None and query_vector_space is not None:
+            raise ValueError(
+                "Cannot pass per-call `query_vector_space` when pipeline is configured with `dense_partition_query_vector_spaces`"
+            )
         eff_q_vs = self.query_vector_space if query_vector_space is None else query_vector_space
         from .vpack_compressed import _resolve_siftmax_t_sigma, validate_prune_mode  # noqa: PLC0415
 
@@ -3859,6 +4052,7 @@ class HybridRetrievalPipeline:
         out_idx = np.full((q_n, eff_k), -1, dtype=np.int32)
         out_sc = np.full((q_n, eff_k), -1e30, dtype=np.float32)
         details: list[list[HybridSearchHit]] = [[] for _ in range(q_n)]
+        potas_results: list[MultiMergedTopKResult] = []
 
         has_dc_args = (
             q_neg is not None
@@ -3933,9 +4127,7 @@ class HybridRetrievalPipeline:
                     global_bool_mask[allowed_docs] = True
 
         if q_n == 0 or self.num_docs == 0:
-            if self._dense_partitions is not None:
-                self.last_potas_results = []
-            return out_idx, out_sc, details
+            return out_idx, out_sc, details, potas_results
 
         eff_agg = agg if agg is not None else self.default_agg
         eff_alpha = self.default_hybrid_alpha if hybrid_alpha is None else float(hybrid_alpha)
@@ -4011,20 +4203,31 @@ class HybridRetrievalPipeline:
         else:
             if q_neg is not None:
                 raise ValueError("q_neg (DC-MaxSim) is not supported in mode='bm25'")
-            if self._dense_partitions is not None:
-                self.last_potas_results = []
             q_arr = None
 
         if allowed_docs is not None and int(allowed_docs.size) == 0:
-            if self._dense_partitions is not None:
-                self.last_potas_results = []
-            return out_idx, out_sc, details
+            uses_dense_parts = (
+                self._dense_partitions is not None
+                and part_qs is not None
+                and (
+                    eff_mode in ("dense", "hybrid", "dense_rerank", "hybrid_rerank", "margin_maxsim")
+                    or self.maxsim_index is None
+                )
+            )
+            if uses_dense_parts:
+                assert part_qs is not None
+                self._validate_dense_partitions_call(
+                    part_qs,
+                    query_vector_space=eff_q_vs,
+                    global_bool_mask=global_bool_mask,
+                )
+            return out_idx, out_sc, details, potas_results
 
         if eff_mode == "dense":
             assert q_arr is not None
             if self._dense_partitions is not None:
                 assert part_qs is not None
-                d_idx, d_sc = self._search_dense_partitions(
+                d_idx, d_sc, potas_results = self._search_dense_partitions(
                     part_qs,
                     k=eff_k,
                     rerank_top_r=self.dense_rerank_top_r,
@@ -4083,7 +4286,7 @@ class HybridRetrievalPipeline:
                                 dense_rank=r_pos + 1,
                             )
                         )
-            return d_idx, d_sc, details
+            return d_idx, d_sc, details, potas_results
 
         if eff_mode in ("maxsim", "margin_maxsim"):
             assert q_arr is not None
@@ -4094,7 +4297,7 @@ class HybridRetrievalPipeline:
             if eff_mode == "maxsim" or q_neg_arr is not None:
                 if use_part_for_ms:
                     assert part_qs is not None
-                    m_idx, m_sc = self._search_dense_partitions(
+                    m_idx, m_sc, potas_results = self._search_dense_partitions(
                         part_qs,
                         k=eff_k,
                         rerank_top_r=self.dense_rerank_top_r,
@@ -4140,7 +4343,7 @@ class HybridRetrievalPipeline:
                 probe_k = min(self.num_docs, max(eff_k, self.margin_gap_rank + 1))
                 if self._dense_partitions is not None:
                     assert part_qs is not None
-                    d_idx, d_sc = self._search_dense_partitions(
+                    d_idx, d_sc, potas_results = self._search_dense_partitions(
                         part_qs,
                         k=probe_k,
                         rerank_top_r=self.dense_rerank_top_r,
@@ -4190,8 +4393,8 @@ class HybridRetrievalPipeline:
                 if esc_rows.size > 0:
                     if use_part_for_ms:
                         assert part_qs is not None
-                        probe_potas = list(self.last_potas_results)
-                        em_i, em_s = self._search_dense_partitions(
+                        probe_potas = list(potas_results)
+                        em_i, em_s, esc_potas = self._search_dense_partitions(
                             [qp[esc_rows] for qp in part_qs],
                             k=eff_k,
                             rerank_top_r=self.dense_rerank_top_r,
@@ -4212,10 +4415,10 @@ class HybridRetrievalPipeline:
                             potas_candidate_k=eff_potas_cand_k,
                             potas_update_state=False,
                         )
-                        if len(probe_potas) == q_n and len(self.last_potas_results) == int(esc_rows.size):
+                        if len(probe_potas) == q_n and len(esc_potas) == int(esc_rows.size):
                             for pos_e, qi_e in enumerate(esc_rows.tolist()):
-                                probe_potas[qi_e] = self.last_potas_results[pos_e]
-                            self.last_potas_results = probe_potas
+                                probe_potas[qi_e] = esc_potas[pos_e]
+                            potas_results = probe_potas
                     else:
                         em_i, em_s = self._search_vector_index(
                             ms_idx_obj,
@@ -4254,7 +4457,7 @@ class HybridRetrievalPipeline:
                                 dense_rank=r_pos + 1,
                             )
                         )
-            return m_idx, m_sc, details
+            return m_idx, m_sc, details, potas_results
 
         if eff_mode == "bm25":
             b_idx, b_sc = self._search_bm25_stage(
@@ -4282,7 +4485,7 @@ class HybridRetrievalPipeline:
                                 bm25_rank=r_pos + 1,
                             )
                         )
-            return b_idx, b_sc, details
+            return b_idx, b_sc, details, potas_results
 
         assert q_arr is not None
         eff_rr_k = _validate_positive_int(
@@ -4308,7 +4511,7 @@ class HybridRetrievalPipeline:
             if eff_mode == "dense_rerank":
                 if self._dense_partitions is not None:
                     assert part_qs is not None
-                    d_idx, d_sc = self._search_dense_partitions(
+                    d_idx, d_sc, potas_results = self._search_dense_partitions(
                         part_qs,
                         k=eff_d_k,
                         rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
@@ -4370,7 +4573,7 @@ class HybridRetrievalPipeline:
                 ms_agg: WindowAgg = agg if agg is not None else "maxsim"
                 if self._dense_partitions is not None and self.maxsim_index is None:
                     assert part_qs is not None
-                    d_idx, d_sc = self._search_dense_partitions(
+                    d_idx, d_sc, potas_results = self._search_dense_partitions(
                         part_qs,
                         k=eff_d_k,
                         rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
@@ -4508,7 +4711,7 @@ class HybridRetrievalPipeline:
                     out_sc[qi, :take] = np.asarray(r_scs, dtype=np.float32)
                     if collect_details:
                         details[qi] = r_hits
-            return out_idx, out_sc, details
+            return out_idx, out_sc, details, potas_results
 
         need_hybrid_margin = (
             reranker is not None
@@ -4529,7 +4732,7 @@ class HybridRetrievalPipeline:
 
         if self._dense_partitions is not None:
             assert part_qs is not None
-            d_idx, d_sc = self._search_dense_partitions(
+            d_idx, d_sc, potas_results = self._search_dense_partitions(
                 part_qs,
                 k=eff_d_k,
                 rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
@@ -4819,7 +5022,7 @@ class HybridRetrievalPipeline:
                             for h in r_hits
                         ]
 
-        return out_idx, out_sc, details
+        return out_idx, out_sc, details, potas_results
 
     def search(
         self,

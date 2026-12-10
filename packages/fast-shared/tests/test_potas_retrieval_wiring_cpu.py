@@ -1225,3 +1225,444 @@ def test_cached_nanobeir13_via_compact_merge_partition_results_cpu() -> None:
     med_ms = float(np.median(lat_us)) / 1000.0
     assert rec >= 0.95, f"Wired 13-NanoBEIR recovery {rec:.4f} < 0.95"
     assert med_ms < 0.25, f"Wired 13-NanoBEIR median latency {med_ms:.4f} ms/q >= 0.25 ms/q"
+
+
+def test_ivfpq4d_and_compressed_vpack_partitions_filters_int64_and_vector_space_cpu() -> None:
+    """P1-2, P1-4, P2-2, P2-3(a): IVFPQ4DIndex & CompressedVPackIndex partitions, filters, 64-bit IDs, vector_space."""
+    from fast_shared.retrieval_index import build_compressed_index
+    from fast_shared.vpack_ivf import IVFPQ4DIndex
+
+    rng = np.random.default_rng(20261211)
+    dim = 512
+    n_ivf, n_vpack = 64, 48
+    v_ivf = _unit_vecs(rng, n_ivf, dim)
+    v_vpack = _unit_vecs(rng, n_vpack, dim)
+    q = _unit_vecs(rng, 2, dim)
+
+    big_base = (1 << 33) + 500
+    ivf_64_ids = np.arange(big_base, big_base + n_ivf, dtype=np.int64)
+    vpack_64_ids = np.arange(big_base + 1000, big_base + 1000 + n_vpack, dtype=np.int64)
+
+    ivf_idx = IVFPQ4DIndex.build(
+        v_ivf,
+        nlist=4,
+        doc_ids=ivf_64_ids,
+        vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+        cpu_backend="portable_cpp",
+    )
+    cidx = build_compressed_index(
+        v_vpack,
+        codec="gw1b_fwht",
+        include_rerank_fp16=True,
+        use_metal=False,
+        vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+    )
+
+    # 1. Fail closed on vector_space mismatch for BOTH IVFPQ4DIndex and CompressedVPackIndex (even when Q=0 or n_eff=0!)
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        CompactRetrievalIndex.search_partitions(
+            [ivf_idx, cidx],
+            q,
+            k=8,
+            doc_id_maps=[None, vpack_64_ids],
+        )
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        CompactRetrievalIndex.search_partitions(
+            [ivf_idx, cidx],
+            np.empty((0, dim), dtype=np.float32),
+            k=8,
+            doc_id_maps=[None, vpack_64_ids],
+            query_vector_spaces=[EMB2_Q512_QR_VECTOR_SPACE, None],
+        )
+
+    # 2. Q=0 preserves np.int64 output dtype when IVFPQ4DIndex or doc_id_maps has > int32 max IDs
+    q0_i, q0_s, q0_det = CompactRetrievalIndex.search_partitions(
+        [ivf_idx, cidx],
+        np.empty((0, dim), dtype=np.float32),
+        k=8,
+        doc_id_maps=[None, vpack_64_ids],
+        query_vector_spaces=[EMB2_Q512_QR_VECTOR_SPACE, EMB2_Q512_QR_VECTOR_SPACE],
+        return_details=True,
+    )
+    assert q0_i.dtype == np.int64 and q0_i.shape == (0, 8)
+    assert q0_s.dtype == np.float32 and q0_s.shape == (0, 8)
+    assert q0_det == []
+
+    # 3. Unfiltered search preserves full 64-bit IDs from IVFPQ4DIndex and mapped CompressedVPackIndex
+    ids_u, sc_u = CompactRetrievalIndex.search_partitions(
+        [ivf_idx, cidx],
+        q,
+        k=10,
+        candidate_k=32,
+        doc_id_maps=[None, vpack_64_ids],
+        query_vector_spaces=[EMB2_Q512_QR_VECTOR_SPACE, EMB2_Q512_QR_VECTOR_SPACE],
+        use_metal=False,
+    )
+    assert "mlx" not in sys.modules
+    assert ids_u.dtype == np.int64
+    assert ids_u.shape == (2, 10)
+    all_valid_64 = set(ivf_64_ids.tolist()) | set(vpack_64_ids.tolist())
+    assert all(int(x) in all_valid_64 for row in ids_u.tolist() for x in row)
+
+    # 4. Per-partition allow_mask AND global allow_ids (with 64-bit native IVFPQ4DIndex IDs!)
+    m_ivf = np.zeros((n_ivf,), dtype=np.bool_)
+    m_ivf[:12] = True
+    m_vpack = np.zeros((n_vpack,), dtype=np.bool_)
+    m_vpack[:10] = True
+    allowed_64 = set(ivf_64_ids[:12].tolist()) | set(vpack_64_ids[:10].tolist())
+
+    fm_i, fm_s = CompactRetrievalIndex.search_partitions(
+        [ivf_idx, cidx],
+        q,
+        k=8,
+        candidate_k=24,
+        doc_id_maps=[None, vpack_64_ids],
+        query_vector_spaces=[EMB2_Q512_QR_VECTOR_SPACE, EMB2_Q512_QR_VECTOR_SPACE],
+        allow_mask=[m_ivf, m_vpack],
+        use_metal=False,
+    )
+    fi_i, fi_s = CompactRetrievalIndex.search_partitions(
+        [ivf_idx, cidx],
+        q,
+        k=8,
+        candidate_k=24,
+        doc_id_maps=[None, vpack_64_ids],
+        query_vector_spaces=[EMB2_Q512_QR_VECTOR_SPACE, EMB2_Q512_QR_VECTOR_SPACE],
+        allow_ids=sorted(allowed_64),
+        use_metal=False,
+    )
+    assert "mlx" not in sys.modules
+    assert fm_i.dtype == np.int64 and fi_i.dtype == np.int64
+    assert np.array_equal(fm_i, fi_i)
+    assert np.array_equal(fm_s, fi_s)
+    assert all(int(x) in allowed_64 for row in fm_i.tolist() for x in row)
+
+
+def test_candidate_k_less_than_k_clamps_to_k_without_truncation_cpu() -> None:
+    """P1-1, P2-3(b): explicit candidate_k < k / potas_candidate_k < k must clamp to >= k."""
+    rng = np.random.default_rng(1111)
+    n0, n1, dim = 40, 40, 32
+    v0 = _unit_vecs(rng, n0, dim)
+    v1 = _unit_vecs(rng, n1, dim)
+    idx0 = CompactRetrievalIndex(v0, mode="int8", cpu_backend="numpy")
+    idx1 = CompactRetrievalIndex(v1, mode="int8", cpu_backend="numpy")
+    dmap0 = np.arange(0, n0, dtype=np.int64)
+    dmap1 = np.arange(n0, n0 + n1, dtype=np.int64)
+    q = _unit_vecs(rng, 2, dim)
+
+    # Even with candidate_k=3 and k=12, clamping eff_cand_k >= k ensures full 12 non-sentinel results
+    ids_c, sc_c = CompactRetrievalIndex.search_partitions(
+        [idx0, idx1], q, k=12, candidate_k=3, doc_id_maps=[dmap0, dmap1]
+    )
+    ids_ref, sc_ref = CompactRetrievalIndex.search_partitions(
+        [idx0, idx1], q, k=12, candidate_k=12, doc_id_maps=[dmap0, dmap1]
+    )
+    assert ids_c.shape == (2, 12)
+    assert bool(np.all(ids_c >= 0))
+    assert np.array_equal(ids_c, ids_ref)
+    assert np.array_equal(sc_c, sc_ref)
+
+    # Same guarantee on HybridRetrievalPipeline (both __init__ and per-call potas_candidate_k < k)
+    bm25 = BM25Index([f"doc {i} alpha" for i in range(n0 + n1)], cpu_backend="numpy")
+    pipe = HybridRetrievalPipeline(
+        dense_partitions=[idx0, idx1],
+        dense_partition_doc_ids=[dmap0, dmap1],
+        bm25_index=bm25,
+        potas_candidate_k=3,
+    )
+    h_i, h_s = pipe.search(["alpha", "alpha"], q, k=12, mode="dense")
+    assert bool(np.all(h_i >= 0))
+    assert np.array_equal(h_i, ids_ref)
+    assert np.array_equal(h_s, sc_ref)
+
+    h2_i, h2_s = pipe.search(["alpha", "alpha"], q, k=12, mode="dense", potas_candidate_k=2)
+    assert np.array_equal(h2_i, ids_ref)
+    assert np.array_equal(h2_s, sc_ref)
+
+
+def test_hybrid_maxsim_last_potas_clearing_exceptions_and_thread_safety_cpu() -> None:
+    """P1-3, P2-3(c): dense_partitions + maxsim_index, last_potas_results clearing on non-PoTAS/errors, thread safety."""
+    rng = np.random.default_rng(2222)
+    n_docs, dim = 60, 32
+    v_all = _unit_vecs(rng, n_docs, dim)
+    idx0 = CompactRetrievalIndex(v_all[:35], mode="int8", cpu_backend="numpy")
+    idx1 = CompactRetrievalIndex(v_all[35:], mode="int8", cpu_backend="numpy")
+    dmap0 = np.arange(0, 35, dtype=np.int64)
+    dmap1 = np.arange(35, n_docs, dtype=np.int64)
+
+    # Multi-window maxsim_index (2 windows per doc)
+    v_win = _unit_vecs(rng, n_docs * 2, dim)
+    offs = np.arange(0, (n_docs + 1) * 2, 2, dtype=np.int32)
+    ms_idx = CompactRetrievalIndex(v_win, doc_offsets=offs, mode="int8", cpu_backend="numpy")
+
+    texts = [f"clause {i} beta token_{i % 5}" for i in range(n_docs)]
+    bm25 = BM25Index(texts, cpu_backend="numpy")
+
+    fail_flag = {"boom": False}
+
+    def _laya_score(_st: Any, _qd: Any) -> float:
+        if fail_flag["boom"]:
+            raise RuntimeError("synthetic reranker failure")
+        return 0.7
+
+    pipe_with_ms = HybridRetrievalPipeline(
+        dense_partitions=[idx0, idx1],
+        dense_partition_doc_ids=[dmap0, dmap1],
+        maxsim_index=ms_idx,
+        bm25_index=bm25,
+        doc_texts=texts,
+        reranker=_FakeLayaBackend(_laya_score),
+        margin_threshold=10.0,  # forces margin_maxsim escalation
+        potas_calibrator=PoTASCalibrator(),
+    )
+    q = _unit_vecs(rng, 3, dim)
+    q_strs = ["beta token_1", "beta token_2", "beta token_3"]
+
+    # 1. PoTAS dense search populates last_potas_results
+    pipe_with_ms.search(q_strs, q, k=6, mode="dense")
+    assert len(pipe_with_ms.last_potas_results) == 3
+
+    # 2. Non-PoTAS modes (maxsim, maxsim_rerank, margin_maxsim_rerank when maxsim_index is set, bm25, Q=0) clear it!
+    for non_potas_mode in ("maxsim", "maxsim_rerank", "margin_maxsim_rerank", "bm25"):
+        pipe_with_ms.search(q_strs, q, k=6, mode="dense")
+        assert len(pipe_with_ms.last_potas_results) == 3
+        pipe_with_ms.search(
+            q_strs,
+            None if non_potas_mode == "bm25" else q,
+            k=6,
+            mode=non_potas_mode,  # type: ignore[arg-type]
+        )
+        assert pipe_with_ms.last_potas_results == [], f"Stale last_potas_results after mode={non_potas_mode}"
+
+    # 3. margin_maxsim with maxsim_index runs PoTAS probe -> populates len == q_n
+    pipe_with_ms.search(q_strs, q, k=6, mode="margin_maxsim")
+    assert len(pipe_with_ms.last_potas_results) == 3
+
+    # 4. margin_maxsim WITHOUT maxsim_index (partial escalation on multi-window dense_partitions)
+    v_mw0 = _unit_vecs(rng, 35 * 2, dim)
+    v_mw1 = _unit_vecs(rng, 25 * 2, dim)
+    mw0 = CompactRetrievalIndex(v_mw0, doc_offsets=np.arange(0, 71, 2, dtype=np.int32), mode="int8", cpu_backend="numpy")
+    mw1 = CompactRetrievalIndex(v_mw1, doc_offsets=np.arange(0, 51, 2, dtype=np.int32), mode="int8", cpu_backend="numpy")
+    cal_mw = PoTASCalibrator()
+    pipe_mw = HybridRetrievalPipeline(
+        dense_partitions=[mw0, mw1],
+        dense_partition_doc_ids=[dmap0, dmap1],
+        bm25_index=bm25,
+        margin_threshold=10.0,
+        potas_calibrator=cal_mw,
+    )
+    pipe_mw.search(q_strs, q, k=6, mode="margin_maxsim")
+    assert len(pipe_mw.last_potas_results) == 3
+    # Probe updated EMA once per query (3), escalated re-search had update_state=False (not 6!)
+    assert cal_mw.queries_seen == 3
+
+    # 5. Exception clears last_potas_results atomically (reranker exception AND validation exception)
+    pipe_with_ms.search(q_strs, q, k=6, mode="dense")
+    assert len(pipe_with_ms.last_potas_results) == 3
+    fail_flag["boom"] = True
+    with pytest.raises(RuntimeError, match="synthetic reranker failure"):
+        pipe_with_ms.search(q_strs, q, k=6, mode="dense_rerank")
+    assert pipe_with_ms.last_potas_results == []
+    fail_flag["boom"] = False
+
+    pipe_with_ms.search(q_strs, q, k=6, mode="dense")
+    assert len(pipe_with_ms.last_potas_results) == 3
+    with pytest.raises(ValueError, match="batch size"):
+        pipe_with_ms.search(q_strs, q[:1], k=6, mode="dense")
+    assert pipe_with_ms.last_potas_results == []
+
+    # 6. Concurrent multi-threaded search + last_potas_results reads are race-free
+    def _concurrent_worker(tid: int) -> bool:
+        lrng = np.random.default_rng(500 + tid)
+        modes = ("dense", "hybrid", "bm25", "margin_maxsim")
+        for step in range(16):
+            m = modes[(tid + step) % len(modes)]
+            ql = _unit_vecs(lrng, 2, dim)
+            out_i, out_s = pipe_with_ms.search(
+                ["beta token_1", "beta token_2"],
+                None if m == "bm25" else ql,
+                k=5,
+                mode=m,  # type: ignore[arg-type]
+            )
+            assert out_i.shape == (2, 5) and out_s.shape == (2, 5)
+            snap = pipe_with_ms.last_potas_results
+            assert isinstance(snap, list) and len(snap) in (0, 2)
+        return True
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        assert all(ex.map(_concurrent_worker, range(8)))
+
+
+def test_vector_space_filtered_empty_p2_strict_init_and_overrides_cpu() -> None:
+    """P1-4, P2-1, P2-2, P2-3(d)(e): filtered-empty vector_space fail-closed, strict single-index init, P=1/3, Q=0, embedded -1, overrides."""
+    rng = np.random.default_rng(3333)
+    n0, n1 = 30, 20
+    v0 = _unit_vecs(rng, n0, 64)
+    v1_512 = _unit_vecs(rng, n1, 512)
+    idx0 = CompactRetrievalIndex(v0, mode="int8", cpu_backend="numpy")
+    idx1_vs = CompactRetrievalIndex(
+        v1_512, mode="int8", vector_space=EMB2_Q512_QR_VECTOR_SPACE, cpu_backend="numpy"
+    )
+    dmap0 = np.arange(0, n0, dtype=np.int64)
+    dmap1 = np.arange(n0, n0 + n1, dtype=np.int64)
+    bm25_50 = BM25Index([f"doc {i} gamma" for i in range(n0 + n1)], cpu_backend="numpy")
+
+    q0 = _unit_vecs(rng, 1, 64)[0]
+    q1 = _unit_vecs(rng, 1, 512)[0]
+
+    # 1. Filtered-empty vector_space shard STILL fails closed in BOTH CompactRetrievalIndex and HybridRetrievalPipeline
+    mask_only_shard0 = np.zeros((n0 + n1,), dtype=np.bool_)
+    mask_only_shard0[:n0] = True  # shard 1 (tagged vector_space) has n_eff == 0!
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        CompactRetrievalIndex.search_partitions(
+            [idx0, idx1_vs],
+            [q0, q1],
+            k=5,
+            doc_id_maps=[dmap0, dmap1],
+            allow_mask=mask_only_shard0,
+        )
+
+    pipe_no_qvs = HybridRetrievalPipeline(
+        dense_partitions=[idx0, idx1_vs],
+        dense_partition_doc_ids=[dmap0, dmap1],
+        bm25_index=bm25_50,
+    )
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        pipe_no_qvs.search("gamma", [q0, q1], k=5, mode="hybrid", allow_mask=mask_only_shard0)
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        pipe_no_qvs.search(
+            "gamma", [q0, q1], k=5, mode="hybrid", allow_mask=np.zeros((n0 + n1,), dtype=np.bool_)
+        )
+
+    # 2. HybridRetrievalPipeline.__init__ validates dense_partition_query_vector_spaces & rejects conflicts
+    with pytest.raises(ValueError, match="Vector space mismatch"):
+        HybridRetrievalPipeline(
+            dense_partitions=[idx0, idx1_vs],
+            dense_partition_doc_ids=[dmap0, dmap1],
+            bm25_index=bm25_50,
+            dense_partition_query_vector_spaces=[None, None],
+        )
+    with pytest.raises(ValueError, match="not both"):
+        HybridRetrievalPipeline(
+            dense_partitions=[idx0, idx1_vs],
+            dense_partition_doc_ids=[dmap0, dmap1],
+            bm25_index=bm25_50,
+            query_vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+            dense_partition_query_vector_spaces=[None, EMB2_Q512_QR_VECTOR_SPACE],
+        )
+
+    pipe_vs_ok = HybridRetrievalPipeline(
+        dense_partitions=[idx0, idx1_vs],
+        dense_partition_doc_ids=[dmap0, dmap1],
+        bm25_index=bm25_50,
+        dense_partition_query_vector_spaces=[None, EMB2_Q512_QR_VECTOR_SPACE],
+    )
+    with pytest.raises(ValueError, match="Cannot pass per-call `query_vector_space`"):
+        pipe_vs_ok.search(
+            "gamma", [q0, q1], k=5, mode="dense", query_vector_space=EMB2_Q512_QR_VECTOR_SPACE
+        )
+    ok_i, ok_s = pipe_vs_ok.search("gamma", [q0, q1], k=5, mode="hybrid", allow_mask=mask_only_shard0)
+    assert ok_i.shape == (5,) and all(0 <= int(x) < n0 for x in ok_i.tolist())
+
+    # 3. P2-1: Single-index HybridRetrievalPipeline.__init__ rejects non-default PoTAS kwargs
+    bm25_30 = BM25Index([f"doc {i} gamma" for i in range(n0)], cpu_backend="numpy")
+    with pytest.raises(ValueError, match="potas_config requires `dense_partitions`"):
+        HybridRetrievalPipeline(dense_index=idx0, bm25_index=bm25_30, potas_config=PoTASConfig())
+    with pytest.raises(ValueError, match="potas_candidate_k requires `dense_partitions`"):
+        HybridRetrievalPipeline(dense_index=idx0, bm25_index=bm25_30, potas_candidate_k=50)
+    with pytest.raises(ValueError, match="potas_target_partition requires `dense_partitions`"):
+        HybridRetrievalPipeline(dense_index=idx0, bm25_index=bm25_30, potas_target_partition=0)
+    with pytest.raises(ValueError, match="potas_dedup_policy requires `dense_partitions`"):
+        HybridRetrievalPipeline(dense_index=idx0, bm25_index=bm25_30, potas_dedup_policy="max_score")
+    with pytest.raises(ValueError, match="potas_update_state requires `dense_partitions`"):
+        HybridRetrievalPipeline(dense_index=idx0, bm25_index=bm25_30, potas_update_state=False)
+
+    # 4. P2-2: nested bool ndarray inside Python list rejected; all-True allow_mask uses fast BM25 path identically
+    with pytest.raises(ValueError, match="not booleans"):
+        CompactRetrievalIndex.merge_partition_results(
+            [([np.array([True, False])], [np.array([0.5, 0.4])], 10)], k=2
+        )
+    single_pipe = HybridRetrievalPipeline(dense_index=idx0, bm25_index=bm25_30)
+    ub_i, ub_s = single_pipe.search("gamma", None, k=8, mode="bm25")
+    orig_bm25_search = bm25_30.search
+    bm25_fast_calls = 0
+
+    def _spy_bm25_search(*args: Any, **kwargs: Any) -> Any:
+        nonlocal bm25_fast_calls
+        bm25_fast_calls += 1
+        return orig_bm25_search(*args, **kwargs)
+
+    bm25_30.search = _spy_bm25_search  # type: ignore[method-assign]
+    try:
+        atb_i, atb_s = single_pipe.search(
+            "gamma", None, k=8, mode="bm25", allow_mask=np.ones((n0,), dtype=np.bool_)
+        )
+        assert bm25_fast_calls == 1
+        assert np.array_equal(ub_i, atb_i) and np.array_equal(ub_s, atb_s)
+        u_i, u_s = single_pipe.search("gamma", q0, k=8, mode="hybrid")
+        at_i, at_s = single_pipe.search(
+            "gamma", q0, k=8, mode="hybrid", allow_mask=np.ones((n0,), dtype=np.bool_)
+        )
+        assert bm25_fast_calls == 3
+        assert np.array_equal(u_i, at_i) and np.allclose(u_s, at_s, atol=1e-6)
+    finally:
+        bm25_30.search = orig_bm25_search  # type: ignore[method-assign]
+
+    # 5. P2-3(e): Embedded non-trailing -1 sentinels, P=1, P=3, Q=0, and per-call potas_* overrides
+    emb_i, emb_s = CompactRetrievalIndex.merge_partition_results(
+        [
+            (np.array([0, -1, 2, -1, 1], dtype=np.int32), np.array([0.9, -1e30, 0.7, -1e30, 0.8], dtype=np.float32), 20),
+            (np.array([-1, 0, 1, -1], dtype=np.int32), np.array([-1e30, 0.85, 0.65, -1e30], dtype=np.float32), 20),
+        ],
+        k=5,
+        assume_sorted=False,
+        doc_id_maps=[np.array([10, 11, 12], dtype=np.int64), np.array([20, 21], dtype=np.int64)],
+    )
+    assert set(emb_i.tolist()) == {10, 11, 12, 20, 21}
+    assert bool(np.all(np.isfinite(emb_s)))
+
+    # P == 1 on HybridRetrievalPipeline
+    pipe_p1 = HybridRetrievalPipeline(dense_partitions=[idx0], bm25_index=bm25_30)
+    p1_i, p1_s = pipe_p1.search("gamma", q0, k=6, mode="hybrid")
+    s1_i, s1_s = single_pipe.search("gamma", q0, k=6, mode="hybrid")
+    assert np.array_equal(p1_i, s1_i) and np.array_equal(p1_s, s1_s)
+
+    # P == 3 on HybridRetrievalPipeline + Q == 0 + per-call potas_* overrides
+    p3_a = CompactRetrievalIndex(_unit_vecs(rng, 20, 32), mode="int8", cpu_backend="numpy")
+    p3_b = CompactRetrievalIndex(_unit_vecs(rng, 20, 32), mode="int8", cpu_backend="numpy")
+    p3_c = CompactRetrievalIndex(_unit_vecs(rng, 10, 32), mode="int8", cpu_backend="numpy")
+    cal_a, cal_b = PoTASCalibrator(), PoTASCalibrator()
+    pipe_p3 = HybridRetrievalPipeline(
+        dense_partitions=[p3_a, p3_b, p3_c],
+        dense_partition_doc_ids=[np.arange(0, 20), np.arange(15, 35), np.arange(35, 45)],  # 5 overlap!
+        bm25_index=BM25Index([f"doc {i} delta" for i in range(45)], cpu_backend="numpy"),
+        potas_calibrator={0: cal_a, 1: cal_b},
+    )
+    q32 = _unit_vecs(rng, 2, 32)
+    p3_i, p3_s = pipe_p3.search(["delta", "delta"], q32, k=8, mode="hybrid")
+    assert p3_i.shape == (2, 8) and cal_a.queries_seen == 2 and cal_b.queries_seen == 2
+    assert len(pipe_p3.last_potas_results) == 2
+
+    # Q == 0 clears last_potas_results and does not mutate calibrators
+    q0_hi, q0_hs = pipe_p3.search([], np.empty((0, 32), dtype=np.float32), k=8, mode="hybrid")
+    assert q0_hi.shape == (0, 8) and q0_hs.shape == (0, 8)
+    assert pipe_p3.last_potas_results == []
+    assert cal_a.queries_seen == 2 and cal_b.queries_seen == 2
+
+    # Per-call overrides: potas_target_partition=0, potas_dedup_policy="max_score", potas_config, potas_calibrator
+    cal_ov1, cal_ov2 = PoTASCalibrator(PoTASConfig(ema_weight=0.25)), PoTASCalibrator(PoTASConfig(ema_weight=0.25))
+    ov_i, ov_s = pipe_p3.search(
+        "delta",
+        q32[0],
+        k=8,
+        mode="dense",
+        potas_target_partition=0,
+        potas_dedup_policy="max_score",
+        potas_config=PoTASConfig(ema_weight=0.25),
+        potas_calibrator=[None, cal_ov1, cal_ov2],
+        potas_candidate_k=15,
+        potas_update_state=True,
+    )
+    assert ov_i.shape == (8,) and cal_ov1.queries_seen == 1 and cal_ov2.queries_seen == 1
+    assert pipe_p3.last_potas_results[0].target_partition == 0
+    assert cal_a.queries_seen == 2 and cal_b.queries_seen == 2
