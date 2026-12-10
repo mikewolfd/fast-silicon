@@ -28,6 +28,7 @@ import warnings
 
 import numpy as np
 
+from fast_shared.bench import apply_safe_wired_limit, restore_wired_limit
 from fast_shared.grammar import (
     compute_loop_breaker_penalties,
     detect_catastrophic_token_loop,
@@ -323,15 +324,13 @@ class FastGptOssEngine:
             dev_info = mx.device_info()
             self._host_memory_bytes = int(dev_info.get("memory_size", 0))
             self._max_rec_ws_bytes = int(dev_info.get("max_recommended_working_set_size", 0))
-            set_wired = getattr(mx, "set_wired_limit", None)
-            if callable(set_wired) and self._max_rec_ws_bytes > 0:
-                if 0 < self._host_memory_bytes <= (24 << 30):
-                    wired_target = min(self._max_rec_ws_bytes, int(self._host_memory_bytes * 0.72))
-                else:
-                    wired_target = self._max_rec_ws_bytes
-                self._prev_wired_limit = int(set_wired(wired_target))
         except Exception:
-            self._prev_wired_limit = None
+            pass
+        _applied_wl, self._prev_wired_limit = apply_safe_wired_limit(
+            host_bytes=self._host_memory_bytes or None,
+            rec_max_bytes=self._max_rec_ws_bytes or None,
+            mx_mod=mx,
+        )
 
         try:
             self.tokenizer = FastGptOssTokenizer(tok_json)
@@ -416,14 +415,7 @@ class FastGptOssEngine:
             self._prev_cache_limit = None
         prev = getattr(self, "_prev_wired_limit", None)
         if prev is not None:
-            try:
-                import mlx.core as mx
-
-                set_wired = getattr(mx, "set_wired_limit", None)
-                if callable(set_wired):
-                    set_wired(prev)
-            except Exception:
-                pass
+            restore_wired_limit(prev)
             self._prev_wired_limit = None
 
     def pin_prefix_session(self, token_ids: Sequence[int] | str, *, pinned: bool = True) -> bool:

@@ -23,6 +23,7 @@ from fast_shared.grammar import (
     validate_json_against_schema,
 )
 from fast_shared.hw_check import host_phys_memory_bytes, host_phys_memory_gib
+from fast_shared.runtime_lessons import resolve_safe_wired_limit_bytes
 
 from ._checkpoint import MTPWeightsMissingError, load_qwen4_mtp
 from ._head import _logit_tile
@@ -80,15 +81,26 @@ class Qwen4MemoryLimits:
             if _LIMIT_USERS == 0:
                 _set_cap("set_cache_limit", _CACHE_LIMIT)
                 try:
-                    rec = int(
-                        mx.device_info().get("max_recommended_working_set_size", 0)
+                    dev = mx.device_info()
+                    rec = (
+                        int(dev.get("max_recommended_working_set_size", 0) or 0)
+                        if isinstance(dev, Mapping)
+                        else 0
                     )
                     host = host_phys_memory_bytes(default=0)
-                    _set_cap(
-                        "set_wired_limit",
-                        min(rec, 72 * host // 100),
-                        zero_is_unset=True,
+                    if host <= 0 and isinstance(dev, Mapping):
+                        host = int(dev.get("memory_size", 0) or 0)
+                    wired_cap = resolve_safe_wired_limit_bytes(
+                        host_bytes=host,
+                        rec_max_bytes=rec,
+                        respect_env=True,
                     )
+                    if wired_cap is not None and wired_cap > 0:
+                        _set_cap(
+                            "set_wired_limit",
+                            wired_cap,
+                            zero_is_unset=True,
+                        )
                 except (
                     AttributeError,
                     OSError,

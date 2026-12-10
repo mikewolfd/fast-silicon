@@ -876,7 +876,7 @@ def main_probe(argv: list[str] | None = None) -> None:
     hw = probe_hardware_identity()
     sizes = [64, 256] if args.quick else [64, 256, 512]
     ms = [1, 16, 32, 64, 512] if args.quick else [1, 8, 16, 24, 32, 48, 64, 128, 512, 2048]
-    with wired_limit(hw["max_recommended_working_set_bytes"] or None):
+    with wired_limit():
         bw = measure_dram_bw(sizes)
         gemm = measure_gemm_ceilings(ms, args.k, args.n)
     ridge = round((gemm["peak_tf"] * 1000.0) / max(bw["peak_read_gbs"], 1.0), 1)

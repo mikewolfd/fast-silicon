@@ -185,7 +185,13 @@ import json, math, numbers, os, statistics, sys, time
 from pathlib import Path
 import numpy as np
 
-from fast_shared.bench import check_roofline_bw_sanity, get_unified_memory_footprint, interleaved_abba
+from fast_shared.bench import (
+    apply_safe_wired_limit,
+    check_roofline_bw_sanity,
+    get_unified_memory_footprint,
+    interleaved_abba,
+    restore_wired_limit,
+)
 
 _ROOFLINE_BW_KEYS = (
     "gb_s", "gbps", "effective_gb_s", "effective_gbps",
@@ -236,10 +242,7 @@ def mlx_wired_scope(enabled=True):
         mx_mod = mx
         if hasattr(mx, "set_cache_limit"):
             prev_cache = mx.set_cache_limit(256 * 1024 * 1024)
-        if hasattr(mx, "set_wired_limit"):
-            max_rec = int(mx.device_info().get("max_recommended_working_set_size", 0) or 0)
-            if max_rec > 0:
-                prev = int(mx.set_wired_limit(max_rec))
+        _applied, prev = apply_safe_wired_limit(mx_mod=mx)
     except Exception:
         mx_mod = None
     try:
@@ -249,8 +252,7 @@ def mlx_wired_scope(enabled=True):
             try:
                 if prev_cache is not None and hasattr(mx_mod, "set_cache_limit"):
                     mx_mod.set_cache_limit(prev_cache)
-                if prev is not None and hasattr(mx_mod, "set_wired_limit"):
-                    mx_mod.set_wired_limit(prev)
+                restore_wired_limit(prev, mx_mod=mx_mod)
                 if hasattr(mx_mod, "clear_cache"):
                     mx_mod.clear_cache()
             except Exception:

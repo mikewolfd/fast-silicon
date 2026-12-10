@@ -18,6 +18,7 @@ import mlx.core as mx
 import numpy as np
 
 from fast_shared.argmax import gpu_argmax_conf, stats_to_logprob_margin
+from fast_shared.bench import apply_safe_wired_limit, restore_wired_limit
 from fast_shared.grammar import (
     GrammarHelper,
     apply_loop_breaker_penalties_1d,
@@ -518,14 +519,7 @@ class FastQwen3Engine:
             except Exception:
                 self._prev_cache_limit = None
 
-        self._prev_wired_limit: int | None = None
-        if hasattr(mx, "set_wired_limit") and hasattr(mx, "device_info"):
-            try:
-                rec_ws = int(mx.device_info().get("max_recommended_working_set_size", 0))
-                if rec_ws > 0:
-                    self._prev_wired_limit = int(mx.set_wired_limit(rec_ws))
-            except Exception:
-                self._prev_wired_limit = None
+        _applied_wl, self._prev_wired_limit = apply_safe_wired_limit(mx_mod=mx)
 
         self._governor_shed_cb = self._on_memory_shed
         self._memory_governor.register_shed_callback(self._governor_shed_cb)
@@ -649,11 +643,8 @@ class FastQwen3Engine:
                 pass
             self._prev_cache_limit = None
         prev_wl = getattr(self, "_prev_wired_limit", None)
-        if prev_wl is not None and hasattr(mx, "set_wired_limit"):
-            try:
-                mx.set_wired_limit(prev_wl)
-            except Exception:
-                pass
+        if prev_wl is not None:
+            restore_wired_limit(prev_wl, mx_mod=mx)
             self._prev_wired_limit = None
         mx.clear_cache()
 

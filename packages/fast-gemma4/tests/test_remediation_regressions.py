@@ -749,8 +749,11 @@ def test_p1_nan_argmax_guards_everywhere_gpu() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_p1_low_ram_24gib_clamping_wired_limit_and_ane_release_cpu() -> None:
+def test_p1_low_ram_24gib_clamping_wired_limit_and_ane_release_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify <=24 GiB Base M5 auto-clamping, `mx.set_wired_limit` save/restore, and `_w_emb` release."""
+    monkeypatch.delenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", raising=False)
     train_lora = _load_script("train_lora")
 
     # 1. train_lora safe memory limit clamp
@@ -796,7 +799,15 @@ def test_p1_low_ram_24gib_clamping_wired_limit_and_ane_release_cpu() -> None:
         patch.object(fg4_engine, "FastGemma4Model", return_value=_DummyModel()),
         patch.object(fg4_engine, "FastGemma4Tokenizer", return_value=object()),
         patch.object(mx, "set_wired_limit", side_effect=_fake_set_wired, create=True),
-        patch.object(mx, "device_info", return_value={"max_recommended_working_set_size": 17 * 1024**3}, create=True),
+        patch.object(
+            mx,
+            "device_info",
+            return_value={
+                "memory_size": 24 * 1024**3,
+                "max_recommended_working_set_size": 17 * 1024**3,
+            },
+            create=True,
+        ),
     ):
         eng = FastGemma4Engine(warmup=False)
         assert eng.model_name == "google/gemma-4-E4B-it"

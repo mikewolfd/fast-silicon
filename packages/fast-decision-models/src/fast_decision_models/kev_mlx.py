@@ -1310,14 +1310,21 @@ class KevMlxBackend:
             )
 
         host_mem_bytes = 0
+        max_rec = 0
         try:
             dev_info = mx.device_info()
             host_mem_bytes = int(dev_info.get("memory_size", 0))
             max_rec = int(dev_info.get("max_recommended_working_set_size", 0))
-            set_wired = getattr(mx, "set_wired_limit", None)
-            if callable(set_wired) and max_rec > 0:
-                wired_target = min(max_rec, int(host_mem_bytes * 0.72)) if 0 < host_mem_bytes <= (24 << 30) else max_rec
-                self._prev_wired_limit = int(set_wired(wired_target))
+        except Exception:
+            pass
+        try:
+            from fast_shared.bench import apply_safe_wired_limit
+
+            _applied_wl, self._prev_wired_limit = apply_safe_wired_limit(
+                host_bytes=host_mem_bytes or None,
+                rec_max_bytes=max_rec or None,
+                mx_mod=mx,
+            )
         except Exception:
             self._prev_wired_limit = None
 
@@ -1464,13 +1471,17 @@ class KevMlxBackend:
             return
         self._limits_restored = True
         mx = self._mx
+        if mx is None:
+            self._prev_wired_limit = None
+            self._prev_cache_limit = None
+            return
         if self._prev_wired_limit is not None:
-            set_wired = getattr(mx, "set_wired_limit", None)
-            if callable(set_wired):
-                try:
-                    set_wired(self._prev_wired_limit)
-                except Exception:
-                    pass
+            try:
+                from fast_shared.bench import restore_wired_limit
+
+                restore_wired_limit(self._prev_wired_limit, mx_mod=mx)
+            except Exception:
+                pass
             self._prev_wired_limit = None
         if self._prev_cache_limit is not None:
             set_cache = getattr(mx, "set_cache_limit", None)

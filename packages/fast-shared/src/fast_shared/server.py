@@ -26,7 +26,7 @@ import numpy as np
 from .bench import clear_mlx_arena, wired_limit
 from .embeddings import accepts_kwarg, resolve_embedding_dim, set_mlx_cache_limit, truncate_and_normalize
 from .hw_check import host_phys_memory_bytes
-from .runtime_lessons import recommended_safe_wired_limit_bytes
+from .runtime_lessons import recommended_safe_wired_limit_bytes, resolve_safe_wired_limit_bytes
 
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
 
@@ -1243,23 +1243,20 @@ def resolve_server_wired_limit_bytes(
     *,
     host_bytes: int | None = None,
     rec_max_bytes: int | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> int | None:
-    """Compute a crash-safe Metal `wired_limit` ceiling in bytes via `recommended_safe_wired_limit_bytes`."""
-    eff_host = int(host_bytes) if host_bytes is not None else int(host_phys_memory_bytes(default=0))
-    eff_rec = int(rec_max_bytes) if rec_max_bytes is not None else 0
-    if rec_max_bytes is None:
-        try:
-            import mlx.core as mx
-
-            dev = mx.device_info()
-            if isinstance(dev, Mapping):
-                eff_rec = int(dev.get("max_recommended_working_set_size", 0) or 0)
-                if eff_host <= 0:
-                    eff_host = int(dev.get("memory_size", 0) or 0)
-        except Exception:
-            eff_rec = 0
-    safe = recommended_safe_wired_limit_bytes(eff_host, eff_rec)
-    return safe if safe > 0 else None
+    """Compute a crash-safe Metal `wired_limit` ceiling in bytes honoring `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`."""
+    eff_host = (
+        int(host_bytes)
+        if host_bytes is not None
+        else int(host_phys_memory_bytes(default=0))
+    )
+    return resolve_safe_wired_limit_bytes(
+        host_bytes=eff_host,
+        rec_max_bytes=rec_max_bytes,
+        env=env,
+        respect_env=True,
+    )
 
 
 def _should_auto_enable_wired_limit() -> bool:

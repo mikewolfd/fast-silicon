@@ -32,7 +32,11 @@ _LOCK_PATH = "/tmp/m4_gpu_validation.lock"
 # RUSAGE_INFO_V4 OS physical footprint right before process exit.
 _CHILD_HARNESS = r"""
 import json, os, runpy, sys, time
-from fast_shared.bench import get_unified_memory_footprint
+from fast_shared.bench import (
+    apply_safe_wired_limit,
+    get_unified_memory_footprint,
+    restore_wired_limit,
+)
 
 mode = sys.argv[1]
 target = sys.argv[2]
@@ -49,28 +53,8 @@ try:
 except Exception:
     mx_mod = None
 
-if mx_mod is not None and use_wired and hasattr(mx_mod, "set_wired_limit"):
-    try:
-        max_rec = int(mx_mod.device_info().get("max_recommended_working_set_size", 0) or 0)
-    except Exception:
-        max_rec = 0
-    env_lim = None
-    try:
-        from fast_shared.worker_hooks import safe_wired_limit_bytes_from_env
-        env_lim = safe_wired_limit_bytes_from_env()
-    except Exception:
-        env_lim = None
-    target_wired = (
-        min(max_rec, env_lim)
-        if (max_rec > 0 and env_lim is not None)
-        else (env_lim if env_lim is not None else max_rec)
-    )
-    if target_wired > 0:
-        try:
-            prev_wired = int(mx_mod.set_wired_limit(target_wired))
-            applied_wired = target_wired
-        except Exception:
-            pass
+if mx_mod is not None and use_wired:
+    applied_wired, prev_wired = apply_safe_wired_limit(mx_mod=mx_mod)
 
 try:
     from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
@@ -119,8 +103,7 @@ if mx_mod is not None:
     except Exception:
         mlx_peak_gb = 0.0
     try:
-        if prev_wired is not None and hasattr(mx_mod, "set_wired_limit"):
-            mx_mod.set_wired_limit(prev_wired)
+        restore_wired_limit(prev_wired, mx_mod=mx_mod)
         if hasattr(mx_mod, "clear_cache"):
             mx_mod.clear_cache()
     except Exception:

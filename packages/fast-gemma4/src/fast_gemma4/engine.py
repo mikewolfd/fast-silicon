@@ -15,6 +15,7 @@ import warnings
 import mlx.core as mx
 import numpy as np
 
+from fast_shared.bench import apply_safe_wired_limit, restore_wired_limit
 from fast_shared.grammar import detect_catastrophic_token_loop
 from fast_shared.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
@@ -537,16 +538,7 @@ class FastGemma4Engine:
                 self._prev_cache_limit = None
 
         # Pin Metal wired working set cleanly (restored in close()) to eliminate macOS swap/page-fault jitter.
-        self._prev_wired_limit: int | None = None
-        set_wl = getattr(mx, "set_wired_limit", None)
-        dev_info_fn = getattr(mx, "device_info", None)
-        if callable(set_wl) and callable(dev_info_fn):
-            try:
-                rec_ws = int(dev_info_fn().get("max_recommended_working_set_size", 0))
-                if rec_ws > 0:
-                    self._prev_wired_limit = int(set_wl(rec_ws))
-            except Exception:
-                self._prev_wired_limit = None
+        _applied_wl, self._prev_wired_limit = apply_safe_wired_limit(mx_mod=mx)
 
         try:
             self.paths: Gemma4Paths = resolve_paths(home)
@@ -940,12 +932,7 @@ class FastGemma4Engine:
             self._prev_cache_limit = None
         prev_wl = getattr(self, "_prev_wired_limit", None)
         if prev_wl is not None:
-            set_wl = getattr(mx, "set_wired_limit", None)
-            if callable(set_wl):
-                try:
-                    set_wl(prev_wl)
-                except Exception:
-                    pass
+            restore_wired_limit(prev_wl, mx_mod=mx)
             self._prev_wired_limit = None
         if callable(getattr(mx, "clear_cache", None)):
             mx.clear_cache()

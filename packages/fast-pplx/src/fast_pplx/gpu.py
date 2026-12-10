@@ -31,7 +31,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from fast_shared.bench import clear_mlx_arena
+from fast_shared.bench import apply_safe_wired_limit, clear_mlx_arena, restore_wired_limit
 from fast_shared.embeddings import (
     MappedEmbedding,
     resolve_embedding_dim,
@@ -217,30 +217,15 @@ def get_mlx_runtime_telemetry() -> dict[str, Any]:
 
 
 def _apply_recommended_wired_limit() -> int | None:
-    """Safely raise MLX wired limit to `max_recommended_working_set_size`, returning prior limit."""
-    set_wl = getattr(mx, "set_wired_limit", None)
-    if not callable(set_wl) or not mx.metal.is_available():
+    """Safely apply the unified MLX wired limit cap, returning prior limit or None."""
+    applied, prev = apply_safe_wired_limit(mx_mod=mx)
+    if applied is None:
         return None
-    info = _get_mlx_device_info()
-    max_ws = int(info.get("max_recommended_working_set_size", 0) or 0)
-    if max_ws <= 0:
-        return None
-    try:
-        prev = set_wl(max_ws)
-        return int(prev) if prev is not None else 0
-    except Exception:
-        return None
+    return 0 if prev is None else prev
 
 
 def _restore_wired_limit(prev_limit: int | None) -> None:
-    if prev_limit is None:
-        return
-    set_wl = getattr(mx, "set_wired_limit", None)
-    if callable(set_wl) and mx.metal.is_available():
-        try:
-            set_wl(int(prev_limit))
-        except Exception:
-            pass
+    restore_wired_limit(prev_limit, mx_mod=mx)
 
 
 @contextmanager
