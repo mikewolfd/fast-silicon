@@ -346,8 +346,11 @@ def should_enable_mesc_pruner(
 
 def _l2_normalize_f64(x: np.ndarray) -> np.ndarray:
     arr = np.asarray(x, dtype=np.float64)
-    norms = np.linalg.norm(arr, axis=-1, keepdims=True)
-    return np.where(norms > 1e-12, arr / np.maximum(norms, 1e-12), 0.0)
+    row_finite = np.all(np.isfinite(arr), axis=-1, keepdims=True)
+    safe_arr = np.where(row_finite, arr, 0.0)
+    norms = np.linalg.norm(safe_arr, axis=-1, keepdims=True)
+    valid = row_finite & np.isfinite(norms) & (norms > 1e-12)
+    return np.where(valid, safe_arr / np.where(valid, norms, 1.0), 0.0)
 
 
 def _quantize_int8_symmetric(vecs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -364,14 +367,22 @@ def _quantize_int8_symmetric(vecs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     f32 = np.ascontiguousarray(arr, dtype=np.float32)
     if f32.shape[0] == 0:
         return np.empty(f32.shape, dtype=np.int8), np.empty((0,), dtype=np.float16)
-    norms = np.linalg.norm(f32, axis=-1, keepdims=True)
-    normed = np.where(norms > 1e-12, f32 / np.maximum(norms, 1e-12), np.float32(0.0))
+    row_finite = np.all(np.isfinite(f32), axis=-1, keepdims=True)
+    safe_f32 = np.where(row_finite, f32, np.float32(0.0))
+    norms = np.linalg.norm(safe_f32, axis=-1, keepdims=True)
+    valid = row_finite & np.isfinite(norms) & (norms > np.float32(1e-12))
+    normed = np.where(valid, safe_f32 / np.where(valid, norms, np.float32(1.0)), np.float32(0.0))
     absmax = np.max(np.abs(normed), axis=-1)
-    raw_scale = np.where(absmax > 1e-12, absmax / np.float32(127.0), np.float32(1.0 / 127.0))
+    raw_scale = np.where(
+        np.isfinite(absmax) & (absmax > np.float32(1e-12)),
+        absmax / np.float32(127.0),
+        np.float32(1.0 / 127.0),
+    )
     scales_f16 = np.ascontiguousarray(raw_scale.astype(np.float16), dtype=np.float16)
+    scales_f32 = scales_f16.astype(np.float32)
     eff_scale = np.where(
-        scales_f16.astype(np.float32) > 1e-12,
-        scales_f16.astype(np.float32),
+        np.isfinite(scales_f32) & (scales_f32 > np.float32(1e-12)),
+        scales_f32,
         np.float32(1.0 / 127.0),
     )
     q_i8 = np.clip(np.rint(normed / eff_scale[:, None]), -127.0, 127.0).astype(np.int8)

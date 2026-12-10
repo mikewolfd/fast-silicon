@@ -101,36 +101,176 @@ def test_potas_config_validation() -> None:
     with pytest.raises(ValueError):
         PoTASConfig(tail_max_frac=0.0)
     with pytest.raises(ValueError):
+        PoTASConfig(tail_max_frac=float("nan"))
+    with pytest.raises(ValueError):
         PoTASConfig(n_grid=2)
     with pytest.raises(ValueError):
         PoTASConfig(slope_bounds=(2.0, 1.0))
     with pytest.raises(ValueError):
+        PoTASConfig(slope_bounds=(0.25, float("inf")))
+    with pytest.raises(ValueError):
+        PoTASConfig(slope_bounds=(float("nan"), 4.0))
+    with pytest.raises(ValueError):
+        PoTASConfig(slope_ridge=float("inf"))
+    with pytest.raises(ValueError):
+        PoTASConfig(slope_ridge=float("nan"))
+    with pytest.raises(ValueError):
         PoTASConfig(ema_decay=1.0)
+    with pytest.raises(ValueError):
+        PoTASConfig(ema_weight=float("nan"))
 
 
-def test_positive_head_protection_against_rank1_spike() -> None:
-    # A massive relevant hit at rank 1 in the small partition must NOT pull the tail fit up and penalize itself.
-    rng = np.random.default_rng(7)
+@pytest.mark.parametrize("skip_head_ranks", [1, 2])
+def test_positive_head_protection_against_boundary_rank_spike(skip_head_ranks: int) -> None:
+    # Spiking rank `skip_head_ranks - 1` (exact boundary rank!) must receive strictly 0.0 weight
+    # and produce bit-identical (slope, intercept).
+    rng = np.random.default_rng(7 + skip_head_ranks)
     n_old, n_new = 4000, 1000
     s_old = np.sort(rng.normal(0.50, 0.10, size=n_old))[::-1][:400]
     s_new = np.sort(rng.normal(0.65, 0.10, size=n_new))[::-1][:200]  # +0.15 shift
 
-    # Inject a true relevant positive spike at rank 0 of new partition
     s_new_spike = s_new.copy()
-    s_new_spike[0] = 0.99
+    # Spike ALL ranks 0 .. skip_head_ranks - 1 (including the exact boundary rank skip_head_ranks - 1!)
+    for r in range(skip_head_ranks):
+        s_new_spike[r] = 5.0 - 0.1 * r
 
-    cal_clean = fit_potas_tail_calibration(s_old, n_old, s_new, n_new)
-    cal_spike = fit_potas_tail_calibration(s_old, n_old, s_new_spike, n_new)
+    cfg = PoTASConfig(skip_head_ranks=skip_head_ranks)
+    cal_clean = fit_potas_tail_calibration(s_old, n_old, s_new, n_new, config=cfg)
+    cal_spike = fit_potas_tail_calibration(s_old, n_old, s_new_spike, n_new, config=cfg)
 
-    # Because skip_head_ranks=2 excludes rank 0, the fitted calibration is IDENTICAL!
     assert abs(cal_clean.slope - cal_spike.slope) < 1e-12
     assert abs(cal_clean.intercept - cal_spike.intercept) < 1e-12
 
     old_ids = np.arange(400, dtype=np.int64)
     new_ids = np.arange(5000, 5200, dtype=np.int64)
-    merged = potas_align_and_merge(old_ids, s_old, n_old, new_ids, s_new_spike, n_new, top_k=10)
+    merged = potas_align_and_merge(old_ids, s_old, n_old, new_ids, s_new_spike, n_new, top_k=10, config=cfg)
     assert int(merged.indices[0]) == 5000
     assert int(merged.source_partition[0]) == 1
+
+
+def test_small_shard_p_hi_expands_only_to_min_usable_hi() -> None:
+    # Small shard n_new=30 with full coverage (p_cov=1.0) and tail_max_frac=0.10:
+    # p_hi must expand only to min_usable_hi = 6.5/30 (~0.2167), NOT leap to p_cov=1.0!
+    rng = np.random.default_rng(31)
+    n_old, n_new = 2000, 30
+    s_old = np.sort(rng.normal(0.50, 0.10, size=n_old))[::-1][:500]
+    s_new = np.sort(rng.normal(0.65, 0.10, size=n_new))[::-1]
+    s_new_bulk_corrupt = s_new.copy()
+    s_new_bulk_corrupt[15:] = -10.0  # Corrupt lower half bulk scores
+
+    cfg = PoTASConfig(tail_max_frac=0.10, skip_head_ranks=2)
+    cal1 = fit_potas_tail_calibration(s_old, n_old, s_new, n_new, config=cfg)
+    cal2 = fit_potas_tail_calibration(s_old, n_old, s_new_bulk_corrupt, n_new, config=cfg)
+    assert cal1.p_hi < 0.25
+    assert abs(cal1.p_hi - (6.5 / 30.0)) < 1e-9
+    # Because p_hi stopped at ~0.2167 (rank 6), corrupting bulk ranks 15..29 has 0.0 effect!
+    assert abs(cal1.slope - cal2.slope) < 1e-12
+    assert abs(cal1.intercept - cal2.intercept) < 1e-12
+
+
+def test_fit_potas_direct_nonfinite_sanitization() -> None:
+    s_old = np.array([float("nan"), float("inf"), 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50], dtype=np.float64)
+    s_new = np.array([float("-inf"), 0.95, 0.90, 0.85, float("nan"), 0.80, 0.75, 0.70, 0.65, 0.60], dtype=np.float64)
+    cal_dirty = fit_potas_tail_calibration(s_old, 100, s_new, 100)
+    cal_clean = fit_potas_tail_calibration(s_old[np.isfinite(s_old)], 100, s_new[np.isfinite(s_new)], 100)
+    assert math.isfinite(cal_dirty.slope) and math.isfinite(cal_dirty.intercept)
+    assert abs(cal_dirty.slope - cal_clean.slope) < 1e-12
+    assert abs(cal_dirty.intercept - cal_clean.intercept) < 1e-12
+
+    cal_all_nan = fit_potas_tail_calibration(np.array([np.nan, np.inf]), 10, np.array([0.8, 0.7]), 10)
+    assert cal_all_nan.used_fallback is True
+    assert math.isfinite(cal_all_nan.slope) and math.isfinite(cal_all_nan.intercept)
+
+
+def test_calibrator_empty_shard_preserves_ema_and_thread_safety() -> None:
+    import concurrent.futures
+
+    rng = np.random.default_rng(202)
+    cal = PoTASCalibrator(PoTASConfig(ema_weight=0.5, ema_warmup_queries=4))
+    for _ in range(10):
+        s_old = np.sort(rng.normal(0.40, 0.10, size=1000))[::-1][:200]
+        s_new = np.sort(rng.normal(0.70, 0.10, size=1000))[::-1][:200]
+        cal.align_and_merge(
+            np.arange(200, dtype=np.int64), s_old, 1000,
+            np.arange(2000, 2200, dtype=np.int64), s_new, 1000, top_k=10,
+        )
+
+    assert cal.slope_ema is not None and cal.intercept_ema is not None
+    saved_slope = cal.slope_ema
+    saved_intercept = cal.intercept_ema
+    saved_seen = cal.queries_seen
+
+    # Empty new shard must preserve exact EMA slope & intercept (NOT halve intercept!)
+    res_empty_new = cal.align_and_merge(
+        np.arange(5, dtype=np.int64), np.array([0.8, 0.7, 0.6, 0.5, 0.4], dtype=np.float32), 1000,
+        np.array([], dtype=np.int64), np.array([], dtype=np.float32), 0, top_k=5,
+    )
+    assert res_empty_new.calibration.used_fallback is True
+    assert abs(res_empty_new.calibration.slope - saved_slope) < 1e-12
+    assert abs(res_empty_new.calibration.intercept - saved_intercept) < 1e-12
+    assert cal.queries_seen == saved_seen
+    assert cal.intercept_ema == saved_intercept
+
+    # Multi-threaded concurrent access (align_and_merge + property reads) must be race-free
+    def _worker(seed: int) -> bool:
+        lrng = np.random.default_rng(seed)
+        for _ in range(25):
+            so = np.sort(lrng.normal(0.40, 0.10, size=500))[::-1][:100]
+            sn = np.sort(lrng.normal(0.70, 0.10, size=500))[::-1][:100]
+            r = cal.align_and_merge(
+                np.arange(100, dtype=np.int64), so, 500,
+                np.arange(1000, 1100, dtype=np.int64), sn, 500, top_k=10,
+            )
+            assert math.isfinite(r.calibration.slope) and math.isfinite(r.calibration.intercept)
+            _ = (cal.slope_ema, cal.intercept_ema, cal.queries_seen)
+        return True
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(_worker, range(8)))
+    assert all(results)
+    assert cal.queries_seen == saved_seen + 8 * 25
+
+
+def test_heavy_overlap_no_precut_and_target_partition_dedup_policies() -> None:
+    # 1. Heavy overlap (> 2*top_k duplicates!): top_k=10, first 25 entries of old & new are overlapping/duplicate
+    #    doc IDs [0..4] repeated, followed by distinct valid docs [100..115]. Must fill all 10 distinct docs!
+    old_ids = np.array(([0, 1, 2, 3, 4] * 5) + list(range(100, 115)), dtype=np.int64)
+    old_sc = np.linspace(0.95, 0.55, old_ids.size, dtype=np.float32)
+    new_ids = np.array(([0, 1, 2, 3, 4] * 5) + list(range(200, 215)), dtype=np.int64)
+    new_sc = np.linspace(0.95, 0.55, new_ids.size, dtype=np.float32)
+
+    res = potas_align_and_merge(old_ids, old_sc, 500, new_ids, new_sc, 500, top_k=10)
+    assert res.indices.size == 10
+    assert len(set(res.indices.tolist())) == 10
+    # Distinct docs beyond index 25 must appear to fill slots 5..9
+    assert any(d >= 100 for d in res.indices.tolist())
+
+    # 2. Multi-partition target_partition=0 (out of 0, 1, 2) with shared doc ID 42 across all 3 partitions
+    p0_ids = np.array([42, 10, 11, 12, 13, 14, 15, 16], dtype=np.int64)
+    p0_sc = np.array([0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40], dtype=np.float32)
+    p1_ids = np.array([42, 20, 21, 22, 23, 24, 25, 26], dtype=np.int64)
+    p1_sc = np.array([0.82, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40], dtype=np.float32)
+    p2_ids = np.array([42, 30, 31, 32, 33, 34, 35, 36], dtype=np.int64)
+    p2_sc = np.array([0.92, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40], dtype=np.float32)
+    parts = [(p0_ids, p0_sc, 100), (p1_ids, p1_sc, 100), (p2_ids, p2_sc, 100)]
+
+    # prefer_target (default): target_partition=0 MUST win for doc 42 (not partition 2!)
+    r_tgt = potas_align_and_merge_multi(parts, top_k=5, target_partition=0, dedup_policy="prefer_target")
+    pos42 = r_tgt.indices.tolist().index(42)
+    assert int(r_tgt.source_partition[pos42]) == 0
+
+    # prefer_newest: highest partition index (2) wins for doc 42
+    r_new = potas_align_and_merge_multi(parts, top_k=5, target_partition=0, dedup_policy="prefer_newest")
+    pos42_n = r_new.indices.tolist().index(42)
+    assert int(r_new.source_partition[pos42_n]) == 2
+
+    # max_score: highest calibrated score (partition 2 at 0.92) wins for doc 42
+    r_max = potas_align_and_merge_multi(parts, top_k=5, target_partition=0, dedup_policy="max_score")
+    pos42_m = r_max.indices.tolist().index(42)
+    assert int(r_max.source_partition[pos42_m]) == 2
+
+    with pytest.raises(ValueError):
+        potas_align_and_merge_multi(parts, top_k=5, target_partition=0, dedup_policy="invalid")  # type: ignore[arg-type]
 
 
 def test_streaming_calibrator_reduces_variance_and_resets_cleanly() -> None:

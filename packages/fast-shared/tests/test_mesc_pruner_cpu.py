@@ -387,6 +387,119 @@ def test_auto_gate_wiring_on_search() -> None:
     assert res_qt.used_pruner is False
 
 
+def test_nonfinite_inf_nan_inputs_and_all_nan_doc_skipped() -> None:
+    dim = 64
+    sub_vecs, doc_offsets = _make_clustered_corpus(
+        seed=55, n_docs=40, dim=dim, subvecs_per_doc=6, noise_scale=0.02
+    )
+    # Corrupt specific rows with +Inf, -Inf, NaN, and norm-overflowing 1e308
+    bad_vecs = sub_vecs.copy()
+    bad_vecs[0, 0] = np.float32(np.inf)
+    bad_vecs[1, 3] = np.float32(-np.inf)
+    bad_vecs[6:12, :] = np.float32(np.nan)  # Entire doc 1 is NaN
+    bad_vecs[12, 0] = np.float32(1e38)
+
+    index = MescPrunerIndex.build(bad_vecs, doc_offsets, precision="both", max_caps_per_doc=1)
+    assert math.isfinite(index.ell_max_i8)
+    assert math.isfinite(index.ell_max_f16)
+    assert index.cap_cos_i8 is not None and bool(np.all(np.isfinite(index.cap_cos_i8)))
+    assert index.cap_cos_f16 is not None and bool(np.all(np.isfinite(index.cap_cos_f16)))
+
+    q_bad = np.vstack([
+        sub_vecs[24:25],
+        np.full((1, dim), np.inf, dtype=np.float32),
+        np.full((1, dim), np.nan, dtype=np.float32),
+    ])
+    for prec in ("int8", "fp16"):
+        ref_i, ref_s = index.search_exact_baseline(q_bad, top_k=10, precision=prec, n_threads=1)
+        pr = index.search(q_bad, top_k=10, precision=prec, n_threads=1, enable_pruning=True)
+        assert np.array_equal(ref_i, pr.indices)
+        assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+        assert bool(np.all(np.isfinite(pr.scores)))
+
+    # Exercise C++ has_finite guard directly by injecting NaN into raw doc 3 buffers (both INT8 scale and FP16 vecs)
+    clean_idx = MescPrunerIndex.build(sub_vecs, doc_offsets, precision="both", max_caps_per_doc=1)
+    assert clean_idx.d_f16 is not None and clean_idx.d_sc_f32 is not None
+    w0, w1 = int(clean_idx.doc_offsets[3]), int(clean_idx.doc_offsets[4])
+    clean_idx.d_f16[w0:w1, :] = np.float16(np.nan)
+    clean_idx.d_sc_f32[w0:w1] = np.float32(np.nan)
+    q_test = np.ascontiguousarray(sub_vecs[[24, 30, 36, 42]], dtype=np.float32)
+
+    for prec in ("int8", "fp16"):
+        for n_q in (1, 4):
+            for nt in (1, 4):
+                ref_i, ref_s = clean_idx.search_exact_baseline(q_test[:n_q], top_k=40, precision=prec, n_threads=nt)
+                pr = clean_idx.search(q_test[:n_q], top_k=40, precision=prec, n_threads=nt, enable_pruning=True)
+                # All-NaN doc 3 must be skipped cleanly (never emitted with bogus -1e30f)
+                assert not np.any(ref_i == 3), f"Baseline emitted all-NaN doc 3 ({prec}, Q={n_q}, T={nt})"
+                assert not np.any(pr.indices == 3), f"Pruned emitted all-NaN doc 3 ({prec}, Q={n_q}, T={nt})"
+                assert np.array_equal(ref_i, pr.indices)
+                assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+                # Final slot (slot 39 out of 40 docs where 1 doc is all-NaN) must be empty sentinel -1
+                assert np.all(pr.indices[:, -1] == -1)
+
+
+@pytest.mark.parametrize("max_caps_per_doc", [1, 2])
+@pytest.mark.parametrize("precision", ["int8", "fp16"])
+def test_parallel_q1_multithread_pruned_large_corpus_parity(
+    max_caps_per_doc: int,
+    precision: str,
+) -> None:
+    # n_docs=1200, W=7200 >= 4096 -> n_tasks = min(8, 1200 // 512) = 2 >= 2
+    # genuinely exercises the Q==1, W>=4096 multi-threaded pruned path with top_k=100!
+    dim = 64
+    n_docs = 1200
+    sub_vecs, doc_offsets = _make_clustered_corpus(
+        seed=901 + max_caps_per_doc,
+        n_docs=n_docs,
+        dim=dim,
+        subvecs_per_doc=6,
+        noise_scale=0.02,
+        empty_doc_ids=(0, 600, n_docs - 1),
+    )
+    rng = np.random.default_rng(777)
+    topic = _l2_norm(rng.standard_normal(dim))
+    for d in range(1, 25):
+        a, b = int(doc_offsets[d]), int(doc_offsets[d + 1])
+        c_d = _l2_norm(topic + 0.08 * rng.standard_normal(dim))
+        sub_vecs[a:b] = _l2_norm(c_d[None, :] + 0.015 * rng.standard_normal((b - a, dim))).astype(np.float32)
+
+    q = topic.astype(np.float32)[None, :]
+    index = MescPrunerIndex.build(
+        sub_vecs, doc_offsets, precision=precision, max_caps_per_doc=max_caps_per_doc, alpha_split_deg=5.0
+    )
+    assert index.num_subvecs >= 4096
+
+    ref_i, ref_s = index.search_exact_baseline(q, top_k=100, precision=precision, n_threads=8)
+    pr = index.search(q, top_k=100, precision=precision, n_threads=8, enable_pruning=True)
+    assert pr.used_pruner is True
+    assert np.array_equal(ref_i, pr.indices)
+    assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+    assert pr.pruned_docs > 500
+
+
+def test_high_dim_fp16_portable_conservative_slack_parity() -> None:
+    dim = 1024
+    sub_vecs, doc_offsets = _make_clustered_corpus(
+        seed=808, n_docs=80, dim=dim, subvecs_per_doc=6, noise_scale=0.006
+    )
+    rng = np.random.default_rng(809)
+    topic = _l2_norm(rng.standard_normal(dim))
+    for d in range(12):
+        a, b = int(doc_offsets[d]), int(doc_offsets[d + 1])
+        c_d = _l2_norm(topic + 0.02 * rng.standard_normal(dim))
+        sub_vecs[a:b] = _l2_norm(c_d[None, :] + 0.005 * rng.standard_normal((b - a, dim))).astype(np.float32)
+    q = topic.astype(np.float32)[None, :]
+
+    idx_port = MescPrunerIndex.build(sub_vecs, doc_offsets, precision="fp16", force_portable=True)
+    ref_i, ref_s = idx_port.search_exact_baseline(q, top_k=10, precision="fp16", n_threads=1)
+    pr = idx_port.search(q, top_k=10, precision="fp16", n_threads=1, enable_pruning=True)
+    assert pr.isa == "portable_cpp"
+    assert np.array_equal(ref_i, pr.indices)
+    assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+    assert pr.pruned_docs > 40
+
+
 def _locate_pplx_cache() -> Path | None:
     env_p = os.environ.get("FAST_SILICON_PPLX_CACHE")
     if env_p and Path(env_p).is_file():
