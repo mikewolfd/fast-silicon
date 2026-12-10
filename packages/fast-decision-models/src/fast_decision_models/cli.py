@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 import json
 import math
@@ -524,6 +524,147 @@ def _cmd_refit(args: argparse.Namespace) -> int:
     if not rows:
         raise ValueError("Fit file cannot be empty.")
 
+    if args.backend == "kev":
+        import numpy as np
+
+        from .calibration import check_probability_validity, fit_calibrated_profile
+
+        soft_weight = float(getattr(args, "soft_weight", 0.5))
+        if not math.isfinite(soft_weight) or not (0.0 <= soft_weight <= 1.0):
+            raise ValueError("--soft-weight must lie in [0, 1].")
+        min_type_samples = int(getattr(args, "min_type_samples", 10))
+        if min_type_samples < 1:
+            raise ValueError("--min-type-samples must be >= 1.")
+        scores_are_probs = bool(getattr(args, "from_probs", False))
+
+        qtypes: list[str] = []
+        raw_vecs: list[list[float]] = []
+        row_is_prob: list[bool] = []
+        raw_softs: list[list[float] | None] = []
+        raw_hard: list[int | None] = []
+
+        for idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise ValueError(f"Kev fit row {idx} must be a JSON object.")
+            raw_qt = row.get("qtype") if row.get("qtype") is not None else row.get("type")
+            if not isinstance(raw_qt, str) or not raw_qt.strip():
+                raise ValueError(f"Kev fit row {idx} requires a non-empty string qtype.")
+            qtypes.append(raw_qt.strip())
+
+            if "logits" in row and row["logits"] is not None:
+                vec_raw, is_prob = row["logits"], False
+            elif "scores" in row and row["scores"] is not None:
+                vec_raw, is_prob = row["scores"], scores_are_probs
+            elif "probs" in row and row["probs"] is not None:
+                vec_raw, is_prob = row["probs"], True
+            else:
+                raise ValueError(f"Kev fit row {idx} requires logits, scores, or probs.")
+            if not isinstance(vec_raw, list) or len(vec_raw) < 2 or any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+                for v in vec_raw
+            ):
+                raise ValueError(f"Kev fit row {idx} requires a finite list of >=2 scores/logits.")
+            vec = [float(v) for v in vec_raw]
+            raw_vecs.append(vec)
+            row_is_prob.append(is_prob)
+
+            st_val = row.get("soft_target")
+            if st_val is not None:
+                if not isinstance(st_val, list) or len(st_val) != len(vec) or any(
+                    isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+                    for v in st_val
+                ):
+                    raise ValueError(f"Kev fit row {idx} soft_target must match vector length {len(vec)}.")
+                raw_softs.append([float(v) for v in st_val])
+            else:
+                raw_softs.append(None)
+
+            lbl_val = row.get("label") if row.get("label") is not None else row.get("gold_idx")
+            if lbl_val is not None:
+                if type(lbl_val) is not int or not (0 <= lbl_val < len(vec)):
+                    raise ValueError(f"Kev fit row {idx} label must be an integer in [0, {len(vec)}).")
+                raw_hard.append(lbl_val)
+            else:
+                raw_hard.append(None)
+
+            if raw_softs[-1] is None and raw_hard[-1] is None:
+                raise ValueError(f"Kev fit row {idx} requires soft_target and/or integer label.")
+
+        if all(not flag for flag in row_is_prob):
+            use_logits = True
+            vectors: list[Any] = raw_vecs
+        elif all(flag for flag in row_is_prob):
+            use_logits = False
+            vectors = raw_vecs
+        else:
+            raise ValueError(
+                "Kev fit file cannot mix probability rows and raw logit rows; use one consistent representation."
+            )
+
+        all_soft = all(s is not None for s in raw_softs)
+        none_soft = all(s is None for s in raw_softs)
+        all_hard = all(h is not None for h in raw_hard)
+        none_hard = all(h is None for h in raw_hard)
+
+        eff_soft_targets: Any = None
+        eff_hard_labels: Any = None
+        if all_soft and all_hard:
+            eff_soft_targets = raw_softs
+            eff_hard_labels = raw_hard
+        elif all_soft and none_hard:
+            eff_soft_targets = raw_softs
+        elif none_soft and all_hard:
+            eff_hard_labels = raw_hard
+        else:
+            blended_rows: list[np.ndarray] = []
+            for vec, st, hl in zip(raw_vecs, raw_softs, raw_hard, strict=True):
+                if st is not None and hl is not None:
+                    s_arr = check_probability_validity(st)
+                    h_arr = np.zeros((len(vec),), dtype=np.float64)
+                    h_arr[hl] = 1.0
+                    blended_rows.append(soft_weight * s_arr + (1.0 - soft_weight) * h_arr)
+                elif st is not None:
+                    blended_rows.append(check_probability_validity(st))
+                else:
+                    assert hl is not None
+                    h_arr = np.zeros((len(vec),), dtype=np.float64)
+                    h_arr[hl] = 1.0
+                    blended_rows.append(h_arr)
+            eff_soft_targets = blended_rows
+
+        prof = fit_calibrated_profile(
+            model_id=str(getattr(args, "model_id", "kev") or "kev"),
+            task_key=str(getattr(args, "task_key", "multi_type") or "multi_type"),
+            method="temperature",
+            values=None if use_logits else vectors,
+            logit_vectors=vectors if use_logits else None,
+            from_probs=not use_logits,
+            qtypes=qtypes,
+            soft_targets=eff_soft_targets,
+            hard_labels=eff_hard_labels,
+            soft_weight=soft_weight,
+            min_type_samples=min_type_samples,
+        )
+        type_counts: dict[str, int] = {}
+        for qt in qtypes:
+            type_counts[qt] = type_counts.get(qt, 0) + 1
+        kev_fit_record: dict[str, Any] = {
+            "dataset": "caller-supplied",
+            "split": "fit",
+            "date": date.today().isoformat(),
+            "n": len(rows),
+            "qtype_counts": dict(sorted(type_counts.items())),
+            "soft_weight": float(soft_weight),
+            "min_type_samples": int(min_type_samples),
+        }
+        saved_kev = replace(prof, fit_record=kev_fit_record)
+        _write_json_atomic(args.output, saved_kev.to_dict())
+        print(
+            f"Saved kev two-level temperature profile ({len(rows)} rows, "
+            f"T_head={saved_kev.temperature:.4f}, types={len(saved_kev.type_temperatures or {})}) to {args.output}."
+        )
+        return 0
+
     if args.backend == "reward-model":
         from .reward_model import RewardModelScorer, load_reward_profile
 
@@ -1020,12 +1161,17 @@ def build_parser() -> argparse.ArgumentParser:
     vf.add_argument("--reward-model-dir", type=Path)
     vf.set_defaults(func=_cmd_verify)
 
-    rt = sub.add_parser("refit", help="Fit a groundedness or preference profile on local labelled JSONL")
-    rt.add_argument("--backend", choices=("genrm", "reward-model"), default="genrm")
+    rt = sub.add_parser("refit", help="Fit a groundedness, preference, or Kev two-level temperature profile on local labelled JSONL")
+    rt.add_argument("--backend", choices=("genrm", "reward-model", "kev"), default="genrm")
     rt.add_argument("--fit-file", type=Path, required=True)
     rt.add_argument("--output", type=Path, required=True)
     rt.add_argument("--qwen-model-dir", type=Path)
     rt.add_argument("--reward-model-dir", type=Path)
+    rt.add_argument("--model-id", default="kev", help="Model ID for --backend kev CalibrationProfile (default: kev)")
+    rt.add_argument("--task-key", default="multi_type", help="Task key for --backend kev CalibrationProfile (default: multi_type)")
+    rt.add_argument("--soft-weight", type=float, default=0.5, help="Soft-target blend weight in [0, 1] for --backend kev (default: 0.5)")
+    rt.add_argument("--min-type-samples", type=int, default=10, help="Minimum samples per qtype for --backend kev (default: 10)")
+    rt.add_argument("--from-probs", action="store_true", help="Treat scores field as probabilities instead of logits for --backend kev")
     rt.add_argument("--noise-band", type=float, default=None, help="Override cross-setup noise band floor")
     rt.add_argument("--coverage", type=float, default=None, help="Target answered fraction on fit split")
     rt.add_argument("--target-error", type=float, default=None, help="Conformal binomial upper-bound target error")

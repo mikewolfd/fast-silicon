@@ -594,3 +594,394 @@ def test_distill_loss_custom_vjp_chunked_head_exact_parity_cpu() -> None:
         )
         assert max_g_diff <= 1e-5, f"{mode_name}: max grad diff {max_g_diff}"
 
+
+# ---------------------------------------------------------------------------
+# 5. `load_playbook_runtime_gate` Export / Scale Parity & `compile-playbook` CLI Tests
+# ---------------------------------------------------------------------------
+
+
+def test_load_playbook_runtime_gate_exported_and_no_meta_scale_default_cpu(tmp_path: Path) -> None:
+    import fast_gemma4
+    from fast_gemma4 import playbook_compiler
+    from fast_gemma4.playbook_compiler import load_playbook_runtime_gate
+
+    assert "load_playbook_runtime_gate" in playbook_compiler.__all__
+    assert fast_gemma4.load_playbook_runtime_gate is load_playbook_runtime_gate
+
+    model = _TinyMockGemma4Model(quantized=True, seed=55)
+    cfg = PlaybookCompileConfig(playbook_id="no_meta_scale", rank=16, scale=1.0)
+    bundle = PlaybookAdapterBundle(model, config=cfg)
+    saved = bundle.save_adapter(tmp_path / "playbook_no_meta_scale.safetensors")
+    bundle.detach_from_model()
+
+    # Delete sidecar .meta.json and verify fallback scale matches PlaybookCompileConfig.scale == 1.0
+    meta_path = saved.with_suffix(".meta.json")
+    assert meta_path.is_file()
+    meta_path.unlink()
+
+    gate = load_playbook_runtime_gate(model, saved, playbook_id="no_meta_scale")
+    assert gate.loaded_playbook_id == "no_meta_scale"
+    assert gate.bundle.config.scale == pytest.approx(1.0)
+    assert all(ov.scale == pytest.approx(1.0) for ov in gate.bundle.overlays.values())
+
+
+def test_compile_playbook_cli_parser_and_mocked_dispatch_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    import fast_gemma4.cli as g4_cli
+    import fast_gemma4.model as g4_model
+    import fast_gemma4.playbook_compiler as g4_pc
+    import fast_gemma4.tokenizer as g4_tok
+
+    parser = g4_cli.build_parser()
+
+    # 1. Verify parser defaults and explicit flag overrides
+    parsed_def = parser.parse_args(
+        ["compile-playbook", "--playbook-file", "pb.jsonl", "--output-dir", str(tmp_path / "out_def")]
+    )
+    assert parsed_def.cmd == "compile-playbook"
+    assert parsed_def.playbook_file == "pb.jsonl"
+    assert parsed_def.clean_replay_file is None
+    assert parsed_def.playbook_id == "default"
+    assert parsed_def.model_dir is None
+    assert parsed_def.rank == 16
+    assert parsed_def.epochs == 2
+    assert parsed_def.lr == pytest.approx(1.5e-4)
+    assert parsed_def.no_gpu_lock is False
+
+    parsed_ov = parser.parse_args(
+        [
+            "compile-playbook",
+            "--playbook-file",
+            "pb.jsonl",
+            "--clean-replay-file",
+            "clean.jsonl",
+            "--output-dir",
+            str(tmp_path / "out_ov"),
+            "--playbook-id",
+            "meridian_v7",
+            "--model-dir",
+            "/tmp/fake_model",
+            "--rank",
+            "8",
+            "--epochs",
+            "3",
+            "--lr",
+            "1e-4",
+            "--no-gpu-lock",
+        ]
+    )
+    assert parsed_ov.clean_replay_file == "clean.jsonl"
+    assert parsed_ov.playbook_id == "meridian_v7"
+    assert parsed_ov.model_dir == "/tmp/fake_model"
+    assert parsed_ov.rank == 8
+    assert parsed_ov.epochs == 3
+    assert parsed_ov.lr == pytest.approx(1e-4)
+    assert parsed_ov.no_gpu_lock is True
+
+    # 2. Mocked dispatch: pre-tokenized JSONL + clean-replay-file + default acquire_hw_lock
+    pb_tok_file = tmp_path / "pb_tok.jsonl"
+    pb_tok_file.write_text(
+        json.dumps({"s_full": [1, 2, 3, 4, 5], "s_plen": 3, "t_full": [9, 1, 2, 3, 4, 5], "t_plen": 4}) + "\n",
+        encoding="utf-8",
+    )
+    clean_tok_file = tmp_path / "clean_tok.jsonl"
+    clean_tok_file.write_text(
+        json.dumps({"s_full": [10, 11, 12, 13], "s_plen": 2}) + "\n",
+        encoding="utf-8",
+    )
+
+    lock_calls: list[str] = []
+    compile_calls: list[dict[str, Any]] = []
+    tok_init_paths: list[Any] = []
+
+    @contextmanager
+    def _fake_lock(label: str):
+        lock_calls.append(label)
+        yield
+
+    class _FakeModel:
+        def __init__(self, *, paths: Any = None, model_dir: Any = None, **_kw: Any) -> None:
+            self.paths = paths
+            self.model_dir = model_dir
+            self.tokenizer_json = tmp_path / "tokenizer.json"
+
+    class _FakeTokenizer:
+        def __init__(self, path: Any) -> None:
+            tok_init_paths.append(path)
+
+        def encode_chat(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            add_generation_prompt: bool = True,
+            enable_thinking: bool = False,
+        ) -> list[int]:
+            assert add_generation_prompt is True and enable_thinking is False
+            text = " ".join(str(m.get("content", "")) for m in messages)
+            return [100 + i for i, _ in enumerate(text.split(), start=1)]
+
+        def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+            assert add_special_tokens is False
+            return [200 + i for i, _ in enumerate(text.split(), start=1)]
+
+    def _fake_compile(
+        model: Any,
+        *,
+        playbook_records: Any,
+        clean_replay_records: Any,
+        config: PlaybookCompileConfig,
+        output_dir: Any = None,
+    ) -> Any:
+        compile_calls.append(
+            {
+                "model": model,
+                "playbook_records": list(playbook_records),
+                "clean_replay_records": list(clean_replay_records),
+                "config": config,
+                "output_dir": Path(output_dir),
+            }
+        )
+        ap = Path(output_dir) / f"playbook_{config.playbook_id}.safetensors"
+        return SimpleNamespace(
+            config=config,
+            adapter_path=ap,
+            metrics={"playbook_id": config.playbook_id, "total_opt_steps": 4},
+        )
+
+    monkeypatch.setattr(g4_cli, "acquire_hw_lock", _fake_lock)
+    monkeypatch.setattr(g4_model, "FastGemma4Model", _FakeModel)
+    monkeypatch.setattr(g4_tok, "FastGemma4Tokenizer", _FakeTokenizer)
+    monkeypatch.setattr(g4_pc, "compile_playbook_adapter", _fake_compile)
+
+    out_dir_1 = tmp_path / "out_pretok"
+    rc1 = g4_cli._cmd_compile_playbook(
+        parser.parse_args(
+            [
+                "compile-playbook",
+                "--playbook-file",
+                str(pb_tok_file),
+                "--clean-replay-file",
+                str(clean_tok_file),
+                "--output-dir",
+                str(out_dir_1),
+                "--playbook-id",
+                "pb_pretok",
+                "--rank",
+                "8",
+                "--epochs",
+                "1",
+                "--lr",
+                "2e-4",
+            ]
+        )
+    )
+    assert rc1 == 0
+    assert lock_calls == ["gemma4_compile_playbook"]
+    assert tok_init_paths == []  # Pre-tokenized inputs do not even need to construct tokenizer
+    assert len(compile_calls) == 1
+    c1 = compile_calls[0]
+    assert c1["config"].playbook_id == "pb_pretok"
+    assert c1["config"].rank == 8 and c1["config"].epochs == 1 and c1["config"].lr == pytest.approx(2e-4)
+    assert c1["playbook_records"] == [{"s_full": [1, 2, 3, 4, 5], "s_plen": 3, "t_full": [9, 1, 2, 3, 4, 5], "t_plen": 4}]
+    assert c1["clean_replay_records"] == [{"s_full": [10, 11, 12, 13], "s_plen": 2}]
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["playbook_id"] == "pb_pretok"
+    assert out1["n_playbook_records"] == 1
+    assert out1["n_clean_replay_records"] == 1
+    assert out1["metrics"]["total_opt_steps"] == 4
+
+    # 3. Mocked dispatch: text {prompt, answer, teacher_prompt} + omitted --clean-replay-file + --no-gpu-lock
+    pb_text_file = tmp_path / "pb_text.jsonl"
+    pb_text_file.write_text(
+        json.dumps(
+            {
+                "prompt": "Classify contract clause",
+                "teacher_prompt": "Rubric rules: always tag indemnity clauses. Classify contract clause",
+                "answer": "indemnity risk",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir_2 = tmp_path / "out_text"
+    rc2 = g4_cli._cmd_compile_playbook(
+        parser.parse_args(
+            [
+                "compile-playbook",
+                "--playbook-file",
+                str(pb_text_file),
+                "--output-dir",
+                str(out_dir_2),
+                "--playbook-id",
+                "pb_text",
+                "--no-gpu-lock",
+            ]
+        )
+    )
+    assert rc2 == 0
+    assert lock_calls == ["gemma4_compile_playbook"]  # --no-gpu-lock did NOT acquire lock
+    assert len(tok_init_paths) == 1
+    assert len(compile_calls) == 2
+    c2 = compile_calls[1]
+    rec2 = c2["playbook_records"][0]
+    assert rec2["s_plen"] == 3 and len(rec2["s_full"]) == 5
+    assert rec2["t_plen"] > rec2["s_plen"]
+    assert (len(rec2["t_full"]) - rec2["t_plen"]) == (len(rec2["s_full"]) - rec2["s_plen"]) == 2
+    assert len(c2["clean_replay_records"]) == len(g4_cli._DEFAULT_CLEAN_REPLAY_ANCHORS)
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["playbook_id"] == "pb_text"
+    assert out2["n_playbook_records"] == 1
+    assert out2["n_clean_replay_records"] == len(g4_cli._DEFAULT_CLEAN_REPLAY_ANCHORS)
+
+    # 4. Fail-closed when --clean-replay-file is omitted and tokenizer.json is unavailable
+    class _FakeModelNoTok:
+        def __init__(self, *, paths: Any = None, model_dir: Any = None, **_kw: Any) -> None:
+            self.tokenizer_json = None
+
+    monkeypatch.setattr(g4_model, "FastGemma4Model", _FakeModelNoTok)
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    with pytest.raises(FileNotFoundError, match="--clean-replay-file"):
+        g4_cli._cmd_compile_playbook(
+            parser.parse_args(
+                [
+                    "--home",
+                    str(empty_home),
+                    "compile-playbook",
+                    "--playbook-file",
+                    str(pb_tok_file),
+                    "--output-dir",
+                    str(tmp_path / "out_fail_closed"),
+                    "--no-gpu-lock",
+                ]
+            )
+        )
+
+
+def test_prepare_playbook_records_null_fields_types_and_teacher_answer_equality_cpu() -> None:
+    import fast_gemma4.cli as g4_cli
+
+    class _DummyTok:
+        def encode_chat(self, messages: list[dict[str, Any]], **_kw: Any) -> list[int]:
+            return [10 + i for i, _ in enumerate(" ".join(str(m["content"]) for m in messages).split())]
+
+        def encode(self, text: str, **_kw: Any) -> list[int]:
+            return [50 + i for i, _ in enumerate(text.split())]
+
+    tok = _DummyTok()
+
+    # Explicit null optional fields (`t_full: null`, `t_plen: null`) and null `s_full`/`s_plen` fallback to prompt/answer
+    pretok_null_teacher = g4_cli._prepare_playbook_records(
+        [{"s_full": [1, 2, 3, 4], "s_plen": 2, "t_full": None, "t_plen": None}],
+        None,
+        label="pb",
+    )
+    assert pretok_null_teacher == [{"s_full": [1, 2, 3, 4], "s_plen": 2}]
+
+    text_null_pretok = g4_cli._prepare_playbook_records(
+        [
+            {
+                "s_full": None,
+                "s_plen": None,
+                "prompt": "tag invoice",
+                "answer": "paid",
+                "teacher_prompt": None,
+            }
+        ],
+        tok,
+        label="pb",
+    )
+    assert len(text_null_pretok) == 1 and "t_full" not in text_null_pretok[0]
+
+    # Exact teacher/student answer token mismatch (same length, different token IDs) MUST fail
+    with pytest.raises(ValueError, match="teacher answer tokens"):
+        g4_cli._prepare_playbook_records(
+            [{"s_full": [1, 2, 3, 4], "s_plen": 2, "t_full": [9, 1, 2, 3, 99], "t_plen": 3}],
+            None,
+            label="pb",
+        )
+
+    # Reject bool / non-list / non-str malformed fields
+    for bad_row in (
+        {"s_full": [True, 2, 3], "s_plen": 1},
+        {"s_full": [1, 2, 3], "s_plen": True},
+        {"s_full": "not_a_list", "s_plen": 1},
+        {"s_full": [1, 2, 3], "s_plen": None},
+        {"prompt": 123, "answer": "ok"},
+        {"prompt": "hi", "answer": True},
+        {"prompt": "hi", "answer": None},
+        {"prompt": ["not_a_dict"], "answer": "ok"},
+    ):
+        with pytest.raises(ValueError):
+            g4_cli._prepare_playbook_records([bad_row], tok, label="pb")
+
+
+def test_acquire_hw_lock_chip_aware_m4_m5_env_restore_and_exception_cleanup_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    import os
+
+    import fast_gemma4.cli as g4_cli
+    import fast_shared.bench as fs_bench
+    import fast_shared.hw_check as fs_hw
+
+    acquired: list[tuple[str, str]] = []
+
+    @contextmanager
+    def _fake_locked_swap_window(lock_path: str, *, label: str = ""):
+        acquired.append((str(lock_path), str(label)))
+        yield {"label": label, "lock_path": str(lock_path)}
+
+    monkeypatch.setattr(fs_bench, "locked_swap_window", _fake_locked_swap_window)
+    for var in ("FAST_SILICON_CPU_ONLY", "FAST_SILICON_GPU_LOCK_HELD", "FAST_SILICON_GPU_LOCK_HELD_PATH", "M4_GPU_LOCK_HELD"):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. M4 host -> /tmp/m4_gpu_validation.lock, exports all 3 env vars, restores on exit & exception
+    monkeypatch.setattr(fs_hw, "probe_host_hardware", lambda: {"chip_family": "M4 Pro", "brand": "Apple M4 Pro"})
+    with g4_cli.acquire_hw_lock("m4_test"):
+        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") == "/tmp/m4_gpu_validation.lock"
+        assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+        # Nested re-entrant call must NOT acquire again
+        with g4_cli.acquire_hw_lock("m4_nested"):
+            pass
+    assert acquired == [("/tmp/m4_gpu_validation.lock", "m4_test")]
+    assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_HELD_PATH" not in os.environ
+    assert "M4_GPU_LOCK_HELD" not in os.environ
+
+    # 2. M5 host -> /tmp/m5_gpu_validation.lock; M4_GPU_LOCK_HELD=1 must NOT bypass M5 lock!
+    monkeypatch.setattr(fs_hw, "probe_host_hardware", lambda: {"chip_family": "M5", "brand": "Apple M5"})
+    monkeypatch.setenv("M4_GPU_LOCK_HELD", "1")
+    with g4_cli.acquire_hw_lock("m5_test"):
+        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") == "/tmp/m5_gpu_validation.lock"
+        assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+    assert acquired[-1] == ("/tmp/m5_gpu_validation.lock", "m5_test")
+    assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_HELD_PATH" not in os.environ
+    assert os.environ.get("M4_GPU_LOCK_HELD") == "1"
+
+    # 3. Exception cleanup restores previous env cleanly
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+    with pytest.raises(RuntimeError, match="boom"):
+        with g4_cli.acquire_hw_lock("m5_err"):
+            assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+            raise RuntimeError("boom")
+    assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+    assert "FAST_SILICON_GPU_LOCK_HELD_PATH" not in os.environ
+
+    # 4. M4_GPU_LOCK_HELD=1 DOES bypass on M4 host
+    monkeypatch.setattr(fs_hw, "probe_host_hardware", lambda: {"chip_family": "M4", "brand": "Apple M4"})
+    monkeypatch.setenv("M4_GPU_LOCK_HELD", "1")
+    count_before = len(acquired)
+    with g4_cli.acquire_hw_lock("m4_inherited"):
+        pass
+    assert len(acquired) == count_before

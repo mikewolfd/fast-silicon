@@ -1192,20 +1192,38 @@ def fit_calibrated_profile(
     task_key: str,
     *,
     method: str,
-    values: Any,
-    labels: Any,
+    values: Any = None,
+    labels: Any = None,
     from_probs: bool = True,
     oos_labels: Any = None,
     oos_index: int | None = None,
     oos_metric: str = "f1",
     reg: float = 1e-2,
+    qtypes: Sequence[str] | None = None,
+    soft_weight: float = 0.5,
+    hard_labels: Any = None,
+    logit_vectors: Any = None,
+    soft_targets: Any = None,
+    min_type_samples: int = 10,
 ) -> CalibrationProfile:
-    """Fit a `CalibrationProfile` (Platt or multiclass temperature + optional OOS threshold) on one split."""
+    """Fit a `CalibrationProfile` (Platt, scalar or two-level per-qtype temperature + optional OOS threshold)."""
+    if values is not None and logit_vectors is not None:
+        raise ValueError("Pass either values or logit_vectors, not both.")
+    eff_values = logit_vectors if logit_vectors is not None else values
+    eff_from_probs = False if logit_vectors is not None else from_probs
+    if eff_values is None:
+        raise ValueError("Must provide values or logit_vectors.")
+
     if method == "platt":
-        a, b = fit_platt_scaling(values, labels, from_probs=from_probs, reg=reg)
+        if qtypes is not None or soft_targets is not None:
+            raise ValueError("Two-level qtypes/soft_targets calibration requires method='temperature'.")
+        eff_labels = hard_labels if hard_labels is not None else labels
+        if eff_labels is None:
+            raise ValueError("Must provide labels or hard_labels for Platt scaling.")
+        a, b = fit_platt_scaling(eff_values, eff_labels, from_probs=eff_from_probs, reg=reg)
         tau_oos = None
         if oos_labels is not None:
-            cal_p = apply_platt_scaling(values, a, b, from_probs=from_probs)
+            cal_p = apply_platt_scaling(eff_values, a, b, from_probs=eff_from_probs)
             tau_oos = fit_oos_threshold(cal_p, oos_labels, metric=oos_metric)
         return CalibrationProfile(
             model_id=model_id,
@@ -1216,18 +1234,79 @@ def fit_calibrated_profile(
             oos_threshold=tau_oos,
         )
     if method == "temperature":
-        temp = fit_multiclass_temperature(values, labels, from_probs=from_probs)
+        use_two_level = qtypes is not None
+        use_soft_api = (
+            use_two_level
+            or soft_targets is not None
+            or hard_labels is not None
+            or logit_vectors is not None
+        )
+        type_mults: dict[str, float] | None = None
+        eff_type_temps: dict[str, float] | None = None
+        if use_soft_api:
+            if soft_targets is not None:
+                targets_arg = soft_targets
+                eff_hard = hard_labels if hard_labels is not None else labels
+            else:
+                targets_arg = labels
+                eff_hard = hard_labels
+            if use_two_level:
+                assert qtypes is not None
+                temp, type_mults, eff_type_temps = fit_two_level_temperature(
+                    eff_values,
+                    targets_arg,
+                    qtypes,
+                    from_probs=eff_from_probs,
+                    hard_labels=eff_hard,
+                    soft_weight=soft_weight,
+                    min_type_samples=min_type_samples,
+                )
+            else:
+                temp = fit_soft_multiclass_temperature(
+                    eff_values,
+                    targets_arg,
+                    from_probs=eff_from_probs,
+                    hard_labels=eff_hard,
+                    soft_weight=soft_weight,
+                )
+        else:
+            if labels is None:
+                raise ValueError("Must provide labels, hard_labels, or soft_targets for temperature scaling.")
+            temp = fit_multiclass_temperature(eff_values, labels, from_probs=eff_from_probs)
+
         tau_oos = None
         if oos_labels is not None:
             if oos_index is None:
                 raise ValueError("oos_index is required when oos_labels are provided for temperature scaling.")
-            cal_p = apply_multiclass_temperature(values, temp, from_probs=from_probs)
+            if use_two_level:
+                assert qtypes is not None
+                cal_p = apply_two_level_temperature(
+                    eff_values, qtypes, temp, type_mults, from_probs=eff_from_probs
+                )
+            else:
+                logp_rows_check, is_rect_check = _normalize_logp_rows(
+                    eff_values, from_probs=eff_from_probs, eps=1e-30
+                )
+                if not is_rect_check:
+                    raise ValueError(
+                        "OOS thresholding with oos_labels/oos_index requires uniform class width K across all rows "
+                        "(got ragged variable-K inputs)."
+                    )
+                cal_p = apply_multiclass_temperature(
+                    _np().stack(logp_rows_check, axis=0), temp, from_probs=False
+                )
+            if isinstance(cal_p, list):
+                raise ValueError(
+                    "OOS thresholding with oos_labels/oos_index requires uniform class width K across all rows "
+                    "(got ragged variable-K inputs)."
+                )
             tau_oos = fit_oos_threshold(cal_p, oos_labels, oos_index=int(oos_index), metric=oos_metric)
         return CalibrationProfile(
             model_id=model_id,
             task_key=task_key,
             method="temperature",
             temperature=temp,
+            type_temperatures=eff_type_temps,
             oos_index=int(oos_index) if oos_index is not None else None,
             oos_threshold=tau_oos,
         )
