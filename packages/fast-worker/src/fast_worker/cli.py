@@ -745,10 +745,62 @@ def _format_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
     return "\n".join(lines)
 
 
-def _format_nodes_text(nodes: Sequence[Any]) -> str:
+def _format_hm_duration(seconds: float) -> str:
+    """Format duration as ``3h12m``, ``14m``, or ``45s`` for lock-holder diagnostics."""
+    sec = max(0, int(round(float(seconds))))
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        mins, rem = divmod(sec, 60)
+        return f"{mins}m{rem:02d}s" if rem else f"{mins}m"
+    hrs, rem = divmod(sec, 3600)
+    mins = rem // 60
+    return f"{hrs}h{mins:02d}m"
+
+
+def _resolve_external_lock_age_sec(tel: Any, *, server_time: float | None = None) -> float | None:
+    age = getattr(tel, "external_flock_holder_age_sec", None)
+    if age is not None and not isinstance(age, bool):
+        try:
+            val = float(age)
+            if val >= 0.0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    first_seen = getattr(tel, "external_flock_holder_first_seen_at", None)
+    if first_seen is not None and not isinstance(first_seen, bool):
+        import time
+
+        now_ref = float(server_time) if server_time and float(server_time) > 0.0 else time.time()
+        return max(0.0, now_ref - float(first_seen))
+    return None
+
+
+def _extract_holder_cmd(holder: str | None) -> str:
+    if not isinstance(holder, str) or not holder.strip():
+        return "unknown"
+    for tok in holder.strip().split():
+        if tok.startswith("cmd=") and len(tok) > 4:
+            return tok[4:]
+    return holder.strip()
+
+
+def _is_node_blocked_by_external_lock(node: Any, *, server_time: float | None = None) -> bool:
+    tel = getattr(node, "telemetry", None)
+    if tel is None or not bool(getattr(tel, "external_flock_held", False)):
+        return False
+    warn_sec = float(getattr(getattr(node, "config", None), "external_lock_warn_sec", 1800.0))
+    age_sec = _resolve_external_lock_age_sec(tel, server_time=server_time)
+    if age_sec is None:
+        return warn_sec <= 0.0
+    return age_sec >= warn_sec
+
+
+def _format_nodes_text(nodes: Sequence[Any], *, server_time: float | None = None) -> str:
     if not nodes:
         return "(no registered nodes)"
     rows: list[list[str]] = []
+    banners: list[str] = []
     for n in nodes:
         tel = n.telemetry
         free_uma = f"{tel.free_uma_gb:.1f}G" if tel.free_uma_gb is not None else "-"
@@ -766,10 +818,23 @@ def _format_nodes_text(nodes: Sequence[Any]) -> str:
                 drain_flag,
             ]
         )
-    return _format_table(
+        if _is_node_blocked_by_external_lock(n, server_time=server_time):
+            age_sec = _resolve_external_lock_age_sec(tel, server_time=server_time)
+            age_str = _format_hm_duration(age_sec) if age_sec is not None else "unknown"
+            cmd_name = _extract_holder_cmd(getattr(tel, "external_flock_holder", None))
+            ownership = getattr(tel, "external_flock_holder_ownership", None) or "unknown"
+            banners.append(
+                f"  WARNING: {n.node_id} blocked_by_external_lock "
+                f"(held for {age_str} by {cmd_name}, {ownership}; "
+                f"run 'fast-worker nodes why {n.node_id}')"
+            )
+    table = _format_table(
         ["NODE", "STATUS", "BURDEN", "OS/ARCH", "CHIP", "FREE_UMA", "THERMAL", "ACTIVE", "DRAIN"],
         rows,
     )
+    if banners:
+        return "\n".join([table, *banners])
+    return table
 
 
 def _format_queues_text(queues: Sequence[Any]) -> str:
@@ -922,9 +987,10 @@ def _format_jobs_text(
 
 
 def _format_status_text(st: Any, *, include_why: bool = False) -> str:
+    server_time = getattr(st, "server_time", None)
     sections: list[str] = [
         "Nodes:",
-        _format_nodes_text(st.nodes),
+        _format_nodes_text(st.nodes, server_time=server_time),
         "",
         "Queues:",
         _format_queues_text(st.queues),
@@ -933,7 +999,7 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
         _format_jobs_text(
             st.jobs,
             etas=getattr(st, "etas", None),
-            server_time=getattr(st, "server_time", None),
+            server_time=server_time,
         ),
     ]
     if include_why:
@@ -952,6 +1018,17 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
                 parts.append(f"external_flock_held={str(held).lower()}")
                 if holder:
                     parts.append(f"external_flock_holder={holder}")
+                age_sec = _resolve_external_lock_age_sec(tel, server_time=server_time)
+                cmd_name = _extract_holder_cmd(holder)
+                ownership = getattr(tel, "external_flock_holder_ownership", None) or "unknown"
+                cwd_base = getattr(tel, "external_flock_holder_cwd", None)
+                if age_sec is not None:
+                    lock_desc = f"external lock held for {_format_hm_duration(age_sec)} by {cmd_name} ({ownership})"
+                else:
+                    lock_desc = f"external lock held by {cmd_name} ({ownership})"
+                if cwd_base:
+                    lock_desc += f" cwd={cwd_base}"
+                parts.append(lock_desc)
             if (
                 active_gpu_slots == 0
                 and agx_util is not None
@@ -1852,6 +1929,69 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
             sys.stdout.flush()
         return 0
 
+    if action == "why":
+        from .protocol import NotFoundError
+
+        nodes = client.list_nodes()
+        target = next((n for n in nodes if n.node_id == args.node_id), None)
+        if target is None:
+            raise NotFoundError(f"node {args.node_id!r} not found")
+        tel = target.telemetry
+        age_sec = _resolve_external_lock_age_sec(tel)
+        blocked_banner = _is_node_blocked_by_external_lock(target)
+        detail = {
+            "node_id": target.node_id,
+            "status": target.status,
+            "burden_state": str(tel.burden_state),
+            "chip_family": target.caps.chip_family,
+            "gpu_family": target.caps.gpu_family,
+            "free_uma_gb": tel.free_uma_gb,
+            "thermal_state": tel.thermal_state,
+            "vm_pressure": tel.vm_pressure,
+            "agx_util_pct": tel.agx_util_pct,
+            "legacy_gpu_lock_path": target.config.legacy_gpu_lock_path,
+            "external_lock_warn_sec": target.config.external_lock_warn_sec,
+            "external_flock_held": bool(tel.external_flock_held),
+            "external_flock_holder": tel.external_flock_holder,
+            "external_flock_holder_first_seen_at": tel.external_flock_holder_first_seen_at,
+            "external_flock_holder_age_sec": age_sec,
+            "external_flock_holder_cwd": tel.external_flock_holder_cwd,
+            "external_flock_holder_ownership": tel.external_flock_holder_ownership,
+            "blocked_by_external_lock": blocked_banner,
+            "external_contenders": int(tel.external_contenders),
+            "external_contender_summary": tel.external_contender_summary,
+        }
+        if args.json:
+            _emit_json(detail)
+        else:
+            lines = [
+                f"Node: {target.node_id} (status={target.status}, burden={tel.burden_state})",
+                f"  chip={target.caps.chip_family or '-'} gpu_family={target.caps.gpu_family or '-'} free_uma={f'{tel.free_uma_gb:.1f}G' if tel.free_uma_gb is not None else '-'} agx_util={tel.agx_util_pct:.1f}% thermal={tel.thermal_state} vm_pressure={tel.vm_pressure}",
+                f"  external_flock_held={str(bool(tel.external_flock_held)).lower()} warn_threshold={int(target.config.external_lock_warn_sec)}s blocked_by_external_lock={str(blocked_banner).lower()}",
+            ]
+            if tel.external_flock_held or tel.external_flock_holder:
+                age_str = _format_hm_duration(age_sec) if age_sec is not None else "unknown"
+                cmd_name = _extract_holder_cmd(tel.external_flock_holder)
+                ownership = tel.external_flock_holder_ownership or "unknown"
+                lines.append(
+                    f"  holder: {tel.external_flock_holder or 'unknown'} | "
+                    f"external lock held for {age_str} by {cmd_name} ({ownership})"
+                )
+                if tel.external_flock_holder_cwd:
+                    lines.append(f"  holder_cwd_basename: {tel.external_flock_holder_cwd}")
+                if target.config.legacy_gpu_lock_path:
+                    lines.append(f"  lock_path: {target.config.legacy_gpu_lock_path}")
+                lines.append(
+                    "  note: fast-worker never auto-kills external processes; inspect or stop the holder manually on the host."
+                )
+            if tel.external_contenders > 0 or tel.external_contender_summary:
+                lines.append(
+                    f"  external_contenders: {tel.external_contenders} ({tel.external_contender_summary or '-'})"
+                )
+            sys.stdout.write("\n".join(lines) + "\n")
+            sys.stdout.flush()
+        return 0
+
     if action == "set":
         updates: dict[str, Any] = {}
         if args.drain is not None:
@@ -1876,6 +2016,8 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
             updates["max_strict_wait_sec"] = None
         elif getattr(args, "max_strict_wait_sec", None) is not None:
             updates["max_strict_wait_sec"] = args.max_strict_wait_sec
+        if getattr(args, "external_lock_warn_sec", None) is not None:
+            updates["external_lock_warn_sec"] = args.external_lock_warn_sec
         if args.no_legacy_lock:
             updates["legacy_gpu_lock_path"] = None
         elif args.legacy_lock is not None:
@@ -3004,6 +3146,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Clear node-level max_strict_wait_sec (restore fail-closed strict admission).",
     )
+    p_nodes_set.add_argument(
+        "--external-lock-warn-sec",
+        type=float,
+        default=None,
+        help="Seconds an external GPU-lock holder may persist before showing blocked_by_external_lock banner (default: 1800).",
+    )
     p_nodes_set.add_argument("--legacy-lock", default=None)
     p_nodes_set.add_argument("--no-legacy-lock", action="store_true", default=False)
     p_nodes_set.add_argument("--evict-server", action="append", default=None)
@@ -3024,6 +3172,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_nodes_drain.add_argument("node_id", help="Target node ID.")
     p_nodes_drain.add_argument("--undrain", action="store_true", default=False)
+
+    p_nodes_why = nodes_sub.add_parser(
+        "why",
+        parents=[sub_shared],
+        help="Show detailed contention and external GPU-lock holder diagnostics for a node.",
+    )
+    p_nodes_why.add_argument("node_id", help="Target node ID.")
 
     # queues (alias queue)
     p_queues = sub.add_parser(

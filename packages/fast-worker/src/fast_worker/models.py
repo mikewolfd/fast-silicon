@@ -1635,6 +1635,10 @@ class NodeTelemetry:
     external_contender_summary: str | None = None
     external_flock_held: bool = False
     external_flock_holder: str | None = None
+    external_flock_holder_first_seen_at: float | None = None
+    external_flock_holder_age_sec: float | None = None
+    external_flock_holder_cwd: str | None = None
+    external_flock_holder_ownership: str | None = None
     active_jobs: int = 0
     active_mem_gb: float = 0.0
     active_cpu_cores: int = 0
@@ -1667,6 +1671,18 @@ class NodeTelemetry:
             "external_contender_summary": self.external_contender_summary,
             "external_flock_held": bool(self.external_flock_held),
             "external_flock_holder": self.external_flock_holder,
+            "external_flock_holder_first_seen_at": (
+                float(self.external_flock_holder_first_seen_at)
+                if self.external_flock_holder_first_seen_at is not None
+                else None
+            ),
+            "external_flock_holder_age_sec": (
+                float(self.external_flock_holder_age_sec)
+                if self.external_flock_holder_age_sec is not None
+                else None
+            ),
+            "external_flock_holder_cwd": self.external_flock_holder_cwd,
+            "external_flock_holder_ownership": self.external_flock_holder_ownership,
             "active_jobs": int(self.active_jobs),
             "active_mem_gb": float(self.active_mem_gb),
             "active_cpu_cores": int(self.active_cpu_cores),
@@ -1769,6 +1785,25 @@ class NodeTelemetry:
         if raw_holder is not None and not isinstance(raw_holder, str):
             _raise_validation("external_flock_holder must be a string or None")
 
+        raw_holder_first_seen = _parse_float(
+            data.get("external_flock_holder_first_seen_at"),
+            "external_flock_holder_first_seen_at",
+            allow_none=True,
+        )
+        raw_holder_age = _parse_float(
+            data.get("external_flock_holder_age_sec"),
+            "external_flock_holder_age_sec",
+            allow_none=True,
+        )
+        raw_holder_cwd = _parse_optional_str(
+            data.get("external_flock_holder_cwd"),
+            "external_flock_holder_cwd",
+        )
+        raw_holder_ownership = _parse_optional_str(
+            data.get("external_flock_holder_ownership"),
+            "external_flock_holder_ownership",
+        )
+
         raw_contender_summary = _parse_optional_str(
             data.get("external_contender_summary"),
             "external_contender_summary",
@@ -1795,6 +1830,10 @@ class NodeTelemetry:
             external_contender_summary=raw_contender_summary,
             external_flock_held=external_flock_held,
             external_flock_holder=raw_holder,
+            external_flock_holder_first_seen_at=raw_holder_first_seen,
+            external_flock_holder_age_sec=raw_holder_age,
+            external_flock_holder_cwd=raw_holder_cwd,
+            external_flock_holder_ownership=raw_holder_ownership,
             active_jobs=active_jobs,
             active_mem_gb=active_mem_gb,
             active_cpu_cores=active_cpu_cores,
@@ -1818,6 +1857,7 @@ class NodeConfig:
     browser_block_cpu_pct: float = 15.0
     ide_helper_block_cpu_pct: float = 60.0
     max_strict_wait_sec: float | None = None
+    external_lock_warn_sec: float = 1800.0
     legacy_gpu_lock_path: str | None = None
     evict_server_urls: list[str] = field(default_factory=list)
     max_log_mib: int = 50
@@ -1883,6 +1923,12 @@ class NodeConfig:
                 or float(self.max_strict_wait_sec) < 0.0
             ):
                 _raise_validation("max_strict_wait_sec must be a finite number >= 0 or None")
+        if (
+            not _is_real_number(self.external_lock_warn_sec)
+            or not math.isfinite(float(self.external_lock_warn_sec))
+            or float(self.external_lock_warn_sec) < 0.0
+        ):
+            _raise_validation("external_lock_warn_sec must be a finite number >= 0")
         if self.legacy_gpu_lock_path is not None and not isinstance(
             self.legacy_gpu_lock_path, str
         ):
@@ -1914,6 +1960,7 @@ class NodeConfig:
                 if self.max_strict_wait_sec is not None
                 else None
             ),
+            "external_lock_warn_sec": float(self.external_lock_warn_sec),
             "legacy_gpu_lock_path": self.legacy_gpu_lock_path,
             "evict_server_urls": list(self.evict_server_urls),
             "max_log_mib": int(self.max_log_mib),
@@ -1964,6 +2011,12 @@ class NodeConfig:
             "max_strict_wait_sec",
             allow_none=True,
         )
+        external_lock_warn_sec = _parse_float(
+            data.get("external_lock_warn_sec", 1800.0),
+            "external_lock_warn_sec",
+            none_default=1800.0,
+        )
+        assert external_lock_warn_sec is not None
         evict_server_urls = _parse_list(
             data.get("evict_server_urls", []), "evict_server_urls"
         )
@@ -1981,6 +2034,7 @@ class NodeConfig:
             browser_block_cpu_pct=browser_block_cpu_pct,
             ide_helper_block_cpu_pct=ide_helper_block_cpu_pct,
             max_strict_wait_sec=max_strict_wait_sec,
+            external_lock_warn_sec=external_lock_warn_sec,
             legacy_gpu_lock_path=data.get("legacy_gpu_lock_path"),
             evict_server_urls=evict_server_urls,
             max_log_mib=max_log_mib,
