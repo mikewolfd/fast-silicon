@@ -15,6 +15,7 @@ from fast_shared.mesc_pruner import (
     DEFAULT_L2_CACHE_BYTES,
     MescPrunerIndex,
     _numpy_exact_doc_topk,
+    _quantize_int8_symmetric,
     compute_mesc_unit_center,
     evaluate_mesc_gate,
     get_mesc_pruner_lib,
@@ -498,6 +499,209 @@ def test_high_dim_fp16_portable_conservative_slack_parity() -> None:
     assert np.array_equal(ref_i, pr.indices)
     assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
     assert pr.pruned_docs > 40
+
+
+def test_degenerate_zero_cap_center_no_false_prune_p0_regression() -> None:
+    # P0 regression: doc 0 has [NaN, +e_0, -e_0] (and doc 1 has [0, +e_1, -e_1] with zero mean),
+    # competing against 20 docs scoring ~0.92 with query +e_0.
+    # Previously compute_mesc_unit_center fell back to X[0]=0 -> bogus 60 deg cap -> FALSE PRUNED doc 0!
+    dim = 64
+    e0 = np.zeros(dim, dtype=np.float32)
+    e0[0] = 1.0
+    e1 = np.zeros(dim, dtype=np.float32)
+    e1[1] = 1.0
+    nan_row = np.full(dim, np.nan, dtype=np.float32)
+    zero_row = np.zeros(dim, dtype=np.float32)
+
+    # Direct compute_mesc_unit_center check: must return unit vector (not 0) when non-zero rows exist
+    c_direct, _ = compute_mesc_unit_center(np.vstack([zero_row, e0, -e0]))
+    assert abs(float(np.linalg.norm(c_direct)) - 1.0) < 1e-12
+
+    rng = np.random.default_rng(1337)
+    chunks: list[np.ndarray] = [
+        np.vstack([nan_row, e0, -e0]),       # doc 0: true maxsim = 1.0 against +e_0
+        np.vstack([zero_row, e1, -e1]),      # doc 1: zero-mean antipodal on e1
+        np.vstack([zero_row, zero_row]),     # doc 2: all-zero doc -> cap_sc_unit must be 0.0
+    ]
+    offs = [0, 3, 6, 8]
+    for _ in range(30):
+        # Competing docs with cosine ~0.92 against e0 so heap threshold tau_u is high (~0.90+)
+        base = _l2_norm(0.92 * e0.astype(np.float64) + 0.39 * _l2_norm(rng.standard_normal(dim)))
+        pts = _l2_norm(base[None, :] + 0.01 * rng.standard_normal((4, dim))).astype(np.float32)
+        chunks.append(pts)
+        offs.append(offs[-1] + 4)
+
+    sub_vecs = np.vstack(chunks).astype(np.float32)
+    doc_offsets = np.asarray(offs, dtype=np.int32)
+    q = e0[None, :]
+
+    # Verify zero-norm query produces q_sc_unit == 0.0 (not 1/1e-12 explosion)
+    qp_zero = prepare_mesc_queries(np.zeros((1, dim), dtype=np.float32))
+    assert float(qp_zero["q_sc_unit"][0]) == 0.0
+
+    for force_portable in (False, True):
+        index = MescPrunerIndex.build(
+            sub_vecs, doc_offsets, precision="both", max_caps_per_doc=1, force_portable=force_portable
+        )
+        # All-zero doc 2 cap must have cap_sc_unit == 0.0 (not 7.87e9)
+        assert float(index.cap_sc_unit[2]) == 0.0
+        for prec in ("int8", "fp16"):
+            ref_i, ref_s = index.search_exact_baseline(q, top_k=10, precision=prec, n_threads=1)
+            pr = index.search(q, top_k=10, precision=prec, n_threads=1, enable_pruning=True)
+            assert int(ref_i[0, 0]) == 0
+            assert float(ref_s[0, 0]) > 0.99
+            assert int(pr.indices[0, 0]) == 0, f"False-pruned rank-1 doc 0 ({prec}, portable={force_portable})"
+            assert np.array_equal(ref_i, pr.indices)
+            assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+
+
+@pytest.mark.parametrize("dim", [1, 17, 33, 65])
+@pytest.mark.parametrize("force_portable", [False, True])
+def test_non_multiple_of_16_dims_native_and_portable_parity(dim: int, force_portable: bool) -> None:
+    sub_vecs, doc_offsets = _make_clustered_corpus(
+        seed=400 + dim, n_docs=48, dim=dim, subvecs_per_doc=5, noise_scale=0.03, empty_doc_ids=(0, 23)
+    )
+    rng = np.random.default_rng(500 + dim)
+    queries = _l2_norm(rng.standard_normal((5, dim))).astype(np.float32)
+    queries[0] = sub_vecs[0]
+
+    index = MescPrunerIndex.build(
+        sub_vecs, doc_offsets, precision="both", max_caps_per_doc=1, force_portable=force_portable
+    )
+    for prec in ("int8", "fp16"):
+        for n_q in (1, 5):
+            for nt in (1, 4):
+                ref_i, ref_s = index.search_exact_baseline(
+                    queries[:n_q], top_k=10, precision=prec, n_threads=nt
+                )
+                pr = index.search(
+                    queries[:n_q], top_k=10, precision=prec, n_threads=nt, enable_pruning=True
+                )
+                assert np.array_equal(ref_i, pr.indices), (
+                    f"Mismatch D={dim} portable={force_portable} prec={prec} Q={n_q} T={nt}"
+                )
+                assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+
+
+def test_topk_exceeds_num_docs_padding_and_parity() -> None:
+    dim = 32
+    sub_vecs, doc_offsets = _make_clustered_corpus(
+        seed=601, n_docs=5, dim=dim, subvecs_per_doc=4, noise_scale=0.02
+    )
+    rng = np.random.default_rng(602)
+    queries = _l2_norm(rng.standard_normal((4, dim))).astype(np.float32)
+    index = MescPrunerIndex.build(sub_vecs, doc_offsets, precision="both", max_caps_per_doc=1)
+
+    for prec in ("int8", "fp16"):
+        for n_q in (1, 4):
+            for nt in (1, 4):
+                ref_i, ref_s = index.search_exact_baseline(
+                    queries[:n_q], top_k=20, precision=prec, n_threads=nt
+                )
+                pr = index.search(
+                    queries[:n_q], top_k=20, precision=prec, n_threads=nt, enable_pruning=True
+                )
+                assert pr.indices.shape == (n_q, 20)
+                assert np.array_equal(ref_i, pr.indices)
+                assert float(np.max(np.abs(ref_s - pr.scores))) == 0.0
+                # First 5 slots populated with valid doc IDs 0..4; remaining 15 padded with -1 / -1e30f
+                assert np.all(pr.indices[:, :5] >= 0)
+                assert np.all(pr.indices[:, 5:] == -1)
+                assert np.all(pr.scores[:, 5:] <= -1e29)
+
+
+def test_dim_zero_raises_value_error_and_negative_c_abi_guards() -> None:
+    with pytest.raises(ValueError, match="dim"):
+        MescPrunerIndex.build(np.zeros((0, 0), dtype=np.float32), np.array([0], dtype=np.int32))
+    with pytest.raises(ValueError, match="dim"):
+        prepare_mesc_queries(np.zeros((2, 0), dtype=np.float32))
+    with pytest.raises(ValueError, match="dim"):
+        _quantize_int8_symmetric(np.zeros((2, 0), dtype=np.float32))
+    with pytest.raises(ValueError, match="dim"):
+        compute_mesc_unit_center(np.zeros((2, 0), dtype=np.float64))
+
+    # Direct C ABI guard check: D <= 0 or num_caps < 0 fills -1 / -1e30f cleanly without crashing
+    import ctypes
+
+    _, lib = get_mesc_pruner_lib()
+    assert lib is not None
+    out_idx = np.zeros((1, 4), dtype=np.int32)
+    out_sc = np.zeros((1, 4), dtype=np.float32)
+    out_stats = np.array([99, 99], dtype=np.int64)
+    dummy_i8 = np.zeros(4, dtype=np.int8)
+    dummy_u16 = np.zeros(4, dtype=np.uint16)
+    dummy_f32 = np.zeros(4, dtype=np.float32)
+    dummy_i32 = np.zeros(4, dtype=np.int32)
+
+    lib.mesc_baseline_int8_doc_topk(
+        dummy_i8.ctypes.data, dummy_f32.ctypes.data,
+        dummy_i8.ctypes.data, dummy_f32.ctypes.data,
+        dummy_i32.ctypes.data, 1, 2, -1, 4, 1,
+        out_idx.ctypes.data, out_sc.ctypes.data,
+    )
+    assert np.all(out_idx == -1) and np.all(out_sc <= -1e29)
+
+    out_idx.fill(0)
+    out_sc.fill(0.0)
+    lib.mesc_baseline_fp16_doc_topk(
+        dummy_f32.ctypes.data, dummy_u16.ctypes.data,
+        dummy_i32.ctypes.data, 1, 2, 0, 4, 1,
+        out_idx.ctypes.data, out_sc.ctypes.data,
+    )
+    assert np.all(out_idx == -1) and np.all(out_sc <= -1e29)
+
+    out_idx.fill(0)
+    out_sc.fill(0.0)
+    lib.mesc_pruned_i8cap_int8_doc_topk(
+        dummy_i8.ctypes.data, dummy_f32.ctypes.data, dummy_f32.ctypes.data, dummy_f32.ctypes.data,
+        dummy_i8.ctypes.data, dummy_f32.ctypes.data,
+        dummy_i8.ctypes.data, dummy_f32.ctypes.data, dummy_f32.ctypes.data, dummy_f32.ctypes.data,
+        dummy_i32.ctypes.data, dummy_i32.ctypes.data,
+        ctypes.c_float(1.0), 1, 2, -1, 16, 4, 1,
+        out_idx.ctypes.data, out_sc.ctypes.data, out_stats.ctypes.data,
+    )
+    assert np.all(out_idx == -1) and np.all(out_sc <= -1e29)
+    assert np.array_equal(out_stats, np.array([0, 0], dtype=np.int64))
+
+    out_idx.fill(0)
+    out_sc.fill(0.0)
+    out_stats[:] = 77
+    lib.mesc_pruned_i8cap_fp16_doc_topk(
+        dummy_f32.ctypes.data, dummy_f32.ctypes.data,
+        dummy_i8.ctypes.data, dummy_f32.ctypes.data, dummy_f32.ctypes.data,
+        dummy_u16.ctypes.data,
+        dummy_i8.ctypes.data, dummy_f32.ctypes.data, dummy_f32.ctypes.data, dummy_f32.ctypes.data,
+        dummy_i32.ctypes.data, dummy_i32.ctypes.data,
+        ctypes.c_float(1.0), 1, 2, 1, -4, 4, 1,
+        out_idx.ctypes.data, out_sc.ctypes.data, out_stats.ctypes.data,
+    )
+    assert np.all(out_idx == -1) and np.all(out_sc <= -1e29)
+    assert np.array_equal(out_stats, np.array([0, 0], dtype=np.int64))
+
+
+def test_numpy_exact_doc_topk_matches_cpp_partial_nan_and_inf() -> None:
+    # Doc 0: [0.5, NaN] -> 0.5
+    # Doc 1: [+Inf, 0.2] -> 0.2 (non-finite +Inf skipped, matching C++ update_finite_max)
+    # Doc 2: [NaN, -Inf] -> skipped completely
+    # Doc 3: [0.3] -> 0.3
+    q_mat = np.array([[1.0, 0.0]], dtype=np.float32)
+    d_mat = np.array(
+        [
+            [0.5, 0.0],
+            [np.nan, 0.0],
+            [np.inf, 0.0],
+            [0.2, 0.0],
+            [np.nan, 0.0],
+            [-np.inf, 0.0],
+            [0.3, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    doc_offsets = np.array([0, 2, 4, 6, 7], dtype=np.int32)
+    idx, sc = _numpy_exact_doc_topk(q_mat, d_mat, doc_offsets, top_k=4)
+    assert np.array_equal(idx[0], np.array([0, 3, 1, -1], dtype=np.int32))
+    assert np.allclose(sc[0, :3], np.array([0.5, 0.3, 0.2], dtype=np.float32), atol=1e-6)
+    assert float(sc[0, 3]) <= -1e29
 
 
 def _locate_pplx_cache() -> Path | None:

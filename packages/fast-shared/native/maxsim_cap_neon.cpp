@@ -35,6 +35,7 @@
 #include <dispatch/dispatch.h>
 #else
 #define MESC_USE_APPLE_GCD 0
+#include <system_error>
 #include <thread>
 #endif
 
@@ -273,8 +274,8 @@ inline bool cap_pruned_nosqrt(
     }
     if (tau_u <= 0.0f) return false;
     float s_hi = s_raw + s_eps;
-    if (s_hi >= ca) return false;
     if (s_hi < -1.0f) s_hi = -1.0f;
+    if (s_hi >= ca) return false;
     float diff = tau_u - s_hi * ca - diff_slack;
     if (diff <= 0.0f) return false;
     float lhs = (1.0f - s_hi) * (1.0f + s_hi) * sa2;
@@ -326,14 +327,28 @@ inline void run_parallel(int n_tasks, Fn&& fn) {
         [](void* p, size_t idx) { (*static_cast<Ctx*>(p)->f)(static_cast<int>(idx)); }
     );
 #else
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<size_t>(n_tasks - 1));
+    struct ThreadJoinGuard {
+        std::vector<std::thread> workers;
+        ~ThreadJoinGuard() {
+            for (auto& t : workers) {
+                if (t.joinable()) t.join();
+            }
+        }
+    };
+    ThreadJoinGuard guard;
+    guard.workers.reserve(static_cast<size_t>(n_tasks - 1));
+    int spawned_up_to = 1;
     for (int tid = 1; tid < n_tasks; ++tid) {
-        workers.emplace_back([&fn, tid]() { fn(tid); });
+        try {
+            guard.workers.emplace_back([&fn, tid]() { fn(tid); });
+            spawned_up_to = tid + 1;
+        } catch (const std::system_error&) {
+            break;
+        }
     }
     fn(0);
-    for (auto& t : workers) {
-        t.join();
+    for (int tid = spawned_up_to; tid < n_tasks; ++tid) {
+        fn(tid);
     }
 #endif
 }
@@ -399,7 +414,7 @@ void mesc_baseline_int8_doc_topk(
     float* __restrict__ out_sc
 ) {
     if (Q <= 0 || top_k <= 0) return;
-    if (num_docs <= 0) {
+    if (num_docs <= 0 || D <= 0) {
         fill_empty_topk(Q, top_k, out_idx, out_sc);
         return;
     }
@@ -521,7 +536,7 @@ void mesc_baseline_fp16_doc_topk(
     float* __restrict__ out_sc
 ) {
     if (Q <= 0 || top_k <= 0) return;
-    if (num_docs <= 0) {
+    if (num_docs <= 0 || D <= 0) {
         fill_empty_topk(Q, top_k, out_idx, out_sc);
         return;
     }
@@ -623,7 +638,7 @@ void mesc_pruned_i8cap_int8_doc_topk(
         if (out_stats != nullptr) { out_stats[0] = 0; out_stats[1] = 0; }
         return;
     }
-    if (num_docs <= 0) {
+    if (num_docs <= 0 || D <= 0 || num_caps < 0) {
         fill_empty_topk(Q, top_k, out_idx, out_sc);
         if (out_stats != nullptr) { out_stats[0] = 0; out_stats[1] = 0; }
         return;
@@ -1054,7 +1069,7 @@ void mesc_pruned_i8cap_fp16_doc_topk(
         if (out_stats != nullptr) { out_stats[0] = 0; out_stats[1] = 0; }
         return;
     }
-    if (num_docs <= 0) {
+    if (num_docs <= 0 || D <= 0 || num_caps < 0) {
         fill_empty_topk(Q, top_k, out_idx, out_sc);
         if (out_stats != nullptr) { out_stats[0] = 0; out_stats[1] = 0; }
         return;

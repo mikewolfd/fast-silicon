@@ -360,6 +360,8 @@ def _quantize_int8_symmetric(vecs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         arr = arr[None, :]
     if arr.ndim != 2:
         raise ValueError(f"Expected 1D or 2D embedding array, got shape {arr.shape}")
+    if arr.shape[1] <= 0:
+        raise ValueError(f"Embedding dim must be > 0, got shape {arr.shape}")
     if arr.dtype == np.int8:
         q = np.ascontiguousarray(arr, dtype=np.int8)
         scales = np.full((q.shape[0],), np.float16(1.0 / 127.0), dtype=np.float16)
@@ -414,8 +416,8 @@ def compute_mesc_unit_center(
     ``max_{||c||<=1} min_j <c, x_j>``). Returns ``(unit_center_f64, min_cosine)``.
     """
     X = np.asarray(points, dtype=np.float64)
-    if X.ndim != 2 or X.shape[0] == 0:
-        raise ValueError(f"Expected non-empty 2D point array, got shape {X.shape}")
+    if X.ndim != 2 or X.shape[0] == 0 or X.shape[1] == 0:
+        raise ValueError(f"Expected non-empty 2D point array with dim > 0, got shape {X.shape}")
     m = X.shape[0]
     if m == 1:
         norm0 = float(np.linalg.norm(X[0]))
@@ -465,7 +467,12 @@ def compute_mesc_unit_center(
     if zn <= 1e-12:
         mv = X.mean(axis=0)
         mn = float(np.linalg.norm(mv))
-        c = mv / mn if mn > 1e-12 else X[0]
+        if mn > 1e-12:
+            c = mv / mn
+        else:
+            row_norms = np.linalg.norm(X, axis=1)
+            nz = np.flatnonzero(row_norms > 1e-12)
+            c = X[int(nz[0])] if nz.size > 0 else X[0]
     else:
         c = z / zn
     cn = float(np.linalg.norm(c))
@@ -480,7 +487,12 @@ def _spherical_kmeans_doc(X: np.ndarray, k: int, iters: int = 12) -> np.ndarray:
         return np.arange(m, dtype=np.int32)
     mv = X.mean(axis=0)
     mn = float(np.linalg.norm(mv))
-    mu = mv / mn if mn > 1e-12 else X[0]
+    if mn > 1e-12:
+        mu = mv / mn
+    else:
+        row_norms = np.linalg.norm(X, axis=1)
+        nz = np.flatnonzero(row_norms > 1e-12)
+        mu = X[int(nz[0])] if nz.size > 0 else X[0]
     chosen = [int(np.argmin(X @ mu))]
     min_sim = X @ X[chosen[0]]
     for _ in range(1, k):
@@ -536,9 +548,11 @@ def _numpy_exact_doc_topk(
             w1 = int(doc_offsets[doc + 1])
             if w0 >= w1:
                 continue
-            sc = float(np.max(row[w0:w1]))
-            if math.isnan(sc):
+            sub = row[w0:w1]
+            fin = sub[np.isfinite(sub)]
+            if fin.size == 0:
                 continue
+            sc = float(np.max(fin))
             items.append((sc, doc))
         items.sort(key=lambda x: (-x[0], x[1]))
         take = min(eff_k, len(items))
@@ -555,6 +569,8 @@ def prepare_mesc_queries(queries: np.ndarray) -> dict[str, np.ndarray]:
         arr = arr[None, :]
     if arr.ndim != 2:
         raise ValueError(f"Expected 1D or 2D query array, got shape {arr.shape}")
+    if arr.shape[1] <= 0:
+        raise ValueError(f"Query dim must be > 0, got shape {arr.shape}")
     if arr.shape[0] == 0:
         dim = int(arr.shape[1])
         return {
@@ -592,7 +608,11 @@ def prepare_mesc_queries(queries: np.ndarray) -> dict[str, np.ndarray]:
         "q_i8_norm": np.ascontiguousarray(q_i8_norm.astype(np.float32)),
         "q_f32_norm": np.ascontiguousarray(q_f32_norm.astype(np.float32)),
         "q_sc_unit": np.ascontiguousarray(
-            (q_sc_f16.astype(np.float64) / np.maximum(q_i8_norm, 1e-12)).astype(np.float32)
+            np.where(
+                q_i8_norm > 1e-12,
+                q_sc_f16.astype(np.float64) / np.where(q_i8_norm > 1e-12, q_i8_norm, 1.0),
+                0.0,
+            ).astype(np.float32)
         ),
         "q_quant_err": np.ascontiguousarray(
             np.linalg.norm(q_f32_unit - q_i8_unit, axis=1).astype(np.float32)
@@ -706,6 +726,8 @@ class MescPrunerIndex:
         arr = np.asarray(sub_vecs, dtype=np.float32)
         if arr.ndim != 2:
             raise ValueError(f"Expected 2D sub_vecs, got shape {arr.shape}")
+        if arr.shape[1] <= 0:
+            raise ValueError(f"Embedding dim must be > 0, got shape {arr.shape}")
         offs = np.asarray(doc_offsets, dtype=np.int64)
         if offs.ndim != 1 or offs.size < 1:
             raise ValueError("doc_offsets must be a 1D array of length num_docs + 1")
@@ -814,10 +836,15 @@ class MescPrunerIndex:
                 0.0,
             )
             cap_sc_unit = np.ascontiguousarray(
-                (cap_sc_f16.astype(np.float64) / np.maximum(cap_norms, 1e-12)).astype(np.float32)
+                np.where(
+                    cap_norms > 1e-12,
+                    cap_sc_f16.astype(np.float64) / np.where(cap_norms > 1e-12, cap_norms, 1.0),
+                    0.0,
+                ).astype(np.float32)
             )
         else:
             cap_i8 = np.zeros((0, dim), dtype=np.int8)
+            cap_norms = np.zeros((0,), dtype=np.float64)
             cap_unit = np.zeros((0, dim), dtype=np.float64)
             cap_sc_unit = np.zeros((0,), dtype=np.float32)
 
@@ -829,11 +856,19 @@ class MescPrunerIndex:
             d_i8 = np.ascontiguousarray(d_i8_raw[reordered_idx], dtype=np.int8)
             d_sc_f32 = np.ascontiguousarray(d_sc_f16_raw[reordered_idx].astype(np.float32))
             d_i8_unit = d_deq_i8_unit[reordered_idx]
+            d_i8_norms_reord = d_deq_i8_norms[reordered_idx]
             ell_max_i8 = float(np.max(d_deq_i8_norms)) if d_deq_i8_norms.size else 1.0
             r_i8_exact = np.empty(n_caps, dtype=np.float64)
             for ci in range(n_caps):
                 s0, s1 = cap_sub_offs[ci], cap_sub_offs[ci + 1]
-                r_i8_exact[ci] = float(np.max(np.linalg.norm(d_i8_unit[s0:s1] - cap_unit[ci : ci + 1], axis=1)))
+                if cap_norms[ci] <= 1e-12 and bool(np.any(d_i8_norms_reord[s0:s1] > 1e-12)):
+                    # Defense-in-depth: a degenerate zero cap center containing non-zero sub-vectors
+                    # must never form a bogus 60 deg cap -> set r=2.0 (cos=-1.0, pruning disabled).
+                    r_i8_exact[ci] = 2.0
+                else:
+                    r_i8_exact[ci] = float(
+                        np.max(np.linalg.norm(d_i8_unit[s0:s1] - cap_unit[ci : ci + 1], axis=1))
+                    )
             cap_cos_i8, cap_sin2_i8 = _chord_radius_to_cos_sin2(_fp16_ceil(r_i8_exact + 1e-6))
 
         d_f16 = cap_cos_f16 = cap_sin2_f16 = None
@@ -842,11 +877,17 @@ class MescPrunerIndex:
             assert d_f16_raw is not None and d_deq_f16_unit is not None and d_deq_f16_norms is not None
             d_f16 = np.ascontiguousarray(d_f16_raw[reordered_idx], dtype=np.float16)
             d_f16_unit = d_deq_f16_unit[reordered_idx]
+            d_f16_norms_reord = d_deq_f16_norms[reordered_idx]
             ell_max_f16 = float(np.max(d_deq_f16_norms)) if d_deq_f16_norms.size else 1.0
             r_f16_exact = np.empty(n_caps, dtype=np.float64)
             for ci in range(n_caps):
                 s0, s1 = cap_sub_offs[ci], cap_sub_offs[ci + 1]
-                r_f16_exact[ci] = float(np.max(np.linalg.norm(d_f16_unit[s0:s1] - cap_unit[ci : ci + 1], axis=1)))
+                if cap_norms[ci] <= 1e-12 and bool(np.any(d_f16_norms_reord[s0:s1] > 1e-12)):
+                    r_f16_exact[ci] = 2.0
+                else:
+                    r_f16_exact[ci] = float(
+                        np.max(np.linalg.norm(d_f16_unit[s0:s1] - cap_unit[ci : ci + 1], axis=1))
+                    )
             cap_cos_f16, cap_sin2_f16 = _chord_radius_to_cos_sin2(_fp16_ceil(r_f16_exact + 1e-6))
 
         mean_subvecs = float(n_sub) / float(nonempty_docs) if nonempty_docs > 0 else 0.0

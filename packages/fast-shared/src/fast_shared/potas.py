@@ -172,6 +172,36 @@ def _interp_tail_quantiles(sorted_desc: np.ndarray, n_part: int, p_grid: np.ndar
     return (1.0 - frac) * sorted_desc[lo] + frac * sorted_desc[hi]
 
 
+def _safe_mean(x: np.ndarray) -> float:
+    if x.size > 0 and (abs(float(x[0])) > 1e140 or abs(float(x[-1])) > 1e140):
+        scale = float(np.max(np.abs(x)))
+        if not math.isfinite(scale) or scale == 0.0:
+            return 0.0
+        return float(np.mean(x / scale)) * scale
+    m = float(x.mean())
+    if math.isfinite(m):
+        return m
+    scale = float(np.max(np.abs(x)))
+    if not math.isfinite(scale) or scale == 0.0:
+        return 0.0
+    return float(np.mean(x / scale)) * scale
+
+
+def _safe_intercept(mu_n: float, slope: float, mu_o: float) -> tuple[float, bool]:
+    """Compute ``mu_n - slope * mu_o`` avoiding spurious overflow on large finite values."""
+    prod = slope * mu_o
+    if math.isfinite(prod):
+        b = mu_n - prod
+        if math.isfinite(b):
+            return b, True
+    half_b = 0.5 * mu_n - slope * (0.5 * mu_o)
+    if math.isfinite(half_b):
+        b = 2.0 * half_b
+        if math.isfinite(b):
+            return b, True
+    return 0.0, False
+
+
 def fit_potas_tail_calibration(
     old_scores_desc: np.ndarray,
     n_old: int,
@@ -210,9 +240,20 @@ def fit_potas_tail_calibration(
     slope_lo, slope_hi = cfg.slope_bounds
     a_prior = float(prior_slope) if prior_slope is not None and math.isfinite(prior_slope) else 1.0
     a_prior = max(slope_lo, min(slope_hi, a_prior))
+    b_prior = float(prior_intercept) if prior_intercept is not None and math.isfinite(prior_intercept) else 0.0
+    has_valid_prior = (
+        prior_slope is not None
+        and prior_intercept is not None
+        and math.isfinite(prior_slope)
+        and math.isfinite(prior_intercept)
+    )
+    w_prior_clamped = (
+        max(0.0, min(1.0, float(prior_weight)))
+        if (has_valid_prior and math.isfinite(prior_weight) and prior_weight > 0.0)
+        else 0.0
+    )
 
     if m_old == 0 or m_new == 0 or n_o <= 0 or n_n <= 0:
-        b_prior = float(prior_intercept) if prior_intercept is not None and math.isfinite(prior_intercept) else 0.0
         return TailCalibrationParams(
             slope=a_prior,
             intercept=b_prior,
@@ -222,7 +263,7 @@ def fit_potas_tail_calibration(
             n_new=max(0, n_n),
             effective_tail_ranks=0.0,
             used_fallback=True,
-            ema_weight_applied=float(prior_weight) if prior_slope is not None else 0.0,
+            ema_weight_applied=w_prior_clamped,
         )
 
     # Ensure partition totals are at least as large as observed top-M candidate counts
@@ -230,8 +271,10 @@ def fit_potas_tail_calibration(
     n_n_eff = max(n_n, m_new)
     n_min = min(n_o_eff, n_n_eff)
 
-    p_cov_old = float(m_old) / float(n_o_eff)
-    p_cov_new = float(m_new) / float(n_n_eff)
+    # Half-rank-aligned upper coverage matches rank r <-> (r + 0.5) / N, so p_grid never
+    # exceeds the last observed candidate (m - 1) and never suffers boundary-clamp slope bias.
+    p_cov_old = max(0.5, float(m_old) - 0.5) / float(n_o_eff)
+    p_cov_new = max(0.5, float(m_new) - 0.5) / float(n_n_eff)
     p_cov = min(p_cov_old, p_cov_new)
     p_hi = min(cfg.tail_max_frac, p_cov)
     # Expand only as far as needed to secure ~4 distinct tail ranks in the smaller partition
@@ -243,8 +286,16 @@ def fit_potas_tail_calibration(
     # Exact half-rank-aligned lower exceedance bound: rank r has exceedance (r + 0.5) / N,
     # so p_lo = (skip_head_ranks + 0.5) / n_min assigns strictly 0.0 weight to ranks < skip_head_ranks.
     p_lo = (float(cfg.skip_head_ranks) + 0.5) / float(n_min)
+    head_protected = cfg.skip_head_ranks > 0
     if p_lo >= p_hi * 0.85:
         p_lo = 0.5 / float(n_min)
+        head_protected = False
+    if head_protected:
+        # Guard against 1-ULP IEEE-754 rounding of (skip_head_ranks + 0.5) / n_min * n_min - 0.5
+        # dipping below skip_head_ranks on non-dyadic n_min (e.g. 19, 77, 186).
+        min_rank = float(cfg.skip_head_ranks)
+        while p_lo * float(n_min) - 0.5 < min_rank:
+            p_lo = math.nextafter(p_lo, math.inf)
 
     used_fallback = False
     eff_ranks = max(0.0, (p_hi - p_lo) * float(n_min))
@@ -255,68 +306,141 @@ def fit_potas_tail_calibration(
         q_o = float(_interp_tail_quantiles(s_old, n_o_eff, np.array([p_ref], dtype=np.float64))[0])
         q_n = float(_interp_tail_quantiles(s_new, n_n_eff, np.array([p_ref], dtype=np.float64))[0])
         a_fit = a_prior
-        b_fit = q_n - a_fit * q_o
+        b_fit, b_ok = _safe_intercept(q_n, a_fit, q_o)
+        if not b_ok:
+            b_fit = b_prior
     else:
         log_lo = math.log(p_lo)
         log_hi = math.log(p_hi)
         p_grid = np.exp(log_lo + (log_hi - log_lo) * _get_unit_grid(cfg.n_grid))
+        p_grid = np.clip(p_grid, p_lo, p_hi)
+        p_grid[0] = p_lo
+        p_grid[-1] = p_hi
         q_old = _interp_tail_quantiles(s_old, n_o_eff, p_grid)
         q_new = _interp_tail_quantiles(s_new, n_n_eff, p_grid)
 
-        mo = float(q_old.mean())
-        mn = float(q_new.mean())
+        mo = _safe_mean(q_old)
+        mn = _safe_mean(q_new)
         xo = q_old - mo
         yn = q_new - mn
         den = float(np.dot(xo, xo))
-        if den < 1e-12:
+        den_n = float(np.dot(yn, yn))
+        xy = float(np.dot(xo, yn))
+        if (
+            not (
+                math.isfinite(mo)
+                and math.isfinite(mn)
+                and math.isfinite(den)
+                and math.isfinite(den_n)
+                and math.isfinite(xy)
+            )
+            or den < 1e-12
+            or den_n < 1e-12
+        ):
             used_fallback = True
             a_fit = a_prior
-            b_fit = mn - a_fit * mo
+            b_fit, b_ok = _safe_intercept(mn, a_fit, mo)
+            if not b_ok:
+                b_fit = b_prior
         elif cfg.robust:
-            a0 = max(slope_lo, min(slope_hi, float(np.dot(xo, yn) / den)))
-            b0 = mn - a0 * mo
-            # 1-pass Huber weighting resists any positive-tail outlier inside [p_lo, p_hi]
-            res = np.abs(q_new - (a0 * q_old + b0))
-            mad = float(np.partition(res, cfg.n_grid // 2)[cfg.n_grid // 2]) + 1e-6
-            delta = 2.0 * mad
-            w = np.minimum(1.0, delta / np.maximum(res, 1e-12))
-            sw = float(w.sum())
-            mu_o = float(np.dot(w, q_old) / sw)
-            mu_n = float(np.dot(w, q_new) / sw)
-            dx = q_old - mu_o
-            dy = q_new - mu_n
-            wden = float(np.dot(w * dx, dx))
-            if wden > 1e-12:
-                a_ols = float(np.dot(w * dx, dy) / wden)
-                shrink = eff_ranks / (eff_ranks + cfg.slope_ridge) if cfg.slope_ridge > 0.0 else 1.0
-                a_fit = max(slope_lo, min(slope_hi, shrink * a_ols + (1.0 - shrink) * a_prior))
-            else:
+            a0_raw = xy / den
+            a0 = max(slope_lo, min(slope_hi, a0_raw)) if math.isfinite(a0_raw) else a_prior
+            b0, b0_ok = _safe_intercept(mn, a0, mo)
+            if not (math.isfinite(a0_raw) and b0_ok):
                 used_fallback = True
                 a_fit = a_prior
-            b_fit = mu_n - a_fit * mu_o
+                b_fit, b_ok = _safe_intercept(mn, a_fit, mo)
+                if not b_ok:
+                    b_fit = b_prior
+            else:
+                # 1-pass Huber weighting resists any positive-tail outlier inside [p_lo, p_hi]
+                res = np.abs(q_new - (a0 * q_old + b0))
+                res_max = float(np.max(res))
+                mad = (
+                    float(np.partition(res, cfg.n_grid // 2)[cfg.n_grid // 2]) + 1e-6
+                    if math.isfinite(res_max)
+                    else math.nan
+                )
+                delta = 2.0 * mad
+                w = np.minimum(1.0, delta / np.maximum(res, 1e-12)) if math.isfinite(delta) else np.zeros_like(res)
+                sw = float(w.sum())
+                if math.isfinite(mad) and math.isfinite(sw) and sw > 0.0:
+                    mu_o = float(np.dot(w, q_old) / sw)
+                    mu_n = float(np.dot(w, q_new) / sw)
+                else:
+                    mu_o = math.nan
+                    mu_n = math.nan
+                if math.isfinite(mu_o) and math.isfinite(mu_n):
+                    dx = q_old - mu_o
+                    dy = q_new - mu_n
+                    wden = float(np.dot(w * dx, dx))
+                    wden_n = float(np.dot(w * dy, dy))
+                    wxy = float(np.dot(w * dx, dy))
+                else:
+                    wden = wden_n = wxy = math.nan
+
+                if (
+                    math.isfinite(wden)
+                    and math.isfinite(wden_n)
+                    and math.isfinite(wxy)
+                    and wden > 1e-12
+                    and wden_n > 1e-12
+                ):
+                    a_ols = wxy / wden
+                    shrink = eff_ranks / (eff_ranks + cfg.slope_ridge) if cfg.slope_ridge > 0.0 else 1.0
+                    a_cand = shrink * a_ols + (1.0 - shrink) * a_prior
+                    if math.isfinite(a_cand):
+                        a_fit = max(slope_lo, min(slope_hi, a_cand))
+                        b_fit, b_ok = _safe_intercept(mu_n, a_fit, mu_o)
+                        if not b_ok:
+                            used_fallback = True
+                            a_fit = a_prior
+                            b_fit, b_ok2 = _safe_intercept(mn, a_fit, mo)
+                            if not b_ok2:
+                                b_fit = b_prior
+                    else:
+                        used_fallback = True
+                        a_fit = a_prior
+                        b_fit, b_ok = _safe_intercept(mu_n, a_fit, mu_o)
+                        if not b_ok:
+                            b_fit = b_prior
+                else:
+                    used_fallback = True
+                    a_fit = a_prior
+                    ref_n = mu_n if math.isfinite(mu_n) else mn
+                    ref_o = mu_o if math.isfinite(mu_o) else mo
+                    b_fit, b_ok = _safe_intercept(ref_n, a_fit, ref_o)
+                    if not b_ok:
+                        b_fit = b_prior
         else:
             sd_o = float(np.std(q_old))
             sd_n = float(np.std(q_new))
-            if sd_o < 1e-9:
+            if not (math.isfinite(sd_o) and math.isfinite(sd_n)) or sd_o < 1e-9 or sd_n < 1e-9:
                 used_fallback = True
                 a_fit = a_prior
             else:
                 a_raw = sd_n / sd_o
                 shrink = eff_ranks / (eff_ranks + cfg.slope_ridge) if cfg.slope_ridge > 0.0 else 1.0
-                a_fit = max(slope_lo, min(slope_hi, shrink * a_raw + (1.0 - shrink) * a_prior))
-            b_fit = mn - a_fit * mo
+                a_cand = shrink * a_raw + (1.0 - shrink) * a_prior
+                if math.isfinite(a_cand):
+                    a_fit = max(slope_lo, min(slope_hi, a_cand))
+                else:
+                    used_fallback = True
+                    a_fit = a_prior
+            b_fit, b_ok = _safe_intercept(mn, a_fit, mo)
+            if not b_ok:
+                used_fallback = True
+                a_fit = a_prior
+                b_fit = b_prior
 
-    w_eff = 0.0
-    if (
-        prior_weight > 0.0
-        and prior_slope is not None
-        and prior_intercept is not None
-        and math.isfinite(prior_slope)
-        and math.isfinite(prior_intercept)
-    ):
-        w_eff = max(0.0, min(1.0, float(prior_weight)))
+    w_eff = w_prior_clamped
+    if w_eff > 0.0:
         a_out = (1.0 - w_eff) * a_fit + w_eff * a_prior
-        b_out = (1.0 - w_eff) * b_fit + w_eff * float(prior_intercept)
+        b_out = (1.0 - w_eff) * b_fit + w_eff * b_prior
+        if not (math.isfinite(a_out) and math.isfinite(b_out)):
+            a_out = a_prior
+            b_out = b_prior
+            used_fallback = True
     else:
         a_out = a_fit
         b_out = b_fit
@@ -428,6 +552,11 @@ def potas_align_and_merge(
     dedup_policy: DedupPolicy = "prefer_target",
 ) -> MergedTopKResult:
     """Align old-partition scores onto new-partition tail scale and return merged top-K."""
+    if dedup_policy not in VALID_DEDUP_POLICIES:
+        raise ValueError(
+            f"Unsupported dedup_policy={dedup_policy!r}; expected one of {sorted(VALID_DEDUP_POLICIES)}"
+        )
+    k_i = int(top_k)
     oi, os_clean = _sanitize_sorted_candidates(old_indices, old_scores, assume_sorted=assume_sorted)
     ni, ns_clean = _sanitize_sorted_candidates(new_indices, new_scores, assume_sorted=assume_sorted)
 
@@ -439,7 +568,7 @@ def potas_align_and_merge(
         [oi, ni],
         [os_aligned, ns_f32],
         [0, 1],
-        top_k=int(top_k),
+        top_k=k_i,
         target_tag=1,
         dedup_policy=dedup_policy,
     )
@@ -466,6 +595,11 @@ def potas_align_and_merge_multi(
     By default ``target_partition = -1`` selects the newest (last) partition as the target scale,
     and ``dedup_policy = "prefer_target"`` prefers ``target_partition`` on cross-shard duplicates.
     """
+    if dedup_policy not in VALID_DEDUP_POLICIES:
+        raise ValueError(
+            f"Unsupported dedup_policy={dedup_policy!r}; expected one of {sorted(VALID_DEDUP_POLICIES)}"
+        )
+    k_i = int(top_k)
     n_parts = len(partitions)
     if n_parts == 0:
         return MultiMergedTopKResult(
@@ -514,7 +648,7 @@ def potas_align_and_merge_multi(
         aligned_ids,
         aligned_scores,
         tags,
-        top_k=int(top_k),
+        top_k=k_i,
         target_tag=tgt,
         dedup_policy=dedup_policy,
     )
@@ -580,6 +714,12 @@ class PoTASCalibrator:
         dedup_policy: DedupPolicy = "prefer_target",
     ) -> MergedTopKResult:
         """Calibrate old scores using current query tail + running EMA prior, then merge top-K."""
+        # Validate arguments before reading or mutating EMA state so failed calls leave state untouched.
+        if dedup_policy not in VALID_DEDUP_POLICIES:
+            raise ValueError(
+                f"Unsupported dedup_policy={dedup_policy!r}; expected one of {sorted(VALID_DEDUP_POLICIES)}"
+            )
+        k_i = int(top_k)
         oi, os_clean = _sanitize_sorted_candidates(old_indices, old_scores, assume_sorted=assume_sorted)
         ni, ns_clean = _sanitize_sorted_candidates(new_indices, new_scores, assume_sorted=assume_sorted)
 
@@ -605,6 +745,9 @@ class PoTASCalibrator:
             w_eff = self.config.ema_weight * min(1.0, float(snap_seen) / float(self.config.ema_warmup_queries))
             a_use = (1.0 - w_eff) * raw_cal.slope + w_eff * snap_slope
             b_use = (1.0 - w_eff) * raw_cal.intercept + w_eff * snap_intercept
+            if not (math.isfinite(a_use) and math.isfinite(b_use)):
+                a_use = snap_slope
+                b_use = snap_intercept
             cal = TailCalibrationParams(
                 slope=float(a_use),
                 intercept=float(b_use),
@@ -643,7 +786,7 @@ class PoTASCalibrator:
             [oi, ni],
             [os_aligned, ns_f32],
             [0, 1],
-            top_k=int(top_k),
+            top_k=k_i,
             target_tag=1,
             dedup_policy=dedup_policy,
         )
