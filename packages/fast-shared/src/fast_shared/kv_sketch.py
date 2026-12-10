@@ -17,6 +17,7 @@ Production module in `fast_shared` implementing promoted Paper #3 / `fs-4ihr` ke
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 import math
@@ -101,6 +102,24 @@ def encode_ufp8_e4m4(x: np.ndarray) -> np.ndarray:
     return np.where(pick_hi, idx_hi, idx_lo).astype(np.uint8).reshape(np.asarray(x).shape)
 
 
+_METAL_ADDRSPACE_HELPERS: str = """
+inline const device ulong4* _as_u64x4(const device ulong* p) { return (const device ulong4*)p; }
+inline const constant ulong4* _as_u64x4(const constant ulong* p) { return (const constant ulong4*)p; }
+inline const device uint4* _as_u32x4(const device uint* p) { return (const device uint4*)p; }
+inline const constant uint4* _as_u32x4(const constant uint* p) { return (const constant uint4*)p; }
+inline const device half4* _as_f16x4(const device half* p) { return (const device half4*)p; }
+inline const constant half4* _as_f16x4(const constant half* p) { return (const constant half4*)p; }
+inline const device float2* _as_f32x2(const device float* p) { return (const device float2*)p; }
+inline const constant float2* _as_f32x2(const constant float* p) { return (const constant float2*)p; }
+inline const device float4* _as_f32x4(const device float* p) { return (const device float4*)p; }
+inline const constant float4* _as_f32x4(const constant float* p) { return (const constant float4*)p; }
+inline const device bfloat4* _as_bf4(const device bfloat* p) { return (const device bfloat4*)p; }
+inline const constant bfloat4* _as_bf4(const constant bfloat* p) { return (const constant bfloat4*)p; }
+inline const device vec<int8_t, 4>* _as_i8x4(const device int8_t* p) { return (const device vec<int8_t, 4>*)p; }
+inline const constant vec<int8_t, 4>* _as_i8x4(const constant int8_t* p) { return (const constant vec<int8_t, 4>*)p; }
+"""
+
+
 @lru_cache(maxsize=1)
 def metal_fp8_lut_header() -> str:
     def _fmt(name: str, arr: np.ndarray) -> str:
@@ -114,6 +133,7 @@ def metal_fp8_lut_header() -> str:
     return (
         "#include <metal_stdlib>\n"
         "using namespace metal;\n"
+        + _METAL_ADDRSPACE_HELPERS
         + _fmt("FP8_E4M3_LUT", FP8_E4M3_LUT)
         + "\n"
         + _fmt("UFP8_E4M4_LUT", UFP8_E4M4_LUT)
@@ -501,7 +521,7 @@ def _build_splitk_reduce_kernel(head_dim: int, num_splits: int):
     const uint q_h = threadgroup_position_in_grid.y;
     const uint d0 = lane * ELEMS;
 
-    const uint base_ml = q_h * NUM_SPLITS;
+    const size_t base_ml = size_t(q_h) * NUM_SPLITS;
     float m_all = -1e30f;
     #pragma unroll
     for (uint s = 0u; s < NUM_SPLITS; ++s) {{
@@ -528,14 +548,14 @@ def _build_splitk_reduce_kernel(head_dim: int, num_splits: int):
     for (uint s = 0u; s < NUM_SPLITS; ++s) {{
         float ws = w_s[s];
         if (ws == 0.0f) continue;
-        const size_t ob = size_t(base_ml + s) * HEAD_DIM + d0;
+        const size_t ob = (base_ml + s) * HEAD_DIM + d0;
         #pragma unroll
         for (uint i = 0u; i < ELEMS; ++i) {{
             acc[i] = metal::fma(o_part[ob + i], ws, acc[i]);
         }}
     }}
 
-    const uint out_b = q_h * HEAD_DIM + d0;
+    const size_t out_b = size_t(q_h) * HEAD_DIM + d0;
     #pragma unroll
     for (uint i = 0u; i < ELEMS; ++i) {{
         out[out_b + i] = bfloat(acc[i] * inv_l);
@@ -711,10 +731,30 @@ def sparse_gather_sdpa_4d_metal(
     *,
     layout: Literal["th", "ht"] = "th",
     slot_id: int = 0,
+    slot_ids: mx.array | Sequence[int] | None = None,
     num_splits: int = 4,
     scale: float | None = None,
+    k_prefix_bf16: mx.array | None = None,
+    v_prefix_bf16: mx.array | None = None,
 ) -> mx.array:
-    """Zero-copy 4D Split-K BF16 FlashDecoding (`[H_q, D]` bf16, `D in {128, 256, 512}`) with `-1` masked-index support."""
+    """Zero-copy 4D Split-K BF16 FlashDecoding (`[H_q, D]` or batched `[B, H_q, D]`, `D in {128, 256, 512}`)."""
+    if q_bf16.ndim == 3 or k_prefix_bf16 is not None:
+        q3 = q_bf16[None, ...] if q_bf16.ndim == 2 else q_bf16
+        s3 = survivors_i32[None, ...] if survivors_i32.ndim == 2 else survivors_i32
+        eff_slots = [int(slot_id)] if (slot_ids is None and q_bf16.ndim == 2) else slot_ids
+        out = sparse_gather_sdpa_4d_batched_metal(
+            q3,
+            k_4d_bf16,
+            v_4d_bf16,
+            s3,
+            layout=layout,
+            slot_ids=eff_slots,
+            num_splits=num_splits,
+            scale=scale,
+            k_prefix_bf16=k_prefix_bf16,
+            v_prefix_bf16=v_prefix_bf16,
+        )
+        return out[0] if q_bf16.ndim == 2 else out
     h_q, head_dim = int(q_bf16.shape[0]), int(q_bf16.shape[1])
     if head_dim == 512:
         eff_scale = (1.0 / math.sqrt(512.0)) if scale is None else float(scale)
@@ -1940,6 +1980,19 @@ def calibrate_causal_defl240(
             xc = (k_res_prefill[h] - mus[h][None, :]).astype(np.float32)
             qh = q_prefill[h * gqa : (h + 1) * gqa].reshape(-1, d)
             e0s[h] = solve_query_weighted_e0_star(qh, xc, mu_hint=e0s[h])
+    elif int(k_res_prefill.shape[1]) >= 2:
+        # Since c_pre already removes the NoPE mean, mus = mean(k_res) is ~0 in NoPE dims;
+        # deflate along the dominant PC1 residual cone axis (matching calibrate_causal_defl496).
+        cal_n = int(k_res_prefill.shape[1])
+        for h in range(h_kv):
+            xc = (k_res_prefill[h] - mus[h][None, :]).astype(np.float64)
+            cov = (xc.T @ xc) / float(cal_n)
+            evals, vecs = np.linalg.eigh(cov)
+            if float(evals[-1]) > 1e-12:
+                e0 = vecs[:, -1].astype(np.float32)
+                if float(np.dot(e0, e0s[h])) < 0.0:
+                    e0 = -e0
+                e0s[h] = e0
 
     r_eff = np.empty((h_kv, 240, 256), dtype=np.float32)
     s_heads = np.empty((h_kv,), dtype=np.float32)
@@ -2227,7 +2280,7 @@ def _build_q_prep_defl240_shift_kernel(gqa_ratio: int, profile: RoPEProfile, pre
 
     float rq_val = 0.0f;
     if (tid < 240u) {{
-        const device half* r_row = r_eff_f16 + (size_t(kv_h) * 240u + tid) * 256u;
+        auto r_row = r_eff_f16 + (size_t(kv_h) * 240u + tid) * 256u;
         float acc = 0.0f;
         #pragma unroll
         for (uint j = 0; j < 256u; j += 4u) {{
@@ -2450,7 +2503,7 @@ def _build_defl240_hist11_stage1_kernel(
     const bool valid = (t < out_len);
     ulong4 k = ulong4(0ULL);
     if (valid) {{
-        k = *(const device ulong4*)(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
+        k = *_as_u64x4(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
     }}
 
     const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
@@ -2466,7 +2519,8 @@ def _build_defl240_hist11_stage1_kernel(
     float {car_var}[GQA];
     #pragma unroll
     for (uint g = 0; g < GQA; ++g) {{
-        float2 ab = is_lo ? ((const device float2*)(q_ab + (kv_h * GQA + g) * 64u))[lane] : float2(0.0f);
+        auto q_ab_g = _as_f32x2(q_ab + size_t(kv_h * GQA + g) * 64u);
+        float2 ab = is_lo ? q_ab_g[lane] : float2(0.0f);
         float t0 = is_lo ? metal::fma(ab.x, c_base_mine,  ab.y * s_base_mine) : 0.0f;
         float t1 = is_lo ? metal::fma(ab.y, c_base_mine, -ab.x * s_base_mine) : 0.0f;
         float c0 = simd_sum(t0);
@@ -2482,7 +2536,7 @@ def _build_defl240_hist11_stage1_kernel(
     else:
         body = f"""
     threadgroup float2 q_ab_sh[GQA * 32u];
-    const device float2* q_ab_v2 = (const device float2*)(q_ab + kv_h * GQA * 64u);
+    auto q_ab_v2 = _as_f32x2(q_ab + size_t(kv_h) * GQA * 64u);
     for (uint i = tid; i < GQA * 32u; i += 256u) q_ab_sh[i] = q_ab_v2[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2493,7 +2547,7 @@ def _build_defl240_hist11_stage1_kernel(
     #pragma unroll
     for (uint g = 0; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 3u];
     if (valid) {{
-        k = *(const device ulong4*)(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
+        k = *_as_u64x4(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
         const ulong pos_u = ulong(positions[t]);
         for (uint p = 0; p < 32u; ++p) {{
             int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
@@ -2537,7 +2591,7 @@ def _build_hist11_compact_split_kernel():
     const uint n_local = uint(cfg[4]);
     const uint total_k = n_sinks + k_mid + n_local;
 
-    const device uint* h_row = hist + size_t(kv_h) * 2048u;
+    auto h_row = hist + size_t(kv_h) * 2048u;
     uint c_loc[8];
     uint my_sum = 0u;
     #pragma unroll
@@ -2612,10 +2666,9 @@ def _build_hist11_compact_split_kernel():
     }}
 
     const uint t_base = tg_id * 1024u + tid * 4u;
-    const device ushort* ord_row = kv_ord16 + size_t(kv_h) * L;
+    auto ord_row = kv_ord16 + size_t(kv_h) * L;
     if (t_base + 4u <= L) {{
-        ushort4 v4 = *(const device ushort4*)(ord_row + t_base);
-        ushort vs[4] = {{v4.x, v4.y, v4.z, v4.w}};
+        ushort vs[4] = {{ord_row[t_base], ord_row[t_base + 1u], ord_row[t_base + 2u], ord_row[t_base + 3u]}};
         #pragma unroll
         for (uint j = 0; j < 4u; ++j) {{
             uint b = uint(vs[j] >> 5);
@@ -2647,7 +2700,7 @@ def _build_hist11_compact_split_kernel():
     uint n_sc = atomic_load_explicit(&tg_strict_cnt, memory_order_relaxed);
     uint n_bc = atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed);
     if (tid == 0u) {{
-        device atomic_uint* cnt_a = (device atomic_uint*)(counters + kv_h * 2u);
+        device atomic_uint* cnt_a = (device atomic_uint*)(counters + size_t(kv_h) * 2u);
         g_strict_base = (n_sc > 0u) ? atomic_fetch_add_explicit(&cnt_a[0], n_sc, memory_order_relaxed) : 0u;
         g_bnd_base    = (n_bc > 0u) ? atomic_fetch_add_explicit(&cnt_a[1], n_bc, memory_order_relaxed) : 0u;
     }}
@@ -2690,10 +2743,11 @@ def _build_hist11_bnd_finalize_kernel():
     const uint total_k = survivors_in_shape[1];
     const size_t surv_base = size_t(kv_h) * total_k;
 
-    const uint n_strict = bnd_meta[kv_h * 4u + 0u];
-    const uint need_bnd = bnd_meta[kv_h * 4u + 1u];
-    const uint n_bnd    = bnd_meta[kv_h * 4u + 2u];
-    const uint n_sinks  = bnd_meta[kv_h * 4u + 3u];
+    const size_t bm_base = size_t(kv_h) * 4u;
+    const uint n_strict = bnd_meta[bm_base + 0u];
+    const uint need_bnd = bnd_meta[bm_base + 1u];
+    const uint n_bnd    = bnd_meta[bm_base + 2u];
+    const uint n_sinks  = bnd_meta[bm_base + 3u];
 
     for (uint i = tid; i < total_k; i += 256u) {{
         survivors_out[surv_base + i] = survivors_in[surv_base + i];
@@ -2866,7 +2920,7 @@ constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
 
     float rq_val = 0.0f;
     if (tid < 127u) {{
-        const device half* r_row = r_eff_f16 + (size_t(kv_h) * 127u + tid) * 128u;
+        auto r_row = r_eff_f16 + (size_t(kv_h) * 127u + tid) * 128u;
         float acc = 0.0f;
         #pragma unroll
         for (uint j = 0; j < 128u; j += 4u) {{
@@ -3036,7 +3090,7 @@ constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
     ulong4 k = ulong4(0ULL);
     const bool valid = (t < out_len);
     if (valid) {{
-        k = *(const device ulong4*)(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
+        k = *_as_u64x4(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
     }}
 
     const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
@@ -3109,13 +3163,13 @@ constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
     else:
         body = f"""
     threadgroup float2 q_ab_sh[GQA * 64u];
-    const device float2* q_ab_v2 = (const device float2*)(q_ab + kv_h * GQA * 128u);
+    auto q_ab_v2 = _as_f32x2(q_ab + size_t(kv_h) * GQA * 128u);
     for (uint i = tid; i < GQA * 64u; i += 256u) q_ab_sh[i] = q_ab_v2[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint t = thread_position_in_grid.x;
     if (t >= out_len) return;
-    const ulong4 k = *(const device ulong4*)(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
+    const ulong4 k = *_as_u64x4(keys_u64 + (size_t(kv_h) * L_stride + (start_idx + t)) * 4u);
     const ulong pos_u = ulong(positions[t]);
     float car_fin[GQA];
     #pragma unroll
@@ -3179,14 +3233,3117 @@ def score_composed_defl128_llama64_metal(
 
 
 # ---------------------------------------------------------------------------
+# 6B. `fs-qmbh`: Batched `B >= 1` 4D Sketch Kernels, Inline 32-Pair RoPE
+#     Fusion, Split Shared-Prefix / Per-Slot Suffix Hist11, & Stage-2 Gather
+# ---------------------------------------------------------------------------
+
+_METAL_FP8_ENCODE_HELPERS: str = """
+static inline uint encode_fp8_e4m3_metal(float xf) {
+    uint neg = (xf < 0.0f) ? 0x80u : 0u;
+    float ax = metal::min(metal::abs(xf), 448.0f);
+    uint code = 0u;
+    if (ax < 0.015625f) {
+        int q_sub = clamp(int(metal::rint(ax * 512.0f)), 0, 8);
+        code = uint(q_sub);
+    } else {
+        int exp_u = clamp(int(metal::floor(metal::log2(ax))), -6, 8);
+        float pow2 = metal::exp2(float(exp_u));
+        int mant = int(metal::rint((ax / pow2 - 1.0f) * 8.0f));
+        if (mant >= 8) { mant = 0; exp_u += 1; }
+        if (exp_u > 8 || (exp_u == 8 && mant >= 7)) { exp_u = 8; mant = 6; }
+        code = (uint(exp_u + 7) << 3) | uint(mant);
+    }
+    return (code == 0u) ? 0u : (neg | code);
+}
+
+static inline uint encode_ufp8_e4m4_metal(float xf) {
+    if (xf < 1e-6f) return 0u;
+    float ax = metal::clamp(xf, 0.0f, 496.0f);
+    if (ax < 0.015625f) {
+        int q_sub = clamp(int(metal::rint(ax * 1024.0f)), 0, 16);
+        return uint(q_sub);
+    }
+    int exp_u = clamp(int(metal::floor(metal::log2(ax))), -6, 8);
+    float pow2 = metal::exp2(float(exp_u));
+    int mant = int(metal::rint((ax / pow2 - 1.0f) * 16.0f));
+    if (mant >= 16) { mant = 0; exp_u += 1; }
+    if (exp_u > 8) { exp_u = 8; mant = 15; }
+    return (uint(exp_u + 7) << 4) | uint(mant);
+}
+"""
+
+
+def pad_r_base_f16(r_base_np: np.ndarray) -> mx.array:
+    """Zero-pad column 0 of `[H_kv, M, D-1]` Haar matrix to `[H_kv, M, D]` FP16 for O(1) Householder fusion."""
+    h_kv, m_bits, sub_d = r_base_np.shape
+    padded = np.zeros((h_kv, m_bits, sub_d + 1), dtype=np.float16)
+    padded[:, :, 1:] = r_base_np.astype(np.float16)
+    return mx.array(padded, dtype=mx.float16)
+
+
+def precompute_rope_cs_mx(
+    positions: mx.array | np.ndarray | Sequence[int],
+    *,
+    profile: RoPEProfile = ROPE_QWEN35_D256,
+) -> mx.array:
+    """Compute reference `[..., 2 * n_pairs]` FP32 `[cos(pos*w), sin(pos*w)]` table on CPU in FP64."""
+    pos_np = np.asarray(positions, dtype=np.float64)
+    inv_f64 = profile.inv_freq_f64()
+    ang = pos_np[..., None] * inv_f64
+    cs = np.concatenate([np.cos(ang), np.sin(ang)], axis=-1).astype(np.float32)
+    return mx.array(cs, dtype=mx.float32)  # guard: allow-fp32
+
+
+def calibrate_causal_defl128(
+    k_pre_prefill: np.ndarray,
+    k_res_prefill: np.ndarray,
+    *,
+    r_base: np.ndarray,
+    q_prefill: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Causal prefill-only calibration for `KeySketchDeflated32B` (`D=128`, `32 B/key`)."""
+    h_kv, _, d = k_res_prefill.shape
+    if d != 128:
+        raise ValueError(f"Expected D=128, got {d}")
+    c_pre = k_pre_prefill.mean(axis=1).astype(np.float32)
+    mus = k_res_prefill.mean(axis=1).astype(np.float32)
+    mu_norms = np.linalg.norm(mus, axis=1, keepdims=True)
+    e0s = np.where(mu_norms > 1e-8, mus / np.maximum(mu_norms, 1e-8), 0.0).astype(np.float32)
+    for h in range(h_kv):
+        if float(mu_norms[h, 0]) <= 1e-8:
+            e0s[h, 0] = 1.0
+
+    if q_prefill is not None:
+        h_q = int(q_prefill.shape[0])
+        gqa = max(1, h_q // h_kv)
+        for h in range(h_kv):
+            xc = (k_res_prefill[h] - mus[h][None, :]).astype(np.float32)
+            qh = q_prefill[h * gqa : (h + 1) * gqa].reshape(-1, d)
+            e0s[h] = solve_query_weighted_e0_star(qh, xc, mu_hint=e0s[h])
+    elif int(k_res_prefill.shape[1]) >= 2:
+        cal_n = int(k_res_prefill.shape[1])
+        for h in range(h_kv):
+            xc = (k_res_prefill[h] - mus[h][None, :]).astype(np.float64)
+            cov = (xc.T @ xc) / float(cal_n)
+            evals, vecs = np.linalg.eigh(cov)
+            if float(evals[-1]) > 1e-12:
+                e0 = vecs[:, -1].astype(np.float32)
+                if float(np.dot(e0, e0s[h])) < 0.0:
+                    e0 = -e0
+                e0s[h] = e0
+
+    r_eff = np.empty((h_kv, 127, 128), dtype=np.float32)
+    s_heads = np.empty((h_kv,), dtype=np.float32)
+    sqrt_127 = math.sqrt(127.0)
+    for h in range(h_kv):
+        p_orth = make_householder_basis(e0s[h])
+        r_eff[h] = (r_base[h] @ p_orth).astype(np.float32)
+        xc = (k_res_prefill[h] - mus[h][None, :]).astype(np.float32)
+        a_abs = np.abs(xc @ e0s[h])
+        y = xc @ r_eff[h].T
+        y_n = np.linalg.norm(y, axis=1)
+        y_u = y / np.maximum(y_n, 1e-8)[:, None]
+        s0_b = y >= 0.0
+        s0 = np.where(s0_b, 1.0, -1.0).astype(np.float32)
+        mag_b = (np.abs(y_u[:, :112]) * sqrt_127) >= T_LM_D128
+        s1_b = s0_b[:, :112] ^ (~mag_b)
+        s1 = np.where(s1_b, 1.0, -1.0).astype(np.float32)
+        cm = np.empty_like(y)
+        cm[:, :112] = (LAM0_D128 * s0[:, :112] + LAM1_D128 * s1) / sqrt_127
+        cm[:, 112:] = (MU1_D128 * s0[:, 112:]) / sqrt_127
+        denom = np.sum(cm * y, axis=1)
+        w_ex = np.where((y_n > 1e-6) & (denom > 1e-6), (y_n * y_n) / np.maximum(denom, 1e-8), 0.0)
+        peak = max(float(np.max(a_abs)), float(np.max(w_ex)), 1e-3)
+        s_heads[h] = np.float32(peak / 64.0)
+
+    return {
+        "c_pre": c_pre,
+        "mus": mus,
+        "e0s": e0s,
+        "r_eff": r_eff,
+        "s_heads": s_heads,
+    }
+
+
+def encode_keys_defl128_32b_np(
+    k_res_post: np.ndarray,
+    mus: np.ndarray,
+    e0s: np.ndarray,
+    r_eff: np.ndarray,
+    s_heads: np.ndarray,
+) -> np.ndarray:
+    """Pack `[H_kv, T, 128]` post-RoPE residual keys into exact `32 B/key` (`[H_kv, T, 4]` uint64)."""
+    h_kv, t_len, d = k_res_post.shape
+    if d != 128:
+        raise ValueError(f"Expected D=128, got {d}")
+    if t_len == 0:
+        return np.zeros((h_kv, 0, 4), dtype=np.uint64)
+    sqrt_127 = math.sqrt(127.0)
+    xc = (k_res_post - mus[:, None, :]).astype(np.float32)
+    a_exact = np.einsum("htd,hd->ht", xc, e0s)
+    y = np.einsum("htd,hmd->htm", xc, r_eff)
+    y_norm2 = np.sum(y * y, axis=-1)
+    y_norm = np.sqrt(y_norm2)
+    y_u = y / np.maximum(y_norm, 1e-8)[:, :, None]
+    valid = y_norm > 1e-6
+
+    s0_b = (y >= 0.0) & valid[:, :, None]
+    s0 = np.where(s0_b, 1.0, -1.0).astype(np.float32)
+    mag_b = (np.abs(y_u[:, :, :112]) * sqrt_127) >= T_LM_D128
+    s1_b = (s0_b[:, :, :112] ^ (~mag_b)) & valid[:, :, None]
+    s1 = np.where(s1_b, 1.0, -1.0).astype(np.float32)
+
+    cm = np.empty_like(y)
+    cm[:, :, :112] = (LAM0_D128 * s0[:, :, :112] + LAM1_D128 * s1) / sqrt_127
+    cm[:, :, 112:] = (MU1_D128 * s0[:, :, 112:]) / sqrt_127
+    denom = np.sum(cm * y, axis=-1)
+    w_exact = np.where(
+        valid & (denom > 1e-6),
+        y_norm2 / np.maximum(denom, 1e-8),
+        0.0,
+    ).astype(np.float32)
+
+    sh = s_heads[:, None]
+    s0_u64 = s0_b.astype(np.uint64)
+    s1_u64 = s1_b.astype(np.uint64)
+    out = np.zeros((h_kv, t_len, 4), dtype=np.uint64)
+    shifts64 = np.arange(64, dtype=np.uint64)[None, None, :]
+    shifts63 = np.arange(63, dtype=np.uint64)[None, None, :]
+    shifts48 = np.arange(48, dtype=np.uint64)[None, None, :]
+    out[:, :, 0] = np.sum(s0_u64[:, :, 0:64] << shifts64, axis=-1, dtype=np.uint64)
+    out[:, :, 1] = np.sum(s0_u64[:, :, 64:127] << shifts63, axis=-1, dtype=np.uint64)
+    out[:, :, 2] = np.sum(s1_u64[:, :, 0:64] << shifts64, axis=-1, dtype=np.uint64)
+    k3_bits = np.sum(s1_u64[:, :, 64:112] << shifts48, axis=-1, dtype=np.uint64)
+
+    a_u8 = encode_fp8_e4m3(a_exact / sh).astype(np.uint64)
+    w_u8 = encode_ufp8_e4m4(w_exact / sh).astype(np.uint64)
+    out[:, :, 3] = k3_bits | (a_u8 << np.uint64(48)) | (w_u8 << np.uint64(56))
+    return out
+
+
+@lru_cache(maxsize=16)
+def _build_encode_keys_defl240_batched_gpu_kernel(profile: RoPEProfile = ROPE_QWEN35_D256):
+    """Batched 4D `[B_act, H_kv, T, 256]` Defl240-Q4-32B GPU encoder using O(1) rank-1 Householder `r_base_pad_f16`."""
+    n_pairs = profile.n_pairs
+    header = (
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        + _METAL_ADDRSPACE_HELPERS
+        + _metal_rope_const_header(profile, pos_stride=1, p_split=0)
+        + _METAL_FP8_ENCODE_HELPERS
+        + f"constant constexpr float PROJ_UNBIAS_SQRT240 = {(255.0 / 240.0) * math.sqrt(240.0):.10f}f;\n"
+    )
+    source = f"""
+    constexpr uint N_PAIRS = {n_pairs}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint t = threadgroup_position_in_grid.y;
+    const uint bh = threadgroup_position_in_grid.z;
+    const uint H_KV = uint(K_shape[1]);
+    const uint t_len = uint(K_shape[2]);
+    const uint bi = bh / H_KV;
+    const uint kv_h = bh % H_KV;
+    const uint slot = uint(slot_ids[bi]);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float c_rot_sh[256];
+    threadgroup float kc_sh[256];
+    threadgroup uint s_sh[256];
+    threadgroup float sg_a[8];
+    threadgroup float sg_n2[8];
+    threadgroup float sg_l1[8];
+    threadgroup float sh_a_exact;
+    threadgroup float sh_alpha;
+
+    const ulong pos_u = ulong(positions[size_t(bi) * t_len + t]);
+    const size_t sh_head = size_t(slot) * H_KV + kv_h;
+    const size_t h_base = sh_head * 256u;
+    if (tid < N_PAIRS) {{
+        int ph_i = int((pos_u * ROPE_W_U64[tid]) >> 32);
+        float c_p;
+        float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
+        float ca = c_pre[h_base + tid];
+        float cb = c_pre[h_base + tid + N_PAIRS];
+        c_rot_sh[tid]           = metal::fma(ca, c_p, -cb * s_p);
+        c_rot_sh[tid + N_PAIRS] = metal::fma(cb, c_p,  ca * s_p);
+    }} else if (tid >= 2u * N_PAIRS) {{
+        c_rot_sh[tid] = c_pre[h_base + tid];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float kc = (float(K[(size_t(bh) * t_len + t) * 256u + tid]) - c_rot_sh[tid]) - mus[h_base + tid];
+    float e0_v = e0s[h_base + tid];
+    kc_sh[tid] = kc;
+    float p_a = simd_sum(kc * e0_v);
+    if (lane == 0u) sg_a[sg] = p_a;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {{
+        float a_ex = sg_a[0] + sg_a[1] + sg_a[2] + sg_a[3]
+                   + sg_a[4] + sg_a[5] + sg_a[6] + sg_a[7];
+        float e0_0 = e0s[h_base];
+        float t0 = (e0_0 >= 0.0f) ? -1.0f : 1.0f;
+        sh_a_exact = a_ex;
+        sh_alpha = (a_ex - t0 * kc_sh[0]) / (1.0f + metal::abs(e0_0));
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    kc_sh[tid] = (tid == 0u) ? 0.0f : metal::fma(-sh_alpha, e0_v, kc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float y = 0.0f;
+    if (tid < 240u) {{
+        const size_t r_base = (size_t(kv_h) * 240u + tid) * 256u;
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 256u; j += 4u) {{
+            half4 rv = *_as_f16x4(r_base_pad_f16 + r_base + j);
+            acc = metal::fma(float(rv.x), kc_sh[j + 0u], acc);
+            acc = metal::fma(float(rv.y), kc_sh[j + 1u], acc);
+            acc = metal::fma(float(rv.z), kc_sh[j + 2u], acc);
+            acc = metal::fma(float(rv.w), kc_sh[j + 3u], acc);
+        }}
+        y = acc;
+    }}
+    float p_n2 = simd_sum(y * y);
+    float p_l1 = simd_sum(metal::abs(y));
+    if (lane == 0u) {{
+        sg_n2[sg] = p_n2;
+        sg_l1[sg] = p_l1;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float y_norm2 = sg_n2[0] + sg_n2[1] + sg_n2[2] + sg_n2[3]
+                  + sg_n2[4] + sg_n2[5] + sg_n2[6] + sg_n2[7];
+    float y_l1    = sg_l1[0] + sg_l1[1] + sg_l1[2] + sg_l1[3]
+                  + sg_l1[4] + sg_l1[5] + sg_l1[6] + sg_l1[7];
+    bool valid = (y_norm2 > 1e-12f);
+    s_sh[tid] = ((tid < 240u) && valid && (y >= 0.0f)) ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 4u) {{
+        float a_exact = sh_a_exact;
+        float w_ex = (valid && y_l1 > 1e-6f)
+            ? (PROJ_UNBIAS_SQRT240 * y_norm2 / metal::max(y_l1, 1e-8f))
+            : 0.0f;
+        float sh = s_heads[sh_head];
+        ulong a_u8 = ulong(encode_fp8_e4m3_metal(a_exact / sh));
+        ulong w_u8 = ulong(encode_ufp8_e4m4_metal(w_ex / sh));
+        ulong word = 0ULL;
+        if (tid < 3u) {{
+            uint base = tid * 64u;
+            for (uint i = 0u; i < 64u; ++i) word |= (ulong(s_sh[base + i]) << i);
+        }} else {{
+            for (uint i = 0u; i < 48u; ++i) word |= (ulong(s_sh[192u + i]) << i);
+            word |= (a_u8 << 48) | (w_u8 << 56);
+        }}
+        out_u64[(size_t(bh) * t_len + t) * 4u + tid] = word;
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_encode_keys_defl240_batched_{profile.name}_gpu",
+        input_names=["K", "positions", "slot_ids", "c_pre", "mus", "e0s", "s_heads", "r_base_pad_f16"],
+        output_names=["out_u64"],
+        header=header,
+        source=source,
+    )
+
+
+def encode_keys_defl240_32b_batched_gpu(
+    k_post_4d: mx.array,
+    positions_2d_u32: mx.array,
+    slot_ids_u32: mx.array,
+    c_pre_f32: mx.array,
+    mus_f32: mx.array,
+    e0s_f32: mx.array,
+    s_heads_f32: mx.array,
+    r_base_pad_f16: mx.array,
+    *,
+    profile: RoPEProfile = ROPE_QWEN35_D256,
+) -> mx.array:
+    """Zero-CPU-sync batched 4D Metal GPU packer `[B_act, H_kv, T, 256]` -> `[B_act, H_kv, T, 4]` uint64."""
+    k_c = mx.contiguous(k_post_4d)
+    b_act, h_kv, t_len = int(k_c.shape[0]), int(k_c.shape[1]), int(k_c.shape[2])
+    if b_act == 0 or t_len == 0:
+        return mx.zeros((b_act, h_kv, t_len, 4), dtype=mx.uint64)
+    pos_c = mx.contiguous(positions_2d_u32.astype(mx.uint32))
+    slots_c = mx.contiguous(slot_ids_u32.astype(mx.uint32))
+    (out_u64,) = _build_encode_keys_defl240_batched_gpu_kernel(profile)(
+        inputs=[k_c, pos_c, slots_c, c_pre_f32, mus_f32, e0s_f32, s_heads_f32, r_base_pad_f16],
+        output_shapes=[(b_act, h_kv, t_len, 4)],
+        output_dtypes=[mx.uint64],
+        grid=(256, t_len, b_act * h_kv),
+        threadgroup=(256, 1, 1),
+    )
+    return out_u64
+
+
+@lru_cache(maxsize=16)
+def _build_encode_keys_defl128_batched_gpu_kernel(profile: RoPEProfile = ROPE_LLAMA31_D128):
+    """Batched 4D `[B_act, H_kv, T, 128]` `KeySketchDeflated32B` GPU encoder using O(1) Householder `r_base_pad_f16`."""
+    n_pairs = profile.n_pairs
+    header = (
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        + _METAL_ADDRSPACE_HELPERS
+        + _metal_rope_const_header(profile, pos_stride=1, p_split=0)
+        + _METAL_FP8_ENCODE_HELPERS
+        + f"constant constexpr float T_LM = {T_LM_D128:.10f}f;\n"
+        + f"constant constexpr float LAM0 = {LAM0_D128:.10f}f;\n"
+        + f"constant constexpr float LAM1 = {LAM1_D128:.10f}f;\n"
+        + f"constant constexpr float MU1  = {MU1_D128:.10f}f;\n"
+        + f"constant constexpr float SQRT_127 = {math.sqrt(127.0):.10f}f;\n"
+        + f"constant constexpr float INV_SQRT_127 = {1.0 / math.sqrt(127.0):.10f}f;\n"
+    )
+    source = f"""
+    constexpr uint N_PAIRS = {n_pairs}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint t = threadgroup_position_in_grid.y;
+    const uint bh = threadgroup_position_in_grid.z;
+    const uint H_KV = uint(K_shape[1]);
+    const uint t_len = uint(K_shape[2]);
+    const uint bi = bh / H_KV;
+    const uint kv_h = bh % H_KV;
+    const uint slot = uint(slot_ids[bi]);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float c_rot_sh[128];
+    threadgroup float kc_sh[128];
+    threadgroup uint s0_sh[128];
+    threadgroup uint s1_sh[128];
+    threadgroup float sg_a[4];
+    threadgroup float sg_n2[4];
+    threadgroup float sg_den[4];
+    threadgroup float sh_a_exact;
+    threadgroup float sh_alpha;
+
+    const ulong pos_u = ulong(positions[size_t(bi) * t_len + t]);
+    const size_t sh_head = size_t(slot) * H_KV + kv_h;
+    const size_t h_base = sh_head * 128u;
+    if (tid < N_PAIRS) {{
+        int ph_i = int((pos_u * ROPE_W_U64[tid]) >> 32);
+        float c_p;
+        float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
+        float ca = c_pre[h_base + tid];
+        float cb = c_pre[h_base + tid + N_PAIRS];
+        c_rot_sh[tid]           = metal::fma(ca, c_p, -cb * s_p);
+        c_rot_sh[tid + N_PAIRS] = metal::fma(cb, c_p,  ca * s_p);
+    }} else if (tid >= 2u * N_PAIRS) {{
+        c_rot_sh[tid] = c_pre[h_base + tid];
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float kc = (float(K[(size_t(bh) * t_len + t) * 128u + tid]) - c_rot_sh[tid]) - mus[h_base + tid];
+    float e0_v = e0s[h_base + tid];
+    kc_sh[tid] = kc;
+    float p_a = simd_sum(kc * e0_v);
+    if (lane == 0u) sg_a[sg] = p_a;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {{
+        float a_ex = sg_a[0] + sg_a[1] + sg_a[2] + sg_a[3];
+        float e0_0 = e0s[h_base];
+        float t0 = (e0_0 >= 0.0f) ? -1.0f : 1.0f;
+        sh_a_exact = a_ex;
+        sh_alpha = (a_ex - t0 * kc_sh[0]) / (1.0f + metal::abs(e0_0));
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    kc_sh[tid] = (tid == 0u) ? 0.0f : metal::fma(-sh_alpha, e0_v, kc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float y = 0.0f;
+    if (tid < 127u) {{
+        const size_t r_base = (size_t(kv_h) * 127u + tid) * 128u;
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 128u; j += 4u) {{
+            half4 rv = *_as_f16x4(r_base_pad_f16 + r_base + j);
+            acc = metal::fma(float(rv.x), kc_sh[j + 0u], acc);
+            acc = metal::fma(float(rv.y), kc_sh[j + 1u], acc);
+            acc = metal::fma(float(rv.z), kc_sh[j + 2u], acc);
+            acc = metal::fma(float(rv.w), kc_sh[j + 3u], acc);
+        }}
+        y = acc;
+    }}
+    float p_n2 = simd_sum(y * y);
+    if (lane == 0u) sg_n2[sg] = p_n2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float y_norm2 = sg_n2[0] + sg_n2[1] + sg_n2[2] + sg_n2[3];
+    float y_norm = metal::sqrt(y_norm2);
+    bool valid = (y_norm > 1e-6f);
+    float inv_yn = valid ? (1.0f / y_norm) : 0.0f;
+    bool s0_b = (tid < 127u) && valid && (y >= 0.0f);
+    bool mag_b = (tid < 112u) && valid && (metal::abs(y) * inv_yn * SQRT_127 >= T_LM);
+    bool s1_b = (tid < 112u) && valid && (s0_b ^ (!mag_b));
+
+    float cm_i = 0.0f;
+    if (valid && tid < 112u) {{
+        cm_i = (LAM0 * (s0_b ? 1.0f : -1.0f) + LAM1 * (s1_b ? 1.0f : -1.0f)) * INV_SQRT_127;
+    }} else if (valid && tid < 127u) {{
+        cm_i = (MU1 * (s0_b ? 1.0f : -1.0f)) * INV_SQRT_127;
+    }}
+    float p_den = simd_sum(cm_i * y);
+    if (lane == 0u) sg_den[sg] = p_den;
+    s0_sh[tid] = s0_b ? 1u : 0u;
+    s1_sh[tid] = s1_b ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 4u) {{
+        float denom = sg_den[0] + sg_den[1] + sg_den[2] + sg_den[3];
+        float a_exact = sh_a_exact;
+        float w_ex = (valid && denom > 1e-6f) ? (y_norm2 / metal::max(denom, 1e-8f)) : 0.0f;
+        float sh = s_heads[sh_head];
+        ulong a_u8 = ulong(encode_fp8_e4m3_metal(a_exact / sh));
+        ulong w_u8 = ulong(encode_ufp8_e4m4_metal(w_ex / sh));
+        ulong word = 0ULL;
+        if (tid == 0u) {{
+            for (uint i = 0u; i < 64u; ++i) word |= (ulong(s0_sh[i]) << i);
+        }} else if (tid == 1u) {{
+            for (uint i = 0u; i < 63u; ++i) word |= (ulong(s0_sh[64u + i]) << i);
+        }} else if (tid == 2u) {{
+            for (uint i = 0u; i < 64u; ++i) word |= (ulong(s1_sh[i]) << i);
+        }} else {{
+            for (uint i = 0u; i < 48u; ++i) word |= (ulong(s1_sh[64u + i]) << i);
+            word |= (a_u8 << 48) | (w_u8 << 56);
+        }}
+        out_u64[(size_t(bh) * t_len + t) * 4u + tid] = word;
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_encode_keys_defl128_batched_{profile.name}_gpu",
+        input_names=["K", "positions", "slot_ids", "c_pre", "mus", "e0s", "s_heads", "r_base_pad_f16"],
+        output_names=["out_u64"],
+        header=header,
+        source=source,
+    )
+
+
+def encode_keys_defl128_32b_batched_gpu(
+    k_post_4d: mx.array,
+    positions_2d_u32: mx.array,
+    slot_ids_u32: mx.array,
+    c_pre_f32: mx.array,
+    mus_f32: mx.array,
+    e0s_f32: mx.array,
+    s_heads_f32: mx.array,
+    r_base_pad_f16: mx.array,
+    *,
+    profile: RoPEProfile = ROPE_LLAMA31_D128,
+) -> mx.array:
+    """Zero-CPU-sync batched 4D Metal GPU packer `[B_act, H_kv, T, 128]` -> `[B_act, H_kv, T, 4]` uint64."""
+    k_c = mx.contiguous(k_post_4d)
+    b_act, h_kv, t_len = int(k_c.shape[0]), int(k_c.shape[1]), int(k_c.shape[2])
+    if b_act == 0 or t_len == 0:
+        return mx.zeros((b_act, h_kv, t_len, 4), dtype=mx.uint64)
+    pos_c = mx.contiguous(positions_2d_u32.astype(mx.uint32))
+    slots_c = mx.contiguous(slot_ids_u32.astype(mx.uint32))
+    (out_u64,) = _build_encode_keys_defl128_batched_gpu_kernel(profile)(
+        inputs=[k_c, pos_c, slots_c, c_pre_f32, mus_f32, e0s_f32, s_heads_f32, r_base_pad_f16],
+        output_shapes=[(b_act, h_kv, t_len, 4)],
+        output_dtypes=[mx.uint64],
+        grid=(128, t_len, b_act * h_kv),
+        threadgroup=(128, 1, 1),
+    )
+    return out_u64
+
+
+@lru_cache(maxsize=32)
+def _build_q_prep_defl240_batched_kernel(
+    gqa_ratio: int,
+    profile: RoPEProfile = ROPE_QWEN35_D256,
+    prefill_len: int = 2048,
+    has_ref_mu: bool = False,
+):
+    """Batched `[B_act, H_q, 256]` query prep with O(1) Householder reflection and optional shared-prefix `ref_mu`."""
+    header = (
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        + _METAL_ADDRSPACE_HELPERS
+        + f"constant constexpr float INV_SQRT_M = {1.0 / math.sqrt(240.0):.10f}f;\n"
+        + _metal_rope_const_header(profile, pos_stride=1, p_split=0, prefill_len=prefill_len)
+    )
+    in_names = ["Q", "slot_ids", "mus", "e0s", "s_heads", "r_base_pad_f16", "c_pre"]
+    if has_ref_mu:
+        in_names.append("ref_mu")
+        ref_mu_decl = """
+    float p_ref = simd_sum(qv * float(ref_mu[size_t(kv_h) * 256u + tid]));
+    threadgroup float sg_ref[8];
+    if (lane == 0u) sg_ref[sg] = p_ref;
+        """
+        ref_mu_sum = """
+    float q_ref = 0.0f;
+    #pragma unroll
+    for (uint s = 0u; s < 8u; ++s) q_ref += sg_ref[s];
+        """
+        hist_shift_expr = "(q_mu + q_nope) - q_ref"
+    else:
+        ref_mu_decl = ""
+        ref_mu_sum = ""
+        hist_shift_expr = "-sh_mean_car_rot"
+
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row_q = threadgroup_position_in_grid.y;
+    const uint H_Q = uint(Q_shape[1]);
+    const uint H_KV = H_Q / GQA;
+    const uint bi = row_q / H_Q;
+    const uint q_h = row_q % H_Q;
+    const uint kv_h = q_h / GQA;
+    const uint slot = uint(slot_ids[bi]);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float q_sh[256];
+    threadgroup float q_refl_sh[256];
+    threadgroup float rq_sh[256];
+    threadgroup uint kidx_sh[256];
+    threadgroup float sg_mu[8];
+    threadgroup float sg_e0[8];
+    threadgroup float sg_nope[8];
+    threadgroup float sg_mx[8];
+    threadgroup float sh_mean_car_rot;
+    threadgroup float sh_alpha;
+
+    float qv = float(Q[size_t(row_q) * 256u + tid]);
+    q_sh[tid] = qv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const size_t sh_head = size_t(slot) * H_KV + kv_h;
+    const size_t h_base = sh_head * 256u;
+    float c_val = float(c_pre[h_base + tid]);
+    float e0_v = float(e0s[h_base + tid]);
+    float p_mu   = simd_sum(qv * float(mus[h_base + tid]));
+    float p_e0   = simd_sum(qv * e0_v);
+    float p_nope = simd_sum((tid >= 64u) ? (qv * c_val) : 0.0f);
+    if (lane == 0u) {{
+        sg_mu[sg] = p_mu;
+        sg_e0[sg] = p_e0;
+        sg_nope[sg] = p_nope;
+    }}
+{ref_mu_decl}
+
+    if (tid < 32u) {{
+        float qa = q_sh[tid];
+        float qb = q_sh[tid + 32u];
+        float ca = c_val;
+        float cb = float(c_pre[h_base + tid + 32u]);
+        float ap = metal::fma(qa, ca,  qb * cb);
+        float bp = metal::fma(qb, ca, -qa * cb);
+        const size_t ab_off = size_t(row_q) * 64u + tid * 2u;
+        q_ab[ab_off + 0u] = ap;
+        q_ab[ab_off + 1u] = bp;
+        float2 mcs = ROPE_MEAN_CS_PREF[tid];
+        float mc_tot = simd_sum(metal::fma(ap, mcs.x, bp * mcs.y));
+        if (tid == 0u) sh_mean_car_rot = mc_tot;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {{
+        float q_e0_raw = sg_e0[0] + sg_e0[1] + sg_e0[2] + sg_e0[3]
+                       + sg_e0[4] + sg_e0[5] + sg_e0[6] + sg_e0[7];
+        float e0_0 = float(e0s[h_base]);
+        float t0 = (e0_0 >= 0.0f) ? -1.0f : 1.0f;
+        sh_alpha = (q_e0_raw - t0 * q_sh[0]) / (1.0f + metal::abs(e0_0));
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    q_refl_sh[tid] = (tid == 0u) ? 0.0f : metal::fma(-sh_alpha, e0_v, qv);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rq_val = 0.0f;
+    if (tid < 240u) {{
+        const size_t r_base = (size_t(kv_h) * 240u + tid) * 256u;
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 256u; j += 4u) {{
+            half4 rv = *_as_f16x4(r_base_pad_f16 + r_base + j);
+            acc = metal::fma(float(rv.x), q_refl_sh[j + 0u], acc);
+            acc = metal::fma(float(rv.y), q_refl_sh[j + 1u], acc);
+            acc = metal::fma(float(rv.z), q_refl_sh[j + 2u], acc);
+            acc = metal::fma(float(rv.w), q_refl_sh[j + 3u], acc);
+        }}
+        rq_val = acc;
+    }}
+    rq_sh[tid] = rq_val;
+
+    float mx_v = simd_max(metal::abs(rq_val));
+    if (lane == 0u) sg_mx[sg] = mx_v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_mu = 0.0f, q_nope = 0.0f, q0 = 0.0f, qmax = 0.0f;
+    #pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {{
+        q_mu   += sg_mu[s];
+        q_nope += sg_nope[s];
+        q0     += sg_e0[s];
+        qmax    = metal::max(qmax, sg_mx[s]);
+    }}
+{ref_mu_sum}
+    float sh = s_heads[sh_head];
+    q0 *= sh;
+
+    uint k_idx = 0u;
+    float q_scale = 0.0f;
+    if (qmax >= 1e-8f) {{
+        float delta = qmax / 15.0f;
+        q_scale = delta * INV_SQRT_M * sh;
+        if (tid < 240u) {{
+            int ki = int(metal::floor((rq_sh[tid] / delta + 15.0f) * 0.5f + 0.5f));
+            k_idx = uint(clamp(ki, 0, 15));
+        }}
+    }}
+    kidx_sh[tid] = k_idx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {{
+        const size_t qm_off = size_t(row_q) * 4u;
+        q_meta[qm_off + 0u] = q_mu + q_nope;
+        q_meta[qm_off + 1u] = q0;
+        q_meta[qm_off + 2u] = q_scale;
+        q_meta[qm_off + 3u] = {hist_shift_expr};
+    }}
+    if (tid < 16u) {{
+        uint b = tid >> 2;
+        uint w = tid & 3u;
+        uint base = w * 64u;
+        uint lim = (w == 3u) ? 48u : 64u;
+        ulong word = 0ULL;
+        for (uint i = 0u; i < lim; ++i) {{
+            word |= (ulong((kidx_sh[base + i] >> b) & 1u) << i);
+        }}
+        q_planes[size_t(row_q) * 16u + tid] = word;
+    }}
+    """
+    ref_tag = "_refmu" if has_ref_mu else ""
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_q_prep_defl240_batched_{profile.name}_gqa{gqa_ratio}_p{prefill_len}{ref_tag}",
+        input_names=in_names,
+        output_names=["q_planes", "q_meta", "q_ab"],
+        header=header,
+        source=source,
+    )
+
+
+def q_prep_defl240_batched_metal(
+    q_3d: mx.array,
+    slot_ids_u32: mx.array,
+    mus_f32: mx.array,
+    e0s_f32: mx.array,
+    s_heads_f32: mx.array,
+    r_base_pad_f16: mx.array,
+    c_pre_f32: mx.array,
+    *,
+    profile: RoPEProfile = ROPE_QWEN35_D256,
+    prefill_len: int = 2048,
+    ref_mu_f32: mx.array | None = None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Batched `[B_act, H_q, 256]` query prep -> `(q_planes [B,H_q,16], q_meta [B,H_q,4], q_ab [B,H_q,64])`."""
+    q_c = mx.contiguous(q_3d)
+    b_act, h_q = int(q_c.shape[0]), int(q_c.shape[1])
+    h_kv = int(r_base_pad_f16.shape[0])
+    gqa = h_q // h_kv
+    has_ref = ref_mu_f32 is not None
+    kern = _build_q_prep_defl240_batched_kernel(gqa, profile, prefill_len=prefill_len, has_ref_mu=has_ref)
+    inputs = [
+        q_c,
+        mx.contiguous(slot_ids_u32.astype(mx.uint32)),
+        mus_f32,
+        e0s_f32,
+        s_heads_f32,
+        r_base_pad_f16,
+        c_pre_f32,
+    ]
+    if ref_mu_f32 is not None:
+        inputs.append(mx.contiguous(ref_mu_f32.astype(mx.float32)))  # guard: allow-fp32
+    return kern(  # guard: allow-fp32
+        inputs=inputs,
+        output_shapes=[(b_act, h_q, 16), (b_act, h_q, 4), (b_act, h_q, 64)],
+        output_dtypes=[mx.uint64, mx.float32, mx.float32],
+        grid=(256, b_act * h_q, 1),
+        threadgroup=(256, 1, 1),
+    )
+
+
+@lru_cache(maxsize=32)
+def _build_q_prep_defl128_batched_kernel(
+    gqa_ratio: int,
+    profile: RoPEProfile = ROPE_LLAMA31_D128,
+    prefill_len: int = 2048,
+    has_ref_mu: bool = False,
+):
+    """Batched `[B_act, H_q, 128]` query prep (32-pair or 64-pair RoPE) with O(1) Householder reflection."""
+    n_pairs = profile.n_pairs
+    rot_dims = 2 * n_pairs
+    header = (
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        + _METAL_ADDRSPACE_HELPERS
+        + f"constant constexpr float LAM0 = {LAM0_D128:.10f}f;\n"
+        + f"constant constexpr float MU1  = {MU1_D128:.10f}f;\n"
+        + f"constant constexpr float INV_SQRT_127 = {1.0 / math.sqrt(127.0):.10f}f;\n"
+        + "constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;\n"
+        + _metal_rope_const_header(profile, pos_stride=1, p_split=0, prefill_len=prefill_len)
+    )
+    in_names = ["Q", "slot_ids", "mus", "e0s", "s_heads", "r_base_pad_f16", "c_pre"]
+    if has_ref_mu:
+        in_names.append("ref_mu")
+        ref_mu_decl = """
+    float p_ref = simd_sum(qv * float(ref_mu[size_t(kv_h) * 128u + tid]));
+    threadgroup float sg_ref[4];
+    if (lane == 0u) sg_ref[sg] = p_ref;
+        """
+        ref_mu_sum = "float q_ref = sg_ref[0] + sg_ref[1] + sg_ref[2] + sg_ref[3];"
+        hist_shift_expr = "(q_mu + q_nope) - q_ref"
+    else:
+        ref_mu_decl = ""
+        ref_mu_sum = ""
+        hist_shift_expr = "-sh_mean_car_rot"
+
+    mc_reduce = (
+        "if (lane == 0u) sg_mc[sg] = mc_tot;"
+        if n_pairs == 64
+        else "if (tid == 0u) { sg_mc[0] = mc_tot; sg_mc[1] = 0.0f; }"
+    )
+
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint N_PAIRS = {n_pairs}u;
+    constexpr uint ROT_DIMS = {rot_dims}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row_q = threadgroup_position_in_grid.y;
+    const uint H_Q = uint(Q_shape[1]);
+    const uint H_KV = H_Q / GQA;
+    const uint bi = row_q / H_Q;
+    const uint q_h = row_q % H_Q;
+    const uint kv_h = q_h / GQA;
+    const uint slot = uint(slot_ids[bi]);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float q_sh[128];
+    threadgroup float q_refl_sh[128];
+    threadgroup float qt_sh[128];
+    threadgroup uint kidx_sh[128];
+    threadgroup float sg_mu[4];
+    threadgroup float sg_e0[4];
+    threadgroup float sg_nope[4];
+    threadgroup float sg_mx[4];
+    threadgroup float sg_mc[2];
+    threadgroup float sh_mean_car_rot;
+    threadgroup float sh_alpha;
+
+    float qv = float(Q[size_t(row_q) * 128u + tid]);
+    q_sh[tid] = qv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const size_t sh_head = size_t(slot) * H_KV + kv_h;
+    const size_t h_base = sh_head * 128u;
+    float c_val = float(c_pre[h_base + tid]);
+    float e0_v = float(e0s[h_base + tid]);
+    float p_mu   = simd_sum(qv * float(mus[h_base + tid]));
+    float p_e0   = simd_sum(qv * e0_v);
+    float p_nope = simd_sum((tid >= ROT_DIMS) ? (qv * c_val) : 0.0f);
+    if (lane == 0u) {{
+        sg_mu[sg] = p_mu;
+        sg_e0[sg] = p_e0;
+        sg_nope[sg] = p_nope;
+    }}
+{ref_mu_decl}
+
+    if (tid < N_PAIRS) {{
+        float qa = q_sh[tid];
+        float qb = q_sh[tid + N_PAIRS];
+        float ca = c_val;
+        float cb = float(c_pre[h_base + tid + N_PAIRS]);
+        float ap = metal::fma(qa, ca,  qb * cb);
+        float bp = metal::fma(qb, ca, -qa * cb);
+        const size_t ab_off = size_t(row_q) * ROT_DIMS + tid * 2u;
+        q_ab[ab_off + 0u] = ap;
+        q_ab[ab_off + 1u] = bp;
+        float2 mcs = ROPE_MEAN_CS_PREF[tid];
+        float mc_tot = simd_sum(metal::fma(ap, mcs.x, bp * mcs.y));
+        {mc_reduce}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {{
+        sh_mean_car_rot = sg_mc[0] + sg_mc[1];
+        float q_e0_raw = sg_e0[0] + sg_e0[1] + sg_e0[2] + sg_e0[3];
+        float e0_0 = float(e0s[h_base]);
+        float t0 = (e0_0 >= 0.0f) ? -1.0f : 1.0f;
+        sh_alpha = (q_e0_raw - t0 * q_sh[0]) / (1.0f + metal::abs(e0_0));
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    q_refl_sh[tid] = (tid == 0u) ? 0.0f : metal::fma(-sh_alpha, e0_v, qv);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rq_val = 0.0f;
+    if (tid < 127u) {{
+        const size_t r_base = (size_t(kv_h) * 127u + tid) * 128u;
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 128u; j += 4u) {{
+            half4 rv = *_as_f16x4(r_base_pad_f16 + r_base + j);
+            acc = metal::fma(float(rv.x), q_refl_sh[j + 0u], acc);
+            acc = metal::fma(float(rv.y), q_refl_sh[j + 1u], acc);
+            acc = metal::fma(float(rv.z), q_refl_sh[j + 2u], acc);
+            acc = metal::fma(float(rv.w), q_refl_sh[j + 3u], acc);
+        }}
+        rq_val = acc * ((tid < 112u) ? LAM0 : MU1);
+    }}
+    qt_sh[tid] = rq_val;
+
+    float mx_v = simd_max(metal::abs(rq_val));
+    if (lane == 0u) sg_mx[sg] = mx_v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_mu   = sg_mu[0] + sg_mu[1] + sg_mu[2] + sg_mu[3];
+    float q_nope = sg_nope[0] + sg_nope[1] + sg_nope[2] + sg_nope[3];
+    float sh     = s_heads[sh_head];
+    float q0     = (sg_e0[0] + sg_e0[1] + sg_e0[2] + sg_e0[3]) * sh;
+    float qmax   = metal::max(metal::max(sg_mx[0], sg_mx[1]), metal::max(sg_mx[2], sg_mx[3]));
+{ref_mu_sum}
+
+    uint k_idx = 0u;
+    float q_scale = 0.0f;
+    if (qmax >= 1e-8f) {{
+        float delta = qmax / 15.0f;
+        q_scale = delta * INV_SQRT_127 * sh;
+        if (tid < 127u) {{
+            int ki = int(metal::floor((qt_sh[tid] / delta + 15.0f) * 0.5f + 0.5f));
+            k_idx = uint(clamp(ki, 0, 15));
+        }}
+    }}
+    kidx_sh[tid] = k_idx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {{
+        const size_t qm_off = size_t(row_q) * 4u;
+        q_meta[qm_off + 0u] = q_mu + q_nope;
+        q_meta[qm_off + 1u] = q0;
+        q_meta[qm_off + 2u] = q_scale;
+        q_meta[qm_off + 3u] = {hist_shift_expr};
+    }}
+    if (tid < 4u) {{
+        ulong q_lo = 0ULL;
+        ulong q_hi = 0ULL;
+        #pragma unroll
+        for (uint i = 0u; i < 64u; ++i) q_lo |= (ulong((kidx_sh[i] >> tid) & 1u) << i);
+        #pragma unroll
+        for (uint i = 0u; i < 63u; ++i) q_hi |= (ulong((kidx_sh[64u + i] >> tid) & 1u) << i);
+        const size_t qp_off = size_t(row_q) * 12u;
+        q_planes[qp_off + tid]      = q_lo;
+        q_planes[qp_off + 4u + tid] = q_hi;
+        q_planes[qp_off + 8u + tid] = q_hi & MASK48;
+    }}
+    """
+    ref_tag = "_refmu" if has_ref_mu else ""
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_q_prep_defl128_batched_{profile.name}_gqa{gqa_ratio}_p{prefill_len}{ref_tag}",
+        input_names=in_names,
+        output_names=["q_planes", "q_meta", "q_ab"],
+        header=header,
+        source=source,
+    )
+
+
+def q_prep_defl128_batched_metal(
+    q_3d: mx.array,
+    slot_ids_u32: mx.array,
+    mus_f32: mx.array,
+    e0s_f32: mx.array,
+    s_heads_f32: mx.array,
+    r_base_pad_f16: mx.array,
+    c_pre_f32: mx.array,
+    *,
+    profile: RoPEProfile = ROPE_LLAMA31_D128,
+    prefill_len: int = 2048,
+    ref_mu_f32: mx.array | None = None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Batched `[B_act, H_q, 128]` query prep -> `(q_planes [B,H_q,12], q_meta [B,H_q,4], q_ab [B,H_q,2*n_pairs])`."""
+    q_c = mx.contiguous(q_3d)
+    b_act, h_q = int(q_c.shape[0]), int(q_c.shape[1])
+    h_kv = int(r_base_pad_f16.shape[0])
+    gqa = h_q // h_kv
+    has_ref = ref_mu_f32 is not None
+    kern = _build_q_prep_defl128_batched_kernel(gqa, profile, prefill_len=prefill_len, has_ref_mu=has_ref)
+    inputs = [
+        q_c,
+        mx.contiguous(slot_ids_u32.astype(mx.uint32)),
+        mus_f32,
+        e0s_f32,
+        s_heads_f32,
+        r_base_pad_f16,
+        c_pre_f32,
+    ]
+    if ref_mu_f32 is not None:
+        inputs.append(mx.contiguous(ref_mu_f32.astype(mx.float32)))  # guard: allow-fp32
+    return kern(  # guard: allow-fp32
+        inputs=inputs,
+        output_shapes=[(b_act, h_q, 12), (b_act, h_q, 4), (b_act, h_q, 2 * profile.n_pairs)],
+        output_dtypes=[mx.uint64, mx.float32, mx.float32],
+        grid=(128, b_act * h_q, 1),
+        threadgroup=(128, 1, 1),
+    )
+
+
+@lru_cache(maxsize=64)
+def _build_score_composed_defl240_kernel(
+    gqa_ratio: int,
+    profile: RoPEProfile = ROPE_QWEN35_D256,
+    variant: Literal["spectral_split", "positions", "rope_cs"] = "spectral_split",
+    pos_stride: int = 1,
+):
+    """Batched 4D Composed Carrier+Defl240 scorer (`inline 32-pair RoPE` vs `rope_cs` DRAM ref; `fs-qmbh`)."""
+    p_split = profile.default_p_split(pos_stride) if variant == "spectral_split" else 0
+    header = (
+        metal_fp8_lut_header()
+        + "constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;\n"
+        + _metal_rope_const_header(profile, pos_stride=pos_stride, p_split=p_split)
+    )
+    preload = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint bh = threadgroup_position_in_grid.y;
+    const uint H_KV = uint(keys_u64_shape[1]);
+    const size_t L_CAP = size_t(keys_u64_shape[2]);
+    const uint bi = bh / H_KV;
+    const uint kv_h = bh % H_KV;
+    const uint slot = uint(slot_ids[bi]);
+    const uint start_idx = uint(start_idxs[bi]);
+    const uint pos_offset = uint(pos_offsets[bi]);
+    const uint valid_len = uint(valid_lens[bi]);
+    const uint max_out = uint(cfg[0]);
+    const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
+    const uint t = tg_base_t + tid;
+
+    if (tg_base_t >= valid_len) {{
+        if (t < max_out) {{
+            #pragma unroll
+            for (uint g = 0u; g < GQA; ++g) {{
+                scores[(size_t(bh) * GQA + g) * max_out + t] = -INFINITY;
+            }}
+        }}
+        return;
+    }}
+
+    threadgroup ulong q_sh[GQA * 16u];
+    threadgroup float qm_sh[GQA * 4u];
+    const size_t q_base = size_t(bh) * GQA * 16u;
+    for (uint i = tid; i < GQA * 16u; i += 256u) q_sh[i] = q_planes[q_base + i];
+    if (tid < GQA * 4u) qm_sh[tid] = q_meta[size_t(bh) * GQA * 4u + tid];
+    """
+
+    epilogue = """
+    if (t < valid_len) {
+        const ulong k3 = k.w & MASK48;
+        const float a_j = float(FP8_E4M3_LUT[(k.w >> 48) & 0xFFu]);
+        const float w   = float(UFP8_E4M4_LUT[k.w >> 56]);
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {
+            const uint qb = g * 16u;
+            int acc = 0;
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) {
+                uint bb = qb + b * 4u;
+                int p = int(metal::popcount(q_sh[bb + 0u] ^ k.x))
+                      + int(metal::popcount(q_sh[bb + 1u] ^ k.y))
+                      + int(metal::popcount(q_sh[bb + 2u] ^ k.z))
+                      + int(metal::popcount(q_sh[bb + 3u] ^ k3));
+                acc += (1 << b) * (240 - 2 * p);
+            }
+            scores[(size_t(bh) * GQA + g) * max_out + t] =
+                car_fin[g] + metal::fma(qm_sh[g * 4u + 1u], a_j, qm_sh[g * 4u + 2u] * w * float(acc));
+        }
+    } else if (t < max_out) {
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {
+            scores[(size_t(bh) * GQA + g) * max_out + t] = -INFINITY;
+        }
+    }
+    """
+
+    if variant == "spectral_split":
+        if p_split > 0 and gqa_ratio % 4 == 0:
+            n_v4 = gqa_ratio // 4
+            sram_decl = "\n".join(
+                f"    threadgroup float4 qa{v}_sh[P_SPLIT]; threadgroup float4 qb{v}_sh[P_SPLIT];"
+                for v in range(n_v4)
+            )
+            sram_fill_lines = "\n".join(
+                f"        qa{v}_sh[p] = float4(q_ab[b + {4 * v + 0}u * 64u], q_ab[b + {4 * v + 1}u * 64u], q_ab[b + {4 * v + 2}u * 64u], q_ab[b + {4 * v + 3}u * 64u]);\n"
+                f"        qb{v}_sh[p] = float4(q_ab[b + {4 * v + 0}u * 64u + 1u], q_ab[b + {4 * v + 1}u * 64u + 1u], q_ab[b + {4 * v + 2}u * 64u + 1u], q_ab[b + {4 * v + 3}u * 64u + 1u]);"
+                for v in range(n_v4)
+            )
+            sram_load = f"""    if (tid < P_SPLIT) {{
+        uint p = tid;
+        size_t b = size_t(bh) * GQA * 64u + p * 2u;
+{sram_fill_lines}
+    }}"""
+            car_var = "car_arr"
+            car_init = "\n".join(
+                f"    float4 car{v} = float4(car_arr[{4 * v + 0}], car_arr[{4 * v + 1}], car_arr[{4 * v + 2}], car_arr[{4 * v + 3}]);"
+                for v in range(n_v4)
+            )
+            car_fma = "\n".join(
+                f"        car{v} = metal::fma(qa{v}_sh[p], c_p, metal::fma(qb{v}_sh[p], s_p, car{v}));"
+                for v in range(n_v4)
+            )
+            car_unpack_elems = ", ".join(
+                f"car{v}.{comp}" for v in range(n_v4) for comp in ("x", "y", "z", "w")
+            )
+            hi_loop = f"""{car_init}
+    #pragma unroll
+    for (uint p = 0u; p < P_SPLIT; ++p) {{
+        float cb = simd_broadcast(c_base_mine, ushort(p));
+        float sb = simd_broadcast(s_base_mine, ushort(p));
+        float2 ph = ROPE_HI_PHASE_LUT[p * 32u + lane];
+        float c_p = metal::fma(cb, ph.x, -sb * ph.y);
+        float s_p = metal::fma(sb, ph.x,  cb * ph.y);
+{car_fma}
+    }}
+    const float car_fin[GQA] = {{{car_unpack_elems}}};"""
+        elif p_split > 0:
+            sram_decl = "    threadgroup float2 q_ab_hi_sh[GQA * P_SPLIT];"
+            sram_load = """    if (tid < P_SPLIT) {
+        for (uint g = 0u; g < GQA; ++g) {
+            size_t b = (size_t(bh) * GQA + g) * 64u + tid * 2u;
+            q_ab_hi_sh[g * P_SPLIT + tid] = float2(q_ab[b], q_ab[b + 1u]);
+        }
+    }"""
+            car_var = "car_fin"
+            hi_loop = """    #pragma unroll
+    for (uint p = 0u; p < P_SPLIT; ++p) {
+        float cb = simd_broadcast(c_base_mine, ushort(p));
+        float sb = simd_broadcast(s_base_mine, ushort(p));
+        float2 ph = ROPE_HI_PHASE_LUT[p * 32u + lane];
+        float c_p = metal::fma(cb, ph.x, -sb * ph.y);
+        float s_p = metal::fma(sb, ph.x,  cb * ph.y);
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {
+            float2 ab = q_ab_hi_sh[g * P_SPLIT + p];
+            car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+        }
+    }"""
+        else:
+            sram_decl = ""
+            sram_load = ""
+            car_var = "car_fin"
+            hi_loop = ""
+
+        body = f"""
+    constexpr uint P_SPLIT = {p_split}u;
+    constexpr uint POS_STRIDE = {pos_stride}u;
+{sram_decl}
+{sram_load}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg_base_t = t - lane;
+    const bool valid = (t < valid_len);
+    ulong4 k = ulong4(0ULL);
+    if (valid) {{
+        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
+        k = *_as_u64x4(keys_u64 + k_off);
+    }}
+
+    const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
+    int ph_i = int((two_pos_mid * ROPE_W_HALF_U64[lane]) >> 32);
+    float c_base_mine;
+    float s_base_mine = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_base_mine);
+    const float dl = (float(lane) - 15.5f) * float(POS_STRIDE);
+    const bool is_lo = (lane >= P_SPLIT);
+    const float w_l = is_lo ? ROPE_INV_FREQ[lane] : 0.0f;
+    const float w2_l = -0.5f * w_l * w_l;
+    const float w3_l = (-1.0f / 6.0f) * w_l * w_l * w_l;
+
+    float {car_var}[GQA];
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) {{
+        auto q_ab_g = _as_f32x2(q_ab + (size_t(bh) * GQA + g) * 64u);
+        float2 ab = is_lo ? q_ab_g[lane] : float2(0.0f);
+        float t0 = is_lo ? metal::fma(ab.x, c_base_mine,  ab.y * s_base_mine) : 0.0f;
+        float t1 = is_lo ? metal::fma(ab.y, c_base_mine, -ab.x * s_base_mine) : 0.0f;
+        float c0 = simd_sum(t0);
+        float c1 = simd_sum(w_l * t1);
+        float c2 = simd_sum(w2_l * t0);
+        float c3 = simd_sum(w3_l * t1);
+        {car_var}[g] = qm_sh[g * 4u + 0u] + metal::fma(dl, metal::fma(dl, metal::fma(dl, c3, c2), c1), c0);
+    }}
+{hi_loop}
+{epilogue}
+        """
+        in_names = ["q_planes", "q_meta", "q_ab", "keys_u64", "slot_ids", "start_idxs", "pos_offsets", "valid_lens", "cfg"]
+    elif variant == "positions":
+        body = f"""
+    threadgroup float2 q_ab_sh[GQA * 32u];
+    auto q_ab_v2 = _as_f32x2(q_ab + size_t(bh) * GQA * 64u);
+    for (uint i = tid; i < GQA * 32u; i += 256u) q_ab_sh[i] = q_ab_v2[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong4 k = ulong4(0ULL);
+    float car_fin[GQA];
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 0u];
+    if (t < valid_len) {{
+        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
+        k = *_as_u64x4(keys_u64 + k_off);
+        const ulong pos_u = ulong(positions[size_t(bi) * max_out + t]);
+        for (uint p = 0u; p < 32u; ++p) {{
+            int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
+            float c_p;
+            float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
+            #pragma unroll
+            for (uint g = 0u; g < GQA; ++g) {{
+                float2 ab = q_ab_sh[g * 32u + p];
+                car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+            }}
+        }}
+    }}
+{epilogue}
+        """
+        in_names = [
+            "q_planes", "q_meta", "q_ab", "keys_u64",
+            "slot_ids", "start_idxs", "pos_offsets", "valid_lens", "cfg", "positions",
+        ]
+    else:
+        body = f"""
+    threadgroup float2 q_ab_sh[GQA * 32u];
+    auto q_ab_v2 = _as_f32x2(q_ab + size_t(bh) * GQA * 64u);
+    for (uint i = tid; i < GQA * 32u; i += 256u) q_ab_sh[i] = q_ab_v2[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong4 k = ulong4(0ULL);
+    float car_fin[GQA];
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 0u];
+    if (t < valid_len) {{
+        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
+        k = *_as_u64x4(keys_u64 + k_off);
+        const uint rope_row = (rope_cs_shape[0] == 1u) ? 0u : bi;
+        const size_t r_off = (size_t(rope_row) * size_t(rope_cs_shape[1]) + t) * 64u;
+        for (uint p = 0u; p < 32u; ++p) {{
+            float c_p = rope_cs[r_off + p];
+            float s_p = rope_cs[r_off + 32u + p];
+            #pragma unroll
+            for (uint g = 0u; g < GQA; ++g) {{
+                float2 ab = q_ab_sh[g * 32u + p];
+                car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+            }}
+        }}
+    }}
+{epilogue}
+        """
+        in_names = [
+            "q_planes", "q_meta", "q_ab", "keys_u64",
+            "slot_ids", "start_idxs", "pos_offsets", "valid_lens", "cfg", "rope_cs",
+        ]
+
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_score_comp_defl240_{profile.name}_{variant}_gqa{gqa_ratio}_s{pos_stride}",
+        input_names=in_names,
+        output_names=["scores"],
+        header=header,
+        source=preload + body,
+    )
+
+
+def score_composed_defl240_metal(
+    q_planes: mx.array,
+    q_meta: mx.array,
+    q_ab: mx.array,
+    keys_u64: mx.array,
+    *,
+    profile: RoPEProfile = ROPE_QWEN35_D256,
+    start_idx: int = 0,
+    out_len: int | None = None,
+    pos_offset: int | None = None,
+    pos_stride: int = 1,
+    positions: mx.array | None = None,
+    slot_ids: mx.array | Sequence[int] | None = None,
+    valid_lens: mx.array | Sequence[int] | None = None,
+    start_idxs: mx.array | Sequence[int] | None = None,
+    pos_offsets: mx.array | Sequence[int] | None = None,
+) -> mx.array:
+    """Inline 32-pair RoPE Composed Carrier+Defl240 scorer (eliminates `B*L*64` FP32 `rope_cs` DRAM reads)."""
+    squeeze_b = keys_u64.ndim == 3 and q_planes.ndim == 2
+    k_4d = keys_u64[None, ...] if keys_u64.ndim == 3 else keys_u64
+    qp_3d = q_planes[None, ...] if q_planes.ndim == 2 else q_planes
+    qm_3d = q_meta[None, ...] if q_meta.ndim == 2 else q_meta
+    qab_3d = q_ab[None, ...] if q_ab.ndim == 2 else q_ab
+    b_act, h_q = int(qp_3d.shape[0]), int(qp_3d.shape[1])
+    h_kv, l_cap = int(k_4d.shape[1]), int(k_4d.shape[2])
+    gqa = h_q // h_kv
+    eff_out = (l_cap - start_idx) if out_len is None else int(out_len)
+    if eff_out <= 0 or b_act == 0:
+        empty = mx.zeros((b_act, h_q, max(0, eff_out)), dtype=mx.float32)  # guard: allow-fp32
+        return empty[0] if squeeze_b else empty
+
+    eff_pos = start_idx if pos_offset is None else int(pos_offset)
+    s_u32 = (
+        mx.arange(b_act, dtype=mx.uint32)
+        if slot_ids is None
+        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
+    )
+    st_u32 = (
+        mx.full((b_act,), int(start_idx), dtype=mx.uint32)
+        if start_idxs is None
+        else mx.contiguous(mx.array(start_idxs, dtype=mx.uint32))
+    )
+    po_u32 = (
+        mx.full((b_act,), int(eff_pos), dtype=mx.uint32)
+        if pos_offsets is None
+        else mx.contiguous(mx.array(pos_offsets, dtype=mx.uint32))
+    )
+    vl_u32 = (
+        mx.full((b_act,), int(eff_out), dtype=mx.uint32)
+        if valid_lens is None
+        else mx.contiguous(mx.array(valid_lens, dtype=mx.uint32))
+    )
+    cfg = mx.array([eff_out], dtype=mx.uint32)
+    variant: Literal["spectral_split", "positions"] = "positions" if positions is not None else "spectral_split"
+    kern = _build_score_composed_defl240_kernel(gqa, profile, variant=variant, pos_stride=pos_stride)
+    inputs = [
+        mx.contiguous(qp_3d),
+        mx.contiguous(qm_3d),
+        mx.contiguous(qab_3d),
+        k_4d,
+        s_u32,
+        st_u32,
+        po_u32,
+        vl_u32,
+        cfg,
+    ]
+    if positions is not None:
+        pos_2d = positions[None, :] if positions.ndim == 1 else positions
+        inputs.append(mx.contiguous(pos_2d.astype(mx.uint32)))
+    n_tg = (eff_out + 255) // 256
+    (out,) = kern(  # guard: allow-fp32
+        inputs=inputs,
+        output_shapes=[(b_act, h_q, eff_out)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg * 256, b_act * h_kv, 1),
+        threadgroup=(256, 1, 1),
+    )
+    return out[0] if squeeze_b else out
+
+
+def score_composed_defl240_rope_cs_ref(
+    q_planes: mx.array,
+    q_meta: mx.array,
+    q_ab: mx.array,
+    keys_u64: mx.array,
+    rope_cs: mx.array,
+    *,
+    profile: RoPEProfile = ROPE_QWEN35_D256,
+    start_idx: int = 0,
+    out_len: int | None = None,
+    slot_ids: mx.array | Sequence[int] | None = None,
+    valid_lens: mx.array | Sequence[int] | None = None,
+    start_idxs: mx.array | Sequence[int] | None = None,
+) -> mx.array:
+    """Reference Composed Carrier+Defl240 Metal scorer reading explicit FP32 `rope_cs` (`[L, 64]` or `[B, L, 64]`)."""
+    squeeze_b = keys_u64.ndim == 3 and q_planes.ndim == 2
+    k_4d = keys_u64[None, ...] if keys_u64.ndim == 3 else keys_u64
+    qp_3d = q_planes[None, ...] if q_planes.ndim == 2 else q_planes
+    qm_3d = q_meta[None, ...] if q_meta.ndim == 2 else q_meta
+    qab_3d = q_ab[None, ...] if q_ab.ndim == 2 else q_ab
+    rcs_3d = rope_cs[None, ...] if rope_cs.ndim == 2 else rope_cs
+    b_act, h_q = int(qp_3d.shape[0]), int(qp_3d.shape[1])
+    h_kv = int(k_4d.shape[1])
+    gqa = h_q // h_kv
+    eff_out = int(rcs_3d.shape[1]) if out_len is None else int(out_len)
+    if eff_out <= 0 or b_act == 0:
+        empty = mx.zeros((b_act, h_q, max(0, eff_out)), dtype=mx.float32)  # guard: allow-fp32
+        return empty[0] if squeeze_b else empty
+
+    s_u32 = (
+        mx.arange(b_act, dtype=mx.uint32)
+        if slot_ids is None
+        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
+    )
+    st_u32 = (
+        mx.full((b_act,), int(start_idx), dtype=mx.uint32)
+        if start_idxs is None
+        else mx.contiguous(mx.array(start_idxs, dtype=mx.uint32))
+    )
+    po_u32 = mx.zeros((b_act,), dtype=mx.uint32)
+    vl_u32 = (
+        mx.full((b_act,), int(eff_out), dtype=mx.uint32)
+        if valid_lens is None
+        else mx.contiguous(mx.array(valid_lens, dtype=mx.uint32))
+    )
+    cfg = mx.array([eff_out], dtype=mx.uint32)
+    kern = _build_score_composed_defl240_kernel(gqa, profile, variant="rope_cs", pos_stride=1)
+    n_tg = (eff_out + 255) // 256
+    (out,) = kern(  # guard: allow-fp32
+        inputs=[
+            mx.contiguous(qp_3d),
+            mx.contiguous(qm_3d),
+            mx.contiguous(qab_3d),
+            k_4d,
+            s_u32,
+            st_u32,
+            po_u32,
+            vl_u32,
+            cfg,
+            mx.contiguous(rcs_3d.astype(mx.float32)),  # guard: allow-fp32
+        ],
+        output_shapes=[(b_act, h_q, eff_out)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg * 256, b_act * h_kv, 1),
+        threadgroup=(256, 1, 1),
+    )
+    return out[0] if squeeze_b else out
+
+
+@lru_cache(maxsize=64)
+def _build_defl240_hist11_stage1_batched_kernel(
+    gqa_ratio: int,
+    profile: RoPEProfile = ROPE_QWEN35_D256,
+    variant: Literal["spectral_split", "positions"] = "spectral_split",
+    pos_stride: int = 1,
+):
+    """Batched 4D `[B_slots, H_kv, L_cap, 4]` Defl240-Q4-32B Hist11 Stage-1 kernel with per-slot ragged masks."""
+    p_split = profile.default_p_split(pos_stride)
+    header = (
+        metal_fp8_lut_header()
+        + "constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;\n"
+        + _metal_rope_const_header(profile, pos_stride=pos_stride, p_split=p_split)
+    )
+    preload = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint bh = threadgroup_position_in_grid.y;
+    const uint H_KV = uint(keys_u64_shape[1]);
+    const size_t L_CAP = size_t(keys_u64_shape[2]);
+    const uint bi = bh / H_KV;
+    const uint kv_h = bh % H_KV;
+    const uint slot = uint(slot_ids[bi]);
+    const uint start_idx = uint(start_idxs[bi]);
+    const uint pos_offset = uint(pos_offsets[bi]);
+    const uint valid_len = uint(valid_lens[bi]);
+    const uint max_out = uint(cfg[0]);
+    const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
+    if (tg_base_t >= valid_len) return;
+
+    threadgroup ulong q_sh[GQA * 16u];
+    threadgroup float qm_sh[GQA * 4u];
+    threadgroup atomic_uint tg_hist[2048];
+    const size_t q_base = size_t(bh) * GQA * 16u;
+    for (uint i = tid; i < GQA * 16u; i += 256u) q_sh[i] = q_planes[q_base + i];
+    if (tid < GQA * 4u) qm_sh[tid] = q_meta[size_t(bh) * GQA * 4u + tid];
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {{
+        atomic_store_explicit(&tg_hist[i * 256u + tid], 0u, memory_order_relaxed);
+    }}
+    """
+    epilogue = """
+    if (valid) {
+        const ulong k3 = k.w & MASK48;
+        const float a_j = float(FP8_E4M3_LUT[(k.w >> 48) & 0xFFu]);
+        const float w   = float(UFP8_E4M4_LUT[k.w >> 56]);
+        float kv_s = -INFINITY;
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {
+            const uint qb = g * 16u;
+            int acc = 0;
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) {
+                uint bb = qb + b * 4u;
+                int p = int(metal::popcount(q_sh[bb + 0u] ^ k.x))
+                      + int(metal::popcount(q_sh[bb + 1u] ^ k.y))
+                      + int(metal::popcount(q_sh[bb + 2u] ^ k.z))
+                      + int(metal::popcount(q_sh[bb + 3u] ^ k3));
+                acc += (1 << b) * (240 - 2 * p);
+            }
+            float s_g = car_fin[g] + metal::fma(qm_sh[g * 4u + 1u], a_j, qm_sh[g * 4u + 2u] * w * float(acc));
+            kv_s = metal::max(kv_s, s_g);
+        }
+        half hv = half(clamp(kv_s, -65504.0f, 65504.0f));
+        ushort hb = as_type<ushort>(hv);
+        if (hb == 0x8000u) hb = 0x0000u;
+        ushort ord16 = (hb & 0x8000u) ? ushort(~hb) : ushort(hb | 0x8000u);
+        kv_ord16[size_t(bh) * max_out + t] = ord16;
+        atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device atomic_uint* g_hist = (device atomic_uint*)(hist + size_t(bh) * 2048u);
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        uint b = i * 256u + tid;
+        uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
+        if (c > 0u) atomic_fetch_add_explicit(&g_hist[b], c, memory_order_relaxed);
+    }
+    """
+    if variant == "spectral_split":
+        if p_split > 0 and gqa_ratio % 4 == 0:
+            n_v4 = gqa_ratio // 4
+            sram_decl = "\n".join(
+                f"    threadgroup float4 qa{v}_sh[P_SPLIT]; threadgroup float4 qb{v}_sh[P_SPLIT];"
+                for v in range(n_v4)
+            )
+            sram_fill_lines = "\n".join(
+                f"        qa{v}_sh[p] = float4(q_ab[b + {4 * v + 0}u * 64u], q_ab[b + {4 * v + 1}u * 64u], q_ab[b + {4 * v + 2}u * 64u], q_ab[b + {4 * v + 3}u * 64u]);\n"
+                f"        qb{v}_sh[p] = float4(q_ab[b + {4 * v + 0}u * 64u + 1u], q_ab[b + {4 * v + 1}u * 64u + 1u], q_ab[b + {4 * v + 2}u * 64u + 1u], q_ab[b + {4 * v + 3}u * 64u + 1u]);"
+                for v in range(n_v4)
+            )
+            sram_load = f"""    if (tid < P_SPLIT) {{
+        uint p = tid;
+        size_t b = size_t(bh) * GQA * 64u + p * 2u;
+{sram_fill_lines}
+    }}"""
+            car_var = "car_arr"
+            car_init = "\n".join(
+                f"    float4 car{v} = float4(car_arr[{4 * v + 0}], car_arr[{4 * v + 1}], car_arr[{4 * v + 2}], car_arr[{4 * v + 3}]);"
+                for v in range(n_v4)
+            )
+            car_fma = "\n".join(
+                f"        car{v} = metal::fma(qa{v}_sh[p], c_p, metal::fma(qb{v}_sh[p], s_p, car{v}));"
+                for v in range(n_v4)
+            )
+            car_unpack_elems = ", ".join(
+                f"car{v}.{comp}" for v in range(n_v4) for comp in ("x", "y", "z", "w")
+            )
+            hi_loop = f"""{car_init}
+    #pragma unroll
+    for (uint p = 0u; p < P_SPLIT; ++p) {{
+        float cb = simd_broadcast(c_base_mine, ushort(p));
+        float sb = simd_broadcast(s_base_mine, ushort(p));
+        float2 ph = ROPE_HI_PHASE_LUT[p * 32u + lane];
+        float c_p = metal::fma(cb, ph.x, -sb * ph.y);
+        float s_p = metal::fma(sb, ph.x,  cb * ph.y);
+{car_fma}
+    }}
+    const float car_fin[GQA] = {{{car_unpack_elems}}};"""
+        elif p_split > 0:
+            sram_decl = "    threadgroup float2 q_ab_hi_sh[GQA * P_SPLIT];"
+            sram_load = """    if (tid < P_SPLIT) {
+        for (uint g = 0u; g < GQA; ++g) {
+            size_t b = (size_t(bh) * GQA + g) * 64u + tid * 2u;
+            q_ab_hi_sh[g * P_SPLIT + tid] = float2(q_ab[b], q_ab[b + 1u]);
+        }
+    }"""
+            car_var = "car_fin"
+            hi_loop = """    #pragma unroll
+    for (uint p = 0u; p < P_SPLIT; ++p) {
+        float cb = simd_broadcast(c_base_mine, ushort(p));
+        float sb = simd_broadcast(s_base_mine, ushort(p));
+        float2 ph = ROPE_HI_PHASE_LUT[p * 32u + lane];
+        float c_p = metal::fma(cb, ph.x, -sb * ph.y);
+        float s_p = metal::fma(sb, ph.x,  cb * ph.y);
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {
+            float2 ab = q_ab_hi_sh[g * P_SPLIT + p];
+            car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+        }
+    }"""
+        else:
+            sram_decl = ""
+            sram_load = ""
+            car_var = "car_fin"
+            hi_loop = ""
+
+        body = f"""
+    constexpr uint P_SPLIT = {p_split}u;
+    constexpr uint POS_STRIDE = {pos_stride}u;
+{sram_decl}
+{sram_load}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint t = tg_base_t + tid;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg_base_t = t - lane;
+    const bool valid = (t < valid_len);
+    ulong4 k = ulong4(0ULL);
+    if (valid) {{
+        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
+        k = *_as_u64x4(keys_u64 + k_off);
+    }}
+
+    const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
+    int ph_i = int((two_pos_mid * ROPE_W_HALF_U64[lane]) >> 32);
+    float c_base_mine;
+    float s_base_mine = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_base_mine);
+    const float dl = (float(lane) - 15.5f) * float(POS_STRIDE);
+    const bool is_lo = (lane >= P_SPLIT);
+    const float w_l = is_lo ? ROPE_INV_FREQ[lane] : 0.0f;
+    const float w2_l = -0.5f * w_l * w_l;
+    const float w3_l = (-1.0f / 6.0f) * w_l * w_l * w_l;
+
+    float {car_var}[GQA];
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) {{
+        auto q_ab_g = _as_f32x2(q_ab + (size_t(bh) * GQA + g) * 64u);
+        float2 ab = is_lo ? q_ab_g[lane] : float2(0.0f);
+        float t0 = is_lo ? metal::fma(ab.x, c_base_mine,  ab.y * s_base_mine) : 0.0f;
+        float t1 = is_lo ? metal::fma(ab.y, c_base_mine, -ab.x * s_base_mine) : 0.0f;
+        float c0 = simd_sum(t0);
+        float c1 = simd_sum(w_l * t1);
+        float c2 = simd_sum(w2_l * t0);
+        float c3 = simd_sum(w3_l * t1);
+        {car_var}[g] = qm_sh[g * 4u + 3u] + metal::fma(dl, metal::fma(dl, metal::fma(dl, c3, c2), c1), c0);
+    }}
+{hi_loop}
+{epilogue}
+        """
+        in_names = ["q_planes", "q_meta", "q_ab", "keys_u64", "slot_ids", "start_idxs", "pos_offsets", "valid_lens", "cfg"]
+    else:
+        body = f"""
+    threadgroup float2 q_ab_sh[GQA * 32u];
+    auto q_ab_v2 = _as_f32x2(q_ab + size_t(bh) * GQA * 64u);
+    for (uint i = tid; i < GQA * 32u; i += 256u) q_ab_sh[i] = q_ab_v2[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint t = tg_base_t + tid;
+    const bool valid = (t < valid_len);
+    ulong4 k = ulong4(0ULL);
+    float car_fin[GQA];
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 3u];
+    if (valid) {{
+        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
+        k = *_as_u64x4(keys_u64 + k_off);
+        const ulong pos_u = ulong(positions[size_t(bi) * max_out + t]);
+        for (uint p = 0u; p < 32u; ++p) {{
+            int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
+            float c_p;
+            float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
+            #pragma unroll
+            for (uint g = 0u; g < GQA; ++g) {{
+                float2 ab = q_ab_sh[g * 32u + p];
+                car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+            }}
+        }}
+    }}
+{epilogue}
+        """
+        in_names = [
+            "q_planes", "q_meta", "q_ab", "keys_u64",
+            "slot_ids", "start_idxs", "pos_offsets", "valid_lens", "cfg", "positions",
+        ]
+
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_defl240_batched_{profile.name}_{variant}_gqa{gqa_ratio}_hist11_s{pos_stride}",
+        input_names=in_names,
+        output_names=["kv_ord16", "hist"],
+        header=header,
+        source=preload + body,
+    )
+
+
+@lru_cache(maxsize=64)
+def _build_defl128_hist11_stage1_batched_kernel(
+    gqa_ratio: int,
+    profile: RoPEProfile = ROPE_LLAMA31_D128,
+    variant: Literal["spectral_split", "positions"] = "spectral_split",
+    pos_stride: int = 1,
+):
+    """Batched 4D `[B_slots, H_kv, L_cap, 4]` `KeySketchDeflated32B` (`D=128`) Hist11 Stage-1 kernel."""
+    n_pairs = profile.n_pairs
+    rot_dims = 2 * n_pairs
+    p_split = profile.default_p_split(pos_stride)
+    header = (
+        metal_fp8_lut_header()
+        + _metal_rope_const_header(profile, pos_stride=pos_stride, p_split=p_split)
+        + f"constant constexpr float LAM_RATIO = {LAM_RATIO_D128:.10f}f;\n"
+        + "constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;\n"
+    )
+    preload = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint N_PAIRS = {n_pairs}u;
+    constexpr uint ROT_DIMS = {rot_dims}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint bh = threadgroup_position_in_grid.y;
+    const uint H_KV = uint(keys_u64_shape[1]);
+    const size_t L_CAP = size_t(keys_u64_shape[2]);
+    const uint bi = bh / H_KV;
+    const uint kv_h = bh % H_KV;
+    const uint slot = uint(slot_ids[bi]);
+    const uint start_idx = uint(start_idxs[bi]);
+    const uint pos_offset = uint(pos_offsets[bi]);
+    const uint valid_len = uint(valid_lens[bi]);
+    const uint max_out = uint(cfg[0]);
+    const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
+    if (tg_base_t >= valid_len) return;
+
+    threadgroup ulong q_sh[GQA * 12u];
+    threadgroup float qm_sh[GQA * 4u];
+    threadgroup atomic_uint tg_hist[2048];
+    const size_t q_base = size_t(bh) * GQA * 12u;
+    for (uint i = tid; i < GQA * 12u; i += 256u) q_sh[i] = q_planes[q_base + i];
+    if (tid < GQA * 4u) qm_sh[tid] = q_meta[size_t(bh) * GQA * 4u + tid];
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {{
+        atomic_store_explicit(&tg_hist[i * 256u + tid], 0u, memory_order_relaxed);
+    }}
+    """
+    epilogue = """
+    if (valid) {
+        const ulong k3 = k.w & MASK48;
+        const float a_j = float(FP8_E4M3_LUT[(k.w >> 48) & 0xFFu]);
+        const float w   = float(UFP8_E4M4_LUT[k.w >> 56]);
+        float kv_s = -INFINITY;
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {
+            const uint qb = g * 12u;
+            int acc0 = 0;
+            int acc1 = 0;
+            #pragma unroll
+            for (uint b = 0u; b < 4u; ++b) {
+                int p0 = int(metal::popcount(q_sh[qb + b] ^ k.x))
+                       + int(metal::popcount(q_sh[qb + 4u + b] ^ k.y));
+                int p1 = int(metal::popcount(q_sh[qb + b] ^ k.z))
+                       + int(metal::popcount(q_sh[qb + 8u + b] ^ k3));
+                acc0 += (1 << b) * (127 - 2 * p0);
+                acc1 += (1 << b) * (112 - 2 * p1);
+            }
+            float ip = metal::fma(LAM_RATIO, float(acc1), float(acc0));
+            float s_g = car_fin[g] + metal::fma(qm_sh[g * 4u + 1u], a_j, qm_sh[g * 4u + 2u] * w * ip);
+            kv_s = metal::max(kv_s, s_g);
+        }
+        half hv = half(clamp(kv_s, -65504.0f, 65504.0f));
+        ushort hb = as_type<ushort>(hv);
+        if (hb == 0x8000u) hb = 0x0000u;
+        ushort ord16 = (hb & 0x8000u) ? ushort(~hb) : ushort(hb | 0x8000u);
+        kv_ord16[size_t(bh) * max_out + t] = ord16;
+        atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device atomic_uint* g_hist = (device atomic_uint*)(hist + size_t(bh) * 2048u);
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        uint b = i * 256u + tid;
+        uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
+        if (c > 0u) atomic_fetch_add_explicit(&g_hist[b], c, memory_order_relaxed);
+    }
+    """
+    if variant == "spectral_split":
+        hi_sram_decl = "    threadgroup float2 q_ab_hi_sh[GQA * P_SPLIT];" if p_split > 0 else ""
+        hi_sram_load = (
+            """    if (tid < P_SPLIT) {
+        for (uint g = 0u; g < GQA; ++g) {
+            size_t b = (size_t(bh) * GQA + g) * ROT_DIMS + tid * 2u;
+            q_ab_hi_sh[g * P_SPLIT + tid] = float2(q_ab[b], q_ab[b + 1u]);
+        }
+    }"""
+            if p_split > 0
+            else ""
+        )
+        hi_loop = (
+            """    #pragma unroll
+    for (uint p = 0u; p < P_SPLIT; ++p) {
+        float cb = simd_broadcast(cm0, ushort(p));
+        float sb = simd_broadcast(sm0, ushort(p));
+        float2 ph = ROPE_HI_PHASE_LUT[p * 32u + lane];
+        float c_p = metal::fma(cb, ph.x, -sb * ph.y);
+        float s_p = metal::fma(sb, ph.x,  cb * ph.y);
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {
+            float2 ab = q_ab_hi_sh[g * P_SPLIT + p];
+            car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+        }
+    }"""
+            if p_split > 0
+            else ""
+        )
+        if n_pairs == 64:
+            lo_block = """
+    int ph1 = int((two_pos_mid * ROPE_W_HALF_U64[lane + 32u]) >> 32);
+    float cm1;
+    float sm1 = metal::fast::sincos(float(ph1) * TWO_PI_OVER_2P32, cm1);
+    const float w1 = ROPE_INV_FREQ[lane + 32u];
+    const float w1_2 = -0.5f * w1 * w1;
+    const float w1_3 = (-1.0f / 6.0f) * w1 * w1 * w1;
+    float car_fin[GQA];
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) {
+        auto q_ab_g = _as_f32x2(q_ab + (size_t(bh) * GQA + g) * 128u);
+        float2 ab0 = is_lo ? q_ab_g[lane] : float2(0.0f);
+        float e0_0 = is_lo ? metal::fma(ab0.x, cm0,  ab0.y * sm0) : 0.0f;
+        float e1_0 = is_lo ? metal::fma(ab0.y, cm0, -ab0.x * sm0) : 0.0f;
+        float2 ab1 = q_ab_g[lane + 32u];
+        float e0_1 = metal::fma(ab1.x, cm1,  ab1.y * sm1);
+        float e1_1 = metal::fma(ab1.y, cm1, -ab1.x * sm1);
+        float c0 = simd_sum(e0_0 + e0_1);
+        float c1 = simd_sum(w0 * e1_0 + w1 * e1_1);
+        float c2 = simd_sum(w0_2 * e0_0 + w1_2 * e0_1);
+        float c3 = simd_sum(w0_3 * e1_0 + w1_3 * e1_1);
+        car_fin[g] = qm_sh[g * 4u + 3u] + metal::fma(dl, metal::fma(dl, metal::fma(dl, c3, c2), c1), c0);
+    }
+            """
+        else:
+            lo_block = """
+    float car_fin[GQA];
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) {
+        auto q_ab_g = _as_f32x2(q_ab + (size_t(bh) * GQA + g) * 64u);
+        float2 ab0 = is_lo ? q_ab_g[lane] : float2(0.0f);
+        float e0_0 = is_lo ? metal::fma(ab0.x, cm0,  ab0.y * sm0) : 0.0f;
+        float e1_0 = is_lo ? metal::fma(ab0.y, cm0, -ab0.x * sm0) : 0.0f;
+        float c0 = simd_sum(e0_0);
+        float c1 = simd_sum(w0 * e1_0);
+        float c2 = simd_sum(w0_2 * e0_0);
+        float c3 = simd_sum(w0_3 * e1_0);
+        car_fin[g] = qm_sh[g * 4u + 3u] + metal::fma(dl, metal::fma(dl, metal::fma(dl, c3, c2), c1), c0);
+    }
+            """
+        body = f"""
+    constexpr uint P_SPLIT = {p_split}u;
+    constexpr uint POS_STRIDE = {pos_stride}u;
+{hi_sram_decl}
+{hi_sram_load}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint t = tg_base_t + tid;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg_base_t = t - lane;
+    const bool valid = (t < valid_len);
+    ulong4 k = ulong4(0ULL);
+    if (valid) {{
+        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
+        k = *_as_u64x4(keys_u64 + k_off);
+    }}
+
+    const ulong two_pos_mid = ulong(pos_offset + sg_base_t * POS_STRIDE) * 2ULL + 31ULL * ulong(POS_STRIDE);
+    int ph0 = int((two_pos_mid * ROPE_W_HALF_U64[lane]) >> 32);
+    float cm0;
+    float sm0 = metal::fast::sincos(float(ph0) * TWO_PI_OVER_2P32, cm0);
+    const float dl = (float(lane) - 15.5f) * float(POS_STRIDE);
+    const bool is_lo = (lane >= P_SPLIT);
+    const float w0 = is_lo ? ROPE_INV_FREQ[lane] : 0.0f;
+    const float w0_2 = -0.5f * w0 * w0;
+    const float w0_3 = (-1.0f / 6.0f) * w0 * w0 * w0;
+{lo_block}
+{hi_loop}
+{epilogue}
+        """
+        in_names = ["q_planes", "q_meta", "q_ab", "keys_u64", "slot_ids", "start_idxs", "pos_offsets", "valid_lens", "cfg"]
+    else:
+        body = f"""
+    threadgroup float2 q_ab_sh[GQA * N_PAIRS];
+    auto q_ab_v2 = _as_f32x2(q_ab + size_t(bh) * GQA * ROT_DIMS);
+    for (uint i = tid; i < GQA * N_PAIRS; i += 256u) q_ab_sh[i] = q_ab_v2[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint t = tg_base_t + tid;
+    const bool valid = (t < valid_len);
+    ulong4 k = ulong4(0ULL);
+    float car_fin[GQA];
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 3u];
+    if (valid) {{
+        const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
+        k = *_as_u64x4(keys_u64 + k_off);
+        const ulong pos_u = ulong(positions[size_t(bi) * max_out + t]);
+        for (uint p = 0u; p < N_PAIRS; ++p) {{
+            int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
+            float c_p;
+            float s_p = metal::fast::sincos(float(ph_i) * TWO_PI_OVER_2P32, c_p);
+            #pragma unroll
+            for (uint g = 0u; g < GQA; ++g) {{
+                float2 ab = q_ab_sh[g * N_PAIRS + p];
+                car_fin[g] = metal::fma(ab.x, c_p, metal::fma(ab.y, s_p, car_fin[g]));
+            }}
+        }}
+    }}
+{epilogue}
+        """
+        in_names = [
+            "q_planes", "q_meta", "q_ab", "keys_u64",
+            "slot_ids", "start_idxs", "pos_offsets", "valid_lens", "cfg", "positions",
+        ]
+
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_defl128_batched_{profile.name}_{variant}_gqa{gqa_ratio}_hist11_s{pos_stride}",
+        input_names=in_names,
+        output_names=["kv_ord16", "hist"],
+        header=header,
+        source=preload + body,
+    )
+
+
+@lru_cache(maxsize=16)
+def _build_fp16_prefix_ord16_hist_kernel(gqa_ratio: int):
+    """Fused GQA-max + FP16-ordered `ord16` + 2048-bin histogram for exact `1x` FP16/BF16 shared-prefix scores."""
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint bh = threadgroup_position_in_grid.y;
+    const uint H_KV = uint(cfg[0]);
+    const uint B_ACT = uint(cfg[1]);
+    const uint pre_mid = uint(cfg[2]);
+    const uint bi = bh / H_KV;
+    const uint kv_h = bh % H_KV;
+    const uint valid_len = uint(pre_valid_lens[bi]);
+    const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
+    if (tg_base_t >= valid_len) return;
+
+    threadgroup atomic_uint tg_hist[2048];
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {{
+        atomic_store_explicit(&tg_hist[i * 256u + tid], 0u, memory_order_relaxed);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint t = tg_base_t + tid;
+    if (t < valid_len) {{
+        const size_t sc_base = (size_t(kv_h) * size_t(B_ACT) * GQA + size_t(bi) * GQA) * pre_mid + t;
+        float kv_s = -INFINITY;
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {{
+            kv_s = metal::max(kv_s, float(pre_scores[sc_base + size_t(g) * pre_mid]));
+        }}
+        half hv = half(clamp(kv_s, -65504.0f, 65504.0f));
+        ushort hb = as_type<ushort>(hv);
+        if (hb == 0x8000u) hb = 0x0000u;
+        ushort ord16 = (hb & 0x8000u) ? ushort(~hb) : ushort(hb | 0x8000u);
+        kv_ord16[size_t(bh) * pre_mid + t] = ord16;
+        atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device atomic_uint* g_hist = (device atomic_uint*)(hist + size_t(bh) * 2048u);
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {{
+        uint b = i * 256u + tid;
+        uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
+        if (c > 0u) atomic_fetch_add_explicit(&g_hist[b], c, memory_order_relaxed);
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_fp16_prefix_ord16_hist_gqa{gqa_ratio}",
+        input_names=["pre_scores", "pre_valid_lens", "cfg"],
+        output_names=["kv_ord16", "hist"],
+        source=source,
+    )
+
+
+@lru_cache(maxsize=4)
+def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
+    """Batched ragged `Hist11Exact` Stage-2 compaction supporting single-zone & zero-copy two-zone prefix/suffix."""
+    if two_zone:
+        in_names = ["ord16_pre", "hist_pre", "ord16_suf", "hist_suf", "slot_lengths", "cfg"]
+        h_kv_expr = "uint(hist_pre_shape[1])"
+        hist_load = """
+    auto hp_row = hist_pre + size_t(bh) * 2048u;
+    auto hs_row = hist_suf + size_t(bh) * 2048u;
+    uint c_loc[8];
+    uint my_sum = 0u;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        uint b = 2047u - (tid * 8u + j);
+        uint v = hp_row[b] + hs_row[b];
+        c_loc[j] = v;
+        my_sum += v;
+    }
+        """
+        ord_setup = """
+    const uint pre_stride = uint(ord16_pre_shape[2]);
+    const uint suf_stride = uint(ord16_suf_shape[2]);
+    auto ord_pre_row = ord16_pre + size_t(bh) * pre_stride;
+    auto ord_suf_row = ord16_suf + size_t(bh) * suf_stride;
+        """
+        ord_fetch = "ushort v = (t_cur < pre_mid) ? ord_pre_row[t_cur] : ord_suf_row[t_cur - pre_mid];"
+    else:
+        in_names = ["kv_ord16", "hist", "slot_lengths", "cfg"]
+        h_kv_expr = "uint(hist_shape[1])"
+        hist_load = """
+    auto h_row = hist + size_t(bh) * 2048u;
+    uint c_loc[8];
+    uint my_sum = 0u;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        uint b = 2047u - (tid * 8u + j);
+        uint v = h_row[b];
+        c_loc[j] = v;
+        my_sum += v;
+    }
+        """
+        ord_setup = """
+    const uint ord_stride = uint(kv_ord16_shape[2]);
+    auto ord_row = kv_ord16 + size_t(bh) * ord_stride;
+        """
+        ord_fetch = "ushort v = ord_row[t_cur];"
+
+    source = f"""
+    constexpr uint MAX_BND = {MAX_EXACT_BND}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint bh = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    const uint H_KV = {h_kv_expr};
+    const uint bi = bh / H_KV;
+    const uint L_b = uint(slot_lengths[bi]);
+    const uint out_k = uint(cfg[0]);
+    const uint n_sinks_cfg = uint(cfg[1]);
+    const uint n_local_cfg = uint(cfg[2]);
+    const uint pre_mid = uint(cfg[3]);
+    const size_t surv_base = size_t(bh) * out_k;
+
+    if (L_b <= out_k) {{
+        if (tg_id == 0u) {{
+            if (tid == 0u) {{
+                const size_t bm = size_t(bh) * 4u;
+                bnd_meta[bm + 0u] = 0u;
+                bnd_meta[bm + 1u] = 0u;
+                bnd_meta[bm + 2u] = 0u;
+                bnd_meta[bm + 3u] = 0u;
+            }}
+            for (uint i = tid; i < out_k; i += 256u) {{
+                survivors[surv_base + i] = (i < L_b) ? int(i) : -1;
+            }}
+        }}
+        return;
+    }}
+
+    const uint eff_sinks = min(n_sinks_cfg, L_b);
+    const uint eff_local = min(n_local_cfg, L_b - eff_sinks);
+    const uint local_start = L_b - eff_local;
+    const uint mid_len = local_start - eff_sinks;
+    const uint k_mid = min(out_k - eff_sinks - eff_local, mid_len);
+    if (tg_id > 0u && tg_id * 1024u >= mid_len) return;
+{hist_load}
+
+    uint sg_excl = simd_prefix_exclusive_sum(my_sum);
+    uint sg_tot = simd_sum(my_sum);
+    threadgroup uint sg_sums[8];
+    threadgroup uint sh_bthresh;
+    threadgroup uint sh_nstrict;
+    threadgroup uint sh_nbnd;
+    if (lane == 0u) sg_sums[sg] = sg_tot;
+    if (tid == 0u) {{
+        sh_bthresh = 2048u;
+        sh_nstrict = 0u;
+        sh_nbnd = 0u;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint tg_off = 0u;
+    #pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {{
+        if (s < sg) tg_off += sg_sums[s];
+    }}
+    uint run = tg_off + sg_excl;
+    if (k_mid > 0u) {{
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {{
+            uint nxt = run + c_loc[j];
+            if (run < k_mid && nxt >= k_mid) {{
+                sh_bthresh = 2047u - (tid * 8u + j);
+                sh_nstrict = run;
+                sh_nbnd = c_loc[j];
+            }}
+            run = nxt;
+        }}
+    }}
+
+    threadgroup uint tg_strict_idx[1024];
+    threadgroup uint tg_bnd_idx[1024];
+    threadgroup ushort tg_bnd_ord[1024];
+    threadgroup atomic_uint tg_strict_cnt;
+    threadgroup atomic_uint tg_bnd_cnt;
+    threadgroup uint g_strict_base;
+    threadgroup uint g_bnd_base;
+    if (tid == 0u) {{
+        atomic_store_explicit(&tg_strict_cnt, 0u, memory_order_relaxed);
+        atomic_store_explicit(&tg_bnd_cnt, 0u, memory_order_relaxed);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint b_thresh = sh_bthresh;
+    const uint n_strict = sh_nstrict;
+    const uint n_bnd_tot = sh_nbnd;
+    const uint need_bnd = (k_mid > n_strict) ? (k_mid - n_strict) : 0u;
+    const bool use_exact_bnd = (need_bnd > 0u && n_bnd_tot <= MAX_BND);
+
+    if (tg_id == 0u) {{
+        if (tid == 0u) {{
+            const size_t bm = size_t(bh) * 4u;
+            bnd_meta[bm + 0u] = n_strict;
+            bnd_meta[bm + 1u] = need_bnd;
+            bnd_meta[bm + 2u] = use_exact_bnd ? n_bnd_tot : 0u;
+            bnd_meta[bm + 3u] = eff_sinks;
+        }}
+        for (uint i = tid; i < eff_sinks; i += 256u) survivors[surv_base + i] = int(i);
+        for (uint i = tid; i < eff_local; i += 256u) {{
+            survivors[surv_base + eff_sinks + k_mid + i] = int(local_start + i);
+        }}
+        const uint filled = eff_sinks + k_mid + eff_local;
+        for (uint i = filled + tid; i < out_k; i += 256u) survivors[surv_base + i] = -1;
+    }}
+
+    const uint t_base = tg_id * 1024u + tid * 4u;
+{ord_setup}
+    if (k_mid > 0u && t_base < mid_len) {{
+        for (uint j = 0u; j < 4u && (t_base + j) < mid_len; ++j) {{
+            const uint t_cur = t_base + j;
+            {ord_fetch}
+            uint b = uint(v >> 5);
+            if (b > b_thresh) {{
+                uint s = atomic_fetch_add_explicit(&tg_strict_cnt, 1u, memory_order_relaxed);
+                tg_strict_idx[s] = t_cur + eff_sinks;
+            }} else if (b == b_thresh && need_bnd > 0u) {{
+                uint s = atomic_fetch_add_explicit(&tg_bnd_cnt, 1u, memory_order_relaxed);
+                tg_bnd_idx[s] = t_cur + eff_sinks;
+                tg_bnd_ord[s] = v;
+            }}
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_sc = atomic_load_explicit(&tg_strict_cnt, memory_order_relaxed);
+    uint n_bc = atomic_load_explicit(&tg_bnd_cnt, memory_order_relaxed);
+    if (tid == 0u) {{
+        device atomic_uint* cnt_a = (device atomic_uint*)(counters + size_t(bh) * 2u);
+        g_strict_base = (n_sc > 0u) ? atomic_fetch_add_explicit(&cnt_a[0], n_sc, memory_order_relaxed) : 0u;
+        g_bnd_base    = (n_bc > 0u) ? atomic_fetch_add_explicit(&cnt_a[1], n_bc, memory_order_relaxed) : 0u;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < n_sc; i += 256u) {{
+        uint dst = g_strict_base + i;
+        if (dst < n_strict) survivors[surv_base + eff_sinks + dst] = int(tg_strict_idx[i]);
+    }}
+    if (use_exact_bnd) {{
+        const size_t b_base = size_t(bh) * MAX_BND;
+        for (uint i = tid; i < n_bc; i += 256u) {{
+            uint dst = g_bnd_base + i;
+            if (dst < MAX_BND) {{
+                bnd_idx[b_base + dst] = int(tg_bnd_idx[i]);
+                bnd_ord[b_base + dst] = tg_bnd_ord[i];
+            }}
+        }}
+    }} else if (g_bnd_base < need_bnd) {{
+        uint take_b = min(n_bc, need_bnd - g_bnd_base);
+        for (uint i = tid; i < take_b; i += 256u) {{
+            survivors[surv_base + eff_sinks + n_strict + g_bnd_base + i] = int(tg_bnd_idx[i]);
+        }}
+    }}
+    """
+    tag = "twozone" if two_zone else "single"
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_hist11_compact_split_batched_{tag}",
+        input_names=in_names,
+        output_names=["survivors", "counters", "bnd_idx", "bnd_ord", "bnd_meta"],
+        source=source,
+    )
+
+
+def _run_hist11_batched_finalize(
+    b_act: int,
+    h_kv: int,
+    out_k: int,
+    max_mid_len: int,
+    slot_lengths_u32: mx.array,
+    *,
+    n_sinks: int,
+    n_local: int,
+    ord16_suf: mx.array,
+    hist_suf: mx.array,
+    ord16_pre: mx.array | None = None,
+    hist_pre: mx.array | None = None,
+    pre_mid: int = 0,
+) -> mx.array:
+    """Execute batched Hist11 Stage-2 compact + Stage-3 boundary tie-break -> `[B_act, H_kv, out_k]` int32."""
+    bh = b_act * h_kv
+    two_zone = ord16_pre is not None and hist_pre is not None and pre_mid > 0
+    s2_k = _build_hist11_compact_split_batched_kernel(two_zone=two_zone)
+    cfg2 = mx.array([out_k, n_sinks, n_local, pre_mid if two_zone else 0], dtype=mx.uint32)
+    n_tg2 = max(1, (max_mid_len + 1023) // 1024)
+    s2_inputs = (
+        [ord16_pre, hist_pre, ord16_suf, hist_suf, slot_lengths_u32, cfg2]
+        if two_zone
+        else [ord16_suf, hist_suf, slot_lengths_u32, cfg2]
+    )
+    surv_raw, _cnt, bnd_idx, bnd_ord, bnd_meta = s2_k(
+        inputs=s2_inputs,
+        output_shapes=[
+            (b_act, h_kv, out_k),
+            (bh, 2),
+            (bh, MAX_EXACT_BND),
+            (bh, MAX_EXACT_BND),
+            (bh, 4),
+        ],
+        output_dtypes=[mx.int32, mx.uint32, mx.int32, mx.uint16, mx.uint32],
+        grid=(n_tg2 * 256, bh, 1),
+        threadgroup=(256, 1, 1),
+        init_value=0,
+    )
+    s3_k = _build_hist11_bnd_finalize_kernel()
+    (surv_flat,) = s3_k(
+        inputs=[surv_raw.reshape(bh, out_k), bnd_idx, bnd_ord, bnd_meta],
+        output_shapes=[(bh, out_k)],
+        output_dtypes=[mx.int32],
+        grid=(256, bh, 1),
+        threadgroup=(256, 1, 1),
+    )
+    return surv_flat.reshape(b_act, h_kv, out_k)
+
+
+def _score_fp16_shared_prefix_hist11(
+    q_3d: mx.array,
+    k_prefix_centered: mx.array,
+    pre_valid_lens_u32: mx.array,
+    *,
+    n_sinks: int,
+    pre_mid: int,
+) -> tuple[mx.array, mx.array]:
+    """Compute exact centered FP16/BF16 shared-prefix GEMM scores -> `(ord16_pre, hist_pre)` in O(1) prefix RAM."""
+    b_act, h_q, d = int(q_3d.shape[0]), int(q_3d.shape[1]), int(q_3d.shape[2])
+    h_kv = int(k_prefix_centered.shape[0])
+    gqa = h_q // h_kv
+    k_mid = k_prefix_centered[:, n_sinks : n_sinks + pre_mid, :]  # [H_kv, pre_mid, D]
+    q_h_bg_d = mx.transpose(q_3d.reshape(b_act, h_kv, gqa, d), (1, 0, 2, 3)).reshape(h_kv, b_act * gqa, d)
+    sc_dt = k_mid.dtype if k_mid.dtype in (mx.float16, mx.bfloat16) else mx.float32  # guard: allow-fp32
+    pre_scores = mx.contiguous(mx.matmul(q_h_bg_d.astype(sc_dt), mx.swapaxes(k_mid.astype(sc_dt), -1, -2)))
+    cfg = mx.array([h_kv, b_act, pre_mid], dtype=mx.uint32)
+    n_tg = max(1, (pre_mid + 255) // 256)
+    kern = _build_fp16_prefix_ord16_hist_kernel(gqa)
+    ord16_pre, hist_pre = kern(
+        inputs=[pre_scores, pre_valid_lens_u32, cfg],
+        output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, 2048)],
+        output_dtypes=[mx.uint16, mx.uint32],
+        grid=(n_tg * 256, b_act * h_kv, 1),
+        threadgroup=(256, 1, 1),
+        init_value=0,
+    )
+    return ord16_pre, hist_pre
+
+
+def hist11_exact_shortlist_defl240_batched(
+    q_3d: mx.array,
+    mus_f32: mx.array,
+    e0s_f32: mx.array,
+    s_heads_f32: mx.array,
+    r_base_pad_f16: mx.array,
+    c_pre_f32: mx.array,
+    keys_u64_4d: mx.array,
+    *,
+    slot_lengths: Sequence[int] | np.ndarray,
+    slot_ids: Sequence[int] | np.ndarray | None = None,
+    k_total: int = 512,
+    n_sinks: int = 16,
+    n_local: int = 128,
+    profile: RoPEProfile = ROPE_QWEN35_D256,
+    positions: mx.array | None = None,
+    shared_prefix_len: int = 0,
+    shared_prefix_k_centered: mx.array | None = None,
+    shared_prefix_mu_post: mx.array | None = None,
+    shared_prefix_u64: mx.array | None = None,
+    shared_prefix_cal: dict[str, Any] | None = None,
+) -> mx.array:
+    """Batched 4D `Hist11Exact` shortlist (`[B_act, H_kv, out_k]` int32) for `Defl240-Q4-32B` (`D=256`)."""
+    b_act, h_q = int(q_3d.shape[0]), int(q_3d.shape[1])
+    h_kv = int(keys_u64_4d.shape[1])
+    gqa = h_q // h_kv
+    lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+    max_l = int(np.max(lens_np)) if b_act > 0 else 0
+    if b_act == 0 or max_l == 0:
+        return mx.zeros((b_act, h_kv, 0), dtype=mx.int32)
+
+    out_k = min(int(k_total), max_l)
+    if max_l <= int(k_total):
+        idx = mx.arange(out_k, dtype=mx.int32)[None, None, :]
+        lens_mx = mx.array(lens_np, dtype=mx.int32)[:, None, None]
+        return mx.broadcast_to(mx.where(idx < lens_mx, idx, mx.array(-1, dtype=mx.int32)), (b_act, h_kv, out_k))
+
+    slots_np = np.arange(b_act, dtype=np.uint32) if slot_ids is None else np.asarray(slot_ids, dtype=np.uint32).reshape(b_act)
+    slots_u32 = mx.array(slots_np, dtype=mx.uint32)
+    lens_u32 = mx.array(lens_np.astype(np.uint32), dtype=mx.uint32)
+
+    l_pre = int(shared_prefix_len)
+    pre_mid = max(0, l_pre - int(n_sinks)) if l_pre > 0 else 0
+    mid_lens_np = np.where(lens_np > out_k, np.maximum(0, lens_np - int(n_sinks) - int(n_local)), 0).astype(np.uint32)
+    max_mid_len = int(np.max(mid_lens_np))
+
+    has_two_zone = pre_mid > 0 and (shared_prefix_k_centered is not None or shared_prefix_u64 is not None)
+    ref_mu = shared_prefix_mu_post if has_two_zone else None
+
+    if has_two_zone:
+        pre_valid_np = np.minimum(mid_lens_np, np.uint32(pre_mid))
+        suf_valid_np = np.where(mid_lens_np > pre_mid, mid_lens_np - np.uint32(pre_mid), np.uint32(0))
+        start_suf_np = np.zeros((b_act,), dtype=np.uint32)
+        pos_suf_np = np.full((b_act,), np.uint32(l_pre), dtype=np.uint32)
+        pre_valid_u32 = mx.array(pre_valid_np, dtype=mx.uint32)
+        if shared_prefix_k_centered is not None:
+            ord16_pre, hist_pre = _score_fp16_shared_prefix_hist11(
+                q_3d, shared_prefix_k_centered, pre_valid_u32, n_sinks=int(n_sinks), pre_mid=pre_mid
+            )
+        else:
+            assert shared_prefix_u64 is not None and shared_prefix_cal is not None
+            zero_slots = mx.zeros((b_act,), dtype=mx.uint32)
+            qp_pre, qm_pre, qab_pre = q_prep_defl240_batched_metal(
+                q_3d,
+                zero_slots,
+                shared_prefix_cal["mus_4d"],
+                shared_prefix_cal["e0s_4d"],
+                shared_prefix_cal["s_heads_3d"],
+                shared_prefix_cal["r_base_pad_f16"],
+                shared_prefix_cal["c_pre_4d"],
+                profile=profile,
+                ref_mu_f32=ref_mu,
+            )
+            s1_pre = _build_defl240_hist11_stage1_batched_kernel(gqa, profile, variant="spectral_split")
+            n_tg_pre = max(1, (pre_mid + 255) // 256)
+            ord16_pre, hist_pre = s1_pre(
+                inputs=[
+                    qp_pre, qm_pre, qab_pre, shared_prefix_u64,
+                    zero_slots,
+                    mx.full((b_act,), int(n_sinks), dtype=mx.uint32),
+                    mx.full((b_act,), int(n_sinks), dtype=mx.uint32),
+                    pre_valid_u32,
+                    mx.array([pre_mid], dtype=mx.uint32),
+                ],
+                output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, 2048)],
+                output_dtypes=[mx.uint16, mx.uint32],
+                grid=(n_tg_pre * 256, b_act * h_kv, 1),
+                threadgroup=(256, 1, 1),
+                init_value=0,
+            )
+    else:
+        ord16_pre, hist_pre = None, None
+        suf_valid_np = mid_lens_np
+        start_suf_np = np.full((b_act,), np.uint32(max(0, int(n_sinks) - l_pre)), dtype=np.uint32)
+        pos_suf_np = np.full((b_act,), np.uint32(int(n_sinks)), dtype=np.uint32)
+
+    max_suf_len = int(np.max(suf_valid_np)) if b_act > 0 else 0
+    if max_suf_len > 0:
+        qp_suf, qm_suf, qab_suf = q_prep_defl240_batched_metal(
+            q_3d, slots_u32, mus_f32, e0s_f32, s_heads_f32, r_base_pad_f16, c_pre_f32,
+            profile=profile, ref_mu_f32=ref_mu,
+        )
+        variant: Literal["spectral_split", "positions"] = "positions" if positions is not None else "spectral_split"
+        s1_k = _build_defl240_hist11_stage1_batched_kernel(gqa, profile, variant=variant)
+        s1_in: list[mx.array] = [
+            qp_suf, qm_suf, qab_suf, keys_u64_4d,
+            slots_u32,
+            mx.array(start_suf_np, dtype=mx.uint32),
+            mx.array(pos_suf_np, dtype=mx.uint32),
+            mx.array(suf_valid_np, dtype=mx.uint32),
+            mx.array([max_suf_len], dtype=mx.uint32),
+        ]
+        if positions is not None:
+            s1_in.append(mx.contiguous(positions.astype(mx.uint32)))
+        n_tg_suf = max(1, (max_suf_len + 255) // 256)
+        ord16_suf, hist_suf = s1_k(
+            inputs=s1_in,
+            output_shapes=[(b_act, h_kv, max_suf_len), (b_act, h_kv, 2048)],
+            output_dtypes=[mx.uint16, mx.uint32],
+            grid=(n_tg_suf * 256, b_act * h_kv, 1),
+            threadgroup=(256, 1, 1),
+            init_value=0,
+        )
+    else:
+        ord16_suf = mx.zeros((b_act, h_kv, 1), dtype=mx.uint16)
+        hist_suf = mx.zeros((b_act, h_kv, 2048), dtype=mx.uint32)
+
+    return _run_hist11_batched_finalize(
+        b_act, h_kv, out_k, max_mid_len, lens_u32,
+        n_sinks=int(n_sinks), n_local=int(n_local),
+        ord16_suf=ord16_suf, hist_suf=hist_suf,
+        ord16_pre=ord16_pre, hist_pre=hist_pre,
+        pre_mid=pre_mid if has_two_zone else 0,
+    )
+
+
+def hist11_exact_shortlist_defl128_batched(
+    q_3d: mx.array,
+    mus_f32: mx.array,
+    e0s_f32: mx.array,
+    s_heads_f32: mx.array,
+    r_base_pad_f16: mx.array,
+    c_pre_f32: mx.array,
+    keys_u64_4d: mx.array,
+    *,
+    slot_lengths: Sequence[int] | np.ndarray,
+    slot_ids: Sequence[int] | np.ndarray | None = None,
+    k_total: int = 512,
+    n_sinks: int = 16,
+    n_local: int = 128,
+    profile: RoPEProfile = ROPE_LLAMA31_D128,
+    positions: mx.array | None = None,
+    shared_prefix_len: int = 0,
+    shared_prefix_k_centered: mx.array | None = None,
+    shared_prefix_mu_post: mx.array | None = None,
+    shared_prefix_u64: mx.array | None = None,
+    shared_prefix_cal: dict[str, Any] | None = None,
+) -> mx.array:
+    """Batched 4D `Hist11Exact` shortlist (`[B_act, H_kv, out_k]` int32) for `KeySketchDeflated32B` (`D=128`)."""
+    b_act, h_q = int(q_3d.shape[0]), int(q_3d.shape[1])
+    h_kv = int(keys_u64_4d.shape[1])
+    gqa = h_q // h_kv
+    lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+    max_l = int(np.max(lens_np)) if b_act > 0 else 0
+    if b_act == 0 or max_l == 0:
+        return mx.zeros((b_act, h_kv, 0), dtype=mx.int32)
+
+    out_k = min(int(k_total), max_l)
+    if max_l <= int(k_total):
+        idx = mx.arange(out_k, dtype=mx.int32)[None, None, :]
+        lens_mx = mx.array(lens_np, dtype=mx.int32)[:, None, None]
+        return mx.broadcast_to(mx.where(idx < lens_mx, idx, mx.array(-1, dtype=mx.int32)), (b_act, h_kv, out_k))
+
+    slots_np = np.arange(b_act, dtype=np.uint32) if slot_ids is None else np.asarray(slot_ids, dtype=np.uint32).reshape(b_act)
+    slots_u32 = mx.array(slots_np, dtype=mx.uint32)
+    lens_u32 = mx.array(lens_np.astype(np.uint32), dtype=mx.uint32)
+
+    l_pre = int(shared_prefix_len)
+    pre_mid = max(0, l_pre - int(n_sinks)) if l_pre > 0 else 0
+    mid_lens_np = np.where(lens_np > out_k, np.maximum(0, lens_np - int(n_sinks) - int(n_local)), 0).astype(np.uint32)
+    max_mid_len = int(np.max(mid_lens_np))
+
+    has_two_zone = pre_mid > 0 and (shared_prefix_k_centered is not None or shared_prefix_u64 is not None)
+    ref_mu = shared_prefix_mu_post if has_two_zone else None
+
+    if has_two_zone:
+        pre_valid_np = np.minimum(mid_lens_np, np.uint32(pre_mid))
+        suf_valid_np = np.where(mid_lens_np > pre_mid, mid_lens_np - np.uint32(pre_mid), np.uint32(0))
+        start_suf_np = np.zeros((b_act,), dtype=np.uint32)
+        pos_suf_np = np.full((b_act,), np.uint32(l_pre), dtype=np.uint32)
+        pre_valid_u32 = mx.array(pre_valid_np, dtype=mx.uint32)
+        if shared_prefix_k_centered is not None:
+            ord16_pre, hist_pre = _score_fp16_shared_prefix_hist11(
+                q_3d, shared_prefix_k_centered, pre_valid_u32, n_sinks=int(n_sinks), pre_mid=pre_mid
+            )
+        else:
+            assert shared_prefix_u64 is not None and shared_prefix_cal is not None
+            zero_slots = mx.zeros((b_act,), dtype=mx.uint32)
+            qp_pre, qm_pre, qab_pre = q_prep_defl128_batched_metal(
+                q_3d,
+                zero_slots,
+                shared_prefix_cal["mus_4d"],
+                shared_prefix_cal["e0s_4d"],
+                shared_prefix_cal["s_heads_3d"],
+                shared_prefix_cal["r_base_pad_f16"],
+                shared_prefix_cal["c_pre_4d"],
+                profile=profile,
+                ref_mu_f32=ref_mu,
+            )
+            s1_pre = _build_defl128_hist11_stage1_batched_kernel(gqa, profile, variant="spectral_split")
+            n_tg_pre = max(1, (pre_mid + 255) // 256)
+            ord16_pre, hist_pre = s1_pre(
+                inputs=[
+                    qp_pre, qm_pre, qab_pre, shared_prefix_u64,
+                    zero_slots,
+                    mx.full((b_act,), int(n_sinks), dtype=mx.uint32),
+                    mx.full((b_act,), int(n_sinks), dtype=mx.uint32),
+                    pre_valid_u32,
+                    mx.array([pre_mid], dtype=mx.uint32),
+                ],
+                output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, 2048)],
+                output_dtypes=[mx.uint16, mx.uint32],
+                grid=(n_tg_pre * 256, b_act * h_kv, 1),
+                threadgroup=(256, 1, 1),
+                init_value=0,
+            )
+    else:
+        ord16_pre, hist_pre = None, None
+        suf_valid_np = mid_lens_np
+        start_suf_np = np.full((b_act,), np.uint32(max(0, int(n_sinks) - l_pre)), dtype=np.uint32)
+        pos_suf_np = np.full((b_act,), np.uint32(int(n_sinks)), dtype=np.uint32)
+
+    max_suf_len = int(np.max(suf_valid_np)) if b_act > 0 else 0
+    if max_suf_len > 0:
+        qp_suf, qm_suf, qab_suf = q_prep_defl128_batched_metal(
+            q_3d, slots_u32, mus_f32, e0s_f32, s_heads_f32, r_base_pad_f16, c_pre_f32,
+            profile=profile, ref_mu_f32=ref_mu,
+        )
+        variant: Literal["spectral_split", "positions"] = "positions" if positions is not None else "spectral_split"
+        s1_k = _build_defl128_hist11_stage1_batched_kernel(gqa, profile, variant=variant)
+        s1_in: list[mx.array] = [
+            qp_suf, qm_suf, qab_suf, keys_u64_4d,
+            slots_u32,
+            mx.array(start_suf_np, dtype=mx.uint32),
+            mx.array(pos_suf_np, dtype=mx.uint32),
+            mx.array(suf_valid_np, dtype=mx.uint32),
+            mx.array([max_suf_len], dtype=mx.uint32),
+        ]
+        if positions is not None:
+            s1_in.append(mx.contiguous(positions.astype(mx.uint32)))
+        n_tg_suf = max(1, (max_suf_len + 255) // 256)
+        ord16_suf, hist_suf = s1_k(
+            inputs=s1_in,
+            output_shapes=[(b_act, h_kv, max_suf_len), (b_act, h_kv, 2048)],
+            output_dtypes=[mx.uint16, mx.uint32],
+            grid=(n_tg_suf * 256, b_act * h_kv, 1),
+            threadgroup=(256, 1, 1),
+            init_value=0,
+        )
+    else:
+        ord16_suf = mx.zeros((b_act, h_kv, 1), dtype=mx.uint16)
+        hist_suf = mx.zeros((b_act, h_kv, 2048), dtype=mx.uint32)
+
+    return _run_hist11_batched_finalize(
+        b_act, h_kv, out_k, max_mid_len, lens_u32,
+        n_sinks=int(n_sinks), n_local=int(n_local),
+        ord16_suf=ord16_suf, hist_suf=hist_suf,
+        ord16_pre=ord16_pre, hist_pre=hist_pre,
+        pre_mid=pre_mid if has_two_zone else 0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6C. Batched 4D Stage-2 Sparse Gather (`BF16`, `Q8`/`Q4-QuaRot` HT, `O(1)` Prefix)
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=64)
+def _build_sparse_gather_sdpa_4d_batched_kernel(
+    head_dim: int,
+    gqa_ratio: int,
+    layout: Literal["th", "ht"],
+    scale: float,
+    num_splits: int = 4,
+    has_prefix: bool = False,
+):
+    """Batched 4D (`B_act >= 1`) zero-copy BF16 sparse-gather FlashDecoding (`D in {128,256,512}`, optional `1x` prefix)."""
+    assert head_dim in (128, 256, 512)
+    assert layout in ("th", "ht")
+    elems = head_dim // 32
+    n_sg = 4 if head_dim == 512 else 8
+    in_names = ["Q", "K", "V", "survivors", "slot_ids"]
+    if has_prefix:
+        in_names.extend(["K_pre", "V_pre"])
+
+    if layout == "th":
+        addr_code = f"""
+    const size_t L_CAP = size_t(K_shape[1]);
+    const size_t H_KV = size_t(K_shape[2]);
+    const size_t slot_base = size_t(slot_id) * L_CAP * H_KV * {head_dim}u;
+        """
+        tok_addr_suf = f"slot_base + (size_t(suf_t) * H_KV + size_t(kv_h)) * {head_dim}u + d0"
+        pre_addr_decl = f"const size_t L_PRE = size_t(K_pre_shape[1]);" if has_prefix else ""
+        tok_addr_pre = f"(size_t(tok_u) * H_KV + size_t(kv_h)) * {head_dim}u + d0"
+    else:
+        addr_code = f"""
+    const size_t H_KV = size_t(K_shape[1]);
+    const size_t L_CAP = size_t(K_shape[2]);
+    const size_t slot_h_base = (size_t(slot_id) * H_KV + size_t(kv_h)) * L_CAP * {head_dim}u;
+        """
+        tok_addr_suf = f"slot_h_base + size_t(suf_t) * {head_dim}u + d0"
+        pre_addr_decl = (
+            f"const size_t L_PRE = size_t(K_pre_shape[2]);\n"
+            f"    const size_t pre_h_base = size_t(kv_h) * L_PRE * {head_dim}u + d0;"
+            if has_prefix
+            else ""
+        )
+        tok_addr_pre = f"pre_h_base + size_t(tok_u) * {head_dim}u"
+
+    if has_prefix:
+        kv_loop_body = f"""
+        const uint tok_u = uint(tok_i);
+        float psum = 0.0f;
+        float v_tmp[ELEMS];
+        if (tok_u < uint(L_PRE)) {{
+            const size_t pb = {tok_addr_pre};
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; ++i) {{
+                psum = metal::fma(q_reg[i], float(K_pre[pb + i]), psum);
+                v_tmp[i] = float(V_pre[pb + i]);
+            }}
+        }} else {{
+            const uint suf_t = tok_u - uint(L_PRE);
+            const size_t tb = {tok_addr_suf};
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; ++i) {{
+                psum = metal::fma(q_reg[i], float(K[tb + i]), psum);
+                v_tmp[i] = float(V[tb + i]);
+            }}
+        }}
+        float score = simd_sum(psum) * SCALE;
+        float m_new = metal::max(m_val, score);
+        float alpha = (l_val > 0.0f) ? metal::exp(m_val - m_new) : 0.0f;
+        float p = metal::exp(score - m_new);
+        l_val = metal::fma(l_val, alpha, p);
+        m_val = m_new;
+        #pragma unroll
+        for (uint i = 0u; i < ELEMS; ++i) {{
+            o_reg[i] = metal::fma(o_reg[i], alpha, p * v_tmp[i]);
+        }}
+        """
+    else:
+        kv_loop_body = f"""
+        const uint suf_t = uint(tok_i);
+        const size_t tb = {tok_addr_suf};
+        float psum = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < ELEMS; ++i) {{
+            psum = metal::fma(q_reg[i], float(K[tb + i]), psum);
+        }}
+        float score = simd_sum(psum) * SCALE;
+        float m_new = metal::max(m_val, score);
+        float alpha = (l_val > 0.0f) ? metal::exp(m_val - m_new) : 0.0f;
+        float p = metal::exp(score - m_new);
+        l_val = metal::fma(l_val, alpha, p);
+        m_val = m_new;
+        #pragma unroll
+        for (uint i = 0u; i < ELEMS; ++i) {{
+            o_reg[i] = metal::fma(o_reg[i], alpha, p * float(V[tb + i]));
+        }}
+        """
+
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint NUM_SPLITS = {num_splits}u;
+    constexpr uint HEAD_DIM = {head_dim}u;
+    constexpr uint ELEMS = {elems}u;
+    constexpr uint N_SG = {n_sg}u;
+    constexpr float SCALE = {scale:.10f}f;
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint split_id = threadgroup_position_in_grid.y;
+    const uint bh = threadgroup_position_in_grid.z;
+    const uint H_Q = uint(Q_shape[1]);
+    const uint bi = bh / H_Q;
+    const uint q_h = bh % H_Q;
+    const uint kv_h = q_h / GQA;
+    const uint slot_id = uint(slot_ids[bi]);
+    const uint surv_rows = uint(survivors_shape[1]);
+    const uint top_k = uint(survivors_shape[2]);
+    const uint surv_h = (surv_rows == 1u) ? 0u : ((surv_rows == H_Q) ? q_h : kv_h);
+    const uint d0 = lane * ELEMS;
+{addr_code}
+    {pre_addr_decl}
+
+    float q_reg[ELEMS];
+    const size_t q_base = size_t(bh) * HEAD_DIM + d0;
+    #pragma unroll
+    for (uint i = 0u; i < ELEMS; ++i) q_reg[i] = float(Q[q_base + i]);
+
+    const uint chunk = (top_k + NUM_SPLITS - 1u) / NUM_SPLITS;
+    const uint j_start = split_id * chunk;
+    const uint j_end = min(j_start + chunk, top_k);
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float o_reg[ELEMS];
+    #pragma unroll
+    for (uint i = 0u; i < ELEMS; ++i) o_reg[i] = 0.0f;
+
+    const size_t surv_base = (size_t(bi) * surv_rows + surv_h) * top_k;
+    for (uint j = j_start + sg; j < j_end; j += N_SG) {{
+        const int tok_i = int(survivors[surv_base + j]);
+        if (tok_i < 0) continue;
+{kv_loop_body}
+    }}
+
+    threadgroup float sh_m[N_SG];
+    threadgroup float sh_l[N_SG];
+    threadgroup float sh_o[N_SG * HEAD_DIM];
+    if (lane == 0u) {{
+        sh_m[sg] = m_val;
+        sh_l[sg] = l_val;
+    }}
+    #pragma unroll
+    for (uint i = 0u; i < ELEMS; ++i) sh_o[sg * HEAD_DIM + d0 + i] = o_reg[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {{
+        float m_all = -1e30f;
+        #pragma unroll
+        for (uint s = 0u; s < N_SG; ++s) {{
+            if (sh_l[s] > 0.0f) m_all = metal::max(m_all, sh_m[s]);
+        }}
+        float l_all = 0.0f;
+        float w_sg[N_SG];
+        #pragma unroll
+        for (uint s = 0u; s < N_SG; ++s) {{
+            float w = (sh_l[s] > 0.0f) ? metal::exp(sh_m[s] - m_all) : 0.0f;
+            w_sg[s] = w;
+            l_all += sh_l[s] * w;
+        }}
+        const size_t out_slot = size_t(bh) * NUM_SPLITS + split_id;
+        if (lane == 0u) {{
+            m_out[out_slot] = m_all;
+            l_out[out_slot] = l_all;
+        }}
+        const size_t o_base = out_slot * HEAD_DIM + d0;
+        #pragma unroll
+        for (uint i = 0u; i < ELEMS; ++i) {{
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < N_SG; ++s) acc = metal::fma(sh_o[s * HEAD_DIM + d0 + i], w_sg[s], acc);
+            o_out[o_base + i] = acc;
+        }}
+    }}
+    """
+    sc_tag = f"sc{int(round(scale * 1_000_000))}"
+    pre_tag = "_pre" if has_prefix else ""
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_sg4d_batched_bf16_{layout}_d{head_dim}_gqa{gqa_ratio}_{sc_tag}_sp{num_splits}{pre_tag}",
+        input_names=in_names,
+        output_names=["o_out", "m_out", "l_out"],
+        source=source,
+    )
+
+
+def sparse_gather_sdpa_4d_batched_metal(
+    q_bf16: mx.array,
+    k_4d_bf16: mx.array,
+    v_4d_bf16: mx.array,
+    survivors_i32: mx.array,
+    *,
+    layout: Literal["th", "ht"] = "ht",
+    slot_ids: mx.array | Sequence[int] | None = None,
+    num_splits: int = 4,
+    scale: float | None = None,
+    k_prefix_bf16: mx.array | None = None,
+    v_prefix_bf16: mx.array | None = None,
+) -> mx.array:
+    """Batched 4D (`B_act >= 1`) zero-copy Split-K BF16 FlashDecoding (`[B_act, H_q, D]`) with optional `1x` prefix."""
+    b_act, h_q, head_dim = int(q_bf16.shape[0]), int(q_bf16.shape[1]), int(q_bf16.shape[2])
+    h_kv = int(k_4d_bf16.shape[2]) if layout == "th" else int(k_4d_bf16.shape[1])
+    gqa = h_q // h_kv
+    eff_scale = (1.0 / math.sqrt(float(head_dim))) if scale is None else float(scale)
+    has_pre = k_prefix_bf16 is not None and v_prefix_bf16 is not None
+    kern = _build_sparse_gather_sdpa_4d_batched_kernel(head_dim, gqa, layout, eff_scale, num_splits, has_pre)
+    s_u32 = (
+        mx.arange(b_act, dtype=mx.uint32)
+        if slot_ids is None
+        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
+    )
+    inputs: list[mx.array] = [
+        mx.contiguous(q_bf16),
+        k_4d_bf16,
+        v_4d_bf16,
+        mx.contiguous(survivors_i32.astype(mx.int32)),
+        s_u32,
+    ]
+    if has_pre:
+        assert k_prefix_bf16 is not None and v_prefix_bf16 is not None
+        kp4 = k_prefix_bf16[None, ...] if k_prefix_bf16.ndim == 3 else k_prefix_bf16
+        vp4 = v_prefix_bf16[None, ...] if v_prefix_bf16.ndim == 3 else v_prefix_bf16
+        inputs.extend([mx.contiguous(kp4), mx.contiguous(vp4)])
+    n_sg = 4 if head_dim == 512 else 8
+    bh = b_act * h_q
+    o_part, m_part, l_part = kern(  # guard: allow-fp32
+        inputs=inputs,
+        output_shapes=[(bh, num_splits, head_dim), (bh, num_splits), (bh, num_splits)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        grid=(32, n_sg * num_splits, bh),
+        threadgroup=(32, n_sg, 1),
+    )
+    return splitk_reduce_metal(o_part, m_part, l_part, head_dim=head_dim, num_splits=num_splits).reshape(
+        b_act, h_q, head_dim
+    )
+
+
+@lru_cache(maxsize=64)
+def _build_sparse_gather_sdpa_4d_quant_ht_batched_kernel(
+    head_dim: int,
+    gqa_ratio: int,
+    bits: Literal[8, 4],
+    scale: float,
+    num_splits: int = 4,
+    has_prefix: bool = False,
+):
+    """Batched 4D (`B_act >= 1`) quantized `Q8`/`Q4-QuaRot` (`g=64`) `HT` FlashDecoding (`D in {128, 256}`)."""
+    assert head_dim in (128, 256)
+    assert bits in (8, 4)
+    elems = head_dim // 32
+    n_groups = head_dim // 64
+    in_names = ["Q", "Kw", "Ks", "Kb", "Vw", "Vs", "Vb", "survivors", "slot_ids"]
+    if has_prefix:
+        in_names.extend(["K_pre", "V_pre"])
+
+    if head_dim == 256 and bits == 8:
+        stride_decls = """
+    const size_t H_KV  = size_t(Kw_shape[1]);
+    const size_t L_CAP = size_t(Kw_shape[2]);
+    const uint grp = lane >> 3;
+    const size_t slot_h = size_t(slot_id) * H_KV + size_t(kv_h);
+    const size_t w_base_h = slot_h * L_CAP * 64u + lane * 2u;
+    const size_t s_base_h = slot_h * L_CAP * 4u + grp;
+        """
+        load_quant_kv = """
+        const size_t w_off = w_base_h + size_t(suf_t) * 64u;
+        const size_t s_off = s_base_h + size_t(suf_t) * 4u;
+        const float ks = float(Ks[s_off]);
+        const float kb = float(Kb[s_off]);
+        const uint w0 = Kw[w_off + 0u];
+        const uint w1 = Kw[w_off + 1u];
+        psum = metal::fma(q_reg[0], metal::fma(float( w0        & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[1], metal::fma(float((w0 >>  8) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[2], metal::fma(float((w0 >> 16) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[3], metal::fma(float((w0 >> 24) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[4], metal::fma(float( w1        & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[5], metal::fma(float((w1 >>  8) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[6], metal::fma(float((w1 >> 16) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[7], metal::fma(float((w1 >> 24) & 0xFFu), ks, kb), psum);
+        const float vs = float(Vs[s_off]);
+        const float vb = float(Vb[s_off]);
+        const uint vw0 = Vw[w_off + 0u];
+        const uint vw1 = Vw[w_off + 1u];
+        v_tmp[0] = metal::fma(float( vw0        & 0xFFu), vs, vb);
+        v_tmp[1] = metal::fma(float((vw0 >>  8) & 0xFFu), vs, vb);
+        v_tmp[2] = metal::fma(float((vw0 >> 16) & 0xFFu), vs, vb);
+        v_tmp[3] = metal::fma(float((vw0 >> 24) & 0xFFu), vs, vb);
+        v_tmp[4] = metal::fma(float( vw1        & 0xFFu), vs, vb);
+        v_tmp[5] = metal::fma(float((vw1 >>  8) & 0xFFu), vs, vb);
+        v_tmp[6] = metal::fma(float((vw1 >> 16) & 0xFFu), vs, vb);
+        v_tmp[7] = metal::fma(float((vw1 >> 24) & 0xFFu), vs, vb);
+        """
+    elif head_dim == 256 and bits == 4:
+        stride_decls = """
+    const size_t H_KV  = size_t(Kw_shape[1]);
+    const size_t L_CAP = size_t(Kw_shape[2]);
+    const uint grp = lane >> 3;
+    const size_t slot_h = size_t(slot_id) * H_KV + size_t(kv_h);
+    const size_t w_base_h = slot_h * L_CAP * 32u + lane;
+    const size_t s_base_h = slot_h * L_CAP * 4u + grp;
+        """
+        load_quant_kv = """
+        const size_t w_off = w_base_h + size_t(suf_t) * 32u;
+        const size_t s_off = s_base_h + size_t(suf_t) * 4u;
+        const float ks = float(Ks[s_off]);
+        const float kb = float(Kb[s_off]);
+        const uint kw = Kw[w_off];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            psum = metal::fma(q_reg[i], metal::fma(float((kw >> (i * 4u)) & 0xFu), ks, kb), psum);
+        }
+        const float vs = float(Vs[s_off]);
+        const float vb = float(Vb[s_off]);
+        const uint vw = Vw[w_off];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            v_tmp[i] = metal::fma(float((vw >> (i * 4u)) & 0xFu), vs, vb);
+        }
+        """
+    elif head_dim == 128 and bits == 8:
+        stride_decls = """
+    const size_t H_KV  = size_t(Kw_shape[1]);
+    const size_t L_CAP = size_t(Kw_shape[2]);
+    const uint grp = lane >> 4;
+    const size_t slot_h = size_t(slot_id) * H_KV + size_t(kv_h);
+    const size_t w_base_h = slot_h * L_CAP * 32u + lane;
+    const size_t s_base_h = slot_h * L_CAP * 2u + grp;
+        """
+        load_quant_kv = """
+        const size_t w_off = w_base_h + size_t(suf_t) * 32u;
+        const size_t s_off = s_base_h + size_t(suf_t) * 2u;
+        const float ks = float(Ks[s_off]);
+        const float kb = float(Kb[s_off]);
+        const uint w0 = Kw[w_off];
+        psum = metal::fma(q_reg[0], metal::fma(float( w0        & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[1], metal::fma(float((w0 >>  8) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[2], metal::fma(float((w0 >> 16) & 0xFFu), ks, kb), psum);
+        psum = metal::fma(q_reg[3], metal::fma(float((w0 >> 24) & 0xFFu), ks, kb), psum);
+        const float vs = float(Vs[s_off]);
+        const float vb = float(Vb[s_off]);
+        const uint vw0 = Vw[w_off];
+        v_tmp[0] = metal::fma(float( vw0        & 0xFFu), vs, vb);
+        v_tmp[1] = metal::fma(float((vw0 >>  8) & 0xFFu), vs, vb);
+        v_tmp[2] = metal::fma(float((vw0 >> 16) & 0xFFu), vs, vb);
+        v_tmp[3] = metal::fma(float((vw0 >> 24) & 0xFFu), vs, vb);
+        """
+    else:
+        stride_decls = """
+    const size_t H_KV  = size_t(Kw_shape[1]);
+    const size_t L_CAP = size_t(Kw_shape[2]);
+    const uint grp = lane >> 4;
+    const uint nib_shift = (lane & 1u) * 16u;
+    const size_t slot_h = size_t(slot_id) * H_KV + size_t(kv_h);
+    const size_t w_base_h = slot_h * L_CAP * 16u + (lane >> 1);
+    const size_t s_base_h = slot_h * L_CAP * 2u + grp;
+        """
+        load_quant_kv = """
+        const size_t w_off = w_base_h + size_t(suf_t) * 16u;
+        const size_t s_off = s_base_h + size_t(suf_t) * 2u;
+        const float ks = float(Ks[s_off]);
+        const float kb = float(Kb[s_off]);
+        const uint kw = Kw[w_off] >> nib_shift;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            psum = metal::fma(q_reg[i], metal::fma(float((kw >> (i * 4u)) & 0xFu), ks, kb), psum);
+        }
+        const float vs = float(Vs[s_off]);
+        const float vb = float(Vb[s_off]);
+        const uint vw = Vw[w_off] >> nib_shift;
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            v_tmp[i] = metal::fma(float((vw >> (i * 4u)) & 0xFu), vs, vb);
+        }
+        """
+
+    pre_decl = (
+        f"const size_t L_PRE = size_t(K_pre_shape[2]);\n"
+        f"    const size_t pre_h_base = size_t(kv_h) * L_PRE * {head_dim}u + d0;"
+        if has_prefix
+        else ""
+    )
+    if has_prefix:
+        load_branch = f"""
+        const uint tok_u = uint(tok_i);
+        float psum = 0.0f;
+        float v_tmp[ELEMS];
+        if (tok_u < uint(L_PRE)) {{
+            const size_t pb = pre_h_base + size_t(tok_u) * HEAD_DIM;
+            #pragma unroll
+            for (uint i = 0u; i < ELEMS; ++i) {{
+                psum = metal::fma(q_reg[i], float(K_pre[pb + i]), psum);
+                v_tmp[i] = float(V_pre[pb + i]);
+            }}
+        }} else {{
+            const uint suf_t = tok_u - uint(L_PRE);
+{load_quant_kv}
+        }}
+        """
+    else:
+        load_branch = f"""
+        const uint suf_t = uint(tok_i);
+        float psum = 0.0f;
+        float v_tmp[ELEMS];
+{load_quant_kv}
+        """
+
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint NUM_SPLITS = {num_splits}u;
+    constexpr uint HEAD_DIM = {head_dim}u;
+    constexpr uint ELEMS = {elems}u;
+    constexpr float SCALE = {scale:.10f}f;
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint split_id = threadgroup_position_in_grid.y;
+    const uint bh = threadgroup_position_in_grid.z;
+    const uint H_Q = uint(Q_shape[1]);
+    const uint bi = bh / H_Q;
+    const uint q_h = bh % H_Q;
+    const uint kv_h = q_h / GQA;
+    const uint slot_id = uint(slot_ids[bi]);
+    const uint surv_rows = uint(survivors_shape[1]);
+    const uint top_k = uint(survivors_shape[2]);
+    const uint surv_h = (surv_rows == 1u) ? 0u : ((surv_rows == H_Q) ? q_h : kv_h);
+    const uint d0 = lane * ELEMS;
+{stride_decls}
+    {pre_decl}
+
+    float q_reg[ELEMS];
+    const size_t q_base = size_t(bh) * HEAD_DIM + d0;
+    #pragma unroll
+    for (uint i = 0u; i < ELEMS; ++i) q_reg[i] = float(Q[q_base + i]);
+
+    const uint chunk = (top_k + NUM_SPLITS - 1u) / NUM_SPLITS;
+    const uint j_start = split_id * chunk;
+    const uint j_end = min(j_start + chunk, top_k);
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    float o_reg[ELEMS];
+    #pragma unroll
+    for (uint i = 0u; i < ELEMS; ++i) o_reg[i] = 0.0f;
+
+    const size_t surv_base = (size_t(bi) * surv_rows + surv_h) * top_k;
+    for (uint j = j_start + sg; j < j_end; j += 8u) {{
+        const int tok_i = int(survivors[surv_base + j]);
+        if (tok_i < 0) continue;
+{load_branch}
+        float score = simd_sum(psum) * SCALE;
+        float m_new = metal::max(m_val, score);
+        float alpha = (l_val > 0.0f) ? metal::exp(m_val - m_new) : 0.0f;
+        float p = metal::exp(score - m_new);
+        l_val = metal::fma(l_val, alpha, p);
+        m_val = m_new;
+        #pragma unroll
+        for (uint i = 0u; i < ELEMS; ++i) o_reg[i] = metal::fma(o_reg[i], alpha, p * v_tmp[i]);
+    }}
+
+    threadgroup float sh_m[8];
+    threadgroup float sh_l[8];
+    threadgroup float sh_o[8 * HEAD_DIM];
+    if (lane == 0u) {{
+        sh_m[sg] = m_val;
+        sh_l[sg] = l_val;
+    }}
+    #pragma unroll
+    for (uint i = 0u; i < ELEMS; ++i) sh_o[sg * HEAD_DIM + d0 + i] = o_reg[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {{
+        float m_all = -1e30f;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {{
+            if (sh_l[s] > 0.0f) m_all = metal::max(m_all, sh_m[s]);
+        }}
+        float l_all = 0.0f;
+        float w_sg[8];
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {{
+            float w = (sh_l[s] > 0.0f) ? metal::exp(sh_m[s] - m_all) : 0.0f;
+            w_sg[s] = w;
+            l_all += sh_l[s] * w;
+        }}
+        const size_t out_slot = size_t(bh) * NUM_SPLITS + split_id;
+        if (lane == 0u) {{
+            m_out[out_slot] = m_all;
+            l_out[out_slot] = l_all;
+        }}
+        const size_t o_base = out_slot * HEAD_DIM + d0;
+        #pragma unroll
+        for (uint i = 0u; i < ELEMS; ++i) {{
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) acc = metal::fma(sh_o[s * HEAD_DIM + d0 + i], w_sg[s], acc);
+            o_out[o_base + i] = acc;
+        }}
+    }}
+    """
+    sc_tag = f"sc{int(round(scale * 1_000_000))}"
+    pre_tag = "_pre" if has_prefix else ""
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_sg4d_batched_ht_q{bits}_d{head_dim}_gqa{gqa_ratio}_{sc_tag}_sp{num_splits}{pre_tag}",
+        input_names=in_names,
+        output_names=["o_out", "m_out", "l_out"],
+        source=source,
+    )
+
+
+def sparse_gather_sdpa_4d_quant_ht_batched_metal(
+    q_bf16: mx.array,
+    k_q: tuple[mx.array, mx.array, mx.array],
+    v_q: tuple[mx.array, mx.array, mx.array],
+    survivors_i32: mx.array,
+    *,
+    bits: Literal[8, 4],
+    slot_ids: mx.array | Sequence[int] | None = None,
+    num_splits: int = 4,
+    scale: float | None = None,
+    use_quarot: bool = False,
+    q_already_rotated: bool = False,
+    return_rotated: bool = False,
+    k_prefix_bf16: mx.array | None = None,
+    v_prefix_bf16: mx.array | None = None,
+    prefix_rotated: bool = False,
+) -> mx.array:
+    """Batched 4D quantized (`Q8`/`Q4-QuaRot` g64) `HT` FlashDecoding (`[B_act, H_q, D]`), preserving shared-`H` invariant."""
+    b_act, h_q, head_dim = int(q_bf16.shape[0]), int(q_bf16.shape[1]), int(q_bf16.shape[2])
+    h_kv = int(k_q[0].shape[1])
+    gqa = h_q // h_kv
+    eff_scale = (1.0 / math.sqrt(float(head_dim))) if scale is None else float(scale)
+    has_pre = k_prefix_bf16 is not None and v_prefix_bf16 is not None
+
+    bank = None
+    if use_quarot:
+        from .kv_quant import get_hadamard_bank  # noqa: PLC0415
+
+        bank = get_hadamard_bank(head_dim)
+        q_in = q_bf16 if q_already_rotated else bank.transform(q_bf16, inverse=False)
+    else:
+        q_in = q_bf16
+
+    s_u32 = (
+        mx.arange(b_act, dtype=mx.uint32)
+        if slot_ids is None
+        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
+    )
+    inputs: list[mx.array] = [
+        mx.contiguous(q_in),
+        k_q[0], k_q[1], k_q[2],
+        v_q[0], v_q[1], v_q[2],
+        mx.contiguous(survivors_i32.astype(mx.int32)),
+        s_u32,
+    ]
+    if has_pre:
+        assert k_prefix_bf16 is not None and v_prefix_bf16 is not None
+        kp4 = k_prefix_bf16[None, ...] if k_prefix_bf16.ndim == 3 else k_prefix_bf16
+        vp4 = v_prefix_bf16[None, ...] if v_prefix_bf16.ndim == 3 else v_prefix_bf16
+        if use_quarot and not prefix_rotated:
+            assert bank is not None
+            kp4 = bank.transform(kp4, inverse=False)
+            vp4 = bank.transform(vp4, inverse=False)
+        inputs.extend([mx.contiguous(kp4), mx.contiguous(vp4)])
+
+    kern = _build_sparse_gather_sdpa_4d_quant_ht_batched_kernel(
+        head_dim, gqa, bits, eff_scale, num_splits, has_pre
+    )
+    bh = b_act * h_q
+    o_part, m_part, l_part = kern(  # guard: allow-fp32
+        inputs=inputs,
+        output_shapes=[(bh, num_splits, head_dim), (bh, num_splits), (bh, num_splits)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        grid=(32, 8 * num_splits, bh),
+        threadgroup=(32, 8, 1),
+    )
+    out = splitk_reduce_metal(o_part, m_part, l_part, head_dim=head_dim, num_splits=num_splits).reshape(
+        b_act, h_q, head_dim
+    )
+    if use_quarot and not return_rotated:
+        assert bank is not None
+        out = bank.transform(out, inverse=True)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 7. Chunk-Allocated `SketchKVCache` (Prefix Reuse, Eviction & Rollback Safe)
 # ---------------------------------------------------------------------------
 
-class SketchKVCache:
-    """Chunk-allocated `O(1)` 32 B/key KV sketch mirror pairing with a BF16 value/key bank.
+def _popcount_u64_np(arr_u64: np.ndarray) -> np.ndarray:
+    """Vectorized bit-count over any `uint64` NumPy array using a 256-byte LUT (pure CPU fallback)."""
+    lut = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+    b = np.ascontiguousarray(arr_u64, dtype=np.uint64).view(np.uint8).reshape(*arr_u64.shape, 8)
+    return np.sum(lut[b], axis=-1, dtype=np.int32)
 
-    Guarantees exact `0.0` drift across `rewind_to` (speculative rollback),
-    `prefix_snapshot`/`prefix_restore`, and non-contiguous rolling ring slots.
+
+def _select_topk_cpu_row(
+    scores_h_mid: np.ndarray,
+    *,
+    seq_len: int,
+    out_k: int,
+    n_sinks: int,
+    n_local: int,
+) -> np.ndarray:
+    """Pure-CPU exact `Hist11`-compatible top-K row selector (`[H_kv, out_k]` int32, `-1` ragged pad)."""
+    h_kv = int(scores_h_mid.shape[0])
+    out = np.full((h_kv, out_k), -1, dtype=np.int32)
+    if seq_len <= 0:
+        return out
+    if seq_len <= out_k:
+        out[:, :seq_len] = np.arange(seq_len, dtype=np.int32)[None, :]
+        return out
+    eff_sinks = min(n_sinks, seq_len)
+    eff_local = min(n_local, seq_len - eff_sinks)
+    local_start = seq_len - eff_local
+    mid_len = local_start - eff_sinks
+    k_mid = min(out_k - eff_sinks - eff_local, mid_len)
+    if eff_sinks > 0:
+        out[:, :eff_sinks] = np.arange(eff_sinks, dtype=np.int32)[None, :]
+    if k_mid > 0 and mid_len > 0:
+        for h in range(h_kv):
+            sc = scores_h_mid[h, :mid_len]
+            if k_mid >= mid_len:
+                top_idx = np.arange(mid_len, dtype=np.int32)
+            else:
+                part = np.argpartition(sc, mid_len - k_mid)[mid_len - k_mid :]
+                top_idx = part[np.argsort(sc[part])[::-1]].astype(np.int32)
+            out[h, eff_sinks : eff_sinks + k_mid] = top_idx + eff_sinks
+    if eff_local > 0:
+        out[:, eff_sinks + k_mid : eff_sinks + k_mid + eff_local] = (
+            np.arange(local_start, seq_len, dtype=np.int32)[None, :]
+        )
+    return out
+
+
+class SketchKVCache:
+    """Chunk-allocated `O(1)` 32 B/key KV sketch mirror (`D in {128, 256}`, `batch_size >= 1`).
+
+    Supports:
+      - 100% backward-compatible `B == 1` 3D layout (`[H_kv, cap, 4]`) & zero-sync GPU decode.
+      - Batched `B > 1` 4D layout (`[B, H_kv, cap, 4]`) with ragged per-slot `slot_lengths`,
+        arbitrary `slot_idx`, and O(1)-in-`B` rank-1 Householder projection (`r_base_pad_f16`).
+      - Split shared-prefix (`1x` FP16/BF16 or zero-copy `1x` sketch in `O(1)` RAM) vs
+        independent per-slot/per-file suffix calibration (`c_pre`, `mus`, `e0s`, `s_heads`),
+        eliminating FP8/UFP8 clipping on heterogeneous OOD batches with exact 0-drift prefix branching.
+      - Exact `0.0` drift across `rewind_to`/`rewind_slot`, `prefix_snapshot`/`prefix_restore`,
+        and non-contiguous rolling ring slots.
     """
 
     def __init__(
@@ -3194,38 +6351,68 @@ class SketchKVCache:
         *,
         n_kv_heads: int,
         head_dim: int = 256,
-        profile: RoPEProfile = ROPE_QWEN35_D256,
+        profile: RoPEProfile | None = None,
         chunk_step: int = 2048,
         n_sinks: int = 16,
         n_local: int = 128,
         k_total: int = 512,
         cal_tokens: int | None = None,
         seed: int = 20261206,
+        batch_size: int = 1,
     ) -> None:
-        if head_dim != 256:
-            raise NotImplementedError("SketchKVCache currently serves Defl240-Q4-32B (D=256).")
+        if head_dim not in (128, 256):
+            raise NotImplementedError("SketchKVCache serves Defl240-Q4-32B (D=256) and KeySketchDeflated32B (D=128).")
+        if int(batch_size) < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         if cal_tokens is not None and int(cal_tokens) < 1:
             raise ValueError("cal_tokens must be positive when set")
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = int(head_dim)
-        self.profile = profile
+        self.batch_size = int(batch_size)
+        if profile is None:
+            self.profile = ROPE_QWEN35_D256 if self.head_dim == 256 else ROPE_LLAMA31_D128
+        else:
+            if int(profile.rope_dims) > self.head_dim:
+                raise ValueError(f"RoPE profile rope_dims={profile.rope_dims} exceeds head_dim={self.head_dim}")
+            self.profile = profile
         self.chunk_step = int(chunk_step)
         self.n_sinks = int(n_sinks)
         self.n_local = int(n_local)
         self.k_total = int(k_total)
         self.cal_tokens: int | None = None if cal_tokens is None else int(cal_tokens)
-        self.r_base_np = make_orthogonal_projection(self.n_kv_heads, self.head_dim, 240, seed=seed)
+        self.m_bits: int = 240 if self.head_dim == 256 else 127
+        self.r_base_np = make_orthogonal_projection(self.n_kv_heads, self.head_dim, self.m_bits, seed=seed)
+        self.r_base_pad_f16_mx = pad_r_base_f16(self.r_base_np)
 
-        self.offset: int = 0
+        self._suffix_lengths_np = np.zeros((self.batch_size,), dtype=np.int32)
+        self.slot_calibrated = np.zeros((self.batch_size,), dtype=bool)
         self.capacity: int = 0
         self._keys_u64: mx.array | None = None
         self._positions_np: np.ndarray | None = None
         self._non_contiguous_positions: bool = False
-        self._staging_k: list[mx.array] = []
-        self._staging_q: list[mx.array] = []
-        self._n_staged: int = 0
+        self._slot_non_contiguous = np.zeros((self.batch_size,), dtype=bool)
 
-        self.calibrated: bool = False
+        self._slot_staging_k: list[list[mx.array]] = [[] for _ in range(self.batch_size)]
+        self._slot_staging_q: list[list[mx.array]] = [[] for _ in range(self.batch_size)]
+        self._slot_n_staged = np.zeros((self.batch_size,), dtype=np.int32)
+        # B==1 direct aliases for backward compatibility
+        self._staging_k = self._slot_staging_k[0]
+        self._staging_q = self._slot_staging_q[0]
+
+        # Per-slot calibration arrays ([B, H_kv, ...] internal; B==1 public attrs preserve 2D/1D shapes)
+        self._c_pre_all_np = np.zeros((self.batch_size, self.n_kv_heads, self.head_dim), dtype=np.float32)
+        self._mus_all_np = np.zeros((self.batch_size, self.n_kv_heads, self.head_dim), dtype=np.float32)
+        self._e0s_all_np = np.zeros((self.batch_size, self.n_kv_heads, self.head_dim), dtype=np.float32)
+        self._e0s_all_np[:, :, 0] = 1.0
+        self._s_heads_all_np = np.ones((self.batch_size, self.n_kv_heads), dtype=np.float32)
+        self._mu_post_all_np = np.zeros((self.batch_size, self.n_kv_heads, self.head_dim), dtype=np.float32)
+        self._r_eff_slot_np: list[np.ndarray | None] = [None for _ in range(self.batch_size)]
+
+        self._c_pre_all_mx: mx.array | None = None
+        self._mus_all_mx: mx.array | None = None
+        self._e0s_all_mx: mx.array | None = None
+        self._s_heads_all_mx: mx.array | None = None
+
         self.c_pre_np: np.ndarray | None = None
         self.mus_np: np.ndarray | None = None
         self.e0s_np: np.ndarray | None = None
@@ -3237,16 +6424,114 @@ class SketchKVCache:
         self.s_heads_mx: mx.array | None = None
         self.r_eff_f16_mx: mx.array | None = None
 
+        # Split shared-prefix state (O(1) RAM regardless of batch_size)
+        self._shared_prefix_len: int = 0
+        self._shared_prefix_k_centered: mx.array | None = None
+        self._shared_prefix_mu_post_np: np.ndarray | None = None
+        self._shared_prefix_mu_post_mx: mx.array | None = None
+        self._shared_prefix_u64: mx.array | None = None
+        self._shared_prefix_cal: dict[str, Any] | None = None
+
+    @property
+    def shared_prefix_len(self) -> int:
+        return self._shared_prefix_len
+
+    @property
+    def slot_lengths(self) -> np.ndarray:
+        """Per-slot total sequence length `int32[B]` (`shared_prefix_len + suffix_len[b]`)."""
+        return (self._suffix_lengths_np + self._shared_prefix_len).astype(np.int32, copy=True)
+
+    @property
+    def keys_u64_4d(self) -> mx.array | None:
+        if self._keys_u64 is None:
+            return None
+        return self._keys_u64[None, ...] if self.batch_size == 1 else self._keys_u64
+
+    @property
+    def offset(self) -> int:
+        if self.batch_size == 1:
+            return int(self._shared_prefix_len + int(self._suffix_lengths_np[0]))
+        return int(self._shared_prefix_len + int(np.max(self._suffix_lengths_np)))
+
+    @offset.setter
+    def offset(self, value: int) -> None:
+        if self.batch_size != 1:
+            raise ValueError("Direct offset assignment is only valid for batch_size == 1; use rewind_slot().")
+        self._suffix_lengths_np[0] = max(0, int(value) - self._shared_prefix_len)
+
+    @property
+    def calibrated(self) -> bool:
+        if self.batch_size == 1:
+            return bool(self.slot_calibrated[0])
+        active = self._suffix_lengths_np > 0
+        if np.any(active):
+            return bool(np.all(self.slot_calibrated[active]))
+        return bool(np.any(self.slot_calibrated)) or self._shared_prefix_len > 0
+
+    @calibrated.setter
+    def calibrated(self, value: bool) -> None:
+        if self.batch_size == 1:
+            self.slot_calibrated[0] = bool(value)
+        else:
+            self.slot_calibrated[:] = bool(value)
+
+    @property
+    def _n_staged(self) -> int:
+        return int(self._slot_n_staged[0])
+
+    @_n_staged.setter
+    def _n_staged(self, value: int) -> None:
+        self._slot_n_staged[0] = int(value)
+
+    def _sync_cal_mx(self) -> None:
+        self._c_pre_all_mx = mx.array(self._c_pre_all_np, dtype=mx.float32)  # guard: allow-fp32
+        self._mus_all_mx = mx.array(self._mus_all_np, dtype=mx.float32)  # guard: allow-fp32
+        self._e0s_all_mx = mx.array(self._e0s_all_np, dtype=mx.float32)  # guard: allow-fp32
+        self._s_heads_all_mx = mx.array(self._s_heads_all_np, dtype=mx.float32)  # guard: allow-fp32
+        if self.batch_size == 1:
+            self.c_pre_np = self._c_pre_all_np[0]
+            self.mus_np = self._mus_all_np[0]
+            self.e0s_np = self._e0s_all_np[0]
+            self.s_heads_np = self._s_heads_all_np[0]
+            self.r_eff_np = self._r_eff_slot_np[0]
+            self.c_pre_mx = self._c_pre_all_mx[0]
+            self.mus_mx = self._mus_all_mx[0]
+            self.e0s_mx = self._e0s_all_mx[0]
+            self.s_heads_mx = self._s_heads_all_mx[0]
+            if self.r_eff_np is not None:
+                self.r_eff_f16_mx = mx.array(self.r_eff_np, dtype=mx.float16)
+        else:
+            self.c_pre_np = self._c_pre_all_np
+            self.mus_np = self._mus_all_np
+            self.e0s_np = self._e0s_all_np
+            self.s_heads_np = self._s_heads_all_np
+            self.c_pre_mx = self._c_pre_all_mx
+            self.mus_mx = self._mus_all_mx
+            self.e0s_mx = self._e0s_all_mx
+            self.s_heads_mx = self._s_heads_all_mx
+
     def _ensure_capacity(self, needed: int) -> None:
         if needed <= self.capacity and self._keys_u64 is not None:
             return
-        new_cap = ((needed + self.chunk_step - 1) // self.chunk_step) * self.chunk_step
-        new_buf = mx.zeros((self.n_kv_heads, new_cap, 4), dtype=mx.uint64)
-        new_pos = np.zeros((new_cap,), dtype=np.uint32)
-        if self._keys_u64 is not None and self.offset > 0:
-            new_buf[:, : self.offset, :] = self._keys_u64[:, : self.offset, :]
-            assert self._positions_np is not None
-            new_pos[: self.offset] = self._positions_np[: self.offset]
+        new_cap = max(self.chunk_step, ((needed + self.chunk_step - 1) // self.chunk_step) * self.chunk_step)
+        if self.batch_size == 1:
+            new_buf = mx.zeros((self.n_kv_heads, new_cap, 4), dtype=mx.uint64)
+            new_pos = np.zeros((new_cap,), dtype=np.uint32)
+            if self._keys_u64 is not None:
+                cur = min(int(self._suffix_lengths_np[0]), int(self._keys_u64.shape[1]))
+                if cur > 0:
+                    new_buf[:, :cur, :] = self._keys_u64[:, :cur, :]
+                    assert self._positions_np is not None
+                    new_pos[:cur] = self._positions_np[:cur]
+        else:
+            new_buf = mx.zeros((self.batch_size, self.n_kv_heads, new_cap, 4), dtype=mx.uint64)
+            new_pos = np.zeros((self.batch_size, new_cap), dtype=np.uint32)
+            if self._keys_u64 is not None:
+                cur_max = min(int(np.max(self._suffix_lengths_np)), int(self._keys_u64.shape[2]))
+                if cur_max > 0:
+                    new_buf[:, :, :cur_max, :] = self._keys_u64[:, :, :cur_max, :]
+                    assert self._positions_np is not None
+                    new_pos[:, :cur_max] = self._positions_np[:, :cur_max]
         self._keys_u64 = new_buf
         self._positions_np = new_pos
         self.capacity = new_cap
@@ -3277,122 +6562,306 @@ class SketchKVCache:
         out[:, :, half : 2 * half] = y1 * c - y0 * s
         return out
 
+    def _calibrate_slot_np(
+        self,
+        slot: int,
+        k_post_np: np.ndarray,
+        *,
+        k_pre_np: np.ndarray | None = None,
+        q_prefill_np: np.ndarray | None = None,
+        pos_start: int = 0,
+    ) -> None:
+        cal_cap = 2048 if self.cal_tokens is None else self.cal_tokens
+        cal_n = min(int(k_post_np.shape[1]), cal_cap)
+        k_sub = k_post_np[:, :cal_n, :].astype(np.float32, copy=False)
+        q_sub = (
+            q_prefill_np[:, : min(int(q_prefill_np.shape[1]), cal_cap), :].astype(np.float32, copy=False)
+            if (q_prefill_np is not None and int(q_prefill_np.shape[1]) > 0)
+            else None
+        )
+        pos = np.arange(pos_start, pos_start + cal_n, dtype=np.uint32)
+        k_pre_eff = (
+            self._inverse_rope_np(k_sub, pos)
+            if k_pre_np is None
+            else k_pre_np[:, :cal_n, :].astype(np.float32, copy=False)
+        )
+        c_pre = k_pre_eff.mean(axis=1).astype(np.float32)
+        k_res = k_sub - self._apply_rope_np(c_pre, pos)
+        cal = (
+            calibrate_causal_defl240(k_pre_eff, k_res, r_base=self.r_base_np, q_prefill=q_sub)
+            if self.head_dim == 256
+            else calibrate_causal_defl128(k_pre_eff, k_res, r_base=self.r_base_np, q_prefill=q_sub)
+        )
+        self._c_pre_all_np[slot] = cal["c_pre"]
+        self._mus_all_np[slot] = cal["mus"]
+        self._e0s_all_np[slot] = cal["e0s"]
+        self._s_heads_all_np[slot] = cal["s_heads"]
+        self._mu_post_all_np[slot] = k_sub.mean(axis=1).astype(np.float32)
+        self._r_eff_slot_np[slot] = cal["r_eff"]
+        self.slot_calibrated[slot] = True
+        self._sync_cal_mx()
+
+    def attach_shared_prefix(
+        self,
+        prefix: mx.array | np.ndarray | SketchKVCache,
+        *,
+        q_prefix: mx.array | np.ndarray | None = None,
+        store_fp16_keys: bool = True,
+    ) -> None:
+        """Attach a `1x` (`O(1)` RAM) shared prefix while keeping suffix calibration independent per slot."""
+        if np.any(self._suffix_lengths_np > 0) or np.any(self._slot_n_staged > 0):
+            raise ValueError("attach_shared_prefix requires empty per-slot suffixes.")
+        if isinstance(prefix, SketchKVCache):
+            if prefix.batch_size != 1:
+                raise ValueError(f"Shared prefix SketchKVCache must have batch_size == 1, got {prefix.batch_size}")
+            if prefix.head_dim != self.head_dim or prefix.n_kv_heads != self.n_kv_heads:
+                raise ValueError("Shared prefix head_dim / n_kv_heads mismatch.")
+            if prefix.profile != self.profile:
+                raise ValueError("Shared prefix RoPEProfile mismatch.")
+            if not prefix.calibrated and prefix._n_staged > 0:
+                prefix._flush_staging_slot_mx(0)
+            l_pre = prefix.offset
+            if l_pre <= 0:
+                self.detach_shared_prefix()
+                return
+            self._shared_prefix_len = l_pre
+            if prefix._shared_prefix_k_centered is not None and int(prefix._suffix_lengths_np[0]) == 0:
+                self._shared_prefix_k_centered = prefix._shared_prefix_k_centered
+                self._shared_prefix_mu_post_np = (
+                    prefix._shared_prefix_mu_post_np.copy()
+                    if prefix._shared_prefix_mu_post_np is not None
+                    else None
+                )
+                self._shared_prefix_mu_post_mx = prefix._shared_prefix_mu_post_mx
+                self._shared_prefix_u64 = None
+                self._shared_prefix_cal = None
+                return
+            assert prefix._keys_u64 is not None and prefix._c_pre_all_mx is not None
+            assert prefix._mus_all_mx is not None and prefix._e0s_all_mx is not None and prefix._s_heads_all_mx is not None
+            self._shared_prefix_k_centered = None
+            self._shared_prefix_u64 = prefix._keys_u64[None, ...]
+            mu_post = prefix._mu_post_all_np[0].copy()
+            self._shared_prefix_mu_post_np = mu_post
+            self._shared_prefix_mu_post_mx = mx.array(mu_post, dtype=mx.float32)  # guard: allow-fp32
+            self._shared_prefix_cal = {
+                "c_pre_4d": prefix._c_pre_all_mx,
+                "mus_4d": prefix._mus_all_mx,
+                "e0s_4d": prefix._e0s_all_mx,
+                "s_heads_3d": prefix._s_heads_all_mx,
+                "r_base_pad_f16": prefix.r_base_pad_f16_mx,
+                "c_pre_np": prefix._c_pre_all_np[0].copy(),
+                "mus_np": prefix._mus_all_np[0].copy(),
+                "e0s_np": prefix._e0s_all_np[0].copy(),
+                "s_heads_np": prefix._s_heads_all_np[0].copy(),
+                "r_eff_np": prefix._r_eff_slot_np[0].copy() if prefix._r_eff_slot_np[0] is not None else None,
+            }
+            return
+
+        k_mx = prefix if isinstance(prefix, mx.array) else mx.array(prefix)
+        if k_mx.ndim == 4:
+            if int(k_mx.shape[0]) != 1:
+                raise ValueError(f"Shared prefix tensor must have batch size 1, got {k_mx.shape[0]}")
+            k_3d = k_mx[0]
+        elif k_mx.ndim == 3:
+            k_3d = k_mx
+        else:
+            raise ValueError(f"Expected 3D [H_kv, L_pre, D] or 4D [1, H_kv, L_pre, D] prefix keys, got {k_mx.shape}")
+        if int(k_3d.shape[0]) != self.n_kv_heads or int(k_3d.shape[2]) != self.head_dim:
+            raise ValueError(
+                f"Expected prefix shape ({self.n_kv_heads}, L_pre, {self.head_dim}), got {tuple(k_3d.shape)}"
+            )
+        l_pre = int(k_3d.shape[1])
+        if l_pre <= 0:
+            self.detach_shared_prefix()
+            return
+        self._shared_prefix_len = l_pre
+        mu_post_mx = mx.mean(k_3d.astype(mx.float32), axis=1)  # guard: allow-fp32
+        mx.eval(mu_post_mx)  # guard: allow-eval (one-time shared prefix mean)
+        self._shared_prefix_mu_post_np = np.asarray(mu_post_mx, dtype=np.float32)
+        self._shared_prefix_mu_post_mx = mu_post_mx
+        if store_fp16_keys:
+            pre_dt = k_3d.dtype if k_3d.dtype in (mx.float16, mx.bfloat16) else mx.float16
+            k_cent = mx.contiguous((k_3d.astype(mx.float32) - mu_post_mx[:, None, :]).astype(pre_dt))  # guard: allow-fp32
+            self._shared_prefix_k_centered = k_cent
+            self._shared_prefix_u64 = None
+            self._shared_prefix_cal = None
+        else:
+            pre_cache = SketchKVCache(
+                n_kv_heads=self.n_kv_heads,
+                head_dim=self.head_dim,
+                profile=self.profile,
+                chunk_step=max(256, l_pre),
+                n_sinks=self.n_sinks,
+                n_local=self.n_local,
+                k_total=self.k_total,
+                cal_tokens=self.cal_tokens,
+                batch_size=1,
+            )
+            pre_cache.r_base_np = self.r_base_np
+            pre_cache.r_base_pad_f16_mx = self.r_base_pad_f16_mx
+            q_mx = (
+                (q_prefix if isinstance(q_prefix, mx.array) else mx.array(q_prefix))
+                if q_prefix is not None
+                else None
+            )
+            if q_mx is not None and q_mx.ndim == 4:
+                q_mx = q_mx[0]
+            pre_cache.append_prefill_mx(k_3d, q_prefill_mx=q_mx)
+            self._shared_prefix_len = 0
+            self.attach_shared_prefix(pre_cache)
+
+    def detach_shared_prefix(self) -> None:
+        self._shared_prefix_len = 0
+        self._shared_prefix_k_centered = None
+        self._shared_prefix_mu_post_np = None
+        self._shared_prefix_mu_post_mx = None
+        self._shared_prefix_u64 = None
+        self._shared_prefix_cal = None
+
+    def shared_prefix_nbytes(self) -> int:
+        if self._shared_prefix_len <= 0:
+            return 0
+        if self._shared_prefix_k_centered is not None:
+            return int(self._shared_prefix_k_centered.nbytes)
+        if self._shared_prefix_u64 is not None:
+            return int(self.n_kv_heads * self._shared_prefix_len * 32)
+        return 0
+
+    def _encode_slot_np(self, slot: int, k_post_np: np.ndarray, pos: np.ndarray) -> np.ndarray:
+        k_res = k_post_np.astype(np.float32) - self._apply_rope_np(self._c_pre_all_np[slot], pos)
+        r_eff = self._r_eff_slot_np[slot]
+        if r_eff is None:
+            r_eff = np.empty((self.n_kv_heads, self.m_bits, self.head_dim), dtype=np.float32)
+            for h in range(self.n_kv_heads):
+                r_eff[h] = (self.r_base_np[h] @ make_householder_basis(self._e0s_all_np[slot, h])).astype(np.float32)
+            self._r_eff_slot_np[slot] = r_eff
+        if self.head_dim == 256:
+            return encode_keys_defl240_32b_np(
+                k_res, self._mus_all_np[slot], self._e0s_all_np[slot], r_eff, self._s_heads_all_np[slot]
+            )
+        return encode_keys_defl128_32b_np(
+            k_res, self._mus_all_np[slot], self._e0s_all_np[slot], r_eff, self._s_heads_all_np[slot]
+        )
+
     def append_prefill(
         self,
         k_pre_np: np.ndarray | None,
         k_post_np: np.ndarray,
         *,
         q_prefill_np: np.ndarray | None = None,
+        slot: int = 0,
     ) -> None:
-        """Calibrate causally from prefill `[H_kv, T, D]` and encode all prefill keys.
-
-        If `k_pre_np` is `None`, recovers pre-RoPE keys via exact inverse RoPE on `k_post_np`.
-        """
+        """Calibrate causally from prefill `[H_kv, T, D]` and encode all prefill keys."""
+        s = int(slot)
         t_len = int(k_post_np.shape[1])
-        pos = np.arange(self.offset, self.offset + t_len, dtype=np.uint32)
-        if not self.calibrated:
-            k_pre_eff = (
-                self._inverse_rope_np(k_post_np, pos)
-                if k_pre_np is None
-                else k_pre_np.astype(np.float32)
+        global_start = self._shared_prefix_len + int(self._suffix_lengths_np[s])
+        pos = np.arange(global_start, global_start + t_len, dtype=np.uint32)
+        if not self.slot_calibrated[s]:
+            self._calibrate_slot_np(
+                s, k_post_np, k_pre_np=k_pre_np, q_prefill_np=q_prefill_np, pos_start=global_start
             )
-            c_pre = k_pre_eff.mean(axis=1).astype(np.float32)
-            k_res = k_post_np.astype(np.float32) - self._apply_rope_np(c_pre, pos)
-            cal = calibrate_causal_defl240(
-                k_pre_eff, k_res, r_base=self.r_base_np, q_prefill=q_prefill_np
-            )
-            self.c_pre_np = cal["c_pre"]
-            self.mus_np = cal["mus"]
-            self.e0s_np = cal["e0s"]
-            self.r_eff_np = cal["r_eff"]
-            self.s_heads_np = cal["s_heads"]
-            self.c_pre_mx = mx.array(self.c_pre_np, dtype=mx.float32)
-            self.mus_mx = mx.array(self.mus_np, dtype=mx.float32)
-            self.e0s_mx = mx.array(self.e0s_np, dtype=mx.float32)
-            self.s_heads_mx = mx.array(self.s_heads_np, dtype=mx.float32)
-            self.r_eff_f16_mx = mx.array(self.r_eff_np, dtype=mx.float16)
-            self.calibrated = True
-        self.append_decode(k_post_np, positions=pos)
+        self.append_decode(k_post_np, positions=pos, slot=s)
 
-    def append_decode(self, k_post_np: np.ndarray, *, positions: np.ndarray | None = None) -> None:
-        if not self.calibrated:
+    def append_decode(
+        self,
+        k_post_np: np.ndarray,
+        *,
+        positions: np.ndarray | None = None,
+        slot: int = 0,
+    ) -> None:
+        s = int(slot)
+        if not self.slot_calibrated[s]:
             raise RuntimeError("SketchKVCache must be calibrated via append_prefill before append_decode.")
-        assert (
-            self.c_pre_np is not None
-            and self.mus_np is not None
-            and self.e0s_np is not None
-            and self.r_eff_np is not None
-            and self.s_heads_np is not None
-        )
         t_len = int(k_post_np.shape[1])
+        if t_len == 0:
+            return
+        suf_off = int(self._suffix_lengths_np[s])
+        global_start = self._shared_prefix_len + suf_off
         pos = (
-            np.arange(self.offset, self.offset + t_len, dtype=np.uint32)
+            np.arange(global_start, global_start + t_len, dtype=np.uint32)
             if positions is None
             else np.asarray(positions, dtype=np.uint32)
         )
-        self._ensure_capacity(self.offset + t_len)
+        self._ensure_capacity(suf_off + t_len)
         assert self._keys_u64 is not None and self._positions_np is not None
-        k_res = k_post_np.astype(np.float32) - self._apply_rope_np(self.c_pre_np, pos)
-        packed = encode_keys_defl240_32b_np(k_res, self.mus_np, self.e0s_np, self.r_eff_np, self.s_heads_np)
-        self._keys_u64[:, self.offset : self.offset + t_len, :] = mx.array(packed, dtype=mx.uint64)
-        self._positions_np[self.offset : self.offset + t_len] = pos
+        packed = self._encode_slot_np(s, k_post_np, pos)
+        if self.batch_size == 1:
+            self._keys_u64[:, suf_off : suf_off + t_len, :] = mx.array(packed, dtype=mx.uint64)
+            self._positions_np[suf_off : suf_off + t_len] = pos
+        else:
+            self._keys_u64[s, :, suf_off : suf_off + t_len, :] = mx.array(packed, dtype=mx.uint64)
+            self._positions_np[s, suf_off : suf_off + t_len] = pos
         if positions is not None and not np.array_equal(
-            pos, np.arange(self.offset, self.offset + t_len, dtype=np.uint32)
+            pos, np.arange(global_start, global_start + t_len, dtype=np.uint32)
         ):
-            self._non_contiguous_positions = True
-        self.offset += t_len
+            self._slot_non_contiguous[s] = True
+            if s == 0:
+                self._non_contiguous_positions = True
+        self._suffix_lengths_np[s] = suf_off + t_len
 
     def append_decode_mx(
         self,
         k_post_mx: mx.array,
         *,
         positions: np.ndarray | None = None,
+        slot: int = 0,
     ) -> None:
-        """Encode and append `[H_kv, T, 256]` post-RoPE keys on Metal GPU with zero CPU sync."""
-        if not self.calibrated:
+        """Encode and append `[H_kv, T, D]` post-RoPE keys on Metal GPU with zero CPU sync."""
+        s = int(slot)
+        if not self.slot_calibrated[s]:
             raise RuntimeError("SketchKVCache must be calibrated via append_prefill before append_decode_mx.")
         t_len = int(k_post_mx.shape[1])
         if t_len == 0:
             return
         if not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu):
-            self.append_decode(np.array(k_post_mx.astype(mx.float32)), positions=positions)
+            self.append_decode(np.asarray(k_post_mx.astype(mx.float32)), positions=positions, slot=s)  # guard: allow-fp32
             return
         assert (
-            self.c_pre_mx is not None
-            and self.mus_mx is not None
-            and self.e0s_mx is not None
-            and self.s_heads_mx is not None
-            and self.r_eff_f16_mx is not None
+            self._c_pre_all_mx is not None
+            and self._mus_all_mx is not None
+            and self._e0s_all_mx is not None
+            and self._s_heads_all_mx is not None
         )
+        suf_off = int(self._suffix_lengths_np[s])
+        global_start = self._shared_prefix_len + suf_off
         pos = (
-            np.arange(self.offset, self.offset + t_len, dtype=np.uint32)
+            np.arange(global_start, global_start + t_len, dtype=np.uint32)
             if positions is None
             else np.asarray(positions, dtype=np.uint32)
         )
-        self._ensure_capacity(self.offset + t_len)
+        self._ensure_capacity(suf_off + t_len)
         assert self._keys_u64 is not None and self._positions_np is not None
         pos_mx = (
-            mx.arange(self.offset, self.offset + t_len, dtype=mx.uint32)
+            mx.arange(global_start, global_start + t_len, dtype=mx.uint32)[None, :]
             if positions is None
-            else mx.array(pos, dtype=mx.uint32)
+            else mx.array(pos, dtype=mx.uint32)[None, :]
         )
-        packed = encode_keys_defl240_32b_gpu(
-            k_post_mx,
+        slot_mx = mx.array([s], dtype=mx.uint32)
+        enc_fn = encode_keys_defl240_32b_batched_gpu if self.head_dim == 256 else encode_keys_defl128_32b_batched_gpu
+        packed = enc_fn(
+            k_post_mx[None, ...],
             pos_mx,
-            self.c_pre_mx,
-            self.mus_mx,
-            self.e0s_mx,
-            self.s_heads_mx,
-            self.r_eff_f16_mx,
+            slot_mx,
+            self._c_pre_all_mx,
+            self._mus_all_mx,
+            self._e0s_all_mx,
+            self._s_heads_all_mx,
+            self.r_base_pad_f16_mx,
             profile=self.profile,
-        )
-        self._keys_u64[:, self.offset : self.offset + t_len, :] = packed
-        self._positions_np[self.offset : self.offset + t_len] = pos
+        )[0]
+        if self.batch_size == 1:
+            self._keys_u64[:, suf_off : suf_off + t_len, :] = packed
+            self._positions_np[suf_off : suf_off + t_len] = pos
+        else:
+            self._keys_u64[s, :, suf_off : suf_off + t_len, :] = packed
+            self._positions_np[s, suf_off : suf_off + t_len] = pos
         if positions is not None and not np.array_equal(
-            pos, np.arange(self.offset, self.offset + t_len, dtype=np.uint32)
+            pos, np.arange(global_start, global_start + t_len, dtype=np.uint32)
         ):
-            self._non_contiguous_positions = True
-        self.offset += t_len
+            self._slot_non_contiguous[s] = True
+            if s == 0:
+                self._non_contiguous_positions = True
+        self._suffix_lengths_np[s] = suf_off + t_len
 
     def _calibrate_from_mx(
         self,
@@ -3400,175 +6869,776 @@ class SketchKVCache:
         *,
         q_cal_mx: mx.array | None = None,
         pos_start: int = 0,
+        slot: int = 0,
     ) -> None:
         cal_cap = 2048 if self.cal_tokens is None else self.cal_tokens
         cal_n = min(int(k_cal_mx.shape[1]), cal_cap)
-        k_np = np.array(k_cal_mx[:, :cal_n, :].astype(mx.float32))
+        k_sub_mx = k_cal_mx[:, :cal_n, :].astype(mx.float32)  # guard: allow-fp32
+        mx.eval(k_sub_mx)  # guard: allow-eval (one-time causal prefill calibration)
+        k_np = np.asarray(k_sub_mx, dtype=np.float32)
         q_np: np.ndarray | None = None
         if q_cal_mx is not None and int(q_cal_mx.shape[1]) > 0:
-            q_sub = q_cal_mx[:, : min(int(q_cal_mx.shape[1]), cal_cap), :]
-            q_np = np.array(q_sub.astype(mx.float32))
-        pos = np.arange(pos_start, pos_start + cal_n, dtype=np.uint32)
-        k_pre_eff = self._inverse_rope_np(k_np, pos)
-        c_pre = k_pre_eff.mean(axis=1).astype(np.float32)
-        k_res = k_np - self._apply_rope_np(c_pre, pos)
-        cal = calibrate_causal_defl240(
-            k_pre_eff, k_res, r_base=self.r_base_np, q_prefill=q_np
-        )
-        self.c_pre_np = cal["c_pre"]
-        self.mus_np = cal["mus"]
-        self.e0s_np = cal["e0s"]
-        self.r_eff_np = cal["r_eff"]
-        self.s_heads_np = cal["s_heads"]
-        self.c_pre_mx = mx.array(self.c_pre_np, dtype=mx.float32)
-        self.mus_mx = mx.array(self.mus_np, dtype=mx.float32)
-        self.e0s_mx = mx.array(self.e0s_np, dtype=mx.float32)
-        self.s_heads_mx = mx.array(self.s_heads_np, dtype=mx.float32)
-        self.r_eff_f16_mx = mx.array(self.r_eff_np, dtype=mx.float16)
-        self.calibrated = True
+            q_sub_mx = q_cal_mx[:, : min(int(q_cal_mx.shape[1]), cal_cap), :].astype(mx.float32)  # guard: allow-fp32
+            mx.eval(q_sub_mx)  # guard: allow-eval (one-time causal query calibration)
+            q_np = np.asarray(q_sub_mx, dtype=np.float32)
+        self._calibrate_slot_np(int(slot), k_np, q_prefill_np=q_np, pos_start=pos_start)
+
+    def _flush_staging_slot_mx(self, slot: int) -> None:
+        s = int(slot)
+        if self.slot_calibrated[s] or int(self._slot_n_staged[s]) == 0:
+            return
+        st_k = self._slot_staging_k[s]
+        st_q = self._slot_staging_q[s]
+        all_k = st_k[0] if len(st_k) == 1 else mx.concatenate(st_k, axis=1)
+        all_q = (st_q[0] if len(st_q) == 1 else mx.concatenate(st_q, axis=1)) if st_q else None
+        self._calibrate_from_mx(all_k, q_cal_mx=all_q, pos_start=self._shared_prefix_len, slot=s)
+        st_k.clear()
+        st_q.clear()
+        self._slot_n_staged[s] = 0
+        self._suffix_lengths_np[s] = 0
+        self.append_decode_mx(all_k, slot=s)
+        if self._keys_u64 is not None:
+            mx.eval(self._keys_u64)  # guard: allow-eval (release prefill BF16 staging graph immediately)
 
     def _flush_staging_mx(self) -> None:
-        if self.calibrated or self._n_staged == 0:
+        self._flush_staging_slot_mx(0)
+
+    def append_slot_mx(
+        self,
+        slot: int,
+        k_post_3d: mx.array,
+        *,
+        q_prefill_3d: mx.array | None = None,
+        positions: np.ndarray | None = None,
+    ) -> None:
+        """Append `[H_kv, T, D]` post-RoPE keys to physical slot `slot` with deferred per-slot calibration."""
+        s = int(slot)
+        if s < 0 or s >= self.batch_size:
+            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        t_len = int(k_post_3d.shape[1])
+        if t_len == 0:
             return
-        all_k = self._staging_k[0] if len(self._staging_k) == 1 else mx.concatenate(self._staging_k, axis=1)
-        all_q = (
-            (self._staging_q[0] if len(self._staging_q) == 1 else mx.concatenate(self._staging_q, axis=1))
-            if self._staging_q
+        if self.slot_calibrated[s]:
+            self.append_decode_mx(k_post_3d, positions=positions, slot=s)
+            return
+        if self.cal_tokens is None:
+            global_start = self._shared_prefix_len + int(self._suffix_lengths_np[s])
+            self._calibrate_from_mx(k_post_3d, q_cal_mx=q_prefill_3d, pos_start=global_start, slot=s)
+            self.append_decode_mx(k_post_3d, positions=positions, slot=s)
+            return
+        self._slot_staging_k[s].append(k_post_3d)
+        if q_prefill_3d is not None and int(q_prefill_3d.shape[1]) > 0:
+            self._slot_staging_q[s].append(q_prefill_3d)
+        self._slot_n_staged[s] += t_len
+        self._suffix_lengths_np[s] += t_len
+        if int(self._slot_n_staged[s]) >= self.cal_tokens:
+            self._flush_staging_slot_mx(s)
+
+    def append_batch_mx(
+        self,
+        k_post_4d: mx.array,
+        *,
+        slot_idx: mx.array | Sequence[int] | np.ndarray | None = None,
+        valid_lens: Sequence[int] | np.ndarray | None = None,
+        q_prefill_4d: mx.array | None = None,
+        positions: mx.array | np.ndarray | None = None,
+    ) -> None:
+        """Append batched `[B_act, H_kv, T, D]` post-RoPE keys across active `slot_idx` (zero-sync when calibrated)."""
+        b_act, h_kv, t_len, d = map(int, k_post_4d.shape)
+        if h_kv != self.n_kv_heads or d != self.head_dim:
+            raise ValueError(f"Expected (*, {self.n_kv_heads}, T, {self.head_dim}), got {tuple(k_post_4d.shape)}")
+        if b_act == 0 or t_len == 0:
+            return
+        if slot_idx is None:
+            slots = list(range(b_act))
+        elif isinstance(slot_idx, mx.array):
+            mx.eval(slot_idx)  # guard: allow-eval (caller-supplied dynamic slot_idx)
+            slots = [int(x) for x in np.asarray(slot_idx).reshape(-1).tolist()]
+        else:
+            slots = [int(x) for x in slot_idx]
+        if len(slots) != b_act:
+            raise ValueError(f"slot_idx length {len(slots)} != batch size {b_act}")
+        for s in slots:
+            if s < 0 or s >= self.batch_size:
+                raise IndexError(f"slot_idx entry {s} out of bounds for batch_size={self.batch_size}")
+
+        v_lens = [t_len] * b_act if valid_lens is None else [min(t_len, max(0, int(v))) for v in valid_lens]
+        all_cal = all(bool(self.slot_calibrated[s]) for bi, s in enumerate(slots) if v_lens[bi] > 0)
+        is_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+
+        if all_cal and is_gpu and all(v == t_len for v in v_lens):
+            assert (
+                self._c_pre_all_mx is not None
+                and self._mus_all_mx is not None
+                and self._e0s_all_mx is not None
+                and self._s_heads_all_mx is not None
+            )
+            cur_offs = [int(self._suffix_lengths_np[s]) for s in slots]
+            max_needed = max(off + t_len for off in cur_offs)
+            self._ensure_capacity(max_needed)
+            assert self._keys_u64 is not None and self._positions_np is not None
+
+            if positions is None:
+                pos_2d_np = np.stack(
+                    [
+                        np.arange(
+                            self._shared_prefix_len + off,
+                            self._shared_prefix_len + off + t_len,
+                            dtype=np.uint32,
+                        )
+                        for off in cur_offs
+                    ],
+                    axis=0,
+                )
+                pos_mx = mx.array(pos_2d_np, dtype=mx.uint32)
+            else:
+                pos_2d_np = np.asarray(positions, dtype=np.uint32)
+                if pos_2d_np.ndim == 1:
+                    pos_2d_np = np.broadcast_to(pos_2d_np[None, :], (b_act, t_len)).copy()
+                pos_mx = mx.array(pos_2d_np, dtype=mx.uint32)
+
+            slots_u32 = mx.array(slots, dtype=mx.uint32)
+            enc_fn = encode_keys_defl240_32b_batched_gpu if self.head_dim == 256 else encode_keys_defl128_32b_batched_gpu
+            packed = enc_fn(
+                k_post_4d,
+                pos_mx,
+                slots_u32,
+                self._c_pre_all_mx,
+                self._mus_all_mx,
+                self._e0s_all_mx,
+                self._s_heads_all_mx,
+                self.r_base_pad_f16_mx,
+                profile=self.profile,
+            )
+            if self.batch_size == 1:
+                off0 = cur_offs[0]
+                self._keys_u64[:, off0 : off0 + t_len, :] = packed[0]
+                self._positions_np[off0 : off0 + t_len] = pos_2d_np[0]
+            elif len(set(cur_offs)) == 1:
+                off0 = cur_offs[0]
+                if slots == list(range(self.batch_size)):
+                    self._keys_u64[:, :, off0 : off0 + t_len, :] = packed
+                else:
+                    # MLX GPU scatter does not support uint64; zero-copy view as uint32 [B, H_kv, cap, 8].
+                    keys_u32 = self._keys_u64.view(mx.uint32)
+                    self._keys_u64 = None
+                    keys_u32[mx.array(slots, dtype=mx.int32), :, off0 : off0 + t_len, :] = packed.view(mx.uint32)
+                    self._keys_u64 = keys_u32.view(mx.uint64)
+                for bi, s in enumerate(slots):
+                    self._positions_np[s, off0 : off0 + t_len] = pos_2d_np[bi]
+            elif t_len == 1:
+                s_i32 = mx.array(slots, dtype=mx.int32)[:, None]
+                h_i32 = mx.arange(self.n_kv_heads, dtype=mx.int32)[None, :]
+                t_i32 = mx.array(cur_offs, dtype=mx.int32)[:, None]
+                keys_u32 = self._keys_u64.view(mx.uint32)
+                self._keys_u64 = None
+                keys_u32[s_i32, h_i32, t_i32, :] = packed.view(mx.uint32)[:, :, 0, :]
+                self._keys_u64 = keys_u32.view(mx.uint64)
+                for bi, s in enumerate(slots):
+                    self._positions_np[s, cur_offs[bi]] = pos_2d_np[bi, 0]
+            else:
+                for bi, s in enumerate(slots):
+                    off_s = cur_offs[bi]
+                    self._keys_u64[s, :, off_s : off_s + t_len, :] = packed[bi]
+                    self._positions_np[s, off_s : off_s + t_len] = pos_2d_np[bi]
+
+            for bi, s in enumerate(slots):
+                off_s = cur_offs[bi]
+                g_start = self._shared_prefix_len + off_s
+                if positions is not None and not np.array_equal(
+                    pos_2d_np[bi], np.arange(g_start, g_start + t_len, dtype=np.uint32)
+                ):
+                    self._slot_non_contiguous[s] = True
+                    if s == 0:
+                        self._non_contiguous_positions = True
+                self._suffix_lengths_np[s] = off_s + t_len
+            return
+
+        # Fallback: calibrate uncalibrated slots independently or handle ragged valid_lens / CPU
+        pos_np_all = (
+            np.asarray(positions, dtype=np.uint32)
+            if positions is not None
             else None
         )
-        self._calibrate_from_mx(all_k, q_cal_mx=all_q, pos_start=0)
-        self._staging_k.clear()
-        self._staging_q.clear()
-        self._n_staged = 0
-        self.offset = 0
-        self.append_decode_mx(all_k)
+        for bi, s in enumerate(slots):
+            vl = v_lens[bi]
+            if vl <= 0:
+                continue
+            k_bi = k_post_4d[bi, :, :vl, :]
+            q_bi = q_prefill_4d[bi, :, :vl, :] if q_prefill_4d is not None else None
+            pos_bi = None
+            if pos_np_all is not None:
+                pos_bi = pos_np_all[:vl] if pos_np_all.ndim == 1 else pos_np_all[bi, :vl]
+            self.append_slot_mx(s, k_bi, q_prefill_3d=q_bi, positions=pos_bi)
 
     def append_mx(
         self,
         k_post_mx: mx.array,
         *,
         q_prefill_mx: mx.array | None = None,
+        slot_idx: mx.array | Sequence[int] | np.ndarray | None = None,
+        valid_lens: Sequence[int] | np.ndarray | None = None,
     ) -> None:
-        """Deferred causal-window (`cal_tokens`) calibration + zero-CPU-sync GPU encode."""
-        t_len = int(k_post_mx.shape[1])
-        if t_len == 0:
+        """Deferred causal-window (`cal_tokens`) calibration + zero-CPU-sync GPU encode (3D `B=1` or 4D `B>=1`)."""
+        if k_post_mx.ndim == 4:
+            self.append_batch_mx(k_post_mx, slot_idx=slot_idx, valid_lens=valid_lens, q_prefill_4d=q_prefill_mx)
             return
-        if self.calibrated:
-            self.append_decode_mx(k_post_mx)
-            return
-        if self.cal_tokens is None:
-            self.append_prefill_mx(k_post_mx, q_prefill_mx=q_prefill_mx)
-            return
-        self._staging_k.append(k_post_mx)
-        if q_prefill_mx is not None and int(q_prefill_mx.shape[1]) > 0:
-            self._staging_q.append(q_prefill_mx)
-        self._n_staged += t_len
-        self.offset += t_len
-        if self._n_staged >= self.cal_tokens:
-            self._flush_staging_mx()
+        self.append_slot_mx(0, k_post_mx, q_prefill_3d=q_prefill_mx)
 
     def append_prefill_mx(
         self,
         k_post_mx: mx.array,
         *,
         q_prefill_mx: mx.array | None = None,
+        slot: int = 0,
     ) -> None:
-        """Calibrate once on first prefill chunk (capped at causal `[:2048]`, with optional `q_prefill` for `e0*`), then GPU-encode."""
+        """Calibrate once on first prefill chunk (capped at causal `[:2048]`, optional `q_prefill` for `e0*`), then GPU-encode."""
+        if k_post_mx.ndim == 4:
+            self.append_batch_mx(k_post_mx, q_prefill_4d=q_prefill_mx)
+            return
+        s = int(slot)
         t_len = int(k_post_mx.shape[1])
         if t_len == 0:
             return
-        if not self.calibrated:
-            self._calibrate_from_mx(k_post_mx, q_cal_mx=q_prefill_mx, pos_start=self.offset)
-        self.append_decode_mx(k_post_mx)
+        if not self.slot_calibrated[s]:
+            global_start = self._shared_prefix_len + int(self._suffix_lengths_np[s])
+            self._calibrate_from_mx(k_post_mx, q_cal_mx=q_prefill_mx, pos_start=global_start, slot=s)
+        self.append_decode_mx(k_post_mx, slot=s)
 
-    def rewind_to(self, new_offset: int) -> None:
-        if new_offset < 0 or new_offset > self.offset:
-            raise ValueError(f"Invalid rewind_to({new_offset}) for offset={self.offset}")
-        target = int(new_offset)
-        if not self.calibrated:
-            if target == 0:
-                self._staging_k.clear()
-                self._staging_q.clear()
-            elif target < self._n_staged:
-                all_k = self._staging_k[0] if len(self._staging_k) == 1 else mx.concatenate(self._staging_k, axis=1)
-                self._staging_k = [all_k[:, :target, :]]
-                if self._staging_q:
-                    all_q = self._staging_q[0] if len(self._staging_q) == 1 else mx.concatenate(self._staging_q, axis=1)
-                    if int(all_q.shape[1]) > target:
-                        self._staging_q = [all_q[:, :target, :]]
-            self._n_staged = target
-        self.offset = target
+    def reset_slot(self, slot: int) -> None:
+        """Clear a physical slot's suffix & calibration for fresh document reuse (preserving shared prefix & `r_base`)."""
+        s = int(slot)
+        if s < 0 or s >= self.batch_size:
+            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        self._suffix_lengths_np[s] = 0
+        self.slot_calibrated[s] = False
+        self._slot_non_contiguous[s] = False
+        if s == 0:
+            self._non_contiguous_positions = False
+        self._slot_staging_k[s].clear()
+        self._slot_staging_q[s].clear()
+        self._slot_n_staged[s] = 0
+        self._r_eff_slot_np[s] = None
 
-    def prefix_snapshot(self) -> dict[str, Any]:
-        if not self.calibrated and self._n_staged > 0:
-            self._flush_staging_mx()
+    def rewind_slot(self, slot: int, new_offset: int) -> None:
+        """Rewind physical slot `slot` to global `new_offset` (`>= shared_prefix_len`, `<= slot_lengths[slot]`)."""
+        s = int(slot)
+        if s < 0 or s >= self.batch_size:
+            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        cur_tot = self._shared_prefix_len + int(self._suffix_lengths_np[s])
+        target_tot = int(new_offset)
+        if target_tot < self._shared_prefix_len or target_tot > cur_tot:
+            raise ValueError(
+                f"Invalid rewind_slot({s}, {target_tot}) for range [{self._shared_prefix_len}, {cur_tot}]"
+            )
+        target_suf = target_tot - self._shared_prefix_len
+        if not self.slot_calibrated[s]:
+            st_k = self._slot_staging_k[s]
+            st_q = self._slot_staging_q[s]
+            if target_suf == 0:
+                st_k.clear()
+                st_q.clear()
+            elif target_suf < int(self._slot_n_staged[s]):
+                all_k = st_k[0] if len(st_k) == 1 else mx.concatenate(st_k, axis=1)
+                st_k[:] = [all_k[:, :target_suf, :]]
+                if st_q:
+                    all_q = st_q[0] if len(st_q) == 1 else mx.concatenate(st_q, axis=1)
+                    if int(all_q.shape[1]) > target_suf:
+                        st_q[:] = [all_q[:, :target_suf, :]]
+            self._slot_n_staged[s] = target_suf
+        self._suffix_lengths_np[s] = target_suf
+
+    def rewind_to(self, new_offset: int, *, slot: int = 0) -> None:
+        self.rewind_slot(slot, new_offset)
+
+    def prefix_snapshot(self, *, slot: int = 0) -> dict[str, Any]:
+        s = int(slot)
+        if not self.slot_calibrated[s] and int(self._slot_n_staged[s]) > 0:
+            self._flush_staging_slot_mx(s)
         assert self._keys_u64 is not None and self._positions_np is not None
+        suf_off = int(self._suffix_lengths_np[s])
+        keys_slice = self._keys_u64[:, :suf_off, :] if self.batch_size == 1 else self._keys_u64[s, :, :suf_off, :]
+        pos_slice = self._positions_np[:suf_off] if self.batch_size == 1 else self._positions_np[s, :suf_off]
+        mx.eval(keys_slice)  # guard: allow-eval (prefix snapshot copy)
+        r_eff = self._r_eff_slot_np[s]
+        if r_eff is None and self.slot_calibrated[s]:
+            r_eff = np.empty((self.n_kv_heads, self.m_bits, self.head_dim), dtype=np.float32)
+            for h in range(self.n_kv_heads):
+                r_eff[h] = (self.r_base_np[h] @ make_householder_basis(self._e0s_all_np[s, h])).astype(np.float32)
         return {
-            "offset": self.offset,
-            "keys_u64": np.array(self._keys_u64[:, : self.offset, :], copy=True),
-            "positions": self._positions_np[: self.offset].copy(),
-            "non_contiguous": self._non_contiguous_positions,
-            "c_pre": self.c_pre_np.copy() if self.c_pre_np is not None else None,
-            "mus": self.mus_np.copy() if self.mus_np is not None else None,
-            "e0s": self.e0s_np.copy() if self.e0s_np is not None else None,
-            "r_eff": self.r_eff_np.copy() if self.r_eff_np is not None else None,
-            "s_heads": self.s_heads_np.copy() if self.s_heads_np is not None else None,
+            "offset": suf_off,
+            "keys_u64": np.array(keys_slice, copy=True),
+            "positions": pos_slice.copy(),
+            "non_contiguous": bool(self._slot_non_contiguous[s]),
+            "c_pre": self._c_pre_all_np[s].copy() if self.slot_calibrated[s] else None,
+            "mus": self._mus_all_np[s].copy() if self.slot_calibrated[s] else None,
+            "e0s": self._e0s_all_np[s].copy() if self.slot_calibrated[s] else None,
+            "r_eff": r_eff.copy() if r_eff is not None else None,
+            "s_heads": self._s_heads_all_np[s].copy() if self.slot_calibrated[s] else None,
+            "mu_post": self._mu_post_all_np[s].copy() if self.slot_calibrated[s] else None,
         }
 
-    def prefix_restore(self, snap: dict[str, Any]) -> None:
+    def prefix_restore(self, snap: dict[str, Any], *, slot: int = 0) -> None:
+        s = int(slot)
         off = int(snap["offset"])
-        self._staging_k.clear()
-        self._staging_q.clear()
-        self._n_staged = 0
+        self._slot_staging_k[s].clear()
+        self._slot_staging_q[s].clear()
+        self._slot_n_staged[s] = 0
         self._ensure_capacity(off)
         assert self._keys_u64 is not None and self._positions_np is not None
-        self._keys_u64[:, :off, :] = mx.array(snap["keys_u64"], dtype=mx.uint64)
-        self._positions_np[:off] = snap["positions"]
-        self.offset = off
-        self._non_contiguous_positions = bool(snap["non_contiguous"])
-        self.c_pre_np = snap["c_pre"].copy()
-        self.mus_np = snap["mus"].copy()
-        self.e0s_np = snap["e0s"].copy()
-        self.r_eff_np = snap["r_eff"].copy()
-        self.s_heads_np = snap["s_heads"].copy()
-        self.c_pre_mx = mx.array(self.c_pre_np, dtype=mx.float32)
-        self.mus_mx = mx.array(self.mus_np, dtype=mx.float32)
-        self.e0s_mx = mx.array(self.e0s_np, dtype=mx.float32)
-        self.s_heads_mx = mx.array(self.s_heads_np, dtype=mx.float32)
-        self.r_eff_f16_mx = mx.array(self.r_eff_np, dtype=mx.float16)
-        self.calibrated = True
+        if self.batch_size == 1:
+            self._keys_u64[:, :off, :] = mx.array(snap["keys_u64"], dtype=mx.uint64)
+            self._positions_np[:off] = snap["positions"]
+        else:
+            self._keys_u64[s, :, :off, :] = mx.array(snap["keys_u64"], dtype=mx.uint64)
+            self._positions_np[s, :off] = snap["positions"]
+        self._suffix_lengths_np[s] = off
+        self._slot_non_contiguous[s] = bool(snap["non_contiguous"])
+        if s == 0:
+            self._non_contiguous_positions = bool(snap["non_contiguous"])
+        self._c_pre_all_np[s] = snap["c_pre"].copy()
+        self._mus_all_np[s] = snap["mus"].copy()
+        self._e0s_all_np[s] = snap["e0s"].copy()
+        self._s_heads_all_np[s] = snap["s_heads"].copy()
+        self._r_eff_slot_np[s] = snap["r_eff"].copy() if snap.get("r_eff") is not None else None
+        if snap.get("mu_post") is not None:
+            self._mu_post_all_np[s] = snap["mu_post"].copy()
+        else:
+            pos_ref = snap["positions"] if len(snap["positions"]) > 0 else np.arange(max(1, off), dtype=np.uint32)
+            self._mu_post_all_np[s] = (
+                self._apply_rope_np(self._c_pre_all_np[s], pos_ref).mean(axis=1) + self._mus_all_np[s]
+            ).astype(np.float32)
+        self.slot_calibrated[s] = True
+        self._sync_cal_mx()
 
-    def shortlist(self, q_2d: mx.array, *, k_total: int | None = None) -> mx.array:
-        if not self.calibrated and self._n_staged > 0:
-            self._flush_staging_mx()
-        assert self._keys_u64 is not None and self.mus_mx is not None and self.e0s_mx is not None
-        assert self.s_heads_mx is not None and self.r_eff_f16_mx is not None and self.c_pre_mx is not None
+    def _score_sketch_u64_cpu_slot(
+        self,
+        q_hq_d: np.ndarray,
+        u64_h_t_4: np.ndarray,
+        pos_1d: np.ndarray,
+        c_pre: np.ndarray,
+        mus: np.ndarray,
+        e0s: np.ndarray,
+        r_eff: np.ndarray,
+        s_heads: np.ndarray,
+        *,
+        ref_mu: np.ndarray | None,
+    ) -> np.ndarray:
+        """Pure-CPU scoring of packed `[H_kv, T_mid, 4]` uint64 sketch -> `[H_kv, T_mid]` GQA-max scores."""
+        h_q, d = q_hq_d.shape
+        h_kv, t_mid, _ = u64_h_t_4.shape
+        gqa = h_q // h_kv
+        if t_mid == 0:
+            return np.zeros((h_kv, 0), dtype=np.float32)
+        n_pairs = self.profile.n_pairs
+        inv_f64 = self.profile.inv_freq_f64()
+        ang = pos_1d.astype(np.float64)[:, None] * inv_f64[None, :]
+        cos_t = np.cos(ang).astype(np.float32)  # [T, n_pairs]
+        sin_t = np.sin(ang).astype(np.float32)  # [T, n_pairs]
+
+        # Precompute prefill mean cos/sin for single-zone GQA centering
+        if ref_mu is None:
+            pref_ang = np.arange(2048, dtype=np.float64)[:, None] * inv_f64[None, :]
+            mc_pref = np.cos(pref_ang).mean(axis=0).astype(np.float32)
+            ms_pref = np.sin(pref_ang).mean(axis=0).astype(np.float32)
+
+        out = np.full((h_kv, t_mid), -np.inf, dtype=np.float32)
+        for h in range(h_kv):
+            k0 = u64_h_t_4[h, :, 0]
+            k1 = u64_h_t_4[h, :, 1]
+            k2 = u64_h_t_4[h, :, 2]
+            k3 = u64_h_t_4[h, :, 3] & MASK48_U64
+            a_j = FP8_E4M3_LUT[((u64_h_t_4[h, :, 3] >> np.uint64(48)) & np.uint64(0xFF)).astype(np.int32)]
+            w_j = UFP8_E4M4_LUT[(u64_h_t_4[h, :, 3] >> np.uint64(56)).astype(np.int32)]
+            sh = float(s_heads[h])
+
+            for g in range(gqa):
+                qv = q_hq_d[h * gqa + g].astype(np.float32)
+                qa, qb = qv[:n_pairs], qv[n_pairs : 2 * n_pairs]
+                ca, cb = c_pre[h, :n_pairs], c_pre[h, n_pairs : 2 * n_pairs]
+                ap = qa * ca + qb * cb
+                bp = qb * ca - qa * cb
+                car = cos_t @ ap + sin_t @ bp
+                q_mu = float(np.dot(qv, mus[h]))
+                q_nope = float(np.dot(qv[2 * n_pairs :], c_pre[h, 2 * n_pairs :])) if 2 * n_pairs < d else 0.0
+                if ref_mu is None:
+                    shift = -float(np.dot(ap, mc_pref) + np.dot(bp, ms_pref))
+                else:
+                    shift = (q_mu + q_nope) - float(np.dot(qv, ref_mu[h]))
+                q0 = float(np.dot(qv, e0s[h])) * sh
+                rq = r_eff[h] @ qv
+                if self.head_dim == 128:
+                    rq = rq.copy()
+                    rq[:112] *= LAM0_D128
+                    rq[112:] *= MU1_D128
+                qmax = float(np.max(np.abs(rq)))
+                if qmax >= 1e-8:
+                    delta = qmax / 15.0
+                    q_scale = delta * (1.0 / math.sqrt(float(self.m_bits))) * sh
+                    kidx = np.clip(np.floor((rq / delta + 15.0) * 0.5 + 0.5).astype(np.int32), 0, 15)
+                else:
+                    q_scale = 0.0
+                    kidx = np.zeros((self.m_bits,), dtype=np.int32)
+
+                if self.head_dim == 256:
+                    acc = np.zeros((t_mid,), dtype=np.int32)
+                    for b in range(4):
+                        bit_b = ((kidx >> b) & 1).astype(np.uint64)
+                        q0w = np.uint64(int(np.sum(bit_b[0:64] << np.arange(64, dtype=np.uint64))))
+                        q1w = np.uint64(int(np.sum(bit_b[64:128] << np.arange(64, dtype=np.uint64))))
+                        q2w = np.uint64(int(np.sum(bit_b[128:192] << np.arange(64, dtype=np.uint64))))
+                        q3w = np.uint64(int(np.sum(bit_b[192:240] << np.arange(48, dtype=np.uint64))))
+                        p = (
+                            _popcount_u64_np(k0 ^ q0w)
+                            + _popcount_u64_np(k1 ^ q1w)
+                            + _popcount_u64_np(k2 ^ q2w)
+                            + _popcount_u64_np(k3 ^ q3w)
+                        )
+                        acc += (1 << b) * (240 - 2 * p)
+                    s_g = (shift + car) + q0 * a_j + q_scale * w_j * acc.astype(np.float32)
+                else:
+                    acc0 = np.zeros((t_mid,), dtype=np.int32)
+                    acc1 = np.zeros((t_mid,), dtype=np.int32)
+                    for b in range(4):
+                        bit_b = ((kidx >> b) & 1).astype(np.uint64)
+                        q_lo = np.uint64(int(np.sum(bit_b[0:64] << np.arange(64, dtype=np.uint64))))
+                        q_hi = np.uint64(int(np.sum(bit_b[64:127] << np.arange(63, dtype=np.uint64))))
+                        q_hi48 = q_hi & MASK48_U64
+                        p0 = _popcount_u64_np(k0 ^ q_lo) + _popcount_u64_np(k1 ^ q_hi)
+                        p1 = _popcount_u64_np(k2 ^ q_lo) + _popcount_u64_np(k3 ^ q_hi48)
+                        acc0 += (1 << b) * (127 - 2 * p0)
+                        acc1 += (1 << b) * (112 - 2 * p1)
+                    ip = acc0.astype(np.float32) + LAM_RATIO_D128 * acc1.astype(np.float32)
+                    s_g = (shift + car) + q0 * a_j + q_scale * w_j * ip
+                out[h] = np.maximum(out[h], s_g)
+        return out
+
+    def _shortlist_cpu_batched(
+        self,
+        q_3d: mx.array,
+        slots: list[int],
+        lens_np: np.ndarray,
+        out_k: int,
+    ) -> mx.array:
+        mx.eval(q_3d)  # guard: allow-eval (CPU fallback path)
+        q_np = np.asarray(q_3d.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+        b_act, h_q, _ = q_np.shape
+        gqa = h_q // self.n_kv_heads
+        l_pre = self._shared_prefix_len
+        pre_mid = max(0, l_pre - self.n_sinks) if l_pre > 0 else 0
+        has_two_zone = pre_mid > 0 and (
+            self._shared_prefix_k_centered is not None or self._shared_prefix_u64 is not None
+        )
+        k_pre_c_np = None
+        if has_two_zone and self._shared_prefix_k_centered is not None:
+            mx.eval(self._shared_prefix_k_centered)  # guard: allow-eval (CPU fallback path)
+            k_pre_c_np = np.asarray(self._shared_prefix_k_centered.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+        pre_u64_np = None
+        if has_two_zone and self._shared_prefix_u64 is not None:
+            mx.eval(self._shared_prefix_u64)  # guard: allow-eval (CPU fallback path)
+            pre_u64_np = np.asarray(self._shared_prefix_u64[0], dtype=np.uint64)
+
+        k_all_np = None
+        if self._keys_u64 is not None:
+            mx.eval(self._keys_u64)  # guard: allow-eval (CPU fallback path)
+            k_all_np = np.asarray(self._keys_u64, dtype=np.uint64)
+
+        surv = np.full((b_act, self.n_kv_heads, out_k), -1, dtype=np.int32)
+        for bi, s in enumerate(slots):
+            lb = int(lens_np[bi])
+            if lb <= out_k:
+                surv[bi] = _select_topk_cpu_row(
+                    np.zeros((self.n_kv_heads, 0), dtype=np.float32),
+                    seq_len=lb,
+                    out_k=out_k,
+                    n_sinks=self.n_sinks,
+                    n_local=self.n_local,
+                )
+                continue
+            mid_len = lb - self.n_sinks - self.n_local
+            scores_mid = np.full((self.n_kv_heads, mid_len), -np.inf, dtype=np.float32)
+            ref_mu = self._shared_prefix_mu_post_np if has_two_zone else None
+
+            if has_two_zone:
+                pm = min(pre_mid, mid_len)
+                if k_pre_c_np is not None:
+                    for h in range(self.n_kv_heads):
+                        qh = q_np[bi, h * gqa : (h + 1) * gqa]
+                        kh = k_pre_c_np[h, self.n_sinks : self.n_sinks + pm]
+                        scores_mid[h, :pm] = np.max(qh @ kh.T, axis=0)
+                else:
+                    assert pre_u64_np is not None and self._shared_prefix_cal is not None
+                    r_eff_pre = self._shared_prefix_cal["r_eff_np"]
+                    if r_eff_pre is None:
+                        r_eff_pre = np.stack(
+                            [
+                                (self.r_base_np[h] @ make_householder_basis(self._shared_prefix_cal["e0s_np"][h])).astype(np.float32)
+                                for h in range(self.n_kv_heads)
+                            ],
+                            axis=0,
+                        )
+                    scores_mid[:, :pm] = self._score_sketch_u64_cpu_slot(
+                        q_np[bi],
+                        pre_u64_np[:, self.n_sinks : self.n_sinks + pm, :],
+                        np.arange(self.n_sinks, self.n_sinks + pm, dtype=np.uint32),
+                        self._shared_prefix_cal["c_pre_np"],
+                        self._shared_prefix_cal["mus_np"],
+                        self._shared_prefix_cal["e0s_np"],
+                        r_eff_pre,
+                        self._shared_prefix_cal["s_heads_np"],
+                        ref_mu=ref_mu,
+                    )
+                suf_m = max(0, mid_len - pre_mid)
+                suf_start = 0
+                suf_dst = pre_mid
+                suf_pos_base = l_pre
+            else:
+                suf_m = mid_len
+                suf_start = max(0, self.n_sinks - l_pre)
+                suf_dst = 0
+                suf_pos_base = self.n_sinks
+
+            if suf_m > 0:
+                assert k_all_np is not None
+                u_slot = k_all_np[:, suf_start : suf_start + suf_m, :] if self.batch_size == 1 else k_all_np[s, :, suf_start : suf_start + suf_m, :]
+                if self._slot_non_contiguous[s] and self._positions_np is not None:
+                    p_slot = (
+                        self._positions_np[suf_start : suf_start + suf_m]
+                        if self.batch_size == 1
+                        else self._positions_np[s, suf_start : suf_start + suf_m]
+                    )
+                else:
+                    p_slot = np.arange(suf_pos_base, suf_pos_base + suf_m, dtype=np.uint32)
+                r_eff_s = self._r_eff_slot_np[s]
+                if r_eff_s is None:
+                    r_eff_s = np.stack(
+                        [
+                            (self.r_base_np[h] @ make_householder_basis(self._e0s_all_np[s, h])).astype(np.float32)
+                            for h in range(self.n_kv_heads)
+                        ],
+                        axis=0,
+                    )
+                scores_mid[:, suf_dst : suf_dst + suf_m] = self._score_sketch_u64_cpu_slot(
+                    q_np[bi],
+                    u_slot,
+                    p_slot,
+                    self._c_pre_all_np[s],
+                    self._mus_all_np[s],
+                    self._e0s_all_np[s],
+                    r_eff_s,
+                    self._s_heads_all_np[s],
+                    ref_mu=ref_mu,
+                )
+            surv[bi] = _select_topk_cpu_row(
+                scores_mid, seq_len=lb, out_k=out_k, n_sinks=self.n_sinks, n_local=self.n_local
+            )
+        return mx.array(surv, dtype=mx.int32)
+
+    def shortlist(
+        self,
+        q: mx.array,
+        *,
+        k_total: int | None = None,
+        slot_idx: mx.array | Sequence[int] | np.ndarray | None = None,
+        slot_lengths: mx.array | Sequence[int] | np.ndarray | None = None,
+    ) -> mx.array:
+        """Select top-K KV indices (`[H_kv, out_k]` for 2D `q`, or `[B_act, H_kv, out_k]` for 3D `q`, `-1` padded)."""
+        # Zero-overhead B==1 single-zone D=256 fast path (before any list/numpy/slice allocations)
+        if (
+            self.batch_size == 1
+            and self._shared_prefix_len == 0
+            and slot_idx is None
+            and slot_lengths is None
+            and self.head_dim == 256
+            and self.slot_calibrated[0]
+            and mx.default_device().type == mx.DeviceType.gpu
+        ):
+            seq_l0 = int(self._suffix_lengths_np[0])
+            eff_k = self.k_total if k_total is None else int(k_total)
+            if (
+                seq_l0 > eff_k
+                and self._keys_u64 is not None
+                and self.mus_mx is not None
+                and self.e0s_mx is not None
+                and self.s_heads_mx is not None
+                and self.r_eff_f16_mx is not None
+                and self.c_pre_mx is not None
+            ):
+                q_2d = q if q.ndim == 2 else q[0]
+                pos_1d = None
+                if self._slot_non_contiguous[0] and self._positions_np is not None:
+                    mid_end = max(self.n_sinks, seq_l0 - self.n_local)
+                    pos_1d = mx.array(self._positions_np[self.n_sinks : mid_end], dtype=mx.uint32)
+                res_2d = hist11_exact_shortlist_defl240(
+                    q_2d,
+                    self.mus_mx,
+                    self.e0s_mx,
+                    self.s_heads_mx,
+                    self.r_eff_f16_mx,
+                    self.c_pre_mx,
+                    self._keys_u64,
+                    seq_len=seq_l0,
+                    k_total=eff_k,
+                    n_sinks=self.n_sinks,
+                    n_local=self.n_local,
+                    profile=self.profile,
+                    positions=pos_1d,
+                )
+                return res_2d if q.ndim == 2 else res_2d[None, ...]
+
+        squeeze_b = q.ndim == 2
+        q_3d = q[None, ...] if squeeze_b else q
+        b_act = int(q_3d.shape[0])
         eff_k = self.k_total if k_total is None else int(k_total)
+
+        if slot_idx is None:
+            slots = list(range(b_act))
+        elif isinstance(slot_idx, mx.array):
+            mx.eval(slot_idx)  # guard: allow-eval
+            slots = [int(x) for x in np.asarray(slot_idx).reshape(-1).tolist()]
+        else:
+            slots = [int(x) for x in slot_idx]
+        if len(slots) != b_act:
+            raise ValueError(f"slot_idx length {len(slots)} != query batch size {b_act}")
+
+        if slot_lengths is None:
+            lens_np = np.array([self._shared_prefix_len + int(self._suffix_lengths_np[s]) for s in slots], dtype=np.int32)
+        else:
+            if isinstance(slot_lengths, mx.array):
+                mx.eval(slot_lengths)  # guard: allow-eval
+                lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+            else:
+                lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+
+        max_l = int(np.max(lens_np)) if b_act > 0 else 0
+        if b_act == 0 or max_l == 0:
+            empty = mx.zeros((b_act, self.n_kv_heads, 0), dtype=mx.int32)
+            return empty[0] if squeeze_b else empty
+        out_k = min(eff_k, max_l)
+
+        # Flush staging only for active slots that require Stage-1 middle scoring (L_b > out_k)
+        for bi, s in enumerate(slots):
+            if int(lens_np[bi]) > out_k and not self.slot_calibrated[s] and int(self._slot_n_staged[s]) > 0:
+                self._flush_staging_slot_mx(s)
+
+        if max_l <= eff_k:
+            idx = mx.arange(out_k, dtype=mx.int32)[None, None, :]
+            lens_mx = mx.array(lens_np, dtype=mx.int32)[:, None, None]
+            res = mx.broadcast_to(
+                mx.where(idx < lens_mx, idx, mx.array(-1, dtype=mx.int32)), (b_act, self.n_kv_heads, out_k)
+            )
+            return res[0] if squeeze_b else res
+
+        if not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu):
+            res = self._shortlist_cpu_batched(q_3d, slots, lens_np, out_k)
+            return res[0] if squeeze_b else res
+
+        # Zero-overhead B==1 single-zone D=256 fast path (preserves exact pre-batched dispatch & r_eff parity)
+        if (
+            self.batch_size == 1
+            and self._shared_prefix_len == 0
+            and self.head_dim == 256
+            and b_act == 1
+            and slots[0] == 0
+            and self._keys_u64 is not None
+            and self.mus_mx is not None
+            and self.e0s_mx is not None
+            and self.s_heads_mx is not None
+            and self.r_eff_f16_mx is not None
+            and self.c_pre_mx is not None
+        ):
+            seq_l0 = int(lens_np[0])
+            pos_1d = None
+            if self._slot_non_contiguous[0] and self._positions_np is not None:
+                mid_end = max(self.n_sinks, seq_l0 - self.n_local)
+                pos_1d = mx.array(self._positions_np[self.n_sinks : mid_end], dtype=mx.uint32)
+            res_2d = hist11_exact_shortlist_defl240(
+                q_3d[0],
+                self.mus_mx,
+                self.e0s_mx,
+                self.s_heads_mx,
+                self.r_eff_f16_mx,
+                self.c_pre_mx,
+                self._keys_u64,
+                seq_len=seq_l0,
+                k_total=eff_k,
+                n_sinks=self.n_sinks,
+                n_local=self.n_local,
+                profile=self.profile,
+                positions=pos_1d,
+            )
+            return res_2d if squeeze_b else res_2d[None, ...]
+
+        keys_4d = self.keys_u64_4d
+        if keys_4d is None:
+            keys_4d = mx.zeros((self.batch_size, self.n_kv_heads, 1, 4), dtype=mx.uint64)
+        if self._c_pre_all_mx is None:
+            self._sync_cal_mx()
+        assert (
+            self._c_pre_all_mx is not None
+            and self._mus_all_mx is not None
+            and self._e0s_all_mx is not None
+            and self._s_heads_all_mx is not None
+        )
+
+        # Build ragged non-contiguous positions matrix if any active long slot uses non-contiguous positions
         pos_arg = None
-        if self._non_contiguous_positions and self.offset > eff_k:
-            assert self._positions_np is not None
-            mid_pos = self._positions_np[self.n_sinks : self.offset - self.n_local]
-            pos_arg = mx.array(mid_pos, dtype=mx.uint32)
-        return hist11_exact_shortlist_defl240(
-            q_2d,
-            self.mus_mx,
-            self.e0s_mx,
-            self.s_heads_mx,
-            self.r_eff_f16_mx,
-            self.c_pre_mx,
-            self._keys_u64,
-            seq_len=self.offset,
+        any_nc = any(bool(self._slot_non_contiguous[s]) and int(lens_np[bi]) > out_k for bi, s in enumerate(slots))
+        if any_nc and self._positions_np is not None:
+            l_pre = self._shared_prefix_len
+            pre_mid = max(0, l_pre - self.n_sinks) if l_pre > 0 else 0
+            has_tz = pre_mid > 0 and (
+                self._shared_prefix_k_centered is not None or self._shared_prefix_u64 is not None
+            )
+            suf_valid = [
+                max(0, (int(lens_np[bi]) - self.n_sinks - self.n_local) - (pre_mid if has_tz else 0))
+                if int(lens_np[bi]) > out_k
+                else 0
+                for bi in range(b_act)
+            ]
+            max_suf = max(suf_valid)
+            if max_suf > 0:
+                pos_mat = np.zeros((b_act, max_suf), dtype=np.uint32)
+                suf_start = 0 if has_tz else max(0, self.n_sinks - l_pre)
+                for bi, s in enumerate(slots):
+                    sv = suf_valid[bi]
+                    if sv > 0:
+                        row = self._positions_np if self.batch_size == 1 else self._positions_np[s]
+                        pos_mat[bi, :sv] = row[suf_start : suf_start + sv]
+                pos_arg = mx.array(pos_mat, dtype=mx.uint32)
+
+        fn = hist11_exact_shortlist_defl240_batched if self.head_dim == 256 else hist11_exact_shortlist_defl128_batched
+        res = fn(
+            q_3d,
+            self._mus_all_mx,
+            self._e0s_all_mx,
+            self._s_heads_all_mx,
+            self.r_base_pad_f16_mx,
+            self._c_pre_all_mx,
+            keys_4d,
+            slot_lengths=lens_np,
+            slot_ids=slots,
             k_total=eff_k,
             n_sinks=self.n_sinks,
             n_local=self.n_local,
             profile=self.profile,
             positions=pos_arg,
+            shared_prefix_len=self._shared_prefix_len,
+            shared_prefix_k_centered=self._shared_prefix_k_centered,
+            shared_prefix_mu_post=self._shared_prefix_mu_post_mx,
+            shared_prefix_u64=self._shared_prefix_u64,
+            shared_prefix_cal=self._shared_prefix_cal,
         )
+        return res[0] if squeeze_b else res
 
-    def active_nbytes(self) -> int:
-        if self.calibrated:
-            return int(self.n_kv_heads * self.offset * 32)
-        return sum(int(k.nbytes) for k in self._staging_k)
+    def active_nbytes(self, *, include_shared_prefix: bool = False) -> int:
+        total = self.shared_prefix_nbytes() if include_shared_prefix else 0
+        for s in range(self.batch_size):
+            if self.slot_calibrated[s]:
+                total += int(self.n_kv_heads * int(self._suffix_lengths_np[s]) * 32)
+            else:
+                total += sum(int(k.nbytes) for k in self._slot_staging_k[s])
+        return total
 
 
 # ===========================================================================
@@ -3700,6 +7770,7 @@ def _build_encode_keys_defl496_notrig_gpu_kernel():
     header = f"""
 #include <metal_stdlib>
 using namespace metal;
+{_METAL_ADDRSPACE_HELPERS}
 constant constexpr float PROJ_UNBIAS_SQRT496 = {proj_const:.10f}f;
 
 static inline uint encode_fp8_e4m3_d512(float xf) {{
@@ -3765,7 +7836,7 @@ static inline uint encode_ufp8_e4m4_d512(float xf) {{
         const size_t r_base = (size_t(kv_h) * 496u + tid) * 512u;
         float acc = 0.0f;
         for (uint j = 0; j < 512u; j += 4u) {
-            half4 rv = *(const device half4*)(r_eff_f16 + r_base + j);
+            half4 rv = *_as_f16x4(r_eff_f16 + r_base + j);
             acc = metal::fma(float(rv.x), kc_sh[j + 0u], acc);
             acc = metal::fma(float(rv.y), kc_sh[j + 1u], acc);
             acc = metal::fma(float(rv.z), kc_sh[j + 2u], acc);
@@ -3778,7 +7849,7 @@ static inline uint encode_ufp8_e4m4_d512(float xf) {{
         const size_t r_base = (size_t(kv_h) * 496u + (tid + 256u)) * 512u;
         float acc = 0.0f;
         for (uint j = 0; j < 512u; j += 4u) {
-            half4 rv = *(const device half4*)(r_eff_f16 + r_base + j);
+            half4 rv = *_as_f16x4(r_eff_f16 + r_base + j);
             acc = metal::fma(float(rv.x), kc_sh[j + 0u], acc);
             acc = metal::fma(float(rv.y), kc_sh[j + 1u], acc);
             acc = metal::fma(float(rv.z), kc_sh[j + 2u], acc);
@@ -3864,9 +7935,10 @@ def _build_q_prep_defl496_notrig_kernel(gqa_ratio: int, q_bits: int = 4):
     header = (
         "#include <metal_stdlib>\n"
         "using namespace metal;\n"
-        f"constant constexpr float INV_SQRT_M = {1.0 / math.sqrt(496.0):.10f}f;\n"
-        f"constant constexpr float MAX_LVL = {max_level:.1f}f;\n"
-        f"constant constexpr int MAX_KIDX = {max_kidx};\n"
+        + _METAL_ADDRSPACE_HELPERS
+        + f"constant constexpr float INV_SQRT_M = {1.0 / math.sqrt(496.0):.10f}f;\n"
+        + f"constant constexpr float MAX_LVL = {max_level:.1f}f;\n"
+        + f"constant constexpr int MAX_KIDX = {max_kidx};\n"
     )
     source = f"""
     constexpr uint GQA = {gqa_ratio}u;
@@ -3894,10 +7966,10 @@ def _build_q_prep_defl496_notrig_kernel(gqa_ratio: int, q_bits: int = 4):
 
     float rq0 = 0.0f;
     {{
-        const device half* r_row = r_eff_f16 + (size_t(kv_h) * 496u + tid) * 512u;
+        auto r_row = r_eff_f16 + (size_t(kv_h) * 496u + tid) * 512u;
         float acc = 0.0f;
         for (uint j = 0; j < 512u; j += 4u) {{
-            half4 rv = *(const device half4*)(r_row + j);
+            half4 rv = *_as_f16x4(r_row + j);
             acc = metal::fma(float(rv.x), q_sh[j + 0u], acc);
             acc = metal::fma(float(rv.y), q_sh[j + 1u], acc);
             acc = metal::fma(float(rv.z), q_sh[j + 2u], acc);
@@ -3907,10 +7979,10 @@ def _build_q_prep_defl496_notrig_kernel(gqa_ratio: int, q_bits: int = 4):
     }}
     float rq1 = 0.0f;
     if (tid + 256u < 496u) {{
-        const device half* r_row = r_eff_f16 + (size_t(kv_h) * 496u + (tid + 256u)) * 512u;
+        auto r_row = r_eff_f16 + (size_t(kv_h) * 496u + (tid + 256u)) * 512u;
         float acc = 0.0f;
         for (uint j = 0; j < 512u; j += 4u) {{
-            half4 rv = *(const device half4*)(r_row + j);
+            half4 rv = *_as_f16x4(r_row + j);
             acc = metal::fma(float(rv.x), q_sh[j + 0u], acc);
             acc = metal::fma(float(rv.y), q_sh[j + 1u], acc);
             acc = metal::fma(float(rv.z), q_sh[j + 2u], acc);
@@ -4012,7 +8084,7 @@ def _build_defl496_notrig_hist11_stage1_kernel(gqa_ratio: int, q_bits: int = 4, 
     for (uint rep = 0; rep < KPT; ++rep) {{
         const uint t = tg_t0 + rep * 256u + tid;
         if (t >= out_len) break;
-        const device uint4* kp = (const device uint4*)(keys_u32 + (kv_row_base + (start_idx + t)) * 16u);
+        auto kp = _as_u32x4(keys_u32 + (kv_row_base + (start_idx + t)) * 16u);
         const uint4 k0 = kp[0];
         const uint4 k1 = kp[1];
         const uint4 k2 = kp[2];
@@ -4229,7 +8301,7 @@ def _build_sparse_gather_sdpa_4d_d512_bf16_kernel(
 {addr_code}
 
     float4 q_reg[4];
-    const device bfloat4* qp = (const device bfloat4*)(Q + size_t(q_h) * 512u + d0);
+    auto qp = _as_bf4(Q + size_t(q_h) * 512u + d0);
     #pragma unroll
     for (uint r = 0; r < 4u; ++r) {{
         bfloat4 qv = qp[r];
@@ -4249,8 +8321,8 @@ def _build_sparse_gather_sdpa_4d_d512_bf16_kernel(
         const int tok_i = int(survivors[surv_base + j]);
         if (tok_i < 0) continue;
         const size_t tok_base = {tok_addr};
-        const device bfloat4* kp = (const device bfloat4*)(K + tok_base);
-        const device bfloat4* vp = (const device bfloat4*)(V + tok_base);
+        auto kp = _as_bf4(K + tok_base);
+        auto vp = _as_bf4(V + tok_base);
 
         float4 p4 = float4(0.0f);
         float4 vv[4];
@@ -4314,6 +8386,7 @@ def _build_sparse_gather_sdpa_4d_d512_bf16_kernel(
         name=f"fast_shared_sg4d_bf16_{layout}_d512_gqa{gqa_ratio}_{sc_tag}_sp{num_splits}_sg{n_sg}",
         input_names=["Q", "K", "V", "survivors", "cfg"],
         output_names=out_names,
+        header=_METAL_ADDRSPACE_HELPERS,
         source=source,
     )
 
@@ -4373,7 +8446,7 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
     if qh_per_tg == 1:
         q_load = """
     float4 q0[4];
-    const device bfloat4* qp0 = (const device bfloat4*)(Q + size_t(q_h0) * 512u + d0);
+    auto qp0 = _as_bf4(Q + size_t(q_h0) * 512u + d0);
     #pragma unroll
     for (uint r = 0; r < 4u; ++r) {
         bfloat4 qv = qp0[r];
@@ -4469,8 +8542,8 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
         assert n_sg == 4, "qh_per_tg=2 requires n_sg=4 to fit 16 KB TG SRAM"
         q_load = """
     float4 q0[4], q1[4];
-    const device bfloat4* qp0 = (const device bfloat4*)(Q + size_t(q_h0) * 512u + d0);
-    const device bfloat4* qp1 = (const device bfloat4*)(Q + size_t(q_h0 + 1u) * 512u + d0);
+    auto qp0 = _as_bf4(Q + size_t(q_h0) * 512u + d0);
+    auto qp1 = _as_bf4(Q + size_t(q_h0 + 1u) * 512u + d0);
     #pragma unroll
     for (uint r = 0; r < 4u; ++r) {
         bfloat4 v0 = qp0[r], v1 = qp1[r];
@@ -4615,8 +8688,8 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
         const float ksc = float(K_s[th_idx]);
         const float vsc = float(V_s[th_idx]);
         const size_t vec_off = th_idx * 512u + d0;
-        const device vec<int8_t, 4>* kp = (const device vec<int8_t, 4>*)(K + vec_off);
-        const device vec<int8_t, 4>* vp = (const device vec<int8_t, 4>*)(V + vec_off);
+        auto kp = _as_i8x4(K + vec_off);
+        auto vp = _as_i8x4(V + vec_off);
 {loop_body}
     }}
 {sh_decl}
@@ -4627,6 +8700,7 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_kernel(
         name=f"fast_shared_sg4d_kvi8_th_d512_gqa{gqa_ratio}_{sc_tag}_sp{num_splits}_sg{n_sg}_qh{qh_per_tg}",
         input_names=["Q", "K", "K_s", "V", "V_s", "survivors", "cfg"],
         output_names=out_names,
+        header=_METAL_ADDRSPACE_HELPERS,
         source=source,
     )
 
@@ -4682,10 +8756,1098 @@ def sparse_gather_sdpa_4d_d512_kvi8_th_metal(
     return splitk_reduce_metal(o_part, m_part, l_part, head_dim=HEAD_DIM_512, num_splits=num_splits)
 
 
-class SketchKVCacheD512:
-    """Chunk-allocated zero-trig `64 B/key` (`Defl496-Q4-64B`) KV sketch mirror for `D=512` global layers (`fs-ivu0`).
+# ---------------------------------------------------------------------------
+# 8B. `fs-qmbh`: Batched `B >= 1` 4D `D=512` `Defl496-Q4-64B`, `kv_i8`, & `v_only`
+# ---------------------------------------------------------------------------
 
-    Pairs with lossless `fast-gemma4` `kv_i8` or `BF16` KV banks without blind post-RoPE rotation.
+@lru_cache(maxsize=4)
+def _build_encode_keys_defl496_batched_gpu_kernel():
+    """Batched 4D `[B_act, H_kv, T, 512]` zero-trig `Defl496-Q4-64B` GPU encoder using O(1) Householder `r_base_pad_f16`."""
+    proj_const = (511.0 / 496.0) * math.sqrt(496.0)
+    header = (
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        + _METAL_ADDRSPACE_HELPERS
+        + _METAL_FP8_ENCODE_HELPERS
+        + f"constant constexpr float PROJ_UNBIAS_SQRT496 = {proj_const:.10f}f;\n"
+    )
+    source = """
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint t = threadgroup_position_in_grid.y;
+    const uint bh = threadgroup_position_in_grid.z;
+    const uint H_KV = uint(K_shape[1]);
+    const uint t_len = uint(K_shape[2]);
+    const uint bi = bh / H_KV;
+    const uint kv_h = bh % H_KV;
+    const uint slot = uint(slot_ids[bi]);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float kc_sh[512];
+    threadgroup uint s_sh[512];
+    threadgroup float sg_a[8];
+    threadgroup float sg_n2[8];
+    threadgroup float sg_l1[8];
+    threadgroup float sh_a_exact;
+    threadgroup float sh_alpha;
+
+    const size_t sh_head = size_t(slot) * H_KV + kv_h;
+    const size_t h_base = sh_head * 512u;
+    const size_t k_base = (size_t(bh) * t_len + t) * 512u;
+    float kc0 = float(K[k_base + tid]) - mus[h_base + tid];
+    float kc1 = float(K[k_base + tid + 256u]) - mus[h_base + tid + 256u];
+    float e0_0_v = e0s[h_base + tid];
+    float e0_1_v = e0s[h_base + tid + 256u];
+    kc_sh[tid] = kc0;
+    kc_sh[tid + 256u] = kc1;
+
+    float p_a = simd_sum(kc0 * e0_0_v + kc1 * e0_1_v);
+    if (lane == 0u) sg_a[sg] = p_a;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float a_ex = sg_a[0] + sg_a[1] + sg_a[2] + sg_a[3]
+                   + sg_a[4] + sg_a[5] + sg_a[6] + sg_a[7];
+        float e0_first = e0s[h_base];
+        float t0 = (e0_first >= 0.0f) ? -1.0f : 1.0f;
+        sh_a_exact = a_ex;
+        sh_alpha = (a_ex - t0 * kc_sh[0]) / (1.0f + metal::abs(e0_first));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    kc_sh[tid] = (tid == 0u) ? 0.0f : metal::fma(-sh_alpha, e0_0_v, kc0);
+    kc_sh[tid + 256u] = metal::fma(-sh_alpha, e0_1_v, kc1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float y0 = 0.0f;
+    {
+        const size_t r_base = (size_t(kv_h) * 496u + tid) * 512u;
+        float acc = 0.0f;
+        for (uint j = 0u; j < 512u; j += 4u) {
+            half4 rv = *_as_f16x4(r_base_pad_f16 + r_base + j);
+            acc = metal::fma(float(rv.x), kc_sh[j + 0u], acc);
+            acc = metal::fma(float(rv.y), kc_sh[j + 1u], acc);
+            acc = metal::fma(float(rv.z), kc_sh[j + 2u], acc);
+            acc = metal::fma(float(rv.w), kc_sh[j + 3u], acc);
+        }
+        y0 = acc;
+    }
+    float y1 = 0.0f;
+    if (tid + 256u < 496u) {
+        const size_t r_base = (size_t(kv_h) * 496u + (tid + 256u)) * 512u;
+        float acc = 0.0f;
+        for (uint j = 0u; j < 512u; j += 4u) {
+            half4 rv = *_as_f16x4(r_base_pad_f16 + r_base + j);
+            acc = metal::fma(float(rv.x), kc_sh[j + 0u], acc);
+            acc = metal::fma(float(rv.y), kc_sh[j + 1u], acc);
+            acc = metal::fma(float(rv.z), kc_sh[j + 2u], acc);
+            acc = metal::fma(float(rv.w), kc_sh[j + 3u], acc);
+        }
+        y1 = acc;
+    }
+
+    float p_n2 = simd_sum(y0 * y0 + y1 * y1);
+    float p_l1 = simd_sum(metal::abs(y0) + metal::abs(y1));
+    if (lane == 0u) {
+        sg_n2[sg] = p_n2;
+        sg_l1[sg] = p_l1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float y_norm2 = sg_n2[0] + sg_n2[1] + sg_n2[2] + sg_n2[3]
+                  + sg_n2[4] + sg_n2[5] + sg_n2[6] + sg_n2[7];
+    float y_l1    = sg_l1[0] + sg_l1[1] + sg_l1[2] + sg_l1[3]
+                  + sg_l1[4] + sg_l1[5] + sg_l1[6] + sg_l1[7];
+    bool valid = (y_norm2 > 1e-12f);
+    s_sh[tid] = (valid && (y0 >= 0.0f)) ? 1u : 0u;
+    s_sh[tid + 256u] = ((tid + 256u < 496u) && valid && (y1 >= 0.0f)) ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 16u) {
+        uint word = 0u;
+        if (tid < 15u) {
+            uint base = tid * 32u;
+            for (uint i = 0u; i < 32u; ++i) word |= (s_sh[base + i] << i);
+        } else {
+            for (uint i = 0u; i < 16u; ++i) word |= (s_sh[480u + i] << i);
+            float a_exact = sh_a_exact;
+            float w_ex = (valid && y_l1 > 1e-6f)
+                ? (PROJ_UNBIAS_SQRT496 * y_norm2 / metal::max(y_l1, 1e-8f))
+                : 0.0f;
+            float sh = s_heads[sh_head];
+            uint a_u8 = encode_fp8_e4m3_metal(a_exact / sh);
+            uint w_u8 = encode_ufp8_e4m4_metal(w_ex / sh);
+            word |= (a_u8 << 16) | (w_u8 << 24);
+        }
+        out_u32[(size_t(bh) * t_len + t) * 16u + tid] = word;
+    }
+    """
+    return mx.fast.metal_kernel(
+        name="fast_shared_encode_keys_defl496_batched_notrig_gpu",
+        input_names=["K", "slot_ids", "mus", "e0s", "s_heads", "r_base_pad_f16"],
+        output_names=["out_u32"],
+        header=header,
+        source=source,
+    )
+
+
+def encode_keys_defl496_64b_batched_gpu(
+    k_post_4d: mx.array,
+    slot_ids_u32: mx.array,
+    mus_f32: mx.array,
+    e0s_f32: mx.array,
+    s_heads_f32: mx.array,
+    r_base_pad_f16: mx.array,
+) -> mx.array:
+    """Zero-sync batched 4D Metal GPU packer `[B_act, H_kv, T, 512]` -> `[B_act, H_kv, T, 16]` uint32."""
+    k_c = mx.contiguous(k_post_4d)
+    b_act, h_kv, t_len = int(k_c.shape[0]), int(k_c.shape[1]), int(k_c.shape[2])
+    if b_act == 0 or t_len == 0:
+        return mx.zeros((b_act, h_kv, t_len, 16), dtype=mx.uint32)
+    slots_c = mx.contiguous(slot_ids_u32.astype(mx.uint32))
+    (out_u32,) = _build_encode_keys_defl496_batched_gpu_kernel()(
+        inputs=[k_c, slots_c, mus_f32, e0s_f32, s_heads_f32, r_base_pad_f16],
+        output_shapes=[(b_act, h_kv, t_len, 16)],
+        output_dtypes=[mx.uint32],
+        grid=(256, t_len, b_act * h_kv),
+        threadgroup=(256, 1, 1),
+    )
+    return out_u32
+
+
+@lru_cache(maxsize=32)
+def _build_q_prep_defl496_batched_kernel(gqa_ratio: int, q_bits: int = 4, has_ref_mu: bool = False):
+    """Batched `[B_act, H_q, 512]` zero-trig Defl496 query prep with O(1) Householder & optional `ref_mu`."""
+    assert q_bits in (2, 3, 4)
+    max_level = float((1 << q_bits) - 1)
+    max_kidx = (1 << q_bits) - 1
+    n_words_q = q_bits * 16
+    header = (
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        + _METAL_ADDRSPACE_HELPERS
+        + f"constant constexpr float INV_SQRT_M = {1.0 / math.sqrt(496.0):.10f}f;\n"
+        + f"constant constexpr float MAX_LVL = {max_level:.1f}f;\n"
+        + f"constant constexpr int MAX_KIDX = {max_kidx};\n"
+    )
+    in_names = ["Q", "slot_ids", "mus", "e0s", "s_heads", "r_base_pad_f16"]
+    if has_ref_mu:
+        in_names.append("ref_mu")
+        bias_decl = """
+    float p_bias = simd_sum(
+        q0_v * (float(mus[h_base + tid]) - float(ref_mu[size_t(kv_h) * 512u + tid]))
+      + q1_v * (float(mus[h_base + tid + 256u]) - float(ref_mu[size_t(kv_h) * 512u + tid + 256u]))
+    );
+    threadgroup float sg_bias[8];
+    if (lane == 0u) sg_bias[sg] = p_bias;
+        """
+        bias_sum = """
+    float q_bias = 0.0f;
+    #pragma unroll
+    for (uint s = 0u; s < 8u; ++s) q_bias += sg_bias[s];
+        """
+    else:
+        bias_decl = ""
+        bias_sum = "float q_bias = 0.0f;"
+
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint Q_BITS = {q_bits}u;
+    constexpr uint N_WORDS_Q = {n_words_q}u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row_q = threadgroup_position_in_grid.y;
+    const uint H_Q = uint(Q_shape[1]);
+    const uint H_KV = H_Q / GQA;
+    const uint bi = row_q / H_Q;
+    const uint q_h = row_q % H_Q;
+    const uint kv_h = q_h / GQA;
+    const uint slot = uint(slot_ids[bi]);
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    threadgroup float q_sh[512];
+    threadgroup float rq_sh[512];
+    threadgroup uint kidx_sh[512];
+    threadgroup float sg_e0[8];
+    threadgroup float sg_mx[8];
+    threadgroup float sh_alpha;
+
+    const size_t q_base = size_t(row_q) * 512u;
+    const size_t sh_head = size_t(slot) * H_KV + kv_h;
+    const size_t h_base = sh_head * 512u;
+    float q0_v = float(Q[q_base + tid]);
+    float q1_v = float(Q[q_base + tid + 256u]);
+    float e0_0_v = float(e0s[h_base + tid]);
+    float e0_1_v = float(e0s[h_base + tid + 256u]);
+    q_sh[tid] = q0_v;
+    q_sh[tid + 256u] = q1_v;
+
+    float p_e0 = simd_sum(q0_v * e0_0_v + q1_v * e0_1_v);
+    if (lane == 0u) sg_e0[sg] = p_e0;
+{bias_decl}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {{
+        float q_e0_raw = sg_e0[0] + sg_e0[1] + sg_e0[2] + sg_e0[3]
+                       + sg_e0[4] + sg_e0[5] + sg_e0[6] + sg_e0[7];
+        float e0_first = float(e0s[h_base]);
+        float t0 = (e0_first >= 0.0f) ? -1.0f : 1.0f;
+        sh_alpha = (q_e0_raw - t0 * q_sh[0]) / (1.0f + metal::abs(e0_first));
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    q_sh[tid] = (tid == 0u) ? 0.0f : metal::fma(-sh_alpha, e0_0_v, q0_v);
+    q_sh[tid + 256u] = metal::fma(-sh_alpha, e0_1_v, q1_v);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rq0 = 0.0f;
+    {{
+        auto r_row = r_base_pad_f16 + (size_t(kv_h) * 496u + tid) * 512u;
+        float acc = 0.0f;
+        for (uint j = 0u; j < 512u; j += 4u) {{
+            half4 rv = *_as_f16x4(r_row + j);
+            acc = metal::fma(float(rv.x), q_sh[j + 0u], acc);
+            acc = metal::fma(float(rv.y), q_sh[j + 1u], acc);
+            acc = metal::fma(float(rv.z), q_sh[j + 2u], acc);
+            acc = metal::fma(float(rv.w), q_sh[j + 3u], acc);
+        }}
+        rq0 = acc;
+    }}
+    float rq1 = 0.0f;
+    if (tid + 256u < 496u) {{
+        auto r_row = r_base_pad_f16 + (size_t(kv_h) * 496u + (tid + 256u)) * 512u;
+        float acc = 0.0f;
+        for (uint j = 0u; j < 512u; j += 4u) {{
+            half4 rv = *_as_f16x4(r_row + j);
+            acc = metal::fma(float(rv.x), q_sh[j + 0u], acc);
+            acc = metal::fma(float(rv.y), q_sh[j + 1u], acc);
+            acc = metal::fma(float(rv.z), q_sh[j + 2u], acc);
+            acc = metal::fma(float(rv.w), q_sh[j + 3u], acc);
+        }}
+        rq1 = acc;
+    }}
+    rq_sh[tid] = rq0;
+    rq_sh[tid + 256u] = rq1;
+
+    float mx_v = simd_max(metal::max(metal::abs(rq0), metal::abs(rq1)));
+    if (lane == 0u) sg_mx[sg] = mx_v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_e0 = 0.0f, qmax = 0.0f;
+    #pragma unroll
+    for (uint s = 0u; s < 8u; ++s) {{
+        q_e0 += sg_e0[s];
+        qmax  = metal::max(qmax, sg_mx[s]);
+    }}
+{bias_sum}
+    float sh = s_heads[sh_head];
+    q_e0 *= sh;
+
+    uint ki0 = 0u, ki1 = 0u;
+    float q_scale = 0.0f;
+    if (qmax >= 1e-8f) {{
+        float delta = qmax / MAX_LVL;
+        q_scale = delta * INV_SQRT_M * sh;
+        ki0 = uint(clamp(int(metal::floor((rq0 / delta + MAX_LVL) * 0.5f + 0.5f)), 0, MAX_KIDX));
+        if (tid + 256u < 496u) {{
+            ki1 = uint(clamp(int(metal::floor((rq1 / delta + MAX_LVL) * 0.5f + 0.5f)), 0, MAX_KIDX));
+        }}
+    }}
+    kidx_sh[tid] = ki0;
+    kidx_sh[tid + 256u] = ki1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {{
+        const size_t qm_off = size_t(row_q) * 3u;
+        q_meta[qm_off + 0u] = q_e0;
+        q_meta[qm_off + 1u] = q_scale;
+        q_meta[qm_off + 2u] = q_bias;
+    }}
+    if (tid < N_WORDS_Q) {{
+        uint b = tid >> 4;
+        uint w = tid & 15u;
+        uint base = w * 32u;
+        uint lim = (w == 15u) ? 16u : 32u;
+        uint word = 0u;
+        for (uint i = 0u; i < lim; ++i) {{
+            word |= (((kidx_sh[base + i] >> b) & 1u) << i);
+        }}
+        q_planes[size_t(row_q) * N_WORDS_Q + tid] = word;
+    }}
+    """
+    ref_tag = "_refmu" if has_ref_mu else ""
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_q_prep_defl496_batched_gqa{gqa_ratio}_qb{q_bits}{ref_tag}",
+        input_names=in_names,
+        output_names=["q_planes", "q_meta"],
+        header=header,
+        source=source,
+    )
+
+
+def q_prep_defl496_batched_metal(
+    q_3d: mx.array,
+    slot_ids_u32: mx.array,
+    mus_f32: mx.array,
+    e0s_f32: mx.array,
+    s_heads_f32: mx.array,
+    r_base_pad_f16: mx.array,
+    *,
+    q_bits: int = 4,
+    ref_mu_f32: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Batched `[B_act, H_q, 512]` zero-trig Defl496 query prep -> `(q_planes [B,H_q,16*q_bits], q_meta [B,H_q,3])`."""
+    q_c = mx.contiguous(q_3d)
+    b_act, h_q = int(q_c.shape[0]), int(q_c.shape[1])
+    h_kv = int(r_base_pad_f16.shape[0])
+    gqa = h_q // h_kv
+    has_ref = ref_mu_f32 is not None
+    kern = _build_q_prep_defl496_batched_kernel(gqa, q_bits=q_bits, has_ref_mu=has_ref)
+    inputs = [
+        q_c,
+        mx.contiguous(slot_ids_u32.astype(mx.uint32)),
+        mus_f32,
+        e0s_f32,
+        s_heads_f32,
+        r_base_pad_f16,
+    ]
+    if ref_mu_f32 is not None:
+        inputs.append(mx.contiguous(ref_mu_f32.astype(mx.float32)))  # guard: allow-fp32
+    return kern(  # guard: allow-fp32
+        inputs=inputs,
+        output_shapes=[(b_act, h_q, q_bits * 16), (b_act, h_q, 3)],
+        output_dtypes=[mx.uint32, mx.float32],
+        grid=(256, b_act * h_q, 1),
+        threadgroup=(256, 1, 1),
+    )
+
+
+@lru_cache(maxsize=32)
+def _build_defl496_notrig_hist11_stage1_batched_kernel(
+    gqa_ratio: int, q_bits: int = 4, keys_per_thread: int = 2
+):
+    """Batched 4D `[B_slots, H_kv, L_cap, 16]` zero-trig Defl496 Hist11 Stage-1 kernel with per-slot ragged masks."""
+    assert q_bits in (2, 3, 4)
+    assert keys_per_thread in (1, 2, 4)
+    n_words_q = q_bits * 16
+    header = metal_fp8_lut_header()
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint Q_BITS = {q_bits}u;
+    constexpr uint N_WORDS_Q = {n_words_q}u;
+    constexpr uint KPT = {keys_per_thread}u;
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint bh = threadgroup_position_in_grid.y;
+    const uint H_KV = uint(keys_u32_shape[1]);
+    const size_t L_CAP = size_t(keys_u32_shape[2]);
+    const uint bi = bh / H_KV;
+    const uint kv_h = bh % H_KV;
+    const uint slot = uint(slot_ids[bi]);
+    const uint start_idx = uint(start_idxs[bi]);
+    const uint valid_len = uint(valid_lens[bi]);
+    const uint max_out = uint(cfg[0]);
+    const uint tg_t0 = threadgroup_position_in_grid.x * (256u * KPT);
+    if (tg_t0 >= valid_len) return;
+
+    threadgroup uint q_sh[GQA * N_WORDS_Q];
+    threadgroup float qm_sh[GQA * 3u];
+    threadgroup atomic_uint tg_hist[2048];
+
+    const size_t q_base = size_t(bh) * GQA * N_WORDS_Q;
+    for (uint i = tid; i < GQA * N_WORDS_Q; i += 256u) q_sh[i] = q_planes[q_base + i];
+    if (tid < GQA * 3u) qm_sh[tid] = q_meta[size_t(bh) * GQA * 3u + tid];
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {{
+        atomic_store_explicit(&tg_hist[i * 256u + tid], 0u, memory_order_relaxed);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const size_t kv_row_base = (size_t(slot) * H_KV + kv_h) * L_CAP;
+    const size_t ord_row_base = size_t(bh) * max_out;
+
+    for (uint rep = 0u; rep < KPT; ++rep) {{
+        const uint t = tg_t0 + rep * 256u + tid;
+        if (t >= valid_len) break;
+        auto kp = _as_u32x4(keys_u32 + (kv_row_base + size_t(start_idx + t)) * 16u);
+        const uint4 k0 = kp[0];
+        const uint4 k1 = kp[1];
+        const uint4 k2 = kp[2];
+        const uint4 k3 = kp[3];
+        const uint k15 = k3.w & 0xFFFFu;
+        const float a_j = float(FP8_E4M3_LUT[(k3.w >> 16) & 0xFFu]);
+        const float w_j = float(UFP8_E4M4_LUT[k3.w >> 24]);
+
+        float kv_s = -INFINITY;
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {{
+            const uint qb = g * N_WORDS_Q;
+            int acc = 0;
+            #pragma unroll
+            for (uint b = 0u; b < Q_BITS; ++b) {{
+                const uint bb = qb + b * 16u;
+                int p = int(metal::popcount(q_sh[bb +  0u] ^ k0.x))
+                      + int(metal::popcount(q_sh[bb +  1u] ^ k0.y))
+                      + int(metal::popcount(q_sh[bb +  2u] ^ k0.z))
+                      + int(metal::popcount(q_sh[bb +  3u] ^ k0.w))
+                      + int(metal::popcount(q_sh[bb +  4u] ^ k1.x))
+                      + int(metal::popcount(q_sh[bb +  5u] ^ k1.y))
+                      + int(metal::popcount(q_sh[bb +  6u] ^ k1.z))
+                      + int(metal::popcount(q_sh[bb +  7u] ^ k1.w))
+                      + int(metal::popcount(q_sh[bb +  8u] ^ k2.x))
+                      + int(metal::popcount(q_sh[bb +  9u] ^ k2.y))
+                      + int(metal::popcount(q_sh[bb + 10u] ^ k2.z))
+                      + int(metal::popcount(q_sh[bb + 11u] ^ k2.w))
+                      + int(metal::popcount(q_sh[bb + 12u] ^ k3.x))
+                      + int(metal::popcount(q_sh[bb + 13u] ^ k3.y))
+                      + int(metal::popcount(q_sh[bb + 14u] ^ k3.z))
+                      + int(metal::popcount(q_sh[bb + 15u] ^ k15));
+                acc += (1 << b) * (496 - 2 * p);
+            }}
+            float s_g = qm_sh[g * 3u + 2u] + metal::fma(qm_sh[g * 3u + 0u], a_j, qm_sh[g * 3u + 1u] * w_j * float(acc));
+            kv_s = metal::max(kv_s, s_g);
+        }}
+
+        half hv = half(clamp(kv_s, -65504.0f, 65504.0f));
+        ushort hb = as_type<ushort>(hv);
+        if (hb == 0x8000u) hb = 0x0000u;
+        ushort ord16 = (hb & 0x8000u) ? ushort(~hb) : ushort(hb | 0x8000u);
+        kv_ord16[ord_row_base + t] = ord16;
+        atomic_fetch_add_explicit(&tg_hist[uint(ord16 >> 5)], 1u, memory_order_relaxed);
+    }}
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device atomic_uint* g_hist = (device atomic_uint*)(hist + size_t(bh) * 2048u);
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {{
+        uint b = i * 256u + tid;
+        uint c = atomic_load_explicit(&tg_hist[b], memory_order_relaxed);
+        if (c > 0u) atomic_fetch_add_explicit(&g_hist[b], c, memory_order_relaxed);
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_defl496_notrig_batched_hist11_gqa{gqa_ratio}_qb{q_bits}_kpt{keys_per_thread}",
+        input_names=["q_planes", "q_meta", "keys_u32", "slot_ids", "start_idxs", "valid_lens", "cfg"],
+        output_names=["kv_ord16", "hist"],
+        header=header,
+        source=source,
+    )
+
+
+def hist11_exact_shortlist_defl496_notrig_batched(
+    q_3d: mx.array,
+    mus_f32: mx.array,
+    e0s_f32: mx.array,
+    s_heads_f32: mx.array,
+    r_base_pad_f16: mx.array,
+    keys_u32_4d: mx.array,
+    *,
+    slot_lengths: Sequence[int] | np.ndarray,
+    slot_ids: Sequence[int] | np.ndarray | None = None,
+    k_total: int = 512,
+    n_sinks: int = 16,
+    n_local: int = 128,
+    q_bits: int = 4,
+    keys_per_thread: int = 2,
+    shared_prefix_len: int = 0,
+    shared_prefix_k_centered: mx.array | None = None,
+    shared_prefix_mu_post: mx.array | None = None,
+    shared_prefix_u32: mx.array | None = None,
+    shared_prefix_cal: dict[str, Any] | None = None,
+) -> mx.array:
+    """Batched 4D zero-trig `D=512` `Defl496-Q4-64B` `Hist11Exact` shortlist (`[B_act, H_kv, out_k]` int32)."""
+    b_act, h_q = int(q_3d.shape[0]), int(q_3d.shape[1])
+    h_kv = int(keys_u32_4d.shape[1])
+    gqa = h_q // h_kv
+    lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+    max_l = int(np.max(lens_np)) if b_act > 0 else 0
+    if b_act == 0 or max_l == 0:
+        return mx.zeros((b_act, h_kv, 0), dtype=mx.int32)
+
+    out_k = min(int(k_total), max_l)
+    if max_l <= int(k_total):
+        idx = mx.arange(out_k, dtype=mx.int32)[None, None, :]
+        lens_mx = mx.array(lens_np, dtype=mx.int32)[:, None, None]
+        return mx.broadcast_to(mx.where(idx < lens_mx, idx, mx.array(-1, dtype=mx.int32)), (b_act, h_kv, out_k))
+
+    slots_np = np.arange(b_act, dtype=np.uint32) if slot_ids is None else np.asarray(slot_ids, dtype=np.uint32).reshape(b_act)
+    slots_u32 = mx.array(slots_np, dtype=mx.uint32)
+    lens_u32 = mx.array(lens_np.astype(np.uint32), dtype=mx.uint32)
+
+    l_pre = int(shared_prefix_len)
+    pre_mid = max(0, l_pre - int(n_sinks)) if l_pre > 0 else 0
+    mid_lens_np = np.where(lens_np > out_k, np.maximum(0, lens_np - int(n_sinks) - int(n_local)), 0).astype(np.uint32)
+    max_mid_len = int(np.max(mid_lens_np))
+
+    has_two_zone = pre_mid > 0 and (shared_prefix_k_centered is not None or shared_prefix_u32 is not None)
+    ref_mu = shared_prefix_mu_post if has_two_zone else None
+
+    if has_two_zone:
+        pre_valid_np = np.minimum(mid_lens_np, np.uint32(pre_mid))
+        suf_valid_np = np.where(mid_lens_np > pre_mid, mid_lens_np - np.uint32(pre_mid), np.uint32(0))
+        start_suf_np = np.zeros((b_act,), dtype=np.uint32)
+        pre_valid_u32 = mx.array(pre_valid_np, dtype=mx.uint32)
+        if shared_prefix_k_centered is not None:
+            ord16_pre, hist_pre = _score_fp16_shared_prefix_hist11(
+                q_3d, shared_prefix_k_centered, pre_valid_u32, n_sinks=int(n_sinks), pre_mid=pre_mid
+            )
+        else:
+            assert shared_prefix_u32 is not None and shared_prefix_cal is not None
+            zero_slots = mx.zeros((b_act,), dtype=mx.uint32)
+            qp_pre, qm_pre = q_prep_defl496_batched_metal(
+                q_3d,
+                zero_slots,
+                shared_prefix_cal["mus_4d"],
+                shared_prefix_cal["e0s_4d"],
+                shared_prefix_cal["s_heads_3d"],
+                shared_prefix_cal["r_base_pad_f16"],
+                q_bits=q_bits,
+                ref_mu_f32=ref_mu,
+            )
+            s1_pre = _build_defl496_notrig_hist11_stage1_batched_kernel(gqa, q_bits, keys_per_thread)
+            stride_tg = 256 * keys_per_thread
+            n_tg_pre = max(1, (pre_mid + stride_tg - 1) // stride_tg)
+            ord16_pre, hist_pre = s1_pre(
+                inputs=[
+                    qp_pre, qm_pre, shared_prefix_u32,
+                    zero_slots,
+                    mx.full((b_act,), int(n_sinks), dtype=mx.uint32),
+                    pre_valid_u32,
+                    mx.array([pre_mid], dtype=mx.uint32),
+                ],
+                output_shapes=[(b_act, h_kv, pre_mid), (b_act, h_kv, 2048)],
+                output_dtypes=[mx.uint16, mx.uint32],
+                grid=(n_tg_pre * 256, b_act * h_kv, 1),
+                threadgroup=(256, 1, 1),
+                init_value=0,
+            )
+    else:
+        ord16_pre, hist_pre = None, None
+        suf_valid_np = mid_lens_np
+        start_suf_np = np.full((b_act,), np.uint32(max(0, int(n_sinks) - l_pre)), dtype=np.uint32)
+
+    max_suf_len = int(np.max(suf_valid_np)) if b_act > 0 else 0
+    if max_suf_len > 0:
+        qp_suf, qm_suf = q_prep_defl496_batched_metal(
+            q_3d, slots_u32, mus_f32, e0s_f32, s_heads_f32, r_base_pad_f16,
+            q_bits=q_bits, ref_mu_f32=ref_mu,
+        )
+        s1_k = _build_defl496_notrig_hist11_stage1_batched_kernel(gqa, q_bits, keys_per_thread)
+        stride_tg = 256 * keys_per_thread
+        n_tg_suf = max(1, (max_suf_len + stride_tg - 1) // stride_tg)
+        ord16_suf, hist_suf = s1_k(
+            inputs=[
+                qp_suf, qm_suf, keys_u32_4d,
+                slots_u32,
+                mx.array(start_suf_np, dtype=mx.uint32),
+                mx.array(suf_valid_np, dtype=mx.uint32),
+                mx.array([max_suf_len], dtype=mx.uint32),
+            ],
+            output_shapes=[(b_act, h_kv, max_suf_len), (b_act, h_kv, 2048)],
+            output_dtypes=[mx.uint16, mx.uint32],
+            grid=(n_tg_suf * 256, b_act * h_kv, 1),
+            threadgroup=(256, 1, 1),
+            init_value=0,
+        )
+    else:
+        ord16_suf = mx.zeros((b_act, h_kv, 1), dtype=mx.uint16)
+        hist_suf = mx.zeros((b_act, h_kv, 2048), dtype=mx.uint32)
+
+    return _run_hist11_batched_finalize(
+        b_act, h_kv, out_k, max_mid_len, lens_u32,
+        n_sinks=int(n_sinks), n_local=int(n_local),
+        ord16_suf=ord16_suf, hist_suf=hist_suf,
+        ord16_pre=ord16_pre, hist_pre=hist_pre,
+        pre_mid=pre_mid if has_two_zone else 0,
+    )
+
+
+@lru_cache(maxsize=64)
+def _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(
+    gqa_ratio: int,
+    scale: float,
+    num_splits: int = 4,
+    n_sg: int = 4,
+    has_prefix: bool = False,
+):
+    """Batched 4D (`B_act >= 1`) symmetric `kv_i8` `TH` `D=512` FlashDecoding with optional `1x` BF16 shared prefix."""
+    assert n_sg in (4, 8)
+    in_names = ["Q", "K", "K_s", "V", "V_s", "survivors", "slot_ids"]
+    if has_prefix:
+        in_names.extend(["K_pre", "V_pre"])
+        pre_decl = "const size_t L_PRE = size_t(K_pre_shape[1]);"
+        loop_load = """
+        const uint tok_u = uint(tok_i);
+        float4 p0 = float4(0.0f);
+        float4 vv[4];
+        float ksc = 1.0f;
+        float vsc = 1.0f;
+        if (tok_u < uint(L_PRE)) {
+            const size_t p_off = (size_t(tok_u) * H_KV + size_t(kv_h)) * 512u + d0;
+            auto kp = _as_bf4(K_pre + p_off);
+            auto vp = _as_bf4(V_pre + p_off);
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                bfloat4 kv = kp[r];
+                bfloat4 vr = vp[r];
+                float4 kf = float4(float(kv[0]), float(kv[1]), float(kv[2]), float(kv[3]));
+                vv[r] = float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
+                p0 = metal::fma(q0[r], kf, p0);
+            }
+        } else {
+            const uint suf_t = tok_u - uint(L_PRE);
+            const size_t th_idx = slot_tok_base + size_t(suf_t) * H_KV + size_t(kv_h);
+            ksc = float(K_s[th_idx]);
+            vsc = float(V_s[th_idx]);
+            const size_t vec_off = th_idx * 512u + d0;
+            auto kp = _as_i8x4(K + vec_off);
+            auto vp = _as_i8x4(V + vec_off);
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                vec<int8_t, 4> kv = kp[r];
+                vec<int8_t, 4> vr = vp[r];
+                float4 kf = float4(float(kv[0]), float(kv[1]), float(kv[2]), float(kv[3]));
+                vv[r] = float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
+                p0 = metal::fma(q0[r], kf, p0);
+            }
+        }
+        """
+    else:
+        pre_decl = ""
+        loop_load = """
+        const size_t th_idx = slot_tok_base + size_t(tok_i) * H_KV + size_t(kv_h);
+        const float ksc = float(K_s[th_idx]);
+        const float vsc = float(V_s[th_idx]);
+        const size_t vec_off = th_idx * 512u + d0;
+        auto kp = _as_i8x4(K + vec_off);
+        auto vp = _as_i8x4(V + vec_off);
+        float4 p0 = float4(0.0f);
+        float4 vv[4];
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            vec<int8_t, 4> kv = kp[r];
+            vec<int8_t, 4> vr = vp[r];
+            float4 kf = float4(float(kv[0]), float(kv[1]), float(kv[2]), float(kv[3]));
+            vv[r] = float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
+            p0 = metal::fma(q0[r], kf, p0);
+        }
+        """
+
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint NUM_SPLITS = {num_splits}u;
+    constexpr uint N_SG = {n_sg}u;
+    constexpr float SCALE = {scale:.10f}f;
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint split_id = threadgroup_position_in_grid.y;
+    const uint bh = threadgroup_position_in_grid.z;
+    const uint H_Q = uint(Q_shape[1]);
+    const uint bi = bh / H_Q;
+    const uint q_h = bh % H_Q;
+    const uint kv_h = q_h / GQA;
+    const uint slot_id = uint(slot_ids[bi]);
+    const uint surv_rows = uint(survivors_shape[1]);
+    const uint top_k = uint(survivors_shape[2]);
+    const uint surv_h = (surv_rows == 1u) ? 0u : ((surv_rows == H_Q) ? q_h : kv_h);
+    const uint d0 = lane * 16u;
+
+    const size_t L_CAP = size_t(K_shape[1]);
+    const size_t H_KV = size_t(K_shape[2]);
+    const size_t slot_tok_base = size_t(slot_id) * L_CAP * H_KV;
+    {pre_decl}
+
+    float4 q0[4];
+    auto qp0 = _as_bf4(Q + size_t(bh) * 512u + d0);
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {{
+        bfloat4 qv = qp0[r];
+        q0[r] = float4(float(qv[0]), float(qv[1]), float(qv[2]), float(qv[3]));
+    }}
+
+    const uint chunk = (top_k + NUM_SPLITS - 1u) / NUM_SPLITS;
+    const uint j_start = split_id * chunk;
+    const uint j_end = min(j_start + chunk, top_k);
+    const size_t surv_base = (size_t(bi) * surv_rows + surv_h) * top_k;
+
+    float m0 = -1e30f, l0 = 0.0f;
+    float4 o0[4] = {{float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)}};
+
+    for (uint j = j_start + sg; j < j_end; j += N_SG) {{
+        const int tok_i = int(survivors[surv_base + j]);
+        if (tok_i < 0) continue;
+{loop_load}
+        float sc0 = simd_sum(p0.x + p0.y + p0.z + p0.w) * ksc * SCALE;
+        float mn0 = metal::max(m0, sc0);
+        float a0 = (l0 > 0.0f) ? metal::exp(m0 - mn0) : 0.0f;
+        float e0 = metal::exp(sc0 - mn0);
+        l0 = metal::fma(l0, a0, e0);
+        m0 = mn0;
+        float pv0 = e0 * vsc;
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) o0[r] = metal::fma(o0[r], a0, pv0 * vv[r]);
+    }}
+
+    threadgroup float sh_m[N_SG], sh_l[N_SG];
+    threadgroup float sh_o[N_SG * 512u];
+    if (lane == 0u) {{ sh_m[sg] = m0; sh_l[sg] = l0; }}
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {{
+        sh_o[sg * 512u + d0 + r * 4u + 0u] = o0[r].x;
+        sh_o[sg * 512u + d0 + r * 4u + 1u] = o0[r].y;
+        sh_o[sg * 512u + d0 + r * 4u + 2u] = o0[r].z;
+        sh_o[sg * 512u + d0 + r * 4u + 3u] = o0[r].w;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {{
+        float ma = -1e30f;
+        #pragma unroll
+        for (uint s = 0u; s < N_SG; ++s) if (sh_l[s] > 0.0f) ma = metal::max(ma, sh_m[s]);
+        float la = 0.0f, w[N_SG];
+        #pragma unroll
+        for (uint s = 0u; s < N_SG; ++s) {{
+            float ws = (sh_l[s] > 0.0f) ? metal::exp(sh_m[s] - ma) : 0.0f;
+            w[s] = ws; la += sh_l[s] * ws;
+        }}
+        const size_t os = size_t(bh) * NUM_SPLITS + split_id;
+        if (lane == 0u) {{ m_out[os] = ma; l_out[os] = la; }}
+        const size_t ob = os * 512u + d0;
+        #pragma unroll
+        for (uint i = 0u; i < 16u; ++i) {{
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < N_SG; ++s) acc = metal::fma(sh_o[s * 512u + d0 + i], w[s], acc);
+            o_out[ob + i] = acc;
+        }}
+    }}
+    """
+    sc_tag = "sc1" if abs(scale - 1.0) < 1e-6 else f"sc{int(round(scale * 1_000_000))}"
+    pre_tag = "_pre" if has_prefix else ""
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_sg4d_batched_kvi8_th_d512_gqa{gqa_ratio}_{sc_tag}_sp{num_splits}_sg{n_sg}{pre_tag}",
+        input_names=in_names,
+        output_names=["o_out", "m_out", "l_out"],
+        header=_METAL_ADDRSPACE_HELPERS,
+        source=source,
+    )
+
+
+def sparse_gather_sdpa_4d_d512_kvi8_th_batched_metal(
+    q_bf16: mx.array,
+    k_i8_4d: mx.array,
+    k_s_3d: mx.array,
+    v_i8_4d: mx.array,
+    v_s_3d: mx.array,
+    survivors_i32: mx.array,
+    *,
+    slot_ids: mx.array | Sequence[int] | None = None,
+    scale: float = 1.0,
+    num_splits: int = 4,
+    n_sg: int = 4,
+    k_prefix_bf16: mx.array | None = None,
+    v_prefix_bf16: mx.array | None = None,
+) -> mx.array:
+    """Batched 4D (`B_act >= 1`) symmetric `kv_i8` `TH` `D=512` FlashDecoding (`[B_act, H_q, 512]` bf16)."""
+    b_act, h_q = int(q_bf16.shape[0]), int(q_bf16.shape[1])
+    h_kv = int(k_i8_4d.shape[2])
+    gqa = h_q // h_kv
+    has_pre = k_prefix_bf16 is not None and v_prefix_bf16 is not None
+    kern = _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(gqa, float(scale), num_splits, n_sg, has_pre)
+    s_u32 = (
+        mx.arange(b_act, dtype=mx.uint32)
+        if slot_ids is None
+        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
+    )
+    inputs: list[mx.array] = [
+        mx.contiguous(q_bf16),
+        k_i8_4d, k_s_3d, v_i8_4d, v_s_3d,
+        mx.contiguous(survivors_i32.astype(mx.int32)),
+        s_u32,
+    ]
+    if has_pre:
+        assert k_prefix_bf16 is not None and v_prefix_bf16 is not None
+        kp4 = k_prefix_bf16[None, ...] if k_prefix_bf16.ndim == 3 else k_prefix_bf16
+        vp4 = v_prefix_bf16[None, ...] if v_prefix_bf16.ndim == 3 else v_prefix_bf16
+        inputs.extend([mx.contiguous(kp4), mx.contiguous(vp4)])
+    bh = b_act * h_q
+    o_part, m_part, l_part = kern(  # guard: allow-fp32
+        inputs=inputs,
+        output_shapes=[(bh, num_splits, HEAD_DIM_512), (bh, num_splits), (bh, num_splits)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        grid=(32, n_sg * num_splits, bh),
+        threadgroup=(32, n_sg, 1),
+    )
+    return splitk_reduce_metal(o_part, m_part, l_part, head_dim=HEAD_DIM_512, num_splits=num_splits).reshape(
+        b_act, h_q, HEAD_DIM_512
+    )
+
+
+@lru_cache(maxsize=64)
+def _build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(
+    gqa_ratio: int,
+    scale: float,
+    rotary_dims: int = 128,
+    kv_i8: bool = False,
+    num_splits: int = 4,
+    n_sg: int = 4,
+    has_prefix: bool = False,
+):
+    """Batched 4D `D=512` single-buffer `k_eq_v` V-only sparse-gather FlashDecoding (`BF16`/`kv_i8` + online 25% RoPE)."""
+    assert n_sg in (4, 8)
+    assert rotary_dims % 8 == 0 and rotary_dims <= 256
+    rot_lanes = rotary_dims // 8
+    in_names = ["Q", "V"] + (["V_s"] if kv_i8 else []) + ["w_kn", "inv_freq", "survivors", "slot_ids"]
+    if has_prefix:
+        in_names.append("V_pre")
+        pre_decl = "const size_t L_PRE = size_t(V_pre_shape[1]);"
+    else:
+        pre_decl = ""
+
+    if kv_i8:
+        load_suf = """
+            const size_t th_idx = slot_tok_base + size_t(suf_t) * H_KV + size_t(kv_h);
+            vsc = float(V_s[th_idx]);
+            const size_t vec_off = th_idx * 512u + lane * 4u;
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                vec<int8_t, 4> vr = *_as_i8x4(V + vec_off + r * 128u);
+                vv[r] = float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
+            }
+        """
+    else:
+        load_suf = """
+            const size_t vec_off = (slot_tok_base + size_t(suf_t) * H_KV + size_t(kv_h)) * 512u + lane * 4u;
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {
+                bfloat4 vr = *_as_bf4(V + vec_off + r * 128u);
+                vv[r] = float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
+            }
+        """
+
+    if has_prefix:
+        load_v_code = f"""
+        const uint tok_u = uint(tok_i);
+        float4 vv[4];
+        float vsc = 1.0f;
+        if (tok_u < uint(L_PRE)) {{
+            const size_t p_off = (size_t(tok_u) * H_KV + size_t(kv_h)) * 512u + lane * 4u;
+            #pragma unroll
+            for (uint r = 0u; r < 4u; ++r) {{
+                bfloat4 vr = *_as_bf4(V_pre + p_off + r * 128u);
+                vv[r] = float4(float(vr[0]), float(vr[1]), float(vr[2]), float(vr[3]));
+            }}
+        }} else {{
+            const uint suf_t = tok_u - uint(L_PRE);
+{load_suf}
+        }}
+        """
+    else:
+        load_v_code = f"""
+        const uint suf_t = uint(tok_i);
+        float4 vv[4];
+        float vsc = 1.0f;
+{load_suf}
+        """
+
+    source = f"""
+    constexpr uint GQA = {gqa_ratio}u;
+    constexpr uint NUM_SPLITS = {num_splits}u;
+    constexpr uint N_SG = {n_sg}u;
+    constexpr uint ROT_LANES = {rot_lanes}u;
+    constexpr float SCALE = {scale:.10f}f;
+
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint split_id = threadgroup_position_in_grid.y;
+    const uint bh = threadgroup_position_in_grid.z;
+    const uint H_Q = uint(Q_shape[1]);
+    const uint bi = bh / H_Q;
+    const uint q_h = bh % H_Q;
+    const uint kv_h = q_h / GQA;
+    const uint slot_id = uint(slot_ids[bi]);
+    const uint surv_rows = uint(survivors_shape[1]);
+    const uint top_k = uint(survivors_shape[2]);
+    const uint surv_h = (surv_rows == 1u) ? 0u : ((surv_rows == H_Q) ? q_h : kv_h);
+    const bool is_rot_lane = (lane < ROT_LANES);
+
+    const size_t L_CAP = size_t(V_shape[1]);
+    const size_t H_KV = size_t(V_shape[2]);
+    const size_t slot_tok_base = size_t(slot_id) * L_CAP * H_KV;
+    {pre_decl}
+
+    float4 freq4 = float4(0.0f);
+    float4 w0_rot = float4(1.0f);
+    float4 w2_rot = float4(1.0f);
+    if (is_rot_lane) {{
+        const uint lo = lane * 4u;
+        freq4 = float4(float(inv_freq[lo]), float(inv_freq[lo + 1u]), float(inv_freq[lo + 2u]), float(inv_freq[lo + 3u]));
+        w0_rot = float4(float(w_kn[lo]), float(w_kn[lo + 1u]), float(w_kn[lo + 2u]), float(w_kn[lo + 3u]));
+        w2_rot = float4(float(w_kn[256u + lo]), float(w_kn[256u + lo + 1u]), float(w_kn[256u + lo + 2u]), float(w_kn[256u + lo + 3u]));
+    }}
+
+    float4 q_reg[4];
+    const size_t q_base = size_t(bh) * 512u + lane * 4u;
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {{
+        const uint wo = r * 128u + lane * 4u;
+        float4 wr = float4(float(w_kn[wo]), float(w_kn[wo + 1u]), float(w_kn[wo + 2u]), float(w_kn[wo + 3u]));
+        float4 wf = (is_rot_lane && (r == 0u || r == 2u)) ? float4(1.0f) : wr;
+        bfloat4 qv = *_as_bf4(Q + q_base + r * 128u);
+        q_reg[r] = float4(float(qv[0]), float(qv[1]), float(qv[2]), float(qv[3])) * wf;
+    }}
+
+    const uint chunk = (top_k + NUM_SPLITS - 1u) / NUM_SPLITS;
+    const uint j_start = split_id * chunk;
+    const uint j_end = min(j_start + chunk, top_k);
+    const size_t surv_base = (size_t(bi) * surv_rows + surv_h) * top_k;
+
+    float m0 = -1e30f, l0 = 0.0f;
+    float4 o0[4] = {{float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f)}};
+
+    for (uint j = j_start + sg; j < j_end; j += N_SG) {{
+        const int tok_i = int(survivors[surv_base + j]);
+        if (tok_i < 0) continue;
+{load_v_code}
+        float4 k0 = vv[0];
+        float4 k2 = vv[2];
+        if (is_rot_lane) {{
+            float4 ang = float(tok_i) * freq4;
+            float4 c = metal::cos(ang);
+            float4 s = metal::sin(ang);
+            float4 a0 = vv[0] * w0_rot;
+            float4 a2 = vv[2] * w2_rot;
+            k0 = a0 * c - a2 * s;
+            k2 = a2 * c + a0 * s;
+        }}
+        float4 p4 = metal::fma(q_reg[0], k0,
+                    metal::fma(q_reg[1], vv[1],
+                    metal::fma(q_reg[2], k2, q_reg[3] * vv[3])));
+        float sc0 = simd_sum(p4.x + p4.y + p4.z + p4.w) * vsc * SCALE;
+        float mn0 = metal::max(m0, sc0);
+        float a0 = (l0 > 0.0f) ? metal::exp(m0 - mn0) : 0.0f;
+        float e0 = metal::exp(sc0 - mn0);
+        l0 = metal::fma(l0, a0, e0);
+        m0 = mn0;
+        float pv0 = e0 * vsc;
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) o0[r] = metal::fma(o0[r], a0, pv0 * vv[r]);
+    }}
+
+    threadgroup float sh_m[N_SG], sh_l[N_SG];
+    threadgroup float sh_o[N_SG * 512u];
+    if (lane == 0u) {{ sh_m[sg] = m0; sh_l[sg] = l0; }}
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {{
+        const uint dst = sg * 512u + r * 128u + lane * 4u;
+        sh_o[dst + 0u] = o0[r].x;
+        sh_o[dst + 1u] = o0[r].y;
+        sh_o[dst + 2u] = o0[r].z;
+        sh_o[dst + 3u] = o0[r].w;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {{
+        float ma = -1e30f;
+        #pragma unroll
+        for (uint s = 0u; s < N_SG; ++s) if (sh_l[s] > 0.0f) ma = metal::max(ma, sh_m[s]);
+        float la = 0.0f, w[N_SG];
+        #pragma unroll
+        for (uint s = 0u; s < N_SG; ++s) {{
+            float ws = (sh_l[s] > 0.0f) ? metal::exp(sh_m[s] - ma) : 0.0f;
+            w[s] = ws; la += sh_l[s] * ws;
+        }}
+        const size_t os = size_t(bh) * NUM_SPLITS + split_id;
+        if (lane == 0u) {{ m_out[os] = ma; l_out[os] = la; }}
+        const size_t ob = os * 512u;
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {{
+            const uint base_d = r * 128u + lane * 4u;
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {{
+                float acc = 0.0f;
+                #pragma unroll
+                for (uint s = 0u; s < N_SG; ++s) acc = metal::fma(sh_o[s * 512u + base_d + c], w[s], acc);
+                o_out[ob + base_d + c] = acc;
+            }}
+        }}
+    }}
+    """
+    sc_tag = "sc1" if abs(scale - 1.0) < 1e-6 else f"sc{int(round(scale * 1_000_000))}"
+    dt_tag = "i8" if kv_i8 else "bf16"
+    pre_tag = "_pre" if has_prefix else ""
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_sg4d_batched_vonly_{dt_tag}_d512_r{rotary_dims}_gqa{gqa_ratio}_{sc_tag}_sp{num_splits}_sg{n_sg}{pre_tag}",
+        input_names=in_names,
+        output_names=["o_out", "m_out", "l_out"],
+        header=_METAL_ADDRSPACE_HELPERS,
+        source=source,
+    )
+
+
+def sparse_gather_sdpa_4d_d512_v_only_batched_metal(
+    q_bf16: mx.array,
+    v_4d: mx.array,
+    w_kn: mx.array,
+    inv_freq: mx.array,
+    survivors_i32: mx.array,
+    *,
+    v_s_3d: mx.array | None = None,
+    slot_ids: mx.array | Sequence[int] | None = None,
+    scale: float = 1.0,
+    rotary_dims: int = 128,
+    num_splits: int = 4,
+    n_sg: int = 4,
+    v_prefix_bf16: mx.array | None = None,
+) -> mx.array:
+    """Batched 4D `D=512` single-buffer `k_eq_v` V-only sparse-gather FlashDecoding (`[B_act, H_q, 512]` bf16)."""
+    b_act, h_q = int(q_bf16.shape[0]), int(q_bf16.shape[1])
+    h_kv = int(v_4d.shape[2])
+    gqa = h_q // h_kv
+    kv_i8 = v_s_3d is not None
+    has_pre = v_prefix_bf16 is not None
+    kern = _build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(
+        gqa, float(scale), int(rotary_dims), kv_i8, num_splits, n_sg, has_pre
+    )
+    s_u32 = (
+        mx.arange(b_act, dtype=mx.uint32)
+        if slot_ids is None
+        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
+    )
+    inputs: list[mx.array] = [mx.contiguous(q_bf16), v_4d]
+    if kv_i8:
+        assert v_s_3d is not None
+        inputs.append(v_s_3d)
+    inputs.extend([
+        mx.contiguous(w_kn),
+        mx.contiguous(inv_freq.astype(mx.float32)),  # guard: allow-fp32
+        mx.contiguous(survivors_i32.astype(mx.int32)),
+        s_u32,
+    ])
+    if has_pre:
+        assert v_prefix_bf16 is not None
+        vp4 = v_prefix_bf16[None, ...] if v_prefix_bf16.ndim == 3 else v_prefix_bf16
+        inputs.append(mx.contiguous(vp4))
+    bh = b_act * h_q
+    o_part, m_part, l_part = kern(  # guard: allow-fp32
+        inputs=inputs,
+        output_shapes=[(bh, num_splits, HEAD_DIM_512), (bh, num_splits), (bh, num_splits)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        grid=(32, n_sg * num_splits, bh),
+        threadgroup=(32, n_sg, 1),
+    )
+    return splitk_reduce_metal(o_part, m_part, l_part, head_dim=HEAD_DIM_512, num_splits=num_splits).reshape(
+        b_act, h_q, HEAD_DIM_512
+    )
+
+
+class SketchKVCacheD512:
+    """Chunk-allocated zero-trig `64 B/key` (`Defl496-Q4-64B`) KV sketch mirror for `D=512` (`batch_size >= 1`).
+
+    Pairs with lossless `fast-gemma4` `kv_i8`, `BF16`, or `v_only` KV banks without blind post-RoPE rotation.
+    Supports `B > 1` 4D layouts (`[B, H_kv, cap, 16]`), ragged `slot_lengths` / `slot_idx`, O(1)-in-`B`
+    Householder `r_base_pad_f16`, and split shared-prefix (`1x` FP16/BF16 or sketch) vs per-file suffix calibration.
     Requires `k_total >= 512` for Gemma-4 `D=512` `GQA=8` (`k=256` dropped MQAR retention to 87.5%).
     """
 
@@ -4699,27 +9861,46 @@ class SketchKVCacheD512:
         k_total: int = 512,
         axis_mode: Literal["pc1", "mean", "e0star"] = "pc1",
         q_bits: int = 4,
+        cal_tokens: int | None = None,
         seed: int = 20261207,
+        batch_size: int = 1,
     ) -> None:
         if int(k_total) < 512:
             raise ValueError(f"SketchKVCacheD512 requires k_total >= 512 for D=512 recall; got {k_total}")
+        if int(batch_size) < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        if cal_tokens is not None and int(cal_tokens) < 1:
+            raise ValueError("cal_tokens must be positive when set")
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = HEAD_DIM_512
+        self.batch_size = int(batch_size)
         self.chunk_step = int(chunk_step)
         self.n_sinks = int(n_sinks)
         self.n_local = int(n_local)
         self.k_total = int(k_total)
         self.axis_mode = axis_mode
         self.q_bits = int(q_bits)
+        self.cal_tokens: int | None = None if cal_tokens is None else int(cal_tokens)
         self.r_base_np = make_orthogonal_projection_d512(self.n_kv_heads, N_BITS_496, seed=seed)
+        self.r_base_pad_f16_mx = pad_r_base_f16(self.r_base_np)
 
-        self.offset: int = 0
+        self._suffix_lengths_np = np.zeros((self.batch_size,), dtype=np.int32)
+        self.slot_calibrated = np.zeros((self.batch_size,), dtype=bool)
         self.capacity: int = 0
         self._keys_u32: mx.array | None = None
-        self._staging_k: list[mx.array] = []
-        self._n_staged: int = 0
+        self._slot_staging_k: list[list[mx.array]] = [[] for _ in range(self.batch_size)]
+        self._slot_n_staged = np.zeros((self.batch_size,), dtype=np.int32)
+        self._staging_k = self._slot_staging_k[0]
 
-        self.calibrated: bool = False
+        self._mus_all_np = np.zeros((self.batch_size, self.n_kv_heads, HEAD_DIM_512), dtype=np.float32)
+        self._e0s_all_np = np.zeros((self.batch_size, self.n_kv_heads, HEAD_DIM_512), dtype=np.float32)
+        self._e0s_all_np[:, :, 0] = 1.0
+        self._s_heads_all_np = np.ones((self.batch_size, self.n_kv_heads), dtype=np.float32)
+        self._r_eff_slot_np: list[np.ndarray | None] = [None for _ in range(self.batch_size)]
+        self._mus_all_mx: mx.array | None = None
+        self._e0s_all_mx: mx.array | None = None
+        self._s_heads_all_mx: mx.array | None = None
+
         self.mus_np: np.ndarray | None = None
         self.e0s_np: np.ndarray | None = None
         self.r_eff_np: np.ndarray | None = None
@@ -4729,147 +9910,783 @@ class SketchKVCacheD512:
         self.s_heads_mx: mx.array | None = None
         self.r_eff_f16_mx: mx.array | None = None
 
+        self._shared_prefix_len: int = 0
+        self._shared_prefix_k_centered: mx.array | None = None
+        self._shared_prefix_mu_post_np: np.ndarray | None = None
+        self._shared_prefix_mu_post_mx: mx.array | None = None
+        self._shared_prefix_u32: mx.array | None = None
+        self._shared_prefix_cal: dict[str, Any] | None = None
+
+    @property
+    def shared_prefix_len(self) -> int:
+        return self._shared_prefix_len
+
+    @property
+    def slot_lengths(self) -> np.ndarray:
+        return (self._suffix_lengths_np + self._shared_prefix_len).astype(np.int32, copy=True)
+
+    @property
+    def keys_u32_4d(self) -> mx.array | None:
+        if self._keys_u32 is None:
+            return None
+        return self._keys_u32[None, ...] if self.batch_size == 1 else self._keys_u32
+
+    @property
+    def offset(self) -> int:
+        if self.batch_size == 1:
+            return int(self._shared_prefix_len + int(self._suffix_lengths_np[0]))
+        return int(self._shared_prefix_len + int(np.max(self._suffix_lengths_np)))
+
+    @offset.setter
+    def offset(self, value: int) -> None:
+        if self.batch_size != 1:
+            raise ValueError("Direct offset assignment is only valid for batch_size == 1; use rewind_slot().")
+        self._suffix_lengths_np[0] = max(0, int(value) - self._shared_prefix_len)
+
+    @property
+    def calibrated(self) -> bool:
+        if self.batch_size == 1:
+            return bool(self.slot_calibrated[0])
+        active = self._suffix_lengths_np > 0
+        if np.any(active):
+            return bool(np.all(self.slot_calibrated[active]))
+        return bool(np.any(self.slot_calibrated)) or self._shared_prefix_len > 0
+
+    @calibrated.setter
+    def calibrated(self, value: bool) -> None:
+        if self.batch_size == 1:
+            self.slot_calibrated[0] = bool(value)
+        else:
+            self.slot_calibrated[:] = bool(value)
+
+    @property
+    def _n_staged(self) -> int:
+        return int(self._slot_n_staged[0])
+
+    @_n_staged.setter
+    def _n_staged(self, value: int) -> None:
+        self._slot_n_staged[0] = int(value)
+
+    def _sync_cal_mx(self) -> None:
+        self._mus_all_mx = mx.array(self._mus_all_np, dtype=mx.float32)  # guard: allow-fp32
+        self._e0s_all_mx = mx.array(self._e0s_all_np, dtype=mx.float32)  # guard: allow-fp32
+        self._s_heads_all_mx = mx.array(self._s_heads_all_np, dtype=mx.float32)  # guard: allow-fp32
+        if self.batch_size == 1:
+            self.mus_np = self._mus_all_np[0]
+            self.e0s_np = self._e0s_all_np[0]
+            self.s_heads_np = self._s_heads_all_np[0]
+            self.r_eff_np = self._r_eff_slot_np[0]
+            self.mus_mx = self._mus_all_mx[0]
+            self.e0s_mx = self._e0s_all_mx[0]
+            self.s_heads_mx = self._s_heads_all_mx[0]
+            if self.r_eff_np is not None:
+                self.r_eff_f16_mx = mx.array(self.r_eff_np, dtype=mx.float16)
+        else:
+            self.mus_np = self._mus_all_np
+            self.e0s_np = self._e0s_all_np
+            self.s_heads_np = self._s_heads_all_np
+            self.mus_mx = self._mus_all_mx
+            self.e0s_mx = self._e0s_all_mx
+            self.s_heads_mx = self._s_heads_all_mx
+
     def _ensure_capacity(self, needed: int) -> None:
         if needed <= self.capacity and self._keys_u32 is not None:
             return
-        new_cap = ((needed + self.chunk_step - 1) // self.chunk_step) * self.chunk_step
-        new_buf = mx.zeros((self.n_kv_heads, new_cap, 16), dtype=mx.uint32)
-        if self._keys_u32 is not None and self.offset > 0:
-            new_buf[:, : self.offset, :] = self._keys_u32[:, : self.offset, :]
+        new_cap = max(self.chunk_step, ((needed + self.chunk_step - 1) // self.chunk_step) * self.chunk_step)
+        if self.batch_size == 1:
+            new_buf = mx.zeros((self.n_kv_heads, new_cap, 16), dtype=mx.uint32)
+            if self._keys_u32 is not None:
+                cur = min(int(self._suffix_lengths_np[0]), int(self._keys_u32.shape[1]))
+                if cur > 0:
+                    new_buf[:, :cur, :] = self._keys_u32[:, :cur, :]
+        else:
+            new_buf = mx.zeros((self.batch_size, self.n_kv_heads, new_cap, 16), dtype=mx.uint32)
+            if self._keys_u32 is not None:
+                cur_max = min(int(np.max(self._suffix_lengths_np)), int(self._keys_u32.shape[2]))
+                if cur_max > 0:
+                    new_buf[:, :, :cur_max, :] = self._keys_u32[:, :, :cur_max, :]
         self._keys_u32 = new_buf
         self.capacity = new_cap
 
-    def _set_calibration(self, cal: dict[str, np.ndarray]) -> None:
-        self.mus_np = cal["mus"].astype(np.float32, copy=True)
-        self.e0s_np = cal["e0s"].astype(np.float32, copy=True)
-        self.r_eff_np = cal["r_eff"].astype(np.float32, copy=True)
-        self.s_heads_np = cal["s_heads"].astype(np.float32, copy=True)
-        self.mus_mx = mx.array(self.mus_np, dtype=mx.float32)
-        self.e0s_mx = mx.array(self.e0s_np, dtype=mx.float32)
-        self.s_heads_mx = mx.array(self.s_heads_np, dtype=mx.float32)
-        self.r_eff_f16_mx = mx.array(self.r_eff_np, dtype=mx.float16)
-        self.calibrated = True
+    def _set_calibration(self, cal: dict[str, np.ndarray], *, slot: int = 0) -> None:
+        s = int(slot)
+        self._mus_all_np[s] = cal["mus"].astype(np.float32, copy=True)
+        self._e0s_all_np[s] = cal["e0s"].astype(np.float32, copy=True)
+        self._s_heads_all_np[s] = cal["s_heads"].astype(np.float32, copy=True)
+        self._r_eff_slot_np[s] = cal["r_eff"].astype(np.float32, copy=True) if cal.get("r_eff") is not None else None
+        self.slot_calibrated[s] = True
+        self._sync_cal_mx()
+
+    def attach_shared_prefix(
+        self,
+        prefix: mx.array | np.ndarray | SketchKVCacheD512,
+        *,
+        store_fp16_keys: bool = True,
+    ) -> None:
+        """Attach a `1x` (`O(1)` RAM) shared prefix while keeping D=512 suffix calibration independent per slot."""
+        if np.any(self._suffix_lengths_np > 0) or np.any(self._slot_n_staged > 0):
+            raise ValueError("attach_shared_prefix requires empty per-slot suffixes.")
+        if isinstance(prefix, SketchKVCacheD512):
+            if prefix.batch_size != 1:
+                raise ValueError(f"Shared prefix SketchKVCacheD512 must have batch_size == 1, got {prefix.batch_size}")
+            if prefix.n_kv_heads != self.n_kv_heads:
+                raise ValueError("Shared prefix n_kv_heads mismatch.")
+            if not prefix.calibrated and prefix._n_staged > 0:
+                prefix._flush_staging_slot(0)
+            l_pre = prefix.offset
+            if l_pre <= 0:
+                self.detach_shared_prefix()
+                return
+            self._shared_prefix_len = l_pre
+            if prefix._shared_prefix_k_centered is not None and int(prefix._suffix_lengths_np[0]) == 0:
+                self._shared_prefix_k_centered = prefix._shared_prefix_k_centered
+                self._shared_prefix_mu_post_np = (
+                    prefix._shared_prefix_mu_post_np.copy()
+                    if prefix._shared_prefix_mu_post_np is not None
+                    else None
+                )
+                self._shared_prefix_mu_post_mx = prefix._shared_prefix_mu_post_mx
+                self._shared_prefix_u32 = None
+                self._shared_prefix_cal = None
+                return
+            assert prefix._keys_u32 is not None and prefix._mus_all_mx is not None
+            assert prefix._e0s_all_mx is not None and prefix._s_heads_all_mx is not None
+            self._shared_prefix_k_centered = None
+            self._shared_prefix_u32 = prefix._keys_u32[None, ...]
+            mu_post = prefix._mus_all_np[0].copy()
+            self._shared_prefix_mu_post_np = mu_post
+            self._shared_prefix_mu_post_mx = mx.array(mu_post, dtype=mx.float32)  # guard: allow-fp32
+            self._shared_prefix_cal = {
+                "mus_4d": prefix._mus_all_mx,
+                "e0s_4d": prefix._e0s_all_mx,
+                "s_heads_3d": prefix._s_heads_all_mx,
+                "r_base_pad_f16": prefix.r_base_pad_f16_mx,
+                "mus_np": prefix._mus_all_np[0].copy(),
+                "e0s_np": prefix._e0s_all_np[0].copy(),
+                "s_heads_np": prefix._s_heads_all_np[0].copy(),
+                "r_eff_np": prefix._r_eff_slot_np[0].copy() if prefix._r_eff_slot_np[0] is not None else None,
+            }
+            return
+
+        k_mx = prefix if isinstance(prefix, mx.array) else mx.array(prefix)
+        if k_mx.ndim == 4:
+            if int(k_mx.shape[0]) != 1:
+                raise ValueError(f"Shared prefix tensor must have batch size 1, got {k_mx.shape[0]}")
+            k_3d = k_mx[0]
+        elif k_mx.ndim == 3:
+            k_3d = k_mx
+        else:
+            raise ValueError(f"Expected 3D [H_kv, L_pre, 512] or 4D [1, H_kv, L_pre, 512], got {k_mx.shape}")
+        if int(k_3d.shape[0]) != self.n_kv_heads or int(k_3d.shape[2]) != HEAD_DIM_512:
+            raise ValueError(
+                f"Expected prefix shape ({self.n_kv_heads}, L_pre, {HEAD_DIM_512}), got {tuple(k_3d.shape)}"
+            )
+        l_pre = int(k_3d.shape[1])
+        if l_pre <= 0:
+            self.detach_shared_prefix()
+            return
+        self._shared_prefix_len = l_pre
+        mu_post_mx = mx.mean(k_3d.astype(mx.float32), axis=1)  # guard: allow-fp32
+        mx.eval(mu_post_mx)  # guard: allow-eval (one-time shared prefix mean)
+        self._shared_prefix_mu_post_np = np.asarray(mu_post_mx, dtype=np.float32)
+        self._shared_prefix_mu_post_mx = mu_post_mx
+        if store_fp16_keys:
+            pre_dt = k_3d.dtype if k_3d.dtype in (mx.float16, mx.bfloat16) else mx.float16
+            self._shared_prefix_k_centered = mx.contiguous(
+                (k_3d.astype(mx.float32) - mu_post_mx[:, None, :]).astype(pre_dt)  # guard: allow-fp32
+            )
+            self._shared_prefix_u32 = None
+            self._shared_prefix_cal = None
+        else:
+            pre_cache = SketchKVCacheD512(
+                n_kv_heads=self.n_kv_heads,
+                chunk_step=max(512, l_pre),
+                n_sinks=self.n_sinks,
+                n_local=self.n_local,
+                k_total=self.k_total,
+                axis_mode=self.axis_mode,
+                q_bits=self.q_bits,
+                batch_size=1,
+            )
+            pre_cache.r_base_np = self.r_base_np
+            pre_cache.r_base_pad_f16_mx = self.r_base_pad_f16_mx
+            pre_cache.append_mx(k_3d)
+            pre_cache._flush_staging_slot(0)
+            self._shared_prefix_len = 0
+            self.attach_shared_prefix(pre_cache)
+
+    def detach_shared_prefix(self) -> None:
+        self._shared_prefix_len = 0
+        self._shared_prefix_k_centered = None
+        self._shared_prefix_mu_post_np = None
+        self._shared_prefix_mu_post_mx = None
+        self._shared_prefix_u32 = None
+        self._shared_prefix_cal = None
+
+    def shared_prefix_nbytes(self) -> int:
+        if self._shared_prefix_len <= 0:
+            return 0
+        if self._shared_prefix_k_centered is not None:
+            return int(self._shared_prefix_k_centered.nbytes)
+        if self._shared_prefix_u32 is not None:
+            return int(self.n_kv_heads * self._shared_prefix_len * 64)
+        return 0
+
+    def _encode_slot_mx(self, slot: int, k_3d: mx.array) -> mx.array:
+        s = int(slot)
+        if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
+            assert self._mus_all_mx is not None and self._e0s_all_mx is not None and self._s_heads_all_mx is not None
+            return encode_keys_defl496_64b_batched_gpu(
+                k_3d[None, ...],
+                mx.array([s], dtype=mx.uint32),
+                self._mus_all_mx,
+                self._e0s_all_mx,
+                self._s_heads_all_mx,
+                self.r_base_pad_f16_mx,
+            )[0]
+        mx.eval(k_3d)  # guard: allow-eval (CPU fallback path)
+        k_np = np.asarray(k_3d.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+        r_eff = self._r_eff_slot_np[s]
+        if r_eff is None:
+            r_eff = np.stack(
+                [
+                    (self.r_base_np[h] @ make_householder_basis(self._e0s_all_np[s, h])).astype(np.float32)
+                    for h in range(self.n_kv_heads)
+                ],
+                axis=0,
+            )
+            self._r_eff_slot_np[s] = r_eff
+        return mx.array(
+            encode_keys_defl496_64b_np(k_np, self._mus_all_np[s], self._e0s_all_np[s], r_eff, self._s_heads_all_np[s]),
+            dtype=mx.uint32,
+        )
+
+    def _flush_staging_slot(self, slot: int) -> None:
+        s = int(slot)
+        st_k = self._slot_staging_k[s]
+        if not st_k:
+            return
+        k_all = st_k[0] if len(st_k) == 1 else mx.concatenate(st_k, axis=1)
+        t_len = int(k_all.shape[1])
+        cal_n = t_len if self.cal_tokens is None else min(t_len, self.cal_tokens)
+        k_cal = k_all[:, :cal_n, :].astype(mx.float32)  # guard: allow-fp32
+        mx.eval(k_cal)  # guard: allow-eval (one-time causal prefill calibration)
+        k_np = np.asarray(k_cal, dtype=np.float32)
+        cal = calibrate_causal_defl496(k_np, r_base=self.r_base_np, axis_mode=self.axis_mode)
+        self._set_calibration(cal, slot=s)
+        self._ensure_capacity(t_len)
+        assert self._keys_u32 is not None
+        packed = self._encode_slot_mx(s, k_all)
+        if self.batch_size == 1:
+            self._keys_u32[:, :t_len, :] = packed
+        else:
+            self._keys_u32[s, :, :t_len, :] = packed
+        st_k.clear()
+        self._slot_n_staged[s] = 0
+        self._suffix_lengths_np[s] = t_len
+        if self._keys_u32 is not None:
+            mx.eval(self._keys_u32)  # guard: allow-eval (release prefill BF16 staging graph immediately)
 
     def _flush_staging(self) -> None:
-        if not self._staging_k:
-            return
-        k_all = self._staging_k[0] if len(self._staging_k) == 1 else mx.concatenate(self._staging_k, axis=1)
-        mx.eval(k_all)  # guard: allow-eval (one-time causal prefill calibration)
-        k_np = np.asarray(k_all.astype(mx.float32))
-        cal = calibrate_causal_defl496(k_np, r_base=self.r_base_np, axis_mode=self.axis_mode)
-        self._set_calibration(cal)
-        t_len = int(k_all.shape[1])
-        self._ensure_capacity(t_len)
-        assert self._keys_u32 is not None and self.mus_mx is not None and self.e0s_mx is not None
-        assert self.s_heads_mx is not None and self.r_eff_f16_mx is not None
-        if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
-            packed = encode_keys_defl496_64b_gpu(
-                k_all, self.mus_mx, self.e0s_mx, self.s_heads_mx, self.r_eff_f16_mx
-            )
-        else:
-            packed = mx.array(
-                encode_keys_defl496_64b_np(k_np, self.mus_np, self.e0s_np, self.r_eff_np, self.s_heads_np),
-                dtype=mx.uint32,
-            )
-        self._keys_u32[:, :t_len, :] = packed
-        self._staging_k.clear()
-        self._n_staged = 0
+        self._flush_staging_slot(0)
 
-    def append_mx(self, k_post_h_t_512: mx.array) -> None:
-        """Append post-RoPE keys `[H_kv, T, 512]` (deferring causal calibration until first shortlist or prefill flush)."""
+    def append_slot_mx(self, slot: int, k_post_h_t_512: mx.array) -> None:
+        """Append post-RoPE keys `[H_kv, T, 512]` to physical slot `slot`."""
+        s = int(slot)
+        if s < 0 or s >= self.batch_size:
+            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
         t_len = int(k_post_h_t_512.shape[1])
         if t_len == 0:
             return
-        if not self.calibrated:
-            self._staging_k.append(k_post_h_t_512)
-            self._n_staged += t_len
-            self.offset += t_len
+        if not self.slot_calibrated[s]:
+            self._slot_staging_k[s].append(k_post_h_t_512)
+            self._slot_n_staged[s] += t_len
+            self._suffix_lengths_np[s] += t_len
+            if self.cal_tokens is not None and int(self._slot_n_staged[s]) >= self.cal_tokens:
+                self._flush_staging_slot(s)
             return
-        start = self.offset
+        start = int(self._suffix_lengths_np[s])
         end = start + t_len
         self._ensure_capacity(end)
-        assert self._keys_u32 is not None and self.mus_mx is not None and self.e0s_mx is not None
-        assert self.s_heads_mx is not None and self.r_eff_f16_mx is not None
-        if mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu:
-            packed = encode_keys_defl496_64b_gpu(
-                k_post_h_t_512, self.mus_mx, self.e0s_mx, self.s_heads_mx, self.r_eff_f16_mx
-            )
-        else:
-            mx.eval(k_post_h_t_512)  # guard: allow-eval (CPU fallback path)
-            k_np = np.asarray(k_post_h_t_512.astype(mx.float32))
-            packed = mx.array(
-                encode_keys_defl496_64b_np(k_np, self.mus_np, self.e0s_np, self.r_eff_np, self.s_heads_np),
-                dtype=mx.uint32,
-            )
-        self._keys_u32[:, start:end, :] = packed
-        self.offset = end
-
-    def rewind_to(self, new_offset: int) -> None:
-        if new_offset < 0 or new_offset > self.offset:
-            raise ValueError(f"Invalid rewind_to({new_offset}) for offset={self.offset}")
-        target = int(new_offset)
-        if not self.calibrated:
-            if target == 0:
-                self._staging_k.clear()
-            elif target < self._n_staged:
-                all_k = self._staging_k[0] if len(self._staging_k) == 1 else mx.concatenate(self._staging_k, axis=1)
-                self._staging_k = [all_k[:, :target, :]]
-            self._n_staged = target
-        self.offset = target
-
-    def prefix_snapshot(self) -> dict[str, Any]:
-        if not self.calibrated and self._n_staged > 0:
-            self._flush_staging()
         assert self._keys_u32 is not None
-        mx.eval(self._keys_u32[:, : self.offset, :])  # guard: allow-eval (prefix snapshot copy)
+        packed = self._encode_slot_mx(s, k_post_h_t_512)
+        if self.batch_size == 1:
+            self._keys_u32[:, start:end, :] = packed
+        else:
+            self._keys_u32[s, :, start:end, :] = packed
+        self._suffix_lengths_np[s] = end
+
+    def append_batch_mx(
+        self,
+        k_post_4d: mx.array,
+        *,
+        slot_idx: mx.array | Sequence[int] | np.ndarray | None = None,
+        valid_lens: Sequence[int] | np.ndarray | None = None,
+    ) -> None:
+        """Append batched `[B_act, H_kv, T, 512]` post-RoPE keys across active `slot_idx` (zero-sync when calibrated)."""
+        b_act, h_kv, t_len, d = map(int, k_post_4d.shape)
+        if h_kv != self.n_kv_heads or d != HEAD_DIM_512:
+            raise ValueError(f"Expected (*, {self.n_kv_heads}, T, {HEAD_DIM_512}), got {tuple(k_post_4d.shape)}")
+        if b_act == 0 or t_len == 0:
+            return
+        if slot_idx is None:
+            slots = list(range(b_act))
+        elif isinstance(slot_idx, mx.array):
+            mx.eval(slot_idx)  # guard: allow-eval
+            slots = [int(x) for x in np.asarray(slot_idx).reshape(-1).tolist()]
+        else:
+            slots = [int(x) for x in slot_idx]
+        if len(slots) != b_act:
+            raise ValueError(f"slot_idx length {len(slots)} != batch size {b_act}")
+        for s in slots:
+            if s < 0 or s >= self.batch_size:
+                raise IndexError(f"slot_idx entry {s} out of bounds for batch_size={self.batch_size}")
+
+        v_lens = [t_len] * b_act if valid_lens is None else [min(t_len, max(0, int(v))) for v in valid_lens]
+        all_cal = all(bool(self.slot_calibrated[s]) for bi, s in enumerate(slots) if v_lens[bi] > 0)
+        is_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
+
+        if all_cal and is_gpu and all(v == t_len for v in v_lens):
+            assert self._mus_all_mx is not None and self._e0s_all_mx is not None and self._s_heads_all_mx is not None
+            cur_offs = [int(self._suffix_lengths_np[s]) for s in slots]
+            max_needed = max(off + t_len for off in cur_offs)
+            self._ensure_capacity(max_needed)
+            assert self._keys_u32 is not None
+            packed = encode_keys_defl496_64b_batched_gpu(
+                k_post_4d,
+                mx.array(slots, dtype=mx.uint32),
+                self._mus_all_mx,
+                self._e0s_all_mx,
+                self._s_heads_all_mx,
+                self.r_base_pad_f16_mx,
+            )
+            if self.batch_size == 1:
+                off0 = cur_offs[0]
+                self._keys_u32[:, off0 : off0 + t_len, :] = packed[0]
+            elif len(set(cur_offs)) == 1:
+                off0 = cur_offs[0]
+                if slots == list(range(self.batch_size)):
+                    self._keys_u32[:, :, off0 : off0 + t_len, :] = packed
+                else:
+                    self._keys_u32[mx.array(slots, dtype=mx.int32), :, off0 : off0 + t_len, :] = packed
+            elif t_len == 1:
+                s_i32 = mx.array(slots, dtype=mx.int32)[:, None]
+                h_i32 = mx.arange(self.n_kv_heads, dtype=mx.int32)[None, :]
+                t_i32 = mx.array(cur_offs, dtype=mx.int32)[:, None]
+                self._keys_u32[s_i32, h_i32, t_i32, :] = packed[:, :, 0, :]
+            else:
+                for bi, s in enumerate(slots):
+                    off_s = cur_offs[bi]
+                    self._keys_u32[s, :, off_s : off_s + t_len, :] = packed[bi]
+            for bi, s in enumerate(slots):
+                self._suffix_lengths_np[s] = cur_offs[bi] + t_len
+            return
+
+        for bi, s in enumerate(slots):
+            vl = v_lens[bi]
+            if vl > 0:
+                self.append_slot_mx(s, k_post_4d[bi, :, :vl, :])
+
+    def append_mx(
+        self,
+        k_post_h_t_512: mx.array,
+        *,
+        slot_idx: mx.array | Sequence[int] | np.ndarray | None = None,
+        valid_lens: Sequence[int] | np.ndarray | None = None,
+    ) -> None:
+        """Append `[H_kv, T, 512]` (3D `B=1`) or `[B_act, H_kv, T, 512]` (4D `B>=1`) post-RoPE keys."""
+        if k_post_h_t_512.ndim == 4:
+            self.append_batch_mx(k_post_h_t_512, slot_idx=slot_idx, valid_lens=valid_lens)
+            return
+        self.append_slot_mx(0, k_post_h_t_512)
+
+    def reset_slot(self, slot: int) -> None:
+        s = int(slot)
+        if s < 0 or s >= self.batch_size:
+            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        self._suffix_lengths_np[s] = 0
+        self.slot_calibrated[s] = False
+        self._slot_staging_k[s].clear()
+        self._slot_n_staged[s] = 0
+        self._r_eff_slot_np[s] = None
+
+    def rewind_slot(self, slot: int, new_offset: int) -> None:
+        s = int(slot)
+        if s < 0 or s >= self.batch_size:
+            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        cur_tot = self._shared_prefix_len + int(self._suffix_lengths_np[s])
+        target_tot = int(new_offset)
+        if target_tot < self._shared_prefix_len or target_tot > cur_tot:
+            raise ValueError(
+                f"Invalid rewind_slot({s}, {target_tot}) for range [{self._shared_prefix_len}, {cur_tot}]"
+            )
+        target_suf = target_tot - self._shared_prefix_len
+        if not self.slot_calibrated[s]:
+            st_k = self._slot_staging_k[s]
+            if target_suf == 0:
+                st_k.clear()
+            elif target_suf < int(self._slot_n_staged[s]):
+                all_k = st_k[0] if len(st_k) == 1 else mx.concatenate(st_k, axis=1)
+                st_k[:] = [all_k[:, :target_suf, :]]
+            self._slot_n_staged[s] = target_suf
+        self._suffix_lengths_np[s] = target_suf
+
+    def rewind_to(self, new_offset: int, *, slot: int = 0) -> None:
+        self.rewind_slot(slot, new_offset)
+
+    def prefix_snapshot(self, *, slot: int = 0) -> dict[str, Any]:
+        s = int(slot)
+        if not self.slot_calibrated[s] and int(self._slot_n_staged[s]) > 0:
+            self._flush_staging_slot(s)
+        assert self._keys_u32 is not None
+        suf_off = int(self._suffix_lengths_np[s])
+        keys_slice = self._keys_u32[:, :suf_off, :] if self.batch_size == 1 else self._keys_u32[s, :, :suf_off, :]
+        mx.eval(keys_slice)  # guard: allow-eval (prefix snapshot copy)
+        r_eff = self._r_eff_slot_np[s]
+        if r_eff is None and self.slot_calibrated[s]:
+            r_eff = np.stack(
+                [
+                    (self.r_base_np[h] @ make_householder_basis(self._e0s_all_np[s, h])).astype(np.float32)
+                    for h in range(self.n_kv_heads)
+                ],
+                axis=0,
+            )
         return {
-            "offset": self.offset,
-            "keys_u32": np.array(self._keys_u32[:, : self.offset, :], copy=True),
-            "mus": self.mus_np.copy() if self.mus_np is not None else None,
-            "e0s": self.e0s_np.copy() if self.e0s_np is not None else None,
-            "r_eff": self.r_eff_np.copy() if self.r_eff_np is not None else None,
-            "s_heads": self.s_heads_np.copy() if self.s_heads_np is not None else None,
+            "offset": suf_off,
+            "keys_u32": np.array(keys_slice, copy=True),
+            "mus": self._mus_all_np[s].copy() if self.slot_calibrated[s] else None,
+            "e0s": self._e0s_all_np[s].copy() if self.slot_calibrated[s] else None,
+            "r_eff": r_eff.copy() if r_eff is not None else None,
+            "s_heads": self._s_heads_all_np[s].copy() if self.slot_calibrated[s] else None,
         }
 
-    def prefix_restore(self, snap: dict[str, Any]) -> None:
+    def prefix_restore(self, snap: dict[str, Any], *, slot: int = 0) -> None:
+        s = int(slot)
         off = int(snap["offset"])
-        self._staging_k.clear()
-        self._n_staged = 0
+        self._slot_staging_k[s].clear()
+        self._slot_n_staged[s] = 0
         self._ensure_capacity(off)
         assert self._keys_u32 is not None
-        self._keys_u32[:, :off, :] = mx.array(snap["keys_u32"], dtype=mx.uint32)
-        self.offset = off
+        if self.batch_size == 1:
+            self._keys_u32[:, :off, :] = mx.array(snap["keys_u32"], dtype=mx.uint32)
+        else:
+            self._keys_u32[s, :, :off, :] = mx.array(snap["keys_u32"], dtype=mx.uint32)
+        self._suffix_lengths_np[s] = off
         self._set_calibration(
             {
                 "mus": snap["mus"],
                 "e0s": snap["e0s"],
                 "r_eff": snap["r_eff"],
                 "s_heads": snap["s_heads"],
-            }
+            },
+            slot=s,
         )
 
-    def shortlist(self, q_2d: mx.array, *, k_total: int | None = None) -> mx.array:
-        if not self.calibrated and self._n_staged > 0:
-            self._flush_staging()
+    def _score_sketch_u32_cpu_slot(
+        self,
+        q_hq_512: np.ndarray,
+        u32_h_t_16: np.ndarray,
+        mus: np.ndarray,
+        e0s: np.ndarray,
+        r_eff: np.ndarray,
+        s_heads: np.ndarray,
+        *,
+        ref_mu: np.ndarray | None,
+    ) -> np.ndarray:
+        h_q = int(q_hq_512.shape[0])
+        h_kv, t_mid, _ = u32_h_t_16.shape
+        gqa = h_q // h_kv
+        if t_mid == 0:
+            return np.zeros((h_kv, 0), dtype=np.float32)
+        lut = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+        max_lvl = float((1 << self.q_bits) - 1)
+        max_kidx = (1 << self.q_bits) - 1
+        inv_sqrt_m = 1.0 / math.sqrt(float(N_BITS_496))
+        out = np.full((h_kv, t_mid), -np.inf, dtype=np.float32)
+        for h in range(h_kv):
+            k_words = u32_h_t_16[h].copy()
+            k15_raw = k_words[:, 15].copy()
+            k_words[:, 15] &= np.uint32(0xFFFF)
+            a_j = FP8_E4M3_LUT[((k15_raw >> np.uint32(16)) & np.uint32(0xFF)).astype(np.int32)]
+            w_j = UFP8_E4M4_LUT[(k15_raw >> np.uint32(24)).astype(np.int32)]
+            sh = float(s_heads[h])
+            for g in range(gqa):
+                qv = q_hq_512[h * gqa + g].astype(np.float32)
+                q_bias = float(np.dot(qv, mus[h] - ref_mu[h])) if ref_mu is not None else 0.0
+                q_e0 = float(np.dot(qv, e0s[h])) * sh
+                rq = r_eff[h] @ qv
+                qmax = float(np.max(np.abs(rq)))
+                if qmax >= 1e-8:
+                    delta = qmax / max_lvl
+                    q_scale = delta * inv_sqrt_m * sh
+                    kidx = np.clip(np.floor((rq / delta + max_lvl) * 0.5 + 0.5).astype(np.int32), 0, max_kidx)
+                else:
+                    q_scale = 0.0
+                    kidx = np.zeros((N_BITS_496,), dtype=np.int32)
+                acc = np.zeros((t_mid,), dtype=np.int32)
+                for b in range(self.q_bits):
+                    bit_b = ((kidx >> b) & 1).astype(np.uint32)
+                    q_w = np.zeros((16,), dtype=np.uint32)
+                    for w_i in range(15):
+                        q_w[w_i] = np.uint32(int(np.sum(bit_b[w_i * 32 : (w_i + 1) * 32] << np.arange(32, dtype=np.uint32))))
+                    q_w[15] = np.uint32(int(np.sum(bit_b[480:496] << np.arange(16, dtype=np.uint32))))
+                    xor_w = np.ascontiguousarray(k_words ^ q_w[None, :], dtype=np.uint32)
+                    p = np.sum(lut[xor_w.view(np.uint8).reshape(t_mid, 64)], axis=-1, dtype=np.int32)
+                    acc += (1 << b) * (N_BITS_496 - 2 * p)
+                s_g = q_bias + q_e0 * a_j + q_scale * w_j * acc.astype(np.float32)
+                out[h] = np.maximum(out[h], s_g)
+        return out
+
+    def _shortlist_cpu_batched(
+        self,
+        q_3d: mx.array,
+        slots: list[int],
+        lens_np: np.ndarray,
+        out_k: int,
+    ) -> mx.array:
+        mx.eval(q_3d)  # guard: allow-eval (CPU fallback path)
+        q_np = np.asarray(q_3d.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+        b_act, h_q, _ = q_np.shape
+        gqa = h_q // self.n_kv_heads
+        l_pre = self._shared_prefix_len
+        pre_mid = max(0, l_pre - self.n_sinks) if l_pre > 0 else 0
+        has_two_zone = pre_mid > 0 and (
+            self._shared_prefix_k_centered is not None or self._shared_prefix_u32 is not None
+        )
+        k_pre_c_np = None
+        if has_two_zone and self._shared_prefix_k_centered is not None:
+            mx.eval(self._shared_prefix_k_centered)  # guard: allow-eval (CPU fallback path)
+            k_pre_c_np = np.asarray(self._shared_prefix_k_centered.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+        pre_u32_np = None
+        if has_two_zone and self._shared_prefix_u32 is not None:
+            mx.eval(self._shared_prefix_u32)  # guard: allow-eval (CPU fallback path)
+            pre_u32_np = np.asarray(self._shared_prefix_u32[0], dtype=np.uint32)
+        k_all_np = None
+        if self._keys_u32 is not None:
+            mx.eval(self._keys_u32)  # guard: allow-eval (CPU fallback path)
+            k_all_np = np.asarray(self._keys_u32, dtype=np.uint32)
+
+        surv = np.full((b_act, self.n_kv_heads, out_k), -1, dtype=np.int32)
+        for bi, s in enumerate(slots):
+            lb = int(lens_np[bi])
+            if lb <= out_k:
+                surv[bi] = _select_topk_cpu_row(
+                    np.zeros((self.n_kv_heads, 0), dtype=np.float32),
+                    seq_len=lb,
+                    out_k=out_k,
+                    n_sinks=self.n_sinks,
+                    n_local=self.n_local,
+                )
+                continue
+            mid_len = lb - self.n_sinks - self.n_local
+            scores_mid = np.full((self.n_kv_heads, mid_len), -np.inf, dtype=np.float32)
+            ref_mu = self._shared_prefix_mu_post_np if has_two_zone else None
+            if has_two_zone:
+                pm = min(pre_mid, mid_len)
+                if k_pre_c_np is not None:
+                    for h in range(self.n_kv_heads):
+                        qh = q_np[bi, h * gqa : (h + 1) * gqa]
+                        kh = k_pre_c_np[h, self.n_sinks : self.n_sinks + pm]
+                        scores_mid[h, :pm] = np.max(qh @ kh.T, axis=0)
+                else:
+                    assert pre_u32_np is not None and self._shared_prefix_cal is not None
+                    r_eff_pre = self._shared_prefix_cal["r_eff_np"]
+                    if r_eff_pre is None:
+                        r_eff_pre = np.stack(
+                            [
+                                (self.r_base_np[h] @ make_householder_basis(self._shared_prefix_cal["e0s_np"][h])).astype(np.float32)
+                                for h in range(self.n_kv_heads)
+                            ],
+                            axis=0,
+                        )
+                    scores_mid[:, :pm] = self._score_sketch_u32_cpu_slot(
+                        q_np[bi],
+                        pre_u32_np[:, self.n_sinks : self.n_sinks + pm, :],
+                        self._shared_prefix_cal["mus_np"],
+                        self._shared_prefix_cal["e0s_np"],
+                        r_eff_pre,
+                        self._shared_prefix_cal["s_heads_np"],
+                        ref_mu=ref_mu,
+                    )
+                suf_m = max(0, mid_len - pre_mid)
+                suf_start = 0
+                suf_dst = pre_mid
+            else:
+                suf_m = mid_len
+                suf_start = max(0, self.n_sinks - l_pre)
+                suf_dst = 0
+            if suf_m > 0:
+                assert k_all_np is not None
+                u_slot = k_all_np[:, suf_start : suf_start + suf_m, :] if self.batch_size == 1 else k_all_np[s, :, suf_start : suf_start + suf_m, :]
+                r_eff_s = self._r_eff_slot_np[s]
+                if r_eff_s is None:
+                    r_eff_s = np.stack(
+                        [
+                            (self.r_base_np[h] @ make_householder_basis(self._e0s_all_np[s, h])).astype(np.float32)
+                            for h in range(self.n_kv_heads)
+                        ],
+                        axis=0,
+                    )
+                scores_mid[:, suf_dst : suf_dst + suf_m] = self._score_sketch_u32_cpu_slot(
+                    q_np[bi],
+                    u_slot,
+                    self._mus_all_np[s],
+                    self._e0s_all_np[s],
+                    r_eff_s,
+                    self._s_heads_all_np[s],
+                    ref_mu=ref_mu,
+                )
+            surv[bi] = _select_topk_cpu_row(
+                scores_mid, seq_len=lb, out_k=out_k, n_sinks=self.n_sinks, n_local=self.n_local
+            )
+        return mx.array(surv, dtype=mx.int32)
+
+    def shortlist(
+        self,
+        q: mx.array,
+        *,
+        k_total: int | None = None,
+        slot_idx: mx.array | Sequence[int] | np.ndarray | None = None,
+        slot_lengths: mx.array | Sequence[int] | np.ndarray | None = None,
+    ) -> mx.array:
+        """Select top-K D=512 KV indices (`[H_kv, out_k]` for 2D `q`, or `[B_act, H_kv, out_k]` for 3D `q`)."""
+        # Zero-overhead B==1 single-zone D=512 fast path (before any list/numpy/slice allocations)
+        if (
+            self.batch_size == 1
+            and self._shared_prefix_len == 0
+            and slot_idx is None
+            and slot_lengths is None
+            and self.slot_calibrated[0]
+            and mx.default_device().type == mx.DeviceType.gpu
+        ):
+            seq_l0 = int(self._suffix_lengths_np[0])
+            eff_k = self.k_total if k_total is None else int(k_total)
+            if (
+                seq_l0 > eff_k
+                and self._keys_u32 is not None
+                and self.e0s_mx is not None
+                and self.s_heads_mx is not None
+                and self.r_eff_f16_mx is not None
+            ):
+                q_2d = q if q.ndim == 2 else q[0]
+                res_2d = hist11_exact_shortlist_defl496_notrig(
+                    q_2d,
+                    self.e0s_mx,
+                    self.s_heads_mx,
+                    self.r_eff_f16_mx,
+                    self._keys_u32,
+                    seq_len=seq_l0,
+                    k_total=eff_k,
+                    n_sinks=self.n_sinks,
+                    n_local=self.n_local,
+                    q_bits=self.q_bits,
+                )
+                return res_2d if q.ndim == 2 else res_2d[None, ...]
+
+        squeeze_b = q.ndim == 2
+        q_3d = q[None, ...] if squeeze_b else q
+        b_act = int(q_3d.shape[0])
         eff_k = self.k_total if k_total is None else int(k_total)
-        if self.offset <= eff_k:
-            return mx.broadcast_to(mx.arange(self.offset, dtype=mx.int32)[None, :], (self.n_kv_heads, self.offset))
-        assert self._keys_u32 is not None and self.e0s_mx is not None
-        assert self.s_heads_mx is not None and self.r_eff_f16_mx is not None
-        return hist11_exact_shortlist_defl496_notrig(
-            q_2d,
-            self.e0s_mx,
-            self.s_heads_mx,
-            self.r_eff_f16_mx,
-            self._keys_u32,
-            seq_len=self.offset,
+
+        if slot_idx is None:
+            slots = list(range(b_act))
+        elif isinstance(slot_idx, mx.array):
+            mx.eval(slot_idx)  # guard: allow-eval
+            slots = [int(x) for x in np.asarray(slot_idx).reshape(-1).tolist()]
+        else:
+            slots = [int(x) for x in slot_idx]
+        if len(slots) != b_act:
+            raise ValueError(f"slot_idx length {len(slots)} != query batch size {b_act}")
+
+        if slot_lengths is None:
+            lens_np = np.array([self._shared_prefix_len + int(self._suffix_lengths_np[s]) for s in slots], dtype=np.int32)
+        else:
+            if isinstance(slot_lengths, mx.array):
+                mx.eval(slot_lengths)  # guard: allow-eval
+                lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+            else:
+                lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+
+        max_l = int(np.max(lens_np)) if b_act > 0 else 0
+        if b_act == 0 or max_l == 0:
+            empty = mx.zeros((b_act, self.n_kv_heads, 0), dtype=mx.int32)
+            return empty[0] if squeeze_b else empty
+        out_k = min(eff_k, max_l)
+
+        for bi, s in enumerate(slots):
+            if int(lens_np[bi]) > out_k and not self.slot_calibrated[s] and int(self._slot_n_staged[s]) > 0:
+                self._flush_staging_slot(s)
+
+        if max_l <= eff_k:
+            idx = mx.arange(out_k, dtype=mx.int32)[None, None, :]
+            lens_mx = mx.array(lens_np, dtype=mx.int32)[:, None, None]
+            res = mx.broadcast_to(
+                mx.where(idx < lens_mx, idx, mx.array(-1, dtype=mx.int32)), (b_act, self.n_kv_heads, out_k)
+            )
+            return res[0] if squeeze_b else res
+
+        if not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu):
+            res = self._shortlist_cpu_batched(q_3d, slots, lens_np, out_k)
+            return res[0] if squeeze_b else res
+
+        # Zero-overhead B==1 single-zone D=512 fast path (preserves exact pre-batched dispatch & r_eff parity)
+        if (
+            self.batch_size == 1
+            and self._shared_prefix_len == 0
+            and b_act == 1
+            and slots[0] == 0
+            and self._keys_u32 is not None
+            and self.e0s_mx is not None
+            and self.s_heads_mx is not None
+            and self.r_eff_f16_mx is not None
+        ):
+            res_2d = hist11_exact_shortlist_defl496_notrig(
+                q_3d[0],
+                self.e0s_mx,
+                self.s_heads_mx,
+                self.r_eff_f16_mx,
+                self._keys_u32,
+                seq_len=int(lens_np[0]),
+                k_total=eff_k,
+                n_sinks=self.n_sinks,
+                n_local=self.n_local,
+                q_bits=self.q_bits,
+            )
+            return res_2d if squeeze_b else res_2d[None, ...]
+
+        keys_4d = self.keys_u32_4d
+        if keys_4d is None:
+            keys_4d = mx.zeros((self.batch_size, self.n_kv_heads, 1, 16), dtype=mx.uint32)
+        if self._mus_all_mx is None:
+            self._sync_cal_mx()
+        assert self._mus_all_mx is not None and self._e0s_all_mx is not None and self._s_heads_all_mx is not None
+
+        res = hist11_exact_shortlist_defl496_notrig_batched(
+            q_3d,
+            self._mus_all_mx,
+            self._e0s_all_mx,
+            self._s_heads_all_mx,
+            self.r_base_pad_f16_mx,
+            keys_4d,
+            slot_lengths=lens_np,
+            slot_ids=slots,
             k_total=eff_k,
             n_sinks=self.n_sinks,
             n_local=self.n_local,
             q_bits=self.q_bits,
+            shared_prefix_len=self._shared_prefix_len,
+            shared_prefix_k_centered=self._shared_prefix_k_centered,
+            shared_prefix_mu_post=self._shared_prefix_mu_post_mx,
+            shared_prefix_u32=self._shared_prefix_u32,
+            shared_prefix_cal=self._shared_prefix_cal,
         )
+        return res[0] if squeeze_b else res
 
-    def active_nbytes(self) -> int:
-        if self.calibrated:
-            return int(self.n_kv_heads * self.offset * 64)
-        return sum(int(k.nbytes) for k in self._staging_k)
+    def active_nbytes(self, *, include_shared_prefix: bool = False) -> int:
+        total = self.shared_prefix_nbytes() if include_shared_prefix else 0
+        for s in range(self.batch_size):
+            if self.slot_calibrated[s]:
+                total += int(self.n_kv_heads * int(self._suffix_lengths_np[s]) * 64)
+            else:
+                total += sum(int(k.nbytes) for k in self._slot_staging_k[s])
+        return total
