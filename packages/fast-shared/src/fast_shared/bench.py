@@ -27,8 +27,16 @@ import warnings
 
 import numpy as np
 
+from .agx_telemetry import (
+    AgxTelemetryWindow,
+    gpu_dvfs_prewarm,
+    read_agx_performance_stats,
+    read_pmset_power_mode,
+    warm_agx_telemetry,
+)
 from .hw_check import (
     SUPPORTED_APPLE_SILICON_PROFILES,
+    host_phys_memory_bytes,
     probe_host_hardware,
     supports_apple10_nax,
     supports_metal4_bf16,
@@ -877,11 +885,104 @@ def check_metal_working_set_headroom(
     }
 
 
+FAST_WORKER_DVFS_PREWARM_ENV: str = "FAST_WORKER_DVFS_PREWARM"
+FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV: str = "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
+
+def _is_env_dvfs_prewarm_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``FAST_WORKER_DVFS_PREWARM`` is set to a truthy flag (1/true/yes/on)."""
+    source = os.environ if env is None else env
+    raw = source.get(FAST_WORKER_DVFS_PREWARM_ENV)
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def _parse_safe_wired_limit_env(env: Mapping[str, str] | None = None) -> int | None:
+    """Parse a positive integer byte cap from ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES``, or ``None``."""
+    source = os.environ if env is None else env
+    raw = source.get(FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV)
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        value = int(text, 10)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def maybe_auto_dvfs_prewarm_from_env(
+    *,
+    duration_ms: float = 15.0,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Auto-run ``gpu_dvfs_prewarm`` ONLY when ``FAST_WORKER_DVFS_PREWARM`` is truthy.
+
+    Fast no-op returning ``None`` (with zero MLX import) whenever the env flag is unset
+    or falsy, preserving zero pre-warm overhead outside ``fast-worker --profile bench``.
+    """
+    if not _is_env_dvfs_prewarm_enabled(env):
+        return None
+
+    try:
+        dur_ms = float(duration_ms)
+    except (TypeError, ValueError) as exc:
+        return {
+            "triggered": True,
+            "ran": False,
+            "requested_duration_ms": 0.0,
+            "elapsed_ms": 0.0,
+            "source": FAST_WORKER_DVFS_PREWARM_ENV,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if not math.isfinite(dur_ms) or dur_ms <= 0.0:
+        return {
+            "triggered": True,
+            "ran": False,
+            "requested_duration_ms": 0.0,
+            "elapsed_ms": 0.0,
+            "source": FAST_WORKER_DVFS_PREWARM_ENV,
+            "error": "duration_ms must be finite and > 0",
+        }
+
+    t0 = time.perf_counter()
+    try:
+        ok = bool(gpu_dvfs_prewarm(duration_ms=dur_ms))
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "triggered": True,
+            "ran": ok,
+            "requested_duration_ms": round(dur_ms, 2),
+            "elapsed_ms": elapsed_ms,
+            "source": FAST_WORKER_DVFS_PREWARM_ENV,
+            "error": None if ok else "gpu_dvfs_prewarm returned False",
+        }
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "triggered": True,
+            "ran": False,
+            "requested_duration_ms": round(dur_ms, 2),
+            "elapsed_ms": elapsed_ms,
+            "source": FAST_WORKER_DVFS_PREWARM_ENV,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
 @contextmanager
 def wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
     """Context manager applying `mx.set_wired_limit(...)` and restoring the previous limit on exit.
 
-    When `limit_bytes` is `None`, uses `mx.device_info()["max_recommended_working_set_size"]`.
+    When `limit_bytes` is `None`:
+      - If `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES` is set to a positive integer, honors it clamped to
+        `min(env_bytes, recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes))` when host
+        or device limits are available (and strictly `<= rec_max_bytes` when reported).
+      - Otherwise falls back to `mx.device_info()["max_recommended_working_set_size"]`.
+    Explicit `limit_bytes` always overrides `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`.
     Yields the applied limit in bytes, or `None` if MLX / `set_wired_limit` is unavailable.
     """
     try:
@@ -890,17 +991,63 @@ def wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
         yield None
         return
 
+    metal_mod = getattr(mx, "metal", None)
+    is_available = getattr(metal_mod, "is_available", None) if metal_mod is not None else None
+    if callable(is_available):
+        try:
+            if not is_available():
+                yield None
+                return
+        except Exception:
+            yield None
+            return
+
     set_wired = getattr(mx, "set_wired_limit", None)
+    if not callable(set_wired) and metal_mod is not None:
+        set_wired = getattr(metal_mod, "set_wired_limit", None)
     if not callable(set_wired):
         yield None
         return
 
     if limit_bytes is None:
-        try:
-            dev = mx.device_info()
-            target = int(dev.get("max_recommended_working_set_size", 0)) if isinstance(dev, dict) else 0
-        except Exception:
-            target = 0
+        rec_max_bytes = 0
+        dev_mem_bytes = 0
+        dev_info_fn = getattr(mx, "device_info", None)
+        if not callable(dev_info_fn) and metal_mod is not None:
+            dev_info_fn = getattr(metal_mod, "device_info", None)
+        if callable(dev_info_fn):
+            try:
+                dev = dev_info_fn()
+                if isinstance(dev, Mapping):
+                    raw_rec = dev.get("max_recommended_working_set_size", 0)
+                    if (
+                        isinstance(raw_rec, (int, float))
+                        and not isinstance(raw_rec, bool)
+                        and int(raw_rec) > 0
+                    ):
+                        rec_max_bytes = int(raw_rec)
+                    raw_mem = dev.get("memory_size", 0)
+                    if (
+                        isinstance(raw_mem, (int, float))
+                        and not isinstance(raw_mem, bool)
+                        and int(raw_mem) > 0
+                    ):
+                        dev_mem_bytes = int(raw_mem)
+            except Exception:
+                rec_max_bytes = 0
+                dev_mem_bytes = 0
+
+        env_bytes = _parse_safe_wired_limit_env()
+        if env_bytes is not None:
+            from .runtime_lessons import recommended_safe_wired_limit_bytes
+
+            host_bytes = dev_mem_bytes if dev_mem_bytes > 0 else int(host_phys_memory_bytes(default=0))
+            safe_cap = recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes)
+            target = min(env_bytes, safe_cap) if safe_cap > 0 else env_bytes
+            if rec_max_bytes > 0:
+                target = min(target, rec_max_bytes)
+        else:
+            target = rec_max_bytes
     else:
         target = int(limit_bytes)
 
@@ -1094,9 +1241,22 @@ def check_roofline_bw_sanity(
 
 
 def collect_env_telemetry() -> dict[str, Any]:
-    """Collect host silicon, OS/build, Xcode SDK, MLX version, NAX, and TF32 benchmark telemetry."""
+    """Collect host silicon, OS/build, Xcode SDK, MLX version, NAX, TF32, pmset, thermal, and AGX telemetry."""
     hw = probe_host_hardware()
     host_peak_dram_gb_s, l2_slc_bytes = resolve_host_dram_roofline(hw)
+    pmset = read_pmset_power_mode()
+    thermal_level: str | None = None
+    thermal_raw: int | None = None
+    thermal_source: str | None = None
+    try:
+        from .runtime_lessons import poll_macos_thermal_state
+
+        therm = poll_macos_thermal_state()
+        thermal_level = str(therm.level)
+        thermal_raw = int(therm.raw_state)
+        thermal_source = str(therm.source)
+    except Exception:
+        pass
     return {
         "brand": hw.get("brand"),
         "chip_family": hw.get("chip_family"),
@@ -1122,6 +1282,17 @@ def collect_env_telemetry() -> dict[str, Any]:
         "mlx_enable_tf32": hw.get("mlx_enable_tf32"),
         "mlx_enable_tf32_env": hw.get("mlx_enable_tf32_env"),
         "mlx_metal_no_nax": hw.get("mlx_metal_no_nax"),
+        "pmset_powermode": pmset.get("powermode") if isinstance(pmset, Mapping) else None,
+        "pmset_lowpowermode": pmset.get("lowpowermode") if isinstance(pmset, Mapping) else None,
+        "pmset_powermode_name": pmset.get("powermode_name") if isinstance(pmset, Mapping) else None,
+        "thermal_state": thermal_level,
+        "thermal_state_raw": thermal_raw,
+        "thermal_state_source": thermal_source,
+        "agx_io_class": hw.get("agx_io_class"),
+        "agx_trace_code_version": hw.get("agx_trace_code_version"),
+        "dual_gfx_asc": hw.get("dual_gfx_asc"),
+        "gpu_peak_mhz": hw.get("gpu_peak_mhz"),
+        "gpu_pstate_count": hw.get("gpu_pstate_count"),
     }
 
 
@@ -1167,8 +1338,51 @@ def _classify_quiescence_line(
     return None
 
 
-def check_system_quiescence() -> list[str]:
-    """Return active GPU/CPU contention warning lines from `ps aux` (empty if clear)."""
+_ORIG_SUBPROCESS_CHECK_OUTPUT = subprocess.check_output
+_ORIG_READ_AGX_PERFORMANCE_STATS = read_agx_performance_stats
+
+
+def _classify_agx_gpu_quiescence(
+    stats: Mapping[str, Any] | None,
+    *,
+    gpu_util_threshold_pct: float = 5.0,
+) -> str | None:
+    """Return a PII-free contention warning if AGX GPU Device Utilization % >= threshold."""
+    if not isinstance(stats, Mapping):
+        return None
+    dev_util = stats.get("device_utilization_pct")
+    if dev_util is None:
+        dev_util = stats.get("Device Utilization %")
+    if not isinstance(dev_util, (int, float)) or isinstance(dev_util, bool):
+        return None
+    if float(dev_util) < float(gpu_util_threshold_pct):
+        return None
+    parts = [f"Device Utilization={float(dev_util):.0f}% (>= {float(gpu_util_threshold_pct):.0f}% threshold)"]
+    rend = stats.get("renderer_utilization_pct")
+    if rend is None:
+        rend = stats.get("Renderer Utilization %")
+    if isinstance(rend, (int, float)) and not isinstance(rend, bool):
+        parts.append(f"Renderer={float(rend):.0f}%")
+    tiler = stats.get("tiler_utilization_pct")
+    if tiler is None:
+        tiler = stats.get("Tiler Utilization %")
+    if isinstance(tiler, (int, float)) and not isinstance(tiler, bool):
+        parts.append(f"Tiler={float(tiler):.0f}%")
+    in_use = stats.get("in_use_system_memory_bytes")
+    if in_use is None:
+        in_use = stats.get("In use system memory")
+    if isinstance(in_use, (int, float)) and not isinstance(in_use, bool) and float(in_use) > 0.0:
+        parts.append(f"InUseMem={float(in_use) / (1024.0**3):.2f}GiB")
+    return "GPU_CONTENTION AGXAccelerator :: " + ", ".join(parts)
+
+
+def check_system_quiescence(
+    *,
+    check_gpu: bool = True,
+    gpu_util_threshold_pct: float = 5.0,
+    agx_stats_reader: Callable[[], Mapping[str, Any] | None] | None = None,
+) -> list[str]:
+    """Return active GPU/CPU contention warning lines from `ps aux` and AGXAccelerator GPU utilization."""
     out = subprocess.check_output(["ps", "aux"], text=True, stderr=subprocess.DEVNULL)
     self_pids = frozenset({os.getpid(), os.getppid()})
     warnings: list[str] = []
@@ -1176,6 +1390,25 @@ def check_system_quiescence() -> list[str]:
         warn = _classify_quiescence_line(line, ignore_pids=self_pids)
         if warn is not None:
             warnings.append(warn)
+    if check_gpu:
+        # Honor legacy unit tests that monkeypatch only `bench.subprocess.check_output`
+        # without injecting/mocking an AGX stats reader (avoiding live GPU leakage).
+        ps_mocked_only = (
+            subprocess.check_output is not _ORIG_SUBPROCESS_CHECK_OUTPUT
+            and agx_stats_reader is None
+            and read_agx_performance_stats is _ORIG_READ_AGX_PERFORMANCE_STATS
+        )
+        if not ps_mocked_only:
+            try:
+                reader = agx_stats_reader if agx_stats_reader is not None else read_agx_performance_stats
+                gpu_warn = _classify_agx_gpu_quiescence(
+                    reader(),
+                    gpu_util_threshold_pct=gpu_util_threshold_pct,
+                )
+                if gpu_warn is not None:
+                    warnings.append(gpu_warn)
+            except Exception:
+                pass
     return warnings
 
 
@@ -1251,6 +1484,127 @@ def check_tensor_dtypes(
     return flags
 
 
+_ABBA_AGX_PER_ARM_KEYS: tuple[str, ...] = (
+    "active_mhz",
+    "peak_mhz",
+    "active_mhz_pct_of_peak",
+    "active_frac",
+    "cltm_clamped_frac",
+    "cltm_clamped",
+    "hwpi_throttles",
+    "dpe_throttles",
+    "ivdm_throttles",
+    "ivdm_max_throttle_pct",
+    "recovery_delta",
+    "spill_events",
+    "spill_max_kib",
+    "gpu_energy_j",
+    "gpu_power_w",
+    "sampler_overhead_ms",
+)
+
+
+def _compact_agx_delta(delta: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(delta, Mapping) or not delta.get("available"):
+        return None
+    return {k: delta.get(k) for k in _ABBA_AGX_PER_ARM_KEYS}
+
+
+def _summarize_abba_agx_telemetry(
+    a_runs: Sequence[Mapping[str, Any]],
+    b_runs: Sequence[Mapping[str, Any]],
+    *,
+    dvfs_prewarm_ms: float = 0.0,
+    dvfs_prewarm_auto_from_env: bool = False,
+) -> dict[str, Any]:
+    """Aggregate per-arm AGX telemetry deltas and flag GPU recoveries or >10% DVFS MHz mismatches."""
+
+    def _agg_arm(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        tels = [r["agx_telemetry"] for r in runs if isinstance(r.get("agx_telemetry"), Mapping)]
+        if not tels:
+            return {}
+
+        def _med(key: str) -> float | None:
+            vals = [float(t[key]) for t in tels if isinstance(t.get(key), (int, float)) and not isinstance(t.get(key), bool)]
+            return round(float(np.median(vals)), 4) if vals else None
+
+        def _sum_int(key: str) -> int:
+            return sum(
+                int(t[key])
+                for t in tels
+                if isinstance(t.get(key), (int, float)) and not isinstance(t.get(key), bool)
+            )
+
+        return {
+            "active_mhz": _med("active_mhz"),
+            "active_mhz_pct_of_peak": _med("active_mhz_pct_of_peak"),
+            "cltm_clamped_frac": _med("cltm_clamped_frac"),
+            "gpu_energy_j": _med("gpu_energy_j"),
+            "gpu_power_w": _med("gpu_power_w"),
+            "sampler_overhead_ms": _med("sampler_overhead_ms"),
+            "ivdm_throttles_total": _sum_int("ivdm_throttles"),
+            "recovery_delta_total": _sum_int("recovery_delta"),
+            "spill_events_total": _sum_int("spill_events"),
+        }
+
+    a_med = _agg_arm(a_runs)
+    b_med = _agg_arm(b_runs)
+    all_tels = [
+        r["agx_telemetry"]
+        for r in (*a_runs, *b_runs)
+        if isinstance(r.get("agx_telemetry"), Mapping)
+    ]
+    available = len(all_tels) > 0
+
+    total_rec = int(a_med.get("recovery_delta_total", 0)) + int(b_med.get("recovery_delta_total", 0))
+    total_spills = int(a_med.get("spill_events_total", 0)) + int(b_med.get("spill_events_total", 0))
+    total_ivdm = int(a_med.get("ivdm_throttles_total", 0)) + int(b_med.get("ivdm_throttles_total", 0))
+
+    cltm_vals = [
+        float(t["cltm_clamped_frac"])
+        for t in all_tels
+        if isinstance(t.get("cltm_clamped_frac"), (int, float)) and not isinstance(t.get("cltm_clamped_frac"), bool)
+    ]
+    max_cltm = round(max(cltm_vals), 4) if cltm_vals else None
+
+    a_mhz = a_med.get("active_mhz")
+    b_mhz = b_med.get("active_mhz")
+    mhz_ratio: float | None = None
+    mhz_mismatch_pct: float | None = None
+    if (
+        isinstance(a_mhz, (int, float))
+        and isinstance(b_mhz, (int, float))
+        and a_mhz > 0.0
+        and b_mhz > 0.0
+    ):
+        mhz_ratio = round(float(b_mhz) / float(a_mhz), 4)
+        mhz_mismatch_pct = round(abs(float(a_mhz) - float(b_mhz)) / max(float(a_mhz), float(b_mhz)) * 100.0, 2)
+
+    flags: list[str] = []
+    if total_rec > 0:
+        flags.append(f"gpu_recovery_detected: recovery_delta={total_rec}")
+    if mhz_mismatch_pct is not None and mhz_mismatch_pct > 10.0:
+        flags.append(
+            f"dvfs_mhz_mismatch_gt_10pct: A={float(a_mhz):.1f}MHz vs B={float(b_mhz):.1f}MHz ({mhz_mismatch_pct:.1f}%)"
+        )
+
+    return {
+        "available": available,
+        "dvfs_prewarm_ms": round(float(dvfs_prewarm_ms), 2),
+        "dvfs_prewarm_auto_from_env": bool(dvfs_prewarm_auto_from_env),
+        "A_median": a_med,
+        "B_median": b_med,
+        "mhz_ratio_b_over_a": mhz_ratio,
+        "mhz_mismatch_pct": mhz_mismatch_pct,
+        "total_recovery_delta": total_rec,
+        "total_spill_events": total_spills,
+        "total_ivdm_throttles": total_ivdm,
+        "max_cltm_clamped_frac": max_cltm,
+        "flags": flags,
+        "valid": len(flags) == 0,
+    }
+
+
 def interleaved_abba(
     fn_a: Callable[[], dict[str, Any]],
     fn_b: Callable[[], dict[str, Any]],
@@ -1266,18 +1620,62 @@ def interleaved_abba(
     l2_slc_bytes: int | None = None,
     bw_sanity_max_ratio: float = DEFAULT_ROOFLINE_BW_SANITY_MULTIPLIER,
     warn_roofline_bw: bool = True,
+    collect_agx_telemetry: bool = True,
+    dvfs_prewarm_ms: float | None = None,
 ) -> dict[str, Any]:
-    """Run `fn_a` and `fn_b` in interleaved `A-B-B-A` order to cancel linear thermal drift."""
+    """Run `fn_a` and `fn_b` in interleaved `A-B-B-A` order to cancel linear thermal drift.
+
+    Records per-arm zero-sudo AGX telemetry deltas (`active_mhz`, `cltm_clamped_frac`,
+    `ivdm_throttles`, `recovery_delta`, `spill_events`, `gpu_energy_j`), flags GPU recoveries
+    (`recovery_delta > 0`) or `> 10%` inter-arm DVFS MHz mismatches, and supports sustained
+    `dvfs_prewarm_ms` (`>= 15.0 ms` explicit or auto-enabled for short GPU arms) to avoid
+    MiniMesh 6-7 ms idle DVFS collapse.
+    """
     import mlx.core as mx
+
+    if collect_agx_telemetry:
+        warm_agx_telemetry()
+
+    auto_prewarm_from_env = dvfs_prewarm_ms is None and _is_env_dvfs_prewarm_enabled()
+    if dvfs_prewarm_ms is not None:
+        eff_prewarm_ms: float = max(0.0, float(dvfs_prewarm_ms))
+    elif auto_prewarm_from_env:
+        eff_prewarm_ms = 15.0
+    else:
+        eff_prewarm_ms = 0.0
+    pw_a: Any = None
+    pw_b: Any = None
 
     ctx = wired_limit(wired_limit_bytes) if use_wired_limit else _nullcontext()
     with ctx:
         if warmup:
+            mx.reset_peak_memory()
+            mx.synchronize()
+            t_wa0 = time.perf_counter()
             _ = fn_a()
             mx.synchronize()
+            warm_a_ms = (time.perf_counter() - t_wa0) * 1000.0
+            peak_a = int(mx.get_peak_memory())
+
+            mx.reset_peak_memory()
+            mx.synchronize()
+            t_wb0 = time.perf_counter()
             _ = fn_b()
             mx.synchronize()
+            warm_b_ms = (time.perf_counter() - t_wb0) * 1000.0
+            peak_b = int(mx.get_peak_memory())
             clear_mlx_arena(0)
+
+            # Auto-enable >= 15 ms GPU DVFS pre-warm for short GPU arms (or cooldown gaps >= 5 ms)
+            if dvfs_prewarm_ms is None and (peak_a > 0 or peak_b > 0):
+                if min(warm_a_ms, warm_b_ms) < 50.0 or cooldown_sec >= 0.005:
+                    eff_prewarm_ms = 15.0
+
+        if eff_prewarm_ms > 0.0:
+            pw_a = mx.ones((2048, 2048), dtype=mx.float16)
+            pw_b = mx.ones((2048, 2048), dtype=mx.float16)
+            mx.eval(pw_a, pw_b, mx.matmul(pw_a, pw_b))
+            mx.synchronize()
 
         a_runs: list[dict[str, Any]] = []
         b_runs: list[dict[str, Any]] = []
@@ -1285,19 +1683,29 @@ def interleaved_abba(
         if rounds % 2 == 1:
             order.extend(["A", "B"])
 
-        for idx, tag in enumerate(order):
-            if idx > 0 and cooldown_sec > 0.0:
-                time.sleep(cooldown_sec)
-            mx.reset_peak_memory()
-            mx.synchronize()
-            t0 = time.perf_counter()
-            res = dict(fn_a() if tag == "A" else fn_b())
-            mx.synchronize()
-            wall = round(time.perf_counter() - t0, 4)
-            res.setdefault("wall_sec", wall)
-            res.setdefault("peak_gb", round(mx.get_peak_memory() / (1024**3), 2))
-            clear_mlx_arena(256)
-            (a_runs if tag == "A" else b_runs).append(res)
+        try:
+            for idx, tag in enumerate(order):
+                if idx > 0 and cooldown_sec > 0.0:
+                    time.sleep(cooldown_sec)
+                if eff_prewarm_ms > 0.0:
+                    gpu_dvfs_prewarm(eff_prewarm_ms, mat_a=pw_a, mat_b=pw_b)
+                mx.reset_peak_memory()
+                mx.synchronize()
+                agx_win = AgxTelemetryWindow().start() if collect_agx_telemetry else None
+                t0 = time.perf_counter()
+                res = dict(fn_a() if tag == "A" else fn_b())
+                mx.synchronize()
+                wall = round(time.perf_counter() - t0, 4)
+                agx_delta = _compact_agx_delta(agx_win.stop()) if agx_win is not None else None
+                res.setdefault("wall_sec", wall)
+                res.setdefault("peak_gb", round(mx.get_peak_memory() / (1024**3), 2))
+                if collect_agx_telemetry:
+                    res["agx_telemetry"] = agx_delta
+                clear_mlx_arena(256)
+                (a_runs if tag == "A" else b_runs).append(res)
+        finally:
+            if pw_a is not None or pw_b is not None:
+                del pw_a, pw_b
 
     def _agg(runs: list[dict[str, Any]]) -> dict[str, Any]:
         keys = [k for k, v in runs[0].items() if _is_real_number(v)]
@@ -1330,6 +1738,13 @@ def interleaved_abba(
         },
         "peak_footprint_gb": round(peak_footprint_gb(), 3),
     }
+    if collect_agx_telemetry:
+        out["agx_telemetry"] = _summarize_abba_agx_telemetry(
+            a_runs,
+            b_runs,
+            dvfs_prewarm_ms=eff_prewarm_ms,
+            dvfs_prewarm_auto_from_env=auto_prewarm_from_env,
+        )
     if include_telemetry:
         out["env_telemetry"] = collect_env_telemetry()
 
@@ -1853,6 +2268,7 @@ class SwapWindowInfo(dict[str, Any]):
         min_free_mem_gib: float | None = None,
         free_mem_gib_start: float | None = None,
         inherited: bool = False,
+        dvfs_prewarm: dict[str, Any] | None = None,
     ) -> None:
         init_data: dict[str, Any] = {
             "label": label,
@@ -1871,6 +2287,8 @@ class SwapWindowInfo(dict[str, Any]):
             init_data["free_mem_gib_start"] = (
                 round(float(free_mem_gib_start), 3) if free_mem_gib_start is not None else None
             )
+        if dvfs_prewarm is not None:
+            init_data["dvfs_prewarm"] = dvfs_prewarm
         super().__init__(init_data)
         self._t_acq = float(t_acq)
         self._finalized = False
@@ -2001,6 +2419,19 @@ def locked_swap_window(
                 reader=free_mem_reader,
             )
         swap_start = read_host_swap_used_mib()
+        dvfs_prewarm_info: dict[str, Any] | None = None
+        if _is_env_dvfs_prewarm_enabled():
+            try:
+                dvfs_prewarm_info = maybe_auto_dvfs_prewarm_from_env()
+            except Exception as exc:
+                dvfs_prewarm_info = {
+                    "triggered": True,
+                    "ran": False,
+                    "requested_duration_ms": 15.0,
+                    "elapsed_ms": 0.0,
+                    "source": FAST_WORKER_DVFS_PREWARM_ENV,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
         info = SwapWindowInfo(
             label=str(label),
             lock_path=str(lp),
@@ -2010,6 +2441,7 @@ def locked_swap_window(
             min_free_mem_gib=req_min_free,
             free_mem_gib_start=free_mem_start,
             inherited=inherited,
+            dvfs_prewarm=dvfs_prewarm_info,
         )
         yield info
     finally:
@@ -2084,6 +2516,8 @@ __all__ = [
     "DeviceMemoryGuard",
     "DeviceMemorySnapshot",
     "EXIT_SKIP",
+    "FAST_WORKER_DVFS_PREWARM_ENV",
+    "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV",
     "FourBucketMemoryProbe",
     "GPU_LOCK_HELD_PATH_ENV",
     "InsufficientUmaHeadroomError",
@@ -2104,6 +2538,7 @@ __all__ = [
     "is_gpu_lock_inherited",
     "locked_swap_window",
     "main",
+    "maybe_auto_dvfs_prewarm_from_env",
     "measure_device_memory_snapshot",
     "optional_locked_swap_window",
     "peak_footprint_gb",

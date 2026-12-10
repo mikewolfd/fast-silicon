@@ -7,11 +7,18 @@ and quick benchmarks never stall behind multi-hour sweeps.
 Key guarantees:
 - 100% mutually exclusive with legacy scripts calling raw ``fcntl.flock(LOCK_EX)``
   directly on ``/tmp/m4_gpu_validation.lock`` or ``/tmp/m5_gpu_validation.lock``.
-- Strict SJF ordering among all ticketed waiters with linear anti-starvation aging:
-  ``effective_score = max(0.0, est_sec - aging_rate * waited_sec) + priority * 1e6``.
+- Strict SJF ordering within each priority band using non-clamping hyperbolic
+  Aged-SJF (``aged_est = max(1.0, est_sec) / (1.0 + waited / half_life_sec)``)
+  plus bounded cross-priority anti-starvation (``max_wait_sec`` promotes starved
+  ``priority >= 1`` waiters into the ``priority == 0`` FIFO lane ahead of fresh
+  arrivals while preserving urgent ``priority < 0`` preemption).
+- CLI ``fast-gpu-queue`` delegates to ``fast-worker`` by default when installed
+  (opt out via ``FAST_WORKER_DELEGATE=0|false|no|off``), while failing soft to
+  standalone execution when nested inside an already-held GPU lock or when
+  ``fast_worker`` is unavailable.
 - Automatic reaping of crashed/dead tickets via ``os.kill(pid, 0)`` and per-ticket
   lock probes so stale PIDs can never wedge the queue.
-- Zero external dependencies (pure Python stdlib, zero MLX import).
+- Zero external dependencies (pure Python stdlib, zero MLX/torch/transformers import).
 
 CLI usage:
     fast-gpu-queue run --est-sec 120 --label "medium-2m" -- .venv/bin/python ...
@@ -22,12 +29,14 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -41,25 +50,53 @@ from typing import Any, Iterator, Sequence
 DEFAULT_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
 DEFAULT_QUEUE_ROOT = "/tmp/fast_lab_gpu_queue"
 DEFAULT_AGING_RATE = 0.5
+DEFAULT_HALF_LIFE_SEC = 600.0
+DEFAULT_MAX_WAIT_SEC = 1800.0
 DEFAULT_POLL_SEC = 0.25
 GPU_LOCK_HELD_PATH_ENV = "FAST_SILICON_GPU_LOCK_HELD_PATH"
+GPU_LOCK_HELD_ENV = "FAST_SILICON_GPU_LOCK_HELD"
+FAST_WORKER_DELEGATE_ENV = "FAST_WORKER_DELEGATE"
+_DELEGATE_OPT_OUT_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+_DELEGATE_FORCE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _M4_LOCK_HELD_ENV = "M4_GPU_LOCK_HELD"
 _SIGNAL_WAIT_TIMEOUT_SEC = 15.0
 _SIGNAL_KILL_TIMEOUT_SEC = 5.0
 
 
-def _is_lock_inherited(lock_path: str | Path) -> bool:
+def _is_lock_inherited(
+    lock_path: str | Path,
+    env: Mapping[str, str] | None = None,
+) -> bool:
     """Return True when an ancestor process already holds ``lock_path``."""
+    source = os.environ if env is None else env
     resolved = os.path.realpath(str(lock_path))
-    held_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV, "").strip()
+    held_path = source.get(GPU_LOCK_HELD_PATH_ENV, "").strip()
     if held_path and os.path.realpath(held_path) == resolved:
         return True
     if (
-        os.environ.get(_M4_LOCK_HELD_ENV) == "1"
+        (source.get(_M4_LOCK_HELD_ENV) == "1" or source.get(GPU_LOCK_HELD_ENV) == "1")
         and resolved == os.path.realpath(DEFAULT_LOCK_PATH)
     ):
         return True
     return False
+
+
+def _resolve_half_life_sec(
+    aging_rate: float = DEFAULT_AGING_RATE,
+    half_life_sec: float | None = None,
+) -> float | None:
+    """Resolve effective hyperbolic aging half-life in seconds (``None`` disables decay)."""
+    if half_life_sec is not None:
+        hl = float(half_life_sec)
+        if math.isinf(hl) and hl > 0.0:
+            return None
+        if not math.isfinite(hl):
+            return DEFAULT_HALF_LIFE_SEC
+        return max(1.0, hl)
+    rate = float(aging_rate)
+    if not math.isfinite(rate) or rate <= 0.0:
+        return None
+    return max(1.0, DEFAULT_HALF_LIFE_SEC * (DEFAULT_AGING_RATE / rate))
 
 
 def _pid_alive(pid: int) -> bool:
@@ -105,13 +142,75 @@ class QueueTicket:
     started_at: float | None = None
     path: Path | None = None
 
-    def effective_score(self, now: float, aging_rate: float = DEFAULT_AGING_RATE) -> float:
-        waited = max(0.0, now - self.enqueued_at)
-        aged_est = max(0.0, self.est_sec - max(0.0, aging_rate) * waited)
-        return float(self.priority) * 1_000_000.0 + aged_est
+    def aged_est(
+        self,
+        now: float,
+        aging_rate: float = DEFAULT_AGING_RATE,
+        *,
+        half_life_sec: float | None = None,
+    ) -> float:
+        """Non-clamping hyperbolic Aged-SJF estimate (strictly > 0.0 for all finite waits)."""
+        waited = max(0.0, float(now) - float(self.enqueued_at))
+        est_floor = max(1.0, float(self.est_sec))
+        hl = _resolve_half_life_sec(aging_rate=aging_rate, half_life_sec=half_life_sec)
+        if hl is None:
+            return est_floor
+        return est_floor / (1.0 + waited / hl)
 
-    def sort_key(self, now: float, aging_rate: float = DEFAULT_AGING_RATE) -> tuple[float, float, int, str]:
-        return (self.effective_score(now, aging_rate), self.enqueued_at, self.pid, self.ticket_id)
+    def is_starvation_promoted(
+        self,
+        now: float,
+        *,
+        max_wait_sec: float | None = DEFAULT_MAX_WAIT_SEC,
+    ) -> bool:
+        """Return True once wait time reaches the bounded anti-starvation threshold."""
+        if max_wait_sec is None:
+            return False
+        threshold = float(max_wait_sec)
+        if not math.isfinite(threshold) or threshold <= 0.0:
+            return False
+        waited = max(0.0, float(now) - float(self.enqueued_at))
+        return waited >= threshold
+
+    def effective_priority(
+        self,
+        now: float,
+        *,
+        max_wait_sec: float | None = DEFAULT_MAX_WAIT_SEC,
+    ) -> int:
+        """Return effective priority band; promotes starved ``priority >= 1`` jobs to ``0``."""
+        prio = int(self.priority)
+        if prio >= 1 and self.is_starvation_promoted(now, max_wait_sec=max_wait_sec):
+            return 0
+        return prio
+
+    def effective_score(
+        self,
+        now: float,
+        aging_rate: float = DEFAULT_AGING_RATE,
+        *,
+        half_life_sec: float | None = None,
+        max_wait_sec: float | None = DEFAULT_MAX_WAIT_SEC,
+    ) -> float:
+        """Hyperbolic Aged-SJF scalar score with bounded cross-priority promotion."""
+        eff_prio = self.effective_priority(now, max_wait_sec=max_wait_sec)
+        aged = self.aged_est(now, aging_rate=aging_rate, half_life_sec=half_life_sec)
+        return float(eff_prio) * 1_000_000.0 + aged
+
+    def sort_key(
+        self,
+        now: float,
+        aging_rate: float = DEFAULT_AGING_RATE,
+        *,
+        half_life_sec: float | None = None,
+        max_wait_sec: float | None = DEFAULT_MAX_WAIT_SEC,
+    ) -> tuple[int, int, float, float, int, str]:
+        """Total-order key: effective priority band, promoted FIFO tier, then hyperbolic SJF."""
+        eff_prio = self.effective_priority(now, max_wait_sec=max_wait_sec)
+        if self.is_starvation_promoted(now, max_wait_sec=max_wait_sec):
+            return (eff_prio, 0, float(self.enqueued_at), 0.0, self.pid, self.ticket_id)
+        aged = self.aged_est(now, aging_rate=aging_rate, half_life_sec=half_life_sec)
+        return (eff_prio, 1, aged, float(self.enqueued_at), self.pid, self.ticket_id)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -220,6 +319,8 @@ def list_tickets(
     *,
     queue_root: str | Path = DEFAULT_QUEUE_ROOT,
     aging_rate: float = DEFAULT_AGING_RATE,
+    half_life_sec: float | None = None,
+    max_wait_sec: float | None = DEFAULT_MAX_WAIT_SEC,
     reap: bool = True,
     now: float | None = None,
 ) -> tuple[list[QueueTicket], list[QueueTicket]]:
@@ -243,7 +344,14 @@ def list_tickets(
             running.append(t)
         else:
             queued.append(t)
-    queued.sort(key=lambda t: t.sort_key(ts, aging_rate))
+    queued.sort(
+        key=lambda t: t.sort_key(
+            ts,
+            aging_rate=aging_rate,
+            half_life_sec=half_life_sec,
+            max_wait_sec=max_wait_sec,
+        )
+    )
     running.sort(key=lambda t: (t.started_at or t.enqueued_at, t.pid))
     return running, queued
 
@@ -293,6 +401,8 @@ def gpu_queue_lock(
     lock_path: str | Path = DEFAULT_LOCK_PATH,
     queue_root: str | Path = DEFAULT_QUEUE_ROOT,
     aging_rate: float = DEFAULT_AGING_RATE,
+    half_life_sec: float | None = None,
+    max_wait_sec: float | None = DEFAULT_MAX_WAIT_SEC,
     poll_sec: float = DEFAULT_POLL_SEC,
     verbose: bool = False,
 ) -> Iterator[QueueTicket]:
@@ -326,9 +436,15 @@ def gpu_queue_lock(
                 flush=True,
             )
         prev_held_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV)
+        prev_held = os.environ.get(GPU_LOCK_HELD_ENV)
         prev_m4_held = os.environ.get(_M4_LOCK_HELD_ENV)
-        os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
-        if is_m4_default:
+        existing_held_path = prev_held_path.strip() if prev_held_path else ""
+        if not existing_held_path:
+            os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
+        os.environ[GPU_LOCK_HELD_ENV] = "1"
+        if is_m4_default and (
+            not existing_held_path or os.path.realpath(existing_held_path) == resolved_lock
+        ):
             os.environ[_M4_LOCK_HELD_ENV] = "1"
         try:
             yield inherited_ticket
@@ -337,11 +453,14 @@ def gpu_queue_lock(
                 os.environ.pop(GPU_LOCK_HELD_PATH_ENV, None)
             else:
                 os.environ[GPU_LOCK_HELD_PATH_ENV] = prev_held_path
-            if is_m4_default:
-                if prev_m4_held is None:
-                    os.environ.pop(_M4_LOCK_HELD_ENV, None)
-                else:
-                    os.environ[_M4_LOCK_HELD_ENV] = prev_m4_held
+            if prev_held is None:
+                os.environ.pop(GPU_LOCK_HELD_ENV, None)
+            else:
+                os.environ[GPU_LOCK_HELD_ENV] = prev_held
+            if prev_m4_held is None:
+                os.environ.pop(_M4_LOCK_HELD_ENV, None)
+            else:
+                os.environ[_M4_LOCK_HELD_ENV] = prev_m4_held
         return
 
     qdir = queue_dir_for_lock(lock_path, queue_root)
@@ -388,6 +507,8 @@ def gpu_queue_lock(
                     lock_path,
                     queue_root=queue_root,
                     aging_rate=aging_rate,
+                    half_life_sec=half_life_sec,
+                    max_wait_sec=max_wait_sec,
                     reap=True,
                     now=now,
                 )
@@ -441,9 +562,16 @@ def gpu_queue_lock(
             time.sleep(max(0.02, float(poll_sec)))
 
         prev_held_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV)
+        prev_held = os.environ.get(GPU_LOCK_HELD_ENV)
         prev_m4_held = os.environ.get(_M4_LOCK_HELD_ENV)
-        os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
-        if is_m4_default:
+        existing_held_path = prev_held_path.strip() if prev_held_path else ""
+        if not (prev_held == "1" and existing_held_path):
+            os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
+        os.environ[GPU_LOCK_HELD_ENV] = "1"
+        if is_m4_default and (
+            not (prev_held == "1" and existing_held_path)
+            or os.path.realpath(existing_held_path) == resolved_lock
+        ):
             os.environ[_M4_LOCK_HELD_ENV] = "1"
         try:
             yield ticket
@@ -452,11 +580,14 @@ def gpu_queue_lock(
                 os.environ.pop(GPU_LOCK_HELD_PATH_ENV, None)
             else:
                 os.environ[GPU_LOCK_HELD_PATH_ENV] = prev_held_path
-            if is_m4_default:
-                if prev_m4_held is None:
-                    os.environ.pop(_M4_LOCK_HELD_ENV, None)
-                else:
-                    os.environ[_M4_LOCK_HELD_ENV] = prev_m4_held
+            if prev_held is None:
+                os.environ.pop(GPU_LOCK_HELD_ENV, None)
+            else:
+                os.environ[GPU_LOCK_HELD_ENV] = prev_held
+            if prev_m4_held is None:
+                os.environ.pop(_M4_LOCK_HELD_ENV, None)
+            else:
+                os.environ[_M4_LOCK_HELD_ENV] = prev_m4_held
     finally:
         # Remove our ticket BEFORE releasing gpu_fd so the next shortest waiter
         # immediately sees running==[] when waking up.
@@ -477,14 +608,22 @@ def format_status(
     *,
     queue_root: str | Path = DEFAULT_QUEUE_ROOT,
     aging_rate: float = DEFAULT_AGING_RATE,
+    half_life_sec: float | None = None,
+    max_wait_sec: float | None = DEFAULT_MAX_WAIT_SEC,
     as_json: bool = False,
 ) -> str:
     """Format live queue state, SJF order, and approximate ETA predictions."""
     now = time.time()
+    resolved_half_life = _resolve_half_life_sec(
+        aging_rate=aging_rate,
+        half_life_sec=half_life_sec,
+    )
     running, queued = list_tickets(
         lock_path,
         queue_root=queue_root,
         aging_rate=aging_rate,
+        half_life_sec=half_life_sec,
+        max_wait_sec=max_wait_sec,
         reap=True,
         now=now,
     )
@@ -513,7 +652,14 @@ def format_status(
     queued_rows: list[dict[str, Any]] = []
     for idx, t in enumerate(queued, start=1):
         waited = max(0.0, now - t.enqueued_at)
-        eff = t.effective_score(now, aging_rate)
+        eff = t.effective_score(
+            now,
+            aging_rate=aging_rate,
+            half_life_sec=half_life_sec,
+            max_wait_sec=max_wait_sec,
+        )
+        eff_prio = t.effective_priority(now, max_wait_sec=max_wait_sec)
+        promoted = t.is_starvation_promoted(now, max_wait_sec=max_wait_sec)
         start_eta = cum_eta
         done_eta = cum_eta + t.est_sec
         cum_eta = done_eta
@@ -526,6 +672,8 @@ def format_status(
                 "waited_sec": round(waited, 1),
                 "sjf_score": round(eff, 1),
                 "priority": t.priority,
+                "effective_priority": eff_prio,
+                "starvation_promoted": promoted,
                 "est_start_in_sec": round(start_eta, 1),
                 "est_done_in_sec": round(done_eta, 1),
                 "cmd": t.cmd,
@@ -536,6 +684,8 @@ def format_status(
         "lock_path": str(lock_path),
         "queue_dir": str(queue_dir_for_lock(lock_path, queue_root)),
         "aging_rate": aging_rate,
+        "half_life_sec": resolved_half_life,
+        "max_wait_sec": max_wait_sec,
         "swap": swap,
         "running": running_rows,
         "queued_sjf": queued_rows,
@@ -592,6 +742,8 @@ def _run_subcommand(args: argparse.Namespace) -> int:
     prev_term = signal.signal(signal.SIGTERM, _on_sig)
     resolved_lock = os.path.realpath(str(args.lock_path))
     is_m4_default = resolved_lock == os.path.realpath(DEFAULT_LOCK_PATH)
+    raw_max_wait = getattr(args, "max_wait_sec", None)
+    effective_max_wait = DEFAULT_MAX_WAIT_SEC if raw_max_wait is None else raw_max_wait
     try:
         with gpu_queue_lock(
             est_sec=args.est_sec,
@@ -601,14 +753,22 @@ def _run_subcommand(args: argparse.Namespace) -> int:
             lock_path=args.lock_path,
             queue_root=args.queue_root,
             aging_rate=args.aging_rate,
+            half_life_sec=getattr(args, "half_life_sec", None),
+            max_wait_sec=effective_max_wait,
             poll_sec=args.poll_sec,
             verbose=not args.quiet,
         ):
             child: subprocess.Popen[bytes] | None = None
             try:
                 child_env = dict(os.environ)
-                child_env[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
-                if is_m4_default:
+                child_env[GPU_LOCK_HELD_ENV] = "1"
+                existing_held_path = child_env.get(GPU_LOCK_HELD_PATH_ENV, "").strip()
+                if not existing_held_path:
+                    child_env[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
+                if is_m4_default and (
+                    not existing_held_path
+                    or os.path.realpath(existing_held_path) == resolved_lock
+                ):
                     child_env[_M4_LOCK_HELD_ENV] = "1"
                 child = subprocess.Popen(cmd, env=child_env)
                 return int(child.wait())
@@ -641,6 +801,166 @@ def _run_subcommand(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGTERM, prev_term)
 
 
+def _delegate_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True unless ``FAST_WORKER_DELEGATE`` is explicitly opted out."""
+    source = os.environ if env is None else env
+    raw = source.get(FAST_WORKER_DELEGATE_ENV)
+    if raw is None:
+        return True
+    val = raw.strip().lower()
+    if not val:
+        return True
+    return val not in _DELEGATE_OPT_OUT_VALUES
+
+
+def _delegate_explicitly_forced(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``FAST_WORKER_DELEGATE`` was explicitly forced on."""
+    source = os.environ if env is None else env
+    raw = source.get(FAST_WORKER_DELEGATE_ENV)
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in _DELEGATE_FORCE_VALUES
+
+
+def _should_delegate_to_fast_worker(
+    ns: argparse.Namespace,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str | None]:
+    """Evaluate CLI delegation policy and return ``(should_delegate, optional_notice)``."""
+    source = os.environ if env is None else env
+    if not _delegate_enabled(source):
+        return False, None
+    if ns.subcommand not in ("run", "status"):
+        return False, None
+
+    # Guard 1: If an ancestor (including fast-worker itself on M4 or M5!) already holds a GPU lock,
+    # execute via the local inherited fast path to avoid self-deadlock / re-submission loops.
+    if ns.subcommand == "run" and (
+        _is_lock_inherited(ns.lock_path, env=source)
+        or source.get(GPU_LOCK_HELD_ENV) == "1"
+    ):
+        return False, None
+
+    # Guard 2: Do not silently hijack an explicit non-default --lock-path (e.g. isolated test lock
+    # or M5 lock) unless the caller explicitly targeted a fast-worker coordinator/state dir.
+    resolved_lock = os.path.realpath(str(ns.lock_path))
+    default_lock = os.path.realpath(DEFAULT_LOCK_PATH)
+    explicit_fw_target = bool(
+        source.get("FAST_WORKER_URL", "").strip()
+        or source.get("FAST_WORKER_STATE_DIR", "").strip()
+    )
+    if resolved_lock != default_lock and not explicit_fw_target:
+        return (
+            False,
+            f"[gpu-queue] fast-worker delegation skipped for custom --lock-path={ns.lock_path}; "
+            "set FAST_WORKER_URL or FAST_WORKER_STATE_DIR to delegate custom locks.",
+        )
+
+    return True, None
+
+
+def _maybe_delegate_to_fast_worker(ns: argparse.Namespace) -> int | None:
+    """Default-on CLI bridge to ``fast-worker`` (opt out with ``FAST_WORKER_DELEGATE=0``).
+
+    Returns an integer exit code when delegated, or ``None`` to fall through to
+    standalone ``fast_shared.gpu_queue`` execution.
+    """
+    should_delegate, skip_notice = _should_delegate_to_fast_worker(ns)
+    if not should_delegate:
+        if skip_notice and not getattr(ns, "quiet", False):
+            print(skip_notice, file=sys.stderr, flush=True)
+        return None
+
+    try:
+        from fast_worker.cli import main as fw_main
+    except ImportError:
+        if not getattr(ns, "quiet", False):
+            print(
+                "[gpu-queue] fast-worker delegation active but fast_worker is not installed; "
+                "falling back to standalone fast-gpu-queue.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return None
+
+    if ns.subcommand == "status":
+        if not _delegate_explicitly_forced():
+            try:
+                from fast_worker.client import connect_or_autostart
+                from fast_worker.protocol import FastWorkerError
+            except ImportError:
+                return None
+            try:
+                client = connect_or_autostart(auto_start=False)
+                if client is None:
+                    return None
+                health_fn = getattr(client, "health", None)
+                if callable(health_fn):
+                    health_fn()
+            except (FastWorkerError, OSError):
+                return None
+        fw_argv = ["status"]
+        if getattr(ns, "json", False):
+            fw_argv.append("--json")
+        return int(fw_main(fw_argv))
+
+    cmd: list[str] = list(ns.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("Error: missing command after '--'", file=sys.stderr)
+        return 2
+
+    explicit_url = os.environ.get("FAST_WORKER_URL", "").strip()
+    if not explicit_url:
+        try:
+            from fast_worker.client import connect_or_autostart
+            from fast_worker.protocol import FastWorkerError
+        except ImportError:
+            if not getattr(ns, "quiet", False):
+                print(
+                    "[gpu-queue] fast-worker delegation active but fast_worker.client is unavailable; "
+                    "falling back to standalone fast-gpu-queue.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return None
+        try:
+            client = connect_or_autostart(auto_start=True)
+            if client is None:
+                raise OSError("local fast-worker coordinator did not start")
+        except (FastWorkerError, OSError) as exc:
+            if not getattr(ns, "quiet", False):
+                print(
+                    f"[gpu-queue] fast-worker coordinator unavailable ({exc}); "
+                    "falling back to standalone fast-gpu-queue.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return None
+
+    fw_argv = [
+        "run",
+        "--profile",
+        "gpu",
+        "--est-sec",
+        str(ns.est_sec),
+        "--priority",
+        str(ns.priority),
+        "--env",
+        f"{FAST_WORKER_DELEGATE_ENV}=0",
+    ]
+    if getattr(ns, "max_wait_sec", None) is not None:
+        fw_argv.extend(["--max-wait-sec", str(ns.max_wait_sec)])
+    if ns.label:
+        fw_argv.append(f"--label={ns.label}")
+    if ns.quiet:
+        fw_argv.append("--quiet")
+    fw_argv.append("--")
+    fw_argv.extend(cmd)
+    return int(fw_main(fw_argv))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="fast-gpu-queue",
@@ -655,6 +975,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--lock-path", type=str, default=DEFAULT_LOCK_PATH)
     p_run.add_argument("--queue-root", type=str, default=DEFAULT_QUEUE_ROOT)
     p_run.add_argument("--aging-rate", type=float, default=DEFAULT_AGING_RATE)
+    p_run.add_argument("--half-life-sec", type=float, default=None)
+    p_run.add_argument("--max-wait-sec", type=float, default=None)
     p_run.add_argument("--poll-sec", type=float, default=DEFAULT_POLL_SEC)
     p_run.add_argument("--quiet", action="store_true", default=False)
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to run (prefix with --).")
@@ -663,6 +985,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_stat.add_argument("--lock-path", type=str, default=DEFAULT_LOCK_PATH)
     p_stat.add_argument("--queue-root", type=str, default=DEFAULT_QUEUE_ROOT)
     p_stat.add_argument("--aging-rate", type=float, default=DEFAULT_AGING_RATE)
+    p_stat.add_argument("--half-life-sec", type=float, default=None)
+    p_stat.add_argument("--max-wait-sec", type=float, default=DEFAULT_MAX_WAIT_SEC)
     p_stat.add_argument("--json", action="store_true", default=False)
 
     p_reap = sub.add_parser("reap", help="Reap stale tickets from dead processes.")
@@ -670,10 +994,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_reap.add_argument("--queue-root", type=str, default=DEFAULT_QUEUE_ROOT)
 
     ns = parser.parse_args(argv)
+    delegated_rc = _maybe_delegate_to_fast_worker(ns)
+    if delegated_rc is not None:
+        return delegated_rc
     if ns.subcommand == "run":
         return _run_subcommand(ns)
     if ns.subcommand == "status":
-        print(format_status(ns.lock_path, queue_root=ns.queue_root, aging_rate=ns.aging_rate, as_json=ns.json))
+        print(
+            format_status(
+                ns.lock_path,
+                queue_root=ns.queue_root,
+                aging_rate=ns.aging_rate,
+                half_life_sec=ns.half_life_sec,
+                max_wait_sec=ns.max_wait_sec,
+                as_json=ns.json,
+            )
+        )
         return 0
     if ns.subcommand == "reap":
         reaped = reap_stale_tickets(ns.lock_path, queue_root=ns.queue_root)

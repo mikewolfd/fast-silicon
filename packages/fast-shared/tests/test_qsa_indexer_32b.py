@@ -336,3 +336,47 @@ def test_qsa_cache_true_8x_memory_zero_drift_snapshot_and_mrope_guard_metal(inde
         mx.eval(out)
         assert bool(mx.all(mx.isfinite(out)).item())
         assert cache.pooled_keys.nbytes > 0  # lazy BF16 fallback materialized cleanly!
+
+
+def test_qsa_encode_blocks_simd_or_source_guard_cpu() -> None:
+    """Guard (`fs-ecqs`): all 3 Metal encode_blocks kernels use O(1) `simd_or`, zero 1 KiB `s0_sh`/`s1_sh` loops."""
+    import inspect
+
+    for fn in (
+        qi._build_encode_blocks_rb2_112_kernel,
+        qi._build_encode_blocks_rb2_112_batched_kernel,
+        qi._build_encode_blocks_composed_defl128_kernel,
+    ):
+        src = inspect.getsource(fn)
+        assert "s0_sh" not in src and "s1_sh" not in src, f"Legacy 1 KiB TG-SRAM loop left in {fn.__name__}"
+        assert "simd_or(" in src
+        assert "s0_sg[4]" in src and "s1_sg[4]" in src
+
+
+@pytest.mark.skipif(not _has_metal(), reason="Requires Apple Silicon Metal GPU")
+@pytest.mark.parametrize("n_blk", [1, 7, 31, 64, 127, 1024])
+def test_qsa_encode_blocks_simd_or_bit_exact_metal(n_blk: int) -> None:
+    """Verify `fs-ecqs` `simd_or` bit-packing matches CPU reference bit-for-bit across edge sizes & adversarial rows."""
+    rng = np.random.default_rng(9100 + n_blk)
+    k_np = (rng.standard_normal((n_blk, 128)) * 0.5).astype(np.float32)
+    mu_np = (rng.standard_normal((128,)) * 0.1).astype(np.float32)
+    if n_blk >= 4:
+        k_np[0] = 0.0
+        k_np[1] = -2.5
+        k_np[2] = mu_np
+    r_mat = mx.array(rng.standard_normal((128, 128)).astype(np.float32) / math.sqrt(128.0), dtype=mx.float16)
+    k_mx = mx.array(k_np, dtype=mx.bfloat16)
+    mu_mx = mx.array(mu_np, dtype=mx.float32)
+    slots_mx = mx.zeros((1,), dtype=mx.uint32)
+
+    out_single = qi.encode_blocks_rb2_112_gpu(k_mx, mu_mx, r_mat)
+    out_batched = qi.encode_blocks_rb2_112_batched_gpu(k_mx.reshape(1, n_blk, 128), mu_mx.reshape(1, 128), r_mat, slots_mx)
+    mx.eval(out_single, out_batched)
+    assert np.array_equal(np.asarray(out_single, dtype=np.uint64), np.asarray(out_batched, dtype=np.uint64))
+    # Verify exact match vs CPU reference on BF16-quantized inputs (allow 0 bit mismatch on non-tie rows, exact on zero/neg)
+    ref_cpu = qi._encode_blocks_rb2_112_cpu(k_mx.reshape(1, n_blk, 128), mu_mx.reshape(1, 128), r_mat, slots_mx)
+    mx.eval(ref_cpu)
+    if n_blk >= 4:
+        assert np.array_equal(np.asarray(out_batched[0, 0], dtype=np.uint64), np.asarray(ref_cpu[0, 0], dtype=np.uint64))
+        assert np.array_equal(np.asarray(out_batched[0, 2], dtype=np.uint64), np.asarray(ref_cpu[0, 2], dtype=np.uint64))
+

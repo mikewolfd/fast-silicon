@@ -22,6 +22,7 @@ import numpy as np
 
 from fast_shared.chunked_head import project_candidate_head_rows
 from fast_shared.cold_head import ColdLMHead, _TILE_ROWS as _COLD_LM_HEAD_TILE_ROWS
+from fast_shared.exact_linear_kernels import multi_row_gemv_exact_bf16, multi_row_qmv_exact_bf16
 from fast_shared.kv_quant import (
     KVMode,
     QuantizedKVCache,
@@ -242,6 +243,7 @@ def _use_gdn_metal_override() -> bool | None:
 
 
 _GDN_EXACT_ORDER: ContextVar[bool | None] = ContextVar("fast_qwen3_gdn_exact_order", default=None)
+_EXACT_VERIFY_MODE: ContextVar[bool] = ContextVar("fast_qwen3_exact_verify_mode", default=False)
 _GDN_EXACT_AUTO_MAX_T: int = 16
 
 
@@ -285,6 +287,153 @@ def exact_gdn_order(enabled: bool = True) -> Iterator[None]:
         yield
     finally:
         _GDN_EXACT_ORDER.reset(token)
+
+
+@contextmanager
+def exact_verify_context(enabled: bool = True) -> Iterator[None]:
+    """Enable 0.0-ULP `B=1` multi-token verify (`multi_row_qmv_exact_bf16` + `exact_gdn_order(True)` + singleton SDPA)."""
+    tok_v = _EXACT_VERIFY_MODE.set(bool(enabled))
+    tok_g = _GDN_EXACT_ORDER.set(True) if enabled else None
+    try:
+        yield
+    finally:
+        if tok_g is not None:
+            _GDN_EXACT_ORDER.reset(tok_g)
+        _EXACT_VERIFY_MODE.reset(tok_v)
+
+
+def should_use_apple10_force_fused_sdpa(
+    use_apple10_force_fused: bool,
+    q: mx.array,
+    k: mx.array,
+) -> bool:
+    """Gate Apple10 D=256 `force_fused=True` SDPA strictly to GPU calls with `q_len * gqa <= 32`."""
+    if not use_apple10_force_fused or int(q.shape[-1]) != 256:
+        return False
+    dev = mx.default_device()
+    if getattr(dev, "type", dev) != mx.DeviceType.gpu:
+        return False
+    h_q = int(q.shape[1])
+    h_kv = max(1, int(k.shape[1]))
+    gqa = max(1, h_q // h_kv)
+    return (int(q.shape[2]) * gqa) <= 32
+
+
+def _exact_verify_linear(mod: Any, x: mx.array) -> mx.array:
+    """Project `x` with single-row MLX rounding (`multi_row_qmv_exact_bf16` / `multi_row_gemv_exact_bf16`)."""
+    raw_mod = (
+        mod.linear
+        if (hasattr(mod, "linear") and isinstance(mod.linear, (nn.QuantizedLinear, nn.Linear)))
+        else mod
+    )
+    orig_shape = x.shape
+    in_d = int(orig_shape[-1])
+    n_rows = int(x.size // in_d) if in_d > 0 else 0
+    if n_rows <= 1:
+        return mod(x)
+    x_3d = x if x.ndim == 3 else x.reshape(1, n_rows, in_d)
+    result: mx.array | None = None
+    if isinstance(raw_mod, nn.QuantizedLinear):
+        biases = getattr(raw_mod, "biases", None)
+        if raw_mod.mode == "affine" and biases is not None and 2 <= n_rows <= 16:
+            result = multi_row_qmv_exact_bf16(
+                x_3d,
+                raw_mod.weight,
+                raw_mod.scales,
+                biases,
+                group_size=int(raw_mod.group_size),
+                bits=int(raw_mod.bits),
+            )
+    elif isinstance(raw_mod, nn.Linear):
+        if 2 <= n_rows <= 16:
+            result = multi_row_gemv_exact_bf16(x_3d, raw_mod.weight)
+    if result is not None:
+        bias = getattr(raw_mod, "bias", None)
+        if bias is not None:
+            result = result + bias
+        return result.reshape(*orig_shape[:-1], int(result.shape[-1]))
+    flat = x.reshape(n_rows, 1, in_d)
+    pieces = [raw_mod(flat[j : j + 1]) for j in range(n_rows)]
+    return mx.concatenate(pieces, axis=0).reshape(*orig_shape[:-1], int(pieces[0].shape[-1]))
+
+
+def _apply_maybe_exact_linear(mod: Any, x: mx.array) -> mx.array:
+    if _EXACT_VERIFY_MODE.get() and x.ndim == 3 and int(x.shape[0]) == 1 and 2 <= int(x.shape[1]) <= 16:
+        return _exact_verify_linear(mod, x)
+    return mod(x)
+
+
+def _apply_maybe_exact_group(group: Any, x: mx.array) -> dict[str, mx.array]:
+    if _EXACT_VERIFY_MODE.get() and x.ndim == 3 and int(x.shape[0]) == 1 and 2 <= int(x.shape[1]) <= 16:
+        inner = (
+            group.group
+            if (hasattr(group, "group") and isinstance(group.group, SpecBucketedLinearGroup))
+            else group
+        )
+        if isinstance(inner, SpecBucketedLinearGroup):
+            return inner(x, project_fn=_exact_verify_linear)
+    return group(x)
+
+
+def _exact_verify_embedding_as_linear(
+    emb: Any,
+    h: mx.array,
+    *,
+    full_vocab: bool = False,
+) -> mx.array:
+    """Project `h` `[1, 2..16, D]` through tied `Embedding`/`QuantizedEmbedding`/`PermutedTiedEmbedding` at 0.0 ULP."""
+    n_rows = int(h.shape[1])
+    result: mx.array | None = None
+    if isinstance(emb, PermutedTiedEmbedding):
+        use_slice = emb.use_leading_slice and not full_vocab
+        if use_slice and emb.has_lead_override:
+            if emb.lead_mode == "affine" and emb.lb is not None:
+                result = multi_row_qmv_exact_bf16(
+                    h,
+                    emb.lw,
+                    emb.ls,
+                    emb.lb,
+                    group_size=int(emb.lead_group_size),
+                    bits=int(emb.lead_bits),
+                )
+        elif emb.is_quantized:
+            b_src = emb.b_lead if use_slice else emb.biases
+            if emb.mode == "affine" and b_src is not None:
+                result = multi_row_qmv_exact_bf16(
+                    h,
+                    emb.w_lead if use_slice else emb.weight,
+                    emb.s_lead if use_slice else emb.scales,
+                    b_src,
+                    group_size=int(emb.group_size),
+                    bits=int(emb.bits),
+                )
+        else:
+            w_src = emb.w_lead if use_slice else emb.weight
+            result = multi_row_gemv_exact_bf16(h, w_src)
+        if result is not None:
+            return result
+        return mx.concatenate([emb.as_linear(h[:, j : j + 1, :], full_vocab=full_vocab) for j in range(n_rows)], axis=1)
+
+    if isinstance(emb, nn.QuantizedEmbedding):
+        biases = getattr(emb, "biases", None)
+        if emb.mode == "affine" and biases is not None:
+            result = multi_row_qmv_exact_bf16(
+                h,
+                emb.weight,
+                emb.scales,
+                biases,
+                group_size=int(emb.group_size),
+                bits=int(emb.bits),
+            )
+            if result is not None:
+                return result
+        return mx.concatenate([emb.as_linear(h[:, j : j + 1, :]) for j in range(n_rows)], axis=1)
+
+    result = multi_row_gemv_exact_bf16(h, emb.weight)
+    if result is not None:
+        return result
+    w_t = emb.weight.T
+    return mx.concatenate([mx.matmul(h[:, j : j + 1, :], w_t) for j in range(n_rows)], axis=1)
 
 
 def _resolve_gdn_exact_order(exact_order: bool | None) -> bool | None:
@@ -1037,7 +1186,30 @@ class GrowingKVCache:
     ) -> mx.array:
         """Write `(k, v)` and execute `fused_quantized_sdpa` (`q8`/`q4_quarot`), quantized 4D gather, or `BF16` Flash SDPA."""
         s_len = int(q.shape[2])
+        exact_singleton = bool(
+            _EXACT_VERIFY_MODE.get()
+            and s_len > 1
+            and int(q.shape[0]) == 1
+            and mask in (None, "causal")
+        )
         if self._qcache is not None:
+            if exact_singleton:
+                q_outs: list[mx.array] = []
+                for j in range(s_len):
+                    q_outs.append(
+                        self.attend(
+                            q[:, :, j : j + 1, :],
+                            k[:, :, j : j + 1, :],
+                            v[:, :, j : j + 1, :],
+                            scale=scale,
+                            mask="causal",
+                            use_apple10_force_fused=use_apple10_force_fused,
+                            allow_kv_sketch=allow_kv_sketch,
+                            q_sketch=(q_sketch[:, :, j : j + 1, :] if q_sketch is not None else None),
+                            k_sketch=(k_sketch[:, :, j : j + 1, :] if k_sketch is not None else None),
+                        )
+                    )
+                return mx.concatenate(q_outs, axis=2)
             q_sk = q if q_sketch is None else q_sketch
             k_sk = k if k_sketch is None else k_sketch
             q_cal = (
@@ -1110,9 +1282,49 @@ class GrowingKVCache:
                 v,
                 scale=scale,
                 mask=mask,
-                use_apple10_force_fused=use_apple10_force_fused,
+                use_apple10_force_fused=should_use_apple10_force_fused_sdpa(
+                    use_apple10_force_fused, q, k
+                ),
                 valid_lengths=valid_lengths,
             )
+        if exact_singleton:
+            if allow_kv_sketch and self.kv_sketch_k is not None:
+                s_outs: list[mx.array] = []
+                for j in range(s_len):
+                    s_outs.append(
+                        self.attend(
+                            q[:, :, j : j + 1, :],
+                            k[:, :, j : j + 1, :],
+                            v[:, :, j : j + 1, :],
+                            scale=scale,
+                            mask="causal",
+                            use_apple10_force_fused=use_apple10_force_fused,
+                            allow_kv_sketch=allow_kv_sketch,
+                        )
+                    )
+                return mx.concatenate(s_outs, axis=2)
+            k_all, v_all = self.update_and_fetch(k, v, q_prefill=None)
+            prev_off = self._offset - s_len
+            eff_ff_single = should_use_apple10_force_fused_sdpa(
+                use_apple10_force_fused, q[:, :, :1, :], k_all
+            )
+            step_outs: list[mx.array] = []
+            for j in range(s_len):
+                end_j = prev_off + j + 1
+                qj = q[:, :, j : j + 1, :]
+                kj = k_all[:, :, :end_j, :]
+                vj = v_all[:, :, :end_j, :]
+                if eff_ff_single:
+                    step_outs.append(
+                        mx.fast.scaled_dot_product_attention(
+                            qj, kj, vj, scale=scale, mask=None, force_fused=True
+                        )
+                    )
+                else:
+                    step_outs.append(
+                        mx.fast.scaled_dot_product_attention(qj, kj, vj, scale=scale, mask=None)
+                    )
+            return mx.concatenate(step_outs, axis=2)
         q_cal = (
             q
             if (
@@ -1226,7 +1438,7 @@ class GrowingKVCache:
                 )
                 return out_2d[None, :, None, :]
         eff_mask: str | mx.array | None = None if (s_len == 1 and mask == "causal") else mask
-        if use_apple10_force_fused and int(q.shape[-1]) == 256:
+        if should_use_apple10_force_fused_sdpa(use_apple10_force_fused, q, k_all):
             return mx.fast.scaled_dot_product_attention(
                 q, k_all, v_all, scale=scale, mask=eff_mask, force_fused=True
             )
@@ -1727,9 +1939,9 @@ class SwiGLUMLP(nn.Module):
             self._down_lora = None
 
     def __call__(self, x: mx.array) -> mx.array:
-        gu = self.gate_up(x)
+        gu = _apply_maybe_exact_group(self.gate_up, x)
         mid = fused_swiglu(gu["gate"], gu["up"])
-        out = self.down_proj(mid)
+        out = _apply_maybe_exact_linear(self.down_proj, mid)
         if self._down_lora is not None:
             la_t, lb_t, sc = self._down_lora
             delta = (mx.matmul(mx.matmul(mid.astype(mx.bfloat16), la_t), lb_t) * sc).astype(out.dtype)
@@ -2054,7 +2266,7 @@ class GatedDeltaLayer(nn.Module):
         if (eff_exact is True) and tree_parent_ids is not None:
             raise ValueError("GatedDeltaLayer tree_parent_ids requires exact_order=False")
 
-        ins = self.in_group(x)
+        ins = _apply_maybe_exact_group(self.in_group, x)
         qkv = ins["qkv"]
         z = ins["z"].reshape(b_sz, s_len, self.num_v_heads, self.head_v_dim)
         b_gate = ins["b"]
@@ -2173,7 +2385,7 @@ class GatedDeltaLayer(nn.Module):
                 cache._store_rec_output(new_rec)
 
         normed = self.norm(y, z).reshape(b_sz, s_len, self.value_dim)
-        res = self.out_proj(normed)
+        res = _apply_maybe_exact_linear(self.out_proj, normed)
         if self._out_lora is not None:
             la_t, lb_t, sc = self._out_lora
             delta = (mx.matmul(mx.matmul(normed.astype(mx.bfloat16), la_t), lb_t) * sc).astype(res.dtype)
@@ -2288,7 +2500,7 @@ class FullAttentionLayer(nn.Module):
         valid_lengths: mx.array | None = None,
     ) -> mx.array:
         b_sz, s_len, _ = x.shape
-        parts = self.qkvg_group(x)
+        parts = _apply_maybe_exact_group(self.qkvg_group, x)
         q = self.q_norm(parts["q"].reshape(b_sz, s_len, self.num_q_heads, self.head_dim)).transpose(0, 2, 1, 3)
         k = self.k_norm(parts["k"].reshape(b_sz, s_len, self.num_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
         v = parts["v"].reshape(b_sz, s_len, self.num_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
@@ -2352,7 +2564,7 @@ class FullAttentionLayer(nn.Module):
 
         attn_flat = attn_out.transpose(0, 2, 1, 3).reshape(b_sz, s_len, self.q_dim)
         gated = fused_sigmoid_attn_gate(attn_flat, gate)
-        res = self.o_proj(gated)
+        res = _apply_maybe_exact_linear(self.o_proj, gated)
         if self._o_lora is not None:
             la_t, lb_t, sc = self._o_lora
             delta = (mx.matmul(mx.matmul(gated.astype(mx.bfloat16), la_t), lb_t) * sc).astype(res.dtype)
@@ -2612,6 +2824,8 @@ def _project_cold_lm_head(cold: ColdLMHead, h: mx.array) -> mx.array:
             tile.bias = tile.bias.astype(mx.bfloat16)
         if n_rows == 1:
             y = tile.exact_row(h_2d[0]).reshape(1, -1)
+        elif _EXACT_VERIFY_MODE.get() and n_rows <= 16:
+            y = mx.concatenate([tile.exact_row(h_2d[r]).reshape(1, -1) for r in range(n_rows)], axis=0)
         else:
             y = tile(h_2d)
         mx.eval(y)  # guard: allow-eval
@@ -2954,6 +3168,7 @@ class FastQwen3Model(nn.Module):
         rope_trig: tuple[mx.array, mx.array] | None = None,
         rope_offset_delta: int = 0,
         exact_order: bool | None = None,
+        keep_from_col: int = 0,
     ) -> mx.array:
         if inputs_embeds is not None:
             h = inputs_embeds
@@ -2985,6 +3200,14 @@ class FastQwen3Model(nn.Module):
                     rope_offset_delta=rope_offset_delta,
                     exact_order=exact_order,
                 )
+        kfc = int(keep_from_col)
+        if kfc < 0:
+            raise ValueError(f"keep_from_col must be >= 0, got {kfc}")
+        if kfc > 0:
+            s_len = int(h.shape[1])
+            if kfc >= s_len:
+                raise ValueError(f"Expected 0 <= keep_from_col < seq_len ({s_len}), got {kfc}")
+            h = h[:, kfc:, :]
         return self.norm(h)
 
     @property
@@ -3020,19 +3243,28 @@ class FastQwen3Model(nn.Module):
         )
 
     def project_logits(self, h: mx.array, *, full_vocab: bool = False) -> mx.array:
+        exact_multi = bool(
+            _EXACT_VERIFY_MODE.get() and h.ndim == 3 and int(h.shape[0]) == 1 and 2 <= int(h.shape[1]) <= 16
+        )
         if isinstance(self.embed_tokens, PermutedTiedEmbedding) and self.lm_head is None and not (full_vocab and self._cold_lm_head is not None):
+            if exact_multi:
+                return _exact_verify_embedding_as_linear(self.embed_tokens, h, full_vocab=full_vocab)
             return self.embed_tokens.as_linear(h, full_vocab=full_vocab)
         if full_vocab:
             if self._cold_lm_head is not None:
                 if isinstance(self._cold_lm_head, ColdLMHead):
                     return _project_cold_lm_head(self._cold_lm_head, h)
-                return self._cold_lm_head(h)
+                return _apply_maybe_exact_linear(self._cold_lm_head, h)
             if self.cfg.tie_word_embeddings:
+                if exact_multi:
+                    return _exact_verify_embedding_as_linear(self.embed_tokens, h, full_vocab=True)
                 if isinstance(self.embed_tokens, nn.QuantizedEmbedding):
                     return self.embed_tokens.as_linear(h)
                 return mx.matmul(h, self.embed_tokens.weight.T)
         if self.lm_head is not None:
-            return self.lm_head(h)
+            return _apply_maybe_exact_linear(self.lm_head, h)
+        if exact_multi:
+            return _exact_verify_embedding_as_linear(self.embed_tokens, h, full_vocab=False)
         if isinstance(self.embed_tokens, nn.QuantizedEmbedding):
             return self.embed_tokens.as_linear(h)
         return mx.matmul(h, self.embed_tokens.weight.T)
@@ -3103,6 +3335,7 @@ class FastQwen3Model(nn.Module):
         rope_trig: tuple[mx.array, mx.array] | None = None,
         rope_offset_delta: int = 0,
         exact_order: bool | None = None,
+        keep_from_col: int = 0,
     ) -> mx.array:
         h = self.forward_hidden(
             input_ids,
@@ -3114,6 +3347,7 @@ class FastQwen3Model(nn.Module):
             rope_trig=rope_trig,
             rope_offset_delta=rope_offset_delta,
             exact_order=exact_order,
+            keep_from_col=keep_from_col,
         )
         return self.project_logits(h)
 

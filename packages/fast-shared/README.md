@@ -86,7 +86,13 @@ For per-package benchmark tables across all 8 model packages, see the [`fast-sil
 
 ## Optimizer skill plugin & tests
 
-`fast-shared` ships [`skills/apple-silicon-ml-optimizer/`](skills/apple-silicon-ml-optimizer/SKILL.md) alongside a [12,032-entry M4/M5 capability matrix](skills/apple-silicon-ml-optimizer/references/m4-m5-capability-matrix.md) and [Vision, Multimodal Embeddings & OCR Playbook](skills/apple-silicon-ml-optimizer/references/vision-and-ocr-playbook.md):
+`fast-shared` ships three canonical skills under `skills/` (also linked at the repo root under `.agents/skills/` for automatic workspace discovery):
+
+- [`skills/apple-silicon-ml-optimizer/`](skills/apple-silicon-ml-optimizer/SKILL.md) — Apple Silicon M4/M5 optimization playbook, [12,032-entry M4/M5 capability matrix](skills/apple-silicon-ml-optimizer/references/m4-m5-capability-matrix.md), [Vision, Multimodal Embeddings & OCR Playbook](skills/apple-silicon-ml-optimizer/references/vision-and-ocr-playbook.md), and dead-ends registry.
+- [`skills/frontier-ml-architect/`](skills/frontier-ml-architect/SKILL.md) — Frontier ML model architecture, quantization, KV compression, and post-training workflow.
+- [`skills/frontier-math-prover/`](skills/frontier-math-prover/SKILL.md) — Lean 4 and C interval-arithmetic formal proving and verification workflow.
+
+For multi-machine or hardware-aware GPU/CPU/ANE job queuing, pair `fast-shared` with [`fast-worker`](../fast-worker/README.md) (legacy `fast-gpu-queue` CLI callers can opt in via `FAST_WORKER_DELEGATE=1`):
 
 ```bash
 claude --plugin-dir ./packages/fast-shared

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fast-worker"
+version = "0.1.0"
+description = "Zero-dependency hardware-aware multi-machine job queue for Apple Silicon and Linux"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+fast-worker = "fast_worker.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

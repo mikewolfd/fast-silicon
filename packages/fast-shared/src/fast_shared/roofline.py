@@ -12,6 +12,7 @@ import struct
 import time
 from typing import Any
 
+from .agx_telemetry import AgxTelemetryWindow, gpu_dvfs_prewarm, warm_agx_telemetry
 from .bench import wired_limit
 from .hw_check import (
     default_roofline_ceilings,
@@ -534,9 +535,10 @@ def _bench_ms(fn: Any, *, warmup: int = 5, iters: int = 20) -> float:
 def _bench_pipe_ms(fn: Any, *, warmup: int = 5, iters: int = 25) -> float:
     import mlx.core as mx
 
-    for _ in range(warmup):
-        mx.eval(fn())
-    mx.synchronize()
+    if warmup > 0:
+        warm_outs = [fn() for _ in range(warmup)]
+        mx.eval(*warm_outs)
+        mx.synchronize()
     t0 = time.perf_counter()
     outs = [fn() for _ in range(iters)]
     mx.eval(*outs)
@@ -662,11 +664,26 @@ op.run(mA, mB, mC);
     )
 
 
-def measure_gemm_ceilings(ms: list[int], k_dim: int = 2048, n_dim: int = 8192) -> dict[str, Any]:
-    """Measure MLX `matmul`/`quantized_matmul` and OS-gated Metal 4 `MPP::matmul2d` TFLOPS across M."""
+def measure_gemm_ceilings(
+    ms: list[int],
+    k_dim: int = 2048,
+    n_dim: int = 8192,
+    *,
+    dvfs_prewarm_ms: float = 15.0,
+    collect_agx_telemetry: bool = True,
+) -> dict[str, Any]:
+    """Measure MLX `matmul`/`quantized_matmul` and OS-gated Metal 4 `MPP::matmul2d` TFLOPS across M.
+
+    Applies a sustained ``>= 15 ms`` GPU DVFS pre-warm before small ``M <= 32`` ceilings (escaping
+    idle P3 collapse) and records zero-sudo ``GPUPH`` active MHz + ``GPU_CLTM`` clamp telemetry.
+    """
     import mlx.core as mx
 
     host = probe_host_hardware()
+    if collect_agx_telemetry:
+        warm_agx_telemetry()
+
+    eff_prewarm_ms = max(0.0, float(dvfs_prewarm_ms))
     mpp_fp = None
     mpp_bf = None
     mpp_fp_status = "skipped (requires macOS >= 26.0 Metal 4)"
@@ -692,18 +709,30 @@ def measure_gemm_ceilings(ms: list[int], k_dim: int = 2048, n_dim: int = 8192) -
     w_fp = w_f32.astype(mx.float16)
     wq8, sc8, bi8 = mx.quantize(w_bf, group_size=64, bits=8)
     wq4_fp, sc4_fp, bi4_fp = mx.quantize(w_fp, group_size=64, bits=4)
-    mx.eval(w_f32, w_bf, w_fp, wq8, sc8, bi8, wq4_fp, sc4_fp, bi4_fp)
+    pw_a = mx.ones((2048, 2048), dtype=mx.float16) if eff_prewarm_ms > 0.0 else None
+    pw_b = mx.ones((2048, 2048), dtype=mx.float16) if eff_prewarm_ms > 0.0 else None
+    if pw_a is not None and pw_b is not None:
+        mx.eval(w_f32, w_bf, w_fp, wq8, sc8, bi8, wq4_fp, sc4_fp, bi4_fp, pw_a, pw_b, mx.matmul(pw_a, pw_b))
+    else:
+        mx.eval(w_f32, w_bf, w_fp, wq8, sc8, bi8, wq4_fp, sc4_fp, bi4_fp)
+    mx.synchronize()
 
     rows = []
     peak_tf = 0.0
-    for M in ms:
+    row_tels: list[dict[str, Any]] = []
+    for idx, M in enumerate(ms):
         flops = 2.0 * M * k_dim * n_dim
         x_f32 = mx.random.normal((M, k_dim)).astype(mx.float32)
         x_bf = x_f32.astype(mx.bfloat16)
         x_fp = x_f32.astype(mx.float16)
         dims = mx.array([M, k_dim, n_dim], dtype=mx.uint32)
         mx.eval(x_f32, x_bf, x_fp, dims)
+        mx.synchronize()
 
+        if eff_prewarm_ms > 0.0 and (M <= 32 or idx == 0):
+            gpu_dvfs_prewarm(eff_prewarm_ms, mat_a=pw_a, mat_b=pw_b)
+
+        agx_win = AgxTelemetryWindow().start() if collect_agx_telemetry else None
         t_bf = _bench_pipe_ms(lambda: mx.matmul(x_bf, w_bf.T)) / 1000.0
         t_fp = _bench_pipe_ms(lambda: mx.matmul(x_fp, w_fp.T)) / 1000.0
         t_f32 = _bench_pipe_ms(lambda: mx.matmul(x_f32, w_f32.T)) / 1000.0
@@ -753,10 +782,24 @@ def measure_gemm_ceilings(ms: list[int], k_dim: int = 2048, n_dim: int = 8192) -
                 peak_tf = max(peak_tf, row["mpp_fp16_tf"])
             except Exception as exc:
                 mpp_fp_status = f"runtime_err ({type(exc).__name__}: {exc})"
+
+        tel = agx_win.stop() if agx_win is not None else None
+        if isinstance(tel, dict) and tel.get("available"):
+            row["gpuph_active_mhz"] = tel.get("active_mhz")
+            row["gpuph_active_mhz_pct_of_peak"] = tel.get("active_mhz_pct_of_peak")
+            row["gpu_cltm_clamped_frac"] = tel.get("cltm_clamped_frac")
+            row["gpu_cltm_clamped"] = tel.get("cltm_clamped")
+            row["gpu_energy_j"] = tel.get("gpu_energy_j")
+            row["spill_events"] = tel.get("spill_events")
+            row["recovery_delta"] = tel.get("recovery_delta")
+            row_tels.append(tel)
+
         peak_tf = max(peak_tf, row["mlx_bf16_tf"], row["mlx_fp16_tf"])
         rows.append(row)
         del x_f32, x_bf, x_fp
         gc.collect()
+    if pw_a is not None or pw_b is not None:
+        del pw_a, pw_b
     mx.clear_cache()
 
     if mpp_fp_status == "ok" and mpp_bf_status == "ok":
@@ -768,6 +811,43 @@ def measure_gemm_ceilings(ms: list[int], k_dim: int = 2048, n_dim: int = 8192) -
     else:
         mpp_status = f"fp16={mpp_fp_status}; bf16={mpp_bf_status}"
 
+    agx_summary: dict[str, Any] = {"available": False, "dvfs_prewarm_ms": round(eff_prewarm_ms, 2)}
+    if row_tels:
+        act_mhzs = sorted(
+            float(t["active_mhz"])
+            for t in row_tels
+            if isinstance(t.get("active_mhz"), (int, float))
+        )
+        cltm_fracs = [
+            float(t["cltm_clamped_frac"])
+            for t in row_tels
+            if isinstance(t.get("cltm_clamped_frac"), (int, float))
+        ]
+        energies = [
+            float(t["gpu_energy_j"])
+            for t in row_tels
+            if isinstance(t.get("gpu_energy_j"), (int, float))
+        ]
+        peak_mhz_val = next((float(t["peak_mhz"]) for t in row_tels if isinstance(t.get("peak_mhz"), (int, float))), None)
+        mid = len(act_mhzs) // 2
+        med_mhz = (
+            round(act_mhzs[mid], 2)
+            if (len(act_mhzs) % 2 == 1)
+            else (round((act_mhzs[mid - 1] + act_mhzs[mid]) / 2.0, 2) if act_mhzs else None)
+        )
+        agx_summary = {
+            "available": True,
+            "dvfs_prewarm_ms": round(eff_prewarm_ms, 2),
+            "peak_mhz": peak_mhz_val,
+            "median_active_mhz": med_mhz,
+            "min_active_mhz": round(act_mhzs[0], 2) if act_mhzs else None,
+            "max_cltm_clamped_frac": round(max(cltm_fracs), 4) if cltm_fracs else None,
+            "any_cltm_clamped": any(bool(t.get("cltm_clamped")) for t in row_tels),
+            "total_recovery_delta": sum(int(t.get("recovery_delta") or 0) for t in row_tels),
+            "total_spill_events": sum(int(t.get("spill_events") or 0) for t in row_tels),
+            "total_gpu_energy_j": round(sum(energies), 6) if energies else None,
+        }
+
     return {
         "K": k_dim,
         "N": n_dim,
@@ -777,6 +857,8 @@ def measure_gemm_ceilings(ms: list[int], k_dim: int = 2048, n_dim: int = 8192) -
         "mpp_fp16_status": mpp_fp_status,
         "mpp_bf16_status": mpp_bf_status,
         "peak_tf": round(peak_tf, 2),
+        "dvfs_prewarm_ms": round(eff_prewarm_ms, 2),
+        "agx_telemetry": agx_summary,
         "rows": rows,
     }
 

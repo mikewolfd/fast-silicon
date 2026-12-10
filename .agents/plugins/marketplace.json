@@ -7,7 +7,7 @@
     {
       "name": "apple-silicon-ml-optimizer",
       "source": "./packages/fast-shared",
-      "description": "Apple Silicon M4 (Apple9) & M5+ (Apple10+ / NAX) ML inference, Metal 4 MPP, CoreML/ANE, CPU SME, and roofline optimization toolkit.",
+      "description": "Apple Silicon M4 (Apple9) & M5+ (Apple10+ / NAX) ML inference, Metal 4 MPP, CoreML/ANE, CPU SME, fast-worker multi-machine scheduling, plus frontier ML architecture and formal math proving skills.",
       "policy": {
         "installation": "AVAILABLE",
         "authentication": "ON_INSTALL"
