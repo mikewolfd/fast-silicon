@@ -320,7 +320,7 @@ class BatchQSAKVCache:
         n_hot: int = 32,
         layer_idx: int = 0,
         indexer_seed: int | None = None,
-        transient_bf16_prefill: bool = True,
+        transient_bf16_prefill: bool = False,
     ):
         if min(b_slots, cap, n_kv_heads, head_dim, index_head_dim, compress_ratio) <= 0:
             raise ValueError("cache dimensions must be positive")
@@ -343,9 +343,13 @@ class BatchQSAKVCache:
         if isinstance(layer_idx, bool) or not isinstance(layer_idx, int) or layer_idx < 0:
             raise ValueError(f"layer_idx must be a non-negative integer; got {layer_idx!r}")
         if indexer_seed is not None and (
-            isinstance(indexer_seed, bool) or not isinstance(indexer_seed, int)
+            isinstance(indexer_seed, bool)
+            or not isinstance(indexer_seed, int)
+            or indexer_seed < 0
         ):
-            raise ValueError(f"indexer_seed must be None or an integer; got {indexer_seed!r}")
+            raise ValueError(
+                f"indexer_seed must be None or a non-negative integer; got {indexer_seed!r}"
+            )
         if index_tail_ring is not None:
             if (
                 isinstance(index_tail_ring, bool)
@@ -469,9 +473,22 @@ class BatchQSAKVCache:
             else None
         )
 
+    def _ensure_transient_pooled_bf16_allocated(self) -> None:
+        """Lazily allocate transient BF16 `pooled_keys` on first block write/restore after reset."""
+        if self._transient_bf16_prefill and self.pooled_keys.shape[1] == 0:
+            want_blocks = self.cap // self.compress_ratio
+            if want_blocks > 0:
+                self.pooled_keys = mx.zeros(
+                    (self.b_slots, want_blocks, self.index_head_dim), dtype=self.dtype
+                )
+
     def release_prefill_pooled_bf16(self) -> int:
         """Free transient BF16 `pooled_keys` post-prefill so decode holds only `32 B/block` keys."""
-        if not self._drop_pooled_bf16:
+        if (
+            not self._drop_pooled_bf16
+            or self._shared_prefix is not None
+            or not all(self._indexer_32b_slot_pos_ok)
+        ):
             return 0
         self._transient_bf16_prefill = False
         if self.pooled_keys.shape[1] == 0:
@@ -1063,6 +1080,7 @@ class BatchQSAKVCache:
                         )
                         pos = self._positions[s, first_cols].transpose(1, 0)[..., None]
                         mean = indexer.rotate_pooled(mean[:, None], pos)[:, 0]
+                    self._ensure_transient_pooled_bf16_allocated()
                     if self.pooled_keys.shape[1] > 0:
                         self.pooled_keys[s, c_old:c_new] = mean
                     if self._indexer_32b is not None and (
@@ -1108,6 +1126,7 @@ class BatchQSAKVCache:
                 if indexer is not None:
                     pos = self._positions[b, first].transpose(1, 0)[..., None]
                     mean = indexer.rotate_pooled(mean[:, None], pos)[:, 0]
+                self._ensure_transient_pooled_bf16_allocated()
                 if self.pooled_keys.shape[1] > 0:
                     self.pooled_keys[b, i] = mean
                 if self._indexer_32b is not None:
@@ -1170,11 +1189,6 @@ class BatchQSAKVCache:
             o <= p for o, p in zip(self.offsets, self.left_padding)
         ):
             self._transient_bf16_prefill = True
-            want_blocks = self.cap // self.compress_ratio
-            if self.pooled_keys.shape[1] != want_blocks:
-                self.pooled_keys = mx.zeros(
-                    (self.b_slots, want_blocks, self.index_head_dim), dtype=self.dtype
-                )
 
     def snapshot_slot(self, slot_id, *, stop=None, materialize=True) -> QSASnapshot:
         """Capture a detached `[1, n, ...]` snapshot of valid columns `[pad, stop)` (+ shared prefix if attached)."""
@@ -1418,12 +1432,15 @@ class BatchQSAKVCache:
                     self.index_keys[s, pad + n - k_tail : pad + n] = snapshot.index_keys[0]
                 self._tail_floor[s] = pad + n - k_tail
             self._positions[s, sl] = snapshot.positions[0]
-            if complete > 0 and self.pooled_keys.shape[1] > 0:
+            if complete > 0 and (self.pooled_keys.shape[1] > 0 or self._transient_bf16_prefill):
                 if snapshot.pooled_keys.shape[1] == complete:
-                    self.pooled_keys[s, :complete] = snapshot.pooled_keys[0]
+                    self._ensure_transient_pooled_bf16_allocated()
+                    if self.pooled_keys.shape[1] > 0:
+                        self.pooled_keys[s, :complete] = snapshot.pooled_keys[0]
                 elif (
                     compact_32b_snap
                     and self._drop_pooled_bf16
+                    and self._shared_prefix is None
                     and self._indexer_32b is not None
                     and snapshot.indexer_32b is not None
                     and snapshot.indexer_32b.mode == self.indexer_mode
@@ -1431,7 +1448,21 @@ class BatchQSAKVCache:
                     and (self.indexer_mode == "rb2_112_32b" or (s == 0 and pad == 0))
                     and (self.b_slots == 1 or int(snapshot.indexer_32b.seed) == self._indexer_32b.seed)
                 ):
-                    self.release_prefill_pooled_bf16()
+                    if (
+                        self._transient_bf16_prefill_init
+                        and not snapshot.indexer_32b.calibrated
+                        and snapshot.indexer_32b.staged_k is not None
+                        and int(snapshot.indexer_32b.staged_k.shape[0]) == complete
+                    ):
+                        self._transient_bf16_prefill = True
+                        self._ensure_transient_pooled_bf16_allocated()
+                        if self.pooled_keys.shape[1] > 0:
+                            self.pooled_keys[s, :complete] = snapshot.indexer_32b.staged_k.astype(
+                                self.dtype
+                            )
+                    else:
+                        self._indexer_32b_slot_pos_ok[s] = True
+                        self.release_prefill_pooled_bf16()
                 else:
                     self.offsets[s] = pad + n
                     self.pooled_keys = mx.zeros((self.b_slots, 0, self.index_head_dim), dtype=self.dtype)
@@ -1588,6 +1619,7 @@ class BatchQSAKVCache:
                 if self.indexer_mode == "composed_jensen_32b":
                     self._indexer_32b_pos_ok = False
             pooled_blk = indexer.pool(raw, pos_blk)
+            self._ensure_transient_pooled_bf16_allocated()
             if self.pooled_keys.shape[1] > 0:
                 self.pooled_keys[:, blk_idx : blk_idx + 1] = pooled_blk
             if self._indexer_32b is not None:
@@ -2788,10 +2820,16 @@ class Qwen4SparseAttention(nn.Module):
                 if rope_delta == 0
                 else mx.array([[key_len]], dtype=mx.int32)
             )
-            if self.indexer.can_use_32b(
-                cache._indexer_32b,
-                complete,
-                pos_ok=(cache._indexer_32b_pos_ok and rope_delta == 0),
+            use_transient_bf16 = bool(
+                cache._transient_bf16_prefill and cache.pooled_keys.shape[1] > 0
+            )
+            if (
+                not use_transient_bf16
+                and self.indexer.can_use_32b(
+                    cache._indexer_32b,
+                    complete,
+                    pos_ok=(cache._indexer_32b_pos_ok and rope_delta == 0),
+                )
             ):
                 assert cache._indexer_32b is not None
                 selection = self.indexer.select_32b(
@@ -2803,7 +2841,11 @@ class Qwen4SparseAttention(nn.Module):
                     key_len,
                 )
             else:
-                pooled_bank = cache._ensure_pooled_bf16(self.indexer)
+                pooled_bank = (
+                    cache.pooled_keys
+                    if cache.pooled_keys.shape[1] >= complete
+                    else cache._ensure_pooled_bf16(self.indexer)
+                )
                 selection = self.indexer.select(
                     iq,
                     pooled_bank[:, :complete],
@@ -3124,7 +3166,11 @@ class Qwen4SparseAttention(nn.Module):
                         max_complete=comp_end,
                     )
                 else:
-                    pooled_bank = cache._ensure_pooled_bf16(self.indexer)
+                    pooled_bank = (
+                        cache.pooled_keys
+                        if cache.pooled_keys.shape[1] >= comp_end
+                        else cache._ensure_pooled_bf16(self.indexer)
+                    )
                     pooled_all = cache._select_rows(pooled_bank, slot_tuple, comp_end)
                     selection = self.indexer.select(
                         iq, pooled_all, positions, ends_all, slot_pad_arr, end_last
@@ -3221,7 +3267,11 @@ class Qwen4SparseAttention(nn.Module):
                                 max_complete=comp_j,
                             )
                         else:
-                            pooled_bank = cache._ensure_pooled_bf16(self.indexer)
+                            pooled_bank = (
+                                cache.pooled_keys
+                                if cache.pooled_keys.shape[1] >= comp_j
+                                else cache._ensure_pooled_bf16(self.indexer)
+                            )
                             pooled_j = cache._select_rows(pooled_bank, slot_tuple, comp_j)
                             sel_j = self.indexer.select(
                                 iq_j, pooled_j, pos_j, ends_j, slot_pad_arr, end_j
@@ -3563,8 +3613,7 @@ class Qwen4SparseAttention(nn.Module):
 
             sub_row_complete = [row_complete[i] for i in sub_idx]
             use_transient_bf16 = bool(
-                t > 1
-                and cache is not None
+                cache is not None
                 and cache._transient_bf16_prefill
                 and cache.pooled_keys.shape[1] > 0
             )

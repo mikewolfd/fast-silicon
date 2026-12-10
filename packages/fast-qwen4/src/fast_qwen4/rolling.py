@@ -1249,9 +1249,10 @@ class FastQwen4RollingEngine:
                 indexer_mode=eff_idx_mode,
                 indexer_jensen_beta=getattr(self.engine, "indexer_jensen_beta", None),
                 indexer_seed=getattr(self.engine, "indexer_seed", None),
-                indexer_transient_bf16_prefill=getattr(
-                    self.engine, "indexer_transient_bf16_prefill", True
-                ),
+                indexer_transient_bf16_prefill=bool(
+                    getattr(self.engine, "indexer_transient_bf16_prefill", False)
+                )
+                and eff_b_slots == 1,
             )
         if shared_qsa_snaps is not None:
             for li, (layer, layer_cache) in enumerate(zip(model.layers, cache.layers)):

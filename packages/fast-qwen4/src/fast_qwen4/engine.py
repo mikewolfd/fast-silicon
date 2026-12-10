@@ -472,10 +472,12 @@ class FastQwen4Engine:
                 f"indexer_jensen_beta must be finite and >= 0; got {indexer_jensen_beta!r}"
             )
         if indexer_seed is not None and (
-            isinstance(indexer_seed, bool) or not isinstance(indexer_seed, int)
+            isinstance(indexer_seed, bool)
+            or not isinstance(indexer_seed, int)
+            or indexer_seed < 0
         ):
             raise ValueError(
-                f"indexer_seed must be None or an integer; got {indexer_seed!r}"
+                f"indexer_seed must be None or a non-negative integer; got {indexer_seed!r}"
             )
         if load_mtp not in ("auto", False, True):
             raise ValueError(

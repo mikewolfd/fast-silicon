@@ -2173,7 +2173,7 @@ def _qsa_cache(
     indexer_jensen_beta=None,
     layer_idx: int = 0,
     indexer_seed: int | None = None,
-    transient_bf16_prefill: bool = True,
+    transient_bf16_prefill: bool = False,
 ):
     return BatchQSAKVCache(
         batch_size,
@@ -2725,7 +2725,7 @@ class Qwen4LanguageModel(nn.Module):
         indexer_mode="bf16",
         indexer_jensen_beta=None,
         indexer_seed: int | None = None,
-        indexer_transient_bf16_prefill: bool = True,
+        indexer_transient_bf16_prefill: bool = False,
     ):
         c = self.config
         dtype = self._activation_dtype()
@@ -2771,7 +2771,7 @@ class Qwen4LanguageModel(nn.Module):
         indexer_mode="bf16",
         indexer_jensen_beta=None,
         indexer_seed: int | None = None,
-        indexer_transient_bf16_prefill: bool = True,
+        indexer_transient_bf16_prefill: bool = False,
     ) -> Qwen4Cache:
         """Allocate fixed `[b_slots, ...]` GDN, QSA, and PLE banks for continuous rolling decode."""
         c = self.config
