@@ -9,7 +9,7 @@ Operating rules, verification targets, hardware scheduling workflow, and in-repo
 | Package | Role | Platform Scope |
 | --- | --- | --- |
 | `packages/fast-shared` | Shared MLX/Metal 4/Core ML/ANE runtime, cross-platform C++17 SIMD retrieval (`cpu_kernels`), `hw_check`, `agx_telemetry`, `idle_evict`, `bench`, and repo skills | macOS Apple Silicon (CPU retrieval also Linux `x86_64`/`ARM64`) |
-| `packages/fast-worker` | Pure-stdlib multi-machine hardware-aware job queue (separate GPU/CPU/ANE queues, active burden & Row-61 quiescence, PGID `taskpolicy`/`sched_setaffinity`, dynamic knobs, bounded HTTP bundle sync, legacy `flock` bridge) | macOS Apple Silicon + Linux `x86_64`/`ARM64` (**zero MLX/numpy/third-party deps**) |
+| `packages/fast-worker` | Pure-stdlib multi-machine hardware-aware job queue (separate GPU/CPU/ANE/mem queues, active burden & Row-61 quiescence, PGID `taskpolicy`/`sched_setaffinity`, dynamic knobs, bounded HTTP bundle sync, legacy `flock` bridge) | macOS Apple Silicon + Linux `x86_64`/`ARM64` (**zero MLX/numpy/third-party deps**) |
 | `packages/fast-bge-small`, `fast-embeddinggemma-2`, `fast-pplx` | Dense & contextual embedding engines (GPU + 16-core ANE `hetero`/`hetero2`) | macOS Apple Silicon |
 | `packages/fast-gemma4`, `fast-qwen3`, `fast-qwen4`, `fast-gpt-oss` | Batched LLM/VLM/MoE inference, grammar-constrained JSON, rolling decode, QLoRA/GRPO | macOS Apple Silicon |
 | `packages/fast-decision-models`, `fast-ocr` | `GenRM`/Laya/Kev/Skywork decision stack & 3-tier PDF/Vision/VLM OCR | macOS Apple Silicon |
@@ -20,9 +20,11 @@ Always schedule GPU, ANE, benchmark, and multi-core CPU jobs through **`fast-wor
 
 ```bash
 # Single-machine zero-config (auto-starts a local loopback daemon on first run/submit)
-.venv/bin/fast-worker run --profile bench --est-sec 120 --label "medium-2m" -- make bench-medium-2m
-.venv/bin/fast-worker run --profile gpu   --est-sec 300 -- .venv/bin/python scripts/bench_suite.py
-.venv/bin/fast-worker run --profile cpu   --cpu-cores 2 -- .venv/bin/python -m pytest -q packages/fast-worker/tests
+.venv/bin/fast-worker run --profile bench     --est-sec 120 --label "medium-2m" -- make bench-medium-2m
+.venv/bin/fast-worker run --profile express   --label "stage0-probe" -- .venv/bin/python scripts/stage0_probe.py
+.venv/bin/fast-worker run --profile gpu       --est-sec 300 -- .venv/bin/python scripts/bench_suite.py
+.venv/bin/fast-worker run --profile cpu       --pausable --cpu-cores 2 -- .venv/bin/python -m pytest -q packages/fast-worker/tests
+.venv/bin/fast-worker run --profile mem-heavy --label "lean-build" -- lake build
 .venv/bin/fast-worker status --why           # Strictly read-only (never auto-starts a daemon)
 .venv/bin/fast-worker tune <job_id> --priority -5
 
@@ -34,7 +36,13 @@ Always schedule GPU, ANE, benchmark, and multi-core CPU jobs through **`fast-wor
 ```
 
 Key scheduling rules:
-- **Separate GPU, CPU, and ANE lanes:** Keep pure-CPU tests (`make test-cpu`) and CPU sweeps on `--profile cpu` (core- and UMA-budgeted, zero GPU lock). Reserve `--profile bench` (`quiesce=strict`) for Row-61 benchmarks—it drains active CPU jobs (or `SIGSTOP`s explicitly `--pausable` CPU jobs), verifies `0` external contenders and `AGX Device Utilization < 5%`, and can evict registered local inference servers (`POST /v1/lifecycle/evict` until `lifecycle.state == "UNLOADED"`).
+- **Route every workload to the right lane (never dump CPU/RAM work into `gpu` or bypass `fast-worker`):**
+  - `--profile cpu --pausable` (`cpu` lane, `max_concurrent=4`, zero GPU lock): untimed pure-CPU tests (`make test-cpu`), sweeps, and builds. Never submit pure-CPU work via `--profile gpu` or legacy `fast-gpu-queue`.
+  - `--profile mem-heavy` (`mem` lane, `max_concurrent=1`, zero GPU lock): RAM-heavy pure-CPU work (Lean 4 / Mathlib proofs, large C++ builds, multi-GB offline ETL) so it stays UMA-budgeted and never runs unmanaged beside GPU jobs.
+  - `--profile ane` (`ane` lane, `max_concurrent=1`): Core ML / 16-core ANE workloads.
+  - `--profile express` (`gpu` lane, `20s` est / `60s` wall cap): fast Stage-0 GPU smoke probes and short hardware checks.
+  - `--profile gpu` (`gpu` lane, `max_concurrent=1`): untimed GPU sweeps, training, and longer hardware test suites.
+  - `--profile bench` (`gpu` lane, `quiesce=strict`): **all timed showcase or Row-61 benchmarks — including DRAM-bound timed CPU benchmarks** (such as `100K` SIMD search). It drains active CPU jobs (or `SIGSTOP`s `--pausable` CPU jobs), verifies `0` external contenders and `AGX Device Utilization < 5%`, and evicts registered local inference servers (`POST /v1/lifecycle/evict` until `lifecycle.state == "UNLOADED"`). Never run timed CPU benchmarks on `--profile gpu` (waits behind GPU jobs without enforcing strict quiescence).
 - **Co-execution safety (`PhaseGate` / `FusionML`):** By default `coexec_cpu_during_gpu_decode = 0` because unthrottled CPU workers inflate Apple Silicon GPU decode p95 by `+60–61%`; `gpu_prefill` permits bounded `demotable` CPU overlap (demoted PGID-wide via `taskpolicy -b/-B -p` using `libproc.proc_listpgrppids`).
 - **Legacy `flock` interop:** `fast-worker` holds non-blocking `fcntl.flock` on `/tmp/m4_gpu_validation.lock` (or `/tmp/m5_gpu_validation.lock` on M5) and exports `FAST_SILICON_GPU_LOCK_HELD_PATH`, `FAST_SILICON_GPU_LOCK_HELD=1`, `TMPDIR=/private/tmp`, `NO_PROXY=127.0.0.1,localhost`, `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`, and M4-scoped `M4_GPU_LOCK_HELD=1`, keeping unmigrated scripts mutually exclusive. `fast-gpu-queue` CLI callers now delegate to `fast-worker` by default (`FAST_WORKER_DELEGATE=0` opts out).
 - **Dynamic runtime knobs:** Adjust live without restarting daemons via `fast-worker tune <job_id> ...`, `fast-worker queues set <name> ...`, and `fast-worker nodes set <node_id> ...` (e.g., `--drain`, `--max-uma-fraction`, `--cltm-clamp-threshold`).
@@ -52,6 +60,14 @@ make leak-check     # Scans tracked files for private paths, tilde home shortcut
 make worker-status  # Strictly read-only fast-worker cluster/queue status
 make sync-check     # Verifies sibling-mirrored packages stay clean
 ```
+
+### Standard Benchmarks (Two-Tier Rule)
+
+1. **Stage-0 / dev iteration (fast micro-probes):** Short targeted `pytest` or `scratch/` ABBA checks on `--profile express` (or `--profile cpu --pausable` for pure CPU) are encouraged for rapid go/no-go signal before taking longer queue slots.
+2. **Promotion / merge / published numbers (standard harnesses required):** Before shipping an optimization, claiming a speedup, or reporting cross-machine figures, verify on the standard repo harness under `--profile bench` — never promote solely from an ad-hoc `scratch/` script:
+   - **`scripts/benchmark_outcomes.py` (`run` / `compare`):** Primary Tier-1/Tier-2 promotion gate (objective task accuracy, Effective Outcome Throughput `EOT`, `ABBA` comparison, and `FourBucketMemoryProbe` memory ceilings).
+   - **`scripts/benchmark_hardest.py` (`make bench-hardest`, `bench-text-2m`, `bench-medium-2m`, `bench-long-context`, `bench-ocr-hard`, `bench-gov-ocr`, `bench-qwen4-hard`):** End-to-end real-world workload and `--stock-mlx-baseline` / `--showcase` profiles.
+   - **`scripts/benchmark_monorepo.py`** (or package-owned `scripts/bench_*.py` for scoped subsystems): Cross-package throughput, peak Metal memory, and `RUSAGE_INFO_V4` UMA footprint.
 
 Hard repository invariants:
 1. **Zero leaks in tracked files:** Never commit absolute macOS home paths, tilde home-directory shortcuts in docs/code/tests (use `$HOME/...` in docs and `Path.home()` in Python), private hostnames/IPs, or personal identifiers. Always verify with `make leak-check` (or `scripts/leak_check.py`).
