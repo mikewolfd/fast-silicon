@@ -798,14 +798,46 @@ def _format_job_eta_live(
     server_time: float | None = None,
 ) -> str:
     state_str = str(job.state)
+    phase_str = getattr(job, "phase", None)
     if state_str == "queued":
-        if not eta:
-            return "-"
-        start_s = _format_compact_duration(float(eta.get("start_eta_sec", 0.0)))
-        done_s = _format_compact_duration(float(eta.get("done_eta_sec", 0.0)))
-        return f"start~+{start_s} / done~+{done_s}"
-    if state_str == "running":
         parts: list[str] = []
+        if eta:
+            start_s = _format_compact_duration(float(eta.get("start_eta_sec", 0.0)))
+            done_s = _format_compact_duration(float(eta.get("done_eta_sec", 0.0)))
+            parts.append(f"start~+{start_s} / done~+{done_s}")
+        fail_reason = getattr(job, "failure_reason", None)
+        if isinstance(fail_reason, str) and fail_reason.strip():
+            last_probe_at = getattr(job, "last_probe_at", None)
+            if last_probe_at is not None:
+                import time
+
+                now_ref = (
+                    float(server_time)
+                    if server_time and float(server_time) > 0.0
+                    else time.time()
+                )
+                probe_age = _format_compact_duration(
+                    max(0.0, now_ref - float(last_probe_at))
+                )
+                parts.append(f"last_probe={fail_reason.strip()} ({probe_age} ago)")
+            else:
+                parts.append(f"last_probe={fail_reason.strip()}")
+        return " ".join(parts) if parts else "-"
+    if state_str == "running":
+        if phase_str == "quiescing":
+            started_at = getattr(job, "started_at", None)
+            if started_at is not None:
+                import time
+
+                now_ref = (
+                    float(server_time)
+                    if server_time and float(server_time) > 0.0
+                    else time.time()
+                )
+                probe_elapsed = max(0.0, now_ref - float(started_at))
+                return f"quiescence probe ({int(round(probe_elapsed))}s)"
+            return "quiescence probe"
+        parts = []
         if eta:
             overrun = float(eta.get("overrun_sec", 0.0))
             if overrun > 0.0:
@@ -843,10 +875,15 @@ def _format_jobs_text(
             cmd_preview = cmd_preview[:45] + "..."
         label_or_cmd = j.label or cmd_preview
         eta_live = _format_job_eta_live(j, eta_map.get(str(j.job_id)), server_time=server_time)
+        display_state = (
+            "quiescing"
+            if (str(j.state) == "running" and getattr(j, "phase", None) == "quiescing")
+            else str(j.state)
+        )
         rows.append(
             [
                 str(j.job_id),
-                str(j.state),
+                display_state,
                 str(j.queue),
                 str(j.priority),
                 str(j.workload_class),

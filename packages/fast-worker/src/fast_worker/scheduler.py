@@ -1203,6 +1203,15 @@ class BoPFAgedSJFPolicy:
             else:
                 node_desc = "no_registered_nodes"
 
+            if job.failure_reason:
+                if job.last_probe_at is not None:
+                    probe_age = max(0.0, float(now) - float(job.last_probe_at))
+                    last_probe_desc = f"; last_probe={job.failure_reason} ({int(round(probe_age))}s ago)"
+                else:
+                    last_probe_desc = f"; last_probe={job.failure_reason}"
+            else:
+                last_probe_desc = ""
+
             entry = {
                 "job_id": job.job_id,
                 "label": job.label,
@@ -1221,9 +1230,11 @@ class BoPFAgedSJFPolicy:
                 "promotion_reason": jscore.promotion_reason,
                 "not_before": job.not_before,
                 "backoff_remaining_sec": round(backoff_remaining, 2),
+                "failure_reason": job.failure_reason,
+                "last_probe_at": job.last_probe_at,
                 "eligible_nodes": eligible_nodes,
                 "blocked_nodes": blocked_nodes,
-                "summary": f"prio={jscore.priority} {rank_desc}; {node_desc}",
+                "summary": f"prio={jscore.priority} {rank_desc}; {node_desc}{last_probe_desc}",
             }
             scored_entries.append((jscore.sort_key, entry))
 
@@ -1280,13 +1291,21 @@ def estimate_queue_etas(
 
         running_rems: list[float] = []
         for rjob in q_running:
+            est = max(0.0, float(rjob.est_sec))
+            if getattr(rjob, "phase", None) == "quiescing":
+                running_rems.append(est)
+                etas[rjob.job_id] = {
+                    "start_eta_sec": 0.0,
+                    "done_eta_sec": round(est, 3),
+                    "overrun_sec": 0.0,
+                }
+                continue
             start_ts = (
                 float(rjob.started_at)
                 if rjob.started_at is not None
                 else float(rjob.enqueued_at)
             )
             elapsed = max(0.0, now_ts - start_ts)
-            est = max(0.0, float(rjob.est_sec))
             overrun = max(0.0, elapsed - est)
             rem = max(0.0, est - elapsed)
             running_rems.append(rem)

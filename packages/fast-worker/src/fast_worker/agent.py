@@ -2878,13 +2878,15 @@ class WorkerAgent:
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
         supports_out = has_var_kw or "last_output_at" in params
         supports_line = has_var_kw or "last_log_line" in params
-        if not supports_out and not supports_line:
+        supports_phase = has_var_kw or "phase" in params
+        if not supports_out and not supports_line and not supports_phase:
             return {}
 
         with self._state_lock:
             handle = entry.handle
             last_out = entry.last_output_at
             last_line = entry.last_log_line
+            phase_val = entry.phase
 
         if handle is not None:
             handle_newer_or_equal = True
@@ -2911,6 +2913,8 @@ class WorkerAgent:
             extra_kw["last_output_at"] = last_out
         if supports_line and last_line is not None:
             extra_kw["last_log_line"] = last_line
+        if supports_phase and phase_val in ("quiescing", "running"):
+            extra_kw["phase"] = phase_val
         return extra_kw
 
     def _trigger_job_abort(self, entry: _ActiveJob, *, fencing: bool) -> None:
@@ -3421,6 +3425,7 @@ class WorkerAgent:
             # 0. Strict eviction + Row-61 quiescence when claimed directly on an idle node.
             if _is_strict_job(job) and not skip_strict_precheck:
                 with self._state_lock:
+                    entry.phase = "quiescing"
                     self._reserving_strict_job_id = job.job_id
                     evict_urls = list(self._node_config.evict_server_urls)
                 evict_timeout = min(15.0, max(0.2, self._config.strict_quiesce_wait_sec))
@@ -3703,6 +3708,25 @@ class WorkerAgent:
                 aborted_now = entry.abort_event.is_set()
                 fencing_now = entry.fencing_aborted
                 self._state_cv.notify_all()
+
+            # Notify coordinator promptly when a strict job transitions quiescing -> running.
+            if _is_strict_job(job) and not aborted_now:
+                try:
+                    liveness_kw = self._heartbeat_liveness_kwargs(entry)
+                    if "phase" in liveness_kw:
+                        self._client.heartbeat_job(
+                            entry.job.job_id,
+                            self._node_id,
+                            entry.fencing_token,
+                            lease_ttl_sec=self._config.lease_ttl_sec,
+                            **liveness_kw,
+                        )
+                except (FencingAbortError, NotFoundError):
+                    self._trigger_job_abort(entry, fencing=True)
+                    aborted_now = True
+                    fencing_now = True
+                except Exception:
+                    pass
 
             # Immediately demote if a soft/GPU job is already active.
             self._sync_soft_demotion()

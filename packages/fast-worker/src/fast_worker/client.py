@@ -619,6 +619,7 @@ class HttpCoordinatorClient:
         lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
         last_output_at: float | None = None,
         last_log_line: str | None = None,
+        phase: str | None = None,
     ) -> LeaseHeartbeatResult:
         """POST /v1/jobs/{job_id}/heartbeat."""
         payload = JobHeartbeatPayload(
@@ -627,6 +628,7 @@ class HttpCoordinatorClient:
             lease_ttl_sec=float(lease_ttl_sec),
             last_output_at=last_output_at,
             last_log_line=last_log_line,
+            phase=phase,
         )
         data = self._request_json(
             "POST", job_heartbeat_path(job_id), json_body=payload.to_dict()

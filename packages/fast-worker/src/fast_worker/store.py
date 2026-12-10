@@ -161,7 +161,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     dedupe_key TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
     last_output_at REAL,
-    last_log_line TEXT
+    last_log_line TEXT,
+    phase TEXT,
+    last_probe_at REAL
 );
 
 CREATE TABLE IF NOT EXISTS job_deps (
@@ -409,6 +411,8 @@ class StateStore:
                     ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
                     ("last_output_at", "REAL"),
                     ("last_log_line", "TEXT"),
+                    ("phase", "TEXT"),
+                    ("last_probe_at", "REAL"),
                 ):
                     if col_name not in existing_cols:
                         try:
@@ -555,6 +559,8 @@ class StateStore:
         row_keys = set(row.keys())
         raw_last_output = row["last_output_at"] if "last_output_at" in row_keys else None
         raw_last_line = row["last_log_line"] if "last_log_line" in row_keys else None
+        raw_phase = row["phase"] if "phase" in row_keys else None
+        raw_last_probe = row["last_probe_at"] if "last_probe_at" in row_keys else None
         return JobRecord(
             job_id=str(row["job_id"]),
             spec=spec,
@@ -580,6 +586,10 @@ class StateStore:
                 float(raw_last_output) if raw_last_output is not None else None
             ),
             last_log_line=str(raw_last_line) if raw_last_line is not None else None,
+            phase=str(raw_phase) if raw_phase is not None else None,
+            last_probe_at=(
+                float(raw_last_probe) if raw_last_probe is not None else None
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -1245,6 +1255,11 @@ class StateStore:
             new_token = claimed.fencing_token + 1
             new_attempts = claimed.attempts + 1
             lease_expires = ts + ttl_sec
+            is_strict_claim = (
+                claimed.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+                or claimed.quiesce == QuiesceMode.STRICT
+            )
+            initial_phase = "quiescing" if is_strict_claim else "running"
 
             tx.execute(
                 """
@@ -1256,7 +1271,8 @@ class StateStore:
                     started_at = ?,
                     lease_expires_at = ?,
                     cancel_requested = 0,
-                    failure_reason = NULL
+                    failure_reason = NULL,
+                    phase = ?
                 WHERE job_id = ? AND state = ?
                 """,
                 (
@@ -1266,6 +1282,7 @@ class StateStore:
                     new_attempts,
                     ts,
                     lease_expires,
+                    initial_phase,
                     claimed.job_id,
                     str(JobState.QUEUED),
                 ),
@@ -1357,7 +1374,7 @@ class StateStore:
 
         with self._write_tx() as tx:
             row = tx.execute(
-                "SELECT state, fencing_token, last_output_at, last_log_line FROM jobs WHERE job_id = ?",
+                "SELECT state, fencing_token, last_output_at, last_log_line, phase FROM jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
             if (
@@ -1368,13 +1385,14 @@ class StateStore:
                 return False
             next_out = parsed_out if parsed_out is not None else row["last_output_at"]
             next_line = sanitized_line if sanitized_line else row["last_log_line"]
+            next_phase = "running" if row["phase"] == "quiescing" else row["phase"]
             cur = tx.execute(
                 """
                 UPDATE jobs
-                SET last_output_at = ?, last_log_line = ?
+                SET last_output_at = ?, last_log_line = ?, phase = ?
                 WHERE job_id = ? AND state = ? AND fencing_token = ?
                 """,
-                (next_out, next_line, job_id, str(JobState.RUNNING), int(fencing_token)),
+                (next_out, next_line, next_phase, job_id, str(JobState.RUNNING), int(fencing_token)),
             )
             return cur.rowcount > 0
 
@@ -1388,12 +1406,16 @@ class StateStore:
         *,
         last_output_at: float | None = None,
         last_log_line: str | None = None,
+        phase: str | None = None,
     ) -> dict[str, Any]:
         ttl_sec = _validate_lease_ttl(lease_ttl_sec)
         parsed_out = _validate_optional_finite_float(last_output_at, "last_output_at")
         if last_log_line is not None and not isinstance(last_log_line, str):
             raise ValidationError("last_log_line must be a string or None")
+        if phase is not None and not isinstance(phase, str):
+            raise ValidationError("phase must be a string or None")
         sanitized_line = sanitize_log_line(last_log_line)
+        cleaned_phase = phase.strip() if isinstance(phase, str) and phase.strip() else None
         ts = float(now if now is not None else time.time())
 
         with self._write_tx() as tx:
@@ -1406,13 +1428,20 @@ class StateStore:
             new_expiry = ts + ttl_sec
             next_out = parsed_out if parsed_out is not None else job.last_output_at
             next_line = sanitized_line if sanitized_line else job.last_log_line
+            next_phase = cleaned_phase if cleaned_phase is not None else job.phase
+            next_started_at = (
+                ts
+                if (job.phase == "quiescing" and next_phase == "running")
+                else job.started_at
+            )
             tx.execute(
                 """
                 UPDATE jobs
-                SET lease_expires_at = ?, last_output_at = ?, last_log_line = ?
+                SET lease_expires_at = ?, last_output_at = ?, last_log_line = ?,
+                    phase = ?, started_at = ?
                 WHERE job_id = ?
                 """,
-                (new_expiry, next_out, next_line, job_id),
+                (new_expiry, next_out, next_line, next_phase, next_started_at, job_id),
             )
             return {
                 "abort": False,
@@ -1484,7 +1513,9 @@ class StateStore:
                         fencing_token = ?,
                         failure_reason = ?,
                         last_output_at = NULL,
-                        last_log_line = NULL
+                        last_log_line = NULL,
+                        phase = NULL,
+                        last_probe_at = ?
                     WHERE job_id = ?
                     """,
                     (
@@ -1492,6 +1523,7 @@ class StateStore:
                         restored_attempts,
                         next_token,
                         reason,
+                        ts,
                         job_id,
                     ),
                 )
@@ -1674,7 +1706,8 @@ class StateStore:
                         receipt_json = ?,
                         artifact_ids_json = ?,
                         last_output_at = NULL,
-                        last_log_line = NULL
+                        last_log_line = NULL,
+                        phase = NULL
                     WHERE job_id = ?
                     """,
                     (
@@ -1699,7 +1732,8 @@ class StateStore:
                         exit_code = ?,
                         failure_reason = ?,
                         receipt_json = ?,
-                        artifact_ids_json = ?
+                        artifact_ids_json = ?,
+                        phase = NULL
                     WHERE job_id = ?
                     """,
                     (
@@ -1755,7 +1789,8 @@ class StateStore:
                             jumps_suffered = 0,
                             failure_reason = 'lease_expired_requeued',
                             last_output_at = NULL,
-                            last_log_line = NULL
+                            last_log_line = NULL,
+                            phase = NULL
                         WHERE job_id = ?
                         """,
                         (str(JobState.QUEUED), next_token, ts, not_before, job.job_id),
@@ -1768,7 +1803,8 @@ class StateStore:
                             finished_at = ?,
                             lease_expires_at = NULL,
                             fencing_token = ?,
-                            failure_reason = 'lease_expired'
+                            failure_reason = 'lease_expired',
+                            phase = NULL
                         WHERE job_id = ?
                         """,
                         (str(JobState.LEASE_LOST), ts, next_token, job.job_id),
