@@ -68,6 +68,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_gaad_ovis_qwen4_mtp_cpu.py \
 		packages/fast-shared/tests/test_gemma4_vision_cpu.py \
 		packages/fast-shared/tests/test_outcome_eval_cpu.py \
+		packages/fast-shared/tests/test_parity_gate_v2_cpu.py \
 		packages/fast-shared/tests/test_ppi_metrics_cpu.py \
 		packages/fast-shared/tests/test_reapo_harness_cpu.py \
 		packages/fast-shared/tests/test_qwen35_vision_cpu.py \
@@ -283,6 +284,7 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_remediation_regressions.py \
 		packages/fast-gemma4/tests/test_v23_track_c_regressions.py \
 		packages/fast-gemma4/tests/test_keqv_v_only_cpu.py \
+		packages/fast-gemma4/tests/test_prefix_reuse_keqv_cpu.py \
 		packages/fast-gemma4/tests/test_b_gt_8_loop_decode_fn_cpu.py \
 		packages/fast-gemma4/tests/test_b1_single_prefill_cpu.py \
 		packages/fast-gemma4/tests/test_prefix_disk_gemma4_cli_cpu.py \

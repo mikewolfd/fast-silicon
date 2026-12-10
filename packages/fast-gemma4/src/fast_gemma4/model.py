@@ -3710,6 +3710,11 @@ class FastGemma4Model:
                     return {"l_sys": l_sys, "k_sys": k_exact, "v_sys": v_exact}
 
         eff_chunk_sz = max(1, int(chunk_sz)) if chunk_sz is not None else 256
+        use_kv_i8 = bool(getattr(self, "kv_i8", False))
+        keqv_v_only = [
+            bool(self._can_use_keqv_v_only_layer(self.layers[i], use_kv_i8=use_kv_i8))
+            for i in range(self.first_kv_shared)
+        ]
         k_sys_list = [
             mx.zeros((l_sys, self.layers[i].get("n_kv_heads", default_n_kv), self.layers[i]["head_dim"]), dtype=self.act_dtype)
             for i in range(self.first_kv_shared)
@@ -3757,8 +3762,16 @@ class FastGemma4Model:
                 v_sys_list[i][s0:s1] = v_norm[0]
 
                 if l["is_full"]:
-                    kf = k_sys_list[i][:s1].transpose(1, 0, 2)[None, :, :, :]
                     vf = v_sys_list[i][:s1].transpose(1, 0, 2)[None, :, :, :]
+                    if keqv_v_only[i] and s0 > 0:
+                        # Mirror `_prefill_early14_slot_group` (`fs-ef3o`): on V-only `k_eq_v` global layers,
+                        # chunks with `s0 > 0` reconstruct K from the stored BF16 V so PrefixTree reuse is
+                        # 0-ULP bit-exact against fresh slot prefill.
+                        kf = reconstruct_k_from_v_norm(
+                            vf, l["w_kn"], l["inv_freq"], pos_start=0, rotary_dims=128
+                        )
+                    else:
+                        kf = k_sys_list[i][:s1].transpose(1, 0, 2)[None, :, :, :]
                     mk = ("full", s0, lc)
                     if mk not in masks:
                         masks[mk] = _select_sdpa_mask(
