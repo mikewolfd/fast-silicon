@@ -41,6 +41,7 @@ from fast_ocr.pipeline import (
     DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN,
     AutoOCRPipeline,
     FastOCR,
+    ocr_parquet,
 )
 from fast_ocr.types import OCRResult, OCRTimings
 from fast_shared.croq import calibrate_scrc_pac, calibrate_scrc_pac_dkw, calibrate_split_crc
@@ -1739,3 +1740,127 @@ def test_round1_review_p2_hardening_is_binary_subnormal_neg_ntokens_and_dpi_pac_
     assert ce["conformal_delta"] == pytest.approx(0.05)
     assert ce["conformal_escalation"]["method"] == "scrc_pac_rcps"
     assert ce["conformal_escalation"]["should_escalate"] is True
+
+
+def test_round2_review_edge_cases_huge_grid_size1_is_binary_and_ocr_parquet_helper_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round-2 regressions: O(n) huge `grid_size`, `grid_size=1`, `is_binary` string/np.bool_, and top-level `ocr_parquet` forwarding."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    ds = DEFAULT_OVISOCR3_X4V_CALIBRATION
+
+    # 1. Huge `grid_size` (`10**7`, `10**309`, `10**400`) on `n >= 2` finishes in O(n) (< 0.1s), never hangs/overflows,
+    #    and emits exact RFC 8259 JSON (`subnormal_delta_underflow` on `10**309`/`10**400`; `insufficient_calibration_samples` on `10**7`).
+    for g_huge, exp_warn in (
+        (10**7, "insufficient_calibration_samples"),
+        (10**309, "subnormal_delta_underflow"),
+        (10**400, "subnormal_delta_underflow"),
+    ):
+        t0 = time.perf_counter()
+        r_huge = calibrate_conformal_escalation(
+            0.10,
+            calibration=ds,
+            guarantee_type="pac_conditional_rcps",
+            delta=0.05,
+            grid_size=g_huge,
+            warn=False,
+        )
+        elapsed_s = time.perf_counter() - t0
+        assert elapsed_s < 0.1, f"grid_size={g_huge} took {elapsed_s:.3f}s"
+        assert r_huge.feasible is False and r_huge.escalate_all is True
+        assert r_huge.min_n_required is not None and r_huge.min_n_required > ds.n_cal
+        assert [w["code"] for w in r_huge.warnings] == [exp_warn]
+        encoded = json.dumps(r_huge.summary_dict(), allow_nan=False)
+        assert json.loads(encoded)["grid_size"] == g_huge
+
+    # Verify mathematical identity: g >= n produces identical rank set to brute-force for small n=11, g=11..25
+    scores_11 = tuple(-float(i) for i in range(11))
+    for g_eq in (11, 12, 17, 25):
+        fast_grid = build_conformal_rcps_candidate_thresholds(scores_11, grid_size=g_eq)
+        sorted_s = sorted(scores_11)
+        brute_ranks = sorted({(j * 11) // g_eq for j in range(1, g_eq) if 1 <= (j * 11) // g_eq < 11}, reverse=True)
+        brute_grid = (("pos_inf", None),) + tuple(("finite", 0.0 if sorted_s[i] == 0.0 else sorted_s[i]) for i in brute_ranks)
+        assert fast_grid == brute_grid
+
+    # 2. `grid_size=1` boundary -> single `("pos_inf", None)` candidate with exact `delta / 1`
+    cands_g1 = build_conformal_rcps_candidate_thresholds(ds.cal_scores, grid_size=1)
+    assert cands_g1 == (("pos_inf", None),)
+    ds_g1 = ConformalCalibrationDataset(
+        model="g1",
+        min_window_margins=tuple(10.0 - 0.05 * i for i in range(80)),
+        losses=tuple(0.0 for _ in range(80)),
+    )
+    r_g1 = ds_g1.calibrate(0.10, guarantee_type="pac_conditional_rcps", delta=0.05, grid_size=1, warn=False)
+    direct_g1 = calibrate_scrc_pac(ds_g1.cal_scores, ds_g1.losses, candidate_thresholds=[("pos_inf", None)], alpha=0.10, delta=0.05)
+    assert r_g1.calibration == direct_g1
+    assert r_g1.grid_size == 1
+    assert r_g1.threshold_kind == "pos_inf"
+    assert r_g1.calibration.details["delta_per_grid"] == pytest.approx(0.05)
+
+    # 3. `is_binary="true"` rejected with ValueError; `is_binary=np.bool_(False)` accepted as False
+    with pytest.raises(ValueError, match="is_binary"):
+        ds_g1.calibrate(0.10, guarantee_type="pac_conditional_rcps", is_binary="true", warn=False)  # type: ignore[arg-type]
+    r_np_false = ds_g1.calibrate(
+        0.10, guarantee_type="pac_conditional_rcps", delta=0.05, grid_size=1, is_binary=np.bool_(False), warn=False  # type: ignore[arg-type]
+    )
+    assert r_np_false.calibration.ucb_bound == "hoeffding_kl"
+    assert r_np_false.calibration.details["is_binary"] is False
+
+    # 4. Module-level `fast_ocr.pipeline.ocr_parquet(...)` forwards `conformal_guarantee`, `conformal_delta`, `conformal_grid_size`
+    captured_init: dict[str, Any] = {}
+    orig_init = AutoOCRPipeline.__init__
+
+    class _DummyOvis:
+        def ocr_images(self, sources: Sequence[Any], **kw: Any) -> list[OCRResult]:
+            return [_make_result(0, "ok", min_window_margin=10.5) for _ in sources]
+
+        def close(self) -> None:
+            pass
+
+    def _spy_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        captured_init.update(
+            {
+                "target_unescalated_risk": kwargs.get("target_unescalated_risk"),
+                "conformal_calibration_path": kwargs.get("conformal_calibration_path"),
+                "conformal_guarantee": kwargs.get("conformal_guarantee"),
+                "conformal_delta": kwargs.get("conformal_delta"),
+                "conformal_grid_size": kwargs.get("conformal_grid_size"),
+            }
+        )
+        kwargs["ovis_engine"] = _DummyOvis()
+        orig_init(self, *args, **kwargs)
+
+    cal_p = tmp_path / "cal_helper.json"
+    ds_g1.save_json(cal_p)
+    img_p = tmp_path / "p0.png"
+    Image.new("RGB", (32, 32), "white").save(img_p)
+    in_pq = tmp_path / "in_helper.parquet"
+    out_pq = tmp_path / "out_helper"
+    pq.write_table(pa.table({"image_path": [str(img_p)]}), in_pq)
+
+    monkeypatch.setattr(AutoOCRPipeline, "__init__", _spy_init)
+    summary = ocr_parquet(
+        in_pq,
+        out_pq,
+        backend="ovis",
+        shard_rows=1,
+        batch_size=1,
+        target_unescalated_risk=0.10,
+        conformal_calibration_path=cal_p,
+        conformal_guarantee="pac_conditional_rcps",
+        conformal_delta=0.02,
+        conformal_grid_size=4,
+    )
+    assert summary["processed_rows"] == 1
+    assert captured_init["target_unescalated_risk"] == pytest.approx(0.10)
+    assert captured_init["conformal_guarantee"] == "pac_conditional_rcps"
+    assert captured_init["conformal_delta"] == pytest.approx(0.02)
+    assert captured_init["conformal_grid_size"] == 4
+    man = json.loads((out_pq / "manifest.json").read_text(encoding="utf-8"))
+    assert man["config"]["conformal_guarantee"] == "pac_conditional_rcps"
+    assert man["config"]["conformal_delta"] == pytest.approx(0.02)
+    assert man["config"]["conformal_grid_size"] == 4

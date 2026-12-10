@@ -1001,10 +1001,13 @@ def build_conformal_rcps_candidate_thresholds(
     sorted_s = sorted(scores)
     out: list[tuple[Literal["pos_inf", "finite"], float | None]] = [("pos_inf", None)]
     if g > 1 and n > 1:
-        rank_idxs = sorted(
-            {(j * n) // g for j in range(1, g) if 1 <= (j * n) // g < n},
-            reverse=True,
-        )
+        if g >= n:
+            rank_idxs = list(range(n - 1, 0, -1))
+        else:
+            rank_idxs = sorted(
+                {(j * n) // g for j in range(1, g) if 1 <= (j * n) // g < n},
+                reverse=True,
+            )
         for idx in rank_idxs:
             val = float(sorted_s[idx])
             out.append(("finite", 0.0 if val == 0.0 else val))
