@@ -9,15 +9,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 import fcntl
+import hashlib
 import http.server
 import json
 import os
 from pathlib import Path
 import plistlib
 import signal
+import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,8 +28,10 @@ import pytest
 from fast_worker.agent import (
     AgentConfig,
     WorkerAgent,
+    _probe_git_state,
     default_service_path,
     derive_node_id,
+    discover_cached_weights,
     render_launchd_plist,
     render_systemd_unit,
 )
@@ -698,7 +703,16 @@ def test_derive_node_id_and_boot_probe_auto_lock(tmp_path: Path) -> None:
     assert isinstance(FakeCoordinatorClient(), CoordinatorClient)
     assert derive_node_id("My_Mac-Studio.local") == "my_mac-studio"
     assert derive_node_id("  GPU Node 01  ") == "gpu-node-01"
-    assert derive_node_id(None, hostname="Build-Box-02.example.lan") == "build-box-02"
+    derived_host = derive_node_id(None, hostname="Build-Box-02.example.lan")
+    expected_suffix = hashlib.sha256(b"Build-Box-02.example.lan").hexdigest()[:6]
+    assert derived_host.endswith(f"-{expected_suffix}")
+    assert "build-box" not in derived_host
+    assert "example" not in derived_host
+    assert derive_node_id(None, hostname="Build-Box-02.example.lan") == derived_host
+    assert (
+        derive_node_id(None, hostname="Build-Box-02.example.lan", chip="M4 Pro", ram_gb=48.0)
+        == f"m4pro-48g-{expected_suffix}"
+    )
     assert derive_node_id("...") == "node"
     assert len(derive_node_id("a" * 200)) <= 128
 
@@ -729,16 +743,23 @@ def test_derive_node_id_and_boot_probe_auto_lock(tmp_path: Path) -> None:
     client_m5 = FakeCoordinatorClient()
     agent_m5 = WorkerAgent(
         client_m5,
-        AgentConfig(state_dir=tmp_path / "m5", tags=("lab",), has_weights=("w1",)),
+        AgentConfig(
+            state_dir=tmp_path / "m5",
+            tags=("lab",),
+            has_weights=("w1",),
+            auto_scan_weights=False,
+        ),
         probe=m5_probe,
         executor=MockExecutor(),  # type: ignore[arg-type]
     )
-    assert agent_m5.node_id == "m5-studio"
+    expected_m5_id = f"m5max-128g-{hashlib.sha256(b'm5-studio.local').hexdigest()[:6]}"
+    assert agent_m5.node_id == expected_m5_id
+    assert "m5-studio" not in agent_m5.node_id
     agent_m5.start()
     try:
         assert len(client_m5.register_calls) == 1
         reg_id, reg_caps, reg_cfg = client_m5.register_calls[0]
-        assert reg_id == "m5-studio"
+        assert reg_id == expected_m5_id
         assert reg_caps.has_nax is True
         assert reg_caps.gpu_cores == 40
         assert reg_caps.tags == ["lab"]
@@ -752,7 +773,7 @@ def test_derive_node_id_and_boot_probe_auto_lock(tmp_path: Path) -> None:
     client_m4 = FakeCoordinatorClient()
     agent_m4 = WorkerAgent(
         client_m4,
-        AgentConfig(state_dir=tmp_path / "m4"),
+        AgentConfig(state_dir=tmp_path / "m4", auto_scan_weights=False),
         probe=FakeProbe(),
         executor=MockExecutor(),  # type: ignore[arg-type]
     )
@@ -787,13 +808,15 @@ def test_derive_node_id_and_boot_probe_auto_lock(tmp_path: Path) -> None:
     client_lin = FakeCoordinatorClient()
     agent_lin = WorkerAgent(
         client_lin,
-        AgentConfig(state_dir=tmp_path / "lin"),
+        AgentConfig(state_dir=tmp_path / "lin", auto_scan_weights=False),
         probe=linux_probe,
         executor=MockExecutor(),  # type: ignore[arg-type]
     )
+    expected_lin_id = f"x86_64-64g-{hashlib.sha256(b'linux-worker.internal').hexdigest()[:6]}"
     agent_lin.start()
     try:
-        assert agent_lin.node_id == "linux-worker"
+        assert agent_lin.node_id == expected_lin_id
+        assert "linux-worker" not in agent_lin.node_id
         assert client_lin.register_calls[0][2] is not None
         assert client_lin.register_calls[0][2].legacy_gpu_lock_path is None
     finally:
@@ -3399,3 +3422,937 @@ def test_pausable_cpu_sigstop_strict_bench_and_sigcont_resume_real_store_and_exe
         store.close()
         if cpu_pgid is not None:
             assert list_pgid_pids(cpu_pgid) == []
+
+
+# ---------------------------------------------------------------------------
+# 11. Iteration Features: Leak-Safe Node ID, Zero-Lock Preflight, Weight Auto-Scan,
+#     Live Liveness & Flock Holder, Row-61 Receipts, APFS CoW Overlay & Rsync Pull
+# ---------------------------------------------------------------------------
+
+
+def test_derive_node_id_leak_safe_slug_and_lazy_probe_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fs-sgkq: leak-safe hardware slug, explicit override passthrough, lazy probe & fallback."""
+    from fast_worker import telemetry as telemetry_mod
+
+    secret_host = "private-workstation-99.corp.local"
+    h6 = hashlib.sha256(secret_host.encode("utf-8")).hexdigest()[:6]
+
+    # Explicit override always passes through verbatim (sanitized), never probing telemetry.
+    probe_calls = {"n": 0}
+
+    def _boom_probe() -> Any:
+        probe_calls["n"] += 1
+        raise AssertionError("probe_host_capabilities should not be called")
+
+    monkeypatch.setattr(telemetry_mod, "probe_host_capabilities", _boom_probe, raising=False)
+    assert derive_node_id("explicit-gpu-01", hostname=secret_host) == "explicit-gpu-01"
+    assert (
+        derive_node_id(None, hostname=secret_host, chip="Apple M4 Pro", ram_gb=48.0)
+        == f"m4pro-48g-{h6}"
+    )
+    assert derive_node_id(None, hostname=secret_host, chip="arm64") == f"arm64-{h6}"
+    assert derive_node_id(None, hostname=secret_host, chip="") == f"node-{h6}"
+    assert probe_calls["n"] == 0
+
+    # When neither explicit nor (chip, ram_gb) is given, lazily calls telemetry.probe_host_capabilities().
+    def _fake_probe() -> NodeCapabilities:
+        probe_calls["n"] += 1
+        return NodeCapabilities(chip_family="M4 Pro", arch="arm64", mem_gb=48.0)
+
+    monkeypatch.setattr(telemetry_mod, "probe_host_capabilities", _fake_probe, raising=False)
+    slug = derive_node_id(None, hostname=secret_host)
+    assert slug == f"m4pro-48g-{h6}"
+    assert "private-workstation" not in slug
+    assert "corp" not in slug
+    assert probe_calls["n"] == 1
+    # Deterministic across repeated calls.
+    assert derive_node_id(None, hostname=secret_host) == slug
+
+    # Fail-soft to platform.machine() when probe raises.
+    def _failing_probe() -> Any:
+        raise RuntimeError("sysctl unavailable")
+
+    monkeypatch.setattr(telemetry_mod, "probe_host_capabilities", _failing_probe, raising=False)
+    monkeypatch.setattr("fast_worker.agent.platform.machine", lambda: "arm64")
+    fallback_slug = derive_node_id(None, hostname=secret_host)
+    assert fallback_slug == f"arm64-{h6}"
+    assert "private-workstation" not in fallback_slug
+
+    # Fail-soft to node-<6hex> if platform.machine() is empty.
+    monkeypatch.setattr("fast_worker.agent.platform.machine", lambda: "")
+    assert derive_node_id(None, hostname=secret_host) == f"node-{h6}"
+
+
+def test_zero_lock_preflight_fail_fast_timeout_and_success(tmp_path: Path) -> None:
+    """fs-hv9y: preflight fails fast BEFORE eviction, quiescence, or flock, and runs normally on exit 0."""
+    workdir = tmp_path / "job_wd"
+    workdir.mkdir()
+    lock_file = tmp_path / "held_gpu.lock"
+    lock_file.write_text("", encoding="utf-8")
+
+    # Hold external flock so any attempt to acquire legacy_flock would immediately raise LegacyLockBusyError!
+    ext_fd = os.open(str(lock_file), os.O_RDWR)
+    fcntl.flock(ext_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        evict_calls = {"n": 0}
+        quiesce_calls = {"n": 0}
+
+        class _NeverCalledEvictor:
+            def evict(self, url: str, *, timeout_sec: float = 10.0) -> EvictionResult:
+                evict_calls["n"] += 1
+                return EvictionResult(
+                    url=url,
+                    ok=True,
+                    state="UNLOADED",
+                    evicted=True,
+                    active_requests=0,
+                    attempts=1,
+                    elapsed_ms=1.0,
+                )
+
+        def _counting_quiesce(**kwargs: Any) -> QuiescenceReport:
+            quiesce_calls["n"] += 1
+            return QuiescenceReport(
+                quiescent=True,
+                contender_count=0,
+                categories=[],
+                contenders=[],
+                agx_util_pct=0.0,
+                external_flock_held=False,
+                reason="quiescent",
+            )
+
+        # Subtest A: strict BENCH job whose preflight exits 7 -> fails immediately with zero lock/evict/launch!
+        client_a = FakeCoordinatorClient()
+        mock_exec_a = MockExecutor()
+        bad_bench = _make_job(
+            "bench-preflight-fail",
+            profile=Profile.BENCH,
+            cwd=str(workdir),
+            preflight_cmd="echo 'missing weights file' >&2; exit 7",
+            fencing_token=3,
+        )
+        sent_a = {"done": False}
+        client_a.claim_handler = lambda n, ttl, tel: (
+            ClaimResult(job=bad_bench)
+            if not sent_a["done"] and not sent_a.__setitem__("done", True)
+            else ClaimResult(job=None, retry_after_sec=0.05)
+        )
+
+        agent_a = WorkerAgent(
+            client_a,
+            AgentConfig(
+                state_dir=tmp_path / "state_a",
+                legacy_gpu_lock_path=str(lock_file),
+                evict_server_urls=("http://127.0.0.1:19997",),
+                burden_interval_sec=5.0,
+                claim_poll_sec=0.02,
+                auto_scan_weights=False,
+            ),
+            probe=FakeProbe(),
+            executor=mock_exec_a,  # type: ignore[arg-type]
+            evictor=_NeverCalledEvictor(),
+            quiescence_checker=_counting_quiesce,
+        )
+        agent_a.start()
+        try:
+            _wait_until(
+                lambda: len(client_a.completions) == 1,
+                timeout=5.0,
+                message="preflight failure did not complete job promptly",
+            )
+        finally:
+            agent_a.shutdown(grace_sec=0.5)
+
+        comp_a = client_a.completions[0]
+        assert comp_a["job_id"] == "bench-preflight-fail"
+        assert comp_a["state"] == "failed"
+        assert comp_a["exit_code"] == 7
+        assert "preflight_failed" in (comp_a["failure_reason"] or "")
+        assert "missing weights file" in (comp_a["failure_reason"] or "")
+        assert client_a.releases == []
+        assert mock_exec_a.handles == {}
+        assert evict_calls["n"] == 0
+        # Only registration/claim quiescence scan ran; never strict precheck eviction or executor launch!
+        receipt_a = JobReceipt.from_dict(comp_a["receipt"])
+        assert receipt_a.exit_code == 7
+        assert receipt_a.extra.get("preflight_failed") is True
+        assert receipt_a.valid_row61 is False
+        shipped_a = b"".join(client_a.log_chunks.get("bench-preflight-fail", [])).decode("utf-8")
+        assert "preflight failed" in shipped_a
+        assert "missing weights file" in shipped_a
+
+        # Subtest B: preflight timeout fails promptly and cleans up child PGID without locking/evicting.
+        client_b = FakeCoordinatorClient()
+        mock_exec_b = MockExecutor()
+        slow_pf = _make_job(
+            "bench-preflight-timeout",
+            profile=Profile.BENCH,
+            cwd=str(workdir),
+            timeout_sec=0.25,
+            preflight_cmd="sleep 30",
+            fencing_token=4,
+        )
+        sent_b = {"done": False}
+        client_b.claim_handler = lambda n, ttl, tel: (
+            ClaimResult(job=slow_pf)
+            if not sent_b["done"] and not sent_b.__setitem__("done", True)
+            else ClaimResult(job=None, retry_after_sec=0.05)
+        )
+        agent_b = WorkerAgent(
+            client_b,
+            AgentConfig(
+                state_dir=tmp_path / "state_b",
+                legacy_gpu_lock_path=str(lock_file),
+                evict_server_urls=("http://127.0.0.1:19998",),
+                burden_interval_sec=5.0,
+                claim_poll_sec=0.02,
+                auto_scan_weights=False,
+            ),
+            probe=FakeProbe(),
+            executor=mock_exec_b,  # type: ignore[arg-type]
+            evictor=_NeverCalledEvictor(),
+        )
+        t0 = time.monotonic()
+        agent_b.start()
+        try:
+            _wait_until(
+                lambda: len(client_b.completions) == 1,
+                timeout=4.0,
+                message="preflight timeout did not fail promptly",
+            )
+            assert time.monotonic() - t0 < 3.5
+        finally:
+            agent_b.shutdown(grace_sec=0.5)
+
+        comp_b = client_b.completions[0]
+        assert comp_b["state"] == "failed"
+        assert "preflight_timeout" in (comp_b["failure_reason"] or "")
+        assert mock_exec_b.handles == {}
+        assert evict_calls["n"] == 0
+    finally:
+        fcntl.flock(ext_fd, fcntl.LOCK_UN)
+        os.close(ext_fd)
+
+    # Subtest C: preflight exits 0 -> main command runs in workdir and succeeds!
+    client_c = FakeCoordinatorClient()
+    marker = workdir / "pf_ok.txt"
+    good_job = _make_job(
+        "cpu-preflight-ok",
+        profile=Profile.CPU,
+        cwd=str(workdir),
+        preflight_cmd="echo READY > pf_ok.txt",
+        cmd=[
+            sys.executable,
+            "-c",
+            "from pathlib import Path; print('MAIN_SAW:' + Path('pf_ok.txt').read_text().strip())",
+        ],
+    )
+    sent_c = {"done": False}
+    client_c.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=good_job)
+        if not sent_c["done"] and not sent_c.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    agent_c = WorkerAgent(
+        client_c,
+        AgentConfig(
+            state_dir=tmp_path / "state_c",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            log_flush_interval_sec=0.04,
+            auto_scan_weights=False,
+        ),
+        probe=FakeProbe(),
+        executor=JobExecutor(),
+    )
+    agent_c.start()
+    try:
+        _wait_until(lambda: len(client_c.completions) == 1, timeout=5.0)
+    finally:
+        agent_c.shutdown(grace_sec=1.0)
+
+    assert marker.exists()
+    assert client_c.completions[0]["state"] == "succeeded"
+    assert client_c.completions[0]["exit_code"] == 0
+    shipped_c = b"".join(client_c.log_chunks.get("cpu-preflight-ok", [])).decode("utf-8")
+    assert "MAIN_SAW:READY" in shipped_c
+
+
+def test_discover_cached_weights_filters_readme_only_and_registers_on_boot(
+    tmp_path: Path,
+) -> None:
+    """fs-hv9y: discover_cached_weights detects real weights, rejects README-only/dangling snapshots."""
+    hf_home = tmp_path / "hf_home"
+    hub = hf_home / "hub"
+
+    # 1. Valid safetensors snapshot.
+    s1 = hub / "models--mlx-community--Qwen3-32B-4bit" / "snapshots" / "rev1"
+    s1.mkdir(parents=True)
+    (s1 / "model.safetensors").write_bytes(b"weights")
+
+    # 2. Valid .mlmodelc directory bundle inside snapshot.
+    s2 = hub / "models--acme--vision-ane" / "snapshots" / "rev2" / "encoder.mlmodelc"
+    s2.mkdir(parents=True)
+    (s2 / "model.mil").write_text("mil", encoding="utf-8")
+
+    # 3. Valid Hugging Face relative symlink into blobs/.
+    m3 = hub / "models--acme--sym-model"
+    (m3 / "blobs").mkdir(parents=True)
+    (m3 / "blobs" / "blob_abc").write_bytes(b"real-blob")
+    s3 = m3 / "snapshots" / "rev3"
+    s3.mkdir(parents=True)
+    os.symlink("../../blobs/blob_abc", s3 / "model.bin")
+
+    # 4. README-only incomplete snapshot (MUST be ignored!).
+    s4 = hub / "models--openai--gpt-oss-20b" / "snapshots" / "rev4"
+    s4.mkdir(parents=True)
+    (s4 / "README.md").write_text("# incomplete", encoding="utf-8")
+    (s4 / "config.json").write_text("{}", encoding="utf-8")
+
+    # 5. Broken symlink snapshot (MUST be ignored!).
+    s5 = hub / "models--broken--dangling-7b" / "snapshots" / "rev5"
+    s5.mkdir(parents=True)
+    os.symlink("../../blobs/does_not_exist", s5 / "model.safetensors")
+
+    # 6. No snapshots directory at all (MUST be ignored!).
+    (hub / "models--empty--no-snaps").mkdir(parents=True)
+
+    # 7. Custom weights_dirs with valid .npz/.aimodel and invalid README-only dir.
+    wdir = tmp_path / "local_weights"
+    (wdir / "custom-npz").mkdir(parents=True)
+    (wdir / "custom-npz" / "weights.npz").write_bytes(b"npz")
+    (wdir / "custom-aimodel").mkdir(parents=True)
+    (wdir / "custom-aimodel" / "net.aimodel").write_bytes(b"ai")
+    (wdir / "readme-only-local").mkdir(parents=True)
+    (wdir / "readme-only-local" / "README.md").write_text("only readme", encoding="utf-8")
+
+    discovered = discover_cached_weights(
+        [wdir],
+        hf_home=hf_home,
+        explicit=("pinned-first", "vision-ane"),
+    )
+    # Explicit entries come first in order, deduplicated.
+    assert discovered[0] == "pinned-first"
+    assert discovered[1] == "vision-ane"
+    assert discovered.count("vision-ane") == 1
+    assert "mlx-community/Qwen3-32B-4bit" in discovered
+    assert "Qwen3-32B-4bit" in discovered
+    assert "acme/vision-ane" in discovered
+    assert "acme/sym-model" in discovered
+    assert "sym-model" in discovered
+    assert "custom-npz" in discovered
+    assert "custom-aimodel" in discovered
+    # README-only, dangling symlink, and empty models MUST be absent!
+    assert "openai/gpt-oss-20b" not in discovered
+    assert "gpt-oss-20b" not in discovered
+    assert "broken/dangling-7b" not in discovered
+    assert "dangling-7b" not in discovered
+    assert "empty/no-snaps" not in discovered
+    assert "readme-only-local" not in discovered
+
+    # Bounded max_entries preserves explicit first.
+    capped = discover_cached_weights([wdir], hf_home=hf_home, explicit=("pinned-first",), max_entries=3)
+    assert len(capped) == 3
+    assert capped[0] == "pinned-first"
+
+    # WorkerAgent advertises auto-discovered weights on registration.
+    client = FakeCoordinatorClient()
+    probe = FakeProbe(
+        hw=replace(FakeProbe().hw, has_weights=[]),
+    )
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            has_weights=("explicit-w",),
+            weights_dirs=(str(wdir),),
+            hf_home=str(hf_home),
+            auto_scan_weights=True,
+        ),
+        probe=probe,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        reg_caps = client.register_calls[0][1]
+        assert reg_caps.has_weights[0] == "explicit-w"
+        assert "mlx-community/Qwen3-32B-4bit" in reg_caps.has_weights
+        assert "Qwen3-32B-4bit" in reg_caps.has_weights
+        assert "custom-npz" in reg_caps.has_weights
+        assert "openai/gpt-oss-20b" not in reg_caps.has_weights
+    finally:
+        agent.shutdown(grace_sec=0.5)
+
+
+def test_liveness_forwarding_overrun_cap_flock_holder_and_swap_free(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fs-tvaw: overrun cap, flock holder inspection, swap_free_mib, and live heartbeat liveness."""
+    from fast_worker import legacy_lock as legacy_lock_mod
+
+    # 1. External flock holder + swap_free_mib forwarded into NodeTelemetry.
+    lock_file = tmp_path / "ext.lock"
+    lock_file.write_text("", encoding="utf-8")
+    ext_fd = os.open(str(lock_file), os.O_RDWR)
+    fcntl.flock(ext_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        monkeypatch.setattr(
+            legacy_lock_mod,
+            "inspect_external_flock_holder",
+            lambda path: f"pid=4242 bench.py ({Path(path).name})",
+            raising=False,
+        )
+
+        class _SwapFreeProbe(FakeProbe):
+            def sample_burden(self) -> Any:
+                base = super().sample_burden()
+                data = base.to_dict()
+                data["swap_free_mib"] = 2048.5
+                return SimpleNamespace(**data)
+
+        client_t = FakeCoordinatorClient()
+        agent_t = WorkerAgent(
+            client_t,
+            AgentConfig(
+                state_dir=tmp_path / "state_t",
+                legacy_gpu_lock_path=str(lock_file),
+                auto_scan_weights=False,
+            ),
+            probe=_SwapFreeProbe(),
+            executor=MockExecutor(),  # type: ignore[arg-type]
+        )
+        _, tel = agent_t._sample_and_assess_burden(force_quiescence_scan=True)  # noqa: SLF001
+        assert tel.external_flock_held is True
+        assert tel.external_flock_holder == "pid=4242 bench.py (ext.lock)"
+        assert tel.swap_free_mib == pytest.approx(2048.5)
+    finally:
+        fcntl.flock(ext_fd, fcntl.LOCK_UN)
+        os.close(ext_fd)
+
+    # 2. Default overrun cap via effective_wall_timeout_sec (bounded vs unbounded vs explicit).
+    client_cap = FakeCoordinatorClient()
+    mock_exec_cap = MockExecutor()
+    j_default = _make_job("j-default-cap", profile=Profile.CPU, est_sec=120.0)
+    j_unbounded = _make_job("j-unbounded", profile=Profile.CPU, est_sec=120.0, unbounded=True)
+    j_explicit = _make_job("j-explicit", profile=Profile.CPU, est_sec=120.0, timeout_sec=45.0)
+    cap_q = [j_default, j_unbounded, j_explicit]
+    cap_lock = threading.Lock()
+
+    def _cap_claim(n: str, ttl: float, tel: NodeTelemetry | None) -> ClaimResult:
+        with cap_lock:
+            if cap_q:
+                return ClaimResult(job=cap_q.pop(0))
+        return ClaimResult(job=None, retry_after_sec=0.05)
+
+    client_cap.claim_handler = _cap_claim
+    agent_cap = WorkerAgent(
+        client_cap,
+        AgentConfig(
+            state_dir=tmp_path / "state_cap",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            auto_scan_weights=False,
+        ),
+        probe=FakeProbe(),
+        executor=mock_exec_cap,  # type: ignore[arg-type]
+    )
+    agent_cap.start()
+    try:
+        _wait_until(lambda: len(mock_exec_cap.specs) == 3, timeout=5.0)
+        assert mock_exec_cap.specs["j-default-cap"].timeout_sec == pytest.approx(720.0)
+        assert mock_exec_cap.specs["j-unbounded"].timeout_sec is None
+        assert mock_exec_cap.specs["j-explicit"].timeout_sec == pytest.approx(45.0)
+    finally:
+        for h in list(mock_exec_cap.handles.values()):
+            h.finish()
+        agent_cap.shutdown(grace_sec=1.0)
+
+    # 3. Live liveness forwarding (last_output_at + last_log_line) to client.heartbeat_job!
+    class _LivenessClient(FakeCoordinatorClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.liveness_heartbeats: list[tuple[str, float | None, str | None]] = []
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            last_output_at: float | None = None,
+            last_log_line: str | None = None,
+        ) -> LeaseHeartbeatResult:
+            with self.lock:
+                self.liveness_heartbeats.append((job_id, last_output_at, last_log_line))
+            return super().heartbeat_job(
+                job_id,
+                node_id,
+                fencing_token,
+                lease_ttl_sec=lease_ttl_sec,
+            )
+
+    client_live = _LivenessClient()
+    stop_flag = tmp_path / "live.stop"
+    live_script = (
+        "import pathlib, time\n"
+        f"stop = pathlib.Path({str(stop_flag)!r})\n"
+        "print('\\x1b[32mepoch 1/3 loss=0.42\\x1b[0m', flush=True)\n"
+        "while not stop.exists():\n"
+        "    time.sleep(0.03)\n"
+    )
+    live_job = _make_job(
+        "job-live-hb",
+        profile=Profile.CPU,
+        cmd=[sys.executable, "-c", live_script],
+    )
+    sent_live = {"done": False}
+    client_live.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=live_job)
+        if not sent_live["done"] and not sent_live.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    agent_live = WorkerAgent(
+        client_live,
+        AgentConfig(
+            state_dir=tmp_path / "state_live",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            lease_ttl_sec=0.6,
+            lease_heartbeat_sec=0.04,
+            log_flush_interval_sec=0.03,
+            auto_scan_weights=False,
+        ),
+        probe=FakeProbe(),
+        executor=JobExecutor(),
+    )
+    agent_live.start()
+    try:
+        _wait_until(
+            lambda: any(
+                out_at is not None and line == "epoch 1/3 loss=0.42"
+                for _, out_at, line in client_live.liveness_heartbeats
+            ),
+            timeout=5.0,
+            message=f"expected liveness heartbeat, saw {client_live.liveness_heartbeats!r}",
+        )
+        stop_flag.write_text("1", encoding="utf-8")
+        _wait_until(lambda: len(client_live.completions) == 1, timeout=5.0)
+    finally:
+        stop_flag.write_text("1", encoding="utf-8")
+        agent_live.shutdown(grace_sec=1.0)
+
+    # 4. Also verify polling handle.last_output_at / handle.last_log_line forwards cleanly.
+    from fast_worker.agent import _ActiveJob
+
+    polled_handle = MockHandle(ExecutionSpec(job_id="j-poll", cmd=["true"]), pgid=51234)
+    polled_handle.last_output_at = 1700000123.5  # type: ignore[attr-defined]
+    polled_handle.last_log_line = "step=42 tok/s=98.4"  # type: ignore[attr-defined]
+    entry_poll = _ActiveJob(job=_make_job("j-poll"), fencing_token=1, handle=polled_handle)  # type: ignore[arg-type]
+    hb_kw = agent_live._heartbeat_liveness_kwargs(entry_poll)  # noqa: SLF001
+    assert hb_kw == {"last_output_at": 1700000123.5, "last_log_line": "step=42 tok/s=98.4"}
+
+
+def test_row61_receipt_git_state_and_valid_row61(tmp_path: Path) -> None:
+    """fs-h6n7: _probe_git_state + JobReceipt git_head, git_dirty, and valid_row61."""
+    # Non-git directory fails soft cleanly.
+    non_git = tmp_path / "not_a_repo"
+    non_git.mkdir()
+    assert _probe_git_state(non_git) == (None, None)
+    assert _probe_git_state(None) == (None, None)
+
+    # Create a real temporary git repo.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "ci@example.test"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "CI"], cwd=str(repo), check=True)
+    tracked = repo / "app.py"
+    tracked.write_text("print('v1')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+
+    head_sha, dirty = _probe_git_state(repo)
+    assert head_sha is not None and len(head_sha) >= 7
+    assert dirty is False
+
+    # Run a clean Row-61 job in the clean repo -> valid_row61=True, git_dirty=False.
+    client_clean = FakeCoordinatorClient()
+    probe_clean = FakeProbe()
+    probe_clean.update_sample(
+        swap_used_mib=50.0,
+        agx_device_util_pct=1.0,
+        gpu_cltm_clamped_frac=0.0,
+    )
+    job_clean = _make_job(
+        "row61-clean",
+        profile=Profile.BENCH,
+        cwd=str(repo),
+        cmd=[sys.executable, "-c", "print('bench ok')"],
+    )
+    sent_clean = {"done": False}
+    client_clean.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=job_clean)
+        if not sent_clean["done"] and not sent_clean.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    agent_clean = WorkerAgent(
+        client_clean,
+        AgentConfig(
+            state_dir=tmp_path / "state_clean",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            auto_scan_weights=False,
+        ),
+        probe=probe_clean,
+        executor=JobExecutor(),
+    )
+    agent_clean.start()
+    try:
+        _wait_until(lambda: len(client_clean.completions) == 1, timeout=5.0)
+    finally:
+        agent_clean.shutdown(grace_sec=1.0)
+
+    r_clean = JobReceipt.from_dict(client_clean.completions[0]["receipt"])
+    assert r_clean.git_head == head_sha
+    assert r_clean.git_dirty is False
+    assert r_clean.valid_row61 is True
+    assert "git_dirty_note" not in r_clean.extra
+
+    # Dirty the tracked file AND introduce swap growth during execution -> git_dirty=True, valid_row61=False.
+    tracked.write_text("print('v2-dirty')\n", encoding="utf-8")
+    client_dirty = FakeCoordinatorClient()
+    probe_dirty = FakeProbe()
+    probe_dirty.update_sample(swap_used_mib=50.0, agx_device_util_pct=0.5, gpu_cltm_clamped_frac=0.0)
+    mock_exec_dirty = MockExecutor()
+    job_dirty = _make_job("row61-dirty", profile=Profile.BENCH, cwd=str(repo))
+    sent_dirty = {"done": False}
+    client_dirty.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=job_dirty)
+        if not sent_dirty["done"] and not sent_dirty.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    agent_dirty = WorkerAgent(
+        client_dirty,
+        AgentConfig(
+            state_dir=tmp_path / "state_dirty",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            auto_scan_weights=False,
+        ),
+        probe=probe_dirty,
+        executor=mock_exec_dirty,  # type: ignore[arg-type]
+    )
+    agent_dirty.start()
+    try:
+        _wait_until(lambda: "row61-dirty" in mock_exec_dirty.handles, timeout=5.0)
+        # Swap grows while job runs -> swap_delta_mib == +15.0 -> invalid Row-61!
+        probe_dirty.update_sample(swap_used_mib=65.0)
+        mock_exec_dirty.handles["row61-dirty"].finish()
+        _wait_until(lambda: len(client_dirty.completions) == 1, timeout=5.0)
+    finally:
+        agent_dirty.shutdown(grace_sec=1.0)
+
+    r_dirty = JobReceipt.from_dict(client_dirty.completions[0]["receipt"])
+    assert r_dirty.git_head == head_sha
+    assert r_dirty.git_dirty is True
+    assert "git_dirty_note" in r_dirty.extra
+    assert r_dirty.swap_delta_mib == pytest.approx(15.0)
+    assert r_dirty.valid_row61 is False
+
+
+def test_apfs_cow_overlay_and_symlink_escape_rejection(tmp_path: Path) -> None:
+    """fs-hv9y: overlay_cow_artifacts clones packages/*/{artifacts,build}, rejects symlink escapes, wires into HttpBundleSyncer."""
+    from fast_worker.sync import (
+        BundleSecurityError,
+        BundleWorkspaceSyncer,
+        HttpBundleSyncer,
+        overlay_cow_artifacts,
+        pack_bundle,
+    )
+
+    assert BundleWorkspaceSyncer is HttpBundleSyncer
+
+    base_repo = tmp_path / "base_repo"
+    (base_repo / "packages" / "fast-bge-small" / "artifacts").mkdir(parents=True)
+    (base_repo / "packages" / "fast-bge-small" / "artifacts" / "model.bin").write_bytes(b"bge-data")
+    (base_repo / "packages" / "fast-bge-small" / "build").mkdir(parents=True)
+    (base_repo / "packages" / "fast-bge-small" / "build" / "lib.o").write_bytes(b"obj-data")
+
+    target_dir = tmp_path / "target"
+    # Pre-create build/ in target to verify existing target subdirs are NOT overwritten.
+    (target_dir / "packages" / "fast-bge-small" / "build").mkdir(parents=True)
+    (target_dir / "packages" / "fast-bge-small" / "build" / "keep.txt").write_text("keep", encoding="utf-8")
+
+    cloned = overlay_cow_artifacts(base_repo, target_dir)
+    assert cloned == ["packages/fast-bge-small/artifacts"]
+    assert (target_dir / "packages" / "fast-bge-small" / "artifacts" / "model.bin").read_bytes() == b"bge-data"
+    assert (target_dir / "packages" / "fast-bge-small" / "build" / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert not (target_dir / "packages" / "fast-bge-small" / "build" / "lib.o").exists()
+
+    # Verify fallback when cp -cR fails (e.g. non-APFS volume) using injected runner stub.
+    target_fb = tmp_path / "target_fb"
+    target_fb.mkdir()
+    invoked_cmds: list[list[str]] = []
+
+    def _fallback_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        invoked_cmds.append(list(cmd))
+        if cmd[:2] == ["cp", "-cR"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "Operation not supported")
+        # Fall back to real cp -a (or copytree if cp -a fails)
+        return subprocess.CompletedProcess(cmd, 1, "", "simulated fallback")
+
+    cloned_fb = overlay_cow_artifacts(base_repo, target_fb, runner=_fallback_runner)
+    assert cloned_fb == ["packages/fast-bge-small/artifacts", "packages/fast-bge-small/build"]
+    if sys.platform == "darwin":
+        assert any(c[:2] == ["cp", "-cR"] for c in invoked_cmds)
+    assert any(c[:2] == ["cp", "-a"] for c in invoked_cmds)
+    assert (target_fb / "packages" / "fast-bge-small" / "artifacts" / "model.bin").read_bytes() == b"bge-data"
+
+    # Symlink escape rejection: top-level subdir symlink outside base_repo.
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("top-secret", encoding="utf-8")
+    evil_base_1 = tmp_path / "evil_base_1"
+    (evil_base_1 / "packages" / "pkg-a").mkdir(parents=True)
+    os.symlink(str(outside), evil_base_1 / "packages" / "pkg-a" / "artifacts")
+    t_evil_1 = tmp_path / "t_evil_1"
+    t_evil_1.mkdir()
+    with pytest.raises(BundleSecurityError):
+        overlay_cow_artifacts(evil_base_1, t_evil_1)
+
+    # Symlink escape rejection: nested file symlink escaping base_repo.
+    evil_base_2 = tmp_path / "evil_base_2"
+    (evil_base_2 / "packages" / "pkg-b" / "artifacts").mkdir(parents=True)
+    os.symlink(str(outside / "secret.txt"), evil_base_2 / "packages" / "pkg-b" / "artifacts" / "leak.txt")
+    t_evil_2 = tmp_path / "t_evil_2"
+    t_evil_2.mkdir()
+    with pytest.raises(BundleSecurityError):
+        overlay_cow_artifacts(evil_base_2, t_evil_2)
+
+    # Wired into HttpBundleSyncer.materialize_for_job when job.cow_overlay=True!
+    bundle_src = tmp_path / "bundle_src"
+    bundle_src.mkdir()
+    (bundle_src / "script.py").write_text("print('hi')\n", encoding="utf-8")
+    archive_bytes, bundle_sha = pack_bundle(bundle_src)
+
+    class _BundleClient(FakeCoordinatorClient):
+        def download_bundle(self, bundle_id: str) -> bytes:
+            assert bundle_id == bundle_sha
+            return archive_bytes
+
+    syncer = HttpBundleSyncer(base_repo_dir=base_repo)
+    cow_job = _make_job(
+        "job-cow-bundle",
+        profile=Profile.CPU,
+        sync_mode="bundle",
+        bundle_id=bundle_sha,
+        cow_overlay=True,
+    )
+    work_root = tmp_path / "work_root"
+    mat_dir = syncer.materialize_for_job(cow_job, _BundleClient(), work_root)
+    try:
+        assert (mat_dir / "script.py").exists()
+        assert (mat_dir / "packages" / "fast-bge-small" / "artifacts" / "model.bin").read_bytes() == b"bge-data"
+    finally:
+        syncer.cleanup_workdir(cow_job, mat_dir)
+
+
+def test_rsync_artifact_pull_sha256_verification_and_fail_closed_delete(tmp_path: Path) -> None:
+    """fs-hv9y: pull_artifacts_rsync + SHA-256 verification (pass, mismatch fail-closed, delete_remote)."""
+    from fast_worker.sync import (
+        ArtifactSyncError,
+        BundleSecurityError,
+        RsyncArtifactSyncer,
+        compute_file_sha256,
+        pull_artifacts_rsync,
+        verify_sha256_manifest,
+    )
+
+    # Helper payload & exact SHA-256.
+    src_payload = b"large-model-checkpoint-bytes-1234567890"
+    src_file = tmp_path / "source_weights.safetensors"
+    src_file.write_bytes(src_payload)
+    expected_digest = compute_file_sha256(src_file)
+    assert expected_digest == hashlib.sha256(src_payload).hexdigest()
+
+    # 1. Pass case (delete_remote=False) + exact rsync argv check (zero shell=True).
+    dest_ok = tmp_path / "dest_ok"
+    calls_ok: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _sim_rsync_ok(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls_ok.append((list(cmd), dict(kwargs)))
+        assert kwargs.get("shell") is None or kwargs.get("shell") is False
+        if cmd[0] == "rsync":
+            (dest_ok / "weights.safetensors").write_bytes(src_payload)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res_ok = pull_artifacts_rsync(
+        "worker@10.0.0.12",
+        ["/var/tmp/fw/job-1/weights.safetensors"],
+        dest_ok,
+        expected_sha256={"weights.safetensors": expected_digest},
+        delete_remote=False,
+        runner=_sim_rsync_ok,
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["verified"] is True
+    assert res_ok["deleted_remote"] is False
+    assert res_ok["sha256"] == {"weights.safetensors": expected_digest}
+    assert len(calls_ok) == 1
+    rsync_argv = calls_ok[0][0]
+    assert rsync_argv[:5] == ["rsync", "-a", "--partial", "--protect-args", "-e"]
+    assert "ServerAliveInterval=15" in rsync_argv[5]
+    assert "ServerAliveCountMax=3" in rsync_argv[5]
+    assert "BatchMode=yes" in rsync_argv[5]
+    assert "worker@10.0.0.12:/var/tmp/fw/job-1/weights.safetensors" in rsync_argv
+    assert verify_sha256_manifest(dest_ok, {"weights.safetensors": expected_digest}) == {
+        "weights.safetensors": expected_digest
+    }
+
+    # 2. Pass case with delete_remote=True -> remote rm runs ONLY AFTER SHA-256 verified!
+    dest_del = tmp_path / "dest_del"
+    calls_del: list[list[str]] = []
+
+    def _sim_rsync_del(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls_del.append(list(cmd))
+        if cmd[0] == "rsync":
+            (dest_del / "weights.safetensors").write_bytes(src_payload)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    syncer = RsyncArtifactSyncer("worker@10.0.0.12", delete_remote=True, runner=_sim_rsync_del)
+    res_del = syncer.pull(
+        ["/var/tmp/fw/job-1/weights.safetensors"],
+        dest_del,
+        expected_sha256={"weights.safetensors": expected_digest},
+    )
+    assert res_del["deleted_remote"] is True
+    assert len(calls_del) == 2
+    assert calls_del[0][0] == "rsync"
+    assert calls_del[1][0] == "ssh"
+    assert "rm -rf -- /var/tmp/fw/job-1/weights.safetensors" in calls_del[1][-1]
+
+    # 3. SHA-256 mismatch fail-closed: raises BundleSecurityError and NEVER deletes remote!
+    dest_bad = tmp_path / "dest_bad"
+    calls_bad: list[list[str]] = []
+
+    def _sim_rsync_corrupt(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls_bad.append(list(cmd))
+        if cmd[0] == "rsync":
+            (dest_bad / "weights.safetensors").write_bytes(b"CORRUPTED-BYTES")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with pytest.raises(BundleSecurityError, match="SHA-256 mismatch"):
+        pull_artifacts_rsync(
+            "worker@10.0.0.12",
+            ["/var/tmp/fw/job-1/weights.safetensors"],
+            dest_bad,
+            expected_sha256={"weights.safetensors": expected_digest},
+            delete_remote=True,
+            runner=_sim_rsync_corrupt,
+        )
+    # CRITICAL: ssh rm MUST NOT have been invoked!
+    assert len(calls_bad) == 1
+    assert calls_bad[0][0] == "rsync"
+
+    # 4. Fail-closed validation: delete_remote=True without expected_sha256, traversal, and injection!
+    never_called: list[list[str]] = []
+
+    def _never_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        never_called.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with pytest.raises(ValidationError, match="expected_sha256"):
+        pull_artifacts_rsync(
+            "worker@10.0.0.12",
+            ["/var/tmp/fw/job-1/weights.safetensors"],
+            tmp_path / "dest_no_hash",
+            expected_sha256=None,
+            delete_remote=True,
+            runner=_never_run,
+        )
+    with pytest.raises(BundleSecurityError):
+        pull_artifacts_rsync(
+            "worker@10.0.0.12",
+            ["/var/tmp/fw/../../etc/passwd"],
+            tmp_path / "dest_trav",
+            runner=_never_run,
+        )
+    with pytest.raises(BundleSecurityError):
+        pull_artifacts_rsync(
+            "worker@10.0.0.12",
+            ["/var/tmp/fw/ok.bin"],
+            tmp_path / "a" / ".." / "escape",
+            runner=_never_run,
+        )
+    with pytest.raises(BundleSecurityError):
+        pull_artifacts_rsync(
+            "-oProxyCommand=evil",
+            ["/var/tmp/fw/ok.bin"],
+            tmp_path / "dest_host",
+            runner=_never_run,
+        )
+    assert never_called == []
+
+    # 5. Non-zero rsync exit raises ArtifactSyncError (subclass of RuntimeError & FastWorkerError).
+    with pytest.raises(ArtifactSyncError, match="exit=23"):
+        pull_artifacts_rsync(
+            "worker@10.0.0.12",
+            ["/var/tmp/fw/missing.bin"],
+            tmp_path / "dest_err",
+            runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 23, "", "file vanished"),
+        )
+
+    # 6. WorkerAgent with artifact_sync_mode="rsync" emits SHA-256 manifest in receipt instead of HTTP upload.
+    art_wd = tmp_path / "rsync_art_wd"
+    art_wd.mkdir()
+    client_rs = FakeCoordinatorClient()
+    rs_job = _make_job(
+        "job-rsync-manifest",
+        profile=Profile.CPU,
+        cwd=str(art_wd),
+        cmd=[
+            sys.executable,
+            "-c",
+            "from pathlib import Path; Path('big.safetensors').write_bytes(b'big-weights-payload')",
+        ],
+        artifacts=["*.safetensors"],
+        artifact_sync_mode="rsync",
+    )
+    sent_rs = {"done": False}
+    client_rs.claim_handler = lambda n, ttl, tel: (
+        ClaimResult(job=rs_job)
+        if not sent_rs["done"] and not sent_rs.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    agent_rs = WorkerAgent(
+        client_rs,
+        AgentConfig(
+            state_dir=tmp_path / "state_rs",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            auto_scan_weights=False,
+        ),
+        probe=FakeProbe(),
+        executor=JobExecutor(),
+    )
+    agent_rs.start()
+    try:
+        _wait_until(lambda: len(client_rs.completions) == 1, timeout=5.0)
+    finally:
+        agent_rs.shutdown(grace_sec=1.0)
+
+    comp_rs = client_rs.completions[0]
+    assert comp_rs["state"] == "succeeded"
+    assert client_rs.uploaded_artifacts == []
+    assert comp_rs["artifact_ids"] == ["big.safetensors"]
+    receipt_rs = JobReceipt.from_dict(comp_rs["receipt"])
+    assert receipt_rs.extra["artifact_sync_mode"] == "rsync"
+    assert receipt_rs.extra["artifact_sha256"] == {
+        "big.safetensors": hashlib.sha256(b"big-weights-payload").hexdigest()
+    }

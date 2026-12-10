@@ -10,24 +10,28 @@ Provides:
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 import fnmatch
 import gzip
 import hashlib
 import io
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
+import shlex
 import shutil
 import stat
+import subprocess
+import sys
 import tarfile
 import threading
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 import zlib
 
 from .models import JobRecord
-from .protocol import CoordinatorClient, MAX_BUNDLE_BYTES, ValidationError
+from .protocol import CoordinatorClient, FastWorkerError, MAX_BUNDLE_BYTES, ValidationError
 
 # ---------------------------------------------------------------------------
 # Frozen Public Constants & Exceptions (Wave 2 Section 0.4)
@@ -84,6 +88,9 @@ DEFAULT_BUNDLE_EXCLUDES: tuple[str, ...] = (
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_REMOTE_HOST_RE = re.compile(r"^[A-Za-z0-9_@\[\]][A-Za-z0-9._:@\[\]-]{0,254}$")
+_RSYNC_SSH_KEEPALIVE_CMD = "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes"
+_SHA256_CHUNK_BYTES = 1024 * 1024
 
 
 class BundleTooLargeError(ValidationError):
@@ -96,6 +103,12 @@ class BundleSecurityError(ValidationError):
     """Raised when a bundle or artifact violates path-containment or tar-safety invariants."""
 
     error_code: str = "bundle_security_error"
+
+
+class ArtifactSyncError(FastWorkerError, RuntimeError):
+    """Raised when out-of-band rsync artifact transfer or remote cleanup fails."""
+
+    error_code: str = "artifact_sync_error"
 
 
 # ---------------------------------------------------------------------------
@@ -1003,6 +1016,532 @@ def _download_job_artifacts(
 
 
 # ---------------------------------------------------------------------------
+# APFS Copy-on-Write Overlay & Thin Rsync + SHA-256 Artifact Pull
+# ---------------------------------------------------------------------------
+
+
+def _audit_tree_within_boundary(root_dir: Path, boundary: Path) -> None:
+    """Verify every symlink inside ``root_dir`` resolves strictly inside ``boundary``."""
+    for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dp = cur_dir / dname
+            if dp.is_symlink():
+                resolved_d = os.path.realpath(dp)
+                if not _is_within(resolved_d, boundary):
+                    raise BundleSecurityError(
+                        f"CoW overlay symlink {dp} escapes base_repo {boundary}"
+                    )
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            fp = cur_dir / fname
+            if fp.is_symlink():
+                resolved_f = os.path.realpath(fp)
+                if not _is_within(resolved_f, boundary):
+                    raise BundleSecurityError(
+                        f"CoW overlay symlink {fp} escapes base_repo {boundary}"
+                    )
+
+
+def _remove_partial_dst(dst_dir: Path) -> None:
+    if dst_dir.is_symlink():
+        try:
+            dst_dir.unlink(missing_ok=True)
+        except OSError:
+            pass
+    elif dst_dir.exists():
+        if dst_dir.is_dir():
+            shutil.rmtree(dst_dir, ignore_errors=True)
+        else:
+            try:
+                dst_dir.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _clone_dir_cow(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    runner: Callable[..., Any] | None = None,
+) -> None:
+    """Clone ``src_dir`` to non-existent ``dst_dir`` via APFS ``cp -cR`` with safe fallback."""
+    run_fn = runner if runner is not None else subprocess.run
+
+    def _run_cp(cmd: list[str]) -> bool:
+        try:
+            res = run_fn(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return int(getattr(res, "returncode", 1)) == 0
+        except OSError:
+            return False
+
+    if sys.platform == "darwin":
+        if _run_cp(["cp", "-cR", str(src_dir), str(dst_dir)]):
+            return
+        _remove_partial_dst(dst_dir)
+
+    if _run_cp(["cp", "-a", str(src_dir), str(dst_dir)]):
+        return
+    _remove_partial_dst(dst_dir)
+
+    shutil.copytree(src_dir, dst_dir, symlinks=False)
+
+
+def overlay_cow_artifacts(
+    base_repo: Path | str,
+    target_dir: Path | str,
+    *,
+    subdirs: Sequence[str] = ("artifacts", "build"),
+    runner: Callable[..., Any] | None = None,
+) -> list[str]:
+    """Clone ``packages/<pkg>/<subdir>`` from ``base_repo`` into ``target_dir`` using APFS CoW.
+
+    Strictly validates that every source directory and nested symlink resolves within
+    canonical ``base_repo``, never overwrites an existing target subdirectory, and
+    falls back cleanly from ``cp -cR`` to ``cp -a`` / ``shutil.copytree(symlinks=False)``.
+    """
+    base_raw = Path(base_repo)
+    target_raw = Path(target_dir)
+    base_root = Path(os.path.realpath(base_raw))
+    target_root = Path(os.path.realpath(target_raw))
+
+    if not base_root.exists() or not base_root.is_dir():
+        raise ValidationError(f"base_repo does not exist or is not a directory: {base_repo}")
+    if not target_root.exists() or not target_root.is_dir():
+        raise ValidationError(f"target_dir does not exist or is not a directory: {target_dir}")
+
+    validated_subdirs = [_validate_safe_segment(str(s), "cow subdir") for s in subdirs]
+    if not validated_subdirs:
+        return []
+
+    packages_dir = base_root / "packages"
+    if packages_dir.is_symlink():
+        if not _is_within(os.path.realpath(packages_dir), base_root):
+            raise BundleSecurityError(
+                f"CoW overlay packages directory symlink escapes base_repo: {packages_dir}"
+            )
+    if not packages_dir.exists() or not packages_dir.is_dir():
+        return []
+
+    cloned: list[str] = []
+    for pkg_entry in sorted(packages_dir.iterdir(), key=lambda p: p.name):
+        if pkg_entry.name.startswith("."):
+            continue
+        pkg_name = _validate_safe_segment(pkg_entry.name, "package")
+        if pkg_entry.is_symlink():
+            if not _is_within(os.path.realpath(pkg_entry), base_root):
+                raise BundleSecurityError(
+                    f"CoW overlay package symlink {pkg_entry} escapes base_repo {base_root}"
+                )
+        if not pkg_entry.is_dir():
+            continue
+
+        for subdir in validated_subdirs:
+            src_cand = pkg_entry / subdir
+            if not src_cand.exists() and not src_cand.is_symlink():
+                continue
+
+            real_src = Path(os.path.realpath(src_cand))
+            if not _is_within(real_src, base_root):
+                raise BundleSecurityError(
+                    f"CoW overlay source {src_cand} escapes base_repo {base_root}"
+                )
+            if not real_src.exists() or not real_src.is_dir():
+                continue
+
+            _audit_tree_within_boundary(real_src, base_root)
+
+            dst_packages = target_root / "packages"
+            dst_pkg = dst_packages / pkg_name
+            dst_dir = dst_pkg / subdir
+            for prefix in (dst_packages, dst_pkg, dst_dir):
+                if prefix.is_symlink():
+                    raise BundleSecurityError(
+                        f"CoW overlay destination traverses symlink: {prefix}"
+                    )
+                if not _is_within(os.path.realpath(prefix), target_root):
+                    raise BundleSecurityError(
+                        f"CoW overlay destination escapes target_dir: {prefix}"
+                    )
+
+            if dst_dir.exists():
+                continue
+
+            dst_pkg.mkdir(parents=True, exist_ok=True)
+            _clone_dir_cow(real_src, dst_dir, runner=runner)
+            cloned.append(f"packages/{pkg_name}/{subdir}")
+
+    return sorted(cloned)
+
+
+def compute_file_sha256(path: Path | str, *, chunk_size: int = _SHA256_CHUNK_BYTES) -> str:
+    """Stream a file in fixed chunks and return its lowercase SHA-256 hex digest."""
+    h = hashlib.sha256()
+    step = max(4096, int(chunk_size))
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(step)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_artifact_sha256_manifest(
+    workdir: Path | str,
+    patterns: Sequence[str],
+) -> dict[str, str]:
+    """Match artifact globs strictly inside ``workdir`` and compute a ``{rel_posix: sha256}`` map."""
+    entries = _collect_artifact_files(Path(workdir), patterns)
+    return {rel_posix: compute_file_sha256(full_path) for rel_posix, full_path in entries}
+
+
+def _normalize_expected_sha256_map(
+    expected_sha256: Mapping[str, str],
+) -> dict[str, str]:
+    if not isinstance(expected_sha256, Mapping):
+        raise ValidationError("expected_sha256 must be a mapping of relative path to sha256 hex")
+    normalized: dict[str, str] = {}
+    for raw_key, raw_digest in expected_sha256.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise BundleSecurityError(f"invalid expected_sha256 key: {raw_key!r}")
+        norm_rel = _normalize_archive_path(raw_key)
+        if not norm_rel:
+            raise BundleSecurityError(f"empty normalized expected_sha256 path: {raw_key!r}")
+        if not isinstance(raw_digest, str):
+            raise ValidationError(f"sha256 digest for {raw_key!r} must be a hex string")
+        digest = raw_digest.strip().lower()
+        if not _SHA256_HEX_RE.match(digest):
+            raise ValidationError(
+                f"invalid SHA-256 hex digest for {raw_key!r}: {raw_digest!r}"
+            )
+        normalized[norm_rel] = digest
+    return normalized
+
+
+def verify_sha256_manifest(
+    local_dest: Path | str,
+    expected_sha256: Mapping[str, str],
+) -> dict[str, str]:
+    """Verify every file in ``expected_sha256`` exists under ``local_dest`` with matching SHA-256."""
+    norm_expected = _normalize_expected_sha256_map(expected_sha256)
+    dest_root = Path(os.path.realpath(local_dest))
+    if not dest_root.exists() or not dest_root.is_dir():
+        raise ValidationError(f"local_dest does not exist or is not a directory: {local_dest}")
+
+    verified: dict[str, str] = {}
+    for rel_posix, expected_hex in sorted(norm_expected.items()):
+        target = dest_root / rel_posix
+        if target.is_symlink():
+            raise BundleSecurityError(
+                f"refusing to verify symlinked artifact under local_dest: {rel_posix!r}"
+            )
+        real_target = Path(os.path.realpath(target))
+        if not _is_within(real_target, dest_root):
+            raise BundleSecurityError(
+                f"artifact path resolves outside local_dest: {rel_posix!r}"
+            )
+        if not real_target.is_file():
+            raise BundleSecurityError(
+                f"expected artifact file missing after rsync pull: {rel_posix!r}"
+            )
+        actual_hex = compute_file_sha256(real_target)
+        if actual_hex != expected_hex:
+            raise BundleSecurityError(
+                f"artifact SHA-256 mismatch for {rel_posix!r}: "
+                f"expected {expected_hex}, got {actual_hex}"
+            )
+        verified[rel_posix] = actual_hex
+    return verified
+
+
+def _validate_remote_host(remote_host: str) -> str:
+    if not isinstance(remote_host, str) or not remote_host.strip():
+        raise ValidationError("remote_host must be a non-empty string")
+    host = remote_host.strip()
+    if host != remote_host or any(ch in host for ch in ("\r", "\n", "\x00")):
+        raise BundleSecurityError(f"invalid remote_host: {remote_host!r}")
+    if host.startswith("-") or not _SAFE_REMOTE_HOST_RE.match(host):
+        raise BundleSecurityError(f"unsafe remote_host rejected: {remote_host!r}")
+    return host
+
+
+def _validate_remote_path(remote_path: str) -> str:
+    if not isinstance(remote_path, str) or not remote_path.strip():
+        raise ValidationError("remote_paths entries must be non-empty strings")
+    if any(ch in remote_path for ch in ("\r", "\n", "\x00")):
+        raise BundleSecurityError(f"control character rejected in remote path: {remote_path!r}")
+    if "\\" in remote_path:
+        raise BundleSecurityError(f"backslash rejected in remote path: {remote_path!r}")
+    if ":" in remote_path:
+        raise BundleSecurityError(f"colon rejected in remote path: {remote_path!r}")
+    if remote_path.startswith("-"):
+        raise BundleSecurityError(f"option-like remote path rejected: {remote_path!r}")
+    parts = PurePosixPath(remote_path).parts
+    if ".." in parts:
+        raise BundleSecurityError(f"path traversal '..' rejected in remote path: {remote_path!r}")
+    if not any(part not in ("/", ".", "") for part in parts):
+        raise BundleSecurityError(f"unsafe root/empty remote path rejected: {remote_path!r}")
+    return remote_path
+
+
+def _validate_local_dest(local_dest: Path | str) -> Path:
+    raw = os.fspath(local_dest)
+    if isinstance(raw, bytes):
+        raw = os.fsdecode(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValidationError("local_dest must be a non-empty path")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise BundleSecurityError(f"control character rejected in local_dest: {raw!r}")
+    if ".." in PurePosixPath(raw.replace("\\", "/")).parts:
+        raise BundleSecurityError(f"path traversal '..' rejected in local_dest: {raw!r}")
+    dest_path = Path(raw)
+    if dest_path.is_symlink():
+        raise BundleSecurityError(f"symlinked local_dest rejected: {raw!r}")
+    return Path(os.path.realpath(dest_path))
+
+
+def _scan_local_files_sha256(dest_root: Path) -> dict[str, str]:
+    """Compute SHA-256 for every regular file under ``dest_root`` with symlink containment checks."""
+    hashes: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(dest_root, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        dirnames.sort()
+        filenames.sort()
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dp = cur_dir / dname
+            if dp.is_symlink():
+                if not _is_within(os.path.realpath(dp), dest_root):
+                    raise BundleSecurityError(
+                        f"pulled symlink directory escapes local_dest: {dp}"
+                    )
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            fp = cur_dir / fname
+            if fp.is_symlink():
+                if not _is_within(os.path.realpath(fp), dest_root):
+                    raise BundleSecurityError(
+                        f"pulled symlink file escapes local_dest: {fp}"
+                    )
+                continue
+            try:
+                st = os.lstat(fp)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                rel_posix = fp.relative_to(dest_root).as_posix()
+                hashes[rel_posix] = compute_file_sha256(fp)
+    return hashes
+
+
+def pull_artifacts_rsync(
+    remote_host: str,
+    remote_paths: Sequence[str],
+    local_dest: Path | str,
+    *,
+    expected_sha256: Mapping[str, str] | None = None,
+    delete_remote: bool = False,
+    timeout_sec: float = 300.0,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Pull large (> 20 MiB) artifacts via ``rsync`` over SSH with fail-closed SHA-256 verification.
+
+    Never uses ``shell=True``. Validates ``remote_host``, ``remote_paths``, and ``local_dest``
+    against option injection and ``..`` traversal, hashes every pulled file locally, verifies
+    all entries in ``expected_sha256``, and only deletes remote paths when ``delete_remote=True``
+    AND every expected SHA-256 hash matches.
+    """
+    host = _validate_remote_host(remote_host)
+    if (
+        not isinstance(remote_paths, Sequence)
+        or isinstance(remote_paths, (str, bytes))
+        or len(remote_paths) == 0
+    ):
+        raise ValidationError("remote_paths must be a non-empty sequence of path strings")
+    validated_remote_paths = [_validate_remote_path(rp) for rp in remote_paths]
+
+    if (
+        isinstance(timeout_sec, bool)
+        or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(float(timeout_sec))
+        or float(timeout_sec) <= 0.0
+    ):
+        raise ValidationError(f"timeout_sec must be a finite number > 0, got {timeout_sec!r}")
+    eff_timeout = float(timeout_sec)
+
+    norm_expected: dict[str, str] | None = None
+    if expected_sha256 is not None:
+        norm_expected = _normalize_expected_sha256_map(expected_sha256)
+    if delete_remote and not norm_expected:
+        raise ValidationError(
+            "delete_remote=True requires a non-empty expected_sha256 manifest for fail-closed verification"
+        )
+
+    dest_root = _validate_local_dest(local_dest)
+    dest_root.mkdir(parents=True, exist_ok=True)
+
+    rsync_cmd = [
+        "rsync",
+        "-a",
+        "--partial",
+        "--protect-args",
+        "-e",
+        _RSYNC_SSH_KEEPALIVE_CMD,
+        "--",
+        *[f"{host}:{rp}" for rp in validated_remote_paths],
+        f"{dest_root}{os.sep}",
+    ]
+
+    run_fn = runner if runner is not None else subprocess.run
+    try:
+        res = run_fn(
+            rsync_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ArtifactSyncError(
+            f"rsync pull from {host} timed out after {eff_timeout:.1f}s"
+        ) from exc
+    except OSError as exc:
+        raise ArtifactSyncError(f"failed to invoke rsync: {exc}") from exc
+
+    rc = int(getattr(res, "returncode", 1))
+    if rc != 0:
+        err_out = str(getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+        snippet = f": {err_out[:300]}" if err_out else ""
+        raise ArtifactSyncError(f"rsync pull from {host} failed (exit={rc}){snippet}")
+
+    actual_hashes = _scan_local_files_sha256(dest_root)
+
+    if norm_expected is not None:
+        for rel_posix, expected_hex in sorted(norm_expected.items()):
+            actual_hex = actual_hashes.get(rel_posix)
+            if actual_hex is None:
+                raise BundleSecurityError(
+                    f"expected pulled artifact missing in {dest_root}: {rel_posix!r}"
+                )
+            if actual_hex != expected_hex:
+                raise BundleSecurityError(
+                    f"artifact SHA-256 mismatch for {rel_posix!r}: "
+                    f"expected {expected_hex}, got {actual_hex}"
+                )
+
+    deleted_remote = False
+    if delete_remote:
+        quoted_paths = " ".join(shlex.quote(rp) for rp in validated_remote_paths)
+        ssh_rm_cmd = [
+            "ssh",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "BatchMode=yes",
+            "--",
+            host,
+            f"rm -rf -- {quoted_paths}",
+        ]
+        try:
+            rm_res = run_fn(
+                ssh_rm_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=min(eff_timeout, 60.0),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ArtifactSyncError(
+                f"remote artifact cleanup on {host} timed out"
+            ) from exc
+        except OSError as exc:
+            raise ArtifactSyncError(f"failed to invoke ssh for remote cleanup: {exc}") from exc
+        rm_rc = int(getattr(rm_res, "returncode", 1))
+        if rm_rc != 0:
+            rm_err = str(
+                getattr(rm_res, "stderr", "") or getattr(rm_res, "stdout", "") or ""
+            ).strip()
+            snippet = f": {rm_err[:300]}" if rm_err else ""
+            raise ArtifactSyncError(
+                f"remote artifact cleanup on {host} failed (exit={rm_rc}){snippet}"
+            )
+        deleted_remote = True
+
+    return {
+        "ok": True,
+        "remote_host": host,
+        "remote_paths": list(validated_remote_paths),
+        "local_dest": str(dest_root),
+        "files": sorted(actual_hashes.keys()),
+        "sha256": actual_hashes,
+        "verified": norm_expected is not None,
+        "deleted_remote": deleted_remote,
+    }
+
+
+class RsyncArtifactSyncer:
+    """Thin out-of-band ``rsync`` + SHA-256 verifier for large (> 20 MiB) artifacts."""
+
+    def __init__(
+        self,
+        remote_host: str,
+        *,
+        timeout_sec: float = 300.0,
+        delete_remote: bool = False,
+        runner: Callable[..., Any] | None = None,
+    ) -> None:
+        self.remote_host = _validate_remote_host(remote_host)
+        self.timeout_sec = float(timeout_sec)
+        self.delete_remote = bool(delete_remote)
+        self.runner = runner
+
+    def build_manifest(self, workdir: Path | str, patterns: Sequence[str]) -> dict[str, str]:
+        return build_artifact_sha256_manifest(workdir, patterns)
+
+    def verify_manifest(
+        self,
+        local_dest: Path | str,
+        expected_sha256: Mapping[str, str],
+    ) -> dict[str, str]:
+        return verify_sha256_manifest(local_dest, expected_sha256)
+
+    def pull(
+        self,
+        remote_paths: Sequence[str],
+        local_dest: Path | str,
+        *,
+        expected_sha256: Mapping[str, str] | None = None,
+        delete_remote: bool | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        return pull_artifacts_rsync(
+            self.remote_host,
+            remote_paths,
+            local_dest,
+            expected_sha256=expected_sha256,
+            delete_remote=self.delete_remote if delete_remote is None else bool(delete_remote),
+            timeout_sec=self.timeout_sec if timeout_sec is None else float(timeout_sec),
+            runner=self.runner,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Concrete Syncers & Factory
 # ---------------------------------------------------------------------------
 
@@ -1096,12 +1635,20 @@ class HttpBundleSyncer:
         max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
         max_members: int = MAX_BUNDLE_MEMBERS,
         default_excludes: Sequence[str] = DEFAULT_BUNDLE_EXCLUDES,
+        base_repo_dir: Path | str | None = None,
+        cow_subdirs: Sequence[str] = ("artifacts", "build"),
+        cow_runner: Callable[..., Any] | None = None,
     ) -> None:
         self.max_bundle_bytes = max_bundle_bytes
         self.max_artifact_bytes = max_artifact_bytes
         self.max_uncompressed_bytes = max_uncompressed_bytes
         self.max_members = max_members
         self.default_excludes = tuple(default_excludes)
+        self.base_repo_dir: Path | None = (
+            Path(base_repo_dir) if base_repo_dir is not None else None
+        )
+        self.cow_subdirs = tuple(str(s) for s in cow_subdirs)
+        self.cow_runner = cow_runner
         self._workdirs_lock = threading.Lock()
         self._materialized_workdirs: set[str] = set()
 
@@ -1171,6 +1718,13 @@ class HttpBundleSyncer:
                 max_uncompressed_bytes=self.max_uncompressed_bytes,
                 max_members=self.max_members,
             )
+            if bool(getattr(job, "cow_overlay", False)) and self.base_repo_dir is not None:
+                overlay_cow_artifacts(
+                    self.base_repo_dir,
+                    workdir,
+                    subdirs=self.cow_subdirs,
+                    runner=self.cow_runner,
+                )
         except Exception:
             if workdir.is_symlink():
                 try:
@@ -1265,12 +1819,19 @@ class HttpBundleSyncer:
             self._materialized_workdirs.discard(resolved_str)
 
 
-def syncer_for_mode(sync_mode: str) -> WorkspaceSyncer:
+BundleWorkspaceSyncer = HttpBundleSyncer
+
+
+def syncer_for_mode(
+    sync_mode: str,
+    *,
+    base_repo_dir: Path | str | None = None,
+) -> WorkspaceSyncer:
     """Factory returning the syncer matching ``JobSpec.sync_mode``."""
     if sync_mode == "none":
         return LocalCwdSyncer()
     if sync_mode == "bundle":
-        return HttpBundleSyncer()
+        return HttpBundleSyncer(base_repo_dir=base_repo_dir)
     raise ValidationError(f"invalid sync_mode {sync_mode!r}; expected 'none' or 'bundle'")
 
 
@@ -1281,12 +1842,20 @@ __all__ = [
     "MAX_ARTIFACT_BYTES",
     "MAX_BUNDLE_MEMBERS",
     "MAX_UNCOMPRESSED_BYTES",
+    "ArtifactSyncError",
     "BundleSecurityError",
     "BundleTooLargeError",
+    "BundleWorkspaceSyncer",
     "HttpBundleSyncer",
     "LocalCwdSyncer",
+    "RsyncArtifactSyncer",
     "WorkspaceSyncer",
+    "build_artifact_sha256_manifest",
+    "compute_file_sha256",
+    "overlay_cow_artifacts",
     "pack_bundle",
+    "pull_artifacts_rsync",
     "syncer_for_mode",
     "unpack_bundle",
+    "verify_sha256_manifest",
 ]
