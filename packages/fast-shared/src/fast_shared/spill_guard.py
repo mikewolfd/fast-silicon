@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import ctypes
 from dataclasses import dataclass, field
+import gc
 import importlib
 import importlib.util
 import inspect
@@ -1479,6 +1480,18 @@ class _CapturedKernelStub:
         raise _CaptureStop()
 
 
+def _has_cache_clear(obj: Any) -> bool:
+    """Return True if ``obj`` has a real ``cache_clear`` method without invoking ``__getattr__`` hooks."""
+    cls_attr = getattr(type(obj), "cache_clear", None)
+    if callable(cls_attr):
+        return True
+    try:
+        inst_dict = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        return False
+    return isinstance(inst_dict, dict) and callable(inst_dict.get("cache_clear"))
+
+
 def _contains_stub(obj: Any, _seen: set[int] | None = None, _depth: int = 0) -> bool:
     """Return True if ``obj`` is or transitively contains a ``_CapturedKernelStub``."""
     if isinstance(obj, _CapturedKernelStub):
@@ -1498,6 +1511,13 @@ def _contains_stub(obj: Any, _seen: set[int] | None = None, _depth: int = 0) -> 
         )
     if isinstance(obj, (list, tuple, set, frozenset)):
         return any(_contains_stub(item, _seen, _depth + 1) for item in obj)
+    if _has_cache_clear(obj):
+        wrapped = getattr(obj, "__wrapped__", None)
+        for ref in gc.get_referents(obj):
+            if ref is wrapped:
+                continue
+            if _contains_stub(ref, _seen, _depth + 1):
+                return True
     closure = getattr(obj, "__closure__", None)
     if closure:
         for cell in closure:
@@ -1514,9 +1534,10 @@ def _is_kernel_cache_attr(attr: str, obj: Any) -> bool:
     if attr.startswith("__"):
         return False
     if (
-        hasattr(obj, "cache_clear")
+        _has_cache_clear(obj)
         or inspect.isroutine(obj)
         or inspect.ismodule(obj)
+        or type(obj).__name__ == "_gc_func"
         or isinstance(obj, (type, str, bytes, int, float, bool))
     ):
         return False
@@ -1540,14 +1561,18 @@ def _snapshot_and_clear_module_caches(mod: Any) -> list[tuple[str, str, Any]]:
     for attr, obj in list(vars(mod).items()):
         if attr.startswith("__"):
             continue
-        if hasattr(obj, "cache_clear"):
+        if _has_cache_clear(obj):
             try:
                 obj.cache_clear()
             except Exception:
                 pass
             continue
         if _is_kernel_cache_attr(attr, obj):
-            if isinstance(obj, dict):
+            # Optional[dict] singleton caches like `_RESIDUAL_CLAMP_OPS` / `_RMS_NORM_OPS`
+            # check `if _X_OPS is not None: return _X_OPS` — reset the module attribute to None
+            # rather than mutating the dict in place so callers keep their dict reference and
+            # the builder cleanly rebuilds under the capture monkeypatch.
+            if isinstance(obj, dict) and not attr.upper().endswith("_OPS"):
                 saved.append(("dict", attr, dict(obj)))
                 obj.clear()
             else:
@@ -1561,7 +1586,7 @@ def _scrub_module_stubs(mod: Any) -> None:
     for attr, obj in list(vars(mod).items()):
         if attr.startswith("__"):
             continue
-        if hasattr(obj, "cache_clear"):
+        if _has_cache_clear(obj):
             try:
                 obj.cache_clear()
             except Exception:
@@ -4005,7 +4030,7 @@ def _parse_baseline_entry(raw: Any) -> tuple[int, bool]:
 
 
 def _extract_arch_kernels(baseline: Mapping[str, Any] | None, gpu_generation: str) -> dict[str, Any] | None:
-    if baseline is None or not isinstance(baseline, Mapping):
+    if baseline is None or not isinstance(baseline, Mapping) or not baseline:
         return None
     if "architectures" in baseline:
         archs = baseline["architectures"]

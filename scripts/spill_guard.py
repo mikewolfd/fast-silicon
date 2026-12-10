@@ -133,9 +133,9 @@ def main(argv: list[str] | None = None) -> int:
         forbidden: list[str] = []
         if args.strict:
             forbidden.append("--strict")
-        if packages:
+        if args.packages is not None:
             forbidden.append("--packages")
-        if modules:
+        if args.modules is not None:
             forbidden.append("--modules")
         if args.skip_ast_check:
             forbidden.append("--skip-ast-check")
@@ -150,6 +150,13 @@ def main(argv: list[str] | None = None) -> int:
             args.baseline = args.repo_root / "configs" / "metal_spill_baseline.json"
     elif args.strict and args.baseline is not None:
         print("Error: --strict and --baseline are mutually exclusive.", file=sys.stderr)
+        return 2
+
+    if args.packages is not None and not packages:
+        print("Error: --packages requires at least one non-empty package name.", file=sys.stderr)
+        return 2
+    if args.modules is not None and not modules:
+        print("Error: --modules requires at least one non-empty module name.", file=sys.stderr)
         return 2
 
     known_packages = sorted({pkg for pkg, _ in sg.MODULE_COLLECTORS.values()})

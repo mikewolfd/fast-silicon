@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from pathlib import Path
@@ -95,24 +96,34 @@ def _build_synthetic_macho(
     sect_off_override: int | None = None,
     nsects_override: int | None = None,
     sizeofcmds_override: int | None = None,
+    num_sections: int = 1,
+    compute_section_index: int = 0,
 ) -> bytes:
     """Wrap ``fb_payload`` inside a valid 64-bit Mach-O with ``__GPU_METADATA,__compute``."""
-    cmdsize = 72 + 80  # LC_SEGMENT_64 header + 1 section_64
+    cmdsize = 72 + num_sections * 80  # LC_SEGMENT_64 header + N section_64 entries
     sizeofcmds = cmdsize if sizeofcmds_override is None else sizeofcmds_override
     hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 0x1, 1, sizeofcmds, 0, 0)
     seg_hdr = bytearray(72)
     struct.pack_into("<II", seg_hdr, 0, 0x19, cmdsize)
     seg_hdr[8:22] = b"__GPU_METADATA"
-    struct.pack_into("<I", seg_hdr, 64, 1 if nsects_override is None else nsects_override)
+    struct.pack_into("<I", seg_hdr, 64, num_sections if nsects_override is None else nsects_override)
 
     data_off = 32 + cmdsize
     s_off = data_off if sect_off_override is None else sect_off_override
     s_size = len(fb_payload) if sect_size_override is None else sect_size_override
-    sect = bytearray(80)
-    sect[0:9] = b"__compute"
-    sect[16:30] = b"__GPU_METADATA"
-    struct.pack_into("<QQI", sect, 32, 0, s_size, s_off)
-    return hdr + bytes(seg_hdr) + bytes(sect) + fb_payload
+    sects = bytearray()
+    for idx in range(num_sections):
+        sect = bytearray(80)
+        if idx == compute_section_index:
+            sect[0:9] = b"__compute"
+            sect[16:30] = b"__GPU_METADATA"
+            struct.pack_into("<QQI", sect, 32, 0, s_size, s_off)
+        else:
+            sect[0:5] = b"__pad"
+            sect[16:22] = b"__DATA"
+            struct.pack_into("<QQI", sect, 32, 0, 0, data_off)
+        sects.extend(sect)
+    return hdr + bytes(seg_hdr) + bytes(sects) + fb_payload
 
 
 def test_zero_eager_mlx_import_on_module_and_compiler() -> None:
@@ -135,7 +146,12 @@ def test_zero_eager_mlx_import_on_module_and_compiler() -> None:
 
 def test_parse_agx_binary_metadata_fail_closed_and_multi_slice() -> None:
     """Verify strict FlatBuffer/Mach-O bounds, fail-closed corruption handling, and max-spill slice tracking."""
-    # Invalid bytes -> fail closed
+    # Empty bytes & invalid bytes -> fail closed (P2-4)
+    meta_empty = sg.parse_agx_binary_metadata(b"")
+    assert meta_empty.stack_spill_bytes is None
+    assert meta_empty.macho_count == 0
+    assert meta_empty.text_bytes is None
+
     meta_bad = sg.parse_agx_binary_metadata(b"not-a-valid-macho-archive")
     assert meta_bad.stack_spill_bytes is None
     assert meta_bad.macho_count == 0
@@ -146,6 +162,18 @@ def test_parse_agx_binary_metadata_fail_closed_and_multi_slice() -> None:
     assert m0.stack_spill_bytes == 0 and m0.macho_count == 1
     m128 = sg.parse_agx_binary_metadata(_build_synthetic_macho(_build_synthetic_fb(spill_bytes=128)))
     assert m128.stack_spill_bytes == 128 and m128.inner_fields.get(14) == 128
+
+    # P2-4: Valid segment with nsects > 64 (nsects=70, __compute at index 68) must not truncate
+    m_many_sects = sg.parse_agx_binary_metadata(
+        _build_synthetic_macho(
+            _build_synthetic_fb(spill_bytes=192),
+            num_sections=70,
+            compute_section_index=68,
+        )
+    )
+    assert m_many_sects.stack_spill_bytes == 192
+    assert m_many_sects.inner_fields.get(14) == 192
+    assert m_many_sects.macho_count == 1
 
     # P2-5: Multi-slice archive keeps inner_fields from the MAX-spill slice (256 B > 64 B)
     s_hi = _build_synthetic_macho(_build_synthetic_fb(spill_bytes=256))
@@ -424,7 +452,8 @@ def test_ratchet_enforcement_and_fail_closed_baseline_parsing() -> None:
         },
     }
 
-    # P1-4: Malformed schema or missing arch must return None (never silently fall through!)
+    # P1-4 / P2-3: Empty/malformed schema or missing arch must return None (never silently fall through!)
+    assert sg._extract_arch_kernels({}, "apple9") is None
     assert sg._extract_arch_kernels({"architectures": "corrupt"}, "apple9") is None
     assert sg._extract_arch_kernels({"architectures": {"apple9": "corrupt"}}, "apple9") is None
     assert sg._extract_arch_kernels({"architectures": {"apple9": {"metadata": {}}}}, "apple9") is None
@@ -432,6 +461,15 @@ def test_ratchet_enforcement_and_fail_closed_baseline_parsing() -> None:
     assert sg._extract_arch_kernels({"schema_version": 1}, "apple9") is None
     assert sg._extract_arch_kernels({"apple9": {"m::k": 64}}, "apple10") is None
     assert sg._extract_arch_kernels({"apple9": {"m::k": 64}}, "apple9") == {"m::k": 64}
+
+    v_empty_base = sg.evaluate_ratchet(
+        [_make_result("m::clean", spill_bytes=0)],
+        mode="baseline",
+        baseline={},
+        gpu_generation="apple9",
+    )
+    assert v_empty_base.passed is False
+    assert any(f["kind"] == "missing_architecture_baseline" for f in v_empty_base.failures)
 
     # Equal to baseline -> PASS
     v_eq = sg.evaluate_ratchet(
@@ -607,14 +645,76 @@ def test_collect_repo_kernels_twice_idempotent_zero_stub_leaks() -> None:
     assert leaks2 == [], f"Leaked stubs after run 2: {leaks2}"
 
 
+def test_prewarmed_ops_dict_cache_gc_func_and_lru_stub_detection() -> None:
+    """Verify pre-warmed Optional[dict] *_OPS caches, _gc_func exclusion, and @lru_cache stub detection (P1-1, P2-1)."""
+    from fast_shared import gdn_kernels as gdn
+    from fast_shared import subspace_adapter as sa
+
+    # P1-1a: Pre-warmed Optional[dict] singleton (`subspace_adapter._RESIDUAL_CLAMP_OPS`)
+    prev_ops = sa._RESIDUAL_CLAMP_OPS
+    try:
+        prewarmed_ops = sa._get_residual_norm_clamp_ops()
+        assert prewarmed_ops is not None
+        assert sa._RESIDUAL_CLAMP_OPS is prewarmed_ops
+        specs = sg.collect_repo_kernels(REPO_ROOT, modules=["fast_shared.subspace_adapter"])
+        assert [s.key for s in specs if s.capture_error] == []
+        captured_keys = {s.key for s in specs}
+        assert "fast_shared.subspace_adapter::fs_residual_norm_clamp_fwd" in captured_keys
+        assert "fast_shared.subspace_adapter::fs_residual_norm_clamp_bwd" in captured_keys
+        assert sa._RESIDUAL_CLAMP_OPS is prewarmed_ops
+        assert sg.find_captured_stub_leaks() == []
+    finally:
+        sa._RESIDUAL_CLAMP_OPS = prev_ops
+
+    # P1-1b: `@mx.compile` functions (`mlx.core._gc_func`) must NEVER be treated as mutable caches
+    orig_step_ops = gdn._gdn_step_ops
+    assert type(orig_step_ops).__name__ == "_gc_func"
+    assert sg._is_kernel_cache_attr("_gdn_step_ops", orig_step_ops) is False
+    gdn_specs = sg.collect_repo_kernels(REPO_ROOT, modules=["fast_shared.gdn_kernels"])
+    assert len(gdn_specs) >= 4
+    assert [s.key for s in gdn_specs if s.capture_error] == []
+    assert gdn._gdn_step_ops is orig_step_ops
+
+    # P2-1: `_contains_stub` must detect stubs cached inside `@functools.lru_cache`
+    @functools.lru_cache(maxsize=4)
+    def _cached_direct(tag: str) -> Any:
+        return sg._CapturedKernelStub({"name": tag})
+
+    @functools.lru_cache(maxsize=4)
+    def _cached_nested(tag: str) -> Any:
+        return {"kernel": sg._CapturedKernelStub({"name": tag})}
+
+    @functools.lru_cache(maxsize=4)
+    def _cached_clean(tag: str) -> Any:
+        return {"tag": tag}
+
+    assert sg._contains_stub(_cached_direct) is False
+    assert sg._contains_stub(_cached_nested) is False
+    assert sg._contains_stub(_cached_clean) is False
+    _cached_direct("k1")
+    _cached_nested("k2")
+    _cached_clean("ok")
+    assert sg._contains_stub(_cached_direct) is True
+    assert sg._contains_stub(_cached_nested) is True
+    assert sg._contains_stub(_cached_clean) is False
+    _cached_direct.cache_clear()
+    _cached_nested.cache_clear()
+    assert sg._contains_stub(_cached_direct) is False
+    assert sg._contains_stub(_cached_nested) is False
+
+
 def test_cli_rejects_partial_update_baseline_and_unknown_filters(tmp_path: Path) -> None:
-    """CLI must exit 2 on partial/unsafe ``--update-baseline`` and unknown/empty filters (P1-2, P1-3)."""
+    """CLI must exit 2 on partial/unsafe ``--update-baseline`` and unknown/empty filters (P1-2, P1-3, P2-2)."""
     out_base = tmp_path / "should_not_exist.json"
     bad_invocations = [
         ["--update-baseline", str(out_base), "--packages", "fast-shared"],
         ["--update-baseline", str(out_base), "--modules", "fast_shared.l5_d8"],
+        ["--update-baseline", str(out_base), "--packages", ""],
+        ["--update-baseline", str(out_base), "--modules", ","],
         ["--update-baseline", str(out_base), "--skip-ast-check"],
         ["--update-baseline", str(out_base), "--strict"],
+        ["--strict", "--packages", ""],
+        ["--strict", "--modules", ","],
         ["--strict", "--modules", "fast_shared.does_not_exist"],
         ["--strict", "--packages", "fast-does-not-exist"],
         ["--strict", "--packages", "fast-gemma4", "--modules", "fast_shared.l5_d8"],
