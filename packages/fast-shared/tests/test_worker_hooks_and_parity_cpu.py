@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
 import platform
 import struct
@@ -30,11 +31,11 @@ def _assert_telemetry_parity(
     agx_result: dict[str, Any] | None,
     ref_swap_mib: float | None,
     *,
-    util_tol_pct: float = 40.0,
+    util_tol_pct: float | None = 40.0,
     cltm_tol: float = 0.25,
 ) -> None:
     """Assert schema & numeric parity between ``fast_worker.telemetry`` and ``fast_shared.agx_telemetry``."""
-    # 1. AGX device utilization %: both finite in [0, 100] within tolerance, or both None.
+    # 1. AGX device utilization %: both finite in [0, 100] (and within tolerance when checked), or both None.
     fw_util = fw_sample.agx_device_util_pct
     agx_util = agx_result.get("device_utilization_pct_end") if isinstance(agx_result, dict) else None
     if fw_util is None or agx_util is None:
@@ -44,9 +45,10 @@ def _assert_telemetry_parity(
     else:
         assert _is_finite_number(fw_util) and 0.0 <= float(fw_util) <= 100.0
         assert _is_finite_number(agx_util) and 0.0 <= float(agx_util) <= 100.0
-        assert abs(float(fw_util) - float(agx_util)) <= util_tol_pct, (
-            f"AGX util delta too wide: fast_worker={fw_util}, agx_telemetry={agx_util}"
-        )
+        if util_tol_pct is not None:
+            assert abs(float(fw_util) - float(agx_util)) <= util_tol_pct, (
+                f"AGX util delta too wide: fast_worker={fw_util}, agx_telemetry={agx_util}"
+            )
 
     # 2. GPU CLTM clamped fraction: both finite in [0, 1] or both None.
     fw_cltm = fw_sample.gpu_cltm_clamped_frac
@@ -513,14 +515,19 @@ def test_cross_package_live_agx_telemetry_parity_cpu() -> None:
             assert agx_mod.read_agx_performance_stats() is None
             return
 
-        # Warm both samplers so delta windows have live baselines.
-        _ = probe.sample_burden()
-        # Under active concurrent GPU decode, instantaneous Device Utilization %
-        # can swing 0 <-> 100 within 1 ms between consecutive reads; retry up to
-        # 5 paired windows so transient phase swings don't flake while real IOKit
-        # or IOReport mismatches fail deterministically on every attempt.
+        # 1. Live overlapping IOReport + non-destructive channel parity.
+        # Note (fs-0a3v): macOS AGXAccelerator.PerformanceStatistics resets its
+        # hardware "Device Utilization %" delta window on every IOKit read, so
+        # AgxTelemetryWindow.__exit__() clears the counter 0.1 ms before
+        # probe.sample_burden() runs (deterministically reading 100% vs 0% under
+        # active GPU load). Compare IOReport/recovery/swap live over the exact
+        # same 50 ms span, then verify exact 0% PerformanceStatistics parity
+        # below against a single frozen live CFDictionary snapshot.
         last_err: AssertionError | None = None
         for _ in range(5):
+            # Prime probe right before opening AgxTelemetryWindow so both
+            # independent IOReport subscriptions span the same 50 ms window.
+            _ = probe.sample_burden()
             with agx_mod.AgxTelemetryWindow(include_perf_stats=True) as win:
                 time.sleep(0.05)
             fw_sample = probe.sample_burden()
@@ -530,7 +537,7 @@ def test_cross_package_live_agx_telemetry_parity_cpu() -> None:
                     fw_sample,
                     win.result,
                     ref_swap_mib,
-                    util_tol_pct=45.0,
+                    util_tol_pct=None,
                     cltm_tol=0.25,
                 )
                 last_err = None
@@ -539,6 +546,73 @@ def test_cross_package_live_agx_telemetry_parity_cpu() -> None:
                 last_err = exc
         if last_err is not None:
             raise last_err
+
+        # 2. Exact PerformanceStatistics parity on a single frozen live kernel
+        # CFDictionary snapshot (immune to destructive reset-on-read regardless
+        # of whether the GPU is idle at 0% or saturated at 100%).
+        agx_handle = agx_mod._get_native_handle()
+        orig_fw_iokit = getattr(probe, "_iokit", None)
+        fw_cf = getattr(probe, "_cf", None)
+        fw_agx_svc = getattr(probe, "_agx_svc", 0)
+        fw_k_perf = getattr(probe, "_cf_keys", {}).get("PerformanceStatistics", 0)
+        if agx_handle is not None and orig_fw_iokit and fw_cf and fw_agx_svc and fw_k_perf:
+            fw_cf.CFRetain.argtypes = [ctypes.c_void_p]
+            fw_cf.CFRetain.restype = ctypes.c_void_p
+            frozen_prop = orig_fw_iokit.IORegistryEntryCreateCFProperty(
+                fw_agx_svc, fw_k_perf, None, 0
+            )
+            assert frozen_prop, "Expected live AGXAccelerator PerformanceStatistics CFDictionary"
+
+            class _FrozenPerfIOKit:
+                def __init__(self, inner: Any, cf_lib: Any, prop_ptr: int) -> None:
+                    self._inner = inner
+                    self._cf = cf_lib
+                    self._prop = prop_ptr
+
+                def IORegistryEntryCreateCFProperty(
+                    self, _svc: int, _key: Any, _alloc: Any, _opts: int
+                ) -> int:
+                    return int(self._cf.CFRetain(self._prop))
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+            orig_agx_iokit = agx_handle.iokit
+            try:
+                with agx_mod._STATE_LOCK:
+                    probe._iokit = _FrozenPerfIOKit(orig_fw_iokit, fw_cf, frozen_prop)
+                    agx_handle.iokit = _FrozenPerfIOKit(orig_agx_iokit, fw_cf, frozen_prop)
+                    fw_dev_u, fw_ren_u, fw_alloc_gb, fw_in_use_gb, fw_rec = (
+                        probe._read_agx_perf_stats()
+                    )
+                    agx_perf = agx_handle.read_agx_perf_stats()
+            finally:
+                probe._iokit = orig_fw_iokit
+                agx_handle.iokit = orig_agx_iokit
+                fw_cf.CFRelease(frozen_prop)
+
+            assert agx_perf is not None
+            if agx_perf["device_utilization_pct"] is None:
+                assert fw_dev_u is None
+            else:
+                assert fw_dev_u == float(agx_perf["device_utilization_pct"])
+            if agx_perf["renderer_utilization_pct"] is None:
+                assert fw_ren_u is None
+            else:
+                assert fw_ren_u == float(agx_perf["renderer_utilization_pct"])
+            if agx_perf["alloc_system_memory_bytes"] is None:
+                assert fw_alloc_gb is None
+            else:
+                assert fw_alloc_gb == round(
+                    float(agx_perf["alloc_system_memory_bytes"]) / (1024.0**3), 3
+                )
+            if agx_perf["in_use_system_memory_bytes"] is None:
+                assert fw_in_use_gb is None
+            else:
+                assert fw_in_use_gb == round(
+                    float(agx_perf["in_use_system_memory_bytes"]) / (1024.0**3), 3
+                )
+            assert fw_rec == agx_perf["recovery_count"]
     finally:
         close_fn = getattr(probe, "close", None)
         if callable(close_fn):
