@@ -1,0 +1,82 @@
+{
+  "cache_key": "2b73aad1b78400a23ec5f41b96b250193e9535f9ba03a4ea2863aed6199e843f",
+  "key_fields": {
+    "backend_pkg_ver": "mlx-embeddings==0.1.0",
+    "batch_size": 64,
+    "chip": "Apple M4 Pro",
+    "length_sorted": false,
+    "lock_sha": "077b8488305eb89aca35fbc4443112dc267bce77f51d23e342924f33e67e3283",
+    "macos_ver": "26.6",
+    "manifest_sha": "f3fc0cf2aeddede979a50399487d458d27141cb06fcca55f3ac5020fe6ccbbe5",
+    "mem_gb": 48.0,
+    "mlx_ver": "0.32.5",
+    "model_snapshot_sha": "17d007e0406e0e1bb23c046adbbeb01b681824d9",
+    "omlx_patched": false,
+    "stock_pkg": "public-bge-small"
+  },
+  "payload": {
+    "docs_per_sec": 90.97,
+    "guard_tripped": false,
+    "max_length": 512,
+    "memory_4bucket_gb": {
+      "ane_daemons": {
+        "inaccessible_pids": [
+          {
+            "name": "aned",
+            "pid": 13444
+          }
+        ],
+        "permission_limited": true,
+        "processes": [],
+        "total_footprint_bytes": 0,
+        "total_footprint_delta_bytes": 0,
+        "total_rss_bytes": 0,
+        "total_rss_delta_bytes": 0
+      },
+      "combined_with_all_mapped_bytes": 1026868304,
+      "combined_with_all_mapped_gb": 1.0269,
+      "combined_with_model_mapped_bytes": 936264784,
+      "combined_with_model_mapped_gb": 0.9363,
+      "mapped_files": {
+        "available": true,
+        "eviction": null,
+        "file_count": 109,
+        "model_bytes": 0,
+        "model_directories": [],
+        "shared_bytes": 90603520,
+        "total_bytes": 90603520
+      },
+      "peak_combined_with_model_mapped_bytes": 3388916792,
+      "peak_combined_with_model_mapped_gb": 3.3889,
+      "peak_footprint_gb": 3.3889,
+      "phys_footprint": {
+        "lifetime_max_phys_footprint_bytes": 3388916792,
+        "peak_footprint_gb": 3.388916792,
+        "phys_footprint_bytes": 936264784,
+        "phys_footprint_gb": 0.936264784,
+        "rss_bytes": 330399744
+      },
+      "task_vm_info": {
+        "available": true,
+        "compressed_bytes": 0,
+        "external_bytes": 61194240,
+        "internal_bytes": 269205504,
+        "ledger_tag_neural_footprint_bytes": 0,
+        "ledger_tag_neural_nofootprint_bytes": 0,
+        "ledger_tag_neural_nofootprint_total_bytes": 0,
+        "phys_footprint_bytes": 936264784
+      }
+    },
+    "n_docs": 1500,
+    "n_gold_docs_seeded": 55,
+    "ndcg_at_10": 0.8275,
+    "peak_gb": 3.389,
+    "status": "ok",
+    "swap_delta_mib": 0.0,
+    "tok_per_sec": 28145.76,
+    "wall_sec": 16.4886
+  },
+  "schema_version": 1,
+  "stock_pkg": "public-bge-small",
+  "stored_at_epoch": 1796867506
+}

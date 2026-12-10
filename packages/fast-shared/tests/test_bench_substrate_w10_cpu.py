@@ -80,6 +80,7 @@ def test_validation_lock_single_acquisition_no_deadlock_and_telemetry_cpu(
     monkeypatch.setattr(bench_mod, "read_host_swap_used_mib", lambda: next(swap_seq))
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
 
     with gpu_validation_lock(
@@ -126,6 +127,7 @@ def test_validation_lock_reentrancy_both_env_vars_and_uma_guard_cpu(
 ) -> None:
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
     monkeypatch.setenv(env_key, "1")
 
@@ -157,6 +159,7 @@ def test_validation_lock_releases_lock_on_uma_headroom_failure_cpu(
     q_root = tmp_path / "uma_q"
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
 
     with pytest.raises(InsufficientUmaHeadroomError):
@@ -190,6 +193,7 @@ def test_validation_lock_exception_cleanup_custom_reentry_and_cross_lock_isolati
     monkeypatch.setattr(bench_mod, "DEFAULT_GPU_LOCK_PATH", str(default_lock))
     monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
     monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
 
     # (a) Exception raised inside body still releases lock and restores all env vars.

@@ -37,7 +37,8 @@ Model format and input limits can differ within a model family. For example, Flu
 16. [Validated Engine, Default & Laya FP16 LayerNorm Fixes (2026-11-24)](#16-validated-engine-default--laya-fp16-layernorm-fixes-2026-11-24)
 17. [Wave-5 DRY Optimizations & Dual-Mac ABBA Gates (`fast-qwen3` & `fast-pplx`, 2026-11-24)](#17-wave-5-dry-optimizations--dual-mac-abba-gates-fast-qwen3--fast-pplx-2026-11-24)
 18. [Quiescent Base M5 Full 4-Suite Headline Verification (`d9f65a3`, 2026-11-26)](#18-quiescent-base-m5-full-4-suite-headline-verification-d9f65a3-2026-11-26)
-19. [Saved Benchmark Receipts Index](#19-saved-benchmark-receipts-index)
+19. [5-Workload Showcase Suite, `<60 s` Tri-Modal Inner-Loop & `fast-qwen4` Cross-Silicon Verification](#19-5-workload-showcase-suite-60-s-tri-modal-inner-loop--fast-qwen4-cross-silicon-verification)
+20. [Saved Benchmark Receipts Index](#20-saved-benchmark-receipts-index)
 
 [Public Core ML results and model revisions](#public-core-ml-results)
 
@@ -51,7 +52,8 @@ Model format and input limits can differ within a model family. For example, Flu
 | **CPU Topology** | `14` cores (`10P + 4E`, `2` SME2 units) | `10` cores (`4 Super + 6E`, SME2.1) | `0.71×` cores |
 | **GPU Architecture & Cores** | `20c` `Apple9` (shader `simdgroup_matrix`) | `10c` `Apple10` + **per-core `NAX`** | `0.50×` cores (+ `NAX`) |
 | **Apple Neural Engine (ANE)** | `16` cores (`h16g`) | `16` cores (`h17`, fixed from `2` on `27.2.1`) | `1.00×` cores |
-| **OS & Runtime Stack** | `macOS 26.6` (`25G5057c`), `MLX 0.32.4`, `coremltools 9.0`, `coreai-opt 0.5.0` | `macOS 27.2.1` (`26B131`), `MLX 0.32.4`, `CoreAI 1.0.0b3`, Xcode CLT-only | OS `27.2.1` CoreAI |
+| **OS & Runtime Stack** | `macOS 26.6` (`25G5057c`), `MLX 0.32.5` (historical suites `0.32.4`), `coremltools 9.0`, `coreai-opt 0.5.0` | `macOS 27.2.1` (`26B131`), `MLX 0.32.5` (Python `3.13.18`; historical suites `0.32.4`), `CoreAI 1.0.0b3`, Xcode CLT-only | OS `27.2.1` CoreAI |
+| **Unpatched Stock MLX Venv (Showcase)** | Isolated `$HOME/.cache/fast-silicon/stock-mlx-venv` (`mlx-lm 0.32.2`, `mlx-vlm 0.8.0`, `mlx-embeddings 0.1.0`, `omlx_patched=False`) | Isolated stock venv (`mlx-lm 0.32.2`, `mlx-vlm 0.8.0`, `mlx-embeddings 0.1.0`, `omlx_patched=False`) | Matched unpatched pins |
 | **Peak GPU Compute (`M=512..2048`)** | `7.61 TF` BF16 (`7.42 TF` probe; `6.40 TF` Q4) | **`12.25 TF` FP16** (`12.15` BF16, `13.48` Q8, **`14.49 TF` Q4**) | **`1.65×` FP16 / `2.26×` Q4** |
 | **Empirical GPU DRAM Bandwidth** | **`210.2 GB/s`** (`273 GB/s` spec; `182.9 GB/s` copy) | `137.3 GB/s` (`153 GB/s` spec; `129.0 GB/s` copy) | `0.65×` (`1.53×` on M4 Pro) |
 | **Empirical Roofline Ridge** | `35.3 FLOP/B` | `89.2 FLOP/B` | `2.53×` higher AI needed |
@@ -90,6 +92,12 @@ The outcome runner checks three conditions when deciding whether to adopt a cand
    - The limit is `combined_with_model_mapped_gb <= 0.80 * host_mem_gb` (38.4 GB on the M4 Pro, 19.2 GB on the M5). The device memory guard must also stay below 98% of the recommended working set. An older OS reading of 385.8 GB for CoreAI EmbeddingGemma on the 24 GB M5 was invalid. A separate five-text smoke run measured 3.04 GB using `RUSAGE_INFO_V6`. Full-run peak memory for that row remains unknown.
 3. **Gate 3 — Outcome Throughput Ratio:**
    - `EOT_candidate / EOT_baseline >= 1.00` (`>= 1.03` when introducing custom kernel or stateful complexity).
+
+### Statistical Parity, Sequential Gating & Offline Stock-Cache Provenance (Wave 1–3 Overhaul)
+
+- **Layer A Full-Vocab Logit-KL Parity (`packages/fast-shared/src/fast_shared/outcome_eval/parity.py`):** Evaluates teacher-forced top-`K` / full-vocabulary KL divergence and argmax match before running downstream items: `kernel` track thresholds `<= 0.002` mean / `<= 0.010` max KL; `quant` track thresholds `<= 0.020` mean / `<= 0.050` max KL.
+- **Sequential & Multi-Hypothesis Gates (`outcome_eval/metrics.py`):** Anytime-valid `aGRAPA` betting e-processes require `MIN_SEQUENTIAL_POOL_SIZE = 64` items in **exchangeable stratified-random order** (disagreement-first ordering is strictly non-gating triage), paired with direct `BB-EDGE` `e-Holm` (`bb_edge_holm_gate`) and Miller clustered-SE (`compute_clustered_paired_se`) for grouped/multi-turn datasets.
+- **12-Field Content-Addressed Stock MLX Cache (`scripts/bench_lib/stock_cache.py`):** Stock baselines are keyed on chip, RAM, macOS, MLX/library versions, `omlx_patched`, repo/revision, workload/arm, and prompt/schema digest. Committed baselines under `docs/benchmarks/baselines/<host>/` (`<stock_pkg>__<sha256>.json`, 1 level deep) give `make bench-dev` instant offline comparisons without re-running stock MLX; pass `--refresh-stock-baseline` to force a live recapture.
 
 ### How to read a comparison
 
@@ -351,6 +359,8 @@ For an individual outcome run, pass a single model key such as `coreml-embedding
 
 ## 4. Unified Monorepo Throughput, Latency & Footprint
 
+> **Historical synthetic fixture sweeps:** The tables below preserve pre-overhaul token-ID and repeated 8-fixture capacity sweeps (`454.1` decode tok/s at `2026-11-21` vs `444.1` at `2026-11-24` in Section 15.1 reflect separate `fast-gpt-oss` sweeps across commits). For current matched real-corpus, unpatched stock MLX (`omlx_patched=False`), and 100K CPU hybrid benchmarks, see [Section 19](#19-5-workload-showcase-suite-60-s-tri-modal-inner-loop--fast-qwen4-cross-silicon-verification).
+
 ### Encoder and decision throughput
 
 The BGE and EmbeddingGemma project probes start with token IDs. Historical stock MLX probes start with text and count the target lengths used to generate it. The table therefore gives the stock measurements in documents/s and the project measurements in actual tokens/s. For direct token-rate comparisons, the project and public Core ML runs used the same token IDs. [Matched encoder timings](#warm-query-corpus-and-packing) · [Throughput runner](../scripts/benchmark_monorepo.py) · [Stock MLX probes](../scripts/public_baselines.py)
@@ -532,7 +542,33 @@ On 48 reasoning and instruction tasks, 4-bit completed 29 valid responses in 369
 
 ## 8. Reproducible CLI Invocations
 
-All commands run from the `fast-silicon` repository root using `.venv/bin/python` (all GPU/ANE runs self-serialize via `/tmp/m4_gpu_validation.lock`).
+All commands run from the `fast-silicon` repository root using `.venv/bin/python` (all GPU/ANE runs self-serialize via `fast-worker` or `/tmp/m4_gpu_validation.lock`; pass `TMPDIR=/private/tmp` on macOS).
+
+### 0. 5-Workload Showcase Suite, `<60 s` Dev-Loop & Standing CPU Hybrid Search
+
+```bash
+# <60 s Tri-Modal Inner-Loop (Layer A Logit-KL + Layer B 5-shape + Layer C canary vs cached stock MLX)
+TMPDIR=/private/tmp make bench-dev PKG=fast-gemma4
+TMPDIR=/private/tmp make bench-dev PKG=fast-qwen3
+TMPDIR=/private/tmp make bench-dev PKG=fast-qwen4
+
+# Standing 5-Workload Showcase Suite + Pareto SVG (reuses committed stock cache by default)
+TMPDIR=/private/tmp make bench-showcase \
+  SHOWCASE_ARGS="--public-python /path/to/stock-mlx-venv/bin/python --pplx-mlx-path /path/to/pplx-context-mlx --svg-out docs/benchmarks/pareto_showcase.svg"
+
+# Force live unpatched stock MLX baseline recapture (writes artifacts/stock_cache/)
+TMPDIR=/private/tmp make bench-showcase \
+  SHOWCASE_ARGS="--stock-mlx-only --refresh-stock-baseline --public-python /path/to/stock-mlx-venv/bin/python --pplx-mlx-path /path/to/pplx-context-mlx"
+
+# Standing 100K x 1024D CPU Hybrid Search benchmark (0.0 GB GPU RAM, zero MLX import; also Linux x86_64/ARM64)
+TMPDIR=/private/tmp .venv/bin/python scripts/bench_cpu_hybrid_100k.py \
+  --cpu-backend all --n-docs 100000 --dim 1024 --json-out artifacts/cpu_hybrid_100k.json
+
+# Head-to-head Qwen4-35B-A3B vs unpatched stock public-qwen4 (48 GB+ Mac)
+TMPDIR=/private/tmp .venv/bin/python scripts/benchmark_hardest.py \
+  --profile qwen4-hard --vs-stock-mlx --public-python /path/to/stock-mlx-venv/bin/python \
+  --timeout-sec 1800 --json-out artifacts/qwen4_vs_stock_head_to_head.json
+```
 
 ### 1. External Objective Outcomes (`scripts/benchmark_outcomes.py`)
 
@@ -945,7 +981,7 @@ Machine-readable validation receipt: [`benchmarks/v30-validation-20261123.json`]
 | Capability (`L-8`, M4 Pro `48 GB`) | Mode & Design | Measured Latency / Speedup | Accuracy / Calibration Receipt |
 |---|---|---|---|
 | **Zero-sync `logprob_confidence`** (`ovis_engine.py`) | `"auto"` active on `B=1` via async Accelerate `vDSP` + `SimpleQueue` (`B >= 2` opt-in `+14.34%` overhead) | `FinTabNet(30)` `46.81 ->` **`45.87 s` (`-2.002%`)**; `olmOCR(12)` `210.68 ->` **`202.99 s` (`-3.652%`)**; **`0 MB`** extra MLX | **`30/30`** & **`12/12`** exact match; `FinTabNet(30)` AUROC **`0.9135`** (`min_window_logprob`) / **`0.9038`** (`mean_logprob`); `olmOCR` cal trio **`0.7792`** / **`0.7403`** (`bot15=0.0833` vs `top85=0.7715`) |
-| **Repaired `region_routing` + Digital-PDF Splicing** (`region_router.py`, `pipeline.py`) | Opt-in (`region_routing=False` default); XY-cut leaf row grouping + multi-col narrative guards + `analyze_digital_pdf_splice` (`min_pixels=4096` table crops into clean prose) | Mixed 3-page digital PDF: `2.7492s ->` **`0.7926s` (`3.468×`)** | Eliminates prior `olmOCR` `table_tests` (`0.8049 ->` **`0.8780`** baseline) & `us_gov_ocr` `table_teds` (`0.2757 ->` **`0.6054`**) regressions; zero 2-col interleaving; lifts `govinfo_uscourts` `+7.67 pp` to **`0.9707`** (`us_gov_overall 0.6008 -> 0.6065`) |
+| **Repaired `region_routing` + Digital-PDF Splicing** (`region_router.py`, `pipeline.py`) | Opt-in (`region_routing=False` default); XY-cut leaf row grouping + multi-col narrative guards + `analyze_digital_pdf_splice` (`min_pixels=4096` table crops into clean prose) | Mixed 3-page digital PDF (historical lab note; see [Section 19.3](#193-workload-3-real-42-pdf-mixed-ocr-pipeline) for standing 42-PDF Showcase receipt): `2.7492s ->` **`0.7926s` (`3.468×`)** | Eliminates prior `olmOCR` `table_tests` (`0.8049 ->` **`0.8780`** baseline) & `us_gov_ocr` `table_teds` (`0.2757 ->` **`0.6054`**) regressions; zero 2-col interleaving; lifts `govinfo_uscourts` `+7.67 pp` to **`0.9707`** (`us_gov_overall 0.6008 -> 0.6065`) |
 
 ### 14.4 v3.0 Negative and Opt-In Gates
 
@@ -1001,7 +1037,7 @@ Machine-readable receipt combining all 4 baseline suites (`monorepo`, `outcomes_
 3. **`fast-gemma4` `mtp-speculative` `B >= 2` singleton gate & declined-wave rolling retention:** Gating `_singleton_verify_linear` / `singleton=True` inside `forward_verify_mtp_slot` strictly to `B == 1` eliminated `B=4` Metal register spills, and keeping explicit-MTP engines on dense `run_decode_rolling` when MTP declines `B > max_b` prevented unconstrained `PromptLookup` fallback:
    - **M4 Pro (1-round contended probe):** `free_b1` **`1.617×`** vs AR, `free_b4` **`0.185× -> 1.130×`** vs AR, `json_b1` **`1.488×`** vs AR, `json_b4` `0.920×` (`9.532 GB` peak), **`10/10` exact AR/MTP token matches** (up from `4/10`).
    - **Base M5 (2-round contended rerun with stock `mlx-vlm`):** `free_b1` **`1.677×`** vs AR, `free_b4` **`0.560× -> 0.967×`** vs AR, `json_b1` **`1.648×`** vs AR (`33.5 vs 15.6 tok/s` unrestricted `mlx-vlm` = **`2.15×`**), `json_b4` **`0.861× -> 1.002×`** vs AR (`59.7 vs 45.5 tok/s` unrestricted `mlx-vlm`), `9.300 GB` peak, **`10/10` exact AR/MTP token matches** (up from `5/10`).
-4. **`setup_all.py` offline `qwen3` readiness & Category 3/4 repeat-loop probe:** Updating `_plan_qwen3` in `scripts/setup_all.py` to check `Qwen3Paths.is_complete_snapshot` made `setup_all.py --dry-run` report **`[READY]` across all 7 packages (`0.00 GB` pending)** on both Macs. Probing the `fast-gemma4` `math_500` first 16 items found the flagged item (`rep4=0.194`) finished cleanly with `finish_reason="stop"` and `exact_3x_periods=[]` (algebraic phrase reuse over 1,330 valid tokens rather than a cyclic loop), and a batched `fast-qwen3` `bfcl_v3` probe (`150` items) had `0` `length` truncations and `0` `rep4 >= 0.15` flags, so `compute_loop_breaker_penalties` remains unchanged.
+4. **`setup_all.py` offline `qwen3` readiness & Category 3/4 repeat-loop probe:** Updating `_plan_qwen3` in `scripts/setup_all.py` to check `Qwen3Paths.is_complete_snapshot` made `setup_all.py --dry-run` report **`[READY]` across all 7 packages (`0.00 GB` pending)** on both Macs *(7 packages at 2026-11-24; now 9 model packages including `fast-qwen4`, `~56.9 GB` full / `~44.1 GB` `--skip-test-extras`)*. Probing the `fast-gemma4` `math_500` first 16 items found the flagged item (`rep4=0.194`) finished cleanly with `finish_reason="stop"` and `exact_3x_periods=[]` (algebraic phrase reuse over 1,330 valid tokens rather than a cyclic loop), and a batched `fast-qwen3` `bfcl_v3` probe (`150` items) had `0` `length` truncations and `0` `rep4 >= 0.15` flags, so `compute_loop_breaker_penalties` remains unchanged.
 
 ## 16. Validated Engine, Default & Laya FP16 LayerNorm Fixes (2026-11-24)
 
@@ -1061,6 +1097,8 @@ Shared DRY primitives extracted into `fast-shared`: `detect_catastrophic_token_l
 | **`Q3` (`fast-qwen3`)**: Rolling continuous batching (`HybridCache`) | **Opt-in `rolling=True`** (`_ENABLE_ROLLING_AUTO=False`) | `100%` parity (`32/32`); `N=32, B=16` vs. static `B=8` ran `0.809×` (`11.34 s` vs. `9.18 s`, `6.83` vs. `5.17 GB` MLX peak) | `100%` parity (`48/48`); `B=32` sweep peaks at `592.70 tok/s` (`1.751 docs/s`, `11.36 GB` peak phys vs. `B=64` `495.51 tok/s`, `18.11 GB`); `N=48, B=32` hits **`1.021×`** (`24.15 s` vs. `26.04/23.51 s`, **`-2.4 GB` MLX peak** `9.8` vs. `12.2 GB`) | `RollingHybridCache` + `refill_min = B_slots // 4` scheduler (`rolling.py`). |
 
 ## 18. Quiescent Base M5 Full 4-Suite Headline Verification (`d9f65a3`, 2026-11-26)
+
+> **Superseded for current Showcase & `fast-qwen4` baselines:** For current dual-Mac 5-Workload Showcase, `<60 s` Dev-Loop, standing `100K` CPU Hybrid, and `fast-qwen4` (`35B-A3B`) head-to-head baselines against unpatched stock MLX (`omlx_patched=False`), see [Section 19](#19-5-workload-showcase-suite-60-s-tri-modal-inner-loop--fast-qwen4-cross-silicon-verification).
 
 Machine-readable receipt for all 4 quiescent Base Apple M5 (`24 GB`, `macOS 27.2.1`) suites at `d9f65a3` (`monorepo` `8/8 ok`, `outcomes_tier1` `12/12 PASS`, `outcomes_vision` `6/6 PASS`, `capabilities` `6/6 ok`; `32/32` total with `rc=0` on every suite): [`benchmarks/m5-suite-20261126.json`](benchmarks/m5-suite-20261126.json).
 
@@ -1154,6 +1192,8 @@ Machine-readable receipt combining all Gap 1-4 and Wave-5 Bet 1-4 paired evaluat
 
 ### 18.6 Cross-Platform CPU Retrieval & Query Acceleration (`cpu-query-opt-20261127`)
 
+> **Standing reproducible CLI:** For post-`fs-2cf3` `100K x 1024D` CPU search receipts (including `compact_binary_int8_fp16` `1.0000` Recall@10 and `IVFPQ4D`) generated by the standing script [`scripts/bench_cpu_hybrid_100k.py`](../scripts/bench_cpu_hybrid_100k.py), see [Section 19.5](#195-workload-5-100k-cpu-hybrid-search-00-gb-gpu-ram).
+
 Machine-readable receipt for all paired `ABBA` experiments on **M4 Pro (`14` cores: `10P + 4E`, `48 GB`, `FEAT_DotProd=1`, `FEAT_I8MM=1`, Apple Clang `21.0.0`)** plus cross-ISA `x86_64` verification (Rosetta 2 `AVX2` live execution + `AVX-512` `vpdpbusd`/`vpopcntq` disassembly): [`benchmarks/m4-cpu-query-opt-20261127.json`](benchmarks/m4-cpu-query-opt-20261127.json).
 
 | Track / Hypothesis | Outcome | Before -> After (Paired ABBA Median) | Parity & Architecture Scope |
@@ -1178,10 +1218,123 @@ Machine-readable receipt combining all Wave 1+2 judge calibration, abstention, c
 | **`E-2`: Two-Family (`Qwen3.5-4B + Gemma-4-E2B`) Continuous Logit Fusion vs. Binary AND-Voting** | **`KILL`** | Base M5 standalone: `Qwen3.5-4B` `RB2 0.6400` (`545.1 s`) / `RAGTruth 0.9012` AUROC (`353.2 s`); `Gemma-4-E2B` `RB2 0.5120` (`93.1 s`, listwise `0.2960 -> 0.5160` after OOF `'A'`-slot prior debiasing) / `RAGTruth 0.7891` AUROC (`56.5 s`). On `RB2(250)` (`21.2%` pairwise / `39.6%` refined disagreement), binary `Qwen == Gemma` consensus hit `70.86%` precision at `60.4%` (`151/250`) coverage vs. **`82.78%`** for single calibrated `Qwen` at the same `60.4%` coverage (`-11.92 pp`). 5-fold OOF continuous fusion put `w_q = 1.0` on `RB2` (`0.7150 -> 0.7150`, `+0.00 pp`, `1.22x` full / `1.09x` min wall) and **`0.8979 -> 0.8938`** on `RAGTruth` (`-0.42 pp`, `1.16x` wall). | Keep single calibrated `Qwen3.5-4B` (`+11.92 pp` precision above binary consensus at matched `60.4%` coverage on `RB2`, `-2.33 pp` gap even vs calibrated consensus on `RAGTruth`); do not add a dual-family runtime scorer into `packages/`. |
 | **`E-4`: `n=30` RLVR / LoRA Reward-Hacking Audit Gate** (`audit_judge_panel()`) | **`PASS`** | Verified **`32/32`** gate checks (`200` resamples, `n=30` on `RB2` & `RAGTruth`): single-judge `+0.15` bias shift blocked `100.0%`; shared cross-family `+0.15` bias shift escaped cross-family-gap checking **`100%`** (`0.0%` detection) and fooled judge-only panels **`100%`**, whereas PPI++ + cross-family gating blocked **`98.5%-100.0%`** while keeping null false promotion `0.5%-2.0%` and improving clean `+0.20` gain power (`0.875` vs `0.595` `RB2`; `0.980` vs `0.560` `RAGTruth`, `N_eff/n = 1.53x-2.71x`). | Ready pattern combining cross-family check (`gap <= 0.10`) with human-anchored `compute_ppi_comparison()` (`ci_low > 0.50`, `lambda_hat >= 0.30`). |
 
-## 19. Saved Benchmark Receipts Index
+## 19. 5-Workload Showcase Suite, `<60 s` Tri-Modal Inner-Loop & `fast-qwen4` Cross-Silicon Verification
+
+![Showcase Pareto Frontier](benchmarks/pareto_showcase.svg)
+
+All runs below execute against isolated, **unpatched stock MLX** virtual environments (`mlx-lm 0.32.2`, `mlx-vlm 0.8.0`, `mlx-embeddings 0.1.0`, `omlx_patched=False`) with sanitized receipts stored under [`benchmarks/baselines/m4pro_48gb/`](benchmarks/baselines/m4pro_48gb/) and [`benchmarks/baselines/m5_24gb/`](benchmarks/baselines/m5_24gb/).
+
+### 19.1 Workload 1 — Bulk Corpus Indexing (`NanoBEIR` / `LongEmbed`)
+
+| Host | Package | Arm | nDCG@10 | Docs/s | Tok/s | Peak GB | Speedup vs. Vanilla / Sorted Stock |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **M4 Pro (`48 GB`)** | `public-bge-small` | `stock_vanilla` / `stock_length_sorted` | `0.8275` / `0.8275` | `90.97` / `119.46` | `28,146` / `36,960` | `3.39` / `3.18` | `1.00×` / `1.00×` |
+| **M4 Pro (`48 GB`)** | **`fast-bge-small`** | `fast` (`w1_bge_emb2.json`, `PASS`) | **`0.8280`** | **`563.22`** | **`174,253`** | **`2.40`** | **`6.19×`** vanilla / **`4.71×`** sorted (`-0.78` to `-0.99 GB`) |
+| **M4 Pro (`48 GB`)** | `public-embeddinggemma-2` | `stock_vanilla` / `stock_length_sorted` (`@ 2048`) | `0.9356` / `0.9356` | `30.07` / `34.53` | `9,305` / `10,683` | `3.33` / `3.39` | `1.00×` / `1.00×` |
+| **M4 Pro (`48 GB`)** | **`fast-embeddinggemma-2`** | `fast` (`@ 2048`, `w1_bge_emb2.json`, `PASS`) | **`0.9356`** | **`37.16`** | **`11,496`** | **`2.42`** | **`1.24×`** vanilla / **`1.08×`** sorted (exact nDCG, **`-0.97 GB`**) |
+| **Base M5 (`24 GB`)** | `public-bge-small` | `stock_vanilla` / `stock_length_sorted` | `0.8259` / `0.8259` | `81.24` / `96.67` | `25,136` / `29,909` | `3.41` / `3.40` | `1.00×` / `1.00×` |
+| **Base M5 (`24 GB`)** | **`fast-bge-small`** | `fast` (`w1_bulk_indexing.json`) | **`0.8280`** | **`765.36`** | **`236,793`** | **`2.06`** | **`9.42×`** vanilla / **`7.92×`** sorted (`-1.34 GB`) |
+| **Base M5 (`24 GB`)** | `public-embeddinggemma-2` | `stock_vanilla` / `stock_length_sorted` | `0.9379` / `0.9379` | `51.04` / `61.32` | `15,791` / `18,971` | `3.46` / `3.46` | `1.00×` / `1.00×` |
+| **Base M5 (`24 GB`)** | **`fast-embeddinggemma-2`** | `fast` (`w1_bulk_indexing.json`) | **`0.9430`** | **`180.04`** | **`55,704`** | **`3.39`** | **`3.53×`** vanilla / **`2.94×`** sorted |
+
+*Note:* The M4 Pro post-`fs-fnne` stock cache also pins `public-pplx` (`stock_vanilla`, capped `LongEmbed`) at `0.9970` nDCG@10 (`0.31 docs/s`, `3,881 tok/s`, `1.83 GB`, `813.5 s` in [`public-pplx__4de29cd7...json`](benchmarks/baselines/m4pro_48gb/public-pplx__4de29cd761e62f27dcbca379728f4c9fd19abcbda6e7e31d4f5949cd741040bd.json)); full paired `fast-pplx` vs `public-pplx` W1 refreshes are queued via `fast-worker`.
+
+### 19.2 Workload 2 — Shared-Prefix 128-Doc Complex JSON ETL (`configs/showcase_128_public_etl.json`)
+
+Committed unpatched stock MLX (`public-gemma4`, `omlx_patched=False`, post-`fs-fnne` compact schema) offline cache baselines on M4 Pro (`48 GB`) establish the four-arm attribution ladder for `make bench-dev` and `make bench-showcase`:
+
+| Stock Cache Entry (`m4pro_48gb`) | Mode & Batching | Valid & Acc Docs/min | Grounded Acc | Tok/s | Peak GB | Wall (s) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| [`public-gemma4__b1c0fdf9...json`](benchmarks/baselines/m4pro_48gb/public-gemma4__b1c0fdf9a9c7767b875338e1fd23b56c9cd45dcaf82d33930466d523deb43812.json) | `free_decode` (`stock_vanilla`) | `18.74` | `0.4195` | `289.51` | `16.62` | `192.1` |
+| [`public-gemma4__c2cb50a5...json`](benchmarks/baselines/m4pro_48gb/public-gemma4__c2cb50a5493f7ad1770c57daa4ee21e7dcb796e5f8588726d03208c734524229.json) | `free_decode` (`stock_length_sorted`) | `19.65` | `0.4387` | `295.55` | `14.39` | `189.3` |
+| [`public-gemma4__35778d2f...json`](benchmarks/baselines/m4pro_48gb/public-gemma4__35778d2f407377875b9e0a09e5b60b2acfb37fe281f4b84a0d6a520a44e95d6e.json) | `matched_length` (`stock_vanilla`) | `5.97` | `0.1070` | `221.14` | `15.82` | `140.7` |
+| [`public-gemma4__a7f6d590...json`](benchmarks/baselines/m4pro_48gb/public-gemma4__a7f6d5905d6907482d2ffb3f242ed7358b0cbdba8dcaf087c20bb964a14409f4.json) | `matched_length` (`stock_length_sorted`) | `5.98` | `0.1105` | `220.98` | `14.45` | `140.5` |
+
+### 19.3 Workload 3 — Real 42-PDF Mixed OCR Pipeline (`configs/showcase_mixed_pdf.json`)
+
+Standing corpus of `42` public PDFs (`31` born-digital native + `11` scanned, `olmOCR` + `US-Gov` TEDS/NED combined score; `PASS` on both Macs with `0` failures and `0` warnings):
+
+| Host | Arm | Backend | Pages/s | olmOCR | Gov TEDS | Gov NED | Combined | Peak GB | Delta vs. `public_ovis_mlx_vlm` |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Base M5 (`24 GB`)** | **`fast_ocr_auto`** | `auto` | **`0.22`** | `0.7854` | **`0.7958`** | **`0.1191`** | **`0.8119`** | **`7.94`** | **`3.14×` faster, `-4.09 GB`, `+7.49 pp`** |
+| **Base M5 (`24 GB`)** | **`fast_ocr_raster`** | `ovis` | `0.21` | **`0.8239`** | **`0.7958`** | `0.1279` | **`0.8289`** | `8.44` | **`3.00×` faster, `-3.59 GB`, `+9.19 pp`** |
+| **Base M5 (`24 GB`)** | `public_ovis_mlx_vlm` | `ovis` | `0.07` | `0.6627` | `0.7692` | `0.1465` | `0.7370` | `12.03` | `1.00×` baseline |
+| **Base M5 (`24 GB`)** | `public_pypdfium2` | `pypdfium2` | `318.35` | `0.2409` | `0.0000` | `0.2007` | `0.3203` | `0.18` | Fails scans & tables (`-41.67 pp`) |
+| **M4 Pro (`48 GB`)** | **`fast_ocr_auto`** | `auto` | **`0.20`** | `0.7846` | **`0.7958`** | **`0.1188`** | **`0.8115`** | **`9.27`** | **`2.22×` faster, `-2.85 GB`, `+7.33 pp`** |
+| **M4 Pro (`48 GB`)** | **`fast_ocr_raster`** | `ovis` | `0.19` | **`0.8313`** | **`0.7958`** | `0.1251` | **`0.8333`** | `9.19` | **`2.11×` faster, `-2.93 GB`, `+9.51 pp`** |
+| **M4 Pro (`48 GB`)** | `public_ovis_mlx_vlm` | `ovis` | `0.09` | `0.6623` | `0.7692` | `0.1411` | `0.7382` | `12.12` | `1.00×` baseline |
+| **M4 Pro (`48 GB`)** | `public_pypdfium2` | `pypdfium2` | `183.45` | `0.2409` | `0.0000` | `0.2007` | `0.3203` | `0.18` | Fails scans & tables (`-41.79 pp`) |
+
+### 19.4 Workload 4 — Batch & Context Capacity Cliff Sweep (`m4pro_48gb/w4_capacity_cliff.json`)
+
+Isolated worker sweeps (`B = 1..128`, `ctx = 4K..32K`) on **M4 Pro (`48 GB`, `omlx_patched=False`, `PASS`)**:
+
+| Package | Max Clean Batch | First Batch Cliff | Max Clean Context | First Context Cliff | Key Takeaway |
+| :--- | ---: | :--- | ---: | :--- | :--- |
+| **`fast-gemma4`** | **`128`** | `none` | **`32,768`** | `none` | Clean `B=128 / 32K` (`0` swap cliff) |
+| `public-gemma4` | `128` | `SWAP_CLIFF` | `32,768` | `none` | Hits `SWAP_CLIFF` at max batch |
+| **`fast-qwen3`** | **`128`** | `none` | `16,384` | `TIMEOUT` | **`2×` clean batch** vs. `public-qwen3.5` |
+| `public-qwen3.5` | `64` | `SWAP_CLIFF` | `32,768` | `none` | `SWAP_CLIFF` above `B=64` |
+| **`fast-pplx`** / `public-pplx` | **`128`** / `128` | `none` / `none` | **`32,768`** / `32,768` | `none` / `none` | Clean full-range fit |
+| **`fast-qwen4`** / `public-qwen4` | `8` / `64` | `SWAP_CLIFF` | `32,768` | `SWAP_CLIFF` | `35B` multi-batch swaps on 48 GB; see Section 19.6 |
+| `fast-gpt-oss` / `public-gpt-oss` | `0` | `GUARD_TRIP` | `0` | `GUARD_TRIP` | Partial local HF snapshot missing `.safetensors` |
+
+### 19.5 Workload 5 — `100K` CPU Hybrid Search (`0.0 GB` GPU RAM)
+
+Standing reproducible CLI [`scripts/bench_cpu_hybrid_100k.py`](../scripts/bench_cpu_hybrid_100k.py) (`100,000 × 1024D`, `0` MLX import, post-`fs-2cf3` FP16 Stage-3 rerank & bounded `IVFPQ4D`):
+
+| Operation (`neon`, `0.0 GB` GPU) | Q | M4 Pro (`14` CPUs) Recall@10 / p50 / QPS / Speedup | Base M5 (`10` CPUs) Recall@10 / p50 / QPS / Speedup | Index MB |
+| :--- | ---: | :--- | :--- | ---: |
+| **`compact_binary_int8_fp16`** | `1` | **`1.0000`** / `0.2549 ms` / `3,924 QPS` / **`16.25×`** | **`1.0000`** / `0.2790 ms` / `3,585 QPS` / **`18.95×`** | `305.37` |
+| **`compact_binary_int8_fp16`** | `16` | **`1.0000`** / **`0.1091 ms`** / **`9,167 QPS`** (`10,928` `portable_cpp`) / **`11.79×`** | **`1.0000`** / **`0.2131 ms`** / **`4,694 QPS`** / **`5.20×`** | `305.37` |
+| **`hybrid_pipeline_binary_int8_fp16`** | `16` | **`0.9812`** / `0.4032 ms` / **`2,480 QPS`** / **`5.36×`** | **`0.9812`** / `0.5932 ms` / **`1,686 QPS`** / **`3.28×`** | `305.37` |
+| **`ivfpq4d`** | `1` | **`0.9938`** / **`0.1363 ms`** / **`7,337 QPS`** / **`30.38×`** | **`0.9938`** / **`0.1176 ms`** / **`8,502 QPS`** / **`44.95×`** | `208.99` |
+| **`hybrid_pipeline_ivfpq4d`** | `16` | **`0.9812`** / `0.4298 ms` / **`2,327 QPS`** / **`5.03×`** | **`0.9812`** / **`0.4143 ms`** / **`2,414 QPS`** / **`4.70×`** | `208.99` |
+| **`bm25_index`** | `16` | `0.9500` / **`0.0529 ms`** / **`18,909 QPS`** / **`15.71×`** | `0.9500` / **`0.1001 ms`** / **`9,992 QPS`** / **`7.59×`** | `0.00` |
+| **`maxsim_pq4d`** | `1` | **`1.0000`** / `0.7117 ms` / `1,405 QPS` / **`4.36×`** | **`1.0000`** / `1.4730 ms` / `679 QPS` / **`2.02×`** | `1.95` |
+
+### 19.6 `fast-qwen4` (`35B-A3B` MoE) Head-to-Head & 24 GB Fit (`qwen4_vs_stock_head_to_head.json`)
+
+On **M4 Pro (`48 GB`, `omlx_patched=False`)**, `benchmark_hardest.py --profile qwen4-hard --vs-stock-mlx --timeout-sec 1800` completed all 5 `fast-qwen4` objective outcome suites in `984 s` while unpatched stock `public-qwen4` timed out at `1,800 s` on Cat 4:
+
+| Package | Cat | Suite (`N`) | Score | Items/min | Wall (s) | Peak GB | Verdict |
+| :--- | :---: | :--- | ---: | ---: | ---: | ---: | :---: |
+| **`fast-qwen4`** | `3` | `IFBench + MMLU-Redux + MATH-500` (`50`) | `0.4600` | `8.2` | `366.2` | `24.93` | **`PASS`** |
+| **`fast-qwen4`** | `4` | `LiquidAI(24) + BFCL_v3(24)` (`48`) | **`0.7629`** | **`15.4`** | `187.4` | `25.63` | **`PASS`** |
+| **`fast-qwen4`** | `6` | `LongContext NoLiMa + MQAR` (`12`) | **`0.7500`** | `1.7` | `430.6` | `25.63` | **`PASS`** |
+| **`fast-qwen4`** | `4` | `qwen4-mtp` (`3`) / `qwen4-cot` (`6`) | **`1.0000`** / **`1.0000`** | `8.6` / `10.9` | `20.8` / `33.1` | `22.64` / `21.90` | **`PASS`** |
+| `public-qwen4` | `4` | `LiquidAI(24) + BFCL_v3(24)` (`48`) | — | — | `> 1,800.0` | — | **`FAIL` (timeout)** |
+
+On **Base M5 (`24 GB`)**, `fast-qwen4` runs `B=1` inside `18.91 GB` peak with `0.0 MiB` swap (`dev_loop_fast_qwen4.json` Shape 1 `PASS`), while multi-batch / full-layer 35B dev-loop sweeps hit swap (`+1,465.8 MiB`) and are therefore recommended on `36–48 GB+` hosts.
+
+### 19.7 `<60 s` Tri-Modal Dev-Loop Receipts (`make bench-dev`)
+
+| Host | Package | Total Wall (s) | Layer A (Logit-KL) | Layer B (5-Shape) | Layer C (Canary) | Swap Delta (MiB) | Verdict |
+| :--- | :--- | ---: | :---: | :---: | :---: | ---: | :---: |
+| **M4 Pro (`48 GB`)** | **`fast-gemma4`** *(offline stock-cache HIT)* | **`60.6`** | `PASS` | `PASS` | `PASS` | `0.0` | **`PASS`** |
+| **M4 Pro (`48 GB`)** | **`fast-qwen3`** *(offline stock-cache HIT)* | `328.0` | `PASS` | `PASS` | `PASS` | `0.0` | **`PASS`** |
+| **M4 Pro (`48 GB`)** | `fast-qwen4` | `401.1` | `CAPTURED_REF` | `PASS` | `NO_BASELINE` | `0.0` | `NO_BASELINE` |
+| **Base M5 (`24 GB`)** | **`fast-gemma4`** | **`32.4`** | `PASS` | `PASS` | `NO_BASELINE` | `0.0` | `NO_BASELINE` |
+| **Base M5 (`24 GB`)** | **`fast-qwen3`** | `132.8` | `CAPTURED_REF` | `PASS` | `NO_BASELINE` | `0.0` | `NO_BASELINE` |
+| **Base M5 (`24 GB`)** | `fast-qwen4` *(isolated)* | `1,173.1` | `CAPTURED_REF` | `KILL` *(multi-batch swap)* | `NO_BASELINE` | `1,465.8` | `KILL` |
+
+## 20. Saved Benchmark Receipts Index
 
 | Artifact | Scope |
 |---|---|
+| [`benchmarks/pareto_showcase.svg`](benchmarks/pareto_showcase.svg) | Validated 5-Workload Showcase Pareto Frontier SVG (`Accuracy vs. Throughput`, bubble = 4-bucket Peak GB) (`Section 19`) |
+| [`benchmarks/baselines/m4pro_48gb/fast_silicon_showcase.json`](benchmarks/baselines/m4pro_48gb/fast_silicon_showcase.json) | M4 Pro (`48 GB`, `omlx_patched=False`) merged Showcase receipt (`W1`, `W3`, `W4`, `W5`, `PASS`) (`Section 19`) |
+| [`benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json`](benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json) | M4 Pro post-`fs-fnne` W1 Bulk Indexing (`fast-bge-small` + `fast-embeddinggemma-2 @ 2048` vs unpatched stock MLX) (`Section 19.1`) |
+| [`benchmarks/baselines/m4pro_48gb/w3_mixed_pdf_ocr.json`](benchmarks/baselines/m4pro_48gb/w3_mixed_pdf_ocr.json) | M4 Pro standing 42-PDF W3 Mixed OCR (`fast_ocr_auto`, `fast_ocr_raster`, `public_ovis_mlx_vlm`, `public_pypdfium2`) (`Section 19.3`) |
+| [`benchmarks/baselines/m4pro_48gb/w4_capacity_cliff.json`](benchmarks/baselines/m4pro_48gb/w4_capacity_cliff.json) | M4 Pro W4 Capacity Cliff Sweep (`B=1..128`, `4K..32K`, `PASS`) (`Section 19.4`) |
+| [`benchmarks/baselines/m4pro_48gb/cpu_hybrid_100k.json`](benchmarks/baselines/m4pro_48gb/cpu_hybrid_100k.json) | M4 Pro (`14` CPUs) post-`fs-2cf3` `100K × 1024D` CPU Hybrid Search (`0.0 GB` GPU, `1.0000` R@10) (`Section 19.5`) |
+| [`benchmarks/baselines/m4pro_48gb/qwen4_vs_stock_head_to_head.json`](benchmarks/baselines/m4pro_48gb/qwen4_vs_stock_head_to_head.json) | M4 Pro `qwen4-hard --vs-stock-mlx` head-to-head (`fast-qwen4` 5/5 `PASS` vs `public-qwen4` `1,800 s` timeout) (`Section 19.6`) |
+| [`benchmarks/baselines/m4pro_48gb/dev_loop_fast_gemma4.json`](benchmarks/baselines/m4pro_48gb/dev_loop_fast_gemma4.json) · [`dev_loop_fast_qwen3.json`](benchmarks/baselines/m4pro_48gb/dev_loop_fast_qwen3.json) · [`dev_loop_fast_qwen4.json`](benchmarks/baselines/m4pro_48gb/dev_loop_fast_qwen4.json) | M4 Pro Tri-Modal Dev-Loop receipts (`fast-gemma4` `60.6 s PASS`, `fast-qwen3` `328.0 s PASS`, `fast-qwen4` `401.1 s`) (`Section 19.7`) |
+| [`benchmarks/baselines/m4pro_48gb/`](benchmarks/baselines/m4pro_48gb/) (`9` `<stock_pkg>__<sha256>.json` files) | Content-addressed offline stock MLX cache entries (`public-bge-small`, `public-embeddinggemma-2`, `public-gemma4`, `public-pplx`, `omlx_patched=False`) (`Section 19.1–19.2`) |
+| [`benchmarks/baselines/m5_24gb/w1_bulk_indexing.json`](benchmarks/baselines/m5_24gb/w1_bulk_indexing.json) | Base M5 (`24 GB`, `omlx_patched=False`) W1 Bulk Indexing (`fast-bge-small` `9.42×`/`7.92×`, `fast-embeddinggemma-2` `3.53×`/`2.94×`) (`Section 19.1`) |
+| [`benchmarks/baselines/m5_24gb/w3_mixed_pdf_ocr.json`](benchmarks/baselines/m5_24gb/w3_mixed_pdf_ocr.json) | Base M5 standing 42-PDF W3 Mixed OCR (`fast_ocr_auto` `3.14×` faster, `-4.09 GB`, `+7.49 pp` vs `public_ovis_mlx_vlm`) (`Section 19.3`) |
+| [`benchmarks/baselines/m5_24gb/cpu_hybrid_100k.json`](benchmarks/baselines/m5_24gb/cpu_hybrid_100k.json) | Base M5 (`10` CPUs) post-`fs-2cf3` `100K × 1024D` CPU Hybrid Search (`0.0 GB` GPU, `44.95×` `ivfpq4d` Q=1) (`Section 19.5`) |
+| [`benchmarks/baselines/m5_24gb/dev_loop_fast_gemma4.json`](benchmarks/baselines/m5_24gb/dev_loop_fast_gemma4.json) · [`dev_loop_fast_qwen3.json`](benchmarks/baselines/m5_24gb/dev_loop_fast_qwen3.json) · [`dev_loop_fast_qwen4.json`](benchmarks/baselines/m5_24gb/dev_loop_fast_qwen4.json) | Base M5 Tri-Modal Dev-Loop receipts (`fast-gemma4` `32.4 s`, `fast-qwen3` `132.8 s`, `fast-qwen4` isolated) (`Section 19.7`) |
 | [`benchmarks/judge-eval-w12-20261127.json`](benchmarks/judge-eval-w12-20261127.json) | 2026-11-27 Base M5 `Qwen3.5-4B` + `Gemma-4-E2B` judge capture, `E-1` order-flip `KILL`, `E-2` two-family fusion `KILL`, `E-3` `arXiv:2611.04090v1` PPI++ validation (`PASS`), and `E-4` reward-hacking audit gate (`PASS`) (`Section 18.7`) |
 | [`benchmarks/x86-avx2-eg2-gguf-quant-20261127.json`](benchmarks/x86-avx2-eg2-gguf-quant-20261127.json) | 2026-11-27 x86_64 AVX2 Haswell `EmbeddingGemma-2` GGUF 20-candidate screen & paired ABBA `KILL` receipt (`Section 18.6 H6`) |
 | [`benchmarks/m4-cpu-query-opt-20261127.json`](benchmarks/m4-cpu-query-opt-20261127.json) | 2026-11-27 M4 Pro + cross-ISA CPU retrieval, BM25 BMW, & BGE query batching receipt (`Section 18.6`) |

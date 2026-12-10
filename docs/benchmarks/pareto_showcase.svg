@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="500" viewBox="0 0 920 500">
+<rect width="100%" height="100%" fill="#0f172a"/>
+<text x="76" y="28" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="16" font-weight="700">fast-silicon 5-Workload Showcase Pareto (Accuracy vs Throughput)</text>
+<text x="76" y="47" fill="#94a3b8" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11">Apple M4 Pro (48.0 GB) | workloads: bulk_indexing, mixed_pdf_ocr, capacity_cliff, cpu_hybrid_100k | bubble = Peak GB, X = OOM/Cliff</text>
+<rect x="76" y="64" width="614" height="374" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+<line x1="76" y1="438.0" x2="690" y2="438.0" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="66" y="442.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">0.0</text>
+<line x1="76" y1="364.7" x2="690" y2="364.7" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="66" y="368.7" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">0.2</text>
+<line x1="76" y1="291.3" x2="690" y2="291.3" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="66" y="295.3" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">0.4</text>
+<line x1="76" y1="218.0" x2="690" y2="218.0" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="66" y="222.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">0.6</text>
+<line x1="76" y1="144.7" x2="690" y2="144.7" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="66" y="148.7" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">0.8</text>
+<line x1="76" y1="71.3" x2="690" y2="71.3" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="66" y="75.3" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">1.0</text>
+<line x1="76.0" y1="64" x2="76.0" y2="438" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="76.0" y="456" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">1</text>
+<line x1="198.8" y1="64" x2="198.8" y2="438" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="198.8" y="456" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">10</text>
+<line x1="321.6" y1="64" x2="321.6" y2="438" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="321.6" y="456" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">100</text>
+<line x1="444.4" y1="64" x2="444.4" y2="438" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="444.4" y="456" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">1,000</text>
+<line x1="567.2" y1="64" x2="567.2" y2="438" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="567.2" y="456" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">10,000</text>
+<line x1="690.0" y1="64" x2="690.0" y2="438" stroke="#334155" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="690.0" y="456" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace,monospace" font-size="10">100,000</text>
+<text x="383.0" y="484" text-anchor="middle" fill="#e2e8f0" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" font-weight="600">Throughput (Docs/min or QPS, log10 scale)</text>
+<text x="20" y="251.0" text-anchor="middle" fill="#e2e8f0" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" font-weight="600" transform="rotate(-90 20 251.0)">Quality / Accuracy / Recall@10</text>
+<circle cx="534.9" cy="134.6" r="8.4" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public-bge-small (stock_vanilla): x=5458.2, y=0.828, peak=3.39 GB</title></circle>
+<circle cx="549.4" cy="134.6" r="8.2" fill="#f59e0b" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public-bge-small (stock_length_sorted): x=7167.6, y=0.828, peak=3.18 GB</title></circle>
+<circle cx="632.1" cy="134.4" r="7.8" fill="#22c55e" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>fast-bge-small (fast): x=33793.2, y=0.828, peak=2.40 GB</title></circle>
+<circle cx="475.9" cy="94.9" r="8.3" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public-embeddinggemma-2 (stock_vanilla): x=1804.2, y=0.936, peak=3.33 GB</title></circle>
+<circle cx="483.2" cy="94.9" r="8.4" fill="#f59e0b" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public-embeddinggemma-2 (stock_length_sorted): x=2071.8, y=0.936, peak=3.39 GB</title></circle>
+<circle cx="487.2" cy="94.9" r="7.8" fill="#22c55e" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>fast-embeddinggemma-2 (fast): x=2229.6, y=0.936, peak=2.42 GB</title></circle>
+<circle cx="208.5" cy="140.5" r="10.9" fill="#22c55e" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>fast_ocr_auto: x=12.0, y=0.811, peak=9.27 GB</title></circle>
+<circle cx="205.8" cy="132.5" r="10.9" fill="#22c55e" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>fast_ocr_raster: x=11.4, y=0.833, peak=9.19 GB</title></circle>
+<circle cx="165.9" cy="167.3" r="11.8" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public_ovis_mlx_vlm: x=5.4, y=0.738, peak=12.12 GB</title></circle>
+<circle cx="572.3" cy="320.6" r="5.4" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>public_pypdfium2: x=11007.0, y=0.320, peak=0.18 GB</title></circle>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="291.8" y1="413.7" x2="303.8" y2="425.7"/><line x1="291.8" y1="425.7" x2="303.8" y2="413.7"/><title>public-gemma4 B=64 [SWAP_CLIFF]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="328.8" y1="413.7" x2="340.8" y2="425.7"/><line x1="328.8" y1="425.7" x2="340.8" y2="413.7"/><title>public-qwen3.5 B=128 [SWAP_CLIFF]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="70.0" y1="413.7" x2="82.0" y2="425.7"/><line x1="70.0" y1="425.7" x2="82.0" y2="413.7"/><title>fast-gpt-oss B=1 [GUARD_TRIP]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="70.0" y1="413.7" x2="82.0" y2="425.7"/><line x1="70.0" y1="425.7" x2="82.0" y2="413.7"/><title>public-gpt-oss B=1 [GUARD_TRIP]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="70.0" y1="413.7" x2="82.0" y2="425.7"/><line x1="70.0" y1="425.7" x2="82.0" y2="413.7"/><title>fast-qwen4 B=1 [SWAP_CLIFF]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="143.9" y1="413.7" x2="155.9" y2="425.7"/><line x1="143.9" y1="425.7" x2="155.9" y2="413.7"/><title>fast-qwen4 B=4 [SWAP_CLIFF]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="217.9" y1="413.7" x2="229.9" y2="425.7"/><line x1="217.9" y1="425.7" x2="229.9" y2="413.7"/><title>fast-qwen4 B=16 [SWAP_CLIFF]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="254.8" y1="413.7" x2="266.8" y2="425.7"/><line x1="254.8" y1="425.7" x2="266.8" y2="413.7"/><title>fast-qwen4 B=32 [SWAP_CLIFF]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="291.8" y1="413.7" x2="303.8" y2="425.7"/><line x1="291.8" y1="425.7" x2="303.8" y2="413.7"/><title>fast-qwen4 B=64 [SWAP_CLIFF]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="328.8" y1="413.7" x2="340.8" y2="425.7"/><line x1="328.8" y1="425.7" x2="340.8" y2="413.7"/><title>fast-qwen4 B=128 [TIMEOUT]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="70.0" y1="413.7" x2="82.0" y2="425.7"/><line x1="70.0" y1="425.7" x2="82.0" y2="413.7"/><title>public-qwen4 B=1 [SWAP_CLIFF]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="217.9" y1="413.7" x2="229.9" y2="425.7"/><line x1="217.9" y1="425.7" x2="229.9" y2="413.7"/><title>public-qwen4 B=16 [SWAP_CLIFF]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="254.8" y1="413.7" x2="266.8" y2="425.7"/><line x1="254.8" y1="425.7" x2="266.8" y2="413.7"/><title>public-qwen4 B=32 [SWAP_CLIFF]</title></g>
+<g stroke="#ef4444" stroke-width="2.5"><line x1="328.8" y1="413.7" x2="340.8" y2="425.7"/><line x1="328.8" y1="425.7" x2="340.8" y2="413.7"/><title>public-qwen4 B=128 [TIMEOUT]</title></g>
+<circle cx="368.6" cy="71.3" r="4.5" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>numpy_fp32_exact Q=1 (numpy): x=241.5, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="431.0" cy="71.3" r="4.5" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>numpy_fp32_exact Q=16 (numpy): x=777.1, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="448.0" cy="71.3" r="4.5" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>numpy_bm25_exact Q=1 (numpy): x=1070.2, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="355.4" cy="71.3" r="4.5" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>numpy_hybrid_exact Q=1 (numpy): x=188.6, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="403.3" cy="71.3" r="4.5" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>numpy_hybrid_exact Q=16 (numpy): x=462.6, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="384.1" cy="71.3" r="4.5" fill="#94a3b8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>numpy_maxsim_exact Q=1 (numpy): x=322.7, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="529.9" cy="89.7" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>bm25_index Q=1 (portable_cpp): x=4972.0, y=0.950, peak=0.00 GB</title></circle>
+<circle cx="604.2" cy="89.7" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>bm25_index Q=16 (portable_cpp): x=20011.5, y=0.950, peak=0.00 GB</title></circle>
+<circle cx="478.2" cy="117.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_int8 Q=1 (portable_cpp): x=1883.5, y=0.875, peak=0.00 GB</title></circle>
+<circle cx="556.1" cy="117.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_int8 Q=16 (portable_cpp): x=8116.2, y=0.875, peak=0.00 GB</title></circle>
+<circle cx="420.8" cy="124.1" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_int8 Q=1 (portable_cpp): x=642.3, y=0.856, peak=0.00 GB</title></circle>
+<circle cx="497.6" cy="124.1" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_int8 Q=16 (portable_cpp): x=2713.6, y=0.856, peak=0.00 GB</title></circle>
+<circle cx="515.1" cy="117.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_binary_int8 Q=1 (portable_cpp): x=3761.8, y=0.875, peak=0.00 GB</title></circle>
+<circle cx="593.4" cy="117.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_binary_int8 Q=16 (portable_cpp): x=16353.6, y=0.875, peak=0.00 GB</title></circle>
+<circle cx="435.8" cy="124.1" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_binary_int8 Q=1 (portable_cpp): x=850.5, y=0.856, peak=0.00 GB</title></circle>
+<circle cx="509.9" cy="124.1" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_binary_int8 Q=16 (portable_cpp): x=3414.4, y=0.856, peak=0.00 GB</title></circle>
+<circle cx="511.1" cy="71.3" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_binary_int8_fp16 Q=1 (portable_cpp): x=3493.4, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="571.9" cy="71.3" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_binary_int8_fp16 Q=16 (portable_cpp): x=10928.0, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="433.7" cy="78.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_binary_int8_fp16 Q=1 (portable_cpp): x=817.5, y=0.981, peak=0.00 GB</title></circle>
+<circle cx="501.1" cy="78.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_binary_int8_fp16 Q=16 (portable_cpp): x=2893.3, y=0.981, peak=0.00 GB</title></circle>
+<circle cx="503.1" cy="73.6" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>ivfpq4d Q=1 (portable_cpp): x=3008.7, y=0.994, peak=0.00 GB</title></circle>
+<circle cx="494.1" cy="73.6" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>ivfpq4d Q=16 (portable_cpp): x=2537.8, y=0.994, peak=0.00 GB</title></circle>
+<circle cx="432.1" cy="78.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_ivfpq4d Q=1 (portable_cpp): x=794.4, y=0.981, peak=0.00 GB</title></circle>
+<circle cx="465.3" cy="78.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_ivfpq4d Q=16 (portable_cpp): x=1480.8, y=0.981, peak=0.00 GB</title></circle>
+<circle cx="367.5" cy="71.3" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>maxsim_pq4d Q=1 (portable_cpp): x=236.4, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="526.1" cy="89.7" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>bm25_index Q=1 (neon): x=4630.5, y=0.950, peak=0.00 GB</title></circle>
+<circle cx="601.2" cy="89.7" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>bm25_index Q=16 (neon): x=18908.8, y=0.950, peak=0.00 GB</title></circle>
+<circle cx="474.1" cy="117.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_int8 Q=1 (neon): x=1746.8, y=0.875, peak=0.00 GB</title></circle>
+<circle cx="532.1" cy="117.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_int8 Q=16 (neon): x=5179.9, y=0.875, peak=0.00 GB</title></circle>
+<circle cx="422.3" cy="124.1" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_int8 Q=1 (neon): x=660.4, y=0.856, peak=0.00 GB</title></circle>
+<circle cx="483.5" cy="124.1" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_int8 Q=16 (neon): x=2080.1, y=0.856, peak=0.00 GB</title></circle>
+<circle cx="532.0" cy="117.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_binary_int8 Q=1 (neon): x=5171.3, y=0.875, peak=0.00 GB</title></circle>
+<circle cx="571.6" cy="117.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_binary_int8 Q=16 (neon): x=10867.4, y=0.875, peak=0.00 GB</title></circle>
+<circle cx="436.3" cy="124.1" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_binary_int8 Q=1 (neon): x=858.8, y=0.856, peak=0.00 GB</title></circle>
+<circle cx="501.8" cy="124.1" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_binary_int8 Q=16 (neon): x=2935.1, y=0.856, peak=0.00 GB</title></circle>
+<circle cx="517.3" cy="71.3" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_binary_int8_fp16 Q=1 (neon): x=3923.5, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="562.6" cy="71.3" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>compact_binary_int8_fp16 Q=16 (neon): x=9167.1, y=1.000, peak=0.00 GB</title></circle>
+<circle cx="436.6" cy="78.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_binary_int8_fp16 Q=1 (neon): x=864.6, y=0.981, peak=0.00 GB</title></circle>
+<circle cx="492.8" cy="78.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_binary_int8_fp16 Q=16 (neon): x=2479.9, y=0.981, peak=0.00 GB</title></circle>
+<circle cx="550.7" cy="73.6" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>ivfpq4d Q=1 (neon): x=7337.2, y=0.994, peak=0.00 GB</title></circle>
+<circle cx="543.5" cy="73.6" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>ivfpq4d Q=16 (neon): x=6412.4, y=0.994, peak=0.00 GB</title></circle>
+<circle cx="440.6" cy="78.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_ivfpq4d Q=1 (neon): x=931.0, y=0.981, peak=0.00 GB</title></circle>
+<circle cx="489.4" cy="78.2" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>hybrid_pipeline_ivfpq4d Q=16 (neon): x=2326.6, y=0.981, peak=0.00 GB</title></circle>
+<circle cx="462.5" cy="71.3" r="4.5" fill="#38bdf8" fill-opacity="0.82" stroke="#f8fafc" stroke-width="1"><title>maxsim_pq4d Q=1 (neon): x=1405.2, y=1.000, peak=0.00 GB</title></circle>
+<text x="708" y="76" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="12" font-weight="700">Showcase Series</text>
+<circle cx="714" cy="96" r="5.5" fill="#22c55e" stroke="#f8fafc" stroke-width="1"/>
+<text x="726" y="100" fill="#cbd5e1" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">fast-silicon (fast-*)</text>
+<circle cx="714" cy="120" r="5.5" fill="#f59e0b" stroke="#f8fafc" stroke-width="1"/>
+<text x="726" y="124" fill="#cbd5e1" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">stock MLX (length-sorted)</text>
+<circle cx="714" cy="144" r="5.5" fill="#94a3b8" stroke="#f8fafc" stroke-width="1"/>
+<text x="726" y="148" fill="#cbd5e1" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">stock MLX (vanilla)</text>
+<circle cx="714" cy="168" r="5.5" fill="#38bdf8" stroke="#f8fafc" stroke-width="1"/>
+<text x="726" y="172" fill="#cbd5e1" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">100K CPU Hybrid (0 GB GPU)</text>
+<g stroke="#ef4444" stroke-width="2"><line x1="710" y1="188" x2="718" y2="196"/><line x1="710" y1="196" x2="718" y2="188"/></g>
+<text x="726" y="196" fill="#cbd5e1" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10.5">OOM / Swap / Guard Cliff</text>
+</svg>

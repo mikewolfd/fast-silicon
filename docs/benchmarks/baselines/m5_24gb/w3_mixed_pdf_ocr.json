@@ -1,0 +1,372 @@
+{
+  "dataset_lock_sha256": "077b8488305eb89aca35fbc4443112dc267bce77f51d23e342924f33e67e3283",
+  "dry_run": false,
+  "gate_summary": {
+    "advisory": true,
+    "failures": [],
+    "passed": true,
+    "warnings": []
+  },
+  "host": {
+    "backend_pkg_ver": "mlx-vlm==0.8.0",
+    "chip": "Apple M5",
+    "machine": "arm64",
+    "macos_ver": "27.2.1",
+    "mem_gb": 24.0,
+    "mlx_ver": "0.32.4",
+    "omlx_patched": false,
+    "omlx_reason": null,
+    "python_ver": "3.13.18",
+    "system": "Darwin"
+  },
+  "schema_version": 1,
+  "selected_workloads": [
+    "mixed_pdf_ocr"
+  ],
+  "smoke": false,
+  "stock_mlx_only": false,
+  "suite": "fast_silicon_showcase_5w",
+  "swap_window": {
+    "finalized": true,
+    "hold_s": 1486.6866,
+    "inherited": true,
+    "label": "showcase",
+    "lock_path": "/tmp/m5_gpu_validation.lock",
+    "swap_delta_mib": -355.56,
+    "swap_end_mib": 230.56,
+    "swap_start_mib": 586.12,
+    "wait_s": 0.0
+  },
+  "wall_sec": 1486.687,
+  "workloads": {
+    "mixed_pdf_ocr": {
+      "arms": [
+        {
+          "arm": "fast_ocr_auto",
+          "cache_hit": false,
+          "combined_quality": 0.8119,
+          "guard_tripped": false,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 14911
+                },
+                {
+                  "name": "aned",
+                  "pid": 877
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 2255294208,
+            "combined_with_all_mapped_gb": 2.2553,
+            "combined_with_model_mapped_bytes": 2168000256,
+            "combined_with_model_mapped_gb": 2.168,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 74,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 87293952,
+              "total_bytes": 87293952
+            },
+            "peak_combined_with_model_mapped_bytes": 7941593088,
+            "peak_combined_with_model_mapped_gb": 7.9416,
+            "peak_footprint_gb": 7.8639,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 7863949312,
+              "peak_footprint_gb": 7.863949312,
+              "phys_footprint_bytes": 2110902016,
+              "phys_footprint_gb": 2.110902016,
+              "rss_bytes": 5303697408
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 88932352,
+              "internal_bytes": 1567899648,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 57098240,
+              "ledger_tag_neural_nofootprint_total_bytes": 50020352,
+              "phys_footprint_bytes": 2110902016
+            }
+          },
+          "n_pages": 63,
+          "native_route_pages": 48,
+          "native_text_bypass": true,
+          "ocr_backend": "auto",
+          "ocr_route_pages": 15,
+          "olmocr_matched_pages": 42,
+          "olmocr_score": 0.7854,
+          "package": "fast-ocr",
+          "pages_per_sec": 0.22,
+          "peak_gb": 7.942,
+          "status": "ok",
+          "stock_cache_key": null,
+          "stock_cache_manifest_sha": null,
+          "swap_delta_mib": 0.0,
+          "us_gov_matched_pages": 21,
+          "us_gov_ned": 0.1191,
+          "us_gov_overall": 0.8383,
+          "us_gov_teds": 0.7958,
+          "wall_sec": 290.3306
+        },
+        {
+          "arm": "fast_ocr_raster",
+          "cache_hit": false,
+          "combined_quality": 0.8289,
+          "guard_tripped": false,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 14911
+                },
+                {
+                  "name": "aned",
+                  "pid": 877
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 2396966584,
+            "combined_with_all_mapped_gb": 2.397,
+            "combined_with_model_mapped_bytes": 2309574328,
+            "combined_with_model_mapped_gb": 2.3096,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 74,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 87392256,
+              "total_bytes": 87392256
+            },
+            "peak_combined_with_model_mapped_bytes": 8436684632,
+            "peak_combined_with_model_mapped_gb": 8.4367,
+            "peak_footprint_gb": 8.359,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 8359040856,
+              "peak_footprint_gb": 8.359040856,
+              "phys_footprint_bytes": 2252476088,
+              "phys_footprint_gb": 2.252476088,
+              "rss_bytes": 5282856960
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 88604672,
+              "internal_bytes": 1706344448,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 57098240,
+              "ledger_tag_neural_nofootprint_total_bytes": 50020352,
+              "phys_footprint_bytes": 2252476088
+            }
+          },
+          "n_pages": 63,
+          "native_route_pages": 48,
+          "native_text_bypass": false,
+          "ocr_backend": "ovis",
+          "ocr_route_pages": 15,
+          "olmocr_matched_pages": 42,
+          "olmocr_score": 0.8239,
+          "package": "fast-ocr",
+          "pages_per_sec": 0.21,
+          "peak_gb": 8.437,
+          "status": "ok",
+          "stock_cache_key": null,
+          "stock_cache_manifest_sha": null,
+          "swap_delta_mib": 0.0,
+          "us_gov_matched_pages": 21,
+          "us_gov_ned": 0.1279,
+          "us_gov_overall": 0.8339,
+          "us_gov_teds": 0.7958,
+          "wall_sec": 304.2775
+        },
+        {
+          "arm": "public_ovis_mlx_vlm",
+          "cache_hit": false,
+          "combined_quality": 0.737,
+          "guard_tripped": false,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 14911
+                },
+                {
+                  "name": "aned",
+                  "pid": 877
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 2877148880,
+            "combined_with_all_mapped_gb": 2.8771,
+            "combined_with_model_mapped_bytes": 2750205648,
+            "combined_with_model_mapped_gb": 2.7502,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 115,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 126943232,
+              "total_bytes": 126943232
+            },
+            "peak_combined_with_model_mapped_bytes": 12030728096,
+            "peak_combined_with_model_mapped_gb": 12.0307,
+            "peak_footprint_gb": 12.0307,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 12030728096,
+              "peak_footprint_gb": 12.030728096,
+              "phys_footprint_bytes": 2750205648,
+              "phys_footprint_gb": 2.750205648,
+              "rss_bytes": 6080757760
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 101908480,
+              "internal_bytes": 2709258240,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_total_bytes": 0,
+              "phys_footprint_bytes": 2750205648
+            }
+          },
+          "n_pages": 63,
+          "native_route_pages": 48,
+          "native_text_bypass": false,
+          "ocr_backend": "ovis",
+          "ocr_route_pages": 15,
+          "olmocr_matched_pages": 42,
+          "olmocr_score": 0.6627,
+          "package": "public-ovis-mlx-vlm",
+          "pages_per_sec": 0.07,
+          "peak_gb": 12.031,
+          "status": "ok",
+          "stock_cache_key": "629c1328226f089e0df3af93555366432e50346b9c7ac1cb7a5e51e86a851026",
+          "stock_cache_manifest_sha": "94ea73d1f820313aaa1146d2f080e9378bd86a6045e8f06e7222022c66c34895",
+          "swap_delta_mib": 0.0,
+          "us_gov_matched_pages": 21,
+          "us_gov_ned": 0.1465,
+          "us_gov_overall": 0.8113,
+          "us_gov_teds": 0.7692,
+          "wall_sec": 888.1061
+        },
+        {
+          "arm": "public_pypdfium2",
+          "cache_hit": false,
+          "combined_quality": 0.3203,
+          "guard_tripped": false,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 14911
+                },
+                {
+                  "name": "aned",
+                  "pid": 877
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 228721624,
+            "combined_with_all_mapped_gb": 0.2287,
+            "combined_with_model_mapped_bytes": 177243096,
+            "combined_with_model_mapped_gb": 0.1772,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 37,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 51478528,
+              "total_bytes": 51478528
+            },
+            "peak_combined_with_model_mapped_bytes": 177243096,
+            "peak_combined_with_model_mapped_gb": 0.1772,
+            "peak_footprint_gb": 0.1772,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 177243096,
+              "peak_footprint_gb": 0.177243096,
+              "phys_footprint_bytes": 177243096,
+              "phys_footprint_gb": 0.177243096,
+              "rss_bytes": 220463104
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 45056000,
+              "internal_bytes": 175407104,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_total_bytes": 0,
+              "phys_footprint_bytes": 177243096
+            }
+          },
+          "n_pages": 63,
+          "native_route_pages": 48,
+          "native_text_bypass": true,
+          "ocr_backend": "pypdfium2",
+          "ocr_route_pages": 15,
+          "olmocr_matched_pages": 42,
+          "olmocr_score": 0.2409,
+          "package": "public-pypdfium2",
+          "pages_per_sec": 318.35,
+          "peak_gb": 0.177,
+          "status": "ok",
+          "stock_cache_key": "fb9cbe9fb55b96a437098e81ef642fcb85ce5fd741f4d492c5327190a6ecce78",
+          "stock_cache_manifest_sha": "e75021943a94c59f45138839573d7d8a32d749e50c8e8640ac08c2a93df4966d",
+          "swap_delta_mib": 0.0,
+          "us_gov_matched_pages": 21,
+          "us_gov_ned": 0.2007,
+          "us_gov_overall": 0.3996,
+          "us_gov_teds": 0.0,
+          "wall_sec": 0.1979
+        }
+      ],
+      "corpus_counts": {
+        "olmocr_bench_native": 31,
+        "olmocr_bench_scanned": 11,
+        "olmocr_bench_total": 42,
+        "total": 63,
+        "us_gov_ocr_archival_scan": 4,
+        "us_gov_ocr_native_pdf": 17,
+        "us_gov_ocr_total": 21
+      },
+      "manifest_id": "showcase_mixed_pdf",
+      "manifest_sha256": "6aca958fb805e174f8525006408ad2ae8dfda52557a4f0284e80515fd17464bc",
+      "status": "ok",
+      "workload": "mixed_pdf_ocr"
+    }
+  }
+}
