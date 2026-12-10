@@ -444,14 +444,12 @@ def test_bsep_lut_decoder_dispatch_and_constant_addrspace_guards() -> None:
         _should_use_bsep_lut,
     )
 
-    # Dispatch policy: R4/R5 BF16 -> LUT; R3, R4/R5 FP16, and FP32 -> scalar zero-TG-SRAM B_sep
-    assert _should_use_bsep_lut(4, mx.bfloat16) is True
-    assert _should_use_bsep_lut(5, mx.bfloat16) is True
-    assert _should_use_bsep_lut(3, mx.bfloat16) is False
-    assert _should_use_bsep_lut(4, mx.float16) is False
-    assert _should_use_bsep_lut(5, mx.float16) is False
-    assert _should_use_bsep_lut(4, mx.float32) is False
-    assert _should_use_bsep_lut(5, mx.float32) is False
+    # Dispatch policy (`fs-twyp` + `fs-82ev`): R3/R4/R5 BF16 & FP16 -> zero-spill 15-bit integer LUT;
+    # exact FP32 reference calls stay on zero-spill scalar B_sep.
+    for bb in (3, 4, 5):
+        assert _should_use_bsep_lut(bb, mx.bfloat16) is True
+        assert _should_use_bsep_lut(bb, mx.float16) is True
+        assert _should_use_bsep_lut(bb, mx.float32) is False  # guard: allow-fp32
 
     # Header provides both device and constant overloads for <=4 KiB MLX buffers + 15-bit LUT helpers
     hdr = _build_decode_header()
