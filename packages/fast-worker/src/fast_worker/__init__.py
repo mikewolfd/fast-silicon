@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         GPU_WORKLOAD_CLASSES as GPU_WORKLOAD_CLASSES,
         MEM_WORKLOAD_CLASSES as MEM_WORKLOAD_CLASSES,
         NON_PAUSABLE_WORKLOAD_CLASSES as NON_PAUSABLE_WORKLOAD_CLASSES,
+        PREEMPT_REQUEUE_EXIT_CODE as PREEMPT_REQUEUE_EXIT_CODE,
         PROFILE_PRESETS as PROFILE_PRESETS,
         RECEIPT_SCHEMA_VERSION as RECEIPT_SCHEMA_VERSION,
         TERMINAL_JOB_STATES as TERMINAL_JOB_STATES,
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
         NodeConfig as NodeConfig,
         NodeRecord as NodeRecord,
         NodeTelemetry as NodeTelemetry,
+        OwnerConfig as OwnerConfig,
         Profile as Profile,
         QueueConfig as QueueConfig,
         QuiesceMode as QuiesceMode,
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
         effective_wall_timeout_sec as effective_wall_timeout_sec,
         evaluate_midrun_contention as evaluate_midrun_contention,
         sanitize_log_line as sanitize_log_line,
+        sanitize_owner as sanitize_owner,
     )
     from .protocol import (
         API_PREFIX as API_PREFIX,
@@ -119,6 +122,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "NodeConfig": ("models", "NodeConfig"),
     "NodeRecord": ("models", "NodeRecord"),
     "NodeTelemetry": ("models", "NodeTelemetry"),
+    "OwnerConfig": ("models", "OwnerConfig"),
+    "PREEMPT_REQUEUE_EXIT_CODE": ("models", "PREEMPT_REQUEUE_EXIT_CODE"),
     "PROFILE_PRESETS": ("models", "PROFILE_PRESETS"),
     "Profile": ("models", "Profile"),
     "QueueConfig": ("models", "QueueConfig"),
@@ -132,6 +137,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "effective_wall_timeout_sec": ("models", "effective_wall_timeout_sec"),
     "evaluate_midrun_contention": ("models", "evaluate_midrun_contention"),
     "sanitize_log_line": ("models", "sanitize_log_line"),
+    "sanitize_owner": ("models", "sanitize_owner"),
     # protocol
     "API_PREFIX": ("protocol", "API_PREFIX"),
     "API_VERSION": ("protocol", "API_VERSION"),

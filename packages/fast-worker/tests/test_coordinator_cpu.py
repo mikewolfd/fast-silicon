@@ -2086,5 +2086,39 @@ def test_code_fingerprint_healthz_status_and_safe_restart_when_idle_fs_bj2o(
         assert reloaded_j2.spec.cmd == ["python", "run2.py"]
 
 
+def test_http_owners_and_preempt_routes_fs_yard(tmp_path: Path) -> None:
+    """fs-yard: GET/PATCH /v1/owners and POST /v1/jobs/{id}/preempt round-trip over HTTP."""
+    from fast_worker.models import BurdenState, Profile
+
+    with _make_server(tmp_path / "yard_http") as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        o1 = client.update_owner("conv-1", {"priority_offset": -4, "weight": 3.0})
+        assert o1.owner == "conv-1"
+        assert o1.priority_offset == -4
+        assert o1.weight == 3.0
+        listed = client.list_owners()
+        assert len(listed) == 1 and listed[0].owner == "conv-1"
+
+        client.register_node(
+            "m4-pro",
+            NodeCapabilities(chip_family="M4 Pro", gpu_cores=20, mem_gb=48.0),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+        )
+        j = client.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "train.py"], owner="conv-1", preemptible=True)
+        )
+        c = client.claim_job("m4-pro", lease_ttl_sec=60.0)
+        assert c.job is not None and c.job.job_id == j.job_id
+
+        pre = client.preempt_job(j.job_id, requeue=True, reason="preempted_by:operator (urgent)")
+        assert pre.preempt_requested is True
+        assert pre.preempted_by == "preempted_by:operator (urgent)"
+
+        hb = client.heartbeat_job(j.job_id, "m4-pro", c.job.fencing_token)
+        assert hb.preempt_requested is True
+        assert hb.preempted_by == "preempted_by:operator (urgent)"
+
+
+
 
 

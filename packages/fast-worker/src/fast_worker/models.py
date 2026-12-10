@@ -148,6 +148,8 @@ MAX_JOB_TAGS = 32
 MAX_JOB_TAG_LENGTH = 64
 MAX_DEDUPE_KEY_LENGTH = 128
 MAX_LAST_LOG_LINE_LENGTH = 240
+MAX_OWNER_LENGTH = 64
+PREEMPT_REQUEUE_EXIT_CODE = 75
 
 RECEIPT_SCHEMA_VERSION = "fast-worker.receipt.v1"
 
@@ -387,6 +389,40 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
+_HOST_SUFFIXES: tuple[str, ...] = (".local", ".lan", ".home", ".internal", ".arpa", ".localdomain")
+
+
+def sanitize_owner(raw: str | None) -> str:
+    """Sanitize a job/session owner identifier so hostnames, paths, and control chars are never persisted (fs-yard)."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    # Reject filesystem paths outright so home directories/usernames never leak via path basenames.
+    if cleaned.startswith(("~", "/", "\\")) or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        return ""
+    # Strip host part from user@host style strings.
+    if "@" in cleaned:
+        cleaned = cleaned.split("@", 1)[0].strip()
+    low = cleaned.lower()
+    for suf in _HOST_SUFFIXES:
+        if low.endswith(suf):
+            cleaned = cleaned[: -len(suf)]
+            low = cleaned.lower()
+    # Keep strictly safe slug characters [A-Za-z0-9_:-] (no dots/hostnames/spaces/control chars).
+    out_chars: list[str] = []
+    for ch in cleaned:
+        if ch.isalnum() or ch in ("_", "-", ":"):
+            out_chars.append(ch)
+        elif ch in (" ", "."):
+            out_chars.append("-")
+    result = "".join(out_chars).strip("-_:")
+    if len(result) > MAX_OWNER_LENGTH:
+        result = result[:MAX_OWNER_LENGTH].rstrip("-_:")
+    return result
+
+
 def sanitize_log_line(
     line: str | None,
     *,
@@ -484,6 +520,7 @@ class JobSpec:
     env: dict[str, str] = field(default_factory=dict)
     label: str = ""
     group: str = ""
+    owner: str = ""
     queue: str = ""
     workload_class: WorkloadClass | str | None = None
     priority: int = 0
@@ -503,6 +540,7 @@ class JobSpec:
     quiesce: QuiesceMode | str | None = None
     demotable: bool | None = None
     pausable: bool = False
+    preemptible: bool = False
     dvfs_prewarm_hint: bool = False
     require: dict[str, Any] = field(default_factory=dict)
     prefer: dict[str, Any] = field(default_factory=dict)
@@ -578,6 +616,10 @@ class JobSpec:
             cleaned_key = self.dedupe_key.strip()
             self.dedupe_key = cleaned_key if cleaned_key else None
 
+        if isinstance(self.owner, str) and self.owner:
+            # Keep raw invalid path/control strings intact only if explicitly invalid? No, sanitize safely.
+            self.owner = sanitize_owner(self.owner)
+
     @property
     def effective_est_sec(self) -> float:
         """Floored estimate (>= 1.0s) used in hyperbolic Aged-SJF scoring."""
@@ -627,6 +669,10 @@ class JobSpec:
             _raise_validation("label must be a string")
         if not isinstance(self.group, str):
             _raise_validation("group must be a string")
+        if not isinstance(self.owner, str):
+            _raise_validation("owner must be a string")
+        if len(self.owner) > MAX_OWNER_LENGTH or _has_control_chars(self.owner) or "/" in self.owner or "\\" in self.owner:
+            _raise_validation("owner must be a sanitized identifier without paths or control characters")
 
         if not isinstance(self.queue, str) or not self.queue.strip():
             _raise_validation("queue must be a non-empty string")
@@ -728,6 +774,16 @@ class JobSpec:
             _raise_validation("demotable must be a boolean")
         if not isinstance(self.pausable, bool):
             _raise_validation("pausable must be a boolean")
+        if not isinstance(self.preemptible, bool):
+            _raise_validation("preemptible must be a boolean")
+        if self.preemptible and (
+            self.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+            or self.quiesce == QuiesceMode.STRICT
+        ):
+            _raise_validation(
+                "preemptible=True is forbidden for strict/exclusive_bench workloads "
+                "(strict benchmarks are non-preemptible by default)"
+            )
         if not isinstance(self.dvfs_prewarm_hint, bool):
             _raise_validation("dvfs_prewarm_hint must be a boolean")
 
@@ -858,6 +914,7 @@ class JobSpec:
             "env": dict(self.env),
             "label": self.label,
             "group": self.group,
+            "owner": self.owner,
             "queue": self.queue,
             "workload_class": str(self.workload_class),
             "priority": self.priority,
@@ -886,6 +943,7 @@ class JobSpec:
             "quiesce": str(self.quiesce),
             "demotable": self.demotable,
             "pausable": self.pausable,
+            "preemptible": bool(self.preemptible),
             "dvfs_prewarm_hint": self.dvfs_prewarm_hint,
             "require": dict(self.require),
             "prefer": dict(self.prefer),
@@ -951,6 +1009,7 @@ class JobSpec:
             env=dict(data["env"]) if isinstance(data.get("env"), Mapping) else data.get("env", {}),
             label=data.get("label", ""),
             group=data.get("group", ""),
+            owner=data.get("owner", ""),
             queue=data.get("queue", ""),
             workload_class=data.get("workload_class"),
             priority=data.get("priority", 0),
@@ -970,6 +1029,7 @@ class JobSpec:
             quiesce=data.get("quiesce"),
             demotable=data.get("demotable"),
             pausable=data.get("pausable", False),
+            preemptible=data.get("preemptible", False),
             dvfs_prewarm_hint=data.get("dvfs_prewarm_hint", False),
             require=(
                 dict(data["require"])
@@ -1031,6 +1091,8 @@ class JobRecord:
     last_probe_at: float | None = None
     contended_midrun: bool = False
     prior_receipts: list[dict[str, Any]] = field(default_factory=list)
+    preempt_requested: bool = False
+    preempted_by: str | None = None
 
     def __post_init__(self) -> None:
         self.state = _coerce_enum_soft(JobState, self.state)
@@ -1058,6 +1120,10 @@ class JobRecord:
     @property
     def group(self) -> str:
         return self.spec.group
+
+    @property
+    def owner(self) -> str:
+        return self.spec.owner
 
     @property
     def queue(self) -> str:
@@ -1141,6 +1207,10 @@ class JobRecord:
     @property
     def pausable(self) -> bool:
         return bool(self.spec.pausable)
+
+    @property
+    def preemptible(self) -> bool:
+        return bool(self.spec.preemptible)
 
     @property
     def dvfs_prewarm_hint(self) -> bool:
@@ -1262,6 +1332,8 @@ class JobRecord:
             ),
             "contended_midrun": bool(self.contended_midrun),
             "prior_receipts": [dict(r) for r in self.prior_receipts],
+            "preempt_requested": bool(self.preempt_requested),
+            "preempted_by": self.preempted_by,
         }
 
     @classmethod
@@ -1326,6 +1398,10 @@ class JobRecord:
             if not isinstance(item, Mapping):
                 _raise_validation(f"prior_receipts[{idx}] must be a mapping")
             prior_receipts.append(dict(item))
+        preempt_requested = _parse_strict_bool(
+            data.get("preempt_requested", False), "preempt_requested"
+        )
+        raw_preempted_by = _parse_optional_str(data.get("preempted_by"), "preempted_by")
 
         return cls(
             job_id=str(data["job_id"]),
@@ -1364,6 +1440,8 @@ class JobRecord:
             ),
             contended_midrun=contended_midrun,
             prior_receipts=prior_receipts,
+            preempt_requested=preempt_requested,
+            preempted_by=raw_preempted_by,
         )
 
 
@@ -1382,6 +1460,7 @@ class QueueConfig:
     coexec_cpu_during_gpu_prefill: int = 2
     coexec_ane_light_during_gpu: int = 1
     default_rerun_on_contention: int = 0
+    preempt_priority_margin: int = 5
     updated_at: float = 0.0
 
     def __post_init__(self) -> None:
@@ -1425,6 +1504,11 @@ class QueueConfig:
             or self.default_rerun_on_contention < 0
         ):
             _raise_validation("default_rerun_on_contention must be an integer >= 0")
+        if (
+            not _is_real_int(self.preempt_priority_margin)
+            or self.preempt_priority_margin < 1
+        ):
+            _raise_validation("preempt_priority_margin must be an integer >= 1")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1439,6 +1523,7 @@ class QueueConfig:
             "coexec_cpu_during_gpu_prefill": int(self.coexec_cpu_during_gpu_prefill),
             "coexec_ane_light_during_gpu": int(self.coexec_ane_light_during_gpu),
             "default_rerun_on_contention": int(self.default_rerun_on_contention),
+            "preempt_priority_margin": int(self.preempt_priority_margin),
             "updated_at": float(self.updated_at),
         }
 
@@ -1478,6 +1563,11 @@ class QueueConfig:
             "default_rerun_on_contention",
         )
         assert default_rerun_on_contention is not None
+        preempt_priority_margin = _parse_int(
+            data.get("preempt_priority_margin", 5),
+            "preempt_priority_margin",
+        )
+        assert preempt_priority_margin is not None
         updated_at = _parse_float(data.get("updated_at", 0.0), "updated_at")
         assert updated_at is not None
         return cls(
@@ -1492,8 +1582,65 @@ class QueueConfig:
             coexec_cpu_during_gpu_prefill=coexec_cpu_during_gpu_prefill,
             coexec_ane_light_during_gpu=coexec_ane_light_during_gpu,
             default_rerun_on_contention=default_rerun_on_contention,
+            preempt_priority_margin=preempt_priority_margin,
             updated_at=updated_at,
         )
+
+
+@dataclass
+class OwnerConfig:
+    """Per-owner/session priority offset and fair-share weight (fs-yard)."""
+
+    owner: str
+    priority_offset: int = 0
+    weight: float = 1.0
+    updated_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.owner, str):
+            self.owner = sanitize_owner(self.owner)
+
+    def validate(self) -> None:
+        if not isinstance(self.owner, str) or not self.owner.strip():
+            _raise_validation("owner must be a non-empty sanitized identifier")
+        if not _is_real_int(self.priority_offset):
+            _raise_validation("priority_offset must be an integer")
+        if (
+            not _is_real_number(self.weight)
+            or not math.isfinite(float(self.weight))
+            or float(self.weight) <= 0.0
+        ):
+            _raise_validation("weight must be a finite number > 0")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "owner": self.owner,
+            "priority_offset": int(self.priority_offset),
+            "weight": float(self.weight),
+            "updated_at": float(self.updated_at),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> OwnerConfig:
+        if not isinstance(data, Mapping) or "owner" not in data:
+            _raise_validation("OwnerConfig payload must be a mapping containing 'owner'")
+        raw_owner = data["owner"]
+        if not isinstance(raw_owner, str) or not sanitize_owner(raw_owner):
+            _raise_validation("owner must be a non-empty sanitized identifier")
+        priority_offset = _parse_int(data.get("priority_offset", 0), "priority_offset")
+        assert priority_offset is not None
+        weight = _parse_float(data.get("weight", 1.0), "weight")
+        assert weight is not None
+        updated_at = _parse_float(data.get("updated_at", 0.0), "updated_at")
+        assert updated_at is not None
+        cfg = cls(
+            owner=raw_owner,
+            priority_offset=priority_offset,
+            weight=weight,
+            updated_at=updated_at,
+        )
+        cfg.validate()
+        return cfg
 
 
 def compute_code_fingerprint(package_dir: Path | str | None = None) -> str:

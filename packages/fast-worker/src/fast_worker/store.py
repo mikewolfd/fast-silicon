@@ -36,11 +36,13 @@ from .models import (
     NodeConfig,
     NodeRecord,
     NodeTelemetry,
+    OwnerConfig,
     QueueConfig,
     QuiesceMode,
     WorkloadClass,
     evaluate_midrun_contention,
     sanitize_log_line,
+    sanitize_owner,
 )
 from .protocol import (
     DEFAULT_LEASE_TTL_SEC,
@@ -103,6 +105,14 @@ _UPDATABLE_QUEUE_FIELDS: frozenset[str] = frozenset(
         "coexec_cpu_during_gpu_prefill",
         "coexec_ane_light_during_gpu",
         "default_rerun_on_contention",
+        "preempt_priority_margin",
+    }
+)
+
+_UPDATABLE_OWNER_FIELDS: frozenset[str] = frozenset(
+    {
+        "priority_offset",
+        "weight",
     }
 )
 
@@ -137,6 +147,14 @@ CREATE TABLE IF NOT EXISTS queues (
     coexec_cpu_during_gpu_prefill INTEGER NOT NULL DEFAULT 2,
     coexec_ane_light_during_gpu INTEGER NOT NULL DEFAULT 1,
     default_rerun_on_contention INTEGER NOT NULL DEFAULT 0,
+    preempt_priority_margin INTEGER NOT NULL DEFAULT 5,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS owners (
+    owner TEXT PRIMARY KEY,
+    priority_offset INTEGER NOT NULL DEFAULT 0,
+    weight REAL NOT NULL DEFAULT 1.0,
     updated_at REAL NOT NULL
 );
 
@@ -172,7 +190,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     phase TEXT,
     last_probe_at REAL,
     contended_midrun INTEGER NOT NULL DEFAULT 0,
-    prior_receipts_json TEXT NOT NULL DEFAULT '[]'
+    prior_receipts_json TEXT NOT NULL DEFAULT '[]',
+    owner TEXT NOT NULL DEFAULT '',
+    preemptible INTEGER NOT NULL DEFAULT 0,
+    preempt_requested INTEGER NOT NULL DEFAULT 0,
+    preempted_by TEXT
 );
 
 CREATE TABLE IF NOT EXISTS job_deps (
@@ -424,6 +446,10 @@ class StateStore:
                     ("last_probe_at", "REAL"),
                     ("contended_midrun", "INTEGER NOT NULL DEFAULT 0"),
                     ("prior_receipts_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("owner", "TEXT NOT NULL DEFAULT ''"),
+                    ("preemptible", "INTEGER NOT NULL DEFAULT 0"),
+                    ("preempt_requested", "INTEGER NOT NULL DEFAULT 0"),
+                    ("preempted_by", "TEXT"),
                 ):
                     if col_name not in existing_cols:
                         try:
@@ -437,6 +463,7 @@ class StateStore:
                 }
                 for col_name, col_ddl in (
                     ("default_rerun_on_contention", "INTEGER NOT NULL DEFAULT 0"),
+                    ("preempt_priority_margin", "INTEGER NOT NULL DEFAULT 5"),
                 ):
                     if col_name not in existing_queue_cols:
                         try:
@@ -454,8 +481,9 @@ class StateStore:
                             name, paused, max_concurrent, aging_half_life_sec,
                             bopf_max_jumps, default_quiesce, default_core_tier,
                             coexec_cpu_during_gpu_decode, coexec_cpu_during_gpu_prefill,
-                            coexec_ane_light_during_gpu, default_rerun_on_contention, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            coexec_ane_light_during_gpu, default_rerun_on_contention,
+                            preempt_priority_margin, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             q.name,
@@ -469,6 +497,7 @@ class StateStore:
                             q.coexec_cpu_during_gpu_prefill,
                             q.coexec_ane_light_during_gpu,
                             int(q.default_rerun_on_contention),
+                            int(q.preempt_priority_margin),
                             q.updated_at,
                         ),
                     )
@@ -568,6 +597,11 @@ class StateStore:
             if "default_rerun_on_contention" in row_keys and row["default_rerun_on_contention"] is not None
             else 0
         )
+        raw_margin = (
+            row["preempt_priority_margin"]
+            if "preempt_priority_margin" in row_keys and row["preempt_priority_margin"] is not None
+            else 5
+        )
         return QueueConfig(
             name=str(row["name"]),
             paused=bool(row["paused"]),
@@ -580,6 +614,16 @@ class StateStore:
             coexec_cpu_during_gpu_prefill=int(row["coexec_cpu_during_gpu_prefill"]),
             coexec_ane_light_during_gpu=int(row["coexec_ane_light_during_gpu"]),
             default_rerun_on_contention=int(raw_rerun),
+            preempt_priority_margin=int(raw_margin),
+            updated_at=float(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_owner(row: sqlite3.Row) -> OwnerConfig:
+        return OwnerConfig(
+            owner=str(row["owner"]),
+            priority_offset=int(row["priority_offset"]),
+            weight=float(row["weight"]),
             updated_at=float(row["updated_at"]),
         )
 
@@ -612,6 +656,12 @@ class StateStore:
             )
         except (TypeError, ValueError):
             prior_receipts = []
+        raw_preempt_req = (
+            bool(row["preempt_requested"])
+            if "preempt_requested" in row_keys and row["preempt_requested"] is not None
+            else False
+        )
+        raw_preempted_by = row["preempted_by"] if "preempted_by" in row_keys else None
         return JobRecord(
             job_id=str(row["job_id"]),
             spec=spec,
@@ -643,6 +693,8 @@ class StateStore:
             ),
             contended_midrun=raw_contended,
             prior_receipts=prior_receipts,
+            preempt_requested=raw_preempt_req,
+            preempted_by=str(raw_preempted_by) if raw_preempted_by is not None else None,
         )
 
     # ------------------------------------------------------------------
@@ -818,8 +870,9 @@ class StateStore:
                     name, paused, max_concurrent, aging_half_life_sec,
                     bopf_max_jumps, default_quiesce, default_core_tier,
                     coexec_cpu_during_gpu_decode, coexec_cpu_during_gpu_prefill,
-                    coexec_ane_light_during_gpu, default_rerun_on_contention, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    coexec_ane_light_during_gpu, default_rerun_on_contention,
+                    preempt_priority_margin, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET
                     paused = excluded.paused,
                     max_concurrent = excluded.max_concurrent,
@@ -831,6 +884,7 @@ class StateStore:
                     coexec_cpu_during_gpu_prefill = excluded.coexec_cpu_during_gpu_prefill,
                     coexec_ane_light_during_gpu = excluded.coexec_ane_light_during_gpu,
                     default_rerun_on_contention = excluded.default_rerun_on_contention,
+                    preempt_priority_margin = excluded.preempt_priority_margin,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -845,6 +899,7 @@ class StateStore:
                     int(config.coexec_cpu_during_gpu_prefill),
                     int(config.coexec_ane_light_during_gpu),
                     int(config.default_rerun_on_contention),
+                    int(config.preempt_priority_margin),
                     ts,
                 ),
             )
@@ -886,6 +941,102 @@ class StateStore:
         return self._row_to_queue(rows[0])
 
     # ------------------------------------------------------------------
+    # Owner Priority & Fair-Share Operations (fs-yard)
+    # ------------------------------------------------------------------
+
+    def upsert_owner(
+        self,
+        config: OwnerConfig,
+        *,
+        now: float | None = None,
+    ) -> OwnerConfig:
+        config.validate()
+        ts = float(now if now is not None else time.time())
+        with self._write_tx() as tx:
+            tx.execute(
+                """
+                INSERT INTO owners (owner, priority_offset, weight, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(owner) DO UPDATE SET
+                    priority_offset = excluded.priority_offset,
+                    weight = excluded.weight,
+                    updated_at = excluded.updated_at
+                """,
+                (config.owner, int(config.priority_offset), float(config.weight), ts),
+            )
+            row = tx.execute("SELECT * FROM owners WHERE owner = ?", (config.owner,)).fetchone()
+            assert row is not None
+            return self._row_to_owner(row)
+
+    def update_owner(
+        self,
+        owner: str,
+        updates: Mapping[str, Any],
+        *,
+        now: float | None = None,
+    ) -> OwnerConfig:
+        cleaned_owner = sanitize_owner(owner)
+        if not cleaned_owner:
+            raise ValidationError("owner must be a non-empty sanitized identifier")
+        if not isinstance(updates, Mapping):
+            raise ValidationError("updates must be a mapping")
+        unknown = set(updates.keys()) - _UPDATABLE_OWNER_FIELDS
+        if unknown:
+            raise ValidationError(f"unsupported owner fields: {sorted(unknown)}")
+        ts = float(now if now is not None else time.time())
+        with self._write_tx() as tx:
+            row = tx.execute("SELECT * FROM owners WHERE owner = ?", (cleaned_owner,)).fetchone()
+            current = (
+                self._row_to_owner(row).to_dict()
+                if row is not None
+                else OwnerConfig(owner=cleaned_owner).to_dict()
+            )
+            current.update(updates)
+            cfg = OwnerConfig.from_dict(current)
+            return self.upsert_owner(cfg, now=ts)
+
+    def list_owners(self) -> list[OwnerConfig]:
+        rows = self._read_execute("SELECT * FROM owners ORDER BY owner ASC")
+        return [self._row_to_owner(r) for r in rows]
+
+    def get_owner(self, owner: str) -> OwnerConfig:
+        cleaned_owner = sanitize_owner(owner)
+        rows = self._read_execute("SELECT * FROM owners WHERE owner = ?", (cleaned_owner,))
+        if not rows:
+            raise NotFoundError(f"owner {owner!r} not found")
+        return self._row_to_owner(rows[0])
+
+    @staticmethod
+    def _compute_owner_usage_locked(
+        conn: sqlite3.Connection,
+        now: float,
+        window_sec: float = 3600.0,
+    ) -> dict[str, float]:
+        """Compute recent executed + active runtime seconds per owner for weighted fair-share."""
+        cutoff = float(now) - max(60.0, float(window_sec))
+        rows = conn.execute(
+            """
+            SELECT owner, state, started_at, finished_at
+            FROM jobs
+            WHERE owner != ''
+              AND started_at IS NOT NULL
+              AND (state = ? OR (finished_at IS NOT NULL AND finished_at >= ?))
+            """,
+            (str(JobState.RUNNING), cutoff),
+        ).fetchall()
+        usage: dict[str, float] = {}
+        for r in rows:
+            ow = str(r["owner"] or "").strip()
+            if not ow:
+                continue
+            start_ts = float(r["started_at"])
+            end_ts = float(r["finished_at"]) if r["finished_at"] is not None else float(now)
+            eff_start = max(start_ts, cutoff)
+            dur = max(0.0, end_ts - eff_start)
+            usage[ow] = usage.get(ow, 0.0) + dur
+        return usage
+
+    # ------------------------------------------------------------------
     # Job Lifecycle, Leasing, Fencing, BoPF Jumps, DAG Propagation
     # ------------------------------------------------------------------
 
@@ -903,8 +1054,9 @@ class StateStore:
                 name, paused, max_concurrent, aging_half_life_sec,
                 bopf_max_jumps, default_quiesce, default_core_tier,
                 coexec_cpu_during_gpu_decode, coexec_cpu_during_gpu_prefill,
-                coexec_ane_light_during_gpu, default_rerun_on_contention, updated_at
-            ) VALUES (?, 0, ?, 600.0, 4, 'none', 'auto', 0, 2, 1, 0, ?)
+                coexec_ane_light_during_gpu, default_rerun_on_contention,
+                preempt_priority_margin, updated_at
+            ) VALUES (?, 0, ?, 600.0, 4, 'none', 'auto', 0, 2, 1, 0, 5, ?)
             """,
             (queue_name, default_conc, now),
         )
@@ -1140,14 +1292,16 @@ class StateStore:
                     finished_at, not_before, node_id, fencing_token, lease_expires_at,
                     cancel_requested, attempts, jumps_suffered, exit_code,
                     failure_reason, receipt_json, artifact_ids_json,
-                    dedupe_key, tags_json, last_output_at, last_log_line
+                    dedupe_key, tags_json, last_output_at, last_log_line,
+                    owner, preemptible
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, NULL,
                     ?, NULL, NULL, 0, NULL,
                     0, 0, 0, NULL,
                     ?, NULL, '[]',
-                    ?, ?, NULL, NULL
+                    ?, ?, NULL, NULL,
+                    ?, ?
                 )
                 """,
                 (
@@ -1166,6 +1320,8 @@ class StateStore:
                     failure_reason,
                     spec_to_store.dedupe_key,
                     json.dumps(list(spec_to_store.tags)),
+                    spec_to_store.owner,
+                    int(bool(spec_to_store.preemptible)),
                 ),
             )
             for dep_id in unique_deps:
@@ -1245,6 +1401,10 @@ class StateStore:
             queue_rows = tx.execute("SELECT * FROM queues").fetchall()
             queues = {str(r["name"]): self._row_to_queue(r) for r in queue_rows}
 
+            owner_rows = tx.execute("SELECT * FROM owners").fetchall()
+            owner_configs = {str(r["owner"]): self._row_to_owner(r) for r in owner_rows}
+            owner_usage = self._compute_owner_usage_locked(tx, ts)
+
             active_rows = tx.execute(
                 "SELECT * FROM jobs WHERE state = ?", (str(JobState.RUNNING),)
             ).fetchall()
@@ -1261,14 +1421,28 @@ class StateStore:
             ).fetchall()
             queued_jobs = [self._row_to_job(r) for r in queued_rows]
 
-            selection = sched.select_next_job(
-                node,
-                queues,
-                queued_jobs,
-                active_on_node,
-                all_active,
-                ts,
-            )
+            def _run_select() -> Any:
+                if isinstance(sched, BoPFAgedSJFPolicy):
+                    return sched.select_next_job(
+                        node,
+                        queues,
+                        queued_jobs,
+                        active_on_node,
+                        all_active,
+                        ts,
+                        owner_configs=owner_configs,
+                        owner_usage_sec=owner_usage,
+                    )
+                return sched.select_next_job(
+                    node,
+                    queues,
+                    queued_jobs,
+                    active_on_node,
+                    all_active,
+                    ts,
+                )
+
+            selection = _run_select()
 
             # If a strict reservation is held yet the reserved job can neither be admitted
             # nor still needs strict drain (e.g. its queue was paused or node state changed),
@@ -1283,14 +1457,36 @@ class StateStore:
                     "UPDATE nodes SET reserved_strict_job_id = NULL WHERE node_id = ?",
                     (node_id,),
                 )
-                selection = sched.select_next_job(
+                selection = _run_select()
+
+            # Automatic safe preemption (fs-yard): if no job could be admitted directly,
+            # check whether a higher-priority waiter outranks a running --preemptible
+            # non-strict job on this node by >= queue.preempt_priority_margin.
+            if (
+                selection.selected_job is None
+                and active_on_node
+                and queued_jobs
+                and isinstance(sched, BoPFAgedSJFPolicy)
+            ):
+                preempt_pair = sched.find_preemption_victim(
                     node,
                     queues,
                     queued_jobs,
                     active_on_node,
-                    all_active,
                     ts,
+                    owner_configs=owner_configs,
+                    owner_usage_sec=owner_usage,
                 )
+                if preempt_pair is not None:
+                    victim, contender = preempt_pair
+                    tx.execute(
+                        """
+                        UPDATE jobs
+                        SET preempt_requested = 1, preempted_by = ?
+                        WHERE job_id = ? AND state = ? AND preempt_requested = 0
+                        """,
+                        (contender.job_id, victim.job_id, str(JobState.RUNNING)),
+                    )
 
             if selection.needs_strict_drain and selection.reserved_job is not None:
                 tx.execute(
@@ -1334,7 +1530,8 @@ class StateStore:
                     cancel_requested = 0,
                     failure_reason = NULL,
                     phase = ?,
-                    contended_midrun = 0
+                    contended_midrun = 0,
+                    preempt_requested = 0
                 WHERE job_id = ? AND state = ?
                 """,
                 (
@@ -1521,11 +1718,62 @@ class StateStore:
                     job_id,
                 ),
             )
-            return {
+            preempt_req = bool(job.preempt_requested)
+            preempted_by = job.preempted_by
+            # Also evaluate automatic preemption on heartbeat so running preemptible victims
+            # observe higher-priority waiters promptly even between node claim polls.
+            if (
+                not preempt_req
+                and not job.cancel_requested
+                and job.preemptible
+                and job.workload_class != WorkloadClass.EXCLUSIVE_BENCH
+                and job.quiesce != QuiesceMode.STRICT
+            ):
+                node_row = tx.execute(
+                    "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                if node_row is not None:
+                    node_obj = self._row_to_node(node_row)
+                    q_rows = tx.execute("SELECT * FROM queues").fetchall()
+                    q_map = {str(r["name"]): self._row_to_queue(r) for r in q_rows}
+                    o_rows = tx.execute("SELECT * FROM owners").fetchall()
+                    o_map = {str(r["owner"]): self._row_to_owner(r) for r in o_rows}
+                    o_usage = self._compute_owner_usage_locked(tx, ts)
+                    act_rows = tx.execute(
+                        "SELECT * FROM jobs WHERE state = ? AND node_id = ?",
+                        (str(JobState.RUNNING), node_id),
+                    ).fetchall()
+                    act_on_node = [self._row_to_job(r) for r in act_rows]
+                    q_job_rows = tx.execute(
+                        "SELECT * FROM jobs WHERE state = ? AND (not_before IS NULL OR not_before <= ?)",
+                        (str(JobState.QUEUED), ts),
+                    ).fetchall()
+                    q_jobs = [self._row_to_job(r) for r in q_job_rows]
+                    pair = BoPFAgedSJFPolicy().find_preemption_victim(
+                        node_obj,
+                        q_map,
+                        q_jobs,
+                        act_on_node,
+                        ts,
+                        owner_configs=o_map,
+                        owner_usage_sec=o_usage,
+                    )
+                    if pair is not None and pair[0].job_id == job_id:
+                        preempt_req = True
+                        preempted_by = pair[1].job_id
+                        tx.execute(
+                            "UPDATE jobs SET preempt_requested = 1, preempted_by = ? WHERE job_id = ?",
+                            (preempted_by, job_id),
+                        )
+            result_hb: dict[str, Any] = {
                 "abort": False,
                 "cancel_requested": bool(job.cancel_requested),
                 "lease_expires_at": new_expiry,
             }
+            if preempt_req:
+                result_hb["preempt_requested"] = True
+                result_hb["preempted_by"] = preempted_by
+            return result_hb
 
     def release_claim(
         self,
@@ -1580,6 +1828,9 @@ class StateStore:
                 self._resolve_dependents_locked(tx, job_id, JobState.CANCELLED, ts)
             else:
                 restored_attempts = max(0, job.attempts - 1)
+                preempt_by_val = job.preempted_by
+                if reason.startswith("preempted_by:") and not preempt_by_val:
+                    preempt_by_val = reason.split(":", 1)[1].strip() or "operator"
                 tx.execute(
                     """
                     UPDATE jobs
@@ -1594,7 +1845,9 @@ class StateStore:
                         last_log_line = NULL,
                         phase = NULL,
                         last_probe_at = ?,
-                        contended_midrun = 0
+                        contended_midrun = 0,
+                        preempt_requested = 0,
+                        preempted_by = ?
                     WHERE job_id = ?
                     """,
                     (
@@ -1603,6 +1856,7 @@ class StateStore:
                         next_token,
                         reason,
                         ts,
+                        preempt_by_val,
                         job_id,
                     ),
                 )
@@ -2124,6 +2378,42 @@ class StateStore:
             assert updated is not None
             return self._row_to_job(updated)
 
+    def preempt_job(
+        self,
+        job_id: str,
+        *,
+        requeue: bool = True,
+        reason: str = "preempted_by:operator",
+        now: float | None = None,
+    ) -> JobRecord:
+        """Explicit operator override to cooperatively preempt a running job (fs-yard)."""
+        ts = float(now if now is not None else time.time())
+        cleaned_reason = sanitize_log_line(reason, max_len=200) or "preempted_by:operator"
+        if not requeue:
+            return self.cancel_job(job_id, now=ts, reason=cleaned_reason)
+        with self._write_tx() as tx:
+            row = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"job {job_id!r} not found")
+            job = self._row_to_job(row)
+            if job.state != JobState.RUNNING:
+                raise ConflictError(
+                    f"cannot preempt job {job_id!r} in state {job.state.value!r}; job must be running"
+                )
+            tx.execute(
+                """
+                UPDATE jobs
+                SET preempt_requested = 1,
+                    preempted_by = ?,
+                    failure_reason = ?
+                WHERE job_id = ?
+                """,
+                (cleaned_reason, cleaned_reason, job_id),
+            )
+            updated = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            assert updated is not None
+            return self._row_to_job(updated)
+
     def cancel_job(
         self,
         job_id: str,
@@ -2272,13 +2562,26 @@ class StateStore:
 
         rankings: list[dict[str, Any]] = []
         if include_why:
-            rankings = sched.explain_ranking(
-                queued_jobs,
-                queue_map,
-                nodes,
-                all_active_jobs,
-                ts,
-            )
+            owner_configs = {o.owner: o for o in self.list_owners()}
+            owner_usage = self._compute_owner_usage_locked(self._get_conn(), ts)
+            if isinstance(sched, BoPFAgedSJFPolicy):
+                rankings = sched.explain_ranking(
+                    queued_jobs,
+                    queue_map,
+                    nodes,
+                    all_active_jobs,
+                    ts,
+                    owner_configs=owner_configs,
+                    owner_usage_sec=owner_usage,
+                )
+            else:
+                rankings = sched.explain_ranking(
+                    queued_jobs,
+                    queue_map,
+                    nodes,
+                    all_active_jobs,
+                    ts,
+                )
 
         etas = estimate_queue_etas(
             [*eta_active, *queued_jobs],

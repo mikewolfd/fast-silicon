@@ -32,6 +32,7 @@ from .models import (
     NodeConfig,
     NodeRecord,
     NodeTelemetry,
+    OwnerConfig,
     QueueConfig,
 )
 from .protocol import (
@@ -49,6 +50,7 @@ from .protocol import (
     ROUTE_JOBS_CLAIM,
     ROUTE_NODES,
     ROUTE_NODES_REGISTER,
+    ROUTE_OWNERS,
     ROUTE_QUEUES,
     ROUTE_RESTART,
     ROUTE_STATUS,
@@ -71,9 +73,11 @@ from .protocol import (
     job_heartbeat_path,
     job_logs_path,
     job_path,
+    job_preempt_path,
     job_release_path,
     node_heartbeat_path,
     node_path,
+    owner_path,
     queue_path,
 )
 
@@ -543,6 +547,35 @@ class HttpCoordinatorClient:
         """PATCH /v1/queues/{name}."""
         data = self._request_json("PATCH", queue_path(name), json_body=dict(updates))
         return QueueConfig.from_dict(data)
+
+    def list_owners(self) -> list[OwnerConfig]:
+        """GET /v1/owners."""
+        data = self._request_json("GET", ROUTE_OWNERS)
+        raw_owners = data.get("owners", [])
+        return [OwnerConfig.from_dict(item) for item in raw_owners]
+
+    def update_owner(
+        self,
+        owner: str,
+        updates: dict[str, Any],
+    ) -> OwnerConfig:
+        """PATCH /v1/owners/{owner}."""
+        data = self._request_json("PATCH", owner_path(owner), json_body=dict(updates))
+        return OwnerConfig.from_dict(data)
+
+    def preempt_job(
+        self,
+        job_id: str,
+        *,
+        requeue: bool = True,
+        reason: str | None = None,
+    ) -> JobRecord:
+        """POST /v1/jobs/{job_id}/preempt."""
+        body: dict[str, Any] = {"requeue": bool(requeue)}
+        if reason is not None:
+            body["reason"] = reason
+        data = self._request_json("POST", job_preempt_path(job_id), json_body=body)
+        return JobRecord.from_dict(data)
 
     def submit_job(self, spec: JobSpec) -> JobRecord:
         """POST /v1/jobs."""

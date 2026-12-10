@@ -5363,6 +5363,185 @@ def test_fs_akyv_node_pin_blocker_hint_chip_gpu_family_and_relax_tune(tmp_path: 
         store.close()
 
 
+def test_fs_yard_owner_offsets_fair_share_convergence_and_preemption_policy(
+    tmp_path: Path,
+) -> None:
+    """fs-yard: sanitized owners, owner offsets, fair-share weight convergence, and non-strict --preemptible victim selection."""
+    from fast_worker.models import OwnerConfig, sanitize_owner
+
+    # 1. Owner sanitization strips hostnames and rejects filesystem paths.
+    assert sanitize_owner("conv-622d8020") == "conv-622d8020"
+    assert sanitize_owner("session:alpha") == "session:alpha"
+    assert sanitize_owner("agent@mybox.local") == "agent"
+    assert sanitize_owner("worker.internal") == "worker"
+    assert sanitize_owner("/var/tmp/workspace/fast-silicon") == ""
+    assert sanitize_owner("~/" + "secret") == ""
+
+    # 2. Strict/bench jobs MUST reject preemptible=True.
+    with pytest.raises(ValidationError):
+        JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], preemptible=True)
+
+    # 3. Owner priority offset changes rank order while explaining offset in status --why.
+    store = StateStore(tmp_path / "yard_owners.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=1000.0,
+        )
+        store.update_owner("conv-urgent", {"priority_offset": -6, "weight": 2.0}, now=1000.0)
+        store.update_owner("conv-batch", {"priority_offset": 2, "weight": 1.0}, now=1000.0)
+
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "a.py"], priority=-2, owner="conv-batch", est_sec=60.0),
+            job_id="j-batch",
+            now=1000.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "b.py"], priority=0, owner="conv-urgent", est_sec=60.0),
+            job_id="j-urgent",
+            now=1001.0,
+        )
+
+        # Effective priorities: j-urgent = 0 + (-6) = -6 vs j-batch = -2 + 2 = 0 -> j-urgent ranks first!
+        st = store.build_cluster_status(include_why=True, now=1005.0)
+        assert st.rankings[0]["job_id"] == "j-urgent"
+        assert st.rankings[0]["owner"] == "conv-urgent"
+        assert st.rankings[0]["owner_priority_offset"] == -6
+        assert st.rankings[0]["effective_priority"] == -6
+        assert "owner=conv-urgent" in st.rankings[0]["summary"]
+        assert st.rankings[1]["job_id"] == "j-batch"
+        assert st.rankings[1]["effective_priority"] == 0
+
+        claimed_first = store.claim_next_job("m4-pro", now=1006.0)
+        assert claimed_first.job is not None and claimed_first.job.job_id == "j-urgent"
+        store.complete_job("j-urgent", "m4-pro", claimed_first.job.fencing_token, JobState.SUCCEEDED, 0, now=1066.0)
+        claimed_second = store.claim_next_job("m4-pro", now=1067.0)
+        assert claimed_second.job is not None and claimed_second.job.job_id == "j-batch"
+        store.complete_job("j-batch", "m4-pro", claimed_second.job.fencing_token, JobState.SUCCEEDED, 0, now=1127.0)
+    finally:
+        store.close()
+
+    # 4. Fair-share weight convergence: Owner A (weight=3.0) vs Owner B (weight=1.0) over 8 equal 60s jobs -> 6:2 (3:1)!
+    fs_store = StateStore(tmp_path / "yard_fairshare.db")
+    try:
+        fs_store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=2000.0,
+        )
+        fs_store.update_owner("owner-a", {"weight": 3.0}, now=2000.0)
+        fs_store.update_owner("owner-b", {"weight": 1.0}, now=2000.0)
+        for idx in range(8):
+            fs_store.submit_job(
+                JobSpec.from_profile(Profile.GPU, ["python", f"a{idx}.py"], owner="owner-a", est_sec=60.0, max_jumps=100),
+                job_id=f"a-{idx}",
+                now=2000.0 + idx * 0.01,
+            )
+            fs_store.submit_job(
+                JobSpec.from_profile(Profile.GPU, ["python", f"b{idx}.py"], owner="owner-b", est_sec=60.0, max_jumps=100),
+                job_id=f"b-{idx}",
+                now=2000.0 + idx * 0.01 + 0.005,
+            )
+        counts = {"owner-a": 0, "owner-b": 0}
+        t_now = 2010.0
+        for _ in range(8):
+            c = fs_store.claim_next_job("m4-pro", now=t_now)
+            assert c.job is not None
+            counts[c.job.owner] += 1
+            t_now += 60.0
+            fs_store.complete_job(c.job.job_id, "m4-pro", c.job.fencing_token, JobState.SUCCEEDED, 0, now=t_now)
+            t_now += 1.0
+        assert counts["owner-a"] == 6 and counts["owner-b"] == 2
+    finally:
+        fs_store.close()
+
+    # 5. Preemption safety: non-preemptible and strict jobs are never auto-preempted; --preemptible victim IS preempted when margin met.
+    p_store = StateStore(tmp_path / "yard_preempt.db")
+    try:
+        p_store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=3000.0,
+        )
+        # Non-preemptible job is NEVER auto-preempted even by prio=-10.
+        p_store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "steady.py"], priority=0, preemptible=False),
+            job_id="j-nonpreempt",
+            now=3000.0,
+        )
+        c_np = p_store.claim_next_job("m4-pro", now=3001.0)
+        assert c_np.job is not None
+        p_store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "urgent.py"], priority=-10),
+            job_id="j-urgent-np",
+            now=3002.0,
+        )
+        hb_np = p_store.renew_lease("j-nonpreempt", "m4-pro", c_np.job.fencing_token, now=3003.0)
+        assert bool(hb_np.get("preempt_requested", False)) is False
+        p_store.complete_job("j-nonpreempt", "m4-pro", c_np.job.fencing_token, JobState.SUCCEEDED, 0, now=3004.0)
+        c_u = p_store.claim_next_job("m4-pro", now=3005.0)
+        assert c_u.job is not None
+        p_store.complete_job(c_u.job.job_id, "m4-pro", c_u.job.fencing_token, JobState.SUCCEEDED, 0, now=3006.0)
+
+        # Strict bench job is NEVER auto-preempted even by prio=-20.
+        p_store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "strict.py"], priority=0),
+            job_id="j-strict",
+            now=3010.0,
+        )
+        c_st = p_store.claim_next_job("m4-pro", now=3011.0)
+        assert c_st.job is not None
+        p_store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "urgent2.py"], priority=-20),
+            job_id="j-urgent-st",
+            now=3012.0,
+        )
+        hb_st = p_store.renew_lease("j-strict", "m4-pro", c_st.job.fencing_token, now=3013.0)
+        assert bool(hb_st.get("preempt_requested", False)) is False
+        p_store.complete_job("j-strict", "m4-pro", c_st.job.fencing_token, JobState.SUCCEEDED, 0, now=3014.0)
+        c_u2 = p_store.claim_next_job("m4-pro", now=3015.0)
+        assert c_u2.job is not None
+        p_store.complete_job(c_u2.job.job_id, "m4-pro", c_u2.job.fencing_token, JobState.SUCCEEDED, 0, now=3016.0)
+
+        # Preemptible job IS flagged once queued job outranks it by >= margin (5), and release_claim preserves attempts + enqueued_at.
+        p_store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "ckpt.py"], priority=0, preemptible=True),
+            job_id="j-victim",
+            now=3020.0,
+        )
+        c_vic = p_store.claim_next_job("m4-pro", now=3021.0)
+        assert c_vic.job is not None and c_vic.job.attempts == 1
+        p_store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "probe.py"], priority=-5),
+            job_id="j-probe",
+            now=3025.0,
+        )
+        hb_vic = p_store.renew_lease("j-victim", "m4-pro", c_vic.job.fencing_token, now=3026.0)
+        assert hb_vic["preempt_requested"] is True
+        assert hb_vic["preempted_by"] == "j-probe"
+
+        requeued = p_store.release_claim(
+            "j-victim",
+            "m4-pro",
+            c_vic.job.fencing_token,
+            reason="preempted_by:j-probe",
+            now=3028.0,
+        )
+        assert requeued.state == JobState.QUEUED
+        assert requeued.attempts == 0  # attempt budget preserved
+        assert requeued.enqueued_at == 3020.0  # queue age preserved
+        assert requeued.preempted_by == "j-probe"
+        assert requeued.failure_reason == "preempted_by:j-probe"
+        assert requeued.preempt_requested is False
+    finally:
+        p_store.close()
+
+
+
 
 
 
