@@ -4565,6 +4565,45 @@ def test_fs_zk8k_exclusive_bench_cltm_strict_drain_cooldown_and_guards(
         store_j.close()
 
 
+def test_tune_quiesce_soft_relaxes_exclusive_bench_fs_8yh1(tmp_path: Path) -> None:
+    """fs-8yh1: tuning --quiesce soft|none on an exclusive_bench job relaxes strict admission."""
+    store = StateStore(tmp_path / "fs8yh1.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.CONTENDED_EXTERNAL,
+                free_uma_gb=32.0,
+                external_contenders=1,
+                external_contender_summary="high_cpu_process(pid=43666,170%)",
+            ),
+            now=10.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "abba.py"], est_sec=180.0),
+            job_id="bench-stuck",
+            now=11.0,
+        )
+        # Blocked while strict under external_contenders=1.
+        assert store.claim_next_job("m4-pro", now=12.0).job is None
+
+        # Tune --quiesce soft -> downgrades exclusive_bench -> gpu_decode and persists column.
+        tuned = store.tune_job("bench-stuck", {"quiesce": "soft"}, now=13.0)
+        assert tuned.quiesce == QuiesceMode.SOFT
+        assert tuned.workload_class == WorkloadClass.GPU_DECODE
+        reloaded = store.get_job("bench-stuck")
+        assert reloaded.workload_class == WorkloadClass.GPU_DECODE
+        assert reloaded.quiesce == QuiesceMode.SOFT
+
+        claimed = store.claim_next_job("m4-pro", now=14.0)
+        assert claimed.job is not None
+        assert claimed.job.job_id == "bench-stuck"
+    finally:
+        store.close()
+
+
+
 
 
 
