@@ -1883,7 +1883,7 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
         pid=83666,
         ppid=83926,
         pgid=83926,
-        cpu_pct=48.3,
+        cpu_pct=74.3,
         rss_mib=80.0,
         phys_footprint_mib=None,
         command=(
@@ -1920,7 +1920,7 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
     summary = format_contender_summary(rep.contenders)
     assert summary is not None
     assert "os_indexing_or_backup:mediaanalysisd(pid=43666,171%)" in summary
-    assert "high_cpu_process:codeeditor_helper(pid=83666,48%)" in summary
+    assert "ide_helper:codeeditor_helper(pid=83666,74%)" in summary
     assert "window_server(pid=394,86%)" in summary
     # Never expose private paths or CLI arguments in telemetry summaries.
     assert "secret_profile" not in summary
@@ -1971,6 +1971,115 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
     assert "compiler_toolchain:anecompilerservice(pid=35806,99%)" in deep_summary
     assert "mdworker_s(" not in deep_summary
     assert "anecompi(" not in deep_summary
+
+
+def test_ide_helper_advisory_threshold_and_agx_guard_fs_rjg3() -> None:
+    """fs-rjg3: Electron/IDE UI helpers <= threshold with AGX < 5% are advisory; AGX >= 5% or > threshold blocks."""
+    ide_idle = ProcessInfo(
+        pid=83666,
+        ppid=83926,
+        pgid=83926,
+        cpu_pct=51.0,
+        rss_mib=59.0,
+        phys_footprint_mib=None,
+        command=(
+            "/Applications/CodeEditor.app/Contents/Frameworks/CodeEditor Helper.app/"
+            "Contents/MacOS/CodeEditor Helper --type=gpu-process"
+        ),
+    )
+    vscode_renderer = ProcessInfo(
+        pid=83667,
+        ppid=83926,
+        pgid=83926,
+        cpu_pct=60.0,
+        rss_mib=120.0,
+        phys_footprint_mib=None,
+        command=(
+            "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/"
+            "Contents/MacOS/Code Helper (Renderer) --type=renderer"
+        ),
+    )
+    ide_heavy = ProcessInfo(
+        pid=83668,
+        ppid=83926,
+        pgid=83926,
+        cpu_pct=75.0,
+        rss_mib=180.0,
+        phys_footprint_mib=None,
+        command=(
+            "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (GPU).app/"
+            "Contents/MacOS/Cursor Helper (GPU) --type=gpu-process"
+        ),
+    )
+    lang_server = ProcessInfo(
+        pid=84557,
+        ppid=83926,
+        pgid=83926,
+        cpu_pct=50.0,
+        rss_mib=400.0,
+        phys_footprint_mib=None,
+        command="/Applications/CodeEditor.app/Contents/Resources/bin/language_server --standalone",
+    )
+
+    assert classify_contender_process(ide_idle) == "ide_helper"
+    assert classify_contender_process(vscode_renderer) == "ide_helper"
+    assert classify_contender_process(ide_heavy) == "ide_helper"
+    # Non-UI backend servers / compute workers must NOT be downgraded to ide_helper.
+    assert classify_contender_process(lang_server) == "high_cpu_process"
+
+    # 1. IDE helpers <= threshold (default 60%) with AGX < 5% -> advisory & quiescent!
+    rep_advisory = scan_quiescence(
+        processes=[ide_idle, vscode_renderer],
+        exclude_self=False,
+        agx_device_util_pct=0.0,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_advisory.quiescent is True
+    assert rep_advisory.contender_count == 0
+    assert len(rep_advisory.advisory_contenders) == 2
+    assert all(c.category == "ide_helper" for c in rep_advisory.advisory_contenders)
+
+    # 2. High AGX GPU util (>= 5%) STILL blocks strict admission even when IDE CPU <= threshold.
+    rep_agx_busy = scan_quiescence(
+        processes=[ide_idle],
+        exclude_self=False,
+        agx_device_util_pct=12.0,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_agx_busy.quiescent is False
+    assert "external_agx_util:12.0%" in rep_agx_busy.reason
+
+    # 3. IDE helper > threshold blocks strict admission.
+    rep_heavy = scan_quiescence(
+        processes=[ide_heavy],
+        exclude_self=False,
+        agx_device_util_pct=0.5,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_heavy.quiescent is False
+    assert rep_heavy.contender_count == 1
+    assert rep_heavy.categories == ["ide_helper"]
+
+    # 4. Tightening threshold via config (e.g. 40% or 0% on headless node) blocks 51% helper.
+    for cap in (40.0, 0.0):
+        rep_tight = scan_quiescence(
+            processes=[ide_idle],
+            exclude_self=False,
+            agx_device_util_pct=0.0,
+            active_gpu_jobs=0,
+            ide_helper_block_cpu_pct=cap,
+            external_flock_held=False,
+        )
+        assert rep_tight.quiescent is False
+        assert rep_tight.contender_count == 1
+
+    # 5. BurdenThresholds round-trip preserves ide_helper_block_cpu_pct.
+    th = BurdenThresholds(ide_helper_block_cpu_pct=45.0)
+    assert BurdenThresholds.from_dict(th.to_dict()).ide_helper_block_cpu_pct == 45.0
+
 
 
 

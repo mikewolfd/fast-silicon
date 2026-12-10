@@ -1700,6 +1700,7 @@ class NodeConfig:
     cltm_clamp_threshold: float = 0.15
     window_server_block_cpu_pct: float = 80.0
     browser_block_cpu_pct: float = 15.0
+    ide_helper_block_cpu_pct: float = 60.0
     legacy_gpu_lock_path: str | None = None
     evict_server_urls: list[str] = field(default_factory=list)
     max_log_mib: int = 50
@@ -1752,6 +1753,12 @@ class NodeConfig:
             or float(self.browser_block_cpu_pct) < 0.0
         ):
             _raise_validation("browser_block_cpu_pct must be a finite number >= 0")
+        if (
+            not _is_real_number(self.ide_helper_block_cpu_pct)
+            or not math.isfinite(float(self.ide_helper_block_cpu_pct))
+            or float(self.ide_helper_block_cpu_pct) < 0.0
+        ):
+            _raise_validation("ide_helper_block_cpu_pct must be a finite number >= 0")
         if self.legacy_gpu_lock_path is not None and not isinstance(
             self.legacy_gpu_lock_path, str
         ):
@@ -1777,6 +1784,7 @@ class NodeConfig:
             "cltm_clamp_threshold": float(self.cltm_clamp_threshold),
             "window_server_block_cpu_pct": float(self.window_server_block_cpu_pct),
             "browser_block_cpu_pct": float(self.browser_block_cpu_pct),
+            "ide_helper_block_cpu_pct": float(self.ide_helper_block_cpu_pct),
             "legacy_gpu_lock_path": self.legacy_gpu_lock_path,
             "evict_server_urls": list(self.evict_server_urls),
             "max_log_mib": int(self.max_log_mib),
@@ -1817,6 +1825,11 @@ class NodeConfig:
             "browser_block_cpu_pct",
         )
         assert browser_block_cpu_pct is not None
+        ide_helper_block_cpu_pct = _parse_float(
+            data.get("ide_helper_block_cpu_pct", 60.0),
+            "ide_helper_block_cpu_pct",
+        )
+        assert ide_helper_block_cpu_pct is not None
         evict_server_urls = _parse_list(
             data.get("evict_server_urls", []), "evict_server_urls"
         )
@@ -1832,6 +1845,7 @@ class NodeConfig:
             cltm_clamp_threshold=cltm_clamp_threshold,
             window_server_block_cpu_pct=window_server_block_cpu_pct,
             browser_block_cpu_pct=browser_block_cpu_pct,
+            ide_helper_block_cpu_pct=ide_helper_block_cpu_pct,
             legacy_gpu_lock_path=data.get("legacy_gpu_lock_path"),
             evict_server_urls=evict_server_urls,
             max_log_mib=max_log_mib,

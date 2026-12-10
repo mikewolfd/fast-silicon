@@ -1515,6 +1515,7 @@ class WorkerAgent:
             cltm_clamp_threshold=cfg.cltm_clamp_threshold,
             window_server_block_cpu_pct=cfg.window_server_block_cpu_pct,
             browser_block_cpu_pct=cfg.browser_block_cpu_pct,
+            ide_helper_block_cpu_pct=cfg.ide_helper_block_cpu_pct,
         )
 
     def _snapshot_managed_state(
@@ -1617,6 +1618,7 @@ class WorkerAgent:
         with self._state_lock:
             ws_block_cpu = float(self._node_config.window_server_block_cpu_pct)
             browser_block_cpu = float(self._node_config.browser_block_cpu_pct)
+            ide_helper_block_cpu = float(self._node_config.ide_helper_block_cpu_pct)
         scan_kwargs: dict[str, Any] = {
             "probe": self._probe,
             "managed_pgids": managed_pgids,
@@ -1625,6 +1627,7 @@ class WorkerAgent:
             "active_gpu_jobs": active_gpu_jobs,
             "window_server_block_cpu_pct": ws_block_cpu,
             "browser_block_cpu_pct": browser_block_cpu,
+            "ide_helper_block_cpu_pct": ide_helper_block_cpu,
             "legacy_lock_path": lock_path,
             "legacy_lock_held_by_self": self_holds_lock,
             "external_flock_held": external_flock,

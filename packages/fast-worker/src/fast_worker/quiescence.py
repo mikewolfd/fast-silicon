@@ -36,6 +36,7 @@ CONTENDER_CATEGORIES: tuple[str, ...] = (
     "os_indexing_or_backup",
     "window_server",
     "compiler_toolchain",
+    "ide_helper",
     "high_cpu_process",
 )
 
@@ -86,6 +87,34 @@ _COMPILER_TOOLCHAIN_BINS = frozenset(
         "cc1plus",
     }
 )
+
+
+_ELECTRON_IDE_BINS = frozenset(
+    {
+        "code",
+        "cursor",
+        "windsurf",
+        "claude",
+        "electron",
+    }
+)
+
+
+def _is_ide_helper_process(low: str, cmd_base: str) -> bool:
+    """Return True for Electron/IDE UI helper processes (never compute/compiler workers)."""
+    has_electron_type = (
+        "--type=gpu-process" in low
+        or "--type=renderer" in low
+        or "--type=utility" in low
+    )
+    is_helper_bin = (
+        " helper" in cmd_base
+        or cmd_base.endswith("helper")
+        or "electron" in cmd_base
+        or cmd_base in _ELECTRON_IDE_BINS
+    )
+    is_macos_framework_helper = ".app/contents/frameworks/" in low and " helper" in cmd_base
+    return (has_electron_type and is_helper_bin) or is_macos_framework_helper
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +213,7 @@ class BurdenThresholds:
     strict_max_swap_delta_mib: float = 0.0
     window_server_block_cpu_pct: float = 80.0
     browser_block_cpu_pct: float = 15.0
+    ide_helper_block_cpu_pct: float = 60.0
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -205,6 +235,7 @@ class BurdenThresholds:
                 data.get("window_server_block_cpu_pct", 80.0)
             ),
             browser_block_cpu_pct=float(data.get("browser_block_cpu_pct", 15.0)),
+            ide_helper_block_cpu_pct=float(data.get("ide_helper_block_cpu_pct", 60.0)),
         )
 
 
@@ -457,7 +488,11 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
     if is_compute_runner and cpu >= 10.0:
         return "compute_worker"
 
-    # 6. Any other high-CPU process (>= 40.0%)
+    # 6. Electron / IDE UI helpers (>= 10.0%; advisory when <= ide_helper_block_cpu_pct and AGX idle)
+    if _is_ide_helper_process(low, cmd_base) and cpu >= 10.0:
+        return "ide_helper"
+
+    # 7. Any other high-CPU process (>= 40.0%)
     if cpu >= 40.0:
         return "high_cpu_process"
 
@@ -517,6 +552,7 @@ def scan_quiescence(
     agx_external_util_threshold_pct: float = 5.0,
     window_server_block_cpu_pct: float = 80.0,
     browser_block_cpu_pct: float = 15.0,
+    ide_helper_block_cpu_pct: float = 60.0,
     legacy_lock_path: str | os.PathLike[str] | None = None,
     legacy_lock_held_by_self: bool = False,
     external_flock_held: bool | None = None,
@@ -578,16 +614,25 @@ def scan_quiescence(
                 command=proc.command[:120],
                 basename=sanitize_contender_basename(proc.command),
             )
-            # Routine desktop WindowServer (< window_server_block_cpu_pct) and idle background
-            # browser helper tabs (< browser_block_cpu_pct) while AGX GPU util stays < 5% are
-            # recorded as advisory rather than permanently starving strict benchmarks; heavy CPU
-            # usage above those caps or active external AGX (>= 5%) still blocks strict admission.
+            # Routine desktop WindowServer (< window_server_block_cpu_pct), idle background
+            # browser helpers (< browser_block_cpu_pct), and idle Electron/IDE UI helpers
+            # (<= ide_helper_block_cpu_pct) while AGX GPU util stays < 5% are recorded as
+            # advisory rather than permanently starving strict benchmarks; heavy CPU usage
+            # above those caps or active external AGX (>= 5%) still blocks strict admission.
             if (
-                category == "window_server"
-                and float(proc.cpu_pct) < float(window_server_block_cpu_pct)
-            ) or (
-                category == "browser"
-                and float(proc.cpu_pct) < float(browser_block_cpu_pct)
+                (
+                    category == "window_server"
+                    and float(proc.cpu_pct) < float(window_server_block_cpu_pct)
+                )
+                or (
+                    category == "browser"
+                    and float(proc.cpu_pct) < float(browser_block_cpu_pct)
+                )
+                or (
+                    category == "ide_helper"
+                    and float(ide_helper_block_cpu_pct) > 0.0
+                    and float(proc.cpu_pct) <= float(ide_helper_block_cpu_pct)
+                )
             ):
                 advisory_contenders.append(entry)
             else:

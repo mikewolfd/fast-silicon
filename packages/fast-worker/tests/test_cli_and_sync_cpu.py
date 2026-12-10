@@ -3573,6 +3573,33 @@ def test_status_why_surfaces_mediaanalysisd_and_os_daemon_notice_fs_fvof() -> No
     assert "os_background_daemon_blocking_strict_bench" not in rendered_compute
 
 
+def test_nodes_set_ide_helper_block_cpu_pct_fs_rjg3(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-rjg3: CLI nodes set --ide-helper-block-cpu-pct forwards update to coordinator."""
+    from fast_worker import cli
+    from fast_worker.models import NodeCapabilities, NodeRecord
+
+    seen: dict[str, Any] = {}
+
+    class _FakeNodeClient:
+        def update_node(self, node_id: str, updates: dict[str, Any]) -> NodeRecord:
+            seen["node_id"] = node_id
+            seen["updates"] = dict(updates)
+            rec = NodeRecord(node_id=node_id, caps=NodeCapabilities())
+            rec.config.ide_helper_block_cpu_pct = float(updates["ide_helper_block_cpu_pct"])
+            return rec
+
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_kw: _FakeNodeClient())
+    rc = cli.main(["nodes", "set", "m4-pro", "--ide-helper-block-cpu-pct", "45", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert seen == {"node_id": "m4-pro", "updates": {"ide_helper_block_cpu_pct": 45.0}}
+    assert payload["config"]["ide_helper_block_cpu_pct"] == 45.0
+
+
+
 
 
 

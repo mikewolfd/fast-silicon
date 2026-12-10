@@ -77,6 +77,7 @@ _UPDATABLE_NODE_FIELDS: frozenset[str] = frozenset(
         "cltm_clamp_threshold",
         "window_server_block_cpu_pct",
         "browser_block_cpu_pct",
+        "ide_helper_block_cpu_pct",
         "legacy_gpu_lock_path",
         "evict_server_urls",
         "max_log_mib",
