@@ -63,6 +63,24 @@ def test_uma_headroom_and_defer_seal_gate_24gb_vs_48gb_cpu(monkeypatch: pytest.M
     assert should_defer_seal_bf16_kv(bf16_32k_8l, uma_headroom_bytes=m4p_hr) is True
     assert should_defer_seal_bf16_kv(bf16_68k_8l, uma_headroom_bytes=m4p_hr) is True
 
+    # Explicit host_bytes <= 0 returns 0 immediately without probing real host RAM
+    assert estimate_uma_headroom_bytes(host_bytes=0) == 0
+    assert estimate_uma_headroom_bytes(host_bytes=-1) == 0
+
+    # Mach VM headroom clamping applies for "mach", "mach_host_statistics64", and usable "mach_partial"
+    for src in ("mach", "mach_host_statistics64", "mach_partial"):
+        ok_snap = SimpleNamespace(
+            pressure_level="normal",
+            host_mem_bytes=48 << 30,
+            phys_footprint_bytes=4 << 30,
+            healthy_bytes=6 << 30,
+            available_bytes=8 << 30,
+            source=src,
+        )
+        monkeypatch.setattr(kvq, "sample_host_memory", lambda _s=ok_snap: _s)
+        monkeypatch.setattr(kvq, "resolve_safe_wired_limit_bytes", lambda **_kw: 36 << 30)
+        assert estimate_uma_headroom_bytes() == 6 << 30
+
     # OS warning/critical pressure immediately forces 0 headroom
     for bad_level in ("warning", "critical"):
         fake_snap = SimpleNamespace(
@@ -365,4 +383,181 @@ def test_sdpa_prefill_maybe_qtiled_exact_causal_parity_cpu(monkeypatch: pytest.M
             assert eval_cnt[0] == math.ceil(s_len / 256)
             mx.eval(ref, out_qt)
             assert float(mx.max(mx.abs(out_qt.astype(mx.float32) - ref.astype(mx.float32))).item()) == 0.0
+
+
+def test_defer_seal_edge_cases_growth_mismatch_empty_rollback_and_ragged_autoseal_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover expected_total_tokens under/overestimate, B-mismatch ValueError, s_len==0, mid-seal rollback, and ragged auto-seal."""
+    with mx.stream(mx.cpu):
+        rng = np.random.default_rng(202670)
+        b, h_q, h_kv, d = 1, 4, 2, 128
+        scale = 1.0 / math.sqrt(d)
+
+        # 1. Underestimated expected_total_tokens triggers dynamic growth and seals exact written count
+        c_under = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        k_all = mx.array((rng.standard_normal((b, h_kv, 300, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        v_all = mx.array((rng.standard_normal((b, h_kv, 300, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(k_all, v_all)
+        assert c_under.begin_deferred_prefill(expected_total_tokens=64) is True
+        c_under.write(k_all[:, :, :64, :], v_all[:, :, :64, :])
+        assert c_under._defer_k is not None and int(c_under._defer_k.shape[2]) == 64
+        c_under.write(k_all[:, :, 64:, :], v_all[:, :, 64:, :])
+        assert c_under._defer_k is not None and int(c_under._defer_k.shape[2]) >= 300
+        assert c_under.seal_deferred_prefill(eval_on_seal=True) == 300
+        assert c_under.offset == 300 and c_under.defer_seal_active is False
+
+        # 2. Overestimated expected_total_tokens seals only actual written tokens
+        c_over = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        assert c_over.begin_deferred_prefill(expected_total_tokens=1024) is True
+        c_over.write(k_all[:, :, :100, :], v_all[:, :, :100, :])
+        assert c_over._defer_k is not None and int(c_over._defer_k.shape[2]) == 1024
+        assert c_over.seal_deferred_prefill(eval_on_seal=True) == 100
+        assert c_over.offset == 100 and c_over._defer_k is None
+
+        # 3. Batch-size mismatch against warm committed prefix OR active staging raises ValueError cleanly
+        k_b2 = mx.repeat(k_all[:, :, :32, :], 2, axis=0)
+        v_b2 = mx.repeat(v_all[:, :, :32, :], 2, axis=0)
+        mx.eval(k_b2, v_b2)
+        c_warm = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        c_warm.write(k_all[:, :, :96, :], v_all[:, :, :96, :])
+        assert c_warm.begin_deferred_prefill(expected_total_tokens=128) is True
+        with pytest.raises(ValueError, match="batch size mismatch"):
+            c_warm.write(k_b2, v_b2)
+        c_warm.discard_deferred_prefill()
+        assert c_warm.offset == 96
+
+        c_cold = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        assert c_cold.begin_deferred_prefill(expected_total_tokens=128) is True
+        c_cold.write(k_all[:, :, :32, :], v_all[:, :, :32, :])
+        with pytest.raises(ValueError, match="batch size mismatch"):
+            c_cold.write(k_b2, v_b2)
+        c_cold.discard_deferred_prefill()
+        assert c_cold.offset == 0
+
+        # 4. s_len == 0 in deferred attend() returns empty output without crashing when _defer_k is None
+        c_empty = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        assert c_empty.begin_deferred_prefill(expected_total_tokens=64) is True
+        q0 = mx.zeros((1, h_q, 0, d), dtype=mx.bfloat16)
+        k0 = mx.zeros((1, h_kv, 0, d), dtype=mx.bfloat16)
+        v0 = mx.zeros((1, h_kv, 0, d), dtype=mx.bfloat16)
+        out0 = c_empty.attend(q0, k0, v0, scale=scale, mask="causal")
+        assert tuple(out0.shape) == (1, h_q, 0, d)
+        assert c_empty.defer_seal_active is True
+        c_empty.discard_deferred_prefill()
+
+        # 5. Mid-seal exception rewinds cleanly to base_off (never leaves half-sealed tail)
+        c_fail = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        c_fail.write(k_all[:, :, :96, :], v_all[:, :, :96, :])
+        assert c_fail.begin_deferred_prefill(expected_total_tokens=296) is True
+        c_fail.write(k_all[:, :, 96:296, :], v_all[:, :, 96:296, :])
+        assert c_fail.offset == 296
+        write_calls = [0]
+        orig_write = c_fail.write
+
+        def _boom_stripe2(k_in: mx.array, v_in: mx.array) -> int:
+            write_calls[0] += 1
+            if write_calls[0] == 2:
+                raise RuntimeError("simulated mid-seal stripe failure")
+            return orig_write(k_in, v_in)
+
+        monkeypatch.setattr(c_fail, "write", _boom_stripe2)
+        with pytest.raises(RuntimeError, match="simulated mid-seal stripe failure"):
+            c_fail.seal_deferred_prefill(eval_on_seal=True, seal_stripe=64)
+        assert c_fail.defer_seal_active is False
+        assert c_fail._defer_k is None and c_fail._defer_v is None
+        assert c_fail.offset == 96
+
+        # 6. Auto-seal on ragged attend() commits deferred staging and runs valid ragged attention
+        c_rag = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        assert c_rag.begin_deferred_prefill(expected_total_tokens=96) is True
+        c_rag.write(k_all[:, :, :64, :], v_all[:, :, :64, :])
+        q_step = mx.array((rng.standard_normal((1, h_q, 1, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        k_step = mx.array((rng.standard_normal((1, h_kv, 1, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        v_step = mx.array((rng.standard_normal((1, h_kv, 1, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(q_step, k_step, v_step)
+        o_rag = c_rag.attend(q_step, k_step, v_step, scale=scale, mask="causal", seq_lens=[65])
+        mx.eval(o_rag)
+        assert c_rag.defer_seal_active is False
+        assert c_rag._defer_k is None
+        assert c_rag.offset == 65
+        assert tuple(o_rag.shape) == (1, h_q, 1, d)
+
+
+def test_sdpa_prefill_maybe_qtiled_variants_and_apple10_bypass_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover q_tile=128/512, remainder=1, custom array mask, and Apple10 GPU bypass."""
+    from fast_shared.kv_quant import _sdpa_prefill_maybe_qtiled
+
+    monkeypatch.delenv("FAST_SILICON_DISABLE_KV_DEQUANT_EVAL", raising=False)
+    with mx.stream(mx.cpu):
+        rng = np.random.default_rng(202680)
+        b, h_q, h_kv, d = 1, 4, 2, 256
+        scale = 1.0 / math.sqrt(d)
+
+        def _run_and_count(
+            s_len: int,
+            kv_len: int,
+            *,
+            mask: str | mx.array | None,
+            target_rows: int,
+            score_thresh: int = 1024,
+        ) -> tuple[mx.array, mx.array, int]:
+            q = mx.array((rng.standard_normal((b, h_q, s_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+            k = mx.array((rng.standard_normal((b, h_kv, kv_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+            v = mx.array((rng.standard_normal((b, h_kv, kv_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+            mx.eval(q, k, v)
+            ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+            eval_cnt = [0]
+            orig_eval = mx.eval
+
+            def _spy_eval(*args, **kwargs):  # type: ignore[no-untyped-def]
+                eval_cnt[0] += 1
+                return orig_eval(*args, **kwargs)
+
+            monkeypatch.setattr(mx, "eval", _spy_eval)
+            out = _sdpa_prefill_maybe_qtiled(
+                q,
+                k,
+                v,
+                scale=scale,
+                mask=mask,
+                force_fused_d256=False,
+                score_bytes_threshold=score_thresh,
+                target_bytes=4 * b * h_q * kv_len * target_rows,
+            )
+            monkeypatch.setattr(mx, "eval", orig_eval)
+            mx.eval(ref, out)
+            return ref, out, eval_cnt[0]
+
+        # 1. q_tile=128 on 128 < s_len <= 256 (s_len=200 -> 2 tiles of 128 + 72)
+        ref128, out128, cnt128 = _run_and_count(200, 200, mask="causal", target_rows=128)
+        assert cnt128 == 2
+        assert float(mx.max(mx.abs(out128.astype(mx.float32) - ref128.astype(mx.float32))).item()) == 0.0
+
+        # 2. q_tile=512 on s_len=600 -> 2 tiles of 512 + 88
+        ref512, out512, cnt512 = _run_and_count(600, 600, mask="causal", target_rows=512)
+        assert cnt512 == 2
+        assert float(mx.max(mx.abs(out512.astype(mx.float32) - ref512.astype(mx.float32))).item()) == 0.0
+
+        # 3. Remainder-1 final tile (s_len=257, q_tile=256 -> tiles 256 + 1)
+        ref_r1, out_r1, cnt_r1 = _run_and_count(257, 300, mask="causal", target_rows=256)
+        assert cnt_r1 == 2
+        assert float(mx.max(mx.abs(out_r1.astype(mx.float32) - ref_r1.astype(mx.float32))).item()) == 0.0
+
+        # 4. Custom additive mx.array mask skips Q-tiling cleanly (no crash on mask == "causal")
+        add_mask = mx.zeros((1, 1, 200, 200), dtype=mx.bfloat16)
+        mx.eval(add_mask)
+        ref_m, out_m, cnt_m = _run_and_count(200, 200, mask=add_mask, target_rows=128)
+        assert cnt_m == 0
+        assert float(mx.max(mx.abs(out_m.astype(mx.float32) - ref_m.astype(mx.float32))).item()) == 0.0
+
+        # 5. Apple10 GPU active bypass skips Q-tiling completely (0 mid-tile evals)
+        monkeypatch.setattr(kvq, "supports_apple10_nax", lambda: True)
+        monkeypatch.setattr(mx, "default_device", lambda: SimpleNamespace(type=mx.DeviceType.gpu))
+        ref_a10, out_a10, cnt_a10 = _run_and_count(300, 300, mask="causal", target_rows=128)
+        assert cnt_a10 == 0
+        assert float(mx.max(mx.abs(out_a10.astype(mx.float32) - ref_a10.astype(mx.float32))).item()) == 0.0
+
 

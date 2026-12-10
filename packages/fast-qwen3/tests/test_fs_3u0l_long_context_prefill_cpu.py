@@ -74,9 +74,13 @@ def test_adaptive_prefill_chunk_size_policy_cpu(monkeypatch: pytest.MonkeyPatch)
     # High-RAM Apple10 wide hidden (>= 4096) -> 1024
     eng.model = SimpleNamespace(cfg=SimpleNamespace(is_moe=False, hidden_size=4096))
     assert eng._resolve_prefill_chunk_size(32768, uma_headroom_bytes=20 << 30) == 1024
-    # Env override honored
+    # Env override honored, invalid values fall back cleanly
     monkeypatch.setenv("FAST_SILICON_QWEN3_PREFILL_CHUNK", "512")
     assert eng._resolve_prefill_chunk_size(32768, uma_headroom_bytes=20 << 30) == 512
+    eng.model = SimpleNamespace(cfg=SimpleNamespace(is_moe=False, hidden_size=2560))
+    for bad_env in ("abc", "0", "-1", "-128"):
+        monkeypatch.setenv("FAST_SILICON_QWEN3_PREFILL_CHUNK", bad_env)
+        assert eng._resolve_prefill_chunk_size(32768, uma_headroom_bytes=20 << 30) == 2048
 
 
 def test_cold_prefill_uses_adaptive_chunk_and_defer_seal_with_uma_fallback_cpu(
@@ -290,24 +294,154 @@ def test_prefill_tail_chunked_exception_discards_deferred_and_first_token_logits
                 assert entry._qcache._defer_v is None
                 assert entry._qcache.offset == 0
 
-        # 2. `first_token_logits` passes `seal_after=False` and produces exact logits matching BF16
+        # 2. `first_token_logits` passes `seal_after=False`, discards deferred buffers without sealing, and matches BF16
         monkeypatch.setattr(eng.model, "forward_hidden", orig_fwd)
         seal_calls = [0]
-        orig_seal = None
+        discard_calls = [0]
         from fast_shared.kv_quant import QuantizedKVCache
 
         orig_seal = QuantizedKVCache.seal_deferred_prefill
+        orig_discard = QuantizedKVCache.discard_deferred_prefill
 
         def _spy_seal(self, *args, **kwargs):  # type: ignore[no-untyped-def]
             seal_calls[0] += 1
             return orig_seal(self, *args, **kwargs)
 
+        def _spy_discard(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            discard_calls[0] += 1
+            return orig_discard(self, *args, **kwargs)
+
         monkeypatch.setattr(QuantizedKVCache, "seal_deferred_prefill", _spy_seal)
+        monkeypatch.setattr(QuantizedKVCache, "discard_deferred_prefill", _spy_discard)
         monkeypatch.setattr(eng, "_resolve_kv_i8", lambda _b, _c: "q4_quarot")
         lg_q4 = eng.first_token_logits(["Long context verification prompt " * 12])
         assert seal_calls[0] == 0
+        assert discard_calls[0] >= 1
 
         monkeypatch.setattr(eng, "_resolve_kv_i8", lambda _b, _c: "bf16")
         lg_bf = eng.first_token_logits(["Long context verification prompt " * 12])
         assert lg_q4.shape == lg_bf.shape
         assert int(np.argmax(lg_q4[0])) == int(np.argmax(lg_bf[0]))
+
+
+def test_prefill_tail_chunked_skips_defer_seal_for_kv_sketch_and_survives_rem1_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify caches with `kv_sketch_k` or active `_sketch` skip defer-seal and survive `len % chunk == 1` (`P0-1`)."""
+    _stub_healthy_host_memory(monkeypatch)
+    monkeypatch.delenv("FAST_SILICON_DISABLE_KV_DEFER_SEAL", raising=False)
+
+    with mx.stream(mx.cpu):
+        eng = _build_tiny_engine(tmp_path, prefix_cache_mb=0, kv_i8="q4_quarot")
+        cache = eng.model.make_cache(kv_step=256, kv_i8="q4_quarot", kv_sketch_k=160)
+        q_entries = [e for e in cache if isinstance(e, GrowingKVCache) and e._qcache is not None]
+        assert q_entries
+
+        begin_calls = [0]
+        from fast_shared.kv_quant import QuantizedKVCache
+
+        orig_begin = QuantizedKVCache.begin_deferred_prefill
+
+        def _spy_begin(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            begin_calls[0] += 1
+            return orig_begin(self, *args, **kwargs)
+
+        monkeypatch.setattr(QuantizedKVCache, "begin_deferred_prefill", _spy_begin)
+
+        # 129 tokens with chunk_size=64 -> chunks [64, 64, 1] (`len % chunk == 1`)
+        ids_rem1 = [10 + (i % 50) for i in range(129)]
+        out_h = eng._prefill_tail_chunked(
+            cache,
+            ids_rem1,
+            chunk_size=64,
+            keep_tail_hidden=1,
+            defer_seal=True,
+            uma_headroom_bytes=16 << 30,
+        )
+        mx.eval(out_h)
+        assert begin_calls[0] == 0
+        for e in q_entries:
+            assert e._qcache is not None
+            assert e._qcache.defer_seal_active is False
+            assert e._qcache._defer_k is None
+            assert e._qcache.offset == 129
+
+
+def test_prefill_tail_chunked_mid_seal_exception_discards_remaining_and_clears_cache_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify mid-seal exception discards all remaining deferred layers and clears MLX cache when large (`P1-3`)."""
+    _stub_healthy_host_memory(monkeypatch)
+    monkeypatch.delenv("FAST_SILICON_DISABLE_KV_DEFER_SEAL", raising=False)
+
+    with mx.stream(mx.cpu):
+        eng = _build_tiny_engine(tmp_path, prefix_cache_mb=0, kv_i8="q4_quarot")
+        # Force clear_cache threshold to trigger on our tiny synthetic cache
+        monkeypatch.setattr(eng, "_estimate_deferred_kv_bytes", lambda *_a, **_kw: 512 << 20)
+        clear_calls = [0]
+        orig_clear = getattr(mx, "clear_cache", None)
+
+        def _spy_clear() -> None:
+            clear_calls[0] += 1
+            if callable(orig_clear):
+                orig_clear()
+
+        monkeypatch.setattr(mx, "clear_cache", _spy_clear)
+
+        # Build a cache with 2 quantized KV layers so layer 0 failing still has layer 1 pending
+        cache = eng.model.make_cache(kv_step=256, kv_i8="q4_quarot")
+        extra_layer = GrowingKVCache(step=256, kv_i8="q4_quarot")
+        q_entries = [e for e in cache if isinstance(e, GrowingKVCache) and e._qcache is not None]
+        assert q_entries
+        assert extra_layer._qcache is not None
+        # Also test multi-layer discard by attaching extra_layer to cache list after model layers
+        # (forward_hidden zips self.model.layers with cache, so extra_layer stays deferred with 0 writes
+        #  until discarded in the except block!)
+        cache_with_extra = list(cache) + [extra_layer]
+
+        orig_seal = q_entries[0]._qcache.seal_deferred_prefill  # type: ignore[union-attr]
+
+        def _boom_seal(*args: Any, **kwargs: Any) -> int:
+            _ = (args, kwargs, orig_seal)
+            raise RuntimeError("simulated OOM during seal")
+
+        monkeypatch.setattr(q_entries[0]._qcache, "seal_deferred_prefill", _boom_seal)  # type: ignore[arg-type]
+
+        with pytest.raises(RuntimeError, match="simulated OOM during seal"):
+            eng._prefill_tail_chunked(
+                cache_with_extra,
+                [14 + (i % 45) for i in range(140)],
+                chunk_size=64,
+                defer_seal=True,
+                uma_headroom_bytes=16 << 30,
+            )
+
+        assert clear_calls[0] >= 1
+        assert q_entries[0]._qcache.defer_seal_active is False  # type: ignore[union-attr]
+        assert q_entries[0]._qcache._defer_k is None  # type: ignore[union-attr]
+        assert extra_layer._qcache.defer_seal_active is False
+        assert extra_layer._qcache._defer_k is None
+        assert extra_layer._qcache.offset == 0
+
+        # Also verify mid-prefill abort triggers clear_cache when bf16_kv_bytes >= threshold
+        clear_calls[0] = 0
+        cache_abort = eng.model.make_cache(kv_step=256, kv_i8="q4_quarot")
+        orig_fwd = eng.model.forward_hidden
+        monkeypatch.setattr(
+            eng.model,
+            "forward_hidden",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("simulated mid-prefill boom")),
+        )
+        with pytest.raises(RuntimeError, match="simulated mid-prefill boom"):
+            eng._prefill_tail_chunked(
+                cache_abort,
+                [14 + (i % 45) for i in range(140)],
+                chunk_size=64,
+                defer_seal=True,
+                uma_headroom_bytes=16 << 30,
+            )
+        monkeypatch.setattr(eng.model, "forward_hidden", orig_fwd)
+        assert clear_calls[0] >= 1
+

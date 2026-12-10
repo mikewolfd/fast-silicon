@@ -1088,13 +1088,22 @@ class FastQwen3Engine:
         Preserves exact 256-tok `PrefixTree` alignment strictly inside `_restore_from_tree_and_advance_chunks`
         when `should_write=True`; all cold and warm-tail prefills routed here use `1024`/`2048` chunks
         and defer `q4_quarot`/`q8` quantization to a single layer-by-layer seal pass at prefill end
-        whenever `uma_headroom >= 2.5x bf16_kv_bytes`.
+        whenever `uma_headroom >= 2.5x bf16_kv_bytes` (skipping caches with `kv_sketch_k` enabled so
+        sparse sketch decode never reads unsealed quantized buffers).
+
+        Throwaway-cache contract (`seal_after=False`): intended strictly for single-pass scoring callers
+        such as `first_token_logits()` that discard `cache` immediately after reading `out_h`; deferred
+        BF16 staging buffers are dropped via `discard_deferred_prefill()` once `out_h` is evaluated,
+        leaving deferred layers at their pre-call offset rather than committing quantized KV.
         """
         ids = [int(t) for t in run_ids]
         qcaches: list[QuantizedKVCache] = [
             entry._qcache
             for entry in cache
-            if isinstance(entry, GrowingKVCache) and entry._qcache is not None
+            if isinstance(entry, GrowingKVCache)
+            and entry._qcache is not None
+            and not getattr(entry, "kv_sketch_k", None)
+            and getattr(entry, "_sketch", None) is None
         ]
 
         eff_headroom = uma_headroom_bytes
@@ -1129,6 +1138,13 @@ class FastQwen3Engine:
                 if qc.begin_deferred_prefill(expected_total_tokens=total_tokens):
                     started_defer.append(qc)
 
+        def _maybe_clear_defer_cache() -> None:
+            if (
+                bf16_kv_bytes >= _DEFER_SEAL_CLEAR_CACHE_MIN_BYTES
+                and callable(getattr(mx, "clear_cache", None))
+            ):
+                mx.clear_cache()
+
         try:
             if len(ids) <= eff_chunk:
                 h = self.model.forward_hidden(mx.array([ids], dtype=mx.int32), cache)
@@ -1156,20 +1172,24 @@ class FastQwen3Engine:
         except BaseException:
             for qc in started_defer:
                 qc.discard_deferred_prefill()
+            if started_defer:
+                _maybe_clear_defer_cache()
             raise
 
         if started_defer:
             if seal_after:
-                for qc in started_defer:
-                    qc.seal_deferred_prefill(eval_on_seal=True)
+                try:
+                    for qc in started_defer:
+                        qc.seal_deferred_prefill(eval_on_seal=True)
+                except BaseException:
+                    for qc in started_defer:
+                        qc.discard_deferred_prefill()
+                    _maybe_clear_defer_cache()
+                    raise
             else:
                 for qc in started_defer:
                     qc.discard_deferred_prefill()
-            if (
-                bf16_kv_bytes >= _DEFER_SEAL_CLEAR_CACHE_MIN_BYTES
-                and callable(getattr(mx, "clear_cache", None))
-            ):
-                mx.clear_cache()
+            _maybe_clear_defer_cache()
 
         return out_h
 

@@ -26,13 +26,37 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .hw_check import host_phys_memory_bytes
+from .hw_check import host_phys_memory_bytes, supports_apple10_nax
 from .runtime_lessons import (
     MASK_NEG_VAL_FP16,
     get_active_mlx_cache_limit_mb,
     resolve_safe_wired_limit_bytes,
     sample_host_memory,
 )
+
+_ORIG_SUPPORTS_APPLE10_NAX = supports_apple10_nax
+_APPLE10_NAX_CACHE: tuple[Any, bool] | None = None
+
+
+def _is_apple10_gpu_active() -> bool:
+    """Return True when running on an Apple10+ GPU (native fused D=256 SDPA; skip Q-tiling)."""
+    global _APPLE10_NAX_CACHE
+    try:
+        if mx.default_device().type != mx.DeviceType.gpu:
+            return False
+    except Exception:
+        return False
+    fn = supports_apple10_nax
+    cached = _APPLE10_NAX_CACHE
+    if cached is not None and cached[0] is fn:
+        return cached[1]
+    try:
+        val = bool(fn())
+    except Exception:
+        val = False
+    if fn is _ORIG_SUPPORTS_APPLE10_NAX:
+        _APPLE10_NAX_CACHE = (fn, val)
+    return val
 
 DEFAULT_QUAROT_N_SINKS: int = 8
 DEFAULT_QUAROT_N_SINKS_LEGACY: int = 4
@@ -77,6 +101,8 @@ def estimate_uma_headroom_bytes(
     ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES``) and live Darwin Mach VM healthy/available memory,
     returning ``0`` immediately under ``"warning"`` or ``"critical"`` OS memory pressure.
     """
+    if host_bytes is not None and int(host_bytes) <= 0:
+        return 0
     eff_respect_env = (host_bytes is None) if respect_env is None else bool(respect_env)
     if host_bytes is not None or used_bytes is not None or available_bytes is not None:
         eff_host = (
@@ -114,7 +140,13 @@ def estimate_uma_headroom_bytes(
             mlx_active = 0
     eff_used = max(int(snap.phys_footprint_bytes), mlx_active)
     wired_headroom = max(0, int(safe_wired or 0) - eff_used)
-    if snap.source == "mach_host_statistics64" and int(snap.host_mem_bytes) > 0:
+    if int(snap.host_mem_bytes) > 0 and (
+        snap.source in ("mach", "mach_host_statistics64")
+        or (
+            snap.source == "mach_partial"
+            and (int(snap.healthy_bytes) > 0 or int(snap.available_bytes) > 0)
+        )
+    ):
         vm_headroom = max(0, min(int(snap.healthy_bytes), int(snap.available_bytes)))
         return min(wired_headroom, vm_headroom)
     return wired_headroom
@@ -159,6 +191,8 @@ def _sdpa_prefill_maybe_qtiled(
     """
     if force_fused_d256:
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask, force_fused=True)
+    if _is_apple10_gpu_active():
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
     b, h_q, s_len, d = map(int, q.shape)
     kv_len = int(k.shape[2])
     # Unfused causal SDPA materializes FP32 (4 B/elem) attention score matrices.
@@ -166,18 +200,20 @@ def _sdpa_prefill_maybe_qtiled(
     score_bytes_est = row_score_bytes * s_len
     if (
         d >= 256
+        and isinstance(mask, str)
         and mask == "causal"
-        and s_len > 256
+        and s_len > 128
         and kv_len >= s_len
         and score_bytes_est > int(score_bytes_threshold)
         and not kv_dequant_eval_disabled()
     ):
+        max_256_bytes = (int(target_bytes) * 5) // 4
         raw_qt = int(target_bytes) // row_score_bytes
         if raw_qt >= 1024:
             q_tile = 1024
         elif raw_qt >= 384:
             q_tile = 512
-        elif raw_qt >= 192 or (row_score_bytes * 256) <= DEFAULT_SDPA_QTILE_MAX_256_BYTES:
+        elif raw_qt >= 192 or (row_score_bytes * 256) <= max_256_bytes:
             q_tile = 256
         else:
             q_tile = 128
@@ -1181,8 +1217,21 @@ class QuantizedKVCache:
     ) -> int:
         self.head_dim = int(d)
         prev_total = self._defer_base_offset + self._defer_new_len
+        if self._defer_k is not None and int(self._defer_k.shape[0]) != b:
+            raise ValueError(
+                f"Deferred prefill batch size mismatch: active staging batch={int(self._defer_k.shape[0])}, got {b}"
+            )
         cur_cap = 0 if self._defer_k is None else int(self._defer_k.shape[2])
-        if self._defer_k is None or needed_total > cur_cap or int(self._defer_k.shape[0]) != b:
+        if self._defer_k is None or needed_total > cur_cap:
+            kp: mx.array | None = None
+            vp: mx.array | None = None
+            if self._defer_k is None and self._defer_base_offset > 0:
+                kp, vp = self._fetch_local_dequantized_rows(None, None, out_dtype=dtype)
+                assert kp is not None and vp is not None
+                if int(kp.shape[0]) != b:
+                    raise ValueError(
+                        f"Deferred prefill batch size mismatch: committed prefix batch={int(kp.shape[0])}, got {b}"
+                    )
             if self._defer_k is None:
                 target = max(needed_total, self._defer_expected_total)
             else:
@@ -1190,15 +1239,10 @@ class QuantizedKVCache:
                 target = ((needed_total + grow_step - 1) // grow_step) * grow_step
             nk = mx.zeros((b, h_kv, target, d), dtype=dtype)
             nv = mx.zeros((b, h_kv, target, d), dtype=dtype)
-            if self._defer_k is not None and prev_total > 0 and int(self._defer_k.shape[0]) == b:
+            if self._defer_k is not None and prev_total > 0:
                 nk[:, :, :prev_total, :] = self._defer_k[:, :, :prev_total, :]
                 nv[:, :, :prev_total, :] = self._defer_v[:, :, :prev_total, :]  # type: ignore[index]
-            elif self._defer_k is None and self._defer_base_offset > 0:
-                kp, vp = self._fetch_local_dequantized_rows(None, None, out_dtype=dtype)
-                assert kp is not None and vp is not None
-                if int(kp.shape[0]) == 1 and b > 1:
-                    kp = mx.broadcast_to(kp, (b, h_kv, int(kp.shape[2]), d))
-                    vp = mx.broadcast_to(vp, (b, h_kv, int(vp.shape[2]), d))
+            elif kp is not None and vp is not None:
                 nk[:, :, : self._defer_base_offset, :] = kp
                 nv[:, :, : self._defer_base_offset, :] = vp
             self._defer_k, self._defer_v = nk, nv
@@ -1263,18 +1307,28 @@ class QuantizedKVCache:
         else:
             target_sealed = self.suffix_offset + new_len
         if target_sealed > 0:
-            self._ensure_capacity(b, h_kv, target_sealed, d, kv_dtype)
+            try:
+                self._ensure_capacity(b, h_kv, target_sealed, d, kv_dtype)
+            except BaseException:
+                del dk, dv
+                raise
 
         stripe = max(1, int(seal_stripe))
         pos = 0
-        while pos < new_len:
-            end = min(new_len, pos + stripe)
-            ks_sl = dk[:, :, base_off + pos : base_off + end, :]
-            vs_sl = dv[:, :, base_off + pos : base_off + end, :]
-            self.write(ks_sl, vs_sl)
-            if eval_on_seal and end < new_len:
-                self._eval_live_buffers()
-            pos = end
+        try:
+            while pos < new_len:
+                end = min(new_len, pos + stripe)
+                ks_sl = dk[:, :, base_off + pos : base_off + end, :]
+                vs_sl = dv[:, :, base_off + pos : base_off + end, :]
+                self.write(ks_sl, vs_sl)
+                del ks_sl, vs_sl
+                if eval_on_seal and end < new_len:
+                    self._eval_live_buffers()
+                pos = end
+        except BaseException:
+            del dk, dv
+            self.rewind_to(base_off)
+            raise
 
         del dk, dv
         if eval_on_seal:
@@ -2344,8 +2398,12 @@ class QuantizedKVCache:
             ):
                 self.seal_deferred_prefill()
             else:
+                if s_len == 0:
+                    return mx.zeros_like(q)
                 needed = self.write(k_new, v_new)
-                eff_mask_d: str | mx.array | None = None if (s_len == 1 and mask == "causal") else mask
+                eff_mask_d: str | mx.array | None = (
+                    None if (s_len == 1 and isinstance(mask, str) and mask == "causal") else mask
+                )
                 assert self._defer_k is not None and self._defer_v is not None
                 k_all = self._defer_k[:, :, :needed, :]
                 v_all = self._defer_v[:, :, :needed, :]
@@ -2598,14 +2656,14 @@ class QuantizedKVCache:
                     m_ch: str | mx.array | None = prefill_mask[b0:b1]
                 else:
                     m_ch = prefill_mask
-                if force_fused_d256:
-                    out_ch = mx.fast.scaled_dot_product_attention(
-                        q_ch, k_ch, v_ch, scale=scale, mask=m_ch, force_fused=True
-                    )
-                else:
-                    out_ch = mx.fast.scaled_dot_product_attention(
-                        q_ch, k_ch, v_ch, scale=scale, mask=m_ch
-                    )
+                out_ch = _sdpa_prefill_maybe_qtiled(
+                    q_ch,
+                    k_ch,
+                    v_ch,
+                    scale=scale,
+                    mask=m_ch,
+                    force_fused_d256=force_fused_d256,
+                )
                 del k_ch, v_ch
                 mx.eval(out_ch)  # guard: allow-eval
                 out_chunks.append(out_ch)
