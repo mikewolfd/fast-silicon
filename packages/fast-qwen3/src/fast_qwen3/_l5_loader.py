@@ -275,6 +275,7 @@ def _build_l5_gated_delta_layer(
     la.dt_bias = norm_weights[f"{prefix}.dt_bias"].astype(mx.float32)  # guard: allow-fp32
     la.A_log = norm_weights[f"{prefix}.A_log"].astype(mx.float32)  # guard: allow-fp32
     la.norm = RMSNormGated(norm_weights[f"{prefix}.norm.weight"], eps=cfg.rms_norm_eps)
+    la.gdn_chunkwise_wy = "auto"
     n_l5 = int(f_qkv) + int(f_z) + int(f_b) + int(f_a) + int(f_out)
     return la, n_l5
 
@@ -775,6 +776,7 @@ def load_qwen3_model_with_l5_dir(
         nw = norm_weights.pop("model.norm.weight").astype(mx.float32)  # guard: allow-fp32
         model.norm.weight = (nw + 1.0 if norm_add_one else nw).astype(mx.bfloat16)
         _materialize_module(model.norm)
+        model._gdn_chunkwise_wy = "auto"
 
         model._cold_lm_head = None
         if (

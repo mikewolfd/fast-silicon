@@ -84,11 +84,16 @@ def test_qwen3_run_gdn_recurrence_chunkwise_wy_dispatch_and_guards_cpu(
     _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="int8_ef4")
     assert wy_calls == [] and delta_calls == [(128, "int8_ef4", False, "off")]
 
-    # 2. Explicit chunkwise_wy="on" and chunkwise_wy_gdn("on") unlock BOTH fp32 and int8_ef4
+    # 2. Explicit chunkwise_wy="on" and chunkwise_wy_gdn("on") unlock BOTH fp32 and int8_ef4,
+    #    and explicit chunkwise_wy kwarg overrides active chunkwise_wy_gdn(...) context in both directions.
     _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="fp32", chunkwise_wy="on")
     with chunkwise_wy_gdn("on"):
         _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="int8_ef4")
-    assert wy_calls == [(2, 128, "fp32"), (2, 128, "int8_ef4")]
+        _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="fp32", chunkwise_wy="off")
+    with chunkwise_wy_gdn("off"):
+        _run_gdn_recurrence(q, k, v, g, beta, None, state_mode="fp32", chunkwise_wy="on")
+    assert wy_calls == [(2, 128, "fp32"), (2, 128, "int8_ef4"), (2, 128, "fp32")]
+    assert native_calls == [128, 128]
 
     # 3. FAST_SILICON_GDN_WY=1 unlocks auto, while FAST_QWEN3_USE_GDN_METAL=0 UNCONDITIONALLY blocks
     #    ALL WY modes ("auto", "AUTO", "on", True, context) so autograd/VJP callers stay native.
@@ -230,7 +235,13 @@ def test_qwen3_gated_delta_layer_context_precedence_cpu(monkeypatch: pytest.Monk
             layer(x)  # context "on" overrides persistent "off"
         layer(x)  # persistent "off" resumes after context exit
 
-        assert seen_wy == ["on", "off", "auto", "on", "off"]
+        # Defensive fallback when layer is constructed via __new__ without gdn_chunkwise_wy attribute
+        delattr(layer, "gdn_chunkwise_wy")
+        layer(x)
+        with chunkwise_wy_gdn("on"):
+            layer(x)
+
+        assert seen_wy == ["on", "off", "auto", "on", "off", "auto", "on"]
     finally:
         mx.set_default_device(prev)
 

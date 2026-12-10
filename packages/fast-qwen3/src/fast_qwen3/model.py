@@ -2444,7 +2444,7 @@ class GatedDeltaLayer(nn.Module):
 
             state_mode = cache.state_mode if cache is not None else "fp32"
             ctx_wy = _GDN_CHUNKWISE_WY.get()
-            eff_wy_arg = ctx_wy if ctx_wy is not None else self.gdn_chunkwise_wy
+            eff_wy_arg = ctx_wy if ctx_wy is not None else getattr(self, "gdn_chunkwise_wy", "auto")
             y, new_rec = _run_gdn_recurrence(
                 q,
                 k,

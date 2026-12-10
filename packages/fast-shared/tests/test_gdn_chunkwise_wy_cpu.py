@@ -194,7 +194,7 @@ def test_resolve_gdn_chunkwise_wy_env_fail_closed_and_normalize_cpu(monkeypatch:
     assert gk.normalize_gdn_chunkwise_wy_mode("0") == "off"
     assert gk.normalize_gdn_chunkwise_wy_mode(True) is True
     assert gk.normalize_gdn_chunkwise_wy_mode(False) is False
-    for bad in ("bogus", "of", "flase", 123):
+    for bad in ("bogus", "of", "flase", "", "   ", 0, 1, 123, None):
         with pytest.raises(ValueError, match="chunkwise_wy"):
             gk.normalize_gdn_chunkwise_wy_mode(bad)  # type: ignore[arg-type]
 

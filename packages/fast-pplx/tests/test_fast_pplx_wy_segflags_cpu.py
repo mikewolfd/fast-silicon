@@ -302,13 +302,17 @@ def test_pplx_gated_delta_update_wy_dispatch_and_model_setter_cpu(monkeypatch: p
     monkeypatch.setattr(pplx_gpu, "_is_apple10_gdn_host", lambda: False)
 
     wy_calls: list[tuple[int, int, str, bool]] = []
+    wy_captured_gb: list[tuple[np.ndarray, np.ndarray]] = []
     staged_calls: list[int] = []
 
     def _spy_wy(q, k, v, g, beta, state=None, *, state_mode="fp32", use_kernel=True):
         wy_calls.append((int(q.shape[0]), int(q.shape[1]), str(state_mode), state is not None))
+        mx.eval(g, beta)
+        wy_captured_gb.append((np.asarray(g.astype(mx.float32)), np.asarray(beta.astype(mx.float32))))  # guard: allow-fp32
         b_s, t_l = int(q.shape[0]), int(q.shape[1])
         hv, dv, dk = int(v.shape[2]), int(v.shape[3]), int(q.shape[3])
-        y = mx.zeros((b_s, t_l, hv, dv), dtype=q.dtype)
+        # Return non-zero ones so post-zeroing of pad positions in gated_delta_update is verified directly!
+        y = mx.ones((b_s, t_l, hv, dv), dtype=q.dtype)
         if state_mode == "int8_blk32":
             return y, (mx.zeros((b_s, hv, dv, dk), dtype=mx.int8), mx.zeros((b_s, hv, dv, dk // 32), dtype=mx.bfloat16))
         st_dt = mx.bfloat16 if state_mode == "bf16" else mx.float32
@@ -331,16 +335,31 @@ def test_pplx_gated_delta_update_wy_dispatch_and_model_setter_cpu(monkeypatch: p
     b = mx.zeros((1, 128, 4), dtype=mx.float16)
     A_log = mx.zeros((4,), dtype=mx.float32)  # guard: allow-fp32
     dt_bias = mx.zeros((4,), dtype=mx.float32)  # guard: allow-fp32
-    seg = mx.ones((1, 128), dtype=mx.uint8)
+    seg_np = np.ones((1, 128), dtype=np.uint8)
+    seg_np[0, 0] = 2
+    seg_np[0, 40] = 2
+    seg_np[0, 10:15] = 0
+    seg_np[0, 120:] = 0
+    seg = mx.array(seg_np, dtype=mx.uint8)
 
     # 1. Default auto stays fail-closed on Apple9 -> routes to GdnDecodeShared
     gated_delta_update(q, k, v, a, b, A_log, dt_bias, seg_flags=seg)
     assert len(wy_calls) == 0 and len(staged_calls) == 1
 
-    # 2. Explicit chunkwise_wy="on" engages WY (with seg_flags, state=None -> has_state=False)
+    # 2. Explicit chunkwise_wy="on" engages WY (with seg_flags containing {0, 1, 2}, state=None -> has_state=False)
+    #    and directly verifies algebraic g/beta mapping + post-zeroing of pad outputs.
     y_on, s_on = gated_delta_update(q, k, v, a, b, A_log, dt_bias, seg_flags=seg, chunkwise_wy="on")
+    mx.eval(y_on, s_on)
     assert y_on.dtype == mx.float16 and isinstance(s_on, mx.array) and s_on.dtype == mx.float32
     assert wy_calls == [(1, 128, "fp32", False)]
+    y_on_np = np.asarray(y_on.astype(mx.float32))  # guard: allow-fp32
+    g_seen, beta_seen = wy_captured_gb[-1]
+    assert float(np.max(np.abs(y_on_np[seg_np == 0]))) == 0.0
+    assert float(np.min(y_on_np[seg_np != 0])) == 1.0
+    assert float(np.max(np.abs(g_seen[seg_np == 2]))) == 0.0
+    assert float(np.max(np.abs(g_seen[seg_np == 0] - 1.0))) == 0.0
+    assert float(np.max(np.abs(beta_seen[seg_np == 0]))) == 0.0
+    assert float(np.min(beta_seen[seg_np != 0])) > 0.4
 
     # 3. Legacy non-fp32 state (state_fp32=False) casts state_out cleanly to input dtype (FP16)
     _, s_fp16 = gated_delta_update(q, k, v, a, b, A_log, dt_bias, state_fp32=False, chunkwise_wy="on")
