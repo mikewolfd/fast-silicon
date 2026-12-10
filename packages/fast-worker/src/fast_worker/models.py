@@ -1516,6 +1516,7 @@ class NodeTelemetry:
     agx_util_pct: float = 0.0
     gpu_cltm_frac: float = 0.0
     external_contenders: int = 0
+    external_contender_summary: str | None = None
     external_flock_held: bool = False
     external_flock_holder: str | None = None
     active_jobs: int = 0
@@ -1547,6 +1548,7 @@ class NodeTelemetry:
             "agx_util_pct": float(self.agx_util_pct),
             "gpu_cltm_frac": float(self.gpu_cltm_frac),
             "external_contenders": int(self.external_contenders),
+            "external_contender_summary": self.external_contender_summary,
             "external_flock_held": bool(self.external_flock_held),
             "external_flock_holder": self.external_flock_holder,
             "active_jobs": int(self.active_jobs),
@@ -1651,6 +1653,11 @@ class NodeTelemetry:
         if raw_holder is not None and not isinstance(raw_holder, str):
             _raise_validation("external_flock_holder must be a string or None")
 
+        raw_contender_summary = _parse_optional_str(
+            data.get("external_contender_summary"),
+            "external_contender_summary",
+        )
+
         return cls(
             burden_state=burden_state,
             free_uma_gb=_parse_float(
@@ -1669,6 +1676,7 @@ class NodeTelemetry:
             agx_util_pct=agx_util_pct,
             gpu_cltm_frac=gpu_cltm_frac,
             external_contenders=contender_count,
+            external_contender_summary=raw_contender_summary,
             external_flock_held=external_flock_held,
             external_flock_holder=raw_holder,
             active_jobs=active_jobs,
@@ -1690,6 +1698,7 @@ class NodeConfig:
     min_free_swap_mb: float = 1024.0
     thermal_backpressure_level: str = "serious"
     cltm_clamp_threshold: float = 0.15
+    window_server_block_cpu_pct: float = 80.0
     legacy_gpu_lock_path: str | None = None
     evict_server_urls: list[str] = field(default_factory=list)
     max_log_mib: int = 50
@@ -1730,6 +1739,12 @@ class NodeConfig:
             or float(self.cltm_clamp_threshold) > 1.0
         ):
             _raise_validation("cltm_clamp_threshold must be in [0.0, 1.0]")
+        if (
+            not _is_real_number(self.window_server_block_cpu_pct)
+            or not math.isfinite(float(self.window_server_block_cpu_pct))
+            or float(self.window_server_block_cpu_pct) < 0.0
+        ):
+            _raise_validation("window_server_block_cpu_pct must be a finite number >= 0")
         if self.legacy_gpu_lock_path is not None and not isinstance(
             self.legacy_gpu_lock_path, str
         ):
@@ -1753,6 +1768,7 @@ class NodeConfig:
             "min_free_swap_mb": float(self.min_free_swap_mb),
             "thermal_backpressure_level": self.thermal_backpressure_level,
             "cltm_clamp_threshold": float(self.cltm_clamp_threshold),
+            "window_server_block_cpu_pct": float(self.window_server_block_cpu_pct),
             "legacy_gpu_lock_path": self.legacy_gpu_lock_path,
             "evict_server_urls": list(self.evict_server_urls),
             "max_log_mib": int(self.max_log_mib),
@@ -1783,6 +1799,11 @@ class NodeConfig:
             data.get("cltm_clamp_threshold", 0.15), "cltm_clamp_threshold"
         )
         assert cltm_clamp_threshold is not None
+        window_server_block_cpu_pct = _parse_float(
+            data.get("window_server_block_cpu_pct", 80.0),
+            "window_server_block_cpu_pct",
+        )
+        assert window_server_block_cpu_pct is not None
         evict_server_urls = _parse_list(
             data.get("evict_server_urls", []), "evict_server_urls"
         )
@@ -1796,6 +1817,7 @@ class NodeConfig:
             min_free_swap_mb=min_free_swap_mb,
             thermal_backpressure_level=raw_thermal,
             cltm_clamp_threshold=cltm_clamp_threshold,
+            window_server_block_cpu_pct=window_server_block_cpu_pct,
             legacy_gpu_lock_path=data.get("legacy_gpu_lock_path"),
             evict_server_urls=evict_server_urls,
             max_log_mib=max_log_mib,

@@ -123,6 +123,7 @@ class QuiescenceReport:
     agx_util_pct: float | None
     external_flock_held: bool
     reason: str
+    advisory_contenders: list[ContenderProcess] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -130,6 +131,7 @@ class QuiescenceReport:
             "contender_count": self.contender_count,
             "categories": list(self.categories),
             "contenders": [c.to_dict() for c in self.contenders],
+            "advisory_contenders": [c.to_dict() for c in self.advisory_contenders],
             "agx_util_pct": self.agx_util_pct,
             "external_flock_held": self.external_flock_held,
             "reason": self.reason,
@@ -139,6 +141,7 @@ class QuiescenceReport:
     def from_dict(cls, data: dict[str, Any]) -> QuiescenceReport:
         agx_raw = data.get("agx_util_pct")
         contenders_raw = data.get("contenders") or []
+        advisory_raw = data.get("advisory_contenders") or []
         return cls(
             quiescent=bool(data.get("quiescent", False)),
             contender_count=int(data.get("contender_count", len(contenders_raw))),
@@ -146,6 +149,10 @@ class QuiescenceReport:
             contenders=[
                 c if isinstance(c, ContenderProcess) else ContenderProcess.from_dict(c)
                 for c in contenders_raw
+            ],
+            advisory_contenders=[
+                c if isinstance(c, ContenderProcess) else ContenderProcess.from_dict(c)
+                for c in advisory_raw
             ],
             agx_util_pct=None if agx_raw is None else float(agx_raw),
             external_flock_held=bool(data.get("external_flock_held", False)),
@@ -165,6 +172,7 @@ class BurdenThresholds:
     cltm_clamp_threshold: float = 0.15
     agx_external_util_threshold_pct: float = 5.0
     strict_max_swap_delta_mib: float = 0.0
+    window_server_block_cpu_pct: float = 80.0
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -182,6 +190,9 @@ class BurdenThresholds:
                 data.get("agx_external_util_threshold_pct", 5.0)
             ),
             strict_max_swap_delta_mib=float(data.get("strict_max_swap_delta_mib", 0.0)),
+            window_server_block_cpu_pct=float(
+                data.get("window_server_block_cpu_pct", 80.0)
+            ),
         )
 
 
@@ -450,6 +461,7 @@ def scan_quiescence(
     agx_device_util_pct: float | None = None,
     active_gpu_jobs: int = 0,
     agx_external_util_threshold_pct: float = 5.0,
+    window_server_block_cpu_pct: float = 80.0,
     legacy_lock_path: str | os.PathLike[str] | None = None,
     legacy_lock_held_by_self: bool = False,
     external_flock_held: bool | None = None,
@@ -490,6 +502,7 @@ def scan_quiescence(
                 direct_ignore.add(ppid)
 
     contenders: list[ContenderProcess] = []
+    advisory_contenders: list[ContenderProcess] = []
     for proc in proc_list:
         if proc.pid in direct_ignore:
             continue
@@ -501,16 +514,25 @@ def scan_quiescence(
             continue
         category = classify_contender_process(proc)
         if category is not None:
-            contenders.append(
-                ContenderProcess(
-                    pid=proc.pid,
-                    ppid=proc.ppid,
-                    pgid=proc.pgid,
-                    cpu_pct=round(float(proc.cpu_pct), 2),
-                    category=category,
-                    command=proc.command[:120],
-                )
+            entry = ContenderProcess(
+                pid=proc.pid,
+                ppid=proc.ppid,
+                pgid=proc.pgid,
+                cpu_pct=round(float(proc.cpu_pct), 2),
+                category=category,
+                command=proc.command[:120],
             )
+            # Routine macOS desktop WindowServer compositing (15-79% of a single core
+            # while AGX GPU utilization stays < 5%) is recorded as advisory rather than
+            # blocking strict benchmarks; heavy WindowServer (>= window_server_block_cpu_pct)
+            # or active external AGX utilization still blocks strict admission.
+            if (
+                category == "window_server"
+                and float(proc.cpu_pct) < float(window_server_block_cpu_pct)
+            ):
+                advisory_contenders.append(entry)
+            else:
+                contenders.append(entry)
 
     ext_flock = (
         bool(external_flock_held)
@@ -543,6 +565,7 @@ def scan_quiescence(
         agx_util_pct=agx_device_util_pct,
         external_flock_held=ext_flock,
         reason=reason,
+        advisory_contenders=advisory_contenders,
     )
 
 

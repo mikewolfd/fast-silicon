@@ -1502,6 +1502,7 @@ class WorkerAgent:
             swap_delta_halt_mib=cfg.swap_delta_halt_mib,
             thermal_backpressure_level=cfg.thermal_backpressure_level,
             cltm_clamp_threshold=cfg.cltm_clamp_threshold,
+            window_server_block_cpu_pct=cfg.window_server_block_cpu_pct,
         )
 
     def _snapshot_managed_state(
@@ -1601,12 +1602,15 @@ class WorkerAgent:
         self_holds_lock: bool,
         external_flock: bool,
     ) -> QuiescenceReport:
+        with self._state_lock:
+            ws_block_cpu = float(self._node_config.window_server_block_cpu_pct)
         scan_kwargs: dict[str, Any] = {
             "probe": self._probe,
             "managed_pgids": managed_pgids,
             "managed_pids": managed_pids,
             "agx_device_util_pct": sample.agx_device_util_pct,
             "active_gpu_jobs": active_gpu_jobs,
+            "window_server_block_cpu_pct": ws_block_cpu,
             "legacy_lock_path": lock_path,
             "legacy_lock_held_by_self": self_holds_lock,
             "external_flock_held": external_flock,
@@ -1764,6 +1768,16 @@ class WorkerAgent:
             except (TypeError, ValueError):
                 swap_free_mib = None
 
+        ext_contender_summary: str | None = None
+        if assessment.quiescence.contenders:
+            parts = [
+                f"{c.category}(pid={c.pid},{c.cpu_pct:.0f}%)"
+                for c in assessment.quiescence.contenders[:4]
+            ]
+            if len(assessment.quiescence.contenders) > 4:
+                parts.append(f"+{len(assessment.quiescence.contenders) - 4}")
+            ext_contender_summary = ",".join(parts)
+
         return NodeTelemetry(
             burden_state=state_val,
             free_uma_gb=sample.free_uma_gb,
@@ -1783,6 +1797,7 @@ class WorkerAgent:
                 else 0.0
             ),
             external_contenders=int(assessment.quiescence.contender_count),
+            external_contender_summary=ext_contender_summary,
             external_flock_held=ext_flock_held,
             external_flock_holder=ext_flock_holder,
             active_jobs=int(snap["active_jobs"]),

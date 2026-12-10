@@ -74,6 +74,7 @@ _UPDATABLE_NODE_FIELDS: frozenset[str] = frozenset(
         "min_free_swap_mb",
         "thermal_backpressure_level",
         "cltm_clamp_threshold",
+        "window_server_block_cpu_pct",
         "legacy_gpu_lock_path",
         "evict_server_urls",
         "max_log_mib",

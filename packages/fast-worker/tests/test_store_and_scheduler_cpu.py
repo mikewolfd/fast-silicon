@@ -4143,6 +4143,120 @@ def test_review_p1_store_concurrent_dedupe_migration_gc_toctou_and_p2_fixes(
         store.close()
 
 
+def test_fs_gxd3_contender_summary_and_promoted_strict_settling_anti_leapfrog(
+    tmp_path: Path,
+) -> None:
+    """fs-gxd3: contender summary surfaces in admission reasons and promoted strict bench avoids settle leapfrog."""
+    policy = BoPFAgedSJFPolicy()
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+
+    # 1. NodeTelemetry.external_contender_summary round-trips and appears in strict rejection reason.
+    tel_contended = NodeTelemetry(
+        burden_state=BurdenState.CONTENDED_EXTERNAL,
+        free_uma_gb=32.0,
+        external_contenders=1,
+        external_contender_summary="browser(pid=4321,28%)",
+    )
+    assert (
+        NodeTelemetry.from_dict(tel_contended.to_dict()).external_contender_summary
+        == "browser(pid=4321,28%)"
+    )
+    node_contended = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=tel_contended,
+    )
+    strict_job = JobRecord(
+        job_id="bench-promoted",
+        spec=JobSpec.from_profile(
+            Profile.BENCH,
+            ["python", "bench.py"],
+            est_sec=240.0,
+            mem_gb=8.0,
+            max_wait_sec=1800.0,
+        ),
+        state=JobState.QUEUED,
+        created_at=100.0,
+        enqueued_at=100.0,
+    )
+    dec_contended = policy.can_node_admit(node_contended, q_gpu, strict_job, [])
+    assert dec_contended.admitted is False
+    assert dec_contended.reason == "strict_external_contenders(browser(pid=4321,28%))"
+
+    # 2. Promoted strict bench waiting on brief post-job swap settle (<= swap_delta_halt_mib)
+    # holds equal-priority gpu_decode from leapfrogging and re-heating the GPU.
+    gpu_job = JobRecord(
+        job_id="gpu-cutter",
+        spec=JobSpec.from_profile(
+            Profile.GPU,
+            ["python", "decode.py"],
+            est_sec=60.0,
+            mem_gb=6.0,
+        ),
+        state=JobState.QUEUED,
+        created_at=200.0,
+        enqueued_at=200.0,
+    )
+    node_settling = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.IDLE,
+            free_uma_gb=32.0,
+            swap_delta_10s_mib=2.5,
+            agx_util_pct=0.5,
+            external_contenders=0,
+        ),
+    )
+    sel_settle = policy.select_next_job(
+        node_settling,
+        {"gpu": q_gpu},
+        [strict_job, gpu_job],
+        active_jobs_on_node=[],
+        all_active_jobs=[],
+        now=2500.0,  # bench-promoted waited 2400s > max_wait_sec=1800s
+    )
+    assert sel_settle.selected_job is None
+    assert sel_settle.needs_strict_drain is False
+    assert sel_settle.reason.startswith("strict_settling:strict_swap_delta(")
+
+    # Once swap_delta settles to 0.0, bench-promoted is immediately claimed first.
+    node_settled = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.IDLE,
+            free_uma_gb=32.0,
+            swap_delta_10s_mib=0.0,
+            agx_util_pct=0.5,
+            external_contenders=0,
+        ),
+    )
+    sel_ready = policy.select_next_job(
+        node_settled,
+        {"gpu": q_gpu},
+        [strict_job, gpu_job],
+        active_jobs_on_node=[],
+        all_active_jobs=[],
+        now=2510.0,
+    )
+    assert sel_ready.selected_job is not None
+    assert sel_ready.selected_job.job_id == "bench-promoted"
+
+    # 3. NodeConfig.window_server_block_cpu_pct persists through StateStore.update_node_config.
+    store = StateStore(tmp_path / "gxd3.db")
+    try:
+        store.register_node("m4-pro", _m4_pro_caps(), now=10.0)
+        updated = store.update_node_config(
+            "m4-pro", {"window_server_block_cpu_pct": 25.0}
+        )
+        assert updated.config.window_server_block_cpu_pct == 25.0
+        assert store.get_node("m4-pro").config.window_server_block_cpu_pct == 25.0
+    finally:
+        store.close()
+
+
+
 
 
 

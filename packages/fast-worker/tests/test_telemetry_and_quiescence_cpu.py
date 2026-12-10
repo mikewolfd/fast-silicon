@@ -1705,3 +1705,81 @@ def test_eviction_503_retry_state_check_and_evict_all() -> None:
         assert results[1].ok is False
         assert results[1].state == "LOADED"
         assert results[1].reason == "eviction_incomplete"
+
+
+def test_window_server_desktop_threshold_and_agx_guard_fs_gxd3() -> None:
+    """fs-gxd3: routine desktop WindowServer (<80% CPU, idle AGX) is advisory, not a strict-bench blocker."""
+    ws_desktop = ProcessInfo(
+        pid=394,
+        ppid=1,
+        pgid=394,
+        cpu_pct=42.5,
+        rss_mib=180.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon",
+    )
+    ws_heavy = ProcessInfo(
+        pid=394,
+        ppid=1,
+        pgid=394,
+        cpu_pct=85.0,
+        rss_mib=220.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon",
+    )
+
+    # 1. Routine desktop WindowServer (42.5% CPU, AGX 0.5% idle) -> quiescent=True, advisory only.
+    rep_desktop = scan_quiescence(
+        processes=[ws_desktop],
+        exclude_self=False,
+        agx_device_util_pct=0.5,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_desktop.quiescent is True
+    assert rep_desktop.contender_count == 0
+    assert rep_desktop.contenders == []
+    assert len(rep_desktop.advisory_contenders) == 1
+    assert rep_desktop.advisory_contenders[0].category == "window_server"
+    assert QuiescenceReport.from_dict(rep_desktop.to_dict()) == rep_desktop
+
+    # 2. Routine desktop WindowServer WITH active external AGX (>= 5%) STILL blocks via AGX guard.
+    rep_agx = scan_quiescence(
+        processes=[ws_desktop],
+        exclude_self=False,
+        agx_device_util_pct=12.0,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_agx.quiescent is False
+    assert "external_agx_util:12.0%" in rep_agx.reason
+
+    # 3. Heavy WindowServer (>= 80% default) STILL blocks as window_server contender.
+    rep_heavy = scan_quiescence(
+        processes=[ws_heavy],
+        exclude_self=False,
+        agx_device_util_pct=0.5,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_heavy.quiescent is False
+    assert rep_heavy.contender_count == 1
+    assert rep_heavy.categories == ["window_server"]
+    assert rep_heavy.advisory_contenders == []
+
+    # 4. Operator can opt into stricter WindowServer blocking (e.g. headless Mac at 15%).
+    rep_strict = scan_quiescence(
+        processes=[ws_desktop],
+        exclude_self=False,
+        agx_device_util_pct=0.5,
+        active_gpu_jobs=0,
+        window_server_block_cpu_pct=15.0,
+        external_flock_held=False,
+    )
+    assert rep_strict.quiescent is False
+    assert rep_strict.contender_count == 1
+    assert rep_strict.categories == ["window_server"]
+
+    th = BurdenThresholds(window_server_block_cpu_pct=55.0)
+    assert BurdenThresholds.from_dict(th.to_dict()).window_server_block_cpu_pct == 55.0
+

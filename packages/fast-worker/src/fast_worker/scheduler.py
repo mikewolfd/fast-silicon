@@ -521,6 +521,11 @@ class BoPFAgedSJFPolicy:
 
         if is_strict:
             if tel.burden_state == BurdenState.CONTENDED_EXTERNAL or ext_contenders > 0:
+                summary = getattr(tel, "external_contender_summary", None)
+                if isinstance(summary, str) and summary.strip():
+                    return AdmissionDecision(
+                        False, f"strict_external_contenders({summary.strip()})"
+                    )
                 return AdmissionDecision(False, "strict_external_contenders")
             if swap_delta > 0.0:
                 return AdmissionDecision(
@@ -838,6 +843,12 @@ class BoPFAgedSJFPolicy:
 
         admissible: list[tuple[JobScore, JobRecord]] = []
         strict_drain: list[tuple[JobScore, JobRecord]] = []
+        strict_settling: list[tuple[JobScore, JobRecord, str]] = []
+        swap_delta_now = (
+            float(node.telemetry.swap_delta_10s_mib)
+            if node.telemetry.swap_delta_10s_mib is not None
+            else 0.0
+        )
 
         for job in queued_jobs:
             if job.state != JobState.QUEUED:
@@ -852,6 +863,21 @@ class BoPFAgedSJFPolicy:
                 admissible.append((self.score_job(job, queue, now), job))
             elif decision.needs_strict_drain:
                 strict_drain.append((self.score_job(job, queue, now), job))
+            elif (
+                not active_jobs_on_node
+                and (
+                    job.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+                    or job.quiesce == QuiesceMode.STRICT
+                )
+                and (
+                    decision.reason.startswith("strict_agx_busy(")
+                    or (
+                        decision.reason.startswith("strict_swap_delta(")
+                        and swap_delta_now <= float(node.config.swap_delta_halt_mib)
+                    )
+                )
+            ):
+                strict_settling.append((self.score_job(job, queue, now), job, decision.reason))
 
         admissible.sort(key=lambda pair: pair[0].sort_key)
         strict_drain.sort(key=lambda pair: pair[0].sort_key)
@@ -870,6 +896,27 @@ class BoPFAgedSJFPolicy:
                     needs_strict_drain=True,
                     reserved_job=top_strict_job,
                     reason="strict_needs_drain",
+                )
+
+        # When the node is idle and a promoted or strictly higher-urgency strict job is
+        # waiting only on brief post-job GPU/swap settle (zero external contenders/flock),
+        # pause equal/lower-urgency admissions rather than letting non-strict jobs leapfrog it.
+        if strict_settling:
+            strict_settling.sort(key=lambda triple: triple[0].sort_key)
+            top_settle_score, _top_settle_job, top_settle_reason = strict_settling[0]
+            if not admissible or (
+                (
+                    top_settle_score.starvation_promoted
+                    and top_settle_score.effective_priority <= admissible[0][0].effective_priority
+                )
+                or top_settle_score.effective_priority < admissible[0][0].effective_priority
+            ):
+                return SelectionResult(
+                    selected_job=None,
+                    score=top_settle_score,
+                    needs_strict_drain=False,
+                    reserved_job=None,
+                    reason=f"strict_settling:{top_settle_reason}",
                 )
 
         if not admissible:
