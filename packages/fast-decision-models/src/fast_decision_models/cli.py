@@ -512,6 +512,7 @@ def _cmd_refit(args: argparse.Namespace) -> int:
     coverage = getattr(args, "coverage", None)
     target_error = getattr(args, "target_error", None)
     delta = getattr(args, "delta", 0.05)
+    multiple_testing = getattr(args, "multiple_testing", "bonferroni")
     if coverage is not None and target_error is not None:
         raise ValueError("Pass either --coverage or --target-error, not both.")
     if coverage is not None and (not math.isfinite(coverage) or not (0.0 < coverage <= 1.0)):
@@ -705,7 +706,12 @@ def _cmd_refit(args: argparse.Namespace) -> int:
         conformal_info = None
         if target_error is not None:
             margin, conformal_info = fit_conformal_margin(
-                leads, correct_flags, target_error=target_error, delta=delta, noise_band=band,
+                leads,
+                correct_flags,
+                target_error=target_error,
+                delta=delta,
+                noise_band=band,
+                multiple_testing=multiple_testing,
             )
         else:
             margin = confidence_margin_for_coverage(leads, coverage if coverage is not None else 0.68, noise_band=band)
@@ -750,7 +756,12 @@ def _cmd_refit(args: argparse.Namespace) -> int:
         conformal_info = None
         if target_error is not None:
             margin, conformal_info = fit_conformal_margin(
-                distances, correct_flags, target_error=target_error, delta=delta, noise_band=band,
+                distances,
+                correct_flags,
+                target_error=target_error,
+                delta=delta,
+                noise_band=band,
+                multiple_testing=multiple_testing,
             )
         else:
             margin = confidence_margin_for_coverage(distances, coverage if coverage is not None else 0.75, noise_band=band)
@@ -1174,8 +1185,14 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--from-probs", action="store_true", help="Treat scores field as probabilities instead of logits for --backend kev")
     rt.add_argument("--noise-band", type=float, default=None, help="Override cross-setup noise band floor")
     rt.add_argument("--coverage", type=float, default=None, help="Target answered fraction on fit split")
-    rt.add_argument("--target-error", type=float, default=None, help="Conformal binomial upper-bound target error")
+    rt.add_argument("--target-error", type=float, default=None, help="Conformal PAC upper-bound target error")
     rt.add_argument("--delta", type=float, default=0.05, help="Failure probability delta for --target-error")
+    rt.add_argument(
+        "--multiple-testing",
+        choices=("bonferroni", "dkw", "legacy_unadjusted"),
+        default="bonferroni",
+        help="Multiple-testing PAC control for --target-error (default: bonferroni; dkw uses Massart-DKW ratio UCB)",
+    )
     rt.set_defaults(func=_cmd_refit)
 
     bn = sub.add_parser("bench", help="Benchmark ANE, Hetero, and/or MLX throughput on synthetic typed queries")

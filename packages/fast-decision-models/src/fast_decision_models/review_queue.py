@@ -18,7 +18,7 @@ import json
 import math
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -1194,18 +1194,24 @@ def calibrate_review_conformal_margin(
     target_error: float = 0.10,
     delta: float = 0.05,
     noise_band: float = 0.0,
+    multiple_testing: Literal["bonferroni", "dkw", "rcps_grid", "legacy_unadjusted"] = "bonferroni",
+    grid_cutoffs: Sequence[float] | None = None,
+    rcps_ucb_method: Literal["clopper_pearson", "hoeffding_kl"] = "clopper_pearson",
 ) -> tuple[float, dict[str, Any]]:
-    """Calibrate Clopper-Pearson safe-accept margin via `fast_decision_models.calibration.fit_conformal_margin`."""
+    """Calibrate PAC-valid safe-accept margin via `fast_decision_models.calibration.fit_conformal_margin`."""
     dist_vals = [
-        float(item.conformal_distance) if isinstance(item, ReviewQueueDecision) else float(item)
+        item.conformal_distance if isinstance(item, ReviewQueueDecision) else item
         for item in distances
     ]
     return fit_conformal_margin(
         dist_vals,
-        [bool(ok) for ok in is_correct],
+        is_correct,
         target_error=target_error,
         delta=delta,
         noise_band=noise_band,
+        multiple_testing=multiple_testing,
+        grid_cutoffs=grid_cutoffs,
+        rcps_ucb_method=rcps_ucb_method,
     )
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import replace
 import inspect
 import io
@@ -15,7 +16,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Iterator, Literal, Mapping, Sequence
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -1007,6 +1008,7 @@ class AutoOCRPipeline:
         vision_ocr: Any | None = None,
         ovis_engine: Any | None = None,
         draft_k: int = 4,
+        cross_page_suffix: bool = True,
         languages: tuple[str, ...] = ("en-US",),
         max_tokens: int = 8192,
         loop_breaker: bool = False,
@@ -1071,6 +1073,8 @@ class AutoOCRPipeline:
         self.vocab_size: int | None = vocab_size
         self.vit_quant_bits: int | None = vit_quant_bits
         self.draft_k: int = max(1, int(draft_k))
+        self.cross_page_suffix: bool = bool(cross_page_suffix)
+        self._active_pdf_doc_scope: bool = False
         self.languages: tuple[str, ...] = tuple(languages)
         self.max_tokens: int = max(1, int(max_tokens))
         self.loop_breaker: bool = bool(loop_breaker)
@@ -1407,6 +1411,7 @@ class AutoOCRPipeline:
                 "vocab_size": self.vocab_size,
                 "vit_quant_bits": self.vit_quant_bits,
                 "draft_k": self.draft_k,
+                "cross_page_suffix": self.cross_page_suffix,
                 "max_tokens": self.max_tokens,
                 "loop_breaker": self.loop_breaker,
                 "auto_loop_recover": self.auto_loop_recover,
@@ -1433,7 +1438,36 @@ class AutoOCRPipeline:
             else:
                 filtered = {k: v for k, v in candidates.items() if v is not None}
             self._ovis = FastOvisOCREngine(**filtered)
+            if getattr(self, "_active_pdf_doc_scope", False) and self.cross_page_suffix:
+                begin_fn = getattr(self._ovis, "begin_document", None)
+                if callable(begin_fn):
+                    begin_fn(reset=True)
         return self._ovis
+
+    @contextmanager
+    def _ovis_document_suffix_scope(self) -> Iterator[None]:
+        """Per-PDF document suffix-tree scope (zero eager VLM load; always resets on PDF exit)."""
+        if not getattr(self, "cross_page_suffix", True):
+            yield
+            return
+        if getattr(self, "_active_pdf_doc_scope", False):
+            yield
+            return
+        self._active_pdf_doc_scope = True
+        ovis = getattr(self, "_ovis", None)
+        if ovis is not None:
+            begin_fn = getattr(ovis, "begin_document", None)
+            if callable(begin_fn):
+                begin_fn(reset=True)
+        try:
+            yield
+        finally:
+            self._active_pdf_doc_scope = False
+            ovis_end = getattr(self, "_ovis", None)
+            if ovis_end is not None:
+                reset_fn = getattr(ovis_end, "reset_document_suffix_tree", None)
+                if callable(reset_fn):
+                    reset_fn()
 
     def _maybe_deskew_source(
         self,
@@ -1634,6 +1668,7 @@ class AutoOCRPipeline:
                 "deskew": self.deskew if deskew_override is None else bool(deskew_override),
                 "speculative": self.speculative,
                 "draft_k": self.draft_k,
+                "cross_page_suffix": self.cross_page_suffix,
                 "max_tokens": self.max_tokens,
                 "strip_headers_footers": self.strip_headers_footers,
                 "normalize_faded_scans": self.normalize_faded_scans,
@@ -3034,6 +3069,37 @@ class AutoOCRPipeline:
         tmode = table_mode or self.table_mode
         check_native = (self.backend == "auto") if use_native_text is None else bool(use_native_text)
         eff_detect_packets = self.detect_packets if detect_packets is None else bool(detect_packets)
+
+        with self._ovis_document_suffix_scope():
+            return self._ocr_pdf_scoped(
+                pdf_path,
+                dpi=dpi,
+                triage_dpi=triage_dpi,
+                page_indices=page_indices,
+                output_format=fmt,
+                table_mode=tmode,
+                batch_size=batch_size,
+                check_native=check_native,
+                max_pixels=max_pixels,
+                eff_detect_packets=eff_detect_packets,
+            )
+
+    def _ocr_pdf_scoped(
+        self,
+        pdf_path: str | Path,
+        *,
+        dpi: int,
+        triage_dpi: int | None,
+        page_indices: Sequence[int] | None,
+        output_format: OutputFormat,
+        table_mode: MarkdownTableMode,
+        batch_size: int,
+        check_native: bool,
+        max_pixels: int | None,
+        eff_detect_packets: bool,
+    ) -> list[OCRResult]:
+        fmt = output_format
+        tmode = table_mode
 
         if check_native:
             t0 = time.perf_counter()

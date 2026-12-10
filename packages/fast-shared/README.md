@@ -59,6 +59,7 @@ mem = read_process_rusage_v6(os.getpid())  # Physical + Neural Engine footprint
 | `fast_shared.embeddings` | `MappedEmbedding`, `truncate_and_normalize`, `tile_aligned_slices`, `set_mlx_cache_limit` |
 | `fast_shared.parquet_pipeline` | `embed_parquet`, `CorpusBackfillConfig`, `plan_header_anchored_windows` |
 | `fast_shared.grammar` / `pipeline_llm` / `extractconf` | `GrammarHelper`, `gather_topk_stats_mlx`, `try_sample_topk_row`, `detect_catastrophic_token_loop`, `extract_parquet`, `run_deferred_retries`, `normalize_extraction_telemetry`, `ExtractConfCalibrator` |
+| `fast_shared.croq` | `calibrate_split_crc`, `calibrate_scrc_pac`, `calibrate_scrc_pac_dkw`, `calibrate_scrc_i_dkw`, `build_fit_candidate_thresholds`, `SelectiveRiskCalibration`, `clopper_pearson_ucb`, `hoeffding_kl_ucb` |
 | `fast_shared.self_consistency` | `generate_self_consistent`, `select_majority_answer`, `select_majority_json`, `extract_choice_letter`, `canonical_json_key` |
 | `fast_shared.server` | `ManagedHTTPServer`, `UnifiedOpenAIServer`, `ChatMicroBatcher` (forwards `reasoning`, `thinking_budget_tokens`, `answer_max_tokens`) |
 | `fast_shared.coreai_pipeline` / `parallel_coreml` | `build_coreai_opt_config`, `compile_buckets_parallel`, `inspect_coreml_bundle_placement` |

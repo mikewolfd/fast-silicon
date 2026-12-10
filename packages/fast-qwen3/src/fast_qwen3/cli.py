@@ -54,16 +54,25 @@ def _add_prefix_disk_args(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Pin session prefixes for 1st-turn L2 SSD persistence",
     )
+    p.add_argument(
+        "--prefix-disk-snapshot-codec",
+        default="auto",
+        choices=("auto", "statetier_vint8", "none"),
+        help="Resting .pfxs GDN snapshot compression codec (auto->none lossless, opt-in statetier_vint8, none)",
+    )
 
 
 def _format_prefix_disk_status(args: argparse.Namespace) -> str:
     if not getattr(args, "prefix_disk_dir", None):
         return "off"
+    snap_codec = str(getattr(args, "prefix_disk_snapshot_codec", "auto"))
+    codec_part = "" if snap_codec == "auto" else f",snapshot_codec={snap_codec}"
     return (
         f"on(budget_mb={int(getattr(args, 'prefix_disk_budget_mb', 2048))},"
         f"min_tokens={int(getattr(args, 'prefix_disk_min_tokens', 2048))},"
         f"admission_min_hits={int(getattr(args, 'prefix_disk_admission_min_hits', 2))},"
-        f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))})"
+        f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))}"
+        f"{codec_part})"
     )
 
 
@@ -135,6 +144,7 @@ def _engine_kwargs(args: argparse.Namespace) -> dict[str, object]:
         kw["prefix_disk_min_tokens"] = int(getattr(args, "prefix_disk_min_tokens", 2048))
         kw["prefix_disk_admission_min_hits"] = int(getattr(args, "prefix_disk_admission_min_hits", 2))
         kw["prefix_disk_pin_sessions"] = bool(getattr(args, "prefix_disk_pin_sessions", False))
+        kw["prefix_disk_snapshot_codec"] = str(getattr(args, "prefix_disk_snapshot_codec", "auto"))
     return kw
 
 

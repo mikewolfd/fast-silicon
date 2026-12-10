@@ -418,6 +418,7 @@ class FastQwen3Engine:
         prefix_disk_pin_sessions: bool = False,
         prefix_disk_snapshot_stride: int = 2,
         prefix_disk_snapshot_precision: str = "fp32",
+        prefix_disk_snapshot_codec: str = "auto",
         session_drafter_max_bytes: int = 4 * 1024 * 1024,
         max_drafter_sessions: int = 8,
         kv_i8: bool | str = "auto",
@@ -494,6 +495,11 @@ class FastQwen3Engine:
                 "expected 'fp32' or 'int8_ef4'"
             )
         self.prefix_disk_snapshot_precision: str = snap_prec_norm
+        from fast_shared.prefix_disk import resolve_snapshot_codec
+
+        snap_codec_norm = str(prefix_disk_snapshot_codec).strip().lower()
+        resolve_snapshot_codec(snap_codec_norm)
+        self.prefix_disk_snapshot_codec: str = snap_codec_norm
         self.prefix_disk_store: Any | None = None
         if prefix_disk_dir is not None and tree_budget > 0:
             from fast_shared.prefix_disk import PrefixDiskStore
@@ -504,6 +510,7 @@ class FastQwen3Engine:
                 min_disk_tokens=int(prefix_disk_min_tokens),
                 admission_min_hits=int(prefix_disk_admission_min_hits),
                 pin_session=bool(prefix_disk_pin_sessions),
+                snapshot_codec=self.prefix_disk_snapshot_codec,
             )
         self.prefix_tree: PrefixTree | None = (
             PrefixTree(
@@ -2260,7 +2267,12 @@ class FastQwen3Engine:
             # Standard 1-step (or multi-FF-token) advance
             if len(pending_tokens) == 1:
                 step_arr = mx.array([pending_tokens], dtype=mx.int32)
-                sh = self.model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
+                sh = self.model.forward_hidden(
+                    step_arr,
+                    cache,
+                    rope_offset_delta=rope_offset_delta,
+                    exact_order=(True if (use_spec and use_exact_b1) else None),
+                )
                 last_h = sh[:, -1:, :]
             elif allow_ff_jump:
                 # Opt-in fast FF jump: single native pass across pure `compute_ff_tokens()` span,

@@ -212,6 +212,11 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
         help="Speculative decoding strategy for Qwen3.5 VLM",
     )
     p.add_argument("--draft-k", type=int, default=4, help="Maximum speculative draft lookahead tokens (default: 4)")
+    p.add_argument(
+        "--no-cross-page-suffix",
+        action="store_true",
+        help="Disable per-PDF bounded cross-page SessionSuffixTree speculative drafting (fs-xg7a)",
+    )
     p.add_argument("--max-tokens", type=int, default=8192, help="Maximum generated tokens per page for VLM backend")
     p.add_argument("--vocab-size", type=int, default=None, help="Optional pruned output vocab size for VLM")
     p.add_argument(
@@ -367,6 +372,7 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
         ),
         low_confidence_escape=(True if bool(getattr(args, "low_confidence_escape", False)) else None),
         draft_k=int(args.draft_k),
+        cross_page_suffix=not bool(getattr(args, "no_cross_page_suffix", False)),
         max_tokens=int(args.max_tokens),
         strip_headers_footers=not bool(getattr(args, "no_strip_headers_footers", False)),
         detect_packets=bool(getattr(args, "detect_packets", False)),

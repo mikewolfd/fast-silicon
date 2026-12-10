@@ -403,6 +403,13 @@ def test_cli_explicit_flags_and_thinking_forwarding(
     assert eng2.init_kwargs["load_mtp"] is False
     assert eng2.init_kwargs["gdn_state_mode"] == "int8_blk32"
     assert eng2.init_kwargs["ple_mmap"] == "off"
+    assert "ple_nocache" not in eng2.init_kwargs
+
+    # Verify explicit --ple-nocache and --gdn-chunkwise-wy forwarding when non-default.
+    rc_nc = cli_module.main(["generate", "hi", "--ple-nocache", "on", "--gdn-chunkwise-wy", "on"])
+    assert rc_nc == 0
+    assert _SpyEngine.instances[-1].init_kwargs["ple_nocache"] == "on"
+    assert _SpyEngine.instances[-1].init_kwargs["gdn_chunkwise_wy"] == "on"
     msgs_sent2, kw2 = eng2.chat_calls[0]
     assert msgs_sent2 == messages
     assert kw2["enable_thinking"] is True

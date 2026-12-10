@@ -1145,3 +1145,41 @@ def test_engine_b1_speculative_grammar_zero_clone_verify_and_suffix_parity(
         assert len(rb_only_spies) >= 1 and sum(s.rollback_calls for s in rb_only_spies) >= 1
     finally:
         eng.close()
+
+
+def test_b1_dense_k0_steps_preserve_exact_gdn_order_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirm `B=1` dense speculative `k0` (`T=1`) steps pass `exact_order=True` while `speculative=False` keeps `None`."""
+    tok = _make_byte_tokenizer(tmp_path)
+    cfg = _make_hybrid_cfg(vocab_size=tok.vocab_size, hidden_size=128, intermediate_size=256, head_dim=64, tie=True)
+    model = FastQwen3Model(cfg, _make_synthetic_weights(cfg, seed=53))
+    eng = FastQwen3Engine(model=model, tokenizer=tok, mtp_drafter=None, warmup=False, prefix_cache_mb=0)
+    seen_t1_exact: list[bool | None] = []
+    orig_fh = model.forward_hidden
+
+    def _spy_fh(tokens: mx.array, cache: Any, *args: Any, **kwargs: Any) -> mx.array:
+        if int(tokens.shape[1]) == 1:
+            seen_t1_exact.append(kwargs.get("exact_order", None))
+        return orig_fh(tokens, cache, *args, **kwargs)
+
+    monkeypatch.setattr(model, "forward_hidden", _spy_fh)
+    try:
+        # 1. Speculative=False: T=1 decode must preserve exact_order=None (fs-viwu min_t=2 M4 Pro throughput)
+        _ = eng.generate_batch(["abcdefghij"], max_tokens=5, temperature=0.0, speculative=False)
+        assert seen_t1_exact and all(v is None for v in seen_t1_exact)
+
+        # 2. Speculative=True with cold non-repeating prompt (k0 steps): T=1 steps must pass exact_order=True
+        #    so MLX 0.32.4 M4 Pro never mixes BF16-g mx.fast.gated_delta_update with FP32-g verify steps.
+        seen_t1_exact.clear()
+        _ = eng.generate_batch(
+            ["qwertyuiopasdfghjklzxcvbnm"],
+            max_tokens=6,
+            temperature=0.0,
+            speculative=True,
+            session_drafter=SessionSuffixTree(adaptive_gate=True),
+        )
+        assert seen_t1_exact and all(v is True for v in seen_t1_exact)
+    finally:
+        eng.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Mapping
 import gc
 import json
 import math
@@ -13,7 +14,7 @@ import time
 from typing import Any
 
 from .agx_telemetry import AgxTelemetryWindow, gpu_dvfs_prewarm, warm_agx_telemetry
-from .bench import wired_limit
+from .bench import check_roofline_bw_sanity, resolve_host_dram_roofline, wired_limit
 from .hw_check import (
     default_roofline_ceilings,
     probe_host_hardware,
@@ -546,9 +547,146 @@ def _bench_pipe_ms(fn: Any, *, warmup: int = 5, iters: int = 25) -> float:
     return (time.perf_counter() - t0) * 1000.0 / max(1, iters)
 
 
-def measure_dram_bw(sizes_mb: list[int]) -> dict[str, Any]:
-    """Measure empirical GPU streaming read & copy DRAM bandwidth via bare-metal 128-bit Metal `uint4`."""
+_DEFAULT_SLC_BYTES_FALLBACK: int = 24 * 1024 * 1024
+_DEFAULT_SLC_MULTIPLIER: float = 3.0
+_MIN_DVFS_PREWARM_MS: float = 15.0
+
+_M1_M3_SLC_BYTES: tuple[tuple[str, int], ...] = (
+    ("m3 max", 48 * 1024 * 1024),
+    ("m3 pro", 24 * 1024 * 1024),
+    ("m3", 16 * 1024 * 1024),
+    ("m2 ultra", 96 * 1024 * 1024),
+    ("m2 max", 48 * 1024 * 1024),
+    ("m2 pro", 24 * 1024 * 1024),
+    ("m2", 16 * 1024 * 1024),
+    ("m1 ultra", 96 * 1024 * 1024),
+    ("m1 max", 48 * 1024 * 1024),
+    ("m1 pro", 24 * 1024 * 1024),
+    ("m1", 16 * 1024 * 1024),
+)
+
+
+def resolve_slc_rotation_policy(
+    hw: Mapping[str, Any] | None = None,
+    *,
+    min_slc_multiplier: float = _DEFAULT_SLC_MULTIPLIER,
+) -> dict[str, Any]:
+    """Resolve chip L2/SLC bytes and >=3x SLC minimum out-of-cache DRAM buffer size (MiB)."""
+    mult = max(1.0, float(min_slc_multiplier))
+    peak_gbs, slc_bytes = resolve_host_dram_roofline(hw)
+    if slc_bytes is None and isinstance(hw, Mapping):
+        brand_low = str(hw.get("brand") or "").lower()
+        for tok, sz in _M1_M3_SLC_BYTES:
+            if tok in brand_low:
+                slc_bytes = sz
+                break
+    eff_slc = int(slc_bytes) if (slc_bytes is not None and int(slc_bytes) > 0) else _DEFAULT_SLC_BYTES_FALLBACK
+    min_bytes = int(math.ceil(mult * float(eff_slc)))
+    min_mb = max(48, int(math.ceil(min_bytes / (1024.0 * 1024.0))))
+    return {
+        "host_peak_dram_gb_s": peak_gbs,
+        "slc_bytes": eff_slc,
+        "slc_mib": round(eff_slc / (1024.0 * 1024.0), 1),
+        "min_slc_multiplier": round(mult, 2),
+        "min_out_of_cache_bytes": min_bytes,
+        "min_out_of_cache_mb": min_mb,
+    }
+
+
+def plan_dram_bw_probe_sizes(
+    sizes_mb: list[int],
+    *,
+    min_out_of_cache_mb: int,
+    enforce_slc_rotation: bool = True,
+) -> list[dict[str, Any]]:
+    """Plan DRAM probe buffer sizes + multi-buffer rotation slots to defeat L2/SLC single-buffer mirages."""
+    eff_min = max(1, int(min_out_of_cache_mb))
+    cleaned: list[int] = [max(1, int(mb)) for mb in sizes_mb] if sizes_mb else [eff_min]
+    if enforce_slc_rotation and max(cleaned) < eff_min:
+        cleaned.append(eff_min)
+
+    plan: list[dict[str, Any]] = []
+    for mb in cleaned:
+        if enforce_slc_rotation and mb < eff_min:
+            slots = min(16, max(2, int(math.ceil(float(eff_min) / float(mb)))))
+        else:
+            slots = 1
+        ws_mb = mb * slots
+        plan.append(
+            {
+                "mb": mb,
+                "rotation_slots": slots,
+                "working_set_mb": ws_mb,
+                "working_set_bytes": ws_mb * 1024 * 1024,
+                "exceeds_3x_slc": ws_mb >= eff_min,
+            }
+        )
+    return plan
+
+
+def build_engine_rooflines(hw: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Build distinctly tagged GPU unified-DRAM vs ANE dual-ridge roofline descriptors."""
+    info = dict(hw) if hw is not None else probe_host_hardware()
+    gpu_tf, dram_gbs = default_roofline_ceilings(info)
+    slc_pol = resolve_slc_rotation_policy(info)
+    ane_cores = info.get("ane_cores")
+    ane_avail = bool(isinstance(ane_cores, int) and ane_cores > 0)
+    return {
+        "gpu": {
+            "engine": "gpu",
+            "roofline_domain": "gpu_unified_dram",
+            "gpu_family": str(info.get("gpu_family") or "Unknown"),
+            "gpu_cores": int(gpu_c) if isinstance((gpu_c := info.get("gpu_cores")), int) else None,
+            "empirical_gpu_tf": round(float(gpu_tf), 2),
+            "empirical_dram_gbs": round(float(dram_gbs), 2),
+            "slc_mib": slc_pol["slc_mib"],
+            "min_out_of_cache_mb": slc_pol["min_out_of_cache_mb"],
+        },
+        "ane": {
+            "engine": "ane",
+            "roofline_domain": "ane_dual_ridge",
+            "ridge_model": "dual_ridge_activation_vs_weight_stream",
+            "available": ane_avail,
+            "ane_cores": int(ane_cores) if isinstance(ane_cores, int) else None,
+            "ane_arch": str(info.get("ane_arch")) if info.get("ane_arch") else None,
+        },
+    }
+
+
+def measure_dram_bw(
+    sizes_mb: list[int],
+    *,
+    dvfs_prewarm_ms: float = _MIN_DVFS_PREWARM_MS,
+    enforce_slc_rotation: bool = True,
+    collect_agx_telemetry: bool = True,
+    host: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Measure empirical GPU streaming read & copy DRAM bandwidth via bare-metal 128-bit Metal `uint4`.
+
+    Applies a sustained ``>= 15 ms`` bubble-free GPU DVFS pre-warm before timing, enforces
+    ``>= 3x`` chip L2/SLC working-set sizing/rotation to prevent single-buffer cache mirages,
+    validates out-of-cache readings with ``fast_shared.bench.check_roofline_bw_sanity``, and
+    records zero-sudo AGX GPU + total-SoC energy/DVFS telemetry.
+    """
     import mlx.core as mx
+
+    hw_info = dict(host) if host is not None else probe_host_hardware()
+    slc_pol = resolve_slc_rotation_policy(hw_info)
+    min_ooc_mb = int(slc_pol["min_out_of_cache_mb"])
+    slc_bytes = int(slc_pol["slc_bytes"])
+    host_peak_dram_gb_s = slc_pol["host_peak_dram_gb_s"]
+    probe_plan = plan_dram_bw_probe_sizes(
+        sizes_mb,
+        min_out_of_cache_mb=min_ooc_mb,
+        enforce_slc_rotation=enforce_slc_rotation,
+    )
+
+    if collect_agx_telemetry:
+        warm_agx_telemetry()
+
+    raw_prewarm = float(dvfs_prewarm_ms)
+    eff_prewarm_ms = max(_MIN_DVFS_PREWARM_MS, raw_prewarm) if raw_prewarm > 0.0 else 0.0
+    dvfs_prewarm_ran = False
 
     stream_read = mx.fast.metal_kernel(
         name="fs_probe_stream_read_u4",
@@ -581,53 +719,132 @@ def measure_dram_bw(sizes_mb: list[int]) -> dict[str, Any]:
     rows = []
     peak_read_gbs = 0.0
     peak_copy_gbs = 0.0
-    for mb in sizes_mb:
-        n_u32 = (mb * 1024 * 1024) // 4
-        n_u4 = n_u32 // 4
-        n_threads_r = n_u4 // 4
-        a = mx.ones((n_u32,), dtype=mx.float32)
-        a_u4 = mx.ones((n_u4, 4), dtype=mx.uint32)
-        mx.eval(a, a_u4)
+    sanity_checks: list[dict[str, Any]] = []
+    sanity_warnings: list[str] = []
 
-        ms_sum = _bench_ms(lambda: mx.sum(a))
-        bw_sum = (mb * 1048576.0 / 1e9) / (ms_sum / 1000.0)
-        ms_read = _bench_ms(
-            lambda: stream_read(
-                inputs=[a_u4],
-                output_shapes=[(1,)],
-                output_dtypes=[mx.uint32],
-                grid=(n_threads_r, 1, 1),
-                threadgroup=(256, 1, 1),
-            )[0]
-        )
-        bw_read = (mb * 1048576.0 / 1e9) / (ms_read / 1000.0)
-        ms_copy = _bench_ms(
-            lambda: stream_copy(
-                inputs=[a_u4],
-                output_shapes=[(n_u4, 4)],
-                output_dtypes=[mx.uint32],
-                grid=(n_u4, 1, 1),
-                threadgroup=(256, 1, 1),
-            )[0]
-        )
-        bw_copy = (2.0 * mb * 1048576.0 / 1e9) / (ms_copy / 1000.0)
-        if mb >= 128:
-            peak_read_gbs = max(peak_read_gbs, bw_read)
-            peak_copy_gbs = max(peak_copy_gbs, bw_copy)
-        rows.append({
-            "mb": mb,
-            "mx_sum_gbs": round(bw_sum, 1),
-            "metal_f4_read_gbs": round(bw_read, 1),
-            "metal_f4_copy_gbs": round(bw_copy, 1),
-        })
-        del a, a_u4
-        gc.collect()
-        mx.clear_cache()
+    agx_win = AgxTelemetryWindow(include_soc_energy=True).start() if collect_agx_telemetry else None
+    try:
+        for spec in probe_plan:
+            mb = int(spec["mb"])
+            slots = int(spec["rotation_slots"])
+            ws_bytes_read = int(spec["working_set_bytes"])
+            ws_bytes_copy = 2 * ws_bytes_read
+            n_u32 = (mb * 1024 * 1024) // 4
+            n_u4 = n_u32 // 4
+            n_threads_r = n_u4 // 4
+
+            a_ring = [mx.ones((n_u32,), dtype=mx.float32) for _ in range(slots)]
+            u4_ring = [mx.ones((n_u4, 4), dtype=mx.uint32) for _ in range(slots)]
+            mx.eval(*a_ring, *u4_ring)
+            mx.synchronize()
+            # Bubble-free >=15 ms DVFS pre-warm immediately before timed reads/copies (zero alloc/GC gap)
+            if eff_prewarm_ms > 0.0 and gpu_dvfs_prewarm(eff_prewarm_ms):
+                dvfs_prewarm_ran = True
+
+            sum_idx = [0]
+
+            def _run_sum() -> Any:
+                buf = a_ring[sum_idx[0] % slots]
+                sum_idx[0] += 1
+                return mx.sum(buf)
+
+            read_idx = [0]
+
+            def _run_read() -> Any:
+                buf = u4_ring[read_idx[0] % slots]
+                read_idx[0] += 1
+                return stream_read(
+                    inputs=[buf],
+                    output_shapes=[(1,)],
+                    output_dtypes=[mx.uint32],
+                    grid=(n_threads_r, 1, 1),
+                    threadgroup=(256, 1, 1),
+                )[0]
+
+            copy_idx = [0]
+
+            def _run_copy() -> Any:
+                buf = u4_ring[copy_idx[0] % slots]
+                copy_idx[0] += 1
+                return stream_copy(
+                    inputs=[buf],
+                    output_shapes=[(n_u4, 4)],
+                    output_dtypes=[mx.uint32],
+                    grid=(n_u4, 1, 1),
+                    threadgroup=(256, 1, 1),
+                )[0]
+
+            ms_sum = _bench_ms(_run_sum)
+            bw_sum = (mb * 1048576.0 / 1e9) / max(ms_sum / 1000.0, 1e-9)
+            ms_read = _bench_ms(_run_read)
+            bw_read = (mb * 1048576.0 / 1e9) / max(ms_read / 1000.0, 1e-9)
+            ms_copy = _bench_ms(_run_copy)
+            bw_copy = (2.0 * mb * 1048576.0 / 1e9) / max(ms_copy / 1000.0, 1e-9)
+
+            chk_read = check_roofline_bw_sanity(
+                bw_read,
+                ws_bytes_read,
+                host_peak_dram_gb_s=host_peak_dram_gb_s,
+                l2_slc_bytes=slc_bytes,
+                label=f"metal_u4_read_{mb}MB_x{slots}",
+                hw=hw_info,
+            )
+            chk_copy = check_roofline_bw_sanity(
+                bw_copy,
+                ws_bytes_copy,
+                host_peak_dram_gb_s=host_peak_dram_gb_s,
+                l2_slc_bytes=slc_bytes,
+                label=f"metal_u4_copy_{mb}MB_x{slots}",
+                hw=hw_info,
+            )
+            sanity_checks.extend([chk_read, chk_copy])
+            for chk in (chk_read, chk_copy):
+                if chk.get("suspect") and chk.get("warning"):
+                    sanity_warnings.append(str(chk["warning"]))
+
+            if spec["exceeds_3x_slc"]:
+                peak_read_gbs = max(peak_read_gbs, bw_read)
+                peak_copy_gbs = max(peak_copy_gbs, bw_copy)
+            rows.append({
+                "mb": mb,
+                "rotation_slots": slots,
+                "working_set_mb": int(spec["working_set_mb"]),
+                "exceeds_3x_slc": bool(spec["exceeds_3x_slc"]),
+                "mx_sum_gbs": round(bw_sum, 1),
+                "metal_f4_read_gbs": round(bw_read, 1),
+                "metal_f4_copy_gbs": round(bw_copy, 1),
+                "bw_sanity_ok": bool(chk_read["ok"] and chk_copy["ok"]),
+            })
+            del a_ring, u4_ring
+            gc.collect()
+            mx.clear_cache()
+    finally:
+        agx_tel = agx_win.stop() if agx_win is not None else None
 
     if peak_read_gbs == 0.0 and rows:
         peak_read_gbs = max(r["metal_f4_read_gbs"] for r in rows)
         peak_copy_gbs = max(r["metal_f4_copy_gbs"] for r in rows)
-    return {"rows": rows, "peak_read_gbs": round(peak_read_gbs, 1), "peak_copy_gbs": round(peak_copy_gbs, 1)}
+
+    bw_sanity_summary = {
+        "ok": all(bool(c.get("ok", True)) for c in sanity_checks),
+        "suspect": any(bool(c.get("suspect", False)) for c in sanity_checks),
+        "warnings": sanity_warnings,
+        "checks_count": len(sanity_checks),
+    }
+
+    return {
+        "engine": "gpu",
+        "roofline_domain": "gpu_unified_dram",
+        "slc_bytes": slc_bytes,
+        "min_out_of_cache_mb": min_ooc_mb,
+        "dvfs_prewarm_ms": round(eff_prewarm_ms, 2),
+        "dvfs_prewarm_ran": dvfs_prewarm_ran,
+        "bw_sanity": bw_sanity_summary,
+        "agx_telemetry": agx_tel if isinstance(agx_tel, dict) else {"available": False},
+        "rows": rows,
+        "peak_read_gbs": round(peak_read_gbs, 1),
+        "peak_copy_gbs": round(peak_copy_gbs, 1),
+    }
 
 
 def _build_mpp_64x64(dtype_str: str) -> Any:
@@ -849,6 +1066,8 @@ def measure_gemm_ceilings(
         }
 
     return {
+        "engine": "gpu",
+        "roofline_domain": "gpu_compute_gemm",
         "K": k_dim,
         "N": n_dim,
         "mlx_enable_tf32": host.get("mlx_enable_tf32"),
@@ -874,13 +1093,22 @@ def main_probe(argv: list[str] | None = None) -> None:
     warn_if_untested_hardware()
 
     hw = probe_hardware_identity()
-    sizes = [64, 256] if args.quick else [64, 256, 512]
+    slc_pol = resolve_slc_rotation_policy(hw)
+    min_ooc_mb = int(slc_pol["min_out_of_cache_mb"])
+    sizes = [min_ooc_mb, max(256, min_ooc_mb)] if args.quick else [min_ooc_mb, max(256, min_ooc_mb), 512]
+    sizes = list(dict.fromkeys(sizes))
     ms = [1, 16, 32, 64, 512] if args.quick else [1, 8, 16, 24, 32, 48, 64, 128, 512, 2048]
     with wired_limit():
-        bw = measure_dram_bw(sizes)
+        bw = measure_dram_bw(sizes, host=hw)
         gemm = measure_gemm_ceilings(ms, args.k, args.n)
     ridge = round((gemm["peak_tf"] * 1000.0) / max(bw["peak_read_gbs"], 1.0), 1)
-    out = {"hardware": hw, "dram_bw": bw, "gemm": gemm, "empirical_ridge_flop_per_byte": ridge}
+    out = {
+        "hardware": hw,
+        "engine_rooflines": build_engine_rooflines(hw),
+        "dram_bw": bw,
+        "gemm": gemm,
+        "empirical_ridge_flop_per_byte": ridge,
+    }
 
     print(
         f"Hardware: {hw['brand']} | {hw['architecture']} ({hw.get('gpu_family')}) | "

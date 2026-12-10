@@ -279,6 +279,7 @@ class FastQwen4RollingEngine:
         prefix_disk_admission_min_hits: int = 2,
         prefix_disk_pin_sessions: bool = False,
         prefix_disk_snapshot_stride: int = 2,
+        prefix_disk_snapshot_codec: str = "auto",
         prefix_disk_store: Any | None = None,
         ple_cache_bytes: int | None = None,
         refill_min: int | None = None,
@@ -343,6 +344,11 @@ class FastQwen4RollingEngine:
         self.prefix_disk_snapshot_stride: int = _validate_nonneg_int(
             prefix_disk_snapshot_stride, "prefix_disk_snapshot_stride"
         )
+        from fast_shared.prefix_disk import resolve_snapshot_codec
+
+        snap_codec_norm = str(prefix_disk_snapshot_codec).strip().lower()
+        resolve_snapshot_codec(snap_codec_norm)
+        self.prefix_disk_snapshot_codec: str = snap_codec_norm
         self.prefix_disk_store: Any | None = None
         if eff_prefix_budget > 0:
             if prefix_disk_store is not None:
@@ -366,6 +372,7 @@ class FastQwen4RollingEngine:
                     min_disk_tokens=int(prefix_disk_min_tokens),
                     admission_min_hits=int(prefix_disk_admission_min_hits),
                     pin_session=bool(prefix_disk_pin_sessions),
+                    snapshot_codec=self.prefix_disk_snapshot_codec,
                 )
             elif getattr(engine, "prefix_disk_store", None) is not None:
                 self.prefix_disk_store = engine.prefix_disk_store
@@ -381,21 +388,27 @@ class FastQwen4RollingEngine:
         )
         self.ple_packed_caches: dict[int, ZipfianPackedPLECache] = {}
         if eff_ple_budget > 0 and engine.model.ple_embeddings:
-            eligible = [
-                (layer_idx, tbl)
-                for layer_idx, tbl in engine.model.ple_embeddings.items()
-                if getattr(tbl, "_all_q4", False)
-                and int(getattr(tbl, "row_count", 0)) < 0xFFFFFFFF
-            ]
-            if eligible:
-                per_table = eff_ple_budget // len(eligible)
-                for layer_idx, tbl in eligible:
-                    if per_table > 0:
-                        self.ple_packed_caches[layer_idx] = (
-                            ZipfianPackedPLECache.for_table(
-                                tbl, budget_bytes=per_table
+            shared_getter = getattr(engine, "_get_ple_packed_caches", None)
+            if ple_cache_bytes is None and callable(shared_getter):
+                shared = shared_getter()
+                if shared and sum(c.budget_bytes for c in shared.values()) == eff_ple_budget:
+                    self.ple_packed_caches = dict(shared)
+            if not self.ple_packed_caches:
+                eligible = [
+                    (layer_idx, tbl)
+                    for layer_idx, tbl in engine.model.ple_embeddings.items()
+                    if getattr(tbl, "_all_q4", False)
+                    and int(getattr(tbl, "row_count", 0)) < 0xFFFFFFFF
+                ]
+                if eligible:
+                    per_table = eff_ple_budget // len(eligible)
+                    for layer_idx, tbl in eligible:
+                        if per_table > 0:
+                            self.ple_packed_caches[layer_idx] = (
+                                ZipfianPackedPLECache.for_table(
+                                    tbl, budget_bytes=per_table
+                                )
                             )
-                        )
 
         self._active_pass: _ActivePass | None = None
         # Internal hooks for parity controls and B=1 tail handoff (`fs-5bns` / tests).

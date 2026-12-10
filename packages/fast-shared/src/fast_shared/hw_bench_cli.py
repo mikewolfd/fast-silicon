@@ -39,7 +39,14 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from fast_shared.agx_telemetry import (
+    AgxTelemetryWindow,
+    compute_soc_energy_metrics,
+    gpu_dvfs_prewarm,
+    warm_agx_telemetry,
+)
 from fast_shared.bench import (
+    check_roofline_bw_sanity,
     check_system_quiescence,
     get_unified_memory_footprint,
     locked_swap_window,
@@ -55,7 +62,13 @@ from fast_shared.hw_check import (
 )
 from fast_shared.hybrid_retrieval import BM25Index, HybridRetrievalPipeline
 from fast_shared.retrieval_index import CompactRetrievalIndex
-from fast_shared.roofline import compute_model_roofline, measure_dram_bw
+from fast_shared.roofline import (
+    build_engine_rooflines,
+    compute_model_roofline,
+    measure_dram_bw,
+    resolve_slc_rotation_policy,
+)
+from fast_shared.runtime_lessons import recommended_safe_wired_limit_bytes
 
 SCHEMA_VERSION: str = "fast-silicon.hw_bench.v1"
 VALID_PROFILES: tuple[str, ...] = (
@@ -67,6 +80,8 @@ VALID_PROFILES: tuple[str, ...] = (
     "full",
 )
 MIN_CHAIN_OPS: int = 16
+MIN_GPU_PEAK_MHZ_PCT: float = 80.0
+_ALLOWED_SOC_COMPONENTS: frozenset[str] = frozenset({"ane", "cpu", "dram", "gpu", "gpu_sram"})
 DEFAULT_CPU_LOCK_PATH: Path = Path(tempfile.gettempdir()) / "fast_silicon_cpu_bench.lock"
 DEFAULT_M4_GPU_LOCK_PATH: Path = Path("/tmp/m4_gpu_validation.lock")
 DEFAULT_M5_GPU_LOCK_PATH: Path = Path("/tmp/m5_gpu_validation.lock")
@@ -457,6 +472,181 @@ def build_sanitized_hardware_summary(hw: Mapping[str, Any], roofline: Mapping[st
     }
 
 
+def build_sanitized_agx_telemetry(
+    raw_agx: Mapping[str, Any] | None,
+    *,
+    dvfs_prewarm_ms: float = 0.0,
+    gpu_active_workload: bool = False,
+    tokens: int | None = None,
+) -> dict[str, Any]:
+    """Build a PII-free AGX + total-SoC energy/DVFS telemetry summary (graceful `None` off-macOS)."""
+    eff_prewarm = round(max(0.0, float(dvfs_prewarm_ms)), 2)
+    if not isinstance(raw_agx, Mapping) or not bool(raw_agx.get("available")):
+        return {
+            "available": False,
+            "gpu_active_workload": bool(gpu_active_workload),
+            "dvfs_prewarm_ms": eff_prewarm,
+            "elapsed_s": None,
+            "active_mhz": None,
+            "peak_mhz": None,
+            "active_mhz_pct_of_peak": None,
+            "active_frac": None,
+            "cltm_clamped": None,
+            "cltm_clamped_frac": None,
+            "ivdm_throttles": None,
+            "total_throttles": None,
+            "spill_events": None,
+            "spill_max_kib": None,
+            "recovery_delta": None,
+            "gpu_energy_j": None,
+            "gpu_power_w": None,
+            "gpu_j_per_tok": None,
+            "gpu_sram_energy_j": None,
+            "cpu_energy_j": None,
+            "ane_energy_j": None,
+            "dram_energy_j": None,
+            "soc_energy_j": None,
+            "soc_power_w": None,
+            "soc_j_per_tok": None,
+            "soc_energy_components": [],
+            "sampler_overhead_ms": None,
+        }
+
+    def _opt_f(key: str, ndigits: int = 4) -> float | None:
+        v = raw_agx.get(key)
+        if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        fv = float(v)
+        return round(fv, ndigits) if math.isfinite(fv) else None
+
+    def _opt_i(key: str) -> int | None:
+        v = raw_agx.get(key)
+        if v is None or isinstance(v, bool) or not isinstance(v, int):
+            return None
+        return int(v)
+
+    def _opt_b(key: str) -> bool | None:
+        v = raw_agx.get(key)
+        return bool(v) if isinstance(v, bool) else None
+
+    active_mhz = _opt_f("active_mhz", 2)
+    peak_mhz = _opt_f("peak_mhz", 2)
+    pct_peak = _opt_f("active_mhz_pct_of_peak", 2)
+    if pct_peak is None and active_mhz is not None and peak_mhz is not None and peak_mhz > 0.0:
+        pct_peak = round((active_mhz / peak_mhz) * 100.0, 2)
+
+    elapsed_s = _opt_f("elapsed_s", 6)
+    gpu_j = _opt_f("gpu_energy_j", 6)
+    gpu_w = _opt_f("gpu_power_w", 3)
+    gpu_j_tok = _opt_f("gpu_j_per_tok", 6)
+    soc_j = _opt_f("soc_energy_j", 6)
+    soc_w = _opt_f("soc_power_w", 3)
+    soc_j_tok = _opt_f("soc_j_per_tok", 6)
+    cpu_j = _opt_f("cpu_energy_j", 6)
+    ane_j = _opt_f("ane_energy_j", 6)
+    dram_j = _opt_f("dram_energy_j", 6)
+    gpu_sram_j = _opt_f("gpu_sram_energy_j", 6)
+
+    # Backfill soc/j_per_tok from per-domain energies if caller passed raw domain Joules + tokens
+    if (soc_j is None and any(x is not None for x in (cpu_j, ane_j, dram_j))) or (
+        isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0 and (gpu_j_tok is None or soc_j_tok is None)
+    ):
+        derived = compute_soc_energy_metrics(
+            gpu_energy_j=gpu_j,
+            gpu_sram_energy_j=gpu_sram_j,
+            cpu_energy_j=cpu_j,
+            ane_energy_j=ane_j,
+            dram_energy_j=dram_j,
+            elapsed_s=elapsed_s or 0.0,
+            tokens=tokens,
+        )
+        if gpu_w is None:
+            gpu_w = derived["gpu_power_w"]
+        if gpu_j_tok is None:
+            gpu_j_tok = derived["gpu_j_per_tok"]
+        if soc_j is None:
+            soc_j = derived["soc_energy_j"]
+        if soc_w is None:
+            soc_w = derived["soc_power_w"]
+        if soc_j_tok is None:
+            soc_j_tok = derived["soc_j_per_tok"]
+
+    raw_comps = raw_agx.get("soc_energy_components")
+    comps = (
+        sorted({str(c) for c in raw_comps if str(c) in _ALLOWED_SOC_COMPONENTS})
+        if isinstance(raw_comps, (list, tuple, set, frozenset))
+        else []
+    )
+    if not comps and soc_j is not None:
+        comps = sorted(
+            name
+            for name, val in (
+                ("cpu", cpu_j),
+                ("gpu", gpu_j),
+                ("gpu_sram", gpu_sram_j),
+                ("ane", ane_j),
+                ("dram", dram_j),
+            )
+            if val is not None
+        )
+
+    return {
+        "available": True,
+        "gpu_active_workload": bool(gpu_active_workload),
+        "dvfs_prewarm_ms": eff_prewarm,
+        "elapsed_s": elapsed_s,
+        "active_mhz": active_mhz,
+        "peak_mhz": peak_mhz,
+        "active_mhz_pct_of_peak": pct_peak,
+        "active_frac": _opt_f("active_frac", 4),
+        "cltm_clamped": _opt_b("cltm_clamped"),
+        "cltm_clamped_frac": _opt_f("cltm_clamped_frac", 4),
+        "ivdm_throttles": _opt_i("ivdm_throttles"),
+        "total_throttles": _opt_i("total_throttles"),
+        "spill_events": _opt_i("spill_events"),
+        "spill_max_kib": _opt_i("spill_max_kib"),
+        "recovery_delta": _opt_i("recovery_delta"),
+        "gpu_energy_j": gpu_j,
+        "gpu_power_w": gpu_w,
+        "gpu_j_per_tok": gpu_j_tok,
+        "gpu_sram_energy_j": gpu_sram_j,
+        "cpu_energy_j": cpu_j,
+        "ane_energy_j": ane_j,
+        "dram_energy_j": dram_j,
+        "soc_energy_j": soc_j,
+        "soc_power_w": soc_w,
+        "soc_j_per_tok": soc_j_tok,
+        "soc_energy_components": comps,
+        "sampler_overhead_ms": _opt_f("sampler_overhead_ms", 3),
+    }
+
+
+def _resolve_safe_wired_cap_bytes(hw_raw: Mapping[str, Any], *, probe_gpu: bool) -> int:
+    """Resolve unified-memory-safe Metal wired cap via `recommended_safe_wired_limit_bytes` (zero eager MLX)."""
+    raw_mem = hw_raw.get("mem_bytes")
+    if isinstance(raw_mem, int) and not isinstance(raw_mem, bool) and raw_mem > 0:
+        host_bytes = raw_mem
+    else:
+        mem_gb = hw_raw.get("mem_gb")
+        host_bytes = int(mem_gb) * (1024**3) if (isinstance(mem_gb, int) and not isinstance(mem_gb, bool) and mem_gb > 0) else 0
+
+    rec_max_bytes = 0
+    if probe_gpu:
+        try:
+            import mlx.core as mx
+
+            dev = mx.device_info()
+            if isinstance(dev, Mapping):
+                rec_max_bytes = int(dev.get("max_recommended_working_set_size", 0) or 0)
+                if host_bytes <= 0:
+                    host_bytes = int(dev.get("memory_size", 0) or 0)
+        except Exception:
+            rec_max_bytes = 0
+    if host_bytes <= 0:
+        return 0
+    return int(recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes))
+
+
 def _categorize_quiescence_warnings(warnings: Sequence[str]) -> list[str]:
     """Convert raw `ps aux` contention warnings into PII-free category tags (zero paths/args)."""
     cats: set[str] = set()
@@ -840,6 +1030,7 @@ def _build_human_outcome_cards(
     roofline: Mapping[str, Any],
     workloads: Mapping[str, Any],
     hygiene: Mapping[str, Any],
+    agx_telemetry: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build plain-English human wall-clock outcome cards (oMLX/Mirai/Unsloth style)."""
     cards: list[dict[str, Any]] = []
@@ -955,6 +1146,42 @@ def _build_human_outcome_cards(
             "engine": "Row-61 Guard",
         }
     )
+
+    # 5. Zero-sudo AGX GPU + Total-SoC Energy & DVFS telemetry card (when available)
+    if isinstance(agx_telemetry, Mapping) and agx_telemetry.get("available"):
+        gpu_w = agx_telemetry.get("gpu_power_w")
+        soc_w = agx_telemetry.get("soc_power_w")
+        act_mhz = agx_telemetry.get("active_mhz")
+        pk_mhz = agx_telemetry.get("peak_mhz")
+        pct_pk = agx_telemetry.get("active_mhz_pct_of_peak")
+        power_parts: list[str] = []
+        if gpu_w is not None:
+            power_parts.append(f"GPU {float(gpu_w):.2f} W")
+        if soc_w is not None:
+            power_parts.append(f"SoC {float(soc_w):.2f} W")
+        if act_mhz is not None and pk_mhz is not None:
+            pct_s = f" ({float(pct_pk):.1f}%)" if pct_pk is not None else ""
+            power_parts.append(f"{float(act_mhz):.0f}/{float(pk_mhz):.0f} MHz{pct_s}")
+        headline = ", ".join(power_parts) if power_parts else "AGX telemetry active"
+        detail_parts = [
+            f"cltm_clamped={agx_telemetry.get('cltm_clamped')}",
+            f"recovery_delta={agx_telemetry.get('recovery_delta')}",
+        ]
+        if agx_telemetry.get("gpu_j_per_tok") is not None:
+            detail_parts.append(f"gpu_j_per_tok={float(agx_telemetry['gpu_j_per_tok']):.6f}")
+        if agx_telemetry.get("soc_j_per_tok") is not None:
+            detail_parts.append(f"soc_j_per_tok={float(agx_telemetry['soc_j_per_tok']):.6f}")
+        if agx_telemetry.get("sampler_overhead_ms") is not None:
+            detail_parts.append(f"overhead={float(agx_telemetry['sampler_overhead_ms']):.2f} ms")
+        cards.append(
+            {
+                "id": "agx_power_and_dvfs",
+                "title": "AGX Clock, Thermal & SoC Energy",
+                "headline": headline,
+                "detail": "; ".join(detail_parts) + ".",
+                "engine": "Zero-Sudo IOReport",
+            }
+        )
     return cards
 
 
@@ -962,8 +1189,9 @@ def evaluate_receipt_gates(
     receipt: Mapping[str, Any],
     *,
     require_quiescent: bool = True,
+    require_gpu_clock_health: bool = False,
 ) -> list[str]:
-    """Evaluate Row-61 & fs-6wje fail-closed gates. Returns empty list iff all gates pass."""
+    """Evaluate Row-61 & fs-6wje/fs-tj0s fail-closed gates. Returns empty list iff all gates pass."""
     reasons: list[str] = []
     hygiene = receipt.get("hygiene")
     if not isinstance(hygiene, Mapping):
@@ -1000,6 +1228,46 @@ def evaluate_receipt_gates(
             f"host is not quiescent ({cnt} active contender(s) detected; "
             "stop competing workloads or pass --allow-non-quiescent for non-submittable diagnostics)"
         )
+
+    # Row-61 / fs-tj0s AGX firmware-reset & GPU P-state collapse gates
+    agx_tel = receipt.get("agx_telemetry")
+    if isinstance(agx_tel, Mapping) and agx_tel.get("available"):
+        rec_delta = agx_tel.get("recovery_delta")
+        if isinstance(rec_delta, int) and not isinstance(rec_delta, bool) and rec_delta > 0:
+            reasons.append(f"GPU firmware recovery detected (recovery_delta={rec_delta} > 0)")
+        workloads_m = receipt.get("workloads") if isinstance(receipt.get("workloads"), Mapping) else {}
+        act_frac = agx_tel.get("active_frac")
+        gpu_flag = agx_tel.get("gpu_active_workload")
+        gpu_active = bool(
+            gpu_flag is True
+            or "gpu_dram_probe" in workloads_m
+            or (
+                gpu_flag is None
+                and isinstance(act_frac, (int, float))
+                and not isinstance(act_frac, bool)
+                and float(act_frac) >= 0.25
+            )
+        )
+        if require_gpu_clock_health and gpu_active:
+            pct_pk = agx_tel.get("active_mhz_pct_of_peak")
+            if pct_pk is None:
+                am = agx_tel.get("active_mhz")
+                pm = agx_tel.get("peak_mhz")
+                if isinstance(am, (int, float)) and isinstance(pm, (int, float)) and float(pm) > 0.0:
+                    pct_pk = (float(am) / float(pm)) * 100.0
+            if isinstance(pct_pk, (int, float)) and not isinstance(pct_pk, bool) and float(pct_pk) < MIN_GPU_PEAK_MHZ_PCT:
+                reasons.append(
+                    f"severe GPU P-state collapse ({float(pct_pk):.1f}% < {MIN_GPU_PEAK_MHZ_PCT:.0f}% of peak MHz)"
+                )
+
+    # Roofline BW sanity gate (catches DCE / warm-cache mirages on out-of-cache working sets)
+    workloads_m = receipt.get("workloads") if isinstance(receipt.get("workloads"), Mapping) else {}
+    for w_name in ("gpu_dram_probe", "cpu_dram_stream"):
+        w_obj = workloads_m.get(w_name)
+        if isinstance(w_obj, Mapping):
+            bws = w_obj.get("bw_sanity")
+            if isinstance(bws, Mapping) and bws.get("suspect") is True:
+                reasons.append(f"{w_name} failed roofline BW sanity check (SUSPECT_DCE_OR_CACHE_HIT)")
     return reasons
 
 
@@ -1182,6 +1450,8 @@ def run_benchmark(
     rounds: int = 5,
     stream_buf_mib: int = 128,
     probe_gpu: bool = False,
+    dvfs_prewarm_ms: float = 15.0,
+    tokens: int | None = None,
     model: str | None = None,
     allow_non_quiescent: bool = False,
     lock_path: Path | str | None = None,
@@ -1189,6 +1459,7 @@ def run_benchmark(
     hardware_prober: Callable[[], dict[str, Any]] | None = None,
     swap_window_factory: Callable[..., Any] | None = None,
     footprint_reader: Callable[[], dict[str, float | int]] | None = None,
+    agx_window_factory: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute the requested benchmark profile and return a validated, PII-free receipt dict.
 
@@ -1222,7 +1493,12 @@ def run_benchmark(
 
     hw_raw = (hardware_prober or probe_host_hardware)()
     roofline = resolve_silicon_roofline(hw_raw)
+    slc_pol = resolve_slc_rotation_policy(hw_raw)
+    roofline["slc_mib"] = slc_pol["slc_mib"]
+    roofline["min_out_of_cache_mb"] = slc_pol["min_out_of_cache_mb"]
+    roofline["engine_rooflines"] = build_engine_rooflines(hw_raw)
     hw_summary = build_sanitized_hardware_summary(hw_raw, roofline)
+    safe_wired_bytes = _resolve_safe_wired_cap_bytes(hw_raw, probe_gpu=probe_gpu)
     eff_lock = (
         Path(lock_path)
         if lock_path is not None
@@ -1236,68 +1512,133 @@ def run_benchmark(
     sw_factory = swap_window_factory or locked_swap_window
     fp_reader = footprint_reader or get_unified_memory_footprint
 
+    if agx_window_factory is None:
+        warm_agx_telemetry()
+
     workloads: dict[str, Any] = {}
     parity_checks: list[tuple[str, bool, str]] = []
+    eff_prewarm_ms = max(15.0, float(dvfs_prewarm_ms)) if float(dvfs_prewarm_ms) > 0.0 else 0.0
+    raw_agx: dict[str, Any] | None = None
 
     with sw_factory(eff_lock, label=f"hw_bench_{profile}") as swap_win:
-        # 1. CPU DRAM streaming read probe (zero GPU lock, chain_ops >= 16)
-        cpu_stream = _measure_cpu_dram_stream_bw(
-            buffer_mib=stream_buf_mib,
-            chain_ops=chain_ops,
-            rounds=min(3, max(1, rounds)),
+        agx_win = (
+            agx_window_factory()
+            if agx_window_factory is not None
+            else AgxTelemetryWindow(include_soc_energy=True, tokens=tokens)
         )
-        cpu_stream["utilization"] = compute_roofline_utilization(cpu_stream["measured_gbs"], roofline)
-        workloads["cpu_dram_stream"] = cpu_stream
-        parity_checks.append(("cpu_dram_stream", bool(cpu_stream["parity_pass"]), str(cpu_stream["parity_sha256"])))
-
-        # 2. Analytical decode ceilings (pure CPU physics via `fast_shared.roofline.compute_model_roofline`)
-        workloads["reference_decode_ceilings"] = _compute_reference_decode_projections(roofline)
-
-        # 3. Optional GPU Metal DRAM probe (strictly inside GPU lock + wired_limit + DVFS prewarm)
-        if probe_gpu:
-            with wired_limit():
-                try:
-                    from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
-
-                    maybe_dvfs_prewarm_from_env()
-                except Exception:
-                    pass
-                bw = measure_dram_bw([64, 256])
-            read_util = compute_roofline_utilization(float(bw["peak_read_gbs"]), roofline)
-            copy_util = compute_roofline_utilization(float(bw["peak_copy_gbs"]), roofline)
-            gpu_sha = hashlib.sha256(
-                f"gpu_dram:{bw['peak_read_gbs'] > 0}:{bw['peak_copy_gbs'] > 0}:{len(bw['rows'])}".encode("utf-8")
-            ).hexdigest()
-            gpu_ok = float(bw["peak_read_gbs"]) > 0.0 and float(bw["peak_copy_gbs"]) > 0.0
-            workloads["gpu_dram_probe"] = {
-                "peak_read_gbs": float(bw["peak_read_gbs"]),
-                "peak_copy_gbs": float(bw["peak_copy_gbs"]),
-                "rows": bw["rows"],
-                "read_utilization": read_util,
-                "copy_utilization": copy_util,
-                "accelerator_breakdown": {
-                    "primary_engine": "GPU Metal (uint4)",
-                    "cpu_pct": 0.0,
-                    "gpu_metal_pct": 100.0,
-                    "ane_pct": 0.0,
-                },
-                "parity_pass": gpu_ok,
-                "parity_sha256": gpu_sha,
-            }
-            parity_checks.append(("gpu_dram_probe", gpu_ok, gpu_sha))
-
-        # 4. Primary CPU retrieval workload (100K-scale C++17 NEON CompactRetrievalIndex + BM25Index)
-        if profile in ("cpu_retrieval", "full"):
-            ret_res = run_cpu_retrieval_workload(
-                num_docs=num_docs,
-                dim=dim,
-                seed=seed,
+        agx_win.start()
+        try:
+            # 1. CPU DRAM streaming read probe (zero GPU lock, chain_ops >= 16)
+            cpu_stream = _measure_cpu_dram_stream_bw(
+                buffer_mib=stream_buf_mib,
                 chain_ops=chain_ops,
-                rounds=rounds,
-                roofline=roofline,
+                rounds=min(3, max(1, rounds)),
             )
-            workloads["cpu_retrieval"] = ret_res
-            parity_checks.append(("cpu_retrieval", bool(ret_res["parity_pass"]), str(ret_res["parity_sha256"])))
+            cpu_stream["utilization"] = compute_roofline_utilization(cpu_stream["measured_gbs"], roofline)
+            cpu_bws = check_roofline_bw_sanity(
+                cpu_stream["measured_gbs"],
+                int(cpu_stream["buffer_mib"]) * 1024 * 1024,
+                host_peak_dram_gb_s=slc_pol["host_peak_dram_gb_s"],
+                l2_slc_bytes=slc_pol["slc_bytes"],
+                label="cpu_dram_stream",
+                hw=hw_raw,
+            )
+            cpu_stream["bw_sanity"] = {
+                "ok": bool(cpu_bws["ok"]),
+                "suspect": bool(cpu_bws["suspect"]),
+                "code": cpu_bws["code"],
+            }
+            workloads["cpu_dram_stream"] = cpu_stream
+            parity_checks.append(("cpu_dram_stream", bool(cpu_stream["parity_pass"]), str(cpu_stream["parity_sha256"])))
+
+            # 2. Analytical decode ceilings (pure CPU physics via `fast_shared.roofline.compute_model_roofline`)
+            workloads["reference_decode_ceilings"] = _compute_reference_decode_projections(roofline)
+
+            # 3. Optional GPU Metal DRAM probe (strictly inside GPU lock + safe wired_limit + >=15 ms DVFS prewarm)
+            if probe_gpu:
+                gpu_sizes = list(
+                    dict.fromkeys([int(slc_pol["min_out_of_cache_mb"]), max(256, int(slc_pol["min_out_of_cache_mb"]))])
+                )
+                with wired_limit(safe_wired_bytes if safe_wired_bytes > 0 else None):
+                    prewarm_ran = False
+                    try:
+                        from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+
+                        env_res = maybe_dvfs_prewarm_from_env()
+                        prewarm_ran = bool(isinstance(env_res, Mapping) and env_res.get("ran"))
+                    except Exception:
+                        prewarm_ran = False
+                    if not prewarm_ran and eff_prewarm_ms > 0.0:
+                        gpu_dvfs_prewarm(eff_prewarm_ms)
+                    bw = measure_dram_bw(gpu_sizes)
+                read_util = compute_roofline_utilization(float(bw["peak_read_gbs"]), roofline)
+                copy_util = compute_roofline_utilization(float(bw["peak_copy_gbs"]), roofline)
+                bw_sanity = bw.get("bw_sanity")
+                if not isinstance(bw_sanity, Mapping):
+                    max_ws_mb = max(
+                        (int(r.get("working_set_mb", r.get("mb", 0))) for r in bw.get("rows", []) if isinstance(r, Mapping)),
+                        default=int(gpu_sizes[-1]),
+                    )
+                    chk = check_roofline_bw_sanity(
+                        float(bw["peak_read_gbs"]),
+                        max_ws_mb * 1024 * 1024,
+                        host_peak_dram_gb_s=slc_pol["host_peak_dram_gb_s"],
+                        l2_slc_bytes=slc_pol["slc_bytes"],
+                        label="gpu_dram_probe",
+                        hw=hw_raw,
+                    )
+                    bw_sanity = {
+                        "ok": bool(chk["ok"]),
+                        "suspect": bool(chk["suspect"]),
+                        "code": chk["code"],
+                    }
+                else:
+                    bw_sanity = {
+                        "ok": bool(bw_sanity.get("ok", True)),
+                        "suspect": bool(bw_sanity.get("suspect", False)),
+                        "code": "SUSPECT_DCE_OR_CACHE_HIT" if bw_sanity.get("suspect") else None,
+                    }
+                gpu_sha = hashlib.sha256(
+                    f"gpu_dram:{bw['peak_read_gbs'] > 0}:{bw['peak_copy_gbs'] > 0}:{len(bw['rows'])}".encode("utf-8")
+                ).hexdigest()
+                gpu_ok = float(bw["peak_read_gbs"]) > 0.0 and float(bw["peak_copy_gbs"]) > 0.0 and bool(bw_sanity["ok"])
+                workloads["gpu_dram_probe"] = {
+                    "engine": "gpu",
+                    "roofline_domain": "gpu_unified_dram",
+                    "slc_bytes": int(bw.get("slc_bytes", slc_pol["slc_bytes"])),
+                    "min_out_of_cache_mb": int(bw.get("min_out_of_cache_mb", slc_pol["min_out_of_cache_mb"])),
+                    "dvfs_prewarm_ms": float(bw.get("dvfs_prewarm_ms", eff_prewarm_ms)),
+                    "peak_read_gbs": float(bw["peak_read_gbs"]),
+                    "peak_copy_gbs": float(bw["peak_copy_gbs"]),
+                    "rows": bw["rows"],
+                    "read_utilization": read_util,
+                    "copy_utilization": copy_util,
+                    "bw_sanity": bw_sanity,
+                    "accelerator_breakdown": {
+                        "primary_engine": "GPU Metal (uint4)",
+                        "cpu_pct": 0.0,
+                        "gpu_metal_pct": 100.0,
+                        "ane_pct": 0.0,
+                    },
+                    "parity_pass": gpu_ok,
+                    "parity_sha256": gpu_sha,
+                }
+                parity_checks.append(("gpu_dram_probe", gpu_ok, gpu_sha))
+
+            # 4. Primary CPU retrieval workload (100K-scale C++17 NEON CompactRetrievalIndex + BM25Index)
+            if profile in ("cpu_retrieval", "full"):
+                ret_res = run_cpu_retrieval_workload(
+                    num_docs=num_docs,
+                    dim=dim,
+                    seed=seed,
+                    chain_ops=chain_ops,
+                    rounds=rounds,
+                    roofline=roofline,
+                )
+                workloads["cpu_retrieval"] = ret_res
+                parity_checks.append(("cpu_retrieval", bool(ret_res["parity_pass"]), str(ret_res["parity_sha256"])))
+        finally:
+            raw_agx = agx_win.stop()
 
         # 5. Explicitly capture Row-61 finalized swap window and both peak + end physical footprint
         fp_end = fp_reader()
@@ -1318,9 +1659,17 @@ def run_benchmark(
     end_gb = round(float(fp_end["phys_footprint_gb"]), 4)
     swap_delta_mib = round(float(swap_snap.get("swap_delta_mib", 0.0)), 2)
 
+    agx_summary = build_sanitized_agx_telemetry(
+        raw_agx,
+        dvfs_prewarm_ms=eff_prewarm_ms if uses_gpu else 0.0,
+        gpu_active_workload=uses_gpu,
+        tokens=tokens,
+    )
+
     hygiene: dict[str, Any] = {
         "peak_phys_footprint_gb": peak_gb,
         "end_phys_footprint_gb": end_gb,
+        "safe_wired_limit_gb": round(safe_wired_bytes / (1024.0**3), 3) if safe_wired_bytes > 0 else None,
         "swap_start_mib": round(float(swap_snap.get("swap_start_mib", 0.0)), 2),
         "swap_end_mib": round(float(swap_snap.get("swap_end_mib", 0.0)), 2),
         "swap_delta_mib": swap_delta_mib,
@@ -1336,7 +1685,7 @@ def run_benchmark(
         "submission_eligible": False,
     }
 
-    outcomes = _build_human_outcome_cards(profile, hw_summary, roofline, workloads, hygiene)
+    outcomes = _build_human_outcome_cards(profile, hw_summary, roofline, workloads, hygiene, agx_summary)
 
     receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -1344,17 +1693,22 @@ def run_benchmark(
         "profile": profile,
         "hardware": hw_summary,
         "roofline": roofline,
+        "agx_telemetry": agx_summary,
         "workloads": workloads,
         "outcomes": outcomes,
         "hygiene": hygiene,
     }
 
-    # Submission eligibility ALWAYS requires full strict gates (including quiescence).
-    strict_failures = evaluate_receipt_gates(receipt, require_quiescent=True)
+    # Submission eligibility ALWAYS requires full strict gates (quiescence + GPU P-state health).
+    strict_failures = evaluate_receipt_gates(receipt, require_quiescent=True, require_gpu_clock_health=True)
     receipt["hygiene"]["submission_eligible"] = len(strict_failures) == 0
 
-    # Active CLI fail-closed gate (swap > 0 and parity failure can NEVER be bypassed).
-    active_failures = evaluate_receipt_gates(receipt, require_quiescent=not allow_non_quiescent)
+    # Active CLI fail-closed gate (swap > 0, recovery_delta > 0, bw_sanity suspect, and parity failure can NEVER be bypassed).
+    active_failures = evaluate_receipt_gates(
+        receipt,
+        require_quiescent=not allow_non_quiescent,
+        require_gpu_clock_health=False,
+    )
     if active_failures:
         raise BenchmarkGateError(active_failures, receipt=receipt)
 
@@ -1444,10 +1798,12 @@ __all__ = [
     "DEFAULT_M4_GPU_LOCK_PATH",
     "DEFAULT_M5_GPU_LOCK_PATH",
     "MIN_CHAIN_OPS",
+    "MIN_GPU_PEAK_MHZ_PCT",
     "SCHEMA_VERSION",
     "SUPPLEMENTAL_M1_M3_PROFILES",
     "VALID_PROFILES",
     "build_arg_parser",
+    "build_sanitized_agx_telemetry",
     "build_sanitized_hardware_summary",
     "check_repeatability_drift",
     "compute_roofline_utilization",

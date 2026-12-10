@@ -23,6 +23,7 @@ _EXPORTS = {
     "Qwen4GrammarHelper": "grammar",
     "Qwen4VocabRemapper": "vocab",
     "ZipfianPackedPLECache": "ple",
+    "should_use_ple_nocache": "ple",
     "QSASnapshot": "qsa",
     "FastQwen4RollingEngine": "rolling",
     "GenerationBatchResult": "rolling",

@@ -541,23 +541,24 @@ def _is_feasible_split_crc(n: int, alpha: float, bound_b: float) -> bool:
         return False
     if alpha >= bound_b:
         return True
-    prod = alpha * float(n + 1)
-    if prod >= bound_b + 1e-11 * bound_b:
-        return True
-    if prod <= bound_b - 1e-11 * bound_b:
-        return False
+    if n < (1 << 53) and alpha >= 1e-290 and bound_b >= 1e-290:
+        prod = alpha * float(n + 1)
+        if math.isfinite(prod):
+            if prod >= bound_b + 1e-11 * bound_b:
+                return True
+            if prod <= bound_b - 1e-11 * bound_b:
+                return False
     return Fraction(str(bound_b)) <= Fraction(str(alpha)) * (n + 1)
 
 
 def _min_n_split_crc(alpha: float, bound_b: float) -> int:
     if alpha >= bound_b:
         return 1
-    est = max(1, int(math.ceil(bound_b / alpha)) - 1)
-    while est > 1 and _is_feasible_split_crc(est - 1, alpha, bound_b):
-        est -= 1
-    while not _is_feasible_split_crc(est, alpha, bound_b):
-        est += 1
-    return est
+    # Exact rational ceiling: smallest n >= 1 with bound_b / (n + 1) <= alpha  <=>  n >= ceil(bound_b / alpha) - 1.
+    fb = Fraction(str(bound_b))
+    fa = Fraction(str(alpha))
+    q, rem = divmod(fb.numerator * fa.denominator, fb.denominator * fa.numerator)
+    return max(1, int(q + (1 if rem else 0) - 1))
 
 
 def _is_feasible_scrc_i_dkw(n: int, alpha: float, xi: float, delta: float, bound_b: float) -> bool:
@@ -606,12 +607,24 @@ def _is_feasible_scrc_pac_rcps(
 def _min_n_scrc_pac_rcps(alpha: float, delta_per: float, bound_b: float, is_binary: bool) -> int:
     if alpha >= bound_b:
         return 1
+    log_inv_dp = -math.log(delta_per)
     p0 = alpha / bound_b
-    est = max(1, int(math.ceil(math.log(1.0 / delta_per) / (-math.log1p(-p0)))))
-    while est > 1 and _is_feasible_scrc_pac_rcps(est - 1, alpha, delta_per, bound_b, is_binary):
-        est -= 1
-    while not _is_feasible_scrc_pac_rcps(est, alpha, delta_per, bound_b, is_binary):
-        est += 1
+    use_exact = (not math.isfinite(p0)) or p0 < 1e-15
+    if not use_exact:
+        denom = -math.log1p(-p0)
+        ratio = log_inv_dp / denom if denom > 0.0 else math.inf
+        use_exact = (not math.isfinite(ratio)) or ratio >= float(1 << 53)
+    if use_exact:
+        # For tiny p0 = alpha / bound_b, -log1p(-p0) == p0 to 15+ digits -> ceil(log(1/delta_per) * B / alpha).
+        frac = Fraction(str(log_inv_dp)) * Fraction(str(bound_b)) / Fraction(str(alpha))
+        q, rem = divmod(frac.numerator, frac.denominator)
+        return max(1, int(q + (1 if rem else 0)))
+    est = max(1, int(math.ceil(ratio)))
+    if est < (1 << 53):
+        while est > 1 and _is_feasible_scrc_pac_rcps(est - 1, alpha, delta_per, bound_b, is_binary):
+            est -= 1
+        while est < (1 << 53) and not _is_feasible_scrc_pac_rcps(est, alpha, delta_per, bound_b, is_binary):
+            est += 1
     return est
 
 
@@ -624,22 +637,39 @@ def _is_feasible_scrc_pac_dkw(
 ) -> bool:
     if n <= 0:
         return False
-    eps_f = math.sqrt(math.log(2.0 / delta) / (2.0 * float(n)))
+    c_f = math.log(2.0) - math.log(delta)
+    eps_f = math.sqrt(c_f / (2.0 * float(n)))
     if eps_f >= 1.0:
         return False
-    eps_l = eps_f if m_slices == 1 else math.sqrt(math.log((2.0 * float(m_slices)) / delta) / (2.0 * float(n)))
+    c_l = c_f if m_slices == 1 else (math.log(2.0 * float(m_slices)) - math.log(delta))
+    eps_l = eps_f if m_slices == 1 else math.sqrt(c_l / (2.0 * float(n)))
     return (bound_b * eps_l) / (1.0 - eps_f) <= alpha
 
 
 def _min_n_scrc_pac_dkw(alpha: float, delta: float, bound_b: float, m_slices: int) -> int:
-    c_f = math.log(2.0 / delta)
-    c_l = c_f if m_slices == 1 else math.log((2.0 * float(m_slices)) / delta)
-    num = (bound_b * math.sqrt(c_l) + alpha * math.sqrt(c_f)) ** 2
-    est = max(1, int(math.ceil(num / (2.0 * alpha * alpha))))
-    while est > 1 and _is_feasible_scrc_pac_dkw(est - 1, alpha, delta, bound_b, m_slices):
-        est -= 1
-    while not _is_feasible_scrc_pac_dkw(est, alpha, delta, bound_b, m_slices):
-        est += 1
+    c_f = math.log(2.0) - math.log(delta)
+    c_l = c_f if m_slices == 1 else (math.log(2.0 * float(m_slices)) - math.log(delta))
+    sqrt_cf = math.sqrt(c_f)
+    sqrt_cl = math.sqrt(c_l)
+    r_ba = bound_b / alpha
+    if (not math.isfinite(r_ba)) or r_ba >= 1e7:
+        # Exact Fraction quadratic ceiling: ceil(((B/alpha)*sqrt(c_l) + sqrt(c_f))^2 / 2)
+        term = (Fraction(str(bound_b)) / Fraction(str(alpha))) * Fraction(str(sqrt_cl)) + Fraction(str(sqrt_cf))
+        frac = (term * term) / 2
+        q, rem = divmod(frac.numerator, frac.denominator)
+        return max(1, int(q + (1 if rem else 0)))
+    ratio = ((r_ba * sqrt_cl + sqrt_cf) ** 2) * 0.5
+    if (not math.isfinite(ratio)) or ratio >= float(1 << 53):
+        term = (Fraction(str(bound_b)) / Fraction(str(alpha))) * Fraction(str(sqrt_cl)) + Fraction(str(sqrt_cf))
+        frac = (term * term) / 2
+        q, rem = divmod(frac.numerator, frac.denominator)
+        return max(1, int(q + (1 if rem else 0)))
+    est = max(1, int(math.ceil(ratio)))
+    if est < (1 << 53):
+        while est > 1 and _is_feasible_scrc_pac_dkw(est - 1, alpha, delta, bound_b, m_slices):
+            est -= 1
+        while est < (1 << 53) and not _is_feasible_scrc_pac_dkw(est, alpha, delta, bound_b, m_slices):
+            est += 1
     return est
 
 
@@ -1388,8 +1418,8 @@ def calibrate_scrc_pac_dkw(
     is_binary_eff = _resolve_is_binary(losses, b_val, is_binary)
     m_slices = 1 if is_binary_eff else int(cont_slices)
 
-    c_f = math.log(2.0 / d_val)
-    c_l = c_f if is_binary_eff else math.log((2.0 * float(m_slices)) / d_val)
+    c_f = math.log(2.0) - math.log(d_val)
+    c_l = c_f if is_binary_eff else (math.log(2.0 * float(m_slices)) - math.log(d_val))
     inv_2n = 1.0 / (2.0 * float(n))
     eps_f = math.sqrt(c_f * inv_2n)
     eps_l = eps_f if is_binary_eff else math.sqrt(c_l * inv_2n)

@@ -56,11 +56,12 @@ test-cpu: hw-check
 	@set +e; \
 	rc1a=0; rc1b=0; rc2=0; rc3=0; rc4=0; rc5=0; rc6=0; \
 	echo "==> [test-cpu 1a/7] shared / decision / emb2 / gpt-oss CPU suites"; \
-	$(PYTHON) -m pytest -v \
+	NO_PROXY=127.0.0.1,localhost http_proxy= https_proxy= HTTP_PROXY= HTTPS_PROXY= $(PYTHON) -m pytest -v \
 		packages/fast-shared/tests/test_ir_dtype_guard_cpu.py \
 		packages/fast-shared/tests/test_argmax_cpu.py \
 		packages/fast-shared/tests/test_fast_shared.py \
 		packages/fast-shared/tests/test_fast_shared_hoisted_cpu.py \
+		packages/fast-shared/tests/test_gdn_chunkwise_wy_cpu.py \
 		packages/fast-shared/tests/test_gdn_tree_wy_cpu.py \
 		packages/fast-shared/tests/test_grammar_deepcopy_cpu.py \
 		packages/fast-shared/tests/test_gaad_zero_clone_grammar_cpu.py \
@@ -75,6 +76,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_parquet_pipeline_v2_cpu.py \
 		packages/fast-shared/tests/test_croq_extractconf_cpu.py \
 		packages/fast-shared/tests/test_croq_online_group_cpu.py \
+		packages/fast-shared/tests/test_croq_selective_risk_cpu.py \
 		packages/fast-shared/tests/test_ane_ffn_cpu.py \
 		packages/fast-shared/tests/test_v23_track_b_cpu.py \
 		packages/fast-shared/tests/test_rd_winners_cpu.py \
@@ -138,6 +140,20 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_wave5_gptq_fp16_scales_cpu.py \
 		packages/fast-shared/tests/test_hardening_fixes_cpu.py \
 		packages/fast-shared/tests/test_uma_candidate_head_cpu.py \
+		packages/fast-shared/tests/test_agx_telemetry_cpu.py \
+		packages/fast-shared/tests/test_anthropic_api_cpu.py \
+		packages/fast-shared/tests/test_hw_bench_cli_cpu.py \
+		packages/fast-shared/tests/test_idle_evict_cpu.py \
+		packages/fast-shared/tests/test_idle_evict_prefix_relay_cpu.py \
+		packages/fast-shared/tests/test_loomkv_prefix_disk_cpu.py \
+		packages/fast-shared/tests/test_openai_server_upgrades_cpu.py \
+		packages/fast-shared/tests/test_prefix_disk_cpu.py \
+		packages/fast-shared/tests/test_prefix_pinning_cpu.py \
+		packages/fast-shared/tests/test_rolling_prefix_and_radixflow_cpu.py \
+		packages/fast-shared/tests/test_rolling_server_cpu.py \
+		packages/fast-shared/tests/test_self_consistency_cpu.py \
+		packages/fast-shared/tests/test_server_session_wired_cpu.py \
+		packages/fast-shared/tests/test_suffix_drafter_cpu.py \
 		packages/fast-decision-models/tests/test_constraints_cpu.py \
 		packages/fast-decision-models/tests/test_fewshot_router_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_prefix_tree_cpu.py \
@@ -152,6 +168,7 @@ test-cpu: hw-check
 		packages/fast-decision-models/tests/test_two_level_calibration_cpu.py \
 		packages/fast-decision-models/tests/test_reward_model_cpu.py \
 		packages/fast-decision-models/tests/test_calibration_cascade_cpu.py \
+		packages/fast-decision-models/tests/test_calibration_pac_cpu.py \
 		packages/fast-decision-models/tests/test_pareto_ltt_fst_cpu.py \
 		packages/fast-decision-models/tests/test_prefix_tree_cpu.py \
 		packages/fast-decision-models/tests/test_prefix_tree_rollback_cpu.py \
@@ -164,10 +181,12 @@ test-cpu: hw-check
 		packages/fast-gpt-oss/tests/test_router_precision_guard_cpu.py \
 		packages/fast-gpt-oss/tests/test_v23_track_c_gpt_oss_regressions.py \
 		packages/fast-gpt-oss/tests/test_wave7_reserve_and_prefix_tree_cpu.py \
+		packages/fast-gpt-oss/tests/test_prefix_disk_gpt_oss_cpu.py \
+		packages/fast-gpt-oss/tests/test_serve_rolling_sse_gpt_oss_cli_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \
 	rc1a=$$?; \
 	echo "==> [test-cpu 1b/7] qwen3 / qwen4 / ocr / gemma4 / repo CPU suites"; \
-	$(PYTHON) -m pytest -v \
+	NO_PROXY=127.0.0.1,localhost http_proxy= https_proxy= HTTP_PROXY= HTTPS_PROXY= $(PYTHON) -m pytest -v \
 		packages/fast-qwen3/tests/test_fast_qwen3_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_gdn_state_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_gdn_exact_cpu.py \
@@ -179,10 +198,15 @@ test-cpu: hw-check
 		packages/fast-qwen3/tests/test_fast_qwen3_l5_direct_load_cpu.py \
 		packages/fast-qwen3/tests/test_wave4_kernels_and_think_reserve_cpu.py \
 		packages/fast-qwen3/tests/test_fs_4b1t_qwen3_neg_inf_masks_cpu.py \
+		packages/fast-qwen3/tests/test_prefix_disk_qwen3_cli_cpu.py \
+		packages/fast-qwen3/tests/test_prefix_disk_wiring_cpu.py \
+		packages/fast-qwen3/tests/test_serve_rolling_sse_qwen3_cli_cpu.py \
+		packages/fast-qwen3/tests/test_session_suffix_b1_qwen3_cpu.py \
 		packages/fast-qwen4/tests/test_cold_candidate_fallback_cpu.py \
 		packages/fast-qwen4/tests/test_e8_direct_load_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_tokenizer_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_layers_cpu.py \
+		packages/fast-qwen4/tests/test_ple_fast_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_model_engine_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_rolling_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_mtp_cpu.py \
@@ -203,6 +227,9 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_wave4_switch_glu_mixed_cpu.py \
 		packages/fast-qwen4/tests/test_wave5_qwen4_packager_cpu.py \
 		packages/fast-qwen4/tests/test_fs_4b1t_shared_expert_gate_fp32_cpu.py \
+		packages/fast-qwen4/tests/test_prefix_disk_qwen4_engine_cli_cpu.py \
+		packages/fast-qwen4/tests/test_prefix_disk_rolling_cpu.py \
+		packages/fast-qwen4/tests/test_serve_rolling_sse_qwen4_cli_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_deskew_alignment_cpu.py \
@@ -231,9 +258,12 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_batch_parity_cpu.py \
 		packages/fast-ocr/tests/test_ocr_accuracy_cpu.py \
 		packages/fast-ocr/tests/test_ocr_3d_split_crc_cpu.py \
+		packages/fast-ocr/tests/test_conformal_escalation_cpu.py \
+		packages/fast-ocr/tests/test_logprob_confidence_cpu.py \
 		packages/fast-ocr/tests/test_ovis_candidate_fallback_cpu.py \
 		packages/fast-ocr/tests/test_s1_ocr_guard_cpu.py \
 		packages/fast-ocr/tests/test_ovis_gaad_zero_clone_cpu.py \
+		packages/fast-ocr/tests/test_ovis_session_suffix_cpu.py \
 		packages/fast-gemma4/tests/test_kie_cpu.py \
 		packages/fast-gemma4/tests/test_per_doc_grammar.py \
 		packages/fast-gemma4/tests/test_packager_cpu.py \
@@ -253,6 +283,12 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_v23_track_c_regressions.py \
 		packages/fast-gemma4/tests/test_keqv_v_only_cpu.py \
 		packages/fast-gemma4/tests/test_b_gt_8_loop_decode_fn_cpu.py \
+		packages/fast-gemma4/tests/test_b1_single_prefill_cpu.py \
+		packages/fast-gemma4/tests/test_prefix_disk_gemma4_cli_cpu.py \
+		packages/fast-gemma4/tests/test_prefix_disk_gemma4_cpu.py \
+		packages/fast-gemma4/tests/test_serve_rolling_sse_cli_cpu.py \
+		packages/fast-gemma4/tests/test_session_suffix_b1_cpu.py \
+		packages/fast-gemma4/tests/test_suffix_mtp_cascade_cpu.py \
 		packages/fast-gemma4/tests/test_apple10_force_fused_sdpa_cpu.py \
 		packages/fast-gemma4/tests/test_wave4_mtp_and_think_reserve_cpu.py \
 		packages/fast-gemma4/tests/test_wave4_tiered_ple_cpu.py \
