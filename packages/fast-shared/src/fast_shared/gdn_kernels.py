@@ -4456,11 +4456,34 @@ def gdn_chunkwise_wy_should_auto(
 ) -> bool:
     """Auto-crossover policy for zero-spill Chunkwise WY GDN prefill (`fs-3b5m` / `fs-r4vz`).
 
-    Stays fail-closed (`False`) on Apple9 (M4 Pro), where live paired ABBA across 37 shapes in
-    `fast-pplx`, `fast-qwen3`, and `fast-decision-models` (`B=1..8`, `T=128..4096`, FP16/BF16,
-    unmasked & `seg_flags`, FP32/INT8/EF4) confirmed `0.400x–0.713x` vs register-resident
-    `GdnDecodeShared` / `mx.fast.gated_delta_update`. Apple10 (M5 NAX) calibration in `fs-3b5m`
-    Part B updates this single hook to unlock all consumers uniformly.
+    Stays fail-closed (`False`) on both Apple9 (M4 Pro) and Apple10 (M5 NAX):
+    - **Apple9 (M4 Pro):** Live paired ABBA across 37 shapes in `fast-pplx`, `fast-qwen3`, and
+      `fast-decision-models` (`B=1..8`, `T=128..4096`, FP16/BF16, unmasked & `seg_flags`,
+      FP32/INT8/EF4) confirmed `0.400x–0.713x` vs register-resident `GdnDecodeShared` /
+      `mx.fast.gated_delta_update`.
+    - **Apple10 (Base M5, macOS 27.2.1, MLX 0.32.5, `fs-3b5m` Part B):** All 14 audited WY
+      Metal variants compiled with `0 B` Apple10 Mach-O stack spill and `const_device_violation=False`
+      (`prep` `8,720 B` TG, `scan` `8,448 B` TG), `y_SNR=93.3–132.3 dB`, FP32 `S_SNR=138.5–139.1 dB`,
+      `int8_ef4` `S_SNR=66.99 dB` (exact match to `GdnDecodeShared`), `0.0` `seg_flags` cross-doc
+      leak, and `swap_delta=-72.00 MiB`. Across 117 paired ABBA/ABC-CBA configurations
+      (`B=1..16`, `T=128..4096`, `Hk in {8,16}`, `Hv in {16,32}`, `Dk=Dv=128`, FP16/BF16,
+      carried & `state=None`, unmasked & `seg_flags`, `fp32`/`bf16`/`int8_blk32`/`int8_ef4`),
+      **`0/117` reached the `>= 1.15x` auto-enable gate** (max `0.90x` vs `GdnDecodeShared`,
+      max `0.69x` vs native `mx.fast.gated_delta_update`):
+      * `fast-pplx` (`Hk=8, Hv=16, FP16`): `0.73x–0.90x` (`fp32`), `0.36x–0.73x` (`int8_blk32`),
+        `0.61x–0.77x` (`seg_flags`) vs `GdnDecodeShared`.
+      * `fast-pplx-0.6B` / `Kev-0.8B` (`Hk=16, Hv=16, FP16/BF16`): `0.73x–0.88x` vs
+        `GdnDecodeShared`, `0.48x–0.69x` vs `mx.fast.gated_delta_update` (`0.68x` on `int8_blk32`).
+      * `fast-qwen3` / `fast-qwen4` (`Hk=16, Hv=32, BF16`): `0.74x–0.82x` vs `GdnDecodeShared`
+        and `0.46x–0.60x` vs `mx.fast.gated_delta_update` (`fp32`/`bf16`), and `0.16x–0.66x` vs
+        fused `GdnDecodeShared` (`0.55x–0.92x` vs `mx.fast` + requant) on `int8_ef4`.
+      Roofline cause: FP32 `simdgroup_matrix<float, 8, 8>` shares Apple10 FP32 SIMD ALUs with
+      scalar `GdnDecodeShared` (no NAX matmul boost; at `B=8, T=1024, Hv=32`, `scan=15.69 ms`
+      alone exceeds `GdnDecodeShared=14.41 ms`, plus `prep=2.89 ms` and `Ab`/`QK_g` DRAM traffic),
+      native `mx.fast.gated_delta_update` (`8.54–8.69 ms`) uses reduced-precision NAX (`~60 dB`
+      `S_SNR`), and `int8_*` modes incur unfused dequant/quant overhead vs register-fused
+      `GdnDecodeShared`. Explicit `chunkwise_wy="on"` / `FAST_SILICON_GDN_CHUNKWISE_WY=1` remains
+      supported for opt-in full-FP32 (`~139 dB`) chunked WY runs.
     """
     _ = (t_len, dk, dv, batch_size, state_mode, apple10_nax, has_seg_flags)
     return False
