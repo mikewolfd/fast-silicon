@@ -14,6 +14,7 @@ from .models import (
     ANE_WORKLOAD_CLASSES,
     CPU_WORKLOAD_CLASSES,
     GPU_WORKLOAD_CLASSES,
+    MEM_WORKLOAD_CLASSES,
     BurdenState,
     JobRecord,
     JobState,
@@ -113,6 +114,7 @@ class JobScore:
     starvation_promoted: bool
     promotion_reason: str | None
     sort_key: tuple[int, int, float, float, str]
+    effective_priority: int = 0
 
 
 @dataclass(frozen=True)
@@ -298,7 +300,13 @@ class BoPFAgedSJFPolicy:
         return True, "ok"
 
     def _is_node_pressured(self, node: NodeRecord) -> tuple[bool, bool, str]:
-        """Return (is_pressured, is_critical, reason)."""
+        """Return (is_pressured, is_critical, reason).
+
+        Non-swap pressure signals (VM pressure, thermal, CLTM, non-swap burden)
+        take precedence over ``swap_delta`` so ``can_node_admit`` can decouple pure
+        swap-delta spikes for normal non-strict GPU jobs while still blocking on any
+        genuine VM/thermal/CLTM/UMA pressure.
+        """
         tel = node.telemetry
         cfg = node.config
         vm_pressure = str(tel.vm_pressure).lower() if tel.vm_pressure is not None else "unknown"
@@ -310,16 +318,8 @@ class BoPFAgedSJFPolicy:
             return True, True, "vm_pressure_critical"
         if _thermal_rank(thermal_state) >= _THERMAL_ORDER["critical"]:
             return True, True, "thermal_critical"
-        if tel.burden_state == BurdenState.PRESSURED:
-            return True, False, "burden_pressured"
         if vm_pressure == "warn":
             return True, False, "vm_pressure_warn"
-        if swap_delta > cfg.swap_delta_halt_mib:
-            return (
-                True,
-                False,
-                f"swap_delta({swap_delta:.1f}>{cfg.swap_delta_halt_mib:.1f})",
-            )
         if _thermal_rank(thermal_state) >= _thermal_rank(cfg.thermal_backpressure_level):
             return True, False, f"thermal_backpressure({thermal_state})"
         if gpu_cltm > cfg.cltm_clamp_threshold:
@@ -328,6 +328,27 @@ class BoPFAgedSJFPolicy:
                 False,
                 f"cltm_clamped({gpu_cltm:.2f}>{cfg.cltm_clamp_threshold:.2f})",
             )
+        uma_used_frac: float | None = None
+        if tel.free_uma_gb is not None and node.caps.mem_gb > 0.0:
+            uma_used_frac = (float(node.caps.mem_gb) - float(tel.free_uma_gb)) / float(
+                node.caps.mem_gb
+            )
+        uma_over_cap = uma_used_frac is not None and uma_used_frac > cfg.max_uma_fraction
+        if uma_over_cap and tel.burden_state == BurdenState.PRESSURED:
+            assert uma_used_frac is not None
+            return (
+                True,
+                False,
+                f"uma_over_cap({uma_used_frac:.2f}>{cfg.max_uma_fraction:.2f})",
+            )
+        if swap_delta > cfg.swap_delta_halt_mib:
+            return (
+                True,
+                False,
+                f"swap_delta({swap_delta:.1f}>{cfg.swap_delta_halt_mib:.1f})",
+            )
+        if tel.burden_state == BurdenState.PRESSURED:
+            return True, False, "burden_pressured"
         return False, False, ""
 
     def can_node_admit(
@@ -393,18 +414,33 @@ class BoPFAgedSJFPolicy:
         if critical:
             return AdmissionDecision(False, f"critical_pressure:{pressure_reason}")
         if pressured:
-            if (
+            is_swap_delta_only = pressure_reason.startswith("swap_delta(")
+            is_normal_gpu = job.workload_class in GPU_WORKLOAD_CLASSES and not is_strict
+            if is_swap_delta_only and is_normal_gpu:
+                # Normal non-strict GPU workloads are decoupled from transient 10s
+                # swap-delta spikes as long as VM pressure, thermal/CLTM, UMA
+                # headroom, and the free-swap floor remain healthy.
+                pass
+            elif (
                 job.priority >= 0
                 or job.workload_class in CPU_WORKLOAD_CLASSES
+                or job.workload_class in MEM_WORKLOAD_CLASSES
                 or is_strict
             ):
+                if job.workload_class in GPU_WORKLOAD_CLASSES and bool(
+                    tel.external_flock_held
+                ):
+                    return AdmissionDecision(
+                        False,
+                        f"external_flock_held+pressured_backpressure:{pressure_reason}",
+                    )
                 return AdmissionDecision(False, f"pressured_backpressure:{pressure_reason}")
 
         # 6. External legacy flock check for GPU / bench workloads.
         if job.workload_class in GPU_WORKLOAD_CLASSES and bool(tel.external_flock_held):
             return AdmissionDecision(False, "external_flock_held")
 
-        # 7. Unified UMA memory budget & live free UMA floor.
+        # 7. Unified UMA memory budget, live free UMA floor, and free swap floor.
         active_mem_gb = sum(j.mem_gb for j in active_jobs)
         max_uma_gb = node.caps.mem_gb * cfg.max_uma_fraction
         if active_mem_gb + job.mem_gb > max_uma_gb + 1e-9:
@@ -422,6 +458,17 @@ class BoPFAgedSJFPolicy:
             return AdmissionDecision(
                 False,
                 f"free_uma_below_floor({effective_free_uma:.1f}<{job.min_free_mem_gb:.1f})",
+            )
+
+        swap_floor_mib = max(float(cfg.min_free_swap_mb), float(job.min_free_swap_mb))
+        if (
+            tel.swap_free_mib is not None
+            and swap_floor_mib > 0.0
+            and float(tel.swap_free_mib) + 1e-9 < swap_floor_mib
+        ):
+            return AdmissionDecision(
+                False,
+                f"low_free_swap({float(tel.swap_free_mib):.1f}<{swap_floor_mib:.1f})",
             )
 
         # 8. PhaseGate co-execution matrix & strict quiescence gate.
@@ -448,6 +495,7 @@ class BoPFAgedSJFPolicy:
             j for j in active_jobs if j.workload_class == WorkloadClass.ANE_HEAVY
         ]
         active_cpu = [j for j in active_jobs if j.workload_class in CPU_WORKLOAD_CLASSES]
+        active_mem = [j for j in active_jobs if j.workload_class in MEM_WORKLOAD_CLASSES]
         active_cpu_cores = sum(j.cpu_cores for j in active_jobs)
 
         ext_contenders = int(tel.external_contenders) if tel.external_contenders is not None else 0
@@ -469,6 +517,7 @@ class BoPFAgedSJFPolicy:
                 bool(active_cpu)
                 and not active_gpu
                 and not active_ane
+                and not active_mem
                 and node.reserved_strict_job_id == job.job_id
                 and tel.burden_state == BurdenState.RESERVING_STRICT
                 and tel.active_jobs == 0
@@ -477,7 +526,7 @@ class BoPFAgedSJFPolicy:
                     for j in active_cpu
                 )
             )
-            if active_gpu or active_ane or (active_cpu and not paused_cpu_only):
+            if active_gpu or active_ane or active_mem or (active_cpu and not paused_cpu_only):
                 return AdmissionDecision(
                     False,
                     "strict_needs_drain",
@@ -561,6 +610,22 @@ class BoPFAgedSJFPolicy:
                 return AdmissionDecision(False, "ane_slot_busy")
             return AdmissionDecision(True, "admitted_ane")
 
+        # Memory-heavy workloads (mem_heavy).
+        if job.workload_class in MEM_WORKLOAD_CLASSES:
+            if active_mem:
+                return AdmissionDecision(False, "mem_heavy_slot_busy")
+            total_cores = (
+                node.caps.cpu_cores
+                if node.caps.cpu_cores > 0
+                else (node.caps.perf_cores + node.caps.eff_cores)
+            )
+            if total_cores > 0 and (active_cpu_cores + job.cpu_cores) > total_cores:
+                return AdmissionDecision(
+                    False,
+                    f"cpu_cores_exhausted({active_cpu_cores + job.cpu_cores}/{total_cores})",
+                )
+            return AdmissionDecision(True, "admitted_mem_heavy")
+
         return AdmissionDecision(True, "admitted")
 
     def score_job(
@@ -586,14 +651,18 @@ class BoPFAgedSJFPolicy:
             promotion_reason = "max_wait_sec"
 
         starvation_promoted = promotion_reason is not None
+        raw_priority = int(job.priority)
+        effective_priority = 0 if (starvation_promoted and raw_priority >= 1) else raw_priority
 
         if starvation_promoted:
-            # Priority band FIRST, then promoted FIFO by (enqueued_at, job_id).
-            sort_key = (int(job.priority), 0, float(job.enqueued_at), 0.0, job.job_id)
+            # Effective priority band FIRST (starved priority >= 1 promotes to 0 so it
+            # beats newly arriving priority=0 jobs while still yielding to urgent priority < 0),
+            # then promoted FIFO by (enqueued_at, job_id).
+            sort_key = (effective_priority, 0, float(job.enqueued_at), 0.0, job.job_id)
         else:
             # Priority band FIRST, then non-promoted hyperbolic aged_est, then FIFO tie-break.
             sort_key = (
-                int(job.priority),
+                effective_priority,
                 1,
                 float(aged_est),
                 float(job.enqueued_at),
@@ -602,7 +671,7 @@ class BoPFAgedSJFPolicy:
 
         return JobScore(
             job_id=job.job_id,
-            priority=int(job.priority),
+            priority=raw_priority,
             est_sec=float(job.est_sec),
             waited_sec=waited,
             aged_est_sec=aged_est,
@@ -612,6 +681,7 @@ class BoPFAgedSJFPolicy:
             starvation_promoted=starvation_promoted,
             promotion_reason=promotion_reason,
             sort_key=sort_key,
+            effective_priority=effective_priority,
         )
 
     def score_node_for_job(
@@ -761,7 +831,10 @@ class BoPFAgedSJFPolicy:
         # reserve the node rather than admitting new lower/equal-priority jobs that would starve it.
         if strict_drain:
             top_strict_score, top_strict_job = strict_drain[0]
-            if not admissible or top_strict_score.priority <= admissible[0][0].priority:
+            if (
+                not admissible
+                or top_strict_score.effective_priority <= admissible[0][0].effective_priority
+            ):
                 return SelectionResult(
                     selected_job=None,
                     score=top_strict_score,
@@ -892,6 +965,7 @@ class BoPFAgedSJFPolicy:
                 "queue": job.queue,
                 "state": str(job.state),
                 "priority": jscore.priority,
+                "effective_priority": jscore.effective_priority,
                 "workload_class": str(job.workload_class),
                 "est_sec": jscore.est_sec,
                 "waited_sec": round(jscore.waited_sec, 2),
@@ -911,3 +985,115 @@ class BoPFAgedSJFPolicy:
 
         scored_entries.sort(key=lambda item: item[0])
         return [entry for _, entry in scored_entries]
+
+
+def estimate_queue_etas(
+    jobs: Sequence[JobRecord],
+    queues: Mapping[str, QueueConfig],
+    nodes: Sequence[NodeRecord],
+    now: float,
+    *,
+    policy: SchedulingPolicy | None = None,
+) -> dict[str, dict[str, float]]:
+    """Estimate start/completion ETAs and running overruns for active and queued jobs.
+
+    Returns ``{job_id: {"start_eta_sec": float, "done_eta_sec": float, "overrun_sec": float}}``
+    for every active (``running`` / ``claimed``) and ``queued`` job.
+    """
+    import heapq
+
+    sched: SchedulingPolicy = policy if policy is not None else BoPFAgedSJFPolicy()
+    now_ts = float(now)
+
+    running_by_queue: dict[str, list[JobRecord]] = {}
+    queued_by_queue: dict[str, list[JobRecord]] = {}
+    all_queues: set[str] = set()
+
+    for job in jobs:
+        state_str = str(job.state)
+        if job.state == JobState.RUNNING or state_str == "claimed":
+            running_by_queue.setdefault(job.queue, []).append(job)
+            all_queues.add(job.queue)
+        elif job.state == JobState.QUEUED:
+            queued_by_queue.setdefault(job.queue, []).append(job)
+            all_queues.add(job.queue)
+
+    online_nodes = [
+        node
+        for node in nodes
+        if node.status == "online"
+        and not node.config.drain
+        and node.telemetry.burden_state != BurdenState.DRAINING
+    ]
+
+    etas: dict[str, dict[str, float]] = {}
+
+    for q_name in sorted(all_queues):
+        q_cfg = queues.get(q_name) or QueueConfig(name=q_name)
+        q_running = running_by_queue.get(q_name, [])
+        q_queued = queued_by_queue.get(q_name, [])
+        q_jobs = [*q_running, *q_queued]
+
+        running_rems: list[float] = []
+        for rjob in q_running:
+            start_ts = (
+                float(rjob.started_at)
+                if rjob.started_at is not None
+                else float(rjob.enqueued_at)
+            )
+            elapsed = max(0.0, now_ts - start_ts)
+            est = max(0.0, float(rjob.est_sec))
+            overrun = max(0.0, elapsed - est)
+            rem = max(0.0, est - elapsed)
+            running_rems.append(rem)
+            etas[rjob.job_id] = {
+                "start_eta_sec": 0.0,
+                "done_eta_sec": round(rem, 3),
+                "overrun_sec": round(overrun, 3),
+            }
+
+        if not q_queued:
+            continue
+
+        per_node_slots = max(1, int(q_cfg.max_concurrent))
+        if online_nodes:
+            capable_nodes = sum(
+                1
+                for node in online_nodes
+                if any(sched.matches_capabilities(node, j)[0] for j in q_jobs)
+            )
+            effective_nodes = max(1, capable_nodes)
+        else:
+            effective_nodes = 1
+        total_slots = max(1, effective_nodes * per_node_slots)
+
+        running_rems.sort()
+        if len(running_rems) < total_slots:
+            slot_heap: list[float] = [0.0] * (total_slots - len(running_rems)) + running_rems
+        else:
+            slot_heap = list(running_rems[-total_slots:])
+        heapq.heapify(slot_heap)
+
+        scored_queued = [
+            (sched.score_job(qjob, q_cfg, now_ts).sort_key, qjob) for qjob in q_queued
+        ]
+        scored_queued.sort(key=lambda pair: pair[0])
+
+        for _, qjob in scored_queued:
+            earliest_slot = heapq.heappop(slot_heap)
+            backoff_wait = (
+                max(0.0, float(qjob.not_before) - now_ts)
+                if qjob.not_before is not None and float(qjob.not_before) > now_ts
+                else 0.0
+            )
+            start_eta = max(earliest_slot, backoff_wait)
+            est = max(0.0, float(qjob.est_sec))
+            done_eta = start_eta + est
+            heapq.heappush(slot_heap, done_eta)
+            etas[qjob.job_id] = {
+                "start_eta_sec": round(start_eta, 3),
+                "done_eta_sec": round(done_eta, 3),
+                "overrun_sec": 0.0,
+            }
+
+    return etas

@@ -548,7 +548,8 @@ def test_max_wait_sec_promotion_and_priority_bands(tmp_path: Path) -> None:
             job_id="urgent",
             now=2001.0,
         )
-        # Backfill job (band 10) -> runs last.
+        # Unstarved backfill job (band 10) -> runs last even though earlier & shorter than fast-normal.
+        # (Starved priority >= 1 jobs promote to effective_priority=0 per fs-sgkq; tested separately.)
         store.submit_job(
             JobSpec(
                 cmd=["python", "backfill.py"],
@@ -557,7 +558,7 @@ def test_max_wait_sec_promotion_and_priority_bands(tmp_path: Path) -> None:
                 est_sec=1.0,
             ),
             job_id="backfill",
-            now=0.0,
+            now=1900.0,
         )
 
         order: list[str] = []
@@ -1317,10 +1318,11 @@ def test_store_crud_fencing_artifacts_and_readonly_status(tmp_path: Path) -> Non
     try:
         # Default seeded queues exist.
         queues = {q.name: q for q in store.list_queues()}
-        assert set(queues.keys()) == {"gpu", "cpu", "ane"}
+        assert set(queues.keys()) == {"gpu", "cpu", "ane", "mem"}
         assert queues["gpu"].max_concurrent == 1
         assert queues["cpu"].max_concurrent == 4
         assert queues["ane"].max_concurrent == 1
+        assert queues["mem"].max_concurrent == 1
 
         # Upsert & update queue + validation.
         custom = store.upsert_queue(QueueConfig(name="sweep", max_concurrent=2, bopf_max_jumps=3), now=10.0)
@@ -2382,6 +2384,1113 @@ def test_strict_admits_when_only_pausable_cpu_jobs_paused_under_reserving_strict
         assert c_s2.needs_strict_drain is False
     finally:
         store_shared.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Core Iteration Features (fs-sgkq, fs-tvaw, fs-h6n7, fs-t1ut, fs-hv9y)
+# ---------------------------------------------------------------------------
+
+
+def test_new_profiles_fields_wall_timeout_and_row61_helper() -> None:
+    from fast_worker.models import (
+        MEM_WORKLOAD_CLASSES,
+        NON_PAUSABLE_WORKLOAD_CLASSES,
+        compute_valid_row61,
+        effective_wall_timeout_sec,
+        sanitize_log_line,
+    )
+
+    assert WorkloadClass.MEM_HEAVY in MEM_WORKLOAD_CLASSES
+    assert WorkloadClass.MEM_HEAVY in NON_PAUSABLE_WORKLOAD_CLASSES
+
+    # mem-heavy and express profile presets.
+    mem_spec = JobSpec.from_profile("mem-heavy", ["cargo", "build", "--release"])
+    assert mem_spec.queue == "mem"
+    assert mem_spec.workload_class == WorkloadClass.MEM_HEAVY
+    assert mem_spec.mem_gb == 6.0
+    assert mem_spec.min_free_mem_gb == 2.0
+    assert mem_spec.min_free_swap_mb == 2048.0
+    assert mem_spec.cpu_cores == 2
+    assert mem_spec.pausable is False
+    assert mem_spec.quiesce == QuiesceMode.NONE
+
+    # Queue <-> WorkloadClass inference for mem queue, and pausable rejection.
+    inferred_mem = JobSpec(cmd=["echo", "m"], queue="mem")
+    assert inferred_mem.workload_class == WorkloadClass.MEM_HEAVY
+    inferred_q = JobSpec(cmd=["echo", "m"], workload_class=WorkloadClass.MEM_HEAVY)
+    assert inferred_q.queue == "mem"
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "m"], workload_class=WorkloadClass.MEM_HEAVY, pausable=True).validate()
+
+    express_spec = JobSpec.from_profile("express", ["pytest", "-q", "tests/unit_gpu.py"])
+    assert express_spec.queue == "gpu"
+    assert express_spec.workload_class == WorkloadClass.GPU_DECODE
+    assert express_spec.est_sec == 20.0
+    assert express_spec.timeout_sec == 60.0
+    assert express_spec.mem_gb == 4.0
+    assert express_spec.quiesce == QuiesceMode.NONE
+    assert express_spec.pausable is False
+
+    # New JobSpec fields normalization, delegation, and JSON round-trip.
+    rich_spec = JobSpec(
+        cmd=["python", "eval.py"],
+        est_sec=100.0,
+        tags=(" eval ", "nightly", "eval", "  ", "m4"),
+        dedupe_key="  nightly-eval-01  ",
+        unbounded=False,
+        stall_timeout_sec=180.0,
+        preflight_cmd="git status --short",
+        min_free_swap_mb=512.0,
+        cow_overlay=True,
+        artifact_sync_mode="rsync",
+        est_sec_auto=True,
+    )
+    rich_spec.validate()
+    assert rich_spec.tags == ("eval", "nightly", "m4")
+    assert rich_spec.dedupe_key == "nightly-eval-01"
+    roundtripped_spec = JobSpec.from_dict(json.loads(json.dumps(rich_spec.to_dict())))
+    assert roundtripped_spec.to_dict() == rich_spec.to_dict()
+    assert roundtripped_spec.tags == ("eval", "nightly", "m4")
+
+    # Validation failures on new JobSpec fields.
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], tags="not-a-tuple").validate()  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], tags=tuple(f"t{i}" for i in range(33))).validate()
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], tags=("a" * 65,)).validate()
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], tags=("bad\x00tag",)).validate()
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], dedupe_key="k" * 129).validate()
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], dedupe_key="bad\nkey").validate()
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], unbounded="true").validate()  # type: ignore[arg-type]
+    for bad_stall in (0.0, -5.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValidationError):
+            JobSpec(cmd=["echo", "x"], stall_timeout_sec=bad_stall).validate()  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], preflight_cmd="   ").validate()
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], preflight_cmd="echo \x00 hi").validate()
+    for bad_swap in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValidationError):
+            JobSpec(cmd=["echo", "x"], min_free_swap_mb=bad_swap).validate()  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], cow_overlay="yes").validate()  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], artifact_sync_mode="scp").validate()
+    with pytest.raises(ValidationError):
+        JobSpec(cmd=["echo", "x"], est_sec_auto="no").validate()  # type: ignore[arg-type]
+
+    # effective_wall_timeout_sec helper on both JobSpec and JobRecord.
+    s_default_short = JobSpec(cmd=["echo", "a"], est_sec=100.0)
+    assert effective_wall_timeout_sec(s_default_short) == 700.0  # max(300, 700)
+    s_default_long = JobSpec(cmd=["echo", "b"], est_sec=500.0)
+    assert effective_wall_timeout_sec(s_default_long) == 1500.0  # max(1500, 1100)
+    s_unbounded = JobSpec(cmd=["echo", "c"], est_sec=100.0, unbounded=True)
+    assert effective_wall_timeout_sec(s_unbounded) is None
+    s_explicit = JobSpec(cmd=["echo", "d"], est_sec=100.0, timeout_sec=45.0, unbounded=True)
+    assert effective_wall_timeout_sec(s_explicit) == 45.0
+
+    rec = JobRecord(
+        job_id="job-rich",
+        spec=rich_spec,
+        last_output_at=1234.5,
+        last_log_line="\x1b[32mstep 10\x00\x07\t" + ("x" * 300) + "\n",
+    )
+    assert effective_wall_timeout_sec(rec) == 700.0
+    assert rec.tags == ("eval", "nightly", "m4")
+    assert rec.dedupe_key == "nightly-eval-01"
+    assert rec.stall_timeout_sec == 180.0
+    assert rec.preflight_cmd == "git status --short"
+    assert rec.min_free_swap_mb == 512.0
+    assert rec.cow_overlay is True
+    assert rec.artifact_sync_mode == "rsync"
+    assert rec.est_sec_auto is True
+    assert rec.last_output_at == 1234.5
+    assert rec.last_log_line is not None
+    assert len(rec.last_log_line) == 240
+    assert "\x1b" not in rec.last_log_line
+    assert "\x00" not in rec.last_log_line
+    assert rec.last_log_line.startswith("step 10 ")
+    assert sanitize_log_line(None) is None
+    assert JobRecord.from_dict(rec.to_dict()).to_dict() == rec.to_dict()
+
+    # NodeConfig.min_free_swap_mb & NodeTelemetry new fields round-trip.
+    cfg = NodeConfig(min_free_swap_mb=2048.0)
+    cfg.validate()
+    assert NodeConfig.from_dict(cfg.to_dict()).min_free_swap_mb == 2048.0
+    NodeConfig(min_free_swap_mb=0.0).validate()
+    with pytest.raises(ValidationError):
+        NodeConfig(min_free_swap_mb=-10.0).validate()
+
+    tel = NodeTelemetry(swap_free_mib=4096.0, external_flock_holder="pid=4242 python bench.py")
+    assert NodeTelemetry.from_dict(tel.to_dict()).to_dict() == tel.to_dict()
+    assert NodeTelemetry.from_dict({"swap_free_mib": None, "external_flock_holder": None}).swap_free_mib is None
+
+    # JobReceipt git metadata & compute_valid_row61 helper.
+    clean_receipt = JobReceipt(
+        job_id="b1",
+        state="succeeded",
+        exit_code=0,
+        swap_delta_mib=0.0,
+        agx_util_start_pct=1.2,
+        gpu_cltm_frac=0.0,
+        quiescence_contenders_start=0,
+        git_head="abc123def",
+        git_dirty=False,
+        valid_row61=True,
+    )
+    assert JobReceipt.from_dict(clean_receipt.to_dict()).to_dict() == clean_receipt.to_dict()
+    assert compute_valid_row61(clean_receipt) is True
+    assert compute_valid_row61({"exit_code": 0}) is True
+    assert compute_valid_row61(JobReceipt(exit_code=1, state="failed")) is False
+    assert compute_valid_row61(JobReceipt(exit_code=None, state="timed_out")) is False
+    assert compute_valid_row61(JobReceipt(exit_code=0, state="failed")) is False
+    assert compute_valid_row61(JobReceipt(exit_code=0, swap_delta_mib=0.5)) is False
+    assert compute_valid_row61(JobReceipt(exit_code=0, quiescence_contenders_start=1)) is False
+    assert compute_valid_row61(JobReceipt(exit_code=0, agx_util_start_pct=5.0)) is False
+    assert compute_valid_row61(JobReceipt(exit_code=0, gpu_cltm_frac=0.20)) is False
+    assert compute_valid_row61({"exit_code": 0, "quiescence_passed": False}) is False
+    assert compute_valid_row61({"exit_code": 0, "external_contenders_pre": 2}) is False
+    assert compute_valid_row61({"exit_code": 0, "cltm_clamped": True}) is False
+    assert compute_valid_row61({"exit_code": 0, "recovery_count_delta": 1}) is False
+    assert compute_valid_row61({"exit_code": 0, "agx_util_pre_pct": 6.5}) is False
+    assert compute_valid_row61(
+        JobReceipt(exit_code=0, extra={"recovery_count_delta": 0, "quiescence_passed": True})
+    ) is True
+
+
+def test_protocol_gc_heartbeat_submit_and_status_etas_roundtrip() -> None:
+    assert protocol.ROUTE_GC == "/v1/gc"
+
+    spec = JobSpec.from_profile(
+        Profile.MEM_HEAVY,
+        ["python", "index.py"],
+        tags=("idx", "nightly"),
+        dedupe_key="idx-v1",
+        stall_timeout_sec=120.0,
+        preflight_cmd="true",
+        cow_overlay=True,
+        artifact_sync_mode="rsync",
+        est_sec_auto=True,
+    )
+    payload = protocol.build_submit_payload(spec)
+    assert payload["tags"] == ["idx", "nightly"]
+    assert payload["dedupe_key"] == "idx-v1"
+    assert payload["min_free_swap_mb"] == 2048.0
+    assert payload["cow_overlay"] is True
+    assert payload["artifact_sync_mode"] == "rsync"
+    assert payload["est_sec_auto"] is True
+
+    rec = JobRecord(job_id="job-1", spec=spec)
+    sub_res = protocol.SubmitJobResult(job=rec, deduped=True)
+    assert protocol.SubmitJobResult.from_dict(sub_res.to_dict()).to_dict() == sub_res.to_dict()
+    # Backward-compatible flattened JobRecord parsing.
+    flat_parsed = protocol.SubmitJobResult.from_dict(rec.to_dict())
+    assert flat_parsed.job.job_id == "job-1"
+    assert flat_parsed.deduped is False
+
+    hb = protocol.JobHeartbeatPayload(
+        node_id="m4-pro",
+        fencing_token=3,
+        lease_ttl_sec=45.0,
+        last_output_at=500.25,
+        last_log_line="\x1b[31mepoch 4\n",
+    )
+    hb_rt = protocol.JobHeartbeatPayload.from_dict(hb.to_dict())
+    assert hb_rt.last_output_at == 500.25
+    assert hb_rt.last_log_line == "epoch 4"
+    with pytest.raises(ValidationError):
+        protocol.JobHeartbeatPayload.from_dict({"node_id": "m4", "fencing_token": 1, "lease_ttl_sec": 0})
+
+    gc_req = protocol.GcRequest(older_than_sec=3600.0, dry_run=True)
+    assert protocol.GcRequest.from_dict(gc_req.to_dict()).to_dict() == gc_req.to_dict()
+    with pytest.raises(ValidationError):
+        protocol.GcRequest.from_dict({"older_than_sec": -1.0})
+
+    gc_res = protocol.GcResult(
+        dry_run=False,
+        older_than_sec=3600.0,
+        pruned_jobs=2,
+        pruned_job_ids=["j1", "j2"],
+        removed_files=3,
+        freed_bytes=8192,
+    )
+    assert protocol.GcResult.from_dict(gc_res.to_dict()).to_dict() == gc_res.to_dict()
+
+    status = ClusterStatus(
+        server_time=100.0,
+        etas={"job-1": {"start_eta_sec": 10.0, "done_eta_sec": 70.0, "overrun_sec": 0.0}},
+    )
+    assert ClusterStatus.from_dict(status.to_dict()).to_dict() == status.to_dict()
+    # Legacy status dict without etas key defaults to {}.
+    legacy_status = ClusterStatus.from_dict({"nodes": [], "queues": [], "jobs": [], "server_time": 5.0})
+    assert legacy_status.etas == {}
+
+
+def test_cross_priority_starvation_promotion_beats_prio0_and_yields_to_urgent(
+    tmp_path: Path,
+) -> None:
+    """Starved priority >= 1 job promotes to effective_priority=0, beats new prio=0, yields to prio<0."""
+    store = StateStore(tmp_path / "cross_prio.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=0.0,
+        )
+        # Submit a priority=1 job at t=0 with max_jumps=4.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU, ["python", "low.py"], priority=1, est_sec=60.0, max_jumps=4
+            ),
+            job_id="p1-waiter",
+            now=0.0,
+        )
+        # Four priority=0 jobs arrive later and jump ahead of p1-waiter.
+        for idx in range(4):
+            t = 10.0 + idx * 5.0
+            store.submit_job(
+                JobSpec.from_profile(Profile.GPU, ["python", f"p0_{idx}.py"], priority=0, est_sec=10.0),
+                job_id=f"p0-{idx}",
+                now=t,
+            )
+            claimed = store.claim_next_job("m4-pro", now=t + 1.0)
+            assert claimed.job is not None and claimed.job.job_id == f"p0-{idx}"
+            store.complete_job(
+                claimed.job.job_id,
+                "m4-pro",
+                claimed.job.fencing_token,
+                JobState.SUCCEEDED,
+                0,
+                now=t + 2.0,
+            )
+
+        assert store.get_job("p1-waiter").jumps_suffered == 4
+
+        # Check score_job & explain_ranking: raw priority stays 1, effective_priority is 0!
+        policy = BoPFAgedSJFPolicy()
+        q_gpu = store.get_queue("gpu")
+        p1_score = policy.score_job(store.get_job("p1-waiter"), q_gpu, now=50.0)
+        assert p1_score.starvation_promoted is True
+        assert p1_score.promotion_reason == "max_jumps"
+        assert p1_score.priority == 1
+        assert p1_score.effective_priority == 0
+        assert p1_score.sort_key == (0, 0, 0.0, 0.0, "p1-waiter")
+
+        # Submit a brand-new priority=0 job AND an urgent priority=-1 job.
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "p0_new.py"], priority=0, est_sec=5.0),
+            job_id="p0-new",
+            now=50.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "urgent.py"], priority=-1, est_sec=200.0),
+            job_id="urgent-neg1",
+            now=51.0,
+        )
+
+        status = store.build_cluster_status(include_why=True, now=52.0)
+        assert [r["job_id"] for r in status.rankings] == ["urgent-neg1", "p1-waiter", "p0-new"]
+        p1_rank = next(r for r in status.rankings if r["job_id"] == "p1-waiter")
+        assert p1_rank["priority"] == 1
+        assert p1_rank["effective_priority"] == 0
+
+        # Claim order MUST be: urgent (-1) -> starved p1-waiter (eff 0) -> fresh p0-new (0).
+        order: list[str] = []
+        for step in range(3):
+            c = store.claim_next_job("m4-pro", now=55.0 + step)
+            assert c.job is not None
+            order.append(c.job.job_id)
+            store.complete_job(
+                c.job.job_id, "m4-pro", c.job.fencing_token, JobState.SUCCEEDED, 0, now=55.5 + step
+            )
+        assert order == ["urgent-neg1", "p1-waiter", "p0-new"]
+    finally:
+        store.close()
+
+
+def test_swap_delta_decoupling_for_normal_gpu_and_free_swap_floor() -> None:
+    policy = BoPFAgedSJFPolicy()
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+    q_cpu = QueueConfig(name="cpu", max_concurrent=4)
+    q_mem = QueueConfig(name="mem", max_concurrent=1)
+
+    normal_gpu = JobRecord(
+        job_id="g-norm",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "g.py"], mem_gb=6.0, min_free_mem_gb=4.0),
+    )
+    express_gpu = JobRecord(
+        job_id="g-exp",
+        spec=JobSpec.from_profile(Profile.EXPRESS, ["pytest", "gpu_unit.py"]),
+    )
+    urgent_gpu = JobRecord(
+        job_id="g-urg",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "u.py"], priority=-10, mem_gb=6.0),
+    )
+    strict_bench = JobRecord(
+        job_id="b-strict",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+    )
+    cpu_job = JobRecord(
+        job_id="c-1",
+        spec=JobSpec.from_profile(Profile.CPU, ["pytest"], mem_gb=2.0),
+    )
+    mem_job = JobRecord(
+        job_id="m-1",
+        spec=JobSpec.from_profile(Profile.MEM_HEAVY, ["cargo", "build"]),
+    )
+
+    # 1) Pure swap_delta spike (with healthy VM/thermal/CLTM/UMA/free_swap):
+    #    allows normal non-strict GPU (both IDLE and swap-driven PRESSURED),
+    #    while blocking strict bench, CPU, and MEM_HEAVY!
+    for state in (BurdenState.IDLE, BurdenState.PRESSURED):
+        swap_spike_node = NodeRecord(
+            node_id="m4",
+            caps=_m4_pro_caps(),
+            telemetry=NodeTelemetry(
+                burden_state=state,
+                free_uma_gb=30.0,
+                swap_delta_10s_mib=256.0,
+                swap_free_mib=4096.0,
+                vm_pressure="normal",
+                thermal_state="nominal",
+                gpu_cltm_frac=0.0,
+            ),
+        )
+        assert policy.can_node_admit(swap_spike_node, q_gpu, normal_gpu, []).admitted is True
+        assert policy.can_node_admit(swap_spike_node, q_gpu, express_gpu, []).admitted is True
+        assert policy.can_node_admit(swap_spike_node, q_gpu, strict_bench, []).admitted is False
+        assert policy.can_node_admit(swap_spike_node, q_cpu, cpu_job, []).admitted is False
+        assert policy.can_node_admit(swap_spike_node, q_mem, mem_job, []).admitted is False
+
+    # 2) Swap spike PLUS vm_pressure="warn" or thermal="serious" or CLTM clamp still blocks normal GPU.
+    warn_node = NodeRecord(
+        node_id="m4",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=30.0,
+            swap_delta_10s_mib=256.0,
+            swap_free_mib=4096.0,
+            vm_pressure="warn",
+        ),
+    )
+    assert policy.can_node_admit(warn_node, q_gpu, normal_gpu, []).admitted is False
+
+    # 3) Critical VM pressure & critical thermal still hard-block even urgent GPU jobs.
+    crit_vm = NodeRecord(
+        node_id="m4",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(free_uma_gb=30.0, vm_pressure="critical", swap_free_mib=4096.0),
+    )
+    crit_therm = NodeRecord(
+        node_id="m4",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(free_uma_gb=30.0, thermal_state="critical", swap_free_mib=4096.0),
+    )
+    assert policy.can_node_admit(crit_vm, q_gpu, urgent_gpu, []).admitted is False
+    assert policy.can_node_admit(crit_therm, q_gpu, urgent_gpu, []).admitted is False
+
+    # 4) Free-swap floor: blocks when swap_free_mib < max(cfg.min_free_swap_mb, job.min_free_swap_mb),
+    #    fail-open when swap_free_mib is None, and respects 0.0 disable on node config.
+    low_swap_node = NodeRecord(
+        node_id="m4",
+        caps=_m4_pro_caps(),
+        config=NodeConfig(min_free_swap_mb=1024.0),
+        telemetry=NodeTelemetry(free_uma_gb=30.0, swap_free_mib=512.0),
+    )
+    dec_low = policy.can_node_admit(low_swap_node, q_gpu, normal_gpu, [])
+    assert dec_low.admitted is False
+    assert dec_low.reason.startswith("low_free_swap(")
+    assert policy.can_node_admit(low_swap_node, q_gpu, urgent_gpu, []).admitted is False
+    assert policy.can_node_admit(low_swap_node, q_mem, mem_job, []).admitted is False
+
+    # Node floor=0.0 disables node gate for general GPU, but mem-heavy job floor (2048 MiB) still applies.
+    no_node_floor = NodeRecord(
+        node_id="m4",
+        caps=_m4_pro_caps(),
+        config=NodeConfig(min_free_swap_mb=0.0),
+        telemetry=NodeTelemetry(free_uma_gb=30.0, swap_free_mib=1500.0),
+    )
+    assert policy.can_node_admit(no_node_floor, q_gpu, normal_gpu, []).admitted is True
+    dec_mem_swap = policy.can_node_admit(no_node_floor, q_mem, mem_job, [])
+    assert dec_mem_swap.admitted is False
+    assert "low_free_swap(1500.0<2048.0)" == dec_mem_swap.reason
+
+    # Fail-open when swap_free_mib is None.
+    unknown_swap = NodeRecord(
+        node_id="m4",
+        caps=_m4_pro_caps(),
+        config=NodeConfig(min_free_swap_mb=1024.0),
+        telemetry=NodeTelemetry(free_uma_gb=30.0, swap_free_mib=None),
+    )
+    assert policy.can_node_admit(unknown_swap, q_gpu, normal_gpu, []).admitted is True
+    assert policy.can_node_admit(unknown_swap, q_mem, mem_job, []).admitted is True
+
+
+def test_mem_heavy_queue_admission_flock_independence_and_strict_drain() -> None:
+    policy = BoPFAgedSJFPolicy()
+    q_mem = QueueConfig(name="mem", max_concurrent=1)
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+
+    mem1 = JobRecord(
+        job_id="mem-1",
+        spec=JobSpec.from_profile(Profile.MEM_HEAVY, ["cargo", "build"]),
+    )
+    mem1_running = JobRecord(
+        job_id="mem-run",
+        spec=JobSpec.from_profile(Profile.MEM_HEAVY, ["cargo", "build"]),
+        state=JobState.RUNNING,
+        node_id="m4",
+    )
+    bench = JobRecord(
+        job_id="bench-1",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+    )
+    active_bench = JobRecord(
+        job_id="bench-run",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+        state=JobState.RUNNING,
+        node_id="m4",
+    )
+
+    # 1) External GPU flock does NOT block mem_heavy!
+    flock_node = NodeRecord(
+        node_id="m4",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=30.0,
+            swap_free_mib=4096.0,
+            external_flock_held=True,
+        ),
+    )
+    dec_flock = policy.can_node_admit(flock_node, q_mem, mem1, [])
+    assert dec_flock.admitted is True
+    assert dec_flock.reason == "admitted_mem_heavy"
+
+    # 2) Runs on CPU-only Linux node (no GPU/ANE required).
+    linux_node = NodeRecord(
+        node_id="linux",
+        caps=_linux_cpu_caps(),
+        telemetry=NodeTelemetry(free_uma_gb=12.0, swap_free_mib=4096.0),
+    )
+    assert policy.can_node_admit(linux_node, q_mem, mem1, []).admitted is True
+
+    # 3) Concurrency <= 1 per node even if queue max_concurrent > 1.
+    idle_m4 = NodeRecord(
+        node_id="m4",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(free_uma_gb=30.0, swap_free_mib=4096.0),
+    )
+    q_mem_2 = QueueConfig(name="mem", max_concurrent=2)
+    dec_busy = policy.can_node_admit(idle_m4, q_mem_2, mem1, [mem1_running])
+    assert dec_busy.admitted is False
+    assert dec_busy.reason == "mem_heavy_slot_busy"
+
+    # 4) Active exclusive_bench blocks mem_heavy; incoming exclusive_bench drains active mem_heavy!
+    assert policy.can_node_admit(idle_m4, q_mem, mem1, [active_bench]).admitted is False
+    dec_drain = policy.can_node_admit(idle_m4, q_gpu, bench, [mem1_running])
+    assert dec_drain.admitted is False
+    assert dec_drain.needs_strict_drain is True
+
+
+def test_estimate_queue_etas_running_overrun_multi_slot_and_status_integration(
+    tmp_path: Path,
+) -> None:
+    from fast_worker.scheduler import estimate_queue_etas
+
+    m4 = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(free_uma_gb=36.0),
+    )
+    linux = NodeRecord(
+        node_id="linux",
+        caps=_linux_cpu_caps(),
+        telemetry=NodeTelemetry(free_uma_gb=12.0),
+    )
+    queues = {
+        "gpu": QueueConfig(name="gpu", max_concurrent=1),
+        "cpu": QueueConfig(name="cpu", max_concurrent=2),
+    }
+
+    # GPU queue: 1 running job (est=100, elapsed=40 -> rem=60), 2 queued (est=20, est=50).
+    # Note linux has no GPU so effective GPU slots == 1!
+    g_run = JobRecord(
+        job_id="g-run",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "r.py"], est_sec=100.0),
+        state=JobState.RUNNING,
+        started_at=1000.0,
+        enqueued_at=990.0,
+        node_id="m4-pro",
+    )
+    g_q1 = JobRecord(
+        job_id="g-q1",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "q1.py"], est_sec=20.0),
+        state=JobState.QUEUED,
+        enqueued_at=1010.0,
+    )
+    g_q2 = JobRecord(
+        job_id="g-q2",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "q2.py"], est_sec=50.0),
+        state=JobState.QUEUED,
+        enqueued_at=1015.0,
+    )
+    # Overrunning CPU job (est=30, elapsed=50 -> rem=0, overrun=20) on single-node 2-slot CPU queue.
+    c_run = JobRecord(
+        job_id="c-run",
+        spec=JobSpec.from_profile(Profile.CPU, ["pytest"], est_sec=30.0),
+        state=JobState.RUNNING,
+        started_at=990.0,
+        enqueued_at=980.0,
+        node_id="m4-pro",
+    )
+    c_q1 = JobRecord(
+        job_id="c-q1",
+        spec=JobSpec.from_profile(Profile.CPU, ["pytest"], est_sec=25.0),
+        state=JobState.QUEUED,
+        enqueued_at=1000.0,
+    )
+    c_q2 = JobRecord(
+        job_id="c-q2",
+        spec=JobSpec.from_profile(Profile.CPU, ["pytest"], est_sec=40.0),
+        state=JobState.QUEUED,
+        enqueued_at=1005.0,
+    )
+    c_q3 = JobRecord(
+        job_id="c-q3",
+        spec=JobSpec.from_profile(Profile.CPU, ["pytest"], est_sec=15.0),
+        state=JobState.QUEUED,
+        enqueued_at=1010.0,
+    )
+
+    etas = estimate_queue_etas(
+        [g_run, g_q1, g_q2, c_run, c_q1, c_q2, c_q3],
+        queues,
+        [m4, linux],
+        now=1040.0,
+    )
+    assert etas["g-run"] == {"start_eta_sec": 0.0, "done_eta_sec": 60.0, "overrun_sec": 0.0}
+    assert etas["g-q1"] == {"start_eta_sec": 60.0, "done_eta_sec": 80.0, "overrun_sec": 0.0}
+    assert etas["g-q2"] == {"start_eta_sec": 80.0, "done_eta_sec": 130.0, "overrun_sec": 0.0}
+    assert etas["c-run"] == {"start_eta_sec": 0.0, "done_eta_sec": 0.0, "overrun_sec": 20.0}
+
+    # Verify single-node 2-slot CPU queue fills slots in parallel monotonically.
+    etas_cpu_single = estimate_queue_etas(
+        [c_run, c_q1, c_q2, c_q3],
+        {"cpu": QueueConfig(name="cpu", max_concurrent=2)},
+        [m4],
+        now=1040.0,
+    )
+    # 2 slots both at 0.0 (c_run has rem=0.0, 2nd slot idle=0.0):
+    # c_q3 (15s) -> start 0, done 15; c_q1 (25s) -> start 0, done 25; c_q2 (40s) -> start 15, done 55!
+    assert etas_cpu_single["c-q3"] == {"start_eta_sec": 0.0, "done_eta_sec": 15.0, "overrun_sec": 0.0}
+    assert etas_cpu_single["c-q1"] == {"start_eta_sec": 0.0, "done_eta_sec": 25.0, "overrun_sec": 0.0}
+    assert etas_cpu_single["c-q2"] == {"start_eta_sec": 15.0, "done_eta_sec": 55.0, "overrun_sec": 0.0}
+
+    # Verify StateStore.build_cluster_status populates status.etas cleanly.
+    store = StateStore(tmp_path / "eta_status.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=100.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "a.py"], est_sec=60.0),
+            job_id="a",
+            now=100.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "b.py"], est_sec=30.0),
+            job_id="b",
+            now=101.0,
+        )
+        c = store.claim_next_job("m4-pro", now=102.0)
+        assert c.job is not None and c.job.job_id == "b"  # shorter est_sec=30 claimed first
+        st = store.build_cluster_status(now=112.0)
+        assert st.etas["b"] == {"start_eta_sec": 0.0, "done_eta_sec": 20.0, "overrun_sec": 0.0}
+        assert st.etas["a"] == {"start_eta_sec": 20.0, "done_eta_sec": 80.0, "overrun_sec": 0.0}
+    finally:
+        store.close()
+
+
+def test_store_migration_dedupe_auto_calibration_tags_liveness_and_gc(tmp_path: Path) -> None:
+    # 1. Idempotent schema migration on a pre-existing legacy SQLite DB (missing new columns & mem queue).
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(legacy_db))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE nodes (
+                node_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'online',
+                caps_json TEXT NOT NULL,
+                telemetry_json TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                registered_at REAL NOT NULL,
+                last_heartbeat_at REAL NOT NULL,
+                reserved_strict_job_id TEXT
+            );
+            CREATE TABLE queues (
+                name TEXT PRIMARY KEY,
+                paused INTEGER NOT NULL DEFAULT 0,
+                max_concurrent INTEGER NOT NULL DEFAULT 1,
+                aging_half_life_sec REAL NOT NULL DEFAULT 600.0,
+                bopf_max_jumps INTEGER NOT NULL DEFAULT 4,
+                default_quiesce TEXT NOT NULL DEFAULT 'none',
+                default_core_tier TEXT NOT NULL DEFAULT 'auto',
+                coexec_cpu_during_gpu_decode INTEGER NOT NULL DEFAULT 0,
+                coexec_cpu_during_gpu_prefill INTEGER NOT NULL DEFAULT 2,
+                coexec_ane_light_during_gpu INTEGER NOT NULL DEFAULT 1,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY,
+                queue TEXT NOT NULL,
+                state TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 0,
+                est_sec REAL NOT NULL DEFAULT 120.0,
+                max_wait_sec REAL NOT NULL DEFAULT 1800.0,
+                max_jumps INTEGER NOT NULL DEFAULT 4,
+                workload_class TEXT NOT NULL,
+                spec_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                enqueued_at REAL NOT NULL,
+                started_at REAL,
+                finished_at REAL,
+                not_before REAL,
+                node_id TEXT,
+                fencing_token INTEGER NOT NULL DEFAULT 0,
+                lease_expires_at REAL,
+                cancel_requested INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                jumps_suffered INTEGER NOT NULL DEFAULT 0,
+                exit_code INTEGER,
+                failure_reason TEXT,
+                receipt_json TEXT,
+                artifact_ids_json TEXT NOT NULL DEFAULT '[]'
+            );
+            """
+        )
+        legacy_spec = json.dumps({"cmd": ["echo", "legacy"], "queue": "cpu"})
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                job_id, queue, state, workload_class, spec_json, created_at, enqueued_at
+            ) VALUES ('legacy-1', 'cpu', 'succeeded', 'cpu_compute', ?, 10.0, 10.0)
+            """,
+            (legacy_spec,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    migrated = StateStore(legacy_db)
+    try:
+        assert migrated.get_job("legacy-1").job_id == "legacy-1"
+        assert "mem" in {q.name for q in migrated.list_queues()}
+        cols = {
+            r[1]
+            for r in sqlite3.connect(str(legacy_db)).execute("PRAGMA table_info(jobs)").fetchall()
+        }
+        assert {"dedupe_key", "tags_json", "last_output_at", "last_log_line"} <= cols
+    finally:
+        migrated.close()
+    # Re-opening migrated DB must be completely idempotent.
+    migrated2 = StateStore(legacy_db)
+    migrated2.close()
+
+    # 2. Dedupe key, auto-calibration, tags, liveness, and gc_terminal_jobs.
+    store = StateStore(tmp_path / "iter_core.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=100.0,
+        )
+        store.register_node(
+            "base-m5",
+            _base_m5_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=18.0),
+            now=100.0,
+        )
+
+        # Idempotent submit_job_with_dedupe across QUEUED -> RUNNING -> terminal.
+        j1, dedup1 = store.submit_job_with_dedupe(
+            JobSpec.from_profile(
+                Profile.CPU, ["echo", "1"], dedupe_key="nightly-1", tags=("eval", "m4")
+            ),
+            job_id="ded-1",
+            now=100.0,
+        )
+        assert dedup1 is False
+        assert j1.job_id == "ded-1"
+
+        j1_dup, dedup2 = store.submit_job_with_dedupe(
+            JobSpec.from_profile(Profile.CPU, ["echo", "1-again"], dedupe_key="nightly-1"),
+            job_id="ded-2",
+            now=101.0,
+        )
+        assert dedup2 is True
+        assert j1_dup.job_id == "ded-1"
+
+        # Claim -> RUNNING -> still dedupes, plus test live liveness persistence!
+        claimed = store.claim_next_job("m4-pro", now=102.0)
+        assert claimed.job is not None and claimed.job.job_id == "ded-1"
+        assert store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["echo", "dup"], dedupe_key="nightly-1"), now=103.0
+        ).job_id == "ded-1"
+
+        # Live liveness via update_job_liveness & renew_lease.
+        assert store.update_job_liveness(
+            "ded-1",
+            claimed.job.fencing_token,
+            last_output_at=105.0,
+            last_log_line="\x1b[33mloss=0.42\x00\n",
+        ) is True
+        assert store.update_job_liveness("ded-1", claimed.job.fencing_token + 99, last_output_at=106.0) is False
+        assert store.update_job_liveness("missing-job", 1, last_output_at=106.0) is False
+        live = store.get_job("ded-1")
+        assert live.last_output_at == 105.0
+        assert live.last_log_line == "loss=0.42"
+
+        hb = store.renew_lease(
+            "ded-1",
+            "m4-pro",
+            claimed.job.fencing_token,
+            now=110.0,
+            lease_ttl_sec=30.0,
+            last_output_at=109.5,
+            last_log_line="step 2 " + ("z" * 300),
+        )
+        assert hb == {"abort": False, "cancel_requested": False, "lease_expires_at": 140.0}
+        live2 = store.get_job("ded-1")
+        assert live2.last_output_at == 109.5
+        assert live2.last_log_line is not None and len(live2.last_log_line) == 240
+
+        store.complete_job(
+            "ded-1", "m4-pro", claimed.job.fencing_token, JobState.SUCCEEDED, 0, now=120.0
+        )
+
+        # Once terminal, same dedupe_key submits a fresh job!
+        j2, dedup3 = store.submit_job_with_dedupe(
+            JobSpec.from_profile(Profile.CPU, ["echo", "2"], dedupe_key="nightly-1", tags=("eval",)),
+            job_id="ded-new",
+            now=125.0,
+        )
+        assert dedup3 is False
+        assert j2.job_id == "ded-new"
+        store.cancel_job("ded-new", now=126.0)
+
+        # Tag filtering on list_jobs (with limit applied AFTER tag filtering).
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["echo", "other"], tags=("other",)),
+            job_id="tag-other",
+            now=130.0,
+        )
+        eval_jobs = store.list_jobs(tag="eval", limit=10)
+        assert {j.job_id for j in eval_jobs} == {"ded-1", "ded-new"}
+        assert len(store.list_jobs(tag="eval", limit=1)) == 1
+        assert [j.job_id for j in store.list_jobs(tag="m4")] == ["ded-1"]
+
+        # Historical duration auto-calibration (per-chip when >= 2 samples, fallback to all chips).
+        assert store.estimate_duration_from_history("bench-cal") is None
+        for idx, dur in enumerate((40.0, 50.0, 60.0)):
+            jid = f"cal-m4-{idx}"
+            store.submit_job(
+                JobSpec.from_profile(
+                    Profile.GPU,
+                    ["python", "cal.py"],
+                    label="bench-cal",
+                    priority=-5,
+                    require={"chip_family": "m4_pro"},
+                ),
+                job_id=jid,
+                now=200.0 + idx * 100.0,
+            )
+            cl = store.claim_next_job("m4-pro", now=200.0 + idx * 100.0)
+            assert cl.job is not None and cl.job.job_id == jid
+            store.complete_job(
+                jid, "m4-pro", cl.job.fencing_token, JobState.SUCCEEDED, 0, now=200.0 + idx * 100.0 + dur
+            )
+        for idx, dur in enumerate((100.0, 120.0)):
+            jid = f"cal-m5-{idx}"
+            store.submit_job(
+                JobSpec.from_profile(
+                    Profile.GPU,
+                    ["python", "cal.py"],
+                    label="bench-cal",
+                    priority=-5,
+                    require={"chip_family": "m5"},
+                ),
+                job_id=jid,
+                now=600.0 + idx * 200.0,
+            )
+            cl = store.claim_next_job("base-m5", now=600.0 + idx * 200.0)
+            assert cl.job is not None and cl.job.job_id == jid
+            store.complete_job(
+                jid, "base-m5", cl.job.fencing_token, JobState.SUCCEEDED, 0, now=600.0 + idx * 200.0 + dur
+            )
+
+        assert store.estimate_duration_from_history("bench-cal", chip_family="m4_pro") == 50.0
+        assert store.estimate_duration_from_history("bench-cal", chip_family="m5") == 110.0
+        # Unknown chip (<2 samples) falls back to all-chip median across [40, 50, 60, 100, 120] = 60.0.
+        assert store.estimate_duration_from_history("bench-cal", chip_family="m5_max") == 60.0
+
+        auto_job = store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU,
+                ["python", "cal.py"],
+                label="bench-cal",
+                require={"chip_family": "m4_pro"},
+                est_sec=120.0,
+                est_sec_auto=True,
+            ),
+            job_id="auto-cal-job",
+            now=1000.0,
+        )
+        assert auto_job.est_sec == 50.0
+        manual_job = store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU,
+                ["python", "cal.py"],
+                label="bench-cal",
+                require={"chip_family": "m4_pro"},
+                est_sec=120.0,
+                est_sec_auto=False,
+            ),
+            job_id="manual-cal-job",
+            now=1001.0,
+        )
+        assert manual_job.est_sec == 120.0
+
+        # 3. gc_terminal_jobs: dry_run, active dependent protection, bundle ref protection, symlink safety.
+        state_dir = tmp_path / "state"
+        outside_file = tmp_path / "outside_secret.txt"
+        outside_file.write_text("do not delete")
+        (state_dir / "logs").mkdir(parents=True)
+        (state_dir / "artifacts" / "ded-1").mkdir(parents=True)
+        (state_dir / "bundles").mkdir(parents=True)
+
+        # Create an old terminal job WITH an active dependent -> MUST NOT be pruned!
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU, ["echo", "dep-parent"], sync_mode="bundle", bundle_id="bnd-shared"
+            ),
+            job_id="old-parent",
+            now=50.0,
+        )
+        store.record_bundle("bnd-shared", "sha-s", 128, now=50.0)
+        store.record_bundle("bnd-orphan", "sha-o", 256, now=50.0)
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU, ["echo", "orphan-b"], sync_mode="bundle", bundle_id="bnd-orphan"
+            ),
+            job_id="old-orphan",
+            now=50.0,
+        )
+        # Complete old-parent and old-orphan at t=60.0.
+        for target_id in ("old-parent", "old-orphan"):
+            with store._write_tx() as tx:
+                tx.execute(
+                    "UPDATE jobs SET state = 'succeeded', finished_at = 60.0 WHERE job_id = ?",
+                    (target_id,),
+                )
+        # Attach an active child depending on old-parent!
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["echo", "child"], depends_on=["old-parent"]),
+            job_id="active-child",
+            now=70.0,
+        )
+        assert store.get_job("active-child").state == JobState.QUEUED
+
+        # Stage state_dir files + an escaping symlink inside logs for old-orphan.
+        (state_dir / "logs" / "ded-1.log").write_bytes(b"a" * 100)
+        (state_dir / "artifacts" / "ded-1" / "out.json").write_bytes(b"b" * 200)
+        (state_dir / "bundles" / "bnd-orphan.tar.gz").write_bytes(b"c" * 256)
+        (state_dir / "bundles" / "bnd-shared.tar.gz").write_bytes(b"d" * 128)
+        (state_dir / "logs" / "old-parent.log").write_bytes(b"p" * 64)
+        (state_dir / "logs" / "old-orphan.log").symlink_to(outside_file)
+
+        # Cutoff at now=1100.0, older_than_sec=800.0 -> cutoff=300.0.
+        # Eligible: old-orphan (60), ded-1 (120), ded-new (126), cal-m4-0 (240).
+        # Protected: old-parent (has active-child dependent), cal-m4-1..2 (>=350), all active jobs.
+        dry = store.gc_terminal_jobs(800.0, state_dir=state_dir, dry_run=True, now=1100.0)
+        assert dry["dry_run"] is True
+        assert dry["older_than_sec"] == 800.0
+        assert "old-orphan" in dry["pruned_job_ids"]
+        assert "ded-1" in dry["pruned_job_ids"]
+        assert "old-parent" not in dry["pruned_job_ids"]
+        assert "active-child" not in dry["pruned_job_ids"]
+        assert "tag-other" not in dry["pruned_job_ids"]
+        assert dry["removed_files"] == 3  # ded-1.log, ded-1/out.json, bnd-orphan.tar.gz (symlink skipped)
+        assert dry["freed_bytes"] == 100 + 200 + 256
+        # Dry run MUST NOT mutate DB or disk!
+        assert store.get_job("ded-1").job_id == "ded-1"
+        assert (state_dir / "logs" / "ded-1.log").exists()
+        assert outside_file.exists()
+
+        real = store.gc_terminal_jobs(800.0, state_dir=state_dir, dry_run=False, now=1100.0)
+        assert real["dry_run"] is False
+        assert real["pruned_jobs"] == dry["pruned_jobs"]
+        assert real["pruned_job_ids"] == dry["pruned_job_ids"]
+        assert real["removed_files"] == 3
+        assert real["freed_bytes"] == 556
+        with pytest.raises(NotFoundError):
+            store.get_job("ded-1")
+        with pytest.raises(NotFoundError):
+            store.get_job("old-orphan")
+        with pytest.raises(NotFoundError):
+            store.get_bundle("bnd-orphan")
+        # Protected rows & files & outside symlink target MUST survive!
+        assert store.get_job("old-parent").job_id == "old-parent"
+        assert store.get_job("active-child").job_id == "active-child"
+        assert store.get_bundle("bnd-shared")["bundle_id"] == "bnd-shared"
+        assert (state_dir / "logs" / "old-parent.log").exists()
+        assert (state_dir / "bundles" / "bnd-shared.tar.gz").exists()
+        assert not (state_dir / "logs" / "ded-1.log").exists()
+        assert not (state_dir / "artifacts" / "ded-1").exists()
+        assert not (state_dir / "bundles" / "bnd-orphan.tar.gz").exists()
+        assert outside_file.exists()
+        assert outside_file.read_text() == "do not delete"
+    finally:
+        store.close()
+
+
+def test_fs_xa00_specific_pressure_reasons_not_shadowed_by_burden_pressured() -> None:
+    """fs-xa00: specific pressure triggers must not be hidden behind generic burden_pressured."""
+    policy = BoPFAgedSJFPolicy()
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+    bench = JobRecord(
+        job_id="b-xa00",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], est_sec=120.0),
+        state=JobState.QUEUED,
+        enqueued_at=100.0,
+    )
+    gpu_job = JobRecord(
+        job_id="g-xa00",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "train.py"], est_sec=120.0),
+        state=JobState.QUEUED,
+        enqueued_at=100.0,
+    )
+
+    # 1. PRESSURED + gpu_cltm_frac=1.0 > 0.15 must report cltm_clamped (not burden_pressured).
+    node_cltm = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=14.4,
+            thermal_state="fair",
+            vm_pressure="normal",
+            gpu_cltm_frac=1.0,
+            external_flock_held=False,
+        ),
+    )
+    dec_cltm = policy.can_node_admit(node_cltm, q_gpu, bench, [])
+    assert dec_cltm.admitted is False
+    assert dec_cltm.reason == "pressured_backpressure:cltm_clamped(1.00>0.15)"
+
+    # 1b. Same CLTM clamp alongside external_flock_held surfaces BOTH causes in status --why!
+    node_cltm_flock = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=14.4,
+            thermal_state="fair",
+            vm_pressure="normal",
+            gpu_cltm_frac=1.0,
+            external_flock_held=True,
+        ),
+    )
+    dec_both = policy.can_node_admit(node_cltm_flock, q_gpu, bench, [])
+    assert dec_both.admitted is False
+    assert dec_both.reason == "external_flock_held+pressured_backpressure:cltm_clamped(1.00>0.15)"
+
+    # 2. Same specificity for vm_pressure_warn, thermal_backpressure, swap_delta, and uma_over_cap.
+    node_vm = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=30.0,
+            vm_pressure="warn",
+        ),
+    )
+    assert policy.can_node_admit(node_vm, q_gpu, bench, []).reason == "pressured_backpressure:vm_pressure_warn"
+
+    node_therm = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=30.0,
+            thermal_state="serious",
+        ),
+    )
+    assert (
+        policy.can_node_admit(node_therm, q_gpu, bench, []).reason
+        == "pressured_backpressure:thermal_backpressure(serious)"
+    )
+
+    node_swap = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=30.0,
+            swap_delta_10s_mib=256.0,
+            swap_free_mib=4096.0,
+        ),
+    )
+    assert (
+        policy.can_node_admit(node_swap, q_gpu, bench, []).reason
+        == "pressured_backpressure:swap_delta(256.0>64.0)"
+    )
+
+    node_uma = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=5.0,  # (48 - 5) / 48 = 0.90 > 0.78
+            vm_pressure="normal",
+            thermal_state="nominal",
+        ),
+    )
+    dec_uma = policy.can_node_admit(node_uma, q_gpu, gpu_job, [])
+    assert dec_uma.admitted is False
+    assert dec_uma.reason.startswith("pressured_backpressure:uma_over_cap(")
+
+    # 3. Generic burden_pressured still fires as fallback when no metric threshold is exceeded.
+    node_generic = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=30.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+            gpu_cltm_frac=0.0,
+            swap_delta_10s_mib=0.0,
+        ),
+    )
+    assert (
+        policy.can_node_admit(node_generic, q_gpu, bench, []).reason
+        == "pressured_backpressure:burden_pressured"
+    )
+
+
 
 
 

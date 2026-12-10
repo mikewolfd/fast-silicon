@@ -23,6 +23,7 @@ class WorkloadClass(StrEnum):
     ANE_HEAVY = "ane_heavy"
     CPU_COMPUTE = "cpu_compute"
     CPU_IO = "cpu_io"
+    MEM_HEAVY = "mem_heavy"
 
 
 class Profile(StrEnum):
@@ -32,6 +33,8 @@ class Profile(StrEnum):
     GPU = "gpu"
     CPU = "cpu"
     ANE = "ane"
+    MEM_HEAVY = "mem-heavy"
+    EXPRESS = "express"
 
 
 class QuiesceMode(StrEnum):
@@ -98,8 +101,13 @@ CPU_WORKLOAD_CLASSES: frozenset[WorkloadClass] = frozenset(
         WorkloadClass.CPU_IO,
     }
 )
+MEM_WORKLOAD_CLASSES: frozenset[WorkloadClass] = frozenset(
+    {
+        WorkloadClass.MEM_HEAVY,
+    }
+)
 NON_PAUSABLE_WORKLOAD_CLASSES: frozenset[WorkloadClass] = (
-    GPU_WORKLOAD_CLASSES | ANE_WORKLOAD_CLASSES
+    GPU_WORKLOAD_CLASSES | ANE_WORKLOAD_CLASSES | MEM_WORKLOAD_CLASSES
 )
 
 TERMINAL_JOB_STATES: frozenset[JobState] = frozenset(
@@ -124,6 +132,7 @@ ACTIVE_JOB_STATES: frozenset[JobState] = frozenset(
 
 VALID_ON_DEP_FAIL: frozenset[str] = frozenset({"cancel", "run", "continue"})
 VALID_SYNC_MODES: frozenset[str] = frozenset({"none", "bundle"})
+VALID_ARTIFACT_SYNC_MODES: frozenset[str] = frozenset({"http", "rsync"})
 VALID_PYTHON_MODES: frozenset[str] = frozenset(
     {"auto", "inherit", "venv", "system", "uv", "none"}
 )
@@ -132,6 +141,11 @@ VALID_THERMAL_STATES: frozenset[str] = frozenset(
 )
 VALID_VM_PRESSURES: frozenset[str] = frozenset({"normal", "warn", "critical"})
 VALID_NODE_STATUSES: frozenset[str] = frozenset({"online", "stale", "offline"})
+
+MAX_JOB_TAGS = 32
+MAX_JOB_TAG_LENGTH = 64
+MAX_DEDUPE_KEY_LENGTH = 128
+MAX_LAST_LOG_LINE_LENGTH = 240
 
 RECEIPT_SCHEMA_VERSION = "fast-worker.receipt.v1"
 
@@ -179,6 +193,33 @@ PROFILE_PRESETS: dict[Profile, dict[str, Any]] = {
         "core_tier": CoreTier.AUTO,
         "cpu_cores": 1,
         "mem_gb": 1.0,
+        "min_free_mem_gb": 2.0,
+        "demotable": False,
+        "pausable": False,
+        "dvfs_prewarm_hint": False,
+    },
+    Profile.MEM_HEAVY: {
+        "queue": "mem",
+        "workload_class": WorkloadClass.MEM_HEAVY,
+        "quiesce": QuiesceMode.NONE,
+        "core_tier": CoreTier.AUTO,
+        "cpu_cores": 2,
+        "mem_gb": 6.0,
+        "min_free_mem_gb": 2.0,
+        "min_free_swap_mb": 2048.0,
+        "demotable": False,
+        "pausable": False,
+        "dvfs_prewarm_hint": False,
+    },
+    Profile.EXPRESS: {
+        "queue": "gpu",
+        "workload_class": WorkloadClass.GPU_DECODE,
+        "quiesce": QuiesceMode.NONE,
+        "core_tier": CoreTier.PERF,
+        "cpu_cores": 1,
+        "est_sec": 20.0,
+        "timeout_sec": 60.0,
+        "mem_gb": 4.0,
         "min_free_mem_gb": 2.0,
         "demotable": False,
         "pausable": False,
@@ -323,6 +364,8 @@ def _infer_workload_class_from_queue(queue: str) -> WorkloadClass:
         return WorkloadClass.CPU_COMPUTE
     if q == "ane" or q.startswith("ane"):
         return WorkloadClass.ANE_LIGHT
+    if q == "mem" or q.startswith("mem"):
+        return WorkloadClass.MEM_HEAVY
     if q == "bench" or q.startswith("bench"):
         return WorkloadClass.EXCLUSIVE_BENCH
     return WorkloadClass.GPU_DECODE
@@ -333,7 +376,63 @@ def _infer_queue_from_workload_class(workload_class: Any) -> str:
         return "cpu"
     if workload_class in ANE_WORKLOAD_CLASSES:
         return "ane"
+    if workload_class in MEM_WORKLOAD_CLASSES:
+        return "mem"
     return "gpu"
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def sanitize_log_line(
+    line: str | None,
+    *,
+    max_len: int = MAX_LAST_LOG_LINE_LENGTH,
+) -> str | None:
+    """Strip ANSI/control characters and bound a live log preview line to ``max_len``."""
+    if line is None:
+        return None
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        # Strip ANSI CSI escape sequences (\x1b[...<final byte 0x40..0x7e>).
+        if ch == "\x1b" and i + 1 < n and line[i + 1] == "[":
+            i += 2
+            while i < n and not (0x40 <= ord(line[i]) <= 0x7E):
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        code = ord(ch)
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+        elif code < 32 or code == 127 or (0x80 <= code <= 0x9F):
+            pass
+        else:
+            out.append(ch)
+        i += 1
+    cleaned = " ".join("".join(out).split())
+    if len(cleaned) > max_len:
+        return cleaned[:max_len]
+    return cleaned
+
+
+def effective_wall_timeout_sec(job_or_spec: JobSpec | JobRecord) -> float | None:
+    """Resolve effective wall-clock timeout for a JobSpec or JobRecord.
+
+    Returns explicit ``timeout_sec`` when set, ``None`` when ``unbounded`` is True,
+    or ``max(3.0 * float(est_sec), float(est_sec) + 600.0)`` otherwise.
+    """
+    spec = job_or_spec.spec if isinstance(job_or_spec, JobRecord) else job_or_spec
+    if spec.timeout_sec is not None:
+        return float(spec.timeout_sec)
+    if spec.unbounded:
+        return None
+    est = max(0.0, float(spec.est_sec))
+    return max(3.0 * est, est + 600.0)
 
 
 def apply_profile(
@@ -401,6 +500,15 @@ class JobSpec:
     bundle_id: str | None = None
     artifacts: list[str] = field(default_factory=list)
     python_mode: str = "auto"
+    tags: tuple[str, ...] = ()
+    dedupe_key: str | None = None
+    unbounded: bool = False
+    stall_timeout_sec: float | None = None
+    preflight_cmd: str | None = None
+    min_free_swap_mb: float = 0.0
+    cow_overlay: bool = False
+    artifact_sync_mode: str = "http"
+    est_sec_auto: bool = False
 
     def __post_init__(self) -> None:
         if self.workload_class is None:
@@ -439,6 +547,20 @@ class JobSpec:
             and float(self.est_sec) >= 0.0
         ):
             self.max_wait_sec = max(1800.0, 3.0 * max(1.0, float(self.est_sec)))
+
+        if isinstance(self.tags, (list, tuple)) and all(
+            isinstance(t, str) for t in self.tags
+        ):
+            seen_tags: dict[str, None] = {}
+            for raw_tag in self.tags:
+                cleaned_tag = raw_tag.strip()
+                if cleaned_tag:
+                    seen_tags[cleaned_tag] = None
+            self.tags = tuple(seen_tags.keys())
+
+        if isinstance(self.dedupe_key, str):
+            cleaned_key = self.dedupe_key.strip()
+            self.dedupe_key = cleaned_key if cleaned_key else None
 
     @property
     def effective_est_sec(self) -> float:
@@ -642,6 +764,66 @@ class JobSpec:
                 f"invalid python_mode {self.python_mode!r}; expected one of: {valid}"
             )
 
+        if not isinstance(self.tags, (tuple, list)):
+            _raise_validation("tags must be a tuple or list of strings")
+        if len(self.tags) > MAX_JOB_TAGS:
+            _raise_validation(f"tags count must be <= {MAX_JOB_TAGS}, got {len(self.tags)}")
+        for idx, tag in enumerate(self.tags):
+            if not isinstance(tag, str) or not tag.strip():
+                _raise_validation(f"tags[{idx}] must be a non-empty string")
+            if len(tag) > MAX_JOB_TAG_LENGTH:
+                _raise_validation(
+                    f"tags[{idx}] exceeds maximum length {MAX_JOB_TAG_LENGTH}"
+                )
+            if _has_control_chars(tag):
+                _raise_validation(f"tags[{idx}] must not contain control characters")
+
+        if self.dedupe_key is not None:
+            if not isinstance(self.dedupe_key, str) or not self.dedupe_key.strip():
+                _raise_validation("dedupe_key must be a non-empty string or None")
+            if len(self.dedupe_key) > MAX_DEDUPE_KEY_LENGTH:
+                _raise_validation(
+                    f"dedupe_key exceeds maximum length {MAX_DEDUPE_KEY_LENGTH}"
+                )
+            if _has_control_chars(self.dedupe_key):
+                _raise_validation("dedupe_key must not contain control characters")
+
+        if not isinstance(self.unbounded, bool):
+            _raise_validation("unbounded must be a boolean")
+
+        if self.stall_timeout_sec is not None:
+            if not _is_real_number(self.stall_timeout_sec) or not math.isfinite(
+                float(self.stall_timeout_sec)
+            ):
+                _raise_validation("stall_timeout_sec must be a finite number > 0")
+            if float(self.stall_timeout_sec) <= 0.0:
+                _raise_validation("stall_timeout_sec must be > 0")
+
+        if self.preflight_cmd is not None:
+            if not isinstance(self.preflight_cmd, str) or not self.preflight_cmd.strip():
+                _raise_validation("preflight_cmd must be a non-empty string or None")
+            if "\x00" in self.preflight_cmd:
+                _raise_validation("preflight_cmd must not contain NUL bytes")
+
+        if not _is_real_number(self.min_free_swap_mb) or not math.isfinite(
+            float(self.min_free_swap_mb)
+        ):
+            _raise_validation("min_free_swap_mb must be a finite number >= 0")
+        if float(self.min_free_swap_mb) < 0.0:
+            _raise_validation("min_free_swap_mb must be >= 0")
+
+        if not isinstance(self.cow_overlay, bool):
+            _raise_validation("cow_overlay must be a boolean")
+
+        if self.artifact_sync_mode not in VALID_ARTIFACT_SYNC_MODES:
+            valid = ", ".join(sorted(VALID_ARTIFACT_SYNC_MODES))
+            _raise_validation(
+                f"invalid artifact_sync_mode {self.artifact_sync_mode!r}; expected one of: {valid}"
+            )
+
+        if not isinstance(self.est_sec_auto, bool):
+            _raise_validation("est_sec_auto must be a boolean")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "cmd": list(self.cmd),
@@ -689,6 +871,20 @@ class JobSpec:
             "bundle_id": self.bundle_id,
             "artifacts": list(self.artifacts),
             "python_mode": self.python_mode,
+            "tags": list(self.tags),
+            "dedupe_key": self.dedupe_key,
+            "unbounded": self.unbounded,
+            "stall_timeout_sec": (
+                float(self.stall_timeout_sec)
+                if self.stall_timeout_sec is not None
+                and _is_real_number(self.stall_timeout_sec)
+                else self.stall_timeout_sec
+            ),
+            "preflight_cmd": self.preflight_cmd,
+            "min_free_swap_mb": float(self.min_free_swap_mb),
+            "cow_overlay": self.cow_overlay,
+            "artifact_sync_mode": self.artifact_sync_mode,
+            "est_sec_auto": self.est_sec_auto,
         }
 
     @classmethod
@@ -708,6 +904,12 @@ class JobSpec:
             list(raw_artifacts)
             if isinstance(raw_artifacts, (list, tuple))
             else raw_artifacts
+        )
+        raw_tags = data.get("tags", ())
+        tags: Any = (
+            tuple(raw_tags)
+            if isinstance(raw_tags, (list, tuple))
+            else raw_tags
         )
         return cls(
             cmd=cmd,
@@ -753,6 +955,15 @@ class JobSpec:
             bundle_id=data.get("bundle_id"),
             artifacts=artifacts,
             python_mode=data.get("python_mode", "auto"),
+            tags=tags,
+            dedupe_key=data.get("dedupe_key"),
+            unbounded=data.get("unbounded", False),
+            stall_timeout_sec=data.get("stall_timeout_sec"),
+            preflight_cmd=data.get("preflight_cmd"),
+            min_free_swap_mb=data.get("min_free_swap_mb", 0.0),
+            cow_overlay=data.get("cow_overlay", False),
+            artifact_sync_mode=data.get("artifact_sync_mode", "http"),
+            est_sec_auto=data.get("est_sec_auto", False),
         )
 
 
@@ -778,9 +989,13 @@ class JobRecord:
     failure_reason: str | None = None
     receipt: dict[str, Any] | None = None
     artifact_ids: list[str] = field(default_factory=list)
+    last_output_at: float | None = None
+    last_log_line: str | None = None
 
     def __post_init__(self) -> None:
         self.state = _coerce_enum_soft(JobState, self.state)
+        if self.last_log_line is not None and isinstance(self.last_log_line, str):
+            self.last_log_line = sanitize_log_line(self.last_log_line)
 
     # Ergonomic read-only delegations to JobSpec fields so scheduler/CLI/agent
     # can reference either job.spec.<field> or job.<field>.
@@ -931,6 +1146,42 @@ class JobRecord:
     def python_mode(self) -> str:
         return self.spec.python_mode
 
+    @property
+    def tags(self) -> tuple[str, ...]:
+        return self.spec.tags
+
+    @property
+    def dedupe_key(self) -> str | None:
+        return self.spec.dedupe_key
+
+    @property
+    def unbounded(self) -> bool:
+        return bool(self.spec.unbounded)
+
+    @property
+    def stall_timeout_sec(self) -> float | None:
+        return self.spec.stall_timeout_sec
+
+    @property
+    def preflight_cmd(self) -> str | None:
+        return self.spec.preflight_cmd
+
+    @property
+    def min_free_swap_mb(self) -> float:
+        return float(self.spec.min_free_swap_mb)
+
+    @property
+    def cow_overlay(self) -> bool:
+        return bool(self.spec.cow_overlay)
+
+    @property
+    def artifact_sync_mode(self) -> str:
+        return self.spec.artifact_sync_mode
+
+    @property
+    def est_sec_auto(self) -> bool:
+        return bool(self.spec.est_sec_auto)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
@@ -953,6 +1204,10 @@ class JobRecord:
             "failure_reason": self.failure_reason,
             "receipt": dict(self.receipt) if self.receipt is not None else None,
             "artifact_ids": list(self.artifact_ids),
+            "last_output_at": (
+                float(self.last_output_at) if self.last_output_at is not None else None
+            ),
+            "last_log_line": self.last_log_line,
         }
 
     @classmethod
@@ -1001,6 +1256,9 @@ class JobRecord:
             _raise_validation("receipt must be a mapping or None")
         raw_artifacts = data.get("artifact_ids", [])
         artifact_ids = _parse_list(raw_artifacts, "artifact_ids")
+        raw_log_line = data.get("last_log_line")
+        if raw_log_line is not None and not isinstance(raw_log_line, str):
+            _raise_validation("last_log_line must be a string or None")
 
         return cls(
             job_id=str(data["job_id"]),
@@ -1029,6 +1287,10 @@ class JobRecord:
             failure_reason=data.get("failure_reason"),
             receipt=dict(raw_receipt) if raw_receipt is not None else None,
             artifact_ids=artifact_ids,
+            last_output_at=_parse_float(
+                data.get("last_output_at"), "last_output_at", allow_none=True
+            ),
+            last_log_line=sanitize_log_line(raw_log_line),
         )
 
 
@@ -1246,6 +1508,7 @@ class NodeTelemetry:
     burden_state: BurdenState | str = BurdenState.IDLE
     free_uma_gb: float | None = None
     swap_used_mib: float = 0.0
+    swap_free_mib: float | None = None
     swap_delta_10s_mib: float = 0.0
     vm_pressure: str = "normal"
     thermal_state: str = "nominal"
@@ -1253,6 +1516,7 @@ class NodeTelemetry:
     gpu_cltm_frac: float = 0.0
     external_contenders: int = 0
     external_flock_held: bool = False
+    external_flock_holder: str | None = None
     active_jobs: int = 0
     active_mem_gb: float = 0.0
     active_cpu_cores: int = 0
@@ -1270,6 +1534,9 @@ class NodeTelemetry:
                 float(self.free_uma_gb) if self.free_uma_gb is not None else None
             ),
             "swap_used_mib": float(self.swap_used_mib),
+            "swap_free_mib": (
+                float(self.swap_free_mib) if self.swap_free_mib is not None else None
+            ),
             "swap_delta_10s_mib": float(self.swap_delta_10s_mib),
             "vm_pressure": self.vm_pressure,
             "thermal_state": self.thermal_state,
@@ -1277,6 +1544,7 @@ class NodeTelemetry:
             "gpu_cltm_frac": float(self.gpu_cltm_frac),
             "external_contenders": int(self.external_contenders),
             "external_flock_held": bool(self.external_flock_held),
+            "external_flock_holder": self.external_flock_holder,
             "active_jobs": int(self.active_jobs),
             "active_mem_gb": float(self.active_mem_gb),
             "active_cpu_cores": int(self.active_cpu_cores),
@@ -1375,12 +1643,19 @@ class NodeTelemetry:
         )
         assert sampled_at is not None
 
+        raw_holder = data.get("external_flock_holder")
+        if raw_holder is not None and not isinstance(raw_holder, str):
+            _raise_validation("external_flock_holder must be a string or None")
+
         return cls(
             burden_state=burden_state,
             free_uma_gb=_parse_float(
                 data.get("free_uma_gb"), "free_uma_gb", allow_none=True
             ),
             swap_used_mib=swap_used_mib,
+            swap_free_mib=_parse_float(
+                data.get("swap_free_mib"), "swap_free_mib", allow_none=True
+            ),
             swap_delta_10s_mib=swap_delta_10s_mib,
             vm_pressure=vm_pressure,
             thermal_state=thermal_state,
@@ -1388,6 +1663,7 @@ class NodeTelemetry:
             gpu_cltm_frac=gpu_cltm_frac,
             external_contenders=contender_count,
             external_flock_held=external_flock_held,
+            external_flock_holder=raw_holder,
             active_jobs=active_jobs,
             active_mem_gb=active_mem_gb,
             active_cpu_cores=active_cpu_cores,
@@ -1404,6 +1680,7 @@ class NodeConfig:
     drain: bool = False
     max_uma_fraction: float = 0.78
     swap_delta_halt_mib: float = 64.0
+    min_free_swap_mb: float = 1024.0
     thermal_backpressure_level: str = "serious"
     cltm_clamp_threshold: float = 0.15
     legacy_gpu_lock_path: str | None = None
@@ -1427,6 +1704,12 @@ class NodeConfig:
             or float(self.swap_delta_halt_mib) < 0.0
         ):
             _raise_validation("swap_delta_halt_mib must be a finite number >= 0")
+        if (
+            not _is_real_number(self.min_free_swap_mb)
+            or not math.isfinite(float(self.min_free_swap_mb))
+            or float(self.min_free_swap_mb) < 0.0
+        ):
+            _raise_validation("min_free_swap_mb must be a finite number >= 0")
         if self.thermal_backpressure_level not in VALID_THERMAL_STATES:
             valid = ", ".join(sorted(VALID_THERMAL_STATES))
             _raise_validation(
@@ -1460,6 +1743,7 @@ class NodeConfig:
             "drain": bool(self.drain),
             "max_uma_fraction": float(self.max_uma_fraction),
             "swap_delta_halt_mib": float(self.swap_delta_halt_mib),
+            "min_free_swap_mb": float(self.min_free_swap_mb),
             "thermal_backpressure_level": self.thermal_backpressure_level,
             "cltm_clamp_threshold": float(self.cltm_clamp_threshold),
             "legacy_gpu_lock_path": self.legacy_gpu_lock_path,
@@ -1481,6 +1765,10 @@ class NodeConfig:
             data.get("swap_delta_halt_mib", 64.0), "swap_delta_halt_mib"
         )
         assert swap_delta_halt_mib is not None
+        min_free_swap_mb = _parse_float(
+            data.get("min_free_swap_mb", 1024.0), "min_free_swap_mb"
+        )
+        assert min_free_swap_mb is not None
         raw_thermal = data.get("thermal_backpressure_level", "serious")
         if not isinstance(raw_thermal, str):
             _raise_validation(f"invalid thermal_backpressure_level {raw_thermal!r}")
@@ -1498,6 +1786,7 @@ class NodeConfig:
             drain=drain,
             max_uma_fraction=max_uma_fraction,
             swap_delta_halt_mib=swap_delta_halt_mib,
+            min_free_swap_mb=min_free_swap_mb,
             thermal_backpressure_level=raw_thermal,
             cltm_clamp_threshold=cltm_clamp_threshold,
             legacy_gpu_lock_path=data.get("legacy_gpu_lock_path"),
@@ -1616,6 +1905,9 @@ class JobReceipt:
     demotions_count: int = 0
     legacy_lock_path: str | None = None
     artifact_names: list[str] = field(default_factory=list)
+    git_head: str | None = None
+    git_dirty: bool | None = None
+    valid_row61: bool | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1657,6 +1949,9 @@ class JobReceipt:
             "demotions_count": int(self.demotions_count),
             "legacy_lock_path": self.legacy_lock_path,
             "artifact_names": list(self.artifact_names),
+            "git_head": self.git_head,
+            "git_dirty": self.git_dirty,
+            "valid_row61": self.valid_row61,
             "extra": dict(self.extra),
         }
 
@@ -1752,5 +2047,116 @@ class JobReceipt:
             artifact_names=_parse_list(
                 data.get("artifact_names", []), "artifact_names"
             ),
+            git_head=_parse_optional_str(data.get("git_head"), "git_head"),
+            git_dirty=(
+                _parse_strict_bool(data["git_dirty"], "git_dirty")
+                if data.get("git_dirty") is not None
+                else None
+            ),
+            valid_row61=(
+                _parse_strict_bool(data["valid_row61"], "valid_row61")
+                if data.get("valid_row61") is not None
+                else None
+            ),
             extra=dict(raw_extra),
         )
+
+
+def _parse_optional_str(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        _raise_validation(f"{field_name} must be a string or None")
+    return value
+
+
+def compute_valid_row61(
+    receipt: JobReceipt | Mapping[str, Any],
+    *,
+    cltm_clamp_threshold: float = 0.15,
+    max_agx_util_pre_pct: float = 5.0,
+) -> bool:
+    """Evaluate Row-61 benchmark validity invariants on a JobReceipt or receipt dict.
+
+    Returns True iff all recorded hygiene gates pass:
+    - ``exit_code == 0`` (and non-empty ``state`` equals ``"succeeded"``),
+    - ``quiescence_passed`` is not ``False``,
+    - ``quiescence_contenders_start`` / ``external_contenders_pre`` is ``None`` or ``0``,
+    - ``swap_delta_mib`` is ``None`` or ``<= 0.0``,
+    - ``cltm_clamped`` is not ``True`` and ``gpu_cltm_frac`` is ``None`` or ``<= cltm_clamp_threshold``,
+    - ``recovery_count_delta`` / ``agx_recovery_count_delta`` is ``None`` or ``0``,
+    - ``agx_util_start_pct`` / ``agx_util_pre_pct`` is ``None`` or ``< max_agx_util_pre_pct``.
+    """
+    data: Mapping[str, Any] = receipt.to_dict() if isinstance(receipt, JobReceipt) else receipt
+    if not isinstance(data, Mapping):
+        return False
+
+    raw_extra = data.get("extra")
+    extra: Mapping[str, Any] = raw_extra if isinstance(raw_extra, Mapping) else {}
+
+    exit_code = data.get("exit_code")
+    if not _is_real_int(exit_code) or exit_code != 0:
+        return False
+
+    state = data.get("state")
+    if isinstance(state, str) and state.strip() and state != str(JobState.SUCCEEDED):
+        return False
+
+    for container in (data, extra):
+        if container.get("quiescence_passed") is False:
+            return False
+
+    for val in (
+        data.get("quiescence_contenders_start"),
+        data.get("external_contenders_pre"),
+        extra.get("external_contenders_pre"),
+    ):
+        if val is not None:
+            if not _is_real_int(val) or val != 0:
+                return False
+
+    swap_delta = data.get("swap_delta_mib")
+    if swap_delta is not None:
+        if (
+            not _is_real_number(swap_delta)
+            or not math.isfinite(float(swap_delta))
+            or float(swap_delta) > 0.0
+        ):
+            return False
+
+    for container in (data, extra):
+        if container.get("cltm_clamped") is True:
+            return False
+
+    gpu_cltm = data.get("gpu_cltm_frac")
+    if gpu_cltm is not None:
+        if (
+            not _is_real_number(gpu_cltm)
+            or not math.isfinite(float(gpu_cltm))
+            or float(gpu_cltm) > float(cltm_clamp_threshold)
+        ):
+            return False
+
+    for val in (
+        data.get("recovery_count_delta"),
+        extra.get("recovery_count_delta"),
+        extra.get("agx_recovery_count_delta"),
+    ):
+        if val is not None:
+            if not _is_real_int(val) or val != 0:
+                return False
+
+    for val in (
+        data.get("agx_util_start_pct"),
+        data.get("agx_util_pre_pct"),
+        extra.get("agx_util_pre_pct"),
+    ):
+        if val is not None:
+            if (
+                not _is_real_number(val)
+                or not math.isfinite(float(val))
+                or float(val) >= float(max_agx_util_pre_pct)
+            ):
+                return False
+
+    return True
