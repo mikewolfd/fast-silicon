@@ -1494,6 +1494,28 @@ class QueueConfig:
         )
 
 
+def infer_gpu_family(
+    *,
+    chip_family: str = "",
+    has_nax: bool = False,
+    os_name: str = "darwin",
+    gpu_cores: int = 0,
+) -> str:
+    """Infer Apple Silicon GPU architecture family (e.g. Apple9 for M3/M4, Apple10 for M5)."""
+    chip = (chip_family or "").strip().lower()
+    if chip.startswith("m5") or has_nax:
+        return "Apple10"
+    if chip.startswith("m4") or chip.startswith("m3"):
+        return "Apple9"
+    if chip.startswith("m2"):
+        return "Apple8"
+    if chip.startswith("m1"):
+        return "Apple7"
+    if (os_name or "").strip().lower() == "darwin" and gpu_cores > 0 and chip.startswith("m"):
+        return chip.upper()
+    return ""
+
+
 @dataclass
 class NodeCapabilities:
     """Static hardware and locality capabilities probed by a worker node at boot."""
@@ -1501,6 +1523,7 @@ class NodeCapabilities:
     os: str = "darwin"
     arch: str = "arm64"
     chip_family: str = ""
+    gpu_family: str = ""
     hw_model: str = ""
     mem_gb: float = 16.0
     cpu_cores: int = 4
@@ -1519,12 +1542,20 @@ class NodeCapabilities:
             self.has_eff_cores = self.eff_cores > 0
         if self.cpu_cores <= 0 and (self.perf_cores > 0 or self.eff_cores > 0):
             self.cpu_cores = self.perf_cores + self.eff_cores
+        if not self.gpu_family:
+            self.gpu_family = infer_gpu_family(
+                chip_family=self.chip_family,
+                has_nax=bool(self.has_nax),
+                os_name=self.os,
+                gpu_cores=int(self.gpu_cores),
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "os": self.os,
             "arch": self.arch,
             "chip_family": self.chip_family,
+            "gpu_family": self.gpu_family,
             "hw_model": self.hw_model,
             "mem_gb": float(self.mem_gb),
             "cpu_cores": int(self.cpu_cores),
@@ -1570,6 +1601,7 @@ class NodeCapabilities:
             os=str(data.get("os", "darwin")),
             arch=str(data.get("arch", "arm64")),
             chip_family=str(data.get("chip_family", "")),
+            gpu_family=str(data.get("gpu_family", "")),
             hw_model=str(data.get("hw_model", "")),
             mem_gb=mem_gb,
             cpu_cores=cpu_cores,
