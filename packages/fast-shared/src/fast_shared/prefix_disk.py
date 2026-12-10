@@ -56,28 +56,50 @@ LOOMKV_BLOB_CODEC: str = "loomkv_exp8_v1"
 DEFAULT_LOOMKV_MIN_BYTES: int = 1 << 20  # 1 MiB threshold (strictly BF16 slabs >= 1 MiB)
 _LOOMKV_MAX_ACCEPT_RATIO: float = 0.95  # Keep blob raw if compression saves < 5%
 
-# StateTier (arXiv:2612.07603v2): value-axis symmetric int8 resting GDN snapshot compression.
-# MLX/fast-silicon GDN recurrent state layout is `[..., Dv, Dk]`; value axis is `-2` (one FP32
-# scale per value channel row, reducing max(|row|) across key axis `-1`), NEVER key axis.
-# Empirical Qwen3.5-4B branching check (5140-tok trunk, 4 branches x 32 tok): 3.28x .pfxs shrink
-# (49.14 -> 15.00 MiB), 2.15x faster F_NOCACHE reload (14.59 -> 6.79 ms), 0/128 greedy flips,
-# 37.39 dB L1..L23 SNR (39.97 dB all-layers; < 45 dB auto-default gate) -> safe opt-in codec.
+# StateTier (arXiv:2612.07603v2) + RHT-128 (`fs-u342`): resting GDN snapshot compression.
+# MLX/fast-silicon GDN recurrent state layout is `[..., Dv, Dk]`; value axis is `-2` (reducing
+# across key axis `-1`), NEVER key axis.
+# - `statetier_vint8` (`fs-vfzc`): unrotated g=128 value-axis int8 + FP32 scale (~3.28x shrink,
+#   37.39 dB L1..L23 SNR on heavy-tailed states -> opt-in).
+# - `rht128_vint8_g32_fp16` (`fs-u342`): deterministic SplitMix64 +/-1 Rademacher sign-flip +
+#   orthonormal FWHT-128 along Dk=128 + g=32 FP16 value-axis scales + 1-bit per-layer FP16
+#   passthrough guard (Layer 0 or encode SNR < 45.0 dB), >= 45 dB SNR across all 7 regimes,
+#   ~3.4x-3.76x shrink, ~1.0-1.9 ms 8T NEON on 48 MiB.
+# `_AUTO_SNAPSHOT_CODEC` remains `"none"` until live GPU Qwen3.5-4B & Qwen4-35B Stage-2 SNR +
+# reasoning parity benchmarks pass under `fast-worker --profile bench` (1-line flip once verified).
 DEFAULT_SNAPSHOT_CODEC: str = "auto"
-VALID_SNAPSHOT_CODECS: frozenset[str] = frozenset({"auto", "statetier_vint8", "none"})
+VALID_SNAPSHOT_CODECS: frozenset[str] = frozenset(
+    {"auto", "statetier_vint8", "rht128_vint8_g32_fp16", "none"}
+)
 STATETIER_BLOB_CODEC: str = "statetier_vint8_v1"
+RHT128_STATETIER_BLOB_CODEC: str = "rht128_vint8_g32_fp16"
 STATETIER_MIN_MATRIX_DIM: int = 32
 STATETIER_VALUE_AXIS: int = -2
+RHT128_MIN_KEY_DIM: int = 128
+RHT128_MIN_SNR_DB: float = 45.0
 _AUTO_SNAPSHOT_CODEC: str = "none"
 
 
 def resolve_snapshot_codec(snapshot_codec: str) -> str:
-    """Validate and resolve `snapshot_codec` (`'auto' | 'statetier_vint8' | 'none'`) to concrete codec."""
+    """Validate and resolve `snapshot_codec` (`'auto' | 'statetier_vint8' | 'rht128_vint8_g32_fp16' | 'none'`)."""
     norm = str(snapshot_codec).strip().lower()
     if norm not in VALID_SNAPSHOT_CODECS:
         raise ValueError(
             f"snapshot_codec must be one of {sorted(VALID_SNAPSHOT_CODECS)}, got {snapshot_codec!r}"
         )
     return _AUTO_SNAPSHOT_CODEC if norm == "auto" else norm
+
+
+def _import_state_codec() -> Any | None:
+    """Lazily import `fast_shared._state_codec_neon` without introducing top-level MLX/NumPy imports."""
+    try:
+        if __package__:
+            from . import _state_codec_neon as sc
+        else:
+            import fast_shared._state_codec_neon as sc
+    except Exception:
+        return None
+    return sc
 
 
 def _import_loomkv_codec() -> Any | None:
@@ -347,6 +369,8 @@ class _BlobEntry:
     statetier_value_axis: int = STATETIER_VALUE_AXIS
     statetier_scales_offset: int = 0
     statetier_scales_nbytes: int = 0
+    rht128_eligible: bool = False
+    rht128_layer_idx: int = -1
 
 
 class _SectionEncoder:
@@ -375,8 +399,12 @@ class _SectionEncoder:
         self.loomkv_compressed_bytes: int = 0
         self._statetier_eligible_seen: int = 0
         self.statetier_encoded_tensors: int = 0
+        self.statetier_fp16_passthrough_tensors: int = 0
         self.statetier_raw_bytes: int = 0
         self.statetier_compressed_bytes: int = 0
+        self.rht128_encoded_any: bool = False
+        self.rht128_fp16_passthrough_mask: int = 0
+        self.rht128_fp16_passthrough_layers: list[int] = []
 
     def _alloc_blob(
         self,
@@ -387,6 +415,8 @@ class _SectionEncoder:
         bf16_loomkv_eligible: bool = False,
         statetier_eligible: bool = False,
         statetier_value_axis: int = STATETIER_VALUE_AXIS,
+        rht128_eligible: bool = False,
+        rht128_layer_idx: int = -1,
     ) -> int:
         if nbytes == 0:
             return 0
@@ -400,6 +430,8 @@ class _SectionEncoder:
                 bf16_loomkv_eligible=bf16_loomkv_eligible,
                 statetier_eligible=statetier_eligible,
                 statetier_value_axis=statetier_value_axis,
+                rht128_eligible=rht128_eligible,
+                rht128_layer_idx=rht128_layer_idx,
             )
         )
         self.cursor = off + nbytes
@@ -450,6 +482,8 @@ class _SectionEncoder:
                 and (nbytes % 2) == 0
             )
             st_eligible = False
+            rht_eligible = False
+            rht_layer_idx = -1
             if (
                 self.snapshot_codec == "statetier_vint8"
                 and dt_name == "float32"
@@ -462,6 +496,18 @@ class _SectionEncoder:
                 st_idx = self._statetier_eligible_seen
                 self._statetier_eligible_seen += 1
                 st_eligible = st_idx >= 1
+            elif (
+                self.snapshot_codec == RHT128_STATETIER_BLOB_CODEC
+                and dt_name == "float32"
+                and nbytes > 0
+                and len(shape) in (3, 4)
+                and shape[-2] >= STATETIER_MIN_MATRIX_DIM
+                and shape[-1] >= RHT128_MIN_KEY_DIM
+                and (shape[-1] % RHT128_MIN_KEY_DIM) == 0
+            ):
+                rht_layer_idx = self._statetier_eligible_seen
+                self._statetier_eligible_seen += 1
+                rht_eligible = True
             node = {"__t": "mx", "dt": dt_name, "sh": shape, "o": 0, "n": nbytes}
             node["o"] = self._alloc_blob(
                 obj,
@@ -470,6 +516,8 @@ class _SectionEncoder:
                 bf16_loomkv_eligible=eligible,
                 statetier_eligible=st_eligible,
                 statetier_value_axis=self.statetier_value_axis,
+                rht128_eligible=rht_eligible,
+                rht128_layer_idx=rht_layer_idx,
             )
             if eligible:
                 self.has_loomkv_candidates = True
@@ -590,6 +638,74 @@ class _SectionEncoder:
                     raw_views.append((blob, memoryview(u8_map[bid]), None))
                     continue
                 v8 = u8_map[bid]
+                if blob.rht128_eligible:
+                    sc = _import_state_codec()
+                    if sc is None:
+                        raise RuntimeError(
+                            "fast_shared._state_codec_neon is required for snapshot_codec='rht128_vint8_g32_fp16'"
+                        )
+                    import numpy as np
+
+                    shape_t = tuple(int(d) for d in blob.schema_node["sh"]) if blob.schema_node is not None else ()
+                    src_mv = memoryview(v8)
+                    src_f32 = None
+                    try:
+                        src_f32 = np.frombuffer(src_mv, dtype=np.float32).reshape(shape_t)
+                        pkt = sc.encode_resting_state(
+                            src_f32,
+                            layer_idx=blob.rht128_layer_idx,
+                            min_snr_db=RHT128_MIN_SNR_DB,
+                            layer0_passthrough="fp16",
+                        )
+                    finally:
+                        src_f32 = None
+                        src_mv.release()
+                    if pkt.mode == RHT128_STATETIER_BLOB_CODEC:
+                        raw_n = blob.nbytes
+                        q_n = int(pkt.codes_i8.nbytes)
+                        s_n = int(pkt.scales_u16.nbytes)
+                        blob.nbytes = q_n
+                        blob.statetier_scales_nbytes = s_n
+                        if blob.schema_node is not None:
+                            blob.schema_node["n"] = q_n
+                            blob.schema_node["c"] = RHT128_STATETIER_BLOB_CODEC
+                            blob.schema_node["g"] = 32
+                            blob.schema_node["seed"] = int(pkt.seed)
+                            blob.schema_node["rph"] = int(pkt.rows_per_head)
+                            blob.schema_node["s_n"] = s_n
+                            blob.schema_node["raw_n"] = raw_n
+                        self.statetier_encoded_tensors += 1
+                        self.statetier_raw_bytes += raw_n
+                        self.statetier_compressed_bytes += q_n + s_n
+                        self.rht128_encoded_any = True
+                        any_compressed = True
+                        raw_views.append(
+                            (blob, memoryview(pkt.codes_i8).cast("B"), memoryview(pkt.scales_u16).cast("B"))
+                        )
+                        continue
+                    if pkt.mode == "fp16":
+                        raw_n = blob.nbytes
+                        f16_n = int(pkt.raw_payload.nbytes)
+                        blob.nbytes = f16_n
+                        blob.statetier_scales_nbytes = 0
+                        if blob.schema_node is not None:
+                            blob.schema_node["n"] = f16_n
+                            blob.schema_node["c"] = RHT128_STATETIER_BLOB_CODEC
+                            blob.schema_node["fp16"] = 1
+                            blob.schema_node["raw_n"] = raw_n
+                        self.statetier_encoded_tensors += 1
+                        self.statetier_fp16_passthrough_tensors += 1
+                        self.statetier_raw_bytes += raw_n
+                        self.statetier_compressed_bytes += f16_n
+                        self.rht128_fp16_passthrough_mask |= 1 << blob.rht128_layer_idx
+                        self.rht128_fp16_passthrough_layers.append(int(blob.rht128_layer_idx))
+                        self.rht128_encoded_any = True
+                        any_compressed = True
+                        raw_views.append((blob, memoryview(pkt.raw_payload).cast("B"), None))
+                        continue
+                    # Lossless raw FP32 fallback (non-finite values or outside FP16 representable range).
+                    raw_views.append((blob, memoryview(v8), None))
+                    continue
                 if ck is not None and blob.bf16_loomkv_eligible:
                     if bid in enc_cache:
                         enc_u8 = enc_cache[bid]
@@ -731,6 +847,9 @@ class _ReadBlobSpec:
     scales_rel_offset: int = 0
     scales_nbytes: int = 0
     scales_shape: tuple[int, ...] = ()
+    rht128_seed: int = 0
+    rht128_rows_per_head: int = 0
+    rht128_fp16_passthrough: bool = False
 
 
 def _collect_read_blobs(schema: Any, specs: list[_ReadBlobSpec]) -> None:
@@ -751,6 +870,9 @@ def _collect_read_blobs(schema: Any, specs: list[_ReadBlobSpec]) -> None:
         s_rel = 0
         s_n = 0
         s_shape: tuple[int, ...] = ()
+        rht_seed = 0
+        rht_rph = 0
+        rht_fp16 = False
         if codec == "none":
             raw_n = n
         elif codec == LOOMKV_BLOB_CODEC:
@@ -793,6 +915,68 @@ def _collect_read_blobs(schema: Any, specs: list[_ReadBlobSpec]) -> None:
             q_n = n
             s_rel = s_o - o
             span_n = (s_o + s_n) - o
+        elif codec == RHT128_STATETIER_BLOB_CODEC:
+            if tag != "mx" or dt_str != "float32":
+                raise ValueError(f"Unsupported RHT-128 blob target: kind={tag!r} dt={dt_str!r}")
+            if (o % 2) != 0:
+                raise ValueError(f"Misaligned RHT-128 blob offset in schema: {o}")
+            if len(shape) not in (3, 4) or any(d <= 0 for d in shape):
+                raise ValueError(f"Invalid RHT-128 tensor shape in schema: {shape!r}")
+            expected_elems = math.prod(shape)
+            expected_raw = expected_elems * 4
+            if "raw_n" in schema and int(schema["raw_n"]) != expected_raw:
+                raise ValueError(
+                    f"RHT-128 raw_n mismatch: expected {expected_raw}, got {schema['raw_n']!r}"
+                )
+            fp16_raw = schema.get("fp16", 0)
+            if isinstance(fp16_raw, bool):
+                rht_fp16 = fp16_raw
+            elif isinstance(fp16_raw, int) and fp16_raw in (0, 1):
+                rht_fp16 = bool(fp16_raw)
+            else:
+                raise ValueError(f"Invalid RHT-128 fp16 flag in schema: {fp16_raw!r}")
+            if rht_fp16:
+                if "s_o" in schema or "s_n" in schema:
+                    raise ValueError("Unexpected scales metadata on RHT-128 FP16 passthrough blob")
+                expected_f16 = expected_elems * 2
+                if n != expected_f16:
+                    raise ValueError(
+                        f"RHT-128 FP16 byte-length mismatch: expected {expected_f16}, got {n}"
+                    )
+                raw_n = expected_raw
+            else:
+                if shape[-1] < RHT128_MIN_KEY_DIM or (shape[-1] % RHT128_MIN_KEY_DIM) != 0:
+                    raise ValueError(f"Invalid RHT-128 key dim in schema shape: {shape!r}")
+                g_raw = schema.get("g", 32)
+                if isinstance(g_raw, bool) or not isinstance(g_raw, int) or g_raw != 32:
+                    raise ValueError(f"Unsupported RHT-128 group size in schema: {g_raw!r}")
+                seed_raw = schema.get("seed")
+                if isinstance(seed_raw, bool) or not isinstance(seed_raw, int) or seed_raw < 0 or seed_raw > 0xFFFFFFFFFFFFFFFF:
+                    raise ValueError(f"Invalid RHT-128 seed in schema: {seed_raw!r}")
+                rph_raw = schema.get("rph")
+                if (
+                    isinstance(rph_raw, bool)
+                    or not isinstance(rph_raw, int)
+                    or rph_raw < 0
+                    or rph_raw > 0x7FFFFFFFFFFFFFFF
+                ):
+                    raise ValueError(f"Invalid RHT-128 rows_per_head in schema: {rph_raw!r}")
+                expected_q = expected_elems
+                expected_s = (expected_elems // 32) * 2
+                if n != expected_q:
+                    raise ValueError(f"RHT-128 int8 byte-length mismatch: expected {expected_q}, got {n}")
+                s_o = int(schema["s_o"])
+                s_n = int(schema["s_n"])
+                if s_n != expected_s or s_n <= 0:
+                    raise ValueError(f"RHT-128 scales byte-length mismatch: expected {expected_s}, got {s_n}")
+                if s_o < (o + n) or (s_o - (o + n)) >= BLOB_ALIGN or (s_o % 2) != 0:
+                    raise ValueError(f"Invalid RHT-128 scales offset {s_o} for codes range [{o}, {o + n})")
+                raw_n = expected_raw
+                q_n = n
+                s_rel = s_o - o
+                span_n = (s_o + s_n) - o
+                rht_seed = int(seed_raw)
+                rht_rph = int(rph_raw)
         else:
             raise ValueError(f"Unsupported blob codec in PrefixDiskStore schema: {codec!r}")
         specs.append(
@@ -809,6 +993,9 @@ def _collect_read_blobs(schema: Any, specs: list[_ReadBlobSpec]) -> None:
                 scales_rel_offset=s_rel,
                 scales_nbytes=s_n,
                 scales_shape=s_shape,
+                rht128_seed=rht_seed,
+                rht128_rows_per_head=rht_rph,
+                rht128_fp16_passthrough=rht_fp16,
             )
         )
         return
@@ -886,6 +1073,43 @@ def _decode_blob_from_buffer(
             if decode_stats is not None:
                 decode_stats["statetier_tensors"] = decode_stats.get("statetier_tensors", 0) + 1
             return arr
+        if spec.codec == RHT128_STATETIER_BLOB_CODEC:
+            _validate_mx_shape_bytes(spec.shape, int(dt.size), spec.raw_nbytes)
+            if spec.rht128_fp16_passthrough:
+                f16_u8 = np.frombuffer(buf, dtype=np.uint8, count=spec.nbytes, offset=0)
+                arr = mx.array(f16_u8).view(mx.float16).reshape(spec.shape).astype(mx.float32)  # guard: allow-fp32
+                mx_out.append(arr)
+                if decode_stats is not None:
+                    decode_stats["statetier_tensors"] = decode_stats.get("statetier_tensors", 0) + 1
+                    decode_stats["statetier_fp16_passthrough_tensors"] = (
+                        decode_stats.get("statetier_fp16_passthrough_tensors", 0) + 1
+                    )
+                return arr
+            sc = _import_state_codec()
+            if sc is None:
+                raise RuntimeError(
+                    "fast_shared._state_codec_neon is required to decode rht128_vint8_g32_fp16 PrefixDiskStore entry"
+                )
+            if loomkv_scratch is not None:
+                scratch = _ensure_loomkv_scratch(loomkv_scratch, spec.raw_nbytes)
+                dst_u8 = scratch[: spec.raw_nbytes]
+            else:
+                dst_u8 = np.empty((spec.raw_nbytes,), dtype=np.uint8)
+            q_i8 = np.frombuffer(buf, dtype=np.int8, count=spec.q_nbytes, offset=0)
+            s_u16 = np.frombuffer(buf, dtype=np.uint16, count=spec.scales_nbytes // 2, offset=spec.scales_rel_offset)
+            sc.rht128_decode(
+                q_i8,
+                s_u16,
+                shape=spec.shape,
+                seed=spec.rht128_seed,
+                rows_per_head=spec.rht128_rows_per_head,
+                out=dst_u8.view(np.float32).reshape(spec.shape),
+            )
+            arr = mx.array(dst_u8).view(mx.float32).reshape(spec.shape)
+            mx_out.append(arr)
+            if decode_stats is not None:
+                decode_stats["statetier_tensors"] = decode_stats.get("statetier_tensors", 0) + 1
+            return arr
         if spec.codec == LOOMKV_BLOB_CODEC:
             _validate_mx_shape_bytes(spec.shape, int(dt.size), spec.raw_nbytes)
             ck = _import_loomkv_codec()
@@ -947,14 +1171,18 @@ def _decode_window_blobs(
         else:
             still_active.append((sp, acc, filled))
 
-    # 2. Partition blobs starting in [pos, win_end) into raw MLX vs LoomKV MLX vs StateTier MLX vs other vs spanning
+    # 2. Partition blobs starting in [pos, win_end) into raw MLX vs LoomKV vs StateTier vs RHT-128 vs other vs spanning
     mx_local: list[tuple[_ReadBlobSpec, int]] = []
     loomkv_local: list[tuple[_ReadBlobSpec, int]] = []
     statetier_local: list[tuple[_ReadBlobSpec, int]] = []
+    rht128_local: list[tuple[_ReadBlobSpec, int]] = []
+    rht128_fp16_local: list[tuple[_ReadBlobSpec, int]] = []
     min_mx_rel = win_len
     max_mx_end = 0
     min_st_rel = win_len
     max_st_end = 0
+    min_f16_rel = win_len
+    max_f16_end = 0
     while spec_i < len(non_empty):
         sp = non_empty[spec_i]
         if sp.offset >= win_end:
@@ -970,6 +1198,16 @@ def _decode_window_blobs(
                 end_s = rel + sp.nbytes
                 if end_s > max_st_end:
                     max_st_end = end_s
+            elif sp.kind == "mx" and sp.codec == RHT128_STATETIER_BLOB_CODEC:
+                if sp.rht128_fp16_passthrough:
+                    rht128_fp16_local.append((sp, rel))
+                    if rel < min_f16_rel:
+                        min_f16_rel = rel
+                    end_f = rel + sp.nbytes
+                    if end_f > max_f16_end:
+                        max_f16_end = end_f
+                else:
+                    rht128_local.append((sp, rel))
             elif sp.kind == "mx" and len(sp.shape) > 0:
                 mx_local.append((sp, rel))
                 if rel < min_mx_rel:
@@ -1067,6 +1305,86 @@ def _decode_window_blobs(
             decoded[sp.idx] = arr
             mx_out.append(arr)
             decode_stats["statetier_tensors"] = decode_stats.get("statetier_tensors", 0) + 1
+
+    # 6. Multi-threaded C++17 NEON RHT-128 + StateTier decode for all compressed GDN layers -> 1 MLX slab
+    if rht128_local:
+        import mlx.core as mx
+        import numpy as np
+
+        sc = _import_state_codec()
+        if sc is None:
+            raise RuntimeError(
+                "fast_shared._state_codec_neon is required to decode rht128_vint8_g32_fp16 PrefixDiskStore entry"
+            )
+        total_raw = 0
+        for sp, _ in rht128_local:
+            _validate_mx_shape_bytes(sp.shape, 4, sp.raw_nbytes)
+            total_raw += sp.raw_nbytes
+        scratch = _ensure_loomkv_scratch(loomkv_scratch, total_raw)
+        cur_off = 0
+        rht_offsets: list[tuple[_ReadBlobSpec, int]] = []
+        for sp, rel in rht128_local:
+            sub_mv = win_mv[rel : rel + sp.nbytes]
+            q_i8 = None
+            s_u16 = None
+            dst_f32 = None
+            try:
+                q_i8 = np.frombuffer(sub_mv, dtype=np.int8, count=sp.q_nbytes, offset=0)
+                s_u16 = np.frombuffer(
+                    sub_mv, dtype=np.uint16, count=sp.scales_nbytes // 2, offset=sp.scales_rel_offset
+                )
+                dst_f32 = scratch[cur_off : cur_off + sp.raw_nbytes].view(np.float32).reshape(sp.shape)
+                sc.rht128_decode(
+                    q_i8,
+                    s_u16,
+                    shape=sp.shape,
+                    seed=sp.rht128_seed,
+                    rows_per_head=sp.rht128_rows_per_head,
+                    out=dst_f32,
+                )
+            finally:
+                q_i8 = None
+                s_u16 = None
+                dst_f32 = None
+                sub_mv.release()
+            rht_offsets.append((sp, cur_off))
+            cur_off += sp.raw_nbytes
+            decode_stats["statetier_tensors"] = decode_stats.get("statetier_tensors", 0) + 1
+        rht_slab_mx = mx.array(scratch[:total_raw])
+        mx_out.append(rht_slab_mx)
+        for sp, loc in rht_offsets:
+            arr = rht_slab_mx[loc : loc + sp.raw_nbytes].view(mx.float32).reshape(sp.shape)
+            decoded[sp.idx] = arr
+            mx_out.append(arr)
+
+    # 7. Single contiguous MLX slab copy + lazy FP16->FP32 widen for RHT-128 FP16 passthrough layers
+    if rht128_fp16_local:
+        import mlx.core as mx
+        import numpy as np
+
+        f16_slab_mv = win_mv[min_f16_rel:max_f16_end]
+        u8 = None
+        try:
+            u8 = np.frombuffer(f16_slab_mv, dtype=np.uint8)
+            f16_slab_mx = mx.array(u8)
+        finally:
+            u8 = None
+            f16_slab_mv.release()
+        for sp, rel in rht128_fp16_local:
+            _validate_mx_shape_bytes(sp.shape, 4, sp.raw_nbytes)
+            loc = rel - min_f16_rel
+            arr = (
+                f16_slab_mx[loc : loc + sp.nbytes]
+                .view(mx.float16)
+                .reshape(sp.shape)
+                .astype(mx.float32)  # guard: allow-fp32
+            )
+            decoded[sp.idx] = arr
+            mx_out.append(arr)
+            decode_stats["statetier_tensors"] = decode_stats.get("statetier_tensors", 0) + 1
+            decode_stats["statetier_fp16_passthrough_tensors"] = (
+                decode_stats.get("statetier_fp16_passthrough_tensors", 0) + 1
+            )
 
     return spec_i, still_active
 
@@ -1405,6 +1723,8 @@ class PrefixDiskStore:
         self.loomkv_bytes_saved: int = 0
         self.statetier_encoded_tensors: int = 0
         self.statetier_decoded_tensors: int = 0
+        self.statetier_fp16_passthrough_tensors: int = 0
+        self.statetier_fp16_passthrough_decoded_tensors: int = 0
         self.statetier_raw_bytes: int = 0
         self.statetier_compressed_bytes: int = 0
         self.statetier_bytes_saved: int = 0
@@ -2081,6 +2401,10 @@ class PrefixDiskStore:
                 "chunks_schema": chunks_schema,
                 "snapshot_schema": snap_schema,
             }
+            if snap_enc is not None and snap_enc.rht128_encoded_any:
+                hdr_dict["snapshot_codec"] = RHT128_STATETIER_BLOB_CODEC
+                hdr_dict["rht128_fp16_passthrough_layers"] = sorted(snap_enc.rht128_fp16_passthrough_layers)
+                hdr_dict["rht128_fp16_passthrough_mask"] = f"0x{snap_enc.rht128_fp16_passthrough_mask:x}"
             hdr_json_bytes = json.dumps(hdr_dict, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
             hdr_aligned = _align_up(_PREAMBLE_SIZE + len(hdr_json_bytes), PAGE_ALIGN)
             chunks_off = hdr_aligned
@@ -2190,6 +2514,7 @@ class PrefixDiskStore:
                         self.loomkv_bytes_saved += max(0, enc_raw - enc_comp)
                     if snap_enc is not None and snap_enc.statetier_encoded_tensors > 0:
                         self.statetier_encoded_tensors += snap_enc.statetier_encoded_tensors
+                        self.statetier_fp16_passthrough_tensors += snap_enc.statetier_fp16_passthrough_tensors
                         self.statetier_raw_bytes += snap_enc.statetier_raw_bytes
                         self.statetier_compressed_bytes += snap_enc.statetier_compressed_bytes
                         self.statetier_bytes_saved += max(
@@ -2280,6 +2605,10 @@ class PrefixDiskStore:
                 "chunks_schema": None,
                 "snapshot_schema": snap_schema,
             }
+            if snap_enc.rht128_encoded_any:
+                hdr_dict["snapshot_codec"] = RHT128_STATETIER_BLOB_CODEC
+                hdr_dict["rht128_fp16_passthrough_layers"] = sorted(snap_enc.rht128_fp16_passthrough_layers)
+                hdr_dict["rht128_fp16_passthrough_mask"] = f"0x{snap_enc.rht128_fp16_passthrough_mask:x}"
             hdr_json_bytes = json.dumps(hdr_dict, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
             hdr_aligned = _align_up(_PREAMBLE_SIZE + len(hdr_json_bytes), PAGE_ALIGN)
             chunks_off = hdr_aligned
@@ -2371,6 +2700,7 @@ class PrefixDiskStore:
                         self.loomkv_bytes_saved += max(0, snap_enc.loomkv_raw_bytes - snap_enc.loomkv_compressed_bytes)
                     if snap_enc.statetier_encoded_tensors > 0:
                         self.statetier_encoded_tensors += snap_enc.statetier_encoded_tensors
+                        self.statetier_fp16_passthrough_tensors += snap_enc.statetier_fp16_passthrough_tensors
                         self.statetier_raw_bytes += snap_enc.statetier_raw_bytes
                         self.statetier_compressed_bytes += snap_enc.statetier_compressed_bytes
                         self.statetier_bytes_saved += max(
@@ -2494,6 +2824,9 @@ class PrefixDiskStore:
             self.disk_hits += 1
             self.loomkv_decoded_tensors += dec_stats.get("tensors", 0)
             self.statetier_decoded_tensors += dec_stats.get("statetier_tensors", 0)
+            self.statetier_fp16_passthrough_decoded_tensors += dec_stats.get(
+                "statetier_fp16_passthrough_tensors", 0
+            )
         return snap_obj
 
     def get(
@@ -2597,6 +2930,9 @@ class PrefixDiskStore:
             self.disk_hits += 1
             self.loomkv_decoded_tensors += dec_stats.get("tensors", 0)
             self.statetier_decoded_tensors += dec_stats.get("statetier_tensors", 0)
+            self.statetier_fp16_passthrough_decoded_tensors += dec_stats.get(
+                "statetier_fp16_passthrough_tensors", 0
+            )
         return DiskLoadedSegment(meta=meta, tokens=tokens_tup, chunks=chunks_tup, snapshot=snap_obj)
 
     def delete(self, chain_key: str) -> int:
@@ -2685,6 +3021,8 @@ class PrefixDiskStore:
                 "effective_snapshot_codec": self.effective_snapshot_codec,
                 "statetier_encoded_tensors": self.statetier_encoded_tensors,
                 "statetier_decoded_tensors": self.statetier_decoded_tensors,
+                "statetier_fp16_passthrough_tensors": self.statetier_fp16_passthrough_tensors,
+                "statetier_fp16_passthrough_decoded_tensors": self.statetier_fp16_passthrough_decoded_tensors,
                 "statetier_raw_bytes": self.statetier_raw_bytes,
                 "statetier_compressed_bytes": self.statetier_compressed_bytes,
                 "statetier_bytes_saved": self.statetier_bytes_saved,
@@ -2707,6 +3045,9 @@ __all__ = [
     "MIN_ALLOWED_ADMISSION_HITS",
     "MIN_ALLOWED_DISK_TOKENS",
     "PAGE_ALIGN",
+    "RHT128_MIN_KEY_DIM",
+    "RHT128_MIN_SNR_DB",
+    "RHT128_STATETIER_BLOB_CODEC",
     "SNAPSHOT_EXT",
     "STATETIER_BLOB_CODEC",
     "STATETIER_MIN_MATRIX_DIM",
