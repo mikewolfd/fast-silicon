@@ -1929,4 +1929,48 @@ def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
     assert sanitize_contender_basename("/var/private/secret_dir/my_daemon --token=xyz") == "my_daemon"
     assert sanitize_contender_basename("") is None
 
+    # Deep >120-char macOS framework paths must keep their full executable basename
+    # (not truncated at char 120 like "mdworker_s" or "anecompi"), and ANECompilerService
+    # classifies under compiler_toolchain.
+    deep_mdworker = ProcessInfo(
+        pid=11613,
+        ppid=1,
+        pgid=11613,
+        cpu_pct=8.5,
+        rss_mib=14.0,
+        phys_footprint_mib=None,
+        command=(
+            "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/"
+            "Metadata.framework/Versions/A/Support/mdworker_shared -s mdworker"
+        ),
+    )
+    deep_ane = ProcessInfo(
+        pid=35806,
+        ppid=1,
+        pgid=35806,
+        cpu_pct=98.6,
+        rss_mib=111.0,
+        phys_footprint_mib=None,
+        command=(
+            "/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/XPCServices/"
+            "ANECompilerService.xpc/Contents/MacOS/ANECompilerService"
+        ),
+    )
+    rep_deep = scan_quiescence(
+        processes=[deep_mdworker, deep_ane],
+        exclude_self=False,
+        agx_device_util_pct=0.2,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    deep_summary = format_contender_summary(rep_deep.contenders)
+    assert deep_summary is not None
+    assert "os_indexing_or_backup:mdworker_shared(pid=11613,8%)" in deep_summary or (
+        "os_indexing_or_backup:mdworker_shared(pid=11613,9%)" in deep_summary
+    )
+    assert "compiler_toolchain:anecompilerservice(pid=35806,99%)" in deep_summary
+    assert "mdworker_s(" not in deep_summary
+    assert "anecompi(" not in deep_summary
+
+
 

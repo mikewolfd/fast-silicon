@@ -79,6 +79,7 @@ _COMPILER_TOOLCHAIN_BINS = frozenset(
         "swiftc",
         "metal",
         "metallib",
+        "anecompilerservice",
         "ld",
         "rustc",
         "cc1",
@@ -102,12 +103,14 @@ class ContenderProcess:
     cpu_pct: float
     category: str
     command: str
+    basename: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ContenderProcess:
+        raw_base = data.get("basename")
         return cls(
             pid=int(data["pid"]),
             ppid=int(data.get("ppid", 0)),
@@ -115,6 +118,7 @@ class ContenderProcess:
             cpu_pct=float(data.get("cpu_pct", 0.0)),
             category=str(data.get("category", "high_cpu_process")),
             command=str(data.get("command", "")),
+            basename=None if raw_base is None else str(raw_base),
         )
 
 
@@ -377,7 +381,7 @@ def format_contender_summary(
     parts: list[str] = []
     limit = max(1, int(max_items))
     for contender in contenders[:limit]:
-        base = sanitize_contender_basename(contender.command)
+        base = contender.basename or sanitize_contender_basename(contender.command)
         if base and base not in (contender.category, contender.category.replace("_", "")):
             label = f"{contender.category}:{base}"
         else:
@@ -572,6 +576,7 @@ def scan_quiescence(
                 cpu_pct=round(float(proc.cpu_pct), 2),
                 category=category,
                 command=proc.command[:120],
+                basename=sanitize_contender_basename(proc.command),
             )
             # Routine desktop WindowServer (< window_server_block_cpu_pct) and idle background
             # browser helper tabs (< browser_block_cpu_pct) while AGX GPU util stays < 5% are
