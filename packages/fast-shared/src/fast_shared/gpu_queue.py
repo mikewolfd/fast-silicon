@@ -43,6 +43,7 @@ DEFAULT_QUEUE_ROOT = "/tmp/fast_lab_gpu_queue"
 DEFAULT_AGING_RATE = 0.5
 DEFAULT_POLL_SEC = 0.25
 GPU_LOCK_HELD_PATH_ENV = "FAST_SILICON_GPU_LOCK_HELD_PATH"
+FAST_WORKER_DELEGATE_ENV = "FAST_WORKER_DELEGATE"
 _M4_LOCK_HELD_ENV = "M4_GPU_LOCK_HELD"
 _SIGNAL_WAIT_TIMEOUT_SEC = 15.0
 _SIGNAL_KILL_TIMEOUT_SEC = 5.0
@@ -641,6 +642,91 @@ def _run_subcommand(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGTERM, prev_term)
 
 
+def _delegate_enabled() -> bool:
+    val = os.environ.get(FAST_WORKER_DELEGATE_ENV, "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def _maybe_delegate_to_fast_worker(ns: argparse.Namespace) -> int | None:
+    """Opt-in CLI bridge to ``fast-worker`` when ``FAST_WORKER_DELEGATE=1``.
+
+    Returns an integer exit code when delegated, or ``None`` to fall through to
+    standalone ``fast_shared.gpu_queue`` execution.
+    """
+    if not _delegate_enabled():
+        return None
+    if ns.subcommand not in ("run", "status"):
+        return None
+
+    # Guard 1: If an ancestor (including fast-worker itself on M4 or M5!) already holds a GPU lock,
+    # execute via the local inherited fast path to avoid self-deadlock / re-submission loops.
+    if ns.subcommand == "run" and (
+        _is_lock_inherited(ns.lock_path)
+        or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+    ):
+        return None
+
+    # Guard 2: Do not silently hijack an explicit non-default --lock-path (e.g. isolated test lock
+    # or M5 lock) unless the caller explicitly targeted a fast-worker coordinator/state dir.
+    resolved_lock = os.path.realpath(str(ns.lock_path))
+    default_lock = os.path.realpath(DEFAULT_LOCK_PATH)
+    explicit_fw_target = bool(
+        os.environ.get("FAST_WORKER_URL", "").strip()
+        or os.environ.get("FAST_WORKER_STATE_DIR", "").strip()
+    )
+    if resolved_lock != default_lock and not explicit_fw_target:
+        if not getattr(ns, "quiet", False):
+            print(
+                f"[gpu-queue] FAST_WORKER_DELEGATE=1 skipped for custom --lock-path={ns.lock_path}; "
+                "set FAST_WORKER_URL or FAST_WORKER_STATE_DIR to delegate custom locks.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return None
+
+    try:
+        from fast_worker.cli import main as fw_main
+    except ImportError:
+        if not getattr(ns, "quiet", False):
+            print(
+                "[gpu-queue] FAST_WORKER_DELEGATE=1 requested but fast_worker is not installed; "
+                "falling back to legacy fast-gpu-queue.",
+                file=sys.stderr,
+                flush=True,
+            )
+        return None
+
+    if ns.subcommand == "status":
+        fw_argv = ["status"]
+        if getattr(ns, "json", False):
+            fw_argv.append("--json")
+        return int(fw_main(fw_argv))
+
+    cmd: list[str] = list(ns.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("Error: missing command after '--'", file=sys.stderr)
+        return 2
+
+    fw_argv = [
+        "run",
+        "--profile",
+        "gpu",
+        "--est-sec",
+        str(ns.est_sec),
+        "--priority",
+        str(ns.priority),
+    ]
+    if ns.label:
+        fw_argv.extend(["--label", str(ns.label)])
+    if ns.quiet:
+        fw_argv.append("--quiet")
+    fw_argv.append("--")
+    fw_argv.extend(cmd)
+    return int(fw_main(fw_argv))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="fast-gpu-queue",
@@ -670,6 +756,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_reap.add_argument("--queue-root", type=str, default=DEFAULT_QUEUE_ROOT)
 
     ns = parser.parse_args(argv)
+    delegated_rc = _maybe_delegate_to_fast_worker(ns)
+    if delegated_rc is not None:
+        return delegated_rc
     if ns.subcommand == "run":
         return _run_subcommand(ns)
     if ns.subcommand == "status":

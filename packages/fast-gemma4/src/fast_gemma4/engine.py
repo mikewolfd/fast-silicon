@@ -123,6 +123,62 @@ def _compute_lcp_and_suffixes(seqs: Sequence[Sequence[int]]) -> tuple[list[int],
     return [int(t) for t in seqs[0][:lcp]], [[int(t) for t in x[lcp:]] for x in seqs]
 
 
+def _compute_unsplit_vision_chunks(
+    vis_groups_list: Sequence[np.ndarray],
+    pre_lens: Sequence[int],
+    max_pre: int,
+    eff_step: int,
+) -> list[tuple[int, int]]:
+    """Partition `[0, max_pre)` into `(t0, t1)` chunks without ever splitting any doc's bidirectional image span."""
+    if max_pre <= 0:
+        return []
+    step = max(1, int(eff_step))
+    chunks: list[tuple[int, int]] = []
+    t0 = 0
+    while t0 < max_pre:
+        t1 = min(max_pre, t0 + step)
+        if t1 < max_pre:
+            # Try pulling boundary back so no doc splits an image group across (t1-1 | t1).
+            cand = t1
+            while cand > t0:
+                next_start = cand
+                for r, vg in enumerate(vis_groups_list):
+                    plen = int(pre_lens[r])
+                    if cand < plen:
+                        g_edge = int(vg[cand - 1])
+                        if g_edge >= 0 and int(vg[cand]) == g_edge:
+                            st = cand - 1
+                            while st > t0 and int(vg[st - 1]) == g_edge:
+                                st -= 1
+                            if st < next_start:
+                                next_start = st
+                if next_start == cand:
+                    break
+                cand = next_start
+            if cand > t0:
+                t1 = cand
+            else:
+                # Pulling back reached t0; extend forward past all crossing image spans.
+                while t1 < max_pre:
+                    next_end = t1
+                    for r, vg in enumerate(vis_groups_list):
+                        plen = int(pre_lens[r])
+                        if t1 < plen:
+                            g_edge = int(vg[t1 - 1])
+                            if g_edge >= 0 and int(vg[t1]) == g_edge:
+                                en = t1
+                                while en < plen and int(vg[en]) == g_edge:
+                                    en += 1
+                                if en > next_end:
+                                    next_end = en
+                    if next_end == t1:
+                        break
+                    t1 = next_end
+        chunks.append((t0, t1))
+        t0 = t1
+    return chunks
+
+
 @dataclass
 class GenerationBatchResult:
     items: list[GenerationItem]
@@ -1963,8 +2019,10 @@ class FastGemma4Engine:
             pkv = self._resolve_prefix_kv(sys_ids, sightings=n_docs)
             mm_prefix_stats = dict(getattr(self, "_last_prefix_stats", {}))
 
+            use_bidir_vis = bool(getattr(self.model, "use_bidirectional_vision", False))
             doc_pre_embeds: list[mx.array] = []
             doc_pre_ple: list[mx.array] = []
+            doc_vis_groups: list[np.ndarray] = []
             tagged_sufs: list[list[int]] = []
             upfront_lists: list[list[int]] = []
             max_suf_len = 0
@@ -1997,6 +2055,15 @@ class FastGemma4Engine:
                 mx.eval(suf_emb, suf_ple)
                 doc_pre_embeds.append(suf_emb)
                 doc_pre_ple.append(suf_ple)
+                if use_bidir_vis:
+                    suf_len_d = len(full_ids) - lcp
+                    vg_d = np.full((suf_len_d,), -1, dtype=np.int32)
+                    for img_local_i, (s0, s1) in enumerate(spans_list[d]):
+                        rs0 = max(0, int(s0) - lcp)
+                        rs1 = min(suf_len_d, int(s1) - lcp)
+                        if rs1 > rs0:
+                            vg_d[rs0:rs1] = img_local_i
+                    doc_vis_groups.append(vg_d)
 
                 real_suf = list(full_ids[lcp:])
                 max_suf_len = max(max_suf_len, len(real_suf))
@@ -2031,6 +2098,7 @@ class FastGemma4Engine:
                     h_dim = int(self.model.hidden_size)
                     emb_rows: list[mx.array] = []
                     ple_rows: list[mx.array] = []
+                    batch_vg: list[np.ndarray] | None = [] if use_bidir_vis else None
                     for r, d_idx in enumerate(doc_ids):
                         plen = pre_lens[r]
                         e_d = doc_pre_embeds[d_idx][:, :plen, :]
@@ -2046,20 +2114,46 @@ class FastGemma4Engine:
                             )
                         emb_rows.append(e_d)
                         ple_rows.append(p_d)
+                        if batch_vg is not None:
+                            vg_r = doc_vis_groups[d_idx][:plen]
+                            if plen < max_pre:
+                                vg_r = np.concatenate(
+                                    [vg_r, np.full((max_pre - plen,), -1, dtype=np.int32)]
+                                )
+                            batch_vg.append(vg_r)
                     batch_emb = mx.concatenate(emb_rows, axis=0)
                     batch_ple = mx.concatenate(ple_rows, axis=0)
                     slot_mx_pre = mx.array(slot_indices, dtype=mx.int32)
                     chunk_sz = 128
-                    for t0 in range(0, max_pre, chunk_sz):
-                        t1 = min(max_pre, t0 + chunk_sz)
-                        off_b = mx.full((k_act,), l_sys_i + t0, dtype=mx.int32)
-                        self.model.forward_embeds_into_slots(
-                            batch_emb[:, t0:t1, :],
-                            batch_ple[:, t0:t1],
-                            cache,
-                            off_b,
-                            slot_mx_pre,
+                    if use_bidir_vis and batch_vg is not None:
+                        chunks = _compute_unsplit_vision_chunks(
+                            batch_vg, pre_lens, max_pre, eff_step=max(chunk_sz, 2048)
                         )
+                        for t0, t1 in chunks:
+                            off_val = l_sys_i + t0
+                            off_b = mx.full((k_act,), off_val, dtype=mx.int32)
+                            self.model.forward_embeds_into_slots(
+                                batch_emb[:, t0:t1, :],
+                                batch_ple[:, t0:t1],
+                                cache,
+                                off_b,
+                                slot_mx_pre,
+                                vis_group_ids=batch_vg,
+                                off_start=off_val,
+                            )
+                    else:
+                        for t0 in range(0, max_pre, chunk_sz):
+                            t1 = min(max_pre, t0 + chunk_sz)
+                            off_val = l_sys_i + t0
+                            off_b = mx.full((k_act,), off_val, dtype=mx.int32)
+                            self.model.forward_embeds_into_slots(
+                                batch_emb[:, t0:t1, :],
+                                batch_ple[:, t0:t1],
+                                cache,
+                                off_b,
+                                slot_mx_pre,
+                                off_start=off_val,
+                            )
 
                 last_toks = mx.array([sub_sufs[r][-1] for r in range(k_act)], dtype=mx.int32)[:, None]
                 last_off = mx.array([l_sys_i + pre_lens[r] for r in range(k_act)], dtype=mx.int32)

@@ -2,7 +2,7 @@ UV ?= uv
 PYTHON ?= $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
 NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-embeddinggemma-2 packages/fast-gemma4 packages/fast-decision-models packages/fast-pplx
 
-.PHONY: uv-sync hw-check gpu-queue-status native clean setup guard test-cpu test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
+.PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard test-cpu test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
 
 uv-sync:
 	$(UV) sync --extra dev
@@ -12,6 +12,9 @@ hw-check:
 
 gpu-queue-status:
 	$(PYTHON) scripts/gpu_queue.py status
+
+worker-status:
+	$(PYTHON) -m fast_worker.cli status
 
 native: hw-check
 	@for pkg in $(NATIVE_PACKAGES); do \
@@ -44,13 +47,14 @@ guard:
 		packages/fast-qwen4/src packages/fast-qwen4/tests \
 		packages/fast-ocr/src packages/fast-ocr/tests \
 		packages/fast-decision-models/src packages/fast-decision-models/tests packages/fast-decision-models/scripts \
+		packages/fast-worker/src packages/fast-worker/tests \
 		scripts tests
 	$(PYTHON) -m pytest -q packages/fast-shared/tests/test_ir_dtype_guard_cpu.py -k test_clean_pass_on_fast_repos
 
 test-cpu: hw-check
 	@set +e; \
-	rc1a=0; rc1b=0; rc2=0; rc3=0; rc4=0; rc5=0; \
-	echo "==> [test-cpu 1a/6] shared / decision / emb2 / gpt-oss CPU suites"; \
+	rc1a=0; rc1b=0; rc2=0; rc3=0; rc4=0; rc5=0; rc6=0; \
+	echo "==> [test-cpu 1a/7] shared / decision / emb2 / gpt-oss CPU suites"; \
 	$(PYTHON) -m pytest -v \
 		packages/fast-shared/tests/test_ir_dtype_guard_cpu.py \
 		packages/fast-shared/tests/test_argmax_cpu.py \
@@ -74,6 +78,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_bench_memory.py \
 		packages/fast-shared/tests/test_bench_substrate_w10_cpu.py \
 		packages/fast-shared/tests/test_hybrid_rerank_cpu.py \
+		packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py \
 		packages/fast-shared/tests/test_tmm_cc_fusion_cpu.py \
 		packages/fast-shared/tests/test_maxsim_genrm_cpu.py \
 		packages/fast-shared/tests/test_metal_mpp_int8_cpu.py \
@@ -147,7 +152,7 @@ test-cpu: hw-check
 		packages/fast-gpt-oss/tests/test_v23_track_c_gpt_oss_regressions.py \
 		-k "not mpp_matmul and not _gpu"; \
 	rc1a=$$?; \
-	echo "==> [test-cpu 1b/6] qwen3 / qwen4 / ocr / gemma4 / repo CPU suites"; \
+	echo "==> [test-cpu 1b/7] qwen3 / qwen4 / ocr / gemma4 / repo CPU suites"; \
 	$(PYTHON) -m pytest -v \
 		packages/fast-qwen3/tests/test_fast_qwen3_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_gdn_state_cpu.py \
@@ -189,6 +194,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_forms_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_headers_packets_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_native_bypass_cpu.py \
+		packages/fast-ocr/tests/test_native_hf_pre_reflow_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_ovisocr3_default_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_reading_order_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_script_head_cpu.py \
@@ -242,11 +248,11 @@ test-cpu: hw-check
 		tests/test_leak_check_cpu.py \
 		-k "not mpp_matmul and not _gpu"; \
 	rc1b=$$?; \
-	echo "==> [test-cpu 2/6] prefix_tree CPU"; \
+	echo "==> [test-cpu 2/7] prefix_tree CPU"; \
 	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_prefix_tree_cpu.py && \
 	$(PYTHON) -m pytest -v packages/fast-gemma4/tests/test_prefix_tree_cpu.py; \
 	rc2=$$?; \
-	echo "==> [test-cpu 3/5] bge / embeddinggemma-2 / gemma4 CPU subsets"; \
+	echo "==> [test-cpu 3/7] bge / embeddinggemma-2 / gemma4 CPU subsets"; \
 	$(PYTHON) -m pytest -v \
 		packages/fast-bge-small/tests/test_fast_bge_small.py \
 		packages/fast-embeddinggemma-2/tests/test_fast_embeddinggemma_2.py \
@@ -254,12 +260,21 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_ane_hybrid_and_writer.py \
 		-k "test_slice_ocr_pages_utf8 or _cpu"; \
 	rc3=$$?; \
-	echo "==> [test-cpu 4/5] fast-pplx CPU"; \
+	echo "==> [test-cpu 4/7] fast-pplx CPU"; \
 	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"; \
 	rc4=$$?; \
-	echo "==> [test-cpu 5/5] REAPO & Showcase import isolation (no MLX)"; \
+	echo "==> [test-cpu 5/7] REAPO & Showcase import isolation (no MLX)"; \
 	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py tests/test_showcase_cpu.py; \
 	rc5=$$?; \
+	echo "==> [test-cpu 6/7] fast-worker pure-stdlib CPU & import isolation"; \
+	$(PYTHON) -m pytest -v \
+		packages/fast-worker/tests/test_store_and_scheduler_cpu.py \
+		packages/fast-worker/tests/test_telemetry_and_quiescence_cpu.py \
+		packages/fast-worker/tests/test_placement_and_executor_cpu.py \
+		packages/fast-worker/tests/test_coordinator_cpu.py \
+		packages/fast-worker/tests/test_agent_runtime_cpu.py \
+		packages/fast-worker/tests/test_cli_and_sync_cpu.py; \
+	rc6=$$?; \
 	echo "=== test-cpu group summary ==="; \
 	echo "  group 1a (shared/decision/emb2/gpt-oss CPU): exit $$rc1a"; \
 	echo "  group 1b (qwen3/qwen4/ocr/gemma4/repo CPU): exit $$rc1b"; \
@@ -267,12 +282,13 @@ test-cpu: hw-check
 	echo "  group 3 (bge/emb2/gemma4 _cpu): exit $$rc3"; \
 	echo "  group 4 (fast-pplx CPU): exit $$rc4"; \
 	echo "  group 5 (REAPO & Showcase no-MLX isolation): exit $$rc5"; \
-	if [ $$rc1a -ne 0 ] || [ $$rc1b -ne 0 ] || [ $$rc2 -ne 0 ] || [ $$rc3 -ne 0 ] || [ $$rc4 -ne 0 ] || [ $$rc5 -ne 0 ]; then \
+	echo "  group 6 (fast-worker CPU + import isolation): exit $$rc6"; \
+	if [ $$rc1a -ne 0 ] || [ $$rc1b -ne 0 ] || [ $$rc2 -ne 0 ] || [ $$rc3 -ne 0 ] || [ $$rc4 -ne 0 ] || [ $$rc5 -ne 0 ] || [ $$rc6 -ne 0 ]; then \
 		exit 1; \
 	fi
 
 test-hw: hw-check
-	@for pkg in fast-shared fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr; do \
+	@for pkg in fast-shared fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker; do \
 		echo "==> Running full pytest suite for packages/$$pkg"; \
 		$(PYTHON) -m pytest -v packages/$$pkg/tests || exit 1; \
 	done

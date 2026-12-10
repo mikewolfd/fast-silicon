@@ -11,7 +11,7 @@ Local Apple Silicon engines for bulk embeddings, document OCR, decision scoring,
 ## Requirements
 
 - **Supported:** Apple Silicon Macs (verified on 48 GB M4 Pro macOS 26.6 and 24 GB base M5 macOS 27.2.1), macOS 15+ for Core ML ANE bundles and native runners (`macOS 14+` for GPU-only MLX), Python 3.12+, and `uv`.
-- **Unsupported:** Windows, Linux, and Intel Macs for Metal GPU / Core ML ANE / Apple Vision execution (`fast-shared` CPU vector & BM25 retrieval via `cpu_kernels`, `CompactRetrievalIndex`, and `BM25Index` also runs cross-platform on Linux/x86_64/ARM64 via `cpu_backend`). Xcode Command Line Tools are required to compile native ANE `.dylib` runners (`make -C packages/fast-bge-small native`, optional when passing `default_mode="gpu"`); inference needs neither `torch` nor `transformers`.
+- **Unsupported:** Windows, Linux, and Intel Macs for Metal GPU / Core ML ANE / Apple Vision execution (`fast-shared` CPU vector & BM25 retrieval via `cpu_kernels`, `CompactRetrievalIndex`, and `BM25Index`, and `fast-worker` multi-machine job scheduling, also run cross-platform on Linux/x86_64/ARM64; `fast-worker` needs only Python 3.12+ stdlib with zero MLX or third-party dependencies). Xcode Command Line Tools are required to compile native ANE `.dylib` runners (`make -C packages/fast-bge-small native`, optional when passing `default_mode="gpu"`); inference needs neither `torch` nor `transformers`.
 
 ## Quickstart (`fast-bge-small`, ~0.15-0.35 GB prebuilt download)
 
@@ -64,6 +64,7 @@ Pair that dual-accelerator scheduler with zero-padding sequence packing, shared 
 | Extract Markdown & tables from PDFs | [`fast-ocr`](packages/fast-ocr) | Clean PDF bypass (**139-220 pp/s**), Tier-2 header/footer cleanup (`0.6402` olmOCR M5, `headers_footers 7/12`), `3.15M` ViT cap, `8192`-tok `OmniDoc` **`0.7437`** (`24/24`), and opt-in `v7final` GFM preset (`0.7472` OmniDoc `24/24`, `1.51x` FinTabNet). | ~2.60 GB |
 | Batch 20B MXFP4 MoE generation | [`fast-gpt-oss`](packages/fast-gpt-oss) | `gpt-oss-20b` across **24-48 GB+ Macs** (**168.2 tok/s** @ B=16 on 24 GB Base M5 in `12.9-13.8 GB`; M5 Hot-MPP **1.71x** @ B=8, **444.1 tok/s** @ B=128 on 48 GB). | ~12.10 GB |
 | Shared runtime & compact index | [`fast-shared`](packages/fast-shared) | Unified `hw_check` dispatch, cross-platform `cpu_kernels` (`neon`/`avx512`/`avx2`/`portable_cpp`), `CompactRetrievalIndex` (**0.30 ms/q** `binary_int8` / **0.75 ms/q** `int8` @ 100K x 1024d, **16.4x** `Q=16`, **14.9x** `MaxSim`), gated BMW `BM25Index` (**10.8-13.2x**, **6.05x** hybrid), `HybridRetrievalPipeline` (`0.7569` `LegalBench` contextual `MaxSim` / `0.7803` w/ `GenRM`), 1-pass GPU `argmax`, GPU top-k sampling, self-consistency, `PrefixTree`, and Parquet ETL. | - |
+| Multi-machine GPU/CPU/ANE job queue | [`fast-worker`](packages/fast-worker) | Zero-dependency Python stdlib coordinator + pull worker for macOS Apple Silicon & Linux: separate GPU/CPU/ANE queues with BoPF anti-starvation, sub-2ms `AGXAccelerator`/`libIOReport` quiescence & burden telemetry, PGID core-tier placement (`taskpolicy`/`sched_setaffinity`), live-tunable job knobs, `--sync bundle`, and legacy `flock` interop. | - |
 
 ## Headline benchmarks (Base M5 24 GB, with M4 Pro 48 GB reference)
 
@@ -103,6 +104,14 @@ Pre-compiled `.mlmodelc` Core ML bundles and pre-quantized MLX checkpoints skip 
 - **Large-batch 20B memory:** `fast-gpt-oss` runs cleanly on 24 GB Macs (`13.4-14.3 GB` peak, auto-clamped to `B=16`), while large `B=64-128` batch sweeps want 32-48 GB+ RAM. There is no matched-prompt/batch `B=128` stock `mlx-lm` throughput baseline, and on 25 tool tasks the recorded `MXFP4-Q4` run trailed unconstrained `mlx-lm` accuracy (`9/25` vs `14/25`).
 - **Grammar lift vs. kernel speed:** On structured JSON benchmarks against unconstrained stock `mlx-lm`/`mlx-vlm`, `llguidance` grammar enforcement eliminates malformed JSON alongside kernel speedups; package READMEs report raw speed and validity separately.
 - **Hardware coverage:** Verified continuously on M4 Pro and base M5; M1-M3 Macs work via the same MLX/Core ML paths but are not in our hardware CI matrix.
+
+## Agent guides & skills
+
+Repository operating rules for coding agents live in [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md). Three canonical agent skills live in [`packages/fast-shared/skills/`](packages/fast-shared/skills) and are exposed at `.agents/skills/` for workspace auto-discovery as well as via `claude --plugin-dir ./packages/fast-shared`:
+
+- [`apple-silicon-ml-optimizer`](packages/fast-shared/skills/apple-silicon-ml-optimizer/SKILL.md) — M4/M5 hardware optimization playbook, 12,032-entry capability matrix, vision/OCR playbook, dead-ends registry, and `fast-worker` benchmark scheduling discipline.
+- [`frontier-ml-architect`](packages/fast-shared/skills/frontier-ml-architect/SKILL.md) — Frontier ML architecture and experiment design workflow for small-to-mid models, quantization, memory/KV compression, and post-training.
+- [`frontier-math-prover`](packages/fast-shared/skills/frontier-math-prover/SKILL.md) — Formal proof and numerical verification workflow (Lean 4 / C interval verifiers) with optional CPU-queued batching via `fast-worker`.
 
 ## Prior Art, Development & License
 

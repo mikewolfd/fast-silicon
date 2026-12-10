@@ -4278,7 +4278,7 @@ class FastGemma4Model:
     # Slot-Indexed Continuous Cache (BF16 or INT8) + EarlyExit14 & Prefix Split
     # ------------------------------------------------------------------
     @staticmethod
-    def _eval_doc_layers(doc_layers: list[dict[str, Any]], kv_i8: bool) -> None:
+    def _eval_doc_layers(doc_layers: list[dict[str, Any]], kv_i8: bool, *, async_eval: bool = False) -> None:
         arrs: list[mx.array] = []
         for c in doc_layers:
             if c.get("v_only", False):
@@ -4299,7 +4299,10 @@ class FastGemma4Model:
                     arrs.append(sk._keys_u32)
                 elif sk._staging_k:
                     arrs.append(sk._staging_k[-1])
-        mx.eval(*arrs)
+        if async_eval:
+            mx.async_eval(*arrs)
+        else:
+            mx.eval(*arrs)
 
     def _can_use_keqv_v_only_layer(self, l: dict[str, Any], *, use_kv_i8: bool) -> bool:
         """Strict guard for single-buffer `k_eq_v` V-only global KV (`fs-eats`, `-50%` RAM, `VarA_v3c_T8`)."""
@@ -5512,6 +5515,186 @@ class FastGemma4Model:
                 mx.eval(x_or_lg, am)
         return x_or_lg, am, next_off
 
+    def _attend_slot_prefill_sdpa(
+        self,
+        l: dict[str, Any],
+        c: dict[str, Any],
+        q_rot: mx.array,
+        k_rot: mx.array,
+        v_norm: mx.array,
+        k_sys: mx.array,
+        v_sys: mx.array,
+        off_vals: list[int],
+        slot_idx: mx.array,
+        l_sys: int,
+        use_kv_i8: bool,
+        vis_group_ids_rows: list[np.ndarray] | None,
+        vis_shared: bool,
+        masks: dict[tuple[Any, ...], Any],
+    ) -> mx.array:
+        """Prefill slot SDPA via `self._sdpa` (exact BF16 `-inf` bidirectional vision + causal/SWA, `v_only`/`kv_i8`-safe).
+
+        MUST be called before scattering `(k_rot, v_norm)` into `c` so SWA ring wrap-around cannot overwrite
+        prior `[priv_lo, s0)` entries before they are gathered.
+        """
+        b_sz, l_q, n_q, d_head = (int(x) for x in q_rot.shape)
+        n_kv = int(k_rot.shape[2]) if k_rot.ndim == 4 else 1
+        cap = int(c["cap"])
+        is_full = not bool(c["ring"])
+        is_v_only = bool(c.get("v_only", False))
+        is_4d = c["v"].ndim == 4
+        use_bidir = bool(getattr(self, "use_bidirectional_vision", False))
+
+        def _run_group(rows_b: list[int], off_val: int) -> mx.array:
+            bg = len(rows_b)
+            if bg == b_sz and rows_b == list(range(b_sz)):
+                q_sub = q_rot.transpose(0, 2, 1, 3)
+                k_cur = k_rot.transpose(0, 2, 1, 3) if k_rot.ndim == 4 else k_rot[:, None, :, :]
+                v_cur = v_norm.transpose(0, 2, 1, 3) if v_norm.ndim == 4 else v_norm[:, None, :, :]
+                s_sub = slot_idx
+            else:
+                r_mx = mx.array(rows_b, dtype=mx.int32)
+                q_sub = q_rot[r_mx].transpose(0, 2, 1, 3)
+                kr_s = k_rot[r_mx]
+                vn_s = v_norm[r_mx]
+                k_cur = kr_s.transpose(0, 2, 1, 3) if kr_s.ndim == 4 else kr_s[:, None, :, :]
+                v_cur = vn_s.transpose(0, 2, 1, 3) if vn_s.ndim == 4 else vn_s[:, None, :, :]
+                s_sub = slot_idx[r_mx]
+
+            s0 = off_val - l_sys
+            s1 = s0 + l_q
+            parts_k: list[mx.array] = []
+            parts_v: list[mx.array] = []
+
+            if is_full:
+                if l_sys > 0:
+                    ks = k_sys[:l_sys].transpose(1, 0, 2)[None] if k_sys.ndim == 3 else k_sys[:l_sys][None, None]
+                    vs = v_sys[:l_sys].transpose(1, 0, 2)[None] if v_sys.ndim == 3 else v_sys[:l_sys][None, None]
+                    parts_k.append(mx.broadcast_to(ks, (bg, n_kv, l_sys, d_head)))
+                    parts_v.append(mx.broadcast_to(vs, (bg, n_kv, l_sys, d_head)))
+                if s0 > 0:
+                    if is_v_only:
+                        if use_kv_i8 and "v_s" in c:
+                            p_pos = mx.arange(0, s0, dtype=mx.int32)
+                            vd_prev = gather_dequant_v_only_i8_bf16(c["v"], c["v_s"], s_sub, p_pos)
+                        else:
+                            vp = c["v"][s_sub, :s0]
+                            vd_prev = vp.transpose(0, 2, 1, 3) if is_4d else vp[:, None, :, :]
+                        kd_prev = reconstruct_k_from_v_norm(
+                            vd_prev, l["w_kn"], l["inv_freq"], pos_start=l_sys, rotary_dims=128
+                        )
+                    elif use_kv_i8 and "k_s" in c:
+                        p_pos = mx.arange(0, s0, dtype=mx.int32)
+                        kd_prev, vd_prev = gather_dequant_kv_pair_i8_bf16(
+                            c["k"], c["k_s"], c["v"], c["v_s"], s_sub, p_pos
+                        )
+                    else:
+                        kp = c["k"][s_sub, :s0]
+                        vp = c["v"][s_sub, :s0]
+                        kd_prev = kp.transpose(0, 2, 1, 3) if is_4d else kp[:, None, :, :]
+                        vd_prev = vp.transpose(0, 2, 1, 3) if is_4d else vp[:, None, :, :]
+                    parts_k.append(kd_prev)
+                    parts_v.append(vd_prev)
+                parts_k.append(k_cur)
+                parts_v.append(v_cur)
+                kf = parts_k[0] if len(parts_k) == 1 else mx.concatenate(parts_k, axis=2)
+                vf = parts_v[0] if len(parts_v) == 1 else mx.concatenate(parts_v, axis=2)
+                kv_len = int(kf.shape[2])
+                mk = ("full", off_val, l_q, kv_len, () if vis_shared else tuple(rows_b))
+                if mk not in masks:
+                    if use_bidir and vis_group_ids_rows is not None:
+                        if bg == 1 or vis_shared:
+                            masks[mk] = self._build_vision_sdpa_mask(
+                                s0, l_q, -l_sys, kv_len, vis_group_ids_rows[rows_b[0]], is_full=True
+                            )
+                        else:
+                            row_masks = [
+                                self._build_vision_sdpa_mask(
+                                    s0, l_q, -l_sys, kv_len, vis_group_ids_rows[r], is_full=True
+                                )
+                                for r in rows_b
+                            ]
+                            masks[mk] = mx.stack(row_masks, axis=0)[:, None, :, :]
+                    else:
+                        masks[mk] = _select_sdpa_mask(
+                            l_q, off_val, is_full=True, window_size=None, dtype=self.act_dtype
+                        )
+            else:
+                t_start = max(0, off_val - self.window_size + 1)
+                if t_start < l_sys:
+                    ks_sl = k_sys[t_start:l_sys]
+                    vs_sl = v_sys[t_start:l_sys]
+                    ks = ks_sl.transpose(1, 0, 2)[None] if ks_sl.ndim == 3 else ks_sl[None, None]
+                    vs = vs_sl.transpose(1, 0, 2)[None] if vs_sl.ndim == 3 else vs_sl[None, None]
+                    parts_k.append(mx.broadcast_to(ks, (bg, n_kv, l_sys - t_start, d_head)))
+                    parts_v.append(mx.broadcast_to(vs, (bg, n_kv, l_sys - t_start, d_head)))
+                priv_lo = max(0, t_start - l_sys)
+                if priv_lo < s0:
+                    p_slots = mx.arange(priv_lo, s0, dtype=mx.int32) & (cap - 1)
+                    if use_kv_i8 and "k_s" in c:
+                        kd_old, vd_old = gather_dequant_kv_pair_i8_bf16(
+                            c["k"], c["k_s"], c["v"], c["v_s"], s_sub, p_slots
+                        )
+                    else:
+                        kp_old = c["k"][s_sub[:, None], p_slots[None, :]]
+                        vp_old = c["v"][s_sub[:, None], p_slots[None, :]]
+                        kd_old = kp_old.transpose(0, 2, 1, 3) if is_4d else kp_old[:, None, :, :]
+                        vd_old = vp_old.transpose(0, 2, 1, 3) if is_4d else vp_old[:, None, :, :]
+                    parts_k.append(kd_old)
+                    parts_v.append(vd_old)
+                if priv_lo < s1:
+                    chunk_lo = max(0, priv_lo - s0)
+                    parts_k.append(k_cur if chunk_lo == 0 else k_cur[:, :, chunk_lo:, :])
+                    parts_v.append(v_cur if chunk_lo == 0 else v_cur[:, :, chunk_lo:, :])
+                kf = parts_k[0] if len(parts_k) == 1 else mx.concatenate(parts_k, axis=2)
+                vf = parts_v[0] if len(parts_v) == 1 else mx.concatenate(parts_v, axis=2)
+                kv_len = int(kf.shape[2])
+                mk = ("swa", off_val if use_bidir else (off_val - t_start), l_q, kv_len, () if vis_shared else tuple(rows_b))
+                if mk not in masks:
+                    if use_bidir and vis_group_ids_rows is not None:
+                        if bg == 1 or vis_shared:
+                            masks[mk] = self._build_vision_sdpa_mask(
+                                s0, l_q, t_start - l_sys, kv_len, vis_group_ids_rows[rows_b[0]], is_full=False
+                            )
+                        else:
+                            row_masks = [
+                                self._build_vision_sdpa_mask(
+                                    s0, l_q, t_start - l_sys, kv_len, vis_group_ids_rows[r], is_full=False
+                                )
+                                for r in rows_b
+                            ]
+                            masks[mk] = mx.stack(row_masks, axis=0)[:, None, :, :]
+                    else:
+                        masks[mk] = _select_sdpa_mask(
+                            l_q, off_val - t_start, is_full=False, window_size=self.window_size, dtype=self.act_dtype
+                        )
+
+            return (
+                self._sdpa(
+                    q_sub,
+                    kf,
+                    vf,
+                    scale=1.0,
+                    mask=masks[mk],
+                    is_full=is_full,
+                    head_dim=d_head,
+                )
+                .transpose(0, 2, 1, 3)
+                .reshape(bg, l_q, n_q * d_head)
+            )
+
+        if len(set(off_vals)) == 1:
+            return _run_group(list(range(b_sz)), off_vals[0])
+        groups: dict[int, list[int]] = {}
+        for b_i, ov in enumerate(off_vals):
+            groups.setdefault(ov, []).append(b_i)
+        pieces: list[mx.array] = [mx.zeros((1, l_q, n_q * d_head), dtype=self.act_dtype)] * b_sz
+        for ov, rows_b in groups.items():
+            g_out = _run_group(rows_b, ov)
+            for j, b_i in enumerate(rows_b):
+                pieces[b_i] = g_out[j : j + 1]
+        return mx.concatenate(pieces, axis=0)
+
     def forward_embeds_into_slots(
         self,
         inputs_embeds: mx.array,
@@ -5519,49 +5702,143 @@ class FastGemma4Model:
         cache: dict[str, Any],
         off_b: mx.array,
         slot_idx: mx.array,
+        *,
+        vis_group_ids: np.ndarray | Sequence[np.ndarray] | None = None,
+        off_start: int | None = None,
     ) -> None:
-        """Prefill `[B_w, L_q, H]` multimodal embeddings across all layers into persistent cache slots."""
+        """Prefill `[B_w, L_q, H]` multimodal embeddings through KV-owning layers (`EarlyExit`) into persistent slots.
+
+        Skips dead KV-shared upper layers (`i >= self.first_kv_shared`) and exits at `kv_proj_only` on layer
+        `first_kv_shared - 1`. When `self.use_bidirectional_vision` is True (26B-A4B / 31B), requires per-slot
+        suffix-relative `vis_group_ids` and applies exact BF16 `-inf` `_build_vision_sdpa_mask` via `self._sdpa`.
+
+        `off_start` is a fast-path hint that MUST ONLY be supplied when every element of `off_b` equals
+        `off_start` (uniform batch offset). When provided, a uniform `eff_off_b = full((B_w,), off_start)` is
+        used consistently across RoPE, KV scatter, and the final `kv_proj_only` layer.
+        """
         b_sz, l_q = int(inputs_embeds.shape[0]), int(inputs_embeds.shape[1])
         rows = b_sz * l_q
-        l_sys = cache["l_sys"]
-        swa_cap = cache["swa_cap"]
+        l_sys = int(cache["l_sys"])
+        swa_cap = int(cache["swa_cap"])
         use_kv_i8 = bool(cache.get("kv_i8", self.kv_i8))
         k_sys_l = cache["k_sys"]
         v_sys_l = cache["v_sys"]
         doc_layers = cache["layers"]
-        ns_swa, ns_full, meta_swa, meta_full = self._get_sdpa_meta(cache, rows)
-        swa_slot, full_slot = self._precompute_scatter_pos(off_b, l_sys, swa_cap, l_q)
+        use_bidir = bool(getattr(self, "use_bidirectional_vision", False))
+        use_prefill_sdpa = use_bidir or l_q > 1
+        eff_off_b = mx.full((b_sz,), int(off_start), dtype=mx.int32) if off_start is not None else off_b
+
+        off_vals: list[int] = []
+        off_meta: mx.array | None = None
+        vis_rows: list[np.ndarray] | None = None
+        vis_shared = True
+        masks: dict[tuple[Any, ...], Any] = {}
+        if use_prefill_sdpa:
+            if off_start is not None:
+                off_vals = [int(off_start)] * b_sz
+                off_meta = mx.array([int(off_start), l_q], dtype=mx.int32)
+            else:
+                mx.eval(eff_off_b)
+                off_vals = [int(x) for x in eff_off_b.tolist()]
+                if off_vals and all(v == off_vals[0] for v in off_vals):
+                    off_meta = mx.array([off_vals[0], l_q], dtype=mx.int32)
+            if use_bidir:
+                if vis_group_ids is None:
+                    raise ValueError(
+                        "forward_embeds_into_slots requires `vis_group_ids` when `use_bidirectional_vision=True` "
+                        "(pass suffix-relative image group IDs so intra-image bidirectional attention is preserved)."
+                    )
+                if isinstance(vis_group_ids, np.ndarray):
+                    if vis_group_ids.ndim == 1:
+                        vg_arr = np.asarray(vis_group_ids, dtype=np.int32)
+                        vis_rows = [vg_arr for _ in range(b_sz)]
+                        vis_shared = True
+                    elif vis_group_ids.ndim == 2 and int(vis_group_ids.shape[0]) == b_sz:
+                        vis_rows = [np.asarray(vis_group_ids[r], dtype=np.int32) for r in range(b_sz)]
+                        vis_shared = b_sz == 1
+                    else:
+                        raise ValueError(
+                            f"Expected 1D or [B={b_sz}, L] vis_group_ids, got shape {vis_group_ids.shape}"
+                        )
+                else:
+                    vis_rows = [np.asarray(v, dtype=np.int32) for v in vis_group_ids]
+                    if len(vis_rows) != b_sz:
+                        raise ValueError(f"Expected {b_sz} vis_group_ids arrays, got {len(vis_rows)}")
+                    vis_shared = b_sz == 1
+        else:
+            ns_swa, ns_full, meta_swa, meta_full = self._get_sdpa_meta(cache, rows)
+
+        swa_slot, full_slot = self._precompute_scatter_pos(eff_off_b, l_sys, swa_cap, l_q)
+        swa_tail = l_q > swa_cap
+        swa_slot_sc = swa_slot[:, -swa_cap:] if swa_tail else swa_slot
         s_idx_sc = slot_idx if l_q == 1 else slot_idx[:, None]
         default_n_q = getattr(self, "n_q_heads", 8)
         default_n_kv = getattr(self, "n_kv_heads", 1)
 
         h = inputs_embeds.astype(self.act_dtype)
-        pli = self._compute_pli_from_embeds(h, ple_toks, early14=False)
+        pli = self._compute_pli_from_embeds(h, ple_toks, early14=True)
         x_in = mx.fast.rms_norm(h, self.layers[0]["w_in"], self.eps)
 
-        for i, l in enumerate(self.layers):
-            kv_idx = l["prev_kv"]
-            c = doc_layers[kv_idx]
+        for i in range(self.first_kv_shared):
+            l = self.layers[i]
+            c = doc_layers[i]
             n_q = l.get("n_q_heads", default_n_q)
             n_kv = l.get("n_kv_heads", default_n_kv)
+            is_ring = bool(c["ring"])
+            pos_slot = swa_slot_sc if is_ring else full_slot
 
-            if not l["is_shared"]:
-                pos_slot = swa_slot if c["ring"] else full_slot
-                qkv = self._apply_qlinear(l, "qkv_proj", x_in)
-                q_rot, k_rot, v_norm = fused_qkv_packed_norm_rope_ragged(
-                    qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_b, self.eps, n_q=n_q, n_kv=n_kv
+            if i == self.first_kv_shared - 1:
+                kv = self._apply_qlinear(l, "kv_proj_only", x_in)
+                k_rot, v_norm = fused_kv_only_norm_rope_ragged(
+                    kv, l["w_kn"], l["inv_freq"], eff_off_b, self.eps, n_kv=n_kv
                 )
-                self._scatter_slot_kv(c, k_rot, v_norm, s_idx_sc, pos_slot, use_kv_i8)
-                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_rot, l_sys)
-            else:
-                q_raw = self._apply_qlinear(l, "q_proj", x_in)
-                q_rot = fused_q_norm_rope_ragged(q_raw, l["w_qn"], l["inv_freq"], off_b, self.eps, n_q=n_q)
+                k_sc = k_rot[:, -swa_cap:] if (is_ring and swa_tail) else k_rot
+                v_sc = v_norm[:, -swa_cap:] if (is_ring and swa_tail) else v_norm
+                self._scatter_slot_kv(c, k_sc, v_sc, s_idx_sc, pos_slot, use_kv_i8)
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_sc, l_sys)
+                break
 
-            att = self._attend_slot_with_optional_sketch(
-                l, c, q_rot, k_sys_l[kv_idx], v_sys_l[kv_idx], off_b, slot_idx, ns_full, ns_swa, meta_full, meta_swa, cache
-            )
+            qkv = self._apply_qlinear(l, "qkv_proj", x_in)
+            if off_meta is not None:
+                q_rot, k_rot, v_norm = fused_qkv_packed_norm_rope(
+                    qkv, l["w_qn"], l["w_kn"], l["inv_freq"], off_meta, self.eps, n_q=n_q, n_kv=n_kv
+                )
+            else:
+                q_rot, k_rot, v_norm = fused_qkv_packed_norm_rope_ragged(
+                    qkv, l["w_qn"], l["w_kn"], l["inv_freq"], eff_off_b, self.eps, n_q=n_q, n_kv=n_kv
+                )
+
+            k_sc = k_rot[:, -swa_cap:] if (is_ring and swa_tail) else k_rot
+            v_sc = v_norm[:, -swa_cap:] if (is_ring and swa_tail) else v_norm
+            if use_prefill_sdpa:
+                att = self._attend_slot_prefill_sdpa(
+                    l,
+                    c,
+                    q_rot,
+                    k_rot,
+                    v_norm,
+                    k_sys_l[i],
+                    v_sys_l[i],
+                    off_vals,
+                    slot_idx,
+                    l_sys,
+                    use_kv_i8,
+                    vis_rows,
+                    vis_shared,
+                    masks,
+                )
+                self._scatter_slot_kv(c, k_sc, v_sc, s_idx_sc, pos_slot, use_kv_i8)
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_sc, l_sys)
+            else:
+                self._scatter_slot_kv(c, k_sc, v_sc, s_idx_sc, pos_slot, use_kv_i8)
+                self._append_slot_sketch_step(c, slot_idx, pos_slot, k_sc, l_sys)
+                att = self._attend_slot_with_optional_sketch(
+                    l, c, q_rot, k_sys_l[i], v_sys_l[i], eff_off_b, slot_idx, ns_full, ns_swa, meta_full, meta_swa, cache
+                )
             attn_out = self._apply_qlinear(l, "o_proj", att)
             h, x_in = self._run_ffn_and_ple(h, attn_out, pli, i, l)
+
+        self._eval_doc_layers(doc_layers, use_kv_i8, async_eval=True)
 
     def build_cpu_ane_embed_tables(self):
         """One-time dequantization of `embed_tokens` + PLI layers `0..13` to CPU FP16 tables (~2.68 GB)."""
@@ -5795,20 +6072,20 @@ class FastGemma4Model:
             allowed = allowed & ((q_pos - k_pos) < int(self.window_size))
 
         total_g = int(vis_group_ids.shape[0])
-        q_clamped = np.clip(np.arange(q_start, q_start + q_len, dtype=np.int32), 0, max(total_g - 1, 0))
-        q_valid = (np.arange(q_start, q_start + q_len, dtype=np.int32) >= 0) & (
-            np.arange(q_start, q_start + q_len, dtype=np.int32) < total_g
-        )
-        q_gid = np.where(q_valid, vis_group_ids[q_clamped], -1)[:, None]
+        if total_g > 0:
+            q_idx = np.arange(q_start, q_start + q_len, dtype=np.int32)
+            q_clamped = np.clip(q_idx, 0, total_g - 1)
+            q_valid = (q_idx >= 0) & (q_idx < total_g)
+            q_gid = np.where(q_valid, vis_group_ids[q_clamped], -1)[:, None]
 
-        k_idx = np.arange(k_start, k_start + kv_len, dtype=np.int32)
-        k_valid = (k_idx >= 0) & (k_idx < total_g)
-        k_gid = np.where(k_valid, vis_group_ids[np.clip(k_idx, 0, max(total_g - 1, 0))], -1)[None, :]
+            k_idx = np.arange(k_start, k_start + kv_len, dtype=np.int32)
+            k_valid = (k_idx >= 0) & (k_idx < total_g)
+            k_gid = np.where(k_valid, vis_group_ids[np.clip(k_idx, 0, total_g - 1)], -1)[None, :]
 
-        same_block = (q_gid >= 0) & (q_gid == k_gid)
-        if not is_full:
-            same_block = same_block & (np.abs(q_pos - k_pos) < int(self.window_size))
-        allowed = allowed | same_block
+            same_block = (q_gid >= 0) & (q_gid == k_gid)
+            if not is_full:
+                same_block = same_block & (np.abs(q_pos - k_pos) < int(self.window_size))
+            allowed = allowed | same_block
         zero = mx.array(0.0, dtype=self.act_dtype)
         neg_inf = mx.array(-float("inf"), dtype=self.act_dtype)
         return mx.where(mx.array(allowed, dtype=mx.bool_), zero, neg_inf)
@@ -5975,9 +6252,12 @@ class FastGemma4Model:
                         k_store = k_rot if is_4d else k_rot.reshape(1, lc, d_head)
                         v_store = v_norm if is_4d else v_norm.reshape(1, lc, d_head)
                         if c["ring"]:
-                            slots = mx.arange(s0, s1, dtype=mx.int32) & (cap - 1)
-                            c["k"][b_idx[:, None], slots[None, :]] = k_store
-                            c["v"][b_idx[:, None], slots[None, :]] = v_store
+                            s_lo = max(s0, s1 - cap)
+                            slots = mx.arange(s_lo, s1, dtype=mx.int32) & (cap - 1)
+                            k_sc_b1 = k_store[:, -(s1 - s_lo) :] if s_lo > s0 else k_store
+                            v_sc_b1 = v_store[:, -(s1 - s_lo) :] if s_lo > s0 else v_store
+                            c["k"][b_idx[:, None], slots[None, :]] = k_sc_b1
+                            c["v"][b_idx[:, None], slots[None, :]] = v_sc_b1
                         else:
                             c["k"][b_idx, s0:s1] = k_store
                             c["v"][b_idx, s0:s1] = v_store
@@ -6031,7 +6311,6 @@ class FastGemma4Model:
                                     lc, off, is_full=True, window_size=None, dtype=self.act_dtype
                                 )
                     else:
-                        slots = mx.arange(s0, s1, dtype=mx.int32) & (cap - 1)
                         t_start = max(0, off - self.window_size + 1)
                         k_parts: list[mx.array] = []
                         v_parts: list[mx.array] = []
@@ -6053,8 +6332,12 @@ class FastGemma4Model:
                             chunk_lo = max(0, priv_lo - s0)
                             k_parts.append(k_chunk_sdpa if chunk_lo == 0 else k_chunk_sdpa[:, :, chunk_lo:, :])
                             v_parts.append(v_chunk_sdpa if chunk_lo == 0 else v_chunk_sdpa[:, :, chunk_lo:, :])
-                        c["k"][b_idx[:, None], slots[None, :]] = k_store
-                        c["v"][b_idx[:, None], slots[None, :]] = v_store
+                        s_lo = max(s0, s1 - cap)
+                        slots = mx.arange(s_lo, s1, dtype=mx.int32) & (cap - 1)
+                        k_sc_b1 = k_store[:, -(s1 - s_lo) :] if s_lo > s0 else k_store
+                        v_sc_b1 = v_store[:, -(s1 - s_lo) :] if s_lo > s0 else v_store
+                        c["k"][b_idx[:, None], slots[None, :]] = k_sc_b1
+                        c["v"][b_idx[:, None], slots[None, :]] = v_sc_b1
                         kf = k_parts[0] if len(k_parts) == 1 else mx.concatenate(k_parts, axis=2)
                         vf = v_parts[0] if len(v_parts) == 1 else mx.concatenate(v_parts, axis=2)
                         mk = ("swa", off - t_start, lc, int(kf.shape[2]))

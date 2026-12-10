@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths:
       - "packages/fast-shared/**"
+      - "packages/fast-worker/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
       - "scripts/bench_eg2_cpu_query.py"
       - ".github/workflows/linux-x64-cpu.yml"
   pull_request:
     paths:
       - "packages/fast-shared/**"
+      - "packages/fast-worker/**"
       - "scripts/bench_linux_x64_embedding_ops.py"
       - "scripts/bench_eg2_cpu_query.py"
       - ".github/workflows/linux-x64-cpu.yml"
@@ -32,6 +34,40 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Install fast-worker (zero external deps, MLX-free) and run pytest suite
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e "packages/fast-worker[dev]"
+          python - <<'PY'
+          import importlib.util
+          import sys
+          import time
+
+          for forbidden in ("mlx", "numpy", "fast_shared"):
+              assert importlib.util.find_spec(forbidden) is None, (
+                  f"{forbidden} must NOT be installed before fast-worker isolation test"
+              )
+          t0 = time.perf_counter()
+          import fast_worker
+          bare_ms = (time.perf_counter() - t0) * 1000.0
+          from fast_worker import (
+              AgentConfig,
+              CoordinatorConfig,
+              CoordinatorServer,
+              HttpBundleSyncer,
+              HttpCoordinatorClient,
+              LocalCwdSyncer,
+              WorkerAgent,
+              connect_or_autostart,
+              main,
+          )
+          for forbidden in ("mlx", "numpy", "fast_shared"):
+              assert forbidden not in sys.modules, f"{forbidden} must never be imported by fast-worker"
+          print(f"fast_worker {fast_worker.__version__} bare import: {bare_ms:.2f} ms")
+          PY
+          fast-worker --help >/dev/null
+          pytest -v packages/fast-worker/tests
 
       - name: Install g++, clang++, binutils, and optional qemu-user
         run: |
