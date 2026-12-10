@@ -4603,6 +4603,76 @@ def test_tune_quiesce_soft_relaxes_exclusive_bench_fs_8yh1(tmp_path: Path) -> No
         store.close()
 
 
+def test_strict_reservation_distinguishes_transient_settle_vs_os_daemon_fs_fvof(
+    tmp_path: Path,
+) -> None:
+    """fs-fvof: transient settle/drain reserves strict node; long-running OS daemon lets gpu_decode progress while naming mediaanalysisd."""
+    policy = BoPFAgedSJFPolicy()
+    queues = {"gpu": QueueConfig(name="gpu", max_concurrent=1)}
+    strict_bench = JobRecord(
+        job_id="bench-1",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "abba.py"], est_sec=180.0),
+        state=JobState.QUEUED,
+        created_at=10.0,
+        enqueued_at=10.0,
+    )
+    normal_gpu = JobRecord(
+        job_id="gpu-1",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "eval.py"], est_sec=60.0),
+        state=JobState.QUEUED,
+        created_at=100.0,
+        enqueued_at=100.0,
+    )
+
+    # 1. Transient post-job settle (brief AGX settle, zero external contenders):
+    #    promoted strict bench pauses leapfrogging instead of letting gpu_decode jump it.
+    transient_node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.IDLE,
+            free_uma_gb=32.0,
+            agx_util_pct=8.0,
+            external_contenders=0,
+        ),
+    )
+    sel_transient = policy.select_next_job(
+        transient_node, queues, [strict_bench, normal_gpu], [], [], now=2500.0
+    )
+    assert sel_transient.selected_job is None
+    assert sel_transient.reason.startswith("strict_settling:strict_agx_busy(")
+
+    # 2. Long-running OS background daemon (mediaanalysisd under os_indexing_or_backup):
+    #    strict bench stays protected with explicit mediaanalysisd summary, while non-strict
+    #    gpu_decode is NOT deadlocked by a strict reservation.
+    os_daemon_summary = "os_indexing_or_backup:mediaanalysisd(pid=43666,171%)"
+    daemon_node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=32.0,
+            agx_util_pct=0.4,
+            external_contenders=1,
+            external_contender_summary=os_daemon_summary,
+        ),
+    )
+    sel_daemon = policy.select_next_job(
+        daemon_node, queues, [strict_bench, normal_gpu], [], [], now=2500.0
+    )
+    assert sel_daemon.needs_strict_drain is False
+    assert sel_daemon.selected_job is not None
+    assert sel_daemon.selected_job.job_id == "gpu-1"
+
+    rankings = policy.explain_ranking(
+        [strict_bench, normal_gpu], queues, [daemon_node], [], now=2500.0
+    )
+    bench_rank = next(r for r in rankings if r["job_id"] == "bench-1")
+    assert "strict_external_contenders(os_indexing_or_backup:mediaanalysisd(pid=43666,171%))" in bench_rank["summary"]
+    assert "high_cpu_process" not in bench_rank["summary"]
+
+
+
 
 
 

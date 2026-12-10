@@ -1838,3 +1838,95 @@ def test_window_server_desktop_threshold_and_agx_guard_fs_gxd3() -> None:
     assert rep_strict_browser.quiescent is False
     assert rep_strict_browser.contender_count == 1
 
+
+def test_mediaanalysisd_classification_and_sanitized_summary_fs_fvof() -> None:
+    """fs-fvof: classify MediaAnalysis/photoanalysisd as os_indexing_or_backup and surface sanitized basenames."""
+    from fast_worker.quiescence import format_contender_summary, sanitize_contender_basename
+
+    media_proc = ProcessInfo(
+        pid=43666,
+        ppid=1,
+        pgid=43666,
+        cpu_pct=171.2,
+        rss_mib=230.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd",
+    )
+    photo_proc = ProcessInfo(
+        pid=43667,
+        ppid=1,
+        pgid=43667,
+        cpu_pct=12.4,
+        rss_mib=180.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/PhotoAnalysis.framework/Versions/A/Support/photoanalysisd",
+    )
+    truncated_media = ProcessInfo(
+        pid=43668,
+        ppid=1,
+        pgid=43668,
+        cpu_pct=55.0,
+        rss_mib=100.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versio",
+    )
+    quiet_media = ProcessInfo(
+        pid=43669,
+        ppid=1,
+        pgid=43669,
+        cpu_pct=1.2,
+        rss_mib=90.0,
+        phys_footprint_mib=None,
+        command="/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd",
+    )
+    ide_helper = ProcessInfo(
+        pid=83666,
+        ppid=83926,
+        pgid=83926,
+        cpu_pct=48.3,
+        rss_mib=80.0,
+        phys_footprint_mib=None,
+        command=(
+            "/Applications/CodeEditor.app/Contents/Frameworks/CodeEditor Helper.app/"
+            "Contents/MacOS/CodeEditor Helper --type=gpu-process --user-data-dir=/private/secret_profile/data"
+        ),
+    )
+    ws_heavy = ProcessInfo(
+        pid=394,
+        ppid=1,
+        pgid=394,
+        cpu_pct=86.0,
+        rss_mib=400.0,
+        phys_footprint_mib=None,
+        command="/System/Library/Frameworks/CoreServices.framework/WindowServer -daemon",
+    )
+
+    assert classify_contender_process(media_proc) == "os_indexing_or_backup"
+    assert classify_contender_process(photo_proc) == "os_indexing_or_backup"
+    assert classify_contender_process(truncated_media) == "os_indexing_or_backup"
+    assert classify_contender_process(quiet_media) is None
+
+    rep = scan_quiescence(
+        processes=[media_proc, ide_helper, ws_heavy],
+        exclude_self=False,
+        agx_device_util_pct=0.5,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep.quiescent is False
+    assert rep.contender_count == 3
+    assert "os_indexing_or_backup" in rep.categories
+
+    summary = format_contender_summary(rep.contenders)
+    assert summary is not None
+    assert "os_indexing_or_backup:mediaanalysisd(pid=43666,171%)" in summary
+    assert "high_cpu_process:codeeditor_helper(pid=83666,48%)" in summary
+    assert "window_server(pid=394,86%)" in summary
+    # Never expose private paths or CLI arguments in telemetry summaries.
+    assert "secret_profile" not in summary
+    assert "/System/Library" not in summary
+    assert "--user-data-dir" not in summary
+    assert sanitize_contender_basename("/var/private/secret_dir/my_daemon --token=xyz") == "my_daemon"
+    assert sanitize_contender_basename("") is None
+
+

@@ -894,6 +894,14 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
                 if ext_summary:
                     c_part += f" ({ext_summary})"
                 parts.append(c_part)
+                if ext_summary and (
+                    "os_indexing_or_backup:" in ext_summary
+                    or "os_indexing_or_backup(" in ext_summary
+                ):
+                    parts.append(
+                        "note=os_background_daemon_blocking_strict_bench"
+                        " (wait for daemon or tune <job_id> --quiesce soft)"
+                    )
             if parts:
                 contention_notes.append(f"  {n.node_id}: {' '.join(parts)}")
         if contention_notes:
