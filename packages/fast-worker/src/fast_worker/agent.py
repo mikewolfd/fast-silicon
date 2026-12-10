@@ -1503,6 +1503,7 @@ class WorkerAgent:
             thermal_backpressure_level=cfg.thermal_backpressure_level,
             cltm_clamp_threshold=cfg.cltm_clamp_threshold,
             window_server_block_cpu_pct=cfg.window_server_block_cpu_pct,
+            browser_block_cpu_pct=cfg.browser_block_cpu_pct,
         )
 
     def _snapshot_managed_state(
@@ -1604,6 +1605,7 @@ class WorkerAgent:
     ) -> QuiescenceReport:
         with self._state_lock:
             ws_block_cpu = float(self._node_config.window_server_block_cpu_pct)
+            browser_block_cpu = float(self._node_config.browser_block_cpu_pct)
         scan_kwargs: dict[str, Any] = {
             "probe": self._probe,
             "managed_pgids": managed_pgids,
@@ -1611,6 +1613,7 @@ class WorkerAgent:
             "agx_device_util_pct": sample.agx_device_util_pct,
             "active_gpu_jobs": active_gpu_jobs,
             "window_server_block_cpu_pct": ws_block_cpu,
+            "browser_block_cpu_pct": browser_block_cpu,
             "legacy_lock_path": lock_path,
             "legacy_lock_held_by_self": self_holds_lock,
             "external_flock_held": external_flock,
@@ -2275,6 +2278,30 @@ class WorkerAgent:
                 return False, evicted_servers
         return True, evicted_servers
 
+    def _is_pure_cltm_cooldown(
+        self,
+        assessment: BurdenAssessment | None,
+        telemetry: NodeTelemetry | None,
+    ) -> bool:
+        """True when strict quiescence is waiting solely on non-critical GPU CLTM cooldown."""
+        if assessment is None or telemetry is None:
+            return False
+        if assessment.burden_state != "pressured":
+            return False
+        non_res = [r for r in assessment.reasons if r != "reserving_strict"]
+        if len(non_res) != 1 or not non_res[0].startswith("gpu_cltm_clamped:"):
+            return False
+        if not assessment.quiescence.quiescent:
+            return False
+        if bool(telemetry.external_flock_held) or int(telemetry.external_contenders) > 0:
+            return False
+        thresh = self._build_thresholds()
+        if float(telemetry.agx_util_pct) >= float(thresh.agx_external_util_threshold_pct):
+            return False
+        if float(telemetry.swap_delta_10s_mib) > float(thresh.strict_max_swap_delta_mib):
+            return False
+        return True
+
     def _wait_for_strict_quiescence(
         self,
         *,
@@ -2288,6 +2315,7 @@ class WorkerAgent:
             if self._config.strict_quiesce_wait_sec >= 2.0
             else min(0.5, max(0.02, self._config.strict_quiesce_wait_sec / 10.0))
         )
+        self._last_strict_quiesce_assessment: BurdenAssessment | None = None
 
         while True:
             if (
@@ -2307,6 +2335,7 @@ class WorkerAgent:
                 reserving_strict_override=True,
                 allow_flock_holder_probe=False,
             )
+            self._last_strict_quiesce_assessment = assessment
             if assessment.allow_strict_bench:
                 return True, telemetry
 
@@ -2437,12 +2466,26 @@ class WorkerAgent:
                 self._abort_strict_reservation(paused_handles, push_contended_heartbeat=True)
                 return
 
-            # 5. Wait for Row-61 strict quiescence.
+            # 5. Wait for Row-61 strict quiescence (including GPU CLTM cooldown).
             quiesce_ok, quiet_telemetry = self._wait_for_strict_quiescence(
                 min_free_mem_gb=min_free_mem_gb,
             )
             if not quiesce_ok:
-                self._abort_strict_reservation(paused_handles, push_contended_heartbeat=True)
+                pure_cltm = self._is_pure_cltm_cooldown(
+                    getattr(self, "_last_strict_quiesce_assessment", None),
+                    quiet_telemetry,
+                )
+                # fs-zk8k: If quiescence wait expired solely because GPU CLTM is still
+                # cooling down (zero external contenders/flock), do NOT push a bogus
+                # CONTENDED_EXTERNAL heartbeat that clears reserved_strict_job_id and lets
+                # gpu_decode cut ahead and re-heat the GPU.
+                self._abort_strict_reservation(
+                    paused_handles,
+                    push_contended_heartbeat=not pure_cltm,
+                )
+                if pure_cltm:
+                    self._push_status_heartbeat()
+                    self._wait_poll(min(self._config.claim_poll_sec, 0.25))
                 return
 
             # 6. Re-call claim_job now that node is drained, evicted, and quiescent.
@@ -2506,7 +2549,17 @@ class WorkerAgent:
                     min_free_mem_gb=min_free_mem_gb,
                 )
                 if not quiesce_ok:
-                    self._abort_strict_reservation(paused_handles, push_contended_heartbeat=True)
+                    pure_cltm = self._is_pure_cltm_cooldown(
+                        getattr(self, "_last_strict_quiesce_assessment", None),
+                        quiet_telemetry,
+                    )
+                    self._abort_strict_reservation(
+                        paused_handles,
+                        push_contended_heartbeat=not pure_cltm,
+                    )
+                    if pure_cltm:
+                        self._push_status_heartbeat()
+                        self._wait_poll(min(self._config.claim_poll_sec, 0.25))
                     return
 
                 try:

@@ -1780,6 +1780,61 @@ def test_window_server_desktop_threshold_and_agx_guard_fs_gxd3() -> None:
     assert rep_strict.contender_count == 1
     assert rep_strict.categories == ["window_server"]
 
-    th = BurdenThresholds(window_server_block_cpu_pct=55.0)
-    assert BurdenThresholds.from_dict(th.to_dict()).window_server_block_cpu_pct == 55.0
+    th = BurdenThresholds(window_server_block_cpu_pct=55.0, browser_block_cpu_pct=12.0)
+    th_rt = BurdenThresholds.from_dict(th.to_dict())
+    assert th_rt.window_server_block_cpu_pct == 55.0
+    assert th_rt.browser_block_cpu_pct == 12.0
+
+    # 5. Idle background browser helpers (<15% CPU, AGX idle) are advisory; active (>=15% or AGX>=5%) block.
+    chrome_idle_helper = ProcessInfo(
+        pid=39046,
+        ppid=38902,
+        pgid=38902,
+        cpu_pct=1.2,
+        rss_mib=210.0,
+        phys_footprint_mib=None,
+        command="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (Renderer) --type=renderer",
+    )
+    chrome_active_helper = ProcessInfo(
+        pid=39047,
+        ppid=38902,
+        pgid=38902,
+        cpu_pct=22.0,
+        rss_mib=400.0,
+        phys_footprint_mib=None,
+        command="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (GPU) --type=gpu-process",
+    )
+    rep_idle_browser = scan_quiescence(
+        processes=[chrome_idle_helper],
+        exclude_self=False,
+        agx_device_util_pct=0.4,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_idle_browser.quiescent is True
+    assert rep_idle_browser.contender_count == 0
+    assert len(rep_idle_browser.advisory_contenders) == 1
+    assert rep_idle_browser.advisory_contenders[0].category == "browser"
+
+    rep_active_browser = scan_quiescence(
+        processes=[chrome_active_helper],
+        exclude_self=False,
+        agx_device_util_pct=0.4,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_active_browser.quiescent is False
+    assert rep_active_browser.contender_count == 1
+    assert rep_active_browser.categories == ["browser"]
+
+    rep_strict_browser = scan_quiescence(
+        processes=[chrome_idle_helper],
+        exclude_self=False,
+        agx_device_util_pct=0.4,
+        active_gpu_jobs=0,
+        browser_block_cpu_pct=0.5,
+        external_flock_held=False,
+    )
+    assert rep_strict_browser.quiescent is False
+    assert rep_strict_browser.contender_count == 1
 

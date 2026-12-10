@@ -1778,6 +1778,8 @@ def _cmd_nodes(args: argparse.Namespace) -> int:
             updates["cltm_clamp_threshold"] = args.cltm_clamp_threshold
         if getattr(args, "window_server_block_cpu_pct", None) is not None:
             updates["window_server_block_cpu_pct"] = args.window_server_block_cpu_pct
+        if getattr(args, "browser_block_cpu_pct", None) is not None:
+            updates["browser_block_cpu_pct"] = args.browser_block_cpu_pct
         if args.no_legacy_lock:
             updates["legacy_gpu_lock_path"] = None
         elif args.legacy_lock is not None:
@@ -2780,6 +2782,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="WindowServer CPU%% threshold above which strict bench admission blocks (default: 80.0).",
+    )
+    p_nodes_set.add_argument(
+        "--browser-block-cpu-pct",
+        type=float,
+        default=None,
+        help="Browser helper CPU%% threshold above which strict bench admission blocks (default: 15.0).",
     )
     p_nodes_set.add_argument("--legacy-lock", default=None)
     p_nodes_set.add_argument("--no-legacy-lock", action="store_true", default=False)

@@ -173,6 +173,7 @@ class BurdenThresholds:
     agx_external_util_threshold_pct: float = 5.0
     strict_max_swap_delta_mib: float = 0.0
     window_server_block_cpu_pct: float = 80.0
+    browser_block_cpu_pct: float = 15.0
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -193,6 +194,7 @@ class BurdenThresholds:
             window_server_block_cpu_pct=float(
                 data.get("window_server_block_cpu_pct", 80.0)
             ),
+            browser_block_cpu_pct=float(data.get("browser_block_cpu_pct", 15.0)),
         )
 
 
@@ -462,6 +464,7 @@ def scan_quiescence(
     active_gpu_jobs: int = 0,
     agx_external_util_threshold_pct: float = 5.0,
     window_server_block_cpu_pct: float = 80.0,
+    browser_block_cpu_pct: float = 15.0,
     legacy_lock_path: str | os.PathLike[str] | None = None,
     legacy_lock_held_by_self: bool = False,
     external_flock_held: bool | None = None,
@@ -522,13 +525,16 @@ def scan_quiescence(
                 category=category,
                 command=proc.command[:120],
             )
-            # Routine macOS desktop WindowServer compositing (15-79% of a single core
-            # while AGX GPU utilization stays < 5%) is recorded as advisory rather than
-            # blocking strict benchmarks; heavy WindowServer (>= window_server_block_cpu_pct)
-            # or active external AGX utilization still blocks strict admission.
+            # Routine desktop WindowServer (< window_server_block_cpu_pct) and idle background
+            # browser helper tabs (< browser_block_cpu_pct) while AGX GPU util stays < 5% are
+            # recorded as advisory rather than permanently starving strict benchmarks; heavy CPU
+            # usage above those caps or active external AGX (>= 5%) still blocks strict admission.
             if (
                 category == "window_server"
                 and float(proc.cpu_pct) < float(window_server_block_cpu_pct)
+            ) or (
+                category == "browser"
+                and float(proc.cpu_pct) < float(browser_block_cpu_pct)
             ):
                 advisory_contenders.append(entry)
             else:
