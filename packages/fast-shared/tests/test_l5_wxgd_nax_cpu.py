@@ -298,7 +298,8 @@ def test_l5_wxgd_generated_msl_invariants(
         else:
             assert "SUBGAIN_LUT" not in src
         if bm >= 64:
-            assert "volatile int compiler_barrier;" in src
+            assert "L5_NAX_NO_UNROLL" in src
+            assert "volatile int compiler_barrier;" not in src
             assert "for (int kk1 = 0; kk1 < 64; kk1 += 32)" in src
         if box_bits == 4 and (wm * wn * 32) // bn == 2:
             assert "l5_nax_load_u2(wp + (half_idx << 2))" in src

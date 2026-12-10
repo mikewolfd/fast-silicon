@@ -4594,9 +4594,10 @@ def _build_l5_naxtile_source(
     )
 
     # Python-unrolled named scalar registers (ZERO C-array Dtile[] stack spills!).
-    # For large tiles (`tm * tn >= 4`, e.g. BM=64 2x2 / BM=128 4x1), keep Apple MLX `nax.h`'s
-    # non-unrolled `kk1` sub-loop + `volatile int compiler_barrier` to prevent LLVM from
-    # overlapping both SK=32 halves and spilling registers (`2,242 -> 1,880 us` at M=256).
+    # For large tiles (`tm * tn >= 4`, e.g. BM=64 2x2 / BM=128 4x1), keep the non-unrolled
+    # `kk1` sub-loop (`L5_NAX_NO_UNROLL`) without a `volatile int` stack-slot barrier so AGX
+    # allocates 0 B stack frame on Apple10 (`16 B -> 0 B`) while preventing LLVM from
+    # overlapping both SK=32 halves.
     # For small tiles (`tm * tn <= 2`, e.g. BM=16 1x1 / MoE128 1x2 / BM=32 2x2), register pressure
     # is tiny so unrolling `ks in (0, 32)` lets M5 pipeline loads cleanly (`1.45-1.48x` M=4..16).
     d_decls = "\n".join(
@@ -4618,7 +4619,6 @@ def _build_l5_naxtile_source(
             for nn in range(tn):
                 for kk in range(tk):
                     lines.append(f"                metal::vec<{op_t}, 8> b_{nn}_{kk};")
-            lines.append("                volatile int compiler_barrier;")
             for mm in range(tm):
                 for kk in range(tk):
                     if gathered_x:
@@ -4653,7 +4653,6 @@ def _build_l5_naxtile_source(
                             f"                l5_nax_mma_16x32x16<{op_t}, {op_t}, {rel_str}>("
                             f"d_{mm}_{nn}, d_{mm}_{nn + 1}, a_{mm}_{kk}, b_{nn}_{kk}, b_{nn + 1}_{kk});"
                         )
-            lines.append("                (void)compiler_barrier;")
             lines.append("            }")
             return "\n".join(lines)
 
