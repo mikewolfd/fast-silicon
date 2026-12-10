@@ -49,13 +49,16 @@ from .gdn_kernels import (
     GDN_BLK32_STATE_MODES,
     ReplaySsmRingBuffer,
     dequantize_gdn_state,
+    gdn_chunkwise_wy_prefill,
     gdn_delta_update,
     gdn_layer_state_mode,
     gdn_replay_ssm_flush,
     gdn_tree_wy_verify,
+    normalize_gdn_chunkwise_wy_mode,
     normalize_gdn_state_mode,
     quantize_gdn_state_blk32,
     quantize_gdn_state_ef4,
+    resolve_gdn_chunkwise_wy,
     resolve_gdn_state_mode,
     resolve_replay_ssm_policy,
 )
@@ -244,6 +247,7 @@ def _use_gdn_metal_override() -> bool | None:
 
 _GDN_EXACT_ORDER: ContextVar[bool | None] = ContextVar("fast_qwen3_gdn_exact_order", default=None)
 _GDN_FORCE_NATIVE: ContextVar[bool] = ContextVar("fast_qwen3_gdn_force_native", default=False)
+_GDN_CHUNKWISE_WY: ContextVar[bool | str | None] = ContextVar("fast_qwen3_gdn_chunkwise_wy", default=None)
 _EXACT_VERIFY_MODE: ContextVar[bool] = ContextVar("fast_qwen3_exact_verify_mode", default=False)
 _GDN_EXACT_AUTO_MAX_T: int = 16
 
@@ -288,6 +292,17 @@ def exact_gdn_order(enabled: bool = True) -> Iterator[None]:
         yield
     finally:
         _GDN_EXACT_ORDER.reset(token)
+
+
+@contextmanager
+def chunkwise_wy_gdn(mode: bool | str = "on") -> Iterator[None]:
+    """Set Chunkwise WY GDN prefill mode (`'auto'`, `'on'`, `'off'`, or bool) within a block."""
+    norm_mode = normalize_gdn_chunkwise_wy_mode(mode)
+    token = _GDN_CHUNKWISE_WY.set(norm_mode)
+    try:
+        yield
+    finally:
+        _GDN_CHUNKWISE_WY.reset(token)
 
 
 @contextmanager
@@ -454,16 +469,28 @@ def _run_gdn_recurrence(
     *,
     state_mode: str,
     exact_order: bool | None = None,
+    chunkwise_wy: bool | str | None = None,
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     eff_exact = _resolve_gdn_exact_order(exact_order)
-    env_metal = False if _GDN_FORCE_NATIVE.get() else _use_gdn_metal_override()
+    if chunkwise_wy is None:
+        ctx_wy = _GDN_CHUNKWISE_WY.get()
+        raw_wy: bool | str = "auto" if ctx_wy is None else ctx_wy
+    else:
+        raw_wy = chunkwise_wy
+    eff_wy = normalize_gdn_chunkwise_wy_mode(raw_wy)
+    force_native = _GDN_FORCE_NATIVE.get()
+    env_metal = False if force_native else _use_gdn_metal_override()
     use_gdn_kernel = (
         state_mode in GDN_BLK32_STATE_MODES
         or (state_mode == "bf16" and env_metal is not False)
         or (env_metal is True)
     )
+    b_sz = int(q.shape[0]) if q.ndim >= 1 else 0
     s_len = int(q.shape[1]) if q.ndim >= 2 else 0
+    hk = int(q.shape[2]) if q.ndim >= 3 else 0
     dk = int(q.shape[-1]) if q.ndim >= 1 else 0
+    hv = int(v.shape[2]) if v.ndim >= 3 else 0
+    dv = int(v.shape[3]) if v.ndim >= 4 else 0
 
     prev_is_fp32_compat = (
         prev_rec is None
@@ -534,8 +561,50 @@ def _run_gdn_recurrence(
             exact_order=True,
         )
 
+    # Unconditionally block Chunkwise WY under `_GDN_FORCE_NATIVE` or `FAST_QWEN3_USE_GDN_METAL=0`
+    # (`env_metal is False`) so autograd/VJP callers never dispatch into non-differentiable Metal kernels.
+    wy_blocked_by_env = force_native or (env_metal is False)
+    if (
+        not wy_blocked_by_env
+        and eff_exact is not True
+        and metal_gpu_ok
+        and g_is_3d_compat
+        and hk > 0
+        and hv > 0
+        and (hv % hk == 0)
+        and resolve_gdn_chunkwise_wy(
+            eff_wy,
+            t_len=s_len,
+            exact_order=False,
+            has_mask=False,
+            dk=dk,
+            dv=dv,
+            batch_size=b_sz,
+            state_mode=state_mode,
+        )
+    ):
+        return gdn_chunkwise_wy_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            prev_rec,
+            state_mode=state_mode,
+            use_kernel=True,
+        )
+
     if use_gdn_kernel:
-        return gdn_delta_update(q, k, v, g, beta, prev_rec, state_mode=state_mode)
+        return gdn_delta_update(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            prev_rec,
+            state_mode=state_mode,
+            chunkwise_wy="off",
+        )
     if isinstance(prev_rec, tuple):
         prev_dense: mx.array | None = dequantize_gdn_state(prev_rec, dtype=mx.float32)
     else:
@@ -2225,6 +2294,7 @@ class GatedDeltaLayer(nn.Module):
         self.dt_bias = weights[f"{px}.dt_bias"].astype(mx.float32)
         self.A_log = weights[f"{px}.A_log"].astype(mx.float32)
         self.norm = RMSNormGated(weights[f"{px}.norm.weight"], eps=cfg.rms_norm_eps)
+        self.gdn_chunkwise_wy: bool | str = "auto"
 
     def clear_lora(self) -> None:
         self.in_group.clear_lora()
@@ -2373,6 +2443,8 @@ class GatedDeltaLayer(nn.Module):
                 cache._verify_trace_exact_order = bool(eff_exact is True)
 
             state_mode = cache.state_mode if cache is not None else "fp32"
+            ctx_wy = _GDN_CHUNKWISE_WY.get()
+            eff_wy_arg = ctx_wy if ctx_wy is not None else getattr(self, "gdn_chunkwise_wy", "auto")
             y, new_rec = _run_gdn_recurrence(
                 q,
                 k,
@@ -2382,6 +2454,7 @@ class GatedDeltaLayer(nn.Module):
                 prev_rec,
                 state_mode=state_mode,
                 exact_order=eff_exact,
+                chunkwise_wy=eff_wy_arg,
             )
             if cache is not None:
                 cache._store_rec_output(new_rec)
@@ -2979,6 +3052,7 @@ class FastQwen3Model(nn.Module):
         self.norm = nn.RMSNorm(hidden, eps=cfg.rms_norm_eps)
         nw = weights["model.norm.weight"].astype(mx.float32)
         self.norm.weight = (nw + 1.0 if norm_add_one else nw).astype(mx.bfloat16)
+        self._gdn_chunkwise_wy: bool | str = "auto"
 
         self._cold_lm_head: nn.Module | ColdLMHead | None = None
         if (
@@ -3088,6 +3162,14 @@ class FastQwen3Model(nn.Module):
                 cold.close()
         except Exception:
             pass
+
+    def set_gdn_chunkwise_wy(self, mode: bool | str = "auto") -> None:
+        """Set Chunkwise WY GDN prefill mode (`'auto'`, `'on'`, `'off'`, or bool) on all linear layers."""
+        norm_mode = normalize_gdn_chunkwise_wy_mode(mode)
+        self._gdn_chunkwise_wy = norm_mode
+        for layer in self.layers:
+            if layer.is_linear:
+                layer.linear_attn.gdn_chunkwise_wy = norm_mode
 
     def mpp_linear_stats(self) -> dict[str, Any]:
         """Return Apple10 NAX prefill MPP activation & lazy-pack telemetry."""

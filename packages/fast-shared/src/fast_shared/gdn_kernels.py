@@ -4429,6 +4429,43 @@ def _get_gdn_chunk_wy_scan_kernel(*, has_state: bool, dk: int = _GDN_CHUNK_WY_MA
     return kern
 
 
+def normalize_gdn_chunkwise_wy_mode(mode: bool | str) -> bool | str:
+    """Validate and normalize `chunkwise_wy` (`bool`, `'auto'`, `'on'`, `'off'`, or aliases)."""
+    if isinstance(mode, bool):
+        return mode
+    if isinstance(mode, str):
+        norm = mode.strip().lower()
+        if norm in ("on", "true", "1", "yes"):
+            return "on"
+        if norm in ("off", "false", "0", "no"):
+            return "off"
+        if norm == "auto":
+            return "auto"
+    raise ValueError(f"chunkwise_wy must be 'auto', 'on', 'off', or bool; got {mode!r}")
+
+
+def gdn_chunkwise_wy_should_auto(
+    *,
+    t_len: int,
+    dk: int,
+    dv: int,
+    batch_size: int = 1,
+    state_mode: str = "fp32",
+    apple10_nax: bool | None = None,
+    has_seg_flags: bool = False,
+) -> bool:
+    """Auto-crossover policy for zero-spill Chunkwise WY GDN prefill (`fs-3b5m` / `fs-r4vz`).
+
+    Stays fail-closed (`False`) on Apple9 (M4 Pro), where live paired ABBA across 37 shapes in
+    `fast-pplx`, `fast-qwen3`, and `fast-decision-models` (`B=1..8`, `T=128..4096`, FP16/BF16,
+    unmasked & `seg_flags`, FP32/INT8/EF4) confirmed `0.400x–0.713x` vs register-resident
+    `GdnDecodeShared` / `mx.fast.gated_delta_update`. Apple10 (M5 NAX) calibration in `fs-3b5m`
+    Part B updates this single hook to unlock all consumers uniformly.
+    """
+    _ = (t_len, dk, dv, batch_size, state_mode, apple10_nax, has_seg_flags)
+    return False
+
+
 def resolve_gdn_chunkwise_wy(
     mode: bool | str = "auto",
     *,
@@ -4441,36 +4478,42 @@ def resolve_gdn_chunkwise_wy(
     batch_size: int = 1,
     state_mode: str = "fp32",
     apple10_nax: bool | None = None,
+    has_seg_flags: bool = False,
 ) -> bool:
-    """Resolve whether to route unmasked GDN prefill through fused Chunkwise WY Metal kernels.
+    """Resolve whether to route GDN prefill through fused Chunkwise WY Metal kernels.
 
-    Never engages when `exact_order=True`, `has_mask=True`, `t_len < min_t`, or unsupported shapes.
-    In `"auto"` mode, respects `FAST_SILICON_GDN_CHUNKWISE_WY` (`1`/`on` to enable) and stays
-    conservatively off by default: Row 214 and live Apple9 M4 Pro ABBA receipts (`fs-3b5m`)
-    confirm that even zero-spill associative FP32 WY (`7.67 ms` @ `B=8, T=512`) remains slower
-    than zero-DRAM register-resident `GdnDecodeShared` (`5.07 ms` FP32 / `5.34 ms` `int8_ef4`).
+    Never engages when `exact_order=True`, `has_mask=True` (unmapped raw mask), `t_len < min_t`,
+    or unsupported shapes. In `"auto"` mode, respects `FAST_SILICON_GDN_CHUNKWISE_WY` (or alias
+    `FAST_SILICON_GDN_WY`), fails closed (`False`) on unrecognized env values, and delegates
+    unset/`"auto"` to `gdn_chunkwise_wy_should_auto(...)`.
     """
-    _ = (batch_size, state_mode, apple10_nax)
-    if isinstance(mode, bool):
-        requested: bool | None = mode
-    elif isinstance(mode, str):
-        norm = mode.strip().lower()
-        if norm in ("on", "true", "1", "yes"):
-            requested = True
-        elif norm in ("off", "false", "0", "no"):
-            requested = False
-        elif norm == "auto":
-            env = os.environ.get("FAST_SILICON_GDN_CHUNKWISE_WY", "").strip().lower()
-            if env in ("1", "true", "on", "yes"):
-                requested = True
-            elif env in ("0", "false", "off", "no"):
-                requested = False
-            else:
-                requested = False
-        else:
-            raise ValueError(f"chunkwise_wy must be 'auto', 'on', 'off', or bool; got {mode!r}")
+    norm = normalize_gdn_chunkwise_wy_mode(mode)
+    if isinstance(norm, bool):
+        requested = norm
+    elif norm == "on":
+        requested = True
+    elif norm == "off":
+        requested = False
     else:
-        raise ValueError(f"chunkwise_wy must be 'auto', 'on', 'off', or bool; got {mode!r}")
+        env = os.environ.get("FAST_SILICON_GDN_CHUNKWISE_WY", "").strip().lower()
+        if not env:
+            env = os.environ.get("FAST_SILICON_GDN_WY", "").strip().lower()
+        if env in ("1", "true", "on", "yes"):
+            requested = True
+        elif env in ("0", "false", "off", "no"):
+            requested = False
+        elif env in ("", "auto"):
+            requested = gdn_chunkwise_wy_should_auto(
+                t_len=int(t_len),
+                dk=int(dk),
+                dv=int(dv),
+                batch_size=int(batch_size),
+                state_mode=str(state_mode),
+                apple10_nax=apple10_nax,
+                has_seg_flags=bool(has_seg_flags),
+            )
+        else:
+            requested = False
 
     if not requested:
         return False
@@ -4700,11 +4743,13 @@ __all__ = [
     "fused_swiglu",
     "gated_delta_update_fallback",
     "gdn_chunkwise_wy_prefill",
+    "gdn_chunkwise_wy_should_auto",
     "gdn_delta_update",
     "gdn_delta_update_slot_indexed",
     "gdn_layer_state_mode",
     "gdn_replay_ssm_flush",
     "gdn_tree_wy_verify",
+    "normalize_gdn_chunkwise_wy_mode",
     "normalize_gdn_state_mode",
     "normalize_gdn_qk",
     "normalize_gdn_qk_l2",
