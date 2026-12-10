@@ -141,8 +141,25 @@ def test_gdn_chunkwise_wy_state_modes_and_slices_cpu(state_mode: str) -> None:
 
 def test_resolve_gdn_chunkwise_wy_policy_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FAST_SILICON_GDN_CHUNKWISE_WY", raising=False)
-    # Default "auto" stays conservatively off until hardware receipt enables it.
+    # Default "auto" stays conservatively off (Row 214 + Apple9 ABBA KILL <1.10x vs GdnDecodeShared).
     assert resolve_gdn_chunkwise_wy("auto", t_len=512, exact_order=False, has_mask=False, dk=128, dv=128) is False
+    for b_sz in (1, 4, 8):
+        for st_mode in ("fp32", "bf16", "int8_blk32", "int8_ef4"):
+            for nax in (False, True):
+                assert (
+                    resolve_gdn_chunkwise_wy(
+                        "auto",
+                        t_len=512,
+                        exact_order=False,
+                        has_mask=False,
+                        dk=128,
+                        dv=128,
+                        batch_size=b_sz,
+                        state_mode=st_mode,
+                        apple10_nax=nax,
+                    )
+                    is False
+                )
     assert resolve_gdn_chunkwise_wy("on", t_len=GDN_CHUNKWISE_WY_MIN_T, exact_order=False, has_mask=False, dk=128, dv=128) is True
     assert resolve_gdn_chunkwise_wy(True, t_len=256, exact_order=False, has_mask=False, dk=128, dv=128) is True
     assert resolve_gdn_chunkwise_wy("off", t_len=512, exact_order=False, has_mask=False, dk=128, dv=128) is False
@@ -162,6 +179,174 @@ def test_resolve_gdn_chunkwise_wy_policy_and_guards(monkeypatch: pytest.MonkeyPa
 
     with pytest.raises(ValueError, match="chunkwise_wy"):
         resolve_gdn_chunkwise_wy("bogus", t_len=512, exact_order=False, has_mask=False, dk=128, dv=128)
+
+
+def test_gdn_chunkwise_wy_zero_spill_codegen_invariants_cpu() -> None:
+    """Verify Metal source eliminates all three Apple9 register-spill / scalar-decay codegen defects."""
+    assert "#include <metal_simdgroup>" in gk._GDN_CHUNK_WY_HEADER
+    prep_src = gk._GDN_CHUNK_WY_PREP_SOURCE
+    # Defect 1: zero thread-private a_row[32] stack spill & zero 1-SG idle bottleneck.
+    assert "a_row[" not in prep_src
+    assert "if (sg == 0)" not in prep_src
+    assert "simd_broadcast(" in prep_src
+    assert "simd_shuffle_down(" in prep_src
+    # Exact zero-decay flush-to-zero reset guard (unblocks algebraic seg_flags resets).
+    assert "(gv <= 0.0f) ? -104.0f" in prep_src
+    # Associative zero-W/U prep: never allocates sh_c/sh_d or materializes W/U.
+    assert "out_W" not in prep_src and "out_U" not in prep_src and "out_Ab" in prep_src
+
+    for dk in (32, 64, 96, 128):
+        n_tiles = dk // 8
+        for has_state in (False, True):
+            scan_src = gk._build_gdn_chunk_wy_scan_source(has_state=has_state, dk=dk)
+            # Defect 2: zero C-array S_reg[] indexing across kb loops.
+            assert "S_reg[" not in scan_src
+            assert f"simdgroup_matrix<float, 8, 8> S_reg_{n_tiles - 1};" in scan_src
+            assert f"S_reg_{n_tiles}" not in scan_src
+            # Defect 3: zero sh_diag / diag_m / 16x simdgroup_multiply scalar decay.
+            assert "sh_diag" not in scan_src
+            assert "diag_m" not in scan_src
+            assert "simdgroup_multiply(" not in scan_src
+            assert f"S_reg_{n_tiles - 1}.thread_elements()[0] *= cdec;" in scan_src
+            assert f"S_reg_{n_tiles - 1}.thread_elements()[1] *= cdec;" in scan_src
+            # Associative zero-W/U scan inputs.
+            assert "in_Ab" in scan_src and "in_W" not in scan_src and "in_U" not in scan_src
+
+    for bad_dk in (16, 48, 256):
+        with pytest.raises(ValueError, match="Unsupported Chunkwise WY Dk"):
+            gk._build_gdn_chunk_wy_scan_source(has_state=True, dk=bad_dk)
+
+
+def test_gdn_chunkwise_wy_scan_kernel_cache_keyed_by_dk_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify scan kernel cache distinguishes (has_state, dk) across all valid Dk."""
+    created: list[str] = []
+
+    def _fake_metal_kernel(**kwargs):
+        created.append(str(kwargs["name"]))
+        return kwargs["name"]
+
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(mx.fast, "metal_kernel", _fake_metal_kernel)
+    monkeypatch.setattr(gk, "_GDN_CHUNK_WY_SCAN_KERNELS", {})
+
+    for dk in (32, 64, 96, 128):
+        k_s = gk._get_gdn_chunk_wy_scan_kernel(has_state=True, dk=dk)
+        k_z = gk._get_gdn_chunk_wy_scan_kernel(has_state=False, dk=dk)
+        assert k_s == f"fast_gdn_chunk_wy_scan_c32_d{dk}_s"
+        assert k_z == f"fast_gdn_chunk_wy_scan_c32_d{dk}_z"
+        # Second lookup hits cache without re-creating.
+        assert gk._get_gdn_chunk_wy_scan_kernel(has_state=True, dk=dk) == k_s
+    assert len(created) == 8
+
+
+@pytest.mark.parametrize(
+    "dk,dv,t_len,dtype",
+    [
+        (32, 40, 35, mx.float32),
+        (64, 64, 67, mx.float16),
+        (96, 96, 95, mx.bfloat16),
+        (128, 128, 65, mx.float32),
+    ],
+)
+def test_gdn_chunkwise_wy_dtypes_dims_and_decay_edges_cpu(
+    dk: int, dv: int, t_len: int, dtype: mx.Dtype
+) -> None:
+    """Verify fallback parity across Dk/Dv/non-multiple T, BF16/FP16/FP32, and extreme decay edges."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        q, k, v, g, beta, s0 = _make_inputs(1, t_len, hk=2, hv=4, dk=dk, dv=dv, seed=dk + t_len)
+        g_np = np.asarray(g).copy()
+        g_np[:, 0, 0] = 0.0  # chunk-start reset
+        if t_len > 31:
+            g_np[:, 31, 0] = 0.0  # chunk-end reset
+        if t_len > 32:
+            g_np[:, 32, 0] = 0.0  # next chunk-start consecutive reset
+        if t_len > 10:
+            g_np[:, 5, :] = 1e-10
+            g_np[:, 6, :] = 1e-35
+            g_np[:, 7, :] = 1.0
+        q_t = q.astype(dtype)
+        k_t = k.astype(dtype)
+        v_t = v.astype(dtype)
+        g_t = mx.array(g_np, dtype=mx.float32)  # guard: allow-fp32
+        b_t = beta.astype(dtype)
+        s0_big = s0 * 100.0
+
+        y_ref, s_ref = gated_delta_update_fallback(q_t, k_t, v_t, g_t, b_t, s0_big, state_mode="fp32")
+        y_wy, s_wy = gdn_chunkwise_wy_prefill(q_t, k_t, v_t, g_t, b_t, s0_big, state_mode="fp32", use_kernel=False)
+        mx.eval(y_ref, s_ref, y_wy, s_wy)
+
+        y_wy_f32 = np.asarray(y_wy.astype(mx.float32))  # guard: allow-fp32
+        y_ref_f32 = np.asarray(y_ref.astype(mx.float32))  # guard: allow-fp32
+        s_wy_f32 = np.asarray(s_wy)
+        s_ref_f32 = np.asarray(s_ref)
+        assert np.isfinite(y_wy_f32).all() and np.isfinite(s_wy_f32).all()
+        tol_y = 1e-5 if dtype == mx.float32 else 5e-4
+        assert float(np.max(np.abs(y_wy_f32 - y_ref_f32))) <= tol_y
+        assert float(np.max(np.abs(s_wy_f32 - s_ref_f32))) <= 1e-4
+    finally:
+        mx.set_default_device(prev)
+
+
+def test_gdn_chunkwise_wy_algebraic_seg_flags_zero_leak_cpu() -> None:
+    """Verify packed multi-doc seg_flags (reset=2, pad=0) maps algebraically with 0.0 cross-doc leak."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        t_len, hk, hv, dk, dv = 96, 2, 4, 64, 64
+        q, k, v, g, beta, s0 = _make_inputs(1, t_len, hk=hk, hv=hv, dk=dk, dv=dv, seed=2026, include_zero_reset=False)
+        q_f = q.astype(mx.float32)  # guard: allow-fp32
+        k_f = k.astype(mx.float32)  # guard: allow-fp32
+        v_f = v.astype(mx.float32)  # guard: allow-fp32
+        b_f = beta.astype(mx.float32)  # guard: allow-fp32
+        s0_big = s0 * 1000.0
+
+        seg_flags = np.ones((1, t_len), dtype=np.uint8)
+        for pos in (0, 19, 32, 47, 63, 64):
+            seg_flags[0, pos] = 2
+        for pad in (15, 16, 31, 62, 93, 94, 95):
+            seg_flags[0, pad] = 0
+
+        # Exact sequential seg_flags reference
+        q_np, k_np, v_np = np.asarray(q_f), np.asarray(k_f), np.asarray(v_f)
+        g_np, b_np = np.asarray(g), np.asarray(b_f)
+        st = np.asarray(s0_big).copy()
+        y_ref = np.zeros_like(v_np)
+        for ti in range(t_len):
+            fl = int(seg_flags[0, ti])
+            if fl == 2:
+                st[0].fill(0.0)
+            if fl == 0:
+                continue
+            for hi in range(hv):
+                hki = hi // (hv // hk)
+                cur = st[0, hi] * float(g_np[0, ti, hi])
+                dlt = (v_np[0, ti, hi] - cur @ k_np[0, ti, hki]) * float(b_np[0, ti, hi])
+                cur = cur + np.outer(dlt, k_np[0, ti, hki])
+                st[0, hi] = cur
+                y_ref[0, ti, hi] = cur @ q_np[0, ti, hki]
+
+        f3 = seg_flags[:, :, None]
+        g_eff = mx.array(np.where(f3 == 2, 0.0, np.where(f3 == 0, 1.0, g_np)).astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
+        b_eff = mx.array(np.where(f3 == 0, 0.0, b_np).astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
+
+        y_wy, s_wy = gdn_chunkwise_wy_prefill(q_f, k_f, v_f, g_eff, b_eff, s0_big, state_mode="fp32", use_kernel=False)
+        v_pert = v_np.copy()
+        v_pert[0, :19] += 100.0
+        y_pert, _ = gdn_chunkwise_wy_prefill(
+            q_f, k_f, mx.array(v_pert, dtype=mx.float32), g_eff, b_eff, s0_big, state_mode="fp32", use_kernel=False  # guard: allow-fp32
+        )
+        mx.eval(y_wy, s_wy, y_pert)
+
+        active = (seg_flags != 0)[:, :, None, None]
+        y_wy_np, s_wy_np, y_p_np = np.asarray(y_wy), np.asarray(s_wy), np.asarray(y_pert)
+        assert float(np.max(np.abs(np.where(active, y_wy_np - y_ref, 0.0)))) < 1e-5
+        assert float(np.max(np.abs(s_wy_np - st))) < 1e-5
+        # Exact 0.0 cross-document leakage after doc-0 +100.0 perturbation!
+        assert float(np.max(np.abs(np.where(active[:, 19:], y_p_np[:, 19:] - y_wy_np[:, 19:], 0.0)))) == 0.0
+    finally:
+        mx.set_default_device(prev)
 
 
 def test_gdn_delta_update_chunkwise_wy_dispatch_mocked_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
