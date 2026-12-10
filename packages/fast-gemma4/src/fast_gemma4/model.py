@@ -5463,7 +5463,13 @@ class FastGemma4Model:
                 start_s0=start_s0,
             )
             g0 = g1
-        if K > 0 and callable(getattr(mx, "clear_cache", None)):
+        max_pre_seen = max((len(s) - 1 for s in suf_ids_list), default=0)
+        gate_b1_clear = bool(getattr(self, "_gate_b1_prefill_clear_cache", True))
+        if (
+            K > 0
+            and (not gate_b1_clear or K > 1 or max_pre_seen >= 512)
+            and callable(getattr(mx, "clear_cache", None))
+        ):
             mx.clear_cache()
 
     def prefill_slots_lazy_lg(

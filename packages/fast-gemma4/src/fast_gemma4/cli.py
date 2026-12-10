@@ -51,36 +51,61 @@ def _resolve_cli_ane_ring_variant(args: argparse.Namespace) -> str:
     return "auto"
 
 
-def _make_engine(args: argparse.Namespace) -> FastGemma4Engine:
+def _apply_prefix_disk_kwargs(args: argparse.Namespace, kw: dict[str, Any]) -> None:
+    pdir = getattr(args, "prefix_disk_dir", None)
+    if pdir:
+        kw["prefix_disk_dir"] = str(pdir)
+        kw["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
+        kw["prefix_disk_min_tokens"] = int(getattr(args, "prefix_disk_min_tokens", 2048))
+        kw["prefix_disk_admission_min_hits"] = int(getattr(args, "prefix_disk_admission_min_hits", 2))
+        kw["prefix_disk_pin_sessions"] = bool(getattr(args, "prefix_disk_pin_sessions", False))
+
+
+def _format_prefix_disk_status(args: argparse.Namespace) -> str:
+    if not getattr(args, "prefix_disk_dir", None):
+        return "off"
+    return (
+        f"on(budget_mb={int(getattr(args, 'prefix_disk_budget_mb', 2048))},"
+        f"min_tokens={int(getattr(args, 'prefix_disk_min_tokens', 2048))},"
+        f"admission_min_hits={int(getattr(args, 'prefix_disk_admission_min_hits', 2))},"
+        f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))})"
+    )
+
+
+def _engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     ane_var = getattr(args, "ane_variant", "fp16")
     ane_ring_var = _resolve_cli_ane_ring_variant(args)
     mtp_ref = getattr(args, "mtp_drafter_path", None) or (True if getattr(args, "mtp_drafter", False) else None)
-    extra_kw: dict[str, Any] = {}
+    kw: dict[str, Any] = {
+        "home": str(args.home) if args.home is not None else None,
+        "model_dir": str(args.model_dir) if getattr(args, "model_dir", None) is not None else None,
+        "default_mode": getattr(args, "mode", "auto"),
+        "vocab_out": getattr(args, "vocab_out", None),
+        "ane_variant": ane_var,
+        "ane_ring_variant": ane_ring_var,
+        "lm_head_mode": getattr(args, "lm_head_mode", "q4"),
+        "mlp_dtype": getattr(args, "mlp_dtype", "auto"),
+        "kv_i8": _resolve_cli_kv_i8(args),
+        "kv_sketch_k": (int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
+        "kv_sketch_min_seq_len": getattr(args, "kv_sketch_min_len", None),
+        "playbook_adapter": getattr(args, "playbook_adapter", None),
+        "playbook_id": getattr(args, "playbook_id", None),
+        "proud_basis": getattr(args, "proud_basis", None),
+        "l5_dir": getattr(args, "l5_dir", None),
+        "l5_backend": str(getattr(args, "l5_backend", "auto")),
+        "xort_dir": getattr(args, "xort_dir", None),
+        "mtp_drafter": mtp_ref,
+        "warmup": not getattr(args, "no_warmup", False),
+        "warmup_ane": bool(getattr(args, "mode", "auto") == "hetero"),
+    }
     if getattr(args, "allow_english_vocab_prune", False):
-        extra_kw["allow_english_vocab_prune"] = True
-    return FastGemma4Engine(
-        home=args.home,
-        model_dir=getattr(args, "model_dir", None),
-        default_mode=getattr(args, "mode", "auto"),
-        vocab_out=getattr(args, "vocab_out", None),
-        ane_variant=ane_var,
-        ane_ring_variant=ane_ring_var,
-        lm_head_mode=getattr(args, "lm_head_mode", "q4"),
-        mlp_dtype=getattr(args, "mlp_dtype", "auto"),
-        kv_i8=_resolve_cli_kv_i8(args),
-        kv_sketch_k=(int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
-        kv_sketch_min_seq_len=getattr(args, "kv_sketch_min_len", None),
-        playbook_adapter=getattr(args, "playbook_adapter", None),
-        playbook_id=getattr(args, "playbook_id", None),
-        proud_basis=getattr(args, "proud_basis", None),
-        l5_dir=getattr(args, "l5_dir", None),
-        l5_backend=str(getattr(args, "l5_backend", "auto")),
-        xort_dir=getattr(args, "xort_dir", None),
-        mtp_drafter=mtp_ref,
-        warmup=not getattr(args, "no_warmup", False),
-        warmup_ane=bool(getattr(args, "mode", "auto") == "hetero"),
-        **extra_kw,
-    )
+        kw["allow_english_vocab_prune"] = True
+    _apply_prefix_disk_kwargs(args, kw)
+    return kw
+
+
+def _make_engine(args: argparse.Namespace) -> FastGemma4Engine:
+    return FastGemma4Engine(**_engine_kwargs(args))
 
 
 def _resolve_script(paths: Any, name: str) -> Path:
@@ -280,9 +305,35 @@ def _cmd_parquet(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_serve(args: argparse.Namespace) -> int:
-    eng = _make_engine(args)
-    srv = FastGemma4Server(
+def _build_serve_server(
+    args: argparse.Namespace,
+    eng: Any,
+    *,
+    is_subprocess_idle: bool = False,
+) -> Any:
+    if getattr(args, "rolling_sse", False):
+        from fast_shared.rolling_server import RollingChatHTTPServer, RollingOpenAIChatAdapter
+
+        adapter = RollingOpenAIChatAdapter(
+            eng,
+            model_name=args.model_name or getattr(eng, "model_name", "google/gemma-4-E2B-it"),
+            owned_by="google",
+            extra_key="fast_gemma4",
+            coalesce_ms=args.coalesce_ms,
+            max_batch_size=args.max_batch,
+            default_whitespace_flexible=None,
+        )
+        server_kw: dict[str, Any] = {}
+        if is_subprocess_idle:
+            server_kw["mlx_cache_limit_mb"] = None
+            server_kw["use_wired_limit"] = False
+        return RollingChatHTTPServer(
+            adapter,
+            host=args.host,
+            port=args.port,
+            **server_kw,
+        )
+    return FastGemma4Server(
         eng,
         host=args.host,
         port=args.port,
@@ -290,16 +341,49 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         coalesce_ms=args.coalesce_ms,
         max_batch_size=args.max_batch,
     )
-    print(
-        f"fast-gemma4 listening on http://{srv.host}:{srv.port} "
-        f"(model={srv.adapter.model_name}, ane={eng.ane_available}, mode={eng.default_mode}, coalesce_ms={args.coalesce_ms})"
-    )
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    idle_sec = getattr(args, "idle_unload_sec", None)
+    use_subproc_idle = idle_sec is not None and float(idle_sec) > 0.0
+    if use_subproc_idle:
+        from fast_shared.idle_evict import SubprocessIdleEngineManager
+
+        idle_kw: dict[str, Any] = {
+            "factory_kwargs": _engine_kwargs(args),
+            "idle_unload_sec": float(idle_sec),
+            "model_name": args.model_name,
+        }
+        if getattr(args, "prefix_disk_dir", None):
+            idle_kw["prefix_disk_dir"] = str(args.prefix_disk_dir)
+            idle_kw["prefix_disk_budget_mb"] = int(getattr(args, "prefix_disk_budget_mb", 2048))
+        eng: Any = SubprocessIdleEngineManager(
+            "fast_gemma4.engine:FastGemma4Engine",
+            **idle_kw,
+        )
+    else:
+        eng = _make_engine(args)
+
+    srv: Any | None = None
     try:
+        srv = _build_serve_server(args, eng, is_subprocess_idle=use_subproc_idle)
+        print(
+            f"fast-gemma4 listening on http://{srv.host}:{srv.port} "
+            f"(model={srv.adapter.model_name}, ane={getattr(eng, 'ane_available', 'lazy')}, "
+            f"mode={getattr(eng, 'default_mode', getattr(args, 'mode', 'auto'))}, "
+            f"coalesce_ms={args.coalesce_ms}, idle_unload_sec={idle_sec}, "
+            f"rolling_sse={bool(getattr(args, 'rolling_sse', False))}, "
+            f"prefix_disk={_format_prefix_disk_status(args)})"
+        )
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        srv.stop()
+        if srv is not None:
+            if hasattr(srv, "stop"):
+                srv.stop()
+            else:
+                srv.close()
         eng.close()
     return 0
 
@@ -344,23 +428,25 @@ def _load_fixture_dataset(paths) -> tuple[str, str, list[str]]:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     paths = resolve_paths(args.home)
-    eng = FastGemma4Engine(
-        home=args.home,
-        model_dir=getattr(args, "model_dir", None),
-        default_mode="gpu",
-        vocab_out=args.vocab_out,
-        lm_head_mode=getattr(args, "lm_head_mode", "q4"),
-        mlp_dtype=getattr(args, "mlp_dtype", "auto"),
-        kv_i8=_resolve_cli_kv_i8(args),
-        kv_sketch_k=(int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
-        kv_sketch_min_seq_len=getattr(args, "kv_sketch_min_len", None),
-        playbook_adapter=getattr(args, "playbook_adapter", None),
-        playbook_id=getattr(args, "playbook_id", None),
-        proud_basis=getattr(args, "proud_basis", None),
-        allow_english_vocab_prune=bool(getattr(args, "allow_english_vocab_prune", False)),
-        warmup=True,
-        warmup_ane=False,
-    )
+    kw: dict[str, Any] = {
+        "home": args.home,
+        "model_dir": getattr(args, "model_dir", None),
+        "default_mode": "gpu",
+        "vocab_out": args.vocab_out,
+        "lm_head_mode": getattr(args, "lm_head_mode", "q4"),
+        "mlp_dtype": getattr(args, "mlp_dtype", "auto"),
+        "kv_i8": _resolve_cli_kv_i8(args),
+        "kv_sketch_k": (int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
+        "kv_sketch_min_seq_len": getattr(args, "kv_sketch_min_len", None),
+        "playbook_adapter": getattr(args, "playbook_adapter", None),
+        "playbook_id": getattr(args, "playbook_id", None),
+        "proud_basis": getattr(args, "proud_basis", None),
+        "allow_english_vocab_prune": bool(getattr(args, "allow_english_vocab_prune", False)),
+        "warmup": True,
+        "warmup_ane": False,
+    }
+    _apply_prefix_disk_kwargs(args, kw)
+    eng = FastGemma4Engine(**kw)
     try:
         print(
             f"home={paths.home} vocab_out={eng.model.vocab_size} param_gb={eng.model.param_gb:.2f}GB "
@@ -419,25 +505,27 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 def _cmd_bench(args: argparse.Namespace) -> int:
     paths = resolve_paths(args.home)
-    eng = FastGemma4Engine(
-        home=args.home,
-        model_dir=getattr(args, "model_dir", None),
-        default_mode="auto",
-        vocab_out=args.vocab_out,
-        ane_variant=args.ane_variant,
-        ane_ring_variant=_resolve_cli_ane_ring_variant(args),
-        lm_head_mode=getattr(args, "lm_head_mode", "q4"),
-        mlp_dtype=getattr(args, "mlp_dtype", "auto"),
-        kv_i8=_resolve_cli_kv_i8(args),
-        kv_sketch_k=(int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
-        kv_sketch_min_seq_len=getattr(args, "kv_sketch_min_len", None),
-        playbook_adapter=getattr(args, "playbook_adapter", None),
-        playbook_id=getattr(args, "playbook_id", None),
-        proud_basis=getattr(args, "proud_basis", None),
-        allow_english_vocab_prune=bool(getattr(args, "allow_english_vocab_prune", False)),
-        warmup=True,
-        warmup_ane=(not args.skip_ane),
-    )
+    kw: dict[str, Any] = {
+        "home": args.home,
+        "model_dir": getattr(args, "model_dir", None),
+        "default_mode": "auto",
+        "vocab_out": args.vocab_out,
+        "ane_variant": args.ane_variant,
+        "ane_ring_variant": _resolve_cli_ane_ring_variant(args),
+        "lm_head_mode": getattr(args, "lm_head_mode", "q4"),
+        "mlp_dtype": getattr(args, "mlp_dtype", "auto"),
+        "kv_i8": _resolve_cli_kv_i8(args),
+        "kv_sketch_k": (int(args.kv_sketch_k) if getattr(args, "kv_sketch_k", 0) else None),
+        "kv_sketch_min_seq_len": getattr(args, "kv_sketch_min_len", None),
+        "playbook_adapter": getattr(args, "playbook_adapter", None),
+        "playbook_id": getattr(args, "playbook_id", None),
+        "proud_basis": getattr(args, "proud_basis", None),
+        "allow_english_vocab_prune": bool(getattr(args, "allow_english_vocab_prune", False)),
+        "warmup": True,
+        "warmup_ane": (not args.skip_ane),
+    }
+    _apply_prefix_disk_kwargs(args, kw)
+    eng = FastGemma4Engine(**kw)
     try:
         sys_prompt, schema_str, base_prompts = _load_fixture_dataset(paths)
         print(
@@ -536,6 +624,47 @@ def _positive_int(raw: str) -> int:
     return val
 
 
+def _min_int(low: int):
+    def _parse(raw: str) -> int:
+        val = int(raw)
+        if val < low:
+            raise argparse.ArgumentTypeError(f"must be >= {low}, got {val}")
+        return val
+
+    return _parse
+
+
+def _add_prefix_disk_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--prefix-disk-dir",
+        default=None,
+        help="Opt-in F_NOCACHE L2 SSD directory for persistent PrefixTree KV cache (default: off)",
+    )
+    subparser.add_argument(
+        "--prefix-disk-budget-mb",
+        type=_min_int(0),
+        default=2048,
+        help="Maximum L2 SSD prefix cache budget in MiB (default: 2048)",
+    )
+    subparser.add_argument(
+        "--prefix-disk-min-tokens",
+        type=_min_int(1024),
+        default=2048,
+        help="Minimum prefix tokens required before L2 SSD spill (>=1024, default: 2048)",
+    )
+    subparser.add_argument(
+        "--prefix-disk-admission-min-hits",
+        type=_min_int(2),
+        default=2,
+        help="Minimum sightings before unpinned L2 SSD write-wear admission (>=2, default: 2)",
+    )
+    subparser.add_argument(
+        "--prefix-disk-pin-sessions",
+        action="store_true",
+        help="Pin session prefixes for 1st-turn L2 SSD persistence",
+    )
+
+
 def _add_model_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--vocab-out", type=_positive_int, help="Limit allowed output tokens, e.g. 150786 for the English-oriented profile (default: full 262,144 checkpoint vocabulary)")
     subparser.add_argument(
@@ -603,6 +732,7 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
         default=None,
         help="Opt-in 2.25 bpw XOR-Trellis quantized weights directory (fs-9srx)",
     )
+    _add_prefix_disk_args(subparser)
 
 
 def _cmd_multi_question(args: argparse.Namespace) -> int:
@@ -808,6 +938,17 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--mode", choices=("auto", "gpu", "hetero"), default="auto")
     sv.add_argument("--ane-variant", choices=("auto", "fp16", "w8"), default="fp16", action=_ExplicitSetAction)
     sv.add_argument("--no-warmup", action="store_true")
+    sv.add_argument(
+        "--idle-unload-sec",
+        type=float,
+        default=None,
+        help="Run engine in an isolated worker subprocess and auto-unload after N idle seconds (reclaims ~98.8%% UMA RAM)",
+    )
+    sv.add_argument(
+        "--rolling-sse",
+        action="store_true",
+        help="Enable continuous-batching rolling SSE dispatcher with SALT admission control (HTTP 429 Retry-After)",
+    )
     sv.set_defaults(func=_cmd_serve)
 
     vf = sub.add_parser("verify", help="Verify native ANE, JSON schema, PromptLookup exactness, and Hetero parity")
