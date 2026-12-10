@@ -128,6 +128,16 @@ def _format_http_url(host: str, port: int) -> str:
     return f"http://{bare}:{port}"
 
 
+def _daemon_client_url(bind_host: str, port: int) -> str:
+    """Return a client-routable URL for ``daemon.json`` (rewriting wildcard bind hosts)."""
+    bare = _strip_ipv6_brackets(bind_host)
+    if bare == "0.0.0.0":
+        return _format_http_url("127.0.0.1", port)
+    if bare in ("::", "0:0:0:0:0:0:0:0"):
+        return _format_http_url("::1", port)
+    return _format_http_url(bind_host, port)
+
+
 def _canonical_path(path: str | Path) -> Path:
     return Path(os.path.realpath(str(Path(path).expanduser())))
 
@@ -1576,6 +1586,7 @@ class CoordinatorServer:
         self._started: bool = False
         self._closed: bool = False
         self._wrote_daemon_json: bool = False
+        self._local_node_id: str | None = None
 
     @staticmethod
     def _validate_config(config: CoordinatorConfig) -> None:
@@ -1667,10 +1678,18 @@ class CoordinatorServer:
         _atomic_write_bytes(self._token_path, (generated + "\n").encode("utf-8"), 0o600)
         self._token = generated
 
+    def set_local_node_id(self, node_id: str | None) -> None:
+        """Record the embedded local agent's ``node_id`` in ``daemon.json``."""
+        cleaned = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
+        with self._lifecycle_lock:
+            self._local_node_id = cleaned
+            if self._started and not self._closed and self._config.write_daemon_json:
+                self._write_daemon_json()
+
     def _write_daemon_json(self) -> None:
-        payload = {
+        payload: dict[str, Any] = {
             "version": "1",
-            "url": self.url,
+            "url": _daemon_client_url(self._bind_host, self._actual_port),
             "bind_host": self._bind_host,
             "port": self._actual_port,
             "pid": os.getpid(),
@@ -1679,6 +1698,8 @@ class CoordinatorServer:
             "token_path": str(self._token_path) if self._token_path is not None else None,
             "db_path": str(self._db_path),
         }
+        if self._local_node_id is not None:
+            payload["node_id"] = self._local_node_id
         data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
         _atomic_write_bytes(self._state_dir / "daemon.json", data, 0o600)
         self._wrote_daemon_json = True

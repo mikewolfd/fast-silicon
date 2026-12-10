@@ -816,6 +816,29 @@ def _try_read_token_quietly(path_value: Any) -> str | None:
         return None
 
 
+def _normalize_loopback_daemon_url(url: str) -> str:
+    """Rewrite wildcard bind hosts (``0.0.0.0`` / ``::``) from ``daemon.json`` to loopback."""
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname
+    if host == "0.0.0.0":
+        new_host = "127.0.0.1"
+    elif host in ("::", "0:0:0:0:0:0:0:0"):
+        new_host = "[::1]"
+    else:
+        return url
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+    port_part = f":{parsed.port}" if parsed.port is not None else ""
+    netloc = f"{userinfo}{new_host}{port_part}"
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+    )
+
+
 def _try_connect_from_daemon_json(
     resolved_dir: Path,
     *,
@@ -826,9 +849,10 @@ def _try_connect_from_daemon_json(
     if info is None:
         return None, None, "missing_or_corrupt"
 
-    daemon_url = info.get("url")
-    if not isinstance(daemon_url, str) or not daemon_url.strip():
+    raw_daemon_url = info.get("url")
+    if not isinstance(raw_daemon_url, str) or not raw_daemon_url.strip():
         return None, info, "invalid_url"
+    daemon_url = _normalize_loopback_daemon_url(raw_daemon_url.strip())
 
     token, _ = load_token(token_file=token_file)
     if token is None:

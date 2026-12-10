@@ -1043,6 +1043,8 @@ def _cmd_up(args: argparse.Namespace) -> int:
         agent_url = _rewrite_wildcard_loopback_url(server.url)
         client = HttpCoordinatorClient(agent_url, server.token)
         agent = WorkerAgent(client, agent_cfg)
+        if hasattr(server, "set_local_node_id"):
+            server.set_local_node_id(agent.node_id)
 
         stop_event = threading.Event()
         received_sig: list[int] = []
@@ -1201,6 +1203,20 @@ def _prepare_and_submit(args: argparse.Namespace, cmd: list[str]) -> tuple[Any, 
         from .protocol import FastWorkerError
 
         raise FastWorkerError("failed to connect to fast-worker coordinator")
+
+    if spec.sync_mode == "none" and not spec.require and not getattr(args, "any_node", False):
+        has_explicit_url = bool(getattr(args, "url", None) or os.environ.get("FAST_WORKER_URL"))
+        if not has_explicit_url:
+            try:
+                from .client import read_daemon_info
+
+                info = read_daemon_info(_resolve_state_dir(getattr(args, "state_dir", None)))
+            except Exception:
+                info = None
+            local_nid = info.get("node_id") if isinstance(info, dict) else None
+            if isinstance(local_nid, str) and local_nid.strip():
+                spec.require["node_id"] = local_nid.strip()
+                spec.validate()
 
     if spec.sync_mode == "bundle":
         from .sync import syncer_for_mode
@@ -2435,6 +2451,12 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="KEY=VALUE",
         help="Hard node capability selector (repeatable, e.g. --require has_nax=true).",
+    )
+    parser.add_argument(
+        "--any-node",
+        action="store_true",
+        default=False,
+        help="Allow --sync none jobs to schedule on any node instead of pinning to the local node.",
     )
     parser.add_argument(
         "--prefer",

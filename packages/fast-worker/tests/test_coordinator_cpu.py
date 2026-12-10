@@ -1921,3 +1921,54 @@ def test_coordinator_gc_dedupe_tags_etas_and_liveness_heartbeat(tmp_path: Path) 
         assert client.get_job(j3.job_id).state == JobState.QUEUED
 
 
+def test_wildcard_bind_daemon_json_loopback_url_and_local_node_id(tmp_path: Path) -> None:
+    """fs-u6zf: --bind 0.0.0.0 writes routable loopback url + local node_id in daemon.json."""
+    from fast_worker.client import (
+        _normalize_loopback_daemon_url,
+        _try_connect_from_daemon_json,
+        read_daemon_info,
+    )
+
+    assert _normalize_loopback_daemon_url("http://0.0.0.0:7842") == "http://127.0.0.1:7842"
+    assert _normalize_loopback_daemon_url("http://[::]:7842") == "http://[::1]:7842"
+    assert _normalize_loopback_daemon_url("http://192.168.1.20:7842") == "http://192.168.1.20:7842"
+
+    token_file = tmp_path / "tok"
+    token_file.write_text("fs-u6zf-secret-token\n", encoding="utf-8")
+    os.chmod(token_file, 0o600)
+
+    cfg = CoordinatorConfig(
+        state_dir=tmp_path / "state",
+        bind_host="0.0.0.0",
+        port=0,
+        token="fs-u6zf-secret-token",
+        token_path=token_file,
+        write_daemon_json=True,
+    )
+    with CoordinatorServer(cfg) as srv:
+        info = read_daemon_info(cfg.state_dir)
+        assert info is not None
+        assert info["bind_host"] == "0.0.0.0"
+        assert info["url"] == f"http://127.0.0.1:{srv.port}"
+        assert "node_id" not in info
+
+        srv.set_local_node_id("m4pro-48g-abc123")
+        info2 = read_daemon_info(cfg.state_dir)
+        assert info2 is not None
+        assert info2["node_id"] == "m4pro-48g-abc123"
+        assert info2["url"] == f"http://127.0.0.1:{srv.port}"
+
+        # Defense-in-depth: even if daemon.json holds a legacy 0.0.0.0 URL, client normalizes it!
+        legacy_info = dict(info2)
+        legacy_info["url"] = f"http://0.0.0.0:{srv.port}"
+        (cfg.state_dir / "daemon.json").write_text(json.dumps(legacy_info), encoding="utf-8")
+        client, _, reason = _try_connect_from_daemon_json(
+            cfg.state_dir,
+            token_file=token_file,
+            health_timeout_sec=2.0,
+        )
+        assert reason == "ok" and client is not None
+        assert client.health()["ok"] is True
+
+
+

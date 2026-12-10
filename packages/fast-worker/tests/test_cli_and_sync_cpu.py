@@ -3235,3 +3235,89 @@ def test_cli_wait_exit_code_parity_and_interrupted_json_field(
     assert p_wait_to["interrupted"] is False
     assert p_wait_to["exit_code"] == 124
 
+
+def test_local_sync_none_auto_pins_to_local_node_and_opt_outs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-u6zf: local --sync none submits pin to local node_id unless --any-node/--require/--sync bundle/--url."""
+    state_dir = tmp_path / "fw_state"
+    state_dir.mkdir(parents=True)
+    (state_dir / "daemon.json").write_text(
+        json.dumps({"version": "1", "url": "http://127.0.0.1:7842", "node_id": "m4pro-48g-local1"}),
+        encoding="utf-8",
+    )
+
+    submitted_specs: list[JobSpec] = []
+
+    class _CaptureClient(FakeCoordinatorClient):
+        def submit_job_result(self, spec: JobSpec) -> SubmitJobResult:
+            submitted_specs.append(spec)
+            return super().submit_job_result(spec)
+
+    fake = _CaptureClient()
+    monkeypatch.delenv("FAST_WORKER_URL", raising=False)
+    monkeypatch.setattr(cli, "_connect_client", lambda args, auto_start=False: fake)
+
+    # 1. Default local submit (--sync none, no --require) -> auto-pins to local node_id!
+    rc = cli.main(["submit", "--state-dir", str(state_dir), "--", "echo", "local"])
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert submitted_specs[-1].require == {"node_id": "m4pro-48g-local1"}
+
+    # 2. Explicit --any-node -> stays unpinned!
+    rc = cli.main(["submit", "--state-dir", str(state_dir), "--any-node", "--", "echo", "any"])
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert submitted_specs[-1].require == {}
+
+    # 3. Explicit --require has_nax=true -> keeps caller selector without forcing local node_id!
+    rc = cli.main(
+        ["submit", "--state-dir", str(state_dir), "--require", "has_nax=true", "--", "echo", "m5"]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert submitted_specs[-1].require == {"has_nax": True}
+
+    # 4. Explicit remote --url -> stays unpinned!
+    rc = cli.main(
+        [
+            "submit",
+            "--state-dir",
+            str(state_dir),
+            "--url",
+            "http://192.168.1.20:7842",
+            "--",
+            "echo",
+            "remote",
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert submitted_specs[-1].require == {}
+
+    # 5. --sync bundle -> stays unpinned so remote nodes can claim the synced bundle!
+    work_dir = tmp_path / "repo"
+    work_dir.mkdir()
+    (work_dir / "run.py").write_text("print('hi')\n", encoding="utf-8")
+    rc = cli.main(
+        [
+            "submit",
+            "--state-dir",
+            str(state_dir),
+            "--sync",
+            "bundle",
+            "--cwd",
+            str(work_dir),
+            "--",
+            "python3",
+            "run.py",
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert submitted_specs[-1].sync_mode == "bundle"
+    assert submitted_specs[-1].require == {}
+
+
