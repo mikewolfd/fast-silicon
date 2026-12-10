@@ -45,9 +45,12 @@ RERANK_CHOICE_GENRM_SYSTEM = (
 )
 _RERANK_CHOICE_NONE_TEXT = "None of the candidates adequately answers the query."
 DEFAULT_RERANK_CHOICE_MAX_CAND_CHARS = 1200
+_DEFAULT_CHOICE_LABEL_CAP = 120
 _DEFAULT_CHOICE_HEADER_CAP = 220
 _DEFAULT_CHOICE_NEIGHBOR_CAP = 200
 _MIN_TRUNCATED_NEIGHBOR_CHARS = 24
+_PROB_BOUNDARY_EPS = 1e-9
+_MAX_ABS_LOG_ODDS = 700.0
 
 DEFAULT_YES_VARIANTS: tuple[str, ...] = (" Yes", " yes", "Yes", "yes")
 DEFAULT_NO_VARIANTS: tuple[str, ...] = (" No", " no", "No", "no")
@@ -463,17 +466,31 @@ def _resolve_choice_char_budgets(
     max_cand_chars: int,
     passage_budget: int | None,
 ) -> tuple[int, int]:
-    """Resolve ``(effective_passage_budget, total_candidate_budget)`` with passage-first priority."""
-    eff_max = _validate_non_bool_int("max_cand_chars", max_cand_chars)
+    """Resolve ``(effective_passage_budget, total_candidate_budget)`` with passage-first priority.
+
+    ``max_cand_chars == 0`` disables truncation; when ``passage_budget`` is provided it must be
+    ``>= 1`` so callers cannot accidentally bypass ``max_cand_chars`` via ``passage_budget=0``.
+    """
+    eff_max = _validate_non_bool_int("max_cand_chars", max_cand_chars, min_value=0)
     if passage_budget is None:
         return eff_max, eff_max
-    eff_passage = _validate_non_bool_int("passage_budget", passage_budget, min_value=0)
+    eff_passage = _validate_non_bool_int("passage_budget", passage_budget, min_value=1)
     total_budget = max(eff_max, eff_passage) if eff_max > 0 else 0
     return eff_passage, total_budget
 
 
 def _normalize_header_key(header: str) -> str:
     return " ".join(header.split())
+
+
+def _cap_choice_label(doc_label: str, total_budget: int) -> str:
+    norm = _normalize_header_key(doc_label)
+    if not norm or total_budget <= 0:
+        return norm
+    lbl_cap = min(_DEFAULT_CHOICE_LABEL_CAP, max(24, total_budget // 4))
+    if len(norm) > lbl_cap:
+        return norm[:lbl_cap].strip()
+    return norm
 
 
 def _cap_choice_header(header: str, total_budget: int) -> str:
@@ -489,9 +506,9 @@ def _cap_choice_header(header: str, total_budget: int) -> str:
 def _extract_rerank_candidate_fields(
     candidate: Mapping[str, Any],
 ) -> tuple[str, str, str, str, str]:
-    doc_label = str(
-        candidate.get("label") or candidate.get("doc_id") or candidate.get("id") or ""
-    ).strip()
+    doc_label = _normalize_header_key(
+        str(candidate.get("label") or candidate.get("doc_id") or candidate.get("id") or "")
+    )
     header = str(candidate.get("header") or "").strip()
     prev_ctx = str(candidate.get("prev_text") or "").strip()
     next_ctx = str(candidate.get("next_text") or "").strip()
@@ -529,7 +546,10 @@ def _fit_choice_neighbor_context(
             return text
         if avail < _MIN_TRUNCATED_NEIGHBOR_CHARS:
             return ""
-        return (text[-avail:] if from_tail else text[:avail]).strip()
+        trimmed = (text[-avail:] if from_tail else text[:avail]).strip()
+        if len(trimmed) < _MIN_TRUNCATED_NEIGHBOR_CHARS:
+            return ""
+        return trimmed
 
     # Overhead of "\nBefore: " (9 chars) and "\nAfter: " (8 chars).
     if prev_c and next_c:
@@ -550,10 +570,20 @@ def _fit_choice_neighbor_context(
         else:
             alloc_p = half
             alloc_n = slack - half
-        return (
-            _trim_one(prev_c, prev_clipped, alloc_p - 9, from_tail=True),
-            _trim_one(next_c, next_clipped, alloc_n - 8, from_tail=False),
-        )
+        prev_out = _trim_one(prev_c, prev_clipped, alloc_p - 9, from_tail=True)
+        next_out = _trim_one(next_c, next_clipped, alloc_n - 8, from_tail=False)
+        if prev_out and next_out:
+            return prev_out, next_out
+        if prev_out:
+            return _trim_one(prev_c, prev_clipped, slack - 9, from_tail=True), ""
+        if next_out:
+            return "", _trim_one(next_c, next_clipped, slack - 8, from_tail=False)
+        # Neither fit in a 2-way split: try fitting one neighbor cleanly with the full slack.
+        solo_prev = _trim_one(prev_c, prev_clipped, slack - 9, from_tail=True)
+        if solo_prev:
+            return solo_prev, ""
+        solo_next = _trim_one(next_c, next_clipped, slack - 8, from_tail=False)
+        return "", solo_next
     if prev_c:
         return _trim_one(prev_c, prev_clipped, slack - 9, from_tail=True), ""
     return "", _trim_one(next_c, next_clipped, slack - 8, from_tail=False)
@@ -571,15 +601,16 @@ def _format_rerank_candidate_text(
     eff_passage_budget, total_budget = _resolve_choice_char_budgets(max_cand_chars, passage_budget)
 
     if isinstance(candidate, Mapping):
-        doc_label, raw_header, prev_ctx, next_ctx, passage = _extract_rerank_candidate_fields(candidate)
+        raw_doc_label, raw_header, prev_ctx, next_ctx, passage = _extract_rerank_candidate_fields(candidate)
+        doc_label = _cap_choice_label(raw_doc_label, total_budget)
         if eff_passage_budget > 0:
             passage = truncate_balanced(passage, eff_passage_budget)
 
         if shared_doc_id is not None:
             doc_line = (
-                f"Document: {shared_doc_id}"
+                f"Document Ref: [{shared_doc_id}]"
                 if (shared_doc_has_label or not doc_label)
-                else f"Document: {doc_label} (Header: {shared_doc_id})"
+                else f"Document: {doc_label} (Header Ref: [{shared_doc_id}])"
             )
             header_line = ""
         else:
@@ -641,14 +672,15 @@ def format_rerank_choice_prompt(
     ``fs-mh9c`` Part C / Dead End #47 to avoid symbol drops and digit tokenization splits.
 
     Per ``fs-e6tn`` Part B1, document headers shared across ``>= 2`` mapping candidates are
-    hoisted once into a compact ``[Document Headers]`` table referenced by compact IDs
-    (``D1``, ``D2``, ...), and primary passages receive first priority up to
-    ``passage_budget`` (defaulting to ``max_cand_chars = 1200``) with optional
-    ``prev_text`` / ``next_text`` shed strictly before any passage truncation.
+    hoisted once into a compact ``[Document Headers]`` table referenced by collision-free
+    compact IDs (``Document Ref: [D1]``, ``[D2]``, ...), and primary passages receive first
+    priority up to ``passage_budget`` (``>= 1`` if specified, else ``max_cand_chars = 1200``;
+    ``max_cand_chars=0`` disables truncation) with optional ``prev_text`` / ``next_text``
+    shed strictly before any passage truncation.
     """
     if isinstance(candidates, (str, bytes)):
         raise ValueError("candidates must be a sequence of 2..8 passages, not str/bytes")
-    eff_query_chars = _validate_non_bool_int("max_query_chars", max_query_chars)
+    eff_query_chars = _validate_non_bool_int("max_query_chars", max_query_chars, min_value=0)
     eff_passage_budget, total_budget = _resolve_choice_char_budgets(max_cand_chars, passage_budget)
     cand_labels, none_label = _rerank_choice_labels(len(candidates), include_none=include_none)
     q_txt = truncate_balanced(str(query or "").strip(), eff_query_chars)
@@ -660,46 +692,51 @@ def format_rerank_choice_prompt(
     if dedup_headers:
         hdr_need_counts: dict[str, int] = {}
         hdr_labels: dict[str, set[str]] = {}
-        hdr_first_disp: dict[str, str] = {}
         ordered_keys: list[str] = []
+        used_labels_cf: set[str] = set()
 
         for idx, cand in enumerate(candidates):
             if not isinstance(cand, Mapping):
                 continue
-            doc_label, raw_header, _prev_ctx, _next_ctx, passage = _extract_rerank_candidate_fields(cand)
+            raw_doc_label, raw_header, _prev_ctx, _next_ctx, passage = _extract_rerank_candidate_fields(cand)
+            doc_label = _cap_choice_label(raw_doc_label, total_budget)
+            if doc_label:
+                used_labels_cf.add(doc_label.casefold())
+                stripped_lbl = doc_label.strip("[]").strip()
+                if stripped_lbl:
+                    used_labels_cf.add(stripped_lbl.casefold())
             if not raw_header:
                 continue
             eff_p = truncate_balanced(passage, eff_passage_budget) if eff_passage_budget > 0 else passage
-            disp_header = _cap_choice_header(raw_header, total_budget)
-            if not disp_header:
-                continue
-            key = _normalize_header_key(disp_header)
+            key = _cap_choice_header(raw_header, total_budget)
             if not key:
                 continue
             cand_header_keys[idx] = key
-            if key not in hdr_first_disp:
-                hdr_first_disp[key] = disp_header
+            if key not in hdr_labels:
                 ordered_keys.append(key)
             hdr_labels.setdefault(key, set()).add(doc_label)
-            if not _normalize_header_key(eff_p).startswith(disp_header):
+            if not _normalize_header_key(eff_p).startswith(key):
                 hdr_need_counts[key] = hdr_need_counts.get(key, 0) + 1
 
+        next_tag_num = 1
         for key in ordered_keys:
             if hdr_need_counts.get(key, 0) < 2:
                 continue
-            tag = f"D{len(shared_meta_by_key) + 1}"
+            while f"d{next_tag_num}" in used_labels_cf:
+                next_tag_num += 1
+            tag = f"D{next_tag_num}"
+            used_labels_cf.add(tag.casefold())
+            next_tag_num += 1
+
             raw_lbls = hdr_labels.get(key, set())
             nonempty_lbls = {lbl for lbl in raw_lbls if lbl}
             single_lbl = next(iter(nonempty_lbls)) if len(nonempty_lbls) == 1 else ""
             all_same_lbl = len(raw_lbls) == 1 and bool(single_lbl)
-            disp_header = hdr_first_disp[key]
             shared_meta_by_key[key] = (tag, all_same_lbl)
-            if all_same_lbl and not _normalize_header_key(disp_header).startswith(
-                _normalize_header_key(single_lbl)
-            ):
-                header_entries.append(f"[{tag}] {single_lbl}: {disp_header}")
+            if all_same_lbl and not key.startswith(single_lbl):
+                header_entries.append(f"[{tag}] {single_lbl}: {key}")
             else:
-                header_entries.append(f"[{tag}] {disp_header}")
+                header_entries.append(f"[{tag}] {key}")
 
     parts: list[str] = []
     rubric_txt = str(rubric).strip() if rubric is not None else ""
@@ -1429,11 +1466,22 @@ def score_next_token_logprobs_mlx(
     return results
 
 
+def _is_log_space_array(arr: np.ndarray) -> bool:
+    """Detect log-space scores while tolerating IEEE-754 probability boundary drift."""
+    has_inf = bool(np.any(np.isinf(arr)))
+    finite_vals = arr[np.isfinite(arr)]
+    return has_inf or bool(
+        np.any(finite_vals < -_PROB_BOUNDARY_EPS)
+        or np.any(finite_vals > 1.0 + _PROB_BOUNDARY_EPS)
+    )
+
+
 def _normalize_choice_probs(
-    raw_probs: Sequence[float],
+    raw_probs: Sequence[float] | np.ndarray,
     k: int,
     *,
     raw_logits: bool = False,
+    _force_mode: Literal["log", "prob"] | None = None,
 ) -> list[float]:
     if k <= 0:
         return []
@@ -1448,12 +1496,12 @@ def _normalize_choice_probs(
 
     finite_mask = np.isfinite(arr)
     finite_vals = arr[finite_mask]
-    has_neg_inf = bool(np.any(np.isinf(arr) & (arr < 0.0)))
-    # Treat negative values (logprobs/logits), -inf masks, or >1.0 scores as log-space
-    # logits so negative log-probabilities are never silently clamped to 0.0.
-    is_log_space = bool(raw_logits) or has_neg_inf or bool(
-        np.any(finite_vals < 0.0) or np.any(finite_vals > 1.0)
-    )
+    # Treat negative values (logprobs/logits), -inf masks, or >1.0 scores beyond IEEE-754
+    # boundary tolerance as log-space logits so negative log-probs are never clamped to 0.0.
+    if _force_mode is not None:
+        is_log_space = _force_mode == "log"
+    else:
+        is_log_space = bool(raw_logits) or _is_log_space_array(arr)
     if is_log_space:
         if not np.any(finite_mask):
             return [1.0 / float(k)] * k
@@ -1465,7 +1513,7 @@ def _normalize_choice_probs(
             return [1.0 / float(k)] * k
         return [float(x / total) for x in exps.tolist()]
 
-    clean = np.where(finite_mask & (arr >= 0.0), arr, 0.0)
+    clean = np.where(finite_mask, np.clip(arr, 0.0, 1.0), 0.0)
     total = float(np.sum(clean))
     if not math.isfinite(total) or total <= 0.0:
         return [1.0 / float(k)] * k
@@ -1537,10 +1585,11 @@ def _normalize_choice_probs_with_temperature(
     *,
     raw_logits: bool = False,
     temperature: float = 1.0,
+    _force_mode: Literal["log", "prob"] | None = None,
 ) -> list[float]:
     temp = _validate_positive_finite_float("temperature", temperature)
     if temp == 1.0:
-        return _normalize_choice_probs(raw_probs, k, raw_logits=raw_logits)
+        return _normalize_choice_probs(raw_probs, k, raw_logits=raw_logits, _force_mode=_force_mode)
     if k <= 0:
         return []
     arr = np.asarray(raw_probs, dtype=np.float64)
@@ -1554,10 +1603,10 @@ def _normalize_choice_probs_with_temperature(
 
     finite_mask = np.isfinite(arr)
     finite_vals = arr[finite_mask]
-    has_neg_inf = bool(np.any(np.isinf(arr) & (arr < 0.0)))
-    is_log_space = bool(raw_logits) or has_neg_inf or bool(
-        np.any(finite_vals < 0.0) or np.any(finite_vals > 1.0)
-    )
+    if _force_mode is not None:
+        is_log_space = _force_mode == "log"
+    else:
+        is_log_space = bool(raw_logits) or _is_log_space_array(arr)
     if is_log_space:
         if not np.any(finite_mask):
             return [1.0 / float(k)] * k
@@ -1570,7 +1619,9 @@ def _normalize_choice_probs_with_temperature(
             return [1.0 / float(k)] * k
         return [float(x / total) for x in exps.tolist()]
 
-    base_p = np.asarray(_normalize_choice_probs(arr, k, raw_logits=False), dtype=np.float64)
+    base_p = np.asarray(
+        _normalize_choice_probs(arr, k, raw_logits=False, _force_mode="prob"), dtype=np.float64
+    )
     pos_mask = base_p > 0.0
     if not np.any(pos_mask):
         return [1.0 / float(k)] * k
@@ -1583,6 +1634,22 @@ def _normalize_choice_probs_with_temperature(
     if not math.isfinite(total) or total <= 0.0:
         return [1.0 / float(k)] * k
     return [float(x / total) for x in exps.tolist()]
+
+
+def _empty_candidates_none_abstention(
+    abstain_none_tau: float | None,
+) -> GenRMNoGoldAbstention:
+    """Return canonical empty-candidate abstention (certain None regardless of Platt offset)."""
+    empty_log_odds = math.log((1.0 - 1e-12) / 1e-12)
+    abstain = abstain_none_tau is not None
+    return GenRMNoGoldAbstention(
+        none_prob=1.0,
+        none_vs_top1_prob=1.0,
+        none_log_odds=empty_log_odds,
+        top1_vs_none_margin=-1.0,
+        abstain=abstain,
+        abstain_reason="high_none_prob" if abstain else None,
+    )
 
 
 def _finalize_none_abstention(
@@ -1602,7 +1669,13 @@ def _finalize_none_abstention(
         cal_log_odds = raw_log_odds
         cal_none_prob = p_none_clean
     else:
-        cal_log_odds = platt_a * raw_log_odds + platt_b
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            raw_cal = np.float64(platt_a) * np.float64(raw_log_odds) + np.float64(platt_b)
+        raw_cal_f = float(raw_cal)
+        if math.isnan(raw_cal_f):
+            cal_log_odds = 0.0
+        else:
+            cal_log_odds = float(max(-_MAX_ABS_LOG_ODDS, min(_MAX_ABS_LOG_ODDS, raw_cal_f)))
         cal_none_prob = _stable_sigmoid(cal_log_odds)
 
     pair_sum = p_none_clean + p_top1_clean
@@ -1642,19 +1715,23 @@ def compute_choice_none_abstention(
     """Compute calibrated 1-pass ``P(None)`` No-Gold abstention from a choice distribution.
 
     Implements ``fs-e6tn`` / Dead End #22 logit-probe abstention using the built-in null-anchor
-    option (``include_none=True``) from either a :class:`GenRMChoiceRerankResult`, normalized
-    ``(K+1)`` probabilities, or raw group logits/logsumexps. Supports optional multiclass
-    temperature scaling, Platt log-odds calibration ``sigmoid(platt_a * logit(P_none) + platt_b)``,
-    and exact two-order averaging when ``reverse_choice_values`` is supplied.
+    option (``include_none=True``) from either a :class:`GenRMChoiceRerankResult` (strict
+    probability mode), normalized ``(K+1)`` probabilities, or raw group logits/logsumexps.
+    Supports optional multiclass temperature scaling, Platt log-odds calibration
+    ``sigmoid(platt_a * logit(P_none) + platt_b)`` (applied to ``none_prob`` / ``none_log_odds``,
+    while ``none_vs_top1_prob`` and ``top1_vs_none_margin`` reflect the temperature-scaled choice
+    simplex), and exact two-order averaging with joint log/prob mode resolution when
+    ``reverse_choice_values`` is supplied.
 
     Raises ``ValueError`` (fail-closed) when no null-anchor option is present (``none_index is None``
-    or ``GenRMChoiceRerankResult.none_prob is None``) or calibration parameters are invalid.
+    or ``GenRMChoiceRerankResult.none_prob is None``) or calibration/input values are invalid.
     """
     eff_temp = _validate_positive_finite_float("temperature", temperature)
     eff_platt_a = _validate_finite_float("platt_a", platt_a)
     eff_platt_b = _validate_finite_float("platt_b", platt_b)
     eff_tau = _validate_probability_threshold("abstain_none_tau", abstain_none_tau)
 
+    strict_prob_mode = False
     if isinstance(choice_values, GenRMChoiceRerankResult):
         if none_index != -1:
             raise ValueError(
@@ -1674,18 +1751,32 @@ def compute_choice_none_abstention(
                 "call rerank_passages_choice with include_none=True)"
             )
         none_val = float(choice_values.none_prob)
-        if not math.isfinite(none_val):
-            raise ValueError(f"GenRMChoiceRerankResult.none_prob must be finite, got {none_val!r}")
-        if not choice_values.scores:
-            return _finalize_none_abstention(
-                none_val,
-                0.0,
-                platt_a=eff_platt_a,
-                platt_b=eff_platt_b,
-                abstain_none_tau=eff_tau,
+        if (
+            not math.isfinite(none_val)
+            or none_val < -_PROB_BOUNDARY_EPS
+            or none_val > 1.0 + _PROB_BOUNDARY_EPS
+        ):
+            raise ValueError(
+                f"GenRMChoiceRerankResult.none_prob must be a finite probability in [0.0, 1.0], got {none_val!r}"
             )
-        choice_values = [*choice_values.scores, none_val]
+        if not choice_values.scores:
+            return _empty_candidates_none_abstention(eff_tau)
+        clamped_vals: list[float] = []
+        for idx_s, raw_s in enumerate(choice_values.scores):
+            s_val = float(raw_s)
+            if (
+                not math.isfinite(s_val)
+                or s_val < -_PROB_BOUNDARY_EPS
+                or s_val > 1.0 + _PROB_BOUNDARY_EPS
+            ):
+                raise ValueError(
+                    f"GenRMChoiceRerankResult.scores[{idx_s}] must be a finite probability in [0.0, 1.0], got {raw_s!r}"
+                )
+            clamped_vals.append(min(1.0, max(0.0, s_val)))
+        clamped_vals.append(min(1.0, max(0.0, none_val)))
+        choice_values = clamped_vals
         none_index = -1
+        strict_prob_mode = True
 
     if none_index is None:
         raise ValueError(
@@ -1706,12 +1797,7 @@ def compute_choice_none_abstention(
     if idx_none < 0 or idx_none >= m:
         raise ValueError(f"none_index={none_index} out of bounds for {m} choice options")
 
-    fwd_probs = _normalize_choice_probs_with_temperature(
-        arr, m, raw_logits=raw_logits, temperature=eff_temp
-    )
-    p_none_fwd = float(fwd_probs[idx_none])
-    cand_fwd = [float(p) for i, p in enumerate(fwd_probs) if i != idx_none]
-
+    rev_arr: np.ndarray | None = None
     if reverse_choice_values is not None:
         if isinstance(reverse_choice_values, (str, bytes)):
             raise ValueError("reverse_choice_values must be a 1D sequence matching choice_values")
@@ -1720,8 +1806,27 @@ def compute_choice_none_abstention(
             raise ValueError(
                 f"reverse_choice_values must have shape ({m},), got {rev_arr.shape}"
             )
+
+    if strict_prob_mode:
+        joint_mode: Literal["log", "prob"] = "prob"
+    elif raw_logits:
+        joint_mode = "log"
+    elif rev_arr is not None:
+        joint_mode = (
+            "log" if (_is_log_space_array(arr) or _is_log_space_array(rev_arr)) else "prob"
+        )
+    else:
+        joint_mode = "log" if _is_log_space_array(arr) else "prob"
+
+    fwd_probs = _normalize_choice_probs_with_temperature(
+        arr, m, raw_logits=raw_logits, temperature=eff_temp, _force_mode=joint_mode
+    )
+    p_none_fwd = float(fwd_probs[idx_none])
+    cand_fwd = [float(p) for i, p in enumerate(fwd_probs) if i != idx_none]
+
+    if rev_arr is not None:
         rev_probs = _normalize_choice_probs_with_temperature(
-            rev_arr, m, raw_logits=raw_logits, temperature=eff_temp
+            rev_arr, m, raw_logits=raw_logits, temperature=eff_temp, _force_mode=joint_mode
         )
         p_none_rev = float(rev_probs[idx_none])
         cand_rev_unflipped = [float(p) for i, p in enumerate(rev_probs) if i != idx_none]
@@ -2419,7 +2524,7 @@ class GenRMScorer:
         """
         if batch_size is not None and (isinstance(batch_size, bool) or int(batch_size) <= 0):
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")
-        _validate_non_bool_int("max_query_chars", max_query_chars)
+        _validate_non_bool_int("max_query_chars", max_query_chars, min_value=0)
         _resolve_choice_char_budgets(max_cand_chars, passage_budget)
         eff_abstain_tau = _validate_probability_threshold("abstain_none_tau", abstain_none_tau)
         if eff_abstain_tau is not None and not include_none:
@@ -2452,17 +2557,16 @@ class GenRMScorer:
                 )
             if k == 0:
                 if include_none:
-                    empty_log_odds = math.log((1.0 - 1e-12) / 1e-12)
-                    empty_abstain = eff_abstain_tau is not None
+                    abst_empty = _empty_candidates_none_abstention(eff_abstain_tau)
                     results[qi] = GenRMChoiceRerankResult(
                         scores=[],
                         ranked_indices=[],
                         none_prob=1.0,
                         fwd_rev_top1_agree=True if two_order else None,
-                        abstain=empty_abstain,
-                        abstain_reason="high_none_prob" if empty_abstain else None,
-                        calibrated_none_prob=1.0,
-                        none_log_odds=empty_log_odds,
+                        abstain=abst_empty.abstain,
+                        abstain_reason=abst_empty.abstain_reason,
+                        calibrated_none_prob=abst_empty.none_prob,
+                        none_log_odds=abst_empty.none_log_odds,
                     )
                 else:
                     results[qi] = GenRMChoiceRerankResult(

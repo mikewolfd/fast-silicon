@@ -9,12 +9,14 @@ from typing import Any
 import numpy as np
 import pytest
 
+import fast_decision_models
 from fast_decision_models.genrm import (
     DEFAULT_RERANK_CHOICE_MAX_CAND_CHARS,
     GenRMChoiceRerankResult,
     GenRMNoGoldAbstention,
     GenRMScorer,
     _format_rerank_candidate_text,
+    _normalize_choice_probs,
     compute_choice_none_abstention,
     format_rerank_choice_prompt,
     truncate_balanced,
@@ -67,6 +69,9 @@ def _make_legalbench_chunk(
 def test_legalbench_shared_doc_header_dedup_zero_truncation_and_char_reduction() -> None:
     """LegalBench top-8 from 2 docs: 100% passage survival, 1x shared header emit, prompt char reduction."""
     assert DEFAULT_RERANK_CHOICE_MAX_CAND_CHARS == 1200
+    assert fast_decision_models.DEFAULT_RERANK_CHOICE_MAX_CAND_CHARS is DEFAULT_RERANK_CHOICE_MAX_CAND_CHARS
+    assert fast_decision_models.GenRMNoGoldAbstention is GenRMNoGoldAbstention
+    assert fast_decision_models.compute_choice_none_abstention is compute_choice_none_abstention
 
     doc_a = "contractnli/SupplementOne-NDA.txt"
     doc_b = "contractnli/Mutual_Services_NDA_v2.txt"
@@ -123,7 +128,7 @@ def test_legalbench_shared_doc_header_dedup_zero_truncation_and_char_reduction()
         block = _extract_option_block(prompt_dedup, lbl)
         assert c["text"] in block, f"Option {lbl} lost passage chars"
         assert "Header:" not in block
-        expected_doc_tag = "Document: D1" if i < 5 else "Document: D2"
+        expected_doc_tag = "Document Ref: [D1]" if i < 5 else "Document Ref: [D2]"
         assert block.startswith(expected_doc_tag + "\n")
     assert gold_clause in _extract_option_block(prompt_dedup, "D")
 
@@ -191,7 +196,7 @@ def test_graceful_fallback_distinct_docs_no_headers_and_mixed_shared_singleton()
     assert "[Document Headers]" in p_mixed
     hdr_blk = p_mixed.split("[Document Headers]\n", 1)[1].split("\n[/Document Headers]", 1)[0]
     assert "[D1]" in hdr_blk and "[D2]" not in hdr_blk
-    assert _extract_option_block(p_mixed, "A").startswith("Document: D1\n")
+    assert _extract_option_block(p_mixed, "A").startswith("Document Ref: [D1]\n")
     assert _extract_option_block(p_mixed, "D").startswith("Document: docB.txt\nHeader: docB.txt — SINGLETON BETA HEADER\n")
 
     # Case D: Shared header across DIFFERENT labels preserves both distinct labels while deduping header once.
@@ -201,8 +206,8 @@ def test_graceful_fallback_distinct_docs_no_headers_and_mixed_shared_singleton()
     ]
     p_diff_lbl = format_rerank_choice_prompt(query, diff_lbl_same_hdr)
     assert p_diff_lbl.count("MASTER SUPPLY AGREEMENT BOILERPLATE HEADER") == 1
-    assert "Document: Exhibit A (Header: D1)" in _extract_option_block(p_diff_lbl, "A")
-    assert "Document: Exhibit B (Header: D1)" in _extract_option_block(p_diff_lbl, "B")
+    assert "Document: Exhibit A (Header Ref: [D1])" in _extract_option_block(p_diff_lbl, "A")
+    assert "Document: Exhibit B (Header Ref: [D1])" in _extract_option_block(p_diff_lbl, "B")
 
     # Case E: Same label with DIFFERENT section headers must NOT falsely collapse headers.
     same_lbl_diff_hdr = [
@@ -281,15 +286,47 @@ def test_prev_next_shedding_strictly_before_passage_truncation_and_budget_overri
     assert "Before: " in _extract_option_block(p_unlim, "A")
     assert "After: " in _extract_option_block(p_unlim, "A")
 
-    # 8. Invalid non-int / bool / negative budget values raise ValueError.
+    # 8. Invalid non-int / bool / negative / zero-passage budget values raise ValueError everywhere.
+    for bad_cand in (-1, -100, True):
+        with pytest.raises(ValueError, match="max_cand_chars"):
+            format_rerank_choice_prompt("q", ["a", "b"], max_cand_chars=bad_cand)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_cand_chars"):
+            _format_rerank_candidate_text("a", max_cand_chars=bad_cand)  # type: ignore[arg-type]
+    for bad_q in (-1, -50, False):
+        with pytest.raises(ValueError, match="max_query_chars"):
+            format_rerank_choice_prompt("q", ["a", "b"], max_query_chars=bad_q)  # type: ignore[arg-type]
+    for bad_pb in (0, -10, True):
+        with pytest.raises(ValueError, match="passage_budget"):
+            format_rerank_choice_prompt("q", ["a", "b"], passage_budget=bad_pb)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="passage_budget"):
+            _format_rerank_candidate_text("a", max_cand_chars=1200, passage_budget=bad_pb)  # type: ignore[arg-type]
+    scorer_val = GenRMScorer(logit_scorer=lambda *_a: [[0.5, 0.5]])
     with pytest.raises(ValueError, match="max_cand_chars"):
-        format_rerank_choice_prompt("q", ["a", "b"], max_cand_chars=True)  # type: ignore[arg-type]
+        scorer_val.rerank_passages_choice([], [], max_cand_chars=-5)
     with pytest.raises(ValueError, match="max_query_chars"):
-        format_rerank_choice_prompt("q", ["a", "b"], max_query_chars=False)  # type: ignore[arg-type]
+        scorer_val.rerank_passages_choice([], [], max_query_chars=-5)
     with pytest.raises(ValueError, match="passage_budget"):
-        format_rerank_choice_prompt("q", ["a", "b"], passage_budget=-10)
-    with pytest.raises(ValueError, match="passage_budget"):
-        format_rerank_choice_prompt("q", ["a", "b"], passage_budget=True)  # type: ignore[arg-type]
+        scorer_val.rerank_passages_choice([], [], passage_budget=0)
+
+    # 9. Plain string & mixed string/mapping candidates respect passage_budget and dedup mapping headers cleanly.
+    long_str = "S" * 1400
+    p_str = format_rerank_choice_prompt("q", [long_str, "short str"], max_cand_chars=500)
+    assert "[Document Headers]" not in p_str
+    assert _extract_option_block(p_str, "A") == truncate_balanced(long_str, 500)
+    assert _extract_option_block(p_str, "B") == "short str"
+
+    p_mixed_str = format_rerank_choice_prompt(
+        "q",
+        [
+            "Plain string candidate",
+            {"label": "DocX", "header": "SHARED MIXED HEADER", "text": "Chunk one."},
+            {"label": "DocX", "header": "SHARED MIXED HEADER", "text": "Chunk two."},
+        ],
+    )
+    assert "[Document Headers]" in p_mixed_str
+    assert _extract_option_block(p_mixed_str, "A") == "Plain string candidate"
+    assert _extract_option_block(p_mixed_str, "B") == "Document Ref: [D1]\nChunk one."
+    assert _extract_option_block(p_mixed_str, "C") == "Document Ref: [D1]\nChunk two."
 
 
 def test_uppercase_labels_rubric_prefix_order_and_pointwise_default_preserved() -> None:
@@ -546,8 +583,8 @@ def test_rerank_passages_choice_calibrated_abstain_two_order_and_edge_cases() ->
     # Verify unicode/whitespace-variant header deduped cleanly on Query 2, and missing metadata handled on Query 3!
     p_q2_fwd = captured_prompts[0]
     assert "[Document Headers]\n[D1] Café — NDA: Agreement Title — Café\n[/Document Headers]" in p_q2_fwd
-    assert _extract_option_block(p_q2_fwd, "A") == f"Document: D1\n{dup_passage}"
-    assert _extract_option_block(p_q2_fwd, "B") == f"Document: D1\n{dup_passage}"
+    assert _extract_option_block(p_q2_fwd, "A") == f"Document Ref: [D1]\n{dup_passage}"
+    assert _extract_option_block(p_q2_fwd, "B") == f"Document Ref: [D1]\n{dup_passage}"
     p_q3_fwd = captured_prompts[2]
     assert "[Document Headers]" not in p_q3_fwd
     assert _extract_option_block(p_q3_fwd, "A") == "Primary definition only"
@@ -596,7 +633,7 @@ def test_header_prefix_of_passage_and_whitespace_only_headers() -> None:
     assert "Header:" not in _extract_option_block(p_two, "A")
     assert f"Header: {shared_hdr}" in _extract_option_block(p_two, "B")
 
-    # 3 chunks where 2 need the header -> hoisted once to [Document Headers], all 3 link cleanly to Document: D1!
+    # 3 chunks where 2 need the header -> hoisted once to [Document Headers], all 3 link cleanly to Document Ref: [D1]!
     cands_three = cands_two + [
         {"label": "NDA.txt", "header": shared_hdr, "text": "Survival period is five years after termination."}
     ]
@@ -605,7 +642,7 @@ def test_header_prefix_of_passage_and_whitespace_only_headers() -> None:
     assert f"[D1] NDA.txt: {shared_hdr}" in p_three
     for lbl in ("A", "B", "C"):
         blk = _extract_option_block(p_three, lbl)
-        assert blk.startswith("Document: D1\n")
+        assert blk.startswith("Document Ref: [D1]\n")
         assert "Header:" not in blk
 
     # Long header (>220 chars) differing only in extra whitespace/newlines still deduplicates cleanly!
@@ -619,5 +656,174 @@ def test_header_prefix_of_passage_and_whitespace_only_headers() -> None:
         ],
     )
     assert "[Document Headers]" in p_ws
-    assert _extract_option_block(p_ws, "A").startswith("Document: D1\n")
-    assert _extract_option_block(p_ws, "B").startswith("Document: D1\n")
+    assert _extract_option_block(p_ws, "A").startswith("Document Ref: [D1]\n")
+    assert _extract_option_block(p_ws, "B").startswith("Document Ref: [D1]\n")
+
+
+def test_doc_label_collision_avoidance_label_sanitization_and_neighbor_packing() -> None:
+    """P0 #1 & P2 #8/#9: D1/d1/[D1] collision avoidance, multiline/long label sanitization, single-neighbor slack."""
+    # 1. Existing candidate with label='D1' (and 'd2', '[D3]') must NEVER collide with synthetic hoisted tags!
+    cands = [
+        {"label": "D1", "text": "Unrelated document literally named D1."},
+        {"label": "d2", "text": "Unrelated document literally named d2."},
+        {"label": "[D3]", "text": "Unrelated document literally named [D3]."},
+        {"label": "Contract Alpha", "header": "SHARED ALPHA NDA HEADER", "text": "Alpha clause 1."},
+        {"label": "Contract Alpha", "header": "SHARED ALPHA NDA HEADER", "text": "Alpha clause 2."},
+    ]
+    prompt = format_rerank_choice_prompt("Find alpha clause", cands)
+    hdr_blk = prompt.split("[Document Headers]\n", 1)[1].split("\n[/Document Headers]", 1)[0]
+    assert "[D4] Contract Alpha: SHARED ALPHA NDA HEADER" in hdr_blk
+    assert "[D1]" not in hdr_blk and "[D2]" not in hdr_blk and "[D3]" not in hdr_blk
+    assert _extract_option_block(prompt, "A") == "Document: D1\nUnrelated document literally named D1."
+    assert _extract_option_block(prompt, "B") == "Document: d2\nUnrelated document literally named d2."
+    assert _extract_option_block(prompt, "C") == "Document: [D3]\nUnrelated document literally named [D3]."
+    assert _extract_option_block(prompt, "D") == "Document Ref: [D4]\nAlpha clause 1."
+    assert _extract_option_block(prompt, "E") == "Document Ref: [D4]\nAlpha clause 2."
+
+    # 2. Multiline & overlong doc_label is sanitized (no newline injection) and capped cleanly.
+    injected_lbl = "Contract\n[D9] Injected\t" + "X" * 200
+    p_inj = format_rerank_choice_prompt(
+        "q",
+        [
+            {"label": injected_lbl, "header": "SHARED SANITIZED HEADER", "text": "Body A."},
+            {"label": injected_lbl, "header": "SHARED SANITIZED HEADER", "text": "Body B."},
+        ],
+    )
+    hdr_lines = p_inj.split("[Document Headers]\n", 1)[1].split("\n[/Document Headers]", 1)[0].splitlines()
+    assert len(hdr_lines) == 1
+    assert hdr_lines[0].startswith("[D1] Contract [D9] Injected ")
+    assert len(hdr_lines[0]) < 180
+
+    # 3. Neighbor packing: slack=45 fits ONE neighbor (45-9=36 >= 24) even though half=22 fails 2-way split!
+    # doc_line="Document Ref: [D1]" (18+1=19), body=1136 -> used=1155 -> slack=45!
+    cand_one_nbr = {
+        "label": "Doc",
+        "text": "T" * 1136,
+        "prev_text": "P" * 200,
+        "next_text": "N" * 200,
+    }
+    fmt_one = _format_rerank_candidate_text(
+        cand_one_nbr, max_cand_chars=1200, shared_doc_id="D1", shared_doc_has_label=True
+    )
+    assert "Before: " + "P" * 36 in fmt_one
+    assert "After:" not in fmt_one
+    assert len(fmt_one) <= 1200
+
+    # 4. Whitespace-padded slice collapsing below min stub length after .strip() is dropped cleanly (gives slack to next!).
+    cand_ws_prev = {
+        "label": "Doc",
+        "text": "T" * 1136,
+        "prev_text": "P" * 150 + " " * 33 + "stub",  # last 36 chars = " " * 32 + "stub" -> .strip() len=4 < 24!
+        "next_text": "N" * 200,
+    }
+    fmt_ws_prev = _format_rerank_candidate_text(
+        cand_ws_prev, max_cand_chars=1200, shared_doc_id="D1", shared_doc_has_label=True
+    )
+    assert "Before:" not in fmt_ws_prev
+    assert "After: " + "N" * 37 in fmt_ws_prev
+    assert len(fmt_ws_prev) <= 1200
+
+
+def test_ieee754_drift_joint_two_order_mode_non_vacuous_reversal_and_calibration_edge_cases() -> None:
+    """P0 #2, P1 #4, P1 #7, P2 #8: IEEE drift, joint log/prob mode, non-vacuous reversal, k=0 parity, single-order & temp."""
+    # 1. Non-vacuous two-order reversal check (pure Slot-A position bias):
+    # fwd=[0.7, 0.1, 0.1, 0.1] and rev=[0.7, 0.1, 0.1, 0.1] (same raw vector!).
+    # Un-reversed rev candidates are [0.1, 0.1, 0.7] -> avg=[0.4, 0.1, 0.4], p_top1=0.4, none=0.1!
+    # Without reversed(...), p_top1 would falsely be 0.7 and margin +0.6!
+    pos_bias = compute_choice_none_abstention(
+        [0.7, 0.1, 0.1, 0.1], reverse_choice_values=[0.7, 0.1, 0.1, 0.1], none_index=-1
+    )
+    assert pos_bias.none_prob == pytest.approx(0.1, abs=1e-12)
+    assert pos_bias.top1_vs_none_margin == pytest.approx(0.3, abs=1e-12)
+    assert pos_bias.none_vs_top1_prob == pytest.approx(0.1 / 0.5, abs=1e-12)
+
+    # 2. IEEE-754 boundary drift stays in probability space (NEVER triggers softmax!).
+    assert _normalize_choice_probs([1.0 + 2e-16, 0.0, 0.0], 3) == pytest.approx([1.0, 0.0, 0.0], abs=1e-12)
+    assert _normalize_choice_probs([-1e-16, 0.2, 0.8], 3) == pytest.approx([0.0, 0.2, 0.8], abs=1e-12)
+    drift_hi = compute_choice_none_abstention([1.0 + 2e-16, 0.0, 0.0], temperature=1.0)
+    drift_hi_t = compute_choice_none_abstention([1.0 + 2e-16, 0.0, 0.0], temperature=2.0)
+    drift_lo = compute_choice_none_abstention([-1e-16, 0.2, 0.8], temperature=1.0)
+    drift_lo_t = compute_choice_none_abstention([-1e-16, 0.2, 0.8], temperature=2.0)
+    assert drift_hi.none_prob == pytest.approx(0.0, abs=1e-12)
+    assert drift_hi_t.none_prob == pytest.approx(0.0, abs=1e-12)
+    assert drift_lo.none_prob == pytest.approx(0.8, abs=1e-12)
+    assert drift_lo_t.none_prob == pytest.approx(math.sqrt(0.8) / (math.sqrt(0.2) + math.sqrt(0.8)), abs=1e-12)
+
+    # Strict probability mode on GenRMChoiceRerankResult: tolerates tiny drift, rejects real out-of-range values!
+    res_drift = GenRMChoiceRerankResult(scores=[1.0 + 2e-16, -1e-16], ranked_indices=[0, 1], none_prob=0.0)
+    assert compute_choice_none_abstention(res_drift).none_prob == pytest.approx(0.0, abs=1e-12)
+    with pytest.raises(ValueError, match=r"scores\[0\]"):
+        compute_choice_none_abstention(
+            GenRMChoiceRerankResult(scores=[2.5, 0.1], ranked_indices=[0, 1], none_prob=0.2)
+        )
+    with pytest.raises(ValueError, match="none_prob"):
+        compute_choice_none_abstention(
+            GenRMChoiceRerankResult(scores=[0.4, 0.4], ranked_indices=[0, 1], none_prob=-0.2)
+        )
+    with pytest.raises(ValueError, match="reverse_choice_values"):
+        compute_choice_none_abstention(res_drift, reverse_choice_values=[0.5, 0.5, 0.0])
+
+    # 3. Joint two-order is_log_space resolution: fwd in [0,1] + rev with >1.0 must BOTH use softmax!
+    fwd_in_unit = [0.2, 0.3, 0.5]
+    rev_outside = [1.5, 0.2, 0.1]
+    joint_auto = compute_choice_none_abstention(fwd_in_unit, reverse_choice_values=rev_outside)
+    joint_explicit = compute_choice_none_abstention(
+        fwd_in_unit, reverse_choice_values=rev_outside, raw_logits=True
+    )
+    joint_swapped = compute_choice_none_abstention(rev_outside, reverse_choice_values=fwd_in_unit)
+    assert joint_auto == joint_explicit
+    assert joint_auto == joint_swapped
+
+    # 4. k == 0 Platt round-trip parity between rerank_passages_choice and compute_choice_none_abstention!
+    scorer_1ord = GenRMScorer(logit_scorer=lambda prompts, *_a: [[0.10, 0.30, 0.60] for _ in prompts])
+    r_empty = scorer_1ord.rerank_passages_choice(
+        ["q_empty"], [[]], include_none=True, abstain_none_tau=0.50, none_platt_b=-100.0
+    )[0]
+    rt_empty = compute_choice_none_abstention(r_empty, abstain_none_tau=0.50, platt_b=-100.0)
+    assert rt_empty.none_prob == r_empty.calibrated_none_prob == 1.0
+    assert rt_empty.abstain is r_empty.abstain is True
+    assert rt_empty.abstain_reason == r_empty.abstain_reason == "high_none_prob"
+    assert rt_empty.none_log_odds == pytest.approx(float(r_empty.none_log_odds), abs=1e-12)
+
+    # 5. Single-order (two_order=False) rerank_passages_choice with abstain_none_tau AND none_temperature != 1.0!
+    r_single_flat = scorer_1ord.rerank_passages_choice(
+        ["q1"],
+        [["cand_a", "cand_b"]],
+        include_none=True,
+        two_order=False,
+        abstain_none_tau=0.55,
+        none_temperature=2.0,
+    )[0]
+    expected_t2 = compute_choice_none_abstention([0.10, 0.30, 0.60], temperature=2.0, abstain_none_tau=0.55)
+    assert r_single_flat.fwd_rev_top1_agree is None
+    assert r_single_flat.none_prob == pytest.approx(0.60, abs=1e-12)  # raw simplex preserved!
+    assert sum(r_single_flat.scores) + float(r_single_flat.none_prob) == pytest.approx(1.0, abs=1e-12)
+    assert r_single_flat.calibrated_none_prob == pytest.approx(expected_t2.none_prob, abs=1e-12)
+    assert float(r_single_flat.calibrated_none_prob) < 0.55
+    assert r_single_flat.abstain is False
+    assert r_single_flat.abstain_reason is None
+
+    r_single_sharp = scorer_1ord.rerank_passages_choice(
+        ["q1"],
+        [["cand_a", "cand_b"]],
+        include_none=True,
+        two_order=False,
+        abstain_none_tau=0.55,
+        none_temperature=0.5,
+    )[0]
+    assert float(r_single_sharp.calibrated_none_prob) > 0.70
+    assert r_single_sharp.abstain is True
+    assert r_single_sharp.abstain_reason == "high_none_prob"
+
+    # 6. Extreme finite Platt params keep none_log_odds finite and warning-free.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ext_platt_1 = compute_choice_none_abstention([0.1, 0.1, 0.8], platt_a=1e308, platt_b=0.0)
+        ext_platt_2 = compute_choice_none_abstention([0.1, 0.1, 0.8], platt_a=1e308, platt_b=-1e308)
+        ext_platt_3 = compute_choice_none_abstention([0.1, 0.8, 0.1], platt_a=1e308, platt_b=0.0)
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+    for item in (ext_platt_1, ext_platt_2, ext_platt_3):
+        assert math.isfinite(item.none_log_odds)
+        assert math.isfinite(item.none_prob) and 0.0 <= item.none_prob <= 1.0
+    assert ext_platt_1.none_prob == pytest.approx(1.0, abs=1e-12)
+    assert ext_platt_3.none_prob == pytest.approx(0.0, abs=1e-12)
