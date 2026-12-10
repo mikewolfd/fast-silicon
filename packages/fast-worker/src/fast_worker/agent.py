@@ -586,6 +586,7 @@ class AgentConfig:
     cpu_slots: int | None = None
     ane_slots: int | None = None
     legacy_gpu_lock_path: str | None = "auto"
+    legacy_queue_root: str | Path = legacy_lock.DEFAULT_LEGACY_QUEUE_ROOT
     evict_server_urls: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     has_weights: tuple[str, ...] = ()
@@ -1219,6 +1220,11 @@ class WorkerAgent:
         self._shutdown_requested: bool = False
         self._external_flock_until: float = 0.0
         self._strict_contended_until: float = 0.0
+        self._legacy_ticket_bridge = legacy_lock.LegacyQueueTicketBridge(
+            node_id=self._node_id,
+            queue_root=config.legacy_queue_root,
+        )
+        self._legacy_ticket_handoff_until: float = 0.0
 
         self._cached_quiescence: QuiescenceReport | None = None
         self._cached_quiescence_mono: float = 0.0
@@ -1383,6 +1389,7 @@ class WorkerAgent:
             self._drain_event.set()
             self._run_wakeup_event.set()
             self._state_cv.notify_all()
+        self._legacy_ticket_bridge.clear()
 
         with self._shutdown_lock:
             with self._state_lock:
@@ -1999,6 +2006,103 @@ class WorkerAgent:
     # 2s Burden Heartbeat Loop
     # -----------------------------------------------------------------------
 
+    def _sync_legacy_queue_ticket(
+        self,
+        *,
+        assessment: BurdenAssessment,
+        snap: dict[str, Any],
+        external_flock: bool,
+    ) -> None:
+        """Cooperate with legacy ``fast_shared.gpu_queue`` SJF ticket handoff (fs-5fq9)."""
+        lock_path = snap.get("lock_path")
+        if (
+            not lock_path
+            or snap.get("self_holds_lock")
+            or snap.get("draining")
+            or self._shutdown_requested
+            or assessment.burden_state in ("draining", "pressured")
+        ):
+            self._legacy_ticket_handoff_until = 0.0
+            self._legacy_ticket_bridge.clear()
+            return
+
+        now_mono = time.monotonic()
+        if not external_flock:
+            # Keep bridge ticket briefly (<= 2.0s) after flock release so legacy SJF waiters
+            # stay yielded while _claim_loop acquires the lock; auto-clear after grace to prevent
+            # any mutual livelock if fast-worker cannot claim.
+            if self._legacy_ticket_bridge.active and now_mono < self._legacy_ticket_handoff_until:
+                with self._state_lock:
+                    self._state_cv.notify_all()
+                return
+            self._legacy_ticket_handoff_until = 0.0
+            self._legacy_ticket_bridge.clear()
+            return
+
+        if not legacy_lock.has_legacy_queue_tickets(
+            lock_path,
+            queue_root=self._config.legacy_queue_root,
+            ignore_ticket_id=self._legacy_ticket_bridge.ticket_id,
+        ):
+            self._legacy_ticket_handoff_until = 0.0
+            self._legacy_ticket_bridge.clear()
+            return
+
+        status_fn = getattr(self._client, "status", None)
+        if not callable(status_fn):
+            return
+        try:
+            st = status_fn(
+                include_why=False,
+                include_terminal=False,
+                queue="gpu",
+                limit=50,
+            )
+        except Exception:
+            return
+
+        now_ts = time.time()
+        candidates: list[tuple[tuple[int, int, float, float, str], JobRecord]] = []
+        for job in getattr(st, "jobs", ()) or ():
+            if getattr(job, "state", None) != JobState.QUEUED:
+                continue
+            req = getattr(job, "require", None) or {}
+            req_nid = req.get("node_id") or req.get("node")
+            if isinstance(req_nid, str) and req_nid != self._node_id:
+                continue
+            if isinstance(req_nid, (list, tuple, set)) and self._node_id not in req_nid:
+                continue
+            waited = max(0.0, now_ts - float(job.enqueued_at))
+            max_wait = float(getattr(job, "max_wait_sec", 1800.0) or 1800.0)
+            promoted = max_wait > 0.0 and waited >= max_wait
+            eff_prio = 0 if (int(job.priority) >= 1 and promoted) else int(job.priority)
+            est = max(1.0, float(getattr(job, "est_sec", 60.0) or 60.0))
+            aged_est = est / (1.0 + waited / 600.0)
+            sort_key = (
+                eff_prio,
+                0 if promoted else 1,
+                float(job.enqueued_at) if promoted else aged_est,
+                float(job.enqueued_at),
+                str(job.job_id),
+            )
+            candidates.append((sort_key, job))
+
+        if not candidates:
+            self._legacy_ticket_handoff_until = 0.0
+            self._legacy_ticket_bridge.clear()
+            return
+
+        candidates.sort(key=lambda item: item[0])
+        top = candidates[0][1]
+        self._legacy_ticket_bridge.upsert(
+            lock_path,
+            est_sec=float(top.est_sec),
+            enqueued_at=float(top.enqueued_at),
+            priority=int(top.priority),
+            label=f"fast-worker:{top.label or top.job_id}",
+        )
+        self._legacy_ticket_handoff_until = now_mono + 2.0
+
     def _burden_loop(self) -> None:
         consecutive_failures = 0
         last_warn_mono: float | None = None
@@ -2007,9 +2111,14 @@ class WorkerAgent:
             if self._stop_event.is_set():
                 break
             try:
-                _, telemetry = self._sample_and_assess_burden(
+                assessment, telemetry = self._sample_and_assess_burden(
                     force_quiescence_scan=True,
                     allow_flock_holder_probe=True,
+                )
+                self._sync_legacy_queue_ticket(
+                    assessment=assessment,
+                    snap=self._snapshot_managed_state(),
+                    external_flock=bool(telemetry.external_flock_held),
                 )
                 # PGID fork-straggler guard: re-apply demotion to newly forked grandchildren.
                 self._sync_soft_demotion(reapply_for_stragglers=True)

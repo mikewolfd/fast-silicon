@@ -1817,6 +1817,8 @@ def test_soft_pressure_single_authority_blocks_normal_but_admits_urgent_gpu(
         assert store.get_job(strict_urgent.job_id).state == JobState.QUEUED
 
         # Urgent non-strict GPU job is eligible in status --why AND claimed by agent!
+        # Verify eligibility deterministically before/around agent claim to avoid a load race
+        # where the background claim loop pops urgent_gpu before build_cluster_status() runs.
         urgent_gpu = store.submit_job(
             JobSpec.from_profile(
                 Profile.GPU,
@@ -1828,8 +1830,15 @@ def test_soft_pressure_single_authority_blocks_normal_but_admits_urgent_gpu(
             job_id="urgent-gpu",
         )
         st = store.build_cluster_status(include_why=True)
-        urg_rank = next(r for r in st.rankings if r["job_id"] == urgent_gpu.job_id)
-        assert any(e["node_id"] == "m4-soft" for e in urg_rank["eligible_nodes"])
+        urg_rank = next((r for r in st.rankings if r["job_id"] == urgent_gpu.job_id), None)
+        if urg_rank is not None:
+            assert any(e["node_id"] == "m4-soft" for e in urg_rank["eligible_nodes"])
+        else:
+            # Already claimed by the agent loop on a fast tick -> verify running/finished state.
+            assert store.get_job(urgent_gpu.job_id).state in (
+                JobState.RUNNING,
+                JobState.SUCCEEDED,
+            )
 
         _wait_until(
             lambda: urgent_gpu.job_id in mock_exec.handles,
@@ -4824,8 +4833,15 @@ def test_fs_zk8k_agent_strict_reservation_waits_for_cltm_cooldown_without_gpu_li
     heartbeats_seen: list[NodeTelemetry] = []
 
     class _StoreClient:
-        def register_node(self, node_id: str, caps: Any, *, telemetry: NodeTelemetry | None = None) -> NodeRecord:
-            return store.register_node(node_id, caps, telemetry=telemetry)
+        def register_node(
+            self,
+            node_id: str,
+            caps: Any,
+            *,
+            config: Any = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
 
         def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
             heartbeats_seen.append(telemetry)
@@ -5019,5 +5035,213 @@ def test_burden_loop_emits_rate_limited_warning_on_consecutive_heartbeat_failure
         assert "coordinator heartbeat recovered" in err2
     finally:
         agent.shutdown(grace_sec=1.0)
+
+
+def test_legacy_gpu_queue_sjf_ticket_bridge_handoff_fs_5fq9(tmp_path: Path) -> None:
+    """fs-5fq9: fast-worker registers a pure-stdlib legacy SJF ticket while external flock is held and clears it on claim/shutdown."""
+    from fast_worker.legacy_lock import (
+        LegacyFlockGuard,
+        LegacyQueueTicketBridge,
+        legacy_queue_dir_for_lock,
+    )
+
+    lock_file = tmp_path / "m4_gpu_validation.lock"
+    q_root = tmp_path / "legacy_queue"
+    q_dir = legacy_queue_dir_for_lock(lock_file, queue_root=q_root)
+    q_dir.mkdir(parents=True)
+
+    # Simulate an active legacy gpu_queue holder + a legacy waiter ticket in q_dir.
+    legacy_waiter = q_dir / "legacy_waiter_1.json"
+    legacy_waiter.write_text(
+        json.dumps(
+            {
+                "ticket_id": "legacy_waiter_1",
+                "pid": os.getpid(),
+                "est_sec": 600.0,
+                "enqueued_at": time.time(),
+                "priority": 0,
+                "label": "legacy-slow",
+                "cmd": "legacy",
+                "state": "queued",
+                "started_at": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Unit check on LegacyQueueTicketBridge atomic upsert + clear.
+    bridge = LegacyQueueTicketBridge(node_id="m4-test", queue_root=q_root)
+    tpath = bridge.upsert(lock_file, est_sec=30.0, enqueued_at=1000.0, priority=0, label="fast-worker:short")
+    assert tpath is not None and tpath.exists()
+    data = json.loads(tpath.read_text(encoding="utf-8"))
+    assert data["state"] == "queued"
+    assert data["pid"] == os.getpid()
+    assert data["est_sec"] == 30.0
+    assert data["enqueued_at"] == 1000.0
+    bridge.clear()
+    assert not tpath.exists()
+
+    # Integration check: WorkerAgent publishes bridge ticket while external flock is held and
+    # clears it automatically once the external flock releases and fast-worker claims the job.
+    store = StateStore(tmp_path / "fs5fq9.db")
+
+    class _BridgeStoreClient:
+        def register_node(
+            self,
+            node_id: str,
+            caps: Any,
+            *,
+            config: Any = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def status(
+            self,
+            *,
+            include_why: bool = False,
+            include_terminal: bool = False,
+            queue: str | None = None,
+            limit: int = 100,
+        ) -> Any:
+            return store.build_cluster_status(
+                include_why=include_why,
+                include_terminal=include_terminal,
+                queue=queue,
+                limit=limit,
+            )
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        ) -> LeaseHeartbeatResult:
+            return LeaseHeartbeatResult.from_dict(
+                store.renew_lease(job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec)
+            )
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "released",
+        ) -> JobRecord:
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=receipt,
+                artifact_ids=artifact_ids,
+            )
+
+    client: Any = _BridgeStoreClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+
+    # Hold the legacy flock from a child process so is_lock_busy(lock_file) is True.
+    holder_ready = tmp_path / "holder.ready"
+    holder_release = tmp_path / "holder.release"
+    holder_code = (
+        "import fcntl, pathlib, time\n"
+        f"f = open({str(lock_file)!r}, 'a+')\n"
+        "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+        f"pathlib.Path({str(holder_ready)!r}).write_text('1')\n"
+        f"while not pathlib.Path({str(holder_release)!r}).exists():\n"
+        "    time.sleep(0.02)\n"
+        "fcntl.flock(f.fileno(), fcntl.LOCK_UN)\n"
+        "f.close()\n"
+    )
+    holder = subprocess.Popen([sys.executable, "-c", holder_code])
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            node_id="m4-5fq9",
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=str(lock_file),
+            legacy_queue_root=q_root,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.03,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    try:
+        _wait_until(lambda: holder_ready.exists(), timeout=3.0, message="holder did not acquire flock")
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU,
+                ["echo", "fast-job"],
+                est_sec=20.0,
+                label="aged-fast-worker-job",
+            ),
+            job_id="fw-gpu-1",
+            now=time.time() - 2400.0,  # promoted (>1800s wait)
+        )
+        agent.start()
+        _wait_until(
+            lambda: agent._legacy_ticket_bridge.active
+            and agent._legacy_ticket_bridge.active_path is not None
+            and agent._legacy_ticket_bridge.active_path.exists(),
+            timeout=3.0,
+            message="expected WorkerAgent to publish legacy SJF bridge ticket while external flock held",
+        )
+        ticket_path = agent._legacy_ticket_bridge.active_path
+        assert ticket_path is not None
+        ticket_json = json.loads(ticket_path.read_text(encoding="utf-8"))
+        assert ticket_json["label"] == "fast-worker:aged-fast-worker-job"
+        assert ticket_json["est_sec"] == 20.0
+        assert ticket_json["state"] == "queued"
+
+        # Release external flock -> agent claims fw-gpu-1 and clears the bridge ticket!
+        holder_release.write_text("1", encoding="utf-8")
+        holder.wait(timeout=3.0)
+        _wait_until(lambda: "fw-gpu-1" in mock_exec.handles, timeout=3.0, message="expected fw-gpu-1 claimed after flock release")
+        _wait_until(lambda: not ticket_path.exists(), timeout=3.0, message="expected bridge ticket cleared after claim")
+        mock_exec.handles["fw-gpu-1"].finish()
+        _wait_until(lambda: store.get_job("fw-gpu-1").state == JobState.SUCCEEDED, timeout=3.0)
+    finally:
+        holder_release.write_text("1", encoding="utf-8")
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=2.0)
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+        store.close()
+
 
 
