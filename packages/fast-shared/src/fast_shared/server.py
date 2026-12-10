@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 import ctypes
@@ -11,11 +12,14 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
+import os
 from pathlib import Path
 import platform
 import re
+import stat
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 import uuid
@@ -29,6 +33,41 @@ from .hw_check import host_phys_memory_bytes
 from .runtime_lessons import recommended_safe_wired_limit_bytes, resolve_safe_wired_limit_bytes
 
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB decoded per image
+DEFAULT_MAX_TOTAL_IMAGE_BYTES = 24 * 1024 * 1024  # 24 MiB decoded across one request
+DEFAULT_MAX_IMAGES_PER_REQUEST = 16
+DEFAULT_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP decompression-bomb ceiling
+DEFAULT_MAX_SOFT_TOKENS = 280  # Gemma-4 aspect-preserving budget (Row 125/129)
+
+_ALLOWED_IMAGE_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/webp",
+        "image/gif",
+        "image/bmp",
+        "image/tiff",
+    }
+)
+_PIL_ALLOWED_IMAGE_FORMATS: tuple[str, ...] = ("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF")
+_DATA_IMAGE_URI_RE = re.compile(
+    r"^data:(image/[A-Za-z0-9.+-]+)(?:;[A-Za-z0-9._=-]+)*;base64,(.*)$",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_DISALLOWED_REMOTE_SCHEMES: frozenset[str] = frozenset(
+    {
+        "http",
+        "https",
+        "ftp",
+        "ftps",
+        "gopher",
+        "ws",
+        "wss",
+        "javascript",
+        "vbscript",
+    }
+)
 
 _ENGINE_LOCKS_GUARD = threading.Lock()
 _ENGINE_LOCKS_WEAK: weakref.WeakKeyDictionary[Any, threading.Lock] = weakref.WeakKeyDictionary()
@@ -274,7 +313,9 @@ class ManagedHTTPServer:
         addr = self.httpd.server_address
         self.host = str(addr[0])
         self.port = int(addr[1])
+        self._state_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._started = False
         self._closed = False
         self._mlx_cache_limit_mb = mlx_cache_limit_mb
         self._use_wired_limit: bool | None = None if use_wired_limit is None else bool(use_wired_limit)
@@ -332,35 +373,54 @@ class ManagedHTTPServer:
         clear_mlx_arena(256)
 
     def start(self) -> ManagedHTTPServer:
-        if self._thread is None:
-            self._enter_runtime_limits()
-            self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-            self._thread.start()
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("ManagedHTTPServer is already closed")
+            if self._thread is None:
+                self._enter_runtime_limits()
+                thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+                try:
+                    thread.start()
+                except BaseException:
+                    self._exit_runtime_limits()
+                    raise
+                self._thread = thread
+                self._started = True
         return self
 
     def start_background(self) -> None:
         self.start()
 
     def serve_forever(self) -> None:
-        self._enter_runtime_limits()
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("ManagedHTTPServer is already closed")
+            self._enter_runtime_limits()
+            self._started = True
         try:
             self.httpd.serve_forever()
         finally:
-            self._exit_runtime_limits()
+            with self._state_lock:
+                self._exit_runtime_limits()
 
     def stop(self) -> None:
         self.close()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            was_started = self._started
+            thread = self._thread
             self._thread = None
-        self._exit_runtime_limits()
+        if was_started:
+            self.httpd.shutdown()
+        self.httpd.server_close()
+        if thread is not None:
+            thread.join(timeout=5.0)
+        with self._state_lock:
+            self._exit_runtime_limits()
 
     def __enter__(self) -> ManagedHTTPServer:
         self.start()
@@ -1069,7 +1129,415 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
     answer_max_tokens = extract_request_param(req, "answer_max_tokens")
     if answer_max_tokens is not None:
         kw["answer_max_tokens"] = int(answer_max_tokens)
+    max_soft_tokens = extract_request_param(req, "max_soft_tokens")
+    if max_soft_tokens is not None:
+        if isinstance(max_soft_tokens, bool) or not isinstance(max_soft_tokens, int) or int(max_soft_tokens) <= 0:
+            raise ValueError(f"`max_soft_tokens` must be a positive integer, got {max_soft_tokens!r}")
+        kw["max_soft_tokens"] = int(max_soft_tokens)
     return kw
+
+
+def _normalize_allowed_image_roots(
+    allowed_image_roots: Sequence[str | Path] | str | Path | None,
+) -> tuple[Path, ...] | None:
+    """Normalize `allowed_image_roots` safely (handling single `str | Path` without character iteration)."""
+    if allowed_image_roots is None:
+        return None
+    if isinstance(allowed_image_roots, (bytes, bytearray, memoryview)):
+        raise TypeError("`allowed_image_roots` must be a path or sequence of paths, not bytes")
+    if isinstance(allowed_image_roots, (str, Path)):
+        raw_items: Sequence[Any] = (allowed_image_roots,)
+    elif isinstance(allowed_image_roots, Sequence):
+        raw_items = allowed_image_roots
+    else:
+        raise TypeError(
+            f"`allowed_image_roots` must be a path or sequence of paths, got {type(allowed_image_roots).__name__}"
+        )
+    resolved: list[Path] = []
+    for item in raw_items:
+        if isinstance(item, (bytes, bytearray, memoryview)) or not isinstance(item, (str, Path)):
+            raise TypeError(
+                f"`allowed_image_roots` entries must be str or Path, got {type(item).__name__}"
+            )
+        if isinstance(item, str):
+            s = item.strip()
+            if not s or "\x00" in s:
+                raise ValueError("`allowed_image_roots` entries must be non-empty valid paths")
+            p = Path(s)
+        else:
+            if "\x00" in str(item):
+                raise ValueError("`allowed_image_roots` entries must not contain NUL bytes")
+            p = item
+        resolved.append(p.expanduser().resolve())
+    return tuple(resolved)
+
+
+def _decode_image_bytes_bounded(
+    raw_bytes: bytes,
+    *,
+    max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+    max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+) -> Any:
+    """Decode validated image bytes into an EXIF-transposed RGB `PIL.Image` (strictly lazy PIL import)."""
+    if not raw_bytes:
+        raise ValueError("Image payload is empty")
+    if len(raw_bytes) > int(max_image_bytes):
+        raise _PayloadTooLargeError(
+            f"Decoded image ({len(raw_bytes)} bytes) exceeds max_image_bytes ({int(max_image_bytes)} bytes)"
+        )
+    import io
+
+    from PIL import Image as _PILImage, ImageOps as _PILImageOps, UnidentifiedImageError
+
+    from .vision_preprocess import ensure_rgb_white_background
+
+    try:
+        with _PILImage.open(io.BytesIO(raw_bytes), formats=_PIL_ALLOWED_IMAGE_FORMATS) as opened:
+            w, h = opened.size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"Invalid image dimensions: {(w, h)}")
+            if int(max_image_pixels) > 0 and (int(w) * int(h)) > int(max_image_pixels):
+                raise _PayloadTooLargeError(
+                    f"Image pixel count ({w}x{h}={w * h}) exceeds max_image_pixels ({int(max_image_pixels)})"
+                )
+            transposed = _PILImageOps.exif_transpose(opened)
+            rgb = ensure_rgb_white_background(transposed)
+            out = rgb.copy() if rgb is opened else rgb
+            if transposed is not opened and transposed is not rgb:
+                transposed.close()
+            return out
+    except _PayloadTooLargeError:
+        raise
+    except _PILImage.DecompressionBombError as exc:
+        raise _PayloadTooLargeError(f"Image exceeds decompression pixel limit: {exc}") from exc
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+        raise ValueError(f"Invalid or corrupted image payload: {exc}") from exc
+
+
+def _decode_image_url_bounded(
+    raw_url: str,
+    *,
+    allow_local_image_files: bool = False,
+    allowed_image_roots: Sequence[str | Path] | str | Path | None = None,
+    max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+    max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+) -> tuple[Any, int]:
+    """Parse and decode one OpenAI `image_url` string with fail-closed SSRF, traversal, and size guards."""
+    if not isinstance(raw_url, str):
+        raise ValueError("`image_url.url` must be a non-empty string")
+    url = raw_url.strip()
+    if not url:
+        raise ValueError("`image_url.url` must be a non-empty string")
+    if "\x00" in url:
+        raise ValueError("`image_url.url` contains invalid NUL byte")
+    if url.startswith("//"):
+        raise ValueError("Remote scheme-relative `image_url` is disallowed (SSRF protection)")
+
+    lower_url = url.lower()
+    if lower_url.startswith("data:"):
+        m = _DATA_IMAGE_URI_RE.match(url)
+        if m is None:
+            raise ValueError(
+                "Invalid `image_url` data URI; expected `data:image/<type>;base64,<payload>`"
+            )
+        mime = m.group(1).lower()
+        if mime not in _ALLOWED_IMAGE_MIME_TYPES:
+            raise ValueError(f"Unsupported image MIME type {mime!r} in `image_url`")
+        b64_raw = m.group(2)
+        cap_bytes = max(1, int(max_image_bytes))
+        max_b64_chars = ((cap_bytes + 2) // 3) * 4
+        # Bound raw base64 character count before allocating a whitespace-stripped copy or decoding.
+        if len(b64_raw) > max_b64_chars + (max_b64_chars // 32) + 64:
+            raise _PayloadTooLargeError(
+                f"Base64 `image_url` payload exceeds max_image_bytes ({cap_bytes} bytes)"
+            )
+        b64_clean = "".join(b64_raw.split())
+        if not b64_clean:
+            raise ValueError("Empty base64 payload in `image_url` data URI")
+        if len(b64_clean) > max_b64_chars:
+            raise _PayloadTooLargeError(
+                f"Base64 `image_url` payload exceeds max_image_bytes ({cap_bytes} bytes)"
+            )
+        try:
+            raw_bytes = base64.b64decode(b64_clean, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"Malformed base64 payload in `image_url`: {exc}") from exc
+        img = _decode_image_bytes_bounded(
+            raw_bytes,
+            max_image_bytes=cap_bytes,
+            max_image_pixels=max_image_pixels,
+        )
+        return img, len(raw_bytes)
+
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme in _DISALLOWED_REMOTE_SCHEMES or (scheme and scheme != "file"):
+        raise ValueError(
+            f"Remote `image_url` scheme {scheme!r} is disallowed (SSRF protection); "
+            "pass a `data:image/...;base64,...` URI instead"
+        )
+
+    eff_roots = _normalize_allowed_image_roots(allowed_image_roots)
+    if not allow_local_image_files:
+        raise ValueError(
+            "Local file paths in `image_url` are disabled by default; "
+            "pass a `data:image/...;base64,...` URI or explicitly opt in with `allow_local_image_files=True`"
+        )
+    if eff_roots is not None and not eff_roots:
+        raise ValueError("`allowed_image_roots` is empty; no local image paths are permitted")
+
+    if scheme == "file":
+        if parts.netloc:
+            raise ValueError("Remote host in `file://` `image_url` is disallowed")
+        if parts.query or parts.fragment:
+            raise ValueError("Query/fragment components are disallowed in `file://` `image_url`")
+        raw_path_str = unquote(parts.path)
+    else:
+        raw_path_str = url
+
+    if not raw_path_str or "\x00" in raw_path_str:
+        raise ValueError("Invalid local file path in `image_url`")
+    raw_path = Path(raw_path_str)
+    if ".." in raw_path.parts:
+        raise ValueError("Path traversal (`..`) is disallowed in local `image_url`")
+    try:
+        resolved = raw_path.expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Local `image_url` path could not be resolved: {exc}") from exc
+    if eff_roots is not None and not any(resolved.is_relative_to(root) for root in eff_roots):
+        raise ValueError("Local `image_url` path is outside allowed image roots")
+
+    cap_bytes = max(1, int(max_image_bytes))
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(resolved), open_flags)
+    except OSError as exc:
+        raise ValueError(f"Local `image_url` file could not be opened: {exc}") from exc
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"Local `image_url` file could not be inspected: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Local `image_url` path is not a regular file")
+        if st.st_size <= 0:
+            raise ValueError("Local `image_url` file is empty")
+        if st.st_size > cap_bytes:
+            raise _PayloadTooLargeError(
+                f"Local `image_url` file ({st.st_size} bytes) exceeds max_image_bytes ({cap_bytes} bytes)"
+            )
+        fp = os.fdopen(fd, "rb")
+        fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        with fp:
+            raw_bytes = fp.read(cap_bytes + 1)
+    except OSError as exc:
+        raise ValueError(f"Local `image_url` file could not be read: {exc}") from exc
+    if len(raw_bytes) > cap_bytes:
+        raise _PayloadTooLargeError(
+            f"Local `image_url` file exceeds max_image_bytes ({cap_bytes} bytes)"
+        )
+    img = _decode_image_bytes_bounded(
+        raw_bytes,
+        max_image_bytes=cap_bytes,
+        max_image_pixels=max_image_pixels,
+    )
+    return img, len(raw_bytes)
+
+
+def parse_openai_multimodal_messages(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    allow_local_image_files: bool = False,
+    allowed_image_roots: Sequence[str | Path] | str | Path | None = None,
+    max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+    max_total_image_bytes: int = DEFAULT_MAX_TOTAL_IMAGE_BYTES,
+    max_images_per_request: int = DEFAULT_MAX_IMAGES_PER_REQUEST,
+    max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+) -> tuple[list[dict[str, Any]], list[Any] | None]:
+    """Extract & validate OpenAI `image_url` parts while keeping text-only requests zero-overhead.
+
+    When no message contains image content parts, returns `(messages, None)` immediately without
+    copying payloads or importing `PIL`. When image parts are present, normalizes each image part
+    to `{"type": "image"}` (matching `FastGemma4Engine._expand_multimodal_prompt_ids`) and returns
+    the decoded RGB `PIL.Image` objects in exact left-to-right order.
+    """
+    has_image_part = False
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, Mapping) and part.get("type") in ("image_url", "input_image", "image"):
+                    has_image_part = True
+                    break
+            if has_image_part:
+                break
+    if not has_image_part:
+        return (messages if isinstance(messages, list) else list(messages)), None
+
+    norm_messages: list[dict[str, Any]] = []
+    decoded_images: list[Any] = []
+    total_bytes = 0
+    max_imgs = max(1, int(max_images_per_request))
+    max_tot = max(1, int(max_total_image_bytes))
+
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            raise ValueError("Each item in `messages` must be a JSON object")
+        md = dict(msg)
+        content = md.get("content")
+        if isinstance(content, list):
+            new_parts: list[Any] = []
+            for part in content:
+                if not isinstance(part, Mapping):
+                    raise ValueError("Each content part in `messages[*].content` must be a JSON object")
+                ptype = part.get("type")
+                if ptype in ("image_url", "input_image", "image"):
+                    if len(decoded_images) >= max_imgs:
+                        raise ValueError(
+                            f"Too many images in request ({len(decoded_images) + 1} > max_images_per_request={max_imgs})"
+                        )
+                    raw_iu = part.get("image_url")
+                    if raw_iu is None and ptype in ("input_image", "image"):
+                        raw_iu = part.get("url")
+                    if isinstance(raw_iu, Mapping):
+                        raw_url = raw_iu.get("url")
+                    elif isinstance(raw_iu, str):
+                        raw_url = raw_iu
+                    else:
+                        raise ValueError(
+                            f"`{ptype}` content part must specify `image_url` as a string or `{{'url': '...'}}` object"
+                        )
+                    img, n_bytes = _decode_image_url_bounded(
+                        raw_url,  # type: ignore[arg-type]
+                        allow_local_image_files=allow_local_image_files,
+                        allowed_image_roots=allowed_image_roots,
+                        max_image_bytes=max_image_bytes,
+                        max_image_pixels=max_image_pixels,
+                    )
+                    total_bytes += n_bytes
+                    if total_bytes > max_tot:
+                        raise _PayloadTooLargeError(
+                            f"Total decoded image bytes ({total_bytes}) exceeds max_total_image_bytes ({max_tot})"
+                        )
+                    decoded_images.append(img)
+                    new_parts.append({"type": "image"})
+                elif ptype == "text":
+                    txt = part.get("text", "")
+                    if not isinstance(txt, str):
+                        raise ValueError("`text` content part must have string `text`")
+                    text_part = dict(part)
+                    text_part["text"] = txt
+                    new_parts.append(text_part)
+                else:
+                    new_parts.append(dict(part))
+            md["content"] = new_parts
+        norm_messages.append(md)
+
+    return norm_messages, (decoded_images if decoded_images else None)
+
+
+def _filter_supported_kwargs(fn: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Filter `kwargs` to parameters accepted by `fn` (preserving all keys when `**kwargs` exists)."""
+    if fn is None or not callable(fn):
+        return dict(kwargs)
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return dict(kwargs)
+    allowed = {
+        name
+        for name, p in sig.parameters.items()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    filtered = {k: v for k, v in kwargs.items() if k in allowed}
+    if (
+        "thinking_budget_tokens" in kwargs
+        and kwargs["thinking_budget_tokens"] is not None
+        and "thinking_budget_tokens" not in allowed
+        and "reasoning_budget" in allowed
+        and filtered.get("reasoning_budget") is None
+    ):
+        filtered["reasoning_budget"] = kwargs["thinking_budget_tokens"]
+    return filtered
+
+
+def _engine_supports_multimodal(engine: Any) -> bool:
+    """Return True if `engine` exposes `generate_multimodal_batch`, `generate_batch(..., images_list=...)`, or `generate(..., images=...)`."""
+    if callable(getattr(engine, "generate_multimodal_batch", None)):
+        return True
+    if _fn_has_explicit_kwarg(getattr(engine, "generate_batch", None), "images_list"):
+        return True
+    gen_fn = getattr(engine, "generate", None)
+    if callable(gen_fn) and _fn_has_explicit_kwarg(gen_fn, "images"):
+        return True
+    return False
+
+
+def _dispatch_multimodal_engine_batch(
+    engine: Any,
+    prompts: list[Any],
+    images_list: list[list[Any]],
+    kwargs: Mapping[str, Any],
+) -> Any:
+    """Dispatch a homogeneous multimodal batch to `generate_multimodal_batch` with clean fallbacks."""
+    mm_fn = getattr(engine, "generate_multimodal_batch", None)
+    if callable(mm_fn):
+        mm_kw = _filter_supported_kwargs(mm_fn, kwargs)
+        return mm_fn(prompts, images_list, **mm_kw)
+
+    gb_fn = getattr(engine, "generate_batch", None)
+    if callable(gb_fn) and _fn_has_explicit_kwarg(gb_fn, "images_list"):
+        gb_kw = _filter_supported_kwargs(gb_fn, kwargs)
+        return gb_fn(prompts, images_list=images_list, **gb_kw)
+
+    gen_fn = getattr(engine, "generate", None)
+    if callable(gen_fn) and _fn_has_explicit_kwarg(gen_fn, "images"):
+        t0 = time.perf_counter()
+        base_kw = _filter_supported_kwargs(gen_fn, kwargs)
+        base_kw.pop("batch_size", None)
+        base_kw.pop("per_doc_grammars", None)
+        base_seed = base_kw.get("seed")
+        items: list[Any] = []
+        tot_prompt = 0
+        tot_comp = 0
+        valid_json_cnt = 0
+        valid_schema_cnt = 0
+        for idx, (prompt, imgs) in enumerate(zip(prompts, images_list)):
+            item_kw = dict(base_kw)
+            if isinstance(base_seed, int) and not isinstance(base_seed, bool) and len(prompts) > 1:
+                item_kw["seed"] = base_seed + idx
+            it = gen_fn(prompt, images=imgs, **item_kw)
+            items.append(it)
+            tot_prompt += int(getattr(it, "prompt_tokens", 0) or 0)
+            tot_comp += int(getattr(it, "completion_tokens", 0) or 0)
+            if bool(getattr(it, "valid_json", False)):
+                valid_json_cnt += 1
+            if bool(getattr(it, "valid_schema", True)):
+                valid_schema_cnt += 1
+        elapsed = time.perf_counter() - t0
+        stats: dict[str, Any] = {
+            "docs": len(items),
+            "prompt_tokens": tot_prompt,
+            "completion_tokens": tot_comp,
+            "valid_json_count": valid_json_cnt,
+            "valid_schema_count": valid_schema_cnt,
+            "elapsed_sec": elapsed,
+            "multimodal_fallback": True,
+        }
+        return SimpleNamespace(items=items, stats=stats)
+
+    raise ValueError(
+        "This model/engine does not support multimodal image inputs "
+        "(missing `generate_multimodal_batch` or `generate(..., images=...)`)"
+    )
 
 
 _OPENAI_RESPONSE_HEADERS = threading.local()
@@ -1751,9 +2219,21 @@ def _prepare_openai_chat_request(
     *,
     is_stream: bool,
     stream_fn: Any = None,
+    has_images: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Canonicalize OpenAI `tools`, wire optional `session_id`, and prepare prefix pinning context."""
-    target_fn = stream_fn if (is_stream and callable(stream_fn)) else getattr(engine, "generate_batch", None)
+    if has_images:
+        target_fn = (
+            stream_fn
+            if (is_stream and callable(stream_fn) and _fn_has_explicit_kwarg(stream_fn, "images"))
+            else (
+                getattr(engine, "generate_multimodal_batch", None)
+                or getattr(engine, "generate_batch", None)
+                or getattr(engine, "generate", None)
+            )
+        )
+    else:
+        target_fn = stream_fn if (is_stream and callable(stream_fn)) else getattr(engine, "generate_batch", None)
     eff_msgs = msgs
     canon_tools: list[dict[str, Any]] | None = None
 
@@ -1946,6 +2426,7 @@ class _PendingChatRequest:
     prompts: list[Any]
     max_tokens: int
     kwargs: dict[str, Any]
+    images_list: list[list[Any]] | None = None
     done: threading.Event = field(default_factory=threading.Event)
     items: list[Any] | None = None
     stats: dict[str, Any] | None = None
@@ -1955,9 +2436,9 @@ class _PendingChatRequest:
 class ChatMicroBatcher:
     """Leader-follower micro-batcher coalescing concurrent chat/completion requests without background threads.
 
-    Partition compatible requests by exact ``max_tokens`` bucket rather than forcing
-    shorter callers to wait behind or receive excess tokens from longer callers, while
-    serializing ``engine.generate_batch`` calls under a per-engine lock.
+    Partition compatible requests by exact ``max_tokens`` bucket and modality (``chat`` vs
+    ``chat_multimodal``) rather than forcing shorter or text-only callers to stall behind or
+    downgrade multimodal batches, while serializing engine calls under a per-engine lock.
     """
 
     def __init__(
@@ -1995,12 +2476,13 @@ class ChatMicroBatcher:
         enable_thinking: bool = False,
         system_prompt: str | None = None,
         compact: bool | None = None,
+        images_list: list[list[Any]] | None = None,
         **extra_kwargs: Any,
     ) -> _PendingChatRequest:
         eff_seed = 0 if float(temperature) == 0.0 else int(seed)
         clean_extra = {k: v for k, v in extra_kwargs.items() if v is not None}
-        # Partition buckets by `max_tokens` so shorter requests never stall behind
-        # or receive excess generated tokens from longer callers.
+        # Partition buckets by `max_tokens` and modality so shorter or text-only requests never stall
+        # behind or force mixed-batch sequential fallback on multimodal EarlyExit14 rolling prefill.
         key = (
             kind,
             schema_cache_key(json_schema),
@@ -2034,7 +2516,13 @@ class ChatMicroBatcher:
             kwargs["compact"] = bool(compact)
         if system_prompt is not None:
             kwargs["system_prompt"] = system_prompt
-        return _PendingChatRequest(key=key, prompts=prompts, max_tokens=int(max_tokens), kwargs=kwargs)
+        return _PendingChatRequest(
+            key=key,
+            prompts=prompts,
+            max_tokens=int(max_tokens),
+            kwargs=kwargs,
+            images_list=images_list,
+        )
 
     def _enqueue_and_wait(self, entry: _PendingChatRequest) -> tuple[list[Any], dict[str, Any]]:
         leader_token: int | None = None
@@ -2081,11 +2569,13 @@ class ChatMicroBatcher:
         enable_thinking: bool = False,
         system_prompt: str | None = None,
         compact: bool | None = None,
+        images: Sequence[Any] | None = None,
         **extra_kwargs: Any,
     ) -> tuple[Any, dict[str, Any]]:
+        has_images = bool(images)
         entry = self._build_entry(
             [messages],
-            kind="chat",
+            kind="chat_multimodal" if has_images else "chat",
             json_schema=json_schema,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -2098,6 +2588,7 @@ class ChatMicroBatcher:
             enable_thinking=enable_thinking,
             system_prompt=system_prompt,
             compact=compact,
+            images_list=[list(images)] if has_images and images is not None else None,
             **extra_kwargs,
         )
         items, stats = self._enqueue_and_wait(entry)
@@ -2173,19 +2664,36 @@ class ChatMicroBatcher:
             flat_prompts: list[Any] = []
             for req in batch:
                 flat_prompts.extend(req.prompts)
+            is_multimodal = head.images_list is not None
+            flat_images: list[list[Any]] | None = None
+            if is_multimodal:
+                flat_images = []
+                for req in batch:
+                    if req.images_list is not None:
+                        flat_images.extend(req.images_list)
             batch_max_tokens = int(head.max_tokens)
             run_kwargs = dict(head.kwargs)
             run_kwargs["max_tokens"] = batch_max_tokens
 
             try:
                 with self._engine_lock:
-                    res = self.engine.generate_batch(flat_prompts, **run_kwargs)
+                    if is_multimodal and flat_images is not None:
+                        res = _dispatch_multimodal_engine_batch(
+                            self.engine,
+                            flat_prompts,
+                            flat_images,
+                            run_kwargs,
+                        )
+                    else:
+                        res = self.engine.generate_batch(flat_prompts, **run_kwargs)
                     clear_mlx_arena(256)
                 if len(res.items) != len(flat_prompts):
                     raise RuntimeError(f"Expected {len(flat_prompts)} items from generate_batch, got {len(res.items)}")
                 base_stats = dict(getattr(res, "stats", {}) or {})
                 base_stats["coalesced_batch_size"] = len(flat_prompts)
                 base_stats["batch_max_tokens"] = batch_max_tokens
+                if is_multimodal:
+                    base_stats["multimodal_batch"] = True
                 cursor = 0
                 for req in batch:
                     n = len(req.prompts)
@@ -2217,6 +2725,13 @@ class OpenAIChatAdapter:
         prefix_disk_budget_mb: int = 2048,
         prefix_disk_snapshot_codec: str = "auto",
         include_agx_telemetry: bool = True,
+        allow_local_image_files: bool = False,
+        allowed_image_roots: Sequence[str | Path] | str | Path | None = None,
+        max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+        max_total_image_bytes: int = DEFAULT_MAX_TOTAL_IMAGE_BYTES,
+        max_images_per_request: int = DEFAULT_MAX_IMAGES_PER_REQUEST,
+        max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
+        default_max_soft_tokens: int | None = None,
     ) -> None:
         self.engine = engine
         self.model_name = model_name or getattr(engine, "model_name", "fast-chat")
@@ -2225,6 +2740,21 @@ class OpenAIChatAdapter:
         self.default_whitespace_flexible = default_whitespace_flexible
         self._extra_health = extra_health
         self.include_agx_telemetry: bool = bool(include_agx_telemetry)
+        self.allow_local_image_files: bool = bool(allow_local_image_files)
+        self.allowed_image_roots: tuple[Path, ...] | None = _normalize_allowed_image_roots(allowed_image_roots)
+        self.max_image_bytes: int = max(1, int(max_image_bytes))
+        self.max_total_image_bytes: int = max(1, int(max_total_image_bytes))
+        self.max_images_per_request: int = max(1, int(max_images_per_request))
+        self.max_image_pixels: int = max(1, int(max_image_pixels))
+        if default_max_soft_tokens is not None and (
+            isinstance(default_max_soft_tokens, bool)
+            or not isinstance(default_max_soft_tokens, int)
+            or int(default_max_soft_tokens) <= 0
+        ):
+            raise ValueError(f"default_max_soft_tokens must be a positive integer, got {default_max_soft_tokens!r}")
+        self.default_max_soft_tokens: int | None = (
+            int(default_max_soft_tokens) if default_max_soft_tokens is not None else None
+        )
         self._prefix_disk_budget_mb: int = int(prefix_disk_budget_mb)
         self._prefix_disk_snapshot_codec: str = str(prefix_disk_snapshot_codec)
         self._attached_prefix_disk_stores = attach_prefix_disk_store(
@@ -2296,45 +2826,92 @@ class OpenAIChatAdapter:
         req_model = str(req.get("model") or model_name or self.model_name)
         is_stream = bool(req.get("stream", False))
         stream_fn = getattr(self, "generate_chat_stream", None) if is_stream else None
-        kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
-        kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
-        kw.pop("batch_size", None)
+        raw_engine_stream = getattr(self.engine, "generate_chat_stream", None) if is_stream else None
+        if (
+            stream_fn is not None
+            and stream_fn == self._engine_generate_chat_stream
+            and callable(raw_engine_stream)
+        ):
+            stream_sig_fn = raw_engine_stream
+        else:
+            stream_sig_fn = stream_fn
         try:
+            kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
+            kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
+            kw.pop("batch_size", None)
+            norm_msgs, images = parse_openai_multimodal_messages(
+                msgs,
+                allow_local_image_files=self.allow_local_image_files,
+                allowed_image_roots=self.allowed_image_roots,
+                max_image_bytes=self.max_image_bytes,
+                max_total_image_bytes=self.max_total_image_bytes,
+                max_images_per_request=self.max_images_per_request,
+                max_image_pixels=self.max_image_pixels,
+            )
+            has_images = bool(images)
+            if has_images:
+                if not _engine_supports_multimodal(self.engine):
+                    raise ValueError(
+                        "This model/engine does not support multimodal image inputs "
+                        "(missing `generate_multimodal_batch` or `generate(..., images=...)`)"
+                    )
+                if "max_soft_tokens" not in kw:
+                    kw["max_soft_tokens"] = (
+                        self.default_max_soft_tokens
+                        if self.default_max_soft_tokens is not None
+                        else DEFAULT_MAX_SOFT_TOKENS
+                    )
+            else:
+                kw.pop("max_soft_tokens", None)
             kw = self.prepare_chat_kwargs(req, kw)
             eff_msgs, kw, ctx = _prepare_openai_chat_request(
                 self.engine,
                 req,
-                msgs,
+                norm_msgs,
                 kw,
                 is_stream=is_stream,
-                stream_fn=(getattr(self.engine, "generate_chat_stream", None) if is_stream else None),
+                stream_fn=(stream_sig_fn if has_images else (raw_engine_stream or stream_sig_fn)),
+                has_images=has_images,
             )
+        except _PayloadTooLargeError as exc:
+            _set_openai_response_headers(None)
+            return 413, {"error": {"message": str(exc), "type": "invalid_request_error"}}, False
         except ValueError as exc:
             _set_openai_response_headers(None)
             return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}, False
 
-        _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="pre")
+        if not has_images:
+            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="pre")
         t0 = time.perf_counter()
 
         if is_stream:
             sopts = req.get("stream_options") or {}
             include_usage = bool(sopts.get("include_usage", False))
-            if callable(stream_fn):
+            can_stream_directly = callable(stream_fn) and (
+                not has_images or _fn_has_explicit_kwarg(stream_sig_fn, "images")
+            )
+            if can_stream_directly:
+                assert callable(stream_fn)
                 stats_box: dict[str, Any] = {}
                 self.last_stream_stats = stats_box
                 hdrs: dict[str, str] = {}
                 if ctx.get("prefix_hash"):
                     hdrs["X-FastSilicon-Prefix-Hash"] = str(ctx["prefix_hash"])
                 _set_openai_response_headers(hdrs or None)
+                stream_kw = (
+                    _filter_supported_kwargs(stream_sig_fn, {**kw, "images": images})
+                    if has_images
+                    else dict(kw)
+                )
 
                 def _pinned_stream() -> Iterator[Any]:
                     yielded = False
                     try:
-                        for chunk in stream_fn(eff_msgs, **kw):
+                        for chunk in stream_fn(eff_msgs, **stream_kw):
                             yielded = True
                             yield chunk
                     finally:
-                        if yielded:
+                        if yielded and not has_images:
                             _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
 
                 return (
@@ -2348,8 +2925,9 @@ class OpenAIChatAdapter:
                     ),
                     True,
                 )
-            item, stats = self.batcher.submit(eff_msgs, **kw)
-            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
+            item, stats = self.batcher.submit(eff_msgs, images=images, **kw)
+            if not has_images:
+                _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             stats_box = dict(stats)
             self.last_stream_stats = stats_box
@@ -2378,8 +2956,9 @@ class OpenAIChatAdapter:
                 True,
             )
 
-        item, stats = self.batcher.submit(eff_msgs, **kw)
-        _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
+        item, stats = self.batcher.submit(eff_msgs, images=images, **kw)
+        if not has_images:
+            _openai_pin_prefix_best_effort(self.engine, eff_msgs, kw, ctx, phase="post")
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         raw_ttft = getattr(item, "ttft_ms", None)
         ttft_ms = float(raw_ttft) if raw_ttft is not None else elapsed_ms
@@ -2413,6 +2992,7 @@ class OpenAIChatAdapter:
 
         req_model = str(req.get("model") or model_name or self.model_name)
         kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
+        kw.pop("max_soft_tokens", None)
         kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
         items, stats = self.batcher.submit_prompts(prompts, **kw)
         if bool(req.get("stream", False)):
@@ -2489,6 +3069,9 @@ def make_chat_handler(
                 self._send_sse(payload, extra_headers=resp_headers)  # type: ignore[arg-type]
             else:
                 self._send_json(status, payload, extra_headers=resp_headers)  # type: ignore[arg-type]
+        except _PayloadTooLargeError as exc:
+            _pop_openai_response_headers()
+            self._send_error(413, str(exc))
         except ValueError as exc:
             _pop_openai_response_headers()
             self._send_error(400, str(exc))
@@ -2517,7 +3100,7 @@ def dispatch_chat_completion(
     extra_key: str = "fast_gemma4",
     lock: threading.Lock | None = None,
 ) -> tuple[int, dict[str, Any] | Iterable[dict[str, Any]], bool]:
-    """Run `/v1/chat/completions` via adapter method, `generate_chat_stream`, or locked `engine.generate_batch`."""
+    """Run `/v1/chat/completions` via adapter method, `generate_chat_stream`, or locked engine batch/multimodal call."""
     if hasattr(engine_or_adapter, "handle_chat_completion"):
         return engine_or_adapter.handle_chat_completion(req, model_name=model_name)
 
@@ -2527,43 +3110,69 @@ def dispatch_chat_completion(
 
     eff_model = str(req.get("model") or model_name or getattr(engine_or_adapter, "model_name", "fast-chat"))
     default_ws = getattr(engine_or_adapter, "default_whitespace_flexible", _UNSET)
-    kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
     eng_lock = lock if lock is not None else get_engine_lock(engine_or_adapter)
     stream = bool(req.get("stream", False))
     stream_fn = getattr(engine_or_adapter, "generate_chat_stream", None) if stream else None
     try:
+        kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
+        norm_msgs, images = parse_openai_multimodal_messages(
+            msgs,
+            allow_local_image_files=bool(getattr(engine_or_adapter, "allow_local_image_files", False)),
+            allowed_image_roots=getattr(engine_or_adapter, "allowed_image_roots", None),
+        )
+        has_images = bool(images)
+        if has_images:
+            if not _engine_supports_multimodal(engine_or_adapter):
+                raise ValueError(
+                    "This model/engine does not support multimodal image inputs "
+                    "(missing `generate_multimodal_batch` or `generate(..., images=...)`)"
+                )
+            if "max_soft_tokens" not in kw:
+                kw["max_soft_tokens"] = DEFAULT_MAX_SOFT_TOKENS
+        else:
+            kw.pop("max_soft_tokens", None)
         eff_msgs, kw, ctx = _prepare_openai_chat_request(
             engine_or_adapter,
             req,
-            msgs,
+            norm_msgs,
             kw,
             is_stream=stream,
             stream_fn=stream_fn,
+            has_images=has_images,
         )
+    except _PayloadTooLargeError as exc:
+        _set_openai_response_headers(None)
+        return 413, {"error": {"message": str(exc), "type": "invalid_request_error"}}, False
     except ValueError as exc:
         _set_openai_response_headers(None)
         return 400, {"error": {"message": str(exc), "type": "invalid_request_error"}}, False
 
-    _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="pre")
+    if not has_images:
+        _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="pre")
     if stream:
         t0 = time.perf_counter()
         sopts = req.get("stream_options") or {}
         include_usage = bool(sopts.get("include_usage", False))
-        if callable(stream_fn):
+        if callable(stream_fn) and (not has_images or _fn_has_explicit_kwarg(stream_fn, "images")):
             hdrs: dict[str, str] = {}
             if ctx.get("prefix_hash"):
                 hdrs["X-FastSilicon-Prefix-Hash"] = str(ctx["prefix_hash"])
             _set_openai_response_headers(hdrs or None)
+            stream_kw = (
+                _filter_supported_kwargs(stream_fn, {**kw, "images": images})
+                if has_images
+                else dict(kw)
+            )
 
             def _locked_gen() -> Iterator[Any]:
                 yielded = False
                 with eng_lock:
                     try:
-                        for chunk in stream_fn(eff_msgs, **kw):
+                        for chunk in stream_fn(eff_msgs, **stream_kw):
                             yielded = True
                             yield chunk
                     finally:
-                        if yielded:
+                        if yielded and not has_images:
                             _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="post")
                         clear_mlx_arena(256)
 
@@ -2571,12 +3180,17 @@ def dispatch_chat_completion(
 
     t0_batch = time.perf_counter()
     with eng_lock:
-        res = engine_or_adapter.generate_batch([eff_msgs], **kw)
-        _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="post")
+        if has_images and images is not None:
+            res = _dispatch_multimodal_engine_batch(engine_or_adapter, [eff_msgs], [images], kw)
+        else:
+            res = engine_or_adapter.generate_batch([eff_msgs], **kw)
+            _openai_pin_prefix_best_effort(engine_or_adapter, eff_msgs, kw, ctx, phase="post")
         clear_mlx_arena(256)
     elapsed_ms = (time.perf_counter() - t0_batch) * 1000.0
     item = res.items[0]
     eff_stats = dict(getattr(res, "stats", {}) or {})
+    if has_images:
+        eff_stats["multimodal_batch"] = True
     raw_ttft = getattr(item, "ttft_ms", None)
     ttft_ms = float(raw_ttft) if raw_ttft is not None else elapsed_ms
     hdrs, cached_toks = _build_openai_telemetry_headers(
@@ -2629,6 +3243,7 @@ def dispatch_completion(
     eff_model = str(req.get("model") or model_name or getattr(engine_or_adapter, "model_name", "fast-chat"))
     default_ws = getattr(engine_or_adapter, "default_whitespace_flexible", _UNSET)
     kw = _gen_kwargs(req, default_whitespace_flexible=default_ws)
+    kw.pop("max_soft_tokens", None)
     kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
     eng_lock = lock if lock is not None else get_engine_lock(engine_or_adapter)
     with eng_lock:
@@ -2834,6 +3449,9 @@ def make_unified_handler(
                 return
 
             self._send_error(404, f"Not found: {self.path}")
+        except _PayloadTooLargeError as exc:
+            _pop_openai_response_headers()
+            self._send_error(413, str(exc))
         except ValueError as exc:
             _pop_openai_response_headers()
             self._send_error(400, str(exc))
@@ -2909,6 +3527,11 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
 __all__ = [
     "ChatMicroBatcher",
     "DEFAULT_MAX_BODY_BYTES",
+    "DEFAULT_MAX_IMAGES_PER_REQUEST",
+    "DEFAULT_MAX_IMAGE_BYTES",
+    "DEFAULT_MAX_IMAGE_PIXELS",
+    "DEFAULT_MAX_SOFT_TOKENS",
+    "DEFAULT_MAX_TOTAL_IMAGE_BYTES",
     "EmbeddingHTTPServer",
     "JsonHTTPHandler",
     "ManagedHTTPServer",
@@ -2932,6 +3555,7 @@ __all__ = [
     "make_chat_handler",
     "make_embedding_handler",
     "make_unified_handler",
+    "parse_openai_multimodal_messages",
     "release_engine_session",
     "resolve_server_wired_limit_bytes",
     "run_embedding_request",

@@ -16,6 +16,7 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import unquote, urlsplit
 from weakref import WeakKeyDictionary
 
 import pyarrow as pa
@@ -36,6 +37,24 @@ from .runtime_lessons import (
     DynamicSiliconPolicy,
     LiveMemoryGovernor,
     nocache_open,
+)
+
+DEFAULT_MAX_SOFT_TOKENS = 280  # Gemma-4 aspect-preserving budget (Row 125/129)
+DEFAULT_PIPELINE_MAX_IMAGE_BYTES = 32 * 1024 * 1024  # 32 MiB encoded image cap
+DEFAULT_PIPELINE_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP decompression-bomb ceiling
+_PIPELINE_ALLOWED_IMAGE_FORMATS: tuple[str, ...] = ("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF")
+_PIPELINE_DISALLOWED_REMOTE_SCHEMES: frozenset[str] = frozenset(
+    {
+        "http",
+        "https",
+        "ftp",
+        "ftps",
+        "gopher",
+        "ws",
+        "wss",
+        "javascript",
+        "vbscript",
+    }
 )
 
 
@@ -72,6 +91,8 @@ class ExtractRetryRequest:
     extractconf_risk: float
     response_text: str = ""
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    images: tuple[Any, ...] | None = None
+    max_soft_tokens: int | None = None
 
 
 def slice_first_pages_utf8(text: str, page_offsets: list[int] | None, max_pages: int) -> str:
@@ -919,8 +940,7 @@ def _resolve_default_b_slots(engine: Any) -> int:
 _UNSET_PARSED = object()
 
 
-def _engine_accepts_explicit_kwarg(engine: Any, kwarg_name: str) -> bool:
-    fn = getattr(engine, "generate_batch", None)
+def _fn_accepts_explicit_kwarg(fn: Any, kwarg_name: str) -> bool:
     if not callable(fn):
         return False
     try:
@@ -931,6 +951,353 @@ def _engine_accepts_explicit_kwarg(engine: Any, kwarg_name: str) -> bool:
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
     )
+
+
+def _engine_accepts_explicit_kwarg(engine: Any, kwarg_name: str) -> bool:
+    return _fn_accepts_explicit_kwarg(getattr(engine, "generate_batch", None), kwarg_name)
+
+
+def _validate_max_soft_tokens(max_soft_tokens: int | None) -> int | None:
+    if max_soft_tokens is None:
+        return None
+    if isinstance(max_soft_tokens, bool) or not isinstance(max_soft_tokens, int) or int(max_soft_tokens) <= 0:
+        raise ValueError(f"max_soft_tokens must be a positive integer, got {max_soft_tokens!r}")
+    return int(max_soft_tokens)
+
+
+def _filter_pipeline_callable_kwargs(fn: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    if not callable(fn):
+        return dict(kwargs)
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return dict(kwargs)
+    allowed = {
+        name
+        for name, p in sig.parameters.items()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return {k: v for k, v in kwargs.items() if k in allowed}
+
+
+def _normalize_raw_image_cell(raw_val: Any, *, base_dir: Path | None = None) -> list[Any]:
+    """Normalize one JSONL/Parquet image cell into compact raw items without eagerly decoding PIL pixels.
+
+    Supports path strings, `file://` URIs, `data:image/...;base64,...` URIs, raw PNG/JPEG `bytes`,
+    HuggingFace Parquet `{"bytes": ..., "path": ...}` structs, lists of images, and in-memory images.
+    Rejects remote `http://`/`https://` URLs fail-closed (SSRF protection).
+    """
+    if raw_val is None:
+        return []
+    if isinstance(raw_val, str):
+        s = raw_val.strip()
+        if not s:
+            return []
+        if "\x00" in s:
+            raise ValueError("Image path contains invalid NUL byte")
+        if s.startswith("//"):
+            raise ValueError("Remote scheme-relative image URL is disallowed (SSRF protection)")
+        lower = s.lower()
+        if lower.startswith("data:"):
+            return [s]
+        parts = urlsplit(s)
+        scheme = parts.scheme.lower()
+        if scheme in _PIPELINE_DISALLOWED_REMOTE_SCHEMES or (scheme and scheme != "file"):
+            raise ValueError(
+                f"Remote image URL scheme {scheme!r} is disallowed (SSRF protection); "
+                "provide local paths, raw image bytes, or data:image/...;base64,... URIs"
+            )
+        if scheme == "file":
+            if parts.netloc:
+                raise ValueError("Remote host in `file://` image URI is disallowed")
+            raw_path = unquote(parts.path)
+            if not raw_path or "\x00" in raw_path:
+                raise ValueError("Invalid `file://` image URI path")
+            p = Path(raw_path).expanduser()
+        else:
+            p = Path(s).expanduser()
+        if not p.is_absolute() and base_dir is not None:
+            cand = base_dir / p
+            if cand.exists():
+                p = cand
+        return [str(p)]
+    if isinstance(raw_val, Path):
+        return [str(raw_val.expanduser())]
+    if isinstance(raw_val, (bytes, bytearray, memoryview)):
+        n = len(raw_val)
+        if n == 0:
+            return []
+        if n > DEFAULT_PIPELINE_MAX_IMAGE_BYTES:
+            raise ValueError(
+                f"Image byte payload ({n} bytes) exceeds limit ({DEFAULT_PIPELINE_MAX_IMAGE_BYTES} bytes)"
+            )
+        return [bytes(raw_val)]
+    if isinstance(raw_val, Mapping):
+        bval = raw_val.get("bytes")
+        if isinstance(bval, (bytes, bytearray, memoryview)) and len(bval) > 0:
+            return _normalize_raw_image_cell(bval, base_dir=base_dir)
+        pval = raw_val.get("path")
+        if isinstance(pval, (str, Path)) and str(pval).strip():
+            return _normalize_raw_image_cell(pval, base_dir=base_dir)
+        uval = raw_val.get("url")
+        if isinstance(uval, str) and uval.strip():
+            return _normalize_raw_image_cell(uval, base_dir=base_dir)
+        if bval is None and pval is None and uval is None:
+            return []
+        raise ValueError("Image struct must contain non-empty `bytes`, `path`, or `url`")
+    if isinstance(raw_val, Sequence):
+        out: list[Any] = []
+        for elem in raw_val:
+            if elem is not None:
+                out.extend(_normalize_raw_image_cell(elem, base_dir=base_dir))
+        return out
+    if hasattr(raw_val, "shape") or (hasattr(raw_val, "size") and hasattr(raw_val, "mode")):
+        return [raw_val]
+    raise ValueError(f"Unsupported image cell value type: {type(raw_val).__name__}")
+
+
+def _decode_pipeline_image_bytes(
+    raw_bytes: bytes,
+    *,
+    max_image_bytes: int = DEFAULT_PIPELINE_MAX_IMAGE_BYTES,
+    max_image_pixels: int = DEFAULT_PIPELINE_MAX_IMAGE_PIXELS,
+) -> Any:
+    """Decode raw PNG/JPEG/WebP bytes from Parquet into an RGB `PIL.Image` (strictly lazy PIL import)."""
+    if not raw_bytes:
+        raise ValueError("Image bytes payload is empty")
+    if len(raw_bytes) > int(max_image_bytes):
+        raise ValueError(
+            f"Image bytes payload ({len(raw_bytes)} bytes) exceeds limit ({int(max_image_bytes)} bytes)"
+        )
+    import io
+
+    from PIL import Image as _PILImage, ImageOps as _PILImageOps, UnidentifiedImageError
+
+    from .vision_preprocess import ensure_rgb_white_background
+
+    try:
+        with _PILImage.open(io.BytesIO(raw_bytes), formats=_PIPELINE_ALLOWED_IMAGE_FORMATS) as opened:
+            w, h = opened.size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"Invalid image dimensions: {(w, h)}")
+            if int(max_image_pixels) > 0 and (int(w) * int(h)) > int(max_image_pixels):
+                raise ValueError(
+                    f"Image pixel count ({w}x{h}={w * h}) exceeds max_image_pixels ({int(max_image_pixels)})"
+                )
+            transposed = _PILImageOps.exif_transpose(opened)
+            rgb = ensure_rgb_white_background(transposed)
+            out = rgb.copy() if rgb is opened else rgb
+            if transposed is not opened and transposed is not rgb:
+                transposed.close()
+            return out
+    except _PILImage.DecompressionBombError as exc:
+        raise ValueError(f"Image exceeds decompression pixel limit: {exc}") from exc
+    except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+        raise ValueError(f"Invalid or corrupted image bytes: {exc}") from exc
+
+
+def _materialize_batch_images(raw_images_list: Sequence[Sequence[Any]]) -> list[list[Any]]:
+    """Materialize one GPU sub-batch's images (decoding compressed bytes / data URIs lazily per chunk)."""
+    materialized: list[list[Any]] = []
+    for row_imgs in raw_images_list:
+        out_row: list[Any] = []
+        for item in row_imgs:
+            if isinstance(item, bytes):
+                out_row.append(_decode_pipeline_image_bytes(item))
+            elif isinstance(item, str) and item.strip().lower().startswith("data:"):
+                from .server import _decode_image_url_bounded
+
+                img, _ = _decode_image_url_bounded(
+                    item,
+                    allow_local_image_files=False,
+                    max_image_bytes=DEFAULT_PIPELINE_MAX_IMAGE_BYTES,
+                    max_image_pixels=DEFAULT_PIPELINE_MAX_IMAGE_PIXELS,
+                )
+                out_row.append(img)
+            else:
+                out_row.append(item)
+        materialized.append(out_row)
+    return materialized
+
+
+def _generate_multimodal_batch_with_schema_fallback(
+    engine: Any,
+    prompts: Sequence[str],
+    raw_images_list: Sequence[Sequence[Any]],
+    *,
+    entry_schemas: Sequence[str | dict[str, Any] | None],
+    fallback_schema: str | dict[str, Any] | None,
+    base_gen_kw: Mapping[str, Any],
+    eff_b_slots: int,
+    max_soft_tokens: int | None,
+) -> Any:
+    """Route homogeneous multimodal batches to `engine.generate_multimodal_batch` with safe fallbacks.
+
+    Preserves `use_bidirectional_vision` unsplit image spans per document (chunking only across
+    documents by `eff_b_slots`, never splitting an image row or routing it through text-only rolling)
+    and materializes compressed Parquet PNG/JPEG bytes lazily per chunk to bound peak PIL RAM.
+    """
+    n_docs = len(prompts)
+    if n_docs == 0:
+        return SimpleNamespace(items=[], stats={"docs": 0, "decode_sec": 0.0})
+    if len(raw_images_list) != n_docs:
+        raise ValueError(f"Mismatched raw_images_list={len(raw_images_list)} vs prompts={n_docs}")
+
+    eff_soft = int(max_soft_tokens) if max_soft_tokens is not None else DEFAULT_MAX_SOFT_TOKENS
+    mm_fn = getattr(engine, "generate_multimodal_batch", None)
+    gb_fn = getattr(engine, "generate_batch", None)
+    gen_fn = getattr(engine, "generate", None)
+
+    dispatch_kind: str
+    target_fn: Any
+    if callable(mm_fn):
+        dispatch_kind = "multimodal_batch"
+        target_fn = mm_fn
+    elif callable(gb_fn) and _fn_accepts_explicit_kwarg(gb_fn, "images_list"):
+        dispatch_kind = "generate_batch_images"
+        target_fn = gb_fn
+    elif callable(gen_fn) and _fn_accepts_explicit_kwarg(gen_fn, "images"):
+        dispatch_kind = "generate_single"
+        target_fn = gen_fn
+    else:
+        raise ValueError(
+            "Engine does not support multimodal image batches "
+            "(missing `generate_multimodal_batch` or `generate(..., images=...)`)"
+        )
+
+    eff_max_tokens = int(base_gen_kw.get("max_tokens", 0) or 0)
+    chunk_sz = max(1, int(eff_b_slots))
+    accepts_per_doc = dispatch_kind != "generate_single" and _fn_accepts_explicit_kwarg(target_fn, "per_doc_grammars")
+    norm_base_kw = dict(base_gen_kw)
+    if "kv_i8" in norm_base_kw and not isinstance(norm_base_kw["kv_i8"], bool):
+        norm_base_kw["kv_i8"] = None
+
+    def _run_chunk(
+        sub_prompts: list[str],
+        sub_raw_imgs: list[Sequence[Any]],
+        sub_schemas: list[str | dict[str, Any] | None],
+        *,
+        single_schema: str | dict[str, Any] | None,
+        use_per_doc: bool,
+    ) -> tuple[list[Any], dict[str, Any]]:
+        mat_imgs = _materialize_batch_images(sub_raw_imgs)
+        if dispatch_kind == "generate_single":
+            t0 = time.perf_counter()
+            base_kw = _filter_pipeline_callable_kwargs(target_fn, {**norm_base_kw, "max_soft_tokens": eff_soft})
+            base_kw.pop("batch_size", None)
+            base_kw.pop("per_doc_grammars", None)
+            items_single: list[Any] = []
+            for p_i, imgs_i, sc_i in zip(sub_prompts, mat_imgs, sub_schemas):
+                call_kw = dict(base_kw)
+                call_kw["json_schema"] = sc_i
+                items_single.append(target_fn(p_i, images=imgs_i, **call_kw))
+            norm_items = _normalize_batch_finish_reasons(
+                engine, items_single, max_tokens=eff_max_tokens, entry_schemas=sub_schemas
+            )
+            elapsed = time.perf_counter() - t0
+            return norm_items, {
+                "docs": len(norm_items),
+                "valid_json_count": sum(1 for it in norm_items if bool(getattr(it, "valid_json", False))),
+                "valid_schema_count": sum(1 for it in norm_items if bool(getattr(it, "valid_schema", True))),
+                "prompt_tokens": sum(int(getattr(it, "prompt_tokens", 0) or 0) for it in norm_items),
+                "completion_tokens": sum(int(getattr(it, "completion_tokens", 0) or 0) for it in norm_items),
+                "decode_sec": elapsed,
+                "multimodal_fallback": True,
+            }
+
+        kw = dict(norm_base_kw)
+        kw["max_soft_tokens"] = eff_soft
+        kw["batch_size"] = min(len(sub_prompts), chunk_sz)
+        kw["json_schema"] = single_schema
+        if use_per_doc:
+            kw["per_doc_grammars"] = list(sub_schemas)
+        else:
+            kw.pop("per_doc_grammars", None)
+        call_kw = _filter_pipeline_callable_kwargs(target_fn, kw)
+        if dispatch_kind == "multimodal_batch":
+            raw_res = target_fn(sub_prompts, mat_imgs, **call_kw)
+        else:
+            raw_res = target_fn(sub_prompts, images_list=mat_imgs, **call_kw)
+        norm_items = _normalize_batch_finish_reasons(
+            engine, raw_res.items, max_tokens=eff_max_tokens, entry_schemas=sub_schemas
+        )
+        return norm_items, dict(getattr(raw_res, "stats", {}) or {})
+
+    def _merge_stats(acc: dict[str, Any], sub_items: list[Any], sub_stats: Mapping[str, Any]) -> None:
+        acc["docs"] += int(sub_stats.get("docs", len(sub_items)))
+        acc["valid_json_count"] += int(
+            sub_stats.get("valid_json_count", sum(1 for it in sub_items if bool(getattr(it, "valid_json", False))))
+        )
+        acc["valid_schema_count"] += int(
+            sub_stats.get("valid_schema_count", sum(1 for it in sub_items if bool(getattr(it, "valid_schema", True))))
+        )
+        acc["prompt_tokens"] += int(
+            sub_stats.get("prompt_tokens", sum(int(getattr(it, "prompt_tokens", 0) or 0) for it in sub_items))
+        )
+        acc["completion_tokens"] += int(
+            sub_stats.get("completion_tokens", sum(int(getattr(it, "completion_tokens", 0) or 0) for it in sub_items))
+        )
+        acc["decode_sec"] += float(sub_stats.get("decode_sec", 0.0) or 0.0)
+        acc["vision_sec"] += float(sub_stats.get("vision_sec", 0.0) or 0.0)
+        acc["prefill_sec"] += float(sub_stats.get("prefill_sec", 0.0) or 0.0)
+        if sub_stats.get("multimodal_rolling"):
+            acc["multimodal_rolling"] = True
+
+    distinct_specs = {_schema_key(s): s for s in entry_schemas}
+    combined_stats: dict[str, Any] = {
+        "docs": 0,
+        "valid_json_count": 0,
+        "valid_schema_count": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "decode_sec": 0.0,
+        "vision_sec": 0.0,
+        "prefill_sec": 0.0,
+        "multimodal_docs": n_docs,
+        "max_soft_tokens": eff_soft,
+    }
+    if bool(getattr(getattr(engine, "model", None), "use_bidirectional_vision", False)):
+        combined_stats["use_bidirectional_vision"] = True
+
+    if len(distinct_specs) <= 1 or accepts_per_doc or dispatch_kind == "generate_single":
+        single_schema = next(iter(distinct_specs.values())) if len(distinct_specs) == 1 else fallback_schema
+        use_per_doc = len(distinct_specs) > 1 and accepts_per_doc
+        out_items: list[Any] = []
+        for start in range(0, n_docs, chunk_sz):
+            end = min(n_docs, start + chunk_sz)
+            sub_items, sub_stats = _run_chunk(
+                list(prompts[start:end]),
+                list(raw_images_list[start:end]),
+                list(entry_schemas[start:end]),
+                single_schema=single_schema,
+                use_per_doc=use_per_doc,
+            )
+            out_items.extend(sub_items)
+            _merge_stats(combined_stats, sub_items, sub_stats)
+        return SimpleNamespace(items=out_items, stats=combined_stats)
+
+    grouped: dict[str | None, list[int]] = {}
+    for idx_e, sc in enumerate(entry_schemas):
+        grouped.setdefault(_schema_key(sc), []).append(idx_e)
+
+    combined_items: list[Any] = [None] * n_docs
+    for idx_list in grouped.values():
+        g_schema = entry_schemas[idx_list[0]]
+        for start in range(0, len(idx_list), chunk_sz):
+            sub_idx = idx_list[start : start + chunk_sz]
+            sub_items, sub_stats = _run_chunk(
+                [prompts[k] for k in sub_idx],
+                [raw_images_list[k] for k in sub_idx],
+                [entry_schemas[k] for k in sub_idx],
+                single_schema=g_schema,
+                use_per_doc=False,
+            )
+            for pos_sub, orig_e in enumerate(sub_idx):
+                combined_items[orig_e] = sub_items[pos_sub]
+            _merge_stats(combined_stats, sub_items, sub_stats)
+    return SimpleNamespace(items=combined_items, stats=combined_stats)
 
 
 def _score_item_extractconf(
@@ -1060,6 +1427,9 @@ def run_deferred_retries(
             ]
             entry_schemas = [req_list[i].json_schema for i in group_indices]
             schema_dicts = [req_list[i].json_schema_dict for i in group_indices]
+            row_imgs = [list(req_list[i].images) if req_list[i].images else [] for i in group_indices]
+            mm_pos = [pos for pos, ims in enumerate(row_imgs) if ims]
+            txt_pos = [pos for pos, ims in enumerate(row_imgs) if not ims]
             has_any_schema = any(s is not None for s in entry_schemas)
             eff_thinking = _resolve_effective_thinking(
                 enable_thinking=bool(clean_extra.get("enable_thinking", False)),
@@ -1067,66 +1437,109 @@ def run_deferred_retries(
                 clean_extra=clean_extra,
             )
 
-            use_roll = False
-            if can_roll:
-                if use_rolling is True:
-                    use_roll = True
-                elif str(use_rolling).strip().lower() == "auto":
-                    use_roll = (
-                        not eff_thinking
-                        and (has_any_schema or len(prompts) > 4 or speculative is False)
-                        and eff_mode != "hetero"
-                    )
+            out_items: list[Any] = [None] * len(prompts)
+            dec_sec = 0.0
 
-            if use_roll:
-                res_roll, order = _execute_rolling_batch(
-                    engine,
-                    prompts,
-                    pre_encoded_ids=None,
-                    system_prompt=sys_p,
-                    entry_schemas=entry_schemas,
-                    grammar_cache=g_cache,
-                    max_tokens=budget,
-                    temperature=eff_temp,
-                    whitespace_flexible=eff_ws,
-                    max_whitespace_run=max_whitespace_run,
-                    b_slots=eff_slots,
-                    sort_by_length=True,
-                    clean_extra=clean_extra,
-                    use_chat_template=eff_use_chat,
-                    enable_thinking=eff_thinking,
-                )
-                ordered_items: list[Any] = [None] * len(prompts)
-                for pos_r, orig_r in enumerate(order):
-                    ordered_items[orig_r] = res_roll.items[pos_r]
-                out_items = ordered_items
-                dec_sec = float(res_roll.stats.get("decode_sec", 0.0))
-            else:
-                gen_kw: dict[str, Any] = {
+            if txt_pos:
+                txt_prompts = [prompts[p] for p in txt_pos]
+                txt_schemas = [entry_schemas[p] for p in txt_pos]
+                txt_has_schema = any(s is not None for s in txt_schemas)
+                use_roll = False
+                if can_roll:
+                    if use_rolling is True:
+                        use_roll = True
+                    elif str(use_rolling).strip().lower() == "auto":
+                        use_roll = (
+                            not eff_thinking
+                            and (txt_has_schema or len(txt_prompts) > 4 or speculative is False)
+                            and eff_mode != "hetero"
+                        )
+                if use_roll:
+                    res_roll, order = _execute_rolling_batch(
+                        engine,
+                        txt_prompts,
+                        pre_encoded_ids=None,
+                        system_prompt=sys_p,
+                        entry_schemas=txt_schemas,
+                        grammar_cache=g_cache,
+                        max_tokens=budget,
+                        temperature=eff_temp,
+                        whitespace_flexible=eff_ws,
+                        max_whitespace_run=max_whitespace_run,
+                        b_slots=eff_slots,
+                        sort_by_length=True,
+                        clean_extra=clean_extra,
+                        use_chat_template=eff_use_chat,
+                        enable_thinking=eff_thinking,
+                    )
+                    for pos_r, orig_r in enumerate(order):
+                        out_items[txt_pos[orig_r]] = res_roll.items[pos_r]
+                    dec_sec += float(res_roll.stats.get("decode_sec", 0.0))
+                else:
+                    gen_kw: dict[str, Any] = {
+                        "system_prompt": sys_p,
+                        "max_tokens": budget,
+                        "temperature": eff_temp,
+                        "whitespace_flexible": eff_ws,
+                        "batch_size": min(len(txt_prompts), eff_slots),
+                        **clean_extra,
+                    }
+                    if max_whitespace_run is not None and not _engine_accepts_explicit_kwarg(engine, "max_whitespace_run"):
+                        gen_kw.pop("max_whitespace_run", None)
+                    if mode is not None:
+                        gen_kw["mode"] = mode
+                    if speculative is not None:
+                        gen_kw["speculative"] = speculative
+                    res_b = _generate_batch_with_schema_fallback(
+                        engine,
+                        txt_prompts,
+                        entry_schemas=txt_schemas,
+                        fallback_schema=txt_schemas[0] if len(txt_schemas) == 1 else None,
+                        base_gen_kw=gen_kw,
+                        accepts_per_doc=accepts_per_doc,
+                        eff_b_slots=eff_slots,
+                    )
+                    for sub_i, pos_i in enumerate(txt_pos):
+                        out_items[pos_i] = res_b.items[sub_i]
+                    dec_sec += float((getattr(res_b, "stats", {}) or {}).get("decode_sec", 0.0))
+
+            if mm_pos:
+                default_mm_soft = _validate_max_soft_tokens(clean_extra.get("max_soft_tokens"))
+                mm_by_soft: dict[int, list[int]] = {}
+                for p in mm_pos:
+                    req_soft = _validate_max_soft_tokens(req_list[group_indices[p]].max_soft_tokens)
+                    eff_soft = (
+                        req_soft
+                        if req_soft is not None
+                        else (default_mm_soft if default_mm_soft is not None else DEFAULT_MAX_SOFT_TOKENS)
+                    )
+                    mm_by_soft.setdefault(eff_soft, []).append(p)
+                mm_gen_kw: dict[str, Any] = {
                     "system_prompt": sys_p,
                     "max_tokens": budget,
                     "temperature": eff_temp,
                     "whitespace_flexible": eff_ws,
-                    "batch_size": min(len(prompts), eff_slots),
                     **clean_extra,
                 }
-                if max_whitespace_run is not None and not _engine_accepts_explicit_kwarg(engine, "max_whitespace_run"):
-                    gen_kw.pop("max_whitespace_run", None)
-                if mode is not None:
-                    gen_kw["mode"] = mode
                 if speculative is not None:
-                    gen_kw["speculative"] = speculative
-                res_b = _generate_batch_with_schema_fallback(
-                    engine,
-                    prompts,
-                    entry_schemas=entry_schemas,
-                    fallback_schema=entry_schemas[0] if len(entry_schemas) == 1 else None,
-                    base_gen_kw=gen_kw,
-                    accepts_per_doc=accepts_per_doc,
-                    eff_b_slots=eff_slots,
-                )
-                out_items = list(res_b.items)
-                dec_sec = float((getattr(res_b, "stats", {}) or {}).get("decode_sec", 0.0))
+                    mm_gen_kw["speculative"] = speculative
+                for eff_soft, sub_pos in mm_by_soft.items():
+                    mm_prompts = [prompts[p] for p in sub_pos]
+                    mm_imgs = [row_imgs[p] for p in sub_pos]
+                    mm_schemas = [entry_schemas[p] for p in sub_pos]
+                    res_mm = _generate_multimodal_batch_with_schema_fallback(
+                        engine,
+                        mm_prompts,
+                        mm_imgs,
+                        entry_schemas=mm_schemas,
+                        fallback_schema=mm_schemas[0] if len(mm_schemas) == 1 else None,
+                        base_gen_kw=mm_gen_kw,
+                        eff_b_slots=eff_slots,
+                        max_soft_tokens=eff_soft,
+                    )
+                    for sub_i, pos_i in enumerate(sub_pos):
+                        out_items[pos_i] = res_mm.items[sub_i]
+                    dec_sec += float((getattr(res_mm, "stats", {}) or {}).get("decode_sec", 0.0))
 
             clear_mlx_arena(clear_cache_mb)
             per_item_dec = dec_sec / max(1, len(group_indices))
@@ -1423,6 +1836,8 @@ def extract_parquet(
     json_schema: str | dict[str, Any] | None = None,
     compact_optional_schema: bool = False,
     text_col: str | None = None,
+    image_col: str | None = None,
+    max_soft_tokens: int | None = None,
     schema_col: str | None = None,
     per_doc_grammars: (
         Callable[[Mapping[str, Any]], str | dict[str, Any] | None]
@@ -1472,6 +1887,10 @@ def extract_parquet(
     **extra_gen_kwargs: Any,
 ) -> ParquetExtractSummary:
     """Stream-extract structured JSON from Parquet input(s) with overlapped reader/GPU/writer threads."""
+    validated_soft_tokens = _validate_max_soft_tokens(max_soft_tokens)
+    eff_max_soft_tokens = (
+        validated_soft_tokens if validated_soft_tokens is not None else DEFAULT_MAX_SOFT_TOKENS
+    )
     in_files = resolve_input_files(input_path)
     out = Path(output_path)
     sharded = out.suffix.lower() != ".parquet"
@@ -1535,6 +1954,9 @@ def extract_parquet(
         "model": _extract_engine_model_fingerprint(engine),
         "input_files": [[f.name, int(f.stat().st_size), int(f.stat().st_mtime_ns)] for f in in_files],
     }
+    if image_col is not None:
+        extract_fingerprint["image_col"] = image_col
+        extract_fingerprint["max_soft_tokens"] = eff_max_soft_tokens
     if resume and sharded and loaded_manifest:
         if loaded_manifest.get("fingerprint") != extract_fingerprint:
             raise ValueError(
@@ -1583,7 +2005,9 @@ def extract_parquet(
     eff_use_chat = bool(clean_extra.get("use_chat_template", True))
     accepts_per_doc = _engine_accepts_explicit_kwarg(engine, "per_doc_grammars")
 
-    prep_queue: queue.Queue[tuple[pa.Table, list[str | None], list[Any] | None, list[int]] | None | BaseException] = queue.Queue(maxsize=2)
+    prep_queue: queue.Queue[
+        tuple[pa.Table, list[str | None], list[Any] | None, list[int], list[list[Any]] | None] | None | BaseException
+    ] = queue.Queue(maxsize=2)
     ready_queue: queue.Queue[dict[str, Any] | None | BaseException] = queue.Queue(maxsize=2)
     write_queue: queue.Queue[pa.Table | None] = queue.Queue(maxsize=2)
     reader_stop = threading.Event()
@@ -1591,7 +2015,11 @@ def extract_parquet(
     writer_abort = threading.Event()
     writer_err: list[BaseException] = []
 
-    def _put_prep(item: tuple[pa.Table, list[str | None], list[Any] | None, list[int]] | None | BaseException) -> bool:
+    def _put_prep(
+        item: tuple[pa.Table, list[str | None], list[Any] | None, list[int], list[list[Any]] | None]
+        | None
+        | BaseException
+    ) -> bool:
         while not reader_stop.is_set():
             try:
                 prep_queue.put(item, timeout=0.05)
@@ -1605,23 +2033,26 @@ def extract_parquet(
             acc_tables: list[pa.Table] = []
             acc_prompts: list[str | None] = []
             acc_schemas: list[Any] | None = [] if schema_col is not None else None
+            acc_images: list[list[Any]] | None = [] if image_col is not None else None
             acc_orig_indices: list[int] = []
             acc_rows = 0
 
             def _flush_window() -> bool:
-                nonlocal acc_tables, acc_prompts, acc_schemas, acc_orig_indices, acc_rows
+                nonlocal acc_tables, acc_prompts, acc_schemas, acc_images, acc_orig_indices, acc_rows
                 if not acc_tables:
                     return True
                 merged = acc_tables[0] if len(acc_tables) == 1 else pa.concat_tables(acc_tables)
                 prompts_out = acc_prompts
                 schemas_out = acc_schemas
+                images_out = acc_images
                 orig_indices_out = acc_orig_indices
                 acc_tables = []
                 acc_prompts = []
                 acc_schemas = [] if schema_col is not None else None
+                acc_images = [] if image_col is not None else None
                 acc_orig_indices = []
                 acc_rows = 0
-                return _put_prep((merged, prompts_out, schemas_out, orig_indices_out))
+                return _put_prep((merged, prompts_out, schemas_out, orig_indices_out, images_out))
 
             read_batch_sz = int(batch_rows) if batch_rows is not None else eff_window_rows
             file_row_cursor = 0
@@ -1635,17 +2066,32 @@ def extract_parquet(
                     else:
                         pf = pq.ParquetFile(fpath)
                     schema = pf.schema_arrow
-                    tcol = resolve_llm_text_column(schema, text_col)
                     avail = set(schema.names)
+                    if image_col is not None and image_col not in avail:
+                        raise KeyError(f"Image column {image_col!r} not found in {fpath}; available={schema.names}")
+                    if text_col is not None or image_col is None:
+                        tcol: str | None = resolve_llm_text_column(schema, text_col)
+                    else:
+                        try:
+                            tcol = resolve_llm_text_column(schema, None)
+                        except KeyError:
+                            tcol = None
                     if schema_col is not None and schema_col not in avail:
                         raise KeyError(f"Schema column {schema_col!r} not found in {fpath}; available={schema.names}")
                     meta_cols = (
                         [c for c in keep_cols if c in avail]
                         if keep_cols is not None
-                        else [c for c in schema.names if not (drop_text_col and c == tcol)]
+                        else [c for c in schema.names if not (drop_text_col and tcol is not None and c == tcol)]
                     )
                     meta_only_cols = [c for c in meta_cols if c != "page_offsets"]
-                    read_cols = list(dict.fromkeys(meta_cols + [tcol] + ([schema_col] if schema_col is not None else [])))
+                    read_cols = list(
+                        dict.fromkeys(
+                            meta_cols
+                            + ([tcol] if tcol is not None else [])
+                            + ([image_col] if image_col is not None else [])
+                            + ([schema_col] if schema_col is not None else [])
+                        )
+                    )
                     for extra in ("is_ocr", "ocr_pages", "page_offsets"):
                         if extra in avail and extra not in read_cols:
                             read_cols.append(extra)
@@ -1662,7 +2108,8 @@ def extract_parquet(
                         if reader_stop.is_set():
                             return
 
-                        texts_raw = rb.column(tcol).to_pylist()
+                        texts_raw = rb.column(tcol).to_pylist() if tcol is not None else [""] * rb.num_rows
+                        img_col_vals = rb.column(image_col).to_pylist() if image_col is not None else None
                         sch_col_vals = rb.column(schema_col).to_pylist() if schema_col is not None else None
                         offsets_col = rb.column("page_offsets").to_pylist() if "page_offsets" in rb.schema.names else None
                         ocr_pages_col = rb.column("ocr_pages").to_pylist() if "ocr_pages" in rb.schema.names else None
@@ -1671,6 +2118,7 @@ def extract_parquet(
                         kept_orig_indices: list[int] = []
                         prompts: list[str | None] = []
                         kept_schemas: list[Any] | None = [] if sch_col_vals is not None else None
+                        kept_images: list[list[Any]] | None = [] if img_col_vals is not None else None
                         for i in range(rb.num_rows):
                             t = texts_raw[i] if isinstance(texts_raw[i], str) else ""
                             if ocr_pages_only and offsets_col is not None and ocr_pages_col is not None:
@@ -1679,7 +2127,13 @@ def extract_parquet(
                                 t = slice_first_pages_utf8(t, offsets_col[i], max_pages)
                             if max_chars is not None and int(max_chars) > 0 and len(t) > int(max_chars):
                                 t = t[: int(max_chars)]
-                            if not t.strip():
+                            row_imgs = (
+                                _normalize_raw_image_cell(img_col_vals[i], base_dir=fpath.parent)
+                                if img_col_vals is not None
+                                else []
+                            )
+                            is_empty_row = (not t.strip()) and (not row_imgs)
+                            if is_empty_row:
                                 if skip_empty:
                                     continue
                                 kept_indices.append(i)
@@ -1687,12 +2141,16 @@ def extract_parquet(
                                 prompts.append(None)
                                 if kept_schemas is not None and sch_col_vals is not None:
                                     kept_schemas.append(sch_col_vals[i])
+                                if kept_images is not None:
+                                    kept_images.append([])
                             else:
                                 kept_indices.append(i)
                                 kept_orig_indices.append(rb_orig_indices[i])
                                 prompts.append(t)
                                 if kept_schemas is not None and sch_col_vals is not None:
                                     kept_schemas.append(sch_col_vals[i])
+                                if kept_images is not None:
+                                    kept_images.append(row_imgs)
 
                         if not kept_indices:
                             continue
@@ -1708,6 +2166,8 @@ def extract_parquet(
                             acc_orig_indices.extend(kept_orig_indices[cursor : cursor + take_n])
                             if acc_schemas is not None and kept_schemas is not None:
                                 acc_schemas.extend(kept_schemas[cursor : cursor + take_n])
+                            if acc_images is not None and kept_images is not None:
+                                acc_images.extend(kept_images[cursor : cursor + take_n])
                             acc_rows += take_n
                             cursor += take_n
                             if acc_rows >= eff_window_rows:
@@ -1880,7 +2340,7 @@ def extract_parquet(
                     _put_ready(raw_item)
                     return
 
-                meta_tbl, raw_prompts, raw_schemas, orig_row_indices = raw_item
+                meta_tbl, raw_prompts, raw_schemas, orig_row_indices, raw_images = raw_item
                 n_win = len(raw_prompts)
                 active_indices = [idx for idx, p in enumerate(raw_prompts) if p is not None]
                 prepared: dict[str, Any] = {
@@ -1888,97 +2348,127 @@ def extract_parquet(
                     "raw_prompts": raw_prompts,
                     "orig_row_indices": orig_row_indices,
                     "active_indices": active_indices,
+                    "text_active_indices": active_indices,
                     "unique_entries": [],
                     "entry_schemas": [],
                     "entry_schema_dicts": [],
                     "pre_encoded_ids": None,
                     "use_roll": False,
                     "eff_thinking": False,
+                    "mm_entries": [],
+                    "mm_schemas": [],
+                    "mm_schema_dicts": [],
                 }
                 if active_indices:
                     act_specs, act_dicts, act_keys, has_mixed_schemas = _resolve_active_schemas(
                         meta_tbl, raw_schemas, active_indices, orig_row_indices
                     )
-                    can_dedup = (
-                        bool(dedup_within_window)
-                        and float(temperature) == 0.0
-                        and len(active_indices) > 1
-                    )
-                    if can_dedup:
-                        groups: dict[Any, tuple[int, str, str | dict[str, Any] | None, Mapping[str, Any] | None, list[int]]] = {}
+                    if raw_images is not None:
+                        text_pos_list: list[int] = []
+                        mm_pos_list: list[int] = []
                         for pos, idx in enumerate(active_indices):
-                            p_str = str(raw_prompts[idx])
-                            d_key = (act_keys[pos], p_str) if has_mixed_schemas else p_str
-                            existing = groups.get(d_key)
-                            if existing is None:
-                                groups[d_key] = (idx, p_str, act_specs[pos], act_dicts[pos], [idx])
+                            if raw_images[idx]:
+                                mm_pos_list.append(pos)
                             else:
-                                existing[4].append(idx)
-                        unique_items = list(groups.values())
+                                text_pos_list.append(pos)
                     else:
-                        unique_items = [
-                            (idx, str(raw_prompts[idx]), act_specs[pos], act_dicts[pos], [idx])
-                            for pos, idx in enumerate(active_indices)
-                        ]
+                        text_pos_list = list(range(len(active_indices)))
+                        mm_pos_list = []
 
-                    unique_entries = [(it[0], it[1], it[4]) for it in unique_items]
-                    entry_schemas = [it[2] for it in unique_items]
-                    entry_schema_dicts = [it[3] for it in unique_items]
-                    has_any_schema = any(s is not None for s in entry_schemas)
-                    eff_thinking = _resolve_effective_thinking(
-                        enable_thinking=bool(clean_extra.get("enable_thinking", False)),
-                        has_schema=has_any_schema,
-                        clean_extra=clean_extra,
-                    )
-                    use_roll = False
-                    if engine_can_roll:
-                        if use_rolling is True:
-                            use_roll = True
-                        elif str(use_rolling).strip().lower() == "auto":
-                            use_roll = (
-                                not eff_thinking
-                                and (has_any_schema or len(unique_entries) > 4 or speculative is False)
-                                and eff_mode != "hetero"
-                            )
+                    text_active_indices = [active_indices[pos] for pos in text_pos_list]
+                    prepared["text_active_indices"] = text_active_indices
 
-                    pre_encoded_ids: list[list[int]] | None = None
-                    if use_roll:
-                        pre_encoded_ids = [
-                            list(ids)
-                            for ids in engine.encode_prompts(
-                                [e[1] for e in unique_entries],
-                                system_prompt=system_prompt,
-                                use_chat_template=eff_use_chat,
-                                enable_thinking=eff_thinking,
-                            )
-                        ]
-                    elif sort_by_length and len(unique_entries) > 1:
-                        count_fn = getattr(engine, "count_tokens_batch", None)
-                        tok_counts: list[int] | None = None
-                        if callable(count_fn):
-                            raw_counts = count_fn([entry[1] for entry in unique_entries])
-                            if isinstance(raw_counts, Sequence) and len(raw_counts) == len(unique_entries):
-                                tok_counts = [int(c) for c in raw_counts]
-                        if tok_counts is not None:
-                            order = sorted(
-                                range(len(unique_entries)),
-                                key=lambda i: (-tok_counts[i], unique_entries[i][0]),
-                            )
+                    if text_pos_list:
+                        can_dedup = (
+                            bool(dedup_within_window)
+                            and float(temperature) == 0.0
+                            and len(text_pos_list) > 1
+                        )
+                        if can_dedup:
+                            groups: dict[Any, tuple[int, str, str | dict[str, Any] | None, Mapping[str, Any] | None, list[int]]] = {}
+                            for pos in text_pos_list:
+                                idx = active_indices[pos]
+                                p_str = str(raw_prompts[idx])
+                                d_key = (act_keys[pos], p_str) if has_mixed_schemas else p_str
+                                existing = groups.get(d_key)
+                                if existing is None:
+                                    groups[d_key] = (idx, p_str, act_specs[pos], act_dicts[pos], [idx])
+                                else:
+                                    existing[4].append(idx)
+                            unique_items = list(groups.values())
                         else:
-                            order = sorted(
-                                range(len(unique_entries)),
-                                key=lambda i: (-len(unique_entries[i][1].encode("utf-8")), unique_entries[i][0]),
-                            )
-                        unique_entries = [unique_entries[i] for i in order]
-                        entry_schemas = [entry_schemas[i] for i in order]
-                        entry_schema_dicts = [entry_schema_dicts[i] for i in order]
+                            unique_items = [
+                                (active_indices[pos], str(raw_prompts[active_indices[pos]]), act_specs[pos], act_dicts[pos], [active_indices[pos]])
+                                for pos in text_pos_list
+                            ]
 
-                    prepared["unique_entries"] = unique_entries
-                    prepared["entry_schemas"] = entry_schemas
-                    prepared["entry_schema_dicts"] = entry_schema_dicts
-                    prepared["pre_encoded_ids"] = pre_encoded_ids
-                    prepared["use_roll"] = use_roll
-                    prepared["eff_thinking"] = eff_thinking
+                        unique_entries = [(it[0], it[1], it[4]) for it in unique_items]
+                        entry_schemas = [it[2] for it in unique_items]
+                        entry_schema_dicts = [it[3] for it in unique_items]
+                        has_any_schema = any(s is not None for s in entry_schemas)
+                        eff_thinking = _resolve_effective_thinking(
+                            enable_thinking=bool(clean_extra.get("enable_thinking", False)),
+                            has_schema=has_any_schema,
+                            clean_extra=clean_extra,
+                        )
+                        use_roll = False
+                        if engine_can_roll:
+                            if use_rolling is True:
+                                use_roll = True
+                            elif str(use_rolling).strip().lower() == "auto":
+                                use_roll = (
+                                    not eff_thinking
+                                    and (has_any_schema or len(unique_entries) > 4 or speculative is False)
+                                    and eff_mode != "hetero"
+                                )
+
+                        pre_encoded_ids: list[list[int]] | None = None
+                        if use_roll:
+                            pre_encoded_ids = [
+                                list(ids)
+                                for ids in engine.encode_prompts(
+                                    [e[1] for e in unique_entries],
+                                    system_prompt=system_prompt,
+                                    use_chat_template=eff_use_chat,
+                                    enable_thinking=eff_thinking,
+                                )
+                            ]
+                        elif sort_by_length and len(unique_entries) > 1:
+                            count_fn = getattr(engine, "count_tokens_batch", None)
+                            tok_counts: list[int] | None = None
+                            if callable(count_fn):
+                                raw_counts = count_fn([entry[1] for entry in unique_entries])
+                                if isinstance(raw_counts, Sequence) and len(raw_counts) == len(unique_entries):
+                                    tok_counts = [int(c) for c in raw_counts]
+                            if tok_counts is not None:
+                                order = sorted(
+                                    range(len(unique_entries)),
+                                    key=lambda i: (-tok_counts[i], unique_entries[i][0]),
+                                )
+                            else:
+                                order = sorted(
+                                    range(len(unique_entries)),
+                                    key=lambda i: (-len(unique_entries[i][1].encode("utf-8")), unique_entries[i][0]),
+                                )
+                            unique_entries = [unique_entries[i] for i in order]
+                            entry_schemas = [entry_schemas[i] for i in order]
+                            entry_schema_dicts = [entry_schema_dicts[i] for i in order]
+
+                        prepared["unique_entries"] = unique_entries
+                        prepared["entry_schemas"] = entry_schemas
+                        prepared["entry_schema_dicts"] = entry_schema_dicts
+                        prepared["pre_encoded_ids"] = pre_encoded_ids
+                        prepared["use_roll"] = use_roll
+                        prepared["eff_thinking"] = eff_thinking
+
+                    if mm_pos_list and raw_images is not None:
+                        prepared["mm_entries"] = [
+                            (active_indices[pos], str(raw_prompts[active_indices[pos]]), [active_indices[pos]], raw_images[active_indices[pos]])
+                            for pos in mm_pos_list
+                        ]
+                        prepared["mm_schemas"] = [act_specs[pos] for pos in mm_pos_list]
+                        prepared["mm_schema_dicts"] = [act_dicts[pos] for pos in mm_pos_list]
+
                     prepared["has_mixed_schemas"] = has_mixed_schemas
 
                 if not _put_ready(prepared):
@@ -2049,6 +2539,10 @@ def extract_parquet(
                     pre_encoded_ids = item["pre_encoded_ids"]
                     use_roll = bool(item["use_roll"])
                     eff_thinking = bool(item["eff_thinking"])
+                    text_active_indices = item["text_active_indices"]
+                    mm_entries = item["mm_entries"]
+                    mm_schemas = item["mm_schemas"]
+                    mm_schema_dicts = item["mm_schema_dicts"]
 
                     eff_b_slots = eff_gpu_batch_size
                     clear_thresh_mb = 256
@@ -2061,64 +2555,99 @@ def extract_parquet(
                         eff_b_slots = adaptation.b_slots
                         clear_thresh_mb = max(0, adaptation.cache_limit_mb)
 
-                    if use_roll:
-                        sorted_prompts = [entry[1] for entry in unique_entries]
-                        res, order = _execute_rolling_batch(
-                            engine,
-                            sorted_prompts,
-                            pre_encoded_ids=pre_encoded_ids,
-                            system_prompt=system_prompt,
-                            entry_schemas=entry_schemas,
-                            grammar_cache=grammar_cache,
-                            max_tokens=max_tokens,
-                            temperature=temperature,
-                            whitespace_flexible=eff_ws,
-                            max_whitespace_run=max_whitespace_run,
-                            b_slots=eff_b_slots,
-                            sort_by_length=sort_by_length,
-                            clean_extra=clean_extra,
-                            use_chat_template=eff_use_chat,
-                            enable_thinking=eff_thinking,
-                        )
-                        sorted_entries = [unique_entries[i] for i in order]
-                        sorted_schema_dicts = [entry_schema_dicts[i] for i in order]
-                        sorted_schema_specs = [entry_schemas[i] for i in order]
-                    else:
-                        sorted_entries = unique_entries
-                        sorted_schema_dicts = entry_schema_dicts
-                        sorted_schema_specs = entry_schemas
-                        sorted_prompts = [entry[1] for entry in sorted_entries]
-                        base_gen_kw: dict[str, Any] = {
+                    res: Any = None
+                    sorted_entries: list[Any] = []
+                    sorted_schema_dicts: list[Any] = []
+                    sorted_schema_specs: list[Any] = []
+                    if unique_entries:
+                        if use_roll:
+                            sorted_prompts = [entry[1] for entry in unique_entries]
+                            res, order = _execute_rolling_batch(
+                                engine,
+                                sorted_prompts,
+                                pre_encoded_ids=pre_encoded_ids,
+                                system_prompt=system_prompt,
+                                entry_schemas=entry_schemas,
+                                grammar_cache=grammar_cache,
+                                max_tokens=max_tokens,
+                                temperature=temperature,
+                                whitespace_flexible=eff_ws,
+                                max_whitespace_run=max_whitespace_run,
+                                b_slots=eff_b_slots,
+                                sort_by_length=sort_by_length,
+                                clean_extra=clean_extra,
+                                use_chat_template=eff_use_chat,
+                                enable_thinking=eff_thinking,
+                            )
+                            sorted_entries = [unique_entries[i] for i in order]
+                            sorted_schema_dicts = [entry_schema_dicts[i] for i in order]
+                            sorted_schema_specs = [entry_schemas[i] for i in order]
+                        else:
+                            sorted_entries = unique_entries
+                            sorted_schema_dicts = entry_schema_dicts
+                            sorted_schema_specs = entry_schemas
+                            sorted_prompts = [entry[1] for entry in sorted_entries]
+                            base_gen_kw: dict[str, Any] = {
+                                "system_prompt": system_prompt,
+                                "max_tokens": max_tokens,
+                                "temperature": temperature,
+                                "whitespace_flexible": eff_ws,
+                                "batch_size": min(len(sorted_prompts), eff_b_slots),
+                                **clean_extra,
+                            }
+                            if max_whitespace_run is not None and not _engine_accepts_explicit_kwarg(engine, "max_whitespace_run"):
+                                base_gen_kw.pop("max_whitespace_run", None)
+                            if mode is not None:
+                                base_gen_kw["mode"] = mode
+                            if speculative is not None:
+                                base_gen_kw["speculative"] = speculative
+
+                            res = _generate_batch_with_schema_fallback(
+                                engine,
+                                sorted_prompts,
+                                entry_schemas=entry_schemas,
+                                fallback_schema=eff_schema,
+                                base_gen_kw=base_gen_kw,
+                                accepts_per_doc=accepts_per_doc,
+                                eff_b_slots=eff_b_slots,
+                            )
+
+                    mm_res: Any = None
+                    if mm_entries:
+                        mm_prompts = [entry[1] for entry in mm_entries]
+                        mm_raw_imgs = [entry[3] for entry in mm_entries]
+                        mm_gen_kw: dict[str, Any] = {
                             "system_prompt": system_prompt,
                             "max_tokens": max_tokens,
                             "temperature": temperature,
                             "whitespace_flexible": eff_ws,
-                            "batch_size": min(len(sorted_prompts), eff_b_slots),
                             **clean_extra,
                         }
-                        if max_whitespace_run is not None and not _engine_accepts_explicit_kwarg(engine, "max_whitespace_run"):
-                            base_gen_kw.pop("max_whitespace_run", None)
-                        if mode is not None:
-                            base_gen_kw["mode"] = mode
                         if speculative is not None:
-                            base_gen_kw["speculative"] = speculative
-
-                        res = _generate_batch_with_schema_fallback(
+                            mm_gen_kw["speculative"] = speculative
+                        mm_res = _generate_multimodal_batch_with_schema_fallback(
                             engine,
-                            sorted_prompts,
-                            entry_schemas=entry_schemas,
+                            mm_prompts,
+                            mm_raw_imgs,
+                            entry_schemas=mm_schemas,
                             fallback_schema=eff_schema,
-                            base_gen_kw=base_gen_kw,
-                            accepts_per_doc=accepts_per_doc,
+                            base_gen_kw=mm_gen_kw,
                             eff_b_slots=eff_b_slots,
+                            max_soft_tokens=eff_max_soft_tokens,
                         )
                     clear_mlx_arena(clear_thresh_mb)
 
-                    dedup_had_repeats = len(sorted_entries) < len(active_indices)
+                    dedup_had_repeats = len(sorted_entries) < len(text_active_indices)
                     entry_states: list[dict[str, Any]] = []
-                    for out_it, (_first_idx, p_str, orig_positions), item_schema_dict, item_schema_spec in zip(
-                        res.items, sorted_entries, sorted_schema_dicts, sorted_schema_specs
-                    ):
+
+                    def _record_entry_output(
+                        out_it: Any,
+                        p_str: str,
+                        orig_positions: list[int],
+                        item_schema_dict: Mapping[str, Any] | None,
+                        item_schema_spec: str | dict[str, Any] | None,
+                        row_imgs: Sequence[Any] | None = None,
+                    ) -> None:
                         r_text = str(out_it.text)
                         v_json = bool(out_it.valid_json)
                         v_schema = bool(out_it.valid_schema)
@@ -2163,20 +2692,43 @@ def extract_parquet(
                                 "valid_schema": v_schema,
                                 "finish_reason": f_reason,
                                 "risk": float(it_risk),
+                                "images": tuple(row_imgs) if row_imgs else None,
                             }
                         )
 
-                    if dedup_had_repeats:
-                        prompt_toks_tot += sum(prompt_toks_col[idx] for idx in active_indices)
-                        comp_toks_tot += sum(comp_toks_col[idx] for idx in active_indices)
-                    else:
+                    if res is not None:
+                        for out_it, (_first_idx, p_str, orig_positions), item_schema_dict, item_schema_spec in zip(
+                            res.items, sorted_entries, sorted_schema_dicts, sorted_schema_specs
+                        ):
+                            _record_entry_output(
+                                out_it, p_str, orig_positions, item_schema_dict, item_schema_spec, None
+                            )
+                        if dedup_had_repeats:
+                            prompt_toks_tot += sum(prompt_toks_col[idx] for idx in text_active_indices)
+                            comp_toks_tot += sum(comp_toks_col[idx] for idx in text_active_indices)
+                        else:
+                            prompt_toks_tot += int(
+                                res.stats.get("prompt_tokens", sum(it.prompt_tokens for it in res.items))
+                            )
+                            comp_toks_tot += int(
+                                res.stats.get("completion_tokens", sum(it.completion_tokens for it in res.items))
+                            )
+                        tot_dec_sec += float(res.stats.get("decode_sec", 0.0))
+
+                    if mm_res is not None:
+                        for out_it, (_first_idx, p_str, orig_positions, row_imgs), item_schema_dict, item_schema_spec in zip(
+                            mm_res.items, mm_entries, mm_schema_dicts, mm_schemas
+                        ):
+                            _record_entry_output(
+                                out_it, p_str, orig_positions, item_schema_dict, item_schema_spec, row_imgs
+                            )
                         prompt_toks_tot += int(
-                            res.stats.get("prompt_tokens", sum(it.prompt_tokens for it in res.items))
+                            mm_res.stats.get("prompt_tokens", sum(it.prompt_tokens for it in mm_res.items))
                         )
                         comp_toks_tot += int(
-                            res.stats.get("completion_tokens", sum(it.completion_tokens for it in res.items))
+                            mm_res.stats.get("completion_tokens", sum(it.completion_tokens for it in mm_res.items))
                         )
-                    tot_dec_sec += float(res.stats.get("decode_sec", 0.0))
+                        tot_dec_sec += float(mm_res.stats.get("decode_sec", 0.0))
 
                     ran_inline_retry = False
                     if (defer_retries or (int(max_retries) <= 0 and has_retry_hooks)) and (
@@ -2207,6 +2759,8 @@ def extract_parquet(
                                             valid_schema=st["valid_schema"],
                                             extractconf_risk=st["risk"],
                                             response_text=st["text"],
+                                            images=st["images"],
+                                            max_soft_tokens=(eff_max_soft_tokens if st["images"] else None),
                                         )
                                     )
                         if deferred_reqs:
@@ -2252,6 +2806,8 @@ def extract_parquet(
                                             valid_schema=st["valid_schema"],
                                             extractconf_risk=st["risk"],
                                             response_text=st["text"],
+                                            images=st["images"],
+                                            max_soft_tokens=(eff_max_soft_tokens if st["images"] else None),
                                         )
                                     )
                             if not round_reqs:
@@ -2299,10 +2855,10 @@ def extract_parquet(
                                         if emit_extractconf:
                                             risk_col[orig_idx] = st["risk"]
 
-                    if dedup_had_repeats or ran_inline_retry:
+                    if dedup_had_repeats or ran_inline_retry or mm_res is not None:
                         valid_json_tot += sum(1 for idx in active_indices if valid_jsons[idx])
                         valid_schema_tot += sum(1 for idx in active_indices if valid_schemas[idx])
-                    else:
+                    elif res is not None:
                         valid_json_tot += int(
                             res.stats.get("valid_json_count", sum(1 for it in res.items if it.valid_json))
                         )
@@ -2394,6 +2950,8 @@ def extract_jsonl(
     json_schema: str | dict[str, Any] | None = None,
     compact_optional_schema: bool = False,
     text_key: str = "text",
+    image_key: str | None = None,
+    max_soft_tokens: int | None = None,
     schema_key: str | None = None,
     per_doc_grammars: (
         Callable[[Mapping[str, Any]], str | dict[str, Any] | None]
@@ -2430,19 +2988,40 @@ def extract_jsonl(
     **extra_gen_kwargs: Any,
 ) -> dict[str, Any]:
     """Batch-extract structured JSON from a JSON or JSONL file into JSONL."""
+    validated_soft_tokens = _validate_max_soft_tokens(max_soft_tokens)
+    eff_max_soft_tokens = (
+        validated_soft_tokens if validated_soft_tokens is not None else DEFAULT_MAX_SOFT_TOKENS
+    )
     in_p = Path(input_path)
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
     raw_str = in_p.read_text(encoding="utf-8").strip()
     records: list[dict[str, Any]]
-    if raw_str.startswith("["):
+    if not raw_str:
+        records = []
+    elif raw_str.startswith("["):
         loaded = json.loads(raw_str)
         records = [x if isinstance(x, dict) else {text_key: str(x)} for x in loaded]
     else:
         records = [json.loads(line) for line in raw_str.splitlines() if line.strip()]
 
-    prompts = [str(r.get(text_key, "")) for r in records]
+    prompts = ["" if r.get(text_key) is None else str(r.get(text_key, "")) for r in records]
+    row_images: list[list[Any]] | None = (
+        [_normalize_raw_image_cell(r.get(image_key), base_dir=in_p.parent) for r in records]
+        if image_key is not None
+        else None
+    )
+    mm_indices: list[int] = (
+        [i for i, ims in enumerate(row_images) if ims]
+        if row_images is not None
+        else []
+    )
+    text_indices: list[int] = (
+        [i for i, ims in enumerate(row_images) if not ims]
+        if row_images is not None
+        else list(range(len(records)))
+    )
     eff_ws = resolve_engine_whitespace_flexible(engine, whitespace_flexible)
     schema_resolver = _SchemaResolver(
         engine,
@@ -2505,14 +3084,15 @@ def extract_jsonl(
         has_schema=has_any_schema,
         clean_extra=clean_extra,
     )
-    use_roll = False
-    if _engine_supports_rolling(engine) and records:
+    use_roll_text = False
+    if _engine_supports_rolling(engine) and text_indices:
+        text_has_schema = any(entry_schemas[i] is not None for i in text_indices)
         if use_rolling is True:
-            use_roll = True
+            use_roll_text = True
         elif str(use_rolling).strip().lower() == "auto":
-            use_roll = (
+            use_roll_text = (
                 not eff_thinking
-                and (has_any_schema or len(records) > 4 or speculative is False)
+                and (text_has_schema or len(text_indices) > 4 or speculative is False)
                 and eff_mode != "hetero"
             )
 
@@ -2535,50 +3115,175 @@ def extract_jsonl(
             eff_b_slots = adaptation.b_slots
             clear_thresh_mb = max(0, adaptation.cache_limit_mb)
 
-        if use_roll:
-            res_roll, order_roll = _execute_rolling_batch(
-                engine,
-                prompts,
-                pre_encoded_ids=None,
-                system_prompt=system_prompt,
-                entry_schemas=entry_schemas,
-                grammar_cache=grammar_cache,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                whitespace_flexible=eff_ws,
-                max_whitespace_run=max_whitespace_run,
-                b_slots=eff_b_slots,
-                sort_by_length=True,
-                clean_extra=clean_extra,
-                use_chat_template=bool(clean_extra.get("use_chat_template", True)),
-                enable_thinking=eff_thinking,
-            )
-            restored_items: list[Any] = [None] * len(records)
-            for pos_r, orig_r in enumerate(order_roll):
-                restored_items[orig_r] = res_roll.items[pos_r]
-            res = SimpleNamespace(items=restored_items, stats=res_roll.stats)
+        if not mm_indices:
+            # 100% zero-overhead text-only fast path
+            if use_roll_text:
+                res_roll, order_roll = _execute_rolling_batch(
+                    engine,
+                    prompts,
+                    pre_encoded_ids=None,
+                    system_prompt=system_prompt,
+                    entry_schemas=entry_schemas,
+                    grammar_cache=grammar_cache,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    whitespace_flexible=eff_ws,
+                    max_whitespace_run=max_whitespace_run,
+                    b_slots=eff_b_slots,
+                    sort_by_length=True,
+                    clean_extra=clean_extra,
+                    use_chat_template=bool(clean_extra.get("use_chat_template", True)),
+                    enable_thinking=eff_thinking,
+                )
+                restored_items: list[Any] = [None] * len(records)
+                for pos_r, orig_r in enumerate(order_roll):
+                    restored_items[orig_r] = res_roll.items[pos_r]
+                res = SimpleNamespace(items=restored_items, stats=res_roll.stats)
+            else:
+                gen_kw: dict[str, Any] = {
+                    "system_prompt": system_prompt,
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
+                    "whitespace_flexible": eff_ws,
+                    "batch_size": eff_b_slots,
+                    **clean_extra,
+                }
+                if mode is not None:
+                    gen_kw["mode"] = mode
+                if speculative is not None:
+                    gen_kw["speculative"] = speculative
+                res = _generate_batch_with_schema_fallback(
+                    engine,
+                    prompts,
+                    entry_schemas=entry_schemas,
+                    fallback_schema=eff_schema,
+                    base_gen_kw=gen_kw,
+                    accepts_per_doc=_engine_accepts_explicit_kwarg(engine, "per_doc_grammars"),
+                    eff_b_slots=eff_b_slots,
+                )
         else:
-            gen_kw: dict[str, Any] = {
+            combined_items: list[Any] = [None] * len(records)
+            combined_stats: dict[str, Any] = {
+                "docs": 0,
+                "valid_json_count": 0,
+                "valid_schema_count": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "decode_sec": 0.0,
+            }
+            if text_indices:
+                t_prompts = [prompts[i] for i in text_indices]
+                t_schemas = [entry_schemas[i] for i in text_indices]
+                if use_roll_text:
+                    res_roll, order_roll = _execute_rolling_batch(
+                        engine,
+                        t_prompts,
+                        pre_encoded_ids=None,
+                        system_prompt=system_prompt,
+                        entry_schemas=t_schemas,
+                        grammar_cache=grammar_cache,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        whitespace_flexible=eff_ws,
+                        max_whitespace_run=max_whitespace_run,
+                        b_slots=eff_b_slots,
+                        sort_by_length=True,
+                        clean_extra=clean_extra,
+                        use_chat_template=bool(clean_extra.get("use_chat_template", True)),
+                        enable_thinking=eff_thinking,
+                    )
+                    for pos_r, orig_r in enumerate(order_roll):
+                        combined_items[text_indices[orig_r]] = res_roll.items[pos_r]
+                    t_stats = dict(getattr(res_roll, "stats", {}) or {})
+                    t_items_list = list(res_roll.items)
+                else:
+                    gen_kw = {
+                        "system_prompt": system_prompt,
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                        "whitespace_flexible": eff_ws,
+                        "batch_size": min(len(t_prompts), eff_b_slots),
+                        **clean_extra,
+                    }
+                    if mode is not None:
+                        gen_kw["mode"] = mode
+                    if speculative is not None:
+                        gen_kw["speculative"] = speculative
+                    res_txt = _generate_batch_with_schema_fallback(
+                        engine,
+                        t_prompts,
+                        entry_schemas=t_schemas,
+                        fallback_schema=eff_schema,
+                        base_gen_kw=gen_kw,
+                        accepts_per_doc=_engine_accepts_explicit_kwarg(engine, "per_doc_grammars"),
+                        eff_b_slots=eff_b_slots,
+                    )
+                    for sub_i, orig_i in enumerate(text_indices):
+                        combined_items[orig_i] = res_txt.items[sub_i]
+                    t_stats = dict(getattr(res_txt, "stats", {}) or {})
+                    t_items_list = list(res_txt.items)
+                combined_stats["docs"] += int(t_stats.get("docs", len(t_items_list)))
+                combined_stats["valid_json_count"] += int(
+                    t_stats.get("valid_json_count", sum(1 for it in t_items_list if bool(getattr(it, "valid_json", False))))
+                )
+                combined_stats["valid_schema_count"] += int(
+                    t_stats.get("valid_schema_count", sum(1 for it in t_items_list if bool(getattr(it, "valid_schema", True))))
+                )
+                combined_stats["prompt_tokens"] += int(
+                    t_stats.get("prompt_tokens", sum(int(getattr(it, "prompt_tokens", 0) or 0) for it in t_items_list))
+                )
+                combined_stats["completion_tokens"] += int(
+                    t_stats.get("completion_tokens", sum(int(getattr(it, "completion_tokens", 0) or 0) for it in t_items_list))
+                )
+                combined_stats["decode_sec"] += float(t_stats.get("decode_sec", 0.0) or 0.0)
+
+            assert row_images is not None
+            mm_prompts = [prompts[i] for i in mm_indices]
+            mm_imgs = [row_images[i] for i in mm_indices]
+            mm_schemas = [entry_schemas[i] for i in mm_indices]
+            mm_gen_kw = {
                 "system_prompt": system_prompt,
                 "max_tokens": max_tokens,
                 "temperature": temperature,
                 "whitespace_flexible": eff_ws,
-                "batch_size": eff_b_slots,
                 **clean_extra,
             }
-            if mode is not None:
-                gen_kw["mode"] = mode
             if speculative is not None:
-                gen_kw["speculative"] = speculative
-            res = _generate_batch_with_schema_fallback(
+                mm_gen_kw["speculative"] = speculative
+            res_mm = _generate_multimodal_batch_with_schema_fallback(
                 engine,
-                prompts,
-                entry_schemas=entry_schemas,
+                mm_prompts,
+                mm_imgs,
+                entry_schemas=mm_schemas,
                 fallback_schema=eff_schema,
-                base_gen_kw=gen_kw,
-                accepts_per_doc=_engine_accepts_explicit_kwarg(engine, "per_doc_grammars"),
+                base_gen_kw=mm_gen_kw,
                 eff_b_slots=eff_b_slots,
+                max_soft_tokens=eff_max_soft_tokens,
             )
+            for sub_i, orig_i in enumerate(mm_indices):
+                combined_items[orig_i] = res_mm.items[sub_i]
+            m_stats = dict(getattr(res_mm, "stats", {}) or {})
+            combined_stats["docs"] += int(m_stats.get("docs", len(res_mm.items)))
+            combined_stats["valid_json_count"] += int(
+                m_stats.get("valid_json_count", sum(1 for it in res_mm.items if bool(getattr(it, "valid_json", False))))
+            )
+            combined_stats["valid_schema_count"] += int(
+                m_stats.get("valid_schema_count", sum(1 for it in res_mm.items if bool(getattr(it, "valid_schema", True))))
+            )
+            combined_stats["prompt_tokens"] += int(
+                m_stats.get("prompt_tokens", sum(int(getattr(it, "prompt_tokens", 0) or 0) for it in res_mm.items))
+            )
+            combined_stats["completion_tokens"] += int(
+                m_stats.get("completion_tokens", sum(int(getattr(it, "completion_tokens", 0) or 0) for it in res_mm.items))
+            )
+            combined_stats["decode_sec"] += float(m_stats.get("decode_sec", 0.0) or 0.0)
+            combined_stats["multimodal_docs"] = len(mm_indices)
+            combined_stats["max_soft_tokens"] = eff_max_soft_tokens
+            if m_stats.get("multimodal_rolling"):
+                combined_stats["multimodal_rolling"] = True
+            if m_stats.get("use_bidirectional_vision"):
+                combined_stats["use_bidirectional_vision"] = True
+            res = SimpleNamespace(items=combined_items, stats=combined_stats)
         clear_mlx_arena(clear_thresh_mb)
 
     out_stats = dict(getattr(res, "stats", {}) or {})
@@ -2644,6 +3349,8 @@ def extract_jsonl(
                 valid_schema=st["valid_schema"],
                 extractconf_risk=st["risk"],
                 response_text=st["text"],
+                images=(tuple(row_images[idx_r]) if (row_images is not None and row_images[idx_r]) else None),
+                max_soft_tokens=(eff_max_soft_tokens if (row_images is not None and row_images[idx_r]) else None),
             )
             for idx_r, st in enumerate(row_states)
             if _should_retry_row(
@@ -2686,6 +3393,8 @@ def extract_jsonl(
                     valid_schema=st["valid_schema"],
                     extractconf_risk=st["risk"],
                     response_text=st["text"],
+                    images=(tuple(row_images[idx_r]) if (row_images is not None and row_images[idx_r]) else None),
+                    max_soft_tokens=(eff_max_soft_tokens if (row_images is not None and row_images[idx_r]) else None),
                 )
                 for idx_r, st in enumerate(row_states)
                 if _should_retry_row(
@@ -2766,6 +3475,7 @@ def extract_jsonl(
 
 
 __all__ = [
+    "DEFAULT_MAX_SOFT_TOKENS",
     "DEFAULT_RETRY_REASONS",
     "DEFAULT_TEXT_COLUMNS",
     "ExtractRetryRequest",
