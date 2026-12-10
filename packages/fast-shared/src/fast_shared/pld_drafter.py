@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import AbstractSet, Any
 
 import numpy as np
+
+from .grammar import ZeroCloneGaaDSpeculativeVerifier, _effective_rollback_cap, take_ff_prefix
 
 _CORPUS_SENTINEL = -1
 
@@ -62,6 +64,28 @@ class PromptLookupDrafter:
         self._self_indexed_upto = 0
         self._self_anchors.clear()
         self._self_index.clear()
+
+    def snapshot_state(self) -> tuple[int, int, list[tuple[int, int]], dict[tuple[int, ...], int]]:
+        """Capture mutable cursor and incremental self-index state for speculative rollback."""
+        return (
+            int(self._cursor),
+            int(self._self_indexed_upto),
+            list(self._self_anchors),
+            dict(self._self_index),
+        )
+
+    def restore_state(
+        self,
+        snapshot: tuple[int, int, list[tuple[int, int]], dict[tuple[int, ...], int]] | None,
+    ) -> None:
+        """Restore mutable cursor and incremental self-index state from `snapshot_state()`."""
+        if snapshot is None:
+            return
+        cursor, upto, anchors, self_idx = snapshot
+        self._cursor = int(cursor)
+        self._self_indexed_upto = int(upto)
+        self._self_anchors = list(anchors)
+        self._self_index = dict(self_idx)
 
     def _index_vision_tokens(self) -> None:
         n = len(self._vision_ids)
@@ -215,6 +239,84 @@ def _matcher_has_any_pruned_token(
     return True
 
 
+def _token_in_draft_bounds(
+    dt: int,
+    stop_token_ids: AbstractSet[int],
+    vocab_size: int | None,
+    old_to_new: np.ndarray | None,
+) -> bool:
+    if dt in stop_token_ids or dt < 0 or (vocab_size is not None and dt >= int(vocab_size)):
+        return False
+    if old_to_new is not None and (dt >= len(old_to_new) or int(old_to_new[dt]) < 0):
+        return False
+    return True
+
+
+def _splice_ff_drafts_zero_clone(
+    drafts: Sequence[int],
+    matcher: Any,
+    stop_token_ids: AbstractSet[int],
+    *,
+    json_gram: Any,
+    vocab_size: int | None,
+    new_to_old: np.ndarray | None,
+    old_to_new: np.ndarray | None,
+    limit: int,
+    total_cap: int,
+) -> list[int]:
+    """Splice deterministic `compute_ff_tokens()` seamlessly into `drafts` with zero `deep_copy()` calls."""
+    if matcher.is_stopped():
+        return []
+    rb_cap = _effective_rollback_cap(matcher, total_cap)
+    if rb_cap <= 0:
+        return []
+    draft_seq = [int(t) for t in drafts[:limit]]
+    safe: list[int] = []
+    consumed = 0
+    idx = 0
+    try:
+        while len(safe) < rb_cap and not matcher.is_stopped():
+            ff = take_ff_prefix(matcher, stop_token_ids)
+            if ff:
+                clean_ff: list[int] = []
+                for t in ff[: rb_cap - len(safe)]:
+                    if not _token_in_draft_bounds(t, stop_token_ids, vocab_size, old_to_new):
+                        break
+                    clean_ff.append(t)
+                if not clean_ff:
+                    break
+                if not matcher.consume_tokens(clean_ff):
+                    break
+                consumed += len(clean_ff)
+                safe.extend(clean_ff)
+                m_skip = 0
+                while (
+                    m_skip < len(clean_ff)
+                    and (idx + m_skip) < len(draft_seq)
+                    and draft_seq[idx + m_skip] == clean_ff[m_skip]
+                ):
+                    m_skip += 1
+                idx += m_skip
+                continue
+
+            if idx >= len(draft_seq):
+                break
+            if not _matcher_has_any_pruned_token(matcher, json_gram, new_to_old):
+                break
+            dt = draft_seq[idx]
+            if not _token_in_draft_bounds(dt, stop_token_ids, vocab_size, old_to_new):
+                break
+            if int(matcher.try_consume_tokens([dt])) != 1:
+                break
+            consumed += 1
+            safe.append(dt)
+            idx += 1
+    finally:
+        if consumed > 0:
+            matcher.rollback(consumed)
+    return safe
+
+
 def filter_drafts_with_grammar(
     drafts: Sequence[int],
     matcher: Any,
@@ -225,40 +327,102 @@ def filter_drafts_with_grammar(
     new_to_old: np.ndarray | None = None,
     old_to_new: np.ndarray | None = None,
     max_len: int | None = None,
+    splice_ff: bool = False,
+    max_total_len: int | None = None,
 ) -> list[int]:
     """Prefix-filter `drafts` so every speculative step matches greedy `LLMatcher` semantics.
 
-    Stops BEFORE any token that is outside bounds/`old_to_new`, rejected by `matcher`, would put
-    `matcher` into `is_stopped()`, would emit non-empty `compute_ff_tokens()`, or would leave zero
-    valid tokens in `new_to_old`.
+    Uses atomic non-poisoning `try_consume_tokens` + `try/finally: rollback` (ZERO `deep_copy()`
+    calls) whenever `matcher` supports `try_consume_tokens` and `rollback`, falling back to
+    `deep_copy()` only for legacy minimal mocks lacking those methods.
+
+    When `splice_ff=False` (default, 100% backward-compatible): stops BEFORE any token that is
+    outside bounds/`old_to_new`, rejected by `matcher`, would put `matcher` into `is_stopped()`,
+    would emit non-empty `compute_ff_tokens()`, or would leave zero valid tokens in `new_to_old`.
+
+    When `splice_ff=True`: seamlessly splices deterministic `compute_ff_tokens()` runs without
+    aborting (`0` `ff_breaks`), bounded by `max_total_len` (default `128`) and the matcher's
+    safe rollback capacity.
     """
-    if not drafts:
-        return []
-    limit = len(drafts) if max_len is None else max(0, int(max_len))
-    if limit == 0:
-        return []
+    if splice_ff:
+        if max_total_len is not None and int(max_total_len) <= 0:
+            return []
+    else:
+        if not drafts:
+            return []
+        if max_len is not None and int(max_len) <= 0:
+            return []
+    limit = len(drafts) if max_len is None else min(len(drafts), max(0, int(max_len)))
     if matcher is None:
+        if not drafts or limit == 0:
+            return []
         safe_unconstrained: list[int] = []
         for raw_dt in drafts[:limit]:
             dt = int(raw_dt)
-            if dt in stop_token_ids or dt < 0 or (vocab_size is not None and dt >= int(vocab_size)):
-                break
-            if old_to_new is not None and (dt >= len(old_to_new) or int(old_to_new[dt]) < 0):
+            if not _token_in_draft_bounds(dt, stop_token_ids, vocab_size, old_to_new):
                 break
             safe_unconstrained.append(dt)
         return safe_unconstrained
 
     if matcher.is_stopped():
         return []
-    sim = matcher.deep_copy()
-    if not _matcher_has_any_pruned_token(sim, json_gram, new_to_old):
+
+    has_zero_clone = callable(getattr(matcher, "try_consume_tokens", None)) and callable(
+        getattr(matcher, "rollback", None)
+    )
+    if splice_ff:
+        if not has_zero_clone:
+            raise TypeError("filter_drafts_with_grammar(splice_ff=True) requires try_consume_tokens and rollback")
+        eff_total = 128 if max_total_len is None else int(max_total_len)
+        return _splice_ff_drafts_zero_clone(
+            drafts,
+            matcher,
+            stop_token_ids,
+            json_gram=json_gram,
+            vocab_size=vocab_size,
+            new_to_old=new_to_old,
+            old_to_new=old_to_new,
+            limit=limit,
+            total_cap=eff_total,
+        )
+
+    if limit == 0:
         return []
-    safe: list[int] = []
+    if not _matcher_has_any_pruned_token(matcher, json_gram, new_to_old):
+        return []
+
+    if has_zero_clone:
+        rb_cap = _effective_rollback_cap(matcher, limit)
+        if rb_cap <= 0:
+            return []
+        safe: list[int] = []
+        consumed = 0
+        try:
+            for raw_dt in drafts[:rb_cap]:
+                dt = int(raw_dt)
+                if not _token_in_draft_bounds(dt, stop_token_ids, vocab_size, old_to_new):
+                    break
+                if int(matcher.try_consume_tokens([dt])) != 1:
+                    break
+                consumed += 1
+                if matcher.is_stopped():
+                    break
+                if take_ff_prefix(matcher, stop_token_ids):
+                    break
+                if not _matcher_has_any_pruned_token(matcher, json_gram, new_to_old):
+                    break
+                safe.append(dt)
+        finally:
+            if consumed > 0:
+                matcher.rollback(consumed)
+        return safe
+
+    # Legacy fallback for minimal test mocks lacking `try_consume_tokens`/`rollback`.
+    sim = matcher.deep_copy()
+    safe_legacy: list[int] = []
     for raw_dt in drafts[:limit]:
         dt = int(raw_dt)
-        if dt in stop_token_ids or dt < 0 or (vocab_size is not None and dt >= int(vocab_size)):
-            break
-        if old_to_new is not None and (dt >= len(old_to_new) or int(old_to_new[dt]) < 0):
+        if not _token_in_draft_bounds(dt, stop_token_ids, vocab_size, old_to_new):
             break
         if not sim.validate_tokens([dt]):
             break
@@ -266,13 +430,63 @@ def filter_drafts_with_grammar(
             break
         if sim.is_stopped():
             break
-        ff = [int(t) for t in sim.compute_ff_tokens() if int(t) not in stop_token_ids]
-        if ff:
+        if take_ff_prefix(sim, stop_token_ids):
             break
         if not _matcher_has_any_pruned_token(sim, json_gram, new_to_old):
             break
-        safe.append(dt)
-    return safe
+        safe_legacy.append(dt)
+    return safe_legacy
+
+
+def plan_gaad_draft_window(
+    matcher: Any,
+    sim_ctx: Sequence[int],
+    propose_fn: Callable[[Sequence[int], int], Sequence[int]] | None = None,
+    *,
+    pld_drafter: PromptLookupDrafter | None = None,
+    pld_mode: str = "vision+self",
+    stop_token_ids: AbstractSet[int] = frozenset(),
+    json_gram: Any = None,
+    vocab_size: int | None = None,
+    new_to_old: np.ndarray | None = None,
+    old_to_new: np.ndarray | None = None,
+    max_model_tokens: int = 6,
+    max_total_tokens: int = 12,
+    max_rollback_depth: int = 128,
+) -> list[tuple[int, bool]]:
+    """Build an interleaved `(token_id, is_forced_ff)` GaaD draft window with ZERO `deep_copy()` calls.
+
+    Splices deterministic `compute_ff_tokens()` runs directly into the draft plan without
+    `ff_breaks`, rolling back both `matcher` and optional `pld_drafter` state atomically on exit.
+    """
+    if propose_fn is None:
+        if pld_drafter is None:
+            def _empty_propose(_ctx: Sequence[int], _k: int) -> Sequence[int]:
+                return ()
+            eff_propose: Callable[[Sequence[int], int], Sequence[int]] = _empty_propose
+        else:
+            def _pld_propose(ctx: Sequence[int], rem_k: int) -> Sequence[int]:
+                return pld_drafter.draft(ctx, mode=pld_mode, max_k=rem_k)
+            eff_propose = _pld_propose
+    else:
+        eff_propose = propose_fn
+
+    verifier = ZeroCloneGaaDSpeculativeVerifier(
+        stop_token_ids,
+        vocab_size=vocab_size,
+        new_to_old=new_to_old,
+        old_to_new=old_to_new,
+        json_gram=json_gram,
+        max_rollback_depth=max_rollback_depth,
+    )
+    return verifier.build_gaad_draft_plan(
+        matcher,
+        sim_ctx,
+        eff_propose,
+        max_model_tokens=max_model_tokens,
+        max_total_tokens=max_total_tokens,
+        pld_drafter=pld_drafter,
+    )
 
 
 OCRPLDDrafter = PromptLookupDrafter
@@ -281,4 +495,5 @@ __all__ = [
     "OCRPLDDrafter",
     "PromptLookupDrafter",
     "filter_drafts_with_grammar",
+    "plan_gaad_draft_window",
 ]
