@@ -12,6 +12,18 @@ from .apple_vision import (
     normalize_deskew_mode,
     perspective_deskew_image,
 )
+from .conservation_guards import (
+    ANEOODGuardDecision,
+    DEFAULT_ANE_CONF_THRESH,
+    DEFAULT_MAX_ANE_LOW_CONF_RATIO,
+    DEFAULT_MIN_ANE_OOD_LINES,
+    DEFAULT_MIN_MEDIAN_LINE_PX_HEIGHT,
+    OPTICAL_NYQUIST_EPS,
+    compute_median_line_px_height,
+    evaluate_ane_ood_guard,
+    evaluate_composite_ocr_guard,
+    is_math_exempt_line,
+)
 from .markdown_struct import (
     DynamicTableRowGrammar,
     canonicalize_markdown,
@@ -113,8 +125,13 @@ from .types import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "ANEOODGuardDecision",
     "AppleVisionOCR",
     "AutoOCRPipeline",
+    "DEFAULT_ANE_CONF_THRESH",
+    "DEFAULT_MAX_ANE_LOW_CONF_RATIO",
+    "DEFAULT_MIN_ANE_OOD_LINES",
+    "DEFAULT_MIN_MEDIAN_LINE_PX_HEIGHT",
     "DEFAULT_OVIS_GFM_REPO",
     "DEFAULT_OVIS_REPO",
     "DEFAULT_TABLE_MODE",
@@ -143,6 +160,7 @@ __all__ = [
     "SCRIPT_HEAD_LEAD_FILENAME",
     "OCRResult",
     "OCRTimings",
+    "OPTICAL_NYQUIST_EPS",
     "OutputFormat",
     "PacketBoundaryCandidate",
     "PacketBoundaryDecision",
@@ -166,6 +184,7 @@ __all__ = [
     "clip_box",
     "compute_adaptive_max_pixels",
     "compute_file_sha256",
+    "compute_median_line_px_height",
     "compute_missing_numeric_crop_box_px",
     "compute_missing_numeric_crop_boxes_px",
     "deskew_archival_scan_image",
@@ -176,6 +195,8 @@ __all__ = [
     "detect_vertical_split_tables",
     "estimate_scan_skew_angle",
     "estimate_visual_tokens",
+    "evaluate_ane_ood_guard",
+    "evaluate_composite_ocr_guard",
     "extract_and_strip_bbox_img_tags",
     "extract_escalation_regions",
     "extract_normalized_numbers",
@@ -183,6 +204,7 @@ __all__ = [
     "find_filtered_missing_numbers",
     "inspect_ocr_model_dir",
     "is_likely_camera_photo",
+    "is_math_exempt_line",
     "merge_region_markdown",
     "normalize_deskew_mode",
     "normalize_faded_scan_image",
