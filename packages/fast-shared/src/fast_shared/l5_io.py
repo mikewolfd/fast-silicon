@@ -41,6 +41,17 @@ from .kv_quant import (
     concat_compatible_linears,
     linear_quant_spec_key,
 )
+from .l5_d8 import (
+    L5_BOX_CODEC_G64,
+    L5_D8_CODECS,
+    L5_D8_CODEC_3BPW,
+    L5_D8_CODEC_4BPW,
+    VALID_L5_CODECS,
+    VALID_L5_D8_INPUT_TRANSFORMS,
+    L5D8Linear,
+    l5_d8_bpw_for_codec,
+    resolve_l5_codec_for_k,
+)
 from .l5_lattice import (
     L5_DUAL_GRID_VALID_BOX_BITS,
     L5_VALID_BOX_BITS,
@@ -64,11 +75,17 @@ from .l5_metal import (
 
 L5_MANIFEST_FILENAME: str = "l5_manifest.json"
 L5_MANIFEST_FORMAT_VERSION: int = 1
+L5_MANIFEST_FORMAT_VERSION_V2: int = 2
+VALID_L5_MANIFEST_FORMAT_VERSIONS: tuple[int, ...] = (1, 2)
+DEFAULT_L5_CODEC: str = L5_BOX_CODEC_G64
 VALID_L5_MANIFEST_KINDS: tuple[str, ...] = ("dense", "moe", "mixed")
+
+_L5_LINEAR_TYPES: tuple[type, ...] = (L5Linear, L5D8Linear)
 
 _MANIFEST_KNOWN_KEYS: frozenset[str] = frozenset(
     {
         "format_version",
+        "codec",
         "kind",
         "box_bits",
         "symmetric",
@@ -105,12 +122,24 @@ def _validate_l5_box_bits(val: Any, context: str = "") -> int:
     return bits
 
 
-def _validate_l5_input_transform(val: Any, context: str = "") -> str:
-    if not isinstance(val, str) or val not in VALID_L5_INPUT_TRANSFORMS:
+def _validate_l5_codec(val: Any, context: str = "") -> str:
+    if not isinstance(val, str) or val not in VALID_L5_CODECS:
+        suffix = f" in {context}" if context else ""
+        raise ValueError(
+            f"Unsupported L5 codec={val!r}{suffix}; expected one of {VALID_L5_CODECS}"
+        )
+    return val
+
+
+def _validate_l5_input_transform(
+    val: Any, context: str = "", *, codec: str = DEFAULT_L5_CODEC
+) -> str:
+    allowed = VALID_L5_D8_INPUT_TRANSFORMS if codec in L5_D8_CODECS else VALID_L5_INPUT_TRANSFORMS
+    if not isinstance(val, str) or val not in allowed:
         suffix = f" in {context}" if context else ""
         raise ValueError(
             f"Unsupported L5 input_transform={val!r}{suffix}; "
-            f"expected one of {VALID_L5_INPUT_TRANSFORMS}"
+            f"expected one of {allowed}"
         )
     return val
 
@@ -207,6 +236,8 @@ def _validate_projection_spec_entry(
     stem: str,
     raw: Any,
     context: str = "",
+    *,
+    default_codec: str = DEFAULT_L5_CODEC,
 ) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         suffix = f" in {context}" if context else ""
@@ -215,6 +246,9 @@ def _validate_projection_spec_entry(
         )
     entry: dict[str, Any] = dict(raw)
     ctx = f"projection_specs[{stem!r}]" + (f" ({context})" if context else "")
+    if "codec" in entry:
+        entry["codec"] = _validate_l5_codec(entry["codec"], ctx)
+    eff_codec = str(entry.get("codec", default_codec))
     if "box_bits" in entry:
         entry["box_bits"] = _validate_l5_box_bits(entry["box_bits"], ctx)
     if "symmetric" in entry:
@@ -223,8 +257,15 @@ def _validate_projection_spec_entry(
     if "use_subgain" in entry:
         if not isinstance(entry["use_subgain"], bool):
             raise ValueError(f"Expected boolean for use_subgain in {ctx}, got {entry['use_subgain']!r}")
+    if "enable_coarse_bit" in entry:
+        if not isinstance(entry["enable_coarse_bit"], bool):
+            raise ValueError(
+                f"Expected boolean for enable_coarse_bit in {ctx}, got {entry['enable_coarse_bit']!r}"
+            )
     if "input_transform" in entry:
-        entry["input_transform"] = _validate_l5_input_transform(entry["input_transform"], ctx)
+        entry["input_transform"] = _validate_l5_input_transform(
+            entry["input_transform"], ctx, codec=eff_codec
+        )
     if "rht_block_size" in entry:
         entry["rht_block_size"] = _validate_l5_rht_block_size(entry["rht_block_size"], ctx)
     if "rht_seed" in entry:
@@ -233,6 +274,8 @@ def _validate_projection_spec_entry(
         if not isinstance(entry["dual_grid"], bool):
             raise ValueError(f"Expected boolean for dual_grid in {ctx}, got {entry['dual_grid']!r}")
         if entry["dual_grid"]:
+            if eff_codec in L5_D8_CODECS:
+                raise ValueError(f"dual_grid=True is not supported for codec={eff_codec!r} in {ctx}")
             if "box_bits" in entry and entry["box_bits"] not in L5_DUAL_GRID_VALID_BOX_BITS:
                 raise ValueError(
                     f"dual_grid=True requires box_bits in {L5_DUAL_GRID_VALID_BOX_BITS} in {ctx}, "
@@ -259,12 +302,14 @@ class L5LayerManifest:
     layer_files: dict[int, str] = field(default_factory=dict)
     projection_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
     dual_grid: bool = False
+    codec: str = DEFAULT_L5_CODEC
     extra_metadata: dict[str, Any] = field(default_factory=dict)
 
     def resolve_projection_spec(self, key_prefix: str) -> dict[str, Any]:
         """Merge manifest defaults with any per-projection override in ``projection_specs``."""
         norm = _normalize_l5_stem(key_prefix)
         spec: dict[str, Any] = {
+            "codec": str(self.codec),
             "box_bits": int(self.box_bits),
             "symmetric": bool(self.symmetric),
             "use_subgain": bool(self.use_subgain),
@@ -361,15 +406,34 @@ def discover_l5_layer_files(
         "format_version",
         str(manifest_p),
     )
-    if fmt_ver != L5_MANIFEST_FORMAT_VERSION:
+    if fmt_ver not in VALID_L5_MANIFEST_FORMAT_VERSIONS:
         raise ValueError(
             f"Unsupported L5 manifest format_version={fmt_ver} in {manifest_p}; "
-            f"expected {L5_MANIFEST_FORMAT_VERSION}"
+            f"expected one of {VALID_L5_MANIFEST_FORMAT_VERSIONS}"
         )
 
+    if fmt_ver == L5_MANIFEST_FORMAT_VERSION:
+        raw_codec = manifest.get("codec", DEFAULT_L5_CODEC)
+        codec = _validate_l5_codec(raw_codec, str(manifest_p))
+        if codec != DEFAULT_L5_CODEC:
+            raise ValueError(
+                f"L5 manifest format_version=1 in {manifest_p} only supports codec={DEFAULT_L5_CODEC!r}; "
+                f"use format_version=2 for codec={codec!r}"
+            )
+    else:
+        if "codec" not in manifest:
+            raise ValueError(
+                f"L5 manifest format_version=2 in {manifest_p} requires explicit 'codec' field "
+                f"(one of {VALID_L5_CODECS})"
+            )
+        codec = _validate_l5_codec(manifest["codec"], str(manifest_p))
+
     kind = _validate_l5_kind(manifest.get("kind", "dense"), str(manifest_p))
+    default_bb = (
+        l5_d8_bpw_for_codec(codec) + 1 if codec in L5_D8_CODECS else DEFAULT_L5_BOX_BITS
+    )
     box_bits = _validate_l5_box_bits(
-        manifest.get("box_bits", DEFAULT_L5_BOX_BITS), str(manifest_p)
+        manifest.get("box_bits", default_bb), str(manifest_p)
     )
     raw_sym = manifest.get("symmetric", True)
     if not isinstance(raw_sym, bool):
@@ -380,7 +444,7 @@ def discover_l5_layer_files(
             f"Expected boolean for use_subgain in {manifest_p}, got {raw_subgain!r}"
         )
     input_transform = _validate_l5_input_transform(
-        manifest.get("input_transform", "fwht64"), str(manifest_p)
+        manifest.get("input_transform", "fwht64"), str(manifest_p), codec=codec
     )
     rht_block_size = _validate_l5_rht_block_size(
         manifest.get("rht_block_size", DEFAULT_L5_RHT_BLOCK_SIZE), str(manifest_p)
@@ -388,12 +452,20 @@ def discover_l5_layer_files(
     rht_seed = _validate_int_not_bool(
         manifest.get("rht_seed", DEFAULT_L5_RHT_SEED), "rht_seed", str(manifest_p)
     )
-    raw_dg = _validate_l5_dual_grid(
-        box_bits,
-        manifest.get("dual_grid", False),
-        symmetric=raw_sym,
-        context=str(manifest_p),
-    )
+    raw_dg_in = manifest.get("dual_grid", False)
+    if codec in L5_D8_CODECS:
+        if not isinstance(raw_dg_in, bool):
+            raise ValueError(f"Expected boolean for dual_grid in {manifest_p}, got {raw_dg_in!r}")
+        if raw_dg_in:
+            raise ValueError(f"dual_grid=True is not supported for codec={codec!r} in {manifest_p}")
+        raw_dg = False
+    else:
+        raw_dg = _validate_l5_dual_grid(
+            box_bits,
+            raw_dg_in,
+            symmetric=raw_sym,
+            context=str(manifest_p),
+        )
 
     raw_files = manifest.get("layer_files")
     if not isinstance(raw_files, dict) or not raw_files:
@@ -427,17 +499,30 @@ def discover_l5_layer_files(
     for raw_stem, raw_entry in raw_proj_specs.items():
         norm_stem = _normalize_l5_stem(str(raw_stem))
         validated_entry = _validate_projection_spec_entry(
-            norm_stem, raw_entry, str(manifest_p)
+            norm_stem, raw_entry, str(manifest_p), default_codec=codec
         )
+        eff_codec = str(validated_entry.get("codec", codec))
+        if fmt_ver == L5_MANIFEST_FORMAT_VERSION and eff_codec != DEFAULT_L5_CODEC:
+            raise ValueError(
+                f"projection_specs[{norm_stem!r}] in {manifest_p} requires format_version=2 "
+                f"for codec={eff_codec!r}"
+            )
         eff_bits = int(validated_entry.get("box_bits", box_bits))
         eff_sym = bool(validated_entry.get("symmetric", raw_sym))
-        eff_dg = validated_entry.get("dual_grid", raw_dg)
-        _validate_l5_dual_grid(
-            eff_bits,
-            eff_dg,
-            symmetric=eff_sym,
-            context=f"projection_specs[{norm_stem!r}] ({manifest_p})",
-        )
+        eff_dg = validated_entry.get("dual_grid", False if eff_codec in L5_D8_CODECS else raw_dg)
+        if eff_codec in L5_D8_CODECS:
+            if eff_dg:
+                raise ValueError(
+                    f"dual_grid=True is not supported for codec={eff_codec!r} "
+                    f"in projection_specs[{norm_stem!r}] ({manifest_p})"
+                )
+        else:
+            _validate_l5_dual_grid(
+                eff_bits,
+                eff_dg,
+                symmetric=eff_sym,
+                context=f"projection_specs[{norm_stem!r}] ({manifest_p})",
+            )
         proj_specs[norm_stem] = validated_entry
 
     extra_meta = {
@@ -457,6 +542,7 @@ def discover_l5_layer_files(
         layer_files=dict(sorted(parsed_files.items())),
         projection_specs=proj_specs,
         dual_grid=raw_dg,
+        codec=codec,
         extra_metadata=extra_meta,
     )
 
@@ -550,24 +636,39 @@ def write_l5_manifest(
     rht_seed: int = DEFAULT_L5_RHT_SEED,
     projection_specs: Mapping[str, Mapping[str, Any]] | None = None,
     dual_grid: bool = False,
+    codec: str = DEFAULT_L5_CODEC,
+    format_version: int | None = None,
     extra_metadata: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Validate and atomically write ``l5_manifest.json`` into ``l5_dir``."""
+    """Validate and atomically write ``l5_manifest.json`` into ``l5_dir``.
+
+    Automatically bumps ``format_version`` to ``2`` (with fail-closed required ``codec``)
+    whenever ``codec != "l5_box_g64"`` or any ``projection_specs`` entry specifies a non-default
+    codec; stays ``format_version == 1`` for pure ``l5_box_g64`` manifests unless explicitly requested.
+    """
     l5_root = Path(l5_dir).expanduser().resolve()
     l5_root.mkdir(parents=True, exist_ok=True)
 
     v_kind = _validate_l5_kind(kind)
+    v_codec = _validate_l5_codec(codec, "write_l5_manifest")
     v_bits = _validate_l5_box_bits(box_bits)
-    v_tf = _validate_l5_input_transform(input_transform)
+    v_tf = _validate_l5_input_transform(input_transform, "write_l5_manifest", codec=v_codec)
     v_rbs = _validate_l5_rht_block_size(rht_block_size)
     v_seed = _validate_int_not_bool(rht_seed, "rht_seed")
     if not isinstance(symmetric, bool):
         raise ValueError(f"Expected boolean for symmetric, got {symmetric!r}")
     if not isinstance(use_subgain, bool):
         raise ValueError(f"Expected boolean for use_subgain, got {use_subgain!r}")
-    v_dg = _validate_l5_dual_grid(
-        v_bits, dual_grid, symmetric=symmetric, context="write_l5_manifest"
-    )
+    if v_codec in L5_D8_CODECS:
+        if not isinstance(dual_grid, bool):
+            raise ValueError(f"Expected boolean for dual_grid, got {dual_grid!r}")
+        if dual_grid:
+            raise ValueError(f"dual_grid=True is not supported for codec={v_codec!r}")
+        v_dg = False
+    else:
+        v_dg = _validate_l5_dual_grid(
+            v_bits, dual_grid, symmetric=symmetric, context="write_l5_manifest"
+        )
     if not layer_files:
         raise ValueError("layer_files must be non-empty")
 
@@ -583,30 +684,67 @@ def write_l5_manifest(
     if projection_specs:
         for raw_stem, raw_entry in sorted(projection_specs.items()):
             stem = _normalize_l5_stem(str(raw_stem))
-            validated_entry = _validate_projection_spec_entry(stem, raw_entry)
+            validated_entry = _validate_projection_spec_entry(
+                stem, raw_entry, default_codec=v_codec
+            )
+            eff_codec = str(validated_entry.get("codec", v_codec))
             eff_bits = int(validated_entry.get("box_bits", v_bits))
             eff_sym = bool(validated_entry.get("symmetric", symmetric))
-            eff_dg = validated_entry.get("dual_grid", v_dg)
-            _validate_l5_dual_grid(
-                eff_bits,
-                eff_dg,
-                symmetric=eff_sym,
-                context=f"projection_specs[{stem!r}]",
-            )
+            eff_dg = validated_entry.get("dual_grid", False if eff_codec in L5_D8_CODECS else v_dg)
+            if eff_codec in L5_D8_CODECS:
+                if eff_dg:
+                    raise ValueError(
+                        f"dual_grid=True is not supported for codec={eff_codec!r} "
+                        f"in projection_specs[{stem!r}]"
+                    )
+            else:
+                _validate_l5_dual_grid(
+                    eff_bits,
+                    eff_dg,
+                    symmetric=eff_sym,
+                    context=f"projection_specs[{stem!r}]",
+                )
             norm_proj_specs[stem] = validated_entry
 
+    uses_non_default_codec = v_codec != DEFAULT_L5_CODEC or any(
+        str(entry.get("codec", v_codec)) != DEFAULT_L5_CODEC
+        for entry in norm_proj_specs.values()
+    )
+    if format_version is None:
+        eff_ver = (
+            L5_MANIFEST_FORMAT_VERSION_V2
+            if uses_non_default_codec
+            else L5_MANIFEST_FORMAT_VERSION
+        )
+    else:
+        eff_ver = _validate_int_not_bool(format_version, "format_version", "write_l5_manifest")
+        if eff_ver not in VALID_L5_MANIFEST_FORMAT_VERSIONS:
+            raise ValueError(
+                f"Unsupported format_version={eff_ver}; expected one of {VALID_L5_MANIFEST_FORMAT_VERSIONS}"
+            )
+        if eff_ver == L5_MANIFEST_FORMAT_VERSION and uses_non_default_codec:
+            raise ValueError(
+                f"format_version=1 cannot represent non-default codec {v_codec!r}; use format_version=2"
+            )
+
     payload: dict[str, Any] = {
-        "format_version": L5_MANIFEST_FORMAT_VERSION,
-        "kind": v_kind,
-        "box_bits": v_bits,
-        "symmetric": symmetric,
-        "use_subgain": use_subgain,
-        "input_transform": v_tf,
-        "rht_block_size": v_rbs,
-        "rht_seed": v_seed,
-        "dual_grid": v_dg,
-        "layer_files": norm_files,
+        "format_version": eff_ver,
     }
+    if eff_ver == L5_MANIFEST_FORMAT_VERSION_V2:
+        payload["codec"] = v_codec
+    payload.update(
+        {
+            "kind": v_kind,
+            "box_bits": v_bits,
+            "symmetric": symmetric,
+            "use_subgain": use_subgain,
+            "input_transform": v_tf,
+            "rht_block_size": v_rbs,
+            "rht_seed": v_seed,
+            "dual_grid": v_dg,
+            "layer_files": norm_files,
+        }
+    )
     if norm_proj_specs:
         payload["projection_specs"] = norm_proj_specs
     if extra_metadata:
@@ -649,11 +787,11 @@ def interleave_l5_q_gate_to_q_proj(
 
 
 def split_l5_q_proj_to_q_gate(
-    lin: L5Linear,
+    lin: L5Linear | L5D8Linear,
     num_q_heads: int,
     head_dim: int,
-) -> tuple[L5Linear, L5Linear]:
-    """Split an interleaved Qwen3.5 ``L5Linear`` ``q_proj`` into ``(q_only, gate_only)`` (``0.0 ULP``)."""
+) -> tuple[L5Linear | L5D8Linear, L5Linear | L5D8Linear]:
+    """Split an interleaved Qwen3.5 ``L5Linear``/``L5D8Linear`` ``q_proj`` into ``(q_only, gate_only)`` (``0.0 ULP``)."""
     out_half = int(num_q_heads) * int(head_dim)
     if int(lin.out_features) != 2 * out_half:
         raise ValueError(
@@ -664,6 +802,18 @@ def split_l5_q_proj_to_q_gate(
         bq, bg = permute_q_proj_rows_to_q_gate(lin.bias, int(num_q_heads), int(head_dim))
     else:
         bq, bg = None, None
+    if isinstance(lin, L5D8Linear):
+        common_d8 = dict(
+            bpw=lin.bpw,
+            input_transform=lin.input_transform,
+            enable_coarse_bit=lin.enable_coarse_bit,
+            rht_sign_bits=lin.rht_sign_bits,
+            rht_seed=lin.rht_seed,
+            rht_block_size=lin.rht_block_size,
+            backend=lin.backend,
+            tiled_min_tokens=lin.tiled_min_tokens,
+        )
+        return L5D8Linear(fq, bias=bq, **common_d8), L5D8Linear(fg, bias=bg, **common_d8)
     common = dict(
         box_bits=lin.box_bits,
         symmetric=lin.symmetric,
@@ -679,14 +829,34 @@ def split_l5_q_proj_to_q_gate(
     return L5Linear(fq, bias=bq, **common), L5Linear(fg, bias=bg, **common)
 
 
-def l5_linear_spec_key(lin: L5Linear) -> tuple[Any, ...]:
-    """Return a hashable spec key identifying axis-0 fusion compatibility for ``L5Linear``."""
+def l5_linear_spec_key(lin: L5Linear | L5D8Linear) -> tuple[Any, ...]:
+    """Return a hashable spec key identifying axis-0 fusion compatibility for ``L5Linear``/``L5D8Linear``.
+
+    Always includes ``codec`` (``"l5_box_g64"`` vs ``"l5_d8_g128_4bpw"`` / ``"l5_d8_g128_3bpw"``)
+    so shape-identical tensors from different wire codecs can never be horizontally fused.
+    """
+    codec = str(getattr(lin, "codec", DEFAULT_L5_CODEC))
     rht_tag: bytes | None = None
     if lin.input_transform == "rht4096" and lin.rht_sign_bits is not None:
         mx.eval(lin.rht_sign_bits)  # guard: allow-eval
         rht_tag = np.asarray(lin.rht_sign_bits, dtype=np.uint32).tobytes()
+    if isinstance(lin, L5D8Linear):
+        return (
+            "l5",
+            codec,
+            int(lin.bpw),
+            bool(lin.enable_coarse_bit),
+            str(lin.input_transform),
+            int(lin.rht_seed) if lin.input_transform == "rht4096" else 0,
+            int(lin.rht_block_size) if lin.input_transform == "rht4096" else 0,
+            rht_tag,
+            str(lin.backend),
+            int(lin.tiled_min_tokens),
+            lin.bias is not None,
+        )
     return (
         "l5",
+        codec,
         int(lin.box_bits),
         bool(lin.symmetric),
         bool(lin.use_subgain),
@@ -701,8 +871,10 @@ def l5_linear_spec_key(lin: L5Linear) -> tuple[Any, ...]:
     )
 
 
-def concat_compatible_l5_linears(mods: Sequence[L5Linear]) -> L5Linear:
-    """Horizontally concatenate axis-0 rows of compatible ``L5Linear`` modules (``0.0 ULP``)."""
+def concat_compatible_l5_linears(
+    mods: Sequence[L5Linear | L5D8Linear],
+) -> L5Linear | L5D8Linear:
+    """Horizontally concatenate axis-0 rows of compatible ``L5Linear`` or ``L5D8Linear`` modules (``0.0 ULP``)."""
     if not mods:
         raise ValueError("mods must be non-empty")
     if len(mods) == 1:
@@ -726,6 +898,19 @@ def concat_compatible_l5_linears(mods: Sequence[L5Linear]) -> L5Linear:
     else:
         bias_cat = None
         mx.eval(fused_cat)  # guard: allow-eval
+    if isinstance(first, L5D8Linear):
+        return L5D8Linear(
+            fused_cat,
+            bias=bias_cat,
+            bpw=first.bpw,
+            input_transform=first.input_transform,
+            enable_coarse_bit=first.enable_coarse_bit,
+            rht_sign_bits=first.rht_sign_bits,
+            rht_seed=first.rht_seed,
+            rht_block_size=first.rht_block_size,
+            backend=first.backend,
+            tiled_min_tokens=first.tiled_min_tokens,
+        )
     return L5Linear(
         fused_cat,
         bias=bias_cat,
@@ -743,10 +928,10 @@ def concat_compatible_l5_linears(mods: Sequence[L5Linear]) -> L5Linear:
 
 
 def _linear_out_features(mod: nn.Module) -> int:
-    if isinstance(mod, L5Linear):
+    if isinstance(mod, _L5_LINEAR_TYPES):
         return int(mod.out_features)
     inner = getattr(mod, "linear", mod)
-    if isinstance(inner, L5Linear):
+    if isinstance(inner, _L5_LINEAR_TYPES):
         return int(inner.out_features)
     return int(inner.weight.shape[0])
 
@@ -756,11 +941,11 @@ def build_l5_bucketed_linear_group(
     *,
     enable_fusion: bool = True,
 ) -> SpecBucketedLinearGroup:
-    """Build a `SpecBucketedLinearGroup` supporting ``L5Linear``, ``Linear``, and ``QuantizedLinear``.
+    """Build a `SpecBucketedLinearGroup` supporting ``L5Linear``, ``L5D8Linear``, ``Linear``, and ``QuantizedLinear``.
 
-    Compatible ``L5Linear`` projections sharing an input ``x`` are concatenated along axis 0 into
-    a single ``L5Linear`` kernel launch (0.0 ULP exact), while mismatched L5 tiers or unquantized
-    siblings remain in separate spec buckets automatically.
+    Compatible ``L5Linear`` / ``L5D8Linear`` projections sharing an input ``x`` and codec are
+    concatenated along axis 0 into a single kernel launch (0.0 ULP exact), while mismatched
+    codecs, L5 tiers, or unquantized siblings remain in separate spec buckets automatically.
     """
     if not named_linears:
         raise ValueError("named_linears must be non-empty")
@@ -769,7 +954,7 @@ def build_l5_bucketed_linear_group(
 
     grouped: OrderedDict[tuple[Any, ...], list[tuple[str, nn.Module]]] = OrderedDict()
     for nm, mod in named_linears:
-        if isinstance(mod, L5Linear):
+        if isinstance(mod, _L5_LINEAR_TYPES):
             key: tuple[Any, ...] = l5_linear_spec_key(mod)
         else:
             key = ("std", linear_quant_spec_key(mod))
@@ -801,12 +986,12 @@ def build_l5_bucketed_linear_group(
 
 
 def extract_l5_linear_tensors(
-    mod: L5Linear,
+    mod: L5Linear | L5D8Linear,
     key_prefix: str,
     *,
     include_rht_sign_bits: bool = False,
 ) -> dict[str, mx.array]:
-    """Extract canonical safetensors entries for one ``L5Linear``."""
+    """Extract canonical safetensors entries for one ``L5Linear`` or ``L5D8Linear``."""
     stem = _normalize_l5_stem(key_prefix)
     out: dict[str, mx.array] = {f"{stem}.fused": mod.fused}
     if mod.bias is not None:
@@ -889,6 +1074,7 @@ def _resolve_effective_spec(
     key_prefix: str,
     *,
     manifest: L5LayerManifest | None,
+    codec: str | None = None,
     box_bits: int | None,
     symmetric: bool | None,
     use_subgain: bool | None,
@@ -901,6 +1087,7 @@ def _resolve_effective_spec(
         spec = manifest.resolve_projection_spec(key_prefix)
     else:
         spec = {
+            "codec": DEFAULT_L5_CODEC,
             "box_bits": DEFAULT_L5_BOX_BITS,
             "symmetric": True,
             "use_subgain": True,
@@ -909,6 +1096,10 @@ def _resolve_effective_spec(
             "rht_seed": DEFAULT_L5_RHT_SEED,
             "dual_grid": False,
         }
+    if codec is not None:
+        spec["codec"] = _validate_l5_codec(codec, key_prefix)
+    eff_codec = str(spec.get("codec", DEFAULT_L5_CODEC))
+    spec["codec"] = eff_codec
     if box_bits is not None:
         spec["box_bits"] = _validate_l5_box_bits(box_bits, key_prefix)
     if symmetric is not None:
@@ -920,17 +1111,24 @@ def _resolve_effective_spec(
             raise ValueError(f"Expected boolean for dual_grid in {key_prefix}, got {dual_grid!r}")
         spec["dual_grid"] = dual_grid
     if input_transform is not None:
-        spec["input_transform"] = _validate_l5_input_transform(input_transform, key_prefix)
+        spec["input_transform"] = _validate_l5_input_transform(
+            input_transform, key_prefix, codec=eff_codec
+        )
     if rht_block_size is not None:
         spec["rht_block_size"] = _validate_l5_rht_block_size(rht_block_size, key_prefix)
     if rht_seed is not None:
         spec["rht_seed"] = _validate_int_not_bool(rht_seed, "rht_seed", key_prefix)
-    spec["dual_grid"] = _validate_l5_dual_grid(
-        int(spec["box_bits"]),
-        spec.get("dual_grid", False),
-        symmetric=bool(spec["symmetric"]),
-        context=key_prefix,
-    )
+    if eff_codec in L5_D8_CODECS:
+        if spec.get("dual_grid", False):
+            raise ValueError(f"dual_grid=True is not supported for codec={eff_codec!r} in {key_prefix}")
+        spec["dual_grid"] = False
+    else:
+        spec["dual_grid"] = _validate_l5_dual_grid(
+            int(spec["box_bits"]),
+            spec.get("dual_grid", False),
+            symmetric=bool(spec["symmetric"]),
+            context=key_prefix,
+        )
     return spec
 
 
@@ -939,6 +1137,7 @@ def load_l5_linear(
     key_prefix: str,
     *,
     manifest: L5LayerManifest | None = None,
+    codec: str | None = None,
     box_bits: int | None = None,
     symmetric: bool | None = None,
     use_subgain: bool | None = None,
@@ -949,8 +1148,8 @@ def load_l5_linear(
     backend: str = "auto",
     tiled_min_tokens: int = DEFAULT_L5_DENSE_TILED_MIN_TOKENS,
     fallback_bias: mx.array | None = None,
-) -> L5Linear:
-    """Construct an ``L5Linear`` from a loaded layer tensor dict and manifest metadata."""
+) -> L5Linear | L5D8Linear:
+    """Construct an ``L5Linear`` or ``L5D8Linear`` from a loaded layer tensor dict and manifest metadata."""
     _validate_l5_backend(backend)
     stem = _normalize_l5_stem(key_prefix)
     fused_key = f"{stem}.fused"
@@ -973,6 +1172,7 @@ def load_l5_linear(
     spec = _resolve_effective_spec(
         stem,
         manifest=manifest,
+        codec=codec,
         box_bits=box_bits,
         symmetric=symmetric,
         use_subgain=use_subgain,
@@ -981,6 +1181,20 @@ def load_l5_linear(
         rht_block_size=rht_block_size,
         rht_seed=rht_seed,
     )
+    eff_codec = str(spec["codec"])
+    if eff_codec in L5_D8_CODECS:
+        return L5D8Linear(
+            fused,
+            bias=bias,
+            bpw=l5_d8_bpw_for_codec(eff_codec),
+            input_transform=str(spec["input_transform"]),
+            enable_coarse_bit=bool(spec.get("enable_coarse_bit", True)),
+            rht_sign_bits=rht_sb,
+            rht_seed=int(spec["rht_seed"]),
+            rht_block_size=int(spec["rht_block_size"]),
+            backend=backend,
+            tiled_min_tokens=int(tiled_min_tokens),
+        )
     return L5Linear(
         fused,
         bias=bias,
@@ -997,10 +1211,25 @@ def load_l5_linear(
     )
 
 
-def _slice_l5_linear_rows(lin: L5Linear, start: int, end: int) -> L5Linear:
-    """Slice contiguous output rows ``[start:end]`` of an ``L5Linear`` (``0.0 ULP`` exact)."""
+def _slice_l5_linear_rows(
+    lin: L5Linear | L5D8Linear, start: int, end: int
+) -> L5Linear | L5D8Linear:
+    """Slice contiguous output rows ``[start:end]`` of an ``L5Linear`` or ``L5D8Linear`` (``0.0 ULP`` exact)."""
     f_sl = mx.contiguous(lin.fused[start:end])
     b_sl = mx.contiguous(lin.bias[start:end]) if lin.bias is not None else None
+    if isinstance(lin, L5D8Linear):
+        return L5D8Linear(
+            f_sl,
+            bias=b_sl,
+            bpw=lin.bpw,
+            input_transform=lin.input_transform,
+            enable_coarse_bit=lin.enable_coarse_bit,
+            rht_sign_bits=lin.rht_sign_bits,
+            rht_seed=lin.rht_seed,
+            rht_block_size=lin.rht_block_size,
+            backend=lin.backend,
+            tiled_min_tokens=lin.tiled_min_tokens,
+        )
     return L5Linear(
         f_sl,
         bias=b_sl,
@@ -1019,7 +1248,7 @@ def _slice_l5_linear_rows(lin: L5Linear, start: int, end: int) -> L5Linear:
 
 def _refresh_gemma4_dict_qkv_splits(
     layer: dict[str, Any],
-    qkv_l5: L5Linear,
+    qkv_l5: L5Linear | L5D8Linear,
     *,
     old_q_split: Any = None,
     old_kv_only: Any = None,
@@ -1195,7 +1424,7 @@ def _unwrap_group(grp: Any) -> SpecBucketedLinearGroup:
 
 
 def _unwrap_linear(mod: Any) -> nn.Module:
-    if isinstance(mod, L5Linear):
+    if isinstance(mod, _L5_LINEAR_TYPES):
         return mod
     inner = getattr(mod, "linear", mod)
     return inner
@@ -1239,6 +1468,23 @@ def _split_bucket_module(
 
     edges = [0, *(int(s) for s in stops), _linear_out_features(m)]
     out: dict[str, nn.Module] = {}
+    if isinstance(m, L5D8Linear):
+        common_d8 = dict(
+            bpw=m.bpw,
+            input_transform=m.input_transform,
+            enable_coarse_bit=m.enable_coarse_bit,
+            rht_sign_bits=m.rht_sign_bits,
+            rht_seed=m.rht_seed,
+            rht_block_size=m.rht_block_size,
+            backend=m.backend,
+            tiled_min_tokens=m.tiled_min_tokens,
+        )
+        for nm, s0, s1 in zip(sub_names, edges[:-1], edges[1:]):
+            f_sl = mx.contiguous(m.fused[s0:s1])
+            b_sl = mx.contiguous(m.bias[s0:s1]) if m.bias is not None else None
+            out[nm] = L5D8Linear(f_sl, bias=b_sl, **common_d8)
+        return out
+
     if isinstance(m, L5Linear):
         common = dict(
             box_bits=m.box_bits,
@@ -1303,10 +1549,14 @@ def _unpack_group_to_named_modules(grp: Any) -> OrderedDict[str, nn.Module]:
 
 
 def _module_spec_diff(
-    mod: L5Linear | L5ExpertProjection,
+    mod: L5Linear | L5D8Linear | L5ExpertProjection,
     defaults: Mapping[str, Any],
 ) -> dict[str, Any]:
     diff: dict[str, Any] = {}
+    mod_codec = str(getattr(mod, "codec", DEFAULT_L5_CODEC))
+    def_codec = str(defaults.get("codec", DEFAULT_L5_CODEC))
+    if mod_codec != def_codec:
+        diff["codec"] = mod_codec
     if int(mod.box_bits) != int(defaults["box_bits"]):
         diff["box_bits"] = int(mod.box_bits)
     if bool(mod.symmetric) != bool(defaults["symmetric"]):
@@ -1389,12 +1639,33 @@ def _select_l5_linear_with_optional_h_diag(
     adaptive_fwht_gate: bool = False,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
-) -> L5Linear:
+) -> L5Linear | L5D8Linear:
+    req_codec = str(spec.get("codec", DEFAULT_L5_CODEC))
     box_bits = int(spec["box_bits"])
     sym = bool(spec["symmetric"])
     subgain = bool(spec["use_subgain"])
     dg = bool(spec.get("dual_grid", False))
     in_tf = str(spec["input_transform"])
+
+    if req_codec in L5_D8_CODECS:
+        w_chk, _ = _extract_dense_weight_and_bias(m)
+        k_dim = int(w_chk.shape[1])
+        eff_codec, fb_bits = resolve_l5_codec_for_k(req_codec, k_dim)
+        if eff_codec in L5_D8_CODECS:
+            return L5D8Linear.from_linear(
+                m,
+                bpw=l5_d8_bpw_for_codec(eff_codec),
+                input_transform=in_tf,
+                encoder_mode=encoder_mode,
+                enable_coarse_bit=bool(spec.get("enable_coarse_bit", True)),
+                rht_seed=int(spec["rht_seed"]),
+                rht_block_size=int(spec["rht_block_size"]),
+                backend=backend,
+            )
+        # Non-128-divisible shape (e.g. Gemma-4 K=704 = 11x64): automatic fallback to l5_box_g64.
+        box_bits = fb_bits
+        if in_tf == "fwht128":
+            in_tf = "fwht64"
 
     # Standalone L5Linear has no runtime input permutation; ESG_32 is only mathematically
     # valid via paired `apply_swiglu_esg_permutation` on `(gate, up, down)` BEFORE packing.
@@ -1499,9 +1770,9 @@ def _quantize_or_reuse_l5_linear(
     adaptive_fwht_gate: bool = False,
     use_esg: bool = False,
     damp_ratio: float = 0.0,
-) -> tuple[L5Linear, dict[str, Any]]:
+) -> tuple[L5Linear | L5D8Linear, dict[str, Any]]:
     m = _unwrap_linear(mod)
-    if isinstance(m, L5Linear):
+    if isinstance(m, _L5_LINEAR_TYPES):
         diff = _module_spec_diff(m, defaults)
         if stem in proj_overrides:
             merged = dict(proj_overrides[stem])
@@ -1529,6 +1800,7 @@ def _quantize_or_reuse_l5_linear(
     if override:
         for k, v in override.items():
             if k not in (
+                "codec",
                 "box_bits",
                 "symmetric",
                 "use_subgain",
@@ -1740,6 +2012,7 @@ def save_l5_model_dir(
     l5_dir: str | Path,
     *,
     layers: Sequence[int] | None = None,
+    codec: str = DEFAULT_L5_CODEC,
     box_bits: int = DEFAULT_L5_BOX_BITS,
     encoder_mode: str = "fast",
     use_subgain: bool = True,
@@ -1757,6 +2030,7 @@ def save_l5_model_dir(
     fused_swiglu_min_rows: int = DEFAULT_L5_FUSED_SWIGLU_MIN_ROWS,
     chunk_rows: int = 8192,
     dual_grid: bool | str = "auto",
+    enable_coarse_bit: bool = True,
     extra_metadata: Mapping[str, Any] | None = None,
     h_diag_map: Mapping[str, Any] | None = None,
     adaptive_fwht_gate: bool = False,
@@ -1771,12 +2045,21 @@ def save_l5_model_dir(
       - ``Qwen4LanguageModel`` MoE layers (``mlp.switch_mlp`` -> ``FastL5SwitchGLUAdapter``).
       - Generic ``nn.Module`` dense decoder layers (``self_attn.{q,k,v,o}_proj``,
         ``mlp.{gate,up,down}_proj``).
+      - Half-Major v2 ``codec="l5_d8_g128_4bpw"`` / ``"l5_d8_g128_3bpw"`` with automatic
+        ``format_version=2`` manifest bump and automatic ``l5_box_g64`` fallback on shapes
+        with ``K % 128 != 0`` (e.g., Gemma-4 ``K = 704``).
 
     When ``in_place=True``, each quantized layer immediately replaces its base weights on ``model``
     and calls ``mx.clear_cache()`` so memory decreases monotonically during conversion.
     """
-    v_bits = _validate_l5_box_bits(box_bits)
-    v_tf = _validate_l5_input_transform(input_transform)
+    v_codec = _validate_l5_codec(codec, "save_l5_model_dir")
+    eff_default_bits = (
+        l5_d8_bpw_for_codec(v_codec) + 1
+        if (v_codec in L5_D8_CODECS and box_bits == DEFAULT_L5_BOX_BITS)
+        else box_bits
+    )
+    v_bits = _validate_l5_box_bits(eff_default_bits)
+    v_tf = _validate_l5_input_transform(input_transform, "save_l5_model_dir", codec=v_codec)
     v_rbs = _validate_l5_rht_block_size(rht_block_size)
     v_seed = _validate_int_not_bool(rht_seed, "rht_seed")
     if not isinstance(symmetric, bool):
@@ -1784,9 +2067,14 @@ def save_l5_model_dir(
     if not isinstance(use_subgain, bool):
         raise ValueError(f"Expected boolean for use_subgain, got {use_subgain!r}")
     is_auto_dg = isinstance(dual_grid, str) and dual_grid == "auto"
-    v_dg = _resolve_l5_dual_grid(
-        v_bits, dual_grid, symmetric=symmetric, context="save_l5_model_dir"
-    )
+    if v_codec in L5_D8_CODECS:
+        if not is_auto_dg and dual_grid:
+            raise ValueError(f"dual_grid=True is not supported for codec={v_codec!r}")
+        v_dg = False
+    else:
+        v_dg = _resolve_l5_dual_grid(
+            v_bits, dual_grid, symmetric=symmetric, context="save_l5_model_dir"
+        )
     _validate_l5_backend(backend)
 
     l5_root = Path(l5_dir).expanduser().resolve()
@@ -1810,10 +2098,12 @@ def save_l5_model_dir(
             raise ValueError(f"Layer index {li} out of range [0, {num_layers})")
 
     defaults: dict[str, Any] = {
+        "codec": v_codec,
         "box_bits": v_bits,
         "symmetric": symmetric,
         "use_subgain": use_subgain,
         "dual_grid": v_dg,
+        "enable_coarse_bit": bool(enable_coarse_bit),
         "input_transform": v_tf,
         "rht_block_size": v_rbs,
         "rht_seed": v_seed,
@@ -1822,10 +2112,17 @@ def save_l5_model_dir(
     if projection_specs:
         for raw_stem, raw_entry in projection_specs.items():
             s = _normalize_l5_stem(str(raw_stem))
-            validated_entry = _validate_projection_spec_entry(s, raw_entry)
+            validated_entry = _validate_projection_spec_entry(s, raw_entry, default_codec=v_codec)
+            eff_codec = str(validated_entry.get("codec", v_codec))
             eff_bits = int(validated_entry.get("box_bits", v_bits))
             eff_sym = bool(validated_entry.get("symmetric", symmetric))
-            if "dual_grid" in validated_entry:
+            if eff_codec in L5_D8_CODECS:
+                if validated_entry.get("dual_grid", False):
+                    raise ValueError(
+                        f"dual_grid=True is not supported for codec={eff_codec!r} "
+                        f"in projection_specs[{s!r}]"
+                    )
+            elif "dual_grid" in validated_entry:
                 _validate_l5_dual_grid(
                     eff_bits,
                     validated_entry["dual_grid"],
@@ -1929,7 +2226,7 @@ def save_l5_model_dir(
             )
             for key_name, stem in dict_proj_map:
                 sub = layer.get(key_name)
-                if sub is not None and isinstance(_unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, L5Linear)):
+                if sub is not None and isinstance(_unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, *_L5_LINEAR_TYPES)):
                     src_mod = dict_esg_mods.get(key_name, sub)
                     eff_kw = dict_mlp_wcvp_kw if key_name in ("gate_up_proj", "down_proj") else wcvp_no_esg_kw
                     l5_m, diff = _quantize_or_reuse_l5_linear(
@@ -2105,8 +2402,8 @@ def save_l5_model_dir(
             q_stem = f"{lpx}.self_attn.q_proj"
             q_sub, g_sub = named_qkvg["q"], named_qkvg["gate"]
             if (
-                not isinstance(_unwrap_linear(q_sub), L5Linear)
-                and not isinstance(_unwrap_linear(g_sub), L5Linear)
+                not isinstance(_unwrap_linear(q_sub), _L5_LINEAR_TYPES)
+                and not isinstance(_unwrap_linear(g_sub), _L5_LINEAR_TYPES)
                 and _lookup_h_diag(h_diag_map, q_stem) is not None
             ):
                 wq_d, bq_d = _extract_dense_weight_and_bias(q_sub)
@@ -2235,7 +2532,7 @@ def save_l5_model_dir(
         elif self_attn is not None and not hasattr(mlp, "switch_mlp"):
             for proj_attr in ("q_proj", "k_proj", "v_proj", "o_proj"):
                 sub = getattr(self_attn, proj_attr, None)
-                if isinstance(_unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, L5Linear)):
+                if isinstance(_unwrap_linear(sub), (nn.Linear, nn.QuantizedLinear, *_L5_LINEAR_TYPES)):
                     stem = f"{lpx}.self_attn.{proj_attr}"
                     l5_m, diff = _quantize_or_reuse_l5_linear(
                         sub,
@@ -2285,7 +2582,7 @@ def save_l5_model_dir(
                 else:
                     _g_src, _u_src = mlp_mod.gate_proj, mlp_mod.up_proj
                 if not any(
-                    isinstance(_unwrap_linear(sub_x), L5Linear)
+                    isinstance(_unwrap_linear(sub_x), _L5_LINEAR_TYPES)
                     for sub_x in (_g_src, _u_src, mlp_mod.down_proj)
                 ):
                     from .weighted_cvp import apply_swiglu_esg_permutation
@@ -2441,6 +2738,7 @@ def save_l5_model_dir(
         rht_seed=v_seed,
         projection_specs=recorded_specs or None,
         dual_grid=v_dg,
+        codec=v_codec,
         extra_metadata=extra_metadata,
     )
     return discover_l5_layer_files(l5_root, layers=target_layers)
@@ -2832,9 +3130,13 @@ def install_l5_adapters_from_dir(
 
 
 __all__ = [
+    "DEFAULT_L5_CODEC",
     "L5LayerManifest",
     "L5_MANIFEST_FILENAME",
     "L5_MANIFEST_FORMAT_VERSION",
+    "L5_MANIFEST_FORMAT_VERSION_V2",
+    "VALID_L5_CODECS",
+    "VALID_L5_MANIFEST_FORMAT_VERSIONS",
     "VALID_L5_MANIFEST_KINDS",
     "build_l5_bucketed_linear_group",
     "collect_h_diag_map",
