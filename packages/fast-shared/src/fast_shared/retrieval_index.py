@@ -17,7 +17,7 @@ Implements the empirically validated retrieval winners across `fast-silicon` enc
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import contextlib
 from functools import lru_cache
 import inspect
@@ -39,6 +39,20 @@ from .cpu_kernels import (
     rht_transform_cpu,
 )
 from .embeddings import truncate_and_normalize
+from .potas import (
+    VALID_DEDUP_POLICIES,
+    DedupPolicy,
+    MergedTopKResult,
+    MultiMergedTopKResult,
+    PoTASCalibrator,
+    PoTASConfig,
+    TailCalibrationParams,
+    _merge_calibrated_lists,
+    _sanitize_sorted_candidates,
+    fit_potas_tail_calibration,
+    potas_align_and_merge,
+    potas_align_and_merge_multi,
+)
 
 IndexMode = Literal[
     "auto", "int8", "mrl_int8", "binary_int8", "nf4_vqtbl", "binary_nf4", "fp16", "fp32"
@@ -2702,6 +2716,1027 @@ class CompactRetrievalIndex:
                 q_trunc, out_idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
             )
         return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
+
+    @staticmethod
+    def merge_partition_results(
+        partitions: Sequence[tuple[np.ndarray | Sequence[int], np.ndarray | Sequence[float], int]],
+        *,
+        k: int = 10,
+        target_partition: int = -1,
+        config: PoTASConfig | None = None,
+        calibrator: (
+            PoTASCalibrator
+            | Sequence[PoTASCalibrator | None]
+            | Mapping[int, PoTASCalibrator | None]
+            | None
+        ) = None,
+        dedup_policy: DedupPolicy = "prefer_target",
+        assume_sorted: bool = True,
+        update_state: bool = True,
+        doc_id_maps: Sequence[np.ndarray | Sequence[int] | None] | None = None,
+        return_details: bool = False,
+    ) -> (
+        tuple[np.ndarray, np.ndarray]
+        | tuple[np.ndarray, np.ndarray, MultiMergedTopKResult | list[MultiMergedTopKResult]]
+    ):
+        """Merge mixed-generation partition search results via PoTAS Tail-Matched Calibration (`fs-p1ec`).
+
+        Each element of ``partitions`` is ``(indices, scores, n_total)`` where ``indices`` and
+        ``scores`` are 1D ``[M]`` (single query) or 2D ``[Q, M]`` (batched queries) and ``n_total``
+        is the total eligible document count in that partition. Negative sentinel indices (such as
+        ``-1`` padding from :meth:`search`) are stripped before optional ``doc_id_maps`` translation
+        and PoTAS calibration.
+        """
+        eff_k = _validate_potas_int_arg(k, "k", min_value=1)
+        if dedup_policy not in VALID_DEDUP_POLICIES:
+            raise ValueError(
+                f"Unsupported dedup_policy={dedup_policy!r}; expected one of {sorted(VALID_DEDUP_POLICIES)}"
+            )
+        if isinstance(partitions, (str, bytes, bytearray)) or not isinstance(partitions, Sequence):
+            raise TypeError("partitions must be a non-empty sequence of (indices, scores, n_total) tuples")
+        n_parts = len(partitions)
+        if n_parts == 0:
+            raise ValueError("partitions must contain at least one partition")
+
+        raw_tgt = _validate_potas_int_arg(target_partition, "target_partition")
+        tgt = raw_tgt if raw_tgt >= 0 else n_parts + raw_tgt
+        if not (0 <= tgt < n_parts):
+            raise ValueError(
+                f"target_partition={target_partition} out of range for {n_parts} partitions"
+            )
+
+        cal_map, eff_cfg = _resolve_partition_calibrators(calibrator, n_parts, tgt, config)
+
+        if doc_id_maps is not None:
+            if isinstance(doc_id_maps, (str, bytes, bytearray)) or not isinstance(doc_id_maps, Sequence):
+                raise TypeError("doc_id_maps must be a sequence matching partitions length")
+            if len(doc_id_maps) != n_parts:
+                raise ValueError(
+                    f"doc_id_maps length ({len(doc_id_maps)}) != partitions length ({n_parts})"
+                )
+            norm_maps: list[np.ndarray | None] = [
+                _normalize_doc_id_map(m, name=f"doc_id_maps[{pid}]")
+                for pid, m in enumerate(doc_id_maps)
+            ]
+        else:
+            norm_maps = [None] * n_parts
+
+        # Validate every partition tensor and doc_id_map bound upfront before touching any calibrator state.
+        parsed_parts: list[tuple[np.ndarray, np.ndarray, int]] = []
+        expected_ndim: int | None = None
+        q_n: int = 1
+        max_global_id = 0
+        for pid, entry in enumerate(partitions):
+            if isinstance(entry, (str, bytes, bytearray)) or not isinstance(entry, Sequence) or len(entry) != 3:
+                raise ValueError(
+                    f"partitions[{pid}] must be a (indices, scores, n_total) 3-tuple"
+                )
+            raw_ids, raw_sc, raw_n_tot = entry
+            n_tot = _validate_potas_int_arg(raw_n_tot, f"partitions[{pid}][2]", min_value=0)
+            ids_arr = _coerce_partition_indices_array(raw_ids, name=f"partitions[{pid}][0]")
+            sc_arr = _coerce_partition_scores_array(raw_sc, name=f"partitions[{pid}][1]")
+            if ids_arr.ndim not in (1, 2):
+                raise ValueError(
+                    f"partitions[{pid}] indices must be 1D or 2D, got shape {ids_arr.shape}"
+                )
+            if ids_arr.shape != sc_arr.shape:
+                raise ValueError(
+                    f"partitions[{pid}] indices shape {ids_arr.shape} != scores shape {sc_arr.shape}"
+                )
+            if expected_ndim is None:
+                expected_ndim = ids_arr.ndim
+                q_n = 1 if expected_ndim == 1 else int(ids_arr.shape[0])
+            else:
+                if ids_arr.ndim != expected_ndim:
+                    raise ValueError(
+                        f"partitions[{pid}] ndim ({ids_arr.ndim}) != partitions[0] ndim ({expected_ndim})"
+                    )
+                if expected_ndim == 2 and int(ids_arr.shape[0]) != q_n:
+                    raise ValueError(
+                        f"partitions[{pid}] batch size ({ids_arr.shape[0]}) != partitions[0] batch size ({q_n})"
+                    )
+
+            dmap = norm_maps[pid]
+            if ids_arr.size > 0:
+                max_local = int(ids_arr.max())
+                if dmap is not None:
+                    if max_local >= int(dmap.size):
+                        raise ValueError(
+                            f"partitions[{pid}] local doc index {max_local} out of bounds for "
+                            f"doc_id_maps[{pid}] of length {dmap.size}"
+                        )
+                    if dmap.size > 0:
+                        dm_max = int(dmap.max())
+                        if dm_max > max_global_id:
+                            max_global_id = dm_max
+                elif max_local > max_global_id:
+                    max_global_id = max_local
+
+            ids_2d = ids_arr[None, :] if expected_ndim == 1 else ids_arr
+            sc_2d = sc_arr[None, :] if expected_ndim == 1 else sc_arr
+            parsed_parts.append((ids_2d, sc_2d, n_tot))
+
+        was_1d = expected_ndim == 1
+        out_id_dtype = np.int64 if max_global_id > _INT32_MAX else np.int32
+        out_idx = np.full((q_n, eff_k), -1, dtype=out_id_dtype)
+        out_sc = np.full((q_n, eff_k), np.float32(-1e30), dtype=np.float32)
+        details_list: list[MultiMergedTopKResult] | None = [] if return_details else None
+
+        if q_n == 0:
+            if details_list is not None:
+                return out_idx, out_sc, details_list
+            return out_idx, out_sc
+
+        fast_pair_stateless = cal_map is None and n_parts == 2 and tgt == 1
+        fast_pair_calibrator = (
+            cal_map is not None and n_parts == 2 and tgt == 1 and 0 in cal_map
+        )
+
+        for qi in range(q_n):
+            q_ids_list: list[np.ndarray] = []
+            q_sc_list: list[np.ndarray] = []
+            q_ntot_list: list[int] = []
+            for pid, (ids_2d, sc_2d, n_tot) in enumerate(parsed_parts):
+                ci, cs = _strip_partition_sentinels(ids_2d[qi], sc_2d[qi], norm_maps[pid])
+                q_ids_list.append(ci)
+                q_sc_list.append(cs)
+                q_ntot_list.append(n_tot)
+
+            if fast_pair_stateless:
+                pair_res: MergedTopKResult = potas_align_and_merge(
+                    q_ids_list[0],
+                    q_sc_list[0],
+                    q_ntot_list[0],
+                    q_ids_list[1],
+                    q_sc_list[1],
+                    q_ntot_list[1],
+                    top_k=eff_k,
+                    config=eff_cfg,
+                    assume_sorted=assume_sorted,
+                    dedup_policy=dedup_policy,
+                )
+                take = int(pair_res.indices.size)
+                if take > 0:
+                    out_idx[qi, :take] = pair_res.indices
+                    out_sc[qi, :take] = pair_res.scores
+                if details_list is not None:
+                    tgt_cal = TailCalibrationParams(
+                        slope=1.0,
+                        intercept=0.0,
+                        p_lo=0.0,
+                        p_hi=0.0,
+                        n_old=max(0, q_ntot_list[1]),
+                        n_new=max(0, q_ntot_list[1]),
+                        effective_tail_ranks=0.0,
+                        used_fallback=False,
+                    )
+                    details_list.append(
+                        MultiMergedTopKResult(
+                            indices=pair_res.indices,
+                            scores=pair_res.scores,
+                            source_partition=pair_res.source_partition,
+                            calibrations=(pair_res.calibration, tgt_cal),
+                            target_partition=1,
+                        )
+                    )
+            elif fast_pair_calibrator:
+                assert cal_map is not None
+                pair_res = cal_map[0].align_and_merge(
+                    q_ids_list[0],
+                    q_sc_list[0],
+                    q_ntot_list[0],
+                    q_ids_list[1],
+                    q_sc_list[1],
+                    q_ntot_list[1],
+                    top_k=eff_k,
+                    assume_sorted=assume_sorted,
+                    update_state=bool(update_state),
+                    dedup_policy=dedup_policy,
+                )
+                take = int(pair_res.indices.size)
+                if take > 0:
+                    out_idx[qi, :take] = pair_res.indices
+                    out_sc[qi, :take] = pair_res.scores
+                if details_list is not None:
+                    tgt_cal = TailCalibrationParams(
+                        slope=1.0,
+                        intercept=0.0,
+                        p_lo=0.0,
+                        p_hi=0.0,
+                        n_old=max(0, q_ntot_list[1]),
+                        n_new=max(0, q_ntot_list[1]),
+                        effective_tail_ranks=0.0,
+                        used_fallback=False,
+                    )
+                    details_list.append(
+                        MultiMergedTopKResult(
+                            indices=pair_res.indices,
+                            scores=pair_res.scores,
+                            source_partition=pair_res.source_partition,
+                            calibrations=(pair_res.calibration, tgt_cal),
+                            target_partition=1,
+                        )
+                    )
+            elif cal_map is None:
+                multi_res = potas_align_and_merge_multi(
+                    [
+                        (q_ids_list[p], q_sc_list[p], q_ntot_list[p])
+                        for p in range(n_parts)
+                    ],
+                    top_k=eff_k,
+                    target_partition=tgt,
+                    config=eff_cfg,
+                    assume_sorted=assume_sorted,
+                    dedup_policy=dedup_policy,
+                )
+                take = int(multi_res.indices.size)
+                if take > 0:
+                    out_idx[qi, :take] = multi_res.indices
+                    out_sc[qi, :take] = multi_res.scores
+                if details_list is not None:
+                    details_list.append(multi_res)
+            else:
+                multi_res = _merge_multi_with_calibrators(
+                    q_ids_list,
+                    q_sc_list,
+                    q_ntot_list,
+                    top_k=eff_k,
+                    target_partition=tgt,
+                    config=eff_cfg,
+                    cal_map=cal_map,
+                    assume_sorted=assume_sorted,
+                    update_state=bool(update_state),
+                    dedup_policy=dedup_policy,
+                )
+                take = int(multi_res.indices.size)
+                if take > 0:
+                    out_idx[qi, :take] = multi_res.indices
+                    out_sc[qi, :take] = multi_res.scores
+                if details_list is not None:
+                    details_list.append(multi_res)
+
+        if details_list is not None:
+            if was_1d:
+                return out_idx[0], out_sc[0], details_list[0]
+            return out_idx, out_sc, details_list
+        return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
+
+    @classmethod
+    def search_partitions(
+        cls,
+        partitions: Sequence[Any],
+        query_vecs: np.ndarray | Sequence[np.ndarray | Sequence[float]],
+        k: int = 10,
+        *,
+        candidate_k: int | None = None,
+        doc_id_maps: Sequence[np.ndarray | Sequence[int] | None] | None = None,
+        target_partition: int = -1,
+        potas_config: PoTASConfig | None = None,
+        calibrator: (
+            PoTASCalibrator
+            | Sequence[PoTASCalibrator | None]
+            | Mapping[int, PoTASCalibrator | None]
+            | None
+        ) = None,
+        dedup_policy: DedupPolicy = "prefer_target",
+        update_state: bool = True,
+        rerank_top_r: int = 256,
+        rerank_top_f16: int = 64,
+        agg: WindowAgg | None = None,
+        hybrid_alpha: float | None = None,
+        query_vector_spaces: Sequence[str | None] | None = None,
+        allow_ids: Any | None = None,
+        allow_mask: Any | None = None,
+        return_details: bool = False,
+    ) -> (
+        tuple[np.ndarray, np.ndarray]
+        | tuple[np.ndarray, np.ndarray, MultiMergedTopKResult | list[MultiMergedTopKResult]]
+    ):
+        """Search ``P >= 1`` mixed-generation partition indexes and merge via PoTAS (`fs-p1ec`).
+
+        Supports heterogeneous embedding dimensions/models across shards via per-partition
+        ``query_vecs`` (e.g. ``[q_old_384d, q_new_768d]``) or shared ``query_vecs`` (e.g. MRL
+        ``256d -> 768d``), global or per-partition ``allow_ids`` / ``allow_mask`` filtering with
+        exact filtered exceedance population counts, and streaming EMA reuse via ``calibrator``.
+        """
+        eff_k = _validate_potas_int_arg(k, "k", min_value=1)
+        eff_cand_k = (
+            _validate_potas_int_arg(candidate_k, "candidate_k", min_value=1)
+            if candidate_k is not None
+            else max(eff_k, 200)
+        )
+        if dedup_policy not in VALID_DEDUP_POLICIES:
+            raise ValueError(
+                f"Unsupported dedup_policy={dedup_policy!r}; expected one of {sorted(VALID_DEDUP_POLICIES)}"
+            )
+        if isinstance(partitions, (str, bytes, bytearray)) or not isinstance(partitions, Sequence):
+            raise TypeError("partitions must be a non-empty sequence of retrieval indexes")
+        n_parts = len(partitions)
+        if n_parts == 0:
+            raise ValueError("partitions must contain at least one index")
+
+        unwrapped_parts: list[Any] = []
+        for pid, raw_p in enumerate(partitions):
+            p_obj = raw_p
+            if not hasattr(p_obj, "num_docs") and hasattr(p_obj, "index") and hasattr(p_obj.index, "num_docs"):
+                p_obj = p_obj.index
+            if not hasattr(p_obj, "num_docs") or (
+                not callable(getattr(p_obj, "search", None))
+                and not callable(getattr(p_obj, "search_dense", None))
+            ):
+                raise TypeError(
+                    f"partitions[{pid}] of type {type(raw_p).__name__!r} must expose .num_docs and .search()/.search_dense()"
+                )
+            unwrapped_parts.append(p_obj)
+
+        raw_tgt = _validate_potas_int_arg(target_partition, "target_partition")
+        tgt = raw_tgt if raw_tgt >= 0 else n_parts + raw_tgt
+        if not (0 <= tgt < n_parts):
+            raise ValueError(
+                f"target_partition={target_partition} out of range for {n_parts} partitions"
+            )
+        _resolve_partition_calibrators(calibrator, n_parts, tgt, potas_config)
+
+        if doc_id_maps is not None:
+            if isinstance(doc_id_maps, (str, bytes, bytearray)) or not isinstance(doc_id_maps, Sequence):
+                raise TypeError("doc_id_maps must be a sequence matching partitions length")
+            if len(doc_id_maps) != n_parts:
+                raise ValueError(
+                    f"doc_id_maps length ({len(doc_id_maps)}) != partitions length ({n_parts})"
+                )
+            norm_maps: list[np.ndarray | None] = [
+                _normalize_doc_id_map(
+                    m,
+                    expected_len=int(unwrapped_parts[pid].num_docs),
+                    name=f"doc_id_maps[{pid}]",
+                )
+                for pid, m in enumerate(doc_id_maps)
+            ]
+        else:
+            norm_maps = [None] * n_parts
+
+        if query_vector_spaces is not None:
+            if isinstance(query_vector_spaces, (str, bytes, bytearray)) or not isinstance(
+                query_vector_spaces, Sequence
+            ):
+                raise TypeError("query_vector_spaces must be a sequence matching partitions length")
+            if len(query_vector_spaces) != n_parts:
+                raise ValueError(
+                    f"query_vector_spaces length ({len(query_vector_spaces)}) != partitions length ({n_parts})"
+                )
+            eff_qvs: list[str | None] = list(query_vector_spaces)
+        else:
+            eff_qvs = [None] * n_parts
+
+        part_queries, was_1d, q_n = _normalize_partition_queries(query_vecs, n_parts)
+        local_masks, n_eff_list = _resolve_partition_filters(
+            unwrapped_parts, norm_maps, allow_ids=allow_ids, allow_mask=allow_mask
+        )
+
+        # Fail closed on vector_space / query dim / filter support even if q_n == 0 or n_eff == 0.
+        for pid, (part_obj, q_p, qvs_p, lmask_p) in enumerate(
+            zip(unwrapped_parts, part_queries, eff_qvs, local_masks, strict=True)
+        ):
+            if lmask_p is not None and not _partition_supports_filter(part_obj):
+                raise TypeError(
+                    f"partitions[{pid}] of type {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
+                )
+            if isinstance(part_obj, CompactRetrievalIndex):
+                part_obj._prepare_queries(q_p, query_vector_space=qvs_p)
+
+        if q_n == 0:
+            empty_i = np.empty((0, eff_k), dtype=np.int32)
+            empty_s = np.empty((0, eff_k), dtype=np.float32)
+            if return_details:
+                return empty_i, empty_s, []
+            return empty_i, empty_s
+
+        part_results: list[tuple[np.ndarray, np.ndarray, int]] = []
+        for part_obj, q_p, qvs_p, lmask_p, n_eff in zip(
+            unwrapped_parts, part_queries, eff_qvs, local_masks, n_eff_list, strict=True
+        ):
+            if n_eff == 0:
+                part_results.append(
+                    (
+                        np.empty((q_n, 0), dtype=np.int32),
+                        np.empty((q_n, 0), dtype=np.float32),
+                        0,
+                    )
+                )
+                continue
+            k_p = min(eff_cand_k, n_eff)
+            eff_lmask = None if (lmask_p is not None and n_eff == int(part_obj.num_docs)) else lmask_p
+            p_idx, p_sc = _search_single_partition_index(
+                part_obj,
+                q_p,
+                k=k_p,
+                rerank_top_r=max(int(rerank_top_r), k_p),
+                rerank_top_f16=rerank_top_f16,
+                agg=agg,
+                hybrid_alpha=hybrid_alpha,
+                query_vector_space=qvs_p,
+                allow_mask=eff_lmask,
+            )
+            part_results.append((p_idx, p_sc, n_eff))
+
+        merged = cls.merge_partition_results(
+            part_results,
+            k=eff_k,
+            target_partition=tgt,
+            config=potas_config,
+            calibrator=calibrator,
+            dedup_policy=dedup_policy,
+            assume_sorted=True,
+            update_state=update_state,
+            doc_id_maps=norm_maps,
+            return_details=return_details,
+        )
+        if was_1d:
+            if return_details:
+                m_idx, m_sc, m_det = merged  # type: ignore[misc]
+                return m_idx[0], m_sc[0], m_det[0]
+            m_idx, m_sc = merged  # type: ignore[misc]
+            return m_idx[0], m_sc[0]
+        return merged
+
+
+_INT32_MAX: int = int(np.iinfo(np.int32).max)
+
+
+def _validate_potas_int_arg(value: Any, name: str, *, min_value: int | None = None) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    out = int(value)
+    if min_value is not None and out < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {out}")
+    return out
+
+
+def _normalize_doc_id_map(
+    doc_id_map: Any,
+    *,
+    expected_len: int | None = None,
+    max_global_id: int | None = None,
+    name: str = "doc_id_map",
+) -> np.ndarray | None:
+    if doc_id_map is None:
+        return None
+    if isinstance(doc_id_map, (str, bytes, bytearray)):
+        raise TypeError(f"{name} must be a 1D integer sequence or ndarray, not {type(doc_id_map).__name__}")
+    if isinstance(doc_id_map, np.ndarray):
+        arr = doc_id_map
+        if arr.ndim != 1:
+            raise ValueError(f"{name} must be 1D, got shape {arr.shape}")
+        if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(f"{name} must contain integer doc IDs, got dtype={arr.dtype}")
+        out = np.ascontiguousarray(arr, dtype=np.int64)
+    elif isinstance(doc_id_map, Sequence):
+        if len(doc_id_map) == 0:
+            out = np.empty((0,), dtype=np.int64)
+        else:
+            for item in doc_id_map:
+                if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+                    raise ValueError(f"{name} must contain integer doc IDs, got {item!r}")
+            out = np.asarray(doc_id_map, dtype=np.int64)
+    else:
+        raise TypeError(f"{name} must be a 1D integer sequence or ndarray, got {type(doc_id_map).__name__}")
+
+    if expected_len is not None and int(out.shape[0]) != int(expected_len):
+        raise ValueError(f"{name} length ({out.shape[0]}) != expected partition num_docs ({expected_len})")
+    if out.size > 0:
+        if int(out.min()) < 0:
+            raise ValueError(f"{name} must contain non-negative integer doc IDs, got min={int(out.min())}")
+        if max_global_id is not None and int(out.max()) >= int(max_global_id):
+            raise ValueError(
+                f"{name} contains doc ID {int(out.max())} >= max_global_id ({max_global_id})"
+            )
+    return out
+
+
+def _contains_bool_element(seq: Sequence[Any]) -> bool:
+    for item in seq:
+        if isinstance(item, (bool, np.bool_)):
+            return True
+        if isinstance(item, Sequence) and not isinstance(item, (str, bytes, bytearray)):
+            if _contains_bool_element(item):
+                return True
+    return False
+
+
+def _coerce_partition_indices_array(raw_ids: Any, *, name: str) -> np.ndarray:
+    if isinstance(raw_ids, (str, bytes, bytearray)):
+        raise TypeError(f"{name} must be a 1D or 2D integer array/sequence, not {type(raw_ids).__name__}")
+    if isinstance(raw_ids, np.ndarray):
+        if raw_ids.dtype == np.bool_ or not np.issubdtype(raw_ids.dtype, np.integer):
+            raise ValueError(f"{name} must have integer dtype, got {raw_ids.dtype}")
+        return np.asarray(raw_ids, dtype=np.int64)
+    if isinstance(raw_ids, Sequence):
+        if len(raw_ids) == 0:
+            return np.empty((0,), dtype=np.int64)
+        if _contains_bool_element(raw_ids):
+            raise ValueError(f"{name} must contain integer doc IDs, not booleans")
+        arr = np.asarray(raw_ids)
+        if arr.size == 0:
+            return np.empty(arr.shape, dtype=np.int64)
+        if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+            raise ValueError(f"{name} must contain integer doc IDs, got dtype={arr.dtype}")
+        return np.asarray(arr, dtype=np.int64)
+    raise TypeError(f"{name} must be a 1D or 2D integer array/sequence, got {type(raw_ids).__name__}")
+
+
+def _coerce_partition_scores_array(raw_sc: Any, *, name: str) -> np.ndarray:
+    if isinstance(raw_sc, (str, bytes, bytearray)):
+        raise TypeError(f"{name} must be a 1D or 2D numeric array/sequence, not {type(raw_sc).__name__}")
+    if isinstance(raw_sc, np.ndarray):
+        if raw_sc.dtype == np.bool_ or not (
+            np.issubdtype(raw_sc.dtype, np.floating) or np.issubdtype(raw_sc.dtype, np.integer)
+        ):
+            raise ValueError(f"{name} must have numeric dtype, got {raw_sc.dtype}")
+        return np.asarray(raw_sc, dtype=np.float64)
+    if isinstance(raw_sc, Sequence):
+        if len(raw_sc) == 0:
+            return np.empty((0,), dtype=np.float64)
+        if _contains_bool_element(raw_sc):
+            raise ValueError(f"{name} must contain numeric scores, not booleans")
+        arr = np.asarray(raw_sc)
+        if arr.size == 0:
+            return np.empty(arr.shape, dtype=np.float64)
+        if arr.dtype == np.bool_ or not (
+            np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)
+        ):
+            raise ValueError(f"{name} must contain numeric scores, got dtype={arr.dtype}")
+        return np.asarray(arr, dtype=np.float64)
+    raise TypeError(f"{name} must be a 1D or 2D numeric array/sequence, got {type(raw_sc).__name__}")
+
+
+def _resolve_partition_calibrators(
+    calibrator: Any,
+    n_parts: int,
+    tgt: int,
+    config: PoTASConfig | None,
+) -> tuple[dict[int, PoTASCalibrator] | None, PoTASConfig | None]:
+    if config is not None and not isinstance(config, PoTASConfig):
+        raise TypeError(f"potas_config/config must be PoTASConfig or None, got {type(config).__name__}")
+    if calibrator is None:
+        return None, config
+
+    if isinstance(calibrator, PoTASCalibrator):
+        if n_parts != 2:
+            raise ValueError(
+                f"A single PoTASCalibrator requires exactly 2 partitions, got {n_parts}; "
+                "pass a sequence or mapping of per-partition PoTASCalibrator instances"
+            )
+        if config is not None and config != calibrator.config:
+            raise ValueError(
+                "Conflicting potas_config/config and calibrator.config; omit config or pass matching PoTASConfig"
+            )
+        src_pid = 1 - tgt
+        return {src_pid: calibrator}, config
+
+    cal_map: dict[int, PoTASCalibrator] = {}
+    if isinstance(calibrator, Mapping):
+        seen_keys: set[int] = set()
+        for raw_pid, cal_obj in calibrator.items():
+            pid_i = _validate_potas_int_arg(raw_pid, "calibrator key")
+            pid = pid_i if pid_i >= 0 else n_parts + pid_i
+            if not (0 <= pid < n_parts):
+                raise ValueError(
+                    f"calibrator partition key {raw_pid!r} out of range for {n_parts} partitions"
+                )
+            if pid in seen_keys:
+                raise ValueError(f"Duplicate calibrator entry for partition {pid}")
+            seen_keys.add(pid)
+            if cal_obj is None:
+                continue
+            if not isinstance(cal_obj, PoTASCalibrator):
+                raise TypeError(
+                    f"calibrator[{raw_pid!r}] must be PoTASCalibrator or None, got {type(cal_obj).__name__}"
+                )
+            if pid == tgt:
+                raise ValueError(f"Cannot assign a PoTASCalibrator to target_partition={tgt}")
+            if config is not None and config != cal_obj.config:
+                raise ValueError(
+                    f"Conflicting potas_config/config and calibrator[{raw_pid!r}].config"
+                )
+            cal_map[pid] = cal_obj
+        return (cal_map if cal_map else None), config
+
+    if isinstance(calibrator, Sequence) and not isinstance(calibrator, (str, bytes, bytearray)):
+        if len(calibrator) != n_parts:
+            raise ValueError(
+                f"calibrator sequence length ({len(calibrator)}) != partitions length ({n_parts})"
+            )
+        for pid, cal_obj in enumerate(calibrator):
+            if cal_obj is None:
+                continue
+            if not isinstance(cal_obj, PoTASCalibrator):
+                raise TypeError(
+                    f"calibrator[{pid}] must be PoTASCalibrator or None, got {type(cal_obj).__name__}"
+                )
+            if pid == tgt:
+                raise ValueError(f"Cannot assign a PoTASCalibrator to target_partition={tgt}")
+            if config is not None and config != cal_obj.config:
+                raise ValueError(
+                    f"Conflicting potas_config/config and calibrator[{pid}].config"
+                )
+            cal_map[pid] = cal_obj
+        return (cal_map if cal_map else None), config
+
+    raise TypeError(
+        f"calibrator must be PoTASCalibrator, sequence/mapping of PoTASCalibrator, or None, got {type(calibrator).__name__}"
+    )
+
+
+def _strip_partition_sentinels(
+    idx_row: np.ndarray,
+    sc_row: np.ndarray,
+    doc_id_map: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if idx_row.size > 0 and int(idx_row.min()) < 0:
+        valid = idx_row >= 0
+        idx_row = idx_row[valid]
+        sc_row = sc_row[valid]
+    if doc_id_map is not None and idx_row.size > 0:
+        idx_row = doc_id_map[idx_row]
+    return idx_row, sc_row
+
+
+def _merge_multi_with_calibrators(
+    part_ids: list[np.ndarray],
+    part_scores: list[np.ndarray],
+    part_totals: list[int],
+    *,
+    top_k: int,
+    target_partition: int,
+    config: PoTASConfig | None,
+    cal_map: Mapping[int, PoTASCalibrator],
+    assume_sorted: bool,
+    update_state: bool,
+    dedup_policy: DedupPolicy,
+) -> MultiMergedTopKResult:
+    cleaned: list[tuple[np.ndarray, np.ndarray]] = [
+        _sanitize_sorted_candidates(ci, cs, assume_sorted=assume_sorted)
+        for ci, cs in zip(part_ids, part_scores, strict=True)
+    ]
+    tgt_ids, tgt_sc = cleaned[target_partition]
+    tgt_n = part_totals[target_partition]
+    aligned_ids: list[np.ndarray] = []
+    aligned_scores: list[np.ndarray] = []
+    tags: list[int] = []
+    cals: list[TailCalibrationParams] = []
+
+    for pid, ((ci, cs), n_tot) in enumerate(zip(cleaned, part_totals, strict=True)):
+        if pid == target_partition:
+            cal = TailCalibrationParams(
+                slope=1.0,
+                intercept=0.0,
+                p_lo=0.0,
+                p_hi=0.0,
+                n_old=max(0, n_tot),
+                n_new=max(0, tgt_n),
+                effective_tail_ranks=0.0,
+                used_fallback=False,
+            )
+            aligned_scores.append(cs.astype(np.float32, copy=False))
+        else:
+            cal_obj = cal_map.get(pid)
+            if cal_obj is not None:
+                step_res = cal_obj.align_and_merge(
+                    ci,
+                    cs,
+                    n_tot,
+                    tgt_ids,
+                    tgt_sc,
+                    tgt_n,
+                    top_k=0,
+                    assume_sorted=True,
+                    update_state=update_state,
+                    dedup_policy=dedup_policy,
+                )
+                cal = step_res.calibration
+            else:
+                cal = fit_potas_tail_calibration(cs, n_tot, tgt_sc, tgt_n, config=config)
+            aligned_scores.append(cal.apply(cs))
+        aligned_ids.append(ci)
+        tags.append(pid)
+        cals.append(cal)
+
+    out_ids, out_sc, out_src = _merge_calibrated_lists(
+        aligned_ids,
+        aligned_scores,
+        tags,
+        top_k=top_k,
+        target_tag=target_partition,
+        dedup_policy=dedup_policy,
+    )
+    return MultiMergedTopKResult(
+        indices=out_ids,
+        scores=out_sc,
+        source_partition=out_src,
+        calibrations=tuple(cals),
+        target_partition=target_partition,
+    )
+
+
+def _normalize_partition_queries(
+    query_vecs: Any,
+    n_parts: int,
+) -> tuple[list[np.ndarray], bool, int]:
+    if isinstance(query_vecs, np.ndarray):
+        if query_vecs.ndim == 1:
+            q2 = query_vecs[None, :]
+            return [q2] * n_parts, True, 1
+        if query_vecs.ndim == 2:
+            return [query_vecs] * n_parts, False, int(query_vecs.shape[0])
+        raise ValueError(f"query_vecs must be 1D or 2D, got shape {query_vecs.shape}")
+
+    if isinstance(query_vecs, (str, bytes, bytearray)) or not isinstance(query_vecs, Sequence):
+        raise TypeError(f"query_vecs must be an ndarray or sequence of ndarrays, got {type(query_vecs).__name__}")
+    if len(query_vecs) == 0:
+        raise ValueError("query_vecs must not be empty")
+
+    if all(
+        isinstance(x, (int, float, np.number)) and not isinstance(x, (bool, np.bool_))
+        for x in query_vecs
+    ):
+        q1 = np.asarray(query_vecs, dtype=np.float32)
+        return [q1[None, :]] * n_parts, True, 1
+
+    if len(query_vecs) != n_parts:
+        raise ValueError(
+            f"Per-partition query_vecs length ({len(query_vecs)}) != partitions length ({n_parts})"
+        )
+
+    out_qs: list[np.ndarray] = []
+    expected_ndim: int | None = None
+    q_n: int = 1
+    for pid, raw_q in enumerate(query_vecs):
+        q_arr = np.asarray(raw_q)
+        if q_arr.ndim not in (1, 2):
+            raise ValueError(f"query_vecs[{pid}] must be 1D or 2D, got shape {q_arr.shape}")
+        if expected_ndim is None:
+            expected_ndim = q_arr.ndim
+            q_n = 1 if expected_ndim == 1 else int(q_arr.shape[0])
+        else:
+            if q_arr.ndim != expected_ndim:
+                raise ValueError(
+                    f"query_vecs[{pid}] ndim ({q_arr.ndim}) != query_vecs[0] ndim ({expected_ndim})"
+                )
+            if expected_ndim == 2 and int(q_arr.shape[0]) != q_n:
+                raise ValueError(
+                    f"query_vecs[{pid}] batch size ({q_arr.shape[0]}) != query_vecs[0] batch size ({q_n})"
+                )
+        out_qs.append(q_arr[None, :] if expected_ndim == 1 else q_arr)
+    return out_qs, (expected_ndim == 1), q_n
+
+
+def _resolve_partition_filters(
+    partitions: Sequence[Any],
+    doc_id_maps: Sequence[np.ndarray | None],
+    *,
+    allow_ids: Any | None,
+    allow_mask: Any | None,
+) -> tuple[list[np.ndarray | None], list[int]]:
+    n_parts = len(partitions)
+    if allow_ids is not None and allow_mask is not None:
+        raise ValueError("Specify at most one of allow_ids or allow_mask, not both")
+    if allow_ids is None and allow_mask is None:
+        return [None] * n_parts, [int(p.num_docs) for p in partitions]
+
+    local_masks: list[np.ndarray | None] = []
+    n_eff_list: list[int] = []
+
+    if allow_mask is not None:
+        is_per_part_mask = (
+            isinstance(allow_mask, (list, tuple))
+            and not (len(allow_mask) > 0 and all(isinstance(x, (bool, np.bool_)) for x in allow_mask))
+        )
+        if is_per_part_mask:
+            if len(allow_mask) != n_parts:
+                raise ValueError(
+                    f"Per-partition allow_mask length ({len(allow_mask)}) != partitions length ({n_parts})"
+                )
+            for pid, (part_obj, raw_m) in enumerate(zip(partitions, allow_mask, strict=True)):
+                n_p = int(part_obj.num_docs)
+                if raw_m is None:
+                    local_masks.append(None)
+                    n_eff_list.append(n_p)
+                    continue
+                m_arr = np.asarray(raw_m)
+                if m_arr.dtype != np.bool_ or m_arr.ndim != 1 or int(m_arr.shape[0]) != n_p:
+                    raise ValueError(
+                        f"allow_mask[{pid}] must be a 1D bool array of length {n_p}, "
+                        f"got shape={m_arr.shape}, dtype={m_arr.dtype}"
+                    )
+                local_masks.append(np.ascontiguousarray(m_arr, dtype=np.bool_))
+                n_eff_list.append(int(np.count_nonzero(m_arr)))
+            return local_masks, n_eff_list
+
+        g_mask = np.asarray(allow_mask)
+        if g_mask.dtype != np.bool_ or g_mask.ndim != 1:
+            raise ValueError(
+                f"allow_mask must be a 1D bool array, got shape={g_mask.shape}, dtype={g_mask.dtype}"
+            )
+        g_len = int(g_mask.shape[0])
+        for pid, (part_obj, dmap) in enumerate(zip(partitions, doc_id_maps, strict=True)):
+            n_p = int(part_obj.num_docs)
+            if dmap is not None:
+                if dmap.size == 0:
+                    lm = np.empty((0,), dtype=np.bool_)
+                else:
+                    max_id = int(dmap.max())
+                    if max_id >= g_len:
+                        raise ValueError(
+                            f"Global allow_mask length ({g_len}) is smaller than max doc_id_maps[{pid}] ({max_id})"
+                        )
+                    lm = np.ascontiguousarray(g_mask[dmap], dtype=np.bool_)
+            else:
+                if g_len != n_p:
+                    raise ValueError(
+                        f"allow_mask length ({g_len}) != partitions[{pid}].num_docs ({n_p}); "
+                        "provide doc_id_maps or per-partition allow_mask"
+                    )
+                lm = np.ascontiguousarray(g_mask, dtype=np.bool_)
+            local_masks.append(lm)
+            n_eff_list.append(int(np.count_nonzero(lm)))
+        return local_masks, n_eff_list
+
+    assert allow_ids is not None
+    if isinstance(allow_ids, np.ndarray) and allow_ids.dtype == np.bool_:
+        return _resolve_partition_filters(partitions, doc_id_maps, allow_ids=None, allow_mask=allow_ids)
+
+    is_per_part_ids = (
+        isinstance(allow_ids, (list, tuple))
+        and len(allow_ids) > 0
+        and any(x is None or isinstance(x, (set, frozenset, list, tuple, np.ndarray)) for x in allow_ids)
+    )
+    if is_per_part_ids:
+        if len(allow_ids) != n_parts:
+            raise ValueError(
+                f"Per-partition allow_ids length ({len(allow_ids)}) != partitions length ({n_parts})"
+            )
+        for pid, (part_obj, raw_ids) in enumerate(zip(partitions, allow_ids, strict=True)):
+            n_p = int(part_obj.num_docs)
+            if raw_ids is None:
+                local_masks.append(None)
+                n_eff_list.append(n_p)
+                continue
+            _, allowed_local = _resolve_allow_filter(raw_ids, None, n_p)
+            assert allowed_local is not None
+            lm = np.zeros((n_p,), dtype=np.bool_)
+            if allowed_local.size > 0:
+                lm[allowed_local] = True
+            local_masks.append(lm)
+            n_eff_list.append(int(allowed_local.size))
+        return local_masks, n_eff_list
+
+    # Global allow_ids across all partitions
+    if isinstance(allow_ids, (str, bytes, bytearray)):
+        raise TypeError(f"allow_ids must be an iterable of integer doc IDs, not {type(allow_ids).__name__}")
+    if isinstance(allow_ids, np.ndarray):
+        raw_arr = allow_ids
+    elif isinstance(allow_ids, (set, frozenset)):
+        raw_arr = np.asarray(list(allow_ids)) if allow_ids else np.empty((0,), dtype=np.int64)
+    elif isinstance(allow_ids, Sequence):
+        raw_arr = np.asarray(allow_ids) if len(allow_ids) > 0 else np.empty((0,), dtype=np.int64)
+    elif isinstance(allow_ids, Iterable):
+        vals = list(allow_ids)
+        raw_arr = np.asarray(vals) if vals else np.empty((0,), dtype=np.int64)
+    else:
+        raise TypeError(
+            f"allow_ids must be an iterable of integer doc IDs or boolean ndarray, got {type(allow_ids).__name__}"
+        )
+
+    if raw_arr.dtype == np.bool_:
+        return _resolve_partition_filters(partitions, doc_id_maps, allow_ids=None, allow_mask=raw_arr)
+    if raw_arr.ndim > 1:
+        raise ValueError(f"allow_ids must be 1D, got shape {raw_arr.shape}")
+    if raw_arr.size > 0 and not np.issubdtype(raw_arr.dtype, np.integer):
+        raise ValueError(f"allow_ids must contain integers or booleans, got dtype={raw_arr.dtype}")
+
+    valid_global = (
+        np.unique(raw_arr.astype(np.int64, copy=False)[raw_arr >= 0])
+        if raw_arr.size > 0
+        else np.empty((0,), dtype=np.int64)
+    )
+    for part_obj, dmap in zip(partitions, doc_id_maps, strict=True):
+        n_p = int(part_obj.num_docs)
+        if n_p == 0 or valid_global.size == 0:
+            lm = np.zeros((n_p,), dtype=np.bool_)
+        elif dmap is not None:
+            lm = np.ascontiguousarray(np.isin(dmap, valid_global), dtype=np.bool_)
+        else:
+            in_range = valid_global[valid_global < n_p]
+            lm = np.zeros((n_p,), dtype=np.bool_)
+            if in_range.size > 0:
+                lm[in_range] = True
+        local_masks.append(lm)
+        n_eff_list.append(int(np.count_nonzero(lm)))
+    return local_masks, n_eff_list
+
+
+def _partition_supports_filter(part_obj: Any) -> bool:
+    if isinstance(part_obj, CompactRetrievalIndex):
+        return True
+    search_fn = getattr(part_obj, "search", None)
+    if callable(search_fn):
+        return _fn_accepts_kwarg(search_fn, "allow_mask") or _fn_accepts_kwarg(search_fn, "allow_ids")
+    search_dense_fn = getattr(part_obj, "search_dense", None)
+    if callable(search_dense_fn):
+        return _fn_accepts_kwarg(search_dense_fn, "allow_mask") or _fn_accepts_kwarg(
+            search_dense_fn, "allow_ids"
+        )
+    return False
+
+
+def _search_single_partition_index(
+    part_obj: Any,
+    q_2d: np.ndarray,
+    *,
+    k: int,
+    rerank_top_r: int,
+    rerank_top_f16: int,
+    agg: WindowAgg | None,
+    hybrid_alpha: float | None,
+    query_vector_space: str | None,
+    allow_mask: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if isinstance(part_obj, CompactRetrievalIndex):
+        return part_obj.search(
+            q_2d,
+            k=k,
+            rerank_top_r=rerank_top_r,
+            rerank_top_f16=rerank_top_f16,
+            agg=agg,
+            hybrid_alpha=hybrid_alpha,
+            query_vector_space=query_vector_space,
+            allow_mask=allow_mask,
+        )
+
+    search_fn = getattr(part_obj, "search", None)
+    if callable(search_fn):
+        is_ivf_search = _fn_accepts_kwarg(search_fn, "top_k") and not _fn_accepts_kwarg(search_fn, "k")
+        if is_ivf_search:
+            if allow_mask is not None:
+                raise TypeError(
+                    f"Partition index {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
+                )
+            kw_ivf: dict[str, Any] = {"top_k": k}
+            if _fn_accepts_kwarg(search_fn, "rerank_k"):
+                kw_ivf["rerank_k"] = max(int(k), min(int(rerank_top_r), max(120, int(k))))
+            if query_vector_space is not None and _fn_accepts_kwarg(search_fn, "query_vector_space"):
+                kw_ivf["query_vector_space"] = query_vector_space
+            scs, ids = search_fn(q_2d, **kw_ivf)
+        else:
+            kw: dict[str, Any] = {"k": k}
+            if _fn_accepts_kwarg(search_fn, "rerank_top_r"):
+                kw["rerank_top_r"] = rerank_top_r
+            if _fn_accepts_kwarg(search_fn, "rerank_top_f16"):
+                kw["rerank_top_f16"] = rerank_top_f16
+            if agg is not None and _fn_accepts_kwarg(search_fn, "agg"):
+                kw["agg"] = agg
+            if hybrid_alpha is not None and _fn_accepts_kwarg(search_fn, "hybrid_alpha"):
+                kw["hybrid_alpha"] = hybrid_alpha
+            if query_vector_space is not None and _fn_accepts_kwarg(search_fn, "query_vector_space"):
+                kw["query_vector_space"] = query_vector_space
+            if allow_mask is not None:
+                if _fn_accepts_kwarg(search_fn, "allow_mask"):
+                    kw["allow_mask"] = allow_mask
+                elif _fn_accepts_kwarg(search_fn, "allow_ids"):
+                    kw["allow_ids"] = np.flatnonzero(allow_mask).astype(np.int32)
+                else:
+                    raise TypeError(
+                        f"Partition index {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
+                    )
+            ids, scs = search_fn(q_2d, **kw)
+    else:
+        search_dense_fn = getattr(part_obj, "search_dense", None)
+        if not callable(search_dense_fn):
+            raise TypeError(
+                f"Partition index {type(part_obj).__name__!r} has neither .search() nor .search_dense()"
+            )
+        kw_d: dict[str, Any] = {"k": k}
+        if _fn_accepts_kwarg(search_dense_fn, "rerank_top_r"):
+            kw_d["rerank_top_r"] = rerank_top_r
+        if query_vector_space is not None and _fn_accepts_kwarg(search_dense_fn, "query_vector_space"):
+            kw_d["query_vector_space"] = query_vector_space
+        if allow_mask is not None:
+            if _fn_accepts_kwarg(search_dense_fn, "allow_mask"):
+                kw_d["allow_mask"] = allow_mask
+            elif _fn_accepts_kwarg(search_dense_fn, "allow_ids"):
+                kw_d["allow_ids"] = np.flatnonzero(allow_mask).astype(np.int32)
+            else:
+                raise TypeError(
+                    f"Partition index {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
+                )
+        ids, scs = search_dense_fn(q_2d, **kw_d)
+
+    ids_arr = np.asarray(ids, dtype=np.int32)
+    scs_arr = np.asarray(scs, dtype=np.float32)
+    if ids_arr.ndim == 1:
+        ids_arr = ids_arr[None, :]
+        scs_arr = scs_arr[None, :]
+    return ids_arr, scs_arr
 
 
 def build_engine_index(
