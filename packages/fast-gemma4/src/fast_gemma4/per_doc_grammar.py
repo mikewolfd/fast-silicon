@@ -19,13 +19,14 @@ class SyncMatcher:
     """Keeps a document's own (narrower) `LLMatcher` in step with a shadow matcher of the batch's standard schema.
 
     The narrow grammar `kind_m` always decides validity. Fast-forward tokens follow the standard matcher
-    `std_m` for as long as its output is a prefix of the narrow one, so every slot in a `run_rolling` batch
-    sees the same upfront tokens and fast-forward lengths (no cross-slot prefill-length or FF-drain jitter).
+    `std_m` for as long as its output is a prefix of the narrow one, without mutating `_synced` on peek
+    (Peek Purity Axiom A1, aligned with `fast_shared.grammar.SyncMatcher` while keeping this module
+    stdlib-only importable).
     """
 
     __slots__ = ("kind_m", "std_m", "_synced", "_sync_history")
 
-    def __init__(self, kind_m: Any, std_m: Any):
+    def __init__(self, kind_m: Any, std_m: Any) -> None:
         self.kind_m = kind_m
         self.std_m = std_m
         self._synced = std_m is not None
@@ -48,8 +49,8 @@ class SyncMatcher:
             for _ in range(n):
                 self._sync_history.append((False, False))
 
-    def try_consume_tokens(self, tokens: list[int]) -> int:
-        toks = list(tokens)
+    def try_consume_tokens(self, tokens: Sequence[int]) -> int:
+        toks = [int(t) for t in tokens]
         n = int(self.kind_m.try_consume_tokens(toks))
         if n <= 0:
             return 0
@@ -63,7 +64,7 @@ class SyncMatcher:
             self._record_consumed([tid])
         return ok
 
-    def consume_tokens(self, tokens: list[int]) -> bool:
+    def consume_tokens(self, tokens: Sequence[int]) -> bool:
         toks = [int(t) for t in tokens]
         ok = bool(self.kind_m.consume_tokens(toks))
         if ok:
@@ -90,26 +91,31 @@ class SyncMatcher:
             self._synced = self.std_m is not None
 
     def compute_ff_tokens(self) -> list[int]:
-        k_ff = self.kind_m.compute_ff_tokens()
+        k_ff = list(self.kind_m.compute_ff_tokens())
         if not self._synced or self.std_m is None or not k_ff:
             return k_ff
-        s_ff = self.std_m.compute_ff_tokens()
-        if len(s_ff) <= len(k_ff) and list(k_ff[: len(s_ff)]) == list(s_ff):
+        s_ff = list(self.std_m.compute_ff_tokens())
+        if len(s_ff) <= len(k_ff) and k_ff[: len(s_ff)] == s_ff:
             return s_ff
-        self._synced = False
         return k_ff
 
     def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
         self.kind_m.unsafe_compute_mask_ptr(ptr, nbytes)
 
     def validate_tokens(self, tokens: Sequence[int]) -> bool:
-        return bool(self.kind_m.validate_tokens(list(tokens)))
+        toks = [int(t) for t in tokens]
+        if not toks:
+            return True
+        raw = self.kind_m.validate_tokens(toks)
+        if isinstance(raw, bool):
+            return raw
+        return int(raw) == len(toks)
 
     def is_stopped(self) -> bool:
-        return self.kind_m.is_stopped()
+        return bool(self.kind_m.is_stopped())
 
     def is_accepting(self) -> bool:
-        return self.kind_m.is_accepting()
+        return bool(self.kind_m.is_accepting())
 
     def deep_copy(self) -> SyncMatcher:
         """Return an independent `SyncMatcher` cloning `kind_m`, `std_m`, and sync state."""
