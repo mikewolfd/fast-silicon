@@ -1,0 +1,1312 @@
+{
+  "ticket": "fs-qq05",
+  "title": "Paper #5 Half-2 BW16 Exterior Bloch-Hessian PSD Canary Stack (Phase C)",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "modules": [
+    "BW16Half2Core",
+    "BW16Half2Defs",
+    "BW16Half2Envelopes",
+    "BW16Half2CertKernel",
+    "BW16Half2InnerBallData",
+    "BW16Half2CertCanary"
+  ],
+  "public_theorem_count": 22,
+  "step_a_builds": {
+    "BW16Half2Core": {
+      "wall_s": 3.18,
+      "max_rss_gib": 0.662,
+      "proc_swaps": 0
+    },
+    "BW16Half2Defs": {
+      "wall_s": 9.77,
+      "max_rss_gib": 2.155,
+      "proc_swaps": 0
+    },
+    "BW16Half2Envelopes": {
+      "wall_s": 6.22,
+      "max_rss_gib": 2.089,
+      "proc_swaps": 0
+    },
+    "BW16Half2CertKernel": {
+      "wall_s": 5.43,
+      "max_rss_gib": 0.666,
+      "proc_swaps": 0
+    },
+    "BW16Half2InnerBallData": {
+      "wall_s": 2.2,
+      "max_rss_gib": 0.661,
+      "proc_swaps": 0
+    },
+    "BW16Half2CertCanary": {
+      "wall_s": 234.44,
+      "max_rss_gib": 2.686,
+      "polled_max_rss_gib": 3.351,
+      "proc_swaps": 0
+    }
+  },
+  "layer1_static_audit": {
+    "BW16Half2Core": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2Defs": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2Envelopes": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2CertKernel": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2InnerBallData": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2CertCanary": "AUDIT PASSED (0 errors, 0 warning(s))"
+  },
+  "layer1_vacuity_audit": {
+    "BW16Half2Defs.innerBall_cover_of_normSq_le_3_32": {
+      "rc": 1,
+      "wall_s": 4.37,
+      "max_rss_gib": 2.138,
+      "polled_max_rss_gib": 2.794,
+      "peak_fp_mib": 123.39,
+      "proc_swaps": 0,
+      "swap_before_mib": 29240.38,
+      "swap_after_mib": 29240.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        178
+      ]
+    },
+    "BW16Half2Defs.inVoronoiL5_abs_dot_le": {
+      "rc": 1,
+      "wall_s": 3.78,
+      "max_rss_gib": 2.14,
+      "polled_max_rss_gib": 2.779,
+      "peak_fp_mib": 122.97,
+      "proc_swaps": 0,
+      "swap_before_mib": 29240.38,
+      "swap_after_mib": 29240.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        149
+      ]
+    },
+    "BW16Half2Envelopes.one_sub_cos_phase_reflect": {
+      "rc": 1,
+      "wall_s": 3.27,
+      "max_rss_gib": 2.077,
+      "polled_max_rss_gib": 2.727,
+      "peak_fp_mib": 122.86,
+      "proc_swaps": 0,
+      "swap_before_mib": 29240.38,
+      "swap_after_mib": 29240.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        29
+      ]
+    },
+    "BW16Half2CertKernel.checkOrbitCertFWHT_of_parts_and_bands": {
+      "rc": 1,
+      "wall_s": 4.31,
+      "max_rss_gib": 0.659,
+      "polled_max_rss_gib": 1.137,
+      "peak_fp_mib": 123.2,
+      "proc_swaps": 0,
+      "swap_before_mib": 29240.38,
+      "swap_after_mib": 29240.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        2168
+      ]
+    },
+    "BW16Half2InnerBallData.bw16L5InnerBallOrbits_all_ok": {
+      "rc": 1,
+      "wall_s": 1.62,
+      "max_rss_gib": 0.658,
+      "polled_max_rss_gib": 0.658,
+      "peak_fp_mib": 122.89,
+      "proc_swaps": 0,
+      "swap_before_mib": 29240.38,
+      "swap_after_mib": 29240.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        29
+      ]
+    },
+    "BW16Half2CertCanary.orbitCert192_valid": {
+      "rc": 1,
+      "wall_s": 198.0,
+      "max_rss_gib": 2.623,
+      "polled_max_rss_gib": 3.282,
+      "peak_fp_mib": 122.83,
+      "proc_swaps": 0,
+      "swap_before_mib": 29240.38,
+      "swap_after_mib": 29160.38,
+      "swap_delta_mib": -80.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        4582
+      ]
+    }
+  },
+  "layer1_axioms": {
+    "checked": 22,
+    "all_standard": true,
+    "metrics": {
+      "rc": 0,
+      "wall_s": 3.27,
+      "max_rss_gib": 2.07,
+      "polled_max_rss_gib": 2.513,
+      "peak_fp_mib": 123.06,
+      "proc_swaps": 0,
+      "swap_before_mib": 29240.38,
+      "swap_after_mib": 29240.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "axioms": {
+      "BW16Half2.Vec16I.eq_of_beq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.isInBW16_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.InBW16.neg": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.normSqR_sub_div16": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.inVoronoiL5_abs_dot_le": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.normSqR_nonneg": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.innerBall_cover_of_normSq_le_3_32": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.cvv8Lo_le_exact": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.cI8Exact_le_hi": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.cvv12Lo_le_exact": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.cI12Exact_le_hi": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.clip_sq_dyadic_le": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.sumFin_nonneg": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.abs_amgm_pair": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.one_sub_cos_phase_reflect": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.eqBaseBlocks34_eq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.checkBaseSum4Eq_eq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.checkOrbitCertFWHT_of_parts_and_bands": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16L5InnerBallOrbits_len": [],
+      "BW16Half2.bw16L5InnerBallOrbits_all_ok": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.orbitCert192_valid": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.orbitCert235_valid": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ]
+    }
+  },
+  "spec_compat_check": {
+    "rc": 1,
+    "wall_s": 7.54,
+    "max_rss_gib": 2.08,
+    "polled_max_rss_gib": 2.725,
+    "peak_fp_mib": 123.26,
+    "proc_swaps": 0,
+    "swap_before_mib": 29240.38,
+    "swap_after_mib": 29240.38,
+    "swap_delta_mib": 0.0,
+    "aborted": null,
+    "h2_0_through_h2_3_typechecked": true,
+    "notes": "Frozen spec draft (unmodified); H2-0..H2-3 including bw16_half2_orbit_cert_sound typecheck cleanly against compiled modules.",
+    "err_lines_in_frozen_draft": [
+      "scratch/thm_5_bw16_half2/lean4/BW16Half2Spec.lean:75:2: error: maximum recursion depth has been reached"
+    ]
+  },
+  "layer2_leanchecker": {
+    "BW16Half2Core": {
+      "rc": 0,
+      "wall_s": 6.97,
+      "max_rss_gib": 0.659,
+      "polled_max_rss_gib": 0.769,
+      "peak_fp_mib": 123.04,
+      "proc_swaps": 0,
+      "swap_before_mib": 29160.38,
+      "swap_after_mib": 29160.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2Defs": {
+      "rc": 0,
+      "wall_s": 7.54,
+      "max_rss_gib": 1.76,
+      "polled_max_rss_gib": 1.797,
+      "peak_fp_mib": 122.89,
+      "proc_swaps": 0,
+      "swap_before_mib": 29160.38,
+      "swap_after_mib": 29160.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2Envelopes": {
+      "rc": 0,
+      "wall_s": 7.54,
+      "max_rss_gib": 1.746,
+      "polled_max_rss_gib": 2.405,
+      "peak_fp_mib": 123.08,
+      "proc_swaps": 0,
+      "swap_before_mib": 29160.38,
+      "swap_after_mib": 29160.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2CertKernel": {
+      "rc": 0,
+      "wall_s": 7.0,
+      "max_rss_gib": 0.658,
+      "polled_max_rss_gib": 1.058,
+      "peak_fp_mib": 122.73,
+      "proc_swaps": 0,
+      "swap_before_mib": 29160.38,
+      "swap_after_mib": 29160.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2InnerBallData": {
+      "rc": 0,
+      "wall_s": 6.98,
+      "max_rss_gib": 0.658,
+      "polled_max_rss_gib": 0.768,
+      "peak_fp_mib": 122.83,
+      "proc_swaps": 0,
+      "swap_before_mib": 29160.38,
+      "swap_after_mib": 29160.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2CertCanary": {
+      "rc": 0,
+      "wall_s": 204.39,
+      "max_rss_gib": 2.365,
+      "polled_max_rss_gib": 3.023,
+      "peak_fp_mib": 122.95,
+      "proc_swaps": 0,
+      "swap_before_mib": 29160.38,
+      "swap_after_mib": 29160.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    }
+  },
+  "layer3_leanchecker_paranoid": {
+    "BW16Half2Core": {
+      "rc": 0,
+      "wall_s": 9.88,
+      "max_rss_gib": 0.659,
+      "polled_max_rss_gib": 0.747,
+      "peak_fp_mib": 123.08,
+      "proc_swaps": 0,
+      "swap_before_mib": 29160.38,
+      "swap_after_mib": 29160.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2Defs": {
+      "rc": 0,
+      "wall_s": 13.79,
+      "max_rss_gib": 1.699,
+      "polled_max_rss_gib": 2.267,
+      "peak_fp_mib": 123.12,
+      "proc_swaps": 0,
+      "swap_before_mib": 29160.38,
+      "swap_after_mib": 29152.38,
+      "swap_delta_mib": -8.0,
+      "aborted": null
+    },
+    "BW16Half2Envelopes": {
+      "rc": 0,
+      "wall_s": 11.65,
+      "max_rss_gib": 1.685,
+      "polled_max_rss_gib": 2.344,
+      "peak_fp_mib": 123.26,
+      "proc_swaps": 0,
+      "swap_before_mib": 29152.38,
+      "swap_after_mib": 29152.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2CertKernel": {
+      "rc": 0,
+      "wall_s": 10.51,
+      "max_rss_gib": 0.658,
+      "polled_max_rss_gib": 0.727,
+      "peak_fp_mib": 123.2,
+      "proc_swaps": 0,
+      "swap_before_mib": 29152.38,
+      "swap_after_mib": 29152.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2InnerBallData": {
+      "rc": 0,
+      "wall_s": 9.31,
+      "max_rss_gib": 0.658,
+      "polled_max_rss_gib": 0.785,
+      "peak_fp_mib": 122.7,
+      "proc_swaps": 0,
+      "swap_before_mib": 29152.38,
+      "swap_after_mib": 29152.38,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2CertCanary": {
+      "rc": 0,
+      "wall_s": 317.3,
+      "max_rss_gib": 2.687,
+      "polled_max_rss_gib": 3.346,
+      "peak_fp_mib": 122.59,
+      "proc_swaps": 0,
+      "swap_before_mib": 29152.38,
+      "swap_after_mib": 29128.38,
+      "swap_delta_mib": -24.0,
+      "aborted": null
+    }
+  },
+  "layer4_nanoda_rust": {
+    "BW16Half2Defs": {
+      "theorems": [
+        "BW16Half2.Vec16I.eq_of_beq",
+        "BW16Half2.isInBW16_sound",
+        "BW16Half2.InBW16.neg",
+        "BW16Half2.normSqR_sub_div16",
+        "BW16Half2.inVoronoiL5_abs_dot_le",
+        "BW16Half2.normSqR_nonneg",
+        "BW16Half2.innerBall_cover_of_normSq_le_3_32",
+        "BW16Half2.cvv8Lo_le_exact",
+        "BW16Half2.cI8Exact_le_hi",
+        "BW16Half2.cvv12Lo_le_exact",
+        "BW16Half2.cI12Exact_le_hi",
+        "BW16Half2.clip_sq_dyadic_le",
+        "BW16Half2.sumFin_nonneg",
+        "BW16Half2.abs_amgm_pair"
+      ],
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 3.77,
+        "max_rss_gib": 2.293,
+        "polled_max_rss_gib": 2.941,
+        "peak_fp_mib": 123.18,
+        "proc_swaps": 0,
+        "swap_before_mib": 29128.38,
+        "swap_after_mib": 29128.38,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "ndjson_lines": 649464,
+      "ndjson_size_mib": 32.32,
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 2.7,
+        "max_rss_gib": 0.658,
+        "polled_max_rss_gib": 0.74,
+        "peak_fp_mib": 122.98,
+        "proc_swaps": 0,
+        "swap_before_mib": 29128.38,
+        "swap_after_mib": 29128.38,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 8127 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2Envelopes": {
+      "theorems": [
+        "BW16Half2.one_sub_cos_phase_reflect"
+      ],
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 4.87,
+        "max_rss_gib": 2.317,
+        "polled_max_rss_gib": 2.976,
+        "peak_fp_mib": 124.95,
+        "proc_swaps": 0,
+        "swap_before_mib": 29128.38,
+        "swap_after_mib": 29128.38,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "ndjson_lines": 1278057,
+      "ndjson_size_mib": 64.93,
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 4.32,
+        "max_rss_gib": 0.659,
+        "polled_max_rss_gib": 0.818,
+        "peak_fp_mib": 123.68,
+        "proc_swaps": 0,
+        "swap_before_mib": 29128.38,
+        "swap_after_mib": 29128.38,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 16621 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2CertKernel": {
+      "theorems": [
+        "BW16Half2.eqBaseBlocks34_eq",
+        "BW16Half2.checkBaseSum4Eq_eq",
+        "BW16Half2.checkOrbitCertFWHT_of_parts_and_bands"
+      ],
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 2.19,
+        "max_rss_gib": 0.879,
+        "polled_max_rss_gib": 1.532,
+        "peak_fp_mib": 125.22,
+        "proc_swaps": 0,
+        "swap_before_mib": 29128.38,
+        "swap_after_mib": 29128.38,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "ndjson_lines": 163685,
+      "ndjson_size_mib": 8.03,
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 1.65,
+        "max_rss_gib": 0.659,
+        "polled_max_rss_gib": 0.659,
+        "peak_fp_mib": 122.79,
+        "proc_swaps": 0,
+        "swap_before_mib": 29128.38,
+        "swap_after_mib": 29128.38,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 2669 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2InnerBallData": {
+      "theorems": [
+        "BW16Half2.bw16L5InnerBallOrbits_len",
+        "BW16Half2.bw16L5InnerBallOrbits_all_ok"
+      ],
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 1.62,
+        "max_rss_gib": 0.878,
+        "polled_max_rss_gib": 0.659,
+        "peak_fp_mib": 123.22,
+        "proc_swaps": 0,
+        "swap_before_mib": 29128.38,
+        "swap_after_mib": 29128.38,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "ndjson_lines": 98278,
+      "ndjson_size_mib": 4.82,
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 1.64,
+        "max_rss_gib": 0.659,
+        "polled_max_rss_gib": 0.659,
+        "peak_fp_mib": 123.29,
+        "proc_swaps": 0,
+        "swap_before_mib": 29128.38,
+        "swap_after_mib": 29128.38,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 1907 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2CertCanary": {
+      "mode": "per_leaf_sequential_with_verified_closure_lemma",
+      "closure_lemma_verified_in_nanoda": "BW16Half2.checkOrbitCertFWHT_of_parts_and_bands (verified under BW16Half2CertKernel)",
+      "monolithic_verified_in_layers_1_2_3": [
+        "BW16Half2.orbitCert192_valid",
+        "BW16Half2.orbitCert235_valid"
+      ],
+      "leaves_verified": 22,
+      "total_leaves": 22,
+      "total_nanoda_wall_s": 376.6,
+      "max_nanoda_rss_gib": 2.71,
+      "total_proc_swaps": 0,
+      "leaves": {
+        "orbitCert192_p0": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_p0",
+          "ndjson_lines": 127049,
+          "ndjson_size_mib": 6.54,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.16,
+            "max_rss_gib": 0.881,
+            "polled_max_rss_gib": 1.537,
+            "peak_fp_mib": 122.73,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 11.45,
+            "max_rss_gib": 2.141,
+            "polled_max_rss_gib": 2.758,
+            "peak_fp_mib": 123.36,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2170 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert192_p1": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_p1",
+          "ndjson_lines": 125914,
+          "ndjson_size_mib": 6.46,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.76,
+            "max_rss_gib": 0.884,
+            "polled_max_rss_gib": 1.537,
+            "peak_fp_mib": 123.43,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 11.38,
+            "max_rss_gib": 2.676,
+            "polled_max_rss_gib": 3.294,
+            "peak_fp_mib": 123.33,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2165 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert192_p2": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_p2",
+          "ndjson_lines": 125979,
+          "ndjson_size_mib": 6.46,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.19,
+            "max_rss_gib": 0.876,
+            "polled_max_rss_gib": 1.533,
+            "peak_fp_mib": 123.0,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 12.51,
+            "max_rss_gib": 2.703,
+            "polled_max_rss_gib": 3.308,
+            "peak_fp_mib": 122.93,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2164 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert192_p3": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_p3",
+          "ndjson_lines": 126299,
+          "ndjson_size_mib": 6.5,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.16,
+            "max_rss_gib": 0.88,
+            "polled_max_rss_gib": 1.534,
+            "peak_fp_mib": 122.78,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 16.86,
+            "max_rss_gib": 2.689,
+            "polled_max_rss_gib": 3.347,
+            "peak_fp_mib": 123.18,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2163 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert192_sum": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_sum",
+          "ndjson_lines": 112800,
+          "ndjson_size_mib": 6.0,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.41,
+            "max_rss_gib": 0.884,
+            "polled_max_rss_gib": 1.543,
+            "peak_fp_mib": 124.28,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.84,
+            "max_rss_gib": 0.659,
+            "polled_max_rss_gib": 1.29,
+            "peak_fp_mib": 125.14,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 1918 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert192_b0": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_b0",
+          "ndjson_lines": 134162,
+          "ndjson_size_mib": 6.94,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.17,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 1.534,
+            "peak_fp_mib": 123.0,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29128.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 23.06,
+            "max_rss_gib": 2.706,
+            "polled_max_rss_gib": 3.328,
+            "peak_fp_mib": 124.95,
+            "proc_swaps": 0,
+            "swap_before_mib": 29128.38,
+            "swap_after_mib": 29120.38,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2294 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert192_b1": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_b1",
+          "ndjson_lines": 135271,
+          "ndjson_size_mib": 6.99,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.78,
+            "max_rss_gib": 0.877,
+            "polled_max_rss_gib": 1.534,
+            "peak_fp_mib": 124.89,
+            "proc_swaps": 0,
+            "swap_before_mib": 29120.38,
+            "swap_after_mib": 29120.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 17.48,
+            "max_rss_gib": 2.685,
+            "polled_max_rss_gib": 3.312,
+            "peak_fp_mib": 123.12,
+            "proc_swaps": 0,
+            "swap_before_mib": 29120.38,
+            "swap_after_mib": 29120.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2294 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert192_b2": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_b2",
+          "ndjson_lines": 135109,
+          "ndjson_size_mib": 6.98,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.77,
+            "max_rss_gib": 0.885,
+            "polled_max_rss_gib": 1.544,
+            "peak_fp_mib": 122.9,
+            "proc_swaps": 0,
+            "swap_before_mib": 29120.38,
+            "swap_after_mib": 29120.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 19.7,
+            "max_rss_gib": 2.611,
+            "polled_max_rss_gib": 3.257,
+            "peak_fp_mib": 125.37,
+            "proc_swaps": 0,
+            "swap_before_mib": 29120.38,
+            "swap_after_mib": 28992.38,
+            "swap_delta_mib": -128.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2294 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert192_b3": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_b3",
+          "ndjson_lines": 134947,
+          "ndjson_size_mib": 6.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.56,
+            "max_rss_gib": 0.87,
+            "polled_max_rss_gib": 1.528,
+            "peak_fp_mib": 124.23,
+            "proc_swaps": 0,
+            "swap_before_mib": 28992.38,
+            "swap_after_mib": 28992.38,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 17.09,
+            "max_rss_gib": 2.527,
+            "polled_max_rss_gib": 3.186,
+            "peak_fp_mib": 125.58,
+            "proc_swaps": 0,
+            "swap_before_mib": 28992.38,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": -62.5,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2294 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert192_b4": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_b4",
+          "ndjson_lines": 134785,
+          "ndjson_size_mib": 6.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.42,
+            "max_rss_gib": 0.889,
+            "polled_max_rss_gib": 1.546,
+            "peak_fp_mib": 123.31,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 21.11,
+            "max_rss_gib": 2.624,
+            "polled_max_rss_gib": 3.281,
+            "peak_fp_mib": 125.01,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2294 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert192_b5": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert192_b5",
+          "ndjson_lines": 133920,
+          "ndjson_size_mib": 6.93,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 4.79,
+            "max_rss_gib": 0.889,
+            "polled_max_rss_gib": 1.549,
+            "peak_fp_mib": 123.89,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 28.8,
+            "max_rss_gib": 2.545,
+            "polled_max_rss_gib": 3.197,
+            "peak_fp_mib": 125.95,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2292 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_p0": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_p0",
+          "ndjson_lines": 121190,
+          "ndjson_size_mib": 6.18,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 7.97,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 1.536,
+            "peak_fp_mib": 125.0,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 29.54,
+            "max_rss_gib": 2.71,
+            "polled_max_rss_gib": 3.343,
+            "peak_fp_mib": 123.73,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2170 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_p1": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_p1",
+          "ndjson_lines": 120510,
+          "ndjson_size_mib": 6.14,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.81,
+            "max_rss_gib": 0.88,
+            "polled_max_rss_gib": 1.534,
+            "peak_fp_mib": 123.28,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 13.27,
+            "max_rss_gib": 2.69,
+            "polled_max_rss_gib": 3.337,
+            "peak_fp_mib": 122.51,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2165 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_p2": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_p2",
+          "ndjson_lines": 120866,
+          "ndjson_size_mib": 6.17,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.78,
+            "max_rss_gib": 0.88,
+            "polled_max_rss_gib": 1.537,
+            "peak_fp_mib": 123.42,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 15.18,
+            "max_rss_gib": 2.692,
+            "polled_max_rss_gib": 3.315,
+            "peak_fp_mib": 125.14,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2164 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_p3": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_p3",
+          "ndjson_lines": 120451,
+          "ndjson_size_mib": 6.13,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.76,
+            "max_rss_gib": 0.877,
+            "polled_max_rss_gib": 1.535,
+            "peak_fp_mib": 125.03,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 19.07,
+            "max_rss_gib": 2.683,
+            "polled_max_rss_gib": 3.314,
+            "peak_fp_mib": 125.29,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2163 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_sum": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_sum",
+          "ndjson_lines": 109751,
+          "ndjson_size_mib": 5.69,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.43,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 1.536,
+            "peak_fp_mib": 123.28,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.79,
+            "max_rss_gib": 0.66,
+            "polled_max_rss_gib": 1.298,
+            "peak_fp_mib": 123.87,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 1918 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_b0": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_b0",
+          "ndjson_lines": 127164,
+          "ndjson_size_mib": 6.5,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.43,
+            "max_rss_gib": 0.884,
+            "polled_max_rss_gib": 1.541,
+            "peak_fp_mib": 122.95,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 18.7,
+            "max_rss_gib": 2.62,
+            "polled_max_rss_gib": 3.278,
+            "peak_fp_mib": 123.43,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2294 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_b1": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_b1",
+          "ndjson_lines": 128165,
+          "ndjson_size_mib": 6.55,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.74,
+            "max_rss_gib": 0.88,
+            "polled_max_rss_gib": 1.538,
+            "peak_fp_mib": 123.06,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28929.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 19.12,
+            "max_rss_gib": 2.623,
+            "polled_max_rss_gib": 3.242,
+            "peak_fp_mib": 123.33,
+            "proc_swaps": 0,
+            "swap_before_mib": 28929.88,
+            "swap_after_mib": 28897.88,
+            "swap_delta_mib": -32.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2294 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_b2": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_b2",
+          "ndjson_lines": 128610,
+          "ndjson_size_mib": 6.56,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.8,
+            "max_rss_gib": 0.888,
+            "polled_max_rss_gib": 1.541,
+            "peak_fp_mib": 123.54,
+            "proc_swaps": 0,
+            "swap_before_mib": 28897.88,
+            "swap_after_mib": 28897.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 17.49,
+            "max_rss_gib": 2.513,
+            "polled_max_rss_gib": 3.14,
+            "peak_fp_mib": 123.22,
+            "proc_swaps": 0,
+            "swap_before_mib": 28897.88,
+            "swap_after_mib": 28897.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2294 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_b3": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_b3",
+          "ndjson_lines": 128542,
+          "ndjson_size_mib": 6.56,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.39,
+            "max_rss_gib": 0.872,
+            "polled_max_rss_gib": 1.531,
+            "peak_fp_mib": 123.25,
+            "proc_swaps": 0,
+            "swap_before_mib": 28897.88,
+            "swap_after_mib": 28897.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 16.39,
+            "max_rss_gib": 2.454,
+            "polled_max_rss_gib": 3.082,
+            "peak_fp_mib": 123.0,
+            "proc_swaps": 0,
+            "swap_before_mib": 28897.88,
+            "swap_after_mib": 28897.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2294 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_b4": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_b4",
+          "ndjson_lines": 128380,
+          "ndjson_size_mib": 6.55,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.79,
+            "max_rss_gib": 0.869,
+            "polled_max_rss_gib": 1.525,
+            "peak_fp_mib": 123.12,
+            "proc_swaps": 0,
+            "swap_before_mib": 28897.88,
+            "swap_after_mib": 28897.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 17.97,
+            "max_rss_gib": 2.544,
+            "polled_max_rss_gib": 3.18,
+            "peak_fp_mib": 123.17,
+            "proc_swaps": 0,
+            "swap_before_mib": 28897.88,
+            "swap_after_mib": 28897.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2294 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert235_b5": {
+          "decl": "_private.BW16Half2CertCanary.0.BW16Half2.orbitCert235_b5",
+          "ndjson_lines": 127531,
+          "ndjson_size_mib": 6.52,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.39,
+            "max_rss_gib": 0.884,
+            "polled_max_rss_gib": 1.544,
+            "peak_fp_mib": 123.54,
+            "proc_swaps": 0,
+            "swap_before_mib": 28897.88,
+            "swap_after_mib": 28897.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 20.8,
+            "max_rss_gib": 2.475,
+            "polled_max_rss_gib": 3.125,
+            "peak_fp_mib": 123.36,
+            "proc_swaps": 0,
+            "swap_before_mib": 28897.88,
+            "swap_after_mib": 28897.88,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 2292 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        }
+      }
+    }
+  },
+  "stripped_files": [
+    "scratch/thm_5_bw16_half2/verify/stripped/BW16Half2Core.stripped.lean",
+    "scratch/thm_5_bw16_half2/verify/stripped/BW16Half2Defs.stripped.lean",
+    "scratch/thm_5_bw16_half2/verify/stripped/BW16Half2Envelopes.stripped.lean",
+    "scratch/thm_5_bw16_half2/verify/stripped/BW16Half2CertKernel.stripped.lean",
+    "scratch/thm_5_bw16_half2/verify/stripped/BW16Half2InnerBallData.stripped.lean",
+    "scratch/thm_5_bw16_half2/verify/stripped/BW16Half2CertCanary.stripped.lean",
+    "scratch/thm_5_bw16_half2/verify/stripped/BW16Half2Spec.stripped.lean"
+  ],
+  "status": "PHASE_C_CANARY_ACCEPT_ALL_4_LAYERS_PASS",
+  "step_c_scaling_gate": {
+    "canary_orbits": 2,
+    "canary_lean_wall_s": 234.44,
+    "per_orbit_lean_s": 117.22,
+    "projected_8orbit_shard_lean_s": 937.76,
+    "projected_67shard_529orbits_lean_min": 1033.5,
+    "gate_threshold_min": 45.0,
+    "gate_passed_for_full_67_shards": false,
+    "canary_nanoda_wall_s": 376.6,
+    "per_orbit_nanoda_s": 188.3,
+    "canary_nanoda_max_rss_gib": 2.71,
+    "canary_max_rss_gib": 2.686,
+    "canary_swaps": 0,
+    "action": "STOP_AFTER_CANARY_PHASE_C_ACCEPT",
+    "speedup_needed_for_45min_gate": "23.0x",
+    "recommended_kernel_speedup_roadmap": [
+      "1. Keep BaseBlocks34 packed as pure biased-Nat (eliminating Int arithmetic in getS4ABLe/getG3/unpackBase34 inside procOuterRows, mirroring pure-Nat eqSum4Vec16I).",
+      "2. Pre-index symmetric s4/g3/m0 lookup tables per outer row band (eliminating ~37,128 sort4ABLe + 3-level Vec16.get lookups inside decide +kernel).",
+      "3. Emit base-phase FWHT/scatter in flat pure-Nat biased lanes (avoiding SWAR16-to-Int unpacking on all 4 base slices).",
+      "4. Distribute the 67 independent shards across multi-machine fast-worker nodes (--profile mem-heavy) once per-orbit Lean 4.36 wall time is < 15s (67 shards / 4 nodes < 33 min)."
+    ]
+  },
+  "blind_referee_phase_c": {
+    "verdict": "ACCEPT",
+    "p0_critical": 0,
+    "p1_major": 0,
+    "p2_minor": 1,
+    "nits": 2,
+    "p2_summary": "Frozen spec IsExactHalfShell checks subset + size 2N rather than explicit universal exhaustiveness (non-blocking; concrete bw16R8Half/bw16R12Half are exhaustive; tighten in H2-0).",
+    "reviewer_conversation_id": "e89c6a53-818a-413e-bbb8-f5a16d77b760",
+    "reviewed_stripped_files_only": true,
+    "report_path": "scratch/thm_5_bw16_half2/verify/BLIND_REFEREE_PHASE_C_REPORT.md",
+    "independent_plain_python_check": {
+      "orbitCert192_min_diag_sub_off": 571408015504,
+      "orbitCert192_min_diag_over_off": 1.353012,
+      "orbitCert235_min_diag_sub_off": 6392130813472,
+      "orbitCert235_min_diag_over_off": 3.242286
+    }
+  }
+}
