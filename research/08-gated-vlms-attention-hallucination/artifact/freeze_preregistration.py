@@ -6,7 +6,7 @@ Strictly reads ONLY scored `Fit` (N=120) and `Cal` (N=120) JSONLs and NEVER read
 
 Pipeline:
   1. Fits L2-regularized logistic detectors strictly on `Fit` (N=120), saving lossless IEEE-754
-     float64 `(w, b, mu, sd)` parameters alongside all 22 zero-parameter raw scalar detectors
+     float64 `(w, b, mu, sd)` parameters alongside all 23 zero-parameter raw scalar detectors
      (including exact Chuang et al. arXiv:2407.07071 mean-normalized Lookback Ratios and
      Huang et al. arXiv:2311.17911 off-diagonal row-renormalized OPERA scores).
   2. Calibrates lossless float64 thresholds strictly on independent `Cal` (N=120):
@@ -46,9 +46,10 @@ FIT_GRID_QUANTILES: tuple[float, ...] = (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.8
 # Ordered pre-registered model specifications: (model_name, cols, kind)
 # Every underlying feature is oriented so HIGHER = HIGHER suspected error risk.
 PREREG_MODEL_SPECS: list[tuple[str, list[str], str]] = [
-    # Zero-parameter raw scalar detectors (22)
+    # Zero-parameter raw scalar detectors (23)
     ("base_neg_mwm", ["base_neg_mwm"], "raw_scalar"),
     ("raw_neg_min_token_prob", ["base_neg_min_token_prob"], "raw_scalar"),
+    ("raw_neg_min_window_logprob", ["base_neg_min_window_logprob"], "raw_scalar"),
     ("raw_token_pos", ["token_pos"], "raw_scalar"),
     ("raw_neg_alpha_vis_raw", ["neg_alpha_vis_raw"], "raw_scalar"),
     ("raw_neg_alpha_vis_nosink", ["neg_alpha_vis_nosink"], "raw_scalar"),
@@ -854,8 +855,10 @@ def freeze_preregistration(
         split_crc_cont: dict[str, Any] = {}
         scrc_i_dkw_bin: dict[str, Any] = {}
         scrc_pac_bin: dict[str, Any] = {}
+        scrc_pac_dkw_bin: dict[str, Any] = {}
         scrc_i_dkw_cont: dict[str, Any] = {}
         scrc_pac_cont: dict[str, Any] = {}
+        scrc_pac_dkw_cont: dict[str, Any] = {}
 
         for a in alphas:
             ak = f"alpha_{a:.2f}"
@@ -874,6 +877,16 @@ def freeze_preregistration(
                     candidate_thresholds=fit_grid,
                     is_binary=True,
                 )
+                scrc_pac_dkw_bin[xk] = calibrate_scrc_pac(
+                    s_cal,
+                    y_cal_bin,
+                    alpha=a,
+                    xi=xi,
+                    delta=dkw_delta,
+                    bound_b=1.0,
+                    candidate_thresholds=None,
+                    is_binary=True,
+                )
                 scrc_i_dkw_cont[xk] = calibrate_scrc_i_dkw(s_cal, y_cal_cont, alpha=a, xi=xi, delta=dkw_delta, bound_b=1.0)
                 scrc_pac_cont[xk] = calibrate_scrc_pac(
                     s_cal,
@@ -885,13 +898,25 @@ def freeze_preregistration(
                     candidate_thresholds=fit_grid,
                     is_binary=False,
                 )
+                scrc_pac_dkw_cont[xk] = calibrate_scrc_pac(
+                    s_cal,
+                    y_cal_cont,
+                    alpha=a,
+                    xi=xi,
+                    delta=dkw_delta,
+                    bound_b=1.0,
+                    candidate_thresholds=None,
+                    is_binary=False,
+                )
 
         mcfg["split_crc_binary"] = split_crc_bin
         mcfg["split_crc_continuous"] = split_crc_cont
         mcfg["scrc_i_dkw_binary"] = scrc_i_dkw_bin
         mcfg["scrc_pac_binary"] = scrc_pac_bin
+        mcfg["scrc_pac_dkw_binary"] = scrc_pac_dkw_bin
         mcfg["scrc_i_dkw_continuous"] = scrc_i_dkw_cont
         mcfg["scrc_pac_continuous"] = scrc_pac_cont
+        mcfg["scrc_pac_dkw_continuous"] = scrc_pac_dkw_cont
         models_out[mname] = mcfg
 
     payload: dict[str, Any] = {
@@ -958,10 +983,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--out-json", required=True, help="Output pre_registration_<model>.json")
     ap.add_argument("--l2", type=float, default=2.0)
     ap.add_argument("--dkw-delta", type=float, default=DKW_DELTA_DEFAULT)
+    ap.add_argument("--use-ctrl240", action="store_true", help="Use manifest['ctrl240'] stratified sub-view (e.g. U4)")
     ap.add_argument("--allow-custom-n", action="store_true", help="Relax strict N=120 match (for unit tests only)")
     args = ap.parse_args(argv)
 
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    if args.use_ctrl240:
+        manifest = {**manifest["ctrl240"], "manifest_sha256": manifest.get("manifest_sha256", "")}
     fit_rows = _read_jsonl(Path(args.fit_jsonl))
     cal_rows = _read_jsonl(Path(args.cal_jsonl))
 
@@ -976,7 +1004,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     out_p = Path(args.out_json)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(frozen, indent=2) + "\n", encoding="utf-8")
+    out_p.write_text(json.dumps(frozen, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(
         json.dumps(
             {

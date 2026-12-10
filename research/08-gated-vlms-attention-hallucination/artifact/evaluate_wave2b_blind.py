@@ -452,8 +452,12 @@ def evaluate_crc_on_blind(
             "blind_error_recall": round(rec, 4),
         }
 
-    scrc_out: dict[str, dict[str, Any]] = {"SCRC-I-DKW": {}, "SCRC-PAC": {}}
-    for method_name, cfg_key in (("SCRC-I-DKW", f"scrc_i_dkw_{loss_kind}"), ("SCRC-PAC", f"scrc_pac_{loss_kind}")):
+    scrc_out: dict[str, dict[str, Any]] = {"SCRC-I-DKW": {}, "SCRC-PAC": {}, "SCRC-PAC-DKW": {}}
+    for method_name, cfg_key in (
+        ("SCRC-I-DKW", f"scrc_i_dkw_{loss_kind}"),
+        ("SCRC-PAC", f"scrc_pac_{loss_kind}"),
+        ("SCRC-PAC-DKW", f"scrc_pac_dkw_{loss_kind}"),
+    ):
         for xk, thr in (model_cfg.get(cfg_key) or {}).items():
             alpha = float(thr["alpha"])
             xi = float(thr["xi"])
@@ -1105,12 +1109,32 @@ def evaluate_wave2b_blind(
                 "fit_vs_blind_pairs": scatter_pairs,
             }
 
-    # Paired clean -> real Wilcoxon counterfactual on N=40 Blind PureDocBench pairs
+    # Paired clean -> real Wilcoxon counterfactual on N=40 Blind PureDocBench pairs + clean FPR audit
     counterfactual = (
         evaluate_clean_real_counterfactual(blind_rows, blind_clean_rows, err_threshold=err_thr)
         if blind_clean_rows
         else None
     )
+    if counterfactual is not None and blind_clean_rows:
+        X_clean = extract_feature_matrix(blind_clean_rows)
+        y_clean_bin, _y_clean_cont = extract_labels(blind_clean_rows, err_threshold=err_thr)
+        s_clean_mwm = score_frozen_model(ref_cfg, X_clean)
+        clean_ok_mask = y_clean_bin == 0
+        n_clean_ok = int(np.sum(clean_ok_mask))
+        clean_fpr_by_alpha: dict[str, Any] = {}
+        for ak, thr in (ref_cfg.get("split_crc_binary") or {}).items():
+            esc_c = apply_threshold_escalate(s_clean_mwm, thr)
+            fpr_c = float(np.sum(esc_c & clean_ok_mask)) / float(n_clean_ok) if n_clean_ok > 0 else None
+            clean_fpr_by_alpha[ak] = {
+                "overall_escalation_rate": round(float(np.mean(esc_c)), 4),
+                "clean_ok_fpr": round(fpr_c, 4) if fpr_c is not None else None,
+            }
+        counterfactual["blind_clean_fpr_mwm_split_crc"] = {
+            "n_clean": len(blind_clean_rows),
+            "n_clean_err_lt_85": int(np.sum(y_clean_bin == 1)),
+            "n_clean_ok": n_clean_ok,
+            "by_alpha": clean_fpr_by_alpha,
+        }
 
     # Deterministic 4-way confident-error taxonomy
     taxonomy = evaluate_confident_error_taxonomy(blind_rows, err_threshold=err_thr)
@@ -1127,17 +1151,25 @@ def evaluate_wave2b_blind(
         [float((r.get("gt_eval") or {}).get("primary_score", 0.0)) for r in blind_rows],
         dtype=np.float64,
     )
+    trunc_mask = np.array(
+        [str(r.get("finish_reason") or "").lower() == "length" for r in blind_rows],
+        dtype=bool,
+    )
     suite_summary: dict[str, Any] = {}
     for su in sorted(set(suites)):
         idx = np.array([i for i, v in enumerate(suites) if v == su], dtype=np.int64)
         sc_canon = 1.0 - y_cont[idx]
         sc_raw = raw_scores_all[idx]
+        n_trunc_su = int(np.sum(trunc_mask[idx]))
         suite_summary[su] = {
             "n": int(idx.size),
             "mean_score": round(float(np.mean(sc_canon)), 4),
             "mean_canonical_score": round(float(np.mean(sc_canon)), 4),
             "mean_raw_score": round(float(np.mean(sc_raw)), 4),
             "n_err_lt_85": int(np.sum(y_bin[idx] == 1)),
+            "err_rate_lt_85": round(float(np.mean(y_bin[idx])), 4),
+            "n_truncated": n_trunc_su,
+            "truncation_rate": round(float(n_trunc_su) / float(idx.size), 4) if idx.size > 0 else 0.0,
             "n_hc2": int(np.sum(hc2_mask[idx])),
             "n_hc2_err_lt_85": int(np.sum((y_bin[idx] == 1) & hc2_mask[idx])),
         }
@@ -1154,10 +1186,14 @@ def evaluate_wave2b_blind(
             "clean_counterfactual_in_blind": 0,
         },
         "n_blind": len(blind_rows),
+        "mean_canonical_score": round(float(np.mean(1.0 - y_cont)), 4),
+        "mean_raw_score": round(float(np.mean(raw_scores_all)), 4),
         "n_blind_err_lt_85": int(np.sum(y_bin == 1)),
         "n_blind_err_lt_85_score_only": blind_diag["n_err_lt_85_score_only"],
         "n_blind_invalid": blind_diag["n_invalid"],
         "err_rate_lt_85": round(float(np.mean(y_bin)), 4),
+        "n_truncated": int(np.sum(trunc_mask)),
+        "truncation_rate": round(float(np.mean(trunc_mask)), 4) if len(blind_rows) > 0 else 0.0,
         "n_hc2_blind": int(np.sum(hc2_mask)),
         "n_hc2_err_lt_85": int(np.sum((y_bin == 1) & hc2_mask)),
         "n_boot": int(n_boot),
@@ -1205,7 +1241,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     out_p = Path(args.out_json)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    out_p.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(
         json.dumps(
             {
