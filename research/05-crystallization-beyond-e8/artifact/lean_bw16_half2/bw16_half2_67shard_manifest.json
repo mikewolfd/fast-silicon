@@ -1,0 +1,1237 @@
+{
+  "total_L5_orbits": 538,
+  "inner_ball_orbits": 9,
+  "exterior_orbits": 529,
+  "orbits_per_shard": 8,
+  "total_shards": 67,
+  "canary_module": "BW16Half2CertCanary",
+  "canary_file": "scratch/thm_5_bw16_half2/lean4/BW16Half2CertCanary.lean",
+  "canary_bytes": 2537876,
+  "canary_oids": [
+    192,
+    235
+  ],
+  "canary_stats": {
+    "192": {
+      "nnz_n": 7212,
+      "n_blocks": 136,
+      "nnz_r": 19071,
+      "prune_thresh": 4,
+      "row_margin": 16.6302,
+      "u_margin": 0.7123
+    },
+    "235": {
+      "nnz_n": 2224,
+      "n_blocks": 136,
+      "nnz_r": 8871,
+      "prune_thresh": 16,
+      "row_margin": 186.0355,
+      "u_margin": 4.0993
+    }
+  },
+  "measured_lean_kb_per_orbit": 1239.2,
+  "projected_lean_mb_per_8orbit_shard": 9.68,
+  "projected_total_lean_source_mb": 640.2,
+  "inner_ball_data_file": "scratch/thm_5_bw16_half2/lean4/BW16Half2InnerBallData.lean",
+  "shards": [
+    {
+      "module": "BW16Half2CertS00",
+      "count": 8,
+      "oids": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "facets_total": 0,
+      "clips_total": 3,
+      "min_row_margin": 226.7612,
+      "min_lambda_M_half_lb": 3.5604
+    },
+    {
+      "module": "BW16Half2CertS01",
+      "count": 8,
+      "oids": [
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 277.4964,
+      "min_lambda_M_half_lb": 4.3859
+    },
+    {
+      "module": "BW16Half2CertS02",
+      "count": 8,
+      "oids": [
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        25
+      ],
+      "facets_total": 0,
+      "clips_total": 3,
+      "min_row_margin": 204.3565,
+      "min_lambda_M_half_lb": 3.242
+    },
+    {
+      "module": "BW16Half2CertS03",
+      "count": 8,
+      "oids": [
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 278.0048,
+      "min_lambda_M_half_lb": 4.4371
+    },
+    {
+      "module": "BW16Half2CertS04",
+      "count": 8,
+      "oids": [
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 206.0983,
+      "min_lambda_M_half_lb": 3.3445
+    },
+    {
+      "module": "BW16Half2CertS05",
+      "count": 8,
+      "oids": [
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49
+      ],
+      "facets_total": 0,
+      "clips_total": 3,
+      "min_row_margin": 368.9956,
+      "min_lambda_M_half_lb": 5.802
+    },
+    {
+      "module": "BW16Half2CertS06",
+      "count": 8,
+      "oids": [
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 275.7808,
+      "min_lambda_M_half_lb": 4.3408
+    },
+    {
+      "module": "BW16Half2CertS07",
+      "count": 8,
+      "oids": [
+        58,
+        60,
+        61,
+        62,
+        63,
+        64,
+        65,
+        66
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 257.6603,
+      "min_lambda_M_half_lb": 4.1285
+    },
+    {
+      "module": "BW16Half2CertS08",
+      "count": 8,
+      "oids": [
+        67,
+        68,
+        69,
+        70,
+        71,
+        72,
+        73,
+        74
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 187.7837,
+      "min_lambda_M_half_lb": 2.9889
+    },
+    {
+      "module": "BW16Half2CertS09",
+      "count": 8,
+      "oids": [
+        75,
+        76,
+        77,
+        78,
+        79,
+        80,
+        81,
+        82
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 269.3619,
+      "min_lambda_M_half_lb": 4.2691
+    },
+    {
+      "module": "BW16Half2CertS10",
+      "count": 8,
+      "oids": [
+        83,
+        84,
+        85,
+        86,
+        87,
+        88,
+        89,
+        90
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 247.7099,
+      "min_lambda_M_half_lb": 3.9409
+    },
+    {
+      "module": "BW16Half2CertS11",
+      "count": 8,
+      "oids": [
+        91,
+        92,
+        93,
+        94,
+        95,
+        96,
+        97,
+        98
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 187.9727,
+      "min_lambda_M_half_lb": 3.0018
+    },
+    {
+      "module": "BW16Half2CertS12",
+      "count": 8,
+      "oids": [
+        99,
+        100,
+        101,
+        102,
+        103,
+        104,
+        105,
+        106
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 203.213,
+      "min_lambda_M_half_lb": 3.2548
+    },
+    {
+      "module": "BW16Half2CertS13",
+      "count": 8,
+      "oids": [
+        107,
+        108,
+        109,
+        110,
+        111,
+        112,
+        113,
+        114
+      ],
+      "facets_total": 0,
+      "clips_total": 7,
+      "min_row_margin": 171.2128,
+      "min_lambda_M_half_lb": 2.8122
+    },
+    {
+      "module": "BW16Half2CertS14",
+      "count": 8,
+      "oids": [
+        115,
+        116,
+        117,
+        118,
+        119,
+        120,
+        121,
+        122
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 190.0844,
+      "min_lambda_M_half_lb": 3.0043
+    },
+    {
+      "module": "BW16Half2CertS15",
+      "count": 8,
+      "oids": [
+        123,
+        124,
+        125,
+        126,
+        127,
+        128,
+        129,
+        130
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 231.2596,
+      "min_lambda_M_half_lb": 3.6403
+    },
+    {
+      "module": "BW16Half2CertS16",
+      "count": 8,
+      "oids": [
+        131,
+        132,
+        133,
+        134,
+        135,
+        136,
+        138,
+        139
+      ],
+      "facets_total": 0,
+      "clips_total": 3,
+      "min_row_margin": 187.8741,
+      "min_lambda_M_half_lb": 3.0181
+    },
+    {
+      "module": "BW16Half2CertS17",
+      "count": 8,
+      "oids": [
+        140,
+        141,
+        142,
+        143,
+        144,
+        145,
+        146,
+        147
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 177.2766,
+      "min_lambda_M_half_lb": 2.8174
+    },
+    {
+      "module": "BW16Half2CertS18",
+      "count": 8,
+      "oids": [
+        148,
+        149,
+        150,
+        151,
+        152,
+        153,
+        154,
+        155
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 240.7508,
+      "min_lambda_M_half_lb": 3.854
+    },
+    {
+      "module": "BW16Half2CertS19",
+      "count": 8,
+      "oids": [
+        156,
+        157,
+        158,
+        159,
+        160,
+        161,
+        162,
+        163
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 273.2693,
+      "min_lambda_M_half_lb": 4.4076
+    },
+    {
+      "module": "BW16Half2CertS20",
+      "count": 8,
+      "oids": [
+        164,
+        165,
+        166,
+        167,
+        168,
+        169,
+        170,
+        171
+      ],
+      "facets_total": 0,
+      "clips_total": 1,
+      "min_row_margin": 290.0122,
+      "min_lambda_M_half_lb": 4.6095
+    },
+    {
+      "module": "BW16Half2CertS21",
+      "count": 8,
+      "oids": [
+        172,
+        173,
+        174,
+        175,
+        176,
+        177,
+        178,
+        179
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 206.1283,
+      "min_lambda_M_half_lb": 3.3577
+    },
+    {
+      "module": "BW16Half2CertS22",
+      "count": 8,
+      "oids": [
+        180,
+        181,
+        182,
+        183,
+        184,
+        185,
+        186,
+        187
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 279.9869,
+      "min_lambda_M_half_lb": 4.4585
+    },
+    {
+      "module": "BW16Half2CertS23",
+      "count": 8,
+      "oids": [
+        188,
+        189,
+        190,
+        191,
+        192,
+        193,
+        194,
+        195
+      ],
+      "facets_total": 0,
+      "clips_total": 3,
+      "min_row_margin": 41.1859,
+      "min_lambda_M_half_lb": 0.6655
+    },
+    {
+      "module": "BW16Half2CertS24",
+      "count": 8,
+      "oids": [
+        196,
+        197,
+        198,
+        199,
+        200,
+        201,
+        202,
+        203
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 202.7213,
+      "min_lambda_M_half_lb": 3.2161
+    },
+    {
+      "module": "BW16Half2CertS25",
+      "count": 8,
+      "oids": [
+        204,
+        205,
+        206,
+        207,
+        208,
+        209,
+        210,
+        211
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 177.073,
+      "min_lambda_M_half_lb": 2.8945
+    },
+    {
+      "module": "BW16Half2CertS26",
+      "count": 8,
+      "oids": [
+        212,
+        213,
+        214,
+        215,
+        216,
+        217,
+        218,
+        219
+      ],
+      "facets_total": 8,
+      "clips_total": 2,
+      "min_row_margin": 196.1261,
+      "min_lambda_M_half_lb": 3.1365
+    },
+    {
+      "module": "BW16Half2CertS27",
+      "count": 8,
+      "oids": [
+        220,
+        221,
+        222,
+        223,
+        224,
+        225,
+        226,
+        227
+      ],
+      "facets_total": 8,
+      "clips_total": 6,
+      "min_row_margin": 233.0346,
+      "min_lambda_M_half_lb": 3.7676
+    },
+    {
+      "module": "BW16Half2CertS28",
+      "count": 8,
+      "oids": [
+        228,
+        229,
+        230,
+        231,
+        232,
+        235,
+        236,
+        237
+      ],
+      "facets_total": 1,
+      "clips_total": 2,
+      "min_row_margin": 258.1927,
+      "min_lambda_M_half_lb": 4.0998
+    },
+    {
+      "module": "BW16Half2CertS29",
+      "count": 8,
+      "oids": [
+        238,
+        239,
+        240,
+        241,
+        242,
+        243,
+        244,
+        245
+      ],
+      "facets_total": 0,
+      "clips_total": 3,
+      "min_row_margin": 190.5606,
+      "min_lambda_M_half_lb": 3.1097
+    },
+    {
+      "module": "BW16Half2CertS30",
+      "count": 8,
+      "oids": [
+        246,
+        247,
+        248,
+        249,
+        250,
+        251,
+        252,
+        253
+      ],
+      "facets_total": 1,
+      "clips_total": 4,
+      "min_row_margin": 119.7656,
+      "min_lambda_M_half_lb": 1.9125
+    },
+    {
+      "module": "BW16Half2CertS31",
+      "count": 8,
+      "oids": [
+        254,
+        255,
+        256,
+        257,
+        258,
+        259,
+        260,
+        261
+      ],
+      "facets_total": 0,
+      "clips_total": 2,
+      "min_row_margin": 271.1257,
+      "min_lambda_M_half_lb": 4.2801
+    },
+    {
+      "module": "BW16Half2CertS32",
+      "count": 8,
+      "oids": [
+        262,
+        263,
+        264,
+        265,
+        266,
+        267,
+        268,
+        269
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 193.4088,
+      "min_lambda_M_half_lb": 3.1124
+    },
+    {
+      "module": "BW16Half2CertS33",
+      "count": 8,
+      "oids": [
+        270,
+        271,
+        272,
+        273,
+        275,
+        276,
+        277,
+        278
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 239.8753,
+      "min_lambda_M_half_lb": 3.803
+    },
+    {
+      "module": "BW16Half2CertS34",
+      "count": 8,
+      "oids": [
+        279,
+        280,
+        281,
+        282,
+        283,
+        284,
+        285,
+        286
+      ],
+      "facets_total": 0,
+      "clips_total": 2,
+      "min_row_margin": 280.317,
+      "min_lambda_M_half_lb": 4.5012
+    },
+    {
+      "module": "BW16Half2CertS35",
+      "count": 8,
+      "oids": [
+        287,
+        288,
+        289,
+        290,
+        291,
+        292,
+        293,
+        294
+      ],
+      "facets_total": 0,
+      "clips_total": 2,
+      "min_row_margin": 237.6163,
+      "min_lambda_M_half_lb": 3.7354
+    },
+    {
+      "module": "BW16Half2CertS36",
+      "count": 8,
+      "oids": [
+        295,
+        296,
+        297,
+        298,
+        299,
+        300,
+        301,
+        302
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 210.0659,
+      "min_lambda_M_half_lb": 3.3229
+    },
+    {
+      "module": "BW16Half2CertS37",
+      "count": 8,
+      "oids": [
+        303,
+        304,
+        305,
+        306,
+        307,
+        308,
+        309,
+        310
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 250.1742,
+      "min_lambda_M_half_lb": 3.9851
+    },
+    {
+      "module": "BW16Half2CertS38",
+      "count": 8,
+      "oids": [
+        311,
+        312,
+        313,
+        314,
+        315,
+        316,
+        317,
+        318
+      ],
+      "facets_total": 0,
+      "clips_total": 3,
+      "min_row_margin": 92.9798,
+      "min_lambda_M_half_lb": 1.516
+    },
+    {
+      "module": "BW16Half2CertS39",
+      "count": 8,
+      "oids": [
+        319,
+        320,
+        321,
+        322,
+        323,
+        324,
+        325,
+        326
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 282.5929,
+      "min_lambda_M_half_lb": 4.5069
+    },
+    {
+      "module": "BW16Half2CertS40",
+      "count": 8,
+      "oids": [
+        327,
+        328,
+        329,
+        330,
+        331,
+        332,
+        333,
+        334
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 277.7288,
+      "min_lambda_M_half_lb": 4.4426
+    },
+    {
+      "module": "BW16Half2CertS41",
+      "count": 8,
+      "oids": [
+        335,
+        336,
+        337,
+        338,
+        339,
+        340,
+        341,
+        342
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 193.7506,
+      "min_lambda_M_half_lb": 3.1097
+    },
+    {
+      "module": "BW16Half2CertS42",
+      "count": 8,
+      "oids": [
+        343,
+        344,
+        345,
+        346,
+        347,
+        348,
+        349,
+        350
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 118.8595,
+      "min_lambda_M_half_lb": 1.9333
+    },
+    {
+      "module": "BW16Half2CertS43",
+      "count": 8,
+      "oids": [
+        351,
+        352,
+        353,
+        354,
+        355,
+        356,
+        357,
+        358
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 165.8039,
+      "min_lambda_M_half_lb": 2.6392
+    },
+    {
+      "module": "BW16Half2CertS44",
+      "count": 8,
+      "oids": [
+        359,
+        360,
+        361,
+        362,
+        363,
+        364,
+        365,
+        366
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 154.7137,
+      "min_lambda_M_half_lb": 2.5127
+    },
+    {
+      "module": "BW16Half2CertS45",
+      "count": 8,
+      "oids": [
+        367,
+        368,
+        369,
+        370,
+        371,
+        372,
+        373,
+        374
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 181.4097,
+      "min_lambda_M_half_lb": 2.9221
+    },
+    {
+      "module": "BW16Half2CertS46",
+      "count": 8,
+      "oids": [
+        375,
+        376,
+        378,
+        379,
+        380,
+        381,
+        382,
+        383
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 82.0409,
+      "min_lambda_M_half_lb": 1.3934
+    },
+    {
+      "module": "BW16Half2CertS47",
+      "count": 8,
+      "oids": [
+        384,
+        385,
+        386,
+        387,
+        388,
+        389,
+        390,
+        391
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 215.479,
+      "min_lambda_M_half_lb": 3.4911
+    },
+    {
+      "module": "BW16Half2CertS48",
+      "count": 8,
+      "oids": [
+        392,
+        393,
+        394,
+        395,
+        396,
+        397,
+        398,
+        399
+      ],
+      "facets_total": 0,
+      "clips_total": 7,
+      "min_row_margin": 206.7138,
+      "min_lambda_M_half_lb": 3.3542
+    },
+    {
+      "module": "BW16Half2CertS49",
+      "count": 8,
+      "oids": [
+        400,
+        401,
+        402,
+        403,
+        404,
+        405,
+        406,
+        407
+      ],
+      "facets_total": 0,
+      "clips_total": 2,
+      "min_row_margin": 235.7943,
+      "min_lambda_M_half_lb": 3.7173
+    },
+    {
+      "module": "BW16Half2CertS50",
+      "count": 8,
+      "oids": [
+        408,
+        409,
+        410,
+        411,
+        412,
+        413,
+        414,
+        415
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 221.1067,
+      "min_lambda_M_half_lb": 3.5717
+    },
+    {
+      "module": "BW16Half2CertS51",
+      "count": 8,
+      "oids": [
+        416,
+        417,
+        418,
+        419,
+        420,
+        421,
+        422,
+        423
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 243.6279,
+      "min_lambda_M_half_lb": 3.9038
+    },
+    {
+      "module": "BW16Half2CertS52",
+      "count": 8,
+      "oids": [
+        424,
+        425,
+        426,
+        427,
+        428,
+        429,
+        430,
+        431
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 87.7842,
+      "min_lambda_M_half_lb": 1.3716
+    },
+    {
+      "module": "BW16Half2CertS53",
+      "count": 8,
+      "oids": [
+        432,
+        433,
+        434,
+        435,
+        436,
+        437,
+        438,
+        439
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 263.1539,
+      "min_lambda_M_half_lb": 4.2177
+    },
+    {
+      "module": "BW16Half2CertS54",
+      "count": 8,
+      "oids": [
+        440,
+        441,
+        442,
+        443,
+        444,
+        445,
+        446,
+        447
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 254.8585,
+      "min_lambda_M_half_lb": 4.0965
+    },
+    {
+      "module": "BW16Half2CertS55",
+      "count": 8,
+      "oids": [
+        448,
+        449,
+        450,
+        451,
+        452,
+        453,
+        454,
+        455
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 321.9475,
+      "min_lambda_M_half_lb": 5.1556
+    },
+    {
+      "module": "BW16Half2CertS56",
+      "count": 8,
+      "oids": [
+        456,
+        457,
+        458,
+        459,
+        460,
+        461,
+        462,
+        463
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 222.9968,
+      "min_lambda_M_half_lb": 3.5634
+    },
+    {
+      "module": "BW16Half2CertS57",
+      "count": 8,
+      "oids": [
+        464,
+        465,
+        466,
+        467,
+        468,
+        469,
+        470,
+        471
+      ],
+      "facets_total": 0,
+      "clips_total": 2,
+      "min_row_margin": 278.0226,
+      "min_lambda_M_half_lb": 4.4353
+    },
+    {
+      "module": "BW16Half2CertS58",
+      "count": 8,
+      "oids": [
+        472,
+        473,
+        474,
+        475,
+        476,
+        477,
+        478,
+        479
+      ],
+      "facets_total": 0,
+      "clips_total": 2,
+      "min_row_margin": 244.3218,
+      "min_lambda_M_half_lb": 3.9392
+    },
+    {
+      "module": "BW16Half2CertS59",
+      "count": 8,
+      "oids": [
+        480,
+        481,
+        482,
+        483,
+        484,
+        485,
+        486,
+        487
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 214.5273,
+      "min_lambda_M_half_lb": 3.4803
+    },
+    {
+      "module": "BW16Half2CertS60",
+      "count": 8,
+      "oids": [
+        488,
+        489,
+        490,
+        491,
+        492,
+        493,
+        494,
+        495
+      ],
+      "facets_total": 0,
+      "clips_total": 5,
+      "min_row_margin": 258.0919,
+      "min_lambda_M_half_lb": 4.1185
+    },
+    {
+      "module": "BW16Half2CertS61",
+      "count": 8,
+      "oids": [
+        496,
+        497,
+        498,
+        499,
+        500,
+        501,
+        502,
+        503
+      ],
+      "facets_total": 0,
+      "clips_total": 2,
+      "min_row_margin": 253.9535,
+      "min_lambda_M_half_lb": 4.1282
+    },
+    {
+      "module": "BW16Half2CertS62",
+      "count": 8,
+      "oids": [
+        504,
+        505,
+        506,
+        507,
+        508,
+        509,
+        510,
+        511
+      ],
+      "facets_total": 0,
+      "clips_total": 3,
+      "min_row_margin": 300.7572,
+      "min_lambda_M_half_lb": 4.7722
+    },
+    {
+      "module": "BW16Half2CertS63",
+      "count": 8,
+      "oids": [
+        512,
+        513,
+        514,
+        515,
+        516,
+        517,
+        519,
+        520
+      ],
+      "facets_total": 0,
+      "clips_total": 6,
+      "min_row_margin": 207.946,
+      "min_lambda_M_half_lb": 3.3608
+    },
+    {
+      "module": "BW16Half2CertS64",
+      "count": 8,
+      "oids": [
+        521,
+        522,
+        523,
+        524,
+        525,
+        526,
+        527,
+        528
+      ],
+      "facets_total": 0,
+      "clips_total": 4,
+      "min_row_margin": 230.6157,
+      "min_lambda_M_half_lb": 3.6606
+    },
+    {
+      "module": "BW16Half2CertS65",
+      "count": 8,
+      "oids": [
+        529,
+        530,
+        531,
+        532,
+        533,
+        534,
+        535,
+        536
+      ],
+      "facets_total": 0,
+      "clips_total": 3,
+      "min_row_margin": 259.2729,
+      "min_lambda_M_half_lb": 4.1118
+    },
+    {
+      "module": "BW16Half2CertS66",
+      "count": 1,
+      "oids": [
+        537
+      ],
+      "facets_total": 0,
+      "clips_total": 1,
+      "min_row_margin": 347.2992,
+      "min_lambda_M_half_lb": 5.4706
+    }
+  ]
+}
