@@ -783,8 +783,11 @@ class BoPFAgedSJFPolicy:
 
         # Memory-heavy workloads (mem_heavy).
         if job.workload_class in MEM_WORKLOAD_CLASSES:
-            if active_mem:
-                return AdmissionDecision(False, "mem_heavy_slot_busy")
+            if len(active_mem) >= queue.max_concurrent:
+                return AdmissionDecision(
+                    False,
+                    f"mem_heavy_max_concurrent({len(active_mem)}/{queue.max_concurrent})",
+                )
             if active_gpu_decode_or_train and queue.coexec_cpu_during_gpu_decode == 0:
                 return AdmissionDecision(
                     False,

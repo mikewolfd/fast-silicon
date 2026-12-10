@@ -2889,16 +2889,20 @@ def test_mem_heavy_queue_admission_flock_independence_and_strict_drain() -> None
     )
     assert policy.can_node_admit(linux_node, q_mem, mem1, []).admitted is True
 
-    # 3) Concurrency <= 1 per node even if queue max_concurrent > 1.
+    # 3) mem_heavy respects queue.max_concurrent (default 1, raisable to N while UMA & cores fit; fs-b2am).
     idle_m4 = NodeRecord(
         node_id="m4",
         caps=_m4_pro_caps(),
         telemetry=NodeTelemetry(free_uma_gb=30.0, swap_free_mib=4096.0),
     )
+    dec_default_busy = policy.can_node_admit(idle_m4, q_mem, mem1, [mem1_running])
+    assert dec_default_busy.admitted is False
+    assert dec_default_busy.reason == "queue_max_concurrent(1/1)"
+
     q_mem_2 = QueueConfig(name="mem", max_concurrent=2)
-    dec_busy = policy.can_node_admit(idle_m4, q_mem_2, mem1, [mem1_running])
-    assert dec_busy.admitted is False
-    assert dec_busy.reason == "mem_heavy_slot_busy"
+    dec_raised = policy.can_node_admit(idle_m4, q_mem_2, mem1, [mem1_running])
+    assert dec_raised.admitted is True
+    assert dec_raised.reason == "admitted_mem_heavy"
 
     # 4) Active exclusive_bench blocks mem_heavy; incoming exclusive_bench drains active mem_heavy!
     assert policy.can_node_admit(idle_m4, q_mem, mem1, [active_bench]).admitted is False
@@ -5539,6 +5543,102 @@ def test_fs_yard_owner_offsets_fair_share_convergence_and_preemption_policy(
         assert requeued.preempt_requested is False
     finally:
         p_store.close()
+
+
+def test_mem_heavy_respects_queue_max_concurrent_and_uma_cpu_caps_fs_b2am(
+    tmp_path: Path,
+) -> None:
+    """fs-b2am: mem queue defaults to 1, raising --max-concurrent N admits up to N if UMA & cores fit."""
+    policy = BoPFAgedSJFPolicy()
+    m4 = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),  # 48 GB UMA (78% cap = 37.44 GB), 14 cores
+        telemetry=NodeTelemetry(free_uma_gb=33.0, swap_free_mib=4096.0),
+    )
+
+    def _mk_mem(jid: str, *, mem_gb: float = 8.0, cpu_cores: int = 2, state: JobState = JobState.QUEUED, queue: str = "mem") -> JobRecord:
+        spec = JobSpec.from_profile(
+            Profile.MEM_HEAVY,
+            ["lake", "build", jid],
+            queue=queue,
+            mem_gb=mem_gb,
+            cpu_cores=cpu_cores,
+        )
+        return JobRecord(
+            job_id=jid,
+            spec=spec,
+            state=state,
+            node_id="m4-pro" if state == JobState.RUNNING else None,
+        )
+
+    # 1. Default StateStore mem queue has max_concurrent=1 (single-slot default preserved).
+    store = StateStore(tmp_path / "mem_conc.db")
+    try:
+        q_default = store.get_queue("mem")
+        assert q_default.max_concurrent == 1
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(free_uma_gb=33.0, swap_free_mib=4096.0),
+        )
+        for i in range(4):
+            store.submit_job(
+                JobSpec.from_profile(
+                    Profile.MEM_HEAVY,
+                    ["lake", "build", f"m{i}"],
+                    mem_gb=6.0,
+                    cpu_cores=2,
+                ),
+                job_id=f"mem-{i}",
+            )
+        c0 = store.claim_next_job("m4-pro", lease_ttl_sec=60.0)
+        assert c0.job is not None and c0.job.job_id == "mem-0"
+        # Default max_concurrent=1 blocks second claim.
+        c_blocked = store.claim_next_job("m4-pro", lease_ttl_sec=60.0)
+        assert c_blocked.job is None
+
+        # 2. Raising mem queue max_concurrent=3 admits 2 more concurrent jobs (3 total) while UMA & cores fit!
+        q_raised = store.update_queue("mem", {"max_concurrent": 3})
+        assert q_raised.max_concurrent == 3
+        c1 = store.claim_next_job("m4-pro", lease_ttl_sec=60.0)
+        c2 = store.claim_next_job("m4-pro", lease_ttl_sec=60.0)
+        assert c1.job is not None and c1.job.job_id == "mem-1"
+        assert c2.job is not None and c2.job.job_id == "mem-2"
+
+        # 3. 4th job exceeds queue.max_concurrent=3 and reports a clear cap reason.
+        c3 = store.claim_next_job("m4-pro", lease_ttl_sec=60.0)
+        assert c3.job is None
+        st = store.build_cluster_status(policy=policy, include_why=True)
+        assert len(st.rankings) == 1
+        assert "queue_max_concurrent(3/3)" in st.rankings[0]["summary"]
+        assert "mem_heavy_slot_busy" not in st.rankings[0]["summary"]
+    finally:
+        store.close()
+
+    # 4. Cross-queue mem_heavy cap reports mem_heavy_max_concurrent(N/N), not hardcoded single-slot.
+    q_custom_2 = QueueConfig(name="mem-alt", max_concurrent=2)
+    r1 = _mk_mem("r1", mem_gb=6.0, cpu_cores=2, state=JobState.RUNNING, queue="mem")
+    r2 = _mk_mem("r2", mem_gb=6.0, cpu_cores=2, state=JobState.RUNNING, queue="mem")
+    cand = _mk_mem("c-alt", mem_gb=6.0, cpu_cores=2, queue="mem-alt")
+    dec_cross = policy.can_node_admit(m4, q_custom_2, cand, [r1, r2])
+    assert dec_cross.admitted is False
+    assert dec_cross.reason == "mem_heavy_max_concurrent(2/2)"
+
+    # 5. UMA budget and CPU-core ceilings still gate concurrent mem_heavy jobs safely.
+    q_mem_4 = QueueConfig(name="mem", max_concurrent=4)
+    big1 = _mk_mem("b1", mem_gb=16.0, cpu_cores=2, state=JobState.RUNNING)
+    big2 = _mk_mem("b2", mem_gb=16.0, cpu_cores=2, state=JobState.RUNNING)
+    big3 = _mk_mem("b3", mem_gb=10.0, cpu_cores=2)
+    dec_uma = policy.can_node_admit(m4, q_mem_4, big3, [big1, big2])
+    assert dec_uma.admitted is False
+    assert dec_uma.reason.startswith("uma_budget_exceeded(")
+
+    wide1 = _mk_mem("w1", mem_gb=4.0, cpu_cores=8, state=JobState.RUNNING)
+    wide2 = _mk_mem("w2", mem_gb=4.0, cpu_cores=8)
+    dec_cores = policy.can_node_admit(m4, q_mem_4, wide2, [wide1])
+    assert dec_cores.admitted is False
+    assert dec_cores.reason == "cpu_cores_exhausted(16/14)"
+
 
 
 
