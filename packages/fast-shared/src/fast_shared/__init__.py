@@ -238,6 +238,20 @@ from .hybrid_retrieval import (
     tokenize_lexical,
 )
 from .mtp_breaker import MtpCircuitBreaker, MtpCircuitBreakerConfig, recommended_mtp_breaker_config
+from .moe_router_preprocess import (
+    ALLOWED_QUANT_BITS,
+    ALLOWED_ROUTER_ACTIVATIONS,
+    ALLOWED_TARGET_PATHS,
+    DEFAULT_MIN_COMMON_MODE_ENERGY_BF16_EXPORT,
+    DEFAULT_MIN_COMMON_MODE_ENERGY_CALIBRATION,
+    DEFAULT_MIN_COMMON_MODE_ENERGY_QUANTIZED,
+    RouterCenteringResult,
+    center_softmax_moe_router_weights,
+    default_min_common_mode_energy_frac,
+    is_moe_router_weight_key,
+    resolve_router_activation,
+    validate_router_centering_guard,
+)
 from .pld_drafter import OCRPLDDrafter, PromptLookupDrafter, filter_drafts_with_grammar
 from .hw_check import (
     SUPPORTED_APPLE_SILICON_PROFILES,
@@ -1834,6 +1848,18 @@ __all__ = [
     "gpu_queue_lock",
     "list_tickets",
     "reap_stale_tickets",
+    "ALLOWED_QUANT_BITS",
+    "ALLOWED_ROUTER_ACTIVATIONS",
+    "ALLOWED_TARGET_PATHS",
+    "DEFAULT_MIN_COMMON_MODE_ENERGY_BF16_EXPORT",
+    "DEFAULT_MIN_COMMON_MODE_ENERGY_CALIBRATION",
+    "DEFAULT_MIN_COMMON_MODE_ENERGY_QUANTIZED",
+    "RouterCenteringResult",
+    "center_softmax_moe_router_weights",
+    "default_min_common_mode_energy_frac",
+    "is_moe_router_weight_key",
+    "resolve_router_activation",
+    "validate_router_centering_guard",
 ]
 
 
