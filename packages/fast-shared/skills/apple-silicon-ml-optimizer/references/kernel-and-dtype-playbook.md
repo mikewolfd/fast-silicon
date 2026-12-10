@@ -6,6 +6,14 @@ Concrete engineering patterns and compiler/dtype traps verified on Apple Silicon
 
 ## 1. Metal 4 `MPP::matmul2d` & Custom Kernel Recipes
 
+### Default AGX Spill & `const_device` Gate (`scripts/spill_guard.py`)
+- **Run by default on every Metal kernel edit:** Pure-CPU Mach-O `__GPU_METADATA,__compute` Field-14 audit (`python scripts/spill_guard.py --modules <mod> -v`, or `--baseline configs/metal_spill_baseline.json --jobs 8`, `~2–9s`, zero GPU lock) checks both `stack_spill_bytes` and `<= 4 KiB` `const_device` promotion safety on the host GPU family (`apple9` and `apple10` separately).
+- **Root-cause fixes (target `0 B` spill & `const_device_violation=False`):**
+  1. Never declare dynamically indexed private C-arrays (`float acc[N]`, `simdgroup_matrix<...> S[16]`, `vec<float,8> Dtile[TM*TN]`) — Python-unroll into named scalars (`acc_0..acc_k`) or stage small working sets in `<= 32 KiB` `threadgroup` SRAM.
+  2. Never hardcode `const device T*` on read-only kernel inputs (`<= 4 KiB` buffers promote to `constant` address space); use `auto` pointers or paired `device`/`constant` template overloads.
+  3. Avoid spurious `volatile int` compiler barriers inside `NAXTile` loops (forces a `16 B` stack slot on Apple10 `BM=64, BN=64`).
+- **Strict shrink-only ratchet rule:** Never add a spilling kernel or loosen an existing ratchet in `configs/metal_spill_baseline.json` unless eliminating the spill is physically/compiler-provably impossible (e.g., an irreducible Metal 4 `MPP::matmul2d` cooperative-tensor lowering proven via paired ABBA).
+
 ### Tensor Descriptor & Dim Order Trap
 In `<metal_tensor>` (`metal::extents<int32_t, D0, D1>`), **`D0` is the innermost stride-1 X dimension**, **`D1` is the outer Y dimension**:
 - Row-major `A[M, K]`: `extents<int32_t, K, M>`
@@ -87,6 +95,7 @@ Catch these immediately during profiling:
 |---|---|---|
 | **Silent `FP32` Attention / GEMM Upcast** | `int` masks forced `FP32` SDPA (`-36%`); `bf16` acts × `fp16` `gather_qmm` cold scales silently promoted entire MoE prefill to `FP32` (`BUG-2` / `be37410`, `15.6 -> 14.2 ms`); default CoreML `FP16` dropped cos to `0.956`. | Cast attention masks to native `BF16`/`FP16` (`mx.where`/bool); keep `bits <= 4` linear/MoE scales in `bfloat16` (restrict `F16` scales to `bits >= 6..8` embeddings/PLE); emit `rmsnorm_bf16_to_f16` when matching FP16 weights; assert `out.dtype == x.dtype`. |
 | **Missing `lhs_indices` in `mx.gather_qmm`** | Broadcasted `4 × 4 = 16` expert products silently instead of `4` (`15.29 -> 9.84 ms`!). | Always pass explicit `lhs_indices` when batching `[E_picked, ...]` against `rhs_indices`. |
+| **Hidden AGX Register Stack Spills & `const device` Crashes** | Dynamic private C-arrays (`S_reg[16]` `4,352 B/t`, `L5-R4/R5` `464–848 B/t`, `Dtile[]` `3.7×–7.9×` slower) or `volatile int` barriers (`16 B`) silently tank throughput (`IOReport` shows `0`); `const device` crashes on `<= 4 KiB` inputs. | Run `scripts/spill_guard.py --modules <mod> -v` by default on every Metal edit; unroll C-arrays to named scalars, use `auto` / overloaded loads, and fix to `0 B` (never loosen ratchets unless physically impossible). |
 | **Sorted MoE Routing Omission (`B >= 2`)** | Unsorted `gather_qmm` lost `15–27%` (`41.85` vs `36.25 ms` @ `B=8`). | Pass `sorted_indices=True` with `mx.argsort` for all `M >= 2` `gather_qmm` paths. |
 | **`0D` Scalar Arguments to `mx.fast.metal_kernel`** | `0`-dim MLX arrays compile as value scalars instead of device pointers (`const device T*` fails/garbage reads). | Reshape scalars via `.reshape(1)` or pass in a tiny `[N]` `Params` `uint32` array. |
 | **Transposed weight layout** | Preparing contiguous weights reduced time from 145.98 to 126.69 ms in the measured kernel. | For kernels that benefit, prepare the required layout once at load time. For plain MLX projections, benchmark `mx.matmul(x, w.T)` with the existing weight layout before adding a copy. [Base M5 Gemma comparison](m4-vs-m5-architecture.md#base-m5-ocr-embeddings) |
