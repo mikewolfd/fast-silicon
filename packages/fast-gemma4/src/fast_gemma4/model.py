@@ -3983,6 +3983,67 @@ class FastGemma4Model:
             g0 = g1
         return groups
 
+    @staticmethod
+    def _capture_early14_last_tokens(
+        h: mx.array,
+        x_in: mx.array,
+        tok_lens: list[int],
+        s0: int,
+        s1: int,
+        *,
+        detach: bool,
+        captured_h: list[mx.array | None],
+        captured_x: list[mx.array | None],
+        newly_captured: list[mx.array],
+    ) -> None:
+        """Capture per-doc final-token `(h, x_in)` slices without pinning `[Bg, lc, H]` parent chunk buffers."""
+        bg = len(tok_lens)
+        lc = s1 - s0
+        if bg == 1:
+            last_pos = tok_lens[0] - 1
+            if s0 <= last_pos < s1:
+                col = last_pos - s0
+                h_sl = h[:, -1:, :] if col == lc - 1 else h[:, col : col + 1, :]
+                x_sl = x_in[:, -1:, :] if col == lc - 1 else x_in[:, col : col + 1, :]
+                if detach:
+                    h_sl = mx.contiguous(h_sl)
+                    x_sl = mx.contiguous(x_sl)
+                    newly_captured.extend((h_sl, x_sl))
+                captured_h[0] = h_sl
+                captured_x[0] = x_sl
+            return
+
+        hit_rows: list[int] = []
+        hit_cols: list[int] = []
+        for j in range(bg):
+            last_pos = tok_lens[j] - 1
+            if s0 <= last_pos < s1:
+                hit_rows.append(j)
+                hit_cols.append(last_pos - s0)
+        if not hit_rows:
+            return
+        if len(hit_rows) == 1:
+            j0, c0 = hit_rows[0], hit_cols[0]
+            h_sl = h[j0 : j0 + 1, c0 : c0 + 1, :]
+            x_sl = x_in[j0 : j0 + 1, c0 : c0 + 1, :]
+            if detach:
+                h_sl = mx.contiguous(h_sl)
+                x_sl = mx.contiguous(x_sl)
+                newly_captured.extend((h_sl, x_sl))
+            captured_h[j0] = h_sl
+            captured_x[j0] = x_sl
+            return
+
+        r_mx = mx.array(hit_rows, dtype=mx.int32)
+        c_mx = mx.array(hit_cols, dtype=mx.int32)
+        h_g = h[r_mx, c_mx][:, None, :]
+        x_g = x_in[r_mx, c_mx][:, None, :]
+        if detach:
+            newly_captured.extend((h_g, x_g))
+        for k, j in enumerate(hit_rows):
+            captured_h[j] = h_g[k : k + 1]
+            captured_x[j] = x_g[k : k + 1]
+
     def _prefill_early14_group(
         self,
         sub_toks: list[list[int]],
@@ -4052,23 +4113,17 @@ class FastGemma4Model:
                         c["k"][b_idx, s0:s1] = k_store
                         c["v"][b_idx, s0:s1] = v_store
                     if include_last:
-                        if Bg == 1 and s0 <= (tok_lens[0] - 1) < s1:
-                            col = (tok_lens[0] - 1) - s0
-                            h_sl = h[:, -1:, :] if col == lc - 1 else h[:, col : col + 1, :]
-                            x_sl = x_in[:, -1:, :] if col == lc - 1 else x_in[:, col : col + 1, :]
-                            captured_h[0] = h_sl
-                            captured_x[0] = x_sl
-                            newly_captured.extend((h_sl, x_sl))
-                        else:
-                            for j in range(Bg):
-                                last_pos = tok_lens[j] - 1
-                                if s0 <= last_pos < s1:
-                                    col = last_pos - s0
-                                    h_sl = h[j : j + 1, col : col + 1, :]
-                                    x_sl = x_in[j : j + 1, col : col + 1, :]
-                                    captured_h[j] = h_sl
-                                    captured_x[j] = x_sl
-                                    newly_captured.extend((h_sl, x_sl))
+                        self._capture_early14_last_tokens(
+                            h,
+                            x_in,
+                            tok_lens,
+                            s0,
+                            s1,
+                            detach=(not is_last_chunk) or eval_last_chunk,
+                            captured_h=captured_h,
+                            captured_x=captured_x,
+                            newly_captured=newly_captured,
+                        )
                     break
 
                 qkv = self._apply_qlinear(l, "qkv_proj", x_in)
@@ -4158,6 +4213,7 @@ class FastGemma4Model:
                     mx.eval(*[(c["k"], c["v"]) for c in doc_layers], *newly_captured)
                 else:
                     mx.eval(*[(c["k"], c["v"]) for c in doc_layers])
+                del h, x_in, pli
         return (captured_h, captured_x) if include_last else None
 
     def _finish_fused_early14_ragged_tail(
@@ -5533,23 +5589,17 @@ class FastGemma4Model:
                             c["v"][b_idx, s0:s1] = v_store
                         self._append_slot_sketch_prefill(c, slot_indices, k_rot, s0, tok_lens, l_sys)
                     if include_last:
-                        if Bg == 1 and s0 <= (tok_lens[0] - 1) < s1:
-                            col = (tok_lens[0] - 1) - s0
-                            h_sl = h[:, -1:, :] if col == lc - 1 else h[:, col : col + 1, :]
-                            x_sl = x_in[:, -1:, :] if col == lc - 1 else x_in[:, col : col + 1, :]
-                            captured_h[0] = h_sl
-                            captured_x[0] = x_sl
-                            newly_captured.extend((h_sl, x_sl))
-                        else:
-                            for j in range(Bg):
-                                last_pos = tok_lens[j] - 1
-                                if s0 <= last_pos < s1:
-                                    col = last_pos - s0
-                                    h_sl = h[j : j + 1, col : col + 1, :]
-                                    x_sl = x_in[j : j + 1, col : col + 1, :]
-                                    captured_h[j] = h_sl
-                                    captured_x[j] = x_sl
-                                    newly_captured.extend((h_sl, x_sl))
+                        self._capture_early14_last_tokens(
+                            h,
+                            x_in,
+                            tok_lens,
+                            s0,
+                            s1,
+                            detach=(not is_last_chunk) or eval_last_chunk,
+                            captured_h=captured_h,
+                            captured_x=captured_x,
+                            newly_captured=newly_captured,
+                        )
                     break
 
                 qkv = self._apply_qlinear(l, "qkv_proj", x_in)
@@ -5687,6 +5737,7 @@ class FastGemma4Model:
                     mx.eval(*eval_arrs)
                 else:
                     self._eval_doc_layers(doc_layers, use_kv_i8)
+                del h, x_in, pli
         return (captured_h, captured_x) if include_last else None
 
     def _prefill_early14_slot_groups(

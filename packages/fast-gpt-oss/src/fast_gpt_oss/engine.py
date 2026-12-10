@@ -509,6 +509,15 @@ class FastGptOssEngine:
             del c, lg
             mx.clear_cache()
 
+    def _b1_gc_watermark_bytes(self) -> int:
+        """High-pressure Python GC watermark for steady-state `B=1` waves: `min(10% host RAM, 1/2 GiB)`."""
+        host_bytes = int(getattr(self, "_host_memory_bytes", 0) or 0)
+        is_low_ram = bool(getattr(self, "_is_low_ram", False)) or (0 < host_bytes < (32 << 30))
+        if host_bytes > 0:
+            cap = (1 << 30) if is_low_ram else (2 << 30)
+            return max(512 << 20, min(int(host_bytes * 0.10), cap))
+        return (512 << 20) if is_low_ram else (2 << 30)
+
     def _maybe_reclaim_wave_memory(
         self,
         *,
@@ -530,8 +539,11 @@ class FastGptOssEngine:
                 cache_bytes = int(get_cm())
             except Exception:
                 cache_bytes = 0
-        metal_watermark = 256 << 20
-        gc_watermark = int(getattr(self, "_b1_gc_watermark_bytes", 1 << 30))
+        host_bytes = int(getattr(self, "_host_memory_bytes", 0) or 0)
+        is_low_ram = bool(getattr(self, "_is_low_ram", False)) or (0 < host_bytes < (32 << 30))
+        # Set explicit flush watermark strictly above MLX's 256 MiB cache limit (`DEFAULT_CACHE_LIMIT_BYTES`)
+        # on >=32 GiB hosts so MLX manages steady-state B=1 buffer reuse without full-pool `tlbi` flushes.
+        metal_watermark = (192 << 20) if is_low_ram else (384 << 20)
         if not gate_enabled:
             gc.collect()
             self._b1_gc_skip_count = 0
@@ -539,8 +551,18 @@ class FastGptOssEngine:
                 mx.clear_cache()
             return True
 
+        active_bytes = 0
+        get_am = getattr(mx, "get_active_memory", None)
+        if callable(get_am):
+            try:
+                active_bytes = int(get_am())
+            except Exception:
+                active_bytes = 0
+        gc_watermark = self._b1_gc_watermark_bytes()
+        uma_pressure = host_bytes > 0 and (active_bytes + cache_bytes) > int(host_bytes * 0.72)
         large_wave = int(batch_w) > 1 or int(prompt_tokens) >= 4096 or int(max_tokens) >= 2048
-        severe_gc_pressure = cache_bytes > gc_watermark
+        severe_gc_pressure = cache_bytes > gc_watermark or uma_pressure
+
         period = int(getattr(self, "_b1_gc_period", 64))
         periodic_due = False
         if not large_wave and not severe_gc_pressure and period > 0:
@@ -558,7 +580,7 @@ class FastGptOssEngine:
             did_gc = True
 
         did_clear = False
-        if (did_gc or cache_bytes > metal_watermark) and callable(getattr(mx, "clear_cache", None)):
+        if (did_gc or uma_pressure or cache_bytes > metal_watermark) and callable(getattr(mx, "clear_cache", None)):
             mx.clear_cache()
             did_clear = True
         return did_gc or did_clear
@@ -2788,8 +2810,12 @@ class FastGptOssEngine:
                     tot_top128_fast_hits += int(res_1.get("top128_fast_hits", 0))
                     tot_full_vocab_logit_copies += int(res_1.get("full_vocab_logit_copies", 0))
                     tot_unmasked_full_copies += int(res_1.get("unmasked_full_vocab_logit_copies", 0))
-                    if getattr(mx, "get_cache_memory", lambda: 0)() > (256 << 20):
-                        mx.clear_cache()
+                    self._maybe_reclaim_wave_memory(
+                        batch_w=1,
+                        prompt_tokens=len(ids),
+                        max_tokens=int(max_tokens),
+                        mx_mod=mx,
+                    )
             else:
                 order = sorted(range(n_docs), key=lambda idx: len(prompt_ids_list[idx]))
                 for start in range(0, n_docs, wave_bs):
@@ -2832,6 +2858,12 @@ class FastGptOssEngine:
                         tot_top128_fast_hits += int(res_1.get("top128_fast_hits", 0))
                         tot_full_vocab_logit_copies += int(res_1.get("full_vocab_logit_copies", 0))
                         tot_unmasked_full_copies += int(res_1.get("unmasked_full_vocab_logit_copies", 0))
+                        self._maybe_reclaim_wave_memory(
+                            batch_w=1,
+                            prompt_tokens=len(sub_ids[0]),
+                            max_tokens=int(max_tokens),
+                            mx_mod=mx,
+                        )
                     else:
                         w_res = self._run_batched_wave(
                             sub_ids,
@@ -2877,7 +2909,6 @@ class FastGptOssEngine:
                         tot_full_vocab_logit_copies += int(w_res.get("full_vocab_logit_copies", 0))
                         tot_unmasked_full_copies += int(w_res.get("unmasked_full_vocab_logit_copies", 0))
                         tot_compactions += int(w_res["compactions"])
-                    mx.clear_cache()
 
             items: list[GenerationItem] = []
             valid_json_cnt = 0

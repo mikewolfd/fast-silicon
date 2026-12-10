@@ -1258,6 +1258,11 @@ class FastGemma4Engine:
             gc.collect()
             self._b1_gc_skip_count = 0
             did_gc = True
+            if not clear_mlx_on_small_batch and callable(get_cm):
+                try:
+                    cache_bytes = int(get_cm())
+                except Exception:
+                    pass
 
         did_clear = False
         should_clear_mlx = (
@@ -1418,6 +1423,8 @@ class FastGemma4Engine:
             self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": 0}
             return self.model.prefill_prefix([])
         if not self._can_use_prefix_tree():
+            if l_sys >= 512:
+                self._b1_slot_cache_buf = None
             self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": l_sys}
             return self.model.prefill_prefix(tuple(ids_list))
 
@@ -1425,6 +1432,8 @@ class FastGemma4Engine:
         assert ptree is not None
         ct = int(ptree.chunk_tokens)
         if l_sys < ct:
+            if l_sys >= 512:
+                self._b1_slot_cache_buf = None
             self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": l_sys}
             return self.model.prefill_prefix(tuple(ids_list))
 

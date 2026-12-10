@@ -397,10 +397,10 @@ def test_b1_wave_gc_and_clear_cache_gating_respects_memory_pressure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify steady-state `B=1` decouples fast `mx.clear_cache()` from stop-the-world `gc.collect()`:
-    - Low pressure (`<= 256 MiB`): 0 GC, 0 `clear_cache`
-    - Moderate Metal cache (`> 256 MiB` normal / `> 128 MiB` low-RAM, below GC watermark): `mx.clear_cache()` ONLY, 0 GC
-    - High GC watermark (`> min(10% host RAM, 2 GiB)`), periodic cadence, long prompts (`>=4096`), `B>1`,
-      or legacy `_gate_b1_wave_gc=False`: triggers `gc.collect()` + `mx.clear_cache()`.
+    - Low pressure (`<= 384 MiB` normal / `<= 192 MiB` low-RAM): 0 GC, 0 `clear_cache`
+    - Moderate Metal cache (`> 384 MiB` normal / `> 192 MiB` low-RAM, below GC watermark): `mx.clear_cache()` ONLY, 0 GC
+    - High GC watermark (`> min(10% host RAM, 2 GiB)` / `1 GiB` low-RAM), UMA pressure (`> 72%` host RAM),
+      periodic cadence, long prompts (`>=4096`), `B>1`, or legacy `_gate_b1_wave_gc=False`: triggers `gc.collect()` + `mx.clear_cache()`.
     """
     _patch_b1_and_rolling_decoders(monkeypatch)
     gc_calls = 0
@@ -461,30 +461,70 @@ def test_b1_wave_gc_and_clear_cache_gating_respects_memory_pressure(
     assert gc_calls == 1
     assert clear_calls == 3
 
+    # 5b. UMA pressure (> 72% of 16 GiB = 11.52 GiB) triggers BOTH GC & clear even when cache is tiny (32 MiB)!
+    fake_cache_bytes[0] = 32 << 20
+    fake_active_bytes[0] = 12 << 30
+    eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
+    assert gc_calls == 2
+    assert clear_calls == 4
+    fake_active_bytes[0] = 512 << 20
+
     # 6. Long prompt (>= 4096 tokens) on B=1 low cache pressure -> triggers BOTH!
     eng._is_low_ram = False
     eng._host_ram_gib = 48.0
     fake_cache_bytes[0] = 32 << 20
     eng.generate_batch(["long"], max_tokens=16, temperature=0.0)
-    assert gc_calls == 2
-    assert clear_calls == 4
+    assert gc_calls == 3
+    assert clear_calls == 5
 
     # 7. B > 1 -> always triggers GC!
     eng.generate_batch(["short", "short"], max_tokens=16, temperature=0.0, speculative=False)
-    assert gc_calls == 3
+    assert gc_calls == 4
 
     # 8. Periodic B=1 GC cadence reclaims cycles every `_b1_gc_period` steady-state waves
     eng._b1_gc_period = 3
     eng._b1_gc_skip_count = 0
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
-    assert gc_calls == 3
-    eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
     assert gc_calls == 4
+    eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
+    assert gc_calls == 5
+
+    # 8b. P2-5: When `clear_mlx_on_small_batch=False`, `cache_bytes` is refreshed AFTER `gc.collect()`!
+    # Simulate GC freeing cyclic MLX refs so cache jumps 32 MiB -> 420 MiB (> 384 MiB metal_watermark).
+    fake_cache_bytes[0] = 32 << 20
+    before_clear_gc_refresh = clear_calls
+    orig_fake_gc = _fake_gc
+
+    def _gc_bumps_cache() -> int:
+        fake_cache_bytes[0] = 420 << 20
+        return orig_fake_gc()
+
+    monkeypatch.setattr(gc, "collect", _gc_bumps_cache)
+    eng._b1_gc_period = 1
+    eng._b1_gc_skip_count = 0
+    eng._maybe_reclaim_wave_memory(
+        batch_w=1, n_docs=1, cap_full=256, prompt_tokens=128, clear_mlx_on_small_batch=False
+    )
+    assert gc_calls == 6
+    assert clear_calls == before_clear_gc_refresh + 1
+    monkeypatch.setattr(gc, "collect", _fake_gc)
+    fake_cache_bytes[0] = 32 << 20
+    eng._b1_gc_period = 64
+
+    # 8c. P2-5: `get_prefix_kv` fallback (`prefix_tree=None`) clears `_b1_slot_cache_buf` when `l_sys >= 512`
+    eng_fb, _ = _make_stub_engine(prompt_map=prompts, chunk_tokens=128, is_low_ram=False)
+    eng_fb.prefix_tree = None
+    sentinel_buf: dict[str, Any] = {"batch_size": 1}
+    eng_fb._b1_slot_cache_buf = sentinel_buf
+    eng_fb.get_prefix_kv(list(range(1, 200)))
+    assert eng_fb._b1_slot_cache_buf is sentinel_buf
+    eng_fb.get_prefix_kv(list(range(1, 600)))
+    assert eng_fb._b1_slot_cache_buf is None
 
     # 9. Legacy toggle `_gate_b1_wave_gc=False` restores per-turn B=1 GC + clear_cache for ABBA
     eng._gate_b1_wave_gc = False
     before_clear = clear_calls
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
-    assert gc_calls == 5
+    assert gc_calls == 7
     assert clear_calls == before_clear + 1

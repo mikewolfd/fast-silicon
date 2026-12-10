@@ -14,8 +14,8 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
-import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -324,6 +324,92 @@ def _ref_sdpa_prefix_ragged_slot(
     return mx.concatenate(outs, axis=0)
 
 
+def _ref_quantize_v_only_i8(v_new: mx.array) -> tuple[mx.array, mx.array]:
+    vf = v_new.astype(mx.float32)
+    vs = mx.maximum(mx.max(mx.abs(vf), axis=-1) * (1.0 / 127.0), 1e-6).astype(mx.float16)
+    vq = mx.clip(mx.round(vf / vs.astype(mx.float32)[..., None]), -127.0, 127.0).astype(mx.int8)
+    return vq, vs
+
+
+def _ref_gather_dequant_v_only_i8_bf16(
+    v_c: mx.array,
+    vs_c: mx.array,
+    b_idx: mx.array,
+    p_slots: mx.array,
+) -> mx.array:
+    vp = v_c[b_idx[:, None], p_slots[None, :]].astype(mx.float32)
+    vs = vs_c[b_idx[:, None], p_slots[None, :]].astype(mx.float32)[..., None]
+    vd = (vp * vs).astype(mx.bfloat16)
+    return vd.transpose(0, 2, 1, 3) if vd.ndim == 4 else vd[:, None, :, :]
+
+
+def _ref_scatter_v_only_i8_slot_precomputed(
+    v_q_doc: mx.array,
+    v_s_doc: mx.array,
+    v_new: mx.array,
+    slot_idx: mx.array,
+    pos_slot: mx.array,
+) -> None:
+    b_sz, l_q = int(v_new.shape[0]), int(v_new.shape[1])
+    if v_q_doc.ndim == 4 and v_new.ndim == 3:
+        v_new = v_new.reshape(b_sz, l_q, int(v_q_doc.shape[2]), int(v_q_doc.shape[3]))
+    vq, vs = _ref_quantize_v_only_i8(v_new)
+    if l_q == 1:
+        v_q_doc[slot_idx, pos_slot] = vq[:, 0]
+        v_s_doc[slot_idx, pos_slot] = vs[:, 0]
+    else:
+        s_idx = slot_idx[:, None] if slot_idx.ndim == 1 else slot_idx
+        v_q_doc[s_idx, pos_slot] = vq
+        v_s_doc[s_idx, pos_slot] = vs
+
+
+def _ref_sdpa_keqv_v_only_slot(
+    q: mx.array,
+    v_sys: mx.array,
+    v_doc: mx.array,
+    w_kn: mx.array,
+    inv_freq: mx.array,
+    off_b: mx.array,
+    slot_idx: mx.array,
+    _n_splits: int,
+    meta: mx.array,
+    *,
+    v_s_doc: mx.array | None = None,
+    rotary_dims: int = 128,
+    **_kw: Any,
+) -> mx.array:
+    b_sz, l_q, n_q, d = (int(v) for v in q.shape)
+    l_sys = int(meta[0].item())
+    offs = [int(v) for v in np.asarray(off_b).tolist()]
+    slots = [int(v) for v in np.asarray(slot_idx).tolist()]
+    outs: list[mx.array] = []
+    for b in range(b_sz):
+        off = offs[b]
+        s_id = slots[b]
+        t_end = off + l_q
+        vs_parts: list[mx.array] = []
+        if l_sys > 0:
+            vs_b = v_sys[:l_sys].transpose(1, 0, 2)[None] if v_sys.ndim == 3 else v_sys[:l_sys][None, None]
+            vs_parts.append(vs_b)
+        p_hi = t_end - l_sys
+        if p_hi > 0:
+            idx = mx.arange(0, p_hi, dtype=mx.int32)
+            if v_s_doc is not None:
+                vd_raw = (v_doc[s_id, idx].astype(mx.float32) * v_s_doc[s_id, idx].astype(mx.float32)[..., None]).astype(
+                    mx.bfloat16
+                )
+            else:
+                vd_raw = v_doc[s_id, idx]
+            vd = vd_raw.transpose(1, 0, 2)[None] if vd_raw.ndim == 3 else vd_raw[None, None]
+            vs_parts.append(vd)
+        vf = vs_parts[0] if len(vs_parts) == 1 else mx.concatenate(vs_parts, axis=2)
+        kf = model_mod.reconstruct_k_from_v_norm(vf, w_kn, inv_freq, pos_start=0, rotary_dims=rotary_dims)
+        q_b = q[b : b + 1].transpose(0, 2, 1, 3)
+        att_b = mx.fast.scaled_dot_product_attention(q_b, kf, vf, scale=1.0, mask=None)
+        outs.append(att_b.transpose(0, 2, 1, 3).reshape(1, l_q, n_q * d))
+    return mx.concatenate(outs, axis=0)
+
+
 def _ref_fused_softcap_argmax_bf16(
     raw_lg: mx.array,
     softcap: float = 30.0,
@@ -335,8 +421,25 @@ def _ref_fused_softcap_argmax_bf16(
     lg_2d = lg.reshape(-1, int(lg.shape[-1]))
     am = mx.argmax(lg_2d, axis=-1).astype(mx.int32)
     if collect_telemetry or valid_mask_u32 is not None:
-        telem = mx.zeros((int(lg_2d.shape[0]), 6), dtype=mx.float32)
-        return am, telem
+        b_rows, v_dim = int(lg_2d.shape[0]), int(lg_2d.shape[1])
+        lg_np = np.asarray(lg_2d, dtype=np.float32)
+        telem_np = np.zeros((b_rows, 6), dtype=np.float32)
+        for r in range(b_rows):
+            row = lg_np[r]
+            m_all = float(np.max(row))
+            lse_all = m_all + float(np.log(np.sum(np.exp(row - m_all))))
+            telem_np[r, 0] = m_all
+            telem_np[r, 1] = lse_all
+            if valid_mask_u32 is not None:
+                words = np.asarray(valid_mask_u32, dtype=np.uint32).reshape(b_rows, -1)[r]
+                idx = np.arange(v_dim, dtype=np.uint32)
+                allowed = ((words[idx >> 5] >> (idx & 31)) & np.uint32(1)) != 0
+                if np.any(allowed):
+                    v_row = row[allowed]
+                    m_val = float(np.max(v_row))
+                    telem_np[r, 4] = m_val + float(np.log(np.sum(np.exp(v_row - m_val))))
+                    telem_np[r, 5] = float(np.sum(allowed))
+        return am, mx.array(telem_np, dtype=mx.float32)
     return am
 
 
@@ -350,10 +453,14 @@ def cpu_gemma4_slot_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(model_mod, "fused_geglu_split", _ref_geglu_split)
     monkeypatch.setattr(model_mod, "fused_ple_geglu_indexed", _ref_ple_geglu_indexed)
     monkeypatch.setattr(model_mod, "quantize_kv_pair_i8", _ref_quantize_kv_pair_i8)
+    monkeypatch.setattr(model_mod, "quantize_v_only_i8", _ref_quantize_v_only_i8)
     monkeypatch.setattr(model_mod, "gather_dequant_kv_pair_i8_bf16", _ref_gather_dequant_kv_pair_i8_bf16)
+    monkeypatch.setattr(model_mod, "gather_dequant_v_only_i8_bf16", _ref_gather_dequant_v_only_i8_bf16)
     monkeypatch.setattr(model_mod, "scatter_kv_i8_slot_precomputed", _ref_scatter_kv_i8_slot_precomputed)
+    monkeypatch.setattr(model_mod, "scatter_v_only_i8_slot_precomputed", _ref_scatter_v_only_i8_slot_precomputed)
     monkeypatch.setattr(model_mod, "mqa8_sdpa_prefix_ragged", _ref_sdpa_prefix_ragged)
     monkeypatch.setattr(model_mod, "mqa8_sdpa_prefix_ragged_slot", _ref_sdpa_prefix_ragged_slot)
+    monkeypatch.setattr(model_mod, "mqa_sdpa_keqv_v_only_slot", _ref_sdpa_keqv_v_only_slot)
     monkeypatch.setattr(model_mod, "fused_softcap_argmax_bf16", _ref_fused_softcap_argmax_bf16)
 
 
@@ -368,6 +475,8 @@ def _make_mini_fused_model(
     hidden_size: int = 32,
     swa_head_dim: int = 16,
     full_head_dim: int = 32,
+    n_q_heads: int = 4,
+    full_rotary_factor: float = 1.0,
     act_dtype: mx.Dtype = mx.bfloat16,
 ) -> FastGemma4Model:
     """Build a deterministic real-MLX mini Gemma-4 model with EXACT sliced `kv_proj_only`/`q_proj_split` & PLE."""
@@ -398,7 +507,7 @@ def _make_mini_fused_model(
     m.intermediate_size = hidden_size * 2
     m.ple_dim = ple_dim
     m.window_size = window_size
-    m.n_q_heads = 4
+    m.n_q_heads = n_q_heads
     m.n_kv_heads = 1
     m.swa_head_dim = swa_head_dim
     m.full_head_dim = full_head_dim
@@ -443,7 +552,15 @@ def _make_mini_fused_model(
         m.pli_proj_14 = None
 
     inv_swa = _build_rope_inv_freq({"head_dim": swa_head_dim}, is_full=False)
-    inv_full = _build_rope_inv_freq({"global_head_dim": full_head_dim}, is_full=True)
+    inv_full = _build_rope_inv_freq(
+        {
+            "global_head_dim": full_head_dim,
+            "rope_parameters": {
+                "full_attention": {"rope_theta": 1_000_000.0, "partial_rotary_factor": full_rotary_factor}
+            },
+        },
+        is_full=True,
+    )
 
     if split_is_full:
         # Matches Gemma-4 E2B topology: L0=SWA, L1=SWA, L2=FULL(split_idx), L3=SWA(shared->1), L4=FULL(shared->2)
@@ -471,7 +588,7 @@ def _make_mini_fused_model(
     w_ins = [_norm(hidden_size) for _ in range(m.num_layers)]
     layers: list[dict[str, Any]] = []
     for i, (is_full, is_shared, prev_kv, hd, keqv, inv_f) in enumerate(layer_specs):
-        n_q = 4
+        n_q = n_q_heads
         n_kv = 1
         q_dim = n_q * hd
         kv_dim = n_kv * hd if keqv else 2 * n_kv * hd
@@ -732,13 +849,320 @@ def test_part_a_kv_i8_single_pass_parity_and_kv_store_cpu(cpu_gemma4_slot_kernel
         mx.set_default_device(prev_dev)
 
 
+def test_part_a_multi_group_capture_detaches_parent_chunks_cpu(
+    cpu_gemma4_slot_kernels: None,
+) -> None:
+    """P1-1 regression guard: multi-group / multi-chunk capture must detach `[1, 1, H]` slices so
+    parent `[Bg, lc, H]` chunk buffers are never pinned in MLX active memory across groups!
+    """
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        m = _make_mini_fused_model(
+            seed=20261215,
+            window_size=64,
+            ple_dim=0,
+            split_is_full=True,
+            hidden_size=512,
+            swa_head_dim=16,
+            full_head_dim=32,
+            act_dtype=mx.bfloat16,
+        )
+        rng = np.random.default_rng(7070)
+        pkv = m.prefill_prefix([])
+        # 6 groups x Bg=4 x lc=256 x H=512 x BF16 x (h + x_in): pinned parents would hold >= 12.0 MiB,
+        # whereas detached captures hold only 6 * 2 * 4 * 512 * 2 = 48 KiB (0.047 MiB)!
+        n_groups = 6
+        bg = 4
+        cache_slot = m.make_slot_cache(pkv, batch_size=bg, doc_cap_full=288, swa_ring_cap=64, kv_i8=False)
+        cache_rag = m.make_batch_cache(pkv, batch_size=bg, doc_cap_full=288, swa_ring_cap=64)
+        mx.eval(*m._collect_doc_layer_eval_arrays(cache_slot["layers"], False))
+        mx.eval(*[(c["k"], c["v"]) for c in cache_rag["layers"]])
+        gc.collect()
+        mx.clear_cache()
+
+        for path_name in ("slot", "ragged"):
+            gc.collect()
+            mx.clear_cache()
+            base_active = mx.get_active_memory()
+            kept_h: list[mx.array] = []
+            kept_x: list[mx.array] = []
+            for _gi in range(n_groups):
+                sub = [rng.integers(1, 90, size=256 - (j % 3)).tolist() for j in range(bg)]
+                if path_name == "slot":
+                    res = m._prefill_early14_slot_group(
+                        sub, list(range(bg)), cache_slot, chunk_sz=256, include_last=True, eval_last_chunk=True
+                    )
+                else:
+                    res = m._prefill_early14_group(
+                        sub, list(range(bg)), cache_rag, chunk_sz=256, include_last=True, eval_last_chunk=True
+                    )
+                assert res is not None
+                ch, cx = res
+                for j in range(bg):
+                    assert ch[j] is not None and cx[j] is not None
+                    kept_h.append(ch[j])
+                    kept_x.append(cx[j])
+            gc.collect()
+            delta_mib = (mx.get_active_memory() - base_active) / float(1 << 20)
+            assert delta_mib < 2.0, (
+                f"{path_name}: captured slices pinned parent [Bg, 256, 512] chunk buffers ({delta_mib:.2f} MiB >= 2.0 MiB)"
+            )
+            cat_h = mx.concatenate(kept_h, axis=0)
+            cat_x = mx.concatenate(kept_x, axis=0)
+            mx.eval(cat_h, cat_x)
+            assert cat_h.shape == (n_groups * bg, 1, 512)
+            assert cat_x.shape == (n_groups * bg, 1, 512)
+            assert np.all(np.isfinite(np.asarray(cat_h.astype(mx.float32))))
+            assert np.all(np.isfinite(np.asarray(cat_x.astype(mx.float32))))
+
+        # Also check Bg=1 detach=True across 8 groups (pinned parents would hold >= 4.0 MiB vs 16 KiB detached)
+        gc.collect()
+        mx.clear_cache()
+        base_b1 = mx.get_active_memory()
+        kept_b1: list[mx.array] = []
+        for _gi in range(8):
+            sub_1 = [rng.integers(1, 90, size=256).tolist()]
+            res_1 = m._prefill_early14_slot_group(
+                sub_1, [0], cache_slot, chunk_sz=256, include_last=True, eval_last_chunk=True
+            )
+            assert res_1 is not None and res_1[0][0] is not None and res_1[1][0] is not None
+            kept_b1.extend((res_1[0][0], res_1[1][0]))
+        gc.collect()
+        delta_b1_mib = (mx.get_active_memory() - base_b1) / float(1 << 20)
+        assert delta_b1_mib < 1.0, f"Bg=1 capture pinned parent chunk buffers ({delta_b1_mib:.2f} MiB >= 1.0 MiB)"
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_part_a_b_gt_1_chunk_boundary_straddle_parity_cpu(
+    cpu_gemma4_slot_kernels: None,
+) -> None:
+    """P2-3: `B > 1` docs straddling `chunk_sz=256` inside the same length group (`len=[250, 260]` & `[250, 256, 260]`)
+    must detach chunk-0 captures and match two-pass parity across BOTH `prefill_slots_lazy_lg` and `prefill_suffix_batch`.
+    """
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        m = _make_mini_fused_model(
+            seed=20261216, window_size=64, ple_dim=16, split_is_full=True, act_dtype=mx.float32
+        )
+        rng = np.random.default_rng(7171)
+        pkv = m.prefill_prefix(rng.integers(1, 90, size=16).tolist(), chunk_sz=16)
+
+        for lens, slots in (([250, 260], [2, 0]), ([250, 256, 260], [3, 1, 0])):
+            sufs = [rng.integers(1, 90, size=ln).tolist() for ln in lens]
+            # Confirm all docs land in ONE group (max spread = 10 <= 48) while straddling chunk_sz=256!
+            assert len(m._group_suffix_indices(sufs, group_size=16)) == 1
+
+            c_two = m.make_slot_cache(pkv, batch_size=4, doc_cap_full=300, swa_ring_cap=64, kv_i8=False)
+            c_fus = m.make_slot_cache(pkv, batch_size=4, doc_cap_full=300, swa_ring_cap=64, kv_i8=False)
+            m._fuse_single_pass_early14 = False
+            lg_t, am_t, no_t = m.prefill_slots_lazy_lg(sufs, slots, c_two, return_logits=True)
+            dec_t = _decode_n_slot(m, c_two, am_t, no_t, slots, steps=5)
+
+            m._fuse_single_pass_early14 = True
+            lg_f, am_f, no_f = m.prefill_slots_lazy_lg(sufs, slots, c_fus, return_logits=True)
+            dec_f = _decode_n_slot(m, c_fus, am_f, no_f, slots, steps=5)
+
+            assert no_f == no_t == [16 + ln for ln in lens]
+            diff = float(np.max(np.abs(np.asarray(lg_f, dtype=np.float32) - np.asarray(lg_t, dtype=np.float32))))
+            assert diff < 2e-5, f"slot straddle {lens} logit diff={diff}"
+            assert dec_f == dec_t
+
+            # Also verify ragged prefill_suffix_batch on the same straddling group
+            rc_two = m.make_batch_cache(pkv, batch_size=len(lens), doc_cap_full=300, swa_ring_cap=64)
+            rc_fus = m.make_batch_cache(pkv, batch_size=len(lens), doc_cap_full=300, swa_ring_cap=64)
+            m._fuse_single_pass_early14 = False
+            rlg_t, rno_t = m.prefill_suffix_batch(sufs, rc_two)
+            m._fuse_single_pass_early14 = True
+            rlg_f, rno_f = m.prefill_suffix_batch(sufs, rc_fus)
+            assert np.asarray(rno_f).tolist() == np.asarray(rno_t).tolist()
+            rdiff = float(np.max(np.abs(np.asarray(rlg_f, dtype=np.float32) - np.asarray(rlg_t, dtype=np.float32))))
+            assert rdiff < 2e-5, f"ragged straddle {lens} logit diff={rdiff}"
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+@pytest.mark.parametrize("split_is_full", [True, False])
+@pytest.mark.parametrize("kv_i8", [False, True])
+def test_part_a_keqv_v_only_parity_cpu(
+    cpu_gemma4_slot_kernels: None,
+    monkeypatch: pytest.MonkeyPatch,
+    split_is_full: bool,
+    kv_i8: bool,
+) -> None:
+    """P2-3: `k_eq_v_global=True` / `v_only=True` single-buffer global KV parity (BF16 & `kv_i8=True`,
+    single-chunk & multi-chunk `s0 > 0` `reconstruct_k_from_v_norm`, both `split_is_full={True,False}`).
+    """
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        # FP32 proves exact `< 2e-5` algebraic parity for BF16/FP32 v_only; kv_i8=True exercises BF16->INT8 quant path
+        eff_dtype = mx.bfloat16 if kv_i8 else mx.float32
+        m = _make_mini_fused_model(
+            seed=20261217 + int(split_is_full) * 10 + int(kv_i8),
+            window_size=64,
+            ple_dim=0,
+            split_is_full=split_is_full,
+            k_eq_v_global=True,
+            hidden_size=32,
+            swa_head_dim=16,
+            full_head_dim=512,
+            n_q_heads=8,
+            full_rotary_factor=0.25,
+            act_dtype=eff_dtype,
+        )
+        # Allow v_only on CPU while preserving all geometry guards (k_eq_v, D=512, 8:1 GQA, rotary_dims=128)
+        monkeypatch.setattr(
+            m,
+            "_can_use_keqv_v_only_layer",
+            lambda l, *, use_kv_i8: bool(
+                l.get("k_eq_v", False) and l.get("is_full", False) and int(l.get("head_dim", 0)) == 512
+            ),
+        )
+        rng = np.random.default_rng(7272 + int(split_is_full))
+        pkv = m.prefill_prefix(rng.integers(1, 90, size=16).tolist(), chunk_sz=16)
+
+        # Multi-chunk (len=270 > 256) exercises `s0 > 0` reconstruct_k_from_v_norm + `v_only` at split/earlier full layer
+        sufs = [rng.integers(1, 90, size=270).tolist(), rng.integers(1, 90, size=262).tolist()]
+        c_two = m.make_slot_cache(pkv, batch_size=2, doc_cap_full=320, swa_ring_cap=64, kv_i8=kv_i8, keqv_v_only=True)
+        c_fus = m.make_slot_cache(pkv, batch_size=2, doc_cap_full=320, swa_ring_cap=64, kv_i8=kv_i8, keqv_v_only=True)
+        assert c_fus["keqv_v_only"] is True
+        full_kv_idx = m.full_layers[0]
+        assert c_fus["layers"][full_kv_idx]["v_only"] is True
+        assert c_fus["layers"][full_kv_idx]["k"] is None
+
+        m._fuse_single_pass_early14 = False
+        lg_t, am_t, no_t = m.prefill_slots_lazy_lg(sufs, [0, 1], c_two, return_logits=True)
+        dec_t = _decode_n_slot(m, c_two, am_t, no_t, [0, 1], steps=4)
+
+        m._fuse_single_pass_early14 = True
+        lg_f, am_f, no_f = m.prefill_slots_lazy_lg(sufs, [0, 1], c_fus, return_logits=True)
+        dec_f = _decode_n_slot(m, c_fus, am_f, no_f, [0, 1], steps=4)
+
+        assert no_f == no_t == [286, 278]
+        diff = float(np.max(np.abs(np.asarray(lg_f.astype(mx.float32)) - np.asarray(lg_t.astype(mx.float32)))))
+        assert diff < (0.25 if kv_i8 else 5e-5), f"v_only split={split_is_full} kv_i8={kv_i8} diff={diff}"
+        if not kv_i8:
+            assert dec_f == dec_t
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+@pytest.mark.parametrize("split_is_full", [True, False])
+def test_part_a_sketch_kv_cache_d512_parity_cpu(
+    cpu_gemma4_slot_kernels: None,
+    split_is_full: bool,
+) -> None:
+    """P2-3: Opt-in `SketchKVCacheD512` (`kv_sketch_k=512`) stays 100% synced in single-pass fused EarlyExit14."""
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        m = _make_mini_fused_model(
+            seed=20261218 + int(split_is_full),
+            window_size=64,
+            ple_dim=0,
+            split_is_full=split_is_full,
+            k_eq_v_global=False,
+            hidden_size=32,
+            swa_head_dim=16,
+            full_head_dim=512,
+            n_q_heads=8,
+            full_rotary_factor=0.25,
+            act_dtype=mx.float32,
+        )
+        rng = np.random.default_rng(7373 + int(split_is_full))
+        pkv = m.prefill_prefix([])
+        sufs = [rng.integers(1, 90, size=560).tolist(), rng.integers(1, 90, size=540).tolist()]
+
+        c_two = m.make_slot_cache(
+            pkv, batch_size=2, doc_cap_full=640, swa_ring_cap=64, kv_i8=False, kv_sketch_k=512, kv_sketch_min_seq_len=550
+        )
+        c_fus = m.make_slot_cache(
+            pkv, batch_size=2, doc_cap_full=640, swa_ring_cap=64, kv_i8=False, kv_sketch_k=512, kv_sketch_min_seq_len=550
+        )
+        full_kv_idx = m.full_layers[0]
+        assert c_fus["layers"][full_kv_idx].get("sketches") is not None
+
+        m._fuse_single_pass_early14 = False
+        lg_t, am_t, no_t = m.prefill_slots_lazy_lg(sufs, [0, 1], c_two, return_logits=True)
+        m._fuse_single_pass_early14 = True
+        lg_f, am_f, no_f = m.prefill_slots_lazy_lg(sufs, [0, 1], c_fus, return_logits=True)
+
+        assert no_f == no_t == [560, 540]
+        sk_t = c_two["layers"][full_kv_idx]["sketches"]
+        sk_f = c_fus["layers"][full_kv_idx]["sketches"]
+        for slot_i, exp_len in enumerate((560, 540)):
+            assert sk_f[slot_i].offset == sk_t[slot_i].offset == exp_len
+            assert sk_f[slot_i].calibrated == sk_t[slot_i].calibrated
+        diff = float(np.max(np.abs(np.asarray(lg_f.astype(mx.float32)) - np.asarray(lg_t.astype(mx.float32)))))
+        assert diff < 5e-5, f"sketch D=512 split={split_is_full} diff={diff}"
+        dec_t = _decode_n_slot(m, c_two, am_t, no_t, [0, 1], steps=4)
+        dec_f = _decode_n_slot(m, c_fus, am_f, no_f, [0, 1], steps=4)
+        assert dec_f == dec_t
+        for slot_i, exp_len in enumerate((564, 544)):
+            assert sk_f[slot_i].offset == sk_t[slot_i].offset == exp_len
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+@pytest.mark.parametrize("return_logits", [False, True])
+def test_part_a_valid_mask_u32_telemetry_parity_cpu(
+    cpu_gemma4_slot_kernels: None,
+    return_logits: bool,
+) -> None:
+    """P2-3: `valid_mask_u32` propagates through fused `_finish_fused_early14_slot_tail` for both `return_logits={False,True}`."""
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        m = _make_mini_fused_model(
+            seed=20261219, window_size=32, ple_dim=16, split_is_full=True, vocab_size=96, act_dtype=mx.float32
+        )
+        rng = np.random.default_rng(7474)
+        pkv = m.prefill_prefix(rng.integers(1, 90, size=16).tolist(), chunk_sz=16)
+        sufs = [rng.integers(1, 90, size=18).tolist(), rng.integers(1, 90, size=25).tolist()]
+        # 96 vocab -> 3 uint32 words per row; distinct masks per doc
+        mask_a = mx.array([[0x0000FFFF, 0x00000000, 0x00000000], [0x00000000, 0x0000FFFF, 0x00000000]], dtype=mx.uint32)
+        mask_b = mx.array([[0x00000000, 0x00000000, 0x0000FFFF], [0x0000FFFF, 0x00000000, 0x00000000]], dtype=mx.uint32)
+
+        c_two = m.make_slot_cache(pkv, batch_size=2, doc_cap_full=64, swa_ring_cap=32, kv_i8=False)
+        c_fus = m.make_slot_cache(pkv, batch_size=2, doc_cap_full=64, swa_ring_cap=32, kv_i8=False)
+        c_alt = m.make_slot_cache(pkv, batch_size=2, doc_cap_full=64, swa_ring_cap=32, kv_i8=False)
+
+        m._fuse_single_pass_early14 = False
+        _, am_t, _ = m.prefill_slots_lazy_lg(
+            sufs, [0, 1], c_two, return_logits=return_logits, valid_mask_u32=mask_a
+        )
+        m._fuse_single_pass_early14 = True
+        _, am_f, _ = m.prefill_slots_lazy_lg(
+            sufs, [0, 1], c_fus, return_logits=return_logits, valid_mask_u32=mask_a
+        )
+        _, _, _ = m.prefill_slots_lazy_lg(
+            sufs, [0, 1], c_alt, return_logits=return_logits, valid_mask_u32=mask_b
+        )
+
+        assert np.asarray(am_f).tolist() == np.asarray(am_t).tolist()
+        telem_t = np.asarray(c_two["_last_telemetry"], dtype=np.float32)
+        telem_f = np.asarray(c_fus["_last_telemetry"], dtype=np.float32)
+        telem_alt = np.asarray(c_alt["_last_telemetry"], dtype=np.float32)
+        # Real `_apply_lm_head_argmax` 4-col telemetry: [lse_all, h_pre, margin, lse_valid]
+        assert telem_f.shape == (2, 4)
+        assert float(np.max(np.abs(telem_f - telem_t))) < 2e-5
+        assert np.all(telem_f[:, 3] < telem_f[:, 0])  # valid-subset lse strictly below full-vocab lse
+        assert float(np.max(np.abs(telem_f[:, 3] - telem_alt[:, 3]))) > 1e-4
+    finally:
+        mx.set_default_device(prev_dev)
+
+
 def test_part_b_gpt_oss_decoupled_wave_gc_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify `FastGptOssEngine._maybe_reclaim_wave_memory` skips unconditional `gc.collect()` on small `B=1`
-    turns while preserving `mx.clear_cache()` above `256 MiB`, high-pressure GC, periodic cadence, and `B>1` GC.
+    """Verify `FastGptOssEngine._maybe_reclaim_wave_memory` (low-RAM `192/384 MiB`, `1/2 GiB` GC watermark,
+    `>72%` UMA pressure) AND `generate_batch` `B=1` path reachability (`mode='b1'` and `batched` `len(sub_ids)==1`).
     """
     gc_calls = 0
     clear_calls = 0
     fake_cache = [32 << 20]
+    fake_active = [512 << 20]
 
     def _fake_gc() -> int:
         nonlocal gc_calls
@@ -751,47 +1175,135 @@ def test_part_b_gpt_oss_decoupled_wave_gc_cpu(monkeypatch: pytest.MonkeyPatch) -
 
     fake_mx = SimpleNamespace(
         get_cache_memory=lambda: fake_cache[0],
+        get_active_memory=lambda: fake_active[0],
         clear_cache=_fake_clear,
     )
     monkeypatch.setattr(gc, "collect", _fake_gc)
 
     eng = FastGptOssEngine.__new__(FastGptOssEngine)
+    eng._host_memory_bytes = 48 << 30
 
-    # 1. Small B=1 low cache -> 0 GC, 0 clear
+    # 1. 48 GiB host: <= 384 MiB (incl. 300 MiB) -> MLX self-bounds, 0 GC, 0 clear
+    assert eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=512, max_tokens=64, mx_mod=fake_mx) is False
+    fake_cache[0] = 300 << 20
     assert eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=512, max_tokens=64, mx_mod=fake_mx) is False
     assert gc_calls == 0 and clear_calls == 0
 
-    # 2. Small B=1 moderate cache (300 MiB > 256 MiB, <= 1 GiB) -> mx.clear_cache() ONLY, 0 GC!
-    fake_cache[0] = 300 << 20
+    # 2. 48 GiB host: > 384 MiB, <= 2 GiB GC watermark -> mx.clear_cache() ONLY, 0 GC!
+    fake_cache[0] = 420 << 20
     assert eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=512, max_tokens=64, mx_mod=fake_mx) is True
     assert gc_calls == 0 and clear_calls == 1
 
-    # 3. High cache (> 1 GiB) -> BOTH GC & clear
+    # 3. 16 GiB low-RAM host: 192 MiB Metal watermark, 1 GiB GC watermark, >72% UMA pressure!
+    eng._host_memory_bytes = 16 << 30
+    fake_cache[0] = 160 << 20
+    assert eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=512, max_tokens=64, mx_mod=fake_mx) is False
+    assert gc_calls == 0 and clear_calls == 1
+    fake_cache[0] = 220 << 20
+    assert eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=512, max_tokens=64, mx_mod=fake_mx) is True
+    assert gc_calls == 0 and clear_calls == 2
+
+    # 16 GiB UMA pressure (> 72% = 11.52 GiB) triggers BOTH GC & clear even at 32 MiB cache!
+    fake_cache[0] = 32 << 20
+    fake_active[0] = 12 << 30
+    assert eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=512, max_tokens=64, mx_mod=fake_mx) is True
+    assert gc_calls == 1 and clear_calls == 3
+    fake_active[0] = 512 << 20
+
+    # 16 GiB GC watermark (> min(10% * 16 GiB, 1 GiB) = 1 GiB) -> BOTH GC & clear
     fake_cache[0] = (1 << 30) + (32 << 20)
     assert eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=512, max_tokens=64, mx_mod=fake_mx) is True
-    assert gc_calls == 1 and clear_calls == 2
+    assert gc_calls == 2 and clear_calls == 4
 
     # 4. B > 1 -> BOTH GC & clear
+    eng._host_memory_bytes = 48 << 30
     fake_cache[0] = 32 << 20
     assert eng._maybe_reclaim_wave_memory(batch_w=4, prompt_tokens=512, max_tokens=64, mx_mod=fake_mx) is True
-    assert gc_calls == 2 and clear_calls == 3
+    assert gc_calls == 3 and clear_calls == 5
 
     # 5. Long prompt (>= 4096) -> BOTH GC & clear
     assert eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=4096, max_tokens=64, mx_mod=fake_mx) is True
-    assert gc_calls == 3 and clear_calls == 4
+    assert gc_calls == 4 and clear_calls == 6
 
     # 6. Periodic cadence reclaims cycles on Nth small B=1 wave
     eng._b1_gc_period = 2
     eng._b1_gc_skip_count = 0
     eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=128, max_tokens=16, mx_mod=fake_mx)
-    assert gc_calls == 3
-    eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=128, max_tokens=16, mx_mod=fake_mx)
     assert gc_calls == 4
+    eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=128, max_tokens=16, mx_mod=fake_mx)
+    assert gc_calls == 5
 
     # 7. Legacy `_gate_b1_wave_gc=False` triggers unconditional GC + clear
     eng._gate_b1_wave_gc = False
     eng._maybe_reclaim_wave_memory(batch_w=1, prompt_tokens=128, max_tokens=16, mx_mod=fake_mx)
-    assert gc_calls == 5
+    assert gc_calls == 6
+
+    # 8. `generate_batch` reachability: BOTH `mode="b1"` and `mode="batched"` (`len(sub_ids)==1`) call
+    #    `_maybe_reclaim_wave_memory` with NO redundant unconditional `mx.clear_cache()`!
+    eng_gb = FastGptOssEngine.__new__(FastGptOssEngine)
+    eng_gb._lock = contextlib.nullcontext()  # type: ignore[assignment]
+    eng_gb.default_reasoning_effort = "low"
+    eng_gb.default_mode = "auto"
+    eng_gb._host_memory_bytes = 48 << 30
+    eng_gb.tokenizer = SimpleNamespace(decode=lambda ids, skip_special_tokens=True: "ok")
+    eng_gb._get_grammar = lambda *a, **kw: None  # type: ignore[method-assign]
+    eng_gb.encode_prompts = lambda prompts, **kw: [[1, 2, 3, 4] for _ in prompts]  # type: ignore[method-assign]
+    eng_gb._run_b1_single = lambda *a, **kw: {  # type: ignore[method-assign]
+        "out_ids": [5],
+        "ana_ids": [],
+        "finished": True,
+        "ff_skipped": 0,
+        "mask_hits": 0,
+        "prefill_sec": 0.001,
+        "decode_sec": 0.001,
+        "steps": 1,
+    }
+    reclaim_calls: list[dict[str, int]] = []
+    orig_reclaim = FastGptOssEngine._maybe_reclaim_wave_memory
+
+    def _spy_reclaim(self_e: FastGptOssEngine, **kw: Any) -> bool:
+        reclaim_calls.append({"batch_w": int(kw["batch_w"]), "prompt_tokens": int(kw["prompt_tokens"])})
+        return orig_reclaim(self_e, **kw)
+
+    monkeypatch.setattr(FastGptOssEngine, "_maybe_reclaim_wave_memory", _spy_reclaim)
+    monkeypatch.setattr(mx, "clear_cache", _fake_clear)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: fake_cache[0])
+    monkeypatch.setattr(mx, "get_active_memory", lambda: fake_active[0])
+
+    def _fake_batched_wave(sub_ids: list[list[int]], **kw: Any) -> dict[str, Any]:
+        eng_gb._maybe_reclaim_wave_memory(
+            batch_w=len(sub_ids), prompt_tokens=sum(len(x) for x in sub_ids), max_tokens=int(kw["max_tokens"]), mx_mod=mx
+        )
+        b_len = len(sub_ids)
+        return {
+            "out_ids": [[5] for _ in range(b_len)],
+            "ana_ids": [[] for _ in range(b_len)],
+            "finished": [True] * b_len,
+            "ff_skipped": [0] * b_len,
+            "mask_hits": [0] * b_len,
+            "lcp": 0,
+            "prefix_sec": 0.0,
+            "prefill_sec": 0.001,
+            "decode_sec": 0.001,
+            "steps": 1,
+            "compactions": 0,
+        }
+
+    eng_gb._run_batched_wave = _fake_batched_wave  # type: ignore[method-assign]
+    fake_cache[0] = 32 << 20
+    clear_before = clear_calls
+
+    eng_gb.generate_batch(["p1"], mode="b1", max_tokens=16)
+    assert reclaim_calls == [{"batch_w": 1, "prompt_tokens": 4}]
+    assert clear_calls == clear_before  # No unconditional clear at 32 MiB!
+
+    eng_gb.generate_batch(["p1"], mode="batched", batch_size=4, max_tokens=16)
+    assert reclaim_calls == [{"batch_w": 1, "prompt_tokens": 4}, {"batch_w": 1, "prompt_tokens": 4}]
+    assert clear_calls == clear_before  # No redundant unconditional clear at end of batched loop!
+
+    eng_gb.generate_batch(["p1", "p2"], mode="batched", batch_size=2, max_tokens=16)
+    assert reclaim_calls[-1] == {"batch_w": 2, "prompt_tokens": 8}
+    assert clear_calls == clear_before + 1  # Exactly ONE clear (from _maybe_reclaim_wave_memory), NOT two!
 
 
 @pytest.mark.parametrize("kv_i8", [False, True])
