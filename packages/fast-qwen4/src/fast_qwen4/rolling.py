@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
@@ -127,26 +128,39 @@ def _estimate_resident_weight_gib(model: Any) -> float | None:
         or getattr(model, "_expert_offload_pool", None) is not None
     ):
         return None
-    seen: set[int] = set()
+    seen_leaves: set[int] = set()
+    seen_visit_containers: set[int] = set()
+    seen_buf_containers: set[int] = set()
     total_bytes = 0
 
-    def _visit(obj: Any) -> None:
+    def _visit(root: Any) -> None:
         nonlocal total_bytes
-        if obj is None:
+        if root is None:
             return
-        if isinstance(obj, mx.array):
-            oid = id(obj)
-            if oid not in seen:
-                seen.add(oid)
-                total_bytes += int(obj.nbytes)
-            return
-        if isinstance(obj, Mapping):
-            for val in obj.values():
-                _visit(val)
-            return
-        if isinstance(obj, (list, tuple)):
-            for item in obj:
-                _visit(item)
+        stack: list[Any] = [root]
+        while stack:
+            obj = stack.pop()
+            if obj is None:
+                continue
+            if isinstance(obj, mx.array):
+                oid = id(obj)
+                if oid not in seen_leaves:
+                    seen_leaves.add(oid)
+                    total_bytes += int(obj.nbytes)
+                continue
+            if isinstance(obj, Mapping):
+                cid = id(obj)
+                if cid in seen_visit_containers:
+                    continue
+                seen_visit_containers.add(cid)
+                stack.extend(obj.values())
+                continue
+            if isinstance(obj, (list, tuple)):
+                cid = id(obj)
+                if cid in seen_visit_containers:
+                    continue
+                seen_visit_containers.add(cid)
+                stack.extend(obj)
 
     params_fn = getattr(model, "parameters", None)
     if callable(params_fn):
@@ -170,36 +184,45 @@ def _estimate_resident_weight_gib(model: Any) -> float | None:
                         if isinstance(attr_name, str) and attr_name.startswith("_") and attr_name != "_packed":
                             if isinstance(attr_val, mx.array):
                                 _visit(attr_val)
-                            elif isinstance(attr_val, (list, tuple)) and any(
-                                isinstance(x, mx.array) for x in attr_val
-                            ):
+                            elif isinstance(attr_val, (list, tuple, Mapping)):
                                 _visit(attr_val)
 
         apply_fn(_visit_module)
 
-    def _visit_buf(buf: Any) -> None:
+    def _visit_buf(root: Any) -> None:
         nonlocal total_bytes
-        if buf is None:
+        if root is None:
             return
-        if isinstance(buf, (bytes, bytearray)):
-            oid = id(buf)
-            if oid not in seen:
-                seen.add(oid)
-                total_bytes += len(buf)
-            return
-        if isinstance(buf, (memoryview, mx.array, np.ndarray)):
-            oid = id(buf)
-            if oid not in seen:
-                seen.add(oid)
-                total_bytes += int(buf.nbytes)
-            return
-        if isinstance(buf, Mapping):
-            for val in buf.values():
-                _visit_buf(val)
-            return
-        if isinstance(buf, (list, tuple)):
-            for item in buf:
-                _visit_buf(item)
+        stack: list[Any] = [root]
+        while stack:
+            buf = stack.pop()
+            if buf is None:
+                continue
+            if isinstance(buf, (bytes, bytearray)):
+                oid = id(buf)
+                if oid not in seen_leaves:
+                    seen_leaves.add(oid)
+                    total_bytes += len(buf)
+                continue
+            if isinstance(buf, (memoryview, mx.array, np.ndarray)):
+                oid = id(buf)
+                if oid not in seen_leaves:
+                    seen_leaves.add(oid)
+                    total_bytes += int(buf.nbytes)
+                continue
+            if isinstance(buf, Mapping):
+                cid = id(buf)
+                if cid in seen_buf_containers:
+                    continue
+                seen_buf_containers.add(cid)
+                stack.extend(buf.values())
+                continue
+            if isinstance(buf, (list, tuple)):
+                cid = id(buf)
+                if cid in seen_buf_containers:
+                    continue
+                seen_buf_containers.add(cid)
+                stack.extend(buf)
 
     ple_tables = getattr(model, "ple_embeddings", None)
     if isinstance(ple_tables, Mapping):
@@ -924,17 +947,21 @@ class FastQwen4RollingEngine:
         mx.eval(*all_arrs)  # guard: allow-eval
 
         n_chunks = target_len // _PREFIX_CHUNK
-        # Inspect ONLY RAM-resident nodes (`ptree._nodes`) so disk-evicted entries
-        # never suppress rollback tracking or mis-classify `leaf_exists_without_qsa`.
+        # Hold `ptree._lock` (re-entrant `threading.RLock`) continuously across the
+        # `has_snapshot` re-check, RAM-only chain inspection, `insert`, `rollback_keys`,
+        # and `attach_snapshot` so concurrent `clear()`/`insert()` cannot interleave
+        # (lock order stays strictly `engine._lock -> ptree._lock -> disk_store._lock`).
         ram_nodes = getattr(ptree, "_nodes", None)
         ram_lock = getattr(ptree, "_lock", None)
-        existing_keys: set[str] = set()
-        leaf_exists_without_qsa = False
-        if isinstance(ram_nodes, dict):
-            def _inspect_ram_chain() -> tuple[set[str], bool]:
-                found: set[str] = set()
+        lock_ctx = ram_lock if ram_lock is not None else contextlib.nullcontext()
+        with lock_ctx:
+            if ptree.has_snapshot(key):
+                return False
+
+            existing_keys: set[str] = set()
+            leaf_exists_without_qsa = False
+            if isinstance(ram_nodes, dict):
                 cur_k = ROOT_KEY
-                leaf_empty = False
                 for d_idx in range(1, n_chunks + 1):
                     c_tup = tuple(
                         int(t)
@@ -943,68 +970,61 @@ class FastQwen4RollingEngine:
                     cur_k = chain_key(cur_k, c_tup)
                     nd = ram_nodes.get(cur_k)
                     if nd is not None and nd.tokens == c_tup:
-                        found.add(cur_k)
+                        existing_keys.add(cur_k)
                         if d_idx == n_chunks and not isinstance(nd.chunk, dict):
-                            leaf_empty = True
-                return found, leaf_empty
-
-            if ram_lock is not None:
-                with ram_lock:
-                    existing_keys, leaf_exists_without_qsa = _inspect_ram_chain()
+                            leaf_exists_without_qsa = True
             else:
-                existing_keys, leaf_exists_without_qsa = _inspect_ram_chain()
-        else:
-            pre_exist = ptree.match(toks, limit=target_len, needs_snapshot=False)
-            existing_keys = set(pre_exist.keys)
-            leaf_exists_without_qsa = (
-                len(pre_exist.chunks) == n_chunks
-                and not isinstance(pre_exist.chunks[-1], dict)
-            )
+                pre_exist = ptree.match(toks, limit=target_len, needs_snapshot=False)
+                existing_keys = set(pre_exist.keys)
+                leaf_exists_without_qsa = (
+                    len(pre_exist.chunks) == n_chunks
+                    and not isinstance(pre_exist.chunks[-1], dict)
+                )
 
-        inserted_keys: list[str] = []
-        parent_k: str | None = None
-        ok_ins = True
-        for d_idx in range(1, n_chunks + 1):
-            c_toks = toks[(d_idx - 1) * _PREFIX_CHUNK : d_idx * _PREFIX_CHUNK]
-            c_payload: Any = (
-                qsa_snaps
-                if (d_idx == n_chunks and not leaf_exists_without_qsa)
-                else ()
-            )
-            nk = ptree.insert(
-                parent=parent_k,
-                depth=d_idx,
-                tokens=c_toks,
-                chunk=c_payload,
-            )
-            if nk is None:
-                ok_ins = False
-                break
-            if nk not in existing_keys:
-                inserted_keys.append(nk)
-            parent_k = nk
+            inserted_keys: list[str] = []
+            parent_k: str | None = None
+            ok_ins = True
+            for d_idx in range(1, n_chunks + 1):
+                c_toks = toks[(d_idx - 1) * _PREFIX_CHUNK : d_idx * _PREFIX_CHUNK]
+                c_payload: Any = (
+                    qsa_snaps
+                    if (d_idx == n_chunks and not leaf_exists_without_qsa)
+                    else ()
+                )
+                nk = ptree.insert(
+                    parent=parent_k,
+                    depth=d_idx,
+                    tokens=c_toks,
+                    chunk=c_payload,
+                )
+                if nk is None:
+                    ok_ins = False
+                    break
+                if nk not in existing_keys:
+                    inserted_keys.append(nk)
+                parent_k = nk
 
-        if not ok_ins or parent_k is None:
-            if inserted_keys:
-                ptree.rollback_keys(inserted_keys)
+            if not ok_ins or parent_k is None:
+                if inserted_keys:
+                    ptree.rollback_keys(inserted_keys)
+                stats["prefix_publish_rejected"] += 1
+                return False
+
+            attach_payload = (
+                dict(snap_payload, qsa=qsa_snaps)
+                if leaf_exists_without_qsa
+                else snap_payload
+            )
+            ok_att = ptree.attach_snapshot(
+                parent_k,
+                attach_payload,
+                rollback_keys_on_fail=inserted_keys,
+            )
+            if ok_att:
+                stats["prefix_published"] += 1
+                return True
             stats["prefix_publish_rejected"] += 1
             return False
-
-        attach_payload = (
-            dict(snap_payload, qsa=qsa_snaps)
-            if leaf_exists_without_qsa
-            else snap_payload
-        )
-        ok_att = ptree.attach_snapshot(
-            parent_k,
-            attach_payload,
-            rollback_keys_on_fail=inserted_keys,
-        )
-        if ok_att:
-            stats["prefix_published"] += 1
-            return True
-        stats["prefix_publish_rejected"] += 1
-        return False
 
     def _prefill_window(
         self,

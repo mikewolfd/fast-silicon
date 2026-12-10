@@ -186,3 +186,74 @@ def test_qsa_indexer_32b_select_blocks_prefill_cpu() -> None:
     gt_np = np.array(got_trim[0], dtype=np.int32)
     assert gt_np.shape == (8, 16)
     assert int(np.max(gt_np)) < 24
+
+
+def test_argpartition_fallback_valid_neginf_k_lt_complete_lt_n_cpu() -> None:
+    """P1-1: valid -inf scores must strictly outrank masked (>= complete) slots when k < complete < N."""
+    k = 4
+    n = 12
+    # Row 0: all valid [0..7] are -inf, masked [8..11] have +1e6/NaN -> must return 4 unique indices in [0..7], NO -1
+    # Row 1: 2 finite valid scores + 6 valid -inf scores (complete=8, k=4) -> must pick both finites + 2 valid -inf in [0..7]
+    # Row 2: valid [0..5] mix of NaN, +inf, -0.0, -inf (complete=6, k=4) -> NaN, +inf, -0.0 + 1 valid -inf in [0..5]
+    sc = np.full((3, n), 1e6, dtype=np.float32)
+    sc[0, :8] = -np.inf
+    sc[0, 8] = np.nan
+    sc[1, :8] = -np.inf
+    sc[1, 2] = -5.0
+    sc[1, 6] = 1.5
+    sc[1, 8:] = np.inf
+    sc[2, :6] = -np.inf
+    sc[2, 1] = np.nan
+    sc[2, 3] = np.inf
+    sc[2, 5] = -0.0
+    comp = np.asarray([8, 8, 6], dtype=np.int32)
+
+    got = hist11_fp16bin_topk_f32_metal(
+        mx.array(sc, dtype=mx.float32),
+        mx.array(comp, dtype=mx.int32),
+        k=k,
+    )
+    mx.eval(got)
+    g = np.array(got, dtype=np.int32)
+    assert g.shape == (3, k)
+
+    # Row 0: all 4 returned indices must be distinct and strictly in [0, 8) (zero -1s)
+    assert np.all((g[0] >= 0) & (g[0] < 8)) and len(set(g[0].tolist())) == k
+    # Row 1: must contain both finite indices {2, 6} plus 2 valid -inf indices in [0, 8)
+    s1 = set(g[1].tolist())
+    assert {2, 6}.issubset(s1) and len(s1) == k and all(0 <= idx < 8 for idx in s1)
+    # Row 2: must contain {1 (NaN), 3 (+inf), 5 (-0.0)} plus 1 valid -inf in [0, 6)
+    s2 = set(g[2].tolist())
+    assert {1, 3, 5}.issubset(s2) and len(s2) == k and all(0 <= idx < 6 for idx in s2)
+
+
+def test_qt4_empty_inputs_and_nonpositive_out_len_cpu() -> None:
+    """P2-2: empty inputs to qt4 scorer early-return cleanly; select_blocks_prefill rejects out_len <= 0."""
+    from fast_shared.qsa_indexer_32b import indexer_rb2_112_prefill_qt4_metal
+
+    mu = mx.zeros((1, 128), dtype=mx.float32)
+    r_mat = mx.zeros((128, 128), dtype=mx.float16)
+    keys = mx.zeros((1, 64, 4), dtype=mx.uint64)
+
+    for b_act, t_len, out_len, exp_n in (
+        (0, 4, 32, 32),
+        (1, 0, 32, 32),
+        (1, 4, 0, 0),
+        (1, 4, -5, 0),
+    ):
+        q = mx.zeros((b_act, t_len, 4, 128), dtype=mx.bfloat16)
+        comp = mx.zeros((b_act, t_len), dtype=mx.int32)
+        slots = mx.zeros((b_act,), dtype=mx.uint32)
+        out = indexer_rb2_112_prefill_qt4_metal(q, mu, r_mat, keys, comp, slots, out_len=out_len)
+        mx.eval(out)
+        assert out.shape == (b_act, t_len, exp_n)
+        assert out.dtype == mx.float32
+
+    for mode in ("rb2_112_32b", "composed_jensen_32b"):
+        cache = QSAIndexer32BCache(mode=mode, compress_ratio=4, cal_blocks=16)
+        cache.append_blocks((mx.random.normal((32, 128)) * 0.35).astype(mx.bfloat16))
+        iq = (mx.random.normal((1, 4, 4, 128)) * 0.35).astype(mx.bfloat16)
+        comp = mx.array([4, 8, 16, 24], dtype=mx.int32)
+        for bad_len in (0, -1):
+            with pytest.raises(RuntimeError, match="out_len must be positive"):
+                cache.select_blocks_prefill(iq, comp, block_topk=8, out_len=bad_len)

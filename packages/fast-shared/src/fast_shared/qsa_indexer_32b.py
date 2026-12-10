@@ -1498,6 +1498,8 @@ def indexer_rb2_112_prefill_qt4_metal(
     b_act = int(complete_b_t.shape[0])
     t_len = int(complete_b_t.shape[1])
     eff_len = (int(keys_u64.shape[1]) - start_idx) if out_len is None else int(out_len)
+    if b_act == 0 or t_len == 0 or eff_len <= 0:
+        return mx.full((b_act, t_len, max(eff_len, 0)), -mx.inf, dtype=mx.float32)  # guard: allow-fp32
     j_scale = _get_jensen_scale_mx(float(jensen_beta) * C_SIGMA_RB2_112)
     slots_c = mx.contiguous(slot_ids_u32.astype(mx.uint32).reshape(-1))
     q_planes, q_meta = _build_rb2_112_q_prep_kernel()(  # guard: allow-fp32
@@ -2228,6 +2230,8 @@ class QSAIndexer32BCache:
         """Score and select exact FP32 top-`block_topk` indices using `Q_TILE=4` + `Hist11Exact` (`fs-pxdg`)."""
         from .topk_metal import hist11_fp16bin_topk_f32_metal
 
+        if out_len is not None and int(out_len) <= 0:
+            raise RuntimeError("QSAIndexer32BCache out_len must be positive.")
         comp = complete_b_t[None, :] if complete_b_t.ndim == 1 else complete_b_t
         if slot_ids is None and self.b_slots == 1 and out_len is None:
             scores = self.score_blocks(iq_4d, comp[0])

@@ -251,3 +251,54 @@ def test_legacy_1arg_max_b_slots_monkeypatch_compat_cpu(
                 loop_abort=False,
             )
             assert res.stats["effective_b_slots"] == 10
+
+
+def test_estimate_resident_weight_gib_cyclic_and_deep_containers_cpu() -> None:
+    """P2-1: cyclic or deeply nested module/PLE containers never raise RecursionError and count exact bytes."""
+    import numpy as np
+
+    leaf_arr = mx.zeros((1024,), dtype=mx.float32)  # 4096 bytes
+    ple_bytes = b"x" * 2048  # 2048 bytes
+    ple_np = np.zeros((256,), dtype=np.float32)  # 1024 bytes
+
+    # Self-referential module containers + deep nesting (depth=2000 > default sys.getrecursionlimit())
+    cyc_list: list = [leaf_arr]
+    cyc_list.append(cyc_list)
+    cyc_dict: dict = {"arr": leaf_arr}
+    cyc_dict["self"] = cyc_dict
+    deep_nested: list = [leaf_arr]
+    for _ in range(2000):
+        deep_nested = [deep_nested]
+
+    class _FakeChild:
+        def __init__(self) -> None:
+            self._cyc_list = cyc_list
+            self._cyc_dict = cyc_dict
+            self._deep = deep_nested
+
+    # Self-referential PLE buffer containers
+    cyc_res: list = [ple_bytes]
+    cyc_res.append(cyc_res)
+    cyc_side: dict = {"a": ple_np, "dup_bytes": ple_bytes}
+    cyc_side["self"] = cyc_side
+
+    class _FakePLETable:
+        def __init__(self) -> None:
+            self._resident = cyc_res
+            self._resident_side = cyc_side
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self._child = _FakeChild()
+            self.ple_embeddings = {0: _FakePLETable()}
+
+        def parameters(self) -> dict:
+            return cyc_dict
+
+        def apply_to_modules(self, fn) -> None:
+            fn("child", self._child)
+
+    got_gib = _estimate_resident_weight_gib(_FakeModel())
+    expected_bytes = 4096 + 2048 + 1024
+    assert got_gib is not None
+    assert abs(got_gib - (expected_bytes / float(1 << 30))) < 1e-12

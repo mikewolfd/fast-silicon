@@ -357,7 +357,9 @@ def _build_hist11_fp16bin_topk_f32_kernel():
         atomic_store_explicit(&tg_strict_cnt, 0u, memory_order_relaxed);
         atomic_store_explicit(&tg_bnd_cnt, 0u, memory_order_relaxed);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Synchronize prior Pass-2 optimistic device writes to `out_row` across simdgroups
+    // before the 3-pass radix fallback overwrites `out_row` (MSL §6.10).
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
     uint my_gt = 0u;
     for (uint i = tid; i < scan_lim; i += 256u) {
@@ -390,6 +392,26 @@ def _build_hist11_fp16bin_topk_f32_kernel():
     )
 
 
+def _float32_to_ord32_mlx(scores: mx.array) -> mx.array:
+    """Order-preserving float32 -> uint32 bijection matching Metal `float_to_ord32`.
+
+    Valid IEEE-754 floats map strictly into `[0x007FFFFF, 0xFFFFFFFF]` (with `-inf`
+    at `0x007FFFFF`, `-0.0` normalized to `+0.0` at `0x80000000`, and `NaN` at
+    `0xFFFFFFFF`), leaving `0u` strictly below every valid float including `-inf`.
+    """
+    fb = mx.contiguous(scores.astype(mx.float32)).view(mx.uint32)  # guard: allow-fp32
+    sign_bit = mx.array(0x80000000, dtype=mx.uint32)
+    abs_mask = mx.array(0x7FFFFFFF, dtype=mx.uint32)
+    inf_bits = mx.array(0x7F800000, dtype=mx.uint32)
+    max_u32 = mx.array(0xFFFFFFFF, dtype=mx.uint32)
+    zero_u32 = mx.array(0, dtype=mx.uint32)
+    is_nan = (fb & abs_mask) > inf_bits
+    fb_norm = mx.where(fb == sign_bit, zero_u32, fb)
+    is_neg = (fb_norm & sign_bit) != zero_u32
+    ord32 = mx.where(is_neg, fb_norm ^ max_u32, fb_norm | sign_bit)
+    return mx.where(is_nan, max_u32, ord32)
+
+
 def _argpartition_topk_fallback(
     scores: mx.array,
     complete: mx.array,
@@ -398,12 +420,15 @@ def _argpartition_topk_fallback(
     n = int(scores.shape[-1])
     eff_comp = mx.clip(complete.astype(mx.int32), 0, n)
     steps = mx.arange(n, dtype=mx.int32)
-    sc = mx.where(steps < eff_comp[..., None], scores.astype(mx.float32), -mx.inf)  # guard: allow-fp32
+    ord_sc = _float32_to_ord32_mlx(scores)
+    # Assign 0u (< -inf == 0x007FFFFF) to masked/padded slots so valid -inf scores
+    # strictly outrank masked positions when k < eff_comp < n.
+    sc = mx.where(steps < eff_comp[..., None], ord_sc, mx.array(0, dtype=mx.uint32))
     if n < k:
         sc = mx.pad(
             sc,
             [(0, 0)] * (sc.ndim - 1) + [(0, k - n)],
-            constant_values=-mx.inf,
+            constant_values=0,
         )
     blocks = mx.argpartition(sc, kth=-k, axis=-1)[..., -k:].astype(mx.int32)
     blocks = mx.where(blocks < eff_comp[..., None], blocks, -1)

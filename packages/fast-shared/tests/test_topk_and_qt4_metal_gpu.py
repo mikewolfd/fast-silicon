@@ -197,3 +197,50 @@ def test_qt4_prefill_scorer_and_select_blocks_prefill_gpu() -> None:
     bt_np = np.array(blk_trim[0], dtype=np.int32)
     assert bt_np.shape == (65, 512)
     assert int(np.max(bt_np)) < 1950
+
+
+def test_hist11_valid_neginf_k_lt_complete_lt_n_gpu() -> None:
+    """P1-1 GPU parity: Metal Hist11Exact and _argpartition_topk_fallback agree on valid -inf when k < complete < N."""
+    k = 512
+    n = 2051
+    rng = np.random.default_rng(777)
+
+    sc = np.full((3, n), 1e9, dtype=np.float32)  # huge masked tail beyond complete
+    # Row 0: all valid [0..1023] are -inf, masked tail has +1e9 & NaN
+    sc[0, :1024] = -np.inf
+    sc[0, 1500] = np.nan
+    # Row 1: 200 finite valid scores + 824 valid -inf scores (complete=1024, k=512)
+    sc[1, :1024] = -np.inf
+    fin_idx = rng.choice(1024, size=200, replace=False)
+    sc[1, fin_idx] = rng.standard_normal(200).astype(np.float32)
+    sc[1, 1024:] = np.inf
+    # Row 2: complete=513 (barely > k=512) with 1 NaN, 1 +inf, 1 -0.0, rest -inf
+    sc[2, :513] = -np.inf
+    sc[2, 7] = np.nan
+    sc[2, 250] = np.inf
+    sc[2, 512] = -0.0
+
+    comp = np.asarray([1024, 1024, 513], dtype=np.int32)
+    sc_mx = mx.array(sc, dtype=mx.float32)
+    comp_mx = mx.array(comp, dtype=mx.int32)
+
+    got = hist11_fp16bin_topk_f32_metal(sc_mx, comp_mx, k=k, force_metal=True)
+    ref = _argpartition_topk_fallback(sc_mx, comp_mx, k)
+    mx.eval(got, ref)
+
+    got_np = np.array(got, dtype=np.int32)
+    ref_np = np.array(ref, dtype=np.int32)
+    _assert_bit_exact_topk(sc, got_np, comp, k)
+    _assert_bit_exact_topk(sc, ref_np, comp, k)
+
+    # Explicitly confirm ZERO -1 entries in both Metal and fallback across all 3 rows
+    assert int(np.sum(got_np < 0)) == 0
+    assert int(np.sum(ref_np < 0)) == 0
+    # Row 1: both must select all 200 finite indices + 312 valid -inf indices < 1024
+    fin_set = set(fin_idx.tolist())
+    assert fin_set.issubset(set(got_np[1].tolist()))
+    assert fin_set.issubset(set(ref_np[1].tolist()))
+    # Row 2: both must include {7 (NaN), 250 (+inf), 512 (-0.0)} + 509 valid -inf indices < 513
+    for req in (7, 250, 512):
+        assert req in set(got_np[2].tolist())
+        assert req in set(ref_np[2].tolist())

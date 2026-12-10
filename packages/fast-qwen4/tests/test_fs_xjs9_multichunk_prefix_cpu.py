@@ -482,3 +482,140 @@ def test_multichunk_shared_qsa_b8_attachment_no_deeper_and_extension_cpu(
         assert r_1024.stats["prefix_hits"] == 8
         assert r_1024.stats["prefix_reused_tokens"] == 8 * 1024
 
+
+def test_publish_ram_prefix_snapshot_holds_ptree_lock_continuously_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, toy_dir: Path  # noqa: F811
+) -> None:
+    """P1-3: `_publish_ram_prefix_snapshot` holds `ptree._lock` without releasing across inspect/insert/rollback/attach."""
+    import threading
+    import numpy as np
+    from fast_qwen4.rolling import _SlotState
+
+    tok = Qwen4Tokenizer(toy_dir)
+    model = _build_toy_model(
+        tmp_path,
+        tok,
+        layer_types=["linear_attention", "full_attention"],
+        seed=83,
+        with_ple=False,
+    )
+    shared_512 = _make_seq(tok.mapped_vocab_size, 512, mult=11, offset=5)
+
+    class _TrackingRLock:
+        def __init__(self) -> None:
+            self._rlock = threading.RLock()
+            self.depth = 0
+            self.top_level_entries = 0
+
+        def __enter__(self) -> _TrackingRLock:
+            self._rlock.acquire()
+            if self.depth == 0:
+                self.top_level_entries += 1
+            self.depth += 1
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+            self.depth -= 1
+            self._rlock.release()
+
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=256, gdn_state_mode="fp32"
+    ) as engine:
+        sched = FastQwen4RollingEngine(
+            engine,
+            b_slots=2,
+            gdn_state_mode="fp32",
+            prefix_budget_bytes=64 << 20,
+            ple_cache_bytes=0,
+        )
+        ptree = sched.prefix_tree
+        assert ptree is not None
+        tracker = _TrackingRLock()
+        monkeypatch.setattr(ptree, "_lock", tracker)
+
+        cache = model.make_rolling_cache(520, b_slots=1, gdn_state_mode="fp32")
+        toks_np = np.asarray([shared_512], dtype=np.int32)
+        for s0 in (0, 256):
+            out = model.forward_streams(
+                mx.array(toks_np[:, s0 : s0 + 256], dtype=mx.int32),
+                cache,
+                host_token_ids=toks_np[:, s0 : s0 + 256],
+                slot_ids=(0,),
+            )
+        mx.eval(out)
+        slot = _SlotState(
+            slot_id=0,
+            doc_index=0,
+            phase="answer",
+            next_position=512,
+            remaining_tokens=4,
+            stop_ids=frozenset(),
+            think_close_id=None,
+            helper=None,
+            matcher=None,
+            rng=np.random.default_rng(0),
+            last_streams=out[0, 255:256, :],
+        )
+        k1 = chain_key(ROOT_KEY, shared_512[:256])
+        k2 = chain_key(k1, shared_512[256:512])
+
+        events: list[tuple[str, int]] = []
+        orig_insert = ptree.insert
+        orig_rollback = ptree.rollback_keys
+        orig_attach = ptree.attach_snapshot
+
+        def _spy_insert(*args, **kwargs):
+            events.append(("insert", tracker.depth))
+            return orig_insert(*args, **kwargs)
+
+        def _spy_rollback(*args, **kwargs):
+            events.append(("rollback", tracker.depth))
+            return orig_rollback(*args, **kwargs)
+
+        def _spy_attach_fail(*args, **kwargs):
+            events.append(("attach_fail", tracker.depth))
+            rb = kwargs.get("rollback_keys_on_fail", ())
+            if rb:
+                ptree.rollback_keys(rb)
+            return False
+
+        def _spy_attach_ok(*args, **kwargs):
+            events.append(("attach_ok", tracker.depth))
+            return orig_attach(*args, **kwargs)
+
+        monkeypatch.setattr(ptree, "insert", _spy_insert)
+        monkeypatch.setattr(ptree, "rollback_keys", _spy_rollback)
+        monkeypatch.setattr(ptree, "attach_snapshot", _spy_attach_fail)
+
+        # (a) Failed attach + rollback: single continuous critical section (all ops at depth >= 1)
+        st = {"prefix_published": 0, "prefix_publish_rejected": 0}
+        tracker.top_level_entries = 0
+        assert (
+            sched._publish_ram_prefix_snapshot(
+                cache, slot, key=k2, toks=list(shared_512), target_len=512, stats=st
+            )
+            is False
+        )
+        assert tracker.depth == 0
+        # 1 pre-eval has_snapshot check + 1 continuous publish/rollback critical section
+        assert tracker.top_level_entries == 2
+        assert [name for name, _ in events] == ["insert", "insert", "attach_fail", "rollback"]
+        assert all(d >= 1 for _, d in events), f"Lock released between publish steps: {events}"
+        assert ptree.node_count == 0
+
+        # (b) Successful publish: single continuous critical section across insert + attach
+        events.clear()
+        tracker.top_level_entries = 0
+        monkeypatch.setattr(ptree, "attach_snapshot", _spy_attach_ok)
+        assert (
+            sched._publish_ram_prefix_snapshot(
+                cache, slot, key=k2, toks=list(shared_512), target_len=512, stats=st
+            )
+            is True
+        )
+        assert tracker.depth == 0
+        assert tracker.top_level_entries == 2
+        assert [name for name, _ in events] == ["insert", "insert", "attach_ok"]
+        assert all(d >= 1 for _, d in events), f"Lock released between publish steps: {events}"
+        assert ptree.has_snapshot(k2)
+
