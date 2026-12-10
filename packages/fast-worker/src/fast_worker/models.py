@@ -1509,6 +1509,7 @@ class NodeTelemetry:
     free_uma_gb: float | None = None
     swap_used_mib: float = 0.0
     swap_free_mib: float | None = None
+    swap_total_mib: float | None = None
     swap_delta_10s_mib: float = 0.0
     vm_pressure: str = "normal"
     thermal_state: str = "nominal"
@@ -1536,6 +1537,9 @@ class NodeTelemetry:
             "swap_used_mib": float(self.swap_used_mib),
             "swap_free_mib": (
                 float(self.swap_free_mib) if self.swap_free_mib is not None else None
+            ),
+            "swap_total_mib": (
+                float(self.swap_total_mib) if self.swap_total_mib is not None else None
             ),
             "swap_delta_10s_mib": float(self.swap_delta_10s_mib),
             "vm_pressure": self.vm_pressure,
@@ -1655,6 +1659,9 @@ class NodeTelemetry:
             swap_used_mib=swap_used_mib,
             swap_free_mib=_parse_float(
                 data.get("swap_free_mib"), "swap_free_mib", allow_none=True
+            ),
+            swap_total_mib=_parse_float(
+                data.get("swap_total_mib"), "swap_total_mib", allow_none=True
             ),
             swap_delta_10s_mib=swap_delta_10s_mib,
             vm_pressure=vm_pressure,

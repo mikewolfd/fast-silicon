@@ -327,6 +327,48 @@ def test_apply_worker_wired_limit_from_env_cpu(monkeypatch) -> None:
         env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(four_gib)}
     ) is None
 
+    # Fallback to mx.metal.set_wired_limit & mx.metal.device_info when top-level attrs absent,
+    # and respect mx.metal.is_available() when False or raising.
+    metal_applied: list[int] = []
+    fake_core_metal = types.ModuleType("mlx.core")
+    fake_metal = types.SimpleNamespace(
+        is_available=lambda: True,
+        set_wired_limit=lambda n: (metal_applied.append(int(n)), 0)[1],
+        device_info=lambda: {"max_recommended_working_set_size": 6 * 1024**3},
+    )
+    fake_core_metal.metal = fake_metal  # type: ignore[attr-defined]
+    fake_mlx.core = fake_core_metal  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_core_metal)
+
+    got_metal = wh.apply_worker_wired_limit_from_env(
+        env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(eight_gib)}
+    )
+    assert got_metal == 6 * 1024**3
+    assert metal_applied == [6 * 1024**3]
+
+    # When mx.metal.is_available() is False, return None without invoking set_wired_limit.
+    fake_metal.is_available = lambda: False
+    assert (
+        wh.apply_worker_wired_limit_from_env(
+            env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(four_gib)}
+        )
+        is None
+    )
+    assert len(metal_applied) == 1
+
+    # When mx.metal.is_available() raises, fail soft and return None.
+    def _boom_avail() -> bool:
+        raise RuntimeError("no metal")
+
+    fake_metal.is_available = _boom_avail
+    assert (
+        wh.apply_worker_wired_limit_from_env(
+            env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(four_gib)}
+        )
+        is None
+    )
+    assert len(metal_applied) == 1
+
 
 # ---------------------------------------------------------------------------
 # Part 2: Cross-package telemetry parity tests (fs-t1ut)

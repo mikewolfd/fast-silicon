@@ -318,7 +318,7 @@ class BoPFAgedSJFPolicy:
             return True, True, "vm_pressure_critical"
         if _thermal_rank(thermal_state) >= _THERMAL_ORDER["critical"]:
             return True, True, "thermal_critical"
-        if vm_pressure == "warn":
+        if vm_pressure in ("warn", "warning"):
             return True, False, "vm_pressure_warn"
         if _thermal_rank(thermal_state) >= _thermal_rank(cfg.thermal_backpressure_level):
             return True, False, f"thermal_backpressure({thermal_state})"
@@ -340,6 +340,18 @@ class BoPFAgedSJFPolicy:
                 True,
                 False,
                 f"uma_over_cap({uma_used_frac:.2f}>{cfg.max_uma_fraction:.2f})",
+            )
+        swap_disabled = tel.swap_total_mib is not None and float(tel.swap_total_mib) <= 0.0
+        if (
+            not swap_disabled
+            and tel.swap_free_mib is not None
+            and cfg.min_free_swap_mb > 0.0
+            and float(tel.swap_free_mib) + 1e-9 < float(cfg.min_free_swap_mb)
+        ):
+            return (
+                True,
+                False,
+                f"low_free_swap({float(tel.swap_free_mib):.1f}<{float(cfg.min_free_swap_mb):.1f})",
             )
         if swap_delta > cfg.swap_delta_halt_mib:
             return (
@@ -415,9 +427,12 @@ class BoPFAgedSJFPolicy:
             return AdmissionDecision(False, f"critical_pressure:{pressure_reason}")
         if pressured:
             is_swap_delta_only = pressure_reason.startswith("swap_delta(")
-            is_normal_gpu = job.workload_class in GPU_WORKLOAD_CLASSES and not is_strict
-            if is_swap_delta_only and is_normal_gpu:
-                # Normal non-strict GPU workloads are decoupled from transient 10s
+            is_non_strict_accel = (
+                job.workload_class in GPU_WORKLOAD_CLASSES
+                or job.workload_class in ANE_WORKLOAD_CLASSES
+            ) and not is_strict
+            if is_swap_delta_only and is_non_strict_accel:
+                # Normal non-strict GPU/ANE workloads are decoupled from transient 10s
                 # swap-delta spikes as long as VM pressure, thermal/CLTM, UMA
                 # headroom, and the free-swap floor remain healthy.
                 pass
@@ -460,9 +475,11 @@ class BoPFAgedSJFPolicy:
                 f"free_uma_below_floor({effective_free_uma:.1f}<{job.min_free_mem_gb:.1f})",
             )
 
+        swap_disabled = tel.swap_total_mib is not None and float(tel.swap_total_mib) <= 0.0
         swap_floor_mib = max(float(cfg.min_free_swap_mb), float(job.min_free_swap_mb))
         if (
-            tel.swap_free_mib is not None
+            not swap_disabled
+            and tel.swap_free_mib is not None
             and swap_floor_mib > 0.0
             and float(tel.swap_free_mib) + 1e-9 < swap_floor_mib
         ):
@@ -614,6 +631,11 @@ class BoPFAgedSJFPolicy:
         if job.workload_class in MEM_WORKLOAD_CLASSES:
             if active_mem:
                 return AdmissionDecision(False, "mem_heavy_slot_busy")
+            if active_gpu_decode_or_train and queue.coexec_cpu_during_gpu_decode == 0:
+                return AdmissionDecision(
+                    False,
+                    f"phasegate_mem_heavy_during_gpu_decode({len(active_mem)}/{queue.coexec_cpu_during_gpu_decode})",
+                )
             total_cores = (
                 node.caps.cpu_cores
                 if node.caps.cpu_cores > 0
@@ -645,19 +667,20 @@ class BoPFAgedSJFPolicy:
         aged_est = est_floor / (1.0 + waited / half_life)
 
         promotion_reason: str | None = None
-        if job.jumps_suffered >= effective_max_jumps:
+        if effective_max_jumps > 0 and job.jumps_suffered >= effective_max_jumps:
             promotion_reason = "max_jumps"
-        elif waited >= max_wait:
+        elif max_wait > 0.0 and waited >= max_wait:
             promotion_reason = "max_wait_sec"
 
         starvation_promoted = promotion_reason is not None
         raw_priority = int(job.priority)
         effective_priority = 0 if (starvation_promoted and raw_priority >= 1) else raw_priority
 
-        if starvation_promoted:
+        if starvation_promoted or effective_max_jumps == 0:
             # Effective priority band FIRST (starved priority >= 1 promotes to 0 so it
-            # beats newly arriving priority=0 jobs while still yielding to urgent priority < 0),
-            # then promoted FIFO by (enqueued_at, job_id).
+            # beats newly arriving priority=0 jobs while still yielding to urgent priority < 0;
+            # effective_max_jumps == 0 enforces strict intra-band FIFO without cross-priority
+            # promotion until actual starvation occurs), then FIFO by (enqueued_at, job_id).
             sort_key = (effective_priority, 0, float(job.enqueued_at), 0.0, job.job_id)
         else:
             # Priority band FIRST, then non-promoted hyperbolic aged_est, then FIFO tie-break.
@@ -780,8 +803,9 @@ class BoPFAgedSJFPolicy:
                 locality += 10.0
         breakdown["locality"] = round(locality, 4)
 
-        # 4. Tighter fit for CPU jobs: avoid heating up a quiet GPU/UMA Mac when a
-        # CPU-only (e.g. Linux) or smaller/already-active CPU node fits comfortably.
+        # 4. Tighter fit for CPU / MEM_HEAVY jobs: avoid heating up a quiet GPU/UMA Mac
+        # when a CPU-only (e.g. Linux) or smaller/already-active CPU node fits comfortably,
+        # and steer non-demotable MEM_HEAVY jobs away from active GPU nodes.
         fit_bonus = 0.0
         if job.workload_class in CPU_WORKLOAD_CLASSES and job.quiesce != QuiesceMode.STRICT:
             if caps.gpu_cores == 0:
@@ -791,6 +815,11 @@ class BoPFAgedSJFPolicy:
                 fit_bonus += 8.0 * fit_ratio
             if active_jobs and uma_headroom_frac >= 0.30 and cpu_headroom_frac >= 0.25:
                 fit_bonus += 4.0
+        elif job.workload_class in MEM_WORKLOAD_CLASSES and job.quiesce != QuiesceMode.STRICT:
+            if caps.gpu_cores == 0 and uma_headroom_frac >= 0.25:
+                fit_bonus += 10.0
+            if any(j.workload_class in GPU_WORKLOAD_CLASSES for j in active_jobs):
+                fit_bonus -= 15.0
         breakdown["fit"] = round(fit_bonus, 4)
 
         total = coolness + drfh_headroom + locality + fit_bonus
@@ -851,15 +880,16 @@ class BoPFAgedSJFPolicy:
         # Exact BoPF jump accounting:
         # Increment jumps_suffered ONLY for queued jobs in the SAME queue that:
         #   1) were enqueued strictly earlier than the claimed job,
-        #   2) have equal or lower urgency (other.priority >= winner.priority), AND
+        #   2) have equal or lower effective urgency
+        #      (other_score.effective_priority >= winner_score.effective_priority), AND
         #   3) were eligible for THIS claiming node's capabilities & current burden state
         #      (already guaranteed because `admissible` passed `can_node_admit`).
         jumped_job_ids = [
             other.job_id
-            for _, other in admissible[1:]
+            for other_score, other in admissible[1:]
             if other.queue == winner.queue
             and other.enqueued_at < winner.enqueued_at
-            and other.priority >= winner.priority
+            and other_score.effective_priority >= winner_score.effective_priority
         ]
 
         return SelectionResult(

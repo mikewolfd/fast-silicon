@@ -186,14 +186,24 @@ def apply_worker_wired_limit_from_env(*, env: Mapping[str, str] | None = None) -
     except Exception:
         return None
 
+    metal_mod = getattr(mx, "metal", None)
+    is_available = getattr(metal_mod, "is_available", None) if metal_mod is not None else None
+    if callable(is_available):
+        try:
+            if not is_available():
+                return None
+        except Exception:
+            return None
+
     set_wired = getattr(mx, "set_wired_limit", None)
+    if not callable(set_wired) and metal_mod is not None:
+        set_wired = getattr(metal_mod, "set_wired_limit", None)
     if not callable(set_wired):
         return None
 
     target = requested
     dev_info_fn = getattr(mx, "device_info", None)
     if not callable(dev_info_fn):
-        metal_mod = getattr(mx, "metal", None)
         dev_info_fn = getattr(metal_mod, "device_info", None) if metal_mod is not None else None
     if callable(dev_info_fn):
         try:

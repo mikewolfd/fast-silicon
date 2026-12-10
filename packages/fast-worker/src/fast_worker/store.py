@@ -345,26 +345,17 @@ class StateStore:
     def _init_database(self) -> None:
         with self._lock:
             conn = self._get_conn()
-            if not self._is_memory:
-                conn.execute("PRAGMA journal_mode=WAL;")
-            conn.executescript(_SCHEMA_SQL)
-
-            # Idempotent schema migration for pre-existing SQLite databases.
-            existing_cols = {
-                str(r["name"])
-                for r in conn.execute("PRAGMA table_info(jobs);").fetchall()
-            }
-            for col_name, col_ddl in (
-                ("dedupe_key", "TEXT"),
-                ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
-                ("last_output_at", "REAL"),
-                ("last_log_line", "TEXT"),
-            ):
-                if col_name not in existing_cols:
-                    conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_ddl};")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_jobs_dedupe_key ON jobs(dedupe_key);"
-            )
+            for attempt in range(12):
+                try:
+                    if not self._is_memory:
+                        conn.execute("PRAGMA journal_mode=WAL;")
+                    conn.executescript(_SCHEMA_SQL)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if _is_busy_error(exc) and attempt + 1 < 12:
+                        time.sleep(min(0.05, 0.004 * (attempt + 1)))
+                        continue
+                    raise
 
             now = time.time()
             defaults = [
@@ -402,7 +393,28 @@ class StateStore:
                     updated_at=now,
                 ),
             ]
+            # Idempotent schema migration + default queue seeding inside a single
+            # BEGIN IMMEDIATE transaction so concurrent openers never collide.
             with self._write_tx() as tx:
+                existing_cols = {
+                    str(r["name"])
+                    for r in tx.execute("PRAGMA table_info(jobs);").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("dedupe_key", "TEXT"),
+                    ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("last_output_at", "REAL"),
+                    ("last_log_line", "TEXT"),
+                ):
+                    if col_name not in existing_cols:
+                        try:
+                            tx.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_ddl};")
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
+                tx.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_jobs_dedupe_key ON jobs(dedupe_key);"
+                )
                 for q in defaults:
                     tx.execute(
                         """
@@ -852,7 +864,10 @@ class StateStore:
                 spec_d = json.loads(row["spec_json"])
             except (TypeError, ValueError):
                 continue
-            if str(spec_d.get("label", "")).strip() != target_label:
+            if not isinstance(spec_d, dict):
+                continue
+            raw_label = spec_d.get("label")
+            if not isinstance(raw_label, str) or raw_label.strip() != target_label:
                 continue
             started = row["started_at"]
             finished = row["finished_at"]
@@ -869,7 +884,10 @@ class StateStore:
                 if caps_raw:
                     try:
                         caps_d = json.loads(caps_raw)
-                        row_chip = str(caps_d.get("chip_family", "")).strip().lower()
+                        raw_chip = (
+                            caps_d.get("chip_family") if isinstance(caps_d, dict) else None
+                        )
+                        row_chip = raw_chip.strip().lower() if isinstance(raw_chip, str) else ""
                     except (TypeError, ValueError):
                         row_chip = ""
                     if row_chip == target_chip:
@@ -902,18 +920,23 @@ class StateStore:
         """
         if not isinstance(label, str) or not label.strip():
             return None
+        target_label = label.strip()
         rows = self._read_execute(
             """
             SELECT j.spec_json, j.started_at, j.finished_at, n.caps_json
             FROM jobs j
             LEFT JOIN nodes n ON n.node_id = j.node_id
-            WHERE j.state = ? AND j.started_at IS NOT NULL AND j.finished_at IS NOT NULL
+            WHERE j.state = ?
+              AND j.started_at IS NOT NULL
+              AND j.finished_at IS NOT NULL
+              AND json_extract(j.spec_json, '$.label') = ?
             ORDER BY j.finished_at DESC, j.job_id DESC
+            LIMIT 200
             """,
-            (str(JobState.SUCCEEDED),),
+            (str(JobState.SUCCEEDED), target_label),
         )
         return self._estimate_duration_from_rows(
-            rows, label, chip_family=chip_family, limit=limit
+            rows, target_label, chip_family=chip_family, limit=limit
         )
 
     def submit_job_with_dedupe(
@@ -1000,6 +1023,7 @@ class StateStore:
             spec_to_store.depends_on = unique_deps
 
             if spec_to_store.est_sec_auto and spec_to_store.label.strip():
+                target_label = spec_to_store.label.strip()
                 raw_chip = spec_to_store.require.get("chip_family")
                 if not isinstance(raw_chip, str):
                     raw_chip = spec_to_store.prefer.get("chip_family")
@@ -1009,20 +1033,29 @@ class StateStore:
                     SELECT j.spec_json, j.started_at, j.finished_at, n.caps_json
                     FROM jobs j
                     LEFT JOIN nodes n ON n.node_id = j.node_id
-                    WHERE j.state = ? AND j.started_at IS NOT NULL AND j.finished_at IS NOT NULL
+                    WHERE j.state = ?
+                      AND j.started_at IS NOT NULL
+                      AND j.finished_at IS NOT NULL
+                      AND json_extract(j.spec_json, '$.label') = ?
                     ORDER BY j.finished_at DESC, j.job_id DESC
+                    LIMIT 200
                     """,
-                    (str(JobState.SUCCEEDED),),
+                    (str(JobState.SUCCEEDED), target_label),
                 ).fetchall()
                 calibrated = self._estimate_duration_from_rows(
-                    hist_rows, spec_to_store.label, chip_family=chip_hint
+                    hist_rows, target_label, chip_family=chip_hint
                 )
                 if calibrated is not None:
-                    spec_to_store.est_sec = calibrated
-                    spec_to_store.max_wait_sec = max(
-                        spec_to_store.effective_max_wait_sec,
-                        3.0 * calibrated,
+                    orig_default_max_wait = max(
+                        1800.0, 3.0 * max(1.0, float(spec_to_store.est_sec))
                     )
+                    spec_to_store.est_sec = calibrated
+                    if (
+                        spec_to_store.max_wait_sec is None
+                        or abs(float(spec_to_store.max_wait_sec) - orig_default_max_wait)
+                        < 1e-9
+                    ):
+                        spec_to_store.max_wait_sec = max(1800.0, 3.0 * calibrated)
 
             tx.execute(
                 """
@@ -1330,7 +1363,7 @@ class StateStore:
             ):
                 return False
             next_out = parsed_out if parsed_out is not None else row["last_output_at"]
-            next_line = sanitized_line if sanitized_line is not None else row["last_log_line"]
+            next_line = sanitized_line if sanitized_line else row["last_log_line"]
             cur = tx.execute(
                 """
                 UPDATE jobs
@@ -1368,7 +1401,7 @@ class StateStore:
 
             new_expiry = ts + ttl_sec
             next_out = parsed_out if parsed_out is not None else job.last_output_at
-            next_line = sanitized_line if sanitized_line is not None else job.last_log_line
+            next_line = sanitized_line if sanitized_line else job.last_log_line
             tx.execute(
                 """
                 UPDATE jobs
@@ -2281,6 +2314,7 @@ class StateStore:
 
         ts = float(now if now is not None else time.time())
         cutoff = ts - age_sec
+        bundle_cutoff = min(cutoff, ts - 60.0)
         active_states = tuple(str(s) for s in ACTIVE_JOB_STATES)
         terminal_states = tuple(str(s) for s in TERMINAL_JOB_STATES)
         active_ph = ",".join("?" for _ in active_states)
@@ -2342,7 +2376,24 @@ class StateStore:
                     bid = _extract_bundle_id(r["spec_json"])
                     if bid is not None:
                         still_referenced.add(bid)
-                orphan_bundles = sorted(cand_bundles - still_referenced)
+                unreferenced = sorted(cand_bundles - still_referenced)
+                if unreferenced:
+                    b_ph = ",".join("?" for _ in unreferenced)
+                    b_rows = fetch(
+                        f"SELECT bundle_id, created_at FROM bundles WHERE bundle_id IN ({b_ph})",
+                        tuple(unreferenced),
+                    )
+                    bundle_created = {
+                        str(r["bundle_id"]): float(r["created_at"]) for r in b_rows
+                    }
+                    orphan_bundles = [
+                        bid
+                        for bid in unreferenced
+                        if (
+                            bid not in bundle_created
+                            or bundle_created[bid] < bundle_cutoff
+                        )
+                    ]
 
             return pruned_ids, orphan_bundles
 
@@ -2358,79 +2409,129 @@ class StateStore:
                         "DELETE FROM jobs WHERE job_id = ?",
                         [(jid,) for jid in pruned_job_ids],
                     )
-                if orphan_bundle_ids:
-                    tx.executemany(
-                        "DELETE FROM bundles WHERE bundle_id = ?",
-                        [(bid,) for bid in orphan_bundle_ids],
-                    )
 
         removed_files = 0
         freed_bytes = 0
-
-        if state_dir is not None and (pruned_job_ids or orphan_bundle_ids):
+        root_resolved: Path | None = None
+        if state_dir is not None:
             root_path = Path(state_dir)
             if root_path.exists():
                 root_resolved = root_path.resolve()
-                candidates: list[Path] = []
-                for jid in pruned_job_ids:
-                    if not _is_safe_path_segment(jid):
-                        continue
-                    candidates.append(root_resolved / "logs" / f"{jid}.log")
-                    candidates.append(root_resolved / "artifacts" / jid)
-                for bid in orphan_bundle_ids:
-                    if not _is_safe_path_segment(bid):
-                        continue
-                    candidates.append(root_resolved / "bundles" / f"{bid}.tar.gz")
-                    candidates.append(root_resolved / "bundles" / f"{bid}.tgz")
 
-                for target in candidates:
-                    if not target.exists() and not target.is_symlink():
-                        continue
-                    if not _is_safe_within(target, root_resolved):
-                        continue
+        if root_resolved is not None and pruned_job_ids:
+            job_candidates: list[Path] = []
+            for jid in pruned_job_ids:
+                if not _is_safe_path_segment(jid):
+                    continue
+                job_candidates.append(root_resolved / "logs" / f"{jid}.log")
+                job_candidates.append(root_resolved / "artifacts" / jid)
 
-                    if target.is_dir() and not target.is_symlink():
-                        dir_files = 0
-                        dir_bytes = 0
-                        for child in target.rglob("*"):
-                            if not _is_safe_within(child, root_resolved):
-                                continue
-                            if child.is_file() or child.is_symlink():
-                                dir_files += 1
-                                try:
-                                    if not child.is_symlink():
-                                        dir_bytes += child.stat().st_size
-                                except OSError:
-                                    pass
-                        if dry_run:
+            for target in job_candidates:
+                if not target.exists() and not target.is_symlink():
+                    continue
+                if not _is_safe_within(target, root_resolved):
+                    continue
+
+                if target.is_dir() and not target.is_symlink():
+                    dir_files = 0
+                    dir_bytes = 0
+                    for child in target.rglob("*"):
+                        if not _is_safe_within(child, root_resolved):
+                            continue
+                        if child.is_file() or child.is_symlink():
+                            dir_files += 1
+                            try:
+                                if not child.is_symlink():
+                                    dir_bytes += child.stat().st_size
+                            except OSError:
+                                pass
+                    if dry_run:
+                        removed_files += dir_files
+                        freed_bytes += dir_bytes
+                    else:
+                        try:
+                            import shutil
+
+                            shutil.rmtree(target)
                             removed_files += dir_files
                             freed_bytes += dir_bytes
-                        else:
-                            try:
-                                import shutil
-
-                                shutil.rmtree(target)
-                                removed_files += dir_files
-                                freed_bytes += dir_bytes
-                            except OSError:
-                                pass
-                    else:
-                        file_bytes = 0
-                        try:
-                            if not target.is_symlink():
-                                file_bytes = target.stat().st_size
                         except OSError:
                             pass
-                        if dry_run:
+                else:
+                    file_bytes = 0
+                    try:
+                        if not target.is_symlink():
+                            file_bytes = target.stat().st_size
+                    except OSError:
+                        pass
+                    if dry_run:
+                        removed_files += 1
+                        freed_bytes += file_bytes
+                    else:
+                        try:
+                            target.unlink(missing_ok=True)
                             removed_files += 1
                             freed_bytes += file_bytes
-                        else:
+                        except OSError:
+                            pass
+
+        # Prune orphan bundles atomically under _write_tx() so concurrent
+        # POST /v1/bundles + POST /v1/jobs can never lose an in-flight tarball.
+        if orphan_bundle_ids:
+            if dry_run:
+                if root_resolved is not None:
+                    for bid in orphan_bundle_ids:
+                        if not _is_safe_path_segment(bid):
+                            continue
+                        for target in (
+                            root_resolved / "bundles" / f"{bid}.tar.gz",
+                            root_resolved / "bundles" / f"{bid}.tgz",
+                        ):
+                            if not target.exists() and not target.is_symlink():
+                                continue
+                            if not _is_safe_within(target, root_resolved):
+                                continue
+                            file_bytes = 0
                             try:
-                                target.unlink(missing_ok=True)
-                                removed_files += 1
-                                freed_bytes += file_bytes
+                                if not target.is_symlink():
+                                    file_bytes = target.stat().st_size
                             except OSError:
                                 pass
+                            removed_files += 1
+                            freed_bytes += file_bytes
+            else:
+                for bid in orphan_bundle_ids:
+                    with self._write_tx() as tx:
+                        if self._is_bundle_active_locked(tx, bid):
+                            continue
+                        b_row = tx.execute(
+                            "SELECT created_at FROM bundles WHERE bundle_id = ?",
+                            (bid,),
+                        ).fetchone()
+                        if b_row is not None and float(b_row["created_at"]) >= bundle_cutoff:
+                            continue
+                        if root_resolved is not None and _is_safe_path_segment(bid):
+                            for target in (
+                                root_resolved / "bundles" / f"{bid}.tar.gz",
+                                root_resolved / "bundles" / f"{bid}.tgz",
+                            ):
+                                if not target.exists() and not target.is_symlink():
+                                    continue
+                                if not _is_safe_within(target, root_resolved):
+                                    continue
+                                file_bytes = 0
+                                try:
+                                    if not target.is_symlink():
+                                        file_bytes = target.stat().st_size
+                                except OSError:
+                                    pass
+                                try:
+                                    target.unlink(missing_ok=True)
+                                    removed_files += 1
+                                    freed_bytes += file_bytes
+                                except OSError:
+                                    pass
+                        tx.execute("DELETE FROM bundles WHERE bundle_id = ?", (bid,))
 
         return {
             "dry_run": dry_run,

@@ -57,6 +57,7 @@ GPU_LOCK_HELD_PATH_ENV = "FAST_SILICON_GPU_LOCK_HELD_PATH"
 GPU_LOCK_HELD_ENV = "FAST_SILICON_GPU_LOCK_HELD"
 FAST_WORKER_DELEGATE_ENV = "FAST_WORKER_DELEGATE"
 _DELEGATE_OPT_OUT_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+_DELEGATE_FORCE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _M4_LOCK_HELD_ENV = "M4_GPU_LOCK_HELD"
 _SIGNAL_WAIT_TIMEOUT_SEC = 15.0
 _SIGNAL_KILL_TIMEOUT_SEC = 5.0
@@ -73,7 +74,7 @@ def _is_lock_inherited(
     if held_path and os.path.realpath(held_path) == resolved:
         return True
     if (
-        source.get(_M4_LOCK_HELD_ENV) == "1"
+        (source.get(_M4_LOCK_HELD_ENV) == "1" or source.get(GPU_LOCK_HELD_ENV) == "1")
         and resolved == os.path.realpath(DEFAULT_LOCK_PATH)
     ):
         return True
@@ -166,7 +167,7 @@ class QueueTicket:
         if max_wait_sec is None:
             return False
         threshold = float(max_wait_sec)
-        if not math.isfinite(threshold) or threshold < 0.0:
+        if not math.isfinite(threshold) or threshold <= 0.0:
             return False
         waited = max(0.0, float(now) - float(self.enqueued_at))
         return waited >= threshold
@@ -435,9 +436,15 @@ def gpu_queue_lock(
                 flush=True,
             )
         prev_held_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV)
+        prev_held = os.environ.get(GPU_LOCK_HELD_ENV)
         prev_m4_held = os.environ.get(_M4_LOCK_HELD_ENV)
-        os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
-        if is_m4_default:
+        existing_held_path = prev_held_path.strip() if prev_held_path else ""
+        if not existing_held_path:
+            os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
+        os.environ[GPU_LOCK_HELD_ENV] = "1"
+        if is_m4_default and (
+            not existing_held_path or os.path.realpath(existing_held_path) == resolved_lock
+        ):
             os.environ[_M4_LOCK_HELD_ENV] = "1"
         try:
             yield inherited_ticket
@@ -446,11 +453,14 @@ def gpu_queue_lock(
                 os.environ.pop(GPU_LOCK_HELD_PATH_ENV, None)
             else:
                 os.environ[GPU_LOCK_HELD_PATH_ENV] = prev_held_path
-            if is_m4_default:
-                if prev_m4_held is None:
-                    os.environ.pop(_M4_LOCK_HELD_ENV, None)
-                else:
-                    os.environ[_M4_LOCK_HELD_ENV] = prev_m4_held
+            if prev_held is None:
+                os.environ.pop(GPU_LOCK_HELD_ENV, None)
+            else:
+                os.environ[GPU_LOCK_HELD_ENV] = prev_held
+            if prev_m4_held is None:
+                os.environ.pop(_M4_LOCK_HELD_ENV, None)
+            else:
+                os.environ[_M4_LOCK_HELD_ENV] = prev_m4_held
         return
 
     qdir = queue_dir_for_lock(lock_path, queue_root)
@@ -552,9 +562,16 @@ def gpu_queue_lock(
             time.sleep(max(0.02, float(poll_sec)))
 
         prev_held_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV)
+        prev_held = os.environ.get(GPU_LOCK_HELD_ENV)
         prev_m4_held = os.environ.get(_M4_LOCK_HELD_ENV)
-        os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
-        if is_m4_default:
+        existing_held_path = prev_held_path.strip() if prev_held_path else ""
+        if not (prev_held == "1" and existing_held_path):
+            os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
+        os.environ[GPU_LOCK_HELD_ENV] = "1"
+        if is_m4_default and (
+            not (prev_held == "1" and existing_held_path)
+            or os.path.realpath(existing_held_path) == resolved_lock
+        ):
             os.environ[_M4_LOCK_HELD_ENV] = "1"
         try:
             yield ticket
@@ -563,11 +580,14 @@ def gpu_queue_lock(
                 os.environ.pop(GPU_LOCK_HELD_PATH_ENV, None)
             else:
                 os.environ[GPU_LOCK_HELD_PATH_ENV] = prev_held_path
-            if is_m4_default:
-                if prev_m4_held is None:
-                    os.environ.pop(_M4_LOCK_HELD_ENV, None)
-                else:
-                    os.environ[_M4_LOCK_HELD_ENV] = prev_m4_held
+            if prev_held is None:
+                os.environ.pop(GPU_LOCK_HELD_ENV, None)
+            else:
+                os.environ[GPU_LOCK_HELD_ENV] = prev_held
+            if prev_m4_held is None:
+                os.environ.pop(_M4_LOCK_HELD_ENV, None)
+            else:
+                os.environ[_M4_LOCK_HELD_ENV] = prev_m4_held
     finally:
         # Remove our ticket BEFORE releasing gpu_fd so the next shortest waiter
         # immediately sees running==[] when waking up.
@@ -722,6 +742,8 @@ def _run_subcommand(args: argparse.Namespace) -> int:
     prev_term = signal.signal(signal.SIGTERM, _on_sig)
     resolved_lock = os.path.realpath(str(args.lock_path))
     is_m4_default = resolved_lock == os.path.realpath(DEFAULT_LOCK_PATH)
+    raw_max_wait = getattr(args, "max_wait_sec", None)
+    effective_max_wait = DEFAULT_MAX_WAIT_SEC if raw_max_wait is None else raw_max_wait
     try:
         with gpu_queue_lock(
             est_sec=args.est_sec,
@@ -732,15 +754,21 @@ def _run_subcommand(args: argparse.Namespace) -> int:
             queue_root=args.queue_root,
             aging_rate=args.aging_rate,
             half_life_sec=getattr(args, "half_life_sec", None),
-            max_wait_sec=getattr(args, "max_wait_sec", DEFAULT_MAX_WAIT_SEC),
+            max_wait_sec=effective_max_wait,
             poll_sec=args.poll_sec,
             verbose=not args.quiet,
         ):
             child: subprocess.Popen[bytes] | None = None
             try:
                 child_env = dict(os.environ)
-                child_env[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
-                if is_m4_default:
+                child_env[GPU_LOCK_HELD_ENV] = "1"
+                existing_held_path = child_env.get(GPU_LOCK_HELD_PATH_ENV, "").strip()
+                if not existing_held_path:
+                    child_env[GPU_LOCK_HELD_PATH_ENV] = resolved_lock
+                if is_m4_default and (
+                    not existing_held_path
+                    or os.path.realpath(existing_held_path) == resolved_lock
+                ):
                     child_env[_M4_LOCK_HELD_ENV] = "1"
                 child = subprocess.Popen(cmd, env=child_env)
                 return int(child.wait())
@@ -783,6 +811,15 @@ def _delegate_enabled(env: Mapping[str, str] | None = None) -> bool:
     if not val:
         return True
     return val not in _DELEGATE_OPT_OUT_VALUES
+
+
+def _delegate_explicitly_forced(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``FAST_WORKER_DELEGATE`` was explicitly forced on."""
+    source = os.environ if env is None else env
+    raw = source.get(FAST_WORKER_DELEGATE_ENV)
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in _DELEGATE_FORCE_VALUES
 
 
 def _should_delegate_to_fast_worker(
@@ -847,6 +884,21 @@ def _maybe_delegate_to_fast_worker(ns: argparse.Namespace) -> int | None:
         return None
 
     if ns.subcommand == "status":
+        if not _delegate_explicitly_forced():
+            try:
+                from fast_worker.client import connect_or_autostart
+                from fast_worker.protocol import FastWorkerError
+            except ImportError:
+                return None
+            try:
+                client = connect_or_autostart(auto_start=False)
+                if client is None:
+                    return None
+                health_fn = getattr(client, "health", None)
+                if callable(health_fn):
+                    health_fn()
+            except (FastWorkerError, OSError):
+                return None
         fw_argv = ["status"]
         if getattr(ns, "json", False):
             fw_argv.append("--json")
@@ -859,6 +911,34 @@ def _maybe_delegate_to_fast_worker(ns: argparse.Namespace) -> int | None:
         print("Error: missing command after '--'", file=sys.stderr)
         return 2
 
+    explicit_url = os.environ.get("FAST_WORKER_URL", "").strip()
+    if not explicit_url:
+        try:
+            from fast_worker.client import connect_or_autostart
+            from fast_worker.protocol import FastWorkerError
+        except ImportError:
+            if not getattr(ns, "quiet", False):
+                print(
+                    "[gpu-queue] fast-worker delegation active but fast_worker.client is unavailable; "
+                    "falling back to standalone fast-gpu-queue.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return None
+        try:
+            client = connect_or_autostart(auto_start=True)
+            if client is None:
+                raise OSError("local fast-worker coordinator did not start")
+        except (FastWorkerError, OSError) as exc:
+            if not getattr(ns, "quiet", False):
+                print(
+                    f"[gpu-queue] fast-worker coordinator unavailable ({exc}); "
+                    "falling back to standalone fast-gpu-queue.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return None
+
     fw_argv = [
         "run",
         "--profile",
@@ -867,9 +947,13 @@ def _maybe_delegate_to_fast_worker(ns: argparse.Namespace) -> int | None:
         str(ns.est_sec),
         "--priority",
         str(ns.priority),
+        "--env",
+        f"{FAST_WORKER_DELEGATE_ENV}=0",
     ]
+    if getattr(ns, "max_wait_sec", None) is not None:
+        fw_argv.extend(["--max-wait-sec", str(ns.max_wait_sec)])
     if ns.label:
-        fw_argv.extend(["--label", str(ns.label)])
+        fw_argv.append(f"--label={ns.label}")
     if ns.quiet:
         fw_argv.append("--quiet")
     fw_argv.append("--")
@@ -892,7 +976,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--queue-root", type=str, default=DEFAULT_QUEUE_ROOT)
     p_run.add_argument("--aging-rate", type=float, default=DEFAULT_AGING_RATE)
     p_run.add_argument("--half-life-sec", type=float, default=None)
-    p_run.add_argument("--max-wait-sec", type=float, default=DEFAULT_MAX_WAIT_SEC)
+    p_run.add_argument("--max-wait-sec", type=float, default=None)
     p_run.add_argument("--poll-sec", type=float, default=DEFAULT_POLL_SEC)
     p_run.add_argument("--quiet", action="store_true", default=False)
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to run (prefix with --).")

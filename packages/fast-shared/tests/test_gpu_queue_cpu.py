@@ -868,15 +868,31 @@ def test_fast_worker_delegate_enabled_by_default_when_unset_cpu(
 
     try:
         import fast_worker.cli as fw_cli_mod
+        import fast_worker.client as fw_client_mod
 
         monkeypatch.setattr(fw_cli_mod, "main", _fake_fw_main)
+        monkeypatch.setattr(
+            fw_client_mod,
+            "connect_or_autostart",
+            lambda **kwargs: types.SimpleNamespace(health=lambda: {"status": "ok"}),
+        )
     except ImportError:
         fake_pkg = types.ModuleType("fast_worker")
         fake_cli = types.ModuleType("fast_worker.cli")
+        fake_client = types.ModuleType("fast_worker.client")
+        fake_proto = types.ModuleType("fast_worker.protocol")
         fake_cli.main = _fake_fw_main  # type: ignore[attr-defined]
+        fake_client.connect_or_autostart = lambda **kwargs: types.SimpleNamespace(  # type: ignore[attr-defined]
+            health=lambda: {"status": "ok"}
+        )
+        fake_proto.FastWorkerError = Exception  # type: ignore[attr-defined]
         fake_pkg.cli = fake_cli  # type: ignore[attr-defined]
+        fake_pkg.client = fake_client  # type: ignore[attr-defined]
+        fake_pkg.protocol = fake_proto  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "fast_worker", fake_pkg)
         monkeypatch.setitem(sys.modules, "fast_worker.cli", fake_cli)
+        monkeypatch.setitem(sys.modules, "fast_worker.client", fake_client)
+        monkeypatch.setitem(sys.modules, "fast_worker.protocol", fake_proto)
 
     default_lock = tmp_path / "default_m4.lock"
     monkeypatch.setattr(gq_mod, "DEFAULT_LOCK_PATH", str(default_lock))
@@ -911,8 +927,9 @@ def test_fast_worker_delegate_enabled_by_default_when_unset_cpu(
         "30.0",
         "--priority",
         "0",
-        "--label",
-        "default_on",
+        "--env",
+        "FAST_WORKER_DELEGATE=0",
+        "--label=default_on",
         "--quiet",
         "--",
         "echo",
@@ -938,15 +955,31 @@ def test_fast_worker_delegate_run_and_status_translates_args_cpu(
 
     try:
         import fast_worker.cli as fw_cli_mod
+        import fast_worker.client as fw_client_mod
 
         monkeypatch.setattr(fw_cli_mod, "main", _fake_fw_main)
+        monkeypatch.setattr(
+            fw_client_mod,
+            "connect_or_autostart",
+            lambda **kwargs: types.SimpleNamespace(health=lambda: {"status": "ok"}),
+        )
     except ImportError:
         fake_pkg = types.ModuleType("fast_worker")
         fake_cli = types.ModuleType("fast_worker.cli")
+        fake_client = types.ModuleType("fast_worker.client")
+        fake_proto = types.ModuleType("fast_worker.protocol")
         fake_cli.main = _fake_fw_main  # type: ignore[attr-defined]
+        fake_client.connect_or_autostart = lambda **kwargs: types.SimpleNamespace(  # type: ignore[attr-defined]
+            health=lambda: {"status": "ok"}
+        )
+        fake_proto.FastWorkerError = Exception  # type: ignore[attr-defined]
         fake_pkg.cli = fake_cli  # type: ignore[attr-defined]
+        fake_pkg.client = fake_client  # type: ignore[attr-defined]
+        fake_pkg.protocol = fake_proto  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "fast_worker", fake_pkg)
         monkeypatch.setitem(sys.modules, "fast_worker.cli", fake_cli)
+        monkeypatch.setitem(sys.modules, "fast_worker.client", fake_client)
+        monkeypatch.setitem(sys.modules, "fast_worker.protocol", fake_proto)
 
     monkeypatch.setenv("FAST_WORKER_DELEGATE", "1")
     monkeypatch.setenv("FAST_WORKER_STATE_DIR", str(tmp_path / "fw_state"))
@@ -961,8 +994,9 @@ def test_fast_worker_delegate_run_and_status_translates_args_cpu(
             "42",
             "--priority",
             "-1",
-            "--label",
-            "smoke",
+            "--max-wait-sec",
+            "450",
+            "--label=-smoke",
             "--lock-path",
             str(tmp_path / "custom.lock"),
             "--quiet",
@@ -980,8 +1014,11 @@ def test_fast_worker_delegate_run_and_status_translates_args_cpu(
         "42.0",
         "--priority",
         "-1",
-        "--label",
-        "smoke",
+        "--env",
+        "FAST_WORKER_DELEGATE=0",
+        "--max-wait-sec",
+        "450.0",
+        "--label=-smoke",
         "--quiet",
         "--",
         "echo",
@@ -1146,3 +1183,214 @@ def test_fast_worker_delegate_falls_back_cleanly_when_fast_worker_missing_cpu(
     assert marker.read_text(encoding="utf-8") == "LOCAL_FALLBACK_OK"
     err_out = capsys.readouterr().err
     assert err_out.count("fast_worker is not installed") == 1
+
+
+def test_max_wait_sec_zero_disables_starvation_promotion_cpu() -> None:
+    """max_wait_sec <= 0.0 must disable cross-priority promotion instead of instant promotion at waited==0."""
+    now = 1000.0
+    bg_ticket = QueueTicket(
+        ticket_id="bg",
+        pid=701,
+        est_sec=5.0,
+        enqueued_at=now,
+        priority=10,
+        label="bg_p10",
+        cmd="",
+        state="queued",
+    )
+    normal_ticket = QueueTicket(
+        ticket_id="norm",
+        pid=702,
+        est_sec=600.0,
+        enqueued_at=now,
+        priority=0,
+        label="norm_p0",
+        cmd="",
+        state="queued",
+    )
+    for disabled_val in (0.0, -10.0):
+        assert bg_ticket.is_starvation_promoted(now, max_wait_sec=disabled_val) is False
+        assert bg_ticket.effective_priority(now, max_wait_sec=disabled_val) == 10
+        ordered = sorted(
+            [bg_ticket, normal_ticket],
+            key=lambda t: t.sort_key(now, max_wait_sec=disabled_val),
+        )
+        assert [t.label for t in ordered] == ["norm_p0", "bg_p10"]
+
+
+def test_m5_nested_lock_preserves_held_path_and_exports_generic_flag_cpu(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Nested default-lock calls under an M5 ancestor lock inherit cleanly without clobbering HELD_PATH."""
+    import fast_shared.gpu_queue as gq_mod
+
+    m4_default = tmp_path / "m4_gpu_validation.lock"
+    m5_lock = tmp_path / "m5_gpu_validation.lock"
+    qroot = tmp_path / "m5_nested_q"
+    monkeypatch.setattr(gq_mod, "DEFAULT_LOCK_PATH", str(m4_default))
+    monkeypatch.delenv("FAST_WORKER_DELEGATE", raising=False)
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+
+    # 1. Standalone acquisition exports FAST_SILICON_GPU_LOCK_HELD="1" and restores cleanly on exit.
+    with gpu_queue_lock(est_sec=5.0, label="m5_outer", lock_path=m5_lock, queue_root=qroot) as tk:
+        assert tk.state == "running"
+        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+        assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") == os.path.realpath(str(m5_lock))
+        assert os.environ.get("M4_GPU_LOCK_HELD") is None
+
+        # Even if another fd holds m4_default right now, nested default-lock call inherits and NEVER blocks
+        # or clobbers FAST_SILICON_GPU_LOCK_HELD_PATH!
+        busy_m4_fd = os.open(str(m4_default), os.O_CREAT | os.O_RDWR, 0o666)
+        fcntl.flock(busy_m4_fd, fcntl.LOCK_EX)
+        try:
+            with gpu_queue_lock(
+                est_sec=5.0, label="inner_default", lock_path=m4_default, queue_root=qroot
+            ) as inner_tk:
+                assert inner_tk.state == "inherited"
+                assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+                assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") == os.path.realpath(
+                    str(m5_lock)
+                )
+                assert os.environ.get("M4_GPU_LOCK_HELD") is None
+
+            # Also verify _run_subcommand preserves FAST_SILICON_GPU_LOCK_HELD_PATH for child processes!
+            out_json = tmp_path / "child_env.json"
+            rc = gq_mod.main(
+                [
+                    "run",
+                    "--est-sec",
+                    "5",
+                    "--lock-path",
+                    str(m4_default),
+                    "--queue-root",
+                    str(qroot),
+                    "--quiet",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    (
+                        "import json, os; from pathlib import Path; "
+                        f"Path({str(out_json)!r}).write_text(json.dumps({{"
+                        "'held': os.environ.get('FAST_SILICON_GPU_LOCK_HELD'), "
+                        "'held_path': os.environ.get('FAST_SILICON_GPU_LOCK_HELD_PATH'), "
+                        "'m4_held': os.environ.get('M4_GPU_LOCK_HELD')"
+                        "}), encoding='utf-8')"
+                    ),
+                ]
+            )
+            assert rc == 0
+            child_snap = json.loads(out_json.read_text(encoding="utf-8"))
+            assert child_snap["held"] == "1"
+            assert child_snap["held_path"] == os.path.realpath(str(m5_lock))
+            assert child_snap["m4_held"] is None
+        finally:
+            fcntl.flock(busy_m4_fd, fcntl.LOCK_UN)
+            os.close(busy_m4_fd)
+
+    # Environment restored cleanly after outer lock exits.
+    assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") is None
+    assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") is None
+    assert os.environ.get("M4_GPU_LOCK_HELD") is None
+
+
+def test_fast_worker_delegate_startup_failure_and_status_fallback_cpu(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """run falls back to standalone queue on daemon startup error; implicit status falls back when daemon absent."""
+    import fast_shared.gpu_queue as gq_mod
+    import fast_worker.cli as fw_cli_mod
+    import fast_worker.client as fw_client_mod
+
+    default_lock = tmp_path / "fallback_m4.lock"
+    qroot = tmp_path / "fallback_q"
+    monkeypatch.setattr(gq_mod, "DEFAULT_LOCK_PATH", str(default_lock))
+    monkeypatch.delenv("FAST_WORKER_DELEGATE", raising=False)
+    monkeypatch.delenv("FAST_WORKER_URL", raising=False)
+    monkeypatch.delenv("FAST_WORKER_STATE_DIR", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+
+    fw_calls: list[list[str]] = []
+    monkeypatch.setattr(fw_cli_mod, "main", lambda argv=None: (fw_calls.append(list(argv or ())), 99)[1])
+
+    # 1. Daemon startup error (CoordinatorStartupError / ClientConfigError / OSError) falls back to standalone run!
+    for exc_factory in (
+        lambda: fw_client_mod.CoordinatorStartupError("socket bind failed"),
+        lambda: fw_client_mod.CoordinatorUnreachableError("connection refused"),
+        lambda: fw_client_mod.ClientConfigError("bad token"),
+        lambda: OSError("permission denied"),
+    ):
+        def _boom(**_kwargs):
+            raise exc_factory()
+
+        monkeypatch.setattr(fw_client_mod, "connect_or_autostart", _boom)
+        marker = tmp_path / f"fb_{len(fw_calls)}_{time.time_ns()}.txt"
+        rc = gq_mod.main(
+            [
+                "run",
+                "--est-sec",
+                "5",
+                "--lock-path",
+                str(default_lock),
+                "--queue-root",
+                str(qroot),
+                "--",
+                sys.executable,
+                "-c",
+                f"from pathlib import Path; Path({str(marker)!r}).write_text('FALLBACK_OK', encoding='utf-8')",
+            ]
+        )
+        assert rc == 0
+        assert marker.read_text(encoding="utf-8") == "FALLBACK_OK"
+        assert fw_calls == []
+        err_text = capsys.readouterr().err
+        assert err_text.count("falling back to standalone fast-gpu-queue") == 1
+
+    # 2. Implicit status (FAST_WORKER_DELEGATE unset) falls back to standalone status when daemon is NOT running.
+    monkeypatch.setattr(fw_client_mod, "connect_or_autostart", lambda **kwargs: None)
+    capsys.readouterr()
+    rc_stat = gq_mod.main(
+        [
+            "status",
+            "--lock-path",
+            str(default_lock),
+            "--queue-root",
+            str(qroot),
+            "--json",
+        ]
+    )
+    assert rc_stat == 0
+    assert fw_calls == []
+    parsed_stat = json.loads(capsys.readouterr().out)
+    assert parsed_stat["lock_path"] == str(default_lock)
+    assert parsed_stat["running"] == []
+
+    # 3. Implicit status ALSO falls back if client.health() raises CoordinatorUnreachableError.
+    class _UnhealthyClient:
+        def health(self):
+            raise fw_client_mod.CoordinatorUnreachableError("stale socket")
+
+    monkeypatch.setattr(fw_client_mod, "connect_or_autostart", lambda **kwargs: _UnhealthyClient())
+    rc_stat2 = gq_mod.main(
+        [
+            "status",
+            "--lock-path",
+            str(default_lock),
+            "--queue-root",
+            str(qroot),
+            "--json",
+        ]
+    )
+    assert rc_stat2 == 0
+    assert fw_calls == []
+    assert json.loads(capsys.readouterr().out)["lock_path"] == str(default_lock)
+
+    # 4. Explicit FAST_WORKER_DELEGATE=1 delegates status directly to fw_main even when daemon absent.
+    monkeypatch.setenv("FAST_WORKER_DELEGATE", "1")
+    monkeypatch.setattr(fw_client_mod, "connect_or_autostart", lambda **kwargs: None)
+    rc_forced = gq_mod.main(["status", "--lock-path", str(default_lock), "--json"])
+    assert rc_forced == 99
+    assert fw_calls == [["status", "--json"]]
