@@ -64,6 +64,7 @@ __all__ = [
     "compute_lora_delta_rms",
     "compute_module_nullspace_projector",
     "extract_teacher_topk_logits",
+    "load_playbook_runtime_gate",
     "project_lora_a_nullspace",
     "resolve_kv_shared_layer_range",
     "verify_nullspace_leak",
@@ -1654,7 +1655,7 @@ def load_playbook_runtime_gate(
     cfg = PlaybookCompileConfig(
         playbook_id=eff_id,
         rank=int(meta.get("rank", 16)),
-        scale=float(meta.get("scale", 2.0)),
+        scale=float(meta.get("scale", 1.0)),
         target_keys=tuple(meta.get("target_keys") or DEFAULT_KV_SHARED_TARGET_KEYS),
         layers_only_kv_shared=bool(meta.get("layers_only_kv_shared", True)),
         max_delta_rms_ratio=float(meta.get("max_delta_rms_ratio", 0.15)),

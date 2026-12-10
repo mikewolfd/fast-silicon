@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -13,6 +15,7 @@ from fast_decision_models.calibration import (
     CalibrationProfile,
     apply_multiclass_temperature,
     apply_two_level_temperature,
+    fit_calibrated_profile,
     fit_multiclass_temperature,
     fit_soft_multiclass_temperature,
     fit_two_level_temperature,
@@ -356,3 +359,194 @@ def test_kev_backend_per_type_temperature_parity_and_zero_rank_flips_cpu() -> No
     # Unknown branch type falls back cleanly to native_temperature
     assert stub_typed.resolve_branch_temperature("custom_unknown") == pytest.approx(2.3511)
     assert stub_typed.resolve_branch_temperature(None) == pytest.approx(2.3511)
+
+
+def test_fit_calibrated_profile_two_level_wiring_and_legacy_compat() -> None:
+    """Verify fit_calibrated_profile populates CalibrationProfile.type_temperatures while preserving legacy callers."""
+    rng = np.random.default_rng(2026)
+
+    # 1. Legacy rectangular hard-label call stays identical (type_temperatures=None)
+    z_rect = rng.standard_normal((120, 4)) * 2.0
+    p_rect = _softmax_rows(z_rect, 1.0)
+    y_rect = np.asarray([int(rng.choice(4, p=_softmax_rows(z_rect[i : i + 1], 2.4)[0])) for i in range(120)])
+    prof_legacy = fit_calibrated_profile(
+        "kev-0.8b",
+        "legacy_task",
+        method="temperature",
+        values=p_rect,
+        labels=y_rect,
+        from_probs=True,
+    )
+    assert prof_legacy.type_temperatures is None
+    assert math.isclose(
+        prof_legacy.temperature,
+        fit_multiclass_temperature(p_rect, y_rect, from_probs=True),
+        rel_tol=1e-12,
+        abs_tol=1e-12,
+    )
+
+    # 2. Two-level ragged logit_vectors + soft_targets + hard_labels + qtypes populates type_temperatures
+    specs = [("noul", 2, 3.4, 80), ("choice", 5, 0.70, 80), ("score", 4, 5.5, 80)]
+    logits_all: list[np.ndarray] = []
+    soft_all: list[np.ndarray] = []
+    hard_all: list[int] = []
+    qtypes_all: list[str] = []
+    for qt, k, true_t, cnt in specs:
+        zm = rng.standard_normal((cnt, k)) * 2.1
+        ps = _softmax_rows(zm, true_t)
+        for i in range(cnt):
+            logits_all.append(zm[i])
+            soft_all.append(ps[i])
+            hard_all.append(int(rng.choice(k, p=ps[i])))
+            qtypes_all.append(qt)
+
+    prof_2l = fit_calibrated_profile(
+        "kev-0.8b",
+        "multi_type",
+        method="temperature",
+        logit_vectors=logits_all,
+        soft_targets=soft_all,
+        hard_labels=hard_all,
+        qtypes=qtypes_all,
+        soft_weight=0.5,
+    )
+    t_head_ref, _t_mults_ref, t_eff_ref = fit_two_level_temperature(
+        logits_all,
+        soft_all,
+        qtypes_all,
+        from_probs=False,
+        hard_labels=hard_all,
+        soft_weight=0.5,
+    )
+    assert math.isclose(prof_2l.temperature, t_head_ref, rel_tol=1e-12, abs_tol=1e-12)
+    assert prof_2l.type_temperatures is not None
+    assert set(prof_2l.type_temperatures.keys()) == {"noul", "choice", "score"}
+    for qt, val in t_eff_ref.items():
+        assert math.isclose(prof_2l.type_temperatures[qt], val, rel_tol=1e-12, abs_tol=1e-12)
+        assert math.isclose(prof_2l.resolve_type_temperature(qt), val, rel_tol=1e-12, abs_tol=1e-12)
+    assert prof_2l.type_temperatures["choice"] < prof_2l.temperature < prof_2l.type_temperatures["noul"]
+
+    # Pure soft targets (no hard_labels) recover exact true temperatures
+    prof_soft = fit_calibrated_profile(
+        "kev-0.8b",
+        "multi_type_soft",
+        method="temperature",
+        logit_vectors=logits_all,
+        soft_targets=soft_all,
+        qtypes=qtypes_all,
+        soft_weight=1.0,
+    )
+    assert prof_soft.type_temperatures is not None
+    assert abs(prof_soft.type_temperatures["noul"] - 3.4) < 0.05
+    assert abs(prof_soft.type_temperatures["score"] - 5.5) < 0.15
+
+    # Validation: passing both values and logit_vectors, or qtypes with platt, raises ValueError
+    with pytest.raises(ValueError, match="not both"):
+        fit_calibrated_profile(
+            "kev", "t", method="temperature", values=p_rect, logit_vectors=z_rect, labels=y_rect
+        )
+    with pytest.raises(ValueError, match="method='temperature'"):
+        fit_calibrated_profile(
+            "kev", "t", method="platt", values=np.array([0.2, 0.8]), labels=np.array([0, 1]), qtypes=["noul", "noul"]
+        )
+
+
+def test_cli_refit_backend_kev_roundtrip_cpu(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify `decision-models refit --backend kev` fits two-level CalibrationProfile JSON end-to-end on CPU."""
+    from fast_decision_models import cli as dm_cli
+
+    rng = np.random.default_rng(77)
+    specs = [("noul", 2, 3.1, 40), ("choice", 5, 0.75, 40), ("score", 4, 5.2, 40)]
+    fit_path = tmp_path / "kev_cal.jsonl"
+    out_path = tmp_path / "kev_profile.json"
+
+    lines: list[str] = []
+    for qt, k, true_t, cnt in specs:
+        zm = rng.standard_normal((cnt, k)) * 2.2
+        ps = _softmax_rows(zm, true_t)
+        for i in range(cnt):
+            rec: dict[str, Any] = {
+                "qtype": qt,
+                # Mix `logits` and `scores` keys to verify both are accepted
+                ("logits" if i % 2 == 0 else "scores"): [round(float(v), 6) for v in zm[i]],
+                "soft_target": [round(float(v), 6) for v in ps[i]],
+                "label": int(np.argmax(ps[i])),
+            }
+            lines.append(json.dumps(rec))
+    fit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    rc = dm_cli.main(
+        [
+            "refit",
+            "--backend",
+            "kev",
+            "--fit-file",
+            str(fit_path),
+            "--output",
+            str(out_path),
+            "--model-id",
+            "kev-0.8b",
+            "--task-key",
+            "typed_eval",
+            "--soft-weight",
+            "1.0",
+            "--min-type-samples",
+            "10",
+        ]
+    )
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "Saved kev two-level temperature profile" in stdout
+    assert out_path.is_file()
+
+    loaded = CalibrationProfile.from_dict(json.loads(out_path.read_text(encoding="utf-8")))
+    assert loaded.model_id == "kev-0.8b"
+    assert loaded.task_key == "typed_eval"
+    assert loaded.method == "temperature"
+    assert loaded.type_temperatures is not None
+    assert set(loaded.type_temperatures.keys()) == {"noul", "choice", "score"}
+    assert abs(loaded.type_temperatures["noul"] - 3.1) < 0.08
+    assert abs(loaded.type_temperatures["score"] - 5.2) < 0.15
+    assert loaded.type_temperatures["choice"] < loaded.temperature < loaded.type_temperatures["noul"]
+    assert loaded.fit_record is not None
+    assert loaded.fit_record["n"] == 120
+    assert loaded.fit_record["qtype_counts"] == {"choice": 40, "noul": 40, "score": 40}
+
+    # Applying loaded profile per-qtype preserves top-1 argmax (0 rank flips)
+    probe_z = np.array([2.4, 0.7, -0.3, -1.2], dtype=np.float64)
+    p_score = loaded.apply(probe_z, from_probs=False, qtype="score")
+    assert int(np.argmax(p_score)) == int(np.argmax(probe_z))
+    assert np.allclose(
+        p_score,
+        apply_multiclass_temperature(probe_z, loaded.type_temperatures["score"], from_probs=False),
+    )
+
+    # Hard-label-only JSONL rows also work cleanly
+    hard_fit = tmp_path / "kev_hard.jsonl"
+    hard_out = tmp_path / "kev_hard_profile.json"
+    hard_lines = []
+    for qt, k, true_t, cnt in [("noul", 2, 2.5, 25), ("choice", 3, 1.1, 25)]:
+        zm = rng.standard_normal((cnt, k)) * 1.8
+        ps = _softmax_rows(zm, true_t)
+        for i in range(cnt):
+            hard_lines.append(
+                json.dumps(
+                    {
+                        "qtype": qt,
+                        "logits": [round(float(v), 6) for v in zm[i]],
+                        "label": int(rng.choice(k, p=ps[i])),
+                    }
+                )
+            )
+    hard_fit.write_text("\n".join(hard_lines) + "\n", encoding="utf-8")
+    assert dm_cli.main(["refit", "--backend", "kev", "--fit-file", str(hard_fit), "--output", str(hard_out)]) == 0
+    hard_prof = CalibrationProfile.from_dict(json.loads(hard_out.read_text(encoding="utf-8")))
+    assert hard_prof.type_temperatures is not None
+    assert set(hard_prof.type_temperatures.keys()) == {"noul", "choice"}
+
+    # Refusing to overwrite existing output file exits cleanly with code 2
+    with pytest.raises(SystemExit) as dup:
+        dm_cli.main(["refit", "--backend", "kev", "--fit-file", str(hard_fit), "--output", str(hard_out)])
+    assert dup.value.code == 2

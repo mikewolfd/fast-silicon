@@ -165,7 +165,6 @@ class Qwen3MtpDrafter(nn.Module):
         self.norm = nn.RMSNorm(hidden, eps=eps)
         nw = mtp_weights["mtp.norm.weight"].astype(mx.float32)
         self.norm.weight = (nw + 1.0 if norm_add_one else nw).astype(mx.bfloat16)
-        self.circuit_breaker = self.make_circuit_breaker()
 
     @staticmethod
     def make_circuit_breaker(

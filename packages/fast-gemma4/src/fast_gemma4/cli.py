@@ -1,9 +1,13 @@
-"""CLI entrypoints (`gemma4 setup-weights|setup-ane|generate|extract|parquet|serve|verify|bench`)."""
+"""CLI entrypoints (`gemma4 setup-weights|setup-ane|generate|extract|parquet|serve|verify|bench|compile-playbook`)."""
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 import json
+import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -814,6 +818,209 @@ def _cmd_pack_lattice(args: argparse.Namespace) -> int:
     return 0
 
 
+_DEFAULT_CLEAN_REPLAY_ANCHORS: tuple[dict[str, str], ...] = (
+    {"prompt": "What is the capital of France?", "answer": "The capital of France is Paris."},
+    {
+        "prompt": "Summarize photosynthesis in one sentence.",
+        "answer": "Photosynthesis converts sunlight, water, and carbon dioxide into glucose and oxygen in plants.",
+    },
+    {"prompt": "What is 17 multiplied by 6?", "answer": "17 multiplied by 6 is 102."},
+    {"prompt": "Name the largest planet in the solar system.", "answer": "Jupiter is the largest planet in the solar system."},
+    {"prompt": "What chemical element has the symbol O?", "answer": "Oxygen has the chemical symbol O."},
+    {"prompt": "Who wrote Romeo and Juliet?", "answer": "William Shakespeare wrote Romeo and Juliet."},
+    {"prompt": "In what year did the Apollo 11 Moon landing occur?", "answer": "The Apollo 11 Moon landing occurred in 1969."},
+    {"prompt": "What does HTTP stand for in web networking?", "answer": "HTTP stands for Hypertext Transfer Protocol."},
+)
+
+
+@contextmanager
+def acquire_hw_lock(label: str) -> Iterator[None]:
+    """Serialize Apple Silicon GPU/ANE work via `locked_swap_window` (honors inherited fast-worker locks)."""
+    if (
+        os.environ.get("FAST_SILICON_CPU_ONLY") == "1"
+        or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+        or os.environ.get("M4_GPU_LOCK_HELD") == "1"
+    ):
+        yield
+        return
+    from fast_shared.bench import locked_swap_window
+
+    lock_path = os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") or "/tmp/m4_gpu_validation.lock"
+    with locked_swap_window(lock_path, label=label):
+        yield
+
+
+def _load_jsonl_rows(path: str | Path, *, label: str) -> list[dict[str, Any]]:
+    src = Path(path).expanduser()
+    raw_lines = src.read_text(encoding="utf-8").splitlines()
+    rows: list[dict[str, Any]] = []
+    for line_no, raw in enumerate(raw_lines, start=1):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, Mapping):
+            raise ValueError(f"{label} line {line_no} must be a JSON object")
+        rows.append(dict(parsed))
+    if not rows:
+        raise ValueError(f"{label} is empty: {src}")
+    return rows
+
+
+def _encode_playbook_prompt(tokenizer: Any, prompt_val: Any, system_val: Any = None) -> list[int]:
+    if isinstance(prompt_val, list):
+        messages = list(prompt_val)
+    else:
+        messages = []
+        if system_val is not None and str(system_val):
+            messages.append({"role": "system", "content": str(system_val)})
+        messages.append({"role": "user", "content": str(prompt_val)})
+    return [int(t) for t in tokenizer.encode_chat(messages, add_generation_prompt=True, enable_thinking=False)]
+
+
+def _prepare_playbook_records(
+    rows: Sequence[Mapping[str, Any]],
+    tokenizer: Any | None,
+    *,
+    label: str,
+) -> list[dict[str, Any]]:
+    prepared: list[dict[str, Any]] = []
+    for idx, rec in enumerate(rows):
+        if "s_full" in rec and "s_plen" in rec:
+            s_full = [int(t) for t in rec["s_full"]]
+            s_plen = int(rec["s_plen"])
+            if s_plen <= 0 or len(s_full) <= s_plen:
+                raise ValueError(
+                    f"{label}[{idx}] invalid pre-tokenized span: len(s_full)={len(s_full)}, s_plen={s_plen}"
+                )
+            item: dict[str, Any] = {"s_full": s_full, "s_plen": s_plen}
+            if "t_full" in rec or "t_plen" in rec:
+                if "t_full" not in rec or "t_plen" not in rec:
+                    raise ValueError(f"{label}[{idx}] must provide both t_full and t_plen together")
+                t_full = [int(t) for t in rec["t_full"]]
+                t_plen = int(rec["t_plen"])
+                if t_plen <= 0 or (len(t_full) - t_plen) != (len(s_full) - s_plen):
+                    raise ValueError(
+                        f"{label}[{idx}] teacher answer span ({len(t_full) - t_plen}) must match "
+                        f"student answer span ({len(s_full) - s_plen})"
+                    )
+                item["t_full"] = t_full
+                item["t_plen"] = t_plen
+            for opt_key in ("topk_ids", "topk_probs", "tok_kl_w", "tok_ce_w"):
+                if opt_key in rec and rec[opt_key] is not None:
+                    item[opt_key] = rec[opt_key]
+            prepared.append(item)
+            continue
+
+        if "prompt" in rec and "answer" in rec:
+            if tokenizer is None:
+                raise ValueError(f"{label}[{idx}] requires a tokenizer to encode {{prompt, answer}} records")
+            s_prompt_ids = _encode_playbook_prompt(tokenizer, rec["prompt"], rec.get("system"))
+            ans_ids = [int(t) for t in tokenizer.encode(str(rec["answer"]), add_special_tokens=False)]
+            if not s_prompt_ids or not ans_ids:
+                raise ValueError(
+                    f"{label}[{idx}] tokenized to empty prompt ({len(s_prompt_ids)}) or answer ({len(ans_ids)})"
+                )
+            item = {"s_full": s_prompt_ids + ans_ids, "s_plen": len(s_prompt_ids)}
+            if rec.get("teacher_prompt") is not None:
+                t_prompt_ids = _encode_playbook_prompt(
+                    tokenizer,
+                    rec["teacher_prompt"],
+                    rec.get("teacher_system", rec.get("system")),
+                )
+                if not t_prompt_ids:
+                    raise ValueError(f"{label}[{idx}] tokenized to empty teacher_prompt")
+                item["t_full"] = t_prompt_ids + ans_ids
+                item["t_plen"] = len(t_prompt_ids)
+            prepared.append(item)
+            continue
+
+        raise ValueError(
+            f"{label}[{idx}] must contain either {{s_full, s_plen}} or {{prompt, answer}}"
+        )
+    return prepared
+
+
+def _cmd_compile_playbook(args: argparse.Namespace) -> int:
+    lr = float(args.lr)
+    if not math.isfinite(lr) or lr <= 0.0:
+        raise ValueError(f"--lr must be positive and finite, got {args.lr}")
+
+    raw_playbook = _load_jsonl_rows(args.playbook_file, label="playbook-file")
+    raw_clean = (
+        _load_jsonl_rows(args.clean_replay_file, label="clean-replay-file")
+        if getattr(args, "clean_replay_file", None)
+        else None
+    )
+
+    lock_ctx = nullcontext() if getattr(args, "no_gpu_lock", False) else acquire_hw_lock("gemma4_compile_playbook")
+    with lock_ctx:
+        from .model import FastGemma4Model
+        from .playbook_compiler import PlaybookCompileConfig, compile_playbook_adapter
+        from .tokenizer import FastGemma4Tokenizer
+
+        paths = resolve_paths(args.home)
+        model = FastGemma4Model(paths=paths, model_dir=args.model_dir)
+
+        needs_tok = any("s_full" not in r or "s_plen" not in r for r in raw_playbook) or (
+            raw_clean is not None and any("s_full" not in r or "s_plen" not in r for r in raw_clean)
+        )
+        tok_path = getattr(model, "tokenizer_json", None)
+        if tok_path is None and args.model_dir:
+            cand = Path(args.model_dir).expanduser() / "tokenizer.json"
+            if cand.is_file():
+                tok_path = cand
+        if tok_path is None:
+            cand = paths.tokenizer_dir / "tokenizer.json"
+            if cand.is_file():
+                tok_path = cand
+
+        tokenizer: Any | None = None
+        if needs_tok or (raw_clean is None and tok_path is not None):
+            if tok_path is None:
+                raise FileNotFoundError("Could not locate tokenizer.json required to tokenize playbook records")
+            tokenizer = FastGemma4Tokenizer(tok_path)
+
+        pb_records = _prepare_playbook_records(raw_playbook, tokenizer, label="playbook-file")
+        if raw_clean is not None:
+            clean_records = _prepare_playbook_records(raw_clean, tokenizer, label="clean-replay-file")
+        elif tokenizer is not None:
+            clean_records = _prepare_playbook_records(
+                _DEFAULT_CLEAN_REPLAY_ANCHORS, tokenizer, label="default-clean-replay"
+            )
+        else:
+            clean_records = [{"s_full": list(r["s_full"]), "s_plen": int(r["s_plen"])} for r in pb_records]
+
+        out_dir = Path(args.output_dir).expanduser().resolve()
+        cfg = PlaybookCompileConfig(
+            playbook_id=str(args.playbook_id),
+            rank=int(args.rank),
+            epochs=int(args.epochs),
+            lr=lr,
+            min_lr=min(1.5e-5, lr),
+        )
+        res = compile_playbook_adapter(
+            model,
+            playbook_records=pb_records,
+            clean_replay_records=clean_records,
+            config=cfg,
+            output_dir=out_dir,
+        )
+        summary = {
+            "playbook_id": res.config.playbook_id,
+            "adapter_path": str(res.adapter_path) if res.adapter_path is not None else None,
+            "meta_path": str(res.adapter_path.with_suffix(".meta.json")) if res.adapter_path is not None else None,
+            "n_playbook_records": len(pb_records),
+            "n_clean_replay_records": len(clean_records),
+            "rank": int(res.config.rank),
+            "epochs": int(res.config.epochs),
+            "lr": float(res.config.lr),
+            "metrics": res.metrics,
+        }
+        print(json.dumps(summary, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="gemma4", description="Apple Silicon (M4 / M5+) fast-gemma4 CLI (E2B / E4B)")
     p.add_argument("--home", default=None, help="Override FAST_GEMMA4_HOME directory")
@@ -978,6 +1185,29 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--adaptive-fwht-gate", action="store_true")
     pl.add_argument("--use-esg", action="store_true")
     pl.set_defaults(func=_cmd_pack_lattice)
+
+    cp = sub.add_parser(
+        "compile-playbook",
+        help="Compile a domain playbook JSONL into a scoped KV-shared nullspace-projected LoRA adapter (fs-6d0m)",
+    )
+    cp.add_argument(
+        "--playbook-file",
+        required=True,
+        help="JSONL of {s_full, s_plen, t_full?, t_plen?} or {prompt, answer, teacher_prompt?} records",
+    )
+    cp.add_argument(
+        "--clean-replay-file",
+        default=None,
+        help="Optional JSONL of clean general-domain replay records for P_perp nullspace & KL replay",
+    )
+    cp.add_argument("--output-dir", required=True, help="Output directory for playbook_<id>.safetensors + .meta.json")
+    cp.add_argument("--playbook-id", default="default", help="Playbook identifier for runtime gate routing (default: default)")
+    cp.add_argument("--model-dir", default=None, help="Override local HuggingFace/fused checkpoint directory")
+    cp.add_argument("--rank", type=_positive_int, default=16, help="LoRA rank (default: 16)")
+    cp.add_argument("--epochs", type=_positive_int, default=2, help="Distillation epochs (default: 2)")
+    cp.add_argument("--lr", type=float, default=1.5e-4, help="Peak AdamW learning rate (default: 1.5e-4)")
+    cp.add_argument("--no-gpu-lock", action="store_true", help="Skip acquiring the exclusive GPU hardware lock")
+    cp.set_defaults(func=_cmd_compile_playbook)
 
     return p
 

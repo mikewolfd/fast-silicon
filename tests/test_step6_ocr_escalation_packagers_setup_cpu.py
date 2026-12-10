@@ -210,6 +210,7 @@ def test_setup_all_registers_qwen4_and_ovisocr3_x4v_and_clis_expose_step6_flags(
     assert q3_gen.self_consistency_samples == 4
     q3_kkt = q3_p().parse_args(["pack-kkt", "--kkt-json", "kkt.json", "--output", "out"])
     assert q3_kkt.gptq_damp_ratio == 0.20
+    assert q3_kkt.scale_dtype == "bfloat16"
 
     g4_gen = g4_p().parse_args(["generate", "2+2?", "--self-consistency-samples", "4"])
     assert g4_gen.self_consistency_samples == 4

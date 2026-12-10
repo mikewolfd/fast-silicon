@@ -1,9 +1,8 @@
 """Pure-CPU tests for Step 7 wiring:
 - parallel_coreml wired into fast_shared.coreai_pipeline.compile_coreml_buckets_parallel
 - fast_pplx.coreai_export wired into fast-pplx CLI `export-coreai`
-- fast_shared.ane_ffn wired into fast_gemma4.ane_pipeline.Gemma4AneFfnHadamardBridge
 - fast_shared.embedding_rank wired into fast-embeddinggemma-2 CLI `check-rank` & fast-silicon-audit
-- fast_shared.mtp_breaker wired into fast_gemma4.mtp_drafter & fast_qwen3.mtp_drafter
+- fast_shared.mtp_breaker wired into fast_qwen3.mtp_drafter (`make_circuit_breaker` factory)
 """
 
 from __future__ import annotations
@@ -25,26 +24,6 @@ def test_parallel_coreml_wired_into_coreai_pipeline() -> None:
 
     results = compile_coreml_buckets_parallel([2, 3, 4], _square_worker, max_workers=1)
     assert [r.value for r in results] == [4, 9, 16]
-
-
-def test_gemma4_ane_ffn_hadamard_bridge() -> None:
-    from fast_gemma4.ane_pipeline import Gemma4AneFfnHadamardBridge
-    from fast_shared.ane_ffn import eval_ffn_fp32_ref
-
-    rng = np.random.default_rng(7)
-    d, inter = 128, 512
-    w_g = (rng.standard_normal((inter, d)) * 0.08).astype(np.float32)
-    w_u = (rng.standard_normal((inter, d)) * 0.08).astype(np.float32)
-    w_d = (rng.standard_normal((d, inter)) * 0.08).astype(np.float32)
-    x = (rng.standard_normal((4, d)) * 0.5).astype(np.float32)
-
-    bridge = Gemma4AneFfnHadamardBridge(use_hadamard_w8a8=True)
-    w8 = bridge.prepare_layer_weights(w_g, w_u, w_d)
-    y_hat = bridge.eval_layer(x, w8)
-    y_ref = eval_ffn_fp32_ref(x, w_g, w_u, w_d, activation="gelu_tanh")
-    assert y_hat.shape == y_ref.shape and np.all(np.isfinite(y_hat))
-    cos = float(np.dot(y_hat.ravel(), y_ref.ravel()) / (np.linalg.norm(y_hat) * np.linalg.norm(y_ref) + 1e-12))
-    assert cos > 0.98, f"Expected Hadamard W8A8 FFN cos > 0.98, got {cos:.4f}"
 
 
 def test_embedding_rank_wired_into_eg2_cli_and_roofline_audit(
@@ -108,7 +87,11 @@ def test_pplx_export_coreai_parser_and_mtp_circuit_breakers() -> None:
     p_args = pplx_parser().parse_args(["export-coreai", "--out-dir", "/tmp/out", "--preset", "w8", "--seq-len", "64"])
     assert p_args.command == "export-coreai" and p_args.preset == "w8" and p_args.seq_len == 64
 
-    b_g4 = Gemma4MtpDrafter.make_circuit_breaker(has_grammar=True, single_submission=True)
+    # Gemma-4 decorative MtpCircuitBreaker pruned (fs-6swi); Qwen3 keeps static per-request factory without unused attr.
+    assert not hasattr(Gemma4MtpDrafter, "make_circuit_breaker")
     b_q3 = Qwen3MtpDrafter.make_circuit_breaker(has_grammar=False, single_submission=False)
-    assert isinstance(b_g4, MtpCircuitBreaker)
+    b_q3_grammar = Qwen3MtpDrafter.make_circuit_breaker(has_grammar=True, single_submission=True)
     assert isinstance(b_q3, MtpCircuitBreaker)
+    assert isinstance(b_q3_grammar, MtpCircuitBreaker)
+    assert b_q3 is not b_q3_grammar
+    assert not hasattr(Qwen3MtpDrafter.__new__(Qwen3MtpDrafter), "circuit_breaker")

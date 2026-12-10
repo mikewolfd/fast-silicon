@@ -589,7 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pk.add_argument("--kkt-json", required=True, help="Receipt JSON from fast-hutchinson-kkt")
     p_pk.add_argument("--output", required=True, help="Output directory for packed mixed-bit checkpoint")
     p_pk.add_argument("--target-bpw", type=float, default=None, help="Optional override target MLP bpw when re-solving lambda_mlp")
-    p_pk.add_argument("--scale-dtype", choices=("float16", "bfloat16", "auto"), default="float16")
+    p_pk.add_argument("--scale-dtype", choices=("float16", "bfloat16", "auto"), default="bfloat16")
     p_pk.add_argument("--gptq-damp-ratio", type=float, default=0.20, help="GPTQ Hessian damping ratio (default: 0.20)")
     p_pk.add_argument("--device", choices=("cpu", "gpu"), default="cpu")
     p_pk.set_defaults(func=_cmd_pack_kkt)
