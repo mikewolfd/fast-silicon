@@ -1242,6 +1242,295 @@ def indexer_rb2_112_batched_single_launch_metal(
     return scores
 
 
+@lru_cache(maxsize=4)
+def _build_rb2_112_q_prep_kernel():
+    """Decoupled `RB2-112` query prep (`R_haar @ Q` + 4-bit bitplane packing) once per `(b, t)` (`fs-pxdg`)."""
+    header = f"""
+#include <metal_stdlib>
+using namespace metal;
+constant constexpr float LAM0 = {LAM0_D128:.10f}f;
+constant constexpr float MU1  = {MU1_D128:.10f}f;
+constant constexpr float INV_SQRT_128 = {INV_SQRT_128:.10f}f;
+constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
+"""
+    source = """
+    const uint tid = thread_position_in_threadgroup.x;  // 0..127
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint q_t = threadgroup_position_in_grid.y;
+    const uint b_act = threadgroup_position_in_grid.z;
+    const uint slot = uint(slot_ids[b_act]);
+    const uint T = uint(Q_shape[1]);
+
+    threadgroup float q_sh[4 * 128];
+    threadgroup uint kidx_sh[4 * 128];
+    threadgroup float sg_mu[16];
+    threadgroup float sg_q2[16];
+    threadgroup float sg_mx[16];
+
+    const float mu_v = mu_slots[size_t(slot) * 128u + tid];
+    const size_t q_off = (size_t(b_act) * size_t(T) + size_t(q_t)) * 512u;
+    float qv[4];
+    #pragma unroll
+    for (uint g = 0u; g < 4u; ++g) {
+        qv[g] = float(Q[q_off + g * 128u + tid]);
+        q_sh[g * 128u + tid] = qv[g];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const device half* r_row = r_haar_f16 + size_t(tid) * 128u;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    #pragma unroll
+    for (uint j = 0u; j < 128u; j += 4u) {
+        float r0 = float(r_row[j + 0u]);
+        float r1 = float(r_row[j + 1u]);
+        float r2 = float(r_row[j + 2u]);
+        float r3 = float(r_row[j + 3u]);
+        acc0 = metal::fma(r0, q_sh[0u   + j], metal::fma(r1, q_sh[1u   + j], metal::fma(r2, q_sh[2u   + j], metal::fma(r3, q_sh[3u   + j], acc0))));
+        acc1 = metal::fma(r0, q_sh[128u + j], metal::fma(r1, q_sh[129u + j], metal::fma(r2, q_sh[130u + j], metal::fma(r3, q_sh[131u + j], acc1))));
+        acc2 = metal::fma(r0, q_sh[256u + j], metal::fma(r1, q_sh[257u + j], metal::fma(r2, q_sh[258u + j], metal::fma(r3, q_sh[259u + j], acc2))));
+        acc3 = metal::fma(r0, q_sh[384u + j], metal::fma(r1, q_sh[385u + j], metal::fma(r2, q_sh[386u + j], metal::fma(r3, q_sh[387u + j], acc3))));
+    }
+    const float w_lm = (tid < 112u) ? LAM0 : MU1;
+    const float qt_v[4] = {acc0 * w_lm, acc1 * w_lm, acc2 * w_lm, acc3 * w_lm};
+    const float j_sc = jensen_scale[0];
+
+    #pragma unroll
+    for (uint g = 0u; g < 4u; ++g) {
+        float p_mu = simd_sum(qv[g] * mu_v);
+        float p_q2 = simd_sum(qv[g] * qv[g]);
+        float mx_v = simd_max(metal::abs(qt_v[g]));
+        if (lane == 0u) {
+            sg_mu[g * 4u + sg] = p_mu;
+            sg_q2[g * 4u + sg] = p_q2;
+            sg_mx[g * 4u + sg] = mx_v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const size_t qm_base = (size_t(b_act) * size_t(T) + size_t(q_t)) * 12u;
+    #pragma unroll
+    for (uint g = 0u; g < 4u; ++g) {
+        const uint gb = g * 4u;
+        float q_mu   = sg_mu[gb + 0u] + sg_mu[gb + 1u] + sg_mu[gb + 2u] + sg_mu[gb + 3u];
+        float q_norm = metal::sqrt(metal::max(sg_q2[gb + 0u] + sg_q2[gb + 1u] + sg_q2[gb + 2u] + sg_q2[gb + 3u], 0.0f));
+        float qmax   = metal::max(metal::max(sg_mx[gb + 0u], sg_mx[gb + 1u]), metal::max(sg_mx[gb + 2u], sg_mx[gb + 3u]));
+
+        uint k_idx = 0u;
+        float q_scale = 0.0f;
+        if (qmax >= 1e-8f) {
+            float delta = qmax / 15.0f;
+            q_scale = delta * INV_SQRT_128;
+            int ki = int(metal::floor((qt_v[g] / delta + 15.0f) * 0.5f + 0.5f));
+            k_idx = uint(clamp(ki, 0, 15));
+        }
+        kidx_sh[g * 128u + tid] = k_idx;
+        if (tid == 0u) {
+            q_meta[qm_base + g * 3u + 0u] = q_mu;
+            q_meta[qm_base + g * 3u + 1u] = q_scale;
+            q_meta[qm_base + g * 3u + 2u] = j_sc * q_norm;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 16u) {
+        uint g = tid >> 2;
+        uint bp = tid & 3u;
+        uint base = g * 128u;
+        ulong q_lo = 0ULL;
+        ulong q_hi = 0ULL;
+        #pragma unroll
+        for (uint i = 0u; i < 64u; ++i) {
+            q_lo |= (ulong((kidx_sh[base + i] >> bp) & 1u) << i);
+            q_hi |= (ulong((kidx_sh[base + 64u + i] >> bp) & 1u) << i);
+        }
+        size_t qp_base = (size_t(b_act) * size_t(T) + size_t(q_t)) * 48u;
+        q_planes[qp_base + g * 12u + bp]      = q_lo;
+        q_planes[qp_base + g * 12u + 4u + bp] = q_hi;
+        q_planes[qp_base + g * 12u + 8u + bp] = q_hi & MASK48;
+    }
+    """
+    return mx.fast.metal_kernel(
+        name="fast_shared_idx_rb2_112_q_prep",
+        input_names=["Q", "mu_slots", "r_haar_f16", "jensen_scale", "slot_ids"],
+        output_names=["q_planes", "q_meta"],
+        header=header,
+        source=source,
+    )
+
+
+@lru_cache(maxsize=16)
+def _build_rb2_112_score_qt4_kernel(k_tile: int = 2, jensen_mode: str = "linear"):
+    """Q_TILE=4 batched `RB2-112` scorer reusing each 32 B key load across 4 queries (`fs-pxdg`)."""
+    assert k_tile in (1, 2, 4)
+    assert jensen_mode in ("linear", "gauss")
+    header = f"""
+#include <metal_stdlib>
+using namespace metal;
+constant constexpr float LAM_RATIO = {LAM_RATIO_D128:.10f}f;
+constant constexpr float INV_SQRT_128 = {INV_SQRT_128:.10f}f;
+constant constexpr float INV_SQRT_2PI = {INV_SQRT_2PI:.10f}f;
+constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
+"""
+    if jensen_mode == "linear":
+        relu_stmt = "blk_acc += metal::max(metal::fma(-qm_sh[qm_q + g * 3u + 2u], w, s_g), 0.0f);"
+    else:
+        relu_stmt = (
+            "float sig_g = qm_sh[qm_q + g * 3u + 2u] * w; "
+            "if (sig_g > 0.0f) { "
+            "float zg = metal::clamp(s_g / metal::max(sig_g, 1e-6f), -12.0f, 12.0f); "
+            "blk_acc += metal::max(metal::max(s_g, 0.0f) - sig_g * INV_SQRT_2PI * metal::fast::exp(-0.5f * zg * zg), 0.0f); "
+            "} else { blk_acc += metal::max(s_g, 0.0f); }"
+        )
+    source = f"""
+    constexpr uint TG_X = 128u;
+    constexpr uint K_TILE = {k_tile}u;
+    constexpr uint Q_TILE = 4u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint qt_blk = threadgroup_position_in_grid.y;
+    const uint b_act = threadgroup_position_in_grid.z;
+
+    const uint T = uint(q_planes_shape[1]);
+    const uint cap_k = uint(keys_u64_shape[1]);
+    const uint slot = uint(slot_ids[b_act]);
+    const uint start_idx = uint(slice_cfg[0]);
+    const uint out_len = uint(slice_cfg[1]);
+    const uint t0 = qt_blk * Q_TILE;
+    const uint tmax = min(Q_TILE, T - t0);
+
+    const uint b0 = tg_id * (TG_X * K_TILE) + tid;
+    if (tg_id * (TG_X * K_TILE) >= out_len) return;
+
+    threadgroup ulong qp_sh[Q_TILE * 48u];
+    threadgroup float qm_sh[Q_TILE * 12u];
+    threadgroup uint comp_sh[Q_TILE];
+
+    for (uint i = tid; i < tmax * 48u; i += 128u) {{
+        uint qt = i / 48u;
+        uint off = i - qt * 48u;
+        qp_sh[i] = q_planes[(size_t(b_act) * size_t(T) + size_t(t0 + qt)) * 48u + off];
+    }}
+    if (tid < tmax * 12u) {{
+        uint qt = tid / 12u;
+        uint off = tid - qt * 12u;
+        qm_sh[tid] = q_meta[(size_t(b_act) * size_t(T) + size_t(t0 + qt)) * 12u + off];
+    }}
+    if (tid < tmax) {{
+        comp_sh[tid] = uint(complete_b_t[size_t(b_act) * size_t(T) + size_t(t0 + tid)]);
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint max_comp = 0u;
+    for (uint qt = 0u; qt < tmax; ++qt) max_comp = max(max_comp, comp_sh[qt]);
+
+    const device ulong* k_slot = keys_u64 + size_t(slot) * size_t(cap_k) * 4u;
+    const size_t sc_b_off = size_t(b_act) * size_t(T) * size_t(out_len);
+
+    #pragma unroll
+    for (uint ti = 0u; ti < K_TILE; ++ti) {{
+        uint b = b0 + ti * TG_X;
+        if (b >= out_len) break;
+        if (b >= max_comp) {{
+            for (uint qt = 0u; qt < tmax; ++qt) {{
+                scores[sc_b_off + size_t(t0 + qt) * size_t(out_len) + size_t(b)] = -INFINITY;
+            }}
+            continue;
+        }}
+        const ulong4 k = *(const device ulong4*)(k_slot + size_t(start_idx + b) * 4u);
+        const ulong s1_hi = k.w & MASK48;
+        const float w = float(as_type<half>(ushort(k.w >> 48)));
+
+        for (uint qt = 0u; qt < tmax; ++qt) {{
+            if (b >= comp_sh[qt]) {{
+                scores[sc_b_off + size_t(t0 + qt) * size_t(out_len) + size_t(b)] = -INFINITY;
+                continue;
+            }}
+            float blk_acc = 0.0f;
+            const uint qp_q = qt * 48u;
+            const uint qm_q = qt * 12u;
+            #pragma unroll
+            for (uint g = 0u; g < 4u; ++g) {{
+                const uint qb = qp_q + g * 12u;
+                int a0 = 0, a1 = 0;
+                #pragma unroll
+                for (uint bp = 0u; bp < 4u; ++bp) {{
+                    ulong qlo = qp_sh[qb + bp];
+                    ulong qhi = qp_sh[qb + 4u + bp];
+                    ulong qhm = qp_sh[qb + 8u + bp];
+                    int p0 = int(metal::popcount(qlo ^ k.x)) + int(metal::popcount(qhi ^ k.y));
+                    int p1 = int(metal::popcount(qlo ^ k.z)) + int(metal::popcount(qhm ^ s1_hi));
+                    a0 += (1 << bp) * (128 - 2 * p0);
+                    a1 += (1 << bp) * (112 - 2 * p1);
+                }}
+                float s_g = qm_sh[qm_q + g * 3u + 0u] + qm_sh[qm_q + g * 3u + 1u] * w * metal::fma(LAM_RATIO, float(a1), float(a0));
+                {relu_stmt}
+            }}
+            scores[sc_b_off + size_t(t0 + qt) * size_t(out_len) + size_t(b)] = blk_acc * INV_SQRT_128;
+        }}
+    }}
+    """
+    return mx.fast.metal_kernel(
+        name=f"fast_shared_idx_rb2_112_qt4_kt{k_tile}_{jensen_mode}",
+        input_names=["q_planes", "q_meta", "keys_u64", "complete_b_t", "slot_ids", "slice_cfg"],
+        output_names=["scores"],
+        header=header,
+        source=source,
+    )
+
+
+def indexer_rb2_112_prefill_qt4_metal(
+    q_b_t_4_128: mx.array,
+    mu_slots_2d: mx.array,
+    r_haar_f16: mx.array,
+    keys_u64: mx.array,
+    complete_b_t: mx.array,
+    slot_ids_u32: mx.array,
+    *,
+    jensen_beta: float = 0.0,
+    start_idx: int = 0,
+    out_len: int | None = None,
+    k_tile: int = 2,
+    jensen_mode: str = "linear",
+) -> mx.array:
+    """Decoupled `q_prep` + `Q_TILE=4` batched `RB2-112` prefill Metal scorer (`fs-pxdg`)."""
+    b_act = int(complete_b_t.shape[0])
+    t_len = int(complete_b_t.shape[1])
+    eff_len = (int(keys_u64.shape[1]) - start_idx) if out_len is None else int(out_len)
+    j_scale = _get_jensen_scale_mx(float(jensen_beta) * C_SIGMA_RB2_112)
+    slots_c = mx.contiguous(slot_ids_u32.astype(mx.uint32).reshape(-1))
+    q_planes, q_meta = _build_rb2_112_q_prep_kernel()(  # guard: allow-fp32
+        inputs=[
+            mx.contiguous(q_b_t_4_128),
+            mx.contiguous(mu_slots_2d.astype(mx.float32)),  # guard: allow-fp32
+            mx.contiguous(r_haar_f16),
+            j_scale,
+            slots_c,
+        ],
+        output_shapes=[(b_act, t_len, 48), (b_act, t_len, 12)],
+        output_dtypes=[mx.uint64, mx.float32],
+        grid=(128, t_len, b_act),
+        threadgroup=(128, 1, 1),
+    )
+    cfg = mx.array([int(start_idx), int(eff_len)], dtype=mx.uint32)
+    n_tg = max(1, (eff_len + (128 * k_tile) - 1) // (128 * k_tile))
+    (scores,) = _build_rb2_112_score_qt4_kernel(k_tile=k_tile, jensen_mode=jensen_mode)(  # guard: allow-fp32
+        inputs=[
+            q_planes,
+            q_meta,
+            mx.contiguous(keys_u64),
+            mx.contiguous(complete_b_t.astype(mx.uint32)),
+            slots_c,
+            cfg,
+        ],
+        output_shapes=[(b_act, t_len, eff_len)],
+        output_dtypes=[mx.float32],
+        grid=(n_tg * 128, (t_len + 3) // 4, b_act),
+        threadgroup=(128, 1, 1),
+    )
+    return scores
+
+
 def indexer_composed_single_launch_metal(
     q_t4_128: mx.array,
     mu_1d: mx.array,
@@ -1900,6 +2189,19 @@ class QSAIndexer32BCache:
                 out_len=eff_len,
             )
         kt = 2 if eff_len <= 8192 else 4
+        if t_len >= 16 and eff_len >= 1024:
+            return indexer_rb2_112_prefill_qt4_metal(
+                iq_4d,
+                self.mu_slots_mx,
+                self.r_mat_f16_mx,
+                self._keys_u64,
+                comp,
+                slots_u32,
+                jensen_beta=self.jensen_beta,
+                out_len=eff_len,
+                k_tile=kt,
+                jensen_mode=self.jensen_mode,
+            )
         return indexer_rb2_112_batched_single_launch_metal(
             iq_4d,
             self.mu_slots_mx,
@@ -1912,6 +2214,25 @@ class QSAIndexer32BCache:
             k_tile=kt,
             jensen_mode=self.jensen_mode,
         )
+
+    def select_blocks_prefill(
+        self,
+        iq_4d: mx.array,
+        complete_b_t: mx.array,
+        *,
+        block_topk: int = 512,
+        slot_ids: Sequence[int] | None = None,
+        out_len: int | None = None,
+    ) -> mx.array:
+        """Score and select exact FP32 top-`block_topk` indices using `Q_TILE=4` + `Hist11Exact` (`fs-pxdg`)."""
+        from .topk_metal import hist11_fp16bin_topk_f32_metal
+
+        comp = complete_b_t[None, :] if complete_b_t.ndim == 1 else complete_b_t
+        if slot_ids is None and self.b_slots == 1:
+            scores = self.score_blocks(iq_4d, comp[0])
+        else:
+            scores = self.score_slots(iq_4d, comp, slot_ids=slot_ids, out_len=out_len)
+        return hist11_fp16bin_topk_f32_metal(scores, comp, k=block_topk)
 
     def score_blocks(self, iq_4d: mx.array, complete_per_t: mx.array) -> mx.array:
         """Score all `[1, T, n_blocks]` blocks of slot 0 in ONE Metal launch (`iq_4d`: `[1, T, 4, 128]`)."""
@@ -1936,9 +2257,23 @@ class QSAIndexer32BCache:
                 jensen_beta=self.jensen_beta,
                 out_len=self.slot_n_blocks[0],
             )
-        q_2d = mx.contiguous(iq_4d).reshape(t_len * 4, 128)
         kt = 2 if self.slot_n_blocks[0] <= 8192 else 4
         if self.mode == "rb2_112_32b":
+            if t_len >= 16 and self.slot_n_blocks[0] >= 1024:
+                mu_2d = self.mu_slots_mx if self.mu_slots_mx is not None else self.mu_mx[None, :]
+                return indexer_rb2_112_prefill_qt4_metal(
+                    iq_4d,
+                    mu_2d,
+                    self.r_mat_f16_mx,
+                    self._keys_u64[0:1] if self.b_slots > 1 else self._keys_u64,
+                    complete_per_t[None, :],
+                    mx.zeros((1,), dtype=mx.uint32),
+                    jensen_beta=self.jensen_beta,
+                    out_len=self.slot_n_blocks[0],
+                    k_tile=kt,
+                    jensen_mode=self.jensen_mode,
+                )
+            q_2d = mx.contiguous(iq_4d).reshape(t_len * 4, 128)
             return indexer_rb2_112_single_launch_metal(
                 q_2d,
                 self.mu_mx,
@@ -1950,6 +2285,7 @@ class QSAIndexer32BCache:
                 k_tile=kt,
                 jensen_mode=self.jensen_mode,
             )
+        q_2d = mx.contiguous(iq_4d).reshape(t_len * 4, 128)
         assert self.c_pre_mx is not None and self.e0_mx is not None and self.s_head_mx is not None
         return indexer_composed_single_launch_metal(
             q_2d,

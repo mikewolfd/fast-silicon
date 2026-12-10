@@ -2410,12 +2410,14 @@ class FastQwen4Engine:
         mode: str | None = None,
         compact: bool | None = None,
         use_proud_adapter: bool = True,
+        resident_weight_gib: float | None = None,
     ):
         """Generate a batch of text prompts or chat message lists via the rolling scheduler."""
         from .rolling import (
             FastQwen4RollingEngine,
             GenerationBatchResult,
             _default_b_slots,
+            _estimate_resident_weight_gib,
             _max_b_slots,
         )
 
@@ -2500,7 +2502,14 @@ class FastQwen4Engine:
             ]
 
             host_gib = host_phys_memory_gib()
-            max_slots = _max_b_slots(host_gib)
+            eff_weight_gib = (
+                _estimate_resident_weight_gib(self.model)
+                if resident_weight_gib is None
+                else resident_weight_gib
+            )
+            max_slots = _max_b_slots(
+                host_gib, resident_weight_gib=eff_weight_gib
+            )
             req_slots = _default_b_slots(host_gib) if batch_size is None else int(batch_size)
             eff_b_slots = max(1, min(req_slots, max_slots, n_docs))
             cache_key = (eff_b_slots, self.gdn_state_mode)
@@ -2520,6 +2529,7 @@ class FastQwen4Engine:
                     prefix_disk_snapshot_codec=self.prefix_disk_snapshot_codec,
                     prefix_disk_store=self.prefix_disk_store,
                     speculative=speculative,
+                    resident_weight_gib=eff_weight_gib,
                 )
                 self._rolling_cache[cache_key] = rolling
             else:

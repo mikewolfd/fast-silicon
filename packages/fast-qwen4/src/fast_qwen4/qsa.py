@@ -30,8 +30,16 @@ from fast_shared.qsa_indexer_32b import (
     QSAIndexer32BCache,
     QSAIndexer32BSnapshot,
 )
+from fast_shared.topk_metal import (
+    hist11_fp16bin_topk_f32_metal,
+    should_use_hist11_topk_metal,
+)
 
 from . import _decode_kernels as b1
+from ._qsa_indexer_metal import (
+    fused_qsa_indexer_score_and_mask_metal,
+    should_use_qsa_indexer_score_metal,
+)
 from ._qsa_prefill import indexed_prefill
 from .hc import Qwen4RMSNorm, _exact_linear, _pack_into, _project
 from .ple import _slot_ids
@@ -1870,25 +1878,35 @@ class Qwen4QSAIndexer(nn.Module):
         query = self.rotary_emb(
             self.q_layernorm(queries).transpose(0, 2, 1, 3), position_ids
         )
-        scores = (
-            query.astype(mx.float32)
-            @ pooled.astype(mx.float32).transpose(0, 2, 1)[:, None]
-        )
-        scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(self.head_dim)
         complete = mx.maximum(ends - padding[:, None], 0) // self.compress_ratio
-        scores = mx.where(
-            _steps(pooled.shape[1]) < complete[..., None], scores, -mx.inf
-        )
-        if pooled.shape[1] < self.block_topk:
-            scores = mx.pad(
-                scores,
-                [(0, 0), (0, 0), (0, self.block_topk - pooled.shape[1])],
-                constant_values=-mx.inf,
+        if should_use_qsa_indexer_score_metal(query, pooled):
+            scores = fused_qsa_indexer_score_and_mask_metal(query, pooled, complete)
+        else:
+            scores = (
+                query.astype(mx.float32)  # guard: allow-fp32
+                @ pooled.astype(mx.float32).transpose(0, 2, 1)[:, None]  # guard: allow-fp32
             )
-        blocks = mx.argpartition(scores, kth=-self.block_topk, axis=-1)[
-            ..., -self.block_topk :
-        ]
-        blocks = mx.where(blocks < complete[..., None], blocks.astype(mx.int32), -1)
+            scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(self.head_dim)
+            scores = mx.where(
+                _steps(pooled.shape[1]) < complete[..., None], scores, -mx.inf
+            )
+        n_rows = int(scores.shape[0]) * int(scores.shape[1])
+        n_cols = int(scores.shape[2])
+        if should_use_hist11_topk_metal(n_rows, n_cols, self.block_topk):
+            blocks = hist11_fp16bin_topk_f32_metal(
+                scores, complete, k=self.block_topk
+            )
+        else:
+            if n_cols < self.block_topk:
+                scores = mx.pad(
+                    scores,
+                    [(0, 0), (0, 0), (0, self.block_topk - n_cols)],
+                    constant_values=-mx.inf,
+                )
+            blocks = mx.argpartition(scores, kth=-self.block_topk, axis=-1)[
+                ..., -self.block_topk :
+            ]
+            blocks = mx.where(blocks < complete[..., None], blocks.astype(mx.int32), -1)
         return QSASelection(
             blocks, complete, ends, padding, self.compress_ratio, key_len
         )
@@ -1974,16 +1992,23 @@ class Qwen4QSAIndexer(nn.Module):
                 slot_ids=slot_ids,
                 out_len=max_complete,
             )
-        if scores.shape[2] < self.block_topk:
-            scores = mx.pad(
-                scores,
-                [(0, 0), (0, 0), (0, self.block_topk - scores.shape[2])],
-                constant_values=-mx.inf,
+        n_rows = int(scores.shape[0]) * int(scores.shape[1])
+        n_cols = int(scores.shape[2])
+        if should_use_hist11_topk_metal(n_rows, n_cols, self.block_topk):
+            blocks = hist11_fp16bin_topk_f32_metal(
+                scores, complete, k=self.block_topk
             )
-        blocks = mx.argpartition(scores, kth=-self.block_topk, axis=-1)[
-            ..., -self.block_topk :
-        ]
-        blocks = mx.where(blocks < complete[..., None], blocks.astype(mx.int32), -1)
+        else:
+            if n_cols < self.block_topk:
+                scores = mx.pad(
+                    scores,
+                    [(0, 0), (0, 0), (0, self.block_topk - n_cols)],
+                    constant_values=-mx.inf,
+                )
+            blocks = mx.argpartition(scores, kth=-self.block_topk, axis=-1)[
+                ..., -self.block_topk :
+            ]
+            blocks = mx.where(blocks < complete[..., None], blocks.astype(mx.int32), -1)
         return QSASelection(
             blocks, complete, ends, padding, self.compress_ratio, key_len
         )

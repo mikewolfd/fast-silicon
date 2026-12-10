@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import time
 from typing import Any, Literal
@@ -37,7 +38,10 @@ from .ple import PLESnapshot, ZipfianPackedPLECache, recommended_ple_cache_bytes
 from .qsa import BatchQSAKVCache, QSASnapshot, _detach_copy
 
 _PREFIX_CHUNK = 256
+_MAX_RAM_PREFIX_CHUNKS = 128
+_SEEN_CHAIN_WINDOW = 4096
 _ALLOWED_GDN_MODES = frozenset(("fp32", "int8_blk32", "int8_ef4"))
+_COMPACT_24G_MAX_WEIGHT_GIB = 15.0
 
 
 @dataclass
@@ -110,8 +114,96 @@ def _default_b_slots(host_gib: float) -> int:
     return 8
 
 
-def _max_b_slots(host_gib: float) -> int:
-    return 8 if host_gib >= 36.0 else 4
+def _estimate_resident_weight_gib(model: Any) -> float | None:
+    """Estimate GPU-resident model weights in GiB without allocating or syncing (`fs-rc5q`).
+
+    Returns ``None`` (fail-closed to the conservative ``B=4`` cap on ``<36 GiB`` Macs)
+    when the model uses cold-expert offload or has no inspectable MLX weight arrays.
+    """
+    if model is None:
+        return None
+    if (
+        float(getattr(model, "_cold_expert_offload_ratio", 0.0) or 0.0) > 0.0
+        or getattr(model, "_expert_offload_pool", None) is not None
+    ):
+        return None
+    seen: set[int] = set()
+    total_bytes = 0
+
+    def _visit(obj: Any) -> None:
+        nonlocal total_bytes
+        if obj is None:
+            return
+        if isinstance(obj, mx.array):
+            oid = id(obj)
+            if oid not in seen:
+                seen.add(oid)
+                total_bytes += int(obj.nbytes)
+            return
+        if isinstance(obj, Mapping):
+            for val in obj.values():
+                _visit(val)
+            return
+        if isinstance(obj, (list, tuple)):
+            for item in obj:
+                _visit(item)
+
+    params_fn = getattr(model, "parameters", None)
+    if callable(params_fn):
+        _visit(params_fn())
+
+    apply_fn = getattr(model, "apply_to_modules", None)
+    if callable(apply_fn):
+        def _visit_module(_path: Any, child: Any) -> None:
+            groups = getattr(child, "_packed", None)
+            if groups is not None:
+                for grp in groups:
+                    grp_params = getattr(grp, "parameters", None)
+                    if callable(grp_params):
+                        _visit(grp_params())
+            child_dict = getattr(child, "__dict__", None)
+            if isinstance(child_dict, dict):
+                for attr_name, attr_val in child_dict.items():
+                    if attr_name.startswith("_") and attr_name != "_packed":
+                        if isinstance(attr_val, mx.array):
+                            _visit(attr_val)
+                        elif isinstance(attr_val, (list, tuple)) and any(
+                            isinstance(x, mx.array) for x in attr_val
+                        ):
+                            _visit(attr_val)
+
+        apply_fn(_visit_module)
+
+    ple_tables = getattr(model, "ple_embeddings", None)
+    if isinstance(ple_tables, Mapping):
+        for tbl in ple_tables.values():
+            tbl_dict = getattr(tbl, "__dict__", None)
+            if isinstance(tbl_dict, dict):
+                for attr_val in tbl_dict.values():
+                    if isinstance(attr_val, mx.array):
+                        _visit(attr_val)
+
+    if total_bytes <= 0:
+        return None
+    return float(total_bytes) / float(1 << 30)
+
+
+def _max_b_slots(
+    host_gib: float,
+    *,
+    resident_weight_gib: float | None = None,
+) -> int:
+    if host_gib >= 36.0:
+        return 8
+    if (
+        resident_weight_gib is not None
+        and not isinstance(resident_weight_gib, bool)
+        and isinstance(resident_weight_gib, (int, float, np.number))
+    ):
+        w_gib = float(resident_weight_gib)
+        if math.isfinite(w_gib) and 0.0 < w_gib <= _COMPACT_24G_MAX_WEIGHT_GIB:
+            return 6
+    return 4
 
 
 def _make_doc_rng(seed: int | None, doc_index: int) -> np.random.Generator:
@@ -286,6 +378,7 @@ class FastQwen4RollingEngine:
         max_ff_drain: int = 8,
         tail_ff_max_b: int = 2,
         speculative: bool | str | None = None,
+        resident_weight_gib: float | None = None,
     ) -> None:
         if engine is None or getattr(engine, "model", None) is None:
             raise ValueError("FastQwen4RollingEngine requires a live FastQwen4Engine")
@@ -306,7 +399,14 @@ class FastQwen4RollingEngine:
             eff_b_slots = _default_b_slots(host_gib)
         else:
             eff_b_slots = _validate_pos_int(b_slots, "b_slots")
-            max_allowed = _max_b_slots(host_gib)
+            eff_weight_gib = (
+                _estimate_resident_weight_gib(engine.model)
+                if resident_weight_gib is None
+                else resident_weight_gib
+            )
+            max_allowed = _max_b_slots(
+                host_gib, resident_weight_gib=eff_weight_gib
+            )
             if eff_b_slots > max_allowed:
                 raise ValueError(
                     f"b_slots={eff_b_slots} exceeds host cap {max_allowed} for {host_gib:.1f} GiB RAM"
@@ -386,6 +486,8 @@ class FastQwen4RollingEngine:
             if eff_prefix_budget > 0
             else None
         )
+        # Bounded 2-hit sighting LRU for multi-chunk RAM prefix boundaries (depths >= 2, fs-xjs9).
+        self._seen_chunk_chains: OrderedDict[str, int] = OrderedDict()
         self.ple_packed_caches: dict[int, ZipfianPackedPLECache] = {}
         if eff_ple_budget > 0 and engine.model.ple_embeddings:
             shared_getter = getattr(engine, "_get_ple_packed_caches", None)
@@ -468,7 +570,10 @@ class FastQwen4RollingEngine:
                 gdn_snaps[i] = layer_cache.snapshot_slot(slot_id, materialize=False)
             else:
                 assert isinstance(layer_cache, BatchQSAKVCache)
-                stop = layer_cache.left_padding[slot_id] + int(prefix_len)
+                local_prefix_len = max(
+                    0, int(prefix_len) - int(layer_cache.shared_prefix_len)
+                )
+                stop = layer_cache.left_padding[slot_id] + local_prefix_len
                 qsa_snaps[i] = layer_cache.snapshot_slot(
                     slot_id, stop=stop, materialize=False
                 )
@@ -488,13 +593,21 @@ class FastQwen4RollingEngine:
         self,
         cache: Qwen4Cache,
         slot_id: int,
-        qsa_snaps: dict[int, QSASnapshot],
+        qsa_snaps: Any,
         snap_payload: dict[str, Any],
     ) -> mx.array:
         model = self.engine.model
-        gdn_snaps = snap_payload.get("gdn")
-        ple_snaps = snap_payload.get("ple")
-        last_streams = snap_payload.get("last_streams")
+        if (
+            not isinstance(qsa_snaps, dict)
+            and isinstance(snap_payload, dict)
+            and isinstance(snap_payload.get("qsa"), dict)
+        ):
+            qsa_snaps = snap_payload["qsa"]
+        gdn_snaps = snap_payload.get("gdn") if isinstance(snap_payload, dict) else None
+        ple_snaps = snap_payload.get("ple") if isinstance(snap_payload, dict) else None
+        last_streams = (
+            snap_payload.get("last_streams") if isinstance(snap_payload, dict) else None
+        )
         if (
             not isinstance(qsa_snaps, dict)
             or not isinstance(gdn_snaps, dict)
@@ -682,6 +795,143 @@ class FastQwen4RollingEngine:
         )
         run.slots[slot.slot_id] = None
 
+    def _observe_ram_prefix_target(
+        self,
+        orig_ids: Sequence[int],
+        *,
+        full_limit: int,
+        reused_len: int,
+        d1_admitted: bool,
+        in_flight_keys: set[str],
+    ) -> tuple[str, int] | None:
+        """Track chained chunk sightings (2-hit admission) and return deepest new `(key, target_len)` (`fs-xjs9`)."""
+        ptree = self.prefix_tree
+        if (
+            ptree is None
+            or full_limit < _PREFIX_CHUNK
+            or not ptree.should_write_snapshots()
+        ):
+            return None
+        max_chunks = min(full_limit // _PREFIX_CHUNK, _MAX_RAM_PREFIX_CHUNKS)
+        if max_chunks <= 0:
+            return None
+        cur_k = chain_key(ROOT_KEY, orig_ids[:_PREFIX_CHUNK])
+        best_depth = 1 if d1_admitted else 0
+        best_key = cur_k if d1_admitted else ""
+        contig_admitted = d1_admitted
+        for d_idx in range(2, max_chunks + 1):
+            c_toks = orig_ids[(d_idx - 1) * _PREFIX_CHUNK : d_idx * _PREFIX_CHUNK]
+            cur_k = chain_key(cur_k, c_toks)
+            if d_idx * _PREFIX_CHUNK <= reused_len:
+                if contig_admitted:
+                    best_depth = d_idx
+                    best_key = cur_k
+                continue
+            cnt = self._seen_chunk_chains.get(cur_k, 0) + 1
+            self._seen_chunk_chains[cur_k] = cnt
+            self._seen_chunk_chains.move_to_end(cur_k)
+            while len(self._seen_chunk_chains) > _SEEN_CHAIN_WINDOW:
+                self._seen_chunk_chains.popitem(last=False)
+            if contig_admitted and cnt >= 2:
+                best_depth = d_idx
+                best_key = cur_k
+            else:
+                contig_admitted = False
+        best_len = best_depth * _PREFIX_CHUNK
+        if (
+            best_len > reused_len
+            and best_key
+            and not ptree.has_snapshot(best_key)
+            and best_key not in in_flight_keys
+        ):
+            return best_key, best_len
+        return None
+
+    def _publish_ram_prefix_snapshot(
+        self,
+        cache: Qwen4Cache,
+        slot: _SlotState,
+        *,
+        key: str,
+        toks: list[int],
+        target_len: int,
+        stats: dict[str, Any],
+    ) -> bool:
+        """Capture and publish a multi-chunk QSA + exact GDN/PLE leaf snapshot into RAM `PrefixTree`."""
+        ptree = self.prefix_tree
+        if ptree is None or slot.last_streams is None or ptree.has_snapshot(key):
+            return False
+        qsa_snaps, snap_payload = self._capture_prefix_snapshot(
+            cache, slot.slot_id, slot.last_streams, prefix_len=target_len
+        )
+        total_bytes = payload_nbytes(qsa_snaps) + payload_nbytes(snap_payload)
+        if total_bytes > ptree.byte_budget:
+            stats["prefix_publish_rejected"] += 1
+            return False
+
+        all_arrs: list[mx.array] = []
+        for qsnap in qsa_snaps.values():
+            all_arrs.extend(qsnap.arrays())
+        for gsnap in snap_payload["gdn"].values():
+            all_arrs.extend(gsnap.arrays())
+        for psnap in snap_payload["ple"].values():
+            all_arrs.append(psnap.conv)
+        all_arrs.append(snap_payload["last_streams"])
+        mx.eval(*all_arrs)  # guard: allow-eval
+
+        n_chunks = target_len // _PREFIX_CHUNK
+        pre_exist = ptree.match(toks, limit=target_len, needs_snapshot=False)
+        existing_keys = set(pre_exist.keys)
+        leaf_exists_without_qsa = (
+            len(pre_exist.chunks) == n_chunks
+            and not isinstance(pre_exist.chunks[-1], dict)
+        )
+
+        inserted_keys: list[str] = []
+        parent_k: str | None = None
+        ok_ins = True
+        for d_idx in range(1, n_chunks + 1):
+            c_toks = toks[(d_idx - 1) * _PREFIX_CHUNK : d_idx * _PREFIX_CHUNK]
+            c_payload: Any = (
+                qsa_snaps
+                if (d_idx == n_chunks and not leaf_exists_without_qsa)
+                else ()
+            )
+            nk = ptree.insert(
+                parent=parent_k,
+                depth=d_idx,
+                tokens=c_toks,
+                chunk=c_payload,
+            )
+            if nk is None:
+                ok_ins = False
+                break
+            if nk not in existing_keys:
+                inserted_keys.append(nk)
+            parent_k = nk
+
+        if not ok_ins or parent_k is None:
+            if inserted_keys:
+                ptree.rollback_keys(inserted_keys)
+            stats["prefix_publish_rejected"] += 1
+            return False
+
+        attach_payload = (
+            dict(snap_payload, qsa=qsa_snaps)
+            if leaf_exists_without_qsa
+            else snap_payload
+        )
+        ok_att = ptree.attach_snapshot(
+            parent_k,
+            attach_payload,
+            rollback_keys_on_fail=inserted_keys,
+        )
+        if ok_att:
+            stats["prefix_published"] += 1
+            return True
+        stats["prefix_publish_rejected"] += 1
+        return False
+
     def _prefill_window(
         self,
         window_slots: list[_SlotState],
@@ -696,14 +946,21 @@ class FastQwen4RollingEngine:
         chunk_size = self.engine.prefill_chunk_size
         cold_prefix_slots: list[_SlotState] = []
         publish_meta: dict[int, tuple[str, list[int]]] = {}
+        # slot_id -> (key, target_len, prefix_toks) for multi-chunk RAM snapshot publish (> 256 tok)
+        ram_deep_publish_meta: dict[int, tuple[str, int, list[int]]] = {}
         # slot_id -> [targets_queue[(key, target_len, is_deepest)], deep_toks, session_total_len, committed_depth]
         deep_publish_meta: dict[int, list[Any]] = {}
         suffix_queues: dict[int, list[int]] = {}
         in_flight_keys: set[str] = set()
-        has_shared_qsa = any(
-            isinstance(lc, BatchQSAKVCache) and lc.shared_prefix_len == _PREFIX_CHUNK
-            for lc in cache.layers
+        shared_qsa_len = max(
+            (
+                int(lc.shared_prefix_len)
+                for lc in cache.layers
+                if isinstance(lc, BatchQSAKVCache) and lc.shared_prefix_len > 0
+            ),
+            default=0,
         )
+        has_shared_qsa = shared_qsa_len > 0
         disk_on = (self.prefix_disk_store is not None) and (not has_shared_qsa)
 
         for slot in window_slots:
@@ -715,11 +972,14 @@ class FastQwen4RollingEngine:
             hit = False
             reused_len = 0
             if self.prefix_tree is not None and prefix_elig >= _PREFIX_CHUNK:
-                match_limit = (
-                    (prefix_elig // _PREFIX_CHUNK) * _PREFIX_CHUNK
-                    if disk_on
-                    else _PREFIX_CHUNK
-                )
+                if (
+                    self.prefix_tree.node_count == 0
+                    and int(self.prefix_tree.stats().get("seen_first_chunks", 0)) == 0
+                    and self._seen_chunk_chains
+                ):
+                    self._seen_chunk_chains.clear()
+                full_limit = (prefix_elig // _PREFIX_CHUNK) * _PREFIX_CHUNK
+                match_limit = shared_qsa_len if has_shared_qsa else full_limit
                 match = (
                     self.prefix_tree.match(
                         orig_ids,
@@ -732,6 +992,7 @@ class FastQwen4RollingEngine:
                         orig_ids, limit=match_limit, needs_snapshot=True
                     )
                 )
+                d1_admitted = False
                 if (
                     not match.is_empty
                     and match.reused_tokens >= _PREFIX_CHUNK
@@ -751,48 +1012,39 @@ class FastQwen4RollingEngine:
                     stats["prefix_hits"] += 1
                     stats["prefix_reused_tokens"] += reused_len
                     hit = True
+                    d1_admitted = True
                 else:
-                    should_pub = self.prefix_tree.admit_prefix(
-                        orig_ids, admission_min_hits=2
+                    d1_admitted = bool(
+                        self.prefix_tree.admit_prefix(orig_ids, admission_min_hits=2)
                     )
                     self.prefix_tree.record(
                         match, restored=False, count_for_circuit_breaker=False
                     )
                     stats["prefix_misses"] += 1
-                    if should_pub:
-                        key = chain_key(ROOT_KEY, orig_ids[:_PREFIX_CHUNK])
-                        if (
-                            not self.prefix_tree.has_snapshot(key)
-                            and key not in in_flight_keys
-                        ):
-                            in_flight_keys.add(key)
-                            publish_meta[slot.slot_id] = (
-                                key,
-                                list(orig_ids[:_PREFIX_CHUNK]),
-                            )
+
                 if (
                     disk_on
                     and self.prefix_disk_store is not None
-                    and match_limit >= self.prefix_disk_store.min_disk_tokens
-                    and match_limit > reused_len
+                    and full_limit >= self.prefix_disk_store.min_disk_tokens
+                    and full_limit > reused_len
                 ):
                     fkey = chain_key(ROOT_KEY, orig_ids[:_PREFIX_CHUNK])
                     if self.prefix_disk_store.is_admitted(
-                        first_chunk_key=fkey, total_tokens=match_limit
+                        first_chunk_key=fkey, total_tokens=full_limit
                     ):
                         if self.prefix_disk_snapshot_stride > 0:
                             b_positions = snapshot_boundaries(
                                 reused_len,
-                                match_limit,
+                                full_limit,
                                 chunk_tokens=_PREFIX_CHUNK,
                                 snapshot_stride=self.prefix_disk_snapshot_stride,
                                 include_deepest=True,
                             )
                         else:
-                            b_positions = [match_limit]
+                            b_positions = [full_limit]
                         keys_by_pos: dict[int, str] = {}
                         cur_k = ROOT_KEY
-                        for d_i in range(match_limit // _PREFIX_CHUNK):
+                        for d_i in range(full_limit // _PREFIX_CHUNK):
                             cur_k = chain_key(
                                 cur_k,
                                 orig_ids[
@@ -810,19 +1062,44 @@ class FastQwen4RollingEngine:
                                 and tk not in in_flight_keys
                             ):
                                 in_flight_keys.add(tk)
-                                targets.append((tk, pos, pos == match_limit))
+                                targets.append((tk, pos, pos == full_limit))
                         if targets:
                             deep_publish_meta[slot.slot_id] = [
                                 targets,
-                                list(orig_ids[:match_limit]),
-                                match_limit,
+                                list(orig_ids[:full_limit]),
+                                full_limit,
                                 reused_len // _PREFIX_CHUNK,
                             ]
 
-            if has_shared_qsa and not hit:
+                # RAM multi-chunk 2-hit admission (`fs-xjs9`): schedule exact shared boundary
+                # when disk deep-publish is not already handling this slot.
+                if slot.slot_id not in deep_publish_meta:
+                    ram_target = self._observe_ram_prefix_target(
+                        orig_ids,
+                        full_limit=full_limit,
+                        reused_len=reused_len,
+                        d1_admitted=d1_admitted,
+                        in_flight_keys=in_flight_keys,
+                    )
+                    if ram_target is not None:
+                        tgt_key, tgt_len = ram_target
+                        in_flight_keys.add(tgt_key)
+                        if tgt_len == _PREFIX_CHUNK:
+                            publish_meta[slot.slot_id] = (
+                                tgt_key,
+                                list(orig_ids[:_PREFIX_CHUNK]),
+                            )
+                        else:
+                            ram_deep_publish_meta[slot.slot_id] = (
+                                tgt_key,
+                                tgt_len,
+                                list(orig_ids[:tgt_len]),
+                            )
+
+            if has_shared_qsa and (not hit or reused_len != shared_qsa_len):
                 raise RuntimeError(
-                    f"Shared-prefix QSA cache attached ({_PREFIX_CHUNK} tokens) but slot {slot.slot_id} "
-                    f"missed prefix tree (prefix_elig={prefix_elig}, prompt_len={len(orig_ids)})"
+                    f"Shared-prefix QSA cache attached ({shared_qsa_len} tokens) but slot {slot.slot_id} "
+                    f"missed prefix tree (reused={reused_len}, prefix_elig={prefix_elig}, prompt_len={len(orig_ids)})"
                 )
             if hit:
                 suffix_queues[slot.slot_id] = list(orig_ids[reused_len:]) + upfront
@@ -873,45 +1150,14 @@ class FastQwen4RollingEngine:
                     if meta is None or s.last_streams is None:
                         continue
                     key, tok_chunk = meta
-                    if self.prefix_tree.has_snapshot(key):
-                        continue
-                    qsa_snaps, snap_payload = self._capture_prefix_snapshot(
-                        cache, s.slot_id, s.last_streams
+                    self._publish_ram_prefix_snapshot(
+                        cache,
+                        s,
+                        key=key,
+                        toks=tok_chunk,
+                        target_len=_PREFIX_CHUNK,
+                        stats=stats,
                     )
-                    total_bytes = payload_nbytes(qsa_snaps) + payload_nbytes(
-                        snap_payload
-                    )
-                    if total_bytes > self.prefix_tree.byte_budget:
-                        stats["prefix_publish_rejected"] += 1
-                        continue
-                    all_arrs: list[mx.array] = []
-                    for qsnap in qsa_snaps.values():
-                        all_arrs.extend(qsnap.arrays())
-                    for gsnap in snap_payload["gdn"].values():
-                        all_arrs.extend(gsnap.arrays())
-                    for psnap in snap_payload["ple"].values():
-                        all_arrs.append(psnap.conv)
-                    all_arrs.append(snap_payload["last_streams"])
-                    mx.eval(*all_arrs)  # guard: allow-eval
-
-                    inserted_key = self.prefix_tree.insert(
-                        parent=None,
-                        depth=1,
-                        tokens=tok_chunk,
-                        chunk=qsa_snaps,
-                    )
-                    if inserted_key is None:
-                        stats["prefix_publish_rejected"] += 1
-                        continue
-                    ok = self.prefix_tree.attach_snapshot(
-                        inserted_key,
-                        snap_payload,
-                        rollback_keys_on_fail=[inserted_key],
-                    )
-                    if ok:
-                        stats["prefix_published"] += 1
-                    else:
-                        stats["prefix_publish_rejected"] += 1
 
         # Stage B: prefill remaining suffixes, packed within the admitted window by schema & length.
         remaining_slots = [s for s in window_slots if suffix_queues[s.slot_id]]
@@ -947,6 +1193,11 @@ class FastQwen4RollingEngine:
                     next_target = dmeta[0][0][1]
                     if s.next_position < next_target:
                         rem_w = min(rem_w, next_target - s.next_position)
+                rmeta = ram_deep_publish_meta.get(s.slot_id)
+                if rmeta is not None:
+                    r_target = rmeta[1]
+                    if s.next_position < r_target:
+                        rem_w = min(rem_w, r_target - s.next_position)
                 lens.append(rem_w)
             max_w = max(lens)
             toks_np = np.zeros((len(wave), max_w), dtype=np.int32)
@@ -979,6 +1230,23 @@ class FastQwen4RollingEngine:
             del out
             if wave_arrs:
                 mx.eval(*wave_arrs)  # guard: allow-eval
+            if ram_deep_publish_meta and self.prefix_tree is not None:
+                for s in wave:
+                    rmeta = ram_deep_publish_meta.get(s.slot_id)
+                    if rmeta is None or s.last_streams is None:
+                        continue
+                    r_key, r_target_len, r_toks = rmeta
+                    if s.next_position != r_target_len:
+                        continue
+                    ram_deep_publish_meta.pop(s.slot_id, None)
+                    self._publish_ram_prefix_snapshot(
+                        cache,
+                        s,
+                        key=r_key,
+                        toks=r_toks,
+                        target_len=r_target_len,
+                        stats=stats,
+                    )
             if deep_publish_meta and self.prefix_tree is not None:
                 for s in wave:
                     dmeta = deep_publish_meta.get(s.slot_id)
@@ -1204,45 +1472,90 @@ class FastQwen4RollingEngine:
                 head_dim=int(getattr(cfg, "head_dim", 256)),
             )
         shared_qsa_snaps: dict[int, QSASnapshot] | None = None
+        shared_qsa_len = 0
         if (
-            eff_b_slots >= 2
+            eff_b_slots >= 8
             and self.prefix_tree is not None
             and self.prefix_disk_store is None
             and n_docs >= 2
             and all(len(p) >= _PREFIX_CHUNK for p in prompt_ids_list)
             and all(el >= _PREFIX_CHUNK for el in eff_prefix_lens)
         ):
-            pfx0 = prompt_ids_list[0][:_PREFIX_CHUNK]
-            if all(p[:_PREFIX_CHUNK] == pfx0 for p in prompt_ids_list[1:]):
+            max_common_elig = min(
+                min(len(p) for p in prompt_ids_list),
+                min(eff_prefix_lens),
+            )
+            max_common_chunks = min(
+                max_common_elig // _PREFIX_CHUNK, _MAX_RAM_PREFIX_CHUNKS
+            )
+            p0 = prompt_ids_list[0]
+            common_chunks = 0
+            for c_idx in range(max_common_chunks):
+                s0 = c_idx * _PREFIX_CHUNK
+                s1 = s0 + _PREFIX_CHUNK
+                ref_chunk = p0[s0:s1]
+                if all(p[s0:s1] == ref_chunk for p in prompt_ids_list[1:]):
+                    common_chunks = c_idx + 1
+                else:
+                    break
+            common_len = common_chunks * _PREFIX_CHUNK
+            if common_len >= _PREFIX_CHUNK:
                 pre_match = self.prefix_tree.match(
-                    prompt_ids_list[0], limit=_PREFIX_CHUNK, needs_snapshot=True
+                    p0, limit=common_len, needs_snapshot=True
                 )
                 if (
                     not pre_match.is_empty
-                    and pre_match.reused_tokens == _PREFIX_CHUNK
+                    and pre_match.reused_tokens >= _PREFIX_CHUNK
                     and pre_match.chunks
                     and pre_match.snapshot is not None
-                    and isinstance(pre_match.chunks[0], dict)
                 ):
-                    cand_qsa = pre_match.chunks[0]
-                    qsa_ok = True
-                    for li, layer in enumerate(model.layers):
-                        if layer.is_linear:
-                            continue
-                        qs = cand_qsa.get(li)
-                        if (
-                            not isinstance(qs, QSASnapshot)
-                            or qs.kv_mode != eff_kv_mode
-                            or (_PREFIX_CHUNK % int(qs.compress_ratio) != 0)
-                            or int(qs.pooled_keys.shape[1]) != (_PREFIX_CHUNK // int(qs.compress_ratio))
-                        ):
-                            qsa_ok = False
-                            break
-                    if qsa_ok:
-                        shared_qsa_snaps = cand_qsa
+                    cand_len = int(pre_match.reused_tokens)
+                    cand_qsa = (
+                        pre_match.chunks[-1]
+                        if isinstance(pre_match.chunks[-1], dict)
+                        else (
+                            pre_match.snapshot.get("qsa")
+                            if isinstance(pre_match.snapshot, dict)
+                            else None
+                        )
+                    )
+                    # Do not downgrade a batch if any doc has a deeper cached snapshot than cand_len.
+                    no_deeper = all(
+                        (
+                            (el // _PREFIX_CHUNK) * _PREFIX_CHUNK <= cand_len
+                            or int(
+                                self.prefix_tree.match(
+                                    p,
+                                    limit=(el // _PREFIX_CHUNK) * _PREFIX_CHUNK,
+                                    needs_snapshot=True,
+                                ).reused_tokens
+                            )
+                            == cand_len
+                        )
+                        for p, el in zip(prompt_ids_list, eff_prefix_lens)
+                    )
+                    if isinstance(cand_qsa, dict) and no_deeper:
+                        qsa_ok = True
+                        for li, layer in enumerate(model.layers):
+                            if layer.is_linear:
+                                continue
+                            qs = cand_qsa.get(li)
+                            if (
+                                not isinstance(qs, QSASnapshot)
+                                or qs.kv_mode != eff_kv_mode
+                                or int(qs.positions.shape[1]) != cand_len
+                                or (cand_len % int(qs.compress_ratio) != 0)
+                                or int(qs.pooled_keys.shape[1])
+                                != (cand_len // int(qs.compress_ratio))
+                            ):
+                                qsa_ok = False
+                                break
+                        if qsa_ok:
+                            shared_qsa_snaps = cand_qsa
+                            shared_qsa_len = cand_len
 
         alloc_cap = (
-            max(1, pass_capacity - _PREFIX_CHUNK)
+            max(1, pass_capacity - shared_qsa_len)
             if shared_qsa_snaps is not None
             else pass_capacity
         )
