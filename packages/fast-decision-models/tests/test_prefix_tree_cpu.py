@@ -29,7 +29,7 @@ def _repo_root() -> Path:
 
 
 def test_prefix_tree_stdlib_only_import_cpu() -> None:
-    """Importing `fast_decision_models.prefix_tree` stays 100% Python stdlib under `-B -I -S`."""
+    """Importing `fast_decision_models.prefix_tree` and top-level `PrefixTree` exports stays 100% stdlib under `-B -I -S`."""
     src_dir = _repo_root() / "src"
     code = (
         "import sys; "
@@ -38,6 +38,12 @@ def test_prefix_tree_stdlib_only_import_cpu() -> None:
         "banned = {'numpy', 'mlx', 'tokenizers', 'fast_shared', 'huggingface_hub', 'coremltools', 'torch'}; "
         "leaked = sorted(banned.intersection(sys.modules)); "
         "assert not leaked, f'Unexpected non-stdlib imports: {leaked}'; "
+        "from fast_decision_models import PrefixTree, PrefixMatch, recommended_prefix_budget_bytes; "
+        "assert PrefixTree is fast_decision_models.prefix_tree.PrefixTree; "
+        "assert PrefixMatch is fast_decision_models.prefix_tree.PrefixMatch; "
+        "assert recommended_prefix_budget_bytes(24 << 30) == (128 << 20); "
+        "leaked_after = sorted(banned.intersection(sys.modules)); "
+        "assert not leaked_after, f'Unexpected non-stdlib imports after lazy lookup: {leaked_after}'; "
         "print('OK')"
     )
     proc = subprocess.run(

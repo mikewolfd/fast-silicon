@@ -11,7 +11,26 @@ from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fast_shared.prefix_tree import (
+        DEFAULT_ADMISSION_MIN_HITS as DEFAULT_ADMISSION_MIN_HITS,
+        DEFAULT_ADMISSION_WINDOW as DEFAULT_ADMISSION_WINDOW,
+        DEFAULT_CHUNK_TOKENS as DEFAULT_CHUNK_TOKENS,
+        DEFAULT_CIRCUIT_BREAKER_MIN_LOOKUPS as DEFAULT_CIRCUIT_BREAKER_MIN_LOOKUPS,
+        DEFAULT_MIN_HIT_RATE as DEFAULT_MIN_HIT_RATE,
+        DEFAULT_ROLLING_WINDOW as DEFAULT_ROLLING_WINDOW,
+        ROOT_KEY as ROOT_KEY,
+        PrefixMatch as PrefixMatch,
+        PrefixTree as PrefixTree,
+        chain_key as chain_key,
+        dequantize_gdn_state_block32 as dequantize_gdn_state_block32,
+        payload_nbytes as payload_nbytes,
+        quantize_gdn_state_block32 as quantize_gdn_state_block32,
+        recommended_prefix_budget_bytes as recommended_prefix_budget_bytes,
+        snapshot_boundaries as snapshot_boundaries,
+    )
 
 __all__ = [
     "DEFAULT_ADMISSION_MIN_HITS",
@@ -39,18 +58,24 @@ def _load_shared_prefix_tree() -> Any:
     try:
         return import_module("fast_shared.prefix_tree")
     except ModuleNotFoundError:
-        candidate = Path(__file__).resolve().parents[3] / "fast-shared" / "src" / "fast_shared" / "prefix_tree.py"
-        if candidate.is_file():
-            mod_name = "_fast_shared_prefix_tree_isolated"
-            existing = sys.modules.get(mod_name)
-            if existing is not None:
-                return existing
-            spec = spec_from_file_location(mod_name, candidate)
-            if spec is not None and spec.loader is not None:
-                mod = module_from_spec(spec)
-                sys.modules[mod_name] = mod
-                spec.loader.exec_module(mod)
-                return mod
+        parents = Path(__file__).resolve().parents
+        if len(parents) > 3:
+            candidate = parents[3] / "fast-shared" / "src" / "fast_shared" / "prefix_tree.py"
+            if candidate.is_file():
+                mod_name = "_fast_shared_prefix_tree_isolated"
+                existing = sys.modules.get(mod_name)
+                if existing is not None:
+                    return existing
+                spec = spec_from_file_location(mod_name, candidate)
+                if spec is not None and spec.loader is not None:
+                    mod = module_from_spec(spec)
+                    sys.modules[mod_name] = mod
+                    try:
+                        spec.loader.exec_module(mod)
+                    except BaseException:
+                        sys.modules.pop(mod_name, None)
+                        raise
+                    return mod
         raise
 
 

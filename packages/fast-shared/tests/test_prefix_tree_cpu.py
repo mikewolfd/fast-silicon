@@ -163,13 +163,25 @@ def test_prefix_tree_admit_prefix_interactive_bypass_and_short_tokens_cpu() -> N
         pt.record(empty, restored=False, count_for_circuit_breaker=True)
     assert pt.circuit_breaker_open is True
 
-    # Non-interactive is blocked by circuit breaker; interactive bypasses both breaker and admission_min_hits=2.
+    # Non-interactive is blocked by circuit breaker; interactive bypasses both breaker and admission_min_hits=2 on sightings=1.
     toks = [1, 2, 3, 4, 5]
     assert pt.admit_prefix(toks, profile="auto", sightings=1) is False
     assert ds.observed == []
 
-    assert pt.admit_prefix(toks, profile="interactive", sightings=2) is True
-    assert ds.observed == [(chain_key(ROOT_KEY, toks[:4]), 2)]
+    assert pt.admit_prefix(toks, profile="interactive", sightings=1) is True
+    assert ds.observed == [(chain_key(ROOT_KEY, toks[:4]), 1)]
+    # A subsequent depth-1 insert of the just-admitted root chunk must NOT double-observe disk_store.
+    assert pt.insert(parent=None, tokens=toks[:4], depth=1, chunk=b"kv") == chain_key(ROOT_KEY, toks[:4])
+    assert ds.observed == [(chain_key(ROOT_KEY, toks[:4]), 1)]
+
+    # Verify sightings=2 forwarding to disk_store.observe even when admission_min_hits=3 (> sightings).
+    ds.observed.clear()
+    pt_h3 = PrefixTree(chunk_tokens=4, byte_budget=4096, admission_min_hits=3, disk_store=ds)
+    toks2 = [21, 22, 23, 24, 25]
+    assert pt_h3.admit_prefix(toks2, profile="interactive", sightings=2) is True
+    assert ds.observed == [(chain_key(ROOT_KEY, toks2[:4]), 2)]
+    assert pt_h3.insert(parent=None, tokens=toks2[:4], depth=1, chunk=b"kv") == chain_key(ROOT_KEY, toks2[:4])
+    assert ds.observed == [(chain_key(ROOT_KEY, toks2[:4]), 2)]
 
     # Interactive with short tokens (< chunk_tokens) returns True without crashing or observing disk_store.
     ds.observed.clear()

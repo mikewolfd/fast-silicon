@@ -743,7 +743,13 @@ class PrefixTree:
         sightings: int = 1,
         admission_min_hits: int | None = None,
     ) -> bool:
-        """Gate prefix snapshot writes on repeated chunk sightings to block cold-cache thrash."""
+        """Gate prefix snapshot writes on repeated chunk sightings to block cold-cache thrash.
+
+        When ``profile == "interactive"`` and ``byte_budget > 0``, returns ``True`` immediately
+        (bypassing ``admission_min_hits`` and ``circuit_breaker_open`` while still calling
+        ``disk_store.observe(...)`` when a disk store is attached and ``len(tokens) >= self.chunk_tokens``).
+        Callers should still check ``len(tokens) >= self.chunk_tokens`` before calling ``insert()``.
+        """
         prof_norm = str(profile).strip().lower()
         if prof_norm in ("off", "never", "disabled", "none"):
             return False
