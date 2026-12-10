@@ -1747,3 +1747,153 @@ def test_inspect_external_flock_holder_live_and_fail_soft(tmp_path: Path) -> Non
         holder.wait(timeout=5.0)
 
     assert inspect_external_flock_holder(lock_file, timeout_sec=5.0) is None
+
+
+# ---------------------------------------------------------------------------
+# 14. Review regressions: plan_wired precedence, pause idempotency, root lsof
+# ---------------------------------------------------------------------------
+
+
+def test_build_child_env_and_executor_preserve_backend_plan_wired_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
+    expected_50 = int(48.0 * 0.50 * (1 << 30))
+    expected_78 = int(48.0 * 0.78 * (1 << 30))
+    explicit_kwarg = 16 * (1 << 30)
+
+    # Unit precedence: spec_env/base_env > explicit kwarg > plan_wired > fallback 0.78.
+    plan_env_50 = {SAFE_WIRED_LIMIT_BYTES_ENV: str(expected_50)}
+    env_plan_wins = build_child_env(
+        PlacementRequest(cpu_cores=1),
+        base_env={},
+        plan_env=plan_env_50,
+        system="Darwin",
+        host_ram_gb=48.0,
+    )
+    assert env_plan_wins[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_50)
+
+    env_kwarg_wins = build_child_env(
+        PlacementRequest(cpu_cores=1),
+        base_env={},
+        plan_env=plan_env_50,
+        system="Darwin",
+        host_ram_gb=48.0,
+        safe_wired_limit_bytes=explicit_kwarg,
+    )
+    assert env_kwarg_wins[SAFE_WIRED_LIMIT_BYTES_ENV] == str(explicit_kwarg)
+
+    env_spec_wins = build_child_env(
+        PlacementRequest(cpu_cores=1),
+        base_env={},
+        plan_env=plan_env_50,
+        spec_env={SAFE_WIRED_LIMIT_BYTES_ENV: "123456789"},
+        system="Darwin",
+        host_ram_gb=48.0,
+        safe_wired_limit_bytes=explicit_kwarg,
+    )
+    assert env_spec_wins[SAFE_WIRED_LIMIT_BYTES_ENV] == "123456789"
+
+    env_fallback = build_child_env(
+        PlacementRequest(cpu_cores=1),
+        base_env={},
+        plan_env={},
+        system="Darwin",
+        host_ram_gb=48.0,
+    )
+    assert env_fallback[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_78)
+
+    # End-to-end: DarwinTaskpolicyPlacement(caps, max_uma_fraction=0.50) through JobExecutor
+    # preserves the 0.50 plan_wired limit instead of clobbering it with 0.78.
+    caps_48g = HostPlacementCaps(
+        system="Darwin",
+        cpu_cores=14,
+        perf_cores=10,
+        eff_cores=4,
+        has_taskpolicy=(sys.platform == "darwin"),
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+        mem_gb=48.0,
+    )
+    backend = DarwinTaskpolicyPlacement(caps_48g, max_uma_fraction=0.50)
+    executor = JobExecutor(placement_backend=backend)
+    out_json = tmp_path / "wired_50.json"
+    code = (
+        "import json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text("
+        "json.dumps({'wired': os.environ.get('FAST_WORKER_SAFE_WIRED_LIMIT_BYTES')}))"
+    )
+    receipt = executor.run(
+        ExecutionSpec(
+            job_id="plan-wired-50-pct",
+            cmd=[sys.executable, "-c", code, str(out_json)],
+            placement=PlacementRequest(core_tier="perf", cpu_cores=1),
+            log_path=str(tmp_path / "wired_50.log"),
+        )
+    )
+    assert receipt.state == "succeeded"
+    dumped = json.loads(out_json.read_text(encoding="utf-8"))
+    assert dumped["wired"] == str(expected_50)
+
+
+def test_double_pause_increments_paused_count_only_once(tmp_path: Path) -> None:
+    executor = JobExecutor()
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="double-pause-count",
+            cmd=[sys.executable, "-c", "import time; time.sleep(0.2); print('done')"],
+            log_path=str(tmp_path / "double_pause.log"),
+            pausable=True,
+        )
+    )
+    try:
+        time.sleep(0.06)
+        assert handle.pause() is True
+        assert handle.is_paused is True
+        # Second pause while already paused must NOT double-count _paused_count!
+        assert handle.pause() is True
+        assert handle.is_paused is True
+        assert handle._paused_count == 1
+
+        assert handle.resume() is True
+        assert handle.is_paused is False
+
+        # Pausing again after a resume DOES count as a second pause cycle.
+        assert handle.pause() is True
+        assert handle._paused_count == 2
+        assert handle.resume() is True
+    finally:
+        receipt = handle.wait(timeout=5.0)
+    assert receipt.state == "succeeded"
+    assert receipt.paused_count == 2
+
+
+def test_inspect_external_flock_holder_omits_uid_filter_when_root(tmp_path: Path) -> None:
+    lock_file = tmp_path / "uid_filter.lock"
+    lock_file.write_bytes(b"")
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="p99999\ncpython3\n", stderr="")
+
+    with (
+        mock.patch("fast_worker.legacy_lock.shutil.which", return_value="/usr/sbin/lsof"),
+        mock.patch("fast_worker.legacy_lock.subprocess.run", side_effect=_fake_run),
+        mock.patch("fast_worker.legacy_lock.os.getuid", return_value=501),
+    ):
+        assert inspect_external_flock_holder(lock_file) == "pid=99999 cmd=python3"
+
+    with (
+        mock.patch("fast_worker.legacy_lock.shutil.which", return_value="/usr/sbin/lsof"),
+        mock.patch("fast_worker.legacy_lock.subprocess.run", side_effect=_fake_run),
+        mock.patch("fast_worker.legacy_lock.os.getuid", return_value=0),
+    ):
+        assert inspect_external_flock_holder(lock_file) == "pid=99999 cmd=python3"
+
+    assert len(seen_cmds) == 2
+    assert "-a" in seen_cmds[0] and "-u" in seen_cmds[0] and "501" in seen_cmds[0]
+    assert "-u" not in seen_cmds[1] and "-a" not in seen_cmds[1]
