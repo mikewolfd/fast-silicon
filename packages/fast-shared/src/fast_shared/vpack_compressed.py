@@ -50,11 +50,14 @@ from .cpu_kernels import (
     e8_2b_score_dense_fastscan,
     e8_2b_score_maxsim_fastscan,
     e8_2b_topk_dense_fastscan,
+    fp16_maxsim_rerank_candidates_fast,
     gw1b_1bq_maxsim_search_topk_fast,
     gw1b_1bq_score_dense,
     gw1b_1bq_score_maxsim_fast,
     gw1b_1bq_topk_dense,
+    gw1b_4bq_maxsim_search_topk_fast,
     gw1b_4bq_score_dense_fast,
+    gw1b_4bq_score_maxsim_fast,
     gw1b_4bq_topk_dense_fast,
     l5_r4_maxsim_search_topk_fastscan,
     l5_r4_score_dense_fastscan,
@@ -65,6 +68,7 @@ from .cpu_kernels import (
     pq4d_c16_score_dense_fastscan,
     pq4d_c16_score_maxsim_fastscan,
     pq4d_c16_topk_dense_fastscan,
+    rabitq_siftmax_maxsim_topk_fast,
 )
 from .retrieval_index import (
     EMB2_Q512_QR_VECTOR_SPACE,
@@ -90,6 +94,8 @@ VALID_L5_R4_ALPHA_MODES: frozenset[str] = frozenset({"1a", "4a"})
 L5R4AlphaMode = Literal["1a", "4a"]
 VALID_DC_NEG_AGGS: frozenset[str] = frozenset({"sum", "mean", "max"})
 DCNegAgg = Literal["sum", "mean", "max"]
+VALID_VPACK_PRUNE_MODES: frozenset[str] = frozenset({"none", "siftmax"})
+VPackPruneMode = Literal["none", "siftmax"]
 
 DEFAULT_FWHT_SEED: int = 2026
 DEFAULT_DENSE_RERANK_TOP_R: int = 100
@@ -222,6 +228,29 @@ def _validate_query_bits_opt(query_bits: int | None) -> int | None:
     if qb not in (1, 4):
         raise ValueError(f"query_bits must be 1, 4, or None, got {query_bits!r}")
     return qb
+
+
+def validate_prune_mode(prune_mode: str) -> VPackPruneMode:
+    """Validate MaxSim pruning mode (`'none'` default or opt-in `'siftmax'`)."""
+    if type(prune_mode) is not str or prune_mode not in VALID_VPACK_PRUNE_MODES:
+        raise ValueError(
+            f"Unsupported prune_mode {prune_mode!r}; expected one of {sorted(VALID_VPACK_PRUNE_MODES)}"
+        )
+    return prune_mode  # type: ignore[return-value]
+
+
+def _resolve_siftmax_t_sigma(q_toks: int, t_sigma: float | None) -> float:
+    """Resolve safe probabilistic RaBitQ/SiftMax `t_sigma` (`0.0` multi-token, `1.5` single-token; never defaults to `inf`)."""
+    if t_sigma is None:
+        return 0.0 if int(q_toks) > 1 else 1.5
+    if isinstance(t_sigma, (bool, np.bool_)) or not isinstance(
+        t_sigma, (int, float, np.floating, np.integer)
+    ):
+        raise ValueError(f"siftmax_t_sigma must be a non-negative float or None, got {t_sigma!r}")
+    val = float(t_sigma)
+    if math.isnan(val) or val < 0.0:
+        raise ValueError(f"siftmax_t_sigma must be >= 0.0 (or None), got {t_sigma!r}")
+    return val
 
 
 def _resolve_dc_top_k(k: int | None, top_k: int | None) -> int:
@@ -3195,6 +3224,182 @@ def quantize_query_4bit_planes_cpu(q_rot: np.ndarray) -> tuple[np.ndarray, np.nd
         bits = (k_blk >> np.uint32(bp)) & np.uint32(1)
         planes[:, bp, :] = np.sum(bits << shifts, axis=-1, dtype=np.uint32)
     return np.ascontiguousarray(planes, dtype=np.uint32), np.ascontiguousarray(delta, dtype=np.float32)
+
+
+def _build_siftmax_tables_cpu(
+    rr_store: np.ndarray,
+    mu_f32: np.ndarray,
+    r1_f32: np.ndarray,
+    r2_f32: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Lazily compute per-token RaBitQ/SiftMax metadata against `rr_store` (bounded-RAM chunked build, zero format change)."""
+    n_vecs, dim = int(rr_store.shape[0]), int(rr_store.shape[1])
+    n_bytes = dim // 8
+    d_bits = np.empty((n_vecs, n_bytes), dtype=np.uint8)
+    d_pop_sign = np.empty((n_vecs,), dtype=np.float32)
+    d_bias = np.empty((n_vecs,), dtype=np.float32)
+    d_scale = np.empty((n_vecs,), dtype=np.float32)
+    d_sigma = np.empty((n_vecs,), dtype=np.float32)
+    d_det_scale = np.empty((n_vecs,), dtype=np.float32)
+    d_det_eta = np.empty((n_vecs,), dtype=np.float32)
+    d_norm = np.empty((n_vecs,), dtype=np.float32)
+    if n_vecs == 0:
+        return {
+            "d_bits": d_bits,
+            "d_pop_sign": d_pop_sign,
+            "d_bias": d_bias,
+            "d_scale": d_scale,
+            "d_sigma": d_sigma,
+            "d_det_scale": d_det_scale,
+            "d_det_eta": d_det_eta,
+            "d_norm": d_norm,
+        }
+
+    sqrt_d = math.sqrt(float(dim))
+    sqrt_dm1 = math.sqrt(float(max(1, dim - 1)))
+    bitwise_count = getattr(np, "bitwise_count", None)
+    chunk = 8192
+    for st in range(0, n_vecs, chunk):
+        ed = min(st + chunk, n_vecs)
+        df32 = rr_store[st:ed].astype(np.float32)
+        d_orig_n2 = np.sum(df32.astype(np.float64) ** 2, axis=1)
+        zero_m = d_orig_n2 < 1e-12
+        xc = df32 - mu_f32[None, :]
+        xrot = fwht128x2(xc, r1_f32, r2_f32)
+        xrot64 = xrot.astype(np.float64)
+        x_norm = np.linalg.norm(xrot64, axis=1)
+        safe_n = np.maximum(x_norm, 1e-12)
+        gamma = np.clip(np.sum(np.abs(xrot64), axis=1) / (safe_n * sqrt_d), 1e-6, 1.0)
+        sin_phi = np.sqrt(np.maximum(0.0, 1.0 - gamma * gamma))
+
+        bits_u32 = pack_sign_bits_u32(xrot)
+        bits_u8 = bits_u32.view(np.uint8).reshape(ed - st, n_bytes)
+        if bitwise_count is not None:
+            d_pop = np.sum(bitwise_count(bits_u8), axis=1, dtype=np.int32)
+        else:
+            d_pop = np.sum(_POPCOUNT_U8[bits_u8], axis=1, dtype=np.int32)
+
+        pop_s = (2.0 * d_pop.astype(np.float64) - float(dim)).astype(np.float32)
+        bias_c = (0.5 * (d_orig_n2 - 1.0) - 0.5 * (x_norm * x_norm)).astype(np.float32)
+        scale_c = (x_norm / (gamma * sqrt_d)).astype(np.float32)
+        sigma_c = (x_norm * sin_phi / (gamma * sqrt_dm1)).astype(np.float32)
+        det_sc_c = (gamma * x_norm / sqrt_d).astype(np.float32)
+        det_eta_c = (x_norm * sin_phi).astype(np.float32)
+        norm_c = x_norm.astype(np.float32)
+
+        if bool(np.any(zero_m)):
+            bits_u8 = bits_u8.copy()
+            bits_u8[zero_m] = np.uint8(0)
+            pop_s[zero_m] = np.float32(0.0)
+            bias_c[zero_m] = np.float32(0.0)
+            scale_c[zero_m] = np.float32(0.0)
+            sigma_c[zero_m] = np.float32(0.0)
+            det_sc_c[zero_m] = np.float32(0.0)
+            det_eta_c[zero_m] = np.float32(0.0)
+            norm_c[zero_m] = np.float32(-1.0)
+
+        d_bits[st:ed] = bits_u8
+        d_pop_sign[st:ed] = pop_s
+        d_bias[st:ed] = bias_c
+        d_scale[st:ed] = scale_c
+        d_sigma[st:ed] = sigma_c
+        d_det_scale[st:ed] = det_sc_c
+        d_det_eta[st:ed] = det_eta_c
+        d_norm[st:ed] = norm_c
+
+    return {
+        "d_bits": d_bits,
+        "d_pop_sign": d_pop_sign,
+        "d_bias": d_bias,
+        "d_scale": d_scale,
+        "d_sigma": d_sigma,
+        "d_det_scale": d_det_scale,
+        "d_det_eta": d_det_eta,
+        "d_norm": d_norm,
+    }
+
+
+def _prepare_siftmax_queries_cpu(
+    q_f16: np.ndarray,
+    mu_f32: np.ndarray,
+    r1_f32: np.ndarray,
+    r2_f32: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Prepare 4-bit asymmetric RaBitQ/SiftMax query bitplanes & bounds for `[N_qtok, D]` FP16-rounded queries."""
+    q2 = np.ascontiguousarray(q_f16, dtype=np.float32)
+    n_qt, dim = int(q2.shape[0]), int(q2.shape[1])
+    n_bytes = dim // 8
+    if n_qt == 0:
+        return {
+            "q_planes": np.empty((0, 4, n_bytes), dtype=np.uint8),
+            "q_min": np.empty((0,), dtype=np.float32),
+            "q_delta": np.empty((0,), dtype=np.float32),
+            "q_sum_u": np.empty((0,), dtype=np.float32),
+            "q_norm": np.empty((0,), dtype=np.float32),
+            "q_const": np.empty((0,), dtype=np.float32),
+            "q_4b_err": np.empty((0,), dtype=np.float32),
+        }
+    qc = q2 - mu_f32[None, :]
+    qrot = fwht128x2(qc, r1_f32, r2_f32)
+    q_orig_n2 = np.sum(q2.astype(np.float64) ** 2, axis=1)
+    q_n2 = np.sum(qrot.astype(np.float64) ** 2, axis=1)
+    q_norm = np.ascontiguousarray(np.sqrt(np.maximum(0.0, q_n2)).astype(np.float32))
+    q_const = np.ascontiguousarray((0.5 * (q_orig_n2 + 1.0) - 0.5 * q_n2).astype(np.float32))
+
+    q_min = np.min(qrot, axis=1).astype(np.float32)
+    q_max = np.max(qrot, axis=1).astype(np.float32)
+    q_delta = np.maximum(np.float32(1e-12), (q_max - q_min) / np.float32(15.0)).astype(np.float32)
+    u4_f = np.clip(np.rint((qrot - q_min[:, None]) / q_delta[:, None]), 0.0, 15.0)
+    u4 = np.where(np.isfinite(u4_f), u4_f, 0.0).astype(np.uint8)
+    q_hat_4b = q_min[:, None] + q_delta[:, None] * u4.astype(np.float32)
+    q_4b_err = np.ascontiguousarray(
+        np.linalg.norm((qrot - q_hat_4b).astype(np.float64), axis=1).astype(np.float32)
+    )
+    q_sum_u = np.ascontiguousarray(np.sum(u4, axis=1, dtype=np.float32))
+
+    n_words = dim // 32
+    shifts = np.arange(32, dtype=np.uint32)
+    u4_blk = u4.astype(np.uint32).reshape(n_qt, n_words, 32)
+    planes_u32 = np.empty((n_qt, 4, n_words), dtype=np.uint32)
+    for bp in range(4):
+        bits = (u4_blk >> np.uint32(bp)) & np.uint32(1)
+        planes_u32[:, bp, :] = np.sum(bits << shifts, axis=-1, dtype=np.uint32)
+    q_planes = np.ascontiguousarray(planes_u32.view(np.uint8).reshape(n_qt, 4, n_bytes), dtype=np.uint8)
+    return {
+        "q_planes": q_planes,
+        "q_min": np.ascontiguousarray(q_min, dtype=np.float32),
+        "q_delta": np.ascontiguousarray(q_delta, dtype=np.float32),
+        "q_sum_u": q_sum_u,
+        "q_norm": q_norm,
+        "q_const": q_const,
+        "q_4b_err": q_4b_err,
+    }
+
+
+def _rerank_maxsim_fp16_candidates_cpu(
+    q_normed: np.ndarray,
+    rr_store: np.ndarray,
+    offs: np.ndarray,
+    cand_docs: np.ndarray,
+    *,
+    q_neg_normed: np.ndarray | None = None,
+    alpha: float = 0.0,
+    neg_agg: DCNegAgg = "sum",
+) -> np.ndarray:
+    """SIMD C++17 FP16 Stage-2 MaxSim (or DC-MaxSim) candidate reranker matching exact FP16 query rounding."""
+    q_f16 = q_normed.astype(np.float16).astype(np.float32)
+    c_i32 = np.ascontiguousarray(cand_docs, dtype=np.int32)
+    s_pos = fp16_maxsim_rerank_candidates_fast(q_f16, rr_store, offs, c_i32, agg="sum")
+    if q_neg_normed is None or alpha == 0.0 or int(q_neg_normed.shape[-2]) == 0:
+        return s_pos
+    q_neg_f16 = q_neg_normed.astype(np.float16).astype(np.float32)
+    s_neg = fp16_maxsim_rerank_candidates_fast(q_neg_f16, rr_store, offs, c_i32, agg=neg_agg)
+    n_docs = max(0, int(offs.size) - 1)
+    if n_docs == 0:
+        return np.full_like(s_pos, np.float32(-1e30))
+    safe_c = np.clip(c_i32, 0, n_docs - 1)
+    valid = (c_i32 >= 0) & (c_i32 < n_docs) & ((offs[safe_c + 1] - offs[safe_c]) > 0)
+    return np.where(valid, s_pos - np.float32(alpha) * s_neg, np.float32(-1e30)).astype(np.float32)
 
 
 def quantize_query_4bit_planes_mlx(q_rot: Any) -> tuple[Any, Any]:
@@ -6666,6 +6871,7 @@ class CompressedVPackIndex:
     _r2_f32: np.ndarray = field(init=False, repr=False)
     _mlx_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _pq4d_fastscan_blocks: np.ndarray | None = field(default=None, init=False, repr=False)
+    _siftmax_cache: dict[str, np.ndarray] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.codec = validate_v3_codec(self.codec)
@@ -6741,10 +6947,77 @@ class CompressedVPackIndex:
             self._pq4d_fastscan_blocks = pack_pq4d_c16_fastscan_blocks(self.codes_u32)
         return self._pq4d_fastscan_blocks
 
+    def _get_siftmax_tables(self, rr_store: np.ndarray) -> dict[str, np.ndarray]:
+        """Lazily build & cache per-token RaBitQ/SiftMax pruning tables when `prune_mode='siftmax'` is requested."""
+        if rr_store is self.rerank_fp16:
+            if self._siftmax_cache is None:
+                self._siftmax_cache = _build_siftmax_tables_cpu(
+                    rr_store, self.mu_f32, self._r1_f32, self._r2_f32
+                )
+            return self._siftmax_cache
+        return _build_siftmax_tables_cpu(rr_store, self.mu_f32, self._r1_f32, self._r2_f32)
+
+    def _search_maxsim_siftmax_cpu(
+        self,
+        q_normed: np.ndarray,
+        offs: np.ndarray,
+        k: int,
+        *,
+        rr_store: np.ndarray,
+        allow_bitset: np.ndarray | None,
+        allowed_docs: np.ndarray | None,
+        t_sigma: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Run opt-in C++17 SIMD probabilistic RaBitQ/SiftMax pruning over exact FP16 Stage-2."""
+        n_q, q_toks, dim = int(q_normed.shape[0]), int(q_normed.shape[1]), int(q_normed.shape[2])
+        n_docs = max(0, int(offs.size) - 1)
+        if n_q == 0 or n_docs == 0 or (allowed_docs is not None and int(allowed_docs.size) == 0):
+            return (
+                np.full((n_q, k), -1, dtype=np.int32),
+                np.full((n_q, k), np.float32(-1e30), dtype=np.float32),
+            )
+        tables = self._get_siftmax_tables(rr_store)
+        q_f16 = np.ascontiguousarray(
+            q_normed.astype(np.float16).astype(np.float32).reshape(n_q * q_toks, dim),
+            dtype=np.float32,
+        )
+        q_offs = np.arange(0, (n_q + 1) * q_toks, q_toks, dtype=np.int32)
+        q_prep = _prepare_siftmax_queries_cpu(q_f16, self.mu_f32, self._r1_f32, self._r2_f32)
+        use_doc_ids = allowed_docs is not None and (
+            int(allowed_docs.size) * 4 <= n_docs or int(allowed_docs.size) <= 512
+        )
+        res_i, res_s = rabitq_siftmax_maxsim_topk_fast(
+            q_f16,
+            q_prep["q_planes"],
+            q_prep["q_min"],
+            q_prep["q_delta"],
+            q_prep["q_sum_u"],
+            q_prep["q_norm"],
+            q_prep["q_const"],
+            q_prep["q_4b_err"],
+            q_offs,
+            tables["d_bits"],
+            tables["d_pop_sign"],
+            tables["d_bias"],
+            tables["d_scale"],
+            tables["d_sigma"],
+            tables["d_det_scale"],
+            tables["d_det_eta"],
+            tables["d_norm"],
+            rr_store,
+            offs,
+            k=int(k),
+            t_sigma=float(t_sigma),
+            allow_bitset=None if use_doc_ids else allow_bitset,
+            doc_ids=allowed_docs if use_doc_ids else None,
+        )
+        return res_i, res_s
+
     def release_views(self) -> None:
         """Drop all buffer references (used before closing backing `mmap` handles)."""
         self._mlx_cache.clear()
         self._pq4d_fastscan_blocks = None
+        self._siftmax_cache = None
         self.mu_f32 = None  # type: ignore[assignment]
         self.codes_u32 = None  # type: ignore[assignment]
         self.norms_f16 = None
@@ -7134,6 +7407,7 @@ class CompressedVPackIndex:
                 else:
                     self.doc_offsets_i32 = built.doc_offsets_i32
             self._pq4d_fastscan_blocks = None
+            self._siftmax_cache = None
             self._mlx_cache.clear()
             return n_new
 
@@ -7267,6 +7541,7 @@ class CompressedVPackIndex:
                 np.concatenate([self.doc_offsets_i32, shifted], axis=0), dtype=np.int32
             )
         self._pq4d_fastscan_blocks = None
+        self._siftmax_cache = None
         self._mlx_cache.clear()
         return n_new
 
@@ -7589,6 +7864,24 @@ class CompressedVPackIndex:
                     agg=agg,
                     allow_bitset=allow_bitset,
                 )
+        elif fastscan and self.codec == "gw1b_fwht" and eff_qbits == 4:
+            assert self.norms_f16 is not None
+            for qi in range(n_q):
+                q_rot, _, _, q_const = prepare_queries_cpu(
+                    q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
+                )
+                q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
+                out[qi] = gw1b_4bq_score_maxsim_fast(
+                    q_planes,
+                    q_delta,
+                    q_const,
+                    self.codes_u32,
+                    self.norms_f16,
+                    offs,
+                    self.dim,
+                    agg=agg,
+                    allow_bitset=allow_bitset,
+                )
         elif fastscan and self.codec == "e8_2b":
             assert self.scale_bias_f16 is not None
             for qi in range(n_q):
@@ -7685,7 +7978,7 @@ class CompressedVPackIndex:
             fastscan
             and n_docs <= 262144
             and (
-                (self.codec == "gw1b_fwht" and eff_qbits == 1)
+                (self.codec == "gw1b_fwht" and eff_qbits in (1, 4))
                 or self.codec in ("e8_2b", "l5_r4")
             )
         )
@@ -7699,17 +7992,31 @@ class CompressedVPackIndex:
                 )
                 if self.codec == "gw1b_fwht":
                     assert self.norms_f16 is not None
-                    full_sc = gw1b_1bq_score_maxsim_fast(
-                        q_bits,
-                        q_norm,
-                        q_const,
-                        self.codes_u32,
-                        self.norms_f16,
-                        offs,
-                        self.dim,
-                        agg=agg,
-                        doc_ids=allowed_docs,
-                    )
+                    if eff_qbits == 4:
+                        q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
+                        full_sc = gw1b_4bq_score_maxsim_fast(
+                            q_planes,
+                            q_delta,
+                            q_const,
+                            self.codes_u32,
+                            self.norms_f16,
+                            offs,
+                            self.dim,
+                            agg=agg,
+                            doc_ids=allowed_docs,
+                        )
+                    else:
+                        full_sc = gw1b_1bq_score_maxsim_fast(
+                            q_bits,
+                            q_norm,
+                            q_const,
+                            self.codes_u32,
+                            self.norms_f16,
+                            offs,
+                            self.dim,
+                            agg=agg,
+                            doc_ids=allowed_docs,
+                        )
                 elif self.codec == "l5_r4":
                     assert self.scale_bias_f16 is not None
                     full_sc = l5_r4_score_maxsim_fastscan(
@@ -8660,6 +8967,7 @@ class CompressedVPackIndex:
         query_vector_space: str | None,
         allow_bitset: np.ndarray,
         allowed_docs: np.ndarray,
+        query_bits: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """In-scan filtered Multi-Vector MaxSim Top-K (0 leaked disallowed docs)."""
         n_q = int(q_normed.shape[0])
@@ -8670,6 +8978,7 @@ class CompressedVPackIndex:
         if n_q == 0 or n_allowed == 0:
             return out_idx, out_sc
 
+        eff_qbits = int(query_bits) if query_bits is not None else (1 if self.codec == "gw1b_fwht" else 4)
         eff_k = min(int(k), n_allowed)
         eff_r = min(max(eff_k, int(rerank_top_r)), n_allowed)
 
@@ -8686,17 +8995,9 @@ class CompressedVPackIndex:
 
             # Exact FP16 MaxSim fast path when allowed docs fit in rerank budget
             if rr_store is not None and eff_r >= n_allowed and total_sub_toks <= 8192:
-                spans = [
-                    np.arange(int(s), int(e), dtype=np.int32)
-                    for s, e in zip(starts.tolist(), ends.tolist())
-                    if e > s
-                ]
-                flat_toks = np.concatenate(spans)
-                rr_sub = rr_store[flat_toks].astype(np.float32)
+                all_doc_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed, rr_store, offs, allowed_docs)
                 for qi in range(n_q):
-                    q_f16 = q_normed[qi].astype(np.float16).astype(np.float32)
-                    tok_sims = (q_f16 @ rr_sub.T).astype(np.float32)
-                    doc_sc = maxsim_aggregate_cpu(tok_sims, sub_offsets)
+                    doc_sc = all_doc_sc[qi]
                     part = (
                         np.argpartition(-doc_sc, eff_k - 1)[:eff_k]
                         if eff_k < n_allowed
@@ -8712,24 +9013,40 @@ class CompressedVPackIndex:
             # Zero-copy C++ fused MaxSim Top-K over allowed_docs (avoids token gather copy)
             if self.codec in ("gw1b_fwht", "e8_2b", "l5_r4"):
                 stage1_k = eff_r if rr_store is not None else eff_k
+                c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
                 for qi in range(n_q):
                     q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
                         q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
                     )
                     if self.codec == "gw1b_fwht":
                         assert self.norms_f16 is not None
-                        c_ids, c_sc = gw1b_1bq_maxsim_search_topk_fast(
-                            q_bits,
-                            q_norm,
-                            q_const,
-                            self.codes_u32,
-                            self.norms_f16,
-                            offs,
-                            self.dim,
-                            k=stage1_k,
-                            agg="sum",
-                            doc_ids=allowed_docs,
-                        )
+                        if eff_qbits == 4:
+                            q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
+                            c_ids, c_sc = gw1b_4bq_maxsim_search_topk_fast(
+                                q_planes,
+                                q_delta,
+                                q_const,
+                                self.codes_u32,
+                                self.norms_f16,
+                                offs,
+                                self.dim,
+                                k=stage1_k,
+                                agg="sum",
+                                doc_ids=allowed_docs,
+                            )
+                        else:
+                            c_ids, c_sc = gw1b_1bq_maxsim_search_topk_fast(
+                                q_bits,
+                                q_norm,
+                                q_const,
+                                self.codes_u32,
+                                self.norms_f16,
+                                offs,
+                                self.dim,
+                                k=stage1_k,
+                                agg="sum",
+                                doc_ids=allowed_docs,
+                            )
                     elif self.codec == "l5_r4":
                         assert self.scale_bias_f16 is not None
                         c_ids, c_sc = l5_r4_maxsim_search_topk_fastscan(
@@ -8760,18 +9077,17 @@ class CompressedVPackIndex:
                         out_idx[qi, :take] = c_ids[:take]
                         out_sc[qi, :take] = c_sc[:take]
                     else:
-                        valid_c = c_ids[c_ids >= 0]
+                        assert c_ids_all is not None
+                        c_ids_all[qi, : int(c_ids.size)] = c_ids
+                if rr_store is not None:
+                    assert c_ids_all is not None
+                    all_cand_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed, rr_store, offs, c_ids_all)
+                    for qi in range(n_q):
+                        valid_m = c_ids_all[qi] >= 0
+                        valid_c = c_ids_all[qi, valid_m]
                         if valid_c.size == 0:
                             continue
-                        q_f16 = q_normed[qi].astype(np.float16).astype(np.float32)
-                        cand_sc = np.empty((valid_c.size,), dtype=np.float32)
-                        for ci, d_id in enumerate(valid_c.tolist()):
-                            j0, j1 = int(offs[d_id]), int(offs[d_id + 1])
-                            if j1 <= j0:
-                                cand_sc[ci] = np.float32(-1e30)
-                            else:
-                                tok_f32 = rr_store[j0:j1].astype(np.float32)
-                                cand_sc[ci] = np.float32(np.sum(np.max(q_f16 @ tok_f32.T, axis=1), dtype=np.float32))
+                        cand_sc = all_cand_sc[qi, valid_m]
                         take = min(eff_k, int(valid_c.size))
                         order = np.lexsort((valid_c, -cand_sc))[:take]
                         out_idx[qi, :take] = valid_c[order]
@@ -8824,7 +9140,7 @@ class CompressedVPackIndex:
                         q_norm,
                         q_const,
                         flat_toks,
-                        query_bits=1 if self.codec == "gw1b_fwht" else 4,
+                        query_bits=eff_qbits,
                     )
                     doc_sc = maxsim_aggregate_cpu(tok_sc, sub_offsets)
 
@@ -8835,15 +9151,7 @@ class CompressedVPackIndex:
                         else np.arange(n_allowed)
                     )
                     cand_docs = allowed_docs[loc_c]
-                    q_f16 = q_normed[qi].astype(np.float16).astype(np.float32)
-                    cand_sc = np.empty((cand_docs.size,), dtype=np.float32)
-                    for ci, d_id in enumerate(cand_docs.tolist()):
-                        j0, j1 = int(offs[d_id]), int(offs[d_id + 1])
-                        if j1 <= j0:
-                            cand_sc[ci] = np.float32(-1e30)
-                        else:
-                            tok_f32 = rr_store[j0:j1].astype(np.float32)
-                            cand_sc[ci] = np.float32(np.sum(np.max(q_f16 @ tok_f32.T, axis=1), dtype=np.float32))
+                    cand_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed[qi], rr_store, offs, cand_docs)
                     order = np.lexsort((cand_docs, -cand_sc))[:eff_k]
                     out_idx[qi, :eff_k] = cand_docs[order]
                     out_sc[qi, :eff_k] = cand_sc[order]
@@ -8861,7 +9169,7 @@ class CompressedVPackIndex:
             return out_idx, out_sc
 
         # Dense filter: feature-detect Wave 1 C++ MaxSim topk allow_bitset fast-path if available.
-        # Note: `e8_2b` and `l5_r4` have no Metal MaxSim kernel, and `gw1b_fwht`/`pq4d_c16` Metal
+        # Note: `e8_2b`, `l5_r4`, and `gw1b_4bq` have no Metal MaxSim kernel, and `gw1b_1bq`/`pq4d_c16` Metal
         # kernels cannot skip disallowed docs via `allow_bitset`; preserve Metal when explicitly
         # requested (`use_metal is True`) or when no docs are excluded and a Metal MaxSim kernel exists.
         mx = _resolve_use_metal(use_metal)
@@ -8869,7 +9177,10 @@ class CompressedVPackIndex:
             mx is not None
             and (use_metal is True or n_allowed >= n_docs)
             and self.dim <= 2048
-            and (self.codec == "gw1b_fwht" or (self.codec == "pq4d_c16" and self.dim <= 1024))
+            and (
+                (self.codec == "gw1b_fwht" and eff_qbits == 1)
+                or (self.codec == "pq4d_c16" and self.dim <= 1024)
+            )
         )
         ms_topk_fn = getattr(_cpu_kernels, "pq4d_c16_maxsim_search_topk_fastscan", None)
         if (
@@ -8883,6 +9194,7 @@ class CompressedVPackIndex:
             ms_extra: dict[str, Any] = {}
             if _fn_accepts_kwarg(ms_topk_fn, "polish_top_r"):
                 ms_extra["polish_top_r"] = max(64, eff_r)
+            c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
             for qi in range(n_q):
                 q_rot, _, _, q_const = prepare_queries_cpu(
                     q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
@@ -8904,18 +9216,17 @@ class CompressedVPackIndex:
                     out_idx[qi, :take] = c_ids[:take]
                     out_sc[qi, :take] = c_sc[:take]
                 else:
-                    valid_c = c_ids[c_ids >= 0]
+                    assert c_ids_all is not None
+                    c_ids_all[qi, : int(c_ids.size)] = c_ids
+            if rr_store is not None:
+                assert c_ids_all is not None
+                all_cand_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed, rr_store, offs, c_ids_all)
+                for qi in range(n_q):
+                    valid_m = c_ids_all[qi] >= 0
+                    valid_c = c_ids_all[qi, valid_m]
                     if valid_c.size == 0:
                         continue
-                    q_f16 = q_normed[qi].astype(np.float16).astype(np.float32)
-                    cand_sc = np.empty((valid_c.size,), dtype=np.float32)
-                    for ci, d_id in enumerate(valid_c.tolist()):
-                        j0, j1 = int(offs[d_id]), int(offs[d_id + 1])
-                        if j1 <= j0:
-                            cand_sc[ci] = np.float32(-1e30)
-                        else:
-                            tok_f32 = rr_store[j0:j1].astype(np.float32)
-                            cand_sc[ci] = np.float32(np.sum(np.max(q_f16 @ tok_f32.T, axis=1), dtype=np.float32))
+                    cand_sc = all_cand_sc[qi, valid_m]
                     take = min(eff_k, int(valid_c.size))
                     order = np.lexsort((valid_c, -cand_sc))[:take]
                     out_idx[qi, :take] = valid_c[order]
@@ -8924,24 +9235,40 @@ class CompressedVPackIndex:
 
         if not prefer_metal_filtered and self.codec in ("gw1b_fwht", "e8_2b", "l5_r4"):
             stage1_k = eff_r if rr_store is not None else eff_k
+            c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
             for qi in range(n_q):
                 q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
                     q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
                 )
                 if self.codec == "gw1b_fwht":
                     assert self.norms_f16 is not None
-                    c_ids, c_sc = gw1b_1bq_maxsim_search_topk_fast(
-                        q_bits,
-                        q_norm,
-                        q_const,
-                        self.codes_u32,
-                        self.norms_f16,
-                        offs,
-                        self.dim,
-                        k=stage1_k,
-                        agg="sum",
-                        allow_bitset=allow_bitset,
-                    )
+                    if eff_qbits == 4:
+                        q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
+                        c_ids, c_sc = gw1b_4bq_maxsim_search_topk_fast(
+                            q_planes,
+                            q_delta,
+                            q_const,
+                            self.codes_u32,
+                            self.norms_f16,
+                            offs,
+                            self.dim,
+                            k=stage1_k,
+                            agg="sum",
+                            allow_bitset=allow_bitset,
+                        )
+                    else:
+                        c_ids, c_sc = gw1b_1bq_maxsim_search_topk_fast(
+                            q_bits,
+                            q_norm,
+                            q_const,
+                            self.codes_u32,
+                            self.norms_f16,
+                            offs,
+                            self.dim,
+                            k=stage1_k,
+                            agg="sum",
+                            allow_bitset=allow_bitset,
+                        )
                 elif self.codec == "l5_r4":
                     assert self.scale_bias_f16 is not None
                     c_ids, c_sc = l5_r4_maxsim_search_topk_fastscan(
@@ -8972,18 +9299,17 @@ class CompressedVPackIndex:
                     out_idx[qi, :take] = c_ids[:take]
                     out_sc[qi, :take] = c_sc[:take]
                 else:
-                    valid_c = c_ids[c_ids >= 0]
+                    assert c_ids_all is not None
+                    c_ids_all[qi, : int(c_ids.size)] = c_ids
+            if rr_store is not None:
+                assert c_ids_all is not None
+                all_cand_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed, rr_store, offs, c_ids_all)
+                for qi in range(n_q):
+                    valid_m = c_ids_all[qi] >= 0
+                    valid_c = c_ids_all[qi, valid_m]
                     if valid_c.size == 0:
                         continue
-                    q_f16 = q_normed[qi].astype(np.float16).astype(np.float32)
-                    cand_sc = np.empty((valid_c.size,), dtype=np.float32)
-                    for ci, d_id in enumerate(valid_c.tolist()):
-                        j0, j1 = int(offs[d_id]), int(offs[d_id + 1])
-                        if j1 <= j0:
-                            cand_sc[ci] = np.float32(-1e30)
-                        else:
-                            tok_f32 = rr_store[j0:j1].astype(np.float32)
-                            cand_sc[ci] = np.float32(np.sum(np.max(q_f16 @ tok_f32.T, axis=1), dtype=np.float32))
+                    cand_sc = all_cand_sc[qi, valid_m]
                     take = min(eff_k, int(valid_c.size))
                     order = np.lexsort((valid_c, -cand_sc))[:take]
                     out_idx[qi, :take] = valid_c[order]
@@ -8994,6 +9320,7 @@ class CompressedVPackIndex:
             q_normed,
             doc_offsets=offs,
             use_metal=use_metal,
+            query_bits=query_bits,
             query_vector_space=query_vector_space,
             fastscan=True,
             fastscan_polish_top_r=max(64, eff_r),
@@ -9007,16 +9334,7 @@ class CompressedVPackIndex:
                     else np.arange(n_allowed)
                 )
                 cand_docs = allowed_docs[loc_c]
-                q_f16 = q_normed[qi].astype(np.float16).astype(np.float32)
-                cand_sc = np.empty((cand_docs.size,), dtype=np.float32)
-                for ci, d_id in enumerate(cand_docs.tolist()):
-                    j0, j1 = int(offs[d_id]), int(offs[d_id + 1])
-                    if j1 <= j0:
-                        cand_sc[ci] = np.float32(-1e30)
-                    else:
-                        tok_f32 = rr_store[j0:j1].astype(np.float32)
-                        sims = q_f16 @ tok_f32.T
-                        cand_sc[ci] = np.float32(np.sum(np.max(sims, axis=1), dtype=np.float32))
+                cand_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed[qi], rr_store, offs, cand_docs)
                 order = np.lexsort((cand_docs, -cand_sc))[:eff_k]
                 out_idx[qi, :eff_k] = cand_docs[order]
                 out_sc[qi, :eff_k] = cand_sc[order]
@@ -9075,6 +9393,8 @@ class CompressedVPackIndex:
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
         allow_bitset: np.ndarray | None = None,
+        prune_mode: VPackPruneMode = "none",
+        siftmax_t_sigma: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search Multi-Vector index with exact Difference-of-Convex `DC-MaxSim` returning `(top_k_docs, top_k_scores)`.
 
@@ -9095,6 +9415,9 @@ class CompressedVPackIndex:
         alpha = _validate_neg_weight(neg_weight)
         eff_agg = validate_dc_neg_agg(neg_agg)
         qb_opt = _validate_query_bits_opt(query_bits)
+        eff_prune_mode = validate_prune_mode(prune_mode)
+        if eff_prune_mode == "siftmax" and siftmax_t_sigma is not None:
+            _resolve_siftmax_t_sigma(1, siftmax_t_sigma)
         if isinstance(rerank_top_r, (bool, np.bool_)) or not isinstance(
             rerank_top_r, (int, np.integer)
         ) or int(rerank_top_r) < 0:
@@ -9139,7 +9462,6 @@ class CompressedVPackIndex:
         has_neg = qn_raw is not None and alpha > 0.0 and int(qn_raw.shape[1]) > 0
         if (
             not has_neg
-            and qb_opt is None
             and int(qp_raw.shape[1]) > 0
             and self.num_vectors > 0
         ):
@@ -9150,8 +9472,11 @@ class CompressedVPackIndex:
                 rerank_top_r=int(rerank_top_r),
                 rerank_fp16=rr_store if rerank_fp16 is not None else None,
                 use_metal=use_metal,
+                query_bits=qb_opt,
                 query_vector_space=query_vector_space,
                 allow_ids=allowed_docs if allow_bs is not None else None,
+                prune_mode=eff_prune_mode,
+                siftmax_t_sigma=siftmax_t_sigma,
             )
             return (top_i[0], top_s[0]) if was_single else (top_i, top_s)
 
@@ -9242,22 +9567,15 @@ class CompressedVPackIndex:
                     else np.arange(n_cand)
                 )
                 cand_docs = cand_pool[loc_c]
-                q_pos_f16 = qp_norm[qi].astype(np.float16).astype(np.float32)
-                q_neg_f16 = (
-                    qn_norm[qi].astype(np.float16).astype(np.float32)
-                    if (has_neg and qn_norm is not None)
-                    else None
+                cand_sc = _rerank_maxsim_fp16_candidates_cpu(
+                    qp_norm[qi],
+                    rr_store,
+                    offs,
+                    cand_docs,
+                    q_neg_normed=qn_norm[qi] if (has_neg and qn_norm is not None) else None,
+                    alpha=alpha,
+                    neg_agg=eff_agg,
                 )
-                cand_sc = np.empty((cand_docs.size,), dtype=np.float32)
-                for ci, d_id in enumerate(cand_docs.tolist()):
-                    j0, j1 = int(offs[d_id]), int(offs[d_id + 1])
-                    if j1 <= j0:
-                        cand_sc[ci] = np.float32(-1e30)
-                    else:
-                        tok_f32 = rr_store[j0:j1].astype(np.float32)
-                        cand_sc[ci] = self._rerank_dc_maxsim_fp16_doc(
-                            q_pos_f16, q_neg_f16, tok_f32, alpha, eff_agg
-                        )
                 order = np.lexsort((cand_docs, -cand_sc))[:eff_k]
                 out_idx[qi, :eff_k] = cand_docs[order]
                 out_sc[qi, :eff_k] = cand_sc[order]
@@ -9291,16 +9609,19 @@ class CompressedVPackIndex:
         q_neg: np.ndarray | None = None,
         neg_weight: float = 1.0,
         neg_agg: DCNegAgg = "sum",
+        prune_mode: VPackPruneMode = "none",
+        siftmax_t_sigma: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search Multi-Vector `MaxSim` (or opt-in `DC-MaxSim` when `q_neg` is given) returning `(top_k_docs, top_k_scores)`."""
+        eff_prune_mode = validate_prune_mode(prune_mode)
+        if eff_prune_mode == "siftmax" and siftmax_t_sigma is not None:
+            _resolve_siftmax_t_sigma(1, siftmax_t_sigma)
         if (
             q_neg is not None
             or type(neg_weight) not in (int, float)
             or neg_weight != 1.0
             or type(neg_agg) is not str
             or neg_agg != "sum"
-            or query_bits is not None
-            or allow_bitset is not None
         ):
             return self.search_dc_maxsim(
                 query_toks,
@@ -9317,12 +9638,16 @@ class CompressedVPackIndex:
                 allow_ids=allow_ids,
                 allow_mask=allow_mask,
                 allow_bitset=allow_bitset,
+                prune_mode=eff_prune_mode,
+                siftmax_t_sigma=siftmax_t_sigma,
             )
         validate_vector_space_match(
             self.vector_space,
             query_vector_space,
             context="CompressedVPackIndex.search_maxsim",
         )
+        qb_opt = _validate_query_bits_opt(query_bits)
+        eff_qbits = qb_opt if qb_opt is not None else (1 if self.codec == "gw1b_fwht" else 4)
         if k <= 0:
             raise ValueError(f"k must be positive, got {k}")
         offs = (
@@ -9333,7 +9658,7 @@ class CompressedVPackIndex:
         if offs is None:
             raise ValueError("search_maxsim requires `doc_offsets` on the index or as an argument")
         n_docs = max(0, int(offs.size) - 1)
-        allow_bitset, allowed_docs = _resolve_allow_filter(allow_ids, allow_mask, n_docs)
+        allow_bs, allowed_docs = _resolve_dc_allow_filter(allow_ids, allow_mask, allow_bitset, n_docs)
         q_arr = np.asarray(query_toks, dtype=np.float32)
         was_2d = q_arr.ndim == 2
         if was_2d:
@@ -9346,7 +9671,40 @@ class CompressedVPackIndex:
 
         q_normed = l2_normalize_f32(q_arr)
         rr_store = rerank_fp16 if rerank_fp16 is not None else self.rerank_fp16
-        if allow_bitset is not None:
+        if rr_store is not None:
+            rr_arr = np.asarray(rr_store)
+            if rr_arr.dtype == np.bool_ or not np.issubdtype(rr_arr.dtype, np.floating):
+                raise ValueError(f"rerank_fp16 must have floating dtype, got {rr_arr.dtype}")
+            if rr_arr.ndim != 2 or rr_arr.shape != (self.num_vectors, self.dim):
+                raise ValueError(
+                    f"rerank_fp16 must have shape ({self.num_vectors}, {self.dim}), got {rr_arr.shape}"
+                )
+            rr_store = (
+                rr_arr
+                if (rr_arr.dtype == np.float16 and rr_arr.flags.c_contiguous)
+                else np.ascontiguousarray(rr_arr, dtype=np.float16)
+            )
+
+        # Opt-in Probabilistic RaBitQ/SiftMax pruning (Paper #7) over exact FP16 Stage-2.
+        if (
+            eff_prune_mode == "siftmax"
+            and rr_store is not None
+            and use_metal is not True
+            and self.num_vectors > 0
+        ):
+            eff_t = _resolve_siftmax_t_sigma(int(q_normed.shape[1]), siftmax_t_sigma)
+            sf_idx, sf_sc = self._search_maxsim_siftmax_cpu(
+                q_normed,
+                offs,
+                int(k),
+                rr_store=rr_store,
+                allow_bitset=allow_bs,
+                allowed_docs=allowed_docs,
+                t_sigma=eff_t,
+            )
+            return (sf_idx[0], sf_sc[0]) if was_2d else (sf_idx, sf_sc)
+
+        if allow_bs is not None:
             assert allowed_docs is not None
             f_idx, f_sc = self._search_maxsim_filtered(
                 q_normed,
@@ -9356,8 +9714,9 @@ class CompressedVPackIndex:
                 rr_store=rr_store,
                 use_metal=use_metal,
                 query_vector_space=query_vector_space,
-                allow_bitset=allow_bitset,
+                allow_bitset=allow_bs,
                 allowed_docs=allowed_docs,
+                query_bits=qb_opt,
             )
             return (f_idx[0], f_sc[0]) if was_2d else (f_idx, f_sc)
 
@@ -9367,6 +9726,10 @@ class CompressedVPackIndex:
         out_sc = np.full((n_q, k), -1e30, dtype=np.float32)
 
         mx = _resolve_use_metal(use_metal)
+        can_metal_ms = (
+            (self.codec == "gw1b_fwht" and eff_qbits == 1)
+            or (self.codec == "pq4d_c16" and self.dim <= 1024)
+        )
         if mx is not None and rr_store is not None and self.dim <= 2048:
             bufs = self._get_mlx_buffers(mx, need_rerank=(rerank_fp16 is None and self.rerank_fp16 is not None))
             rr_mx = (
@@ -9380,15 +9743,13 @@ class CompressedVPackIndex:
                     if (doc_offsets is None and "doc_offsets" in bufs)
                     else mx.array(offs, dtype=mx.int32)
                 )
-                can_metal_ms = self.codec == "gw1b_fwht" or (
-                    self.codec == "pq4d_c16" and self.dim <= 1024
-                )
                 stage1_np: np.ndarray | None = None
                 if not can_metal_ms:
                     stage1_np = self.score_maxsim(
                         q_normed,
                         doc_offsets=offs,
                         use_metal=use_metal,
+                        query_bits=qb_opt,
                         query_vector_space=query_vector_space,
                         fastscan=True,
                         fastscan_polish_top_r=max(64, eff_r),
@@ -9434,23 +9795,26 @@ class CompressedVPackIndex:
                         out_sc[qi, :take] = c_sc[order]
                 return (out_idx[0], out_sc[0]) if was_2d else (out_idx, out_sc)
 
-        can_metal_ms_s1 = (
-            mx is not None
-            and self.dim <= 2048
-            and (self.codec == "gw1b_fwht" or (self.codec == "pq4d_c16" and self.dim <= 1024))
-        )
+        can_metal_ms_s1 = mx is not None and self.dim <= 2048 and can_metal_ms
         if not can_metal_ms_s1 and self.codec in ("gw1b_fwht", "e8_2b", "l5_r4", "pq4d_c16"):
             stage1_k = eff_r if rr_store is not None else eff_k
             packed = self._get_pq4d_fastscan_blocks() if self.codec == "pq4d_c16" else None
+            c_ids_all = np.full((n_q, stage1_k), -1, dtype=np.int32) if rr_store is not None else None
             for qi in range(n_q):
                 q_rot, q_bits, q_norm, q_const = prepare_queries_cpu(
                     q_normed[qi], self.mu_f32, self._r1_f32, self._r2_f32
                 )
                 if self.codec == "gw1b_fwht":
                     assert self.norms_f16 is not None
-                    c_ids, c_sc = gw1b_1bq_maxsim_search_topk_fast(
-                        q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, offs, self.dim, k=stage1_k, agg="sum"
-                    )
+                    if eff_qbits == 4:
+                        q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
+                        c_ids, c_sc = gw1b_4bq_maxsim_search_topk_fast(
+                            q_planes, q_delta, q_const, self.codes_u32, self.norms_f16, offs, self.dim, k=stage1_k, agg="sum"
+                        )
+                    else:
+                        c_ids, c_sc = gw1b_1bq_maxsim_search_topk_fast(
+                            q_bits, q_norm, q_const, self.codes_u32, self.norms_f16, offs, self.dim, k=stage1_k, agg="sum"
+                        )
                 elif self.codec == "e8_2b":
                     assert self.scale_bias_f16 is not None
                     c_ids, c_sc = e8_2b_maxsim_search_topk_fastscan(
@@ -9486,18 +9850,17 @@ class CompressedVPackIndex:
                     out_idx[qi, :take] = c_ids[:take]
                     out_sc[qi, :take] = c_sc[:take]
                 else:
-                    valid_c = c_ids[c_ids >= 0]
+                    assert c_ids_all is not None
+                    c_ids_all[qi, : int(c_ids.size)] = c_ids
+            if rr_store is not None:
+                assert c_ids_all is not None
+                all_cand_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed, rr_store, offs, c_ids_all)
+                for qi in range(n_q):
+                    valid_m = c_ids_all[qi] >= 0
+                    valid_c = c_ids_all[qi, valid_m]
                     if valid_c.size == 0:
                         continue
-                    q_f16 = q_normed[qi].astype(np.float16).astype(np.float32)
-                    cand_sc = np.empty((valid_c.size,), dtype=np.float32)
-                    for ci, d_id in enumerate(valid_c.tolist()):
-                        j0, j1 = int(offs[d_id]), int(offs[d_id + 1])
-                        if j1 <= j0:
-                            cand_sc[ci] = np.float32(-1e30)
-                        else:
-                            tok_f32 = rr_store[j0:j1].astype(np.float32)
-                            cand_sc[ci] = np.float32(np.sum(np.max(q_f16 @ tok_f32.T, axis=1), dtype=np.float32))
+                    cand_sc = all_cand_sc[qi, valid_m]
                     take = min(eff_k, int(valid_c.size))
                     order = np.lexsort((valid_c, -cand_sc))[:take]
                     out_idx[qi, :take] = valid_c[order]
@@ -9508,6 +9871,7 @@ class CompressedVPackIndex:
             q_normed,
             doc_offsets=offs,
             use_metal=use_metal,
+            query_bits=qb_opt,
             query_vector_space=query_vector_space,
             fastscan=True,
             fastscan_polish_top_r=max(64, eff_r),
@@ -9522,16 +9886,7 @@ class CompressedVPackIndex:
                     if eff_r < n_docs
                     else all_docs
                 )
-                q_f16 = q_normed[qi].astype(np.float16).astype(np.float32)
-                cand_sc = np.empty((cand_docs.size,), dtype=np.float32)
-                for ci, d_id in enumerate(cand_docs.tolist()):
-                    j0, j1 = int(offs[d_id]), int(offs[d_id + 1])
-                    if j1 <= j0:
-                        cand_sc[ci] = np.float32(-1e30)
-                    else:
-                        tok_f32 = rr_store[j0:j1].astype(np.float32)
-                        sims = q_f16 @ tok_f32.T
-                        cand_sc[ci] = np.float32(np.sum(np.max(sims, axis=1), dtype=np.float32))
+                cand_sc = _rerank_maxsim_fp16_candidates_cpu(q_normed[qi], rr_store, offs, cand_docs)
                 order = np.lexsort((cand_docs, -cand_sc))[:eff_k]
                 out_idx[qi, :eff_k] = cand_docs[order]
                 out_sc[qi, :eff_k] = cand_sc[order]
@@ -9972,6 +10327,8 @@ def search_dc_maxsim(
     allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
     allow_mask: np.ndarray | None = None,
     allow_bitset: np.ndarray | None = None,
+    prune_mode: VPackPruneMode = "none",
+    siftmax_t_sigma: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Search a `.vpack v3` index or mmap handle with exact `DC-MaxSim` negation."""
     return _unwrap_vpack_index(index).search_dc_maxsim(
@@ -9990,6 +10347,8 @@ def search_dc_maxsim(
         allow_ids=allow_ids,
         allow_mask=allow_mask,
         allow_bitset=allow_bitset,
+        prune_mode=prune_mode,
+        siftmax_t_sigma=siftmax_t_sigma,
     )
 
 
@@ -10375,6 +10734,7 @@ __all__ = [
     "VALID_L5_R4_ALPHA_MODES",
     "VALID_L5_R4_COMPAND_MODES",
     "VALID_VECTOR_SPACES",
+    "VALID_VPACK_PRUNE_MODES",
     "VALID_VPACK_V3_CODECS",
     "VPACK_MAGIC",
     "VPACK_V2_SCHEMA_VERSION",
@@ -10384,6 +10744,7 @@ __all__ = [
     "L5R4AlphaMode",
     "L5R4CompandMode",
     "L5R4CompandSpec",
+    "VPackPruneMode",
     "VPackV3Codec",
     "VPackV3Index",
     "VPackV3MmapHandle",
@@ -10448,6 +10809,7 @@ __all__ = [
     "validate_dc_neg_agg",
     "validate_l5_r4_alpha_mode",
     "validate_l5_r4_compand_mode",
+    "validate_prune_mode",
     "validate_v3_codec",
     "validate_v3_dim",
     "validate_vector_space",

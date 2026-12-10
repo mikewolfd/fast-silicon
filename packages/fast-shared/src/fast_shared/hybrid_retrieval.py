@@ -2786,6 +2786,9 @@ class HybridRetrievalPipeline:
         q_neg: np.ndarray | None = None,
         neg_weight: float = 1.0,
         neg_agg: str = "sum",
+        query_bits: int | None = None,
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Dispatch search across CompactRetrievalIndex, CompressedVPackIndex, and IVFPQ4DIndex/IVFMaxSimIndex."""
         search_fn = getattr(idx_obj, "search", None)
@@ -2811,6 +2814,14 @@ class HybridRetrievalPipeline:
                     kw_ms["query_vector_space"] = query_vector_space
                 if use_metal is not None and _fn_accepts_kwarg(search_maxsim_fn, "use_metal"):
                     kw_ms["use_metal"] = use_metal
+                if query_bits is not None and _fn_accepts_kwarg(search_maxsim_fn, "query_bits"):
+                    kw_ms["query_bits"] = query_bits
+                if prune_mode != "none" and _fn_accepts_kwarg(search_maxsim_fn, "prune_mode"):
+                    kw_ms["prune_mode"] = prune_mode
+                if siftmax_t_sigma is not None and _fn_accepts_kwarg(
+                    search_maxsim_fn, "siftmax_t_sigma"
+                ):
+                    kw_ms["siftmax_t_sigma"] = siftmax_t_sigma
                 if q_neg is not None:
                     qn_ms = q_neg[:, None, :] if q_neg.ndim == 2 else q_neg
                     kw_ms["q_neg"] = qn_ms
@@ -3295,9 +3306,16 @@ class HybridRetrievalPipeline:
         q_neg: np.ndarray | None = None,
         neg_weight: float = 1.0,
         neg_agg: str = "sum",
+        query_bits: int | None = None,
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray, list[list[HybridSearchHit]]]:
         eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
         eff_q_vs = self.query_vector_space if query_vector_space is None else query_vector_space
+        if prune_mode != "none":
+            from .vpack_compressed import validate_prune_mode  # noqa: PLC0415
+
+            validate_prune_mode(prune_mode)
         q_n = len(q_list)
         out_idx = np.full((q_n, eff_k), -1, dtype=np.int32)
         out_sc = np.full((q_n, eff_k), -1e30, dtype=np.float32)
@@ -3402,6 +3420,9 @@ class HybridRetrievalPipeline:
                 q_neg=q_neg_arr,
                 neg_weight=neg_weight,
                 neg_agg=neg_agg,
+                query_bits=query_bits,
+                prune_mode=prune_mode,
+                siftmax_t_sigma=siftmax_t_sigma,
             )
             if collect_details:
                 for qi in range(q_n):
@@ -3443,6 +3464,9 @@ class HybridRetrievalPipeline:
                     q_neg=q_neg_arr,
                     neg_weight=neg_weight,
                     neg_agg=neg_agg,
+                    query_bits=query_bits,
+                    prune_mode=prune_mode,
+                    siftmax_t_sigma=siftmax_t_sigma,
                 )
             else:
                 probe_k = min(self.num_docs, max(eff_k, self.margin_gap_rank + 1))
@@ -3483,6 +3507,9 @@ class HybridRetrievalPipeline:
                         dense_rerank_k=self.dense_rerank_k,
                         dense_nprobe=self.dense_nprobe,
                         dispatch=ms_dispatch,
+                        query_bits=query_bits,
+                        prune_mode=prune_mode,
+                        siftmax_t_sigma=siftmax_t_sigma,
                     )
                     m_idx[esc_rows] = em_i
                     m_sc[esc_rows] = em_s
@@ -3570,6 +3597,9 @@ class HybridRetrievalPipeline:
                     q_neg=q_neg_arr,
                     neg_weight=neg_weight,
                     neg_agg=neg_agg,
+                    query_bits=query_bits,
+                    prune_mode=prune_mode,
+                    siftmax_t_sigma=siftmax_t_sigma,
                 )
                 if self.rerank_margin_threshold is None:
                     esc_mask = np.ones((q_n,), dtype=bool)
@@ -3604,6 +3634,9 @@ class HybridRetrievalPipeline:
                     q_neg=q_neg_arr,
                     neg_weight=neg_weight,
                     neg_agg=neg_agg,
+                    query_bits=query_bits,
+                    prune_mode=prune_mode,
+                    siftmax_t_sigma=siftmax_t_sigma,
                 )
                 if eff_mode == "maxsim_rerank" and self.rerank_margin_threshold is None:
                     esc_mask = np.ones((q_n,), dtype=bool)
@@ -3735,6 +3768,9 @@ class HybridRetrievalPipeline:
             q_neg=q_neg_arr,
             neg_weight=neg_weight,
             neg_agg=neg_agg,
+            query_bits=query_bits,
+            prune_mode=prune_mode,
+            siftmax_t_sigma=siftmax_t_sigma,
         )
         b_idx, b_sc = self.bm25_index.search(
             q_list,
@@ -4002,6 +4038,9 @@ class HybridRetrievalPipeline:
         q_neg: np.ndarray | None = None,
         neg_weight: float = 1.0,
         neg_agg: str = "sum",
+        query_bits: int | None = None,
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search and return ``(top_indices, top_scores)`` of shape ``[Q, k]`` (``[k]`` for single string)."""
         eff_k = _validate_positive_int(k, "k")
@@ -4025,6 +4064,9 @@ class HybridRetrievalPipeline:
             q_neg=q_neg,
             neg_weight=neg_weight,
             neg_agg=neg_agg,
+            query_bits=query_bits,
+            prune_mode=prune_mode,
+            siftmax_t_sigma=siftmax_t_sigma,
         )
         return (out_idx[0], out_sc[0]) if was_single else (out_idx, out_sc)
 
@@ -4045,6 +4087,9 @@ class HybridRetrievalPipeline:
         q_neg: np.ndarray | None = None,
         neg_weight: float = 1.0,
         neg_agg: str = "sum",
+        query_bits: int | None = None,
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
     ) -> list[HybridSearchHit] | list[list[HybridSearchHit]]:
         """Search and return rich :class:`HybridSearchHit` provenance records."""
         eff_k = _validate_positive_int(k, "k")
@@ -4068,6 +4113,9 @@ class HybridRetrievalPipeline:
             q_neg=q_neg,
             neg_weight=neg_weight,
             neg_agg=neg_agg,
+            query_bits=query_bits,
+            prune_mode=prune_mode,
+            siftmax_t_sigma=siftmax_t_sigma,
         )
         return details[0] if was_single else details
 

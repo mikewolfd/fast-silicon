@@ -3174,7 +3174,7 @@ def search_engine_compressed_vectors(
     rerank_top_r: int | None = None,
     rerank_fp16: np.ndarray | None = None,
     use_metal: bool | Literal["auto"] | None = None,
-    query_bits: int = 4,
+    query_bits: int | None = None,
     multivector_query: bool = False,
     return_doc_ids: bool = False,
     small_corpus_bypass: bool = True,
@@ -3185,8 +3185,10 @@ def search_engine_compressed_vectors(
     q_neg: np.ndarray | None = None,
     neg_weight: float = 1.0,
     neg_agg: str = "sum",
+    prune_mode: str = "none",
+    siftmax_t_sigma: float | None = None,
 ) -> tuple[Any, np.ndarray]:
-    """Unified Dense / Multi-Vector MaxSim (and optional `DC-MaxSim`) search over a `CompressedVPackIndex` or `VPackV3MmapHandle` (`fs-pr2h`, `fs-4yz3`)."""
+    """Unified Dense / Multi-Vector MaxSim (and optional `DC-MaxSim` / SiftMax pruning) search over a `CompressedVPackIndex` or `VPackV3MmapHandle` (`fs-pr2h`, `fs-4yz3`, `fs-76s4`)."""
     del is_mrl_trained  # Kept in signature for caller symmetry; truncation follows index.dim
     cidx = _unwrap_compressed_index(index)
     idx_vs = getattr(cidx, "vector_space", None)
@@ -3197,6 +3199,9 @@ def search_engine_compressed_vectors(
     )
     if k <= 0:
         raise ValueError(f"k must be positive, got {k}")
+    from .vpack_compressed import _validate_neg_weight, validate_dc_neg_agg, validate_prune_mode  # noqa: PLC0415
+
+    eff_prune_mode = validate_prune_mode(prune_mode)
     has_dc_args = (
         q_neg is not None
         or type(neg_weight) not in (int, float)
@@ -3205,8 +3210,6 @@ def search_engine_compressed_vectors(
         or neg_agg != "sum"
     )
     if has_dc_args:
-        from .vpack_compressed import _validate_neg_weight, validate_dc_neg_agg  # noqa: PLC0415
-
         _validate_neg_weight(neg_weight)
         validate_dc_neg_agg(neg_agg)
     has_filter = allow_ids is not None or allow_mask is not None or allow_bitset is not None
@@ -3255,7 +3258,7 @@ def search_engine_compressed_vectors(
                 rerank_top_r=eff_top_r,
                 rerank_fp16=rerank_fp16,
                 use_metal=use_metal,
-                query_bits=query_bits,
+                query_bits=4 if query_bits is None else query_bits,
                 query_vector_space=query_vector_space,
                 allow_ids=allow_ids,
                 allow_mask=allow_mask,
@@ -3326,6 +3329,7 @@ def search_engine_compressed_vectors(
         if (
             not has_filter
             and not has_dc_args
+            and eff_prune_mode == "none"
             and small_corpus_bypass
             and rr_store is not None
             and n_docs > 0
@@ -3336,7 +3340,13 @@ def search_engine_compressed_vectors(
             top_i, top_s = _exact_fp16_maxsim_small_bypass(q3, rr_store, offs, k)
             if squeeze_single:
                 top_i, top_s = top_i[0], top_s[0]
-        elif has_dc_args or allow_bitset is not None:
+        elif (
+            has_dc_args
+            or allow_bitset is not None
+            or query_bits is not None
+            or eff_prune_mode != "none"
+            or siftmax_t_sigma is not None
+        ):
             top_i, top_s = cidx.search_maxsim(
                 q_in,
                 k=k,
@@ -3344,6 +3354,7 @@ def search_engine_compressed_vectors(
                 rerank_top_r=eff_top_r,
                 rerank_fp16=rerank_fp16,
                 use_metal=use_metal,
+                query_bits=query_bits,
                 query_vector_space=query_vector_space,
                 allow_ids=allow_ids,
                 allow_mask=allow_mask,
@@ -3351,6 +3362,8 @@ def search_engine_compressed_vectors(
                 q_neg=q_neg_in,
                 neg_weight=neg_weight,
                 neg_agg=neg_agg,  # type: ignore[arg-type]
+                prune_mode=eff_prune_mode,
+                siftmax_t_sigma=siftmax_t_sigma,
             )
         else:
             top_i, top_s = cidx.search_maxsim(
@@ -3423,8 +3436,10 @@ def search_compressed_maxsim(
     q_neg: np.ndarray | None = None,
     neg_weight: float = 1.0,
     neg_agg: str = "sum",
+    prune_mode: str = "none",
+    siftmax_t_sigma: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Search a `CompressedVPackIndex` for `MaxSim` (or `DC-MaxSim` when `q_neg` is given) top-k."""
+    """Search a `CompressedVPackIndex` for `MaxSim` (or `DC-MaxSim` / SiftMax pruning) top-k."""
     cidx = _unwrap_compressed_index(index)
     return cidx.search_maxsim(
         query_toks,
@@ -3441,6 +3456,8 @@ def search_compressed_maxsim(
         q_neg=q_neg,
         neg_weight=neg_weight,
         neg_agg=neg_agg,  # type: ignore[arg-type]
+        prune_mode=prune_mode,
+        siftmax_t_sigma=siftmax_t_sigma,
     )
 
 

@@ -1111,7 +1111,7 @@ class FastBgeSmall:
         rerank_top_r: int | None = None,
         rerank_fp16: np.ndarray | None = None,
         use_metal: bool | None = None,
-        query_bits: int = 4,
+        query_bits: int | None = None,
         add_query_prefix: bool = True,
         encode_mode: str | None = None,
         multivector_query: bool = False,
@@ -1120,6 +1120,8 @@ class FastBgeSmall:
         q_neg: str | Sequence[str] | np.ndarray | None = None,
         neg_weight: float = 1.0,
         neg_agg: str = "sum",
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
     ) -> tuple[Any, np.ndarray]:
         """Search a `.vpack v3` compressed index preserving `BGE_QUERY_PREFIX` & batch routing (`fs-pr2h`, `fs-4yz3`)."""
         if isinstance(queries, np.ndarray):
@@ -1159,6 +1161,8 @@ class FastBgeSmall:
             q_neg=q_neg_vecs,
             neg_weight=neg_weight,
             neg_agg=neg_agg,
+            prune_mode=prune_mode,
+            siftmax_t_sigma=siftmax_t_sigma,
         )
 
     def build_ivf_index(

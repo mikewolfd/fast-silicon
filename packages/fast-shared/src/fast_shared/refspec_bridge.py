@@ -1191,6 +1191,9 @@ class CompactRetrievalSemanticIndex:
         min_score: float = -1e30,
         rerank_top_r: int | None = None,
         use_metal: bool | None = None,
+        query_bits: int | None = None,
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
         q_neg: np.ndarray | None = None,
         neg_weight: float = 1.0,
         neg_agg: str = "sum",
@@ -1198,7 +1201,7 @@ class CompactRetrievalSemanticIndex:
         allow_mask: np.ndarray | None = None,
         allow_bitset: np.ndarray | None = None,
     ) -> list[tuple[int, float]]:
-        """Multi-token ``MaxSim`` (or `DC-MaxSim` when `q_neg` is given) search returning up to ``top_k`` ``(rid, score)`` pairs."""
+        """Multi-token ``MaxSim`` (or `DC-MaxSim` / SiftMax when configured) search returning up to ``top_k`` ``(rid, score)`` pairs."""
         if self._closed:
             raise ValueError("CompactRetrievalSemanticIndex is closed")
         if self._compressed_index is None or not self._compressed_index.is_multi_vector:
@@ -1206,7 +1209,7 @@ class CompactRetrievalSemanticIndex:
                 "search_maxsim_rids requires a multi-vector `.vpack v3` index with doc_offsets"
             )
         cidx = self._compressed_index
-        has_dc_or_filter = (
+        has_extra = (
             q_neg is not None
             or type(neg_weight) not in (int, float)
             or neg_weight != 1.0
@@ -1215,6 +1218,9 @@ class CompactRetrievalSemanticIndex:
             or allow_ids is not None
             or allow_mask is not None
             or allow_bitset is not None
+            or query_bits is not None
+            or prune_mode != "none"
+            or siftmax_t_sigma is not None
         )
         q_arr = np.asarray(query_toks, dtype=np.float32)
         if q_arr.ndim == 1 and q_arr.shape[0] == cidx.dim:
@@ -1232,7 +1238,7 @@ class CompactRetrievalSemanticIndex:
             else max(self._rerank_top_r, eff_k)
         )
         eff_metal = self._use_metal if use_metal is None else use_metal
-        if has_dc_or_filter:
+        if has_extra:
             q_neg_in: np.ndarray | None = None
             if q_neg is not None:
                 q_neg_raw = np.asarray(q_neg)
@@ -1248,6 +1254,9 @@ class CompactRetrievalSemanticIndex:
                 k=eff_k,
                 rerank_top_r=eff_r,
                 use_metal=eff_metal,
+                query_bits=query_bits,
+                prune_mode=prune_mode,  # type: ignore[arg-type]
+                siftmax_t_sigma=siftmax_t_sigma,
                 q_neg=q_neg_in,
                 neg_weight=neg_weight,
                 neg_agg=neg_agg,  # type: ignore[arg-type]
@@ -1274,6 +1283,9 @@ class CompactRetrievalSemanticIndex:
         neg_agg: str = "sum",
         rerank_top_r: int | None = None,
         use_metal: bool | None = None,
+        query_bits: int | None = None,
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
         allow_ids: Sequence[int] | set[int] | frozenset[int] | np.ndarray | None = None,
         allow_mask: np.ndarray | None = None,
         allow_bitset: np.ndarray | None = None,
@@ -1285,6 +1297,9 @@ class CompactRetrievalSemanticIndex:
             min_score=min_score,
             rerank_top_r=rerank_top_r,
             use_metal=use_metal,
+            query_bits=query_bits,
+            prune_mode=prune_mode,
+            siftmax_t_sigma=siftmax_t_sigma,
             q_neg=q_neg,
             neg_weight=neg_weight,
             neg_agg=neg_agg,

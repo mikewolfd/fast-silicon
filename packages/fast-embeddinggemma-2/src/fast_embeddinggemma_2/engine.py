@@ -2265,7 +2265,7 @@ class FastEmbeddingGemma2:
         rerank_top_r: int | None = None,
         rerank_fp16: np.ndarray | None = None,
         use_metal: bool | None = None,
-        query_bits: int = 4,
+        query_bits: int | None = None,
         add_query_prefix: bool = True,
         prefix: str | None = None,
         prompt_name: str | None = None,
@@ -2278,6 +2278,8 @@ class FastEmbeddingGemma2:
         q_neg: str | Sequence[str] | np.ndarray | None = None,
         neg_weight: float = 1.0,
         neg_agg: str = "sum",
+        prune_mode: str = "none",
+        siftmax_t_sigma: float | None = None,
     ) -> tuple[Any, np.ndarray]:
         """Search a `.vpack v3` compressed index preserving `QUERY_PREFIX`, `index.dim`, and `vector_space` (`fs-pr2h`, `fs-8sy6`, `fs-4yz3`)."""
         cidx = _unwrap_compressed_index(index)
@@ -2411,6 +2413,8 @@ class FastEmbeddingGemma2:
             q_neg=q_neg_vecs,
             neg_weight=neg_weight,
             neg_agg=neg_agg,
+            prune_mode=prune_mode,
+            siftmax_t_sigma=siftmax_t_sigma,
         )
 
     def build_ivf_index(

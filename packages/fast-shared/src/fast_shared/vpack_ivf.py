@@ -29,6 +29,7 @@ import numpy as np
 from . import cpu_kernels as _cpu_kernels
 from .cpu_kernels import (
     CpuBackendMode,
+    fp16_maxsim_rerank_candidates_fast,
     pack_pq4d_c16_fastscan_blocks,
     pq4d_c16_score_maxsim_fastscan,
     pq4d_c16_topk_dense_fastscan,
@@ -2081,15 +2082,15 @@ class IVFMaxSimIndex:
                 c_ext_ids = self.doc_ids_i64[sel_docs]
                 if self.rerank_fp16 is not None and eff_rerank_k > 0:
                     q_f16 = q_norm_single.astype(np.float16).astype(np.float32)
-                    rr_sc = np.empty((sel_docs.size,), dtype=np.float32)
-                    for ci, d_int in enumerate(sel_docs.tolist()):
-                        j0, j1 = int(offs[d_int]), int(offs[d_int + 1])
-                        if j1 <= j0:
-                            rr_sc[ci] = np.float32(-1e30)
-                        else:
-                            rr_sc[ci] = np.float32(
-                                np.sum(np.max(q_f16 @ self.rerank_fp16[j0:j1].astype(np.float32).T, axis=1))
-                            )
+                    rr_sc = fp16_maxsim_rerank_candidates_fast(
+                        q_f16,
+                        self.rerank_fp16,
+                        offs,
+                        sel_docs,
+                        agg="sum",
+                        cpu_backend=cpu_backend,
+                        max_threads=max_threads,
+                    )
                 else:
                     rr_sc = c_loc_sc[valid]
                 take = min(eff_k, int(sel_docs.size))
@@ -2167,15 +2168,15 @@ class IVFMaxSimIndex:
             sel_docs = cand_internal_docs[loc_c]
             sel_ext = self.doc_ids_i64[sel_docs]
             q_f16 = q_norm_single.astype(np.float16).astype(np.float32)
-            rr_sc = np.empty((sel_docs.size,), dtype=np.float32)
-            for ci, d_int in enumerate(sel_docs.tolist()):
-                j0, j1 = int(offs[d_int]), int(offs[d_int + 1])
-                if j1 <= j0:
-                    rr_sc[ci] = np.float32(-1e30)
-                else:
-                    rr_sc[ci] = np.float32(
-                        np.sum(np.max(q_f16 @ self.rerank_fp16[j0:j1].astype(np.float32).T, axis=1))
-                    )
+            rr_sc = fp16_maxsim_rerank_candidates_fast(
+                q_f16,
+                self.rerank_fp16,
+                offs,
+                sel_docs,
+                agg="sum",
+                cpu_backend=cpu_backend,
+                max_threads=max_threads,
+            )
             order = np.lexsort((sel_ext, -rr_sc))[:eff_k]
             out_sc[:eff_k] = rr_sc[order]
             out_id[:eff_k] = sel_ext[order]

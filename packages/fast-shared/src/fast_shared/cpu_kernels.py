@@ -1546,6 +1546,7 @@ _RETRIEVAL_CPP_HEAD = r"""
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -6480,6 +6481,357 @@ static void gw1b_1bq_maxsim_topk_impl(
 }
 
 // ============================================================================
+// PHASE 1E: Multi-ISA C++17 SIMD gw1b_4bq Fused Zero-Materialization MaxSim
+// ============================================================================
+
+static inline uint32_t gw1b_4bq_weighted_hamming_1d(
+    const uint8_t* __restrict__ qp0, const uint8_t* __restrict__ qp1,
+    const uint8_t* __restrict__ qp2, const uint8_t* __restrict__ qp3,
+    const uint8_t* __restrict__ db, int n_bytes
+) {
+    uint32_t total = 0;
+    int b = 0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    if (n_bytes == 16) {
+        uint8x16_t d = vld1q_u8(db);
+        uint8x16_t p0 = vcntq_u8(veorq_u8(d, vld1q_u8(qp0)));
+        uint8x16_t p1 = vcntq_u8(veorq_u8(d, vld1q_u8(qp1)));
+        uint8x16_t p2 = vcntq_u8(veorq_u8(d, vld1q_u8(qp2)));
+        uint8x16_t p3 = vcntq_u8(veorq_u8(d, vld1q_u8(qp3)));
+        uint8x16_t w = vaddq_u8(
+            vaddq_u8(p0, vshlq_n_u8(p1, 1)),
+            vaddq_u8(vshlq_n_u8(p2, 2), vshlq_n_u8(p3, 3))
+        );
+        return static_cast<uint32_t>(vaddlvq_u8(w));
+    }
+    uint32x4_t acc = vdupq_n_u32(0);
+    for (; b + 32 <= n_bytes; b += 32) {
+        uint8x16_t d0 = vld1q_u8(db + b);
+        uint8x16_t w0 = vaddq_u8(
+            vaddq_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp0 + b))), vshlq_n_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp1 + b))), 1)),
+            vaddq_u8(vshlq_n_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp2 + b))), 2), vshlq_n_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp3 + b))), 3))
+        );
+        uint8x16_t d1 = vld1q_u8(db + b + 16);
+        uint8x16_t w1 = vaddq_u8(
+            vaddq_u8(vcntq_u8(veorq_u8(d1, vld1q_u8(qp0 + b + 16))), vshlq_n_u8(vcntq_u8(veorq_u8(d1, vld1q_u8(qp1 + b + 16))), 1)),
+            vaddq_u8(vshlq_n_u8(vcntq_u8(veorq_u8(d1, vld1q_u8(qp2 + b + 16))), 2), vshlq_n_u8(vcntq_u8(veorq_u8(d1, vld1q_u8(qp3 + b + 16))), 3))
+        );
+        acc = vpadalq_u16(acc, vpaddlq_u8(vaddq_u8(w0, w1)));
+    }
+    for (; b + 16 <= n_bytes; b += 16) {
+        uint8x16_t d0 = vld1q_u8(db + b);
+        uint8x16_t w0 = vaddq_u8(
+            vaddq_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp0 + b))), vshlq_n_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp1 + b))), 1)),
+            vaddq_u8(vshlq_n_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp2 + b))), 2), vshlq_n_u8(vcntq_u8(veorq_u8(d0, vld1q_u8(qp3 + b))), 3))
+        );
+        acc = vpadalq_u16(acc, vpaddlq_u8(w0));
+    }
+    total = vaddvq_u32(acc);
+#elif FS_X86_64 && (FS_ENABLE_AVX512_VPOPCNTDQ || FS_ENABLE_AVX512_BW || FS_ENABLE_AVX2 || FS_ENABLE_SSE42)
+    uint32_t h4[4];
+    gw1b_4bq_hamming4_1d_kernel(qp0, qp1, qp2, qp3, db, n_bytes, h4);
+    return h4[0] + (h4[1] << 1) + (h4[2] << 2) + (h4[3] << 3);
+#endif
+    for (; b + 8 <= n_bytes; b += 8) {
+        uint64_t dv, q0, q1, q2, q3;
+        std::memcpy(&dv, db + b, 8); std::memcpy(&q0, qp0 + b, 8); std::memcpy(&q1, qp1 + b, 8);
+        std::memcpy(&q2, qp2 + b, 8); std::memcpy(&q3, qp3 + b, 8);
+        total += popcnt64(dv ^ q0) + (popcnt64(dv ^ q1) << 1) + (popcnt64(dv ^ q2) << 2) + (popcnt64(dv ^ q3) << 3);
+    }
+    for (; b < n_bytes; ++b) {
+        const uint64_t dv = db[b];
+        total += popcnt64(dv ^ qp0[b]) + (popcnt64(dv ^ qp1[b]) << 1) + (popcnt64(dv ^ qp2[b]) << 2) + (popcnt64(dv ^ qp3[b]) << 3);
+    }
+    return total;
+}
+
+static inline float gw1b_4bq_score_one_doc(
+    const uint8_t* __restrict__ q_planes_u8, const float* __restrict__ q_delta, const float* __restrict__ q_const,
+    const uint8_t* __restrict__ d_bits_u8, const uint16_t* __restrict__ d_norms_u16,
+    int j0, int j1, int Q_toks, int D, int n_bytes, int agg_mode,
+    float scale_c, float* __restrict__ q_max
+) {
+    if (j1 <= j0) return -1e30f;
+    if (Q_toks <= 0) return 0.0f;
+
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    for (int q = 0; q < Q_toks; ++q) q_max[q] = neg_inf;
+
+    constexpr int J_TILE = 64;
+    float rn_tile[J_TILE];
+    float hr2_tile[J_TILE];
+    const int32_t bias_15d = 15 * D;
+
+    for (int js = j0; js < j1; js += J_TILE) {
+        const int je = fs_min(j1, js + J_TILE);
+        const int tlen = je - js;
+        bool tile_has_special = false;
+        for (int lt = 0; lt < tlen; ++lt) {
+            const float r = fp16_bits_to_f32(d_norms_u16[js + lt]);
+            rn_tile[lt] = r;
+            hr2_tile[lt] = 0.5f * r * r;
+            if (r < 0.0f || !std::isfinite(r)) tile_has_special = true;
+        }
+        const uint8_t* d_tile = d_bits_u8 + static_cast<size_t>(js) * n_bytes;
+
+        for (int qt = 0; qt < Q_toks; ++qt) {
+            const float qm = scale_c * q_delta[qt];
+            const float qc = q_const[qt];
+            const bool qnan = std::isnan(qc) || std::isnan(qm);
+            if (qnan) {
+                q_max[qt] = std::nanf("");
+                continue;
+            }
+            const uint8_t* qb = q_planes_u8 + static_cast<size_t>(qt) * 4 * n_bytes;
+            const uint8_t* qp0 = qb;
+            const uint8_t* qp1 = qb + n_bytes;
+            const uint8_t* qp2 = qb + 2 * n_bytes;
+            const uint8_t* qp3 = qb + 3 * n_bytes;
+            float mx = q_max[qt];
+
+            if (!tile_has_special && std::isfinite(qc) && std::isfinite(qm)) {
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+                if (n_bytes == 16) {
+                    const uint8x16_t q0 = vld1q_u8(qp0);
+                    const uint8x16_t q1 = vld1q_u8(qp1);
+                    const uint8x16_t q2 = vld1q_u8(qp2);
+                    const uint8x16_t q3 = vld1q_u8(qp3);
+                    const int32x4_t v_15d = vdupq_n_s32(bias_15d);
+                    const float32x4_t v_qm = vdupq_n_f32(qm);
+                    const float32x4_t v_qc = vdupq_n_f32(qc);
+                    float32x4_t mx_v = vdupq_n_f32(neg_inf);
+                    int lt = 0;
+                    for (; lt + 4 <= tlen; lt += 4) {
+                        const uint8_t* dp = d_tile + static_cast<size_t>(lt) * 16;
+                        auto w16 = [&](const uint8_t* ptr) -> uint8x16_t {
+                            uint8x16_t dv = vld1q_u8(ptr);
+                            uint8x16_t p0 = vcntq_u8(veorq_u8(q0, dv));
+                            uint8x16_t p1 = vcntq_u8(veorq_u8(q1, dv));
+                            uint8x16_t p2 = vcntq_u8(veorq_u8(q2, dv));
+                            uint8x16_t p3 = vcntq_u8(veorq_u8(q3, dv));
+                            return vaddq_u8(
+                                vaddq_u8(p0, vshlq_n_u8(p1, 1)),
+                                vaddq_u8(vshlq_n_u8(p2, 2), vshlq_n_u8(p3, 3))
+                            );
+                        };
+                        uint16x8_t s0 = vpaddlq_u8(w16(dp + 0));
+                        uint16x8_t s1 = vpaddlq_u8(w16(dp + 16));
+                        uint16x8_t s2 = vpaddlq_u8(w16(dp + 32));
+                        uint16x8_t s3 = vpaddlq_u8(w16(dp + 48));
+                        uint16x8_t p01 = vpaddq_u16(s0, s1);
+                        uint16x8_t p23 = vpaddq_u16(s2, s3);
+                        uint32x4_t wh4 = vpaddlq_u16(vpaddq_u16(p01, p23));
+                        int32x4_t acc_v = vsubq_s32(v_15d, vreinterpretq_s32_u32(vshlq_n_u32(wh4, 1)));
+                        float32x4_t prod = vmulq_f32(vmulq_f32(v_qm, vcvtq_f32_s32(acc_v)), vld1q_f32(rn_tile + lt));
+                        float32x4_t sc_v = vsubq_f32(vaddq_f32(v_qc, prod), vld1q_f32(hr2_tile + lt));
+                        mx_v = vmaxq_f32(mx_v, sc_v);
+                    }
+                    const float mx4 = vmaxvq_f32(mx_v);
+                    if (mx4 > mx) mx = mx4;
+                    for (; lt < tlen; ++lt) {
+                        uint8x16_t dv = vld1q_u8(d_tile + static_cast<size_t>(lt) * 16);
+                        uint8x16_t w = vaddq_u8(
+                            vaddq_u8(vcntq_u8(veorq_u8(q0, dv)), vshlq_n_u8(vcntq_u8(veorq_u8(q1, dv)), 1)),
+                            vaddq_u8(vshlq_n_u8(vcntq_u8(veorq_u8(q2, dv)), 2), vshlq_n_u8(vcntq_u8(veorq_u8(q3, dv)), 3))
+                        );
+                        const uint32_t wh = static_cast<uint32_t>(vaddlvq_u8(w));
+                        const int32_t acc = bias_15d - 2 * static_cast<int32_t>(wh);
+                        const float sc = qc + qm * static_cast<float>(acc) * rn_tile[lt] - hr2_tile[lt];
+                        if (sc > mx) mx = sc;
+                    }
+                    q_max[qt] = mx;
+                    continue;
+                }
+#endif
+                for (int lt = 0; lt < tlen; ++lt) {
+                    const uint32_t wh = gw1b_4bq_weighted_hamming_1d(
+                        qp0, qp1, qp2, qp3, d_tile + static_cast<size_t>(lt) * n_bytes, n_bytes
+                    );
+                    const int32_t acc = bias_15d - 2 * static_cast<int32_t>(wh);
+                    const float sc = qc + qm * static_cast<float>(acc) * rn_tile[lt] - hr2_tile[lt];
+                    if (sc > mx) mx = sc;
+                }
+            } else {
+                for (int lt = 0; lt < tlen; ++lt) {
+                    const float d_rn = rn_tile[lt];
+                    float sc;
+                    if (d_rn < 0.0f) {
+                        sc = 0.0f;
+                    } else {
+                        const uint32_t wh = gw1b_4bq_weighted_hamming_1d(
+                            qp0, qp1, qp2, qp3, d_tile + static_cast<size_t>(lt) * n_bytes, n_bytes
+                        );
+                        const int32_t acc = bias_15d - 2 * static_cast<int32_t>(wh);
+                        sc = qc + qm * static_cast<float>(acc) * d_rn - hr2_tile[lt];
+                    }
+                    if (std::isnan(sc) || sc > mx) mx = sc;
+                }
+            }
+            q_max[qt] = mx;
+        }
+    }
+
+    if (agg_mode == 2) {
+        float mx = q_max[0];
+        for (int q = 1; q < Q_toks; ++q) {
+            const float v = q_max[q];
+            if (std::isnan(v) || v > mx) mx = v;
+        }
+        return mx;
+    }
+    float total = 0.0f;
+    for (int q = 0; q < Q_toks; ++q) total += q_max[q];
+    if (agg_mode == 1) return total / static_cast<float>(Q_toks);
+    return total;
+}
+
+static void gw1b_4bq_maxsim_scores_impl(
+    const uint8_t* __restrict__ q_planes_u8, const float* __restrict__ q_delta, const float* __restrict__ q_const,
+    const uint8_t* __restrict__ d_bits_u8, const uint16_t* __restrict__ d_norms_u16,
+    const int32_t* __restrict__ doc_offsets,
+    int Q_toks, int N_docs, int D, int agg_mode, int max_threads,
+    const uint64_t* __restrict__ allow_bitset, int bitset_words,
+    const int32_t* __restrict__ doc_ids, int n_selected_docs,
+    float* __restrict__ out_doc_scores
+) {
+    if (N_docs <= 0) return;
+    const bool has_filter = (allow_bitset != nullptr || doc_ids != nullptr);
+    FsVec<int32_t> active_docs;
+    if (has_filter) {
+        for (int d = 0; d < N_docs; ++d) out_doc_scores[d] = -1e30f;
+        build_maxsim_active_docs(N_docs, allow_bitset, bitset_words, doc_ids, n_selected_docs, active_docs);
+        if (active_docs.empty()) return;
+    }
+    if (Q_toks <= 0) {
+        if (has_filter) {
+            for (size_t i = 0; i < active_docs.size(); ++i) {
+                const int d = active_docs[i];
+                out_doc_scores[d] = (doc_offsets[d + 1] > doc_offsets[d]) ? 0.0f : -1e30f;
+            }
+        } else {
+            for (int d = 0; d < N_docs; ++d) {
+                out_doc_scores[d] = (doc_offsets[d + 1] > doc_offsets[d]) ? 0.0f : -1e30f;
+            }
+        }
+        return;
+    }
+    const int N_toks = doc_offsets[N_docs];
+    if (N_toks <= 0 || D <= 0) {
+        for (int d = 0; d < N_docs; ++d) out_doc_scores[d] = -1e30f;
+        return;
+    }
+
+    const int n_bytes = D / 8;
+    const float scale_c = static_cast<float>(std::sqrt(FS_PI / 2.0) / std::sqrt(static_cast<double>(D)));
+    const int n_items = has_filter ? static_cast<int>(active_docs.size()) : N_docs;
+    int64_t active_toks = has_filter ? 0 : static_cast<int64_t>(N_toks);
+    if (has_filter) {
+        for (int i = 0; i < n_items; ++i) {
+            const int d = active_docs[static_cast<size_t>(i)];
+            active_toks += static_cast<int64_t>(fs_max(0, doc_offsets[d + 1] - doc_offsets[d]));
+        }
+    }
+    const int workers = detect_worker_threads(max_threads);
+    const uint64_t work = static_cast<uint64_t>(Q_toks) * static_cast<uint64_t>(active_toks) * static_cast<uint64_t>(n_bytes) * 4ULL;
+    const int n_tasks = (workers <= 1 || work < (1ULL << 19)) ? 1 : fs_min(workers, fs_max(1, n_items / 16));
+    FsVec<int> splits;
+    build_token_balanced_splits(has_filter, active_docs, doc_offsets, N_docs, n_tasks, splits);
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int i0 = splits[tid], i1 = splits[tid + 1];
+        if (i0 >= i1) return;
+        FsVec<float> q_max(static_cast<size_t>(Q_toks));
+        for (int i = i0; i < i1; ++i) {
+            const int d = has_filter ? active_docs[static_cast<size_t>(i)] : i;
+            out_doc_scores[d] = gw1b_4bq_score_one_doc(
+                q_planes_u8, q_delta, q_const, d_bits_u8, d_norms_u16,
+                doc_offsets[d], doc_offsets[d + 1], Q_toks, D, n_bytes, agg_mode, scale_c, q_max.data()
+            );
+        }
+    });
+}
+
+static void gw1b_4bq_maxsim_topk_impl(
+    const uint8_t* __restrict__ q_planes_u8, const float* __restrict__ q_delta, const float* __restrict__ q_const,
+    const uint8_t* __restrict__ d_bits_u8, const uint16_t* __restrict__ d_norms_u16,
+    const int32_t* __restrict__ doc_offsets,
+    int Q_toks, int N_docs, int D, int top_k, int agg_mode, int max_threads,
+    const uint64_t* __restrict__ allow_bitset, int bitset_words,
+    const int32_t* __restrict__ doc_ids, int n_selected_docs,
+    int32_t* __restrict__ out_indices, float* __restrict__ out_scores
+) {
+    if (top_k <= 0) return;
+    auto fill_empty = [&]() {
+        for (int k = 0; k < top_k; ++k) { out_indices[k] = -1; out_scores[k] = -1e30f; }
+    };
+    if (N_docs <= 0 || D <= 0) { fill_empty(); return; }
+    const bool has_filter = (allow_bitset != nullptr || doc_ids != nullptr);
+    FsVec<int32_t> active_docs;
+    if (has_filter) {
+        build_maxsim_active_docs(N_docs, allow_bitset, bitset_words, doc_ids, n_selected_docs, active_docs);
+        if (active_docs.empty()) { fill_empty(); return; }
+    }
+    const int n_items = has_filter ? static_cast<int>(active_docs.size()) : N_docs;
+    const int eff_k = fs_min(top_k, n_items);
+    const int N_toks = doc_offsets[N_docs];
+
+    if (Q_toks <= 0 || N_toks <= 0) {
+        FsVec<ScoreId> heap;
+        heap.reserve(static_cast<size_t>(eff_k));
+        for (int i = 0; i < n_items; ++i) {
+            const int d = has_filter ? active_docs[static_cast<size_t>(i)] : i;
+            const float sc = (Q_toks <= 0 && doc_offsets[d + 1] > doc_offsets[d]) ? 0.0f : -1e30f;
+            topk_push(heap, eff_k, sc, d);
+        }
+        topk_finalize(heap, eff_k, top_k, out_indices, out_scores);
+        return;
+    }
+
+    const int n_bytes = D / 8;
+    const float scale_c = static_cast<float>(std::sqrt(FS_PI / 2.0) / std::sqrt(static_cast<double>(D)));
+    int64_t active_toks = has_filter ? 0 : static_cast<int64_t>(N_toks);
+    if (has_filter) {
+        for (int i = 0; i < n_items; ++i) {
+            const int d = active_docs[static_cast<size_t>(i)];
+            active_toks += static_cast<int64_t>(fs_max(0, doc_offsets[d + 1] - doc_offsets[d]));
+        }
+    }
+    const int workers = detect_worker_threads(max_threads);
+    const uint64_t work = static_cast<uint64_t>(Q_toks) * static_cast<uint64_t>(active_toks) * static_cast<uint64_t>(n_bytes) * 4ULL;
+    const int n_tasks = (workers <= 1 || work < (1ULL << 19)) ? 1 : fs_min(workers, fs_max(1, n_items / 16));
+    FsVec<int> splits;
+    build_token_balanced_splits(has_filter, active_docs, doc_offsets, N_docs, n_tasks, splits);
+
+    FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
+    FsVec<int> heap_sizes(static_cast<size_t>(n_tasks), 0);
+
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const int i0 = splits[tid], i1 = splits[tid + 1];
+        FlatTopK h;
+        h.init(flat_heaps.data() + static_cast<size_t>(tid) * static_cast<size_t>(eff_k), eff_k);
+        if (i0 < i1) {
+            FsVec<float> q_max(static_cast<size_t>(Q_toks));
+            for (int i = i0; i < i1; ++i) {
+                const int d = has_filter ? active_docs[static_cast<size_t>(i)] : i;
+                const float sc = gw1b_4bq_score_one_doc(
+                    q_planes_u8, q_delta, q_const, d_bits_u8, d_norms_u16,
+                    doc_offsets[d], doc_offsets[d + 1], Q_toks, D, n_bytes, agg_mode, scale_c, q_max.data()
+                );
+                if (!std::isnan(sc) && (h.size < h.cap || sc >= h.thresh)) h.push(sc, d);
+            }
+        }
+        heap_sizes[tid] = h.size;
+    });
+
+    FsVec<ScoreId> merged;
+    merged.reserve(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
+    for (int tid = 0; tid < n_tasks; ++tid) {
+        merged.append(flat_heaps.data() + static_cast<size_t>(tid) * static_cast<size_t>(eff_k), static_cast<size_t>(heap_sizes[tid]));
+    }
+    topk_finalize_buf(merged.data(), static_cast<int>(merged.size()), eff_k, top_k, out_indices, out_scores);
+}
+
+// ============================================================================
 // PHASE 2: Zero-Spill FS_NOINLINE nf4_vqtbl & binary_nf4 Kernels
 // ============================================================================
 
@@ -11312,7 +11664,1126 @@ static inline void dot_f16_4q_4d_neon(
         out[3][0] += a3 * x0; out[3][1] += a3 * x1; out[3][2] += a3 * x2; out[3][3] += a3 * x3;
     }
 }
+static inline void dot_f16_1q_4d_neon(
+    const float* __restrict__ q0,
+    const uint16_t* __restrict__ d0, const uint16_t* __restrict__ d1,
+    const uint16_t* __restrict__ d2, const uint16_t* __restrict__ d3,
+    int D,
+    float& s0, float& s1, float& s2, float& s3
+) {
+    float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f);
+    float32x4_t c2 = vdupq_n_f32(0.0f), c3 = vdupq_n_f32(0.0f);
+    int k = 0;
+    for (; k + 8 <= D; k += 8) {
+        float16x8_t v0 = vreinterpretq_f16_u16(vld1q_u16(d0 + k));
+        float16x8_t v1 = vreinterpretq_f16_u16(vld1q_u16(d1 + k));
+        float16x8_t v2 = vreinterpretq_f16_u16(vld1q_u16(d2 + k));
+        float16x8_t v3 = vreinterpretq_f16_u16(vld1q_u16(d3 + k));
+        float32x4_t ql = vld1q_f32(q0 + k);
+        float32x4_t qh = vld1q_f32(q0 + k + 4);
+        c0 = vfmaq_f32(c0, ql, vcvt_f32_f16(vget_low_f16(v0)));
+        c1 = vfmaq_f32(c1, ql, vcvt_f32_f16(vget_low_f16(v1)));
+        c2 = vfmaq_f32(c2, ql, vcvt_f32_f16(vget_low_f16(v2)));
+        c3 = vfmaq_f32(c3, ql, vcvt_f32_f16(vget_low_f16(v3)));
+        c0 = vfmaq_f32(c0, qh, vcvt_f32_f16(vget_high_f16(v0)));
+        c1 = vfmaq_f32(c1, qh, vcvt_f32_f16(vget_high_f16(v1)));
+        c2 = vfmaq_f32(c2, qh, vcvt_f32_f16(vget_high_f16(v2)));
+        c3 = vfmaq_f32(c3, qh, vcvt_f32_f16(vget_high_f16(v3)));
+    }
+    float r0 = vaddvq_f32(c0), r1 = vaddvq_f32(c1), r2 = vaddvq_f32(c2), r3 = vaddvq_f32(c3);
+    for (; k < D; ++k) {
+        const float qv = q0[k];
+        r0 += qv * fp16_bits_to_f32(d0[k]);
+        r1 += qv * fp16_bits_to_f32(d1[k]);
+        r2 += qv * fp16_bits_to_f32(d2[k]);
+        r3 += qv * fp16_bits_to_f32(d3[k]);
+    }
+    s0 = r0; s1 = r1; s2 = r2; s3 = r3;
+}
 #endif
+
+// ---- Multi-ISA FP16 MaxSim Candidate Reranker (reuses dot_f16_4q_4d / 4q_2d / 4q_1d / 1q_4d / 1q_2d / 1q_1d + Apple AMX SGEMM) ----
+
+static inline float fp16_maxsim_score_one_doc(
+    const float* __restrict__ q_f32,
+    const uint16_t* __restrict__ rr_f16_u16,
+    int j0, int j1, int Q_toks, int D, int agg_mode,
+    float* __restrict__ q_max
+) {
+    if (j1 <= j0) return -1e30f;
+    if (Q_toks <= 0) return 0.0f;
+
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    int qt = 0;
+    for (; qt + 4 <= Q_toks; qt += 4) {
+        const float* q0 = q_f32 + static_cast<size_t>(qt + 0) * D;
+        const float* q1 = q_f32 + static_cast<size_t>(qt + 1) * D;
+        const float* q2 = q_f32 + static_cast<size_t>(qt + 2) * D;
+        const float* q3 = q_f32 + static_cast<size_t>(qt + 3) * D;
+        float m0 = neg_inf, m1 = neg_inf, m2 = neg_inf, m3 = neg_inf;
+        int j = j0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+        for (; j + 4 <= j1; j += 4) {
+            float o4[4][4];
+            dot_f16_4q_4d_neon(
+                q0, q1, q2, q3,
+                rr_f16_u16 + static_cast<size_t>(j + 0) * D,
+                rr_f16_u16 + static_cast<size_t>(j + 1) * D,
+                rr_f16_u16 + static_cast<size_t>(j + 2) * D,
+                rr_f16_u16 + static_cast<size_t>(j + 3) * D,
+                D, o4
+            );
+            for (int r = 0; r < 4; ++r) {
+                if (std::isnan(o4[0][r]) || o4[0][r] > m0) m0 = o4[0][r];
+                if (std::isnan(o4[1][r]) || o4[1][r] > m1) m1 = o4[1][r];
+                if (std::isnan(o4[2][r]) || o4[2][r] > m2) m2 = o4[2][r];
+                if (std::isnan(o4[3][r]) || o4[3][r] > m3) m3 = o4[3][r];
+            }
+        }
+#endif
+        for (; j + 2 <= j1; j += 2) {
+            float o0[4], o1[4];
+            dot_f16_4q_2d(
+                q0, q1, q2, q3,
+                rr_f16_u16 + static_cast<size_t>(j + 0) * D,
+                rr_f16_u16 + static_cast<size_t>(j + 1) * D,
+                D, o0, o1
+            );
+            if (std::isnan(o0[0]) || o0[0] > m0) m0 = o0[0];
+            if (std::isnan(o0[1]) || o0[1] > m1) m1 = o0[1];
+            if (std::isnan(o0[2]) || o0[2] > m2) m2 = o0[2];
+            if (std::isnan(o0[3]) || o0[3] > m3) m3 = o0[3];
+            if (std::isnan(o1[0]) || o1[0] > m0) m0 = o1[0];
+            if (std::isnan(o1[1]) || o1[1] > m1) m1 = o1[1];
+            if (std::isnan(o1[2]) || o1[2] > m2) m2 = o1[2];
+            if (std::isnan(o1[3]) || o1[3] > m3) m3 = o1[3];
+        }
+        for (; j < j1; ++j) {
+            float o0[4];
+            dot_f16_4q_1d(q0, q1, q2, q3, rr_f16_u16 + static_cast<size_t>(j) * D, D, o0);
+            if (std::isnan(o0[0]) || o0[0] > m0) m0 = o0[0];
+            if (std::isnan(o0[1]) || o0[1] > m1) m1 = o0[1];
+            if (std::isnan(o0[2]) || o0[2] > m2) m2 = o0[2];
+            if (std::isnan(o0[3]) || o0[3] > m3) m3 = o0[3];
+        }
+        q_max[qt + 0] = m0; q_max[qt + 1] = m1; q_max[qt + 2] = m2; q_max[qt + 3] = m3;
+    }
+    for (; qt < Q_toks; ++qt) {
+        const float* q0 = q_f32 + static_cast<size_t>(qt) * D;
+        float m0 = neg_inf;
+        int j = j0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+        for (; j + 4 <= j1; j += 4) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            dot_f16_1q_4d_neon(
+                q0,
+                rr_f16_u16 + static_cast<size_t>(j + 0) * D,
+                rr_f16_u16 + static_cast<size_t>(j + 1) * D,
+                rr_f16_u16 + static_cast<size_t>(j + 2) * D,
+                rr_f16_u16 + static_cast<size_t>(j + 3) * D,
+                D, s0, s1, s2, s3
+            );
+            if (std::isnan(s0) || s0 > m0) m0 = s0;
+            if (std::isnan(s1) || s1 > m0) m0 = s1;
+            if (std::isnan(s2) || s2 > m0) m0 = s2;
+            if (std::isnan(s3) || s3 > m0) m0 = s3;
+        }
+#endif
+        for (; j + 2 <= j1; j += 2) {
+            float s0 = 0.0f, s1 = 0.0f;
+            dot_f16_1q_2d(
+                q0,
+                rr_f16_u16 + static_cast<size_t>(j + 0) * D,
+                rr_f16_u16 + static_cast<size_t>(j + 1) * D,
+                D, s0, s1
+            );
+            if (std::isnan(s0) || s0 > m0) m0 = s0;
+            if (std::isnan(s1) || s1 > m0) m0 = s1;
+        }
+        for (; j < j1; ++j) {
+            const float s0 = dot_f16_1q_1d(q0, rr_f16_u16 + static_cast<size_t>(j) * D, D);
+            if (std::isnan(s0) || s0 > m0) m0 = s0;
+        }
+        q_max[qt] = m0;
+    }
+
+    if (agg_mode == 2) {
+        float mx = q_max[0];
+        for (int q = 1; q < Q_toks; ++q) {
+            const float v = q_max[q];
+            if (std::isnan(v) || v > mx) mx = v;
+        }
+        return mx;
+    }
+    float total = 0.0f;
+    for (int q = 0; q < Q_toks; ++q) total += q_max[q];
+    if (agg_mode == 1) return total / static_cast<float>(Q_toks);
+    return total;
+}
+
+static void fp16_maxsim_rerank_candidates_impl(
+    const float* __restrict__ q_f32,
+    const uint16_t* __restrict__ rr_f16_u16,
+    const int32_t* __restrict__ doc_offsets,
+    const int32_t* __restrict__ cand_doc_ids,
+    int N_q, int Q_toks, int N_docs, int D, int R, int agg_mode, int max_threads,
+    float* __restrict__ out_scores
+) {
+    if (N_q <= 0 || R <= 0) return;
+    const size_t total_pairs = static_cast<size_t>(N_q) * static_cast<size_t>(R);
+    if (N_docs <= 0 || D <= 0) {
+        for (size_t p = 0; p < total_pairs; ++p) out_scores[p] = -1e30f;
+        return;
+    }
+    if (Q_toks <= 0) {
+        for (size_t p = 0; p < total_pairs; ++p) {
+            const int32_t d = cand_doc_ids[p];
+            out_scores[p] = (d >= 0 && d < N_docs && doc_offsets[d + 1] > doc_offsets[d]) ? 0.0f : -1e30f;
+        }
+        return;
+    }
+
+    int64_t total_toks = 0;
+    for (size_t p = 0; p < total_pairs; ++p) {
+        const int32_t d = cand_doc_ids[p];
+        if (d >= 0 && d < N_docs) {
+            total_toks += static_cast<int64_t>(fs_max(0, doc_offsets[d + 1] - doc_offsets[d]));
+        }
+    }
+    const int workers = detect_worker_threads(max_threads);
+    const size_t q_stride = static_cast<size_t>(Q_toks) * static_cast<size_t>(D);
+
+#if defined(__APPLE__) && FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
+    if (Q_toks >= 8 && D >= 32 && total_toks >= 64) {
+        FsCblasSgemmFn sgemm = fs_get_cblas_sgemm();
+        if (sgemm != nullptr) {
+            constexpr size_t kMaxPanelBytes = 256ULL * 1024ULL;
+            const size_t row_bytes = static_cast<size_t>(D) * sizeof(float);
+            int panel_toks = fs_max(64, fs_min(512, static_cast<int>(kMaxPanelBytes / row_bytes)));
+            if (N_q == 1 && total_toks < static_cast<int64_t>(panel_toks)) {
+                panel_toks = fs_max(1, static_cast<int>(total_toks));
+            }
+            const int q_tile = fs_min(Q_toks, 64);
+            const float neg_inf = -std::numeric_limits<float>::infinity();
+
+            struct AmxRerankScratch {
+                FsVec<float> panel;
+                FsVec<float> sc_buf;
+                FsVec<float> q_max;
+                FsVec<int> b_ci;
+                FsVec<int> b_off;
+                FsVec<int> b_len;
+                FsVec<float> b_acc;
+            };
+            auto ensure_scratch = [&](AmxRerankScratch& s) {
+                const size_t need_panel = static_cast<size_t>(panel_toks) * static_cast<size_t>(D);
+                const size_t need_sc = static_cast<size_t>(q_tile) * static_cast<size_t>(panel_toks);
+                if (s.panel.size() < need_panel) s.panel.resize(need_panel);
+                if (s.sc_buf.size() < need_sc) s.sc_buf.resize(need_sc);
+                if (s.q_max.size() < static_cast<size_t>(Q_toks)) s.q_max.resize(static_cast<size_t>(Q_toks));
+            };
+
+            auto row_slice_max = [neg_inf](const float* ptr, int len) -> float {
+                int i = 0;
+                float m = neg_inf;
+                if (len >= 4) {
+                    float32x4_t mv = vld1q_f32(ptr);
+                    i = 4;
+                    for (; i + 4 <= len; i += 4) {
+                        mv = vmaxq_f32(mv, vld1q_f32(ptr + i));
+                    }
+                    m = vmaxvq_f32(mv);
+                }
+                for (; i < len; ++i) {
+                    const float v = ptr[i];
+                    if (std::isnan(v) || v > m) m = v;
+                }
+                return m;
+            };
+
+            auto run_range_amx = [&](int qi, int ci0, int ci1, AmxRerankScratch& scratch) {
+                FsVec<float>& panel = scratch.panel;
+                FsVec<float>& sc_buf = scratch.sc_buf;
+                FsVec<float>& q_max = scratch.q_max;
+                FsVec<int>& b_ci = scratch.b_ci;
+                FsVec<int>& b_off = scratch.b_off;
+                FsVec<int>& b_len = scratch.b_len;
+                FsVec<float>& b_acc = scratch.b_acc;
+                const float* q_ptr = q_f32 + static_cast<size_t>(qi) * q_stride;
+                const int32_t* cands = cand_doc_ids + static_cast<size_t>(qi) * static_cast<size_t>(R);
+                float* out_row = out_scores + static_cast<size_t>(qi) * static_cast<size_t>(R);
+
+                auto flush_batch = [&](int m_toks) {
+                    const size_t nb = b_ci.size();
+                    if (nb == 0 || m_toks <= 0) return;
+                    if (b_acc.size() < nb) b_acc.resize(nb);
+                    for (size_t bi = 0; bi < nb; ++bi) b_acc[bi] = (agg_mode == 2) ? neg_inf : 0.0f;
+                    for (int q0 = 0; q0 < Q_toks; q0 += q_tile) {
+                        const int qn = fs_min(q_tile, Q_toks - q0);
+                        sgemm(
+                            101, 111, 112, qn, m_toks, D, 1.0f,
+                            q_ptr + static_cast<size_t>(q0) * D, D,
+                            panel.data(), D, 0.0f, sc_buf.data(), m_toks
+                        );
+                        if (agg_mode == 2) {
+                            for (int lq = 0; lq < qn; ++lq) {
+                                const float* row_p = sc_buf.data() + static_cast<size_t>(lq) * m_toks;
+                                for (size_t bi = 0; bi < nb; ++bi) {
+                                    const float v = row_slice_max(row_p + b_off[bi], b_len[bi]);
+                                    if (std::isnan(v) || v > b_acc[bi]) b_acc[bi] = v;
+                                }
+                            }
+                        } else {
+                            for (int lq = 0; lq < qn; ++lq) {
+                                const float* row_p = sc_buf.data() + static_cast<size_t>(lq) * m_toks;
+                                for (size_t bi = 0; bi < nb; ++bi) {
+                                    b_acc[bi] += row_slice_max(row_p + b_off[bi], b_len[bi]);
+                                }
+                            }
+                        }
+                    }
+                    const float inv_q = (agg_mode == 1) ? (1.0f / static_cast<float>(Q_toks)) : 1.0f;
+                    for (size_t bi = 0; bi < nb; ++bi) {
+                        out_row[b_ci[bi]] = (agg_mode == 1) ? (b_acc[bi] * inv_q) : b_acc[bi];
+                    }
+                    b_ci.clear();
+                    b_off.clear();
+                    b_len.clear();
+                };
+
+                int cur_toks = 0;
+                b_ci.clear();
+                b_off.clear();
+                b_len.clear();
+                for (int ci = ci0; ci < ci1; ++ci) {
+                    const int32_t d = cands[ci];
+                    if (d < 0 || d >= N_docs) {
+                        out_row[ci] = -1e30f;
+                        continue;
+                    }
+                    const int j0 = doc_offsets[d];
+                    const int j1 = doc_offsets[d + 1];
+                    const int doc_len = j1 - j0;
+                    if (doc_len <= 0) {
+                        out_row[ci] = -1e30f;
+                        continue;
+                    }
+                    if (doc_len > panel_toks) {
+                        flush_batch(cur_toks);
+                        cur_toks = 0;
+                        for (int qt = 0; qt < Q_toks; ++qt) q_max[qt] = neg_inf;
+                        for (int c0 = j0; c0 < j1; c0 += panel_toks) {
+                            const int cn = fs_min(panel_toks, j1 - c0);
+                            for (int i = 0; i < cn; ++i) {
+                                fs_cvt_fp16_row_to_f32_neon(
+                                    rr_f16_u16 + static_cast<size_t>(c0 + i) * D,
+                                    panel.data() + static_cast<size_t>(i) * D,
+                                    D
+                                );
+                            }
+                            for (int q0 = 0; q0 < Q_toks; q0 += q_tile) {
+                                const int qn = fs_min(q_tile, Q_toks - q0);
+                                sgemm(
+                                    101, 111, 112, qn, cn, D, 1.0f,
+                                    q_ptr + static_cast<size_t>(q0) * D, D,
+                                    panel.data(), D, 0.0f, sc_buf.data(), cn
+                                );
+                                for (int lq = 0; lq < qn; ++lq) {
+                                    const float v = row_slice_max(sc_buf.data() + static_cast<size_t>(lq) * cn, cn);
+                                    if (std::isnan(v) || v > q_max[q0 + lq]) q_max[q0 + lq] = v;
+                                }
+                            }
+                        }
+                        if (agg_mode == 2) {
+                            float mx = q_max[0];
+                            for (int qt = 1; qt < Q_toks; ++qt) {
+                                const float v = q_max[qt];
+                                if (std::isnan(v) || v > mx) mx = v;
+                            }
+                            out_row[ci] = mx;
+                        } else {
+                            float total = 0.0f;
+                            for (int qt = 0; qt < Q_toks; ++qt) total += q_max[qt];
+                            out_row[ci] = (agg_mode == 1) ? (total / static_cast<float>(Q_toks)) : total;
+                        }
+                        continue;
+                    }
+                    if (cur_toks + doc_len > panel_toks) {
+                        flush_batch(cur_toks);
+                        cur_toks = 0;
+                    }
+                    for (int i = 0; i < doc_len; ++i) {
+                        fs_cvt_fp16_row_to_f32_neon(
+                            rr_f16_u16 + static_cast<size_t>(j0 + i) * D,
+                            panel.data() + static_cast<size_t>(cur_toks + i) * D,
+                            D
+                        );
+                    }
+                    b_ci.push_back(ci);
+                    b_off.push_back(cur_toks);
+                    b_len.push_back(doc_len);
+                    cur_toks += doc_len;
+                }
+                flush_batch(cur_toks);
+            };
+
+            const uint64_t amx_work = static_cast<uint64_t>(Q_toks) * static_cast<uint64_t>(total_toks) * static_cast<uint64_t>(D);
+            if (workers <= 1 || amx_work < (1ULL << 21)) {
+                thread_local AmxRerankScratch tl_scratch;
+                ensure_scratch(tl_scratch);
+                for (int qi = 0; qi < N_q; ++qi) {
+                    run_range_amx(qi, 0, R, tl_scratch);
+                }
+            } else if (N_q >= workers || (N_q >= 2 && N_q >= 4)) {
+                const int n_q_tasks = fs_min(workers, N_q);
+                parallel_for_chunks(n_q_tasks, [&](int tid) {
+                    const int q0 = (tid * N_q) / n_q_tasks;
+                    const int q1 = ((tid + 1) * N_q) / n_q_tasks;
+                    if (q0 >= q1) return;
+                    thread_local AmxRerankScratch tl_scratch;
+                    ensure_scratch(tl_scratch);
+                    for (int qi = q0; qi < q1; ++qi) {
+                        run_range_amx(qi, 0, R, tl_scratch);
+                    }
+                });
+            } else if (N_q == 1 && R >= 8) {
+                const int n_c_tasks = fs_min(workers, fs_max(1, R / 8));
+                parallel_for_chunks(n_c_tasks, [&](int tid) {
+                    const int c0 = (tid * R) / n_c_tasks;
+                    const int c1 = ((tid + 1) * R) / n_c_tasks;
+                    if (c0 >= c1) return;
+                    thread_local AmxRerankScratch tl_scratch;
+                    ensure_scratch(tl_scratch);
+                    run_range_amx(0, c0, c1, tl_scratch);
+                });
+            } else {
+                const int n_q_tasks = fs_min(workers, N_q);
+                parallel_for_chunks(n_q_tasks, [&](int tid) {
+                    const int q0 = (tid * N_q) / n_q_tasks;
+                    const int q1 = ((tid + 1) * N_q) / n_q_tasks;
+                    if (q0 >= q1) return;
+                    thread_local AmxRerankScratch tl_scratch;
+                    ensure_scratch(tl_scratch);
+                    for (int qi = q0; qi < q1; ++qi) {
+                        run_range_amx(qi, 0, R, tl_scratch);
+                    }
+                });
+            }
+            return;
+        }
+    }
+#endif
+
+    const uint64_t work = static_cast<uint64_t>(Q_toks) * static_cast<uint64_t>(total_toks) * static_cast<uint64_t>(D);
+    const int n_tasks = (workers <= 1 || total_pairs < 2 || work < (1ULL << 18))
+        ? 1
+        : fs_min(workers, static_cast<int>(total_pairs));
+
+    FsVec<size_t> splits(static_cast<size_t>(n_tasks) + 1);
+    splits[0] = 0;
+    splits[static_cast<size_t>(n_tasks)] = total_pairs;
+    if (n_tasks > 1) {
+        if (total_toks <= 0) {
+            for (int t = 1; t < n_tasks; ++t) {
+                splits[static_cast<size_t>(t)] = (static_cast<size_t>(t) * total_pairs) / static_cast<size_t>(n_tasks);
+            }
+        } else {
+            int64_t acc = 0;
+            size_t cur = 0;
+            for (int t = 1; t < n_tasks; ++t) {
+                const int64_t target = (static_cast<int64_t>(t) * total_toks) / n_tasks;
+                while (cur < total_pairs && acc < target) {
+                    const int32_t d = cand_doc_ids[cur];
+                    if (d >= 0 && d < N_docs) {
+                        acc += static_cast<int64_t>(fs_max(0, doc_offsets[d + 1] - doc_offsets[d]));
+                    }
+                    ++cur;
+                }
+                splits[static_cast<size_t>(t)] = fs_max(splits[static_cast<size_t>(t - 1)], fs_min(cur, total_pairs));
+            }
+        }
+    }
+
+    const size_t q_stride_fb = q_stride;
+    parallel_for_chunks(n_tasks, [&](int tid) {
+        const size_t p0 = splits[static_cast<size_t>(tid)];
+        const size_t p1 = splits[static_cast<size_t>(tid + 1)];
+        if (p0 >= p1) return;
+        FsVec<float> q_max(static_cast<size_t>(Q_toks));
+        for (size_t p = p0; p < p1; ++p) {
+            const int32_t d = cand_doc_ids[p];
+            if (d < 0 || d >= N_docs) {
+                out_scores[p] = -1e30f;
+                continue;
+            }
+            const size_t qi = p / static_cast<size_t>(R);
+            out_scores[p] = fp16_maxsim_score_one_doc(
+                q_f32 + qi * q_stride_fb,
+                rr_f16_u16,
+                doc_offsets[d], doc_offsets[d + 1],
+                Q_toks, D, agg_mode, q_max.data()
+            );
+        }
+    });
+}
+
+// ============================================================================
+// PHASE 1F: Multi-ISA Probabilistic RaBitQ / SiftMax Pruner (Paper #7 Port)
+// ============================================================================
+
+static inline uint32_t rabitq_4bq_weighted_ip_1d(
+    const uint8_t* __restrict__ qp0, const uint8_t* __restrict__ qp1,
+    const uint8_t* __restrict__ qp2, const uint8_t* __restrict__ qp3,
+    const uint8_t* __restrict__ db, int n_bytes
+) {
+    uint32_t total = 0;
+    int b = 0;
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    if (n_bytes == 16) {
+        uint8x16_t d = vld1q_u8(db);
+        uint8x16_t p0 = vcntq_u8(vandq_u8(d, vld1q_u8(qp0)));
+        uint8x16_t p1 = vcntq_u8(vandq_u8(d, vld1q_u8(qp1)));
+        uint8x16_t p2 = vcntq_u8(vandq_u8(d, vld1q_u8(qp2)));
+        uint8x16_t p3 = vcntq_u8(vandq_u8(d, vld1q_u8(qp3)));
+        uint8x16_t w = vaddq_u8(
+            vaddq_u8(p0, vshlq_n_u8(p1, 1)),
+            vaddq_u8(vshlq_n_u8(p2, 2), vshlq_n_u8(p3, 3))
+        );
+        return static_cast<uint32_t>(vaddlvq_u8(w));
+    }
+    uint32x4_t acc = vdupq_n_u32(0);
+    for (; b + 32 <= n_bytes; b += 32) {
+        uint8x16_t d0 = vld1q_u8(db + b);
+        uint8x16_t w0 = vaddq_u8(
+            vaddq_u8(vcntq_u8(vandq_u8(d0, vld1q_u8(qp0 + b))), vshlq_n_u8(vcntq_u8(vandq_u8(d0, vld1q_u8(qp1 + b))), 1)),
+            vaddq_u8(vshlq_n_u8(vcntq_u8(vandq_u8(d0, vld1q_u8(qp2 + b))), 2), vshlq_n_u8(vcntq_u8(vandq_u8(d0, vld1q_u8(qp3 + b))), 3))
+        );
+        uint8x16_t d1 = vld1q_u8(db + b + 16);
+        uint8x16_t w1 = vaddq_u8(
+            vaddq_u8(vcntq_u8(vandq_u8(d1, vld1q_u8(qp0 + b + 16))), vshlq_n_u8(vcntq_u8(vandq_u8(d1, vld1q_u8(qp1 + b + 16))), 1)),
+            vaddq_u8(vshlq_n_u8(vcntq_u8(vandq_u8(d1, vld1q_u8(qp2 + b + 16))), 2), vshlq_n_u8(vcntq_u8(vandq_u8(d1, vld1q_u8(qp3 + b + 16))), 3))
+        );
+        acc = vpadalq_u16(acc, vpaddlq_u8(vaddq_u8(w0, w1)));
+    }
+    for (; b + 16 <= n_bytes; b += 16) {
+        uint8x16_t d0 = vld1q_u8(db + b);
+        uint8x16_t w0 = vaddq_u8(
+            vaddq_u8(vcntq_u8(vandq_u8(d0, vld1q_u8(qp0 + b))), vshlq_n_u8(vcntq_u8(vandq_u8(d0, vld1q_u8(qp1 + b))), 1)),
+            vaddq_u8(vshlq_n_u8(vcntq_u8(vandq_u8(d0, vld1q_u8(qp2 + b))), 2), vshlq_n_u8(vcntq_u8(vandq_u8(d0, vld1q_u8(qp3 + b))), 3))
+        );
+        acc = vpadalq_u16(acc, vpaddlq_u8(w0));
+    }
+    total = vaddvq_u32(acc);
+#elif FS_X86_64 && FS_ENABLE_AVX512_VPOPCNTDQ
+    __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+    __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
+    for (; b + 64 <= n_bytes; b += 64) {
+        __m512i d = _mm512_loadu_si512(db + b);
+        a0 = _mm512_add_epi64(a0, _mm512_popcnt_epi64(_mm512_and_si512(d, _mm512_loadu_si512(qp0 + b))));
+        a1 = _mm512_add_epi64(a1, _mm512_popcnt_epi64(_mm512_and_si512(d, _mm512_loadu_si512(qp1 + b))));
+        a2 = _mm512_add_epi64(a2, _mm512_popcnt_epi64(_mm512_and_si512(d, _mm512_loadu_si512(qp2 + b))));
+        a3 = _mm512_add_epi64(a3, _mm512_popcnt_epi64(_mm512_and_si512(d, _mm512_loadu_si512(qp3 + b))));
+    }
+    total = static_cast<uint32_t>(_mm512_reduce_add_epi64(a0))
+        + (static_cast<uint32_t>(_mm512_reduce_add_epi64(a1)) << 1)
+        + (static_cast<uint32_t>(_mm512_reduce_add_epi64(a2)) << 2)
+        + (static_cast<uint32_t>(_mm512_reduce_add_epi64(a3)) << 3);
+#elif FS_X86_64 && FS_ENABLE_AVX512_BW
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_setr_epi8(0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4));
+    const __m512i m0f = _mm512_set1_epi8(0x0F);
+    const __m512i zero = _mm512_setzero_si512();
+    __m512i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+    for (; b + 64 <= n_bytes; b += 64) {
+        __m512i d = _mm512_loadu_si512(db + b);
+        auto step = [&](const uint8_t* qp, __m512i& acc) {
+            __m512i x = _mm512_and_si512(d, _mm512_loadu_si512(qp + b));
+            __m512i p = _mm512_add_epi8(
+                _mm512_shuffle_epi8(lut, _mm512_and_si512(x, m0f)),
+                _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(x, 4), m0f))
+            );
+            acc = _mm512_add_epi64(acc, _mm512_sad_epu8(p, zero));
+        };
+        step(qp0, a0); step(qp1, a1); step(qp2, a2); step(qp3, a3);
+    }
+    total = static_cast<uint32_t>(_mm512_reduce_add_epi64(a0))
+        + (static_cast<uint32_t>(_mm512_reduce_add_epi64(a1)) << 1)
+        + (static_cast<uint32_t>(_mm512_reduce_add_epi64(a2)) << 2)
+        + (static_cast<uint32_t>(_mm512_reduce_add_epi64(a3)) << 3);
+#elif FS_X86_64 && FS_ENABLE_AVX2
+    const __m256i lut = _mm256_setr_epi8(
+        0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4, 0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4
+    );
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+    for (; b + 64 <= n_bytes; b += 64) {
+        __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(db + b));
+        __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(db + b + 32));
+        auto step2 = [&](const uint8_t* qp, __m256i& acc) {
+            __m256i x0 = _mm256_and_si256(d0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + b)));
+            __m256i x1 = _mm256_and_si256(d1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + b + 32)));
+            __m256i p0 = _mm256_add_epi8(_mm256_shuffle_epi8(lut, _mm256_and_si256(x0, m0f)), _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(x0, 4), m0f)));
+            __m256i p1 = _mm256_add_epi8(_mm256_shuffle_epi8(lut, _mm256_and_si256(x1, m0f)), _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(x1, 4), m0f)));
+            acc = _mm256_add_epi64(acc, _mm256_sad_epu8(_mm256_add_epi8(p0, p1), zero));
+        };
+        step2(qp0, a0); step2(qp1, a1); step2(qp2, a2); step2(qp3, a3);
+    }
+    for (; b + 32 <= n_bytes; b += 32) {
+        __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(db + b));
+        auto step = [&](const uint8_t* qp, __m256i& acc) {
+            __m256i x = _mm256_and_si256(d, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + b)));
+            __m256i lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(x, m0f));
+            __m256i hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(x, 4), m0f));
+            acc = _mm256_add_epi64(acc, _mm256_sad_epu8(_mm256_add_epi8(lo, hi), zero));
+        };
+        step(qp0, a0); step(qp1, a1); step(qp2, a2); step(qp3, a3);
+    }
+    total = fs_hsum_epu64_256(a0)
+        + (fs_hsum_epu64_256(a1) << 1)
+        + (fs_hsum_epu64_256(a2) << 2)
+        + (fs_hsum_epu64_256(a3) << 3);
+#elif FS_X86_64 && FS_ENABLE_SSE42
+    const __m128i lut = _mm_setr_epi8(0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i zero = _mm_setzero_si128();
+    __m128i a0 = zero, a1 = zero, a2 = zero, a3 = zero;
+    for (; b + 16 <= n_bytes; b += 16) {
+        __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(db + b));
+        auto step = [&](const uint8_t* qp, __m128i& acc) {
+            __m128i x = _mm_and_si128(d, _mm_loadu_si128(reinterpret_cast<const __m128i*>(qp + b)));
+            __m128i p = _mm_add_epi8(_mm_shuffle_epi8(lut, _mm_and_si128(x, m0f)), _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(x, 4), m0f)));
+            acc = _mm_add_epi64(acc, _mm_sad_epu8(p, zero));
+        };
+        step(qp0, a0); step(qp1, a1); step(qp2, a2); step(qp3, a3);
+    }
+    total = fs_hsum_epu64_128(a0)
+        + (fs_hsum_epu64_128(a1) << 1)
+        + (fs_hsum_epu64_128(a2) << 2)
+        + (fs_hsum_epu64_128(a3) << 3);
+#endif
+    for (; b + 8 <= n_bytes; b += 8) {
+        uint64_t dv, q0, q1, q2, q3;
+        std::memcpy(&dv, db + b, 8); std::memcpy(&q0, qp0 + b, 8); std::memcpy(&q1, qp1 + b, 8);
+        std::memcpy(&q2, qp2 + b, 8); std::memcpy(&q3, qp3 + b, 8);
+        total += popcnt64(dv & q0) + (popcnt64(dv & q1) << 1) + (popcnt64(dv & q2) << 2) + (popcnt64(dv & q3) << 3);
+    }
+    for (; b < n_bytes; ++b) {
+        const uint64_t dv = db[b];
+        total += popcnt64(dv & qp0[b]) + (popcnt64(dv & qp1[b]) << 1) + (popcnt64(dv & qp2[b]) << 2) + (popcnt64(dv & qp3[b]) << 3);
+    }
+    return total;
+}
+
+static inline void rabitq_siftmax_eval_stage1_doc(
+    const uint8_t* __restrict__ q_planes,
+    const float* __restrict__ q_min,
+    const float* __restrict__ q_delta,
+    const float* __restrict__ q_sum_u,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ q_const,
+    const float* __restrict__ q_4b_err,
+    const uint8_t* __restrict__ d_bits,
+    const float* __restrict__ d_pop_sign,
+    const float* __restrict__ d_bias,
+    const float* __restrict__ d_scale,
+    const float* __restrict__ d_sigma,
+    const float* __restrict__ d_det_scale,
+    const float* __restrict__ d_det_eta,
+    const float* __restrict__ d_norm,
+    int qt0, int qt1, int w0, int w1, int n_bytes,
+    bool exact_det, float t_eff,
+    float& out_est, float& out_ub
+) {
+    if (w0 >= w1) {
+        out_est = -1e30f;
+        out_ub = -1e30f;
+        return;
+    }
+    if (qt0 >= qt1) {
+        out_est = 0.0f;
+        out_ub = 0.0f;
+        return;
+    }
+    bool doc_has_zero = false;
+    for (int wi = w0; wi < w1; ++wi) {
+        if (d_norm[wi] < 0.0f) { doc_has_zero = true; break; }
+    }
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    float sum_est = 0.0f;
+    float sum_ub = 0.0f;
+
+#if FS_ARM64 && FS_ENABLE_DOTPROD
+    if (n_bytes == 16 && !exact_det && !doc_has_zero) {
+        const float32x4_t v_two = vdupq_n_f32(2.0f);
+        auto w16_q = [](const uint8x16_t& p0q, const uint8x16_t& p1q, const uint8x16_t& p2q, const uint8x16_t& p3q, uint8x16_t dv) -> uint8x16_t {
+            uint8x16_t p0 = vcntq_u8(vandq_u8(p0q, dv));
+            uint8x16_t p1 = vcntq_u8(vandq_u8(p1q, dv));
+            uint8x16_t p2 = vcntq_u8(vandq_u8(p2q, dv));
+            uint8x16_t p3 = vcntq_u8(vandq_u8(p3q, dv));
+            return vaddq_u8(
+                vaddq_u8(p0, vshlq_n_u8(p1, 1)),
+                vaddq_u8(vshlq_n_u8(p2, 2), vshlq_n_u8(p3, 3))
+            );
+        };
+        if (t_eff <= 0.0f) {
+            for (int qt = qt0; qt < qt1; ++qt) {
+                const uint8_t* base_qp = q_planes + static_cast<size_t>(qt) * 4 * 16;
+                const uint8x16_t q0 = vld1q_u8(base_qp + 0);
+                const uint8x16_t q1 = vld1q_u8(base_qp + 16);
+                const uint8x16_t q2 = vld1q_u8(base_qp + 32);
+                const uint8x16_t q3 = vld1q_u8(base_qp + 48);
+                const float qm = q_min[qt], qd = q_delta[qt], qsu = q_sum_u[qt], qc = q_const[qt];
+                const float32x4_t v_qm = vdupq_n_f32(qm), v_qd = vdupq_n_f32(qd);
+                const float32x4_t v_qsu = vdupq_n_f32(qsu), v_qc = vdupq_n_f32(qc);
+                float32x4_t mx_est_v = vdupq_n_f32(neg_inf);
+                int wi = w0;
+                for (; wi + 4 <= w1; wi += 4) {
+                    const uint8_t* dp = d_bits + static_cast<size_t>(wi) * 16;
+                    uint16x8_t s0 = vpaddlq_u8(w16_q(q0, q1, q2, q3, vld1q_u8(dp + 0)));
+                    uint16x8_t s1 = vpaddlq_u8(w16_q(q0, q1, q2, q3, vld1q_u8(dp + 16)));
+                    uint16x8_t s2 = vpaddlq_u8(w16_q(q0, q1, q2, q3, vld1q_u8(dp + 32)));
+                    uint16x8_t s3 = vpaddlq_u8(w16_q(q0, q1, q2, q3, vld1q_u8(dp + 48)));
+                    uint32x4_t ip4 = vpaddlq_u16(vpaddq_u16(vpaddq_u16(s0, s1), vpaddq_u16(s2, s3)));
+                    float32x4_t ip4_f = vcvtq_f32_u32(ip4);
+                    float32x4_t qdb = vfmaq_f32(
+                        vmulq_f32(v_qm, vld1q_f32(d_pop_sign + wi)),
+                        v_qd,
+                        vsubq_f32(vmulq_f32(v_two, ip4_f), v_qsu)
+                    );
+                    float32x4_t est_v = vfmaq_f32(
+                        vaddq_f32(v_qc, vld1q_f32(d_bias + wi)),
+                        vld1q_f32(d_scale + wi),
+                        qdb
+                    );
+                    mx_est_v = vmaxq_f32(mx_est_v, est_v);
+                }
+                float mx_est = vmaxvq_f32(mx_est_v);
+                for (; wi < w1; ++wi) {
+                    uint8x16_t dv = vld1q_u8(d_bits + static_cast<size_t>(wi) * 16);
+                    const uint32_t ip4 = static_cast<uint32_t>(vaddlvq_u8(w16_q(q0, q1, q2, q3, dv)));
+                    const float q_dot_b = qm * d_pop_sign[wi] + qd * (2.0f * static_cast<float>(ip4) - qsu);
+                    const float est = qc + d_bias[wi] + d_scale[wi] * q_dot_b;
+                    if (est > mx_est) mx_est = est;
+                }
+                sum_est += mx_est;
+            }
+            out_est = sum_est;
+            out_ub = sum_est;
+            return;
+        }
+        for (int qt = qt0; qt < qt1; ++qt) {
+            const uint8_t* base_qp = q_planes + static_cast<size_t>(qt) * 4 * 16;
+            const uint8x16_t q0 = vld1q_u8(base_qp + 0);
+            const uint8x16_t q1 = vld1q_u8(base_qp + 16);
+            const uint8x16_t q2 = vld1q_u8(base_qp + 32);
+            const uint8x16_t q3 = vld1q_u8(base_qp + 48);
+            const float qm = q_min[qt], qd = q_delta[qt], qsu = q_sum_u[qt], qc = q_const[qt];
+            const float t_qn = t_eff * q_norm[qt];
+            const float32x4_t v_qm = vdupq_n_f32(qm), v_qd = vdupq_n_f32(qd);
+            const float32x4_t v_qsu = vdupq_n_f32(qsu), v_qc = vdupq_n_f32(qc);
+            const float32x4_t v_tqn = vdupq_n_f32(t_qn);
+            float32x4_t mx_est_v = vdupq_n_f32(neg_inf);
+            float32x4_t mx_ub_v = vdupq_n_f32(neg_inf);
+            int wi = w0;
+            for (; wi + 4 <= w1; wi += 4) {
+                const uint8_t* dp = d_bits + static_cast<size_t>(wi) * 16;
+                uint16x8_t s0 = vpaddlq_u8(w16_q(q0, q1, q2, q3, vld1q_u8(dp + 0)));
+                uint16x8_t s1 = vpaddlq_u8(w16_q(q0, q1, q2, q3, vld1q_u8(dp + 16)));
+                uint16x8_t s2 = vpaddlq_u8(w16_q(q0, q1, q2, q3, vld1q_u8(dp + 32)));
+                uint16x8_t s3 = vpaddlq_u8(w16_q(q0, q1, q2, q3, vld1q_u8(dp + 48)));
+                uint32x4_t ip4 = vpaddlq_u16(vpaddq_u16(vpaddq_u16(s0, s1), vpaddq_u16(s2, s3)));
+                float32x4_t ip4_f = vcvtq_f32_u32(ip4);
+                float32x4_t qdb = vfmaq_f32(
+                    vmulq_f32(v_qm, vld1q_f32(d_pop_sign + wi)),
+                    v_qd,
+                    vsubq_f32(vmulq_f32(v_two, ip4_f), v_qsu)
+                );
+                float32x4_t est_v = vfmaq_f32(
+                    vaddq_f32(v_qc, vld1q_f32(d_bias + wi)),
+                    vld1q_f32(d_scale + wi),
+                    qdb
+                );
+                mx_est_v = vmaxq_f32(mx_est_v, est_v);
+                mx_ub_v = vmaxq_f32(mx_ub_v, vfmaq_f32(est_v, v_tqn, vld1q_f32(d_sigma + wi)));
+            }
+            float mx_est = vmaxvq_f32(mx_est_v);
+            float mx_ub = vmaxvq_f32(mx_ub_v);
+            for (; wi < w1; ++wi) {
+                uint8x16_t dv = vld1q_u8(d_bits + static_cast<size_t>(wi) * 16);
+                const uint32_t ip4 = static_cast<uint32_t>(vaddlvq_u8(w16_q(q0, q1, q2, q3, dv)));
+                const float q_dot_b = qm * d_pop_sign[wi] + qd * (2.0f * static_cast<float>(ip4) - qsu);
+                const float est = qc + d_bias[wi] + d_scale[wi] * q_dot_b;
+                if (est > mx_est) mx_est = est;
+                const float ub = est + t_qn * d_sigma[wi];
+                if (ub > mx_ub) mx_ub = ub;
+            }
+            sum_est += mx_est;
+            sum_ub += mx_ub;
+        }
+        out_est = sum_est;
+        out_ub = sum_ub;
+        return;
+    }
+#endif
+
+    for (int qt = qt0; qt < qt1; ++qt) {
+        const uint8_t* base_qp = q_planes + static_cast<size_t>(qt) * 4 * n_bytes;
+        const uint8_t* qp0 = base_qp + 0 * n_bytes;
+        const uint8_t* qp1 = base_qp + 1 * n_bytes;
+        const uint8_t* qp2 = base_qp + 2 * n_bytes;
+        const uint8_t* qp3 = base_qp + 3 * n_bytes;
+        const float qm = q_min[qt], qd = q_delta[qt], qsu = q_sum_u[qt];
+        const float qn = q_norm[qt], qc = q_const[qt], qerr = q_4b_err[qt];
+        const float t_qn = t_eff * qn;
+        float mx_est = neg_inf;
+        float mx_ub = neg_inf;
+        for (int wi = w0; wi < w1; ++wi) {
+            if (doc_has_zero && d_norm[wi] < 0.0f) {
+                if (0.0f > mx_est) mx_est = 0.0f;
+                if (0.0f > mx_ub) mx_ub = 0.0f;
+                continue;
+            }
+            const uint32_t ip4 = rabitq_4bq_weighted_ip_1d(
+                qp0, qp1, qp2, qp3, d_bits + static_cast<size_t>(wi) * n_bytes, n_bytes
+            );
+            const float q_dot_b = qm * d_pop_sign[wi] + qd * (2.0f * static_cast<float>(ip4) - qsu);
+            const float est = qc + d_bias[wi] + d_scale[wi] * q_dot_b;
+            if (est > mx_est) mx_est = est;
+            float ub;
+            if (exact_det) {
+                ub = qc + d_bias[wi] + d_det_scale[wi] * q_dot_b + qn * d_det_eta[wi] + qerr * d_norm[wi] + 1.0e-4f;
+            } else {
+                ub = (t_eff > 0.0f) ? (est + t_qn * d_sigma[wi]) : est;
+            }
+            if (ub > mx_ub) mx_ub = ub;
+        }
+        sum_est += mx_est;
+        sum_ub += mx_ub;
+    }
+    out_est = sum_est;
+    out_ub = sum_ub;
+}
+
+static void rabitq_siftmax_maxsim_topk_impl(
+    const float* __restrict__ q_f32,
+    const uint8_t* __restrict__ q_planes,
+    const float* __restrict__ q_min,
+    const float* __restrict__ q_delta,
+    const float* __restrict__ q_sum_u,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ q_const,
+    const float* __restrict__ q_4b_err,
+    const int32_t* __restrict__ q_offsets,
+    const uint8_t* __restrict__ d_bits,
+    const float* __restrict__ d_pop_sign,
+    const float* __restrict__ d_bias,
+    const float* __restrict__ d_scale,
+    const float* __restrict__ d_sigma,
+    const float* __restrict__ d_det_scale,
+    const float* __restrict__ d_det_eta,
+    const float* __restrict__ d_norm,
+    const uint16_t* __restrict__ d_f16_u16,
+    const int32_t* __restrict__ doc_offsets,
+    float t_sigma,
+    int Q,
+    int num_docs,
+    int D,
+    int top_k,
+    int max_threads,
+    const uint64_t* __restrict__ allow_bitset,
+    int bitset_words,
+    const int32_t* __restrict__ doc_ids,
+    int n_selected_docs,
+    int32_t* __restrict__ out_idx,
+    float* __restrict__ out_sc,
+    int64_t* __restrict__ out_stats
+) {
+    if (Q <= 0 || top_k <= 0) {
+        if (out_stats != nullptr) { out_stats[0] = 0; out_stats[1] = 0; }
+        return;
+    }
+    auto fill_empty_all = [&]() {
+        const size_t tot = static_cast<size_t>(Q) * static_cast<size_t>(top_k);
+        for (size_t i = 0; i < tot; ++i) { out_idx[i] = -1; out_sc[i] = -1e30f; }
+        if (out_stats != nullptr) { out_stats[0] = 0; out_stats[1] = 0; }
+    };
+    if (num_docs <= 0 || D <= 0 || std::isnan(t_sigma)) { fill_empty_all(); return; }
+
+    const bool has_filter = (allow_bitset != nullptr || doc_ids != nullptr);
+    FsVec<int32_t> active_docs;
+    if (has_filter) {
+        build_maxsim_active_docs(num_docs, allow_bitset, bitset_words, doc_ids, n_selected_docs, active_docs);
+        if (active_docs.empty()) { fill_empty_all(); return; }
+    }
+    const int n_items = has_filter ? static_cast<int>(active_docs.size()) : num_docs;
+    const int eff_k = fs_min(top_k, n_items);
+    const int n_bytes = D / 8;
+    const bool exact_det = (t_sigma < 0.0f) || std::isinf(t_sigma);
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+
+    auto query_has_nan = [&](int qt0, int qt1) -> bool {
+        for (int qt = qt0; qt < qt1; ++qt) {
+            if (std::isnan(q_min[qt]) || std::isnan(q_delta[qt]) || std::isnan(q_sum_u[qt])
+                || std::isnan(q_norm[qt]) || std::isnan(q_const[qt]) || std::isnan(q_4b_err[qt])) {
+                return true;
+            }
+            const float* qf = q_f32 + static_cast<size_t>(qt) * D;
+            for (int c = 0; c < D; ++c) {
+                if (std::isnan(qf[c])) return true;
+            }
+        }
+        return false;
+    };
+
+    auto heap_tau = [&](const FlatTopK& h) -> float {
+        return (h.size < h.cap) ? neg_inf : h.thresh;
+    };
+
+    auto process_one_query_seq = [&](int qi, FsVec<float>& ub_buf, FsVec<ScoreId>& seed_buf, FsVec<ScoreId>& topk_buf, FsVec<float>& q_max_buf, int64_t& loc_pruned, int64_t& loc_sv) {
+        const int qt0 = q_offsets[qi], qt1 = q_offsets[qi + 1];
+        int32_t* o_idx = out_idx + static_cast<size_t>(qi) * top_k;
+        float* o_sc = out_sc + static_cast<size_t>(qi) * top_k;
+        if (query_has_nan(qt0, qt1)) {
+            for (int k = 0; k < top_k; ++k) { o_idx[k] = -1; o_sc[k] = -1e30f; }
+            return;
+        }
+        if (qt0 >= qt1) {
+            FlatTopK h;
+            h.init(topk_buf.data(), eff_k);
+            for (int idx = 0; idx < n_items; ++idx) {
+                const int doc = has_filter ? active_docs[static_cast<size_t>(idx)] : idx;
+                const float sc = (doc_offsets[doc + 1] > doc_offsets[doc]) ? 0.0f : -1e30f;
+                if (h.size < h.cap || sc >= h.thresh) h.push(sc, doc);
+            }
+            topk_finalize_buf(h.data, h.size, eff_k, top_k, o_idx, o_sc);
+            return;
+        }
+        const int n_qtok = qt1 - qt0;
+        const float t_eff = exact_det ? 0.0f : (t_sigma / std::sqrt(static_cast<float>(n_qtok)));
+        const float* q_ptr = q_f32 + static_cast<size_t>(qt0) * D;
+        if (static_cast<int>(q_max_buf.size()) < n_qtok) q_max_buf.resize(static_cast<size_t>(n_qtok));
+
+        FlatTopK sd;
+        sd.init(seed_buf.data(), eff_k);
+        for (int idx = 0; idx < n_items; ++idx) {
+            const int doc = has_filter ? active_docs[static_cast<size_t>(idx)] : idx;
+            const int w0 = doc_offsets[doc], w1 = doc_offsets[doc + 1];
+            if (w0 >= w1) {
+                ub_buf[static_cast<size_t>(idx)] = -1e30f;
+                if (sd.size < sd.cap || -1e30f >= sd.thresh) sd.push(-1e30f, idx);
+                continue;
+            }
+            float est = -1e30f, ub = -1e30f;
+            rabitq_siftmax_eval_stage1_doc(
+                q_planes, q_min, q_delta, q_sum_u, q_norm, q_const, q_4b_err,
+                d_bits, d_pop_sign, d_bias, d_scale, d_sigma, d_det_scale, d_det_eta, d_norm,
+                qt0, qt1, w0, w1, n_bytes, exact_det, t_eff, est, ub
+            );
+            ub_buf[static_cast<size_t>(idx)] = ub;
+            if (!std::isnan(est) && (sd.size < sd.cap || est >= sd.thresh)) sd.push(est, idx);
+        }
+
+        FlatTopK h;
+        h.init(topk_buf.data(), eff_k);
+        for (int si = 0; si < sd.size; ++si) {
+            const int idx = sd.data[si].id;
+            const int doc = has_filter ? active_docs[static_cast<size_t>(idx)] : idx;
+            const int w0 = doc_offsets[doc], w1 = doc_offsets[doc + 1];
+            const float ex = fp16_maxsim_score_one_doc(q_ptr, d_f16_u16, w0, w1, n_qtok, D, 0, q_max_buf.data());
+            if (w1 > w0) loc_sv += static_cast<int64_t>(n_qtok) * static_cast<int64_t>(w1 - w0);
+            if (!std::isnan(ex)) h.push(ex, doc);
+            ub_buf[static_cast<size_t>(idx)] = neg_inf;  // visited sentinel
+        }
+
+        float tau = heap_tau(h);
+        for (int idx = 0; idx < n_items; ++idx) {
+            const float ub = ub_buf[static_cast<size_t>(idx)];
+            if (std::isnan(ub) || (std::isinf(ub) && ub < 0.0f)) continue;
+            const int doc = has_filter ? active_docs[static_cast<size_t>(idx)] : idx;
+            const int w0 = doc_offsets[doc], w1 = doc_offsets[doc + 1];
+            if (ub < tau) {
+                if (w1 > w0) loc_pruned += 1;
+                continue;
+            }
+            const float ex = fp16_maxsim_score_one_doc(q_ptr, d_f16_u16, w0, w1, n_qtok, D, 0, q_max_buf.data());
+            if (w1 > w0) loc_sv += static_cast<int64_t>(n_qtok) * static_cast<int64_t>(w1 - w0);
+            if (!std::isnan(ex) && (h.size < h.cap || ex >= h.thresh)) {
+                h.push(ex, doc);
+                tau = heap_tau(h);
+            }
+        }
+        topk_finalize_buf(h.data, h.size, eff_k, top_k, o_idx, o_sc);
+    };
+
+    const int workers = detect_worker_threads(max_threads);
+    int64_t tot_pruned = 0, tot_sv = 0;
+
+    if (workers <= 1 || (Q == 1 && n_items < 256)) {
+        FsVec<float> ub_buf(static_cast<size_t>(n_items));
+        FsVec<ScoreId> seed_buf(static_cast<size_t>(eff_k));
+        FsVec<ScoreId> topk_buf(static_cast<size_t>(eff_k));
+        FsVec<float> q_max_buf;
+        for (int qi = 0; qi < Q; ++qi) {
+            process_one_query_seq(qi, ub_buf, seed_buf, topk_buf, q_max_buf, tot_pruned, tot_sv);
+        }
+    } else if (Q < workers && n_items >= 256) {
+        const int n_tasks = fs_min(workers, fs_max(1, n_items / 128));
+        FsVec<int> splits;
+        build_token_balanced_splits(has_filter, active_docs, doc_offsets, num_docs, n_tasks, splits);
+        FsVec<float> ub_par(static_cast<size_t>(n_items));
+        FsVec<ScoreId> partial_seed(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
+        FsVec<int> partial_seed_sz(static_cast<size_t>(n_tasks), 0);
+        FsVec<ScoreId> partial_res(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
+        FsVec<int> partial_res_sz(static_cast<size_t>(n_tasks), 0);
+        FsVec<int64_t> p_pruned(static_cast<size_t>(n_tasks), 0);
+        FsVec<int64_t> p_sv(static_cast<size_t>(n_tasks), 0);
+        FsVec<ScoreId> all_seeds;
+        FsVec<ScoreId> seed_exact(static_cast<size_t>(eff_k));
+        FsVec<ScoreId> merged;
+        FsVec<float> q_max_main;
+
+        for (int qi = 0; qi < Q; ++qi) {
+            const int qt0 = q_offsets[qi], qt1 = q_offsets[qi + 1];
+            int32_t* o_idx = out_idx + static_cast<size_t>(qi) * top_k;
+            float* o_sc = out_sc + static_cast<size_t>(qi) * top_k;
+            if (query_has_nan(qt0, qt1)) {
+                for (int k = 0; k < top_k; ++k) { o_idx[k] = -1; o_sc[k] = -1e30f; }
+                continue;
+            }
+            if (qt0 >= qt1) {
+                FlatTopK h;
+                h.init(seed_exact.data(), eff_k);
+                for (int idx = 0; idx < n_items; ++idx) {
+                    const int doc = has_filter ? active_docs[static_cast<size_t>(idx)] : idx;
+                    const float sc = (doc_offsets[doc + 1] > doc_offsets[doc]) ? 0.0f : -1e30f;
+                    if (h.size < h.cap || sc >= h.thresh) h.push(sc, doc);
+                }
+                topk_finalize_buf(h.data, h.size, eff_k, top_k, o_idx, o_sc);
+                continue;
+            }
+            const int n_qtok = qt1 - qt0;
+            const float t_eff = exact_det ? 0.0f : (t_sigma / std::sqrt(static_cast<float>(n_qtok)));
+            const float* q_ptr = q_f32 + static_cast<size_t>(qt0) * D;
+            if (static_cast<int>(q_max_main.size()) < n_qtok) q_max_main.resize(static_cast<size_t>(n_qtok));
+
+            parallel_for_chunks(n_tasks, [&](int tid) {
+                const int i0 = splits[tid], i1 = splits[tid + 1];
+                FlatTopK sd;
+                sd.init(partial_seed.data() + static_cast<size_t>(tid) * static_cast<size_t>(eff_k), eff_k);
+                for (int idx = i0; idx < i1; ++idx) {
+                    const int doc = has_filter ? active_docs[static_cast<size_t>(idx)] : idx;
+                    const int w0 = doc_offsets[doc], w1 = doc_offsets[doc + 1];
+                    if (w0 >= w1) {
+                        ub_par[static_cast<size_t>(idx)] = -1e30f;
+                        if (sd.size < sd.cap || -1e30f >= sd.thresh) sd.push(-1e30f, idx);
+                        continue;
+                    }
+                    float est = -1e30f, ub = -1e30f;
+                    rabitq_siftmax_eval_stage1_doc(
+                        q_planes, q_min, q_delta, q_sum_u, q_norm, q_const, q_4b_err,
+                        d_bits, d_pop_sign, d_bias, d_scale, d_sigma, d_det_scale, d_det_eta, d_norm,
+                        qt0, qt1, w0, w1, n_bytes, exact_det, t_eff, est, ub
+                    );
+                    ub_par[static_cast<size_t>(idx)] = ub;
+                    if (!std::isnan(est) && (sd.size < sd.cap || est >= sd.thresh)) sd.push(est, idx);
+                }
+                partial_seed_sz[tid] = sd.size;
+            });
+
+            all_seeds.clear();
+            all_seeds.reserve(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
+            for (int tid = 0; tid < n_tasks; ++tid) {
+                all_seeds.append(
+                    partial_seed.data() + static_cast<size_t>(tid) * static_cast<size_t>(eff_k),
+                    static_cast<size_t>(partial_seed_sz[tid])
+                );
+            }
+            std::sort(all_seeds.begin(), all_seeds.end(), HitBetterFirst{});
+            const int n_seed = fs_min(eff_k, static_cast<int>(all_seeds.size()));
+            FlatTopK h_seed;
+            h_seed.init(seed_exact.data(), eff_k);
+            for (int si = 0; si < n_seed; ++si) {
+                const int idx = all_seeds[static_cast<size_t>(si)].id;
+                const int doc = has_filter ? active_docs[static_cast<size_t>(idx)] : idx;
+                const int w0 = doc_offsets[doc], w1 = doc_offsets[doc + 1];
+                const float ex = fp16_maxsim_score_one_doc(q_ptr, d_f16_u16, w0, w1, n_qtok, D, 0, q_max_main.data());
+                if (w1 > w0) tot_sv += static_cast<int64_t>(n_qtok) * static_cast<int64_t>(w1 - w0);
+                if (!std::isnan(ex)) h_seed.push(ex, doc);
+                ub_par[static_cast<size_t>(idx)] = neg_inf;
+            }
+            const float seed_tau = heap_tau(h_seed);
+
+            parallel_for_chunks(n_tasks, [&](int tid) {
+                const int i0 = splits[tid], i1 = splits[tid + 1];
+                FlatTopK h;
+                h.init(partial_res.data() + static_cast<size_t>(tid) * static_cast<size_t>(eff_k), eff_k);
+                FsVec<float> q_max_loc(static_cast<size_t>(n_qtok));
+                float tau = seed_tau;
+                int64_t lp = 0, lsv = 0;
+                for (int idx = i0; idx < i1; ++idx) {
+                    const float ub = ub_par[static_cast<size_t>(idx)];
+                    if (std::isnan(ub) || (std::isinf(ub) && ub < 0.0f)) continue;
+                    const int doc = has_filter ? active_docs[static_cast<size_t>(idx)] : idx;
+                    const int w0 = doc_offsets[doc], w1 = doc_offsets[doc + 1];
+                    if (ub < tau) {
+                        if (w1 > w0) lp += 1;
+                        continue;
+                    }
+                    const float ex = fp16_maxsim_score_one_doc(q_ptr, d_f16_u16, w0, w1, n_qtok, D, 0, q_max_loc.data());
+                    if (w1 > w0) lsv += static_cast<int64_t>(n_qtok) * static_cast<int64_t>(w1 - w0);
+                    if (!std::isnan(ex) && (h.size < h.cap || ex >= h.thresh)) {
+                        h.push(ex, doc);
+                        const float nt = heap_tau(h);
+                        if (nt > tau) tau = nt;
+                    }
+                }
+                partial_res_sz[tid] = h.size;
+                p_pruned[tid] = lp;
+                p_sv[tid] = lsv;
+            });
+
+            merged.clear();
+            merged.reserve(static_cast<size_t>(h_seed.size) + static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
+            merged.append(h_seed.data, static_cast<size_t>(h_seed.size));
+            for (int tid = 0; tid < n_tasks; ++tid) {
+                tot_pruned += p_pruned[tid];
+                tot_sv += p_sv[tid];
+                merged.append(
+                    partial_res.data() + static_cast<size_t>(tid) * static_cast<size_t>(eff_k),
+                    static_cast<size_t>(partial_res_sz[tid])
+                );
+            }
+            topk_finalize_buf(merged.data(), static_cast<int>(merged.size()), eff_k, top_k, o_idx, o_sc);
+        }
+    } else {
+        const int n_tasks = fs_min(workers, Q);
+        FsVec<int64_t> p_pruned(static_cast<size_t>(n_tasks), 0);
+        FsVec<int64_t> p_sv(static_cast<size_t>(n_tasks), 0);
+        parallel_for_chunks(n_tasks, [&](int tid) {
+            const int q0 = (tid * Q) / n_tasks;
+            const int q1 = ((tid + 1) * Q) / n_tasks;
+            if (q0 >= q1) return;
+            FsVec<float> ub_buf(static_cast<size_t>(n_items));
+            FsVec<ScoreId> seed_buf(static_cast<size_t>(eff_k));
+            FsVec<ScoreId> topk_buf(static_cast<size_t>(eff_k));
+            FsVec<float> q_max_buf;
+            int64_t lp = 0, lsv = 0;
+            for (int qi = q0; qi < q1; ++qi) {
+                process_one_query_seq(qi, ub_buf, seed_buf, topk_buf, q_max_buf, lp, lsv);
+            }
+            p_pruned[tid] = lp;
+            p_sv[tid] = lsv;
+        });
+        for (int tid = 0; tid < n_tasks; ++tid) {
+            tot_pruned += p_pruned[tid];
+            tot_sv += p_sv[tid];
+        }
+    }
+    if (out_stats != nullptr) {
+        out_stats[0] = tot_pruned;
+        out_stats[1] = tot_sv;
+    }
+}
 
 // ---- FP32 dot-product micro-kernels (q_f32 . d_f32) ----
 
@@ -13571,6 +15042,94 @@ FS_API void FS_EXPORT(gw1b_4bq_topk)(
     FS_EXPORT(gw1b_4bq_topk_filtered)(q_planes_u8, q_delta, q_const, d_bits_u8, d_norms_u16, Q, N, D, top_k, max_threads, nullptr, 0, out_indices, out_scores);
 }
 
+FS_API void FS_EXPORT(gw1b_4bq_maxsim_scores_filtered)(
+    const uint8_t* __restrict__ q_planes_u8, const float* __restrict__ q_delta, const float* __restrict__ q_const,
+    const uint8_t* __restrict__ d_bits_u8, const uint16_t* __restrict__ d_norms_u16,
+    const int32_t* __restrict__ doc_offsets,
+    int Q_toks, int N_docs, int D, int agg_mode, int max_threads,
+    const uint64_t* __restrict__ allow_bitset, int bitset_words,
+    const int32_t* __restrict__ doc_ids, int n_selected_docs,
+    float* __restrict__ out_doc_scores
+) {
+    try {
+        gw1b_4bq_maxsim_scores_impl(
+            q_planes_u8, q_delta, q_const, d_bits_u8, d_norms_u16, doc_offsets,
+            Q_toks, N_docs, D, agg_mode, max_threads, allow_bitset, bitset_words, doc_ids, n_selected_docs, out_doc_scores
+        );
+    } catch (...) {}
+}
+
+FS_API void FS_EXPORT(gw1b_4bq_maxsim_topk_filtered)(
+    const uint8_t* __restrict__ q_planes_u8, const float* __restrict__ q_delta, const float* __restrict__ q_const,
+    const uint8_t* __restrict__ d_bits_u8, const uint16_t* __restrict__ d_norms_u16,
+    const int32_t* __restrict__ doc_offsets,
+    int Q_toks, int N_docs, int D, int top_k, int agg_mode, int max_threads,
+    const uint64_t* __restrict__ allow_bitset, int bitset_words,
+    const int32_t* __restrict__ doc_ids, int n_selected_docs,
+    int32_t* __restrict__ out_indices, float* __restrict__ out_scores
+) {
+    try {
+        gw1b_4bq_maxsim_topk_impl(
+            q_planes_u8, q_delta, q_const, d_bits_u8, d_norms_u16, doc_offsets,
+            Q_toks, N_docs, D, top_k, agg_mode, max_threads, allow_bitset, bitset_words, doc_ids, n_selected_docs, out_indices, out_scores
+        );
+    } catch (...) {}
+}
+
+FS_API void FS_EXPORT(fp16_maxsim_rerank_candidates)(
+    const float* __restrict__ q_f32,
+    const uint16_t* __restrict__ rr_f16_u16,
+    const int32_t* __restrict__ doc_offsets,
+    const int32_t* __restrict__ cand_doc_ids,
+    int N_q, int Q_toks, int N_docs, int D, int R, int agg_mode, int max_threads,
+    float* __restrict__ out_scores
+) {
+    try {
+        fp16_maxsim_rerank_candidates_impl(
+            q_f32, rr_f16_u16, doc_offsets, cand_doc_ids,
+            N_q, Q_toks, N_docs, D, R, agg_mode, max_threads, out_scores
+        );
+    } catch (...) {}
+}
+
+FS_API void FS_EXPORT(rabitq_siftmax_maxsim_topk_filtered)(
+    const float* __restrict__ q_f32,
+    const uint8_t* __restrict__ q_planes,
+    const float* __restrict__ q_min,
+    const float* __restrict__ q_delta,
+    const float* __restrict__ q_sum_u,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ q_const,
+    const float* __restrict__ q_4b_err,
+    const int32_t* __restrict__ q_offsets,
+    const uint8_t* __restrict__ d_bits,
+    const float* __restrict__ d_pop_sign,
+    const float* __restrict__ d_bias,
+    const float* __restrict__ d_scale,
+    const float* __restrict__ d_sigma,
+    const float* __restrict__ d_det_scale,
+    const float* __restrict__ d_det_eta,
+    const float* __restrict__ d_norm,
+    const uint16_t* __restrict__ d_f16_u16,
+    const int32_t* __restrict__ doc_offsets,
+    float t_sigma,
+    int Q, int num_docs, int D, int top_k, int max_threads,
+    const uint64_t* __restrict__ allow_bitset, int bitset_words,
+    const int32_t* __restrict__ doc_ids, int n_selected_docs,
+    int32_t* __restrict__ out_idx,
+    float* __restrict__ out_sc,
+    int64_t* __restrict__ out_stats
+) {
+    try {
+        rabitq_siftmax_maxsim_topk_impl(
+            q_f32, q_planes, q_min, q_delta, q_sum_u, q_norm, q_const, q_4b_err, q_offsets,
+            d_bits, d_pop_sign, d_bias, d_scale, d_sigma, d_det_scale, d_det_eta, d_norm,
+            d_f16_u16, doc_offsets, t_sigma, Q, num_docs, D, top_k, max_threads,
+            allow_bitset, bitset_words, doc_ids, n_selected_docs, out_idx, out_sc, out_stats
+        );
+    } catch (...) {}
+}
+
 FS_API void FS_EXPORT(gw1b_1bq_score_dense)(
     const uint8_t* __restrict__ q_bits_u8, const float* __restrict__ q_norm, const float* __restrict__ q_const,
     const uint8_t* __restrict__ d_bits_u8, const uint16_t* __restrict__ d_norms_u16,
@@ -14841,6 +16400,10 @@ void P##pq4d_c16_maxsim_topk_filtered(const float*, const float*, const float*, 
 void P##gw1b_4bq_scores(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, float*); \
 void P##gw1b_4bq_topk(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, int, int32_t*, float*); \
 void P##gw1b_4bq_topk_filtered(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*); \
+void P##gw1b_4bq_maxsim_scores_filtered(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, float*); \
+void P##gw1b_4bq_maxsim_topk_filtered(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, int32_t*, float*); \
+void P##fp16_maxsim_rerank_candidates(const float*, const uint16_t*, const int32_t*, const int32_t*, int, int, int, int, int, int, int, float*); \
+void P##rabitq_siftmax_maxsim_topk_filtered(const float*, const uint8_t*, const float*, const float*, const float*, const float*, const float*, const float*, const int32_t*, const uint8_t*, const float*, const float*, const float*, const float*, const float*, const float*, const float*, const uint16_t*, const int32_t*, float, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, int32_t*, float*, int64_t*); \
 void P##gw1b_1bq_score_dense(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, const uint64_t*, int, float*); \
 void P##gw1b_1bq_topk_filtered(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*); \
 void P##gw1b_1bq_maxsim_scores_filtered(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, float*); \
@@ -15073,6 +16636,34 @@ FS_DISP_API void fast_cpu_gw1b_4bq_topk_filtered(const uint8_t* a, const float* 
     using Fn = void(*)(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, int, int, int, int, int, const uint64_t*, int, int32_t*, float*);
     FS_DISPATCH_TABLE(gw1b_4bq_topk_filtered, Fn);
     tbl[active_tier_idx()](a, b, c, d, e, f, g, h, i, j, bs, bw, k, l);
+}
+
+FS_DISP_API void fast_cpu_gw1b_4bq_maxsim_scores_filtered(const uint8_t* a, const float* b, const float* c, const uint8_t* d, const uint16_t* e, const int32_t* f, int g, int h, int i, int j, int k, const uint64_t* bs, int bw, const int32_t* di, int nd, float* o) {
+    using Fn = void(*)(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, float*);
+    FS_DISPATCH_TABLE(gw1b_4bq_maxsim_scores_filtered, Fn);
+    tbl[active_tier_idx()](a, b, c, d, e, f, g, h, i, j, k, bs, bw, di, nd, o);
+}
+
+FS_DISP_API void fast_cpu_gw1b_4bq_maxsim_topk_filtered(const uint8_t* a, const float* b, const float* c, const uint8_t* d, const uint16_t* e, const int32_t* f, int g, int h, int i, int tk, int j, int k, const uint64_t* bs, int bw, const int32_t* di, int nd, int32_t* oi, float* os) {
+    using Fn = void(*)(const uint8_t*, const float*, const float*, const uint8_t*, const uint16_t*, const int32_t*, int, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, int32_t*, float*);
+    FS_DISPATCH_TABLE(gw1b_4bq_maxsim_topk_filtered, Fn);
+    tbl[active_tier_idx()](a, b, c, d, e, f, g, h, i, tk, j, k, bs, bw, di, nd, oi, os);
+}
+
+FS_DISP_API void fast_cpu_fp16_maxsim_rerank_candidates(const float* q, const uint16_t* rr, const int32_t* offs, const int32_t* cids, int nq, int qt, int nd, int d, int r, int agg, int mt, float* out) {
+    using Fn = void(*)(const float*, const uint16_t*, const int32_t*, const int32_t*, int, int, int, int, int, int, int, float*);
+    FS_DISPATCH_TABLE(fp16_maxsim_rerank_candidates, Fn);
+    tbl[active_tier_idx()](q, rr, offs, cids, nq, qt, nd, d, r, agg, mt, out);
+}
+
+FS_DISP_API void fast_cpu_rabitq_siftmax_maxsim_topk_filtered(
+    const float* a0, const uint8_t* a1, const float* a2, const float* a3, const float* a4, const float* a5, const float* a6, const float* a7, const int32_t* a8,
+    const uint8_t* b0, const float* b1, const float* b2, const float* b3, const float* b4, const float* b5, const float* b6, const float* b7, const uint16_t* b8, const int32_t* b9,
+    float ts, int q, int nd, int d, int tk, int mt, const uint64_t* bs, int bw, const int32_t* di, int nsd, int32_t* oi, float* os, int64_t* st
+) {
+    using Fn = void(*)(const float*, const uint8_t*, const float*, const float*, const float*, const float*, const float*, const float*, const int32_t*, const uint8_t*, const float*, const float*, const float*, const float*, const float*, const float*, const float*, const uint16_t*, const int32_t*, float, int, int, int, int, int, const uint64_t*, int, const int32_t*, int, int32_t*, float*, int64_t*);
+    FS_DISPATCH_TABLE(rabitq_siftmax_maxsim_topk_filtered, Fn);
+    tbl[active_tier_idx()](a0, a1, a2, a3, a4, a5, a6, a7, a8, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, ts, q, nd, d, tk, mt, bs, bw, di, nsd, oi, os, st);
 }
 
 FS_DISP_API void fast_cpu_gw1b_1bq_score_dense(const uint8_t* a, const float* b, const float* c, const uint8_t* d, const uint16_t* e, int f, int g, int h, int i, const uint64_t* bs, int bw, float* j) {
@@ -16896,6 +18487,37 @@ def _bind_retrieval_argtypes(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_void_p,
     ]
     lib.fast_cpu_gw1b_4bq_topk_filtered.restype = None
+    lib.fast_cpu_gw1b_4bq_maxsim_scores_filtered.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.fast_cpu_gw1b_4bq_maxsim_scores_filtered.restype = None
+    lib.fast_cpu_gw1b_4bq_maxsim_topk_filtered.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_gw1b_4bq_maxsim_topk_filtered.restype = None
+    lib.fast_cpu_fp16_maxsim_rerank_candidates.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.fast_cpu_fp16_maxsim_rerank_candidates.restype = None
+    lib.fast_cpu_rabitq_siftmax_maxsim_topk_filtered.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_float,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fast_cpu_rabitq_siftmax_maxsim_topk_filtered.restype = None
     lib.fast_cpu_gw1b_1bq_score_dense.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -18849,6 +20471,665 @@ def gw1b_1bq_maxsim_search_topk_fast(
 gw1b_1bq_maxsim_topk_filtered = gw1b_1bq_maxsim_search_topk_fast
 
 
+def _as_gw1b_4bq_planes_u8(q_planes: "np.ndarray", dim: int) -> "np.ndarray":
+    import numpy as np
+
+    arr = np.asarray(q_planes)
+    if arr.ndim != 3 or int(arr.shape[1]) != 4:
+        raise ValueError(f"q_planes must have shape [Q_toks, 4, D/32 or D/8], got {arr.shape}")
+    if arr.dtype == np.uint32:
+        exp_words = dim // 32
+        if int(arr.shape[2]) != exp_words:
+            raise ValueError(f"gw1b_4bq uint32 planes must have shape [Q_toks, 4, {exp_words}], got {arr.shape}")
+        c32 = np.ascontiguousarray(arr, dtype=np.uint32)
+        return c32.view(np.uint8).reshape(int(c32.shape[0]), 4, exp_words * 4)
+    if arr.dtype == np.uint8:
+        exp_bytes = dim // 8
+        if int(arr.shape[2]) != exp_bytes:
+            raise ValueError(f"gw1b_4bq uint8 planes must have shape [Q_toks, 4, {exp_bytes}], got {arr.shape}")
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    raise ValueError(f"gw1b_4bq planes must have dtype uint32 or uint8, got {arr.dtype}")
+
+
+def _gw1b_4bq_score_dense_numpy(
+    q_planes_u8: "np.ndarray",
+    q_delta: "np.ndarray",
+    q_const: "np.ndarray",
+    d_bits_u8: "np.ndarray",
+    d_norms_f16: "np.ndarray",
+    dim: int,
+) -> "np.ndarray":
+    import numpy as np
+
+    q_n = int(q_planes_u8.shape[0])
+    n_toks = int(d_bits_u8.shape[0])
+    out = np.empty((q_n, n_toks), dtype=np.float32)
+    if q_n == 0 or n_toks == 0:
+        return out
+    scale_c = np.float32(math.sqrt(math.pi / 2.0) / math.sqrt(float(dim)))
+    d_rn = np.asarray(d_norms_f16, dtype=np.float32)
+    half_rd2 = np.float32(0.5) * d_rn * d_rn
+    zero_m = d_rn < np.float32(0.0)
+    has_zero = bool(np.any(zero_m))
+    bitwise_count = getattr(np, "bitwise_count", None)
+    pop_lut = None if bitwise_count is not None else np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+    for qi in range(q_n):
+        acc = np.zeros((n_toks,), dtype=np.int32)
+        for bp in range(4):
+            qb = q_planes_u8[qi, bp : bp + 1]
+            if bitwise_count is not None:
+                ham = np.sum(bitwise_count(np.bitwise_xor(d_bits_u8, qb)), axis=-1, dtype=np.int32)
+            else:
+                assert pop_lut is not None
+                ham = np.sum(pop_lut[np.bitwise_xor(d_bits_u8, qb)], axis=-1, dtype=np.int32)
+            acc += (1 << bp) * (dim - 2 * ham)
+        qm = scale_c * np.float32(q_delta[qi])
+        qc = np.float32(q_const[qi])
+        out[qi] = qc + qm * acc.astype(np.float32) * d_rn - half_rd2
+        if has_zero:
+            q_bad = bool(np.isnan(qc) or np.isnan(qm))
+            out[qi, zero_m] = np.float32(np.nan) if q_bad else np.float32(0.0)
+    return out
+
+
+def gw1b_4bq_score_maxsim_fast(
+    q_planes: "np.ndarray",
+    q_delta: "np.ndarray",
+    q_const: "np.ndarray",
+    d_bits: "np.ndarray",
+    d_norms_f16: "np.ndarray",
+    doc_offsets: "np.ndarray",
+    dim: int,
+    *,
+    agg: str = "sum",
+    allow_bitset: "np.ndarray | None" = None,
+    doc_ids: "np.ndarray | None" = None,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> "np.ndarray":
+    """Zero-materialization Multi-ISA C++17 SIMD Fused MaxSim (`sum`/`mean`/`max`) for `gw1b_4bq`."""
+    import numpy as np
+
+    if agg not in _MAXSIM_AGG_TO_INT:
+        raise ValueError(f"Unsupported agg {agg!r}; expected one of {sorted(_MAXSIM_AGG_TO_INT)}")
+    agg_int = _MAXSIM_AGG_TO_INT[agg]
+    if dim <= 0 or (dim % 32) != 0:
+        raise ValueError(f"gw1b_4bq requires dim > 0 and divisible by 32, got {dim}")
+    qp_u8 = _as_gw1b_4bq_planes_u8(q_planes, dim)
+    db_u8, _ = _as_gw1b_bits_u8(d_bits, dim, allow_1d=False)
+    q_toks = int(qp_u8.shape[0])
+    qd = np.ascontiguousarray(q_delta, dtype=np.float32).reshape(-1)
+    qc = np.ascontiguousarray(q_const, dtype=np.float32).reshape(-1)
+    if qd.size != q_toks or qc.size != q_toks:
+        raise ValueError(f"q_delta/q_const size mismatch for Q_toks={q_toks}")
+    offs = np.ascontiguousarray(doc_offsets, dtype=np.int32)
+    if offs.ndim != 1 or offs.size < 1 or int(offs[0]) != 0 or bool(np.any(np.diff(offs) < 0)):
+        raise ValueError("doc_offsets must be 1D, non-decreasing, and start at 0")
+    n_docs = int(offs.size) - 1
+    n_toks = int(offs[-1])
+    if int(db_u8.shape[0]) < n_toks:
+        raise ValueError(f"doc_offsets[-1]={n_toks} exceeds d_bits rows {int(db_u8.shape[0])}")
+    dn = np.ascontiguousarray(d_norms_f16, dtype=np.float16)
+    if dn.ndim != 1 or int(dn.shape[0]) < n_toks:
+        raise ValueError(f"d_norms_f16 length {dn.shape} < doc_offsets[-1]={n_toks}")
+    if n_docs == 0:
+        return np.empty((0,), dtype=np.float32)
+
+    bs_arr, bs_ptr, bs_words = _prepare_allow_bitset(allow_bitset, n_docs)
+    doc_arr, doc_ptr, doc_cnt = _prepare_subset_ids(doc_ids, "doc_ids")
+    if (allow_bitset is not None and bs_words == 0) or (doc_ids is not None and doc_cnt == 0):
+        del bs_arr, doc_arr
+        return np.full((n_docs,), -1e30, dtype=np.float32)
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        dn_u16 = dn.view(np.uint16)
+        out = np.empty((n_docs,), dtype=np.float32)
+        lib.fast_cpu_gw1b_4bq_maxsim_scores_filtered(
+            qp_u8.ctypes.data,
+            qd.ctypes.data,
+            qc.ctypes.data,
+            db_u8.ctypes.data,
+            dn_u16.ctypes.data,
+            offs.ctypes.data,
+            int(q_toks),
+            int(n_docs),
+            int(dim),
+            int(agg_int),
+            int(max_threads),
+            bs_ptr,
+            int(bs_words),
+            doc_ptr,
+            int(doc_cnt),
+            out.ctypes.data,
+        )
+        del bs_arr, doc_arr
+        return out
+
+    del bs_arr, doc_arr
+    out = np.full((n_docs,), -1e30, dtype=np.float32)
+    active = _resolve_maxsim_active_docs_np(n_docs, allow_bitset, doc_ids)
+    if active.size == 0:
+        return out
+    if q_toks == 0:
+        lens = offs[active + 1] - offs[active]
+        out[active[lens > 0]] = np.float32(0.0)
+        return out
+    for d in active.tolist():
+        s0, s1 = int(offs[d]), int(offs[d + 1])
+        if s1 <= s0:
+            continue
+        sc = _gw1b_4bq_score_dense_numpy(qp_u8, qd, qc, db_u8[s0:s1], dn[s0:s1], dim)
+        q_mx = np.max(sc, axis=1)
+        if agg == "max":
+            out[d] = np.float32(np.max(q_mx))
+        elif agg == "mean":
+            out[d] = np.float32(np.sum(q_mx, dtype=np.float32) / np.float32(q_toks))
+        else:
+            out[d] = np.float32(np.sum(q_mx, dtype=np.float32))
+    return out
+
+
+gw1b_4bq_maxsim_scores_filtered = gw1b_4bq_score_maxsim_fast
+
+
+def gw1b_4bq_maxsim_search_topk_fast(
+    q_planes: "np.ndarray",
+    q_delta: "np.ndarray",
+    q_const: "np.ndarray",
+    d_bits: "np.ndarray",
+    d_norms_f16: "np.ndarray",
+    doc_offsets: "np.ndarray",
+    dim: int,
+    *,
+    k: int = 10,
+    agg: str = "sum",
+    allow_bitset: "np.ndarray | None" = None,
+    doc_ids: "np.ndarray | None" = None,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> tuple["np.ndarray", "np.ndarray"]:
+    """Zero-materialization Fused MaxSim Top-K for `gw1b_4bq`."""
+    import numpy as np
+
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    if agg not in _MAXSIM_AGG_TO_INT:
+        raise ValueError(f"Unsupported agg {agg!r}; expected one of {sorted(_MAXSIM_AGG_TO_INT)}")
+    agg_int = _MAXSIM_AGG_TO_INT[agg]
+    if dim <= 0 or (dim % 32) != 0:
+        raise ValueError(f"gw1b_4bq requires dim > 0 and divisible by 32, got {dim}")
+    qp_u8 = _as_gw1b_4bq_planes_u8(q_planes, dim)
+    db_u8, _ = _as_gw1b_bits_u8(d_bits, dim, allow_1d=False)
+    q_toks = int(qp_u8.shape[0])
+    qd = np.ascontiguousarray(q_delta, dtype=np.float32).reshape(-1)
+    qc = np.ascontiguousarray(q_const, dtype=np.float32).reshape(-1)
+    if qd.size != q_toks or qc.size != q_toks:
+        raise ValueError(f"q_delta/q_const size mismatch for Q_toks={q_toks}")
+    offs = np.ascontiguousarray(doc_offsets, dtype=np.int32)
+    if offs.ndim != 1 or offs.size < 1 or int(offs[0]) != 0 or bool(np.any(np.diff(offs) < 0)):
+        raise ValueError("doc_offsets must be 1D, non-decreasing, and start at 0")
+    n_docs = int(offs.size) - 1
+    n_toks = int(offs[-1])
+    if int(db_u8.shape[0]) < n_toks:
+        raise ValueError(f"doc_offsets[-1]={n_toks} exceeds d_bits rows {int(db_u8.shape[0])}")
+    dn = np.ascontiguousarray(d_norms_f16, dtype=np.float16)
+    if dn.ndim != 1 or int(dn.shape[0]) < n_toks:
+        raise ValueError(f"d_norms_f16 length {dn.shape} < doc_offsets[-1]={n_toks}")
+
+    bs_arr, bs_ptr, bs_words = _prepare_allow_bitset(allow_bitset, n_docs)
+    doc_arr, doc_ptr, doc_cnt = _prepare_subset_ids(doc_ids, "doc_ids")
+    if n_docs == 0 or (allow_bitset is not None and bs_words == 0) or (doc_ids is not None and doc_cnt == 0):
+        del bs_arr, doc_arr
+        return np.full((k,), -1, dtype=np.int32), np.full((k,), -1e30, dtype=np.float32)
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        dn_u16 = dn.view(np.uint16)
+        out_i = np.empty((k,), dtype=np.int32)
+        out_s = np.empty((k,), dtype=np.float32)
+        lib.fast_cpu_gw1b_4bq_maxsim_topk_filtered(
+            qp_u8.ctypes.data,
+            qd.ctypes.data,
+            qc.ctypes.data,
+            db_u8.ctypes.data,
+            dn_u16.ctypes.data,
+            offs.ctypes.data,
+            int(q_toks),
+            int(n_docs),
+            int(dim),
+            int(k),
+            int(agg_int),
+            int(max_threads),
+            bs_ptr,
+            int(bs_words),
+            doc_ptr,
+            int(doc_cnt),
+            out_i.ctypes.data,
+            out_s.ctypes.data,
+        )
+        del bs_arr, doc_arr
+        return out_i, out_s
+
+    del bs_arr, doc_arr
+    scores = gw1b_4bq_score_maxsim_fast(
+        qp_u8, qd, qc, db_u8, dn, offs, dim,
+        agg=agg, allow_bitset=allow_bitset, doc_ids=doc_ids,
+        use_neon=False, cpu_backend="numpy", max_threads=max_threads,
+    )
+    cand_ids = _resolve_maxsim_active_docs_np(n_docs, allow_bitset, doc_ids)
+    out_i = np.full((k,), -1, dtype=np.int32)
+    out_s = np.full((k,), -1e30, dtype=np.float32)
+    if cand_ids.size == 0:
+        return out_i, out_s
+    cand_sc = scores[cand_ids]
+    valid = ~np.isnan(cand_sc)
+    if not np.any(valid):
+        return out_i, out_s
+    c_ids = cand_ids[valid]
+    c_sc = cand_sc[valid]
+    eff_k = min(int(k), int(c_ids.size))
+    order = np.lexsort((c_ids, -c_sc))[:eff_k]
+    out_i[:eff_k] = c_ids[order]
+    out_s[:eff_k] = c_sc[order]
+    return out_i, out_s
+
+
+gw1b_4bq_maxsim_topk_filtered = gw1b_4bq_maxsim_search_topk_fast
+
+
+def fp16_maxsim_rerank_candidates_fast(
+    q_f32: "np.ndarray",
+    rerank_fp16: "np.ndarray",
+    doc_offsets: "np.ndarray",
+    cand_doc_ids: "np.ndarray",
+    *,
+    agg: str = "sum",
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> "np.ndarray":
+    """Multi-ISA C++17 SIMD FP16 Stage-2 MaxSim candidate reranker (`[R]` or `[N_q, R]` float32)."""
+    import numpy as np
+
+    if agg not in _MAXSIM_AGG_TO_INT:
+        raise ValueError(f"Unsupported agg {agg!r}; expected one of {sorted(_MAXSIM_AGG_TO_INT)}")
+    agg_int = _MAXSIM_AGG_TO_INT[agg]
+
+    q_arr = np.ascontiguousarray(q_f32, dtype=np.float32)
+    c_arr = np.ascontiguousarray(cand_doc_ids, dtype=np.int32)
+    was_single = q_arr.ndim == 2
+    if was_single:
+        q_arr = q_arr[None, :, :]
+        if c_arr.ndim == 1:
+            c_arr = c_arr[None, :]
+        elif c_arr.ndim == 2 and int(c_arr.shape[0]) == 1:
+            pass
+        else:
+            raise ValueError(f"Single-query cand_doc_ids must be 1D [R] or [1, R], got {c_arr.shape}")
+    elif q_arr.ndim == 3:
+        if c_arr.ndim == 1:
+            c_arr = np.ascontiguousarray(
+                np.broadcast_to(c_arr[None, :], (int(q_arr.shape[0]), int(c_arr.shape[0]))).copy(),
+                dtype=np.int32,
+            )
+        elif c_arr.ndim != 2 or int(c_arr.shape[0]) != int(q_arr.shape[0]):
+            raise ValueError(
+                f"Batched cand_doc_ids must have shape [N_q={int(q_arr.shape[0])}, R], got {c_arr.shape}"
+            )
+    else:
+        raise ValueError(f"q_f32 must be 2D [Q_toks, D] or 3D [N_q, Q_toks, D], got {q_arr.shape}")
+
+    rr_raw = np.asarray(rerank_fp16)
+    if rr_raw.ndim != 2:
+        raise ValueError(f"rerank_fp16 must be 2D [N_toks, D], got {rr_raw.shape}")
+    rr_f16 = (
+        rr_raw
+        if (rr_raw.dtype == np.float16 and rr_raw.flags.c_contiguous)
+        else np.ascontiguousarray(rr_raw, dtype=np.float16)
+    )
+    n_q, q_toks, dim = int(q_arr.shape[0]), int(q_arr.shape[1]), int(q_arr.shape[2])
+    if int(rr_f16.shape[1]) != dim:
+        raise ValueError(f"rerank_fp16 dim {int(rr_f16.shape[1])} != query dim {dim}")
+    offs = np.ascontiguousarray(doc_offsets, dtype=np.int32)
+    if offs.ndim != 1 or offs.size < 1 or int(offs[0]) != 0 or bool(np.any(np.diff(offs) < 0)):
+        raise ValueError("doc_offsets must be 1D, non-decreasing, and start at 0")
+    n_docs = int(offs.size) - 1
+    if int(offs[-1]) > int(rr_f16.shape[0]):
+        raise ValueError(f"doc_offsets[-1]={int(offs[-1])} exceeds rerank_fp16 rows {int(rr_f16.shape[0])}")
+
+    n_cand = int(c_arr.shape[1])
+    if n_q == 0 or n_cand == 0:
+        empty = np.empty((n_q, n_cand), dtype=np.float32)
+        return empty[0] if was_single else empty
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        rr_u16 = rr_f16.view(np.uint16)
+        out = np.empty((n_q, n_cand), dtype=np.float32)
+        lib.fast_cpu_fp16_maxsim_rerank_candidates(
+            q_arr.ctypes.data,
+            rr_u16.ctypes.data,
+            offs.ctypes.data,
+            c_arr.ctypes.data,
+            int(n_q),
+            int(q_toks),
+            int(n_docs),
+            int(dim),
+            int(n_cand),
+            int(agg_int),
+            int(max_threads),
+            out.ctypes.data,
+        )
+        return out[0] if was_single else out
+
+    out = np.full((n_q, n_cand), np.float32(-1e30), dtype=np.float32)
+    for qi in range(n_q):
+        q_mat = q_arr[qi]
+        for ci, d_id in enumerate(c_arr[qi].tolist()):
+            if d_id < 0 or d_id >= n_docs:
+                continue
+            j0, j1 = int(offs[d_id]), int(offs[d_id + 1])
+            if j1 <= j0:
+                continue
+            if q_toks == 0:
+                out[qi, ci] = np.float32(0.0)
+                continue
+            tok_f32 = rr_f16[j0:j1].astype(np.float32)
+            per_q = np.max(q_mat @ tok_f32.T, axis=1)
+            if agg == "max":
+                out[qi, ci] = np.float32(np.max(per_q))
+            elif agg == "mean":
+                out[qi, ci] = np.float32(np.sum(per_q, dtype=np.float32) / np.float32(q_toks))
+            else:
+                out[qi, ci] = np.float32(np.sum(per_q, dtype=np.float32))
+    return out[0] if was_single else out
+
+
+def rabitq_siftmax_maxsim_topk_fast(
+    q_f32: "np.ndarray",
+    q_planes: "np.ndarray",
+    q_min: "np.ndarray",
+    q_delta: "np.ndarray",
+    q_sum_u: "np.ndarray",
+    q_norm: "np.ndarray",
+    q_const: "np.ndarray",
+    q_4b_err: "np.ndarray",
+    q_offsets: "np.ndarray",
+    d_bits: "np.ndarray",
+    d_pop_sign: "np.ndarray",
+    d_bias: "np.ndarray",
+    d_scale: "np.ndarray",
+    d_sigma: "np.ndarray",
+    d_det_scale: "np.ndarray",
+    d_det_eta: "np.ndarray",
+    d_norm: "np.ndarray",
+    rerank_fp16: "np.ndarray",
+    doc_offsets: "np.ndarray",
+    *,
+    k: int = 10,
+    t_sigma: float = 0.0,
+    allow_bitset: "np.ndarray | None" = None,
+    doc_ids: "np.ndarray | None" = None,
+    return_stats: bool = False,
+    use_neon: bool = True,
+    cpu_backend: CpuBackendMode = "auto",
+    max_threads: int = 0,
+) -> "tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, dict[str, int]]":
+    """Multi-ISA C++17 SIMD Probabilistic RaBitQ/SiftMax Pruned Multi-Vector MaxSim Top-K."""
+    import numpy as np
+
+    if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)) or int(k) <= 0:
+        raise ValueError(f"k must be a positive integer, got {k!r}")
+    if isinstance(t_sigma, (bool, np.bool_)) or not isinstance(t_sigma, (int, float, np.floating, np.integer)):
+        raise ValueError(f"t_sigma must be numeric, got {t_sigma!r}")
+    ts = float(t_sigma)
+    if math.isnan(ts) or ts < 0.0:
+        raise ValueError(f"t_sigma must be non-negative (or +inf for exact deterministic audit), got {t_sigma!r}")
+
+    qf = np.ascontiguousarray(q_f32, dtype=np.float32)
+    if qf.ndim != 2:
+        raise ValueError(f"q_f32 must be 2D [N_qtok, D], got {qf.shape}")
+    n_qtok, dim = int(qf.shape[0]), int(qf.shape[1])
+    if dim <= 0 or (dim % 32) != 0:
+        raise ValueError(f"rabitq_siftmax requires dim > 0 and divisible by 32, got {dim}")
+
+    qp_u8 = _as_gw1b_4bq_planes_u8(q_planes, dim)
+    if int(qp_u8.shape[0]) != n_qtok:
+        raise ValueError(f"q_planes rows {int(qp_u8.shape[0])} != q_f32 rows {n_qtok}")
+    qm = np.ascontiguousarray(q_min, dtype=np.float32).reshape(-1)
+    qd = np.ascontiguousarray(q_delta, dtype=np.float32).reshape(-1)
+    qsu = np.ascontiguousarray(q_sum_u, dtype=np.float32).reshape(-1)
+    qn = np.ascontiguousarray(q_norm, dtype=np.float32).reshape(-1)
+    qc = np.ascontiguousarray(q_const, dtype=np.float32).reshape(-1)
+    qerr = np.ascontiguousarray(q_4b_err, dtype=np.float32).reshape(-1)
+    for name, vec in (("q_min", qm), ("q_delta", qd), ("q_sum_u", qsu), ("q_norm", qn), ("q_const", qc), ("q_4b_err", qerr)):
+        if int(vec.size) != n_qtok:
+            raise ValueError(f"{name} size {int(vec.size)} != N_qtok={n_qtok}")
+
+    q_offs = np.ascontiguousarray(q_offsets, dtype=np.int32)
+    if q_offs.ndim != 1 or q_offs.size < 1 or int(q_offs[0]) != 0 or int(q_offs[-1]) != n_qtok or bool(np.any(np.diff(q_offs) < 0)):
+        raise ValueError(f"q_offsets must be 1D, non-decreasing, start at 0, and end at N_qtok={n_qtok}")
+    n_q = int(q_offs.size) - 1
+
+    db_u8, _ = _as_gw1b_bits_u8(d_bits, dim, allow_1d=False)
+    n_toks = int(db_u8.shape[0])
+    dp = np.ascontiguousarray(d_pop_sign, dtype=np.float32).reshape(-1)
+    dbi = np.ascontiguousarray(d_bias, dtype=np.float32).reshape(-1)
+    dsc = np.ascontiguousarray(d_scale, dtype=np.float32).reshape(-1)
+    dsg = np.ascontiguousarray(d_sigma, dtype=np.float32).reshape(-1)
+    dds = np.ascontiguousarray(d_det_scale, dtype=np.float32).reshape(-1)
+    dde = np.ascontiguousarray(d_det_eta, dtype=np.float32).reshape(-1)
+    dn = np.ascontiguousarray(d_norm, dtype=np.float32).reshape(-1)
+    for name, vec in (
+        ("d_pop_sign", dp), ("d_bias", dbi), ("d_scale", dsc), ("d_sigma", dsg),
+        ("d_det_scale", dds), ("d_det_eta", dde), ("d_norm", dn),
+    ):
+        if int(vec.size) < n_toks:
+            raise ValueError(f"{name} size {int(vec.size)} < N_toks={n_toks}")
+
+    rr_raw = np.asarray(rerank_fp16)
+    if rr_raw.ndim != 2 or int(rr_raw.shape[1]) != dim or int(rr_raw.shape[0]) < n_toks:
+        raise ValueError(f"rerank_fp16 must have shape (>={n_toks}, {dim}), got {rr_raw.shape}")
+    rr_f16 = (
+        rr_raw
+        if (rr_raw.dtype == np.float16 and rr_raw.flags.c_contiguous)
+        else np.ascontiguousarray(rr_raw, dtype=np.float16)
+    )
+    offs = np.ascontiguousarray(doc_offsets, dtype=np.int32)
+    if offs.ndim != 1 or offs.size < 1 or int(offs[0]) != 0 or int(offs[-1]) > n_toks or bool(np.any(np.diff(offs) < 0)):
+        raise ValueError("doc_offsets must be 1D, non-decreasing, start at 0, and end <= N_toks")
+    n_docs = int(offs.size) - 1
+
+    bs_arr, bs_ptr, bs_words = _prepare_allow_bitset(allow_bitset, n_docs)
+    doc_arr, doc_ptr, doc_cnt = _prepare_subset_ids(doc_ids, "doc_ids")
+    if n_q == 0 or n_docs == 0 or (allow_bitset is not None and bs_words == 0) or (doc_ids is not None and doc_cnt == 0):
+        del bs_arr, doc_arr
+        ei = np.full((n_q, int(k)), -1, dtype=np.int32)
+        es = np.full((n_q, int(k)), np.float32(-1e30), dtype=np.float32)
+        if return_stats:
+            return ei, es, {"docs_pruned": 0, "subvecs_scored": 0}
+        return ei, es
+
+    _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
+    if lib is not None:
+        rr_u16 = rr_f16.view(np.uint16)
+        out_i = np.empty((n_q, int(k)), dtype=np.int32)
+        out_s = np.empty((n_q, int(k)), dtype=np.float32)
+        stats_arr = np.zeros((2,), dtype=np.int64)
+        lib.fast_cpu_rabitq_siftmax_maxsim_topk_filtered(
+            qf.ctypes.data,
+            qp_u8.ctypes.data,
+            qm.ctypes.data,
+            qd.ctypes.data,
+            qsu.ctypes.data,
+            qn.ctypes.data,
+            qc.ctypes.data,
+            qerr.ctypes.data,
+            q_offs.ctypes.data,
+            db_u8.ctypes.data,
+            dp.ctypes.data,
+            dbi.ctypes.data,
+            dsc.ctypes.data,
+            dsg.ctypes.data,
+            dds.ctypes.data,
+            dde.ctypes.data,
+            dn.ctypes.data,
+            rr_u16.ctypes.data,
+            offs.ctypes.data,
+            ctypes.c_float(ts),
+            int(n_q),
+            int(n_docs),
+            int(dim),
+            int(k),
+            int(max_threads),
+            bs_ptr,
+            int(bs_words),
+            doc_ptr,
+            int(doc_cnt),
+            out_i.ctypes.data,
+            out_s.ctypes.data,
+            stats_arr.ctypes.data,
+        )
+        del bs_arr, doc_arr
+        if return_stats:
+            return out_i, out_s, {"docs_pruned": int(stats_arr[0]), "subvecs_scored": int(stats_arr[1])}
+        return out_i, out_s
+
+    del bs_arr, doc_arr
+    # Portable NumPy fallback matching C++ semantics
+    active = _resolve_maxsim_active_docs_np(n_docs, allow_bitset, doc_ids)
+    out_i = np.full((n_q, int(k)), -1, dtype=np.int32)
+    out_s = np.full((n_q, int(k)), np.float32(-1e30), dtype=np.float32)
+    if active.size == 0:
+        if return_stats:
+            return out_i, out_s, {"docs_pruned": 0, "subvecs_scored": 0}
+        return out_i, out_s
+
+    exact_det = math.isinf(ts)
+    bitwise_count = getattr(np, "bitwise_count", None)
+    pop_lut = None if bitwise_count is not None else np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+    eff_k = min(int(k), int(active.size))
+    tot_pruned = 0
+    tot_sv = 0
+
+    for qi in range(n_q):
+        qt0, qt1 = int(q_offs[qi]), int(q_offs[qi + 1])
+        if (
+            np.any(np.isnan(qf[qt0:qt1]))
+            or np.any(np.isnan(qm[qt0:qt1]))
+            or np.any(np.isnan(qd[qt0:qt1]))
+            or np.any(np.isnan(qsu[qt0:qt1]))
+            or np.any(np.isnan(qn[qt0:qt1]))
+            or np.any(np.isnan(qc[qt0:qt1]))
+            or np.any(np.isnan(qerr[qt0:qt1]))
+        ):
+            continue
+        if qt0 >= qt1:
+            sc_e = np.where((offs[active + 1] - offs[active]) > 0, np.float32(0.0), np.float32(-1e30))
+            order = np.lexsort((active, -sc_e))[:eff_k]
+            out_i[qi, :eff_k] = active[order]
+            out_s[qi, :eff_k] = sc_e[order]
+            continue
+        n_qtok = qt1 - qt0
+        t_eff = 0.0 if exact_det else (ts / math.sqrt(float(n_qtok)))
+        est_arr = np.full((active.size,), np.float32(-1e30), dtype=np.float32)
+        ub_arr = np.full((active.size,), np.float32(-1e30), dtype=np.float32)
+        for idx_i, doc in enumerate(active.tolist()):
+            w0, w1 = int(offs[doc]), int(offs[doc + 1])
+            if w0 >= w1:
+                continue
+            db_doc = db_u8[w0:w1]
+            zero_doc = dn[w0:w1] < np.float32(0.0)
+            s_est = np.float32(0.0)
+            s_ub = np.float32(0.0)
+            for qt in range(qt0, qt1):
+                ip = np.zeros((w1 - w0,), dtype=np.int32)
+                for bp in range(4):
+                    ab = np.bitwise_and(db_doc, qp_u8[qt, bp : bp + 1])
+                    if bitwise_count is not None:
+                        cnt = np.sum(bitwise_count(ab), axis=-1, dtype=np.int32)
+                    else:
+                        assert pop_lut is not None
+                        cnt = np.sum(pop_lut[ab], axis=-1, dtype=np.int32)
+                    ip += (1 << bp) * cnt
+                qdb = qm[qt] * dp[w0:w1] + qd[qt] * (np.float32(2.0) * ip.astype(np.float32) - qsu[qt])
+                est_v = qc[qt] + dbi[w0:w1] + dsc[w0:w1] * qdb
+                if exact_det:
+                    ub_v = qc[qt] + dbi[w0:w1] + dds[w0:w1] * qdb + qn[qt] * dde[w0:w1] + qerr[qt] * dn[w0:w1] + np.float32(1.0e-4)
+                else:
+                    ub_v = est_v + np.float32(t_eff * float(qn[qt])) * dsg[w0:w1] if t_eff > 0.0 else est_v
+                if np.any(zero_doc):
+                    est_v = np.where(zero_doc, np.float32(0.0), est_v)
+                    ub_v = np.where(zero_doc, np.float32(0.0), ub_v)
+                s_est = np.float32(s_est + np.max(est_v))
+                s_ub = np.float32(s_ub + np.max(ub_v))
+            est_arr[idx_i] = s_est
+            ub_arr[idx_i] = s_ub
+
+        seed_order = np.lexsort((active, -est_arr))[:eff_k]
+        visited = np.zeros((active.size,), dtype=np.bool_)
+        q_mat = qf[qt0:qt1]
+        best_ids: list[int] = []
+        best_sc: list[float] = []
+        for idx_i in seed_order.tolist():
+            visited[idx_i] = True
+            doc = int(active[idx_i])
+            w0, w1 = int(offs[doc]), int(offs[doc + 1])
+            if w1 <= w0:
+                ex = float(-1e30)
+            else:
+                tot_sv += n_qtok * (w1 - w0)
+                ex = float(np.sum(np.max(q_mat @ rr_f16[w0:w1].astype(np.float32).T, axis=1), dtype=np.float32))
+            if not math.isnan(ex):
+                best_ids.append(doc)
+                best_sc.append(ex)
+
+        def _cur_tau() -> float:
+            if len(best_sc) < eff_k:
+                return -math.inf
+            order_cur = np.lexsort((np.asarray(best_ids, dtype=np.int32), -np.asarray(best_sc, dtype=np.float32)))
+            return float(best_sc[int(order_cur[eff_k - 1])])
+
+        tau = _cur_tau()
+        for idx_i in range(int(active.size)):
+            if visited[idx_i]:
+                continue
+            doc = int(active[idx_i])
+            w0, w1 = int(offs[doc]), int(offs[doc + 1])
+            if float(ub_arr[idx_i]) < tau:
+                if w1 > w0:
+                    tot_pruned += 1
+                continue
+            if w1 <= w0:
+                ex = float(-1e30)
+            else:
+                tot_sv += n_qtok * (w1 - w0)
+                ex = float(np.sum(np.max(q_mat @ rr_f16[w0:w1].astype(np.float32).T, axis=1), dtype=np.float32))
+            if not math.isnan(ex):
+                best_ids.append(doc)
+                best_sc.append(ex)
+                if len(best_ids) > eff_k:
+                    order_cur = np.lexsort((np.asarray(best_ids, dtype=np.int32), -np.asarray(best_sc, dtype=np.float32)))[:eff_k]
+                    best_ids = [best_ids[int(j)] for j in order_cur]
+                    best_sc = [best_sc[int(j)] for j in order_cur]
+                tau = _cur_tau()
+
+        if best_ids:
+            b_ids = np.asarray(best_ids, dtype=np.int32)
+            b_sc = np.asarray(best_sc, dtype=np.float32)
+            take = min(eff_k, int(b_ids.size))
+            order = np.lexsort((b_ids, -b_sc))[:take]
+            out_i[qi, :take] = b_ids[order]
+            out_s[qi, :take] = b_sc[order]
+
+    if return_stats:
+        return out_i, out_s, {"docs_pruned": int(tot_pruned), "subvecs_scored": int(tot_sv)}
+    return out_i, out_s
+
+
 _L5_COMPAND_TO_INT: dict[str, int] = {"none": 0, "dg_55_75": 1, "dg_65_75": 2}
 
 
@@ -20401,6 +22682,7 @@ __all__ = [
     "e8_2b_score_dense_fastscan",
     "e8_2b_score_maxsim_fastscan",
     "e8_2b_topk_dense_fastscan",
+    "fp16_maxsim_rerank_candidates_fast",
     "get_cpu_bm25_lib",
     "get_cpu_loomkv_lib",
     "get_cpu_retrieval_lib",
@@ -20412,7 +22694,11 @@ __all__ = [
     "gw1b_1bq_score_maxsim_fast",
     "gw1b_1bq_topk_dense",
     "gw1b_1bq_topk_dense_fast",
+    "gw1b_4bq_maxsim_scores_filtered",
+    "gw1b_4bq_maxsim_search_topk_fast",
+    "gw1b_4bq_maxsim_topk_filtered",
     "gw1b_4bq_score_dense_fast",
+    "gw1b_4bq_score_maxsim_fast",
     "gw1b_4bq_topk_dense_fast",
     "l5_r4_maxsim_scores_filtered",
     "l5_r4_maxsim_search_topk_fastscan",
@@ -20431,6 +22717,7 @@ __all__ = [
     "pq4d_c16_score_maxsim_fastscan",
     "pq4d_c16_search_topk_fastscan",
     "pq4d_c16_topk_dense_fastscan",
+    "rabitq_siftmax_maxsim_topk_fast",
     "resolve_cpu_backend",
     "rht_transform_cpu",
     "search_binary_int8_topk",
