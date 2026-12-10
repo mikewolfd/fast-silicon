@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import threading
 from typing import Any, Literal
 import warnings
@@ -134,20 +135,23 @@ RAGTRUTH_GENRM_PROFILE: dict[str, Any] = {
 }
 
 # Opt-in RK3 deep faithfulness profile fitted on the audited RAGTruth(600) ABBA receipt (fs-6p4x / fs-qybv).
-# GenRMScorer(audit_mode="rk3_deep_faithfulness") applies (platt_a, platt_b) to raw RK3 log-odds,
-# centering the calibrated log-odds threshold at 0.0 (p_cal >= 0.50; equivalent to raw log-odds >= -1.8129).
+# GenRMScorer(audit_mode="rk3_deep_faithfulness") already applies (RAGTRUTH_GENRM_RK3_PLATT_A, RAGTRUTH_GENRM_RK3_PLATT_B)
+# to raw RK3 log-odds before returning calibrated probabilities, so profile platt_a=1.0 / platt_b=0.0 avoids
+# double-Platt scaling while fingerprint strictly pins the applied (rk3_platt_a, rk3_platt_b) transform.
 RAGTRUTH_GENRM_RK3_PROFILE: dict[str, Any] = {
     "model_id": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
     "task_key": "ragtruth",
     "method": "platt",
-    "platt_a": RAGTRUTH_GENRM_RK3_PLATT_A,
-    "platt_b": RAGTRUTH_GENRM_RK3_PLATT_B,
+    "platt_a": 1.0,
+    "platt_b": 0.0,
     "temperature": 1.0,
     "threshold": 0.0,
     "noise_band": 0.0,
     "confidence_margin": 0.0,
     "fingerprint": {
         "audit_mode": AUDIT_MODE_RK3_DEEP_FAITHFULNESS,
+        "rk3_platt_a": RAGTRUTH_GENRM_RK3_PLATT_A,
+        "rk3_platt_b": RAGTRUTH_GENRM_RK3_PLATT_B,
         "state_precision": "fp32",
         "cache_precision": "stateless",
         "prefill_mode": "w4a8",
@@ -170,17 +174,14 @@ RAGTRUTH_GENRM_RK3_PROFILE: dict[str, Any] = {
             "chip_family": "M5",
             "macos_build": "26B131",
         },
-        {
-            "mlx_version": "0.32.4",
-            "chip_family": "M5",
-            "macos_build": "26B131",
-        },
     ],
     "fit_record": {
         "dataset": "RAGTruth",
         "split": "RAGTruth audited ABBA receipt (fs-6p4x)",
         "date": "2026-12-08",
         "n": 600,
+        "rk3_platt_a": RAGTRUTH_GENRM_RK3_PLATT_A,
+        "rk3_platt_b": RAGTRUTH_GENRM_RK3_PLATT_B,
         "auroc": 0.91478,
         "auroc_delta_pp": 1.2601,
         "oof_platt_ece_15": 0.033352,
@@ -190,9 +191,21 @@ RAGTRUTH_GENRM_RK3_PROFILE: dict[str, Any] = {
         "flips": 0,
     },
     "on_mismatch": "uncertain",
-    "behaviour_digest": JUDGE_DIGEST,
     "refit_command": "decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json",
 }
+
+
+def _warn_user(message: str) -> None:
+    """Emit a ``UserWarning`` attributed to the first caller frame outside ``genrm.py``."""
+    lvl = 2
+    try:
+        frame: Any = sys._getframe(1)
+        while frame is not None and frame.f_code.co_filename == __file__:
+            lvl += 1
+            frame = frame.f_back
+    except ValueError:
+        lvl = 2
+    warnings.warn(message, UserWarning, stacklevel=lvl)
 
 
 def _validate_audit_mode(audit_mode: str | None) -> Literal["rk3_deep_faithfulness"] | None:
@@ -259,6 +272,8 @@ def _binary_fingerprint(
     use_gdn_metal: bool,
     head_precision: str | None = None,
     audit_mode: str | None = None,
+    rk3_platt_a: float | None = None,
+    rk3_platt_b: float | None = None,
 ) -> dict[str, object]:
     state_precision, cache_precision, prefill_mode = modes
     resolved_dir = model_dir
@@ -274,6 +289,11 @@ def _binary_fingerprint(
         extra_fields["head_precision"] = head_precision
     if audit_mode is not None:
         extra_fields["audit_mode"] = audit_mode
+        if audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
+            if rk3_platt_a is not None:
+                extra_fields["rk3_platt_a"] = float(rk3_platt_a)
+            if rk3_platt_b is not None:
+                extra_fields["rk3_platt_b"] = float(rk3_platt_b)
     return runtime_fingerprint(
         model_id=slug.removeprefix("models--").replace("--", "/") if is_snapshot else "local-qwen3",
         model_revision=resolved_dir.name if is_snapshot else "unverified",
@@ -1383,6 +1403,12 @@ def score_next_token_logprobs_mlx(
 ) -> list[list[float]]:
     """Run batched prefill-only forward passes on ``FastQwen3Engine`` and return option probabilities."""
     eff_audit_mode = _validate_audit_mode(audit_mode)
+    if eff_audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS and len(candidate_groups) != 2:
+        raise ValueError(
+            f"audit_mode='rk3_deep_faithfulness' supports only binary (2-option) faithfulness "
+            f"audits, got {len(candidate_groups)} candidate_groups (fs-6p4x / fs-qybv). "
+            "Use default audit_mode=None."
+        )
     if not prompt_id_seqs:
         return []
     n_groups = len(candidate_groups)
@@ -1436,11 +1462,9 @@ def score_next_token_logprobs_mlx(
                 "forward_hidden_stateless_rk3() (FastQwen3Model)."
             )
         if prefix_tree is not None:
-            warnings.warn(
+            _warn_user(
                 "audit_mode='rk3_deep_faithfulness' executes stateless FlashSDPA RK3 passes "
-                "and bypasses prefix_tree KV caching.",
-                UserWarning,
-                stacklevel=2,
+                "and bypasses prefix_tree KV caching."
             )
         start_l = int(RK3_DEEP_FAITHFULNESS_CONFIG["start_layer"])
         end_l = int(RK3_DEEP_FAITHFULNESS_CONFIG["end_layer"])
@@ -2090,12 +2114,23 @@ def _apply_rk3_platt_binary_probs(
     probs: Sequence[float],
     platt_a: float,
     platt_b: float,
+    *,
+    yes_index: int = 0,
 ) -> list[float]:
-    """Apply refitted 2-param Platt scaling to raw binary ``[p_yes, p_no]`` RK3 probabilities."""
-    p_yes = min(1.0 - 1e-12, max(1e-12, float(probs[0])))
+    """Apply refitted 2-param Platt scaling to raw binary RK3 probabilities for the ``Yes`` class."""
+    if len(probs) != 2:
+        raise ValueError(f"Expected 2 binary probabilities for RK3 Platt calibration, got {len(probs)}")
+    if yes_index not in (0, 1):
+        raise ValueError(f"yes_index must be 0 or 1, got {yes_index!r}")
+    raw_p = float(probs[yes_index])
+    if not math.isfinite(raw_p):
+        raise ValueError(f"Non-finite probability in RK3 Platt calibration: {raw_p!r}")
+    p_yes = min(1.0 - 1e-12, max(1e-12, raw_p))
     raw_lo = math.log(p_yes / (1.0 - p_yes))
     cal_lo = max(-_MAX_ABS_LOG_ODDS, min(_MAX_ABS_LOG_ODDS, float(platt_a) * raw_lo + float(platt_b)))
     p_cal = _stable_sigmoid(cal_lo)
+    if yes_index == 1:
+        return [float(1.0 - p_cal), float(p_cal)]
     return [float(p_cal), float(1.0 - p_cal)]
 
 
@@ -2230,14 +2265,20 @@ class GenRMScorer:
         option_labels: Sequence[str],
         system_prompt: str | None,
         verdict_suffix: str,
-    ) -> None:
-        if self.audit_mode != AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
-            return
+    ) -> int:
+        if getattr(self, "audit_mode", None) != AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
+            return 0
         k = len(option_labels)
         if k != 2:
             raise ValueError(
                 f"audit_mode='rk3_deep_faithfulness' supports only binary (2-option) faithfulness "
                 f"audits and is blocked on {k}-option / RewardBench-2 scoring (fs-6p4x / fs-qybv). "
+                "Use default audit_mode=None."
+            )
+        if system_prompt == RERANK_CHOICE_GENRM_SYSTEM:
+            raise ValueError(
+                "audit_mode='rk3_deep_faithfulness' is blocked on choice reranking "
+                "(validated only for binary RAGTruth faithfulness audits; fs-6p4x / fs-qybv). "
                 "Use default audit_mode=None."
             )
         suf_l = str(verdict_suffix or "").lower()
@@ -2253,17 +2294,16 @@ class GenRMScorer:
                 "judging (regressed RewardBench-2 Math by -11.54 pp, overall p=0.646; "
                 "fs-6p4x / fs-qybv). Use default audit_mode=None."
             )
-        lbl_set = {str(lbl).strip().lower() for lbl in option_labels}
-        if lbl_set != {"yes", "no"} or (
+        lbl_norm = tuple(str(lbl).strip().lower() for lbl in option_labels)
+        if lbl_norm not in (("yes", "no"), ("no", "yes")) or (
             system_prompt is not None and system_prompt != RAGTRUTH_GENRM_SYSTEM
         ):
-            warnings.warn(
+            _warn_user(
                 "audit_mode='rk3_deep_faithfulness' is validated only for RAGTruth binary Yes/No "
                 "faithfulness audits (+1.26 pp AUROC, -43.6% OOF ECE); unvalidated prompts or "
-                "domains may regress (e.g., RewardBench-2 Math -11.54 pp).",
-                UserWarning,
-                stacklevel=3,
+                "domains may regress (e.g., RewardBench-2 Math -11.54 pp)."
             )
+        return 1 if lbl_norm == ("no", "yes") else 0
 
     @property
     def is_initialized(self) -> bool:
@@ -2312,7 +2352,7 @@ class GenRMScorer:
         k = len(option_labels)
         if k < 2:
             raise ValueError(f"option_labels must contain at least 2 options, got {k}")
-        self._guard_rk3_choice_call(option_labels, system_prompt, verdict_suffix)
+        rk3_yes_index = self._guard_rk3_choice_call(option_labels, system_prompt, verdict_suffix)
         prompt_list = [str(p) for p in prompts]
         if not prompt_list:
             return []
@@ -2337,7 +2377,9 @@ class GenRMScorer:
             ]
             if self.audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
                 return [
-                    _apply_rk3_platt_binary_probs(row, self.rk3_platt_a, self.rk3_platt_b)
+                    _apply_rk3_platt_binary_probs(
+                        row, self.rk3_platt_a, self.rk3_platt_b, yes_index=rk3_yes_index
+                    )
                     for row in normed
                 ]
             return normed
@@ -2376,7 +2418,9 @@ class GenRMScorer:
         normed = [_normalize_choice_probs(row, k) for row in raw_rows]
         if self.audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
             return [
-                _apply_rk3_platt_binary_probs(row, self.rk3_platt_a, self.rk3_platt_b)
+                _apply_rk3_platt_binary_probs(
+                    row, self.rk3_platt_a, self.rk3_platt_b, yes_index=rk3_yes_index
+                )
                 for row in normed
             ]
         return normed
@@ -2474,10 +2518,13 @@ class GenRMScorer:
             fingerprint = None
             if model_dir is not None and observed is not None and observed.modes is not None:
                 head_prec = "fp32_candidates" if self.fp32_candidate_head else None
+                is_rk3 = self.audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS
                 fingerprint = dict(_binary_fingerprint(
                     Path(model_dir), observed.batch_size, template, observed.modes, observed.gdn_metal,
                     head_precision=head_prec,
                     audit_mode=self.audit_mode,
+                    rk3_platt_a=(self.rk3_platt_a if is_rk3 else None),
+                    rk3_platt_b=(self.rk3_platt_b if is_rk3 else None),
                 ))
             decision_fp = fingerprint
             if (

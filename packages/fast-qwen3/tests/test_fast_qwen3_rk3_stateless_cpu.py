@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import Any
 
 import mlx.core as mx
@@ -139,7 +140,9 @@ def test_stateless_rk3_bypasses_safe_training_sdpa_and_matches_k1_identity_cpu(
     # On D=64 (where both paths call mx.fast.scaled_dot_product_attention), K=1 beta=1.0 is 0.0 ULP exact!
     m64 = _build_tiny_hybrid_model(num_layers=8, head_dim=64)
     h64_ref = m64.forward_hidden(inp, None, exact_order=False)
-    h64_rk1 = m64.forward_hidden_stateless_rk3(inp, start_layer=4, end_layer=7, k_steps=1, beta=1.0, exact_order=False)
+    h64_rk1 = m64.forward_hidden_stateless_rk3(
+        inp, start_layer=4, end_layer=7, k_steps=1, beta=1.0, exact_order=False
+    )
     mx.eval(h64_ref, h64_rk1)
     assert float(mx.max(mx.abs(h64_ref.astype(mx.float32) - h64_rk1.astype(mx.float32))).item()) == 0.0
 
@@ -152,6 +155,74 @@ def test_stateless_rk3_bypasses_safe_training_sdpa_and_matches_k1_identity_cpu(
     assert bool(mx.all(mx.isfinite(h_s1)).item())
 
 
+def test_stateless_flash_sdpa_apple10_cpu_safety_and_two_regime_gpu_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-1 regression: force_fused=True is disabled on mx.cpu (Apple10/M5) and two-regime/dtype gated on GPU."""
+    monkeypatch.setattr(q3_model, "detect_apple10_d256_force_fused", lambda: True)
+    model = _build_tiny_hybrid_model(num_layers=8, head_dim=256)
+    attn = model.layers[3].self_attn
+    assert attn._use_apple10_force_fused is True
+
+    sdpa_records: list[dict[str, Any]] = []
+    orig_sdpa = mx.fast.scaled_dot_product_attention
+
+    def _spy_sdpa(q: mx.array, k: mx.array, v: mx.array, **kwargs: Any) -> mx.array:
+        sdpa_records.append(
+            {
+                "s_len": int(q.shape[2]),
+                "dtype": q.dtype,
+                "force_fused": bool(kwargs.get("force_fused", False)),
+                "mask": kwargs.get("mask"),
+            }
+        )
+        # Always delegate safely to CPU SDPA without force_fused so the mocked-GPU test executes on CPU.
+        clean_kw = {kk: vv for kk, vv in kwargs.items() if kk != "force_fused"}
+        return orig_sdpa(q, k, v, **clean_kw)
+
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", _spy_sdpa)
+
+    # 1. Under mx.cpu with detect_apple10_d256_force_fused() == True: MUST NOT crash and force_fused MUST be False.
+    inp_cpu = mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32)
+    h_cpu = model.forward_hidden_stateless_rk3(inp_cpu, start_layer=4, end_layer=7, k_steps=2, beta=0.0)
+    mx.eval(h_cpu)
+    assert len(sdpa_records) == 3  # layer 3 (1x) + layer 7 (2x)
+    assert all(rec["force_fused"] is False for rec in sdpa_records)
+
+    # 2. Under mocked GPU device (gqa = num_q_heads // num_kv_heads = 2):
+    #    - s_len=16 (16*2 = 32 <= 32, bf16) -> force_fused=True
+    #    - s_len=32 (32*2 = 64 > 32 and < 128, bf16) -> force_fused=False (mid-band excluded)
+    #    - s_len=128 (s_len >= 128, bf16) -> force_fused=True
+    #    - s_len=16 (fp32) -> force_fused=False (FP32 excluded)
+    monkeypatch.setattr(mx, "default_device", lambda: SimpleNamespace(type=mx.DeviceType.gpu))
+
+    for s_len, dtype, exp_ff in (
+        (16, mx.bfloat16, True),
+        (32, mx.bfloat16, False),
+        (128, mx.bfloat16, True),
+        (16, mx.float32, False),
+    ):
+        sdpa_records.clear()
+        x = mx.zeros((1, s_len, 64), dtype=dtype)
+        # Ensure q dtype matches `dtype` by passing FP32 weights only when testing FP32 exclusion,
+        # or directly verifying q.dtype produced by q_norm.
+        if dtype == mx.float32:
+            orig_qn = attn.q_norm
+            monkeypatch.setattr(attn, "q_norm", lambda t: t.astype(mx.float32))
+            try:
+                out = attn(x, None, attn_mask="causal", stateless_flash_sdpa=True)
+                mx.eval(out)
+            finally:
+                monkeypatch.setattr(attn, "q_norm", orig_qn)
+        else:
+            out = attn(x, None, attn_mask="causal", stateless_flash_sdpa=True)
+            mx.eval(out)
+        assert len(sdpa_records) == 1
+        assert sdpa_records[0]["s_len"] == s_len
+        assert sdpa_records[0]["dtype"] == dtype
+        assert sdpa_records[0]["force_fused"] is exp_ff
+
+
 def test_stateless_rk3_exact_ode_math_loop_counts_and_keep_from_col_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -159,12 +230,10 @@ def test_stateless_rk3_exact_ode_math_loop_counts_and_keep_from_col_cpu(
     model = _build_tiny_hybrid_model(num_layers=8, head_dim=64)
     inp = mx.array([[1, 5, 9, 12, 24]], dtype=mx.int32)
 
-    # Spy layer invocation counts via class __call__ (Python resolves dunder __call__ on type!)
     counts = [0] * len(model.layers)
     layer_id_map = {id(layer): idx for idx, layer in enumerate(model.layers)}
     orig_cls_call = q3_model.Qwen3DecoderBlock.__call__
 
-    # Compute exact manual reference for L4..L7 K=3, beta=0.0 and beta=0.5 before installing spy
     h = model.embed_tokens(inp)
     for i in range(4):
         h = orig_cls_call(model.layers[i], h, None, attn_mask="causal", exact_order=False, stateless_flash_sdpa=True)
@@ -180,11 +249,11 @@ def test_stateless_rk3_exact_ode_math_loop_counts_and_keep_from_col_cpu(
     h_cur = (h0.astype(mx.float32) + step * (x_tilde.astype(mx.float32) - h0.astype(mx.float32))).astype(h0.dtype)
     for _ in range(2):
         g_h = _win(h_cur)
-        h_cur = (h_cur.astype(mx.float32) + step * (g_h.astype(mx.float32) - h_cur.astype(mx.float32))).astype(h0.dtype)
+        h_cur = (h_cur.astype(mx.float32) + step * (g_h.astype(mx.float32) - h_cur.astype(mx.float32))).astype(
+            h0.dtype
+        )
     ref_b0 = model.norm(h_cur)
-    ref_b05 = model.norm(
-        (0.5 * x_tilde.astype(mx.float32) + 0.5 * h_cur.astype(mx.float32)).astype(h0.dtype)
-    )
+    ref_b05 = model.norm((0.5 * x_tilde.astype(mx.float32) + 0.5 * h_cur.astype(mx.float32)).astype(h0.dtype))
     mx.eval(ref_b0, ref_b05)
 
     def _counting_call(self_blk: Any, *args: Any, **kwargs: Any) -> mx.array:
@@ -195,43 +264,80 @@ def test_stateless_rk3_exact_ode_math_loop_counts_and_keep_from_col_cpu(
 
     monkeypatch.setattr(q3_model.Qwen3DecoderBlock, "__call__", _counting_call)
 
-    # Test beta=0.0
     got_b0 = model.forward_hidden_stateless_rk3(inp, start_layer=4, end_layer=7, k_steps=3, beta=0.0)
     got_b0_last = model.forward_hidden_stateless_rk3(
         inp, start_layer=4, end_layer=7, k_steps=3, beta=0.0, keep_from_col=4
     )
     mx.eval(got_b0, got_b0_last)
 
-    assert counts == [2, 2, 2, 2, 6, 6, 6, 6]  # 2 calls x (1 outside, 3 inside window)
+    assert counts == [2, 2, 2, 2, 6, 6, 6, 6]
     assert float(mx.max(mx.abs(ref_b0.astype(mx.float32) - got_b0.astype(mx.float32))).item()) == 0.0
     assert float(mx.max(mx.abs(got_b0[:, -1:, :].astype(mx.float32) - got_b0_last.astype(mx.float32))).item()) == 0.0
 
-    # Test beta=0.5
     got_b05 = model.forward_hidden_stateless_rk3(inp, start_layer=4, end_layer=7, k_steps=3, beta=0.5)
     mx.eval(got_b05)
     assert float(mx.max(mx.abs(ref_b05.astype(mx.float32) - got_b05.astype(mx.float32))).item()) == 0.0
 
 
-def test_stateless_rk3_validation_and_env_isolation_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Validate bounds checks and thread-safe GDN native override without mutating os.environ."""
+def test_stateless_rk3_validation_preforward_failfast_and_exception_safe_reset_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate pre-forward bounds/type checks (0 block calls on bad args) and exception-safe ContextVar reset."""
     model = _build_tiny_hybrid_model(num_layers=8, head_dim=64)
     inp = mx.array([[1, 2, 3]], dtype=mx.int32)
 
     monkeypatch.setenv("FAST_QWEN3_USE_GDN_METAL", "1")
     h = model.forward_hidden_stateless_rk3(inp, start_layer=2, end_layer=5, k_steps=2, beta=0.0)
     mx.eval(h)
-    assert os.environ.get("FAST_QWEN3_USE_GDN_METAL") == "1"  # Never mutated globally!
-    assert q3_model._GDN_FORCE_NATIVE.get() is False  # Cleanly reset!
+    assert os.environ.get("FAST_QWEN3_USE_GDN_METAL") == "1"
+    assert q3_model._GDN_FORCE_NATIVE.get() is False
 
-    with pytest.raises(ValueError, match="start_layer"):
-        model.forward_hidden_stateless_rk3(inp, start_layer=6, end_layer=4)
-    with pytest.raises(ValueError, match="start_layer"):
-        model.forward_hidden_stateless_rk3(inp, start_layer=0, end_layer=8)
-    with pytest.raises(ValueError, match="k_steps"):
-        model.forward_hidden_stateless_rk3(inp, start_layer=0, end_layer=3, k_steps=0)
-    with pytest.raises(ValueError, match="beta"):
-        model.forward_hidden_stateless_rk3(inp, start_layer=0, end_layer=3, beta=-0.1)
-    with pytest.raises(ValueError, match="beta"):
-        model.forward_hidden_stateless_rk3(inp, start_layer=0, end_layer=3, beta=1.5)
-    with pytest.raises(ValueError, match="Either input_ids or inputs_embeds"):
-        model.forward_hidden_stateless_rk3(None, start_layer=0, end_layer=3)
+    # Spy decoder blocks to ensure ALL validation failures fail fast BEFORE executing any layer!
+    block_calls = 0
+    orig_cls_call = q3_model.Qwen3DecoderBlock.__call__
+
+    def _spy_block(self_blk: Any, *args: Any, **kwargs: Any) -> mx.array:
+        nonlocal block_calls
+        block_calls += 1
+        return orig_cls_call(self_blk, *args, **kwargs)
+
+    monkeypatch.setattr(q3_model.Qwen3DecoderBlock, "__call__", _spy_block)
+
+    bad_cases: list[tuple[dict[str, Any], str]] = [
+        ({"input_ids": inp, "start_layer": -1, "end_layer": 3}, "start_layer"),
+        ({"input_ids": inp, "start_layer": 6, "end_layer": 4}, "start_layer"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 8}, "start_layer"),
+        ({"input_ids": inp, "start_layer": 1.5, "end_layer": 3}, "integers"),
+        ({"input_ids": inp, "start_layer": 1, "end_layer": 3.5}, "integers"),
+        ({"input_ids": inp, "start_layer": True, "end_layer": 3}, "integers"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "k_steps": 0}, "k_steps"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "k_steps": 2.5}, "k_steps"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "k_steps": True}, "k_steps"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "beta": -0.1}, "beta"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "beta": 1.5}, "beta"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "beta": float("nan")}, "beta"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "beta": float("inf")}, "beta"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "beta": True}, "beta"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "keep_from_col": -1}, "keep_from_col"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "keep_from_col": 3}, "keep_from_col"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "keep_from_col": True}, "keep_from_col"),
+        ({"input_ids": inp, "start_layer": 0, "end_layer": 3, "keep_from_col": 1.5}, "keep_from_col"),
+        ({"input_ids": mx.zeros((1, 0), dtype=mx.int32), "start_layer": 0, "end_layer": 3}, "non-empty"),
+        ({"input_ids": None, "inputs_embeds": mx.zeros((1, 0, 64), dtype=mx.bfloat16), "start_layer": 0, "end_layer": 3}, "non-empty"),
+        ({"input_ids": None, "inputs_embeds": mx.zeros((3, 64), dtype=mx.bfloat16), "start_layer": 0, "end_layer": 3}, "3D"),
+        ({"input_ids": None, "start_layer": 0, "end_layer": 3}, "Either input_ids or inputs_embeds"),
+    ]
+    for kwargs, match_s in bad_cases:
+        with pytest.raises(ValueError, match=match_s):
+            model.forward_hidden_stateless_rk3(**kwargs)
+    assert block_calls == 0
+
+    # Exception-safe _GDN_FORCE_NATIVE.reset(tok): ContextVar resets cleanly if a layer throws mid-forward!
+    def _boom_block(self_blk: Any, *args: Any, **kwargs: Any) -> mx.array:
+        assert q3_model._GDN_FORCE_NATIVE.get() is True
+        raise RuntimeError("injected layer failure")
+
+    monkeypatch.setattr(q3_model.Qwen3DecoderBlock, "__call__", _boom_block)
+    with pytest.raises(RuntimeError, match="injected layer failure"):
+        model.forward_hidden_stateless_rk3(inp, start_layer=2, end_layer=5, k_steps=2, beta=0.0)
+    assert q3_model._GDN_FORCE_NATIVE.get() is False

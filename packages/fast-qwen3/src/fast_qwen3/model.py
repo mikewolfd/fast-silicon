@@ -2559,9 +2559,19 @@ class FullAttentionLayer(nn.Module):
         else:
             if stateless_flash_sdpa:
                 # Stateless single-pass inference (`fs-qybv`): bypass O(S^2) safe_training_sdpa
-                # with Apple10 D=256 force_fused parity (no autograd VJP needed).
+                # with Apple10 D=256 force_fused parity strictly on GPU BF16/FP16 two-regime calls.
                 eff_mask: str | mx.array | None = None if (attn_mask == "causal" and s_len <= 1) else attn_mask
-                if self._use_apple10_force_fused and int(self.head_dim) == 256:
+                dev = mx.default_device()
+                gqa = max(1, self.num_q_heads // max(1, self.num_kv_heads))
+                use_ff = (
+                    self._use_apple10_force_fused
+                    and int(self.head_dim) == 256
+                    and getattr(dev, "type", dev) == mx.DeviceType.gpu
+                    and s_len >= 1
+                    and q.dtype in (mx.bfloat16, mx.float16)
+                    and ((s_len * gqa) <= 32 or s_len >= 128)
+                )
+                if use_ff:
                     attn_out = mx.fast.scaled_dot_product_attention(
                         q, k, v, scale=self.scale, mask=eff_mask, force_fused=True
                     )
@@ -3247,7 +3257,12 @@ class FastQwen3Model(nn.Module):
         Apple10 ``D=256`` ``force_fused`` parity) on FullAttention layers.
         """
         n_layers = len(self.layers)
-        if isinstance(start_layer, bool) or isinstance(end_layer, bool):
+        if (
+            isinstance(start_layer, bool)
+            or isinstance(end_layer, bool)
+            or not isinstance(start_layer, (int, np.integer))
+            or not isinstance(end_layer, (int, np.integer))
+        ):
             raise ValueError("start_layer and end_layer must be integers")
         s_l = int(start_layer)
         e_l = int(end_layer)
@@ -3255,18 +3270,44 @@ class FastQwen3Model(nn.Module):
             raise ValueError(
                 f"Expected 0 <= start_layer ({s_l}) <= end_layer ({e_l}) < num_layers ({n_layers})"
             )
-        if isinstance(k_steps, bool) or int(k_steps) < 1:
+        if isinstance(k_steps, bool) or not isinstance(k_steps, (int, np.integer)) or int(k_steps) < 1:
             raise ValueError(f"k_steps must be an integer >= 1, got {k_steps!r}")
         k_int = int(k_steps)
         if isinstance(beta, bool):
             raise ValueError(f"beta must be a finite float in [0.0, 1.0], got {beta!r}")
-        beta_f = float(beta)
+        try:
+            beta_f = float(beta)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"beta must be a finite float in [0.0, 1.0], got {beta!r}") from exc
         if not math.isfinite(beta_f) or beta_f < 0.0 or beta_f > 1.0:
             raise ValueError(f"beta must be a finite float in [0.0, 1.0], got {beta!r}")
+        if isinstance(keep_from_col, bool) or not isinstance(keep_from_col, (int, np.integer)):
+            raise ValueError(f"keep_from_col must be an integer >= 0, got {keep_from_col!r}")
+        kfc = int(keep_from_col)
+        if kfc < 0:
+            raise ValueError(f"keep_from_col must be >= 0, got {kfc}")
 
         if inputs_embeds is not None:
+            if inputs_embeds.ndim != 3:
+                raise ValueError(
+                    f"Expected 3D inputs_embeds [B, S, D], got shape {tuple(int(d) for d in inputs_embeds.shape)}"
+                )
+            s_len_in = int(inputs_embeds.shape[1])
+            if s_len_in < 1:
+                raise ValueError("input sequence must be non-empty (seq_len >= 1)")
+            if kfc >= s_len_in:
+                raise ValueError(f"Expected 0 <= keep_from_col < seq_len ({s_len_in}), got {kfc}")
             h = inputs_embeds
         elif input_ids is not None:
+            if input_ids.ndim != 2:
+                raise ValueError(
+                    f"Expected 2D input_ids [B, S], got shape {tuple(int(d) for d in input_ids.shape)}"
+                )
+            s_len_in = int(input_ids.shape[1])
+            if s_len_in < 1:
+                raise ValueError("input sequence must be non-empty (seq_len >= 1)")
+            if kfc >= s_len_in:
+                raise ValueError(f"Expected 0 <= keep_from_col < seq_len ({s_len_in}), got {kfc}")
             h = self.embed_tokens(input_ids)
         else:
             raise ValueError("Either input_ids or inputs_embeds must be provided")
@@ -3327,13 +3368,7 @@ class FastQwen3Model(nn.Module):
         finally:
             _GDN_FORCE_NATIVE.reset(gdn_tok)
 
-        kfc = int(keep_from_col)
-        if kfc < 0:
-            raise ValueError(f"keep_from_col must be >= 0, got {kfc}")
         if kfc > 0:
-            s_len = int(h.shape[1])
-            if kfc >= s_len:
-                raise ValueError(f"Expected 0 <= keep_from_col < seq_len ({s_len}), got {kfc}")
             h = h[:, kfc:, :]
         return self.norm(h)
 
