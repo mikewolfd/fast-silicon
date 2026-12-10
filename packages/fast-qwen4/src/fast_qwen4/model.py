@@ -2171,6 +2171,9 @@ def _qsa_cache(
     *,
     indexer_mode="bf16",
     indexer_jensen_beta=None,
+    layer_idx: int = 0,
+    indexer_seed: int | None = None,
+    transient_bf16_prefill: bool = False,
 ):
     return BatchQSAKVCache(
         batch_size,
@@ -2183,6 +2186,9 @@ def _qsa_cache(
         kv_mode=kv_mode,
         indexer_mode=indexer_mode,
         indexer_jensen_beta=indexer_jensen_beta,
+        layer_idx=layer_idx,
+        indexer_seed=indexer_seed,
+        transient_bf16_prefill=transient_bf16_prefill,
     )
 
 
@@ -2507,6 +2513,14 @@ class Qwen4Cache:
     layers: list
     ple_states: dict[int, PLEState]
 
+    def release_prefill_pooled_bf16(self) -> int:
+        """Free transient BF16 `pooled_keys` across all QSA layers after prefill completes."""
+        freed = 0
+        for entry in self.layers:
+            if isinstance(entry, BatchQSAKVCache):
+                freed += entry.release_prefill_pooled_bf16()
+        return freed
+
     def flush_replay_rings(self) -> None:
         """Flush any deferred ReplaySSM rings across all `DeltaSlotCache` layers."""
         for layer_idx, entry in enumerate(self.layers):
@@ -2710,6 +2724,8 @@ class Qwen4LanguageModel(nn.Module):
         kv_mode="bf16",
         indexer_mode="bf16",
         indexer_jensen_beta=None,
+        indexer_seed: int | None = None,
+        indexer_transient_bf16_prefill: bool = False,
     ):
         c = self.config
         dtype = self._activation_dtype()
@@ -2725,8 +2741,11 @@ class Qwen4LanguageModel(nn.Module):
                     kv_mode,
                     indexer_mode=indexer_mode,
                     indexer_jensen_beta=indexer_jensen_beta,
+                    layer_idx=i,
+                    indexer_seed=indexer_seed,
+                    transient_bf16_prefill=indexer_transient_bf16_prefill,
                 )
-                for layer in self.layers
+                for i, layer in enumerate(self.layers)
             ],
             {
                 i: PLEState(
@@ -2751,6 +2770,8 @@ class Qwen4LanguageModel(nn.Module):
         kv_mode="bf16",
         indexer_mode="bf16",
         indexer_jensen_beta=None,
+        indexer_seed: int | None = None,
+        indexer_transient_bf16_prefill: bool = False,
     ) -> Qwen4Cache:
         """Allocate fixed `[b_slots, ...]` GDN, QSA, and PLE banks for continuous rolling decode."""
         c = self.config
@@ -2781,8 +2802,11 @@ class Qwen4LanguageModel(nn.Module):
                     kv_mode,
                     indexer_mode=eff_indexer,
                     indexer_jensen_beta=indexer_jensen_beta if eff_indexer != "bf16" else None,
+                    layer_idx=i,
+                    indexer_seed=indexer_seed if eff_indexer != "bf16" else None,
+                    transient_bf16_prefill=indexer_transient_bf16_prefill,
                 )
-                for layer in self.layers
+                for i, layer in enumerate(self.layers)
             ],
             {
                 i: PLEState(
