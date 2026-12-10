@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -584,3 +585,87 @@ def test_evaluate_legalbench_rankings_and_engine_build_index_subchunk_cpu() -> N
     bge.encode_documents = lambda txts, **_kw: np.vstack([_keyword_vec(t, dim=8) for t in txts])  # type: ignore[method-assign]
     idx_b = bge.build_index(docs, sub_chunk_chars=32, mode="fp32")
     assert idx_b.default_agg == "maxsim" and idx_b.num_windows >= 2
+
+
+def test_genrm_rerank_fusion_choice_e6tn_wiring_and_legacy_fallback_cpu() -> None:
+    """Pure-CPU (zero-MLX) regression proving GenRMRerankFusion choice mode forwards raw dicts to fs-e6tn scorers."""
+    captured_prompts: list[str] = []
+    marker = "E6TN_MID_PASSAGE_MARKER"
+    left_pad = "w" * ((1150 - len(marker)) // 2)
+    right_pad = "w" * (1150 - len(left_pad) - len(marker))
+    long_gold = left_pad + marker + right_pad
+    long_distractor = ("boilerplate clause wording " * 50)[:1150]
+    assert len(long_gold) == 1150 and len(long_distractor) == 1150
+    shared_hdr = "MASTER SERVICES AGREEMENT — SHARED DOCUMENT HEADER"
+
+    def _logit_scorer(prompts, _sys, _suf, option_variants):
+        captured_prompts.extend(prompts)
+        n_opts = len(option_variants)
+        rows = []
+        for p in prompts:
+            if "NOGOLD" in p:
+                rows.append([0.10, 0.15, 0.75])
+            else:
+                blk_b = p.split("[Option B]\n", 1)[1].split("\n[/Option B]", 1)[0]
+                rows.append([0.05, 0.87, 0.08] if marker in blk_b else [0.50, 0.40, 0.10])
+        assert all(len(r) == n_opts for r in rows)
+        return rows
+
+    fusion = GenRMRerankFusion(
+        scorer=GenRMScorer(logit_scorer=_logit_scorer),
+        genrm_mode="choice",
+        choice_dedup_headers=True,
+        abstain_none_tau=0.55,
+        prior_weight=0.0,
+    )
+    cands = [
+        {"id": "c0", "label": "MSA", "header": shared_hdr, "text": long_distractor},
+        {"id": "c1", "label": "MSA", "doc_header": shared_hdr, "definition": long_gold},
+    ]
+    out = fusion.rerank_batch(
+        queries=["Find key clause", "NOGOLD query"],
+        candidate_lists=[cands, cands],
+        limit=2,
+    )
+    assert len(captured_prompts) == 2
+    assert "[Document Headers]\n" in captured_prompts[0]
+    assert captured_prompts[0].count(shared_hdr) == 1
+    assert "[...truncated...]" not in captured_prompts[0]
+    assert marker in captured_prompts[0]
+    assert out[0][0]["id"] == "c1"
+    assert out[0][0]["genrmAbstain"] is False
+    assert out[0][0]["genrmCalibratedNoneProb"] == pytest.approx(0.08, abs=1e-9)
+    assert out[1][0]["genrmAbstain"] is True
+    assert out[1][0]["genrmAbstainReason"] == "high_none_prob"
+    assert out[1][0]["genrmCalibratedNoneProb"] == pytest.approx(0.75, abs=1e-9)
+    assert out[1][0]["rerankDecision"] == "abstain"
+    assert fusion.last_choice_telemetry[0]["used_dict_candidates"] is True
+
+    # Legacy mock without dedup_headers still gets formatted string blocks and max_cand_chars=0.
+    seen_legacy: list[tuple[list[Any], int]] = []
+
+    class _LegacyMock:
+        def rerank_passages_choice(
+            self,
+            queries,
+            candidate_lists,
+            *,
+            include_none=True,
+            two_order=False,
+            batch_size=None,
+            max_cand_chars=800,
+            system_prompt="",
+            verdict_suffix="Answer:",
+            rubric=None,
+        ):
+            _ = (queries, include_none, two_order, batch_size, system_prompt, verdict_suffix, rubric)
+            seen_legacy.append((list(candidate_lists[0]), max_cand_chars))
+            return [SimpleNamespace(scores=[0.20, 0.70], none_prob=0.10, fwd_rev_top1_agree=None)]
+
+    leg_fusion = GenRMRerankFusion(scorer=_LegacyMock(), genrm_mode="choice", prior_weight=0.0)
+    leg_out = leg_fusion.rerank(query="legacy", candidates=cands, limit=2)
+    assert [c["id"] for c in leg_out] == ["c1", "c0"]
+    assert len(seen_legacy) == 1
+    assert all(isinstance(b, str) for b in seen_legacy[0][0])
+    assert seen_legacy[0][1] == 0
+    assert leg_fusion.last_choice_telemetry[0]["used_dict_candidates"] is False
