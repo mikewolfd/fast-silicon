@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 import time
 from typing import Any
 
@@ -204,6 +205,19 @@ def _validate_d8_encoder_mode(val: str) -> str:
             f"Unsupported encoder_mode={val!r}; expected one of {_VALID_L5_D8_ENCODER_MODES}"
         )
     return val
+
+
+def _validate_d8_int_not_bool(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"Expected integer for {name}, got {val!r}")
+    return int(val)
+
+
+def _validate_d8_rht_block_size(val: Any) -> int:
+    b = _validate_d8_int_not_bool(val, "rht_block_size")
+    if b <= 0:
+        raise ValueError(f"Expected positive rht_block_size, got {val!r}")
+    return b
 
 
 _APPLE10_NAX_D8: bool | None = None
@@ -1029,7 +1043,16 @@ def _require_mlx() -> None:
 _METAL_AVAILABLE: bool = bool(mx.metal.is_available()) if _HAS_MLX else False
 
 
+def _cpu_only_env() -> bool:
+    val = os.environ.get("FAST_SILICON_CPU_ONLY")
+    if not val:
+        return False
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
 def _metal_active() -> bool:
+    if _cpu_only_env():
+        return False
     return _METAL_AVAILABLE and (mx.default_device() == mx.gpu)
 
 
@@ -1146,7 +1169,8 @@ def _get_u32_params(*vals: int) -> Any:
     if arr is None:
         arr = mx.array(list(key), dtype=mx.uint32)
         mx.eval(arr)  # guard: allow-eval
-        _PARAMS_CACHE[key] = arr
+        if len(_PARAMS_CACHE) < 512:
+            _PARAMS_CACHE[key] = arr
     return arr
 
 
@@ -1201,28 +1225,6 @@ inline int fill_lut16_i16_strided(float4 xv, float inv_s, threadgroup short* dst
     dst[ 2u * STRIDE] = short(q1);       dst[ 3u * STRIDE] = short(q01);
     dst[ 4u * STRIDE] = short(q2);       dst[ 5u * STRIDE] = short(q0 + q2);
     dst[ 6u * STRIDE] = short(q1 + q2);  dst[ 7u * STRIDE] = short(q01 + q2);
-    dst[ 8u * STRIDE] = short(q3);       dst[ 9u * STRIDE] = short(q0 + q3);
-    dst[10u * STRIDE] = short(q1 + q3);  dst[11u * STRIDE] = short(q01 + q3);
-    dst[12u * STRIDE] = short(q23);      dst[13u * STRIDE] = short(q0 + q23);
-    dst[14u * STRIDE] = short(q1 + q23); dst[15u * STRIDE] = short(q01 + q23);
-    return q01 + q23;
-}}
-
-template <uint STRIDE>
-inline int fill_lut16_i16_strided_half(float4 xv, float inv_s, uint hi, threadgroup short* dst) {{
-    int q0 = int(rint(xv.x * inv_s));
-    int q1 = int(rint(xv.y * inv_s));
-    int q2 = int(rint(xv.z * inv_s));
-    int q01 = q0 + q1;
-    if (hi == 0u) {{
-        dst[0u * STRIDE] = short(0);        dst[1u * STRIDE] = short(q0);
-        dst[2u * STRIDE] = short(q1);       dst[3u * STRIDE] = short(q01);
-        dst[4u * STRIDE] = short(q2);       dst[5u * STRIDE] = short(q0 + q2);
-        dst[6u * STRIDE] = short(q1 + q2);  dst[7u * STRIDE] = short(q01 + q2);
-        return 0;
-    }}
-    int q3 = int(rint(xv.w * inv_s));
-    int q23 = q2 + q3;
     dst[ 8u * STRIDE] = short(q3);       dst[ 9u * STRIDE] = short(q0 + q3);
     dst[10u * STRIDE] = short(q1 + q3);  dst[11u * STRIDE] = short(q01 + q3);
     dst[12u * STRIDE] = short(q23);      dst[13u * STRIDE] = short(q0 + q23);
@@ -1363,10 +1365,10 @@ inline int2 dot_d8_32d_4bpw_lut_int2(
     recover_l5_const(a_msg, m_idx, (w_z0 & 0x7FFFFFFFu), b_mask, z0_mask);
 
     int2 dv_i = (h_bit ? xsum_i : int2(0));
-    dv_i += (dot_mask_lut16_i16_int2(b_mask,  t) << 1);
-    dv_i += (dot_mask_lut16_i16_int2(z0_mask, t) << 2);
-    dv_i += (dot_mask_lut16_i16_int2(w_z1,    t) << 3);
-    dv_i -= (dot_mask_lut16_i16_int2(w_s,     t) << 4);
+    dv_i += dot_mask_lut16_i16_int2(b_mask,  t) * 2;
+    dv_i += dot_mask_lut16_i16_int2(z0_mask, t) * 4;
+    dv_i += dot_mask_lut16_i16_int2(w_z1,    t) * 8;
+    dv_i -= dot_mask_lut16_i16_int2(w_s,     t) * 16;
 
     if (flip4 != 0u) {{
         uint hm   = h_bit ? 0xFFFFFFFFu : 0u;
@@ -1396,7 +1398,7 @@ inline int2 dot_d8_32d_4bpw_lut_int2(
                 dflip += (((w_s >> sh) & lowbit) != 0u) ? qj : -qj;
             }}
         }}
-        dv_i += (dflip << 5);
+        dv_i += dflip * 32;
     }}
     return dv_i;
 }}
@@ -1410,10 +1412,10 @@ inline int3 dot_d8_32d_4bpw_lut_int3(
     recover_l5_const(a_msg, m_idx, (w_z0 & 0x7FFFFFFFu), b_mask, z0_mask);
 
     int3 dv_i = (h_bit ? xsum_i : int3(0));
-    dv_i += (dot_mask_lut16_i16_int3(b_mask,  t) << 1);
-    dv_i += (dot_mask_lut16_i16_int3(z0_mask, t) << 2);
-    dv_i += (dot_mask_lut16_i16_int3(w_z1,    t) << 3);
-    dv_i -= (dot_mask_lut16_i16_int3(w_s,     t) << 4);
+    dv_i += dot_mask_lut16_i16_int3(b_mask,  t) * 2;
+    dv_i += dot_mask_lut16_i16_int3(z0_mask, t) * 4;
+    dv_i += dot_mask_lut16_i16_int3(w_z1,    t) * 8;
+    dv_i -= dot_mask_lut16_i16_int3(w_s,     t) * 16;
 
     if (flip4 != 0u) {{
         uint hm   = h_bit ? 0xFFFFFFFFu : 0u;
@@ -1443,7 +1445,7 @@ inline int3 dot_d8_32d_4bpw_lut_int3(
                 dflip += (((w_s >> sh) & lowbit) != 0u) ? qj : -qj;
             }}
         }}
-        dv_i += (dflip << 5);
+        dv_i += dflip * 32;
     }}
     return dv_i;
 }}
@@ -1457,10 +1459,10 @@ inline int4 dot_d8_32d_4bpw_lut_int4(
     recover_l5_const(a_msg, m_idx, (w_z0 & 0x7FFFFFFFu), b_mask, z0_mask);
 
     int4 dv_i = (h_bit ? xsum_i : int4(0));
-    dv_i += (dot_mask_lut16_i16_int4(b_mask,  t) << 1);
-    dv_i += (dot_mask_lut16_i16_int4(z0_mask, t) << 2);
-    dv_i += (dot_mask_lut16_i16_int4(w_z1,    t) << 3);
-    dv_i -= (dot_mask_lut16_i16_int4(w_s,     t) << 4);
+    dv_i += dot_mask_lut16_i16_int4(b_mask,  t) * 2;
+    dv_i += dot_mask_lut16_i16_int4(z0_mask, t) * 4;
+    dv_i += dot_mask_lut16_i16_int4(w_z1,    t) * 8;
+    dv_i -= dot_mask_lut16_i16_int4(w_s,     t) * 16;
 
     if (flip4 != 0u) {{
         uint hm   = h_bit ? 0xFFFFFFFFu : 0u;
@@ -1490,7 +1492,7 @@ inline int4 dot_d8_32d_4bpw_lut_int4(
                 dflip += (((w_s >> sh) & lowbit) != 0u) ? qj : -qj;
             }}
         }}
-        dv_i += (dflip << 5);
+        dv_i += dflip * 32;
     }}
     return dv_i;
 }}
@@ -1504,9 +1506,9 @@ inline int2 dot_d8_32d_3bpw_lut_int2(
     recover_l5_const(a_msg, m_idx, (w_z0 & 0x7FFFFFFFu), b_mask, z0_mask);
 
     int2 dv_i = (h_bit ? xsum_i : int2(0));
-    dv_i += (dot_mask_lut16_i16_int2(b_mask,  t) << 1);
-    dv_i += (dot_mask_lut16_i16_int2(z0_mask, t) << 2);
-    dv_i -= (dot_mask_lut16_i16_int2(w_s,     t) << 3);
+    dv_i += dot_mask_lut16_i16_int2(b_mask,  t) * 2;
+    dv_i += dot_mask_lut16_i16_int2(z0_mask, t) * 4;
+    dv_i -= dot_mask_lut16_i16_int2(w_s,     t) * 8;
 
     if (flip4 != 0u) {{
         uint hm = h_bit ? 0xFFFFFFFFu : 0u;
@@ -1532,7 +1534,7 @@ inline int2 dot_d8_32d_3bpw_lut_int2(
                 dflip += (((w_s >> sh) & lowbit) != 0u) ? qj : -qj;
             }}
         }}
-        dv_i += (dflip << 4);
+        dv_i += dflip * 16;
     }}
     return dv_i;
 }}
@@ -1546,9 +1548,9 @@ inline int3 dot_d8_32d_3bpw_lut_int3(
     recover_l5_const(a_msg, m_idx, (w_z0 & 0x7FFFFFFFu), b_mask, z0_mask);
 
     int3 dv_i = (h_bit ? xsum_i : int3(0));
-    dv_i += (dot_mask_lut16_i16_int3(b_mask,  t) << 1);
-    dv_i += (dot_mask_lut16_i16_int3(z0_mask, t) << 2);
-    dv_i -= (dot_mask_lut16_i16_int3(w_s,     t) << 3);
+    dv_i += dot_mask_lut16_i16_int3(b_mask,  t) * 2;
+    dv_i += dot_mask_lut16_i16_int3(z0_mask, t) * 4;
+    dv_i -= dot_mask_lut16_i16_int3(w_s,     t) * 8;
 
     if (flip4 != 0u) {{
         uint hm = h_bit ? 0xFFFFFFFFu : 0u;
@@ -1574,7 +1576,7 @@ inline int3 dot_d8_32d_3bpw_lut_int3(
                 dflip += (((w_s >> sh) & lowbit) != 0u) ? qj : -qj;
             }}
         }}
-        dv_i += (dflip << 4);
+        dv_i += dflip * 16;
     }}
     return dv_i;
 }}
@@ -1588,9 +1590,9 @@ inline int4 dot_d8_32d_3bpw_lut_int4(
     recover_l5_const(a_msg, m_idx, (w_z0 & 0x7FFFFFFFu), b_mask, z0_mask);
 
     int4 dv_i = (h_bit ? xsum_i : int4(0));
-    dv_i += (dot_mask_lut16_i16_int4(b_mask,  t) << 1);
-    dv_i += (dot_mask_lut16_i16_int4(z0_mask, t) << 2);
-    dv_i -= (dot_mask_lut16_i16_int4(w_s,     t) << 3);
+    dv_i += dot_mask_lut16_i16_int4(b_mask,  t) * 2;
+    dv_i += dot_mask_lut16_i16_int4(z0_mask, t) * 4;
+    dv_i -= dot_mask_lut16_i16_int4(w_s,     t) * 8;
 
     if (flip4 != 0u) {{
         uint hm = h_bit ? 0xFFFFFFFFu : 0u;
@@ -1616,7 +1618,7 @@ inline int4 dot_d8_32d_3bpw_lut_int4(
                 dflip += (((w_s >> sh) & lowbit) != 0u) ? qj : -qj;
             }}
         }}
-        dv_i += (dflip << 4);
+        dv_i += dflip * 16;
     }}
     return dv_i;
 }}
@@ -2716,6 +2718,10 @@ def fwht128_mlx(x: Any) -> Any:
         raise ValueError(f"fwht128_mlx requires last dim divisible by 128, got {k_dim}")
     if k_dim == 0 or x.size == 0:
         return x
+    if not _metal_active():
+        x_f32 = x.astype(mx.float32)  # guard: allow-fp32
+        mx.eval(x_f32)  # guard: allow-eval
+        return mx.array(fwht128_np(np.asarray(x_f32, dtype=np.float32)), dtype=mx.float32).astype(x.dtype)  # guard: allow-fp32
     y64 = fwht64_metal(x)
     y_pair = y64.reshape(*orig_shape[:-1], k_dim // 128, 2, 64)
     scale = mx.array(1.0 / math.sqrt(2.0), dtype=y64.dtype)
@@ -2775,7 +2781,7 @@ def l5_d8_qmm(
 
     out_prefix = tuple(int(d) for d in x_rot.shape[:-1])
     m_rows = int(math.prod(out_prefix)) if out_prefix else 1
-    if m_rows == 0:
+    if m_rows == 0 or n_dim == 0:
         return mx.zeros((*out_prefix, n_dim), dtype=x_rot.dtype)
 
     x_2d = x_rot if x_rot.ndim == 2 else x_rot.reshape(m_rows, k_dim)
@@ -3299,9 +3305,6 @@ _D8_ENC_B2_4X2_BODY = r"""
                                     }
                                 }
                             }
-                        }
-                        if (h == 0u && l1 == 0u && l2 == 0u) {
-                            shared_best = simd_min(best_err);
                         }
                     }
                 }
@@ -3858,7 +3861,7 @@ def _build_l5_d8_enc_source(
             ratios[0] = 1.0f;
             for (uint j = 1u; j < 4u; ++j) {{
                 float log2_r = metal::log2(max(g_s4[j], 1e-30f) / s0_ref);
-                int q_s = clamp(int(metal::rint(log2_r * step_inv)), -8, 7);
+                int q_s = int(clamp(metal::rint(log2_r * step_inv), -8.0f, 7.0f));
                 q_u[j] = uint(q_s & 15);
                 ratios[j] = SUBGAIN4_LUT[lut_base | q_u[j]];
             }}
@@ -4086,6 +4089,9 @@ def quantize_l5_d8_g128_metal(
     in_tf = _validate_d8_input_transform(input_transform)
     enc_mode = _validate_d8_encoder_mode(encoder_mode)
     eff_sched = _normalize_d8_schedule(schedule, b_val)
+    rht_blk = _validate_d8_rht_block_size(rht_block_size)
+    rht_s = _validate_d8_int_not_bool(rht_seed, "rht_seed")
+    chunk_r = _validate_d8_int_not_bool(chunk_rows, "chunk_rows")
 
     w_mx = w if isinstance(w, mx.array) else mx.array(w)
     if w_mx.ndim != 2:
@@ -4095,8 +4101,8 @@ def quantize_l5_d8_g128_metal(
         raise ValueError(
             f"K={k_dim} must be >= 128 and divisible by 128 for {l5_d8_codec_for_bpw(b_val)}"
         )
-    if in_tf == "rht4096" and k_dim % int(rht_block_size) != 0:
-        raise ValueError(f"K={k_dim} must be divisible by rht_block_size={rht_block_size}")
+    if in_tf == "rht4096" and k_dim % rht_blk != 0:
+        raise ValueError(f"K={k_dim} must be divisible by rht_block_size={rht_blk}")
 
     wpg = L5_D8_WORDS_PER_G128[b_val]
     out_words = (k_dim // L5_D8_GROUP_SIZE) * wpg
@@ -4121,8 +4127,8 @@ def quantize_l5_d8_g128_metal(
         if in_tf == "rht4096" and eff_sb is None:
             from .l5_metal import make_rht_sign_bits
 
-            eff_sb = make_rht_sign_bits(rht_block_size, seed=rht_seed)
-        if chunk_rows <= 0 or chunk_rows >= n_rows:
+            eff_sb = make_rht_sign_bits(rht_blk, seed=rht_s)
+        if chunk_r <= 0 or chunk_r >= n_rows:
             fused_mx, sig_v, err_v, wrap_s, coarse_s, g_tot = _quantize_l5_d8_gpu_chunk(
                 w_mx,
                 bpw=b_val,
@@ -4130,8 +4136,8 @@ def quantize_l5_d8_g128_metal(
                 encoder_mode=enc_mode,
                 enable_coarse_bit=enable_coarse_bit,
                 rht_sign_bits=eff_sb,
-                rht_seed=rht_seed,
-                rht_block_size=rht_block_size,
+                rht_seed=rht_s,
+                rht_block_size=rht_blk,
                 schedule=eff_sched,
                 return_stats=return_stats,
             )
@@ -4142,8 +4148,8 @@ def quantize_l5_d8_g128_metal(
             wrap_s = 0.0
             coarse_s = 0.0
             g_tot = 0
-            for r0 in range(0, n_rows, chunk_rows):
-                r1 = min(n_rows, r0 + chunk_rows)
+            for r0 in range(0, n_rows, chunk_r):
+                r1 = min(n_rows, r0 + chunk_r)
                 f_p, s_p, e_p, w_p, c_p, g_p = _quantize_l5_d8_gpu_chunk(
                     w_mx[r0:r1],
                     bpw=b_val,
@@ -4151,8 +4157,8 @@ def quantize_l5_d8_g128_metal(
                     encoder_mode=enc_mode,
                     enable_coarse_bit=enable_coarse_bit,
                     rht_sign_bits=eff_sb,
-                    rht_seed=rht_seed,
-                    rht_block_size=rht_block_size,
+                    rht_seed=rht_s,
+                    rht_block_size=rht_blk,
                     schedule=eff_sched,
                     return_stats=return_stats,
                 )
@@ -4179,20 +4185,20 @@ def quantize_l5_d8_g128_metal(
             quant_sec=t1 - t0,
         )
 
-    # Pure-CPU fallback via quantize_l5_d8_g128_np
+    # Pure-CPU fallback via quantize_l5_d8_g128_np (never touches Metal under FAST_SILICON_CPU_ONLY=1)
     if in_tf == "rht4096":
-        from .l5_metal import make_rht_sign_bits, rht4096_metal
+        from .l5_metal import _rht_cpu, make_rht_sign_bits
 
         eff_sb = (
-            make_rht_sign_bits(rht_block_size, seed=rht_seed)
+            make_rht_sign_bits(rht_blk, seed=rht_s)
             if rht_sign_bits is None
             else rht_sign_bits
         )
-        w_rot = rht4096_metal(
+        w_rot = _rht_cpu(
             w_mx,
-            sign_bits=eff_sb,
-            seed=rht_seed,
-            block_size=rht_block_size,
+            eff_sb,
+            block_size=rht_blk,
+            inverse=False,
             out_dtype=mx.float32,  # guard: allow-fp32
         )
         mx.eval(w_rot)  # guard: allow-eval
@@ -4306,9 +4312,12 @@ class L5D8Linear(_NNModuleBase):
         b_val = _validate_bpw(bpw)
         in_tf = _validate_d8_input_transform(input_transform)
         eff_backend = _validate_d8_backend(backend)
+        rht_blk = _validate_d8_rht_block_size(rht_block_size)
+        rht_s = _validate_d8_int_not_bool(rht_seed, "rht_seed")
+        tmin = _validate_d8_int_not_bool(tiled_min_tokens, "tiled_min_tokens")
         n_dim, k_dim = _infer_l5_d8_fused_shape(fused, b_val)
-        if in_tf == "rht4096" and k_dim % int(rht_block_size) != 0:
-            raise ValueError(f"in_features={k_dim} must be divisible by rht_block_size={rht_block_size}")
+        if in_tf == "rht4096" and k_dim % rht_blk != 0:
+            raise ValueError(f"in_features={k_dim} must be divisible by rht_block_size={rht_blk}")
 
         self.fused = fused
         self.bias = bias
@@ -4316,7 +4325,7 @@ class L5D8Linear(_NNModuleBase):
             if rht_sign_bits is None:
                 from .l5_metal import make_rht_sign_bits
 
-                self.rht_sign_bits = make_rht_sign_bits(rht_block_size, seed=rht_seed)
+                self.rht_sign_bits = make_rht_sign_bits(rht_blk, seed=rht_s)
             else:
                 self.rht_sign_bits = rht_sign_bits
         else:
@@ -4330,10 +4339,10 @@ class L5D8Linear(_NNModuleBase):
         self.dual_grid = False
         self.enable_coarse_bit = bool(enable_coarse_bit)
         self.input_transform = in_tf
-        self.rht_seed = int(rht_seed)
-        self.rht_block_size = int(rht_block_size)
+        self.rht_seed = rht_s
+        self.rht_block_size = rht_blk
         self.backend = eff_backend
-        self.tiled_min_tokens = int(tiled_min_tokens)
+        self.tiled_min_tokens = tmin
         self.out_features = n_dim
         self.in_features = k_dim
         self.spec = {
@@ -4350,12 +4359,26 @@ class L5D8Linear(_NNModuleBase):
 
     def transform_input(self, x: Any) -> Any:
         if self.input_transform == "fwht64":
+            if not _metal_active():
+                x_f32 = x.astype(mx.float32)  # guard: allow-fp32
+                mx.eval(x_f32)  # guard: allow-eval
+                return mx.array(fwht64_np(np.asarray(x_f32, dtype=np.float32)), dtype=mx.float32).astype(x.dtype)  # guard: allow-fp32
             from .e8_lattice import fwht64_metal
 
             return fwht64_metal(x)
         if self.input_transform == "fwht128":
             return fwht128_mlx(x)
         if self.input_transform == "rht4096":
+            if not _metal_active():
+                from .l5_metal import _rht_cpu
+
+                return _rht_cpu(
+                    x,
+                    self.rht_sign_bits,
+                    block_size=self.rht_block_size,
+                    inverse=False,
+                    out_dtype=x.dtype,
+                )
             from .l5_metal import rht4096_metal
 
             return rht4096_metal(
@@ -4401,12 +4424,15 @@ class L5D8Linear(_NNModuleBase):
         _require_mlx()
         b_val = _validate_bpw(bpw)
         in_tf = _validate_d8_input_transform(input_transform)
+        rht_blk = _validate_d8_rht_block_size(rht_block_size)
+        rht_s = _validate_d8_int_not_bool(rht_seed, "rht_seed")
+        tmin = _validate_d8_int_not_bool(tiled_min_tokens, "tiled_min_tokens")
         w, bias = _extract_linear_weight_and_bias(linear)
         eff_sb = rht_sign_bits
         if in_tf == "rht4096" and eff_sb is None:
             from .l5_metal import make_rht_sign_bits
 
-            eff_sb = make_rht_sign_bits(rht_block_size, seed=rht_seed)
+            eff_sb = make_rht_sign_bits(rht_blk, seed=rht_s)
         fused = quantize_l5_d8_layer_weights(
             w,
             bpw=b_val,
@@ -4414,8 +4440,8 @@ class L5D8Linear(_NNModuleBase):
             encoder_mode=encoder_mode,
             enable_coarse_bit=enable_coarse_bit,
             rht_sign_bits=eff_sb,
-            rht_seed=rht_seed,
-            rht_block_size=rht_block_size,
+            rht_seed=rht_s,
+            rht_block_size=rht_blk,
             schedule=schedule,
             return_stats=False,
         )
@@ -4426,10 +4452,10 @@ class L5D8Linear(_NNModuleBase):
             input_transform=in_tf,
             enable_coarse_bit=enable_coarse_bit,
             rht_sign_bits=eff_sb,
-            rht_seed=rht_seed,
-            rht_block_size=rht_block_size,
+            rht_seed=rht_s,
+            rht_block_size=rht_blk,
             backend=backend,
-            tiled_min_tokens=tiled_min_tokens,
+            tiled_min_tokens=tmin,
         )
 
 

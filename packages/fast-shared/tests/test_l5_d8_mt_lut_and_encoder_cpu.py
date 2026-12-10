@@ -32,6 +32,7 @@ from fast_shared.l5_d8 import (
     L5_BOX_CODEC_G64,
     L5_D8_CODEC_3BPW,
     L5_D8_CODEC_4BPW,
+    L5D8Linear,
     dequantize_l5_d8_g128_np,
     l5_d8_qmm,
     quantize_l5_d8_g128_metal,
@@ -95,8 +96,9 @@ def test_l5_d8_encoder_msl_guards_and_zero_const_device(
     assert "d8_minkowski_gauge_simd" in hdr and "d8_minkowski_gauge_simd" in src
     assert "SUBGAIN4_LUT[32]" in hdr
     assert "c_mask_to_rm_msg" in hdr and "c_mask_to_rm_msg" in src
-    # Unbounded L_5 CVP (never box-clamped like l5_box_g64)
-    assert "clamp(metal::rint" not in src
+    # Unbounded L_5 CVP (never box-clamped like l5_box_g64; float clamp only on sub-gain log2 ratio)
+    assert "clamp(metal::rint(u" not in src
+    assert "int(clamp(metal::rint(log2_r * step_inv), -8.0f, 7.0f))" in src
     assert "(size_t)g * 128u" in src
     assert f"(size_t)g * {d8.L5_D8_WORDS_PER_G128[bpw]}u" in src
     assert "(size_t)g * 4u" in src
@@ -157,6 +159,98 @@ def test_quantize_l5_d8_g128_metal_cpu_fallback_and_validation(
         quantize_l5_d8_g128_metal(w_mx, bpw=bpw, schedule=((-1.0, 0.9),))
     with pytest.raises(ValueError, match="bpw"):
         quantize_l5_d8_g128_metal(w_mx, bpw=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="chunk_rows"):
+        quantize_l5_d8_g128_metal(w_mx, bpw=bpw, chunk_rows=True)  # type: ignore[arg-type]
+    for bad_rht in (0, -128, True):
+        with pytest.raises(ValueError, match="rht_block_size"):
+            quantize_l5_d8_g128_metal(w_mx, bpw=bpw, input_transform="rht4096", rht_block_size=bad_rht)  # type: ignore[arg-type]
+
+
+def test_l5_d8_cpu_only_env_and_rht_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FAST_SILICON_CPU_ONLY=1 must force _metal_active()==False and avoid Metal even on GPU device."""
+    monkeypatch.setenv("FAST_SILICON_CPU_ONLY", "1")
+    monkeypatch.setattr(d8, "_METAL_AVAILABLE", True)
+    monkeypatch.setattr(d8.mx, "default_device", lambda: d8.mx.gpu)
+    assert d8._cpu_only_env() is True
+    assert d8._metal_active() is False
+
+    def _forbid(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Metal path must not be invoked when FAST_SILICON_CPU_ONLY=1")
+
+    monkeypatch.setattr(d8, "_quantize_l5_d8_gpu_chunk", _forbid)
+    monkeypatch.setattr(d8, "_run_l5_d8_mt_lut", _forbid)
+    monkeypatch.setattr(d8, "_get_l5_d8_lut_qmv_kernel", _forbid)
+    monkeypatch.setattr(d8, "_get_l5_d8_mma_kernel", _forbid)
+    import fast_shared.l5_metal as l5_metal
+
+    monkeypatch.setattr(l5_metal, "rht4096_metal", _forbid)
+
+    rng = np.random.default_rng(20261218)
+    w_mx = mx.array((rng.standard_normal((4, 256)) * 0.05).astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
+    fused, st = quantize_l5_d8_layer_weights(
+        w_mx,
+        bpw=4,
+        input_transform="rht4096",
+        rht_block_size=128,
+        return_stats=True,
+    )
+    mx.eval(fused)  # guard: allow-eval
+    assert fused.shape == (4, 32)
+    assert st.sqnr_db > 18.0
+
+    x_mx = mx.array((rng.standard_normal((3, 256)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
+    y_cpu = l5_d8_qmm(x_mx, fused, bpw=4)
+    mx.eval(y_cpu)  # guard: allow-eval
+    assert y_cpu.shape == (3, 4)
+
+    # Also verify L5D8Linear with rht4096 + fwht128 never touches Metal under FAST_SILICON_CPU_ONLY=1
+    lin = L5D8Linear(fused, bpw=4, input_transform="rht4096", rht_block_size=128)
+    y_lin = lin(x_mx)
+    mx.eval(y_lin)  # guard: allow-eval
+    assert y_lin.shape == (3, 4)
+
+
+def test_l5_d8_qmm_empty_n_dim_zero_no_metal_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty N==0 weights must return empty output without dispatching grid=(0, ...) to Metal."""
+    monkeypatch.setattr(d8, "_metal_active", lambda: True)
+
+    def _forbid(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Kernel must not be dispatched when N == 0")
+
+    monkeypatch.setattr(d8, "_run_l5_d8_mt_lut", _forbid)
+    monkeypatch.setattr(d8, "_get_l5_d8_lut_qmv_kernel", _forbid)
+    monkeypatch.setattr(d8, "_get_l5_d8_f32_qmv_kernel", _forbid)
+    monkeypatch.setattr(d8, "_get_l5_d8_mma_kernel", _forbid)
+
+    for bpw in (3, 4):
+        wpg = d8.L5_D8_WORDS_PER_G128[bpw]
+        f_empty = mx.zeros((0, wpg), dtype=mx.uint32)
+        for x_shape in ((128,), (1, 128), (3, 128), (2, 4, 128)):
+            for dt in (mx.bfloat16, mx.float16, mx.float32):
+                x = mx.zeros(x_shape, dtype=dt)
+                y = l5_d8_qmm(x, f_empty, bpw=bpw)
+                assert y.shape == (*x_shape[:-1], 0)
+                assert y.dtype == dt
+
+
+def test_l5_d8_linear_validation_and_params_cache_cap() -> None:
+    fused = mx.zeros((4, 16), dtype=mx.uint32)
+    with pytest.raises(ValueError, match="tiled_min_tokens"):
+        L5D8Linear(fused, bpw=4, tiled_min_tokens=True)  # type: ignore[arg-type]
+    for bad_rht in (0, -64, True):
+        with pytest.raises(ValueError, match="rht_block_size"):
+            L5D8Linear(fused, bpw=4, input_transform="rht4096", rht_block_size=bad_rht)  # type: ignore[arg-type]
+
+    # Verify _PARAMS_CACHE is bounded at 512 entries
+    saved = dict(d8._PARAMS_CACHE)
+    try:
+        d8._PARAMS_CACHE.clear()
+        for idx in range(530):
+            _ = d8._get_u32_params(idx, 128, 1)
+        assert len(d8._PARAMS_CACHE) == 512
+    finally:
+        d8._PARAMS_CACHE.clear()
+        d8._PARAMS_CACHE.update(saved)
 
 
 def test_quantize_l5_d8_g128_metal_gpu_chunking_mocked(
@@ -313,8 +407,21 @@ def test_l5_d8_mt_lut_and_m1_lut_msl_safety_guards(bpw: int, bm: int) -> None:
     hdr = d8._build_lut_qmv_header()
     assert "inline uint d8_is_nan4(float4 xv)" in hdr
     assert "fill_lut16_i16_strided" in hdr
-    assert "fill_lut16_i16_strided_half" in hdr
+    assert "fill_lut16_i16_strided_half" not in hdr
     assert f"dot_d8_32d_{bpw}bpw_lut_int{bm}" in hdr
+    # No signed negative left-shift UB in MT-LUT int{2,3,4} dot helpers
+    assert "dot_mask_lut16_i16_int2(b_mask,  t) * 2" in hdr
+    assert "dot_mask_lut16_i16_int4(w_s,     t) * 16" in hdr
+    assert "dflip * 32" in hdr
+    assert "dflip * 16" in hdr
+    assert "(dflip << " not in hdr
+
+    # Encoder MSL hardening: float clamp before int cast & no divergent simd_min
+    enc_src, _ = d8._build_l5_d8_enc_source(
+        bpw=bpw, encoder_mode="fast", fwht_mode="fwht64", enable_coarse_bit=True
+    )
+    assert "int(clamp(metal::rint(log2_r * step_inv), -8.0f, 7.0f))" in enc_src
+    assert "h == 0u && l1 == 0u && l2 == 0u" not in enc_src
 
     # M=1 LUT QMV also carries bitwise NaN + 1e-34f + m_fin guards
     m1_py_src = inspect.getsource(d8._get_l5_d8_lut_qmv_kernel)
@@ -450,6 +557,83 @@ def test_all_three_clis_l5_codec_parser_and_pack_lattice_dispatch(
         assert recorded[0][1]["input_transform"] == "fwht128"
 
 
+def test_save_and_install_moe_l5_d8_fwht128_fallback_roundtrip(tmp_path: Path) -> None:
+    """Unmocked MoE save_l5_model_dir + reload with l5_d8_g128_3bpw + fwht128 downgrades experts to fwht64."""
+    import mlx.nn as nn
+    from fast_shared.l5_io import install_l5_adapters_from_dir, save_l5_model_dir
+    from fast_shared.l5_metal import FastL5SwitchGLUAdapter
+
+    class _ToyDenseLayer(nn.Module):
+        def __init__(self, h: int, rng: np.random.Generator) -> None:
+            super().__init__()
+            self.mlp = nn.Module()
+            for nm in ("gate_proj", "up_proj", "down_proj"):
+                lin = nn.Linear(h, h, bias=False)
+                lin.weight = mx.array(rng.standard_normal((h, h)) * 0.05, dtype=mx.bfloat16)
+                setattr(self.mlp, nm, lin)
+
+    class _ToySwitchProj:
+        def __init__(self, w: mx.array) -> None:
+            self.weight = w
+
+    class _ToySwitchGLU:
+        def __init__(self, e: int, h: int, i_d: int, rng: np.random.Generator) -> None:
+            self.gate_up_proj = _ToySwitchProj(
+                mx.array(rng.standard_normal((e, 2 * i_d, h)) * 0.05, dtype=mx.bfloat16)
+            )
+            self.down_proj = _ToySwitchProj(
+                mx.array(rng.standard_normal((e, h, i_d)) * 0.05, dtype=mx.bfloat16)
+            )
+
+    class _ToyMoeLayer(nn.Module):
+        def __init__(self, e: int, h: int, i_d: int, rng: np.random.Generator) -> None:
+            super().__init__()
+            self.mlp = nn.Module()
+            self.mlp.switch_mlp = _ToySwitchGLU(e, h, i_d, rng)
+
+    class _ToyModel(nn.Module):
+        def __init__(self, seed: int) -> None:
+            super().__init__()
+            rng = np.random.default_rng(seed)
+            self.layers = [_ToyDenseLayer(128, rng), _ToyMoeLayer(2, 128, 128, rng)]
+
+    m_src = _ToyModel(4242)
+    m_dst = _ToyModel(4242)
+    out_dir = tmp_path / "moe_d8_3bpw_fwht128"
+    man = save_l5_model_dir(
+        m_src,
+        out_dir,
+        codec="l5_d8_g128_3bpw",
+        input_transform="fwht128",
+        alpha_grid=(3.50,),
+        in_place=True,
+    )
+    assert man.codec == "l5_d8_g128_3bpw"
+    assert man.input_transform == "fwht128"
+    assert man.kind == "mixed"
+    assert isinstance(m_src.layers[0].mlp.down_proj, L5D8Linear)
+    assert m_src.layers[0].mlp.down_proj.input_transform == "fwht128"
+    assert isinstance(m_src.layers[1].mlp.switch_mlp, FastL5SwitchGLUAdapter)
+    assert m_src.layers[1].mlp.switch_mlp.gate_up_proj.input_transform == "fwht64"
+    assert m_src.layers[1].mlp.switch_mlp.down_proj.input_transform == "fwht64"
+    assert man.projection_specs["layers.1.mlp.switch_mlp.gate_up_proj"]["codec"] == "l5_box_g64"
+    assert man.projection_specs["layers.1.mlp.switch_mlp.gate_up_proj"]["input_transform"] == "fwht64"
+
+    installed = install_l5_adapters_from_dir(m_dst, out_dir, backend="simdgroup")
+    assert installed == [0, 1]
+    assert isinstance(m_dst.layers[0].mlp.down_proj, L5D8Linear)
+    assert m_dst.layers[0].mlp.down_proj.input_transform == "fwht128"
+    assert isinstance(m_dst.layers[1].mlp.switch_mlp, FastL5SwitchGLUAdapter)
+    assert m_dst.layers[1].mlp.switch_mlp.gate_up_proj.input_transform == "fwht64"
+    assert m_dst.layers[1].mlp.switch_mlp.down_proj.input_transform == "fwht64"
+
+    x = mx.array(np.random.default_rng(77).standard_normal((2, 128)) * 0.2, dtype=mx.bfloat16)
+    y_src = m_src.layers[0].mlp.down_proj(x)
+    y_dst = m_dst.layers[0].mlp.down_proj(x)
+    mx.eval(y_src, y_dst)  # guard: allow-eval
+    assert np.array_equal(np.asarray(y_src.view(mx.uint16)), np.asarray(y_dst.view(mx.uint16)))
+
+
 def test_l5_d8_and_gemma4_packager_zero_mlx_import_regression() -> None:
     """Verify neither `fast_shared.l5_d8` CPU codec nor `fast_gemma4.packager` eagerly imports MLX."""
     code = (
@@ -458,7 +642,9 @@ def test_l5_d8_and_gemma4_packager_zero_mlx_import_regression() -> None:
         "sys.modules['mlx.core'] = None\n"
         "sys.modules['mlx.nn'] = None\n"
         "import fast_shared.l5_d8 as d8\n"
+        "import fast_gemma4.packager as g4_pkg\n"
         "assert d8.DEFAULT_L5_D8_TILED_MIN_TOKENS == 5\n"
+        "assert hasattr(g4_pkg, '__file__')\n"
         "assert 'mlx.core' not in sys.modules or sys.modules['mlx.core'] is None\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
@@ -496,7 +682,7 @@ def test_l5_d8_gpu_encoder_mt_lut_and_edge_cases() -> None:
                 w_deq = dequantize_l5_d8_g128_np(np.asarray(f_gpu), bpw=bpw).astype(np.float64)
                 for dt in (mx.bfloat16, mx.float16):
                     tol = 2e-2 if dt == mx.bfloat16 else 2e-3
-                    for m_r in (1, 2, 3, 4):
+                    for m_r in (1, 2, 3, 4, 6):
                         x_mx = mx.array((rng.standard_normal((m_r, k_d)) * 0.2).astype(np.float32), dtype=dt)
                         mx.eval(x_mx)  # guard: allow-eval
                         y_ref = np.asarray(
@@ -505,11 +691,44 @@ def test_l5_d8_gpu_encoder_mt_lut_and_edge_cases() -> None:
                                 dtype=dt,
                             ).astype(mx.float32)  # guard: allow-fp32
                         )
-                        y_gpu = l5_d8_qmm(x_mx, f_gpu, bpw=bpw)
+                        # M=6 with tiled_min_tokens=8 exercises tiled bm=4 MT-LUT (m_tgs=2)
+                        tmin = 8 if m_r == 6 else d8.DEFAULT_L5_D8_TILED_MIN_TOKENS
+                        y_gpu = l5_d8_qmm(x_mx, f_gpu, bpw=bpw, tiled_min_tokens=tmin)
                         mx.eval(y_gpu)  # guard: allow-eval
                         y_np = np.asarray(y_gpu.astype(mx.float32))  # guard: allow-fp32
                         assert int(np.sum(~np.isfinite(y_np))) == 0
                         assert float(np.max(np.abs(y_np - y_ref))) <= tol
+
+            # Encoder exact mode, fwht128, rht4096, and enable_coarse_bit=False on live GPU
+            w_ex_np = (rng.standard_normal((16, 256)) * 0.05).astype(np.float32)
+            w_ex_mx = mx.array(w_ex_np, dtype=mx.float32)  # guard: allow-fp32
+            for in_tf, emode, coarse, fw_blk in (
+                ("fwht64", "exact", True, 64),
+                ("fwht128", "fast", True, 128),
+                ("none", "fast", False, 0),
+            ):
+                fg = quantize_l5_d8_g128_metal(
+                    w_ex_mx, bpw=bpw, input_transform=in_tf, encoder_mode=emode, enable_coarse_bit=coarse
+                )
+                mx.eval(fg)  # guard: allow-eval
+                fc = quantize_l5_d8_g128_np(
+                    w_ex_np, bpw=bpw, fwht_block=fw_blk, mode=emode, enable_coarse_bit=coarse
+                )
+                sq_g = _sqnr_db(w_ex_np, dequantize_l5_d8_g128_np(np.asarray(fg), bpw=bpw, fwht_block=fw_blk))
+                sq_c = _sqnr_db(w_ex_np, dequantize_l5_d8_g128_np(fc, bpw=bpw, fwht_block=fw_blk))
+                assert abs(sq_g - sq_c) <= 0.01
+
+            f_rht, st_rht = quantize_l5_d8_g128_metal(
+                w_ex_mx, bpw=bpw, input_transform="rht4096", rht_block_size=128, return_stats=True
+            )
+            mx.eval(f_rht)  # guard: allow-eval
+            assert st_rht.sqnr_db > (14.0 if bpw == 3 else 20.0)
+
+            # Empty N == 0 weights on live GPU must return empty output without Metal error
+            f_zero_n = mx.zeros((0, d8.L5_D8_WORDS_PER_G128[bpw]), dtype=mx.uint32)
+            y_zero_n = l5_d8_qmm(mx.zeros((3, 128), dtype=mx.bfloat16), f_zero_n, bpw=bpw)
+            mx.eval(y_zero_n)  # guard: allow-eval
+            assert y_zero_n.shape == (3, 0)
 
             # Tiny normal BF16 (2^-120), NaN isolation, and +-Inf isolation
             f_edge = quantize_l5_d8_g128_metal(
