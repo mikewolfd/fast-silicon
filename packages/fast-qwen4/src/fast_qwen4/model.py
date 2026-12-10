@@ -356,6 +356,10 @@ def _validate_qsa_attach_shared_prefix(entry: BatchQSAKVCache, snapshot: Any) ->
         raise ValueError("Shared prefix snapshot format does not match target BatchQSAKVCache")
     if any(o > p for o, p in zip(entry.offsets, entry.left_padding)):
         raise ValueError("Cannot attach shared prefix after local suffix tokens were appended")
+    if entry._drop_pooled_bf16 and int(entry.pooled_keys.shape[1]) == 0:
+        raise ValueError(
+            "Cannot attach shared prefix onto a 32B QSA cache without materialized BF16 pooled_keys"
+        )
     if not isinstance(snapshot.positions, mx.array) or snapshot.positions.ndim < 2:
         raise ValueError("Shared prefix snapshot positions layout mismatch")
     if not isinstance(snapshot.pooled_keys, mx.array) or snapshot.pooled_keys.ndim < 2:

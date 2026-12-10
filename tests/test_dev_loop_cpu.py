@@ -607,7 +607,7 @@ def test_fast_qwen3_first_token_logits_all_three_head_modes_cpu() -> None:
         )
         eng._resolve_kv_i8 = lambda bs, kv_alloc: False  # type: ignore[assignment]
         eng._prefill_tail_chunked = (  # type: ignore[assignment]
-            lambda cache, ids, keep_tail_hidden=1: mx.array(h_vecs[ids[0] - 10]).reshape(1, 1, hidden_dim)
+            lambda cache, ids, keep_tail_hidden=1, **_kw: mx.array(h_vecs[ids[0] - 10]).reshape(1, 1, hidden_dim)
         )
         return eng
 

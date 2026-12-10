@@ -40,6 +40,7 @@ import struct
 import sys
 import tempfile
 import threading
+import types
 from typing import Any, Literal
 
 
@@ -1482,21 +1483,25 @@ class _CapturedKernelStub:
 
 def _has_cache_clear(obj: Any) -> bool:
     """Return True if ``obj`` has a real ``cache_clear`` method without invoking ``__getattr__`` hooks."""
-    cls_attr = getattr(type(obj), "cache_clear", None)
-    if callable(cls_attr):
-        return True
+    obj_t = type(obj)
+    if issubclass(obj_t, types.ModuleType):
+        return False
     try:
+        cls_attr = getattr(obj_t, "cache_clear", None)
+        if callable(cls_attr):
+            return True
         inst_dict = object.__getattribute__(obj, "__dict__")
-    except AttributeError:
+    except Exception:
         return False
     return isinstance(inst_dict, dict) and callable(inst_dict.get("cache_clear"))
 
 
 def _contains_stub(obj: Any, _seen: set[int] | None = None, _depth: int = 0) -> bool:
     """Return True if ``obj`` is or transitively contains a ``_CapturedKernelStub``."""
-    if isinstance(obj, _CapturedKernelStub):
+    obj_t = type(obj)
+    if obj_t is _CapturedKernelStub:
         return True
-    if _depth > 6 or obj is None or isinstance(obj, (str, bytes, int, float, bool, type)):
+    if _depth > 6 or obj is None or obj_t in (str, bytes, int, float, bool, type, types.ModuleType) or issubclass(obj_t, (type, types.ModuleType)):
         return False
     if _seen is None:
         _seen = set()
@@ -1504,28 +1509,36 @@ def _contains_stub(obj: Any, _seen: set[int] | None = None, _depth: int = 0) -> 
     if oid in _seen:
         return False
     _seen.add(oid)
-    if isinstance(obj, dict):
+    if issubclass(obj_t, dict):
+        try:
+            items = list(obj.items())
+        except Exception:
+            return False
         return any(
             _contains_stub(k, _seen, _depth + 1) or _contains_stub(v, _seen, _depth + 1)
-            for k, v in obj.items()
+            for k, v in items
         )
-    if isinstance(obj, (list, tuple, set, frozenset)):
+    if obj_t in (list, tuple, set, frozenset):
         return any(_contains_stub(item, _seen, _depth + 1) for item in obj)
     if _has_cache_clear(obj):
-        wrapped = getattr(obj, "__wrapped__", None)
+        try:
+            wrapped = object.__getattribute__(obj, "__wrapped__")
+        except Exception:
+            wrapped = None
         for ref in gc.get_referents(obj):
             if ref is wrapped:
                 continue
             if _contains_stub(ref, _seen, _depth + 1):
                 return True
-    closure = getattr(obj, "__closure__", None)
-    if closure:
-        for cell in closure:
-            try:
-                if _contains_stub(cell.cell_contents, _seen, _depth + 1):
-                    return True
-            except ValueError:
-                pass
+    if obj_t is types.FunctionType:
+        closure = obj.__closure__
+        if isinstance(closure, tuple):
+            for cell in closure:
+                try:
+                    if _contains_stub(cell.cell_contents, _seen, _depth + 1):
+                        return True
+                except ValueError:
+                    pass
     return False
 
 
@@ -2633,7 +2646,15 @@ def _collect_fast_shared_kv_sketch(ctx: _CollectorCtx) -> None:
         template_defs={"T": "bfloat16_t"},
         buf_overrides={**ks_ov, "q_planes": "const device uint*"},
     )
-    # B>1 batched SketchKVCache / SketchKVCacheD512 kernels (fs-qmbh)
+    # B=1 unbatched + B>1 batched SketchKVCache / SketchKVCacheD512 kernels (fs-qmbh)
+    ctx.capture_one(
+        "encode_keys_defl240",
+        ks,
+        lambda: ks._build_encode_keys_defl240_gpu_kernel(ks.ROPE_QWEN35_D256),
+        hot_path="SketchKVCache B=1 defl240 GPU encoder",
+        t_metal="bfloat16_t",
+        buf_overrides=ks_ov,
+    )
     ctx.capture_one(
         "encode_keys_defl240_batched",
         ks,
@@ -2937,6 +2958,15 @@ def _collect_fast_shared_exact_linear_kernels(ctx: _CollectorCtx) -> None:
             t_metal="bfloat16_t",
             buf_overrides=ov,
         )
+    for bits, nr in ((2, 8), (4, 8)):
+        ctx.capture_one(
+            f"exact_qmv_fast_stream_b{bits}_r{nr}",
+            elk,
+            lambda bits=bits, nr=nr: elk._get_multi_row_qmv_kernel(nr, 2048, 2048, 64, bits, "fast_stream"),
+            hot_path="Exact B=8 Q2/Q4 production fast_stream QMV",
+            t_metal="bfloat16_t",
+            buf_overrides=ov,
+        )
     for bits, nr in ((3, 4), (6, 4)):
         ctx.capture_one(
             f"exact_qmv356_b{bits}_r{nr}",
@@ -3072,7 +3102,7 @@ def _collect_fast_shared_metal_mpp_int8(ctx: _CollectorCtx) -> None:
         buf_overrides={
             "x_q": "const device int8_t*",
             "x_meta": "const device uint*",
-            "w_q": "const device uint*",
+            "wq": "const device uint*",
             "w_scales": "const device bfloat*",
             "w_biases": "const device bfloat*",
             "out": "device bfloat*",

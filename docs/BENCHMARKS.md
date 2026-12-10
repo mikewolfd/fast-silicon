@@ -113,7 +113,7 @@ The coordinator runs one model worker at a time. Runs on the same host with the 
 
 Across 50 M4 Pro GPT-OSS tasks, the paired score difference was −0.0692 with a 95% interval of −0.2226 to +0.0841. The interval crosses the −0.003 floor. Quality is unresolved and two repeat loops fail promotion. Retrieval also requires full coverage of the intended queries. The original PPLX run served 150 of 325 and fails coverage on replay. The repaired run served 325/325. Its 4.41× observed score-throughput gain on M5 stands, while its quality interval [−0.00362, +0.00528] crosses the default floor. [Recorded inputs and current verdicts](benchmarks/document-workloads.json)
 
-The generation servers send the completed response text in one content event. The reports leave time to first useful text and latency under concurrent HTTP requests unmeasured. [Server event construction](../packages/fast-shared/src/fast_shared/server.py)
+All four LLM OpenAI/Anthropic servers (`fast-gemma4`, `fast-qwen3`, `fast-qwen4`, `fast-gpt-oss`) support token-by-token SSE streaming (`stream=True`) via `RollingChatHTTPServer` alongside non-streaming batch responses, while the offline benchmark reports below measure batch/single-client engine throughput rather than multi-client concurrent HTTP TTFT. [Rolling server](../packages/fast-shared/src/fast_shared/rolling_server.py) · [Server event construction](../packages/fast-shared/src/fast_shared/server.py)
 
 ### Deterministic Oracle First & PPI++ Subjective Judge Audit
 

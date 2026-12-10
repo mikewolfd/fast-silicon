@@ -2,103 +2,54 @@
   "schema_version": 1,
   "description": "Shrink-only Apple Silicon AGX Mach-O Field-14 stack-spill and const-device ratchet baseline. Kernels absent from `kernels` have an implicit 0 B / zero const-device budget.",
   "architectures": {
-    "apple9": {
+    "apple10": {
       "metadata": {
-        "device_name": "Apple M4 Pro",
-        "macos_version": "26.6",
+        "device_name": "Apple M5",
+        "macos_version": "27.2.1",
         "supports_metal4": true,
-        "supports_apple10_nax": false,
-        "total_audited": 269,
-        "zero_spill_count": 224,
-        "spilling_count": 45,
-        "skipped_count": 12,
-        "const_device_violation_count": 116
+        "supports_apple10_nax": true,
+        "total_audited": 302,
+        "zero_spill_count": 284,
+        "spilling_count": 18,
+        "skipped_count": 0,
+        "const_device_violation_count": 94
       },
       "kernels": {
         "fast_shared.l5_metal::l5_enc_accurate_r4_dg1": {
-          "spill_bytes": 1552
+          "spill_bytes": 1440
         },
         "fast_shared.l5_metal::l5_enc_accurate_r5_dg1": {
-          "spill_bytes": 1552
-        },
-        "fast_bge_small.gpu::bge_mpp_bias_gelu_64x128_4": {
-          "spill_bytes": 736,
-          "const_device_violation": true
+          "spill_bytes": 1424
         },
         "fast_bge_small.gpu::bge_mpp_bias_128x128_8": {
-          "spill_bytes": 720,
+          "spill_bytes": 416,
+          "const_device_violation": true
+        },
+        "fast_bge_small.gpu::bge_mpp_bias_gelu_64x128_4": {
+          "spill_bytes": 416,
           "const_device_violation": true
         },
         "fast_bge_small.gpu::bge_mpp_bias_res_64x128_4": {
-          "spill_bytes": 704,
-          "const_device_violation": true
-        },
-        "fast_shared.e8_lattice::e8_sparse_grp_bt4_2b_cl0_bf16": {
-          "spill_bytes": 432,
-          "const_device_violation": true
-        },
-        "fast_shared.weighted_cvp::l5_r4_stacked_wcvp_dg1": {
-          "spill_bytes": 416
-        },
-        "fast_shared.l5_metal::l5_enc_fast_r4_dg1": {
-          "spill_bytes": 384
-        },
-        "fast_shared.l5_metal::l5_enc_fast_r5_dg1": {
-          "spill_bytes": 384
-        },
-        "fast_shared.weighted_cvp::l5_r4_weighted_cvp": {
-          "spill_bytes": 368
-        },
-        "fast_shared.e8_lattice::e8_sparse_grp_bt4_3b_cl0_bf16": {
-          "spill_bytes": 352,
+          "spill_bytes": 416,
           "const_device_violation": true
         },
         "fast_embeddinggemma_2.gpu::emb2_geglu64": {
           "spill_bytes": 336,
           "const_device_violation": true
         },
-        "fast_shared._kv_decode_metal::kv_dec_d128_k8v8_gt4_sh1": {
-          "spill_bytes": 320
-        },
-        "fast_shared._kv_decode_metal::kv_dec_d256_k4v3_gt4_sh1": {
-          "spill_bytes": 320
-        },
-        "fast_shared._kv_decode_metal::kv_dec_d256_k8v8_gt4_sh1": {
-          "spill_bytes": 304
-        },
-        "fast_shared._kv_decode_metal::kv_dec_d128_k4v3_gt4_sh1": {
+        "fast_shared.weighted_cvp::l5_r4_stacked_wcvp_dg1": {
           "spill_bytes": 288
         },
-        "fast_shared._kv_decode_metal::kv_dec_d128_k4v4_gt4_sh1": {
-          "spill_bytes": 288
+        "fast_shared.l5_metal::l5_enc_fast_r4_dg1": {
+          "spill_bytes": 256
         },
-        "fast_shared._kv_decode_metal::kv_dec_d256_k4v4_gt4_sh0": {
-          "spill_bytes": 288
+        "fast_shared.l5_metal::l5_enc_fast_r5_dg1": {
+          "spill_bytes": 256
         },
-        "fast_shared._kv_decode_metal::kv_dec_d256_k4v4_gt4_sh1": {
-          "spill_bytes": 288
-        },
-        "fast_gpt_oss.kernels::moe_batch_dn_unified": {
-          "spill_bytes": 272,
-          "const_device_violation": true
-        },
-        "fast_gpt_oss.kernels::moe_batch_gu_unified": {
-          "spill_bytes": 272,
-          "const_device_violation": true
-        },
-        "fast_shared.xor_trellis_metal::xort_viterbi_L14": {
-          "spill_bytes": 240,
-          "const_device_violation": true
+        "fast_shared.weighted_cvp::l5_r4_weighted_cvp": {
+          "spill_bytes": 240
         },
         "fast_embeddinggemma_2.gpu::emb2_pg64": {
-          "spill_bytes": 208,
-          "const_device_violation": true
-        },
-        "fast_shared.e8_lattice::e8_2b_dec_kl16_none_bf16": {
-          "spill_bytes": 208,
-          "const_device_violation": true
-        },
-        "fast_shared.e8_lattice::e8_sparse_grp_bt2_3b_cl0_bf16": {
           "spill_bytes": 208,
           "const_device_violation": true
         },
@@ -117,63 +68,16 @@
         "fast_shared.weighted_cvp::e8_2b_wc1_c_weighted_cvp": {
           "spill_bytes": 176
         },
-        "fast_shared.e8_lattice::e8_2b_dec_kl8_none_bf16": {
-          "spill_bytes": 160,
-          "const_device_violation": true
-        },
-        "fast_shared.e8_lattice::e8_sparse_grp_bt2_2b_cl0_bf16": {
-          "spill_bytes": 160,
-          "const_device_violation": true
-        },
-        "fast_gemma4.kernels::g4_prefix_ragged_reduce_q8": {
-          "spill_bytes": 144
-        },
-        "fast_gemma4.kernels::g4_slot_reduce_vec4_d256": {
-          "spill_bytes": 144,
-          "const_device_violation": true
-        },
-        "fast_shared.e8_lattice::e8_3b_dec_kl16_none_bf16": {
+        "fast_shared.xor_trellis_metal::xort_viterbi_L14": {
           "spill_bytes": 112,
           "const_device_violation": true
         },
-        "fast_shared.e8_lattice::e8_3b_dec_kl8_none_bf16": {
-          "spill_bytes": 112,
-          "const_device_violation": true
-        },
-        "fast_shared.e8_lattice::e8_sparse_grp_bt4_2b_cl1_bf16": {
-          "spill_bytes": 112,
-          "const_device_violation": true
-        },
-        "fast_shared.qsa_indexer_32b::qsa_idx_composed_kt4": {
-          "spill_bytes": 112,
-          "const_device_violation": true
-        },
-        "fast_qwen4._qsa_prefill::qsa_prefill_mma_b4_sg2": {
-          "spill_bytes": 96
-        },
-        "fast_shared._kv_decode_metal::kv_dec_d128_k4v4_gt2_sh1": {
-          "spill_bytes": 96
-        },
-        "fast_shared._kv_decode_metal::kv_dec_d256_k8v8_gt2_sh1": {
-          "spill_bytes": 96
-        },
-        "fast_shared.e8_lattice::e8_2b_dec_kl8_wc1_c_bf16": {
+        "fast_bge_small.gpu::bge_varlen_fa32_mpp_32x64": {
           "spill_bytes": 80,
           "const_device_violation": true
         },
-        "fast_shared._kv_decode_metal::kv_dec_d256_k4v4_gt2_sh1": {
-          "spill_bytes": 64
-        },
-        "fast_shared.e8_lattice::e8_2b_dec_kl16_wc1_c_bf16": {
-          "spill_bytes": 64,
-          "const_device_violation": true
-        },
-        "fast_shared.exact_linear_kernels::exact_qmv_b4_r8": {
+        "fast_gpt_oss.kernels::hydragen_p1_nax": {
           "spill_bytes": 16
-        },
-        "fast_shared.kv_sketch::hist11_compact_split": {
-          "spill_bytes": 16,
-          "const_device_violation": true
         },
         "fast_bge_small.gpu::bge_cls_attn_d32_f16": {
           "spill_bytes": 0,
@@ -335,31 +239,11 @@
           "spill_bytes": 0,
           "const_device_violation": true
         },
-        "fast_qwen4._qsa_prefill::qsa_prefill_mma_b8_sg4": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
         "fast_shared.argmax::argmax_conf_stats_1pass": {
           "spill_bytes": 0,
           "const_device_violation": true
         },
         "fast_shared.argmax::argmax_nan": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.e8_lattice::e8_2b_cl1152_kl16_none_bf16": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.e8_lattice::e8_2b_cl1152_kl16_wc1_c_bf16": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.e8_lattice::e8_2b_cl1152_kl8_none_bf16": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.e8_lattice::e8_2b_cl1152_kl8_wc1_c_bf16": {
           "spill_bytes": 0,
           "const_device_violation": true
         },
@@ -387,7 +271,7 @@
           "spill_bytes": 0,
           "const_device_violation": true
         },
-        "fast_shared.e8_lattice::e8_sparse_grp_bt2_2b_cl1_bf16": {
+        "fast_shared.e8_lattice::e8_nax_mpp_bm64_3b_bf16": {
           "spill_bytes": 0,
           "const_device_violation": true
         },
@@ -411,11 +295,407 @@
           "spill_bytes": 0,
           "const_device_violation": true
         },
-        "fast_shared.kv_sketch::defl240_hist11_stage1_gqa8": {
+        "fast_shared.l5_metal::l5_mma_dense_bm16_r4_dg1_bf16": {
           "spill_bytes": 0,
           "const_device_violation": true
         },
-        "fast_shared.kv_sketch::defl496_notrig_hist11_stage1_gqa4": {
+        "fast_shared.l5_metal::l5_mma_dense_bm16_r5_dg1_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.l5_metal::l5_mma_dense_bm32_r4_dg1_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.l5_metal::l5_mma_dense_bm32_r5_dg1_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.l5_metal::l5_mma_grouped_bm16_r4_dg1_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.l5_metal::l5_mma_grouped_bm16_r5_dg1_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.l5_metal::l5_mma_grouped_bm32_r4_dg1_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.l5_metal::l5_mma_grouped_bm32_r5_dg1_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.l5_metal::l5_nax_mpp_dense_bm64_r4_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.l5_metal::rht4096_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.l5_metal::rht64_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.metal_mpp::mpp_matmul_64x64_none": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.metal_mpp_bf16::mpp_bf16_linear_32x32": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.metal_mpp_int8::mpp_int8_gemm_w8_inline_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.metal_mpp_int8::mpp_qx_i8_k64_bf16_2048": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.qsa_indexer_32b::qsa_encode_blocks_rb2_112": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_kt2": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_kt4": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_q_prep": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.qsa_indexer_32b::qsa_idx_rb2_112_score_qt4": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.roofline::probe_mpp_64x64_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.roofline::probe_mpp_64x64_fp16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.topk_metal::hist11_fp16bin_topk_f32_1tg": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.weighted_cvp::e8_weighted_cvp_2b": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.weighted_cvp::e8_weighted_cvp_3b": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.xor_trellis_metal::xort_qmv_L14_rn1_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.xor_trellis_metal::xort_qmv_L14_rn1_fp16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.xor_trellis_metal::xort_qmv_L14_rn2_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.xor_trellis_metal::xort_qmv_L14_rn2_fp16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.xor_trellis_metal::xort_viterbi_L12": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        }
+      }
+    },
+    "apple9": {
+      "metadata": {
+        "device_name": "Apple M4 Pro",
+        "macos_version": "26.6",
+        "supports_metal4": true,
+        "supports_apple10_nax": false,
+        "total_audited": 290,
+        "zero_spill_count": 274,
+        "spilling_count": 16,
+        "skipped_count": 12,
+        "const_device_violation_count": 90
+      },
+      "kernels": {
+        "fast_shared.l5_metal::l5_enc_accurate_r4_dg1": {
+          "spill_bytes": 1552
+        },
+        "fast_shared.l5_metal::l5_enc_accurate_r5_dg1": {
+          "spill_bytes": 1552
+        },
+        "fast_bge_small.gpu::bge_mpp_bias_gelu_64x128_4": {
+          "spill_bytes": 736,
+          "const_device_violation": true
+        },
+        "fast_bge_small.gpu::bge_mpp_bias_128x128_8": {
+          "spill_bytes": 720,
+          "const_device_violation": true
+        },
+        "fast_bge_small.gpu::bge_mpp_bias_res_64x128_4": {
+          "spill_bytes": 704,
+          "const_device_violation": true
+        },
+        "fast_shared.weighted_cvp::l5_r4_stacked_wcvp_dg1": {
+          "spill_bytes": 416
+        },
+        "fast_shared.l5_metal::l5_enc_fast_r4_dg1": {
+          "spill_bytes": 384
+        },
+        "fast_shared.l5_metal::l5_enc_fast_r5_dg1": {
+          "spill_bytes": 384
+        },
+        "fast_shared.weighted_cvp::l5_r4_weighted_cvp": {
+          "spill_bytes": 368
+        },
+        "fast_embeddinggemma_2.gpu::emb2_geglu64": {
+          "spill_bytes": 336,
+          "const_device_violation": true
+        },
+        "fast_shared.xor_trellis_metal::xort_viterbi_L14": {
+          "spill_bytes": 240,
+          "const_device_violation": true
+        },
+        "fast_embeddinggemma_2.gpu::emb2_pg64": {
+          "spill_bytes": 208,
+          "const_device_violation": true
+        },
+        "fast_shared.metal_mpp::mpp_matmul_64x64_bias": {
+          "spill_bytes": 208,
+          "const_device_violation": true
+        },
+        "fast_shared.metal_mpp::mpp_matmul_64x64_bias_gelu": {
+          "spill_bytes": 208,
+          "const_device_violation": true
+        },
+        "fast_shared.metal_mpp_bf16::mpp_bf16_geglu_64x32": {
+          "spill_bytes": 176,
+          "const_device_violation": true
+        },
+        "fast_shared.weighted_cvp::e8_2b_wc1_c_weighted_cvp": {
+          "spill_bytes": 176
+        },
+        "fast_bge_small.gpu::bge_cls_attn_d32_f16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_bge_small.gpu::bge_embed_packed_ln_f16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_bge_small.gpu::bge_fast_ln_384_f16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_bge_small.gpu::bge_final_ln_l2_f32": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_bge_small.gpu::bge_varlen_fa32_d32_opt": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_embeddinggemma_2.gpu::emb2_fused_res_add_512_f16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_embeddinggemma_2.gpu::emb2_fused_res_add_sc_512_f16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_embeddinggemma_2.gpu::emb2_fused_res_rms_512_f16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_embeddinggemma_2.gpu::emb2_fused_res_rms_sc_512_f16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_embeddinggemma_2.gpu::emb2_qknr_256_bhld": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_embeddinggemma_2.gpu::emb2_qknr_512_bhld": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_embeddinggemma_2.gpu::emb2_seg_mean_pool_512_f32": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.block_isolated::bi_pos_kv_only_d256_kv1": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.block_isolated::bi_pos_q_d256_q8": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.block_isolated::bi_pos_qkv_d256_q8_kv1": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.kernels::g4_mqa_sdpa_keqv_v_only_slot_d512": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.kernels::g4_prefix_ragged_part_d256": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.kernels::g4_prefix_slot_part_d256_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.kernels::g4_prefix_slot_part_d256_i8": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.kernels::g4_prefix_slot_part_d512_i8": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.kernels::g4_quantize_kv_pair_d256": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.kernels::g4_ragged_kv_only_d256": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.kernels::g4_ragged_q_d256": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.kernels::g4_ragged_qkv_d256": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gemma4.kernels::g4_softcap_argmax": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gpt_oss.kernels::hydragen_p1_mma": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gpt_oss.kernels::hydragen_p2_varlen": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gpt_oss.kernels::moe_reduce4_resid_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gpt_oss.kernels::rmsnorm_bf16_to_f16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gpt_oss.kernels::rmsnorm_bf16_to_f16_f32": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gpt_oss.kernels::swa128_decode": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gpt_oss.kernels::swa128_prefill_mma": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_gpt_oss.kernels::yarn_rope_split_b": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_pplx.gpu::pplx_qkv_norm_rope": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_qwen4._decode_kernels::q4_b1_hc_down_inject": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_qwen4._decode_kernels::q4_b1_hc_up_mix": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_qwen4._decode_kernels::q4_b1_moe_route": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_qwen4._decode_kernels::q4_b1_moe_route_fp32": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_qwen4._decode_kernels::q4_b1_qsa_prep": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_qwen4._qsa_indexer_metal::qsa_indexer_score_bf16_mma": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.argmax::argmax_conf_stats_1pass": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.argmax::argmax_nan": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.e8_lattice::e8_enc_3b_g64": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.e8_lattice::e8_fwht64_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.e8_lattice::e8_mma_grp_bm16_2b_cl1_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.e8_lattice::e8_mma_grp_bm16_3b_cl0_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.e8_lattice::e8_mma_grp_bm32_2b_cl1_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.e8_lattice::e8_mma_grp_bm32_3b_cl0_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.e8_lattice::e8_swiglu_fwht64_bf16": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.gdn_kernels::gdn_dec_shared_dense_eo0": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.gdn_kernels::gdn_dec_shared_dense_eo1": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.gdn_kernels::gdn_slot_dense": {
+          "spill_bytes": 0,
+          "const_device_violation": true
+        },
+        "fast_shared.gdn_kernels::gdn_tree_wy_verify_dense": {
           "spill_bytes": 0,
           "const_device_violation": true
         },
@@ -496,14 +776,6 @@
           "const_device_violation": true
         },
         "fast_shared.roofline::probe_mpp_64x64_fp16": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.subspace_adapter::fs_residual_norm_clamp_bwd": {
-          "spill_bytes": 0,
-          "const_device_violation": true
-        },
-        "fast_shared.subspace_adapter::fs_residual_norm_clamp_fwd": {
           "spill_bytes": 0,
           "const_device_violation": true
         },

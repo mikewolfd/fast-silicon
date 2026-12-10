@@ -1569,6 +1569,7 @@ class FastQwen4RollingEngine:
         shared_qsa_len = 0
         if (
             eff_b_slots >= 8
+            and eff_idx_mode == "bf16"
             and self.prefix_tree is not None
             and self.prefix_disk_store is None
             and n_docs >= 2
@@ -1734,6 +1735,7 @@ class FastQwen4RollingEngine:
                 b1_state,
                 draft_k=draft_k,
                 adaptive_circuit_breaker=(self.speculative in (None, "auto")),
+                ple_packed_caches=self.ple_packed_caches,
             )
             stats["b1_handoffs"] += 1
             stats["b1_mtp_handoffs"] += 1

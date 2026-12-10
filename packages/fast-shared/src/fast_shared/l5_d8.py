@@ -5337,6 +5337,7 @@ class L5D8Linear(_NNModuleBase):
 
 __all__ = [
     "DEFAULT_L5_D8_BPW",
+    "DEFAULT_L5_D8_NAX_MIN_TOKENS",
     "DEFAULT_L5_D8_RHT_BLOCK_SIZE",
     "DEFAULT_L5_D8_RHT_SEED",
     "DEFAULT_L5_D8_SCHEDULE_3BPW",
@@ -5355,6 +5356,7 @@ __all__ = [
     "L5_D8_HALF_WORDS",
     "L5_D8_LAYOUT_VERSION",
     "L5_D8_MQ_WORD_INDEX",
+    "L5_D8_NAX_BK_PADDED",
     "L5_D8_SCF_WORD_INDEX",
     "L5_D8_SUBGAIN4_COARSE_STEP",
     "L5_D8_SUBGAIN4_FINE_STEP",
@@ -5381,6 +5383,7 @@ __all__ = [
     "l5_d8_qmm",
     "pack_l5_d8_g128_np",
     "q_d8_exact_scaled_np",
+    "quantize_l5_d8_g128_metal",
     "quantize_l5_d8_g128_np",
     "quantize_l5_d8_layer_weights",
     "resolve_l5_codec_for_k",

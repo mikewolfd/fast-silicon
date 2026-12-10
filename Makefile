@@ -3,7 +3,7 @@ VENV ?= .venv
 PYTHON ?= $(shell if [ -x $(VENV)/bin/python ]; then echo $(VENV)/bin/python; else echo python3; fi)
 NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-embeddinggemma-2 packages/fast-gemma4 packages/fast-decision-models packages/fast-pplx
 
-.PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard test-cpu test-cpu-pausable test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
+.PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard spill-guard test-cpu test-cpu-pausable test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check bench-dev bench-showcase
 
 uv-sync:
 	$(UV) sync --extra dev
@@ -51,6 +51,9 @@ guard:
 		packages/fast-worker/src packages/fast-worker/tests \
 		scripts tests
 	$(PYTHON) -m pytest -q packages/fast-shared/tests/test_ir_dtype_guard_cpu.py -k test_clean_pass_on_fast_repos
+
+spill-guard:
+	$(PYTHON) scripts/spill_guard.py --baseline configs/metal_spill_baseline.json --jobs 8
 
 test-cpu: hw-check
 	@set +e; \
@@ -156,7 +159,35 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_self_consistency_cpu.py \
 		packages/fast-shared/tests/test_server_session_wired_cpu.py \
 		packages/fast-shared/tests/test_suffix_drafter_cpu.py \
+		packages/fast-shared/tests/test_e8_l5_hot_zero_spill_cpu.py \
+		packages/fast-shared/tests/test_e8_lattice_b8_fix_cpu.py \
+		packages/fast-shared/tests/test_fast_worker_telemetry_parity_cpu.py \
+		packages/fast-shared/tests/test_governor_tlbi_cpu.py \
+		packages/fast-shared/tests/test_hist11_reuse_sites_cpu.py \
+		packages/fast-shared/tests/test_hot_path_zero_spill_cpu.py \
+		packages/fast-shared/tests/test_kv_decode_zero_spill_cpu.py \
+		packages/fast-shared/tests/test_kv_defer_seal_cpu.py \
+		packages/fast-shared/tests/test_kv_sketch_batched_b_gt_1_cpu.py \
+		packages/fast-shared/tests/test_l5_d8_g128_4bpw_cpu.py \
+		packages/fast-shared/tests/test_l5_d8_mt_lut_and_encoder_cpu.py \
+		packages/fast-shared/tests/test_l5_d8_nax_cpu.py \
+		packages/fast-shared/tests/test_l5_metal_b8_fix_cpu.py \
+		packages/fast-shared/tests/test_mesc_pruner_cpu.py \
+		packages/fast-shared/tests/test_mol_rms_norm_bf16_cpu.py \
+		packages/fast-shared/tests/test_multimodal_server_and_pipeline_cpu.py \
+		packages/fast-shared/tests/test_potas_cpu.py \
+		packages/fast-shared/tests/test_rht128_state_codec_cpu.py \
+		packages/fast-shared/tests/test_spill_guard_cpu.py \
+		packages/fast-shared/tests/test_statetier_pfxs_cpu.py \
+		packages/fast-shared/tests/test_subspace_clamp_bf16_cpu.py \
+		packages/fast-shared/tests/test_suffix_cascade_hoist_cpu.py \
+		packages/fast-shared/tests/test_topk_metal_cpu.py \
+		packages/fast-shared/tests/test_uma_headrows_candidate_cpu.py \
+		packages/fast-shared/tests/test_weighted_cvp_l5_fast_cpu.py \
+		packages/fast-shared/tests/test_worktree_artifact_resolution_cpu.py \
 		packages/fast-decision-models/tests/test_constraints_cpu.py \
+		packages/fast-decision-models/tests/test_genrm_rk3_audit_mode_cpu.py \
+		packages/fast-decision-models/tests/test_kev_gdn_wy_dispatch_cpu.py \
 		packages/fast-decision-models/tests/test_fewshot_router_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_prefix_tree_cpu.py \
 		packages/fast-decision-models/tests/test_packet_detector_cpu.py \
@@ -175,6 +206,7 @@ test-cpu: hw-check
 		packages/fast-decision-models/tests/test_prefix_tree_cpu.py \
 		packages/fast-decision-models/tests/test_prefix_tree_rollback_cpu.py \
 		packages/fast-decision-models/tests/test_review_queue_cpu.py \
+		packages/fast-embeddinggemma-2/tests/test_emb2_ane_fallback_guard_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_emb2_q512_qr_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_emb2_res_rms_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_emb2_vision_cpu.py \
@@ -204,6 +236,10 @@ test-cpu: hw-check
 		packages/fast-qwen3/tests/test_prefix_disk_wiring_cpu.py \
 		packages/fast-qwen3/tests/test_serve_rolling_sse_qwen3_cli_cpu.py \
 		packages/fast-qwen3/tests/test_session_suffix_b1_qwen3_cpu.py \
+		packages/fast-qwen3/tests/test_fast_qwen3_rk3_stateless_cpu.py \
+		packages/fast-qwen3/tests/test_fs_3u0l_long_context_prefill_cpu.py \
+		packages/fast-qwen3/tests/test_qwen3_gdn_wy_dispatch_cpu.py \
+		packages/fast-qwen3/tests/test_qwen3_suffix_mtp_cascade_cpu.py \
 		packages/fast-qwen4/tests/test_cold_candidate_fallback_cpu.py \
 		packages/fast-qwen4/tests/test_e8_direct_load_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_tokenizer_cpu.py \
@@ -232,6 +268,14 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_prefix_disk_qwen4_engine_cli_cpu.py \
 		packages/fast-qwen4/tests/test_prefix_disk_rolling_cpu.py \
 		packages/fast-qwen4/tests/test_serve_rolling_sse_qwen4_cli_cpu.py \
+		packages/fast-qwen4/tests/test_fs_xjs9_multichunk_prefix_cpu.py \
+		packages/fast-qwen4/tests/test_mtp_ple_cache_overlap_cpu.py \
+		packages/fast-qwen4/tests/test_qsa_indexer_metal_cpu.py \
+		packages/fast-qwen4/tests/test_qsa_mma_cutoff_cpu.py \
+		packages/fast-qwen4/tests/test_qwen4_packager_uma_lock_guard_cpu.py \
+		packages/fast-qwen4/tests/test_qwen4_suffix_mtp_cascade_cpu.py \
+		packages/fast-qwen4/tests/test_rc5q_b6_optin_cpu.py \
+		packages/fast-qwen4/tests/test_rht128_prefix_tree_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_deskew_alignment_cpu.py \
@@ -298,6 +342,11 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_wave5_split_ple_and_moe_cpu.py \
 		packages/fast-gemma4/tests/test_wave7_gemma4_cand_and_d512_sketch_cpu.py \
 		packages/fast-gemma4/tests/test_fs_4b1t_lora_accel_neg_inf_cpu.py \
+		packages/fast-gemma4/tests/test_fused_early14_and_b1_reuse_cpu.py \
+		packages/fast-gemma4/tests/test_gemma4_packager_uma_lock_guard_cpu.py \
+		packages/fast-gemma4/tests/test_keqv_v_only_hydragen_cpu.py \
+		packages/fast-gemma4/tests/test_multimodal_surfaces_cpu.py \
+		packages/fast-gemma4/tests/test_playbook_compiler_hist11_cpu.py \
 		tests/test_bench_cat6_and_setup_cpu.py \
 		tests/test_setup_all_cpu.py \
 		tests/test_step6_ocr_escalation_packagers_setup_cpu.py \
@@ -328,7 +377,7 @@ test-cpu: hw-check
 	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"; \
 	rc4=$$?; \
 	echo "==> [test-cpu 5/7] REAPO, Showcase & CPU Hybrid import isolation (no MLX)"; \
-	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py tests/test_showcase_cpu.py; \
+	$(PYTHON) -m pytest -v packages/fast-shared/tests/test_reapo_suites_cpu.py packages/fast-shared/tests/test_retrieval_fp16_rerank_cpu.py packages/fast-shared/tests/test_potas_retrieval_wiring_cpu.py tests/test_showcase_cpu.py tests/test_showcase_ane_fallback_guard_cpu.py tests/test_vpack_peers_bench_cpu.py; \
 	rc5=$$?; \
 	echo "==> [test-cpu 6/7] fast-worker pure-stdlib CPU & import isolation"; \
 	$(PYTHON) -m pytest -v \
@@ -352,7 +401,7 @@ test-cpu: hw-check
 	fi
 
 test-cpu-pausable:
-	$(PYTHON) -m fast_worker.cli run --profile cpu --pausable --label "test-cpu" -- $(MAKE) test-cpu
+	$(PYTHON) -m fast_worker.cli run --profile cpu --pausable --est-sec 900 --timeout-sec 2400 --label "test-cpu" -- $(MAKE) test-cpu
 
 test-hw: hw-check
 	@for pkg in fast-shared fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker; do \

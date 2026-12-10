@@ -1424,4 +1424,32 @@ def test_ocr_images_batch_mixed_8k_wave_prefix_share_and_restore_cpu(
         assert int(large_cache.layers[qsa_indices[0]].pooled_keys.nbytes) == 0
         monkeypatch.setattr(qsa_layer0.indexer, "select_32b", orig_select_32b)
 
+    # Multi-token decode regression: `ocr_images_batch` must slice `[:, -1, :]` and call `forward_hidden` (not `.forward`).
+    monkeypatch.setattr(Qwen4Cache, "attach_shared_prefix", orig_attach)
+    monkeypatch.setattr(Qwen4Cache, "restore_slot", orig_restore)
+    seen_shapes: list[tuple[int, ...]] = []
+    with FastQwen4Engine(
+        model=model,
+        tokenizer=_StubTokenizer(),
+        vision_model=_StubVision(),
+        load_mtp=False,
+        indexer_mode="bf16",
+        prefill_chunk_size=64,
+    ) as eng:
+        def _fake_choose(hidden_vec: mx.array, emitted: list[int], *_a: Any, **_kw: Any) -> tuple[int, None]:
+            seen_shapes.append(tuple(int(d) for d in hidden_vec.shape))
+            return (2 if len(emitted) >= 3 else 25 + len(emitted), None)
+
+        monkeypatch.setattr(eng, "_choose", _fake_choose)
+        mt_items = eng.ocr_images_batch(
+            [img_small, img_large],
+            prompt="p" * 16,
+            max_tokens=5,
+            batch_size=2,
+            prompt_first=True,
+        )
+    assert len(mt_items) == 2
+    assert all(it.token_ids == [25, 26, 27] and it.finish_reason == "stop" for it in mt_items)
+    assert seen_shapes and all(len(s) == 2 and s[0] == 1 for s in seen_shapes)
+
 

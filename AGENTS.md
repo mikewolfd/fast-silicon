@@ -4,7 +4,7 @@ Operating rules, verification targets, hardware scheduling workflow, and in-repo
 
 ## Workspace Layout
 
-`fast-silicon` is a `uv` Python 3.12+ monorepo (`packages/*`) for hardware-limit Apple Silicon (`M4` Apple9 & `M5+` Apple10/NAX) ML inference, training, OCR, retrieval, and hardware-aware job orchestration:
+`fast-silicon` is a `uv` Python 3.12+ monorepo (`packages/*`) for hardware-limit Apple Silicon (`M4` Apple9 & `M5+` Apple10/NAX) ML inference, training, OCR, retrieval, and hardware-aware job orchestration (full architecture, kernel, codec, setting, and env-var catalog in [`docs/INVENTORY.md`](docs/INVENTORY.md)):
 
 | Package | Role | Platform Scope |
 | --- | --- | --- |
@@ -58,6 +58,7 @@ Run the relevant targets before merging or pushing (on macOS, pass `TMPDIR=/priv
 make test-cpu       # Pure-CPU suites across all packages (Group 6 runs fast-worker isolated, zero MLX)
 make test-hw        # Full hardware suites (serialized via GPU lock)
 make guard          # Static MLX/Core ML dtype & boolean-mask AST lints
+make spill-guard    # Pure-CPU AGX Mach-O Field-14 stack-spill & const_device ratchet gate (zero GPU lock)
 make leak-check     # Scans tracked files for private paths, tilde home shortcuts, or internal strings
 make worker-status  # Strictly read-only fast-worker cluster/queue status
 make sync-check     # Verifies sibling-mirrored packages stay clean

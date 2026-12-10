@@ -2432,6 +2432,8 @@ def read_host_free_mem_gib() -> float | None:
 def _validate_min_free_mem_gib(min_free_mem_gib: float | None) -> float | None:
     if min_free_mem_gib is None:
         return None
+    if isinstance(min_free_mem_gib, (bool, np.bool_)):
+        raise ValueError(f"min_free_mem_gib must be finite and >= 0.0, got {min_free_mem_gib!r}")
     req = float(min_free_mem_gib)
     if not math.isfinite(req) or req < 0.0:
         raise ValueError(f"min_free_mem_gib must be finite and >= 0.0, got {min_free_mem_gib!r}")

@@ -986,7 +986,7 @@ def apply_rms_normalize(
     activation copies on Metal GPU (fused register-FP32 `simd_sum` kernel with exact analytical VJP,
     `fs-0z0j`) and uses bounded-memory row chunking on large non-FP32 CPU inputs.
     """
-    if isinstance(eps, bool):
+    if isinstance(eps, (bool, np.bool_)):
         raise ValueError(f"eps must be finite and > 0, got {eps!r}")
     ep = float(eps)
     if not (math.isfinite(ep) and ep > 0.0):

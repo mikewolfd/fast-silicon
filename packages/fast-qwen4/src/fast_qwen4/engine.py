@@ -1520,7 +1520,8 @@ class FastQwen4Engine:
                             pos_3d[:, :, pfx_len:],
                             cache,
                             chunk_size=self.prefill_chunk_size,
-                        )
+                            rope_offset_delta=int(rope_delta),
+                        )[:, -1, :]
                     elif prefix_snap is not None and prompt_ids[:pfx_len] == shared_prefix_ids:
                         cache = self._make_b1_cache(cap, mrope=True, kv_mode=pfx_kv_mode)
                         cache.restore_slot(0, prefix_snap, model=self.model)
@@ -1531,7 +1532,8 @@ class FastQwen4Engine:
                             pos_3d[:, :, pfx_len:],
                             cache,
                             chunk_size=self.prefill_chunk_size,
-                        )
+                            rope_offset_delta=int(rope_delta),
+                        )[:, -1, :]
                     else:
                         cache = self._make_b1_cache(cap, mrope=True)
                         hidden = qwen4_multimodal_prefill(
@@ -1541,7 +1543,8 @@ class FastQwen4Engine:
                             pos_3d,
                             cache,
                             chunk_size=self.prefill_chunk_size,
-                        )
+                            rope_offset_delta=int(rope_delta),
+                        )[:, -1, :]
                     output: list[int] = []
                     reason = "length"
                     rng = np.random.default_rng(None)
@@ -1566,11 +1569,13 @@ class FastQwen4Engine:
                         output.append(picked)
                         if len(output) < max_tokens:
                             pos_mx = mx.array([[[next_rotary_pos]], [[next_rotary_pos]], [[next_rotary_pos]]], dtype=mx.int32)
-                            hidden = self.model.forward(
-                                mx.array([[picked]], dtype=mx.int32),
+                            tok_np = np.asarray([[picked]], dtype=np.int32)
+                            hidden = self.model.forward_hidden(
+                                mx.array(tok_np, dtype=mx.int32),
                                 cache,
+                                host_token_ids=tok_np,
                                 position_ids=pos_mx,
-                            )
+                            )[:, -1, :]
                             next_rotary_pos += 1
                     text = strip_ocr_wrapper(self.tokenizer.decode(output, skip_special_tokens=True))
                     results.append(

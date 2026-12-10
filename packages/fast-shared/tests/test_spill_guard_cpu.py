@@ -800,7 +800,7 @@ def test_update_baseline_shrink_only_monotonicity_and_allow_loosen(
         )
     assert any(v["kind"] == "spill_loosen" and v["key"] == "m::legacy_spill" for v in exc_inc.value.violations)
 
-    # 4. const_device_violation regression (False -> True) -> BaselineLoosenError
+    # 4. const_device_violation regression (False -> True) on absent & existing keys -> BaselineLoosenError
     with pytest.raises(sg.BaselineLoosenError) as exc_cd:
         sg.build_baseline_document(
             [_make_result("m::was_clean", spill_bytes=0, const_device_violation=True)],
@@ -810,6 +810,16 @@ def test_update_baseline_shrink_only_monotonicity_and_allow_loosen(
     assert any(
         v["kind"] == "new_const_device_violation" and v["key"] == "m::was_clean"
         for v in exc_cd.value.violations
+    )
+    with pytest.raises(sg.BaselineLoosenError) as exc_cd_exist:
+        sg.build_baseline_document(
+            [_make_result("m::legacy_spill", spill_bytes=64, const_device_violation=True)],
+            host_info=host_a9,
+            existing_baseline=existing,
+        )
+    assert any(
+        v["kind"] == "const_device_loosen" and v["key"] == "m::legacy_spill"
+        for v in exc_cd_exist.value.violations
     )
 
     # 5. Brand-new spilling kernel onto existing arch -> BaselineLoosenError

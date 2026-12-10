@@ -52,6 +52,8 @@ Pair that dual-accelerator scheduler with zero-padding sequence packing, shared 
 
 ## Packages
 
+For the complete package-by-package catalog of architectural designs, custom Metal / Metal 4 NAX / Core ML ANE / C++17 SIMD kernels, codecs, CLI flags, environment variables, and hardware auto-triggers, see [`docs/INVENTORY.md`](docs/INVENTORY.md).
+
 | Workload | Package | What you get | Prebuilt download |
 | --- | --- | --- | --- |
 | Search short English passages | [`fast-bge-small`](packages/fast-bge-small) | 384d vectors; **0.49 ms** warm query (M4 Pro; `0.79 ms` M5); real-corpus Showcase W1 **`763.1 docs/s`** (`236.1k tok/s`, `0.8280` nDCG@10, **`9.50x`** vanilla / **`7.93x`** length-sorted stock MLX on M5) and **`563.2 docs/s`** (`174.3k tok/s`, **`6.19x`** / **`4.71x`** on M4 Pro). | ~0.15 GB |
@@ -100,7 +102,7 @@ Pre-compiled `.mlmodelc` Core ML bundles and pre-quantized MLX checkpoints skip 
 ## Limitations & Non-Goals
 
 - **Single-model RAM vs. standalone Core ML:** Running Metal GPU and ANE together consumes more unified memory than a standalone 8-bit Core ML export (for instance, `3.43 GB` vs. `0.84 GB` on EmbeddingGemma-2). Use `mode="ane"` for minimal RAM when latency allows.
-- **Batch HTTP serving:** OpenAI-compatible HTTP servers collect microbatches and return completed responses rather than token-by-token SSE streams.
+- **Rolling SSE vs. batch HTTP serving:** All four LLM servers (`fast-gemma4`, `fast-qwen3`, `fast-qwen4`, `fast-gpt-oss`) support true token-by-token OpenAI/Anthropic SSE streaming (`stream=True`) over `RollingChatHTTPServer` alongside microbatched non-streaming responses; non-streaming batch requests still collect microbatches and return completed responses, and high-concurrency HTTP latency / TTFT under multi-client load is tracked separately from offline throughput benchmarks.
 - **Large-batch 20B/35B memory:** `fast-gpt-oss` (`20B`) auto-clamps to `B=16` on `24 GB` Macs (`13.8 GB` peak), while `fast-qwen4` (`35B-A3B`) fits `24 GB` Base M5 at `B=1` (`18.91 GB` peak, `0 MiB` swap) and wants `48 GB+` for multi-batch sweeps (`5/5` outcome suites `PASS` in `1,038 s` on M4 Pro `qwen4-hard` vs unpatched `public-qwen4` `1,800 s` timeout). On `25` tool tasks, the historical `MXFP4-Q4` `fast-gpt-oss` run trailed unconstrained `mlx-lm` accuracy (`9/25` vs `14/25`); full W4 capacity sweeps for `fast-gpt-oss` require staging the full `~12 GB` `MXFP4` weights snapshot.
 - **Grammar lift vs. kernel speed:** On structured JSON benchmarks against unconstrained stock `mlx-lm`/`mlx-vlm`, `llguidance` grammar enforcement eliminates malformed JSON alongside kernel speedups; package READMEs report raw speed and validity separately.
 - **Hardware coverage:** Verified continuously on M4 Pro and base M5; M1-M3 Macs work via the same MLX/Core ML paths but are not in our hardware CI matrix.

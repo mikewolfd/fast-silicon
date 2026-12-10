@@ -1302,6 +1302,7 @@ class GrowingKVCache:
                 and s_len == 1
                 and int(q.shape[0]) == 1
                 and (self._qcache.offset + 1) >= max(self.kv_sketch_min_len, self.kv_sketch_k)
+                and not self._qcache.defer_seal_active
                 and mask in (None, "causal")
                 and abs(float(scale) - (1.0 / math.sqrt(int(q.shape[-1])))) < 1e-6
                 and self._qcache.group_size == 64
@@ -1600,7 +1601,7 @@ def snapshot_hybrid_cache(
         elif isinstance(entry, GrowingKVCache):
             off = entry.offset
             if off > 0 and entry._qcache is not None:
-                if entry._qcache.has_bf16_window:
+                if entry._qcache.has_bf16_window or entry._qcache.defer_seal_active:
                     pl = entry._qcache.extract_window_payload(0, off)
                     saved.append(("kv_qwin", entry.kv_mode, off, pl))
                 elif entry._qcache.k_w is not None:

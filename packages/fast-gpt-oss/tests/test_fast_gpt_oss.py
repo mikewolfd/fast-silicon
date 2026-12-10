@@ -1602,6 +1602,7 @@ def test_memory_clamp_wave_sorting_wired_restore_and_paths_cpu(tmp_path: Path, m
     fake_file.parent.mkdir(parents=True)
     fake_file.write_text("", encoding="utf-8")
     (fake_pkg / "pyproject.toml").write_text("", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "fake_home"))
     monkeypatch.delenv("FAST_GPT_OSS_HOME", raising=False)
     monkeypatch.setattr(gpt_paths, "__file__", str(fake_file))
     assert gpt_paths.resolve_paths().home == (Path.home() / ".cache" / "fast-gpt-oss").resolve()
