@@ -550,3 +550,119 @@ def test_cli_refit_backend_kev_roundtrip_cpu(
     with pytest.raises(SystemExit) as dup:
         dm_cli.main(["refit", "--backend", "kev", "--fit-file", str(hard_fit), "--output", str(hard_out)])
     assert dup.value.code == 2
+
+
+def test_fit_calibrated_profile_and_refit_kev_edge_cases_cpu(tmp_path: Path) -> None:
+    """Cover ragged oos_labels error, --from-probs/probs, mixed logits+probs rejection, mixed targets, null fallbacks, and bad rows."""
+    from fast_decision_models import cli as dm_cli
+
+    rng = np.random.default_rng(314)
+
+    # 1. Ragged variable-K inputs with oos_labels + oos_index MUST raise explicit ValueError (both two-level and scalar)
+    ragged_z = [np.array([2.0, -1.0]), np.array([1.0, 0.5, -0.5])]
+    ragged_y = [0, 1]
+    ragged_qt = ["noul", "choice"]
+    with pytest.raises(ValueError, match="uniform class width K"):
+        fit_calibrated_profile(
+            "kev",
+            "t",
+            method="temperature",
+            logit_vectors=ragged_z,
+            hard_labels=ragged_y,
+            qtypes=ragged_qt,
+            oos_labels=[0, 1],
+            oos_index=1,
+        )
+    with pytest.raises(ValueError, match="uniform class width K"):
+        fit_calibrated_profile(
+            "kev",
+            "t",
+            method="temperature",
+            logit_vectors=ragged_z,
+            hard_labels=ragged_y,
+            oos_labels=[0, 1],
+            oos_index=1,
+        )
+
+    # 2. `--from-probs` with `scores` AND `"probs"` key, plus `"qtype": null` + `"type"` and `"label": null` + `"gold_idx"` fallbacks
+    #    AND mixed soft-only / hard-only / blended rows in one JSONL!
+    probs_fit = tmp_path / "kev_probs_mixed.jsonl"
+    probs_out = tmp_path / "kev_probs_profile.json"
+    rows_p: list[str] = []
+    for qt, k, true_t, cnt in [("noul", 2, 2.8, 18), ("choice", 4, 0.85, 18)]:
+        zm = rng.standard_normal((cnt, k)) * 2.0
+        raw_p = _softmax_rows(zm, 1.0)
+        soft_p = _softmax_rows(zm, true_t)
+        for i in range(cnt):
+            rec: dict[str, Any] = {}
+            if i % 3 == 0:
+                rec["qtype"] = None
+                rec["type"] = qt
+                rec["probs"] = [round(float(v), 6) for v in raw_p[i]]
+                rec["soft_target"] = [round(float(v), 6) for v in soft_p[i]]  # soft-only row
+            elif i % 3 == 1:
+                rec["qtype"] = qt
+                rec["scores"] = [round(float(v), 6) for v in raw_p[i]]
+                rec["label"] = None
+                rec["gold_idx"] = int(rng.choice(k, p=soft_p[i]))  # hard-only via gold_idx fallback
+            else:
+                rec["qtype"] = qt
+                rec["scores"] = [round(float(v), 6) for v in raw_p[i]]
+                rec["soft_target"] = [round(float(v), 6) for v in soft_p[i]]
+                rec["label"] = int(rng.choice(k, p=soft_p[i]))  # blended row
+            rows_p.append(json.dumps(rec))
+    probs_fit.write_text("\n".join(rows_p) + "\n", encoding="utf-8")
+
+    rc = dm_cli.main(
+        [
+            "refit",
+            "--backend",
+            "kev",
+            "--from-probs",
+            "--fit-file",
+            str(probs_fit),
+            "--output",
+            str(probs_out),
+            "--min-type-samples",
+            "10",
+        ]
+    )
+    assert rc == 0
+    prof_p = CalibrationProfile.from_dict(json.loads(probs_out.read_text(encoding="utf-8")))
+    assert prof_p.type_temperatures is not None
+    assert set(prof_p.type_temperatures.keys()) == {"noul", "choice"}
+    assert prof_p.type_temperatures["choice"] < prof_p.type_temperatures["noul"]
+
+    # 3. Mixed logits + probs across rows MUST be rejected cleanly (exit code 2)
+    mixed_lp = tmp_path / "kev_mixed_lp.jsonl"
+    mixed_lp.write_text(
+        "\n".join(
+            [
+                json.dumps({"qtype": "noul", "logits": [2.0, -1.0], "label": 0}),
+                json.dumps({"qtype": "noul", "probs": [0.8, 0.2], "label": 0}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as mix_err:
+        dm_cli.main(["refit", "--backend", "kev", "--fit-file", str(mixed_lp), "--output", str(tmp_path / "m.json")])
+    assert mix_err.value.code == 2
+
+    # 4. Invalid rows rejected cleanly (exit code 2): missing qtype, bool label, out-of-bounds label, missing target, 1-element scores
+    bad_payloads = [
+        {"qtype": None, "logits": [1.0, 2.0], "label": 1},
+        {"qtype": "noul", "logits": [1.0, 2.0], "label": True},
+        {"qtype": "noul", "logits": [1.0, 2.0], "label": 2},
+        {"qtype": "noul", "logits": [1.0, 2.0]},
+        {"qtype": "noul", "logits": [1.0], "label": 0},
+        {"qtype": "noul", "logits": [1.0, 2.0], "soft_target": [0.5, 0.3, 0.2]},
+    ]
+    for idx, bad_row in enumerate(bad_payloads):
+        bad_f = tmp_path / f"bad_{idx}.jsonl"
+        bad_f.write_text(json.dumps(bad_row) + "\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc_info:
+            dm_cli.main(
+                ["refit", "--backend", "kev", "--fit-file", str(bad_f), "--output", str(tmp_path / f"bad_out_{idx}.json")]
+            )
+        assert exc_info.value.code == 2

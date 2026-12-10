@@ -833,21 +833,70 @@ _DEFAULT_CLEAN_REPLAY_ANCHORS: tuple[dict[str, str], ...] = (
 )
 
 
+_DEFAULT_M4_GPU_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
+_DEFAULT_M5_GPU_LOCK_PATH = "/tmp/m5_gpu_validation.lock"
+
+
+def _resolve_default_gpu_lock_path() -> str:
+    held_path = os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH", "").strip()
+    if held_path:
+        return held_path
+    try:
+        from fast_shared.hw_check import probe_host_hardware
+
+        hw = probe_host_hardware()
+        if isinstance(hw, Mapping):
+            chip = str(hw.get("chip_family") or hw.get("chip") or "").strip()
+            brand = str(hw.get("brand") or "").strip()
+            if chip.upper().startswith("M5") or "APPLE M5" in brand.upper():
+                return _DEFAULT_M5_GPU_LOCK_PATH
+    except Exception:
+        pass
+    return _DEFAULT_M4_GPU_LOCK_PATH
+
+
 @contextmanager
 def acquire_hw_lock(label: str) -> Iterator[None]:
-    """Serialize Apple Silicon GPU/ANE work via `locked_swap_window` (honors inherited fast-worker locks)."""
+    """Serialize Apple Silicon GPU/ANE work via `locked_swap_window` (chip-aware & re-entrancy safe)."""
     if (
         os.environ.get("FAST_SILICON_CPU_ONLY") == "1"
         or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
-        or os.environ.get("M4_GPU_LOCK_HELD") == "1"
     ):
         yield
         return
-    from fast_shared.bench import locked_swap_window
 
-    lock_path = os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") or "/tmp/m4_gpu_validation.lock"
-    with locked_swap_window(lock_path, label=label):
+    from fast_shared.bench import is_gpu_lock_inherited, locked_swap_window
+
+    lock_path = _resolve_default_gpu_lock_path()
+    if is_gpu_lock_inherited(lock_path):
         yield
+        return
+
+    is_m4_lock = os.path.realpath(lock_path) == os.path.realpath(_DEFAULT_M4_GPU_LOCK_PATH)
+    with locked_swap_window(lock_path, label=label):
+        prev_held = os.environ.get("FAST_SILICON_GPU_LOCK_HELD")
+        prev_path = os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH")
+        prev_m4 = os.environ.get("M4_GPU_LOCK_HELD")
+        os.environ["FAST_SILICON_GPU_LOCK_HELD"] = "1"
+        os.environ["FAST_SILICON_GPU_LOCK_HELD_PATH"] = lock_path
+        if is_m4_lock:
+            os.environ["M4_GPU_LOCK_HELD"] = "1"
+        try:
+            yield
+        finally:
+            if prev_held is None:
+                os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
+            else:
+                os.environ["FAST_SILICON_GPU_LOCK_HELD"] = prev_held
+            if prev_path is None:
+                os.environ.pop("FAST_SILICON_GPU_LOCK_HELD_PATH", None)
+            else:
+                os.environ["FAST_SILICON_GPU_LOCK_HELD_PATH"] = prev_path
+            if is_m4_lock:
+                if prev_m4 is None:
+                    os.environ.pop("M4_GPU_LOCK_HELD", None)
+                else:
+                    os.environ["M4_GPU_LOCK_HELD"] = prev_m4
 
 
 def _load_jsonl_rows(path: str | Path, *, label: str) -> list[dict[str, Any]]:
@@ -867,14 +916,48 @@ def _load_jsonl_rows(path: str | Path, *, label: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _encode_playbook_prompt(tokenizer: Any, prompt_val: Any, system_val: Any = None) -> list[int]:
+def _parse_token_id_list(val: Any, *, field_name: str, ctx: str) -> list[int]:
+    if not isinstance(val, list) or not val:
+        raise ValueError(f"{ctx} {field_name} must be a non-empty list of integer token IDs")
+    out: list[int] = []
+    for tok in val:
+        if isinstance(tok, bool) or not isinstance(tok, int):
+            raise ValueError(f"{ctx} {field_name} must contain integer token IDs (got {type(tok).__name__})")
+        out.append(tok)
+    return out
+
+
+def _parse_int_len(val: Any, *, field_name: str, ctx: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{ctx} {field_name} must be an integer (got {type(val).__name__})")
+    return val
+
+
+def _encode_playbook_prompt(
+    tokenizer: Any,
+    prompt_val: Any,
+    system_val: Any = None,
+    *,
+    field_name: str = "prompt",
+    ctx: str = "",
+) -> list[int]:
+    prefix = f"{ctx} " if ctx else ""
     if isinstance(prompt_val, list):
-        messages = list(prompt_val)
-    else:
+        if not prompt_val or not all(isinstance(m, Mapping) for m in prompt_val):
+            raise ValueError(f"{prefix}{field_name} list must be non-empty chat message objects")
+        messages = [dict(m) for m in prompt_val]
+    elif isinstance(prompt_val, str):
         messages = []
-        if system_val is not None and str(system_val):
-            messages.append({"role": "system", "content": str(system_val)})
-        messages.append({"role": "user", "content": str(prompt_val)})
+        if system_val is not None:
+            if not isinstance(system_val, str):
+                raise ValueError(f"{prefix}system must be a string (got {type(system_val).__name__})")
+            if system_val:
+                messages.append({"role": "system", "content": system_val})
+        messages.append({"role": "user", "content": prompt_val})
+    else:
+        raise ValueError(
+            f"{prefix}{field_name} must be a string or list of chat message objects (got {type(prompt_val).__name__})"
+        )
     return [int(t) for t in tokenizer.encode_chat(messages, add_generation_prompt=True, enable_thinking=False)]
 
 
@@ -886,57 +969,82 @@ def _prepare_playbook_records(
 ) -> list[dict[str, Any]]:
     prepared: list[dict[str, Any]] = []
     for idx, rec in enumerate(rows):
-        if "s_full" in rec and "s_plen" in rec:
-            s_full = [int(t) for t in rec["s_full"]]
-            s_plen = int(rec["s_plen"])
+        ctx = f"{label}[{idx}]"
+        s_full_raw = rec.get("s_full")
+        s_plen_raw = rec.get("s_plen")
+        if s_full_raw is not None or s_plen_raw is not None:
+            if s_full_raw is None or s_plen_raw is None:
+                raise ValueError(f"{ctx} must provide both s_full and s_plen together")
+            s_full = _parse_token_id_list(s_full_raw, field_name="s_full", ctx=ctx)
+            s_plen = _parse_int_len(s_plen_raw, field_name="s_plen", ctx=ctx)
             if s_plen <= 0 or len(s_full) <= s_plen:
                 raise ValueError(
-                    f"{label}[{idx}] invalid pre-tokenized span: len(s_full)={len(s_full)}, s_plen={s_plen}"
+                    f"{ctx} invalid pre-tokenized span: len(s_full)={len(s_full)}, s_plen={s_plen}"
                 )
             item: dict[str, Any] = {"s_full": s_full, "s_plen": s_plen}
-            if "t_full" in rec or "t_plen" in rec:
-                if "t_full" not in rec or "t_plen" not in rec:
-                    raise ValueError(f"{label}[{idx}] must provide both t_full and t_plen together")
-                t_full = [int(t) for t in rec["t_full"]]
-                t_plen = int(rec["t_plen"])
-                if t_plen <= 0 or (len(t_full) - t_plen) != (len(s_full) - s_plen):
+            t_full_raw = rec.get("t_full")
+            t_plen_raw = rec.get("t_plen")
+            if t_full_raw is not None or t_plen_raw is not None:
+                if t_full_raw is None or t_plen_raw is None:
+                    raise ValueError(f"{ctx} must provide both t_full and t_plen together")
+                t_full = _parse_token_id_list(t_full_raw, field_name="t_full", ctx=ctx)
+                t_plen = _parse_int_len(t_plen_raw, field_name="t_plen", ctx=ctx)
+                if t_plen <= 0 or len(t_full) <= t_plen:
                     raise ValueError(
-                        f"{label}[{idx}] teacher answer span ({len(t_full) - t_plen}) must match "
-                        f"student answer span ({len(s_full) - s_plen})"
+                        f"{ctx} invalid teacher pre-tokenized span: len(t_full)={len(t_full)}, t_plen={t_plen}"
+                    )
+                if t_full[t_plen:] != s_full[s_plen:]:
+                    raise ValueError(
+                        f"{ctx} teacher answer tokens (len={len(t_full) - t_plen}) must match "
+                        f"student answer tokens (len={len(s_full) - s_plen}) exactly"
                     )
                 item["t_full"] = t_full
                 item["t_plen"] = t_plen
             for opt_key in ("topk_ids", "topk_probs", "tok_kl_w", "tok_ce_w"):
-                if opt_key in rec and rec[opt_key] is not None:
+                if rec.get(opt_key) is not None:
                     item[opt_key] = rec[opt_key]
             prepared.append(item)
             continue
 
-        if "prompt" in rec and "answer" in rec:
+        prompt_raw = rec.get("prompt")
+        answer_raw = rec.get("answer")
+        if prompt_raw is not None or answer_raw is not None:
+            if prompt_raw is None or answer_raw is None:
+                raise ValueError(f"{ctx} must provide both prompt and answer together")
+            if not isinstance(answer_raw, str):
+                raise ValueError(f"{ctx} answer must be a string (got {type(answer_raw).__name__})")
             if tokenizer is None:
-                raise ValueError(f"{label}[{idx}] requires a tokenizer to encode {{prompt, answer}} records")
-            s_prompt_ids = _encode_playbook_prompt(tokenizer, rec["prompt"], rec.get("system"))
-            ans_ids = [int(t) for t in tokenizer.encode(str(rec["answer"]), add_special_tokens=False)]
+                raise ValueError(f"{ctx} requires a tokenizer to encode {{prompt, answer}} records")
+            s_prompt_ids = _encode_playbook_prompt(
+                tokenizer, prompt_raw, rec.get("system"), field_name="prompt", ctx=ctx
+            )
+            ans_ids = [int(t) for t in tokenizer.encode(answer_raw, add_special_tokens=False)]
             if not s_prompt_ids or not ans_ids:
                 raise ValueError(
-                    f"{label}[{idx}] tokenized to empty prompt ({len(s_prompt_ids)}) or answer ({len(ans_ids)})"
+                    f"{ctx} tokenized to empty prompt ({len(s_prompt_ids)}) or answer ({len(ans_ids)})"
                 )
             item = {"s_full": s_prompt_ids + ans_ids, "s_plen": len(s_prompt_ids)}
-            if rec.get("teacher_prompt") is not None:
+            teacher_prompt_raw = rec.get("teacher_prompt")
+            if teacher_prompt_raw is not None:
+                t_sys = rec.get("teacher_system")
+                if t_sys is None:
+                    t_sys = rec.get("system")
                 t_prompt_ids = _encode_playbook_prompt(
                     tokenizer,
-                    rec["teacher_prompt"],
-                    rec.get("teacher_system", rec.get("system")),
+                    teacher_prompt_raw,
+                    t_sys,
+                    field_name="teacher_prompt",
+                    ctx=ctx,
                 )
                 if not t_prompt_ids:
-                    raise ValueError(f"{label}[{idx}] tokenized to empty teacher_prompt")
+                    raise ValueError(f"{ctx} tokenized to empty teacher_prompt")
                 item["t_full"] = t_prompt_ids + ans_ids
                 item["t_plen"] = len(t_prompt_ids)
             prepared.append(item)
             continue
 
         raise ValueError(
-            f"{label}[{idx}] must contain either {{s_full, s_plen}} or {{prompt, answer}}"
+            f"{ctx} must contain either {{s_full, s_plen}} or {{prompt, answer}}"
         )
     return prepared
 
@@ -962,10 +1070,13 @@ def _cmd_compile_playbook(args: argparse.Namespace) -> int:
         paths = resolve_paths(args.home)
         model = FastGemma4Model(paths=paths, model_dir=args.model_dir)
 
-        needs_tok = any("s_full" not in r or "s_plen" not in r for r in raw_playbook) or (
-            raw_clean is not None and any("s_full" not in r or "s_plen" not in r for r in raw_clean)
+        needs_tok = any(
+            r.get("s_full") is None or r.get("s_plen") is None for r in raw_playbook
+        ) or (
+            raw_clean is not None
+            and any(r.get("s_full") is None or r.get("s_plen") is None for r in raw_clean)
         )
-        tok_path = getattr(model, "tokenizer_json", None)
+        tok_path = getattr(model, "tokenizer_json", None) or None
         if tok_path is None and args.model_dir:
             cand = Path(args.model_dir).expanduser() / "tokenizer.json"
             if cand.is_file():
@@ -976,20 +1087,25 @@ def _cmd_compile_playbook(args: argparse.Namespace) -> int:
                 tok_path = cand
 
         tokenizer: Any | None = None
-        if needs_tok or (raw_clean is None and tok_path is not None):
+        if needs_tok or raw_clean is None:
             if tok_path is None:
+                if raw_clean is None:
+                    raise FileNotFoundError(
+                        "Cannot compile playbook without --clean-replay-file when tokenizer.json is "
+                        "unavailable to tokenize default clean replay anchors; pass --clean-replay-file "
+                        "or provide a model checkpoint with tokenizer.json."
+                    )
                 raise FileNotFoundError("Could not locate tokenizer.json required to tokenize playbook records")
             tokenizer = FastGemma4Tokenizer(tok_path)
 
         pb_records = _prepare_playbook_records(raw_playbook, tokenizer, label="playbook-file")
         if raw_clean is not None:
             clean_records = _prepare_playbook_records(raw_clean, tokenizer, label="clean-replay-file")
-        elif tokenizer is not None:
+        else:
+            assert tokenizer is not None
             clean_records = _prepare_playbook_records(
                 _DEFAULT_CLEAN_REPLAY_ANCHORS, tokenizer, label="default-clean-replay"
             )
-        else:
-            clean_records = [{"s_full": list(r["s_full"]), "s_plen": int(r["s_plen"])} for r in pb_records]
 
         out_dir = Path(args.output_dir).expanduser().resolve()
         cfg = PlaybookCompileConfig(

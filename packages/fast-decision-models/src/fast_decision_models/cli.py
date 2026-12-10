@@ -546,7 +546,7 @@ def _cmd_refit(args: argparse.Namespace) -> int:
         for idx, row in enumerate(rows):
             if not isinstance(row, dict):
                 raise ValueError(f"Kev fit row {idx} must be a JSON object.")
-            raw_qt = row.get("qtype") if "qtype" in row else row.get("type")
+            raw_qt = row.get("qtype") if row.get("qtype") is not None else row.get("type")
             if not isinstance(raw_qt, str) or not raw_qt.strip():
                 raise ValueError(f"Kev fit row {idx} requires a non-empty string qtype.")
             qtypes.append(raw_qt.strip())
@@ -579,7 +579,7 @@ def _cmd_refit(args: argparse.Namespace) -> int:
             else:
                 raw_softs.append(None)
 
-            lbl_val = row["label"] if "label" in row else row.get("gold_idx")
+            lbl_val = row.get("label") if row.get("label") is not None else row.get("gold_idx")
             if lbl_val is not None:
                 if type(lbl_val) is not int or not (0 <= lbl_val < len(vec)):
                     raise ValueError(f"Kev fit row {idx} label must be an integer in [0, {len(vec)}).")
@@ -597,11 +597,9 @@ def _cmd_refit(args: argparse.Namespace) -> int:
             use_logits = False
             vectors = raw_vecs
         else:
-            use_logits = True
-            vectors = [
-                np.log(np.clip(check_probability_validity(v, eps=1e-30), 1e-30, 1.0)).tolist() if is_p else v
-                for v, is_p in zip(raw_vecs, row_is_prob, strict=True)
-            ]
+            raise ValueError(
+                "Kev fit file cannot mix probability rows and raw logit rows; use one consistent representation."
+            )
 
         all_soft = all(s is not None for s in raw_softs)
         none_soft = all(s is None for s in raw_softs)

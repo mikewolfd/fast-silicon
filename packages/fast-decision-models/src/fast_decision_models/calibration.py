@@ -1261,7 +1261,22 @@ def fit_calibrated_profile(
                     eff_values, qtypes, temp, type_mults, from_probs=eff_from_probs
                 )
             else:
-                cal_p = apply_multiclass_temperature(eff_values, temp, from_probs=eff_from_probs)
+                logp_rows_check, is_rect_check = _normalize_logp_rows(
+                    eff_values, from_probs=eff_from_probs, eps=1e-30
+                )
+                if not is_rect_check:
+                    raise ValueError(
+                        "OOS thresholding with oos_labels/oos_index requires uniform class width K across all rows "
+                        "(got ragged variable-K inputs)."
+                    )
+                cal_p = apply_multiclass_temperature(
+                    _np().stack(logp_rows_check, axis=0), temp, from_probs=False
+                )
+            if isinstance(cal_p, list):
+                raise ValueError(
+                    "OOS thresholding with oos_labels/oos_index requires uniform class width K across all rows "
+                    "(got ragged variable-K inputs)."
+                )
             tau_oos = fit_oos_threshold(cal_p, oos_labels, oos_index=int(oos_index), metric=oos_metric)
         return CalibrationProfile(
             model_id=model_id,

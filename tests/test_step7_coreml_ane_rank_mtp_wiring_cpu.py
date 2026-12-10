@@ -79,8 +79,11 @@ def test_embedding_rank_wired_into_eg2_cli_and_roofline_audit(
 
 
 def test_pplx_export_coreai_parser_and_mtp_circuit_breakers() -> None:
+    import mlx.core as mx
+
     from fast_gemma4.mtp_drafter import Gemma4MtpDrafter
     from fast_pplx.cli import build_parser as pplx_parser
+    from fast_qwen3.model import Qwen3Config
     from fast_qwen3.mtp_drafter import Qwen3MtpDrafter
     from fast_shared.mtp_breaker import MtpCircuitBreaker
 
@@ -94,4 +97,44 @@ def test_pplx_export_coreai_parser_and_mtp_circuit_breakers() -> None:
     assert isinstance(b_q3, MtpCircuitBreaker)
     assert isinstance(b_q3_grammar, MtpCircuitBreaker)
     assert b_q3 is not b_q3_grammar
-    assert not hasattr(Qwen3MtpDrafter.__new__(Qwen3MtpDrafter), "circuit_breaker")
+
+    # Real Qwen3MtpDrafter.__init__ instantiation on CPU must NOT set an unused `self.circuit_breaker` attribute
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        cfg = Qwen3Config(
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=32,
+            vocab_size=64,
+            full_attention_interval=1,
+            mtp_num_hidden_layers=1,
+        )
+        h, inter, hd = cfg.hidden_size, cfg.intermediate_size, cfg.head_dim
+        q_dim = cfg.num_attention_heads * hd
+        kv_dim = cfg.num_key_value_heads * hd
+        w_mtp = {
+            "mtp.pre_fc_norm_embedding.weight": mx.ones((h,), dtype=mx.bfloat16),
+            "mtp.pre_fc_norm_hidden.weight": mx.ones((h,), dtype=mx.bfloat16),
+            "mtp.fc.weight": mx.zeros((h, 2 * h), dtype=mx.bfloat16),
+            "mtp.norm.weight": mx.ones((h,), dtype=mx.bfloat16),
+            "mtp.layers.0.input_layernorm.weight": mx.ones((h,), dtype=mx.bfloat16),
+            "mtp.layers.0.post_attention_layernorm.weight": mx.ones((h,), dtype=mx.bfloat16),
+            "mtp.layers.0.self_attn.q_proj.weight": mx.zeros((2 * q_dim, h), dtype=mx.bfloat16),
+            "mtp.layers.0.self_attn.k_proj.weight": mx.zeros((kv_dim, h), dtype=mx.bfloat16),
+            "mtp.layers.0.self_attn.v_proj.weight": mx.zeros((kv_dim, h), dtype=mx.bfloat16),
+            "mtp.layers.0.self_attn.o_proj.weight": mx.zeros((h, q_dim), dtype=mx.bfloat16),
+            "mtp.layers.0.self_attn.q_norm.weight": mx.ones((hd,), dtype=mx.bfloat16),
+            "mtp.layers.0.self_attn.k_norm.weight": mx.ones((hd,), dtype=mx.bfloat16),
+            "mtp.layers.0.mlp.gate_proj.weight": mx.zeros((inter, h), dtype=mx.bfloat16),
+            "mtp.layers.0.mlp.up_proj.weight": mx.zeros((inter, h), dtype=mx.bfloat16),
+            "mtp.layers.0.mlp.down_proj.weight": mx.zeros((h, inter), dtype=mx.bfloat16),
+        }
+        drafter = Qwen3MtpDrafter(cfg, w_mtp, norm_add_one=False)
+        assert not hasattr(drafter, "circuit_breaker")
+        assert isinstance(drafter.make_circuit_breaker(has_grammar=False, single_submission=False), MtpCircuitBreaker)
+    finally:
+        mx.set_default_device(prev_dev)
