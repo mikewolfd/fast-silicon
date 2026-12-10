@@ -465,6 +465,7 @@ class FastQwen4Engine:
         prefix_disk_admission_min_hits: int = 2,
         prefix_disk_pin_sessions: bool = False,
         prefix_disk_snapshot_stride: int = 2,
+        prefix_disk_snapshot_codec: str = "auto",
         **load_options,
     ):
         if prefill_chunk_size < 1:
@@ -536,6 +537,11 @@ class FastQwen4Engine:
         self.prefix_disk_admission_min_hits: int = int(prefix_disk_admission_min_hits)
         self.prefix_disk_pin_sessions: bool = bool(prefix_disk_pin_sessions)
         self.prefix_disk_snapshot_stride: int = int(prefix_disk_snapshot_stride)
+        from fast_shared.prefix_disk import resolve_snapshot_codec
+
+        snap_codec_norm = str(prefix_disk_snapshot_codec).strip().lower()
+        resolve_snapshot_codec(snap_codec_norm)
+        self.prefix_disk_snapshot_codec: str = snap_codec_norm
         self.prefix_disk_store: Any | None = None
         if prefix_disk_dir is not None and resolved_prefix_budget_bytes != 0:
             from fast_shared.prefix_disk import PrefixDiskStore
@@ -546,6 +552,7 @@ class FastQwen4Engine:
                 min_disk_tokens=self.prefix_disk_min_tokens,
                 admission_min_hits=self.prefix_disk_admission_min_hits,
                 pin_session=self.prefix_disk_pin_sessions,
+                snapshot_codec=self.prefix_disk_snapshot_codec,
             )
         self._lock = RLock()
         self._limits = Qwen4MemoryLimits()
@@ -2473,6 +2480,7 @@ class FastQwen4Engine:
                     prefix_disk_admission_min_hits=self.prefix_disk_admission_min_hits,
                     prefix_disk_pin_sessions=self.prefix_disk_pin_sessions,
                     prefix_disk_snapshot_stride=self.prefix_disk_snapshot_stride,
+                    prefix_disk_snapshot_codec=self.prefix_disk_snapshot_codec,
                     prefix_disk_store=self.prefix_disk_store,
                     speculative=speculative,
                 )

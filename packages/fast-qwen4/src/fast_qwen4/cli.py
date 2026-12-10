@@ -56,16 +56,25 @@ def _add_prefix_disk_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Pin session prefixes for 1st-turn L2 SSD persistence",
     )
+    parser.add_argument(
+        "--prefix-disk-snapshot-codec",
+        default="auto",
+        choices=("auto", "statetier_vint8", "none"),
+        help="Resting .pfxs GDN snapshot compression codec (auto->none lossless, opt-in statetier_vint8, none)",
+    )
 
 
 def _format_prefix_disk_status(args: argparse.Namespace) -> str:
     if not getattr(args, "prefix_disk_dir", None):
         return "off"
+    snap_codec = str(getattr(args, "prefix_disk_snapshot_codec", "auto"))
+    codec_part = "" if snap_codec == "auto" else f",snapshot_codec={snap_codec}"
     return (
         f"on(budget_mb={int(getattr(args, 'prefix_disk_budget_mb', 2048))},"
         f"min_tokens={int(getattr(args, 'prefix_disk_min_tokens', 2048))},"
         f"admission_min_hits={int(getattr(args, 'prefix_disk_admission_min_hits', 2))},"
-        f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))})"
+        f"pin_sessions={bool(getattr(args, 'prefix_disk_pin_sessions', False))}"
+        f"{codec_part})"
     )
 
 
@@ -272,6 +281,11 @@ def _validate_common_args(args: argparse.Namespace) -> None:
             raise ValueError(f"--prefix-disk-min-tokens must be >= 1024, got {min_tok}")
         if min_hits < 2:
             raise ValueError(f"--prefix-disk-admission-min-hits must be >= 2, got {min_hits}")
+        snap_codec = str(getattr(args, "prefix_disk_snapshot_codec", "auto")).strip().lower()
+        if snap_codec not in ("auto", "statetier_vint8", "none"):
+            raise ValueError(
+                f"--prefix-disk-snapshot-codec must be 'auto', 'statetier_vint8', or 'none', got {snap_codec!r}"
+            )
 
 
 def _load_schema_file(path_str: str | None) -> dict[str, Any] | None:
@@ -384,6 +398,9 @@ def _engine_kwargs(
         )
         kwargs["prefix_disk_pin_sessions"] = bool(
             getattr(args, "prefix_disk_pin_sessions", False)
+        )
+        kwargs["prefix_disk_snapshot_codec"] = str(
+            getattr(args, "prefix_disk_snapshot_codec", "auto")
         )
     return kwargs
 

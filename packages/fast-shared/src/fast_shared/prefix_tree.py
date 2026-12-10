@@ -346,6 +346,12 @@ class PrefixTree:
             return len(self._nodes)
 
     @property
+    def disk_snapshot_codec(self) -> str | None:
+        """Return configured `snapshot_codec` of the attached `PrefixDiskStore`, if any."""
+        ds = self.disk_store
+        return getattr(ds, "snapshot_codec", None) if ds is not None else None
+
+    @property
     def snapshot_count(self) -> int:
         with self._lock:
             return sum(1 for n in self._nodes.values() if n.snapshot is not None)
@@ -1755,6 +1761,11 @@ class PrefixTree:
                         "disk_session_reclaimed": int(dst.get("disk_session_reclaimed", 0)),
                         "written_bytes": int(dst["written_bytes"]),
                         "read_bytes": int(dst["read_bytes"]),
+                        "statetier_encoded_tensors": int(dst.get("statetier_encoded_tensors", 0)),
+                        "statetier_decoded_tensors": int(dst.get("statetier_decoded_tensors", 0)),
+                        "statetier_raw_bytes": int(dst.get("statetier_raw_bytes", 0)),
+                        "statetier_compressed_bytes": int(dst.get("statetier_compressed_bytes", 0)),
+                        "statetier_bytes_saved": int(dst.get("statetier_bytes_saved", 0)),
                     }
                 )
             return out
