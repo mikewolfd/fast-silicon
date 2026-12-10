@@ -450,22 +450,84 @@ class _MatcherRoundTx:
                 raise RuntimeError("Cloned grammar matcher failed to replay staged tokens")
         self.work = clone
 
+    @staticmethod
+    def _unwrap_base_matcher(matcher: Any) -> Any:
+        """Unwrap guard / sync wrappers (`kind_m`, `_inner`) down to the unguarded base matcher."""
+        cur = matcher
+        seen: set[int] = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            kind_m = getattr(cur, "kind_m", None)
+            if kind_m is not None:
+                cur = kind_m
+                continue
+            inner = getattr(cur, "_inner", None)
+            if inner is not None:
+                cur = inner
+                continue
+            break
+        return cur
+
+    @classmethod
+    def _base_matcher_accepts_token(cls, work: Any, tok_id: int) -> bool:
+        """Non-destructively verify whether the unguarded base matcher accepts `tok_id`."""
+        base = cls._unwrap_base_matcher(work)
+        if base is None or base is work:
+            return False
+        val_fn = getattr(base, "validate_tokens", None)
+        if callable(val_fn):
+            raw = val_fn([int(tok_id)])
+            return raw if isinstance(raw, bool) else (int(raw) == 1)
+        try_fn = getattr(base, "try_consume_tokens", None)
+        rb_fn = getattr(base, "rollback", None)
+        if callable(try_fn) and callable(rb_fn):
+            n_probe = int(try_fn([int(tok_id)]))
+            if n_probe == 1:
+                rollback_matcher_exact(base, 1)
+                return True
+            return False
+        return False
+
+    def _consume_live_zc_span(self, toks: list[int]) -> None:
+        """Consume `toks` via non-poisoning `try_consume_tokens`, permitting guard-only fail-open / forced FF commits."""
+        pos = 0
+        total = len(toks)
+        while pos < total:
+            rem = toks[pos:]
+            n_ok = int(self.work.try_consume_tokens(rem))
+            if n_ok > 0:
+                self._zc_consumed += n_ok
+                self._staged_tokens.extend(rem[:n_ok])
+                pos += n_ok
+                if pos >= total:
+                    return
+            rem_tok = toks[pos]
+            if self._base_matcher_accepts_token(self.work, rem_tok):
+                ok = self.work.consume_token(rem_tok)
+                if ok is False:
+                    raise RuntimeError(
+                        f"Grammar matcher failed to commit guard-overridden token {rem_tok} (consumed {pos}/{total})"
+                    )
+                self._zc_consumed += 1
+                self._staged_tokens.append(rem_tok)
+                pos += 1
+            else:
+                raise RuntimeError(
+                    f"Grammar matcher failed to consume token {rem_tok} (consumed {pos}/{total})"
+                )
+
     def consume_token(self, tok_id: int) -> None:
         if self.work is None:
             return
         tid = int(tok_id)
         self._promote_to_copy_if_needed(1)
         if self._using_live and self._has_zc:
-            n_ok = int(self.work.try_consume_tokens([tid]))
-            if n_ok > 0:
-                self._zc_consumed += n_ok
-            if n_ok != 1:
-                raise RuntimeError(f"Grammar matcher failed to consume token {tid} (consumed {n_ok}/1)")
+            self._consume_live_zc_span([tid])
         else:
             ok = self.work.consume_token(tid)
             if ok is False:
                 raise RuntimeError(f"Grammar matcher failed to consume token {tid}")
-        self._staged_tokens.append(tid)
+            self._staged_tokens.append(tid)
 
     def consume_tokens(self, tok_ids: Sequence[int]) -> None:
         if self.work is None or not tok_ids:
@@ -473,16 +535,12 @@ class _MatcherRoundTx:
         toks = [int(t) for t in tok_ids]
         self._promote_to_copy_if_needed(len(toks))
         if self._using_live and self._has_zc:
-            n_ok = int(self.work.try_consume_tokens(toks))
-            if n_ok > 0:
-                self._zc_consumed += n_ok
-            if n_ok != len(toks):
-                raise RuntimeError(f"Grammar matcher failed to consume token span (consumed {n_ok}/{len(toks)})")
+            self._consume_live_zc_span(toks)
         else:
             ok = self.work.consume_tokens(toks)
             if ok is False:
                 raise RuntimeError(f"Grammar matcher failed to consume token span of length {len(toks)}")
-        self._staged_tokens.extend(toks)
+            self._staged_tokens.extend(toks)
 
     def rollback(self) -> None:
         if self._using_live and self._has_zc and self._orig is not None:
@@ -2555,6 +2613,15 @@ class FastQwen3Engine:
                     pending_tokens = []
                     break
 
+                step_router_snap = (
+                    router._last_spec_route,
+                    router.transitions_suffix_to_mtp,
+                    router.transitions_mtp_to_suffix,
+                    router.consec_suffix_misses,
+                    router.k0_steps,
+                    router.hysteresis_suppressed_steps,
+                    extra_k0_steps,
+                )
                 if (
                     use_spec
                     and len(pending_tokens) == 1
@@ -2599,12 +2666,6 @@ class FastQwen3Engine:
                             )
 
                     cap_k_mtp = min(draft_k, rem_draft_room) if use_native_mtp else 0
-                    pre_route_state = (
-                        router._last_spec_route,
-                        router.transitions_suffix_to_mtp,
-                        router.transitions_mtp_to_suffix,
-                        router.consec_suffix_misses,
-                    )
                     route = router.choose_route(
                         suffix_drafts,
                         has_mtp=bool(use_native_mtp and mtp_catchup is not None and self.mtp_drafter is not None),
@@ -2930,7 +2991,10 @@ class FastQwen3Engine:
                                 router.transitions_suffix_to_mtp,
                                 router.transitions_mtp_to_suffix,
                                 router.consec_suffix_misses,
-                            ) = pre_route_state
+                                router.k0_steps,
+                                router.hysteresis_suppressed_steps,
+                                extra_k0_steps,
+                            ) = step_router_snap
                             if matcher_tx is not None:
                                 matcher_tx.rollback()
                             _restore_target_cache(cache, target_snap)
@@ -2944,7 +3008,7 @@ class FastQwen3Engine:
                                 router._last_spec_route,
                                 router.transitions_suffix_to_mtp,
                                 router.transitions_mtp_to_suffix,
-                            ) = pre_route_state[:3]
+                            ) = step_router_snap[:3]
                             extra_k0_steps += 1
                         else:
                             if matcher_tx is not None:
@@ -3168,6 +3232,15 @@ class FastQwen3Engine:
                         ]
                         mtp_catchup.enqueue_pairs(k0_span, h_pairs_k0, start_pos=mtp_pos)
                 except BaseException:
+                    (
+                        router._last_spec_route,
+                        router.transitions_suffix_to_mtp,
+                        router.transitions_mtp_to_suffix,
+                        router.consec_suffix_misses,
+                        router.k0_steps,
+                        router.hysteresis_suppressed_steps,
+                        extra_k0_steps,
+                    ) = step_router_snap
                     if matcher_tx_k0 is not None:
                         matcher_tx_k0.rollback()
                     _restore_target_cache(cache, target_snap_k0)

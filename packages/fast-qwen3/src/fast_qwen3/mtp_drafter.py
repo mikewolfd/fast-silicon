@@ -424,6 +424,10 @@ def _snapshot_kv_cache(cache: Any, *, copy_buffers: bool = False) -> tuple[Any, 
     if isinstance(cache, GrowingKVCache):
         if not copy_buffers:
             return ("growing_off", int(cache.offset), hist_copy)
+        if cache._qcache is not None and int(cache.offset) > 0:
+            raise RuntimeError(
+                "copy_buffers=True snapshot is unsupported on non-empty quantized GrowingKVCache"
+            )
         k_ref = cache.keys[:] if cache.keys is not None else None
         v_ref = cache.values[:] if cache.values is not None else None
         ks_ref = cache.k_scales[:] if cache.k_scales is not None else None

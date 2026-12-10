@@ -1940,29 +1940,30 @@ def test_p0_kv_snapshot_zero_array_refs_and_quantized_forward_restore_fails_clos
     assert s_ovf[0][0] == "growing_buf"
     assert _contains_mx_array(s_ovf[0])
 
-    # 4. P2-1: quantized `GrowingKVCache` forward restore (`cur_off < full_off`) fails closed with `RuntimeError`!
+    # 4. P2-1: quantized `GrowingKVCache` rejects `copy_buffers=True` when non-empty AND forward restore fails closed!
     q_kv = GrowingKVCache(step=64, kv_i8="q8")
     q_k = mx.zeros((1, 2, 4, 64), dtype=mx.bfloat16)
     q_v = mx.zeros((1, 2, 4, 64), dtype=mx.bfloat16)
     _ = q_kv.update_and_fetch(q_k, q_v)
     assert q_kv.offset == 4
-    q_buf_snap = _snapshot_kv_cache(q_kv, copy_buffers=True)
+    with pytest.raises(RuntimeError, match="copy_buffers=True snapshot is unsupported"):
+        _snapshot_kv_cache(q_kv, copy_buffers=True)
     q_off_snap = _snapshot_kv_cache(q_kv, copy_buffers=False)
     q_kv.rewind_to(1)
     assert q_kv.offset == 1
     with pytest.raises(RuntimeError, match="quantized GrowingKVCache forward"):
-        _restore_kv_cache(q_kv, q_buf_snap)
+        _restore_kv_cache(q_kv, ("growing_buf", 4, 4, None, None, None, None, None, None))
     with pytest.raises(RuntimeError, match="offset-only GrowingKVCache snapshot forward"):
         _restore_kv_cache(q_kv, q_off_snap)
 
 
 def test_p1_2_whitespace_guard_history_preserved_across_260_mtp_filter_probes(tmp_path: Path) -> None:
-    """P1-2: `_preserve_whitespace_guard` around `filter_drafts_with_grammar` preserves `_history` across >= 260 probes."""
+    """P1-2: `_preserve_whitespace_guard` preserves full 256-entry `_history` across 270 non-empty MTP filter probes."""
     tok = _make_byte_tokenizer(tmp_path)
     schema = {
         "type": "object",
-        "properties": {"name": {"type": "string", "minLength": 2, "maxLength": 16}},
-        "required": ["name"],
+        "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 400}},
+        "required": ["text"],
         "additionalProperties": False,
     }
     gh = GrammarHelper(
@@ -1972,19 +1973,27 @@ def test_p1_2_whitespace_guard_history_preserved_across_260_mtp_filter_probes(tm
         whitespace_flexible=True,
     )
     ws_prof = get_whitespace_profile(gh.ltok)
+
+    # `GrammarHelper.new_matcher()` ALREADY consumes `gh.upfront_ff`; advance into string with >= 260 valid tokens!
+    full_prefix_ids = list(tok.encode('{"text":"' + ("a" * 260), add_special_tokens=False))
+    upfront = list(gh.upfront_ff)
+    assert full_prefix_ids[: len(upfront)] == upfront
+    rem_prefix = full_prefix_ids[len(upfront) :]
+    assert len(rem_prefix) >= 260
+
     guard = WhitespaceGuard(limit=16, profile=ws_prof)
     matcher = WhitespaceGuardedMatcher(gh.new_matcher(), guard)
-    # Consume upfront prefix so matcher is inside JSON object
-    if gh.upfront_ff:
-        matcher.consume_tokens(list(gh.upfront_ff))
+    assert matcher.consume_tokens(rem_prefix) is True
+    assert matcher.is_stopped() is False
+    assert len(guard._history) == WhitespaceGuard._HISTORY_LIMIT == 256
     pre_hist = list(guard._history)
     pre_live = (guard.in_string, guard.escaped, guard.run)
 
-    # Probe 270 times (> _HISTORY_LIMIT=256!) with valid + invalid draft tokens under `_preserve_whitespace_guard`
-    probe_ids = list(tok.encode(' "name": "ab"}', add_special_tokens=False))[:4]
+    # 1. Protected: 270 probes return non-empty drafts AND preserve exact 256-entry `_history` + live state!
+    probe_ids = list(tok.encode("bbbb", add_special_tokens=False))
     for _ in range(270):
         with _preserve_whitespace_guard(matcher):
-            _ = filter_drafts_with_grammar(
+            filtered = filter_drafts_with_grammar(
                 probe_ids,
                 matcher,
                 tok.stop_token_ids,
@@ -1992,8 +2001,90 @@ def test_p1_2_whitespace_guard_history_preserved_across_260_mtp_filter_probes(tm
                 vocab_size=tok.vocab_size,
                 new_to_old=np.arange(tok.vocab_size, dtype=np.int32),
             )
+        assert len(filtered) >= 1
+    assert matcher.is_stopped() is False
+    assert len(guard._history) == 256
     assert list(guard._history) == pre_hist
     assert (guard.in_string, guard.escaped, guard.run) == pre_live
+
+    # 2. Negative control: WITHOUT `_preserve_whitespace_guard`, `filter_drafts_with_grammar` erodes `_history < 256`!
+    guard_u = WhitespaceGuard(limit=16, profile=ws_prof)
+    matcher_u = WhitespaceGuardedMatcher(gh.new_matcher(), guard_u)
+    assert matcher_u.consume_tokens(rem_prefix) is True
+    assert matcher_u.is_stopped() is False
+    assert len(guard_u._history) == 256
+    filtered_u = filter_drafts_with_grammar(
+        probe_ids,
+        matcher_u,
+        tok.stop_token_ids,
+        json_gram=gh,
+        vocab_size=tok.vocab_size,
+        new_to_old=np.arange(tok.vocab_size, dtype=np.int32),
+    )
+    assert len(filtered_u) >= 1
+    assert len(guard_u._history) < 256
+
+
+def test_p1_1_matcher_round_tx_attack_b2_forced_ff_and_non_poisoning_reject(tmp_path: Path) -> None:
+    """P1-1: `_MatcherRoundTx` commits guard-blocked forced FF (Attack B2) without poisoning `LLMatcher` on invalid tokens."""
+    import llguidance
+
+    tok = _make_byte_tokenizer(tmp_path)
+    gh = GrammarHelper(
+        tok,
+        {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]},
+        new_to_old=np.arange(tok.vocab_size, dtype=np.int32),
+        whitespace_flexible=True,
+    )
+    ws_prof = get_whitespace_profile(gh.ltok)
+    # Attack B2 grammar: forces 3 literal leading spaces ("   ") exceeding `WhitespaceGuard(limit=2)` before `"ok"`!
+    lark_ws3 = llguidance.grammar_from("lark", 'start: "   " "ok"')
+
+    # A. Attack B2 forced whitespace FF (`"   "`) > `limit=2`: `try_consume_tokens` blocks it,
+    #    but `_MatcherRoundTx` verifies base `LLMatcher` accepts it and commits cleanly!
+    guard_b2 = WhitespaceGuard(limit=2, profile=ws_prof)
+    m_b2 = WhitespaceGuardedMatcher(llguidance.LLMatcher(gh.ltok, lark_ws3), guard_b2)
+    ff_ws3 = list(m_b2.compute_ff_tokens())
+    ws3_ids = list(tok.encode("   ", add_special_tokens=False))
+    assert ff_ws3[: len(ws3_ids)] == ws3_ids
+    # Confirm raw `try_consume_tokens` actually blocks the 3rd space under `limit=2`!
+    n_raw = int(m_b2.try_consume_tokens(ws3_ids))
+    assert n_raw < len(ws3_ids)
+    if n_raw > 0:
+        assert m_b2.rollback(n_raw) is not False
+
+    tx_b2 = _MatcherRoundTx(m_b2)
+    tx_b2.consume_tokens(ws3_ids)
+    assert m_b2.is_stopped() is False
+    ok_ids = list(tok.encode("ok", add_special_tokens=False))
+    assert bool(m_b2.validate_tokens(ok_ids)) is True
+    # Rollback cleanly restores pre-round state (past `"   "` undone!)
+    tx_b2.rollback()
+    assert m_b2.is_stopped() is False
+    assert guard_b2.run == 0
+    assert list(m_b2.compute_ff_tokens())[: len(ws3_ids)] == ws3_ids
+
+    # Re-commit cleanly for positive commit verification
+    tx_b2_commit = _MatcherRoundTx(m_b2)
+    tx_b2_commit.consume_tokens(ff_ws3)
+    committed_m = tx_b2_commit.commit()
+    assert committed_m is m_b2
+    assert committed_m.is_accepting() is True
+
+    # B. Genuine inner-grammar rejection (`"z"`): raises RuntimeError, leaves `LLMatcher` UNPOISONED,
+    #    and `rollback()` restores prior committed valid token cleanly!
+    guard_rej = WhitespaceGuard(limit=2, profile=ws_prof)
+    m_rej = WhitespaceGuardedMatcher(llguidance.LLMatcher(gh.ltok, lark_ws3), guard_rej)
+    bad_z = int(tok.encode("z", add_special_tokens=False)[0])
+    tx_rej = _MatcherRoundTx(m_rej)
+    tx_rej.consume_token(ws3_ids[0])  # Valid 1st space
+    with pytest.raises(RuntimeError, match="failed to consume token"):
+        tx_rej.consume_token(bad_z)  # Genuine inner-grammar rejection!
+    assert m_rej.is_stopped() is False  # `LLMatcher` NOT poisoned!
+    tx_rej.rollback()
+    assert m_rej.is_stopped() is False
+    assert guard_rej.run == 0
+    assert list(m_rej.compute_ff_tokens())[: len(ws3_ids)] == ws3_ids
 
 
 def test_p1_3_matcher_round_tx_reject_and_cap_overrun_fail_closed() -> None:
@@ -2159,3 +2250,29 @@ def test_p1_4_and_p2_2_p2_3_grammar_cache_concurrency_no_phantom_transitions_and
         assert res_pad.items[0].token_ids == padded_sched[:-1]
         assert all(0 <= t < tok.vocab_size for t in res_pad.items[0].token_ids)
         assert res_pad.stats["mtp_rounds"] >= 1
+
+    # D. P2-2: Failed `K=0` step rolls back `router.k0_steps` / `extra_k0_steps` so `last_spec_stats` never counts it!
+    k0_fail_target = _ScriptedCascadeTargetModel(tok.vocab_size, tok.eos_token_id, [safe[1], safe[2], safe[3], tok.eos_token_id], hidden_size=4096)
+    orig_k0_fh = k0_fail_target.forward_hidden
+    call_n = {"n": 0}
+
+    def _boom_on_first_k0(tokens: mx.array, cache: Any, **kw: Any) -> mx.array:
+        call_n["n"] += 1
+        if call_n["n"] >= 2:  # Call 1 is prefill; call 2 is the hysteresis K=0 decode step!
+            raise RuntimeError("injected k0 failure")
+        return orig_k0_fh(tokens, cache, **kw)
+
+    monkeypatch.setattr(k0_fail_target, "forward_hidden", _boom_on_first_k0)
+    with FastQwen3Engine(model=k0_fail_target, tokenizer=tok, mtp_drafter=mtp_pad, warmup=False, prefix_cache_mb=0) as eng_k0f:
+        with pytest.raises(RuntimeError, match="injected k0 failure"):
+            eng_k0f.generate(
+                "cold k0 fail prompt",
+                max_tokens=10,
+                temperature=0.0,
+                speculative=True,
+                suffix_cascade=True,
+                cascade_hysteresis_k0=2,
+            )
+        assert eng_k0f.last_spec_stats is not None
+        assert eng_k0f.last_spec_stats["k0_steps"] == 0
+        assert eng_k0f.last_spec_stats["hysteresis_suppressed_steps"] == 0
