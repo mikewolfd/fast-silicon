@@ -43,10 +43,19 @@ from typing import Any, Literal
 
 from . import legacy_lock
 from .eviction import EvictionResult, IdleEvictHttpHook
-from .executor import ExecutionReceipt, ExecutionSpec, JobExecutor, RunningProcessHandle
+from .executor import (
+    ExecutionReceipt,
+    ExecutionSpec,
+    JobExecutor,
+    RunningProcessHandle,
+    _force_kill_and_reap_pgid,
+)
 from .legacy_lock import (
     DEFAULT_M4_LOCK_PATH,
     DEFAULT_M5_LOCK_PATH,
+    GENERIC_GPU_LOCK_HELD_ENV,
+    GPU_LOCK_HELD_PATH_ENV,
+    M4_LOCK_HELD_ENV,
     LegacyLockBusyError,
     canonical_lock_path,
     is_lock_busy,
@@ -55,6 +64,7 @@ from .models import (
     ANE_WORKLOAD_CLASSES,
     CPU_WORKLOAD_CLASSES,
     GPU_WORKLOAD_CLASSES,
+    MEM_WORKLOAD_CLASSES,
     RECEIPT_SCHEMA_VERSION,
     BurdenState,
     JobReceipt,
@@ -73,6 +83,7 @@ from .models import (
 from .placement import (
     PlacementBackend,
     PlacementRequest,
+    build_child_env,
     compute_safe_wired_limit_bytes,
     create_placement_backend,
 )
@@ -112,6 +123,8 @@ _FREE_UMA_RECLAIM_WAIT_SEC = 3.0
 _MAX_NODE_ID_LEN = 128
 _DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 _PREFLIGHT_MAX_TIMEOUT_SEC = 30.0
+_PREFLIGHT_POLL_SLICE_SEC = 0.05
+_PREFLIGHT_MAX_OUTPUT_BYTES = 256 * 1024
 _PREFLIGHT_SNIPPET_MAX_CHARS = 400
 _CACHED_WEIGHT_EXTENSIONS: tuple[str, ...] = (
     ".safetensors",
@@ -119,8 +132,12 @@ _CACHED_WEIGHT_EXTENSIONS: tuple[str, ...] = (
     ".npz",
     ".mlmodelc",
     ".aimodel",
+    ".gguf",
+    ".mlx",
 )
 _MAX_DISCOVERED_WEIGHTS = 256
+_MAX_WEIGHT_SCAN_ENTRIES_PER_DIR = 2000
+_WEIGHT_SCAN_DEADLINE_SEC = 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -268,49 +285,96 @@ def derive_node_id(
     return cleaned
 
 
-def _dir_has_weight_files(root: Path, *, max_depth: int = 2) -> bool:
+def _dir_has_weight_files(
+    root: Path,
+    *,
+    max_depth: int = 2,
+    max_entries_per_dir: int = _MAX_WEIGHT_SCAN_ENTRIES_PER_DIR,
+    deadline_mono: float | None = None,
+) -> bool:
     """Return True iff ``root`` contains at least one real weight file or ``.mlmodelc`` bundle."""
+    per_dir_cap = max(1, int(max_entries_per_dir))
     try:
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            return False
         if not root.is_dir():
             return False
-        stack: list[tuple[Path, int]] = [(root, 0)]
+        stack: list[tuple[str, int]] = [(os.fspath(root), 0)]
         while stack:
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                return False
             cur, depth = stack.pop()
+            scanned = 0
             try:
-                entries = list(cur.iterdir())
+                with os.scandir(cur) as it:
+                    for child in it:
+                        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                            return False
+                        scanned += 1
+                        if scanned > per_dir_cap:
+                            break
+                        name = child.name
+                        if name.startswith("."):
+                            continue
+                        low = name.lower()
+                        try:
+                            if low.endswith(".mlmodelc"):
+                                if child.is_dir(follow_symlinks=True) or child.is_file(
+                                    follow_symlinks=True
+                                ):
+                                    return True
+                                continue
+                            if low.endswith(_CACHED_WEIGHT_EXTENSIONS):
+                                if child.is_file(follow_symlinks=True):
+                                    return True
+                                continue
+                            if depth < max_depth and child.is_dir(follow_symlinks=False):
+                                stack.append((child.path, depth + 1))
+                        except OSError:
+                            continue
             except OSError:
                 continue
-            for child in entries:
-                name = child.name
-                if name.startswith("."):
-                    continue
-                low = name.lower()
-                if low.endswith(".mlmodelc"):
-                    if child.is_dir() or child.is_file():
-                        return True
-                    continue
-                if low.endswith(_CACHED_WEIGHT_EXTENSIONS):
-                    if child.is_file():
-                        return True
-                    continue
-                if depth < max_depth and child.is_dir() and not child.is_symlink():
-                    stack.append((child, depth + 1))
     except OSError:
         return False
     return False
 
 
-def _hf_model_dir_has_weights(model_dir: Path) -> bool:
+def _hf_model_dir_has_weights(
+    model_dir: Path,
+    *,
+    max_entries_per_dir: int = _MAX_WEIGHT_SCAN_ENTRIES_PER_DIR,
+    deadline_mono: float | None = None,
+) -> bool:
     """Return True iff a Hugging Face ``models--*`` cache dir has a snapshot with real weights."""
+    if deadline_mono is not None and time.monotonic() >= deadline_mono:
+        return False
     snapshots_dir = model_dir / "snapshots"
+    per_dir_cap = max(1, int(max_entries_per_dir))
     try:
         if not snapshots_dir.is_dir():
             return False
-        for snap in snapshots_dir.iterdir():
-            if snap.name.startswith(".") or not snap.is_dir():
-                continue
-            if _dir_has_weight_files(snap, max_depth=2):
-                return True
+        scanned = 0
+        with os.scandir(snapshots_dir) as it:
+            for snap in it:
+                if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                    return False
+                scanned += 1
+                if scanned > per_dir_cap:
+                    break
+                if snap.name.startswith("."):
+                    continue
+                try:
+                    if not snap.is_dir(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                if _dir_has_weight_files(
+                    Path(snap.path),
+                    max_depth=2,
+                    max_entries_per_dir=per_dir_cap,
+                    deadline_mono=deadline_mono,
+                ):
+                    return True
     except OSError:
         return False
     return False
@@ -336,62 +400,22 @@ def discover_cached_weights(
     hf_home: str | Path | None = None,
     explicit: Sequence[str] = (),
     max_entries: int = _MAX_DISCOVERED_WEIGHTS,
+    max_entries_per_dir: int = _MAX_WEIGHT_SCAN_ENTRIES_PER_DIR,
+    deadline_sec: float | None = _WEIGHT_SCAN_DEADLINE_SEC,
 ) -> tuple[str, ...]:
     """Scan ``$HF_HOME/hub`` and ``weights_dirs`` for complete cached model weights.
 
     Explicitly ignores README-only / metadata-only incomplete snapshots lacking weight
-    files (``.safetensors``, ``.bin``, ``.npz``, ``.mlmodelc``, ``.aimodel``).
-    Normalizes ``models--<org>--<repo>`` into both ``"org/repo"`` and short ``"repo"``
-    slugs, preserves ``explicit`` entries first, deduplicates, sorts discovered entries,
-    and caps total output at ``max_entries`` (default 256).
+    files (``.safetensors``, ``.bin``, ``.npz``, ``.mlmodelc``, ``.aimodel``, ``.gguf``,
+    ``.mlx``). Normalizes ``models--<org>--<repo>`` into both ``"org/repo"`` and short
+    ``"repo"`` slugs, preserves ``explicit`` entries first, deduplicates, sorts discovered
+    entries, bounds per-directory entry scans, stops early once ``max_entries`` is reached,
+    and enforces a wall-clock scan deadline (default 2.0s) so huge/slow directories never
+    stall daemon startup.
     """
     limit = max(0, int(max_entries))
     if limit == 0:
         return ()
-
-    discovered: set[str] = set()
-
-    hf_hub: Path | None = None
-    if hf_home is not None:
-        hf_base = Path(hf_home)
-        if (hf_base / "hub").is_dir():
-            hf_hub = hf_base / "hub"
-        elif hf_base.name == "hub" and hf_base.is_dir():
-            hf_hub = hf_base
-    else:
-        env_hf = os.environ.get("HF_HOME", "").strip()
-        hf_base = Path(env_hf) if env_hf else (Path.home() / ".cache" / "huggingface")
-        cand_hub = hf_base / "hub"
-        if cand_hub.is_dir():
-            hf_hub = cand_hub
-
-    if hf_hub is not None:
-        try:
-            for entry in hf_hub.iterdir():
-                if not entry.name.startswith("models--") or not entry.is_dir():
-                    continue
-                if _hf_model_dir_has_weights(entry):
-                    discovered.update(_hf_model_slugs(entry.name))
-        except OSError:
-            pass
-
-    for raw_dir in weights_dirs:
-        base = Path(raw_dir)
-        try:
-            if not base.is_dir():
-                continue
-            for entry in base.iterdir():
-                name = entry.name
-                if name.startswith(".") or not entry.is_dir():
-                    continue
-                if name.startswith("models--"):
-                    if _hf_model_dir_has_weights(entry):
-                        discovered.update(_hf_model_slugs(name))
-                    continue
-                if name.lower().endswith(".mlmodelc") or _dir_has_weight_files(entry, max_depth=2):
-                    discovered.add(name)
-        except OSError:
-            continue
 
     merged: list[str] = []
     seen: set[str] = set()
@@ -402,6 +426,118 @@ def discover_cached_weights(
             merged.append(item)
             if len(merged) >= limit:
                 return tuple(merged)
+
+    needed = limit - len(merged)
+    per_dir_cap = max(1, int(max_entries_per_dir))
+    deadline_mono: float | None = (
+        time.monotonic() + max(0.0, float(deadline_sec))
+        if deadline_sec is not None
+        else None
+    )
+
+    discovered: set[str] = set()
+
+    def _cap_reached() -> bool:
+        return len(discovered) >= needed
+
+    def _timed_out() -> bool:
+        return deadline_mono is not None and time.monotonic() >= deadline_mono
+
+    def _record_slugs(slugs: Sequence[str]) -> None:
+        for slug in slugs:
+            if slug and slug not in seen:
+                discovered.add(slug)
+
+    hf_hub: Path | None = None
+    if not _timed_out():
+        if hf_home is not None:
+            hf_base = Path(hf_home)
+            if (hf_base / "hub").is_dir():
+                hf_hub = hf_base / "hub"
+            elif hf_base.name == "hub" and hf_base.is_dir():
+                hf_hub = hf_base
+        else:
+            env_hf = os.environ.get("HF_HOME", "").strip()
+            hf_base = Path(env_hf) if env_hf else (Path.home() / ".cache" / "huggingface")
+            cand_hub = hf_base / "hub"
+            if cand_hub.is_dir():
+                hf_hub = cand_hub
+
+    if hf_hub is not None and not _cap_reached() and not _timed_out():
+        try:
+            scanned = 0
+            with os.scandir(hf_hub) as it:
+                for entry in it:
+                    if _cap_reached() or _timed_out():
+                        break
+                    scanned += 1
+                    if scanned > per_dir_cap:
+                        break
+                    if not entry.name.startswith("models--"):
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        continue
+                    if _hf_model_dir_has_weights(
+                        Path(entry.path),
+                        max_entries_per_dir=per_dir_cap,
+                        deadline_mono=deadline_mono,
+                    ):
+                        _record_slugs(_hf_model_slugs(entry.name))
+        except OSError:
+            pass
+
+    for raw_dir in weights_dirs:
+        if _cap_reached() or _timed_out():
+            break
+        base = Path(raw_dir)
+        try:
+            if not base.is_dir():
+                continue
+            scanned = 0
+            with os.scandir(base) as it:
+                for entry in it:
+                    if _cap_reached() or _timed_out():
+                        break
+                    scanned += 1
+                    if scanned > per_dir_cap:
+                        break
+                    name = entry.name
+                    if name.startswith("."):
+                        continue
+                    low = name.lower()
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=True)
+                    except OSError:
+                        continue
+                    if not is_dir:
+                        try:
+                            if low.endswith((".gguf", ".mlx")) and entry.is_file(
+                                follow_symlinks=True
+                            ):
+                                _record_slugs((name,))
+                        except OSError:
+                            pass
+                        continue
+                    if name.startswith("models--"):
+                        if _hf_model_dir_has_weights(
+                            Path(entry.path),
+                            max_entries_per_dir=per_dir_cap,
+                            deadline_mono=deadline_mono,
+                        ):
+                            _record_slugs(_hf_model_slugs(name))
+                        continue
+                    if low.endswith(".mlmodelc") or _dir_has_weight_files(
+                        Path(entry.path),
+                        max_depth=2,
+                        max_entries_per_dir=per_dir_cap,
+                        deadline_mono=deadline_mono,
+                    ):
+                        _record_slugs((name,))
+        except OSError:
+            continue
 
     for item in sorted(discovered):
         if item not in seen:
@@ -657,20 +793,26 @@ def _truncate_preflight_snippet(
     return cleaned
 
 
-def _kill_pgid_quiet(pgid: int) -> None:
-    if pgid <= 0:
+def _drain_pipe_bounded(pipe: Any, chunks: list[bytes], max_bytes: int) -> None:
+    if pipe is None:
         return
-    for sig in (signal.SIGCONT, signal.SIGTERM):
+    captured = 0
+    try:
+        while True:
+            data = pipe.read(8192)
+            if not data:
+                break
+            if captured < max_bytes:
+                keep = data[: max_bytes - captured]
+                chunks.append(keep)
+                captured += len(keep)
+    except (OSError, ValueError):
+        pass
+    finally:
         try:
-            os.killpg(pgid, sig)
+            pipe.close()
         except OSError:
-            return
-    time.sleep(0.1)
-    for sig in (signal.SIGCONT, signal.SIGKILL):
-        try:
-            os.killpg(pgid, sig)
-        except OSError:
-            return
+            pass
 
 
 def _run_preflight_cmd(
@@ -679,12 +821,22 @@ def _run_preflight_cmd(
     cwd: str | Path | None,
     env: dict[str, str],
     timeout_sec: float,
+    abort_event: threading.Event | None = None,
+    stop_event: threading.Event | None = None,
 ) -> tuple[bool, int | None, str | None, str]:
-    """Run ``preflight_cmd`` via ``/bin/sh -c`` in its own session with PGID cleanup on timeout.
+    """Run ``preflight_cmd`` via ``/bin/sh -c`` in its own session with abort/timeout PGID reap.
 
+    Polls in short slices (``<= 0.05s``) while draining stdout/stderr on helper threads so
+    ``abort_event`` / ``stop_event`` interrupt hanging preflights promptly and
+    ``_force_kill_and_reap_pgid`` guarantees stubborn grandchildren are reaped.
     Returns ``(ok, exit_code, error_message, log_text)``.
     """
     eff_timeout = max(0.05, float(timeout_sec))
+    if (abort_event is not None and abort_event.is_set()) or (
+        stop_event is not None and stop_event.is_set()
+    ):
+        return False, None, "preflight_aborted", "[fast-worker] preflight aborted\n"
+
     try:
         proc = subprocess.Popen(
             ["/bin/sh", "-c", preflight_cmd],
@@ -693,7 +845,6 @@ def _run_preflight_cmd(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
             start_new_session=True,
             close_fds=True,
         )
@@ -702,28 +853,84 @@ def _run_preflight_cmd(
         return False, None, err, f"[fast-worker] preflight failed: {err}\n"
 
     pgid = int(proc.pid)
-    try:
-        stdout, stderr = proc.communicate(timeout=eff_timeout)
-    except subprocess.TimeoutExpired:
-        # Kill entire preflight process group BEFORE reaping proc (preventing PID reuse).
-        _kill_pgid_quiet(pgid)
-        try:
-            out_tail, err_tail = proc.communicate(timeout=1.0)
-        except Exception:
-            out_tail, err_tail = "", ""
-        raw_out = "\n".join(p for p in (err_tail.strip(), out_tail.strip()) if p)
-        snippet = _truncate_preflight_snippet(raw_out) if raw_out else ""
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    out_thr = threading.Thread(
+        target=_drain_pipe_bounded,
+        args=(proc.stdout, out_chunks, _PREFLIGHT_MAX_OUTPUT_BYTES),
+        name=f"fw-pf-out-{pgid}",
+        daemon=True,
+    )
+    err_thr = threading.Thread(
+        target=_drain_pipe_bounded,
+        args=(proc.stderr, err_chunks, _PREFLIGHT_MAX_OUTPUT_BYTES),
+        name=f"fw-pf-err-{pgid}",
+        daemon=True,
+    )
+    out_thr.start()
+    err_thr.start()
+
+    deadline = time.monotonic() + eff_timeout
+    aborted = False
+    timed_out = False
+
+    while True:
+        if proc.poll() is not None:
+            break
+        if (abort_event is not None and abort_event.is_set()) or (
+            stop_event is not None and stop_event.is_set()
+        ):
+            aborted = True
+            break
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0.0:
+            timed_out = True
+            break
+        slice_sec = min(_PREFLIGHT_POLL_SLICE_SEC, max(0.005, remaining))
+        if abort_event is not None:
+            abort_event.wait(timeout=slice_sec)
+        elif stop_event is not None:
+            stop_event.wait(timeout=slice_sec)
+        else:
+            time.sleep(slice_sec)
+
+    if aborted or timed_out:
+        # Attempt gentle SIGCONT+SIGTERM first, then guaranteed full-PGID SIGKILL & reap.
+        for sig in (signal.SIGCONT, signal.SIGTERM):
+            try:
+                os.killpg(pgid, sig)
+            except OSError:
+                break
+        term_deadline = time.monotonic() + 0.08
+        while proc.poll() is None and time.monotonic() < term_deadline:
+            time.sleep(0.01)
+        _force_kill_and_reap_pgid(proc, pgid, wait_sec=2.0)
+
+    out_thr.join(timeout=0.5)
+    err_thr.join(timeout=0.5)
+    stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
+    stderr = b"".join(err_chunks).decode("utf-8", errors="replace")
+    combined_raw = "\n".join(p for p in (stderr.strip(), stdout.strip()) if p)
+
+    if aborted:
+        log_text = "[fast-worker] preflight aborted\n"
+        if combined_raw:
+            log_text += f"{combined_raw}\n"
+        return False, None, "preflight_aborted", log_text
+
+    if timed_out:
+        snippet = _truncate_preflight_snippet(combined_raw) if combined_raw else ""
         err_msg = (
             f"preflight_timeout: timed out after {eff_timeout:.1f}s"
             + (f": {snippet}" if snippet else "")
         )
         log_text = f"[fast-worker] preflight timed out after {eff_timeout:.1f}s\n"
-        if raw_out:
-            log_text += f"{raw_out}\n"
+        if combined_raw:
+            log_text += f"{combined_raw}\n"
         return False, None, err_msg, log_text
 
     rc = proc.returncode
-    combined_raw = "\n".join(p for p in (stderr.strip(), stdout.strip()) if p)
     if rc == 0:
         return True, 0, None, combined_raw
     snippet = _truncate_preflight_snippet(combined_raw) if combined_raw else "non-zero exit"
@@ -883,9 +1090,6 @@ class _LocalLogShipper:
                         chunk = fh.read(_LOG_SHIP_CHUNK_BYTES)
                         if not chunk:
                             break
-                        if self._on_output_liveness is not None:
-                            last_line = self._extract_liveness_line(chunk)
-                            self._on_output_liveness(self._entry, time.time(), last_line)
                         try:
                             self._client.append_job_logs(
                                 self._entry.job.job_id,
@@ -897,9 +1101,13 @@ class _LocalLogShipper:
                             self._on_fencing_abort(self._entry, fencing=True)
                             return
                         except Exception:
-                            # Keep offset unchanged so next tick or final flush retries.
+                            # Keep offset, _line_tail, and liveness unchanged so retries
+                            # never fabricate fresh liveness on a stalled job.
                             return
                         self._offset += len(chunk)
+                        if self._on_output_liveness is not None:
+                            last_line = self._extract_liveness_line(chunk)
+                            self._on_output_liveness(self._entry, time.time(), last_line)
             except OSError:
                 return
 
@@ -1016,6 +1224,7 @@ class WorkerAgent:
         self._cached_flock_holder: str | None = None
         self._cached_flock_holder_path: str | None = None
         self._cached_flock_holder_mono: float = 0.0
+        self._flock_holder_refreshing: bool = False
         self._latest_assessment: BurdenAssessment | None = None
         self._latest_telemetry: NodeTelemetry | None = None
 
@@ -1318,6 +1527,7 @@ class WorkerAgent:
         active_gpu = 0
         active_cpu = 0
         active_ane = 0
+        active_mem = 0
         active_mem_gb = 0.0
         active_cpu_cores = 0
         counted_jobs = 0
@@ -1342,6 +1552,8 @@ class WorkerAgent:
                 active_ane += 1
             elif wc in CPU_WORKLOAD_CLASSES:
                 active_cpu += 1
+            elif wc in MEM_WORKLOAD_CLASSES:
+                active_mem += 1
 
         return {
             "managed_pgids": managed_pgids,
@@ -1355,6 +1567,7 @@ class WorkerAgent:
             "active_gpu": active_gpu,
             "active_cpu": active_cpu,
             "active_ane": active_ane,
+            "active_mem": active_mem,
             "active_mem_gb": round(active_mem_gb, 3),
             "active_cpu_cores": active_cpu_cores,
         }
@@ -1438,6 +1651,64 @@ class WorkerAgent:
             reason="quiescent" if (is_q and not external_flock) else "external_contention",
         )
 
+    def _probe_flock_holder_value(self, lock_path_str: str) -> str | None:
+        inspect_fn = getattr(legacy_lock, "inspect_external_flock_holder", None)
+        if not callable(inspect_fn):
+            return None
+        try:
+            raw_holder = inspect_fn(lock_path_str)
+            if isinstance(raw_holder, str) and raw_holder.strip():
+                return raw_holder.strip()
+        except Exception:
+            return None
+        return None
+
+    def _refresh_flock_holder_sync(self, lock_path_str: str) -> str | None:
+        with self._state_lock:
+            if self._flock_holder_refreshing:
+                return (
+                    self._cached_flock_holder
+                    if self._cached_flock_holder_path == lock_path_str
+                    else None
+                )
+            self._flock_holder_refreshing = True
+        holder: str | None = None
+        try:
+            holder = self._probe_flock_holder_value(lock_path_str)
+            return holder
+        finally:
+            now_done = time.monotonic()
+            with self._state_lock:
+                self._cached_flock_holder = holder
+                self._cached_flock_holder_path = lock_path_str
+                self._cached_flock_holder_mono = now_done
+                self._flock_holder_refreshing = False
+
+    def _schedule_flock_holder_refresh_async(self, lock_path_str: str) -> None:
+        with self._state_lock:
+            if self._flock_holder_refreshing or self._stop_event.is_set():
+                return
+            self._flock_holder_refreshing = True
+
+        def _worker() -> None:
+            holder: str | None = None
+            try:
+                holder = self._probe_flock_holder_value(lock_path_str)
+            finally:
+                now_done = time.monotonic()
+                with self._state_lock:
+                    self._cached_flock_holder = holder
+                    self._cached_flock_holder_path = lock_path_str
+                    self._cached_flock_holder_mono = now_done
+                    self._flock_holder_refreshing = False
+
+        thr = threading.Thread(
+            target=_worker,
+            name=f"fw-flock-inspect-{self._node_id}",
+            daemon=True,
+        )
+        thr.start()
+
     def _build_node_telemetry(
         self,
         *,
@@ -1446,6 +1717,7 @@ class WorkerAgent:
         snap: dict[str, Any],
         external_flock: bool,
         override_state: BurdenState | None = None,
+        allow_flock_holder_probe: bool = False,
     ) -> NodeTelemetry:
         if override_state is not None:
             state_val = override_state
@@ -1466,26 +1738,16 @@ class WorkerAgent:
         if ext_flock_held and lock_path_str:
             now_mono = time.monotonic()
             with self._state_lock:
-                cache_valid = (
-                    self._cached_flock_holder_path == lock_path_str
-                    and (now_mono - self._cached_flock_holder_mono) < 10.0
-                )
-                cached_val = self._cached_flock_holder
+                same_path = self._cached_flock_holder_path == lock_path_str
+                cache_valid = same_path and (now_mono - self._cached_flock_holder_mono) < 10.0
+                cached_val = self._cached_flock_holder if same_path else None
             if cache_valid:
                 ext_flock_holder = cached_val
+            elif allow_flock_holder_probe:
+                ext_flock_holder = self._refresh_flock_holder_sync(lock_path_str)
             else:
-                inspect_fn = getattr(legacy_lock, "inspect_external_flock_holder", None)
-                if callable(inspect_fn):
-                    try:
-                        raw_holder = inspect_fn(lock_path_str)
-                        if isinstance(raw_holder, str) and raw_holder.strip():
-                            ext_flock_holder = raw_holder.strip()
-                    except Exception:
-                        ext_flock_holder = None
-                with self._state_lock:
-                    self._cached_flock_holder = ext_flock_holder
-                    self._cached_flock_holder_path = lock_path_str
-                    self._cached_flock_holder_mono = now_mono
+                ext_flock_holder = cached_val
+                self._schedule_flock_holder_refresh_async(lock_path_str)
         else:
             with self._state_lock:
                 self._cached_flock_holder = None
@@ -1539,6 +1801,7 @@ class WorkerAgent:
         exclude_job_id: str | None = None,
         exclude_paused_from_counts: bool = False,
         reserving_strict_override: bool | None = None,
+        allow_flock_holder_probe: bool | None = None,
     ) -> tuple[BurdenAssessment, NodeTelemetry]:
         snap = self._snapshot_managed_state(
             exclude_job_id=exclude_job_id,
@@ -1584,17 +1847,23 @@ class WorkerAgent:
             quiescence=q_report,
             thresholds=thresholds,
             active_gpu_jobs=snap["active_gpu"],
-            active_cpu_jobs=snap["active_cpu"],
+            active_cpu_jobs=snap["active_cpu"] + snap["active_mem"],
             active_ane_jobs=snap["active_ane"],
             draining=snap["draining"],
             reserving_strict=reserving,
             external_flock_held=external_flock,
+        )
+        eff_allow_flock_probe = (
+            bool(force_quiescence_scan)
+            if allow_flock_holder_probe is None
+            else bool(allow_flock_holder_probe)
         )
         telemetry = self._build_node_telemetry(
             sample=sample,
             assessment=assessment,
             snap=snap,
             external_flock=external_flock,
+            allow_flock_holder_probe=eff_allow_flock_probe,
         )
         with self._state_lock:
             prev_state = (
@@ -1641,7 +1910,7 @@ class WorkerAgent:
                 quiescence=q_report,
                 thresholds=self._build_thresholds(),
                 active_gpu_jobs=snap["active_gpu"],
-                active_cpu_jobs=snap["active_cpu"],
+                active_cpu_jobs=snap["active_cpu"] + snap["active_mem"],
                 active_ane_jobs=snap["active_ane"],
                 draining=snap["draining"],
                 reserving_strict=snap["reserving_strict"],
@@ -1653,6 +1922,7 @@ class WorkerAgent:
                 snap=snap,
                 external_flock=ext_flock,
                 override_state=override_state,
+                allow_flock_holder_probe=False,
             )
             try:
                 rec = self._client.heartbeat_node(self._node_id, telemetry)
@@ -1715,7 +1985,10 @@ class WorkerAgent:
             if self._stop_event.is_set():
                 break
             try:
-                _, telemetry = self._sample_and_assess_burden(force_quiescence_scan=True)
+                _, telemetry = self._sample_and_assess_burden(
+                    force_quiescence_scan=True,
+                    allow_flock_holder_probe=True,
+                )
                 # PGID fork-straggler guard: re-apply demotion to newly forked grandchildren.
                 self._sync_soft_demotion(reapply_for_stragglers=True)
                 try:
@@ -1764,7 +2037,8 @@ class WorkerAgent:
 
             try:
                 assessment, telemetry = self._sample_and_assess_burden(
-                    force_quiescence_scan=False
+                    force_quiescence_scan=False,
+                    allow_flock_holder_probe=False,
                 )
             except Exception:
                 self._wait_poll(self._config.claim_poll_sec)
@@ -2016,6 +2290,7 @@ class WorkerAgent:
                 exclude_job_id=exclude_job_id,
                 exclude_paused_from_counts=True,
                 reserving_strict_override=True,
+                allow_flock_holder_probe=False,
             )
             if assessment.allow_strict_bench:
                 return True, telemetry
@@ -2561,11 +2836,16 @@ class WorkerAgent:
             if (peak_fp is not None and self._hw.os.lower() == "linux")
             else None
         )
-        cltm = (
-            post_sample.gpu_cltm_clamped_frac
-            if (post_sample is not None and post_sample.gpu_cltm_clamped_frac is not None)
-            else (pre_sample.gpu_cltm_clamped_frac if pre_sample is not None else None)
-        )
+        pre_cltm = pre_sample.gpu_cltm_clamped_frac if pre_sample is not None else None
+        post_cltm = post_sample.gpu_cltm_clamped_frac if post_sample is not None else None
+        if pre_cltm is not None and post_cltm is not None:
+            cltm: float | None = max(float(pre_cltm), float(post_cltm))
+        elif post_cltm is not None:
+            cltm = float(post_cltm)
+        elif pre_cltm is not None:
+            cltm = float(pre_cltm)
+        else:
+            cltm = None
 
         merged_extra: dict[str, Any] = {}
         if exec_receipt is not None:
@@ -2749,21 +3029,80 @@ class WorkerAgent:
                     _PREFLIGHT_MAX_TIMEOUT_SEC,
                     wall_cap if wall_cap is not None else _PREFLIGHT_MAX_TIMEOUT_SEC,
                 )
-                preflight_env = {
-                    **os.environ,
-                    **job.env,
-                    "FAST_WORKER_JOB_ID": job.job_id,
-                    "FAST_WORKER_NODE_ID": self._node_id,
-                }
+                with self._state_lock:
+                    pf_uma_frac = self._node_config.max_uma_fraction
+                pf_safe_wired = compute_safe_wired_limit_bytes(
+                    self._hw.mem_gb if self._hw.mem_gb > 0.0 else None,
+                    max_uma_fraction=pf_uma_frac,
+                )
+                pf_base_env = dict(os.environ)
+                for _stale_lock_key in (
+                    M4_LOCK_HELD_ENV,
+                    GENERIC_GPU_LOCK_HELD_ENV,
+                    GPU_LOCK_HELD_PATH_ENV,
+                ):
+                    pf_base_env.pop(_stale_lock_key, None)
+                preflight_env = build_child_env(
+                    base_env=pf_base_env,
+                    spec_env={
+                        **job.env,
+                        "FAST_WORKER_JOB_ID": job.job_id,
+                        "FAST_WORKER_NODE_ID": self._node_id,
+                    },
+                    host_ram_gb=self._hw.mem_gb if self._hw.mem_gb > 0.0 else None,
+                    max_uma_fraction=pf_uma_frac,
+                    safe_wired_limit_bytes=pf_safe_wired,
+                    clear_m4_lock_env_key=M4_LOCK_HELD_ENV,
+                )
+                for _stale_lock_key in (
+                    M4_LOCK_HELD_ENV,
+                    GENERIC_GPU_LOCK_HELD_ENV,
+                    GPU_LOCK_HELD_PATH_ENV,
+                ):
+                    preflight_env.pop(_stale_lock_key, None)
                 pf_ok, pf_rc, pf_err, pf_log = _run_preflight_cmd(
                     preflight_cmd,
                     cwd=workdir,
                     env=preflight_env,
                     timeout_sec=preflight_timeout,
+                    abort_event=entry.abort_event,
+                    stop_event=self._stop_event,
                 )
                 if entry.fencing_aborted:
                     return
                 if not pf_ok:
+                    if self._shutdown_requested or self._drain_event.is_set() or self._stop_event.is_set():
+                        hb_stop.set()
+                        hb_thread.join(timeout=5.0)
+                        if not entry.fencing_aborted:
+                            self._safe_release_job(entry, reason="agent_shutdown")
+                        return
+                    if entry.cancel_requested:
+                        receipt = self._assemble_receipt(
+                            entry=entry,
+                            exec_receipt=None,
+                            state=str(JobState.CANCELLED),
+                            exit_code=None,
+                            failure_reason="cancelled",
+                            pre_sample=None,
+                            post_sample=None,
+                            pre_contenders=0,
+                            artifact_names=[],
+                            pinned_cores=None,
+                            extra={"preflight_aborted": True},
+                        )
+                        hb_stop.set()
+                        hb_thread.join(timeout=5.0)
+                        if not entry.fencing_aborted:
+                            self._safe_complete_job(
+                                entry,
+                                state=JobState.CANCELLED,
+                                exit_code=None,
+                                failure_reason="cancelled",
+                                receipt=receipt,
+                                artifact_ids=[],
+                            )
+                        return
                     if pf_log:
                         try:
                             local_log.write_text(pf_log, encoding="utf-8")
@@ -2919,6 +3258,7 @@ class WorkerAgent:
                     return
 
             # Capture pre-launch external contender count for receipt.
+            pre_quiescence_error = False
             snap_pre = self._snapshot_managed_state(exclude_job_id=job.job_id)
             try:
                 pre_q = self._run_quiescence_scan(
@@ -2933,6 +3273,7 @@ class WorkerAgent:
                 pre_contenders = int(pre_q.contender_count)
             except Exception:
                 pre_contenders = 0
+                pre_quiescence_error = True
 
             # Pre-launch shutdown / abort gate.
             if entry.fencing_aborted:
@@ -2952,6 +3293,7 @@ class WorkerAgent:
                     pre_contenders=pre_contenders,
                     artifact_names=[],
                     pinned_cores=None,
+                    extra={"quiescence_passed": False} if pre_quiescence_error else None,
                 )
                 self._safe_complete_job(
                     entry,
@@ -3063,6 +3405,7 @@ class WorkerAgent:
                     pre_contenders=pre_contenders,
                     artifact_names=[],
                     pinned_cores=None,
+                    extra={"quiescence_passed": False} if pre_quiescence_error else None,
                 )
                 self._safe_complete_job(
                     entry,
@@ -3115,6 +3458,8 @@ class WorkerAgent:
             artifact_names: list[str] = []
             artifact_error: str | None = None
             extra_receipt: dict[str, Any] = {}
+            if pre_quiescence_error:
+                extra_receipt["quiescence_passed"] = False
             if job.artifacts and not entry.fencing_aborted:
                 try:
                     art_root = (
