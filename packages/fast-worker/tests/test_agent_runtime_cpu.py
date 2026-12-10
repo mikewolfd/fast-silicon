@@ -5985,6 +5985,96 @@ def test_agent_preemptible_victim_terminates_and_releases_lock_only_after_exit_f
         agent.shutdown(grace_sec=0.5)
 
 
+def test_agent_midrun_mtl_compiler_service_preserves_valid_row61_fs_65t4(
+    tmp_path: Path,
+) -> None:
+    """fs-65t4: MTLCompilerService XPC during strict GPU bench does not invalidate valid_row61."""
+    from fast_worker.models import compute_valid_row61, evaluate_midrun_contention
+
+    mtl_xpc = ProcessInfo(
+        pid=28094,
+        ppid=1,
+        pgid=28094,
+        cpu_pct=88.0,
+        rss_mib=160.0,
+        phys_footprint_mib=None,
+        command=(
+            "/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/"
+            "MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService"
+        ),
+    )
+
+    client = FakeCoordinatorClient()
+    mock_exec = MockExecutor()
+    probe = FakeProbe()
+    probe.update_sample(agx_device_util_pct=0.0)
+    probe.set_processes([])
+
+    bench_job = JobRecord(
+        job_id="bench-mtl-xpc",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench_abba.py"], est_sec=60.0),
+        state=JobState.RUNNING,
+        created_at=time.time() - 5.0,
+        enqueued_at=time.time() - 5.0,
+        fencing_token=1,
+    )
+    sent = {"done": False}
+    client.claim_handler = lambda _n, _ttl, _tel: (
+        ClaimResult(job=bench_job)
+        if not sent["done"] and not sent.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "mtl-xpc",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.02,
+            claim_poll_sec=0.02,
+            strict_quiesce_wait_sec=0.2,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(
+            lambda: "bench-mtl-xpc" in mock_exec.handles,
+            timeout=3.0,
+            message="strict GPU bench did not launch",
+        )
+        # Simulate Metal XPC shader compiler spiking to 88% CPU alongside managed GPU AGX util.
+        probe.update_sample(agx_device_util_pct=94.0)
+        probe.set_processes([mtl_xpc])
+        time.sleep(0.14)
+        probe.set_processes([])
+        probe.update_sample(agx_device_util_pct=0.0)
+        mock_exec.handles["bench-mtl-xpc"].finish()
+
+        _wait_until(
+            lambda: len(client.completions) == 1,
+            timeout=3.0,
+            message="strict GPU bench did not complete",
+        )
+        rec = client.completions[0]["receipt"]
+        assert rec is not None
+        assert rec["valid_row61"] is True
+        assert compute_valid_row61(rec) is True
+        assert evaluate_midrun_contention(rec) == (False, None)
+        extra = rec.get("extra") or {}
+        assert int(extra.get("during_total_ticks", 0)) >= 2
+        assert int(extra.get("during_contended_ticks", 0)) == 0
+        during_samples = [
+            s for s in (extra.get("contender_samples") or []) if s.get("phase") == "during"
+        ]
+        assert during_samples == []
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=0.5)
+
+
+
 
 
 
