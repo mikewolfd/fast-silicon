@@ -1215,7 +1215,7 @@ def _gqa8_mma_b4_sg2_source() -> str:
             const bool us = (SPARSE && (nv / 4) > TOPK);
             tg_u[0] = uint(qt); tg_u[1] = uint(kh); tg_u[2] = uint(kvh); tg_u[3] = uint(st);
             tg_u[4] = uint(wsb & 0xFFFFFFFFu); tg_u[5] = uint(wsb >> 32);
-            tg_u[6] = uint(us ? TOPK : ((nv / 4) & ~3));
+            tg_u[6] = uint((nv / 4) & ~3);
             tg_u[7] = us ? 1u : 0u;
             tg_u[8] = 0u;
             tg_u[9] = uint(br & 0xFFFFFFFFu); tg_u[10] = uint(br >> 32);
@@ -1816,10 +1816,7 @@ def _mma_tile_step(
 
     n_scores = n_halves * 2
     for s in range(n_scores):
-        if n_sg == 4:
-            expr = f"((Sw[buf][0][{s}][lane] + Sw[buf][1][{s}][lane]) + (Sw[buf][2][{s}][lane] + Sw[buf][3][{s}][lane]))"
-        else:
-            expr = f"(Sw[buf][0][{s}][lane] + Sw[buf][1][{s}][lane])"
+        expr = f"((Sw[buf][0][{s}][lane] + Sw[buf][1][{s}][lane]) + (Sw[buf][2][{s}][lane] + Sw[buf][3][{s}][lane]))"
         lines.append(f"        float sc_{s} = {expr} * sc_log2;")
     lines.append("        buf ^= 1;")
 

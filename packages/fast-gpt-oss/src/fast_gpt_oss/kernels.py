@@ -1383,7 +1383,7 @@ if (ty < nh) {{
     {{
       uint r = tid_tg >> 2;
       uint c = (tid_tg & 3u) << 3;
-      if (r < m_cnt) *(threadgroup uint4*)(Xs + r * 32u + c) = *(const device uint4*)(MidOut + (size_t)(m_start + r) * {D_FF}u + (g << 5) + c);
+      if (r < m_cnt) *(threadgroup uint4*)(Xs + r * 32u + c) = *_goss_as_u32x4(MidOut + (size_t)(m_start + r) * {D_FF}u + (g << 5) + c);
       else *(threadgroup uint4*)(Xs + r * 32u + c) = uint4(0u);
     }}
     #pragma unroll
@@ -1496,7 +1496,7 @@ if (ty < nh) {{
       uint k_off = g0 * 32u;
       for (uint r = 0u; r < m_cnt; ++r) {{
         for (uint i = tid_tg * 8u; i < k_cnt; i += 128u * 8u) {{
-          *(threadgroup uint4*)(Xs + r * 480u + i) = *(const device uint4*)(MidOut + (size_t)(m_start + r) * {D_FF}u + k_off + i);
+          *(threadgroup uint4*)(Xs + r * 480u + i) = *_goss_as_u32x4(MidOut + (size_t)(m_start + r) * {D_FF}u + k_off + i);
         }}
       }}
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1520,7 +1520,7 @@ if (ty < nh) {{
       uint k_off = g0 * 32u;
       for (uint r = 0u; r < m_cnt; ++r) {{
         for (uint i = tid_tg * 8u; i < k_cnt; i += 128u * 8u) {{
-          *(threadgroup uint4*)(Xs + r * 480u + i) = *(const device uint4*)(MidOut + (size_t)(m_start + r) * {D_FF}u + k_off + i);
+          *(threadgroup uint4*)(Xs + r * 480u + i) = *_goss_as_u32x4(MidOut + (size_t)(m_start + r) * {D_FF}u + k_off + i);
         }}
       }}
       threadgroup_barrier(mem_flags::mem_threadgroup);

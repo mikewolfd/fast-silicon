@@ -1059,7 +1059,7 @@ def _get_multi_row_qmv_kernel(
         }}
     }}
         """
-    elif n_rows >= 4 and bits == 2 and n_rows > 4:
+    elif bits == 2 and n_rows > 4:
         # Process the 4 output rows per simdgroup in 2-row chunks (`0 B` spill on Apple9 & Apple10,
         # exact 0.0 ULP) using bank-conflict-free TG SRAM `res_tg[2][R][2][32]` (`4096 B` for 2 SGs)
         # and rolled `r` so 2-bit `VPT=16` (`4` `bfloat4` loads/row) never overflows Apple9's 64-GPR cliff.

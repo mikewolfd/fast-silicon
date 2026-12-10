@@ -62,6 +62,7 @@ _TARGET_ZERO_SPILL_KEYS = (
 
 _TARGET_CONST_DEVICE_CLEAN_KEYS = (
     "fast_gpt_oss.kernels::moe_batch_gu_unified",
+    "fast_gpt_oss.kernels::moe_batch_dn_unified",
     "fast_gemma4.kernels::g4_slot_reduce_vec4_d256",
     "fast_gemma4.kernels::g4_prefix_ragged_reduce_q8",
     "fast_shared.qsa_indexer_32b::qsa_idx_composed_kt4",
@@ -333,6 +334,7 @@ out = [
         "key": r.key,
         "status": r.status,
         "spill_bytes": r.spill_bytes,
+        "tg_sram_bytes": r.tg_sram_bytes,
         "const_device_violation": r.const_device_violation,
         "const_device_error": r.const_device_error,
         "max_threads": r.max_threads,
@@ -353,8 +355,12 @@ print("EXTENDED_JSON:" + json.dumps(out))
     payload_line = next(ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith("EXTENDED_JSON:"))
     results = json.loads(payload_line[len("EXTENDED_JSON:") :])
     assert len(results) == 21
+    assert len({r["key"] for r in results}) == len(results), "Duplicate keys in extended spill specs"
     for r in results:
         assert r["status"] == "ok", f"{r['key']} failed: {r['compile_error']}"
         assert r["spill_bytes"] == 0, f"{r['key']} spilled {r['spill_bytes']} B"
+        assert r["tg_sram_bytes"] is not None and r["tg_sram_bytes"] <= 32768, (
+            f"{r['key']} TG SRAM {r['tg_sram_bytes']} B > 32 KiB"
+        )
         assert not r["const_device_violation"], f"{r['key']} const_device viol: {r['const_device_error']}"
         assert r["max_threads"] == 1024
