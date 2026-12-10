@@ -142,25 +142,30 @@ def test_gdn_chunkwise_wy_state_modes_and_slices_cpu(state_mode: str) -> None:
 def test_resolve_gdn_chunkwise_wy_policy_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FAST_SILICON_GDN_CHUNKWISE_WY", raising=False)
     monkeypatch.delenv("FAST_SILICON_GDN_WY", raising=False)
-    # Default "auto" stays conservatively off (Row 214 + Apple9 ABBA KILL <1.10x vs GdnDecodeShared).
+    # Default "auto" stays fail-closed on both Apple9 (M4 Pro: 0.400x-0.713x across 37 shapes) and
+    # Apple10 (Base M5, macOS 27.2.1, MLX 0.32.5, fs-3b5m Part B: 0 B spill across 14/14 kernels,
+    # 0/117 configs >= 1.15x, 0.16x-0.90x vs GdnDecodeShared, 0.46x-0.69x vs mx.fast.gated_delta_update).
     assert resolve_gdn_chunkwise_wy("auto", t_len=512, exact_order=False, has_mask=False, dk=128, dv=128) is False
-    for b_sz in (1, 4, 8):
-        for st_mode in ("fp32", "bf16", "int8_blk32", "int8_ef4"):
-            for nax in (False, True):
-                assert (
-                    resolve_gdn_chunkwise_wy(
-                        "auto",
-                        t_len=512,
-                        exact_order=False,
-                        has_mask=False,
-                        dk=128,
-                        dv=128,
-                        batch_size=b_sz,
-                        state_mode=st_mode,
-                        apple10_nax=nax,
-                    )
-                    is False
-                )
+    for b_sz in (1, 4, 8, 16):
+        for t_len in (128, 256, 512, 1024, 2048, 4096):
+            for st_mode in ("fp32", "bf16", "int8_blk32", "int8_ef4"):
+                for nax in (False, True, None):
+                    for seg_flags in (False, True):
+                        assert (
+                            resolve_gdn_chunkwise_wy(
+                                "auto",
+                                t_len=t_len,
+                                exact_order=False,
+                                has_mask=False,
+                                dk=128,
+                                dv=128,
+                                batch_size=b_sz,
+                                state_mode=st_mode,
+                                apple10_nax=nax,
+                                has_seg_flags=seg_flags,
+                            )
+                            is False
+                        )
     assert resolve_gdn_chunkwise_wy("on", t_len=GDN_CHUNKWISE_WY_MIN_T, exact_order=False, has_mask=False, dk=128, dv=128) is True
     assert resolve_gdn_chunkwise_wy(True, t_len=256, exact_order=False, has_mask=False, dk=128, dv=128) is True
     assert resolve_gdn_chunkwise_wy("off", t_len=512, exact_order=False, has_mask=False, dk=128, dv=128) is False
