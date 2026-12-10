@@ -44,6 +44,11 @@ from typing import Any
 import numpy as np
 
 from fast_shared.mixed_bit_calibrator import allocate_moe_zipf_kkt
+from fast_shared.moe_router_preprocess import (
+    ALLOWED_QUANT_BITS,
+    center_softmax_moe_router_weights,
+    resolve_router_activation,
+)
 
 from .model import Qwen4Config
 
@@ -331,6 +336,8 @@ class PackMixedReport:
     all_routers_verified_exact: bool
     calibration_source: str
     manifest_path: str
+    router_centering_applied_layers: int = 0
+    quantize_router_bits: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -356,6 +363,8 @@ class PackMixedReport:
             "all_routers_verified_exact": self.all_routers_verified_exact,
             "calibration_source": self.calibration_source,
             "manifest_path": self.manifest_path,
+            "router_centering_applied_layers": self.router_centering_applied_layers,
+            "quantize_router_bits": self.quantize_router_bits,
         }
 
 
@@ -480,6 +489,32 @@ def _read_tensor_mx(loc: _TensorLocation, fp_cache: dict[Path, Any] | None = Non
     raise ValueError(f"Unsupported MLX decode dtype {loc.dtype!r} for {loc.key!r}")
 
 
+def _mx_float_to_np_f32(arr, *, wire_dtype: str | None = None) -> np.ndarray:
+    """Bit-exact float MLX array (`bfloat16`/`float16`/`float32`) -> NumPy `float32`."""
+    import mlx.core as mx
+
+    if wire_dtype is not None and wire_dtype not in _FLOAT_DTYPES:
+        raise TypeError(f"Expected floating-point router tensor, got wire_dtype={wire_dtype!r}")
+    if arr.dtype == mx.bfloat16:
+        u16 = np.asarray(arr.view(mx.uint16), dtype=np.uint16)
+        return (u16.astype(np.uint32) << np.uint32(16)).view(np.float32).copy()
+    raw_np = np.asarray(arr)
+    if not np.issubdtype(raw_np.dtype, np.floating):
+        raise TypeError(f"Expected floating-point router tensor, got dtype={arr.dtype}")
+    return np.asarray(raw_np, dtype=np.float32).copy()
+
+
+def _np_f32_to_bf16_bytes(arr_f32: np.ndarray) -> bytes:
+    """IEEE-754 round-to-nearest-even `float32` NumPy array -> little-endian `BF16` wire bytes."""
+    a = np.ascontiguousarray(arr_f32, dtype=np.float32)
+    u32 = a.view(np.uint32)
+    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
+    bias = np.uint32(0x7FFF) + lsb
+    is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    rounded = np.where(is_nan, u32 | np.uint32(0x00400000), u32 + bias)
+    return (rounded >> np.uint32(16)).astype(np.dtype("<u2")).tobytes(order="C")
+
+
 def _mx_to_wire(arr) -> tuple[str, tuple[int, ...], bytes]:
     import mlx.core as mx
 
@@ -583,6 +618,17 @@ class _StreamingSafetensorsWriter:
             for chunk in chunks:
                 fp.write(chunk)
         self._temp_shards.append((tmp_path, keys))
+        self._buf.clear()
+        self._buf_bytes = 0
+
+    def cleanup(self) -> None:
+        """Remove any uncommitted temporary shard files after an aborted write."""
+        for tmp_path, _ in self._temp_shards:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._temp_shards.clear()
         self._buf.clear()
         self._buf_bytes = 0
 
@@ -1433,6 +1479,10 @@ def pack_mixed_bit_checkpoint(
     force_full_layers: Sequence[int] | None = None,
     rtaq_reserve_frac: float = DEFAULT_RTAQ_RESERVE_FRAC,
     allow_quantized_router: bool = False,
+    quantize_router_bits: int | None = None,
+    center_quantized_router: bool = True,
+    center_router_for_bf16_output: bool = False,
+    min_router_common_mode_energy_frac: float | None = None,
     strip_vision: bool = False,
     max_shard_bytes: int = DEFAULT_MAX_SHARD_BYTES,
     verify_routing: bool = True,
@@ -1451,7 +1501,31 @@ def pack_mixed_bit_checkpoint(
         raise FileNotFoundError(f"Missing config.json in {sdir}")
     if calibration_path is not None and calibration is not None:
         raise ValueError("Provide at most one of calibration_path or calibration")
+    if quantize_router_bits is not None:
+        if not allow_quantized_router:
+            raise ValueError(
+                "quantize_router_bits requires allow_quantized_router=True "
+                "(default mlp.gate floor is unquantized >= BF16)."
+            )
+        if isinstance(quantize_router_bits, bool) or not isinstance(quantize_router_bits, int):
+            raise ValueError(
+                f"quantize_router_bits must be an int in {sorted(ALLOWED_QUANT_BITS)}, got {quantize_router_bits!r}"
+            )
+        if quantize_router_bits not in ALLOWED_QUANT_BITS:
+            raise ValueError(
+                f"Unsupported quantize_router_bits={quantize_router_bits}; expected one of {sorted(ALLOWED_QUANT_BITS)}"
+            )
+        if center_router_for_bf16_output:
+            raise ValueError(
+                "quantize_router_bits and center_router_for_bf16_output=True are mutually exclusive."
+            )
 
+    cfg_raw = json.loads((sdir / "config.json").read_text(encoding="utf-8"))
+    eff_scale_dtype = (
+        "float16"
+        if str(scale_dtype).strip().lower() in ("float16", "f16", "fp16")
+        else "bfloat16"
+    )
     config = Qwen4Config.from_model_dir(sdir)
     l_cnt = int(config.num_hidden_layers)
     e_cnt = int(config.num_experts)
@@ -1460,8 +1534,40 @@ def pack_mixed_bit_checkpoint(
     source_total_bytes = sum(loc.nbytes for loc in locations.values())
     prefixes, router_by_layer, moe_by_layer, passthrough_keys = _group_layer_tensors(locations, l_cnt)
 
-    # 1. Fail-fast router precision check (`mlp.gate >= BF16`!)
+    # 1. Fail-fast router precision check (`mlp.gate >= BF16`!) + S2 opt-in pre-flight checks
     _validate_routers(router_by_layer, l_cnt, allow_quantized_router=allow_quantized_router)
+    if min_router_common_mode_energy_frac is not None:
+        if isinstance(min_router_common_mode_energy_frac, bool):
+            raise ValueError(
+                "min_router_common_mode_energy_frac must be a float in [0.0, 1.0], not bool"
+            )
+        min_cm_val = float(min_router_common_mode_energy_frac)
+        if not math.isfinite(min_cm_val) or not (0.0 <= min_cm_val <= 1.0):
+            raise ValueError(
+                f"min_router_common_mode_energy_frac must be finite in [0.0, 1.0], got {min_router_common_mode_energy_frac!r}"
+            )
+    if quantize_router_bits is not None or center_router_for_bf16_output:
+        if (quantize_router_bits is not None and center_quantized_router) or center_router_for_bf16_output:
+            # Fail-fast G3 config guard BEFORE calibration or output_dir creation!
+            resolve_router_activation(cfg_raw, explicit_activation="softmax")
+        for li in range(l_cnt):
+            r_map = router_by_layer[li]
+            w_loc = r_map["weight"]
+            has_quant_aux = any(k in r_map for k in ("scales", "biases", "weight_scale_inv"))
+            if has_quant_aux or w_loc.dtype not in _FLOAT_DTYPES:
+                raise ValueError(
+                    f"Layer {li}: refusing router centering/re-quantization on already-quantized "
+                    f"or non-float router {w_loc.key!r} (dtype={w_loc.dtype}, fields={sorted(r_map)}; "
+                    "no double quantization)."
+                )
+            if len(w_loc.shape) != 2 or int(w_loc.shape[0]) < 2:
+                raise ValueError(
+                    f"Layer {li}: invalid MoE router shape {w_loc.shape} for {w_loc.key!r} (expected 2D with E >= 2)"
+                )
+            if quantize_router_bits is not None and int(w_loc.shape[1]) % DEFAULT_GROUP_SIZE != 0:
+                raise ValueError(
+                    f"Layer {li}: router hidden_size={int(w_loc.shape[1])} not divisible by group_size={DEFAULT_GROUP_SIZE}"
+                )
 
     # 2. Resolve calibration & Zipf-KKT allocation plan
     eff_regime = str(budget_regime)
@@ -1559,7 +1665,12 @@ def pack_mixed_bit_checkpoint(
     hot_bit_exact_layers = 0
     cold_requant_experts = 0
     perm_reports: list[PermutationVerificationReport] = []
+    router_centering_receipts: list[dict[str, Any]] = []
+    router_centering_applied = 0
     max_perm_diff = 0.0
+
+    if quantize_router_bits is not None:
+        from fast_shared.gptq_mlx_packer import _quantize_gptq_arrays_core, pack_q_int_u32
 
     try:
         with ExitStack() as stack:
@@ -1600,34 +1711,136 @@ def pack_mixed_bit_checkpoint(
                     b_gate_perm = b_gate_orig[perm_mx]
                     mx.eval(b_gate_orig, b_gate_perm)  # guard: allow-eval
 
-                if "scales" in r_locs:
+                if "scales" in r_locs or r_w_loc.dtype not in _FLOAT_DTYPES:
+                    if quantize_router_bits is not None or center_router_for_bf16_output:
+                        raise ValueError(
+                            f"Layer {li}: refusing router centering/re-quantization on already-quantized "
+                            f"or non-float router {r_w_loc.key!r} (dtype={r_w_loc.dtype}; no double quantization)."
+                        )
                     # Only reachable when allow_quantized_router=True
-                    s_perm = _read_tensor_mx(r_locs["scales"], fp_cache)[perm_mx]
-                    writer.add_mx(r_locs["scales"].key, s_perm)
+                    if "scales" in r_locs:
+                        s_perm = _read_tensor_mx(r_locs["scales"], fp_cache)[perm_mx]
+                        writer.add_mx(r_locs["scales"].key, s_perm)
                     if "biases" in r_locs:
                         bi_perm = _read_tensor_mx(r_locs["biases"], fp_cache)[perm_mx]
                         writer.add_mx(r_locs["biases"].key, bi_perm)
-                elif verify_routing:
-                    rep = verify_permutation_invariance(
-                        w_gate_orig,
-                        w_gate_perm,
-                        perm_l,
-                        bias_orig=b_gate_orig,
-                        bias_perm=b_gate_perm,
-                        top_k=config.num_experts_per_tok,
-                        layer_idx=li,
-                        n_hot=n_hot_l,
-                    )
-                    perm_reports.append(rep)
-                    max_perm_diff = max(
-                        max_perm_diff, rep.max_full_logit_abs_diff, rep.max_topk_logit_abs_diff
-                    )
-                    if not rep.passed:
-                        raise RuntimeError(
-                            f"Layer {li}: router permutation invariance check failed: {rep.to_dict()}"
+                    writer.add_mx(r_w_loc.key, w_gate_perm)
+                else:
+                    if verify_routing:
+                        rep = verify_permutation_invariance(
+                            w_gate_orig,
+                            w_gate_perm,
+                            perm_l,
+                            bias_orig=b_gate_orig,
+                            bias_perm=b_gate_perm,
+                            top_k=config.num_experts_per_tok,
+                            layer_idx=li,
+                            n_hot=n_hot_l,
                         )
+                        perm_reports.append(rep)
+                        max_perm_diff = max(
+                            max_perm_diff, rep.max_full_logit_abs_diff, rep.max_topk_logit_abs_diff
+                        )
+                        if not rep.passed:
+                            raise RuntimeError(
+                                f"Layer {li}: router permutation invariance check failed: {rep.to_dict()}"
+                            )
 
-                writer.add_mx(r_w_loc.key, w_gate_perm)
+                    if quantize_router_bits is not None:
+                        w_gate_perm_np = _mx_float_to_np_f32(w_gate_perm, wire_dtype=r_w_loc.dtype)
+                        b_gate_perm_np = (
+                            _mx_float_to_np_f32(b_gate_perm, wire_dtype=r_locs["bias"].dtype)
+                            if b_gate_perm is not None
+                            else None
+                        )
+                        if center_quantized_router:
+                            c_res = center_softmax_moe_router_weights(
+                                w_gate_perm_np,
+                                bias=b_gate_perm_np,
+                                router_activation="softmax",
+                                target_path="quantized",
+                                tensor_key=r_w_loc.key,
+                                model_config=cfg_raw,
+                                min_common_mode_energy_frac=min_router_common_mode_energy_frac,
+                                bits=int(quantize_router_bits),
+                            )
+                            w_for_quant_np = c_res.weight.astype(np.float32, copy=False)
+                            router_centering_receipts.append(
+                                {"layer_idx": li, "key": r_w_loc.key, **c_res.to_receipt_dict()}
+                            )
+                            if c_res.applied:
+                                router_centering_applied += 1
+                        else:
+                            w_for_quant_np = w_gate_perm_np
+
+                        q_int, q_sc_f32, q_bi_f32, _, used_q_dtype, _ = _quantize_gptq_arrays_core(
+                            w_for_quant_np,
+                            None,
+                            bits=int(quantize_router_bits),
+                            group_size=DEFAULT_GROUP_SIZE,
+                            scale_dtype=eff_scale_dtype,
+                        )
+                        w_packed_u32 = pack_q_int_u32(q_int, bits=int(quantize_router_bits))
+                        r_prefix = r_w_loc.key[: -len(".weight")]
+                        writer.add_raw(
+                            r_w_loc.key,
+                            "U32",
+                            tuple(int(d) for d in w_packed_u32.shape),
+                            np.ascontiguousarray(w_packed_u32, dtype=np.dtype("<u4")).tobytes(order="C"),
+                        )
+                        if used_q_dtype == mx.float16:
+                            sc_wire = np.ascontiguousarray(q_sc_f32, dtype=np.dtype("<f2")).tobytes(order="C")
+                            bi_wire = np.ascontiguousarray(q_bi_f32, dtype=np.dtype("<f2")).tobytes(order="C")
+                            sc_dt = "F16"
+                        else:
+                            sc_wire = _np_f32_to_bf16_bytes(q_sc_f32)
+                            bi_wire = _np_f32_to_bf16_bytes(q_bi_f32)
+                            sc_dt = "BF16"
+                        writer.add_raw(
+                            f"{r_prefix}.scales",
+                            sc_dt,
+                            tuple(int(d) for d in q_sc_f32.shape),
+                            sc_wire,
+                        )
+                        writer.add_raw(
+                            f"{r_prefix}.biases",
+                            sc_dt,
+                            tuple(int(d) for d in q_bi_f32.shape),
+                            bi_wire,
+                        )
+                    elif center_router_for_bf16_output:
+                        w_gate_perm_np = _mx_float_to_np_f32(w_gate_perm, wire_dtype=r_w_loc.dtype)
+                        b_gate_perm_np = (
+                            _mx_float_to_np_f32(b_gate_perm, wire_dtype=r_locs["bias"].dtype)
+                            if b_gate_perm is not None
+                            else None
+                        )
+                        c_res = center_softmax_moe_router_weights(
+                            w_gate_perm_np,
+                            bias=b_gate_perm_np,
+                            router_activation="softmax",
+                            target_path="bf16_output_export",
+                            tensor_key=r_w_loc.key,
+                            model_config=cfg_raw,
+                            min_common_mode_energy_frac=min_router_common_mode_energy_frac,
+                        )
+                        router_centering_receipts.append(
+                            {"layer_idx": li, "key": r_w_loc.key, **c_res.to_receipt_dict()}
+                        )
+                        if c_res.applied:
+                            router_centering_applied += 1
+                            writer.add_raw(
+                                r_w_loc.key,
+                                "BF16",
+                                tuple(int(d) for d in c_res.weight.shape),
+                                _np_f32_to_bf16_bytes(c_res.weight),
+                            )
+                        else:
+                            writer.add_mx(r_w_loc.key, w_gate_perm)
+                    else:
+                        # Default path: bit-exact uncentered BF16 router (fs-n9uj exclusion fence!)
+                        writer.add_mx(r_w_loc.key, w_gate_perm)
+
                 if b_gate_perm is not None:
                     writer.add_mx(r_locs["bias"].key, b_gate_perm)
                 del w_gate_orig, w_gate_perm, b_gate_orig, b_gate_perm
@@ -1679,6 +1892,9 @@ def pack_mixed_bit_checkpoint(
                 mx.clear_cache()
 
         shard_names, _, output_total_bytes = writer.finalize()
+    except Exception:
+        writer.cleanup()
+        raise
     finally:
         mx.set_default_device(prev_dev)
         gc.collect()
@@ -1692,12 +1908,7 @@ def pack_mixed_bit_checkpoint(
     old_to_new_list = [[int(x) for x in row] for row in old_to_new.tolist()]
     created_utc = datetime.now(timezone.utc).isoformat()
 
-    eff_scale_dtype = (
-        "float16"
-        if str(scale_dtype).strip().lower() in ("float16", "f16", "fp16")
-        else "bfloat16"
-    )
-    manifest = {
+    manifest: dict[str, Any] = {
         "format": "qwen4_mixed_q4_q3_g64_v1",
         "created_utc": created_utc,
         "source_dir": str(sdir),
@@ -1722,11 +1933,36 @@ def pack_mixed_bit_checkpoint(
         "old_to_new": old_to_new_list,
         "router_verification": [r.to_dict() for r in perm_reports],
     }
+    if router_centering_receipts or quantize_router_bits is not None or center_router_for_bf16_output:
+        manifest["router_centering"] = router_centering_receipts
+        manifest["quantize_router_bits"] = (
+            int(quantize_router_bits) if quantize_router_bits is not None else None
+        )
     manifest_path = odir / "expert_permutation.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    cfg_raw = json.loads((sdir / "config.json").read_text(encoding="utf-8"))
     _clean_config_quantization_overrides(cfg_raw, l_cnt)
+    if quantize_router_bits is not None:
+        r_override = {
+            "group_size": DEFAULT_GROUP_SIZE,
+            "bits": int(quantize_router_bits),
+            "mode": "affine",
+        }
+        q_tables: list[dict[str, Any]] = []
+        for tbl_src in (cfg_raw, cfg_raw.get("text_config")):
+            if isinstance(tbl_src, dict):
+                for qk in ("quantization", "quantization_config"):
+                    if isinstance(tbl_src.get(qk), dict):
+                        q_tables.append(tbl_src[qk])
+        for tbl in q_tables:
+            for li in range(l_cnt):
+                r_prefix = router_by_layer[li]["weight"].key[: -len(".weight")]
+                r_canon = f"layers.{li}.mlp.gate"
+                tbl.pop(f"{r_prefix}.weight", None)
+                if r_canon != r_prefix:
+                    tbl.pop(r_canon, None)
+                    tbl.pop(f"{r_canon}.weight", None)
+                tbl[r_prefix] = dict(r_override)
     mixed_meta = {
         "format": "qwen4_mixed_q4_q3_g64_v1",
         "hot_bits": 4,
@@ -1775,6 +2011,8 @@ def pack_mixed_bit_checkpoint(
         all_routers_verified_exact=all_verified,
         calibration_source=cal.source,
         manifest_path=str(manifest_path),
+        router_centering_applied_layers=router_centering_applied,
+        quantize_router_bits=(int(quantize_router_bits) if quantize_router_bits is not None else None),
     )
 
 

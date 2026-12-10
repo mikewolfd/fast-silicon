@@ -37,6 +37,20 @@ import numpy as np
 
 from .bench import locked_swap_window, read_process_rusage_v6
 from .hf import resolve_hf_model_dir
+from .moe_router_preprocess import (
+    ALLOWED_QUANT_BITS,
+    ALLOWED_ROUTER_ACTIVATIONS,
+    ALLOWED_TARGET_PATHS,
+    DEFAULT_MIN_COMMON_MODE_ENERGY_BF16_EXPORT,
+    DEFAULT_MIN_COMMON_MODE_ENERGY_CALIBRATION,
+    DEFAULT_MIN_COMMON_MODE_ENERGY_QUANTIZED,
+    RouterCenteringResult,
+    center_softmax_moe_router_weights,
+    default_min_common_mode_energy_frac,
+    is_moe_router_weight_key,
+    resolve_router_activation,
+    validate_router_centering_guard,
+)
 
 DEFAULT_FORK_THRESHOLD: float = 0.3
 DEFAULT_QWEN3_PAD_TOKEN_ID: int = 248044

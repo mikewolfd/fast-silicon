@@ -108,6 +108,7 @@ test-cpu: hw-check
 		packages/fast-gpt-oss/tests/test_h1w7_nax_mxfp4_and_hydragen_cpu.py \
 		packages/fast-shared/tests/test_hutchinson_kkt_calibrator_cpu.py \
 		packages/fast-shared/tests/test_gptq_and_mixed_bit_calibrator_cpu.py \
+		packages/fast-shared/tests/test_moe_router_preprocess_cpu.py \
 		packages/fast-shared/tests/test_moe_qmv_and_mixed_prefill_cpu.py \
 		packages/fast-shared/tests/test_kv_decode_metal_and_window.py \
 		packages/fast-shared/tests/test_kv_b_gt_8_cpu.py \

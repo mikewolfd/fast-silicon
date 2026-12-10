@@ -34,6 +34,12 @@ import warnings
 
 import numpy as np
 
+from fast_shared.moe_router_preprocess import (
+    center_softmax_moe_router_weights,
+    is_moe_router_weight_key,
+    resolve_router_activation,
+)
+
 DEFAULT_GROUP_SIZE = 64
 DEFAULT_BITS = 8
 DEFAULT_KEPT_VOCAB_SIZE = 150786
@@ -154,6 +160,7 @@ class PackReport:
     module_quant_meta: dict[str, dict[str, int]] = field(default_factory=dict)
     ple_sidecar_path: str | None = None
     ple_tiered_meta: dict[str, Any] | None = None
+    router_centering_receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
@@ -243,10 +250,61 @@ def is_sensitive_vocab_weight_key(key: str) -> bool:
 
 def is_moe_router_key(key: str) -> bool:
     """Return True for MoE router projection weights (`>= BF16`, never quantized by default)."""
-    return (
-        key in ("router.proj.weight", "mlp.router.weight")
-        or key.endswith((".router.proj.weight", ".mlp.router.weight"))
+    return is_moe_router_weight_key(key)
+
+
+def _resolve_packager_router_activation(
+    key: str,
+    *,
+    router_activation: str | None,
+    model_config: Mapping[str, Any] | None,
+) -> str | None:
+    """Resolve verified router activation, failing closed on unknown configs or ambiguous keys."""
+    fallback: str | None = None
+    if model_config is None and router_activation is None:
+        if key in ("router.proj.weight", "mlp.router.weight") or key.endswith(
+            (".router.proj.weight", ".mlp.router.weight")
+        ):
+            fallback = "topk_softmax"
+    return resolve_router_activation(
+        model_config,
+        explicit_activation=router_activation,
+        default=fallback,
     )
+
+
+def _prepare_quantized_router_f32(
+    key: str,
+    tensor: RawTensor,
+    *,
+    bits: int,
+    center_quantized_router: bool,
+    router_activation: str | None,
+    model_config: Mapping[str, Any] | None,
+    min_router_common_mode_energy_frac: float | None,
+    router_centering_receipts: dict[str, dict[str, Any]] | None,
+) -> np.ndarray:
+    """Return FP32 weight for quantization, applying S2 row-centering on eligible MoE routers."""
+    w_f32 = tensor.to_float32()
+    if not (center_quantized_router and is_moe_router_key(key)):
+        return w_f32
+    eff_act = _resolve_packager_router_activation(
+        key,
+        router_activation=router_activation,
+        model_config=model_config,
+    )
+    res = center_softmax_moe_router_weights(
+        w_f32,
+        router_activation=eff_act,
+        target_path="quantized",
+        tensor_key=key,
+        model_config=model_config,
+        min_common_mode_energy_frac=min_router_common_mode_energy_frac,
+        bits=int(bits),
+    )
+    if router_centering_receipts is not None:
+        router_centering_receipts[key] = res.to_receipt_dict()
+    return res.weight.astype(np.float32, copy=False)
 
 
 def is_vocab_table_key(key: str) -> bool:
@@ -1326,8 +1384,18 @@ def _transform_kept_tensor(
     gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
     allow_unsafe_low_bit_sensitive: bool = False,
+    center_quantized_router: bool = True,
+    center_router_for_bf16_output: bool = False,
+    router_activation: str | None = None,
+    model_config: Mapping[str, Any] | None = None,
+    min_router_common_mode_energy_frac: float | None = None,
+    router_centering_receipts: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, RawTensor]:
     """Transform one kept source tensor into output tensor(s) (preserving full input embeddings)."""
+    if center_router_for_bf16_output and allow_unsafe_low_bit_sensitive:
+        raise ValueError(
+            "center_router_for_bf16_output=True cannot be combined with allow_unsafe_low_bit_sensitive=True."
+        )
     enable_quant = bool(quantize_non_mlp_8bit or quant_mode == "qat_q4_0")
     _validate_source_tensor_meta(k, t.dtype, enable_quant=enable_quant)
     out: dict[str, RawTensor] = {}
@@ -1369,7 +1437,27 @@ def _transform_kept_tensor(
                     UserWarning,
                     stacklevel=2,
                 )
-        if t.dtype in ("F16", "F32", "F64"):
+        if center_router_for_bf16_output:
+            eff_act = _resolve_packager_router_activation(
+                k,
+                router_activation=router_activation,
+                model_config=model_config,
+            )
+            res = center_softmax_moe_router_weights(
+                t.to_float32(),
+                router_activation=eff_act,
+                target_path="bf16_output_export",
+                tensor_key=k,
+                model_config=model_config,
+                min_common_mode_energy_frac=min_router_common_mode_energy_frac,
+            )
+            if router_centering_receipts is not None:
+                router_centering_receipts[k] = res.to_receipt_dict()
+            if res.applied:
+                t = array_to_raw_tensor(res.weight, "BF16")
+            elif t.dtype in ("F16", "F32", "F64"):
+                t = array_to_raw_tensor(t.to_float32(), "BF16")
+        elif t.dtype in ("F16", "F32", "F64"):
             t = array_to_raw_tensor(t.to_float32(), "BF16")
         out[k] = t
         unquantized_other_keys.append(k)
@@ -1389,7 +1477,7 @@ def _transform_kept_tensor(
             canon = canon.split(".", 1)[1]
         cand_keys = (prefix, _strip_model_prefix(prefix), canon)
         ov_bits = next((module_bits_override[ck] for ck in cand_keys if ck in module_bits_override), None)
-        if ov_bits in (3, 4, 8):
+        if ov_bits in (3, 4, 6, 8):
             eff_ov_bits = int(ov_bits)
             if not allow_unsafe_low_bit_sensitive and is_sensitive_vocab_weight_key(k) and eff_ov_bits < 8:
                 warnings.warn(
@@ -1405,8 +1493,18 @@ def _transform_kept_tensor(
                     if gptq_hessians is not None
                     else None
                 )
+                w_f32_ov = _prepare_quantized_router_f32(
+                    k,
+                    t,
+                    bits=eff_ov_bits,
+                    center_quantized_router=center_quantized_router,
+                    router_activation=router_activation,
+                    model_config=model_config,
+                    min_router_common_mode_energy_frac=min_router_common_mode_energy_frac,
+                    router_centering_receipts=router_centering_receipts,
+                )
                 qw, qs, qb = quantize_affine_bits_u32(
-                    t.to_float32(),
+                    w_f32_ov,
                     bits=eff_ov_bits,
                     group_size=group_size,
                     x_cal_f32=h_mat,
@@ -1442,7 +1540,17 @@ def _transform_kept_tensor(
             module_quant_meta[prefix] = {"group_size": int(group_size), "bits": 8}
             return out
         if t.shape[1] % 8 == 0:
-            qw, qs, qb = quantize_q4_0_sym_u32(t.to_float32(), group_size=group_size)
+            w_f32_q4 = _prepare_quantized_router_f32(
+                k,
+                t,
+                bits=4,
+                center_quantized_router=center_quantized_router,
+                router_activation=router_activation,
+                model_config=model_config,
+                min_router_common_mode_energy_frac=min_router_common_mode_energy_frac,
+                router_centering_receipts=router_centering_receipts,
+            )
+            qw, qs, qb = quantize_q4_0_sym_u32(w_f32_q4, group_size=group_size)
             out[f"{prefix}.weight"] = qw
             out[f"{prefix}.scales"] = qs
             out[f"{prefix}.biases"] = qb
@@ -1462,7 +1570,17 @@ def _transform_kept_tensor(
     )
     if is_quant_target:
         prefix = k[: -len(".weight")]
-        qw, qs, qb = quantize_affine_8bit_u32(t.to_float32(), group_size=group_size)
+        w_f32_q8 = _prepare_quantized_router_f32(
+            k,
+            t,
+            bits=DEFAULT_BITS,
+            center_quantized_router=center_quantized_router,
+            router_activation=router_activation,
+            model_config=model_config,
+            min_router_common_mode_energy_frac=min_router_common_mode_energy_frac,
+            router_centering_receipts=router_centering_receipts,
+        )
+        qw, qs, qb = quantize_affine_8bit_u32(w_f32_q8, group_size=group_size)
         out[f"{prefix}.weight"] = qw
         out[f"{prefix}.scales"] = qs
         out[f"{prefix}.biases"] = qb
@@ -1556,8 +1674,17 @@ def pack_checkpoint_tensors(
     gptq_damp_ratio: float = DEFAULT_GPTQ_DAMP_RATIO,
     drq_beta: float = 0.0,
     allow_unsafe_low_bit_sensitive: bool = False,
+    center_quantized_router: bool = True,
+    center_router_for_bf16_output: bool = False,
+    router_activation: str | None = None,
+    model_config: Mapping[str, Any] | None = None,
+    min_router_common_mode_energy_frac: float | None = None,
 ) -> tuple[dict[str, RawTensor], PackReport]:
     """Transform a raw BF16/multi-dtype tensor dict into a stripped, packed dict."""
+    if center_router_for_bf16_output and allow_unsafe_low_bit_sensitive:
+        raise ValueError(
+            "center_router_for_bf16_output=True cannot be combined with allow_unsafe_low_bit_sensitive=True."
+        )
     eff_mode = _resolve_quant_mode(quant_mode, None)
     eff_gs = int(group_size) if group_size is not None else (32 if eff_mode == "qat_q4_0" else DEFAULT_GROUP_SIZE)
     eff_keep_mlp_bf16 = (False if eff_mode == "qat_q4_0" else True) if keep_mlp_bf16 is None else bool(keep_mlp_bf16)
@@ -1588,6 +1715,7 @@ def pack_checkpoint_tensors(
     bf16_mlp_keys: list[str] = []
     unquantized_other_keys: list[str] = []
     remapped_vocab_keys: list[str] = []
+    router_centering_receipts: dict[str, dict[str, Any]] = {}
 
     for k in sorted(working.keys()):
         t = working[k]
@@ -1610,6 +1738,12 @@ def pack_checkpoint_tensors(
             gptq_damp_ratio=gptq_damp_ratio,
             drq_beta=drq_beta,
             allow_unsafe_low_bit_sensitive=allow_unsafe_low_bit_sensitive,
+            center_quantized_router=center_quantized_router,
+            center_router_for_bf16_output=center_router_for_bf16_output,
+            router_activation=router_activation,
+            model_config=model_config,
+            min_router_common_mode_energy_frac=min_router_common_mode_energy_frac,
+            router_centering_receipts=router_centering_receipts,
         )
         packed.update(transformed)
 
@@ -1634,6 +1768,12 @@ def pack_checkpoint_tensors(
                 gptq_damp_ratio=gptq_damp_ratio,
                 drq_beta=drq_beta,
                 allow_unsafe_low_bit_sensitive=allow_unsafe_low_bit_sensitive,
+                center_quantized_router=center_quantized_router,
+                center_router_for_bf16_output=center_router_for_bf16_output,
+                router_activation=router_activation,
+                model_config=model_config,
+                min_router_common_mode_energy_frac=min_router_common_mode_energy_frac,
+                router_centering_receipts=router_centering_receipts,
             )
             packed.update(lm_items)
 
@@ -1646,12 +1786,13 @@ def pack_checkpoint_tensors(
         vocab_out_size=(int(len(kept_old_ids)) if kept_old_ids is not None else None),
         quant_mode=eff_mode,
         module_quant_meta=module_quant_meta,
+        router_centering_receipts=router_centering_receipts,
     )
     return packed, report
 
 
 def load_allocation_json(path: str | Path) -> dict[str, int]:
-    """Load per-module mixed-bit allocation JSON (`{module: bits}` or `{"module_bits": {...}}`, `bits in {3, 4, 8}`)."""
+    """Load per-module mixed-bit allocation JSON (`{module: bits}` or `{"module_bits": {...}}`, `bits in {3, 4, 6, 8}`)."""
     obj = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(obj, dict) and isinstance(obj.get("module_bits"), dict):
         raw_map = obj["module_bits"]
@@ -1664,8 +1805,8 @@ def load_allocation_json(path: str | Path) -> dict[str, int]:
         if not isinstance(v, (int, float)) or isinstance(v, bool):
             continue
         bits = int(v)
-        if bits not in (3, 4, 8):
-            raise ValueError(f"Unsupported bitwidth {bits} for {k!r} in {path}; expected 3, 4, or 8")
+        if bits not in (3, 4, 6, 8):
+            raise ValueError(f"Unsupported bitwidth {bits} for {k!r} in {path}; expected 3, 4, 6, or 8")
         out[str(k)] = bits
     return out
 
@@ -1701,8 +1842,16 @@ def pack_checkpoint_dir(
     cal_prompts_json: str | Path | None = None,
     prequantized_modules: Mapping[str, tuple[RawTensor, RawTensor, RawTensor, int]] | None = None,
     allow_unsafe_low_bit_sensitive: bool = False,
+    center_quantized_router: bool = True,
+    center_router_for_bf16_output: bool = False,
+    router_activation: str | None = None,
+    min_router_common_mode_energy_frac: float | None = None,
 ) -> PackReport:
     """Stream-pack a safetensors checkpoint shard-by-shard with atomic staging & provenance manifest."""
+    if center_router_for_bf16_output and allow_unsafe_low_bit_sensitive:
+        raise ValueError(
+            "center_router_for_bf16_output=True cannot be combined with allow_unsafe_low_bit_sensitive=True."
+        )
     sdir = Path(src_dir)
     ddir = Path(dst_dir)
     ddir.parent.mkdir(parents=True, exist_ok=True)
@@ -1835,6 +1984,7 @@ def pack_checkpoint_dir(
         bf16_mlp_keys: list[str] = []
         unquantized_other_keys: list[str] = []
         remapped_vocab_keys: list[str] = []
+        router_centering_receipts: dict[str, dict[str, Any]] = {}
         ple_sidecar_meta_name: str | None = None
         ple_split_meta: dict[str, int] | None = None
         ple_tiered_meta: dict[str, Any] | None = None
@@ -1972,6 +2122,12 @@ def pack_checkpoint_dir(
                     gptq_damp_ratio=gptq_damp_ratio,
                     drq_beta=drq_beta,
                     allow_unsafe_low_bit_sensitive=allow_unsafe_low_bit_sensitive,
+                    center_quantized_router=center_quantized_router,
+                    center_router_for_bf16_output=center_router_for_bf16_output,
+                    router_activation=router_activation,
+                    model_config=cfg,
+                    min_router_common_mode_energy_frac=min_router_common_mode_energy_frac,
+                    router_centering_receipts=router_centering_receipts,
                 )
 
                 items_list: list[dict[str, RawTensor]] = [transformed]
@@ -1997,6 +2153,12 @@ def pack_checkpoint_dir(
                             gptq_damp_ratio=gptq_damp_ratio,
                             drq_beta=drq_beta,
                             allow_unsafe_low_bit_sensitive=allow_unsafe_low_bit_sensitive,
+                            center_quantized_router=center_quantized_router,
+                            center_router_for_bf16_output=center_router_for_bf16_output,
+                            router_activation=router_activation,
+                            model_config=cfg,
+                            min_router_common_mode_energy_frac=min_router_common_mode_energy_frac,
+                            router_centering_receipts=router_centering_receipts,
                         )
                     )
 
@@ -2056,6 +2218,7 @@ def pack_checkpoint_dir(
             module_quant_meta=module_quant_meta,
             ple_sidecar_path=ple_sidecar_meta_name,
             ple_tiered_meta=ple_tiered_meta,
+            router_centering_receipts=router_centering_receipts,
         )
 
         # Write config.json preserving full input-embedding `vocab_size` (for tokenizer parity)
@@ -2123,6 +2286,12 @@ def pack_checkpoint_dir(
                 "mode": "affine" if enable_quant else None,
                 "keep_mlp_bf16": bool(eff_keep_mlp_bf16),
                 "allow_unsafe_low_bit_sensitive": bool(allow_unsafe_low_bit_sensitive),
+                "center_quantized_router": bool(center_quantized_router),
+                "center_router_for_bf16_output": bool(center_router_for_bf16_output),
+                "router_centering_applied_count": sum(
+                    1 for rec in router_centering_receipts.values() if rec.get("applied")
+                ),
+                "router_centering_receipts": router_centering_receipts,
                 "ple_sidecar": ple_sidecar_meta_name,
                 "ple_sidecar_scale_mode": (ple_sidecar_scale_mode if ple_sidecar_meta_name is not None else None),
                 "ple_split": ple_split_meta,
