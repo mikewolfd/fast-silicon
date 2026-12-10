@@ -86,6 +86,7 @@ _COMPILER_TOOLCHAIN_BINS = frozenset(
         "swiftc",
         "metal",
         "metallib",
+        "mtlcompilerservice",
         "anecompilerservice",
         "ld",
         "rustc",
@@ -93,6 +94,17 @@ _COMPILER_TOOLCHAIN_BINS = frozenset(
         "cc1plus",
     }
 )
+
+_METAL_XPC_COMPILER_BINS = frozenset({"mtlcompilerservice"})
+
+
+def _is_metal_xpc_compiler_process(low: str, cmd_base: str) -> bool:
+    """Return True for macOS Metal XPC shader compiler daemons (ppid=1, outside job PGID)."""
+    return (
+        cmd_base in _METAL_XPC_COMPILER_BINS
+        or "/mtlcompilerservice.xpc/" in low
+        or cmd_base.startswith("mtlcompilerservice")
+    )
 
 
 _ELECTRON_IDE_BINS = frozenset(
@@ -476,7 +488,10 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
         return "os_indexing_or_backup"
 
     # 4. Compiler / shader toolchain (>= 10.0%)
-    if cmd_base in _COMPILER_TOOLCHAIN_BINS and cpu >= 10.0:
+    if (
+        cmd_base in _COMPILER_TOOLCHAIN_BINS
+        or _is_metal_xpc_compiler_process(low, cmd_base)
+    ) and cpu >= 10.0:
         return "compiler_toolchain"
 
     # 5. Compute / ML / test runners (>= 10.0%)
@@ -621,11 +636,15 @@ def scan_quiescence(
                 command=proc.command[:120],
                 basename=sanitize_contender_basename(proc.command),
             )
+            low_cmd = (proc.command or "").strip().lower()
+            cmd_base = _extract_cmd_base(proc.command or "")
             # Routine desktop WindowServer (< window_server_block_cpu_pct), idle background
-            # browser helpers (< browser_block_cpu_pct), and idle Electron/IDE UI helpers
-            # (<= ide_helper_block_cpu_pct) while AGX GPU util stays < 5% are recorded as
-            # advisory rather than permanently starving strict benchmarks; heavy CPU usage
-            # above those caps or active external AGX (>= 5%) still blocks strict admission.
+            # browser helpers (< browser_block_cpu_pct), idle Electron/IDE UI helpers
+            # (<= ide_helper_block_cpu_pct) while AGX GPU util stays < 5%, and macOS
+            # MTLCompilerService XPC shader compilers triggered by an active managed GPU
+            # job (active_gpu_jobs > 0, ppid=1 outside job PGID; fs-65t4) are recorded as
+            # advisory rather than falsely blocking or invalidating strict GPU benchmarks.
+            # When active_gpu_jobs == 0, MTLCompilerService remains a blocking contender.
             if (
                 (
                     category == "window_server"
@@ -639,6 +658,10 @@ def scan_quiescence(
                     category == "ide_helper"
                     and float(ide_helper_block_cpu_pct) > 0.0
                     and float(proc.cpu_pct) <= float(ide_helper_block_cpu_pct)
+                )
+                or (
+                    int(active_gpu_jobs) > 0
+                    and _is_metal_xpc_compiler_process(low_cmd, cmd_base)
                 )
             ):
                 advisory_contenders.append(entry)

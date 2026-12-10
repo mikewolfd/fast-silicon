@@ -2121,6 +2121,101 @@ def test_darwin_agx_perf_stats_min_interval_prevents_self_reset_fs_pw8p() -> Non
     assert direct[0] == 0.0
 
 
+def test_mtl_compiler_service_xpc_active_gpu_vs_idle_fs_65t4() -> None:
+    """fs-65t4: MTLCompilerService blocks when active_gpu_jobs=0, advisory when active_gpu_jobs>0."""
+    mtl_xpc = ProcessInfo(
+        pid=28094,
+        ppid=1,
+        pgid=28094,
+        cpu_pct=88.5,
+        rss_mib=180.0,
+        phys_footprint_mib=None,
+        command=(
+            "/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/"
+            "MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService"
+        ),
+    )
+    mtl_bare = ProcessInfo(
+        pid=28095,
+        ppid=1,
+        pgid=28095,
+        cpu_pct=42.0,
+        rss_mib=90.0,
+        phys_footprint_mib=None,
+        command="MTLCompilerService",
+    )
+    mtl_idle = ProcessInfo(
+        pid=28096,
+        ppid=1,
+        pgid=28096,
+        cpu_pct=2.0,
+        rss_mib=30.0,
+        phys_footprint_mib=None,
+        command=(
+            "/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/"
+            "MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService"
+        ),
+    )
+    ext_clang = ProcessInfo(
+        pid=28097,
+        ppid=1,
+        pgid=28097,
+        cpu_pct=75.0,
+        rss_mib=250.0,
+        phys_footprint_mib=None,
+        command="/usr/bin/clang++ -O3 foo.cpp",
+    )
+
+    assert classify_contender_process(mtl_xpc) == "compiler_toolchain"
+    assert classify_contender_process(mtl_bare) == "compiler_toolchain"
+    assert classify_contender_process(mtl_idle) is None
+
+    # 1. Before admission (active_gpu_jobs=0): MTLCompilerService blocks as external contender.
+    rep_idle = scan_quiescence(
+        processes=[mtl_xpc, mtl_bare, mtl_idle],
+        exclude_self=False,
+        agx_device_util_pct=0.0,
+        active_gpu_jobs=0,
+        external_flock_held=False,
+    )
+    assert rep_idle.quiescent is False
+    assert rep_idle.contender_count == 2
+    assert rep_idle.categories == ["compiler_toolchain"]
+    assert all(c.basename == "mtlcompilerservice" for c in rep_idle.contenders)
+    assert rep_idle.advisory_contenders == []
+
+    # 2. During an active managed GPU job (active_gpu_jobs=1): MTLCompilerService is advisory only.
+    rep_active = scan_quiescence(
+        processes=[mtl_xpc, mtl_bare],
+        exclude_self=False,
+        agx_device_util_pct=92.0,
+        active_gpu_jobs=1,
+        external_flock_held=False,
+    )
+    assert rep_active.quiescent is True
+    assert rep_active.contender_count == 0
+    assert rep_active.categories == []
+    assert rep_active.contenders == []
+    assert len(rep_active.advisory_contenders) == 2
+    assert all(c.basename == "mtlcompilerservice" for c in rep_active.advisory_contenders)
+
+    # 3. Real external compiler/contender during an active GPU job STILL blocks.
+    rep_mixed = scan_quiescence(
+        processes=[mtl_xpc, ext_clang],
+        exclude_self=False,
+        agx_device_util_pct=90.0,
+        active_gpu_jobs=1,
+        external_flock_held=False,
+    )
+    assert rep_mixed.quiescent is False
+    assert rep_mixed.contender_count == 1
+    assert rep_mixed.contenders[0].pid == 28097
+    assert rep_mixed.contenders[0].category == "compiler_toolchain"
+    assert len(rep_mixed.advisory_contenders) == 1
+    assert rep_mixed.advisory_contenders[0].pid == 28094
+
+
+
 
 
 
