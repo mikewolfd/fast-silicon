@@ -93,6 +93,16 @@ def test_public_exports_and_pure_cpu_import_cpu() -> None:
         assert hasattr(fast_shared, sym), f"Missing top-level export fast_shared.{sym}"
         assert sym in fast_shared.__all__, f"Missing {sym} from fast_shared.__all__"
 
+    for sym in (
+        "recommended_safe_wired_limit_bytes",
+        "get_active_mlx_cache_limit_mb",
+        "set_active_mlx_cache_limit_mb",
+        "AgxTelemetryWindow",
+        "read_agx_performance_stats",
+    ):
+        assert hasattr(fast_shared, sym), f"Missing top-level export fast_shared.{sym}"
+        assert sym in fast_shared.__all__, f"Missing {sym} from fast_shared.__all__"
+
     # Verify runtime_lessons.py itself has zero MLX / CoreML / Torch imports.
     src_path = Path(rl.__file__)
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
@@ -111,7 +121,12 @@ def test_public_exports_and_pure_cpu_import_cpu() -> None:
         "import fast_shared, fast_shared.runtime_lessons as rl; "
         "b = rl.recommend_silicon_budget(24.0, workload='qlora'); "
         "p = rl.resolve_dynamic_execution_plan(batch_size=8, host_mem_gb=24.0, apple10_nax=True, macos_version='27.2.1'); "
-        "assert b.memory_limit_gb == 19.2 and p.mtp_enabled is False and p.preferred_ane_backend == 'coreml_mil'"
+        "assert b.memory_limit_gb == 19.2 and p.mtp_enabled is False and p.preferred_ane_backend == 'coreml_mil'; "
+        "assert fast_shared.recommended_safe_wired_limit_bytes(24 << 30, int(0.78 * (24 << 30))) == int(0.72 * (24 << 30)); "
+        "assert callable(fast_shared.get_active_mlx_cache_limit_mb); "
+        "assert callable(fast_shared.set_active_mlx_cache_limit_mb); "
+        "assert callable(fast_shared.read_agx_performance_stats); "
+        "assert fast_shared.AgxTelemetryWindow is not None"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr or proc.stdout
