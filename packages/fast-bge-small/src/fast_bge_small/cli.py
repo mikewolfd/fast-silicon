@@ -8,7 +8,6 @@ import sys
 import time
 from typing import Any
 
-import mlx.core as mx
 import numpy as np
 
 from fast_shared.bench import (
@@ -32,11 +31,25 @@ from fast_shared.cli_common import (
 from fast_shared.hf import copy_tokenizer_files, resolve_hf_model_dir
 from fast_shared.parquet_pipeline import resolve_text_column
 
-from .engine import FastBgeSmall
-from .gpu import probe_metal_capabilities
+from .engine import FastBgeSmall, _get_mx
 from .paths import resolve_paths
 
-_MODES = ("hetero", "hetero2", "gpu", "ane")
+_MODES = ("hetero", "hetero2", "gpu", "ane", "cpu")
+
+
+def _probe_metal_capabilities() -> dict[str, Any]:
+    if _get_mx() is None:
+        return {
+            "device_name": "cpu",
+            "architecture": "cpu",
+            "apple9": False,
+            "apple10": False,
+            "metal4": False,
+            "supports_placement_sparse": False,
+        }
+    from .gpu import probe_metal_capabilities  # noqa: PLC0415
+
+    return probe_metal_capabilities()
 
 
 def _rank_metrics(vecs: np.ndarray, ref: np.ndarray, *, top_k: int = 5) -> dict[str, float]:
@@ -140,9 +153,12 @@ def _cmd_setup_weights(args: argparse.Namespace) -> int:
             args.model_dir, "mlx-community/bge-small-en-v1.5-bf16", local_files_only=args.local_files_only
         )
         paths.weights_npz.parent.mkdir(parents=True, exist_ok=True)
-        raw_mx = mx.load(str(model_dir / "model.safetensors"))
+        _mx = _get_mx()
+        if _mx is None:
+            raise RuntimeError("MLX is required for --from-source safetensors export when scripts/export_weights.py is absent")
+        raw_mx = _mx.load(str(model_dir / "model.safetensors"))
         np_f16 = {
-            k: np.array(v.astype(mx.float16), dtype=np.float16)
+            k: np.array(v.astype(_mx.float16), dtype=np.float16)
             for k, v in sorted(raw_mx.items())
             if not k.startswith("pooler.") and "position_ids" not in k
         }
@@ -161,7 +177,7 @@ def _cmd_setup_weights(args: argparse.Namespace) -> int:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     paths = resolve_paths(args.home)
-    caps = probe_metal_capabilities()
+    caps = _probe_metal_capabilities()
     print(f"[Telemetry] {_format_telemetry(caps)}")
 
     strict = bool(getattr(args, "strict", False))
@@ -251,8 +267,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
-    caps = probe_metal_capabilities()
-    print(f"[Telemetry] {_format_telemetry(caps)}")
+    is_cpu_only = args.mode == "cpu"
+    if not is_cpu_only:
+        caps = _probe_metal_capabilities()
+        print(f"[Telemetry] {_format_telemetry(caps)}")
     warns = check_system_quiescence()
     if warns:
         print(f"[Quiescence WARNING] {len(warns)} contender(s) detected:", file=sys.stderr)
@@ -261,7 +279,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         if getattr(args, "check_ps", False):
             return 2
 
-    with FastBgeSmall(home=args.home, warmup=True) as eng:
+    init_mode = "cpu" if is_cpu_only else "hetero"
+    with FastBgeSmall(home=args.home, default_mode=init_mode, warmup=True) as eng:
         if args.parquet:
             import pyarrow.parquet as pq
 
@@ -280,9 +299,12 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         tot_toks = sum(len(x) for x in tok_lists)
         q_ids = tok_lists[0][:24] if len(tok_lists[0]) >= 24 else [101] * 24
 
-        query_arms = [("GPU_B1_S24", lambda: eng.encode_query(q_ids, prefer_ane=False))]
-        if eng.ane_available:
-            query_arms.insert(0, ("ANE_B1_S24", lambda: eng.encode_query(q_ids, prefer_ane=True)))
+        if is_cpu_only:
+            query_arms = [("CPU_B1_S24", lambda: eng.encode_query(q_ids, mode="cpu"))]
+        else:
+            query_arms = [("GPU_B1_S24", lambda: eng.encode_query(q_ids, prefer_ane=False))]
+            if eng.ane_available:
+                query_arms.insert(0, ("ANE_B1_S24", lambda: eng.encode_query(q_ids, prefer_ane=True)))
         for label, fn in query_arms:
             for _ in range(3):
                 fn()  # warm query bucket/compiled single_fn before timing
@@ -294,12 +316,30 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             print(f"Query [{label}]: median={np.median(ts):.3f}ms min={min(ts):.3f}ms")
 
         runs = max(1, int(getattr(args, "runs", 2)))
+        if is_cpu_only:
+            eng.encode_corpus(tok_lists, mode="cpu")
+            ts = []
+            for _ in range(runs):
+                t0 = time.perf_counter()
+                eng.encode_corpus(tok_lists, mode="cpu")
+                ts.append(time.perf_counter() - t0)
+            med = float(np.median(ts))
+            st = eng.last_stats or {}
+            print(
+                f"Corpus n={len(tok_lists):,} toks={tot_toks:,} [mode=cpu]: "
+                f"{med:.3f}s -> {tot_toks / med:,.0f} tok/s ({len(tok_lists) / med:.1f} doc/s) "
+                f"| peak_footprint={peak_footprint_gb():.2f}GB | split={st}"
+            )
+            return 0
+
+        _mx = _get_mx()
         if args.mode == "all" and eng.ane_available:
             # Paired interleaved A/B/B/A between gpu (A) and hetero (B) with full warmup
             def _run_mode(m: str) -> dict[str, Any]:
                 t0 = time.perf_counter()
                 eng.encode_corpus(tok_lists, mode=m)
-                mx.synchronize()
+                if _mx is not None:
+                    _mx.synchronize()
                 dt = time.perf_counter() - t0
                 return {"wall_sec": dt, "tok_s": tot_toks / max(dt, 1e-9), "doc_s": len(tok_lists) / max(dt, 1e-9)}
 
@@ -335,18 +375,22 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         else:
             m = "gpu" if args.mode == "all" else args.mode
             eng.encode_corpus(tok_lists, mode=m)  # warm all active shapes for this mode
-            mx.synchronize()
-            clear_mlx_arena(256)
+            if _mx is not None:
+                _mx.synchronize()
+                clear_mlx_arena(256)
             ts = []
             peak_mlx = 0.0
             for _ in range(runs):
-                mx.reset_peak_memory()
+                if _mx is not None:
+                    _mx.reset_peak_memory()
                 t0 = time.perf_counter()
                 eng.encode_corpus(tok_lists, mode=m)
-                mx.synchronize()
+                if _mx is not None:
+                    _mx.synchronize()
                 ts.append(time.perf_counter() - t0)
-                peak_mlx = max(peak_mlx, mx.get_peak_memory() / (1024**3))
-                clear_mlx_arena(256)
+                if _mx is not None:
+                    peak_mlx = max(peak_mlx, _mx.get_peak_memory() / (1024**3))
+                    clear_mlx_arena(256)
             med = float(np.median(ts))
             st = eng.last_stats or {}
             print(
@@ -399,7 +443,7 @@ def build_parser() -> argparse.ArgumentParser:
     bn.add_argument("--n", type=int, default=4000)
     bn.add_argument("--runs", type=int, default=2)
     bn.add_argument("--check-ps", action="store_true", help="Fail if heavy GPU/CPU contenders are active")
-    bn.add_argument("--mode", choices=("all", "hetero", "hetero2", "gpu", "ane"), default="all")
+    bn.add_argument("--mode", choices=("all", "hetero", "hetero2", "gpu", "ane", "cpu"), default="all")
     bn.set_defaults(func=_cmd_bench)
 
     return p
