@@ -288,8 +288,8 @@ def _get_multi_row_qmv_kernel(
         ppt = 1 if bits <= 2 else 2
         if bits in (2, 4):
             # Bank-conflict-free double-buffered bfloat4 x_sh + sum_sh (1 barrier/K-step, 9..18 KB)
-            # with 4-row-blocked pack-outer weight unpack into 16/8-bit regs + hardware extract_bits
-            # (4x fewer unpack/int-to-float ops, 4x fewer sum_x adds, 0 prescale divides, strict 0.0 ULP).
+            # with 3/4-row-blocked pack-outer weight unpack into 16/8-bit regs + hardware extract_bits
+            # (3-row blocks for n_rows > 4 keep 0 B Mach-O spill on Apple9 & Apple10, strict 0.0 ULP).
             if bits == 4:
                 w_decl = "uint16_t w_reg[2][4];"
                 w_load_pair = """
@@ -331,9 +331,10 @@ def _get_multi_row_qmv_kernel(
                     float w10 = float(extract_bits(wb1, 0, 2)), w11 = float(extract_bits(wb1, 2, 2)),
                           w12 = float(extract_bits(wb1, 4, 2)), w13 = float(extract_bits(wb1, 6, 2));"""
 
+            r_step = 3 if n_rows > 4 else 4
             r_blocks: list[str] = []
-            for r0 in range(0, n_rows, 4):
-                rn = min(4, n_rows - r0)
+            for r0 in range(0, n_rows, r_step):
+                rn = min(r_step, n_rows - r0)
                 r_blocks.append(
                     f"""
             {{
@@ -519,15 +520,162 @@ def _get_multi_row_qmv_kernel(
     }}
         """
     elif variant == "plain_stream":
-        if bits == 2:
-            w_decl = "uint8_t w_reg[2][VPT / 4];"
-            w_load = """
-            uint w32 = *_as_u32(ws + (size_t)src_r * in_w);
-            w_reg[row][0] = uint8_t(w32 & 0xffu);
-            w_reg[row][1] = uint8_t((w32 >> 8) & 0xffu);
-            w_reg[row][2] = uint8_t((w32 >> 16) & 0xffu);
-            w_reg[row][3] = uint8_t(w32 >> 24);"""
-            r_body = """
+        if bits == 2 and n_rows >= 4:
+            # Reuse `fast_stream`'s bank-conflict-free double-buffered `x_sh`/`sum_sh` + 2-row
+            # `r`-blocked unpack in a single `k` loop supporting arbitrary tail `IN_D % BLK != 0`:
+            # 0 B spill on Apple9 & Apple10, exact 0.0 ULP, and matches/beats `fast_stream` speed.
+            unpack_w = """
+                    uint8_t wb0 = w_reg[0][i], wb1 = w_reg[1][i];
+                    float w00 = float(extract_bits(wb0, 0, 2)), w01 = float(extract_bits(wb0, 2, 2)),
+                          w02 = float(extract_bits(wb0, 4, 2)), w03 = float(extract_bits(wb0, 6, 2));
+                    float w10 = float(extract_bits(wb1, 0, 2)), w11 = float(extract_bits(wb1, 2, 2)),
+                          w12 = float(extract_bits(wb1, 4, 2)), w13 = float(extract_bits(wb1, 6, 2));"""
+            r_blocks_ps: list[str] = []
+            for r0 in range(0, n_rows, 2):
+                rn = min(2, n_rows - r0)
+                r_blocks_ps.append(
+                    f"""
+            {{
+                float acc[{rn}][2];
+                #pragma unroll
+                for (int dr = 0; dr < {rn}; ++dr) {{ acc[dr][0] = 0.0f; acc[dr][1] = 0.0f; }}
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {{{unpack_w}
+                    #pragma unroll
+                    for (int dr = 0; dr < {rn}; ++dr) {{
+                        bfloat4 xv = x_sh[buf][{r0} + dr][i][sl];
+                        float x0 = float(xv[0]), x1 = float(xv[1]), x2 = float(xv[2]), x3 = float(xv[3]);
+                        acc[dr][0] += (x0 * w00 + x1 * w01 + x2 * w02 + x3 * w03);
+                        acc[dr][1] += (x0 * w10 + x1 * w11 + x2 * w12 + x3 * w13);
+                    }}
+                }}
+                #pragma unroll
+                for (int dr = 0; dr < {rn}; ++dr) {{
+                    float sr = sum_sh[buf][{r0} + dr][sl];
+                    res[{r0} + dr][0] += sv[0] * acc[dr][0] + sr * bv[0];
+                    res[{r0} + dr][1] += sv[1] * acc[dr][1] + sr * bv[1];
+                }}
+            }}"""
+                )
+            compute_body_ps = "\n".join(r_blocks_ps)
+            src = f"""
+    constexpr int R = {n_rows};
+    constexpr int IN_D = {in_d};
+    constexpr int OUT_D = {out_d};
+    constexpr int GS = {group_size};
+    constexpr int BITS = {bits};
+    constexpr int PF = 32 / BITS;
+    constexpr int VPT = PF;
+    constexpr int BLK = VPT * 32;
+    constexpr int STEP = GS / VPT;
+
+    uint tid_y = threadgroup_position_in_grid.y;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint sl = thread_index_in_simdgroup;
+
+    int in_w = IN_D * 4 / PF;
+    int in_g = IN_D / GS;
+    int out_row = (int)tid_y * 8 + (int)sg * 2;
+    bool active = out_row < OUT_D;
+    int safe_out = active ? out_row : (OUT_D - 1);
+    int last_row = active ? min(1, OUT_D - 1 - out_row) : 0;
+
+    auto ws = _as_u8(w) + (size_t)safe_out * in_w + sl * 4;
+    auto sp = scales + (size_t)safe_out * in_g + sl / STEP;
+    auto bp = biases + (size_t)safe_out * in_g + sl / STEP;
+
+    float res[R][2];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {{
+        res[r][0] = 0.0f;
+        res[r][1] = 0.0f;
+    }}
+
+    threadgroup bfloat4 x_sh[2][R][4][32];
+    threadgroup float sum_sh[2][R][32];
+    int buf = 0;
+    for (int k = 0; k < IN_D; k += BLK) {{
+        bool is_full = (k + BLK <= IN_D);
+        int remaining = is_full ? VPT : clamp((int)(IN_D - k - (int)sl * VPT), 0, VPT);
+        if (is_full) {{
+            for (int r = (int)sg; r < R; r += 4) {{
+                auto xr4 = _as_bf4(x + (size_t)r * IN_D + k + sl * VPT);
+                float s0 = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {{
+                    bfloat4 xv = xr4[i];
+                    x_sh[buf][r][i][sl] = xv;
+                    s0 += float(xv[0]) + float(xv[1]) + float(xv[2]) + float(xv[3]);
+                }}
+                sum_sh[buf][r][sl] = s0;
+            }}
+        }} else {{
+            for (int r = (int)sg; r < R; r += 4) {{
+                auto xr = x + (size_t)r * IN_D + k + sl * VPT;
+                float s0 = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {{
+                    if (4 * (i + 1) <= remaining) {{
+                        bfloat4 xv = bfloat4(xr[4 * i], xr[4 * i + 1], xr[4 * i + 2], xr[4 * i + 3]);
+                        x_sh[buf][r][i][sl] = xv;
+                        s0 += float(xv[0]) + float(xv[1]) + float(xv[2]) + float(xv[3]);
+                    }} else {{
+                        x_sh[buf][r][i][sl] = bfloat4(bfloat(0.0f));
+                    }}
+                }}
+                sum_sh[buf][r][sl] = s0;
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active && remaining > 0) {{
+            uint8_t w_reg[2][4];
+            float sv[2];
+            float bv[2];
+            #pragma unroll
+            for (int row = 0; row < 2; ++row) {{
+                int src_r = min(row, last_row);
+                if (is_full) {{
+                    uint w32 = *_as_u32(ws + (size_t)src_r * in_w);
+                    w_reg[row][0] = uint8_t(w32 & 0xffu);
+                    w_reg[row][1] = uint8_t((w32 >> 8) & 0xffu);
+                    w_reg[row][2] = uint8_t((w32 >> 16) & 0xffu);
+                    w_reg[row][3] = uint8_t(w32 >> 24);
+                }} else {{
+                    auto wl = ws + (size_t)src_r * in_w;
+                    w_reg[row][0] = (remaining >= 4) ? wl[0] : 0u;
+                    w_reg[row][1] = (remaining >= 8) ? wl[1] : 0u;
+                    w_reg[row][2] = (remaining >= 12) ? wl[2] : 0u;
+                    w_reg[row][3] = (remaining >= 16) ? wl[3] : 0u;
+                }}
+                sv[row] = float(*(sp + (size_t)src_r * in_g));
+                bv[row] = float(*(bp + (size_t)src_r * in_g));
+            }}
+            {compute_body_ps}
+        }}
+        buf ^= 1;
+        ws += BLK * 4 / PF;
+        sp += BLK / GS;
+        bp += BLK / GS;
+    }}
+
+    if (!active) return;
+    #pragma unroll
+    for (int row = 0; row < 2; ++row) {{
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {{
+            float v = simd_sum(res[r][row]);
+            if (sl == 0 && row <= last_row) {{
+                out[(size_t)r * OUT_D + out_row + row] = bfloat(v);
+            }}
+        }}
+    }}
+            """
+        else:
+            if bits == 2:
+                w_decl = "uint w_pk[2];"
+                w_load = """
+            w_pk[row] = *_as_u32(ws + (size_t)src_r * in_w);"""
+                r_body = """
             auto xr4 = _as_bf4(x + (size_t)r * IN_D + k + sl * VPT);
             float s = 0.0f;
             float acc[2] = {0.0f, 0.0f};
@@ -538,7 +686,7 @@ def _get_multi_row_qmv_kernel(
                 s += x0 + x1 + x2 + x3;
                 #pragma unroll
                 for (int row = 0; row < 2; ++row) {
-                    uint8_t wb = w_reg[row][i];
+                    uint8_t wb = uint8_t((w_pk[row] >> (uint(i) * 8u)) & 0xffu);
                     acc[row] += (x0 * float(extract_bits(wb, 0, 2)) +
                                  x1 * float(extract_bits(wb, 2, 2)) +
                                  x2 * float(extract_bits(wb, 4, 2)) +
@@ -549,39 +697,45 @@ def _get_multi_row_qmv_kernel(
             for (int row = 0; row < 2; ++row) {
                 res[r][row] += sv[row] * acc[row] + s * bv[row];
             }"""
-            tail_w_load = """
+                tail_w_load = """
             auto wl = ws + (size_t)src_r * in_w;
-            for (int i = 0; i < remaining / 4; ++i) w_reg[row][i] = wl[i];"""
-            tail_r_body = """
+            w_pk[row] = (remaining >= 4 ? uint(wl[0]) : 0u) |
+                        (remaining >= 8 ? (uint(wl[1]) << 8) : 0u) |
+                        (remaining >= 12 ? (uint(wl[2]) << 16) : 0u) |
+                        (remaining >= 16 ? (uint(wl[3]) << 24) : 0u);"""
+                tail_r_body = """
             auto xr = x + (size_t)r * IN_D + k + sl * VPT;
             float s = 0.0f;
             float acc[2] = {0.0f, 0.0f};
-            for (int i = 0; i < remaining / 4; ++i) {
-                float x0 = float(xr[4 * i]);
-                float x1 = float(xr[4 * i + 1]);
-                float x2 = float(xr[4 * i + 2]);
-                float x3 = float(xr[4 * i + 3]);
-                s += x0 + x1 + x2 + x3;
-                #pragma unroll
-                for (int row = 0; row < 2; ++row) {
-                    uint8_t wb = w_reg[row][i];
-                    acc[row] += (x0 * float(extract_bits(wb, 0, 2)) +
-                                 x1 * float(extract_bits(wb, 2, 2)) +
-                                 x2 * float(extract_bits(wb, 4, 2)) +
-                                 x3 * float(extract_bits(wb, 6, 2)));
+            #pragma unroll
+            for (int i = 0; i < VPT / 4; ++i) {
+                if (4 * (i + 1) <= remaining) {
+                    float x0 = float(xr[4 * i]);
+                    float x1 = float(xr[4 * i + 1]);
+                    float x2 = float(xr[4 * i + 2]);
+                    float x3 = float(xr[4 * i + 3]);
+                    s += x0 + x1 + x2 + x3;
+                    #pragma unroll
+                    for (int row = 0; row < 2; ++row) {
+                        uint8_t wb = uint8_t((w_pk[row] >> (uint(i) * 8u)) & 0xffu);
+                        acc[row] += (x0 * float(extract_bits(wb, 0, 2)) +
+                                     x1 * float(extract_bits(wb, 2, 2)) +
+                                     x2 * float(extract_bits(wb, 4, 2)) +
+                                     x3 * float(extract_bits(wb, 6, 2)));
+                    }
                 }
             }
             #pragma unroll
             for (int row = 0; row < 2; ++row) {
                 res[r][row] += sv[row] * acc[row] + s * bv[row];
             }"""
-        elif bits == 4:
-            w_decl = "uint16_t w_reg[2][VPT / 4];"
-            w_load = """
+            elif bits == 4:
+                w_decl = "uint16_t w_reg[2][VPT / 4];"
+                w_load = """
             uint w32 = *_as_u32(ws + (size_t)src_r * in_w);
             w_reg[row][0] = uint16_t(w32 & 0xffffu);
             w_reg[row][1] = uint16_t(w32 >> 16);"""
-            r_body = """
+                r_body = """
             auto xr4 = _as_bf4(x + (size_t)r * IN_D + k + sl * VPT);
             float s = 0.0f;
             float acc[2] = {0.0f, 0.0f};
@@ -603,39 +757,43 @@ def _get_multi_row_qmv_kernel(
             for (int row = 0; row < 2; ++row) {
                 res[r][row] += sv[row] * acc[row] + s * bv[row];
             }"""
-            tail_w_load = """
+                tail_w_load = """
             auto ws16 = _as_u16(ws + (size_t)src_r * in_w);
-            for (int i = 0; i < remaining / 4; ++i) w_reg[row][i] = ws16[i];"""
-            tail_r_body = """
+            w_reg[row][0] = (remaining >= 4) ? ws16[0] : 0u;
+            w_reg[row][1] = (remaining >= 8) ? ws16[1] : 0u;"""
+                tail_r_body = """
             auto xr = x + (size_t)r * IN_D + k + sl * VPT;
             float s = 0.0f;
             float acc[2] = {0.0f, 0.0f};
-            for (int i = 0; i < remaining / 4; ++i) {
-                float x0 = float(xr[4 * i]);
-                float x1 = float(xr[4 * i + 1]);
-                float x2 = float(xr[4 * i + 2]);
-                float x3 = float(xr[4 * i + 3]);
-                s += x0 + x1 + x2 + x3;
-                #pragma unroll
-                for (int row = 0; row < 2; ++row) {
-                    uint16_t ww = w_reg[row][i];
-                    acc[row] += (x0 * float(extract_bits(ww, 0, 4)) +
-                                 x1 * float(extract_bits(ww, 4, 4)) +
-                                 x2 * float(extract_bits(ww, 8, 4)) +
-                                 x3 * float(extract_bits(ww, 12, 4)));
+            #pragma unroll
+            for (int i = 0; i < VPT / 4; ++i) {
+                if (4 * (i + 1) <= remaining) {
+                    float x0 = float(xr[4 * i]);
+                    float x1 = float(xr[4 * i + 1]);
+                    float x2 = float(xr[4 * i + 2]);
+                    float x3 = float(xr[4 * i + 3]);
+                    s += x0 + x1 + x2 + x3;
+                    #pragma unroll
+                    for (int row = 0; row < 2; ++row) {
+                        uint16_t ww = w_reg[row][i];
+                        acc[row] += (x0 * float(extract_bits(ww, 0, 4)) +
+                                     x1 * float(extract_bits(ww, 4, 4)) +
+                                     x2 * float(extract_bits(ww, 8, 4)) +
+                                     x3 * float(extract_bits(ww, 12, 4)));
+                    }
                 }
             }
             #pragma unroll
             for (int row = 0; row < 2; ++row) {
                 res[r][row] += sv[row] * acc[row] + s * bv[row];
             }"""
-        else:  # bits == 8 (VPT == 4)
-            w_decl = "uint8_t w_reg[2][VPT];"
-            w_load = """
+            else:  # bits == 8 (VPT == 4)
+                w_decl = "uint8_t w_reg[2][VPT];"
+                w_load = """
             auto wl = ws + (size_t)src_r * in_w;
             #pragma unroll
             for (int i = 0; i < VPT; ++i) w_reg[row][i] = wl[i];"""
-            r_body = """
+                r_body = """
             auto xr = x + (size_t)r * IN_D + k + sl * VPT;
             float s = 0.0f;
             float acc[2] = {0.0f, 0.0f};
@@ -652,26 +810,30 @@ def _get_multi_row_qmv_kernel(
             for (int row = 0; row < 2; ++row) {
                 res[r][row] += sv[row] * acc[row] + s * bv[row];
             }"""
-            tail_w_load = """
+                tail_w_load = """
             auto wl = ws + (size_t)src_r * in_w;
-            for (int i = 0; i < remaining; ++i) w_reg[row][i] = wl[i];"""
-            tail_r_body = """
+            #pragma unroll
+            for (int i = 0; i < VPT; ++i) w_reg[row][i] = (i < remaining) ? wl[i] : 0u;"""
+                tail_r_body = """
             auto xr = x + (size_t)r * IN_D + k + sl * VPT;
             float s = 0.0f;
             float acc[2] = {0.0f, 0.0f};
-            for (int i = 0; i < remaining; ++i) {
-                float xv = float(xr[i]);
-                s += xv;
-                #pragma unroll
-                for (int row = 0; row < 2; ++row) {
-                    acc[row] += xv * w_reg[row][i];
+            #pragma unroll
+            for (int i = 0; i < VPT; ++i) {
+                if (i < remaining) {
+                    float xv = float(xr[i]);
+                    s += xv;
+                    #pragma unroll
+                    for (int row = 0; row < 2; ++row) {
+                        acc[row] += xv * w_reg[row][i];
+                    }
                 }
             }
             #pragma unroll
             for (int row = 0; row < 2; ++row) {
                 res[r][row] += sv[row] * acc[row] + s * bv[row];
             }"""
-        src = f"""
+            src = f"""
     constexpr int R = {n_rows};
     constexpr int IN_D = {in_d};
     constexpr int OUT_D = {out_d};
@@ -752,7 +914,7 @@ def _get_multi_row_qmv_kernel(
             }}
         }}
     }}
-        """
+            """
     elif variant == "fast":
         ppt = 1 if bits <= 2 else 2
         src = f"""
@@ -893,6 +1055,380 @@ def _get_multi_row_qmv_kernel(
             float v = simd_sum(res[r][row]);
             if (sl == 0 && row <= last_row) {{
                 out[(size_t)r * OUT_D + out_row + row] = bfloat(v);
+            }}
+        }}
+    }}
+        """
+    elif bits == 2 and n_rows > 4:
+        # Process the 4 output rows per simdgroup in 2-row chunks (`0 B` spill on Apple9 & Apple10,
+        # exact 0.0 ULP) using bank-conflict-free TG SRAM `res_tg[2][R][2][32]` (`4096 B` for 2 SGs)
+        # and rolled `r` so 2-bit `VPT=16` (`4` `bfloat4` loads/row) never overflows Apple9's 64-GPR cliff.
+        src = f"""
+    constexpr int R = {n_rows};
+    constexpr int IN_D = {in_d};
+    constexpr int OUT_D = {out_d};
+    constexpr int GS = {group_size};
+    constexpr int BITS = {bits};
+    constexpr int PF = 32 / BITS;
+    constexpr int VPT = PF;
+    constexpr int BLK = VPT * 32;
+    constexpr int STEP = GS / VPT;
+
+    uint tid_y = threadgroup_position_in_grid.y;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint sl = thread_index_in_simdgroup;
+
+    int in_w = IN_D * 4 / PF;
+    int in_g = IN_D / GS;
+    int out_row = (int)tid_y * 8 + (int)sg * 4;
+    if (out_row >= OUT_D) return;
+    int used_out_row = (OUT_D < 8) ? out_row : min(OUT_D - 4, out_row);
+    int n_rows_tile = (OUT_D < 8) ? min(4, OUT_D - out_row) : 4;
+
+    threadgroup float res_tg[2][R][2][32];
+    #pragma clang loop unroll(disable)
+    for (int row_base = 0; row_base < n_rows_tile; row_base += 2) {{
+        int last_row = min(1, n_rows_tile - 1 - row_base);
+        int cur_row = used_out_row + row_base;
+        auto ws = _as_u8(w) + (size_t)cur_row * in_w + sl * 4;
+        auto sp = scales + (size_t)cur_row * in_g + sl / STEP;
+        auto bp = biases + (size_t)cur_row * in_g + sl / STEP;
+
+        #pragma clang loop unroll(disable)
+        for (int r = 0; r < R; ++r) {{
+            res_tg[sg][r][0][sl] = 0.0f;
+            res_tg[sg][r][1][sl] = 0.0f;
+        }}
+
+        int k = 0;
+        for (; k < IN_D - BLK; k += BLK) {{
+            uint w0 = *_as_u32(ws);
+            uint w1 = *_as_u32(ws + (size_t)last_row * in_w);
+            float sv0 = float(*sp), bv0 = float(*bp);
+            float sv1 = float(*(sp + (size_t)last_row * in_g)), bv1 = float(*(bp + (size_t)last_row * in_g));
+            #pragma clang loop unroll(disable)
+            for (int r = 0; r < R; ++r) {{
+                auto xr4 = _as_bf4(x + (size_t)r * IN_D + k + sl * VPT);
+                float s = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {{
+                    bfloat4 xv = xr4[i];
+                    float x0 = float(xv[0]), x1 = float(xv[1]), x2 = float(xv[2]), x3 = float(xv[3]);
+                    s += x0 + x1 + x2 + x3;
+                    uint8_t wb0 = uint8_t((w0 >> (uint(i) * 8u)) & 0xffu);
+                    uint8_t wb1 = uint8_t((w1 >> (uint(i) * 8u)) & 0xffu);
+                    acc0 += (x0 * float(extract_bits(wb0, 0, 2)) +
+                             x1 * float(extract_bits(wb0, 2, 2)) +
+                             x2 * float(extract_bits(wb0, 4, 2)) +
+                             x3 * float(extract_bits(wb0, 6, 2)));
+                    acc1 += (x0 * float(extract_bits(wb1, 0, 2)) +
+                             x1 * float(extract_bits(wb1, 2, 2)) +
+                             x2 * float(extract_bits(wb1, 4, 2)) +
+                             x3 * float(extract_bits(wb1, 6, 2)));
+                }}
+                res_tg[sg][r][0][sl] += sv0 * acc0 + s * bv0;
+                res_tg[sg][r][1][sl] += sv1 * acc1 + s * bv1;
+            }}
+            ws += BLK * 4 / PF;
+            sp += BLK / GS;
+            bp += BLK / GS;
+        }}
+
+        int remaining = clamp((int)(IN_D - k - (int)sl * VPT), 0, VPT);
+        if (remaining > 0) {{
+            auto wl0 = ws;
+            auto wl1 = ws + (size_t)last_row * in_w;
+            uint w0 = (remaining >= 4 ? uint(wl0[0]) : 0u) |
+                      (remaining >= 8 ? (uint(wl0[1]) << 8) : 0u) |
+                      (remaining >= 12 ? (uint(wl0[2]) << 16) : 0u) |
+                      (remaining >= 16 ? (uint(wl0[3]) << 24) : 0u);
+            uint w1 = (remaining >= 4 ? uint(wl1[0]) : 0u) |
+                      (remaining >= 8 ? (uint(wl1[1]) << 8) : 0u) |
+                      (remaining >= 12 ? (uint(wl1[2]) << 16) : 0u) |
+                      (remaining >= 16 ? (uint(wl1[3]) << 24) : 0u);
+            float sv0 = float(*sp), bv0 = float(*bp);
+            float sv1 = float(*(sp + (size_t)last_row * in_g)), bv1 = float(*(bp + (size_t)last_row * in_g));
+            #pragma clang loop unroll(disable)
+            for (int r = 0; r < R; ++r) {{
+                auto xr = x + (size_t)r * IN_D + k + sl * VPT;
+                float s = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {{
+                    if (4 * (i + 1) <= remaining) {{
+                        float x0 = float(xr[4 * i]);
+                        float x1 = float(xr[4 * i + 1]);
+                        float x2 = float(xr[4 * i + 2]);
+                        float x3 = float(xr[4 * i + 3]);
+                        s += x0 + x1 + x2 + x3;
+                        uint8_t wb0 = uint8_t((w0 >> (uint(i) * 8u)) & 0xffu);
+                        uint8_t wb1 = uint8_t((w1 >> (uint(i) * 8u)) & 0xffu);
+                        acc0 += (x0 * float(extract_bits(wb0, 0, 2)) +
+                                 x1 * float(extract_bits(wb0, 2, 2)) +
+                                 x2 * float(extract_bits(wb0, 4, 2)) +
+                                 x3 * float(extract_bits(wb0, 6, 2)));
+                        acc1 += (x0 * float(extract_bits(wb1, 0, 2)) +
+                                 x1 * float(extract_bits(wb1, 2, 2)) +
+                                 x2 * float(extract_bits(wb1, 4, 2)) +
+                                 x3 * float(extract_bits(wb1, 6, 2)));
+                    }}
+                }}
+                res_tg[sg][r][0][sl] += sv0 * acc0 + s * bv0;
+                res_tg[sg][r][1][sl] += sv1 * acc1 + s * bv1;
+            }}
+        }}
+
+        #pragma clang loop unroll(disable)
+        for (int r = 0; r < R; ++r) {{
+            float v0 = simd_sum(res_tg[sg][r][0][sl]);
+            float v1 = simd_sum(res_tg[sg][r][1][sl]);
+            if (sl == 0) {{
+                out[(size_t)r * OUT_D + cur_row] = bfloat(v0);
+                if (last_row > 0) out[(size_t)r * OUT_D + cur_row + 1] = bfloat(v1);
+            }}
+        }}
+    }}
+        """
+    elif n_rows >= 4:
+        # Process the 4 output rows per simdgroup in 2-row chunks (`res[R][2]`, 16 regs vs 32)
+        # using the weight-first inner loop (weights read once, 0 B TG, exact 0.0 ULP); verified
+        # 0 B spill on Apple9 & Apple10 for `bits in (4, 8)` (`n_rows=4..8`) and `bits=2` (`n_rows=4`).
+        if bits == 2:
+            w_decl_p = "uint8_t w_reg[2][VPT / 4];"
+            w_load_p = """
+            uint w32 = *_as_u32(ws + (size_t)src_r * in_w);
+            w_reg[row][0] = uint8_t(w32 & 0xffu);
+            w_reg[row][1] = uint8_t((w32 >> 8) & 0xffu);
+            w_reg[row][2] = uint8_t((w32 >> 16) & 0xffu);
+            w_reg[row][3] = uint8_t(w32 >> 24);"""
+            r_body_p = """
+            auto xr4 = _as_bf4(x + (size_t)r * IN_D + k + sl * VPT);
+            float s = 0.0f;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < VPT / 4; ++i) {
+                bfloat4 xv = xr4[i];
+                float x0 = float(xv[0]), x1 = float(xv[1]), x2 = float(xv[2]), x3 = float(xv[3]);
+                s += x0 + x1 + x2 + x3;
+                uint8_t wb0 = w_reg[0][i], wb1 = w_reg[1][i];
+                acc0 += (x0 * float(extract_bits(wb0, 0, 2)) +
+                         x1 * float(extract_bits(wb0, 2, 2)) +
+                         x2 * float(extract_bits(wb0, 4, 2)) +
+                         x3 * float(extract_bits(wb0, 6, 2)));
+                acc1 += (x0 * float(extract_bits(wb1, 0, 2)) +
+                         x1 * float(extract_bits(wb1, 2, 2)) +
+                         x2 * float(extract_bits(wb1, 4, 2)) +
+                         x3 * float(extract_bits(wb1, 6, 2)));
+            }
+            res[r][0] += sv[0] * acc0 + s * bv[0];
+            res[r][1] += sv[1] * acc1 + s * bv[1];"""
+            tail_w_load_p = """
+            auto wl = ws + (size_t)src_r * in_w;
+            w_reg[row][0] = (remaining >= 4) ? wl[0] : 0u;
+            w_reg[row][1] = (remaining >= 8) ? wl[1] : 0u;
+            w_reg[row][2] = (remaining >= 12) ? wl[2] : 0u;
+            w_reg[row][3] = (remaining >= 16) ? wl[3] : 0u;"""
+            tail_r_body_p = """
+            auto xr = x + (size_t)r * IN_D + k + sl * VPT;
+            float s = 0.0f;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < VPT / 4; ++i) {
+                if (4 * (i + 1) <= remaining) {
+                    float x0 = float(xr[4 * i]);
+                    float x1 = float(xr[4 * i + 1]);
+                    float x2 = float(xr[4 * i + 2]);
+                    float x3 = float(xr[4 * i + 3]);
+                    s += x0 + x1 + x2 + x3;
+                    uint8_t wb0 = w_reg[0][i], wb1 = w_reg[1][i];
+                    acc0 += (x0 * float(extract_bits(wb0, 0, 2)) +
+                             x1 * float(extract_bits(wb0, 2, 2)) +
+                             x2 * float(extract_bits(wb0, 4, 2)) +
+                             x3 * float(extract_bits(wb0, 6, 2)));
+                    acc1 += (x0 * float(extract_bits(wb1, 0, 2)) +
+                             x1 * float(extract_bits(wb1, 2, 2)) +
+                             x2 * float(extract_bits(wb1, 4, 2)) +
+                             x3 * float(extract_bits(wb1, 6, 2)));
+                }
+            }
+            res[r][0] += sv[0] * acc0 + s * bv[0];
+            res[r][1] += sv[1] * acc1 + s * bv[1];"""
+        elif bits == 4:
+            w_decl_p = "uint16_t w_reg[2][VPT / 4];"
+            w_load_p = """
+            uint w32 = *_as_u32(ws + (size_t)src_r * in_w);
+            w_reg[row][0] = uint16_t(w32 & 0xffffu);
+            w_reg[row][1] = uint16_t(w32 >> 16);"""
+            r_body_p = """
+            auto xr4 = _as_bf4(x + (size_t)r * IN_D + k + sl * VPT);
+            float s = 0.0f;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < VPT / 4; ++i) {
+                bfloat4 xv = xr4[i];
+                float x0 = float(xv[0]), x1 = float(xv[1]), x2 = float(xv[2]), x3 = float(xv[3]);
+                s += x0 + x1 + x2 + x3;
+                uint16_t ww0 = w_reg[0][i], ww1 = w_reg[1][i];
+                acc0 += (x0 * float(extract_bits(ww0, 0, 4)) +
+                         x1 * float(extract_bits(ww0, 4, 4)) +
+                         x2 * float(extract_bits(ww0, 8, 4)) +
+                         x3 * float(extract_bits(ww0, 12, 4)));
+                acc1 += (x0 * float(extract_bits(ww1, 0, 4)) +
+                         x1 * float(extract_bits(ww1, 4, 4)) +
+                         x2 * float(extract_bits(ww1, 8, 4)) +
+                         x3 * float(extract_bits(ww1, 12, 4)));
+            }
+            res[r][0] += sv[0] * acc0 + s * bv[0];
+            res[r][1] += sv[1] * acc1 + s * bv[1];"""
+            tail_w_load_p = """
+            auto ws16 = _as_u16(ws + (size_t)src_r * in_w);
+            w_reg[row][0] = (remaining >= 4) ? ws16[0] : 0u;
+            w_reg[row][1] = (remaining >= 8) ? ws16[1] : 0u;"""
+            tail_r_body_p = """
+            auto xr = x + (size_t)r * IN_D + k + sl * VPT;
+            float s = 0.0f;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < VPT / 4; ++i) {
+                if (4 * (i + 1) <= remaining) {
+                    float x0 = float(xr[4 * i]);
+                    float x1 = float(xr[4 * i + 1]);
+                    float x2 = float(xr[4 * i + 2]);
+                    float x3 = float(xr[4 * i + 3]);
+                    s += x0 + x1 + x2 + x3;
+                    uint16_t ww0 = w_reg[0][i], ww1 = w_reg[1][i];
+                    acc0 += (x0 * float(extract_bits(ww0, 0, 4)) +
+                             x1 * float(extract_bits(ww0, 4, 4)) +
+                             x2 * float(extract_bits(ww0, 8, 4)) +
+                             x3 * float(extract_bits(ww0, 12, 4)));
+                    acc1 += (x0 * float(extract_bits(ww1, 0, 4)) +
+                             x1 * float(extract_bits(ww1, 4, 4)) +
+                             x2 * float(extract_bits(ww1, 8, 4)) +
+                             x3 * float(extract_bits(ww1, 12, 4)));
+                }
+            }
+            res[r][0] += sv[0] * acc0 + s * bv[0];
+            res[r][1] += sv[1] * acc1 + s * bv[1];"""
+        else:  # bits == 8 (VPT == 4)
+            w_decl_p = "uint8_t w_reg[2][VPT];"
+            w_load_p = """
+            auto wl = ws + (size_t)src_r * in_w;
+            #pragma unroll
+            for (int i = 0; i < VPT; ++i) w_reg[row][i] = wl[i];"""
+            r_body_p = """
+            auto xr = x + (size_t)r * IN_D + k + sl * VPT;
+            float s = 0.0f;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < VPT; ++i) {
+                float xv = float(xr[i]);
+                s += xv;
+                acc0 += xv * w_reg[0][i];
+                acc1 += xv * w_reg[1][i];
+            }
+            res[r][0] += sv[0] * acc0 + s * bv[0];
+            res[r][1] += sv[1] * acc1 + s * bv[1];"""
+            tail_w_load_p = """
+            auto wl = ws + (size_t)src_r * in_w;
+            #pragma unroll
+            for (int i = 0; i < VPT; ++i) w_reg[row][i] = (i < remaining) ? wl[i] : 0u;"""
+            tail_r_body_p = """
+            auto xr = x + (size_t)r * IN_D + k + sl * VPT;
+            float s = 0.0f;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < VPT; ++i) {
+                if (i < remaining) {
+                    float xv = float(xr[i]);
+                    s += xv;
+                    acc0 += xv * w_reg[0][i];
+                    acc1 += xv * w_reg[1][i];
+                }
+            }
+            res[r][0] += sv[0] * acc0 + s * bv[0];
+            res[r][1] += sv[1] * acc1 + s * bv[1];"""
+        src = f"""
+    constexpr int R = {n_rows};
+    constexpr int IN_D = {in_d};
+    constexpr int OUT_D = {out_d};
+    constexpr int GS = {group_size};
+    constexpr int BITS = {bits};
+    constexpr int PF = 32 / BITS;
+    constexpr int VPT = PF;
+    constexpr int BLK = VPT * 32;
+    constexpr int STEP = GS / VPT;
+
+    uint tid_y = threadgroup_position_in_grid.y;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint sl = thread_index_in_simdgroup;
+
+    int in_w = IN_D * 4 / PF;
+    int in_g = IN_D / GS;
+    int out_row = (int)tid_y * 8 + (int)sg * 4;
+    if (out_row >= OUT_D) return;
+    int used_out_row = (OUT_D < 8) ? out_row : min(OUT_D - 4, out_row);
+    int n_rows_tile = (OUT_D < 8) ? min(4, OUT_D - out_row) : 4;
+
+    #pragma clang loop unroll(disable)
+    for (int row_base = 0; row_base < n_rows_tile; row_base += 2) {{
+        int last_row = min(1, n_rows_tile - 1 - row_base);
+        auto ws = _as_u8(w) + (size_t)(used_out_row + row_base) * in_w + sl * 4;
+        auto sp = scales + (size_t)(used_out_row + row_base) * in_g + sl / STEP;
+        auto bp = biases + (size_t)(used_out_row + row_base) * in_g + sl / STEP;
+
+        float res[R][2];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {{
+            res[r][0] = 0.0f;
+            res[r][1] = 0.0f;
+        }}
+
+        int k = 0;
+        for (; k < IN_D - BLK; k += BLK) {{
+            {w_decl_p}
+            float sv[2];
+            float bv[2];
+            #pragma unroll
+            for (int row = 0; row < 2; ++row) {{
+                int src_r = min(row, last_row);
+                {w_load_p}
+                sv[row] = float(*(sp + (size_t)src_r * in_g));
+                bv[row] = float(*(bp + (size_t)src_r * in_g));
+            }}
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {{
+                {r_body_p}
+            }}
+            ws += BLK * 4 / PF;
+            sp += BLK / GS;
+            bp += BLK / GS;
+        }}
+
+        int remaining = clamp((int)(IN_D - k - (int)sl * VPT), 0, VPT);
+        if (remaining > 0) {{
+            {w_decl_p}
+            float sv[2];
+            float bv[2];
+            #pragma unroll
+            for (int row = 0; row < 2; ++row) {{
+                int src_r = min(row, last_row);
+                {tail_w_load_p}
+                sv[row] = float(*(sp + (size_t)src_r * in_g));
+                bv[row] = float(*(bp + (size_t)src_r * in_g));
+            }}
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {{
+                {tail_r_body_p}
+            }}
+        }}
+
+        #pragma unroll
+        for (int row = 0; row < 2; ++row) {{
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {{
+                float v = simd_sum(res[r][row]);
+                if (sl == 0 && row <= last_row) {{
+                    out[(size_t)r * OUT_D + used_out_row + row_base + row] = bfloat(v);
+                }}
             }}
         }}
     }}

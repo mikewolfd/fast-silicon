@@ -108,7 +108,7 @@ def test_gpt_oss_hybrid_kernel_precision_contract_cpu() -> None:
     assert "MidOut[" in gu["source"] and "half((" in gu["source"]
     assert "e8m0_to_float" in gu["header"]
     assert "bfloat" not in gu["source"]
-    assert "const device uint4*)(MidOut" in dn["source"]
+    assert "_goss_as_u32x4(MidOut" in dn["source"]
     assert "threadgroup half TG[" in dn["source"]
     assert "bfloat" not in dn["source"]
 

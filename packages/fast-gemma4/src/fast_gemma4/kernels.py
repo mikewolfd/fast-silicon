@@ -1537,42 +1537,102 @@ def _get_prefix_ragged_part_kernel(head_dim: int, n_q: int, n_kv: int, single_pa
     return k
 
 
+_G4_REDUCE_BF4_HEADER = """
+inline const device bfloat4* _g4_as_bf4(const device bfloat* p) { return (const device bfloat4*)p; }
+inline const constant bfloat4* _g4_as_bf4(const constant bfloat* p) { return (const constant bfloat4*)p; }
+"""
+
+
+def _g4_tg_split_weights_src(tg_threads: int, *, per_sg: bool = False) -> str:
+    """Compute per-split softmax weights once in TG SRAM (0 B stack spill vs 144 B C-array)."""
+    if per_sg and tg_threads >= MAX_KV_SPLITS and tg_threads % 32 == 0 and MAX_KV_SPLITS == 32:
+        nsg = tg_threads // 32
+        return f"""
+    int sg = tid >> 5;
+    int lane = tid & 31;
+    threadgroup float tg_weights[{nsg}][{MAX_KV_SPLITS}];
+    float m_s = -1e38f;
+    float l_s = 0.0f;
+    if (lane < n_splits) {{
+        size_t idx = ((size_t)row * n_splits + lane) * N_Q + h;
+        m_s = ml_part[idx * 2 + 0];
+        l_s = ml_part[idx * 2 + 1];
+    }}
+    float g_m = metal::max(-1e38f, simd_max((l_s > 0.0f) ? m_s : -1e38f));
+    float w = (lane < n_splits && l_s > 0.0f) ? (l_s * metal::fast::exp(m_s - g_m)) : 0.0f;
+    float g_l = simd_sum(w);
+    tg_weights[sg][lane] = w;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_gl = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;"""
+    if tg_threads >= MAX_KV_SPLITS and MAX_KV_SPLITS == 32:
+        return f"""
+    threadgroup float tg_weights[{MAX_KV_SPLITS}];
+    threadgroup float tg_inv_gl;
+    if (tid < {MAX_KV_SPLITS}) {{
+        float m_s = -1e38f;
+        float l_s = 0.0f;
+        if (tid < n_splits) {{
+            size_t idx = ((size_t)row * n_splits + tid) * N_Q + h;
+            m_s = ml_part[idx * 2 + 0];
+            l_s = ml_part[idx * 2 + 1];
+        }}
+        float g_m = metal::max(-1e38f, simd_max((l_s > 0.0f) ? m_s : -1e38f));
+        float w = (tid < n_splits && l_s > 0.0f) ? (l_s * metal::fast::exp(m_s - g_m)) : 0.0f;
+        float g_l = simd_sum(w);
+        tg_weights[tid] = w;
+        if (tid == 0) {{
+            tg_inv_gl = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_gl = tg_inv_gl;"""
+    return f"""
+    threadgroup float tg_weights[{MAX_KV_SPLITS}];
+    threadgroup float tg_inv_gl;
+    if (tid == 0) {{
+        float g_m = -1e38f;
+        for (int s = 0; s < n_splits; ++s) {{
+            size_t idx = ((size_t)row * n_splits + s) * N_Q + h;
+            float m_s = ml_part[idx * 2 + 0];
+            if (ml_part[idx * 2 + 1] > 0.0f && m_s > g_m) g_m = m_s;
+        }}
+        float g_l = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {{
+            size_t idx = ((size_t)row * n_splits + s) * N_Q + h;
+            float l_s = ml_part[idx * 2 + 1];
+            float w = (l_s > 0.0f) ? (l_s * metal::fast::exp(ml_part[idx * 2 + 0] - g_m)) : 0.0f;
+            tg_weights[s] = w;
+            g_l += w;
+        }}
+        tg_inv_gl = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_gl = tg_inv_gl;"""
+
+
 def _get_slot_reduce_kernel_vec4(head_dim: int, n_q: int):
     key = (head_dim, n_q)
     k = _VEC4_REDUCE_KERNELS.get(key)
     if k is None:
         tg = head_dim // 4
+        use_per_sg = tg >= MAX_KV_SPLITS and tg % 32 == 0 and MAX_KV_SPLITS == 32
+        weights_src = _g4_tg_split_weights_src(tg, per_sg=use_per_sg)
+        w_ref = "tg_weights[sg][s]" if use_per_sg else "tg_weights[s]"
         src = f"""
     constexpr int D = {head_dim};
     constexpr int N_Q = {n_q};
-    int n_splits = (int)o_part_shape[1];
+    int n_splits = min((int)o_part_shape[1], {MAX_KV_SPLITS});
     int row_h = (int)threadgroup_position_in_grid.y;
     int row = row_h / N_Q;
     int h = row_h % N_Q;
     int tid = (int)thread_position_in_threadgroup.x;
-
-    float g_m = -1e38f;
-    for (int s = 0; s < n_splits; ++s) {{
-        size_t idx = ((size_t)row * n_splits + s) * N_Q + h;
-        float m_s = ml_part[idx * 2 + 0];
-        if (ml_part[idx * 2 + 1] > 0.0f && m_s > g_m) g_m = m_s;
-    }}
-    float g_l = 0.0f;
-    float weights[{MAX_KV_SPLITS}];
-    for (int s = 0; s < n_splits; ++s) {{
-        size_t idx = ((size_t)row * n_splits + s) * N_Q + h;
-        float l_s = ml_part[idx * 2 + 1];
-        float w = (l_s > 0.0f) ? (l_s * metal::fast::exp(ml_part[idx * 2 + 0] - g_m)) : 0.0f;
-        weights[s] = w;
-        g_l += w;
-    }}
-    float inv_gl = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+{weights_src}
     int d4 = tid * 4;
     float4 acc = float4(0.0f);
     for (int s = 0; s < n_splits; ++s) {{
         size_t idx = ((size_t)row * n_splits + s) * N_Q + h;
-        bfloat4 pv = *(const device bfloat4*)(o_part + idx * D + d4);
-        acc += weights[s] * float4((float)pv[0], (float)pv[1], (float)pv[2], (float)pv[3]);
+        bfloat4 pv = *_g4_as_bf4(o_part + idx * D + d4);
+        acc += {w_ref} * float4((float)pv[0], (float)pv[1], (float)pv[2], (float)pv[3]);
     }}
     float4 res = acc * inv_gl;
     *(device bfloat4*)(out + (size_t)row_h * D + d4) = bfloat4((bfloat)res.x, (bfloat)res.y, (bfloat)res.z, (bfloat)res.w);
@@ -1581,6 +1641,7 @@ def _get_slot_reduce_kernel_vec4(head_dim: int, n_q: int):
             name=f"g4_gqa_prefix_reduce_vec4_d{head_dim}_q{n_q}",
             input_names=["o_part", "ml_part"],
             output_names=["out"],
+            header=_G4_REDUCE_BF4_HEADER,
             source=src,
         )
         k = (kern, tg)
@@ -1591,37 +1652,22 @@ def _get_slot_reduce_kernel_vec4(head_dim: int, n_q: int):
 def _get_prefix_ragged_reduce_kernel(n_q: int):
     kern = _PREFIX_RAGGED_REDUCE_KERNELS.get(n_q)
     if kern is None:
+        weights_src = _g4_tg_split_weights_src(256)
         src = f"""
     constexpr int N_Q = {n_q};
     int D = (int)o_part_shape[3];
-    int n_splits = (int)o_part_shape[1];
+    int n_splits = min((int)o_part_shape[1], {MAX_KV_SPLITS});
     int row_h = (int)threadgroup_position_in_grid.y;
     int row = row_h / N_Q;
     int h = row_h % N_Q;
     int tid = (int)thread_position_in_threadgroup.x;
-
-    float g_m = -1e38f;
-    for (int s = 0; s < n_splits; ++s) {{
-        size_t idx = ((size_t)row * n_splits + s) * N_Q + h;
-        float m_s = ml_part[idx * 2 + 0];
-        if (ml_part[idx * 2 + 1] > 0.0f && m_s > g_m) g_m = m_s;
-    }}
-    float g_l = 0.0f;
-    float weights[{MAX_KV_SPLITS}];
-    for (int s = 0; s < n_splits; ++s) {{
-        size_t idx = ((size_t)row * n_splits + s) * N_Q + h;
-        float l_s = ml_part[idx * 2 + 1];
-        float w = (l_s > 0.0f) ? (l_s * metal::fast::exp(ml_part[idx * 2 + 0] - g_m)) : 0.0f;
-        weights[s] = w;
-        g_l += w;
-    }}
-    float inv_gl = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+{weights_src}
     device bfloat* dst = out + (size_t)row_h * D;
     for (int d = tid; d < D; d += 256) {{
         float acc = 0.0f;
         for (int s = 0; s < n_splits; ++s) {{
             size_t idx = ((size_t)row * n_splits + s) * N_Q + h;
-            acc += weights[s] * (float)o_part[idx * D + d];
+            acc += tg_weights[s] * (float)o_part[idx * D + d];
         }}
         dst[d] = (bfloat)(acc * inv_gl);
     }}

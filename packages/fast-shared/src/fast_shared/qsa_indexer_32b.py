@@ -477,6 +477,10 @@ constant constexpr float INV_SQRT_128 = {INV_SQRT_128:.10f}f;
 constant constexpr float INV_SQRT_2PI = {INV_SQRT_2PI:.10f}f;
 constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
 """
+        + """
+inline const device ulong4* _qsa_as_u64x4(const device ulong* p) { return (const device ulong4*)p; }
+inline const constant ulong4* _qsa_as_u64x4(const constant ulong* p) { return (const constant ulong4*)p; }
+"""
     )
     if jensen_mode == "linear":
         relu_stmt = "blk_acc += metal::max(metal::fma(-qm_sh[g * 4u + 3u], w, s_g), 0.0f);"
@@ -572,7 +576,7 @@ constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     if (tid < 127u) {{
-        const device half* r_row = r_eff_f16 + size_t(tid) * 128u;
+        auto r_row = r_eff_f16 + size_t(tid) * 128u;
         #pragma unroll
         for (uint j = 0; j < 128u; j += 4u) {{
             float r0 = float(r_row[j + 0u]);
@@ -675,29 +679,30 @@ constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
             blk_scores[size_t(q_t) * out_len + b] = -INFINITY;
             continue;
         }}
-        const ulong4 k = *(const device ulong4*)(keys_u64 + size_t(start_idx + b) * 4u);
+        const ulong4 k = *_qsa_as_u64x4(keys_u64 + size_t(start_idx + b) * 4u);
         const ulong s1_hi = k.w & MASK48;
         const float a_j   = float(FP8_E4M3_LUT[(k.w >> 48) & 0xFFu]);
         const float w     = float(UFP8_E4M4_LUT[k.w >> 56]);
         {car_sel}
-        const float cv[4] = {{cv4.x, cv4.y, cv4.z, cv4.w}};
 
         float blk_acc = 0.0f;
         #pragma unroll
         for (uint g = 0; g < 4u; ++g) {{
             const uint qb = g * 12u;
-            int a0 = 0, a1 = 0;
+            uint w0 = 0u, w1 = 0u;
             #pragma unroll
             for (uint bp = 0; bp < 4u; ++bp) {{
                 ulong qlo = q_planes_sh[qb + bp];
                 ulong qhi = q_planes_sh[qb + 4u + bp];
                 ulong qhm = q_planes_sh[qb + 8u + bp];
-                int p0 = int(metal::popcount(qlo ^ k.x)) + int(metal::popcount(qhi ^ k.y));
-                int p1 = int(metal::popcount(qlo ^ k.z)) + int(metal::popcount(qhm ^ s1_hi));
-                a0 += (1 << bp) * (127 - 2 * p0);
-                a1 += (1 << bp) * (112 - 2 * p1);
+                uint p0 = uint(metal::popcount(qlo ^ k.x)) + uint(metal::popcount(qhi ^ k.y));
+                uint p1 = uint(metal::popcount(qlo ^ k.z)) + uint(metal::popcount(qhm ^ s1_hi));
+                w0 += (p0 << bp);
+                w1 += (p1 << bp);
             }}
-            float s_g = cv[g] + metal::fma(qm_sh[g * 4u + 1u], a_j, qm_sh[g * 4u + 2u] * w * metal::fma(LAM_RATIO, float(a1), float(a0)));
+            int a0 = 1905 - 2 * int(w0);
+            int a1 = 1680 - 2 * int(w1);
+            float s_g = cv4[g] + metal::fma(qm_sh[g * 4u + 1u], a_j, qm_sh[g * 4u + 2u] * w * metal::fma(LAM_RATIO, float(a1), float(a0)));
             {relu_stmt}
         }}
         blk_scores[size_t(q_t) * out_len + b] = blk_acc * INV_SQRT_128;
