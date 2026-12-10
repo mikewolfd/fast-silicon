@@ -6871,7 +6871,9 @@ class CompressedVPackIndex:
     _r2_f32: np.ndarray = field(init=False, repr=False)
     _mlx_cache: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _pq4d_fastscan_blocks: np.ndarray | None = field(default=None, init=False, repr=False)
-    _siftmax_cache: dict[str, np.ndarray] | None = field(default=None, init=False, repr=False)
+    _siftmax_cache: tuple[np.ndarray, np.ndarray, tuple[int, ...], dict[str, np.ndarray]] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         self.codec = validate_v3_codec(self.codec)
@@ -6950,11 +6952,19 @@ class CompressedVPackIndex:
     def _get_siftmax_tables(self, rr_store: np.ndarray) -> dict[str, np.ndarray]:
         """Lazily build & cache per-token RaBitQ/SiftMax pruning tables when `prune_mode='siftmax'` is requested."""
         if rr_store is self.rerank_fp16:
-            if self._siftmax_cache is None:
-                self._siftmax_cache = _build_siftmax_tables_cpu(
-                    rr_store, self.mu_f32, self._r1_f32, self._r2_f32
-                )
-            return self._siftmax_cache
+            cached = self._siftmax_cache
+            if (
+                cached is not None
+                and cached[0] is rr_store
+                and cached[1] is self.mu_f32
+                and cached[2] == rr_store.shape
+            ):
+                return cached[3]
+            tables = _build_siftmax_tables_cpu(
+                rr_store, self.mu_f32, self._r1_f32, self._r2_f32
+            )
+            self._siftmax_cache = (rr_store, self.mu_f32, rr_store.shape, tables)
+            return tables
         return _build_siftmax_tables_cpu(rr_store, self.mu_f32, self._r1_f32, self._r2_f32)
 
     def _search_maxsim_siftmax_cpu(
@@ -6981,7 +6991,7 @@ class CompressedVPackIndex:
             q_normed.astype(np.float16).astype(np.float32).reshape(n_q * q_toks, dim),
             dtype=np.float32,
         )
-        q_offs = np.arange(0, (n_q + 1) * q_toks, q_toks, dtype=np.int32)
+        q_offs = np.arange(n_q + 1, dtype=np.int32) * np.int32(q_toks)
         q_prep = _prepare_siftmax_queries_cpu(q_f16, self.mu_f32, self._r1_f32, self._r2_f32)
         use_doc_ids = allowed_docs is not None and (
             int(allowed_docs.size) * 4 <= n_docs or int(allowed_docs.size) <= 512
@@ -9351,30 +9361,6 @@ class CompressedVPackIndex:
                 out_sc[qi, :eff_k] = sub_vals[order]
         return out_idx, out_sc
 
-    @staticmethod
-    def _rerank_dc_maxsim_fp16_doc(
-        q_pos_f16: np.ndarray,
-        q_neg_f16: np.ndarray | None,
-        tok_f32: np.ndarray,
-        alpha: float,
-        neg_agg: DCNegAgg,
-    ) -> np.float32:
-        s_p = (
-            np.float32(0.0)
-            if int(q_pos_f16.shape[0]) == 0
-            else np.float32(np.sum(np.max(q_pos_f16 @ tok_f32.T, axis=1), dtype=np.float32))
-        )
-        if q_neg_f16 is None or alpha == 0.0 or int(q_neg_f16.shape[0]) == 0:
-            return s_p
-        neg_per_q = np.max(q_neg_f16 @ tok_f32.T, axis=1)
-        if neg_agg == "sum":
-            s_n = np.float32(np.sum(neg_per_q, dtype=np.float32))
-        elif neg_agg == "mean":
-            s_n = np.float32(np.sum(neg_per_q, dtype=np.float32) / np.float32(neg_per_q.shape[0]))
-        else:
-            s_n = np.float32(np.max(neg_per_q))
-        return np.float32(s_p - np.float32(alpha) * s_n)
-
     def search_dc_maxsim(
         self,
         q_pos: np.ndarray,
@@ -9416,7 +9402,7 @@ class CompressedVPackIndex:
         eff_agg = validate_dc_neg_agg(neg_agg)
         qb_opt = _validate_query_bits_opt(query_bits)
         eff_prune_mode = validate_prune_mode(prune_mode)
-        if eff_prune_mode == "siftmax" and siftmax_t_sigma is not None:
+        if siftmax_t_sigma is not None:
             _resolve_siftmax_t_sigma(1, siftmax_t_sigma)
         if isinstance(rerank_top_r, (bool, np.bool_)) or not isinstance(
             rerank_top_r, (int, np.integer)
@@ -9613,8 +9599,10 @@ class CompressedVPackIndex:
         siftmax_t_sigma: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search Multi-Vector `MaxSim` (or opt-in `DC-MaxSim` when `q_neg` is given) returning `(top_k_docs, top_k_scores)`."""
+        if self.codes_u32 is None:
+            raise ValueError("CompressedVPackIndex views have been released")
         eff_prune_mode = validate_prune_mode(prune_mode)
-        if eff_prune_mode == "siftmax" and siftmax_t_sigma is not None:
+        if siftmax_t_sigma is not None:
             _resolve_siftmax_t_sigma(1, siftmax_t_sigma)
         if (
             q_neg is not None
@@ -9650,6 +9638,7 @@ class CompressedVPackIndex:
         eff_qbits = qb_opt if qb_opt is not None else (1 if self.codec == "gw1b_fwht" else 4)
         if k <= 0:
             raise ValueError(f"k must be positive, got {k}")
+        mx = _resolve_use_metal(use_metal)
         offs = (
             np.ascontiguousarray(doc_offsets, dtype=np.int32)
             if doc_offsets is not None
@@ -9725,7 +9714,6 @@ class CompressedVPackIndex:
         out_idx = np.full((n_q, k), -1, dtype=np.int32)
         out_sc = np.full((n_q, k), -1e30, dtype=np.float32)
 
-        mx = _resolve_use_metal(use_metal)
         can_metal_ms = (
             (self.codec == "gw1b_fwht" and eff_qbits == 1)
             or (self.codec == "pq4d_c16" and self.dim <= 1024)

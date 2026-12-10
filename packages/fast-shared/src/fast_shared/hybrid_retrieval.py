@@ -2859,6 +2859,8 @@ class HybridRetrievalPipeline:
                 kw_dense["query_vector_space"] = query_vector_space
             if use_metal is not None and dispatch.has_use_metal:
                 kw_dense["use_metal"] = use_metal
+            if query_bits is not None and _fn_accepts_kwarg(search_dense_fn, "query_bits"):
+                kw_dense["query_bits"] = query_bits
             ids_i32, scores_f32 = search_dense_fn(q_arr, **kw_dense)
             if np.ndim(ids_i32) == 1:
                 ids_i32 = np.asarray(ids_i32, dtype=np.int32)[None, :]
@@ -3312,10 +3314,11 @@ class HybridRetrievalPipeline:
     ) -> tuple[np.ndarray, np.ndarray, list[list[HybridSearchHit]]]:
         eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
         eff_q_vs = self.query_vector_space if query_vector_space is None else query_vector_space
-        if prune_mode != "none":
-            from .vpack_compressed import validate_prune_mode  # noqa: PLC0415
+        from .vpack_compressed import _resolve_siftmax_t_sigma, validate_prune_mode  # noqa: PLC0415
 
-            validate_prune_mode(prune_mode)
+        prune_mode = validate_prune_mode(prune_mode)
+        if siftmax_t_sigma is not None:
+            _resolve_siftmax_t_sigma(1, siftmax_t_sigma)
         q_n = len(q_list)
         out_idx = np.full((q_n, eff_k), -1, dtype=np.int32)
         out_sc = np.full((q_n, eff_k), -1e30, dtype=np.float32)

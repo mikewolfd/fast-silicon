@@ -857,3 +857,385 @@ def test_monorepo_wiring_exports_retrieval_hybrid_refspec_and_engines(tmp_path: 
         assert sig.parameters["query_bits"].default is None
         assert sig.parameters["prune_mode"].default == "none"
         assert sig.parameters["siftmax_t_sigma"].default is None
+
+
+# ============================================================================
+# BLIND CODE REVIEW REGRESSION TESTS (P0-1..P0-4, P1-1..P1-5, P2-11)
+# ============================================================================
+
+
+def test_p0_1_siftmax_zero_query_tokens_no_zero_division() -> None:
+    """P0-1 regression: Q_toks == 0 under prune_mode='siftmax' must not raise ZeroDivisionError."""
+    rng = np.random.default_rng(7701)
+    n_docs, dim = 16, 128
+    offs = _make_ragged_offsets(rng, n_docs, min_len=2, max_len=6)
+    offs[3] = offs[2]  # empty doc 2
+    vecs = _l2_norm(rng.standard_normal((int(offs[-1]), dim)))
+    idx = CompressedVPackIndex.build(vecs, codec="gw1b_fwht", doc_offsets=offs, include_rerank_fp16=True)
+
+    # Single 2D empty query [0, D]
+    q0_2d = np.empty((0, dim), dtype=np.float32)
+    ti2, ts2 = idx.search_maxsim(q0_2d, k=5, use_metal=False, prune_mode="siftmax")
+    assert ti2.shape == (5,) and ts2.shape == (5,)
+    # Non-empty docs score 0.0, smallest doc_ids win (doc 2 is empty -> skipped ahead of 0,1,3,4,5)
+    assert np.array_equal(ti2, np.array([0, 1, 3, 4, 5], dtype=np.int32))
+    assert np.all(ts2 == 0.0)
+
+    # Batched 3D empty query [3, 0, D]
+    q0_3d = np.empty((3, 0, dim), dtype=np.float32)
+    ti3, ts3 = idx.search_maxsim(q0_3d, k=4, use_metal=False, prune_mode="siftmax")
+    assert ti3.shape == (3, 4) and ts3.shape == (3, 4)
+    for qi in range(3):
+        assert np.array_equal(ti3[qi], np.array([0, 1, 3, 4], dtype=np.int32))
+        assert np.all(ts3[qi] == 0.0)
+
+
+def test_p0_2_document_nan_and_neg_inf_visited_parity_across_backends() -> None:
+    """P0-2 regression: doc-side NaN & -inf scores match identically across NEON, portable_cpp, and NumPy."""
+    rng = np.random.default_rng(7702)
+    n_docs, dim, q_toks = 24, 128, 6
+    offs = _make_ragged_offsets(rng, n_docs, min_len=3, max_len=7)
+    vecs = _l2_norm(rng.standard_normal((int(offs[-1]), dim)))
+    idx = CompressedVPackIndex.build(vecs, codec="gw1b_fwht", doc_offsets=offs, include_rerank_fp16=True)
+    rr = idx.rerank_fp16
+    assert rr is not None
+    q = _l2_norm(rng.standard_normal((q_toks, dim)))
+    q_f16 = q.astype(np.float16).astype(np.float32)
+
+    # 1. gw1b_4bq with NaN in d_norms_f16 (doc 4 corrupted)
+    q_rot = fwht128x2(q, idx._r1_f32, idx._r2_f32)
+    q_planes, q_delta = quantize_query_4bit_planes_cpu(q_rot)
+    q_const = (q @ idx.mu_f32).astype(np.float32)
+    norms_nan = idx.norms_f16.copy()
+    norms_nan[int(offs[4]) + 1] = np.float16(np.nan)
+    sc_ref = gw1b_4bq_score_maxsim_fast(
+        q_planes, q_delta, q_const, idx.codes_u32, norms_nan, offs, dim, cpu_backend="numpy"
+    )
+    ti_ref, ts_ref = gw1b_4bq_maxsim_search_topk_fast(
+        q_planes, q_delta, q_const, idx.codes_u32, norms_nan, offs, dim, k=8, cpu_backend="numpy"
+    )
+    assert np.isnan(sc_ref[4]) and 4 not in ti_ref.tolist()
+    for bk in ("auto", "portable_cpp"):
+        sc_b = gw1b_4bq_score_maxsim_fast(
+            q_planes, q_delta, q_const, idx.codes_u32, norms_nan, offs, dim, cpu_backend=bk
+        )
+        assert np.isnan(sc_b[4])
+        healthy = np.arange(n_docs) != 4
+        assert float(np.max(np.abs(sc_b[healthy] - sc_ref[healthy]))) < 1e-4
+        ti_b, ts_b = gw1b_4bq_maxsim_search_topk_fast(
+            q_planes, q_delta, q_const, idx.codes_u32, norms_nan, offs, dim, k=8, cpu_backend=bk
+        )
+        assert np.array_equal(ti_b, ti_ref)
+        assert float(np.max(np.abs(ts_b - ts_ref))) < 1e-4
+
+    # 2. fp16_maxsim_rerank_candidates_fast with NaN in rerank_fp16 across NEON (Q=3) and AMX (Q=16)
+    rr_nan = rr.copy()
+    rr_nan[int(offs[5]) + 1, 9] = np.float16(np.nan)
+    cands = np.arange(n_docs, dtype=np.int32)[None, :]
+    for qt in (3, 16):
+        qq = _l2_norm(rng.standard_normal((1, qt, dim))).astype(np.float16).astype(np.float32)
+        ref_r = fp16_maxsim_rerank_candidates_fast(qq, rr_nan, offs, cands, cpu_backend="numpy")
+        assert np.isnan(ref_r[0, 5])
+        for bk in ("auto", "portable_cpp"):
+            got_r = fp16_maxsim_rerank_candidates_fast(qq, rr_nan, offs, cands, cpu_backend=bk)
+            assert np.isnan(got_r[0, 5])
+            hm = np.arange(n_docs) != 5
+            assert float(np.max(np.abs(got_r[0, hm] - ref_r[0, hm]))) < 1e-4
+
+    # 3. rabitq_siftmax with NaN in d_bias, d_norm, d_sigma, and rerank_fp16 (tail + SIMD lanes!)
+    tbl = idx._get_siftmax_tables(rr)
+    qb = _prepare_siftmax_queries_cpu(q_f16, idx.mu_f32, idx._r1_f32, idx._r2_f32)
+    q_offs = np.array([0, q_toks], dtype=np.int32)
+
+    for corrupt_field, corrupt_doc in (("d_bias", 3), ("d_norm", 6), ("d_sigma", 7), ("rr", 9)):
+        d_bias_c = tbl["d_bias"].copy()
+        d_norm_c = tbl["d_norm"].copy()
+        d_sigma_c = tbl["d_sigma"].copy()
+        rr_c = rr.copy()
+        # Corrupt LAST token of doc to specifically hit scalar tail loops too!
+        tok_pos = int(offs[corrupt_doc + 1]) - 1
+        if corrupt_field == "d_bias":
+            d_bias_c[tok_pos] = np.float32(np.nan)
+        elif corrupt_field == "d_norm":
+            d_norm_c[tok_pos] = np.float32(np.nan)
+        elif corrupt_field == "d_sigma":
+            d_sigma_c[tok_pos] = np.float32(np.nan)
+        else:
+            rr_c[tok_pos, 3] = np.float16(np.nan)
+
+        t_val = 1.5 if corrupt_field == "d_sigma" else 0.0
+        np_i, np_s = rabitq_siftmax_maxsim_topk_fast(
+            q_f16, qb["q_planes"], qb["q_min"], qb["q_delta"],
+            qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+            tbl["d_bits"], tbl["d_pop_sign"], d_bias_c, tbl["d_scale"],
+            d_sigma_c, tbl["d_det_scale"], tbl["d_det_eta"], d_norm_c,
+            rr_c, offs, k=10, t_sigma=t_val, cpu_backend="numpy",
+        )
+        if corrupt_field != "d_sigma":
+            # d_bias/d_norm make est & ub NaN, and rr makes Stage-2 exact NaN -> must be excluded
+            assert corrupt_doc not in np_i[0].tolist(), f"NaN-corrupted doc leaked into NumPy top-k ({corrupt_field})"
+        for bk in ("auto", "portable_cpp"):
+            bk_i, bk_s = rabitq_siftmax_maxsim_topk_fast(
+                q_f16, qb["q_planes"], qb["q_min"], qb["q_delta"],
+                qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+                tbl["d_bits"], tbl["d_pop_sign"], d_bias_c, tbl["d_scale"],
+                d_sigma_c, tbl["d_det_scale"], tbl["d_det_eta"], d_norm_c,
+                rr_c, offs, k=10, t_sigma=t_val, cpu_backend=bk,
+            )
+            if corrupt_field != "d_sigma":
+                assert corrupt_doc not in bk_i[0].tolist(), f"NaN-corrupted doc leaked into {bk} top-k ({corrupt_field})"
+            assert np.array_equal(bk_i, np_i)
+            assert float(np.max(np.abs(bk_s - np_s))) < 1e-4
+
+    # 4. -inf ub must NOT collide with visited sentinel when k == n_docs (tau == -inf before heap fills)
+    d_bias_ninf = tbl["d_bias"].copy()
+    d_bias_ninf[int(offs[2]) : int(offs[3])] = np.float32(-np.inf)
+    # Ask for k = n_docs so doc 2 with ub == -inf must still be visited & scored in exact FP16!
+    np_i, np_s = rabitq_siftmax_maxsim_topk_fast(
+        q_f16, qb["q_planes"], qb["q_min"], qb["q_delta"],
+        qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+        tbl["d_bits"], tbl["d_pop_sign"], d_bias_ninf, tbl["d_scale"],
+        tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+        rr, offs, k=n_docs, t_sigma=0.0, cpu_backend="numpy",
+    )
+    assert 2 in np_i[0].tolist()
+    for bk in ("auto", "portable_cpp"):
+        bk_i, bk_s = rabitq_siftmax_maxsim_topk_fast(
+            q_f16, qb["q_planes"], qb["q_min"], qb["q_delta"],
+            qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+            tbl["d_bits"], tbl["d_pop_sign"], d_bias_ninf, tbl["d_scale"],
+            tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+            rr, offs, k=n_docs, t_sigma=0.0, cpu_backend=bk,
+        )
+        assert 2 in bk_i[0].tolist()
+        assert np.array_equal(bk_i, np_i)
+        assert float(np.max(np.abs(bk_s - np_s))) < 1e-4
+
+
+def test_p0_3_fp16_rerank_dim_zero_raises_value_error() -> None:
+    """P0-3 regression: D == 0 must raise ValueError consistently across all backends."""
+    q0 = np.empty((1, 4, 0), dtype=np.float32)
+    rr0 = np.empty((8, 0), dtype=np.float16)
+    offs0 = np.array([0, 4, 8], dtype=np.int32)
+    cands0 = np.array([[0, 1]], dtype=np.int32)
+    for bk in ("auto", "portable_cpp", "numpy"):
+        with pytest.raises(ValueError, match="dim must be positive"):
+            fp16_maxsim_rerank_candidates_fast(q0, rr0, offs0, cands0, cpu_backend=bk)
+
+
+def test_p0_4_siftmax_t_sigma_f32_overflow_and_zero_variance_doc_tokens() -> None:
+    """P0-4 regression: t_sigma=1e39 matches exact t=inf, and t_sigma=1e38 + d_sigma==0 never produces inf*0=NaN."""
+    rng = np.random.default_rng(7704)
+    n_docs, dim, q_toks = 20, 128, 4
+    offs = np.arange(0, (n_docs + 1) * 5, 5, dtype=np.int32)
+    vecs = _l2_norm(rng.standard_normal((int(offs[-1]), dim)))
+    idx = CompressedVPackIndex.build(vecs, codec="gw1b_fwht", doc_offsets=offs, include_rerank_fp16=True)
+    rr = idx.rerank_fp16
+    assert rr is not None
+    q = _l2_norm(rng.standard_normal((q_toks, dim)))
+    q_f16 = q.astype(np.float16).astype(np.float32)
+    tbl = idx._get_siftmax_tables(rr)
+    qb = _prepare_siftmax_queries_cpu(q_f16, idx.mu_f32, idx._r1_f32, idx._r2_f32)
+    q_offs = np.array([0, q_toks], dtype=np.int32)
+
+    # 1. t_sigma = 1e39 (> FLT_MAX) normalizes to exact deterministic inf identically on C++ and NumPy
+    ref_inf_i, ref_inf_s = rabitq_siftmax_maxsim_topk_fast(
+        q_f16, qb["q_planes"], qb["q_min"], qb["q_delta"],
+        qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+        tbl["d_bits"], tbl["d_pop_sign"], tbl["d_bias"], tbl["d_scale"],
+        tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+        rr, offs, k=10, t_sigma=float("inf"), cpu_backend="numpy",
+    )
+    for bk in ("auto", "portable_cpp", "numpy"):
+        got_i, got_s = rabitq_siftmax_maxsim_topk_fast(
+            q_f16, qb["q_planes"], qb["q_min"], qb["q_delta"],
+            qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+            tbl["d_bits"], tbl["d_pop_sign"], tbl["d_bias"], tbl["d_scale"],
+            tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+            rr, offs, k=10, t_sigma=1e39, cpu_backend=bk,
+        )
+        assert np.array_equal(got_i, ref_inf_i)
+        assert float(np.max(np.abs(got_s - ref_inf_s))) < 1e-4
+
+    # 2. Finite float32 t_sigma=1e38 with amplified q_norm=10.0 -> t_eff*q_norm overflows float32 to +inf,
+    #    while doc 0 has d_sigma == 0.0 (zero-variance token d == mu) AND exact best match!
+    #    Must NOT turn inf * 0 into NaN and drop doc 0!
+    d_sigma_z = tbl["d_sigma"].copy()
+    d_sigma_z[0:5] = np.float32(0.0)
+    qn_amp = np.full_like(qb["q_norm"], np.float32(10.0))
+    # Set doc 0 rr tokens equal to q_f16 so doc 0 is strictly top-1!
+    rr_best0 = rr.copy()
+    rr_best0[0:4] = q_f16.astype(np.float16)
+    rr_best0[4] = q_f16[0].astype(np.float16)
+    for bk in ("auto", "portable_cpp", "numpy"):
+        gi, gs = rabitq_siftmax_maxsim_topk_fast(
+            q_f16, qb["q_planes"], qb["q_min"], qb["q_delta"],
+            qb["q_sum_u"], qn_amp, qb["q_const"], qb["q_4b_err"], q_offs,
+            tbl["d_bits"], tbl["d_pop_sign"], tbl["d_bias"], tbl["d_scale"],
+            d_sigma_z, tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+            rr_best0, offs, k=10, t_sigma=1e38, cpu_backend=bk,
+        )
+        assert int(gi[0, 0]) == 0, f"Zero-variance doc 0 silently dropped under {bk} with t_sigma=1e38!"
+        assert math.isfinite(float(gs[0, 0]))
+
+
+def test_p1_5_siftmax_parallel_doc_partitioned_branch_q1_n320() -> None:
+    """P1-5 regression: directly exercise parallel doc-partitioned SiftMax branch (Q=1, n_docs >= 256, max_threads=4)."""
+    rng = np.random.default_rng(7705)
+    n_docs, dim, q_toks = 320, 128, 6
+    offs = _make_ragged_offsets(rng, n_docs, min_len=0, max_len=10)
+    offs[17] = offs[16]  # empty doc
+    vecs = _l2_norm(rng.standard_normal((int(offs[-1]), dim)))
+    if offs[41] > offs[40]:
+        vecs[offs[40] : offs[41]] = 0.0  # fs-o1qs zero-norm doc
+    idx = CompressedVPackIndex.build(vecs, codec="gw1b_fwht", doc_offsets=offs, include_rerank_fp16=True)
+    rr = idx.rerank_fp16
+    assert rr is not None
+    q = _l2_norm(rng.standard_normal((q_toks, dim)))
+    q_f16 = q.astype(np.float16).astype(np.float32)
+    tbl = idx._get_siftmax_tables(rr)
+    qb = _prepare_siftmax_queries_cpu(q_f16, idx.mu_f32, idx._r1_f32, idx._r2_f32)
+    q_offs = np.array([0, q_toks], dtype=np.int32)
+
+    all_c = np.arange(n_docs, dtype=np.int32)[None, :]
+    exact_sc = _py_fp16_rerank_ref(q_f16[None], rr, offs, all_c, agg="sum")[0]
+    ref_ord = np.lexsort((np.arange(n_docs, dtype=np.int32), -exact_sc))[:10]
+
+    # Exact t=inf across sequential T=1, doc-partitioned parallel T=4, portable_cpp T=4, and numpy!
+    for bk, mt in (("auto", 1), ("auto", 4), ("portable_cpp", 4), ("numpy", 1)):
+        gi, gs = rabitq_siftmax_maxsim_topk_fast(
+            q_f16, qb["q_planes"], qb["q_min"], qb["q_delta"],
+            qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+            tbl["d_bits"], tbl["d_pop_sign"], tbl["d_bias"], tbl["d_scale"],
+            tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+            rr, offs, k=10, t_sigma=float("inf"), cpu_backend=bk, max_threads=mt,
+        )
+        assert np.array_equal(gi[0], ref_ord.astype(np.int32))
+        assert float(np.max(np.abs(gs[0] - exact_sc[ref_ord]))) < 1e-4
+
+    # Filtered allow_bitset (~90% kept -> still >= 256 active docs -> hits doc-partitioned parallel!)
+    allowed = np.sort(rng.choice(n_docs, size=290, replace=False)).astype(np.int32)
+    bs = pack_allow_bitset(allowed, n_docs)
+    gi_p, gs_p = rabitq_siftmax_maxsim_topk_fast(
+        q_f16, qb["q_planes"], qb["q_min"], qb["q_delta"],
+        qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+        tbl["d_bits"], tbl["d_pop_sign"], tbl["d_bias"], tbl["d_scale"],
+        tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+        rr, offs, k=10, t_sigma=float("inf"), allow_bitset=bs, max_threads=4,
+    )
+    ref_f = np.lexsort((allowed, -exact_sc[allowed]))[:10]
+    assert np.array_equal(gi_p[0], allowed[ref_f])
+    assert float(np.max(np.abs(gs_p[0] - exact_sc[allowed[ref_f]]))) < 1e-4
+
+    # Finite t_sigma=0.0 doc-partitioned parallel T=4 vs T=1 (top-10 must be valid & match exact FP16 scores!)
+    gi_f, gs_f, st_f = rabitq_siftmax_maxsim_topk_fast(
+        q_f16, qb["q_planes"], qb["q_min"], qb["q_delta"],
+        qb["q_sum_u"], qb["q_norm"], qb["q_const"], qb["q_4b_err"], q_offs,
+        tbl["d_bits"], tbl["d_pop_sign"], tbl["d_bias"], tbl["d_scale"],
+        tbl["d_sigma"], tbl["d_det_scale"], tbl["d_det_eta"], tbl["d_norm"],
+        rr, offs, k=10, t_sigma=0.0, return_stats=True, max_threads=4,
+    )
+    assert float(np.max(np.abs(gs_f[0] - exact_sc[gi_f[0]]))) < 1e-4
+    assert st_f["subvecs_scored"] > 0
+
+
+def test_p1_3_p1_5_candidate_parallel_amx_rerank_and_large_dim() -> None:
+    """P1-3 / P1-5 regression: exercise candidate-parallel AMX branch (N_q=1, R>=8, work>=2^21) and D>2048 fallback."""
+    rng = np.random.default_rng(7706)
+    # 1. Candidate-parallel AMX branch: N_q=1, R=24, Q_toks=32, 64 toks/doc, D=128 -> work = 32*1536*128 = 6.3M >= 2^21!
+    n_docs, tpd, dim, q_toks = 30, 64, 128, 32
+    offs = np.arange(0, n_docs * tpd + 1, tpd, dtype=np.int32)
+    rr = _l2_norm(rng.standard_normal((n_docs * tpd, dim))).astype(np.float16)
+    q = _l2_norm(rng.standard_normal((q_toks, dim))).astype(np.float16).astype(np.float32)
+    cands = np.arange(24, dtype=np.int32)
+    ref = _py_fp16_rerank_ref(q[None], rr, offs, cands[None], agg="sum")[0]
+    for mt in (1, 4):
+        got = fp16_maxsim_rerank_candidates_fast(q, rr, offs, cands, agg="sum", max_threads=mt)
+        assert float(np.max(np.abs(got - ref))) < 1e-4
+    # Also check mean & max under candidate-parallel AMX
+    for agg in ("mean", "max"):
+        ref_a = _py_fp16_rerank_ref(q[None], rr, offs, cands[None], agg=agg)[0]
+        got_a = fp16_maxsim_rerank_candidates_fast(q, rr, offs, cands, agg=agg, max_threads=4)
+        assert float(np.max(np.abs(got_a - ref_a))) < 1e-4
+
+    # 2. Large D=2048 (AMX bounded panel) and D=3072 (> 2048 -> zero-copy NEON fallback)
+    for big_d in (2048, 3072):
+        offs_b = np.array([0, 8, 16, 24], dtype=np.int32)
+        rr_b = _l2_norm(rng.standard_normal((24, big_d))).astype(np.float16)
+        q_b = _l2_norm(rng.standard_normal((10, big_d))).astype(np.float16).astype(np.float32)
+        cb = np.array([0, 1, 2], dtype=np.int32)
+        ref_b = _py_fp16_rerank_ref(q_b[None], rr_b, offs_b, cb[None], agg="sum")[0]
+        got_b = fp16_maxsim_rerank_candidates_fast(q_b, rr_b, offs_b, cb, agg="sum", max_threads=2)
+        assert float(np.max(np.abs(got_b - ref_b))) < 1e-4
+
+
+def test_p1_1_p1_4_p2_11_cache_invalidation_validation_and_dense_query_bits(tmp_path: Path) -> None:
+    """Regressions for P1-1 (_siftmax_cache reassignment, release_views, upfront validation), P1-4, and P2-11."""
+    rng = np.random.default_rng(7707)
+    n_docs, dim = 20, 128
+    offs = np.arange(0, (n_docs + 1) * 4, 4, dtype=np.int32)
+    vecs = _l2_norm(rng.standard_normal((int(offs[-1]), dim)))
+    idx = CompressedVPackIndex.build(vecs, codec="gw1b_fwht", doc_offsets=offs, include_rerank_fp16=True)
+    q = _l2_norm(rng.standard_normal((4, dim)))
+
+    # 1. P1-1: Reassigning rerank_fp16 or mu_f32 invalidates _siftmax_cache automatically!
+    _ = idx.search_maxsim(q, k=5, use_metal=False, prune_mode="siftmax", siftmax_t_sigma=float("inf"))
+    c1 = idx._siftmax_cache
+    assert c1 is not None
+    # Replace rerank_fp16 with brand-new array where doc 19 matches q identically
+    new_rr = idx.rerank_fp16.copy()
+    new_rr[int(offs[19]) : int(offs[20])] = q.astype(np.float16)
+    idx.rerank_fp16 = new_rr
+    ti_new, _ = idx.search_maxsim(q, k=5, use_metal=False, prune_mode="siftmax", siftmax_t_sigma=float("inf"))
+    assert int(ti_new[0]) == 19
+    assert idx._siftmax_cache is not c1
+
+    # Replace mu_f32 -> also invalidates _siftmax_cache
+    c2 = idx._siftmax_cache
+    idx.mu_f32 = idx.mu_f32.copy()
+    _ = idx.search_maxsim(q, k=5, use_metal=False, prune_mode="siftmax", siftmax_t_sigma=float("inf"))
+    assert idx._siftmax_cache is not c2
+
+    # 2. P1-1: Invalid use_metal & invalid siftmax_t_sigma rejected upfront even with prune_mode="none" or "siftmax"
+    with pytest.raises(ValueError):
+        idx.search_maxsim(q, k=5, use_metal="bogus", prune_mode="siftmax")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        idx.search_maxsim(q, k=5, use_metal=False, prune_mode="none", siftmax_t_sigma=-1.0)
+    with pytest.raises(ValueError):
+        idx.search_dc_maxsim(q, None, k=5, use_metal=False, prune_mode="none", siftmax_t_sigma=float("nan"))
+
+    # 3. P1-4: HybridRetrievalPipeline forwards dense query_bits AND rejects str-subclass prune_mode
+    class _SneakyStr(str):
+        pass
+
+    dense_idx = CompressedVPackIndex.build(vecs[:n_docs], codec="gw1b_fwht", include_rerank_fp16=False)
+    bm25 = BM25Index([f"doc {i} topic alpha" for i in range(n_docs)])
+    pipe_dense = HybridRetrievalPipeline(
+        dense_index=dense_idx, bm25_index=bm25, doc_ids=[f"d{i}" for i in range(n_docs)], dense_use_metal=False
+    )
+    q1 = _l2_norm(rng.standard_normal((1, dim)))
+    di_1b, ds_1b = pipe_dense.search("doc alpha", query_vecs=q1, k=5, mode="dense", query_bits=1)
+    di_4b, ds_4b = pipe_dense.search("doc alpha", query_vecs=q1, k=5, mode="dense", query_bits=4)
+    ref_1b_i, ref_1b_s = dense_idx.search_dense(q1, k=5, use_metal=False, query_bits=1)
+    ref_4b_i, ref_4b_s = dense_idx.search_dense(q1, k=5, use_metal=False, query_bits=4)
+    assert np.array_equal(di_1b, ref_1b_i[0]) and float(np.max(np.abs(ds_1b - ref_1b_s[0]))) < 1e-5
+    assert np.array_equal(di_4b, ref_4b_i[0]) and float(np.max(np.abs(ds_4b - ref_4b_s[0]))) < 1e-5
+    with pytest.raises(ValueError):
+        pipe_dense.search("doc alpha", query_vecs=q1, k=5, mode="dense", prune_mode=_SneakyStr("none"))
+    with pytest.raises(ValueError):
+        pipe_dense.search("doc alpha", query_vecs=q1, k=5, mode="dense", siftmax_t_sigma=-0.5)
+
+    # 4. P2-11: refspec_bridge validates prune_mode & siftmax_t_sigma BEFORE early return on empty query
+    vp_p2 = tmp_path / "p2_validate.vpack"
+    write_vpack_v3(vp_p2, idx, rids_per_doc=[[200 + d] for d in range(n_docs)])
+    with CompactRetrievalSemanticIndex.from_vpack(vp_p2, use_metal=False) as rid_idx:
+        q_empty = np.empty((0, dim), dtype=np.float32)
+        with pytest.raises(ValueError):
+            rid_idx.search_maxsim_rids(q_empty, top_k=5, prune_mode="invalid")
+        with pytest.raises(ValueError):
+            rid_idx.search_maxsim_rids(q_empty, top_k=5, prune_mode="none", siftmax_t_sigma=-2.0)
+
+    # 5. P1-1: release_views() + search_maxsim fails closed with ValueError
+    idx.release_views()
+    with pytest.raises(ValueError, match="released"):
+        idx.search_maxsim(q, k=5, use_metal=False)

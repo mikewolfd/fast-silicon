@@ -11854,12 +11854,13 @@ static void fp16_maxsim_rerank_candidates_impl(
     const size_t q_stride = static_cast<size_t>(Q_toks) * static_cast<size_t>(D);
 
 #if defined(__APPLE__) && FS_ARM64 && FS_ENABLE_DOTPROD && (defined(__ARM_FP16_FORMAT_IEEE) || defined(__FLT16_MANT_DIG__))
-    if (Q_toks >= 8 && D >= 32 && total_toks >= 64) {
+    if (Q_toks >= 8 && D >= 32 && D <= 2048 && total_toks >= 64) {
         FsCblasSgemmFn sgemm = fs_get_cblas_sgemm();
-        if (sgemm != nullptr) {
-            constexpr size_t kMaxPanelBytes = 256ULL * 1024ULL;
-            const size_t row_bytes = static_cast<size_t>(D) * sizeof(float);
-            int panel_toks = fs_max(64, fs_min(512, static_cast<int>(kMaxPanelBytes / row_bytes)));
+        constexpr size_t kMaxPanelBytes = 256ULL * 1024ULL;
+        const size_t row_bytes = static_cast<size_t>(D) * sizeof(float);
+        const int max_panel_rows = static_cast<int>(kMaxPanelBytes / row_bytes);
+        if (sgemm != nullptr && max_panel_rows >= 16) {
+            int panel_toks = fs_min(512, max_panel_rows);
             if (N_q == 1 && total_toks < static_cast<int64_t>(panel_toks)) {
                 panel_toks = fs_max(1, static_cast<int>(total_toks));
             }
@@ -11875,12 +11876,22 @@ static void fp16_maxsim_rerank_candidates_impl(
                 FsVec<int> b_len;
                 FsVec<float> b_acc;
             };
-            auto ensure_scratch = [&](AmxRerankScratch& s) {
+            constexpr size_t kMaxPanelElems = kMaxPanelBytes / sizeof(float);
+            constexpr size_t kMaxScElems = 64ULL * 512ULL;
+            constexpr size_t kMaxQMaxRetain = 1024ULL;
+            auto acquire_scratch = [&]() -> AmxRerankScratch& {
+                thread_local AmxRerankScratch s;
                 const size_t need_panel = static_cast<size_t>(panel_toks) * static_cast<size_t>(D);
                 const size_t need_sc = static_cast<size_t>(q_tile) * static_cast<size_t>(panel_toks);
+                if (s.panel.size() > kMaxPanelElems) s.panel = FsVec<float>();
+                if (s.sc_buf.size() > kMaxScElems) s.sc_buf = FsVec<float>();
+                if (s.q_max.size() > kMaxQMaxRetain && static_cast<size_t>(Q_toks) <= kMaxQMaxRetain) {
+                    s.q_max = FsVec<float>();
+                }
                 if (s.panel.size() < need_panel) s.panel.resize(need_panel);
                 if (s.sc_buf.size() < need_sc) s.sc_buf.resize(need_sc);
                 if (s.q_max.size() < static_cast<size_t>(Q_toks)) s.q_max.resize(static_cast<size_t>(Q_toks));
+                return s;
             };
 
             auto row_slice_max = [neg_inf](const float* ptr, int len) -> float {
@@ -12028,33 +12039,19 @@ static void fp16_maxsim_rerank_candidates_impl(
             };
 
             const uint64_t amx_work = static_cast<uint64_t>(Q_toks) * static_cast<uint64_t>(total_toks) * static_cast<uint64_t>(D);
-            if (workers <= 1 || amx_work < (1ULL << 21)) {
-                thread_local AmxRerankScratch tl_scratch;
-                ensure_scratch(tl_scratch);
+            if (workers <= 1 || amx_work < (1ULL << 21) || (N_q == 1 && R < 8)) {
+                AmxRerankScratch& scratch = acquire_scratch();
                 for (int qi = 0; qi < N_q; ++qi) {
-                    run_range_amx(qi, 0, R, tl_scratch);
+                    run_range_amx(qi, 0, R, scratch);
                 }
-            } else if (N_q >= workers || (N_q >= 2 && N_q >= 4)) {
-                const int n_q_tasks = fs_min(workers, N_q);
-                parallel_for_chunks(n_q_tasks, [&](int tid) {
-                    const int q0 = (tid * N_q) / n_q_tasks;
-                    const int q1 = ((tid + 1) * N_q) / n_q_tasks;
-                    if (q0 >= q1) return;
-                    thread_local AmxRerankScratch tl_scratch;
-                    ensure_scratch(tl_scratch);
-                    for (int qi = q0; qi < q1; ++qi) {
-                        run_range_amx(qi, 0, R, tl_scratch);
-                    }
-                });
-            } else if (N_q == 1 && R >= 8) {
+            } else if (N_q == 1) {
                 const int n_c_tasks = fs_min(workers, fs_max(1, R / 8));
                 parallel_for_chunks(n_c_tasks, [&](int tid) {
                     const int c0 = (tid * R) / n_c_tasks;
                     const int c1 = ((tid + 1) * R) / n_c_tasks;
                     if (c0 >= c1) return;
-                    thread_local AmxRerankScratch tl_scratch;
-                    ensure_scratch(tl_scratch);
-                    run_range_amx(0, c0, c1, tl_scratch);
+                    AmxRerankScratch& scratch = acquire_scratch();
+                    run_range_amx(0, c0, c1, scratch);
                 });
             } else {
                 const int n_q_tasks = fs_min(workers, N_q);
@@ -12062,10 +12059,9 @@ static void fp16_maxsim_rerank_candidates_impl(
                     const int q0 = (tid * N_q) / n_q_tasks;
                     const int q1 = ((tid + 1) * N_q) / n_q_tasks;
                     if (q0 >= q1) return;
-                    thread_local AmxRerankScratch tl_scratch;
-                    ensure_scratch(tl_scratch);
+                    AmxRerankScratch& scratch = acquire_scratch();
                     for (int qi = q0; qi < q1; ++qi) {
-                        run_range_amx(qi, 0, R, tl_scratch);
+                        run_range_amx(qi, 0, R, scratch);
                     }
                 });
             }
@@ -12306,7 +12302,14 @@ static inline void rabitq_siftmax_eval_stage1_doc(
     }
     bool doc_has_zero = false;
     for (int wi = w0; wi < w1; ++wi) {
-        if (d_norm[wi] < 0.0f) { doc_has_zero = true; break; }
+        const float dn_w = d_norm[wi];
+        if (std::isnan(dn_w)) {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            out_est = qnan;
+            out_ub = qnan;
+            return;
+        }
+        if (dn_w < 0.0f) doc_has_zero = true;
     }
     const float neg_inf = -std::numeric_limits<float>::infinity();
     float sum_est = 0.0f;
@@ -12363,7 +12366,7 @@ static inline void rabitq_siftmax_eval_stage1_doc(
                     const uint32_t ip4 = static_cast<uint32_t>(vaddlvq_u8(w16_q(q0, q1, q2, q3, dv)));
                     const float q_dot_b = qm * d_pop_sign[wi] + qd * (2.0f * static_cast<float>(ip4) - qsu);
                     const float est = qc + d_bias[wi] + d_scale[wi] * q_dot_b;
-                    if (est > mx_est) mx_est = est;
+                    if (std::isnan(est) || est > mx_est) mx_est = est;
                 }
                 sum_est += mx_est;
             }
@@ -12371,6 +12374,7 @@ static inline void rabitq_siftmax_eval_stage1_doc(
             out_ub = sum_est;
             return;
         }
+        const float32x4_t v_zero = vdupq_n_f32(0.0f);
         for (int qt = qt0; qt < qt1; ++qt) {
             const uint8_t* base_qp = q_planes + static_cast<size_t>(qt) * 4 * 16;
             const uint8x16_t q0 = vld1q_u8(base_qp + 0);
@@ -12379,6 +12383,7 @@ static inline void rabitq_siftmax_eval_stage1_doc(
             const uint8x16_t q3 = vld1q_u8(base_qp + 48);
             const float qm = q_min[qt], qd = q_delta[qt], qsu = q_sum_u[qt], qc = q_const[qt];
             const float t_qn = t_eff * q_norm[qt];
+            const bool t_qn_inf = std::isinf(t_qn);
             const float32x4_t v_qm = vdupq_n_f32(qm), v_qd = vdupq_n_f32(qd);
             const float32x4_t v_qsu = vdupq_n_f32(qsu), v_qc = vdupq_n_f32(qc);
             const float32x4_t v_tqn = vdupq_n_f32(t_qn);
@@ -12404,7 +12409,14 @@ static inline void rabitq_siftmax_eval_stage1_doc(
                     qdb
                 );
                 mx_est_v = vmaxq_f32(mx_est_v, est_v);
-                mx_ub_v = vmaxq_f32(mx_ub_v, vfmaq_f32(est_v, v_tqn, vld1q_f32(d_sigma + wi)));
+                float32x4_t dsig_v = vld1q_f32(d_sigma + wi);
+                if (t_qn_inf) {
+                    uint32x4_t zmask = vceqq_f32(dsig_v, v_zero);
+                    float32x4_t margin_v = vbslq_f32(zmask, v_zero, vmulq_f32(v_tqn, dsig_v));
+                    mx_ub_v = vmaxq_f32(mx_ub_v, vaddq_f32(est_v, margin_v));
+                } else {
+                    mx_ub_v = vmaxq_f32(mx_ub_v, vfmaq_f32(est_v, v_tqn, dsig_v));
+                }
             }
             float mx_est = vmaxvq_f32(mx_est_v);
             float mx_ub = vmaxvq_f32(mx_ub_v);
@@ -12413,9 +12425,11 @@ static inline void rabitq_siftmax_eval_stage1_doc(
                 const uint32_t ip4 = static_cast<uint32_t>(vaddlvq_u8(w16_q(q0, q1, q2, q3, dv)));
                 const float q_dot_b = qm * d_pop_sign[wi] + qd * (2.0f * static_cast<float>(ip4) - qsu);
                 const float est = qc + d_bias[wi] + d_scale[wi] * q_dot_b;
-                if (est > mx_est) mx_est = est;
-                const float ub = est + t_qn * d_sigma[wi];
-                if (ub > mx_ub) mx_ub = ub;
+                if (std::isnan(est) || est > mx_est) mx_est = est;
+                const float dsig = d_sigma[wi];
+                const float margin = (dsig == 0.0f) ? 0.0f : (t_qn * dsig);
+                const float ub = est + margin;
+                if (std::isnan(ub) || ub > mx_ub) mx_ub = ub;
             }
             sum_est += mx_est;
             sum_ub += mx_ub;
@@ -12448,14 +12462,18 @@ static inline void rabitq_siftmax_eval_stage1_doc(
             );
             const float q_dot_b = qm * d_pop_sign[wi] + qd * (2.0f * static_cast<float>(ip4) - qsu);
             const float est = qc + d_bias[wi] + d_scale[wi] * q_dot_b;
-            if (est > mx_est) mx_est = est;
+            if (std::isnan(est) || est > mx_est) mx_est = est;
             float ub;
             if (exact_det) {
                 ub = qc + d_bias[wi] + d_det_scale[wi] * q_dot_b + qn * d_det_eta[wi] + qerr * d_norm[wi] + 1.0e-4f;
+            } else if (t_eff > 0.0f) {
+                const float dsig = d_sigma[wi];
+                const float margin = (dsig == 0.0f) ? 0.0f : (t_qn * dsig);
+                ub = est + margin;
             } else {
-                ub = (t_eff > 0.0f) ? (est + t_qn * d_sigma[wi]) : est;
+                ub = est;
             }
-            if (ub > mx_ub) mx_ub = ub;
+            if (std::isnan(ub) || ub > mx_ub) mx_ub = ub;
         }
         sum_est += mx_est;
         sum_ub += mx_ub;
@@ -12539,7 +12557,7 @@ static void rabitq_siftmax_maxsim_topk_impl(
         return (h.size < h.cap) ? neg_inf : h.thresh;
     };
 
-    auto process_one_query_seq = [&](int qi, FsVec<float>& ub_buf, FsVec<ScoreId>& seed_buf, FsVec<ScoreId>& topk_buf, FsVec<float>& q_max_buf, int64_t& loc_pruned, int64_t& loc_sv) {
+    auto process_one_query_seq = [&](int qi, FsVec<float>& ub_buf, FsVec<uint8_t>& visited, FsVec<ScoreId>& seed_buf, FsVec<ScoreId>& topk_buf, FsVec<float>& q_max_buf, int64_t& loc_pruned, int64_t& loc_sv) {
         const int qt0 = q_offsets[qi], qt1 = q_offsets[qi + 1];
         int32_t* o_idx = out_idx + static_cast<size_t>(qi) * top_k;
         float* o_sc = out_sc + static_cast<size_t>(qi) * top_k;
@@ -12562,6 +12580,7 @@ static void rabitq_siftmax_maxsim_topk_impl(
         const float t_eff = exact_det ? 0.0f : (t_sigma / std::sqrt(static_cast<float>(n_qtok)));
         const float* q_ptr = q_f32 + static_cast<size_t>(qt0) * D;
         if (static_cast<int>(q_max_buf.size()) < n_qtok) q_max_buf.resize(static_cast<size_t>(n_qtok));
+        std::memset(visited.data(), 0, visited.size());
 
         FlatTopK sd;
         sd.init(seed_buf.data(), eff_k);
@@ -12592,13 +12611,14 @@ static void rabitq_siftmax_maxsim_topk_impl(
             const float ex = fp16_maxsim_score_one_doc(q_ptr, d_f16_u16, w0, w1, n_qtok, D, 0, q_max_buf.data());
             if (w1 > w0) loc_sv += static_cast<int64_t>(n_qtok) * static_cast<int64_t>(w1 - w0);
             if (!std::isnan(ex)) h.push(ex, doc);
-            ub_buf[static_cast<size_t>(idx)] = neg_inf;  // visited sentinel
+            visited[static_cast<size_t>(idx)] = 1;
         }
 
         float tau = heap_tau(h);
         for (int idx = 0; idx < n_items; ++idx) {
+            if (visited[static_cast<size_t>(idx)]) continue;
             const float ub = ub_buf[static_cast<size_t>(idx)];
-            if (std::isnan(ub) || (std::isinf(ub) && ub < 0.0f)) continue;
+            if (std::isnan(ub)) continue;
             const int doc = has_filter ? active_docs[static_cast<size_t>(idx)] : idx;
             const int w0 = doc_offsets[doc], w1 = doc_offsets[doc + 1];
             if (ub < tau) {
@@ -12620,17 +12640,19 @@ static void rabitq_siftmax_maxsim_topk_impl(
 
     if (workers <= 1 || (Q == 1 && n_items < 256)) {
         FsVec<float> ub_buf(static_cast<size_t>(n_items));
+        FsVec<uint8_t> visited(static_cast<size_t>(n_items), 0);
         FsVec<ScoreId> seed_buf(static_cast<size_t>(eff_k));
         FsVec<ScoreId> topk_buf(static_cast<size_t>(eff_k));
         FsVec<float> q_max_buf;
         for (int qi = 0; qi < Q; ++qi) {
-            process_one_query_seq(qi, ub_buf, seed_buf, topk_buf, q_max_buf, tot_pruned, tot_sv);
+            process_one_query_seq(qi, ub_buf, visited, seed_buf, topk_buf, q_max_buf, tot_pruned, tot_sv);
         }
     } else if (Q < workers && n_items >= 256) {
         const int n_tasks = fs_min(workers, fs_max(1, n_items / 128));
         FsVec<int> splits;
         build_token_balanced_splits(has_filter, active_docs, doc_offsets, num_docs, n_tasks, splits);
         FsVec<float> ub_par(static_cast<size_t>(n_items));
+        FsVec<uint8_t> visited_par(static_cast<size_t>(n_items), 0);
         FsVec<ScoreId> partial_seed(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
         FsVec<int> partial_seed_sz(static_cast<size_t>(n_tasks), 0);
         FsVec<ScoreId> partial_res(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
@@ -12665,6 +12687,7 @@ static void rabitq_siftmax_maxsim_topk_impl(
             const float t_eff = exact_det ? 0.0f : (t_sigma / std::sqrt(static_cast<float>(n_qtok)));
             const float* q_ptr = q_f32 + static_cast<size_t>(qt0) * D;
             if (static_cast<int>(q_max_main.size()) < n_qtok) q_max_main.resize(static_cast<size_t>(n_qtok));
+            std::memset(visited_par.data(), 0, visited_par.size());
 
             parallel_for_chunks(n_tasks, [&](int tid) {
                 const int i0 = splits[tid], i1 = splits[tid + 1];
@@ -12709,7 +12732,7 @@ static void rabitq_siftmax_maxsim_topk_impl(
                 const float ex = fp16_maxsim_score_one_doc(q_ptr, d_f16_u16, w0, w1, n_qtok, D, 0, q_max_main.data());
                 if (w1 > w0) tot_sv += static_cast<int64_t>(n_qtok) * static_cast<int64_t>(w1 - w0);
                 if (!std::isnan(ex)) h_seed.push(ex, doc);
-                ub_par[static_cast<size_t>(idx)] = neg_inf;
+                visited_par[static_cast<size_t>(idx)] = 1;
             }
             const float seed_tau = heap_tau(h_seed);
 
@@ -12721,8 +12744,9 @@ static void rabitq_siftmax_maxsim_topk_impl(
                 float tau = seed_tau;
                 int64_t lp = 0, lsv = 0;
                 for (int idx = i0; idx < i1; ++idx) {
+                    if (visited_par[static_cast<size_t>(idx)]) continue;
                     const float ub = ub_par[static_cast<size_t>(idx)];
-                    if (std::isnan(ub) || (std::isinf(ub) && ub < 0.0f)) continue;
+                    if (std::isnan(ub)) continue;
                     const int doc = has_filter ? active_docs[static_cast<size_t>(idx)] : idx;
                     const int w0 = doc_offsets[doc], w1 = doc_offsets[doc + 1];
                     if (ub < tau) {
@@ -12764,12 +12788,13 @@ static void rabitq_siftmax_maxsim_topk_impl(
             const int q1 = ((tid + 1) * Q) / n_tasks;
             if (q0 >= q1) return;
             FsVec<float> ub_buf(static_cast<size_t>(n_items));
+            FsVec<uint8_t> visited(static_cast<size_t>(n_items), 0);
             FsVec<ScoreId> seed_buf(static_cast<size_t>(eff_k));
             FsVec<ScoreId> topk_buf(static_cast<size_t>(eff_k));
             FsVec<float> q_max_buf;
             int64_t lp = 0, lsv = 0;
             for (int qi = q0; qi < q1; ++qi) {
-                process_one_query_seq(qi, ub_buf, seed_buf, topk_buf, q_max_buf, lp, lsv);
+                process_one_query_seq(qi, ub_buf, visited, seed_buf, topk_buf, q_max_buf, lp, lsv);
             }
             p_pruned[tid] = lp;
             p_sv[tid] = lsv;
@@ -15056,7 +15081,11 @@ FS_API void FS_EXPORT(gw1b_4bq_maxsim_scores_filtered)(
             q_planes_u8, q_delta, q_const, d_bits_u8, d_norms_u16, doc_offsets,
             Q_toks, N_docs, D, agg_mode, max_threads, allow_bitset, bitset_words, doc_ids, n_selected_docs, out_doc_scores
         );
-    } catch (...) {}
+    } catch (...) {
+        if (out_doc_scores != nullptr && N_docs > 0) {
+            for (int i = 0; i < N_docs; ++i) out_doc_scores[i] = -1e30f;
+        }
+    }
 }
 
 FS_API void FS_EXPORT(gw1b_4bq_maxsim_topk_filtered)(
@@ -15073,7 +15102,16 @@ FS_API void FS_EXPORT(gw1b_4bq_maxsim_topk_filtered)(
             q_planes_u8, q_delta, q_const, d_bits_u8, d_norms_u16, doc_offsets,
             Q_toks, N_docs, D, top_k, agg_mode, max_threads, allow_bitset, bitset_words, doc_ids, n_selected_docs, out_indices, out_scores
         );
-    } catch (...) {}
+    } catch (...) {
+        if (top_k > 0) {
+            if (out_indices != nullptr) {
+                for (int i = 0; i < top_k; ++i) out_indices[i] = -1;
+            }
+            if (out_scores != nullptr) {
+                for (int i = 0; i < top_k; ++i) out_scores[i] = -1e30f;
+            }
+        }
+    }
 }
 
 FS_API void FS_EXPORT(fp16_maxsim_rerank_candidates)(
@@ -15089,7 +15127,12 @@ FS_API void FS_EXPORT(fp16_maxsim_rerank_candidates)(
             q_f32, rr_f16_u16, doc_offsets, cand_doc_ids,
             N_q, Q_toks, N_docs, D, R, agg_mode, max_threads, out_scores
         );
-    } catch (...) {}
+    } catch (...) {
+        if (out_scores != nullptr && N_q > 0 && R > 0) {
+            const size_t tot = static_cast<size_t>(N_q) * static_cast<size_t>(R);
+            for (size_t i = 0; i < tot; ++i) out_scores[i] = -1e30f;
+        }
+    }
 }
 
 FS_API void FS_EXPORT(rabitq_siftmax_maxsim_topk_filtered)(
@@ -15127,7 +15170,18 @@ FS_API void FS_EXPORT(rabitq_siftmax_maxsim_topk_filtered)(
             d_f16_u16, doc_offsets, t_sigma, Q, num_docs, D, top_k, max_threads,
             allow_bitset, bitset_words, doc_ids, n_selected_docs, out_idx, out_sc, out_stats
         );
-    } catch (...) {}
+    } catch (...) {
+        if (Q > 0 && top_k > 0) {
+            const size_t tot = static_cast<size_t>(Q) * static_cast<size_t>(top_k);
+            if (out_idx != nullptr) {
+                for (size_t i = 0; i < tot; ++i) out_idx[i] = -1;
+            }
+            if (out_sc != nullptr) {
+                for (size_t i = 0; i < tot; ++i) out_sc[i] = -1e30f;
+            }
+        }
+        if (out_stats != nullptr) { out_stats[0] = 0; out_stats[1] = 0; }
+    }
 }
 
 FS_API void FS_EXPORT(gw1b_1bq_score_dense)(
@@ -20585,7 +20639,7 @@ def gw1b_4bq_score_maxsim_fast(
     _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
     if lib is not None:
         dn_u16 = dn.view(np.uint16)
-        out = np.empty((n_docs,), dtype=np.float32)
+        out = np.full((n_docs,), np.float32(-1e30), dtype=np.float32)
         lib.fast_cpu_gw1b_4bq_maxsim_scores_filtered(
             qp_u8.ctypes.data,
             qd.ctypes.data,
@@ -20688,8 +20742,8 @@ def gw1b_4bq_maxsim_search_topk_fast(
     _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
     if lib is not None:
         dn_u16 = dn.view(np.uint16)
-        out_i = np.empty((k,), dtype=np.int32)
-        out_s = np.empty((k,), dtype=np.float32)
+        out_i = np.full((k,), -1, dtype=np.int32)
+        out_s = np.full((k,), np.float32(-1e30), dtype=np.float32)
         lib.fast_cpu_gw1b_4bq_maxsim_topk_filtered(
             qp_u8.ctypes.data,
             qd.ctypes.data,
@@ -20791,6 +20845,8 @@ def fp16_maxsim_rerank_candidates_fast(
         else np.ascontiguousarray(rr_raw, dtype=np.float16)
     )
     n_q, q_toks, dim = int(q_arr.shape[0]), int(q_arr.shape[1]), int(q_arr.shape[2])
+    if dim <= 0:
+        raise ValueError(f"dim must be positive, got {dim}")
     if int(rr_f16.shape[1]) != dim:
         raise ValueError(f"rerank_fp16 dim {int(rr_f16.shape[1])} != query dim {dim}")
     offs = np.ascontiguousarray(doc_offsets, dtype=np.int32)
@@ -20808,7 +20864,7 @@ def fp16_maxsim_rerank_candidates_fast(
     _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
     if lib is not None:
         rr_u16 = rr_f16.view(np.uint16)
-        out = np.empty((n_q, n_cand), dtype=np.float32)
+        out = np.full((n_q, n_cand), np.float32(-1e30), dtype=np.float32)
         lib.fast_cpu_fp16_maxsim_rerank_candidates(
             q_arr.ctypes.data,
             rr_u16.ctypes.data,
@@ -20888,6 +20944,8 @@ def rabitq_siftmax_maxsim_topk_fast(
     ts = float(t_sigma)
     if math.isnan(ts) or ts < 0.0:
         raise ValueError(f"t_sigma must be non-negative (or +inf for exact deterministic audit), got {t_sigma!r}")
+    if ts > float(np.finfo(np.float32).max):
+        ts = math.inf
 
     qf = np.ascontiguousarray(q_f32, dtype=np.float32)
     if qf.ndim != 2:
@@ -20956,8 +21014,8 @@ def rabitq_siftmax_maxsim_topk_fast(
     _, lib = get_cpu_retrieval_lib(cpu_backend=cpu_backend, use_neon=use_neon)
     if lib is not None:
         rr_u16 = rr_f16.view(np.uint16)
-        out_i = np.empty((n_q, int(k)), dtype=np.int32)
-        out_s = np.empty((n_q, int(k)), dtype=np.float32)
+        out_i = np.full((n_q, int(k)), -1, dtype=np.int32)
+        out_s = np.full((n_q, int(k)), np.float32(-1e30), dtype=np.float32)
         stats_arr = np.zeros((2,), dtype=np.int64)
         lib.fast_cpu_rabitq_siftmax_maxsim_topk_filtered(
             qf.ctypes.data,
@@ -21041,8 +21099,13 @@ def rabitq_siftmax_maxsim_topk_fast(
             w0, w1 = int(offs[doc]), int(offs[doc + 1])
             if w0 >= w1:
                 continue
+            dn_doc = dn[w0:w1]
+            if bool(np.any(np.isnan(dn_doc))):
+                est_arr[idx_i] = np.float32(np.nan)
+                ub_arr[idx_i] = np.float32(np.nan)
+                continue
             db_doc = db_u8[w0:w1]
-            zero_doc = dn[w0:w1] < np.float32(0.0)
+            zero_doc = dn_doc < np.float32(0.0)
             s_est = np.float32(0.0)
             s_ub = np.float32(0.0)
             for qt in range(qt0, qt1):
@@ -21058,9 +21121,15 @@ def rabitq_siftmax_maxsim_topk_fast(
                 qdb = qm[qt] * dp[w0:w1] + qd[qt] * (np.float32(2.0) * ip.astype(np.float32) - qsu[qt])
                 est_v = qc[qt] + dbi[w0:w1] + dsc[w0:w1] * qdb
                 if exact_det:
-                    ub_v = qc[qt] + dbi[w0:w1] + dds[w0:w1] * qdb + qn[qt] * dde[w0:w1] + qerr[qt] * dn[w0:w1] + np.float32(1.0e-4)
+                    ub_v = qc[qt] + dbi[w0:w1] + dds[w0:w1] * qdb + qn[qt] * dde[w0:w1] + qerr[qt] * dn_doc + np.float32(1.0e-4)
+                elif t_eff > 0.0:
+                    dsig_doc = dsg[w0:w1]
+                    with np.errstate(invalid="ignore", over="ignore"):
+                        t_qn_f32 = np.float32(t_eff) * np.float32(qn[qt])
+                        margin = np.where(dsig_doc == np.float32(0.0), np.float32(0.0), t_qn_f32 * dsig_doc)
+                    ub_v = est_v + margin
                 else:
-                    ub_v = est_v + np.float32(t_eff * float(qn[qt])) * dsg[w0:w1] if t_eff > 0.0 else est_v
+                    ub_v = est_v
                 if np.any(zero_doc):
                     est_v = np.where(zero_doc, np.float32(0.0), est_v)
                     ub_v = np.where(zero_doc, np.float32(0.0), ub_v)
@@ -21069,7 +21138,13 @@ def rabitq_siftmax_maxsim_topk_fast(
             est_arr[idx_i] = s_est
             ub_arr[idx_i] = s_ub
 
-        seed_order = np.lexsort((active, -est_arr))[:eff_k]
+        valid_seed_idx = np.flatnonzero(~np.isnan(est_arr))
+        if valid_seed_idx.size > 0:
+            take_s = min(eff_k, int(valid_seed_idx.size))
+            seed_ord_loc = np.lexsort((active[valid_seed_idx], -est_arr[valid_seed_idx]))[:take_s]
+            seed_order = valid_seed_idx[seed_ord_loc]
+        else:
+            seed_order = np.empty((0,), dtype=np.int64)
         visited = np.zeros((active.size,), dtype=np.bool_)
         q_mat = qf[qt0:qt1]
         best_ids: list[int] = []
@@ -21097,9 +21172,12 @@ def rabitq_siftmax_maxsim_topk_fast(
         for idx_i in range(int(active.size)):
             if visited[idx_i]:
                 continue
+            ub_val = float(ub_arr[idx_i])
+            if math.isnan(ub_val):
+                continue
             doc = int(active[idx_i])
             w0, w1 = int(offs[doc]), int(offs[doc + 1])
-            if float(ub_arr[idx_i]) < tau:
+            if ub_val < tau:
                 if w1 > w0:
                     tot_pruned += 1
                 continue

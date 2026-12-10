@@ -3199,9 +3199,16 @@ def search_engine_compressed_vectors(
     )
     if k <= 0:
         raise ValueError(f"k must be positive, got {k}")
-    from .vpack_compressed import _validate_neg_weight, validate_dc_neg_agg, validate_prune_mode  # noqa: PLC0415
+    from .vpack_compressed import (  # noqa: PLC0415
+        _resolve_siftmax_t_sigma,
+        _validate_neg_weight,
+        validate_dc_neg_agg,
+        validate_prune_mode,
+    )
 
     eff_prune_mode = validate_prune_mode(prune_mode)
+    if siftmax_t_sigma is not None:
+        _resolve_siftmax_t_sigma(1, siftmax_t_sigma)
     has_dc_args = (
         q_neg is not None
         or type(neg_weight) not in (int, float)

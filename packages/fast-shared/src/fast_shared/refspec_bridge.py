@@ -1209,6 +1209,11 @@ class CompactRetrievalSemanticIndex:
                 "search_maxsim_rids requires a multi-vector `.vpack v3` index with doc_offsets"
             )
         cidx = self._compressed_index
+        from .vpack_compressed import _resolve_siftmax_t_sigma, validate_prune_mode  # noqa: PLC0415
+
+        eff_prune_mode = validate_prune_mode(prune_mode)
+        if siftmax_t_sigma is not None:
+            _resolve_siftmax_t_sigma(1, siftmax_t_sigma)
         has_extra = (
             q_neg is not None
             or type(neg_weight) not in (int, float)
@@ -1219,7 +1224,7 @@ class CompactRetrievalSemanticIndex:
             or allow_mask is not None
             or allow_bitset is not None
             or query_bits is not None
-            or prune_mode != "none"
+            or eff_prune_mode != "none"
             or siftmax_t_sigma is not None
         )
         q_arr = np.asarray(query_toks, dtype=np.float32)
@@ -1255,7 +1260,7 @@ class CompactRetrievalSemanticIndex:
                 rerank_top_r=eff_r,
                 use_metal=eff_metal,
                 query_bits=query_bits,
-                prune_mode=prune_mode,  # type: ignore[arg-type]
+                prune_mode=eff_prune_mode,
                 siftmax_t_sigma=siftmax_t_sigma,
                 q_neg=q_neg_in,
                 neg_weight=neg_weight,
