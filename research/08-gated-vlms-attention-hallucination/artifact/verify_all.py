@@ -14,9 +14,11 @@ Verifies:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
+import sys
 from typing import Any
 
 import numpy as np
@@ -159,6 +161,18 @@ def verify_theorem1_numpy(seed: int = 20261209) -> dict[str, Any]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Tier-2 NumPy Monte Carlo verifier for Theorem 1 TV envelope and gated output bound."
+    )
+    parser.add_argument(
+        "--check",
+        "--no-write",
+        dest="check_only",
+        action="store_true",
+        help="Read-only audit: verify parity against committed receipt without modifying disk.",
+    )
+    args = parser.parse_args()
+
     this_file = Path(__file__).resolve()
     t1 = verify_theorem1_numpy(seed=20261209)
     receipt = {
@@ -168,11 +182,24 @@ def main() -> None:
         "all_passed": bool(t1["passed"]),
     }
     receipts_dir = this_file.parent / "receipts"
-    receipts_dir.mkdir(parents=True, exist_ok=True)
     out_path = receipts_dir / "verify_all_receipt.json"
+    assert receipt["all_passed"], "Tier-2 NumPy verification failed!"
+    if args.check_only:
+        if not out_path.is_file():
+            sys.stderr.write(f"[FAIL] Missing committed receipt: {out_path}\n")
+            sys.exit(1)
+        committed = json.loads(out_path.read_text(encoding="utf-8"))
+        # Exact parity on all verification metrics (and all_passed)
+        if committed.get("theorem1_numpy_monte_carlo") != receipt["theorem1_numpy_monte_carlo"] or committed.get("all_passed") != receipt["all_passed"]:
+            sys.stderr.write("[FAIL] verify_all_receipt.json drifted from recomputed receipt!\n")
+            sys.exit(1)
+        print(json.dumps(receipt, indent=2))
+        print("[PASS] --check verified exact parity with committed verify_all_receipt.json (read-only).")
+        return
+
+    receipts_dir.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(receipt, indent=2))
-    assert receipt["all_passed"], "Tier-2 NumPy verification failed!"
 
 
 if __name__ == "__main__":

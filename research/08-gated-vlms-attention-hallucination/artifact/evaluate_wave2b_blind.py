@@ -695,6 +695,11 @@ def evaluate_clean_real_counterfactual(
 
     metrics = {
         "score": lambda r: float((r.get("gt_eval") or {}).get("primary_score", 0.0)),
+        "canonical_score": lambda r: (
+            float((r.get("gt_eval") or {}).get("primary_score", 0.0))
+            if bool((r.get("gt_eval") or {}).get("valid", True))
+            else 0.0
+        ),
         "top4_vis_sink": lambda r: float((r.get("attn_metrics") or {}).get("top4_vis_sink", 0.0)),
         "alpha_vis_raw": lambda r: float((r.get("attn_metrics") or {}).get("alpha_vis_raw_mean", 0.0)),
         "alpha_vis_nosink": lambda r: float((r.get("attn_metrics") or {}).get("alpha_vis_nosink_mean", 0.0)),
@@ -925,6 +930,84 @@ def evaluate_cord_simpson_ablation(
 
 
 # ---------------------------------------------------------------------------
+# Pre-Registration Bundle & SHA-256 Verification
+# ---------------------------------------------------------------------------
+
+
+def verify_preregistration_bundle_hash(bundle: Mapping[str, Any]) -> None:
+    """Fail-closed SHA-256 verification for a `paper08_wave2b_preregistration_bundle_v2` bundle."""
+    expected = bundle.get("bundle_sha256")
+    if not isinstance(expected, str) or not expected:
+        raise AssertionError("Pre-registration bundle is missing bundle_sha256!")
+    copy = {k: v for k, v in bundle.items() if k != "bundle_sha256"}
+    recomputed = _canonical_sha256(copy)
+    if recomputed != expected:
+        raise AssertionError("Pre-registration bundle bundle_sha256 tampered or mismatched!")
+
+
+def verify_preregistration_hash(
+    prereg: Mapping[str, Any],
+    *,
+    allow_bundle_wrapper_keys: bool = False,
+) -> None:
+    """Fail-closed SHA-256 verification for a per-model frozen pre-registration dict.
+
+    When `allow_bundle_wrapper_keys=True` (used after verifying the outer `bundle_sha256`, or
+    when a caller passes a valid inner slice from `paper08_wave2b_preregistration_bundle_v2`),
+    the single bundle annotation key `manifest_view` (constrained to `full450`/`ctrl240`) is
+    excluded from the inner hash preimage because it is attached during bundle assembly. Any
+    mutation to any actual pre-registration parameter, ID list, or threshold fails closed.
+    """
+    expected = prereg.get("preregistration_sha256")
+    if not isinstance(expected, str) or not expected:
+        raise AssertionError("Pre-registration dict is missing preregistration_sha256!")
+    raw_copy = {k: v for k, v in prereg.items() if k != "preregistration_sha256"}
+    if _canonical_sha256(raw_copy) == expected:
+        return
+    if (
+        allow_bundle_wrapper_keys
+        and "manifest_view" in raw_copy
+        and raw_copy["manifest_view"] in ("full450", "ctrl240")
+    ):
+        stripped = {k: v for k, v in raw_copy.items() if k != "manifest_view"}
+        if _canonical_sha256(stripped) == expected:
+            return
+    raise AssertionError("Pre-registration SHA-256 tampered or mismatched!")
+
+
+def resolve_preregistration(
+    prereg: Mapping[str, Any],
+    *,
+    model_key: str | None = None,
+    strict_hash: bool = True,
+) -> Mapping[str, Any]:
+    """Accept either a single-model pre-registration or a `paper08_wave2b_preregistration_bundle_v2` bundle."""
+    is_bundle = (
+        str(prereg.get("schema_version") or "").startswith("paper08_wave2b_preregistration_bundle")
+        or ("bundle_sha256" in prereg and isinstance(prereg.get("models"), Mapping) and "fit_summary" not in prereg)
+    )
+    if is_bundle:
+        if strict_hash:
+            verify_preregistration_bundle_hash(prereg)
+        models_map = prereg.get("models")
+        if not isinstance(models_map, Mapping) or not models_map:
+            raise AssertionError("Pre-registration bundle has empty or missing 'models' mapping!")
+        if model_key is None:
+            raise AssertionError("model_key is required when evaluating from a multi-model pre-registration bundle!")
+        if model_key not in models_map:
+            raise AssertionError(f"model_key={model_key!r} not found in pre-registration bundle!")
+        inner = models_map[model_key]
+        if strict_hash:
+            verify_preregistration_hash(inner, allow_bundle_wrapper_keys=True)
+        return inner
+
+    # Direct per-model pre-registration dict (or inner slice from a bundle)
+    if strict_hash:
+        verify_preregistration_hash(prereg, allow_bundle_wrapper_keys=("manifest_view" in prereg))
+    return prereg
+
+
+# ---------------------------------------------------------------------------
 # Full Single-Shot Blind Evaluation
 # ---------------------------------------------------------------------------
 
@@ -936,15 +1019,14 @@ def evaluate_wave2b_blind(
     blind_clean_rows: Sequence[Mapping[str, Any]] | None = None,
     cord_v2_rows: Sequence[Mapping[str, Any]] | None = None,
     fit_rows: Sequence[Mapping[str, Any]] | None = None,
+    model_key: str | None = None,
     n_boot: int = 10000,
     seed: int = 20261209,
     strict_hash: bool = True,
 ) -> dict[str, Any]:
-    # 1. Verify pre-registration SHA-256 integrity
-    prereg_copy = {k: v for k, v in prereg.items() if k != "preregistration_sha256"}
-    recomputed_prereg_sha = _canonical_sha256(prereg_copy)
-    if strict_hash and prereg.get("preregistration_sha256") != recomputed_prereg_sha:
-        raise AssertionError("Pre-registration SHA-256 tampered or mismatched!")
+    # 1. Verify pre-registration SHA-256 integrity (supports single-model JSON and bundle_v2)
+    inferred_mk = model_key or (str(blind_rows[0].get("model_key")) if blind_rows and blind_rows[0].get("model_key") else None)
+    prereg = resolve_preregistration(prereg, model_key=inferred_mk, strict_hash=strict_hash)
 
     # 2. Verify Blind firewall & ID digest
     fit_ids = set(prereg["fit_summary"]["fit_ids"])
@@ -1212,7 +1294,8 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Single-shot blind evaluator for Paper #8 Wave 2B.")
-    ap.add_argument("--preregistration", required=True, help="Frozen pre_registration_<model>.json")
+    ap.add_argument("--preregistration", required=True, help="Frozen pre_registration_<model>.json or bundle_v2 JSON")
+    ap.add_argument("--model-key", default=None, help="Model key to select when --preregistration is a bundle_v2 JSON")
     ap.add_argument("--blind-jsonl", required=True, help="Scored Blind split JSONL (N=120)")
     ap.add_argument("--blind-clean-jsonl", default=None, help="Scored Blind clean siblings JSONL (N=40)")
     ap.add_argument("--cord-v2-jsonl", default=None, help="Scored quarantined cord_v2 JSONL (N=30)")
@@ -1235,6 +1318,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         blind_clean_rows=blind_clean_rows,
         cord_v2_rows=cord_rows,
         fit_rows=fit_rows,
+        model_key=args.model_key,
         n_boot=int(args.n_boot),
         seed=int(args.seed),
         strict_hash=not bool(args.relax_hash),

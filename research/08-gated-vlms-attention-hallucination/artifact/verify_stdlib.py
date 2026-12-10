@@ -26,12 +26,14 @@ Guarantees:
 
 from __future__ import annotations
 
+import argparse
 import ast
 from decimal import Decimal, getcontext
 from fractions import Fraction
 import json
 from pathlib import Path
 import random
+import sys
 from typing import Any
 
 
@@ -1006,6 +1008,18 @@ def verify_delong_exact_rational(seed: int = 20261209, n_trials: int = 100) -> d
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Tier-1 zero-float stdlib verifier for Paper #8 theorems and statistical identities."
+    )
+    parser.add_argument(
+        "--check",
+        "--no-write",
+        dest="check_only",
+        action="store_true",
+        help="Read-only audit: verify parity against committed receipt without modifying disk.",
+    )
+    args = parser.parse_args()
+
     this_file = Path(__file__).resolve()
     audit = ast_self_audit(this_file)
     assert audit["passed"], f"AST zero-float audit failed: {audit}"
@@ -1035,11 +1049,23 @@ def main() -> None:
     }
 
     receipts_dir = this_file.parent / "receipts"
-    receipts_dir.mkdir(parents=True, exist_ok=True)
     out_path = receipts_dir / "verify_stdlib_receipt.json"
+    assert receipt["all_passed"], "Tier-1 stdlib math verification failed!"
+    if args.check_only:
+        if not out_path.is_file():
+            sys.stderr.write(f"[FAIL] Missing committed receipt: {out_path}\n")
+            sys.exit(1)
+        committed = json.loads(out_path.read_text(encoding="utf-8"))
+        if committed != receipt:
+            sys.stderr.write("[FAIL] verify_stdlib_receipt.json drifted from recomputed receipt!\n")
+            sys.exit(1)
+        print(json.dumps(receipt, indent=2))
+        print("[PASS] --check verified exact parity with committed verify_stdlib_receipt.json (read-only).")
+        return
+
+    receipts_dir.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(receipt, indent=2))
-    assert receipt["all_passed"], "Tier-1 stdlib math verification failed!"
 
 
 if __name__ == "__main__":

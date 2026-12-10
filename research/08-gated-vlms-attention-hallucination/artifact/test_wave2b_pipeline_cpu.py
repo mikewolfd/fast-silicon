@@ -758,6 +758,83 @@ def test_6_10k_bootstrap_speed_n120() -> None:
     print(f"[PASS] test_6_10k_bootstrap_speed_n120: {len(PREREG_MODEL_SPECS)} models x 10,000 resamples on N=120 in {elapsed:.2f}s")
 
 
+def test_7_committed_bundle_strict_hash_and_tamper_resistance() -> None:
+    receipts_dir = ARTIFACT_DIR / "receipts"
+    bundle_path = receipts_dir / "wave2b_preregistration_frozen.json"
+    if not bundle_path.is_file():
+        print("[SKIP] test_7_committed_bundle_strict_hash_and_tamper_resistance (no committed bundle yet)")
+        return
+
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    assert bundle.get("schema_version") == "paper08_wave2b_preregistration_bundle_v2"
+
+    # 1. All 6 models pass direct strict_hash=True verification & evaluation from the untouched Commit A bundle
+    for mk in (
+        "U1_lightonocr2",
+        "U2_glm_ocr",
+        "U4_qwen3_vl_4b",
+        "U3_gemma4_e2b",
+        "G1_ovisocr3_x4v",
+        "G2_lightonocr3_4b",
+    ):
+        pages = [
+            json.loads(l)
+            for l in (receipts_dir / f"wave2b_pages_{mk}.jsonl").read_text(encoding="utf-8").splitlines()
+            if l.strip()
+        ]
+        blind_r = [r for r in pages if r.get("split") == "blind"]
+        blind_clean_r = [r for r in pages if r.get("split") == "blind_clean"]
+        rep = evaluate_wave2b_blind(
+            prereg=bundle,
+            model_key=mk,
+            blind_rows=blind_r,
+            blind_clean_rows=blind_clean_r,
+            n_boot=200,
+            strict_hash=True,
+        )
+        assert rep["firewall_assertions"]["preregistration_hash_verified"]
+        assert rep["firewall_assertions"]["blind_ids_hash_verified"]
+        assert "SCRC-PAC-DKW" in rep["models"]["base_neg_mwm"]["conformal_binary"]["scrc"]
+        cf_shifts = rep["paired_clean_to_real_counterfactual"]["all_pairs_shifts"]
+        assert "score" in cf_shifts and "canonical_score" in cf_shifts
+
+    # 2. Outer bundle tamper detection (even modifying manifest_view or any weight fails closed)
+    g1_pages = [
+        json.loads(l)
+        for l in (receipts_dir / "wave2b_pages_G1_ovisocr3_x4v.jsonl").read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+    g1_blind = [r for r in g1_pages if r.get("split") == "blind"]
+
+    tampered_outer = json.loads(json.dumps(bundle))
+    tampered_outer["models"]["G1_ovisocr3_x4v"]["manifest_view"] = "ctrl240"
+    try:
+        evaluate_wave2b_blind(prereg=tampered_outer, model_key="G1_ovisocr3_x4v", blind_rows=g1_blind, n_boot=50, strict_hash=True)
+        raise RuntimeError("FAILED to catch outer bundle tampering!")
+    except AssertionError:
+        pass
+
+    # 3. Inner model slice tamper detection (mutating any real parameter fails closed)
+    tampered_inner = json.loads(json.dumps(bundle["models"]["G1_ovisocr3_x4v"]))
+    tampered_inner["models"]["joint_mwm_plus_hvis"]["b"] += 1e-4
+    try:
+        evaluate_wave2b_blind(prereg=tampered_inner, blind_rows=g1_blind, n_boot=50, strict_hash=True)
+        raise RuntimeError("FAILED to catch inner slice tampering!")
+    except AssertionError:
+        pass
+
+    # 4. Inner model slice with invalid extra key fails closed
+    tampered_extra = json.loads(json.dumps(bundle["models"]["G1_ovisocr3_x4v"]))
+    tampered_extra["injected_field"] = 1
+    try:
+        evaluate_wave2b_blind(prereg=tampered_extra, blind_rows=g1_blind, n_boot=50, strict_hash=True)
+        raise RuntimeError("FAILED to catch injected extra key on inner slice!")
+    except AssertionError:
+        pass
+
+    print("[PASS] test_7_committed_bundle_strict_hash_and_tamper_resistance: 6/6 models strict_hash=True PASS + 3 tamper checks blocked")
+
+
 def main() -> None:
     test_1_manifest_builder_and_doc_group_isolation()
     test_2_delong_vectorized_bootstrap_and_se0_guard()
@@ -765,7 +842,8 @@ def main() -> None:
     test_4_bh_fdr_sign_consistency_taxonomy_and_canonical_labels()
     test_5_firewall_and_real_wave1b_end_to_end()
     test_6_10k_bootstrap_speed_n120()
-    print("\nALL 6 WAVE 2B ADVERSARIAL & E2E CPU SELF-TESTS PASSED!")
+    test_7_committed_bundle_strict_hash_and_tamper_resistance()
+    print("\nALL 7 WAVE 2B ADVERSARIAL, BUNDLE & E2E CPU SELF-TESTS PASSED!")
 
 
 if __name__ == "__main__":

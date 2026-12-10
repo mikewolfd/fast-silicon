@@ -1386,6 +1386,59 @@ def run_single_page(
     }
 
 
+def _collect_hardware_provenance() -> dict[str, Any]:
+    """Collect sanitized Apple Silicon / runtime provenance (zero hostnames or user paths)."""
+    import platform
+
+    def _sh(cmd: list[str]) -> str | None:
+        try:
+            return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).strip()
+        except Exception:
+            return None
+
+    ram_raw = _sh(["sysctl", "-n", "hw.memsize"])
+    ram_bytes = int(ram_raw) if ram_raw and ram_raw.isdigit() else None
+    ncpu_raw = _sh(["sysctl", "-n", "hw.ncpu"])
+    p_raw = _sh(["sysctl", "-n", "hw.perflevel0.physicalcpu"])
+    e_raw = _sh(["sysctl", "-n", "hw.perflevel1.physicalcpu"])
+
+    mlx_ver = None
+    gpu_arch = None
+    try:
+        import mlx
+        import mlx.core as mx
+
+        mlx_ver = getattr(mlx, "__version__", getattr(mx, "__version__", None))
+        dev_fn = getattr(mx, "device_info", None) or getattr(getattr(mx, "metal", None), "device_info", None)
+        if callable(dev_fn):
+            gpu_arch = str((dev_fn() or {}).get("architecture") or "") or None
+    except Exception:
+        pass
+
+    mlx_vlm_ver = None
+    try:
+        import mlx_vlm
+
+        mlx_vlm_ver = getattr(mlx_vlm, "__version__", None)
+    except Exception:
+        pass
+
+    return {
+        "chip": _sh(["sysctl", "-n", "machdep.cpu.brand_string"]),
+        "gpu_architecture": gpu_arch,
+        "cpu_cores_total": int(ncpu_raw) if ncpu_raw and ncpu_raw.isdigit() else None,
+        "perf_cores": int(p_raw) if p_raw and p_raw.isdigit() else None,
+        "eff_cores": int(e_raw) if e_raw and e_raw.isdigit() else 0,
+        "ram_gib": (ram_bytes // (1024**3)) if ram_bytes is not None else None,
+        "macos_version": _sh(["sw_vers", "-productVersion"]),
+        "macos_build": _sh(["sw_vers", "-buildVersion"]),
+        "arch": platform.machine(),
+        "python_version": platform.python_version(),
+        "mlx_version": mlx_ver,
+        "mlx_vlm_version": mlx_vlm_ver,
+    }
+
+
 def _load_vlm_with_mixed_quant_fallback(model_dir: Path) -> tuple[Any, Any, dict[str, Any]]:
     """Load an mlx-vlm checkpoint, falling back to exact per-tensor bitwidth inference for mixed-bit checkpoints."""
     import mlx.nn as nn
@@ -1707,6 +1760,7 @@ def main() -> None:
         "total_infer_s": round(sum(r["wall_s"] for r in run_pages), 3),
         "any_p_vis_overflow": any_overflow,
         "arch": arch_meta,
+        "hardware_provenance": _collect_hardware_provenance(),
         "lock_telemetry": lock_info,
         "parity_check": {
             "enabled": bool(args.parity_check),
