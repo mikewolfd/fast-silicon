@@ -62,9 +62,14 @@ _HIST11_METAL_HEADER = """
 #include <metal_stdlib>
 using namespace metal;
 
+// Bit-level IEEE-754 NaN test (safe under fast-math optimization flags).
+inline bool is_nan_bits(float x) {
+    return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
 // Order-preserving bijection from IEEE-754 float to uint32 matching MLX argpartition (NaN > +inf).
 inline uint float_to_ord32(float x) {
-    if (isnan(x)) return 0xFFFFFFFFu;
+    if (is_nan_bits(x)) return 0xFFFFFFFFu;
     uint fb = as_type<uint>(x);
     if (fb == 0x80000000u) fb = 0u;
     return (fb & 0x80000000u) ? (~fb) : (fb | 0x80000000u);
@@ -73,7 +78,7 @@ inline uint float_to_ord32(float x) {
 // Monotonic 11-bit bin (0..2047) with FP16 resolution (32 bins/octave in [-65504, +65504]).
 // Strictly preserves weak order: x < y => bin11(x) <= bin11(y) for all floats.
 inline uint float_to_bin11_fp16(float x) {
-    if (isnan(x)) return 2047u;
+    if (is_nan_bits(x)) return 2047u;
     if (x > 65504.0f) return 2047u;
     if (x < -65504.0f) return 0u;
     half hv = half(x);
@@ -131,10 +136,10 @@ def _build_hist11_fp16bin_topk_f32_kernel():
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass 1: coalesced float4 scan -> FP16-resolution 2048-bin histogram in SRAM.
+    // Pass 1: coalesced 4-byte-aligned packed_float4 scan -> FP16-resolution 2048-bin histogram in SRAM.
     const uint vec_lim = scan_lim & ~3u;
     for (uint base = tid * 4u; base < vec_lim; base += 1024u) {
-        float4 v4 = *(const device float4*)(row_sc + base);
+        float4 v4 = float4(*(const device packed_float4*)(row_sc + base));
         atomic_fetch_add_explicit(&tg_hist[float_to_bin11_fp16(v4.x)], 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(&tg_hist[float_to_bin11_fp16(v4.y)], 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(&tg_hist[float_to_bin11_fp16(v4.z)], 1u, memory_order_relaxed);
@@ -199,7 +204,7 @@ def _build_hist11_fp16bin_topk_f32_kernel():
 
     // Pass 2: emit strict winners (b > b_thresh) directly to out_row and stage boundary bin.
     for (uint base = tid * 4u; base < vec_lim; base += 1024u) {
-        float4 v4 = *(const device float4*)(row_sc + base);
+        float4 v4 = float4(*(const device packed_float4*)(row_sc + base));
         float vs[4] = {v4.x, v4.y, v4.z, v4.w};
         #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
@@ -391,15 +396,20 @@ def _argpartition_topk_fallback(
     k: int,
 ) -> mx.array:
     n = int(scores.shape[-1])
-    sc = scores
+    eff_comp = mx.clip(complete.astype(mx.int32), 0, n)
+    steps = mx.arange(n, dtype=mx.int32)
+    sc = mx.where(steps < eff_comp[..., None], scores.astype(mx.float32), -mx.inf)  # guard: allow-fp32
     if n < k:
         sc = mx.pad(
             sc,
             [(0, 0)] * (sc.ndim - 1) + [(0, k - n)],
             constant_values=-mx.inf,
         )
-    blocks = mx.argpartition(sc, kth=-k, axis=-1)[..., -k:]
-    return mx.where(blocks < complete[..., None], blocks.astype(mx.int32), -1)
+    blocks = mx.argpartition(sc, kth=-k, axis=-1)[..., -k:].astype(mx.int32)
+    blocks = mx.where(blocks < eff_comp[..., None], blocks, -1)
+    k_steps = mx.arange(k, dtype=mx.int32)
+    short_blocks = mx.where(k_steps < eff_comp[..., None], k_steps, -1)
+    return mx.where(eff_comp[..., None] <= k, short_blocks, blocks)
 
 
 def hist11_fp16bin_topk_f32_metal(

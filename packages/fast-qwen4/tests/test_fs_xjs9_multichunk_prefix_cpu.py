@@ -89,8 +89,8 @@ def test_multichunk_prefix_reuse_exact_parity_cpu(
                 f"Parity mismatch at doc {idx} for shared_len={shared_len}, gdn_mode={gdn_mode}"
             )
 
-        # Second batch on the now-warm tree attaches shared_qsa_snaps zero-copy across b_slots=2
-        # at the full multi-chunk shared_len and hits on every doc!
+        # Second batch on the now-warm tree hits the full multi-chunk shared_len on every doc
+        # (using monolithic 1-pass restore_slot at b_slots=2 for exact 0.0 ULP parity).
         extra_docs = [
             shared + _make_seq(tok.mapped_vocab_size, 24, mult=29 + j * 2, offset=13 + j)
             for j in range(4)
@@ -262,3 +262,223 @@ def test_multichunk_tight_budget_and_unique_tail_not_cached_cpu(
         assert r_tight.stats["prefix_publish_rejected"] == 1
         assert tight.prefix_tree.node_count == 0
         assert tight.prefix_tree.bytes_held == 0
+
+
+def test_multichunk_disk_backed_ram_publish_rollback_and_qsa_placement_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, toy_dir: Path  # noqa: F811
+) -> None:
+    """P1-2: disk-only evicted nodes must NOT suppress rollback tracking or drop `qsa_snaps` on RAM re-publish."""
+    tok = Qwen4Tokenizer(toy_dir)
+    model = _build_toy_model(
+        tmp_path,
+        tok,
+        layer_types=["linear_attention", "full_attention"],
+        seed=79,
+        with_ple=False,
+    )
+    shared_1024 = _make_seq(tok.mapped_vocab_size, 1024, mult=7, offset=3)
+
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=256, gdn_state_mode="fp32"
+    ) as engine:
+        disk_dir = tmp_path / "pfx_disk_p1_2"
+        sched = FastQwen4RollingEngine(
+            engine,
+            b_slots=2,
+            gdn_state_mode="fp32",
+            prefix_budget_bytes=64 << 20,
+            prefix_disk_dir=disk_dir,
+            prefix_disk_budget_bytes=64 << 20,
+            prefix_disk_min_tokens=1024,
+            prefix_disk_pin_sessions=True,
+            ple_cache_bytes=0,
+        )
+        ptree = sched.prefix_tree
+        assert ptree is not None and sched.prefix_disk_store is not None
+
+        # Populate a disk-only 4-chunk (1024-tok) segment WITHOUT snapshot so
+        # `ptree.match(..., needs_snapshot=False)` hits disk while `ptree.has_snapshot(k4)` is False
+        # and RAM `ptree._nodes` is empty!
+        k1 = chain_key(ROOT_KEY, shared_1024[:256])
+        k2 = chain_key(k1, shared_1024[256:512])
+        k3 = chain_key(k2, shared_1024[512:768])
+        k4 = chain_key(k3, shared_1024[768:1024])
+        assert sched.prefix_disk_store.put(
+            chain_key=k4,
+            parent_chain_key=ROOT_KEY,
+            first_chunk_key=k1,
+            start_depth=1,
+            end_depth=4,
+            chunk_tokens=256,
+            tokens=[
+                tuple(shared_1024[i : i + 256]) for i in (0, 256, 512, 768)
+            ],
+            chunks=[(), (), (), ()],
+            snapshot=None,
+            payload_bytes=0,
+        )
+        assert not ptree.has_snapshot(k4)
+        assert ptree.node_count == 0
+        # Confirm ptree.match(needs_snapshot=False) finds the disk-only entry!
+        assert ptree.match(shared_1024, limit=1024, needs_snapshot=False).keys == (
+            k1,
+            k2,
+            k3,
+            k4,
+        )
+
+        # Build a live slot state at position 1024 to call `_publish_ram_prefix_snapshot` directly.
+        cache = model.make_rolling_cache(1032, b_slots=1, gdn_state_mode="fp32")
+        import numpy as np
+
+        toks_np = np.asarray([shared_1024], dtype=np.int32)
+        for s0 in (0, 256, 512, 768):
+            out = model.forward_streams(
+                mx.array(toks_np[:, s0 : s0 + 256], dtype=mx.int32),
+                cache,
+                host_token_ids=toks_np[:, s0 : s0 + 256],
+                slot_ids=(0,),
+            )
+        mx.eval(out)
+        from fast_qwen4.rolling import _SlotState
+
+        slot = _SlotState(
+            slot_id=0,
+            doc_index=0,
+            phase="answer",
+            next_position=1024,
+            remaining_tokens=4,
+            stop_ids=frozenset(),
+            think_close_id=None,
+            helper=None,
+            matcher=None,
+            rng=np.random.default_rng(0),
+            last_streams=out[0, 255:256, :],
+        )
+
+        # (a) Force attach_snapshot to fail -> rollback_keys_on_fail MUST remove k1..k4 from RAM!
+        orig_attach = ptree.attach_snapshot
+
+        def _fail_attach(key_arg, snap_arg, **kw):
+            rb = kw.get("rollback_keys_on_fail", ())
+            if rb:
+                ptree.rollback_keys(rb)
+            return False
+
+        monkeypatch.setattr(ptree, "attach_snapshot", _fail_attach)
+        st = {"prefix_published": 0, "prefix_publish_rejected": 0}
+        assert (
+            sched._publish_ram_prefix_snapshot(
+                cache, slot, key=k4, toks=list(shared_1024), target_len=1024, stats=st
+            )
+            is False
+        )
+        assert st["prefix_publish_rejected"] == 1
+        assert ptree.node_count == 0, "Leaked RAM nodes on failed attach_snapshot with disk_store!"
+
+        # (b) Restore attach_snapshot -> publish succeeds and places qsa_snaps directly on RAM leaf `k4.chunk`!
+        monkeypatch.setattr(ptree, "attach_snapshot", orig_attach)
+        assert (
+            sched._publish_ram_prefix_snapshot(
+                cache, slot, key=k4, toks=list(shared_1024), target_len=1024, stats=st
+            )
+            is True
+        )
+        assert st["prefix_published"] == 1
+        assert k4 in ptree._nodes
+        assert isinstance(ptree._nodes[k4].chunk, dict)
+        assert "qsa" not in ptree._nodes[k4].snapshot
+
+
+def test_multichunk_shared_qsa_b8_attachment_no_deeper_and_extension_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, toy_dir: Path  # noqa: F811
+) -> None:
+    """P1-3: Exercise eff_b_slots>=8 multi-chunk shared_qsa_snaps, `no_deeper`, and `local_prefix_len` extension."""
+    from fast_qwen4 import rolling as rolling_mod
+    from fast_qwen4.qsa import BatchQSAKVCache
+
+    monkeypatch.setattr(rolling_mod, "host_phys_memory_gib", lambda: 48.0)
+
+    tok = Qwen4Tokenizer(toy_dir)
+    model = _build_toy_model(
+        tmp_path,
+        tok,
+        layer_types=["linear_attention", "full_attention"],
+        seed=83,
+        with_ple=False,
+    )
+    shared_512 = _make_seq(tok.mapped_vocab_size, 512, mult=5, offset=3)
+    ext_512 = _make_seq(tok.mapped_vocab_size, 512, mult=11, offset=9)
+    shared_1024 = shared_512 + ext_512
+
+    attached_lens: list[int] = []
+    orig_attach_shared = BatchQSAKVCache.attach_shared_prefix
+
+    def _spy_attach_shared(self, snapshot):
+        n = orig_attach_shared(self, snapshot)
+        attached_lens.append(int(n))
+        return n
+
+    monkeypatch.setattr(BatchQSAKVCache, "attach_shared_prefix", _spy_attach_shared)
+
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=256, gdn_state_mode="fp32"
+    ) as engine:
+        cold = FastQwen4RollingEngine(
+            engine, b_slots=8, gdn_state_mode="fp32", prefix_budget_bytes=0, ple_cache_bytes=0
+        )
+        warm = FastQwen4RollingEngine(
+            engine,
+            b_slots=8,
+            gdn_state_mode="fp32",
+            prefix_budget_bytes=64 << 20,
+            ple_cache_bytes=0,
+        )
+        assert warm.prefix_tree is not None
+
+        # 1. Seed 512-tok snapshot via 2 sightings
+        warm.generate_batch([shared_512 + [3, 4], shared_512 + [5, 6]], max_tokens=2, loop_abort=False)
+        assert warm.prefix_tree.snapshot_count == 1
+        assert attached_lens == []
+
+        # 2. Warm B=8 batch where ALL 8 docs share 512 AND docs 0..1 ALSO share 1024 (new deeper branch!):
+        #    -> attaches shared_qsa_snaps at 512 zero-copy across all 8 slots!
+        #    -> docs 0..1 trigger `_capture_prefix_snapshot(..., prefix_len=1024)` with `local_prefix_len = 512`
+        #       and publish a 1024-tok snapshot cleanly on top of the attached 512-tok shared prefix!
+        docs_b8 = [shared_1024 + [3, 4], shared_1024 + [5, 6]] + [
+            shared_512 + _make_seq(tok.mapped_vocab_size, 32, mult=17 + j * 2, offset=3 + j)
+            for j in range(6)
+        ]
+        r_b8 = warm.generate_batch(docs_b8, max_tokens=4, loop_abort=False)
+        assert attached_lens and all(x == 512 for x in attached_lens), f"Expected 512 shared attach, got {attached_lens}"
+        assert r_b8.stats["prefix_hits"] == 8
+        assert r_b8.stats["prefix_reused_tokens"] == 8 * 512
+        assert r_b8.stats["prefix_published"] == 1
+        assert warm.prefix_tree.snapshot_count == 2
+
+        # 3. Now `no_deeper` guard: another B=8 batch mixing docs_1024 (which match 1024!) and docs_512
+        #    MUST NOT downgrade to shared_qsa_len=512 — docs_1024 reuse full 1024 and docs_512 reuse 512!
+        attached_lens.clear()
+        mixed_b8 = [shared_1024 + [7, 8], shared_1024 + [9, 10]] + [
+            shared_512 + _make_seq(tok.mapped_vocab_size, 24, mult=29 + j * 2, offset=5 + j)
+            for j in range(6)
+        ]
+        r_mixed = warm.generate_batch(mixed_b8, max_tokens=4, loop_abort=False)
+        r_mixed_cold = cold.generate_batch(mixed_b8, max_tokens=4, loop_abort=False)
+        assert attached_lens == [], "no_deeper guard should skip shared_qsa_snaps when deeper matches exist"
+        assert r_mixed.stats["prefix_hits"] == 8
+        assert r_mixed.stats["prefix_reused_tokens"] == 2 * 1024 + 6 * 512
+        for i in range(8):
+            assert r_mixed.items[i].token_ids == r_mixed_cold.items[i].token_ids
+
+        # 4. Homogeneous B=8 batch where ALL 8 docs share 1024 -> attaches shared_qsa_snaps at full 1024!
+        attached_lens.clear()
+        all_1024_b8 = [
+            shared_1024 + _make_seq(tok.mapped_vocab_size, 20, mult=31 + j * 2, offset=7 + j)
+            for j in range(8)
+        ]
+        r_1024 = warm.generate_batch(all_1024_b8, max_tokens=4, loop_abort=False)
+        assert attached_lens and all(x == 1024 for x in attached_lens)
+        assert r_1024.stats["prefix_hits"] == 8
+        assert r_1024.stats["prefix_reused_tokens"] == 8 * 1024
+

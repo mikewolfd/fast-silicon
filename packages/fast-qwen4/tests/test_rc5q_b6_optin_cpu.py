@@ -91,6 +91,32 @@ def test_estimate_resident_weight_gib_offload_and_dedup_cpu(
     est = _estimate_resident_weight_gib(model)
     assert est is not None and math.isfinite(est) and est > 0.0
 
+    # Aliased mx.array objects must be deduplicated by id(obj) (never double-counted).
+    shared_buf = mx.zeros((1024, 1024), dtype=mx.float32)  # 4 MiB
+    model._alias_a = shared_buf
+    model._alias_b = shared_buf
+    est_aliased = _estimate_resident_weight_gib(model)
+    assert est_aliased is not None
+    expected_delta = float(shared_buf.nbytes) / float(1 << 30)
+    assert math.isclose(est_aliased - est, expected_delta, rel_tol=1e-6, abs_tol=1e-9)
+    del model._alias_a
+    del model._alias_b
+
+    # CPU-resident PLE byte buffers (ple_mmap=False: _resident & _resident_side) must be counted & deduped.
+    ple_blob_a = bytearray(2 << 20)  # 2 MiB
+    ple_blob_b = bytes(3 << 20)  # 3 MiB
+    model.ple_embeddings = {
+        0: SimpleNamespace(
+            _resident={"w0": ple_blob_a, "w0_dup": ple_blob_a},
+            _resident_side=[ple_blob_b, ple_blob_b],
+        )
+    }
+    est_ple = _estimate_resident_weight_gib(model)
+    assert est_ple is not None
+    expected_ple_delta = float(5 << 20) / float(1 << 30)
+    assert math.isclose(est_ple - est, expected_ple_delta, rel_tol=1e-6, abs_tol=1e-9)
+    model.ple_embeddings = {}
+
     # Offloaded models must fail closed to None (hard-capped at B=4 on 24 GB Macs).
     model._cold_expert_offload_ratio = 0.5
     assert _estimate_resident_weight_gib(model) is None
@@ -190,3 +216,38 @@ def test_rolling_and_engine_generate_batch_opt_in_b6_gate_cpu(
             FastQwen4RollingEngine(
                 eng, b_slots=6, prefix_budget_bytes=0, ple_cache_bytes=0
             )
+
+
+def test_legacy_1arg_max_b_slots_monkeypatch_compat_cpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, toy_dir: Path  # noqa: F811
+) -> None:
+    """P0-1 regression: legacy `monkeypatch.setattr(rolling, '_max_b_slots', lambda _gib: 16)` works on 24GB & 48GB."""
+    tok = Qwen4Tokenizer(toy_dir)
+    model = _build_toy_model(
+        tmp_path,
+        tok,
+        layer_types=["linear_attention", "full_attention"],
+        seed=43,
+        with_ple=False,
+    )
+    monkeypatch.setattr(rolling_mod, "_max_b_slots", lambda _gib: 16)
+    prompts = [[2, 3, 4, 5, 6] for _ in range(10)]
+
+    for host_gib in (24.0, 48.0):
+        monkeypatch.setattr(rolling_mod, "host_phys_memory_gib", lambda g=host_gib: g)
+        monkeypatch.setattr(engine_mod, "host_phys_memory_gib", lambda g=host_gib: g)
+        with FastQwen4Engine(
+            model=model, tokenizer=tok, prefill_chunk_size=128, gdn_state_mode="int8_ef4"
+        ) as eng:
+            sched = FastQwen4RollingEngine(
+                eng, b_slots=10, prefix_budget_bytes=0, ple_cache_bytes=0
+            )
+            assert sched.b_slots == 10
+            res = eng.generate_batch(
+                prompts,
+                max_tokens=2,
+                batch_size=10,
+                use_chat_template=False,
+                loop_abort=False,
+            )
+            assert res.stats["effective_b_slots"] == 10

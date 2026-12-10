@@ -1397,6 +1397,7 @@ constant constexpr ulong MASK48 = 0x0000FFFFFFFFFFFFULL;
     const uint start_idx = uint(slice_cfg[0]);
     const uint out_len = uint(slice_cfg[1]);
     const uint t0 = qt_blk * Q_TILE;
+    if (t0 >= T) return;
     const uint tmax = min(Q_TILE, T - t0);
 
     const uint b0 = tg_id * (TG_X * K_TILE) + tid;
@@ -2228,8 +2229,12 @@ class QSAIndexer32BCache:
         from .topk_metal import hist11_fp16bin_topk_f32_metal
 
         comp = complete_b_t[None, :] if complete_b_t.ndim == 1 else complete_b_t
-        if slot_ids is None and self.b_slots == 1:
+        if slot_ids is None and self.b_slots == 1 and out_len is None:
             scores = self.score_blocks(iq_4d, comp[0])
+        elif slot_ids is None and self.b_slots == 1 and self.mode == "composed_jensen_32b":
+            scores = self.score_blocks(iq_4d, comp[0])
+            if out_len is not None and int(scores.shape[-1]) > int(out_len):
+                scores = scores[..., : int(out_len)]
         else:
             scores = self.score_slots(iq_4d, comp, slot_ids=slot_ids, out_len=out_len)
         return hist11_fp16bin_topk_f32_metal(scores, comp, k=block_topk)

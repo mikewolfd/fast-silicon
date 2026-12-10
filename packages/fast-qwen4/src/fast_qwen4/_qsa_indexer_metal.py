@@ -296,7 +296,7 @@ def fused_qsa_indexer_score_and_mask_metal(
         raise ValueError(
             f"Expected complete shape {(b_sz, t_sz)}, got {complete.shape}"
         )
-    if t_sz == 0 or n_sz == 0:
+    if b_sz == 0 or t_sz == 0 or n_sz == 0:
         return mx.full((b_sz, t_sz, n_sz), -mx.inf, dtype=mx.float32)  # guard: allow-fp32
 
     eligible = (

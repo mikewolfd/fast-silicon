@@ -2418,7 +2418,7 @@ class FastQwen4Engine:
             GenerationBatchResult,
             _default_b_slots,
             _estimate_resident_weight_gib,
-            _max_b_slots,
+            _resolve_max_b_slots,
         )
 
         if mode is not None and str(mode).strip().lower() not in ("auto", "gpu"):
@@ -2507,7 +2507,7 @@ class FastQwen4Engine:
                 if resident_weight_gib is None
                 else resident_weight_gib
             )
-            max_slots = _max_b_slots(
+            max_slots = _resolve_max_b_slots(
                 host_gib, resident_weight_gib=eff_weight_gib
             )
             req_slots = _default_b_slots(host_gib) if batch_size is None else int(batch_size)

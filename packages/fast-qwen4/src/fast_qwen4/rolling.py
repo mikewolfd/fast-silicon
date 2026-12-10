@@ -161,18 +161,45 @@ def _estimate_resident_weight_gib(model: Any) -> float | None:
                     grp_params = getattr(grp, "parameters", None)
                     if callable(grp_params):
                         _visit(grp_params())
-            child_dict = getattr(child, "__dict__", None)
-            if isinstance(child_dict, dict):
-                for attr_name, attr_val in child_dict.items():
-                    if attr_name.startswith("_") and attr_name != "_packed":
-                        if isinstance(attr_val, mx.array):
-                            _visit(attr_val)
-                        elif isinstance(attr_val, (list, tuple)) and any(
-                            isinstance(x, mx.array) for x in attr_val
-                        ):
-                            _visit(attr_val)
+            for mapping in (
+                child if isinstance(child, Mapping) else None,
+                getattr(child, "__dict__", None),
+            ):
+                if isinstance(mapping, Mapping):
+                    for attr_name, attr_val in mapping.items():
+                        if isinstance(attr_name, str) and attr_name.startswith("_") and attr_name != "_packed":
+                            if isinstance(attr_val, mx.array):
+                                _visit(attr_val)
+                            elif isinstance(attr_val, (list, tuple)) and any(
+                                isinstance(x, mx.array) for x in attr_val
+                            ):
+                                _visit(attr_val)
 
         apply_fn(_visit_module)
+
+    def _visit_buf(buf: Any) -> None:
+        nonlocal total_bytes
+        if buf is None:
+            return
+        if isinstance(buf, (bytes, bytearray)):
+            oid = id(buf)
+            if oid not in seen:
+                seen.add(oid)
+                total_bytes += len(buf)
+            return
+        if isinstance(buf, (memoryview, mx.array, np.ndarray)):
+            oid = id(buf)
+            if oid not in seen:
+                seen.add(oid)
+                total_bytes += int(buf.nbytes)
+            return
+        if isinstance(buf, Mapping):
+            for val in buf.values():
+                _visit_buf(val)
+            return
+        if isinstance(buf, (list, tuple)):
+            for item in buf:
+                _visit_buf(item)
 
     ple_tables = getattr(model, "ple_embeddings", None)
     if isinstance(ple_tables, Mapping):
@@ -182,6 +209,9 @@ def _estimate_resident_weight_gib(model: Any) -> float | None:
                 for attr_val in tbl_dict.values():
                     if isinstance(attr_val, mx.array):
                         _visit(attr_val)
+            # Count CPU-resident PLE byte buffers when loaded with ple_mmap=False (`fs-rc5q`).
+            _visit_buf(getattr(tbl, "_resident", None))
+            _visit_buf(getattr(tbl, "_resident_side", None))
 
     if total_bytes <= 0:
         return None
@@ -204,6 +234,20 @@ def _max_b_slots(
         if math.isfinite(w_gib) and 0.0 < w_gib <= _COMPACT_24G_MAX_WEIGHT_GIB:
             return 6
     return 4
+
+
+def _resolve_max_b_slots(
+    host_gib: float,
+    *,
+    resident_weight_gib: float | None = None,
+) -> int:
+    """Invoke `_max_b_slots` while staying compatible with legacy 1-arg test monkeypatches."""
+    if resident_weight_gib is not None and host_gib < 36.0:
+        try:
+            return int(_max_b_slots(host_gib, resident_weight_gib=resident_weight_gib))
+        except TypeError:
+            return int(_max_b_slots(host_gib))
+    return int(_max_b_slots(host_gib))
 
 
 def _make_doc_rng(seed: int | None, doc_index: int) -> np.random.Generator:
@@ -404,7 +448,7 @@ class FastQwen4RollingEngine:
                 if resident_weight_gib is None
                 else resident_weight_gib
             )
-            max_allowed = _max_b_slots(
+            max_allowed = _resolve_max_b_slots(
                 host_gib, resident_weight_gib=eff_weight_gib
             )
             if eff_b_slots > max_allowed:
@@ -880,12 +924,42 @@ class FastQwen4RollingEngine:
         mx.eval(*all_arrs)  # guard: allow-eval
 
         n_chunks = target_len // _PREFIX_CHUNK
-        pre_exist = ptree.match(toks, limit=target_len, needs_snapshot=False)
-        existing_keys = set(pre_exist.keys)
-        leaf_exists_without_qsa = (
-            len(pre_exist.chunks) == n_chunks
-            and not isinstance(pre_exist.chunks[-1], dict)
-        )
+        # Inspect ONLY RAM-resident nodes (`ptree._nodes`) so disk-evicted entries
+        # never suppress rollback tracking or mis-classify `leaf_exists_without_qsa`.
+        ram_nodes = getattr(ptree, "_nodes", None)
+        ram_lock = getattr(ptree, "_lock", None)
+        existing_keys: set[str] = set()
+        leaf_exists_without_qsa = False
+        if isinstance(ram_nodes, dict):
+            def _inspect_ram_chain() -> tuple[set[str], bool]:
+                found: set[str] = set()
+                cur_k = ROOT_KEY
+                leaf_empty = False
+                for d_idx in range(1, n_chunks + 1):
+                    c_tup = tuple(
+                        int(t)
+                        for t in toks[(d_idx - 1) * _PREFIX_CHUNK : d_idx * _PREFIX_CHUNK]
+                    )
+                    cur_k = chain_key(cur_k, c_tup)
+                    nd = ram_nodes.get(cur_k)
+                    if nd is not None and nd.tokens == c_tup:
+                        found.add(cur_k)
+                        if d_idx == n_chunks and not isinstance(nd.chunk, dict):
+                            leaf_empty = True
+                return found, leaf_empty
+
+            if ram_lock is not None:
+                with ram_lock:
+                    existing_keys, leaf_exists_without_qsa = _inspect_ram_chain()
+            else:
+                existing_keys, leaf_exists_without_qsa = _inspect_ram_chain()
+        else:
+            pre_exist = ptree.match(toks, limit=target_len, needs_snapshot=False)
+            existing_keys = set(pre_exist.keys)
+            leaf_exists_without_qsa = (
+                len(pre_exist.chunks) == n_chunks
+                and not isinstance(pre_exist.chunks[-1], dict)
+            )
 
         inserted_keys: list[str] = []
         parent_k: str | None = None

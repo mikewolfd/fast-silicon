@@ -101,14 +101,37 @@ def test_hist11_topk_cpu_fallback_parity_and_edge_cases_cpu() -> None:
                 kth = float(np.partition(sc_np[b, t, :c], -8)[-8])
                 assert float(np.min(sc_np[b, t, valid])) >= kth
 
-    # N < k pads with -1
-    short = hist11_fp16bin_topk_f32_metal(mx.ones((3, 5), dtype=mx.float32), k=8)
-    mx.eval(short)
-    assert short.shape == (3, 8)
-    short_np = np.array(short)
-    for r in range(3):
-        assert set(short_np[r][short_np[r] >= 0].tolist()) == {0, 1, 2, 3, 4}
-        assert int(np.sum(short_np[r] < 0)) == 3
+    # N < k with complete > N must clamp to N and never return OOB indices >= N
+    short_oob = hist11_fp16bin_topk_f32_metal(
+        mx.ones((3, 5), dtype=mx.float32),
+        mx.array([10, 5, 3], dtype=mx.int32),
+        k=8,
+    )
+    mx.eval(short_oob)
+    assert short_oob.shape == (3, 8)
+    s_np = np.array(short_oob)
+    assert set(s_np[0][s_np[0] >= 0].tolist()) == {0, 1, 2, 3, 4} and int(np.sum(s_np[0] < 0)) == 3
+    assert set(s_np[1][s_np[1] >= 0].tolist()) == {0, 1, 2, 3, 4} and int(np.sum(s_np[1] < 0)) == 3
+    assert set(s_np[2][s_np[2] >= 0].tolist()) == {0, 1, 2} and int(np.sum(s_np[2] < 0)) == 5
+
+    # Unmasked huge scores beyond complete, all -inf valid rows with complete <= k, and negative complete
+    adv_sc = np.full((3, 12), 1000.0, dtype=np.float32)
+    adv_sc[0, :6] = np.asarray([1.0, 5.0, 2.0, 6.0, 3.0, 4.0], dtype=np.float32)
+    adv_sc[1, :3] = -np.inf  # valid entries all -inf with complete=3 <= k=4
+    adv_comp = np.asarray([6, 3, -5], dtype=np.int32)
+    adv_got = hist11_fp16bin_topk_f32_metal(
+        mx.array(adv_sc, dtype=mx.float32),
+        mx.array(adv_comp, dtype=mx.int32),
+        k=4,
+    )
+    mx.eval(adv_got)
+    ag = np.array(adv_got)
+    # Row 0: columns 6..11 (value 1000.0) must be masked out -> exact top-4 from [0..5] is {1, 3, 4, 5}
+    assert set(ag[0].tolist()) == {1, 3, 4, 5}
+    # Row 1: complete=3 <= k=4 with all -inf valid scores -> exact [0, 1, 2, -1]
+    assert ag[1].tolist() == [0, 1, 2, -1]
+    # Row 2: negative complete -> all -1
+    assert ag[2].tolist() == [-1, -1, -1, -1]
 
     # Empty leading dim
     empty = hist11_fp16bin_topk_f32_metal(mx.zeros((0, 16), dtype=mx.float32), k=4)
@@ -156,3 +179,10 @@ def test_qsa_indexer_32b_select_blocks_prefill_cpu() -> None:
                 float(np.sum(sc_np[t, rv], dtype=np.float64)),
                 atol=1e-6,
             )
+
+    # P2-3: verify out_len is honored on b_slots == 1 when slot_ids is None
+    got_trim = cache.select_blocks_prefill(iq, comp, block_topk=16, out_len=24)
+    mx.eval(got_trim)
+    gt_np = np.array(got_trim[0], dtype=np.int32)
+    assert gt_np.shape == (8, 16)
+    assert int(np.max(gt_np)) < 24
