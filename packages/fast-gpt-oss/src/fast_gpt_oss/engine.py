@@ -509,6 +509,60 @@ class FastGptOssEngine:
             del c, lg
             mx.clear_cache()
 
+    def _maybe_reclaim_wave_memory(
+        self,
+        *,
+        batch_w: int,
+        prompt_tokens: int = 0,
+        max_tokens: int = 0,
+        mx_mod: Any | None = None,
+    ) -> bool:
+        """Decouple fast `mx.clear_cache()` from stop-the-world `gc.collect()` on small `B=1` waves."""
+        mx = mx_mod
+        if mx is None:
+            import mlx.core as mx  # noqa: PLC0415
+
+        gate_enabled = bool(getattr(self, "_gate_b1_wave_gc", True))
+        cache_bytes = 0
+        get_cm = getattr(mx, "get_cache_memory", None)
+        if callable(get_cm):
+            try:
+                cache_bytes = int(get_cm())
+            except Exception:
+                cache_bytes = 0
+        metal_watermark = 256 << 20
+        gc_watermark = int(getattr(self, "_b1_gc_watermark_bytes", 1 << 30))
+        if not gate_enabled:
+            gc.collect()
+            self._b1_gc_skip_count = 0
+            if callable(getattr(mx, "clear_cache", None)):
+                mx.clear_cache()
+            return True
+
+        large_wave = int(batch_w) > 1 or int(prompt_tokens) >= 4096 or int(max_tokens) >= 2048
+        severe_gc_pressure = cache_bytes > gc_watermark
+        period = int(getattr(self, "_b1_gc_period", 64))
+        periodic_due = False
+        if not large_wave and not severe_gc_pressure and period > 0:
+            skip_cnt = int(getattr(self, "_b1_gc_skip_count", 0)) + 1
+            if skip_cnt >= period:
+                periodic_due = True
+                self._b1_gc_skip_count = 0
+            else:
+                self._b1_gc_skip_count = skip_cnt
+
+        did_gc = False
+        if large_wave or severe_gc_pressure or periodic_due:
+            gc.collect()
+            self._b1_gc_skip_count = 0
+            did_gc = True
+
+        did_clear = False
+        if (did_gc or cache_bytes > metal_watermark) and callable(getattr(mx, "clear_cache", None)):
+            mx.clear_cache()
+            did_clear = True
+        return did_gc or did_clear
+
     def _get_grammar(
         self,
         json_schema: str | dict[str, Any] | Any | None,
@@ -2495,8 +2549,12 @@ class FastGptOssEngine:
             del b1_cache
         else:
             del bc
-        gc.collect()
-        mx.clear_cache()
+        self._maybe_reclaim_wave_memory(
+            batch_w=b_sz,
+            prompt_tokens=sum(len(ids) for ids in prompt_ids_wave),
+            max_tokens=int(max_tokens),
+            mx_mod=mx,
+        )
         return {
             "out_ids": out_ids,
             "ana_ids": ana_ids,

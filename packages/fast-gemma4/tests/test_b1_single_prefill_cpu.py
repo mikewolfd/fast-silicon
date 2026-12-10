@@ -396,13 +396,17 @@ def test_b1_aligned_lcp_with_prefix_disk_store_reload_and_close_flush(
 def test_b1_wave_gc_and_clear_cache_gating_respects_memory_pressure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify steady-state `B=1` skips synchronous `gc.collect()`/`mx.clear_cache()`, while
-    `B>1`, long prompts (`>=4096`), large `cap_full` (`>=2048`), and high MLX cache pressure reclaim immediately.
+    """Verify steady-state `B=1` decouples fast `mx.clear_cache()` from stop-the-world `gc.collect()`:
+    - Low pressure (`<= 256 MiB`): 0 GC, 0 `clear_cache`
+    - Moderate Metal cache (`> 256 MiB` normal / `> 128 MiB` low-RAM, below GC watermark): `mx.clear_cache()` ONLY, 0 GC
+    - High GC watermark (`> min(10% host RAM, 2 GiB)`), periodic cadence, long prompts (`>=4096`), `B>1`,
+      or legacy `_gate_b1_wave_gc=False`: triggers `gc.collect()` + `mx.clear_cache()`.
     """
     _patch_b1_and_rolling_decoders(monkeypatch)
     gc_calls = 0
     clear_calls = 0
     fake_cache_bytes = [32 << 20]  # 32 MiB (low pressure)
+    fake_active_bytes = [512 << 20]
 
     def _fake_gc() -> int:
         nonlocal gc_calls
@@ -416,12 +420,14 @@ def test_b1_wave_gc_and_clear_cache_gating_respects_memory_pressure(
     monkeypatch.setattr(gc, "collect", _fake_gc)
     monkeypatch.setattr(mx, "clear_cache", _fake_clear)
     monkeypatch.setattr(mx, "get_cache_memory", lambda: fake_cache_bytes[0])
+    monkeypatch.setattr(mx, "get_active_memory", lambda: fake_active_bytes[0])
 
     prompts = {
         "short": list(range(10, 10 + 300)),
         "long": list(range(10, 10 + 4200)),
     }
     eng, _ = _make_stub_engine(prompt_map=prompts, chunk_tokens=128, is_low_ram=False)
+    eng._host_ram_gib = 48.0
 
     # 1. Steady-state B=1 low pressure (speculative path AND rolling path): 0 GC, 0 clear_cache!
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
@@ -429,32 +435,56 @@ def test_b1_wave_gc_and_clear_cache_gating_respects_memory_pressure(
     assert gc_calls == 0
     assert clear_calls == 0
 
-    # 2. High MLX cache pressure (> 256 MiB) -> triggers both gc.collect & mx.clear_cache on B=1!
+    # 2. Steady-state MLX cache at 256-300 MiB (<= 384 MiB) -> MLX self-bounds, 0 GC, 0 full-pool clear!
     fake_cache_bytes[0] = 300 << 20
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
-    assert gc_calls == 1
+    assert gc_calls == 0
+    assert clear_calls == 0
+
+    # 3. Elevated MLX cache (> 384 MiB, <= 2 GiB GC watermark) -> fast mx.clear_cache() ONLY, ZERO gc.collect()!
+    fake_cache_bytes[0] = 420 << 20
+    eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
+    assert gc_calls == 0
     assert clear_calls == 1
 
-    # 3. Low-RAM host watermark (128 MiB): 150 MiB triggers reclaim!
+    # 4. Low-RAM host Metal watermark (192 MiB): 220 MiB triggers mx.clear_cache() ONLY, ZERO gc.collect()!
     eng._is_low_ram = True
-    fake_cache_bytes[0] = 150 << 20
+    eng._host_ram_gib = 16.0
+    fake_cache_bytes[0] = 220 << 20
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
-    assert gc_calls == 2
+    assert gc_calls == 0
     assert clear_calls == 2
 
-    # 4. Long prompt (>= 4096 tokens) on B=1 low cache pressure -> triggers reclaim!
-    eng._is_low_ram = False
-    fake_cache_bytes[0] = 32 << 20
-    eng.generate_batch(["long"], max_tokens=16, temperature=0.0)
-    assert gc_calls == 3
+    # 5. Severe GC cache pressure (> min(10% host RAM, 1 GiB) on low-RAM = 1 GiB) -> triggers BOTH!
+    fake_cache_bytes[0] = (1 << 30) + (64 << 20)
+    eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
+    assert gc_calls == 1
     assert clear_calls == 3
 
-    # 5. B > 1 -> always triggers GC!
+    # 6. Long prompt (>= 4096 tokens) on B=1 low cache pressure -> triggers BOTH!
+    eng._is_low_ram = False
+    eng._host_ram_gib = 48.0
+    fake_cache_bytes[0] = 32 << 20
+    eng.generate_batch(["long"], max_tokens=16, temperature=0.0)
+    assert gc_calls == 2
+    assert clear_calls == 4
+
+    # 7. B > 1 -> always triggers GC!
     eng.generate_batch(["short", "short"], max_tokens=16, temperature=0.0, speculative=False)
+    assert gc_calls == 3
+
+    # 8. Periodic B=1 GC cadence reclaims cycles every `_b1_gc_period` steady-state waves
+    eng._b1_gc_period = 3
+    eng._b1_gc_skip_count = 0
+    eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
+    eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
+    assert gc_calls == 3
+    eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
     assert gc_calls == 4
 
-    # 6. Legacy toggle `_gate_b1_wave_gc=False` restores per-turn B=1 GC + clear_cache for ABBA
+    # 9. Legacy toggle `_gate_b1_wave_gc=False` restores per-turn B=1 GC + clear_cache for ABBA
     eng._gate_b1_wave_gc = False
+    before_clear = clear_calls
     eng.generate_batch(["short"], max_tokens=16, temperature=0.0)
     assert gc_calls == 5
-    assert clear_calls == 4
+    assert clear_calls == before_clear + 1
