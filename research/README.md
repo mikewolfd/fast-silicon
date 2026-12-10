@@ -5,7 +5,7 @@ Self-contained manuscripts, formal proofs, zero-dependency verification artifact
 **Author:** Michael Deeb (TealWolf Consulting LLC, Washington, DC · `Michael.deeb@tealwolf.consulting` · [GitHub](https://github.com/mikewolfd) · [LinkedIn](https://www.linkedin.com/in/michael-deeb))  
 **AI Research Assistance:** Gemini Neon xHigh and Fable 5.2 Max (see each paper's *Acknowledgments and AI-Assistance Disclosure* section for full attribution and verification scope).  
 **Cross-Paper & Production Synthesis:**
-- [MATH_SYNTHESIS.md](MATH_SYNTHESIS.md) — Executive theorem-to-code ledger mapping Papers 1–6 and 12 mathematical pillars onto `fast-silicon` production kernels, hardware-verified `KILL` boundaries, `B > 8` batching traps, and open conjectures.
+- [MATH_SYNTHESIS.md](MATH_SYNTHESIS.md) — Executive theorem-to-code ledger mapping Papers 1–7 and 12 mathematical pillars onto `fast-silicon` production kernels, hardware-verified `KILL` boundaries, `B > 8` batching traps, and open conjectures.
 - [ARCHITECTURE_MATH.md](ARCHITECTURE_MATH.md) — Step-by-step equation-by-equation mathematical breakdown of all 6 core production architecture families (`fast-qwen4`, `fast-qwen3`, `fast-gemma4`, `fast-ocr`, Embeddings / `.vpack v3`, and `fast-decision-models`), with exact `file:line` citations, proofs, conditional scaling laws, and known breakpoints.
 
 ---
@@ -20,6 +20,7 @@ Self-contained manuscripts, formal proofs, zero-dependency verification artifact
 | **4** | **Where Optimal Lattices Break:** Exact $L^p$ Phase Transitions in $D_4$ and $E_8$, $BW_{16}$ Facet Isotropy, and Breaking Zador's Bound Beyond $BW_{32}$ | *IEEE Trans. Info. Theory* / *Discrete & Computational Geometry* | [`04-where-optimal-lattices-break/`](04-where-optimal-lattices-break/) — **Ready** (`main.pdf`, 34 pp., dual blind referee `COMPLETE`, ~10–19 s 7-check `python3 -S -B` zero-float core + `--cert80` 80-dps zero-MC Leech $(0, 59.0]$ & Case A $p\to\infty$, Gold-$x^3$ $L_5$ strict 527D local minimality `+17.60σ` & 32D $BW_{32}/L_5$ certificates) |
 | **5** | **Crystallization Beyond $E_8$:** Unconditional Periodic Local Optimality of $BW_{16}$ and $\Lambda_{24}$ and the Complete All-$p$ $L^p$ Phase Diagram | *IEEE Trans. Info. Theory* / *Discrete & Computational Geometry* | [`05-crystallization-beyond-e8/`](05-crystallization-beyond-e8/) — **Ready** (`main.pdf`, 22 pp., blind referee `COMPLETE` [0 CRITICAL / 0 MAJOR / 0 MINOR], ~1.8 s `python3 -S -B` zero-float core / ~43 s full 50-dps + hardware `FE_UPWARD` C suite, unconditional 16D $BW_{16}$ + zero-MC 24D $\Lambda_{24}$ periodic crystallization, exact 23-deep-hole $\theta_6^{(\infty)}(\Lambda_{24}) > 1/12$, and $p_*(BW_{16}) = 81.50 \pm 0.15$) |
 | **6** | **The Barnes–Wall Quantizer Tower Beyond Dimension 32:** All-$m$ Strain Rigidity, Zero-Monte-Carlo Bounds from the Norm Spectrum, Bent-Strain Escape, and the 64D Zador–Poisson Floor | *IEEE Trans. Info. Theory* / *Discrete & Computational Geometry* | [`06-barnes-wall-tower-and-64d-zador-wall/`](06-barnes-wall-tower-and-64d-zador-wall/) — **Ready** (`main.pdf`, 26 pp., dual blind referee `COMPLETE` + `FMP-4` Theorem 7, ~12–20 s 6/6 AST-audited `python3 -S -B` zero-float core / ~103 s full Tier-2 suite: all-$m$ $BW_{2^m}$ irreducibility, 192-bit $BW_{64}$ & 115-dps $BW_{128}$ bounds, Preparata $\mathbb{Z}_4$/BLW dichotomy, $BW_{64}$ `-19.29σ` local max + `BW_hybrid_sym` `-9.08σ` escape, $L_D$ 88k local convexity, 64D Zador–Poisson wall, and 85-dps sub-Poisson $\mathrm{Ne}_{64}$/$N_{64}^{(2)}$ bounds) |
+| **7** | **Bit-Depth Beats Cardinality:** Spectral and Spherical Limits of Multi-Vector MaxSim Compression and Exact Pruning | *ICML / NeurIPS / SIGIR* | [`07-bit-depth-beats-cardinality/`](07-bit-depth-beats-cardinality/) — **Ready** (`main.pdf`, 21 pp., 3-cycle Adversarial Blind Referee `ACCEPT` [0 P0 / 0 P1 / 0 P2], 4 Okabe-Ito receipt-driven vector figures, ~0.2 s 8/8 zero-float `python3 -S -B` core / ~15–30 s SymPy + 50-dps + $10^6$-pair suite: Fact 0 + Thms. 1–11, 4 encoders × 58 cells [`.vpack v3 e8_2b` `-0.34..+0.16 pp` @ `7.1–7.9×` vs `p16` coresets `-8.5..-16.4 pp` & cone-normalized `MUVERA` `-16.4..-20.6 pp`], `37.07°` Shannon 1-bit deterministic wall, and 58-pair / 696-subprocess M4 Pro NEON `v3` + probabilistic `RaBitQ`/`SiftMax` ABBA [`2.76–5.35×` @ `emp R@10 = 1.000`]) |
 
 ---
 
@@ -78,4 +79,19 @@ Run the full Tier-2 verification suite (adding 50-dps Ordentlich–Liu benchmark
 
 ```bash
 python3 research/06-barnes-wall-tower-and-64d-zador-wall/artifact/verify_all.py
+```
+
+## One-Command Replay (Paper 7 — Multi-Vector MaxSim Spectral & Spherical Limits)
+
+Verify all **8 AST-audited zero-dependency, zero-float Class A proofs** (Fact 0 support-function equivalence, $S^4$/$S^1$ cross-polytope & $16\times 16$ Hadamard SVD Spectral–Popoviciu lower bounds, snapped-vertex zero-overshoot radial parity, 75-digit Shannon 1-bit angular floor $\phi_{1\mathrm{b}} = 37.0714\ldots^\circ$, and $Q=4$ survival $0.6^{1/4}$) in ~0.2 seconds:
+
+```bash
+python3 -S -B research/07-bit-depth-beats-cardinality/artifact/verify_stdlib.py
+```
+
+Run the Tier-2 SymPy, 50-dps `mpmath.iv`, $10^6$-pair zero-false-prune, and synthetic 555-cluster radial-parity verifier (zero external data needed; pass `--e2-dir <path>` to include FISTA-1000) plus strict LaTeX/BibTeX/leak lint:
+
+```bash
+python3 research/07-bit-depth-beats-cardinality/artifact/verify_all.py --no-write
+python3 research/07-bit-depth-beats-cardinality/lint_latex.py --strict research/07-bit-depth-beats-cardinality/main.tex research/07-bit-depth-beats-cardinality/references.bib
 ```
