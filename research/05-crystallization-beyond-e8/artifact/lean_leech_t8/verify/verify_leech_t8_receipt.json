@@ -1,0 +1,4353 @@
+{
+  "ticket": "fs-55ym",
+  "part": "Part B (Track 4 \u2014 Leech-T8-Lean-Prover)",
+  "title": "Paper #5 Leech Lambda_24 T_8 Pure-Kernel Lean 4.36 Formalization & Exterior Canary",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "modules": [
+    "LeechT8Core",
+    "LeechT8BurnsideData",
+    "LeechT8InnerBallData",
+    "LeechT8Defs",
+    "LeechT8CertKernel",
+    "LeechT8Proofs",
+    "LeechT8CertCanary"
+  ],
+  "spec_module": "LeechT8Spec",
+  "public_theorem_count": 80,
+  "spec_theorem_count": 7,
+  "layer0_spec_bridge": {
+    "audit_spec_stdout": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "kernel_sameType_check": {
+      "rc": 0,
+      "wall_s": 1.57,
+      "max_rss_gib": 2.086,
+      "polled_max_rss_gib": 1.888,
+      "peak_fp_mib": 328.95,
+      "proc_swaps": 0,
+      "swap_before_mib": 27396.5,
+      "swap_after_mib": 27396.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "matched_theorems": [
+      "leech_t8_phase8_collapse",
+      "leech_t8_voronoi_directional_caps",
+      "leech_t8_burnside_checksum",
+      "leech_t8_inner_ball_301_orbits",
+      "leech_t8_zero_mc_3box_dominance",
+      "leech_t8_r4_half_shell_exact",
+      "leech_t8_orbit_cert_sound"
+    ]
+  },
+  "layer1_static_audit": {
+    "LeechT8Core": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "LeechT8BurnsideData": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "LeechT8InnerBallData": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "LeechT8Defs": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "LeechT8CertKernel": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "LeechT8Proofs": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "LeechT8CertCanary": "AUDIT PASSED (0 errors, 0 warning(s))"
+  },
+  "layer1_axioms": {
+    "checked": 80,
+    "all_standard": true,
+    "metrics": {
+      "rc": 0,
+      "wall_s": 1.57,
+      "max_rss_gib": 2.08,
+      "polled_max_rss_gib": 2.039,
+      "peak_fp_mib": 328.18,
+      "proc_swaps": 0,
+      "swap_before_mib": 26411.81,
+      "swap_after_mib": 26411.81,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "axioms": {
+      "LeechT8.Vec24I.get_ofFn": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.Vec24I.eq_of_beq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.extractLow12_lt": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.isInGolay24_sound": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.golayBasis_weight_mod4": [],
+      "LeechT8.golayBasis_pairwise_even": [],
+      "LeechT8.golay_all_ones_bits": [],
+      "LeechT8.golay_all_ones": [],
+      "LeechT8.golay_weight_dvd_4": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.golay_self_dual": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.golay_complement": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.isInLeechInt_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.leechOctads_len": [],
+      "LeechT8.leechOctads_sorted": [],
+      "LeechT8.leechOctads_all_valid": [],
+      "LeechT8.r4Half_cardinality": [],
+      "LeechT8.leechT8_ball_orbit_count": [],
+      "LeechT8.leechT8_ext_orbit_count": [],
+      "LeechT8.leechT8_total_orbit_count": [],
+      "LeechT8.leechT8_all_orbits_dvd_co0": [],
+      "LeechT8.leechT8_burnside_checksum_nat": [],
+      "LeechT8.leechT8InnerBallOrbits_len": [],
+      "LeechT8.leechT8InnerBallOrbits_all_ok": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.normSq24R_nonneg": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.sqrt8_sq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.sqrt8_pos": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.inner24R_unimVec": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.inner24R_unimVec_t8Point": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.t8Point_normSq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.InLeechInt.neg": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.inLeechInt_dot_dvd_8": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.inLeechInt_normSq_dvd_16": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.phase8_exact_multiple": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.phase8_collapse": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.normSq24R_sub_t8": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.inVoronoiT8_abs_dot_le": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.inVoronoiT8_r4_cap": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.inVoronoiT8_r6_cap": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.one_sub_cos_phase_reflect": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.innerBall_cover_of_normSq_le_15_16": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.innerBall_cover_of_dot24_le_480": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.zmc_3box_covers_all_8_vertices": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.clip_sq_dyadic_lt": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.shape1Vec_inLeech_norm32": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.shape2Vec_inLeech_norm32": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.shape3Vec_inLeech_norm32": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.cholesky_gershgorin_pos": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.lift600_normSq_pos": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.skewPT_NA_quad_zero": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.quad24_ATA_nonneg": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.Vec24.get_ofFn": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.Vec24.eq_of_beq": [
+        "propext"
+      ],
+      "LeechT8.Vec25.eq_of_beq": [
+        "propext"
+      ],
+      "LeechT8.natAbsDiff_eq_intAbs": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.P2.toInt_ofInt": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.P2.toInt_add": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.P2.toInt_sub": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.P2.toInt_mul": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.BTree.get_zipWith": [
+        "propext"
+      ],
+      "LeechT8.BTree.get_ofFn": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.fwhtTreeP2_get_toInt": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.procOuterBlocks_add": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.gershRun_add": [
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.eqVec25Vec24Nat_eq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.checkGersh600Nat_of_5bands": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8Proofs.leech_t8_phase8_collapse": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8Proofs.leech_t8_voronoi_directional_caps": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8Proofs.leech_t8_burnside_checksum": [
+        "propext"
+      ],
+      "LeechT8Proofs.leech_t8_inner_ball_301_orbits": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8Proofs.leech_t8_zero_mc_3box_dominance": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8Proofs.leech_t8_r4_half_shell_exact": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8Proofs.checkGersh600Nat_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8Proofs.leech_t8_orbit_cert_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.procOuterBlockCols_add": [],
+      "LeechT8.colsRun_add": [],
+      "LeechT8.checkColsChunk_chain": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.checkGershBand_of_cols_diags": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.checkGershBand_chain": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.checkGershLastBand_chain": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "LeechT8.orbitCert1329Box0_valid": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ]
+    }
+  },
+  "layer1_vacuity_audit": {
+    "LeechT8Core.golay_self_dual": {
+      "rc": 1,
+      "wall_s": 13.77,
+      "max_rss_gib": 1.986,
+      "polled_max_rss_gib": 1.973,
+      "peak_fp_mib": 1723.1,
+      "proc_swaps": 0,
+      "swap_before_mib": 27388.5,
+      "swap_after_mib": 27388.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        502
+      ]
+    },
+    "LeechT8BurnsideData.leechT8_burnside_checksum_nat": {
+      "rc": 1,
+      "wall_s": 1.56,
+      "max_rss_gib": 0.528,
+      "polled_max_rss_gib": 0.464,
+      "peak_fp_mib": 223.05,
+      "proc_swaps": 0,
+      "swap_before_mib": 27388.5,
+      "swap_after_mib": 27388.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        144
+      ]
+    },
+    "LeechT8InnerBallData.leechT8InnerBallOrbits_all_ok": {
+      "rc": 1,
+      "wall_s": 1.04,
+      "max_rss_gib": 0.474,
+      "polled_max_rss_gib": 0.435,
+      "peak_fp_mib": 167.41,
+      "proc_swaps": 0,
+      "swap_before_mib": 27388.5,
+      "swap_after_mib": 27388.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        325
+      ]
+    },
+    "LeechT8Defs.phase8_collapse": {
+      "rc": 1,
+      "wall_s": 12.96,
+      "max_rss_gib": 2.568,
+      "polled_max_rss_gib": 2.569,
+      "peak_fp_mib": 807.32,
+      "proc_swaps": 0,
+      "swap_before_mib": 27388.5,
+      "swap_after_mib": 27372.5,
+      "swap_delta_mib": -16.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        383
+      ]
+    },
+    "LeechT8Defs.inVoronoiT8_r4_cap": {
+      "rc": 1,
+      "wall_s": 12.96,
+      "max_rss_gib": 2.567,
+      "polled_max_rss_gib": 2.568,
+      "peak_fp_mib": 807.54,
+      "proc_swaps": 0,
+      "swap_before_mib": 27372.5,
+      "swap_after_mib": 27364.5,
+      "swap_delta_mib": -8.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        453
+      ]
+    },
+    "LeechT8Defs.cholesky_gershgorin_pos": {
+      "rc": 1,
+      "wall_s": 12.44,
+      "max_rss_gib": 2.568,
+      "polled_max_rss_gib": 2.569,
+      "peak_fp_mib": 807.12,
+      "proc_swaps": 0,
+      "swap_before_mib": 27364.5,
+      "swap_after_mib": 27364.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        1571
+      ]
+    },
+    "LeechT8CertKernel.checkGersh600Nat_of_5bands": {
+      "rc": 1,
+      "wall_s": 1.56,
+      "max_rss_gib": 0.443,
+      "polled_max_rss_gib": 0.443,
+      "peak_fp_mib": 124.12,
+      "proc_swaps": 0,
+      "swap_before_mib": 27364.5,
+      "swap_after_mib": 27364.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        911
+      ]
+    },
+    "LeechT8Proofs.leech_t8_inner_ball_301_orbits": {
+      "rc": 1,
+      "wall_s": 34.76,
+      "max_rss_gib": 2.664,
+      "polled_max_rss_gib": 2.665,
+      "peak_fp_mib": 893.32,
+      "proc_swaps": 0,
+      "swap_before_mib": 27364.5,
+      "swap_after_mib": 27324.5,
+      "swap_delta_mib": -40.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        76
+      ]
+    },
+    "LeechT8Proofs.leech_t8_orbit_cert_sound": {
+      "rc": 1,
+      "wall_s": 34.25,
+      "max_rss_gib": 2.66,
+      "polled_max_rss_gib": 2.661,
+      "peak_fp_mib": 891.61,
+      "proc_swaps": 0,
+      "swap_before_mib": 27324.5,
+      "swap_after_mib": 27324.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        2850
+      ]
+    },
+    "LeechT8CertCanary.orbitCert1329Box0_valid": {
+      "rc": 1,
+      "wall_s": 337.07,
+      "max_rss_gib": 2.153,
+      "polled_max_rss_gib": 2.154,
+      "peak_fp_mib": 1740.25,
+      "proc_swaps": 0,
+      "swap_before_mib": 26411.81,
+      "swap_after_mib": 26227.75,
+      "swap_delta_mib": -184.06,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        4128
+      ]
+    }
+  },
+  "layer2_leanchecker": {
+    "LeechT8Core": {
+      "rc": 0,
+      "wall_s": 17.18,
+      "max_rss_gib": 1.836,
+      "polled_max_rss_gib": 1.837,
+      "peak_fp_mib": 1587.46,
+      "proc_swaps": 0,
+      "swap_before_mib": 27044.5,
+      "swap_after_mib": 27036.5,
+      "swap_delta_mib": -8.0,
+      "aborted": null
+    },
+    "LeechT8BurnsideData": {
+      "rc": 0,
+      "wall_s": 5.72,
+      "max_rss_gib": 0.415,
+      "polled_max_rss_gib": 0.393,
+      "peak_fp_mib": 132.65,
+      "proc_swaps": 0,
+      "swap_before_mib": 27036.5,
+      "swap_after_mib": 27036.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "LeechT8InnerBallData": {
+      "rc": 0,
+      "wall_s": 12.47,
+      "max_rss_gib": 1.737,
+      "polled_max_rss_gib": 1.738,
+      "peak_fp_mib": 1487.62,
+      "proc_swaps": 0,
+      "swap_before_mib": 27036.5,
+      "swap_after_mib": 27036.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "LeechT8Defs": {
+      "rc": 0,
+      "wall_s": 8.85,
+      "max_rss_gib": 2.008,
+      "polled_max_rss_gib": 2.009,
+      "peak_fp_mib": 487.7,
+      "proc_swaps": 0,
+      "swap_before_mib": 27036.5,
+      "swap_after_mib": 27036.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "LeechT8CertKernel": {
+      "rc": 0,
+      "wall_s": 5.19,
+      "max_rss_gib": 0.393,
+      "polled_max_rss_gib": 0.111,
+      "peak_fp_mib": 108.71,
+      "proc_swaps": 0,
+      "swap_before_mib": 27036.5,
+      "swap_after_mib": 27036.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "LeechT8Proofs": {
+      "rc": 0,
+      "wall_s": 9.36,
+      "max_rss_gib": 1.87,
+      "polled_max_rss_gib": 1.856,
+      "peak_fp_mib": 318.26,
+      "proc_swaps": 0,
+      "swap_before_mib": 27036.5,
+      "swap_after_mib": 27028.5,
+      "swap_delta_mib": -8.0,
+      "aborted": null
+    },
+    "LeechT8CertCanary": {
+      "rc": 0,
+      "wall_s": 328.38,
+      "max_rss_gib": 1.795,
+      "polled_max_rss_gib": 1.796,
+      "peak_fp_mib": 1395.87,
+      "proc_swaps": 0,
+      "swap_before_mib": 26227.75,
+      "swap_after_mib": 26139.75,
+      "swap_delta_mib": -88.0,
+      "aborted": null
+    }
+  },
+  "layer3_leanchecker_paranoid": {
+    "LeechT8Core": {
+      "rc": 0,
+      "wall_s": 19.23,
+      "max_rss_gib": 2.138,
+      "polled_max_rss_gib": 2.139,
+      "peak_fp_mib": 1777.34,
+      "proc_swaps": 0,
+      "swap_before_mib": 26956.5,
+      "swap_after_mib": 26956.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "LeechT8BurnsideData": {
+      "rc": 0,
+      "wall_s": 5.73,
+      "max_rss_gib": 0.379,
+      "polled_max_rss_gib": 0.379,
+      "peak_fp_mib": 134.98,
+      "proc_swaps": 0,
+      "swap_before_mib": 26956.5,
+      "swap_after_mib": 26956.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "LeechT8InnerBallData": {
+      "rc": 0,
+      "wall_s": 14.04,
+      "max_rss_gib": 2.01,
+      "polled_max_rss_gib": 2.011,
+      "peak_fp_mib": 1779.4,
+      "proc_swaps": 0,
+      "swap_before_mib": 26956.5,
+      "swap_after_mib": 26956.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "LeechT8Defs": {
+      "rc": 0,
+      "wall_s": 10.37,
+      "max_rss_gib": 1.994,
+      "polled_max_rss_gib": 1.995,
+      "peak_fp_mib": 556.96,
+      "proc_swaps": 0,
+      "swap_before_mib": 26956.5,
+      "swap_after_mib": 26956.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "LeechT8CertKernel": {
+      "rc": 0,
+      "wall_s": 5.71,
+      "max_rss_gib": 0.365,
+      "polled_max_rss_gib": 0.103,
+      "peak_fp_mib": 119.21,
+      "proc_swaps": 0,
+      "swap_before_mib": 26956.5,
+      "swap_after_mib": 26956.5,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "LeechT8Proofs": {
+      "rc": 0,
+      "wall_s": 9.87,
+      "max_rss_gib": 1.772,
+      "polled_max_rss_gib": 1.767,
+      "peak_fp_mib": 321.06,
+      "proc_swaps": 0,
+      "swap_before_mib": 26956.5,
+      "swap_after_mib": 26908.44,
+      "swap_delta_mib": -48.06,
+      "aborted": null
+    },
+    "LeechT8CertCanary": {
+      "rc": 0,
+      "wall_s": 417.6,
+      "max_rss_gib": 1.975,
+      "polled_max_rss_gib": 1.972,
+      "peak_fp_mib": 1265.02,
+      "proc_swaps": 0,
+      "swap_before_mib": 26139.75,
+      "swap_after_mib": 26075.75,
+      "swap_delta_mib": -64.0,
+      "aborted": null
+    }
+  },
+  "layer4_nanoda_rust": {
+    "LeechT8Core": {
+      "theorems": [
+        "LeechT8.Vec24I.get_ofFn",
+        "LeechT8.Vec24I.eq_of_beq",
+        "LeechT8.extractLow12_lt",
+        "LeechT8.isInGolay24_sound",
+        "LeechT8.golayBasis_weight_mod4",
+        "LeechT8.golayBasis_pairwise_even",
+        "LeechT8.golay_all_ones_bits",
+        "LeechT8.golay_all_ones",
+        "LeechT8.golay_weight_dvd_4",
+        "LeechT8.golay_self_dual",
+        "LeechT8.golay_complement",
+        "LeechT8.isInLeechInt_sound",
+        "LeechT8.leechOctads_len",
+        "LeechT8.leechOctads_sorted",
+        "LeechT8.leechOctads_all_valid",
+        "LeechT8.r4Half_cardinality"
+      ],
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 1.04,
+        "max_rss_gib": 0.882,
+        "polled_max_rss_gib": 0.883,
+        "peak_fp_mib": 387.18,
+        "proc_swaps": 0,
+        "swap_before_mib": 26619.81,
+        "swap_after_mib": 26603.81,
+        "swap_delta_mib": -16.0,
+        "aborted": null
+      },
+      "ndjson_lines": 202554,
+      "ndjson_size_mib": 9.53,
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 9.89,
+        "max_rss_gib": 3.908,
+        "polled_max_rss_gib": 3.605,
+        "peak_fp_mib": 4002.63,
+        "proc_swaps": 0,
+        "swap_before_mib": 26603.81,
+        "swap_after_mib": 26603.81,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 2292 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "LeechT8BurnsideData": {
+      "theorems": [
+        "LeechT8.leechT8_ball_orbit_count",
+        "LeechT8.leechT8_ext_orbit_count",
+        "LeechT8.leechT8_total_orbit_count",
+        "LeechT8.leechT8_all_orbits_dvd_co0",
+        "LeechT8.leechT8_burnside_checksum_nat"
+      ],
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 0.52,
+        "max_rss_gib": 0.872,
+        "polled_max_rss_gib": 0.003,
+        "peak_fp_mib": 379.37,
+        "proc_swaps": 0,
+        "swap_before_mib": 26603.81,
+        "swap_after_mib": 26603.81,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "ndjson_lines": 14191,
+      "ndjson_size_mib": 0.69,
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 0.53,
+        "max_rss_gib": 0.067,
+        "polled_max_rss_gib": 0.003,
+        "peak_fp_mib": 67.98,
+        "proc_swaps": 0,
+        "swap_before_mib": 26603.81,
+        "swap_after_mib": 26603.81,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 283 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "LeechT8InnerBallData": {
+      "theorems": [
+        "LeechT8.leechT8InnerBallOrbits_len",
+        "LeechT8.leechT8InnerBallOrbits_all_ok"
+      ],
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 0.53,
+        "max_rss_gib": 0.872,
+        "polled_max_rss_gib": 0.003,
+        "peak_fp_mib": 385.05,
+        "proc_swaps": 0,
+        "swap_before_mib": 26603.81,
+        "swap_after_mib": 26603.81,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "ndjson_lines": 106868,
+      "ndjson_size_mib": 5.19,
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 6.77,
+        "max_rss_gib": 2.507,
+        "polled_max_rss_gib": 2.439,
+        "peak_fp_mib": 2567.67,
+        "proc_swaps": 0,
+        "swap_before_mib": 26603.81,
+        "swap_after_mib": 26603.81,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 1927 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "LeechT8Defs": {
+      "theorems": [
+        "LeechT8.normSq24R_nonneg",
+        "LeechT8.sqrt8_sq",
+        "LeechT8.sqrt8_pos",
+        "LeechT8.inner24R_unimVec",
+        "LeechT8.inner24R_unimVec_t8Point",
+        "LeechT8.t8Point_normSq",
+        "LeechT8.InLeechInt.neg",
+        "LeechT8.inLeechInt_dot_dvd_8",
+        "LeechT8.inLeechInt_normSq_dvd_16",
+        "LeechT8.phase8_exact_multiple",
+        "LeechT8.phase8_collapse",
+        "LeechT8.normSq24R_sub_t8",
+        "LeechT8.inVoronoiT8_abs_dot_le",
+        "LeechT8.inVoronoiT8_r4_cap",
+        "LeechT8.inVoronoiT8_r6_cap",
+        "LeechT8.one_sub_cos_phase_reflect",
+        "LeechT8.innerBall_cover_of_normSq_le_15_16",
+        "LeechT8.innerBall_cover_of_dot24_le_480",
+        "LeechT8.zmc_3box_covers_all_8_vertices",
+        "LeechT8.clip_sq_dyadic_lt",
+        "LeechT8.shape1Vec_inLeech_norm32",
+        "LeechT8.shape2Vec_inLeech_norm32",
+        "LeechT8.shape3Vec_inLeech_norm32",
+        "LeechT8.cholesky_gershgorin_pos",
+        "LeechT8.lift600_normSq_pos",
+        "LeechT8.skewPT_NA_quad_zero",
+        "LeechT8.quad24_ATA_nonneg"
+      ],
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 4.14,
+        "max_rss_gib": 2.354,
+        "polled_max_rss_gib": 2.351,
+        "peak_fp_mib": 618.9,
+        "proc_swaps": 0,
+        "swap_before_mib": 26603.81,
+        "swap_after_mib": 26603.81,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "ndjson_lines": 1665651,
+      "ndjson_size_mib": 83.59,
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 6.79,
+        "max_rss_gib": 0.608,
+        "polled_max_rss_gib": 0.609,
+        "peak_fp_mib": 622.5,
+        "proc_swaps": 0,
+        "swap_before_mib": 26603.81,
+        "swap_after_mib": 26603.81,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 17465 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "LeechT8CertKernel": {
+      "theorems": [
+        "LeechT8.Vec24.get_ofFn",
+        "LeechT8.Vec24.eq_of_beq",
+        "LeechT8.Vec25.eq_of_beq",
+        "LeechT8.natAbsDiff_eq_intAbs",
+        "LeechT8.P2.toInt_ofInt",
+        "LeechT8.P2.toInt_add",
+        "LeechT8.P2.toInt_sub",
+        "LeechT8.P2.toInt_mul",
+        "LeechT8.BTree.get_zipWith",
+        "LeechT8.BTree.get_ofFn",
+        "LeechT8.fwhtTreeP2_get_toInt",
+        "LeechT8.procOuterBlocks_add",
+        "LeechT8.gershRun_add",
+        "LeechT8.eqVec25Vec24Nat_eq",
+        "LeechT8.checkGersh600Nat_of_5bands"
+      ],
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 0.52,
+        "max_rss_gib": 0.874,
+        "polled_max_rss_gib": 0.003,
+        "peak_fp_mib": 383.3,
+        "proc_swaps": 0,
+        "swap_before_mib": 26603.81,
+        "swap_after_mib": 26603.81,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "ndjson_lines": 140052,
+      "ndjson_size_mib": 6.79,
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 0.52,
+        "max_rss_gib": 0.021,
+        "polled_max_rss_gib": 0.003,
+        "peak_fp_mib": 20.73,
+        "proc_swaps": 0,
+        "swap_before_mib": 26603.81,
+        "swap_after_mib": 26603.81,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 2155 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "LeechT8Proofs": {
+      "mode": "per_theorem_sequential_rss_bounded",
+      "theorems_verified": 8,
+      "total_theorems": 8,
+      "total_nanoda_wall_s": 46.78,
+      "max_nanoda_rss_gib": 4.151,
+      "total_proc_swaps": 0,
+      "theorems_detail": {
+        "leech_t8_phase8_collapse": {
+          "decl": "LeechT8Proofs.leech_t8_phase8_collapse",
+          "ndjson_lines": 1368022,
+          "ndjson_size_mib": 69.12,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.12,
+            "max_rss_gib": 2.356,
+            "polled_max_rss_gib": 2.357,
+            "peak_fp_mib": 611.53,
+            "proc_swaps": 0,
+            "swap_before_mib": 26587.81,
+            "swap_after_mib": 26587.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.12,
+            "max_rss_gib": 0.184,
+            "polled_max_rss_gib": 0.172,
+            "peak_fp_mib": 187.23,
+            "proc_swaps": 0,
+            "swap_before_mib": 26587.81,
+            "swap_after_mib": 26579.81,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 16855 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "leech_t8_voronoi_directional_caps": {
+          "decl": "LeechT8Proofs.leech_t8_voronoi_directional_caps",
+          "ndjson_lines": 923961,
+          "ndjson_size_mib": 46.44,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.6,
+            "max_rss_gib": 2.322,
+            "polled_max_rss_gib": 2.323,
+            "peak_fp_mib": 596.28,
+            "proc_swaps": 0,
+            "swap_before_mib": 26579.81,
+            "swap_after_mib": 26579.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 2.6,
+            "max_rss_gib": 0.09,
+            "polled_max_rss_gib": 0.091,
+            "peak_fp_mib": 90.89,
+            "proc_swaps": 0,
+            "swap_before_mib": 26579.81,
+            "swap_after_mib": 26579.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 11764 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "leech_t8_burnside_checksum": {
+          "decl": "LeechT8Proofs.leech_t8_burnside_checksum",
+          "ndjson_lines": 20955,
+          "ndjson_size_mib": 1.06,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 2.277,
+            "polled_max_rss_gib": 0.528,
+            "peak_fp_mib": 565.98,
+            "proc_swaps": 0,
+            "swap_before_mib": 26579.81,
+            "swap_after_mib": 26579.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.066,
+            "polled_max_rss_gib": 0.003,
+            "peak_fp_mib": 66.27,
+            "proc_swaps": 0,
+            "swap_before_mib": 26579.81,
+            "swap_after_mib": 26579.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 529 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "leech_t8_inner_ball_301_orbits": {
+          "decl": "LeechT8Proofs.leech_t8_inner_ball_301_orbits",
+          "ndjson_lines": 913209,
+          "ndjson_size_mib": 45.93,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.62,
+            "max_rss_gib": 2.322,
+            "polled_max_rss_gib": 2.323,
+            "peak_fp_mib": 596.61,
+            "proc_swaps": 0,
+            "swap_before_mib": 26579.81,
+            "swap_after_mib": 26579.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 8.83,
+            "max_rss_gib": 2.546,
+            "polled_max_rss_gib": 2.541,
+            "peak_fp_mib": 2607.78,
+            "proc_swaps": 0,
+            "swap_before_mib": 26579.81,
+            "swap_after_mib": 26579.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 11913 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "leech_t8_zero_mc_3box_dominance": {
+          "decl": "LeechT8Proofs.leech_t8_zero_mc_3box_dominance",
+          "ndjson_lines": 539247,
+          "ndjson_size_mib": 27.22,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.08,
+            "max_rss_gib": 2.301,
+            "polled_max_rss_gib": 2.302,
+            "peak_fp_mib": 582.78,
+            "proc_swaps": 0,
+            "swap_before_mib": 26579.81,
+            "swap_after_mib": 26571.81,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.075,
+            "polled_max_rss_gib": 0.076,
+            "peak_fp_mib": 76.02,
+            "proc_swaps": 0,
+            "swap_before_mib": 26571.81,
+            "swap_after_mib": 26571.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 7603 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "leech_t8_r4_half_shell_exact": {
+          "decl": "LeechT8Proofs.leech_t8_r4_half_shell_exact",
+          "ndjson_lines": 730786,
+          "ndjson_size_mib": 36.08,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.61,
+            "max_rss_gib": 2.309,
+            "polled_max_rss_gib": 2.301,
+            "peak_fp_mib": 589.42,
+            "proc_swaps": 0,
+            "swap_before_mib": 26571.81,
+            "swap_after_mib": 26571.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 11.99,
+            "max_rss_gib": 4.119,
+            "polled_max_rss_gib": 3.99,
+            "peak_fp_mib": 4218.88,
+            "proc_swaps": 0,
+            "swap_before_mib": 26571.81,
+            "swap_after_mib": 26563.81,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 8447 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "checkGersh600Nat_sound": {
+          "decl": "LeechT8Proofs.checkGersh600Nat_sound",
+          "ndjson_lines": 516285,
+          "ndjson_size_mib": 25.84,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.1,
+            "max_rss_gib": 2.297,
+            "polled_max_rss_gib": 2.297,
+            "peak_fp_mib": 583.06,
+            "proc_swaps": 0,
+            "swap_before_mib": 26563.81,
+            "swap_after_mib": 26563.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 2.07,
+            "max_rss_gib": 0.087,
+            "polled_max_rss_gib": 0.079,
+            "peak_fp_mib": 88.45,
+            "proc_swaps": 0,
+            "swap_before_mib": 26563.81,
+            "swap_after_mib": 26563.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 4483 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "leech_t8_orbit_cert_sound": {
+          "decl": "LeechT8Proofs.leech_t8_orbit_cert_sound",
+          "ndjson_lines": 2045568,
+          "ndjson_size_mib": 103.45,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 4.16,
+            "max_rss_gib": 2.394,
+            "polled_max_rss_gib": 2.395,
+            "peak_fp_mib": 639.93,
+            "proc_swaps": 0,
+            "swap_before_mib": 26507.81,
+            "swap_after_mib": 26475.81,
+            "swap_delta_mib": -32.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 16.09,
+            "max_rss_gib": 4.151,
+            "polled_max_rss_gib": 4.137,
+            "peak_fp_mib": 4252.41,
+            "proc_swaps": 0,
+            "swap_before_mib": 26475.81,
+            "swap_after_mib": 26475.81,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 18258 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        }
+      }
+    },
+    "LeechT8CertCanary": {
+      "mode": "per_leaf_sequential_with_verified_closure_lemma",
+      "closure_lemma_verified_in_nanoda": "LeechT8.checkGersh600Nat_of_5bands (under LeechT8CertKernel) + LeechT8.procOuterBlockCols_add + LeechT8.colsRun_add + LeechT8.checkColsChunk_chain + LeechT8.checkGershBand_of_cols_diags + LeechT8.checkGershBand_chain + LeechT8.checkGershLastBand_chain",
+      "monolithic_verified_in_layers_1_2_3": [
+        "LeechT8.orbitCert1329Box0_valid"
+      ],
+      "leaves_verified": 102,
+      "total_leaves": 102,
+      "total_nanoda_wall_s": 397.16,
+      "max_nanoda_rss_gib": 2.666,
+      "total_proc_swaps": 0,
+      "leaves": {
+        "procOuterBlockCols_add": {
+          "decl": "LeechT8.procOuterBlockCols_add",
+          "ndjson_lines": 14685,
+          "ndjson_size_mib": 0.76,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.002,
+            "peak_fp_mib": 379.37,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.004,
+            "polled_max_rss_gib": 0.001,
+            "peak_fp_mib": 3.44,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 443 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "colsRun_add": {
+          "decl": "LeechT8.colsRun_add",
+          "ndjson_lines": 16951,
+          "ndjson_size_mib": 0.88,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.875,
+            "polled_max_rss_gib": 0.003,
+            "peak_fp_mib": 380.88,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.005,
+            "polled_max_rss_gib": 0.002,
+            "peak_fp_mib": 3.64,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 537 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "checkColsChunk_chain": {
+          "decl": "LeechT8.checkColsChunk_chain",
+          "ndjson_lines": 45291,
+          "ndjson_size_mib": 2.25,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.877,
+            "polled_max_rss_gib": 0.003,
+            "peak_fp_mib": 380.48,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.51,
+            "max_rss_gib": 0.008,
+            "polled_max_rss_gib": 0.003,
+            "peak_fp_mib": 7.02,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 975 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "checkGershBand_of_cols_diags": {
+          "decl": "LeechT8.checkGershBand_of_cols_diags",
+          "ndjson_lines": 48319,
+          "ndjson_size_mib": 2.4,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.873,
+            "polled_max_rss_gib": 0.002,
+            "peak_fp_mib": 380.49,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.51,
+            "max_rss_gib": 0.008,
+            "polled_max_rss_gib": 0.002,
+            "peak_fp_mib": 7.55,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 1018 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "checkGershBand_chain": {
+          "decl": "LeechT8.checkGershBand_chain",
+          "ndjson_lines": 100752,
+          "ndjson_size_mib": 4.93,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.003,
+            "peak_fp_mib": 381.55,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.012,
+            "polled_max_rss_gib": 0.003,
+            "peak_fp_mib": 11.73,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 1841 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "checkGershLastBand_chain": {
+          "decl": "LeechT8.checkGershLastBand_chain",
+          "ndjson_lines": 100756,
+          "ndjson_size_mib": 4.93,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.886,
+            "polled_max_rss_gib": 0.003,
+            "peak_fp_mib": 382.01,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.012,
+            "polled_max_rss_gib": 0.002,
+            "peak_fp_mib": 11.27,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 1843 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_k0_ok": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_k0_ok",
+          "ndjson_lines": 118057,
+          "ndjson_size_mib": 7.08,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.08,
+            "max_rss_gib": 0.882,
+            "polled_max_rss_gib": 0.883,
+            "peak_fp_mib": 384.63,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.018,
+            "polled_max_rss_gib": 0.003,
+            "peak_fp_mib": 17.7,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 1997 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk0_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk0_c0",
+          "ndjson_lines": 34913,
+          "ndjson_size_mib": 3.03,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.886,
+            "polled_max_rss_gib": 0.887,
+            "peak_fp_mib": 381.43,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 2.6,
+            "max_rss_gib": 1.151,
+            "polled_max_rss_gib": 0.995,
+            "peak_fp_mib": 1178.06,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk0_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk0_c1",
+          "ndjson_lines": 35626,
+          "ndjson_size_mib": 3.06,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.74,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 2.6,
+            "max_rss_gib": 1.17,
+            "polled_max_rss_gib": 0.87,
+            "peak_fp_mib": 1197.89,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk0_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk0_c2",
+          "ndjson_lines": 36226,
+          "ndjson_size_mib": 3.08,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.867,
+            "polled_max_rss_gib": 0.868,
+            "peak_fp_mib": 382.12,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.12,
+            "max_rss_gib": 1.178,
+            "polled_max_rss_gib": 1.178,
+            "peak_fp_mib": 1206.03,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk0_c3": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk0_c3",
+          "ndjson_lines": 36826,
+          "ndjson_size_mib": 3.11,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.878,
+            "peak_fp_mib": 381.27,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 2.6,
+            "max_rss_gib": 1.182,
+            "polled_max_rss_gib": 0.912,
+            "peak_fp_mib": 1209.55,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk0_c4": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk0_c4",
+          "ndjson_lines": 37426,
+          "ndjson_size_mib": 3.13,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.55,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.41,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.12,
+            "max_rss_gib": 1.189,
+            "polled_max_rss_gib": 1.162,
+            "peak_fp_mib": 1217.53,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk0_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk0_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.27,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.082,
+            "polled_max_rss_gib": 0.002,
+            "peak_fp_mib": 83.34,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk1_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk1_c0",
+          "ndjson_lines": 38024,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.58,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.62,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26075.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.66,
+            "max_rss_gib": 1.245,
+            "polled_max_rss_gib": 1.245,
+            "peak_fp_mib": 1274.6,
+            "proc_swaps": 0,
+            "swap_before_mib": 26075.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk1_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk1_c1",
+          "ndjson_lines": 38144,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.863,
+            "polled_max_rss_gib": 0.863,
+            "peak_fp_mib": 382.45,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.12,
+            "max_rss_gib": 1.212,
+            "polled_max_rss_gib": 1.176,
+            "peak_fp_mib": 1240.66,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk1_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk1_c2",
+          "ndjson_lines": 38144,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 383.46,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.12,
+            "max_rss_gib": 1.216,
+            "polled_max_rss_gib": 1.133,
+            "peak_fp_mib": 1245.14,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk1_c3": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk1_c3",
+          "ndjson_lines": 38144,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.883,
+            "polled_max_rss_gib": 0.883,
+            "peak_fp_mib": 382.73,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.11,
+            "max_rss_gib": 1.225,
+            "polled_max_rss_gib": 1.096,
+            "peak_fp_mib": 1254.0,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk1_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk1_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.55,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.4,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.138,
+            "polled_max_rss_gib": 0.003,
+            "peak_fp_mib": 139.86,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk2_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk2_c0",
+          "ndjson_lines": 38023,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.54,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 382.04,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.64,
+            "max_rss_gib": 1.286,
+            "polled_max_rss_gib": 1.268,
+            "peak_fp_mib": 1316.1,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk2_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk2_c1",
+          "ndjson_lines": 38143,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.55,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 382.48,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.64,
+            "max_rss_gib": 1.254,
+            "polled_max_rss_gib": 1.238,
+            "peak_fp_mib": 1283.61,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk2_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk2_c2",
+          "ndjson_lines": 38143,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.862,
+            "polled_max_rss_gib": 0.863,
+            "peak_fp_mib": 381.52,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.65,
+            "max_rss_gib": 1.262,
+            "polled_max_rss_gib": 1.255,
+            "peak_fp_mib": 1292.19,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk2_c3": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk2_c3",
+          "ndjson_lines": 38023,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.55,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.76,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.12,
+            "max_rss_gib": 1.195,
+            "polled_max_rss_gib": 1.137,
+            "peak_fp_mib": 1223.7,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk2_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk2_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.49,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.156,
+            "polled_max_rss_gib": 0.003,
+            "peak_fp_mib": 158.67,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk3_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk3_c0",
+          "ndjson_lines": 38022,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.886,
+            "polled_max_rss_gib": 0.887,
+            "peak_fp_mib": 383.73,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.64,
+            "max_rss_gib": 1.325,
+            "polled_max_rss_gib": 1.293,
+            "peak_fp_mib": 1356.14,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk3_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk3_c1",
+          "ndjson_lines": 38142,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.876,
+            "polled_max_rss_gib": 0.877,
+            "peak_fp_mib": 383.62,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.65,
+            "max_rss_gib": 1.297,
+            "polled_max_rss_gib": 1.271,
+            "peak_fp_mib": 1327.53,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk3_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk3_c2",
+          "ndjson_lines": 38022,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.87,
+            "polled_max_rss_gib": 0.871,
+            "peak_fp_mib": 381.43,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.12,
+            "max_rss_gib": 1.229,
+            "polled_max_rss_gib": 1.14,
+            "peak_fp_mib": 1258.22,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk3_c3": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk3_c3",
+          "ndjson_lines": 38022,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.57,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26067.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.65,
+            "max_rss_gib": 1.239,
+            "polled_max_rss_gib": 1.138,
+            "peak_fp_mib": 1268.25,
+            "proc_swaps": 0,
+            "swap_before_mib": 26067.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": -24.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk3_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk3_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.878,
+            "peak_fp_mib": 381.26,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.167,
+            "polled_max_rss_gib": 0.002,
+            "peak_fp_mib": 169.78,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk4_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk4_c0",
+          "ndjson_lines": 38021,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.52,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.17,
+            "max_rss_gib": 1.37,
+            "polled_max_rss_gib": 1.31,
+            "peak_fp_mib": 1402.06,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk4_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk4_c1",
+          "ndjson_lines": 38021,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.878,
+            "peak_fp_mib": 381.73,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.64,
+            "max_rss_gib": 1.265,
+            "polled_max_rss_gib": 1.254,
+            "peak_fp_mib": 1294.53,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk4_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk4_c2",
+          "ndjson_lines": 38021,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.55,
+            "max_rss_gib": 0.887,
+            "polled_max_rss_gib": 0.887,
+            "peak_fp_mib": 384.52,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.11,
+            "max_rss_gib": 1.27,
+            "polled_max_rss_gib": 1.183,
+            "peak_fp_mib": 1299.64,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk4_c3": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk4_c3",
+          "ndjson_lines": 38021,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 382.01,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.13,
+            "max_rss_gib": 1.278,
+            "polled_max_rss_gib": 1.194,
+            "peak_fp_mib": 1307.94,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk4_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk4_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.875,
+            "polled_max_rss_gib": 0.876,
+            "peak_fp_mib": 382.34,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.178,
+            "polled_max_rss_gib": 0.002,
+            "peak_fp_mib": 181.23,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk5_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk5_c0",
+          "ndjson_lines": 37900,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.875,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.87,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.62,
+            "max_rss_gib": 1.332,
+            "polled_max_rss_gib": 1.257,
+            "peak_fp_mib": 1364.02,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk5_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk5_c1",
+          "ndjson_lines": 38020,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.867,
+            "polled_max_rss_gib": 0.867,
+            "peak_fp_mib": 381.8,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.12,
+            "max_rss_gib": 1.302,
+            "polled_max_rss_gib": 1.243,
+            "peak_fp_mib": 1332.42,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk5_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk5_c2",
+          "ndjson_lines": 38020,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.882,
+            "polled_max_rss_gib": 0.883,
+            "peak_fp_mib": 383.01,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.13,
+            "max_rss_gib": 1.309,
+            "polled_max_rss_gib": 1.235,
+            "peak_fp_mib": 1339.66,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk5_c3": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk5_c3",
+          "ndjson_lines": 38020,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.867,
+            "polled_max_rss_gib": 0.867,
+            "peak_fp_mib": 382.26,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.64,
+            "max_rss_gib": 1.32,
+            "polled_max_rss_gib": 1.243,
+            "peak_fp_mib": 1350.95,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk5_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk5_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.874,
+            "peak_fp_mib": 381.18,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.51,
+            "max_rss_gib": 0.276,
+            "polled_max_rss_gib": 0.001,
+            "peak_fp_mib": 281.81,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk6_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk6_c0",
+          "ndjson_lines": 37899,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.878,
+            "peak_fp_mib": 381.77,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.65,
+            "max_rss_gib": 1.37,
+            "polled_max_rss_gib": 1.315,
+            "peak_fp_mib": 1403.02,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk6_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk6_c1",
+          "ndjson_lines": 38019,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.875,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.87,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.62,
+            "max_rss_gib": 1.342,
+            "polled_max_rss_gib": 1.327,
+            "peak_fp_mib": 1374.25,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk6_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk6_c2",
+          "ndjson_lines": 38019,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.882,
+            "polled_max_rss_gib": 0.883,
+            "peak_fp_mib": 383.55,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.63,
+            "max_rss_gib": 1.351,
+            "polled_max_rss_gib": 1.346,
+            "peak_fp_mib": 1383.41,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk6_c3": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk6_c3",
+          "ndjson_lines": 37899,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.76,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.11,
+            "max_rss_gib": 1.264,
+            "polled_max_rss_gib": 1.225,
+            "peak_fp_mib": 1294.36,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk6_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk6_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.876,
+            "polled_max_rss_gib": 0.876,
+            "peak_fp_mib": 382.96,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.51,
+            "max_rss_gib": 0.302,
+            "polled_max_rss_gib": 0.002,
+            "peak_fp_mib": 308.52,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk7_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk7_c0",
+          "ndjson_lines": 38018,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.874,
+            "peak_fp_mib": 381.38,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.72,
+            "max_rss_gib": 2.195,
+            "polled_max_rss_gib": 1.818,
+            "peak_fp_mib": 2247.55,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk7_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk7_c1",
+          "ndjson_lines": 38138,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.55,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 382.26,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.18,
+            "max_rss_gib": 2.024,
+            "polled_max_rss_gib": 2.011,
+            "peak_fp_mib": 2072.39,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk7_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk7_c2",
+          "ndjson_lines": 38138,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.99,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.19,
+            "max_rss_gib": 2.069,
+            "polled_max_rss_gib": 1.939,
+            "peak_fp_mib": 2119.25,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk7_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk7_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.874,
+            "peak_fp_mib": 381.88,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.52,
+            "max_rss_gib": 0.316,
+            "polled_max_rss_gib": 0.002,
+            "peak_fp_mib": 322.84,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk8_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk8_c0",
+          "ndjson_lines": 38017,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.55,
+            "max_rss_gib": 0.882,
+            "polled_max_rss_gib": 0.883,
+            "peak_fp_mib": 381.82,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.7,
+            "max_rss_gib": 2.324,
+            "polled_max_rss_gib": 2.27,
+            "peak_fp_mib": 2379.89,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk8_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk8_c1",
+          "ndjson_lines": 38137,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.881,
+            "polled_max_rss_gib": 0.881,
+            "peak_fp_mib": 381.41,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.18,
+            "max_rss_gib": 2.234,
+            "polled_max_rss_gib": 1.881,
+            "peak_fp_mib": 2287.5,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk8_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk8_c2",
+          "ndjson_lines": 38017,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.875,
+            "polled_max_rss_gib": 0.874,
+            "peak_fp_mib": 381.99,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.15,
+            "max_rss_gib": 1.444,
+            "polled_max_rss_gib": 1.405,
+            "peak_fp_mib": 1478.86,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk8_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk8_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.82,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 0.54,
+            "max_rss_gib": 0.331,
+            "polled_max_rss_gib": 0.009,
+            "peak_fp_mib": 338.06,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk9_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk9_c0",
+          "ndjson_lines": 38016,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 382.37,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.71,
+            "max_rss_gib": 2.411,
+            "polled_max_rss_gib": 2.36,
+            "peak_fp_mib": 2468.89,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk9_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk9_c1",
+          "ndjson_lines": 38016,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.1,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.88,
+            "peak_fp_mib": 384.43,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.68,
+            "max_rss_gib": 1.476,
+            "polled_max_rss_gib": 1.461,
+            "peak_fp_mib": 1511.1,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26043.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk9_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk9_c2",
+          "ndjson_lines": 38016,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.58,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.874,
+            "peak_fp_mib": 381.34,
+            "proc_swaps": 0,
+            "swap_before_mib": 26043.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.68,
+            "max_rss_gib": 1.84,
+            "polled_max_rss_gib": 1.486,
+            "peak_fp_mib": 1884.49,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk9_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk9_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.58,
+            "max_rss_gib": 0.876,
+            "polled_max_rss_gib": 0.876,
+            "peak_fp_mib": 383.21,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.05,
+            "max_rss_gib": 0.344,
+            "polled_max_rss_gib": 0.331,
+            "peak_fp_mib": 351.91,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk10_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk10_c0",
+          "ndjson_lines": 37895,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.58,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.874,
+            "peak_fp_mib": 380.88,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.18,
+            "max_rss_gib": 2.24,
+            "polled_max_rss_gib": 2.222,
+            "peak_fp_mib": 2293.85,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk10_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk10_c1",
+          "ndjson_lines": 38015,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.58,
+            "max_rss_gib": 0.886,
+            "polled_max_rss_gib": 0.885,
+            "peak_fp_mib": 382.73,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.16,
+            "max_rss_gib": 2.073,
+            "polled_max_rss_gib": 1.946,
+            "peak_fp_mib": 2123.33,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk10_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk10_c2",
+          "ndjson_lines": 38015,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 382.27,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.21,
+            "max_rss_gib": 2.104,
+            "polled_max_rss_gib": 2.061,
+            "peak_fp_mib": 2154.47,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk10_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk10_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.877,
+            "polled_max_rss_gib": 0.878,
+            "peak_fp_mib": 380.7,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.04,
+            "max_rss_gib": 0.357,
+            "polled_max_rss_gib": 0.316,
+            "peak_fp_mib": 364.89,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk11_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk11_c0",
+          "ndjson_lines": 37894,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.875,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 382.13,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26035.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.72,
+            "max_rss_gib": 2.354,
+            "polled_max_rss_gib": 2.297,
+            "peak_fp_mib": 2410.56,
+            "proc_swaps": 0,
+            "swap_before_mib": 26035.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk11_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk11_c1",
+          "ndjson_lines": 38014,
+          "ndjson_size_mib": 3.16,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.878,
+            "peak_fp_mib": 381.26,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.18,
+            "max_rss_gib": 2.26,
+            "polled_max_rss_gib": 2.054,
+            "peak_fp_mib": 2314.21,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk11_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk11_c2",
+          "ndjson_lines": 37894,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 382.07,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.16,
+            "max_rss_gib": 1.452,
+            "polled_max_rss_gib": 1.4,
+            "peak_fp_mib": 1486.8,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk11_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk11_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.874,
+            "peak_fp_mib": 381.12,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.03,
+            "max_rss_gib": 0.371,
+            "polled_max_rss_gib": 0.32,
+            "peak_fp_mib": 379.22,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk12_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk12_c0",
+          "ndjson_lines": 37893,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.878,
+            "peak_fp_mib": 381.37,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.71,
+            "max_rss_gib": 2.436,
+            "polled_max_rss_gib": 2.355,
+            "peak_fp_mib": 2494.63,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk12_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk12_c1",
+          "ndjson_lines": 37893,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.875,
+            "polled_max_rss_gib": 0.876,
+            "peak_fp_mib": 382.43,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.66,
+            "max_rss_gib": 1.483,
+            "polled_max_rss_gib": 1.47,
+            "peak_fp_mib": 1518.6,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk12_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk12_c2",
+          "ndjson_lines": 37893,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 382.51,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.66,
+            "max_rss_gib": 1.494,
+            "polled_max_rss_gib": 1.494,
+            "peak_fp_mib": 1529.36,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk12_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk12_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.71,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.04,
+            "max_rss_gib": 0.51,
+            "polled_max_rss_gib": 0.347,
+            "peak_fp_mib": 521.03,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk13_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk13_c0",
+          "ndjson_lines": 37772,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.875,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 382.26,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.17,
+            "max_rss_gib": 2.123,
+            "polled_max_rss_gib": 1.594,
+            "peak_fp_mib": 2174.5,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk13_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk13_c1",
+          "ndjson_lines": 37892,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.867,
+            "polled_max_rss_gib": 0.868,
+            "peak_fp_mib": 382.55,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.19,
+            "max_rss_gib": 1.857,
+            "polled_max_rss_gib": 1.496,
+            "peak_fp_mib": 1902.21,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk13_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk13_c2",
+          "ndjson_lines": 37892,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.886,
+            "polled_max_rss_gib": 0.887,
+            "peak_fp_mib": 381.85,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.67,
+            "max_rss_gib": 1.901,
+            "polled_max_rss_gib": 1.506,
+            "peak_fp_mib": 1946.56,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk13_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk13_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.886,
+            "polled_max_rss_gib": 0.887,
+            "peak_fp_mib": 381.82,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.03,
+            "max_rss_gib": 0.569,
+            "polled_max_rss_gib": 0.363,
+            "peak_fp_mib": 582.2,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk14_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk14_c0",
+          "ndjson_lines": 37771,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.882,
+            "polled_max_rss_gib": 0.883,
+            "peak_fp_mib": 381.82,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.2,
+            "max_rss_gib": 2.276,
+            "polled_max_rss_gib": 2.235,
+            "peak_fp_mib": 2331.0,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk14_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk14_c1",
+          "ndjson_lines": 37891,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.873,
+            "polled_max_rss_gib": 0.874,
+            "peak_fp_mib": 380.76,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.66,
+            "max_rss_gib": 2.105,
+            "polled_max_rss_gib": 1.617,
+            "peak_fp_mib": 2155.67,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk14_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk14_c2",
+          "ndjson_lines": 37771,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.867,
+            "polled_max_rss_gib": 0.868,
+            "peak_fp_mib": 382.41,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.63,
+            "max_rss_gib": 1.417,
+            "polled_max_rss_gib": 1.345,
+            "peak_fp_mib": 1450.58,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk14_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk14_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.55,
+            "max_rss_gib": 0.882,
+            "polled_max_rss_gib": 0.883,
+            "peak_fp_mib": 381.71,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.04,
+            "max_rss_gib": 0.605,
+            "polled_max_rss_gib": 0.326,
+            "peak_fp_mib": 619.2,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk15_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk15_c0",
+          "ndjson_lines": 37770,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 382.32,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.21,
+            "max_rss_gib": 2.378,
+            "polled_max_rss_gib": 2.183,
+            "peak_fp_mib": 2435.78,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk15_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk15_c1",
+          "ndjson_lines": 37770,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.55,
+            "max_rss_gib": 0.863,
+            "polled_max_rss_gib": 0.864,
+            "peak_fp_mib": 382.04,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.17,
+            "max_rss_gib": 1.442,
+            "polled_max_rss_gib": 1.412,
+            "peak_fp_mib": 1476.11,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk15_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk15_c2",
+          "ndjson_lines": 37770,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.879,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 382.1,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.25,
+            "max_rss_gib": 1.449,
+            "polled_max_rss_gib": 1.402,
+            "peak_fp_mib": 1483.78,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk15_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk15_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.882,
+            "polled_max_rss_gib": 0.882,
+            "peak_fp_mib": 381.59,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.04,
+            "max_rss_gib": 0.63,
+            "polled_max_rss_gib": 0.354,
+            "peak_fp_mib": 644.3,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk16_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk16_c0",
+          "ndjson_lines": 37649,
+          "ndjson_size_mib": 3.14,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.873,
+            "polled_max_rss_gib": 0.874,
+            "peak_fp_mib": 380.43,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.16,
+            "max_rss_gib": 1.499,
+            "polled_max_rss_gib": 1.445,
+            "peak_fp_mib": 1534.69,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk16_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk16_c1",
+          "ndjson_lines": 37769,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.55,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.79,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.16,
+            "max_rss_gib": 1.478,
+            "polled_max_rss_gib": 1.439,
+            "peak_fp_mib": 1513.49,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk16_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk16_c2",
+          "ndjson_lines": 37769,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.08,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.874,
+            "peak_fp_mib": 381.71,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.22,
+            "max_rss_gib": 1.484,
+            "polled_max_rss_gib": 1.438,
+            "peak_fp_mib": 1518.99,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk16_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk16_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.09,
+            "max_rss_gib": 0.881,
+            "polled_max_rss_gib": 0.881,
+            "peak_fp_mib": 382.26,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.648,
+            "polled_max_rss_gib": 0.637,
+            "peak_fp_mib": 663.06,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk17_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk17_c0",
+          "ndjson_lines": 37768,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 1.58,
+            "max_rss_gib": 0.886,
+            "polled_max_rss_gib": 0.886,
+            "peak_fp_mib": 381.66,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26027.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 6.78,
+            "max_rss_gib": 2.526,
+            "polled_max_rss_gib": 2.525,
+            "peak_fp_mib": 2586.47,
+            "proc_swaps": 0,
+            "swap_before_mib": 26027.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk17_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk17_c1",
+          "ndjson_lines": 37888,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 4.61,
+            "max_rss_gib": 0.882,
+            "polled_max_rss_gib": 0.883,
+            "peak_fp_mib": 387.01,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.72,
+            "max_rss_gib": 2.48,
+            "polled_max_rss_gib": 2.376,
+            "peak_fp_mib": 2539.85,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk17_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk17_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.09,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.876,
+            "peak_fp_mib": 381.7,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.57,
+            "max_rss_gib": 0.668,
+            "polled_max_rss_gib": 0.628,
+            "peak_fp_mib": 683.47,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk18_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk18_c0",
+          "ndjson_lines": 37647,
+          "ndjson_size_mib": 3.14,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.08,
+            "max_rss_gib": 0.886,
+            "polled_max_rss_gib": 0.886,
+            "peak_fp_mib": 381.4,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 5.22,
+            "max_rss_gib": 2.09,
+            "polled_max_rss_gib": 1.627,
+            "peak_fp_mib": 2139.88,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk18_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk18_c1",
+          "ndjson_lines": 37647,
+          "ndjson_size_mib": 3.14,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.09,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.46,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.65,
+            "max_rss_gib": 1.363,
+            "polled_max_rss_gib": 1.308,
+            "peak_fp_mib": 1395.1,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk18_c2": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk18_c2",
+          "ndjson_lines": 37647,
+          "ndjson_size_mib": 3.14,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.1,
+            "max_rss_gib": 0.882,
+            "polled_max_rss_gib": 0.883,
+            "peak_fp_mib": 382.01,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 4.18,
+            "max_rss_gib": 1.365,
+            "polled_max_rss_gib": 1.364,
+            "peak_fp_mib": 1397.28,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk18_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk18_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.07,
+            "max_rss_gib": 0.882,
+            "polled_max_rss_gib": 0.883,
+            "peak_fp_mib": 382.51,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 1.56,
+            "max_rss_gib": 0.684,
+            "polled_max_rss_gib": 0.638,
+            "peak_fp_mib": 699.39,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk19_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk19_c0",
+          "ndjson_lines": 37646,
+          "ndjson_size_mib": 3.14,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.1,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.62,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 10.35,
+            "max_rss_gib": 2.251,
+            "polled_max_rss_gib": 2.243,
+            "peak_fp_mib": 2304.94,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26019.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk19_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk19_c1",
+          "ndjson_lines": 37766,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 5.01,
+            "max_rss_gib": 0.877,
+            "polled_max_rss_gib": 0.878,
+            "peak_fp_mib": 383.15,
+            "proc_swaps": 0,
+            "swap_before_mib": 26019.75,
+            "swap_after_mib": 26011.75,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 13.52,
+            "max_rss_gib": 2.011,
+            "polled_max_rss_gib": 1.81,
+            "peak_fp_mib": 2059.99,
+            "proc_swaps": 0,
+            "swap_before_mib": 26011.75,
+            "swap_after_mib": 25987.75,
+            "swap_delta_mib": -24.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk19_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk19_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 4.35,
+            "max_rss_gib": 0.885,
+            "polled_max_rss_gib": 0.886,
+            "peak_fp_mib": 380.8,
+            "proc_swaps": 0,
+            "swap_before_mib": 25987.75,
+            "swap_after_mib": 25987.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.24,
+            "max_rss_gib": 0.702,
+            "polled_max_rss_gib": 0.64,
+            "peak_fp_mib": 718.67,
+            "proc_swaps": 0,
+            "swap_before_mib": 25987.75,
+            "swap_after_mib": 25987.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk20_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk20_c0",
+          "ndjson_lines": 37645,
+          "ndjson_size_mib": 3.14,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 4.45,
+            "max_rss_gib": 0.881,
+            "polled_max_rss_gib": 0.882,
+            "peak_fp_mib": 381.02,
+            "proc_swaps": 0,
+            "swap_before_mib": 25987.75,
+            "swap_after_mib": 25979.75,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 15.1,
+            "max_rss_gib": 2.364,
+            "polled_max_rss_gib": 2.359,
+            "peak_fp_mib": 2421.05,
+            "proc_swaps": 0,
+            "swap_before_mib": 25979.75,
+            "swap_after_mib": 25979.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk20_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk20_c1",
+          "ndjson_lines": 37645,
+          "ndjson_size_mib": 3.14,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 5.7,
+            "max_rss_gib": 0.874,
+            "polled_max_rss_gib": 0.875,
+            "peak_fp_mib": 381.41,
+            "proc_swaps": 0,
+            "swap_before_mib": 25979.75,
+            "swap_after_mib": 25979.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 11.68,
+            "max_rss_gib": 1.422,
+            "polled_max_rss_gib": 1.4,
+            "peak_fp_mib": 1456.02,
+            "proc_swaps": 0,
+            "swap_before_mib": 25979.75,
+            "swap_after_mib": 25979.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk20_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk20_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 5.0,
+            "max_rss_gib": 0.883,
+            "polled_max_rss_gib": 0.884,
+            "peak_fp_mib": 380.55,
+            "proc_swaps": 0,
+            "swap_before_mib": 25979.75,
+            "swap_after_mib": 25979.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 3.86,
+            "max_rss_gib": 0.717,
+            "polled_max_rss_gib": 0.688,
+            "peak_fp_mib": 733.88,
+            "proc_swaps": 0,
+            "swap_before_mib": 25979.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": -8.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk21_c0": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk21_c0",
+          "ndjson_lines": 37524,
+          "ndjson_size_mib": 3.14,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 4.37,
+            "max_rss_gib": 0.885,
+            "polled_max_rss_gib": 0.886,
+            "peak_fp_mib": 383.13,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 8.01,
+            "max_rss_gib": 1.473,
+            "polled_max_rss_gib": 1.449,
+            "peak_fp_mib": 1508.16,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk21_c1": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk21_c1",
+          "ndjson_lines": 37644,
+          "ndjson_size_mib": 3.14,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.8,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.54,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 6.35,
+            "max_rss_gib": 1.181,
+            "polled_max_rss_gib": 1.145,
+            "peak_fp_mib": 1208.58,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 590 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk21_diag": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk21_diag",
+          "ndjson_lines": 34130,
+          "ndjson_size_mib": 2.97,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 2.63,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.85,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 2.63,
+            "max_rss_gib": 0.735,
+            "polled_max_rss_gib": 0.736,
+            "peak_fp_mib": 751.95,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 556 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk22": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk22",
+          "ndjson_lines": 38372,
+          "ndjson_size_mib": 3.18,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.69,
+            "max_rss_gib": 0.875,
+            "polled_max_rss_gib": 0.876,
+            "peak_fp_mib": 382.24,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 14.62,
+            "max_rss_gib": 2.666,
+            "polled_max_rss_gib": 2.649,
+            "peak_fp_mib": 2730.0,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 607 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk23": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk23",
+          "ndjson_lines": 38251,
+          "ndjson_size_mib": 3.18,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 4.4,
+            "max_rss_gib": 0.88,
+            "polled_max_rss_gib": 0.88,
+            "peak_fp_mib": 381.29,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 10.77,
+            "max_rss_gib": 2.378,
+            "polled_max_rss_gib": 2.36,
+            "peak_fp_mib": 2435.71,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 607 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "orbitCert1329Box0_blk24": {
+          "decl": "_private.LeechT8CertCanary.0.LeechT8.orbitCert1329Box0_blk24",
+          "ndjson_lines": 37630,
+          "ndjson_size_mib": 3.15,
+          "leanexport": {
+            "rc": 0,
+            "wall_s": 3.76,
+            "max_rss_gib": 0.878,
+            "polled_max_rss_gib": 0.879,
+            "peak_fp_mib": 381.48,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_bin": {
+            "rc": 0,
+            "wall_s": 6.97,
+            "max_rss_gib": 1.144,
+            "polled_max_rss_gib": 1.126,
+            "peak_fp_mib": 1170.8,
+            "proc_swaps": 0,
+            "swap_before_mib": 25971.75,
+            "swap_after_mib": 25971.75,
+            "swap_delta_mib": 0.0,
+            "aborted": null
+          },
+          "nanoda_stdout": "Checked 603 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        }
+      },
+      "target_breakdown": "96 decide+kernel leaves (1 k0_ok + 70 checkColsChunk + 22 checkBlockDiags + 3 direct blk22..24) + 6 pure-proof closure theorems = 102 nanoda_bin targets"
+    }
+  },
+  "stripped_files": [
+    "verify/stripped/LeechT8Core.stripped.lean",
+    "verify/stripped/LeechT8BurnsideData.stripped.lean",
+    "verify/stripped/LeechT8InnerBallData.stripped.lean",
+    "verify/stripped/LeechT8Defs.stripped.lean",
+    "verify/stripped/LeechT8CertKernel.stripped.lean",
+    "verify/stripped/LeechT8Proofs.stripped.lean",
+    "verify/stripped/LeechT8CertCanary.stripped.lean",
+    "verify/stripped/LeechT8Spec.stripped.lean"
+  ],
+  "step_b_scaling_gate": {
+    "canary_orbit": "oid=1329 (tightest exterior orbit: kn2=496, lmin0=0.024851, |Stab|=40320, dsBox0 600x600)",
+    "canary_lean_build_wall_s": 337.97,
+    "canary_lean_build_max_rss_gib": 2.152,
+    "canary_leanchecker_wall_s": 328.38,
+    "canary_nanoda_wall_s": 397.16,
+    "canary_nanoda_max_rss_gib": 2.666,
+    "canary_nanoda_swaps": 0,
+    "exterior_orbits_total": 4650,
+    "total_matrices": 5508,
+    "matrix_breakdown": "4,221 x 576x576 + 1,287 x 600x600 (5,021.4 equivalent 600x600 matrices)",
+    "co0_stabilizer_obstruction": "955/4,650 exterior orbits have |Stab| <= 4 (475 have |Stab|=2, min |Stab|=1), so Co_0 block-diagonalization cannot compress generic exterior orbits",
+    "gate_threshold_min": 45.0,
+    "gate_threshold_per_orbit_s": 0.58,
+    "projected_4650_orbits_lean_min": 28285.1,
+    "projected_4650_orbits_nanoda_min": 33238.8,
+    "gate_passed_for_full_4650_lean": false,
+    "decision": "CANARY_PROVED_IN_LEAN_FULL_4650_IN_VERIFIED_INT128_83S",
+    "verified_int128_c_python_wall_s": 83.33,
+    "canary_rss_optimization_history": [
+      {
+        "config": "5-band (5 outer blocks/leaf)",
+        "lean_wall_s": 632.64,
+        "lean_max_rss_gib": 12.4,
+        "proc_swaps": 0
+      },
+      {
+        "config": "25-block (1 outer block/leaf)",
+        "lean_wall_s": 315.46,
+        "lean_max_rss_gib": 3.764,
+        "proc_swaps": 0
+      },
+      {
+        "config": "102-target chunked (cnt<=6, cnt*len<=1750)",
+        "lean_wall_s": 337.97,
+        "lean_max_rss_gib": 2.152,
+        "nanoda_wall_s": 397.16,
+        "nanoda_max_rss_gib": 2.666,
+        "proc_swaps": 0
+      }
+    ]
+  },
+  "status": "ACCEPT_ALL_4_LAYERS_AND_BLIND_REFEREE_PASS",
+  "blind_referee": {
+    "verdict": "ACCEPT",
+    "p0_count": 0,
+    "p1_count": 0,
+    "p2_count": 3,
+    "audited_files": [
+      "verify/stripped/LeechT8Core.stripped.lean",
+      "verify/stripped/LeechT8BurnsideData.stripped.lean",
+      "verify/stripped/LeechT8InnerBallData.stripped.lean",
+      "verify/stripped/LeechT8Defs.stripped.lean",
+      "verify/stripped/LeechT8CertKernel.stripped.lean",
+      "verify/stripped/LeechT8Proofs.stripped.lean",
+      "verify/stripped/LeechT8CertCanary.stripped.lean",
+      "verify/stripped/LeechT8Spec.stripped.lean"
+    ],
+    "report_path": "verify/BLIND_REFEREE_REPORT.md",
+    "independent_checks_confirmed": [
+      "Golay G_24 full 4,096-codeword weight enumerator (0:1, 8:759, 12:2576, 16:759, 24:1), self-dual, d_min=8",
+      "R_4^+ 98,280 half-shell vectors pairwise distinct and S intersect (-S) = empty",
+      "301 inner-ball orbit representatives pairwise distinct and pairwise incongruent mod 8*Lambda_24",
+      "UniversalEnvelopesSound positive margins on |y| <= 1/4 (R_4) and |y| <= 3/8 (R_6) for all r in Fin 8",
+      "BaseMomentsExact k0_1329 base_1329 bit-exact across m0I, gI, qI, m0VV, 2,600 gVV, and 17,550 s4 entries",
+      "Exact E = H600Int - R^T R * 2^27 strictly diagonally dominant on all 600 rows (min margin 50,801,183,591,552, min ratio 1.6739)"
+    ],
+    "explicit_scope_caveats": [
+      "UniversalEnvelopesSound (32 transcendental trig bounds) is an explicit hypothesis to L7 (independently verified true).",
+      "BaseMomentsExact for oid=1329 is an explicit hypothesis to L7; LeechT8CertCanary certifies checkLeechOrbitNat (isInLeechInt + full 600x600 checkGersh600Nat) (BaseMomentsExact independently verified bit-exact).",
+      "Single tightest exterior orbit-box canary (oid=1329, dsBox0) verified in Lean; full 4,650-orbit (5,508-matrix) sweep remains in the verified 83.33s Int128 C/Python certifier per Axiom 7 scaling gate.",
+      "L3 verifies the Burnside arithmetic checksum (4,951 sizes dividing |Co_0| summing to 8^24) without constructing the Co_0 group action on Lambda_24/8Lambda_24; covering radius normSq(delta) <= 1/32 is an explicit hypothesis.",
+      "L6 verifies cardinality 98,280, sorted valid octads, and InLeechInt & dot24=32 for all generators; distinctness/non-antipodality and d_min(G_24)=8 were verified independently outside Lean.",
+      "L5 verifies 3-box coverage of the 8 tabulated polytope vertices; convex-hull lift and polytope derivation sit outside the frozen L1-L7 spec."
+    ]
+  }
+}

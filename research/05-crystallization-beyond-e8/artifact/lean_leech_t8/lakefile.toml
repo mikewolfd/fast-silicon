@@ -1,0 +1,38 @@
+name = "leech_t8_lean4"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["LeechT8Proofs"]
+moreLeanArgs = ["-j1"]
+
+[leanOptions]
+pp.unicode.fun = true
+relaxedAutoImplicit = false
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4.git"
+rev = "v4.36.0"
+
+[[lean_lib]]
+name = "LeechT8Core"
+
+[[lean_lib]]
+name = "LeechT8Defs"
+
+[[lean_lib]]
+name = "LeechT8BurnsideData"
+
+[[lean_lib]]
+name = "LeechT8InnerBallData"
+
+[[lean_lib]]
+name = "LeechT8CertKernel"
+
+[[lean_lib]]
+name = "LeechT8Spec"
+
+[[lean_lib]]
+name = "LeechT8Proofs"
+
+[[lean_lib]]
+name = "LeechT8CertCanary"
