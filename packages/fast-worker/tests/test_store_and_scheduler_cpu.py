@@ -4694,6 +4694,149 @@ def test_strict_reservation_distinguishes_transient_settle_vs_os_daemon_fs_fvof(
     assert sel_agx_only.selected_job.job_id == "gpu-1"
 
 
+def test_lower_priority_strict_bench_does_not_steal_reservation_ahead_of_urgent_gpu_waiter_fs_r5fi(
+    tmp_path: Path,
+) -> None:
+    """fs-r5fi: lower-priority exclusive_bench must not reserve node ahead of strictly higher-priority queued jobs."""
+    store = StateStore(tmp_path / "strict_prio_inversion.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=10.0,
+        )
+        # 1. Active GPU decode job occupies the 1 GPU slot (with non-critical CLTM clamping).
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "active.py"], priority=-5, mem_gb=6.0),
+            job_id="gpu-active",
+            now=10.0,
+        )
+        active_claim = store.claim_next_job("m4-pro", now=11.0)
+        assert active_claim.job is not None and active_claim.job.job_id == "gpu-active"
+
+        # 2. Queue an older prio=0 promoted exclusive_bench AND a higher-urgency prio=-5 gpu_decode.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench.py"],
+                priority=0,
+                mem_gb=6.0,
+                est_sec=240.0,
+            ),
+            job_id="bench-p0",
+            now=12.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU,
+                ["python", "urgent.py"],
+                priority=-5,
+                mem_gb=6.0,
+                est_sec=60.0,
+            ),
+            job_id="gpu-urgent",
+            now=2000.0,
+        )
+
+        # Even after bench-p0 hits max_wait_sec promotion (still eff_prio=0 > -5) and GPU is CLTM-clamped,
+        # bench-p0 MUST NOT reserve m4-pro ahead of prio=-5 gpu-urgent!
+        busy_tel = NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=22.0,
+            agx_util_pct=100.0,
+            gpu_cltm_frac=0.95,
+            thermal_state="fair",
+            active_jobs=1,
+            active_gpu_slots=1,
+            active_mem_gb=6.0,
+        )
+        poll = store.claim_next_job("m4-pro", now=2100.0, telemetry=busy_tel)
+        assert poll.job is None
+        assert poll.needs_strict_drain is False
+        assert poll.reserved_job_id is None
+        assert store.get_node("m4-pro").reserved_strict_job_id is None
+
+        # 3. Once gpu-active finishes, prio=-5 gpu-urgent runs FIRST (not bench-p0).
+        store.complete_job(
+            "gpu-active",
+            "m4-pro",
+            active_claim.job.fencing_token,
+            JobState.SUCCEEDED,
+            0,
+            now=2105.0,
+        )
+        next_claim = store.claim_next_job(
+            "m4-pro",
+            now=2106.0,
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.PRESSURED,
+                free_uma_gb=28.0,
+                agx_util_pct=0.0,
+                gpu_cltm_frac=0.80,
+                thermal_state="fair",
+            ),
+        )
+        assert next_claim.job is not None and next_claim.job.job_id == "gpu-urgent"
+
+        # 4. Now queue an equal-priority prio=0 gpu_decode cutter while gpu-urgent runs:
+        #    with no prio < 0 waiters left, bench-p0 (prio=0) MUST reserve ahead of prio=0 cutter (fs-zk8k preserved)!
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU,
+                ["python", "cutter.py"],
+                priority=0,
+                mem_gb=6.0,
+                est_sec=10.0,
+            ),
+            job_id="gpu-p0-cutter",
+            now=2107.0,
+        )
+        drain_eq = store.claim_next_job("m4-pro", now=2108.0, telemetry=busy_tel)
+        assert drain_eq.job is None
+        assert drain_eq.needs_strict_drain is True
+        assert drain_eq.reserved_job_id == "bench-p0"
+        assert store.get_node("m4-pro").reserved_strict_job_id == "bench-p0"
+
+        # 5. If another urgent prio=-5 waiter arrives later while bench-p0 is reserved and active job is still running,
+        #    the stale lower-priority reservation clears so prio=-5 runs next.
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU,
+                ["python", "urgent2.py"],
+                priority=-5,
+                mem_gb=6.0,
+                est_sec=30.0,
+            ),
+            job_id="gpu-urgent-2",
+            now=2109.0,
+        )
+        recheck = store.claim_next_job("m4-pro", now=2110.0, telemetry=busy_tel)
+        assert recheck.job is None
+        assert recheck.needs_strict_drain is False
+        assert store.get_node("m4-pro").reserved_strict_job_id is None
+
+        # 6. A prio=-5 waiter targeting a DIFFERENT node must NOT block bench-p0 from reserving m4-pro.
+        store.cancel_job("gpu-urgent-2", now=2111.0)
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU,
+                ["python", "other_node.py"],
+                priority=-5,
+                mem_gb=6.0,
+                require={"node_id": "m5-other"},
+            ),
+            job_id="gpu-other-node",
+            now=2112.0,
+        )
+        drain_other = store.claim_next_job("m4-pro", now=2113.0, telemetry=busy_tel)
+        assert drain_other.needs_strict_drain is True
+        assert drain_other.reserved_job_id == "bench-p0"
+    finally:
+        store.close()
+
+
+
 
 
 

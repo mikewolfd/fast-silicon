@@ -6,7 +6,7 @@ Pure Python 3.12+ standard library only.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from typing import Any, Protocol, runtime_checkable
 
@@ -915,6 +915,64 @@ class BoPFAgedSJFPolicy:
         total = coolness + drfh_headroom + locality + fit_bonus
         return NodeScore(node_id=node.node_id, score=round(total, 4), breakdown=breakdown)
 
+    def _has_strictly_higher_priority_waiter(
+        self,
+        node: NodeRecord,
+        queues: Mapping[str, QueueConfig],
+        queued_jobs: Sequence[JobRecord],
+        active_jobs_on_node: Sequence[JobRecord],
+        now: float,
+        *,
+        strict_job_id: str,
+        strict_effective_priority: int,
+    ) -> bool:
+        """True if a strictly higher-urgency non-strict job can run on ``node`` once active jobs finish."""
+        tel = node.telemetry
+        active_mem = sum(j.mem_gb for j in active_jobs_on_node)
+        idle_free_uma = (
+            min(node.caps.mem_gb, tel.free_uma_gb + active_mem)
+            if (tel.free_uma_gb is not None and active_mem > 0.0)
+            else tel.free_uma_gb
+        )
+        idle_burden = (
+            BurdenState.IDLE
+            if tel.burden_state in (BurdenState.BUSY_MANAGED, BurdenState.RESERVING_STRICT)
+            else tel.burden_state
+        )
+        idle_node = replace(
+            node,
+            reserved_strict_job_id=None,
+            telemetry=replace(
+                tel,
+                burden_state=idle_burden,
+                free_uma_gb=idle_free_uma,
+                active_jobs=0,
+                active_mem_gb=0.0,
+                active_cpu_cores=0,
+                active_gpu_slots=0,
+                active_ane_slots=0,
+            ),
+        )
+        for job in queued_jobs:
+            if job.job_id == strict_job_id or job.state != JobState.QUEUED:
+                continue
+            if job.not_before is not None and job.not_before > now:
+                continue
+            is_strict = (
+                job.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+                or job.quiesce == QuiesceMode.STRICT
+            )
+            if is_strict:
+                continue
+            queue = queues.get(job.queue)
+            if queue is None:
+                continue
+            if self.score_job(job, queue, now).effective_priority >= strict_effective_priority:
+                continue
+            if self.can_node_admit(idle_node, queue, job, ()).admitted:
+                return True
+        return False
+
     def select_next_job(
         self,
         node: NodeRecord,
@@ -971,11 +1029,31 @@ class BoPFAgedSJFPolicy:
         # If a strict/exclusive_bench job is waiting only on active managed jobs to drain
         # (or on post-drain GPU CLTM cooldown while reserved), reserve the node rather than
         # admitting new lower/equal-priority jobs that would starve and re-heat it.
+        # However, never let a lower-priority strict job steal a strict reservation ahead
+        # of strictly higher-urgency non-strict jobs waiting only for the active slot (fs-r5fi).
         if strict_drain:
             top_strict_score, top_strict_job, top_strict_reason = strict_drain[0]
+            already_drained_for_reserved = (
+                not active_jobs_on_node
+                and node.reserved_strict_job_id == top_strict_job.job_id
+            )
             if (
-                not admissible
-                or top_strict_score.effective_priority <= admissible[0][0].effective_priority
+                (
+                    not admissible
+                    or top_strict_score.effective_priority <= admissible[0][0].effective_priority
+                )
+                and (
+                    already_drained_for_reserved
+                    or not self._has_strictly_higher_priority_waiter(
+                        node,
+                        queues,
+                        queued_jobs,
+                        active_jobs_on_node,
+                        now,
+                        strict_job_id=top_strict_job.job_id,
+                        strict_effective_priority=top_strict_score.effective_priority,
+                    )
+                )
             ):
                 return SelectionResult(
                     selected_job=None,
