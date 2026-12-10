@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Sequence, Set as AbstractSet
+from collections.abc import Callable, Iterator, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 import inspect
 from typing import TYPE_CHECKING, Any
@@ -24,6 +24,15 @@ from fast_shared.mtp_breaker import (
     clear_mtp_breaker_hw_cache,
     is_apple9_hw as _is_apple9,
     recommended_mtp_breaker_config as _shared_recommended_mtp_breaker_config,
+)
+from fast_shared.suffix_drafter import (
+    MOE_CPU_SUFFIX_COST,
+    MOE_C_TGT,
+    MOE_SUFFIX_MAX_DRAFT_K,
+    MOE_SUFFIX_MIN_MATCH_LEN,
+    CascadeRouterState,
+    SessionSuffixTree,
+    select_dinkelbach_draft_len,
 )
 
 from ._head import lm_head_argmax_rows, lm_head_topk_row
@@ -567,18 +576,34 @@ def _verify_constrained_mtp_round(
 
 
 class _MtpDraftTracker:
-    """Manage MTP QSA physical/rotary offsets, warmup pairs, pending repairs, and rollback."""
+    """Manage MTP QSA physical/rotary offsets, warmup pairs, bounded lazy catch-up, and rollback."""
 
-    def __init__(self, model: Qwen4LanguageModel, capacity: int) -> None:
+    def __init__(
+        self,
+        model: Qwen4LanguageModel,
+        capacity: int,
+        *,
+        max_pending_catchup: int = 64,
+    ) -> None:
         if model.mtp is None:
             raise ValueError("MTP tracker requires model.mtp to be loaded")
+        if int(max_pending_catchup) <= 0:
+            raise ValueError(
+                f"max_pending_catchup must be positive, got {max_pending_catchup}"
+            )
         self.model = model
         self.cache = model.mtp.make_cache(
             max(int(capacity), 16), batch_size=1, dtype=model._activation_dtype()
         )
+        self.max_pending_catchup: int = int(max_pending_catchup)
         self.pending_pairs: list[tuple[int, mx.array, int]] = []
+        self.catchup_calls: int = 0
+        self.catchup_tokens: int = 0
+        self.auto_flushes: int = 0
         self._saved_phys: int | None = None
         self._saved_pending: list[tuple[int, mx.array, int]] | None = None
+        self._saved_catchup_calls: int = 0
+        self._saved_catchup_tokens: int = 0
 
     def free_columns(self) -> int:
         return max(0, int(self.cache.cap) - int(self.cache.offsets[0]))
@@ -611,23 +636,73 @@ class _MtpDraftTracker:
             return
         self.model.mtp(embeds, target_streams, cache=self.cache, position_ids=position_ids)
 
+    def flush_pending(self, *, async_eval: bool = False) -> int:
+        """Flush all queued `(tok, prev_stream, rot_pos)` pairs in ONE batched MTP forward pass."""
+        if not self.pending_pairs:
+            return 0
+        n_flushed = len(self.pending_pairs)
+        toks = [pair[0] for pair in self.pending_pairs]
+        streams = (
+            self.pending_pairs[0][1]
+            if n_flushed == 1
+            else mx.concatenate([pair[1] for pair in self.pending_pairs], axis=1)
+        )
+        pos_mx = mx.array(
+            [[pair[2] for pair in self.pending_pairs]], dtype=mx.int32
+        )
+        emb = self.model.embed_tokens(mx.array([toks], dtype=mx.int32))
+        res = self.model.mtp(emb, streams, cache=self.cache, position_ids=pos_mx)
+        self.pending_pairs.clear()
+        self.catchup_calls += 1
+        self.catchup_tokens += n_flushed
+        if async_eval:
+            out_h = res[1] if isinstance(res, tuple) and len(res) >= 2 else res
+            if isinstance(out_h, mx.array):
+                mx.async_eval(out_h)
+        return n_flushed
+
+    def enqueue_committed_pairs(
+        self,
+        committed_inputs: Sequence[int],
+        seed_streams: mx.array,
+        target_streams: mx.array,
+        round_start_pos: int,
+        *,
+        max_pending: int | None = None,
+    ) -> int:
+        """Queue committed `(tok, prev_stream, rot_pos)` pairs with <=64-tok auto-flush-on-full."""
+        limit = (
+            self.max_pending_catchup
+            if max_pending is None
+            else max(1, int(max_pending))
+        )
+        n_new = len(committed_inputs)
+        if n_new <= 0:
+            return 0
+        flushed = 0
+        if self.pending_pairs and (len(self.pending_pairs) + n_new) > limit:
+            flushed += self.flush_pending(async_eval=True)
+            self.auto_flushes += 1
+        base_pos = int(round_start_pos)
+        for idx_p, ptok in enumerate(committed_inputs):
+            stream_i = (
+                seed_streams
+                if idx_p == 0
+                else target_streams[:, idx_p - 1 : idx_p, :]
+            )
+            self.pending_pairs.append((int(ptok), stream_i, base_pos + idx_p - 1))
+            if len(self.pending_pairs) >= limit:
+                flushed += self.flush_pending(async_eval=True)
+                self.auto_flushes += 1
+        return flushed
+
     def begin_round(self) -> None:
         """Save round-start boundary and lazily flush any pending committed pairs."""
         self._saved_phys = int(self.cache.offsets[0])
         self._saved_pending = list(self.pending_pairs)
-        if self.pending_pairs:
-            toks = [pair[0] for pair in self.pending_pairs]
-            streams = (
-                self.pending_pairs[0][1]
-                if len(self.pending_pairs) == 1
-                else mx.concatenate([pair[1] for pair in self.pending_pairs], axis=1)
-            )
-            pos_mx = mx.array(
-                [[pair[2] for pair in self.pending_pairs]], dtype=mx.int32
-            )
-            emb = self.model.embed_tokens(mx.array([toks], dtype=mx.int32))
-            self.model.mtp(emb, streams, cache=self.cache, position_ids=pos_mx)
-            self.pending_pairs.clear()
+        self._saved_catchup_calls = self.catchup_calls
+        self._saved_catchup_tokens = self.catchup_tokens
+        self.flush_pending(async_eval=False)
 
     def commit(
         self,
@@ -692,6 +767,8 @@ class _MtpDraftTracker:
                 )
         if self._saved_pending is not None:
             self.pending_pairs = list(self._saved_pending)
+        self.catchup_calls = self._saved_catchup_calls
+        self.catchup_tokens = self._saved_catchup_tokens
         self._saved_phys = None
         self._saved_pending = None
 
@@ -732,7 +809,69 @@ def _stop_reason(state: Qwen4B1State, picked: int) -> str:
     return "stop"
 
 
-def run_decode_mtp(
+def _draft_suffix_candidates(
+    suffix_drafter: SessionSuffixTree,
+    draft_ctx: Sequence[int],
+    *,
+    suffix_avail: int,
+    m_pend: int,
+    eff_suffix_max_k: int,
+    eff_suffix_min_match_len: int,
+    ewma_suffix_p: float,
+    matcher: Any,
+    stop_ids: AbstractSet[int],
+    helper: Any,
+    vocab_size: int,
+    new_to_old: np.ndarray | None,
+    old_to_new: np.ndarray | None,
+) -> list[int]:
+    """Build MoE Dinkelbach-optimal linear suffix drafts with zero-clone `WhitespaceGuard` preservation."""
+    if suffix_avail < 1 or not draft_ctx:
+        return []
+    guard = getattr(matcher, "whitespace_guard", None) if matcher is not None else None
+    pre_live = None
+    pre_hist = None
+    if guard is not None:
+        pre_live = (guard.in_string, guard.escaped, guard.run)
+        pre_hist = list(guard._history)
+    try:
+        cand = suffix_drafter.draft_tree(
+            draft_ctx,
+            budget=1 + suffix_avail,
+            matcher=matcher,
+            stop_token_ids=stop_ids,
+            json_gram=helper,
+            vocab_size=vocab_size,
+            new_to_old=new_to_old,
+            old_to_new=old_to_new,
+            strict_ff_boundary=False,
+            auto_sync=False,
+            linear_only=True,
+        )
+    finally:
+        if guard is not None and pre_hist is not None:
+            if (guard.in_string, guard.escaped, guard.run) != pre_live:
+                raise RuntimeError(
+                    "WhitespaceGuard live state drifted across speculative suffix rollback"
+                )
+            guard._history[:] = pre_hist
+
+    if cand.num_drafts <= 0 or cand.match_len < eff_suffix_min_match_len:
+        return []
+    raw_drafts = [int(t) for t in cand.tokens[1:]]
+    p_hat = min(0.97, max(0.35, 0.5 * ewma_suffix_p + 0.5 * float(cand.confidence)))
+    w_opt = select_dinkelbach_draft_len(
+        p_hat,
+        min(len(raw_drafts), suffix_avail),
+        cost_curve=MOE_C_TGT,
+        max_w=eff_suffix_max_k,
+        base_rows=m_pend,
+        fixed_overhead=MOE_CPU_SUFFIX_COST,
+    )
+    return raw_drafts[:w_opt] if w_opt > 0 else []
+
+
+def _iter_decode_mtp(
     engine: FastQwen4Engine,
     state: Qwen4B1State,
     *,
@@ -744,8 +883,14 @@ def run_decode_mtp(
     deferred_replay: bool | None = None,
     ff_splice: bool | None = None,
     ple_packed_caches: dict[int, Any] | None = None,
-) -> GenerationItem:
-    """Run exact `B == 1` Lightning MTP speculative decode from a `Qwen4B1State`."""
+    suffix_drafter: SessionSuffixTree | None = None,
+    preserve_session: bool = False,
+    suffix_max_draft_k: int = MOE_SUFFIX_MAX_DRAFT_K,
+    suffix_min_match_len: int = MOE_SUFFIX_MIN_MATCH_LEN,
+    cascade_hysteresis_k0: int = 1,
+    max_pending_catchup: int = 64,
+) -> Iterator[tuple[list[int], GenerationItem | None]]:
+    """Stream verified token batches for exact `B == 1` Lightning MTP (+ optional `SessionSuffixTree` cascade)."""
     if state.temperature > 0.0:
         raise ValueError("Lightning MTP requires greedy decoding (temperature == 0.0)")
     if state.telemetry is not None:
@@ -759,6 +904,22 @@ def run_decode_mtp(
     if not (1 <= k_cfg <= MAX_MTP_DRAFT_K):
         raise ValueError(
             f"draft_k must be in [1, {MAX_MTP_DRAFT_K}]; got {draft_k}"
+        )
+    eff_suffix_max_k = int(suffix_max_draft_k)
+    if not (1 <= eff_suffix_max_k <= MAX_MTP_DRAFT_K):
+        raise ValueError(
+            f"suffix_max_draft_k must be in [1, {MAX_MTP_DRAFT_K}]; got {suffix_max_draft_k}"
+        )
+    eff_suffix_min_match_len = max(2, int(suffix_min_match_len))
+    eff_hysteresis_k0 = int(cascade_hysteresis_k0)
+    if eff_hysteresis_k0 < 1:
+        raise ValueError(
+            f"cascade_hysteresis_k0 must be >= 1; got {cascade_hysteresis_k0}"
+        )
+    eff_max_pending_catchup = int(max_pending_catchup)
+    if eff_max_pending_catchup < 1:
+        raise ValueError(
+            f"max_pending_catchup must be >= 1; got {max_pending_catchup}"
         )
 
     with engine._lock:
@@ -811,6 +972,14 @@ def run_decode_mtp(
             )
             breaker = _MtpCircuitBreaker(eff_breaker_cfg)
 
+        router = CascadeRouterState(
+            hysteresis_k0=eff_hysteresis_k0,
+            mtp_breaker=breaker,
+        )
+        ewma_suffix_p: float = 0.85
+        max_lq_observed: int = 1
+        max_suffix_lq_observed: int = 0
+
         mtp_stats: dict[str, Any] = {
             "mode": mode,
             "single_submission": bool(helper is None and single_sub),
@@ -832,10 +1001,31 @@ def run_decode_mtp(
             ),
             "circuit_breaker_trailing_tpr": None,
             "deferred_replay": eff_deferred_replay,
+            "cascade_enabled": bool(suffix_drafter is not None),
+            "suffix_max_draft_k": eff_suffix_max_k if suffix_drafter is not None else 0,
+            "suffix_rounds": 0,
+            "suffix_drafted": 0,
+            "suffix_accepted": 0,
+            "mtp_rounds": 0,
+            "mtp_drafted": 0,
+            "mtp_accepted": 0,
+            "k0_steps": 0,
+            "hysteresis_suppressed_steps": 0,
+            "transitions_suffix_to_mtp": 0,
+            "transitions_mtp_to_suffix": 0,
+            "mtp_catchup_calls": 0,
+            "mtp_catchup_tokens": 0,
+            "mtp_auto_flushes": 0,
+            "max_lq_observed": 1,
+            "max_suffix_lq_observed": 0,
+            "suffix_ring_bytes": (
+                int(suffix_drafter.memory_bytes()) if suffix_drafter is not None else 0
+            ),
         }
         engine.last_mtp_stats = mtp_stats
 
         output = list(state.output_ids)
+        init_out_len = len(output)
         context = list(state.context_ids)
         remaining = int(state.remaining_tokens)
         p = int(state.next_position)
@@ -893,11 +1083,21 @@ def run_decode_mtp(
                 and (helper is None or len(output) >= len(helper.upfront_ff))
             ):
                 reason = "stop"
+            new_step0 = output[init_out_len:]
+            if suffix_drafter is not None and preserve_session:
+                suffix_drafter.begin_request(context + new_step0)
+            if new_step0:
+                yield list(new_step0), None
             text = engine.tokenizer.decode(output, skip_special_tokens=True)
-            return GenerationItem(text, output, reason, None)
+            yield [], GenerationItem(text, output, reason, None)
+            return
+
+        yield [int(anchor)], None
 
         tracker = mtp_tracker or _MtpDraftTracker(
-            model, max(remaining + MAX_MTP_DRAFT_K + 4, 16)
+            model,
+            max(remaining + MAX_MTP_DRAFT_K + 4, 16),
+            max_pending_catchup=eff_max_pending_catchup,
         )
         explicit_ple_caches = ple_packed_caches is not None
         if not explicit_ple_caches:
@@ -949,6 +1149,8 @@ def run_decode_mtp(
         )
         eng_old_to_new = getattr(engine, "old_to_new", None)
         model_vocab_sz = int(model.config.vocab_size)
+        suffix_n2o = None if has_cold_head else getattr(engine, "new_to_old", None)
+        suffix_o2n = None if has_cold_head else eng_old_to_new
 
         def _can_bypass_ff_tok(tid: int) -> bool:
             if tid in stop_ids or not (0 <= tid < model_vocab_sz):
@@ -965,111 +1167,642 @@ def run_decode_mtp(
             )
 
         pending_tokens: list[int] = [int(anchor)]
+        draft_ctx: list[int] = list(context) + list(pending_tokens)
+        if suffix_drafter is not None:
+            suffix_drafter.begin_request(draft_ctx)
         max_verify_rows = MAX_MTP_VERIFY_ROWS if eff_verify_exact else 32
         mtp_exhausted = False
 
-        while remaining > 0:
-            if matcher is not None and matcher.is_stopped():
-                reason = "stop"
-                break
+        def _sync_cascade_stats() -> None:
+            mtp_stats["suffix_rounds"] = router.suffix_verify_calls
+            mtp_stats["suffix_drafted"] = router.suffix_proposed
+            mtp_stats["suffix_accepted"] = router.suffix_accepted
+            mtp_stats["mtp_rounds"] = router.mtp_verify_calls
+            mtp_stats["mtp_drafted"] = router.mtp_proposed
+            mtp_stats["mtp_accepted"] = router.mtp_accepted
+            mtp_stats["k0_steps"] = router.k0_steps
+            mtp_stats["hysteresis_suppressed_steps"] = router.hysteresis_suppressed_steps
+            mtp_stats["transitions_suffix_to_mtp"] = router.transitions_suffix_to_mtp
+            mtp_stats["transitions_mtp_to_suffix"] = router.transitions_mtp_to_suffix
+            mtp_stats["mtp_catchup_calls"] = tracker.catchup_calls
+            mtp_stats["mtp_catchup_tokens"] = tracker.catchup_tokens
+            mtp_stats["mtp_auto_flushes"] = tracker.auto_flushes
+            mtp_stats["max_lq_observed"] = max_lq_observed
+            mtp_stats["max_suffix_lq_observed"] = max_suffix_lq_observed
 
-            # When a spliced FF pending run fills/exceeds `max_verify_rows`, flush its prefix
-            # in exact-verify chunks (`<= max_verify_rows`) via `forward_verify_mtp` to preserve
-            # 0.0 ULP exact parity with `T=1` decode and keep cache commits transactionally atomic.
-            if len(pending_tokens) >= max_verify_rows and (
-                remaining > 1 or len(pending_tokens) > max_verify_rows
-            ):
-                prefix = pending_tokens[:-1]
-                for off in range(0, len(prefix), max_verify_rows):
-                    chunk = prefix[off : off + max_verify_rows]
-                    c_len = len(chunk)
-                    chunk_np = np.asarray([chunk], dtype=np.int32)
-                    chunk_pos = mx.arange(p, p + c_len, dtype=mx.int32)[None, :]
-                    x_pre, _, tx_pre = model.forward_verify_mtp(
-                        mx.array(chunk_np, dtype=mx.int32),
+        try:
+            while remaining > 0:
+                if matcher is not None and matcher.is_stopped():
+                    reason = "stop"
+                    break
+
+                # When a spliced FF pending run fills/exceeds `max_verify_rows`, flush its prefix
+                # in exact-verify chunks (`<= max_verify_rows`) via `forward_verify_mtp` to preserve
+                # 0.0 ULP exact parity with `T=1` decode and keep cache commits transactionally atomic.
+                if len(pending_tokens) >= max_verify_rows and (
+                    remaining > 1 or len(pending_tokens) > max_verify_rows
+                ):
+                    prefix = pending_tokens[:-1]
+                    for off in range(0, len(prefix), max_verify_rows):
+                        chunk = prefix[off : off + max_verify_rows]
+                        c_len = len(chunk)
+                        max_lq_observed = max(max_lq_observed, c_len)
+                        chunk_np = np.asarray([chunk], dtype=np.int32)
+                        chunk_pos = mx.arange(p, p + c_len, dtype=mx.int32)[None, :]
+                        x_pre, _, tx_pre = model.forward_verify_mtp(
+                            mx.array(chunk_np, dtype=mx.int32),
+                            cache,
+                            position_ids=chunk_pos,
+                            host_token_ids=chunk_np,
+                            exact_order=eff_verify_exact,
+                            deferred_replay=eff_deferred_replay,
+                            **ple_cache_kw,
+                        )
+                        try:
+                            mx.eval(x_pre[1])  # guard: allow-eval
+                            streams_pre = x_pre[1]
+                            tx_pre.commit(c_len, chunk)
+                        except BaseException:
+                            tx_pre.rollback()
+                            raise
+                        if not mtp_exhausted and c_len <= (
+                            tracker.free_columns() - len(tracker.pending_pairs)
+                        ):
+                            tracker.enqueue_committed_pairs(
+                                chunk,
+                                seed_streams,
+                                streams_pre,
+                                p,
+                                max_pending=eff_max_pending_catchup,
+                            )
+                        else:
+                            mtp_exhausted = True
+                        context.extend(chunk)
+                        p += c_len
+                        seed_streams = streams_pre[:, -1:, :]
+                    pending_tokens = [pending_tokens[-1]]
+                    mtp_stats["ff_prefix_flushes"] += 1
+
+                m_pend = len(pending_tokens)
+                free_target = _free_target_columns(cache)
+                free_mtp = (
+                    0
+                    if mtp_exhausted
+                    else (tracker.free_columns() - len(tracker.pending_pairs))
+                )
+                k_eff = min(
+                    k_cfg,
+                    MAX_MTP_DRAFT_K,
+                    max_verify_rows - m_pend,
+                    remaining - 1,
+                    free_target - m_pend,
+                    free_mtp - (m_pend - 1),
+                )
+                if breaker is not None and breaker.tripped:
+                    k_eff = 0
+
+                suffix_drafts: list[int] = []
+                if suffix_drafter is not None:
+                    suffix_max_rows = min(max_verify_rows, 1 + eff_suffix_max_k)
+                    suffix_avail = min(
+                        eff_suffix_max_k,
+                        suffix_max_rows - m_pend,
+                        remaining - 1,
+                        free_target - m_pend,
+                    )
+                    if suffix_avail >= 1:
+                        suffix_drafts = _draft_suffix_candidates(
+                            suffix_drafter,
+                            draft_ctx,
+                            suffix_avail=suffix_avail,
+                            m_pend=m_pend,
+                            eff_suffix_max_k=eff_suffix_max_k,
+                            eff_suffix_min_match_len=eff_suffix_min_match_len,
+                            ewma_suffix_p=ewma_suffix_p,
+                            matcher=matcher,
+                            stop_ids=stop_ids,
+                            helper=helper,
+                            vocab_size=model_vocab_sz,
+                            new_to_old=suffix_n2o,
+                            old_to_new=suffix_o2n,
+                        )
+
+                if suffix_drafter is not None:
+                    route = router.choose_route(
+                        suffix_drafts,
+                        has_mtp=(not mtp_exhausted),
+                        seed_valid=True,
+                        safe_k_mtp=max(0, k_eff),
+                    )
+                else:
+                    route = "mtp" if k_eff >= 1 else "k0"
+
+                if route == "k0":
+                    # Ordinary exact step for the final token, tight boundary, hysteresis k0, or multi-pending tail.
+                    verify_inputs = list(pending_tokens)
+                    max_lq_observed = max(max_lq_observed, m_pend)
+                    in_mx = mx.array([verify_inputs], dtype=mx.int32)
+                    pos_mx = mx.arange(p, p + m_pend, dtype=mx.int32)[None, :]
+                    host_ids = (
+                        None
+                        if (helper is None and single_sub)
+                        else np.asarray([verify_inputs], dtype=np.int32)
+                    )
+                    x_step, am_mx, tx = model.forward_verify_mtp(
+                        in_mx,
                         cache,
-                        position_ids=chunk_pos,
-                        host_token_ids=chunk_np,
+                        position_ids=pos_mx,
+                        host_token_ids=host_ids,
                         exact_order=eff_verify_exact,
                         deferred_replay=eff_deferred_replay,
                         **ple_cache_kw,
                     )
+                    matcher_consumed = 0
                     try:
-                        mx.eval(x_pre[1])  # guard: allow-eval
-                        streams_pre = x_pre[1]
-                        tx_pre.commit(c_len, chunk)
+                        mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
+                        act_last = int(am_mx[0, m_pend - 1].item())
+                        mixed_step, streams_step = x_step
+                        if helper is not None and matcher is not None:
+                            v_ord = _verify_constrained_mtp_round(
+                                matcher,
+                                pending_tokens,
+                                (),
+                                lambda row_idx, out_so_far: _choose_verify_row(
+                                    engine,
+                                    mixed_step[0, row_idx],
+                                    act_last,
+                                    out_so_far,
+                                    helper,
+                                    matcher,
+                                    state,
+                                    mtp_stats,
+                                ),
+                                output_prefix=output,
+                                remaining=remaining,
+                                stop_ids=stop_ids,
+                                stop_reason_fn=lambda tok: _stop_reason(state, tok),
+                                is_repeat_abort_fn=_check_repeat_abort
+                                if state.loop_abort
+                                else None,
+                                can_bypass_ff_fn=_can_bypass_ff_tok,
+                                ff_splice=eff_ff_splice,
+                                default_reason=reason,
+                            )
+                            matcher_consumed = int(v_ord["matcher_consumed"])
+                            tx.commit(m_pend, verify_inputs)
+                            if not v_ord["done"] and not (
+                                breaker is not None and breaker.tripped
+                            ):
+                                if not mtp_exhausted and m_pend <= (
+                                    tracker.free_columns() - len(tracker.pending_pairs)
+                                ):
+                                    tracker.enqueue_committed_pairs(
+                                        verify_inputs,
+                                        seed_streams,
+                                        streams_step,
+                                        p,
+                                        max_pending=eff_max_pending_catchup,
+                                    )
+                                else:
+                                    mtp_exhausted = True
+                            staged_ord = list(v_ord["staged_output"])
+                            output.extend(staged_ord)
+                            remaining -= len(staged_ord)
+                            context.extend(verify_inputs)
+                            draft_ctx.extend(staged_ord)
+                            if suffix_drafter is not None and staged_ord:
+                                suffix_drafter.commit_tokens(staged_ord)
+                            p += m_pend
+                            mtp_stats["ordinary_steps"] += 1
+                            mtp_stats["ff_bypassed"] += int(v_ord["ff_bypassed"])
+                            mtp_stats["ff_spliced"] += int(v_ord["ff_spliced"])
+                            if staged_ord:
+                                yield staged_ord, None
+                            if v_ord["done"]:
+                                reason = str(v_ord["reason"])
+                                break
+                            next_pend = list(v_ord["next_pending"])
+                            assert next_pend
+                            pending_tokens = next_pend
+                            seed_streams = streams_step[:, m_pend - 1 : m_pend, :]
+                        else:
+                            picked = _choose_verify_row(
+                                engine,
+                                mixed_step[0, m_pend - 1],
+                                act_last,
+                                output,
+                                helper,
+                                matcher,
+                                state,
+                                mtp_stats,
+                            )
+                            done = False
+                            staged_reason = reason
+                            staged_tok: int | None = None
+                            if picked < 0:
+                                staged_reason = "invalid_logits"
+                                done = True
+                            elif picked in stop_ids:
+                                staged_reason = _stop_reason(state, picked)
+                                done = True
+                            else:
+                                staged_tok = picked
+                                cand_out = output + [picked]
+                                if state.loop_abort and _is_repeat_abort(
+                                    cand_out, matcher, engine.tokenizer
+                                ):
+                                    staged_reason = "loop"
+                                    done = True
+                                elif remaining - 1 <= 0:
+                                    staged_reason = "length"
+                                    done = True
+                            tx.commit(m_pend, verify_inputs)
+                            if not done and not (
+                                breaker is not None and breaker.tripped
+                            ):
+                                if not mtp_exhausted and m_pend <= (
+                                    tracker.free_columns() - len(tracker.pending_pairs)
+                                ):
+                                    tracker.enqueue_committed_pairs(
+                                        verify_inputs,
+                                        seed_streams,
+                                        streams_step,
+                                        p,
+                                        max_pending=eff_max_pending_catchup,
+                                    )
+                                else:
+                                    mtp_exhausted = True
+                            if staged_tok is not None:
+                                output.append(staged_tok)
+                                remaining -= 1
+                                draft_ctx.append(staged_tok)
+                                if suffix_drafter is not None:
+                                    suffix_drafter.commit_tokens([staged_tok])
+                            context.extend(verify_inputs)
+                            p += m_pend
+                            mtp_stats["ordinary_steps"] += 1
+                            if staged_tok is not None:
+                                yield [staged_tok], None
+                            if done:
+                                reason = staged_reason
+                                break
+                            assert staged_tok is not None
+                            pending_tokens = [staged_tok]
+                            seed_streams = streams_step[:, m_pend - 1 : m_pend, :]
                     except BaseException:
-                        tx_pre.rollback()
+                        if matcher_consumed > 0 and matcher is not None:
+                            matcher.rollback(matcher_consumed)
+                        tx.rollback()
                         raise
-                    if not mtp_exhausted and c_len <= (
-                        tracker.free_columns() - len(tracker.pending_pairs)
-                    ):
-                        for idx_p, ptok in enumerate(chunk):
-                            stream_i = (
-                                seed_streams
-                                if idx_p == 0
-                                else streams_pre[:, idx_p - 1 : idx_p, :]
-                            )
-                            tracker.pending_pairs.append(
-                                (int(ptok), stream_i, p + idx_p - 1)
-                            )
-                    else:
-                        mtp_exhausted = True
-                    context.extend(chunk)
-                    p += c_len
-                    seed_streams = streams_pre[:, -1:, :]
-                pending_tokens = [pending_tokens[-1]]
-                mtp_stats["ff_prefix_flushes"] += 1
+                    continue
 
-            m_pend = len(pending_tokens)
-            free_target = _free_target_columns(cache)
-            free_mtp = (
-                0
-                if mtp_exhausted
-                else (tracker.free_columns() - len(tracker.pending_pairs))
-            )
-            k_eff = min(
-                k_cfg,
-                MAX_MTP_DRAFT_K,
-                max_verify_rows - m_pend,
-                remaining - 1,
-                free_target - m_pend,
-                free_mtp - (m_pend - 1),
-            )
+                is_suffix_route = route == "suffix"
 
-            if k_eff < 1:
-                # Ordinary exact step for the final token, tight boundary, or multi-pending tail.
-                verify_inputs = list(pending_tokens)
-                in_mx = mx.array([verify_inputs], dtype=mx.int32)
-                pos_mx = mx.arange(p, p + m_pend, dtype=mx.int32)[None, :]
-                host_ids = (
-                    None
-                    if (helper is None and single_sub)
-                    else np.asarray([verify_inputs], dtype=np.int32)
-                )
-                x_step, am_mx, tx = model.forward_verify_mtp(
-                    in_mx,
-                    cache,
-                    position_ids=pos_mx,
-                    host_token_ids=host_ids,
-                    exact_order=eff_verify_exact,
-                    deferred_replay=eff_deferred_replay,
-                    **ple_cache_kw,
-                )
-                matcher_consumed = 0
-                try:
-                    mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
-                    act_last = int(am_mx[0, m_pend - 1].item())
-                    mixed_step, streams_step = x_step
-                    if helper is not None and matcher is not None:
-                        v_ord = _verify_constrained_mtp_round(
+                if helper is None:
+                    # --- Unconstrained prose: zero-cost Suffix linear verify OR Lightning MTP ---
+                    anchor = pending_tokens[0]
+                    if not is_suffix_route:
+                        tracker.begin_round()
+                    tx = None
+                    try:
+                        drafts_mx: mx.array | None = None
+                        if is_suffix_route:
+                            draft_ids = list(suffix_drafts)
+                            n_draft = len(draft_ids)
+                            verify_inputs = [anchor] + draft_ids
+                            max_lq_observed = max(max_lq_observed, len(verify_inputs))
+                            max_suffix_lq_observed = max(
+                                max_suffix_lq_observed, len(verify_inputs)
+                            )
+                            pos_verify = mx.arange(
+                                p, p + n_draft + 1, dtype=mx.int32
+                            )[None, :]
+                        else:
+                            n_draft = k_eff
+                            max_lq_observed = max(max_lq_observed, 1 + n_draft)
+                            cur_tok_mx = mx.array([[anchor]], dtype=mx.int32)
+                            cur_streams = seed_streams
+                            draft_toks_mx: list[mx.array] = []
+                            for j in range(n_draft):
+                                pos_j = mx.array([[p - 1 + j]], dtype=mx.int32)
+                                emb_j = model.embed_tokens(cur_tok_mx)
+                                d_mixed, cur_streams = model.mtp(
+                                    emb_j,
+                                    cur_streams,
+                                    cache=tracker.cache,
+                                    position_ids=pos_j,
+                                )
+                                act_idx = lm_head_argmax_rows(d_mixed, model.lm_head)
+                                safe_idx = mx.maximum(
+                                    act_idx, mx.array(0, dtype=mx.int32)
+                                )
+                                orig_tok = (
+                                    safe_idx
+                                    if remap_mx is None
+                                    else remap_mx[safe_idx]
+                                )
+                                draft_tok_mx = mx.where(
+                                    act_idx < 0,
+                                    mx.array(-1, dtype=mx.int32),
+                                    orig_tok,
+                                )
+                                draft_toks_mx.append(draft_tok_mx)
+                                cur_tok_mx = orig_tok
+                            drafts_mx = mx.concatenate(draft_toks_mx, axis=1)  # [1, K]
+                            pos_verify = mx.arange(
+                                p, p + n_draft + 1, dtype=mx.int32
+                            )[None, :]
+
+                        if single_sub:
+                            # True single-submission zero-sync graph: ONE mx.eval before any host ID read!
+                            if drafts_mx is None:
+                                verify_in = mx.array([verify_inputs], dtype=mx.int32)
+                            else:
+                                safe_drafts = mx.where(
+                                    drafts_mx < 0,
+                                    mx.array(0, dtype=mx.int32),
+                                    drafts_mx,
+                                )
+                                verify_in = mx.concatenate(
+                                    [
+                                        mx.array([[anchor]], dtype=mx.int32),
+                                        safe_drafts,
+                                    ],
+                                    axis=1,
+                                )
+                            x_step, am_mx, tx = model.forward_verify_mtp(
+                                verify_in,
+                                cache,
+                                position_ids=pos_verify,
+                                exact_order=eff_verify_exact,
+                                deferred_replay=eff_deferred_replay,
+                                **ple_cache_kw,
+                            )
+                            if drafts_mx is None:
+                                mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
+                            else:
+                                mx.eval(drafts_mx, am_mx, x_step[0], x_step[1])  # guard: allow-eval
+                                draft_ids = [int(v) for v in drafts_mx[0].tolist()]
+                                verify_inputs = [anchor] + [
+                                    max(t, 0) for t in draft_ids
+                                ]
+                        else:
+                            # Host-backed PLE: 1 eval on suffix (CPU drafts already known) or 2 evals on MTP.
+                            if drafts_mx is not None:
+                                mx.eval(drafts_mx)  # guard: allow-eval
+                                draft_ids = [int(v) for v in drafts_mx[0].tolist()]
+                                verify_inputs = [anchor] + [
+                                    max(t, 0) for t in draft_ids
+                                ]
+                            verify_np = np.asarray([verify_inputs], dtype=np.int32)
+                            x_step, am_mx, tx = model.forward_verify_mtp(
+                                mx.array(verify_np, dtype=mx.int32),
+                                cache,
+                                position_ids=pos_verify,
+                                host_token_ids=verify_np,
+                                exact_order=eff_verify_exact,
+                                deferred_replay=eff_deferred_replay,
+                                **ple_cache_kw,
+                            )
+                            mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
+
+                        am_host = [int(v) for v in am_mx[0].tolist()]
+                        mixed_step, streams_step = x_step
+
+                        staged_output: list[int] = []
+                        accepted_drafts = 0
+                        done = False
+                        staged_reason = reason
+                        next_anchor: int | None = None
+                        next_seed: mx.array | None = None
+
+                        for j in range(n_draft + 1):
+                            picked = _choose_verify_row(
+                                engine,
+                                mixed_step[0, j],
+                                am_host[j],
+                                output + staged_output,
+                                None,
+                                None,
+                                state,
+                                mtp_stats,
+                            )
+                            if picked < 0:
+                                staged_reason = "invalid_logits"
+                                done = True
+                                break
+                            if picked in stop_ids:
+                                staged_reason = _stop_reason(state, picked)
+                                done = True
+                                break
+                            staged_output.append(picked)
+                            if state.loop_abort and _is_repeat_abort(
+                                output + staged_output, None, engine.tokenizer
+                            ):
+                                staged_reason = "loop"
+                                done = True
+                                break
+                            if remaining - len(staged_output) <= 0:
+                                staged_reason = "length"
+                                done = True
+                                break
+                            if (
+                                j < n_draft
+                                and draft_ids[j] >= 0
+                                and picked == draft_ids[j]
+                            ):
+                                accepted_drafts += 1
+                                continue
+                            next_anchor = picked
+                            next_seed = streams_step[:, j : j + 1, :]
+                            break
+
+                        keep_c = 1 + accepted_drafts
+                        committed_inputs = verify_inputs[:keep_c]
+                        tx.commit(keep_c, committed_inputs)
+                        if is_suffix_route:
+                            if not done and not (
+                                breaker is not None and breaker.tripped
+                            ):
+                                if not mtp_exhausted and keep_c <= (
+                                    tracker.free_columns() - len(tracker.pending_pairs)
+                                ):
+                                    tracker.enqueue_committed_pairs(
+                                        committed_inputs,
+                                        seed_streams,
+                                        streams_step,
+                                        p,
+                                        max_pending=eff_max_pending_catchup,
+                                    )
+                                else:
+                                    mtp_exhausted = True
+                            ewma_suffix_p = 0.70 * ewma_suffix_p + 0.30 * (
+                                float(accepted_drafts) / float(max(1, n_draft))
+                            )
+                            router.record_suffix(n_draft, accepted_drafts, suffix_drafter)
+                        else:
+                            fed_inputs = [anchor] + [
+                                max(t, 0) for t in draft_ids[: n_draft - 1]
+                            ]
+                            tracker.commit(
+                                fed_inputs=fed_inputs,
+                                committed_inputs=committed_inputs,
+                                round_seed_stream=seed_streams,
+                                target_streams=streams_step,
+                                round_start_pos=p,
+                            )
+                            router.record_mtp(
+                                n_draft, accepted_drafts, observe_breaker=False
+                            )
+                        output.extend(staged_output)
+                        remaining -= len(staged_output)
+                        context.extend(committed_inputs)
+                        draft_ctx.extend(staged_output)
+                        if suffix_drafter is not None and staged_output:
+                            suffix_drafter.commit_tokens(staged_output)
+                        p += keep_c
+                        mtp_stats["rounds"] += 1
+                        mtp_stats["drafted"] += n_draft
+                        mtp_stats["accepted"] += accepted_drafts
+                        if not is_suffix_route and breaker is not None:
+                            tripped = breaker.observe(
+                                n_draft,
+                                accepted_drafts,
+                                allow_trip=bool(not done and remaining > 0),
+                            )
+                            if breaker.last_trailing_tpr is not None:
+                                mtp_stats["circuit_breaker_trailing_tpr"] = round(
+                                    breaker.last_trailing_tpr, 4
+                                )
+                            if tripped:
+                                mtp_stats["circuit_breaker_tripped"] = True
+                                mtp_stats["circuit_breaker_trip_round"] = (
+                                    breaker.trip_round
+                                )
+                                mtp_stats["circuit_breaker_reason"] = (
+                                    breaker.trip_reason
+                                )
+                        if staged_output:
+                            yield staged_output, None
+                        if done:
+                            reason = staged_reason
+                            break
+                        assert next_anchor is not None and next_seed is not None
+                        pending_tokens = [next_anchor]
+                        seed_streams = next_seed
+                        if (
+                            not is_suffix_route
+                            and breaker is not None
+                            and breaker.tripped
+                            and (
+                                suffix_drafter is None
+                                or router.suffix_verify_calls == 0
+                                or router.consec_suffix_misses >= 4
+                            )
+                        ):
+                            break
+                    except BaseException:
+                        if tx is not None:
+                            tx.rollback()
+                        if not is_suffix_route:
+                            tracker.rollback()
+                        raise
+                else:
+                    # --- Constrained JSON path: zero-cost Suffix linear verify OR `_ConstrainedMtpWalker` ---
+                    assert walker is not None and matcher is not None
+                    if not is_suffix_route:
+                        tracker.begin_round()
+                    tx = None
+                    matcher_consumed = 0
+                    try:
+                        fed_inputs: list[int] = []
+                        if is_suffix_route:
+                            draft_path = list(suffix_drafts)
+                        else:
+                            cur_streams = seed_streams
+                            # Teacher-force any multi-token pending FF anchor prefix through MTP cache.
+                            for p_idx in range(m_pend - 1):
+                                pos_p = mx.array([[p - 1 + p_idx]], dtype=mx.int32)
+                                emb_p = model.embed_tokens(
+                                    mx.array([[pending_tokens[p_idx]]], dtype=mx.int32)
+                                )
+                                _, cur_streams = model.mtp(
+                                    emb_p,
+                                    cur_streams,
+                                    cache=tracker.cache,
+                                    position_ids=pos_p,
+                                )
+                            cur_tok_mx = mx.array(
+                                [[pending_tokens[-1]]], dtype=mx.int32
+                            )
+                            top_m = min(_TOP_M_CONSTRAINED, model.lm_head.size)
+                            cands_list: list[mx.array] = []
+                            for j in range(k_eff):
+                                pos_j = mx.array(
+                                    [[p - 1 + (m_pend - 1) + j]], dtype=mx.int32
+                                )
+                                emb_j = model.embed_tokens(cur_tok_mx)
+                                d_mixed, cur_streams = model.mtp(
+                                    emb_j,
+                                    cur_streams,
+                                    cache=tracker.cache,
+                                    position_ids=pos_j,
+                                )
+                                top_act = lm_head_topk_row(
+                                    d_mixed[0, 0], model.lm_head, k=top_m
+                                )
+                                top_orig = (
+                                    top_act
+                                    if remap_mx is None
+                                    else remap_mx[top_act]
+                                )
+                                cands_list.append(top_orig)
+                                cur_tok_mx = top_orig[0:1].reshape(1, 1)
+                            cands_mx = mx.stack(cands_list, axis=0)[
+                                None, :, :
+                            ]  # [1, K, top_m]
+                            mx.eval(cands_mx)  # guard: allow-eval
+                            cands_host = [
+                                [int(v) for v in row] for row in cands_mx[0].tolist()
+                            ]
+                            fed_inputs = list(pending_tokens) + [
+                                cands_host[j][0] for j in range(k_eff - 1)
+                            ]
+                            draft_path = walker.build_draft(
+                                cands_host, draft_ctx, k_eff
+                            )
+
+                        verify_inputs = list(pending_tokens) + list(draft_path)
+                        max_lq_observed = max(max_lq_observed, len(verify_inputs))
+                        if is_suffix_route:
+                            max_suffix_lq_observed = max(
+                                max_suffix_lq_observed, len(verify_inputs)
+                            )
+                        verify_np = np.asarray([verify_inputs], dtype=np.int32)
+                        pos_verify = mx.arange(
+                            p, p + len(verify_inputs), dtype=mx.int32
+                        )[None, :]
+                        x_step, am_mx, tx = model.forward_verify_mtp(
+                            mx.array(verify_np, dtype=mx.int32),
+                            cache,
+                            position_ids=pos_verify,
+                            host_token_ids=verify_np,
+                            exact_order=eff_verify_exact,
+                            deferred_replay=eff_deferred_replay,
+                            **ple_cache_kw,
+                        )
+                        mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
+                        am_host = [int(v) for v in am_mx[0].tolist()]
+                        mixed_step, streams_step = x_step
+
+                        v_res = _verify_constrained_mtp_round(
                             matcher,
                             pending_tokens,
-                            (),
+                            draft_path,
                             lambda row_idx, out_so_far: _choose_verify_row(
                                 engine,
                                 mixed_step[0, row_idx],
-                                act_last,
+                                am_host[row_idx],
                                 out_so_far,
                                 helper,
                                 matcher,
@@ -1087,540 +1820,260 @@ def run_decode_mtp(
                             ff_splice=eff_ff_splice,
                             default_reason=reason,
                         )
-                        matcher_consumed = int(v_ord["matcher_consumed"])
-                        tx.commit(m_pend, verify_inputs)
-                        if not v_ord["done"]:
-                            if not mtp_exhausted and m_pend <= free_mtp:
-                                for idx_p, ptok in enumerate(verify_inputs):
-                                    stream_i = (
-                                        seed_streams
-                                        if idx_p == 0
-                                        else streams_step[:, idx_p - 1 : idx_p, :]
-                                    )
-                                    tracker.pending_pairs.append(
-                                        (int(ptok), stream_i, p + idx_p - 1)
-                                    )
-                            else:
-                                mtp_exhausted = True
-                        staged_ord = v_ord["staged_output"]
-                        output.extend(staged_ord)
-                        remaining -= len(staged_ord)
-                        context.extend(verify_inputs)
-                        p += m_pend
-                        mtp_stats["ordinary_steps"] += 1
-                        mtp_stats["ff_bypassed"] += int(v_ord["ff_bypassed"])
-                        mtp_stats["ff_spliced"] += int(v_ord["ff_spliced"])
-                        if v_ord["done"]:
-                            reason = str(v_ord["reason"])
-                            break
-                        next_pend = list(v_ord["next_pending"])
-                        assert next_pend
-                        pending_tokens = next_pend
-                        seed_streams = streams_step[:, m_pend - 1 : m_pend, :]
-                    else:
-                        picked = _choose_verify_row(
-                            engine,
-                            mixed_step[0, m_pend - 1],
-                            act_last,
-                            output,
-                            helper,
-                            matcher,
-                            state,
-                            mtp_stats,
-                        )
-                        done = False
-                        staged_reason = reason
-                        staged_tok: int | None = None
-                        if picked < 0:
-                            staged_reason = "invalid_logits"
-                            done = True
-                        elif picked in stop_ids:
-                            staged_reason = _stop_reason(state, picked)
-                            done = True
-                        else:
-                            staged_tok = picked
-                            cand_out = output + [picked]
-                            if state.loop_abort and _is_repeat_abort(
-                                cand_out, matcher, engine.tokenizer
+                        matcher_consumed = int(v_res["matcher_consumed"])
+                        staged_output = list(v_res["staged_output"])
+                        accepted_drafts = int(v_res["accepted_drafts"])
+                        done = bool(v_res["done"])
+                        staged_reason = str(v_res["reason"])
+                        keep_c = int(v_res["keep_c"])
+                        committed_inputs = verify_inputs[:keep_c]
+                        tx.commit(keep_c, committed_inputs)
+                        if is_suffix_route:
+                            if not done and not (
+                                breaker is not None and breaker.tripped
                             ):
-                                staged_reason = "loop"
-                                done = True
-                            elif remaining - 1 <= 0:
-                                staged_reason = "length"
-                                done = True
-                        tx.commit(m_pend, verify_inputs)
-                        if not done:
-                            if not mtp_exhausted and m_pend <= free_mtp:
-                                for idx_p, ptok in enumerate(verify_inputs):
-                                    stream_i = (
-                                        seed_streams
-                                        if idx_p == 0
-                                        else streams_step[:, idx_p - 1 : idx_p, :]
+                                if not mtp_exhausted and keep_c <= (
+                                    tracker.free_columns() - len(tracker.pending_pairs)
+                                ):
+                                    tracker.enqueue_committed_pairs(
+                                        committed_inputs,
+                                        seed_streams,
+                                        streams_step,
+                                        p,
+                                        max_pending=eff_max_pending_catchup,
                                     )
-                                    tracker.pending_pairs.append(
-                                        (int(ptok), stream_i, p + idx_p - 1)
-                                    )
-                            else:
-                                mtp_exhausted = True
-                        if staged_tok is not None:
-                            output.append(staged_tok)
-                            remaining -= 1
-                        context.extend(verify_inputs)
-                        p += m_pend
-                        mtp_stats["ordinary_steps"] += 1
+                                else:
+                                    mtp_exhausted = True
+                            ewma_suffix_p = 0.70 * ewma_suffix_p + 0.30 * (
+                                float(accepted_drafts)
+                                / float(max(1, len(draft_path)))
+                            )
+                            router.record_suffix(
+                                len(draft_path), accepted_drafts, suffix_drafter
+                            )
+                        else:
+                            tracker.commit(
+                                fed_inputs=fed_inputs,
+                                committed_inputs=committed_inputs,
+                                round_seed_stream=seed_streams,
+                                target_streams=streams_step,
+                                round_start_pos=p,
+                            )
+                            router.record_mtp(
+                                len(draft_path), accepted_drafts, observe_breaker=False
+                            )
+                        output.extend(staged_output)
+                        remaining -= len(staged_output)
+                        context.extend(committed_inputs)
+                        draft_ctx.extend(staged_output)
+                        if suffix_drafter is not None and staged_output:
+                            suffix_drafter.commit_tokens(staged_output)
+                        p += keep_c
+                        mtp_stats["rounds"] += 1
+                        mtp_stats["drafted"] += len(draft_path)
+                        mtp_stats["accepted"] += accepted_drafts
+                        mtp_stats["ff_bypassed"] += int(v_res["ff_bypassed"])
+                        mtp_stats["ff_spliced"] += int(v_res["ff_spliced"])
+                        if not is_suffix_route and breaker is not None:
+                            tripped = breaker.observe(
+                                len(draft_path),
+                                accepted_drafts,
+                                allow_trip=bool(not done and remaining > 0),
+                            )
+                            if breaker.last_trailing_tpr is not None:
+                                mtp_stats["circuit_breaker_trailing_tpr"] = round(
+                                    breaker.last_trailing_tpr, 4
+                                )
+                            if tripped:
+                                mtp_stats["circuit_breaker_tripped"] = True
+                                mtp_stats["circuit_breaker_trip_round"] = (
+                                    breaker.trip_round
+                                )
+                                mtp_stats["circuit_breaker_reason"] = (
+                                    breaker.trip_reason
+                                )
+                        if staged_output:
+                            yield staged_output, None
                         if done:
                             reason = staged_reason
                             break
-                        assert staged_tok is not None
-                        pending_tokens = [staged_tok]
-                        seed_streams = streams_step[:, m_pend - 1 : m_pend, :]
-                except BaseException:
-                    if matcher_consumed > 0 and matcher is not None:
-                        matcher.rollback(matcher_consumed)
-                    tx.rollback()
-                    raise
-                continue
-
-            if helper is None:
-                # --- Unconstrained prose: single-submission (when device-readable PLE) or two-sync staged ---
-                anchor = pending_tokens[0]
-                tracker.begin_round()
-                tx = None
-                try:
-                    cur_tok_mx = mx.array([[anchor]], dtype=mx.int32)
-                    cur_streams = seed_streams
-                    draft_toks_mx: list[mx.array] = []
-                    for j in range(k_eff):
-                        pos_j = mx.array([[p - 1 + j]], dtype=mx.int32)
-                        emb_j = model.embed_tokens(cur_tok_mx)
-                        d_mixed, cur_streams = model.mtp(
-                            emb_j, cur_streams, cache=tracker.cache, position_ids=pos_j
-                        )
-                        act_idx = lm_head_argmax_rows(d_mixed, model.lm_head)
-                        safe_idx = mx.maximum(act_idx, mx.array(0, dtype=mx.int32))
-                        orig_tok = (
-                            safe_idx if remap_mx is None else remap_mx[safe_idx]
-                        )
-                        draft_tok_mx = mx.where(
-                            act_idx < 0, mx.array(-1, dtype=mx.int32), orig_tok
-                        )
-                        draft_toks_mx.append(draft_tok_mx)
-                        cur_tok_mx = orig_tok
-                    drafts_mx = mx.concatenate(draft_toks_mx, axis=1)  # [1, K]
-                    pos_verify = mx.arange(p, p + k_eff + 1, dtype=mx.int32)[None, :]
-
-                    if single_sub:
-                        # True single-submission zero-sync graph: ONE mx.eval before any host ID read!
-                        safe_drafts = mx.where(
-                            drafts_mx < 0, mx.array(0, dtype=mx.int32), drafts_mx
-                        )
-                        verify_in = mx.concatenate(
-                            [mx.array([[anchor]], dtype=mx.int32), safe_drafts], axis=1
-                        )
-                        x_step, am_mx, tx = model.forward_verify_mtp(
-                            verify_in,
-                            cache,
-                            position_ids=pos_verify,
-                            exact_order=eff_verify_exact,
-                            deferred_replay=eff_deferred_replay,
-                            **ple_cache_kw,
-                        )
-                        mx.eval(drafts_mx, am_mx, x_step[0], x_step[1])  # guard: allow-eval
-                        draft_ids = [int(v) for v in drafts_mx[0].tolist()]
-                        verify_inputs = [anchor] + [max(t, 0) for t in draft_ids]
-                    else:
-                        # Explicitly labeled two-sync staged path for host-backed PLE.
-                        mx.eval(drafts_mx)  # guard: allow-eval
-                        draft_ids = [int(v) for v in drafts_mx[0].tolist()]
-                        verify_inputs = [anchor] + [max(t, 0) for t in draft_ids]
-                        verify_np = np.asarray([verify_inputs], dtype=np.int32)
-                        x_step, am_mx, tx = model.forward_verify_mtp(
-                            mx.array(verify_np, dtype=mx.int32),
-                            cache,
-                            position_ids=pos_verify,
-                            host_token_ids=verify_np,
-                            exact_order=eff_verify_exact,
-                            deferred_replay=eff_deferred_replay,
-                            **ple_cache_kw,
-                        )
-                        mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
-
-                    am_host = [int(v) for v in am_mx[0].tolist()]
-                    mixed_step, streams_step = x_step
-
-                    staged_output: list[int] = []
-                    accepted_drafts = 0
-                    done = False
-                    staged_reason = reason
-                    next_anchor: int | None = None
-                    next_seed: mx.array | None = None
-
-                    for j in range(k_eff + 1):
-                        picked = _choose_verify_row(
-                            engine,
-                            mixed_step[0, j],
-                            am_host[j],
-                            output + staged_output,
-                            None,
-                            None,
-                            state,
-                            mtp_stats,
-                        )
-                        if picked < 0:
-                            staged_reason = "invalid_logits"
-                            done = True
-                            break
-                        if picked in stop_ids:
-                            staged_reason = _stop_reason(state, picked)
-                            done = True
-                            break
-                        staged_output.append(picked)
-                        if state.loop_abort and _is_repeat_abort(
-                            output + staged_output, None, engine.tokenizer
-                        ):
-                            staged_reason = "loop"
-                            done = True
-                            break
-                        if remaining - len(staged_output) <= 0:
-                            staged_reason = "length"
-                            done = True
-                            break
-                        if j < k_eff and draft_ids[j] >= 0 and picked == draft_ids[j]:
-                            accepted_drafts += 1
-                            continue
-                        next_anchor = picked
-                        next_seed = streams_step[:, j : j + 1, :]
-                        break
-
-                    keep_c = 1 + accepted_drafts
-                    committed_inputs = verify_inputs[:keep_c]
-                    fed_inputs = [anchor] + [max(t, 0) for t in draft_ids[: k_eff - 1]]
-                    tx.commit(keep_c, committed_inputs)
-                    tracker.commit(
-                        fed_inputs=fed_inputs,
-                        committed_inputs=committed_inputs,
-                        round_seed_stream=seed_streams,
-                        target_streams=streams_step,
-                        round_start_pos=p,
-                    )
-                    output.extend(staged_output)
-                    remaining -= len(staged_output)
-                    context.extend(committed_inputs)
-                    p += keep_c
-                    mtp_stats["rounds"] += 1
-                    mtp_stats["drafted"] += k_eff
-                    mtp_stats["accepted"] += accepted_drafts
-                    if breaker is not None:
-                        tripped = breaker.observe(
-                            k_eff,
-                            accepted_drafts,
-                            allow_trip=bool(not done and remaining > 0),
-                        )
-                        if breaker.last_trailing_tpr is not None:
-                            mtp_stats["circuit_breaker_trailing_tpr"] = round(
-                                breaker.last_trailing_tpr, 4
+                        next_pending_list = list(v_res["next_pending"])
+                        assert next_pending_list
+                        next_seed_row = int(v_res["next_seed_row"])
+                        pending_tokens = next_pending_list
+                        seed_streams = streams_step[
+                            :, next_seed_row : next_seed_row + 1, :
+                        ]
+                        if (
+                            not is_suffix_route
+                            and breaker is not None
+                            and breaker.tripped
+                            and (
+                                suffix_drafter is None
+                                or router.suffix_verify_calls == 0
+                                or router.consec_suffix_misses >= 4
                             )
-                        if tripped:
-                            mtp_stats["circuit_breaker_tripped"] = True
-                            mtp_stats["circuit_breaker_trip_round"] = breaker.trip_round
-                            mtp_stats["circuit_breaker_reason"] = breaker.trip_reason
-                    if done:
-                        reason = staged_reason
-                        break
-                    assert next_anchor is not None and next_seed is not None
-                    pending_tokens = [next_anchor]
-                    seed_streams = next_seed
-                    if breaker is not None and breaker.tripped:
-                        break
-                except BaseException:
-                    if tx is not None:
-                        tx.rollback()
-                    tracker.rollback()
-                    raise
-            else:
-                # --- Constrained JSON walker path (`_ConstrainedMtpWalker` + zero-clone GaaD FF-splice) ---
-                assert walker is not None and matcher is not None
-                tracker.begin_round()
-                tx = None
-                matcher_consumed = 0
-                try:
-                    cur_streams = seed_streams
-                    # Teacher-force any multi-token pending FF anchor prefix through MTP cache.
-                    for p_idx in range(m_pend - 1):
-                        pos_p = mx.array([[p - 1 + p_idx]], dtype=mx.int32)
-                        emb_p = model.embed_tokens(
-                            mx.array([[pending_tokens[p_idx]]], dtype=mx.int32)
-                        )
-                        _, cur_streams = model.mtp(
-                            emb_p, cur_streams, cache=tracker.cache, position_ids=pos_p
-                        )
-                    cur_tok_mx = mx.array([[pending_tokens[-1]]], dtype=mx.int32)
-                    top_m = min(_TOP_M_CONSTRAINED, model.lm_head.size)
-                    cands_list: list[mx.array] = []
-                    for j in range(k_eff):
-                        pos_j = mx.array([[p - 1 + (m_pend - 1) + j]], dtype=mx.int32)
-                        emb_j = model.embed_tokens(cur_tok_mx)
-                        d_mixed, cur_streams = model.mtp(
-                            emb_j, cur_streams, cache=tracker.cache, position_ids=pos_j
-                        )
-                        top_act = lm_head_topk_row(
-                            d_mixed[0, 0], model.lm_head, k=top_m
-                        )
-                        top_orig = (
-                            top_act if remap_mx is None else remap_mx[top_act]
-                        )
-                        cands_list.append(top_orig)
-                        cur_tok_mx = top_orig[0:1].reshape(1, 1)
-                    cands_mx = mx.stack(cands_list, axis=0)[None, :, :]  # [1, K, top_m]
-                    mx.eval(cands_mx)  # guard: allow-eval
-                    cands_host = [
-                        [int(v) for v in row] for row in cands_mx[0].tolist()
-                    ]
-                    fed_inputs = list(pending_tokens) + [
-                        cands_host[j][0] for j in range(k_eff - 1)
-                    ]
+                        ):
+                            break
+                    except BaseException:
+                        if matcher_consumed > 0:
+                            matcher.rollback(matcher_consumed)
+                        if tx is not None:
+                            tx.rollback()
+                        if not is_suffix_route:
+                            tracker.rollback()
+                        raise
 
-                    walk_ctx = context + list(pending_tokens)
-                    draft_path = walker.build_draft(cands_host, walk_ctx, k_eff)
-                    verify_inputs = list(pending_tokens) + list(draft_path)
-                    verify_np = np.asarray([verify_inputs], dtype=np.int32)
-                    pos_verify = mx.arange(
-                        p, p + len(verify_inputs), dtype=mx.int32
-                    )[None, :]
-                    x_step, am_mx, tx = model.forward_verify_mtp(
-                        mx.array(verify_np, dtype=mx.int32),
-                        cache,
-                        position_ids=pos_verify,
-                        host_token_ids=verify_np,
-                        exact_order=eff_verify_exact,
-                        deferred_replay=eff_deferred_replay,
-                        **ple_cache_kw,
-                    )
-                    mx.eval(am_mx, x_step[0], x_step[1])  # guard: allow-eval
-                    am_host = [int(v) for v in am_mx[0].tolist()]
-                    mixed_step, streams_step = x_step
-
-                    v_res = _verify_constrained_mtp_round(
-                        matcher,
-                        pending_tokens,
-                        draft_path,
-                        lambda row_idx, out_so_far: _choose_verify_row(
-                            engine,
-                            mixed_step[0, row_idx],
-                            am_host[row_idx],
-                            out_so_far,
+            if remaining > 0 and breaker is not None and breaker.tripped:
+                # Circuit breaker suspended MTP drafting for the remainder of the request:
+                # continue cleanly on the fast ordinary B=1 decode path with 100% bit-exact parity.
+                if eff_deferred_replay and hasattr(cache, "flush_replay_rings"):
+                    cache.flush_replay_rings()
+                pos_matches_cache = all(
+                    int(lc.offsets[0]) == p and int(lc.left_padding[0]) == 0
+                    for lc in cache.layers
+                    if isinstance(lc, BatchQSAKVCache)
+                )
+                while remaining > 0:
+                    if matcher is not None and matcher.is_stopped():
+                        reason = "stop"
+                        break
+                    if (
+                        len(pending_tokens) == 1
+                        and pos_matches_cache
+                        and not explicit_ple_caches
+                        and (not ple_packed_caches or bool(ple_hidden_kw))
+                    ):
+                        hidden_step = engine._decode(pending_tokens[0], cache)
+                        context.append(pending_tokens[0])
+                        p += 1
+                    elif len(pending_tokens) == 1:
+                        tok_np = np.asarray([pending_tokens], dtype=np.int32)
+                        pos_kw = (
+                            {}
+                            if pos_matches_cache
+                            else {"position_ids": mx.array([[p]], dtype=mx.int32)}
+                        )
+                        hidden_step = model.forward_hidden(
+                            mx.array(tok_np, dtype=mx.int32),
+                            cache,
+                            host_token_ids=tok_np,
+                            **pos_kw,
+                            **ple_hidden_kw,
+                        )[:, -1, :]
+                        mx.async_eval(hidden_step)
+                        context.append(pending_tokens[0])
+                        p += 1
+                    else:
+                        # Multi-token pending FF run: advance via exact `forward_verify_mtp` chunks
+                        # (`<= MAX_MTP_VERIFY_ROWS`) to preserve 0.0 ULP bit-exactness with `T=1` decode.
+                        hidden_step = None
+                        for off in range(0, len(pending_tokens), MAX_MTP_VERIFY_ROWS):
+                            chunk = pending_tokens[off : off + MAX_MTP_VERIFY_ROWS]
+                            c_len = len(chunk)
+                            max_lq_observed = max(max_lq_observed, c_len)
+                            chunk_np = np.asarray([chunk], dtype=np.int32)
+                            chunk_pos = mx.arange(p, p + c_len, dtype=mx.int32)[None, :]
+                            x_tail, _, tx_tail = model.forward_verify_mtp(
+                                mx.array(chunk_np, dtype=mx.int32),
+                                cache,
+                                position_ids=chunk_pos,
+                                host_token_ids=chunk_np,
+                                exact_order=True,
+                                deferred_replay=False,
+                                **ple_cache_kw,
+                            )
+                            try:
+                                mx.eval(x_tail[0])  # guard: allow-eval
+                                tx_tail.commit(c_len, chunk)
+                            except BaseException:
+                                tx_tail.rollback()
+                                raise
+                            hidden_step = x_tail[0][:, -1, :]
+                            context.extend(chunk)
+                            p += c_len
+                        assert hidden_step is not None
+                    mtp_stats["ordinary_steps"] += 1
+                    if helper is not None and matcher is not None:
+                        v_tail = _verify_constrained_mtp_round(
+                            matcher,
+                            pending_tokens,
+                            (),
+                            lambda _row_idx, out_so_far: int(
+                                engine._choose(
+                                    hidden_step,
+                                    out_so_far,
+                                    helper,
+                                    matcher,
+                                    temperature=0.0,
+                                    top_p=state.top_p,
+                                    rng=state.rng,
+                                    telemetry=False,
+                                    loop_abort=state.loop_abort,
+                                )[0]
+                            ),
+                            output_prefix=output,
+                            remaining=remaining,
+                            stop_ids=stop_ids,
+                            stop_reason_fn=lambda tok: _stop_reason(state, tok),
+                            is_repeat_abort_fn=_check_repeat_abort
+                            if state.loop_abort
+                            else None,
+                            can_bypass_ff_fn=_can_bypass_ff_tok,
+                            ff_splice=eff_ff_splice,
+                            default_reason=reason,
+                        )
+                        staged_tail = list(v_tail["staged_output"])
+                        output.extend(staged_tail)
+                        remaining -= len(staged_tail)
+                        if suffix_drafter is not None and preserve_session and staged_tail:
+                            suffix_drafter.commit_tokens(staged_tail)
+                        mtp_stats["ff_bypassed"] += int(v_tail["ff_bypassed"])
+                        mtp_stats["ff_spliced"] += int(v_tail["ff_spliced"])
+                        if staged_tail:
+                            yield staged_tail, None
+                        if v_tail["done"]:
+                            reason = str(v_tail["reason"])
+                            break
+                        pending_tokens = list(v_tail["next_pending"])
+                        assert pending_tokens
+                    else:
+                        picked, _ = engine._choose(
+                            hidden_step,
+                            output,
                             helper,
                             matcher,
-                            state,
-                            mtp_stats,
-                        ),
-                        output_prefix=output,
-                        remaining=remaining,
-                        stop_ids=stop_ids,
-                        stop_reason_fn=lambda tok: _stop_reason(state, tok),
-                        is_repeat_abort_fn=_check_repeat_abort
-                        if state.loop_abort
-                        else None,
-                        can_bypass_ff_fn=_can_bypass_ff_tok,
-                        ff_splice=eff_ff_splice,
-                        default_reason=reason,
-                    )
-                    matcher_consumed = int(v_res["matcher_consumed"])
-                    staged_output = list(v_res["staged_output"])
-                    accepted_drafts = int(v_res["accepted_drafts"])
-                    done = bool(v_res["done"])
-                    staged_reason = str(v_res["reason"])
-                    keep_c = int(v_res["keep_c"])
-                    committed_inputs = verify_inputs[:keep_c]
-                    tx.commit(keep_c, committed_inputs)
-                    tracker.commit(
-                        fed_inputs=fed_inputs,
-                        committed_inputs=committed_inputs,
-                        round_seed_stream=seed_streams,
-                        target_streams=streams_step,
-                        round_start_pos=p,
-                    )
-                    output.extend(staged_output)
-                    remaining -= len(staged_output)
-                    context.extend(committed_inputs)
-                    p += keep_c
-                    mtp_stats["rounds"] += 1
-                    mtp_stats["drafted"] += len(draft_path)
-                    mtp_stats["accepted"] += accepted_drafts
-                    mtp_stats["ff_bypassed"] += int(v_res["ff_bypassed"])
-                    mtp_stats["ff_spliced"] += int(v_res["ff_spliced"])
-                    if breaker is not None:
-                        tripped = breaker.observe(
-                            len(draft_path),
-                            accepted_drafts,
-                            allow_trip=bool(not done and remaining > 0),
+                            temperature=0.0,
+                            top_p=state.top_p,
+                            rng=state.rng,
+                            telemetry=False,
+                            loop_abort=state.loop_abort,
                         )
-                        if breaker.last_trailing_tpr is not None:
-                            mtp_stats["circuit_breaker_trailing_tpr"] = round(
-                                breaker.last_trailing_tpr, 4
-                            )
-                        if tripped:
-                            mtp_stats["circuit_breaker_tripped"] = True
-                            mtp_stats["circuit_breaker_trip_round"] = breaker.trip_round
-                            mtp_stats["circuit_breaker_reason"] = breaker.trip_reason
-                    if done:
-                        reason = staged_reason
-                        break
-                    next_pending_list = list(v_res["next_pending"])
-                    assert next_pending_list
-                    next_seed_row = int(v_res["next_seed_row"])
-                    pending_tokens = next_pending_list
-                    seed_streams = streams_step[:, next_seed_row : next_seed_row + 1, :]
-                    if breaker is not None and breaker.tripped:
-                        break
-                except BaseException:
-                    if matcher_consumed > 0:
-                        matcher.rollback(matcher_consumed)
-                    if tx is not None:
-                        tx.rollback()
-                    tracker.rollback()
-                    raise
-
-        if remaining > 0 and breaker is not None and breaker.tripped:
-            # Circuit breaker suspended MTP drafting for the remainder of the request:
-            # continue cleanly on the fast ordinary B=1 decode path with 100% bit-exact parity.
+                        if picked < 0:
+                            reason = "invalid_logits"
+                            break
+                        if picked in stop_ids:
+                            reason = _stop_reason(state, picked)
+                            break
+                        output.append(picked)
+                        remaining -= 1
+                        if suffix_drafter is not None and preserve_session:
+                            suffix_drafter.commit_tokens([picked])
+                        yield [int(picked)], None
+                        if state.loop_abort and _is_repeat_abort(
+                            output, matcher, engine.tokenizer
+                        ):
+                            reason = "loop"
+                            break
+                        if remaining <= 0:
+                            reason = "length"
+                            break
+                        pending_tokens = [int(picked)]
+        finally:
+            _sync_cascade_stats()
             if eff_deferred_replay and hasattr(cache, "flush_replay_rings"):
                 cache.flush_replay_rings()
-            pos_matches_cache = all(
-                int(lc.offsets[0]) == p and int(lc.left_padding[0]) == 0
-                for lc in cache.layers
-                if isinstance(lc, BatchQSAKVCache)
-            )
-            while remaining > 0:
-                if matcher is not None and matcher.is_stopped():
-                    reason = "stop"
-                    break
-                if (
-                    len(pending_tokens) == 1
-                    and pos_matches_cache
-                    and not explicit_ple_caches
-                    and (not ple_packed_caches or bool(ple_hidden_kw))
-                ):
-                    hidden_step = engine._decode(pending_tokens[0], cache)
-                    context.append(pending_tokens[0])
-                    p += 1
-                elif len(pending_tokens) == 1:
-                    tok_np = np.asarray([pending_tokens], dtype=np.int32)
-                    pos_kw = (
-                        {}
-                        if pos_matches_cache
-                        else {"position_ids": mx.array([[p]], dtype=mx.int32)}
-                    )
-                    hidden_step = model.forward_hidden(
-                        mx.array(tok_np, dtype=mx.int32),
-                        cache,
-                        host_token_ids=tok_np,
-                        **pos_kw,
-                        **ple_hidden_kw,
-                    )[:, -1, :]
-                    mx.async_eval(hidden_step)
-                    context.append(pending_tokens[0])
-                    p += 1
-                else:
-                    # Multi-token pending FF run: advance via exact `forward_verify_mtp` chunks
-                    # (`<= MAX_MTP_VERIFY_ROWS`) to preserve 0.0 ULP bit-exactness with `T=1` decode.
-                    hidden_step = None
-                    for off in range(0, len(pending_tokens), MAX_MTP_VERIFY_ROWS):
-                        chunk = pending_tokens[off : off + MAX_MTP_VERIFY_ROWS]
-                        c_len = len(chunk)
-                        chunk_np = np.asarray([chunk], dtype=np.int32)
-                        chunk_pos = mx.arange(p, p + c_len, dtype=mx.int32)[None, :]
-                        x_tail, _, tx_tail = model.forward_verify_mtp(
-                            mx.array(chunk_np, dtype=mx.int32),
-                            cache,
-                            position_ids=chunk_pos,
-                            host_token_ids=chunk_np,
-                            exact_order=True,
-                            deferred_replay=False,
-                            **ple_cache_kw,
-                        )
-                        try:
-                            mx.eval(x_tail[0])  # guard: allow-eval
-                            tx_tail.commit(c_len, chunk)
-                        except BaseException:
-                            tx_tail.rollback()
-                            raise
-                        hidden_step = x_tail[0][:, -1, :]
-                        context.extend(chunk)
-                        p += c_len
-                    assert hidden_step is not None
-                mtp_stats["ordinary_steps"] += 1
-                if helper is not None and matcher is not None:
-                    v_tail = _verify_constrained_mtp_round(
-                        matcher,
-                        pending_tokens,
-                        (),
-                        lambda _row_idx, out_so_far: int(
-                            engine._choose(
-                                hidden_step,
-                                out_so_far,
-                                helper,
-                                matcher,
-                                temperature=0.0,
-                                top_p=state.top_p,
-                                rng=state.rng,
-                                telemetry=False,
-                                loop_abort=state.loop_abort,
-                            )[0]
-                        ),
-                        output_prefix=output,
-                        remaining=remaining,
-                        stop_ids=stop_ids,
-                        stop_reason_fn=lambda tok: _stop_reason(state, tok),
-                        is_repeat_abort_fn=_check_repeat_abort
-                        if state.loop_abort
-                        else None,
-                        can_bypass_ff_fn=_can_bypass_ff_tok,
-                        ff_splice=eff_ff_splice,
-                        default_reason=reason,
-                    )
-                    staged_tail = list(v_tail["staged_output"])
-                    output.extend(staged_tail)
-                    remaining -= len(staged_tail)
-                    mtp_stats["ff_bypassed"] += int(v_tail["ff_bypassed"])
-                    mtp_stats["ff_spliced"] += int(v_tail["ff_spliced"])
-                    if v_tail["done"]:
-                        reason = str(v_tail["reason"])
-                        break
-                    pending_tokens = list(v_tail["next_pending"])
-                    assert pending_tokens
-                else:
-                    picked, _ = engine._choose(
-                        hidden_step,
-                        output,
-                        helper,
-                        matcher,
-                        temperature=0.0,
-                        top_p=state.top_p,
-                        rng=state.rng,
-                        telemetry=False,
-                        loop_abort=state.loop_abort,
-                    )
-                    if picked < 0:
-                        reason = "invalid_logits"
-                        break
-                    if picked in stop_ids:
-                        reason = _stop_reason(state, picked)
-                        break
-                    output.append(picked)
-                    remaining -= 1
-                    if state.loop_abort and _is_repeat_abort(
-                        output, matcher, engine.tokenizer
-                    ):
-                        reason = "loop"
-                        break
-                    if remaining <= 0:
-                        reason = "length"
-                        break
-                    pending_tokens = [int(picked)]
 
-        if eff_deferred_replay and hasattr(cache, "flush_replay_rings"):
-            cache.flush_replay_rings()
         if (
             reason == "length"
             and matcher is not None
@@ -1629,7 +2082,52 @@ def run_decode_mtp(
         ):
             reason = "stop"
         text = engine.tokenizer.decode(output, skip_special_tokens=True)
-        return GenerationItem(text, output, reason, None)
+        yield [], GenerationItem(text, output, reason, None)
+
+
+def run_decode_mtp(
+    engine: FastQwen4Engine,
+    state: Qwen4B1State,
+    *,
+    draft_k: int,
+    mtp_tracker: _MtpDraftTracker | None = None,
+    require_single_submission: bool = False,
+    adaptive_circuit_breaker: bool = False,
+    breaker_config: MtpCircuitBreakerConfig | None = None,
+    deferred_replay: bool | None = None,
+    ff_splice: bool | None = None,
+    ple_packed_caches: dict[int, Any] | None = None,
+    suffix_drafter: SessionSuffixTree | None = None,
+    preserve_session: bool = False,
+    suffix_max_draft_k: int = MOE_SUFFIX_MAX_DRAFT_K,
+    suffix_min_match_len: int = MOE_SUFFIX_MIN_MATCH_LEN,
+    cascade_hysteresis_k0: int = 1,
+    max_pending_catchup: int = 64,
+) -> GenerationItem:
+    """Run exact `B == 1` Lightning MTP (+ optional MoE-calibrated `SessionSuffixTree` cascade) decode."""
+    final_item: GenerationItem | None = None
+    for _toks, item in _iter_decode_mtp(
+        engine,
+        state,
+        draft_k=draft_k,
+        mtp_tracker=mtp_tracker,
+        require_single_submission=require_single_submission,
+        adaptive_circuit_breaker=adaptive_circuit_breaker,
+        breaker_config=breaker_config,
+        deferred_replay=deferred_replay,
+        ff_splice=ff_splice,
+        ple_packed_caches=ple_packed_caches,
+        suffix_drafter=suffix_drafter,
+        preserve_session=preserve_session,
+        suffix_max_draft_k=suffix_max_draft_k,
+        suffix_min_match_len=suffix_min_match_len,
+        cascade_hysteresis_k0=cascade_hysteresis_k0,
+        max_pending_catchup=max_pending_catchup,
+    ):
+        if item is not None:
+            final_item = item
+    assert final_item is not None
+    return final_item
 
 
 def _choose_verify_row(
@@ -1693,6 +2191,7 @@ __all__ = [
     "_ConstrainedMtpWalker",
     "_MtpCircuitBreaker",
     "_MtpDraftTracker",
+    "_iter_decode_mtp",
     "_resolve_mtp_ff_splice",
     "_verify_constrained_mtp_round",
     "build_prompt_ngrams",

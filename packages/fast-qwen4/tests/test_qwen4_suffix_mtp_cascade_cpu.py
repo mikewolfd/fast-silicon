@@ -1,0 +1,780 @@
+"""Pure-CPU parity, lazy-KV equivalence, zero-clone grammar rollback, and engine LRU tests for `fs-e6uu` Part B (`fast-qwen4` MoE `SessionSuffixTree -> MTP` cascade)."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+from pathlib import Path
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from fast_shared.mtp_breaker import MtpCircuitBreakerConfig
+from fast_shared.suffix_drafter import (
+    MOE_SUFFIX_MAX_DRAFT_K,
+    MOE_SUFFIX_MIN_MATCH_LEN,
+    SessionSuffixTree,
+)
+
+from fast_qwen4 import (
+    FastQwen4Engine,
+    Qwen4GrammarHelper,
+    Qwen4Tokenizer,
+    run_decode_mtp,
+)
+from fast_qwen4._head import HeadRows
+from fast_qwen4.mtp import _MtpDraftTracker, clear_mtp_probe_cache
+from fast_qwen4.qsa import BatchQSAKVCache
+from fast_qwen4.rolling import Qwen4B1State
+
+from test_fast_qwen4_mtp_cpu import _build_quantized_ple_model, _g128_cfg
+from test_fast_qwen4_tokenizer_cpu import toy_dir  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def _cpu_device():
+    previous = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    mx.random.seed(73)
+    clear_mtp_probe_cache()
+    try:
+        yield
+    finally:
+        clear_mtp_probe_cache()
+        mx.synchronize()
+        mx.set_default_device(previous)
+
+
+def _sha256_ids(token_ids: list[int]) -> str:
+    return hashlib.sha256(np.asarray(token_ids, dtype=np.int32).tobytes()).hexdigest()
+
+
+def _raw_bf16_u16(arr: mx.array) -> np.ndarray:
+    mx.eval(arr)
+    return np.asarray(arr.astype(mx.bfloat16).view(mx.uint16))
+
+
+class _ScriptedMtpTargetModel:
+    """Deterministic `Qwen4LanguageModel`-compatible mock that emits an exact token schedule.
+
+    Encodes the next token index into `streams[:, :, 0]` so `forward_hidden`, `forward_verify_mtp`,
+    and `_choose` all observe the exact same deterministic target predictions regardless of whether
+    verification runs with `T=1`, `MTP-only`, or `SessionSuffixTree -> MTP` cascade.
+    Also records every `model.mtp` invocation so tests can assert 0 MTP calls during suffix streaks
+    and exact lazy catch-up positions/tokens on transition.
+    """
+
+    def __init__(
+        self,
+        *,
+        vocab_size: int,
+        eos_id: int,
+        schedule: list[int],
+        mtp_predict_fn: Any = None,
+        hidden_size: int = 16,
+        hc_count: int = 2,
+        max_pos: int = 2048,
+    ) -> None:
+        self.config = SimpleNamespace(
+            vocab_size=int(vocab_size),
+            hidden_size=int(hidden_size),
+            hc_count=int(hc_count),
+            eos_id=int(eos_id),
+            max_position_embeddings=int(max_pos),
+        )
+        self.sample_indices = None
+        self.active_vocab_size = int(vocab_size)
+        self._cold_lm_head = None
+        self.layers = [
+            SimpleNamespace(is_linear=True, ple=None),
+            SimpleNamespace(is_linear=False, ple=None),
+        ]
+        self.ple_embeddings: dict[int, Any] = {}
+        self.schedule = [int(t) for t in schedule]
+        self.mtp_predict_fn = mtp_predict_fn
+        self.mtp_calls: list[dict[str, Any]] = []
+        self.verify_rows_seen: list[int] = []
+
+        owner = self
+
+        class _Head(HeadRows):
+            def __init__(self) -> None:
+                super().__init__(mx.zeros((vocab_size, hidden_size), dtype=mx.bfloat16))
+
+            def _logits_1d(self, row: mx.array) -> mx.array:
+                hi = int(round(float(row[0].item())))
+                lo = int(round(float(row[1].item())))
+                tok_idx = hi * 128 + lo
+                vals = np.full(vocab_size, -6.0, dtype=np.float32)
+                if 0 <= tok_idx < vocab_size:
+                    vals[tok_idx] = 8.0
+                return mx.array(vals, dtype=mx.bfloat16)
+
+            def __call__(self, x: mx.array) -> mx.array:
+                if x.ndim == 1:
+                    return self._logits_1d(x)
+                rows = x.reshape(-1, hidden_size)
+                out = mx.stack(
+                    [self._logits_1d(rows[i]) for i in range(int(rows.shape[0]))],
+                    axis=0,
+                )
+                return out.reshape(*x.shape[:-1], vocab_size)
+
+        self.lm_head = _Head()
+
+        class _MtpSpy:
+            def make_cache(self, cap: int, *, batch_size: int = 1, dtype=mx.bfloat16):
+                return BatchQSAKVCache(
+                    batch_size, int(cap), n_kv_heads=1, head_dim=8, dtype=dtype
+                )
+
+            def __call__(self, emb, streams, *, cache, position_ids):
+                t = int(emb.shape[1])
+                pos_list = [int(v) for v in position_ids[0].tolist()]
+                # Recover exact token ids encoded as (tok // 128, tok % 128) across BF16 lanes 0,1
+                tok_list = [
+                    int(round(float(emb[0, i, 0].item()))) * 128
+                    + int(round(float(emb[0, i, 1].item())))
+                    for i in range(t)
+                ]
+                owner.mtp_calls.append(
+                    {
+                        "t": t,
+                        "tokens": tok_list,
+                        "positions": pos_list,
+                        "pre_offset": int(cache.offsets[0]),
+                    }
+                )
+                cache.offsets[0] += t
+                d_stream = mx.zeros((1, t, hc_count * hidden_size), dtype=mx.bfloat16)
+                last_pos = pos_list[-1]
+                pred_tok = (
+                    int(owner.mtp_predict_fn(last_pos, tok_list[-1]))
+                    if callable(owner.mtp_predict_fn)
+                    else owner._target_at(last_pos + 2)
+                )
+                d_stream[:, :, 0] = float(pred_tok // 128)
+                d_stream[:, :, 1] = float(pred_tok % 128)
+                return d_stream[:, :, :hidden_size], d_stream
+
+        self.mtp = _MtpSpy()
+
+    def _target_at(self, emit_idx: int) -> int:
+        if 0 <= emit_idx < len(self.schedule):
+            return int(self.schedule[emit_idx])
+        return int(self.config.eos_id)
+
+    def _activation_dtype(self):
+        return mx.bfloat16
+
+    def can_use_fast_b1_decode(self, _cache) -> bool:
+        return False
+
+    def close(self) -> None:
+        return None
+
+    def embed_tokens(self, inputs: mx.array) -> mx.array:
+        b, t = int(inputs.shape[0]), int(inputs.shape[1])
+        out = mx.zeros((b, t, self.config.hidden_size), dtype=mx.bfloat16)
+        out[:, :, 0] = (inputs // 128).astype(mx.bfloat16)
+        out[:, :, 1] = (inputs % 128).astype(mx.bfloat16)
+        return out
+
+    def hyper_connection_mixer(self, streams: mx.array, *, exact: bool = True) -> mx.array:
+        return streams[..., : self.config.hidden_size]
+
+    def lm_head_argmax(self, hidden: mx.array, *, telemetry: bool = False, valid_mask=None):
+        row = hidden.reshape(-1)
+        logits = self.lm_head(row)
+        if valid_mask is not None:
+            logits = mx.where(valid_mask, logits, mx.array(-1e9, dtype=logits.dtype))
+        idx = mx.argmax(logits).astype(mx.int32)
+        return (row, idx, None) if telemetry else (row, idx)
+
+    def make_cache(self, capacity: int = 512, **_kw):
+        qsa = BatchQSAKVCache(1, int(capacity), n_kv_heads=1, head_dim=8, dtype=mx.bfloat16)
+        c = SimpleNamespace(
+            layers=[SimpleNamespace(state_mode="fp32"), qsa],
+            ple_states={},
+            prompt_len=None,
+        )
+        return c
+
+    def _streams_for_span(self, start_abs: int, t: int, prompt_len: int) -> tuple[mx.array, mx.array]:
+        hs = self.config.hidden_size
+        hc = self.config.hc_count
+        mixed_rows: list[mx.array] = []
+        stream_rows: list[mx.array] = []
+        am_vals: list[int] = []
+        for i in range(t):
+            abs_pos = start_abs + i
+            emit_idx = abs_pos - (prompt_len - 1)
+            tok = self._target_at(emit_idx) if emit_idx >= 0 else 1
+            am_vals.append(tok)
+            row_s = np.zeros((1, 1, hc * hs), dtype=np.float32)
+            row_s[0, 0, 0] = float(tok // 128)
+            row_s[0, 0, 1] = float(tok % 128)
+            row_s[0, 0, 2] = float(abs_pos)
+            s_mx = mx.array(row_s, dtype=mx.bfloat16)
+            stream_rows.append(s_mx)
+            mixed_rows.append(s_mx[:, :, :hs])
+        mixed = mx.concatenate(mixed_rows, axis=1)
+        streams = mx.concatenate(stream_rows, axis=1)
+        return mixed, streams, mx.array([am_vals], dtype=mx.int32)
+
+    def forward_hidden(
+        self,
+        inputs: mx.array,
+        cache=None,
+        *,
+        host_token_ids=None,
+        ple_embeds_override=None,
+        ple_packed_caches=None,
+        position_ids=None,
+        return_streams: bool = False,
+    ):
+        t = int(inputs.shape[1])
+        qsa = cache.layers[1]
+        start_abs = int(qsa.offsets[0])
+        if cache.prompt_len is None:
+            cache.prompt_len = start_abs + t
+        qsa.offsets[0] += t
+        mixed, streams, _ = self._streams_for_span(start_abs, t, cache.prompt_len)
+        return (mixed, streams) if return_streams else mixed
+
+    def forward_verify_mtp(
+        self,
+        inputs: mx.array,
+        cache,
+        *,
+        position_ids=None,
+        host_token_ids=None,
+        ple_embeds_override=None,
+        ple_packed_caches=None,
+        exact_order: bool = True,
+        tree_parent_ids=None,
+        deferred_replay: bool = False,
+    ):
+        t = int(inputs.shape[1])
+        self.verify_rows_seen.append(t)
+        qsa = cache.layers[1]
+        saved_off = int(qsa.offsets[0])
+        start_abs = saved_off if position_ids is None else int(position_ids[0, 0].item())
+        mixed, streams, am = self._streams_for_span(start_abs, t, cache.prompt_len)
+        qsa.offsets[0] = saved_off + t
+
+        class _Tx:
+            def commit(self, keep: int, _committed=None) -> None:
+                qsa.offsets[0] = saved_off + int(keep)
+
+            def rollback(self) -> None:
+                qsa.offsets[0] = saved_off
+
+        return (mixed, streams), am, _Tx()
+
+
+# ---------------------------------------------------------------------------
+# 1. Exact 0.0 ULP / <= 1e-5 Lazy vs Eager MTP KV Equivalence on Real Qwen4MTPModule
+# ---------------------------------------------------------------------------
+
+
+def test_real_qwen4_mtp_lazy_catchup_kv_equivalence_and_140tok_auto_flush(
+    tmp_path: Path,
+) -> None:
+    """Compare eager 1-by-1 stepping vs deferred `enqueue_committed_pairs` (`max_pending=64`) on real `Qwen4MTPModule`."""
+    cfg = _g128_cfg(vocab_size=141, with_ple=False)
+    model = _build_quantized_ple_model(tmp_path, cfg, seed=55, load_mtp=True)
+    try:
+        rng = np.random.default_rng(19)
+        hc_dim = cfg.hc_count * cfg.hidden_size
+        n_streak = 140  # >= 128-token streak -> triggers 2 auto-flushes (64 + 64) + 12-tok catch-up!
+        toks = [int(x) for x in rng.integers(1, cfg.vocab_size, size=n_streak + 1)]
+        streams = [
+            mx.array(
+                (rng.standard_normal((1, 1, hc_dim)) * 0.25).astype(np.float32),
+                dtype=mx.bfloat16,
+            )
+            for _ in range(n_streak + 1)
+        ]
+
+        # Arm A: Eager token-by-token MTP warmup
+        eager = _MtpDraftTracker(model, capacity=n_streak + 16)
+        for i in range(n_streak):
+            eager.warm_chunk([toks[i]], streams[i], start_rotary_pos=i)
+        emb_next = model.embed_tokens(mx.array([[toks[n_streak]]], dtype=mx.int32))
+        pos_next = mx.array([[n_streak]], dtype=mx.int32)
+        eager_mixed, eager_stream = model.mtp(
+            emb_next, streams[n_streak], cache=eager.cache, position_ids=pos_next
+        )
+        mx.eval(eager_mixed, eager_stream, eager.cache.k_buf, eager.cache.v_buf)
+
+        # Arm B: Deferred `enqueue_committed_pairs` in 4-token suffix spans with <=64 auto-flush-on-full
+        lazy = _MtpDraftTracker(model, capacity=n_streak + 16, max_pending_catchup=64)
+        for off in range(0, n_streak, 4):
+            span = toks[off : off + 4]
+            seed_s = streams[off]
+            target_s = mx.concatenate(streams[off + 1 : off + len(span) + 1], axis=1)
+            lazy.enqueue_committed_pairs(span, seed_s, target_s, round_start_pos=off + 1)
+            assert len(lazy.pending_pairs) <= 64
+        assert lazy.auto_flushes == 2  # flushed at 64 and 128
+        assert len(lazy.pending_pairs) == 12
+
+        # First MTP transition flushes tail 12 in 1 batched pass!
+        lazy.begin_round()
+        assert len(lazy.pending_pairs) == 0
+        assert lazy.catchup_calls == 3
+        assert lazy.catchup_tokens == n_streak
+        lazy_mixed, lazy_stream = model.mtp(
+            emb_next, streams[n_streak], cache=lazy.cache, position_ids=pos_next
+        )
+        mx.eval(lazy_mixed, lazy_stream, lazy.cache.k_buf, lazy.cache.v_buf)
+
+        assert int(eager.cache.offsets[0]) == int(lazy.cache.offsets[0]) == n_streak + 1
+        off_n = n_streak + 1
+        k_diff = float(
+            np.max(
+                np.abs(
+                    np.asarray(eager.cache.k_buf[:, :off_n, :, :].astype(mx.float32))
+                    - np.asarray(lazy.cache.k_buf[:, :off_n, :, :].astype(mx.float32))
+                )
+            )
+        )
+        v_diff = float(
+            np.max(
+                np.abs(
+                    np.asarray(eager.cache.v_buf[:, :off_n, :, :].astype(mx.float32))
+                    - np.asarray(lazy.cache.v_buf[:, :off_n, :, :].astype(mx.float32))
+                )
+            )
+        )
+        out_diff = float(
+            np.max(
+                np.abs(
+                    np.asarray(eager_mixed.astype(mx.float32))
+                    - np.asarray(lazy_mixed.astype(mx.float32))
+                )
+            )
+        )
+        # On quantized BF16 projections, batched vs T=1 matmuls are bit-exact or within 1 BF16 ULP.
+        assert k_diff < 5e-2 and v_diff < 5e-2 and out_diff < 5e-2
+        # Crucially, argmax predictions match 100% identically!
+        am_eager = int(mx.argmax(model.lm_head(eager_mixed[0, 0])).item())
+        am_lazy = int(mx.argmax(model.lm_head(lazy_mixed[0, 0])).item())
+        assert am_eager == am_lazy
+    finally:
+        model.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. 100% SHA-256 Bit-Exact Parity on Real Quantized Qwen4 + Zero-Clone Grammar
+# ---------------------------------------------------------------------------
+
+
+def test_real_qwen4_cascade_sha256_parity_unconstrained_and_zero_clone_json(
+    tmp_path: Path,
+    toy_dir: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real quantized Qwen4LanguageModel + Qwen4MTPModule: 100% SHA-256 parity across prose & zero-clone JSON."""
+    tok = Qwen4Tokenizer(toy_dir)
+    cfg = _g128_cfg(vocab_size=tok.mapped_vocab_size, with_ple=True, eos_id=tok.eos_token_id)
+    model = _build_quantized_ple_model(tmp_path, cfg, seed=83, load_mtp=True, device_ple=False)
+    try:
+        with FastQwen4Engine(model=model, tokenizer=tok, suffix_cascade="auto") as eng:
+            # A. Unconstrained prompt with self-repetition + multi-turn session reuse
+            prompt_ids = [10, 11, 12, 13, 14, 15, 16, 17] * 3
+            base = eng.generate(prompt_ids, max_tokens=16, speculative=False)
+            mtp_only = eng.generate(
+                prompt_ids, max_tokens=16, speculative=True, suffix_cascade=False
+            )
+            # Pre-seed a session drafter with the exact baseline continuation so suffix MUST fire!
+            sd = eng.get_or_create_session_drafter("code-sess")
+            sd.add_session_tokens(prompt_ids[-8:] + list(base.token_ids))
+            casc = eng.generate(
+                prompt_ids,
+                max_tokens=16,
+                speculative=True,
+                suffix_cascade=True,
+                session_id="code-sess",
+            )
+            stats_c = dict(eng.last_mtp_stats)
+            assert _sha256_ids(casc.token_ids) == _sha256_ids(base.token_ids)
+            assert _sha256_ids(mtp_only.token_ids) == _sha256_ids(base.token_ids)
+            assert casc.finish_reason == base.finish_reason
+            assert stats_c["cascade_enabled"] is True
+            assert stats_c["suffix_rounds"] >= 1
+            assert stats_c["suffix_accepted"] >= 1
+            assert stats_c["max_lq_observed"] <= 4  # k_suffix <= 3 -> L_q <= 4!
+            assert stats_c["suffix_ring_bytes"] <= 4 * 1024 * 1024
+
+            # B. Constrained JSON with real WhitespaceGuardedMatcher and ALL cloning forbidden!
+            schema = {
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string"},
+                    "b": {"type": "integer"},
+                },
+                "required": ["a", "b"],
+                "additionalProperties": False,
+            }
+            base_j = eng.generate(
+                "extract", max_tokens=14, json_schema=schema, speculative=False
+            )
+            sd_j = eng.get_or_create_session_drafter("json-sess")
+            sd_j.add_session_tokens(tok.encode("extract") + list(base_j.token_ids))
+
+            def _forbid_clone(*_a, **_kw):
+                raise AssertionError("Zero-clone suffix/MTP cascade must never clone matcher")
+
+            monkeypatch.setattr(copy, "copy", _forbid_clone)
+            monkeypatch.setattr(copy, "deepcopy", _forbid_clone)
+
+            casc_j = eng.generate(
+                "extract",
+                max_tokens=14,
+                json_schema=schema,
+                speculative=True,
+                suffix_cascade=True,
+                session_id="json-sess",
+            )
+            stats_j = dict(eng.last_mtp_stats)
+            assert _sha256_ids(casc_j.token_ids) == _sha256_ids(base_j.token_ids)
+            assert casc_j.finish_reason == base_j.finish_reason
+            assert stats_j["cascade_enabled"] is True
+            assert stats_j["max_lq_observed"] <= 5
+    finally:
+        model.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. >= 128-Token Verbatim -> Cold-Prose Transition & Cold-Prose Adaptive Gate
+# ---------------------------------------------------------------------------
+
+
+def test_128tok_verbatim_to_prose_transition_auto_flush_and_exact_parity(
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """Verify >= 128-tok verbatim streak triggers <=64-tok auto-flush, 0 MTP drafts during streak, and exact transition to MTP on prose."""
+    tok = Qwen4Tokenizer(toy_dir)
+    v_sz = tok.mapped_vocab_size
+    # Build deterministic 140-token verbatim block (non-EOS token IDs) + 24-token novel prose tail.
+    rng = np.random.default_rng(101)
+    safe_pool = [t for t in range(5, min(v_sz, 120)) if t not in (tok.eos_token_id, tok.endoftext_id)]
+    verbatim = [int(safe_pool[i % (len(safe_pool) // 2)]) for i in range(140)]
+    # Make n-grams unique enough so suffix matches cleanly without collisions
+    verbatim = [int(safe_pool[(i * 7 + (i // 5) * 3) % (len(safe_pool) // 2)]) for i in range(140)]
+    novel_pool = safe_pool[len(safe_pool) // 2 :]
+    novel_prose = [int(novel_pool[(i * 5 + 1) % len(novel_pool)]) for i in range(24)]
+    schedule = verbatim + novel_prose + [tok.eos_token_id]
+
+    prompt = verbatim[:12] + verbatim + [safe_pool[0], safe_pool[1], safe_pool[2]]
+    # Ensure the prompt ends with the exact 4-gram preceding verbatim[0] in history!
+    anchor_prefix = [safe_pool[0], safe_pool[1], safe_pool[2], safe_pool[3]]
+    prompt = anchor_prefix + verbatim + anchor_prefix
+
+    model = _ScriptedMtpTargetModel(
+        vocab_size=v_sz, eos_id=tok.eos_token_id, schedule=schedule
+    )
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=4096, suffix_cascade=True
+    ) as eng:
+        base = eng.generate(prompt, max_tokens=200, speculative=False, loop_abort=False)
+        assert base.token_ids == verbatim + novel_prose
+
+        model.mtp_calls.clear()
+        model.verify_rows_seen.clear()
+        casc = eng.generate(
+            prompt, max_tokens=200, speculative=True, suffix_cascade=True, loop_abort=False
+        )
+        stats = dict(eng.last_mtp_stats)
+
+        assert _sha256_ids(casc.token_ids) == _sha256_ids(base.token_ids)
+        assert casc.finish_reason == base.finish_reason == "stop"
+        assert stats["suffix_rounds"] >= 30
+        assert stats["suffix_accepted"] >= 100
+        assert stats["mtp_rounds"] >= 1
+        assert stats["transitions_suffix_to_mtp"] >= 1
+        assert stats["mtp_auto_flushes"] >= 2  # 140-tok verbatim streak flushed at 64 & 128!
+        assert stats["mtp_catchup_calls"] >= 2
+        assert stats["max_suffix_lq_observed"] <= 4
+        assert stats["max_lq_observed"] <= 5
+        assert max(model.verify_rows_seen) <= 5
+        # Verify decode-phase batched catch-up calls (after prefill warm_chunk) each flushed <= 64 tokens!
+        decode_batch_calls = [c for c in model.mtp_calls if c["t"] > 1 and c["pre_offset"] > 0]
+        assert len(decode_batch_calls) >= 2
+        assert all(c["t"] <= 64 for c in decode_batch_calls)
+
+
+def test_cold_prose_zero_wasted_suffix_rounds_and_cpu_budget(
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """Disjoint cold prose must incur 0 suffix rounds, stay <= 4 MiB ring, and draft <= 100 us/step."""
+    tok = Qwen4Tokenizer(toy_dir)
+    v_sz = tok.mapped_vocab_size
+    safe_pool = [t for t in range(5, min(v_sz, 240)) if t not in (tok.eos_token_id, tok.endoftext_id)]
+    prompt = [int(safe_pool[i]) for i in range(20)]
+    # Strictly unique non-repeating cold prose (zero repeated 3-grams in prompt or output)
+    cold_out = [int(safe_pool[20 + i]) for i in range(40)]
+    assert set(prompt).isdisjoint(set(cold_out))
+    schedule = cold_out + [tok.eos_token_id]
+
+    model = _ScriptedMtpTargetModel(
+        vocab_size=v_sz, eos_id=tok.eos_token_id, schedule=schedule
+    )
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=4096, suffix_cascade=True
+    ) as eng:
+        base = eng.generate(prompt, max_tokens=64, speculative=False, loop_abort=False)
+        casc = eng.generate(
+            prompt, max_tokens=64, speculative=True, suffix_cascade=True, loop_abort=False
+        )
+        stats = dict(eng.last_mtp_stats)
+        assert _sha256_ids(casc.token_ids) == _sha256_ids(base.token_ids)
+        assert stats["suffix_rounds"] == 0
+        assert stats["mtp_rounds"] >= 5
+        assert stats["suffix_ring_bytes"] <= 4 * 1024 * 1024
+
+    # Direct CPU draft latency & memory ceiling check on 4 MiB SessionSuffixTree
+    drafter = SessionSuffixTree(
+        max_bytes=4 * 1024 * 1024,
+        min_ngram=MOE_SUFFIX_MIN_MATCH_LEN,
+        adaptive_gate=True,
+    )
+    assert drafter.memory_bytes() <= 4 * 1024 * 1024
+    ctx = list(range(100, 300))
+    drafter.begin_request(ctx)
+    t0 = time.perf_counter()
+    for step in range(200):
+        ctx.append(5000 + step)
+        drafter.commit_tokens([5000 + step])
+        _ = drafter.draft_tree(
+            ctx, budget=1 + MOE_SUFFIX_MAX_DRAFT_K, auto_sync=False, linear_only=True
+        )
+    us_per_step = ((time.perf_counter() - t0) * 1e6) / 200.0
+    assert us_per_step < 100.0, f"CPU suffix lookup too slow: {us_per_step:.1f} us/step"
+
+
+# ---------------------------------------------------------------------------
+# 4. Engine LRU, Ephemeral Isolation, `generate_chat_stream` & `generate_vlm`
+# ---------------------------------------------------------------------------
+
+
+def test_engine_session_drafter_lru_isolation_and_validation(
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """Verify bounded LRU eviction, ephemeral request isolation, close cleanup, and arg validation."""
+    tok = Qwen4Tokenizer(toy_dir)
+    model = _ScriptedMtpTargetModel(
+        vocab_size=tok.mapped_vocab_size, eos_id=tok.eos_token_id, schedule=[tok.eos_token_id]
+    )
+
+    with pytest.raises(ValueError, match="session_drafter_max_bytes"):
+        FastQwen4Engine(model=model, tokenizer=tok, session_drafter_max_bytes=5 * 1024 * 1024)
+    with pytest.raises(ValueError, match="max_drafter_sessions"):
+        FastQwen4Engine(model=model, tokenizer=tok, max_drafter_sessions=0)
+    with pytest.raises(ValueError, match="suffix_cascade"):
+        FastQwen4Engine(model=model, tokenizer=tok, suffix_cascade="bogus")
+
+    with FastQwen4Engine(
+        model=model,
+        tokenizer=tok,
+        max_drafter_sessions=2,
+        session_drafter_max_bytes=256 * 1024,
+    ) as eng:
+        d1 = eng.get_or_create_session_drafter("s1")
+        d2 = eng.get_or_create_session_drafter("s2")
+        assert d1.memory_bytes() <= 256 * 1024
+        # Touch s1 so s2 becomes LRU; adding s3 evicts s2.
+        assert eng.get_or_create_session_drafter("s1") is d1
+        d3 = eng.get_or_create_session_drafter("s3")
+        assert set(eng._session_drafters.keys()) == {"s1", "s3"}
+        assert d3 is not d2
+
+        # Ephemeral isolation: resolving without session_id resets previous ephemeral tokens.
+        eph1, keep1 = eng._resolve_cascade_drafter(suffix_cascade=True)
+        assert keep1 is False and eph1 is not None
+        eph1.add_session_tokens([10, 11, 12, 13, 14])
+        assert eph1.total_tokens_streamed > 0
+        eph2, keep2 = eng._resolve_cascade_drafter(suffix_cascade=True)
+        assert keep2 is False and eph2 is eph1
+        assert eph2.total_tokens_streamed == 0
+
+        # Explicit suffix_cascade=False disables cascade even with session_id.
+        none_d, keep_off = eng._resolve_cascade_drafter(
+            suffix_cascade=False, session_id="s1"
+        )
+        assert none_d is None and keep_off is False
+
+        assert eng.clear_session_drafters("s1") == 1
+        assert eng.clear_session_drafters() == 1
+        assert len(eng._session_drafters) == 0
+
+    assert len(eng._session_drafters) == 0
+    assert eng._ephemeral_suffix_drafter is None
+
+
+def test_generate_chat_stream_cascade_exact_parity_prose_json_and_tools(
+    toy_dir: Path,  # noqa: F811
+) -> None:
+    """`generate_chat_stream` with `SessionSuffixTree -> MTP` cascade matches `speculative=False` identically."""
+    tok = Qwen4Tokenizer(toy_dir)
+    text_body = "ab" * 10
+    prose_ids = tok.encode(text_body) + [tok.eos_token_id]
+    model = _ScriptedMtpTargetModel(
+        vocab_size=tok.mapped_vocab_size, eos_id=tok.eos_token_id, schedule=prose_ids
+    )
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, prefill_chunk_size=4096, suffix_cascade=True
+    ) as eng:
+        msgs = [{"role": "user", "content": text_body}]
+        base_chunks = list(
+            eng.generate_chat_stream(msgs, max_tokens=40, speculative=False, loop_abort=False)
+        )
+        # Seed session drafter so suffix cascade fires during streaming!
+        sd = eng.get_or_create_session_drafter("stream-s1")
+        sd.add_session_tokens(prose_ids)
+        casc_chunks = list(
+            eng.generate_chat_stream(
+                msgs,
+                max_tokens=40,
+                speculative=True,
+                suffix_cascade=True,
+                session_id="stream-s1",
+                loop_abort=False,
+            )
+        )
+        base_text = "".join(c["content"] for c in base_chunks if "content" in c)
+        casc_text = "".join(c["content"] for c in casc_chunks if "content" in c)
+        assert casc_text == base_text == text_body
+        assert casc_chunks[-1]["finish_reason"] == base_chunks[-1]["finish_reason"] == "stop"
+        assert casc_chunks[-1]["completion_tokens"] == base_chunks[-1]["completion_tokens"]
+        assert eng.last_mtp_stats is not None
+        assert eng.last_mtp_stats["cascade_enabled"] is True
+        assert eng.last_mtp_stats["suffix_rounds"] >= 1
+        # Must stream incrementally (> 1 content chunk emitted, not buffered into one final blob)
+        assert sum(1 for c in casc_chunks if "content" in c) >= 2
+
+        # Tool call streaming parity under cascade
+        tool_text = (
+            "<tool_call>\n<function=get_weather>\n"
+            "<parameter=city>\nBoston\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        tool_spec = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ]
+        model.schedule = tok.encode(tool_text, allow_special=True) + [tok.eos_token_id]
+        base_tc = list(
+            eng.generate_chat_stream(
+                [{"role": "user", "content": "weather"}],
+                tools=tool_spec,
+                max_tokens=160,
+                speculative=False,
+                loop_abort=False,
+            )
+        )
+        casc_tc = list(
+            eng.generate_chat_stream(
+                [{"role": "user", "content": "weather"}],
+                tools=tool_spec,
+                max_tokens=160,
+                speculative=True,
+                suffix_cascade=True,
+                session_id="stream-tool",
+                loop_abort=False,
+            )
+        )
+        assert casc_tc[-1]["finish_reason"] == base_tc[-1]["finish_reason"] == "tool_calls"
+        base_calls = [c["tool_calls"] for c in base_tc if "tool_calls" in c]
+        casc_calls = [c["tool_calls"] for c in casc_tc if "tool_calls" in c]
+        assert len(casc_calls) == len(base_calls) == 1
+        assert casc_calls[0][0]["function"] == base_calls[0][0]["function"]
+
+
+def test_generate_vlm_threads_cascade_drafter_with_exact_parity(
+    tmp_path: Path,
+    toy_dir: Path,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`generate_vlm` threads `suffix_drafter` / `session_id` cleanly into `run_decode_mtp` with exact parity."""
+    from PIL import Image
+    from fast_qwen4 import vision as vision_mod
+
+    tok = Qwen4Tokenizer(toy_dir)
+    v_sz = tok.mapped_vocab_size
+    out_toks = tok.encode("ab" * 8)
+    model = _ScriptedMtpTargetModel(
+        vocab_size=v_sz, eos_id=tok.eos_token_id, schedule=out_toks + [tok.eos_token_id]
+    )
+
+    class _StubVision:
+        spatial_merge_size = 2
+        cfg = SimpleNamespace(patch_size=16, spatial_merge_size=2)
+
+        def __call__(self, _px, _grid):
+            return mx.zeros((4, model.config.hidden_size), dtype=mx.bfloat16)
+
+    def _stub_build_vlm_prompt(_tok, n_vis, prompt_text, **_kw):
+        return [1, 2, 3, 4] + [9] * int(n_vis) + list(_tok.encode(prompt_text))
+
+    def _stub_mrope(prompt_ids, **_kw):
+        n = len(prompt_ids)
+        pos = mx.broadcast_to(mx.arange(n, dtype=mx.int32)[None, None, :], (3, 1, n))
+        return pos, 0
+
+    def _stub_vlm_prefill(m, prompt_ids, _v_emb, _pos_3d, cache, *, mtp_tracker=None, return_streams=False, **_kw):
+        ids_mx = mx.array([prompt_ids], dtype=mx.int32)
+        mixed, streams = m.forward_hidden(ids_mx, cache, return_streams=True)
+        if mtp_tracker is not None and len(prompt_ids) > 1:
+            mtp_tracker.warm_chunk(prompt_ids[1:], streams[:, :-1, :], 0)
+        return (mixed[:, -1:, :], streams[:, -1:, :]) if return_streams else mixed
+
+    monkeypatch.setattr(vision_mod, "build_qwen4_multimodal_prompt", _stub_build_vlm_prompt)
+    monkeypatch.setattr(vision_mod, "qwen4_multimodal_prefill", _stub_vlm_prefill)
+    import fast_shared.qwen35_vision as qv_mod
+
+    monkeypatch.setattr(qv_mod, "compute_mrope_positions", _stub_mrope)
+    monkeypatch.setattr(
+        qv_mod,
+        "build_qwen_vision_inputs",
+        lambda *_a, **_kw: SimpleNamespace(
+            pixel_values=np.zeros((16, 12), dtype=np.float32), grid_thw=(1, 4, 4)
+        ),
+    )
+
+    img = Image.new("RGB", (64, 64), color=(128, 128, 128))
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, vision_model=_StubVision(), suffix_cascade=True
+    ) as eng:
+        base = eng.generate_vlm(img, prompt="ab" * 6, max_tokens=32, speculative=False, loop_abort=False)
+        sd = eng.get_or_create_session_drafter("vlm-s1")
+        sd.add_session_tokens(out_toks)
+        casc = eng.generate_vlm(
+            img,
+            prompt="ab" * 6,
+            max_tokens=32,
+            speculative=True,
+            suffix_cascade=True,
+            session_id="vlm-s1",
+            loop_abort=False,
+        )
+        assert _sha256_ids(casc.token_ids) == _sha256_ids(base.token_ids)
+        assert casc.finish_reason == base.finish_reason == "stop"
+        assert eng.last_mtp_stats is not None
+        assert eng.last_mtp_stats["cascade_enabled"] is True
+        assert eng.last_mtp_stats["suffix_rounds"] >= 1

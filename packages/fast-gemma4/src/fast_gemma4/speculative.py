@@ -26,7 +26,12 @@ from .ane_pipeline import (
 )
 from fast_shared.grammar import gather_topk_stats_mlx, try_sample_topk_row
 from fast_shared.mtp_breaker import MtpCircuitBreaker, recommended_mtp_breaker_config
-from fast_shared.suffix_drafter import SessionSuffixTree
+from fast_shared.suffix_drafter import (
+    CascadeRouterState,
+    LazyMtpCatchupTracker,
+    PendingMtpPair,
+    SessionSuffixTree,
+)
 
 from .grammar import GrammarHelper, sample_unconstrained
 from .model import FastGemma4Model, safe_argmax_with_nan_guard
@@ -1537,157 +1542,8 @@ def run_decode_session_suffix_b1(
     }
 
 
-@dataclass(frozen=True)
-class PendingMtpPair:
-    """One deferred `(token_id, prev_hidden, rope_pos)` input for stateful MTP KV catch-up (`fs-306e`)."""
-
-    token_id: int
-    prev_hidden: mx.array
-    rope_pos: int
-
-
-class LazyMtpCatchupTracker:
-    """Bounded lazy batched KV catch-up buffer (`<= 64` tail tokens) for stateful neural MTP drafters (`fs-306e`).
-
-    During `SessionSuffixTree` streaks, accepted `(token_id, prev_hidden, rope_pos)` pairs are queued
-    with `0` MTP forward passes. On a `suffix -> MTP` transition, `flush()` runs ONE batched catch-up
-    pass (truncating stale history beyond `max_pending` and signaling `reset_cache=True`).
-    Note: `Gemma4MtpDrafter` is stateless (attends directly in-place to target KV cache), so its
-    `suffix -> MTP` transition costs `0 ms` with no catch-up buffer required.
-    """
-
-    def __init__(self, *, max_pending: int = 64) -> None:
-        if int(max_pending) <= 0:
-            raise ValueError(f"max_pending must be positive, got {max_pending}")
-        self.max_pending: int = int(max_pending)
-        self.pending_pairs: list[PendingMtpPair] = []
-        self.overflowed: bool = False
-        self.catchup_calls: int = 0
-        self.catchup_tokens: int = 0
-        self.cache_resets: int = 0
-
-    def enqueue(self, token_id: int, prev_hidden: mx.array, rope_pos: int) -> None:
-        """Queue one accepted token + pre-token hidden state without invoking the MTP drafter."""
-        self.pending_pairs.append(PendingMtpPair(int(token_id), prev_hidden, int(rope_pos)))
-        if len(self.pending_pairs) > self.max_pending:
-            del self.pending_pairs[: len(self.pending_pairs) - self.max_pending]
-            self.overflowed = True
-
-    def enqueue_many(
-        self,
-        tokens: Sequence[int],
-        hiddens: Sequence[mx.array],
-        start_pos: int,
-    ) -> None:
-        """Queue a contiguous accepted span starting at `start_pos`."""
-        if len(tokens) != len(hiddens):
-            raise ValueError(f"Mismatched tokens ({len(tokens)}) vs hiddens ({len(hiddens)})")
-        base = int(start_pos)
-        for idx, (tok, h_i) in enumerate(zip(tokens, hiddens)):
-            self.enqueue(int(tok), h_i, base + idx)
-
-    def flush(
-        self,
-        warm_fn: Callable[[list[int], mx.array, list[int], bool], None],
-    ) -> int:
-        """Execute ONE batched catch-up pass for all queued pairs; returns flushed token count."""
-        if not self.pending_pairs:
-            return 0
-        toks = [p.token_id for p in self.pending_pairs]
-        positions = [p.rope_pos for p in self.pending_pairs]
-        h_list = [
-            p.prev_hidden.reshape(1, 1, -1) if p.prev_hidden.ndim != 3 else p.prev_hidden
-            for p in self.pending_pairs
-        ]
-        h_cat = h_list[0] if len(h_list) == 1 else mx.concatenate(h_list, axis=1)
-        need_reset = self.overflowed
-        warm_fn(toks, h_cat, positions, need_reset)
-        n_flushed = len(toks)
-        self.catchup_calls += 1
-        self.catchup_tokens += n_flushed
-        if need_reset:
-            self.cache_resets += 1
-        self.pending_pairs.clear()
-        self.overflowed = False
-        return n_flushed
-
-    def clear(self) -> None:
-        self.pending_pairs.clear()
-        self.overflowed = False
-
-
-class CascadeRouterState:
-    """Cost-calibrated `SessionSuffixTree -> MTP -> L_q=1` per-step route & telemetry controller (`fs-306e`)."""
-
-    def __init__(
-        self,
-        *,
-        hysteresis_k0: int = 1,
-        mtp_breaker: MtpCircuitBreaker | None = None,
-    ) -> None:
-        if int(hysteresis_k0) < 1:
-            raise ValueError(f"hysteresis_k0 must be >= 1, got {hysteresis_k0}")
-        self.hysteresis_k0: int = int(hysteresis_k0)
-        self.mtp_breaker: MtpCircuitBreaker | None = mtp_breaker
-        self.consec_suffix_misses: int = 0
-        self.suffix_verify_calls: int = 0
-        self.mtp_verify_calls: int = 0
-        self.k0_steps: int = 0
-        self.hysteresis_suppressed_steps: int = 0
-        self.suffix_proposed: int = 0
-        self.suffix_accepted: int = 0
-        self.mtp_proposed: int = 0
-        self.mtp_accepted: int = 0
-        self.transitions_suffix_to_mtp: int = 0
-        self.transitions_mtp_to_suffix: int = 0
-        self._last_spec_route: str | None = None
-
-    def choose_route(
-        self,
-        suffix_drafts: Sequence[int],
-        *,
-        has_mtp: bool,
-        seed_valid: bool,
-        safe_k_mtp: int,
-    ) -> str:
-        """Select `'suffix'`, `'mtp'`, or `'k0'` using cost-calibrated hysteresis + circuit breaker."""
-        if suffix_drafts:
-            if self._last_spec_route == "mtp":
-                self.transitions_mtp_to_suffix += 1
-            self._last_spec_route = "suffix"
-            self.consec_suffix_misses = 0
-            return "suffix"
-
-        self.consec_suffix_misses += 1
-        if not has_mtp or not seed_valid or int(safe_k_mtp) <= 0:
-            self.k0_steps += 1
-            return "k0"
-        if self.mtp_breaker is not None and self.mtp_breaker.tripped:
-            self.k0_steps += 1
-            return "k0"
-        if self.consec_suffix_misses < self.hysteresis_k0:
-            self.hysteresis_suppressed_steps += 1
-            self.k0_steps += 1
-            return "k0"
-
-        if self._last_spec_route == "suffix":
-            self.transitions_suffix_to_mtp += 1
-        self._last_spec_route = "mtp"
-        return "mtp"
-
-    def record_suffix(self, n_proposed: int, n_accepted: int, drafter: SessionSuffixTree | None = None) -> None:
-        self.suffix_verify_calls += 1
-        self.suffix_proposed += int(n_proposed)
-        self.suffix_accepted += int(n_accepted)
-        if drafter is not None:
-            drafter.record_outcome(int(n_proposed), int(n_accepted))
-
-    def record_mtp(self, n_proposed: int, n_accepted: int) -> None:
-        self.mtp_verify_calls += 1
-        self.mtp_proposed += int(n_proposed)
-        self.mtp_accepted += int(n_accepted)
-        if self.mtp_breaker is not None:
-            self.mtp_breaker.observe(int(n_proposed), int(n_accepted))
+# Re-exported from `fast_shared.suffix_drafter` for backward compatibility (`fs-e6uu` hoist):
+# `PendingMtpPair`, `LazyMtpCatchupTracker`, `CascadeRouterState`.
 
 
 def run_decode_suffix_mtp_cascade_b1(
