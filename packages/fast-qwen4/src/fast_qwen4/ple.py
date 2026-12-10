@@ -28,6 +28,11 @@ from fast_shared.cold_head import (
     SafeTensorMMap,
     SafeTensorRange as _TensorRange,
 )
+from fast_shared.cpu_kernels import (
+    ple_cache_insert_cpu,
+    ple_cache_probe_cpu,
+    ple_q4_g32_to_bf16_cpu,
+)
 from fast_shared.hw_check import host_phys_memory_gib
 
 from .hc import Qwen4RMSNorm, _pack_into, _project
@@ -40,6 +45,8 @@ _Q4 = ("U32", "BF16", "BF16")
 _MAGIC = b"QW4PLE01"
 _HEADER = struct.Struct("<8sQQ32s")
 _SHIFTS = np.arange(0, 32, 4, dtype=np.uint32)
+_MACOS_F_RDAHEAD = 45
+_MACOS_F_NOCACHE = 48
 
 
 def should_use_ple_mmap(ple_mmap="auto", profile="batch", host_ram_gib=None) -> bool:
@@ -51,6 +58,18 @@ def should_use_ple_mmap(ple_mmap="auto", profile="batch", host_ram_gib=None) -> 
         raise ValueError("ple_mmap must be auto, on, off, or a bool")
     ram = host_phys_memory_gib(default=48.0) if host_ram_gib is None else host_ram_gib
     return profile == "interactive" or ram < 64
+
+
+def should_use_ple_nocache(ple_nocache="auto", host_ram_gib=None) -> bool:
+    """Resolve Darwin `F_NOCACHE` policy for random PLE reads (`on <= 36 GiB` UMA)."""
+    if ple_nocache is True or ple_nocache == "on":
+        return True
+    if ple_nocache is False or ple_nocache == "off":
+        return False
+    if ple_nocache != "auto":
+        raise ValueError("ple_nocache must be auto, on, off, or a bool")
+    ram = host_phys_memory_gib(default=48.0) if host_ram_gib is None else float(host_ram_gib)
+    return ram <= 36.0
 
 
 def _host_ints(value):
@@ -296,6 +315,12 @@ class ZipfianPackedPLECache:
         if n == 0 or self.sets == 0:
             self.misses += n
             return np.arange(n, dtype=np.intp)
+        fast = ple_cache_probe_cpu(unique_rows, self.tags, self.age, self.payload, out_raw)
+        if fast is not None:
+            miss_pos, n_hits = fast
+            self.hits += n_hits
+            self.misses += int(miss_pos.size)
+            return miss_pos
         set_ids = self._set_indices(unique_rows)
         tags_u32 = unique_rows.astype(np.uint32)
         matches = self.tags[set_ids] == tags_u32[:, None]
@@ -320,6 +345,12 @@ class ZipfianPackedPLECache:
     def insert_many(self, row_ids: np.ndarray, raw_rows: np.ndarray) -> None:
         """Insert missed packed rows into their 4-way sets (scheduler thread only)."""
         if self.sets == 0 or row_ids.size == 0:
+            return
+        fast = ple_cache_insert_cpu(row_ids, raw_rows, self.tags, self.age, self.payload)
+        if fast is not None:
+            n_ins, n_ev = fast
+            self.inserts += n_ins
+            self.evictions += n_ev
             return
         set_ids = self._set_indices(row_ids)
         tags_u32 = row_ids.astype(np.uint32)
@@ -394,6 +425,7 @@ class DiskBackedShardedEmbedding:
         *,
         prefix=_PREFIX,
         use_mmap=True,
+        nocache=False,
         sidecar=None,
         workers=8,
         hasher=None,
@@ -403,6 +435,9 @@ class DiskBackedShardedEmbedding:
     ):
         self.hasher = hasher
         self.use_mmap = use_mmap
+        self.nocache = bool(nocache)
+        self.rdahead_disabled = False
+        self.nocache_enabled = False
         self.workers = int(workers)
         if self.workers < 1:
             raise ValueError("workers must be positive")
@@ -460,7 +495,9 @@ class DiskBackedShardedEmbedding:
         entries = {}
         scale = None
         for path in source:
-            with_file = SafeTensorMMap(path, use_mmap=False)
+            with_file = SafeTensorMMap(
+                path, use_mmap=False, nocache=bool(self.nocache or not self.use_mmap)
+            )
             matched = False
             try:
                 for name in with_file.tensors:
@@ -488,6 +525,10 @@ class DiskBackedShardedEmbedding:
                 raise
             if matched:
                 self._files.append(with_file)
+                if getattr(with_file, "rdahead_disabled", False):
+                    self.rdahead_disabled = True
+                if getattr(with_file, "nocache", False):
+                    self.nocache_enabled = True
             else:
                 with_file.close()
         if not entries or sorted(entries) != list(range(len(entries))):
@@ -585,6 +626,19 @@ class DiskBackedShardedEmbedding:
 
     def _open_sidecar(self, path):
         self._side_fd = os.open(path, os.O_RDONLY)
+        if sys.platform == "darwin":
+            if self.use_mmap:
+                try:
+                    fcntl.fcntl(self._side_fd, _MACOS_F_RDAHEAD, 0)
+                    self.rdahead_disabled = True
+                except OSError:
+                    pass
+            if self.nocache or not self.use_mmap:
+                try:
+                    fcntl.fcntl(self._side_fd, _MACOS_F_NOCACHE, 1)
+                    self.nocache_enabled = True
+                except OSError:
+                    pass
         if (
             not self._all_q4
             or os.fstat(self._side_fd).st_size
@@ -700,6 +754,16 @@ class DiskBackedShardedEmbedding:
         return out
 
     def _decode_q4_raw_rows(self, raw: np.ndarray) -> np.ndarray:
+        w_scale = (
+            float(self._scale)
+            if (self._scale is not None and self._scale_quantized)
+            else None
+        )
+        fast_bits = ple_q4_g32_to_bf16_cpu(
+            raw, row_width=self.row_width, weight_scale=w_scale
+        )
+        if fast_bits is not None:
+            return fast_bits
         w, s, b = np.split(
             raw,
             [self.row_width // 2, self.row_width // 2 + self.row_width // 16],
@@ -876,6 +940,11 @@ def build_ple_sidecar(
         raise ValueError("sidecar destination cannot replace a checkpoint")
     with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as out:
         temporary = Path(out.name)
+        if sys.platform == "darwin":
+            try:
+                fcntl.fcntl(out.fileno(), _MACOS_F_NOCACHE, 1)
+            except OSError:
+                pass
         try:
             out.write(embedding._header())
             for shard in embedding._shards:
@@ -900,7 +969,15 @@ def build_ple_sidecar(
 class PrefillPLEPrefetcher:
     """Yield one chunk while a CPU worker prepares the next. Use as a context manager."""
 
-    def __init__(self, embedding, token_ids, prev_tokens=None, *, chunk_size=512):
+    def __init__(
+        self,
+        embedding,
+        token_ids,
+        prev_tokens=None,
+        *,
+        chunk_size=512,
+        packed_cache=None,
+    ):
         if chunk_size < 1:
             raise ValueError("chunk_size must be positive")
         self.embedding = embedding
@@ -911,6 +988,7 @@ class PrefillPLEPrefetcher:
             None if prev_tokens is None else _host_ints(prev_tokens).copy()
         )
         self.chunk_size = chunk_size
+        self.packed_cache = packed_cache
         self._pool = None
 
     def __enter__(self):
@@ -926,6 +1004,13 @@ class PrefillPLEPrefetcher:
             raise RuntimeError("use PrefillPLEPrefetcher as a context manager")
 
         def submit(start, history):
+            if self.packed_cache is not None:
+                return self._pool.submit(
+                    self.embedding.prefetch_cpu,
+                    self.tokens[:, start : start + self.chunk_size],
+                    history,
+                    packed_cache=self.packed_cache,
+                )
             return self._pool.submit(
                 self.embedding.prefetch_cpu,
                 self.tokens[:, start : start + self.chunk_size],

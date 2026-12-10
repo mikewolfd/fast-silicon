@@ -61,6 +61,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_argmax_cpu.py \
 		packages/fast-shared/tests/test_fast_shared.py \
 		packages/fast-shared/tests/test_fast_shared_hoisted_cpu.py \
+		packages/fast-shared/tests/test_gdn_chunkwise_wy_cpu.py \
 		packages/fast-shared/tests/test_gdn_tree_wy_cpu.py \
 		packages/fast-shared/tests/test_grammar_deepcopy_cpu.py \
 		packages/fast-shared/tests/test_gaad_zero_clone_grammar_cpu.py \
@@ -183,6 +184,7 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_e8_direct_load_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_tokenizer_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_layers_cpu.py \
+		packages/fast-qwen4/tests/test_ple_fast_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_model_engine_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_rolling_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_mtp_cpu.py \

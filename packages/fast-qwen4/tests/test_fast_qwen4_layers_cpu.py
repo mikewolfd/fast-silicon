@@ -23,6 +23,7 @@ from fast_qwen4.ple import (
     build_ple_sidecar,
     dilated_depthwise_conv1d,
     should_use_ple_mmap,
+    should_use_ple_nocache,
 )
 from fast_qwen4.qsa import (
     BatchQSAKVCache,
@@ -316,6 +317,75 @@ def test_ple_memory_policy(ram, profile):
         ("off", False),
     ]:
         assert should_use_ple_mmap(override, profile, ram) is expected
+
+
+@pytest.mark.parametrize("ram", [16, 24, 32, 36, 48, 64, 128])
+def test_ple_nocache_policy(ram):
+    assert should_use_ple_nocache("auto", ram) == (ram <= 36.0)
+    for override, expected in [
+        (True, True),
+        ("on", True),
+        (False, False),
+        ("off", False),
+    ]:
+        assert should_use_ple_nocache(override, ram) is expected
+    with pytest.raises(ValueError, match="ple_nocache"):
+        should_use_ple_nocache("invalid", ram)
+
+
+def test_ple_sidecar_and_shard_fcntl_flags(tmp_path, monkeypatch):
+    """Verify mapped PLE disables F_RDAHEAD and enables F_NOCACHE when requested."""
+    import fcntl
+    import sys
+
+    hasher = NGramHasher(vocab_size=64, ngram_size=3, heads_per_ngram=2, vocab_size_base=31, vocab_divisor=16)
+    count = hasher.row_count
+    w = mx.random.normal((count, 128)).astype(mx.bfloat16)
+    wq, sc, bi = mx.quantize(w, group_size=32, bits=4)
+    mx.save_safetensors(
+        str(tmp_path / "part-0.safetensors"),
+        {
+            "layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight": wq,
+            "layers.1.ple.ple_embedding.ngram_embedding.shards.0.scales": sc,
+            "layers.1.ple.ple_embedding.ngram_embedding.shards.0.biases": bi,
+        },
+    )
+    sidecar = tmp_path / "rows.sidecar"
+    with DiskBackedShardedEmbedding(tmp_path, hasher=hasher) as base_tbl:
+        build_ple_sidecar(base_tbl, sidecar, chunk_rows=32)
+
+    recorded: list[tuple[int, int, int]] = []
+    real_fcntl = fcntl.fcntl
+
+    def _spy_fcntl(fd, cmd, arg=0):
+        recorded.append((int(fd), int(cmd), int(arg)))
+        return real_fcntl(fd, cmd, arg)
+
+    monkeypatch.setattr(fcntl, "fcntl", _spy_fcntl)
+    with DiskBackedShardedEmbedding(
+        tmp_path, sidecar=sidecar, hasher=hasher, use_mmap=True, nocache=True
+    ) as tbl:
+        side_fd = tbl._side_fd
+        shard_fds = [f._fd for f in tbl._files]
+        if sys.platform == "darwin":
+            assert tbl.rdahead_disabled is True
+            assert tbl.nocache_enabled is True
+            assert (side_fd, 45, 0) in recorded
+            assert (side_fd, 48, 1) in recorded
+            for sfd in shard_fds:
+                assert (sfd, 45, 0) in recorded
+                assert (sfd, 48, 1) in recorded
+        # Lookup remains bit-exact with F_NOCACHE enabled.
+        toks = np.arange(12, dtype=np.int64).reshape(1, 12)
+        bits_nc, _ = tbl.prefetch_cpu(toks)
+    with DiskBackedShardedEmbedding(
+        tmp_path, sidecar=sidecar, hasher=hasher, use_mmap=True, nocache=False
+    ) as tbl_cached:
+        bits_cached, _ = tbl_cached.prefetch_cpu(toks)
+        if sys.platform == "darwin":
+            assert tbl_cached.rdahead_disabled is True
+            assert tbl_cached.nocache_enabled is False
+    np.testing.assert_array_equal(bits_nc, bits_cached)
 
 
 @pytest.mark.parametrize("t", [1, 7, 16, 33])

@@ -381,21 +381,27 @@ class FastQwen4RollingEngine:
         )
         self.ple_packed_caches: dict[int, ZipfianPackedPLECache] = {}
         if eff_ple_budget > 0 and engine.model.ple_embeddings:
-            eligible = [
-                (layer_idx, tbl)
-                for layer_idx, tbl in engine.model.ple_embeddings.items()
-                if getattr(tbl, "_all_q4", False)
-                and int(getattr(tbl, "row_count", 0)) < 0xFFFFFFFF
-            ]
-            if eligible:
-                per_table = eff_ple_budget // len(eligible)
-                for layer_idx, tbl in eligible:
-                    if per_table > 0:
-                        self.ple_packed_caches[layer_idx] = (
-                            ZipfianPackedPLECache.for_table(
-                                tbl, budget_bytes=per_table
+            shared_getter = getattr(engine, "_get_ple_packed_caches", None)
+            if ple_cache_bytes is None and callable(shared_getter):
+                shared = shared_getter()
+                if shared and sum(c.budget_bytes for c in shared.values()) == eff_ple_budget:
+                    self.ple_packed_caches = dict(shared)
+            if not self.ple_packed_caches:
+                eligible = [
+                    (layer_idx, tbl)
+                    for layer_idx, tbl in engine.model.ple_embeddings.items()
+                    if getattr(tbl, "_all_q4", False)
+                    and int(getattr(tbl, "row_count", 0)) < 0xFFFFFFFF
+                ]
+                if eligible:
+                    per_table = eff_ple_budget // len(eligible)
+                    for layer_idx, tbl in eligible:
+                        if per_table > 0:
+                            self.ple_packed_caches[layer_idx] = (
+                                ZipfianPackedPLECache.for_table(
+                                    tbl, budget_bytes=per_table
+                                )
                             )
-                        )
 
         self._active_pass: _ActivePass | None = None
         # Internal hooks for parity controls and B=1 tail handoff (`fs-5bns` / tests).

@@ -23,6 +23,7 @@ from fast_shared.gdn_kernels import (
     gdn_replay_ssm_flush,
     gdn_tree_wy_verify,
     normalize_gdn_state_mode,
+    resolve_gdn_chunkwise_wy,
     resolve_replay_ssm_policy,
 )
 from fast_shared.moe_qmv_metal import (
@@ -595,6 +596,7 @@ class Qwen4GatedDeltaNet(nn.Module):
         )
         self._packed = None
         self._pre_sources = None
+        self.gdn_chunkwise_wy: str | bool = "auto"
 
     def _pre_params(self, dtype):
         src = self._pre_sources
@@ -1046,6 +1048,18 @@ class Qwen4GatedDeltaNet(nn.Module):
             else:
                 previous = mx.take(cache.conv_state, slot_idx, axis=0)
                 q, k, v, g, beta, tail = self._unequal_heads(p, previous, v_lens_arr)
+            use_wy_slot = (
+                exact is not True
+                and not is_ragged
+                and resolve_gdn_chunkwise_wy(
+                    self.gdn_chunkwise_wy,
+                    t_len=t,
+                    exact_order=False,
+                    has_mask=False,
+                    dk=self.dk,
+                    dv=self.dv,
+                )
+            )
             y, state = gdn_delta_update_slot_indexed(
                 q,
                 k,
@@ -1059,7 +1073,8 @@ class Qwen4GatedDeltaNet(nn.Module):
                 state_pool=cache.rec_state,
                 state_mode=cache.state_mode,
                 valid_lengths=v_lens_arr,
-                exact_order=(exact is not False),
+                exact_order=False if use_wy_slot else (exact is not False),
+                chunkwise_wy=True if use_wy_slot else "off",
             )
             cache.conv_state[slot_idx] = (
                 tail if tail.dtype == cache.conv_state.dtype else tail.astype(cache.conv_state.dtype)
@@ -1116,6 +1131,17 @@ class Qwen4GatedDeltaNet(nn.Module):
         else:
             q, k, v, g, beta, tail = self._unequal_heads(p, previous, valid_lengths)
         state = None if cache is None else cache.rec_state
+        use_wy = (
+            exact is not True
+            and resolve_gdn_chunkwise_wy(
+                self.gdn_chunkwise_wy,
+                t_len=t,
+                exact_order=False,
+                has_mask=False,
+                dk=self.dk,
+                dv=self.dv,
+            )
+        )
         y, state = gdn_delta_update(
             q,
             k,
@@ -1124,7 +1150,8 @@ class Qwen4GatedDeltaNet(nn.Module):
             beta,
             state,
             state_mode="fp32" if cache is None else self.state_mode(cache.state_mode),
-            exact_order=(exact is not False),
+            exact_order=False if use_wy else (exact is not False),
+            chunkwise_wy=True if use_wy else "off",
         )
         if cache is not None:
             cache.conv_state, cache.rec_state = tail, state
@@ -2707,6 +2734,16 @@ class Qwen4LanguageModel(nn.Module):
         self._e8_dir = None
         self._e8_backend = None
         self._e8_load_stats = None
+        self._gdn_chunkwise_wy: str | bool = "auto"
+
+    def set_gdn_chunkwise_wy(self, mode: str | bool = "auto") -> None:
+        """Configure Chunkwise WY GDN prefill mode across all linear-attention layers."""
+        # Validate eagerly against resolve_gdn_chunkwise_wy
+        resolve_gdn_chunkwise_wy(mode, t_len=0, exact_order=False, has_mask=False, dk=128, dv=128)
+        self._gdn_chunkwise_wy = mode
+        for layer in self.layers:
+            if getattr(layer, "is_linear", False) and hasattr(layer, "linear_attn"):
+                layer.linear_attn.gdn_chunkwise_wy = mode
 
     def _activation_dtype(self):
         return (
@@ -2908,6 +2945,7 @@ class Qwen4LanguageModel(nn.Module):
         host_token_ids,
         *,
         ple_embeds_override=None,
+        ple_packed_caches=None,
         return_streams=False,
     ):
         h, normed = first
@@ -2920,8 +2958,13 @@ class Qwen4LanguageModel(nn.Module):
                     else ple_embeds_override
                 )
                 if side is None:
+                    p_cache = (
+                        ple_packed_caches.get(i)
+                        if isinstance(ple_packed_caches, dict)
+                        else None
+                    )
                     side = cache.ple_states[i].lookup_cpu(
-                        self.ple_embeddings[i], host_token_ids
+                        self.ple_embeddings[i], host_token_ids, packed_cache=p_cache
                     )
             h, normed = self._decode_b1_layer(i, h, normed, cache, side)
             if i % 4 == 0:
@@ -3046,7 +3089,18 @@ class Qwen4LanguageModel(nn.Module):
                 valid_lengths=eff_v_lens,
                 exact=exact,
             )
-            if mx.default_device() == mx.gpu and (i + 1) % 8 == 0:
+            next_needs_ple = (
+                i + 1 < len(self.layers)
+                and self.layers[i + 1].ple is not None
+                and (
+                    ple_embeds_override is None
+                    or (
+                        isinstance(ple_embeds_override, dict)
+                        and ple_embeds_override.get(i + 1) is None
+                    )
+                )
+            )
+            if mx.default_device() == mx.gpu and (next_needs_ple or (i + 1) % 8 == 0):
                 mx.async_eval(hidden)
         if is_ragged:
             t_idx = mx.arange(t, dtype=mx.int32)[None, :]
@@ -3062,6 +3116,7 @@ class Qwen4LanguageModel(nn.Module):
         cache=None,
         *,
         ple_embeds_override=None,
+        ple_packed_caches=None,
         host_token_ids=None,
         position_ids=None,
         return_streams=False,
@@ -3078,6 +3133,7 @@ class Qwen4LanguageModel(nn.Module):
                 cache,
                 tokens,
                 ple_embeds_override=ple_embeds_override,
+                ple_packed_caches=ple_packed_caches,
                 return_streams=return_streams,
             )
         is_rolling = cache is not None and any(
@@ -3115,10 +3171,15 @@ class Qwen4LanguageModel(nn.Module):
                                 else host_token_ids
                             )
                             table = self.ple_embeddings[i]
+                            p_cache = (
+                                ple_packed_caches.get(i)
+                                if isinstance(ple_packed_caches, dict)
+                                else None
+                            )
                             precomputed = (
-                                state.lookup_cpu(table, tokens)
+                                state.lookup_cpu(table, tokens, packed_cache=p_cache)
                                 if state is not None
-                                else table.lookup_cpu(tokens)[0]
+                                else table.lookup_cpu(tokens, packed_cache=p_cache)[0]
                             )
                     next_hc = (
                         self.hyper_connection_mixer
@@ -3136,7 +3197,18 @@ class Qwen4LanguageModel(nn.Module):
                         position_ids=position_ids,
                         next_norm=next_hc.hc_norm if next_hc is not None else None,
                     )
-                    if (i + 1) % 8 == 0:
+                    next_needs_ple = (
+                        i + 1 < len(self.layers)
+                        and self.layers[i + 1].ple is not None
+                        and (
+                            ple_embeds_override is None
+                            or (
+                                isinstance(ple_embeds_override, dict)
+                                and ple_embeds_override.get(i + 1) is None
+                            )
+                        )
+                    )
+                    if next_needs_ple or (i + 1) % 8 == 0:
                         mx.async_eval(
                             hidden, normed
                         ) if normed is not None else mx.async_eval(hidden)
@@ -3149,6 +3221,7 @@ class Qwen4LanguageModel(nn.Module):
             cache,
             host_token_ids=host_token_ids,
             ple_embeds_override=ple_embeds_override,
+            ple_packed_caches=ple_packed_caches,
             position_ids=position_ids,
         )
         mixed = self.hyper_connection_mixer(hidden)

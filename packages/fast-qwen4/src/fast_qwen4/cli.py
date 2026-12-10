@@ -92,6 +92,12 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         help="Memory-map policy for PLE tables (default: auto)",
     )
     parser.add_argument(
+        "--ple-nocache",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Darwin F_NOCACHE policy for PLE reads: auto (on <=36GB UMA, off >=48GB), on, or off",
+    )
+    parser.add_argument(
         "--vocab-profile",
         choices=("full", "ascii_128k", "latin_141k"),
         default="full",
@@ -108,6 +114,12 @@ def _add_common_model_args(parser: argparse.ArgumentParser) -> None:
         choices=("auto", "fp32", "int8_blk32", "int8_ef4"),
         default="auto",
         help="Live GDN recurrent state precision (default: auto -> fp32)",
+    )
+    parser.add_argument(
+        "--gdn-chunkwise-wy",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Chunkwise WY Metal matrix-engine GDN prefill (default: auto; 'on' enables T>=128 unmasked prefill)",
     )
     parser.add_argument(
         "--cold-expert-offload",
@@ -354,6 +366,12 @@ def _engine_kwargs(
     }
     if load_vision:
         kwargs["load_vision"] = True
+    ple_nocache = getattr(args, "ple_nocache", "auto")
+    if ple_nocache != "auto":
+        kwargs["ple_nocache"] = ple_nocache
+    gdn_chunkwise_wy = getattr(args, "gdn_chunkwise_wy", "auto")
+    if gdn_chunkwise_wy != "auto":
+        kwargs["gdn_chunkwise_wy"] = gdn_chunkwise_wy
     offload = getattr(args, "cold_expert_offload", "auto")
     if offload != "auto":
         kwargs["cold_expert_offload_ratio"] = offload

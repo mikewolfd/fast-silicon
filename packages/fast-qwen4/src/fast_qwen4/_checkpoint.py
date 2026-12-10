@@ -48,6 +48,7 @@ from .ple import (
     NGramHasher,
     SafeTensorMMap,
     should_use_ple_mmap,
+    should_use_ple_nocache,
 )
 
 _LAYER = re.compile(r"(?:mtp\.)?layers\.\d+\.")
@@ -556,12 +557,13 @@ def _materialize(module):
     mx.eval(*pending)  # guard: allow-eval
 
 
-def _ple_tables(model, index, ple_path, ple_mmap, profile):
+def _ple_tables(model, index, ple_path, ple_mmap, profile, ple_nocache="auto"):
     c = model.config
     if not c.ple_layer_ids:
         return
     override = resolve_ple_path(ple_path)
     mapped = should_use_ple_mmap(ple_mmap, profile) or override is not None
+    nocache = should_use_ple_nocache(ple_nocache)
     for ordinal, layer_id in enumerate(c.ple_layer_ids):
         layer_idx = layer_id - 1
         prefix = f"layers.{layer_idx}.ple.ple_embedding.ngram_embedding"
@@ -598,6 +600,7 @@ def _ple_tables(model, index, ple_path, ple_mmap, profile):
             sources,
             prefix=raw_prefix,
             use_mmap=mapped,
+            nocache=nocache,
             sidecar=sidecar,
             hasher=hasher,
             row_width=width,
@@ -926,7 +929,9 @@ def load_qwen4_model(
     *,
     load_mtp=False,
     ple_mmap="auto",
+    ple_nocache="auto",
     ple_path=None,
+    gdn_chunkwise_wy="auto",
     profile="interactive",
     sample_indices=None,
     vocab_remapper=None,
@@ -1096,7 +1101,8 @@ def load_qwen4_model(
         model.sample_indices = ids.astype(np.int32, copy=True)
 
     try:
-        _ple_tables(model, index, ple_path, ple_mmap, profile)
+        model.set_gdn_chunkwise_wy(gdn_chunkwise_wy)
+        _ple_tables(model, index, ple_path, ple_mmap, profile, ple_nocache=ple_nocache)
         offload_layer_caps: dict[int, int] = {}
         offload_layer_prewarm: dict[int, np.ndarray] = {}
         offload_layer_sources: dict[int, dict[str, tuple[Path, str]]] = defaultdict(dict)
