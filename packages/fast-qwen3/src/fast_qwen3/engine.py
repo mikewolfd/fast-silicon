@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import gc
 import json
 import math
+import os
 from pathlib import Path
 import threading
 import time
@@ -36,7 +37,13 @@ from fast_shared.grammar import (
     validate_json_against_schema,
 )
 from fast_shared.hw_check import host_phys_memory_bytes
-from fast_shared.kv_quant import KVMode, normalize_kv_mode
+from fast_shared.kv_quant import (
+    KVMode,
+    QuantizedKVCache,
+    estimate_uma_headroom_bytes,
+    normalize_kv_mode,
+    should_defer_seal_bf16_kv,
+)
 from fast_shared.pld_drafter import PromptLookupDrafter, filter_drafts_with_grammar
 from fast_shared.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
@@ -296,6 +303,14 @@ _ROLLING_AUTO_MAX_HOST_GB: int = 28
 
 _AUTO_ANSWER_RESERVE_MIN_MAX_TOKENS: int = 512
 _AUTO_ANSWER_RESERVE_MAX_TOKENS: int = 128
+
+# Adaptive B=1 prefill chunking (`fs-3u0l`): decouples internal prefill chunk width from
+# 256-tok PrefixTree boundaries (preserved strictly when `should_write=True`), eliminating
+# the 7.85x weight-DRAM sweep & O(L^2 / C) quantized-KV dequantization amplification cliff.
+_DEFAULT_PREFILL_CHUNK_HIGH_RAM: int = 2048
+_DEFAULT_PREFILL_CHUNK_LOW_RAM: int = 1024
+_DEFAULT_PREFILL_CHUNK_TIGHT_UMA_BYTES: int = 4 << 30
+_DEFER_SEAL_CLEAR_CACHE_MIN_BYTES: int = 256 << 20
 
 
 def _resolve_qwen3_thinking_budget(
@@ -1002,35 +1017,181 @@ class FastQwen3Engine:
 
         return cache, start_pos
 
+    def _resolve_prefill_chunk_size(
+        self,
+        total_tokens: int,
+        *,
+        uma_headroom_bytes: int | None = None,
+    ) -> int:
+        """Select adaptive `B=1` prefill chunk width (`1024` Apple9/low-RAM/MoE/tight-UMA, `2048` high-RAM Apple10 dense).
+
+        Empirically on Apple9 (unfused `D=256` SDPA + 24 MiB SLC), `1024` beats `2048` on both
+        prefill latency (`+9.2%` at 34K) and peak RAM (`-1.0 GB`), whereas high-RAM Apple10 uses
+        fused `D=256` SDPA (`O(1)` score RAM) and benefits from `2048`. Only used outside
+        `PrefixTree` `should_write=True` chunk publication (`fs-3u0l`); callers publishing
+        `PrefixTree` chunks keep exact `ptree.chunk_tokens` (`256`) boundaries.
+        """
+        env_raw = os.environ.get("FAST_SILICON_QWEN3_PREFILL_CHUNK", "").strip()
+        if env_raw:
+            try:
+                env_val = int(env_raw)
+                if env_val > 0:
+                    return env_val
+            except ValueError:
+                pass
+        _ = total_tokens
+        cfg = getattr(self.model, "cfg", None)
+        is_moe = bool(getattr(cfg, "is_moe", False))
+        hidden_size = int(getattr(cfg, "hidden_size", 2560) or 2560)
+        is_apple10 = bool(getattr(self, "_is_apple10", False))
+        if (
+            not is_apple10
+            or bool(getattr(self, "_is_low_ram", False))
+            or is_moe
+            or hidden_size >= 4096
+        ):
+            return _DEFAULT_PREFILL_CHUNK_LOW_RAM
+        if (
+            uma_headroom_bytes is not None
+            and int(uma_headroom_bytes) < _DEFAULT_PREFILL_CHUNK_TIGHT_UMA_BYTES
+        ):
+            return _DEFAULT_PREFILL_CHUNK_LOW_RAM
+        return _DEFAULT_PREFILL_CHUNK_HIGH_RAM
+
+    def _estimate_deferred_kv_bytes(
+        self,
+        n_quant_layers: int,
+        total_tokens: int,
+        *,
+        batch_size: int = 1,
+    ) -> int:
+        if n_quant_layers <= 0 or total_tokens <= 0:
+            return 0
+        cfg = getattr(self.model, "cfg", None)
+        h_kv = int(getattr(cfg, "num_key_value_heads", 4) or 4)
+        d_head = int(getattr(cfg, "head_dim", 256) or 256)
+        return int(n_quant_layers) * max(1, int(batch_size)) * int(total_tokens) * 2 * h_kv * d_head * 2
+
     def _prefill_tail_chunked(
         self,
         cache: list[DeltaSlotCache | GrowingKVCache],
         run_ids: Sequence[int],
         *,
-        chunk_size: int = 256,
+        chunk_size: int | None = None,
         keep_tail_hidden: int = 129,
+        defer_seal: bool | None = None,
+        seal_after: bool = True,
+        uma_headroom_bytes: int | None = None,
     ) -> mx.array:
-        """Prefill `run_ids` in `<= 256`-token chunks to cap `S > 2048` peak activation RAM."""
-        ids = [int(t) for t in run_ids]
-        if len(ids) <= chunk_size:
-            h = self.model.forward_hidden(mx.array([ids], dtype=mx.int32), cache)
-            return h[:, -keep_tail_hidden:, :] if int(h.shape[1]) > keep_tail_hidden else h
+        """Prefill `run_ids` with adaptive `1024/2048` chunking and UMA-gated BF16 defer-seal (`fs-3u0l`).
 
-        tail_buf: mx.array | None = None
-        for c0 in range(0, len(ids), chunk_size):
-            chunk_ids = ids[c0 : c0 + chunk_size]
-            ch_h = self.model.forward_hidden(mx.array([chunk_ids], dtype=mx.int32), cache)
-            mx.eval(ch_h)  # guard: allow-eval
-            need_keep = min(keep_tail_hidden, int(ch_h.shape[1]))
-            slice_h = ch_h[:, -need_keep:, :]
-            if tail_buf is None:
-                tail_buf = slice_h
+        Preserves exact 256-tok `PrefixTree` alignment strictly inside `_restore_from_tree_and_advance_chunks`
+        when `should_write=True`; all cold and warm-tail prefills routed here use `1024`/`2048` chunks
+        and defer `q4_quarot`/`q8` quantization to a single layer-by-layer seal pass at prefill end
+        whenever `uma_headroom >= 2.5x bf16_kv_bytes` (skipping caches with `kv_sketch_k` enabled so
+        sparse sketch decode never reads unsealed quantized buffers).
+
+        Throwaway-cache contract (`seal_after=False`): intended strictly for single-pass scoring callers
+        such as `first_token_logits()` that discard `cache` immediately after reading `out_h`; deferred
+        BF16 staging buffers are dropped via `discard_deferred_prefill()` once `out_h` is evaluated,
+        leaving deferred layers at their pre-call offset rather than committing quantized KV.
+        """
+        ids = [int(t) for t in run_ids]
+        qcaches: list[QuantizedKVCache] = [
+            entry._qcache
+            for entry in cache
+            if isinstance(entry, GrowingKVCache)
+            and entry._qcache is not None
+            and not getattr(entry, "kv_sketch_k", None)
+            and getattr(entry, "_sketch", None) is None
+        ]
+
+        eff_headroom = uma_headroom_bytes
+        if eff_headroom is None and (len(ids) > _DEFAULT_PREFILL_CHUNK_LOW_RAM or bool(qcaches)):
+            eff_headroom = estimate_uma_headroom_bytes()
+
+        eff_chunk = (
+            max(1, int(chunk_size))
+            if chunk_size is not None
+            else self._resolve_prefill_chunk_size(len(ids), uma_headroom_bytes=eff_headroom)
+        )
+
+        prev_offset = max((int(qc.offset) for qc in qcaches), default=0)
+        total_tokens = prev_offset + len(ids)
+        bf16_kv_bytes = self._estimate_deferred_kv_bytes(len(qcaches), total_tokens, batch_size=1)
+        use_defer_seal = False
+        if qcaches and defer_seal is not False:
+            max_fused = max(int(qc.max_fused_q_len) for qc in qcaches)
+            worthwhile = (prev_offset == 0 and len(ids) > max_fused) or (len(ids) > eff_chunk)
+            if worthwhile:
+                if defer_seal is True:
+                    use_defer_seal = True
+                else:
+                    use_defer_seal = should_defer_seal_bf16_kv(
+                        bf16_kv_bytes,
+                        uma_headroom_bytes=eff_headroom,
+                    )
+
+        started_defer: list[QuantizedKVCache] = []
+        if use_defer_seal:
+            for qc in qcaches:
+                if not qc.defer_seal_active and qc.begin_deferred_prefill(expected_total_tokens=total_tokens):
+                    started_defer.append(qc)
+
+        def _maybe_clear_defer_cache() -> None:
+            if (
+                bf16_kv_bytes >= _DEFER_SEAL_CLEAR_CACHE_MIN_BYTES
+                and callable(getattr(mx, "clear_cache", None))
+            ):
+                mx.clear_cache()
+
+        try:
+            if len(ids) <= eff_chunk:
+                h = self.model.forward_hidden(mx.array([ids], dtype=mx.int32), cache)
+                out_h = h[:, -keep_tail_hidden:, :] if int(h.shape[1]) > keep_tail_hidden else h
+                if started_defer:
+                    mx.eval(out_h)  # guard: allow-eval
             else:
-                tail_buf = mx.concatenate([tail_buf, slice_h], axis=1)
-                if int(tail_buf.shape[1]) > keep_tail_hidden:
-                    tail_buf = tail_buf[:, -keep_tail_hidden:, :]
-        assert tail_buf is not None
-        return tail_buf
+                eff_keep = max(1, int(keep_tail_hidden))
+                keep_start = max(0, len(ids) - eff_keep)
+                tail_parts: list[mx.array] = []
+                for c0 in range(0, len(ids), eff_chunk):
+                    c1 = min(len(ids), c0 + eff_chunk)
+                    chunk_ids = ids[c0:c1]
+                    ch_h = self.model.forward_hidden(mx.array([chunk_ids], dtype=mx.int32), cache)
+                    mx.eval(ch_h)  # guard: allow-eval
+                    if c1 > keep_start:
+                        local_s = max(0, keep_start - c0)
+                        tail_parts.append(mx.contiguous(ch_h[:, local_s:, :]))
+                    del ch_h
+                if not tail_parts:
+                    raise RuntimeError("Empty tail_parts after chunked prefill")
+                out_h = tail_parts[0] if len(tail_parts) == 1 else mx.concatenate(tail_parts, axis=1)
+                if started_defer or len(tail_parts) > 1:
+                    mx.eval(out_h)  # guard: allow-eval
+        except BaseException:
+            for qc in started_defer:
+                qc.discard_deferred_prefill()
+            if started_defer:
+                _maybe_clear_defer_cache()
+            raise
+
+        if started_defer:
+            if seal_after:
+                try:
+                    for qc in started_defer:
+                        qc.seal_deferred_prefill(eval_on_seal=True)
+                except BaseException:
+                    for qc in started_defer:
+                        qc.discard_deferred_prefill()
+                    _maybe_clear_defer_cache()
+                    raise
+            else:
+                for qc in started_defer:
+                    qc.discard_deferred_prefill()
+            _maybe_clear_defer_cache()
+
+        return out_h
 
     def _lookup_or_build_prefix(self, prefix_ids: Sequence[int], *, sightings: int = 1) -> HybridPrefixSnapshot:
         key = tuple(int(t) for t in prefix_ids)
@@ -3524,6 +3685,7 @@ class FastQwen3Engine:
                         cache,
                         ids,
                         keep_tail_hidden=1,
+                        seal_after=False,
                     )[:, -1:, :]
                     h_rows.append(h_last)
                     del cache
