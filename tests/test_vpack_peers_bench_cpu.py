@@ -335,6 +335,8 @@ def test_recall_pareto_selection_and_honest_verdict() -> None:
         "arm_a": "vpack:metal",
         "arm_b": "faiss:pqfs",
         "reps": 3,
+        "arm_a_recall_at_10": 0.96,
+        "arm_b_recall_at_10": 0.96,
         "a_median_qps": 11000.0,
         "b_median_qps": 10500.0,
         "min_speedup_x": 1.03,
@@ -757,6 +759,8 @@ def test_verdict_strict_abba_matching_and_report_join_keys() -> None:
         "arm_a": "peer:faiss:pqfs:R=50",
         "arm_b": "vpack:pq4d_c16:R=50",
         "reps": 3,
+        "arm_a_recall_at_10": 0.96,
+        "arm_b_recall_at_10": 0.96,
         "a_median_qps": 15000.0,
         "b_median_qps": 12000.0,
         "min_speedup_x": 1.20,
@@ -785,13 +789,48 @@ def test_verdict_strict_abba_matching_and_report_join_keys() -> None:
     v_wrong_chip = vp.build_website_verdict(rows, abba_receipts=[wrong_chip_abba], target=0.95)
     assert "backed by paired abba" not in v_wrong_chip.lower()
 
-    # 4. Matched CPU ABBA certifies CPU win AND MaxSim cites good_recall (NOT low_recall!)
+    # 3b. P1-2 loopholes: low recall, empty meta, reps < 3, and Metal-vs-1T-FAISS against 4T FAISS MUST fail closed!
     good_cpu_abba = {**inverted_abba, "arm_a": "vpack:pq4d_c16:R=50", "arm_b": "peer:faiss:pqfs:R=50"}
+    low_recall_abba = {**good_cpu_abba, "arm_a_recall_at_10": 0.80, "arm_b_recall_at_10": 0.80}
+    empty_meta_abba = {**good_cpu_abba, "meta": {}}
+    two_reps_abba = {**good_cpu_abba, "reps": 2}
+    for bad_abba in (low_recall_abba, empty_meta_abba, two_reps_abba):
+        v_bad = vp.build_website_verdict(rows, abba_receipts=[bad_abba], target=0.95)
+        assert "backed by paired abba" not in v_bad.lower()
+
+    # Metal-vs-1T-FAISS ABBA must NOT certify Metal beating 4T FAISS!
+    metal_rows_slice = [
+        _mk("vpack", "pq4d/R=50", 0.96, 8000.0, params={"codec": "pq4d_c16", "rerank_top_r": 50, "query_bits": 4}),
+        _mk("vpack", "pq4d/metal/R=50", 0.96, 15000.0, device="metal", params={"codec": "pq4d_c16", "rerank_top_r": 50, "query_bits": 4}),
+        _mk("faiss", "PQ256x4fs/R=50", 0.96, 10000.0, threads=4),
+    ]
+    metal_1t_abba = {
+        **good_cpu_abba,
+        "arm_a": "vpack:pq4d_c16:metal = 1:R=50",
+        "arm_b": "peer:faiss:pqfs:R=50",
+        "meta": {"chip": "Apple M4 Pro", "dataset": "nq_20k", "n_docs": 20000, "batch_q": 100, "threads": 1},
+    }
+    assert vp._parse_abba_arm_engine_and_device("vpack:pq4d_c16:metal = 1:R=50") == ("vpack", "metal")
+    v_m1t = vp.build_website_verdict(metal_rows_slice, abba_receipts=[metal_1t_abba], target=0.95)
+    assert "backed by paired abba" not in v_m1t.lower()
+    metal_4t_abba = {**metal_1t_abba, "meta": {**metal_1t_abba["meta"], "threads": 4}}
+    v_m4t = vp.build_website_verdict(metal_rows_slice, abba_receipts=[metal_4t_abba], target=0.95)
+    assert "backed by paired abba validation" in v_m4t.lower()
+
+    # 4. Matched CPU ABBA certifies CPU win AND MaxSim cites good_recall (NOT low_recall!)
     v_good = vp.build_website_verdict(rows, abba_receipts=[good_cpu_abba], target=0.95)
     assert "backed by paired abba validation" in v_good.lower()
     assert "at matched thread count (threads=4)" in v_good.lower()
     assert "maxsim/good_recall" in v_good
     assert "maxsim/low_recall" not in v_good
+
+    # 4b. Unmatched Metal vs CPU dense rows must NOT emit an empty Metal-vs-CPU heading
+    unmatched_metal = [
+        _mk("vpack", "pq4d/R=50", 0.96, 12000.0, params={"codec": "pq4d_c16", "rerank_top_r": 50, "query_bits": 4}),
+        _mk("vpack", "e8/metal/R=0", 0.90, 9000.0, device="metal", params={"codec": "e8_2b", "rerank_top_r": 0, "query_bits": 4}),
+    ]
+    _, md_unmatched = vp.generate_report(unmatched_metal)
+    assert "## Metal vs CPU (NEON) Comparison" not in md_unmatched
 
     # 5. Report formatting handles None recall_at_10, L5 Metal-vs-CPU matching, and full Branch Delta join key
     extra_rows = [
@@ -945,3 +984,244 @@ def test_cli_validate_quick_flag(tmp_path: Path) -> None:
     rep = json.loads(out_j.read_text(encoding="utf-8"))
     assert rep["summary"]["fail"] == 0
     assert rep["config"]["n_docs"] == 256 and rep["config"]["dim"] == 128
+
+
+def test_faiss_rabitq_qb_updated_on_index_and_abba_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1 & P2-1: Verify rbq.qb is set on IndexRaBitQFastScan (both eval & ABBA worker), non-FastScan fallback uses IndexRefineSearchParameters, and k_factor >= 1."""
+    import io
+
+    data_dir = tmp_path / "rbq_data"
+    vp.prepare_dataset(data_dir, source="synthetic", n_docs=64, dim=128, n_queries=6, k=10, include_maxsim=False)
+
+    qb_seen_in_search: list[int] = []
+    refine_k_factors_seen: list[float] = []
+    refine_search_params_seen: list[Any] = []
+
+    class _MockFlatIP:
+        def __init__(self, d: int) -> None:
+            self.vecs: np.ndarray | None = None
+
+        def add(self, x: np.ndarray) -> None:
+            self.vecs = np.asarray(x, dtype=np.float32)
+
+        def search(self, q: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+            assert self.vecs is not None
+            ids, sc = vp.compute_exact_fp32_topk(self.vecs, q, k=k)
+            return sc, ids.astype(np.int64)
+
+    class _MockRaBitQFastScan:
+        def __init__(self, d: int, metric: int) -> None:
+            self.qb = 8  # mimics faiss-cpu==1.16.1 default!
+            self.vecs: np.ndarray | None = None
+
+        def train(self, x: np.ndarray) -> None:
+            pass
+
+        def add(self, x: np.ndarray) -> None:
+            self.vecs = np.asarray(x, dtype=np.float32)
+
+        def search(self, q: np.ndarray, k: int, params: Any = None) -> tuple[np.ndarray, np.ndarray]:
+            qb_seen_in_search.append(int(self.qb))
+            assert self.vecs is not None
+            ids, sc = vp.compute_exact_fp32_topk(self.vecs, q, k=k)
+            return sc, ids.astype(np.int64)
+
+    class _MockRefineFlat:
+        def __init__(self, base: Any) -> None:
+            self.base = base
+            self.k_factor = 1.0
+
+        def add(self, x: np.ndarray) -> None:
+            self.base.add(x)
+
+        def search(self, q: np.ndarray, k: int, params: Any = None) -> tuple[np.ndarray, np.ndarray]:
+            refine_k_factors_seen.append(float(self.k_factor))
+            refine_search_params_seen.append(params)
+            if hasattr(self.base, "qb"):
+                qb_seen_in_search.append(int(self.base.qb))
+            assert self.base.vecs is not None
+            ids, sc = vp.compute_exact_fp32_topk(self.base.vecs, q, k=k)
+            return sc, ids.astype(np.int64)
+
+    class _MockRaBitQSearchParams:
+        def __init__(self) -> None:
+            self.qb = 8
+
+    class _MockRefineSearchParams:
+        def __init__(self, *, k_factor: float = 1.0, base_index_params: Any = None) -> None:
+            self.k_factor = k_factor
+            self.base_index_params = base_index_params
+
+    # 1. _build_and_eval_faiss_arms (preset="standard") must set rbq.qb=1, rbq.qb=4, and reset rbq.qb=4 before RefineFlat
+    mock_faiss_fs = types.SimpleNamespace(
+        METRIC_INNER_PRODUCT=0,
+        omp_set_num_threads=lambda n: None,
+        IndexFlatIP=_MockFlatIP,
+        IndexRaBitQFastScan=_MockRaBitQFastScan,
+        IndexRefineFlat=_MockRefineFlat,
+        RaBitQSearchParameters=_MockRaBitQSearchParams,
+        IndexRefineSearchParameters=_MockRefineSearchParams,
+    )
+    monkeypatch.setattr(vp, "_try_import_peer", lambda name: (mock_faiss_fs, None) if name == "faiss" else (None, "no"))
+    rows = vp.run_peer_benchmarks(data_dir, preset="standard", threads=2, repeats=2, q1_samples=4, engines=("faiss",))
+    ok = [r for r in rows if r["status"] == "ok"]
+    assert 1 in qb_seen_in_search and 4 in qb_seen_in_search
+    assert 8 not in qb_seen_in_search  # never left at faiss default qb=8!
+    refine_rows = [r for r in ok if "RefineR=" in r["config"]]
+    assert refine_rows and all(r["params"].get("qb") == 4 for r in refine_rows)
+
+    # 2. run_persistent_peer_abba_worker on FastScan with qb=1 and 0 < r < k (r=5, k=10 -> k_factor must be 1.0, not 0.5!)
+    qb_seen_in_search.clear()
+    refine_k_factors_seen.clear()
+    monkeypatch.setitem(sys.modules, "faiss", mock_faiss_fs)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"cmd": "quit"}\n'))
+    out_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_buf)
+    vp.run_persistent_peer_abba_worker("peer:faiss:rabitq:qb=1:r=5", data_dir, threads=2, batch_q=4)
+    assert qb_seen_in_search and all(q == 1 for q in qb_seen_in_search)
+    assert refine_k_factors_seen and all(kf >= 1.0 for kf in refine_k_factors_seen)
+    assert json.loads(out_buf.getvalue().strip())["event"] == "ready"
+
+    # 3. Non-FastScan IndexRaBitQ (no .qb attr) uses IndexRefineSearchParameters(k_factor=..., base_index_params=sp)
+    class _MockRaBitQNoAttr:
+        def __init__(self, d: int, metric: int) -> None:
+            self.vecs: np.ndarray | None = None
+
+        def train(self, x: np.ndarray) -> None:
+            pass
+
+        def add(self, x: np.ndarray) -> None:
+            self.vecs = np.asarray(x, dtype=np.float32)
+
+        def search(self, q: np.ndarray, k: int, params: Any = None) -> tuple[np.ndarray, np.ndarray]:
+            assert self.vecs is not None
+            ids, sc = vp.compute_exact_fp32_topk(self.vecs, q, k=k)
+            return sc, ids.astype(np.int64)
+
+    refine_search_params_seen.clear()
+    mock_faiss_nofs = types.SimpleNamespace(
+        METRIC_INNER_PRODUCT=0,
+        omp_set_num_threads=lambda n: None,
+        IndexRaBitQ=_MockRaBitQNoAttr,
+        IndexRefineFlat=_MockRefineFlat,
+        RaBitQSearchParameters=_MockRaBitQSearchParams,
+        IndexRefineSearchParameters=_MockRefineSearchParams,
+    )
+    monkeypatch.setitem(sys.modules, "faiss", mock_faiss_nofs)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"cmd": "quit"}\n'))
+    out_buf2 = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_buf2)
+    vp.run_persistent_peer_abba_worker("peer:faiss:rabitq:qb=2:r=20", data_dir, threads=2, batch_q=4)
+    assert refine_search_params_seen
+    rsp = refine_search_params_seen[0]
+    assert isinstance(rsp, _MockRefineSearchParams)
+    assert rsp.k_factor == 2.0 and rsp.base_index_params.qb == 2
+
+
+def test_validator_nan_scores_fail_and_exceptions_record_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-3: Non-finite NaN scores must record FAIL (never WARN) and unhandled build exceptions must record FAIL without aborting."""
+    from fast_shared import retrieval_index as ri  # noqa: PLC0415
+    from fast_shared import vpack_compressed as vp_mod  # noqa: PLC0415
+
+    # 1. Inject NaN into gw1b_4bq_score_dense_cpu and into score_compressed_maxsim for gw1b_fwht
+    orig_gw4 = vp_mod.gw1b_4bq_score_dense_cpu
+    monkeypatch.setattr(
+        vp_mod,
+        "gw1b_4bq_score_dense_cpu",
+        lambda *a, **kw: np.full_like(orig_gw4(*a, **kw), np.nan),
+    )
+
+    orig_ms_score = ri.score_compressed_maxsim
+
+    def _nan_gw_maxsim(idx: Any, *a: Any, **kw: Any) -> np.ndarray:
+        out = orig_ms_score(idx, *a, **kw)
+        if getattr(idx, "codec", "") == "gw1b_fwht":
+            return np.full_like(out, np.nan)
+        return out
+
+    monkeypatch.setattr(ri, "score_compressed_maxsim", _nan_gw_maxsim)
+
+    # 2. Inject failure in multi-window CompactRetrievalIndex build (doc_offsets is not None)
+    orig_compact_cls = ri.CompactRetrievalIndex
+
+    def _fail_multi_window(*a: Any, **kw: Any) -> Any:
+        if kw.get("doc_offsets") is not None:
+            raise RuntimeError("injected multi-window build failure")
+        return orig_compact_cls(*a, **kw)
+
+    monkeypatch.setattr(ri, "CompactRetrievalIndex", _fail_multi_window)
+
+    rep = vp.run_quick_settings_validator(
+        n_docs=256, dim=128, n_queries=4, k=10, l5_matrix_n=32, dense_filter_n=2560, maxsim_docs=32, maxsim_tokens_per_doc=8
+    )
+    by_name = {(c["group"], c["name"]): c for c in rep["cells"]}
+    assert by_name[("vpack_dense", "gw1b_fwht/q4/fastscan_parity")]["status"] == "FAIL"
+    assert by_name[("maxsim", "vpack_maxsim/gw1b_fwht/fastscan_parity")]["status"] == "FAIL"
+    assert by_name[("maxsim", "compact_windows/fp32/build")]["status"] == "FAIL"
+    assert by_name[("filtered_search", "compact_windows/int8/allow_mask")]["status"] == "FAIL"
+    # Validation completed through Group 10 without aborting!
+    assert any(c["group"] == "negative_fail_closed" for c in rep["cells"])
+
+
+def test_abba_alias_conflicts_bounds_and_batch_q_clamp(tmp_path: Path) -> None:
+    """P2-1 & P2-2: Reject conflicting short/long aliases, invalid bounds, and clamp _cmd_abba meta['batch_q']."""
+    for bad_local in (
+        "vpack:l5_r4:enc=B2_1x1:l5_encoder=B2_4x2",
+        "vpack:l5_r4:cm=none:l5_compand_mode=dg_55_75",
+        "vpack:l5_r4:am=1a:l5_alpha_mode=4a",
+        "compact:int8:r=10:rerank_top_r=20",
+        "ivfpq4d:nl=32:nlist=64",
+        "ivfpq4d:np=4:nprobe=8",
+        "ivfpq4d:rk=16:rerank_k=32",
+    ):
+        with pytest.raises(ValueError, match="Conflicting"):
+            vp._parse_local_vpack_spec(bad_local)
+
+    for bad_peer in (
+        "peer:faiss:ivfpqfs:nl=32:nlist=64",
+        "peer:faiss:ivfpqfs:np=4:nprobe=8",
+        "peer:rabitqlib:nl=32:nlist=64",
+        "peer:rabitqlib:np=4:nprobe=8",
+        "peer:faiss:hnsw:ef=0",
+        "peer:faiss:hnsw:m=0",
+        "peer:faiss:pqfs:r=-1",
+        "peer:faiss:ivfpqfs:nl=0",
+        "peer:faiss:ivfpqfs:np=0",
+        "peer:faiss:rabitq:qb=0",
+        "peer:faiss:rabitq:r=-5",
+        "peer:usearch:f16:ef=0",
+        "peer:rabitqlib:nbits=0",
+        "peer:rabitqlib:nl=0",
+        "peer:rabitqlib:np=0",
+    ):
+        with pytest.raises(ValueError):
+            vp._parse_peer_abba_spec(bad_peer)
+
+    # P2-2: _cmd_abba clamps meta['batch_q'] to actual query count when --batch-q > n_queries
+    data_dir = tmp_path / "clamp_data"
+    vp.prepare_dataset(data_dir, source="synthetic", n_docs=128, dim=128, n_queries=6, k=10, include_maxsim=False)
+    out_j = tmp_path / "abba_clamp.json"
+    rc = cli.main(
+        [
+            "abba",
+            "--data-dir",
+            str(data_dir),
+            "--arm-a",
+            "vpack:pq4d_c16:R=20",
+            "--arm-b",
+            "vpack:gw1b_fwht:q4:R=20",
+            "--reps",
+            "3",
+            "--threads",
+            "2",
+            "--batch-q",
+            "9999",
+            "--json-out",
+            str(out_j),
+        ]
+    )
+    assert rc == 0
+    rec = json.loads(out_j.read_text(encoding="utf-8"))
+    assert rec["meta"]["batch_q"] == 6

@@ -304,14 +304,18 @@ def _open_peer_abba_worker(
     env["RAYON_NUM_THREADS"] = str(threads)
     # Redirect stderr to an unbuffered temporary file so verbose native warnings never deadlock a PIPE
     stderr_tmp = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=stderr_tmp,
-        text=True,
-        env=env,
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr_tmp,
+            text=True,
+            env=env,
+        )
+    except Exception:
+        stderr_tmp.close()
+        raise
     assert proc.stdout is not None and proc.stdin is not None
 
     def _read_stderr() -> str:
@@ -370,7 +374,12 @@ def _open_peer_abba_worker(
         err = _read_stderr()
         _close()
         raise RuntimeError(f"Peer ABBA worker failed to start for {spec!r}: {err}")
-    r10 = float(ready["recall_at_10"])
+    try:
+        r10 = float(ready["recall_at_10"])
+    except Exception as exc:
+        err = _read_stderr()
+        _close()
+        raise RuntimeError(f"Peer ABBA worker returned invalid ready payload for {spec!r}: {ready!r} ({err})") from exc
 
     def _bench_fn() -> dict[str, float]:
         assert proc.stdin is not None and proc.stdout is not None
@@ -446,7 +455,7 @@ def _cmd_abba(args: argparse.Namespace) -> int:
                 "dataset": bundle["dataset"],
                 "n_docs": int(corpus.shape[0]),
                 "threads": eff_threads,
-                "batch_q": args.batch_q or int(queries.shape[0]),
+                "batch_q": min(int(args.batch_q), int(queries.shape[0])) if int(args.batch_q) > 0 else int(queries.shape[0]),
             },
         )
     finally:
