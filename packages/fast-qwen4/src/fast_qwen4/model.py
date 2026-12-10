@@ -1560,6 +1560,7 @@ class Qwen4SparseMoeBlock(nn.Module):
         self.norm_topk_prob = config.norm_topk_prob
         self.fp32_router = bool(fp32_router)
         object.__setattr__(self, "_sg_w_bf16", None)
+        object.__setattr__(self, "_sg_w_bf16_key", None)
 
     def pack(self, *, release_sources=False):
         self.shared_expert.pack(release_sources=release_sources)
@@ -1579,6 +1580,10 @@ class Qwen4SparseMoeBlock(nn.Module):
             )
             mx.eval(w_deq)  # guard: allow-eval
             object.__setattr__(self, "_sg_w_bf16", w_deq)
+            object.__setattr__(self, "_sg_w_bf16_key", (sg, sg.weight, sg.scales, sg.get("biases")))
+        else:
+            object.__setattr__(self, "_sg_w_bf16", None)
+            object.__setattr__(self, "_sg_w_bf16_key", None)
         return self
 
     def route(self, x, *, exact=False):
@@ -1658,8 +1663,17 @@ class Qwen4SparseMoeBlock(nn.Module):
         sg = self.shared_expert_gate
         if type(sg) is nn.QuantizedLinear and sg.get("bias") is None:
             sg_cached = getattr(self, "_sg_w_bf16", None)
-            if sg_cached is not None:
+            sg_key = getattr(self, "_sg_w_bf16_key", None)
+            if (
+                sg_cached is not None
+                and sg_key is not None
+                and sg_key[0] is sg
+                and sg_key[1] is sg.weight
+                and sg_key[2] is sg.scales
+                and sg_key[3] is sg.get("biases")
+            ):
                 return sg_cached
+            return None
         if type(sg) is nn.Linear and sg.get("bias") is None:
             return sg.weight
         return None

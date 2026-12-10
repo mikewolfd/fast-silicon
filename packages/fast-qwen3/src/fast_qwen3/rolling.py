@@ -730,7 +730,7 @@ class RollingKVCache:
         *,
         max_valid: int | None = None,
     ) -> mx.array:
-        """Gather active KV slices up to `max_valid` and attend with a strict-BF16 valid/causal mask."""
+        """Gather active KV slices up to `max_valid` and attend with a valid/causal mask matching `q_b_h_1_d.dtype`."""
         slot_idx = slot_ids if isinstance(slot_ids, mx.array) else mx.array(slot_ids, dtype=mx.int32)
         if max_valid is not None:
             eff_max = int(max_valid)

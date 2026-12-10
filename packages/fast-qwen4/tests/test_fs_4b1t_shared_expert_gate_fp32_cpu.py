@@ -234,3 +234,73 @@ def test_qwen4_shared_expert_gate_exact_type_guard_preserves_subclasses_and_t0_c
         assert sg_empty.shape == (0, 1) and sg_empty.dtype == mx.float32
     finally:
         mx.set_default_device(prev_dev)
+
+
+def test_qwen4_pack_sg_w_bf16_cache_identity_and_invalidation_cpu() -> None:
+    """Verify `_fast_sg_weight()` never returns stale `_sg_w_bf16` after replacement/`update()` and `pack()` clears it."""
+    from mlx.utils import tree_flatten
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        h = 64
+        cfg = _mini_cfg(hidden_size=h)
+        moe = Qwen4SparseMoeBlock(cfg, fp32_router=True)
+        moe.apply(lambda w: w.astype(mx.bfloat16))
+
+        def _make_q(val: float, *, bias: bool = False) -> nn.QuantizedLinear:
+            w = mx.full((1, h), val, dtype=mx.bfloat16)
+            wq, sc, bi = mx.quantize(w, group_size=64, bits=8, mode="affine")
+            ql = nn.QuantizedLinear(h, 1, bias=bias, group_size=64, bits=8, mode="affine")
+            ql.weight, ql.scales, ql.biases = wq, sc, bi
+            if bias:
+                ql.bias = mx.array([0.5], dtype=mx.bfloat16)
+            return ql
+
+        q1 = _make_q(0.25)
+        moe.shared_expert_gate = q1
+        moe.pack()
+        assert moe._sg_w_bf16 is not None and moe._sg_w_bf16_key is not None
+        assert moe._fast_sg_weight() is moe._sg_w_bf16
+        param_keys = {k for k, _ in tree_flatten(moe.parameters())}
+        assert "_sg_w_bf16" not in param_keys and "_sg_w_bf16_key" not in param_keys
+
+        # (a1) Replacing shared_expert_gate with a new QuantizedLinear q2 MUST NOT return stale q1 cache!
+        q2 = _make_q(-0.5)
+        moe.shared_expert_gate = q2
+        assert moe._fast_sg_weight() is None
+        moe.pack()
+        assert moe._fast_sg_weight() is moe._sg_w_bf16
+        np.testing.assert_allclose(np.asarray(moe._sg_w_bf16.astype(mx.float32)), -0.5, atol=2e-2)
+
+        # (a2) Mutating q2 tensors via moe.update(...) MUST invalidate the cached sidecar identity!
+        q3 = _make_q(0.75)
+        moe.update({"shared_expert_gate": {"weight": q3.weight, "scales": q3.scales, "biases": q3.biases}})
+        assert moe._fast_sg_weight() is None
+
+        # (b) Re-calling pack() after replacing with nn.Linear, biased QuantizedLinear, or subclass clears cache + key.
+        class _SubQ(nn.QuantizedLinear):
+            pass
+
+        sub_q = _SubQ(h, 1, bias=False, group_size=64, bits=8, mode="affine")
+        sub_q.weight, sub_q.scales, sub_q.biases = q1.weight, q1.scales, q1.biases
+
+        for replacement, expect_fast_w in (
+            (nn.Linear(h, 1, bias=False), True),
+            (_make_q(0.1, bias=True), False),
+            (sub_q, False),
+        ):
+            # Prime cache first
+            moe.shared_expert_gate = _make_q(0.25)
+            moe.pack()
+            assert moe._sg_w_bf16 is not None and moe._sg_w_bf16_key is not None
+            # Swap and re-pack: must clear private sidecar & key to None
+            moe.shared_expert_gate = replacement
+            moe.pack()
+            assert moe._sg_w_bf16 is None and moe._sg_w_bf16_key is None
+            if expect_fast_w:
+                assert moe._fast_sg_weight() is replacement.weight
+            else:
+                assert moe._fast_sg_weight() is None
+    finally:
+        mx.set_default_device(prev_dev)
