@@ -1156,6 +1156,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         queue_name = _validate_segment(raw_queue, "queue") if raw_queue else None
         tag = _parse_query_tag(query)
 
+        restart_info = coord.restart_drain_info()
         status = coord.store.build_cluster_status(
             policy=coord._policy,
             include_why=include_why,
@@ -1163,8 +1164,14 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             queue=queue_name,
             tag=tag,
             limit=limit,
+            pending_restart_when_idle=bool(restart_info["pending_restart_when_idle"]),
+            restart_remaining_timeout_sec=restart_info["restart_remaining_timeout_sec"],
+            restart_waiting_job_ids=restart_info["restart_waiting_job_ids"],
         )
         status.coordinator_code_fingerprint = coord.code_fingerprint
+        status.pending_restart_when_idle = bool(restart_info["pending_restart_when_idle"])
+        status.restart_remaining_timeout_sec = restart_info["restart_remaining_timeout_sec"]
+        status.restart_waiting_job_ids = list(restart_info["restart_waiting_job_ids"])
         stale_sec = coord._config.node_stale_sec
         for node in status.nodes:
             if node.status == "online" and (status.server_time - node.last_heartbeat_at) > stale_sec:
@@ -1695,6 +1702,7 @@ class CoordinatorServer:
         self._restart_cond = threading.Condition(self._lifecycle_lock)
         self._restart_event = threading.Event()
         self._draining_for_restart: bool = False
+        self._restart_deadline_mono: float | None = None
         self._restart_requested: bool = False
         self._restart_force: bool = False
         self._started: bool = False
@@ -1777,6 +1785,32 @@ class CoordinatorServer:
         with self._lifecycle_lock:
             return bool(self._draining_for_restart)
 
+    def restart_drain_info(self) -> dict[str, Any]:
+        """Return coordinator restart-drain metadata for ``GET /v1/status`` (fs-d0qz)."""
+        with self._lifecycle_lock:
+            draining = bool(self._draining_for_restart)
+            deadline = self._restart_deadline_mono
+        if not draining:
+            return {
+                "pending_restart_when_idle": False,
+                "restart_remaining_timeout_sec": None,
+                "restart_waiting_job_ids": [],
+            }
+        rem = (
+            round(max(0.0, deadline - time.monotonic()), 1)
+            if deadline is not None
+            else None
+        )
+        waiting_ids: list[str] = []
+        if self._store is not None:
+            running = self._store.list_jobs(state=JobState.RUNNING, limit=1000)
+            waiting_ids = sorted(j.job_id for j in running)
+        return {
+            "pending_restart_when_idle": True,
+            "restart_remaining_timeout_sec": rem,
+            "restart_waiting_job_ids": waiting_ids,
+        }
+
     @property
     def restart_requested(self) -> bool:
         with self._lifecycle_lock:
@@ -1811,30 +1845,41 @@ class CoordinatorServer:
                 "pass --when-idle to wait for completion or --force to interrupt"
             )
 
+        deadline = start_mono + max(0.0, float(timeout_sec)) if (when_idle and not force) else None
         with self._lifecycle_lock:
             self._draining_for_restart = True
+            self._restart_deadline_mono = deadline
 
         if when_idle and not force:
-            deadline = start_mono + max(0.0, float(timeout_sec))
-            while True:
-                running = self.store.list_jobs(state=JobState.RUNNING, limit=1000)
-                if not running or self._shutdown_event.is_set():
-                    break
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
-                    with self._lifecycle_lock:
+            assert deadline is not None
+            try:
+                while True:
+                    running = self.store.list_jobs(state=JobState.RUNNING, limit=1000)
+                    if not running or self._shutdown_event.is_set():
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        with self._lifecycle_lock:
+                            self._draining_for_restart = False
+                            self._restart_deadline_mono = None
+                        raise ConflictError(
+                            f"timed out after {float(timeout_sec):.1f}s waiting for "
+                            f"{len(running)} running job(s) to finish; running jobs were not interrupted"
+                        )
+                    with self._restart_cond:
+                        self._restart_cond.wait(timeout=min(rem, 0.1))
+            except BaseException:
+                with self._lifecycle_lock:
+                    if not self._restart_requested:
                         self._draining_for_restart = False
-                    raise ConflictError(
-                        f"timed out after {float(timeout_sec):.1f}s waiting for "
-                        f"{len(running)} running job(s) to finish; running jobs were not interrupted"
-                    )
-                with self._restart_cond:
-                    self._restart_cond.wait(timeout=min(rem, 0.1))
+                        self._restart_deadline_mono = None
+                raise
 
         waited_sec = round(max(0.0, time.monotonic() - start_mono), 3)
         with self._lifecycle_lock:
             self._restart_requested = True
             self._restart_force = bool(force)
+            self._restart_deadline_mono = None
         timer = threading.Timer(0.05, self._restart_event.set)
         timer.daemon = True
         timer.start()

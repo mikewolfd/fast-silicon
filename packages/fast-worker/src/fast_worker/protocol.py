@@ -621,6 +621,9 @@ class ClusterStatus:
     server_time: float = 0.0
     etas: dict[str, dict[str, float]] = field(default_factory=dict)
     coordinator_code_fingerprint: str | None = None
+    pending_restart_when_idle: bool = False
+    restart_remaining_timeout_sec: float | None = None
+    restart_waiting_job_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -633,6 +636,13 @@ class ClusterStatus:
                 str(jid): {str(k): float(v) for k, v in vals.items()}
                 for jid, vals in self.etas.items()
             },
+            "pending_restart_when_idle": bool(self.pending_restart_when_idle),
+            "restart_remaining_timeout_sec": (
+                round(float(self.restart_remaining_timeout_sec), 3)
+                if self.restart_remaining_timeout_sec is not None
+                else None
+            ),
+            "restart_waiting_job_ids": [str(jid) for jid in self.restart_waiting_job_ids],
         }
         if self.coordinator_code_fingerprint is not None:
             payload["coordinator_code_fingerprint"] = str(self.coordinator_code_fingerprint)
@@ -678,6 +688,20 @@ class ClusterStatus:
         assert server_time is not None
         raw_fp = data.get("coordinator_code_fingerprint")
         coord_fp = str(raw_fp).strip() if isinstance(raw_fp, str) and raw_fp.strip() else None
+        raw_pending_restart = data.get("pending_restart_when_idle", False)
+        if not isinstance(raw_pending_restart, bool):
+            raise ValidationError("ClusterStatus.pending_restart_when_idle must be a boolean")
+        restart_rem = _wire_float(
+            data.get("restart_remaining_timeout_sec"),
+            "restart_remaining_timeout_sec",
+            allow_none=True,
+        )
+        raw_waiting_ids = data.get("restart_waiting_job_ids", [])
+        if raw_waiting_ids is None:
+            raw_waiting_ids = []
+        if not isinstance(raw_waiting_ids, (list, tuple)):
+            raise ValidationError("ClusterStatus.restart_waiting_job_ids must be a list")
+        waiting_ids = [str(x).strip() for x in raw_waiting_ids if isinstance(x, str) and x.strip()]
         return cls(
             nodes=[
                 n if isinstance(n, NodeRecord) else NodeRecord.from_dict(n)
@@ -695,6 +719,9 @@ class ClusterStatus:
             server_time=server_time,
             etas=etas,
             coordinator_code_fingerprint=coord_fp,
+            pending_restart_when_idle=raw_pending_restart,
+            restart_remaining_timeout_sec=restart_rem,
+            restart_waiting_job_ids=waiting_ids,
         )
 
 

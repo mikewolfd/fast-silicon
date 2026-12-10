@@ -4366,6 +4366,183 @@ def test_cli_owner_identity_owners_set_and_manual_preempt_fs_yard(
     assert p_json["preempted_by"] == "preempted_by:operator (urgent interactive probe)"
 
 
+def test_cli_status_renders_pending_restart_when_idle_banner_fs_d0qz() -> None:
+    """fs-d0qz: _format_status_text renders a clear banner during restart drain and omits it once clear."""
+    from fast_worker.protocol import ClusterStatus
+
+    st_pending = ClusterStatus(
+        nodes=[],
+        queues=[],
+        jobs=[],
+        rankings=[
+            {
+                "job_id": "job-q1",
+                "queue": "cpu",
+                "summary": (
+                    "prio=0 aged_est=60.0s (est=60s, waited=10s, jumps=0/4); "
+                    "paused=coordinator_draining_for_restart(waiting_on=job-run1, timeout_rem=120s) "
+                    "(would_admit=m5-node, score=100.0)"
+                ),
+            }
+        ],
+        server_time=1000.0,
+        pending_restart_when_idle=True,
+        restart_remaining_timeout_sec=120.5,
+        restart_waiting_job_ids=["job-run1"],
+    )
+    rt = ClusterStatus.from_dict(st_pending.to_dict())
+    assert rt.pending_restart_when_idle is True
+    assert rt.restart_remaining_timeout_sec == pytest.approx(120.5)
+    assert rt.restart_waiting_job_ids == ["job-run1"]
+
+    txt_pending = cli._format_status_text(rt, include_why=True)
+    assert "Coordinator Notice: pending restart --when-idle" in txt_pending
+    assert "new dispatches paused" in txt_pending
+    assert "job-run1" in txt_pending
+    assert "120.5s" in txt_pending
+    assert "coordinator_draining_for_restart" in txt_pending
+
+    st_clear = ClusterStatus(
+        nodes=[],
+        queues=[],
+        jobs=[],
+        rankings=[
+            {
+                "job_id": "job-q1",
+                "queue": "cpu",
+                "summary": "prio=0 aged_est=60.0s (est=60s, waited=10s, jumps=0/4); best_node=m5-node (score=100.0)",
+            }
+        ],
+        server_time=1010.0,
+        pending_restart_when_idle=False,
+    )
+    txt_clear = cli._format_status_text(st_clear, include_why=True)
+    assert "pending restart --when-idle" not in txt_clear
+    assert "best_node=m5-node" in txt_clear
+
+
+def test_bundle_default_excludes_gitignore_and_bundle_include_override_fs_k3cv(
+    tmp_path: Path,
+) -> None:
+    """fs-k3cv: artifacts/.pytest_cache/.mypy_cache and .gitignore entries are excluded by default and overridable via --bundle-include."""
+    assert "artifacts" in DEFAULT_BUNDLE_EXCLUDES
+    assert ".pytest_cache" in DEFAULT_BUNDLE_EXCLUDES
+    assert ".mypy_cache" in DEFAULT_BUNDLE_EXCLUDES
+
+    src = tmp_path / "repo"
+    src.mkdir()
+    (src / ".gitignore").write_text(
+        "# comment\n"
+        "local_out/\n"
+        "!local_out/keep.txt\n"
+        "*.log\n",
+        encoding="utf-8",
+    )
+    (src / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (src / "debug.log").write_text("verbose log\n", encoding="utf-8")
+    for dname, fname in (
+        ("artifacts", "report.json"),
+        (".pytest_cache", "lastfailed"),
+        (".mypy_cache", "state.json"),
+        ("local_out", "dump.txt"),
+    ):
+        d = src / dname
+        d.mkdir()
+        (d / fname).write_text("generated\n", encoding="utf-8")
+    (src / "local_out" / "keep.txt").write_text("negated keep\n", encoding="utf-8")
+    (src / "artifacts" / "secret.json").write_text("do not pack\n", encoding="utf-8")
+    (src / "artifacts" / "helper.py").write_text("x = 1\n", encoding="utf-8")
+    (src / ".venv").mkdir()
+    (src / ".venv" / "site.py").write_text("venv\n", encoding="utf-8")
+
+    # 1. Default bundle excludes artifacts/, .pytest_cache/, .mypy_cache/, local_out/dump.txt, *.log,
+    #    while keeping main.py and respecting .gitignore negation (!local_out/keep.txt).
+    data_def, _ = pack_bundle(src)
+    out_def = tmp_path / "out_def"
+    unpack_bundle(data_def, out_def)
+    assert (out_def / "main.py").exists()
+    assert (out_def / "local_out" / "keep.txt").exists()
+    assert not (out_def / "artifacts").exists()
+    assert not (out_def / ".pytest_cache").exists()
+    assert not (out_def / ".mypy_cache").exists()
+    assert not (out_def / "local_out" / "dump.txt").exists()
+    assert not (out_def / "debug.log").exists()
+    assert not (out_def / ".venv").exists()
+
+    # 2. Broad --bundle-include '*.py' must NOT pull in artifacts/ or .venv/ Python files.
+    data_py, _ = pack_bundle(src, include_globs=("*.py",))
+    out_py = tmp_path / "out_py"
+    unpack_bundle(data_py, out_py)
+    assert (out_py / "main.py").exists()
+    assert not (out_py / "artifacts" / "helper.py").exists()
+    assert not (out_py / ".venv" / "site.py").exists()
+
+    # 3. Explicit --bundle-include overrides default & .gitignore exclusions (and explicit --bundle-exclude still wins).
+    data_inc, _ = pack_bundle(
+        src,
+        include_globs=("main.py", "artifacts/**", ".pytest_cache/**", "local_out/dump.txt"),
+        exclude_globs=("artifacts/secret.json",),
+    )
+    out_inc = tmp_path / "out_inc"
+    unpack_bundle(data_inc, out_inc)
+    assert (out_inc / "main.py").exists()
+    assert (out_inc / "artifacts" / "report.json").exists()
+    assert (out_inc / "artifacts" / "helper.py").exists()
+    assert not (out_inc / "artifacts" / "secret.json").exists()
+    assert (out_inc / ".pytest_cache" / "lastfailed").exists()
+    assert (out_inc / "local_out" / "dump.txt").exists()
+
+
+def test_bundle_oversize_reports_top3_offenders_and_exclude_hint_fs_k3cv(
+    tmp_path: Path,
+) -> None:
+    """fs-k3cv: uncompressed and compressed BundleTooLargeError list top-3 offending dirs/files and --bundle-exclude hint."""
+    src_uncomp = tmp_path / "oversize_uncomp"
+    src_uncomp.mkdir()
+    (src_uncomp / "zeta_huge").mkdir()
+    (src_uncomp / "zeta_huge" / "a.txt").write_bytes(b"A" * 50_000)
+    (src_uncomp / "alpha_big").mkdir()
+    (src_uncomp / "alpha_big" / "b.txt").write_bytes(b"B" * 30_000)
+    (src_uncomp / "mid_file.txt").write_bytes(b"C" * 15_000)
+    (src_uncomp / "tiny_dir").mkdir()
+    (src_uncomp / "tiny_dir" / "d.txt").write_bytes(b"D" * 1_000)
+
+    # Notice zeta_huge/ sorts LAST alphabetically; full-walk accounting must still rank it #1!
+    with pytest.raises(BundleTooLargeError) as exc_uncomp:
+        pack_bundle(src_uncomp, max_uncompressed_bytes=40_000)
+    msg_u = str(exc_uncomp.value)
+    assert "top offenders:" in msg_u
+    top_u = msg_u.split("top offenders:", 1)[1]
+    assert "zeta_huge/" in top_u and "50000 B" in top_u
+    assert "alpha_big/" in top_u and "30000 B" in top_u
+    assert "mid_file.txt" in top_u and "15000 B" in top_u
+    assert "tiny_dir/" not in top_u
+    assert top_u.index("zeta_huge/") < top_u.index("alpha_big/") < top_u.index("mid_file.txt")
+    assert "--bundle-exclude 'zeta_huge/'" in msg_u
+
+    # Compressed cap exceeded with incompressible payloads across 4 buckets.
+    src_comp = tmp_path / "oversize_comp"
+    src_comp.mkdir()
+    (src_comp / "research").mkdir()
+    (src_comp / "research" / "blob1.dat").write_bytes(os.urandom(12_000))
+    (src_comp / "datasets").mkdir()
+    (src_comp / "datasets" / "blob2.dat").write_bytes(os.urandom(8_000))
+    (src_comp / "weights.dat").write_bytes(os.urandom(4_000))
+    (src_comp / "small_dir").mkdir()
+    (src_comp / "small_dir" / "s.dat").write_bytes(os.urandom(500))
+
+    with pytest.raises(BundleTooLargeError) as exc_comp:
+        pack_bundle(src_comp, max_compressed_bytes=10_000)
+    msg_c = str(exc_comp.value)
+    assert "top offenders:" in msg_c
+    assert "research/" in msg_c and "12000 B" in msg_c
+    assert "datasets/" in msg_c and "8000 B" in msg_c
+    assert "weights.dat" in msg_c and "4000 B" in msg_c
+    assert "small_dir/" not in msg_c
+    assert "--bundle-exclude 'research/'" in msg_c
+
+
+
 
 
 

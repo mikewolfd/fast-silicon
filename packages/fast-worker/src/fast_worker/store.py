@@ -2528,6 +2528,9 @@ class StateStore:
         tag: str | None = None,
         limit: int = 100,
         now: float | None = None,
+        pending_restart_when_idle: bool = False,
+        restart_remaining_timeout_sec: float | None = None,
+        restart_waiting_job_ids: Sequence[str] | None = None,
     ) -> ClusterStatus:
         """Strictly read-only cluster snapshot for ``GET /v1/status``."""
         ts = float(now if now is not None else time.time())
@@ -2560,6 +2563,15 @@ class StateStore:
             eta_active = all_active_jobs
         queued_jobs = [self._row_to_job(r) for r in queued_rows]
 
+        waiting_ids = (
+            [str(jid) for jid in restart_waiting_job_ids]
+            if restart_waiting_job_ids is not None
+            else (
+                sorted(j.job_id for j in all_active_jobs)
+                if pending_restart_when_idle
+                else []
+            )
+        )
         rankings: list[dict[str, Any]] = []
         if include_why:
             owner_configs = {o.owner: o for o in self.list_owners()}
@@ -2573,6 +2585,9 @@ class StateStore:
                     ts,
                     owner_configs=owner_configs,
                     owner_usage_sec=owner_usage,
+                    coordinator_draining_for_restart=bool(pending_restart_when_idle),
+                    restart_remaining_timeout_sec=restart_remaining_timeout_sec,
+                    restart_waiting_job_ids=waiting_ids,
                 )
             else:
                 rankings = sched.explain_ranking(
@@ -2597,6 +2612,13 @@ class StateStore:
             rankings=rankings,
             server_time=ts,
             etas=etas,
+            pending_restart_when_idle=bool(pending_restart_when_idle),
+            restart_remaining_timeout_sec=(
+                float(restart_remaining_timeout_sec)
+                if (pending_restart_when_idle and restart_remaining_timeout_sec is not None)
+                else None
+            ),
+            restart_waiting_job_ids=waiting_ids if pending_restart_when_idle else [],
         )
 
     # ------------------------------------------------------------------
