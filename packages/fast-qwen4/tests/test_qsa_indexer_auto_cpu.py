@@ -71,11 +71,16 @@ def _tiny_qwen4_model(*, indexer_head_dim: int = 128, head_dim: int = 64) -> tup
     [
         (2048, 1, "bf16"),
         (4096, 1, "bf16"),
-        (8192, 1, "bf16"),
-        (16384, 1, "bf16"),
-        (32767, 1, "bf16"),
+        (8191, 1, "bf16"),
+        (8192, 1, "rb2_112_32b"),
+        (16384, 1, "rb2_112_32b"),
         (32768, 1, "rb2_112_32b"),
         (65536, 1, "rb2_112_32b"),
+        (2048, 2, "bf16"),
+        (4096, 2, "bf16"),
+        (8192, 2, "bf16"),
+        (16384, 2, "bf16"),
+        (32768, 2, "bf16"),
         (2048, 4, "bf16"),
         (4096, 4, "bf16"),
         (8192, 4, "bf16"),
@@ -84,17 +89,21 @@ def _tiny_qwen4_model(*, indexer_head_dim: int = 128, head_dim: int = 64) -> tup
     ],
 )
 def test_resolve_qsa_indexer_mode_auto_matrix(cap: int, b_slots: int, expected: str) -> None:
-    assert QSA_INDEXER_AUTO_MIN_CAPACITY == 32768
+    assert QSA_INDEXER_AUTO_MIN_CAPACITY == 8192
     assert resolve_qsa_indexer_mode("auto", capacity=cap, b_slots=b_slots, index_head_dim=128) == expected
     # Non-128 index_head_dim always stays bf16 under auto and 32B modes.
     assert resolve_qsa_indexer_mode("auto", capacity=cap, b_slots=b_slots, index_head_dim=64) == "bf16"
 
 
 def test_resolve_qsa_indexer_mode_explicit_and_validation() -> None:
+    assert resolve_qsa_indexer_mode("bf16", capacity=8192, b_slots=1) == "bf16"
     assert resolve_qsa_indexer_mode("bf16", capacity=16384, b_slots=1) == "bf16"
+    assert resolve_qsa_indexer_mode("bf16", capacity=32768, b_slots=1) == "bf16"
     assert resolve_qsa_indexer_mode("rb2_112_32b", capacity=2048, b_slots=1) == "rb2_112_32b"
     assert resolve_qsa_indexer_mode("rb2_112_32b", capacity=2048, b_slots=4) == "rb2_112_32b"
+    assert resolve_qsa_indexer_mode("rb2_112_32b", capacity=8192, b_slots=2) == "rb2_112_32b"
     assert resolve_qsa_indexer_mode("composed_jensen_32b", capacity=2048, b_slots=1, mrope=False) == "composed_jensen_32b"
+    assert resolve_qsa_indexer_mode("composed_jensen_32b", capacity=8192, b_slots=1, mrope=False) == "composed_jensen_32b"
     assert resolve_qsa_indexer_mode("composed_jensen_32b", capacity=16384, b_slots=1, mrope=True) == "bf16"
     assert resolve_qsa_indexer_mode("composed_jensen_32b", capacity=16384, b_slots=4, mrope=False) == "bf16"
     with pytest.raises(ValueError, match="indexer_mode must be"):
@@ -139,23 +148,46 @@ def test_engine_default_auto_indexer_and_kv_mode_cache_allocation() -> None:
         assert eng.kv_mode == "auto"
         assert eng.resolve_indexer_mode(2048, b_slots=1) == "bf16"
         assert eng.resolve_indexer_mode(4096, b_slots=1) == "bf16"
-        assert eng.resolve_indexer_mode(8192, b_slots=1) == "bf16"
-        assert eng.resolve_indexer_mode(16384, b_slots=1) == "bf16"
+        assert eng.resolve_indexer_mode(8191, b_slots=1) == "bf16"
+        assert eng.resolve_indexer_mode(8192, b_slots=1) == "rb2_112_32b"
+        assert eng.resolve_indexer_mode(16384, b_slots=1) == "rb2_112_32b"
         assert eng.resolve_indexer_mode(32768, b_slots=1) == "rb2_112_32b"
+        assert eng.resolve_indexer_mode(8192, b_slots=2) == "bf16"
+        assert eng.resolve_indexer_mode(16384, b_slots=2) == "bf16"
         assert eng.resolve_indexer_mode(32768, b_slots=4) == "bf16"
 
         c_short = eng._make_b1_cache(4096)
         assert c_short.layers[1].indexer_mode == "bf16"
         assert c_short.layers[1].kv_mode == "bf16"
 
+        c_8k = eng._make_b1_cache(8192)
+        assert c_8k.layers[1].indexer_mode == "rb2_112_32b"
+        assert c_8k.layers[1]._indexer_32b is not None
+        assert c_8k.layers[1].kv_mode == "bf16"
+
         c_16k = eng._make_b1_cache(16384)
-        assert c_16k.layers[1].indexer_mode == "bf16"
+        assert c_16k.layers[1].indexer_mode == "rb2_112_32b"
+        assert c_16k.layers[1]._indexer_32b is not None
         assert c_16k.layers[1].kv_mode == "q4_quarot"
 
         c_32k = eng._make_b1_cache(32768)
         assert c_32k.layers[1].indexer_mode == "rb2_112_32b"
         assert c_32k.layers[1]._indexer_32b is not None
         assert c_32k.layers[1].kv_mode == "q4_quarot"
+
+    # Explicit indexer_mode overrides still win over the 8K auto threshold.
+    with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False, indexer_mode="bf16") as eng_idx_bf16:
+        assert eng_idx_bf16._make_b1_cache(8192).layers[1].indexer_mode == "bf16"
+        assert eng_idx_bf16._make_b1_cache(16384).layers[1].indexer_mode == "bf16"
+    with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False, indexer_mode="rb2_112_32b") as eng_idx_rb2:
+        assert eng_idx_rb2._make_b1_cache(2048).layers[1].indexer_mode == "rb2_112_32b"
+        assert eng_idx_rb2.resolve_indexer_mode(8192, b_slots=4) == "rb2_112_32b"
+    with FastQwen4Engine(
+        model=model, tokenizer=tok, load_mtp=False, indexer_mode="composed_jensen_32b"
+    ) as eng_idx_cj:
+        assert eng_idx_cj._make_b1_cache(2048).layers[1].indexer_mode == "composed_jensen_32b"
+        assert eng_idx_cj._make_b1_cache(8192).layers[1].indexer_mode == "composed_jensen_32b"
+        assert eng_idx_cj._make_b1_cache(8192, mrope=True).layers[1].indexer_mode == "bf16"
 
     # Explicit kv_mode='bf16' and 'q8' stay untouched across long-context allocations.
     with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False, kv_mode="bf16", indexer_mode="auto") as eng_bf16:
@@ -177,46 +209,56 @@ def test_rolling_scheduler_respects_auto_indexer_for_b1_vs_b4(monkeypatch: pytes
     monkeypatch.setattr(model, "make_rolling_cache", _spy_make_rolling_cache)
     with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False, indexer_mode="auto", kv_mode="auto") as eng:
         sched_b1 = FastQwen4RollingEngine(eng, b_slots=1)
-        with pytest.raises(RuntimeError, match="stop-after-alloc"):
-            sched_b1._run_pass(
-                [[1, 2, 3]],
-                [4],
-                phase="answer",
-                per_doc_grammar=None,
-                stop_ids_per_doc=[frozenset({2})],
-                think_close_id=None,
-                temperature=0.0,
-                top_p=1.0,
-                seed=None,
-                collect_telemetry=False,
-                loop_abort=False,
-                pass_capacity=32768,
-                stats={},
-            )
-        assert seen_calls[-1]["b_slots"] == 1
-        assert seen_calls[-1]["indexer_mode"] == "rb2_112_32b"
-        assert seen_calls[-1]["kv_mode"] == "q4_quarot"
+        for cap_b1, expected_idx, expected_kv in (
+            (4096, None, "bf16"),
+            (8192, "rb2_112_32b", "bf16"),
+            (16384, "rb2_112_32b", "q4_quarot"),
+            (32768, "rb2_112_32b", "q4_quarot"),
+        ):
+            with pytest.raises(RuntimeError, match="stop-after-alloc"):
+                sched_b1._run_pass(
+                    [[1, 2, 3]],
+                    [4],
+                    phase="answer",
+                    per_doc_grammar=None,
+                    stop_ids_per_doc=[frozenset({2})],
+                    think_close_id=None,
+                    temperature=0.0,
+                    top_p=1.0,
+                    seed=None,
+                    collect_telemetry=False,
+                    loop_abort=False,
+                    pass_capacity=cap_b1,
+                    stats={},
+                )
+            assert seen_calls[-1]["b_slots"] == 1
+            if expected_idx is None:
+                assert "indexer_mode" not in seen_calls[-1]
+            else:
+                assert seen_calls[-1]["indexer_mode"] == expected_idx
+            assert seen_calls[-1]["kv_mode"] == expected_kv
 
         sched_b4 = FastQwen4RollingEngine(eng, b_slots=4)
-        with pytest.raises(RuntimeError, match="stop-after-alloc"):
-            sched_b4._run_pass(
-                [[1, 2], [1, 3], [1, 4], [1, 5]],
-                [4, 4, 4, 4],
-                phase="answer",
-                per_doc_grammar=None,
-                stop_ids_per_doc=[frozenset({2})] * 4,
-                think_close_id=None,
-                temperature=0.0,
-                top_p=1.0,
-                seed=None,
-                collect_telemetry=False,
-                loop_abort=False,
-                pass_capacity=32768,
-                stats={},
-            )
-        assert seen_calls[-1]["b_slots"] == 4
-        assert "indexer_mode" not in seen_calls[-1]
-        assert seen_calls[-1]["kv_mode"] == "q4_quarot"
+        for cap_b4, expected_kv in ((8192, "bf16"), (16384, "q4_quarot"), (32768, "q4_quarot")):
+            with pytest.raises(RuntimeError, match="stop-after-alloc"):
+                sched_b4._run_pass(
+                    [[1, 2], [1, 3], [1, 4], [1, 5]],
+                    [4, 4, 4, 4],
+                    phase="answer",
+                    per_doc_grammar=None,
+                    stop_ids_per_doc=[frozenset({2})] * 4,
+                    think_close_id=None,
+                    temperature=0.0,
+                    top_p=1.0,
+                    seed=None,
+                    collect_telemetry=False,
+                    loop_abort=False,
+                    pass_capacity=cap_b4,
+                    stats={},
+                )
+            assert seen_calls[-1]["b_slots"] == 4
+            assert "indexer_mode" not in seen_calls[-1]
+            assert seen_calls[-1]["kv_mode"] == expected_kv
 
 
 def test_cli_kv_mode_and_indexer_mode_flag_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -276,8 +318,22 @@ def test_server_health_exposes_kv_mode_and_indexer_mode() -> None:
             assert resp.status == 200
             assert body["kv_mode"] == "q8"
             assert body["indexer_mode"] == "auto"
-            assert body["resolved_indexer_mode_b1_16k"] == "bf16"
+            assert body["resolved_indexer_mode_b1_16k"] == "rb2_112_32b"
             assert body["resolved_indexer_mode_b1_32k"] == "rb2_112_32b"
+
+    with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False, kv_mode="q8", indexer_mode="bf16") as eng_bf:
+        with FastQwen4Server(eng_bf, host="127.0.0.1", port=0) as srv:
+            conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+            try:
+                conn.request("GET", "/health")
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+            assert resp.status == 200
+            assert body["indexer_mode"] == "bf16"
+            assert body["resolved_indexer_mode_b1_16k"] == "bf16"
+            assert body["resolved_indexer_mode_b1_32k"] == "bf16"
 
 
 def test_cli_ocr_forwards_no_fp32_router_and_kv_mode_flags(

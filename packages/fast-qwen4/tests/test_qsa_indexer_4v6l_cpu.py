@@ -9,7 +9,11 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from fast_qwen4.engine import FastQwen4Engine, QSA_INDEXER_AUTO_MIN_CAPACITY
+from fast_qwen4.engine import (
+    FastQwen4Engine,
+    QSA_INDEXER_AUTO_MIN_CAPACITY,
+    resolve_qsa_indexer_mode,
+)
 from fast_qwen4.model import Qwen4Config, Qwen4LanguageModel
 from fast_qwen4 import qsa as qsa_mod
 from fast_qwen4.qsa import BatchQSAKVCache, QSAKVCache, Qwen4SparseAttention
@@ -600,7 +604,7 @@ def test_engine_prefill_and_prefill_with_streams_release_pooled_bf16_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`FastQwen4Engine._prefill` & `_prefill_with_streams` release transient BF16 `pooled_keys` across all QSA layers before decode."""
-    assert QSA_INDEXER_AUTO_MIN_CAPACITY == 32768
+    assert QSA_INDEXER_AUTO_MIN_CAPACITY == 8192
     monkeypatch.setattr(qsa_mod, "_has_32b_metal_backend", lambda: True)
 
     model, tok = _tiny_qwen4_model(num_qsa_layers=2)
@@ -1119,3 +1123,56 @@ def test_turn2_direct_t_gt_1_append_on_released_cache_without_reset_cpu(
     assert cache._indexer_32b.slot_n_blocks == [23]
     assert int(cache.pooled_keys.nbytes) == 0
     assert cache.active_indexer_nbytes() == 23 * 32
+
+
+def test_qsa_indexer_auto_8k_promotion_boundaries_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Promoted `fs-4v6l` 8K threshold: `4096` stays `bf16`; `8192` & `16384` resolve to `rb2_112_32b` for `b_slots=1` and `bf16` for `b_slots>1`."""
+    assert QSA_INDEXER_AUTO_MIN_CAPACITY == 8192
+    monkeypatch.setattr(qsa_mod, "_has_32b_metal_backend", lambda: True)
+
+    # Pure resolver boundaries across 4K / 8K-1 / 8K / 16K and b_slots=1 vs >1
+    assert resolve_qsa_indexer_mode("auto", capacity=4096, b_slots=1) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=4096, b_slots=2) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=8191, b_slots=1) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=1) == "rb2_112_32b"
+    assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=2) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=4) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=16384, b_slots=1) == "rb2_112_32b"
+    assert resolve_qsa_indexer_mode("auto", capacity=16384, b_slots=2) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=16384, b_slots=4) == "bf16"
+
+    model, tok = _tiny_qwen4_model(num_qsa_layers=2)
+    qsa_indices = [i for i, l in enumerate(model.layers) if not l.is_linear]
+
+    with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False) as eng:
+        assert eng.indexer_mode == "auto"
+        assert eng.indexer_transient_bf16_prefill is True
+        assert eng.indexer_jensen_beta is None
+
+        assert eng.resolve_indexer_mode(4096, b_slots=1) == "bf16"
+        assert eng.resolve_indexer_mode(8192, b_slots=1) == "rb2_112_32b"
+        assert eng.resolve_indexer_mode(8192, b_slots=2) == "bf16"
+        assert eng.resolve_indexer_mode(8192, b_slots=4) == "bf16"
+        assert eng.resolve_indexer_mode(16384, b_slots=1) == "rb2_112_32b"
+        assert eng.resolve_indexer_mode(16384, b_slots=2) == "bf16"
+        assert eng.resolve_indexer_mode(16384, b_slots=4) == "bf16"
+
+        c_4k = eng._make_b1_cache(4096)
+        for li in qsa_indices:
+            lc = c_4k.layers[li]
+            assert lc.indexer_mode == "bf16"
+            assert lc._indexer_32b is None
+
+        for cap in (8192, 16384):
+            c_prom = eng._make_b1_cache(cap)
+            for li in qsa_indices:
+                lc = c_prom.layers[li]
+                assert lc.indexer_mode == "rb2_112_32b"
+                assert lc._transient_bf16_prefill is True
+                assert int(lc.pooled_keys.nbytes) > 0
+                assert lc._indexer_32b is not None
+                assert lc._indexer_32b.jensen_beta == pytest.approx(0.0)
+                assert lc._indexer_32b.seed == 20261206 + li * 1009
+
