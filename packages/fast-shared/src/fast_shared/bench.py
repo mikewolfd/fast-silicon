@@ -1314,11 +1314,72 @@ _HEAVY_PYTHON_ML_TOKENS: tuple[str, ...] = (
     "benchmark_",
 )
 
+_ELECTRON_IDE_BINS: frozenset[str] = frozenset(
+    {
+        "code",
+        "cursor",
+        "windsurf",
+        "claude",
+        "electron",
+    }
+)
+
+
+def _extract_cmd_base(command: str) -> str:
+    """Extract lowercase executable basename, preserving spaces inside macOS `.app/Contents/MacOS/`."""
+    stripped = (command or "").strip()
+    if not stripped:
+        return ""
+    tokens = stripped.split()
+    first = tokens[0]
+    norm = " ".join(tokens)
+    low_cmd = norm.lower()
+    marker = ".app/contents/macos/"
+    arg_cut = len(norm)
+    for sep in (" -", " /", " ./", " ../", " ~"):
+        pos = norm.find(sep)
+        if pos != -1 and pos < arg_cut:
+            arg_cut = pos
+    idx = low_cmd.find(marker, 0, arg_cut)
+    if idx != -1:
+        prefix = norm[:idx]
+        if norm.startswith(("/", "./", "../")) or " " not in prefix:
+            tail = norm[idx + len(marker) :]
+            end = len(tail)
+            for sep in (" /", " -", "/"):
+                pos = tail.find(sep)
+                if pos != -1 and pos < end:
+                    end = pos
+            exe = tail[:end].strip()
+            if exe:
+                return exe.lower()
+    return os.path.basename(first).lower()
+
+
+def _is_ide_helper_process(cmd_low: str, cmd_base: str) -> bool:
+    """Return True for Electron/IDE UI helper processes (never compute/compiler workers)."""
+    has_electron_type = (
+        "--type=gpu-process" in cmd_low
+        or "--type=renderer" in cmd_low
+        or "--type=utility" in cmd_low
+    )
+    is_helper_bin = (
+        " helper" in cmd_base
+        or cmd_base.endswith("helper")
+        or "electron" in cmd_base
+        or cmd_base in _ELECTRON_IDE_BINS
+    )
+    is_macos_framework_helper = ".app/contents/frameworks/" in cmd_low and " helper" in cmd_base
+    return (has_electron_type and is_helper_bin) or is_macos_framework_helper
+
 
 def _classify_quiescence_line(
     line: str,
     *,
     ignore_pids: frozenset[int] | set[int] = frozenset(),
+    window_server_cpu_threshold: float = 15.0,
+    browser_cpu_threshold: float | None = None,
+    ide_helper_cpu_threshold: float | None = None,
 ) -> str | None:
     """Return a formatted warning if a `ps aux` line indicates active GPU/CPU contention."""
     parts = line.split(None, 10)
@@ -1343,14 +1404,31 @@ def _classify_quiescence_line(
         return None
     low = line.lower()
     cmd_low = cmd.lower()
-    cmd_base = os.path.basename(cmd.split()[0]).lower() if cmd.split() else ""
+    cmd_base = _extract_cmd_base(cmd)
 
-    is_gpu_browser = (
-        ("chrome" in low or "microsoft edge" in low or "msedge" in low or "/arc.app/" in low or cmd_base == "arc")
-        and ("gpu" in low or "helper" in low or cpu >= 10.0)
-        and cpu >= 0.5
+    is_chromium_proc = (
+        "chrome" in low
+        or "chromium" in low
+        or "microsoft edge" in low
+        or "msedge" in low
+        or "/arc.app/" in low
+        or cmd_base == "arc"
+        or "brave" in low
     )
-    is_other_browser = ("firefox" in low or "safari" in low) and cpu >= 15.0
+    if browser_cpu_threshold is None:
+        min_browser_cpu = 0.5
+        min_other_browser_cpu = 15.0
+    else:
+        raw_browser_thresh = float(browser_cpu_threshold)
+        eff_browser_thresh = raw_browser_thresh if math.isfinite(raw_browser_thresh) else 0.5
+        min_browser_cpu = max(0.5, eff_browser_thresh)
+        min_other_browser_cpu = max(15.0, eff_browser_thresh)
+    is_gpu_browser = (
+        is_chromium_proc
+        and ("gpu" in low or "helper" in low or cpu >= 10.0)
+        and cpu >= min_browser_cpu
+    )
+    is_other_browser = ("firefox" in low or "safari" in low) and cpu >= min_other_browser_cpu
     is_python_proc = (
         cmd_base in ("python", "python3")
         or (cmd_base.startswith("python3.") and cmd_base[len("python3.") :].isdigit())
@@ -1367,12 +1445,87 @@ def _classify_quiescence_line(
         (("mlx" in low or "pytest" in low or "llama" in low or "coreml" in low) and cpu >= 10.0)
         or is_heavy_python_ml
     )
-    is_spotlight = cmd_base in ("mds", "mds_stores", "mdworker", "mdworker_shared") and cpu >= 5.0
-    is_window_server = cmd_base == "windowserver" and cpu >= 15.0
+    is_spotlight = (
+        (
+            cmd_base
+            in (
+                "mds",
+                "mds_stores",
+                "mdworker",
+                "mdworker_shared",
+                "mediaanalysisd",
+                "photoanalysisd",
+                "photolibraryd",
+                "corespotlightd",
+                "spotlightknowledged",
+            )
+            or "/mediaanalysis.framework/" in low
+            or "/photoanalysis.framework/" in low
+        )
+        and cpu >= 5.0
+    )
+    raw_ws_thresh = float(window_server_cpu_threshold)
+    eff_ws_thresh = raw_ws_thresh if math.isfinite(raw_ws_thresh) else 15.0
+    is_window_server_proc = cmd_base == "windowserver"
+    is_window_server = is_window_server_proc and cpu >= eff_ws_thresh
     is_backup = cmd_base == "backupd" and cpu >= 5.0
-    is_build_tool = cmd_base in ("xcodebuild", "clang", "clang++", "swift-frontend", "metal") and cpu >= 10.0
+    is_build_tool = (
+        cmd_base
+        in (
+            "xcodebuild",
+            "clang",
+            "clang++",
+            "swift-frontend",
+            "swiftc",
+            "metal",
+            "metallib",
+            "anecompilerservice",
+            "ld",
+            "rustc",
+            "cc1",
+            "cc1plus",
+        )
+        and cpu >= 10.0
+    )
+    is_ide_helper_proc = (
+        not is_chromium_proc
+        and not is_other_browser
+        and not is_ml_runner
+        and not is_spotlight
+        and not is_window_server_proc
+        and not is_backup
+        and not is_build_tool
+        and _is_ide_helper_process(cmd_low, cmd_base)
+    )
+    ide_helper_exempt_from_generic = False
+    is_ide_helper_blocking = False
+    if is_ide_helper_proc and ide_helper_cpu_threshold is not None:
+        raw_ide_thresh = float(ide_helper_cpu_threshold)
+        if not math.isfinite(raw_ide_thresh) or raw_ide_thresh <= 0.0:
+            # Strict fail-closed mode matching fast-worker: block IDE helpers at >= 10.0% CPU.
+            is_ide_helper_blocking = cpu >= 10.0
+        else:
+            # Advisory up to raw_ide_thresh (matching fast-worker's `<= ide_helper_block_cpu_pct`),
+            # requiring cpu >= 10.0 to trigger ide_helper classification.
+            ide_helper_exempt_from_generic = True
+            is_ide_helper_blocking = cpu >= 10.0 and cpu > raw_ide_thresh
+    is_high_cpu_other = (
+        not is_window_server_proc
+        and not ide_helper_exempt_from_generic
+        and cpu >= 40.0
+    )
 
-    if is_gpu_browser or is_other_browser or is_ml_runner or is_spotlight or is_window_server or is_backup or is_build_tool or cpu >= 40.0:
+    if (
+        is_gpu_browser
+        or is_other_browser
+        or is_ml_runner
+        or is_spotlight
+        or is_window_server
+        or is_backup
+        or is_build_tool
+        or is_ide_helper_blocking
+        or is_high_cpu_other
+    ):
         return f"PID={parts[1]} CPU={cpu:.1f}% RSS_KB={parts[5]} :: {cmd[:120]}"
     return None
 
@@ -1420,13 +1573,31 @@ def check_system_quiescence(
     check_gpu: bool = True,
     gpu_util_threshold_pct: float = 5.0,
     agx_stats_reader: Callable[[], Mapping[str, Any] | None] | None = None,
+    window_server_block_cpu_pct: float = 80.0,
+    browser_block_cpu_pct: float = 15.0,
+    ide_helper_block_cpu_pct: float = 60.0,
+    agx_settle_sec: float | None = None,
+    agx_settle_interval_sec: float = 0.5,
 ) -> list[str]:
-    """Return active GPU/CPU contention warning lines from `ps aux` and AGXAccelerator GPU utilization."""
+    """Return active GPU/CPU contention warning lines from `ps aux` and AGXAccelerator GPU utilization.
+
+    Aligns routine desktop WindowServer (`< 80%`), idle browser helpers (`< 15%`),
+    and idle Electron/IDE UI helpers (`<= 60%`) with `fast-worker` Row-61 quiescence
+    while keeping sustained AGX GPU utilization (`>= 5%`) and real compute/indexing/
+    compiler contenders fail-closed. When using live IORegistry AGX readings, polls up
+    to `agx_settle_sec` (default `5.0s`) for brief post-job/compositor decay.
+    """
     out = subprocess.check_output(["ps", "aux"], text=True, stderr=subprocess.DEVNULL)
     self_pids = frozenset({os.getpid(), os.getppid()})
     warnings: list[str] = []
     for line in out.splitlines()[1:]:
-        warn = _classify_quiescence_line(line, ignore_pids=self_pids)
+        warn = _classify_quiescence_line(
+            line,
+            ignore_pids=self_pids,
+            window_server_cpu_threshold=window_server_block_cpu_pct,
+            browser_cpu_threshold=browser_block_cpu_pct,
+            ide_helper_cpu_threshold=ide_helper_block_cpu_pct,
+        )
         if warn is not None:
             warnings.append(warn)
     if check_gpu:
@@ -1439,11 +1610,49 @@ def check_system_quiescence(
         )
         if not ps_mocked_only:
             try:
+                using_live_agx = (
+                    agx_stats_reader is None
+                    and read_agx_performance_stats is _ORIG_READ_AGX_PERFORMANCE_STATS
+                )
+                eff_settle_sec = (
+                    (5.0 if using_live_agx else 0.0)
+                    if agx_settle_sec is None
+                    else (max(0.0, float(agx_settle_sec)) if math.isfinite(float(agx_settle_sec)) else 0.0)
+                )
                 reader = agx_stats_reader if agx_stats_reader is not None else read_agx_performance_stats
                 gpu_warn = _classify_agx_gpu_quiescence(
                     reader(),
                     gpu_util_threshold_pct=gpu_util_threshold_pct,
                 )
+                if gpu_warn is not None and not warnings and eff_settle_sec > 0.0:
+                    # Live macOS AGXAccelerator.PerformanceStatistics has a kernel reset-on-read
+                    # window (< 100ms back-to-back reads can falsely return 0% on a busy GPU).
+                    min_poll_gap = 0.15 if using_live_agx else 0.05
+                    deadline = time.monotonic() + eff_settle_sec
+                    raw_interval = float(agx_settle_interval_sec)
+                    interval = max(min_poll_gap, raw_interval) if math.isfinite(raw_interval) else max(min_poll_gap, 0.5)
+                    while gpu_warn is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining < min_poll_gap:
+                            break
+                        time.sleep(min(interval, remaining))
+                        try:
+                            retry_stats = reader()
+                        except Exception:
+                            # Retain confirmed gpu_warn on transient IOKit/ioreg retry error.
+                            break
+                        if not isinstance(retry_stats, Mapping):
+                            # Transient None/unreadable sample cannot clear a confirmed warning.
+                            continue
+                        retry_util = retry_stats.get("device_utilization_pct")
+                        if retry_util is None:
+                            retry_util = retry_stats.get("Device Utilization %")
+                        if not isinstance(retry_util, (int, float)) or isinstance(retry_util, bool):
+                            continue
+                        gpu_warn = _classify_agx_gpu_quiescence(
+                            retry_stats,
+                            gpu_util_threshold_pct=gpu_util_threshold_pct,
+                        )
                 if gpu_warn is not None:
                     warnings.append(gpu_warn)
             except Exception:

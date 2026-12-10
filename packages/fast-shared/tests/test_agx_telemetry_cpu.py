@@ -353,6 +353,195 @@ def test_check_system_quiescence_detects_low_cpu_gpu_contention_and_opts_out_cpu
     )
 
 
+def test_check_system_quiescence_fast_worker_parity_and_agx_settle_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_shared import bench
+
+    header = "USER PID %CPU %MEM VSZ RSS TT STAT STARTED TIME COMMAND"
+
+    # 1. Exact advisory boundary checks matching fast-worker:
+    #    WindowServer 79.9% (< 80%), IDE helper 60.0% (<= 60%), Chromium GPU helper 14.9% (< 15%),
+    #    and dormant 0.0% Chromium helper with AGX < 5% -> clean.
+    desktop_ps = "\n".join(
+        [
+            header,
+            "_windowserver 394 79.9 1.2 1000 2000 ?? R 10:00 1:00 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon",
+            "dev 83666 60.0 2.0 2000 3000 ?? R 10:00 1:00 /Applications/CodeEditor.app/Contents/Frameworks/CodeEditor Helper (Renderer).app/Contents/MacOS/CodeEditor Helper (Renderer) --type=renderer",
+            "dev 90123 14.9 0.8 1000 1500 ?? S 10:00 0:10 /Applications/Arc.app/Contents/Frameworks/Arc Helper (GPU).app/Contents/MacOS/Arc Helper (GPU)",
+            "dev 90125 0.0 0.8 1000 1500 ?? S 10:00 0:00 /Applications/Arc.app/Contents/Frameworks/Arc Helper (GPU).app/Contents/MacOS/Arc Helper (GPU)",
+        ]
+    )
+    monkeypatch.setattr(bench.subprocess, "check_output", lambda *_a, **_kw: desktop_ps)
+    assert bench.check_system_quiescence(agx_stats_reader=lambda: {"device_utilization_pct": 0}) == []
+
+    # 2. Above-threshold boundaries & Row-61 binary lists remain strictly fail-closed:
+    #    WindowServer 80.0%, IDE helper 60.1%, browser 15.0%, non-UI language_server 50.0%,
+    #    mediaanalysisd/photoanalysisd 12.0%, ANECompilerService 18.0%, arbitrary ffmpeg 45.0%.
+    for pid, line in (
+        (
+            "394",
+            "_windowserver 394 80.0 1.2 1000 2000 ?? R 10:00 1:00 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon",
+        ),
+        (
+            "83667",
+            "dev 83667 60.1 2.0 2000 3000 ?? R 10:00 1:00 /Applications/CodeEditor.app/Contents/Frameworks/CodeEditor Helper (Renderer).app/Contents/MacOS/CodeEditor Helper (Renderer) --type=renderer",
+        ),
+        (
+            "90124",
+            "dev 90124 15.0 0.8 1000 1500 ?? R 10:00 0:10 /Applications/Arc.app/Contents/Frameworks/Arc Helper (GPU).app/Contents/MacOS/Arc Helper (GPU)",
+        ),
+        (
+            "83668",
+            "dev 83668 50.0 2.0 2000 3000 ?? R 10:00 0:30 /Applications/CodeEditor.app/Contents/Resources/bin/language_server --stdio",
+        ),
+        (
+            "59322",
+            "dev 59322 12.0 1.5 2000 3000 ?? R 10:00 0:40 /System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd",
+        ),
+        (
+            "59323",
+            "dev 59323 8.0 1.5 2000 3000 ?? R 10:00 0:40 /System/Library/PrivateFrameworks/PhotoAnalysis.framework/Versions/A/photoanalysisd",
+        ),
+        (
+            "59324",
+            "root 59324 18.0 1.0 1000 2000 ?? R 10:00 0:15 /System/Library/PrivateFrameworks/AppleNeuralEngine.framework/XPCServices/ANECompilerService.xpc/Contents/MacOS/ANECompilerService",
+        ),
+        (
+            "77777",
+            "dev 77777 45.0 1.0 1000 2000 ?? R 10:00 0:20 /usr/local/bin/ffmpeg -i in.mp4 out.mp4",
+        ),
+    ):
+        ps_text = f"{header}\n{line}\n"
+        monkeypatch.setattr(bench.subprocess, "check_output", lambda *_a, _t=ps_text, **_kw: _t)
+        warns = bench.check_system_quiescence(agx_stats_reader=lambda: {"device_utilization_pct": 0})
+        assert len(warns) == 1 and f"PID={pid}" in warns[0], f"Missed blocker PID={pid}: {warns}"
+
+    # 3. Strict headless ide_helper_block_cpu_pct=0.0 blocks IDE helpers at >= 10% (e.g. 25%)
+    #    and ignores < 10% (e.g. 7%), matching fast-worker; NaN thresholds stay fail-closed;
+    #    browser_block_cpu_pct=0.0 never blocks dormant 0.0% helpers.
+    ide_25_ps = (
+        f"{header}\n"
+        "dev 83670 25.0 2.0 2000 3000 ?? R 10:00 0:10 /Applications/CodeEditor.app/Contents/Frameworks/CodeEditor Helper (Renderer).app/Contents/MacOS/CodeEditor Helper (Renderer) --type=renderer\n"
+        "dev 83671 7.0 2.0 2000 3000 ?? S 10:00 0:05 /Applications/CodeEditor.app/Contents/Frameworks/CodeEditor Helper (Renderer).app/Contents/MacOS/CodeEditor Helper (Renderer) --type=renderer\n"
+        "dev 90126 0.0 0.8 1000 1500 ?? S 10:00 0:00 /Applications/Arc.app/Contents/Frameworks/Arc Helper (GPU).app/Contents/MacOS/Arc Helper (GPU)\n"
+    )
+    monkeypatch.setattr(bench.subprocess, "check_output", lambda *_a, **_kw: ide_25_ps)
+    warns_strict_ide = bench.check_system_quiescence(
+        agx_stats_reader=lambda: {"device_utilization_pct": 0},
+        ide_helper_block_cpu_pct=0.0,
+        browser_block_cpu_pct=0.0,
+    )
+    assert len(warns_strict_ide) == 1 and "PID=83670" in warns_strict_ide[0]
+    warns_low_ide_cap = bench.check_system_quiescence(
+        agx_stats_reader=lambda: {"device_utilization_pct": 0},
+        ide_helper_block_cpu_pct=5.0,
+    )
+    assert len(warns_low_ide_cap) == 1 and "PID=83670" in warns_low_ide_cap[0]
+    warns_nan = bench.check_system_quiescence(
+        agx_stats_reader=lambda: {"device_utilization_pct": 0},
+        ide_helper_block_cpu_pct=float("nan"),
+    )
+    assert len(warns_nan) == 1 and "PID=83670" in warns_nan[0]
+
+    ws_25_ps = f"{header}\n_windowserver 394 25.0 1.2 1000 2000 ?? R 10:00 1:00 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon\n"
+    monkeypatch.setattr(bench.subprocess, "check_output", lambda *_a, **_kw: ws_25_ps)
+    warns_ws_nan = bench.check_system_quiescence(
+        agx_stats_reader=lambda: {"device_utilization_pct": 0},
+        window_server_block_cpu_pct=float("nan"),
+    )
+    assert len(warns_ws_nan) == 1 and "PID=394" in warns_ws_nan[0]
+
+    # 4. Bounded AGX settle poll: transient post-job decay (28% -> 12% -> 2%) settles to clean [].
+    monkeypatch.setattr(bench.subprocess, "check_output", lambda *_a, **_kw: desktop_ps)
+    slept: list[float] = []
+    now = [100.0]
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(dt: float) -> None:
+        slept.append(float(dt))
+        now[0] += float(dt)
+
+    monkeypatch.setattr(bench.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(bench.time, "sleep", _fake_sleep)
+
+    decay_samples = iter([{"device_utilization_pct": 28}, {"device_utilization_pct": 12}, {"device_utilization_pct": 2}])
+    assert (
+        bench.check_system_quiescence(
+            agx_stats_reader=lambda: next(decay_samples),
+            agx_settle_sec=2.0,
+            agx_settle_interval_sec=0.25,
+        )
+        == []
+    )
+    assert len(slept) == 2
+
+    # 5. Sustained AGX load (>= 5% throughout settle window) stays fail-closed.
+    slept.clear()
+    now[0] = 200.0
+    sustained = bench.check_system_quiescence(
+        agx_stats_reader=lambda: {"device_utilization_pct": 63},
+        agx_settle_sec=1.0,
+        agx_settle_interval_sec=0.5,
+    )
+    assert len(sustained) == 1 and "Device Utilization=63%" in sustained[0]
+    assert len(slept) == 2
+
+    # 6. Retry exception or transient None/malformed sample MUST preserve confirmed gpu_warn (never fail open).
+    slept.clear()
+    now[0] = 300.0
+    retry_err_calls = [0]
+
+    def _flaky_agx_err() -> dict[str, int]:
+        retry_err_calls[0] += 1
+        if retry_err_calls[0] == 1:
+            return {"device_utilization_pct": 41}
+        raise RuntimeError("transient iokit error")
+
+    warns_err = bench.check_system_quiescence(
+        agx_stats_reader=_flaky_agx_err,
+        agx_settle_sec=1.0,
+        agx_settle_interval_sec=0.25,
+    )
+    assert len(warns_err) == 1 and "Device Utilization=41%" in warns_err[0]
+    assert len(slept) == 1
+
+    slept.clear()
+    now[0] = 400.0
+    none_samples = iter([{"device_utilization_pct": 37}, None, {}, {"device_utilization_pct": 37}])
+    warns_none = bench.check_system_quiescence(
+        agx_stats_reader=lambda: next(none_samples, None),
+        agx_settle_sec=0.75,
+        agx_settle_interval_sec=0.25,
+    )
+    assert len(warns_none) == 1 and "Device Utilization=37%" in warns_none[0]
+
+    # 7. Non-finite or negative settle parameters never sleep and stay fail-closed.
+    slept.clear()
+    for bad_settle in (-1.0, float("nan")):
+        warns_bad = bench.check_system_quiescence(
+            agx_stats_reader=lambda: {"device_utilization_pct": 55},
+            agx_settle_sec=bad_settle,
+            agx_settle_interval_sec=float("nan"),
+        )
+        assert len(warns_bad) == 1 and "Device Utilization=55%" in warns_bad[0]
+    assert slept == []
+
+    # 8. If a process contender already exists, skip AGX settle sleep immediately and report both.
+    slept.clear()
+    busy_ps = f"{header}\nuser 999999 42.0 1.0 100 200 ?? R 10:00 0:10 /venv/bin/python -c import mlx\n"
+    monkeypatch.setattr(bench.subprocess, "check_output", lambda *_a, **_kw: busy_ps)
+    both = bench.check_system_quiescence(
+        agx_stats_reader=lambda: {"device_utilization_pct": 45},
+        agx_settle_sec=2.0,
+        agx_settle_interval_sec=0.5,
+    )
+    assert len(both) == 2
+    assert slept == []
+
+
 def test_collect_env_telemetry_adds_pmset_thermal_and_agx_fields_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
