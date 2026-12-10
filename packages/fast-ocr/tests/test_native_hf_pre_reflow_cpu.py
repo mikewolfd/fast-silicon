@@ -461,6 +461,188 @@ def test_pre_reflow_preserves_hard_wrapped_prose_and_numbered_transcripts() -> N
         assert "stripped_furniture" not in res_bot.metadata
 
 
+def test_multiline_stacked_edge_blocks_with_spatial_geometry() -> None:
+    """Stacked 2-3 line footers/headers separated by a real margin gap must strip cleanly with >= 5 vision_lines."""
+    pipe = FastOCR(backend="auto", strip_headers_footers=True)
+
+    # (a) 3-line stacked datasheet footer with >= 5 vision_lines (covers both Tier-2 Ovis and Tier-0 pre-reflow).
+    ds_lines = (
+        OCRLine("Electrical Characteristics", 1.0, OCRBox(0.10, 0.080, 0.50, 0.095)),
+        OCRLine("Maximum peak pulse power dissipation is rated at 400 W.", 1.0, OCRBox(0.10, 0.130, 0.85, 0.142)),
+        OCRLine("Operating junction temperature ranges from -55 C to 150 C.", 1.0, OCRBox(0.10, 0.148, 0.84, 0.160)),
+        OCRLine("Typical reverse standoff voltage remains stable under load.", 1.0, OCRBox(0.10, 0.166, 0.83, 0.178)),
+        OCRLine("Product Datasheet/Rev.20171011A1", 1.0, OCRBox(0.10, 0.900, 0.48, 0.910)),
+        OCRLine("Http://www.semiware.com.cn", 1.0, OCRBox(0.10, 0.914, 0.44, 0.924)),
+        OCRLine("Page 2", 1.0, OCRBox(0.84, 0.928, 0.91, 0.938)),
+    )
+    ds_text = "\n".join(ln.text for ln in ds_lines)
+    top_ds, bot_ds = _extract_spatial_hf_candidates(ds_lines)
+    assert top_ds == set()
+    assert "product datasheet rev 20171011a1" in bot_ds
+    assert "http www semiware com cn" in bot_ds
+    assert "page 2" in bot_ds
+
+    ds_tier2 = strip_running_headers_footers(ds_text, vision_lines=ds_lines)
+    assert "Product Datasheet" not in ds_tier2
+    assert "semiware.com.cn" not in ds_tier2
+    assert "Page 2" not in ds_tier2
+    assert "Electrical Characteristics" in ds_tier2
+    assert "reverse standoff voltage" in ds_tier2
+
+    ds_res = pipe._build_native_result(
+        _make_native_page(ds_text, ds_lines),
+        output_format="markdown",
+        table_mode="hybrid",
+        inspect_ms=0.0,
+    )
+    assert "Product Datasheet" not in ds_res.text
+    assert "semiware.com.cn" not in ds_res.text
+    assert "Page 2" not in ds_res.text
+    assert len(ds_res.metadata["stripped_furniture"]) == 3
+
+    # (b) 2-line publisher + copyright/ISSN footer where upper publisher line is not standalone boilerplate.
+    pub_lines = (
+        OCRLine("Modal Analysis of Coupled Beams", 1.0, OCRBox(0.10, 0.080, 0.56, 0.095)),
+        OCRLine("Experimental damping ratios were recorded across four harmonics.", 1.0, OCRBox(0.10, 0.140, 0.86, 0.152)),
+        OCRLine("Finite element simulations matched measured eigenfrequencies closely.", 1.0, OCRBox(0.10, 0.158, 0.85, 0.170)),
+        OCRLine("Boundary clamps were torqued to uniform preload specifications.", 1.0, OCRBox(0.10, 0.176, 0.84, 0.188)),
+        OCRLine("JVE INTERNATIONAL LTD., KAUNAS, LITHUANIA", 1.0, OCRBox(0.22, 0.910, 0.78, 0.920)),
+        OCRLine("\u00a9 2025 ISSN 1392-8716", 1.0, OCRBox(0.36, 0.924, 0.64, 0.934)),
+    )
+    pub_text = "\n".join(ln.text for ln in pub_lines)
+    _, bot_pub = _extract_spatial_hf_candidates(pub_lines)
+    assert "jve international ltd kaunas lithuania" in bot_pub
+    assert "2025 issn 1392 8716" in bot_pub
+
+    pub_tier2 = strip_running_headers_footers(pub_text, vision_lines=pub_lines)
+    assert "JVE INTERNATIONAL" not in pub_tier2
+    assert "ISSN 1392-8716" not in pub_tier2
+    assert "Boundary clamps were torqued" in pub_tier2
+
+    pub_res = pipe._build_native_result(
+        _make_native_page(pub_text, pub_lines),
+        output_format="markdown",
+        table_mode="hybrid",
+        inspect_ms=0.0,
+    )
+    assert "JVE INTERNATIONAL" not in pub_res.text
+    assert "ISSN 1392-8716" not in pub_res.text
+    assert "Boundary clamps were torqued" in pub_res.text
+    assert len(pub_res.metadata["stripped_furniture"]) == 2
+
+    # (c) 3-line wrapped German/publisher license & copyright footer separated by a margin gap.
+    de_lines = (
+        OCRLine("Abschnitt 4 Ergebnisse", 1.0, OCRBox(0.10, 0.080, 0.45, 0.094)),
+        OCRLine("Die Messreihen zeigen eine stabile Entwicklung ueber drei Jahre.", 1.0, OCRBox(0.10, 0.140, 0.84, 0.152)),
+        OCRLine("Alle Stichproben wurden nach einheitlichen Kriterien erhoben.", 1.0, OCRBox(0.10, 0.158, 0.83, 0.170)),
+        OCRLine("Dieses Dokument ist nur fuer den persoenlichen Gebrauch bestimmt", 1.0, OCRBox(0.08, 0.910, 0.88, 0.920)),
+        OCRLine("und darf in keiner Form vervielfaeltigt oder an Dritte weitergegeben werden.", 1.0, OCRBox(0.08, 0.924, 0.90, 0.934)),
+        OCRLine("Aus M. Zobel (9783840928307) \u00a9 2017 Hogrefe Verlag, Goettingen.", 1.0, OCRBox(0.16, 0.938, 0.82, 0.948)),
+    )
+    de_text = "\n".join(ln.text for ln in de_lines)
+    de_res = pipe._build_native_result(
+        _make_native_page(de_text, de_lines),
+        output_format="markdown",
+        table_mode="hybrid",
+        inspect_ms=0.0,
+    )
+    assert "persoenlichen Gebrauch" not in de_res.text
+    assert "Dritte weitergegeben" not in de_res.text
+    assert "Hogrefe Verlag" not in de_res.text
+    assert "einheitlichen Kriterien" in de_res.text
+    assert len(de_res.metadata["stripped_furniture"]) == 3
+
+
+def test_short_page_single_span_boilerplate_and_standalone_page_number() -> None:
+    """Short pages (span_y < 0.20, >= 5 lines) must strip separated single-span ISSN headers and standalone Page N footers."""
+    pipe = FastOCR(backend="auto", strip_headers_footers=True)
+
+    short_single_lines = (
+        OCRLine("\u00a9 2025 ACME PUBLISHING LTD. ISSN 1234-5678", 1.0, OCRBox(0.20, 0.100, 0.78, 0.110)),
+        OCRLine("Concluding paragraph summarizes the calibration dataset from phase three.", 1.0, OCRBox(0.12, 0.132, 0.86, 0.142)),
+        OCRLine("All residual errors stayed below one tenth of a percent across runs.", 1.0, OCRBox(0.12, 0.146, 0.85, 0.156)),
+        OCRLine("Raw telemetry logs are preserved in the supplemental digital archive.", 1.0, OCRBox(0.12, 0.160, 0.83, 0.170)),
+        OCRLine("Page 8", 1.0, OCRBox(0.46, 0.192, 0.54, 0.202)),
+    )
+    # Verify span_y < 0.20 (0.202 - 0.100 = 0.102).
+    assert max(ln.box.y1 for ln in short_single_lines) - min(ln.box.y0 for ln in short_single_lines) < 0.20
+    short_text = "\n".join(ln.text for ln in short_single_lines)
+
+    top_s, bot_s = _extract_spatial_hf_candidates(short_single_lines)
+    assert "2025 acme publishing ltd issn 1234 5678" in top_s
+    assert "page 8" in bot_s
+
+    tier2_out = strip_running_headers_footers(short_text, vision_lines=short_single_lines)
+    assert "ISSN 1234-5678" not in tier2_out
+    assert "Page 8" not in tier2_out
+    assert "Concluding paragraph summarizes" in tier2_out
+
+    res = pipe._build_native_result(
+        _make_native_page(short_text, short_single_lines),
+        output_format="markdown",
+        table_mode="hybrid",
+        inspect_ms=0.0,
+    )
+    assert "ISSN 1234-5678" not in res.text
+    assert "Page 8" not in res.text
+    assert "Concluding paragraph summarizes" in res.text
+    assert res.metadata["stripped_furniture"] == [
+        "\u00a9 2025 ACME PUBLISHING LTD. ISSN 1234-5678",
+        "Page 8",
+    ]
+
+    # Negative control: tightly coupled short-page lines (gap < 1.5 * med_h) must NOT strip.
+    tight_short_lines = (
+        OCRLine("Concluding note mentions copyright obligations for licensees.", 1.0, OCRBox(0.12, 0.100, 0.84, 0.110)),
+        OCRLine("Second line continues the same compact paragraph tightly.", 1.0, OCRBox(0.12, 0.114, 0.82, 0.124)),
+        OCRLine("Third line finishes the discussion without a footer margin.", 1.0, OCRBox(0.12, 0.128, 0.80, 0.138)),
+        OCRLine("Fourth line cites appendix figure counts reaching", 1.0, OCRBox(0.12, 0.142, 0.78, 0.152)),
+        OCRLine("164", 1.0, OCRBox(0.12, 0.156, 0.18, 0.166)),
+    )
+    tight_text = "\n".join(ln.text for ln in tight_short_lines)
+    assert _extract_spatial_hf_candidates(tight_short_lines) == (set(), set())
+    assert strip_running_headers_footers(tight_text, vision_lines=tight_short_lines) == tight_text
+
+
+def test_cross_edge_boilerplate_isolation_and_first_body_band_rejection() -> None:
+    """A plain Page N footer must never enable cross-edge copyright stripping on body line 1."""
+    pipe = FastOCR(backend="auto", strip_headers_footers=True)
+
+    lines = (
+        OCRLine("12", 1.0, OCRBox(0.12, 0.050, 0.15, 0.060)),
+        OCRLine("SUPREME COURT", 1.0, OCRBox(0.42, 0.050, 0.62, 0.060)),
+        OCRLine("under federal copyright statutes enacted by the legislature", 1.0, OCRBox(0.12, 0.140, 0.84, 0.151)),
+        OCRLine("to promote the progress of science and useful arts.", 1.0, OCRBox(0.12, 0.156, 0.82, 0.167)),
+        OCRLine("The lower court properly evaluated fair use factors.", 1.0, OCRBox(0.12, 0.172, 0.80, 0.183)),
+        OCRLine("Judgment of the Court of Appeals is therefore affirmed.", 1.0, OCRBox(0.12, 0.188, 0.81, 0.199)),
+        OCRLine("Page 5", 1.0, OCRBox(0.47, 0.920, 0.53, 0.930)),
+    )
+    text = (
+        "12 SUPREME COURT\n"
+        "under federal copyright statutes enacted by the legislature\n"
+        "to promote the progress of science and useful arts.\n"
+        "The lower court properly evaluated fair use factors.\n"
+        "Judgment of the Court of Appeals is therefore affirmed.\n"
+        "Page 5"
+    )
+
+    out_direct = strip_running_headers_footers(text, vision_lines=lines)
+    assert "12 SUPREME COURT" not in out_direct
+    assert "Page 5" not in out_direct
+    assert "under federal copyright statutes enacted by the legislature" in out_direct
+
+    res = pipe._build_native_result(
+        _make_native_page(text, lines),
+        output_format="markdown",
+        table_mode="hybrid",
+        inspect_ms=0.0,
+    )
+    assert "12 SUPREME COURT" not in res.text
+    assert "Page 5" not in res.text
+    assert res.text.startswith("under federal copyright statutes enacted by the legislature")
+    assert res.metadata["stripped_furniture"] == ["12 SUPREME COURT", "Page 5"]
+
+
 def test_extract_native_pdf_lines_soft_hyphen_0x02_parity_and_rejoin() -> None:
     """PDFium line-end and standalone 0x02 soft-hyphen rects normalize to '-' while corrupt control chars stay unmasked."""
 

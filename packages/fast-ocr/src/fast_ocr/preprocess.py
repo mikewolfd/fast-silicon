@@ -84,12 +84,52 @@ _BOTTOM_FURNITURE_RES = (
     re.compile(r"^(?:https?://|www\.)\S+$", re.IGNORECASE),
     re.compile(r"^(?:Product\s+)?Datasheet\s*/\s*Rev\.?\S*$", re.IGNORECASE),
 )
+_PUBLISHER_COMPANION_RE = re.compile(
+    r"\b(?:ltd|inc|llc|gmbh|verlag|press|publishers?|publishing|international|university|institute|journal|doi|issn|isbn)\b",
+    re.IGNORECASE,
+)
 
 
 def _is_bottom_furniture_line(clean_line: str) -> bool:
     if not clean_line or len(clean_line) > 160:
         return False
     return any(pat.match(clean_line) for pat in _BOTTOM_FURNITURE_RES)
+
+
+def _is_publisher_companion_line(clean_line: str) -> bool:
+    """Detect a short non-sentence publisher/imprint line eligible only when stacked with explicit boilerplate."""
+    if not clean_line or len(clean_line) > 120 or clean_line.endswith(("?", "!")):
+        return False
+    toks = clean_line.split()
+    if not toks or len(toks) > 14:
+        return False
+    alpha = [c for c in clean_line if c.isalpha()]
+    if len(alpha) < 4:
+        return False
+    upper_ratio = sum(1 for c in alpha if c.isupper()) / float(len(alpha))
+    if upper_ratio >= 0.70 and len(toks) <= 10:
+        return True
+    if _PUBLISHER_COMPANION_RE.search(clean_line) and (
+        not clean_line.endswith(".")
+        or bool(re.search(r"\b(?:ltd|inc|llc|co|corp|vol|no|pp)\.$", clean_line, re.IGNORECASE))
+    ):
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class _SpatialHFAnalysis:
+    """Spatial running header/footer candidates and negative-evidence signals."""
+
+    top_cands: set[str]
+    bot_cands: set[str]
+    top_rejected: set[str]
+    bot_rejected: set[str]
+    has_spatial_geometry: bool
+    top_vetoed: bool
+    bot_vetoed: bool
+    top_has_boilerplate: bool
+    bot_has_boilerplate: bool
 
 
 @dataclass(frozen=True)
@@ -456,13 +496,21 @@ def _analyze_spatial_hf_candidates(
     vision_lines: Sequence[OCRLine],
     *,
     line_rotation_cw: int = 0,
-) -> tuple[set[str], set[str], set[str], set[str], bool, bool, bool]:
-    """Identify spatial top/bottom HF candidates plus negative-evidence signals.
-
-    Returns ``(top_cands, bot_cands, top_rejected, bot_rejected, has_spatial_geometry, top_vetoed, bot_vetoed)``.
-    """
+) -> _SpatialHFAnalysis:
+    """Identify spatial top/bottom HF candidates plus negative-evidence and boilerplate signals."""
+    empty = _SpatialHFAnalysis(
+        top_cands=set(),
+        bot_cands=set(),
+        top_rejected=set(),
+        bot_rejected=set(),
+        has_spatial_geometry=False,
+        top_vetoed=False,
+        bot_vetoed=False,
+        top_has_boilerplate=False,
+        bot_has_boilerplate=False,
+    )
     if not vision_lines:
-        return set(), set(), set(), set(), False, False, False
+        return empty
     rot = int(line_rotation_cw) % 360
     oriented: list[OCRLine] = []
     for ln in vision_lines:
@@ -475,7 +523,7 @@ def _analyze_spatial_hf_candidates(
         rx0, ry0, rx1, ry1 = rotate_box_normalized((float(b.x0), float(b.y0), float(b.x1), float(b.y1)), rot)
         oriented.append(OCRLine(text=txt, box=OCRBox(rx0, ry0, rx1, ry1), confidence=float(getattr(ln, "confidence", 1.0))))
     if len(oriented) < 5:
-        return set(), set(), set(), set(), False, False, False
+        return empty
 
     heights = [max(0.004, ln.box.y1 - ln.box.y0) for ln in oriented]
     med_h = float(np.median(np.asarray(heights, dtype=np.float32)))
@@ -497,10 +545,12 @@ def _analyze_spatial_hf_candidates(
                 continue
         bands.append([ln])
     if len(bands) < 3:
-        return set(), set(), set(), set(), False, False, False
+        return empty
 
     for band in bands:
         band.sort(key=lambda ln: ln.box.x0)
+
+    band_joined = [" ".join(ln.text for ln in band).strip() for band in bands]
 
     def _band_bounds(band: Sequence[OCRLine]) -> tuple[float, float]:
         return min(ln.box.y0 for ln in band), max(ln.box.y1 for ln in band)
@@ -564,46 +614,61 @@ def _analyze_spatial_hf_candidates(
             return True
         return False
 
-    def _band_has_separated_edge_block(bi: int, *, is_top: bool) -> bool:
-        by0, by1 = _band_bounds(bands[bi])
-        if is_top:
-            nxt_y0, _ = _band_bounds(bands[bi + 1])
-            if max(0.0, nxt_y0 - by1) >= min_edge_gap:
-                return True
-            if bi == 0 and len(bands) >= 3:
-                nxt_joined = " ".join(ln.text for ln in bands[1]).strip()
-                _, b1_y1 = _band_bounds(bands[1])
-                b2_y0, _ = _band_bounds(bands[2])
-                if max(0.0, b2_y0 - b1_y1) >= min_edge_gap and (
-                    _is_hf_boilerplate_line(nxt_joined) or _is_standalone_page_number_line(nxt_joined)
-                ):
-                    return True
-            return False
-        _, prv_y1 = _band_bounds(bands[bi - 1])
-        if max(0.0, by0 - prv_y1) >= min_edge_gap:
-            return True
-        if bi == len(bands) - 1 and len(bands) >= 3:
-            prv_joined = " ".join(ln.text for ln in bands[-2]).strip()
-            bm2_y0, _ = _band_bounds(bands[-2])
-            _, bm3_y1 = _band_bounds(bands[-3])
-            if max(0.0, bm2_y0 - bm3_y1) >= min_edge_gap and (
-                _is_hf_boilerplate_line(prv_joined)
-                or _is_standalone_page_number_line(prv_joined)
-                or _is_bottom_furniture_line(prv_joined)
-            ):
-                return True
-        return False
-
-    def _band_is_hf(bi: int, *, is_top: bool) -> bool:
-        band = bands[bi]
-        adj = bands[bi + 1] if is_top else bands[bi - 1]
-        by0, by1 = _band_bounds(band)
-        ay0, ay1 = _band_bounds(adj)
-        gap_to_body = max(0.0, ay0 - by1) if is_top else max(0.0, by0 - ay1)
-        joined = " ".join(ln.text for ln in band).strip()
+    def _band_is_direct_hf_member(idx: int, *, is_top: bool) -> bool:
+        joined = band_joined[idx]
         if not joined or len(joined) > 280:
             return False
-        separated = _band_has_separated_edge_block(bi, is_top=is_top)
+        return (
+            _is_hf_boilerplate_line(joined)
+            or _is_standalone_page_number_line(joined)
+            or ((not is_top) and _is_bottom_furniture_line(joined))
+            or _band_is_split_page_num_hf(bands[idx])
+        )
+
+    def _band_gap(idx_a: int, idx_b: int) -> float:
+        lo, hi = (idx_a, idx_b) if idx_a < idx_b else (idx_b, idx_a)
+        _, lo_y1 = _band_bounds(bands[lo])
+        hi_y0, _ = _band_bounds(bands[hi])
+        return max(0.0, hi_y0 - lo_y1)
+
+    def _band_has_separated_edge_block(bi: int, *, is_top: bool, block_has_boilerplate: bool = False) -> bool:
+        """Walk inward up to 4 contiguous HF-like bands from ``bi`` and verify margin gap ``>= min_edge_gap``."""
+        step = 1 if is_top else -1
+        cur = bi
+        seen_boil = block_has_boilerplate or _is_hf_boilerplate_line(band_joined[bi])
+        for _ in range(4):
+            nxt = cur + step
+            if nxt < 0 or nxt >= len(bands):
+                return False
+            if _band_gap(cur, nxt) >= min_edge_gap:
+                return True
+            nxt_joined = band_joined[nxt]
+            if _band_is_direct_hf_member(nxt, is_top=is_top):
+                if _is_hf_boilerplate_line(nxt_joined):
+                    seen_boil = True
+                cur = nxt
+                continue
+            if _is_publisher_companion_line(nxt_joined):
+                nxt2 = nxt + step
+                ahead_boil = (
+                    0 <= nxt2 < len(bands)
+                    and _band_gap(nxt, nxt2) < min_edge_gap
+                    and _is_hf_boilerplate_line(band_joined[nxt2])
+                )
+                if seen_boil or ahead_boil:
+                    cur = nxt
+                    continue
+            return False
+        return False
+
+    def _band_is_hf(bi: int, *, is_top: bool, edge_has_boilerplate: bool = False) -> bool:
+        band = bands[bi]
+        adj = bands[bi + 1] if is_top else bands[bi - 1]
+        gap_to_body = _band_gap(bi, bi + 1 if is_top else bi - 1)
+        joined = band_joined[bi]
+        if not joined or len(joined) > 280:
+            return False
+        separated = _band_has_separated_edge_block(bi, is_top=is_top, block_has_boilerplate=edge_has_boilerplate)
         if (_is_hf_boilerplate_line(joined) or _is_standalone_page_number_line(joined)) and separated:
             return True
         if (not is_top) and _is_bottom_furniture_line(joined) and separated:
@@ -617,65 +682,137 @@ def _analyze_spatial_hf_candidates(
             and _is_text_paired_header_line(joined)
         ):
             return True
+        if _is_publisher_companion_line(joined) and separated:
+            # Allow a short publisher/imprint companion ONLY when tightly stacked with an explicit
+            # copyright/ISSN/ISBN/license band on the same edge.
+            step = 1 if is_top else -1
+            prev_i = bi - step
+            next_i = bi + step
+            tight_prev_boil = (
+                edge_has_boilerplate
+                and 0 <= prev_i < len(bands)
+                and _band_gap(bi, prev_i) < min_edge_gap
+            )
+            tight_next_boil = (
+                0 <= next_i < len(bands)
+                and _band_gap(bi, next_i) < min_edge_gap
+                and _is_hf_boilerplate_line(band_joined[next_i])
+            )
+            if tight_prev_boil or tight_next_boil:
+                return True
         return False
 
     top_cands: set[str] = set()
     bot_cands: set[str] = set()
+    top_has_boilerplate = False
+    bot_has_boilerplate = False
 
     if is_short_page:
         # Short chapter-end pages (span_y < 0.20, e.g. 2f6acb03_page_8 with span_y=0.108):
-        # strictly require a 2-span non-display split page-number header/footer (single-token
-        # non-year page number) separated by >= 1.5 * med_h from a non-split adjacent band so
-        # short text blocks, dated memos, display titles, and 2-column tables stay untouched.
-        _, top_y1 = _band_bounds(bands[0])
-        nxt_y0, _ = _band_bounds(bands[1])
-        if (
-            max(0.0, nxt_y0 - top_y1) >= 1.5 * med_h
-            and _band_is_split_page_num_hf(bands[0], strict_short=True)
+        # require >= 1.5 * med_h margin gap above/below a non-split adjacent band, accepting
+        # either a strict 2-span split page-number header/footer OR a single-span non-display
+        # explicit boilerplate / standalone page-number / bottom-furniture line.
+        top_gap = _band_gap(0, 1)
+        top_max_h_ok = max(max(0.004, ln.box.y1 - ln.box.y0) for ln in bands[0]) < 1.35 * med_h
+        top_joined = band_joined[0]
+        top_ok = (
+            top_gap >= 1.5 * med_h
             and not _band_is_horizontally_split(bands[1])
-        ):
+            and (
+                _band_is_split_page_num_hf(bands[0], strict_short=True)
+                or (
+                    not _band_is_horizontally_split(bands[0])
+                    and top_max_h_ok
+                    and (_is_hf_boilerplate_line(top_joined) or _is_standalone_page_number_line(top_joined))
+                )
+            )
+        )
+        if top_ok:
             top_cands.update(_band_norms(bands[0]))
+            top_has_boilerplate = _is_hf_boilerplate_line(top_joined)
 
-        bot_y0, _ = _band_bounds(bands[-1])
-        _, prv_y1 = _band_bounds(bands[-2])
-        if (
-            max(0.0, bot_y0 - prv_y1) >= 1.5 * med_h
-            and _band_is_split_page_num_hf(bands[-1], strict_short=True)
+        bot_gap = _band_gap(len(bands) - 2, len(bands) - 1)
+        bot_max_h_ok = max(max(0.004, ln.box.y1 - ln.box.y0) for ln in bands[-1]) < 1.35 * med_h
+        bot_joined = band_joined[-1]
+        bot_ok = (
+            bot_gap >= 1.5 * med_h
             and not _band_is_horizontally_split(bands[-2])
-        ):
+            and (
+                _band_is_split_page_num_hf(bands[-1], strict_short=True)
+                or (
+                    not _band_is_horizontally_split(bands[-1])
+                    and bot_max_h_ok
+                    and (
+                        _is_hf_boilerplate_line(bot_joined)
+                        or _is_standalone_page_number_line(bot_joined)
+                        or _is_bottom_furniture_line(bot_joined)
+                    )
+                )
+            )
+        )
+        if bot_ok:
             bot_cands.update(_band_norms(bands[-1]))
+            bot_has_boilerplate = _is_hf_boilerplate_line(bot_joined)
 
-        top_rejected = set() if top_cands else _band_norms(bands[0])
-        bot_rejected = set() if bot_cands else _band_norms(bands[-1])
-        return top_cands, bot_cands, top_rejected, bot_rejected, True, not bool(top_cands), not bool(bot_cands)
+        top_rejected = _band_norms(bands[1]) if top_ok else _band_norms(bands[0])
+        bot_rejected = _band_norms(bands[-2]) if bot_ok else _band_norms(bands[-1])
+        return _SpatialHFAnalysis(
+            top_cands=top_cands,
+            bot_cands=bot_cands,
+            top_rejected=top_rejected,
+            bot_rejected=bot_rejected,
+            has_spatial_geometry=True,
+            top_vetoed=not top_ok,
+            bot_vetoed=not bot_ok,
+            top_has_boilerplate=top_has_boilerplate,
+            bot_has_boilerplate=bot_has_boilerplate,
+        )
 
     top_limit_y = min_y + 0.22 * span_y
-    for bi in range(min(2, len(bands) - 1)):
+    top_body_bi = 0
+    for bi in range(min(4, len(bands) - 1)):
         _, by1 = _band_bounds(bands[bi])
         if by1 > top_limit_y:
             break
-        if _band_is_hf(bi, is_top=True):
+        if _band_is_hf(bi, is_top=True, edge_has_boilerplate=top_has_boilerplate):
             top_cands.update(_band_norms(bands[bi]))
-        elif bi == 0:
+            if _is_hf_boilerplate_line(band_joined[bi]):
+                top_has_boilerplate = True
+            top_body_bi = bi + 1
+        else:
             break
 
     bot_limit_y = max_y - 0.22 * span_y
-    for bi in range(len(bands) - 1, max(0, len(bands) - 4), -1):
+    bot_body_bi = len(bands) - 1
+    for bi in range(len(bands) - 1, max(0, len(bands) - 5), -1):
         by0, _ = _band_bounds(bands[bi])
         if by0 < bot_limit_y:
             break
-        if _band_is_hf(bi, is_top=False):
+        if _band_is_hf(bi, is_top=False, edge_has_boilerplate=bot_has_boilerplate):
             bot_cands.update(_band_norms(bands[bi]))
-        elif bi == len(bands) - 1:
+            if _is_hf_boilerplate_line(band_joined[bi]):
+                bot_has_boilerplate = True
+            bot_body_bi = bi - 1
+        else:
             break
 
-    top_gap0 = max(0.0, _band_bounds(bands[1])[0] - _band_bounds(bands[0])[1])
-    bot_gap0 = max(0.0, _band_bounds(bands[-1])[0] - _band_bounds(bands[-2])[1])
-    top_rejected = set() if top_cands else _band_norms(bands[0])
-    bot_rejected = set() if bot_cands else _band_norms(bands[-1])
+    top_gap0 = _band_gap(0, 1)
+    bot_gap0 = _band_gap(len(bands) - 2, len(bands) - 1)
+    top_rejected = _band_norms(bands[top_body_bi]) if 0 <= top_body_bi < len(bands) else set()
+    bot_rejected = _band_norms(bands[bot_body_bi]) if 0 <= bot_body_bi < len(bands) else set()
     top_vetoed = (not top_cands) and (top_gap0 < min_edge_gap or _band_is_horizontally_split(bands[1]))
     bot_vetoed = (not bot_cands) and (bot_gap0 < min_edge_gap or _band_is_horizontally_split(bands[-2]))
-    return top_cands, bot_cands, top_rejected, bot_rejected, True, top_vetoed, bot_vetoed
+    return _SpatialHFAnalysis(
+        top_cands=top_cands,
+        bot_cands=bot_cands,
+        top_rejected=top_rejected,
+        bot_rejected=bot_rejected,
+        has_spatial_geometry=True,
+        top_vetoed=top_vetoed,
+        bot_vetoed=bot_vetoed,
+        top_has_boilerplate=top_has_boilerplate,
+        bot_has_boilerplate=bot_has_boilerplate,
+    )
 
 
 def _extract_spatial_hf_candidates(
@@ -684,11 +821,11 @@ def _extract_spatial_hf_candidates(
     line_rotation_cw: int = 0,
 ) -> tuple[set[str], set[str]]:
     """Identify normalized top running-header and bottom running-footer texts from spatial page bands."""
-    top_cands, bot_cands, _, _, _, _, _ = _analyze_spatial_hf_candidates(
+    sp = _analyze_spatial_hf_candidates(
         vision_lines,
         line_rotation_cw=line_rotation_cw,
     )
-    return top_cands, bot_cands
+    return sp.top_cands, sp.bot_cands
 
 
 def _matches_spatial_candidate(line_norm: str, candidates: set[str]) -> bool:
@@ -776,21 +913,24 @@ def strip_running_headers_footers(
         return markdown_text
 
     if vision_lines:
-        (
-            top_spatial,
-            bot_spatial,
-            top_rejected,
-            bot_rejected,
-            has_spatial_geometry,
-            top_vetoed,
-            bot_vetoed,
-        ) = _analyze_spatial_hf_candidates(vision_lines, line_rotation_cw=line_rotation_cw)
+        sp = _analyze_spatial_hf_candidates(vision_lines, line_rotation_cw=line_rotation_cw)
+        top_spatial = sp.top_cands
+        bot_spatial = sp.bot_cands
+        top_rejected = sp.top_rejected
+        bot_rejected = sp.bot_rejected
+        has_spatial_geometry = sp.has_spatial_geometry
+        top_vetoed = sp.top_vetoed
+        bot_vetoed = sp.bot_vetoed
+        top_has_boilerplate = sp.top_has_boilerplate
+        bot_has_boilerplate = sp.bot_has_boilerplate
     else:
         top_spatial, bot_spatial = set(), set()
         top_rejected, bot_rejected = set(), set()
         has_spatial_geometry = False
         top_vetoed = False
         bot_vetoed = False
+        top_has_boilerplate = False
+        bot_has_boilerplate = False
 
     drop_mask = [False] * n
 
@@ -825,7 +965,7 @@ def strip_running_headers_footers(
             and not _matches_spatial_candidate(norm, top_rejected)
             and (
                 _matches_spatial_candidate(norm, bot_spatial)
-                or (bool(bot_spatial) and _is_hf_boilerplate_line(clean))
+                or (bot_has_boilerplate and _is_hf_boilerplate_line(clean))
             )
         ):
             is_hit = True
@@ -863,7 +1003,7 @@ def strip_running_headers_footers(
             and not _matches_spatial_candidate(norm, bot_rejected)
             and (
                 (not is_ref_entry and _matches_spatial_candidate(norm, top_spatial))
-                or (bool(top_spatial) and _is_hf_boilerplate_line(clean))
+                or (top_has_boilerplate and _is_hf_boilerplate_line(clean))
             )
         ):
             is_hit = True
