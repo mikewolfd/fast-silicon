@@ -453,11 +453,23 @@ def apply_profile(
         raise  # pragma: no cover
 
     merged: dict[str, Any] = dict(PROFILE_PRESETS[prof])
+    explicit_wc = overrides.get("workload_class") if overrides else None
     if overrides:
         for key, value in overrides.items():
             if value is None and key in merged:
                 continue
             merged[key] = value
+    # fs-p3jc: When caller explicitly relaxes --profile bench to --quiesce soft|none without
+    # pinning --class exclusive_bench, relax workload_class to gpu_decode so scheduler/agent
+    # honor soft quiescence instead of enforcing strict_external_contenders (parity with tune).
+    if (
+        prof == Profile.BENCH
+        and explicit_wc is None
+        and merged.get("workload_class") == WorkloadClass.EXCLUSIVE_BENCH
+    ):
+        q_val = _coerce_enum_soft(QuiesceMode, merged.get("quiesce"))
+        if q_val in (QuiesceMode.SOFT, QuiesceMode.NONE):
+            merged["workload_class"] = WorkloadClass.GPU_DECODE
     return merged
 
 

@@ -3620,6 +3620,48 @@ def test_nodes_set_ide_helper_block_cpu_pct_fs_rjg3(
     assert payload["config"]["ide_helper_block_cpu_pct"] == 45.0
 
 
+def test_cli_bench_quiesce_soft_and_env_help_documentation_fs_p3jc(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-p3jc: CLI forwards --profile bench --quiesce soft as gpu_decode, forwards --env, and documents env propagation."""
+    from fast_worker import cli
+    from fast_worker.models import QuiesceMode, WorkloadClass
+
+    fake = FakeCoordinatorClient()
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    rc = cli.main(
+        [
+            "submit",
+            "--profile",
+            "bench",
+            "--quiesce",
+            "soft",
+            "-e",
+            "PYTHONPATH=packages/fast-shared/src:packages/fast-worker/src",
+            "--",
+            "python",
+            "probe.py",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert len(fake.jobs) == 1
+    submitted_spec = next(iter(fake.jobs.values())).spec
+    assert submitted_spec.workload_class == WorkloadClass.GPU_DECODE
+    assert submitted_spec.quiesce == QuiesceMode.SOFT
+    assert submitted_spec.env == {"PYTHONPATH": "packages/fast-shared/src:packages/fast-worker/src"}
+
+    # Verify CLI --help clearly documents daemon env propagation and --profile bench --quiesce soft.
+    assert cli.main(["run", "--help"]) == 0
+    help_text = capsys.readouterr().out
+    assert "PYTHONPATH" in help_text
+    assert "/usr/bin/env" in help_text
+    assert "gpu_decode" in help_text
+
+
+
 
 
 
