@@ -1298,6 +1298,31 @@ def _effective_rollback_cap(matcher: Any, requested_cap: int) -> int:
     return cap
 
 
+def supports_zero_clone_rollback(matcher: Any, required_depth: int = 1) -> bool:
+    """Return True iff `matcher` supports zero-clone `try_consume_tokens` + `rollback` up to `required_depth`."""
+    if matcher is None:
+        return False
+    if not (
+        callable(getattr(matcher, "try_consume_tokens", None))
+        and callable(getattr(matcher, "rollback", None))
+    ):
+        return False
+    req = max(0, int(required_depth))
+    if req == 0:
+        return True
+    return _effective_rollback_cap(matcher, req) >= req
+
+
+def rollback_matcher_exact(matcher: Any, count: int) -> None:
+    """Roll back `count` consumed tokens on `matcher`, failing closed on explicit `False`."""
+    n = int(count)
+    if n <= 0:
+        return
+    res = matcher.rollback(n)
+    if res is False:
+        raise RuntimeError(f"Grammar matcher rollback({n}) returned False.")
+
+
 def _incomplete_utf8_tail_len(raw: bytes) -> int:
     """Return byte length (`> 0`) of a trailing incomplete/invalid UTF-8 sequence, or `0` if complete/ASCII."""
     n = len(raw)
@@ -2439,8 +2464,10 @@ __all__ = [
     "get_whitespace_profile",
     "is_repeat_loop_abort",
     "normalize_json_schema",
+    "rollback_matcher_exact",
     "safe_argmax_1d",
     "sample_unconstrained",
+    "supports_zero_clone_rollback",
     "take_ff_prefix",
     "try_sample_topk_row",
     "validate_json_against_schema",

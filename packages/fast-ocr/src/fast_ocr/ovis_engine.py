@@ -26,11 +26,14 @@ from fast_shared.grammar import (
     ZeroCloneGaaDSpeculativeVerifier,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
+    _effective_rollback_cap,
     _token_tail_repeat_4gram_rate,
     detect_catastrophic_token_loop,
     normalize_json_schema,
+    rollback_matcher_exact,
     safe_argmax_1d,
     sample_unconstrained,
+    supports_zero_clone_rollback,
     take_ff_prefix,
 )
 try:
@@ -2722,12 +2725,23 @@ class FastOvisOCREngine:
                         stop_ids=stop_ids,
                         old_to_new=self._old_to_new,
                     )
+                if drafts and json_matcher is not None and not supports_zero_clone_rollback(json_matcher, len(drafts)) and not hasattr(json_matcher, "deep_copy"):
+                    drafts = drafts[: _effective_rollback_cap(json_matcher, len(drafts))]
                 if drafts:
                     last_tok = pending_tokens[0]
                     drafted_tokens += len(drafts)
                     verify_passes += 1
                     spec_gram = table_gram.clone() if table_gram is not None else None
-                    spec_json_matcher = json_matcher.deep_copy() if json_matcher is not None else None
+                    use_zc_json = (
+                        json_matcher is not None
+                        and supports_zero_clone_rollback(json_matcher, len(drafts))
+                    )
+                    spec_json_matcher = (
+                        json_matcher
+                        if use_zc_json
+                        else (json_matcher.deep_copy() if json_matcher is not None else None)
+                    )
+                    spec_json_consumed = 0
                     spec_json_stopped_early = False
                     json_stop_sentinel: int = (
                         int(json_gram.eos_token_id)
@@ -2741,7 +2755,7 @@ class FastOvisOCREngine:
                         stats: tuple[float, float, float] | None,
                         lazy_fn: Callable[[], np.ndarray],
                     ) -> int:
-                        nonlocal spec_json_stopped_early
+                        nonlocal spec_json_stopped_early, spec_json_consumed
                         if spec_json_matcher is not None and spec_json_matcher.is_stopped():
                             spec_json_stopped_early = True
                             return json_stop_sentinel
@@ -2763,24 +2777,29 @@ class FastOvisOCREngine:
                                     raise RuntimeError(
                                         f"Speculative JSON matcher failed to consume verified token {tok}"
                                     )
+                                spec_json_consumed += 1
                         return tok
 
-                    emitted, _acc_h, n_matched = verify_draft_sequence_b1(
-                        self.lm,
-                        cache,
-                        last_tok,
-                        drafts,
-                        pick_token_gpu_fn=_pick_spec_gpu,
-                        need_conf=need_conf,
-                        vocab_limit=vocab_limit,
-                        stop_token_ids=stop_ids,
-                        rope_offset_delta=rope_delta,
-                        slice_fallback_margin=(_SCRIPT_HEAD_FALLBACK_MARGIN if page_slice_active else None),
-                        slice_leading_k=script_head_k,
-                        slice_byte_fallback_ids=(byte_fb_ids if page_slice_active else None),
-                        on_slice_fallback=_on_slice_fallback,
-                        on_slice_tail_hit=_on_slice_tail_hit,
-                    )
+                    try:
+                        emitted, _acc_h, n_matched = verify_draft_sequence_b1(
+                            self.lm,
+                            cache,
+                            last_tok,
+                            drafts,
+                            pick_token_gpu_fn=_pick_spec_gpu,
+                            need_conf=need_conf,
+                            vocab_limit=vocab_limit,
+                            stop_token_ids=stop_ids,
+                            rope_offset_delta=rope_delta,
+                            slice_fallback_margin=(_SCRIPT_HEAD_FALLBACK_MARGIN if page_slice_active else None),
+                            slice_leading_k=script_head_k,
+                            slice_byte_fallback_ids=(byte_fb_ids if page_slice_active else None),
+                            on_slice_fallback=_on_slice_fallback,
+                            on_slice_tail_hit=_on_slice_tail_hit,
+                        )
+                    finally:
+                        if use_zc_json and spec_json_consumed > 0 and json_matcher is not None:
+                            rollback_matcher_exact(json_matcher, spec_json_consumed)
                     accepted_draft_tokens += int(n_matched)
                     next_pending: list[int] = []
                     for idx_e, etok in enumerate(emitted):

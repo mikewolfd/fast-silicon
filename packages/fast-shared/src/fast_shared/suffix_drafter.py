@@ -9,7 +9,8 @@ Clean-room synthesis for B=1 dense speculative verification (ticket `fs-da1y`):
   - Empirical frequency-weighted greedy tree builder emitting coherent observed continuations
     (0 chimeras) in topological order `(tokens, parent_ids, depths, causal_mask)` for
     `T_tree in {6, 8, 12}` (or any `budget >= 1`).
-  - Grammar-safe node pruning via `LLMatcher.deep_copy()` without violating `compute_ff_tokens()`
+  - Grammar-safe node pruning via zero-clone `try_consume_tokens`/`rollback` (with automatic
+    `LLMatcher.deep_copy()` fallback for minimal mocks) without violating `compute_ff_tokens()`
     boundaries, supporting both integrated grammar-guided expansion and standalone tree pruning.
   - Adaptive confidence gate with online acceptance-rate hysteresis falling back cleanly to
     linear / `K=0` (`T_tree=1`) on non-repetitive cold prose.
@@ -24,6 +25,8 @@ import heapq
 from typing import AbstractSet, Any
 
 import numpy as np
+
+from .grammar import _effective_rollback_cap, rollback_matcher_exact, supports_zero_clone_rollback
 
 _SENTINEL: int = -1
 _DEFAULT_MAX_BYTES: int = 4 * 1024 * 1024  # 4 MiB hard cap
@@ -174,7 +177,7 @@ def prune_tree_with_grammar(
     old_to_new: np.ndarray | None = None,
     strict_ff_boundary: bool = False,
 ) -> DraftTree:
-    """Prune `tree` via `LLMatcher.deep_copy()` so every root-to-node branch is grammar-valid.
+    """Prune `tree` via zero-clone `rollback` (or `deep_copy()` fallback) so every branch is grammar-valid.
 
     Assumes `matcher` has ALREADY consumed `tree.tokens[0]` (the root token), matching
     `fast_gemma4.speculative` and `fast_shared.pld_drafter.filter_drafts_with_grammar`.
@@ -217,11 +220,72 @@ def prune_tree_with_grammar(
     if matcher.is_stopped() or not _matcher_has_any_pruned_token(matcher, json_gram, new_to_old):
         return _singleton_tree(root_tok, match_len=tree.match_len, hit_count=tree.hit_count)
 
+    max_d = tree.max_depth
+    if supports_zero_clone_rollback(matcher, max_d):
+        children = tree.children_map()
+        survived: set[int] = {0}
+        stack: list[tuple[int, int]] = [(0, 0)]
+        consumed_depth = 0
+        try:
+            while stack:
+                u, pos = stack[-1]
+                ch = children[u]
+                if pos >= len(ch):
+                    stack.pop()
+                    if u != 0:
+                        rollback_matcher_exact(matcher, 1)
+                        consumed_depth -= 1
+                    continue
+                stack[-1] = (u, pos + 1)
+                j = ch[pos]
+                dt = int(tree.tokens[j])
+                if not _token_in_bounds(dt, stop_token_ids, vocab_size, old_to_new):
+                    continue
+                if int(matcher.try_consume_tokens([dt])) != 1:
+                    continue
+                consumed_depth += 1
+                stopped = bool(matcher.is_stopped())
+                ff = [] if stopped else [int(t) for t in matcher.compute_ff_tokens() if int(t) not in stop_token_ids]
+                has_pruned = (
+                    (not stopped)
+                    and (not ff)
+                    and _matcher_has_any_pruned_token(matcher, json_gram, new_to_old)
+                )
+                is_terminal = stopped or bool(ff) or (not has_pruned)
+                if strict_ff_boundary and is_terminal:
+                    rollback_matcher_exact(matcher, 1)
+                    consumed_depth -= 1
+                    continue
+                survived.add(j)
+                if is_terminal or not children[j]:
+                    rollback_matcher_exact(matcher, 1)
+                    consumed_depth -= 1
+                else:
+                    stack.append((j, 0))
+        finally:
+            if consumed_depth > 0:
+                rollback_matcher_exact(matcher, consumed_depth)
+
+        kept_toks = [root_tok]
+        kept_parents = [-1]
+        kept_depths = [0]
+        old_to_kept = {0: 0}
+        for j in range(1, tree.size):
+            if j not in survived:
+                continue
+            p_new = old_to_kept[int(tree.parent_ids[j])]
+            new_idx = len(kept_toks)
+            old_to_kept[j] = new_idx
+            kept_toks.append(int(tree.tokens[j]))
+            kept_parents.append(p_new)
+            kept_depths.append(kept_depths[p_new] + 1)
+        return _rebuild_tree(tree, kept_toks, kept_parents, kept_depths)
+
     kept_toks = [root_tok]
     kept_parents = [-1]
     kept_depths = [0]
     old_to_kept = {0: 0}
-    # Map kept node index -> matcher state AFTER consuming that node, or None if terminal leaf.
+    # Legacy fallback for minimal mocks lacking `try_consume_tokens`/`rollback` or exceeding rollback cap.
     sim_states: dict[int, Any] = {0: matcher.deep_copy()}
     # Count remaining children in original tree so we can move (skip final deep_copy) on last child.
     rem_children = [0] * tree.size
@@ -859,15 +923,26 @@ class SessionSuffixTree:
             return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
 
         # Check grammar root precondition before spending time expanding the trie.
+        max_depth = eff_budget - 1
+        use_zc_matcher = False
         root_sim: Any = None
         if matcher is not None:
             if matcher.is_stopped() or not _matcher_has_any_pruned_token(matcher, json_gram, new_to_old):
                 self._k0_fallbacks += 1
                 return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
-            root_sim = matcher.deep_copy()
+            use_zc_matcher = supports_zero_clone_rollback(matcher, max_depth)
+            if not use_zc_matcher and not hasattr(matcher, "deep_copy"):
+                rb_cap = _effective_rollback_cap(matcher, max_depth)
+                if rb_cap <= 0 or not supports_zero_clone_rollback(matcher, rb_cap):
+                    self._k0_fallbacks += 1
+                    return _singleton_tree(root_tok, match_len=max_mlen, hit_count=len(weighted_hits))
+                max_depth = rb_cap
+                eff_budget = min(eff_budget, max_depth + 1)
+                use_zc_matcher = True
+            if not use_zc_matcher:
+                root_sim = matcher.deep_copy()
 
         # Build compact local continuation trie (only coherent empirically observed paths!).
-        max_depth = eff_budget - 1
         # Flat arrays for local trie nodes:
         #   trie_tok[nid], trie_w[nid], trie_children[nid]: dict[tok -> child_nid]
         trie_tok: list[int] = [root_tok]
@@ -902,50 +977,100 @@ class SessionSuffixTree:
         gamma_pow = [gamma**d for d in range(max_depth + 2)]
 
         if linear_only:
-            cur_trie = 0
-            cur_out = 0
-            while len(out_tokens) < eff_budget:
-                ch_map = trie_children[cur_trie]
-                if not ch_map:
-                    break
-                # Pick highest-weight valid child.
-                best_child = -1
-                best_w = -1.0
-                best_sim = None
-                best_terminal = False
-                for tok, cnid in ch_map.items():
-                    cw = trie_w[cnid]
-                    if cw <= best_w:
-                        continue
-                    if not _token_in_bounds(tok, stop_token_ids, vocab_size, old_to_new):
-                        continue
-                    if matcher is not None:
-                        p_sim = sim_by_out[cur_out]
-                        if p_sim is None or not p_sim.validate_tokens([tok]):
+            if use_zc_matcher and matcher is not None:
+                cur_trie = 0
+                consumed_depth = 0
+                try:
+                    while len(out_tokens) < eff_budget:
+                        ch_map = trie_children[cur_trie]
+                        if not ch_map:
+                            break
+                        # Timsort is stable: preserves exact insertion-order tie-breaking of `cw > best_w`.
+                        ordered_ch = sorted(ch_map.items(), key=lambda kv: -trie_w[kv[1]])
+                        best_child = -1
+                        best_terminal = False
+                        for tok, cnid in ordered_ch:
+                            if not _token_in_bounds(tok, stop_token_ids, vocab_size, old_to_new):
+                                continue
+                            if int(matcher.try_consume_tokens([tok])) != 1:
+                                continue
+                            consumed_depth += 1
+                            stopped = bool(matcher.is_stopped())
+                            ff = (
+                                []
+                                if stopped
+                                else [int(t) for t in matcher.compute_ff_tokens() if int(t) not in stop_token_ids]
+                            )
+                            has_p = (
+                                (not stopped)
+                                and (not ff)
+                                and _matcher_has_any_pruned_token(matcher, json_gram, new_to_old)
+                            )
+                            term = stopped or bool(ff) or (not has_p)
+                            if strict_ff_boundary and term:
+                                rollback_matcher_exact(matcher, 1)
+                                consumed_depth -= 1
+                                continue
+                            best_child = cnid
+                            best_terminal = term
+                            break
+                        if best_child < 0:
+                            break
+                        cur_out = len(out_tokens)
+                        out_tokens.append(trie_tok[best_child])
+                        out_parents.append(cur_out - 1)
+                        out_depths.append(out_depths[-1] + 1)
+                        if best_terminal:
+                            break
+                        cur_trie = best_child
+                finally:
+                    if consumed_depth > 0:
+                        rollback_matcher_exact(matcher, consumed_depth)
+            else:
+                cur_trie = 0
+                cur_out = 0
+                while len(out_tokens) < eff_budget:
+                    ch_map = trie_children[cur_trie]
+                    if not ch_map:
+                        break
+                    # Pick highest-weight valid child.
+                    best_child = -1
+                    best_w = -1.0
+                    best_sim = None
+                    best_terminal = False
+                    for tok, cnid in ch_map.items():
+                        cw = trie_w[cnid]
+                        if cw <= best_w:
                             continue
-                        c_sim = p_sim.deep_copy()
-                        if not c_sim.consume_token(tok):
+                        if not _token_in_bounds(tok, stop_token_ids, vocab_size, old_to_new):
                             continue
-                        stopped = bool(c_sim.is_stopped())
-                        ff = [] if stopped else [int(t) for t in c_sim.compute_ff_tokens() if int(t) not in stop_token_ids]
-                        has_p = (not stopped) and (not ff) and _matcher_has_any_pruned_token(c_sim, json_gram, new_to_old)
-                        term = stopped or bool(ff) or (not has_p)
-                        if strict_ff_boundary and term:
-                            continue
-                        best_sim = None if term else c_sim
-                        best_terminal = term
-                    best_w = cw
-                    best_child = cnid
-                if best_child < 0:
-                    break
-                cur_out = len(out_tokens)
-                out_tokens.append(trie_tok[best_child])
-                out_parents.append(cur_out - 1)
-                out_depths.append(out_depths[-1] + 1)
-                sim_by_out.append(best_sim)
-                if best_terminal:
-                    break
-                cur_trie = best_child
+                        if matcher is not None:
+                            p_sim = sim_by_out[cur_out]
+                            if p_sim is None or not p_sim.validate_tokens([tok]):
+                                continue
+                            c_sim = p_sim.deep_copy()
+                            if not c_sim.consume_token(tok):
+                                continue
+                            stopped = bool(c_sim.is_stopped())
+                            ff = [] if stopped else [int(t) for t in c_sim.compute_ff_tokens() if int(t) not in stop_token_ids]
+                            has_p = (not stopped) and (not ff) and _matcher_has_any_pruned_token(c_sim, json_gram, new_to_old)
+                            term = stopped or bool(ff) or (not has_p)
+                            if strict_ff_boundary and term:
+                                continue
+                            best_sim = None if term else c_sim
+                            best_terminal = term
+                        best_w = cw
+                        best_child = cnid
+                    if best_child < 0:
+                        break
+                    cur_out = len(out_tokens)
+                    out_tokens.append(trie_tok[best_child])
+                    out_parents.append(cur_out - 1)
+                    out_depths.append(out_depths[-1] + 1)
+                    sim_by_out.append(best_sim)
+                    if best_terminal:
+                        break
+                    cur_trie = best_child
         else:
             # Max-heap entries: (-score, depth, tie_seq, trie_nid, parent_out_id)
             heap: list[tuple[float, int, int, int, int]] = []
@@ -955,45 +1080,116 @@ class SessionSuffixTree:
                 tie_seq += 1
                 heapq.heappush(heap, (-score, 1, tie_seq, cnid, 0))
 
-            while heap and len(out_tokens) < eff_budget:
-                _neg_sc, depth, _ts, cnid, parent_out = heapq.heappop(heap)
-                tok = trie_tok[cnid]
-                if not _token_in_bounds(tok, stop_token_ids, vocab_size, old_to_new):
-                    continue
+            if use_zc_matcher and matcher is not None:
+                out_paths: list[tuple[int, ...]] = [()]
+                out_can_expand: list[bool] = [True]
+                cur_path: list[int] = []
+                try:
+                    while heap and len(out_tokens) < eff_budget:
+                        _neg_sc, depth, _ts, cnid, parent_out = heapq.heappop(heap)
+                        tok = trie_tok[cnid]
+                        if not _token_in_bounds(tok, stop_token_ids, vocab_size, old_to_new):
+                            continue
+                        if not out_can_expand[parent_out]:
+                            continue
 
-                child_sim: Any = None
-                can_expand = True
-                if matcher is not None:
-                    p_sim = sim_by_out[parent_out]
-                    if p_sim is None or not p_sim.validate_tokens([tok]):
-                        continue
-                    c_sim = p_sim.deep_copy()
-                    if not c_sim.consume_token(tok):
-                        continue
-                    stopped = bool(c_sim.is_stopped())
-                    ff = [] if stopped else [int(t) for t in c_sim.compute_ff_tokens() if int(t) not in stop_token_ids]
-                    has_p = (not stopped) and (not ff) and _matcher_has_any_pruned_token(c_sim, json_gram, new_to_old)
-                    is_term = stopped or bool(ff) or (not has_p)
-                    if strict_ff_boundary and is_term:
-                        continue
-                    can_expand = not is_term
-                    child_sim = c_sim if can_expand else None
+                        target_path = out_paths[parent_out]
+                        lca = 0
+                        lim = min(len(cur_path), len(target_path))
+                        while lca < lim and cur_path[lca] == target_path[lca]:
+                            lca += 1
+                        if len(cur_path) > lca:
+                            rollback_matcher_exact(matcher, len(cur_path) - lca)
+                            del cur_path[lca:]
+                        if lca < len(target_path):
+                            need = list(target_path[lca:])
+                            n_ok = int(matcher.try_consume_tokens(need))
+                            cur_path.extend(need[:n_ok])
+                            if n_ok != len(need):
+                                raise RuntimeError(
+                                    f"Zero-clone suffix tree replay failed: consumed {n_ok}/{len(need)} parent tokens."
+                                )
 
-                new_out = len(out_tokens)
-                out_tokens.append(tok)
-                out_parents.append(parent_out)
-                out_depths.append(depth)
-                sim_by_out.append(child_sim)
+                        if int(matcher.try_consume_tokens([tok])) != 1:
+                            continue
+                        cur_path.append(tok)
+                        stopped = bool(matcher.is_stopped())
+                        ff = (
+                            []
+                            if stopped
+                            else [int(t) for t in matcher.compute_ff_tokens() if int(t) not in stop_token_ids]
+                        )
+                        has_p = (
+                            (not stopped)
+                            and (not ff)
+                            and _matcher_has_any_pruned_token(matcher, json_gram, new_to_old)
+                        )
+                        is_term = stopped or bool(ff) or (not has_p)
+                        if strict_ff_boundary and is_term:
+                            rollback_matcher_exact(matcher, 1)
+                            cur_path.pop()
+                            continue
 
-                if can_expand and depth < max_depth:
-                    ch_map = trie_children[cnid]
-                    if ch_map:
-                        nd = depth + 1
-                        gp = gamma_pow[nd]
-                        for _ctok, grand_nid in ch_map.items():
-                            sc = (trie_w[grand_nid] / total_w) * gp
-                            tie_seq += 1
-                            heapq.heappush(heap, (-sc, nd, tie_seq, grand_nid, new_out))
+                        can_expand = not is_term
+                        new_out = len(out_tokens)
+                        out_tokens.append(tok)
+                        out_parents.append(parent_out)
+                        out_depths.append(depth)
+                        out_paths.append(target_path + (tok,))
+                        out_can_expand.append(can_expand)
+
+                        if can_expand and depth < max_depth:
+                            ch_map = trie_children[cnid]
+                            if ch_map:
+                                nd = depth + 1
+                                gp = gamma_pow[nd]
+                                for _ctok, grand_nid in ch_map.items():
+                                    sc = (trie_w[grand_nid] / total_w) * gp
+                                    tie_seq += 1
+                                    heapq.heappush(heap, (-sc, nd, tie_seq, grand_nid, new_out))
+                finally:
+                    if cur_path:
+                        rollback_matcher_exact(matcher, len(cur_path))
+            else:
+                while heap and len(out_tokens) < eff_budget:
+                    _neg_sc, depth, _ts, cnid, parent_out = heapq.heappop(heap)
+                    tok = trie_tok[cnid]
+                    if not _token_in_bounds(tok, stop_token_ids, vocab_size, old_to_new):
+                        continue
+
+                    child_sim: Any = None
+                    can_expand = True
+                    if matcher is not None:
+                        p_sim = sim_by_out[parent_out]
+                        if p_sim is None or not p_sim.validate_tokens([tok]):
+                            continue
+                        c_sim = p_sim.deep_copy()
+                        if not c_sim.consume_token(tok):
+                            continue
+                        stopped = bool(c_sim.is_stopped())
+                        ff = [] if stopped else [int(t) for t in c_sim.compute_ff_tokens() if int(t) not in stop_token_ids]
+                        has_p = (not stopped) and (not ff) and _matcher_has_any_pruned_token(c_sim, json_gram, new_to_old)
+                        is_term = stopped or bool(ff) or (not has_p)
+                        if strict_ff_boundary and is_term:
+                            continue
+                        can_expand = not is_term
+                        child_sim = c_sim if can_expand else None
+
+                    new_out = len(out_tokens)
+                    out_tokens.append(tok)
+                    out_parents.append(parent_out)
+                    out_depths.append(depth)
+                    sim_by_out.append(child_sim)
+
+                    if can_expand and depth < max_depth:
+                        ch_map = trie_children[cnid]
+                        if ch_map:
+                            nd = depth + 1
+                            gp = gamma_pow[nd]
+                            for _ctok, grand_nid in ch_map.items():
+                                sc = (trie_w[grand_nid] / total_w) * gp
+                                tie_seq += 1
+                                heapq.heappush(heap, (-sc, nd, tie_seq, grand_nid, new_out))
 
         if len(out_tokens) <= 1:
             self._k0_fallbacks += 1

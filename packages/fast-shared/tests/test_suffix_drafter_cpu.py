@@ -607,3 +607,263 @@ def test_adaptive_confidence_gate_cold_prose(tokenizer: FastGemma4Tokenizer) -> 
     assert k0_ratio >= 0.85, (
         f"Expected adaptive gate to fall back to K=0 on >=85% of cold prose steps, got {k0_ratio * 100:.1f}%"
     )
+
+
+def test_suffix_drafter_zero_clone_bit_exact_parity_and_exception_safety(
+    tokenizer: FastGemma4Tokenizer,
+) -> None:
+    """Verify zero-clone `rollback` paths in `suffix_drafter.py` match legacy `deep_copy` bit-for-bit with 0 clones."""
+    from fast_shared.grammar import (
+        GrammarHelper,
+        rollback_matcher_exact,
+        supports_zero_clone_rollback,
+    )
+
+    class _ZeroCloneSpyMatcher:
+        """Wraps a real rollback-capable matcher, asserting zero `deep_copy()` calls."""
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.deep_copy_calls = 0
+            self.rollback_calls = 0
+
+        def validate_tokens(self, tokens: Sequence[int]) -> Any:
+            return self._inner.validate_tokens(tokens)
+
+        def try_consume_tokens(self, tokens: Sequence[int]) -> int:
+            return int(self._inner.try_consume_tokens(tokens))
+
+        def consume_token(self, tok_id: int) -> bool:
+            return bool(self._inner.consume_token(tok_id))
+
+        def consume_tokens(self, tokens: Sequence[int]) -> bool:
+            return bool(self._inner.consume_tokens(tokens))
+
+        def rollback(self, count: int) -> Any:
+            self.rollback_calls += 1
+            return self._inner.rollback(count)
+
+        def compute_ff_tokens(self) -> list[int]:
+            return [int(t) for t in self._inner.compute_ff_tokens()]
+
+        def is_stopped(self) -> bool:
+            return bool(self._inner.is_stopped())
+
+        def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+            self._inner.unsafe_compute_mask_ptr(ptr, nbytes)
+
+        def deep_copy(self) -> Any:
+            self.deep_copy_calls += 1
+            return _ZeroCloneSpyMatcher(self._inner.deep_copy())
+
+    class _LegacyCloneOnlyMatcher:
+        """Exposes ONLY `deep_copy` (no `try_consume_tokens`/`rollback`) to exercise the legacy reference path."""
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.deep_copy_calls = 0
+
+        def validate_tokens(self, tokens: Sequence[int]) -> Any:
+            return self._inner.validate_tokens(tokens)
+
+        def consume_token(self, tok_id: int) -> bool:
+            return bool(self._inner.consume_token(tok_id))
+
+        def compute_ff_tokens(self) -> list[int]:
+            return [int(t) for t in self._inner.compute_ff_tokens()]
+
+        def is_stopped(self) -> bool:
+            return bool(self._inner.is_stopped())
+
+        def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+            self._inner.unsafe_compute_mask_ptr(ptr, nbytes)
+
+        def deep_copy(self) -> Any:
+            self.deep_copy_calls += 1
+            return _LegacyCloneOnlyMatcher(self._inner.deep_copy())
+
+    def _snapshot_mask(matcher: Any, vocab_size: int) -> np.ndarray:
+        words = (int(vocab_size) + 31) // 32
+        buf = np.zeros(words, dtype=np.uint32)
+        matcher.unsafe_compute_mask_ptr(int(buf.ctypes.data), int(buf.nbytes))
+        return buf
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "enum": ["approved", "rejected", "pending"]},
+            "code": {"type": "integer"},
+            "note": {"type": "string"},
+        },
+        "required": ["status", "code", "note"],
+        "additionalProperties": False,
+    }
+    gh = GrammarHelper(tokenizer, schema, whitespace_flexible=True)
+    vocab_n = int(tokenizer.vocab_size)
+    stop_ids = frozenset({int(tokenizer.eos_token_id)})
+
+    # Build a session with rich overlapping + invalid + tied-weight branches.
+    sample_valid_1 = '{"status": "approved", "code": 42, "note": "fast_ok"}'
+    sample_valid_2 = '{"status": "rejected", "code": 99, "note": "retry_now"}'
+    sample_valid_3 = '{"status": "pending", "code": 7, "note": "wait"}'
+    sample_invalid = '{"status": "INVALID_ENUM", "code": "BAD_STR", "note": 123}'
+
+    for sample_text in (sample_valid_1, sample_valid_2):
+        target_ids = tokenizer.encode(sample_text)
+        for linear_only in (True, False):
+            for strict_ff in (False, True):
+                drafter_zc = SessionSuffixTree(adaptive_gate=False)
+                drafter_ref = SessionSuffixTree(adaptive_gate=False)
+                for s in (sample_invalid, sample_valid_1, sample_valid_2, sample_valid_3):
+                    s_ids = tokenizer.encode(s)
+                    drafter_zc.add_session_tokens(s_ids)
+                    drafter_ref.add_session_tokens(s_ids)
+
+                m_zc = _ZeroCloneSpyMatcher(gh.new_matcher())
+                m_ref = _LegacyCloneOnlyMatcher(gh.new_matcher())
+                assert supports_zero_clone_rollback(m_zc, 16) is True
+                assert supports_zero_clone_rollback(m_ref, 1) is False
+
+                ctx: list[int] = []
+                pos = 0
+                non_trivial = 0
+                while pos < len(target_ids) and not m_zc.is_stopped():
+                    if ctx:
+                        mask_before = _snapshot_mask(m_zc, vocab_n)
+                        ff_before = m_zc.compute_ff_tokens()
+                        stopped_before = m_zc.is_stopped()
+
+                        t_zc = drafter_zc.draft_tree(
+                            ctx,
+                            budget=12,
+                            matcher=m_zc,
+                            stop_token_ids=stop_ids,
+                            json_gram=gh,
+                            vocab_size=vocab_n,
+                            strict_ff_boundary=strict_ff,
+                            linear_only=linear_only,
+                        )
+                        t_ref = drafter_ref.draft_tree(
+                            ctx,
+                            budget=12,
+                            matcher=m_ref,
+                            stop_token_ids=stop_ids,
+                            json_gram=gh,
+                            vocab_size=vocab_n,
+                            strict_ff_boundary=strict_ff,
+                            linear_only=linear_only,
+                        )
+                        assert t_zc.tokens == t_ref.tokens
+                        assert t_zc.parent_ids == t_ref.parent_ids
+                        assert t_zc.depths == t_ref.depths
+                        assert np.array_equal(t_zc.causal_mask, t_ref.causal_mask)
+                        assert t_zc.mode == t_ref.mode
+                        assert t_zc.is_linear == t_ref.is_linear
+                        assert m_zc.deep_copy_calls == 0
+                        assert np.array_equal(_snapshot_mask(m_zc, vocab_n), mask_before)
+                        assert m_zc.compute_ff_tokens() == ff_before
+                        assert m_zc.is_stopped() == stopped_before
+
+                        # Also compare standalone `prune_tree_with_grammar` on an unconstrained multi-branch tree!
+                        raw_tree = drafter_zc.draft_tree(
+                            ctx,
+                            budget=12,
+                            matcher=None,
+                            stop_token_ids=stop_ids,
+                            vocab_size=vocab_n,
+                            linear_only=linear_only,
+                        )
+                        if raw_tree.size > 1:
+                            p_zc = prune_tree_with_grammar(
+                                raw_tree,
+                                m_zc,
+                                stop_ids,
+                                json_gram=gh,
+                                vocab_size=vocab_n,
+                                strict_ff_boundary=strict_ff,
+                            )
+                            p_ref = prune_tree_with_grammar(
+                                raw_tree,
+                                m_ref,
+                                stop_ids,
+                                json_gram=gh,
+                                vocab_size=vocab_n,
+                                strict_ff_boundary=strict_ff,
+                            )
+                            assert p_zc.tokens == p_ref.tokens
+                            assert p_zc.parent_ids == p_ref.parent_ids
+                            assert p_zc.depths == p_ref.depths
+                            assert np.array_equal(p_zc.causal_mask, p_ref.causal_mask)
+                            assert m_zc.deep_copy_calls == 0
+                            assert np.array_equal(_snapshot_mask(m_zc, vocab_n), mask_before)
+                            if p_zc.size > 1:
+                                non_trivial += 1
+
+                    nxt = int(target_ids[pos])
+                    assert m_zc.consume_token(nxt)
+                    assert m_ref.consume_token(nxt)
+                    ctx.append(nxt)
+                    pos += 1
+                    if not m_zc.is_stopped():
+                        ff = [int(t) for t in m_zc.compute_ff_tokens()]
+                        if ff and target_ids[pos : pos + len(ff)] == ff:
+                            m_zc.consume_tokens(ff)
+                            for ft in ff:
+                                m_ref.consume_token(ft)
+                            ctx.extend(ff)
+                            pos += len(ff)
+
+                assert m_zc.deep_copy_calls == 0
+                assert m_zc.rollback_calls > 0
+                assert m_ref.deep_copy_calls > 0
+                assert non_trivial >= 1
+
+    # Exception safety: advance into free string `"note": "` (zero FF tokens) so `has_any_allowed`
+    # fires at depth 1 and raises mid-DFS at depth 2 -> `finally` must roll back exact `consumed_depth`!
+    m_exc = _ZeroCloneSpyMatcher(gh.new_matcher())
+    prefix_ids = tokenizer.encode('{"status": "approved", "code": 42, "note": "')
+    assert m_exc.consume_tokens(prefix_ids)
+    mask_exc_before = _snapshot_mask(m_exc, vocab_n)
+    cont_ids = tokenizer.encode("alpha_beta_gamma")
+    assert len(cont_ids) >= 4
+    sample_tree = DraftTree(
+        tokens=tuple([prefix_ids[-1]] + list(cont_ids[:3])),
+        parent_ids=(-1, 0, 1, 2),
+        depths=(0, 1, 2, 3),
+        causal_mask=build_causal_mask((-1, 0, 1, 2)),
+        confidence=1.0,
+        match_len=1,
+        hit_count=1,
+        is_linear=True,
+        mode="linear",
+    )
+
+    class _ExplodingGram:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def has_any_allowed(self, _m: Any) -> bool:
+            self.calls += 1
+            if self.calls >= 3:
+                raise ValueError("injected mid-traversal failure")
+            return True
+
+    with pytest.raises(ValueError, match="injected mid-traversal failure"):
+        prune_tree_with_grammar(
+            sample_tree,
+            m_exc,
+            stop_ids,
+            json_gram=_ExplodingGram(),
+            vocab_size=vocab_n,
+        )
+    assert m_exc.deep_copy_calls == 0
+    assert m_exc.rollback_calls >= 1
+    assert np.array_equal(_snapshot_mask(m_exc, vocab_n), mask_exc_before)
+
+    # Fail-closed `rollback_matcher_exact` when a matcher explicitly returns False.
+    class _FailingRollbackMatcher:
+        def rollback(self, _n: int) -> bool:
+            return False
+
+    with pytest.raises(RuntimeError, match="returned False"):
+        rollback_matcher_exact(_FailingRollbackMatcher(), 2)
