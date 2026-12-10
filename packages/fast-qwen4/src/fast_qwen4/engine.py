@@ -443,6 +443,13 @@ class FastQwen4Engine:
         l5_fused_swiglu_min_rows: int = 256,
         xort_dir: str | Path | None = None,
         proud_basis: str | Path | None = None,
+        prefix_cache_mb: int | str | None = "auto",
+        prefix_disk_dir: str | Path | None = None,
+        prefix_disk_budget_mb: int = 2048,
+        prefix_disk_min_tokens: int = 2048,
+        prefix_disk_admission_min_hits: int = 2,
+        prefix_disk_pin_sessions: bool = False,
+        prefix_disk_snapshot_stride: int = 2,
         **load_options,
     ):
         if prefill_chunk_size < 1:
@@ -477,6 +484,45 @@ class FastQwen4Engine:
         if l5_fused_swiglu_min_rows < 0:
             raise ValueError(
                 f"l5_fused_swiglu_min_rows must be >= 0; got {l5_fused_swiglu_min_rows!r}"
+            )
+        if isinstance(prefix_disk_budget_mb, bool) or int(prefix_disk_budget_mb) < 0:
+            raise ValueError(
+                f"prefix_disk_budget_mb must be >= 0; got {prefix_disk_budget_mb!r}"
+            )
+        if isinstance(prefix_disk_snapshot_stride, bool) or int(prefix_disk_snapshot_stride) < 0:
+            raise ValueError(
+                f"prefix_disk_snapshot_stride must be >= 0; got {prefix_disk_snapshot_stride!r}"
+            )
+        if prefix_cache_mb is None or prefix_cache_mb == 0:
+            resolved_prefix_budget_bytes: int | None = 0
+        elif isinstance(prefix_cache_mb, str) and prefix_cache_mb.strip().lower() == "auto":
+            resolved_prefix_budget_bytes = None
+        else:
+            if isinstance(prefix_cache_mb, bool) or int(prefix_cache_mb) < 0:
+                raise ValueError(
+                    f"prefix_cache_mb must be 'auto', None, or >= 0; got {prefix_cache_mb!r}"
+                )
+            resolved_prefix_budget_bytes = int(prefix_cache_mb) << 20
+        self.prefix_cache_mb = prefix_cache_mb
+        self._prefix_budget_bytes: int | None = resolved_prefix_budget_bytes
+        self.prefix_disk_dir: Path | None = (
+            Path(prefix_disk_dir) if prefix_disk_dir is not None else None
+        )
+        self.prefix_disk_budget_mb: int = int(prefix_disk_budget_mb)
+        self.prefix_disk_min_tokens: int = int(prefix_disk_min_tokens)
+        self.prefix_disk_admission_min_hits: int = int(prefix_disk_admission_min_hits)
+        self.prefix_disk_pin_sessions: bool = bool(prefix_disk_pin_sessions)
+        self.prefix_disk_snapshot_stride: int = int(prefix_disk_snapshot_stride)
+        self.prefix_disk_store: Any | None = None
+        if prefix_disk_dir is not None and resolved_prefix_budget_bytes != 0:
+            from fast_shared.prefix_disk import PrefixDiskStore
+
+            self.prefix_disk_store = PrefixDiskStore(
+                prefix_disk_dir,
+                disk_byte_budget=self.prefix_disk_budget_mb << 20,
+                min_disk_tokens=self.prefix_disk_min_tokens,
+                admission_min_hits=self.prefix_disk_admission_min_hits,
+                pin_session=self.prefix_disk_pin_sessions,
             )
         self._lock = RLock()
         self._limits = Qwen4MemoryLimits()
@@ -595,10 +641,114 @@ class FastQwen4Engine:
         with pr_rt.batch_scope(enabled=True) as n_wrapped:
             yield n_wrapped
 
+    def pin_prefix_session(
+        self, token_ids: Sequence[int] | str, *, pinned: bool = True
+    ) -> bool:
+        """Explicitly pin or unpin a prompt token prefix for 1st-turn L2 disk persistence."""
+        with self._lock:
+            pds = self.prefix_disk_store
+            if pds is None:
+                for rolling_obj in list(self._rolling_cache.values()):
+                    ptree = getattr(rolling_obj, "prefix_tree", None)
+                    if ptree is not None and getattr(ptree, "disk_store", None) is not None:
+                        return bool(ptree.pin_session(token_ids, pinned=pinned))
+                return False
+            if isinstance(token_ids, str):
+                fkey = token_ids
+            else:
+                from fast_shared.prefix_tree import DEFAULT_CHUNK_TOKENS, ROOT_KEY, chain_key
+
+                chunk_tokens = DEFAULT_CHUNK_TOKENS
+                for rolling_obj in list(self._rolling_cache.values()):
+                    ptree = getattr(rolling_obj, "prefix_tree", None)
+                    if ptree is not None:
+                        chunk_tokens = int(ptree.chunk_tokens)
+                        break
+                if len(token_ids) < chunk_tokens:
+                    return False
+                fkey = chain_key(ROOT_KEY, token_ids[:chunk_tokens])
+            pds.pin_session(fkey, pinned=pinned)
+            return True
+
+    def flush_prefix_disk(self) -> int:
+        """Flush all eligible RAM prefix chains across cached rolling schedulers to L2 SSD."""
+        with self._lock:
+            flushed = 0
+            for rolling_obj in list(self._rolling_cache.values()):
+                ptree = getattr(rolling_obj, "prefix_tree", None)
+                if ptree is not None and getattr(ptree, "disk_store", None) is not None:
+                    flushed += int(ptree.flush_to_disk())
+            return flushed
+
+    def clear_prefix_cache(self, *, clear_disk: bool = False) -> int:
+        """Clear all cached `PrefixTree` states across rolling schedulers (and optionally L2 SSD)."""
+        with self._lock:
+            freed = 0
+            for rolling_obj in list(self._rolling_cache.values()):
+                ptree = getattr(rolling_obj, "prefix_tree", None)
+                if ptree is not None:
+                    freed += int(ptree.clear())
+            if clear_disk and self.prefix_disk_store is not None:
+                self.prefix_disk_store.clear()
+            return freed
+
+    def prefix_tree_stats(self) -> dict[str, Any]:
+        """Return aggregated `PrefixTree` stats (plus `prefix_disk` telemetry when enabled)."""
+        with self._lock:
+            trees = [
+                getattr(r, "prefix_tree", None)
+                for r in list(self._rolling_cache.values())
+                if getattr(r, "prefix_tree", None) is not None
+            ]
+            if not trees:
+                out: dict[str, Any] = {
+                    "chunk_tokens": 256,
+                    "byte_budget": (
+                        0 if self._prefix_budget_bytes == 0 else int(self._prefix_budget_bytes or 0)
+                    ),
+                    "bytes_held": 0,
+                    "node_count": 0,
+                    "snapshot_count": 0,
+                    "hits": 0,
+                    "misses": 0,
+                    "reused_tokens": 0,
+                    "matched_but_replayed_tokens": 0,
+                    "evicted_nodes": 0,
+                    "rolling_hit_rate": 0.0,
+                    "circuit_breaker_open": False,
+                    "admission_min_hits": 2,
+                }
+            elif len(trees) == 1:
+                out = dict(trees[0].stats())
+            else:
+                first = dict(trees[0].stats())
+                out = dict(first)
+                for key in (
+                    "bytes_held",
+                    "node_count",
+                    "snapshot_count",
+                    "hits",
+                    "misses",
+                    "reused_tokens",
+                    "matched_but_replayed_tokens",
+                    "evicted_nodes",
+                ):
+                    out[key] = sum(int(t.stats().get(key, 0)) for t in trees)
+            if self.prefix_disk_store is not None:
+                out["prefix_disk"] = self.prefix_disk_store.stats()
+            return out
+
     def close(self):
         with self._lock:
             if not self._closed:
                 self._closed = True
+                for rolling_obj in list(self._rolling_cache.values()):
+                    ptree = getattr(rolling_obj, "prefix_tree", None)
+                    if ptree is not None and getattr(ptree, "disk_store", None) is not None:
+                        try:
+                            ptree.flush_to_disk()
+                        except Exception:
+                            pass
                 self._rolling_cache.clear()
                 self.vision_model = None
                 try:
@@ -2186,6 +2336,14 @@ class FastQwen4Engine:
                     self,
                     b_slots=eff_b_slots,
                     gdn_state_mode=self.gdn_state_mode,
+                    prefix_budget_bytes=self._prefix_budget_bytes,
+                    prefix_disk_dir=self.prefix_disk_dir,
+                    prefix_disk_budget_bytes=self.prefix_disk_budget_mb << 20,
+                    prefix_disk_min_tokens=self.prefix_disk_min_tokens,
+                    prefix_disk_admission_min_hits=self.prefix_disk_admission_min_hits,
+                    prefix_disk_pin_sessions=self.prefix_disk_pin_sessions,
+                    prefix_disk_snapshot_stride=self.prefix_disk_snapshot_stride,
+                    prefix_disk_store=self.prefix_disk_store,
                     speculative=speculative,
                 )
                 self._rolling_cache[cache_key] = rolling
