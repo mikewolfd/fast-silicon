@@ -26,7 +26,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .runtime_lessons import MASK_NEG_VAL_FP16
+from .runtime_lessons import MASK_NEG_VAL_FP16, get_active_mlx_cache_limit_mb
 
 DEFAULT_QUAROT_N_SINKS: int = 8
 DEFAULT_QUAROT_N_SINKS_LEGACY: int = 4
@@ -2071,9 +2071,15 @@ class QuantizedKVCache:
         )
         force_fused_d256 = use_apple10_force_fused and d == 256
 
-        if should_flush and b > 1 and dequant_nbytes > self.dequant_batch_chunk_bytes:
+        eff_chunk_bytes = self.dequant_batch_chunk_bytes
+        active_cache_mb = get_active_mlx_cache_limit_mb()
+        if active_cache_mb is not None and active_cache_mb < 256:
+            active_cache_limit_bytes = max(0, int(active_cache_mb)) * 1024 * 1024
+            eff_chunk_bytes = min(eff_chunk_bytes, max(16 * 1024 * 1024, active_cache_limit_bytes // 2))
+
+        if should_flush and b > 1 and dequant_nbytes > eff_chunk_bytes:
             row_bytes = max(1, 2 * h_kv * needed * d * elem_bytes)
-            b_chunk = max(1, self.dequant_batch_chunk_bytes // row_bytes)
+            b_chunk = max(1, eff_chunk_bytes // row_bytes)
             out_chunks: list[mx.array] = []
             for b0 in range(0, b, b_chunk):
                 b1 = min(b, b0 + b_chunk)

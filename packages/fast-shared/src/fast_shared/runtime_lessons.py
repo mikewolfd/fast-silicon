@@ -60,6 +60,7 @@ WIRED_MEMORY_CEILING_FRACTION: float = 0.80
 MIN_SHARED_PREFIX_TOKENS: int = 32
 MASK_NEG_VAL_FP16: float = -65504.0
 DEFAULT_MLX_CACHE_LIMIT_MB: int = 256
+DEFAULT_SHED_COOLDOWN_SEC: float = 5.0
 MACOS_F_NOCACHE: int = 48
 MACOS_F_RDAHEAD: int = 45
 DISPATCH_MEMORYPRESSURE_NORMAL: int = 1
@@ -2625,6 +2626,63 @@ def compute_memory_adaptation(
 
 _TIER_SEVERITY: dict[ThrottleTier, int] = {"none": 0, "mild": 1, "warn": 2, "critical": 3}
 
+_WIRED_SAFE_LOW_HOST_BYTES: int = 24 << 30
+_WIRED_SAFE_HIGH_HOST_BYTES: int = 48 << 30
+_WIRED_SAFE_LOW_FRAC: float = 0.72
+_WIRED_SAFE_HIGH_FRAC: float = 0.75
+
+_ACTIVE_MLX_CACHE_LIMIT_LOCK = threading.Lock()
+_ACTIVE_MLX_CACHE_LIMIT_MB: int | None = None
+
+
+def get_active_mlx_cache_limit_mb() -> int | None:
+    """Return the last MLX cache limit (MiB) applied by `LiveMemoryGovernor`, or `None` if unset."""
+    return _ACTIVE_MLX_CACHE_LIMIT_MB
+
+
+def set_active_mlx_cache_limit_mb(limit_mb: int | None) -> int | None:
+    """Record the active process-wide MLX cache limit (MiB) and return the previous value."""
+    global _ACTIVE_MLX_CACHE_LIMIT_MB
+    if limit_mb is not None:
+        if isinstance(limit_mb, bool) or not isinstance(limit_mb, (int, np.integer)):
+            raise ValueError(f"limit_mb must be an integer or None, got {limit_mb!r}")
+        mb = int(limit_mb)
+        if mb < 0:
+            raise ValueError(f"limit_mb must be >= 0, got {limit_mb!r}")
+    else:
+        mb = None
+    with _ACTIVE_MLX_CACHE_LIMIT_LOCK:
+        prev = _ACTIVE_MLX_CACHE_LIMIT_MB
+        _ACTIVE_MLX_CACHE_LIMIT_MB = mb
+        return prev
+
+
+def recommended_safe_wired_limit_bytes(host_bytes: int, rec_max_bytes: int) -> int:
+    """Compute a unified-memory-safe Metal `wired_limit` ceiling in bytes (`fs-b3hb`).
+
+    Caps Metal wired residency safely below macOS swap/OOM cliffs:
+      - ``<= 24 GiB`` host RAM: ``min(rec_max_bytes, int(0.72 * host_bytes))``
+      - ``>= 48 GiB`` host RAM: ``min(rec_max_bytes, int(0.75 * host_bytes))``
+      - ``(24 GiB, 48 GiB)``: linear interpolation between ``0.72`` and ``0.75``
+        (e.g. ``36 GiB`` -> ``0.735 * host_bytes``).
+    """
+    host = int(host_bytes)
+    rec = int(rec_max_bytes)
+    if host <= 0:
+        return max(0, rec)
+    if host <= _WIRED_SAFE_LOW_HOST_BYTES:
+        frac = _WIRED_SAFE_LOW_FRAC
+    elif host >= _WIRED_SAFE_HIGH_HOST_BYTES:
+        frac = _WIRED_SAFE_HIGH_FRAC
+    else:
+        span = float(_WIRED_SAFE_HIGH_HOST_BYTES - _WIRED_SAFE_LOW_HOST_BYTES)
+        t = float(host - _WIRED_SAFE_LOW_HOST_BYTES) / span
+        frac = _WIRED_SAFE_LOW_FRAC + (_WIRED_SAFE_HIGH_FRAC - _WIRED_SAFE_LOW_FRAC) * t
+    safe_cap = int(frac * host)
+    if rec <= 0:
+        return safe_cap
+    return min(rec, safe_cap)
+
 
 class LiveMemoryGovernor:
     """Stateful Darwin Mach governor that throttles slots & MLX cache ahead of the swap cliff."""
@@ -2636,12 +2694,14 @@ class LiveMemoryGovernor:
         min_b_slots: int = 1,
         poll_interval_sec: float = 0.25,
         clean_polls_to_relax: int = 2,
+        shed_cooldown_sec: float = DEFAULT_SHED_COOLDOWN_SEC,
         shed_callbacks: Sequence[Any] = (),
     ) -> None:
         self.uma_ceiling_fraction = float(uma_ceiling_fraction)
         self.min_b_slots = max(1, int(min_b_slots))
         self.poll_interval_sec = max(0.0, float(poll_interval_sec))
         self.clean_polls_to_relax = max(1, int(clean_polls_to_relax))
+        self.shed_cooldown_sec = max(0.0, float(shed_cooldown_sec))
         self._lock = threading.Lock()
         self._last_poll_mono: float = -1e9
         self._last_snapshot: HostMemorySnapshot | None = None
@@ -2649,15 +2709,25 @@ class LiveMemoryGovernor:
         self._last_adaptation: MemoryAdaptation | None = None
         self._clean_streak: int = 0
         self._last_applied_cache_mb: int | None = None
+        self._last_applied_tier: ThrottleTier = "none"
+        self._last_shed_mono: float = -1e9
+        self._last_clear_mono: float = -1e9
         self._shed_callbacks: list[Any] = [cb for cb in shed_callbacks if callable(cb)]
         self.polls: int = 0
         self.adaptations_triggered: int = 0
         self.cache_clears: int = 0
         self.shed_callbacks_invoked: int = 0
+        self.shed_suppressed_by_cooldown: int = 0
         self.pressure_events: int = 0
         self.peak_phys_footprint_bytes: int = 0
         self.min_available_bytes: int | None = None
         self.min_b_slots_observed: int | None = None
+
+    @property
+    def active_cache_limit_mb(self) -> int | None:
+        """Last MLX cache limit (MiB) applied by this governor, or `None` if not yet applied."""
+        with self._lock:
+            return self._last_applied_cache_mb
 
     def register_shed_callback(self, cb: Any) -> None:
         """Register a memory-shed callback (e.g. `prefix_tree.shed`, `grammar_cache.clear`) on pressure."""
@@ -2671,34 +2741,67 @@ class LiveMemoryGovernor:
         with self._lock:
             self._shed_callbacks = [c for c in self._shed_callbacks if c is not cb]
 
-    def _apply_mlx_limits(self, adaptation: MemoryAdaptation) -> None:
-        changed_cache = self._last_applied_cache_mb != adaptation.cache_limit_mb
-        should_shed = adaptation.throttle_tier in ("warn", "critical")
-        if not (changed_cache or should_shed):
+    def _apply_mlx_limits(self, adaptation: MemoryAdaptation, *, now: float | None = None) -> None:
+        now_mono = time.monotonic() if now is None else float(now)
+        is_hysteresis_hold = adaptation.reason.startswith("hysteresis_hold:")
+        with self._lock:
+            changed_cache = self._last_applied_cache_mb != adaptation.cache_limit_mb
+            prev_sev = _TIER_SEVERITY[self._last_applied_tier]
+            cur_sev = _TIER_SEVERITY[adaptation.throttle_tier]
+            escalated = cur_sev > prev_sev
+            in_shed_tier = (adaptation.throttle_tier in ("warn", "critical")) and (not is_hysteresis_hold)
+            shed_cooldown_ready = (now_mono - self._last_shed_mono) >= self.shed_cooldown_sec
+            clear_cooldown_ready = (now_mono - self._last_clear_mono) >= self.shed_cooldown_sec
+
+            # Trigger `clear_mlx_arena(0)` and `_shed_callbacks` ONLY on tier escalation
+            # (e.g. `none->mild`, `normal->warn`, `warn->critical`) OR once `shed_cooldown_sec`
+            # elapses, avoiding quarter-second UAT 16 KiB PTE / outer-shareable `tlbi` thrash (`fs-b3hb`).
+            do_shed = in_shed_tier and (escalated or shed_cooldown_ready)
+            do_clear = bool(adaptation.should_clear_cache) and (not is_hysteresis_hold) and (
+                escalated or clear_cooldown_ready
+            )
+            if (
+                (in_shed_tier or adaptation.should_clear_cache)
+                and (not is_hysteresis_hold)
+                and (not do_shed)
+                and (not do_clear)
+            ):
+                self.shed_suppressed_by_cooldown += 1
+
+            self._last_applied_tier = adaptation.throttle_tier
+            if do_shed:
+                self._last_shed_mono = now_mono
+            if do_clear:
+                self._last_clear_mono = now_mono
+            callbacks = list(self._shed_callbacks) if do_shed else []
+
+        if not (changed_cache or do_shed or do_clear):
             return
         if changed_cache:
             try:
                 from .embeddings import set_mlx_cache_limit
 
                 set_mlx_cache_limit(adaptation.cache_limit_mb)
-                self._last_applied_cache_mb = adaptation.cache_limit_mb
+                with self._lock:
+                    self._last_applied_cache_mb = adaptation.cache_limit_mb
+                set_active_mlx_cache_limit_mb(int(adaptation.cache_limit_mb))
             except Exception:
                 pass
-        if should_shed:
-            with self._lock:
-                callbacks = list(self._shed_callbacks)
+        if do_shed:
             for cb in callbacks:
                 try:
                     cb()
-                    self.shed_callbacks_invoked += 1
+                    with self._lock:
+                        self.shed_callbacks_invoked += 1
                 except Exception:
                     pass
-        if adaptation.should_clear_cache:
+        if do_clear:
             try:
                 from .bench import clear_mlx_arena
 
                 clear_mlx_arena(0)
-                self.cache_clears += 1
+                with self._lock:
+                    self.cache_clears += 1
             except Exception:
                 pass
 
@@ -2795,7 +2898,7 @@ class LiveMemoryGovernor:
             self._last_adaptation = eff
 
         if apply_mlx:
-            self._apply_mlx_limits(eff)
+            self._apply_mlx_limits(eff, now=now)
         return eff
 
     def stats(self) -> dict[str, Any]:
@@ -2805,6 +2908,9 @@ class LiveMemoryGovernor:
                 "adaptations_triggered": self.adaptations_triggered,
                 "cache_clears": self.cache_clears,
                 "shed_callbacks_invoked": self.shed_callbacks_invoked,
+                "shed_suppressed_by_cooldown": self.shed_suppressed_by_cooldown,
+                "shed_cooldown_sec": self.shed_cooldown_sec,
+                "active_cache_limit_mb": self._last_applied_cache_mb,
                 "pressure_events": self.pressure_events,
                 "active_tier": self._active_tier,
                 "min_b_slots_observed": self.min_b_slots_observed,
