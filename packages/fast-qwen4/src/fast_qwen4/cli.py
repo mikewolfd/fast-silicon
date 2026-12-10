@@ -1032,6 +1032,7 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
                     man = save_l5_model_dir(
                         eng.model,
                         out_dir,
+                        codec=str(args.l5_codec),
                         box_bits=int(args.box_bits),
                         input_transform=str(args.input_transform),
                         dual_grid="auto" if args.dual_grid is None else bool(args.dual_grid),
@@ -1041,6 +1042,7 @@ def _cmd_pack_lattice(args: argparse.Namespace, parser: argparse.ArgumentParser)
                     )
                     payload = {
                         "format": "l5",
+                        "codec": getattr(man, "codec", str(args.l5_codec)),
                         "root": str(man.root),
                         "box_bits": man.box_bits,
                         "dual_grid": man.dual_grid,
@@ -1324,11 +1326,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_model_args(p_pl)
     p_pl.add_argument("--format", choices=("l5", "e8", "xort"), default="l5")
+    p_pl.add_argument(
+        "--l5-codec",
+        choices=("l5_box_g64", "l5_d8_g128_4bpw", "l5_d8_g128_3bpw"),
+        default="l5_box_g64",
+        help="L5 lattice codec (l5_box_g64 default, l5_d8_g128_4bpw 4.0bpw D_8, l5_d8_g128_3bpw 3.0bpw D_8)",
+    )
     p_pl.add_argument("--output", required=True, help="Output directory for packed weights + manifest")
     p_pl.add_argument("--box-bits", type=int, choices=(3, 4, 5), default=4, help="L5 box bits (4=R4 3.0bpw, 5=R5 4.0bpw)")
     p_pl.add_argument("--e8-bits", type=int, choices=(2, 3), default=2, help="E8 bit-width (2=wc1_c default, 3=E8-3b)")
     p_pl.add_argument("--compand-mode", choices=("auto", "wc1_c", "none"), default="auto", help="E8 companding mode (auto -> wc1_c for symmetric E8-2b)")
-    p_pl.add_argument("--input-transform", choices=("fwht64", "rht4096", "none"), default="fwht64")
+    p_pl.add_argument("--input-transform", choices=("fwht64", "fwht128", "rht4096", "none"), default="fwht64")
     p_pl.add_argument(
         "--dual-grid",
         action=argparse.BooleanOptionalAction,

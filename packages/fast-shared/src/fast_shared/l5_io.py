@@ -1883,6 +1883,9 @@ def _quantize_or_reuse_l5_switch_glu(
         sg = bool(spec["use_subgain"])
         dg = bool(spec.get("dual_grid", False))
         itf = str(spec["input_transform"])
+        # L5ExpertProjection uses l5_box_g64 (g64 groups); downgrade fwht128 -> fwht64 like dense fallback.
+        if itf == "fwht128":
+            itf = "fwht64"
         if h_vec is not None and bb in (4, 5):
             if adaptive_fwht_gate:
                 from .l5_lattice import dequantize_l5_fused_g64_np, fwht64_np
@@ -1984,6 +1987,7 @@ def _quantize_or_reuse_l5_switch_glu(
     gu_d = _module_spec_diff(gu_proj, defaults)
     dn_d = _module_spec_diff(dn_proj, defaults)
     std_spec_keys = (
+        "codec",
         "box_bits",
         "symmetric",
         "use_subgain",

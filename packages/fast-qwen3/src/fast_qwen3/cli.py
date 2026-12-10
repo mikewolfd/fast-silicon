@@ -444,6 +444,7 @@ def _cmd_pack_lattice(args: argparse.Namespace) -> int:
             man = save_l5_model_dir(
                 eng.model,
                 out_dir,
+                codec=str(args.l5_codec),
                 box_bits=int(args.box_bits),
                 input_transform=str(args.input_transform),
                 dual_grid="auto" if args.dual_grid is None else bool(args.dual_grid),
@@ -455,6 +456,7 @@ def _cmd_pack_lattice(args: argparse.Namespace) -> int:
                 json.dumps(
                     {
                         "format": "l5",
+                        "codec": getattr(man, "codec", str(args.l5_codec)),
                         "root": str(man.root),
                         "box_bits": man.box_bits,
                         "dual_grid": man.dual_grid,
@@ -586,9 +588,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl = sub.add_parser("pack-lattice", help="Pack Qwen3.5/3.6 model weights into L5-R4/R5 or XOR-Trellis safetensors")
     _add_common_model_args(p_pl)
     p_pl.add_argument("--format", choices=("l5", "xort"), default="l5")
+    p_pl.add_argument(
+        "--l5-codec",
+        choices=("l5_box_g64", "l5_d8_g128_4bpw", "l5_d8_g128_3bpw"),
+        default="l5_box_g64",
+        help="L5 lattice codec (l5_box_g64 default, l5_d8_g128_4bpw 4.0bpw D_8, l5_d8_g128_3bpw 3.0bpw D_8)",
+    )
     p_pl.add_argument("--output", required=True, help="Output directory for packed weights + manifest")
     p_pl.add_argument("--box-bits", type=int, choices=(3, 4, 5), default=4, help="L5 box bits (4=3.0bpw R4, 5=4.0bpw R5)")
-    p_pl.add_argument("--input-transform", choices=("fwht64", "rht4096", "none"), default="fwht64")
+    p_pl.add_argument("--input-transform", choices=("fwht64", "fwht128", "rht4096", "none"), default="fwht64")
     p_pl.add_argument(
         "--dual-grid",
         action=argparse.BooleanOptionalAction,
