@@ -467,6 +467,34 @@ def test_release_prefill_pooled_bf16_safety_guards_cpu(
     assert c_shared.pooled_keys.shape == (1, 32, 128)
     assert c_shared._transient_bf16_prefill is True
 
+    # 1b. Defense-in-depth (`fs-4v6l` R2 P1-1): fail closed if attaching shared prefix onto an unallocated 32B cache.
+    c_32b_unalloc = QSAKVCache(
+        128,
+        n_kv_heads=2,
+        head_dim=32,
+        index_head_dim=128,
+        indexer_mode="rb2_112_32b",
+        transient_bf16_prefill=False,
+    )
+    assert c_32b_unalloc._drop_pooled_bf16 is True
+    assert int(c_32b_unalloc.pooled_keys.shape[1]) == 0
+    with pytest.raises(ValueError, match="without materialized BF16 pooled_keys"):
+        c_32b_unalloc.attach_shared_prefix(pfx_snap)
+    assert c_32b_unalloc._shared_prefix is None
+
+    c_32b_released = QSAKVCache(
+        128,
+        n_kv_heads=2,
+        head_dim=32,
+        index_head_dim=128,
+        indexer_mode="rb2_112_32b",
+        transient_bf16_prefill=True,
+    )
+    assert c_32b_released.release_prefill_pooled_bf16() > 0
+    with pytest.raises(ValueError, match="without materialized BF16 pooled_keys"):
+        c_32b_released.attach_shared_prefix(pfx_snap)
+    assert c_32b_released._shared_prefix is None
+
     # 2. _indexer_32b_slot_pos_ok False (e.g., composed_jensen_32b M-RoPE fallback) -> release returns 0 & retains pooled_keys
     c_mrope = QSAKVCache(
         128,
@@ -1258,16 +1286,24 @@ def test_ocr_images_batch_mixed_8k_wave_prefix_share_and_restore_cpu(
     orig_make_cache = model.make_cache
     orig_attach = Qwen4Cache.attach_shared_prefix
     orig_restore = Qwen4Cache.restore_slot
+    orig_ensure_pooled = BatchQSAKVCache._ensure_pooled_bf16
 
-    # Case 1 (unaligned pfx_len=41 > index_tail_ring=32, 41 % 4 != 0): exercises restore_slot across mixed <8K and >=8K pages.
-    # Case 2 (aligned pfx_len=40 > index_tail_ring=32, 40 % 4 == 0): exercises pfx_can_share / attach_shared_prefix across both pages.
-    for prompt_body, expect_share in (("p" * 36, False), ("p" * 35, True)):
+    # Case 1 (unaligned pfx_len=41 > index_tail_ring=32, transient=True): both pages use restore_slot cleanly.
+    # Case 2 (aligned pfx_len=40 > index_tail_ring=32, transient=True): <8K uses attach_shared_prefix; >=8K uses restore_slot + 0 B post-prefill release (active select_32b).
+    # Case 3 (aligned pfx_len=40 > index_tail_ring=32, transient=False): <8K uses attach_shared_prefix; >=8K uses restore_slot with 0 B pooled_keys throughout & 0 _ensure_pooled_bf16 calls.
+    for prompt_body, expect_small_share, transient_prefill in (
+        ("p" * 36, False, True),
+        ("p" * 35, True, True),
+        ("p" * 35, True, False),
+    ):
         expected_pfx_len = 5 + len(prompt_body)  # im_start(1) + user_hdr(2) + body + nl(1) + vision_start(1)
         assert expected_pfx_len > 32  # exceeds QSA index_tail_ring=32 to guard against tail-ring eviction crash
 
         alloc_log: list[tuple[int, str, Any]] = []
         attach_events: list[tuple[int, int]] = []
         restore_events: list[tuple[str, bool, int]] = []
+        ensure_pooled_32b_calls = 0
+        ensure_pooled_reconstruct_calls = 0
 
         def _spy_make_cache(capacity: int, *args: Any, **kwargs: Any):
             c = orig_make_cache(capacity, *args, **kwargs)
@@ -1289,9 +1325,18 @@ def test_ocr_images_batch_mixed_8k_wave_prefix_share_and_restore_cpu(
             lc0 = self_cache.layers[qsa_indices[0]]
             restore_events.append((str(lc0.indexer_mode), bool(lc0._transient_bf16_prefill), int(lc0.pooled_keys.nbytes)))
 
+        def _spy_ensure_pooled(self_qsa: BatchQSAKVCache, *args: Any, **kwargs: Any):
+            nonlocal ensure_pooled_32b_calls, ensure_pooled_reconstruct_calls
+            if self_qsa.indexer_mode != "bf16":
+                ensure_pooled_32b_calls += 1
+            if int(self_qsa.pooled_keys.shape[1]) < self_qsa.cap // self_qsa.compress_ratio:
+                ensure_pooled_reconstruct_calls += 1
+            return orig_ensure_pooled(self_qsa, *args, **kwargs)
+
         monkeypatch.setattr(model, "make_cache", _spy_make_cache)
         monkeypatch.setattr(Qwen4Cache, "attach_shared_prefix", _spy_attach)
         monkeypatch.setattr(Qwen4Cache, "restore_slot", _spy_restore)
+        monkeypatch.setattr(BatchQSAKVCache, "_ensure_pooled_bf16", _spy_ensure_pooled)
 
         with FastQwen4Engine(
             model=model,
@@ -1299,6 +1344,7 @@ def test_ocr_images_batch_mixed_8k_wave_prefix_share_and_restore_cpu(
             vision_model=_StubVision(),
             load_mtp=False,
             indexer_mode="auto",
+            indexer_transient_bf16_prefill=transient_prefill,
             prefill_chunk_size=64,
         ) as eng:
             monkeypatch.setattr(eng, "_choose", lambda *a, **kw: (2, None))
@@ -1312,8 +1358,10 @@ def test_ocr_images_batch_mixed_8k_wave_prefix_share_and_restore_cpu(
 
         assert len(items) == 2
         assert all(it.finish_reason == "stop" for it in items)
+        assert ensure_pooled_32b_calls == 0
+        assert ensure_pooled_reconstruct_calls == 0
 
-        # First allocation is the ephemeral prefix-only cache: exact BF16 sized to pfx_len (NOT pfx_cap >= 8192).
+        # First allocation is the ephemeral prefix-only cache: explicit exact BF16 sized to pfx_len.
         assert len(alloc_log) == 3
         pfx_alloc_cap, pfx_alloc_mode, _ = alloc_log[0]
         assert pfx_alloc_cap == expected_pfx_len
@@ -1325,12 +1373,16 @@ def test_ocr_images_batch_mixed_8k_wave_prefix_share_and_restore_cpu(
         assert small_cap < 8192 and small_mode == "bf16"
         assert large_cap >= 8192 and large_mode == "rb2_112_32b"
 
-        if expect_share:
-            assert len(attach_events) == 2
-            assert len(restore_events) == 0
+        if expect_small_share:
+            # < 8192 page keeps zero-copy attach_shared_prefix; >= 8192 page uses restore_slot so 32B decode stays active.
+            assert len(attach_events) == 1
+            assert len(restore_events) == 1
+            assert restore_events[0][0] == "rb2_112_32b"
+            assert restore_events[0][1] is transient_prefill
+            assert (restore_events[0][2] > 0) is transient_prefill
             for li in qsa_indices:
                 assert small_cache.layers[li]._shared_prefix is not None
-                assert large_cache.layers[li]._shared_prefix is not None
+                assert large_cache.layers[li]._shared_prefix is None
         else:
             assert len(attach_events) == 0
             assert len(restore_events) == 2
@@ -1338,13 +1390,38 @@ def test_ocr_images_batch_mixed_8k_wave_prefix_share_and_restore_cpu(
             assert restore_events[1][0] == "rb2_112_32b"
             assert restore_events[1][1] is True
             assert restore_events[1][2] > 0
-            # Post-prefill on >= 8192 restored page released transient BF16 pooled_keys cleanly to 0 B.
-            for li in qsa_indices:
-                lc = large_cache.layers[li]
-                assert lc._transient_bf16_prefill is False
-                assert lc.pooled_keys.shape == (1, 0, 128)
-                assert int(lc.pooled_keys.nbytes) == 0
-                assert lc._indexer_32b is not None
-                assert lc._indexer_32b.slot_n_blocks == [lc.complete_counts[0]]
+
+        # Post-prefill on >= 8192 restored page always holds 0 B pooled_keys & active 32B indexer.
+        for li in qsa_indices:
+            lc = large_cache.layers[li]
+            assert lc._shared_prefix is None
+            assert lc._transient_bf16_prefill is False
+            assert lc.pooled_keys.shape == (1, 0, 128)
+            assert int(lc.pooled_keys.nbytes) == 0
+            assert lc._indexer_32b is not None
+            assert lc._indexer_32b.slot_n_blocks == [lc.complete_counts[0]]
+
+        # Verify subsequent 1-token decode step on >= 8192 page actively invokes select_32b with 0 B pooled_keys.
+        select_32b_calls = 0
+        qsa_layer0 = model.layers[qsa_indices[0]].self_attn
+        orig_select_32b = qsa_layer0.indexer.select_32b
+
+        def _spy_select_32b(*args: Any, **kwargs: Any):
+            nonlocal select_32b_calls
+            select_32b_calls += 1
+            return orig_select_32b(*args, **kwargs)
+
+        monkeypatch.setattr(qsa_layer0.indexer, "select_32b", _spy_select_32b)
+        next_pos = int(large_cache.layers[qsa_indices[0]].offsets[0])
+        pos_dec = mx.array([[[next_pos]], [[next_pos]], [[next_pos]]], dtype=mx.int32)
+        out_dec = model.forward_hidden(
+            mx.array([[20]], dtype=mx.int32), cache=large_cache, position_ids=pos_dec
+        )
+        mx.eval(out_dec)  # guard: allow-eval
+        assert select_32b_calls == 1
+        assert ensure_pooled_32b_calls == 0
+        assert ensure_pooled_reconstruct_calls == 0
+        assert int(large_cache.layers[qsa_indices[0]].pooled_keys.nbytes) == 0
+        monkeypatch.setattr(qsa_layer0.indexer, "select_32b", orig_select_32b)
 
 

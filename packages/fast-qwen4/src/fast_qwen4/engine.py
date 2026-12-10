@@ -1457,6 +1457,7 @@ class FastQwen4Engine:
                                 pfx_len,
                                 gdn_state_mode=self.gdn_state_mode,
                                 kv_mode=pfx_kv_mode,
+                                indexer_mode="bf16",
                             )
                             self._prefill(shared_prefix_ids, pfx_cache)
                             if hasattr(pfx_cache, "snapshot_slot"):
@@ -1501,6 +1502,11 @@ class FastQwen4Engine:
                     use_shared_pfx = (
                         pfx_can_share
                         and prompt_ids[:pfx_len] == shared_prefix_ids
+                        and self.resolve_indexer_mode(cap, b_slots=1, mrope=True) == "bf16"
+                        and self.resolve_indexer_mode(
+                            max(1, cap - pfx_len), b_slots=1, mrope=True
+                        )
+                        == "bf16"
                     )
                     if use_shared_pfx:
                         cache = self._make_b1_cache(

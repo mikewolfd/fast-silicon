@@ -880,6 +880,10 @@ class BatchQSAKVCache:
             raise ValueError("Shared prefix snapshot format does not match target BatchQSAKVCache")
         if any(o > p for o, p in zip(self.offsets, self.left_padding)):
             raise ValueError("Cannot attach shared prefix after local suffix tokens were appended")
+        if self._drop_pooled_bf16 and int(self.pooled_keys.shape[1]) == 0:
+            raise ValueError(
+                "Cannot attach shared prefix onto a 32B QSA cache without materialized BF16 pooled_keys"
+            )
         l_sys = int(snapshot.positions.shape[1])
         pre_comp = l_sys // self.compress_ratio
         if pre_comp > 0 and int(snapshot.pooled_keys.shape[1]) != pre_comp:
