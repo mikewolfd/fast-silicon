@@ -2031,6 +2031,31 @@ def _cmd_receipt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_lan_or_mdns_url(url: str | None) -> bool:
+    """Return True iff ``url`` targets an RFC1918/link-local LAN IP or ``.local`` mDNS host."""
+    if not url or not isinstance(url, str):
+        return False
+    import ipaddress
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in ("localhost", "127.0.0.1", "::1"):
+        return False
+    if host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return False
+    # Exclude Tailscale CGNAT (100.64.0.0/10) which avoids macOS Local Network Privacy Errno 65.
+    if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.IPv4Network("100.64.0.0/10"):
+        return False
+    return bool(ip.is_private or ip.is_link_local)
+
+
 def _cmd_install_service(args: argparse.Namespace) -> int:
     from pathlib import Path
     import subprocess
@@ -2075,6 +2100,7 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
             program_args.extend(["--max-total-log-mib", str(args.max_total_log_mib)])
         if args.retention_days is not None:
             program_args.extend(["--retention-days", str(args.retention_days)])
+    coord_url: str | None = None
     if args.role == "agent":
         coord_url = args.coordinator or args.url
         if coord_url:
@@ -2175,6 +2201,14 @@ def _cmd_install_service(args: argparse.Namespace) -> int:
                 )
                 return 1
             loaded = True
+
+    if platform_kind == "launchd" and args.role == "agent" and _is_lan_or_mdns_url(coord_url):
+        sys.stderr.write(
+            "[fast-worker] Note: macOS 15+ Local Network Privacy may block user LaunchAgents "
+            "reaching LAN/mDNS hosts with Errno 65 (No route to host). Prefer Tailscale, a "
+            "/Library/LaunchDaemons unit, or running 'fast-worker agent' inside Terminal/tmux.\n"
+        )
+        sys.stderr.flush()
 
     if args.json:
         _emit_json(

@@ -3476,4 +3476,56 @@ def test_bundle_extra_includes_scratch_security_and_cli(
     assert json.loads(capsys.readouterr().out)["config"]["window_server_block_cpu_pct"] == 35.0
 
 
+def test_install_service_launchd_lan_privacy_warning_fs_jnfe(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-jnfe: launchd agent targeting RFC1918 or .local emits Local Network Privacy note on stderr; Tailscale/loopback/systemd stay silent."""
+    from fast_worker import cli
+
+    # 1. RFC1918 LAN IP on launchd agent -> warns on stderr, stdout stays valid plist XML.
+    rc1 = cli.main(
+        [
+            "install-service",
+            "--role",
+            "agent",
+            "--platform",
+            "launchd",
+            "--print",
+            "--coordinator",
+            "http://192.168.1.20:7842",
+        ]
+    )
+    assert rc1 == 0
+    c1 = capsys.readouterr()
+    assert "<plist" in c1.out
+    assert "Local Network Privacy" in c1.err
+    assert "Errno 65" in c1.err
+
+    # 2. mDNS .local host on launchd agent -> warns on stderr.
+    rc2 = cli.main(
+        [
+            "install-service",
+            "--role",
+            "agent",
+            "--platform",
+            "launchd",
+            "--print",
+            "--coordinator",
+            "http://example-mac.local:7842",
+        ]
+    )
+    assert rc2 == 0
+    assert "Local Network Privacy" in capsys.readouterr().err
+
+    # 3. Tailscale CGNAT (100.64.0.0/10), loopback, and systemd -> no warning!
+    for argv in (
+        ["install-service", "--role", "agent", "--platform", "launchd", "--print", "--coordinator", "http://100.88.12.34:7842"],
+        ["install-service", "--role", "agent", "--platform", "launchd", "--print", "--coordinator", "http://127.0.0.1:7842"],
+        ["install-service", "--role", "agent", "--platform", "systemd", "--print", "--coordinator", "http://192.168.1.20:7842"],
+    ):
+        assert cli.main(argv) == 0
+        assert "Local Network Privacy" not in capsys.readouterr().err
+
+
+
 

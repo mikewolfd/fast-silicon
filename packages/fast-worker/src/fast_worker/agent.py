@@ -37,6 +37,7 @@ import plistlib
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Literal
@@ -1999,6 +2000,9 @@ class WorkerAgent:
     # -----------------------------------------------------------------------
 
     def _burden_loop(self) -> None:
+        consecutive_failures = 0
+        last_warn_mono: float | None = None
+        warn_interval_sec = 60.0
         while not self._stop_event.wait(timeout=self._config.burden_interval_sec):
             if self._stop_event.is_set():
                 break
@@ -2015,8 +2019,53 @@ class WorkerAgent:
                 except NotFoundError:
                     if not self._shutdown_requested and not self._stop_event.is_set():
                         self._register_once(telemetry=telemetry)
-            except Exception:
+                if consecutive_failures >= 3:
+                    msg = (
+                        f"[fast-worker] node {self._node_id}: coordinator heartbeat recovered "
+                        f"after {consecutive_failures} consecutive failure(s)\n"
+                    )
+                    logger.warning(msg.strip())
+                    try:
+                        sys.stderr.write(msg)
+                        sys.stderr.flush()
+                    except OSError:
+                        pass
+                consecutive_failures = 0
+                last_warn_mono = None
+            except Exception as exc:
+                consecutive_failures += 1
                 logger.debug("WorkerAgent(%s) burden heartbeat tick failed", self._node_id, exc_info=True)
+                now_mono = time.monotonic()
+                should_warn = consecutive_failures == 3 or (
+                    consecutive_failures > 3
+                    and last_warn_mono is not None
+                    and (now_mono - last_warn_mono) >= warn_interval_sec
+                )
+                if should_warn and not self._stop_event.is_set():
+                    last_warn_mono = now_mono
+                    err_text = str(exc)
+                    hint = ""
+                    low_err = err_text.lower()
+                    is_ehostunreach = (
+                        getattr(exc, "errno", None) == 65
+                        or "errno 65" in low_err
+                        or "no route to host" in low_err
+                    )
+                    if sys.platform == "darwin" and is_ehostunreach:
+                        hint = (
+                            " (macOS Local Network Privacy blocks user LaunchAgents/orphaned "
+                            "Python on LAN; use Tailscale or run inside Terminal/tmux)"
+                        )
+                    msg = (
+                        f"[fast-worker] WARNING: node {self._node_id} heartbeat failed "
+                        f"({consecutive_failures}x): {type(exc).__name__}: {err_text}{hint}\n"
+                    )
+                    logger.warning(msg.strip())
+                    try:
+                        sys.stderr.write(msg)
+                        sys.stderr.flush()
+                    except OSError:
+                        pass
 
     # -----------------------------------------------------------------------
     # Pull Claim Loop & Strict Reservation State Machine

@@ -4813,3 +4813,211 @@ def test_agent_p2_hardening_weights_log_shipper_flock_nonblocking_cltm_quiescenc
     assert assessment_mem.allow_strict_bench is False
     assert tel_mem.active_jobs == 1
     assert tel_mem.active_gpu_slots == 0
+
+
+def test_fs_zk8k_agent_strict_reservation_waits_for_cltm_cooldown_without_gpu_livelock(
+    tmp_path: Path,
+) -> None:
+    """fs-zk8k: WorkerAgent holds strict reservation across GPU drain + multi-slice CLTM cooldown
+    without pushing fake CONTENDED_EXTERNAL or allowing gpu_decode jobs to cut ahead and re-heat."""
+    store = StateStore(tmp_path / "zk8k_agent.db")
+    heartbeats_seen: list[NodeTelemetry] = []
+
+    class _StoreClient:
+        def register_node(self, node_id: str, caps: Any, *, telemetry: NodeTelemetry | None = None) -> NodeRecord:
+            return store.register_node(node_id, caps, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            heartbeats_seen.append(telemetry)
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        ) -> LeaseHeartbeatResult:
+            raw = store.renew_lease(job_id, node_id, fencing_token, lease_ttl_sec=lease_ttl_sec)
+            return LeaseHeartbeatResult.from_dict(raw)
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "released",
+        ) -> JobRecord:
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=receipt,
+                artifact_ids=artifact_ids,
+            )
+
+    probe = FakeProbe()
+    probe.update_sample(
+        free_uma_gb=32.0,
+        total_mem_gb=48.0,
+        swap_used_mib=0.0,
+        swap_total_mib=4096.0,
+        swap_free_mib=4096.0,
+        swap_delta_10s_mib=0.0,
+        vm_pressure="normal",
+        thermal_state="nominal",
+        agx_device_util_pct=0.0,
+        gpu_cltm_clamped_frac=0.0,
+    )
+    mock_exec = MockExecutor()
+
+    agent = WorkerAgent(
+        _StoreClient(),  # type: ignore[arg-type]
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            node_id="m4-zk8k",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.02,
+            strict_drain_timeout_sec=5.0,
+            strict_quiesce_wait_sec=0.08,  # Intentionally shorter than CLTM cooldown to prove multi-slice safety!
+            auto_scan_weights=False,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(lambda: store.get_node("m4-zk8k") is not None, timeout=3.0)
+
+        # 1. Start active gpu_decode job -> heats GPU CLTM to 1.00 (thermal=fair, non-critical).
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "g1.py"], est_sec=60.0, mem_gb=4.0),
+            job_id="gpu-active",
+        )
+        _wait_until(lambda: "gpu-active" in mock_exec.handles, timeout=3.0)
+        probe.update_sample(thermal_state="fair", gpu_cltm_clamped_frac=1.0)
+
+        # 2. Submit Rank-1 exclusive_bench + a shorter gpu_decode cutter.
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], est_sec=180.0, mem_gb=4.0),
+            job_id="bench-starved",
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "cutter.py"], est_sec=5.0, mem_gb=4.0),
+            job_id="gpu-cutter",
+        )
+
+        # Coordinator MUST reserve strict drain for bench-starved even while gpu_cltm_frac == 1.0!
+        _wait_until(
+            lambda: (n := store.get_node("m4-zk8k")) is not None
+            and n.reserved_strict_job_id == "bench-starved",
+            timeout=3.0,
+            message="expected strict reservation for bench-starved while gpu-active heated CLTM to 1.0",
+        )
+
+        # 3. Finish gpu-active while GPU CLTM stays at 0.80 > 0.15 for > 2x strict_quiesce_wait_sec (0.20s).
+        mock_exec.handles["gpu-active"].finish()
+        probe.update_sample(thermal_state="fair", gpu_cltm_clamped_frac=0.80, agx_device_util_pct=0.0)
+        time.sleep(0.22)
+
+        # MUST NOT push fake CONTENDED_EXTERNAL, MUST NOT admit gpu-cutter, MUST preserve reservation!
+        assert not any(hb.burden_state == BurdenState.CONTENDED_EXTERNAL for hb in heartbeats_seen)
+        assert "gpu-cutter" not in mock_exec.handles
+        assert store.get_job("gpu-cutter").state == JobState.QUEUED
+        assert store.get_node("m4-zk8k").reserved_strict_job_id == "bench-starved"
+
+        # 4. GPU CLTM cools down to 0.05 <= 0.15 -> bench-starved MUST claim & run FIRST!
+        probe.update_sample(thermal_state="nominal", gpu_cltm_clamped_frac=0.05)
+        _wait_until(
+            lambda: "bench-starved" in mock_exec.handles,
+            timeout=3.0,
+            message="expected bench-starved to claim immediately once CLTM cooled below threshold",
+        )
+        assert "gpu-cutter" not in mock_exec.handles
+        mock_exec.handles["bench-starved"].finish()
+        _wait_until(lambda: store.get_job("bench-starved").state == JobState.SUCCEEDED, timeout=3.0)
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=1.0)
+        store.close()
+
+
+def test_burden_loop_emits_rate_limited_warning_on_consecutive_heartbeat_failures_fs_jnfe(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-jnfe: consecutive heartbeat failures emit a rate-limited stderr warning + recovery notice."""
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    fail_mode = {"active": True, "calls": 0}
+    orig_hb = client.heartbeat_node
+
+    def _flaky_hb(node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+        fail_mode["calls"] += 1
+        if fail_mode["active"]:
+            raise OSError(65, "No route to host")
+        return orig_hb(node_id, telemetry)
+
+    client.heartbeat_node = _flaky_hb  # type: ignore[method-assign]
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            node_id="m5-jnfe-test",
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.03,
+            claim_poll_sec=0.5,
+        ),
+        probe=probe,
+        executor=MockExecutor(),
+    )
+    agent.start()
+    try:
+        _wait_until(lambda: fail_mode["calls"] >= 5, timeout=3.0, message="expected >=5 heartbeat attempts")
+        err1 = capsys.readouterr().err
+        assert err1.count("WARNING: node m5-jnfe-test heartbeat failed") == 1
+        assert "No route to host" in err1
+
+        # Recovery logs a single recovery line.
+        fail_mode["active"] = False
+        before = fail_mode["calls"]
+        _wait_until(lambda: fail_mode["calls"] >= before + 2, timeout=3.0)
+        err2 = capsys.readouterr().err
+        assert "coordinator heartbeat recovered" in err2
+    finally:
+        agent.shutdown(grace_sec=1.0)
+
+
