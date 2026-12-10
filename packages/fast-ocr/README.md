@@ -77,6 +77,21 @@ Measured on 48 GB M4 Pro (`macOS 26.6`) and 24 GB Base M5 (`macOS 27.2.1`) ([cro
 
 *(On small 2-page forced-VLM checks against stock `mlx_vlm OvisOCR2-8bit`, `FinTabNet(2)` ran `1.22-1.72x` and `OmniDocBench(2)` ran `1.51-1.53x`, `2.44-2.74x` faster than `GLM-OCR`/`LightOnOCR-2`.)* [Architecture & OCR specs](docs/OCR_RESEARCH_AND_ARCHITECTURE.md)
 
+### 6-Model VLM Comparison & Zero-Cost Hallucination Detection (Base M5, 2,490 Pages)
+
+In our pre-registered blind study ([Paper #8](../../research/08-gated-vlms-attention-hallucination/main.pdf), [blind receipt](../../research/08-gated-vlms-attention-hallucination/artifact/receipts/wave2b_blind_summary.json)), all six open-weights VLMs were evaluated head-to-head on Base M5 (`24 GB`, `0` swap growth, `0` attention-overflow pages) across `2,490` document pages (`450`/model; `240` matched control for `Qwen3-VL-4B`) under identical greedy **raw `2,048`-token** extraction with per-layer attention hooks (no `fast-ocr` cropping, zoom-recovery, or `8,192`-token budget, so absolute OCR scores sit below the full production `fast-ocr` table above):
+
+| Model | Blind Canonical Score (`N=120`) | Blind Raw Score | Error Rate (`<0.85`) | OmniDoc | FinTabNet | Zero-Cost `mwm` AUROC (ALL / `HC>2`) | Mean Speed (w/ Hooks) | Peak RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| **`OvisOCR3-0.8B` (`G1`, gated, default VLM)** | **0.5704** | **0.6455** | **57.5%** | **0.856** | **0.758** | `0.780 / 0.708` | **9.83 s/pg** | **5.50 GB** |
+| `LightOnOCR-2-1B` (`U1`, ungated) | 0.4609 | 0.5364 | 70.0% | 0.765 | 0.268 | `0.780 / 0.725` | 35.24 s/pg | 13.53 GB |
+| `GLM-OCR-0.9B` (`U2`, ungated) | 0.4384 | 0.4672 | 69.2% | 0.742 | 0.108 | `0.705 / 0.660` | 19.02 s/pg | 6.36 GB |
+| `Qwen3-VL-4B` (`U4`, ungated, `N=60` blind) | 0.4332 | 0.4897 | 70.0% | 0.745 | 0.282 | `0.848 / 0.794` | 43.43 s/pg | 7.45 GB |
+| `Gemma-4-E2B` (`U3`, ungated) | 0.4332 | 0.4764 | 81.7% | 0.600 | 0.565 | `0.892 / 0.860` | 23.97 s/pg | 9.59 GB |
+| `LightOnOCR-3-4B` (`G2`, gated) | 0.4308 | 0.5126 | 71.7% | 0.767 | 0.087 | `0.756 / 0.726` | 32.06 s/pg | 8.14 GB |
+
+- **Why `fast-ocr` defaults to `OvisOCR3-0.8B` + zero-cost `min_window_margin` Split-CRC (`--max-error-rate`):** `OvisOCR3-0.8B` beat every rival—including `4B` specialists—by **`+11.0 pp` canonical** (`+10.9 pp` raw) while running **`2.0–4.4x` faster** at the lowest peak memory (`5.50 GB`). Across **0/6** models did any raw attention-based hallucination detector (`Lookback`, `OPERA`, `VAR`, `alpha_vis`) beat free `LogprobConfidence.min_window_margin` (`0.705–0.892` ALL), and `47/48` `mwm + attention` combinations added no significant lift, because `73.1%–88.6%` of confident errors stem from truncation/repetition, structural/format mismatches, and layout omissions rather than visual-ink misreads.
+
 ## Limitations, Prior Art & License
 
 - **Limitations:** macOS only (`VNRecognizeTextRequest` is unavailable on Linux/Windows). M4 Pro hosts on macOS `< 27.2` run slower on Apple Vision tiny-crop ANE upscaling than macOS 27.2.1+. `latin_only=True` (`--latin-only`) prunes the output head to 140K Latin tokens for a `1.045-1.096x` speedup on known Latin-only corpora; it cannot write CJK, Cyrillic or other non-Latin text, so leave it off for mixed documents.
