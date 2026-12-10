@@ -170,18 +170,54 @@ def resolve_coreml_compiled_model(
 
 
 # Child snippet executed cleanly in `--public-python` (or current Python).
-_PUBLIC_RUNNER_SNIPPET = r"""
-from contextlib import contextmanager
-import json, os, statistics, sys, time
-from pathlib import Path
-import numpy as np
+_PUBLIC_RUNNER_BOOTSTRAP = r"""
+import json, sys
 
 cfg = json.loads(sys.argv[1])
 fast_shared_src = cfg.get("fast_shared_src")
 if fast_shared_src and fast_shared_src not in sys.path:
     sys.path.insert(0, fast_shared_src)
+"""
 
-from fast_shared.bench import get_unified_memory_footprint, interleaved_abba
+_PUBLIC_RUNNER_HELPERS = r"""
+from contextlib import contextmanager
+import json, math, numbers, os, statistics, sys, time
+from pathlib import Path
+import numpy as np
+
+from fast_shared.bench import check_roofline_bw_sanity, get_unified_memory_footprint, interleaved_abba
+
+_ROOFLINE_BW_KEYS = (
+    "gb_s", "gbps", "effective_gb_s", "effective_gbps",
+    "dram_gb_s", "dram_gbps", "bw_gb_s", "bw_gbps",
+    "read_gb_s", "read_gbps", "base_gb_s", "base_gbps",
+    "cand_gb_s", "cand_gbps",
+)
+
+def _is_finite_nonneg_real(val):
+    if not isinstance(val, numbers.Real) or isinstance(val, (bool, np.bool_)):
+        return False
+    f = float(val)
+    return math.isfinite(f) and f >= 0.0
+
+def _snapshot_weight_bytes(snap_path):
+    if not snap_path:
+        return None
+    p = Path(snap_path)
+    if not p.is_dir():
+        return None
+    total = 0
+    for pattern in ("*.safetensors", "*.npz", "pytorch_model*.bin"):
+        for fp in p.glob(pattern):
+            if not fp.is_file():
+                continue
+            try:
+                total += int(fp.stat().st_size)
+            except OSError:
+                pass
+        if total > 0:
+            break
+    return total if total > 0 else None
 
 def footprint_gb():
     fp = get_unified_memory_footprint()
@@ -232,7 +268,18 @@ def resolve_hf_snapshot(repo_id):
     snaps = sorted((repo_dir / "snapshots").glob("*")) if (repo_dir / "snapshots").is_dir() else []
     return str(snaps[-1]) if snaps else None
 
-def run_abba_pair(fn_a, fn_b, *, rounds=2, cooldown_sec=0.0, sync_fn=None, use_mlx_abba=True):
+def run_abba_pair(
+    fn_a,
+    fn_b,
+    *,
+    rounds=2,
+    cooldown_sec=0.0,
+    sync_fn=None,
+    use_mlx_abba=True,
+    working_set_bytes=None,
+    host_peak_dram_gb_s=None,
+    l2_slc_bytes=None,
+):
     def _wrap(fn):
         def _inner():
             t0 = time.perf_counter()
@@ -240,17 +287,31 @@ def run_abba_pair(fn_a, fn_b, *, rounds=2, cooldown_sec=0.0, sync_fn=None, use_m
             if sync_fn is not None:
                 sync_fn(out)
             dt = time.perf_counter() - t0
-            return {"wall_sec": dt, "payload": out}
+            rec = {"wall_sec": dt, "payload": out}
+            if isinstance(out, dict):
+                for k in ("working_set_bytes", "weight_bytes", *_ROOFLINE_BW_KEYS):
+                    if k in out and k not in rec:
+                        rec[k] = out[k]
+            return rec
         return _inner
 
     if use_mlx_abba:
         try:
+            abba_kwargs = {
+                "warmup": True,
+                "rounds": rounds,
+                "cooldown_sec": cooldown_sec,
+            }
+            if working_set_bytes is not None:
+                abba_kwargs["working_set_bytes"] = working_set_bytes
+            if host_peak_dram_gb_s is not None:
+                abba_kwargs["host_peak_dram_gb_s"] = host_peak_dram_gb_s
+            if l2_slc_bytes is not None:
+                abba_kwargs["l2_slc_bytes"] = l2_slc_bytes
             res = interleaved_abba(
                 _wrap(fn_a),
                 _wrap(fn_b),
-                warmup=True,
-                rounds=rounds,
-                cooldown_sec=cooldown_sec,
+                **abba_kwargs,
             )
             a_runs = res["A_runs"]
             b_runs = res["B_runs"]
@@ -258,7 +319,7 @@ def run_abba_pair(fn_a, fn_b, *, rounds=2, cooldown_sec=0.0, sync_fn=None, use_m
             b_med = float(statistics.median([r["wall_sec"] for r in b_runs]))
             a_drift = round(a_runs[-1]["wall_sec"] / max(a_runs[0]["wall_sec"], 1e-9), 4) if len(a_runs) >= 2 else 1.0
             b_drift = round(b_runs[-1]["wall_sec"] / max(b_runs[0]["wall_sec"], 1e-9), 4) if len(b_runs) >= 2 else 1.0
-            return {
+            out_abba = {
                 "order": res["order"],
                 "a_median_s": a_med,
                 "b_median_s": b_med,
@@ -266,7 +327,11 @@ def run_abba_pair(fn_a, fn_b, *, rounds=2, cooldown_sec=0.0, sync_fn=None, use_m
                 "b_runs": b_runs,
                 "a_drift": a_drift,
                 "b_drift": b_drift,
+                "roofline_bw_warnings": list(res.get("roofline_bw_warnings") or []),
             }
+            if res.get("env_telemetry") is not None:
+                out_abba["env_telemetry"] = res["env_telemetry"]
+            return out_abba
         except Exception:
             pass
 
@@ -287,6 +352,31 @@ def run_abba_pair(fn_a, fn_b, *, rounds=2, cooldown_sec=0.0, sync_fn=None, use_m
     b_med = float(statistics.median([r["wall_sec"] for r in b_runs]))
     a_drift = round(a_runs[-1]["wall_sec"] / max(a_runs[0]["wall_sec"], 1e-9), 4) if len(a_runs) >= 2 else 1.0
     b_drift = round(b_runs[-1]["wall_sec"] / max(b_runs[0]["wall_sec"], 1e-9), 4) if len(b_runs) >= 2 else 1.0
+    fallback_bw_warnings = []
+    for arm_tag, arm_runs in (("A", a_runs), ("B", b_runs)):
+        arm_ws = working_set_bytes
+        if arm_ws is None and arm_runs:
+            for ws_k in ("working_set_bytes", "weight_bytes"):
+                ws_vals = [float(r[ws_k]) for r in arm_runs if ws_k in r and _is_finite_nonneg_real(r[ws_k])]
+                if ws_vals:
+                    arm_ws = float(statistics.median(ws_vals))
+                    break
+        if not _is_finite_nonneg_real(arm_ws):
+            continue
+        for bw_key in _ROOFLINE_BW_KEYS:
+            vals = [float(r[bw_key]) for r in arm_runs if bw_key in r and _is_finite_nonneg_real(r[bw_key])]
+            if not vals:
+                continue
+            chk = check_roofline_bw_sanity(
+                float(statistics.median(vals)),
+                int(float(arm_ws)),
+                host_peak_dram_gb_s=host_peak_dram_gb_s,
+                l2_slc_bytes=l2_slc_bytes,
+                label=f"{arm_tag}.{bw_key}",
+                warn=False,
+            )
+            if chk["suspect"]:
+                fallback_bw_warnings.append(chk)
     return {
         "order": order,
         "a_median_s": a_med,
@@ -295,6 +385,7 @@ def run_abba_pair(fn_a, fn_b, *, rounds=2, cooldown_sec=0.0, sync_fn=None, use_m
         "b_runs": b_runs,
         "a_drift": a_drift,
         "b_drift": b_drift,
+        "roofline_bw_warnings": fallback_bw_warnings,
     }
 
 def validate_extract_schema(obj, schema_obj):
@@ -357,7 +448,9 @@ def validate_extract_schema(obj, schema_obj):
                             return False
         return True
     return all(isinstance(obj.get(k), str) and bool(obj.get(k)) for k in ("status", "text_quality", "primary_kind", "domain"))
+"""
 
+_PUBLIC_RUNNER_BODY = r"""
 pkg = cfg["package"]
 resolved_home = Path(cfg["resolved_home"])
 use_wired = bool(cfg.get("wired_limit", True))
@@ -384,6 +477,7 @@ if pkg in ("fast-bge-small", "fast-embeddinggemma-2"):
         repo_id = "mlx-community/embeddinggemma-2-8bit"
     if snap is None:
         skip(f"no local HF snapshot for {repo_id}")
+    ws_bytes = _snapshot_weight_bytes(snap)
     n_docs = 1000 if pkg == "fast-bge-small" else 512
     b_corpus = 64 if pkg == "fast-bge-small" else 32
     q_seq = 24 if pkg == "fast-bge-small" else 32
@@ -428,7 +522,10 @@ if pkg in ("fast-bge-small", "fast-embeddinggemma-2"):
                     mx.eval(te)
                 return te
 
-            abba = run_abba_pair(_run_b1, _run_corpus, rounds=2, cooldown_sec=cooldown_sec, sync_fn=_sync_mlx, use_mlx_abba=True)
+            abba = run_abba_pair(
+                _run_b1, _run_corpus, rounds=2, cooldown_sec=cooldown_sec, sync_fn=_sync_mlx,
+                use_mlx_abba=True, working_set_bytes=ws_bytes,
+            )
             b1_dt = abba["a_median_s"] / 8.0
             c_dt = abba["b_median_s"]
             fp_gb, rss_gb = footprint_gb()
@@ -446,6 +543,8 @@ if pkg in ("fast-bge-small", "fast-embeddinggemma-2"):
                 "peak_footprint_gb": fp_gb,
                 "rss_gb": rss_gb,
                 "load_s": round(load_s, 3),
+                **({"working_set_bytes": ws_bytes} if ws_bytes is not None else {}),
+                "roofline_bw_warnings": list(abba.get("roofline_bw_warnings") or []),
                 "highlight": f"mlx-embeddings: {tok_s:,.0f} tok/s (B=1 {b1_dt * 1000.0:.2f}ms)",
             }), flush=True)
             raise SystemExit(0)
@@ -493,7 +592,10 @@ if pkg in ("fast-bge-small", "fast-embeddinggemma-2"):
                         mx.eval(last)
                     return last
 
-                abba = run_abba_pair(_run_b1, _run_corpus, rounds=2, cooldown_sec=cooldown_sec, sync_fn=_sync_vlm, use_mlx_abba=True)
+                abba = run_abba_pair(
+                    _run_b1, _run_corpus, rounds=2, cooldown_sec=cooldown_sec, sync_fn=_sync_vlm,
+                    use_mlx_abba=True, working_set_bytes=ws_bytes,
+                )
                 b1_dt = abba["a_median_s"] / 8.0
                 c_dt = abba["b_median_s"]
                 fp_gb, rss_gb = footprint_gb()
@@ -511,6 +613,8 @@ if pkg in ("fast-bge-small", "fast-embeddinggemma-2"):
                     "peak_footprint_gb": fp_gb,
                     "rss_gb": rss_gb,
                     "load_s": round(load_s, 3),
+                    **({"working_set_bytes": ws_bytes} if ws_bytes is not None else {}),
+                    "roofline_bw_warnings": list(abba.get("roofline_bw_warnings") or []),
                     "highlight": f"mlx_vlm-embedding: {tok_s:,.0f} tok/s (B=1 {b1_dt * 1000.0:.2f}ms)",
                 }), flush=True)
                 raise SystemExit(0)
@@ -560,7 +664,10 @@ if pkg in ("fast-bge-small", "fast-embeddinggemma-2"):
             for bi, bm in batches:
                 _ = model(input_ids=bi, attention_mask=bm)
 
-        abba = run_abba_pair(_run_q, _run_c, rounds=2, cooldown_sec=cooldown_sec, sync_fn=_sync_mps, use_mlx_abba=False)
+        abba = run_abba_pair(
+            _run_q, _run_c, rounds=2, cooldown_sec=cooldown_sec, sync_fn=_sync_mps,
+            use_mlx_abba=False, working_set_bytes=ws_bytes,
+        )
         b1_dt = abba["a_median_s"] / 10.0
         c_dt = abba["b_median_s"]
     fp_gb, rss_gb = footprint_gb()
@@ -578,6 +685,8 @@ if pkg in ("fast-bge-small", "fast-embeddinggemma-2"):
         "peak_footprint_gb": fp_gb,
         "rss_gb": rss_gb,
         "load_s": round(load_s, 3),
+        **({"working_set_bytes": ws_bytes} if ws_bytes is not None else {}),
+        "roofline_bw_warnings": list(abba.get("roofline_bw_warnings") or []),
         "highlight": f"transformers-mps: {tok_s:,.0f} tok/s (B=1 {b1_dt * 1000.0:.2f}ms)",
     }), flush=True)
 
@@ -590,6 +699,7 @@ elif pkg == "fast-gemma4":
     snap = resolve_hf_snapshot("lmstudio-community/gemma-4-E2B-it-MLX-4bit")
     if snap is None:
         skip("no local HF snapshot for lmstudio-community/gemma-4-E2B-it-MLX-4bit")
+    ws_bytes = _snapshot_weight_bytes(snap)
 
     fix_dir = resolved_home / "tests" / "fixtures"
     sys_p_path = fix_dir / "sys_extract_v1.txt"
@@ -643,8 +753,15 @@ elif pkg == "fast-gemma4":
         def _run_b64():
             return mlx_vlm.batch_generate(model, processor, prompts=batch_fmts, max_tokens=512, verbose=False)
 
-        abba = run_abba_pair(_run_b1, _run_b64, rounds=2, cooldown_sec=cooldown_sec, sync_fn=_sync_mlx, use_mlx_abba=True)
-        abba_b4 = run_abba_pair(_run_b1, _run_b4, rounds=1, cooldown_sec=cooldown_sec, sync_fn=_sync_mlx, use_mlx_abba=True)
+        abba = run_abba_pair(
+            _run_b1, _run_b64, rounds=2, cooldown_sec=cooldown_sec, sync_fn=_sync_mlx,
+            use_mlx_abba=True, working_set_bytes=ws_bytes,
+        )
+        abba_b4 = run_abba_pair(
+            _run_b1, _run_b4, rounds=1, cooldown_sec=cooldown_sec, sync_fn=_sync_mlx,
+            use_mlx_abba=True, working_set_bytes=ws_bytes,
+        )
+        bw_warnings = [*abba.get("roofline_bw_warnings", []), *abba_b4.get("roofline_bw_warnings", [])]
         dt_b1 = abba["a_median_s"]
         dt_b4 = abba_b4["b_median_s"]
         dt_batch = abba["b_median_s"]
@@ -710,6 +827,8 @@ elif pkg == "fast-gemma4":
             "peak_footprint_gb": fp_gb,
             "rss_gb": rss_gb,
             "load_s": round(load_s, 3),
+            **({"working_set_bytes": ws_bytes} if ws_bytes is not None else {}),
+            "roofline_bw_warnings": bw_warnings,
             "highlight": (
                 f"mlx_vlm B={b_sz}: {dec_tps:.1f} dec tok/s ({valid_docs_s:.2f} valid docs/s, "
                 f"schema={valid_schema}/{b_sz}, json={valid_json}/{b_sz}, peak={peak_gb:.2f}GB; B=1 {b1_e2e_tps:.1f} tok/s)"
@@ -728,6 +847,7 @@ elif pkg == "fast-gpt-oss":
     )
     if snap is None:
         skip("no local HF snapshot for mlx-community/gpt-oss-20b-MXFP4-Q8 (or MXFP4-Q4)")
+    ws_bytes = _snapshot_weight_bytes(snap)
 
     with mlx_wired_scope(use_wired):
         t0 = time.perf_counter()
@@ -749,7 +869,10 @@ elif pkg == "fast-gpt-oss":
                 return mlx_lm.batch_generate(model, tokenizer, prompts=[p_ids] * 8, max_tokens=128, verbose=False)
             return mlx_lm.generate(model, tokenizer, prompt=prompt, max_tokens=128, verbose=False)
 
-        abba = run_abba_pair(_run_b1, _run_b8, rounds=2, cooldown_sec=cooldown_sec, sync_fn=_sync_mlx, use_mlx_abba=True)
+        abba = run_abba_pair(
+            _run_b1, _run_b8, rounds=2, cooldown_sec=cooldown_sec, sync_fn=_sync_mlx,
+            use_mlx_abba=True, working_set_bytes=ws_bytes,
+        )
         dt_1 = abba["a_median_s"]
         text_out = abba["a_runs"][-1]["payload"]
         out_toks = max(1, len(tokenizer.encode(text_out)))
@@ -781,6 +904,8 @@ elif pkg == "fast-gpt-oss":
             "peak_footprint_gb": fp_gb,
             "rss_gb": rss_gb,
             "load_s": round(load_s, 3),
+            **({"working_set_bytes": ws_bytes} if ws_bytes is not None else {}),
+            "roofline_bw_warnings": list(abba.get("roofline_bw_warnings") or []),
             "highlight": f"mlx_lm {b_label}: {batch_tps:.1f} tok/s ({docs_s:.2f} docs/s; B=1 {b1_tps:.1f} tok/s)",
         }), flush=True)
 
@@ -788,24 +913,58 @@ elif pkg == "fast-decision-models":
     sys.path.insert(0, cfg["scripts_dir"])
     from _kev_benchmark import stock_short_probe
 
+    collected_bw_warnings = []
+
+    def _run_abba_tracked(*a, **kw):
+        out_a = run_abba_pair(*a, **kw)
+        collected_bw_warnings.extend(out_a.get("roofline_bw_warnings") or [])
+        return out_a
+
     try:
         with mlx_wired_scope(use_wired):
-            result = stock_short_probe(resolved_home / "artifacts" / "kev_08b", run_abba_pair, cooldown_sec)
+            result = stock_short_probe(resolved_home / "artifacts" / "kev_08b", _run_abba_tracked, cooldown_sec)
     except (ImportError, FileNotFoundError) as exc:
         skip(str(exc))
+    if isinstance(result, dict):
+        raw_existing = result.get("roofline_bw_warnings")
+        if isinstance(raw_existing, (list, tuple)):
+            existing_bw = list(raw_existing)
+        elif isinstance(raw_existing, (dict, str)):
+            existing_bw = [raw_existing]
+        else:
+            existing_bw = []
+        result["roofline_bw_warnings"] = [*existing_bw, *collected_bw_warnings]
     print(json.dumps(result, allow_nan=False), flush=True)
 elif pkg.startswith("coreml-"):
     sys.path.insert(0, cfg["scripts_dir"])
     from _coreml_bench import run_coreml_benchmark
 
+    collected_bw_warnings = []
+
+    def _run_abba_tracked(*a, **kw):
+        out_a = run_abba_pair(*a, **kw)
+        collected_bw_warnings.extend(out_a.get("roofline_bw_warnings") or [])
+        return out_a
+
     try:
-        result = run_coreml_benchmark(pkg, run_abba_pair, cooldown_sec)
+        result = run_coreml_benchmark(pkg, _run_abba_tracked, cooldown_sec)
     except FileNotFoundError as exc:
         skip(str(exc))
+    if isinstance(result, dict):
+        raw_existing = result.get("roofline_bw_warnings")
+        if isinstance(raw_existing, (list, tuple)):
+            existing_bw = list(raw_existing)
+        elif isinstance(raw_existing, (dict, str)):
+            existing_bw = [raw_existing]
+        else:
+            existing_bw = []
+        result["roofline_bw_warnings"] = [*existing_bw, *collected_bw_warnings]
     print(json.dumps(result), flush=True)
 else:
     skip(f"no public runner registered for {pkg}")
 """
+
+_PUBLIC_RUNNER_SNIPPET = _PUBLIC_RUNNER_BOOTSTRAP + _PUBLIC_RUNNER_HELPERS + _PUBLIC_RUNNER_BODY
 
 
 def run_subprocess_with_killpg(

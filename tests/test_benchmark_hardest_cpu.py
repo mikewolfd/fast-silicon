@@ -581,3 +581,346 @@ def test_hardest_modules_zero_mlx_eager_import() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_benchmark_hardest_preserves_roofline_telemetry_and_surfaces_warnings_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from fast_shared.bench import SUSPECT_DCE_OR_CACHE_HIT_CODE, check_roofline_bw_sanity
+
+    bh = _load_script("test_bh_roofline_wiring", "benchmark_hardest.py")
+    mib = 1024 * 1024
+    fake_env = {
+        "hw_model": "Mac16,7",
+        "brand": "Apple M4 Pro",
+        "mem_gb": 48.0,
+        "host_peak_dram_gb_s": 273.0,
+        "l2_slc_bytes": 24 * mib,
+        "macos_version": "26.0",
+        "mlx_version": "0.31.1",
+    }
+    monkeypatch.setattr(bh, "collect_env_telemetry", lambda: dict(fake_env))
+    monkeypatch.setattr(bh, "check_system_quiescence", lambda: [])
+
+    clean_rec = {
+        "package": "fast-shared-cpu",
+        "category": 0,
+        "config_label": "cpu_neon",
+        "benchmark": "IVF-PQ4D-FastScan+Bitset+INT8-TopK",
+        "status": "ok",
+        "n_items": 4,
+        "valid_rate": 1.0,
+        "objective_score_e2e": 0.98,
+        "wall_sec": 0.5,
+        "effective_outcome_per_sec": 7.84,
+        "per_item_effective_scores": [1.0, 1.0, 1.0, 0.92],
+        "gate_verdict": "PASS",
+        "gate_reasons": [],
+        "memory_4bucket_gb": {},
+        "diagnostics": {},
+        "sub_benchmarks": {},
+    }
+    monkeypatch.setattr(bh, "run_cpu_vpack_kernel_leg", lambda **_kw: dict(clean_rec))
+
+    # 1. Dry-run and clean run preserve host_peak_dram_gb_s & l2_slc_bytes, and emit no warning section when clean.
+    assert bh.main(["--only-cpu", "--dry-run"]) == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["environment"]["host_peak_dram_gb_s"] == 273.0
+    assert dry["environment"]["l2_slc_bytes"] == 24 * mib
+
+    clean_json = tmp_path / "clean.json"
+    clean_md = tmp_path / "clean.md"
+    assert bh.main(["--only-cpu", "--text-2m", "--json-out", str(clean_json), "--markdown-out", str(clean_md)]) == 0
+    _ = capsys.readouterr()
+    clean_payload = json.loads(clean_json.read_text(encoding="utf-8"))
+    assert clean_payload["environment"]["host_peak_dram_gb_s"] == 273.0
+    assert clean_payload["environment"]["l2_slc_bytes"] == 24 * mib
+    assert clean_payload["roofline_bw_warnings"] == []
+    clean_md_text = clean_md.read_text(encoding="utf-8")
+    assert "Roofline BW Sanity Warnings" not in clean_md_text
+    assert SUSPECT_DCE_OR_CACHE_HIT_CODE not in clean_md_text
+
+    # 2. Carried roofline_bw_warnings (including nested ABBA copies) are preserved, deduplicated, and surfaced in Markdown.
+    bw_warn = check_roofline_bw_sanity(
+        623.14,
+        53 * mib,
+        host_peak_dram_gb_s=273.0,
+        l2_slc_bytes=24 * mib,
+        label="B.gb_s",
+    )
+    assert bw_warn["suspect"] is True
+    warn_rec = {
+        **clean_rec,
+        "roofline_bw_warnings": [bw_warn],
+        "diagnostics": {
+            "abba": {
+                "B_median": {"gb_s": 623.14, "working_set_bytes": 53 * mib},
+                "roofline_bw_warnings": [dict(bw_warn)],
+            }
+        },
+    }
+    monkeypatch.setattr(bh, "run_cpu_vpack_kernel_leg", lambda **_kw: dict(warn_rec))
+    warn_json = tmp_path / "warn.json"
+    warn_md = tmp_path / "warn.md"
+    assert bh.main(["--only-cpu", "--text-2m", "--json-out", str(warn_json), "--markdown-out", str(warn_md)]) == 0
+    _ = capsys.readouterr()
+    warn_payload = json.loads(warn_json.read_text(encoding="utf-8"))
+    assert len(warn_payload["roofline_bw_warnings"]) == 1
+    assert warn_payload["roofline_bw_warnings"][0]["code"] == SUSPECT_DCE_OR_CACHE_HIT_CODE
+    assert warn_payload["roofline_bw_warnings"][0]["package"] == "fast-shared-cpu"
+    assert warn_payload["roofline_bw_warnings"][0]["measured_gb_s"] == pytest.approx(623.14)
+    warn_md_text = warn_md.read_text(encoding="utf-8")
+    assert "## Roofline BW Sanity Warnings" in warn_md_text
+    assert SUSPECT_DCE_OR_CACHE_HIT_CODE in warn_md_text
+    assert "623.14 GB/s" in warn_md_text
+    assert "273.00 GB/s" in warn_md_text
+
+    # 3. Direct out-of-cache BW metric (>1.05x DRAM peak) without pre-computed warnings is caught; in-cache / realistic / unknown host stay silent.
+    direct_suspect = {
+        **clean_rec,
+        "package": "fast-qwen4",
+        "diagnostics": {"effective_gb_s": 400.0, "working_set_bytes": 64 * mib},
+        "sub_benchmarks": {
+            "in_cache_micro": {"gb_s": 1100.0, "working_set_bytes": 8 * mib},
+            "realistic_dram": {"gb_s": 250.0, "working_set_bytes": 64 * mib},
+        },
+    }
+    direct_warns = bh.collect_roofline_bw_warnings(
+        [direct_suspect],
+        env_meta={"chip": "Apple M4 Pro", "host_peak_dram_gb_s": 273.0, "l2_slc_bytes": 24 * mib},
+    )
+    assert len(direct_warns) == 1
+    assert direct_warns[0]["package"] == "fast-qwen4"
+    assert direct_warns[0]["label"] == "diagnostics.effective_gb_s"
+    assert direct_warns[0]["code"] == SUSPECT_DCE_OR_CACHE_HIT_CODE
+
+    direct_md = bh.render_scorecard_markdown(
+        {
+            "profile": "standard",
+            "gauntlet_manifest_sha256": "0123456789ab",
+            "total_wall_sec": 1.0,
+            "environment": {"chip": "Apple M4 Pro", "host_peak_dram_gb_s": 273.0, "l2_slc_bytes": 24 * mib},
+            "results": [direct_suspect],
+        }
+    )
+    assert "## Roofline BW Sanity Warnings" in direct_md
+    assert "400.00 GB/s" in direct_md
+
+    # Unknown host must stay fail-silent without probing the local Mac host.
+    assert bh.collect_roofline_bw_warnings(
+        [direct_suspect],
+        env_meta={"chip": "Generic x86_64 CPU", "host_peak_dram_gb_s": None, "l2_slc_bytes": None},
+    ) == []
+
+    # 4. --compare-only forwards roofline_bw_warnings when present and keeps clean output backward-compatible.
+    cmp_md = tmp_path / "cmp.md"
+    assert bh.main(["--compare-only", str(clean_json), str(warn_json), "--markdown-out", str(cmp_md)]) == 0
+    cmp_out = json.loads(capsys.readouterr().out)
+    assert len(cmp_out["roofline_bw_warnings"]) == 1
+    assert "## Roofline BW Sanity Warnings" in cmp_md.read_text(encoding="utf-8")
+
+    assert bh.main(["--compare-only", str(clean_json), str(clean_json)]) == 0
+    cmp_clean = json.loads(capsys.readouterr().out)
+    assert "roofline_bw_warnings" not in cmp_clean
+
+
+def test_benchmark_hardest_roofline_edge_cases_and_routing_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+    import fast_shared.bench as bench_mod
+
+    bh = _load_script("test_bh_roofline_edges", "benchmark_hardest.py")
+    mib = 1024 * 1024
+    m4p_env = {"chip": "Apple M4 Pro", "host_peak_dram_gb_s": 273.0, "l2_slc_bytes": 24 * mib}
+
+    # 1. P1-1: Missing / None / non-Mapping environment MUST fail silent without probing the local host.
+    probe_calls = {"n": 0}
+
+    def _forbid_probe() -> dict[str, object]:
+        probe_calls["n"] += 1
+        raise AssertionError("probe_host_hardware must not be called when environment is missing/None")
+
+    monkeypatch.setattr(bench_mod, "_HOST_DRAM_ROOFLINE_CACHE", None)
+    monkeypatch.setattr(bench_mod, "probe_host_hardware", _forbid_probe)
+
+    legacy_rec = {
+        "package": "fast-qwen4",
+        "category": 4,
+        "benchmark": "LiquidAI+BFCL",
+        "status": "ok",
+        "n_items": 4,
+        "objective_score_e2e": 0.9,
+        "wall_sec": 10.0,
+        "effective_outcome_per_sec": 0.36,
+        "per_item_effective_scores": [1.0, 1.0, 1.0, 0.6],
+        "diagnostics": {"gb_s": 900.0, "working_set_bytes": 128 * mib},
+    }
+    for missing_env in (None, "invalid", 123, []):
+        assert bh.collect_roofline_bw_warnings([legacy_rec], env_meta=missing_env) == []  # type: ignore[arg-type]
+    legacy_md = bh.render_scorecard_markdown({"profile": "standard", "results": [legacy_rec]})
+    assert "Roofline BW Sanity Warnings" not in legacy_md
+
+    legacy_base = tmp_path / "legacy_base.json"
+    legacy_cand = tmp_path / "legacy_cand.json"
+    legacy_md_out = tmp_path / "legacy_cmp.md"
+    legacy_base.write_text(json.dumps({"results": [legacy_rec]}), encoding="utf-8")
+    legacy_cand.write_text(json.dumps({"results": [legacy_rec]}), encoding="utf-8")
+    assert bh.main(["--compare-only", str(legacy_base), str(legacy_cand), "--markdown-out", str(legacy_md_out)]) == 0
+    legacy_cmp = json.loads(capsys.readouterr().out)
+    assert "roofline_bw_warnings" not in legacy_cmp
+    assert "Roofline BW Sanity Warnings" not in legacy_md_out.read_text(encoding="utf-8")
+    assert probe_calls["n"] == 0
+
+    # 2. P1-2 & P2-3: Malformed results/extra_suites/roofline_bw_warnings and empty/ok dicts never crash or synthesize noise.
+    assert bh.collect_roofline_bw_warnings(None, extra_suites=None, env_meta=m4p_env, existing_warnings=None) == []
+    assert bh.collect_roofline_bw_warnings("bad", extra_suites=123, env_meta=m4p_env, existing_warnings=42) == []
+    assert bh.collect_roofline_bw_warnings(
+        [
+            None,
+            42,
+            "not-a-dict",
+            {
+                "package": "fast-qwen4",
+                "roofline_bw_warnings": [
+                    {},
+                    {"ok": True},
+                    {"ok": True, "measured_gb_s": 210.0, "label": "A.gb_s"},
+                    {"suspect": False, "warning": "clean"},
+                    {"foo": "bar"},
+                    "   ",
+                    None,
+                    99,
+                ],
+            },
+        ],
+        extra_suites=[None, "bad", {"name": "extra", "roofline_bw_warnings": {"ok": True}}],
+        env_meta=m4p_env,
+        existing_warnings=[{}, {"ok": True}, None, 7],
+    ) == []
+
+    # Single string or single Mapping existing_warnings wraps as 1 item (never splits string chars or iterates dict keys!).
+    str_warns = bh.collect_roofline_bw_warnings(
+        [],
+        env_meta=m4p_env,
+        existing_warnings="SUSPECT_DCE_OR_CACHE_HIT: single string warning",
+    )
+    assert len(str_warns) == 1
+    assert str_warns[0]["warning"] == "SUSPECT_DCE_OR_CACHE_HIT: single string warning"
+
+    dict_warns = bh.collect_roofline_bw_warnings(
+        [],
+        env_meta=m4p_env,
+        existing_warnings={"code": "SUSPECT_DCE_OR_CACHE_HIT", "warning": "single dict warning"},
+    )
+    assert len(dict_warns) == 1
+    assert dict_warns[0]["warning"] == "single dict warning"
+
+    # 3. P2-1: working_set_bytes does NOT leak across non-inheriting containers like sub_benchmarks into unrelated diagnostics.
+    ws_isolated_rec = {
+        "package": "fast-qwen4",
+        "working_set_bytes": 64 * mib,
+        "sub_benchmarks": {
+            "tiny_kernel": {
+                "diagnostics": {"gb_s": 1200.0},
+            },
+        },
+    }
+    assert bh.collect_roofline_bw_warnings([ws_isolated_rec], env_meta=m4p_env) == []
+
+    # Direct diagnostics on rec and diagnostics inside a sub_benchmark WITH its own working_set_bytes still inherit cleanly.
+    ws_scoped_rec = {
+        "package": "fast-qwen4",
+        "working_set_bytes": 64 * mib,
+        "diagnostics": {"gb_s": 623.14},
+        "sub_benchmarks": {
+            "tiny_kernel": {"diagnostics": {"gb_s": 1200.0}},
+            "ooc_kernel": {"working_set_bytes": 64 * mib, "diagnostics": {"gb_s": 700.0}},
+        },
+    }
+    scoped_warns = bh.collect_roofline_bw_warnings([ws_scoped_rec], env_meta=m4p_env)
+    assert len(scoped_warns) == 2
+    assert {w["label"] for w in scoped_warns} == {"diagnostics.gb_s", "sub_benchmarks.ooc_kernel.diagnostics.gb_s"}
+
+    # 4. P2-2 & P1-2: Multi-record _run_outcome_package_subprocess routes top-level warnings by package & guards malformed existing.
+    child_payload = {
+        "results": [
+            {
+                "package": "fast-qwen4",
+                "category": 4,
+                "benchmark": "LiquidAI+BFCL",
+                "status": "ok",
+                "gb_s": 500.0,
+                "working_set_bytes": 64 * mib,
+                "roofline_bw_warnings": "preexisting_single_str_warning",
+            },
+            {
+                "package": "public-qwen4",
+                "category": 4,
+                "benchmark": "LiquidAI+BFCL",
+                "status": "ok",
+            },
+        ],
+        "roofline_bw_warnings": [
+            {
+                "package": "public-qwen4",
+                "code": "SUSPECT_DCE_OR_CACHE_HIT",
+                "measured_gb_s": 900.0,
+                "working_set_bytes": 64 * mib,
+                "label": "B.gb_s",
+                "warning": "public-qwen4 suspect BW",
+            },
+            {
+                "code": "SUSPECT_DCE_OR_CACHE_HIT",
+                "measured_gb_s": 750.0,
+                "working_set_bytes": 64 * mib,
+                "label": "unmatched.gb_s",
+                "warning": "unmatched top-level warning",
+            },
+        ],
+    }
+
+    def _fake_subprocess_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        out_idx = cmd.index("--json-out") + 1
+        Path(cmd[out_idx]).write_text(json.dumps(child_payload), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(bh.subprocess, "run", _fake_subprocess_run)
+    fake_args = argparse.Namespace(
+        python=sys.executable,
+        timeout_sec=30,
+        cache_dir=None,
+        lockfile=None,
+        no_wired_limit=True,
+        include_public_baselines=False,
+        public_python=None,
+        coreai_python=None,
+        pplx_mlx_path=None,
+        abba_compare=None,
+        abba_rounds=2,
+        lock_path=None,
+    )
+    recs = bh._run_outcome_package_subprocess(
+        pkg_name="fast-qwen4",
+        slice_flag="medium-2m",
+        manifest_path=tmp_path / "manifest.json",
+        extra_flags="",
+        args=fake_args,
+    )
+    assert len(recs) == 2
+    assert recs[0]["roofline_bw_warnings"][0] == "preexisting_single_str_warning"
+    assert len(recs[0]["roofline_bw_warnings"]) == 2
+    assert len(recs[1]["roofline_bw_warnings"]) == 1
+    assert recs[1]["roofline_bw_warnings"][0]["warning"] == "public-qwen4 suspect BW"
+
+    routed = bh.collect_roofline_bw_warnings(recs, env_meta=m4p_env)
+    assert len(routed) == 4
+    by_pkg = {(w.get("package"), w.get("warning")) for w in routed}
+    assert ("public-qwen4", "public-qwen4 suspect BW") in by_pkg
+    assert ("fast-qwen4", "preexisting_single_str_warning") in by_pkg
+    assert ("fast-qwen4", "unmatched top-level warning") in by_pkg
+    assert any(w.get("package") == "fast-qwen4" and w.get("measured_gb_s") == pytest.approx(500.0) for w in routed)

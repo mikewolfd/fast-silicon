@@ -38,6 +38,8 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import json
+import math
+import numbers
 import os
 from pathlib import Path
 import platform
@@ -63,7 +65,9 @@ for _pkg_src in (
 from fast_shared.bench import (
     GPU_LOCK_HELD_PATH_ENV,
     InsufficientUmaHeadroomError,
+    SUSPECT_DCE_OR_CACHE_HIT_CODE,
     SwapWindowInfo,
+    check_roofline_bw_sanity,
     check_system_quiescence,
     check_uma_headroom,
     collect_env_telemetry,
@@ -174,6 +178,261 @@ _STOCK_MLX_PAIR_FILTERS: tuple[tuple[str, str | None, str], ...] = (
     ("fast-ocr", None, "public-ovis-mlx-vlm"),
     ("fast-gemma4-vision", None, "public-ovis-mlx-vlm"),
 )
+
+_ROOFLINE_BW_METRIC_KEYS: tuple[str, ...] = (
+    "gb_s",
+    "gbps",
+    "effective_gb_s",
+    "effective_gbps",
+    "dram_gb_s",
+    "dram_gbps",
+    "bw_gb_s",
+    "bw_gbps",
+    "read_gb_s",
+    "read_gbps",
+    "base_gb_s",
+    "base_gbps",
+    "cand_gb_s",
+    "cand_gbps",
+)
+
+
+def _is_finite_nonneg_real(val: Any) -> bool:
+    if not isinstance(val, numbers.Real) or isinstance(val, (bool, np.bool_)):
+        return False
+    f = float(val)
+    return math.isfinite(f) and f >= 0.0
+
+
+def _extract_working_set_bytes(mapping: Mapping[str, Any]) -> int | None:
+    for key in ("working_set_bytes", "weight_bytes"):
+        if key in mapping and _is_finite_nonneg_real(mapping[key]):
+            return int(float(mapping[key]))
+    return None
+
+
+def _normalize_env_hw(env_meta: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(env_meta, Mapping):
+        return {}
+    hw_ctx = dict(env_meta)
+    if not hw_ctx.get("brand") and hw_ctx.get("chip"):
+        hw_ctx["brand"] = hw_ctx["chip"]
+    return hw_ctx
+
+
+def _normalize_warning_items(raw: Any) -> list[Any]:
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    if isinstance(raw, (Mapping, str)):
+        return [raw]
+    return []
+
+
+def _attach_top_level_bw_warnings(recs: list[Any], top_bw_warns: Any) -> None:
+    """Route top-level child `roofline_bw_warnings` to matching package records without misattribution."""
+    warns = _normalize_warning_items(top_bw_warns)
+    if not warns:
+        return
+    dict_recs = [r for r in recs if isinstance(r, dict)]
+    if not dict_recs:
+        return
+    for w in warns:
+        target = dict_recs[0]
+        if len(dict_recs) > 1 and isinstance(w, Mapping):
+            w_pkg = str(w.get("package") or "").strip()
+            if w_pkg:
+                matched = [r for r in dict_recs if str(r.get("package") or "").strip() == w_pkg]
+                if matched:
+                    w_cat = w.get("category")
+                    target = next(
+                        (r for r in matched if w_cat is not None and r.get("category") == w_cat),
+                        matched[0],
+                    )
+        existing = _normalize_warning_items(target.get("roofline_bw_warnings"))
+        existing.append(w)
+        target["roofline_bw_warnings"] = existing
+
+
+def collect_roofline_bw_warnings(
+    results: Any,
+    *,
+    extra_suites: Any = (),
+    env_meta: Mapping[str, Any] | None = None,
+    existing_warnings: Any = (),
+) -> list[dict[str, Any]]:
+    """Collect and deduplicate `roofline_bw_warnings` from receipts, ABBA outputs, and out-of-cache BW metrics."""
+    hw_ctx = _normalize_env_hw(env_meta)
+    collected: list[dict[str, Any]] = []
+    seen_full_keys: set[tuple[Any, ...]] = set()
+    seen_core_keys: set[tuple[Any, ...]] = set()
+
+    def _add_warning(
+        item: Any,
+        *,
+        pkg: str = "",
+        default_label: str = "",
+        dedupe_unscoped: bool = False,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        entry: dict[str, Any] | None = None
+        if isinstance(item, Mapping):
+            if item.get("suspect") is False:
+                return False, None
+            if item.get("ok") is True and item.get("suspect") is not True:
+                return False, None
+            has_signal = (
+                item.get("suspect") is True
+                or (isinstance(item.get("warning"), str) and bool(item["warning"].strip()))
+                or (isinstance(item.get("code"), str) and bool(item["code"].strip()))
+                or _is_finite_nonneg_real(item.get("measured_gb_s"))
+            )
+            if not has_signal:
+                return False, None
+            entry = dict(item)
+            if pkg and not entry.get("package"):
+                entry["package"] = pkg
+            if default_label and not entry.get("label"):
+                entry["label"] = default_label
+            if not entry.get("code"):
+                entry["code"] = SUSPECT_DCE_OR_CACHE_HIT_CODE
+            entry.setdefault("ok", False)
+            entry.setdefault("suspect", True)
+        elif isinstance(item, str) and item.strip():
+            entry = {
+                "ok": False,
+                "suspect": True,
+                "code": SUSPECT_DCE_OR_CACHE_HIT_CODE,
+                "warning": item.strip(),
+                "label": default_label,
+            }
+            if pkg:
+                entry["package"] = pkg
+        if entry is None:
+            return False, None
+
+        def _hashable_metric(val: Any) -> Any:
+            if _is_finite_nonneg_real(val):
+                return float(val)
+            return None if val is None else str(val)
+
+        core_key = (
+            str(entry.get("code") or ""),
+            str(entry.get("label") or ""),
+            _hashable_metric(entry.get("measured_gb_s")),
+            _hashable_metric(entry.get("working_set_bytes")),
+            str(entry.get("warning") or ""),
+        )
+        entry_pkg = str(entry.get("package") or "")
+        full_key = (entry_pkg, *core_key)
+        if full_key in seen_full_keys:
+            return True, entry
+        if dedupe_unscoped and not entry_pkg and core_key in seen_core_keys:
+            return True, entry
+        seen_full_keys.add(full_key)
+        seen_core_keys.add(core_key)
+        collected.append(entry)
+        return True, entry
+
+    active_ids: set[int] = set()
+
+    def _walk(
+        node: Any,
+        *,
+        pkg: str,
+        path: str,
+        inherited_ws: int | None,
+        allow_ws_inherit: bool,
+    ) -> None:
+        if isinstance(node, Mapping):
+            nid = id(node)
+            if nid in active_ids:
+                return
+            active_ids.add(nid)
+            try:
+                has_explicit = False
+                explicit_bw_pairs: set[tuple[float, int]] = set()
+                for w_item in _normalize_warning_items(node.get("roofline_bw_warnings")):
+                    added, added_entry = _add_warning(w_item, pkg=pkg, default_label=path)
+                    if added:
+                        has_explicit = True
+                        if added_entry is not None:
+                            meas = added_entry.get("measured_gb_s")
+                            w_ws = added_entry.get("working_set_bytes")
+                            if _is_finite_nonneg_real(meas) and _is_finite_nonneg_real(w_ws):
+                                explicit_bw_pairs.add((round(float(meas), 3), int(float(w_ws))))
+
+                local_ws = _extract_working_set_bytes(node)
+                eff_ws = local_ws if local_ws is not None else (inherited_ws if allow_ws_inherit else None)
+                if eff_ws is not None:
+                    for bw_key in _ROOFLINE_BW_METRIC_KEYS:
+                        if bw_key not in node:
+                            continue
+                        raw_bw = node[bw_key]
+                        if not _is_finite_nonneg_real(raw_bw):
+                            continue
+                        bw_val = float(raw_bw)
+                        if (round(bw_val, 3), eff_ws) in explicit_bw_pairs:
+                            continue
+                        lbl = f"{path}.{bw_key}" if path else bw_key
+                        chk = check_roofline_bw_sanity(
+                            bw_val,
+                            eff_ws,
+                            label=lbl,
+                            hw=hw_ctx,
+                            warn=False,
+                        )
+                        if chk["suspect"]:
+                            _add_warning(chk, pkg=pkg, default_label=lbl)
+
+                for k, v in node.items():
+                    ks = str(k)
+                    if ks == "roofline_bw_warnings" or ks in ("A_runs", "B_runs", "a_runs", "b_runs"):
+                        continue
+                    if has_explicit and ks in ("A_median", "B_median"):
+                        continue
+                    if isinstance(v, (Mapping, list, tuple)):
+                        child_path = f"{path}.{ks}" if path else ks
+                        child_inherit = ks in ("diagnostics", "A_median", "B_median")
+                        _walk(
+                            v,
+                            pkg=pkg,
+                            path=child_path,
+                            inherited_ws=eff_ws if child_inherit else None,
+                            allow_ws_inherit=child_inherit,
+                        )
+            finally:
+                active_ids.discard(nid)
+        elif isinstance(node, (list, tuple)):
+            nid = id(node)
+            if nid in active_ids:
+                return
+            active_ids.add(nid)
+            try:
+                for idx, elem in enumerate(node):
+                    if isinstance(elem, (Mapping, list, tuple)):
+                        child_path = f"{path}[{idx}]" if path else f"[{idx}]"
+                        _walk(
+                            elem,
+                            pkg=pkg,
+                            path=child_path,
+                            inherited_ws=None,
+                            allow_ws_inherit=False,
+                        )
+            finally:
+                active_ids.discard(nid)
+
+    if isinstance(results, (list, tuple)):
+        for rec in results:
+            if isinstance(rec, Mapping):
+                pkg = str(rec.get("package") or "").strip()
+                _walk(rec, pkg=pkg, path="", inherited_ws=None, allow_ws_inherit=False)
+    if isinstance(extra_suites, (list, tuple)):
+        for ex in extra_suites:
+            if isinstance(ex, Mapping):
+                ex_name = str(ex.get("name") or ex.get("package") or "").strip()
+                _walk(ex, pkg=ex_name, path="", inherited_ws=None, allow_ws_inherit=False)
+    for w_item in _normalize_warning_items(existing_warnings):
+        _add_warning(w_item, dedupe_unscoped=True)
+    return collected
 
 
 @contextmanager
@@ -846,6 +1105,41 @@ def render_scorecard_markdown(payload: Mapping[str, Any]) -> str:
                 f"{c['delta_score']:+.4f} | {sp} | {er} | `{c['verdict']}` |"
             )
 
+    bw_warnings = collect_roofline_bw_warnings(
+        payload.get("results"),
+        extra_suites=payload.get("extra_suites"),
+        env_meta=payload.get("environment"),
+        existing_warnings=payload.get("roofline_bw_warnings"),
+    )
+    if bw_warnings:
+        lines.append("")
+        lines.append("## Roofline BW Sanity Warnings")
+        lines.append(
+            f"> **Warning (`{SUSPECT_DCE_OR_CACHE_HIT_CODE}`):** {len(bw_warnings)} out-of-cache bandwidth "
+            f"reading(s) exceeded the host DRAM roofline ceiling; inspect for MLX lazy-eval DCE or warm-cache confounds."
+        )
+        for item in bw_warnings:
+            pkg = str(item.get("package") or "").strip()
+            lbl = str(item.get("label") or "").strip()
+            msg = str(item.get("warning") or "").strip()
+            if not msg:
+                code = str(item.get("code") or SUSPECT_DCE_OR_CACHE_HIT_CODE)
+                meas = item.get("measured_gb_s")
+                peak = item.get("host_peak_dram_gb_s")
+                if meas is not None and peak is not None:
+                    msg = f"{code}: measured effective BW {meas} GB/s exceeds host peak DRAM {peak} GB/s"
+                else:
+                    msg = f"{code}: out-of-cache bandwidth exceeded host DRAM roofline"
+            if pkg and lbl and not lbl.startswith(f"{pkg}."):
+                prefix = f"`{pkg}` (`{lbl}`): "
+            elif lbl:
+                prefix = f"`{lbl}`: "
+            elif pkg:
+                prefix = f"`{pkg}`: "
+            else:
+                prefix = ""
+            lines.append(f"- {prefix}{msg}")
+
     return "\n".join(lines) + "\n"
 
 
@@ -922,7 +1216,10 @@ def _run_outcome_package_subprocess(
         wall = time.perf_counter() - t0
         if tmp_json.exists() and tmp_json.stat().st_size > 0:
             data = json.loads(tmp_json.read_text(encoding="utf-8"))
-            recs = list(data.get("results", []))
+            raw_recs = data.get("results") if isinstance(data, Mapping) else None
+            recs = list(raw_recs) if isinstance(raw_recs, list) else []
+            if recs and isinstance(data, Mapping):
+                _attach_top_level_bw_warnings(recs, data.get("roofline_bw_warnings"))
             if recs:
                 return recs
         err_tail = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip().splitlines()[-8:]
@@ -1199,9 +1496,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             "comparisons": comps,
             "stock_mlx_comparisons": stock_comps,
         }
+        cand_bw_warns = collect_roofline_bw_warnings(
+            cand_doc.get("results"),
+            extra_suites=cand_doc.get("extra_suites"),
+            env_meta=cand_doc.get("environment"),
+            existing_warnings=cand_doc.get("roofline_bw_warnings"),
+        )
+        if cand_bw_warns:
+            out["roofline_bw_warnings"] = cand_bw_warns
         print(json.dumps(out, indent=2))
         if args.markdown_out:
-            md_payload = {**cand_doc, "comparisons": comps, "stock_mlx_comparisons": stock_comps}
+            md_payload = {
+                **cand_doc,
+                "comparisons": comps,
+                "stock_mlx_comparisons": stock_comps,
+                **({"roofline_bw_warnings": cand_bw_warns} if cand_bw_warns else {}),
+            }
             Path(args.markdown_out).write_text(render_scorecard_markdown(md_payload), encoding="utf-8")
         has_fail = any(c.get("verdict") == "FAIL" for c in comps)
         return 0 if (args.advisory_gates or not has_fail) else 1
@@ -1436,6 +1746,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         host_mem_gb=host_mem if host_mem > 0 else None,
     )
 
+    roofline_bw_warnings = collect_roofline_bw_warnings(
+        results,
+        extra_suites=extra_suites,
+        env_meta=env_meta,
+    )
+
     payload: dict[str, Any] = {
         "schema_version": 1,
         "timestamp_epoch": int(time.time()),
@@ -1450,6 +1766,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "hw_model": env_meta.get("hw_model"),
             "chip": env_meta.get("brand"),
             "mem_gb": env_meta.get("mem_gb"),
+            "host_peak_dram_gb_s": env_meta.get("host_peak_dram_gb_s"),
+            "l2_slc_bytes": env_meta.get("l2_slc_bytes"),
             "macos_version": env_meta.get("macos_version"),
             "mlx_version": env_meta.get("mlx_version"),
             "python_version": platform.python_version(),
@@ -1457,6 +1775,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "quiescence_warnings_start": quiescence,
         "quiescence_warnings_end": quiescence_end,
         "lock_swap_window": dict(lock_info) if isinstance(lock_info, Mapping) else None,
+        "roofline_bw_warnings": roofline_bw_warnings,
         "results": results,
         "stock_mlx_comparisons": stock_mlx_comparisons,
         "extra_suites": extra_suites,
