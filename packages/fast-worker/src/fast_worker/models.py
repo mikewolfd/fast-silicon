@@ -1003,6 +1003,8 @@ class JobRecord:
     artifact_ids: list[str] = field(default_factory=list)
     last_output_at: float | None = None
     last_log_line: str | None = None
+    phase: str | None = None
+    last_probe_at: float | None = None
 
     def __post_init__(self) -> None:
         self.state = _coerce_enum_soft(JobState, self.state)
@@ -1220,6 +1222,10 @@ class JobRecord:
                 float(self.last_output_at) if self.last_output_at is not None else None
             ),
             "last_log_line": self.last_log_line,
+            "phase": self.phase,
+            "last_probe_at": (
+                float(self.last_probe_at) if self.last_probe_at is not None else None
+            ),
         }
 
     @classmethod
@@ -1271,6 +1277,9 @@ class JobRecord:
         raw_log_line = data.get("last_log_line")
         if raw_log_line is not None and not isinstance(raw_log_line, str):
             _raise_validation("last_log_line must be a string or None")
+        raw_phase = data.get("phase")
+        if raw_phase is not None and not isinstance(raw_phase, str):
+            _raise_validation("phase must be a string or None")
 
         return cls(
             job_id=str(data["job_id"]),
@@ -1303,6 +1312,10 @@ class JobRecord:
                 data.get("last_output_at"), "last_output_at", allow_none=True
             ),
             last_log_line=sanitize_log_line(raw_log_line),
+            phase=raw_phase.strip() if isinstance(raw_phase, str) and raw_phase.strip() else None,
+            last_probe_at=_parse_float(
+                data.get("last_probe_at"), "last_probe_at", allow_none=True
+            ),
         )
 
 

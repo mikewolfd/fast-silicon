@@ -342,6 +342,7 @@ class JobHeartbeatPayload:
     lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC
     last_output_at: float | None = None
     last_log_line: str | None = None
+    phase: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -353,6 +354,8 @@ class JobHeartbeatPayload:
             payload["last_output_at"] = float(self.last_output_at)
         if self.last_log_line is not None:
             payload["last_log_line"] = sanitize_log_line(self.last_log_line)
+        if self.phase is not None:
+            payload["phase"] = str(self.phase)
         return payload
 
     @classmethod
@@ -375,12 +378,16 @@ class JobHeartbeatPayload:
         raw_line = data.get("last_log_line")
         if raw_line is not None and not isinstance(raw_line, str):
             raise ValidationError("last_log_line must be a string or None")
+        raw_phase = data.get("phase")
+        if raw_phase is not None and not isinstance(raw_phase, str):
+            raise ValidationError("phase must be a string or None")
         return cls(
             node_id=node_id,
             fencing_token=fencing_token,
             lease_ttl_sec=lease_ttl_sec,
             last_output_at=last_output_at,
             last_log_line=sanitize_log_line(raw_line),
+            phase=raw_phase.strip() if isinstance(raw_phase, str) and raw_phase.strip() else None,
         )
 
 
@@ -786,6 +793,7 @@ class CoordinatorClient(Protocol):
         lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
         last_output_at: float | None = None,
         last_log_line: str | None = None,
+        phase: str | None = None,
     ) -> LeaseHeartbeatResult:
         """POST /v1/jobs/{job_id}/heartbeat."""
         ...

@@ -3661,6 +3661,114 @@ def test_cli_bench_quiesce_soft_and_env_help_documentation_fs_p3jc(
     assert "gpu_decode" in help_text
 
 
+def test_strict_bench_quiescing_phase_and_probe_rejection_visibility_fs_392p(
+    tmp_path: Path,
+) -> None:
+    """fs-392p: strict probe renders STATE=quiescing without fake rem~+ ETA, and rejection surfaces failure_reason + last-probe time."""
+    from fast_worker import cli
+    from fast_worker.models import (
+        BurdenState,
+        JobSpec,
+        JobState,
+        NodeCapabilities,
+        NodeTelemetry,
+        Profile,
+    )
+    from fast_worker.store import StateStore
+
+    store = StateStore(tmp_path / "fs_392p.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            NodeCapabilities(os="darwin", arch="arm64", chip_family="m4", mem_gb=48.0, gpu_cores=20),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=100.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench.py"],
+                est_sec=240.0,
+                label="strict-probe-demo",
+            ),
+            job_id="job-probe-1",
+            now=100.0,
+        )
+
+        # 1. Claimed strict job enters phase="quiescing" -> status shows 'quiescing' + probe elapsed, NOT 'running' or rem~+ ETA.
+        claim = store.claim_next_job("m4-pro", now=110.0)
+        assert claim.job is not None
+        assert claim.job.state == JobState.RUNNING
+        assert claim.job.phase == "quiescing"
+
+        st_probe = store.build_cluster_status(include_why=True, now=122.0)
+        text_probe = cli._format_status_text(st_probe, include_why=True)
+        job_line_probe = next(
+            ln for ln in text_probe.splitlines() if "job-probe-1" in ln
+        )
+        assert "quiescing" in job_line_probe
+        assert "quiescence probe (12s)" in job_line_probe
+        assert "rem~" not in job_line_probe
+
+        # 2. Strict probe fails -> release_claim records failure_reason + last_probe_at; both table and --why surface them.
+        released = store.release_claim(
+            "job-probe-1",
+            "m4-pro",
+            claim.job.fencing_token,
+            reason="strict_quiescence_contended",
+            now=140.0,
+        )
+        assert released.state == JobState.QUEUED
+        assert released.attempts == 0
+        assert released.started_at is None
+        assert released.phase is None
+        assert released.failure_reason == "strict_quiescence_contended"
+        assert released.last_probe_at == 140.0
+
+        store.heartbeat_node(
+            "m4-pro",
+            NodeTelemetry(
+                burden_state=BurdenState.CONTENDED_EXTERNAL,
+                free_uma_gb=36.0,
+                agx_util_pct=34.0,
+            ),
+            now=185.0,
+        )
+        st_rej = store.build_cluster_status(include_why=True, now=185.0)
+        text_rej = cli._format_status_text(st_rej, include_why=True)
+        matching_lines = [ln for ln in text_rej.splitlines() if "job-probe-1" in ln]
+        assert len(matching_lines) == 2  # Jobs table row + Scheduler Rankings (--why) row
+        jobs_row, why_row = matching_lines[0], matching_lines[1]
+        assert "queued" in jobs_row
+        assert "last_probe=strict_quiescence_contended (45s ago)" in jobs_row
+        assert "last_probe=strict_quiescence_contended (45s ago)" in why_row
+
+        # 3. Once probe succeeds and agent reports phase="running", status flips to 'running' + real rem~+ ETA.
+        store.heartbeat_node(
+            "m4-pro",
+            NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0, agx_util_pct=0.0),
+            now=200.0,
+        )
+        claim2 = store.claim_next_job("m4-pro", now=200.0)
+        assert claim2.job is not None and claim2.job.phase == "quiescing"
+        store.renew_lease(
+            "job-probe-1",
+            "m4-pro",
+            claim2.job.fencing_token,
+            now=215.0,
+            phase="running",
+        )
+        st_run = store.build_cluster_status(include_why=False, now=225.0)
+        text_run = cli._format_status_text(st_run, include_why=False)
+        run_line = next(ln for ln in text_run.splitlines() if "job-probe-1" in ln)
+        assert "running" in run_line
+        assert "quiescing" not in run_line
+        assert "rem~+" in run_line
+    finally:
+        store.close()
+
+
+
 
 
 
