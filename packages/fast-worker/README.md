@@ -74,8 +74,10 @@ fast-worker run \
   -- .venv/bin/python scripts/stage0_probe.py
 
 # Generate OS service units (macOS launchd with ProcessType=Interactive, or rootless systemd --user)
-fast-worker install-service --role agent --print -- --coordinator http://<coord-ip>:7842 --token-file "$HOME/.config/fast-worker/token"
+fast-worker install-service --role agent --print --coordinator http://<coord-ip>:7842 --token-file "$HOME/.config/fast-worker/token"
 ```
+
+> **macOS 15+ Local Network Privacy note:** User `LaunchAgents` running raw Python binaries can be blocked by macOS Local Network Privacy (`Errno 65: No route to host`) when targeting RFC1918/LAN `.local` coordinators. For unattended remote Macs, connect over **Tailscale** (recommended), install as a system `/Library/LaunchDaemons/` unit (`UserName` set to your user), or run `fast-worker agent` inside an attributed Terminal/`tmux` session.
 
 ## Profiles & Dynamic Knobs
 
