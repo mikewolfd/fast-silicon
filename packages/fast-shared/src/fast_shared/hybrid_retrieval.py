@@ -2457,9 +2457,10 @@ class HybridRetrievalPipeline:
                 if not hasattr(p_obj, "num_docs") or (
                     not callable(getattr(p_obj, "search", None))
                     and not callable(getattr(p_obj, "search_dense", None))
+                    and not callable(getattr(p_obj, "search_maxsim", None))
                 ):
                     raise TypeError(
-                        f"dense_partitions[{pid}] of type {type(raw_p).__name__!r} must expose .num_docs and .search()/.search_dense()"
+                        f"dense_partitions[{pid}] of type {type(raw_p).__name__!r} must expose .num_docs and .search()/.search_dense()/.search_maxsim()"
                     )
                 unwrapped_parts.append(p_obj)
 
@@ -4114,6 +4115,12 @@ class HybridRetrievalPipeline:
                 eff_potas_cfg = potas_config
             _resolve_partition_calibrators(eff_potas_cal, n_parts, eff_potas_tgt, eff_potas_cfg)
 
+        eff_ms_q_vs = (
+            self.dense_partition_query_vector_spaces[eff_potas_tgt]
+            if self.dense_partition_query_vector_spaces is not None
+            else eff_q_vs
+        )
+
         global_bool_mask: np.ndarray | None = None
         allowed_docs: np.ndarray | None = None
         if allow_ids is not None or allow_mask is not None:
@@ -4127,6 +4134,33 @@ class HybridRetrievalPipeline:
                     global_bool_mask[allowed_docs] = True
 
         if q_n == 0 or self.num_docs == 0:
+            if eff_mode != "bm25":
+                if self._dense_partitions is not None and (
+                    eff_mode in ("dense", "hybrid", "dense_rerank", "hybrid_rerank", "margin_maxsim")
+                    or self.maxsim_index is None
+                ):
+                    for pid, part_obj in enumerate(self._dense_partitions):
+                        qvs_p = (
+                            self.dense_partition_query_vector_spaces[pid]
+                            if self.dense_partition_query_vector_spaces is not None
+                            else eff_q_vs
+                        )
+                        validate_vector_space_match(
+                            getattr(part_obj, "vector_space", None),
+                            qvs_p,
+                            context=f"dense_partitions[{pid}]",
+                        )
+                if self.maxsim_index is not None and eff_mode in (
+                    "maxsim",
+                    "maxsim_rerank",
+                    "margin_maxsim_rerank",
+                    "margin_maxsim",
+                ):
+                    validate_vector_space_match(
+                        getattr(self.maxsim_index, "vector_space", None),
+                        eff_ms_q_vs,
+                        context="maxsim_index",
+                    )
             return out_idx, out_sc, details, potas_results
 
         eff_agg = agg if agg is not None else self.default_agg
@@ -4220,6 +4254,17 @@ class HybridRetrievalPipeline:
                     part_qs,
                     query_vector_space=eff_q_vs,
                     global_bool_mask=global_bool_mask,
+                )
+            if self.maxsim_index is not None and eff_mode in (
+                "maxsim",
+                "maxsim_rerank",
+                "margin_maxsim_rerank",
+                "margin_maxsim",
+            ):
+                validate_vector_space_match(
+                    getattr(self.maxsim_index, "vector_space", None),
+                    eff_ms_q_vs,
+                    context="maxsim_index",
                 )
             return out_idx, out_sc, details, potas_results
 
@@ -4326,7 +4371,7 @@ class HybridRetrievalPipeline:
                         rerank_top_r=self.dense_rerank_top_r,
                         agg=ms_agg,
                         hybrid_alpha=eff_alpha,
-                        query_vector_space=eff_q_vs,
+                        query_vector_space=eff_ms_q_vs,
                         use_metal=self.dense_use_metal,
                         dense_rerank_k=self.dense_rerank_k,
                         dense_nprobe=self.dense_nprobe,
@@ -4340,6 +4385,12 @@ class HybridRetrievalPipeline:
                         allow_mask=global_bool_mask,
                     )
             else:
+                if self.maxsim_index is not None:
+                    validate_vector_space_match(
+                        getattr(self.maxsim_index, "vector_space", None),
+                        eff_ms_q_vs,
+                        context="maxsim_index",
+                    )
                 probe_k = min(self.num_docs, max(eff_k, self.margin_gap_rank + 1))
                 if self._dense_partitions is not None:
                     assert part_qs is not None
@@ -4427,7 +4478,7 @@ class HybridRetrievalPipeline:
                             rerank_top_r=self.dense_rerank_top_r,
                             agg=ms_agg,
                             hybrid_alpha=eff_alpha,
-                            query_vector_space=eff_q_vs,
+                            query_vector_space=eff_ms_q_vs,
                             use_metal=self.dense_use_metal,
                             dense_rerank_k=self.dense_rerank_k,
                             dense_nprobe=self.dense_nprobe,
@@ -4602,7 +4653,7 @@ class HybridRetrievalPipeline:
                         rerank_top_r=max(self.dense_rerank_top_r, eff_d_k),
                         agg=ms_agg,
                         hybrid_alpha=eff_alpha,
-                        query_vector_space=eff_q_vs,
+                        query_vector_space=eff_ms_q_vs,
                         use_metal=self.dense_use_metal,
                         dense_rerank_k=self.dense_rerank_k,
                         dense_nprobe=self.dense_nprobe,
@@ -5060,11 +5111,16 @@ class HybridRetrievalPipeline:
         allow_mask: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Search and return ``(top_indices, top_scores)`` of shape ``[Q, k]`` (``[k]`` for single string)."""
-        eff_k = _validate_positive_int(k, "k")
-        eff_mode = self._resolve_mode(mode)
-        eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
-        was_single = isinstance(queries, str)
-        q_list = [queries] if was_single else list(queries)
+        try:
+            eff_k = _validate_positive_int(k, "k")
+            eff_mode = self._resolve_mode(mode)
+            eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
+            was_single = isinstance(queries, str)
+            q_list = [queries] if was_single else list(queries)
+        except BaseException:
+            if self._dense_partitions is not None:
+                self._set_last_potas_results([])
+            raise
         out_idx, out_sc, _ = self._run_batch(
             q_list,
             query_vecs,
@@ -5132,11 +5188,16 @@ class HybridRetrievalPipeline:
         allow_mask: np.ndarray | None = None,
     ) -> list[HybridSearchHit] | list[list[HybridSearchHit]]:
         """Search and return rich :class:`HybridSearchHit` provenance records."""
-        eff_k = _validate_positive_int(k, "k")
-        eff_mode = self._resolve_mode(mode)
-        eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
-        was_single = isinstance(queries, str)
-        q_list = [queries] if was_single else list(queries)
+        try:
+            eff_k = _validate_positive_int(k, "k")
+            eff_mode = self._resolve_mode(mode)
+            eff_fusion_mode = self._resolve_fusion_mode(fusion_mode)
+            was_single = isinstance(queries, str)
+            q_list = [queries] if was_single else list(queries)
+        except BaseException:
+            if self._dense_partitions is not None:
+                self._set_last_potas_results([])
+            raise
         _, _, details = self._run_batch(
             q_list,
             query_vecs,

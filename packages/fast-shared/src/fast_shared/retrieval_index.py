@@ -2817,6 +2817,10 @@ class CompactRetrievalIndex:
                     )
 
             dmap = norm_maps[pid]
+            if dmap is not None and dmap.size > 0:
+                dm_max = int(dmap.max())
+                if dm_max > max_global_id:
+                    max_global_id = dm_max
             if ids_arr.size > 0:
                 max_local = int(ids_arr.max())
                 if dmap is not None:
@@ -2825,10 +2829,6 @@ class CompactRetrievalIndex:
                             f"partitions[{pid}] local doc index {max_local} out of bounds for "
                             f"doc_id_maps[{pid}] of length {dmap.size}"
                         )
-                    if dmap.size > 0:
-                        dm_max = int(dmap.max())
-                        if dm_max > max_global_id:
-                            max_global_id = dm_max
                 elif max_local > max_global_id:
                     max_global_id = max_local
 
@@ -3044,9 +3044,10 @@ class CompactRetrievalIndex:
             if not hasattr(p_obj, "num_docs") or (
                 not callable(getattr(p_obj, "search", None))
                 and not callable(getattr(p_obj, "search_dense", None))
+                and not callable(getattr(p_obj, "search_maxsim", None))
             ):
                 raise TypeError(
-                    f"partitions[{pid}] of type {type(raw_p).__name__!r} must expose .num_docs and .search()/.search_dense()"
+                    f"partitions[{pid}] of type {type(raw_p).__name__!r} must expose .num_docs and .search()/.search_dense()/.search_maxsim()"
                 )
             unwrapped_parts.append(p_obj)
 
@@ -3110,15 +3111,15 @@ class CompactRetrievalIndex:
             if isinstance(part_obj, CompactRetrievalIndex):
                 part_obj._prepare_queries(q_p, query_vector_space=qvs_p)
 
+        has_i64_ids = any(
+            dm is not None and dm.size > 0 and int(dm.max()) > _INT32_MAX for dm in norm_maps
+        ) or any(
+            isinstance(getattr(p, "doc_ids_i64", None), np.ndarray)
+            and getattr(p, "doc_ids_i64").size > 0
+            and int(getattr(p, "doc_ids_i64").max()) > _INT32_MAX
+            for p in unwrapped_parts
+        )
         if q_n == 0:
-            has_i64_ids = any(
-                dm is not None and dm.size > 0 and int(dm.max()) > _INT32_MAX for dm in norm_maps
-            ) or any(
-                isinstance(getattr(p, "doc_ids_i64", None), np.ndarray)
-                and getattr(p, "doc_ids_i64").size > 0
-                and int(getattr(p, "doc_ids_i64").max()) > _INT32_MAX
-                for p in unwrapped_parts
-            )
             empty_id_dtype = np.int64 if has_i64_ids else np.int32
             empty_i = np.empty((0, eff_k), dtype=empty_id_dtype)
             empty_s = np.empty((0, eff_k), dtype=np.float32)
@@ -3167,13 +3168,15 @@ class CompactRetrievalIndex:
             doc_id_maps=norm_maps,
             return_details=return_details,
         )
-        if was_1d:
-            if return_details:
-                m_idx, m_sc, m_det = merged  # type: ignore[misc]
-                return m_idx[0], m_sc[0], m_det[0]
-            m_idx, m_sc = merged  # type: ignore[misc]
-            return m_idx[0], m_sc[0]
-        return merged
+        if return_details:
+            m_idx, m_sc, m_det = merged  # type: ignore[misc]
+            if has_i64_ids and m_idx.dtype != np.int64:
+                m_idx = m_idx.astype(np.int64, copy=False)
+            return (m_idx[0], m_sc[0], m_det[0]) if was_1d else (m_idx, m_sc, m_det)
+        m_idx, m_sc = merged  # type: ignore[misc]
+        if has_i64_ids and m_idx.dtype != np.int64:
+            m_idx = m_idx.astype(np.int64, copy=False)
+        return (m_idx[0], m_sc[0]) if was_1d else (m_idx, m_sc)
 
 
 _INT32_MAX: int = int(np.iinfo(np.int32).max)
@@ -3560,6 +3563,7 @@ def _resolve_partition_filters(
         g_len = int(g_mask.shape[0])
         for pid, (part_obj, dmap) in enumerate(zip(partitions, doc_id_maps, strict=True)):
             n_p = int(part_obj.num_docs)
+            part_native_ids = getattr(part_obj, "doc_ids_i64", None)
             if dmap is not None:
                 if dmap.size == 0:
                     lm = np.empty((0,), dtype=np.bool_)
@@ -3570,6 +3574,22 @@ def _resolve_partition_filters(
                             f"Global allow_mask length ({g_len}) is smaller than max doc_id_maps[{pid}] ({max_id})"
                         )
                     lm = np.ascontiguousarray(g_mask[dmap], dtype=np.bool_)
+            elif (
+                isinstance(part_native_ids, np.ndarray)
+                and part_native_ids.ndim == 1
+                and int(part_native_ids.shape[0]) == n_p
+            ):
+                if n_p == 0:
+                    lm = np.empty((0,), dtype=np.bool_)
+                else:
+                    min_id = int(part_native_ids.min())
+                    max_id = int(part_native_ids.max())
+                    if min_id < 0 or max_id >= g_len:
+                        raise ValueError(
+                            f"Global allow_mask length ({g_len}) cannot index partitions[{pid}].doc_ids_i64 "
+                            f"(range [{min_id}, {max_id}])"
+                        )
+                    lm = np.ascontiguousarray(g_mask[part_native_ids], dtype=np.bool_)
             else:
                 if g_len != n_p:
                     raise ValueError(
@@ -3595,11 +3615,68 @@ def _resolve_partition_filters(
             raise ValueError(
                 f"Per-partition allow_ids length ({len(allow_ids)}) != partitions length ({n_parts})"
             )
-        for pid, (part_obj, raw_ids) in enumerate(zip(partitions, allow_ids, strict=True)):
+        for pid, (part_obj, dmap, raw_ids) in enumerate(
+            zip(partitions, doc_id_maps, allow_ids, strict=True)
+        ):
             n_p = int(part_obj.num_docs)
             if raw_ids is None:
                 local_masks.append(None)
                 n_eff_list.append(n_p)
+                continue
+            part_native_ids = getattr(part_obj, "doc_ids_i64", None)
+            has_native_ids = (
+                dmap is None
+                and isinstance(part_native_ids, np.ndarray)
+                and part_native_ids.ndim == 1
+                and int(part_native_ids.shape[0]) == n_p
+            )
+            if has_native_ids:
+                if isinstance(raw_ids, (str, bytes, bytearray)):
+                    raise TypeError(
+                        f"allow_ids[{pid}] must be an iterable of integer doc IDs or boolean ndarray, "
+                        f"not {type(raw_ids).__name__}"
+                    )
+                if isinstance(raw_ids, np.ndarray):
+                    raw_arr_p = raw_ids
+                elif isinstance(raw_ids, (set, frozenset)):
+                    raw_arr_p = np.asarray(list(raw_ids)) if raw_ids else np.empty((0,), dtype=np.int64)
+                elif isinstance(raw_ids, Sequence):
+                    raw_arr_p = np.asarray(raw_ids) if len(raw_ids) > 0 else np.empty((0,), dtype=np.int64)
+                elif isinstance(raw_ids, Iterable):
+                    vals_p = list(raw_ids)
+                    raw_arr_p = np.asarray(vals_p) if vals_p else np.empty((0,), dtype=np.int64)
+                else:
+                    raise TypeError(
+                        f"allow_ids[{pid}] must be an iterable of integer doc IDs or boolean ndarray, "
+                        f"got {type(raw_ids).__name__}"
+                    )
+                if raw_arr_p.dtype == np.bool_:
+                    _, allowed_local = _resolve_allow_filter(None, raw_arr_p, n_p)
+                    assert allowed_local is not None
+                    lm = np.zeros((n_p,), dtype=np.bool_)
+                    if allowed_local.size > 0:
+                        lm[allowed_local] = True
+                    local_masks.append(lm)
+                    n_eff_list.append(int(allowed_local.size))
+                    continue
+                if raw_arr_p.ndim > 1:
+                    raise ValueError(f"allow_ids[{pid}] must be 1D, got shape {raw_arr_p.shape}")
+                if raw_arr_p.size > 0 and not np.issubdtype(raw_arr_p.dtype, np.integer):
+                    raise ValueError(
+                        f"allow_ids[{pid}] must contain integers or booleans, got dtype={raw_arr_p.dtype}"
+                    )
+                valid_p = (
+                    np.unique(raw_arr_p.astype(np.int64, copy=False)[raw_arr_p >= 0])
+                    if raw_arr_p.size > 0
+                    else np.empty((0,), dtype=np.int64)
+                )
+                lm = (
+                    np.ascontiguousarray(np.isin(part_native_ids, valid_p), dtype=np.bool_)
+                    if (n_p > 0 and valid_p.size > 0)
+                    else np.zeros((n_p,), dtype=np.bool_)
+                )
+                local_masks.append(lm)
+                n_eff_list.append(int(np.count_nonzero(lm)))
                 continue
             _, allowed_local = _resolve_allow_filter(raw_ids, None, n_p)
             assert allowed_local is not None
@@ -3668,6 +3745,12 @@ def _partition_supports_filter(part_obj: Any) -> bool:
     search_fn = getattr(part_obj, "search", None)
     if callable(search_fn):
         return _fn_accepts_kwarg(search_fn, "allow_mask") or _fn_accepts_kwarg(search_fn, "allow_ids")
+    if bool(getattr(part_obj, "is_multi_vector", False)):
+        search_maxsim_fn = getattr(part_obj, "search_maxsim", None)
+        if callable(search_maxsim_fn):
+            return _fn_accepts_kwarg(search_maxsim_fn, "allow_mask") or _fn_accepts_kwarg(
+                search_maxsim_fn, "allow_ids"
+            )
     search_dense_fn = getattr(part_obj, "search_dense", None)
     if callable(search_dense_fn):
         return _fn_accepts_kwarg(search_dense_fn, "allow_mask") or _fn_accepts_kwarg(
@@ -3708,13 +3791,25 @@ def _search_single_partition_index(
             kw_ivf: dict[str, Any] = {"top_k": k}
             if _fn_accepts_kwarg(search_fn, "rerank_k"):
                 kw_ivf["rerank_k"] = max(int(k), min(int(rerank_top_r), max(120, int(k))))
+            if _fn_accepts_kwarg(search_fn, "cpu_backend"):
+                idx_cpu_be = getattr(part_obj, "cpu_backend", None)
+                if isinstance(idx_cpu_be, str) and idx_cpu_be and idx_cpu_be != "auto":
+                    kw_ivf["cpu_backend"] = idx_cpu_be
             if query_vector_space is not None and _fn_accepts_kwarg(search_fn, "query_vector_space"):
                 kw_ivf["query_vector_space"] = query_vector_space
             if allow_mask is not None:
                 if _fn_accepts_kwarg(search_fn, "allow_mask"):
                     kw_ivf["allow_mask"] = allow_mask
                 elif _fn_accepts_kwarg(search_fn, "allow_ids"):
-                    kw_ivf["allow_ids"] = np.flatnonzero(allow_mask).astype(np.int32)
+                    part_native_ids = getattr(part_obj, "doc_ids_i64", None)
+                    if (
+                        isinstance(part_native_ids, np.ndarray)
+                        and part_native_ids.ndim == 1
+                        and int(part_native_ids.shape[0]) == int(allow_mask.shape[0])
+                    ):
+                        kw_ivf["allow_ids"] = part_native_ids[allow_mask].astype(np.int64, copy=False)
+                    else:
+                        kw_ivf["allow_ids"] = np.flatnonzero(allow_mask).astype(np.int32)
                 else:
                     raise TypeError(
                         f"Partition index {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
@@ -3726,6 +3821,10 @@ def _search_single_partition_index(
                 kw["rerank_top_r"] = rerank_top_r
             if _fn_accepts_kwarg(search_fn, "rerank_top_f16"):
                 kw["rerank_top_f16"] = rerank_top_f16
+            if _fn_accepts_kwarg(search_fn, "cpu_backend"):
+                idx_cpu_be = getattr(part_obj, "cpu_backend", None)
+                if isinstance(idx_cpu_be, str) and idx_cpu_be and idx_cpu_be != "auto":
+                    kw["cpu_backend"] = idx_cpu_be
             if agg is not None and _fn_accepts_kwarg(search_fn, "agg"):
                 kw["agg"] = agg
             if hybrid_alpha is not None and _fn_accepts_kwarg(search_fn, "hybrid_alpha"):
@@ -3744,11 +3843,33 @@ def _search_single_partition_index(
                         f"Partition index {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
                     )
             ids, scs = search_fn(q_2d, **kw)
+    elif bool(getattr(part_obj, "is_multi_vector", False)) and callable(
+        getattr(part_obj, "search_maxsim", None)
+    ):
+        search_maxsim_fn = part_obj.search_maxsim
+        q_ms = q_2d[:, None, :] if q_2d.ndim == 2 else q_2d
+        kw_ms: dict[str, Any] = {"k": k}
+        if _fn_accepts_kwarg(search_maxsim_fn, "rerank_top_r"):
+            kw_ms["rerank_top_r"] = rerank_top_r
+        if query_vector_space is not None and _fn_accepts_kwarg(search_maxsim_fn, "query_vector_space"):
+            kw_ms["query_vector_space"] = query_vector_space
+        if use_metal is not None and _fn_accepts_kwarg(search_maxsim_fn, "use_metal"):
+            kw_ms["use_metal"] = use_metal
+        if allow_mask is not None:
+            if _fn_accepts_kwarg(search_maxsim_fn, "allow_mask"):
+                kw_ms["allow_mask"] = allow_mask
+            elif _fn_accepts_kwarg(search_maxsim_fn, "allow_ids"):
+                kw_ms["allow_ids"] = np.flatnonzero(allow_mask).astype(np.int32)
+            else:
+                raise TypeError(
+                    f"Partition index {type(part_obj).__name__!r} does not support allow_ids/allow_mask filtering"
+                )
+        ids, scs = search_maxsim_fn(q_ms, **kw_ms)
     else:
         search_dense_fn = getattr(part_obj, "search_dense", None)
         if not callable(search_dense_fn):
             raise TypeError(
-                f"Partition index {type(part_obj).__name__!r} has neither .search() nor .search_dense()"
+                f"Partition index {type(part_obj).__name__!r} has neither .search(), .search_dense(), nor .search_maxsim()"
             )
         kw_d: dict[str, Any] = {"k": k}
         if _fn_accepts_kwarg(search_dense_fn, "rerank_top_r"):

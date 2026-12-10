@@ -1666,3 +1666,328 @@ def test_vector_space_filtered_empty_p2_strict_init_and_overrides_cpu() -> None:
     assert ov_i.shape == (8,) and cal_ov1.queries_seen == 1 and cal_ov2.queries_seen == 1
     assert pipe_p3.last_potas_results[0].target_partition == 0
     assert cal_a.queries_seen == 2 and cal_b.queries_seen == 2
+
+
+def test_round2_ivf_global_mask_per_part_ids_int64_empty_cpu_backend_and_maxsim_vpack_cpu() -> None:
+    """Round-2 P1-1, P2-5, P2-6: IVF global allow_mask/per-part allow_ids, empty int64 dtype, cpu_backend, multi-vector search_maxsim."""
+    from fast_shared.retrieval_index import build_compressed_index
+    from fast_shared.vpack_ivf import IVFPQ4DIndex
+
+    rng = np.random.default_rng(20261212)
+    dim = 128
+
+    # 1. P1-1(a): Global allow_mask & boolean allow_ids on sharded, PERMUTED IVF doc_ids_i64 (doc_id_maps=None)
+    n_total = 80
+    perm = rng.permutation(n_total).astype(np.int64)
+    ids_p0 = perm[:48]
+    ids_p1 = perm[48:]
+    v_p0 = _unit_vecs(rng, int(ids_p0.size), dim)
+    v_p1 = _unit_vecs(rng, int(ids_p1.size), dim)
+    q = _unit_vecs(rng, 2, dim)
+
+    ivf0 = IVFPQ4DIndex.build(v_p0, nlist=4, doc_ids=ids_p0, cpu_backend="portable_cpp")
+    ivf1 = IVFPQ4DIndex.build(v_p1, nlist=4, doc_ids=ids_p1, cpu_backend="portable_cpp")
+
+    g_mask = np.zeros((n_total,), dtype=np.bool_)
+    allowed_global = sorted(set(ids_p0[:12].tolist()) | set(ids_p1[:8].tolist()))
+    g_mask[allowed_global] = True
+
+    gm_i, gm_s = CompactRetrievalIndex.search_partitions(
+        [ivf0, ivf1], q, k=10, candidate_k=24, allow_mask=g_mask
+    )
+    gb_i, gb_s = CompactRetrievalIndex.search_partitions(
+        [ivf0, ivf1], q, k=10, candidate_k=24, allow_ids=g_mask
+    )
+    gi_i, gi_s = CompactRetrievalIndex.search_partitions(
+        [ivf0, ivf1], q, k=10, candidate_k=24, allow_ids=allowed_global
+    )
+    allowed_set = set(allowed_global)
+    assert all(int(x) in allowed_set for row in gm_i.tolist() for x in row)
+    assert np.array_equal(gm_i, gb_i) and np.array_equal(gm_s, gb_s)
+    assert np.array_equal(gm_i, gi_i) and np.array_equal(gm_s, gi_s)
+
+    # Out-of-range global allow_mask length against native doc_ids_i64 must fail closed
+    with pytest.raises(ValueError, match="doc_ids_i64"):
+        CompactRetrievalIndex.search_partitions(
+            [ivf0, ivf1], q, k=5, allow_mask=np.ones((n_total - 10,), dtype=np.bool_)
+        )
+
+    # 2. P1-1(b): Per-partition allow_ids with 64-bit native IVFPQ4DIndex.doc_ids_i64 (doc_id_maps=[None, dmap1])
+    big_base = (1 << 33) + 123
+    ivf_64_ids = np.arange(big_base, big_base + 48, dtype=np.int64)
+    c_64_ids = np.arange(big_base + 500, big_base + 532, dtype=np.int64)
+    ivf64 = IVFPQ4DIndex.build(v_p0, nlist=4, doc_ids=ivf_64_ids, cpu_backend="portable_cpp")
+    c_idx = CompactRetrievalIndex(_unit_vecs(rng, 32, dim), mode="int8", cpu_backend="numpy")
+
+    m_ivf64 = np.zeros((48,), dtype=np.bool_)
+    m_ivf64[:10] = True
+    m_c = np.zeros((32,), dtype=np.bool_)
+    m_c[:8] = True
+    pp_i, pp_s = CompactRetrievalIndex.search_partitions(
+        [ivf64, c_idx],
+        q,
+        k=8,
+        candidate_k=20,
+        doc_id_maps=[None, c_64_ids],
+        allow_ids=[ivf_64_ids[:10].tolist(), list(range(8))],
+    )
+    pm_i, pm_s = CompactRetrievalIndex.search_partitions(
+        [ivf64, c_idx],
+        q,
+        k=8,
+        candidate_k=20,
+        doc_id_maps=[None, c_64_ids],
+        allow_mask=[m_ivf64, m_c],
+    )
+    pb_i, pb_s = CompactRetrievalIndex.search_partitions(
+        [ivf64, c_idx],
+        q,
+        k=8,
+        candidate_k=20,
+        doc_id_maps=[None, c_64_ids],
+        allow_ids=[m_ivf64, list(range(8))],
+    )
+    allowed_64 = set(ivf_64_ids[:10].tolist()) | set(c_64_ids[:8].tolist())
+    assert pp_i.dtype == np.int64
+    assert np.array_equal(pp_i, pm_i) and np.array_equal(pp_s, pm_s)
+    assert np.array_equal(pp_i, pb_i) and np.array_equal(pp_s, pb_s)
+    assert all(int(x) in allowed_64 for row in pp_i.tolist() for x in row)
+    # Confirm 64-bit IVF hits actually survived (not silently dropped!)
+    ivf_only_i, _ = CompactRetrievalIndex.search_partitions(
+        [ivf64, c_idx],
+        q,
+        k=5,
+        candidate_k=20,
+        doc_id_maps=[None, c_64_ids],
+        allow_ids=[ivf_64_ids[:10].tolist(), []],
+    )
+    assert all(int(x) in set(ivf_64_ids[:10].tolist()) for row in ivf_only_i.tolist() for x in row)
+
+    # 3. P2-5: int64 dtype preserved on Q == 0 & all-empty partitions in BOTH merge_partition_results & search_partitions
+    m0_i, m0_s = CompactRetrievalIndex.merge_partition_results(
+        [
+            (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.float32), 32),
+            (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.float32), 32),
+        ],
+        k=4,
+        doc_id_maps=[c_64_ids, c_64_ids],
+    )
+    assert m0_i.dtype == np.int64 and m0_i.shape == (0, 4) and m0_s.shape == (0, 4)
+
+    me_i, _ = CompactRetrievalIndex.merge_partition_results(
+        [
+            (np.empty((2, 0), dtype=np.int32), np.empty((2, 0), dtype=np.float32), 0),
+            (np.empty((2, 0), dtype=np.int32), np.empty((2, 0), dtype=np.float32), 0),
+        ],
+        k=4,
+        doc_id_maps=[c_64_ids, c_64_ids],
+    )
+    assert me_i.dtype == np.int64 and me_i.shape == (2, 4) and bool(np.all(me_i == -1))
+
+    # All-False allow_mask (n_eff == 0 everywhere) with native 64-bit IVF doc_ids_i64 & doc_id_maps=[None]
+    se_i, se_s, se_det = CompactRetrievalIndex.search_partitions(
+        [ivf64],
+        q,
+        k=4,
+        allow_mask=[np.zeros((48,), dtype=np.bool_)],
+        return_details=True,
+    )
+    assert se_i.dtype == np.int64 and se_i.shape == (2, 4) and bool(np.all(se_i == -1))
+    assert se_s.shape == (2, 4) and len(se_det) == 2
+
+    se1_i, se1_s = CompactRetrievalIndex.search_partitions(
+        [ivf64],
+        q[0],
+        k=4,
+        allow_mask=[np.zeros((48,), dtype=np.bool_)],
+    )
+    assert se1_i.dtype == np.int64 and se1_i.shape == (4,) and bool(np.all(se1_i == -1))
+
+    # 4. P2-6(a): cpu_backend forwarding for non-"auto" IVF search_fn
+    seen_backends: list[str | None] = []
+
+    class _SpyIVFPartition:
+        def __init__(self, cpu_backend: str) -> None:
+            self.num_docs = 6
+            self.cpu_backend = cpu_backend
+
+        def search(
+            self,
+            q_2d: np.ndarray,
+            *,
+            top_k: int = 4,
+            cpu_backend: str = "auto",
+            allow_mask: np.ndarray | None = None,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            seen_backends.append(cpu_backend)
+            qn = int(q_2d.shape[0])
+            valid = np.flatnonzero(allow_mask) if allow_mask is not None else np.arange(self.num_docs)
+            take = min(int(top_k), int(valid.size))
+            ids = np.full((qn, int(top_k)), -1, dtype=np.int64)
+            scs = np.full((qn, int(top_k)), -1e30, dtype=np.float32)
+            if take > 0:
+                ids[:, :take] = valid[:take]
+                scs[:, :take] = np.linspace(0.9, 0.2, take, dtype=np.float32)
+            return scs, ids
+
+    CompactRetrievalIndex.search_partitions(
+        [_SpyIVFPartition("portable_cpp"), _SpyIVFPartition("auto")],
+        q,
+        k=3,
+        doc_id_maps=[np.arange(0, 6), np.arange(6, 12)],
+    )
+    assert seen_backends == ["portable_cpp", "auto"]
+
+    # 5. P2-6(b): Multi-vector CompressedVPackIndex dispatches via search_maxsim (not search_dense!)
+    n_mv = 24
+    v_mv = _unit_vecs(rng, n_mv * 2, dim)
+    offs_mv = np.arange(0, (n_mv + 1) * 2, 2, dtype=np.int32)
+    mv_vpack = build_compressed_index(
+        v_mv,
+        doc_offsets=offs_mv,
+        codec="gw1b_fwht",
+        include_rerank_fp16=True,
+        use_metal=False,
+    )
+    assert mv_vpack.is_multi_vector
+    dmap_mv = np.arange(100, 100 + n_mv, dtype=np.int64)
+    dmap_c = np.arange(0, 32, dtype=np.int64)
+    mv_mask = np.zeros((n_mv,), dtype=np.bool_)
+    mv_mask[:8] = True
+    mv_i, mv_s = CompactRetrievalIndex.search_partitions(
+        [c_idx, mv_vpack],
+        q,
+        k=6,
+        candidate_k=16,
+        doc_id_maps=[dmap_c, dmap_mv],
+        allow_mask=[m_c, mv_mask],
+        use_metal=False,
+    )
+    assert "mlx" not in sys.modules
+    assert mv_i.shape == (2, 6) and mv_s.shape == (2, 6)
+    allowed_mv = set(dmap_c[:8].tolist()) | set(dmap_mv[:8].tolist())
+    assert all(int(x) in allowed_mv for row in mv_i.tolist() for x in row)
+
+
+def test_round2_hybrid_maxsim_vector_space_q0_and_pre_validation_potas_clear_cpu() -> None:
+    """Round-2 P1-2, P2-3, P2-4: eff_ms_q_vs forwarding, Q==0 vector_space checks, pre-_run_batch last_potas_results clear."""
+    rng = np.random.default_rng(20261213)
+    n0, n1 = 30, 20
+    n_total = n0 + n1
+    v0_64 = _unit_vecs(rng, n0, 64)
+    v1_512 = _unit_vecs(rng, n1, 512)
+    idx0 = CompactRetrievalIndex(v0_64, mode="int8", cpu_backend="numpy")
+    idx1_vs = CompactRetrievalIndex(
+        v1_512, mode="int8", vector_space=EMB2_Q512_QR_VECTOR_SPACE, cpu_backend="numpy"
+    )
+    # Multi-window maxsim_index in EMB2_Q512_QR_VECTOR_SPACE
+    v_ms = _unit_vecs(rng, n_total * 2, 512)
+    offs_ms = np.arange(0, (n_total + 1) * 2, 2, dtype=np.int32)
+    ms_vs = CompactRetrievalIndex(
+        v_ms,
+        doc_offsets=offs_ms,
+        mode="int8",
+        vector_space=EMB2_Q512_QR_VECTOR_SPACE,
+        cpu_backend="numpy",
+    )
+    dmap0 = np.arange(0, n0, dtype=np.int64)
+    dmap1 = np.arange(n0, n_total, dtype=np.int64)
+    texts = [f"clause {i} omega" for i in range(n_total)]
+    bm25 = BM25Index(texts, cpu_backend="numpy")
+
+    q0 = _unit_vecs(rng, 2, 64)
+    q1 = _unit_vecs(rng, 2, 512)
+    q_strs = ["omega", "omega"]
+
+    # 1. P1-2: dense_partition_query_vector_spaces[eff_potas_tgt] forwarded to maxsim_index across all maxsim modes
+    pipe_ms_vs = HybridRetrievalPipeline(
+        dense_partitions=[idx0, idx1_vs],
+        dense_partition_doc_ids=[dmap0, dmap1],
+        maxsim_index=ms_vs,
+        bm25_index=bm25,
+        doc_texts=texts,
+        reranker=_FakeLayaBackend(lambda _st, _qd: 0.75),
+        margin_threshold=10.0,
+        dense_partition_query_vector_spaces=[None, EMB2_Q512_QR_VECTOR_SPACE],
+    )
+    for mode_ok in ("maxsim", "margin_maxsim", "maxsim_rerank", "margin_maxsim_rerank"):
+        out_i, out_s = pipe_ms_vs.search(q_strs, [q0, q1], k=5, mode=mode_ok)  # type: ignore[arg-type]
+        assert out_i.shape == (2, 5) and out_s.shape == (2, 5)
+        if mode_ok == "margin_maxsim":
+            assert len(pipe_ms_vs.last_potas_results) == 2
+        else:
+            assert pipe_ms_vs.last_potas_results == []
+
+    # When potas_target_partition=0 (vector_space=None), maxsim_index (EMB2_Q512_QR) MUST fail closed
+    # on normal search, empty-filter search, AND Q == 0!
+    empty_mask = np.zeros((n_total,), dtype=np.bool_)
+    for mode_bad in ("maxsim", "margin_maxsim", "maxsim_rerank", "margin_maxsim_rerank"):
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            pipe_ms_vs.search(
+                q_strs,
+                [q0, q1],
+                k=5,
+                mode=mode_bad,  # type: ignore[arg-type]
+                potas_target_partition=0,
+            )
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            pipe_ms_vs.search(
+                q_strs,
+                [q0, q1],
+                k=5,
+                mode=mode_bad,  # type: ignore[arg-type]
+                potas_target_partition=0,
+                allow_mask=empty_mask,
+            )
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            pipe_ms_vs.search(
+                [],
+                [np.empty((0, 64), dtype=np.float32), np.empty((0, 512), dtype=np.float32)],
+                k=5,
+                mode=mode_bad,  # type: ignore[arg-type]
+                potas_target_partition=0,
+            )
+
+    # 2. P2-4: Q == 0 validates dense_partitions vector_space for dense/hybrid, while bm25 stays unaffected
+    pipe_untagged_qvs = HybridRetrievalPipeline(
+        dense_partitions=[idx0, idx1_vs],
+        dense_partition_doc_ids=[dmap0, dmap1],
+        bm25_index=bm25,
+    )
+    for dense_mode in ("dense", "hybrid"):
+        with pytest.raises(ValueError, match="Vector space mismatch"):
+            pipe_untagged_qvs.search(
+                [],
+                [np.empty((0, 64), dtype=np.float32), np.empty((0, 512), dtype=np.float32)],
+                k=5,
+                mode=dense_mode,  # type: ignore[arg-type]
+            )
+    b0_i, b0_s = pipe_untagged_qvs.search([], None, k=5, mode="bm25")
+    assert b0_i.shape == (0, 5) and b0_s.shape == (0, 5)
+
+    # 3. P2-3: Pre-_run_batch validation errors in search() & search_detailed() clear last_potas_results
+    for fn_name in ("search", "search_detailed"):
+        fn = getattr(pipe_ms_vs, fn_name)
+        pipe_ms_vs.search(q_strs, [q0, q1], k=5, mode="dense")
+        assert len(pipe_ms_vs.last_potas_results) == 2
+        with pytest.raises(ValueError, match="k must be"):
+            fn(q_strs, [q0, q1], k=0, mode="dense")
+        assert pipe_ms_vs.last_potas_results == []
+
+        pipe_ms_vs.search(q_strs, [q0, q1], k=5, mode="dense")
+        assert len(pipe_ms_vs.last_potas_results) == 2
+        with pytest.raises(ValueError, match="mode must be"):
+            fn(q_strs, [q0, q1], k=5, mode="invalid_mode")
+        assert pipe_ms_vs.last_potas_results == []
+
+        pipe_ms_vs.search(q_strs, [q0, q1], k=5, mode="dense")
+        assert len(pipe_ms_vs.last_potas_results) == 2
+        with pytest.raises(ValueError, match="fusion_mode must be"):
+            fn(q_strs, [q0, q1], k=5, mode="hybrid", fusion_mode="bogus_fusion")
+        assert pipe_ms_vs.last_potas_results == []
+
+        pipe_ms_vs.search(q_strs, [q0, q1], k=5, mode="dense")
+        assert len(pipe_ms_vs.last_potas_results) == 2
+        with pytest.raises(TypeError):
+            fn(12345, [q0, q1], k=5, mode="dense")
+        assert pipe_ms_vs.last_potas_results == []
