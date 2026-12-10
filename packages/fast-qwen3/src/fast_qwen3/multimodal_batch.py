@@ -833,11 +833,11 @@ def batched_multimodal_generate(
                 q_kpos = mx.arange(c0, c1, dtype=mx.int32)[None, None, :, None]
                 k_pos_c = mx.arange(c1, dtype=mx.int32)[None, None, None, :]
                 suf_end_c = mx.array(prompt_lens, dtype=mx.int32)[:, None, None, None]
-                allow_c = (k_pos_c < suf_end_c) & (k_pos_c <= q_kpos)
+                allow_c = ((k_pos_c < suf_end_c) & (k_pos_c <= q_kpos)) | ((suf_end_c <= 0) & (k_pos_c == q_kpos))
                 mask_c: str | mx.array = mx.where(
                     allow_c,
                     mx.array(0.0, dtype=mx.bfloat16),
-                    mx.array(-1e9, dtype=mx.bfloat16),
+                    mx.array(-float("inf"), dtype=mx.bfloat16),
                 )
             else:
                 mask_c = "causal"
@@ -1111,7 +1111,7 @@ def batched_multimodal_generate(
                 d_mask_s: str | mx.array = mx.where(
                     allow,
                     mx.array(0.0, dtype=mx.bfloat16),
-                    mx.array(-1e9, dtype=mx.bfloat16),
+                    mx.array(-float("inf"), dtype=mx.bfloat16),
                 )
             else:
                 d_mask_s = "causal"

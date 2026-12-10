@@ -1567,7 +1567,7 @@ class Qwen4SparseMoeBlock(nn.Module):
         # without mutating `self.shared_expert_gate` so module-tree / 0.0 ULP pack() invariants hold
         # while fused `b1.moe_route_b1` / `b1.moe_route_b1_fp32` unlocks on all mlx-community checkpoints.
         sg = self.shared_expert_gate
-        if isinstance(sg, nn.QuantizedLinear) and sg.get("bias") is None:
+        if type(sg) is nn.QuantizedLinear and sg.get("bias") is None:
             w_deq = mx.dequantize(
                 sg.weight,
                 sg.scales,
@@ -1655,12 +1655,60 @@ class Qwen4SparseMoeBlock(nn.Module):
         return indices, scores
 
     def _fast_sg_weight(self):
-        sg_cached = getattr(self, "_sg_w_bf16", None)
-        if sg_cached is not None:
-            return sg_cached
-        if isinstance(self.shared_expert_gate, nn.Linear) and self.shared_expert_gate.get("bias") is None:
-            return self.shared_expert_gate.weight
+        sg = self.shared_expert_gate
+        if type(sg) is nn.QuantizedLinear and sg.get("bias") is None:
+            sg_cached = getattr(self, "_sg_w_bf16", None)
+            if sg_cached is not None:
+                return sg_cached
+        if type(sg) is nn.Linear and sg.get("bias") is None:
+            return sg.weight
         return None
+
+    def _project_shared_expert_gate_fp32(self, flat: mx.array, *, exact: bool = False) -> mx.array:
+        """Compute exact FP32 `shared_expert_gate` logits (`0.0` ULP batch-invariant) via hoisted FP32 router."""
+        sg = self.shared_expert_gate
+        supported = (mx.bfloat16, mx.float16, mx.float32)
+        if type(sg) is nn.Linear:
+            w = sg.weight
+            bias = sg.get("bias")
+            if (
+                flat.ndim == 2
+                and flat.dtype in supported
+                and w.ndim == 2
+                and w.shape[1] == flat.shape[1]
+                and w.dtype in supported
+                and (
+                    bias is None
+                    or (bias.ndim == 1 and bias.shape[0] == w.shape[0] and bias.dtype in supported)
+                )
+            ):
+                return b1.moe_gate_logits_fp32(flat, w, bias=bias)
+        elif type(sg) is nn.QuantizedLinear:
+            bias = sg.get("bias")
+            if flat.ndim == 2 and flat.dtype in supported:
+                w_deq = mx.dequantize(
+                    sg.weight,
+                    sg.scales,
+                    sg.get("biases"),
+                    group_size=sg.group_size,
+                    bits=sg.bits,
+                    mode=sg.mode,
+                    dtype=mx.float32,
+                )
+                if w_deq.ndim == 2 and w_deq.shape[1] == flat.shape[1] and (
+                    bias is None
+                    or (bias.ndim == 1 and bias.shape[0] == w_deq.shape[0] and bias.dtype in supported)
+                ):
+                    return b1.moe_gate_logits_fp32(flat, w_deq, bias=bias)
+        # Preserve `__call__` on subclasses (LoRA/adapters/test callables) without bypassing overrides.
+        if exact and int(flat.shape[0]) > 1:
+            raw = mx.concatenate(
+                [sg(flat[j : j + 1]) for j in range(int(flat.shape[0]))],
+                axis=0,
+            ).reshape(-1, 1)
+        else:
+            raw = _linear_rows(sg, flat).reshape(-1, 1)
+        return raw.astype(mx.float32)
 
     def _can_fast_fp32_gate(self, flat):
         if (
@@ -1737,10 +1785,11 @@ class Qwen4SparseMoeBlock(nn.Module):
         indices, scores = self.route(flat)
         down, inv_order = self.switch_mlp.forward_sorted(flat, indices)
         shared = self.shared_expert(flat)
-        sg_raw = _linear_rows(self.shared_expert_gate, flat)
         if self.fp32_router:
-            shared_gate = mx.sigmoid(sg_raw.astype(mx.float32))
+            sg_raw = self._project_shared_expert_gate_fp32(flat)
+            shared_gate = mx.sigmoid(sg_raw)
             return down, inv_order, scores.astype(mx.float32), shared, shared_gate
+        sg_raw = _linear_rows(self.shared_expert_gate, flat)
         shared_gate = mx.sigmoid(sg_raw)
         return (
             down,
@@ -1766,14 +1815,15 @@ class Qwen4SparseMoeBlock(nn.Module):
             flat_scores = scores.reshape(-1, self.top_k)
             y = self.switch_mlp(flat, flat_idx, exact=True)
             shared = self.shared_expert(x_3d, exact=True).reshape(-1, x.shape[-1])
-            sg_raw = _exact_linear(self.shared_expert_gate, x_3d).reshape(-1, 1)
             if self.fp32_router:
+                sg_raw = self._project_shared_expert_gate_fp32(flat, exact=True)
                 return (
                     y,
                     flat_scores.astype(mx.float32),
                     shared,
-                    mx.sigmoid(sg_raw.astype(mx.float32)),
+                    mx.sigmoid(sg_raw),
                 )
+            sg_raw = _exact_linear(self.shared_expert_gate, x_3d).reshape(-1, 1)
             shared_gate = mx.sigmoid(sg_raw)
             return y, flat_scores.astype(y.dtype), shared, shared_gate
         flat = x.reshape(-1, x.shape[-1])
@@ -1796,14 +1846,15 @@ class Qwen4SparseMoeBlock(nn.Module):
         indices, scores = self.route(flat)
         y = self.switch_mlp(flat, indices)
         shared = self.shared_expert(flat)
-        sg_raw = _linear_rows(self.shared_expert_gate, flat)
         if self.fp32_router:
+            sg_raw = self._project_shared_expert_gate_fp32(flat)
             return (
                 y,
                 scores.astype(mx.float32),
                 shared,
-                mx.sigmoid(sg_raw.astype(mx.float32)),
+                mx.sigmoid(sg_raw),
             )
+        sg_raw = _linear_rows(self.shared_expert_gate, flat)
         shared_gate = mx.sigmoid(sg_raw)
         return y, scores.astype(y.dtype), shared, shared_gate
 

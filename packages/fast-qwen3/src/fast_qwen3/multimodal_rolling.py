@@ -223,7 +223,7 @@ def build_ragged_attn_mask(
     else:
         q_pos = mx.arange(l_q, dtype=mx.int32)[None, None, :, None] + kv_prev
         allow = (k_pos < slot_end_arr) | ((k_pos >= kv_prev) & (k_pos <= q_pos))
-    return mx.where(allow, mx.array(0.0, dtype=mx.bfloat16), mx.array(-1e9, dtype=mx.bfloat16))
+    return mx.where(allow, mx.array(0.0, dtype=mx.bfloat16), mx.array(-float("inf"), dtype=mx.bfloat16))
 
 
 def scatter_single_item_cache_into_slot(

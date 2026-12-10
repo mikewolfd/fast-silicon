@@ -313,8 +313,7 @@ def _build_state_attn_mask(mx: Any, pad_lens: Sequence[int], s_max: int, act_dty
     q_pos = mx.arange(s_max, dtype=mx.int32)[None, None, :, None]
     k_pos = mx.arange(s_max, dtype=mx.int32)[None, None, None, :]
     allow = ((q_pos >= pl) & (k_pos >= pl) & (k_pos <= q_pos)) | ((q_pos < pl) & (k_pos == q_pos))
-    neg_fill = -65504.0 if act_dtype == getattr(mx, "float16", None) else -1e9
-    return mx.where(allow, mx.array(0.0, dtype=act_dtype), mx.array(neg_fill, dtype=act_dtype))
+    return mx.where(allow, mx.array(0.0, dtype=act_dtype), mx.array(-float("inf"), dtype=act_dtype))
 
 
 def _build_branch_attn_mask(mx: Any, owner_pads: Sequence[int], s_max: int, max_br: int, act_dtype: Any) -> Any:
@@ -324,9 +323,8 @@ def _build_branch_attn_mask(mx: Any, owner_pads: Sequence[int], s_max: int, max_
     pl = mx.array(list(owner_pads), dtype=mx.int32)[:, None, None, None]
     q_pos = mx.arange(max_br, dtype=mx.int32)[None, None, :, None] + s_max
     k_pos = mx.arange(s_max + max_br, dtype=mx.int32)[None, None, None, :]
-    allow = (k_pos >= pl) & (k_pos <= q_pos)
-    neg_fill = -65504.0 if act_dtype == getattr(mx, "float16", None) else -1e9
-    return mx.where(allow, mx.array(0.0, dtype=act_dtype), mx.array(neg_fill, dtype=act_dtype))
+    allow = ((k_pos >= pl) & (k_pos <= q_pos)) | (k_pos == q_pos)
+    return mx.where(allow, mx.array(0.0, dtype=act_dtype), mx.array(-float("inf"), dtype=act_dtype))
 
 
 def _normalize_kev_weight_key(k: str) -> str | None:

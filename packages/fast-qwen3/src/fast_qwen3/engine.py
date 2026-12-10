@@ -2247,7 +2247,7 @@ class FastQwen3Engine:
                     q_kv = mx.arange(step_w, dtype=mx.int32)[None, None, :, None] + kv_prev
                     allow = (~in_pad) & (k_pos <= q_kv)
                 d_mask_s = mx.where(
-                    allow, mx.array(0.0, dtype=mx.bfloat16), mx.array(-1e9, dtype=mx.bfloat16)
+                    allow, mx.array(0.0, dtype=mx.bfloat16), mx.array(-float("inf"), dtype=mx.bfloat16)
                 )
             else:
                 r_trig_s = None

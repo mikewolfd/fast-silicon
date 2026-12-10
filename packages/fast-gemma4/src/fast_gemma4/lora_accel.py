@@ -37,7 +37,7 @@ from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
 from fast_shared.hw_check import host_phys_memory_gib
 
-MASK_NEG_VAL = -65504.0
+MASK_NEG_VAL: float = -float("inf")
 
 
 # ---------------------------------------------------------------------------

@@ -405,6 +405,8 @@ def attend_rolling_flash_decode(
         and v_buf.dtype == dt
     ):
         eff_max = min(cap, int(max_valid))
+        if eff_max <= 0:
+            return mx.zeros_like(q)
         k_b = mx.take(k_buf[:, :eff_max, :, :], slot_idx, axis=0).transpose(0, 2, 1, 3)
         v_b = mx.take(v_buf[:, :eff_max, :, :], slot_idx, axis=0).transpose(0, 2, 1, 3)
         k_pos = mx.arange(eff_max, dtype=mx.int32)[None, None, None, :]
@@ -413,16 +415,16 @@ def attend_rolling_flash_decode(
         else:
             q_pos = (valid_arr - s_q)[:, None, None, None] + mx.arange(s_q, dtype=mx.int32)[None, None, :, None]
             allow = (k_pos < valid_arr[:, None, None, None]) & (k_pos <= q_pos)
-        nz = valid_arr > 0
-        # For valid_len == 0 rows, expose position 0 in mask (safe finite softmax) then zero output row.
-        safe_allow = mx.where(nz[:, None, None, None], allow, k_pos == 0)
-        mask_bf16 = mx.where(
+        row_has_valid = mx.any(allow, axis=-1, keepdims=True)
+        # For empty/all-masked query rows (valid_len == 0 or s_q > valid_len prefix), expose pos 0 for finite softmax then zero row.
+        safe_allow = mx.where(row_has_valid, allow, k_pos == 0)
+        mask_dt = mx.where(
             safe_allow,
-            mx.array(0.0, dtype=mx.bfloat16),
-            mx.array(-1e9, dtype=mx.bfloat16),
+            mx.array(0.0, dtype=dt),
+            mx.array(-float("inf"), dtype=dt),
         )
-        raw_out = mx.fast.scaled_dot_product_attention(q, k_b, v_b, scale=float(scale), mask=mask_bf16)
-        return mx.where(nz[:, None, None, None], raw_out, mx.zeros_like(raw_out))
+        raw_out = mx.fast.scaled_dot_product_attention(q, k_b, v_b, scale=float(scale), mask=mask_dt)
+        return mx.where(row_has_valid, raw_out, mx.zeros_like(raw_out))
 
     qc = mx.contiguous(q)
     gqa = n_q // n_kv
@@ -792,20 +794,25 @@ class RollingKVCache:
             q_pos = (valid_arr - s_q)[:, None, None, None] + mx.arange(s_q, dtype=mx.int32)[None, None, :, None]
             allow = (k_pos < valid_arr[:, None, None, None]) & (k_pos <= q_pos)
 
-        # Keep SDPA mask strictly in BF16 (never bool/int) to satisfy fast-ir-guard --strict-bool-mask.
-        mask_bf16 = mx.where(
-            allow,
-            mx.array(0.0, dtype=mx.bfloat16),
-            mx.array(-1e9, dtype=mx.bfloat16),
+        row_has_valid = mx.any(allow, axis=-1, keepdims=True)
+        # For empty/all-masked query rows (valid_len == 0 or s_q > valid_len prefix), expose pos 0 for finite softmax then zero row.
+        safe_allow = mx.where(row_has_valid, allow, k_pos == 0)
+        mask_dtype = q_b_h_1_d.dtype
+        # Keep SDPA mask strictly in Q/KV float dtype (never bool/int) to satisfy fast-ir-guard --strict-bool-mask.
+        mask_dt = mx.where(
+            safe_allow,
+            mx.array(0.0, dtype=mask_dtype),
+            mx.array(-float("inf"), dtype=mask_dtype),
         )
-        return self._run_sdpa(
+        raw_out = self._run_sdpa(
             q_b_h_1_d,
             k_b,
             v_b,
             scale=scale,
-            mask=mask_bf16,
+            mask=mask_dt,
             use_apple10_force_fused=use_apple10_force_fused,
         )
+        return mx.where(row_has_valid, raw_out, mx.zeros_like(raw_out))
 
 
 class RollingDeltaSlotCache:

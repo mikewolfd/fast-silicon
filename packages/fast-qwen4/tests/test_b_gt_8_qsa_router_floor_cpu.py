@@ -274,34 +274,34 @@ def test_fp32_router_default_engages_moe_gate_logits_fp32_for_b_gt_1_cpu(
     x_b3 = mx.array((rng.standard_normal((3, 2, 64)) * 0.4).astype(np.float32), dtype=mx.bfloat16)
 
     orig_gate_fp32 = model_mod.b1.moe_gate_logits_fp32
-    gate_calls: list[tuple[int, int]] = []
+    gate_calls: list[tuple[int, int, int]] = []
 
     def _spy_gate_fp32(x_in, w_in, *, bias=None):
-        gate_calls.append((int(x_in.shape[0]), int(x_in.shape[1])))
+        gate_calls.append((int(x_in.shape[0]), int(x_in.shape[1]), int(w_in.shape[0])))
         return orig_gate_fp32(x_in, w_in, bias=bias)
 
     monkeypatch.setattr(model_mod.b1, "moe_gate_logits_fp32", _spy_gate_fp32)
 
-    # 1. Default on B > 1 MUST call moe_gate_logits_fp32 and emit FP32 router scores!
+    # 1. Default on B > 1 MUST call moe_gate_logits_fp32 for both router gate (E=16) and shared_expert_gate (E=1)!
     gate_calls.clear()
     out_def_b3 = moe_def(x_b3)
     _, sc_def_b3 = moe_def.route(x_b3)
     mx.eval(out_def_b3, sc_def_b3)
-    assert len(gate_calls) == 2 and all(shape == (6, 64) for shape in gate_calls)
+    assert gate_calls == [(6, 64, 16), (6, 64, 1), (6, 64, 16)]
     assert sc_def_b3.dtype == mx.float32
 
-    # 2. Default on full Qwen4LanguageModel.forward_streams(B=2) calls moe_gate_logits_fp32!
+    # 2. Default on full Qwen4LanguageModel.forward_streams(B=2) calls moe_gate_logits_fp32 for gate + shared_expert_gate!
     gate_calls.clear()
     toks_b2 = mx.array([[1, 2], [3, 4]], dtype=mx.int32)
     h_b2 = model_def.forward_streams(toks_b2)
     mx.eval(h_b2)
-    assert gate_calls == [(4, 64)]
+    assert gate_calls == [(4, 64, 16), (4, 64, 1)]
 
     # 3. Default on B=1 also calls moe_gate_logits_fp32 so B=1 and B>1 stay 0.0 ULP invariant.
     gate_calls.clear()
     _, sc_def_b1 = moe_def.route(x_b1)
     mx.eval(sc_def_b1)
-    assert gate_calls == [(2, 64)]
+    assert gate_calls == [(2, 64, 16)]
     assert sc_def_b1.dtype == mx.float32
 
     # 4. Explicit fp32_router=False strictly opts out to BF16 even at B > 1.
