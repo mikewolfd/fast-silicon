@@ -417,3 +417,63 @@ def test_quantize_l5_layer_weights_r5_gauge_adaptive_cpu_parity_and_override() -
     mx.eval(f_override)  # guard: allow-eval
     assert np.array_equal(np.asarray(f_override), f_override_ref)
     assert not np.array_equal(np.asarray(f_layer), np.asarray(f_override))
+
+
+def test_rht_metal_kronecker_zero_div_source_guard() -> None:
+    """Guard (`fs-ecqs`): `_get_rht_kernel` uses Kronecker `simd_shuffle_xor`, zero runtime `pair_id / h` division."""
+    import inspect
+    from fast_shared.l5_metal import _get_rht_kernel, _rht_fwht32_reg_snippet, _rht_fwht_small_reg_snippet
+
+    src = inspect.getsource(_get_rht_kernel)
+    code_only = "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
+    assert "pair_id / h" not in code_only
+    assert "_rht_fwht32_reg_snippet" in src
+    assert "_rht_fwht_small_reg_snippet" in src
+    assert "simd_shuffle_xor" in _rht_fwht32_reg_snippet("v0", "")
+    assert "v0" in _rht_fwht_small_reg_snippet(8, "v", "")
+
+
+def test_bsep_lut_decoder_dispatch_and_constant_addrspace_guards() -> None:
+    """Guard (`fs-twyp`): R4/R5 BF16 dispatches to double-buffered 15-bit integer LUT; <=4KiB constant safe."""
+    import inspect
+    from fast_shared.l5_metal import (
+        _build_decode_header,
+        _emit_load_g64,
+        _get_l5_b_sep_lut_kernel,
+        _should_use_bsep_lut,
+    )
+
+    # Dispatch policy: R4/R5 BF16 -> LUT; R3, R4/R5 FP16, and FP32 -> scalar zero-TG-SRAM B_sep
+    assert _should_use_bsep_lut(4, mx.bfloat16) is True
+    assert _should_use_bsep_lut(5, mx.bfloat16) is True
+    assert _should_use_bsep_lut(3, mx.bfloat16) is False
+    assert _should_use_bsep_lut(4, mx.float16) is False
+    assert _should_use_bsep_lut(5, mx.float16) is False
+    assert _should_use_bsep_lut(4, mx.float32) is False
+    assert _should_use_bsep_lut(5, mx.float32) is False
+
+    # Header provides both device and constant overloads for <=4 KiB MLX buffers + 15-bit LUT helpers
+    hdr = _build_decode_header()
+    assert "load_x4(const constant bfloat16_t*" in hdr
+    assert "load_x4(const constant half*" in hdr
+    assert "load_x4(const constant float*" in hdr
+    assert "l5_load_u2(const constant uint*" in hdr
+    assert "l5_load_u4(const constant uint*" in hdr
+    assert "fill_lut16_i16_fast_half" in hdr
+    assert "dot_mask_lut16_i16_int" in hdr
+
+    # _emit_load_g64 uses address-space-safe l5_load_u2/l5_load_u4 (no hardcoded const device cast)
+    for bb in (3, 4, 5):
+        ld = _emit_load_g64(bb, 0, "w_exp")
+        assert "const device" not in ld
+        assert ("l5_load_u2" in ld) or ("l5_load_u4" in ld)
+
+    # LUT kernel uses double-buffered 4.25 KiB TG-SRAM with 1 barrier per 4 groups and builder tg_xsum
+    lut_src = inspect.getsource(_get_l5_b_sep_lut_kernel)
+    assert "tg_lut[2][4 * 264]" in lut_src
+    assert "tg_xsum[2][8]" in lut_src
+    assert "fill_lut16_i16_fast_half" in lut_src
+    assert "dot_mask_lut16_i16_int" in lut_src
+    assert lut_src.count("threadgroup_barrier") == 1
+
+
