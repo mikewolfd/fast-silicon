@@ -11,7 +11,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pytest
 
-import fast_decision_models.prefix_tree as pt_mod
+import fast_shared.prefix_tree as shared_pt_mod
 from fast_decision_models.kev_mlx import Kev08bMlxBackend
 from fast_decision_models.prefix_tree import (
     DEFAULT_CHUNK_TOKENS,
@@ -66,7 +66,7 @@ def test_prefix_tree_chain_hash_and_collision_guard_cpu(monkeypatch) -> None:
 
     # Force an artificial SHA-256 key collision and prove token-tuple verification rejects both insert and match!
     tree = PrefixTree(chunk_tokens=4, byte_budget=4096)
-    monkeypatch.setattr(pt_mod, "chain_key", lambda _parent, _toks: "deadbeef" * 8)
+    monkeypatch.setattr(shared_pt_mod, "chain_key", lambda _parent, _toks: "deadbeef" * 8)
 
     k_first = tree.insert(parent=None, tokens=[1, 2, 3, 4], depth=1, chunk=b"aaaa")
     assert k_first == "deadbeef" * 8
