@@ -28,6 +28,7 @@ import warnings
 import numpy as np
 
 from . import worker_hooks as _worker_hooks
+from .paths import artifact_completeness_score, resolve_git_worktree_primary_root
 from .agx_telemetry import (
     AgxTelemetryWindow,
     gpu_dvfs_prewarm,
@@ -2838,31 +2839,66 @@ def resolve_package_home(
     repo_root: str | Path | None = None,
     base_env: Mapping[str, str] | None = None,
 ) -> Path:
-    """Resolve effective home directory for ``pkg_name``, preferring explicit env or staged weights/models.
+    """Resolve effective home directory for ``pkg_name``, preferring explicit env or most-complete artifacts.
 
-    Matches ``benchmark_outcomes.py`` resolution semantics: explicit ``env_var`` wins, else
-    prefers a sibling standalone checkout when it holds staged artifacts that the monorepo
-    ``packages/<pkg>`` directory lacks, otherwise returns ``<repo_root>/packages/<base_pkg>``.
+    Resolution order (pure filesystem, zero subprocesses):
+      1. Explicit ``env_var`` (or canonical ``FAST_*_HOME``) wins unconditionally.
+      2. Score candidate homes by ``artifact_completeness_score`` (``weights + ane_models``
+         strictly beats ``weights``-only partial caches; ties preserve precedence):
+         ``<repo_root>/packages/<base_pkg>``, optional ``FAST_ARTIFACTS_ROOT``, direct sibling
+         ``<repo_root>.parent/<base_pkg>``, linked git worktree primary-repo package & sibling,
+         and ``$HOME/.cache/<base_pkg>`` (when ``base_env is None`` or ``"HOME"`` is in ``base_env``).
+      3. Otherwise returns ``<repo_root>/packages/<base_pkg>``.
     """
     env = os.environ if base_env is None else base_env
     base_pkg = _CANONICAL_HOME_PKG_MAP.get(pkg_name, pkg_name)
     eff_env_var = env_var or _DEFAULT_HOME_ENV_VARS.get(base_pkg) or f"{base_pkg.upper().replace('-', '_')}_HOME"
-    explicit = env.get(eff_env_var)
+    explicit = (env.get(eff_env_var) or "").strip()
     if explicit:
         return Path(explicit).expanduser().resolve()
 
     root = _find_monorepo_root(repo_root)
     mono_home = root / "packages" / base_pkg
-    sibling_home = root.parent / base_pkg
-    if not _has_artifact_subdirs(mono_home, _STRONG_ARTIFACT_SUBDIRS) and _has_artifact_subdirs(
-        sibling_home, _STRONG_ARTIFACT_SUBDIRS
-    ):
-        return sibling_home
-    if not _has_artifact_subdirs(mono_home, _ALL_ARTIFACT_SUBDIRS) and _has_artifact_subdirs(
-        sibling_home, _ALL_ARTIFACT_SUBDIRS
-    ):
-        return sibling_home
-    return mono_home
+    candidates: list[Path] = [mono_home]
+
+    art_root_env = (env.get("FAST_ARTIFACTS_ROOT") or "").strip()
+    if art_root_env:
+        art_root = Path(art_root_env).expanduser().resolve()
+        pkg_art = art_root / base_pkg
+        if (pkg_art / "artifacts").exists() or not (art_root / "artifacts").exists():
+            candidates.append(pkg_art)
+        else:
+            candidates.append(art_root)
+
+    candidates.append(root.parent / base_pkg)
+
+    primary_root = resolve_git_worktree_primary_root(root)
+    if primary_root is not None:
+        candidates.append(primary_root / "packages" / base_pkg)
+        candidates.append(primary_root.parent / base_pkg)
+
+    if base_env is None:
+        candidates.append(Path.home() / ".cache" / base_pkg)
+    elif env.get("HOME"):
+        candidates.append(Path(env["HOME"]).expanduser() / ".cache" / base_pkg)
+
+    seen: set[Path] = set()
+    best_path: Path | None = None
+    best_score: tuple[int, int, int] = (1, 0, 0)  # Require real artifact content (tier >= 2)
+    for raw in candidates:
+        try:
+            cand = raw.expanduser().resolve()
+        except (OSError, ValueError):
+            continue
+        if cand in seen:
+            continue
+        seen.add(cand)
+        score = artifact_completeness_score(cand)
+        if score > best_score:
+            best_score = score
+            best_path = cand
+
+    return best_path if best_path is not None else mono_home
 
 
 def resolve_hf_snapshot(
