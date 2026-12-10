@@ -3964,3 +3964,116 @@ def test_fp32_router_passthrough_model_from_pretrained_l5_loader_and_mtp_drafter
     finally:
         mx.set_default_device(prev_dev)
 
+
+def test_growing_kv_cache_exact_verify_shared_prefix_and_valid_lengths_cpu() -> None:
+    """Regression test for P0-1: `exact_verify_context(True)` on `GrowingKVCache` with `_shared_prefix_bf16`
+    and non-`None` `valid_lengths` preserves `0.0` step-by-step parity, logical `offset`, and `valid_lengths`."""
+    from fast_qwen3.model import GrowingKVCache, exact_verify_context
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rng = np.random.default_rng(20261210)
+        h_q, h_kv, d = 4, 2, 64
+        scale = d**-0.5
+        pre_len = 16
+        s_len = 4
+
+        # 1) BF16 shared-prefix cache under exact_verify_context(True): test both local_offset=0 and local_offset=2
+        for local_warm in (0, 2):
+            k_pre = mx.array(rng.standard_normal((1, h_kv, pre_len, d)).astype(np.float32), dtype=mx.bfloat16)
+            v_pre = mx.array(rng.standard_normal((1, h_kv, pre_len, d)).astype(np.float32), dtype=mx.bfloat16)
+            pfx = GrowingKVCache(step=16, kv_i8=False)
+            pfx.update_and_fetch(k_pre, v_pre)
+            assert pfx.offset == pre_len
+
+            c_exact = GrowingKVCache(step=16, kv_i8=False)
+            c_step = GrowingKVCache(step=16, kv_i8=False)
+            c_exact.attach_shared_prefix(pfx)
+            c_step.attach_shared_prefix(pfx)
+
+            if local_warm > 0:
+                kw = mx.array(rng.standard_normal((1, h_kv, local_warm, d)).astype(np.float32), dtype=mx.bfloat16)
+                vw = mx.array(rng.standard_normal((1, h_kv, local_warm, d)).astype(np.float32), dtype=mx.bfloat16)
+                qw = mx.array(rng.standard_normal((1, h_q, local_warm, d)).astype(np.float32), dtype=mx.bfloat16)
+                _ = c_exact.attend(qw, kw, vw, scale=scale, mask="causal")
+                _ = c_step.attend(qw, kw, vw, scale=scale, mask="causal")
+
+            q_ver = mx.array(rng.standard_normal((1, h_q, s_len, d)).astype(np.float32), dtype=mx.bfloat16)
+            k_ver = mx.array(rng.standard_normal((1, h_kv, s_len, d)).astype(np.float32), dtype=mx.bfloat16)
+            v_ver = mx.array(rng.standard_normal((1, h_kv, s_len, d)).astype(np.float32), dtype=mx.bfloat16)
+
+            with exact_verify_context(True):
+                out_exact = c_exact.attend(q_ver, k_ver, v_ver, scale=scale, mask="causal")
+
+            step_outs = [
+                c_step.attend(
+                    q_ver[:, :, j : j + 1, :],
+                    k_ver[:, :, j : j + 1, :],
+                    v_ver[:, :, j : j + 1, :],
+                    scale=scale,
+                    mask="causal",
+                )
+                for j in range(s_len)
+            ]
+            out_step = mx.concatenate(step_outs, axis=2)
+
+            # Non-tautology guard: compare against the broken pre-fix slice (prefix[:j+1] only).
+            bad_outs = [
+                mx.fast.scaled_dot_product_attention(
+                    q_ver[:, :, j : j + 1, :],
+                    k_pre[:, :, : local_warm + j + 1, :],
+                    v_pre[:, :, : local_warm + j + 1, :],
+                    scale=scale,
+                    mask=None,
+                )
+                for j in range(s_len)
+            ]
+            out_bad = mx.concatenate(bad_outs, axis=2)
+            mx.eval(out_exact, out_step, out_bad)
+
+            assert c_exact.shared_prefix_len == pre_len
+            assert c_exact._offset == local_warm + s_len
+            assert c_exact.offset == pre_len + local_warm + s_len == c_step.offset
+            max_diff = float(mx.max(mx.abs(out_exact.astype(mx.float32) - out_step.astype(mx.float32))).item())
+            assert max_diff == 0.0, f"local_warm={local_warm}: expected 0.0 diff vs T=1 decode, got {max_diff}"
+            bad_diff = float(mx.max(mx.abs(out_exact.astype(mx.float32) - out_bad.astype(mx.float32))).item())
+            assert bad_diff > 1e-2, f"Expected shared-prefix exact output to differ from truncated prefix ({bad_diff})"
+
+        # 2) Quantized GrowingKVCache (`q8`) with non-None `valid_lengths` under `exact_verify_context(True)`:
+        # valid_lengths=[2] on s_len=4 MUST advance row_ends/offset by 2 (NOT 4) and ignore padded slots 2..3.
+        init_len = 6
+        k_init = mx.array(rng.standard_normal((1, h_kv, init_len, d)).astype(np.float32), dtype=mx.bfloat16)
+        v_init = mx.array(rng.standard_normal((1, h_kv, init_len, d)).astype(np.float32), dtype=mx.bfloat16)
+
+        q_step = mx.array(rng.standard_normal((1, h_q, s_len, d)).astype(np.float32), dtype=mx.bfloat16)
+        k_step = mx.array(rng.standard_normal((1, h_kv, s_len, d)).astype(np.float32), dtype=mx.bfloat16)
+        v_step = mx.array(rng.standard_normal((1, h_kv, s_len, d)).astype(np.float32), dtype=mx.bfloat16)
+        # Put large distinct sentinel values in padded positions 2..3 so ignoring valid_lengths is immediately obvious.
+        k_step_pad = mx.concatenate([k_step[:, :, :2, :], mx.full((1, h_kv, 2, d), 50.0, dtype=mx.bfloat16)], axis=2)
+        v_step_pad = mx.concatenate([v_step[:, :, :2, :], mx.full((1, h_kv, 2, d), -50.0, dtype=mx.bfloat16)], axis=2)
+        v_lens = mx.array([2], dtype=mx.int32)
+
+        qc_exact = GrowingKVCache(step=16, kv_i8="q8")
+        qc_ref = GrowingKVCache(step=16, kv_i8="q8")
+        assert qc_exact._qcache is not None and qc_ref._qcache is not None
+        qc_exact._qcache.write_ragged(k_init, v_init, [init_len])
+        qc_ref._qcache.write_ragged(k_init, v_init, [init_len])
+
+        with exact_verify_context(True):
+            q_out_exact = qc_exact.attend(
+                q_step, k_step_pad, v_step_pad, scale=scale, mask="causal", valid_lengths=v_lens
+            )
+        q_out_ref = qc_ref.attend(
+            q_step, k_step_pad, v_step_pad, scale=scale, mask="causal", valid_lengths=v_lens
+        )
+        mx.eval(q_out_exact, q_out_ref)
+
+        assert qc_exact._qcache.row_ends == [init_len + 2]
+        assert qc_exact.offset == init_len + 2 == qc_ref.offset
+        q_max_diff = float(mx.max(mx.abs(q_out_exact.astype(mx.float32) - q_out_ref.astype(mx.float32))).item())
+        assert q_max_diff == 0.0, f"Expected exact valid_lengths parity, got {q_max_diff}"
+    finally:
+        mx.set_default_device(prev_dev)
+
+

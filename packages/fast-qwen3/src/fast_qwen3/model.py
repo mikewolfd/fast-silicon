@@ -1191,6 +1191,7 @@ class GrowingKVCache:
             and s_len > 1
             and int(q.shape[0]) == 1
             and mask in (None, "causal")
+            and valid_lengths is None
         )
         if self._qcache is not None:
             if exact_singleton:
@@ -1288,7 +1289,7 @@ class GrowingKVCache:
                 valid_lengths=valid_lengths,
             )
         if exact_singleton:
-            if allow_kv_sketch and self.kv_sketch_k is not None:
+            if (allow_kv_sketch and self.kv_sketch_k is not None) or self._shared_prefix_bf16 is not None:
                 s_outs: list[mx.array] = []
                 for j in range(s_len):
                     s_outs.append(
@@ -1304,7 +1305,7 @@ class GrowingKVCache:
                     )
                 return mx.concatenate(s_outs, axis=2)
             k_all, v_all = self.update_and_fetch(k, v, q_prefill=None)
-            prev_off = self._offset - s_len
+            prev_off = self.offset - s_len
             eff_ff_single = should_use_apple10_force_fused_sdpa(
                 use_apple10_force_fused, q[:, :, :1, :], k_all
             )
