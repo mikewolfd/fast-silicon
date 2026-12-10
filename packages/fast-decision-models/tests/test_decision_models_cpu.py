@@ -553,7 +553,7 @@ def test_kev_vectorized_masks_cache_limits_and_zero_clone_gdn_gpu() -> None:
     s_max = 10
     m_st = _build_state_attn_mask(mx, pad_lens, s_max, mx.bfloat16)
     assert m_st.dtype == mx.bfloat16 and m_st.shape == (3, 1, s_max, s_max)
-    ref_st = np.full((3, 1, s_max, s_max), -1e9, dtype=np.float32)
+    ref_st = np.full((3, 1, s_max, s_max), -np.inf, dtype=np.float32)
     for bi, pl in enumerate(pad_lens):
         for qt in range(pl):
             ref_st[bi, 0, qt, qt] = 0.0
@@ -565,8 +565,9 @@ def test_kev_vectorized_masks_cache_limits_and_zero_clone_gdn_gpu() -> None:
     )
     m_st_f16 = _build_state_attn_mask(mx, pad_lens, s_max, mx.float16)
     m_st_f16_np = np.asarray(m_st_f16.astype(mx.float32))
-    assert np.isfinite(m_st_f16_np).all()
-    assert float(m_st_f16_np.min()) == -65504.0
+    assert not np.isnan(m_st_f16_np).any()
+    assert np.isneginf(m_st_f16_np).any()
+    np.testing.assert_array_equal(m_st_f16_np, ref_st)
     assert float(m_st_f16_np[1, 0, 0, 0]) == 0.0
     assert float(m_st_f16_np[2, 0, 4, 4]) == 0.0
 
@@ -574,7 +575,7 @@ def test_kev_vectorized_masks_cache_limits_and_zero_clone_gdn_gpu() -> None:
     max_br = 6
     m_br = _build_branch_attn_mask(mx, owner_pads, s_max, max_br, mx.bfloat16)
     assert m_br.dtype == mx.bfloat16 and m_br.shape == (4, 1, max_br, s_max + max_br)
-    ref_br = np.full((4, 1, max_br, s_max + max_br), -1e9, dtype=np.float32)
+    ref_br = np.full((4, 1, max_br, s_max + max_br), -np.inf, dtype=np.float32)
     for ri, pl in enumerate(owner_pads):
         for qt in range(max_br):
             ref_br[ri, 0, qt, pl : s_max + qt + 1] = 0.0
@@ -1252,7 +1253,7 @@ def test_laya_hetero_work_stealing_and_ane_sidecar_cpu() -> None:
     assert min(min(b) for b in ane_seen_lens) == 64
     hetero.close()
 
-    # 3. Verify _build_laya_packed_batch_tensors builds 2D (B, S) position_ids (never 1D B*S!) & BF16 -1e4 masks
+    # 3. Verify _build_laya_packed_batch_tensors builds 2D (B, S) position_ids (never 1D B*S!) & exact BF16 -inf masks
     from fast_decision_models.laya_hetero import _build_laya_packed_batch_tensors, _pack_laya_segments
 
     class _CpuMaskMx:
@@ -1288,12 +1289,17 @@ def test_laya_hetero_work_stealing_and_ane_sidecar_cpu() -> None:
     assert pos_2d[0, :12].tolist() == [0, 1, 2, 3, 4, 0, 1, 2, 3, 0, 1, 2]
     assert full_m.shape == (1, 1, 32, 32) and full_m.dtype == np.float16
     assert swa_m.shape == (1, 1, 32, 32) and swa_m.dtype == np.float16
-    # Cross-segment attention (pos 0 in seg0 -> pos 5 in seg1) is masked (-10000.0), zero cross-doc leakage!
-    assert float(full_m[0, 0, 0, 5]) == -10000.0
+    # Cross-segment attention (pos 0 in seg0 -> pos 5 in seg1) is masked (-inf), zero cross-doc leakage!
+    assert np.isneginf(float(full_m[0, 0, 0, 5]))
     assert float(full_m[0, 0, 0, 4]) == 0.0
-    # SWA window (half_win=2): within seg0, pos 0 -> pos 4 (|0-4|=4 > 2) is masked in swa_m!
-    assert float(swa_m[0, 0, 0, 4]) == -10000.0
+    # SWA window (half_win=2): within seg0, pos 0 -> pos 4 (|0-4|=4 > 2) is masked (-inf) in swa_m!
+    assert np.isneginf(float(swa_m[0, 0, 0, 4]))
     assert float(swa_m[0, 0, 0, 2]) == 0.0
+    # Padded query rows (seg == -1, idx >= 12) self-attend diagonally (0.0) so softmax never sees all -inf!
+    assert float(full_m[0, 0, 12, 12]) == 0.0 and np.isneginf(float(full_m[0, 0, 12, 0]))
+    assert float(swa_m[0, 0, 12, 12]) == 0.0 and np.isneginf(float(swa_m[0, 0, 12, 0]))
+    # Real query rows NEVER attend to padded keys.
+    assert np.isneginf(float(full_m[0, 0, 0, 12])) and np.isneginf(float(swa_m[0, 0, 0, 12]))
 
 
 def test_kev_horizontal_fusion_mixed_4b_quant_and_one_pass_gpu(tmp_path: Path) -> None:
