@@ -137,6 +137,7 @@ DEFAULT_WEIGHTED_L5_ALPHA_GRID_R5: tuple[float, ...] = (
 _POPCOUNT_LUT8: np.ndarray = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
 _IDX32_U32: np.ndarray = np.arange(_L5_DIM, dtype=np.uint32)
 _SHIFTS8_U8: np.ndarray = np.arange(8, dtype=np.uint8)[:, None]
+_SHIFTS8_U8.setflags(write=False)
 _ANF_BIT_POS: tuple[int, ...] = (0, 1, 2, 4, 8, 16, 3, 5, 9, 17, 6, 10, 18, 12, 20, 24)
 _ANF_MSG_LUTS_CACHE: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 _L5_PLOTKIN_TABLES_CACHE: dict[str, np.ndarray] | None = None
@@ -172,10 +173,15 @@ def _to_numpy_f64(arr: Any) -> np.ndarray:
     """Convert a NumPy array, sequence, or already-loaded MLX array to ``float64``."""
     mx_mod = _get_loaded_mlx_core()
     if mx_mod is not None and isinstance(arr, mx_mod.array):
+        if arr.dtype == mx_mod.bool_ or arr.dtype == mx_mod.complex64:
+            raise ValueError("Expected a real numeric array (bool and complex are not supported)")
         arr_f32 = arr.astype(mx_mod.float32)  # guard: allow-fp32
         mx_mod.eval(arr_f32)  # guard: allow-eval
         return np.asarray(arr_f32, dtype=np.float64)
-    return np.asarray(arr, dtype=np.float64)
+    raw = np.asarray(arr)
+    if raw.dtype == np.bool_ or np.iscomplexobj(raw):
+        raise ValueError("Expected a real numeric array (bool and complex are not supported)")
+    return np.asarray(raw, dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------
@@ -1962,27 +1968,45 @@ def _prep_l5_half_weighted(
 ) -> tuple[np.ndarray, ...]:
     """Exact diagonal-weighted float64 preparation for half ``h in {0, 1}``."""
     z_hi = float(z_max)
-    u0 = 0.25 * y_half
-    u1 = u0 - 0.5
-    z0 = np.clip(np.rint(u0), 0.0, z_hi)
-    z1 = np.clip(np.rint(u1), 0.0, z_hi)
-    res0 = 4.0 * z0 - y_half
-    res1 = (2.0 + 4.0 * z1) - y_half
+    with np.errstate(over="ignore", invalid="ignore"):
+        u0 = 0.25 * y_half
+        u1 = u0 - 0.5
+        z0 = np.clip(np.rint(u0), 0.0, z_hi)
+        z1 = np.clip(np.rint(u1), 0.0, z_hi)
+        res0 = 4.0 * z0 - y_half
+        res1 = (2.0 + 4.0 * z1) - y_half
 
-    e0 = om_c * (res0 * res0)
-    e1 = om_c * (res1 * res1)
+        e0 = om_c * (res0 * res0)
+        e1 = om_c * (res1 * res1)
 
-    c0_p = np.where(z0 + 1.0 <= z_hi, om_c * (16.0 + 8.0 * res0), np.inf)
-    c0_m = np.where(z0 - 1.0 >= 0.0, om_c * (16.0 - 8.0 * res0), np.inf)
-    use0_p = c0_p <= c0_m
-    d0 = np.maximum(0.0, np.minimum(c0_p, c0_m))
-    step0 = np.where(use0_p, 1, -1).astype(np.int64)
+        can0_p = z0 + 1.0 <= z_hi
+        can0_m = z0 - 1.0 >= 0.0
+        c0_p = np.where(can0_p, om_c * (16.0 + 8.0 * res0), np.inf)
+        c0_m = np.where(can0_m, om_c * (16.0 - 8.0 * res0), np.inf)
+        use0_p = can0_p & ((~can0_m) | (c0_p <= c0_m))
+        d0 = np.maximum(0.0, np.minimum(c0_p, c0_m))
+        step0 = np.where(use0_p, 1, -1).astype(np.int64)
 
-    c1_p = np.where(z1 + 1.0 <= z_hi, om_c * (16.0 + 8.0 * res1), np.inf)
-    c1_m = np.where(z1 - 1.0 >= 0.0, om_c * (16.0 - 8.0 * res1), np.inf)
-    use1_p = c1_p <= c1_m
-    d1 = np.maximum(0.0, np.minimum(c1_p, c1_m))
-    step1 = np.where(use1_p, 1, -1).astype(np.int64)
+        can1_p = z1 + 1.0 <= z_hi
+        can1_m = z1 - 1.0 >= 0.0
+        c1_p = np.where(can1_p, om_c * (16.0 + 8.0 * res1), np.inf)
+        c1_m = np.where(can1_m, om_c * (16.0 - 8.0 * res1), np.inf)
+        use1_p = can1_p & ((~can1_m) | (c1_p <= c1_m))
+        d1 = np.maximum(0.0, np.minimum(c1_p, c1_m))
+        step1 = np.where(use1_p, 1, -1).astype(np.int64)
+
+        base_f64 = 0.5 * np.sum(e0 + e1, axis=1)
+        diff_f64 = 0.5 * (e1 - e0)
+        d_lo = np.min(np.minimum(d0, d1), axis=1)
+        sum_abs_diff = np.sum(np.abs(diff_f64), axis=1)
+
+    if (
+        not bool(np.all(np.isfinite(base_f64)))
+        or not bool(np.all(np.isfinite(diff_f64)))
+        or not bool(np.all(np.isfinite(d0)))
+        or not bool(np.all(np.isfinite(d1)))
+    ):
+        raise ValueError("Weighted squared distance overflows float64 representation")
 
     z0_i = z0.astype(np.int64)
     z1_i = z1.astype(np.int64)
@@ -1990,12 +2014,6 @@ def _prep_l5_half_weighted(
     p1_mask = _pack_lsb_u32(z1_i)
     dp_mask = p0_mask ^ p1_mask
     p0_par = _bitmask_parity_u32(p0_mask)
-    base_f64 = 0.5 * np.sum(e0 + e1, axis=1)
-    diff_f64 = 0.5 * (e1 - e0)
-    if not bool(np.all(np.isfinite(base_f64))) or not bool(np.all(np.isfinite(diff_f64))):
-        raise ValueError("Weighted squared distance overflows float64 representation")
-    d_lo = np.min(np.minimum(d0, d1), axis=1)
-    sum_abs_diff = np.sum(np.abs(diff_f64), axis=1)
     return (
         y_half,
         om_c,
@@ -2718,26 +2736,41 @@ def _decode_l5_weighted_batch(
     batch_size: int = 512,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """L0-half-ordered, 1x1-seeded, coset-pre-filtered weighted ``B2_4x2`` ``L_5`` CPU CVP solver."""
+    if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, (int, np.integer)):
+        raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
     b_sz = int(batch_size)
     if b_sz <= 0:
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
-    v_arr = np.asarray(v, dtype=np.float64)
-    if v_arr.ndim < 1 or v_arr.shape[-1] != _L5_DIM:
-        raise ValueError(f"Expected last dim {_L5_DIM}, got {v_arr.shape}")
+    if isinstance(sh0, (bool, np.bool_)) or isinstance(sh0, (complex, np.complexfloating)):
+        raise ValueError(f"sh0 must be a finite real number, got {sh0!r}")
     sh0_f = float(sh0)
     if not math.isfinite(sh0_f):
-        raise ValueError(f"sh0 must be finite, got {sh0!r}")
+        raise ValueError(f"sh0 must be a finite real number, got {sh0!r}")
 
-    v2 = v_arr.reshape(-1, _L5_DIM) - sh0_f
-    try:
-        om2 = np.broadcast_to(np.asarray(om_c, dtype=np.float64), v_arr.shape).reshape(-1, _L5_DIM)
-    except ValueError as exc:
-        raise ValueError(f"om_c shape {np.asarray(om_c).shape} is not broadcastable to v shape {v_arr.shape}") from exc
-
-    if not bool(np.all(np.isfinite(v2))):
+    v_raw = np.asarray(v)
+    if v_raw.dtype == np.bool_ or np.iscomplexobj(v_raw):
+        raise ValueError("v must be a real numeric array (bool and complex are not supported)")
+    v_arr = np.asarray(v_raw, dtype=np.float64)
+    if v_arr.ndim < 1 or v_arr.shape[-1] != _L5_DIM:
+        raise ValueError(f"Expected last dim {_L5_DIM}, got {v_arr.shape}")
+    if not bool(np.all(np.isfinite(v_arr))):
         raise ValueError("v must contain only finite values (found NaN or Inf)")
-    if not bool(np.all(np.isfinite(om2))) or bool(np.any(om2 < 0.0)):
+
+    om_raw = np.asarray(om_c)
+    if om_raw.dtype == np.bool_ or np.iscomplexobj(om_raw):
+        raise ValueError("om_c must be a real numeric array (bool and complex are not supported)")
+    om_f64 = np.asarray(om_raw, dtype=np.float64)
+    if not bool(np.all(np.isfinite(om_f64))) or bool(np.any(om_f64 < 0.0)):
         raise ValueError("om_c must contain only finite non-negative values")
+
+    with np.errstate(over="ignore"):
+        v2 = v_arr.reshape(-1, _L5_DIM) - sh0_f
+    if not bool(np.all(np.isfinite(v2))):
+        raise ValueError("v must contain only finite values (v - sh0 overflows float64)")
+    try:
+        om2 = np.broadcast_to(om_f64, v_arr.shape).reshape(-1, _L5_DIM)
+    except ValueError as exc:
+        raise ValueError(f"om_c shape {om_raw.shape} is not broadcastable to v shape {v_arr.shape}") from exc
 
     n_vecs = v2.shape[0]
     if n_vecs == 0:
@@ -3454,9 +3487,14 @@ def quantize_l5_r4_weighted_cvp(
 
     w_is_mlx = _is_mlx_array(w)
     if w_is_mlx:
+        mx_mod = _get_loaded_mlx_core()
+        if mx_mod is not None and (w.dtype == mx_mod.bool_ or w.dtype == mx_mod.complex64):
+            raise ValueError("w must be a real numeric array (bool and complex are not supported)")
         w_shape = tuple(int(d) for d in w.shape)
     else:
         w = np.asarray(w)
+        if w.dtype == np.bool_ or np.iscomplexobj(w):
+            raise ValueError("w must be a real numeric array (bool and complex are not supported)")
         w_shape = w.shape
     if len(w_shape) < 2:
         raise ValueError(f"Expected weight tensor with at least 2 dims (..., K), got {w_shape}")
@@ -3550,82 +3588,90 @@ def _prep_l5_half_weighted_warped(
     if z_coords is None:
         return _prep_l5_half_weighted(y_half, om_c, z_max=z_max)
 
-    y1 = y_half - 2.0
-    if z_max == 3:
-        ev0, ev1 = float(z_coords[0]), float(z_coords[2])
-        od0, od1 = float(z_coords[1]), float(z_coords[3])
+    with np.errstate(over="ignore", invalid="ignore"):
+        y1 = y_half - 2.0
+        if z_max == 3:
+            ev0, ev1 = float(z_coords[0]), float(z_coords[2])
+            od0, od1 = float(z_coords[1]), float(z_coords[3])
 
-        sq_e0_0 = (ev0 - y_half) ** 2
-        sq_e0_1 = (ev1 - y_half) ** 2
-        use_e0_0 = sq_e0_0 <= sq_e0_1
-        ee0 = om_c * np.where(use_e0_0, sq_e0_0, sq_e0_1)
-        ze0 = np.where(use_e0_0, np.int64(0), np.int64(2))
+            sq_e0_0 = (ev0 - y_half) ** 2
+            sq_e0_1 = (ev1 - y_half) ** 2
+            use_e0_0 = sq_e0_0 <= sq_e0_1
+            ee0 = om_c * np.where(use_e0_0, sq_e0_0, sq_e0_1)
+            ze0 = np.where(use_e0_0, np.int64(0), np.int64(2))
 
-        sq_o0_0 = (od0 - y_half) ** 2
-        sq_o0_1 = (od1 - y_half) ** 2
-        use_o0_0 = sq_o0_0 <= sq_o0_1
-        eo0 = om_c * np.where(use_o0_0, sq_o0_0, sq_o0_1)
-        zo0 = np.where(use_o0_0, np.int64(1), np.int64(3))
+            sq_o0_0 = (od0 - y_half) ** 2
+            sq_o0_1 = (od1 - y_half) ** 2
+            use_o0_0 = sq_o0_0 <= sq_o0_1
+            eo0 = om_c * np.where(use_o0_0, sq_o0_0, sq_o0_1)
+            zo0 = np.where(use_o0_0, np.int64(1), np.int64(3))
 
-        sq_e1_0 = (ev0 - y1) ** 2
-        sq_e1_1 = (ev1 - y1) ** 2
-        use_e1_0 = sq_e1_0 <= sq_e1_1
-        ee1 = om_c * np.where(use_e1_0, sq_e1_0, sq_e1_1)
-        ze1 = np.where(use_e1_0, np.int64(0), np.int64(2))
+            sq_e1_0 = (ev0 - y1) ** 2
+            sq_e1_1 = (ev1 - y1) ** 2
+            use_e1_0 = sq_e1_0 <= sq_e1_1
+            ee1 = om_c * np.where(use_e1_0, sq_e1_0, sq_e1_1)
+            ze1 = np.where(use_e1_0, np.int64(0), np.int64(2))
 
-        sq_o1_0 = (od0 - y1) ** 2
-        sq_o1_1 = (od1 - y1) ** 2
-        use_o1_0 = sq_o1_0 <= sq_o1_1
-        eo1 = om_c * np.where(use_o1_0, sq_o1_0, sq_o1_1)
-        zo1 = np.where(use_o1_0, np.int64(1), np.int64(3))
-    else:
-        even_z = np.arange(0, z_max + 1, 2, dtype=np.int64)
-        odd_z = np.arange(1, z_max + 1, 2, dtype=np.int64)
-        ev_c = z_coords[even_z]
-        od_c = z_coords[odd_z]
+            sq_o1_0 = (od0 - y1) ** 2
+            sq_o1_1 = (od1 - y1) ** 2
+            use_o1_0 = sq_o1_0 <= sq_o1_1
+            eo1 = om_c * np.where(use_o1_0, sq_o1_0, sq_o1_1)
+            zo1 = np.where(use_o1_0, np.int64(1), np.int64(3))
+        else:
+            even_z = np.arange(0, z_max + 1, 2, dtype=np.int64)
+            odd_z = np.arange(1, z_max + 1, 2, dtype=np.int64)
+            ev_c = z_coords[even_z]
+            od_c = z_coords[odd_z]
 
-        sq_e0 = (ev_c[None, None, :] - y_half[:, :, None]) ** 2
-        ie0 = np.argmin(sq_e0, axis=2)
-        ee0 = om_c * np.take_along_axis(sq_e0, ie0[:, :, None], axis=2)[:, :, 0]
-        ze0 = even_z[ie0]
+            sq_e0 = (ev_c[None, None, :] - y_half[:, :, None]) ** 2
+            ie0 = np.argmin(sq_e0, axis=2)
+            ee0 = om_c * np.take_along_axis(sq_e0, ie0[:, :, None], axis=2)[:, :, 0]
+            ze0 = even_z[ie0]
 
-        sq_o0 = (od_c[None, None, :] - y_half[:, :, None]) ** 2
-        io0 = np.argmin(sq_o0, axis=2)
-        eo0 = om_c * np.take_along_axis(sq_o0, io0[:, :, None], axis=2)[:, :, 0]
-        zo0 = odd_z[io0]
+            sq_o0 = (od_c[None, None, :] - y_half[:, :, None]) ** 2
+            io0 = np.argmin(sq_o0, axis=2)
+            eo0 = om_c * np.take_along_axis(sq_o0, io0[:, :, None], axis=2)[:, :, 0]
+            zo0 = odd_z[io0]
 
-        sq_e1 = (ev_c[None, None, :] - y1[:, :, None]) ** 2
-        ie1 = np.argmin(sq_e1, axis=2)
-        ee1 = om_c * np.take_along_axis(sq_e1, ie1[:, :, None], axis=2)[:, :, 0]
-        ze1 = even_z[ie1]
+            sq_e1 = (ev_c[None, None, :] - y1[:, :, None]) ** 2
+            ie1 = np.argmin(sq_e1, axis=2)
+            ee1 = om_c * np.take_along_axis(sq_e1, ie1[:, :, None], axis=2)[:, :, 0]
+            ze1 = even_z[ie1]
 
-        sq_o1 = (od_c[None, None, :] - y1[:, :, None]) ** 2
-        io1 = np.argmin(sq_o1, axis=2)
-        eo1 = om_c * np.take_along_axis(sq_o1, io1[:, :, None], axis=2)[:, :, 0]
-        zo1 = odd_z[io1]
+            sq_o1 = (od_c[None, None, :] - y1[:, :, None]) ** 2
+            io1 = np.argmin(sq_o1, axis=2)
+            eo1 = om_c * np.take_along_axis(sq_o1, io1[:, :, None], axis=2)[:, :, 0]
+            zo1 = odd_z[io1]
 
-    use_e0 = ee0 <= eo0
-    z0_i = np.where(use_e0, ze0, zo0)
-    e0 = np.where(use_e0, ee0, eo0)
-    d0 = np.maximum(0.0, np.where(use_e0, eo0 - ee0, ee0 - eo0))
-    step0 = np.where(use_e0, zo0 - ze0, ze0 - zo0)
+        use_e0 = ee0 <= eo0
+        z0_i = np.where(use_e0, ze0, zo0)
+        e0 = np.where(use_e0, ee0, eo0)
+        d0 = np.maximum(0.0, np.where(use_e0, eo0 - ee0, ee0 - eo0))
+        step0 = np.where(use_e0, zo0 - ze0, ze0 - zo0)
 
-    use_e1 = ee1 <= eo1
-    z1_i = np.where(use_e1, ze1, zo1)
-    e1 = np.where(use_e1, ee1, eo1)
-    d1 = np.maximum(0.0, np.where(use_e1, eo1 - ee1, ee1 - eo1))
-    step1 = np.where(use_e1, zo1 - ze1, ze1 - zo1)
+        use_e1 = ee1 <= eo1
+        z1_i = np.where(use_e1, ze1, zo1)
+        e1 = np.where(use_e1, ee1, eo1)
+        d1 = np.maximum(0.0, np.where(use_e1, eo1 - ee1, ee1 - eo1))
+        step1 = np.where(use_e1, zo1 - ze1, ze1 - zo1)
+
+        base_f64 = 0.5 * np.sum(e0 + e1, axis=1)
+        diff_f64 = 0.5 * (e1 - e0)
+        d_lo = np.min(np.minimum(d0, d1), axis=1)
+        sum_abs_diff = np.sum(np.abs(diff_f64), axis=1)
+
+    if (
+        not bool(np.all(np.isfinite(base_f64)))
+        or not bool(np.all(np.isfinite(diff_f64)))
+        or not bool(np.all(np.isfinite(d0)))
+        or not bool(np.all(np.isfinite(d1)))
+    ):
+        raise ValueError("Weighted squared distance overflows float64 representation")
 
     p0_mask = _pack_lsb_u32(z0_i)
     p1_mask = _pack_lsb_u32(z1_i)
     dp_mask = p0_mask ^ p1_mask
     p0_par = _bitmask_parity_u32(p0_mask)
-    base_f64 = 0.5 * np.sum(e0 + e1, axis=1)
-    diff_f64 = 0.5 * (e1 - e0)
-    if not bool(np.all(np.isfinite(base_f64))) or not bool(np.all(np.isfinite(diff_f64))):
-        raise ValueError("Weighted squared distance overflows float64 representation")
-    d_lo = np.min(np.minimum(d0, d1), axis=1)
-    sum_abs_diff = np.sum(np.abs(diff_f64), axis=1)
     return (
         y_half,
         om_c,
@@ -3654,16 +3700,29 @@ def _nearest_l5_warped_weighted_cpu(
     sh0: float,
     batch_size: int = 512,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Weighted ``B2_4x2`` bounded ``L_5`` (R4 or R5, standard or warped) CVP solver on CPU."""
+    """Weighted ``B2_4x2`` bounded ``L_5`` (R3, R4, or R5, standard or warped) CVP solver on CPU."""
     from .l5_lattice import _warped_z_coords_f64
 
+    if isinstance(box_bits, (bool, np.bool_)) or not isinstance(box_bits, (int, np.integer)):
+        raise ValueError(f"Expected integer box_bits in (3, 4, 5), got {box_bits!r}")
     r = int(box_bits)
     if r not in (3, 4, 5):
         raise ValueError(f"Expected box_bits in (3, 4, 5), got {box_bits!r}")
+    if isinstance(c_z1, (bool, np.bool_)) or isinstance(c_z1, (complex, np.complexfloating)):
+        raise ValueError(f"c_z1 must be a finite real number, got {c_z1!r}")
+    c_z1_f = float(c_z1)
+    if not math.isfinite(c_z1_f):
+        raise ValueError(f"c_z1 must be a finite real number, got {c_z1!r}")
+    if isinstance(c_z2, (bool, np.bool_)) or isinstance(c_z2, (complex, np.complexfloating)):
+        raise ValueError(f"c_z2 must be a finite real number, got {c_z2!r}")
+    c_z2_f = float(c_z2)
+    if not math.isfinite(c_z2_f):
+        raise ValueError(f"c_z2 must be a finite real number, got {c_z2!r}")
+
     z_max = (1 << (r - 2)) - 1  # 1 for R3, 3 for R4, 7 for R5
-    z_coords = _warped_z_coords_f64(z_max, c_z1, c_z2)
+    z_coords = _warped_z_coords_f64(z_max, c_z1_f, c_z2_f)
     return _decode_l5_weighted_batch(
-        v, om_c, z_max=z_max, z_coords=z_coords, sh0=float(sh0), batch_size=batch_size
+        v, om_c, z_max=z_max, z_coords=z_coords, sh0=sh0, batch_size=batch_size
     )
 
 
@@ -4375,9 +4434,14 @@ def quantize_l5_weighted_cvp_stacked(
 
     w_is_mlx = _is_mlx_array(w)
     if w_is_mlx:
+        mx_mod = _get_loaded_mlx_core()
+        if mx_mod is not None and (w.dtype == mx_mod.bool_ or w.dtype == mx_mod.complex64):
+            raise ValueError("w must be a real numeric array (bool and complex are not supported)")
         w_shape = tuple(int(d) for d in w.shape)
     else:
         w = np.asarray(w)
+        if w.dtype == np.bool_ or np.iscomplexobj(w):
+            raise ValueError("w must be a real numeric array (bool and complex are not supported)")
         w_shape = w.shape
     if len(w_shape) < 2:
         raise ValueError(f"Expected weight tensor with at least 2 dims (..., K), got {w_shape}")

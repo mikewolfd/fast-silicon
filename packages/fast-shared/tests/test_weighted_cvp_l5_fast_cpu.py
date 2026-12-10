@@ -454,6 +454,9 @@ def _assert_valid_l5_output(
 
 
 def test_l5_fast_zero_mlx_import_and_zero_65k_lut() -> None:
+    # Module constant immutability
+    assert wc._SHIFTS8_U8.flags.writeable is False
+
     # Check LUT memory footprint is tiny (< 16 KB, zero 65536-entry LUTs)
     tab = _get_l5_plotkin_tables()
     anf_luts = _get_anf_msg_luts()
@@ -763,9 +766,52 @@ def test_end_to_end_l5_weighted_quantizers_valid_and_anisotropic_gain() -> None:
         assert np.all((z_dg >= 0) & (z_dg <= (1 << (box_bits - 2)) - 1))
         assert np.all(sc_dg.astype(np.float64) >= 0.0)
 
+    # use_subgain=False coverage across R4 (quantize_l5_r4_weighted_cvp) and R4/R5 stacked (std & dual_grid)
+    fused_r4_nosg = quantize_l5_r4_weighted_cvp(w[0], h_diag, symmetric=True, use_subgain=False, use_gpu=False)
+    p_nsg, z_nsg, _, _, _, _, q_nsg = unpack_l5_fused_g64(fused_r4_nosg, box_bits=4)
+    assert bool(np.all(is_in_l5_int(p_nsg, k_level=5)))
+    assert np.all((z_nsg >= 0) & (z_nsg <= 3))
+    assert np.all(q_nsg == 0)
+
+    for box_bits in (4, 5):
+        for dual_grid in (False, True):
+            fused_nosg = quantize_l5_weighted_cvp_stacked(
+                w[0], h_diag, box_bits=box_bits, dual_grid=dual_grid, symmetric=True, use_subgain=False, use_gpu=False
+            )
+            p_s, z_s, _, _, _, sc_s, q_s = unpack_l5_fused_g64(fused_nosg, box_bits=box_bits, dual_grid=dual_grid)
+            assert bool(np.all(is_in_l5_int(p_s, k_level=5)))
+            assert np.all((z_s >= 0) & (z_s <= (1 << (box_bits - 2)) - 1))
+            assert np.all(q_s == 0)
+            if dual_grid:
+                assert np.all(sc_s.astype(np.float64) >= 0.0)
+
+
+@pytest.mark.parametrize("kappa", [1.0, 100.0])
+@pytest.mark.parametrize("sh0", [-3.5, 0.0])
+def test_nearest_l5_warped_weighted_box_bits_3_exact_parity(kappa: float, sh0: float) -> None:
+    rng = np.random.default_rng(int(40000 + kappa * 13 + (1 if sh0 == 0.0 else 0)))
+    n = 128
+    v = rng.standard_normal((n, 32)) * 2.0 + (0.0 if sh0 != 0.0 else 3.5)
+    om = _make_aniso_om(rng, n, kappa)
+
+    y_got, z_got, h_got, m_got, a_got = _nearest_l5_warped_weighted_cpu(
+        v, om, box_bits=3, c_z1=8.0, c_z2=0.0, sh0=sh0
+    )
+    y_ref, z_ref, h_ref, m_ref, a_ref = _ref_nearest_l5_weighted_cpu(
+        v, om, box_bits=3, c_z1=8.0, c_z2=0.0, sh0=sh0
+    )
+    _assert_valid_l5_output(y_got, z_got, h_got, m_got, a_got, z_max=1, z_coords=None, sh0=sh0)
+
+    d2_got = np.sum(om * ((v - y_got) ** 2), axis=1)
+    d2_ref = np.sum(om * ((v - y_ref) ** 2), axis=1)
+    assert float(np.max(d2_got - d2_ref)) <= 0.0
+    assert float(np.max(np.abs(d2_got - d2_ref))) == 0.0
+    assert np.array_equal(z_got, z_ref) and np.array_equal(h_got, h_ref)
+    assert np.array_equal(m_got, m_ref) and np.array_equal(a_got, a_ref)
+
 
 # ---------------------------------------------------------------------------
-# 5. Fail-Closed NaN / Inf / Negative / Shape Rejection
+# 5. Fail-Closed NaN / Inf / Negative / Bool / Complex / Overflow / Shape Rejection
 # ---------------------------------------------------------------------------
 
 
@@ -791,22 +837,71 @@ def test_weighted_l5_fail_closed_input_rejection() -> None:
     with pytest.raises(ValueError, match="finite non-negative"):
         _nearest_l5_r4_bounded_weighted_cpu(v_ok, om_neg)
 
-    v_overflow = np.full((2, 32), 1e200, dtype=np.float64)
-    with pytest.raises(ValueError, match="overflows float64"):
-        _nearest_l5_r4_bounded_weighted_cpu(v_overflow, np.ones((2, 32)))
-    with pytest.raises(ValueError, match="overflows float64"):
-        _nearest_l5_r4_bounded_weighted_cpu(v_overflow, np.zeros((2, 32)))
+    # Empty-batch (0, 32) MUST STILL validate unbroadcast om_c (P1-1)
+    v_empty = np.zeros((0, 32), dtype=np.float64)
+    for bad_om in (
+        np.full((32,), np.nan),
+        np.full((32,), np.inf),
+        np.full((32,), -1.0),
+        np.full((1, 32), -0.5),
+        np.ones((32,), dtype=bool),
+        np.ones((32,), dtype=np.complex128),
+        np.ones((3, 32), dtype=np.float64),
+    ):
+        with pytest.raises(ValueError):
+            _nearest_l5_r4_bounded_weighted_cpu(v_empty, bad_om)
 
-    with pytest.raises(ValueError, match="batch_size"):
-        _nearest_l5_r4_bounded_weighted_cpu(v_ok, om_ok, batch_size=0)
+    # Warning-free overflow rejection (both direct L0 overflow and near-FLT64_MAX prep overflow)
+    for v_ov in (np.full((2, 32), 1e200, dtype=np.float64), np.full((2, 32), 2.0e153, dtype=np.float64)):
+        with pytest.raises(ValueError, match="overflows float64"):
+            _nearest_l5_r4_bounded_weighted_cpu(v_ov, np.ones((2, 32)))
+        with pytest.raises(ValueError, match="overflows float64"):
+            _nearest_l5_warped_weighted_cpu(v_ov, np.ones((2, 32)), box_bits=4, c_z1=7.0, c_z2=0.0, sh0=-7.0)
+        with pytest.raises(ValueError, match="overflows float64"):
+            _nearest_l5_warped_weighted_cpu(v_ov, np.ones((2, 32)), box_bits=5, c_z1=7.0, c_z2=14.0, sh0=-14.0)
+    with pytest.raises(ValueError, match="overflows float64"):
+        _nearest_l5_r4_bounded_weighted_cpu(np.full((2, 32), 1e200, dtype=np.float64), np.zeros((2, 32)))
+
+    # Scalar & type fail-closed checks: batch_size, box_bits, c_z1, c_z2, sh0 (P1-2 & P1-3)
+    for bad_bs in (0, -4, True, False, np.bool_(True), 16.0, 1.5):
+        with pytest.raises(ValueError, match="batch_size"):
+            _nearest_l5_r4_bounded_weighted_cpu(v_ok, om_ok, batch_size=bad_bs)  # type: ignore[arg-type]
+
+    for bad_bits in (2, 6, True, False, np.bool_(True), 4.0, 4.5):
+        with pytest.raises(ValueError, match="box_bits"):
+            _nearest_l5_warped_weighted_cpu(
+                v_ok, om_ok, box_bits=bad_bits, c_z1=8.0, c_z2=0.0, sh0=-7.5  # type: ignore[arg-type]
+            )
+
+    for bad_cz in (float("nan"), float("inf"), float("-inf"), True, False, np.bool_(True), 1.0 + 2.0j):
+        with pytest.raises(ValueError, match="c_z1"):
+            _nearest_l5_warped_weighted_cpu(
+                v_ok, om_ok, box_bits=4, c_z1=bad_cz, c_z2=0.0, sh0=-7.5  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="c_z2"):
+            _nearest_l5_warped_weighted_cpu(
+                v_ok, om_ok, box_bits=4, c_z1=8.0, c_z2=bad_cz, sh0=-7.5  # type: ignore[arg-type]
+            )
+
+    for bad_sh0 in (float("nan"), float("inf"), float("-inf"), True, False, np.bool_(True), 1.0 + 0.0j):
+        with pytest.raises(ValueError, match="sh0"):
+            _nearest_l5_warped_weighted_cpu(
+                v_ok, om_ok, box_bits=4, c_z1=8.0, c_z2=0.0, sh0=bad_sh0  # type: ignore[arg-type]
+            )
+
+    # bool / complex v and om_c rejection (P1-3)
+    for bad_arr in (np.ones((4, 32), dtype=bool), np.ones((4, 32), dtype=np.complex128)):
+        with pytest.raises(ValueError, match="real numeric"):
+            _nearest_l5_r4_bounded_weighted_cpu(bad_arr, om_ok)
+        with pytest.raises(ValueError, match="real numeric"):
+            _nearest_l5_r4_bounded_weighted_cpu(v_ok, bad_arr)
+
     with pytest.raises(ValueError, match="last dim 32"):
         _nearest_l5_r4_bounded_weighted_cpu(np.zeros((4, 16)), np.ones((4, 16)))
     with pytest.raises(ValueError, match="not broadcastable"):
         _nearest_l5_r4_bounded_weighted_cpu(v_ok, np.ones((3, 32)))
-    with pytest.raises(ValueError, match="sh0 must be finite"):
-        _nearest_l5_warped_weighted_cpu(v_ok, om_ok, box_bits=4, c_z1=8.0, c_z2=0.0, sh0=float("nan"))
 
-    # End-to-end quantize functions also fail closed on NaN/Inf weights
+    # End-to-end quantize functions fail closed on NaN/Inf/bool/complex weights
     w_ok = np.zeros((2, 64), dtype=np.float32)
     h_ok = np.ones((64,), dtype=np.float32)
     for bad_val in (np.nan, np.inf, -np.inf):
@@ -816,3 +911,14 @@ def test_weighted_l5_fail_closed_input_rejection() -> None:
             quantize_l5_r4_weighted_cvp(w_bad, h_ok, use_gpu=False)
         with pytest.raises(ValueError, match="finite"):
             quantize_l5_weighted_cvp_stacked(w_bad, h_ok, box_bits=4, dual_grid=True, use_gpu=False)
+
+    for bad_w in (
+        np.ones((2, 64), dtype=bool),
+        np.zeros((0, 64), dtype=bool),
+        np.ones((2, 64), dtype=np.complex64),
+        np.zeros((0, 64), dtype=np.complex128),
+    ):
+        with pytest.raises(ValueError, match="real numeric"):
+            quantize_l5_r4_weighted_cvp(bad_w, h_ok, use_gpu=False)
+        with pytest.raises(ValueError, match="real numeric"):
+            quantize_l5_weighted_cvp_stacked(bad_w, h_ok, box_bits=4, dual_grid=True, use_gpu=False)
