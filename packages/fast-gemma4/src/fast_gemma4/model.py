@@ -3955,44 +3955,140 @@ class FastGemma4Model:
         return self._apply_lm_head(x_in, apply_softcap=apply_softcap)
 
     # ------------------------------------------------------------------
-    # GPU Suffix Prefill (Shared KV_sys + EarlyExit14 + Batched LastTok)
+    # GPU Suffix Prefill (Shared KV_sys + Single-Pass Fused EarlyExit14)
     # ------------------------------------------------------------------
+    def _can_fuse_early14(self) -> bool:
+        """Return True when single-pass `L0..split_idx(KV) -> L_{split_idx}(Q/FFN/PLE) -> L_{shared..} + lm_head` is active."""
+        if not bool(getattr(self, "_fuse_single_pass_early14", True)):
+            return False
+        split_idx = int(getattr(self, "first_kv_shared", 0)) - 1
+        if split_idx < 0 or split_idx >= len(self.layers):
+            return False
+        l_split = self.layers[split_idx]
+        return l_split.get("kv_proj_only") is not None and l_split.get("q_proj_split") is not None
+
+    @staticmethod
+    def _group_suffix_indices(suf_ids_list: Sequence[Sequence[int]], group_size: int) -> list[list[int]]:
+        """Partition suffix indices into length-sorted groups differing by at most 48 tokens."""
+        k_len = len(suf_ids_list)
+        order = sorted(range(k_len), key=lambda b: len(suf_ids_list[b]))
+        groups: list[list[int]] = []
+        g0 = 0
+        while g0 < k_len:
+            l0 = len(suf_ids_list[order[g0]])
+            g1 = g0 + 1
+            while g1 < k_len and (g1 - g0) < group_size and (len(suf_ids_list[order[g1]]) - l0) <= 48:
+                g1 += 1
+            groups.append(order[g0:g1])
+            g0 = g1
+        return groups
+
+    @staticmethod
+    def _capture_early14_last_tokens(
+        h: mx.array,
+        x_in: mx.array,
+        tok_lens: list[int],
+        s0: int,
+        s1: int,
+        *,
+        detach: bool,
+        captured_h: list[mx.array | None],
+        captured_x: list[mx.array | None],
+        newly_captured: list[mx.array],
+    ) -> None:
+        """Capture per-doc final-token `(h, x_in)` slices without pinning `[Bg, lc, H]` parent chunk buffers."""
+        bg = len(tok_lens)
+        lc = s1 - s0
+        if bg == 1:
+            last_pos = tok_lens[0] - 1
+            if s0 <= last_pos < s1:
+                col = last_pos - s0
+                h_sl = h[:, -1:, :] if col == lc - 1 else h[:, col : col + 1, :]
+                x_sl = x_in[:, -1:, :] if col == lc - 1 else x_in[:, col : col + 1, :]
+                if detach:
+                    h_sl = mx.contiguous(h_sl)
+                    x_sl = mx.contiguous(x_sl)
+                    newly_captured.extend((h_sl, x_sl))
+                captured_h[0] = h_sl
+                captured_x[0] = x_sl
+            return
+
+        hit_rows: list[int] = []
+        hit_cols: list[int] = []
+        for j in range(bg):
+            last_pos = tok_lens[j] - 1
+            if s0 <= last_pos < s1:
+                hit_rows.append(j)
+                hit_cols.append(last_pos - s0)
+        if not hit_rows:
+            return
+        if len(hit_rows) == 1:
+            j0, c0 = hit_rows[0], hit_cols[0]
+            h_sl = h[j0 : j0 + 1, c0 : c0 + 1, :]
+            x_sl = x_in[j0 : j0 + 1, c0 : c0 + 1, :]
+            if detach:
+                h_sl = mx.contiguous(h_sl)
+                x_sl = mx.contiguous(x_sl)
+                newly_captured.extend((h_sl, x_sl))
+            captured_h[j0] = h_sl
+            captured_x[j0] = x_sl
+            return
+
+        r_mx = mx.array(hit_rows, dtype=mx.int32)
+        c_mx = mx.array(hit_cols, dtype=mx.int32)
+        h_g = h[r_mx, c_mx][:, None, :]
+        x_g = x_in[r_mx, c_mx][:, None, :]
+        if detach:
+            newly_captured.extend((h_g, x_g))
+        for k, j in enumerate(hit_rows):
+            captured_h[j] = h_g[k : k + 1]
+            captured_x[j] = x_g[k : k + 1]
+
     def _prefill_early14_group(
         self,
         sub_toks: list[list[int]],
         doc_indices: list[int],
         cache: dict[str, Any],
         chunk_sz: int = 256,
-    ) -> None:
+        *,
+        include_last: bool = False,
+        eval_last_chunk: bool = True,
+    ) -> tuple[list[mx.array | None], list[mx.array | None]] | None:
         Bg = len(doc_indices)
         l_sys = cache["l_sys"]
         k_sys_l = cache["k_sys"]
         v_sys_l = cache["v_sys"]
         doc_layers = cache["layers"]
-        pre_lens = [len(s) - 1 for s in sub_toks]
-        max_pre = max(pre_lens)
-        if max_pre <= 0:
-            return
+        tok_lens = [len(s) for s in sub_toks] if include_last else [len(s) - 1 for s in sub_toks]
+        max_tok = max(tok_lens)
+        if max_tok <= 0:
+            return ([None] * Bg, [None] * Bg) if include_last else None
         default_n_q = getattr(self, "n_q_heads", 8)
         default_n_kv = getattr(self, "n_kv_heads", 1)
 
-        pad_arr = np.zeros((Bg, max_pre), dtype=np.int32)
+        pad_arr = np.zeros((Bg, max_tok), dtype=np.int32)
         for j, s in enumerate(sub_toks):
-            if pre_lens[j] > 0:
-                pad_arr[j, : pre_lens[j]] = s[: pre_lens[j]]
+            if tok_lens[j] > 0:
+                pad_arr[j, : tok_lens[j]] = s[: tok_lens[j]]
         toks_mx = mx.array(pad_arr, dtype=mx.int32)
         b_idx = mx.array(doc_indices, dtype=mx.int32)
+        captured_h: list[mx.array | None] = [None] * Bg
+        captured_x: list[mx.array | None] = [None] * Bg
 
-        for s0 in range(0, max_pre, chunk_sz):
-            s1 = min(max_pre, s0 + chunk_sz)
+        for s0 in range(0, max_tok, chunk_sz):
+            s1 = min(max_tok, s0 + chunk_sz)
+            is_last_chunk = s1 >= max_tok
             lc = s1 - s0
             off = l_sys + s0
             off_meta = mx.array([off, lc], dtype=mx.int32)
             off_bg = mx.full((Bg,), off, dtype=mx.int32)
             tok_c = toks_mx[:, s0:s1]
+            real_np = self._real_token_pairs(tok_lens, s0, s1)
+            real = None if real_np is None else (mx.array(real_np[0]), mx.array(real_np[1]))
             h, pli = self._compute_embed_and_pli_early14(tok_c)
             x_in = mx.fast.rms_norm(h, self.layers[0]["w_in"], self.eps)
             masks: dict[tuple[str, int, int], Any] = {}
+            newly_captured: list[mx.array] = []
 
             for i in range(self.first_kv_shared):
                 l = self.layers[i]
@@ -4012,11 +4108,22 @@ class FastGemma4Model:
                     v_store = v_norm if is_4d else v_norm.reshape(Bg, lc, D)
                     if c["ring"]:
                         slots = mx.arange(s0, s1, dtype=mx.int32) & (cap - 1)
-                        c["k"][b_idx[:, None], slots[None, :]] = k_store
-                        c["v"][b_idx[:, None], slots[None, :]] = v_store
+                        self._scatter_ring_chunk(c, b_idx, slots, {"k": k_store, "v": v_store}, real)
                     else:
                         c["k"][b_idx, s0:s1] = k_store
                         c["v"][b_idx, s0:s1] = v_store
+                    if include_last:
+                        self._capture_early14_last_tokens(
+                            h,
+                            x_in,
+                            tok_lens,
+                            s0,
+                            s1,
+                            detach=(not is_last_chunk) or eval_last_chunk,
+                            captured_h=captured_h,
+                            captured_x=captured_x,
+                            newly_captured=newly_captured,
+                        )
                     break
 
                 qkv = self._apply_qlinear(l, "qkv_proj", x_in)
@@ -4077,8 +4184,7 @@ class FastGemma4Model:
                         chunk_lo = max(0, priv_lo - s0)
                         k_parts.append(k_chunk_sdpa if chunk_lo == 0 else k_chunk_sdpa[:, :, chunk_lo:, :])
                         v_parts.append(v_chunk_sdpa if chunk_lo == 0 else v_chunk_sdpa[:, :, chunk_lo:, :])
-                    c["k"][b_idx[:, None], slots[None, :]] = k_store
-                    c["v"][b_idx[:, None], slots[None, :]] = v_store
+                    self._scatter_ring_chunk(c, b_idx, slots, {"k": k_store, "v": v_store}, real)
                     kf = k_parts[0] if len(k_parts) == 1 else mx.concatenate(k_parts, axis=2)
                     vf = v_parts[0] if len(v_parts) == 1 else mx.concatenate(v_parts, axis=2)
                     mk = ("swa", off - t_start, lc)
@@ -4102,7 +4208,85 @@ class FastGemma4Model:
                 )
                 attn_out = self._apply_qlinear(l, "o_proj", att)
                 h, x_in = self._run_ffn_and_ple(h, attn_out, pli, i, l)
-            mx.eval(*[(c["k"], c["v"]) for c in doc_layers])
+            if (not is_last_chunk) or eval_last_chunk:
+                if include_last and newly_captured:
+                    mx.eval(*[(c["k"], c["v"]) for c in doc_layers], *newly_captured)
+                else:
+                    mx.eval(*[(c["k"], c["v"]) for c in doc_layers])
+                del h, x_in, pli
+        return (captured_h, captured_x) if include_last else None
+
+    def _finish_fused_early14_ragged_tail(
+        self,
+        h: mx.array,
+        x_in: mx.array,
+        last_toks: mx.array,
+        cache: dict[str, Any],
+        off_b: mx.array,
+        *,
+        apply_softcap: bool = True,
+    ) -> mx.array:
+        """Complete `L_{split_idx}` Q/SDPA/FFN+PLE -> `L_{first_kv_shared..num_layers-1}` + `lm_head` on `[B, 1, H]`."""
+        k_sys_l = cache["k_sys"]
+        v_sys_l = cache["v_sys"]
+        doc_layers = cache["layers"]
+        split_idx = self.first_kv_shared - 1
+        default_n_q = getattr(self, "n_q_heads", 8)
+
+        if getattr(self, "ple_dim", 256) > 0:
+            _, pli = self._compute_embed_and_pli(last_toks)
+        else:
+            pli = None
+
+        h = mx.contiguous(h)
+        x_in = mx.contiguous(x_in)
+
+        for i in range(split_idx, len(self.layers)):
+            l = self.layers[i]
+            kv_idx = l["prev_kv"]
+            c = doc_layers[kv_idx]
+            cap = c["cap"]
+            n_q = l.get("n_q_heads", default_n_q)
+
+            if i == split_idx:
+                q_raw = self._apply_qlinear(l, "q_proj_split", x_in)
+            else:
+                q_raw = self._apply_qlinear(l, "q_proj", x_in)
+            q_rot = fused_q_norm_rope_ragged(q_raw, l["w_qn"], l["inv_freq"], off_b, self.eps, n_q=n_q)
+
+            if l["is_full"]:
+                att = mqa8_sdpa_prefix_ragged(
+                    q_rot,
+                    k_sys_l[kv_idx],
+                    v_sys_l[kv_idx],
+                    c["k"],
+                    c["v"],
+                    off_b,
+                    window_size=0,
+                    doc_ring_cap=0,
+                    n_splits=cache["ns_full"],
+                    meta=cache["meta_full"],
+                    vec4_reduce=self.vec4_reduce,
+                )
+            else:
+                att = mqa8_sdpa_prefix_ragged(
+                    q_rot,
+                    k_sys_l[kv_idx],
+                    v_sys_l[kv_idx],
+                    c["k"],
+                    c["v"],
+                    off_b,
+                    window_size=self.window_size,
+                    doc_ring_cap=cap,
+                    n_splits=cache["ns_swa"],
+                    meta=cache["meta_swa"],
+                    vec4_reduce=self.vec4_reduce,
+                )
+            attn_out = self._apply_qlinear(l, "o_proj", att)
+            h, x_in = self._run_ffn_and_ple(h, attn_out, pli, i, l)
+
+        cache["_last_x_in"] = x_in
+        return self._apply_lm_head(x_in, apply_softcap=apply_softcap)
 
     def prefill_suffix_batch(
         self,
@@ -4112,30 +4296,68 @@ class FastGemma4Model:
         group_size: int = 16,
         apply_softcap: bool = True,
     ) -> tuple[mx.array, mx.array]:
-        """Prefill unique doc suffixes via Shared KV_sys + EarlyExit14 + batched LastTok."""
+        """Prefill unique doc suffixes via Shared KV_sys + Single-Pass Fused EarlyExit14 + batched LastTok."""
         B = len(suf_ids_list)
         if B != cache["batch_size"]:
             raise ValueError(f"Batch size mismatch: {B} vs cache {cache['batch_size']}")
         l_sys = cache["l_sys"]
-
-        order = sorted(range(B), key=lambda b: len(suf_ids_list[b]))
-        g0 = 0
-        while g0 < B:
-            l0 = len(suf_ids_list[order[g0]])
-            g1 = g0 + 1
-            while g1 < B and (g1 - g0) < group_size and (len(suf_ids_list[order[g1]]) - l0) <= 48:
-                g1 += 1
-            idxs = order[g0:g1]
-            sub_toks = [suf_ids_list[b] for b in idxs]
-            self._prefill_early14_group(sub_toks, idxs, cache, chunk_sz=256)
-            g0 = g1
-        if callable(getattr(mx, "clear_cache", None)):
-            mx.clear_cache()
-
+        max_len = max((len(s) for s in suf_ids_list), default=0)
         last_toks = mx.array([suf_ids_list[b][-1] for b in range(B)], dtype=mx.int32)[:, None]
         last_off = mx.array([l_sys + len(suf_ids_list[b]) - 1 for b in range(B)], dtype=mx.int32)
-        lg = self.forward_step_ragged(last_toks, cache, last_off, apply_softcap=apply_softcap)
         next_off = last_off + 1
+
+        if B > 0 and max_len > 1 and self._can_fuse_early14():
+            groups = self._group_suffix_indices(suf_ids_list, group_size)
+            all_h: list[mx.array | None] = [None] * B
+            all_x: list[mx.array | None] = [None] * B
+            for gi, idxs in enumerate(groups):
+                is_last_group = gi == (len(groups) - 1)
+                res = self._prefill_early14_group(
+                    [suf_ids_list[b] for b in idxs],
+                    idxs,
+                    cache,
+                    chunk_sz=256,
+                    include_last=True,
+                    eval_last_chunk=not is_last_group,
+                )
+                assert res is not None
+                cap_h, cap_x = res
+                for j, orig_b in enumerate(idxs):
+                    all_h[orig_b] = cap_h[j]
+                    all_x[orig_b] = cap_x[j]
+                if (
+                    not is_last_group
+                    and callable(getattr(mx, "get_cache_memory", None))
+                    and callable(getattr(mx, "clear_cache", None))
+                    and mx.get_cache_memory() > (256 << 20)
+                ):
+                    mx.clear_cache()
+            if B == 1:
+                assert all_h[0] is not None and all_x[0] is not None
+                h_last, x_last = all_h[0], all_x[0]
+            else:
+                h_last = mx.concatenate([t for t in all_h if t is not None], axis=0)
+                x_last = mx.concatenate([t for t in all_x if t is not None], axis=0)
+            lg = self._finish_fused_early14_ragged_tail(
+                h_last, x_last, last_toks, cache, last_off, apply_softcap=apply_softcap
+            )
+            doc_arrs: list[mx.array] = []
+            for c in cache["layers"]:
+                doc_arrs.extend((c["k"], c["v"]))
+            mx.eval(lg, next_off, *doc_arrs)
+            return lg, next_off
+
+        if max_len > 1:
+            for idxs in self._group_suffix_indices(suf_ids_list, group_size):
+                self._prefill_early14_group([suf_ids_list[b] for b in idxs], idxs, cache, chunk_sz=256)
+            gate_b1_clear = bool(getattr(self, "_gate_b1_prefill_clear_cache", True))
+            if (
+                (not gate_b1_clear or B > 1 or (max_len - 1) >= 512)
+                and callable(getattr(mx, "clear_cache", None))
+            ):
+                mx.clear_cache()
+
+        lg = self.forward_step_ragged(last_toks, cache, last_off, apply_softcap=apply_softcap)
         mx.eval(lg, next_off)
         return lg, next_off
 
@@ -4327,7 +4549,7 @@ class FastGemma4Model:
     # Slot-Indexed Continuous Cache (BF16 or INT8) + EarlyExit14 & Prefix Split
     # ------------------------------------------------------------------
     @staticmethod
-    def _eval_doc_layers(doc_layers: list[dict[str, Any]], kv_i8: bool, *, async_eval: bool = False) -> None:
+    def _collect_doc_layer_eval_arrays(doc_layers: list[dict[str, Any]], kv_i8: bool) -> list[mx.array]:
         arrs: list[mx.array] = []
         for c in doc_layers:
             if c.get("v_only", False):
@@ -4348,6 +4570,11 @@ class FastGemma4Model:
                     arrs.append(sk._keys_u32)
                 elif sk._staging_k:
                     arrs.append(sk._staging_k[-1])
+        return arrs
+
+    @staticmethod
+    def _eval_doc_layers(doc_layers: list[dict[str, Any]], kv_i8: bool, *, async_eval: bool = False) -> None:
+        arrs = FastGemma4Model._collect_doc_layer_eval_arrays(doc_layers, kv_i8)
         if async_eval:
             mx.async_eval(*arrs)
         else:
@@ -4537,10 +4764,12 @@ class FastGemma4Model:
             ns_full = 32
         else:
             ns_full = 1 if rows_cur >= 128 else (4 if rows_cur >= 96 else 8)
-        key = (ns_swa, ns_full)
+        l_sys = int(cache["l_sys"])
+        key = (l_sys, ns_swa, ns_full)
         m = cache["meta_cache"].get(key)
         if m is None:
-            l_sys = cache["l_sys"]
+            if len(cache["meta_cache"]) >= 16:
+                cache["meta_cache"].clear()
             swa_cap = cache["swa_cap"]
             full_cap = cache["full_cap"]
             m = (
@@ -5280,39 +5509,46 @@ class FastGemma4Model:
         cache: dict[str, Any],
         chunk_sz: int = 256,
         start_s0: int = 0,
-    ) -> None:
+        *,
+        include_last: bool = False,
+        eval_last_chunk: bool = True,
+    ) -> tuple[list[mx.array | None], list[mx.array | None]] | None:
         Bg = len(slot_indices)
         l_sys = cache["l_sys"]
         use_kv_i8 = bool(cache.get("kv_i8", self.kv_i8))
         k_sys_l = cache["k_sys"]
         v_sys_l = cache["v_sys"]
         doc_layers = cache["layers"]
-        pre_lens = [len(s) - 1 for s in sub_toks]
-        max_pre = max(pre_lens)
-        if max_pre <= start_s0:
-            return
+        tok_lens = [len(s) for s in sub_toks] if include_last else [len(s) - 1 for s in sub_toks]
+        max_tok = max(tok_lens)
+        if max_tok <= start_s0:
+            return ([None] * Bg, [None] * Bg) if include_last else None
         default_n_q = getattr(self, "n_q_heads", 8)
         default_n_kv = getattr(self, "n_kv_heads", 1)
 
-        pad_arr = np.zeros((Bg, max_pre), dtype=np.int32)
+        pad_arr = np.zeros((Bg, max_tok), dtype=np.int32)
         for j, s in enumerate(sub_toks):
-            if pre_lens[j] > 0:
-                pad_arr[j, : pre_lens[j]] = s[: pre_lens[j]]
+            if tok_lens[j] > 0:
+                pad_arr[j, : tok_lens[j]] = s[: tok_lens[j]]
         toks_mx = mx.array(pad_arr, dtype=mx.int32)
         b_idx = mx.array(slot_indices, dtype=mx.int32)
+        captured_h: list[mx.array | None] = [None] * Bg
+        captured_x: list[mx.array | None] = [None] * Bg
 
-        for s0 in range(start_s0, max_pre, chunk_sz):
-            s1 = min(max_pre, s0 + chunk_sz)
+        for s0 in range(start_s0, max_tok, chunk_sz):
+            s1 = min(max_tok, s0 + chunk_sz)
+            is_last_chunk = s1 >= max_tok
             lc = s1 - s0
             off = l_sys + s0
             off_meta = mx.array([off, lc], dtype=mx.int32)
             off_bg = mx.full((Bg,), off, dtype=mx.int32)
             tok_c = toks_mx[:, s0:s1]
-            real_np = self._real_token_pairs(pre_lens, s0, s1)
+            real_np = self._real_token_pairs(tok_lens, s0, s1)
             real = None if real_np is None else (mx.array(real_np[0]), mx.array(real_np[1]))
             h, pli = self._compute_embed_and_pli_early14(tok_c)
             x_in = mx.fast.rms_norm(h, self.layers[0]["w_in"], self.eps)
             masks: dict[tuple[str, int, int], Any] = {}
+            newly_captured: list[mx.array] = []
 
             for i in range(self.first_kv_shared):
                 l = self.layers[i]
@@ -5351,7 +5587,19 @@ class FastGemma4Model:
                         else:
                             c["k"][b_idx, s0:s1] = k_store
                             c["v"][b_idx, s0:s1] = v_store
-                        self._append_slot_sketch_prefill(c, slot_indices, k_rot, s0, pre_lens, l_sys)
+                        self._append_slot_sketch_prefill(c, slot_indices, k_rot, s0, tok_lens, l_sys)
+                    if include_last:
+                        self._capture_early14_last_tokens(
+                            h,
+                            x_in,
+                            tok_lens,
+                            s0,
+                            s1,
+                            detach=(not is_last_chunk) or eval_last_chunk,
+                            captured_h=captured_h,
+                            captured_x=captured_x,
+                            newly_captured=newly_captured,
+                        )
                     break
 
                 qkv = self._apply_qlinear(l, "qkv_proj", x_in)
@@ -5410,7 +5658,7 @@ class FastGemma4Model:
                             vp_prev = c["v"][b_idx, :s1]
                             kd = kp_prev.transpose(0, 2, 1, 3) if is_4d else kp_prev[:, None, :, :]
                             vd = vp_prev.transpose(0, 2, 1, 3) if is_4d else vp_prev[:, None, :, :]
-                    self._append_slot_sketch_prefill(c, slot_indices, k_rot, s0, pre_lens, l_sys)
+                    self._append_slot_sketch_prefill(c, slot_indices, k_rot, s0, tok_lens, l_sys)
                     parts_k = []
                     parts_v = []
                     if l_sys > 0:
@@ -5482,7 +5730,15 @@ class FastGemma4Model:
                 )
                 attn_out = self._apply_qlinear(l, "o_proj", att)
                 h, x_in = self._run_ffn_and_ple(h, attn_out, pli, i, l)
-            self._eval_doc_layers(doc_layers, use_kv_i8)
+            if (not is_last_chunk) or eval_last_chunk:
+                if include_last and newly_captured:
+                    eval_arrs = self._collect_doc_layer_eval_arrays(doc_layers, use_kv_i8)
+                    eval_arrs.extend(newly_captured)
+                    mx.eval(*eval_arrs)
+                else:
+                    self._eval_doc_layers(doc_layers, use_kv_i8)
+                del h, x_in, pli
+        return (captured_h, captured_x) if include_last else None
 
     def _prefill_early14_slot_groups(
         self,
@@ -5496,14 +5752,7 @@ class FastGemma4Model:
         K = len(suf_ids_list)
         if K != len(slot_indices):
             raise ValueError(f"Mismatched K={K} vs slot_indices={len(slot_indices)}")
-        order = sorted(range(K), key=lambda b: len(suf_ids_list[b]))
-        g0 = 0
-        while g0 < K:
-            l0 = len(suf_ids_list[order[g0]])
-            g1 = g0 + 1
-            while g1 < K and (g1 - g0) < group_size and (len(suf_ids_list[order[g1]]) - l0) <= 48:
-                g1 += 1
-            sub_idxs = order[g0:g1]
+        for sub_idxs in FastGemma4Model._group_suffix_indices(suf_ids_list, group_size):
             self._prefill_early14_slot_group(
                 [suf_ids_list[b] for b in sub_idxs],
                 [slot_indices[b] for b in sub_idxs],
@@ -5511,7 +5760,6 @@ class FastGemma4Model:
                 chunk_sz=256,
                 start_s0=start_s0,
             )
-            g0 = g1
         max_pre_seen = max((len(s) - 1 for s in suf_ids_list), default=0)
         gate_b1_clear = bool(getattr(self, "_gate_b1_prefill_clear_cache", True))
         if (
@@ -5520,6 +5768,86 @@ class FastGemma4Model:
             and callable(getattr(mx, "clear_cache", None))
         ):
             mx.clear_cache()
+
+    def _finish_fused_early14_slot_tail(
+        self,
+        h: mx.array,
+        x_in: mx.array,
+        last_toks: mx.array,
+        cache: dict[str, Any],
+        off_b: mx.array,
+        slot_idx: mx.array,
+        *,
+        return_logits: bool = False,
+        collect_telemetry: bool = False,
+        valid_mask_u32: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Run `L_{split_idx}` Q/SDPA/FFN+PLE -> `L_{first_kv_shared..num_layers-1}` + `lm_head` on `[K, 1, H]`."""
+        B = int(last_toks.shape[0])
+        k_sys_l = cache["k_sys"]
+        v_sys_l = cache["v_sys"]
+        doc_layers = cache["layers"]
+        ns_swa, ns_full, meta_swa, meta_full = self._get_sdpa_meta(cache, B)
+        default_n_q = getattr(self, "n_q_heads", 8)
+        split_idx = self.first_kv_shared - 1
+
+        if getattr(self, "ple_dim", 256) > 0:
+            _, pli = self._compute_embed_and_pli(last_toks)
+        else:
+            pli = None
+
+        h = mx.contiguous(h)
+        x_in = mx.contiguous(x_in)
+
+        for i in range(split_idx, len(self.layers)):
+            l = self.layers[i]
+            kv_idx = l["prev_kv"]
+            c = doc_layers[kv_idx]
+            n_q = l.get("n_q_heads", default_n_q)
+
+            if i == split_idx:
+                q_raw = self._apply_qlinear(l, "q_proj_split", x_in)
+            else:
+                q_raw = self._apply_qlinear(l, "q_proj", x_in)
+            q_rot = fused_q_norm_rope_ragged(q_raw, l["w_qn"], l["inv_freq"], off_b, self.eps, n_q=n_q)
+
+            att = self._attend_slot_with_optional_sketch(
+                l,
+                c,
+                q_rot,
+                k_sys_l[kv_idx],
+                v_sys_l[kv_idx],
+                off_b,
+                slot_idx,
+                ns_full,
+                ns_swa,
+                meta_full,
+                meta_swa,
+                cache,
+            )
+            attn_out = self._apply_qlinear(l, "o_proj", att)
+            h, x_in = self._run_ffn_and_ple(h, attn_out, pli, i, l)
+
+        cache["_last_x_in"] = x_in
+        want_telem = bool(collect_telemetry or valid_mask_u32 is not None)
+        if return_logits:
+            lg = self._apply_lm_head(x_in, apply_softcap=True)
+            if want_telem:
+                _, telem_mx = self._apply_lm_head_argmax(
+                    x_in, collect_telemetry=True, valid_mask_u32=valid_mask_u32
+                )
+                cache["_last_telemetry"] = telem_mx
+            am_mx = safe_argmax_with_nan_guard(lg[:, 0, :], axis=-1)
+            return lg, am_mx
+        if want_telem:
+            am_mx, telem_mx = self._apply_lm_head_argmax(
+                x_in, collect_telemetry=True, valid_mask_u32=valid_mask_u32
+            )
+            cache["_last_telemetry"] = telem_mx
+            return x_in, am_mx
+        am_mx = self._apply_lm_head_argmax(x_in)
+        assert isinstance(am_mx, mx.array)
+        return x_in, am_mx
 
     def prefill_slots_lazy_lg(
         self,
@@ -5533,41 +5861,93 @@ class FastGemma4Model:
         collect_telemetry: bool = False,
         valid_mask_u32: mx.array | None = None,
     ) -> tuple[mx.array, mx.array, list[int]]:
-        """Prefill `K` docs into `slot_indices` and run batched `LastTok` (`return_logits=False` skips `[K, 1, V]`)."""
+        """Prefill `K` docs into `slot_indices` via single-pass fused EarlyExit14 + `LastTok` (`return_logits=False` skips `[K, 1, V]`)."""
         K = len(suf_ids_list)
+        if K != len(slot_indices):
+            raise ValueError(f"Mismatched K={K} vs slot_indices={len(slot_indices)}")
         l_sys = cache["l_sys"]
-        self._prefill_early14_slot_groups(suf_ids_list, slot_indices, cache, group_size=group_size)
+        max_len = max((len(s) for s in suf_ids_list), default=0)
         last_toks = mx.array([suf_ids_list[b][-1] for b in range(K)], dtype=mx.int32)[:, None]
         last_off = mx.array([l_sys + len(suf_ids_list[b]) - 1 for b in range(K)], dtype=mx.int32)
         slot_mx = mx.array(slot_indices, dtype=mx.int32)
         want_telem = bool(collect_telemetry or valid_mask_u32 is not None)
-        if want_telem:
-            x_or_lg, am = self.forward_decode_step_slot(
+        use_kv_i8 = bool(cache.get("kv_i8", self.kv_i8))
+        eval_extra: list[mx.array] = []
+
+        if K > 0 and max_len > 1 and self._can_fuse_early14():
+            groups = self._group_suffix_indices(suf_ids_list, group_size)
+            all_h: list[mx.array | None] = [None] * K
+            all_x: list[mx.array | None] = [None] * K
+            for gi, sub_idxs in enumerate(groups):
+                is_last_group = gi == (len(groups) - 1)
+                res = self._prefill_early14_slot_group(
+                    [suf_ids_list[b] for b in sub_idxs],
+                    [slot_indices[b] for b in sub_idxs],
+                    cache,
+                    chunk_sz=256,
+                    start_s0=0,
+                    include_last=True,
+                    eval_last_chunk=not is_last_group,
+                )
+                assert res is not None
+                cap_h, cap_x = res
+                for j, orig_b in enumerate(sub_idxs):
+                    all_h[orig_b] = cap_h[j]
+                    all_x[orig_b] = cap_x[j]
+                if (
+                    not is_last_group
+                    and callable(getattr(mx, "get_cache_memory", None))
+                    and callable(getattr(mx, "clear_cache", None))
+                    and mx.get_cache_memory() > (256 << 20)
+                ):
+                    mx.clear_cache()
+            if K == 1:
+                assert all_h[0] is not None and all_x[0] is not None
+                h_last, x_last = all_h[0], all_x[0]
+            else:
+                h_last = mx.concatenate([t for t in all_h if t is not None], axis=0)
+                x_last = mx.concatenate([t for t in all_x if t is not None], axis=0)
+            x_or_lg, am = self._finish_fused_early14_slot_tail(
+                h_last,
+                x_last,
                 last_toks,
                 cache,
                 last_off,
                 slot_mx,
-                n_keep=K,
                 return_logits=return_logits,
                 collect_telemetry=collect_telemetry,
                 valid_mask_u32=valid_mask_u32,
             )
+            eval_extra = self._collect_doc_layer_eval_arrays(cache["layers"], use_kv_i8)
         else:
-            x_or_lg, am = self.forward_decode_step_slot(
-                last_toks, cache, last_off, slot_mx, n_keep=K, return_logits=return_logits
-            )
+            if max_len > 1:
+                self._prefill_early14_slot_groups(suf_ids_list, slot_indices, cache, group_size=group_size)
+            if want_telem:
+                x_or_lg, am = self.forward_decode_step_slot(
+                    last_toks,
+                    cache,
+                    last_off,
+                    slot_mx,
+                    n_keep=K,
+                    return_logits=return_logits,
+                    collect_telemetry=collect_telemetry,
+                    valid_mask_u32=valid_mask_u32,
+                )
+            else:
+                x_or_lg, am = self.forward_decode_step_slot(
+                    last_toks, cache, last_off, slot_mx, n_keep=K, return_logits=return_logits
+                )
         next_off = [l_sys + len(suf_ids_list[b]) for b in range(K)]
         telem_mx = cache.get("_last_telemetry") if want_telem else None
+        eval_targets: list[mx.array] = [x_or_lg, am]
+        if telem_mx is not None:
+            eval_targets.append(telem_mx)
+        if eval_extra:
+            eval_targets.extend(eval_extra)
         if async_eval:
-            if telem_mx is not None:
-                mx.async_eval(x_or_lg, am, telem_mx)
-            else:
-                mx.async_eval(x_or_lg, am)
+            mx.async_eval(*eval_targets)
         else:
-            if telem_mx is not None:
-                mx.eval(x_or_lg, am, telem_mx)
-            else:
-                mx.eval(x_or_lg, am)
+            mx.eval(*eval_targets)
         return x_or_lg, am, next_off
 
     def _attend_slot_prefill_sdpa(

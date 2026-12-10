@@ -584,6 +584,14 @@ class FastGemma4Engine:
         self._host_ram_gib = _host_ram_gib()
         self._is_low_ram = 0.0 < self._host_ram_gib < 32.0
         self._allow_ane_on_low_ram = bool(allow_ane_on_low_ram)
+        self._b1_gc_skip_count: int = 0
+        # Part C (`fs-w1gy`): opt-in B=1 slot KV buffer pool. Default False per M4 Pro ABBA
+        # (+0.02 ms median / +0.40 ms mean < 1.5 ms kill gate once Part B's 384 MiB Metal watermark
+        # keeps MLX's own 256 MiB buffer pool hot, while adding +4.81 MiB peak UMA).
+        self._reuse_b1_slot_cache: bool = False
+        self._b1_slot_cache_buf: dict[str, Any] | None = None
+        self._b1_slot_cache_hits: int = 0
+        self._b1_slot_cache_misses: int = 0
         self.default_max_b_slots = int(max_b_slots) if max_b_slots is not None else (128 if self._is_low_ram else 256)
         eff_prefix_cache = (2 if self._is_low_ram else 8) if max_prefix_cache is None else int(max_prefix_cache)
 
@@ -858,6 +866,7 @@ class FastGemma4Engine:
             self._ane_workers.clear()
         if hasattr(self, "_ane_rings"):
             self._ane_rings.clear()
+        self._b1_slot_cache_buf = None
         if evicted_keys:
             for cb in getattr(self, "_prefix_eviction_callbacks", ()):
                 try:
@@ -962,6 +971,7 @@ class FastGemma4Engine:
         self._mtp_drafter_auto_attempted = False
         self._vision_model = None
         self.clear_session_drafters()
+        self._b1_slot_cache_buf = None
         ptree = getattr(self, "prefix_tree", None)
         if ptree is not None:
             flush_fn = getattr(ptree, "flush_to_disk", None)
@@ -1061,6 +1071,131 @@ class FastGemma4Engine:
             self._grammar_cache[key] = gh
         return gh
 
+    _B1_SLOT_CACHE_CAP_QUANTUM: int = 256
+    _B1_SLOT_CACHE_MAX_FULL_CAP: int = 2048
+    _B1_SLOT_CACHE_MAX_FULL_CAP_LOW_RAM: int = 1536
+    _B1_SLOT_CACHE_MAX_SWA_CAP: int = 1024
+
+    def _b1_gc_watermark_bytes(self) -> int:
+        """High-pressure Python GC watermark for steady-state `B=1` waves: `min(10% host RAM, 1/2 GiB)`."""
+        host_gib = float(getattr(self, "_host_ram_gib", 0.0) or 0.0)
+        is_low_ram = bool(getattr(self, "_is_low_ram", False))
+        if host_gib > 0.0:
+            cap = (1 << 30) if is_low_ram else (2 << 30)
+            return max(512 << 20, min(int(host_gib * 0.10 * (1 << 30)), cap))
+        return (512 << 20) if is_low_ram else (2 << 30)
+
+    def _acquire_b1_slot_cache(
+        self,
+        pkv: dict[str, Any],
+        *,
+        doc_cap_full: int,
+        swa_ring_cap: int,
+        kv_i8: bool,
+        drain_slack: int = 16,
+        kv_sketch_k: int | None = None,
+        kv_sketch_min_seq_len: int | None = None,
+    ) -> dict[str, Any]:
+        """Acquire a `B=1` slot KV cache, reusing a single pooled buffer when layout & capacity match."""
+        reuse_enabled = bool(getattr(self, "_reuse_b1_slot_cache", False))
+        req_doc_cap = int(doc_cap_full)
+        req_slack = int(drain_slack)
+        req_full_cap = req_doc_cap + req_slack
+        req_swa_cap = int(swa_ring_cap)
+        req_kv_i8 = bool(kv_i8)
+        max_full = (
+            self._B1_SLOT_CACHE_MAX_FULL_CAP_LOW_RAM
+            if bool(getattr(self, "_is_low_ram", False))
+            else self._B1_SLOT_CACHE_MAX_FULL_CAP
+        )
+
+        if reuse_enabled and kv_sketch_k is None and "k_sys" in pkv and "v_sys" in pkv:
+            buf = getattr(self, "_b1_slot_cache_buf", None)
+            if (
+                buf is not None
+                and "k_sys" in buf
+                and "v_sys" in buf
+                and int(buf.get("batch_size", 0)) == 1
+                and int(buf.get("swa_cap", 0)) == req_swa_cap
+                and bool(buf.get("kv_i8", False)) == req_kv_i8
+                and buf.get("kv_sketch_k") is None
+                and int(buf.get("full_cap", 0)) >= req_full_cap
+                and bool(buf.get("layers"))
+            ):
+                self._b1_slot_cache_buf = None
+                prev_l_sys = int(buf.get("l_sys", -1))
+                prev_doc_cap = int(buf.get("doc_cap_full", buf["full_cap"]))
+                new_l_sys = int(pkv["l_sys"])
+                phys_full_cap = int(buf["full_cap"])
+                new_doc_cap = max(req_doc_cap, phys_full_cap - req_slack)
+                if (prev_l_sys + prev_doc_cap >= 16384) != (new_l_sys + new_doc_cap >= 16384):
+                    mc = buf.get("meta_cache")
+                    if isinstance(mc, dict):
+                        mc.clear()
+                    else:
+                        buf["meta_cache"] = {}
+                buf["l_sys"] = new_l_sys
+                buf["k_sys"] = pkv["k_sys"]
+                buf["v_sys"] = pkv["v_sys"]
+                buf["doc_cap_full"] = new_doc_cap
+                buf["drain_slack"] = req_slack
+                buf.pop("_last_x_in", None)
+                buf.pop("_last_telemetry", None)
+                self._b1_slot_cache_hits = int(getattr(self, "_b1_slot_cache_hits", 0)) + 1
+                return buf
+
+        if getattr(self, "_b1_slot_cache_buf", None) is not None:
+            self._b1_slot_cache_buf = None
+
+        alloc_doc_cap = req_doc_cap
+        if (
+            reuse_enabled
+            and kv_sketch_k is None
+            and req_swa_cap <= self._B1_SLOT_CACHE_MAX_SWA_CAP
+            and req_full_cap <= max_full
+        ):
+            q = self._B1_SLOT_CACHE_CAP_QUANTUM
+            rounded_full = min(max_full, ((req_full_cap + q - 1) // q) * q)
+            alloc_doc_cap = max(req_doc_cap, rounded_full - req_slack)
+
+        self._b1_slot_cache_misses = int(getattr(self, "_b1_slot_cache_misses", 0)) + 1
+        return self.model.make_slot_cache(
+            pkv,
+            batch_size=1,
+            doc_cap_full=alloc_doc_cap,
+            swa_ring_cap=req_swa_cap,
+            kv_i8=req_kv_i8,
+            drain_slack=req_slack,
+            kv_sketch_k=kv_sketch_k,
+            kv_sketch_min_seq_len=kv_sketch_min_seq_len,
+        )
+
+    def _release_b1_slot_cache(self, cache: dict[str, Any] | None) -> None:
+        """Detach per-turn refs and return a bounded `B=1` slot KV cache buffer to the 1-entry pool."""
+        if cache is None:
+            return
+        if "k_sys" not in cache or "v_sys" not in cache:
+            return
+        cache["k_sys"] = None
+        cache["v_sys"] = None
+        cache.pop("_last_x_in", None)
+        cache.pop("_last_telemetry", None)
+        if not bool(getattr(self, "_reuse_b1_slot_cache", False)):
+            return
+        max_full = (
+            self._B1_SLOT_CACHE_MAX_FULL_CAP_LOW_RAM
+            if bool(getattr(self, "_is_low_ram", False))
+            else self._B1_SLOT_CACHE_MAX_FULL_CAP
+        )
+        if (
+            int(cache.get("batch_size", 0)) == 1
+            and cache.get("kv_sketch_k") is None
+            and int(cache.get("swa_cap", 0)) <= self._B1_SLOT_CACHE_MAX_SWA_CAP
+            and 0 < int(cache.get("full_cap", 0)) <= max_full
+            and bool(cache.get("layers"))
+        ):
+            self._b1_slot_cache_buf = cache
+
     def _maybe_reclaim_wave_memory(
         self,
         *,
@@ -1070,7 +1205,7 @@ class FastGemma4Engine:
         prompt_tokens: int = 0,
         clear_mlx_on_small_batch: bool = True,
     ) -> bool:
-        """Reclaim Python/Metal memory after a wave, skipping synchronous stalls on steady-state `B=1` turns."""
+        """Decouple fast `<0.2 ms` `mx.clear_cache()` from stop-the-world `gc.collect()` on `B=1` turns."""
         gate_enabled = bool(getattr(self, "_gate_b1_wave_gc", True))
         cache_bytes = 0
         get_cm = getattr(mx, "get_cache_memory", None)
@@ -1079,28 +1214,70 @@ class FastGemma4Engine:
                 cache_bytes = int(get_cm())
             except Exception:
                 cache_bytes = 0
-        watermark = (128 << 20) if bool(getattr(self, "_is_low_ram", False)) else (256 << 20)
-        if gate_enabled:
-            high_pressure = (
-                int(batch_w) > 1
-                or int(n_docs) > 1
-                or int(cap_full) >= 2048
-                or int(prompt_tokens) >= 4096
-                or cache_bytes > watermark
-            )
-            if not high_pressure:
-                return False
-        gc.collect()
-        if (
-            not gate_enabled
-            or clear_mlx_on_small_batch
+        is_low_ram = bool(getattr(self, "_is_low_ram", False))
+        # Set explicit flush watermark strictly above MLX's 256 MiB cache limit (`DEFAULT_CACHE_LIMIT_BYTES`)
+        # so MLX manages steady-state B=1 buffer reuse organically without +2.5 ms full-pool `tlbi` flushes.
+        metal_watermark = (192 << 20) if is_low_ram else (384 << 20)
+        if not gate_enabled:
+            gc.collect()
+            self._b1_gc_skip_count = 0
+            if callable(getattr(mx, "clear_cache", None)):
+                mx.clear_cache()
+            return True
+
+        large_wave = (
+            int(batch_w) > 1
+            or int(n_docs) > 1
+            or int(cap_full) >= 2048
+            or int(prompt_tokens) >= 4096
+        )
+        gc_watermark = self._b1_gc_watermark_bytes()
+        active_bytes = 0
+        get_am = getattr(mx, "get_active_memory", None)
+        if callable(get_am):
+            try:
+                active_bytes = int(get_am())
+            except Exception:
+                active_bytes = 0
+        host_gib = float(getattr(self, "_host_ram_gib", 0.0) or 0.0)
+        uma_pressure = host_gib > 0.0 and (active_bytes + cache_bytes) > int(host_gib * 0.72 * (1 << 30))
+        severe_gc_pressure = cache_bytes > gc_watermark or uma_pressure
+
+        period = int(getattr(self, "_b1_gc_period", 64))
+        periodic_due = False
+        if not large_wave and not severe_gc_pressure and period > 0:
+            skip_cnt = int(getattr(self, "_b1_gc_skip_count", 0)) + 1
+            if skip_cnt >= period:
+                periodic_due = True
+                self._b1_gc_skip_count = 0
+            else:
+                self._b1_gc_skip_count = skip_cnt
+
+        did_gc = False
+        if large_wave or severe_gc_pressure or periodic_due:
+            gc.collect()
+            self._b1_gc_skip_count = 0
+            did_gc = True
+            if not clear_mlx_on_small_batch and callable(get_cm):
+                try:
+                    cache_bytes = int(get_cm())
+                except Exception:
+                    pass
+
+        did_clear = False
+        should_clear_mlx = (
+            cache_bytes > metal_watermark
+            or uma_pressure
             or int(n_docs) >= 8
             or int(cap_full) >= 2048
             or int(prompt_tokens) >= 4096
-            or cache_bytes > watermark
-        ) and callable(getattr(mx, "clear_cache", None)):
+            or (did_gc and clear_mlx_on_small_batch)
+        )
+        if should_clear_mlx and callable(getattr(mx, "clear_cache", None)):
             mx.clear_cache()
-        return True
+            did_clear = True
+
+        return did_gc or did_clear
 
     def _can_use_prefix_tree(self) -> bool:
         ptree = getattr(self, "prefix_tree", None)
@@ -1246,6 +1423,8 @@ class FastGemma4Engine:
             self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": 0}
             return self.model.prefill_prefix([])
         if not self._can_use_prefix_tree():
+            if l_sys >= 512:
+                self._b1_slot_cache_buf = None
             self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": l_sys}
             return self.model.prefill_prefix(tuple(ids_list))
 
@@ -1253,6 +1432,8 @@ class FastGemma4Engine:
         assert ptree is not None
         ct = int(ptree.chunk_tokens)
         if l_sys < ct:
+            if l_sys >= 512:
+                self._b1_slot_cache_buf = None
             self._last_prefix_stats = {"hit": False, "reused_tokens": 0, "l_sys": l_sys}
             return self.model.prefill_prefix(tuple(ids_list))
 
@@ -1304,6 +1485,8 @@ class FastGemma4Engine:
                 if (n_full_chunks > depth and ptree.should_write_snapshots(profile))
                 else None
             )
+            if (l_sys - reused) >= 512:
+                self._b1_slot_cache_buf = None
             pkv = self.model.extend_prefix_kv(
                 ids_list,
                 parent_pkv=parent_pkv,
@@ -1330,6 +1513,8 @@ class FastGemma4Engine:
             ),
         )
         publish_cb = _make_publish_cb(None) if should_write else None
+        if l_sys >= 512:
+            self._b1_slot_cache_buf = None
         pkv = self.model.extend_prefix_kv(
             ids_list,
             parent_pkv=None,
@@ -1912,6 +2097,7 @@ class FastGemma4Engine:
                 eff_thinking = True
 
         with self._gpu_lock:
+            self._b1_slot_cache_buf = None
             t_all0 = time.perf_counter()
             prompt_ids, inputs_embeds, vision_sec, vis_toks = self._prepare_multimodal_prefill(
                 prompt,
@@ -2216,6 +2402,7 @@ class FastGemma4Engine:
         from fast_shared.gemma4_vision import preprocess_gemma4_image
 
         with self._gpu_lock:
+            self._b1_slot_cache_buf = None
             t_all0 = time.perf_counter()
             vis = self._ensure_vision_model()
             boi_id = int(getattr(vis.cfg, "boi_token_id", getattr(self.model, "boi_token_id", 255999)))
@@ -2840,6 +3027,7 @@ class FastGemma4Engine:
     ) -> dict[str, Any]:
         """Thread-safe GPU (+ optional Hybrid ANE) rolling decode entrypoint."""
         with self._gpu_lock:
+            self._b1_slot_cache_buf = None
             pkv = (
                 self._resolve_prefix_kv(sys_ids, sightings=max(1, len(suf_ids_list)))
                 if cache_prefix
@@ -3593,6 +3781,7 @@ class FastGemma4Engine:
                 return mtp_gate or should_use_speculative(eff_spec, False, min(n_docs, wave_bs), temperature)
 
             if use_ane and resolved_grammars is None and ring_for_batch is None:
+                self._b1_slot_cache_buf = None
                 ane_worker = self._get_ane_worker(sys_ids, pkv)
                 ane_cur = ane_worker.run_wave_cpu_ane([suf_all[i] for i in waves[0]])
                 for w_idx, w_docs in enumerate(waves):
@@ -3675,6 +3864,7 @@ class FastGemma4Engine:
                             has_grammar=has_wave_grammar,
                         )
                     )
+                    reusable_b1_cache = False
                     if mtp_drafter_w is not None and can_slot_mtp and should_use_suffix_mtp_cascade_b1(
                         self.model,
                         batch_w=Bw,
@@ -3697,9 +3887,8 @@ class FastGemma4Engine:
                                 int(getattr(self.model, "window_size", 512)), max_draft_k=7
                             ),
                         )
-                        cache = self.model.make_slot_cache(
+                        cache = self._acquire_b1_slot_cache(
                             pkv,
-                            batch_size=1,
                             doc_cap_full=cap_full,
                             swa_ring_cap=spec_swa_cap,
                             kv_i8=eff_kv_i8,
@@ -3707,6 +3896,7 @@ class FastGemma4Engine:
                             kv_sketch_k=getattr(self, "kv_sketch_k", None),
                             kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
                         )
+                        reusable_b1_cache = True
                         tp0 = time.perf_counter()
                         x0, am0, next_offs = self.model.prefill_slots_lazy_lg(
                             sufs_w,
@@ -3742,15 +3932,28 @@ class FastGemma4Engine:
                         any_spec_used = True
                         actual_kv_i8_used = eff_kv_i8
                         mtp_swa_cap = max(min_swa, 1024 if cap_full > self.model.window_size else min_swa)
-                        cache = self.model.make_slot_cache(
-                            pkv,
-                            batch_size=Bw,
-                            doc_cap_full=cap_full,
-                            swa_ring_cap=mtp_swa_cap,
-                            kv_i8=eff_kv_i8,
-                            kv_sketch_k=getattr(self, "kv_sketch_k", None),
-                            kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
-                        )
+                        if Bw == 1:
+                            cache = self._acquire_b1_slot_cache(
+                                pkv,
+                                doc_cap_full=cap_full,
+                                swa_ring_cap=mtp_swa_cap,
+                                kv_i8=eff_kv_i8,
+                                drain_slack=16,
+                                kv_sketch_k=getattr(self, "kv_sketch_k", None),
+                                kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
+                            )
+                            reusable_b1_cache = True
+                        else:
+                            self._b1_slot_cache_buf = None
+                            cache = self.model.make_slot_cache(
+                                pkv,
+                                batch_size=Bw,
+                                doc_cap_full=cap_full,
+                                swa_ring_cap=mtp_swa_cap,
+                                kv_i8=eff_kv_i8,
+                                kv_sketch_k=getattr(self, "kv_sketch_k", None),
+                                kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
+                            )
                         tp0 = time.perf_counter()
                         x_or_lg0, am0, next_offs = self.model.prefill_slots_lazy_lg(
                             sufs_w,
@@ -3800,9 +4003,8 @@ class FastGemma4Engine:
                                 int(getattr(self.model, "window_size", 512)), max_draft_k=7
                             ),
                         )
-                        cache = self.model.make_slot_cache(
+                        cache = self._acquire_b1_slot_cache(
                             pkv,
-                            batch_size=1,
                             doc_cap_full=cap_full,
                             swa_ring_cap=spec_swa_cap,
                             kv_i8=eff_kv_i8,
@@ -3810,6 +4012,7 @@ class FastGemma4Engine:
                             kv_sketch_k=getattr(self, "kv_sketch_k", None),
                             kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
                         )
+                        reusable_b1_cache = True
                         tp0 = time.perf_counter()
                         x0, am0, next_offs = self.model.prefill_slots_lazy_lg(
                             sufs_w,
@@ -3838,6 +4041,7 @@ class FastGemma4Engine:
                             decode_fn=self._loop_decode_fn(),
                         )
                     else:
+                        self._b1_slot_cache_buf = None
                         wave_swa_cap = max(
                             min_swa, 512 if cap_full <= self.model.window_size else 1024
                         )
@@ -3942,6 +4146,8 @@ class FastGemma4Engine:
                         all_gen_toks[doc_i] = dec_res["gen_toks"][r]
                         if w_valids is not None:
                             wave_valid_schemas[doc_i] = bool(w_valids[r])
+                    if reusable_b1_cache:
+                        self._release_b1_slot_cache(cache)
                     del cache
                     self._maybe_reclaim_wave_memory(
                         batch_w=Bw,
@@ -3953,6 +4159,7 @@ class FastGemma4Engine:
                 if all(v is not None for v in wave_valid_schemas):
                     roll_valid_schemas = [bool(v) for v in wave_valid_schemas]
             else:
+                self._b1_slot_cache_buf = None
                 rolling_used = True
                 actual_kv_i8_used = eff_kv_i8
                 roll_slots = max(1, wave_bs)
