@@ -1,8 +1,9 @@
 UV ?= uv
-PYTHON ?= $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
+VENV ?= .venv
+PYTHON ?= $(shell if [ -x $(VENV)/bin/python ]; then echo $(VENV)/bin/python; else echo python3; fi)
 NATIVE_PACKAGES := packages/fast-shared packages/fast-bge-small packages/fast-embeddinggemma-2 packages/fast-gemma4 packages/fast-decision-models packages/fast-pplx
 
-.PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard test-cpu test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check
+.PHONY: uv-sync hw-check gpu-queue-status worker-status native clean setup guard test-cpu test-cpu-pausable test-hw bench-hardest bench-hardest-vs-stock bench-text-2m bench-text-2m-vs-stock bench-medium-2m bench-medium-2m-vs-stock bench-long-context bench-long-context-fast bench-ocr-hard-fast bench-ocr-hard bench-gov-ocr bench-gov-ocr-fast bench-qwen4-hard bench-qwen4-fast sync sync-check sync-clean-check leak-check
 
 uv-sync:
 	$(UV) sync --extra dev
@@ -101,6 +102,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
 		packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
 		packages/fast-shared/tests/test_gpu_queue_cpu.py \
+		packages/fast-shared/tests/test_worker_hooks_and_parity_cpu.py \
 		packages/fast-shared/tests/test_embedding_rank_cpu.py \
 		packages/fast-gpt-oss/tests/test_h1w7_nax_mxfp4_and_hydragen_cpu.py \
 		packages/fast-shared/tests/test_hutchinson_kkt_calibrator_cpu.py \
@@ -281,6 +283,9 @@ test-cpu: hw-check
 	if [ $$rc1a -ne 0 ] || [ $$rc1b -ne 0 ] || [ $$rc2 -ne 0 ] || [ $$rc3 -ne 0 ] || [ $$rc4 -ne 0 ] || [ $$rc5 -ne 0 ] || [ $$rc6 -ne 0 ]; then \
 		exit 1; \
 	fi
+
+test-cpu-pausable:
+	$(VENV)/bin/fast-worker run --profile cpu --pausable --label "test-cpu" -- $(MAKE) test-cpu
 
 test-hw: hw-check
 	@for pkg in fast-shared fast-bge-small fast-embeddinggemma-2 fast-gpt-oss fast-gemma4 fast-decision-models fast-pplx fast-qwen3 fast-qwen4 fast-ocr fast-worker; do \

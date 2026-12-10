@@ -1,0 +1,485 @@
+"""Pure-CPU tests for ``fast_shared.worker_hooks`` (fs-l2nv) and ``fast_worker`` telemetry parity (fs-t1ut)."""
+
+from __future__ import annotations
+
+import math
+import platform
+import struct
+import subprocess
+import sys
+import time
+import types
+from typing import Any
+
+import pytest
+
+from fast_shared import worker_hooks as wh
+
+
+# ---------------------------------------------------------------------------
+# Helpers for cross-package telemetry parity checks (fs-t1ut)
+# ---------------------------------------------------------------------------
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _assert_telemetry_parity(
+    fw_sample: Any,
+    agx_result: dict[str, Any] | None,
+    ref_swap_mib: float | None,
+    *,
+    util_tol_pct: float = 40.0,
+    cltm_tol: float = 0.25,
+) -> None:
+    """Assert schema & numeric parity between ``fast_worker.telemetry`` and ``fast_shared.agx_telemetry``."""
+    # 1. AGX device utilization %: both finite in [0, 100] within tolerance, or both None.
+    fw_util = fw_sample.agx_device_util_pct
+    agx_util = agx_result.get("device_utilization_pct_end") if isinstance(agx_result, dict) else None
+    if fw_util is None or agx_util is None:
+        assert fw_util is None and agx_util is None, (
+            f"AGX util availability mismatch: fast_worker={fw_util!r}, agx_telemetry={agx_util!r}"
+        )
+    else:
+        assert _is_finite_number(fw_util) and 0.0 <= float(fw_util) <= 100.0
+        assert _is_finite_number(agx_util) and 0.0 <= float(agx_util) <= 100.0
+        assert abs(float(fw_util) - float(agx_util)) <= util_tol_pct, (
+            f"AGX util delta too wide: fast_worker={fw_util}, agx_telemetry={agx_util}"
+        )
+
+    # 2. GPU CLTM clamped fraction: both finite in [0, 1] or both None.
+    fw_cltm = fw_sample.gpu_cltm_clamped_frac
+    agx_cltm = agx_result.get("cltm_clamped_frac") if isinstance(agx_result, dict) else None
+    if fw_cltm is None or agx_cltm is None:
+        assert fw_cltm is None and agx_cltm is None, (
+            f"GPU CLTM availability mismatch: fast_worker={fw_cltm!r}, agx_telemetry={agx_cltm!r}"
+        )
+    else:
+        assert _is_finite_number(fw_cltm) and 0.0 <= float(fw_cltm) <= 1.0
+        assert _is_finite_number(agx_cltm) and 0.0 <= float(agx_cltm) <= 1.0
+        assert abs(float(fw_cltm) - float(agx_cltm)) <= cltm_tol, (
+            f"GPU CLTM delta too wide: fast_worker={fw_cltm}, agx_telemetry={agx_cltm}"
+        )
+
+    # 3. AGX recoveryCount: identical non-negative int when both return non-None.
+    fw_rec = fw_sample.agx_recovery_count
+    agx_rec = agx_result.get("recovery_count") if isinstance(agx_result, dict) else None
+    if fw_rec is not None and agx_rec is not None:
+        assert isinstance(fw_rec, int) and not isinstance(fw_rec, bool) and fw_rec >= 0
+        assert isinstance(agx_rec, int) and not isinstance(agx_rec, bool) and agx_rec >= 0
+        assert fw_rec == agx_rec, f"recovery_count mismatch: fast_worker={fw_rec}, agx_telemetry={agx_rec}"
+
+    # 4. Host swap_used_mib via vm.swapusage: agree within 5% or 256 MiB.
+    fw_swap = fw_sample.swap_used_mib
+    if fw_swap is not None and ref_swap_mib is not None:
+        assert _is_finite_number(fw_swap) and float(fw_swap) >= 0.0
+        assert _is_finite_number(ref_swap_mib) and float(ref_swap_mib) >= 0.0
+        tol_mib = max(256.0, 0.05 * max(float(fw_swap), float(ref_swap_mib)))
+        assert abs(float(fw_swap) - float(ref_swap_mib)) <= tol_mib, (
+            f"swap_used_mib mismatch: fast_worker={fw_swap:.2f} MiB vs ref={ref_swap_mib:.2f} MiB "
+            f"(tol={tol_mib:.2f} MiB)"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Part 1: worker_hooks.py tests (fs-l2nv)
+# ---------------------------------------------------------------------------
+
+
+def test_worker_hooks_bare_import_zero_mlx_cpu() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util, pathlib, sys\n"
+                "import fast_shared.worker_hooks as wh\n"
+                "for mod in ('mlx', 'torch', 'transformers'):\n"
+                "    assert mod not in sys.modules, f'{mod} imported by fast_shared.worker_hooks'\n"
+                "assert wh.DVFS_PREWARM_ENV == 'FAST_WORKER_DVFS_PREWARM'\n"
+                "assert wh.SAFE_WIRED_LIMIT_BYTES_ENV == 'FAST_WORKER_SAFE_WIRED_LIMIT_BYTES'\n"
+                "print('OK')\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "OK" in proc.stdout
+
+    # Also verify worker_hooks.py itself imports zero third-party packages (including numpy).
+    mod_path = wh.__file__
+    assert mod_path is not None
+    proc_iso = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('_wh_iso', {mod_path!r})\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "for pkg in ('mlx', 'torch', 'transformers', 'numpy'):\n"
+                "    assert pkg not in sys.modules, f'{pkg} imported by standalone worker_hooks.py'\n"
+                "print('ISO_OK')\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "ISO_OK" in proc_iso.stdout
+
+
+def test_dvfs_prewarm_requested_env_edge_cases_cpu() -> None:
+    for falsy in (None, "", "   ", "0", "false", "FALSE", "no", "off", "2", "disabled"):
+        env = {} if falsy is None else {wh.DVFS_PREWARM_ENV: falsy}
+        assert wh.dvfs_prewarm_requested(env) is False, f"Expected False for {falsy!r}"
+
+    for truthy in ("1", "true", "TRUE", "True", " yes ", "on", "ON"):
+        assert wh.dvfs_prewarm_requested({wh.DVFS_PREWARM_ENV: truthy}) is True, (
+            f"Expected True for {truthy!r}"
+        )
+
+
+def test_safe_wired_limit_bytes_from_env_edge_cases_cpu() -> None:
+    for bad in (None, "", "  ", "0", "-1", "-1048576", "12.5", "1e9", "abc", "inf", "nan"):
+        env = {} if bad is None else {wh.SAFE_WIRED_LIMIT_BYTES_ENV: bad}
+        assert wh.safe_wired_limit_bytes_from_env(env) is None, f"Expected None for {bad!r}"
+
+    assert wh.safe_wired_limit_bytes_from_env({wh.SAFE_WIRED_LIMIT_BYTES_ENV: "1073741824"}) == 1_073_741_824
+    assert wh.safe_wired_limit_bytes_from_env({wh.SAFE_WIRED_LIMIT_BYTES_ENV: " 2147483648 "}) == 2_147_483_648
+    assert wh.safe_wired_limit_bytes_from_env({wh.SAFE_WIRED_LIMIT_BYTES_ENV: "+4096"}) == 4096
+
+
+def test_maybe_dvfs_prewarm_disabled_and_invalid_duration_cpu() -> None:
+    res_unset = wh.maybe_dvfs_prewarm_from_env(env={})
+    assert res_unset == {"ran": False, "reason": "env_not_set"}
+
+    res_off = wh.maybe_dvfs_prewarm_from_env(env={wh.DVFS_PREWARM_ENV: "0"})
+    assert res_off == {"ran": False, "reason": "env_not_set"}
+
+    for bad_dur in (0.0, -10.0, float("nan"), float("inf")):
+        res = wh.maybe_dvfs_prewarm_from_env(
+            duration_ms=bad_dur,
+            env={wh.DVFS_PREWARM_ENV: "1"},
+        )
+        assert res["ran"] is False
+        assert res["error"]
+
+
+def test_maybe_dvfs_prewarm_with_mocked_agx_telemetry_cpu(monkeypatch) -> None:
+    calls: list[float] = []
+
+    fake_agx = types.ModuleType("fast_shared.agx_telemetry")
+
+    def _ok_prewarm(duration_ms: float = 15.0) -> bool:
+        calls.append(float(duration_ms))
+        return True
+
+    fake_agx.gpu_dvfs_prewarm = _ok_prewarm  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fast_shared.agx_telemetry", fake_agx)
+
+    res_ok = wh.maybe_dvfs_prewarm_from_env(duration_ms=22.5, env={wh.DVFS_PREWARM_ENV: "true"})
+    assert res_ok["ran"] is True
+    assert res_ok["backend"] == "agx_telemetry"
+    assert res_ok["error"] is None
+    assert res_ok["duration_ms"] >= 0.0
+    assert calls == [22.5]
+
+    # Return False -> fail-soft ran=False with error message
+    fake_agx.gpu_dvfs_prewarm = lambda duration_ms=15.0: False  # type: ignore[attr-defined]
+    res_false = wh.maybe_dvfs_prewarm_from_env(duration_ms=15.0, env={wh.DVFS_PREWARM_ENV: "1"})
+    assert res_false["ran"] is False
+    assert res_false["backend"] == "agx_telemetry"
+    assert res_false["error"]
+
+    # Exception -> strictly fail-soft, never raises
+    def _boom(_duration_ms: float = 15.0) -> bool:
+        raise RuntimeError("agx init failed")
+
+    fake_agx.gpu_dvfs_prewarm = _boom  # type: ignore[attr-defined]
+    res_err = wh.maybe_dvfs_prewarm_from_env(duration_ms=15.0, env={wh.DVFS_PREWARM_ENV: "yes"})
+    assert res_err["ran"] is False
+    assert res_err["backend"] == "agx_telemetry"
+    assert "RuntimeError" in str(res_err["error"])
+
+
+def test_maybe_dvfs_prewarm_mlx_fallback_and_fail_soft_cpu(monkeypatch) -> None:
+    # Force agx_telemetry unavailable so fallback path runs.
+    monkeypatch.setitem(sys.modules, "fast_shared.agx_telemetry", None)
+
+    # (a) Non-Darwin platform fails soft without touching mlx.
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    res_linux = wh.maybe_dvfs_prewarm_from_env(duration_ms=5.0, env={wh.DVFS_PREWARM_ENV: "1"})
+    assert res_linux["ran"] is False
+    assert res_linux["backend"] == "none"
+
+    # (b) Darwin arm64 with mocked mlx.core executes 4-deep async_eval ring.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(platform, "machine", lambda: "arm64")
+
+    stats = {"ones": 0, "matmul": 0, "eval": 0, "async_eval": 0, "sync": 0}
+    fake_mlx = types.ModuleType("mlx")
+    fake_core = types.ModuleType("mlx.core")
+    fake_core.float16 = "float16"  # type: ignore[attr-defined]
+
+    def _ones(shape, dtype=None):
+        stats["ones"] += 1
+        return ("ones", shape, dtype)
+
+    def _matmul(a, b):
+        stats["matmul"] += 1
+        return ("matmul", stats["matmul"])
+
+    def _eval(*args):
+        stats["eval"] += 1
+
+    def _async_eval(*args):
+        stats["async_eval"] += 1
+
+    def _sync():
+        stats["sync"] += 1
+
+    fake_core.ones = _ones  # type: ignore[attr-defined]
+    fake_core.matmul = _matmul  # type: ignore[attr-defined]
+    fake_core.eval = _eval  # type: ignore[attr-defined]
+    fake_core.async_eval = _async_eval  # type: ignore[attr-defined]
+    fake_core.synchronize = _sync  # type: ignore[attr-defined]
+    fake_mlx.core = fake_core  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
+
+    res_mlx = wh.maybe_dvfs_prewarm_from_env(duration_ms=2.0, env={wh.DVFS_PREWARM_ENV: "on"})
+    assert res_mlx["ran"] is True
+    assert res_mlx["backend"] == "mlx_fallback"
+    assert res_mlx["error"] is None
+    assert stats["ones"] == 2
+    assert stats["async_eval"] >= 4
+    assert stats["matmul"] >= 4
+    assert stats["sync"] >= 1
+
+    # (c) Darwin arm64 when mlx.core raises inside matmul -> strictly fail-soft.
+    def _bad_matmul(_a, _b):
+        raise RuntimeError("metal command buffer error")
+
+    fake_core.matmul = _bad_matmul  # type: ignore[attr-defined]
+    res_fail = wh.maybe_dvfs_prewarm_from_env(duration_ms=2.0, env={wh.DVFS_PREWARM_ENV: "1"})
+    assert res_fail["ran"] is False
+    assert res_fail["backend"] == "mlx_fallback"
+    assert "RuntimeError" in str(res_fail["error"])
+
+    # (d) Darwin arm64 when mlx.core is not importable -> strictly fail-soft.
+    monkeypatch.setitem(sys.modules, "mlx.core", None)
+    res_missing = wh.maybe_dvfs_prewarm_from_env(duration_ms=2.0, env={wh.DVFS_PREWARM_ENV: "1"})
+    assert res_missing["ran"] is False
+    assert res_missing["backend"] == "mlx_fallback"
+    assert res_missing["error"]
+
+
+def test_apply_worker_wired_limit_from_env_cpu(monkeypatch) -> None:
+    # Unset / invalid env returns None without requiring mlx.
+    monkeypatch.setitem(sys.modules, "mlx.core", None)
+    assert wh.apply_worker_wired_limit_from_env(env={}) is None
+    assert wh.apply_worker_wired_limit_from_env(env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: "0"}) is None
+    # Valid env when mlx.core is unavailable fails soft to None.
+    assert wh.apply_worker_wired_limit_from_env(env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: "4096"}) is None
+
+    applied: list[int] = []
+    fake_mlx = types.ModuleType("mlx")
+    fake_core = types.ModuleType("mlx.core")
+
+    def _set_wired_limit(nbytes: int) -> int:
+        applied.append(int(nbytes))
+        return 0
+
+    fake_core.set_wired_limit = _set_wired_limit  # type: ignore[attr-defined]
+    fake_core.device_info = lambda: {"max_recommended_working_set_size": 8 * 1024**3}  # type: ignore[attr-defined]
+    fake_mlx.core = fake_core  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
+
+    # Below working set cap -> applies exact requested value.
+    four_gib = 4 * 1024**3
+    got_below = wh.apply_worker_wired_limit_from_env(
+        env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(four_gib)}
+    )
+    assert got_below == four_gib
+    assert applied[-1] == four_gib
+
+    # Above working set cap -> clamps to max_recommended_working_set_size.
+    sixteen_gib = 16 * 1024**3
+    eight_gib = 8 * 1024**3
+    got_clamped = wh.apply_worker_wired_limit_from_env(
+        env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(sixteen_gib)}
+    )
+    assert got_clamped == eight_gib
+    assert applied[-1] == eight_gib
+
+    # Failing set_wired_limit -> fail-soft returns None.
+    def _boom_wired(_nbytes: int) -> int:
+        raise RuntimeError("unsupported wired limit")
+
+    fake_core.set_wired_limit = _boom_wired  # type: ignore[attr-defined]
+    assert wh.apply_worker_wired_limit_from_env(
+        env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(four_gib)}
+    ) is None
+
+
+# ---------------------------------------------------------------------------
+# Part 2: Cross-package telemetry parity tests (fs-t1ut)
+# ---------------------------------------------------------------------------
+
+
+def test_fast_worker_bare_import_is_pure_stdlib_cpu() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys\n"
+                "import fast_worker\n"
+                "import fast_worker.telemetry\n"
+                "for mod in ('mlx', 'numpy', 'fast_shared', 'torch', 'transformers'):\n"
+                "    assert mod not in sys.modules, f'fast_worker imported forbidden module {mod}'\n"
+                "print('PURE_STDLIB_OK')\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "PURE_STDLIB_OK" in proc.stdout
+
+
+def test_fast_worker_telemetry_probe_host_invariants_cpu() -> None:
+    from fast_worker.telemetry import HostBurdenSample, create_telemetry_probe
+
+    probe = create_telemetry_probe(enable_ioreport=True)
+    try:
+        hw = probe.probe_hardware()
+        assert hw.cpu_cores >= 1
+        assert hw.os.lower() in ("darwin", "linux", platform.system().lower())
+
+        # Prime delta counters (CPU ticks / IOReport) then take measured sample.
+        _ = probe.sample_burden()
+        time.sleep(0.03)
+        sample = probe.sample_burden()
+        assert isinstance(sample, HostBurdenSample)
+        assert sample.timestamp > 0.0
+        assert sample.sample_ms >= 0.0
+
+        if sample.total_mem_gb is not None:
+            assert _is_finite_number(sample.total_mem_gb) and sample.total_mem_gb > 0.0
+        if sample.free_uma_gb is not None:
+            assert _is_finite_number(sample.free_uma_gb) and sample.free_uma_gb >= 0.0
+        if sample.swap_used_mib is not None:
+            assert _is_finite_number(sample.swap_used_mib) and sample.swap_used_mib >= 0.0
+        if sample.agx_device_util_pct is not None:
+            assert _is_finite_number(sample.agx_device_util_pct)
+            assert 0.0 <= sample.agx_device_util_pct <= 100.0
+        if sample.gpu_cltm_clamped_frac is not None:
+            assert _is_finite_number(sample.gpu_cltm_clamped_frac)
+            assert 0.0 <= sample.gpu_cltm_clamped_frac <= 1.0
+        if sample.agx_recovery_count is not None:
+            assert isinstance(sample.agx_recovery_count, int) and sample.agx_recovery_count >= 0
+
+        if sys.platform == "darwin":
+            from fast_shared.bench import read_host_swap_used_mib
+
+            assert sample.total_mem_gb is not None and sample.total_mem_gb > 0.0
+            assert sample.swap_used_mib is not None and sample.swap_used_mib >= 0.0
+            ref_swap = read_host_swap_used_mib()
+            tol_mib = max(256.0, 0.05 * max(sample.swap_used_mib, ref_swap))
+            assert abs(sample.swap_used_mib - ref_swap) <= tol_mib
+    finally:
+        close_fn = getattr(probe, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def test_cross_package_telemetry_contract_parity_mocked_cpu() -> None:
+    """Deterministic schema & unit parity check between fast_worker.telemetry and agx_telemetry contracts."""
+    from fast_worker.telemetry import HostBurdenSample, parse_xsw_usage
+
+    # Verify xsw_usage binary struct parsing matches vm.swapusage MiB semantics.
+    mib = 1024 * 1024
+    raw_xsw = struct.pack("<QQQII", 4096 * mib, 1024 * mib, 1536 * mib, 16384, 1)
+    parsed_swap = parse_xsw_usage(raw_xsw)
+    assert parsed_swap["swap_total_mib"] == 4096.0
+    assert parsed_swap["swap_used_mib"] == 1536.0
+
+    # (a) Matching Apple Silicon active sample passes tight parity tolerances.
+    fw_active = HostBurdenSample(
+        timestamp=time.time(),
+        swap_used_mib=parsed_swap["swap_used_mib"],
+        agx_device_util_pct=24.0,
+        gpu_cltm_clamped_frac=0.05,
+        agx_recovery_count=2,
+    )
+    agx_active = {
+        "available": True,
+        "device_utilization_pct_end": 26,
+        "cltm_clamped_frac": 0.06,
+        "recovery_count": 2,
+    }
+    _assert_telemetry_parity(fw_active, agx_active, ref_swap_mib=1550.0, util_tol_pct=5.0, cltm_tol=0.05)
+
+    # (b) Graceful Linux / non-Apple Silicon all-None parity passes cleanly.
+    fw_none = HostBurdenSample(
+        timestamp=time.time(),
+        swap_used_mib=0.0,
+        agx_device_util_pct=None,
+        gpu_cltm_clamped_frac=None,
+        agx_recovery_count=None,
+    )
+    _assert_telemetry_parity(fw_none, None, ref_swap_mib=0.0)
+
+    # (c) Genuine divergence (e.g. recovery_count mismatch or swap drift) is caught.
+    bad_agx = dict(agx_active, recovery_count=3)
+    with pytest.raises(AssertionError, match="recovery_count mismatch"):
+        _assert_telemetry_parity(fw_active, bad_agx, ref_swap_mib=1550.0)
+
+    with pytest.raises(AssertionError, match="swap_used_mib mismatch"):
+        _assert_telemetry_parity(fw_active, agx_active, ref_swap_mib=3000.0)
+
+
+def test_cross_package_live_agx_telemetry_parity_cpu() -> None:
+    """Live zero-sudo parity test when fast_shared.agx_telemetry is present in the tree."""
+    try:
+        import fast_shared.agx_telemetry as agx_mod
+    except ImportError:
+        pytest.skip("fast_shared.agx_telemetry not present in this tree")
+
+    from fast_shared.bench import read_host_swap_used_mib
+    from fast_worker.telemetry import create_telemetry_probe
+
+    probe = create_telemetry_probe(enable_ioreport=True)
+    try:
+        if sys.platform != "darwin":
+            sample = probe.sample_burden()
+            assert sample.agx_device_util_pct is None
+            assert sample.gpu_cltm_clamped_frac is None
+            assert agx_mod.read_agx_performance_stats() is None
+            return
+
+        # Warm both samplers so delta windows have live baselines.
+        _ = probe.sample_burden()
+        with agx_mod.AgxTelemetryWindow(include_perf_stats=True) as win:
+            time.sleep(0.05)
+        fw_sample = probe.sample_burden()
+        ref_swap_mib = read_host_swap_used_mib()
+
+        _assert_telemetry_parity(
+            fw_sample,
+            win.result,
+            ref_swap_mib,
+            util_tol_pct=45.0,
+            cltm_tol=0.25,
+        )
+    finally:
+        close_fn = getattr(probe, "close", None)
+        if callable(close_fn):
+            close_fn()
