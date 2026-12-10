@@ -553,6 +553,7 @@ def _build_job_spec(args: argparse.Namespace, cmd: list[str]) -> Any:
         ("retries", args.retries),
         ("retry_backoff_sec", args.retry_backoff_sec),
         ("retry_on_lease_loss", args.retry_on_lease_loss),
+        ("rerun_on_contention", getattr(args, "rerun_on_contention", None)),
         ("sync_mode", args.sync_mode),
         ("python_mode", args.python_mode),
         ("dedupe_key", args.dedupe_key),
@@ -792,6 +793,22 @@ def _format_queues_text(queues: Sequence[Any]) -> str:
     )
 
 
+def _job_midrun_contention_reason(job: Any) -> str | None:
+    """Return invalid_reason or generic marker if a strict job suffered mid-run contention."""
+    receipt = getattr(job, "receipt", None)
+    if isinstance(receipt, dict):
+        extra = receipt.get("extra")
+        if isinstance(extra, dict):
+            inv = extra.get("invalid_reason")
+            if isinstance(inv, str) and inv.startswith("midrun_contention:"):
+                return inv
+            if extra.get("midrun_contended") is True:
+                return "midrun_contention"
+    if bool(getattr(job, "contended_midrun", False)):
+        return "midrun_contention"
+    return None
+
+
 def _format_job_eta_live(
     job: Any,
     eta: dict[str, Any] | None,
@@ -800,6 +817,7 @@ def _format_job_eta_live(
 ) -> str:
     state_str = str(job.state)
     phase_str = getattr(job, "phase", None)
+    midrun_reason = _job_midrun_contention_reason(job)
     if state_str == "queued":
         parts: list[str] = []
         if eta:
@@ -839,6 +857,8 @@ def _format_job_eta_live(
                 return f"quiescence probe ({int(round(probe_elapsed))}s)"
             return "quiescence probe"
         parts = []
+        if midrun_reason is not None:
+            parts.append("contended mid-run")
         if eta:
             overrun = float(eta.get("overrun_sec", 0.0))
             if overrun > 0.0:
@@ -857,6 +877,8 @@ def _format_job_eta_live(
             preview = last_line if len(last_line) <= 48 else (last_line[:45] + "...")
             parts.append(f'last="{preview}"')
         return " ".join(parts) if parts else "-"
+    if midrun_reason is not None:
+        return f"contended mid-run ({midrun_reason})" if ":" in midrun_reason else "contended mid-run"
     return "-"
 
 
@@ -955,6 +977,17 @@ def _format_status_text(st: Any, *, include_why: bool = False) -> str:
                 contention_notes.append(f"  {n.node_id}: {' '.join(parts)}")
         if contention_notes:
             sections.extend(["", "Node Contention (--why):", *contention_notes])
+        strict_job_notes: list[str] = []
+        for j in st.jobs:
+            reason = _job_midrun_contention_reason(j)
+            if reason is not None:
+                node_part = f" node={j.node_id}" if getattr(j, "node_id", None) else ""
+                detail = f" ({reason})" if ":" in reason else ""
+                strict_job_notes.append(
+                    f"  {j.job_id} ({j.state}{node_part}): contended mid-run{detail}"
+                )
+        if strict_job_notes:
+            sections.extend(["", "Strict Contention (--why):", *strict_job_notes])
     if include_why and st.rankings:
         rank_rows: list[list[str]] = []
         for idx, entry in enumerate(st.rankings, start=1):
@@ -1903,6 +1936,7 @@ def _cmd_queues(args: argparse.Namespace) -> int:
             ("coexec_cpu_during_gpu_decode", args.coexec_cpu_during_gpu_decode),
             ("coexec_cpu_during_gpu_prefill", args.coexec_cpu_during_gpu_prefill),
             ("coexec_ane_light_during_gpu", args.coexec_ane_light_during_gpu),
+            ("default_rerun_on_contention", getattr(args, "rerun_on_contention", None)),
         )
         for key, val in mapping:
             if val is not None:
@@ -1935,6 +1969,7 @@ def _cmd_tune(args: argparse.Namespace) -> int:
         ("quiesce", args.quiesce),
         ("core_tier", args.core_tier),
         ("timeout_sec", args.timeout_sec),
+        ("rerun_on_contention", getattr(args, "rerun_on_contention", None)),
     )
     for key, val in mapping:
         if val is not None:
@@ -2618,6 +2653,16 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Retry automatically if worker lease is lost.",
     )
+    parser.add_argument(
+        "--rerun-on-contention",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "Opt-in: automatically requeue a strict bench job up to N times when invalidated "
+            "by mid-run external contention, preserving prior receipts."
+        ),
+    )
     parser.add_argument("--cwd", default=None, help="Working directory (or bundle source directory).")
     parser.add_argument(
         "-e",
@@ -2979,6 +3024,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_queues_set.add_argument("--coexec-cpu-during-gpu-decode", type=int, default=None)
     p_queues_set.add_argument("--coexec-cpu-during-gpu-prefill", type=int, default=None)
     p_queues_set.add_argument("--coexec-ane-light-during-gpu", type=int, default=None)
+    p_queues_set.add_argument(
+        "--rerun-on-contention",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Queue default max automatic reruns for strict bench jobs invalidated by mid-run contention.",
+    )
 
     # tune (strictly aligned with store._TUNABLE_JOB_FIELDS)
     p_tune = sub.add_parser(
@@ -3002,6 +3054,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("--require", action="append", default=None, metavar="KEY=VALUE")
     p_tune.add_argument("--prefer", action="append", default=None, metavar="KEY=VALUE")
     p_tune.add_argument("--timeout-sec", "--timeout", dest="timeout_sec", type=float, default=None)
+    p_tune.add_argument(
+        "--rerun-on-contention",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Max automatic reruns if strict bench job is invalidated by mid-run contention.",
+    )
 
     # pause
     p_pause = sub.add_parser("pause", parents=[sub_shared], help="Pause a queue.")

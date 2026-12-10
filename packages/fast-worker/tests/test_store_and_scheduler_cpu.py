@@ -5044,6 +5044,202 @@ def test_max_strict_wait_sec_degrades_rotating_contenders_and_keeps_hard_guards_
     assert compute_valid_row61(degraded_receipt) is False
 
 
+def test_fs_k8ad_midrun_contention_validity_and_rerun_on_contention(tmp_path: Path) -> None:
+    """fs-k8ad: mid-run contender validity gating, blip tolerance, and --rerun-on-contention receipt linking."""
+    from fast_worker.models import compute_valid_row61, evaluate_midrun_contention
+
+    def _base_receipt(extra: dict[str, Any], duration_sec: float = 120.0) -> JobReceipt:
+        return JobReceipt(
+            job_id="bench-k8ad",
+            node_id="m4-pro",
+            state="succeeded",
+            exit_code=0,
+            duration_sec=duration_sec,
+            quiesce_mode="strict",
+            quiescence_contenders_start=0,
+            agx_util_start_pct=0.4,
+            swap_delta_mib=0.0,
+            extra=extra,
+        )
+
+    # 1. Clean run stays valid_row61=True.
+    clean = _base_receipt({"contender_samples": [], "during_total_ticks": 40})
+    assert evaluate_midrun_contention(clean) == (False, None)
+    assert compute_valid_row61(clean) is True
+
+    # 2. Managed job's own AGX util (contender_count=0, high agx_util_pct) stays valid_row61=True.
+    own_agx = _base_receipt(
+        {
+            "contender_samples": [
+                {"t_sec": 2.0, "phase": "during", "tick_index": 1, "agx_util_pct": 96.0, "contender_count": 0, "contenders": []},
+                {"t_sec": 4.0, "phase": "during", "tick_index": 2, "agx_util_pct": 98.0, "contender_count": 0, "contenders": []},
+            ],
+            "during_total_ticks": 10,
+        }
+    )
+    assert evaluate_midrun_contention(own_agx) == (False, None)
+    assert compute_valid_row61(own_agx) is True
+
+    # 3. Single blip under threshold stays valid_row61=True.
+    blip = _base_receipt(
+        {
+            "contender_samples": [
+                {
+                    "t_sec": 20.0,
+                    "phase": "during",
+                    "tick_index": 10,
+                    "contender_count": 1,
+                    "contenders": ["os_indexing_or_backup:mediaanalysisd(180%)"],
+                    "categories": ["os_indexing_or_backup"],
+                }
+            ],
+            "during_total_ticks": 60,
+            "during_contended_ticks": 1,
+            "during_max_consec_contended": 1,
+        }
+    )
+    assert evaluate_midrun_contention(blip) == (False, None)
+    assert compute_valid_row61(blip) is True
+
+    # 4. Sustained (>= 2 consecutive) mid-run contender invalidates and records invalid_reason.
+    sustained = _base_receipt(
+        {
+            "contender_samples": [
+                {
+                    "t_sec": 10.0,
+                    "phase": "during",
+                    "tick_index": 5,
+                    "contender_count": 1,
+                    "contenders": ["os_indexing_or_backup:mediaanalysisd(300%)"],
+                    "categories": ["os_indexing_or_backup"],
+                },
+                {
+                    "t_sec": 12.0,
+                    "phase": "during",
+                    "tick_index": 6,
+                    "contender_count": 1,
+                    "contenders": ["os_indexing_or_backup:mediaanalysisd(310%)"],
+                    "categories": ["os_indexing_or_backup"],
+                },
+            ],
+            "during_total_ticks": 60,
+            "during_contended_ticks": 2,
+            "during_max_consec_contended": 2,
+        }
+    )
+    assert evaluate_midrun_contention(sustained) == (
+        True,
+        "midrun_contention:os_indexing_or_backup",
+    )
+    assert compute_valid_row61(sustained) is False
+    assert sustained.extra["invalid_reason"] == "midrun_contention:os_indexing_or_backup"
+    assert sustained.extra["midrun_contended"] is True
+
+    # 5. Non-consecutive duty-cycle breach (>= 5% of ticks across >= 2 samples) invalidates.
+    duty_bad = _base_receipt(
+        {
+            "contender_samples": [
+                {"t_sec": 4.0, "phase": "during", "tick_index": 2, "contender_count": 1, "contenders": ["high_cpu_process:python(120%)"]},
+                {"t_sec": 16.0, "phase": "during", "tick_index": 8, "contender_count": 1, "contenders": ["high_cpu_process:python(130%)"]},
+                {"t_sec": 28.0, "phase": "during", "tick_index": 14, "contender_count": 1, "contenders": ["high_cpu_process:python(110%)"]},
+            ],
+            "during_total_ticks": 40,
+            "during_contended_ticks": 3,
+            "during_max_consec_contended": 1,
+        }
+    )
+    assert evaluate_midrun_contention(duty_bad) == (True, "midrun_contention:high_cpu_process")
+    assert compute_valid_row61(duty_bad) is False
+
+    # 6. --rerun-on-contention 1 requeues once, links prior_receipts, and stops after N reruns.
+    store = StateStore(tmp_path / "k8ad_rerun.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=1000.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench.py"],
+                rerun_on_contention=1,
+                retry_backoff_sec=0.0,
+            ),
+            job_id="bench-rerun-1",
+            now=1000.0,
+        )
+        c1 = store.claim_next_job("m4-pro", now=1001.0)
+        assert c1.job is not None and c1.job.attempts == 1
+        after_first = store.complete_job(
+            "bench-rerun-1",
+            "m4-pro",
+            c1.job.fencing_token,
+            JobState.SUCCEEDED,
+            exit_code=0,
+            receipt=sustained,
+            now=1060.0,
+        )
+        assert after_first.state == JobState.QUEUED
+        assert len(after_first.prior_receipts) == 1
+        assert after_first.prior_receipts[0]["valid_row61"] is False
+        assert after_first.prior_receipts[0]["extra"]["invalid_reason"] == "midrun_contention:os_indexing_or_backup"
+
+        # Second attempt succeeds cleanly -> terminal SUCCEEDED with prior_receipts linked!
+        c2 = store.claim_next_job("m4-pro", now=1061.0)
+        assert c2.job is not None and c2.job.attempts == 2
+        clean_attempt2 = _base_receipt({"contender_samples": [], "during_total_ticks": 30})
+        clean_attempt2.attempt = 2
+        clean_attempt2.valid_row61 = compute_valid_row61(clean_attempt2)
+        assert clean_attempt2.valid_row61 is True
+        after_second = store.complete_job(
+            "bench-rerun-1",
+            "m4-pro",
+            c2.job.fencing_token,
+            JobState.SUCCEEDED,
+            exit_code=0,
+            receipt=clean_attempt2,
+            now=1120.0,
+        )
+        assert after_second.state == JobState.SUCCEEDED
+        assert after_second.contended_midrun is False
+        assert after_second.receipt is not None
+        assert after_second.receipt["valid_row61"] is True
+        assert len(after_second.prior_receipts) == 1
+        assert len(after_second.receipt["extra"]["prior_receipts"]) == 1
+
+        # Queue-level default_rerun_on_contention applies when job leaves rerun_on_contention=0,
+        # and does not loop forever once budget is exhausted.
+        store.update_queue("gpu", {"default_rerun_on_contention": 1}, now=1200.0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], retry_backoff_sec=0.0),
+            job_id="bench-rerun-q",
+            now=1200.0,
+        )
+        cq1 = store.claim_next_job("m4-pro", now=1201.0)
+        assert cq1.job is not None
+        r1 = store.complete_job(
+            "bench-rerun-q", "m4-pro", cq1.job.fencing_token, JobState.SUCCEEDED, 0, receipt=sustained, now=1260.0
+        )
+        assert r1.state == JobState.QUEUED
+        assert len(r1.prior_receipts) == 1
+
+        cq2 = store.claim_next_job("m4-pro", now=1261.0)
+        assert cq2.job is not None
+        r2 = store.complete_job(
+            "bench-rerun-q", "m4-pro", cq2.job.fencing_token, JobState.SUCCEEDED, 0, receipt=sustained, now=1320.0
+        )
+        assert r2.state == JobState.SUCCEEDED
+        assert r2.contended_midrun is True
+        assert r2.receipt is not None and r2.receipt["valid_row61"] is False
+        assert len(r2.prior_receipts) == 1
+        assert len(r2.receipt["extra"]["prior_receipts"]) == 1
+    finally:
+        store.close()
+
+
+
 
 
 

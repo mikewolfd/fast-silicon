@@ -54,6 +54,7 @@ if TYPE_CHECKING:
         apply_profile as apply_profile,
         compute_valid_row61 as compute_valid_row61,
         effective_wall_timeout_sec as effective_wall_timeout_sec,
+        evaluate_midrun_contention as evaluate_midrun_contention,
         sanitize_log_line as sanitize_log_line,
     )
     from .protocol import (
@@ -127,6 +128,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "apply_profile": ("models", "apply_profile"),
     "compute_valid_row61": ("models", "compute_valid_row61"),
     "effective_wall_timeout_sec": ("models", "effective_wall_timeout_sec"),
+    "evaluate_midrun_contention": ("models", "evaluate_midrun_contention"),
     "sanitize_log_line": ("models", "sanitize_log_line"),
     # protocol
     "API_PREFIX": ("protocol", "API_PREFIX"),

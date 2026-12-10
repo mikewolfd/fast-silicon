@@ -5579,6 +5579,181 @@ def test_rotating_macos_contenders_degrade_admission_and_annotate_receipt_fs_y6o
         agent.shutdown(grace_sec=0.5)
 
 
+def test_agent_midrun_own_agx_valid_and_sustained_contender_invalidates_fs_k8ad(
+    tmp_path: Path,
+) -> None:
+    """fs-k8ad: managed GPU bench's own AGX util stays valid_row61=True; mid-run mediaanalysisd invalidates & heartbeats contended_midrun."""
+    # Subtest A: Managed GPU bench drives AGX to 95% with zero external contenders -> valid_row61=True, zero 'during' samples.
+    client_clean = FakeCoordinatorClient()
+    mock_exec_clean = MockExecutor()
+    probe_clean = FakeProbe()
+    probe_clean.update_sample(agx_device_util_pct=0.0)
+    probe_clean.set_processes([])
+
+    bench_clean = JobRecord(
+        job_id="bench-own-agx",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], est_sec=60.0),
+        state=JobState.RUNNING,
+        created_at=time.time() - 5.0,
+        enqueued_at=time.time() - 5.0,
+        fencing_token=1,
+    )
+    sent_clean = {"done": False}
+    client_clean.claim_handler = lambda _n, _ttl, _tel: (
+        ClaimResult(job=bench_clean)
+        if not sent_clean["done"] and not sent_clean.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    agent_clean = WorkerAgent(
+        client_clean,
+        AgentConfig(
+            state_dir=tmp_path / "clean",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.02,
+            claim_poll_sec=0.02,
+            strict_quiesce_wait_sec=0.2,
+        ),
+        probe=probe_clean,
+        executor=mock_exec_clean,  # type: ignore[arg-type]
+    )
+    agent_clean.start()
+    try:
+        _wait_until(
+            lambda: "bench-own-agx" in mock_exec_clean.handles,
+            timeout=3.0,
+            message="clean strict bench did not launch",
+        )
+        # Simulate the managed GPU bench driving AGX to 96% with zero external contenders.
+        probe_clean.update_sample(agx_device_util_pct=96.0)
+        time.sleep(0.12)
+        probe_clean.update_sample(agx_device_util_pct=0.0)
+        mock_exec_clean.handles["bench-own-agx"].finish()
+        _wait_until(
+            lambda: len(client_clean.completions) == 1,
+            timeout=3.0,
+            message="clean strict bench did not complete",
+        )
+        rec_clean = client_clean.completions[0]["receipt"]
+        assert rec_clean is not None
+        assert rec_clean["valid_row61"] is True
+        extra_clean = rec_clean.get("extra") or {}
+        during_samples_clean = [
+            s for s in (extra_clean.get("contender_samples") or []) if s.get("phase") == "during"
+        ]
+        assert during_samples_clean == []
+        assert int(extra_clean.get("during_total_ticks", 0)) >= 2
+        assert int(extra_clean.get("during_contended_ticks", 0)) == 0
+    finally:
+        for h in list(mock_exec_clean.handles.values()):
+            h.finish()
+        agent_clean.shutdown(grace_sec=0.5)
+
+    # Subtest B: Clean startup followed by sustained mediaanalysisd mid-run -> valid_row61=False + contended_midrun heartbeat.
+    client_bad = FakeCoordinatorClient()
+    hb_contended_seen: list[bool] = []
+    orig_hb = client_bad.heartbeat_job
+
+    def _spy_hb(
+        job_id: str,
+        node_id: str,
+        fencing_token: int,
+        *,
+        lease_ttl_sec: float = 30.0,
+        last_output_at: float | None = None,
+        last_log_line: str | None = None,
+        phase: str | None = None,
+        contended_midrun: bool | None = None,
+    ) -> LeaseHeartbeatResult:
+        if contended_midrun is True:
+            hb_contended_seen.append(True)
+        return orig_hb(
+            job_id,
+            node_id,
+            fencing_token,
+            lease_ttl_sec=lease_ttl_sec,
+            last_output_at=last_output_at,
+            last_log_line=last_log_line,
+            phase=phase,
+        )
+
+    client_bad.heartbeat_job = _spy_hb  # type: ignore[method-assign]
+    mock_exec_bad = MockExecutor()
+    probe_bad = FakeProbe()
+    probe_bad.update_sample(agx_device_util_pct=0.0)
+    probe_bad.set_processes([])
+
+    bench_bad = JobRecord(
+        job_id="bench-midrun-bad",
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], est_sec=60.0),
+        state=JobState.RUNNING,
+        created_at=time.time() - 5.0,
+        enqueued_at=time.time() - 5.0,
+        fencing_token=1,
+    )
+    sent_bad = {"done": False}
+    client_bad.claim_handler = lambda _n, _ttl, _tel: (
+        ClaimResult(job=bench_bad)
+        if not sent_bad["done"] and not sent_bad.__setitem__("done", True)
+        else ClaimResult(job=None, retry_after_sec=0.05)
+    )
+    agent_bad = WorkerAgent(
+        client_bad,
+        AgentConfig(
+            state_dir=tmp_path / "bad",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.02,
+            claim_poll_sec=0.02,
+            strict_quiesce_wait_sec=0.2,
+        ),
+        probe=probe_bad,
+        executor=mock_exec_bad,  # type: ignore[arg-type]
+    )
+    agent_bad.start()
+    try:
+        _wait_until(
+            lambda: "bench-midrun-bad" in mock_exec_bad.handles,
+            timeout=3.0,
+            message="midrun strict bench did not launch",
+        )
+        # Inject sustained mediaanalysisd mid-run.
+        probe_bad.set_processes(
+            [
+                ProcessInfo(
+                    pid=4242,
+                    ppid=1,
+                    pgid=4242,
+                    cpu_pct=300.0,
+                    rss_mib=180.0,
+                    phys_footprint_mib=180.0,
+                    command="/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd",
+                )
+            ]
+        )
+        _wait_until(
+            lambda: len(hb_contended_seen) >= 1,
+            timeout=3.0,
+            message="agent did not send contended_midrun=True heartbeat",
+        )
+        mock_exec_bad.handles["bench-midrun-bad"].finish()
+        _wait_until(
+            lambda: len(client_bad.completions) == 1,
+            timeout=3.0,
+            message="midrun strict bench did not complete",
+        )
+        rec_bad = client_bad.completions[0]["receipt"]
+        assert rec_bad is not None
+        assert rec_bad["valid_row61"] is False
+        extra_bad = rec_bad.get("extra") or {}
+        assert extra_bad.get("midrun_contended") is True
+        assert extra_bad.get("invalid_reason") == "midrun_contention:os_indexing_or_backup"
+        assert int(extra_bad.get("during_max_consec_contended", 0)) >= 2
+    finally:
+        for h in list(mock_exec_bad.handles.values()):
+            h.finish()
+        agent_bad.shutdown(grace_sec=0.5)
+
+
+
 
 
 

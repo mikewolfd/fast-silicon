@@ -509,6 +509,7 @@ class JobSpec:
     retries: int = 0
     retry_backoff_sec: float = 5.0
     retry_on_lease_loss: bool = False
+    rerun_on_contention: int = 0
     sync_mode: str = "none"
     bundle_id: str | None = None
     artifacts: list[str] = field(default_factory=list)
@@ -763,6 +764,9 @@ class JobSpec:
         if not isinstance(self.retry_on_lease_loss, bool):
             _raise_validation("retry_on_lease_loss must be a boolean")
 
+        if not _is_real_int(self.rerun_on_contention) or self.rerun_on_contention < 0:
+            _raise_validation("rerun_on_contention must be an integer >= 0")
+
         if self.sync_mode not in VALID_SYNC_MODES:
             valid = ", ".join(sorted(VALID_SYNC_MODES))
             _raise_validation(
@@ -888,6 +892,7 @@ class JobSpec:
             "retries": self.retries,
             "retry_backoff_sec": float(self.retry_backoff_sec),
             "retry_on_lease_loss": self.retry_on_lease_loss,
+            "rerun_on_contention": int(self.rerun_on_contention),
             "sync_mode": self.sync_mode,
             "bundle_id": self.bundle_id,
             "artifacts": list(self.artifacts),
@@ -979,6 +984,7 @@ class JobSpec:
             retries=data.get("retries", 0),
             retry_backoff_sec=data.get("retry_backoff_sec", 5.0),
             retry_on_lease_loss=data.get("retry_on_lease_loss", False),
+            rerun_on_contention=data.get("rerun_on_contention", 0),
             sync_mode=data.get("sync_mode", "none"),
             bundle_id=data.get("bundle_id"),
             artifacts=artifacts,
@@ -1021,6 +1027,8 @@ class JobRecord:
     last_log_line: str | None = None
     phase: str | None = None
     last_probe_at: float | None = None
+    contended_midrun: bool = False
+    prior_receipts: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.state = _coerce_enum_soft(JobState, self.state)
@@ -1165,6 +1173,10 @@ class JobRecord:
         return self.spec.retry_on_lease_loss
 
     @property
+    def rerun_on_contention(self) -> int:
+        return int(self.spec.rerun_on_contention)
+
+    @property
     def sync_mode(self) -> str:
         return self.spec.sync_mode
 
@@ -1246,6 +1258,8 @@ class JobRecord:
             "last_probe_at": (
                 float(self.last_probe_at) if self.last_probe_at is not None else None
             ),
+            "contended_midrun": bool(self.contended_midrun),
+            "prior_receipts": [dict(r) for r in self.prior_receipts],
         }
 
     @classmethod
@@ -1300,6 +1314,16 @@ class JobRecord:
         raw_phase = data.get("phase")
         if raw_phase is not None and not isinstance(raw_phase, str):
             _raise_validation("phase must be a string or None")
+        contended_midrun = _parse_strict_bool(
+            data.get("contended_midrun", False), "contended_midrun"
+        )
+        raw_prior = data.get("prior_receipts", [])
+        prior_list = _parse_list(raw_prior, "prior_receipts")
+        prior_receipts: list[dict[str, Any]] = []
+        for idx, item in enumerate(prior_list):
+            if not isinstance(item, Mapping):
+                _raise_validation(f"prior_receipts[{idx}] must be a mapping")
+            prior_receipts.append(dict(item))
 
         return cls(
             job_id=str(data["job_id"]),
@@ -1336,6 +1360,8 @@ class JobRecord:
             last_probe_at=_parse_float(
                 data.get("last_probe_at"), "last_probe_at", allow_none=True
             ),
+            contended_midrun=contended_midrun,
+            prior_receipts=prior_receipts,
         )
 
 
@@ -1353,6 +1379,7 @@ class QueueConfig:
     coexec_cpu_during_gpu_decode: int = 0
     coexec_cpu_during_gpu_prefill: int = 2
     coexec_ane_light_during_gpu: int = 1
+    default_rerun_on_contention: int = 0
     updated_at: float = 0.0
 
     def __post_init__(self) -> None:
@@ -1391,6 +1418,11 @@ class QueueConfig:
             or self.coexec_ane_light_during_gpu < 0
         ):
             _raise_validation("coexec_ane_light_during_gpu must be an integer >= 0")
+        if (
+            not _is_real_int(self.default_rerun_on_contention)
+            or self.default_rerun_on_contention < 0
+        ):
+            _raise_validation("default_rerun_on_contention must be an integer >= 0")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1404,6 +1436,7 @@ class QueueConfig:
             "coexec_cpu_during_gpu_decode": int(self.coexec_cpu_during_gpu_decode),
             "coexec_cpu_during_gpu_prefill": int(self.coexec_cpu_during_gpu_prefill),
             "coexec_ane_light_during_gpu": int(self.coexec_ane_light_during_gpu),
+            "default_rerun_on_contention": int(self.default_rerun_on_contention),
             "updated_at": float(self.updated_at),
         }
 
@@ -1438,6 +1471,11 @@ class QueueConfig:
             "coexec_ane_light_during_gpu",
         )
         assert coexec_ane_light_during_gpu is not None
+        default_rerun_on_contention = _parse_int(
+            data.get("default_rerun_on_contention", 0),
+            "default_rerun_on_contention",
+        )
+        assert default_rerun_on_contention is not None
         updated_at = _parse_float(data.get("updated_at", 0.0), "updated_at")
         assert updated_at is not None
         return cls(
@@ -1451,6 +1489,7 @@ class QueueConfig:
             coexec_cpu_during_gpu_decode=coexec_cpu_during_gpu_decode,
             coexec_cpu_during_gpu_prefill=coexec_cpu_during_gpu_prefill,
             coexec_ane_light_during_gpu=coexec_ane_light_during_gpu,
+            default_rerun_on_contention=default_rerun_on_contention,
             updated_at=updated_at,
         )
 
@@ -2191,18 +2230,178 @@ def _parse_optional_str(value: Any, field_name: str) -> str | None:
     return value
 
 
+def _extract_sample_categories(sample: Mapping[str, Any]) -> list[str]:
+    """Extract sorted contention category tags from a single contender sample."""
+    cats: set[str] = set()
+    raw_cats = sample.get("categories")
+    if isinstance(raw_cats, (list, tuple, set)):
+        for c in raw_cats:
+            if isinstance(c, str) and c.strip():
+                cats.add(c.strip())
+    if sample.get("external_agx") is True:
+        cats.add("external_agx")
+    raw_contenders = sample.get("contenders")
+    if isinstance(raw_contenders, (list, tuple)):
+        for item in raw_contenders:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            token = item.strip()
+            # Formats like "os_indexing_or_backup:mediaanalysisd(300%)" or "high_cpu_process(foo)".
+            for sep in (":", "("):
+                if sep in token:
+                    token = token.split(sep, 1)[0].strip()
+            if token:
+                cats.add(token)
+    return sorted(cats)
+
+
+def _is_blocking_during_sample(sample: Mapping[str, Any]) -> bool:
+    """True iff a ``phase == 'during'`` contender sample represents external contention."""
+    if not isinstance(sample, Mapping):
+        return False
+    if str(sample.get("phase", "")).strip().lower() != "during":
+        return False
+    raw_count = sample.get("contender_count")
+    if _is_real_int(raw_count) and int(raw_count) > 0:
+        return True
+    if sample.get("external_agx") is True:
+        return True
+    raw_contenders = sample.get("contenders")
+    if isinstance(raw_contenders, (list, tuple)) and any(
+        isinstance(c, str) and c.strip() for c in raw_contenders
+    ):
+        return True
+    return False
+
+
+def evaluate_midrun_contention(
+    receipt: JobReceipt | Mapping[str, Any],
+    *,
+    min_consec_samples: int = 2,
+    max_duty_cycle: float = 0.05,
+) -> tuple[bool, str | None]:
+    """Evaluate mid-run external contender samples on a receipt (fs-k8ad).
+
+    Returns ``(is_invalid, invalid_reason)`` where ``invalid_reason`` has the form
+    ``"midrun_contention:<sorted_categories>"`` when external contenders during execution
+    breach either:
+    - ``>= min_consec_samples`` consecutive contended ticks (default 2), OR
+    - ``>= max_duty_cycle`` fraction of run ticks (default 0.05) with at least
+      ``min(2, max(1, min_consec_samples))`` contended ticks (so a single isolated blip on
+      a very short run never false-positives).
+    """
+    data: Mapping[str, Any] = receipt.to_dict() if isinstance(receipt, JobReceipt) else receipt
+    if not isinstance(data, Mapping):
+        return False, None
+    raw_extra = data.get("extra")
+    extra: Mapping[str, Any] = raw_extra if isinstance(raw_extra, Mapping) else {}
+
+    eff_min_consec = max(1, int(min_consec_samples))
+    eff_max_duty = max(0.0, float(max_duty_cycle))
+
+    raw_samples = extra.get("contender_samples")
+    if not isinstance(raw_samples, list):
+        raw_samples = data.get("contender_samples")
+    during_samples: list[Mapping[str, Any]] = []
+    if isinstance(raw_samples, list):
+        for s in raw_samples:
+            if isinstance(s, Mapping) and _is_blocking_during_sample(s):
+                during_samples.append(s)
+
+    categories: set[str] = set()
+    for s in during_samples:
+        categories.update(_extract_sample_categories(s))
+    raw_extra_cats = extra.get("midrun_contender_categories")
+    if isinstance(raw_extra_cats, (list, tuple, set)):
+        for c in raw_extra_cats:
+            if isinstance(c, str) and c.strip():
+                categories.add(c.strip())
+
+    raw_contended_ticks = extra.get("during_contended_ticks")
+    contended_ticks = len(during_samples)
+    if _is_real_int(raw_contended_ticks) and int(raw_contended_ticks) > contended_ticks:
+        contended_ticks = int(raw_contended_ticks)
+
+    if contended_ticks <= 0:
+        return False, None
+
+    # Compute maximum consecutive contended tick streak.
+    raw_max_consec = extra.get("during_max_consec_contended")
+    if _is_real_int(raw_max_consec) and int(raw_max_consec) >= 0:
+        max_consec = int(raw_max_consec)
+    elif during_samples:
+        max_consec = 1
+        cur_consec = 1
+        sample_interval = float(extra.get("burden_interval_sec") or 2.0)
+        if not math.isfinite(sample_interval) or sample_interval <= 0.0:
+            sample_interval = 2.0
+        max_consec_gap = max(2.5 * sample_interval, 5.0)
+        for prev, curr in zip(during_samples, during_samples[1:]):
+            p_idx = prev.get("tick_index")
+            c_idx = curr.get("tick_index")
+            if _is_real_int(p_idx) and _is_real_int(c_idx):
+                is_adj = int(c_idx) <= int(p_idx) + 1
+            else:
+                p_t = prev.get("t_sec")
+                c_t = curr.get("t_sec")
+                if _is_real_number(p_t) and _is_real_number(c_t):
+                    is_adj = (float(c_t) - float(p_t)) <= max_consec_gap
+                else:
+                    is_adj = True
+            if is_adj:
+                cur_consec += 1
+                if cur_consec > max_consec:
+                    max_consec = cur_consec
+            else:
+                cur_consec = 1
+    else:
+        max_consec = 1
+
+    # Compute total ticks for duty-cycle evaluation.
+    raw_total_ticks = extra.get("during_total_ticks")
+    total_ticks: int | None = None
+    if _is_real_int(raw_total_ticks) and int(raw_total_ticks) > 0:
+        total_ticks = max(int(raw_total_ticks), contended_ticks)
+    else:
+        raw_dur = data.get("duration_sec")
+        if _is_real_number(raw_dur) and math.isfinite(float(raw_dur)) and float(raw_dur) > 0.0:
+            sample_interval = float(extra.get("burden_interval_sec") or 2.0)
+            if not math.isfinite(sample_interval) or sample_interval <= 0.0:
+                sample_interval = 2.0
+            total_ticks = max(contended_ticks, int(round(float(raw_dur) / sample_interval)))
+
+    consec_breach = max_consec >= eff_min_consec
+    min_duty_samples = min(2, eff_min_consec)
+    duty_breach = (
+        total_ticks is not None
+        and total_ticks > 0
+        and contended_ticks >= min_duty_samples
+        and (float(contended_ticks) / float(total_ticks)) >= eff_max_duty
+    )
+
+    if not consec_breach and not duty_breach:
+        return False, None
+
+    cat_str = ",".join(sorted(categories)) if categories else "external"
+    return True, f"midrun_contention:{cat_str}"
+
+
 def compute_valid_row61(
     receipt: JobReceipt | Mapping[str, Any],
     *,
     cltm_clamp_threshold: float = 0.15,
     max_agx_util_pre_pct: float = 5.0,
+    min_midrun_consec_samples: int = 2,
+    max_midrun_duty_cycle: float = 0.05,
 ) -> bool:
     """Evaluate Row-61 benchmark validity invariants on a JobReceipt or receipt dict.
 
     Returns True iff all recorded hygiene gates pass:
     - ``exit_code == 0`` (and non-empty ``state`` equals ``"succeeded"``),
     - ``quiescence_passed`` is not ``False``,
+    - ``quiesce_degraded`` is not ``True``,
     - ``quiescence_contenders_start`` / ``external_contenders_pre`` is ``None`` or ``0``,
+    - mid-run ``'during'`` external contender samples stay below duty-cycle / consecutive thresholds,
     - ``swap_delta_mib`` is ``None`` or ``<= 0.0``,
     - ``cltm_clamped`` is not ``True`` and ``gpu_cltm_frac`` is ``None`` or ``<= cltm_clamp_threshold``,
     - ``recovery_count_delta`` / ``agx_recovery_count_delta`` is ``None`` or ``0``,
@@ -2227,6 +2426,22 @@ def compute_valid_row61(
         if container.get("quiescence_passed") is False:
             return False
         if container.get("quiesce_degraded") is True:
+            return False
+
+    midrun_invalid, midrun_reason = evaluate_midrun_contention(
+        data,
+        min_consec_samples=min_midrun_consec_samples,
+        max_duty_cycle=max_midrun_duty_cycle,
+    )
+    if midrun_invalid:
+        if isinstance(receipt, JobReceipt):
+            receipt.extra["midrun_contended"] = True
+            if midrun_reason and "invalid_reason" not in receipt.extra:
+                receipt.extra["invalid_reason"] = midrun_reason
+        return False
+
+    for container in (data, extra):
+        if container.get("midrun_contended") is True:
             return False
 
     for val in (
