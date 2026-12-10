@@ -2520,3 +2520,102 @@ def test_showcase_w6_interactive_multiturn_arms_and_gates_cpu(
     assert "## 6. Interactive Multi-Turn Resume & B=1 Speculative Decode" in md_w6
     assert "arm_6a_prefix_disk_resume" in md_w6 and "arm_6b_session_suffix_b1" in md_w6
 
+
+def test_bench_cpu_hybrid_maxsim_fastscan_arg_order_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify e8_2b & l5_r4 MaxSim FastScan dispatch passes (scale_bias_f16, doc_offsets) in exact order."""
+    from fast_shared.vpack_compressed import maxsim_aggregate_cpu
+
+    e8_calls: list[dict[str, Any]] = []
+    l5_calls: list[dict[str, Any]] = []
+    real_e8_score = cpu_hybrid.ck.e8_2b_score_dense_fastscan
+    real_l5_score = cpu_hybrid.ck.l5_r4_score_dense_fastscan
+
+    def _fake_e8_maxsim_fastscan(
+        q_c_rot: np.ndarray,
+        q_const: np.ndarray,
+        codes_u32: np.ndarray,
+        scale_bias_f16: np.ndarray,
+        doc_offsets: np.ndarray,
+        *,
+        symmetric: bool = True,
+        cpu_backend: str = "auto",
+        max_threads: int = 0,
+    ) -> np.ndarray:
+        assert scale_bias_f16.ndim == 2 and scale_bias_f16.shape[1] == 2
+        assert doc_offsets.ndim == 1 and int(doc_offsets[0]) == 0
+        e8_calls.append(
+            {
+                "sb_shape": tuple(scale_bias_f16.shape),
+                "offs_shape": tuple(doc_offsets.shape),
+                "cpu_backend": cpu_backend,
+            }
+        )
+        tok_sc = real_e8_score(
+            q_c_rot,
+            q_const,
+            codes_u32,
+            scale_bias_f16,
+            symmetric=symmetric,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+        return maxsim_aggregate_cpu(tok_sc, doc_offsets)
+
+    def _fake_l5_maxsim_fastscan(
+        q_c_rot: np.ndarray,
+        q_const: np.ndarray,
+        codes_u32: np.ndarray,
+        scale_bias_f16: np.ndarray,
+        doc_offsets: np.ndarray,
+        *,
+        symmetric: bool = True,
+        compand_mode: str = "dg_55_75",
+        cpu_backend: str = "auto",
+        max_threads: int = 0,
+    ) -> np.ndarray:
+        assert scale_bias_f16.ndim == 2 and scale_bias_f16.shape[1] == 2
+        assert doc_offsets.ndim == 1 and int(doc_offsets[0]) == 0
+        l5_calls.append(
+            {
+                "sb_shape": tuple(scale_bias_f16.shape),
+                "offs_shape": tuple(doc_offsets.shape),
+                "compand_mode": compand_mode,
+                "cpu_backend": cpu_backend,
+            }
+        )
+        tok_sc = real_l5_score(
+            q_c_rot,
+            q_const,
+            codes_u32,
+            scale_bias_f16,
+            symmetric=symmetric,
+            compand_mode=compand_mode,
+            cpu_backend=cpu_backend,
+            max_threads=max_threads,
+        )
+        return maxsim_aggregate_cpu(tok_sc, doc_offsets)
+
+    monkeypatch.setattr(cpu_hybrid.ck, "e8_2b_score_maxsim_fastscan", _fake_e8_maxsim_fastscan, raising=False)
+    monkeypatch.setattr(cpu_hybrid.ck, "l5_r4_score_maxsim_fastscan", _fake_l5_maxsim_fastscan, raising=False)
+
+    rep = cpu_hybrid.run_cpu_hybrid_benchmark(
+        n_docs=256,
+        dim=128,
+        n_queries=4,
+        k=10,
+        cpu_backend="portable_cpp",
+        maxsim_docs=64,
+        maxsim_tokens_per_doc=16,
+        repeats=2,
+        smoke=True,
+    )
+    by_op = {str(r["operation"]): r for r in rep["results"] if int(r.get("batch_q", 1)) == 1}
+    assert by_op["maxsim_e8_2b"]["maxsim_dispatch"] == "maxsim_fastscan"
+    assert by_op["maxsim_l5_r4"]["maxsim_dispatch"] == "maxsim_fastscan"
+    assert len(e8_calls) >= 3 and all(c["cpu_backend"] == "portable_cpp" for c in e8_calls)
+    assert len(l5_calls) >= 3 and all(c["cpu_backend"] == "portable_cpp" for c in l5_calls)
+    assert all(c["compand_mode"] == "dg_55_75" for c in l5_calls)
+
+
