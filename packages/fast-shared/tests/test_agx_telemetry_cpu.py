@@ -1,0 +1,609 @@
+"""CPU unit tests + live non-sudo smoke for `fast_shared.agx_telemetry`, `hw_check`, `bench`, and `roofline` (`fs-ne5f`)."""
+
+from __future__ import annotations
+
+import platform
+import struct
+import time
+from typing import Any
+
+import pytest
+
+from fast_shared import agx_telemetry as agx
+from fast_shared import hw_check
+
+
+def _pack_pstates(entries: list[tuple[int, int]]) -> bytes:
+    return b"".join(struct.pack("<II", hz, mv) for hz, mv in entries)
+
+
+# ---------------------------------------------------------------------------
+# Part A: Pure parsers & graceful fallback (works on macOS and non-macOS)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_sgx_perf_states_single_and_multi_table_cpu() -> None:
+    table0 = [
+        (0, 125),
+        (338_000_000, 600),
+        (796_000_000, 680),
+        (1_470_000_000, 935),
+        (1_578_000_000, 1005),
+    ]
+    table1 = [
+        (0, 125),
+        (338_000_000, 580),
+        (796_000_000, 685),
+        (1_470_000_000, 930),
+        (1_578_000_000, 1015),
+    ]
+    blob = _pack_pstates(table0 + table1)
+
+    parsed = agx.parse_sgx_perf_states(blob, perf_state_count=5, table_count=2)
+    assert parsed is not None
+    assert parsed["pstate_count"] == 5
+    assert parsed["active_pstate_count"] == 4
+    assert parsed["peak_mhz"] == pytest.approx(1578.0)
+    assert parsed["table_count"] == 2
+    assert parsed["freq_mhz_by_state"]["OFF"] == 0.0
+    assert parsed["freq_mhz_by_state"]["P1"] == pytest.approx(338.0)
+    assert parsed["freq_mhz_by_state"]["P2"] == pytest.approx(796.0)
+    assert parsed["freq_mhz_by_state"]["P4"] == pytest.approx(1578.0)
+
+    # Without explicit perf_state_count, table_count still slices cleanly
+    parsed_by_tbl = agx.parse_sgx_perf_states(blob, table_count=2)
+    assert parsed_by_tbl is not None
+    assert parsed_by_tbl["pstate_count"] == 5
+    assert parsed_by_tbl["peak_mhz"] == pytest.approx(1578.0)
+
+    # Non-zero-initial table (no OFF row at index 0) maps P1 -> index 0
+    nonzero_blob = _pack_pstates([(400_000_000, 620), (1_200_000_000, 900)])
+    parsed_nz = agx.parse_sgx_perf_states(nonzero_blob)
+    assert parsed_nz is not None
+    assert parsed_nz["pstate_count"] == 2
+    assert parsed_nz["freq_mhz_by_state"]["P1"] == pytest.approx(400.0)
+    assert parsed_nz["freq_mhz_by_state"]["P2"] == pytest.approx(1200.0)
+
+    # Invalid/short payloads degrade to None
+    assert agx.parse_sgx_perf_states(b"") is None
+    assert agx.parse_sgx_perf_states(b"\x01\x02\x03") is None
+
+
+def test_compute_gpuph_cltm_and_energy_parsers_cpu() -> None:
+    sgx = agx.parse_sgx_perf_states(
+        _pack_pstates(
+            [
+                (0, 125),
+                (338_000_000, 600),
+                (796_000_000, 680),
+                (1_578_000_000, 1005),
+            ]
+        )
+    )
+    assert sgx is not None
+
+    # 25% P2 (796 MHz) + 75% P3 (1578 MHz) active, plus OFF ticks excluded from active_mhz
+    gm = agx.compute_gpuph_metrics({"OFF": 1000, "P2": 250, "P3": 750}, sgx)
+    expected_mhz = (796.0 * 250 + 1578.0 * 750) / 1000.0
+    assert gm["active_mhz"] == pytest.approx(expected_mhz, abs=0.05)
+    assert gm["peak_mhz"] == pytest.approx(1578.0)
+    assert gm["active_frac"] == pytest.approx(0.5)
+    assert gm["active_mhz_pct_of_peak"] == pytest.approx(expected_mhz / 1578.0 * 100.0, abs=0.05)
+
+    # Pure idle (OFF only) -> active_mhz is None, active_frac == 0.0
+    gm_idle = agx.compute_gpuph_metrics({"OFF": 5000}, sgx)
+    assert gm_idle["active_mhz"] is None
+    assert gm_idle["active_frac"] == 0.0
+
+    # CLTM clamped fraction excludes OFF and compares P1..P15 against NO_CLTM
+    cm_clamped = agx.compute_cltm_metrics({"OFF": 100, "P9": 300, "P10": 100, "NO_CLTM": 600})
+    assert cm_clamped["cltm_clamped_frac"] == pytest.approx(0.4)
+    assert cm_clamped["cltm_clamped"] is True
+
+    cm_free = agx.compute_cltm_metrics({"OFF": 200, "NO_CLTM": 800})
+    assert cm_free["cltm_clamped_frac"] == 0.0
+    assert cm_free["cltm_clamped"] is False
+
+    cm_empty = agx.compute_cltm_metrics({})
+    assert cm_empty["cltm_clamped_frac"] is None
+    assert cm_empty["cltm_clamped"] is None
+
+    # Energy unit scaling (nJ / uJ / mJ / J / unknown)
+    assert agx.scale_energy_to_joules(1_500_000_000, "nJ") == pytest.approx(1.5)
+    assert agx.scale_energy_to_joules(2_500_000, "uJ") == pytest.approx(2.5)
+    assert agx.scale_energy_to_joules(2_500_000, "µJ") == pytest.approx(2.5)
+    assert agx.scale_energy_to_joules(750, "mJ") == pytest.approx(0.75)
+    assert agx.scale_energy_to_joules(3.25, "J") == pytest.approx(3.25)
+    assert agx.scale_energy_to_joules(100, "mystery_unit") is None
+    assert agx.scale_energy_to_joules(-10, "nJ") == 0.0
+
+
+def test_parse_perf_stats_and_pmset_cpu() -> None:
+    raw_stats = {
+        "Device Utilization %": 18,
+        "Renderer Utilization %": 15,
+        "Tiler Utilization %": 4,
+        "Alloc system memory": 4_000_000_000,
+        "In use system memory": 2_000_000_000,
+        "recoveryCount": 1,
+        "lastRecoveryTime": 123456,
+    }
+    norm = agx.parse_agx_performance_statistics(raw_stats)
+    assert norm == {
+        "device_utilization_pct": 18,
+        "renderer_utilization_pct": 15,
+        "tiler_utilization_pct": 4,
+        "alloc_system_memory_bytes": 4_000_000_000,
+        "in_use_system_memory_bytes": 2_000_000_000,
+        "recovery_count": 1,
+        "last_recovery_time": 123456,
+    }
+    assert agx.parse_agx_performance_statistics({}) is None
+    assert agx.parse_agx_performance_statistics(None) is None
+
+    pm_high = agx.parse_pmset_power_mode(
+        "System-wide power settings:\nCurrently in use:\n powermode            2\n"
+    )
+    assert pm_high == {"powermode": 2, "lowpowermode": None, "powermode_name": "high_power"}
+
+    pm_both = agx.parse_pmset_power_mode(" lowpowermode         1\n powermode            1\n")
+    assert pm_both == {"powermode": 1, "lowpowermode": 1, "powermode_name": "low_power"}
+
+    assert agx.parse_pmset_power_mode("no power keys here") is None
+    assert agx.parse_pmset_power_mode("") is None
+
+
+def test_graceful_fallback_non_macos_and_missing_libs_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Non-macOS host -> all readers return None cleanly without calling ctypes/subprocess
+    monkeypatch.setattr(agx.platform, "system", lambda: "Linux")
+    assert agx.read_agx_performance_stats() is None
+    assert agx.read_sgx_perf_states(use_cache=False) is None
+    assert agx.has_dual_gfx_asc(use_cache=False) is None
+    assert agx.read_pmset_power_mode() is None
+    assert agx.warm_agx_telemetry() is False
+    with agx.AgxTelemetryWindow() as win_lin:
+        pass
+    assert win_lin.result is None
+
+    # 2. macOS host with missing dylibs AND missing ioreg/pmset binaries -> clean None, zero crash
+    monkeypatch.setattr(agx.platform, "system", lambda: "Darwin")
+    agx._reset_caches()
+    try:
+        monkeypatch.setattr(agx.ctypes, "CDLL", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("missing dylib")))
+        monkeypatch.setattr(
+            agx.subprocess,
+            "check_output",
+            lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("missing binary")),
+        )
+        assert agx.read_agx_performance_stats() is None
+        assert agx.read_sgx_perf_states(use_cache=False) is None
+        assert agx.has_dual_gfx_asc(use_cache=False) is None
+        assert agx.read_pmset_power_mode() is None
+        with agx.AgxTelemetryWindow() as win_fail:
+            pass
+        assert win_fail.result is None
+    finally:
+        agx._reset_caches()
+
+
+def test_hw_check_expanded_agx_and_sgx_fields_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Verify non-macOS graceful None fields on probe_host_hardware()
+    monkeypatch.setattr(hw_check.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(hw_check.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(hw_check, "_ioreg_first_plist", lambda _cls: {})
+    hw_lin = hw_check.probe_host_hardware()
+    for key in (
+        "agx_io_class",
+        "metal_plugin_name",
+        "metal_plugin_class_name",
+        "agx_trace_code_version",
+        "dual_gfx_asc",
+        "gpu_peak_mhz",
+        "gpu_pstate_count",
+    ):
+        assert key in hw_lin
+        assert hw_lin[key] is None
+
+    # Verify mocked Darwin AGX plist parsing adds zero extra AGXAccelerator syscalls
+    ioreg_calls: list[str] = []
+
+    def _fake_ioreg(io_class: str) -> dict[str, Any]:
+        ioreg_calls.append(io_class)
+        if io_class == "AGXAccelerator":
+            return {
+                "gpu-core-count": 40,
+                "IOClass": "AGXAcceleratorG16X",
+                "MetalPluginName": "AGXMetalG16X",
+                "MetalPluginClassName": "AGXG16CDevice",
+                "AGXTraceCodeVersion": "3.44.6",
+            }
+        return {}
+
+    monkeypatch.setattr(hw_check.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(hw_check.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(hw_check, "_ioreg_first_plist", _fake_ioreg)
+    monkeypatch.setattr(hw_check, "_run_cmd", lambda *_a, **_kw: "")
+    monkeypatch.setattr(hw_check, "_probe_metal_device_caps", lambda: {
+        "supports_apple9": True,
+        "supports_apple10": False,
+        "supports_metal4": True,
+        "supports_placement_sparse": False,
+    })
+    monkeypatch.setattr(hw_check, "_probe_arm_optional_features", lambda: {})
+    monkeypatch.setattr(agx, "has_dual_gfx_asc", lambda: True)
+    monkeypatch.setattr(agx, "read_sgx_perf_states", lambda: {"peak_mhz": 1578.0, "pstate_count": 16})
+
+    hw_dar = hw_check.probe_host_hardware()
+    assert ioreg_calls.count("AGXAccelerator") == 1
+    assert hw_dar["agx_io_class"] == "AGXAcceleratorG16X"
+    assert hw_dar["metal_plugin_name"] == "AGXMetalG16X"
+    assert hw_dar["metal_plugin_class_name"] == "AGXG16CDevice"
+    assert hw_dar["agx_trace_code_version"] == "3.44.6"
+    assert hw_dar["dual_gfx_asc"] is True
+    assert hw_dar["gpu_peak_mhz"] == pytest.approx(1578.0)
+    assert hw_dar["gpu_pstate_count"] == 16
+
+
+def test_live_non_sudo_agx_telemetry_smoke_cpu() -> None:
+    if platform.system() != "Darwin" or platform.machine().lower() not in ("arm64", "aarch64"):
+        pytest.skip("Live AGX telemetry smoke runs on Apple Silicon macOS only")
+
+    assert agx.warm_agx_telemetry() is True
+    sgx = agx.read_sgx_perf_states()
+    assert sgx is not None
+    assert sgx["pstate_count"] >= 4
+    assert sgx["peak_mhz"] >= 500.0
+
+    perf = agx.read_agx_performance_stats()
+    assert perf is not None
+    assert perf["device_utilization_pct"] is not None
+    assert perf["recovery_count"] is not None
+
+    pm = agx.read_pmset_power_mode()
+    assert pm is not None
+    assert pm["powermode"] is not None or pm["lowpowermode"] is not None
+
+    assert agx.has_dual_gfx_asc() in (True, False)
+
+    # Context-manager window smoke + <= 5 ms steady-state overhead gate
+    overheads: list[float] = []
+    for _ in range(10):
+        with agx.AgxTelemetryWindow() as win:
+            time.sleep(0.002)
+        m = win.result
+        assert m is not None and m["available"] is True
+        assert m["peak_mhz"] == pytest.approx(sgx["peak_mhz"])
+        assert m["spill_events"] is not None and m["spill_events"] >= 0
+        assert m["gpu_energy_j"] is not None and m["gpu_energy_j"] >= 0.0
+        assert m["recovery_delta"] is not None and m["recovery_delta"] >= 0
+        overheads.append(float(m["sampler_overhead_ms"]))
+    overheads.sort()
+    assert overheads[len(overheads) // 2] <= 5.0, f"Median sampler overhead > 5 ms: {overheads}"
+
+    # Live hw_check probe populates the new AGX/sgx fields
+    live_hw = hw_check.probe_host_hardware()
+    assert live_hw["agx_io_class"] is not None
+    assert live_hw["metal_plugin_name"] is not None
+    assert live_hw["metal_plugin_class_name"] is not None
+    assert live_hw["agx_trace_code_version"] is not None
+    assert live_hw["dual_gfx_asc"] in (True, False)
+    assert live_hw["gpu_peak_mhz"] is not None and live_hw["gpu_peak_mhz"] >= 500.0
+    assert live_hw["gpu_pstate_count"] is not None and live_hw["gpu_pstate_count"] >= 4
+
+
+# ---------------------------------------------------------------------------
+# Part B: bench.py & roofline.py Quiescence, Telemetry, Flags & DVFS Pre-Warm
+# ---------------------------------------------------------------------------
+
+
+def test_check_system_quiescence_detects_low_cpu_gpu_contention_and_opts_out_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_shared import bench
+
+    idle_ps = (
+        "USER PID %CPU %MEM VSZ RSS TT STAT STARTED TIME COMMAND\n"
+        "user 424242 1.2 1.0 100 200 ?? S 10:00 0:05 /venv/bin/python metal_worker.py\n"
+    )
+    monkeypatch.setattr(bench.subprocess, "check_output", lambda *_a, **_kw: idle_ps)
+
+    # 1. Idle GPU (0% or 4%) -> clean (0 warnings)
+    assert bench.check_system_quiescence(agx_stats_reader=lambda: {"device_utilization_pct": 0}) == []
+    assert bench.check_system_quiescence(agx_stats_reader=lambda: {"device_utilization_pct": 4}) == []
+
+    # 2. Active low-CPU Metal workload (Device Utilization % >= 5%) -> flagged cleanly without PII
+    warns = bench.check_system_quiescence(
+        agx_stats_reader=lambda: {
+            "device_utilization_pct": 63,
+            "renderer_utilization_pct": 58,
+            "tiler_utilization_pct": 12,
+            "in_use_system_memory_bytes": 4 * (1024**3),
+        }
+    )
+    assert len(warns) == 1
+    assert "GPU_CONTENTION" in warns[0]
+    assert "Device Utilization=63%" in warns[0]
+    assert ("/" + "Users/") not in warns[0]
+
+    # 3. Also accepts raw IORegistry key names (`Device Utilization %`)
+    warns_raw = bench.check_system_quiescence(agx_stats_reader=lambda: {"Device Utilization %": 5})
+    assert len(warns_raw) == 1 and "Device Utilization=5%" in warns_raw[0]
+
+    # 4. Monkeypatching bench.read_agx_performance_stats directly also works
+    monkeypatch.setattr(bench, "read_agx_performance_stats", lambda: {"device_utilization_pct": 22})
+    warns_mp = bench.check_system_quiescence()
+    assert len(warns_mp) == 1 and "Device Utilization=22%" in warns_mp[0]
+
+    # 5. Clean opt-out via check_gpu=False
+    assert (
+        bench.check_system_quiescence(
+            check_gpu=False,
+            agx_stats_reader=lambda: {"device_utilization_pct": 99},
+        )
+        == []
+    )
+
+    # 6. Graceful fallback if AGX stats reader raises or returns None
+    assert bench.check_system_quiescence(agx_stats_reader=lambda: None) == []
+    assert (
+        bench.check_system_quiescence(
+            agx_stats_reader=lambda: (_ for _ in ()).throw(RuntimeError("iokit boom"))
+        )
+        == []
+    )
+
+
+def test_collect_env_telemetry_adds_pmset_thermal_and_agx_fields_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_shared import bench
+
+    monkeypatch.setattr(
+        bench,
+        "read_pmset_power_mode",
+        lambda: {"powermode": 2, "lowpowermode": 0, "powermode_name": "high_power"},
+    )
+    telem = bench.collect_env_telemetry()
+    for key in (
+        "brand",
+        "macos_version",
+        "mlx_version",
+        "pmset_powermode",
+        "pmset_lowpowermode",
+        "pmset_powermode_name",
+        "thermal_state",
+        "thermal_state_raw",
+        "thermal_state_source",
+        "agx_trace_code_version",
+        "dual_gfx_asc",
+        "gpu_peak_mhz",
+        "gpu_pstate_count",
+    ):
+        assert key in telem
+    assert telem["pmset_powermode"] == 2
+    assert telem["pmset_lowpowermode"] == 0
+    assert telem["pmset_powermode_name"] == "high_power"
+    assert telem["thermal_state"] in ("nominal", "fair", "serious", "critical", None)
+
+
+def test_interleaved_abba_agx_telemetry_flags_and_prewarm_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fast_shared import bench
+
+    # 1. Pure aggregation & flagging unit tests: clean vs recovery vs >10% MHz mismatch
+    clean = bench._summarize_abba_agx_telemetry(
+        [
+            {
+                "agx_telemetry": {
+                    "active_mhz": 1578.0,
+                    "cltm_clamped_frac": 0.0,
+                    "ivdm_throttles": 0,
+                    "recovery_delta": 0,
+                    "spill_events": 0,
+                    "gpu_energy_j": 0.4,
+                    "gpu_power_w": 20.0,
+                    "sampler_overhead_ms": 0.8,
+                }
+            }
+        ],
+        [
+            {
+                "agx_telemetry": {
+                    "active_mhz": 1540.0,
+                    "cltm_clamped_frac": 0.0,
+                    "ivdm_throttles": 0,
+                    "recovery_delta": 0,
+                    "spill_events": 0,
+                    "gpu_energy_j": 0.38,
+                    "gpu_power_w": 19.0,
+                    "sampler_overhead_ms": 0.9,
+                }
+            }
+        ],
+        dvfs_prewarm_ms=15.0,
+    )
+    assert clean["available"] is True
+    assert clean["valid"] is True
+    assert clean["flags"] == []
+    assert clean["mhz_mismatch_pct"] < 5.0
+    assert clean["dvfs_prewarm_ms"] == 15.0
+
+    flagged = bench._summarize_abba_agx_telemetry(
+        [
+            {
+                "agx_telemetry": {
+                    "active_mhz": 1578.0,
+                    "cltm_clamped_frac": 0.25,
+                    "ivdm_throttles": 3,
+                    "recovery_delta": 1,
+                    "spill_events": 2,
+                    "gpu_energy_j": 0.5,
+                    "gpu_power_w": 25.0,
+                    "sampler_overhead_ms": 1.0,
+                }
+            }
+        ],
+        [
+            {
+                "agx_telemetry": {
+                    "active_mhz": 796.0,
+                    "cltm_clamped_frac": 0.0,
+                    "ivdm_throttles": 0,
+                    "recovery_delta": 0,
+                    "spill_events": 0,
+                    "gpu_energy_j": 0.2,
+                    "gpu_power_w": 10.0,
+                    "sampler_overhead_ms": 1.1,
+                }
+            }
+        ],
+        dvfs_prewarm_ms=0.0,
+    )
+    assert flagged["valid"] is False
+    assert flagged["total_recovery_delta"] == 1
+    assert flagged["total_spill_events"] == 2
+    assert flagged["total_ivdm_throttles"] == 3
+    assert flagged["max_cltm_clamped_frac"] == pytest.approx(0.25)
+    assert any("gpu_recovery_detected" in f for f in flagged["flags"])
+    assert any("dvfs_mhz_mismatch_gt_10pct" in f for f in flagged["flags"])
+
+    # 2. Mocked interleaved_abba with explicit dvfs_prewarm_ms=15.0 and mocked telemetry window
+    prewarm_calls: list[float] = []
+
+    class _FakeWindow:
+        def __init__(self) -> None:
+            self.result: dict[str, Any] | None = None
+
+        def start(self) -> _FakeWindow:
+            return self
+
+        def stop(self) -> dict[str, Any]:
+            self.result = {
+                "available": True,
+                "active_mhz": 1578.0,
+                "peak_mhz": 1578.0,
+                "active_mhz_pct_of_peak": 100.0,
+                "active_frac": 1.0,
+                "cltm_clamped_frac": 0.0,
+                "cltm_clamped": False,
+                "hwpi_throttles": 0,
+                "dpe_throttles": 0,
+                "ivdm_throttles": 0,
+                "ivdm_max_throttle_pct": 0,
+                "recovery_delta": 0,
+                "spill_events": 0,
+                "spill_max_kib": 0,
+                "gpu_energy_j": 0.05,
+                "gpu_power_w": 12.0,
+                "sampler_overhead_ms": 0.65,
+            }
+            return self.result
+
+    monkeypatch.setattr(bench, "AgxTelemetryWindow", _FakeWindow)
+    monkeypatch.setattr(bench, "warm_agx_telemetry", lambda: True)
+    monkeypatch.setattr(
+        bench,
+        "gpu_dvfs_prewarm",
+        lambda dur, **_kw: prewarm_calls.append(float(dur)) or True,
+    )
+
+    # Avoid real MLX GPU matmul for prewarm buffer init in this pure CPU test
+    import mlx.core as mx
+
+    monkeypatch.setattr(mx, "ones", lambda shape, dtype=None: None)
+    monkeypatch.setattr(mx, "matmul", lambda a, b: None)
+    monkeypatch.setattr(mx, "eval", lambda *args: None)
+    monkeypatch.setattr(mx, "synchronize", lambda: None)
+    monkeypatch.setattr(mx, "reset_peak_memory", lambda: None)
+    monkeypatch.setattr(mx, "get_peak_memory", lambda: 0)
+
+    res = bench.interleaved_abba(
+        lambda: {"v": 1},
+        lambda: {"v": 2},
+        warmup=False,
+        rounds=2,
+        include_telemetry=False,
+        dvfs_prewarm_ms=15.0,
+    )
+    assert len(prewarm_calls) == 4 and all(d == 15.0 for d in prewarm_calls)
+    assert res["agx_telemetry"]["available"] is True
+    assert res["agx_telemetry"]["valid"] is True
+    assert res["agx_telemetry"]["dvfs_prewarm_ms"] == 15.0
+    assert res["agx_telemetry"]["A_median"]["active_mhz"] == pytest.approx(1578.0)
+    assert all("agx_telemetry" in r for r in res["A_runs"] + res["B_runs"])
+
+
+def test_roofline_measure_gemm_ceilings_prewarm_and_telemetry_wiring_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+    from fast_shared import roofline
+
+    sig = inspect.signature(roofline.measure_gemm_ceilings)
+    assert "dvfs_prewarm_ms" in sig.parameters
+    assert float(sig.parameters["dvfs_prewarm_ms"].default) >= 15.0
+    assert "collect_agx_telemetry" in sig.parameters
+
+    prewarm_calls: list[float] = []
+
+    class _FakeWin:
+        def start(self) -> _FakeWin:
+            return self
+
+        def stop(self) -> dict[str, Any]:
+            return {
+                "available": True,
+                "active_mhz": 1578.0,
+                "peak_mhz": 1578.0,
+                "active_mhz_pct_of_peak": 100.0,
+                "cltm_clamped_frac": 0.0,
+                "cltm_clamped": False,
+                "gpu_energy_j": 0.12,
+                "spill_events": 0,
+                "recovery_delta": 0,
+            }
+
+    class _FakeArr:
+        @property
+        def T(self) -> _FakeArr:
+            return self
+
+        def astype(self, _dt: Any) -> _FakeArr:
+            return self
+
+    import mlx.core as mx
+
+    monkeypatch.setattr(roofline, "probe_host_hardware", lambda: {"mlx_enable_tf32": True, "mlx_metal_no_nax": False})
+    monkeypatch.setattr(roofline, "supports_metal4_fp16", lambda _h: False)
+    monkeypatch.setattr(roofline, "supports_metal4_bf16", lambda _h: False)
+    monkeypatch.setattr(roofline, "warm_agx_telemetry", lambda: True)
+    monkeypatch.setattr(roofline, "AgxTelemetryWindow", _FakeWin)
+    monkeypatch.setattr(
+        roofline,
+        "gpu_dvfs_prewarm",
+        lambda dur, **_kw: prewarm_calls.append(float(dur)) or True,
+    )
+    monkeypatch.setattr(roofline, "_bench_pipe_ms", lambda _fn, **_kw: 1.0)
+    monkeypatch.setattr(mx.random, "normal", lambda _shape: _FakeArr())
+    monkeypatch.setattr(mx, "quantize", lambda _w, **_kw: (_FakeArr(), _FakeArr(), _FakeArr()))
+    monkeypatch.setattr(mx, "ones", lambda _shape, dtype=None: _FakeArr())
+    monkeypatch.setattr(mx, "array", lambda _val, dtype=None: _FakeArr())
+    monkeypatch.setattr(mx, "matmul", lambda _a, _b: _FakeArr())
+    monkeypatch.setattr(mx, "eval", lambda *args: None)
+    monkeypatch.setattr(mx, "synchronize", lambda: None)
+    monkeypatch.setattr(mx, "clear_cache", lambda: None)
+
+    out = roofline.measure_gemm_ceilings([1, 16, 32, 128], k_dim=256, n_dim=256)
+    # Pre-warm runs for small M=1, 16, 32 (3 calls), NOT needed again for large M=128
+    assert len(prewarm_calls) == 3 and all(d == 15.0 for d in prewarm_calls)
+    assert out["dvfs_prewarm_ms"] == 15.0
+    assert out["agx_telemetry"]["available"] is True
+    assert out["agx_telemetry"]["median_active_mhz"] == pytest.approx(1578.0)
+    assert out["agx_telemetry"]["any_cltm_clamped"] is False
+    assert len(out["rows"]) == 4
+    for row in out["rows"]:
+        assert row["gpuph_active_mhz"] == pytest.approx(1578.0)
+        assert row["gpu_cltm_clamped_frac"] == 0.0
+        assert row["gpu_cltm_clamped"] is False
+

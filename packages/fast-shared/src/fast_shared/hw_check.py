@@ -426,6 +426,27 @@ def probe_host_hardware() -> dict[str, Any]:
     agx = _ioreg_first_plist("AGXAccelerator")
     gpu_raw = agx.get("gpu-core-count")
     gpu_cores = int(gpu_raw) if isinstance(gpu_raw, int) else None
+    agx_io_class = str(agx["IOClass"]) if agx.get("IOClass") else None
+    metal_plugin_name = str(agx["MetalPluginName"]) if agx.get("MetalPluginName") else None
+    metal_plugin_class_name = str(agx["MetalPluginClassName"]) if agx.get("MetalPluginClassName") else None
+    agx_trace_code_version = str(agx["AGXTraceCodeVersion"]) if agx.get("AGXTraceCodeVersion") else None
+
+    dual_gfx_asc: bool | None = None
+    gpu_peak_mhz: float | None = None
+    gpu_pstate_count: int | None = None
+    if sys_name == "Darwin":
+        try:
+            from .agx_telemetry import has_dual_gfx_asc, read_sgx_perf_states
+
+            dual_gfx_asc = has_dual_gfx_asc()
+            sgx_info = read_sgx_perf_states()
+            if isinstance(sgx_info, dict):
+                pk = sgx_info.get("peak_mhz")
+                cnt = sgx_info.get("pstate_count")
+                gpu_peak_mhz = float(pk) if isinstance(pk, (int, float)) and pk > 0 else None
+                gpu_pstate_count = int(cnt) if isinstance(cnt, int) and cnt > 0 else None
+        except Exception:
+            pass
 
     ane = _ioreg_first_plist("H11ANEIn")
     ane_props = ane.get("DeviceProperties") if isinstance(ane.get("DeviceProperties"), dict) else {}
@@ -475,6 +496,13 @@ def probe_host_hardware() -> dict[str, Any]:
         "cpu_topology": cpu_topology,
         "gpu_cores": gpu_cores,
         "gpu_family": gpu_family,
+        "agx_io_class": agx_io_class,
+        "metal_plugin_name": metal_plugin_name,
+        "metal_plugin_class_name": metal_plugin_class_name,
+        "agx_trace_code_version": agx_trace_code_version,
+        "dual_gfx_asc": dual_gfx_asc,
+        "gpu_peak_mhz": gpu_peak_mhz,
+        "gpu_pstate_count": gpu_pstate_count,
         "supports_apple9": metal_caps["supports_apple9"],
         "supports_apple10": metal_caps["supports_apple10"],
         "supports_metal4": metal_caps["supports_metal4"],
