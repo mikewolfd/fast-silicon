@@ -781,3 +781,332 @@ def test_batched_stage2_quantized_quarot_kvi8_and_v_only_metal() -> None:
     )
     assert float(np.max(np.abs(np.asarray(out_vo_bf.astype(mx.float32)) - ref_vo_bf))) <= 3e-3  # guard: allow-fp32
     assert float(np.max(np.abs(np.asarray(out_vo_i8.astype(mx.float32)) - ref_vo_i8))) <= 3e-3  # guard: allow-fp32
+
+
+# ===========================================================================
+# 3. Round-1 Review P0/P1/P2 Regression Suite (CPU + Live Metal GPU)
+# ===========================================================================
+
+def test_p0_p1_p2_bounds_slot_validation_and_state_machine_cpu() -> None:
+    """Verify P0-1..4, P1-1..5, and P2-1..4 fail-closed guards, O(1) UMA, and state-machine safety on CPU."""
+    with _cpu_device_scope():
+        rng = np.random.default_rng(6060)
+        h_kv, h_q = 2, 8
+
+        # P0-2: k_total <= 0 and k_total < n_sinks + n_local fail closed
+        with pytest.raises(ValueError, match="k_total"):
+            ks.SketchKVCache(n_kv_heads=h_kv, head_dim=256, k_total=0, n_sinks=0, n_local=0)
+        with pytest.raises(ValueError, match="n_sinks"):
+            ks.SketchKVCache(n_kv_heads=h_kv, head_dim=256, k_total=64, n_sinks=32, n_local=64)
+        with pytest.raises(ValueError, match="n_sinks"):
+            ks.SketchKVCacheD512(n_kv_heads=h_kv, k_total=512, n_sinks=256, n_local=300)
+        # P2-1: Wrong RoPE profile pair count for Defl240 fails closed
+        with pytest.raises(ValueError, match="32-pair"):
+            ks.SketchKVCache(n_kv_heads=h_kv, head_dim=256, profile=ks.ROPE_LLAMA31_D128)
+
+        # Build B=3 caches for D=256 and D=512
+        for head_dim, cls in ((256, ks.SketchKVCache), (512, ks.SketchKVCacheD512)):
+            if cls is ks.SketchKVCacheD512:
+                cache = cls(n_kv_heads=h_kv, batch_size=3, chunk_step=128, k_total=512, n_sinks=16, n_local=128, cal_tokens=64)
+            else:
+                cache = cls(
+                    n_kv_heads=h_kv, head_dim=256, batch_size=3, chunk_step=128, k_total=512, n_sinks=16, n_local=128, cal_tokens=64
+                )
+
+            k_small = mx.array(rng.standard_normal((h_kv, 32, head_dim)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+            k_batch = mx.array(rng.standard_normal((2, h_kv, 32, head_dim)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+            q_batch = mx.array(rng.standard_normal((2, h_q, head_dim)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+
+            # P0-4: bool / negative / OOB / duplicate slot validation
+            for bad_bool in (True, False, np.bool_(True)):
+                with pytest.raises(TypeError):
+                    cache.append_slot_mx(bad_bool, k_small)  # type: ignore[arg-type]
+                with pytest.raises(TypeError):
+                    cache.reset_slot(bad_bool)  # type: ignore[arg-type]
+                with pytest.raises(TypeError):
+                    cache.rewind_slot(bad_bool, 0)  # type: ignore[arg-type]
+                with pytest.raises(TypeError):
+                    cache.prefix_snapshot(slot=bad_bool)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                cache.append_batch_mx(k_batch, slot_idx=mx.array([True, False], dtype=mx.bool_))
+            with pytest.raises(IndexError):
+                cache.append_slot_mx(-1, k_small)
+            with pytest.raises(IndexError):
+                cache.append_slot_mx(3, k_small)
+            with pytest.raises(IndexError):
+                cache.append_batch_mx(k_batch, slot_idx=[-1, 0])
+            with pytest.raises(IndexError):
+                cache.append_batch_mx(k_batch, slot_idx=[0, 3])
+            with pytest.raises(ValueError, match="duplicate"):
+                cache.append_batch_mx(k_batch, slot_idx=[1, 1])
+            with pytest.raises(IndexError):
+                cache.shortlist(q_batch, slot_idx=[0, 3])
+            with pytest.raises(TypeError):
+                cache.shortlist(q_batch, slot_idx=[True, 1])
+
+            # P2-2: custom positions before calibration fails closed on SketchKVCache
+            if cls is ks.SketchKVCache:
+                with pytest.raises(ValueError, match="calibrated"):
+                    cache.append_slot_mx(0, k_small, positions=np.arange(10, 42, dtype=np.uint32))
+
+            # P2-4: empty-slot prefix_snapshot & prefix_restore (c_pre=None / mus=None) roundtrip cleanly
+            empty_snap = cache.prefix_snapshot(slot=0)
+            assert empty_snap["offset"] == 0
+            cache.prefix_restore(empty_snap, slot=1)
+            assert int(cache.slot_lengths[1]) == 0 and not bool(cache.slot_calibrated[1])
+
+            # P0-1 & P0-2: L_b < 0, L_b > cap, and k_total < n_sinks + n_local fail closed in shortlist()
+            k_full = mx.array(rng.standard_normal((h_kv, 600, head_dim)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+            cache.append_slot_mx(0, k_full)
+            # P1-3: _r_eff_slot_np MUST remain None for B > 1 after calibration!
+            assert cache._r_eff_slot_np[0] is None
+            with pytest.raises(ValueError, match="negative"):
+                cache.shortlist(q_batch, slot_idx=[0, 1], slot_lengths=[-1, 0])
+            with pytest.raises(ValueError, match="capacity"):
+                cache.shortlist(q_batch, slot_idx=[0, 1], slot_lengths=[cache.capacity + 100, 0])
+            with pytest.raises(ValueError, match="n_sinks"):
+                cache.shortlist(q_batch, slot_idx=[0, 1], k_total=64)
+            # Run CPU fallback shortlist & verify _r_eff_slot_np STILL remains None for B > 1
+            surv_cpu = cache.shortlist(q_batch, slot_idx=[0, 1], k_total=512)
+            assert surv_cpu.shape == (2, h_kv, 512)
+            assert cache._r_eff_slot_np[0] is None
+            # Snapshot/restore on B > 1 also keeps _r_eff_slot_np None
+            snap0 = cache.prefix_snapshot(slot=0)
+            cache.prefix_restore(snap0, slot=2)
+            assert cache._r_eff_slot_np[2] is None
+
+            # P1-1 & P1-2: Shared prefix >= k_total, L_b = L_pre + 1 must NOT flush staging prematurely;
+            # detach_shared_prefix & nested attach_shared_prefix state machine
+            l_pre = 640
+            k_pre = mx.array(rng.standard_normal((h_kv, l_pre, head_dim)).astype(np.float32) * 0.2, dtype=mx.float16)
+            if cls is ks.SketchKVCacheD512:
+                sp = cls(n_kv_heads=h_kv, batch_size=2, chunk_step=128, k_total=512, n_sinks=16, n_local=128, cal_tokens=256)
+                pre_holder = cls(n_kv_heads=h_kv, batch_size=1, chunk_step=128, k_total=512, n_sinks=16, n_local=128)
+            else:
+                sp = cls(
+                    n_kv_heads=h_kv, head_dim=256, batch_size=2, chunk_step=128, k_total=512, n_sinks=16, n_local=128, cal_tokens=256
+                )
+                pre_holder = cls(n_kv_heads=h_kv, head_dim=256, batch_size=1, chunk_step=128, k_total=512, n_sinks=16, n_local=128)
+
+            # Nested attach_shared_prefix forwarding sketched shared prefix (store_fp16_keys=False)
+            pre_holder.attach_shared_prefix(k_pre, store_fp16_keys=False)
+            sp.attach_shared_prefix(pre_holder)
+            assert sp.shared_prefix_len == l_pre
+            assert sp.shared_prefix_nbytes() == h_kv * l_pre * (32 if head_dim == 256 else 64)
+
+            # Append 1 suffix token (L_b = 641, L_b - n_local = 513 <= 640 = L_pre): must NOT flush cal_n=1!
+            k_one = mx.array(rng.standard_normal((h_kv, 1, head_dim)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+            sp.append_slot_mx(0, k_one)
+            assert not bool(sp.slot_calibrated[0])
+            surv_one = np.asarray(sp.shortlist(q_batch, k_total=512))
+            assert surv_one.shape == (2, h_kv, 512)
+            assert not bool(sp.slot_calibrated[0]), f"D={head_dim} prematurely flushed cal_n=1 suffix!"
+            assert l_pre in set(surv_one[0, 0].tolist())
+
+            # P1-2: detach_shared_prefix rejects non-empty suffixes unless reset_slots=True
+            with pytest.raises(ValueError, match="empty per-slot suffixes"):
+                sp.detach_shared_prefix()
+            # Reject attaching a cache with BOTH shared prefix AND non-empty suffix
+            pre_holder.append_slot_mx(0, k_one)
+            if cls is ks.SketchKVCacheD512:
+                sp2 = cls(n_kv_heads=h_kv, batch_size=2, k_total=512, n_sinks=16, n_local=128)
+            else:
+                sp2 = cls(n_kv_heads=h_kv, head_dim=256, batch_size=2, k_total=512, n_sinks=16, n_local=128)
+            with pytest.raises(ValueError, match="both a shared prefix and a non-empty suffix"):
+                sp2.attach_shared_prefix(pre_holder)
+            sp.detach_shared_prefix(reset_slots=True)
+            assert sp.shared_prefix_len == 0 and int(sp.slot_lengths[0]) == 0
+
+            # P1-4: B == 1 calibrated cache must reject 3D q with B_act == 2 (not silently take B == 1 fast path)
+            if cls is ks.SketchKVCacheD512:
+                b1 = cls(n_kv_heads=h_kv, batch_size=1, k_total=512, n_sinks=16, n_local=128, cal_tokens=64)
+            else:
+                b1 = cls(n_kv_heads=h_kv, head_dim=256, batch_size=1, k_total=512, n_sinks=16, n_local=128, cal_tokens=64)
+            b1.append_slot_mx(0, k_full)
+            assert bool(b1.slot_calibrated[0])
+            assert b1._r_eff_slot_np[0] is not None  # B == 1 preserves cached r_eff
+            with pytest.raises(IndexError):
+                b1.shortlist(q_batch, k_total=512)
+
+        # P1-5: Stage-2 half-prefix & empty B_act==0 / top_k==0 guards
+        q0 = mx.zeros((0, h_q, 256), dtype=mx.bfloat16)
+        q2 = mx.zeros((2, h_q, 256), dtype=mx.bfloat16)
+        k2 = mx.zeros((2, h_kv, 16, 256), dtype=mx.bfloat16)
+        s0 = mx.zeros((0, h_kv, 8), dtype=mx.int32)
+        s_empty_k = mx.zeros((2, h_kv, 0), dtype=mx.int32)
+        s_ok = mx.zeros((2, h_kv, 4), dtype=mx.int32)
+        pre_only = mx.zeros((1, h_kv, 8, 256), dtype=mx.bfloat16)
+        assert ks.sparse_gather_sdpa_4d_batched_metal(q0, k2, k2, s0, layout="ht").shape == (0, h_q, 256)
+        assert ks.sparse_gather_sdpa_4d_batched_metal(q2, k2, k2, s_empty_k, layout="ht").shape == (2, h_q, 256)
+        with pytest.raises(ValueError, match="k_prefix_bf16 and v_prefix_bf16"):
+            ks.sparse_gather_sdpa_4d_batched_metal(q2, k2, k2, s_ok, layout="ht", k_prefix_bf16=pre_only)
+        with pytest.raises(ValueError, match="k_prefix_bf16 and v_prefix_bf16"):
+            ks.sparse_gather_sdpa_4d_metal(q2[0], k2, k2, s_ok[0], layout="ht", v_prefix_bf16=pre_only)
+        q512_0 = mx.zeros((0, h_q, 512), dtype=mx.bfloat16)
+        q512_2 = mx.zeros((2, h_q, 512), dtype=mx.bfloat16)
+        v512_th = mx.zeros((2, 16, h_kv, 512), dtype=mx.bfloat16)
+        vi8_th = mx.zeros((2, 16, h_kv, 512), dtype=mx.int8)
+        vs_th = mx.ones((2, 16, h_kv), dtype=mx.float16)
+        w_kn = mx.ones((512,), dtype=mx.bfloat16)
+        inv_f = mx.ones((64,), dtype=mx.float32)  # guard: allow-fp32
+        assert ks.sparse_gather_sdpa_4d_d512_kvi8_th_batched_metal(q512_0, vi8_th, vs_th, vi8_th, vs_th, s0).shape == (0, h_q, 512)
+        assert ks.sparse_gather_sdpa_4d_d512_kvi8_th_batched_metal(q512_2, vi8_th, vs_th, vi8_th, vs_th, s_empty_k).shape == (2, h_q, 512)
+        with pytest.raises(ValueError, match="k_prefix_bf16 and v_prefix_bf16"):
+            ks.sparse_gather_sdpa_4d_d512_kvi8_th_batched_metal(
+                q512_2, vi8_th, vs_th, vi8_th, vs_th, s_ok, k_prefix_bf16=mx.zeros((1, 8, h_kv, 512), dtype=mx.bfloat16)
+            )
+        assert ks.sparse_gather_sdpa_4d_d512_v_only_batched_metal(q512_0, v512_th, w_kn, inv_f, s0).shape == (0, h_q, 512)
+        assert ks.sparse_gather_sdpa_4d_d512_v_only_batched_metal(q512_2, v512_th, w_kn, inv_f, s_empty_k).shape == (2, h_q, 512)
+
+
+@pytest.mark.skipif(not _gpu_ok(), reason="Requires Apple Silicon Metal GPU")
+def test_p0_p1_gpu_edge_cases_broadcast_store_sketched_and_stage2_q8_metal() -> None:
+    """Live Metal GPU regressions: valid_lens=0 + 1D positions broadcast (B>1), store_fp16_keys=False,
+    P1-1 deferred flush on L_b=L_pre+1, Stage-2 Q8 parity, tiny <=4 KiB quant_ht/kvi8, & OOB survivor clamping."""
+    rng = np.random.default_rng(7070)
+    b_act, h_kv, h_q = 4, 2, 8
+
+    # 1. P0-1 & P0-3: score_composed_defl240_metal with valid_lens=[0, 17, 128, 256] & 1D positions broadcast on B=4
+    l_len = 256
+    c_pre = mx.array(rng.standard_normal((b_act, h_kv, 256)).astype(np.float32) * 0.5, dtype=mx.float32)  # guard: allow-fp32
+    mus = mx.array(rng.standard_normal((b_act, h_kv, 256)).astype(np.float32) * 0.2, dtype=mx.float32)  # guard: allow-fp32
+    e0_np = rng.standard_normal((b_act, h_kv, 256)).astype(np.float32)
+    e0_np /= np.linalg.norm(e0_np, axis=-1, keepdims=True)
+    e0s = mx.array(e0_np, dtype=mx.float32)  # guard: allow-fp32
+    sh = mx.full((b_act, h_kv), 0.25, dtype=mx.float32)  # guard: allow-fp32
+    r_pad = ks.pad_r_base_f16(ks.make_orthogonal_projection(h_kv, 256, 240, seed=19))
+    q_mx = mx.array(rng.standard_normal((b_act, h_q, 256)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    k_u64 = mx.array(rng.integers(0, 1 << 32, size=(b_act, h_kv, l_len, 4), dtype=np.uint64))
+    qp, qm, qab = ks.q_prep_defl240_batched_metal(q_mx, mx.arange(b_act, dtype=mx.uint32), mus, e0s, sh, r_pad, c_pre)
+
+    pos_1d = mx.arange(1000, 1000 + l_len, dtype=mx.uint32)
+    pos_2d = mx.broadcast_to(pos_1d[None, :], (b_act, l_len))
+    rcs_1d = ks.precompute_rope_cs_mx(pos_1d, profile=ks.ROPE_QWEN35_D256)
+    v_lens = [0, 17, 128, l_len]
+
+    sc_1d = ks.score_composed_defl240_metal(qp, qm, qab, k_u64, out_len=l_len, valid_lens=v_lens, positions=pos_1d)
+    sc_2d = ks.score_composed_defl240_metal(qp, qm, qab, k_u64, out_len=l_len, valid_lens=v_lens, positions=pos_2d)
+    sc_ref = ks.score_composed_defl240_rope_cs_ref(qp, qm, qab, k_u64, rcs_1d, out_len=l_len, valid_lens=v_lens)
+    mx.eval(sc_1d, sc_2d, sc_ref)  # guard: allow-eval
+    a1, a2, ar = np.asarray(sc_1d), np.asarray(sc_2d), np.asarray(sc_ref)
+    assert np.all(np.isneginf(a1[0])) and not np.any(np.isnan(a1))
+    for bi, vl in enumerate(v_lens):
+        if vl > 0:
+            assert float(np.max(np.abs(a1[bi, :, :vl] - a2[bi, :, :vl]))) == 0.0
+            assert float(np.max(np.abs(a1[bi, :, :vl] - ar[bi, :, :vl]))) <= 1e-4
+        if vl < l_len:
+            assert np.all(np.isneginf(a1[bi, :, vl:]))
+
+    # P0-1 Python bounds guards on score_composed_defl240_metal
+    with pytest.raises(ValueError, match="valid_lens"):
+        ks.score_composed_defl240_metal(qp, qm, qab, k_u64, out_len=128, valid_lens=[200, 0, 0, 0])
+    with pytest.raises(ValueError, match="exceeds keys_u64 capacity"):
+        ks.score_composed_defl240_metal(qp, qm, qab, k_u64, out_len=l_len, start_idxs=[200, 0, 0, 0], valid_lens=[100, 0, 0, 0])
+
+    # P0-3: 1D positions broadcast on hist11_exact_shortlist_defl240_batched & defl128_batched (B=4)
+    l_long = 768
+    k_u64_long = mx.array(rng.integers(0, 1 << 32, size=(b_act, h_kv, l_long, 4), dtype=np.uint64))
+    mid_max = l_long - 16 - 128
+    pos_mid_1d = mx.arange(16, 16 + mid_max, dtype=mx.uint32)
+    surv_240_1d = ks.hist11_exact_shortlist_defl240_batched(
+        q_mx, mus, e0s, sh, r_pad, c_pre, k_u64_long,
+        slot_lengths=[0, 128, 640, l_long], k_total=512, n_sinks=16, n_local=128, positions=pos_mid_1d,
+    )
+    r_pad128 = ks.pad_r_base_f16(ks.make_orthogonal_projection(h_kv, 128, 127, seed=21))
+    q128 = mx.array(rng.standard_normal((b_act, h_q, 128)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    e0_128 = rng.standard_normal((b_act, h_kv, 128)).astype(np.float32)
+    e0_128 /= np.linalg.norm(e0_128, axis=-1, keepdims=True)
+    surv_128_1d = ks.hist11_exact_shortlist_defl128_batched(
+        q128,
+        mx.zeros((b_act, h_kv, 128), dtype=mx.float32),  # guard: allow-fp32
+        mx.array(e0_128, dtype=mx.float32),  # guard: allow-fp32
+        sh, r_pad128,
+        mx.zeros((b_act, h_kv, 128), dtype=mx.float32),  # guard: allow-fp32
+        k_u64_long,
+        slot_lengths=[0, 128, 640, l_long], k_total=512, n_sinks=16, n_local=128, positions=pos_mid_1d,
+    )
+    mx.eval(surv_240_1d, surv_128_1d)  # guard: allow-eval
+    assert np.all(np.asarray(surv_240_1d)[0] == -1) and np.all(np.asarray(surv_128_1d)[0] == -1)
+    assert np.array_equal(np.asarray(surv_240_1d)[1, 0, :128], np.arange(128, dtype=np.int32))
+
+    # 2. Live GPU shortlist() with store_fp16_keys=False + P1-1 L_b=L_pre+1 deferred flush on D=256 & D=512
+    l_pre, l_suf = 640, 640
+    for head_dim, cls in ((256, ks.SketchKVCache), (512, ks.SketchKVCacheD512)):
+        q_d = rng.standard_normal((b_act, h_q, head_dim)).astype(np.float32)
+        q_d /= np.linalg.norm(q_d, axis=-1, keepdims=True)
+        k_pre_np = rng.standard_normal((h_kv, l_pre, head_dim)).astype(np.float32) * 0.25
+        # Plant a prefix needle at pos 200 for slot 0 and a suffix needle at local pos 250 for slots 1..3
+        for h in range(h_kv):
+            k_pre_np[h, 200, :] += 14.0 * q_d[0, h * (h_q // h_kv)]
+        if cls is ks.SketchKVCacheD512:
+            c_sk = cls(n_kv_heads=h_kv, batch_size=b_act, k_total=512, n_sinks=16, n_local=128, cal_tokens=256)
+        else:
+            c_sk = cls(n_kv_heads=h_kv, head_dim=256, batch_size=b_act, k_total=512, n_sinks=16, n_local=128, cal_tokens=256)
+        c_sk.attach_shared_prefix(mx.array(k_pre_np, dtype=mx.bfloat16), store_fp16_keys=False)
+        assert c_sk.shared_prefix_nbytes() == h_kv * l_pre * (32 if head_dim == 256 else 64)
+
+        # Slot 0 gets 1 suffix token (L_b = 641 <= L_pre + n_local) -> must NOT prematurely flush calibration!
+        c_sk.append_slot_mx(0, mx.array(rng.standard_normal((h_kv, 1, head_dim)).astype(np.float32) * 0.2, dtype=mx.bfloat16))
+        for b in range(1, b_act):
+            k_s = rng.standard_normal((h_kv, l_suf, head_dim)).astype(np.float32) * 0.25
+            for h in range(h_kv):
+                k_s[h, 250, :] += 14.0 * q_d[b, h * (h_q // h_kv)]
+            c_sk.append_slot_mx(b, mx.array(k_s, dtype=mx.bfloat16))
+
+        surv_sk = np.asarray(c_sk.shortlist(mx.array(q_d, dtype=mx.bfloat16), k_total=512))
+        assert not bool(c_sk.slot_calibrated[0]), f"D={head_dim} GPU prematurely flushed cal_n=1 suffix!"
+        for h in range(h_kv):
+            assert 200 in set(surv_sk[0, h].tolist())
+            assert l_pre in set(surv_sk[0, h].tolist())
+            for b in range(1, b_act):
+                assert (l_pre + 250) in set(surv_sk[b, h].tolist())
+
+        # P1-4 on live GPU: calibrated B == 1 cache rejects 3D q with B_act > 1 cleanly
+        if cls is ks.SketchKVCacheD512:
+            b1_gpu = cls(n_kv_heads=h_kv, batch_size=1, k_total=512, n_sinks=16, n_local=128, cal_tokens=64)
+        else:
+            b1_gpu = cls(n_kv_heads=h_kv, head_dim=256, batch_size=1, k_total=512, n_sinks=16, n_local=128, cal_tokens=64)
+        b1_gpu.append_slot_mx(0, mx.array(k_pre_np, dtype=mx.bfloat16))
+        assert bool(b1_gpu.slot_calibrated[0])
+        with pytest.raises(IndexError):
+            b1_gpu.shortlist(mx.array(q_d[:2], dtype=mx.bfloat16), k_total=512)
+
+    # 3. P1-5: Stage-2 Q8 (bits=8) parity + tiny <= 4 KiB quant_ht (bits=4 & 8) & kvi8 + OOB survivor clamping
+    l_tiny, h_kv1, h_q1 = 4, 1, 4
+    q_t256 = mx.array(rng.standard_normal((1, h_q1, 256)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    k_t256 = mx.array(rng.standard_normal((1, h_kv1, l_tiny, 256)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    v_t256 = mx.array(rng.standard_normal((1, h_kv1, l_tiny, 256)).astype(np.float32) * 0.3, dtype=mx.bfloat16)
+    # Include an OOB survivor index (999) alongside valid [0, 1, 2, 3] and -1 pad -> must skip OOB cleanly!
+    surv_oob = mx.array([[[0, 1, 999, -1, 2, 3]]], dtype=mx.int32)
+    surv_clean = mx.array([[[0, 1, -1, -1, 2, 3]]], dtype=mx.int32)
+    for bits in (8, 4):
+        k_qt = tuple(mx.quantize(k_t256, group_size=64, bits=bits))
+        v_qt = tuple(mx.quantize(v_t256, group_size=64, bits=bits))
+        assert k_qt[0].nbytes <= 4096 and k_qt[1].nbytes <= 4096
+        out_oob = ks.sparse_gather_sdpa_4d_quant_ht_batched_metal(q_t256, k_qt, v_qt, surv_oob, bits=bits, num_splits=1)
+        out_cln = ks.sparse_gather_sdpa_4d_quant_ht_batched_metal(q_t256, k_qt, v_qt, surv_clean, bits=bits, num_splits=1)
+        k_dq = mx.dequantize(*k_qt, group_size=64, bits=bits, dtype=mx.bfloat16)
+        v_dq = mx.dequantize(*v_qt, group_size=64, bits=bits, dtype=mx.bfloat16)
+        mx.eval(out_oob, out_cln, k_dq, v_dq)  # guard: allow-eval
+        assert float(mx.max(mx.abs(out_oob.astype(mx.float32) - out_cln.astype(mx.float32))).item()) == 0.0  # guard: allow-fp32
+        ref_q = _ref_batched_sparse_sdpa_np(
+            np.asarray(q_t256.astype(mx.float32)),  # guard: allow-fp32
+            np.asarray(k_dq.astype(mx.float32)),  # guard: allow-fp32
+            np.asarray(v_dq.astype(mx.float32)),  # guard: allow-fp32
+            np.asarray(surv_clean), [0], layout="ht", scale=1.0 / math.sqrt(256.0),
+        )
+        assert float(np.max(np.abs(np.asarray(out_cln.astype(mx.float32)) - ref_q))) <= 1.5e-2  # guard: allow-fp32
+
+    # Tiny <= 4 KiB D=512 kv_i8 + OOB survivor clamping
+    q_t512 = mx.array(rng.standard_normal((1, h_q1, 512)).astype(np.float32) * 0.2, dtype=mx.bfloat16)
+    k_t512_i8 = mx.array(rng.integers(-60, 61, size=(1, l_tiny, h_kv1, 512), dtype=np.int8))
+    k_t512_sc = mx.full((1, l_tiny, h_kv1), 0.01, dtype=mx.float16)
+    assert k_t512_i8.nbytes <= 4096 and k_t512_sc.nbytes <= 4096
+    out_i8_oob = ks.sparse_gather_sdpa_4d_d512_kvi8_th_batched_metal(
+        q_t512, k_t512_i8, k_t512_sc, k_t512_i8, k_t512_sc, surv_oob, num_splits=1
+    )
+    out_i8_cln = ks.sparse_gather_sdpa_4d_d512_kvi8_th_batched_metal(
+        q_t512, k_t512_i8, k_t512_sc, k_t512_i8, k_t512_sc, surv_clean, num_splits=1
+    )
+    mx.eval(out_i8_oob, out_i8_cln)  # guard: allow-eval
+    assert float(mx.max(mx.abs(out_i8_oob.astype(mx.float32) - out_i8_cln.astype(mx.float32))).item()) == 0.0  # guard: allow-fp32

@@ -120,6 +120,130 @@ inline const constant vec<int8_t, 4>* _as_i8x4(const constant int8_t* p) { retur
 """
 
 
+def _reject_bool_scalar(value: Any, *, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be an integer, got bool ({value!r})")
+    if isinstance(value, mx.array):
+        if value.dtype == mx.bool_:
+            raise TypeError(f"{name} must be an integer, got mx.bool_")
+        if not mx.issubdtype(value.dtype, mx.integer):
+            raise TypeError(f"{name} must be an integer, got {value.dtype}")
+        if value.size != 1:
+            raise ValueError(f"{name} must be a scalar integer, got shape {tuple(value.shape)}")
+        mx.eval(value)  # guard: allow-eval
+        return int(value.item())
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+
+
+def _validate_slot(slot: Any, batch_size: int, *, name: str = "slot") -> int:
+    s = _reject_bool_scalar(slot, name=name)
+    if s < 0 or s >= int(batch_size):
+        raise IndexError(f"{name}={s} out of bounds for batch_size={batch_size}")
+    return s
+
+
+def _validate_slot_idx(
+    slot_idx: Any,
+    b_act: int,
+    batch_size: int,
+    *,
+    allow_duplicates: bool,
+    name: str = "slot_idx",
+) -> list[int]:
+    if slot_idx is None:
+        if b_act > int(batch_size):
+            raise IndexError(f"Default {name} range(0..{b_act - 1}) out of bounds for batch_size={batch_size}")
+        return list(range(b_act))
+    if isinstance(slot_idx, mx.array):
+        if slot_idx.dtype == mx.bool_ or not mx.issubdtype(slot_idx.dtype, mx.integer):
+            raise TypeError(f"{name} must contain integers, got {slot_idx.dtype}")
+        mx.eval(slot_idx)  # guard: allow-eval
+        raw_list = np.asarray(slot_idx).reshape(-1).tolist()
+    elif isinstance(slot_idx, np.ndarray):
+        if slot_idx.dtype == np.bool_ or not np.issubdtype(slot_idx.dtype, np.integer):
+            raise TypeError(f"{name} must contain integers, got numpy dtype {slot_idx.dtype}")
+        raw_list = slot_idx.reshape(-1).tolist()
+    else:
+        raw_list = list(slot_idx)
+    if len(raw_list) != b_act:
+        raise ValueError(f"{name} length {len(raw_list)} != batch size {b_act}")
+    slots = [_validate_slot(item, batch_size, name=name) for item in raw_list]
+    if not allow_duplicates and len(set(slots)) != len(slots):
+        raise ValueError(f"{name} contains duplicate slots: {slots}")
+    return slots
+
+
+def _validate_k_budget(k_total: Any, n_sinks: Any, n_local: Any) -> tuple[int, int, int]:
+    kt = _reject_bool_scalar(k_total, name="k_total")
+    ns = _reject_bool_scalar(n_sinks, name="n_sinks")
+    nl = _reject_bool_scalar(n_local, name="n_local")
+    if kt <= 0:
+        raise ValueError(f"k_total must be > 0, got {kt}")
+    if ns < 0 or nl < 0:
+        raise ValueError(f"n_sinks ({ns}) and n_local ({nl}) must be >= 0")
+    if kt < ns + nl:
+        raise ValueError(f"k_total ({kt}) must be >= n_sinks + n_local ({ns} + {nl} = {ns + nl})")
+    return kt, ns, nl
+
+
+def _validate_profile_defl240(profile: RoPEProfile) -> None:
+    if int(profile.n_pairs) != 32:
+        raise ValueError(
+            f"Defl240 (D=256) requires a 32-pair RoPEProfile (rope_dims=64); got {profile.name} (n_pairs={profile.n_pairs})"
+        )
+
+
+def _validate_profile_defl128(profile: RoPEProfile) -> None:
+    if int(profile.n_pairs) not in (32, 64):
+        raise ValueError(
+            f"Defl128 (D=128) requires a 32-pair or 64-pair RoPEProfile; got {profile.name} (n_pairs={profile.n_pairs})"
+        )
+
+
+def _prepare_positions_2d_u32(positions: mx.array, b_act: int, min_len: int) -> mx.array:
+    if positions.ndim == 1:
+        pos_2d = positions[None, :]
+    elif positions.ndim == 2:
+        pos_2d = positions
+    else:
+        raise ValueError(f"positions must be 1D [L] or 2D [B, L], got shape {tuple(positions.shape)}")
+    if int(pos_2d.shape[0]) not in (1, b_act):
+        raise ValueError(f"positions batch dim {int(pos_2d.shape[0])} must be 1 or {b_act}")
+    if int(pos_2d.shape[1]) < min_len:
+        raise ValueError(f"positions length {int(pos_2d.shape[1])} < required {min_len}")
+    return mx.contiguous(pos_2d.astype(mx.uint32))
+
+
+def _validate_int_seq_nonneg(
+    values: Any,
+    b_act: int,
+    *,
+    name: str,
+    max_val: int | None = None,
+) -> list[int]:
+    if isinstance(values, mx.array):
+        if values.dtype == mx.bool_ or not mx.issubdtype(values.dtype, mx.integer):
+            raise TypeError(f"{name} must contain integers, got {values.dtype}")
+        mx.eval(values)  # guard: allow-eval
+        vals = [int(x) for x in np.asarray(values, dtype=np.int64).reshape(-1).tolist()]
+    elif isinstance(values, np.ndarray):
+        if values.dtype == np.bool_ or not np.issubdtype(values.dtype, np.integer):
+            raise TypeError(f"{name} must contain integers, got numpy dtype {values.dtype}")
+        vals = [int(x) for x in values.astype(np.int64, copy=False).reshape(-1).tolist()]
+    else:
+        vals = [_reject_bool_scalar(v, name=name) for v in values]
+    if len(vals) != b_act:
+        raise ValueError(f"{name} length {len(vals)} != batch size {b_act}")
+    for v in vals:
+        if v < 0:
+            raise ValueError(f"{name} contains negative entry {v}: {vals}")
+        if max_val is not None and v > max_val:
+            raise ValueError(f"{name} contains entry {v} > {max_val}: {vals}")
+    return vals
+
+
 @lru_cache(maxsize=1)
 def metal_fp8_lut_header() -> str:
     def _fmt(name: str, arr: np.ndarray) -> str:
@@ -738,7 +862,9 @@ def sparse_gather_sdpa_4d_metal(
     v_prefix_bf16: mx.array | None = None,
 ) -> mx.array:
     """Zero-copy 4D Split-K BF16 FlashDecoding (`[H_q, D]` or batched `[B, H_q, D]`, `D in {128, 256, 512}`)."""
-    if q_bf16.ndim == 3 or k_prefix_bf16 is not None:
+    if (k_prefix_bf16 is None) != (v_prefix_bf16 is None):
+        raise ValueError("k_prefix_bf16 and v_prefix_bf16 must either both be provided or both be None.")
+    if q_bf16.ndim == 3 or slot_ids is not None or k_prefix_bf16 is not None:
         q3 = q_bf16[None, ...] if q_bf16.ndim == 2 else q_bf16
         s3 = survivors_i32[None, ...] if survivors_i32.ndim == 2 else survivors_i32
         eff_slots = [int(slot_id)] if (slot_ids is None and q_bf16.ndim == 2) else slot_ids
@@ -1961,7 +2087,9 @@ def calibrate_causal_defl240(
     """Causal prefill-only calibration for `Defl240-Q4-32B` (`D=256`, `32 B/key`).
 
     If `q_prefill` (`[H_q, L_q, 256]`) is supplied, uses Corollary 1.1's query-weighted optimal
-    axis `e0*`; otherwise defaults to `mu_hat = mu / ||mu||`.
+    axis `e0*`; otherwise deflates along the dominant PC1 residual cone axis when `cal_n >= 2`
+    (matching `calibrate_causal_defl496`), falling back to `mu_hat = mu / ||mu||` for degenerate
+    `cal_n == 1` inputs.
     """
     h_kv, _, d = k_res_prefill.shape
     assert d == 256
@@ -2809,10 +2937,15 @@ def hist11_exact_shortlist_defl240(
     positions: mx.array | None = None,
 ) -> mx.array:
     """End-to-end `Hist11Exact` shortlist (`[H_kv, k_total]` int32) with ZERO `mx.argpartition`."""
+    _validate_profile_defl240(profile)
+    eff_k, eff_ns, eff_nl = _validate_k_budget(k_total, n_sinks, n_local)
+    seq_l = _reject_bool_scalar(seq_len, name="seq_len")
+    if seq_l < 0 or seq_l > int(keys_u64.shape[1]):
+        raise ValueError(f"seq_len={seq_l} out of bounds for keys_u64 capacity {int(keys_u64.shape[1])}")
     h_q = int(q_2d.shape[0])
     h_kv = int(keys_u64.shape[0])
     gqa = h_q // h_kv
-    if seq_len <= k_total:
+    if seq_l <= eff_k:
         return mx.broadcast_to(mx.arange(seq_len, dtype=mx.int32)[None, :], (h_kv, seq_len))
 
     local_start = seq_len - n_local
@@ -3455,7 +3588,8 @@ def _build_encode_keys_defl240_batched_gpu_kernel(profile: RoPEProfile = ROPE_QW
     threadgroup float sh_a_exact;
     threadgroup float sh_alpha;
 
-    const ulong pos_u = ulong(positions[size_t(bi) * t_len + t]);
+    const uint pos_row = (positions_shape[0] == 1u) ? 0u : bi;
+    const ulong pos_u = ulong(positions[size_t(pos_row) * size_t(positions_shape[1]) + t]);
     const size_t sh_head = size_t(slot) * H_KV + kv_h;
     const size_t h_base = sh_head * 256u;
     if (tid < N_PAIRS) {{
@@ -3562,11 +3696,12 @@ def encode_keys_defl240_32b_batched_gpu(
     profile: RoPEProfile = ROPE_QWEN35_D256,
 ) -> mx.array:
     """Zero-CPU-sync batched 4D Metal GPU packer `[B_act, H_kv, T, 256]` -> `[B_act, H_kv, T, 4]` uint64."""
+    _validate_profile_defl240(profile)
     k_c = mx.contiguous(k_post_4d)
     b_act, h_kv, t_len = int(k_c.shape[0]), int(k_c.shape[1]), int(k_c.shape[2])
     if b_act == 0 or t_len == 0:
         return mx.zeros((b_act, h_kv, t_len, 4), dtype=mx.uint64)
-    pos_c = mx.contiguous(positions_2d_u32.astype(mx.uint32))
+    pos_c = _prepare_positions_2d_u32(positions_2d_u32, b_act, t_len)
     slots_c = mx.contiguous(slot_ids_u32.astype(mx.uint32))
     (out_u64,) = _build_encode_keys_defl240_batched_gpu_kernel(profile)(
         inputs=[k_c, pos_c, slots_c, c_pre_f32, mus_f32, e0s_f32, s_heads_f32, r_base_pad_f16],
@@ -3618,7 +3753,8 @@ def _build_encode_keys_defl128_batched_gpu_kernel(profile: RoPEProfile = ROPE_LL
     threadgroup float sh_a_exact;
     threadgroup float sh_alpha;
 
-    const ulong pos_u = ulong(positions[size_t(bi) * t_len + t]);
+    const uint pos_row = (positions_shape[0] == 1u) ? 0u : bi;
+    const ulong pos_u = ulong(positions[size_t(pos_row) * size_t(positions_shape[1]) + t]);
     const size_t sh_head = size_t(slot) * H_KV + kv_h;
     const size_t h_base = sh_head * 128u;
     if (tid < N_PAIRS) {{
@@ -3734,11 +3870,12 @@ def encode_keys_defl128_32b_batched_gpu(
     profile: RoPEProfile = ROPE_LLAMA31_D128,
 ) -> mx.array:
     """Zero-CPU-sync batched 4D Metal GPU packer `[B_act, H_kv, T, 128]` -> `[B_act, H_kv, T, 4]` uint64."""
+    _validate_profile_defl128(profile)
     k_c = mx.contiguous(k_post_4d)
     b_act, h_kv, t_len = int(k_c.shape[0]), int(k_c.shape[1]), int(k_c.shape[2])
     if b_act == 0 or t_len == 0:
         return mx.zeros((b_act, h_kv, t_len, 4), dtype=mx.uint64)
-    pos_c = mx.contiguous(positions_2d_u32.astype(mx.uint32))
+    pos_c = _prepare_positions_2d_u32(positions_2d_u32, b_act, t_len)
     slots_c = mx.contiguous(slot_ids_u32.astype(mx.uint32))
     (out_u64,) = _build_encode_keys_defl128_batched_gpu_kernel(profile)(
         inputs=[k_c, pos_c, slots_c, c_pre_f32, mus_f32, e0s_f32, s_heads_f32, r_base_pad_f16],
@@ -3942,6 +4079,7 @@ def q_prep_defl240_batched_metal(
     ref_mu_f32: mx.array | None = None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Batched `[B_act, H_q, 256]` query prep -> `(q_planes [B,H_q,16], q_meta [B,H_q,4], q_ab [B,H_q,64])`."""
+    _validate_profile_defl240(profile)
     q_c = mx.contiguous(q_3d)
     b_act, h_q = int(q_c.shape[0]), int(q_c.shape[1])
     h_kv = int(r_base_pad_f16.shape[0])
@@ -4166,6 +4304,7 @@ def q_prep_defl128_batched_metal(
     ref_mu_f32: mx.array | None = None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Batched `[B_act, H_q, 128]` query prep -> `(q_planes [B,H_q,12], q_meta [B,H_q,4], q_ab [B,H_q,2*n_pairs])`."""
+    _validate_profile_defl128(profile)
     q_c = mx.contiguous(q_3d)
     b_act, h_q = int(q_c.shape[0]), int(q_c.shape[1])
     h_kv = int(r_base_pad_f16.shape[0])
@@ -4217,8 +4356,9 @@ def _build_score_composed_defl240_kernel(
     const uint slot = uint(slot_ids[bi]);
     const uint start_idx = uint(start_idxs[bi]);
     const uint pos_offset = uint(pos_offsets[bi]);
-    const uint valid_len = uint(valid_lens[bi]);
     const uint max_out = uint(cfg[0]);
+    const uint max_cap = (size_t(start_idx) < L_CAP) ? uint(min(L_CAP - size_t(start_idx), size_t(0xFFFFFFFFu))) : 0u;
+    const uint valid_len = min(uint(valid_lens[bi]), min(max_out, max_cap));
     const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
     const uint t = tg_base_t + tid;
 
@@ -4240,7 +4380,7 @@ def _build_score_composed_defl240_kernel(
     """
 
     epilogue = """
-    if (t < valid_len) {
+    if (t < eff_valid_len) {
         const ulong k3 = k.w & MASK48;
         const float a_j = float(FP8_E4M3_LUT[(k.w >> 48) & 0xFFu]);
         const float w   = float(UFP8_E4M4_LUT[k.w >> 56]);
@@ -4345,7 +4485,8 @@ def _build_score_composed_defl240_kernel(
 
     const uint lane = thread_index_in_simdgroup;
     const uint sg_base_t = t - lane;
-    const bool valid = (t < valid_len);
+    const uint eff_valid_len = valid_len;
+    const bool valid = (t < eff_valid_len);
     ulong4 k = ulong4(0ULL);
     if (valid) {{
         const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
@@ -4390,10 +4531,12 @@ def _build_score_composed_defl240_kernel(
     float car_fin[GQA];
     #pragma unroll
     for (uint g = 0u; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 0u];
-    if (t < valid_len) {{
+    const uint eff_valid_len = min(valid_len, uint(positions_shape[1]));
+    if (t < eff_valid_len) {{
         const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
         k = *_as_u64x4(keys_u64 + k_off);
-        const ulong pos_u = ulong(positions[size_t(bi) * max_out + t]);
+        const uint pos_row = (positions_shape[0] == 1u) ? 0u : bi;
+        const ulong pos_u = ulong(positions[size_t(pos_row) * size_t(positions_shape[1]) + t]);
         for (uint p = 0u; p < 32u; ++p) {{
             int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
             float c_p;
@@ -4422,7 +4565,8 @@ def _build_score_composed_defl240_kernel(
     float car_fin[GQA];
     #pragma unroll
     for (uint g = 0u; g < GQA; ++g) car_fin[g] = qm_sh[g * 4u + 0u];
-    if (t < valid_len) {{
+    const uint eff_valid_len = min(valid_len, uint(rope_cs_shape[1]));
+    if (t < eff_valid_len) {{
         const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
         k = *_as_u64x4(keys_u64 + k_off);
         const uint rope_row = (rope_cs_shape[0] == 1u) ? 0u : bi;
@@ -4471,40 +4615,50 @@ def score_composed_defl240_metal(
     pos_offsets: mx.array | Sequence[int] | None = None,
 ) -> mx.array:
     """Inline 32-pair RoPE Composed Carrier+Defl240 scorer (eliminates `B*L*64` FP32 `rope_cs` DRAM reads)."""
+    _validate_profile_defl240(profile)
     squeeze_b = keys_u64.ndim == 3 and q_planes.ndim == 2
     k_4d = keys_u64[None, ...] if keys_u64.ndim == 3 else keys_u64
     qp_3d = q_planes[None, ...] if q_planes.ndim == 2 else q_planes
     qm_3d = q_meta[None, ...] if q_meta.ndim == 2 else q_meta
     qab_3d = q_ab[None, ...] if q_ab.ndim == 2 else q_ab
+    b_slots, h_kv, l_cap = int(k_4d.shape[0]), int(k_4d.shape[1]), int(k_4d.shape[2])
     b_act, h_q = int(qp_3d.shape[0]), int(qp_3d.shape[1])
-    h_kv, l_cap = int(k_4d.shape[1]), int(k_4d.shape[2])
     gqa = h_q // h_kv
-    eff_out = (l_cap - start_idx) if out_len is None else int(out_len)
-    if eff_out <= 0 or b_act == 0:
-        empty = mx.zeros((b_act, h_q, max(0, eff_out)), dtype=mx.float32)  # guard: allow-fp32
+    st_scalar = _reject_bool_scalar(start_idx, name="start_idx")
+    if st_scalar < 0:
+        raise ValueError(f"start_idx must be >= 0, got {st_scalar}")
+    eff_out = (l_cap - st_scalar) if out_len is None else _reject_bool_scalar(out_len, name="out_len")
+    if eff_out < 0:
+        raise ValueError(f"out_len must be >= 0, got {eff_out}")
+    slots = _validate_slot_idx(slot_ids, b_act, b_slots, allow_duplicates=True, name="slot_ids")
+    st_vals = (
+        [st_scalar] * b_act
+        if start_idxs is None
+        else _validate_int_seq_nonneg(start_idxs, b_act, name="start_idxs", max_val=l_cap)
+    )
+    vl_vals = (
+        [eff_out] * b_act
+        if valid_lens is None
+        else _validate_int_seq_nonneg(valid_lens, b_act, name="valid_lens", max_val=eff_out)
+    )
+    for bi, (st_b, vl_b) in enumerate(zip(st_vals, vl_vals)):
+        if st_b > l_cap or (vl_b > 0 and st_b + vl_b > l_cap):
+            raise ValueError(
+                f"Batch row {bi}: start_idx ({st_b}) + valid_len ({vl_b}) exceeds keys_u64 capacity ({l_cap})"
+            )
+    if eff_out == 0 or b_act == 0:
+        empty = mx.zeros((b_act, h_q, eff_out), dtype=mx.float32)  # guard: allow-fp32
         return empty[0] if squeeze_b else empty
 
-    eff_pos = start_idx if pos_offset is None else int(pos_offset)
-    s_u32 = (
-        mx.arange(b_act, dtype=mx.uint32)
-        if slot_ids is None
-        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
-    )
-    st_u32 = (
-        mx.full((b_act,), int(start_idx), dtype=mx.uint32)
-        if start_idxs is None
-        else mx.contiguous(mx.array(start_idxs, dtype=mx.uint32))
-    )
+    eff_pos = st_scalar if pos_offset is None else _reject_bool_scalar(pos_offset, name="pos_offset")
+    s_u32 = mx.array(slots, dtype=mx.uint32)
+    st_u32 = mx.array(st_vals, dtype=mx.uint32)
     po_u32 = (
-        mx.full((b_act,), int(eff_pos), dtype=mx.uint32)
+        mx.full((b_act,), eff_pos, dtype=mx.uint32)
         if pos_offsets is None
-        else mx.contiguous(mx.array(pos_offsets, dtype=mx.uint32))
+        else mx.array(_validate_int_seq_nonneg(pos_offsets, b_act, name="pos_offsets"), dtype=mx.uint32)
     )
-    vl_u32 = (
-        mx.full((b_act,), int(eff_out), dtype=mx.uint32)
-        if valid_lens is None
-        else mx.contiguous(mx.array(valid_lens, dtype=mx.uint32))
-    )
+    vl_u32 = mx.array(vl_vals, dtype=mx.uint32)
     cfg = mx.array([eff_out], dtype=mx.uint32)
     variant: Literal["spectral_split", "positions"] = "positions" if positions is not None else "spectral_split"
     kern = _build_score_composed_defl240_kernel(gqa, profile, variant=variant, pos_stride=pos_stride)
@@ -4520,8 +4674,7 @@ def score_composed_defl240_metal(
         cfg,
     ]
     if positions is not None:
-        pos_2d = positions[None, :] if positions.ndim == 1 else positions
-        inputs.append(mx.contiguous(pos_2d.astype(mx.uint32)))
+        inputs.append(_prepare_positions_2d_u32(positions, b_act, eff_out))
     n_tg = (eff_out + 255) // 256
     (out,) = kern(  # guard: allow-fp32
         inputs=inputs,
@@ -4548,36 +4701,55 @@ def score_composed_defl240_rope_cs_ref(
     start_idxs: mx.array | Sequence[int] | None = None,
 ) -> mx.array:
     """Reference Composed Carrier+Defl240 Metal scorer reading explicit FP32 `rope_cs` (`[L, 64]` or `[B, L, 64]`)."""
+    _validate_profile_defl240(profile)
     squeeze_b = keys_u64.ndim == 3 and q_planes.ndim == 2
     k_4d = keys_u64[None, ...] if keys_u64.ndim == 3 else keys_u64
     qp_3d = q_planes[None, ...] if q_planes.ndim == 2 else q_planes
     qm_3d = q_meta[None, ...] if q_meta.ndim == 2 else q_meta
     qab_3d = q_ab[None, ...] if q_ab.ndim == 2 else q_ab
-    rcs_3d = rope_cs[None, ...] if rope_cs.ndim == 2 else rope_cs
+    if rope_cs.ndim == 2:
+        rcs_3d = rope_cs[None, ...]
+    elif rope_cs.ndim == 3:
+        rcs_3d = rope_cs
+    else:
+        raise ValueError(f"rope_cs must be 2D [L, 64] or 3D [B, L, 64], got shape {tuple(rope_cs.shape)}")
+    b_slots, h_kv, l_cap = int(k_4d.shape[0]), int(k_4d.shape[1]), int(k_4d.shape[2])
     b_act, h_q = int(qp_3d.shape[0]), int(qp_3d.shape[1])
-    h_kv = int(k_4d.shape[1])
     gqa = h_q // h_kv
-    eff_out = int(rcs_3d.shape[1]) if out_len is None else int(out_len)
-    if eff_out <= 0 or b_act == 0:
-        empty = mx.zeros((b_act, h_q, max(0, eff_out)), dtype=mx.float32)  # guard: allow-fp32
+    st_scalar = _reject_bool_scalar(start_idx, name="start_idx")
+    if st_scalar < 0:
+        raise ValueError(f"start_idx must be >= 0, got {st_scalar}")
+    eff_out = int(rcs_3d.shape[1]) if out_len is None else _reject_bool_scalar(out_len, name="out_len")
+    if eff_out < 0:
+        raise ValueError(f"out_len must be >= 0, got {eff_out}")
+    if int(rcs_3d.shape[0]) not in (1, b_act) or int(rcs_3d.shape[2]) != 64:
+        raise ValueError(f"Invalid rope_cs shape {tuple(rcs_3d.shape)} for b_act={b_act}")
+    if eff_out > int(rcs_3d.shape[1]):
+        raise ValueError(f"out_len ({eff_out}) exceeds rope_cs length ({int(rcs_3d.shape[1])})")
+    slots = _validate_slot_idx(slot_ids, b_act, b_slots, allow_duplicates=True, name="slot_ids")
+    st_vals = (
+        [st_scalar] * b_act
+        if start_idxs is None
+        else _validate_int_seq_nonneg(start_idxs, b_act, name="start_idxs", max_val=l_cap)
+    )
+    vl_vals = (
+        [eff_out] * b_act
+        if valid_lens is None
+        else _validate_int_seq_nonneg(valid_lens, b_act, name="valid_lens", max_val=eff_out)
+    )
+    for bi, (st_b, vl_b) in enumerate(zip(st_vals, vl_vals)):
+        if st_b > l_cap or (vl_b > 0 and st_b + vl_b > l_cap):
+            raise ValueError(
+                f"Batch row {bi}: start_idx ({st_b}) + valid_len ({vl_b}) exceeds keys_u64 capacity ({l_cap})"
+            )
+    if eff_out == 0 or b_act == 0:
+        empty = mx.zeros((b_act, h_q, eff_out), dtype=mx.float32)  # guard: allow-fp32
         return empty[0] if squeeze_b else empty
 
-    s_u32 = (
-        mx.arange(b_act, dtype=mx.uint32)
-        if slot_ids is None
-        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
-    )
-    st_u32 = (
-        mx.full((b_act,), int(start_idx), dtype=mx.uint32)
-        if start_idxs is None
-        else mx.contiguous(mx.array(start_idxs, dtype=mx.uint32))
-    )
+    s_u32 = mx.array(slots, dtype=mx.uint32)
+    st_u32 = mx.array(st_vals, dtype=mx.uint32)
     po_u32 = mx.zeros((b_act,), dtype=mx.uint32)
-    vl_u32 = (
-        mx.full((b_act,), int(eff_out), dtype=mx.uint32)
-        if valid_lens is None
-        else mx.contiguous(mx.array(valid_lens, dtype=mx.uint32))
-    )
+    vl_u32 = mx.array(vl_vals, dtype=mx.uint32)
     cfg = mx.array([eff_out], dtype=mx.uint32)
     kern = _build_score_composed_defl240_kernel(gqa, profile, variant="rope_cs", pos_stride=1)
     n_tg = (eff_out + 255) // 256
@@ -4627,8 +4799,9 @@ def _build_defl240_hist11_stage1_batched_kernel(
     const uint slot = uint(slot_ids[bi]);
     const uint start_idx = uint(start_idxs[bi]);
     const uint pos_offset = uint(pos_offsets[bi]);
-    const uint valid_len = uint(valid_lens[bi]);
     const uint max_out = uint(cfg[0]);
+    const uint max_cap = (size_t(start_idx) < L_CAP) ? uint(min(L_CAP - size_t(start_idx), size_t(0xFFFFFFFFu))) : 0u;
+    const uint valid_len = min(uint(valid_lens[bi]), min(max_out, max_cap));
     const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
     if (tg_base_t >= valid_len) return;
 
@@ -4759,7 +4932,8 @@ def _build_defl240_hist11_stage1_batched_kernel(
     const uint t = tg_base_t + tid;
     const uint lane = thread_index_in_simdgroup;
     const uint sg_base_t = t - lane;
-    const bool valid = (t < valid_len);
+    const uint eff_valid_len = valid_len;
+    const bool valid = (t < eff_valid_len);
     ulong4 k = ulong4(0ULL);
     if (valid) {{
         const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
@@ -4801,7 +4975,8 @@ def _build_defl240_hist11_stage1_batched_kernel(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint t = tg_base_t + tid;
-    const bool valid = (t < valid_len);
+    const uint pos_lim = min(valid_len, uint(positions_shape[1]));
+    const bool valid = (t < pos_lim);
     ulong4 k = ulong4(0ULL);
     float car_fin[GQA];
     #pragma unroll
@@ -4809,7 +4984,8 @@ def _build_defl240_hist11_stage1_batched_kernel(
     if (valid) {{
         const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
         k = *_as_u64x4(keys_u64 + k_off);
-        const ulong pos_u = ulong(positions[size_t(bi) * max_out + t]);
+        const uint pos_row = (positions_shape[0] == 1u) ? 0u : bi;
+        const ulong pos_u = ulong(positions[size_t(pos_row) * size_t(positions_shape[1]) + t]);
         for (uint p = 0u; p < 32u; ++p) {{
             int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
             float c_p;
@@ -4867,8 +5043,9 @@ def _build_defl128_hist11_stage1_batched_kernel(
     const uint slot = uint(slot_ids[bi]);
     const uint start_idx = uint(start_idxs[bi]);
     const uint pos_offset = uint(pos_offsets[bi]);
-    const uint valid_len = uint(valid_lens[bi]);
     const uint max_out = uint(cfg[0]);
+    const uint max_cap = (size_t(start_idx) < L_CAP) ? uint(min(L_CAP - size_t(start_idx), size_t(0xFFFFFFFFu))) : 0u;
+    const uint valid_len = min(uint(valid_lens[bi]), min(max_out, max_cap));
     const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
     if (tg_base_t >= valid_len) return;
 
@@ -5003,7 +5180,8 @@ def _build_defl128_hist11_stage1_batched_kernel(
     const uint t = tg_base_t + tid;
     const uint lane = thread_index_in_simdgroup;
     const uint sg_base_t = t - lane;
-    const bool valid = (t < valid_len);
+    const uint eff_valid_len = valid_len;
+    const bool valid = (t < eff_valid_len);
     ulong4 k = ulong4(0ULL);
     if (valid) {{
         const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
@@ -5032,7 +5210,8 @@ def _build_defl128_hist11_stage1_batched_kernel(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint t = tg_base_t + tid;
-    const bool valid = (t < valid_len);
+    const uint pos_lim = min(valid_len, uint(positions_shape[1]));
+    const bool valid = (t < pos_lim);
     ulong4 k = ulong4(0ULL);
     float car_fin[GQA];
     #pragma unroll
@@ -5040,7 +5219,8 @@ def _build_defl128_hist11_stage1_batched_kernel(
     if (valid) {{
         const size_t k_off = ((size_t(slot) * H_KV + kv_h) * L_CAP + size_t(start_idx + t)) * 4u;
         k = *_as_u64x4(keys_u64 + k_off);
-        const ulong pos_u = ulong(positions[size_t(bi) * max_out + t]);
+        const uint pos_row = (positions_shape[0] == 1u) ? 0u : bi;
+        const ulong pos_u = ulong(positions[size_t(pos_row) * size_t(positions_shape[1]) + t]);
         for (uint p = 0u; p < N_PAIRS; ++p) {{
             int ph_i = int((pos_u * ROPE_W_U64[p]) >> 32);
             float c_p;
@@ -5080,7 +5260,7 @@ def _build_fp16_prefix_ord16_hist_kernel(gqa_ratio: int):
     const uint pre_mid = uint(cfg[2]);
     const uint bi = bh / H_KV;
     const uint kv_h = bh % H_KV;
-    const uint valid_len = uint(pre_valid_lens[bi]);
+    const uint valid_len = min(uint(pre_valid_lens[bi]), pre_mid);
     const uint tg_base_t = threadgroup_position_in_grid.x * 256u;
     if (tg_base_t >= valid_len) return;
 
@@ -5145,10 +5325,15 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
         ord_setup = """
     const uint pre_stride = uint(ord16_pre_shape[2]);
     const uint suf_stride = uint(ord16_suf_shape[2]);
+    const uint eff_pre_mid = min(pre_mid, pre_stride);
+    const uint max_ord_mid = eff_pre_mid + suf_stride;
     auto ord_pre_row = ord16_pre + size_t(bh) * pre_stride;
     auto ord_suf_row = ord16_suf + size_t(bh) * suf_stride;
         """
-        ord_fetch = "ushort v = (t_cur < pre_mid) ? ord_pre_row[t_cur] : ord_suf_row[t_cur - pre_mid];"
+        ord_fetch = (
+            "ushort v = (t_cur < eff_pre_mid) ? ord_pre_row[t_cur] "
+            ": (((t_cur - eff_pre_mid) < suf_stride) ? ord_suf_row[t_cur - eff_pre_mid] : ushort(0u));"
+        )
     else:
         in_names = ["kv_ord16", "hist", "slot_lengths", "cfg"]
         h_kv_expr = "uint(hist_shape[1])"
@@ -5166,9 +5351,10 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
         """
         ord_setup = """
     const uint ord_stride = uint(kv_ord16_shape[2]);
+    const uint max_ord_mid = ord_stride;
     auto ord_row = kv_ord16 + size_t(bh) * ord_stride;
         """
-        ord_fetch = "ushort v = ord_row[t_cur];"
+        ord_fetch = "ushort v = (t_cur < ord_stride) ? ord_row[t_cur] : ushort(0u);"
 
     source = f"""
     constexpr uint MAX_BND = {MAX_EXACT_BND}u;
@@ -5203,10 +5389,11 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
         return;
     }}
 
-    const uint eff_sinks = min(n_sinks_cfg, L_b);
-    const uint eff_local = min(n_local_cfg, L_b - eff_sinks);
+    const uint eff_sinks = min(n_sinks_cfg, min(L_b, out_k));
+    const uint eff_local = min(n_local_cfg, min(L_b - eff_sinks, out_k - eff_sinks));
     const uint local_start = L_b - eff_local;
-    const uint mid_len = local_start - eff_sinks;
+{ord_setup}
+    const uint mid_len = min(local_start - eff_sinks, max_ord_mid);
     const uint k_mid = min(out_k - eff_sinks - eff_local, mid_len);
     if (tg_id > 0u && tg_id * 1024u >= mid_len) return;
 {hist_load}
@@ -5280,7 +5467,6 @@ def _build_hist11_compact_split_batched_kernel(two_zone: bool = False):
     }}
 
     const uint t_base = tg_id * 1024u + tid * 4u;
-{ord_setup}
     if (k_mid > 0u && t_base < mid_len) {{
         for (uint j = 0u; j < 4u && (t_base + j) < mid_len; ++j) {{
             const uint t_cur = t_base + j;
@@ -5440,30 +5626,43 @@ def hist11_exact_shortlist_defl240_batched(
     shared_prefix_cal: dict[str, Any] | None = None,
 ) -> mx.array:
     """Batched 4D `Hist11Exact` shortlist (`[B_act, H_kv, out_k]` int32) for `Defl240-Q4-32B` (`D=256`)."""
+    _validate_profile_defl240(profile)
+    eff_k, eff_ns, eff_nl = _validate_k_budget(k_total, n_sinks, n_local)
     b_act, h_q = int(q_3d.shape[0]), int(q_3d.shape[1])
-    h_kv = int(keys_u64_4d.shape[1])
+    b_slots, h_kv, l_cap = int(keys_u64_4d.shape[0]), int(keys_u64_4d.shape[1]), int(keys_u64_4d.shape[2])
     gqa = h_q // h_kv
-    lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+    l_pre = _reject_bool_scalar(shared_prefix_len, name="shared_prefix_len")
+    if l_pre < 0:
+        raise ValueError(f"shared_prefix_len must be >= 0, got {l_pre}")
+    lens_list = _validate_int_seq_nonneg(slot_lengths, b_act, name="slot_lengths", max_val=l_pre + l_cap)
+    slots = _validate_slot_idx(slot_ids, b_act, b_slots, allow_duplicates=True, name="slot_ids")
+    lens_np = np.array(lens_list, dtype=np.int32)
     max_l = int(np.max(lens_np)) if b_act > 0 else 0
     if b_act == 0 or max_l == 0:
         return mx.zeros((b_act, h_kv, 0), dtype=mx.int32)
 
-    out_k = min(int(k_total), max_l)
-    if max_l <= int(k_total):
+    out_k = min(eff_k, max_l)
+    if max_l <= eff_k:
         idx = mx.arange(out_k, dtype=mx.int32)[None, None, :]
         lens_mx = mx.array(lens_np, dtype=mx.int32)[:, None, None]
         return mx.broadcast_to(mx.where(idx < lens_mx, idx, mx.array(-1, dtype=mx.int32)), (b_act, h_kv, out_k))
 
-    slots_np = np.arange(b_act, dtype=np.uint32) if slot_ids is None else np.asarray(slot_ids, dtype=np.uint32).reshape(b_act)
-    slots_u32 = mx.array(slots_np, dtype=mx.uint32)
+    slots_u32 = mx.array(slots, dtype=mx.uint32)
     lens_u32 = mx.array(lens_np.astype(np.uint32), dtype=mx.uint32)
 
-    l_pre = int(shared_prefix_len)
-    pre_mid = max(0, l_pre - int(n_sinks)) if l_pre > 0 else 0
-    mid_lens_np = np.where(lens_np > out_k, np.maximum(0, lens_np - int(n_sinks) - int(n_local)), 0).astype(np.uint32)
+    pre_mid = max(0, l_pre - eff_ns) if l_pre > 0 else 0
+    mid_lens_np = np.where(lens_np > out_k, np.maximum(0, lens_np - eff_ns - eff_nl), 0).astype(np.uint32)
     max_mid_len = int(np.max(mid_lens_np))
 
     has_two_zone = pre_mid > 0 and (shared_prefix_k_centered is not None or shared_prefix_u64 is not None)
+    if has_two_zone:
+        pre_cap = (
+            int(shared_prefix_k_centered.shape[1])
+            if shared_prefix_k_centered is not None
+            else int(shared_prefix_u64.shape[2])  # type: ignore[union-attr]
+        )
+        if l_pre > pre_cap:
+            raise ValueError(f"shared_prefix_len ({l_pre}) exceeds shared prefix buffer capacity ({pre_cap})")
     ref_mu = shared_prefix_mu_post if has_two_zone else None
 
     if has_two_zone:
@@ -5530,7 +5729,7 @@ def hist11_exact_shortlist_defl240_batched(
             mx.array([max_suf_len], dtype=mx.uint32),
         ]
         if positions is not None:
-            s1_in.append(mx.contiguous(positions.astype(mx.uint32)))
+            s1_in.append(_prepare_positions_2d_u32(positions, b_act, max_suf_len))
         n_tg_suf = max(1, (max_suf_len + 255) // 256)
         ord16_suf, hist_suf = s1_k(
             inputs=s1_in,
@@ -5576,30 +5775,43 @@ def hist11_exact_shortlist_defl128_batched(
     shared_prefix_cal: dict[str, Any] | None = None,
 ) -> mx.array:
     """Batched 4D `Hist11Exact` shortlist (`[B_act, H_kv, out_k]` int32) for `KeySketchDeflated32B` (`D=128`)."""
+    _validate_profile_defl128(profile)
+    eff_k, eff_ns, eff_nl = _validate_k_budget(k_total, n_sinks, n_local)
     b_act, h_q = int(q_3d.shape[0]), int(q_3d.shape[1])
-    h_kv = int(keys_u64_4d.shape[1])
+    b_slots, h_kv, l_cap = int(keys_u64_4d.shape[0]), int(keys_u64_4d.shape[1]), int(keys_u64_4d.shape[2])
     gqa = h_q // h_kv
-    lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+    l_pre = _reject_bool_scalar(shared_prefix_len, name="shared_prefix_len")
+    if l_pre < 0:
+        raise ValueError(f"shared_prefix_len must be >= 0, got {l_pre}")
+    lens_list = _validate_int_seq_nonneg(slot_lengths, b_act, name="slot_lengths", max_val=l_pre + l_cap)
+    slots = _validate_slot_idx(slot_ids, b_act, b_slots, allow_duplicates=True, name="slot_ids")
+    lens_np = np.array(lens_list, dtype=np.int32)
     max_l = int(np.max(lens_np)) if b_act > 0 else 0
     if b_act == 0 or max_l == 0:
         return mx.zeros((b_act, h_kv, 0), dtype=mx.int32)
 
-    out_k = min(int(k_total), max_l)
-    if max_l <= int(k_total):
+    out_k = min(eff_k, max_l)
+    if max_l <= eff_k:
         idx = mx.arange(out_k, dtype=mx.int32)[None, None, :]
         lens_mx = mx.array(lens_np, dtype=mx.int32)[:, None, None]
         return mx.broadcast_to(mx.where(idx < lens_mx, idx, mx.array(-1, dtype=mx.int32)), (b_act, h_kv, out_k))
 
-    slots_np = np.arange(b_act, dtype=np.uint32) if slot_ids is None else np.asarray(slot_ids, dtype=np.uint32).reshape(b_act)
-    slots_u32 = mx.array(slots_np, dtype=mx.uint32)
+    slots_u32 = mx.array(slots, dtype=mx.uint32)
     lens_u32 = mx.array(lens_np.astype(np.uint32), dtype=mx.uint32)
 
-    l_pre = int(shared_prefix_len)
-    pre_mid = max(0, l_pre - int(n_sinks)) if l_pre > 0 else 0
-    mid_lens_np = np.where(lens_np > out_k, np.maximum(0, lens_np - int(n_sinks) - int(n_local)), 0).astype(np.uint32)
+    pre_mid = max(0, l_pre - eff_ns) if l_pre > 0 else 0
+    mid_lens_np = np.where(lens_np > out_k, np.maximum(0, lens_np - eff_ns - eff_nl), 0).astype(np.uint32)
     max_mid_len = int(np.max(mid_lens_np))
 
     has_two_zone = pre_mid > 0 and (shared_prefix_k_centered is not None or shared_prefix_u64 is not None)
+    if has_two_zone:
+        pre_cap = (
+            int(shared_prefix_k_centered.shape[1])
+            if shared_prefix_k_centered is not None
+            else int(shared_prefix_u64.shape[2])  # type: ignore[union-attr]
+        )
+        if l_pre > pre_cap:
+            raise ValueError(f"shared_prefix_len ({l_pre}) exceeds shared prefix buffer capacity ({pre_cap})")
     ref_mu = shared_prefix_mu_post if has_two_zone else None
 
     if has_two_zone:
@@ -5666,7 +5878,7 @@ def hist11_exact_shortlist_defl128_batched(
             mx.array([max_suf_len], dtype=mx.uint32),
         ]
         if positions is not None:
-            s1_in.append(mx.contiguous(positions.astype(mx.uint32)))
+            s1_in.append(_prepare_positions_2d_u32(positions, b_act, max_suf_len))
         n_tg_suf = max(1, (max_suf_len + 255) // 256)
         ord16_suf, hist_suf = s1_k(
             inputs=s1_in,
@@ -5749,6 +5961,7 @@ def _build_sparse_gather_sdpa_4d_batched_kernel(
             }}
         }} else {{
             const uint suf_t = tok_u - uint(L_PRE);
+            if (suf_t >= uint(L_CAP)) continue;
             const size_t tb = {tok_addr_suf};
             #pragma unroll
             for (uint i = 0u; i < ELEMS; ++i) {{
@@ -5770,6 +5983,7 @@ def _build_sparse_gather_sdpa_4d_batched_kernel(
     else:
         kv_loop_body = f"""
         const uint suf_t = uint(tok_i);
+        if (suf_t >= uint(L_CAP)) continue;
         const size_t tb = {tok_addr_suf};
         float psum = 0.0f;
         #pragma unroll
@@ -5898,17 +6112,19 @@ def sparse_gather_sdpa_4d_batched_metal(
     v_prefix_bf16: mx.array | None = None,
 ) -> mx.array:
     """Batched 4D (`B_act >= 1`) zero-copy Split-K BF16 FlashDecoding (`[B_act, H_q, D]`) with optional `1x` prefix."""
+    if (k_prefix_bf16 is None) != (v_prefix_bf16 is None):
+        raise ValueError("k_prefix_bf16 and v_prefix_bf16 must either both be provided or both be None.")
     b_act, h_q, head_dim = int(q_bf16.shape[0]), int(q_bf16.shape[1]), int(q_bf16.shape[2])
+    b_slots = int(k_4d_bf16.shape[0])
     h_kv = int(k_4d_bf16.shape[2]) if layout == "th" else int(k_4d_bf16.shape[1])
+    slots = _validate_slot_idx(slot_ids, b_act, b_slots, allow_duplicates=True, name="slot_ids")
+    if b_act == 0 or int(survivors_i32.shape[-1]) == 0:
+        return mx.zeros((b_act, h_q, head_dim), dtype=q_bf16.dtype)
     gqa = h_q // h_kv
     eff_scale = (1.0 / math.sqrt(float(head_dim))) if scale is None else float(scale)
     has_pre = k_prefix_bf16 is not None and v_prefix_bf16 is not None
     kern = _build_sparse_gather_sdpa_4d_batched_kernel(head_dim, gqa, layout, eff_scale, num_splits, has_pre)
-    s_u32 = (
-        mx.arange(b_act, dtype=mx.uint32)
-        if slot_ids is None
-        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
-    )
+    s_u32 = mx.array(slots, dtype=mx.uint32)
     inputs: list[mx.array] = [
         mx.contiguous(q_bf16),
         k_4d_bf16,
@@ -6093,12 +6309,14 @@ def _build_sparse_gather_sdpa_4d_quant_ht_batched_kernel(
             }}
         }} else {{
             const uint suf_t = tok_u - uint(L_PRE);
+            if (suf_t >= uint(L_CAP)) continue;
 {load_quant_kv}
         }}
         """
     else:
         load_branch = f"""
         const uint suf_t = uint(tok_i);
+        if (suf_t >= uint(L_CAP)) continue;
         float psum = 0.0f;
         float v_tmp[ELEMS];
 {load_quant_kv}
@@ -6225,8 +6443,13 @@ def sparse_gather_sdpa_4d_quant_ht_batched_metal(
     prefix_rotated: bool = False,
 ) -> mx.array:
     """Batched 4D quantized (`Q8`/`Q4-QuaRot` g64) `HT` FlashDecoding (`[B_act, H_q, D]`), preserving shared-`H` invariant."""
+    if (k_prefix_bf16 is None) != (v_prefix_bf16 is None):
+        raise ValueError("k_prefix_bf16 and v_prefix_bf16 must either both be provided or both be None.")
     b_act, h_q, head_dim = int(q_bf16.shape[0]), int(q_bf16.shape[1]), int(q_bf16.shape[2])
-    h_kv = int(k_q[0].shape[1])
+    b_slots, h_kv = int(k_q[0].shape[0]), int(k_q[0].shape[1])
+    slots = _validate_slot_idx(slot_ids, b_act, b_slots, allow_duplicates=True, name="slot_ids")
+    if b_act == 0 or int(survivors_i32.shape[-1]) == 0:
+        return mx.zeros((b_act, h_q, head_dim), dtype=q_bf16.dtype)
     gqa = h_q // h_kv
     eff_scale = (1.0 / math.sqrt(float(head_dim))) if scale is None else float(scale)
     has_pre = k_prefix_bf16 is not None and v_prefix_bf16 is not None
@@ -6240,11 +6463,7 @@ def sparse_gather_sdpa_4d_quant_ht_batched_metal(
     else:
         q_in = q_bf16
 
-    s_u32 = (
-        mx.arange(b_act, dtype=mx.uint32)
-        if slot_ids is None
-        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
-    )
+    s_u32 = mx.array(slots, dtype=mx.uint32)
     inputs: list[mx.array] = [
         mx.contiguous(q_in),
         k_q[0], k_q[1], k_q[2],
@@ -6303,17 +6522,17 @@ def _select_topk_cpu_row(
 ) -> np.ndarray:
     """Pure-CPU exact `Hist11`-compatible top-K row selector (`[H_kv, out_k]` int32, `-1` ragged pad)."""
     h_kv = int(scores_h_mid.shape[0])
-    out = np.full((h_kv, out_k), -1, dtype=np.int32)
-    if seq_len <= 0:
+    out = np.full((h_kv, max(0, int(out_k))), -1, dtype=np.int32)
+    if seq_len <= 0 or out_k <= 0:
         return out
     if seq_len <= out_k:
         out[:, :seq_len] = np.arange(seq_len, dtype=np.int32)[None, :]
         return out
-    eff_sinks = min(n_sinks, seq_len)
-    eff_local = min(n_local, seq_len - eff_sinks)
+    eff_sinks = min(max(0, int(n_sinks)), seq_len, out_k)
+    eff_local = min(max(0, int(n_local)), seq_len - eff_sinks, out_k - eff_sinks)
     local_start = seq_len - eff_local
     mid_len = local_start - eff_sinks
-    k_mid = min(out_k - eff_sinks - eff_local, mid_len)
+    k_mid = min(max(0, out_k - eff_sinks - eff_local), mid_len)
     if eff_sinks > 0:
         out[:, :eff_sinks] = np.arange(eff_sinks, dtype=np.int32)[None, :]
     if k_mid > 0 and mid_len > 0:
@@ -6362,23 +6581,29 @@ class SketchKVCache:
     ) -> None:
         if head_dim not in (128, 256):
             raise NotImplementedError("SketchKVCache serves Defl240-Q4-32B (D=256) and KeySketchDeflated32B (D=128).")
-        if int(batch_size) < 1:
+        b_sz = _reject_bool_scalar(batch_size, name="batch_size")
+        if b_sz < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
-        if cal_tokens is not None and int(cal_tokens) < 1:
+        if cal_tokens is not None and _reject_bool_scalar(cal_tokens, name="cal_tokens") < 1:
             raise ValueError("cal_tokens must be positive when set")
+        eff_k, eff_ns, eff_nl = _validate_k_budget(k_total, n_sinks, n_local)
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = int(head_dim)
-        self.batch_size = int(batch_size)
+        self.batch_size = b_sz
         if profile is None:
             self.profile = ROPE_QWEN35_D256 if self.head_dim == 256 else ROPE_LLAMA31_D128
         else:
             if int(profile.rope_dims) > self.head_dim:
                 raise ValueError(f"RoPE profile rope_dims={profile.rope_dims} exceeds head_dim={self.head_dim}")
             self.profile = profile
+        if self.head_dim == 256:
+            _validate_profile_defl240(self.profile)
+        else:
+            _validate_profile_defl128(self.profile)
         self.chunk_step = int(chunk_step)
-        self.n_sinks = int(n_sinks)
-        self.n_local = int(n_local)
-        self.k_total = int(k_total)
+        self.n_sinks = eff_ns
+        self.n_local = eff_nl
+        self.k_total = eff_k
         self.cal_tokens: int | None = None if cal_tokens is None else int(cal_tokens)
         self.m_bits: int = 240 if self.head_dim == 256 else 127
         self.r_base_np = make_orthogonal_projection(self.n_kv_heads, self.head_dim, self.m_bits, seed=seed)
@@ -6597,7 +6822,7 @@ class SketchKVCache:
         self._e0s_all_np[slot] = cal["e0s"]
         self._s_heads_all_np[slot] = cal["s_heads"]
         self._mu_post_all_np[slot] = k_sub.mean(axis=1).astype(np.float32)
-        self._r_eff_slot_np[slot] = cal["r_eff"]
+        self._r_eff_slot_np[slot] = cal["r_eff"] if self.batch_size == 1 else None
         self.slot_calibrated[slot] = True
         self._sync_cal_mx()
 
@@ -6618,6 +6843,14 @@ class SketchKVCache:
                 raise ValueError("Shared prefix head_dim / n_kv_heads mismatch.")
             if prefix.profile != self.profile:
                 raise ValueError("Shared prefix RoPEProfile mismatch.")
+            if bool(prefix._slot_non_contiguous[0]):
+                raise ValueError("Cannot attach a shared prefix SketchKVCache with non-contiguous positions.")
+            if prefix._shared_prefix_len > 0 and (
+                int(prefix._suffix_lengths_np[0]) > 0 or int(prefix._slot_n_staged[0]) > 0
+            ):
+                raise ValueError(
+                    "Cannot attach a SketchKVCache that has both a shared prefix and a non-empty suffix."
+                )
             if not prefix.calibrated and prefix._n_staged > 0:
                 prefix._flush_staging_slot_mx(0)
             l_pre = prefix.offset
@@ -6625,17 +6858,33 @@ class SketchKVCache:
                 self.detach_shared_prefix()
                 return
             self._shared_prefix_len = l_pre
-            if prefix._shared_prefix_k_centered is not None and int(prefix._suffix_lengths_np[0]) == 0:
-                self._shared_prefix_k_centered = prefix._shared_prefix_k_centered
-                self._shared_prefix_mu_post_np = (
-                    prefix._shared_prefix_mu_post_np.copy()
-                    if prefix._shared_prefix_mu_post_np is not None
-                    else None
-                )
-                self._shared_prefix_mu_post_mx = prefix._shared_prefix_mu_post_mx
-                self._shared_prefix_u64 = None
-                self._shared_prefix_cal = None
-                return
+            if int(prefix._suffix_lengths_np[0]) == 0 and prefix._shared_prefix_len > 0:
+                if prefix._shared_prefix_k_centered is not None:
+                    self._shared_prefix_k_centered = prefix._shared_prefix_k_centered
+                    self._shared_prefix_mu_post_np = (
+                        prefix._shared_prefix_mu_post_np.copy()
+                        if prefix._shared_prefix_mu_post_np is not None
+                        else None
+                    )
+                    self._shared_prefix_mu_post_mx = prefix._shared_prefix_mu_post_mx
+                    self._shared_prefix_u64 = None
+                    self._shared_prefix_cal = None
+                    return
+                if prefix._shared_prefix_u64 is not None and prefix._shared_prefix_cal is not None:
+                    self._shared_prefix_k_centered = None
+                    self._shared_prefix_u64 = prefix._shared_prefix_u64
+                    self._shared_prefix_mu_post_np = (
+                        prefix._shared_prefix_mu_post_np.copy()
+                        if prefix._shared_prefix_mu_post_np is not None
+                        else None
+                    )
+                    self._shared_prefix_mu_post_mx = prefix._shared_prefix_mu_post_mx
+                    self._shared_prefix_cal = {
+                        k: (v.copy() if isinstance(v, np.ndarray) else v)
+                        for k, v in prefix._shared_prefix_cal.items()
+                    }
+                    return
+                raise ValueError("Shared prefix SketchKVCache has shared_prefix_len > 0 without backing keys.")
             assert prefix._keys_u64 is not None and prefix._c_pre_all_mx is not None
             assert prefix._mus_all_mx is not None and prefix._e0s_all_mx is not None and prefix._s_heads_all_mx is not None
             self._shared_prefix_k_centered = None
@@ -6682,6 +6931,7 @@ class SketchKVCache:
         if store_fp16_keys:
             pre_dt = k_3d.dtype if k_3d.dtype in (mx.float16, mx.bfloat16) else mx.float16
             k_cent = mx.contiguous((k_3d.astype(mx.float32) - mu_post_mx[:, None, :]).astype(pre_dt))  # guard: allow-fp32
+            mx.eval(k_cent)  # guard: allow-eval (release caller prefix tensor graph immediately)
             self._shared_prefix_k_centered = k_cent
             self._shared_prefix_u64 = None
             self._shared_prefix_cal = None
@@ -6707,10 +6957,19 @@ class SketchKVCache:
             if q_mx is not None and q_mx.ndim == 4:
                 q_mx = q_mx[0]
             pre_cache.append_prefill_mx(k_3d, q_prefill_mx=q_mx)
+            if pre_cache._keys_u64 is not None:
+                mx.eval(pre_cache._keys_u64)  # guard: allow-eval (release prefix BF16 graph immediately)
             self._shared_prefix_len = 0
             self.attach_shared_prefix(pre_cache)
 
-    def detach_shared_prefix(self) -> None:
+    def detach_shared_prefix(self, *, reset_slots: bool = False) -> None:
+        if not reset_slots and (np.any(self._suffix_lengths_np > 0) or np.any(self._slot_n_staged > 0)):
+            raise ValueError(
+                "detach_shared_prefix requires empty per-slot suffixes (or pass reset_slots=True)."
+            )
+        if reset_slots:
+            for s in range(self.batch_size):
+                self.reset_slot(s)
         self._shared_prefix_len = 0
         self._shared_prefix_k_centered = None
         self._shared_prefix_mu_post_np = None
@@ -6734,7 +6993,8 @@ class SketchKVCache:
             r_eff = np.empty((self.n_kv_heads, self.m_bits, self.head_dim), dtype=np.float32)
             for h in range(self.n_kv_heads):
                 r_eff[h] = (self.r_base_np[h] @ make_householder_basis(self._e0s_all_np[slot, h])).astype(np.float32)
-            self._r_eff_slot_np[slot] = r_eff
+            if self.batch_size == 1:
+                self._r_eff_slot_np[slot] = r_eff
         if self.head_dim == 256:
             return encode_keys_defl240_32b_np(
                 k_res, self._mus_all_np[slot], self._e0s_all_np[slot], r_eff, self._s_heads_all_np[slot]
@@ -6752,7 +7012,7 @@ class SketchKVCache:
         slot: int = 0,
     ) -> None:
         """Calibrate causally from prefill `[H_kv, T, D]` and encode all prefill keys."""
-        s = int(slot)
+        s = _validate_slot(slot, self.batch_size)
         t_len = int(k_post_np.shape[1])
         global_start = self._shared_prefix_len + int(self._suffix_lengths_np[s])
         pos = np.arange(global_start, global_start + t_len, dtype=np.uint32)
@@ -6769,7 +7029,7 @@ class SketchKVCache:
         positions: np.ndarray | None = None,
         slot: int = 0,
     ) -> None:
-        s = int(slot)
+        s = _validate_slot(slot, self.batch_size)
         if not self.slot_calibrated[s]:
             raise RuntimeError("SketchKVCache must be calibrated via append_prefill before append_decode.")
         t_len = int(k_post_np.shape[1])
@@ -6807,7 +7067,7 @@ class SketchKVCache:
         slot: int = 0,
     ) -> None:
         """Encode and append `[H_kv, T, D]` post-RoPE keys on Metal GPU with zero CPU sync."""
-        s = int(slot)
+        s = _validate_slot(slot, self.batch_size)
         if not self.slot_calibrated[s]:
             raise RuntimeError("SketchKVCache must be calibrated via append_prefill before append_decode_mx.")
         t_len = int(k_post_mx.shape[1])
@@ -6912,15 +7172,17 @@ class SketchKVCache:
         positions: np.ndarray | None = None,
     ) -> None:
         """Append `[H_kv, T, D]` post-RoPE keys to physical slot `slot` with deferred per-slot calibration."""
-        s = int(slot)
-        if s < 0 or s >= self.batch_size:
-            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        s = _validate_slot(slot, self.batch_size)
         t_len = int(k_post_3d.shape[1])
         if t_len == 0:
             return
         if self.slot_calibrated[s]:
             self.append_decode_mx(k_post_3d, positions=positions, slot=s)
             return
+        if positions is not None:
+            raise ValueError(
+                "Custom positions cannot be supplied to append_slot_mx before the slot is calibrated."
+            )
         if self.cal_tokens is None:
             global_start = self._shared_prefix_len + int(self._suffix_lengths_np[s])
             self._calibrate_from_mx(k_post_3d, q_cal_mx=q_prefill_3d, pos_start=global_start, slot=s)
@@ -6947,22 +7209,14 @@ class SketchKVCache:
         b_act, h_kv, t_len, d = map(int, k_post_4d.shape)
         if h_kv != self.n_kv_heads or d != self.head_dim:
             raise ValueError(f"Expected (*, {self.n_kv_heads}, T, {self.head_dim}), got {tuple(k_post_4d.shape)}")
+        slots = _validate_slot_idx(slot_idx, b_act, self.batch_size, allow_duplicates=False, name="slot_idx")
+        v_lens = (
+            [t_len] * b_act
+            if valid_lens is None
+            else _validate_int_seq_nonneg(valid_lens, b_act, name="valid_lens", max_val=t_len)
+        )
         if b_act == 0 or t_len == 0:
             return
-        if slot_idx is None:
-            slots = list(range(b_act))
-        elif isinstance(slot_idx, mx.array):
-            mx.eval(slot_idx)  # guard: allow-eval (caller-supplied dynamic slot_idx)
-            slots = [int(x) for x in np.asarray(slot_idx).reshape(-1).tolist()]
-        else:
-            slots = [int(x) for x in slot_idx]
-        if len(slots) != b_act:
-            raise ValueError(f"slot_idx length {len(slots)} != batch size {b_act}")
-        for s in slots:
-            if s < 0 or s >= self.batch_size:
-                raise IndexError(f"slot_idx entry {s} out of bounds for batch_size={self.batch_size}")
-
-        v_lens = [t_len] * b_act if valid_lens is None else [min(t_len, max(0, int(v))) for v in valid_lens]
         all_cal = all(bool(self.slot_calibrated[s]) for bi, s in enumerate(slots) if v_lens[bi] > 0)
         is_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
 
@@ -7020,20 +7274,30 @@ class SketchKVCache:
                     self._keys_u64[:, :, off0 : off0 + t_len, :] = packed
                 else:
                     # MLX GPU scatter does not support uint64; zero-copy view as uint32 [B, H_kv, cap, 8].
-                    keys_u32 = self._keys_u64.view(mx.uint32)
+                    orig_u64 = self._keys_u64
+                    keys_u32 = orig_u64.view(mx.uint32)
                     self._keys_u64 = None
-                    keys_u32[mx.array(slots, dtype=mx.int32), :, off0 : off0 + t_len, :] = packed.view(mx.uint32)
-                    self._keys_u64 = keys_u32.view(mx.uint64)
+                    try:
+                        keys_u32[mx.array(slots, dtype=mx.int32), :, off0 : off0 + t_len, :] = packed.view(mx.uint32)
+                        self._keys_u64 = keys_u32.view(mx.uint64)
+                    except Exception:
+                        self._keys_u64 = orig_u64
+                        raise
                 for bi, s in enumerate(slots):
                     self._positions_np[s, off0 : off0 + t_len] = pos_2d_np[bi]
             elif t_len == 1:
                 s_i32 = mx.array(slots, dtype=mx.int32)[:, None]
                 h_i32 = mx.arange(self.n_kv_heads, dtype=mx.int32)[None, :]
                 t_i32 = mx.array(cur_offs, dtype=mx.int32)[:, None]
-                keys_u32 = self._keys_u64.view(mx.uint32)
+                orig_u64 = self._keys_u64
+                keys_u32 = orig_u64.view(mx.uint32)
                 self._keys_u64 = None
-                keys_u32[s_i32, h_i32, t_i32, :] = packed.view(mx.uint32)[:, :, 0, :]
-                self._keys_u64 = keys_u32.view(mx.uint64)
+                try:
+                    keys_u32[s_i32, h_i32, t_i32, :] = packed.view(mx.uint32)[:, :, 0, :]
+                    self._keys_u64 = keys_u32.view(mx.uint64)
+                except Exception:
+                    self._keys_u64 = orig_u64
+                    raise
                 for bi, s in enumerate(slots):
                     self._positions_np[s, cur_offs[bi]] = pos_2d_np[bi, 0]
             else:
@@ -7096,7 +7360,7 @@ class SketchKVCache:
         if k_post_mx.ndim == 4:
             self.append_batch_mx(k_post_mx, q_prefill_4d=q_prefill_mx)
             return
-        s = int(slot)
+        s = _validate_slot(slot, self.batch_size)
         t_len = int(k_post_mx.shape[1])
         if t_len == 0:
             return
@@ -7107,9 +7371,7 @@ class SketchKVCache:
 
     def reset_slot(self, slot: int) -> None:
         """Clear a physical slot's suffix & calibration for fresh document reuse (preserving shared prefix & `r_base`)."""
-        s = int(slot)
-        if s < 0 or s >= self.batch_size:
-            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        s = _validate_slot(slot, self.batch_size)
         self._suffix_lengths_np[s] = 0
         self.slot_calibrated[s] = False
         self._slot_non_contiguous[s] = False
@@ -7122,11 +7384,9 @@ class SketchKVCache:
 
     def rewind_slot(self, slot: int, new_offset: int) -> None:
         """Rewind physical slot `slot` to global `new_offset` (`>= shared_prefix_len`, `<= slot_lengths[slot]`)."""
-        s = int(slot)
-        if s < 0 or s >= self.batch_size:
-            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        s = _validate_slot(slot, self.batch_size)
         cur_tot = self._shared_prefix_len + int(self._suffix_lengths_np[s])
-        target_tot = int(new_offset)
+        target_tot = _reject_bool_scalar(new_offset, name="new_offset")
         if target_tot < self._shared_prefix_len or target_tot > cur_tot:
             raise ValueError(
                 f"Invalid rewind_slot({s}, {target_tot}) for range [{self._shared_prefix_len}, {cur_tot}]"
@@ -7152,11 +7412,23 @@ class SketchKVCache:
         self.rewind_slot(slot, new_offset)
 
     def prefix_snapshot(self, *, slot: int = 0) -> dict[str, Any]:
-        s = int(slot)
+        s = _validate_slot(slot, self.batch_size)
         if not self.slot_calibrated[s] and int(self._slot_n_staged[s]) > 0:
             self._flush_staging_slot_mx(s)
-        assert self._keys_u64 is not None and self._positions_np is not None
         suf_off = int(self._suffix_lengths_np[s])
+        if self._keys_u64 is None or self._positions_np is None or suf_off == 0:
+            return {
+                "offset": 0,
+                "keys_u64": np.zeros((self.n_kv_heads, 0, 4), dtype=np.uint64),
+                "positions": np.zeros((0,), dtype=np.uint32),
+                "non_contiguous": False,
+                "c_pre": None,
+                "mus": None,
+                "e0s": None,
+                "r_eff": None,
+                "s_heads": None,
+                "mu_post": None,
+            }
         keys_slice = self._keys_u64[:, :suf_off, :] if self.batch_size == 1 else self._keys_u64[s, :, :suf_off, :]
         pos_slice = self._positions_np[:suf_off] if self.batch_size == 1 else self._positions_np[s, :suf_off]
         mx.eval(keys_slice)  # guard: allow-eval (prefix snapshot copy)
@@ -7179,19 +7451,27 @@ class SketchKVCache:
         }
 
     def prefix_restore(self, snap: dict[str, Any], *, slot: int = 0) -> None:
-        s = int(slot)
-        off = int(snap["offset"])
+        s = _validate_slot(slot, self.batch_size)
+        off = _reject_bool_scalar(snap["offset"], name="offset")
+        if off < 0:
+            raise ValueError(f"Snapshot offset must be >= 0, got {off}")
         self._slot_staging_k[s].clear()
         self._slot_staging_q[s].clear()
         self._slot_n_staged[s] = 0
+        if snap.get("c_pre") is None:
+            if off > 0:
+                raise ValueError("Cannot restore non-empty snapshot without calibration stats (c_pre is None).")
+            self.reset_slot(s)
+            return
         self._ensure_capacity(off)
         assert self._keys_u64 is not None and self._positions_np is not None
-        if self.batch_size == 1:
-            self._keys_u64[:, :off, :] = mx.array(snap["keys_u64"], dtype=mx.uint64)
-            self._positions_np[:off] = snap["positions"]
-        else:
-            self._keys_u64[s, :, :off, :] = mx.array(snap["keys_u64"], dtype=mx.uint64)
-            self._positions_np[s, :off] = snap["positions"]
+        if off > 0:
+            if self.batch_size == 1:
+                self._keys_u64[:, :off, :] = mx.array(snap["keys_u64"], dtype=mx.uint64)
+                self._positions_np[:off] = snap["positions"]
+            else:
+                self._keys_u64[s, :, :off, :] = mx.array(snap["keys_u64"], dtype=mx.uint64)
+                self._positions_np[s, :off] = snap["positions"]
         self._suffix_lengths_np[s] = off
         self._slot_non_contiguous[s] = bool(snap["non_contiguous"])
         if s == 0:
@@ -7200,7 +7480,9 @@ class SketchKVCache:
         self._mus_all_np[s] = snap["mus"].copy()
         self._e0s_all_np[s] = snap["e0s"].copy()
         self._s_heads_all_np[s] = snap["s_heads"].copy()
-        self._r_eff_slot_np[s] = snap["r_eff"].copy() if snap.get("r_eff") is not None else None
+        self._r_eff_slot_np[s] = (
+            snap["r_eff"].copy() if (self.batch_size == 1 and snap.get("r_eff") is not None) else None
+        )
         if snap.get("mu_post") is not None:
             self._mu_post_all_np[s] = snap["mu_post"].copy()
         else:
@@ -7443,18 +7725,24 @@ class SketchKVCache:
         slot_lengths: mx.array | Sequence[int] | np.ndarray | None = None,
     ) -> mx.array:
         """Select top-K KV indices (`[H_kv, out_k]` for 2D `q`, or `[B_act, H_kv, out_k]` for 3D `q`, `-1` padded)."""
+        eff_k = self.k_total if k_total is None else _reject_bool_scalar(k_total, name="k_total")
+        if eff_k <= 0 or eff_k < self.n_sinks + self.n_local:
+            raise ValueError(
+                f"k_total ({eff_k}) must be > 0 and >= n_sinks + n_local ({self.n_sinks} + {self.n_local})"
+            )
         # Zero-overhead B==1 single-zone D=256 fast path (before any list/numpy/slice allocations)
         if (
             self.batch_size == 1
             and self._shared_prefix_len == 0
             and slot_idx is None
             and slot_lengths is None
+            and (q.ndim == 2 or int(q.shape[0]) == 1)
             and self.head_dim == 256
             and self.slot_calibrated[0]
+            and mx.metal.is_available()
             and mx.default_device().type == mx.DeviceType.gpu
         ):
             seq_l0 = int(self._suffix_lengths_np[0])
-            eff_k = self.k_total if k_total is None else int(k_total)
             if (
                 seq_l0 > eff_k
                 and self._keys_u64 is not None
@@ -7489,26 +7777,19 @@ class SketchKVCache:
         squeeze_b = q.ndim == 2
         q_3d = q[None, ...] if squeeze_b else q
         b_act = int(q_3d.shape[0])
-        eff_k = self.k_total if k_total is None else int(k_total)
-
-        if slot_idx is None:
-            slots = list(range(b_act))
-        elif isinstance(slot_idx, mx.array):
-            mx.eval(slot_idx)  # guard: allow-eval
-            slots = [int(x) for x in np.asarray(slot_idx).reshape(-1).tolist()]
-        else:
-            slots = [int(x) for x in slot_idx]
-        if len(slots) != b_act:
-            raise ValueError(f"slot_idx length {len(slots)} != query batch size {b_act}")
+        slots = _validate_slot_idx(slot_idx, b_act, self.batch_size, allow_duplicates=True, name="slot_idx")
 
         if slot_lengths is None:
-            lens_np = np.array([self._shared_prefix_len + int(self._suffix_lengths_np[s]) for s in slots], dtype=np.int32)
+            lens_list = [self._shared_prefix_len + int(self._suffix_lengths_np[s]) for s in slots]
         else:
-            if isinstance(slot_lengths, mx.array):
-                mx.eval(slot_lengths)  # guard: allow-eval
-                lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
-            else:
-                lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+            lens_list = _validate_int_seq_nonneg(slot_lengths, b_act, name="slot_lengths")
+            for bi, (s, lb) in enumerate(zip(slots, lens_list)):
+                max_slot_l = self._shared_prefix_len + max(self.capacity, int(self._suffix_lengths_np[s]))
+                if lb > max_slot_l:
+                    raise ValueError(
+                        f"slot_lengths[{bi}]={lb} exceeds slot {s} capacity ({max_slot_l})"
+                    )
+        lens_np = np.array(lens_list, dtype=np.int32)
 
         max_l = int(np.max(lens_np)) if b_act > 0 else 0
         if b_act == 0 or max_l == 0:
@@ -7516,9 +7797,14 @@ class SketchKVCache:
             return empty[0] if squeeze_b else empty
         out_k = min(eff_k, max_l)
 
-        # Flush staging only for active slots that require Stage-1 middle scoring (L_b > out_k)
+        # Flush staging only when suffix tokens actually enter the middle Stage-1 scored region
         for bi, s in enumerate(slots):
-            if int(lens_np[bi]) > out_k and not self.slot_calibrated[s] and int(self._slot_n_staged[s]) > 0:
+            if (
+                int(lens_np[bi]) > out_k
+                and (int(lens_np[bi]) - self.n_local) > self._shared_prefix_len
+                and not self.slot_calibrated[s]
+                and int(self._slot_n_staged[s]) > 0
+            ):
                 self._flush_staging_slot_mx(s)
 
         if max_l <= eff_k:
@@ -7571,7 +7857,9 @@ class SketchKVCache:
 
         keys_4d = self.keys_u64_4d
         if keys_4d is None:
-            keys_4d = mx.zeros((self.batch_size, self.n_kv_heads, 1, 4), dtype=mx.uint64)
+            keys_4d = mx.zeros(
+                (self.batch_size, self.n_kv_heads, max(1, max_l - self._shared_prefix_len), 4), dtype=mx.uint64
+            )
         if self._c_pre_all_mx is None:
             self._sync_cal_mx()
         assert (
@@ -8164,10 +8452,14 @@ def hist11_exact_shortlist_defl496_notrig(
     keys_per_thread: int = 2,
 ) -> mx.array:
     """Zero-trig `D=512` `Defl496-Q4-64B` `Hist11Exact` shortlist (`[H_kv, k_total]` `int32`; `fs-ivu0`)."""
+    eff_k, _, _ = _validate_k_budget(k_total, n_sinks, n_local)
+    seq_l = _reject_bool_scalar(seq_len, name="seq_len")
+    if seq_l < 0 or seq_l > int(keys_u32.shape[1]):
+        raise ValueError(f"seq_len={seq_l} out of bounds for keys_u32 capacity {int(keys_u32.shape[1])}")
     h_q = int(q_2d.shape[0])
     h_kv = int(keys_u32.shape[0])
     gqa = h_q // h_kv
-    if seq_len <= k_total:
+    if seq_l <= eff_k:
         return mx.broadcast_to(mx.arange(seq_len, dtype=mx.int32)[None, :], (h_kv, seq_len))
 
     local_start = seq_len - n_local
@@ -9145,8 +9437,9 @@ def _build_defl496_notrig_hist11_stage1_batched_kernel(
     const uint kv_h = bh % H_KV;
     const uint slot = uint(slot_ids[bi]);
     const uint start_idx = uint(start_idxs[bi]);
-    const uint valid_len = uint(valid_lens[bi]);
     const uint max_out = uint(cfg[0]);
+    const uint max_cap = (size_t(start_idx) < L_CAP) ? uint(min(L_CAP - size_t(start_idx), size_t(0xFFFFFFFFu))) : 0u;
+    const uint valid_len = min(uint(valid_lens[bi]), min(max_out, max_cap));
     const uint tg_t0 = threadgroup_position_in_grid.x * (256u * KPT);
     if (tg_t0 >= valid_len) return;
 
@@ -9256,30 +9549,42 @@ def hist11_exact_shortlist_defl496_notrig_batched(
     shared_prefix_cal: dict[str, Any] | None = None,
 ) -> mx.array:
     """Batched 4D zero-trig `D=512` `Defl496-Q4-64B` `Hist11Exact` shortlist (`[B_act, H_kv, out_k]` int32)."""
+    eff_k, eff_ns, eff_nl = _validate_k_budget(k_total, n_sinks, n_local)
     b_act, h_q = int(q_3d.shape[0]), int(q_3d.shape[1])
-    h_kv = int(keys_u32_4d.shape[1])
+    b_slots, h_kv, l_cap = int(keys_u32_4d.shape[0]), int(keys_u32_4d.shape[1]), int(keys_u32_4d.shape[2])
     gqa = h_q // h_kv
-    lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+    l_pre = _reject_bool_scalar(shared_prefix_len, name="shared_prefix_len")
+    if l_pre < 0:
+        raise ValueError(f"shared_prefix_len must be >= 0, got {l_pre}")
+    lens_list = _validate_int_seq_nonneg(slot_lengths, b_act, name="slot_lengths", max_val=l_pre + l_cap)
+    slots = _validate_slot_idx(slot_ids, b_act, b_slots, allow_duplicates=True, name="slot_ids")
+    lens_np = np.array(lens_list, dtype=np.int32)
     max_l = int(np.max(lens_np)) if b_act > 0 else 0
     if b_act == 0 or max_l == 0:
         return mx.zeros((b_act, h_kv, 0), dtype=mx.int32)
 
-    out_k = min(int(k_total), max_l)
-    if max_l <= int(k_total):
+    out_k = min(eff_k, max_l)
+    if max_l <= eff_k:
         idx = mx.arange(out_k, dtype=mx.int32)[None, None, :]
         lens_mx = mx.array(lens_np, dtype=mx.int32)[:, None, None]
         return mx.broadcast_to(mx.where(idx < lens_mx, idx, mx.array(-1, dtype=mx.int32)), (b_act, h_kv, out_k))
 
-    slots_np = np.arange(b_act, dtype=np.uint32) if slot_ids is None else np.asarray(slot_ids, dtype=np.uint32).reshape(b_act)
-    slots_u32 = mx.array(slots_np, dtype=mx.uint32)
+    slots_u32 = mx.array(slots, dtype=mx.uint32)
     lens_u32 = mx.array(lens_np.astype(np.uint32), dtype=mx.uint32)
 
-    l_pre = int(shared_prefix_len)
-    pre_mid = max(0, l_pre - int(n_sinks)) if l_pre > 0 else 0
-    mid_lens_np = np.where(lens_np > out_k, np.maximum(0, lens_np - int(n_sinks) - int(n_local)), 0).astype(np.uint32)
+    pre_mid = max(0, l_pre - eff_ns) if l_pre > 0 else 0
+    mid_lens_np = np.where(lens_np > out_k, np.maximum(0, lens_np - eff_ns - eff_nl), 0).astype(np.uint32)
     max_mid_len = int(np.max(mid_lens_np))
 
     has_two_zone = pre_mid > 0 and (shared_prefix_k_centered is not None or shared_prefix_u32 is not None)
+    if has_two_zone:
+        pre_cap = (
+            int(shared_prefix_k_centered.shape[1])
+            if shared_prefix_k_centered is not None
+            else int(shared_prefix_u32.shape[2])  # type: ignore[union-attr]
+        )
+        if l_pre > pre_cap:
+            raise ValueError(f"shared_prefix_len ({l_pre}) exceeds shared prefix buffer capacity ({pre_cap})")
     ref_mu = shared_prefix_mu_post if has_two_zone else None
 
     if has_two_zone:
@@ -9396,6 +9701,7 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(
             }
         } else {
             const uint suf_t = tok_u - uint(L_PRE);
+            if (suf_t >= uint(L_CAP)) continue;
             const size_t th_idx = slot_tok_base + size_t(suf_t) * H_KV + size_t(kv_h);
             ksc = float(K_s[th_idx]);
             vsc = float(V_s[th_idx]);
@@ -9415,7 +9721,9 @@ def _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(
     else:
         pre_decl = ""
         loop_load = """
-        const size_t th_idx = slot_tok_base + size_t(tok_i) * H_KV + size_t(kv_h);
+        const uint suf_t = uint(tok_i);
+        if (suf_t >= uint(L_CAP)) continue;
+        const size_t th_idx = slot_tok_base + size_t(suf_t) * H_KV + size_t(kv_h);
         const float ksc = float(K_s[th_idx]);
         const float vsc = float(V_s[th_idx]);
         const size_t vec_off = th_idx * 512u + d0;
@@ -9550,16 +9858,17 @@ def sparse_gather_sdpa_4d_d512_kvi8_th_batched_metal(
     v_prefix_bf16: mx.array | None = None,
 ) -> mx.array:
     """Batched 4D (`B_act >= 1`) symmetric `kv_i8` `TH` `D=512` FlashDecoding (`[B_act, H_q, 512]` bf16)."""
+    if (k_prefix_bf16 is None) != (v_prefix_bf16 is None):
+        raise ValueError("k_prefix_bf16 and v_prefix_bf16 must either both be provided or both be None.")
     b_act, h_q = int(q_bf16.shape[0]), int(q_bf16.shape[1])
-    h_kv = int(k_i8_4d.shape[2])
+    b_slots, h_kv = int(k_i8_4d.shape[0]), int(k_i8_4d.shape[2])
+    slots = _validate_slot_idx(slot_ids, b_act, b_slots, allow_duplicates=True, name="slot_ids")
+    if b_act == 0 or int(survivors_i32.shape[-1]) == 0:
+        return mx.zeros((b_act, h_q, HEAD_DIM_512), dtype=q_bf16.dtype)
     gqa = h_q // h_kv
     has_pre = k_prefix_bf16 is not None and v_prefix_bf16 is not None
     kern = _build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(gqa, float(scale), num_splits, n_sg, has_pre)
-    s_u32 = (
-        mx.arange(b_act, dtype=mx.uint32)
-        if slot_ids is None
-        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
-    )
+    s_u32 = mx.array(slots, dtype=mx.uint32)
     inputs: list[mx.array] = [
         mx.contiguous(q_bf16),
         k_i8_4d, k_s_3d, v_i8_4d, v_s_3d,
@@ -9640,12 +9949,14 @@ def _build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(
             }}
         }} else {{
             const uint suf_t = tok_u - uint(L_PRE);
+            if (suf_t >= uint(L_CAP)) continue;
 {load_suf}
         }}
         """
     else:
         load_v_code = f"""
         const uint suf_t = uint(tok_i);
+        if (suf_t >= uint(L_CAP)) continue;
         float4 vv[4];
         float vsc = 1.0f;
 {load_suf}
@@ -9803,18 +10114,17 @@ def sparse_gather_sdpa_4d_d512_v_only_batched_metal(
 ) -> mx.array:
     """Batched 4D `D=512` single-buffer `k_eq_v` V-only sparse-gather FlashDecoding (`[B_act, H_q, 512]` bf16)."""
     b_act, h_q = int(q_bf16.shape[0]), int(q_bf16.shape[1])
-    h_kv = int(v_4d.shape[2])
+    b_slots, h_kv = int(v_4d.shape[0]), int(v_4d.shape[2])
+    slots = _validate_slot_idx(slot_ids, b_act, b_slots, allow_duplicates=True, name="slot_ids")
+    if b_act == 0 or int(survivors_i32.shape[-1]) == 0:
+        return mx.zeros((b_act, h_q, HEAD_DIM_512), dtype=q_bf16.dtype)
     gqa = h_q // h_kv
     kv_i8 = v_s_3d is not None
     has_pre = v_prefix_bf16 is not None
     kern = _build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(
         gqa, float(scale), int(rotary_dims), kv_i8, num_splits, n_sg, has_pre
     )
-    s_u32 = (
-        mx.arange(b_act, dtype=mx.uint32)
-        if slot_ids is None
-        else mx.contiguous(mx.array(slot_ids, dtype=mx.uint32))
-    )
+    s_u32 = mx.array(slots, dtype=mx.uint32)
     inputs: list[mx.array] = [mx.contiguous(q_bf16), v_4d]
     if kv_i8:
         assert v_s_3d is not None
@@ -9865,19 +10175,21 @@ class SketchKVCacheD512:
         seed: int = 20261207,
         batch_size: int = 1,
     ) -> None:
-        if int(k_total) < 512:
+        eff_k, eff_ns, eff_nl = _validate_k_budget(k_total, n_sinks, n_local)
+        if eff_k < 512:
             raise ValueError(f"SketchKVCacheD512 requires k_total >= 512 for D=512 recall; got {k_total}")
-        if int(batch_size) < 1:
+        b_sz = _reject_bool_scalar(batch_size, name="batch_size")
+        if b_sz < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
-        if cal_tokens is not None and int(cal_tokens) < 1:
+        if cal_tokens is not None and _reject_bool_scalar(cal_tokens, name="cal_tokens") < 1:
             raise ValueError("cal_tokens must be positive when set")
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = HEAD_DIM_512
-        self.batch_size = int(batch_size)
+        self.batch_size = b_sz
         self.chunk_step = int(chunk_step)
-        self.n_sinks = int(n_sinks)
-        self.n_local = int(n_local)
-        self.k_total = int(k_total)
+        self.n_sinks = eff_ns
+        self.n_local = eff_nl
+        self.k_total = eff_k
         self.axis_mode = axis_mode
         self.q_bits = int(q_bits)
         self.cal_tokens: int | None = None if cal_tokens is None else int(cal_tokens)
@@ -10009,11 +10321,15 @@ class SketchKVCacheD512:
         self.capacity = new_cap
 
     def _set_calibration(self, cal: dict[str, np.ndarray], *, slot: int = 0) -> None:
-        s = int(slot)
+        s = _validate_slot(slot, self.batch_size)
         self._mus_all_np[s] = cal["mus"].astype(np.float32, copy=True)
         self._e0s_all_np[s] = cal["e0s"].astype(np.float32, copy=True)
         self._s_heads_all_np[s] = cal["s_heads"].astype(np.float32, copy=True)
-        self._r_eff_slot_np[s] = cal["r_eff"].astype(np.float32, copy=True) if cal.get("r_eff") is not None else None
+        self._r_eff_slot_np[s] = (
+            cal["r_eff"].astype(np.float32, copy=True)
+            if (self.batch_size == 1 and cal.get("r_eff") is not None)
+            else None
+        )
         self.slot_calibrated[s] = True
         self._sync_cal_mx()
 
@@ -10031,6 +10347,12 @@ class SketchKVCacheD512:
                 raise ValueError(f"Shared prefix SketchKVCacheD512 must have batch_size == 1, got {prefix.batch_size}")
             if prefix.n_kv_heads != self.n_kv_heads:
                 raise ValueError("Shared prefix n_kv_heads mismatch.")
+            if prefix._shared_prefix_len > 0 and (
+                int(prefix._suffix_lengths_np[0]) > 0 or int(prefix._slot_n_staged[0]) > 0
+            ):
+                raise ValueError(
+                    "Cannot attach a SketchKVCacheD512 that has both a shared prefix and a non-empty suffix."
+                )
             if not prefix.calibrated and prefix._n_staged > 0:
                 prefix._flush_staging_slot(0)
             l_pre = prefix.offset
@@ -10038,17 +10360,33 @@ class SketchKVCacheD512:
                 self.detach_shared_prefix()
                 return
             self._shared_prefix_len = l_pre
-            if prefix._shared_prefix_k_centered is not None and int(prefix._suffix_lengths_np[0]) == 0:
-                self._shared_prefix_k_centered = prefix._shared_prefix_k_centered
-                self._shared_prefix_mu_post_np = (
-                    prefix._shared_prefix_mu_post_np.copy()
-                    if prefix._shared_prefix_mu_post_np is not None
-                    else None
-                )
-                self._shared_prefix_mu_post_mx = prefix._shared_prefix_mu_post_mx
-                self._shared_prefix_u32 = None
-                self._shared_prefix_cal = None
-                return
+            if int(prefix._suffix_lengths_np[0]) == 0 and prefix._shared_prefix_len > 0:
+                if prefix._shared_prefix_k_centered is not None:
+                    self._shared_prefix_k_centered = prefix._shared_prefix_k_centered
+                    self._shared_prefix_mu_post_np = (
+                        prefix._shared_prefix_mu_post_np.copy()
+                        if prefix._shared_prefix_mu_post_np is not None
+                        else None
+                    )
+                    self._shared_prefix_mu_post_mx = prefix._shared_prefix_mu_post_mx
+                    self._shared_prefix_u32 = None
+                    self._shared_prefix_cal = None
+                    return
+                if prefix._shared_prefix_u32 is not None and prefix._shared_prefix_cal is not None:
+                    self._shared_prefix_k_centered = None
+                    self._shared_prefix_u32 = prefix._shared_prefix_u32
+                    self._shared_prefix_mu_post_np = (
+                        prefix._shared_prefix_mu_post_np.copy()
+                        if prefix._shared_prefix_mu_post_np is not None
+                        else None
+                    )
+                    self._shared_prefix_mu_post_mx = prefix._shared_prefix_mu_post_mx
+                    self._shared_prefix_cal = {
+                        k: (v.copy() if isinstance(v, np.ndarray) else v)
+                        for k, v in prefix._shared_prefix_cal.items()
+                    }
+                    return
+                raise ValueError("Shared prefix SketchKVCacheD512 has shared_prefix_len > 0 without backing keys.")
             assert prefix._keys_u32 is not None and prefix._mus_all_mx is not None
             assert prefix._e0s_all_mx is not None and prefix._s_heads_all_mx is not None
             self._shared_prefix_k_centered = None
@@ -10092,9 +10430,11 @@ class SketchKVCacheD512:
         self._shared_prefix_mu_post_mx = mu_post_mx
         if store_fp16_keys:
             pre_dt = k_3d.dtype if k_3d.dtype in (mx.float16, mx.bfloat16) else mx.float16
-            self._shared_prefix_k_centered = mx.contiguous(
+            k_cent = mx.contiguous(
                 (k_3d.astype(mx.float32) - mu_post_mx[:, None, :]).astype(pre_dt)  # guard: allow-fp32
             )
+            mx.eval(k_cent)  # guard: allow-eval (release caller prefix tensor graph immediately)
+            self._shared_prefix_k_centered = k_cent
             self._shared_prefix_u32 = None
             self._shared_prefix_cal = None
         else:
@@ -10112,10 +10452,19 @@ class SketchKVCacheD512:
             pre_cache.r_base_pad_f16_mx = self.r_base_pad_f16_mx
             pre_cache.append_mx(k_3d)
             pre_cache._flush_staging_slot(0)
+            if pre_cache._keys_u32 is not None:
+                mx.eval(pre_cache._keys_u32)  # guard: allow-eval (release prefix BF16 graph immediately)
             self._shared_prefix_len = 0
             self.attach_shared_prefix(pre_cache)
 
-    def detach_shared_prefix(self) -> None:
+    def detach_shared_prefix(self, *, reset_slots: bool = False) -> None:
+        if not reset_slots and (np.any(self._suffix_lengths_np > 0) or np.any(self._slot_n_staged > 0)):
+            raise ValueError(
+                "detach_shared_prefix requires empty per-slot suffixes (or pass reset_slots=True)."
+            )
+        if reset_slots:
+            for s in range(self.batch_size):
+                self.reset_slot(s)
         self._shared_prefix_len = 0
         self._shared_prefix_k_centered = None
         self._shared_prefix_mu_post_np = None
@@ -10155,7 +10504,8 @@ class SketchKVCacheD512:
                 ],
                 axis=0,
             )
-            self._r_eff_slot_np[s] = r_eff
+            if self.batch_size == 1:
+                self._r_eff_slot_np[s] = r_eff
         return mx.array(
             encode_keys_defl496_64b_np(k_np, self._mus_all_np[s], self._e0s_all_np[s], r_eff, self._s_heads_all_np[s]),
             dtype=mx.uint32,
@@ -10192,9 +10542,7 @@ class SketchKVCacheD512:
 
     def append_slot_mx(self, slot: int, k_post_h_t_512: mx.array) -> None:
         """Append post-RoPE keys `[H_kv, T, 512]` to physical slot `slot`."""
-        s = int(slot)
-        if s < 0 or s >= self.batch_size:
-            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        s = _validate_slot(slot, self.batch_size)
         t_len = int(k_post_h_t_512.shape[1])
         if t_len == 0:
             return
@@ -10227,22 +10575,14 @@ class SketchKVCacheD512:
         b_act, h_kv, t_len, d = map(int, k_post_4d.shape)
         if h_kv != self.n_kv_heads or d != HEAD_DIM_512:
             raise ValueError(f"Expected (*, {self.n_kv_heads}, T, {HEAD_DIM_512}), got {tuple(k_post_4d.shape)}")
+        slots = _validate_slot_idx(slot_idx, b_act, self.batch_size, allow_duplicates=False, name="slot_idx")
+        v_lens = (
+            [t_len] * b_act
+            if valid_lens is None
+            else _validate_int_seq_nonneg(valid_lens, b_act, name="valid_lens", max_val=t_len)
+        )
         if b_act == 0 or t_len == 0:
             return
-        if slot_idx is None:
-            slots = list(range(b_act))
-        elif isinstance(slot_idx, mx.array):
-            mx.eval(slot_idx)  # guard: allow-eval
-            slots = [int(x) for x in np.asarray(slot_idx).reshape(-1).tolist()]
-        else:
-            slots = [int(x) for x in slot_idx]
-        if len(slots) != b_act:
-            raise ValueError(f"slot_idx length {len(slots)} != batch size {b_act}")
-        for s in slots:
-            if s < 0 or s >= self.batch_size:
-                raise IndexError(f"slot_idx entry {s} out of bounds for batch_size={self.batch_size}")
-
-        v_lens = [t_len] * b_act if valid_lens is None else [min(t_len, max(0, int(v))) for v in valid_lens]
         all_cal = all(bool(self.slot_calibrated[s]) for bi, s in enumerate(slots) if v_lens[bi] > 0)
         is_gpu = mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu
 
@@ -10301,9 +10641,7 @@ class SketchKVCacheD512:
         self.append_slot_mx(0, k_post_h_t_512)
 
     def reset_slot(self, slot: int) -> None:
-        s = int(slot)
-        if s < 0 or s >= self.batch_size:
-            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        s = _validate_slot(slot, self.batch_size)
         self._suffix_lengths_np[s] = 0
         self.slot_calibrated[s] = False
         self._slot_staging_k[s].clear()
@@ -10311,11 +10649,9 @@ class SketchKVCacheD512:
         self._r_eff_slot_np[s] = None
 
     def rewind_slot(self, slot: int, new_offset: int) -> None:
-        s = int(slot)
-        if s < 0 or s >= self.batch_size:
-            raise IndexError(f"slot={s} out of bounds for batch_size={self.batch_size}")
+        s = _validate_slot(slot, self.batch_size)
         cur_tot = self._shared_prefix_len + int(self._suffix_lengths_np[s])
-        target_tot = int(new_offset)
+        target_tot = _reject_bool_scalar(new_offset, name="new_offset")
         if target_tot < self._shared_prefix_len or target_tot > cur_tot:
             raise ValueError(
                 f"Invalid rewind_slot({s}, {target_tot}) for range [{self._shared_prefix_len}, {cur_tot}]"
@@ -10335,11 +10671,19 @@ class SketchKVCacheD512:
         self.rewind_slot(slot, new_offset)
 
     def prefix_snapshot(self, *, slot: int = 0) -> dict[str, Any]:
-        s = int(slot)
+        s = _validate_slot(slot, self.batch_size)
         if not self.slot_calibrated[s] and int(self._slot_n_staged[s]) > 0:
             self._flush_staging_slot(s)
-        assert self._keys_u32 is not None
         suf_off = int(self._suffix_lengths_np[s])
+        if self._keys_u32 is None or suf_off == 0:
+            return {
+                "offset": 0,
+                "keys_u32": np.zeros((self.n_kv_heads, 0, 16), dtype=np.uint32),
+                "mus": None,
+                "e0s": None,
+                "r_eff": None,
+                "s_heads": None,
+            }
         keys_slice = self._keys_u32[:, :suf_off, :] if self.batch_size == 1 else self._keys_u32[s, :, :suf_off, :]
         mx.eval(keys_slice)  # guard: allow-eval (prefix snapshot copy)
         r_eff = self._r_eff_slot_np[s]
@@ -10361,22 +10705,30 @@ class SketchKVCacheD512:
         }
 
     def prefix_restore(self, snap: dict[str, Any], *, slot: int = 0) -> None:
-        s = int(slot)
-        off = int(snap["offset"])
+        s = _validate_slot(slot, self.batch_size)
+        off = _reject_bool_scalar(snap["offset"], name="offset")
+        if off < 0:
+            raise ValueError(f"Snapshot offset must be >= 0, got {off}")
         self._slot_staging_k[s].clear()
         self._slot_n_staged[s] = 0
+        if snap.get("mus") is None:
+            if off > 0:
+                raise ValueError("Cannot restore non-empty D=512 snapshot without calibration stats (mus is None).")
+            self.reset_slot(s)
+            return
         self._ensure_capacity(off)
         assert self._keys_u32 is not None
-        if self.batch_size == 1:
-            self._keys_u32[:, :off, :] = mx.array(snap["keys_u32"], dtype=mx.uint32)
-        else:
-            self._keys_u32[s, :, :off, :] = mx.array(snap["keys_u32"], dtype=mx.uint32)
+        if off > 0:
+            if self.batch_size == 1:
+                self._keys_u32[:, :off, :] = mx.array(snap["keys_u32"], dtype=mx.uint32)
+            else:
+                self._keys_u32[s, :, :off, :] = mx.array(snap["keys_u32"], dtype=mx.uint32)
         self._suffix_lengths_np[s] = off
         self._set_calibration(
             {
                 "mus": snap["mus"],
                 "e0s": snap["e0s"],
-                "r_eff": snap["r_eff"],
+                "r_eff": snap.get("r_eff"),
                 "s_heads": snap["s_heads"],
             },
             slot=s,
@@ -10550,17 +10902,23 @@ class SketchKVCacheD512:
         slot_lengths: mx.array | Sequence[int] | np.ndarray | None = None,
     ) -> mx.array:
         """Select top-K D=512 KV indices (`[H_kv, out_k]` for 2D `q`, or `[B_act, H_kv, out_k]` for 3D `q`)."""
+        eff_k = self.k_total if k_total is None else _reject_bool_scalar(k_total, name="k_total")
+        if eff_k <= 0 or eff_k < self.n_sinks + self.n_local:
+            raise ValueError(
+                f"k_total ({eff_k}) must be > 0 and >= n_sinks + n_local ({self.n_sinks} + {self.n_local})"
+            )
         # Zero-overhead B==1 single-zone D=512 fast path (before any list/numpy/slice allocations)
         if (
             self.batch_size == 1
             and self._shared_prefix_len == 0
             and slot_idx is None
             and slot_lengths is None
+            and (q.ndim == 2 or int(q.shape[0]) == 1)
             and self.slot_calibrated[0]
+            and mx.metal.is_available()
             and mx.default_device().type == mx.DeviceType.gpu
         ):
             seq_l0 = int(self._suffix_lengths_np[0])
-            eff_k = self.k_total if k_total is None else int(k_total)
             if (
                 seq_l0 > eff_k
                 and self._keys_u32 is not None
@@ -10586,26 +10944,19 @@ class SketchKVCacheD512:
         squeeze_b = q.ndim == 2
         q_3d = q[None, ...] if squeeze_b else q
         b_act = int(q_3d.shape[0])
-        eff_k = self.k_total if k_total is None else int(k_total)
-
-        if slot_idx is None:
-            slots = list(range(b_act))
-        elif isinstance(slot_idx, mx.array):
-            mx.eval(slot_idx)  # guard: allow-eval
-            slots = [int(x) for x in np.asarray(slot_idx).reshape(-1).tolist()]
-        else:
-            slots = [int(x) for x in slot_idx]
-        if len(slots) != b_act:
-            raise ValueError(f"slot_idx length {len(slots)} != query batch size {b_act}")
+        slots = _validate_slot_idx(slot_idx, b_act, self.batch_size, allow_duplicates=True, name="slot_idx")
 
         if slot_lengths is None:
-            lens_np = np.array([self._shared_prefix_len + int(self._suffix_lengths_np[s]) for s in slots], dtype=np.int32)
+            lens_list = [self._shared_prefix_len + int(self._suffix_lengths_np[s]) for s in slots]
         else:
-            if isinstance(slot_lengths, mx.array):
-                mx.eval(slot_lengths)  # guard: allow-eval
-                lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
-            else:
-                lens_np = np.asarray(slot_lengths, dtype=np.int32).reshape(b_act)
+            lens_list = _validate_int_seq_nonneg(slot_lengths, b_act, name="slot_lengths")
+            for bi, (s, lb) in enumerate(zip(slots, lens_list)):
+                max_slot_l = self._shared_prefix_len + max(self.capacity, int(self._suffix_lengths_np[s]))
+                if lb > max_slot_l:
+                    raise ValueError(
+                        f"slot_lengths[{bi}]={lb} exceeds slot {s} capacity ({max_slot_l})"
+                    )
+        lens_np = np.array(lens_list, dtype=np.int32)
 
         max_l = int(np.max(lens_np)) if b_act > 0 else 0
         if b_act == 0 or max_l == 0:
@@ -10613,8 +10964,14 @@ class SketchKVCacheD512:
             return empty[0] if squeeze_b else empty
         out_k = min(eff_k, max_l)
 
+        # Flush staging only when suffix tokens actually enter the middle Stage-1 scored region
         for bi, s in enumerate(slots):
-            if int(lens_np[bi]) > out_k and not self.slot_calibrated[s] and int(self._slot_n_staged[s]) > 0:
+            if (
+                int(lens_np[bi]) > out_k
+                and (int(lens_np[bi]) - self.n_local) > self._shared_prefix_len
+                and not self.slot_calibrated[s]
+                and int(self._slot_n_staged[s]) > 0
+            ):
                 self._flush_staging_slot(s)
 
         if max_l <= eff_k:
@@ -10656,7 +11013,9 @@ class SketchKVCacheD512:
 
         keys_4d = self.keys_u32_4d
         if keys_4d is None:
-            keys_4d = mx.zeros((self.batch_size, self.n_kv_heads, 1, 16), dtype=mx.uint32)
+            keys_4d = mx.zeros(
+                (self.batch_size, self.n_kv_heads, max(1, max_l - self._shared_prefix_len), 16), dtype=mx.uint32
+            )
         if self._mus_all_mx is None:
             self._sync_cal_mx()
         assert self._mus_all_mx is not None and self._e0s_all_mx is not None and self._s_heads_all_mx is not None
