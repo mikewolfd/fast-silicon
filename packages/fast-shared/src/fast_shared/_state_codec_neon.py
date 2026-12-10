@@ -88,6 +88,7 @@ _STATE_CODEC_CPP_SOURCE: str = r"""// Standalone RHT-128 + StateTier Resting GDN
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -271,10 +272,10 @@ static inline void compute_chunk_bounds(
 }
 
 static inline int choose_task_count(int64_t n_items, int n_threads, int64_t min_items_per_task) {
-    if (n_items <= 0 || n_threads <= 1) {
+    if (n_items <= 0 || n_threads <= 1 || min_items_per_task <= 0) {
         return 1;
     }
-    int64_t max_tasks = (n_items + min_items_per_task - 1) / min_items_per_task;
+    int64_t max_tasks = (n_items - 1) / min_items_per_task + 1;
     if (max_tasks > 64) {
         max_tasks = 64;
     }
@@ -414,7 +415,7 @@ int state_codec_rht128_encode(
         return -1;
     }
 
-    const bool want_snr = (out_sig_energy != nullptr && out_err_energy != nullptr);
+    const bool want_snr = (out_sig_energy != nullptr || out_err_energy != nullptr);
     const int n_tasks = choose_task_count(n_rows, n_threads, 32);
     std::vector<double> sig_acc(static_cast<size_t>(n_tasks), 0.0);
     std::vector<double> err_acc(static_cast<size_t>(n_tasks), 0.0);
@@ -434,6 +435,7 @@ int state_codec_rht128_encode(
 #if STATE_CODEC_USE_ARM64_NEON
         const float32x4_t v_inv_sqrt128 = vdupq_n_f32(kInvSqrt128);
         const uint32x4_t v_exp_mask = vdupq_n_u32(0x7F800000u);
+        const uint32x4_t v_abs_mask = vdupq_n_u32(0x7FFFFFFFu);
         const int8x16_t v_min_q8 = vdupq_n_s8(-127);
         double local_sig = 0.0;
         double local_err = 0.0;
@@ -456,8 +458,9 @@ int state_codec_rht128_encode(
             uint16_t* s_out = dst_sc_f16 + r * 4;
 
 #if STATE_CODEC_USE_ARM64_NEON
-            // Pass 1: Fused load + non-finite check + sign flip + FWHT stages h=1,2,4,8,16 in registers.
+            // Pass 1: Fused load + non-finite & nonzero check + sign flip + FWHT stages h=1,2,4,8,16 in registers.
             uint32x4_t row_nf = vdupq_n_u32(0u);
+            uint32x4_t row_nz = vdupq_n_u32(0u);
             for (int base = 0; base < 128; base += 32) {
                 float32x4_t r0v = vld1q_f32(in_r + base + 0);
                 float32x4_t r1v = vld1q_f32(in_r + base + 4);
@@ -468,14 +471,32 @@ int state_codec_rht128_encode(
                 float32x4_t r6v = vld1q_f32(in_r + base + 24);
                 float32x4_t r7v = vld1q_f32(in_r + base + 28);
 
-                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(r0v), v_exp_mask), v_exp_mask));
-                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(r1v), v_exp_mask), v_exp_mask));
-                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(r2v), v_exp_mask), v_exp_mask));
-                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(r3v), v_exp_mask), v_exp_mask));
-                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(r4v), v_exp_mask), v_exp_mask));
-                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(r5v), v_exp_mask), v_exp_mask));
-                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(r6v), v_exp_mask), v_exp_mask));
-                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(r7v), v_exp_mask), v_exp_mask));
+                uint32x4_t b0u = vreinterpretq_u32_f32(r0v);
+                uint32x4_t b1u = vreinterpretq_u32_f32(r1v);
+                uint32x4_t b2u = vreinterpretq_u32_f32(r2v);
+                uint32x4_t b3u = vreinterpretq_u32_f32(r3v);
+                uint32x4_t b4u = vreinterpretq_u32_f32(r4v);
+                uint32x4_t b5u = vreinterpretq_u32_f32(r5v);
+                uint32x4_t b6u = vreinterpretq_u32_f32(r6v);
+                uint32x4_t b7u = vreinterpretq_u32_f32(r7v);
+
+                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(b0u, v_exp_mask), v_exp_mask));
+                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(b1u, v_exp_mask), v_exp_mask));
+                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(b2u, v_exp_mask), v_exp_mask));
+                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(b3u, v_exp_mask), v_exp_mask));
+                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(b4u, v_exp_mask), v_exp_mask));
+                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(b5u, v_exp_mask), v_exp_mask));
+                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(b6u, v_exp_mask), v_exp_mask));
+                row_nf = vorrq_u32(row_nf, vceqq_u32(vandq_u32(b7u, v_exp_mask), v_exp_mask));
+
+                row_nz = vorrq_u32(row_nz, vandq_u32(b0u, v_abs_mask));
+                row_nz = vorrq_u32(row_nz, vandq_u32(b1u, v_abs_mask));
+                row_nz = vorrq_u32(row_nz, vandq_u32(b2u, v_abs_mask));
+                row_nz = vorrq_u32(row_nz, vandq_u32(b3u, v_abs_mask));
+                row_nz = vorrq_u32(row_nz, vandq_u32(b4u, v_abs_mask));
+                row_nz = vorrq_u32(row_nz, vandq_u32(b5u, v_abs_mask));
+                row_nz = vorrq_u32(row_nz, vandq_u32(b6u, v_abs_mask));
+                row_nz = vorrq_u32(row_nz, vandq_u32(b7u, v_abs_mask));
 
                 float32x4_t a0 = vmulq_f32(r0v, vld1q_f32(signs + base + 0));
                 float32x4_t a1 = vmulq_f32(r1v, vld1q_f32(signs + base + 4));
@@ -551,6 +572,11 @@ int state_codec_rht128_encode(
                 vmaxvq_f32(vmax2),
                 vmaxvq_f32(vmax3),
             };
+            if (vmaxvq_u32(row_nz) != 0u
+                && amax_arr[0] == 0.0f && amax_arr[1] == 0.0f
+                && amax_arr[2] == 0.0f && amax_arr[3] == 0.0f) {
+                local_nonfin = 1;
+            }
             // Vectorized hardware FP32 -> FP16 -> FP32 scale rounding for all 4 groups in 2 instructions.
             alignas(16) float sc_f_arr[4];
             for (int g = 0; g < 4; ++g) {
@@ -676,10 +702,16 @@ int state_codec_rht128_encode(
             }
 #else
             bool row_nf = false;
+            bool row_nz = false;
             for (int i = 0; i < 128; ++i) {
                 float raw = in_r[i];
-                if (f32_is_nonfinite_bits(raw)) {
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &raw, sizeof(uint32_t));
+                if ((bits & 0x7F800000u) == 0x7F800000u) {
                     row_nf = true;
+                }
+                if ((bits & 0x7FFFFFFFu) != 0u) {
+                    row_nz = true;
                 }
                 buf[i] = raw * signs[i];
             }
@@ -690,6 +722,7 @@ int state_codec_rht128_encode(
                 continue;
             }
             fwht128_inplace(buf);
+            bool any_group_nz = false;
             for (int g = 0; g < 4; ++g) {
                 float* gp = buf + g * 32;
                 float amax = 0.0f;
@@ -717,6 +750,7 @@ int state_codec_rht128_encode(
                     std::memset(q_out + g * 32, 0, 32);
                     continue;
                 }
+                any_group_nz = true;
                 float sc_f = amax / 127.0f;
                 if (sc_f > 65504.0f) {
                     sc_f = 65504.0f;
@@ -744,6 +778,9 @@ int state_codec_rht128_encode(
                         local_err += dv * dv;
                     }
                 }
+            }
+            if (row_nz && !any_group_nz) {
+                local_nonfin = 1;
             }
 #endif
         }
@@ -911,7 +948,7 @@ int state_codec_fp16_encode(
         return -1;
     }
 
-    const bool want_snr = (out_sig_energy != nullptr && out_err_energy != nullptr);
+    const bool want_snr = (out_sig_energy != nullptr || out_err_energy != nullptr);
     const int n_tasks = choose_task_count(n_elems, n_threads, 4096);
     std::vector<double> sig_acc(static_cast<size_t>(n_tasks), 0.0);
     std::vector<double> err_acc(static_cast<size_t>(n_tasks), 0.0);
@@ -938,12 +975,26 @@ int state_codec_fp16_encode(
             uint16x4_t u = vreinterpret_u16_f16(h);
             vst1_u16(dst_f16 + i, u);
             // Catches both input NaN/Inf AND FP16 overflow (>= 65520 -> Inf) in 1 mask!
-            nf_v = vorr_u16(nf_v, vceq_u16(vand_u16(u, v_h_exp), v_h_exp));
+            uint16x4_t lane_nf = vceq_u16(vand_u16(u, v_h_exp), v_h_exp);
+            nf_v = vorr_u16(nf_v, lane_nf);
             if (want_snr) {
-                float32x4_t back = vcvt_f32_f16(h);
-                float32x4_t diff = vsubq_f32(f, back);
-                accum_f64_sq_x4(f, sig_v0, sig_v1);
-                accum_f64_sq_x4(diff, err_v0, err_v1);
+                if (vmaxv_u16(lane_nf) == 0u) {
+                    float32x4_t back = vcvt_f32_f16(h);
+                    float32x4_t diff = vsubq_f32(f, back);
+                    accum_f64_sq_x4(f, sig_v0, sig_v1);
+                    accum_f64_sq_x4(diff, err_v0, err_v1);
+                } else {
+                    for (int k = 0; k < 4; ++k) {
+                        uint16_t uk = dst_f16[i + k];
+                        if ((uk & 0x7C00u) != 0x7C00u) {
+                            float vk = src[i + k];
+                            double fv = static_cast<double>(vk);
+                            double dv = static_cast<double>(vk - fp16_bits_to_f32(uk));
+                            local_sig += fv * fv;
+                            local_err += dv * dv;
+                        }
+                    }
+                }
             }
         }
         if (vmaxv_u16(nf_v) != 0u) {
@@ -1156,15 +1207,24 @@ def get_state_codec_lib(
             src_bytes + f"|{cxx_fp}|{sys_name}|{machine}|{mode_tag}".encode("utf-8")
         ).hexdigest()[:16]
         ext = ".dylib" if sys_name == "darwin" else ".so"
-        resolved_cache.mkdir(parents=True, exist_ok=True)
-        out_lib = resolved_cache / f"libstate_codec_rht128_{mode_tag}_{digest}{ext}"
+        try:
+            resolved_cache.mkdir(parents=True, exist_ok=True)
+            out_lib = resolved_cache / f"libstate_codec_rht128_{mode_tag}_{digest}{ext}"
+            need_build = force_rebuild or not out_lib.is_file()
+        except OSError:
+            _LIB_CACHE[cache_key] = None
+            return "numpy", None
 
-        if force_rebuild or not out_lib.is_file():
+        if need_build:
             tag = f"{os.getpid()}_{threading.get_ident()}"
             tmp_cpp = resolved_cache / f".tmp_{tag}_{digest}.cpp"
             tmp_lib = resolved_cache / f".tmp_{tag}_{out_lib.name}"
             try:
-                tmp_cpp.write_bytes(src_bytes)
+                try:
+                    tmp_cpp.write_bytes(src_bytes)
+                except OSError:
+                    _LIB_CACHE[cache_key] = None
+                    return "numpy", None
                 cmd = [
                     cxx,
                     "-O3",
@@ -1191,11 +1251,11 @@ def get_state_codec_lib(
                     )
                     os.replace(tmp_lib, out_lib)
                 except (subprocess.CalledProcessError, OSError):
-                    if tmp_lib.exists():
-                        try:
+                    try:
+                        if tmp_lib.exists():
                             tmp_lib.unlink()
-                        except OSError:
-                            pass
+                    except OSError:
+                        pass
                     if not force_portable:
                         fallback_cmd = [
                             cxx,
@@ -1218,22 +1278,22 @@ def get_state_codec_lib(
                             )
                             os.replace(tmp_lib, out_lib)
                         except (subprocess.CalledProcessError, OSError):
-                            if tmp_lib.exists():
-                                try:
+                            try:
+                                if tmp_lib.exists():
                                     tmp_lib.unlink()
-                                except OSError:
-                                    pass
+                            except OSError:
+                                pass
                             _LIB_CACHE[cache_key] = None
                             return "numpy", None
                     else:
                         _LIB_CACHE[cache_key] = None
                         return "numpy", None
             finally:
-                if tmp_cpp.exists():
-                    try:
+                try:
+                    if tmp_cpp.exists():
                         tmp_cpp.unlink()
-                    except OSError:
-                        pass
+                except OSError:
+                    pass
 
         try:
             lib = _bind_state_codec_lib(ctypes.CDLL(str(out_lib)))
@@ -1375,7 +1435,7 @@ def _rht128_encode_numpy(
     codes = np.zeros((n_rows, RHT128_BLOCK_SIZE), dtype=np.int8)
     scales = np.zeros((n_rows, RHT128_GROUPS_PER_BLOCK), dtype=np.uint16)
     if n_rows == 0:
-        return codes, scales, float("inf"), False
+        return codes, scales, (float("inf") if compute_snr else float("nan")), False
 
     flat = arr_f32.reshape(n_rows, RHT128_BLOCK_SIZE)
     inv_sqrt128 = np.float32(RHT128_INV_SQRT128)
@@ -1400,7 +1460,9 @@ def _rht128_encode_numpy(
             continue
 
         valid_rows = np.flatnonzero(row_fin)
-        rot = _fwht128_numpy_exact(chunk[valid_rows] * signs[None, :])
+        valid_chunk = chunk[valid_rows]
+        row_nz = np.any(valid_chunk != np.float32(0.0), axis=1)
+        rot = _fwht128_numpy_exact(valid_chunk * signs[None, :])
         rot_s = (rot * inv_sqrt128).reshape(-1, RHT128_GROUPS_PER_BLOCK, RHT128_GROUP_SIZE)
 
         grp_fin = np.all(np.isfinite(rot_s), axis=2)
@@ -1409,6 +1471,8 @@ def _rht128_encode_numpy(
 
         safe_rot = np.where(grp_fin[:, :, None], rot_s, np.float32(0.0))
         amax = np.max(np.abs(safe_rot), axis=2)
+        if bool(np.any(row_nz & ~np.any(amax > np.float32(0.0), axis=1))):
+            has_nonfin = True
         nonzero = grp_fin & (amax > np.float32(0.0))
 
         sc_f = np.minimum(amax / np.float32(127.0), np.float32(65504.0))
@@ -1434,7 +1498,10 @@ def _rht128_encode_numpy(
             sig_energy += float(np.sum(fv * fv))
             err_energy += float(np.sum(dv * dv))
 
-    snr = float("-inf") if has_nonfin else _energy_to_snr_db(sig_energy, err_energy)
+    if compute_snr:
+        snr = float("-inf") if has_nonfin else _energy_to_snr_db(sig_energy, err_energy)
+    else:
+        snr = float("nan")
     return codes, scales, snr, has_nonfin
 
 
@@ -1524,10 +1591,11 @@ def rht128_encode(
     if isinstance(seed, bool):
         raise TypeError("seed must be an integer, not bool")
     seed_u64 = int(seed) & _MASK64
-    arr = np.ascontiguousarray(x, dtype=np.float32)
+    raw = np.asarray(x, dtype=np.float32)
+    if raw.ndim == 0:
+        raise ValueError("Expected >= 1D array with last dim multiple of 128, got scalar shape ()")
+    arr = np.ascontiguousarray(raw, dtype=np.float32)
     shape = tuple(int(d) for d in arr.shape)
-    if arr.ndim == 0:
-        raise ValueError(f"Expected >= 1D array with last dim multiple of 128, got scalar shape {shape}")
     if shape[-1] == 0 or (shape[-1] % RHT128_BLOCK_SIZE) != 0:
         raise ValueError(
             f"Last dimension must be a positive multiple of {RHT128_BLOCK_SIZE}, got shape {shape}"
@@ -1541,9 +1609,10 @@ def rht128_encode(
             not isinstance(out_codes, np.ndarray)
             or out_codes.dtype != np.int8
             or not out_codes.flags.c_contiguous
+            or not out_codes.flags.writeable
             or tuple(out_codes.shape) != shape
         ):
-            raise ValueError(f"out_codes must be a C-contiguous int8 ndarray of shape {shape}")
+            raise ValueError(f"out_codes must be a writeable C-contiguous int8 ndarray of shape {shape}")
         codes = out_codes
     else:
         codes = np.empty(shape, dtype=np.int8)
@@ -1553,12 +1622,16 @@ def rht128_encode(
             not isinstance(out_scales, np.ndarray)
             or out_scales.dtype != np.uint16
             or not out_scales.flags.c_contiguous
+            or not out_scales.flags.writeable
             or tuple(out_scales.shape) != scales_shape
         ):
-            raise ValueError(f"out_scales must be a C-contiguous uint16 ndarray of shape {scales_shape}")
+            raise ValueError(f"out_scales must be a writeable C-contiguous uint16 ndarray of shape {scales_shape}")
         scales = out_scales
     else:
         scales = np.empty(scales_shape, dtype=np.uint16)
+
+    if np.shares_memory(arr, codes) or np.shares_memory(arr, scales) or np.shares_memory(codes, scales):
+        raise ValueError("out_codes and out_scales must not overlap with input x or each other")
 
     nt = _normalize_n_threads(n_threads)
     isa, lib = _resolve_backend(backend)
@@ -1570,7 +1643,7 @@ def rht128_encode(
             shape=shape,
             seed=seed_u64,
             rows_per_head=rph,
-            snr_db=float("inf"),
+            snr_db=float("inf") if compute_snr else float("nan"),
             has_nonfinite=False,
             isa=isa,
         )
@@ -1673,20 +1746,24 @@ def rht128_decode(
             not isinstance(dst, np.ndarray)
             or dst.dtype != np.float32
             or not dst.flags.c_contiguous
+            or not dst.flags.writeable
             or tuple(dst.shape) != target_shape
         ):
             raise ValueError(
-                f"out must be a C-contiguous float32 ndarray of shape {target_shape}, "
+                f"out must be a writeable C-contiguous float32 ndarray of shape {target_shape}, "
                 f"got dtype={getattr(dst, 'dtype', None)} shape={getattr(dst, 'shape', None)}"
             )
     else:
         dst = np.empty(target_shape, dtype=np.float32)
 
-    if n_rows == 0:
-        return dst
+    if np.shares_memory(q_arr, dst) or np.shares_memory(s_arr, dst):
+        raise ValueError("out buffer must not overlap with codes_i8 or scales_u16")
 
     nt = _normalize_n_threads(n_threads)
     _, lib = _resolve_backend(backend)
+
+    if n_rows == 0:
+        return dst
     if lib is None:
         _rht128_decode_numpy(
             q_arr.reshape(n_rows, RHT128_BLOCK_SIZE),
@@ -1776,11 +1853,14 @@ def _fp16_decode_fast(
             not isinstance(dst, np.ndarray)
             or dst.dtype != np.float32
             or not dst.flags.c_contiguous
+            or not dst.flags.writeable
             or tuple(dst.shape) != shape
         ):
-            raise ValueError(f"out must be C-contiguous float32 ndarray of shape {shape}")
+            raise ValueError(f"out must be a writeable C-contiguous float32 ndarray of shape {shape}")
     else:
         dst = np.empty(shape, dtype=np.float32)
+    if np.shares_memory(src, dst):
+        raise ValueError("out buffer must not overlap with input FP16 payload")
     n_elems = int(src.size)
     if n_elems == 0:
         return dst
@@ -1834,7 +1914,8 @@ def encode_resting_state(
     if not math.isfinite(min_snr):
         raise ValueError(f"min_snr_db must be finite, got {min_snr_db!r}")
 
-    arr = np.ascontiguousarray(x, dtype=np.float32)
+    raw = np.asarray(x, dtype=np.float32)
+    arr = raw.copy() if raw.ndim == 0 else np.ascontiguousarray(raw, dtype=np.float32)
     shape = tuple(int(d) for d in arr.shape)
     raw_nbytes = int(arr.nbytes)
     layer_seed = derive_layer_seed(seed, int(layer_idx))
@@ -1850,7 +1931,7 @@ def encode_resting_state(
             rows_per_head=rph_val,
             codes_i8=None,
             scales_u16=None,
-            raw_payload=arr,
+            raw_payload=arr.copy(),
             snr_db=float("inf"),
             raw_nbytes=raw_nbytes,
             compressed_nbytes=raw_nbytes,
@@ -1974,8 +2055,26 @@ def decode_resting_state(
     if packet.mode == "fp32":
         if packet.raw_payload is None:
             raise ValueError("Corrupt RestingStatePacket: missing FP32 payload")
-        src = np.ascontiguousarray(packet.raw_payload, dtype=np.float32).reshape(packet.shape)
+        raw_src = np.asarray(packet.raw_payload, dtype=np.float32)
+        src = (
+            raw_src.reshape(())
+            if len(packet.shape) == 0
+            else np.ascontiguousarray(raw_src, dtype=np.float32).reshape(packet.shape)
+        )
         if out is not None:
+            if (
+                not isinstance(out, np.ndarray)
+                or out.dtype != np.float32
+                or not out.flags.c_contiguous
+                or not out.flags.writeable
+                or tuple(out.shape) != packet.shape
+            ):
+                raise ValueError(
+                    f"out must be a writeable C-contiguous float32 ndarray of shape {packet.shape}, "
+                    f"got dtype={getattr(out, 'dtype', None)} shape={getattr(out, 'shape', None)}"
+                )
+            if np.shares_memory(src, out):
+                raise ValueError("out buffer must not overlap with packet raw_payload")
             np.copyto(out, src)
             return out
         return src.copy()
@@ -2024,8 +2123,15 @@ def pack_resting_state_bytes(packet: RestingStatePacket) -> bytes:
     """Serialize a :class:`RestingStatePacket` into fail-closed ``RHT1`` binary wire framing."""
     shape = tuple(int(d) for d in packet.shape)
     ndim = len(shape)
-    if ndim > 8 or any(d < 0 for d in shape):
+    if ndim > 8 or any(d < 0 or d > 0x7FFFFFFFFFFFFFFF for d in shape):
         raise ValueError(f"Unsupported shape for RHT1 wire framing: {shape}")
+    if (
+        isinstance(packet.rows_per_head, bool)
+        or not isinstance(packet.rows_per_head, int)
+        or packet.rows_per_head < 0
+        or packet.rows_per_head > 0x7FFFFFFFFFFFFFFF
+    ):
+        raise ValueError(f"Invalid rows_per_head for RHT1 wire framing: {packet.rows_per_head!r}")
 
     if packet.mode == RHT128_CODEC_NAME:
         if packet.codes_i8 is None or packet.scales_u16 is None:
@@ -2089,6 +2195,8 @@ def unpack_resting_state_bytes(data: bytes | bytearray | memoryview) -> RestingS
         if len(mv) < dims_end:
             raise ValueError("Truncated RHT1 shape dimensions")
         shape = tuple(int(d) for d in struct.unpack_from(f"<{ndim}Q", mv, _WIRE_HDR_SIZE)) if ndim > 0 else ()
+        if any(d > 0x7FFFFFFFFFFFFFFF for d in shape):
+            raise ValueError(f"RHT1 shape dimension exceeds int64 max: {shape}")
         if len(mv) != dims_end + payload_len:
             raise ValueError(
                 f"RHT1 payload length mismatch: expected {dims_end + payload_len} bytes, got {len(mv)}"

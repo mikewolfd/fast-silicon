@@ -514,7 +514,8 @@ def test_prefix_disk_rht128_pfxs_pfxd_compression_snr_and_passthrough_mask_cpu(t
 
     hdr = _read_pfx_header_json(tmp_path / "rht" / f"{ckey}.pfxs")
     assert hdr["snapshot_codec"] == RHT128_STATETIER_BLOB_CODEC
-    assert hdr["rht128_fp16_passthrough_mask"] == 1  # Strictly Layer 0 = FP16 passthrough, Layers 1..23 = RHT-128
+    assert hdr["rht128_fp16_passthrough_layers"] == [0]
+    assert hdr["rht128_fp16_passthrough_mask"] == "0x1"  # Strictly Layer 0 = FP16 passthrough, Layers 1..23 = RHT-128
 
     nodes: list[dict[str, Any]] = []
     _collect_mx_nodes(hdr["snapshot_schema"], nodes)
@@ -695,6 +696,8 @@ def test_prefix_disk_rht128_backward_compat_and_fail_closed_corruption_cpu(tmp_p
     # 3. Valid CRC32s but tampered schema metadata (must fail-closed in _collect_read_blobs!)
     mutators = [
         lambda h: _first_rht_node(h, fp16=False).__setitem__("g", 64),
+        lambda h: _first_rht_node(h, fp16=False).__setitem__("g", "32"),
+        lambda h: _first_rht_node(h, fp16=False).__setitem__("g", 32.5),
         lambda h: _first_rht_node(h, fp16=False).__setitem__("seed", -1),
         lambda h: _first_rht_node(h, fp16=False).__setitem__("rph", -2),
         lambda h: _first_rht_node(h, fp16=False).__setitem__("rph", 1 << 70),
@@ -719,3 +722,303 @@ def _first_rht_node(hdr: dict[str, Any], *, fp16: bool) -> dict[str, Any]:
         if n.get("c") == RHT128_STATETIER_BLOB_CODEC and bool(n.get("fp16", 0)) == fp16:
             return n
     raise AssertionError(f"Expected RHT-128 node with fp16={fp16}")
+
+
+def test_rht128_round1_safety_buffers_unwritable_cache_subnormal_scalar_65layers_and_spanning_fp16_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for Round-1 findings F1-F9 (buffers, unwritable cache, compute_snr=False, 0-D, FLT_TRUE_MIN, >=65L, spanning FP16)."""
+    rng = np.random.default_rng(202607)
+    is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+    backends: tuple[sc.CodecBackend, ...] = ("neon", "portable_cpp", "numpy") if is_arm64 else ("portable_cpp", "numpy")
+
+    # --- F1: Read-only & overlapping out* buffers must fail closed with ValueError (zero SIGSEGV / corruption) ---
+    arr = rng.standard_normal((2, 4, 128), dtype=np.float32)
+    ro_codes = np.zeros(arr.shape, dtype=np.int8)
+    ro_codes.setflags(write=False)
+    ro_scales = np.zeros((2, 4, 4), dtype=np.uint16)
+    ro_scales.setflags(write=False)
+    ro_out = np.zeros(arr.shape, dtype=np.float32)
+    ro_out.setflags(write=False)
+
+    with pytest.raises(ValueError, match="writeable"):
+        sc.rht128_encode(arr, out_codes=ro_codes)
+    with pytest.raises(ValueError, match="writeable"):
+        sc.rht128_encode(arr, out_scales=ro_scales)
+
+    enc = sc.rht128_encode(arr)
+    with pytest.raises(ValueError, match="writeable"):
+        sc.rht128_decode(enc.codes_i8, enc.scales_u16, shape=arr.shape, out=ro_out)
+
+    # Overlapping input/output views on encode & decode
+    shared_buf = np.zeros((arr.nbytes,), dtype=np.uint8)
+    arr_view = shared_buf[: arr.nbytes].view(np.float32).reshape(arr.shape)
+    arr_view[...] = arr
+    codes_overlap = shared_buf[: arr.size].view(np.int8).reshape(arr.shape)
+    scales_overlap = shared_buf[: (arr.size // 32) * 2].view(np.uint16).reshape(2, 4, 4)
+    with pytest.raises(ValueError, match="overlap"):
+        sc.rht128_encode(arr_view, out_codes=codes_overlap)
+    with pytest.raises(ValueError, match="overlap"):
+        sc.rht128_encode(arr_view, out_scales=scales_overlap)
+    with pytest.raises(ValueError, match="overlap"):
+        sc.rht128_encode(arr, out_codes=codes_overlap, out_scales=scales_overlap)
+
+    dec_buf = np.zeros((arr.nbytes,), dtype=np.uint8)
+    q_ov = dec_buf[: enc.codes_i8.nbytes].view(np.int8).reshape(arr.shape)
+    q_ov[...] = enc.codes_i8
+    s_ov = dec_buf[: enc.scales_u16.nbytes].view(np.uint16).reshape(2, 4, 4)
+    s_ov[...] = enc.scales_u16
+    dst_ov = dec_buf.view(np.float32).reshape(arr.shape)
+    with pytest.raises(ValueError, match="overlap"):
+        sc.rht128_decode(q_ov, enc.scales_u16, shape=arr.shape, out=dst_ov)
+    with pytest.raises(ValueError, match="overlap"):
+        sc.rht128_decode(enc.codes_i8, s_ov, shape=arr.shape, out=dst_ov)
+
+    # FP16 & FP32 decode_resting_state read-only, invalid, and overlapping out checks
+    pkt_f16 = sc.encode_resting_state(arr, layer_idx=0, layer0_passthrough="fp16")
+    assert pkt_f16.mode == "fp16"
+    with pytest.raises(ValueError, match="writeable"):
+        sc.decode_resting_state(pkt_f16, out=ro_out)
+    f16_buf = np.zeros((arr.nbytes,), dtype=np.uint8)
+    f16_ov_in = f16_buf[: pkt_f16.raw_payload.nbytes].view(np.uint16).reshape(arr.shape)
+    f16_ov_in[...] = pkt_f16.raw_payload
+    pkt_f16_ov = sc.RestingStatePacket(
+        mode="fp16",
+        fp16_passthrough=True,
+        shape=arr.shape,
+        seed=pkt_f16.seed,
+        rows_per_head=pkt_f16.rows_per_head,
+        codes_i8=None,
+        scales_u16=None,
+        raw_payload=f16_ov_in,
+        snr_db=pkt_f16.snr_db,
+        raw_nbytes=pkt_f16.raw_nbytes,
+        compressed_nbytes=pkt_f16.compressed_nbytes,
+        fallback_reason="layer0",
+        isa=pkt_f16.isa,
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        sc.decode_resting_state(pkt_f16_ov, out=f16_buf.view(np.float32).reshape(arr.shape))
+
+    arr_copy_check = arr.copy()
+    pkt_f32 = sc.encode_resting_state(arr_copy_check, layer_idx=0, layer0_passthrough="fp32")
+    assert pkt_f32.mode == "fp32"
+    # P2-8: mutating caller array after encode must NOT mutate stored FP32 packet!
+    arr_copy_check.fill(-999.0)
+    assert np.array_equal(sc.decode_resting_state(pkt_f32).view(np.uint32), arr.view(np.uint32))
+    with pytest.raises(ValueError, match="writeable"):
+        sc.decode_resting_state(pkt_f32, out=ro_out)
+    with pytest.raises(ValueError, match="float32"):
+        sc.decode_resting_state(pkt_f32, out=np.zeros(arr.shape, dtype=np.float64))
+    with pytest.raises(ValueError, match="C-contiguous"):
+        sc.decode_resting_state(pkt_f32, out=np.asfortranarray(np.zeros(arr.shape, dtype=np.float32)))
+    with pytest.raises(ValueError, match="overlap"):
+        sc.decode_resting_state(pkt_f32, out=pkt_f32.raw_payload)
+
+    # --- F2: Unwritable cache_dir gracefully falls back to NumPy & preserves valid .pfxs snapshots ---
+    file_blocker = tmp_path / "not_a_dir"
+    file_blocker.write_text("blocker", encoding="utf-8")
+    isa_b, lib_b = sc.get_state_codec_lib(force_portable=False, force_rebuild=True, cache_dir=file_blocker / "sub")
+    assert isa_b == "numpy" and lib_b is None
+
+    ro_dir = tmp_path / "ro_cache_dir"
+    ro_dir.mkdir()
+    ro_dir.chmod(0o500)
+    try:
+        isa_ro, lib_ro = sc.get_state_codec_lib(force_portable=False, force_rebuild=True, cache_dir=ro_dir)
+        assert isa_ro == "numpy" and lib_ro is None
+    finally:
+        ro_dir.chmod(0o700)
+
+    # Write a valid RHT-128 .pfxs, then reload with unwritable cache dir: must succeed via NumPy & NOT unlink!
+    snap_dir = tmp_path / "pfxs_preserve"
+    s_mx = mx.array(rng.standard_normal((1, 4, 32, 128)).astype(np.float32))
+    mx.eval(s_mx)  # guard: allow-eval
+    store = PrefixDiskStore(
+        snap_dir,
+        disk_byte_budget=32 << 20,
+        min_disk_tokens=1024,
+        pin_session=True,
+        snapshot_codec="rht128_vint8_g32_fp16",
+    )
+    toks = list(range(256))
+    ck = chain_key(ROOT_KEY, toks)
+    assert store.put_snapshot(
+        chain_key=ck, depth=4, chunk_tokens=256, tokens=toks, snapshot=(s_mx, s_mx), pin_session=True
+    )
+    pfxs_path = snap_dir / f"{ck}.pfxs"
+    assert pfxs_path.is_file()
+    saved_cache = dict(sc._LIB_CACHE)
+    try:
+        sc._LIB_CACHE.clear()
+        with monkeypatch.context() as mp:
+            mp.setenv("FAST_SHARED_STATE_CODEC_CACHE_DIR", str(file_blocker / "blocked"))
+            reloaded = store.get_snapshot(ck, expected_depth=4, expected_tokens=toks)
+            assert reloaded is not None
+            assert pfxs_path.is_file()
+            assert store.disk_corruptions == 0
+            assert _snr_db(np.array(s_mx, dtype=np.float32), np.array(reloaded[1], dtype=np.float32)) >= 45.0
+    finally:
+        sc._LIB_CACHE.clear()
+        sc._LIB_CACHE.update(saved_cache)
+
+    # --- F3: compute_snr=False returns exact NaN across all 3 backends (non-empty AND empty) + single-ptr C ABI ---
+    empty_valid = np.empty((0, 4, 128), dtype=np.float32)
+    for bk in backends:
+        e_ns = sc.rht128_encode(arr, compute_snr=False, backend=bk)
+        assert math.isnan(e_ns.snr_db), f"Expected NaN snr_db for compute_snr=False on {bk}, got {e_ns.snr_db}"
+        e_emp_ns = sc.rht128_encode(empty_valid, compute_snr=False, backend=bk)
+        assert math.isnan(e_emp_ns.snr_db)
+        e_emp_s = sc.rht128_encode(empty_valid, compute_snr=True, backend=bk)
+        assert math.isinf(e_emp_s.snr_db) and e_emp_s.snr_db > 0
+        # P2-9: rht128_decode validates n_threads & backend even when n_rows == 0
+        with pytest.raises(TypeError):
+            sc.rht128_decode(e_emp_s.codes_i8, e_emp_s.scales_u16, shape=empty_valid.shape, n_threads=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="Unsupported backend"):
+            sc.rht128_decode(e_emp_s.codes_i8, e_emp_s.scales_u16, shape=empty_valid.shape, backend="bogus")  # type: ignore[arg-type]
+
+    # Single-pointer out_sig_energy-only & mixed non-finite FP16 energy parity across NEON and portable C++
+    mixed_f16 = np.array([1.0, 2.0, float("inf"), -3.0, 4.0, float("nan"), 65520.0, 0.5], dtype=np.float32)
+    sig_vals, err_vals = [], []
+    for fp_mode in ([False, True] if is_arm64 else [True]):
+        _, lib = sc.get_state_codec_lib(force_portable=fp_mode)
+        assert lib is not None
+        out_u16 = np.empty_like(mixed_f16, dtype=np.uint16)
+        c_sig, c_err, c_nf = ctypes.c_double(0.0), ctypes.c_double(0.0), ctypes.c_int(0)
+        assert (
+            lib.state_codec_fp16_encode(
+                mixed_f16.ctypes.data,
+                out_u16.ctypes.data,
+                ctypes.c_int64(mixed_f16.size),
+                1,
+                ctypes.byref(c_sig),
+                ctypes.byref(c_err),
+                ctypes.byref(c_nf),
+            )
+            == 0
+        )
+        assert c_nf.value == 1 and math.isfinite(c_sig.value) and math.isfinite(c_err.value)
+        sig_vals.append(c_sig.value)
+        err_vals.append(c_err.value)
+        # out_sig_energy only (out_err_energy == None) still computes sig_energy
+        c_sig_only = ctypes.c_double(0.0)
+        q_tmp = np.empty(arr.shape, dtype=np.int8)
+        s_tmp = np.empty((2, 4, 4), dtype=np.uint16)
+        assert (
+            lib.state_codec_rht128_encode(
+                arr.ctypes.data,
+                q_tmp.ctypes.data,
+                s_tmp.ctypes.data,
+                ctypes.c_int64(arr.size // 128),
+                ctypes.c_int64(4),
+                ctypes.c_uint64(sc.RHT128_DEFAULT_SEED),
+                1,
+                ctypes.byref(c_sig_only),
+                None,
+                None,
+            )
+            == 0
+        )
+        assert c_sig_only.value > 0.0
+    if len(sig_vals) == 2:
+        assert sig_vals[0] == pytest.approx(sig_vals[1], rel=1e-12)
+        assert err_vals[0] == pytest.approx(err_vals[1], rel=1e-12)
+
+    # --- F4: 0-D scalar preservation across encode_resting_state / decode / wire pack/unpack ---
+    scalar = np.float32(3.25)
+    with pytest.raises(ValueError, match="scalar shape"):
+        sc.rht128_encode(scalar)
+    pkt_sc = sc.encode_resting_state(scalar, layer_idx=1)
+    assert pkt_sc.mode == "fp32" and pkt_sc.shape == () and pkt_sc.fallback_reason == "shape_ineligible"
+    dec_sc = sc.decode_resting_state(pkt_sc)
+    assert dec_sc.shape == () and float(dec_sc) == 3.25
+    wire_sc = sc.pack_resting_state_bytes(pkt_sc)
+    unp_sc = sc.unpack_resting_state_bytes(wire_sc)
+    assert unp_sc.shape == () and float(sc.decode_resting_state(unp_sc)) == 3.25
+
+    # --- F5: FLT_TRUE_MIN subnormal underflow must NOT return bogus +inf SNR; falls back bit-exact to FP32 ---
+    flt_true_min = np.nextafter(np.float32(0.0), np.float32(1.0))
+    sub_arr = np.zeros((1, 2, 32, 128), dtype=np.float32)
+    sub_arr[0, 0, 3, 5] = flt_true_min
+    neg_zero_arr = np.full((1, 2, 32, 128), np.float32(-0.0), dtype=np.float32)
+    for bk in backends:
+        e_sub = sc.rht128_encode(sub_arr, backend=bk)
+        assert e_sub.has_nonfinite is True, f"Expected subnormal underflow flag on {bk}"
+        assert e_sub.snr_db == float("-inf")
+        p_sub = sc.encode_resting_state(sub_arr, layer_idx=2, backend=bk)
+        assert p_sub.mode == "fp32", f"Expected FP32 fallback on FLT_TRUE_MIN ({bk}), got {p_sub.mode}"
+        assert np.array_equal(sc.decode_resting_state(p_sub, backend=bk).view(np.uint32), sub_arr.view(np.uint32))
+        # All -0.0f must NOT trigger false underflow
+        e_nz = sc.rht128_encode(neg_zero_arr, backend=bk)
+        assert e_nz.has_nonfinite is False and math.isinf(e_nz.snr_db) and e_nz.snr_db > 0
+
+    # --- F7 & Spanning FP16 passthrough: >= 66 layers (bit 65 > 2^64!) + spanning > 64 KiB FP16 Layer 0 ---
+    # Construct deterministic Layer 65 whose RHT-128 SNR is ~33 dB (< 45 dB) while FP16 SNR is ~73 dB (>= 45 dB)!
+    l65_seed = sc.derive_layer_seed(sc.RHT128_DEFAULT_SEED, 65)
+    y_adv = np.full((1, 1, 32, 128), np.float32(0.5), dtype=np.float32)
+    y_adv[:, :, :, 0::32] = np.float32(127.0)  # Group scale = 1.0 -> 31 elements of 0.5 round to 0 -> ~33.2 dB SNR!
+    s65 = sc.rht128_signs(l65_seed, 0)
+    l65_np = (sc._fwht128_numpy_exact(y_adv) * np.float32(sc.RHT128_INV_SQRT128)) * s65[None, :]
+    l65_np = l65_np.reshape(1, 1, 32, 128).astype(np.float32)
+
+    # Layer 0 = (1, 8, 128, 128) FP32 (512 KiB raw -> 256 KiB FP16 > 64 KiB io_chunk_bytes -> exercises spanning FP16 decode!)
+    l0_big = mx.array(rng.standard_normal((1, 8, 128, 128)).astype(np.float32))
+    mid_layers = [mx.array(rng.standard_normal((1, 1, 32, 128)).astype(np.float32)) for _ in range(64)]
+    l65_mx = mx.array(l65_np, dtype=mx.float32)
+    layers_66 = (l0_big, *mid_layers, l65_mx)
+    mx.eval(*layers_66)  # guard: allow-eval
+
+    store_66 = PrefixDiskStore(
+        tmp_path / "layers66",
+        disk_byte_budget=64 << 20,
+        min_disk_tokens=1024,
+        pin_session=True,
+        io_chunk_bytes=4 * PAGE_ALIGN,  # 64 KiB windows -> forces spanning FP16 passthrough decode on Layer 0!
+        snapshot_codec="rht128_vint8_g32_fp16",
+    )
+    toks66 = list(range(6600, 6856))
+    ck66 = chain_key(ROOT_KEY, toks66)
+    assert store_66.put_snapshot(
+        chain_key=ck66, depth=4, chunk_tokens=256, tokens=toks66, snapshot=layers_66, pin_session=True
+    )
+    hdr66 = _read_pfx_header_json(tmp_path / "layers66" / f"{ck66}.pfxs")
+    assert hdr66["rht128_fp16_passthrough_layers"] == [0, 65]
+    assert hdr66["rht128_fp16_passthrough_mask"] == hex((1 << 0) | (1 << 65))
+    dec66 = store_66.get_snapshot(ck66, expected_depth=4, expected_tokens=toks66)
+    assert dec66 is not None and len(dec66) == 66
+    assert _snr_db(np.array(l0_big, dtype=np.float32), np.array(dec66[0], dtype=np.float32)) >= 70.0
+    assert _snr_db(l65_np, np.array(dec66[65], dtype=np.float32)) >= 70.0
+    assert store_66.statetier_fp16_passthrough_tensors == 2
+    assert store_66.statetier_fp16_passthrough_decoded_tensors == 2
+
+    # --- P2-9: RHT1 wire framing int64 bounds ---
+    bad_rph_pkt = sc.RestingStatePacket(
+        mode="fp32",
+        fp16_passthrough=False,
+        shape=(1,),
+        seed=0,
+        rows_per_head=(1 << 63),
+        codes_i8=None,
+        scales_u16=None,
+        raw_payload=np.zeros((1,), dtype=np.float32),
+        snr_db=float("inf"),
+        raw_nbytes=4,
+        compressed_nbytes=4,
+        fallback_reason="",
+        isa="numpy",
+    )
+    with pytest.raises(ValueError, match="rows_per_head"):
+        sc.pack_resting_state_bytes(bad_rph_pkt)
+    bad_dim_wire = struct.pack(
+        sc._WIRE_HDR_FMT,
+        sc.RHT128_WIRE_MAGIC,
+        sc.RHT128_WIRE_VERSION,
+        sc.RHT128_FLAG_FP32_PASSTHROUGH,
+        1,
+        0,
+        0,
+        0,
+    ) + struct.pack("<Q", 1 << 63)
+    with pytest.raises(ValueError, match="int64 max"):
+        sc.unpack_resting_state_bytes(bad_dim_wire)
+

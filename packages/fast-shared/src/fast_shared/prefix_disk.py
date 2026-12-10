@@ -404,6 +404,7 @@ class _SectionEncoder:
         self.statetier_compressed_bytes: int = 0
         self.rht128_encoded_any: bool = False
         self.rht128_fp16_passthrough_mask: int = 0
+        self.rht128_fp16_passthrough_layers: list[int] = []
 
     def _alloc_blob(
         self,
@@ -647,6 +648,7 @@ class _SectionEncoder:
 
                     shape_t = tuple(int(d) for d in blob.schema_node["sh"]) if blob.schema_node is not None else ()
                     src_mv = memoryview(v8)
+                    src_f32 = None
                     try:
                         src_f32 = np.frombuffer(src_mv, dtype=np.float32).reshape(shape_t)
                         pkt = sc.encode_resting_state(
@@ -655,8 +657,8 @@ class _SectionEncoder:
                             min_snr_db=RHT128_MIN_SNR_DB,
                             layer0_passthrough="fp16",
                         )
-                        del src_f32
                     finally:
+                        src_f32 = None
                         src_mv.release()
                     if pkt.mode == RHT128_STATETIER_BLOB_CODEC:
                         raw_n = blob.nbytes
@@ -696,6 +698,7 @@ class _SectionEncoder:
                         self.statetier_raw_bytes += raw_n
                         self.statetier_compressed_bytes += f16_n
                         self.rht128_fp16_passthrough_mask |= 1 << blob.rht128_layer_idx
+                        self.rht128_fp16_passthrough_layers.append(int(blob.rht128_layer_idx))
                         self.rht128_encoded_any = True
                         any_compressed = True
                         raw_views.append((blob, memoryview(pkt.raw_payload).cast("B"), None))
@@ -945,7 +948,7 @@ def _collect_read_blobs(schema: Any, specs: list[_ReadBlobSpec]) -> None:
                 if shape[-1] < RHT128_MIN_KEY_DIM or (shape[-1] % RHT128_MIN_KEY_DIM) != 0:
                     raise ValueError(f"Invalid RHT-128 key dim in schema shape: {shape!r}")
                 g_raw = schema.get("g", 32)
-                if isinstance(g_raw, bool) or int(g_raw) != 32:
+                if isinstance(g_raw, bool) or not isinstance(g_raw, int) or g_raw != 32:
                     raise ValueError(f"Unsupported RHT-128 group size in schema: {g_raw!r}")
                 seed_raw = schema.get("seed")
                 if isinstance(seed_raw, bool) or not isinstance(seed_raw, int) or seed_raw < 0 or seed_raw > 0xFFFFFFFFFFFFFFFF:
@@ -1322,6 +1325,9 @@ def _decode_window_blobs(
         rht_offsets: list[tuple[_ReadBlobSpec, int]] = []
         for sp, rel in rht128_local:
             sub_mv = win_mv[rel : rel + sp.nbytes]
+            q_i8 = None
+            s_u16 = None
+            dst_f32 = None
             try:
                 q_i8 = np.frombuffer(sub_mv, dtype=np.int8, count=sp.q_nbytes, offset=0)
                 s_u16 = np.frombuffer(
@@ -1336,8 +1342,10 @@ def _decode_window_blobs(
                     rows_per_head=sp.rht128_rows_per_head,
                     out=dst_f32,
                 )
-                del q_i8, s_u16, dst_f32
             finally:
+                q_i8 = None
+                s_u16 = None
+                dst_f32 = None
                 sub_mv.release()
             rht_offsets.append((sp, cur_off))
             cur_off += sp.raw_nbytes
@@ -1355,11 +1363,12 @@ def _decode_window_blobs(
         import numpy as np
 
         f16_slab_mv = win_mv[min_f16_rel:max_f16_end]
+        u8 = None
         try:
             u8 = np.frombuffer(f16_slab_mv, dtype=np.uint8)
             f16_slab_mx = mx.array(u8)
-            del u8
         finally:
+            u8 = None
             f16_slab_mv.release()
         for sp, rel in rht128_fp16_local:
             _validate_mx_shape_bytes(sp.shape, 4, sp.raw_nbytes)
@@ -2394,7 +2403,8 @@ class PrefixDiskStore:
             }
             if snap_enc is not None and snap_enc.rht128_encoded_any:
                 hdr_dict["snapshot_codec"] = RHT128_STATETIER_BLOB_CODEC
-                hdr_dict["rht128_fp16_passthrough_mask"] = int(snap_enc.rht128_fp16_passthrough_mask)
+                hdr_dict["rht128_fp16_passthrough_layers"] = sorted(snap_enc.rht128_fp16_passthrough_layers)
+                hdr_dict["rht128_fp16_passthrough_mask"] = f"0x{snap_enc.rht128_fp16_passthrough_mask:x}"
             hdr_json_bytes = json.dumps(hdr_dict, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
             hdr_aligned = _align_up(_PREAMBLE_SIZE + len(hdr_json_bytes), PAGE_ALIGN)
             chunks_off = hdr_aligned
@@ -2597,7 +2607,8 @@ class PrefixDiskStore:
             }
             if snap_enc.rht128_encoded_any:
                 hdr_dict["snapshot_codec"] = RHT128_STATETIER_BLOB_CODEC
-                hdr_dict["rht128_fp16_passthrough_mask"] = int(snap_enc.rht128_fp16_passthrough_mask)
+                hdr_dict["rht128_fp16_passthrough_layers"] = sorted(snap_enc.rht128_fp16_passthrough_layers)
+                hdr_dict["rht128_fp16_passthrough_mask"] = f"0x{snap_enc.rht128_fp16_passthrough_mask:x}"
             hdr_json_bytes = json.dumps(hdr_dict, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
             hdr_aligned = _align_up(_PREAMBLE_SIZE + len(hdr_json_bytes), PAGE_ALIGN)
             chunks_off = hdr_aligned
