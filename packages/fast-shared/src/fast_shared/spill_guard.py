@@ -24,10 +24,12 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import ctypes
 from dataclasses import dataclass, field
 import importlib
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -44,6 +46,7 @@ from typing import Any, Literal
 # Constants & Metal SDK Enumerations
 # ---------------------------------------------------------------------------
 
+_MTL_GPU_FAMILY_APPLE7 = 1007
 _MTL_GPU_FAMILY_APPLE8 = 1008
 _MTL_GPU_FAMILY_APPLE9 = 1009
 _MTL_GPU_FAMILY_APPLE10 = 1010
@@ -65,23 +68,6 @@ _GPU_GEN_ORDER: dict[str, int] = {
     "apple10": 10,
     "apple11": 11,
 }
-
-_CONST_ADDR_ERR_PATTERNS = (
-    "cannot initialize",
-    "address space",
-    "const constant",
-    "const device",
-    "casts away",
-    "c-style cast",
-    "reinterpret_cast",
-    "static_cast",
-    "no matching function",
-    "no viable conversion",
-    "no matching constructor",
-    "cannot bind",
-    "incompatible pointer",
-    "invalid conversion",
-)
 
 _TYPE_TEMPLATE_KEYS = frozenset({
     "T",
@@ -343,6 +329,9 @@ class _MetalObjCBridge:
         self._msg_void_ptr = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
             ("objc_msgSend", self._objc)
         )
+        self._msg_void_bool = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(
+            ("objc_msgSend", self._objc)
+        )
         self._msg_void_i64 = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64)(
             ("objc_msgSend", self._objc)
         )
@@ -397,6 +386,14 @@ class _MetalObjCBridge:
         self._cls_compile_opts = self._objc.objc_getClass(b"MTLCompileOptions")
         self._cls_pso_desc = self._objc.objc_getClass(b"MTLComputePipelineDescriptor")
         self._cls_arch_desc = self._objc.objc_getClass(b"MTLBinaryArchiveDescriptor")
+        if not all((
+            self._cls_nsstring,
+            self._cls_nsurl,
+            self._cls_compile_opts,
+            self._cls_pso_desc,
+            self._cls_arch_desc,
+        )):
+            raise RuntimeError("Required Objective-C Metal/Foundation classes could not be resolved")
 
         self._sel_new = self._objc.sel_registerName(b"new")
         self._sel_release = self._objc.sel_registerName(b"release")
@@ -425,9 +422,14 @@ class _MetalObjCBridge:
         )
         self._sel_serialize = self._objc.sel_registerName(b"serializeToURL:error:")
 
-        self._dev = self._metal.MTLCreateSystemDefaultDevice()
+        pool = self._objc.objc_autoreleasePoolPush()
+        try:
+            self._dev = self._metal.MTLCreateSystemDefaultDevice()
+        finally:
+            self._objc.objc_autoreleasePoolPop(pool)
         if not self._dev:
             raise RuntimeError("MTLCreateSystemDefaultDevice() returned NULL")
+        self._cached_host_info: HostMetalInfo | None = None
 
     def _nsstr(self, s: str) -> int:
         return int(self._msg_ptr_cstr(self._cls_nsstring, self._sel_str_utf8, s.encode("utf-8")) or 0)
@@ -446,25 +448,35 @@ class _MetalObjCBridge:
 
     def _make_compile_options(self, math_mode: str = "fast", language_version: int | None = None) -> int:
         opts = int(self._msg_ptr(self._cls_compile_opts, self._sel_new) or 0)
-        mm_val = _MTL_MATH_MODE.get(math_mode, _MTL_MATH_MODE["fast"])
-        if self._msg_bool_ptr(opts, self._sel_responds, self._sel_set_math_mode):
-            self._msg_void_i64(opts, self._sel_set_math_mode, mm_val)
-        elif self._msg_bool_ptr(opts, self._sel_responds, self._sel_set_fast_math):
-            self._msg_void_i64(opts, self._sel_set_fast_math, 1 if mm_val != 0 else 0)
-        if language_version is not None:
-            self._msg_void_u64(opts, self._sel_set_lang_ver, int(language_version))
+        if not opts:
+            raise RuntimeError("MTLCompileOptions new returned NULL")
+        try:
+            mm_val = _MTL_MATH_MODE.get(math_mode, _MTL_MATH_MODE["fast"])
+            if self._msg_bool_ptr(opts, self._sel_responds, self._sel_set_math_mode):
+                self._msg_void_i64(opts, self._sel_set_math_mode, mm_val)
+            elif self._msg_bool_ptr(opts, self._sel_responds, self._sel_set_fast_math):
+                self._msg_void_bool(opts, self._sel_set_fast_math, mm_val != 0)
+            if language_version is not None:
+                self._msg_void_u64(opts, self._sel_set_lang_ver, int(language_version))
+        except Exception:
+            self._msg_void(opts, self._sel_release)
+            raise
         return opts
 
     def host_info(self) -> HostMetalInfo:
+        if self._cached_host_info is not None:
+            return self._cached_host_info
         pool = self._objc.objc_autoreleasePoolPush()
         try:
             name_ns = self._msg_ptr(self._dev, self._sel_name)
             dev_name = self._py_str(name_ns)
+            supports_a7 = False
             supports_a8 = False
             supports_a9 = False
             supports_a10 = False
             supports_m4 = False
             if self._msg_bool_ptr(self._dev, self._sel_responds, self._sel_supports_family):
+                supports_a7 = bool(self._msg_bool_i64(self._dev, self._sel_supports_family, _MTL_GPU_FAMILY_APPLE7))
                 supports_a8 = bool(self._msg_bool_i64(self._dev, self._sel_supports_family, _MTL_GPU_FAMILY_APPLE8))
                 supports_a9 = bool(self._msg_bool_i64(self._dev, self._sel_supports_family, _MTL_GPU_FAMILY_APPLE9))
                 supports_a10 = bool(self._msg_bool_i64(self._dev, self._sel_supports_family, _MTL_GPU_FAMILY_APPLE10))
@@ -475,17 +487,21 @@ class _MetalObjCBridge:
             ver_t = _parse_version_tuple(mac_ver)
             # Base M5 can report supportsFamily(Apple10)==False on some macOS builds while
             # advertising "Apple M5" as device name; check both.
-            if supports_a10 or "m5" in dl or "m6" in dl:
+            if "m6" in dl:
+                gen = "apple11"
+            elif supports_a10 or "m5" in dl:
                 gen = "apple10"
             elif supports_a9 or "m4" in dl:
                 gen = "apple9"
             elif supports_a8 or "m3" in dl:
                 gen = "apple8"
+            elif supports_a7 or "m2" in dl or "m1" in dl:
+                gen = "apple7"
             else:
                 gen = "unknown"
 
-            has_nax = (gen == "apple10") and (not ver_t or ver_t >= (26, 2))
-            return HostMetalInfo(
+            has_nax = (gen in ("apple10", "apple11")) and (not ver_t or ver_t >= (26, 2))
+            info = HostMetalInfo(
                 available=True,
                 device_name=dev_name,
                 gpu_generation=gen,
@@ -493,6 +509,8 @@ class _MetalObjCBridge:
                 supports_metal4=supports_m4,
                 supports_apple10_nax=has_nax,
             )
+            self._cached_host_info = info
+            return info
         finally:
             self._objc.objc_autoreleasePoolPop(pool)
 
@@ -509,12 +527,15 @@ class _MetalObjCBridge:
         lib = 0
         try:
             opts = self._make_compile_options(math_mode=math_mode, language_version=language_version)
+            src_ns = self._nsstr(msl_source)
+            if not src_ns:
+                return False, "NSString conversion failed for MSL source"
             err = ctypes.c_void_p(0)
             lib = int(
                 self._msg_ptr_3ptr(
                     self._dev,
                     self._sel_new_lib,
-                    self._nsstr(msl_source),
+                    src_ns,
                     opts,
                     ctypes.byref(err),
                 )
@@ -545,12 +566,16 @@ class _MetalObjCBridge:
             opts = self._make_compile_options(math_mode=math_mode, language_version=language_version)
             owned.append(opts)
 
+            src_ns = self._nsstr(msl_source)
+            if not src_ns:
+                return {"ok": False, "error": "NSString conversion failed for MSL source"}
+
             err = ctypes.c_void_p(0)
             lib = int(
                 self._msg_ptr_3ptr(
                     self._dev,
                     self._sel_new_lib,
-                    self._nsstr(msl_source),
+                    src_ns,
                     opts,
                     ctypes.byref(err),
                 )
@@ -560,12 +585,17 @@ class _MetalObjCBridge:
                 return {"ok": False, "error": f"compile error: {self._err_str(err)}"}
             owned.append(lib)
 
-            fn = int(self._msg_ptr_ptr(lib, self._sel_new_fn, self._nsstr(func_name)) or 0)
+            fn_ns = self._nsstr(func_name)
+            if not fn_ns:
+                return {"ok": False, "error": f"NSString conversion failed for function name: {func_name}"}
+            fn = int(self._msg_ptr_ptr(lib, self._sel_new_fn, fn_ns) or 0)
             if not fn:
                 return {"ok": False, "error": f"function not found: {func_name}"}
             owned.append(fn)
 
             desc = int(self._msg_ptr(self._cls_pso_desc, self._sel_new) or 0)
+            if not desc:
+                return {"ok": False, "error": "MTLComputePipelineDescriptor new returned NULL"}
             owned.append(desc)
             self._msg_void_ptr(desc, self._sel_set_comp_fn, fn)
 
@@ -590,7 +620,10 @@ class _MetalObjCBridge:
             tg_mem = int(self._msg_u64(pso, self._sel_tg_mem))
 
             adesc = int(self._msg_ptr(self._cls_arch_desc, self._sel_new) or 0)
+            if not adesc:
+                return {"ok": False, "error": "MTLBinaryArchiveDescriptor new returned NULL"}
             owned.append(adesc)
+
             err_arch = ctypes.c_void_p(0)
             arch = int(
                 self._msg_ptr_ptr_ptr(
@@ -605,6 +638,7 @@ class _MetalObjCBridge:
                 return {"ok": False, "error": f"binary archive init error: {self._err_str(err_arch)}"}
             owned.append(arch)
 
+            err_arch.value = 0
             added = bool(
                 self._msg_bool_ptr_ptr(arch, self._sel_add_fn, desc, ctypes.byref(err_arch))
             )
@@ -613,9 +647,11 @@ class _MetalObjCBridge:
 
             with tempfile.TemporaryDirectory(prefix="fs_spill_guard_") as td:
                 out_path = os.path.join(td, "archive.bin")
-                url = int(
-                    self._msg_ptr_ptr(self._cls_nsurl, self._sel_file_url, self._nsstr(out_path)) or 0
-                )
+                out_ns = self._nsstr(out_path)
+                url = int(self._msg_ptr_ptr(self._cls_nsurl, self._sel_file_url, out_ns) or 0) if out_ns else 0
+                if not url:
+                    return {"ok": False, "error": "NSURL fileURLWithPath returned NULL"}
+                err_arch.value = 0
                 saved = bool(
                     self._msg_bool_ptr_ptr(arch, self._sel_serialize, url, ctypes.byref(err_arch))
                 )
@@ -708,7 +744,8 @@ def parse_agx_binary_metadata(arch_bytes: bytes) -> AgxBinaryMetadata:
     Scans embedded 64-bit Mach-O images (``MH_MAGIC_64 = 0xFEEDFACF``) inside a serialized
     ``MTLBinaryArchive``. When multiple Mach-O slices exist, reports the maximum observed
     stack spill byte count (fail-closed worst case). Returns ``stack_spill_bytes=None`` if
-    no ``__GPU_METADATA,__compute`` FlatBuffer table is present.
+    no valid ``__GPU_METADATA,__compute`` FlatBuffer table is present OR if ANY slice's
+    ``__GPU_METADATA,__compute`` section is truncated or fails FlatBuffer bounds validation.
     """
     magic_le = b"\xcf\xfa\xed\xfe"  # MH_MAGIC_64
     n_bytes = len(arch_bytes)
@@ -716,6 +753,39 @@ def parse_agx_binary_metadata(arch_bytes: bytes) -> AgxBinaryMetadata:
     text_bytes: int | None = None
     macho_count = 0
     inner_fields_out: dict[int, int] = {}
+    corrupt = False
+
+    def _read_fb_table(
+        fb: bytes,
+        tbl_pos: int,
+        required_u32_fields: tuple[int, ...] = (),
+    ) -> tuple[dict[int, tuple[int, int]] | None, int]:
+        fb_len = len(fb)
+        if tbl_pos < 0 or tbl_pos + 4 > fb_len:
+            return None, 0
+        vt_rel = struct.unpack_from("<i", fb, tbl_pos)[0]
+        vt_pos = tbl_pos - vt_rel
+        if vt_pos < 0 or vt_pos + 4 > fb_len:
+            return None, 0
+        vt_sz, obj_sz = struct.unpack_from("<HH", fb, vt_pos)
+        if vt_sz < 4 or (vt_sz % 2) != 0 or vt_pos + vt_sz > fb_len:
+            return None, 0
+        if obj_sz < 4 or tbl_pos + obj_sz > fb_len:
+            return None, 0
+        n_f = (vt_sz - 4) // 2
+        out_f: dict[int, tuple[int, int]] = {}
+        for fi in range(n_f):
+            foff = struct.unpack_from("<H", fb, vt_pos + 4 + 2 * fi)[0]
+            if foff == 0:
+                continue
+            if foff < 4 or foff >= obj_sz or tbl_pos + foff >= fb_len:
+                return None, 0
+            if fi in required_u32_fields and (foff + 4 > obj_sz or tbl_pos + foff + 4 > fb_len):
+                return None, 0
+            if foff + 4 <= obj_sz and tbl_pos + foff + 4 <= fb_len:
+                fpos = tbl_pos + foff
+                out_f[fi] = (fpos, int(struct.unpack_from("<I", fb, fpos)[0]))
+        return out_f, n_f
 
     for match in re.finditer(re.escape(magic_le), arch_bytes):
         off = match.start()
@@ -724,29 +794,31 @@ def parse_agx_binary_metadata(arch_bytes: bytes) -> AgxBinaryMetadata:
         _magic, _cputype, _cpusubtype, _filetype, ncmds, sizeofcmds, _flags, _ = struct.unpack_from(
             "<IIIIIIII", arch_bytes, off
         )
-        if ncmds == 0 or ncmds > 128 or off + 32 + sizeofcmds > n_bytes:
+        cmds_end = off + 32 + sizeofcmds
+        if ncmds == 0 or ncmds > 128 or cmds_end > n_bytes:
             continue
 
         pos = off + 32
         sections: list[tuple[str, str, int, int]] = []
         valid = True
         for _ in range(ncmds):
-            if pos + 8 > n_bytes:
+            if pos + 8 > cmds_end:
                 valid = False
                 break
             cmd, cmdsize = struct.unpack_from("<II", arch_bytes, pos)
-            if cmdsize < 8 or pos + cmdsize > n_bytes:
+            if cmdsize < 8 or pos + cmdsize > cmds_end:
                 valid = False
                 break
             if cmd == 0x19:  # LC_SEGMENT_64
-                if pos + 72 > n_bytes:
+                if cmdsize < 72:
                     valid = False
                     break
                 nsects = struct.unpack_from("<I", arch_bytes, pos + 64)[0]
+                if 72 + nsects * 80 > cmdsize:
+                    valid = False
+                    break
                 spos = pos + 72
-                for _ in range(min(nsects, 64)):
-                    if spos + 80 > n_bytes:
-                        break
+                for _ in range(nsects):
                     sectname = arch_bytes[spos : spos + 16].split(b"\x00", 1)[0].decode("ascii", errors="replace")
                     segname = arch_bytes[spos + 16 : spos + 32].split(b"\x00", 1)[0].decode("ascii", errors="replace")
                     _addr, s_size, s_off = struct.unpack_from("<QQI", arch_bytes, spos + 32)
@@ -761,44 +833,39 @@ def parse_agx_binary_metadata(arch_bytes: bytes) -> AgxBinaryMetadata:
         for segname, sectname, s_size, s_off in sections:
             if sectname == "__text":
                 text_bytes = max(text_bytes or 0, s_size)
-            elif segname == "__GPU_METADATA" and sectname == "__compute" and s_size >= 16:
+            elif segname == "__GPU_METADATA" and sectname == "__compute":
                 fb_start = off + s_off
                 fb_end = fb_start + s_size
-                if fb_end > n_bytes:
-                    continue
+                if s_size < 16 or s_off < 32 or fb_end > n_bytes:
+                    corrupt = True
+                    break
                 fb = arch_bytes[fb_start:fb_end]
-
-                def _read_fb_table(tbl_pos: int) -> dict[int, tuple[int, int]]:
-                    out_f: dict[int, tuple[int, int]] = {}
-                    if tbl_pos < 0 or tbl_pos + 4 > len(fb):
-                        return out_f
-                    vt_rel = struct.unpack_from("<i", fb, tbl_pos)[0]
-                    vt_pos = tbl_pos - vt_rel
-                    if vt_pos < 0 or vt_pos + 4 > len(fb):
-                        return out_f
-                    vt_sz, _obj_sz = struct.unpack_from("<HH", fb, vt_pos)
-                    n_f = max(0, (vt_sz - 4) // 2)
-                    for fi in range(min(n_f, 64)):
-                        if vt_pos + 4 + 2 * fi + 2 > len(fb):
-                            break
-                        foff = struct.unpack_from("<H", fb, vt_pos + 4 + 2 * fi)[0]
-                        if foff and tbl_pos + foff + 4 <= len(fb):
-                            fpos = tbl_pos + foff
-                            out_f[fi] = (fpos, int(struct.unpack_from("<I", fb, fpos)[0]))
-                    return out_f
-
                 root = struct.unpack_from("<I", fb, 0)[0]
-                root_fields = _read_fb_table(root)
-                if 0 in root_fields:
-                    f0_pos, f0_val = root_fields[0]
-                    inner_fields = _read_fb_table(f0_pos + f0_val)
-                    # FlatBuffers omits default-zero scalar fields, so missing field 14 == 0 B
-                    if inner_fields:
-                        spill = int(inner_fields[14][1]) if 14 in inner_fields else 0
-                        stack_spill_bytes = (
-                            spill if stack_spill_bytes is None else max(stack_spill_bytes, spill)
-                        )
-                        inner_fields_out = {k: v[1] for k, v in inner_fields.items()}
+                root_fields, _ = _read_fb_table(fb, root, required_u32_fields=(0,))
+                if root_fields is None or 0 not in root_fields:
+                    corrupt = True
+                    break
+                f0_pos, f0_val = root_fields[0]
+                inner_fields, inner_n_f = _read_fb_table(fb, f0_pos + f0_val, required_u32_fields=(14,))
+                if inner_fields is None or inner_n_f == 0:
+                    corrupt = True
+                    break
+                # FlatBuffers omits default-zero scalar fields; validated vtable + object bounds guarantee 0 B
+                spill = int(inner_fields[14][1]) if 14 in inner_fields else 0
+                if stack_spill_bytes is None or spill > stack_spill_bytes:
+                    stack_spill_bytes = spill
+                    inner_fields_out = {k: v[1] for k, v in inner_fields.items()}
+        if corrupt:
+            break
+
+    if corrupt:
+        return AgxBinaryMetadata(
+            stack_spill_bytes=None,
+            text_bytes=text_bytes,
+            macho_count=macho_count,
+            archive_bytes=n_bytes,
+            inner_fields={},
+        )
 
     return AgxBinaryMetadata(
         stack_spill_bytes=stack_spill_bytes,
@@ -816,9 +883,9 @@ def parse_agx_binary_metadata(arch_bytes: bytes) -> AgxBinaryMetadata:
 def _apply_address_space(ctype: str, *, is_out: bool, input_address_space: Literal["device", "constant"]) -> str:
     if is_out or input_address_space == "device":
         return ctype
-    # Convert read-only input `const device ...` -> `const constant ...`
-    if re.search(r"\bconst\s+device\b", ctype):
-        return re.sub(r"\bconst\s+device\b", "const constant", ctype, count=1)
+    # Convert read-only input `const device ...` or `device const ...` -> `const constant ...`
+    if re.search(r"\b(?:const\s+device|device\s+const)\b", ctype):
+        return re.sub(r"\b(?:const\s+device|device\s+const)\b", "const constant", ctype, count=1)
     if re.search(r"\bdevice\b", ctype):
         return re.sub(r"\bdevice\b", "const constant", ctype, count=1)
     return ctype
@@ -1013,11 +1080,6 @@ def _extract_concise_error(err: str, max_lines: int = 3, max_chars: int = 320) -
     return " | ".join(lines[:max_lines])[:max_chars]
 
 
-def _is_const_address_space_error(err: str) -> bool:
-    low = (err or "").lower()
-    return any(pat in low for pat in _CONST_ADDR_ERR_PATTERNS)
-
-
 def _gpu_gen_meets(host_gen: str, min_gen: str | None) -> bool:
     if min_gen is None:
         return True
@@ -1032,6 +1094,67 @@ def _needs_metal4_lang_version(msl_source: str) -> bool:
         or "<metal_tensor>" in msl_source
         or "mpp::" in msl_source
     )
+
+
+def _rewrite_raw_msl_signature_to_constant(msl_source: str, func_name: str | None = None) -> str | None:
+    """Rewrite read-only ``const device`` / ``device const`` kernel parameters to ``const constant``.
+
+    Uses balanced-parenthesis scanning (handling ``[[buffer(N)]]`` and comments) so all
+    parameters in the kernel signature are rewritten, never truncating at ``buffer(0)``.
+    """
+    m_hdr = None
+    if func_name:
+        m_hdr = re.search(
+            rf"(?:kernel|\[\[\s*kernel\s*\]\])\s+void\s+{re.escape(func_name)}\s*\(",
+            msl_source,
+        )
+    if m_hdr is None:
+        m_hdr = re.search(r"(?:kernel|\[\[\s*kernel\s*\]\])\s+void\s+\w+\s*\(", msl_source)
+    if m_hdr is None:
+        return None
+
+    sig_start = m_hdr.end()
+    depth = 1
+    i = sig_start
+    n = len(msl_source)
+    while i < n and depth > 0:
+        ch = msl_source[i]
+        if ch == "/" and i + 1 < n and msl_source[i + 1] == "/":
+            nl = msl_source.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and msl_source[i + 1] == "*":
+            end_blk = msl_source.find("*/", i + 2)
+            i = n if end_blk == -1 else end_blk + 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if msl_source[i] == "\\":
+                    i += 2
+                    continue
+                if msl_source[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        i += 1
+
+    if depth != 0:
+        return None
+    sig_end = i
+    sig_text = msl_source[sig_start:sig_end]
+    if not re.search(r"\b(?:const\s+device|device\s+const)\b", sig_text):
+        return None
+    sig_const = re.sub(r"\b(?:const\s+device|device\s+const)\b", "const constant", sig_text)
+    return msl_source[:sig_start] + sig_const + msl_source[sig_end:]
 
 
 def compile_and_inspect_msl(
@@ -1050,7 +1173,25 @@ def compile_and_inspect_msl(
     bridge = _get_bridge()
     eff_key = key or f"{module}::{func_name}"
     eff_label = label or func_name
-    lang_ver = _MTL_LANG_VERSION_4_0 if _needs_metal4_lang_version(msl_source) else None
+    needs_m4 = _needs_metal4_lang_version(msl_source)
+    if needs_m4 and not bridge.host_info().supports_metal4:
+        return KernelAuditResult(
+            key=eff_key,
+            package=package,
+            module=module,
+            label=eff_label,
+            status="compile_error",
+            compile_ok=False,
+            spill_bytes=None,
+            tg_sram_bytes=None,
+            max_threads=None,
+            thread_execution_width=None,
+            text_bytes=None,
+            const_device_violation=False,
+            compile_error="Metal 4 language features require a Metal 4 capable host (macOS 26+)",
+            hot_path=hot_path,
+        )
+    lang_ver = _MTL_LANG_VERSION_4_0 if needs_m4 else None
 
     comp = bridge.compile_to_archive(msl_source, func_name, math_mode=math_mode, language_version=lang_ver)
     if not comp.get("ok"):
@@ -1086,7 +1227,7 @@ def compile_and_inspect_msl(
             thread_execution_width=int(comp["thread_execution_width"]),
             text_bytes=meta.text_bytes,
             const_device_violation=False,
-            compile_error="AGX Mach-O __GPU_METADATA,__compute section missing in serialized archive",
+            compile_error="AGX Mach-O __GPU_METADATA,__compute section missing or corrupt in serialized archive",
             hot_path=hot_path,
         )
 
@@ -1096,9 +1237,11 @@ def compile_and_inspect_msl(
         c_ok, c_raw_err = bridge.check_frontend(
             const_msl_source, math_mode=math_mode, language_version=lang_ver
         )
-        if not c_ok and _is_const_address_space_error(c_raw_err):
+        # Because `msl_source` already compiled cleanly with `device` inputs, ANY failure
+        # when read-only inputs are promoted to `const constant` is a const-device violation.
+        if not c_ok:
             const_violation = True
-            const_err = _extract_concise_error(c_raw_err, max_lines=2, max_chars=240)
+            const_err = _extract_concise_error(c_raw_err, max_lines=2, max_chars=240) or "const constant compile failure"
 
     return KernelAuditResult(
         key=eff_key,
@@ -1184,13 +1327,11 @@ def audit_kernel_spec(
 
     if spec.raw_msl is not None:
         msl_dev = spec.raw_msl
-        msl_const = None
-        if spec.check_const_device and "const device " in msl_dev:
-            # Convert kernel signature parameters only when raw_msl is passed
-            m_sig = re.search(r"kernel\s+void\s+\w+\s*\(([^)]*)\)", msl_dev, flags=re.S)
-            if m_sig:
-                sig_const = re.sub(r"\bconst\s+device\b", "const constant", m_sig.group(1))
-                msl_const = msl_dev[: m_sig.start(1)] + sig_const + msl_dev[m_sig.end(1) :]
+        msl_const = (
+            _rewrite_raw_msl_signature_to_constant(msl_dev, func_name=fn)
+            if spec.check_const_device
+            else None
+        )
     else:
         msl_dev = build_standalone_msl(
             fn,
@@ -1294,14 +1435,13 @@ def discover_metal_kernel_modules(
             mod_name = ".".join(mod_parts)
             if mod_name == "fast_shared.spill_guard":
                 continue
-            try:
-                tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-            except SyntaxError:
-                continue
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
             has_call = any(
                 isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "metal_kernel"
+                and (
+                    (isinstance(node.func, ast.Attribute) and node.func.attr == "metal_kernel")
+                    or (isinstance(node.func, ast.Name) and node.func.id == "metal_kernel")
+                )
                 for node in ast.walk(tree)
             )
             if has_call:
@@ -1339,22 +1479,161 @@ class _CapturedKernelStub:
         raise _CaptureStop()
 
 
-def _clear_module_caches(mod: Any) -> None:
-    for attr in dir(mod):
+def _contains_stub(obj: Any, _seen: set[int] | None = None, _depth: int = 0) -> bool:
+    """Return True if ``obj`` is or transitively contains a ``_CapturedKernelStub``."""
+    if isinstance(obj, _CapturedKernelStub):
+        return True
+    if _depth > 6 or obj is None or isinstance(obj, (str, bytes, int, float, bool, type)):
+        return False
+    if _seen is None:
+        _seen = set()
+    oid = id(obj)
+    if oid in _seen:
+        return False
+    _seen.add(oid)
+    if isinstance(obj, dict):
+        return any(
+            _contains_stub(k, _seen, _depth + 1) or _contains_stub(v, _seen, _depth + 1)
+            for k, v in obj.items()
+        )
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return any(_contains_stub(item, _seen, _depth + 1) for item in obj)
+    closure = getattr(obj, "__closure__", None)
+    if closure:
+        for cell in closure:
+            try:
+                if _contains_stub(cell.cell_contents, _seen, _depth + 1):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _is_kernel_cache_attr(attr: str, obj: Any) -> bool:
+    """Identify module-level kernel cache dicts, singletons, tuples, and ops dicts."""
+    if attr.startswith("__"):
+        return False
+    if (
+        hasattr(obj, "cache_clear")
+        or inspect.isroutine(obj)
+        or inspect.ismodule(obj)
+        or isinstance(obj, (type, str, bytes, int, float, bool))
+    ):
+        return False
+    upper = attr.upper()
+    if isinstance(obj, dict):
+        if upper.endswith(("_HEADER_CACHE", "_NP_CACHE", "_LUTS_CACHE", "_TABLES_CACHE", "_CAP_CACHE", "_NAX_CACHE")):
+            return False
+        if upper.endswith(("_KERNELS", "_KERNEL_CACHE", "_CACHE", "_OPS")) or upper.startswith("_KERN_"):
+            if obj and all(isinstance(v, (str, int, float, bool)) for v in obj.values()):
+                return False
+            return True
+        return False
+    # Singleton / tuple / Optional kernel cache globals (e.g. _KERN_NOBIAS, _ARGMAX_CONF_KERNEL,
+    # _FUSED_PRE_KERN, _METAL_KERNELS, _RESIDUAL_CLAMP_OPS, _E8_ENC_KERNEL, etc.)
+    return upper.endswith(("_KERNEL", "_KERN", "_KERNELS", "_KERNEL_CACHE", "_OPS")) or upper.startswith("_KERN_")
+
+
+def _snapshot_and_clear_module_caches(mod: Any) -> list[tuple[str, str, Any]]:
+    """Save module-level kernel caches before capture and clear them so builders rebuild."""
+    saved: list[tuple[str, str, Any]] = []
+    for attr, obj in list(vars(mod).items()):
         if attr.startswith("__"):
             continue
-        obj = getattr(mod, attr, None)
-        upper = attr.upper()
-        if isinstance(obj, dict) and upper.endswith(("_KERNELS", "_KERNEL_CACHE", "_CACHE", "_OPS")):
-            # Never clear constant lookup tables whose values are plain strings/ints
-            if obj and all(isinstance(v, (str, int, float, bool)) for v in obj.values()):
-                continue
-            obj.clear()
-        elif hasattr(obj, "cache_clear"):
+        if hasattr(obj, "cache_clear"):
             try:
                 obj.cache_clear()
             except Exception:
                 pass
+            continue
+        if _is_kernel_cache_attr(attr, obj):
+            if isinstance(obj, dict):
+                saved.append(("dict", attr, dict(obj)))
+                obj.clear()
+            else:
+                saved.append(("attr", attr, obj))
+                setattr(mod, attr, None)
+    return saved
+
+
+def _scrub_module_stubs(mod: Any) -> None:
+    """Remove any ``_CapturedKernelStub`` references left in module globals or caches."""
+    for attr, obj in list(vars(mod).items()):
+        if attr.startswith("__"):
+            continue
+        if hasattr(obj, "cache_clear"):
+            try:
+                obj.cache_clear()
+            except Exception:
+                pass
+            continue
+        if isinstance(obj, _CapturedKernelStub):
+            setattr(mod, attr, None)
+        elif isinstance(obj, dict):
+            bad_keys = [k for k, v in obj.items() if _contains_stub(k) or _contains_stub(v)]
+            for k in bad_keys:
+                obj.pop(k, None)
+        elif isinstance(obj, list):
+            if any(_contains_stub(item) for item in obj):
+                obj[:] = [item for item in obj if not _contains_stub(item)]
+        elif isinstance(obj, set):
+            bad_items = [item for item in obj if _contains_stub(item)]
+            for item in bad_items:
+                obj.discard(item)
+        elif isinstance(obj, tuple) and _contains_stub(obj):
+            setattr(mod, attr, None)
+        elif _contains_stub(obj):
+            setattr(mod, attr, None)
+
+
+def _restore_and_scrub_module(mod: Any, saved: Sequence[tuple[str, str, Any]]) -> None:
+    """Restore snapshotted pre-capture caches and scrub any leaked ``_CapturedKernelStub`` refs."""
+    for kind, attr, orig_val in saved:
+        if kind == "dict":
+            cur = getattr(mod, attr, None)
+            if isinstance(cur, dict):
+                cur.clear()
+                cur.update(orig_val)
+            else:
+                setattr(mod, attr, dict(orig_val))
+        else:
+            setattr(mod, attr, orig_val)
+    _scrub_module_stubs(mod)
+
+
+def find_captured_stub_leaks(modules: Mapping[str, Any] | None = None) -> list[str]:
+    """Scan loaded modules and report any attribute still holding a ``_CapturedKernelStub``."""
+    mods = sys.modules if modules is None else modules
+    leaks: list[str] = []
+    for mod_name, mod in list(mods.items()):
+        if mod is None or mod_name == __name__:
+            continue
+        try:
+            mod_vars = vars(mod)
+        except TypeError:
+            continue
+        for attr, obj in list(mod_vars.items()):
+            if attr.startswith("__"):
+                continue
+            if _contains_stub(obj):
+                leaks.append(f"{mod_name}.{attr}")
+    return sorted(leaks)
+
+
+def _scrub_sys_modules_stubs() -> None:
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or mod_name == __name__:
+            continue
+        try:
+            mod_vars = vars(mod)
+        except TypeError:
+            continue
+        for attr, obj in list(mod_vars.items()):
+            if attr.startswith("__"):
+                continue
+            if _contains_stub(obj):
+                _scrub_module_stubs(mod)
+                break
 
 
 def _extract_math_mode(compile_options: Any) -> str:
@@ -1415,14 +1694,15 @@ def _capture_kernels(
 def _capture_module_import_kernels(module_name: str, file_path: Path) -> list[dict[str, Any]]:
     """Execute a module in an isolated temporary module namespace to capture top-level kernels."""
     def _load() -> None:
-        tmp_name = f"_spill_guard_iso_{module_name.replace('.', '_')}"
+        if "." in module_name:
+            pkg, leaf = module_name.rsplit(".", 1)
+            tmp_name = f"{pkg}._spill_guard_iso_{leaf}"
+        else:
+            tmp_name = f"_spill_guard_iso_{module_name}"
         spec = importlib.util.spec_from_file_location(tmp_name, str(file_path))
         if spec is None or spec.loader is None:
             raise RuntimeError(f"Cannot load module spec for {file_path}")
         mod = importlib.util.module_from_spec(spec)
-        # Preserve package context for relative imports
-        if "." in module_name:
-            mod.__package__ = module_name.rsplit(".", 1)[0]
         sys.modules[tmp_name] = mod
         try:
             spec.loader.exec_module(mod)
@@ -1505,10 +1785,9 @@ class _CollectorCtx:
         stop_after: int | None = None,
         pick_index: int = -1,
     ) -> None:
-        _clear_module_caches(mod)
+        saved = _snapshot_and_clear_module_caches(mod)
         try:
             recs = _capture_kernels(fn_call, stop_after=stop_after)
-            _clear_module_caches(mod)
             if not recs:
                 raise RuntimeError("Builder returned without invoking mx.fast.metal_kernel")
             self.add_captured(
@@ -1523,7 +1802,6 @@ class _CollectorCtx:
                 check_const_device=check_const_device,
             )
         except Exception as exc:
-            _clear_module_caches(mod)
             self.specs.append(
                 KernelAuditSpec(
                     key=f"{self.module}::{label}",
@@ -1534,6 +1812,8 @@ class _CollectorCtx:
                     capture_error=f"capture error: {exc}",
                 )
             )
+        finally:
+            _restore_and_scrub_module(mod, saved)
 
     def capture_many(
         self,
@@ -1551,10 +1831,9 @@ class _CollectorCtx:
         stop_after: int | None = None,
         per_name_overrides: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
-        _clear_module_caches(mod)
+        saved = _snapshot_and_clear_module_caches(mod)
         try:
             recs = _capture_kernels(fn_call, stop_after=stop_after)
-            _clear_module_caches(mod)
             if not recs:
                 raise RuntimeError("Builder returned without invoking mx.fast.metal_kernel")
             seen: dict[str, int] = {}
@@ -1580,7 +1859,6 @@ class _CollectorCtx:
                     check_const_device=bool(extra.get("check_const_device", check_const_device)),
                 )
         except Exception as exc:
-            _clear_module_caches(mod)
             self.specs.append(
                 KernelAuditSpec(
                     key=f"{self.module}::{prefix}capture",
@@ -1591,6 +1869,8 @@ class _CollectorCtx:
                     capture_error=f"capture error: {exc}",
                 )
             )
+        finally:
+            _restore_and_scrub_module(mod, saved)
 
 
 # ---------------------------------------------------------------------------
@@ -1608,7 +1888,12 @@ def _collect_fast_shared_l5_metal(ctx: _CollectorCtx) -> None:
             lambda bs=block_size: lm._get_rht_kernel(bs, mx.bfloat16, mx.bfloat16, False),
             hot_path="L5 FWHT activation transform",
             t_metal="bfloat16_t",
-            buf_overrides={"x": "const device bfloat16_t*", "signs": "const device int8_t*", "out": "device bfloat16_t*"},
+            buf_overrides={
+                "x_in": "const device bfloat16_t*",
+                "sign_bits": "const device uint*",
+                "params": "const device uint*",
+                "x_out": "device bfloat16_t*",
+            },
         )
     for bt in (2, 4):
         for r, rn in ((3, 2), (4, 2), (5, 1)):
@@ -2074,7 +2359,6 @@ def _collect_fast_shared_gdn_kernels(ctx: _CollectorCtx) -> None:
             "l_arr": "const device int*",
         },
     )
-    gdn._GDN_CHUNK_WY_PREP_KERNEL = None
     ctx.capture_one(
         "gdn_chunk_wy_prep_c32",
         gdn,
@@ -2265,7 +2549,6 @@ def _collect_fast_shared_topk_metal(ctx: _CollectorCtx) -> None:
 def _collect_fast_shared_subspace_adapter(ctx: _CollectorCtx) -> None:
     from fast_shared import subspace_adapter as sa
 
-    sa._RESIDUAL_CLAMP_OPS = None
     ctx.capture_many(
         sa,
         lambda: sa._get_residual_norm_clamp_ops(),
@@ -2282,9 +2565,7 @@ def _collect_fast_shared_subspace_adapter(ctx: _CollectorCtx) -> None:
             "grad_delta": "device bfloat16_t*",
         },
     )
-    sa._RESIDUAL_CLAMP_OPS = None
     if hasattr(sa, "_get_rms_normalize_ops"):
-        sa._RMS_NORM_OPS = None
         ctx.capture_many(
             sa,
             lambda: sa._get_rms_normalize_ops(),
@@ -2300,7 +2581,6 @@ def _collect_fast_shared_subspace_adapter(ctx: _CollectorCtx) -> None:
                 "grad_x": "device bfloat16_t*",
             },
         )
-        sa._RMS_NORM_OPS = None
 
 
 def _collect_fast_shared_moe_router_metal(ctx: _CollectorCtx) -> None:
@@ -2316,7 +2596,7 @@ def _collect_fast_shared_moe_router_metal(ctx: _CollectorCtx) -> None:
             template_defs={"IT": "bfloat16_t", "WT": "bfloat16_t"},
             buf_overrides={
                 "x": "const device bfloat16_t*",
-                "w": "const device bfloat16_t*",
+                "gate_w": "const device bfloat16_t*",
                 "bias": "const device float*",
                 "logits": "device float*",
             },
@@ -3683,26 +3963,29 @@ def collect_repo_kernels(
     mod_filter = set(modules) if modules else None
 
     specs: list[KernelAuditSpec] = []
-    for mod_name in sorted(MODULE_COLLECTORS.keys()):
-        pkg_name, collector = MODULE_COLLECTORS[mod_name]
-        if pkg_filter is not None and pkg_name not in pkg_filter:
-            continue
-        if mod_filter is not None and mod_name not in mod_filter:
-            continue
-        ctx = _CollectorCtx(repo_root, pkg_name, mod_name)
-        try:
-            collector(ctx)
-        except Exception as exc:
-            ctx.specs.append(
-                KernelAuditSpec(
-                    key=f"{mod_name}::collector_error",
-                    package=pkg_name,
-                    module=mod_name,
-                    label="collector_error",
-                    capture_error=f"collector failed: {exc}",
+    try:
+        for mod_name in sorted(MODULE_COLLECTORS.keys()):
+            pkg_name, collector = MODULE_COLLECTORS[mod_name]
+            if pkg_filter is not None and pkg_name not in pkg_filter:
+                continue
+            if mod_filter is not None and mod_name not in mod_filter:
+                continue
+            ctx = _CollectorCtx(repo_root, pkg_name, mod_name)
+            try:
+                collector(ctx)
+            except Exception as exc:
+                ctx.specs.append(
+                    KernelAuditSpec(
+                        key=f"{mod_name}::collector_error",
+                        package=pkg_name,
+                        module=mod_name,
+                        label="collector_error",
+                        capture_error=f"collector failed: {exc}",
+                    )
                 )
-            )
-        specs.extend(ctx.specs)
+            specs.extend(ctx.specs)
+    finally:
+        _scrub_sys_modules_stubs()
     return specs
 
 
@@ -3722,19 +4005,31 @@ def _parse_baseline_entry(raw: Any) -> tuple[int, bool]:
 
 
 def _extract_arch_kernels(baseline: Mapping[str, Any] | None, gpu_generation: str) -> dict[str, Any] | None:
-    if baseline is None:
+    if baseline is None or not isinstance(baseline, Mapping):
         return None
-    if "architectures" in baseline and isinstance(baseline["architectures"], Mapping):
-        arch_sec = baseline["architectures"].get(gpu_generation)
+    if "architectures" in baseline:
+        archs = baseline["architectures"]
+        if not isinstance(archs, Mapping):
+            return None
+        arch_sec = archs.get(gpu_generation)
         if not isinstance(arch_sec, Mapping):
             return None
-        kernels = arch_sec.get("kernels", {})
-        return dict(kernels) if isinstance(kernels, Mapping) else {}
+        kernels = arch_sec.get("kernels")
+        if not isinstance(kernels, Mapping):
+            return None
+        return dict(kernels)
+    if "schema_version" in baseline:
+        return None
     # Support flat ``{"apple9": {...}}`` or direct ``{key: spill_bytes}`` in unit tests
-    if gpu_generation in baseline and isinstance(baseline[gpu_generation], Mapping):
+    arch_keys = set(_GPU_GEN_ORDER.keys()) | {"unknown"}
+    if any(k in arch_keys for k in baseline):
+        if gpu_generation not in baseline:
+            return None
         sub = baseline[gpu_generation]
-        if "kernels" in sub and isinstance(sub["kernels"], Mapping):
-            return dict(sub["kernels"])
+        if not isinstance(sub, Mapping):
+            return None
+        if "kernels" in sub:
+            return dict(sub["kernels"]) if isinstance(sub["kernels"], Mapping) else None
         return dict(sub)
     return dict(baseline)
 
@@ -3848,7 +4143,7 @@ def evaluate_ratchet(
                     "module": res.module,
                 })
 
-            if sp > 0:
+            if 0 < sp <= base_spill:
                 legacy_spills.append({
                     "key": res.key,
                     "module": res.module,
@@ -3892,7 +4187,7 @@ def build_baseline_document(
     architectures: dict[str, Any] = {}
     if isinstance(existing_baseline, Mapping) and isinstance(existing_baseline.get("architectures"), Mapping):
         for arch_k, arch_v in existing_baseline["architectures"].items():
-            architectures[str(arch_k)] = arch_v
+            architectures[str(arch_k)] = copy.deepcopy(arch_v)
 
     ok_res = [r for r in results if r.status == "ok" and r.compile_ok and r.spill_bytes is not None]
     skipped = sum(1 for r in results if r.status == "skipped")
@@ -3923,6 +4218,10 @@ def build_baseline_document(
         },
         "kernels": kernels_map,
     }
+    ordered_architectures = {
+        k: architectures[k]
+        for k in sorted(architectures.keys(), key=lambda ak: (_GPU_GEN_ORDER.get(ak, 999), ak))
+    }
 
     return {
         "schema_version": 1,
@@ -3930,7 +4229,7 @@ def build_baseline_document(
             "Shrink-only Apple Silicon AGX Mach-O Field-14 stack-spill and const-device ratchet baseline. "
             "Kernels absent from `kernels` have an implicit 0 B / zero const-device budget."
         ),
-        "architectures": architectures,
+        "architectures": ordered_architectures,
     }
 
 
@@ -4037,6 +4336,7 @@ __all__ = [
     "detect_host_metal_info",
     "discover_metal_kernel_modules",
     "evaluate_ratchet",
+    "find_captured_stub_leaks",
     "format_audit_report",
     "is_metal_compiler_available",
     "load_baseline",

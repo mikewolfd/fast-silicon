@@ -64,7 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--update-baseline",
-        action="store_true",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
         help="Write/update the baseline JSON for the host GPU generation (preserves other architectures).",
     )
     parser.add_argument(
@@ -116,15 +119,59 @@ def main(argv: list[str] | None = None) -> int:
     from fast_shared import spill_guard as sg  # noqa: PLC0415
 
     args = build_parser().parse_args(argv)
-    if args.strict and args.baseline is not None and not args.update_baseline:
-        print("Error: --strict and --baseline are mutually exclusive.", file=sys.stderr)
-        return 2
-    if args.update_baseline and args.baseline is None:
-        args.baseline = args.repo_root / "configs" / "metal_spill_baseline.json"
+    update_baseline = args.update_baseline is not None
+    if update_baseline and args.update_baseline:
+        if args.baseline is not None and Path(args.update_baseline) != args.baseline:
+            print("Error: conflicting paths passed to --baseline and --update-baseline.", file=sys.stderr)
+            return 2
+        args.baseline = Path(args.update_baseline)
 
-    repo_root = args.repo_root.resolve()
     packages = _parse_csv_or_list(args.packages)
     modules = _parse_csv_or_list(args.modules)
+
+    if update_baseline:
+        forbidden: list[str] = []
+        if args.strict:
+            forbidden.append("--strict")
+        if packages:
+            forbidden.append("--packages")
+        if modules:
+            forbidden.append("--modules")
+        if args.skip_ast_check:
+            forbidden.append("--skip-ast-check")
+        if forbidden:
+            print(
+                f"Error: --update-baseline cannot be combined with {', '.join(forbidden)} "
+                "(must audit the full repo with AST coverage enabled).",
+                file=sys.stderr,
+            )
+            return 2
+        if args.baseline is None:
+            args.baseline = args.repo_root / "configs" / "metal_spill_baseline.json"
+    elif args.strict and args.baseline is not None:
+        print("Error: --strict and --baseline are mutually exclusive.", file=sys.stderr)
+        return 2
+
+    known_packages = sorted({pkg for pkg, _ in sg.MODULE_COLLECTORS.values()})
+    if packages is not None:
+        unknown_pkgs = sorted(set(packages) - set(known_packages))
+        if unknown_pkgs:
+            print(
+                f"Error: unknown --packages: {', '.join(unknown_pkgs)}. "
+                f"Known packages: {', '.join(known_packages)}",
+                file=sys.stderr,
+            )
+            return 2
+    if modules is not None:
+        unknown_mods = sorted(set(modules) - set(sg.MODULE_COLLECTORS.keys()))
+        if unknown_mods:
+            print(
+                f"Error: unknown --modules: {', '.join(unknown_mods)}.",
+                file=sys.stderr,
+            )
+            return 2
+
+    repo_root = args.repo_root.resolve()
 
     host_info = sg.detect_host_metal_info()
     if not host_info.available:
@@ -141,10 +188,17 @@ def main(argv: list[str] | None = None) -> int:
         unregistered = sg.check_registry_coverage(repo_root, packages=packages)
 
     specs = sg.collect_repo_kernels(repo_root, packages=packages, modules=modules)
+    if not specs:
+        print(
+            "Error: no Metal kernels matched the specified filter (--packages / --modules).",
+            file=sys.stderr,
+        )
+        return 2
+
     results = sg.audit_kernel_specs(specs, max_workers=max(1, int(args.jobs)), host_info=host_info)
     elapsed = time.perf_counter() - t0
 
-    if args.update_baseline:
+    if update_baseline:
         assert args.baseline is not None
         compile_errs = [r for r in results if r.status not in ("ok", "skipped")]
         if compile_errs or unregistered:
