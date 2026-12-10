@@ -29,7 +29,203 @@ from pathlib import Path
 import time
 import mpmath as mp
 import numpy as np
-from scipy.optimize import linprog
+from types import SimpleNamespace
+
+
+def _simplex_max_std(c: np.ndarray, A: np.ndarray, b: np.ndarray, max_iter: int = 2000):
+    """Self-contained pure-NumPy Two-Phase Simplex solver for:
+        max c^T x   s.t.  A x = b,  x >= 0
+    Returns (success, x_opt, y_dual) where y_dual satisfies A^T y_dual >= c at optimality.
+    Uses Dantzig's rule with automatic Bland's anti-cycling fallback, exact Phase-I
+    infeasibility detection, redundant-row elimination, and strict post-solve primal/dual checks.
+    """
+    A_orig = np.asarray(A, dtype=np.float64)
+    b_orig = np.asarray(b, dtype=np.float64)
+    c_orig = np.asarray(c, dtype=np.float64)
+    A = A_orig.copy()
+    b = b_orig.copy()
+    c = c_orig.copy()
+    m, n = A.shape
+    row_sgn = np.where(b < 0.0, -1.0, 1.0)
+    A *= row_sgn[:, None]
+    b *= row_sgn
+    b_scale = 1.0 + (float(np.max(np.abs(b))) if m > 0 else 0.0)
+    c_scale = 1.0 + (float(np.max(np.abs(c))) if n > 0 else 0.0)
+
+    def run_phase(tab: np.ndarray, basis: list[int], n_rows: int, n_cols: int) -> bool:
+        stall = 0
+        prev_obj = tab[-1, -1]
+        for _ in range(max_iter):
+            rc = tab[-1, :n_cols]
+            if stall > 25:
+                # Bland's rule: smallest index with strictly positive reduced cost
+                cands = np.flatnonzero(rc > 1e-11)
+                if len(cands) == 0:
+                    return True
+                enter = int(cands[0])
+            else:
+                enter = int(np.argmax(rc))
+                if rc[enter] <= 1e-11:
+                    return True
+            col = tab[:n_rows, enter]
+            pos = np.flatnonzero(col > 1e-12)
+            if len(pos) == 0:
+                return False  # Unbounded
+            ratios = tab[pos, -1] / col[pos]
+            min_r = float(np.min(ratios))
+            ties = pos[ratios <= min_r + 1e-13 * (1.0 + abs(min_r))]
+            if len(ties) > 1 and stall > 25:
+                leave = int(min(ties, key=lambda r: basis[r]))
+            else:
+                leave = int(ties[0])
+            piv = tab[leave, enter]
+            tab[leave, :] /= piv
+            for r in range(n_rows + 1):
+                if r != leave and tab[r, enter] != 0.0:
+                    tab[r, :] -= tab[r, enter] * tab[leave, :]
+            basis[leave] = enter
+            if abs(tab[-1, -1] - prev_obj) <= 1e-13 * (1.0 + abs(prev_obj)):
+                stall += 1
+            else:
+                stall = 0
+                prev_obj = tab[-1, -1]
+        return False
+
+    # Phase I: minimize sum of artificials <=> maximize -sum(a_i).
+    # In this tableau convention, tab1[-1, -1] stores -(Phase I obj) = +sum(a_i) >= 0!
+    n_tot = n + m
+    tab1 = np.zeros((m + 1, n_tot + 1), dtype=np.float64)
+    tab1[:m, :n] = A
+    tab1[:m, n:n_tot] = np.eye(m, dtype=np.float64)
+    tab1[:m, -1] = b
+    tab1[-1, n:n_tot] = -1.0
+    basis = list(range(n, n_tot))
+    # Eliminate artificials from objective row => tab1[-1, -1] = +sum(b_i) >= 0
+    tab1[-1, :] += np.sum(tab1[:m, :], axis=0)
+    if not run_phase(tab1, basis, m, n_tot):
+        return False, None, None
+    # Strictly infeasible if sum(a_i) > 1e-7 * b_scale (or negative numerical breakdown)
+    if abs(tab1[-1, -1]) > 1e-7 * b_scale:
+        return False, None, None
+    for r in range(m):
+        if basis[r] >= n and abs(tab1[r, -1]) > 1e-7 * b_scale:
+            return False, None, None
+
+    # Cleanly remove degenerate (zero-RHS) artificial variables from basis, or drop redundant 0*x=0 rows
+    keep_rows: list[int] = []
+    for r in range(m):
+        if basis[r] >= n:
+            if abs(tab1[r, -1]) > 1e-7 * b_scale:
+                return False, None, None
+            row_abs = np.abs(tab1[r, :n])
+            enter = int(np.argmax(row_abs))
+            if row_abs[enter] > 1e-10:
+                tab1[r, :] /= tab1[r, enter]
+                for rr in range(m):
+                    if rr != r and tab1[rr, enter] != 0.0:
+                        tab1[rr, :] -= tab1[rr, enter] * tab1[r, :]
+                basis[r] = enter
+                keep_rows.append(r)
+            else:
+                # All non-artificial entries are 0 and |rhs| <= 1e-7 * b_scale: redundant equality row
+                continue
+        else:
+            keep_rows.append(r)
+
+    m_eff = len(keep_rows)
+    if m_eff == 0:
+        # All equality constraints were 0*x = 0: bounded iff c <= 0
+        if np.any(c > 1e-11 * c_scale):
+            return False, None, None
+        x = np.zeros(n, dtype=np.float64)
+        y_dual = np.zeros(m, dtype=np.float64)
+        return True, x, y_dual
+
+    # Phase II: drop artificials and redundant rows, verify non-negative RHS (NEVER silently clamp negative RHS!)
+    rhs_eff = tab1[keep_rows, -1]
+    if float(np.min(rhs_eff)) < -1e-7 * b_scale:
+        return False, None, None
+    basis_eff = [basis[r] for r in keep_rows]
+    if any(bj >= n for bj in basis_eff):
+        return False, None, None
+
+    tab2 = np.zeros((m_eff + 1, n + 1), dtype=np.float64)
+    tab2[:m_eff, :n] = tab1[keep_rows, :n]
+    tab2[:m_eff, -1] = np.where(rhs_eff < 0.0, 0.0, rhs_eff)
+    tab2[-1, :n] = c
+    for r in range(m_eff):
+        bj = basis_eff[r]
+        if tab2[-1, bj] != 0.0:
+            tab2[-1, :] -= tab2[-1, bj] * tab2[r, :]
+    if not run_phase(tab2, basis_eff, m_eff, n):
+        return False, None, None
+
+    if float(np.min(tab2[:m_eff, -1])) < -1e-7 * b_scale:
+        return False, None, None
+    x = np.zeros(n, dtype=np.float64)
+    for r in range(m_eff):
+        x[basis_eff[r]] = max(0.0, float(tab2[r, -1]))
+
+    # Recover dual multiplier y_dual solving A_orig[:, basis_eff]^T @ y_dual = c[basis_eff]
+    try:
+        if m_eff == m:
+            y_signed = np.linalg.solve(A[:, basis_eff].T, c[basis_eff])
+            y_dual = y_signed * row_sgn
+        else:
+            y_dual, *_ = np.linalg.lstsq(A_orig[:, basis_eff].T, c_orig[basis_eff], rcond=None)
+    except np.linalg.LinAlgError:
+        return False, None, None
+
+    # Strict post-solve primal feasibility, dual feasibility, and strong duality checks!
+    if not (np.all(np.isfinite(x)) and np.all(np.isfinite(y_dual))):
+        return False, None, None
+    if float(np.min(x)) < -1e-7 * (1.0 + float(np.max(np.abs(x)))):
+        return False, None, None
+    if float(np.max(np.abs(A_orig @ x - b_orig))) > 1e-6 * b_scale:
+        return False, None, None
+    if float(np.min(A_orig.T @ y_dual - c_orig)) < -1e-6 * c_scale:
+        return False, None, None
+    p_obj = float(c_orig @ x)
+    d_obj = float(b_orig @ y_dual)
+    if abs(p_obj - d_obj) > 1e-5 * (1.0 + abs(p_obj) + abs(d_obj)):
+        return False, None, None
+    return True, x, y_dual
+
+
+def _linprog_dual_eq_noscy(b_eq: np.ndarray, A_eq: np.ndarray, p_scaled: np.ndarray):
+    """SciPy-free drop-in for: linprog(b_eq, A_ub=-A_eq.T, b_ub=-p_scaled, bounds=(None, None)).
+    Solves primal max p_scaled^T x s.t. A_eq x = b_eq, x >= 0 and returns optimal dual y.
+    """
+    ok, _x, y = _simplex_max_std(p_scaled, A_eq, b_eq)
+    if not ok or y is None:
+        return SimpleNamespace(success=False, x=None)
+    return SimpleNamespace(success=True, x=y)
+
+
+def _linprog_ub_nonneg_noscy(c_lp: np.ndarray, A_ub: np.ndarray, b_ub: np.ndarray):
+    """SciPy-free drop-in for: linprog(c_lp, A_ub=A_ub, b_ub=b_ub, bounds=(0, None)).
+    Solves the compact dual: max (-b_ub)^T w s.t. A_ub^T w - s = -c_lp, w,s >= 0,
+    recovering primal x = -y_dual >= 0 and checking primal feasibility A_ub x <= b_ub!
+    """
+    A_ub = np.asarray(A_ub, dtype=np.float64)
+    b_ub = np.asarray(b_ub, dtype=np.float64)
+    c_lp = np.asarray(c_lp, dtype=np.float64)
+    n_rows, n_vars = A_ub.shape
+    M_dual = np.hstack([A_ub.T, -np.eye(n_vars, dtype=np.float64)])
+    d_dual = np.concatenate([-b_ub, np.zeros(n_vars, dtype=np.float64)])
+    rhs_dual = -c_lp
+    ok, _ws, u_dual = _simplex_max_std(d_dual, M_dual, rhs_dual)
+    if not ok or u_dual is None:
+        return SimpleNamespace(success=False, x=None)
+    x_raw = -u_dual
+    x_scale = 1.0 + float(np.max(np.abs(x_raw)))
+    if float(np.min(x_raw)) < -1e-6 * x_scale:
+        return SimpleNamespace(success=False, x=None)
+    x_primal = np.where(x_raw < 0.0, 0.0, x_raw)
+    b_scale = 1.0 + (float(np.max(np.abs(b_ub))) if n_rows > 0 else 0.0)
+    if n_rows > 0 and float(np.max(A_ub @ x_primal - b_ub)) > 1e-6 * b_scale:
+        return SimpleNamespace(success=False, x=None)
+    return SimpleNamespace(success=True, x=x_primal)
 
 SCRATCH = Path(__file__).resolve().parent
 _rec_p = SCRATCH / "receipts" / "fmp4_verify_stdlib_receipt.json"
@@ -284,7 +480,7 @@ def certified_design_lp_ub_iv(P_iv, cos_pos_iv, degs, B_iv, N_scale, force_corru
             A_eq[r, 1 + k] = 2.0 * (float(cos_pos_iv[k].mid) ** deg)
     b_eq = np.array([float(B_iv[r].mid) / float(N_scale) for r in range(m_eq)], dtype=np.float64)
 
-    res = linprog(b_eq, A_ub=-A_eq.T, b_ub=-(P_f64 / sc), bounds=(None, None), method="highs")
+    res = _linprog_dual_eq_noscy(b_eq, A_eq, P_f64 / sc)
     if res.success:
         y_cand = [iv.mpf(str(float(val))) * iv.mpf(str(sc)) for val in res.x]
     else:
@@ -404,7 +600,7 @@ def certified_2shell_union_lb_iv(E1_1, E1_2, E2_11, E2_12, E2_22):
 
     # 3. Zero-trust 85-dps certified 2-variable Boros-Prekopa LP
     c_lp = -np.array([b1f, b2f, -2.0 * float(e2_11.b), -float(e2_12.b), -2.0 * float(e2_22.b)], dtype=np.float64)
-    res_bp = linprog(c_lp, A_ub=A_BP_F64, b_ub=b_BP_F64, bounds=(0, None), method="highs")
+    res_bp = _linprog_ub_nonneg_noscy(c_lp, A_BP_F64, b_BP_F64)
     if res_bp.success:
         x_lp = [max(0.0, float(z)) for z in res_bp.x]
         a1, a2, b11, b12, b22 = [iv.mpf(str(z)) for z in x_lp]

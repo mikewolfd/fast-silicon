@@ -818,7 +818,24 @@ def eval_submatrix_w2_iv(b_iv, M_iv, idxs: list):
 
 def cross_check_closed_form_integrals(shifted, branch_data, V23):
     """Verify closed-form 80-dps 0-12, 0-16, 12-12, 12-16, 16-16 integrals against independent 2D quadrature."""
-    from scipy.special import eval_gegenbauer
+    def eval_gegenbauer(n: int, alpha: float, x):
+        """Pure-NumPy three-term ultraspherical recurrence (SciPy-free)."""
+        if n < 0:
+            raise ValueError(f"Gegenbauer degree n must be >= 0, got {n}")
+        is_scalar = np.ndim(x) == 0
+        xa = np.asarray(x, dtype=np.float64)
+        if n == 0:
+            out = np.ones_like(xa, dtype=np.float64)
+            return float(out) if is_scalar else out
+        c0 = np.ones_like(xa, dtype=np.float64)
+        c1 = (2.0 * float(alpha)) * xa
+        if n == 1:
+            return float(c1) if is_scalar else c1
+        a_f = float(alpha)
+        for m in range(2, n + 1):
+            c2 = ((2.0 * (m + a_f - 1.0)) * xa * c1 - (m + 2.0 * a_f - 2.0) * c0) / float(m)
+            c0, c1 = c1, c2
+        return float(c1) if is_scalar else c1
 
     ra_f, rb_f, d_f = 1.35, 1.25, 2.0
     ra_iv, rb_iv, d_iv = iv.mpf("1.35"), iv.mpf("1.25"), iv.mpf(2)
