@@ -1077,7 +1077,7 @@ class FastGemma4Engine:
     _B1_SLOT_CACHE_MAX_SWA_CAP: int = 1024
 
     def _b1_gc_watermark_bytes(self) -> int:
-        """High-pressure Python GC watermark for steady-state `B=1` waves: `min(10% host RAM, 2 GiB)`."""
+        """High-pressure Python GC watermark for steady-state `B=1` waves: `min(10% host RAM, 1/2 GiB)`."""
         host_gib = float(getattr(self, "_host_ram_gib", 0.0) or 0.0)
         is_low_ram = bool(getattr(self, "_is_low_ram", False))
         if host_gib > 0.0:
@@ -2097,6 +2097,7 @@ class FastGemma4Engine:
                 eff_thinking = True
 
         with self._gpu_lock:
+            self._b1_slot_cache_buf = None
             t_all0 = time.perf_counter()
             prompt_ids, inputs_embeds, vision_sec, vis_toks = self._prepare_multimodal_prefill(
                 prompt,
@@ -2401,6 +2402,7 @@ class FastGemma4Engine:
         from fast_shared.gemma4_vision import preprocess_gemma4_image
 
         with self._gpu_lock:
+            self._b1_slot_cache_buf = None
             t_all0 = time.perf_counter()
             vis = self._ensure_vision_model()
             boi_id = int(getattr(vis.cfg, "boi_token_id", getattr(self.model, "boi_token_id", 255999)))
@@ -3025,6 +3027,7 @@ class FastGemma4Engine:
     ) -> dict[str, Any]:
         """Thread-safe GPU (+ optional Hybrid ANE) rolling decode entrypoint."""
         with self._gpu_lock:
+            self._b1_slot_cache_buf = None
             pkv = (
                 self._resolve_prefix_kv(sys_ids, sightings=max(1, len(suf_ids_list)))
                 if cache_prefix

@@ -314,6 +314,7 @@ class FastGptOssEngine:
         self._wired_limit_restored = False
         self._host_memory_bytes: int = 0
         self._max_rec_ws_bytes: int = 0
+        self._b1_gc_skip_count: int = 0
         set_cache = getattr(mx, "set_cache_limit", None)
         if callable(set_cache):
             try:
@@ -3030,7 +3031,7 @@ class FastGptOssEngine:
                 pds_stat = getattr(ptree_stat, "disk_store", None)
             if pds_stat is not None:
                 stats["prefix_disk"] = pds_stat.stats()
-            if getattr(mx, "get_cache_memory", lambda: 0)() > (256 << 20):
+            if n_docs >= 8 and getattr(mx, "get_cache_memory", lambda: 0)() > (256 << 20):
                 mx.clear_cache()
             return GenerationBatchResult(items=items, stats=stats)
 

@@ -1301,6 +1301,14 @@ def test_part_b_gpt_oss_decoupled_wave_gc_cpu(monkeypatch: pytest.MonkeyPatch) -
     assert reclaim_calls == [{"batch_w": 1, "prompt_tokens": 4}, {"batch_w": 1, "prompt_tokens": 4}]
     assert clear_calls == clear_before  # No redundant unconditional clear at end of batched loop!
 
+    # P1-1 regression guard: at 300 MiB (in (256, 384] MiB on 48 GiB host), trailing generate_batch
+    # hook must NOT undo the 384 MiB watermark on B=1 calls!
+    fake_cache[0] = 300 << 20
+    eng_gb.generate_batch(["p1"], mode="b1", max_tokens=16)
+    eng_gb.generate_batch(["p1"], mode="batched", batch_size=4, max_tokens=16)
+    assert clear_calls == clear_before  # Zero mx.clear_cache() at 300 MiB on 48 GiB host!
+
+    fake_cache[0] = 32 << 20
     eng_gb.generate_batch(["p1", "p2"], mode="batched", batch_size=2, max_tokens=16)
     assert reclaim_calls[-1] == {"batch_w": 2, "prompt_tokens": 8}
     assert clear_calls == clear_before + 1  # Exactly ONE clear (from _maybe_reclaim_wave_memory), NOT two!
