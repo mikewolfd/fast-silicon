@@ -1,0 +1,69 @@
+{
+  "verifier": "verify_stdlib.py",
+  "zero_float_ast_audit": {
+    "n_float_literals": 0,
+    "n_float_calls": 0,
+    "n_math_imports": 0,
+    "float_literal_lines": [],
+    "float_call_lines": [],
+    "math_import_lines": [],
+    "passed": true
+  },
+  "theorem1_exact_rational": {
+    "n_jensen_and_concavity_trials": 300,
+    "jensen_violations": 0,
+    "sign_regime_formula_mismatches": 0,
+    "concavity_violations": 0,
+    "second_derivative_violations": 0,
+    "n_exact_rational_stationary_checks": 342,
+    "stationary_failures": 0,
+    "n_exact_rational_gated_output_trials": 250,
+    "gated_output_violations": 0,
+    "passed": true
+  },
+  "theorem1_decimal_50digit": {
+    "working_precision_digits": 60,
+    "verified_tolerance": "1E-50",
+    "n_grid_points": 500,
+    "n_random_perturbation_checks": 2000,
+    "max_tightness_gap": "1.0e-59",
+    "max_perturbation_violation": "-4.0535329558116397040770953325510341412438169656305966681475e-8",
+    "small_alpha_asymptotic_error_at_1e_12": "7.389056098883441133296515493273651429655708545332e-12",
+    "passed": true
+  },
+  "theorem2_exact_rational_crc": {
+    "n_multisets": 1000,
+    "all_tied_multisets": 250,
+    "valid_strict_lt_violations": 0,
+    "all_tied_valid_violations": 0,
+    "worst_valid_excess_exact": "0",
+    "worst_valid_excess_is_nonpositive": true,
+    "neg_ctrl_nonstrict_le_sup_violations": 482,
+    "all_tied_nonstrict_le_violations": 204,
+    "worst_nonstrict_excess_exact": "67/24",
+    "neg_ctrl_omit_B_correction_violations": 243,
+    "worst_omit_B_excess_exact": "5/7",
+    "passed": true
+  },
+  "scrc_i_dkw_exact_rational": {
+    "n_reduction_trials": 500,
+    "tightened_scrc_i_dkw_violations": 0,
+    "worst_tightened_excess_exact": "0",
+    "neg_ctrl_omit_b_delta_slack_violations": 500,
+    "worst_no_slack_excess_exact": "3/4",
+    "n_exact_coverage_gate_multisets": 200,
+    "coverage_gate_marginal_violations": 0,
+    "passed": true
+  },
+  "delong_exact_rational_parity": {
+    "n_trials": 100,
+    "auroc_mismatches": 0,
+    "placement_mismatches": 0,
+    "variance_mismatches": 0,
+    "paired_variance_mismatches": 0,
+    "perfect_separation_se0_checks": 25,
+    "perfect_separation_p_failures": 0,
+    "passed": true
+  },
+  "all_passed": true
+}
