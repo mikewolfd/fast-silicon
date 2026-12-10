@@ -101,6 +101,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_vpack_l5_qtiled_cpu.py \
 		packages/fast-shared/tests/test_fs_fecx_cpu.py \
 		packages/fast-shared/tests/test_cpu_vqtbl_vpack_cpu.py \
+		packages/fast-shared/tests/test_fp16_fp32_topk_cpu.py \
 		packages/fast-shared/tests/test_linux_x64_multi_isa_cpu.py \
 		packages/fast-shared/tests/test_ivf_fastscan_and_cpu_encode_cpu.py \
 		packages/fast-shared/tests/test_eg2_cpu_query_cpu.py \
