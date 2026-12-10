@@ -7,6 +7,7 @@ import inspect
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import mlx.core as mx
 import numpy as np
@@ -14,6 +15,7 @@ import pytest
 
 from fast_shared.mtp_breaker import MtpCircuitBreakerConfig
 from fast_qwen4 import (
+    DeltaSlotCache,
     FastQwen4Engine,
     Qwen4Config,
     Qwen4LanguageModel,
@@ -307,6 +309,7 @@ class _SpyMtpModel:
                 "line": caller_line,
                 "ple_packed_caches": ple_packed_caches,
                 "host_token_ids": host_token_ids,
+                "position_ids": position_ids,
                 "t": int(inputs.shape[1]),
             }
         )
@@ -452,7 +455,7 @@ def _mtp_call_site_lines() -> tuple[set[int], set[int]]:
                     or (
                         kw.arg is None
                         and isinstance(kw.value, ast.Name)
-                        and kw.value.id == "ple_cache_kw"
+                        and kw.value.id in ("ple_cache_kw", "ple_hidden_kw")
                     )
                     for kw in node.keywords
                 )
@@ -470,7 +473,7 @@ def test_all_six_forward_verify_mtp_sites_and_cb_forward_hidden_pass_ple_packed_
     observed_verify_lines: set[int] = set()
     observed_hidden_lines: set[int] = set()
 
-    # 1) Unconstrained two_sync_staged (`L1183`) + ordinary tail step (`L998`):
+    # 1) Unconstrained two_sync_staged branch + ordinary `k_eff < 1` tail step:
     m_staged = _SpyMtpModel(device_ple=False, draft_tok=7, target_tok=9)
     with _make_spy_engine(m_staged, sentinel) as eng:
         st = _make_b1_state(m_staged, remaining_tokens=3)
@@ -480,7 +483,7 @@ def test_all_six_forward_verify_mtp_sites_and_cb_forward_hidden_pass_ple_packed_
         assert call["ple_packed_caches"] is sentinel
         observed_verify_lines.add(call["line"])
 
-    # 2) Unconstrained single_submission (`L1167`):
+    # 2) Unconstrained single_submission branch:
     m_single = _SpyMtpModel(device_ple=True, draft_tok=7, target_tok=9)
     with _make_spy_engine(m_single, sentinel) as eng:
         st = _make_b1_state(m_single, remaining_tokens=4)
@@ -490,7 +493,7 @@ def test_all_six_forward_verify_mtp_sites_and_cb_forward_hidden_pass_ple_packed_
         assert call["ple_packed_caches"] is sentinel
         observed_verify_lines.add(call["line"])
 
-    # 3) Constrained walker (`L1335`) + FF prefix flush (`L937`):
+    # 3) Constrained walker branch + long-FF prefix flush branch:
     #    Step 0 consumes token 9 (len(consumed)==1). Round 1 picks 9 at mismatch (len==2),
     #    then splices 5 forced tokens [11, 12, 13, 14, 15] -> next_pending has 6 tokens
     #    (>= MAX_MTP_VERIFY_ROWS==5) so round 2 triggers the FF prefix flush!
@@ -508,9 +511,9 @@ def test_all_six_forward_verify_mtp_sites_and_cb_forward_hidden_pass_ple_packed_
         assert call["ple_packed_caches"] is sentinel
         observed_verify_lines.add(call["line"])
 
-    # 4) Post-circuit-breaker multi-token pending FF tail (`L1466`):
+    # 4) Post-circuit-breaker multi-token pending FF tail branch:
     #    Round 1 mismatches (0 accepted drafts -> trips min_rounds=1 breaker) AND splices
-    #    2 forced tokens [12, 13] -> pending_tokens has length 3 (> 1), hitting L1466!
+    #    2 forced tokens [12, 13] -> pending_tokens has length 3 (> 1), hitting the multi-token CB branch.
     m_cb_multi = _SpyMtpModel(device_ple=False, draft_tok=7, target_tok=9)
     matcher_cb = _FakeMatcher(ff_schedule={2: [12, 13]})
     fast_trip = MtpCircuitBreakerConfig(
@@ -532,7 +535,7 @@ def test_all_six_forward_verify_mtp_sites_and_cb_forward_hidden_pass_ple_packed_
         assert call["ple_packed_caches"] is sentinel
         observed_verify_lines.add(call["line"])
 
-    # 5) Post-circuit-breaker single-token pending with `not pos_matches_cache` (`L1448`):
+    # 5) Post-circuit-breaker single-token pending branch (`not pos_matches_cache`):
     m_cb_single = _SpyMtpModel(device_ple=False, draft_tok=7, target_tok=9)
     with _make_spy_engine(m_cb_single, sentinel) as eng:
         st = _make_b1_state(
@@ -546,6 +549,7 @@ def test_all_six_forward_verify_mtp_sites_and_cb_forward_hidden_pass_ple_packed_
     assert m_cb_single.forward_hidden_calls
     for call in m_cb_single.forward_hidden_calls:
         assert call["ple_packed_caches"] is sentinel
+        assert call["position_ids"] is not None
         observed_hidden_lines.add(call["line"])
     for call in m_cb_single.verify_calls:
         assert call["ple_packed_caches"] is sentinel
@@ -562,12 +566,21 @@ def test_all_six_forward_verify_mtp_sites_and_cb_forward_hidden_pass_ple_packed_
 def test_forward_verify_mtp_next_needs_ple_async_eval_overlap_fused_and_unfused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify `next_needs_ple` fires `mx.async_eval` before Layer-1 CPU PLE lookup in both unfused and fused verify."""
+    """Verify `next_needs_ple` fires `mx.async_eval` before Layer-1 CPU PLE lookup in unfused, fused, and L=0/1 verify."""
     # --- A. Unfused verify path (`use_fused_verify=False`) ---
     cfg = _small_ple_cfg(vocab_size=64, hidden_size=32, ple_embed_dim=32, num_layers=2)
     model = Qwen4LanguageModel(cfg)
     events: list[str] = []
     sentinel_cache = object()
+
+    def _record_async(log: list[str]):
+        def _spy(*args: Any) -> None:
+            assert args and all(isinstance(x, mx.array) for x in args), (
+                f"Expected non-empty mx.array args to mx.async_eval, got {args!r}"
+            )
+            log.append(f"async_eval:{len(args)}")
+
+        return _spy
 
     class _StubTable:
         is_device_readable = True
@@ -602,7 +615,7 @@ def test_forward_verify_mtp_next_needs_ple_async_eval_overlap_fused_and_unfused(
 
     with monkeypatch.context() as mp:
         mp.setattr(mx, "default_device", lambda: mx.Device(mx.gpu))
-        mp.setattr(mx, "async_eval", lambda *_a: events.append("async_eval"))
+        mp.setattr(mx, "async_eval", _record_async(events))
 
         # Host-backed lookup -> async_eval fires after layer 0 BEFORE layer 1 lookup_cpu!
         events.clear()
@@ -612,7 +625,7 @@ def test_forward_verify_mtp_next_needs_ple_async_eval_overlap_fused_and_unfused(
             host_token_ids=toks_np,
             ple_packed_caches={1: sentinel_cache},
         )
-        assert events == ["layer_0", "async_eval", "ple_lookup_cpu:cache=True", "layer_1"]
+        assert events == ["layer_0", "async_eval:1", "ple_lookup_cpu:cache=True", "layer_1"]
 
         # Precomputed override -> no CPU lookup, no async_eval flush!
         events.clear()
@@ -631,7 +644,7 @@ def test_forward_verify_mtp_next_needs_ple_async_eval_overlap_fused_and_unfused(
 
     # On CPU device -> no async_eval flush!
     with monkeypatch.context() as mp:
-        mp.setattr(mx, "async_eval", lambda *_a: events.append("async_eval"))
+        mp.setattr(mx, "async_eval", _record_async(events))
         events.clear()
         model.forward_verify_mtp(
             toks_mx,
@@ -642,33 +655,41 @@ def test_forward_verify_mtp_next_needs_ple_async_eval_overlap_fused_and_unfused(
         assert events == ["layer_0", "ple_lookup_cpu:cache=True", "layer_1"]
 
     # --- B. Fused verify path (`use_fused_verify=True`: hidden=2048, hc=4, top_k=8, bf16, GPU+Metal) ---
-    # Construct a lightweight proxy invoking the real `Qwen4LanguageModel.forward_verify_mtp` method
+    # Construct lightweight proxies invoking the real `Qwen4LanguageModel.forward_verify_mtp` method
     # without allocating 2048-dim weights, ensuring `use_fused_verify == True` is genuinely entered.
     fused_events: list[str] = []
-    fused_cache = model.make_cache(16)
 
     class _FusedStubLayer:
         def __init__(self, idx: int, *, is_linear: bool, ple: Any):
             self.idx = idx
             self.is_linear = is_linear
             self.ple = ple
-            self.attn_hyper_connection = SimpleNamespace(hc_norm=None)
+            self.attn_hyper_connection = SimpleNamespace(
+                hc_norm=mx.ones((2048,), dtype=mx.bfloat16)
+            )
             if is_linear:
                 self.linear_attn = SimpleNamespace(state_mode=lambda m: m)
 
-        def verify_fused(self, hidden, normed, *_a, **_kw):
+        def verify_fused(self, hidden, normed, *_a, next_norm=None, **_kw):
             fused_events.append(f"verify_fused_{self.idx}")
-            return hidden, None
+            next_normed = (
+                mx.zeros_like(hidden) if next_norm is not None else None
+            )
+            return hidden, next_normed
 
         def __call__(self, *_a, **_kw):
             raise AssertionError("Expected use_fused_verify=True path, not fallback layer.__call__")
 
     class _FusedTable:
-        is_device_readable = False
+        is_device_readable = True
 
         def lookup_cpu(self, token_ids, prev_tokens=None, *, packed_cache=None):
             fused_events.append(f"ple_lookup_cpu:cache={packed_cache is sentinel_cache}")
             return mx.zeros((*token_ids.shape, 32), dtype=mx.bfloat16), None
+
+        def lookup_device(self, token_ids, prev_tokens=None):
+            fused_events.append("ple_lookup_device")
+            return mx.zeros((*token_ids.shape, 32), dtype=mx.bfloat16)
 
     class _FusedHead(HeadRows):
         def __init__(self) -> None:
@@ -677,30 +698,50 @@ def test_forward_verify_mtp_next_needs_ple_async_eval_overlap_fused_and_unfused(
         def __call__(self, x: mx.array) -> mx.array:
             return mx.zeros((*x.shape[:-1], 16), dtype=mx.bfloat16)
 
-    fused_proxy = SimpleNamespace(
-        config=SimpleNamespace(hidden_size=2048, hc_count=4, num_experts_per_tok=8),
-        layers=[
-            _FusedStubLayer(0, is_linear=True, ple=None),
-            _FusedStubLayer(1, is_linear=False, ple=object()),
-        ],
-        ple_embeddings={1: _FusedTable()},
-        embed_tokens=lambda inp: mx.zeros((int(inp.shape[0]), int(inp.shape[1]), 2048), dtype=mx.bfloat16),
-        hyper_connection_mixer=SimpleNamespace(
-            hc_norm=mx.ones((2048,), dtype=mx.bfloat16),
-            mix_from_normed=lambda normed, exact=True: mx.zeros(
-                (int(normed.shape[0]), int(normed.shape[1]), 2048), dtype=mx.bfloat16
+    def _make_fused_proxy(num_layers: int, ple_indices: set[int]) -> tuple[SimpleNamespace, SimpleNamespace]:
+        layers = [
+            _FusedStubLayer(
+                idx,
+                is_linear=(idx % 2 == 0),
+                ple=object() if idx in ple_indices else None,
+            )
+            for idx in range(num_layers)
+        ]
+        cache_layers = [
+            DeltaSlotCache("fp32")
+            if layer.is_linear
+            else BatchQSAKVCache(1, 16, n_kv_heads=1, head_dim=8, dtype=mx.bfloat16)
+            for layer in layers
+        ]
+        proxy = SimpleNamespace(
+            config=SimpleNamespace(hidden_size=2048, hc_count=4, num_experts_per_tok=8),
+            layers=layers,
+            ple_embeddings={idx: _FusedTable() for idx in ple_indices},
+            embed_tokens=lambda inp: mx.zeros(
+                (int(inp.shape[0]), int(inp.shape[1]), 2048), dtype=mx.bfloat16
             ),
-        ),
-        lm_head=_FusedHead(),
-    )
+            hyper_connection_mixer=SimpleNamespace(
+                hc_norm=mx.ones((2048,), dtype=mx.bfloat16),
+                mix_from_normed=lambda normed, exact=True: mx.zeros(
+                    (int(normed.shape[0]), int(normed.shape[1]), 2048), dtype=mx.bfloat16
+                ),
+            ),
+            lm_head=_FusedHead(),
+        )
+        proxy_cache = SimpleNamespace(layers=cache_layers, ple_states={})
+        return proxy, proxy_cache
 
     from fast_qwen4 import model as model_mod
 
+    fused_proxy, fused_cache = _make_fused_proxy(2, {1})
     with monkeypatch.context() as mp:
         mp.setattr(mx, "default_device", lambda: mx.Device(mx.gpu))
         mp.setattr(mx.metal, "is_available", lambda: True)
-        mp.setattr(mx, "async_eval", lambda *_a: fused_events.append("async_eval"))
+        mp.setattr(mx, "async_eval", _record_async(fused_events))
         mp.setattr(model_mod.b1, "hc_norm", lambda h, _w: h)
+
+        # B1: Host-backed PLE lookup -> async_eval(hidden) [1 array since next_hc is None] before Layer 1 lookup_cpu.
+        fused_events.clear()
         Qwen4LanguageModel.forward_verify_mtp(
             fused_proxy,
             toks_mx,
@@ -708,12 +749,74 @@ def test_forward_verify_mtp_next_needs_ple_async_eval_overlap_fused_and_unfused(
             host_token_ids=toks_np,
             ple_packed_caches={1: sentinel_cache},
         )
-    assert fused_events == [
-        "verify_fused_0",
-        "async_eval",
-        "ple_lookup_cpu:cache=True",
-        "verify_fused_1",
-    ]
+        assert fused_events == [
+            "verify_fused_0",
+            "async_eval:1",
+            "ple_lookup_cpu:cache=True",
+            "verify_fused_1",
+        ]
+
+        # B2: Precomputed ple_embeds_override -> no CPU lookup, no async_eval flush.
+        fused_events.clear()
+        Qwen4LanguageModel.forward_verify_mtp(
+            fused_proxy,
+            toks_mx,
+            fused_cache,
+            host_token_ids=toks_np,
+            ple_embeds_override={1: mx.zeros((1, 3, 32), dtype=mx.bfloat16)},
+        )
+        assert fused_events == ["verify_fused_0", "verify_fused_1"]
+
+        # B3: Single-submission device lookup (`host_token_ids=None`) -> no CPU lookup, no async_eval flush.
+        fused_events.clear()
+        Qwen4LanguageModel.forward_verify_mtp(
+            fused_proxy,
+            toks_mx,
+            fused_cache,
+            host_token_ids=None,
+        )
+        assert fused_events == ["verify_fused_0", "ple_lookup_device", "verify_fused_1"]
+
+        # B4: 8-layer fused verify hits BOTH Layer-0 `next_needs_ple` (1 array) AND `(i + 1) % 8 == 0` with non-None `normed` (2 arrays).
+        fused_proxy_8, fused_cache_8 = _make_fused_proxy(8, {1})
+        fused_events.clear()
+        Qwen4LanguageModel.forward_verify_mtp(
+            fused_proxy_8,
+            toks_mx,
+            fused_cache_8,
+            host_token_ids=toks_np,
+            ple_packed_caches={1: sentinel_cache},
+        )
+        assert fused_events == [
+            "verify_fused_0",
+            "async_eval:1",
+            "ple_lookup_cpu:cache=True",
+            "verify_fused_1",
+            "verify_fused_2",
+            "verify_fused_3",
+            "verify_fused_4",
+            "verify_fused_5",
+            "verify_fused_6",
+            "verify_fused_7",
+            "async_eval:2",
+        ]
+
+        # B5: Boundary layer counts L=0 and L=1 (both with and without PLE on layer 0) have no next layer -> zero async_eval.
+        for num_layers, ple_set, expected in (
+            (0, set(), []),
+            (1, set(), ["verify_fused_0"]),
+            (1, {0}, ["ple_lookup_cpu:cache=True", "verify_fused_0"]),
+        ):
+            proxy_edge, cache_edge = _make_fused_proxy(num_layers, ple_set)
+            fused_events.clear()
+            Qwen4LanguageModel.forward_verify_mtp(
+                proxy_edge,
+                toks_mx,
+                cache_edge,
+                host_token_ids=toks_np,
+                ple_packed_caches={0: sentinel_cache},
+            )
+            assert fused_events == expected
 
 
 def test_forward_verify_mtp_multitoken_batch_indexing_eviction_and_ple_fast_fallback(
@@ -930,3 +1033,172 @@ def test_run_decode_mtp_graceful_without_getter_and_explicit_empty_opt_out() -> 
         assert len(res.token_ids) == 3
         assert m2.verify_calls
         assert all(c["ple_packed_caches"] is None for c in m2.verify_calls)
+
+
+def test_post_cb_pos_matches_cache_honors_explicit_ple_packed_caches() -> None:
+    """Post-CB single-token `pos_matches_cache=True` honors explicit `{}` and custom `{1: custom}` without invoking `engine._decode`."""
+    fast_trip = MtpCircuitBreakerConfig(
+        min_rounds=1, window_size=1, min_tokens_per_round=10.0, max_zero_accept_streak=1
+    )
+
+    # A. Explicit `{}` opt-out: must NOT call `_get_ple_packed_caches()` or `_decode()`,
+    #    and must call `model.forward_hidden` with `position_ids=None` (preserving fast B=1 path) and `ple_packed_caches=None`.
+    m_empty = _SpyMtpModel(device_ple=False, draft_tok=7, target_tok=9)
+    with _make_spy_engine(m_empty, {1: object()}) as eng:
+        getter_calls = 0
+        decode_calls = 0
+
+        def _forbid_getter():
+            nonlocal getter_calls
+            getter_calls += 1
+            raise AssertionError("_get_ple_packed_caches must not be called when ple_packed_caches={} is explicit")
+
+        def _forbid_decode(*_a, **_kw):
+            nonlocal decode_calls
+            decode_calls += 1
+            raise AssertionError("engine._decode must not be called when ple_packed_caches={} is explicit")
+
+        eng._get_ple_packed_caches = _forbid_getter  # type: ignore[method-assign]
+        eng._decode = _forbid_decode  # type: ignore[method-assign]
+        st = _make_b1_state(m_empty, remaining_tokens=6, next_position=3, cache_offset=3)
+        res = run_decode_mtp(
+            eng, st, draft_k=2, breaker_config=fast_trip, ple_packed_caches={}
+        )
+        assert len(res.token_ids) == 6
+        assert eng.last_mtp_stats["circuit_breaker_tripped"] is True
+        assert getter_calls == 0
+        assert decode_calls == 0
+        assert m_empty.verify_calls
+        assert all(c["ple_packed_caches"] is None for c in m_empty.verify_calls)
+        assert m_empty.forward_hidden_calls
+        assert all(c["ple_packed_caches"] is None for c in m_empty.forward_hidden_calls)
+        assert all(c["position_ids"] is None for c in m_empty.forward_hidden_calls)
+
+    # B. Explicit custom `{1: custom}` dict: passes `{1: custom}` to BOTH verify and post-CB `forward_hidden`
+    #    with `position_ids=None`, never calling `_get_ple_packed_caches()` or `engine._decode()`.
+    custom_caches = {1: object()}
+    engine_caches = {1: object()}
+    m_custom = _SpyMtpModel(device_ple=False, draft_tok=7, target_tok=9)
+    with _make_spy_engine(m_custom, engine_caches) as eng:
+        eng._get_ple_packed_caches = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            AssertionError("_get_ple_packed_caches must not be called when ple_packed_caches is explicit")
+        )
+        eng._decode = lambda *_a, **_kw: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            AssertionError("engine._decode must not be called when ple_packed_caches is explicit")
+        )
+        st = _make_b1_state(m_custom, remaining_tokens=6, next_position=3, cache_offset=3)
+        res = run_decode_mtp(
+            eng,
+            st,
+            draft_k=2,
+            breaker_config=fast_trip,
+            ple_packed_caches=custom_caches,
+        )
+        assert len(res.token_ids) == 6
+        assert eng.last_mtp_stats["circuit_breaker_tripped"] is True
+        assert m_custom.verify_calls
+        assert all(c["ple_packed_caches"] is custom_caches for c in m_custom.verify_calls)
+        assert m_custom.forward_hidden_calls
+        assert all(c["ple_packed_caches"] is custom_caches for c in m_custom.forward_hidden_calls)
+        assert all(c["position_ids"] is None for c in m_custom.forward_hidden_calls)
+
+
+def test_ple_packed_caches_type_validation_magicmock_and_legacy_stub_signatures() -> None:
+    """Validate non-dict TypeError, MagicMock engine filtering, and legacy stub signature compatibility."""
+    fast_trip = MtpCircuitBreakerConfig(
+        min_rounds=1, window_size=1, min_tokens_per_round=10.0, max_zero_accept_streak=1
+    )
+
+    # 1. Explicit non-dict `ple_packed_caches` fails fast with TypeError (even when remaining_tokens == 0).
+    m = _SpyMtpModel(device_ple=False, draft_tok=7, target_tok=9)
+    with _make_spy_engine(m, {1: object()}) as eng:
+        for bad_val in (object(), [object()], "invalid", 42):
+            st = _make_b1_state(m, remaining_tokens=0)
+            with pytest.raises(TypeError, match="ple_packed_caches must be a dict or None"):
+                run_decode_mtp(eng, st, draft_k=2, ple_packed_caches=bad_val)  # type: ignore[arg-type]
+
+    # 2. MagicMock engine whose `_get_ple_packed_caches()` returns a non-dict `MagicMock` is ignored safely.
+    m_mm = _SpyMtpModel(device_ple=False, draft_tok=7, target_tok=9)
+    with _make_spy_engine(m_mm, {}) as real_eng:
+        mm_eng = MagicMock()
+        mm_eng._lock = real_eng._lock
+        mm_eng._closed = False
+        mm_eng.model = m_mm
+        mm_eng.tokenizer = real_eng.tokenizer
+        mm_eng.new_to_old = real_eng.new_to_old
+        mm_eng.old_to_new = real_eng.old_to_new
+        mm_eng._choose = real_eng._choose
+        mm_eng._decode = real_eng._decode
+        # `_get_ple_packed_caches()` returns a MagicMock instance (not a dict).
+        assert not isinstance(mm_eng._get_ple_packed_caches(), dict)
+        st = _make_b1_state(
+            m_mm, remaining_tokens=6, next_position=10, cache_offset=3
+        )
+        res = run_decode_mtp(mm_eng, st, draft_k=2, breaker_config=fast_trip)
+        assert len(res.token_ids) == 6
+        assert m_mm.verify_calls
+        assert all(c["ple_packed_caches"] is None for c in m_mm.verify_calls)
+        assert m_mm.forward_hidden_calls
+        assert all(c["ple_packed_caches"] is None for c in m_mm.forward_hidden_calls)
+
+    # 3. Legacy stub model whose `forward_verify_mtp` and `forward_hidden` omit `ple_packed_caches`:
+    #    - Auto-resolved caches degrade gracefully (omit kwarg rather than raising TypeError).
+    #    - Explicit non-empty `ple_packed_caches={1: obj}` still fails loudly with TypeError.
+    class _LegacyStubModel(_SpyMtpModel):
+        def forward_hidden(
+            self,
+            inputs: mx.array,
+            cache=None,
+            *,
+            host_token_ids=None,
+            ple_embeds_override=None,
+            position_ids=None,
+            return_streams: bool = False,
+        ):
+            return super().forward_hidden(
+                inputs,
+                cache,
+                host_token_ids=host_token_ids,
+                ple_embeds_override=ple_embeds_override,
+                position_ids=position_ids,
+                return_streams=return_streams,
+            )
+
+        def forward_verify_mtp(
+            self,
+            inputs: mx.array,
+            cache,
+            *,
+            position_ids=None,
+            host_token_ids=None,
+            ple_embeds_override=None,
+            exact_order: bool = True,
+            tree_parent_ids=None,
+            deferred_replay: bool = False,
+        ):
+            return super().forward_verify_mtp(
+                inputs,
+                cache,
+                position_ids=position_ids,
+                host_token_ids=host_token_ids,
+                ple_embeds_override=ple_embeds_override,
+                exact_order=exact_order,
+                tree_parent_ids=tree_parent_ids,
+                deferred_replay=deferred_replay,
+            )
+
+    m_leg = _LegacyStubModel(device_ple=False, draft_tok=7, target_tok=9)
+    with _make_spy_engine(m_leg, {1: object()}) as eng:
+        # Auto-resolved dict on both pos_matches_cache=False and pos_matches_cache=True succeeds cleanly.
+        for next_pos in (10, 3):
+            st = _make_b1_state(
+                m_leg, remaining_tokens=6, next_position=next_pos, cache_offset=3
+            )
+            res = run_decode_mtp(eng, st, draft_k=2, breaker_config=fast_trip)
+            assert len(res.token_ids) == 6
+        assert m_leg.verify_calls and m_leg.forward_hidden_calls
+
+        # Explicit non-empty dict fails loudly on incompatible stub.
+        st_explicit = _make_b1_state(m_leg, remaining_tokens=4)
+        with pytest.raises(TypeError, match="ple_packed_caches"):
+            run_decode_mtp(eng, st_explicit, draft_k=2, ple_packed_caches={1: object()})

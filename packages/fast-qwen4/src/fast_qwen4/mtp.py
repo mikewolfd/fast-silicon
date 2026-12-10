@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Sequence, Set as AbstractSet
 from dataclasses import dataclass
+import inspect
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
@@ -704,6 +705,23 @@ def _free_target_columns(cache: Qwen4Cache) -> int:
     return min(caps) if caps else 1_000_000
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """Return True if `fn` accepts keyword argument `name` or `**kwargs`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def _stop_reason(state: Qwen4B1State, picked: int) -> str:
     if (
         state.phase == "think"
@@ -732,6 +750,11 @@ def run_decode_mtp(
         raise ValueError("Lightning MTP requires greedy decoding (temperature == 0.0)")
     if state.telemetry is not None:
         raise ValueError("Lightning MTP does not run when telemetry collection is enabled")
+    if ple_packed_caches is not None and not isinstance(ple_packed_caches, dict):
+        raise TypeError(
+            "ple_packed_caches must be a dict or None; "
+            f"got {type(ple_packed_caches).__name__}"
+        )
     k_cfg = int(draft_k)
     if not (1 <= k_cfg <= MAX_MTP_DRAFT_K):
         raise ValueError(
@@ -876,11 +899,32 @@ def run_decode_mtp(
         tracker = mtp_tracker or _MtpDraftTracker(
             model, max(remaining + MAX_MTP_DRAFT_K + 4, 16)
         )
-        if ple_packed_caches is None:
+        explicit_ple_caches = ple_packed_caches is not None
+        if not explicit_ple_caches:
             get_ple_caches = getattr(engine, "_get_ple_packed_caches", None)
-            ple_packed_caches = get_ple_caches() if callable(get_ple_caches) else None
+            resolved = get_ple_caches() if callable(get_ple_caches) else None
+            ple_packed_caches = resolved if isinstance(resolved, dict) else None
         ple_cache_kw: dict[str, Any] = (
-            {"ple_packed_caches": ple_packed_caches} if ple_packed_caches else {}
+            {"ple_packed_caches": ple_packed_caches}
+            if ple_packed_caches
+            and (
+                explicit_ple_caches
+                or _accepts_kwarg(
+                    getattr(model, "forward_verify_mtp", None), "ple_packed_caches"
+                )
+            )
+            else {}
+        )
+        ple_hidden_kw: dict[str, Any] = (
+            {"ple_packed_caches": ple_packed_caches}
+            if ple_packed_caches
+            and (
+                explicit_ple_caches
+                or _accepts_kwarg(
+                    getattr(model, "forward_hidden", None), "ple_packed_caches"
+                )
+            )
+            else {}
         )
         remap_mx = (
             mx.array(engine.new_to_old, dtype=mx.int32)
@@ -1451,18 +1495,28 @@ def run_decode_mtp(
                 if matcher is not None and matcher.is_stopped():
                     reason = "stop"
                     break
-                if len(pending_tokens) == 1 and pos_matches_cache:
+                if (
+                    len(pending_tokens) == 1
+                    and pos_matches_cache
+                    and not explicit_ple_caches
+                    and (not ple_packed_caches or bool(ple_hidden_kw))
+                ):
                     hidden_step = engine._decode(pending_tokens[0], cache)
                     context.append(pending_tokens[0])
                     p += 1
                 elif len(pending_tokens) == 1:
                     tok_np = np.asarray([pending_tokens], dtype=np.int32)
+                    pos_kw = (
+                        {}
+                        if pos_matches_cache
+                        else {"position_ids": mx.array([[p]], dtype=mx.int32)}
+                    )
                     hidden_step = model.forward_hidden(
                         mx.array(tok_np, dtype=mx.int32),
                         cache,
                         host_token_ids=tok_np,
-                        position_ids=mx.array([[p]], dtype=mx.int32),
-                        **ple_cache_kw,
+                        **pos_kw,
+                        **ple_hidden_kw,
                     )[:, -1, :]
                     mx.async_eval(hidden_step)
                     context.append(pending_tokens[0])
