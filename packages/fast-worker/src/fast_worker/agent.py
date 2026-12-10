@@ -23,20 +23,25 @@ Implements:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+import dataclasses
 from dataclasses import dataclass, field
+import hashlib
 import inspect
 import logging
 import math
 import os
 from pathlib import Path
+import platform
 import plistlib
 import signal
 import socket
+import subprocess
 import threading
 import time
 from typing import Any, Literal
 
+from . import legacy_lock
 from .eviction import EvictionResult, IdleEvictHttpHook
 from .executor import ExecutionReceipt, ExecutionSpec, JobExecutor, RunningProcessHandle
 from .legacy_lock import (
@@ -61,6 +66,9 @@ from .models import (
     NodeTelemetry,
     QuiesceMode,
     WorkloadClass,
+    compute_valid_row61,
+    effective_wall_timeout_sec,
+    sanitize_log_line,
 )
 from .placement import PlacementBackend, PlacementRequest, create_placement_backend
 from .protocol import (
@@ -98,35 +106,306 @@ _LOG_SHIP_CHUNK_BYTES = 256 * 1024
 _FREE_UMA_RECLAIM_WAIT_SEC = 3.0
 _MAX_NODE_ID_LEN = 128
 _DEFAULT_LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+_PREFLIGHT_MAX_TIMEOUT_SEC = 30.0
+_PREFLIGHT_SNIPPET_MAX_CHARS = 400
+_CACHED_WEIGHT_EXTENSIONS: tuple[str, ...] = (
+    ".safetensors",
+    ".bin",
+    ".npz",
+    ".mlmodelc",
+    ".aimodel",
+)
+_MAX_DISCOVERED_WEIGHTS = 256
 
 
 # ---------------------------------------------------------------------------
-# Node Identity & Config
+# Node Identity, Weight Cache Discovery & Config
 # ---------------------------------------------------------------------------
 
 
-def derive_node_id(explicit: str | None = None, *, hostname: str | None = None) -> str:
-    """Derive a deterministic, coordinator-safe short node identifier."""
-    raw = ""
+def _format_chip_slug(chip: str | None) -> str:
+    if not isinstance(chip, str):
+        return ""
+    raw = chip.strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("apple "):
+        raw = raw[len("apple ") :].strip()
+    compact = "".join(raw.split())
+    if not compact:
+        return ""
+    cleaned = sanitize_node_id(compact)
+    if cleaned == "node" and compact != "node":
+        return ""
+    return cleaned
+
+
+def _format_ram_slug(ram_gb: float | None) -> str:
+    if ram_gb is None or isinstance(ram_gb, bool):
+        return ""
+    try:
+        val = float(ram_gb)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(val) or val <= 0.0:
+        return ""
+    return f"{max(1, int(round(val)))}g"
+
+
+def _lazy_probe_chip_and_ram() -> tuple[str | None, float | None]:
+    try:
+        from . import telemetry as _telemetry_mod
+
+        probe_fn = getattr(_telemetry_mod, "probe_host_capabilities", None)
+        info: Any = None
+        if callable(probe_fn):
+            info = probe_fn()
+        else:
+            probe = create_telemetry_probe(enable_ioreport=False)
+            try:
+                info = probe.probe_hardware()
+            finally:
+                close_fn = getattr(probe, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+        if isinstance(info, Mapping):
+            raw_chip = info.get("chip_family") or info.get("chip") or info.get("arch")
+            raw_ram = (
+                info.get("mem_gb")
+                if info.get("mem_gb") is not None
+                else info.get("ram_gb")
+            )
+        elif info is not None:
+            raw_chip = (
+                getattr(info, "chip_family", None)
+                or getattr(info, "chip", None)
+                or getattr(info, "arch", None)
+            )
+            raw_ram = getattr(info, "mem_gb", None)
+            if raw_ram is None:
+                raw_ram = getattr(info, "ram_gb", None)
+        else:
+            raw_chip, raw_ram = None, None
+
+        chip_str = str(raw_chip).strip() if raw_chip else None
+        ram_val: float | None = None
+        if raw_ram is not None and not isinstance(raw_ram, bool):
+            try:
+                parsed_ram = float(raw_ram)
+                if math.isfinite(parsed_ram) and parsed_ram > 0.0:
+                    ram_val = parsed_ram
+            except (TypeError, ValueError):
+                ram_val = None
+        if chip_str:
+            return chip_str, ram_val
+        mach = platform.machine().strip()
+        return (mach or None), ram_val
+    except Exception:
+        mach = platform.machine().strip()
+        return (mach or None), None
+
+
+def derive_node_id(
+    explicit: str | None = None,
+    *,
+    hostname: str | None = None,
+    chip: str | None = None,
+    ram_gb: float | None = None,
+) -> str:
+    """Derive a deterministic, coordinator-safe, leak-safe short node identifier.
+
+    If ``explicit`` is non-empty, sanitizes and returns it directly.
+    Otherwise derives an opaque hardware slug ``<chip_slug>-<ram>g-<6-hex-hash>``
+    (e.g. ``m4pro-48g-a1b2c3`` or ``arm64-24g-a1b2c3`` / ``node-<6-hex-hash>``)
+    so raw machine hostnames never appear in coordinator state or logs.
+    """
     if explicit is not None:
         if not isinstance(explicit, str):
             raise ValidationError("node_id must be a string or None")
         raw = explicit.strip()
+        if raw:
+            cleaned = sanitize_node_id(raw)
+            if len(cleaned) > _MAX_NODE_ID_LEN:
+                cleaned = cleaned[:_MAX_NODE_ID_LEN].strip("-._") or "node"
+            if not cleaned:
+                raise ValidationError("derived node_id must be non-empty")
+            return cleaned
 
-    if not raw:
-        host = (
-            hostname.strip()
-            if isinstance(hostname, str) and hostname.strip()
-            else socket.gethostname()
-        )
-        raw = host.split(".", 1)[0]
+    seed_host = (
+        hostname.strip()
+        if isinstance(hostname, str) and hostname.strip()
+        else (socket.gethostname().strip() or "localhost")
+    )
+    short_hash = hashlib.sha256(seed_host.encode("utf-8")).hexdigest()[:6]
 
-    cleaned = sanitize_node_id(raw)
+    eff_chip = chip
+    eff_ram = ram_gb
+    if eff_chip is None and eff_ram is None:
+        eff_chip, eff_ram = _lazy_probe_chip_and_ram()
+
+    chip_slug = _format_chip_slug(eff_chip)
+    ram_slug = _format_ram_slug(eff_ram)
+
+    parts: list[str] = [chip_slug or "node"]
+    if ram_slug:
+        parts.append(ram_slug)
+    parts.append(short_hash)
+
+    cleaned = sanitize_node_id("-".join(parts))
     if len(cleaned) > _MAX_NODE_ID_LEN:
-        cleaned = cleaned[:_MAX_NODE_ID_LEN].strip("-._") or "node"
+        cleaned = cleaned[:_MAX_NODE_ID_LEN].strip("-._") or f"node-{short_hash}"
     if not cleaned:
         raise ValidationError("derived node_id must be non-empty")
     return cleaned
+
+
+def _dir_has_weight_files(root: Path, *, max_depth: int = 2) -> bool:
+    """Return True iff ``root`` contains at least one real weight file or ``.mlmodelc`` bundle."""
+    try:
+        if not root.is_dir():
+            return False
+        stack: list[tuple[Path, int]] = [(root, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            try:
+                entries = list(cur.iterdir())
+            except OSError:
+                continue
+            for child in entries:
+                name = child.name
+                if name.startswith("."):
+                    continue
+                low = name.lower()
+                if low.endswith(".mlmodelc"):
+                    if child.is_dir() or child.is_file():
+                        return True
+                    continue
+                if low.endswith(_CACHED_WEIGHT_EXTENSIONS):
+                    if child.is_file():
+                        return True
+                    continue
+                if depth < max_depth and child.is_dir() and not child.is_symlink():
+                    stack.append((child, depth + 1))
+    except OSError:
+        return False
+    return False
+
+
+def _hf_model_dir_has_weights(model_dir: Path) -> bool:
+    """Return True iff a Hugging Face ``models--*`` cache dir has a snapshot with real weights."""
+    snapshots_dir = model_dir / "snapshots"
+    try:
+        if not snapshots_dir.is_dir():
+            return False
+        for snap in snapshots_dir.iterdir():
+            if snap.name.startswith(".") or not snap.is_dir():
+                continue
+            if _dir_has_weight_files(snap, max_depth=2):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _hf_model_slugs(dirname: str) -> tuple[str, ...]:
+    remainder = dirname[len("models--") :].strip("-")
+    if not remainder:
+        return ()
+    parts = [p for p in remainder.split("--") if p]
+    if not parts:
+        return ()
+    if len(parts) >= 2:
+        full_slug = "/".join(parts)
+        short_slug = parts[-1]
+        return (full_slug, short_slug) if short_slug != full_slug else (full_slug,)
+    return (parts[0],)
+
+
+def discover_cached_weights(
+    weights_dirs: Sequence[str | Path] = (),
+    *,
+    hf_home: str | Path | None = None,
+    explicit: Sequence[str] = (),
+    max_entries: int = _MAX_DISCOVERED_WEIGHTS,
+) -> tuple[str, ...]:
+    """Scan ``$HF_HOME/hub`` and ``weights_dirs`` for complete cached model weights.
+
+    Explicitly ignores README-only / metadata-only incomplete snapshots lacking weight
+    files (``.safetensors``, ``.bin``, ``.npz``, ``.mlmodelc``, ``.aimodel``).
+    Normalizes ``models--<org>--<repo>`` into both ``"org/repo"`` and short ``"repo"``
+    slugs, preserves ``explicit`` entries first, deduplicates, sorts discovered entries,
+    and caps total output at ``max_entries`` (default 256).
+    """
+    limit = max(0, int(max_entries))
+    if limit == 0:
+        return ()
+
+    discovered: set[str] = set()
+
+    hf_hub: Path | None = None
+    if hf_home is not None:
+        hf_base = Path(hf_home)
+        if (hf_base / "hub").is_dir():
+            hf_hub = hf_base / "hub"
+        elif hf_base.name == "hub" and hf_base.is_dir():
+            hf_hub = hf_base
+    else:
+        env_hf = os.environ.get("HF_HOME", "").strip()
+        hf_base = Path(env_hf) if env_hf else (Path.home() / ".cache" / "huggingface")
+        cand_hub = hf_base / "hub"
+        if cand_hub.is_dir():
+            hf_hub = cand_hub
+
+    if hf_hub is not None:
+        try:
+            for entry in hf_hub.iterdir():
+                if not entry.name.startswith("models--") or not entry.is_dir():
+                    continue
+                if _hf_model_dir_has_weights(entry):
+                    discovered.update(_hf_model_slugs(entry.name))
+        except OSError:
+            pass
+
+    for raw_dir in weights_dirs:
+        base = Path(raw_dir)
+        try:
+            if not base.is_dir():
+                continue
+            for entry in base.iterdir():
+                name = entry.name
+                if name.startswith(".") or not entry.is_dir():
+                    continue
+                if name.startswith("models--"):
+                    if _hf_model_dir_has_weights(entry):
+                        discovered.update(_hf_model_slugs(name))
+                    continue
+                if name.lower().endswith(".mlmodelc") or _dir_has_weight_files(entry, max_depth=2):
+                    discovered.add(name)
+        except OSError:
+            continue
+
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw_item in explicit:
+        item = str(raw_item).strip()
+        if item and item not in seen:
+            seen.add(item)
+            merged.append(item)
+            if len(merged) >= limit:
+                return tuple(merged)
+
+    for item in sorted(discovered):
+        if item not in seen:
+            seen.add(item)
+            merged.append(item)
+            if len(merged) >= limit:
+                break
+
+    return tuple(merged)
 
 
 def _validate_positive_finite(value: Any, name: str) -> float:
@@ -169,6 +448,9 @@ class AgentConfig:
     tags: tuple[str, ...] = ()
     has_weights: tuple[str, ...] = ()
     weights_dirs: tuple[str, ...] = ()
+    auto_scan_weights: bool = True
+    hf_home: str | None = None
+    base_repo_dir: Path | None = None
     max_uma_fraction: float = 0.78
     burden_interval_sec: float = 2.0
     claim_poll_sec: float = 0.25
@@ -191,6 +473,14 @@ class AgentConfig:
         object.__setattr__(self, "tags", tuple(str(t) for t in self.tags))
         object.__setattr__(self, "has_weights", tuple(str(w) for w in self.has_weights))
         object.__setattr__(self, "weights_dirs", tuple(str(d) for d in self.weights_dirs))
+        if not isinstance(self.auto_scan_weights, bool):
+            raise ValidationError(
+                f"auto_scan_weights must be a boolean, got {self.auto_scan_weights!r}"
+            )
+        if self.hf_home is not None:
+            object.__setattr__(self, "hf_home", os.fspath(self.hf_home))
+        if self.base_repo_dir is not None and not isinstance(self.base_repo_dir, Path):
+            object.__setattr__(self, "base_repo_dir", Path(self.base_repo_dir))
 
         _validate_optional_slot(self.gpu_slots, "gpu_slots")
         _validate_optional_slot(self.cpu_slots, "cpu_slots")
@@ -303,6 +593,142 @@ def _resolve_legacy_lock_path(
     return canonical_lock_path(raw)
 
 
+def _probe_git_state(
+    cwd: str | Path | None,
+    *,
+    timeout_sec: float = 0.5,
+) -> tuple[str | None, bool | None]:
+    """Capture short 12-char git HEAD and tracked-file dirty flag fail-softly."""
+    if cwd is None:
+        return None, None
+    target = Path(cwd)
+    if not target.is_dir():
+        return None, None
+    eff_timeout = max(0.05, float(timeout_sec))
+    try:
+        head_res = subprocess.run(
+            ["git", "rev-parse", "--short=12", "HEAD"],
+            cwd=str(target),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if head_res.returncode != 0:
+        return None, None
+    git_head = head_res.stdout.strip()
+    if not git_head:
+        return None, None
+
+    try:
+        status_res = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=str(target),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return git_head, None
+    if status_res.returncode != 0:
+        return git_head, None
+    git_dirty = bool(status_res.stdout.strip())
+    return git_head, git_dirty
+
+
+def _truncate_preflight_snippet(
+    text: str,
+    *,
+    max_chars: int = _PREFLIGHT_SNIPPET_MAX_CHARS,
+) -> str:
+    cleaned = sanitize_log_line(text, max_len=max_chars) or ""
+    if len(text.strip()) > max_chars and len(cleaned) >= max_chars:
+        return cleaned[: max(1, max_chars - 3)].rstrip() + "..."
+    return cleaned
+
+
+def _kill_pgid_quiet(pgid: int) -> None:
+    if pgid <= 0:
+        return
+    for sig in (signal.SIGCONT, signal.SIGTERM):
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            return
+    time.sleep(0.1)
+    for sig in (signal.SIGCONT, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            return
+
+
+def _run_preflight_cmd(
+    preflight_cmd: str,
+    *,
+    cwd: str | Path | None,
+    env: dict[str, str],
+    timeout_sec: float,
+) -> tuple[bool, int | None, str | None, str]:
+    """Run ``preflight_cmd`` via ``/bin/sh -c`` in its own session with PGID cleanup on timeout.
+
+    Returns ``(ok, exit_code, error_message, log_text)``.
+    """
+    eff_timeout = max(0.05, float(timeout_sec))
+    try:
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", preflight_cmd],
+            cwd=str(cwd) if cwd is not None else None,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        err = f"preflight_launch_error: {exc}"
+        return False, None, err, f"[fast-worker] preflight failed: {err}\n"
+
+    pgid = int(proc.pid)
+    try:
+        stdout, stderr = proc.communicate(timeout=eff_timeout)
+    except subprocess.TimeoutExpired:
+        # Kill entire preflight process group BEFORE reaping proc (preventing PID reuse).
+        _kill_pgid_quiet(pgid)
+        try:
+            out_tail, err_tail = proc.communicate(timeout=1.0)
+        except Exception:
+            out_tail, err_tail = "", ""
+        raw_out = "\n".join(p for p in (err_tail.strip(), out_tail.strip()) if p)
+        snippet = _truncate_preflight_snippet(raw_out) if raw_out else ""
+        err_msg = (
+            f"preflight_timeout: timed out after {eff_timeout:.1f}s"
+            + (f": {snippet}" if snippet else "")
+        )
+        log_text = f"[fast-worker] preflight timed out after {eff_timeout:.1f}s\n"
+        if raw_out:
+            log_text += f"{raw_out}\n"
+        return False, None, err_msg, log_text
+
+    rc = proc.returncode
+    combined_raw = "\n".join(p for p in (stderr.strip(), stdout.strip()) if p)
+    if rc == 0:
+        return True, 0, None, combined_raw
+    snippet = _truncate_preflight_snippet(combined_raw) if combined_raw else "non-zero exit"
+    err_msg = f"preflight_failed (exit={rc}): {snippet}"
+    log_text = f"[fast-worker] preflight failed (exit={rc}): {snippet}\n"
+    if combined_raw:
+        log_text += f"{combined_raw}\n"
+    return False, rc, err_msg, log_text
+
+
 def _build_node_capabilities(
     hw: HostHardwareProfile,
     config: AgentConfig,
@@ -326,6 +752,23 @@ def _build_node_capabilities(
         eff_cores = min(max(0, eff_cores), max(0, cpu_cores - perf_cores))
         has_eff_cores = eff_cores > 0
 
+    if config.auto_scan_weights:
+        merged_weights = list(
+            discover_cached_weights(
+                config.weights_dirs,
+                hf_home=config.hf_home,
+                explicit=(*config.has_weights, *hw.has_weights),
+            )
+        )
+    else:
+        seen_w: set[str] = set()
+        merged_weights = []
+        for raw_w in (*config.has_weights, *sorted(hw.has_weights)):
+            cleaned_w = str(raw_w).strip()
+            if cleaned_w and cleaned_w not in seen_w:
+                seen_w.add(cleaned_w)
+                merged_weights.append(cleaned_w)
+
     return NodeCapabilities(
         os=hw.os,
         arch=hw.arch,
@@ -340,7 +783,7 @@ def _build_node_capabilities(
         has_nax=has_nax,
         ane_cores=ane_cores,
         tags=list(config.tags),
-        has_weights=sorted(set(hw.has_weights) | set(config.has_weights)),
+        has_weights=merged_weights,
     )
 
 
@@ -358,6 +801,10 @@ class _ActiveJob:
     fencing_aborted: bool = False
     cancel_requested: bool = False
     thread: threading.Thread | None = None
+    last_output_at: float | None = None
+    last_log_line: str | None = None
+    git_head: str | None = None
+    git_dirty: bool | None = None
 
 
 class _LocalLogShipper:
@@ -372,6 +819,7 @@ class _LocalLogShipper:
         client: CoordinatorClient,
         interval_sec: float,
         on_fencing_abort: Any,
+        on_output_liveness: Callable[[_ActiveJob, float, str | None], None] | None = None,
     ) -> None:
         self._log_path = log_path
         self._entry = entry
@@ -379,7 +827,9 @@ class _LocalLogShipper:
         self._client = client
         self._interval_sec = max(0.02, float(interval_sec))
         self._on_fencing_abort = on_fencing_abort
+        self._on_output_liveness = on_output_liveness
         self._offset = 0
+        self._line_tail = ""
         self._flush_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -399,6 +849,22 @@ class _LocalLogShipper:
                 break
             self.flush_once()
 
+    def _extract_liveness_line(self, chunk: bytes) -> str | None:
+        text = chunk.decode("utf-8", errors="replace")
+        combined = (self._line_tail + text)[-4096:]
+        last_non_empty: str | None = None
+        for raw_line in reversed(combined.splitlines()):
+            cleaned = sanitize_log_line(raw_line)
+            if cleaned:
+                last_non_empty = cleaned
+                break
+        if combined.endswith(("\n", "\r")):
+            self._line_tail = ""
+        else:
+            last_nl = max(combined.rfind("\n"), combined.rfind("\r"))
+            self._line_tail = combined[last_nl + 1 :] if last_nl >= 0 else combined
+        return last_non_empty
+
     def flush_once(self) -> None:
         if self._entry.fencing_aborted:
             return
@@ -412,6 +878,9 @@ class _LocalLogShipper:
                         chunk = fh.read(_LOG_SHIP_CHUNK_BYTES)
                         if not chunk:
                             break
+                        if self._on_output_liveness is not None:
+                            last_line = self._extract_liveness_line(chunk)
+                            self._on_output_liveness(self._entry, time.time(), last_line)
                         try:
                             self._client.append_job_logs(
                                 self._entry.job.job_id,
@@ -480,7 +949,9 @@ class WorkerAgent:
         self._probe: TelemetryProbe = (
             probe
             if probe is not None
-            else create_telemetry_probe(weights_dirs=config.weights_dirs or None)
+            else create_telemetry_probe(
+                weights_dirs=None if config.auto_scan_weights else (config.weights_dirs or None)
+            )
         )
 
         if executor is not None:
@@ -504,6 +975,8 @@ class WorkerAgent:
         self._node_id: str = derive_node_id(
             config.node_id,
             hostname=self._hw.hostname or self._hw.node_id or None,
+            chip=self._hw.chip_family or self._hw.arch or None,
+            ram_gb=self._hw.mem_gb if (self._hw.mem_gb and self._hw.mem_gb > 0.0) else None,
         )
         self._caps: NodeCapabilities = _build_node_capabilities(self._hw, config)
         resolved_lock = _resolve_legacy_lock_path(
@@ -978,10 +1451,33 @@ class WorkerAgent:
                 state_val = BurdenState.CONTENDED_EXTERNAL
             else:
                 state_val = BurdenState(assessment.burden_state)
+        ext_flock_held = bool(external_flock or assessment.quiescence.external_flock_held)
+        ext_flock_holder: str | None = None
+        if ext_flock_held and snap.get("lock_path"):
+            inspect_fn = getattr(legacy_lock, "inspect_external_flock_holder", None)
+            if callable(inspect_fn):
+                try:
+                    raw_holder = inspect_fn(snap["lock_path"])
+                    if isinstance(raw_holder, str) and raw_holder.strip():
+                        ext_flock_holder = raw_holder.strip()
+                except Exception:
+                    ext_flock_holder = None
+
+        raw_swap_free = getattr(sample, "swap_free_mib", None)
+        swap_free_mib: float | None = None
+        if raw_swap_free is not None and not isinstance(raw_swap_free, bool):
+            try:
+                parsed_swap_free = float(raw_swap_free)
+                if math.isfinite(parsed_swap_free):
+                    swap_free_mib = parsed_swap_free
+            except (TypeError, ValueError):
+                swap_free_mib = None
+
         return NodeTelemetry(
             burden_state=state_val,
             free_uma_gb=sample.free_uma_gb,
             swap_used_mib=float(sample.swap_used_mib) if sample.swap_used_mib is not None else 0.0,
+            swap_free_mib=swap_free_mib,
             swap_delta_10s_mib=(
                 float(sample.swap_delta_10s_mib) if sample.swap_delta_10s_mib is not None else 0.0
             ),
@@ -996,7 +1492,8 @@ class WorkerAgent:
                 else 0.0
             ),
             external_contenders=int(assessment.quiescence.contender_count),
-            external_flock_held=bool(external_flock or assessment.quiescence.external_flock_held),
+            external_flock_held=ext_flock_held,
+            external_flock_holder=ext_flock_holder,
             active_jobs=int(snap["active_jobs"]),
             active_mem_gb=float(snap["active_mem_gb"]),
             active_cpu_cores=int(snap["active_cpu_cores"]),
@@ -1759,8 +2256,92 @@ class WorkerAgent:
         if job.sync_mode == "bundle" or bool(job.artifacts):
             from .sync import syncer_for_mode
 
-            return syncer_for_mode(job.sync_mode)
+            return syncer_for_mode(job.sync_mode, base_repo_dir=self._config.base_repo_dir)
         return None
+
+    def _materialize_workdir(self, job: JobRecord) -> tuple[Any | None, Path | None]:
+        syncer = self._resolve_syncer(job)
+        if job.sync_mode == "bundle":
+            assert syncer is not None
+            return syncer, syncer.materialize_for_job(job, self._client, self._work_root)
+        if syncer is not None and self._syncer is not None:
+            return syncer, syncer.materialize_for_job(job, self._client, self._work_root)
+        if job.cwd:
+            workdir = Path(os.path.realpath(job.cwd))
+            if not workdir.is_dir():
+                raise FileNotFoundError(f"Working directory does not exist: {workdir}")
+            return syncer, workdir
+        return syncer, None
+
+    def _record_output_liveness(
+        self,
+        entry: _ActiveJob,
+        output_at: float | None,
+        log_line: str | None,
+    ) -> None:
+        cleaned = sanitize_log_line(log_line) if isinstance(log_line, str) else None
+        parsed_ts: float | None = None
+        if output_at is not None and not isinstance(output_at, bool):
+            try:
+                val = float(output_at)
+                if math.isfinite(val):
+                    parsed_ts = val
+            except (TypeError, ValueError):
+                parsed_ts = None
+        with self._state_lock:
+            if parsed_ts is not None and (
+                entry.last_output_at is None or parsed_ts >= entry.last_output_at
+            ):
+                entry.last_output_at = parsed_ts
+            if cleaned:
+                entry.last_log_line = cleaned
+
+    def _heartbeat_liveness_kwargs(self, entry: _ActiveJob) -> dict[str, Any]:
+        fn = getattr(self._client, "heartbeat_job", None)
+        if not callable(fn):
+            return {}
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return {}
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        supports_out = has_var_kw or "last_output_at" in params
+        supports_line = has_var_kw or "last_log_line" in params
+        if not supports_out and not supports_line:
+            return {}
+
+        with self._state_lock:
+            handle = entry.handle
+            last_out = entry.last_output_at
+            last_line = entry.last_log_line
+
+        if handle is not None:
+            handle_newer_or_equal = True
+            h_out = getattr(handle, "last_output_at", None)
+            if h_out is not None and not isinstance(h_out, bool):
+                try:
+                    h_val = float(h_out)
+                    if math.isfinite(h_val):
+                        if last_out is None or h_val >= last_out:
+                            last_out = h_val
+                            handle_newer_or_equal = True
+                        else:
+                            handle_newer_or_equal = False
+                except (TypeError, ValueError):
+                    pass
+            h_line = getattr(handle, "last_log_line", None)
+            if isinstance(h_line, str) and h_line.strip() and (handle_newer_or_equal or not last_line):
+                cleaned = sanitize_log_line(h_line)
+                if cleaned:
+                    last_line = cleaned
+
+        extra_kw: dict[str, Any] = {}
+        if supports_out and last_out is not None:
+            extra_kw["last_output_at"] = last_out
+        if supports_line and last_line is not None:
+            extra_kw["last_log_line"] = last_line
+        return extra_kw
 
     def _trigger_job_abort(self, entry: _ActiveJob, *, fencing: bool) -> None:
         with self._state_lock:
@@ -1790,11 +2371,13 @@ class WorkerAgent:
             if entry.fencing_aborted:
                 break
             try:
+                liveness_kw = self._heartbeat_liveness_kwargs(entry)
                 res = self._client.heartbeat_job(
                     entry.job.job_id,
                     self._node_id,
                     entry.fencing_token,
                     lease_ttl_sec=self._config.lease_ttl_sec,
+                    **liveness_kw,
                 )
             except (FencingAbortError, NotFoundError):
                 self._trigger_job_abort(entry, fencing=True)
@@ -1966,10 +2549,24 @@ class WorkerAgent:
                     "placement_warnings": list(exec_receipt.placement_warnings),
                 }
             )
+        if (
+            pre_sample is not None
+            and post_sample is not None
+            and pre_sample.agx_recovery_count is not None
+            and post_sample.agx_recovery_count is not None
+        ):
+            merged_extra["agx_recovery_count_delta"] = int(post_sample.agx_recovery_count) - int(
+                pre_sample.agx_recovery_count
+            )
+        if entry.git_dirty is True:
+            merged_extra["git_dirty_note"] = "working tree had uncommitted tracked changes at launch"
         if extra:
             merged_extra.update(extra)
 
-        return JobReceipt(
+        with self._state_lock:
+            cltm_threshold = float(self._node_config.cltm_clamp_threshold)
+
+        receipt = JobReceipt(
             schema_version=RECEIPT_SCHEMA_VERSION,
             job_id=job.job_id,
             node_id=self._node_id,
@@ -2007,8 +2604,15 @@ class WorkerAgent:
             demotions_count=exec_receipt.demoted_count if exec_receipt is not None else 0,
             legacy_lock_path=exec_receipt.legacy_lock_path if exec_receipt is not None else None,
             artifact_names=list(artifact_names),
+            git_head=entry.git_head,
+            git_dirty=entry.git_dirty,
             extra=merged_extra,
         )
+        receipt.valid_row61 = compute_valid_row61(
+            receipt,
+            cltm_clamp_threshold=cltm_threshold,
+        )
+        return receipt
 
     def _handle_strict_precheck_failure(self, entry: _ActiveJob) -> None:
         if entry.fencing_aborted:
@@ -2065,12 +2669,115 @@ class WorkerAgent:
 
         syncer: Any | None = None
         workdir: Path | None = None
+        materialized = False
+        retain_workdir_for_rsync = False
         local_log = self._agent_logs_dir / f"{job.job_id}_{entry.fencing_token}.log"
         log_shipper: _LocalLogShipper | None = None
         pre_sample: HostBurdenSample | None = None
         pre_contenders = 0
 
         try:
+            # -1. Zero-lock --preflight check BEFORE eviction, strict quiescence, demotion, or flock.
+            preflight_cmd = (job.preflight_cmd or "").strip()
+            if preflight_cmd:
+                try:
+                    syncer, workdir = self._materialize_workdir(job)
+                    materialized = True
+                except FencingAbortError:
+                    self._trigger_job_abort(entry, fencing=True)
+                    return
+                except Exception as exc:
+                    receipt = self._assemble_receipt(
+                        entry=entry,
+                        exec_receipt=None,
+                        state=str(JobState.FAILED),
+                        exit_code=None,
+                        failure_reason=f"sync_error:{type(exc).__name__}:{exc}",
+                        pre_sample=None,
+                        post_sample=None,
+                        pre_contenders=0,
+                        artifact_names=[],
+                        pinned_cores=None,
+                    )
+                    hb_stop.set()
+                    hb_thread.join(timeout=5.0)
+                    self._safe_complete_job(
+                        entry,
+                        state=JobState.FAILED,
+                        exit_code=None,
+                        failure_reason=receipt.failure_reason,
+                        receipt=receipt,
+                        artifact_ids=[],
+                    )
+                    return
+
+                entry.git_head, entry.git_dirty = _probe_git_state(workdir)
+                if entry.fencing_aborted:
+                    return
+
+                wall_cap = effective_wall_timeout_sec(job)
+                preflight_timeout = min(
+                    _PREFLIGHT_MAX_TIMEOUT_SEC,
+                    wall_cap if wall_cap is not None else _PREFLIGHT_MAX_TIMEOUT_SEC,
+                )
+                preflight_env = {
+                    **os.environ,
+                    **job.env,
+                    "FAST_WORKER_JOB_ID": job.job_id,
+                    "FAST_WORKER_NODE_ID": self._node_id,
+                }
+                pf_ok, pf_rc, pf_err, pf_log = _run_preflight_cmd(
+                    preflight_cmd,
+                    cwd=workdir,
+                    env=preflight_env,
+                    timeout_sec=preflight_timeout,
+                )
+                if entry.fencing_aborted:
+                    return
+                if not pf_ok:
+                    if pf_log:
+                        try:
+                            local_log.write_text(pf_log, encoding="utf-8")
+                        except OSError:
+                            pass
+                        try:
+                            self._client.append_job_logs(
+                                job.job_id,
+                                self._node_id,
+                                entry.fencing_token,
+                                pf_log.encode("utf-8"),
+                            )
+                        except FencingAbortError:
+                            self._trigger_job_abort(entry, fencing=True)
+                            return
+                        except Exception:
+                            pass
+                    receipt = self._assemble_receipt(
+                        entry=entry,
+                        exec_receipt=None,
+                        state=str(JobState.FAILED),
+                        exit_code=pf_rc,
+                        failure_reason=pf_err,
+                        pre_sample=None,
+                        post_sample=None,
+                        pre_contenders=0,
+                        artifact_names=[],
+                        pinned_cores=None,
+                        extra={"preflight_failed": True, "preflight_error": pf_err},
+                    )
+                    hb_stop.set()
+                    hb_thread.join(timeout=5.0)
+                    if not entry.fencing_aborted:
+                        self._safe_complete_job(
+                            entry,
+                            state=JobState.FAILED,
+                            exit_code=pf_rc,
+                            failure_reason=pf_err,
+                            receipt=receipt,
+                            artifact_ids=[],
+                        )
+                    return
+
             # 0. Strict eviction + Row-61 quiescence when claimed directly on an idle node.
             if _is_strict_job(job) and not skip_strict_precheck:
                 with self._state_lock:
@@ -2106,44 +2813,37 @@ class WorkerAgent:
                 return
 
             # 2. Workspace materialization (lazy syncer for bundle; inline fast path for none).
-            try:
-                syncer = self._resolve_syncer(job)
-                if job.sync_mode == "bundle":
-                    assert syncer is not None
-                    workdir = syncer.materialize_for_job(job, self._client, self._work_root)
-                elif syncer is not None and self._syncer is not None:
-                    workdir = syncer.materialize_for_job(job, self._client, self._work_root)
-                elif job.cwd:
-                    workdir = Path(os.path.realpath(job.cwd))
-                    if not workdir.is_dir():
-                        raise FileNotFoundError(f"Working directory does not exist: {workdir}")
-                else:
-                    workdir = None
-            except FencingAbortError:
-                self._trigger_job_abort(entry, fencing=True)
-                return
-            except Exception as exc:
-                receipt = self._assemble_receipt(
-                    entry=entry,
-                    exec_receipt=None,
-                    state=str(JobState.FAILED),
-                    exit_code=None,
-                    failure_reason=f"sync_error:{type(exc).__name__}:{exc}",
-                    pre_sample=None,
-                    post_sample=None,
-                    pre_contenders=0,
-                    artifact_names=[],
-                    pinned_cores=None,
-                )
-                self._safe_complete_job(
-                    entry,
-                    state=JobState.FAILED,
-                    exit_code=None,
-                    failure_reason=receipt.failure_reason,
-                    receipt=receipt,
-                    artifact_ids=[],
-                )
-                return
+            if not materialized:
+                try:
+                    syncer, workdir = self._materialize_workdir(job)
+                    materialized = True
+                except FencingAbortError:
+                    self._trigger_job_abort(entry, fencing=True)
+                    return
+                except Exception as exc:
+                    receipt = self._assemble_receipt(
+                        entry=entry,
+                        exec_receipt=None,
+                        state=str(JobState.FAILED),
+                        exit_code=None,
+                        failure_reason=f"sync_error:{type(exc).__name__}:{exc}",
+                        pre_sample=None,
+                        post_sample=None,
+                        pre_contenders=0,
+                        artifact_names=[],
+                        pinned_cores=None,
+                    )
+                    self._safe_complete_job(
+                        entry,
+                        state=JobState.FAILED,
+                        exit_code=None,
+                        failure_reason=receipt.failure_reason,
+                        receipt=receipt,
+                        artifact_ids=[],
+                    )
+                    return
+
+                entry.git_head, entry.git_dirty = _probe_git_state(workdir)
 
             # 3. Pre-launch telemetry & free-UMA floor check.
             pre_sample = self._probe.sample_burden()
@@ -2263,21 +2963,38 @@ class WorkerAgent:
                 "FAST_WORKER_JOB_ID": job.job_id,
                 "FAST_WORKER_NODE_ID": self._node_id,
             }
-            exec_spec = ExecutionSpec(
-                job_id=job.job_id,
-                cmd=list(job.cmd),
-                cwd=str(workdir) if workdir is not None else None,
-                env=exec_env,
-                placement=placement_req,
-                timeout_sec=job.timeout_sec,
-                kill_grace_sec=job.kill_grace_sec,
-                mem_limit_gb=job.mem_limit_gb,
-                legacy_lock_path=legacy_lock_path,
-                log_path=str(local_log),
-                max_log_bytes=self._config.max_log_bytes,
-                pausable=bool(job.pausable),
-                demotable=bool(job.demotable),
-            )
+            def _on_exec_liveness(*args: Any, **kwargs: Any) -> None:
+                ts = kwargs.get(
+                    "last_output_at",
+                    kwargs.get("output_at", args[0] if len(args) >= 1 else None),
+                )
+                line = kwargs.get(
+                    "last_log_line",
+                    kwargs.get("log_line", args[1] if len(args) >= 2 else None),
+                )
+                self._record_output_liveness(entry, ts, line)
+
+            exec_spec_fields = {f.name for f in dataclasses.fields(ExecutionSpec)}
+            exec_spec_kwargs: dict[str, Any] = {
+                "job_id": job.job_id,
+                "cmd": list(job.cmd),
+                "cwd": str(workdir) if workdir is not None else None,
+                "env": exec_env,
+                "placement": placement_req,
+                "timeout_sec": effective_wall_timeout_sec(job),
+                "kill_grace_sec": job.kill_grace_sec,
+                "mem_limit_gb": job.mem_limit_gb,
+                "legacy_lock_path": legacy_lock_path,
+                "log_path": str(local_log),
+                "max_log_bytes": self._config.max_log_bytes,
+                "pausable": bool(job.pausable),
+                "demotable": bool(job.demotable),
+            }
+            if "stall_timeout_sec" in exec_spec_fields:
+                exec_spec_kwargs["stall_timeout_sec"] = job.stall_timeout_sec
+            if "on_output_liveness" in exec_spec_fields:
+                exec_spec_kwargs["on_output_liveness"] = _on_exec_liveness
+            exec_spec = ExecutionSpec(**exec_spec_kwargs)
 
             with self._state_lock:
                 entry.acquiring_legacy_lock = bool(legacy_lock_path)
@@ -2346,6 +3063,7 @@ class WorkerAgent:
                 client=self._client,
                 interval_sec=self._config.log_flush_interval_sec,
                 on_fencing_abort=self._trigger_job_abort,
+                on_output_liveness=self._record_output_liveness,
             )
             log_shipper.start()
 
@@ -2360,24 +3078,37 @@ class WorkerAgent:
 
             artifact_names: list[str] = []
             artifact_error: str | None = None
+            extra_receipt: dict[str, Any] = {}
             if job.artifacts and not entry.fencing_aborted:
                 try:
-                    art_syncer = syncer or self._resolve_syncer(job)
-                    if art_syncer is not None:
-                        art_root = (
-                            workdir
-                            if workdir is not None
-                            else Path(os.path.realpath(os.getcwd()))
-                        )
-                        artifact_names = list(
-                            art_syncer.collect_artifacts(
-                                job,
-                                art_root,
-                                self._client,
-                                node_id=self._node_id,
-                                fencing_token=entry.fencing_token,
+                    art_root = (
+                        workdir
+                        if workdir is not None
+                        else Path(os.path.realpath(os.getcwd()))
+                    )
+                    if job.artifact_sync_mode == "rsync":
+                        from .sync import build_artifact_sha256_manifest
+
+                        manifest = build_artifact_sha256_manifest(art_root, job.artifacts)
+                        artifact_names = sorted(manifest.keys())
+                        extra_receipt["artifact_sync_mode"] = "rsync"
+                        extra_receipt["artifact_root"] = str(art_root)
+                        extra_receipt["artifact_sha256"] = manifest
+                        if artifact_names:
+                            retain_workdir_for_rsync = True
+                            extra_receipt["workdir_retained_for_rsync"] = True
+                    else:
+                        art_syncer = syncer or self._resolve_syncer(job)
+                        if art_syncer is not None:
+                            artifact_names = list(
+                                art_syncer.collect_artifacts(
+                                    job,
+                                    art_root,
+                                    self._client,
+                                    node_id=self._node_id,
+                                    fencing_token=entry.fencing_token,
+                                )
                             )
-                        )
                 except FencingAbortError:
                     self._trigger_job_abort(entry, fencing=True)
                 except Exception as exc:
@@ -2385,7 +3116,6 @@ class WorkerAgent:
 
             final_state = exec_receipt.state
             final_reason = exec_receipt.failure_reason
-            extra_receipt: dict[str, Any] = {}
             if artifact_error is not None:
                 extra_receipt["artifact_error"] = artifact_error
                 if final_state == str(JobState.SUCCEEDED):
@@ -2440,7 +3170,7 @@ class WorkerAgent:
                 local_log.unlink(missing_ok=True)
             except OSError:
                 pass
-            if syncer is not None and workdir is not None:
+            if syncer is not None and workdir is not None and not retain_workdir_for_rsync:
                 try:
                     syncer.cleanup_workdir(job, workdir)
                 except Exception:
@@ -2637,6 +3367,7 @@ __all__ = [
     "WorkerAgent",
     "default_service_path",
     "derive_node_id",
+    "discover_cached_weights",
     "render_launchd_plist",
     "render_systemd_unit",
 ]
