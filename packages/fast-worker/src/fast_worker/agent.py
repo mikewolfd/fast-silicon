@@ -2488,6 +2488,10 @@ class WorkerAgent:
             else min(0.5, max(0.02, self._config.strict_quiesce_wait_sec / 10.0))
         )
         self._last_strict_quiesce_assessment: BurdenAssessment | None = None
+        agx_min_interval = max(
+            0.0, float(getattr(self._probe, "agx_perf_min_interval_sec", 0.0) or 0.0)
+        )
+        confirmed_zero_agx = False
 
         while True:
             if (
@@ -2509,7 +2513,28 @@ class WorkerAgent:
             )
             self._last_strict_quiesce_assessment = assessment
             if assessment.allow_strict_bench:
+                # fs-pw8p: If an external process just read macOS AGX PerformanceStatistics
+                # moments ago, the first 0.0% read can be a reset-on-read artifact. Wait one
+                # full kernel refresh interval and re-confirm before admitting a strict bench.
+                if (
+                    agx_min_interval > 0.0
+                    and not confirmed_zero_agx
+                    and assessment.telemetry.agx_device_util_pct is not None
+                    and float(assessment.telemetry.agx_device_util_pct) == 0.0
+                ):
+                    confirm_wait = agx_min_interval + 0.02
+                    remaining_confirm = deadline - time.monotonic()
+                    if remaining_confirm < confirm_wait:
+                        return False, telemetry
+                    confirmed_zero_agx = True
+                    if abort_event is not None:
+                        if abort_event.wait(timeout=confirm_wait):
+                            return False, telemetry
+                    else:
+                        self._wait_poll(confirm_wait)
+                    continue
                 return True, telemetry
+            confirmed_zero_agx = False
 
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:

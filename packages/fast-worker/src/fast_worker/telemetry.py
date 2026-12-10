@@ -1188,15 +1188,23 @@ class _DarwinIOReportReader:
 class DarwinTelemetryProbe:
     """Zero-sudo macOS telemetry probe backed by pure-stdlib ``ctypes``."""
 
+    agx_perf_min_interval_sec: float = 0.10
+
     def __init__(
         self,
         *,
         enable_ioreport: bool = True,
         weights_dirs: Sequence[str | os.PathLike[str]] | None = None,
+        agx_perf_min_interval_sec: float = 0.10,
     ) -> None:
         self._lock = threading.Lock()
         self._weights_dirs = list(weights_dirs) if weights_dirs else []
         self._enable_ioreport = bool(enable_ioreport)
+        self.agx_perf_min_interval_sec: float = max(0.0, float(agx_perf_min_interval_sec))
+        self._last_agx_perf_mono: float = 0.0
+        self._last_agx_perf_vals: tuple[
+            float | None, float | None, float | None, float | None, int | None
+        ] | None = None
         self._hw_profile: HostHardwareProfile | None = None
         self._swap_tracker = _SwapDeltaTracker(window_sec=10.0)
         self._prev_cpu_ticks: tuple[int, int] | None = None
@@ -1879,7 +1887,27 @@ class DarwinTelemetryProbe:
                     )
                 self._prev_cpu_ticks = cur_ticks
 
-            agx_dev, agx_ren, agx_alloc, agx_in_use, agx_rec = self._read_agx_perf_stats()
+            # fs-pw8p: macOS AGXAccelerator.PerformanceStatistics resets its kernel
+            # "Device Utilization %" delta counter on every IOKit read and returns 0%
+            # for ~30-50 ms until the next hardware refresh tick. Re-using the last
+            # sample within agx_perf_min_interval_sec prevents back-to-back
+            # sample_burden() calls from self-zeroing utilization while leaving
+            # direct _read_agx_perf_stats() calls uncached.
+            min_iv = float(getattr(self, "agx_perf_min_interval_sec", 0.0) or 0.0)
+            last_vals = getattr(self, "_last_agx_perf_vals", None)
+            last_mono = float(getattr(self, "_last_agx_perf_mono", 0.0) or 0.0)
+            if (
+                min_iv > 0.0
+                and last_vals is not None
+                and (time.monotonic() - last_mono) < min_iv
+            ):
+                agx_dev, agx_ren, agx_alloc, agx_in_use, agx_rec = last_vals
+            else:
+                agx_vals = self._read_agx_perf_stats()
+                agx_dev, agx_ren, agx_alloc, agx_in_use, agx_rec = agx_vals
+                if any(v is not None for v in agx_vals):
+                    self._last_agx_perf_vals = agx_vals
+                    self._last_agx_perf_mono = time.monotonic()
 
             gpu_mhz: float | None = None
             gpu_cltm: float | None = None

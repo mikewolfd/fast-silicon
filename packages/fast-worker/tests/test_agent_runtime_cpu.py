@@ -5305,4 +5305,68 @@ def test_burden_loop_skips_stale_pre_transition_heartbeat_after_status_push(
         agent.shutdown(grace_sec=0.5)
 
 
+def test_strict_quiescence_confirms_zero_agx_after_refresh_interval_fs_pw8p(
+    tmp_path: Path,
+) -> None:
+    """fs-pw8p: _wait_for_strict_quiescence confirms a 0.0% AGX read after one refresh interval."""
+    import dataclasses
+
+    # Case 1: first read is a reset-on-read 0.0%, confirmatory read reveals true 28.0% GPU load -> rejected!
+    client1 = FakeCoordinatorClient()
+    probe1 = FakeProbe()
+    probe1.agx_perf_min_interval_sec = 0.03  # type: ignore[attr-defined]
+    reads1 = {"n": 0}
+    orig_sample1 = probe1.sample_burden
+
+    def _reset_then_busy() -> HostBurdenSample:
+        reads1["n"] += 1
+        base = orig_sample1()
+        util = 0.0 if reads1["n"] == 1 else 28.0
+        return dataclasses.replace(base, agx_device_util_pct=util)
+
+    probe1.sample_burden = _reset_then_busy  # type: ignore[method-assign]
+    agent1 = WorkerAgent(
+        client1,
+        AgentConfig(
+            state_dir=tmp_path / "s1",
+            legacy_gpu_lock_path=None,
+            strict_quiesce_wait_sec=0.12,
+        ),
+        probe=probe1,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    ok1, tel1 = agent1._wait_for_strict_quiescence(min_free_mem_gb=4.0)
+    assert ok1 is False
+    assert reads1["n"] >= 2
+    assert tel1 is not None and tel1.agx_util_pct == 28.0
+
+    # Case 2: genuinely idle GPU (0.0% on both initial and confirmatory read) -> admitted!
+    client2 = FakeCoordinatorClient()
+    probe2 = FakeProbe()
+    probe2.agx_perf_min_interval_sec = 0.02  # type: ignore[attr-defined]
+    reads2 = {"n": 0}
+    orig_sample2 = probe2.sample_burden
+
+    def _genuinely_idle() -> HostBurdenSample:
+        reads2["n"] += 1
+        return dataclasses.replace(orig_sample2(), agx_device_util_pct=0.0)
+
+    probe2.sample_burden = _genuinely_idle  # type: ignore[method-assign]
+    agent2 = WorkerAgent(
+        client2,
+        AgentConfig(
+            state_dir=tmp_path / "s2",
+            legacy_gpu_lock_path=None,
+            strict_quiesce_wait_sec=0.30,
+        ),
+        probe=probe2,
+        executor=MockExecutor(),  # type: ignore[arg-type]
+    )
+    ok2, tel2 = agent2._wait_for_strict_quiescence(min_free_mem_gb=4.0)
+    assert ok2 is True
+    assert reads2["n"] == 2
+    assert tel2 is not None and tel2.agx_util_pct == 0.0
+
+
+
 

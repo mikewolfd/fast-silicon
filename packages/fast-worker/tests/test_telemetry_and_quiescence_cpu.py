@@ -2081,5 +2081,46 @@ def test_ide_helper_advisory_threshold_and_agx_guard_fs_rjg3() -> None:
     assert BurdenThresholds.from_dict(th.to_dict()).ide_helper_block_cpu_pct == 45.0
 
 
+def test_darwin_agx_perf_stats_min_interval_prevents_self_reset_fs_pw8p() -> None:
+    """fs-pw8p: throttling sample_burden() prevents back-to-back calls from self-zeroing AGX util."""
+    from fast_worker.telemetry import DarwinTelemetryProbe
+
+    probe = object.__new__(DarwinTelemetryProbe)
+    probe._lock = threading.Lock()
+    probe._swap_tracker = _SwapDeltaTracker(window_sec=10.0)
+    probe._prev_cpu_ticks = None
+    probe._ioreport = None
+    probe._total_mem_gb = 48.0
+    probe.agx_perf_min_interval_sec = 0.10
+    probe._last_agx_perf_mono = 0.0
+    probe._last_agx_perf_vals = None
+    probe._read_vm_pressure = lambda: "normal"  # type: ignore[method-assign]
+    probe._read_free_uma_gb = lambda _p: 30.0  # type: ignore[method-assign]
+    probe._read_swap_usage = lambda: (0.0, 0.0, 0.0)  # type: ignore[method-assign]
+    probe._read_thermal_and_power = lambda: ("nominal", "normal")  # type: ignore[method-assign]
+    probe._read_cpu_ticks = lambda: None  # type: ignore[method-assign]
+
+    iokit_reads = {"count": 0}
+
+    def _fake_read_agx() -> tuple[float | None, float | None, float | None, float | None, int | None]:
+        iokit_reads["count"] += 1
+        # First kernel read returns 28%; immediate second read simulates macOS reset-on-read (0%).
+        return (28.0 if iokit_reads["count"] == 1 else 0.0, 12.0, 1.0, 0.5, 0)
+
+    probe._read_agx_perf_stats = _fake_read_agx  # type: ignore[method-assign]
+
+    s1 = probe.sample_burden()
+    s2 = probe.sample_burden()
+    assert s1.agx_device_util_pct == 28.0
+    assert s2.agx_device_util_pct == 28.0
+    assert iokit_reads["count"] == 1
+
+    # Direct _read_agx_perf_stats() call stays uncached.
+    direct = probe._read_agx_perf_stats()
+    assert iokit_reads["count"] == 2
+    assert direct[0] == 0.0
+
+
+
 
 
