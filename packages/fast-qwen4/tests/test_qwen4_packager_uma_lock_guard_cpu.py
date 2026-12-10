@@ -428,3 +428,167 @@ def test_qwen4_packager_zero_overhead_bypass_parity_and_finalized_swap_telemetry
                 assert (other_dir / fname).read_bytes() == ref_bytes, f"Mismatch in {fname} for {other_dir.name}"
     finally:
         mx.set_default_device(prev_dev)
+
+
+def test_qwen4_pack_lattice_locked_vs_unlocked_and_nested_calibrator_no_deadlock_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify pack-lattice locked telemetry vs omitted, and locked pack_mixed_bit_checkpoint internal distortion/calibration with 0 deadlock."""
+    import types
+
+    import fast_shared.l5_io as l5_io_mod
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        # 1. pack-lattice CLI: locked emits finalized lock_telemetry & holds flock; unlocked omits lock_telemetry
+        lock_lat = tmp_path / "lattice.lock"
+        out_lat_nolock = tmp_path / "lat_nolock"
+        out_lat_locked = tmp_path / "lat_locked"
+
+        class _FakeEngine:
+            def __init__(self) -> None:
+                self.model = object()
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        seen_lat_busy: list[bool] = []
+
+        def _fake_save_l5(_model, out_dir: Path, **kw):
+            if lock_lat.exists():
+                fd = os.open(str(lock_lat), os.O_RDWR)
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        seen_lat_busy.append(False)
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except BlockingIOError:
+                        seen_lat_busy.append(True)
+                finally:
+                    os.close(fd)
+            return types.SimpleNamespace(
+                root=out_dir,
+                box_bits=int(kw["box_bits"]),
+                dual_grid=True,
+                input_transform=str(kw["input_transform"]),
+                layer_files=["layer_0.safetensors"],
+            )
+
+        monkeypatch.setattr(cli_mod, "_make_engine", lambda *_a, **_kw: _FakeEngine())
+        monkeypatch.setattr(l5_io_mod, "save_l5_model_dir", _fake_save_l5)
+
+        # (a) Unlocked pack-lattice omits lock_telemetry and never probes host RAM when --min-free-mem-gib 0
+        monkeypatch.setattr(
+            bench_mod,
+            "read_host_free_mem_gib",
+            lambda: (_ for _ in ()).throw(AssertionError("must not probe when disabled")),
+        )
+        rc_nl = cli_mod.main(
+            [
+                "pack-lattice",
+                "--output",
+                str(out_lat_nolock),
+                "--min-free-mem-gib",
+                "0",
+            ]
+        )
+        pay_nl = json.loads(capsys.readouterr().out)
+        assert rc_nl == 0
+        assert pay_nl["format"] == "l5"
+        assert "lock_telemetry" not in pay_nl
+
+        # (b) Locked pack-lattice holds flock during save and emits finalized lock_telemetry
+        monkeypatch.setattr(bench_mod, "read_host_free_mem_gib", lambda: 22.0)
+        swap_seq = [300.0, 305.5]
+        monkeypatch.setattr(bench_mod, "read_host_swap_used_mib", lambda: swap_seq.pop(0))
+        rc_lk = cli_mod.main(
+            [
+                "pack-lattice",
+                "--output",
+                str(out_lat_locked),
+                "--lock-path",
+                str(lock_lat),
+                "--min-free-mem-gib",
+                "6.0",
+            ]
+        )
+        pay_lk = json.loads(capsys.readouterr().out)
+        assert rc_lk == 0
+        assert seen_lat_busy == [True]
+        _assert_unlocked(lock_lat)
+        lt = pay_lk["lock_telemetry"]
+        assert lt["finalized"] is True
+        assert lt["label"] == "fast_qwen4_pack_lattice"
+        assert lt["lock_path"] == str(lock_lat)
+        assert lt["swap_start_mib"] == 300.0
+        assert lt["swap_end_mib"] == 305.5
+        assert lt["swap_delta_mib"] == 5.5
+        assert lt["min_free_mem_gib"] == 6.0
+        assert lt["free_mem_gib_start"] == 22.0
+
+        # 2. Locked pack_mixed_bit_checkpoint calling internal compute_expert_distortion_from_shards
+        #    (run_calibration=False, no calibration_path) -> zero nested flock deadlock!
+        cfg = _mini_qwen4_cfg()
+        src_dir = _write_synthetic_qwen4_source(tmp_path / "src_nested", cfg, seed=314)
+        lock_nested = tmp_path / "nested.lock"
+        monkeypatch.setattr(bench_mod, "read_host_swap_used_mib", lambda: 128.0)
+
+        out_dist = tmp_path / "out_nested_dist"
+        rep_dist = pack_mixed_bit_checkpoint(
+            src_dir,
+            out_dist,
+            target_avg_bits=3.25,
+            run_calibration=False,
+            force_full_layers=[],
+            device="cpu",
+            lock_path=lock_nested,
+            min_free_mem_gib=4.0,
+            free_mem_reader=lambda: 20.0,
+        )
+        assert rep_dist.calibration_source == "shard_distortion_only"
+        assert rep_dist.lock_telemetry is not None and rep_dist.lock_telemetry["finalized"] is True
+        _assert_unlocked(lock_nested)
+
+        # 3. Locked pack_mixed_bit_checkpoint calling calibrate_qwen4_mixed_bit (which internally calls
+        #    compute_expert_distortion_from_shards) while outer flock is held -> zero nested deadlock!
+        cal_seen_busy: list[bool] = []
+
+        def _fake_cal(model_dir, **_kw):
+            fd = os.open(str(lock_nested), os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    cal_seen_busy.append(False)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    cal_seen_busy.append(True)
+            finally:
+                os.close(fd)
+            dist = compute_expert_distortion_from_shards(model_dir, device="cpu")
+            return MixedBitCalibration(
+                traffic_counts=np.ones_like(dist),
+                expert_distortion=dist,
+                source="nested_cal_verified",
+            )
+
+        monkeypatch.setattr(packager_mod, "calibrate_qwen4_mixed_bit", _fake_cal)
+        out_cal = tmp_path / "out_nested_cal"
+        rep_cal = pack_mixed_bit_checkpoint(
+            src_dir,
+            out_cal,
+            target_avg_bits=3.25,
+            run_calibration=True,
+            force_full_layers=[],
+            device="cpu",
+            lock_path=lock_nested,
+            min_free_mem_gib=4.0,
+            free_mem_reader=lambda: 20.0,
+        )
+        assert cal_seen_busy == [True]
+        assert rep_cal.calibration_source == "nested_cal_verified"
+        assert rep_cal.lock_telemetry is not None and rep_cal.lock_telemetry["finalized"] is True
+        _assert_unlocked(lock_nested)
+    finally:
+        mx.set_default_device(prev_dev)

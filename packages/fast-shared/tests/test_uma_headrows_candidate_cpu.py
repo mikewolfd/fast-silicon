@@ -355,4 +355,107 @@ def test_uma_candidate_head_q6_nn_modules_permuted_mpp_and_subclass_guards_cpu(t
         rounded_nan = _round_f32_to_bf16_f32(snan)
         assert np.all(np.isnan(rounded_nan))
 
+        # 0-D / 1-D weight structs must set supported=False cleanly (never raise IndexError)
+        assert not UmaCandidateHeadView(types.SimpleNamespace(weight=mx.array(1.0))).supported
+        assert not UmaCandidateHeadView(types.SimpleNamespace(weight=mx.zeros((16,), dtype=mx.bfloat16))).supported
+
+    _with_cpu_device(_run)
+
+
+@pytest.mark.parametrize("dense_dtype", [mx.bfloat16, mx.float16, mx.float32])
+def test_uma_candidate_head_dense_headrows_all_float_dtypes_cpu(dense_dtype: mx.Dtype) -> None:
+    """Verify dense `HeadRows` parity across `bf16`, `fp16`, and `fp32` for both UMA (`K<=64`) and MLX (`K>64`)."""
+
+    def _run() -> None:
+        mx.random.seed(4100 + hash(str(dense_dtype)) % 997)
+        phys_v, active_v, in_dim = 160, 145, 96
+        w = (mx.random.normal((phys_v, in_dim)) * 0.25).astype(dense_dtype)
+        mx.eval(w)
+        head = HeadRows(w)
+        head._active_size = active_v
+
+        view = UmaCandidateHeadView(head)
+        assert view.supported and not view.is_quant and view.vocab_size == active_v and view.in_dim == in_dim
+        x = (mx.random.normal((in_dim,)) * 0.5).astype(dense_dtype)
+        mx.eval(x)
+
+        ref_f32 = np.asarray(w[:active_v].astype(mx.float32) @ x.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+        cids_small = np.array([0, 7, 144, 7, -1, 145, 159], dtype=np.int64)
+        got_s = view.score_1d(x, cids_small, round_to_bf16=False)
+        assert got_s is not None
+        assert float(np.max(np.abs(got_s[:4] - ref_f32[cids_small[:4]]))) <= 1e-4
+        assert np.all(np.isneginf(got_s[4:]))
+
+        cids_large = np.concatenate([np.arange(96, dtype=np.int64), np.array([145, -2], dtype=np.int64)])
+        got_l = score_candidate_rows_1d(head, x, cids_large, uma_view=view, round_to_bf16=False)
+        assert got_l is not None
+        assert float(np.max(np.abs(got_l[:96] - ref_f32[cids_large[:96]]))) <= 1e-4
+        assert np.all(np.isneginf(got_l[96:]))
+
+    _with_cpu_device(_run)
+
+
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_score_candidate_rows_unbiased_affine_large_k_and_softcap_k64_k65_parity_cpu(bits: int) -> None:
+    """Verify unbiased affine `HeadRows` at `K>64` and `0.0` drift across `K=64` vs `K=65` with `round_to_bf16=True, softcap=30.0`."""
+
+    def _run() -> None:
+        mx.random.seed(5200 + bits)
+        active_v, in_dim = 120, 128
+        w_dense = (mx.random.normal((active_v, in_dim)) * 0.2).astype(mx.bfloat16)
+        wq, sc, _ = mx.quantize(w_dense, group_size=64, bits=bits, mode="affine")
+        mx.eval(wq, sc)
+
+        # 1. Unbiased affine HeadRows (`biases=None`) at K=80 (> UMA_CANDIDATE_MAX_K=64) in BOTH FP32 and BF16 modes
+        hr_nb = HeadRows(wq, sc, None, spec={"group_size": 64, "bits": bits, "mode": "affine"}).pad_for_qmv(8)
+        mx.eval(hr_nb.weight, hr_nb.scales)
+        view_nb = UmaCandidateHeadView(hr_nb)
+        assert view_nb.supported and view_nb.b_view is None
+
+        x_bf = (mx.random.normal((in_dim,)) * 0.5).astype(mx.bfloat16)
+        mx.eval(x_bf)
+        ref_nb_f32 = _fp32_deq_ref_logits(
+            hr_nb.weight[:active_v],
+            hr_nb.scales[:active_v],
+            None,
+            x_bf,
+            group_size=64,
+            bits=bits,
+        )
+        cids_nb_large = np.concatenate([np.arange(80, dtype=np.int64), np.array([120, 127, -1], dtype=np.int64)])
+        got_nb_f32 = score_candidate_rows_1d(hr_nb, x_bf, cids_nb_large, uma_view=view_nb, round_to_bf16=False)
+        got_nb_bf = score_candidate_rows_1d(hr_nb, x_bf, cids_nb_large, uma_view=view_nb, round_to_bf16=True)
+        assert got_nb_f32 is not None and got_nb_bf is not None
+        assert float(np.max(np.abs(got_nb_f32[:80] - ref_nb_f32[:80]))) <= 1e-4
+        assert np.all(np.isneginf(got_nb_f32[80:])) and np.all(np.isneginf(got_nb_bf[80:]))
+        # Compare K=80 BF16 path against direct HeadRows with zero biases
+        hr_z = HeadRows(
+            hr_nb.weight, hr_nb.scales, mx.zeros_like(hr_nb.scales), spec=hr_nb.spec
+        )
+        hr_z._active_size = active_v
+        ref_z_bf_mx = hr_z.exact_row(x_bf)
+        mx.eval(ref_z_bf_mx)
+        ref_z_bf = np.asarray(ref_z_bf_mx.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
+        assert float(np.max(np.abs(got_nb_bf[:80] - ref_z_bf[:80]))) == 0.0
+
+        # 2. K=64 (UMA path) vs K=65 (project_candidate_head_rows fallback) with FP32/NumPy x_row,
+        #    round_to_bf16=True, softcap=30.0, and OOB IDs staying -inf (NOT tanh(-inf)*30 = -30.0!)
+        lin = nn.Linear(in_dim, active_v, bias=False)
+        lin.weight = (mx.random.normal((active_v, in_dim)) * 0.25).astype(mx.float32)  # guard: allow-fp32
+        mx.eval(lin.weight)
+        view_lin = UmaCandidateHeadView(lin)
+        assert view_lin.supported
+
+        x_np_f32 = (np.random.default_rng(700 + bits).standard_normal((in_dim,)) * 0.7).astype(np.float32)
+        cids_64 = np.concatenate([np.arange(64, dtype=np.int64), np.array([-1, active_v], dtype=np.int64)])
+        cids_65 = np.concatenate([np.arange(65, dtype=np.int64), np.array([-1, active_v], dtype=np.int64)])
+        got_64 = score_candidate_rows_1d(lin, x_np_f32, cids_64, uma_view=view_lin, round_to_bf16=True, softcap=30.0)
+        got_65 = score_candidate_rows_1d(lin, x_np_f32, cids_65, uma_view=view_lin, round_to_bf16=True, softcap=30.0)
+        assert got_64 is not None and got_65 is not None
+        # First 64 logits MUST have 0.0 drift across K=64 (UMA) vs K=65 (MLX fallback)!
+        assert float(np.max(np.abs(got_64[:64] - got_65[:64]))) == 0.0
+        # OOB positions MUST remain -inf, NEVER -30.0!
+        assert np.all(np.isneginf(got_64[64:]))
+        assert np.all(np.isneginf(got_65[65:]))
+
     _with_cpu_device(_run)
