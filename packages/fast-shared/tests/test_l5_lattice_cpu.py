@@ -396,7 +396,11 @@ def test_hot_paths_do_not_allocate_65k_table_or_import_mlx() -> None:
         "for mode in ('exact', 'fast'):\n"
         "    l5.nearest_l5(x, k_level=5, mode=mode)\n"
         "    l5.nearest_bw32(x, mode=mode)\n"
-        "    l5.nearest_l5_bounded(x, box_bits=4, k_level=5, mode=mode)\n"
+        "    y, z, h, m, a = l5.nearest_l5_bounded(x, box_bits=4, k_level=5, mode=mode)\n"
+        "    p_int = np.rint(y + 7.5).astype(np.int64)\n"
+        "    assert bool(np.all(l5.is_in_l5_int(p_int, k_level=5)))\n"
+        "    pk = l5.pack_l5_codes(z, h, m, a, box_bits=4, k_level=5)\n"
+        "    l5.unpack_l5_codes(pk, num_vecs=len(x), box_bits=4, k_level=5)\n"
         "    qt = l5.quantize_l5_block(w, box_bits=4, k_level=5, fwht_block=64, mode=mode)\n"
         "    l5.dequantize_l5_np(qt)\n"
         "assert 'mlx' not in sys.modules, 'l5_lattice must not import mlx'\n"
@@ -734,3 +738,182 @@ def test_r5_box_gauge_adaptive_alpha_improves_heavy_tails_and_preserves_r4() -> 
         w_ht, box_bits=4, alpha_grid=DEFAULT_L5_ALPHA_GRID_R4, use_subgain=True, mode="fast"
     )
     assert np.array_equal(f_r4_default, f_r4_static)
+
+
+# ---------------------------------------------------------------------------
+# 8. ANF Membership, Vectorized Pack/Unpack Edges & All-k Fast-Mode Guard
+# ---------------------------------------------------------------------------
+
+
+def test_is_in_l5_int_anf_syndrome_adversarial_dtypes_and_edges() -> None:
+    """Verify ANF degree>=3 syndrome membership across all k=0..5, dtypes, and adversarial corruptions."""
+    rng = np.random.default_rng(20261210)
+    x = rng.standard_normal((64, L5_DIM)) * 6.0
+    g25 = rm25_generator_matrix().astype(np.int64)
+
+    def _ref_membership(pts: np.ndarray, k_level: int) -> np.ndarray:
+        p2 = np.rint(pts).astype(np.int64).reshape(-1, L5_DIM)
+        h = p2[:, 0:1] & 1
+        same = np.all((p2 & 1) == h, axis=-1)
+        w = p2 - h
+        b = ((w >> 1) & 1).astype(np.uint8)
+        z_par = (np.sum((w - 2 * b.astype(np.int64)) >> 2, axis=-1) & 1).astype(np.uint8)
+        u_bin, u_masks, _, p_bits = l5_coset_table(k_level)
+        shifts = np.arange(L5_DIM, dtype=np.uint32)
+        b_masks = np.sum(b.astype(np.uint32) << shifts, axis=-1, dtype=np.uint32)
+        ok = np.zeros((p2.shape[0],), dtype=bool)
+        for m in range(1 << k_level):
+            c_cand = b ^ u_bin[m][None, :]
+            in_rm = np.all(((c_cand.astype(np.int64) @ g25.T) & 1) == 0, axis=-1)
+            if np.any(in_rm):
+                cm = b_masks[in_rm] ^ u_masks[m]
+                t_par = p_bits[m] ^ (np.bitwise_count(cm & u_masks[m]) & 1).astype(np.uint8)
+                idx = np.nonzero(in_rm)[0]
+                ok[idx[z_par[in_rm] == t_par]] = True
+        return (same & ok).reshape(pts.shape[:-1])
+
+    y5, *_ = nearest_l5(x[:32], k_level=5, mode="exact")
+    p5 = np.rint(y5).astype(np.int64)
+    for k in range(L5_MAX_LEVEL + 1):
+        yk, *_ = nearest_l5(x, k_level=k, mode="exact")
+        pk = np.rint(yk).astype(np.int64)
+        chunks = [pk, pk - 16, pk + 64, p5]
+        for delta in (1, -1, 2, -2, 4, -4):
+            bad = pk.copy()
+            bad[np.arange(len(bad)), rng.integers(0, L5_DIM, size=len(bad))] += delta
+            chunks.append(bad)
+        chunks.append(rng.integers(-40, 40, size=(64, L5_DIM), dtype=np.int64))
+        pts = np.concatenate(chunks, axis=0)
+        expected = _ref_membership(pts, k)
+        for dt in (np.int16, np.int32, np.int64, np.float16, np.float32, np.float64):
+            got = is_in_l5_int(pts.astype(dt), k_level=k)
+            assert np.array_equal(got, expected), f"Mismatch at k={k}, dtype={dt}"
+
+    # Non-integer floats, NaN, +/-inf, empty prefixes, and Fortran-ordered (W.T) arrays must work cleanly
+    f_edge = np.vstack(
+        [
+            p5[:2].astype(np.float64),
+            p5[:2].astype(np.float64) + 1e-4,
+            np.full((1, L5_DIM), np.nan),
+            np.full((1, L5_DIM), np.inf),
+            np.full((1, L5_DIM), -np.inf),
+        ]
+    )
+    res_edge = is_in_l5_int(f_edge, k_level=5)
+    assert np.array_equal(res_edge, np.array([True, True, False, False, False, False, False]))
+    assert is_in_l5_int(np.zeros((2, 0, L5_DIM), dtype=np.int64), k_level=5).shape == (2, 0)
+    assert bool(np.all(is_in_l5_int(np.asfortranarray(p5[:8]), k_level=5)))
+    assert bool(np.all(is_in_l5_int(np.zeros((L5_DIM, 8), dtype=np.float16).T, k_level=5)))
+
+
+@pytest.mark.parametrize("box_bits", [3, 4, 5])
+def test_pack_unpack_l5_codes_vectorized_edges_and_multiprefix(box_bits: int) -> None:
+    """Verify vectorized pack/unpack across empty, non-aligned, multi-dim prefixes, and error guards."""
+    rng = np.random.default_rng(5100 + box_bits)
+    for k in (0, 1, 5):
+        for nv in (0, 1, 7, 31, 32, 33):
+            if nv == 0:
+                z = np.zeros((2, 0, L5_DIM), dtype=np.uint8)
+                h = np.zeros((2, 0), dtype=np.uint8)
+                m = np.zeros((2, 0), dtype=np.uint8)
+                a = np.zeros((2, 0), dtype=np.uint16)
+                pk = pack_l5_codes(z, h, m, a, box_bits=box_bits, k_level=k)
+                assert pk.shape == (2, 0) and pk.dtype == np.uint32
+                p_r, z_r, h_r, m_r, a_r = unpack_l5_codes(pk, num_vecs=0, box_bits=box_bits, k_level=k)
+                assert p_r.shape == (2, 0, L5_DIM) and p_r.dtype == np.int16
+                assert z_r.shape == (2, 0, L5_DIM) and z_r.dtype == np.uint8
+                assert h_r.shape == (2, 0) and m_r.shape == (2, 0) and a_r.shape == (2, 0)
+            else:
+                x = rng.normal(0.0, float(1 << (box_bits - 2)), size=(3, 2, nv, L5_DIM))
+                y, z, h, m, a = nearest_l5_bounded(x, box_bits=box_bits, k_level=k, mode="fast")
+                pk = pack_l5_codes(z, h, m, a, box_bits=box_bits, k_level=k)
+                exp_w = (nv * l5_bits_per_vector(box_bits=box_bits, k_level=k) + 31) // 32
+                assert pk.shape == (3, 2, exp_w) and pk.dtype == np.uint32
+                p_r, z_r, h_r, m_r, a_r = unpack_l5_codes(pk, num_vecs=nv, box_bits=box_bits, k_level=k)
+                assert np.array_equal(z_r, z) and np.array_equal(h_r, h)
+                assert np.array_equal(m_r, m) and np.array_equal(a_r, a)
+                shift_base = -0.5 * float((1 << box_bits) - 1)
+                assert float(np.max(np.abs((p_r.astype(np.float64) + shift_base) - y))) < 1e-12
+
+    # Empty row prefix (0, 5, 32)
+    z0 = np.zeros((0, 5, L5_DIM), dtype=np.uint8)
+    pk0 = pack_l5_codes(
+        z0,
+        np.zeros((0, 5), dtype=np.uint8),
+        np.zeros((0, 5), dtype=np.uint8),
+        np.zeros((0, 5), dtype=np.uint16),
+        box_bits=box_bits,
+        k_level=5,
+    )
+    assert pk0.shape == (0, (5 * l5_bits_per_vector(box_bits=box_bits, k_level=5) + 31) // 32)
+    p0, *_ = unpack_l5_codes(pk0, num_vecs=5, box_bits=box_bits, k_level=5)
+    assert p0.shape == (0, 5, L5_DIM)
+
+    # Negative z_tilde and negative num_vecs must raise ValueError
+    with pytest.raises(ValueError, match="out of range"):
+        pack_l5_codes(
+            np.full((1, L5_DIM), -1, dtype=np.int32),
+            np.zeros((1,), dtype=np.uint8),
+            np.zeros((1,), dtype=np.uint8),
+            np.zeros((1,), dtype=np.uint16),
+            box_bits=box_bits,
+            k_level=5,
+        )
+    with pytest.raises(ValueError, match="non-negative"):
+        unpack_l5_codes(np.zeros((1, 0), dtype=np.uint32), num_vecs=-1, box_bits=box_bits, k_level=5)
+
+
+@pytest.mark.parametrize("k_level", [0, 1, 2, 3, 4, 5])
+def test_fast_mode_all_k_levels_sqnr_and_low_k_exact_guard(k_level: int) -> None:
+    """mode='fast' must achieve <= 0.001 dB SQNR loss across ALL k=0..5 (0.0 dB exact for k<=3 incl. BW_32)."""
+    rng = np.random.default_rng(6200 + k_level)
+    x = rng.standard_normal((256, L5_DIM))
+    x = (x / (np.sqrt(np.mean(x * x, axis=1, keepdims=True)) + 1e-12)) * 3.50
+    sig = float(np.mean(x * x))
+
+    ye, *_ = nearest_l5_bounded(x, box_bits=4, k_level=k_level, mode="exact")
+    yf, *_ = nearest_l5_bounded(x, box_bits=4, k_level=k_level, mode="fast")
+    d2_e = np.sum((x - ye) ** 2, axis=1)
+    d2_f = np.sum((x - yf) ** 2, axis=1)
+    if k_level <= 3:
+        assert float(np.max(np.abs(d2_e - d2_f))) < 1e-11
+    se = 10.0 * math.log10(sig / float(np.mean(d2_e) / L5_DIM))
+    sf = 10.0 * math.log10(sig / float(np.mean(d2_f) / L5_DIM))
+    assert sf >= se - 0.001, f"k={k_level}: fast SQNR {sf:.5f} dB vs exact {se:.5f} dB"
+
+    if k_level == 0:
+        yb_e, _, _ = nearest_bw32(x, mode="exact")
+        yb_f, _, _ = nearest_bw32(x, mode="fast")
+        assert float(np.max(np.abs(np.sum((x - yb_e) ** 2, axis=1) - np.sum((x - yb_f) ** 2, axis=1)))) < 1e-11
+
+
+def test_fortran_order_transposed_and_scalar_mask_regressions() -> None:
+    """Verify Fortran-ordered / transposed W.T arrays and 0-D scalar bitmasks never fail."""
+    from fast_shared.l5_lattice import _u32_masks_to_bits_u8
+
+    # 0-D scalar bitmask preserves () -> (32,)
+    b0 = _u32_masks_to_bits_u8(np.uint32(0b10101))
+    assert b0.shape == (L5_DIM,) and int(b0[0]) == 1 and int(b0[1]) == 0 and int(b0[2]) == 1 and int(b0[4]) == 1
+
+    rng = np.random.default_rng(7171)
+    x_f = np.asfortranarray((rng.standard_normal((L5_DIM, 16)) * 3.5).T)
+    assert not x_f.flags["C_CONTIGUOUS"]
+    y_u, *_ = nearest_l5(x_f, k_level=5, mode="exact")
+    assert bool(np.all(is_in_l5_int(np.asfortranarray(y_u), k_level=5)))
+
+    y_b, z_b, h_b, m_b, a_b = nearest_l5_bounded(x_f, box_bits=4, k_level=5, mode="fast")
+    z_f = np.asfortranarray(z_b)
+    pk_c = pack_l5_codes(z_b, h_b, m_b, a_b, box_bits=4, k_level=5)
+    pk_f = pack_l5_codes(z_f, h_b, m_b, a_b, box_bits=4, k_level=5)
+    assert np.array_equal(pk_c, pk_f)
+
+    sc = np.ones((8,), dtype=np.float16)
+    f_c = pack_l5_fused_g64(z_b, h_b, m_b, a_b, sc, box_bits=4)
+    f_f = pack_l5_fused_g64(z_f, h_b, m_b, a_b, sc, box_bits=4)
+    assert np.array_equal(f_c, f_f)
+    for r in (3, 5):
+        _, zr, hr, mr, ar = nearest_l5_bounded(x_f, box_bits=r, k_level=5, mode="fast")
+        assert np.array_equal(
+            pack_l5_fused_g64(zr, hr, mr, ar, sc, box_bits=r),
+            pack_l5_fused_g64(np.asfortranarray(zr), hr, mr, ar, sc, box_bits=r),
+        )
