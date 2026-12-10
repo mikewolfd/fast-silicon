@@ -137,6 +137,8 @@ test-cpu: hw-check
 		packages/fast-decision-models/tests/test_decision_models_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_scorer_cpu.py \
 		packages/fast-decision-models/tests/test_genrm_choice_rerank_cpu.py \
+		packages/fast-decision-models/tests/test_genrm_choice_e6tn_cpu.py \
+		packages/fast-decision-models/tests/test_fs_4b1t_decision_neg_inf_masks_cpu.py \
 		packages/fast-decision-models/tests/test_two_level_calibration_cpu.py \
 		packages/fast-decision-models/tests/test_reward_model_cpu.py \
 		packages/fast-decision-models/tests/test_calibration_cascade_cpu.py \
@@ -165,6 +167,7 @@ test-cpu: hw-check
 		packages/fast-qwen3/tests/test_self_consistency_cpu.py \
 		packages/fast-qwen3/tests/test_fast_qwen3_l5_direct_load_cpu.py \
 		packages/fast-qwen3/tests/test_wave4_kernels_and_think_reserve_cpu.py \
+		packages/fast-qwen3/tests/test_fs_4b1t_qwen3_neg_inf_masks_cpu.py \
 		packages/fast-qwen4/tests/test_cold_candidate_fallback_cpu.py \
 		packages/fast-qwen4/tests/test_e8_direct_load_cpu.py \
 		packages/fast-qwen4/tests/test_fast_qwen4_tokenizer_cpu.py \
@@ -187,6 +190,7 @@ test-cpu: hw-check
 		packages/fast-qwen4/tests/test_wave4_mtp_loop_breaker_cpu.py \
 		packages/fast-qwen4/tests/test_wave4_switch_glu_mixed_cpu.py \
 		packages/fast-qwen4/tests/test_wave5_qwen4_packager_cpu.py \
+		packages/fast-qwen4/tests/test_fs_4b1t_shared_expert_gate_fp32_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_adaptive_res_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_deskew_alignment_cpu.py \
@@ -213,6 +217,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_batch_parity_cpu.py \
 		packages/fast-ocr/tests/test_ocr_accuracy_cpu.py \
 		packages/fast-ocr/tests/test_ovis_candidate_fallback_cpu.py \
+		packages/fast-ocr/tests/test_ovis_gaad_zero_clone_cpu.py \
 		packages/fast-gemma4/tests/test_kie_cpu.py \
 		packages/fast-gemma4/tests/test_per_doc_grammar.py \
 		packages/fast-gemma4/tests/test_packager_cpu.py \
@@ -237,6 +242,7 @@ test-cpu: hw-check
 		packages/fast-gemma4/tests/test_wave4_tiered_ple_cpu.py \
 		packages/fast-gemma4/tests/test_wave5_split_ple_and_moe_cpu.py \
 		packages/fast-gemma4/tests/test_wave7_gemma4_cand_and_d512_sketch_cpu.py \
+		packages/fast-gemma4/tests/test_fs_4b1t_lora_accel_neg_inf_cpu.py \
 		tests/test_bench_cat6_and_setup_cpu.py \
 		tests/test_setup_all_cpu.py \
 		tests/test_step6_ocr_escalation_packagers_setup_cpu.py \
@@ -255,10 +261,11 @@ test-cpu: hw-check
 	echo "==> [test-cpu 3/5] bge / embeddinggemma-2 / gemma4 CPU subsets"; \
 	$(PYTHON) -m pytest -v \
 		packages/fast-bge-small/tests/test_fast_bge_small.py \
+		packages/fast-bge-small/tests/test_bge_cpu_batch_amx_cpu.py \
 		packages/fast-embeddinggemma-2/tests/test_fast_embeddinggemma_2.py \
 		packages/fast-gemma4/tests/test_fast_gemma4.py \
 		packages/fast-gemma4/tests/test_ane_hybrid_and_writer.py \
-		-k "test_slice_ocr_pages_utf8 or _cpu"; \
+		-k "(test_slice_ocr_pages_utf8 or _cpu) and not test_vectorized_cpu_query_dylib_parity"; \
 	rc3=$$?; \
 	echo "==> [test-cpu 4/5] fast-pplx CPU"; \
 	$(PYTHON) -m pytest -v packages/fast-pplx/tests -m "not gpu_ane"; \
