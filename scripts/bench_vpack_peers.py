@@ -16,42 +16,63 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import importlib.util as _ilu
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from typing import Any, Sequence
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+_VP_PATH = _SCRIPTS_DIR / "bench_lib" / "vpack_peers.py"
 
-try:
-    from bench_lib import vpack_peers as vp  # type: ignore[no-redef]  # noqa: E402
-except ModuleNotFoundError:
-    import importlib.util as _ilu
-
-    _vp_path = _SCRIPTS_DIR / "bench_lib" / "vpack_peers.py"
-    _vp_spec = _ilu.spec_from_file_location("vpack_peers", _vp_path)
+# Load vpack_peers.py directly via importlib without importing `bench_lib`
+# (importing `bench_lib/__init__.py` eagerly pulls in `fast_shared`, breaking zero-`fast_shared`
+# isolation in the peer venv). If a caller already loaded `bench_lib.vpack_peers`, reuse it.
+_existing_vp = sys.modules.get("bench_lib.vpack_peers") or sys.modules.get("vpack_peers")
+if _existing_vp is not None:
+    vp: Any = _existing_vp
+else:
+    _vp_spec = _ilu.spec_from_file_location("vpack_peers", _VP_PATH)
     if _vp_spec is None or _vp_spec.loader is None:
-        raise ImportError(f"Could not load vpack_peers module from {_vp_path}")
-    vp = _ilu.module_from_spec(_vp_spec)  # type: ignore[assignment]
+        raise ImportError(f"Could not load vpack_peers module from {_VP_PATH}")
+    vp = _ilu.module_from_spec(_vp_spec)
     sys.modules["vpack_peers"] = vp
     _vp_spec.loader.exec_module(vp)
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
+    n_docs = args.n_docs
+    dim = args.dim
+    n_queries = args.n_queries
+    l5_matrix_n = args.l5_matrix_n
+    maxsim_docs = args.maxsim_docs
+    maxsim_tokens = args.maxsim_tokens_per_doc
+    if args.quick:
+        if n_docs == 512:
+            n_docs = 256
+        if dim == 256:
+            dim = 128
+        if n_queries == 8:
+            n_queries = 4
+        if l5_matrix_n == 48:
+            l5_matrix_n = 32
+        if maxsim_docs == 64:
+            maxsim_docs = 32
+        if maxsim_tokens == 16:
+            maxsim_tokens = 8
     report = vp.run_quick_settings_validator(
-        n_docs=args.n_docs,
-        dim=args.dim,
-        n_queries=args.n_queries,
+        n_docs=n_docs,
+        dim=dim,
+        n_queries=n_queries,
         k=args.k,
-        maxsim_docs=args.maxsim_docs,
-        maxsim_tokens_per_doc=args.maxsim_tokens_per_doc,
+        maxsim_docs=maxsim_docs,
+        maxsim_tokens_per_doc=maxsim_tokens,
         maxsim_dim=args.maxsim_dim,
         maxsim_q_toks=args.maxsim_q_toks,
-        l5_matrix_n=args.l5_matrix_n,
+        l5_matrix_n=l5_matrix_n,
         dense_filter_n=args.dense_filter_n,
         use_metal=bool(args.metal),
     )
@@ -145,7 +166,14 @@ def _cmd_run_peers(args: argparse.Namespace) -> int:
     # Auto-delegate into isolated peer venv, spawning ONE clean subprocess per engine
     # (prevents macOS duplicate libomp.dylib abort between faiss & rabitqlib, isolates peak RSS,
     # and guarantees RAYON_NUM_THREADS / OMP_NUM_THREADS match --threads before native library init).
-    peer_py = Path(args.peer_python) if args.peer_python else vp.peer_venv_python(args.venv_dir)
+    if args.peer_python:
+        peer_py = Path(args.peer_python)
+        if not peer_py.is_file():
+            raise FileNotFoundError(
+                f"Explicit --peer-python path does not exist: {vp.sanitize_receipt_text(str(peer_py))}"
+            )
+    else:
+        peer_py = vp.peer_venv_python(args.venv_dir)
     if not args.in_process and peer_py.is_file():
         if args.jsonl_out and args.overwrite:
             p = Path(args.jsonl_out)
@@ -188,7 +216,8 @@ def _cmd_run_peers(args: argparse.Namespace) -> int:
             if res.returncode != 0:
                 any_error = True
                 if args.jsonl_out:
-                    bundle_meta = vp.load_dataset_bundle(args.data_dir)
+                    meta_p = Path(args.data_dir) / "dataset_meta.json"
+                    meta_obj = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
                     vp.append_jsonl_row(
                         args.jsonl_out,
                         vp.make_benchmark_row(
@@ -198,12 +227,12 @@ def _cmd_run_peers(args: argparse.Namespace) -> int:
                             device="cpu",
                             backend=eng,
                             host=host,
-                            dataset=str(bundle_meta["dataset"]),
-                            n_docs=int(bundle_meta["corpus"].shape[0]),
-                            dim=int(bundle_meta["corpus"].shape[1]),
+                            dataset=str(meta_obj.get("dataset") or "unknown"),
+                            n_docs=int(meta_obj.get("n_docs") or 0),
+                            dim=int(meta_obj.get("dim") or 0),
                             batch_q=1,
                             threads=eff_threads,
-                            k=int(bundle_meta["gt_ids"].shape[1]),
+                            k=int(meta_obj.get("k") or 10),
                             recall_at_10=None,
                             ndcg_at_10=None,
                             qps=0.0,
@@ -273,44 +302,95 @@ def _open_peer_abba_worker(
     env.pop("PYTHONPATH", None)
     env["OMP_NUM_THREADS"] = str(threads)
     env["RAYON_NUM_THREADS"] = str(threads)
+    # Redirect stderr to an unbuffered temporary file so verbose native warnings never deadlock a PIPE
+    stderr_tmp = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=stderr_tmp,
         text=True,
         env=env,
     )
     assert proc.stdout is not None and proc.stdin is not None
-    ready_line = proc.stdout.readline()
-    if not ready_line:
-        err = proc.stderr.read() if proc.stderr is not None else ""
-        proc.wait(timeout=5)
-        raise RuntimeError(f"Peer ABBA worker failed to start for {spec!r}: {err.strip()}")
-    ready = json.loads(ready_line)
+
+    def _read_stderr() -> str:
+        try:
+            stderr_tmp.flush()
+            stderr_tmp.seek(0)
+            return stderr_tmp.read().strip()
+        except Exception:
+            return ""
+
+    def _close() -> None:
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                proc.stdin.flush()
+        except Exception:
+            pass
+        finally:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            try:
+                stderr_tmp.close()
+            except Exception:
+                pass
+
+    ready: dict[str, Any] | None = None
+    for _ in range(200):
+        line = proc.stdout.readline()
+        if not line:
+            break
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            # Tolerate non-JSON stdout preamble lines emitted by native libraries
+            continue
+        if isinstance(obj, dict) and obj.get("event") == "ready":
+            ready = obj
+            break
+
+    if ready is None:
+        err = _read_stderr()
+        _close()
+        raise RuntimeError(f"Peer ABBA worker failed to start for {spec!r}: {err}")
     r10 = float(ready["recall_at_10"])
 
     def _bench_fn() -> dict[str, float]:
         assert proc.stdin is not None and proc.stdout is not None
         proc.stdin.write(json.dumps({"cmd": "bench"}) + "\n")
         proc.stdin.flush()
-        resp = proc.stdout.readline()
-        if not resp:
-            err = proc.stderr.read() if proc.stderr is not None else ""
-            raise RuntimeError(f"Peer ABBA worker crashed during bench: {err.strip()}")
-        return json.loads(resp)
-
-    def _close() -> None:
-        try:
-            if proc.stdin is not None:
-                proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
-                proc.stdin.flush()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
+        for _ in range(200):
+            resp = proc.stdout.readline()
+            if not resp:
+                err = _read_stderr()
+                raise RuntimeError(f"Peer ABBA worker crashed during bench: {err}")
+            s = resp.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and "qps" in obj:
+                return obj
+        raise RuntimeError("Peer ABBA worker returned no valid JSON metrics")
 
     return _bench_fn, r10, _close
 
@@ -364,6 +444,7 @@ def _cmd_abba(args: argparse.Namespace) -> int:
                 "branch": host["branch"],
                 "commit": host["commit"],
                 "dataset": bundle["dataset"],
+                "n_docs": int(corpus.shape[0]),
                 "threads": eff_threads,
                 "batch_q": args.batch_q or int(queries.shape[0]),
             },
@@ -421,6 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 1. validate
     p_val = sub.add_parser("validate", help="Fast (< 10 s) quick settings matrix validator.")
+    p_val.add_argument("--quick", action="store_true", help="Ultra-fast compact preset (N=256, D=128, Q=4).")
     p_val.add_argument("--n-docs", type=int, default=512, help="Compact validation corpus size (default 512).")
     p_val.add_argument("--dim", type=int, default=256, help="Vector dimension, multiple of 128 (default 256).")
     p_val.add_argument("--n-queries", type=int, default=8, help="Validation query count (default 8).")

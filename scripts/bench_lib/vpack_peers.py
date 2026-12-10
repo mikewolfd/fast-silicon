@@ -244,7 +244,11 @@ def default_matched_threads(host: Mapping[str, Any] | None = None) -> int:
 
 
 def recall_at_k(pred_ids: np.ndarray, gt_ids: np.ndarray, k: int = 10) -> float:
-    """Compute mean Recall@k over `[Q, K]` (or 1D `[K]`) predicted and ground-truth ID arrays."""
+    """Compute mean Recall@k over `[Q, K]` (or 1D `[K]`) predicted and ground-truth ID arrays.
+
+    Ground truth is sliced to ``min(k, gt.shape[1])`` independently of ``pred.shape[1]`` so
+    truncated prediction rows (``pred.shape[1] < k``) never artificially inflate recall.
+    """
     pred = np.asarray(pred_ids)
     gt = np.asarray(gt_ids)
     if pred.ndim == 1:
@@ -253,13 +257,14 @@ def recall_at_k(pred_ids: np.ndarray, gt_ids: np.ndarray, k: int = 10) -> float:
         gt = gt[None, :]
     if pred.shape[0] != gt.shape[0]:
         raise ValueError(f"pred_ids query count {pred.shape[0]} != gt_ids query count {gt.shape[0]}")
-    eff_k = min(int(k), int(pred.shape[1]), int(gt.shape[1]))
-    if eff_k <= 0 or int(gt.shape[0]) == 0:
+    gt_k = min(int(k), int(gt.shape[1]))
+    pred_k = min(int(k), int(pred.shape[1]))
+    if gt_k <= 0 or int(gt.shape[0]) == 0:
         return 0.0
     hits: list[float] = []
     for i in range(int(gt.shape[0])):
-        pred_valid = {int(x) for x in pred[i, :eff_k].tolist() if int(x) >= 0}
-        gt_valid = {int(x) for x in gt[i, :eff_k].tolist() if int(x) >= 0}
+        pred_valid = {int(x) for x in pred[i, :pred_k].tolist() if int(x) >= 0}
+        gt_valid = {int(x) for x in gt[i, :gt_k].tolist() if int(x) >= 0}
         if not gt_valid:
             hits.append(1.0 if not pred_valid else 0.0)
         else:
@@ -272,17 +277,22 @@ def ndcg_at_k(
     qrels: Mapping[str, Mapping[str, float]] | Mapping[int, Mapping[int, float]] | None,
     k: int = 10,
 ) -> float | None:
-    """Compute mean nDCG@k when graded qrels are supplied (`None` if qrels absent/empty)."""
+    """Compute mean nDCG@k when graded qrels are supplied (`None` if qrels absent/empty).
+
+    Discounts and IDCG are computed over full ``k`` independently of ``pred.shape[1]`` so
+    truncated prediction arrays cannot artificially inflate nDCG.
+    """
     if not qrels:
         return None
     pred = np.asarray(pred_ids)
     if pred.ndim == 1:
         pred = pred[None, :]
-    eff_k = min(int(k), int(pred.shape[1]))
-    if eff_k <= 0 or int(pred.shape[0]) == 0:
+    full_k = int(k)
+    pred_k = min(full_k, int(pred.shape[1]))
+    if full_k <= 0 or int(pred.shape[0]) == 0:
         return None
 
-    discounts = np.asarray([1.0 / math.log2(rank + 2.0) for rank in range(eff_k)], dtype=np.float64)
+    discounts = np.asarray([1.0 / math.log2(rank + 2.0) for rank in range(full_k)], dtype=np.float64)
     scores: list[float] = []
     for qi in range(int(pred.shape[0])):
         rel_map = qrels.get(qi)  # type: ignore[arg-type]
@@ -297,13 +307,13 @@ def ndcg_at_k(
                 norm_rel[int(doc_k)] = val
         if not norm_rel:
             continue
-        ideal_rels = sorted(norm_rel.values(), reverse=True)[:eff_k]
+        ideal_rels = sorted(norm_rel.values(), reverse=True)[:full_k]
         idcg = sum(((2.0**r) - 1.0) * discounts[i] for i, r in enumerate(ideal_rels))
         if idcg <= 0.0:
             continue
         seen: set[int] = set()
         dcg = 0.0
-        for rank, doc_id in enumerate(pred[qi, :eff_k].tolist()):
+        for rank, doc_id in enumerate(pred[qi, :pred_k].tolist()):
             did = int(doc_id)
             if did < 0 or did in seen:
                 continue
@@ -940,7 +950,12 @@ class ValidationCell:
 
 
 def _check_finite_ordered_results(
-    ids: np.ndarray, scores: np.ndarray, n_items: int, k: int
+    ids: np.ndarray,
+    scores: np.ndarray,
+    n_items: int,
+    k: int,
+    *,
+    min_valid: int = 1,
 ) -> tuple[bool, str]:
     id_arr = np.asarray(ids)
     sc_arr = np.asarray(scores, dtype=np.float32)
@@ -954,7 +969,13 @@ def _check_finite_ordered_results(
         return False, f"out-of-range id >= {n_items}"
     if np.any(~np.isfinite(sc_arr[valid])):
         return False, "non-finite score on valid result"
+    eff_min_valid = min(int(k), max(0, int(n_items)), max(0, int(min_valid)))
     for qi in range(int(id_arr.shape[0])):
+        v_ids = id_arr[qi][valid[qi]]
+        if int(v_ids.size) < eff_min_valid:
+            return False, f"query {qi} returned only {v_ids.size} valid IDs (expected >= {eff_min_valid})"
+        if len(set(int(x) for x in v_ids.tolist())) != int(v_ids.size):
+            return False, f"duplicate valid doc IDs on query {qi}"
         v_sc = sc_arr[qi][valid[qi]]
         if v_sc.size >= 2 and bool(np.any(np.diff(v_sc) > 1e-4)):
             return False, f"non-monotonic scores on query {qi}"
@@ -1122,12 +1143,25 @@ def run_quick_settings_validator(
     built_vpack_cpu: dict[str, CompressedVPackIndex] = {}
 
     for codec, build_kw, qbits_list, stage1_floor in base_codecs:
-        idx_rr = CompressedVPackIndex.build(
-            docs, codec=codec, include_rerank_fp16=True, use_metal=False, **build_kw  # type: ignore[arg-type]
-        )
-        idx_no_rr = CompressedVPackIndex.build(
-            docs, codec=codec, include_rerank_fp16=False, use_metal=False, **build_kw  # type: ignore[arg-type]
-        )
+        t_b = time.perf_counter()
+        try:
+            idx_rr = CompressedVPackIndex.build(
+                docs, codec=codec, include_rerank_fp16=True, use_metal=False, **build_kw  # type: ignore[arg-type]
+            )
+            idx_no_rr = CompressedVPackIndex.build(
+                docs, codec=codec, include_rerank_fp16=False, use_metal=False, **build_kw  # type: ignore[arg-type]
+            )
+        except Exception as exc:
+            add_cell(
+                ValidationCell(
+                    group="vpack_dense",
+                    name=f"{codec}/build",
+                    status="FAIL",
+                    elapsed_ms=round((time.perf_counter() - t_b) * 1000.0, 2),
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+            )
+            continue
         built_vpack_cpu[codec] = idx_rr
         scan_b_rr, tot_b_rr = vpack_bytes_per_vec(idx_rr)
         scan_b_no, tot_b_no = vpack_bytes_per_vec(idx_no_rr)
@@ -1172,7 +1206,21 @@ def run_quick_settings_validator(
                     )
 
             if True in scores_by_fs and False in scores_by_fs:
-                max_diff = float(np.max(np.abs(scores_by_fs[True] - scores_by_fs[False])))
+                # For gw1b_fwht q4, score_dense(fastscan=False) still calls gw1b_4bq_score_dense_fast;
+                # compare against the pure-NumPy reference vp_mod.gw1b_4bq_score_dense_cpu for real parity!
+                if codec == "gw1b_fwht" and qb == 4:
+                    q_rot_ref, _, _, q_const_ref = prepare_queries_cpu(
+                        vp_mod.l2_normalize_f32(queries), idx_no_rr.mu_f32, idx_no_rr._r1_f32, idx_no_rr._r2_f32
+                    )
+                    q_pl_ref, q_dl_ref = quantize_query_4bit_planes_cpu(q_rot_ref)
+                    ref_sc = vp_mod.gw1b_4bq_score_dense_cpu(
+                        q_pl_ref, q_dl_ref, q_const_ref, idx_no_rr.codes_u32, idx_no_rr.norms_f16, idx_no_rr.dim
+                    )
+                    max_diff = float(np.max(np.abs(scores_by_fs[True] - ref_sc)))
+                    parity_note = "vs gw1b_4bq_score_dense_cpu"
+                else:
+                    max_diff = float(np.max(np.abs(scores_by_fs[True] - scores_by_fs[False])))
+                    parity_note = "vs score_dense(fastscan=False)"
                 # pq4d fastscan uses quantized 6-bit LUT vs float32 LUT so allow small LUT quantization delta
                 tol = 0.15 if codec == "pq4d_c16" else 1e-2
                 add_cell(
@@ -1182,7 +1230,7 @@ def run_quick_settings_validator(
                         status="PASS" if max_diff <= tol else "WARN",
                         bytes_scanned_per_vec=scan_b_no,
                         total_bytes_per_vec=tot_b_no,
-                        detail=f"max_abs_diff={max_diff:.5g} (tol={tol})",
+                        detail=f"max_abs_diff={max_diff:.5g} (tol={tol}, {parity_note})",
                     )
                 )
 
@@ -1196,7 +1244,7 @@ def run_quick_settings_validator(
                         queries, k=k, rerank_top_r=r_val, use_metal=False, query_bits=qb
                     )
                     dt_ms = (time.perf_counter() - t0) * 1000.0
-                    ok_res, msg = _check_finite_ordered_results(p_ids, p_sc, n_docs, k)
+                    ok_res, msg = _check_finite_ordered_results(p_ids, p_sc, n_docs, k, min_valid=min(k, n_docs))
                     r10 = recall_at_k(p_ids, gt_ids, k)
                     floor = stage1_floor if r_val == 0 else max(stage1_floor, 0.70)
                     status = "PASS" if (ok_res and r10 >= floor and tb >= sb > 0) else "FAIL"
@@ -1288,9 +1336,13 @@ def run_quick_settings_validator(
                     )
 
     # ------------------------------------------------------------------
-    # Group 3: CPU Backends (neon, neon_i8mm, portable_cpp) & max_threads
+    # Group 3: CPU Backends (ARM64 + x86_64 + portable_cpp) & max_threads
     # ------------------------------------------------------------------
-    candidate_backends: list[str] = ["neon", "neon_i8mm", "portable_cpp"]
+    mach_l = str(isa.get("machine") or "").lower()
+    if mach_l in ("x86_64", "amd64"):
+        candidate_backends: list[str] = ["avx512", "avx2", "portable_cpp"]
+    else:
+        candidate_backends = ["neon", "neon_i8mm", "portable_cpp"]
     search_dense_params = set(inspect.signature(CompressedVPackIndex.search_dense).parameters)
     if "cpu_backend" not in search_dense_params or "max_threads" not in search_dense_params:
         findings.append(
@@ -1299,9 +1351,13 @@ def run_quick_settings_validator(
             "for matched-thread benchmarks)."
         )
 
-    vp_pq = built_vpack_cpu["pq4d_c16"]
-    pq_blocks = vp_pq._get_pq4d_fastscan_blocks()
-    q_rot_pq, _, _, q_const_pq = prepare_queries_cpu(queries, vp_pq.mu_f32, vp_pq._r1_f32, vp_pq._r2_f32)
+    vp_pq = built_vpack_cpu.get("pq4d_c16")
+    pq_blocks = vp_pq._get_pq4d_fastscan_blocks() if vp_pq is not None else None
+    q_rot_pq, _, _, q_const_pq = (
+        prepare_queries_cpu(queries, vp_pq.mu_f32, vp_pq._r1_f32, vp_pq._r2_f32)
+        if vp_pq is not None
+        else (None, None, None, None)
+    )
 
     for be in candidate_backends:
         if be == "neon_i8mm" and not isa.get("arm_i8mm", False):
@@ -1324,6 +1380,28 @@ def run_quick_settings_validator(
                 )
             )
             continue
+        if be == "avx2" and not (isa.get("x86_avx2") and isa.get("x86_popcnt") and isa.get("x86_xcr0_avx", True)):
+            add_cell(
+                ValidationCell(
+                    group="cpu_backends",
+                    name=f"backend={be}",
+                    status="SKIP",
+                    detail="host does not report x86 avx2+popcnt support",
+                )
+            )
+            continue
+        if be == "avx512" and not (
+            isa.get("x86_avx512_vnni") and isa.get("x86_avx512_vpopcntdq") and isa.get("x86_xcr0_avx512", True)
+        ):
+            add_cell(
+                ValidationCell(
+                    group="cpu_backends",
+                    name=f"backend={be}",
+                    status="SKIP",
+                    detail="host does not report x86 avx512_vnni+vpopcntdq support",
+                )
+            )
+            continue
 
         for thr in (1, 2):
             t0 = time.perf_counter()
@@ -1331,23 +1409,26 @@ def run_quick_settings_validator(
                 resolved = ck.resolve_cpu_backend(be)
                 c_idx = ri.CompactRetrievalIndex(docs, mode="int8", cpu_backend=be, max_threads=thr)  # type: ignore[arg-type]
                 c_ids, c_sc = c_idx.search(queries, k=k)
-                ok_c, msg_c = _check_finite_ordered_results(c_ids, c_sc, n_docs, k)
+                ok_c, msg_c = _check_finite_ordered_results(c_ids, c_sc, n_docs, k, min_valid=min(k, n_docs))
                 r10_c = recall_at_k(c_ids, gt_ids, k)
 
-                pq_ids, pq_sc = ck.pq4d_c16_topk_dense_fastscan(
-                    q_rot_pq,
-                    q_const_pq,
-                    vp_pq.codebook_f32,
-                    pq_blocks,
-                    vp_pq.scale_bias_f16,
-                    num_vectors=n_docs,
-                    k=k,
-                    raw_codes=vp_pq.codes_u32,
-                    cpu_backend=be,  # type: ignore[arg-type]
-                    max_threads=thr,
-                )
-                ok_pq, msg_pq = _check_finite_ordered_results(pq_ids, pq_sc, n_docs, k)
-                r10_pq = recall_at_k(pq_ids, gt_ids, k)
+                if vp_pq is not None and pq_blocks is not None and q_rot_pq is not None and q_const_pq is not None:
+                    pq_ids, pq_sc = ck.pq4d_c16_topk_dense_fastscan(
+                        q_rot_pq,
+                        q_const_pq,
+                        vp_pq.codebook_f32,
+                        pq_blocks,
+                        vp_pq.scale_bias_f16,
+                        num_vectors=n_docs,
+                        k=k,
+                        raw_codes=vp_pq.codes_u32,
+                        cpu_backend=be,  # type: ignore[arg-type]
+                        max_threads=thr,
+                    )
+                    ok_pq, msg_pq = _check_finite_ordered_results(pq_ids, pq_sc, n_docs, k, min_valid=min(k, n_docs))
+                    r10_pq = recall_at_k(pq_ids, gt_ids, k)
+                else:
+                    ok_pq, msg_pq, r10_pq = False, "pq4d_c16_missing", 0.0
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 sb, tb = compact_bytes_per_vec(c_idx)
                 status = (
@@ -1464,9 +1545,11 @@ def run_quick_settings_validator(
     # ------------------------------------------------------------------
     # Group 5: Filtered Search (allow_mask / allow_ids / allow_bitset)
     # ------------------------------------------------------------------
+    n_allowed_50 = int(np.count_nonzero(allow_mask_50))
     compact_fast_path_live = 0
     compact_fallback_count = 0
     for mode, c_idx in built_compact.items():
+        filt_floor = 1.0 if mode == "fp32" else (0.95 if mode == "fp16" else (0.20 if mode == "mrl_int8" else 0.55))
         for filt_kind in ("allow_mask", "allow_ids"):
             t0 = time.perf_counter()
             try:
@@ -1484,7 +1567,9 @@ def run_quick_settings_validator(
                         if int(did) >= 0 and not bool(allow_mask_50[int(did)])
                     )
                 )
-                ok_res, msg = _check_finite_ordered_results(f_ids, f_sc, n_docs, k)
+                ok_res, msg = _check_finite_ordered_results(
+                    f_ids, f_sc, n_docs, k, min_valid=min(k, n_allowed_50)
+                )
                 r10 = recall_at_k(f_ids, gt_filt_50, k)
                 if any(used_bs for _, used_bs in called):
                     fpath = f"cpp_allow_bitset({called[0][0]})"
@@ -1492,7 +1577,7 @@ def run_quick_settings_validator(
                 else:
                     fpath = "python_fallback"
                     compact_fallback_count += 1
-                status = "PASS" if (ok_res and leaked == 0) else "FAIL"
+                status = "PASS" if (ok_res and leaked == 0 and r10 >= filt_floor) else "FAIL"
                 add_cell(
                     ValidationCell(
                         group="filtered_search",
@@ -1502,7 +1587,7 @@ def run_quick_settings_validator(
                         elapsed_ms=round(dt_ms, 2),
                         filter_path=fpath,
                         leaked_disallowed=leaked,
-                        detail=f"leaked={leaked} path={fpath}",
+                        detail=f"leaked={leaked} path={fpath} {msg}",
                     )
                 )
             except Exception as exc:
@@ -1524,7 +1609,17 @@ def run_quick_settings_validator(
 
     # Filtered vpack search: BOTH sparse subset (N=512, 50% -> n_allowed=256<=2048) AND dense C++ allow_bitset (N=2560, 85%)
     for codec in ("gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"):
-        v_idx = built_vpack_cpu[codec]
+        v_idx = built_vpack_cpu.get(codec)
+        if v_idx is None:
+            add_cell(
+                ValidationCell(
+                    group="filtered_search",
+                    name=f"vpack/{codec}/sparse_filter50",
+                    status="FAIL",
+                    detail="base vpack index failed to build",
+                )
+            )
+            continue
         t0 = time.perf_counter()
         try:
             with _trace_vpack_filtered_kernels(vp_mod, ck, ri) as v_called:
@@ -1540,19 +1635,21 @@ def run_quick_settings_validator(
                     if int(did) >= 0 and not bool(allow_mask_50[int(did)])
                 )
             )
-            ok_res, msg = _check_finite_ordered_results(f_ids, f_sc, n_docs, k)
+            ok_res, msg = _check_finite_ordered_results(
+                f_ids, f_sc, n_docs, k, min_valid=min(k, n_allowed_50)
+            )
             r10 = recall_at_k(f_ids, gt_filt_50, k)
             fpath = v_called[0] if v_called else "general_stage1_mask"
             add_cell(
                 ValidationCell(
                     group="filtered_search",
                     name=f"vpack/{codec}/sparse_filter50",
-                    status="PASS" if (ok_res and leaked == 0) else "FAIL",
+                    status="PASS" if (ok_res and leaked == 0 and r10 >= 0.45) else "FAIL",
                     recall_at_10=r10,
                     elapsed_ms=round(dt_ms, 2),
                     filter_path=fpath,
                     leaked_disallowed=leaked,
-                    detail=f"N={n_docs} leaked={leaked} path={fpath}",
+                    detail=f"N={n_docs} leaked={leaked} path={fpath} {msg}",
                 )
             )
         except Exception as exc:
@@ -1570,7 +1667,9 @@ def run_quick_settings_validator(
     df_n = max(2560, int(dense_filter_n))
     df_docs, df_q, _, _ = make_clustered_vectors(n_docs=df_n, dim=128, n_queries=4, seed=9091)
     df_mask = (np.arange(df_n) % 7) != 0  # ~85.7% allowed (>2048 and >25%)
+    n_allowed_df = int(np.count_nonzero(df_mask))
     df_gt, _ = compute_exact_fp32_topk(df_docs, df_q, k=k, allow_mask=df_mask)
+    df_floors = {"gw1b_fwht": 0.30, "pq4d_c16": 0.40, "e8_2b": 0.50, "l5_r4": 0.55}
     for codec in ("gw1b_fwht", "pq4d_c16", "e8_2b", "l5_r4"):
         t0 = time.perf_counter()
         try:
@@ -1593,19 +1692,28 @@ def run_quick_settings_validator(
                     if int(did) >= 0 and not bool(df_mask[int(did)])
                 )
             )
-            ok_res, msg = _check_finite_ordered_results(f_ids, f_sc, df_n, k)
+            ok_res, msg = _check_finite_ordered_results(
+                f_ids, f_sc, df_n, k, min_valid=min(k, n_allowed_df)
+            )
             r10 = recall_at_k(f_ids, df_gt, k)
             fpath = v_called[0] if v_called else "general_stage1_mask"
+            req_r = df_floors[codec]
+            if not ok_res or leaked > 0 or r10 < req_r:
+                cell_status = "FAIL"
+            elif fpath.startswith("cpp_bitset:"):
+                cell_status = "PASS"
+            else:
+                cell_status = "WARN"
             add_cell(
                 ValidationCell(
                     group="filtered_search",
                     name=f"vpack/{codec}/dense_bitset85",
-                    status="PASS" if (ok_res and leaked == 0 and fpath.startswith("cpp_bitset:")) else "WARN",
+                    status=cell_status,
                     recall_at_10=r10,
                     elapsed_ms=round(dt_ms, 2),
                     filter_path=fpath,
                     leaked_disallowed=leaked,
-                    detail=f"N={df_n} leaked={leaked} path={fpath}",
+                    detail=f"N={df_n} leaked={leaked} path={fpath} {msg}",
                 )
             )
         except Exception as exc:
@@ -1623,15 +1731,28 @@ def run_quick_settings_validator(
     # Group 6: IVFPQ4DIndex (nlist x nprobe x rerank_k + filtered)
     # ------------------------------------------------------------------
     for nlist in (8, 16):
-        ivf = IVFPQ4DIndex.build(
-            docs,
-            nlist=nlist,
-            kmeans_iters=6,
-            pq_iters=6,
-            include_rerank_fp16=True,
-            cpu_backend="auto",
-            max_threads=2,
-        )
+        t_ivf_b = time.perf_counter()
+        try:
+            ivf = IVFPQ4DIndex.build(
+                docs,
+                nlist=nlist,
+                kmeans_iters=6,
+                pq_iters=6,
+                include_rerank_fp16=True,
+                cpu_backend="auto",
+                max_threads=2,
+            )
+        except Exception as exc:
+            add_cell(
+                ValidationCell(
+                    group="ivfpq4d",
+                    name=f"ivfpq4d/nl={nlist}/build",
+                    status="FAIL",
+                    elapsed_ms=round((time.perf_counter() - t_ivf_b) * 1000.0, 2),
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+            )
+            continue
         try:
             for nprobe in sorted({2, min(8, nlist), nlist}):
                 for rerank_k in (0, 20, 64):
@@ -1641,7 +1762,7 @@ def run_quick_settings_validator(
                             queries, top_k=k, nprobe=nprobe, rerank_k=rerank_k, cpu_backend="auto", max_threads=2
                         )
                         dt_ms = (time.perf_counter() - t0) * 1000.0
-                        ok_res, msg = _check_finite_ordered_results(ids, sc, n_docs, k)
+                        ok_res, msg = _check_finite_ordered_results(ids, sc, n_docs, k, min_valid=min(k, n_docs))
                         r10 = recall_at_k(ids, gt_ids, k)
                         sb, tb = ivf_bytes_per_vec(ivf, nprobe=nprobe)
                         floor = 0.25 if nprobe <= 2 else (0.50 if rerank_k == 0 else 0.70)
@@ -1670,31 +1791,44 @@ def run_quick_settings_validator(
                         )
             # Filtered IVFPQ4D check
             t0 = time.perf_counter()
-            f_sc, f_ids = ivf.search(
-                queries, top_k=k, nprobe=min(8, nlist), rerank_k=64, allow_mask=allow_mask_50, max_threads=2
-            )
-            leaked = int(
-                sum(
-                    1
-                    for row in np.asarray(f_ids).tolist()
-                    for did in row
-                    if int(did) >= 0 and not bool(allow_mask_50[int(did)])
+            try:
+                f_sc, f_ids = ivf.search(
+                    queries, top_k=k, nprobe=min(8, nlist), rerank_k=64, allow_mask=allow_mask_50, max_threads=2
                 )
-            )
-            ok_res, msg = _check_finite_ordered_results(f_ids, f_sc, n_docs, k)
-            r10 = recall_at_k(f_ids, gt_filt_50, k)
-            add_cell(
-                ValidationCell(
-                    group="filtered_search",
-                    name=f"ivfpq4d/nl={nlist}/allow_mask",
-                    status="PASS" if (ok_res and leaked == 0) else "FAIL",
-                    recall_at_10=r10,
-                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                    filter_path="ivf_allow_filter",
-                    leaked_disallowed=leaked,
-                    detail=f"leaked={leaked} {msg}",
+                leaked = int(
+                    sum(
+                        1
+                        for row in np.asarray(f_ids).tolist()
+                        for did in row
+                        if int(did) >= 0 and not bool(allow_mask_50[int(did)])
+                    )
                 )
-            )
+                ok_res, msg = _check_finite_ordered_results(
+                    f_ids, f_sc, n_docs, k, min_valid=min(k, n_allowed_50)
+                )
+                r10 = recall_at_k(f_ids, gt_filt_50, k)
+                add_cell(
+                    ValidationCell(
+                        group="filtered_search",
+                        name=f"ivfpq4d/nl={nlist}/allow_mask",
+                        status="PASS" if (ok_res and leaked == 0 and r10 >= 0.70) else "FAIL",
+                        recall_at_10=r10,
+                        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                        filter_path="ivf_allow_filter",
+                        leaked_disallowed=leaked,
+                        detail=f"leaked={leaked} {msg}",
+                    )
+                )
+            except Exception as exc:
+                add_cell(
+                    ValidationCell(
+                        group="filtered_search",
+                        name=f"ivfpq4d/nl={nlist}/allow_mask",
+                        status="FAIL",
+                        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                        detail=f"{type(exc).__name__}: {exc}",
+                    )
+                )
         finally:
             ivf.close()
 
@@ -1769,6 +1903,7 @@ def run_quick_settings_validator(
                     )
                 )
             # Filtered MaxSim with allow_bitset + allow_mask + allow_ids
+            n_ms_allowed = int(np.count_nonzero(ms_mask))
             if codec in ("gw1b_fwht", "pq4d_c16"):
                 for flabel, fkw in (
                     ("allow_mask", {"allow_mask": ms_mask}),
@@ -1787,13 +1922,15 @@ def run_quick_settings_validator(
                             if int(did) >= 0 and not bool(ms_mask[int(did)])
                         )
                     )
-                    ok_res, msg = _check_finite_ordered_results(f_ids, f_sc, maxsim_docs, k)
+                    ok_res, msg = _check_finite_ordered_results(
+                        f_ids, f_sc, maxsim_docs, k, min_valid=min(k, n_ms_allowed)
+                    )
                     r10 = recall_at_k(f_ids, ms_gt_filt, k)
                     add_cell(
                         ValidationCell(
                             group="filtered_search",
                             name=f"vpack_maxsim/{codec}/{flabel}",
-                            status="PASS" if (ok_res and leaked == 0) else "FAIL",
+                            status="PASS" if (ok_res and leaked == 0 and r10 >= 0.50) else "FAIL",
                             recall_at_10=r10,
                             elapsed_ms=round((time.perf_counter() - t1) * 1000.0, 2),
                             filter_path=f"maxsim_{flabel}",
@@ -1851,82 +1988,141 @@ def run_quick_settings_validator(
                     )
                 )
 
-    # Multi-window filtered search (honestly report subset-copy fallback)
+    # Multi-window filtered search (honestly report subset-copy fallback + check finite/recall)
     t0 = time.perf_counter()
-    with _trace_compact_filtered_kernels(ck, ri) as w_called:
-        wf_ids, wf_sc = win_int8.search(win_q, k=k, agg="maxsim", allow_mask=ms_mask)
-    w_leaked = int(
-        sum(1 for row in np.asarray(wf_ids).tolist() for did in row if int(did) >= 0 and not bool(ms_mask[int(did)]))
-    )
-    add_cell(
-        ValidationCell(
-            group="filtered_search",
-            name="compact_windows/int8/allow_mask",
-            status="PASS" if w_leaked == 0 else "FAIL",
-            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            filter_path="multi_window_subset_copy_fallback",
-            leaked_disallowed=w_leaked,
-            detail=f"leaked={w_leaked} kernel_calls={len(w_called)} (multi-window copies allowed windows)",
-        )
-    )
-
-    # IVFMaxSimIndex
-    ivf_ms = IVFMaxSimIndex.build(
-        ms_toks,
-        ms_offs,
-        nlist=16,
-        kmeans_iters=6,
-        pq_iters=6,
-        include_rerank_fp16=True,
-        cpu_backend="auto",
-        max_threads=2,
-    )
     try:
-        for nprobe in (4, 16):
-            t0 = time.perf_counter()
-            sc_im, id_im = ivf_ms.search(ms_q, top_k=k, nprobe=nprobe, rerank_k=24, max_threads=2)
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            ok_res, msg = _check_finite_ordered_results(id_im, sc_im, maxsim_docs, k)
-            r10 = recall_at_k(id_im, ms_gt_ids, k)
-            sb, tb = ivf_bytes_per_vec(ivf_ms, nprobe=nprobe)
-            add_cell(
-                ValidationCell(
-                    group="maxsim",
-                    name=f"ivf_maxsim/nl=16/np={nprobe}",
-                    status="PASS" if (ok_res and r10 >= 0.45) else "FAIL",
-                    recall_at_10=r10,
-                    bytes_scanned_per_vec=sb,
-                    total_bytes_per_vec=tb,
-                    elapsed_ms=round(dt_ms, 2),
-                    detail=msg,
-                )
-            )
-        t0 = time.perf_counter()
-        fsc_im, fid_im = ivf_ms.search(ms_q, top_k=k, nprobe=8, rerank_k=24, allow_mask=ms_mask, max_threads=2)
-        im_leaked = int(
-            sum(
-                1
-                for row in np.asarray(fid_im).tolist()
-                for did in row
-                if int(did) >= 0 and not bool(ms_mask[int(did)])
-            )
+        gt_wf_ids, _ = win_ref_fp32.search(win_q, k=k, agg="maxsim", allow_mask=ms_mask)
+        with _trace_compact_filtered_kernels(ck, ri) as w_called:
+            wf_ids, wf_sc = win_int8.search(win_q, k=k, agg="maxsim", allow_mask=ms_mask)
+        w_leaked = int(
+            sum(1 for row in np.asarray(wf_ids).tolist() for did in row if int(did) >= 0 and not bool(ms_mask[int(did)]))
         )
-        ok_res, msg = _check_finite_ordered_results(fid_im, fsc_im, maxsim_docs, k)
-        r10 = recall_at_k(fid_im, ms_gt_filt, k)
+        ok_wf, msg_wf = _check_finite_ordered_results(
+            wf_ids, wf_sc, maxsim_docs, k, min_valid=min(k, int(np.count_nonzero(ms_mask)))
+        )
+        wf_r10 = recall_at_k(wf_ids, gt_wf_ids, k)
         add_cell(
             ValidationCell(
                 group="filtered_search",
-                name="ivf_maxsim/allow_mask",
-                status="PASS" if (ok_res and im_leaked == 0) else "FAIL",
-                recall_at_10=r10,
+                name="compact_windows/int8/allow_mask",
+                status="PASS" if (ok_wf and w_leaked == 0 and wf_r10 >= 0.85) else "FAIL",
+                recall_at_10=wf_r10,
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                filter_path="ivf_maxsim_allow_filter",
-                leaked_disallowed=im_leaked,
-                detail=f"leaked={im_leaked} {msg}",
+                filter_path="multi_window_subset_copy_fallback",
+                leaked_disallowed=w_leaked,
+                detail=f"leaked={w_leaked} kernel_calls={len(w_called)} {msg_wf} (multi-window copies allowed windows)",
             )
         )
-    finally:
-        ivf_ms.close()
+    except Exception as exc:
+        add_cell(
+            ValidationCell(
+                group="filtered_search",
+                name="compact_windows/int8/allow_mask",
+                status="FAIL",
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+        )
+
+    # IVFMaxSimIndex
+    t_ims_b = time.perf_counter()
+    ivf_ms: Any = None
+    try:
+        ivf_ms = IVFMaxSimIndex.build(
+            ms_toks,
+            ms_offs,
+            nlist=16,
+            kmeans_iters=6,
+            pq_iters=6,
+            include_rerank_fp16=True,
+            cpu_backend="auto",
+            max_threads=2,
+        )
+    except Exception as exc:
+        add_cell(
+            ValidationCell(
+                group="maxsim",
+                name="ivf_maxsim/build",
+                status="FAIL",
+                elapsed_ms=round((time.perf_counter() - t_ims_b) * 1000.0, 2),
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+        )
+    if ivf_ms is not None:
+        try:
+            for nprobe in (4, 16):
+                t0 = time.perf_counter()
+                try:
+                    sc_im, id_im = ivf_ms.search(ms_q, top_k=k, nprobe=nprobe, rerank_k=24, max_threads=2)
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    ok_res, msg = _check_finite_ordered_results(
+                        id_im, sc_im, maxsim_docs, k, min_valid=min(k, maxsim_docs)
+                    )
+                    r10 = recall_at_k(id_im, ms_gt_ids, k)
+                    sb, tb = ivf_bytes_per_vec(ivf_ms, nprobe=nprobe)
+                    add_cell(
+                        ValidationCell(
+                            group="maxsim",
+                            name=f"ivf_maxsim/nl=16/np={nprobe}",
+                            status="PASS" if (ok_res and r10 >= 0.45) else "FAIL",
+                            recall_at_10=r10,
+                            bytes_scanned_per_vec=sb,
+                            total_bytes_per_vec=tb,
+                            elapsed_ms=round(dt_ms, 2),
+                            detail=msg,
+                        )
+                    )
+                except Exception as exc:
+                    add_cell(
+                        ValidationCell(
+                            group="maxsim",
+                            name=f"ivf_maxsim/nl=16/np={nprobe}",
+                            status="FAIL",
+                            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                            detail=f"{type(exc).__name__}: {exc}",
+                        )
+                    )
+            t0 = time.perf_counter()
+            try:
+                fsc_im, fid_im = ivf_ms.search(
+                    ms_q, top_k=k, nprobe=8, rerank_k=24, allow_mask=ms_mask, max_threads=2
+                )
+                im_leaked = int(
+                    sum(
+                        1
+                        for row in np.asarray(fid_im).tolist()
+                        for did in row
+                        if int(did) >= 0 and not bool(ms_mask[int(did)])
+                    )
+                )
+                ok_res, msg = _check_finite_ordered_results(
+                    fid_im, fsc_im, maxsim_docs, k, min_valid=min(k, int(np.count_nonzero(ms_mask)))
+                )
+                r10 = recall_at_k(fid_im, ms_gt_filt, k)
+                add_cell(
+                    ValidationCell(
+                        group="filtered_search",
+                        name="ivf_maxsim/allow_mask",
+                        status="PASS" if (ok_res and im_leaked == 0 and r10 >= 0.50) else "FAIL",
+                        recall_at_10=r10,
+                        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                        filter_path="ivf_maxsim_allow_filter",
+                        leaked_disallowed=im_leaked,
+                        detail=f"leaked={im_leaked} {msg}",
+                    )
+                )
+            except Exception as exc:
+                add_cell(
+                    ValidationCell(
+                        group="filtered_search",
+                        name="ivf_maxsim/allow_mask",
+                        status="FAIL",
+                        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                        detail=f"{type(exc).__name__}: {exc}",
+                    )
+                )
+        finally:
+            ivf_ms.close()
 
     # ------------------------------------------------------------------
     # Group 8: Explicit Bytes-Per-Vector Accounting Invariants
@@ -1938,7 +2134,10 @@ def run_quick_settings_validator(
         "l5_r4": float(vp_mod.l5_r4_words_per_vec(dim) * 4 + 4),
     }
     for codec, exp_scan in expected_vpack_scan.items():
-        v_obj = built_vpack_cpu[codec]
+        v_obj = built_vpack_cpu.get(codec)
+        if v_obj is None:
+            add_cell(ValidationCell(group="bytes_accounting", name=f"vpack/{codec}", status="FAIL", detail="missing index"))
+            continue
         sb, tb = vpack_bytes_per_vec(v_obj)
         exp_tot_min = exp_scan + float(dim * 2)  # includes rerank_fp16
         ok_b = abs(sb - exp_scan) <= 0.5 and tb >= exp_tot_min - 0.5
@@ -1962,7 +2161,11 @@ def run_quick_settings_validator(
         "binary_nf4": (float(dim // 8), float(dim // 8 + dim // 2 + 2)),
     }
     for mode, (exp_s, exp_t) in expected_compact_bytes.items():
-        sb, tb = compact_bytes_per_vec(built_compact[mode])
+        c_obj = built_compact.get(mode)
+        if c_obj is None:
+            add_cell(ValidationCell(group="bytes_accounting", name=f"compact/{mode}", status="FAIL", detail="missing index"))
+            continue
+        sb, tb = compact_bytes_per_vec(c_obj)
         ok_b = abs(sb - exp_s) <= 0.5 and abs(tb - exp_t) <= 0.5
         add_cell(
             ValidationCell(
@@ -1990,7 +2193,10 @@ def run_quick_settings_validator(
             )
         else:
             for codec in VPACK_CODECS:
-                v_idx = built_vpack_cpu[codec]
+                v_idx = built_vpack_cpu.get(codec)
+                if v_idx is None:
+                    add_cell(ValidationCell(group="metal", name=f"metal/{codec}", status="FAIL", detail="missing base index"))
+                    continue
                 qb_list = (1, 4) if codec == "gw1b_fwht" else (4,)
                 for qb in qb_list:
                     t0 = time.perf_counter()
@@ -1999,16 +2205,22 @@ def run_quick_settings_validator(
                         sc_c = v_idx.score_dense(queries, use_metal=False, query_bits=qb)
                         ids_m, s_m = v_idx.search_dense(queries, k=k, rerank_top_r=32, use_metal=True, query_bits=qb)
                         dt_ms = (time.perf_counter() - t0) * 1000.0
-                        ok_res, msg = _check_finite_ordered_results(ids_m, s_m, n_docs, k)
+                        ok_res, msg = _check_finite_ordered_results(ids_m, s_m, n_docs, k, min_valid=min(k, n_docs))
                         diff = float(np.max(np.abs(sc_m - sc_c)))
                         r10 = recall_at_k(ids_m, gt_ids, k)
                         sb, tb = vpack_bytes_per_vec(v_idx)
                         tol = 0.15 if codec == "pq4d_c16" else 0.05
+                        if not ok_res or r10 < 0.70:
+                            m_status = "FAIL"
+                        elif diff <= tol:
+                            m_status = "PASS"
+                        else:
+                            m_status = "WARN"
                         add_cell(
                             ValidationCell(
                                 group="metal",
                                 name=f"metal/{codec}/q{qb}",
-                                status="PASS" if (ok_res and diff <= tol and r10 >= 0.70) else "WARN",
+                                status=m_status,
                                 recall_at_10=r10,
                                 bytes_scanned_per_vec=sb,
                                 total_bytes_per_vec=tb,
@@ -2028,10 +2240,10 @@ def run_quick_settings_validator(
                         )
 
     # ------------------------------------------------------------------
-    # Group 9: Negative / Fail-Closed Setting Combos
+    # Group 10: Negative / Fail-Closed Setting Combos
     # ------------------------------------------------------------------
-    gw_ref = built_vpack_cpu["gw1b_fwht"]
-    c_int8 = built_compact["int8"]
+    gw_ref = built_vpack_cpu.get("gw1b_fwht")
+    c_int8 = built_compact.get("int8")
     bad_cases: list[tuple[str, Callable[[], Any], bool]] = [
         ("vpack/invalid_codec", lambda: CompressedVPackIndex.build(docs[:32], codec="bogus", use_metal=False), False),  # type: ignore[arg-type]
         ("vpack/invalid_dim_100", lambda: CompressedVPackIndex.build(np.ones((16, 100), dtype=np.float32), codec="gw1b_fwht", use_metal=False), False),
@@ -2039,22 +2251,32 @@ def run_quick_settings_validator(
         ("vpack/invalid_l5_compand", lambda: CompressedVPackIndex.build(docs[:32], codec="l5_r4", l5_compand_mode="bogus", use_metal=False), False),  # type: ignore[arg-type]
         ("vpack/invalid_l5_alpha", lambda: CompressedVPackIndex.build(docs[:32], codec="l5_r4", l5_alpha_mode="9a", use_metal=False), False),  # type: ignore[arg-type]
         ("vpack/invalid_l5_encoder", lambda: CompressedVPackIndex.build(docs[:32], codec="l5_r4", l5_encoder="bogus", use_metal=False), False),  # type: ignore[arg-type]
-        ("vpack/score_dense_bad_qbits", lambda: gw_ref.score_dense(queries[:1], query_bits=2, use_metal=False), False),
-        ("vpack/search_dense_k0", lambda: gw_ref.search_dense(queries[:1], k=0, use_metal=False), False),
-        ("vpack/both_allow_ids_and_mask", lambda: gw_ref.search_dense(queries[:1], k=5, allow_ids=[0, 1], allow_mask=allow_mask_50, use_metal=False), False),
-        ("vpack/maxsim_missing_offsets", lambda: gw_ref.search_maxsim(ms_q[:1], k=5, use_metal=False), False),
         ("vpack/bad_doc_offsets", lambda: CompressedVPackIndex.build(docs[:16], codec="gw1b_fwht", doc_offsets=[0, 5, 10], use_metal=False), False),
         ("compact/invalid_mode", lambda: ri.CompactRetrievalIndex(docs[:32], mode="bogus"), False),  # type: ignore[arg-type]
         ("compact/invalid_agg", lambda: ri.CompactRetrievalIndex(docs[:32], mode="int8", agg="bogus"), False),  # type: ignore[arg-type]
         ("compact/invalid_backend", lambda: ri.CompactRetrievalIndex(docs[:32], mode="int8", cpu_backend="bogus"), False),  # type: ignore[arg-type]
-        ("compact/invalid_k0", lambda: c_int8.search(queries[:1], k=0), False),
-        ("compact/bad_allow_mask_len", lambda: c_int8.search(queries[:1], k=5, allow_mask=np.ones(7, dtype=bool)), False),
-        ("compact/both_allow_ids_and_mask", lambda: c_int8.search(queries[:1], k=5, allow_ids=[0, 1], allow_mask=allow_mask_50), False),
         ("ivfpq4d/invalid_nlist0", lambda: IVFPQ4DIndex.build(docs[:32], nlist=0), False),
-        # Known API gaps on 3fce8f2 surfaced honestly as WARN if still unfixed:
-        ("vpack/search_dense_bad_qbits", lambda: gw_ref.search_dense(queries[:1], k=5, query_bits=2, use_metal=False), True),
-        ("vpack/search_dense_neg_rerank_r", lambda: gw_ref.search_dense(queries[:1], k=5, rerank_top_r=-1, use_metal=False), True),
     ]
+    if gw_ref is not None:
+        bad_cases.extend(
+            [
+                ("vpack/score_dense_bad_qbits", lambda: gw_ref.score_dense(queries[:1], query_bits=2, use_metal=False), False),
+                ("vpack/search_dense_k0", lambda: gw_ref.search_dense(queries[:1], k=0, use_metal=False), False),
+                ("vpack/both_allow_ids_and_mask", lambda: gw_ref.search_dense(queries[:1], k=5, allow_ids=[0, 1], allow_mask=allow_mask_50, use_metal=False), False),
+                ("vpack/maxsim_missing_offsets", lambda: gw_ref.search_maxsim(ms_q[:1], k=5, use_metal=False), False),
+                # Known API gaps on 3fce8f2 surfaced honestly as WARN if still unfixed:
+                ("vpack/search_dense_bad_qbits", lambda: gw_ref.search_dense(queries[:1], k=5, query_bits=2, use_metal=False), True),
+                ("vpack/search_dense_neg_rerank_r", lambda: gw_ref.search_dense(queries[:1], k=5, rerank_top_r=-1, use_metal=False), True),
+            ]
+        )
+    if c_int8 is not None:
+        bad_cases.extend(
+            [
+                ("compact/invalid_k0", lambda: c_int8.search(queries[:1], k=0), False),
+                ("compact/bad_allow_mask_len", lambda: c_int8.search(queries[:1], k=5, allow_mask=np.ones(7, dtype=bool)), False),
+                ("compact/both_allow_ids_and_mask", lambda: c_int8.search(queries[:1], k=5, allow_ids=[0, 1], allow_mask=allow_mask_50), False),
+            ]
+        )
     for case_name, fn, warn_only in bad_cases:
         t0 = time.perf_counter()
         try:
@@ -2302,8 +2524,12 @@ def _vpack_cpu_search_with_threads(
             cand_sc[qi] = row[part[order]]
 
     if rr_store is None:
-        out_i = cand_ids[:, :eff_k]
-        out_s = cand_sc[:, :eff_k]
+        out_i = np.full((q_n, int(k)), -1, dtype=np.int32)
+        out_s = np.full((q_n, int(k)), -1e30, dtype=np.float32)
+        take = min(eff_k, int(cand_ids.shape[1]))
+        if take > 0:
+            out_i[:, :take] = cand_ids[:, :take]
+            out_s[:, :take] = cand_sc[:, :take]
         return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
     out_i = np.full((q_n, int(k)), -1, dtype=np.int32)
@@ -2472,7 +2698,11 @@ def run_vpack_benchmarks(
         bytes_scanned=fp32_b,
         total_bytes=fp32_b,
         build_s=0.0,
-        params={"exact": True},
+        params={
+            "exact": True,
+            "actual_threads": "blas_default",
+            "thread_cap_note": "NumPy BLAS matmul uses system BLAS thread pool",
+        },
     )
 
     # Rerank depths by preset
@@ -2641,23 +2871,37 @@ def run_vpack_benchmarks(
                     )
 
                 if use_metal and vp_mod.metal_available():
+                    # Zero-copy Stage-1-only view so Metal R=0 skips FP16 rerank, matching CPU R=0 semantics
+                    v_idx_metal_s1 = dataclasses.replace(v_idx, rerank_fp16=None)
                     for r_val in [r for r in rerank_depths if r in (0, 50, 100)]:
                         cfg_m = f"{codec}{l5_tag}{qb_tag}/metal/R={r_val}"
+                        obj_m = v_idx_metal_s1 if r_val == 0 else v_idx
+                        tot_b_m = sb if r_val == 0 else tb
                         eval_dense_arm(
                             engine="vpack",
                             config=cfg_m,
                             device="metal",
                             backend="metal",
-                            search_batch_fn=lambda qv, obj=v_idx, qbits=qb, rr=r_val: obj.search_dense(
+                            search_batch_fn=lambda qv, obj=obj_m, qbits=qb, rr=r_val: obj.search_dense(
                                 qv, k=k, rerank_top_r=rr, use_metal=True, query_bits=qbits
                             )[0],
                             bytes_scanned=sb,
-                            total_bytes=tb,
+                            total_bytes=tot_b_m,
                             build_s=build_s,
-                            params={"codec": codec, "query_bits": qb, "rerank_top_r": r_val, "use_metal": True, **build_kw},
+                            params={
+                                "codec": codec,
+                                "query_bits": qb,
+                                "rerank_top_r": r_val,
+                                "use_metal": True,
+                                "actual_threads": 0,
+                                "device_execution": "metal_gpu",
+                                "n_docs_scored": slice_n,
+                                **build_kw,
+                            },
                             eval_gt=None if slice_n == n_docs else gt_use,
                             eval_n_docs=slice_n,
                         )
+                    del v_idx_metal_s1
             del v_idx
 
     # 4. IVFPQ4DIndex sweeps
@@ -2791,7 +3035,11 @@ def run_vpack_benchmarks(
             float(ms_dim * 4),
             float(ms_dim * 4),
             0.0,
-            {"exact": True},
+            {
+                "exact": True,
+                "actual_threads": "blas_default",
+                "thread_cap_note": "NumPy BLAS matmul uses system BLAS thread pool",
+            },
             backend="numpy",
         )
 
@@ -2814,7 +3062,12 @@ def run_vpack_benchmarks(
                 sb,
                 tb,
                 b_s,
-                {"codec": codec, "rerank_top_r": 32},
+                {
+                    "codec": codec,
+                    "rerank_top_r": 32,
+                    "actual_threads": int(host.get("p_cores") or eff_threads),
+                    "thread_cap_note": "CompressedVPackIndex.search_maxsim uses default P-core thread pool",
+                },
             )
             del ms_idx
 
@@ -3337,13 +3590,10 @@ def _build_and_eval_usearch_arms(
             if dt_name == "b1":
                 idx = USearchIndex(ndim=dim, metric="hamming", dtype="b1", connectivity=16, expansion_add=64)
                 packed_c = np.packbits((corpus > 0).astype(np.uint8), axis=1)
-                packed_q = np.packbits((queries > 0).astype(np.uint8), axis=1)
                 idx.add(keys, packed_c, threads=threads)
-                q_use = packed_q
             else:
                 idx = USearchIndex(ndim=dim, metric="ip", dtype=dt_name, connectivity=16, expansion_add=64)
                 idx.add(keys, corpus, threads=threads)
-                q_use = queries
             b_s = time.perf_counter() - t0
             mem_b = round(float(idx.memory_usage) / float(max(1, n_docs)), 2) if hasattr(idx, "memory_usage") else float(dim * bp_elem)
             vec_b = float(dim * bp_elem)
@@ -3351,18 +3601,20 @@ def _build_and_eval_usearch_arms(
             for ef in ef_list:
                 idx.expansion_search = int(ef)
 
-                def _search(qv: np.ndarray, _idx: Any = idx) -> np.ndarray:
-                    matches = _idx.search(qv, k, threads=threads)
+                def _search(qv: np.ndarray, _idx: Any = idx, _is_b1: bool = (dt_name == "b1")) -> np.ndarray:
+                    # Time query bit-packing inside the search call for apples-to-apples latency
+                    qv_in = np.packbits((qv > 0).astype(np.uint8), axis=1) if _is_b1 else qv
+                    matches = _idx.search(qv_in, k, threads=threads)
                     arr = np.asarray(matches.keys, dtype=np.int64)
                     if arr.ndim == 1:
                         arr = arr[None, :]
                     return arr.astype(np.int32)
 
-                pred = _search(q_use)
+                pred = _search(queries)
                 r10 = recall_at_k(pred, gt_ids, k)
                 ndcg = ndcg_at_k(pred, qrels, k)
                 t1 = measure_q1_latency_series(
-                    lambda qi: _search(q_use[qi : qi + 1]), q_cnt, warmup=2, max_timed_queries=min(q_cnt, q1_samples)
+                    lambda qi: _search(queries[qi : qi + 1]), q_cnt, warmup=2, max_timed_queries=min(q_cnt, q1_samples)
                 )
                 cfg = f"{dt_name}/ef={ef}"
                 emit(
@@ -3392,7 +3644,7 @@ def _build_and_eval_usearch_arms(
                     )
                 )
                 if q_cnt > 1:
-                    tb_m = measure_latency_and_qps(lambda: _search(q_use), q_cnt, warmup=1, repeats=max(2, repeats))
+                    tb_m = measure_latency_and_qps(lambda: _search(queries), q_cnt, warmup=1, repeats=max(2, repeats))
                     emit(
                         make_benchmark_row(
                             engine="usearch",
@@ -3983,7 +4235,7 @@ def _build_and_eval_sqlite_vec_arms(
                 n_docs=n_docs,
                 dim=dim,
                 batch_q=1,
-                threads=1,
+                threads=int(threads),
                 k=k,
                 recall_at_10=None,
                 ndcg_at_10=None,
@@ -3996,6 +4248,7 @@ def _build_and_eval_sqlite_vec_arms(
                 build_s=0.0,
                 status="skipped",
                 skip_reason=f"sqlite_vec not installed: {err}",
+                params={"actual_threads": 1, "thread_cap_note": "sqlite-vec is single-threaded (actual_threads=1)"},
             )
         )
         return
@@ -4004,15 +4257,15 @@ def _build_and_eval_sqlite_vec_arms(
 
     # sqlite-vec is single-threaded scan (~100-500 QPS); cap evaluated queries cleanly so smoke finishes fast
     eval_q_n = min(int(queries.shape[0]), 20 if preset == "smoke" else 64)
-    q_sub = queries[:eval_q_n]
+    q_sub = np.ascontiguousarray(queries[:eval_q_n], dtype=np.float32)
     gt_sub = gt_ids[:eval_q_n]
 
     arm_specs = (
-        ("float", f"float[{dim}]", float(dim * 4)),
-        ("int8", f"int8[{dim}]", float(dim)),
-        ("bit", f"bit[{dim}]", float(dim // 8)),
+        ("float", f"float[{dim}] distance_metric=cosine", "cosine", float(dim * 4)),
+        ("int8", f"int8[{dim}] distance_metric=cosine", "cosine", float(dim)),
+        ("bit", f"bit[{dim}]", "hamming", float(dim // 8)),
     )
-    for arm_name, col_type, b_per_v in arm_specs:
+    for arm_name, col_type, dist_metric, b_per_v in arm_specs:
         conn = sqlite3.connect(":memory:")
         try:
             conn.enable_load_extension(True)
@@ -4022,32 +4275,35 @@ def _build_and_eval_sqlite_vec_arms(
             conn.execute(f"CREATE VIRTUAL TABLE vec_items USING vec0(embedding {col_type})")
             if arm_name == "float":
                 rows_ins = [(i, corpus[i].astype(np.float32).tobytes()) for i in range(n_docs)]
-                q_blobs = [q_sub[i].astype(np.float32).tobytes() for i in range(eval_q_n)]
                 ins_sql = "INSERT INTO vec_items(rowid, embedding) VALUES (?, ?)"
                 sql = "SELECT rowid FROM vec_items WHERE embedding MATCH ? AND k = ?"
             elif arm_name == "int8":
-                # Unit vectors scaled symmetrically into [-127, 127]; sqlite-vec requires vec_int8(?)
+                # Unit vectors scaled symmetrically into [-127, 127] with cosine distance; requires vec_int8(?)
                 c_max = np.maximum(np.max(np.abs(corpus), axis=1, keepdims=True), 1e-8)
                 c_i8 = np.clip(np.rint(corpus / c_max * 127.0), -127, 127).astype(np.int8)
-                q_max = np.maximum(np.max(np.abs(q_sub), axis=1, keepdims=True), 1e-8)
-                q_i8 = np.clip(np.rint(q_sub / q_max * 127.0), -127, 127).astype(np.int8)
                 rows_ins = [(i, c_i8[i].tobytes()) for i in range(n_docs)]
-                q_blobs = [q_i8[i].tobytes() for i in range(eval_q_n)]
                 ins_sql = "INSERT INTO vec_items(rowid, embedding) VALUES (?, vec_int8(?))"
                 sql = "SELECT rowid FROM vec_items WHERE embedding MATCH vec_int8(?) AND k = ?"
             else:
                 c_bits = np.packbits((corpus > 0).astype(np.uint8), axis=1, bitorder="little")
-                q_bits = np.packbits((q_sub > 0).astype(np.uint8), axis=1, bitorder="little")
                 rows_ins = [(i, c_bits[i].tobytes()) for i in range(n_docs)]
-                q_blobs = [q_bits[i].tobytes() for i in range(eval_q_n)]
                 ins_sql = "INSERT INTO vec_items(rowid, embedding) VALUES (?, vec_bit(?))"
                 sql = "SELECT rowid FROM vec_items WHERE embedding MATCH vec_bit(?) AND k = ?"
 
             conn.executemany(ins_sql, rows_ins)
             b_s = time.perf_counter() - t0
 
-            def _query_one(qi: int) -> list[int]:
-                cur = conn.execute(sql, (q_blobs[qi], int(k)))
+            def _query_one(qi: int, _arm: str = arm_name, _sql: str = sql) -> list[int]:
+                # Time query quantization / bit-packing / serialization inside the search call
+                q_row = q_sub[qi]
+                if _arm == "float":
+                    blob = np.ascontiguousarray(q_row, dtype=np.float32).tobytes()
+                elif _arm == "int8":
+                    q_max = max(float(np.max(np.abs(q_row))), 1e-8)
+                    blob = np.clip(np.rint(q_row / q_max * 127.0), -127, 127).astype(np.int8).tobytes()
+                else:
+                    blob = np.packbits((q_row > 0).astype(np.uint8), bitorder="little").tobytes()
+                cur = conn.execute(_sql, (blob, int(k)))
                 out = [int(r[0]) for r in cur.fetchall()]
                 while len(out) < k:
                     out.append(-1)
@@ -4071,7 +4327,7 @@ def _build_and_eval_sqlite_vec_arms(
                     n_docs=n_docs,
                     dim=dim,
                     batch_q=1,
-                    threads=1,
+                    threads=int(threads),
                     k=k,
                     recall_at_10=r10,
                     ndcg_at_10=ndcg,
@@ -4082,7 +4338,13 @@ def _build_and_eval_sqlite_vec_arms(
                     bytes_scanned_per_vec=b_per_v,
                     total_bytes_per_vec=b_per_v,
                     build_s=b_s,
-                    params={"mode": arm_name, "eval_queries": eval_q_n, "note": "sqlite-vec is single-threaded"},
+                    params={
+                        "mode": arm_name,
+                        "distance_metric": dist_metric,
+                        "eval_queries": eval_q_n,
+                        "actual_threads": 1,
+                        "thread_cap_note": "sqlite-vec is single-threaded (actual_threads=1)",
+                    },
                 )
             )
         except Exception as exc:
@@ -4098,7 +4360,7 @@ def _build_and_eval_sqlite_vec_arms(
                     n_docs=n_docs,
                     dim=dim,
                     batch_q=1,
-                    threads=1,
+                    threads=int(threads),
                     k=k,
                     recall_at_10=None,
                     ndcg_at_10=None,
@@ -4111,6 +4373,7 @@ def _build_and_eval_sqlite_vec_arms(
                     build_s=0.0,
                     status="skipped",
                     skip_reason=f"sqlite_vec {arm_name} failed: {type(exc).__name__}: {exc}",
+                    params={"actual_threads": 1, "thread_cap_note": "sqlite-vec is single-threaded (actual_threads=1)"},
                 )
             )
         finally:
@@ -4288,6 +4551,280 @@ def run_paired_abba(
     )
 
 
+def _parse_bool_flag(raw: str, *, key: str, spec: str) -> bool:
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes"):
+        return True
+    if low in ("0", "false", "no"):
+        return False
+    raise ValueError(f"Invalid boolean value {raw!r} for {key!r} in arm spec {spec!r}")
+
+
+def _split_arm_spec(spec: str, *, strip_peer_prefix: bool = False) -> tuple[str, list[str], dict[str, str]]:
+    parts = [p.strip() for p in str(spec).split(":") if p.strip()]
+    if strip_peer_prefix and parts and parts[0].lower() == "peer":
+        parts = parts[1:]
+    if not parts:
+        raise ValueError(f"Empty arm spec: {spec!r}")
+    kind = parts[0].lower()
+    kv: dict[str, str] = {}
+    pos: list[str] = []
+    for p in parts[1:]:
+        if "=" in p:
+            k_p, v_p = p.split("=", 1)
+            k_clean = k_p.strip().lower()
+            v_clean = v_p.strip()
+            if not k_clean or not v_clean:
+                raise ValueError(f"Malformed key=value token {p!r} in arm spec {spec!r}")
+            if k_clean in kv:
+                raise ValueError(f"Duplicate key {k_clean!r} in arm spec {spec!r}")
+            kv[k_clean] = v_clean
+        else:
+            pos.append(p)
+    return kind, pos, kv
+
+
+def _parse_local_vpack_spec(spec: str, *, default_cpu_backend: str = "auto") -> tuple[str, dict[str, Any]]:
+    """Strictly parse a local ABBA arm spec, rejecting unknown positional or key=value tokens."""
+    kind, pos, kv = _split_arm_spec(spec, strip_peer_prefix=False)
+    if kind == "vpack":
+        allowed_kv = {
+            "codec",
+            "r",
+            "rerank_top_r",
+            "q",
+            "query_bits",
+            "fastscan",
+            "backend",
+            "metal",
+            "enc",
+            "l5_encoder",
+            "cm",
+            "l5_compand_mode",
+            "am",
+            "l5_alpha_mode",
+        }
+        unknown_kv = sorted(set(kv) - allowed_kv)
+        if unknown_kv:
+            raise ValueError(f"Unrecognized vpack arm option(s) {unknown_kv} in spec {spec!r}")
+
+        codec_pos: str | None = None
+        qb_pos: int | None = None
+        fs_pos: bool | None = None
+        metal_pos: bool | None = None
+        for tok in pos:
+            low = tok.lower()
+            if low in VPACK_CODECS:
+                if codec_pos is not None:
+                    raise ValueError(f"Duplicate codec token {tok!r} in spec {spec!r}")
+                codec_pos = low
+            elif re.fullmatch(r"q(\d+)", low):
+                qv = int(low[1:])
+                if qv not in (1, 4):
+                    raise ValueError(f"Unsupported query_bits token {tok!r} in spec {spec!r}; expected q1 or q4")
+                if qb_pos is not None:
+                    raise ValueError(f"Duplicate query_bits token {tok!r} in spec {spec!r}")
+                qb_pos = qv
+            elif low in ("fastscan", "nofastscan"):
+                val_fs = low == "fastscan"
+                if fs_pos is not None and fs_pos != val_fs:
+                    raise ValueError(f"Conflicting fastscan token {tok!r} in spec {spec!r}")
+                fs_pos = val_fs
+            elif low in ("metal", "cpu"):
+                val_m = low == "metal"
+                if metal_pos is not None and metal_pos != val_m:
+                    raise ValueError(f"Conflicting device token {tok!r} in spec {spec!r}")
+                metal_pos = val_m
+            else:
+                raise ValueError(f"Unrecognized vpack positional token {tok!r} in spec {spec!r}")
+
+        if codec_pos is not None and "codec" in kv and kv["codec"].lower() != codec_pos:
+            raise ValueError(f"Conflicting codec values ({codec_pos!r} vs {kv['codec']!r}) in spec {spec!r}")
+        codec = (codec_pos or kv.get("codec", "pq4d_c16")).lower()
+        if codec not in VPACK_CODECS:
+            raise ValueError(f"Unsupported vpack codec {codec!r} in spec {spec!r}; expected one of {VPACK_CODECS}")
+
+        if "r" in kv and "rerank_top_r" in kv and int(kv["r"]) != int(kv["rerank_top_r"]):
+            raise ValueError(f"Conflicting rerank_top_r values in spec {spec!r}")
+        rr = int(kv.get("r", kv.get("rerank_top_r", "50")))
+        if rr < 0:
+            raise ValueError(f"rerank_top_r must be >= 0, got {rr} in spec {spec!r}")
+
+        if "q" in kv and "query_bits" in kv and int(kv["q"]) != int(kv["query_bits"]):
+            raise ValueError(f"Conflicting query_bits values in spec {spec!r}")
+        kv_qb_raw = kv.get("q", kv.get("query_bits"))
+        if qb_pos is not None and kv_qb_raw is not None and int(kv_qb_raw) != qb_pos:
+            raise ValueError(f"Conflicting query_bits values ({qb_pos} vs {kv_qb_raw}) in spec {spec!r}")
+        qb = qb_pos if qb_pos is not None else int(kv_qb_raw if kv_qb_raw is not None else "4")
+        if qb not in (1, 4):
+            raise ValueError(f"query_bits must be 1 or 4, got {qb} in spec {spec!r}")
+
+        kv_fs = _parse_bool_flag(kv["fastscan"], key="fastscan", spec=spec) if "fastscan" in kv else None
+        if fs_pos is not None and kv_fs is not None and fs_pos != kv_fs:
+            raise ValueError(f"Conflicting fastscan settings in spec {spec!r}")
+        fastscan = fs_pos if fs_pos is not None else (True if kv_fs is None else kv_fs)
+
+        kv_metal = _parse_bool_flag(kv["metal"], key="metal", spec=spec) if "metal" in kv else None
+        if metal_pos is not None and kv_metal is not None and metal_pos != kv_metal:
+            raise ValueError(f"Conflicting metal settings in spec {spec!r}")
+        use_metal = metal_pos if metal_pos is not None else (False if kv_metal is None else kv_metal)
+
+        l5_keys_used = set(kv) & {"enc", "l5_encoder", "cm", "l5_compand_mode", "am", "l5_alpha_mode"}
+        if codec != "l5_r4" and l5_keys_used:
+            raise ValueError(f"L5 options {sorted(l5_keys_used)} are only valid for codec='l5_r4', got {spec!r}")
+        b_kw: dict[str, Any] = {}
+        if codec == "l5_r4":
+            b_kw["l5_encoder"] = kv.get("enc", kv.get("l5_encoder", "B2_1x1"))
+            b_kw["l5_compand_mode"] = kv.get("cm", kv.get("l5_compand_mode", "dg_55_75"))
+            b_kw["l5_alpha_mode"] = kv.get("am", kv.get("l5_alpha_mode", "1a"))
+
+        return kind, {
+            "codec": codec,
+            "rerank_top_r": rr,
+            "query_bits": qb,
+            "fastscan": fastscan,
+            "use_metal": use_metal,
+            "backend": kv.get("backend", default_cpu_backend),
+            "build_kw": b_kw,
+        }
+
+    if kind == "compact":
+        allowed_kv = {"mode", "r", "rerank_top_r", "backend"}
+        unknown_kv = sorted(set(kv) - allowed_kv)
+        if unknown_kv:
+            raise ValueError(f"Unrecognized compact arm option(s) {unknown_kv} in spec {spec!r}")
+        if len(pos) > 1:
+            raise ValueError(f"Unrecognized compact positional token(s) {pos[1:]!r} in spec {spec!r}")
+        if pos and "mode" in kv and kv["mode"] != pos[0]:
+            raise ValueError(f"Conflicting compact mode values ({pos[0]!r} vs {kv['mode']!r}) in spec {spec!r}")
+        mode = pos[0] if pos else kv.get("mode", "binary_int8")
+        if mode not in COMPACT_MODES:
+            raise ValueError(f"Unsupported compact mode {mode!r} in spec {spec!r}; expected one of {COMPACT_MODES}")
+        rr = int(kv.get("r", kv.get("rerank_top_r", "100")))
+        if rr < 0:
+            raise ValueError(f"rerank_top_r must be >= 0, got {rr} in spec {spec!r}")
+        return kind, {
+            "mode": mode,
+            "rerank_top_r": rr,
+            "use_metal": False,
+            "backend": kv.get("backend", default_cpu_backend),
+        }
+
+    if kind == "ivfpq4d":
+        if pos:
+            raise ValueError(f"Unrecognized ivfpq4d positional token(s) {pos!r} in spec {spec!r}")
+        allowed_kv = {"nl", "nlist", "np", "nprobe", "rk", "rerank_k", "backend"}
+        unknown_kv = sorted(set(kv) - allowed_kv)
+        if unknown_kv:
+            raise ValueError(f"Unrecognized ivfpq4d arm option(s) {unknown_kv} in spec {spec!r}")
+        nl_raw = kv.get("nl", kv.get("nlist"))
+        np_v = int(kv.get("np", kv.get("nprobe", "16")))
+        rk = int(kv.get("rk", kv.get("rerank_k", "64")))
+        if nl_raw is not None and int(nl_raw) <= 0:
+            raise ValueError(f"nlist must be > 0, got {nl_raw!r} in spec {spec!r}")
+        if np_v <= 0 or rk < 0:
+            raise ValueError(f"Invalid ivfpq4d parameters np={np_v}, rk={rk} in spec {spec!r}")
+        return kind, {
+            "nlist": int(nl_raw) if nl_raw is not None else None,
+            "nprobe": np_v,
+            "rerank_k": rk,
+            "use_metal": False,
+            "backend": kv.get("backend", default_cpu_backend),
+        }
+
+    if kind == "numpy":
+        if pos or kv:
+            raise ValueError(f"numpy arm does not accept extra tokens (pos={pos!r}, kv={kv!r}) in spec {spec!r}")
+        return kind, {"use_metal": False, "backend": default_cpu_backend}
+
+    raise ValueError(f"Unsupported local arm spec {spec!r}; expected vpack:..., compact:..., ivfpq4d:..., or numpy")
+
+
+def _parse_peer_abba_spec(spec: str) -> tuple[str, dict[str, Any]]:
+    """Strictly parse a peer ABBA arm spec, failing closed on unknown engines, modes, or options."""
+    eng, pos, kv = _split_arm_spec(spec, strip_peer_prefix=True)
+    eng = eng.replace("-", "_")
+
+    if eng == "faiss":
+        if len(pos) > 1:
+            raise ValueError(f"Unrecognized faiss positional token(s) {pos[1:]!r} in spec {spec!r}")
+        if pos and "mode" in kv and kv["mode"].lower() != pos[0].lower():
+            raise ValueError(f"Conflicting faiss mode values ({pos[0]!r} vs {kv['mode']!r}) in spec {spec!r}")
+        mode = (pos[0] if pos else kv.get("mode", "pqfs")).lower()
+        allowed_modes = {"flat", "hnsw", "pqfs", "ivfpqfs", "rabitq"}
+        if mode not in allowed_modes:
+            raise ValueError(
+                f"Unsupported faiss ABBA mode {mode!r} in spec {spec!r}; expected one of {sorted(allowed_modes)}"
+            )
+        allowed_by_mode = {
+            "flat": {"mode"},
+            "hnsw": {"mode", "ef", "m"},
+            "pqfs": {"mode", "r"},
+            "ivfpqfs": {"mode", "nl", "nlist", "np", "nprobe"},
+            "rabitq": {"mode", "qb", "r"},
+        }
+        unknown_kv = sorted(set(kv) - allowed_by_mode[mode])
+        if unknown_kv:
+            raise ValueError(f"Unrecognized faiss:{mode} option(s) {unknown_kv} in spec {spec!r}")
+        cfg: dict[str, Any] = {"mode": mode}
+        if mode == "hnsw":
+            cfg["ef"] = int(kv.get("ef", "64"))
+            cfg["m"] = int(kv.get("m", "32"))
+        elif mode == "pqfs":
+            cfg["r"] = int(kv.get("r", "50"))
+        elif mode == "ivfpqfs":
+            nl_raw = kv.get("nl", kv.get("nlist"))
+            cfg["nlist"] = int(nl_raw) if nl_raw is not None else None
+            cfg["nprobe"] = int(kv.get("np", kv.get("nprobe", "16")))
+        elif mode == "rabitq":
+            cfg["qb"] = int(kv.get("qb", "4"))
+            cfg["r"] = int(kv.get("r", "50"))
+        return eng, cfg
+
+    if eng == "usearch":
+        if len(pos) > 1:
+            raise ValueError(f"Unrecognized usearch positional token(s) {pos[1:]!r} in spec {spec!r}")
+        unknown_kv = sorted(set(kv) - {"dtype", "ef"})
+        if unknown_kv:
+            raise ValueError(f"Unrecognized usearch option(s) {unknown_kv} in spec {spec!r}")
+        if pos and "dtype" in kv and kv["dtype"].lower() != pos[0].lower():
+            raise ValueError(f"Conflicting usearch dtype values ({pos[0]!r} vs {kv['dtype']!r}) in spec {spec!r}")
+        dt_name = (pos[0] if pos else kv.get("dtype", "f16")).lower()
+        if dt_name not in ("f32", "f16", "i8", "b1"):
+            raise ValueError(f"Unsupported usearch dtype {dt_name!r} in spec {spec!r}; expected f32, f16, i8, or b1")
+        return eng, {"dtype": dt_name, "ef": int(kv.get("ef", "64"))}
+
+    if eng == "turbovec":
+        if len(pos) > 1:
+            raise ValueError(f"Unrecognized turbovec positional token(s) {pos[1:]!r} in spec {spec!r}")
+        unknown_kv = sorted(set(kv) - {"bits"})
+        if unknown_kv:
+            raise ValueError(f"Unrecognized turbovec option(s) {unknown_kv} in spec {spec!r}")
+        if pos and not pos[0].isdigit():
+            raise ValueError(f"Unrecognized turbovec positional token {pos[0]!r} in spec {spec!r}; expected 2 or 4")
+        if pos and "bits" in kv and int(kv["bits"]) != int(pos[0]):
+            raise ValueError(f"Conflicting turbovec bits ({pos[0]} vs {kv['bits']}) in spec {spec!r}")
+        bits = int(kv.get("bits", pos[0] if pos else "4"))
+        if bits not in (2, 4):
+            raise ValueError(f"Unsupported turbovec bits {bits!r} in spec {spec!r}; expected 2 or 4")
+        return eng, {"bits": bits}
+
+    if eng == "rabitqlib":
+        if pos:
+            raise ValueError(f"Unrecognized rabitqlib positional token(s) {pos!r} in spec {spec!r}")
+        unknown_kv = sorted(set(kv) - {"nbits", "nl", "nlist", "np", "nprobe"})
+        if unknown_kv:
+            raise ValueError(f"Unrecognized rabitqlib option(s) {unknown_kv} in spec {spec!r}")
+        nl_raw = kv.get("nl", kv.get("nlist"))
+        return eng, {
+            "nbits": int(kv.get("nbits", "4")),
+            "nlist": int(nl_raw) if nl_raw is not None else None,
+            "nprobe": int(kv.get("np", kv.get("nprobe", "16"))),
+        }
+
+    raise ValueError(f"Unsupported peer ABBA engine {eng!r}; expected 'faiss', 'usearch', 'turbovec', or 'rabitqlib'")
+
+
 def build_local_vpack_arm(
     spec: str,
     corpus: np.ndarray,
@@ -4299,7 +4836,11 @@ def build_local_vpack_arm(
     cpu_backend: str = "auto",
     batch_q: int = 0,
 ) -> tuple[Callable[[], dict[str, float]], float, Callable[[], None]]:
-    """Build a callable timed arm from spec strings like `vpack:pq4d_c16:R=50`, `compact:binary_int8:R=100`, `ivfpq4d:nl=64:np=16:rk=64`."""
+    """Build a callable timed arm from spec strings like `vpack:pq4d_c16:R=50`, `vpack:gw1b_fwht:q1:R=50`, `compact:binary_int8:R=100`, `ivfpq4d:nl=64:np=16:rk=64`."""
+    kind, parsed = _parse_local_vpack_spec(spec, default_cpu_backend=cpu_backend)
+    use_metal = bool(parsed["use_metal"])
+    assert_zero_mlx(allow_metal=use_metal)
+
     _ensure_fast_shared_importable()
     from fast_shared import cpu_kernels as ck  # noqa: PLC0415
     from fast_shared import retrieval_index as ri  # noqa: PLC0415
@@ -4307,38 +4848,19 @@ def build_local_vpack_arm(
     from fast_shared.vpack_compressed import CompressedVPackIndex  # noqa: PLC0415
     from fast_shared.vpack_ivf import IVFPQ4DIndex  # noqa: PLC0415
 
-    parts = [p.strip() for p in spec.split(":") if p.strip()]
-    if not parts:
-        raise ValueError(f"Empty arm spec: {spec!r}")
-    kind = parts[0].lower()
-    kv: dict[str, str] = {}
-    pos: list[str] = []
-    for p in parts[1:]:
-        if "=" in p:
-            k_p, v_p = p.split("=", 1)
-            kv[k_p.strip().lower()] = v_p.strip()
-        else:
-            pos.append(p)
-
     eff_threads = int(threads) if int(threads) > 0 else default_matched_threads()
-    eff_be = ck.resolve_cpu_backend(kv.get("backend", cpu_backend))  # type: ignore[arg-type]
-    use_metal = kv.get("metal", "0").lower() in ("1", "true", "yes")
-    assert_zero_mlx(allow_metal=use_metal)
+    eff_be = ck.resolve_cpu_backend(parsed["backend"])  # type: ignore[arg-type]
 
     q_eval = queries[:1] if int(batch_q) == 1 else (queries[: int(batch_q)] if int(batch_q) > 0 else queries)
     q_cnt = int(q_eval.shape[0])
     cleanup: Callable[[], None] = lambda: None
 
     if kind == "vpack":
-        codec = pos[0] if pos else kv.get("codec", "pq4d_c16")
-        rr = int(kv.get("r", kv.get("rerank_top_r", "50")))
-        qb = int(kv.get("q", kv.get("query_bits", "4")))
-        fs = kv.get("fastscan", "1").lower() not in ("0", "false", "no")
-        b_kw: dict[str, Any] = {}
-        if codec == "l5_r4":
-            b_kw["l5_encoder"] = kv.get("enc", "B2_1x1")
-            b_kw["l5_compand_mode"] = kv.get("cm", "dg_55_75")
-            b_kw["l5_alpha_mode"] = kv.get("am", "1a")
+        codec = str(parsed["codec"])
+        rr = int(parsed["rerank_top_r"])
+        qb = int(parsed["query_bits"])
+        fs = bool(parsed["fastscan"])
+        b_kw = dict(parsed["build_kw"])
         idx = CompressedVPackIndex.build(
             corpus, codec=codec, include_rerank_fp16=(rr > 0), use_metal=use_metal, **b_kw  # type: ignore[arg-type]
         )
@@ -4362,8 +4884,8 @@ def build_local_vpack_arm(
         pred_all = _run_q(queries)
         r10 = recall_at_k(pred_all, gt_ids, k)
     elif kind == "compact":
-        mode = pos[0] if pos else kv.get("mode", "binary_int8")
-        rr = int(kv.get("r", kv.get("rerank_top_r", "100")))
+        mode = str(parsed["mode"])
+        rr = int(parsed["rerank_top_r"])
         idx = ri.CompactRetrievalIndex(corpus, mode=mode, cpu_backend=eff_be, max_threads=eff_threads)  # type: ignore[arg-type]
 
         def _run_q(qv: np.ndarray) -> np.ndarray:
@@ -4372,9 +4894,9 @@ def build_local_vpack_arm(
         pred_all = _run_q(queries)
         r10 = recall_at_k(pred_all, gt_ids, k)
     elif kind == "ivfpq4d":
-        nl = int(kv.get("nl", kv.get("nlist", str(min(128, max(16, corpus.shape[0] // 128))))))
-        np_v = int(kv.get("np", kv.get("nprobe", "16")))
-        rk = int(kv.get("rk", kv.get("rerank_k", "64")))
+        nl = int(parsed["nlist"]) if parsed["nlist"] is not None else min(128, max(16, corpus.shape[0] // 128))
+        np_v = int(parsed["nprobe"])
+        rk = int(parsed["rerank_k"])
         ivf = IVFPQ4DIndex.build(
             corpus, nlist=nl, kmeans_iters=8, pq_iters=8, include_rerank_fp16=(rk > 0), cpu_backend=eff_be, max_threads=eff_threads  # type: ignore[arg-type]
         )
@@ -4385,13 +4907,11 @@ def build_local_vpack_arm(
 
         pred_all = _run_q(queries)
         r10 = recall_at_k(pred_all, gt_ids, k)
-    elif kind == "numpy":
+    else:  # kind == "numpy"
         def _run_q(qv: np.ndarray) -> np.ndarray:
             return compute_exact_fp32_topk(corpus, qv, k=k)[0]
 
         r10 = 1.0
-    else:
-        raise ValueError(f"Unsupported local arm spec {spec!r}; expected vpack:..., compact:..., ivfpq4d:..., or numpy")
 
     def _bench_once() -> dict[str, float]:
         if q_cnt == 1:
@@ -4411,6 +4931,7 @@ def run_persistent_peer_abba_worker(
     batch_q: int = 0,
 ) -> None:
     """Persistent stdin/stdout JSON-line worker run inside the peer venv for zero-startup-noise ABBA."""
+    eng, parsed = _parse_peer_abba_spec(spec)
     bundle = load_dataset_bundle(data_dir)
     corpus: np.ndarray = bundle["corpus"]
     queries: np.ndarray = bundle["queries"]
@@ -4419,41 +4940,27 @@ def run_persistent_peer_abba_worker(
     eff_threads = int(threads) if int(threads) > 0 else default_matched_threads()
     q_eval = queries[:1] if int(batch_q) == 1 else (queries[: int(batch_q)] if int(batch_q) > 0 else queries)
     q_cnt = int(q_eval.shape[0])
-
-    parts = [p.strip() for p in spec.split(":") if p.strip()]
-    if parts and parts[0].lower() == "peer":
-        parts = parts[1:]
-    if not parts:
-        raise ValueError(f"Empty peer spec: {spec!r}")
-    eng = parts[0].lower()
-    kv: dict[str, str] = {}
-    pos: list[str] = []
-    for p in parts[1:]:
-        if "=" in p:
-            k_p, v_p = p.split("=", 1)
-            kv[k_p.strip().lower()] = v_p.strip()
-        else:
-            pos.append(p)
-
     n_docs, dim = int(corpus.shape[0]), int(corpus.shape[1])
+
     if eng == "faiss":
         import faiss  # noqa: PLC0415
 
         faiss.omp_set_num_threads(eff_threads)
-        mode = (pos[0] if pos else kv.get("mode", "pqfs")).lower()
+        mode = str(parsed["mode"])
+        search_params: Any = None
         if mode == "flat":
             idx = faiss.IndexFlatIP(dim)
             idx.add(corpus)
         elif mode == "hnsw":
-            idx = faiss.IndexHNSWFlat(dim, 32, faiss.METRIC_INNER_PRODUCT)
+            idx = faiss.IndexHNSWFlat(dim, int(parsed["m"]), faiss.METRIC_INNER_PRODUCT)
             idx.hnsw.efConstruction = 128
             idx.add(corpus)
-            idx.hnsw.efSearch = int(kv.get("ef", "64"))
-        else:
+            idx.hnsw.efSearch = int(parsed["ef"])
+        elif mode == "pqfs":
             m_pq = dim // 4
             base = faiss.IndexPQFastScan(dim, m_pq, 4, faiss.METRIC_INNER_PRODUCT)
             base.train(corpus[: min(n_docs, 16384)])
-            rr = int(kv.get("r", "50"))
+            rr = int(parsed["r"])
             if rr > 0:
                 idx = faiss.IndexRefineFlat(base)
                 idx.add(corpus)
@@ -4461,29 +4968,68 @@ def run_persistent_peer_abba_worker(
             else:
                 base.add(corpus)
                 idx = base
+        elif mode == "ivfpqfs":
+            m_pq = dim // 4
+            nl = int(parsed["nlist"]) if parsed["nlist"] is not None else min(128, max(16, n_docs // 128))
+            quantizer = faiss.IndexFlatIP(dim)
+            idx = faiss.IndexIVFPQFastScan(quantizer, dim, nl, m_pq, 4, faiss.METRIC_INNER_PRODUCT)
+            idx.train(corpus[: min(n_docs, 16384)])
+            idx.add(corpus)
+            idx.nprobe = min(int(parsed["nprobe"]), nl)
+        elif mode == "rabitq":
+            rabitq_cls = getattr(faiss, "IndexRaBitQFastScan", None) or getattr(faiss, "IndexRaBitQ", None)
+            if rabitq_cls is None:
+                raise ValueError("Installed faiss does not expose IndexRaBitQFastScan or IndexRaBitQ")
+            base = rabitq_cls(dim, faiss.METRIC_INNER_PRODUCT)
+            base.train(corpus[: min(n_docs, 16384)])
+            rr = int(parsed["r"])
+            if rr > 0:
+                idx = faiss.IndexRefineFlat(base)
+                idx.add(corpus)
+                idx.k_factor = float(max(1, rr)) / float(k)
+            else:
+                base.add(corpus)
+                idx = base
+                sp_cls = getattr(faiss, "RaBitQSearchParameters", None)
+                if sp_cls is not None:
+                    sp = sp_cls()
+                    if hasattr(sp, "qb"):
+                        sp.qb = int(parsed["qb"])
+                    search_params = sp
+        else:
+            raise ValueError(f"Unsupported faiss ABBA mode {mode!r}")
 
         def _run_q(qv: np.ndarray) -> np.ndarray:
-            _, ids = idx.search(qv, k)
+            if search_params is not None:
+                _, ids = idx.search(qv, k, params=search_params)
+            else:
+                _, ids = idx.search(qv, k)
             return np.asarray(ids, dtype=np.int32)
 
     elif eng == "usearch":
         from usearch.index import Index as USearchIndex  # noqa: PLC0415
 
-        dt_name = pos[0] if pos else kv.get("dtype", "f16")
-        ef = int(kv.get("ef", "64"))
+        dt_name = str(parsed["dtype"])
+        ef = int(parsed["ef"])
         keys = np.arange(n_docs, dtype=np.uint64)
-        idx = USearchIndex(ndim=dim, metric="ip", dtype=dt_name, connectivity=16, expansion_add=64)
-        idx.add(keys, corpus, threads=eff_threads)
+        if dt_name == "b1":
+            idx = USearchIndex(ndim=dim, metric="hamming", dtype="b1", connectivity=16, expansion_add=64)
+            packed_c = np.packbits((corpus > 0).astype(np.uint8), axis=1)
+            idx.add(keys, packed_c, threads=eff_threads)
+        else:
+            idx = USearchIndex(ndim=dim, metric="ip", dtype=dt_name, connectivity=16, expansion_add=64)
+            idx.add(keys, corpus, threads=eff_threads)
         idx.expansion_search = ef
 
         def _run_q(qv: np.ndarray) -> np.ndarray:
-            arr = np.asarray(idx.search(qv, k, threads=eff_threads).keys, dtype=np.int32)
+            qv_in = np.packbits((qv > 0).astype(np.uint8), axis=1) if dt_name == "b1" else qv
+            arr = np.asarray(idx.search(qv_in, k, threads=eff_threads).keys, dtype=np.int32)
             return arr[None, :] if arr.ndim == 1 else arr
 
     elif eng == "turbovec":
         import turbovec  # noqa: PLC0415
 
-        bits = int(kv.get("bits", pos[0] if pos and pos[0].isdigit() else "4"))
+        bits = int(parsed["bits"])
         idx = turbovec.TurboQuantIndex(dim=dim, bit_width=bits)
         cal_rng = np.random.default_rng(202612)
         idx.calibrate(np.ascontiguousarray(corpus[cal_rng.choice(n_docs, size=min(n_docs, 1024), replace=False)], dtype=np.float32))
@@ -4492,16 +5038,21 @@ def run_persistent_peer_abba_worker(
 
         def _run_q(qv: np.ndarray) -> np.ndarray:
             q2 = qv[None, :] if qv.ndim == 1 else qv
-            _, ids = idx.search(q2, k)
-            arr = np.asarray(ids, dtype=np.int32)
+            res = idx.search(q2, k)
+            if isinstance(res, tuple) and len(res) >= 2:
+                a0, a1 = np.asarray(res[0]), np.asarray(res[1])
+                ids_arr = a1 if np.issubdtype(a1.dtype, np.integer) else a0
+            else:
+                ids_arr = np.asarray(res)
+            arr = np.asarray(ids_arr, dtype=np.int32)
             return arr[None, :] if arr.ndim == 1 else arr
 
-    elif eng == "rabitqlib":
+    else:  # eng == "rabitqlib"
         import rabitqlib  # noqa: PLC0415
 
-        nb = int(kv.get("nbits", "4"))
-        nl = int(kv.get("nl", str(min(128, max(16, n_docs // 128)))))
-        np_v = int(kv.get("np", "16"))
+        nb = int(parsed["nbits"])
+        nl = int(parsed["nlist"]) if parsed["nlist"] is not None else min(128, max(16, n_docs // 128))
+        np_v = int(parsed["nprobe"])
         idx = rabitqlib.IvfIndex(dim, nl, nbits=nb, metric="ip", seed=42)
         idx.train(corpus[: min(n_docs, 16384)], num_threads=eff_threads)
         idx.add(corpus, num_threads=eff_threads)
@@ -4510,9 +5061,6 @@ def run_persistent_peer_abba_worker(
             ids, _ = idx.search(qv, k, nprobe=min(np_v, nl), num_threads=eff_threads)
             arr = np.asarray(ids, dtype=np.int32)
             return arr[None, :] if arr.ndim == 1 else arr
-
-    else:
-        raise ValueError(f"Unsupported peer ABBA engine {eng!r}; expected 'faiss', 'usearch', 'turbovec', or 'rabitqlib'")
 
     r10 = recall_at_k(_run_q(queries), gt_ids, k)
     sys.stdout.write(json.dumps({"event": "ready", "recall_at_10": r10}) + "\n")
@@ -4539,16 +5087,76 @@ def run_persistent_peer_abba_worker(
 # ---------------------------------------------------------------------------
 
 
+def _fmt_opt_float(val: Any, fmt: str = ".4f") -> str:
+    if val is None:
+        return "-"
+    return f"{float(val):{fmt}}"
+
+
+def _parse_abba_arm_engine_and_device(arm_name: str) -> tuple[str, str]:
+    tokens = [t.strip().lower() for t in str(arm_name).split(":") if t.strip()]
+    if tokens and tokens[0] == "peer":
+        tokens = tokens[1:]
+    if not tokens:
+        return ("", "cpu")
+    eng = tokens[0].replace("-", "_")
+    is_metal = any(tok in ("metal", "metal=1", "metal=true", "metal=yes") for tok in tokens[1:])
+    return (eng, "metal" if is_metal else "cpu")
+
+
+def _matching_abba_win(
+    abba_receipts: Sequence[Mapping[str, Any]],
+    *,
+    native_row: Mapping[str, Any],
+    peer_row: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    """Return a paired ABBA receipt only if it strictly validates `native_row` beating `peer_row` on the same slice."""
+    nat_eng = str(native_row.get("engine", "")).lower()
+    nat_dev = str(native_row.get("device", "cpu")).lower()
+    peer_eng = str(peer_row.get("engine", "")).lower()
+    peer_dev = str(peer_row.get("device", "cpu")).lower()
+
+    for rec in abba_receipts:
+        if not rec.get("defensible_win"):
+            continue
+        if float(rec.get("min_speedup_x", 0.0)) <= 1.0:
+            continue
+        if float(rec.get("a_median_qps", 0.0)) <= float(rec.get("b_median_qps", 0.0)):
+            continue
+        a_eng, a_dev = _parse_abba_arm_engine_and_device(str(rec.get("arm_a", "")))
+        b_eng, b_dev = _parse_abba_arm_engine_and_device(str(rec.get("arm_b", "")))
+        if a_eng != nat_eng or a_dev != nat_dev:
+            continue
+        if b_eng != peer_eng or b_dev != peer_dev:
+            continue
+        meta = rec.get("meta") if isinstance(rec.get("meta"), Mapping) else {}
+        if meta.get("chip") is not None and str(meta["chip"]) != str(native_row.get("chip")):
+            continue
+        if meta.get("dataset") is not None and str(meta["dataset"]) != str(native_row.get("dataset")):
+            continue
+        if meta.get("n_docs") is not None and int(meta["n_docs"]) != int(native_row.get("n_docs", 0)):
+            continue
+        if meta.get("batch_q") is not None and int(meta["batch_q"]) != int(native_row.get("batch_q", 0)):
+            continue
+        if nat_dev == "cpu" and meta.get("threads") is not None and int(meta["threads"]) != int(native_row.get("threads", 0)):
+            continue
+        return rec
+    return None
+
+
 def extract_recall_pareto(
     rows: Sequence[Mapping[str, Any]],
     *,
     targets: Sequence[float] = DEFAULT_RECALL_TARGETS,
     family: str = "dense",
     batch_q: int | None = None,
+    device: str | None = None,
+    split_by_device: bool = False,
 ) -> dict[str, dict[str, dict[str, Any] | None]]:
-    """For each engine and recall target (`0.90`, `0.95`, `0.99`), pick the fastest config clearing the target.
+    """For each engine (or `(engine, device)` when `split_by_device=True`) and recall target, pick the fastest config.
 
-    Returns ``{engine: {f"{target:.2f}": best_row_or_None}}``.
+    Returns ``{key: {f"{target:.2f}": best_row_or_None}}`` where ``key`` is ``engine`` (default) or
+    ``f"{engine}|{device}"`` when ``split_by_device=True``.
     """
     filtered = [
         dict(r)
@@ -4557,17 +5165,25 @@ def extract_recall_pareto(
         and r.get("family") == family
         and r.get("recall_at_10") is not None
         and (batch_q is None or int(r.get("batch_q", 0)) == int(batch_q))
+        and (device is None or str(r.get("device", "cpu")).lower() == str(device).lower())
     ]
-    engines = sorted({str(r["engine"]) for r in filtered})
+
+    def _row_key(r: Mapping[str, Any]) -> str:
+        eng = str(r["engine"])
+        if split_by_device:
+            return f"{eng}|{str(r.get('device', 'cpu')).lower()}"
+        return eng
+
+    keys = sorted({_row_key(r) for r in filtered})
     out: dict[str, dict[str, dict[str, Any] | None]] = {}
-    for eng in engines:
-        eng_rows = [r for r in filtered if str(r["engine"]) == eng]
-        out[eng] = {}
+    for k_id in keys:
+        eng_rows = [r for r in filtered if _row_key(r) == k_id]
+        out[k_id] = {}
         for tgt in targets:
             t_key = f"{float(tgt):.2f}"
             eligible = [r for r in eng_rows if float(r["recall_at_10"]) >= float(tgt)]
             if not eligible:
-                out[eng][t_key] = None
+                out[k_id][t_key] = None
                 continue
             # Highest QPS, tie-broken by smallest bytes_scanned_per_vec then total_bytes_per_vec
             best = max(
@@ -4578,7 +5194,7 @@ def extract_recall_pareto(
                     -float(r.get("total_bytes_per_vec", 1e12)),
                 ),
             )
-            out[eng][t_key] = best
+            out[k_id][t_key] = best
     return out
 
 
@@ -4587,89 +5203,179 @@ def build_website_verdict(
     abba_receipts: Sequence[Mapping[str, Any]] = (),
     *,
     target: float = 0.95,
+    maxsim_recall_floor: float = 0.85,
 ) -> str:
-    """Synthesize a strict, honest, one-paragraph website verdict from actual measured rows & ABBA receipts."""
-    dense_ok = [r for r in rows if r.get("status") == "ok" and r.get("family") == "dense" and r.get("recall_at_10") is not None]
+    """Synthesize a strict, honest, one-paragraph website verdict from matched-slice rows & ABBA receipts.
+
+    CPU-vs-CPU claims are strictly scoped to a single matched ``(chip, dataset, n_docs, batch_q, threads)``
+    slice. Metal GPU rows are evaluated separately and never described as "at matched thread count".
+    """
+    dense_ok = [
+        r for r in rows if r.get("status") == "ok" and r.get("family") == "dense" and r.get("recall_at_10") is not None
+    ]
     if not dense_ok:
         return (
             "No completed single-vector dense benchmark rows are present yet; do not publish speed or size "
             "claims until matched-thread vpack and peer runs finish on target hardware."
         )
 
-    # Scope verdict to the largest corpus N present so capped sub-slices (e.g. l5_max_docs) never mix with full N
-    max_n_docs = max(int(r.get("n_docs", 0)) for r in dense_ok)
-    dense_full = [r for r in dense_ok if int(r.get("n_docs", 0)) == max_n_docs]
+    native_engines = {"vpack", "compact", "ivfpq4d"}
+    peer_engine_set = {"faiss", "usearch", "turbovec", "rabitqlib", "sqlite_vec"}
 
-    # Prefer batched throughput when present, else Q=1
-    batch_qs = sorted({int(r.get("batch_q", 1)) for r in dense_full})
-    eval_bq = batch_qs[-1]
-    pareto = extract_recall_pareto(dense_full, targets=(target,), family="dense", batch_q=eval_bq)
+    # Select primary comparison slice: prefer largest n_docs, then presence of both native+peer CPU rows, then largest batch_q & threads
+    slice_map: dict[tuple[str, str, int, int, int], list[Mapping[str, Any]]] = {}
+    for r in dense_ok:
+        skey = (
+            str(r.get("chip", "unknown")),
+            str(r.get("dataset", "unknown")),
+            int(r.get("n_docs", 0)),
+            int(r.get("batch_q", 1)),
+            int(r.get("threads", 0)),
+        )
+        slice_map.setdefault(skey, []).append(r)
+
+    def _slice_rank(item: tuple[tuple[str, str, int, int, int], list[Mapping[str, Any]]]) -> tuple[int, int, int, int, int]:
+        (chip_s, ds_s, nd_s, bq_s, thr_s), srows = item
+        cpu_engs = {str(r.get("engine")) for r in srows if str(r.get("device", "cpu")).lower() == "cpu"}
+        has_both_cpu = int(bool(cpu_engs & native_engines) and bool(cpu_engs & peer_engine_set))
+        has_nat_cpu = int(bool(cpu_engs & native_engines))
+        return (nd_s, has_both_cpu, has_nat_cpu, bq_s, thr_s)
+
+    (eval_chip, eval_ds, eval_nd, eval_bq, eval_thr), slice_rows = max(slice_map.items(), key=_slice_rank)
     t_key = f"{target:.2f}"
 
-    vpack_best = pareto.get("vpack", {}).get(t_key)
-    compact_best = pareto.get("compact", {}).get(t_key)
-    ivf_best = pareto.get("ivfpq4d", {}).get(t_key)
-    native_cands = [x for x in (vpack_best, compact_best, ivf_best) if x is not None]
-    best_native = max(native_cands, key=lambda r: float(r["qps"])) if native_cands else None
+    pareto_cpu = extract_recall_pareto(slice_rows, targets=(target,), family="dense", batch_q=eval_bq, device="cpu")
+    native_cpu_cands = [
+        pareto_cpu[e][t_key] for e in ("vpack", "compact", "ivfpq4d") if e in pareto_cpu and pareto_cpu[e].get(t_key) is not None
+    ]
+    best_native_cpu = max(native_cpu_cands, key=lambda r: float(r["qps"])) if native_cpu_cands else None
 
-    peer_engines = [e for e in ("faiss", "usearch", "turbovec", "rabitqlib", "sqlite_vec") if e in pareto]
-    peer_bests = [(e, pareto[e][t_key]) for e in peer_engines if pareto[e].get(t_key) is not None]
-    best_peer = max(peer_bests, key=lambda pair: float(pair[1]["qps"])) if peer_bests else None
+    peer_cpu_engines = [e for e in ("faiss", "usearch", "turbovec", "rabitqlib", "sqlite_vec") if e in pareto_cpu]
+    peer_cpu_bests = [(e, pareto_cpu[e][t_key]) for e in peer_cpu_engines if pareto_cpu[e].get(t_key) is not None]
+    best_peer_cpu = max(peer_cpu_bests, key=lambda pair: float(pair[1]["qps"])) if peer_cpu_bests else None
 
-    abba_wins = [a for a in abba_receipts if a.get("defensible_win")]
-    chips = sorted({str(r.get("chip", "unknown")) for r in dense_ok})
-    chip_str = ", ".join(chips)
+    # Metal GPU rows on the same (chip, dataset, n_docs, batch_q) evaluated strictly separately from CPU threads
+    metal_slice_rows = [
+        r
+        for r in dense_ok
+        if str(r.get("device", "cpu")).lower() == "metal"
+        and str(r.get("chip", "unknown")) == eval_chip
+        and str(r.get("dataset", "unknown")) == eval_ds
+        and int(r.get("n_docs", 0)) == eval_nd
+        and int(r.get("batch_q", 1)) == eval_bq
+    ]
+    pareto_metal = extract_recall_pareto(metal_slice_rows, targets=(target,), family="dense", batch_q=eval_bq, device="metal")
+    native_metal_cands = [
+        pareto_metal[e][t_key] for e in ("vpack", "compact", "ivfpq4d") if e in pareto_metal and pareto_metal[e].get(t_key) is not None
+    ]
+    best_native_metal = max(native_metal_cands, key=lambda r: float(r["qps"])) if native_metal_cands else None
 
     parts: list[str] = []
-    if best_native is not None:
+    slice_desc = f"{eval_chip} ({eval_ds}, N={eval_nd:,}, batch Q={eval_bq}, threads={eval_thr}, recall@10 >= {target:.2f})"
+    if best_native_cpu is not None:
         parts.append(
-            f"On {chip_str} (batch Q={eval_bq}, recall@10 >= {target:.2f}), the fastest fast-silicon native "
-            f"configuration is `{best_native['engine']}:{best_native['config']}` at "
-            f"{best_native['qps']:,.0f} QPS ({best_native['bytes_scanned_per_vec']:.0f} B/vec scanned, "
-            f"{best_native['total_bytes_per_vec']:.0f} B/vec total)."
+            f"On {slice_desc}, the fastest fast-silicon CPU configuration is "
+            f"`{best_native_cpu['engine']}:{best_native_cpu['config']}` at "
+            f"{best_native_cpu['qps']:,.0f} QPS ({best_native_cpu['bytes_scanned_per_vec']:.0f} B/vec scanned, "
+            f"{best_native_cpu['total_bytes_per_vec']:.0f} B/vec total)."
+        )
+    elif best_native_metal is not None:
+        parts.append(
+            f"On {eval_chip} ({eval_ds}, N={eval_nd:,}, batch Q={eval_bq}, recall@10 >= {target:.2f}), "
+            f"no CPU fast-silicon configuration cleared the target; on Metal GPU (non-CPU accelerator), "
+            f"`{best_native_metal['engine']}:{best_native_metal['config']}` reaches "
+            f"{best_native_metal['qps']:,.0f} QPS ({best_native_metal['bytes_scanned_per_vec']:.0f} B/vec scanned, "
+            f"{best_native_metal['total_bytes_per_vec']:.0f} B/vec total)."
         )
     else:
         parts.append(
-            f"On {chip_str} (batch Q={eval_bq}), no fast-silicon native configuration cleared recall@10 >= {target:.2f} in this dataset."
+            f"On {slice_desc}, no fast-silicon native configuration cleared recall@10 >= {target:.2f} in this dataset."
         )
 
-    if best_peer is not None and best_native is not None:
-        p_eng, p_row = best_peer
-        if float(best_native["qps"]) > float(p_row["qps"]) and abba_wins:
-            parts.append(
-                f"Backed by paired ABBA validation, fast-silicon exceeds `{p_eng}:{p_row['config']}` "
-                f"({p_row['qps']:,.0f} QPS, {p_row['bytes_scanned_per_vec']:.0f} B/vec scanned) at matched thread count."
-            )
-        elif float(best_native["qps"]) > float(p_row["qps"]):
-            parts.append(
-                f"Although single-run QPS exceeds `{p_eng}:{p_row['config']}` ({p_row['qps']:,.0f} QPS), "
-                "run a >=3-rep paired ABBA before publishing any speed superiority claim."
-            )
+    if best_peer_cpu is not None and best_native_cpu is not None:
+        p_eng, p_row = best_peer_cpu
+        if float(best_native_cpu["qps"]) > float(p_row["qps"]):
+            matched_abba = _matching_abba_win(abba_receipts, native_row=best_native_cpu, peer_row=p_row)
+            if matched_abba is not None:
+                parts.append(
+                    f"Backed by paired ABBA validation ({matched_abba['median_speedup_x']:.2f}x median, "
+                    f"min {matched_abba['min_speedup_x']:.2f}x), CPU fast-silicon exceeds `{p_eng}:{p_row['config']}` "
+                    f"({p_row['qps']:,.0f} QPS, {p_row['bytes_scanned_per_vec']:.0f} B/vec scanned) at matched thread count (threads={eval_thr})."
+                )
+            else:
+                parts.append(
+                    f"Although single-run CPU QPS exceeds `{p_eng}:{p_row['config']}` ({p_row['qps']:,.0f} QPS), "
+                    "run a >=3-rep matched paired ABBA before publishing any speed superiority claim."
+                )
         else:
             parts.append(
-                f"Against tuned peers, `{p_eng}:{p_row['config']}` leads on raw single-vector QPS at "
-                f"{p_row['qps']:,.0f} QPS ({p_row['bytes_scanned_per_vec']:.0f} B/vec scanned), so do not "
-                "claim vpack is faster than FAISS/USearch on single-vector QPS; instead, defensible claims "
+                f"Against tuned CPU peers at matched thread count (threads={eval_thr}), `{p_eng}:{p_row['config']}` leads "
+                f"on raw single-vector QPS at {p_row['qps']:,.0f} QPS ({p_row['bytes_scanned_per_vec']:.0f} B/vec scanned), "
+                "so do not claim CPU vpack is faster than FAISS/USearch on single-vector QPS; instead, defensible claims "
                 "focus on zero-dependency single-file `.vpack` compactness, multi-vector MaxSim acceleration, "
                 "and recall-per-candidate efficiency."
             )
-    elif not peer_engines:
+    elif not peer_cpu_engines:
         parts.append(
-            "No peer engine rows were included in this report; keep website claims scoped to internal exact "
-            "baselines and memory compression ratios until peer JSONL rows and paired ABBA receipts are merged."
+            "No CPU peer engine rows were included in this matched slice; keep website claims scoped to internal exact "
+            "baselines and memory compression ratios until matched peer JSONL rows and paired ABBA receipts are merged."
         )
 
-    maxsim_ok = [r for r in rows if r.get("status") == "ok" and r.get("family") == "maxsim"]
+    # Separate Metal GPU vs CPU peer reporting (never conflate with matched-thread CPU claims!)
+    if best_native_metal is not None and best_peer_cpu is not None:
+        p_eng, p_row = best_peer_cpu
+        if float(best_native_metal["qps"]) > float(p_row["qps"]):
+            matched_metal_abba = _matching_abba_win(abba_receipts, native_row=best_native_metal, peer_row=p_row)
+            if matched_metal_abba is not None:
+                parts.append(
+                    f"Separately on Metal GPU (non-CPU accelerator), backed by paired ABBA validation "
+                    f"({matched_metal_abba['median_speedup_x']:.2f}x median), `{best_native_metal['engine']}:{best_native_metal['config']}` "
+                    f"({best_native_metal['qps']:,.0f} QPS) exceeds CPU `{p_eng}:{p_row['config']}` ({p_row['qps']:,.0f} QPS)."
+                )
+            else:
+                parts.append(
+                    f"Separately on Metal GPU (non-CPU accelerator), single-run `{best_native_metal['engine']}:{best_native_metal['config']}` "
+                    f"({best_native_metal['qps']:,.0f} QPS) exceeds CPU `{p_eng}:{p_row['config']}` ({p_row['qps']:,.0f} QPS), "
+                    "but run a >=3-rep matched paired ABBA before publishing any speed superiority claim."
+                )
+        else:
+            parts.append(
+                f"Separately on Metal GPU (non-CPU accelerator), `{best_native_metal['engine']}:{best_native_metal['config']}` "
+                f"reaches {best_native_metal['qps']:,.0f} QPS vs CPU `{p_eng}:{p_row['config']}` ({p_row['qps']:,.0f} QPS)."
+            )
+
+    # Multi-vector MaxSim verdict strictly gated on recall floor and matched (chip, dataset, n_docs)
+    maxsim_ok = [
+        r for r in rows if r.get("status") == "ok" and r.get("family") == "maxsim" and r.get("recall_at_10") is not None
+    ]
     if maxsim_ok:
-        ms_exact = [r for r in maxsim_ok if r.get("engine") == "numpy_exact"]
-        ms_fast = [r for r in maxsim_ok if r.get("engine") != "numpy_exact"]
-        if ms_exact and ms_fast:
-            best_ms = max(ms_fast, key=lambda r: float(r.get("qps", 0.0)))
-            base_qps = max(float(ms_exact[0].get("qps", 0.0)), 1e-9)
+        ms_exact_all = [r for r in maxsim_ok if r.get("engine") == "numpy_exact"]
+        ms_fast_all = [
+            r
+            for r in maxsim_ok
+            if r.get("engine") != "numpy_exact" and float(r["recall_at_10"]) >= float(maxsim_recall_floor)
+        ]
+        # Prefer same (chip, dataset) as primary slice; match exact baseline on (chip, dataset, n_docs)
+        exact_by_slice = {
+            (str(r.get("chip", "unknown")), str(r.get("dataset", "unknown")), int(r.get("n_docs", 0))): r
+            for r in ms_exact_all
+        }
+        ms_pairs: list[tuple[int, float, Mapping[str, Any], Mapping[str, Any]]] = []
+        for fr in ms_fast_all:
+            mk = (str(fr.get("chip", "unknown")), str(fr.get("dataset", "unknown")), int(fr.get("n_docs", 0)))
+            ex = exact_by_slice.get(mk)
+            if ex is not None:
+                same_primary = int(mk[0] == eval_chip and mk[1] == eval_ds)
+                ms_pairs.append((same_primary, float(fr.get("qps", 0.0)), fr, ex))
+        if ms_pairs:
+            _, _, best_ms, ex_ms = max(ms_pairs, key=lambda x: (x[0], x[1]))
+            base_qps = max(float(ex_ms.get("qps", 0.0)), 1e-9)
             ms_sp = float(best_ms.get("qps", 0.0)) / base_qps
             parts.append(
-                f"For multi-vector MaxSim, `{best_ms['engine']}:{best_ms['config']}` reaches "
-                f"{best_ms['qps']:,.1f} QPS ({ms_sp:.1f}x exact NumPy MaxSim, recall@10={best_ms['recall_at_10']:.4f})."
+                f"For multi-vector MaxSim (recall@10 >= {maxsim_recall_floor:.2f}), "
+                f"`{best_ms['engine']}:{best_ms['config']}` reaches "
+                f"{best_ms['qps']:,.1f} QPS ({ms_sp:.1f}x exact NumPy MaxSim, "
+                f"recall@10={_fmt_opt_float(best_ms.get('recall_at_10'))})."
             )
 
     return sanitize_receipt_text(" ".join(parts))
@@ -4705,7 +5411,7 @@ def generate_report(
     md.append(verdict)
     md.append("")
 
-    # Per-chip, per-dataset, per-n_docs, per-batch_q recall-target Pareto tables (strict apples-to-apples N!)
+    # Per-chip, per-dataset, per-n_docs, per-batch_q, per-threads recall-target Pareto tables (strict apples-to-apples N & separate CPU vs Metal!)
     pareto_summary: dict[str, Any] = {}
     group_keys = sorted(
         {
@@ -4731,63 +5437,74 @@ def generate_report(
             and int(r.get("batch_q", 1)) == bq
             and int(r.get("threads", 0)) == thr
         ]
-        pareto = extract_recall_pareto(grp_rows, targets=targets, family="dense", batch_q=bq)
+        pareto = extract_recall_pareto(grp_rows, targets=targets, family="dense", batch_q=bq, split_by_device=True)
         g_label = f"{chip} | {ds} | N={nd:,} | Q={bq} | threads={thr}"
         pareto_summary[g_label] = pareto
         md.append(f"## Recall-Target Pareto — {g_label}")
         md.append("")
         md.append(
-            "| Engine | Target R@10 | Fastest Config | QPS | p50 (ms) | p99 (ms) | R@10 | nDCG@10 | Scan B/vec | Total B/vec | Build (s) |"
+            "| Engine | Device | Target R@10 | Fastest Config | QPS | p50 (ms) | p99 (ms) | R@10 | nDCG@10 | Scan B/vec | Total B/vec | Build (s) |"
         )
-        md.append("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        md.append("| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for tgt in targets:
             t_key = f"{float(tgt):.2f}"
-            # Sort engines by QPS descending for this recall target
             eng_entries: list[tuple[str, dict[str, Any] | None]] = [
-                (eng, pareto[eng].get(t_key)) for eng in pareto
+                (eng_dev, pareto[eng_dev].get(t_key)) for eng_dev in pareto
             ]
             eng_entries.sort(key=lambda pair: -(float(pair[1]["qps"]) if pair[1] is not None else -1.0))
-            for eng, best in eng_entries:
+            for eng_dev, best in eng_entries:
+                eng_name, dev_name = eng_dev.split("|", 1) if "|" in eng_dev else (eng_dev, "cpu")
                 if best is None:
-                    md.append(f"| `{eng}` | {t_key} | _not reached_ | - | - | - | - | - | - | - | - |")
+                    md.append(f"| `{eng_name}` | `{dev_name}` | {t_key} | _not reached_ | - | - | - | - | - | - | - | - |")
                 else:
-                    ndcg_s = "-" if best.get("ndcg_at_10") is None else f"{float(best['ndcg_at_10']):.4f}"
                     md.append(
-                        f"| `{eng}` | {t_key} | `{best['config']}` | {best['qps']:,.1f} | "
-                        f"{best['p50_ms']:.4f} | {best['p99_ms']:.4f} | {best['recall_at_10']:.4f} | "
-                        f"{ndcg_s} | {best['bytes_scanned_per_vec']:.1f} | "
+                        f"| `{eng_name}` | `{dev_name}` | {t_key} | `{best['config']}` | {best['qps']:,.1f} | "
+                        f"{best['p50_ms']:.4f} | {best['p99_ms']:.4f} | {_fmt_opt_float(best.get('recall_at_10'))} | "
+                        f"{_fmt_opt_float(best.get('ndcg_at_10'))} | {best['bytes_scanned_per_vec']:.1f} | "
                         f"{best['total_bytes_per_vec']:.1f} | {best['build_s']:.2f} |"
                     )
         md.append("")
 
-    # Metal vs NEON table (if both devices appear)
+    # Metal vs NEON table (matched on chip, dataset, n_docs, branch, batch_q, codec, query_bits, rerank_top_r, and L5 variants)
     metal_rows = [r for r in ok_rows if r.get("device") == "metal"]
     cpu_vpack_rows = [r for r in ok_rows if r.get("device") == "cpu" and r.get("engine") == "vpack"]
     if metal_rows and cpu_vpack_rows:
         md.append("## Metal vs CPU (NEON) Comparison")
         md.append("")
-        md.append("| Chip | Codec | Batch Q | Metal QPS | CPU QPS | Metal/CPU | Metal R@10 | CPU R@10 |")
-        md.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        md.append("| Chip | Dataset | N | Branch | Codec | Batch Q | Metal QPS | CPU QPS | Metal/CPU | Metal R@10 | CPU R@10 |")
+        md.append("| --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
         for mr in metal_rows:
-            codec = mr.get("params", {}).get("codec", "")
-            rr = mr.get("params", {}).get("rerank_top_r")
-            qb = mr.get("params", {}).get("query_bits")
+            mp = mr.get("params") or {}
+            codec = mp.get("codec", "")
+            rr = mp.get("rerank_top_r")
+            qb = mp.get("query_bits")
+            l5_enc = mp.get("l5_encoder")
+            l5_cm = mp.get("l5_compand_mode")
+            l5_am = mp.get("l5_alpha_mode")
             matches = [
                 cr
                 for cr in cpu_vpack_rows
                 if cr.get("chip") == mr.get("chip")
-                and cr.get("batch_q") == mr.get("batch_q")
-                and cr.get("params", {}).get("codec") == codec
-                and cr.get("params", {}).get("rerank_top_r") == rr
-                and cr.get("params", {}).get("query_bits") == qb
+                and cr.get("dataset") == mr.get("dataset")
+                and int(cr.get("n_docs", 0)) == int(mr.get("n_docs", 0))
+                and cr.get("branch") == mr.get("branch")
+                and int(cr.get("batch_q", 0)) == int(mr.get("batch_q", 0))
+                and (cr.get("params") or {}).get("codec") == codec
+                and (cr.get("params") or {}).get("rerank_top_r") == rr
+                and (cr.get("params") or {}).get("query_bits") == qb
+                and (cr.get("params") or {}).get("l5_encoder") == l5_enc
+                and (cr.get("params") or {}).get("l5_compand_mode") == l5_cm
+                and (cr.get("params") or {}).get("l5_alpha_mode") == l5_am
             ]
             if matches:
                 cr = max(matches, key=lambda x: float(x.get("qps", 0.0)))
                 ratio = (float(mr["qps"]) / float(cr["qps"])) if float(cr["qps"]) > 0 else 0.0
+                l5_suffix = f"/{l5_enc}/{l5_cm}/{l5_am}" if codec == "l5_r4" and l5_enc else ""
                 md.append(
-                    f"| {mr['chip']} | `{codec}` (q{qb}/R={rr}) | {mr['batch_q']} | "
+                    f"| {mr['chip']} | {mr.get('dataset', '-')} | {int(mr.get('n_docs', 0)):,} | "
+                    f"`{mr.get('branch', '-')}` | `{codec}{l5_suffix}` (q{qb}/R={rr}) | {mr['batch_q']} | "
                     f"{mr['qps']:,.1f} | {cr['qps']:,.1f} | {ratio:.2f}x | "
-                    f"{mr['recall_at_10']:.4f} | {cr['recall_at_10']:.4f} |"
+                    f"{_fmt_opt_float(mr.get('recall_at_10'))} | {_fmt_opt_float(cr.get('recall_at_10'))} |"
                 )
         md.append("")
 
@@ -4801,7 +5518,7 @@ def generate_report(
         for r in sorted(maxsim_rows, key=lambda x: -float(x.get("qps", 0.0))):
             md.append(
                 f"| {r['chip']} | `{r['engine']}` | `{r['config']}` | {r['threads']} | "
-                f"{r['qps']:,.1f} | {r['p50_ms']:.4f} | {r['recall_at_10']:.4f} | "
+                f"{r['qps']:,.1f} | {r['p50_ms']:.4f} | {_fmt_opt_float(r.get('recall_at_10'))} | "
                 f"{r['bytes_scanned_per_vec']:.1f} | {r['total_bytes_per_vec']:.1f} | {r['build_s']:.2f} |"
             )
         md.append("")
@@ -4814,27 +5531,44 @@ def generate_report(
         md.append("| Chip | Engine | Config | Batch Q | QPS | p50 (ms) | R@10 | Leaked |")
         md.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |")
         for r in filt_rows:
-            leaked = r.get("params", {}).get("leaked_disallowed", "-")
+            leaked = (r.get("params") or {}).get("leaked_disallowed", "-")
             md.append(
                 f"| {r['chip']} | `{r['engine']}` | `{r['config']}` | {r['batch_q']} | "
-                f"{r['qps']:,.1f} | {r['p50_ms']:.4f} | {r['recall_at_10']:.4f} | {leaked} |"
+                f"{r['qps']:,.1f} | {r['p50_ms']:.4f} | {_fmt_opt_float(r.get('recall_at_10'))} | {leaked} |"
             )
         md.append("")
 
-    # Branch delta (when multiple branches are merged, e.g. main vs dp/integration)
+    # Branch delta (when multiple branches are merged, keyed on full slice tuple to prevent cross-chip/dataset/device collisions)
     if len(branches) >= 2:
         b0, b1 = branches[0], branches[1]
         md.append(f"## Branch Delta (`{b0}` vs `{b1}`)")
         md.append("")
-        md.append(f"| Engine | Config | Batch Q | `{b0}` QPS | `{b1}` QPS | Delta |")
-        md.append("| --- | --- | ---: | ---: | ---: | ---: |")
-        idx0 = {(r["engine"], r["config"], r["batch_q"]): r for r in ok_rows if r.get("branch") == b0}
-        idx1 = {(r["engine"], r["config"], r["batch_q"]): r for r in ok_rows if r.get("branch") == b1}
+        md.append(
+            f"| Chip | Dataset | N | Family | Device | Thr | Engine | Config | Batch Q | `{b0}` QPS | `{b1}` QPS | Delta |"
+        )
+        md.append("| --- | --- | ---: | --- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: |")
+
+        def _delta_key(r: Mapping[str, Any]) -> tuple[str, str, int, str, str, int, str, str, int]:
+            return (
+                str(r.get("chip", "unknown")),
+                str(r.get("dataset", "unknown")),
+                int(r.get("n_docs", 0)),
+                str(r.get("family", "dense")),
+                str(r.get("device", "cpu")),
+                int(r.get("threads", 0)),
+                str(r["engine"]),
+                str(r["config"]),
+                int(r["batch_q"]),
+            )
+
+        idx0 = {_delta_key(r): r for r in ok_rows if r.get("branch") == b0}
+        idx1 = {_delta_key(r): r for r in ok_rows if r.get("branch") == b1}
         for key in sorted(set(idx0) & set(idx1)):
             r0, r1 = idx0[key], idx1[key]
             delta = (float(r1["qps"]) / float(r0["qps"])) if float(r0["qps"]) > 0 else 0.0
             md.append(
-                f"| `{key[0]}` | `{key[1]}` | {key[2]} | {r0['qps']:,.1f} | {r1['qps']:,.1f} | {delta:.2f}x |"
+                f"| {key[0]} | {key[1]} | {key[2]:,} | `{key[3]}` | `{key[4]}` | {key[5]} | "
+                f"`{key[6]}` | `{key[7]}` | {key[8]} | {r0['qps']:,.1f} | {r1['qps']:,.1f} | {delta:.2f}x |"
             )
         md.append("")
 
