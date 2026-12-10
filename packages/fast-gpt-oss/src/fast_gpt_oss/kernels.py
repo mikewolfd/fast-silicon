@@ -36,6 +36,11 @@ inline float e8m0_to_float(uchar s) {
   // Exact IEEE-754 float32 for OCP MXFP4 E8M0 scale 2^(int(s) - 127) across s in [0..254].
   return (s == 0u) ? as_type<float>(0x00400000u) : as_type<float>(uint(s) << 23);
 }
+
+template <typename T> inline const device uint* _goss_as_u32(const device T* p) { return (const device uint*)p; }
+template <typename T> inline const constant uint* _goss_as_u32(const constant T* p) { return (const constant uint*)p; }
+template <typename T> inline const device uint4* _goss_as_u32x4(const device T* p) { return (const device uint4*)p; }
+template <typename T> inline const constant uint4* _goss_as_u32x4(const constant T* p) { return (const constant uint4*)p; }
 """
 
 
@@ -110,10 +115,153 @@ def render_kernel_sources(
     N_EXP = spec.num_local_experts
     HOT_THRESH = spec.moe_hot_threshold
     TG_HALF_ELEMS = max(3840, HOT_THRESH * 480)
+    COLD_REG_ROWS = min(4, HOT_THRESH)
+    GU_S_TG_ELEMS = max(64, 4 * 2 * 2 * HOT_THRESH)
+    DN_S_TG_ELEMS = max(64, 4 * 4 * HOT_THRESH)
     LIMIT = f"{float(spec.swiglu_limit):.6f}f"
     ALPHA = f"{float(spec.swiglu_alpha):.6f}f"
     HOT_X_GU = D_FF // 32
     HOT_X_DN = H // 64
+
+    def _nested_r_guard(n_rows: int, body_fn: Any, indent: str) -> str:
+        """Emit uniform nested `if (r < m_cnt)` chain over compile-time `r` (0 B spill, early exit)."""
+        out_lines: list[str] = []
+        for r in range(n_rows):
+            pad = indent + "  " * r
+            out_lines.append(f"{pad}if ({r}u < m_cnt) {{")
+            for ln in body_fn(r).splitlines():
+                out_lines.append(f"{pad}  {ln}")
+        for r in range(n_rows - 1, -1, -1):
+            pad = indent + "  " * r
+            out_lines.append(f"{pad}}}")
+        return "\n".join(out_lines)
+
+    gu_reg_decls = "\n".join(
+        f"    float ag_{c}_{r} = 0.0f, au_{c}_{r} = 0.0f;"
+        for c in range(2)
+        for r in range(COLD_REG_ROWS)
+    )
+    gu_cold_cols: list[str] = []
+    for c in range(2):
+        r_reg = _nested_r_guard(
+            COLD_REG_ROWS,
+            lambda r, c=c: (
+                f"const threadgroup half4* xp = (const threadgroup half4*)(Xs + {r}u * 480u + k_loc);\n"
+                f"float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);\n"
+                f"ag_{c}_{r} += (dot(x0, float4(wg_h0)) + dot(x1, float4(wg_h1)) + dot(x2, float4(wg_h2)) + dot(x3, float4(wg_h3))) * fg;\n"
+                f"au_{c}_{r} += (dot(x0, float4(wu_h0)) + dot(x1, float4(wu_h1)) + dot(x2, float4(wu_h2)) + dot(x3, float4(wu_h3))) * fu;"
+            ),
+            "            ",
+        )
+        gu_cold_cols.append(
+            f"""        {{
+          uint col = col0 + {c}u;
+          if (col < {D_FF}u) {{
+            size_t gwi = ((size_t)e * {D_FF_2}u + col) * {NG_H}u + g;
+            size_t uwi = gwi + (size_t){D_FF}u * {NG_H}u;
+            uint4 wg4 = Wgu4[gwi];
+            uint4 wu4 = Wgu4[uwi];
+            uint2 wg2 = (h_loc == 0u) ? uint2(wg4.x, wg4.y) : uint2(wg4.z, wg4.w);
+            uint2 wu2 = (h_loc == 0u) ? uint2(wu4.x, wu4.y) : uint2(wu4.z, wu4.w);
+            float fg = e8m0_to_float(Sgu[gwi]);
+            float fu = e8m0_to_float(Sgu[uwi]);
+            half4 wg_h0 = unpack4_e2m1(wg2.x & 0xFFFFu);
+            half4 wg_h1 = unpack4_e2m1(wg2.x >> 16);
+            half4 wg_h2 = unpack4_e2m1(wg2.y & 0xFFFFu);
+            half4 wg_h3 = unpack4_e2m1(wg2.y >> 16);
+            half4 wu_h0 = unpack4_e2m1(wu2.x & 0xFFFFu);
+            half4 wu_h1 = unpack4_e2m1(wu2.x >> 16);
+            half4 wu_h2 = unpack4_e2m1(wu2.y & 0xFFFFu);
+            half4 wu_h3 = unpack4_e2m1(wu2.y >> 16);
+{r_reg}
+          }}
+        }}"""
+        )
+    gu_cold_body = "\n".join(gu_cold_cols)
+    gu_cold_epis: list[str] = []
+    for c in range(2):
+        r_epi = _nested_r_guard(
+            COLD_REG_ROWS,
+            lambda r, c=c: (
+                f"float gs = simd_sum(ag_{c}_{r});\n"
+                f"float us = simd_sum(au_{c}_{r});\n"
+                f"if (lane == 0u) {{\n"
+                f"  float gv = min(gs + bgv, {LIMIT});\n"
+                f"  float uv = clamp(us + buv, -{LIMIT}, {LIMIT});\n"
+                f"  MidOut[(size_t)(m_start + {r}u) * {D_FF}u + col] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));\n"
+                f"}}"
+            ),
+            "        ",
+        )
+        gu_cold_epis.append(
+            f"""    {{
+      uint col = col0 + {c}u;
+      if (col < {D_FF}u) {{
+        float bgv = (lane == 0u) ? float(Bgu[(size_t)e * {D_FF_2}u + col]) : 0.0f;
+        float buv = (lane == 0u) ? float(Bgu[(size_t)e * {D_FF_2}u + {D_FF}u + col]) : 0.0f;
+{r_epi}
+      }}
+    }}"""
+        )
+    gu_cold_epilogue = "\n".join(gu_cold_epis)
+
+    dn_reg_decls = "\n".join(
+        f"    float acc_{c}_{r} = 0.0f;"
+        for c in range(4)
+        for r in range(COLD_REG_ROWS)
+    )
+    dn_cold_cols: list[str] = []
+    for c in range(4):
+        r_reg = _nested_r_guard(
+            COLD_REG_ROWS,
+            lambda r, c=c: (
+                f"const threadgroup half4* xp = (const threadgroup half4*)(Xs + {r}u * 480u + k_loc);\n"
+                f"float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);\n"
+                f"acc_{c}_{r} += (dot(x0, wdf0) + dot(x1, wdf1) + dot(x2, wdf2) + dot(x3, wdf3)) * fd;"
+            ),
+            "            ",
+        )
+        dn_cold_cols.append(
+            f"""        {{
+          uint col = col0 + {c}u;
+          if (col < {H}u) {{
+            size_t wi = ((size_t)e * {H}u + col) * {NG_D}u + g;
+            uint4 wd4 = Wd4[wi];
+            uint2 wd2 = (h_loc == 0u) ? uint2(wd4.x, wd4.y) : uint2(wd4.z, wd4.w);
+            float fd = e8m0_to_float(Sd[wi]);
+            float4 wdf0 = float4(unpack4_e2m1(wd2.x & 0xFFFFu));
+            float4 wdf1 = float4(unpack4_e2m1(wd2.x >> 16));
+            float4 wdf2 = float4(unpack4_e2m1(wd2.y & 0xFFFFu));
+            float4 wdf3 = float4(unpack4_e2m1(wd2.y >> 16));
+{r_reg}
+          }}
+        }}"""
+        )
+    dn_cold_body = "\n".join(dn_cold_cols)
+    dn_cold_epis: list[str] = []
+    for c in range(4):
+        r_epi = _nested_r_guard(
+            COLD_REG_ROWS,
+            lambda r, c=c: (
+                f"float ds = simd_sum(acc_{c}_{r});\n"
+                f"if (lane == 0u) {{\n"
+                f"  float val = (ds + bdv) * float(RWeights[m_start + {r}u]);\n"
+                f"  uint slot = SlotIdx[m_start + {r}u];\n"
+                f"  YSlots[(size_t)slot * {H}u + col] = val;\n"
+                f"}}"
+            ),
+            "        ",
+        )
+        dn_cold_epis.append(
+            f"""    {{
+      uint col = col0 + {c}u;
+      if (col < {H}u) {{
+        float bdv = (lane == 0u) ? float(Bd[(size_t)e * {H}u + col]) : 0.0f;
+{r_epi}
+      }}
+    }}"""
+        )
+    dn_cold_epilogue = "\n".join(dn_cold_epis)
 
     hdr = build_metal_header()
 
@@ -889,8 +1037,7 @@ const uint sg_id  = simdgroup_index_in_threadgroup;
 const uint lane   = thread_index_in_simdgroup;
 
 threadgroup half TG[{TG_HALF_ELEMS}];
-threadgroup float fg_tg[32];
-threadgroup float fu_tg[32];
+threadgroup float S_tg[{GU_S_TG_ELEMS}];
 
 if (ty < nh) {{
   if (threadgroup_position_in_grid.x >= {HOT_X_GU}u) return;
@@ -900,27 +1047,28 @@ if (ty < nh) {{
   const uint m_cnt   = HotMeta[ti + 2u];
   const uint col0    = threadgroup_position_in_grid.x * 32u;
 
-  constexpr auto descM = mpp::tensor_ops::matmul2d_descriptor(
-      32, 32, 32, false, true, false,
-      mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
-  mpp::tensor_ops::matmul2d<descM, metal::execution_simdgroups<4>> mm;
-
   threadgroup half* Xs = TG;
   threadgroup half* Gs = TG + 1024u;
   threadgroup half* Us = TG + 2048u;
+  threadgroup float* fg_tg = S_tg;
+  threadgroup float* fu_tg = S_tg + 32u;
 
-  auto tX = metal::tensor<threadgroup half, metal::extents<int32_t, 32, 32>, metal::tensor_inline>(Xs, metal::extents<int32_t, 32, 32>());
-  auto tG = metal::tensor<threadgroup half, metal::extents<int32_t, 32, 32>, metal::tensor_inline>(Gs, metal::extents<int32_t, 32, 32>());
-  auto tU = metal::tensor<threadgroup half, metal::extents<int32_t, 32, 32>, metal::tensor_inline>(Us, metal::extents<int32_t, 32, 32>());
+  const uint sg_r = (sg_id >> 1) * 16u;
+  const uint sg_c = (sg_id & 1u) * 16u;
+  const uint qid  = lane >> 2;
+  const uint my_row = (qid & 4u) + ((lane >> 1) & 3u);
+  const uint my_col = ((qid & 2u) << 1) + ((lane & 1u) << 1);
 
-  auto cG = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tG), float>();
-  auto cU = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tU), float>();
-  auto bG = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tG), float>();
-  auto bU = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tU), float>();
-  #pragma unroll
-  for (uint16_t i = 0; i < cG.get_capacity(); ++i) {{ cG[i] = 0.0f; cU[i] = 0.0f; }}
+  simdgroup_float8x8 cg00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 cg01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 cg10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 cg11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 cu00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 cu01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 cu10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 cu11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-  const device uint* Wguu = (const device uint*)Wgu;
+  auto Wguu = _goss_as_u32(Wgu);
 
   for (uint g = 0u; g < {NG_H}u; ++g) {{
     {{
@@ -928,7 +1076,7 @@ if (ty < nh) {{
       uint c = (tid_tg & 3u) << 3;
       if (r < m_cnt) {{
         uint tok = TokIdx[m_start + r];
-        *(threadgroup uint4*)(Xs + r * 32u + c) = *(const device uint4*)(X + (size_t)tok * {H}u + (g << 5) + c);
+        *(threadgroup uint4*)(Xs + r * 32u + c) = *_goss_as_u32x4(X + (size_t)tok * {H}u + (g << 5) + c);
       }} else {{
         *(threadgroup uint4*)(Xs + r * 32u + c) = uint4(0u);
       }}
@@ -952,31 +1100,120 @@ if (ty < nh) {{
       *(threadgroup half4*)(Us + row_loc * 32u + w_idx * 8u + 4u) = unpack4_e2m1(vu >> 16);
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    mm.run(tX, tG, bG);
-    mm.run(tX, tU, bU);
-    #pragma unroll
-    for (uint16_t i = 0; i < cG.get_capacity(); ++i) {{
-      if (cG.is_valid_element(i)) {{
-        uint c = uint(cG.get_multidimensional_index(i)[0]);
-        cG[i] += bG[i] * fg_tg[c];
-        cU[i] += bU[i] * fu_tg[c];
+    {{
+      simdgroup_float8x8 b00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 b01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 b10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 b11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      #pragma unroll
+      for (uint k = 0u; k < 32u; k += 8u) {{
+        simdgroup_half8x8 x0, x1, w0, w1;
+        simdgroup_load(x0, Xs + sg_r * 32u + k, 32u);
+        simdgroup_load(x1, Xs + (sg_r + 8u) * 32u + k, 32u);
+        simdgroup_load(w0, Gs + (sg_c + 0u) * 32u + k, 32u, ulong2(0, 0), true);
+        simdgroup_load(w1, Gs + (sg_c + 8u) * 32u + k, 32u, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(b00, x0, w0, b00);
+        simdgroup_multiply_accumulate(b01, x0, w1, b01);
+        simdgroup_multiply_accumulate(b10, x1, w0, b10);
+        simdgroup_multiply_accumulate(b11, x1, w1, b11);
       }}
+      float g0a = fg_tg[sg_c + 0u + my_col], g0b = fg_tg[sg_c + 0u + my_col + 1u];
+      float g1a = fg_tg[sg_c + 8u + my_col], g1b = fg_tg[sg_c + 8u + my_col + 1u];
+      cg00.thread_elements()[0] += b00.thread_elements()[0] * g0a;
+      cg00.thread_elements()[1] += b00.thread_elements()[1] * g0b;
+      cg01.thread_elements()[0] += b01.thread_elements()[0] * g1a;
+      cg01.thread_elements()[1] += b01.thread_elements()[1] * g1b;
+      cg10.thread_elements()[0] += b10.thread_elements()[0] * g0a;
+      cg10.thread_elements()[1] += b10.thread_elements()[1] * g0b;
+      cg11.thread_elements()[0] += b11.thread_elements()[0] * g1a;
+      cg11.thread_elements()[1] += b11.thread_elements()[1] * g1b;
+    }}
+    {{
+      simdgroup_float8x8 b00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 b01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 b10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 b11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      #pragma unroll
+      for (uint k = 0u; k < 32u; k += 8u) {{
+        simdgroup_half8x8 x0, x1, w0, w1;
+        simdgroup_load(x0, Xs + sg_r * 32u + k, 32u);
+        simdgroup_load(x1, Xs + (sg_r + 8u) * 32u + k, 32u);
+        simdgroup_load(w0, Us + (sg_c + 0u) * 32u + k, 32u, ulong2(0, 0), true);
+        simdgroup_load(w1, Us + (sg_c + 8u) * 32u + k, 32u, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(b00, x0, w0, b00);
+        simdgroup_multiply_accumulate(b01, x0, w1, b01);
+        simdgroup_multiply_accumulate(b10, x1, w0, b10);
+        simdgroup_multiply_accumulate(b11, x1, w1, b11);
+      }}
+      float u0a = fu_tg[sg_c + 0u + my_col], u0b = fu_tg[sg_c + 0u + my_col + 1u];
+      float u1a = fu_tg[sg_c + 8u + my_col], u1b = fu_tg[sg_c + 8u + my_col + 1u];
+      cu00.thread_elements()[0] += b00.thread_elements()[0] * u0a;
+      cu00.thread_elements()[1] += b00.thread_elements()[1] * u0b;
+      cu01.thread_elements()[0] += b01.thread_elements()[0] * u1a;
+      cu01.thread_elements()[1] += b01.thread_elements()[1] * u1b;
+      cu10.thread_elements()[0] += b10.thread_elements()[0] * u0a;
+      cu10.thread_elements()[1] += b10.thread_elements()[1] * u0b;
+      cu11.thread_elements()[0] += b11.thread_elements()[0] * u1a;
+      cu11.thread_elements()[1] += b11.thread_elements()[1] * u1b;
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }}
 
   const size_t b_base = (size_t)e * {D_FF_2}u + col0;
-  #pragma unroll
-  for (uint16_t i = 0; i < cG.get_capacity(); ++i) {{
-    if (cG.is_valid_element(i)) {{
-      auto idx = cG.get_multidimensional_index(i);
-      uint c = uint(idx[0]);
-      uint r = uint(idx[1]);
-      if (r < m_cnt) {{
-        float gv = min(cG[i] + float(Bgu[b_base + c]), {LIMIT});
-        float uv = clamp(cU[i] + float(Bgu[b_base + {D_FF}u + c]), -{LIMIT}, {LIMIT});
-        MidOut[(size_t)(m_start + r) * {D_FF}u + col0 + c] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
-      }}
+  const uint c0a = sg_c + my_col;
+  const uint c0b = c0a + 1u;
+  const uint c1a = sg_c + 8u + my_col;
+  const uint c1b = c1a + 1u;
+  const float bg0a = float(Bgu[b_base + c0a]), bu0a = float(Bgu[b_base + {D_FF}u + c0a]);
+  const float bg0b = float(Bgu[b_base + c0b]), bu0b = float(Bgu[b_base + {D_FF}u + c0b]);
+  const float bg1a = float(Bgu[b_base + c1a]), bu1a = float(Bgu[b_base + {D_FF}u + c1a]);
+  const float bg1b = float(Bgu[b_base + c1b]), bu1b = float(Bgu[b_base + {D_FF}u + c1b]);
+  uint r0 = sg_r + my_row;
+  if (r0 < m_cnt) {{
+    size_t ob = (size_t)(m_start + r0) * {D_FF}u + col0;
+    {{
+      float gv = min(cg00.thread_elements()[0] + bg0a, {LIMIT});
+      float uv = clamp(cu00.thread_elements()[0] + bu0a, -{LIMIT}, {LIMIT});
+      MidOut[ob + c0a] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+    }}
+    {{
+      float gv = min(cg00.thread_elements()[1] + bg0b, {LIMIT});
+      float uv = clamp(cu00.thread_elements()[1] + bu0b, -{LIMIT}, {LIMIT});
+      MidOut[ob + c0b] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+    }}
+    {{
+      float gv = min(cg01.thread_elements()[0] + bg1a, {LIMIT});
+      float uv = clamp(cu01.thread_elements()[0] + bu1a, -{LIMIT}, {LIMIT});
+      MidOut[ob + c1a] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+    }}
+    {{
+      float gv = min(cg01.thread_elements()[1] + bg1b, {LIMIT});
+      float uv = clamp(cu01.thread_elements()[1] + bu1b, -{LIMIT}, {LIMIT});
+      MidOut[ob + c1b] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+    }}
+  }}
+  uint r1 = sg_r + 8u + my_row;
+  if (r1 < m_cnt) {{
+    size_t ob = (size_t)(m_start + r1) * {D_FF}u + col0;
+    {{
+      float gv = min(cg10.thread_elements()[0] + bg0a, {LIMIT});
+      float uv = clamp(cu10.thread_elements()[0] + bu0a, -{LIMIT}, {LIMIT});
+      MidOut[ob + c0a] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+    }}
+    {{
+      float gv = min(cg10.thread_elements()[1] + bg0b, {LIMIT});
+      float uv = clamp(cu10.thread_elements()[1] + bu0b, -{LIMIT}, {LIMIT});
+      MidOut[ob + c0b] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+    }}
+    {{
+      float gv = min(cg11.thread_elements()[0] + bg1a, {LIMIT});
+      float uv = clamp(cu11.thread_elements()[0] + bu1a, -{LIMIT}, {LIMIT});
+      MidOut[ob + c1a] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+    }}
+    {{
+      float gv = min(cg11.thread_elements()[1] + bg1b, {LIMIT});
+      float uv = clamp(cu11.thread_elements()[1] + bu1b, -{LIMIT}, {LIMIT});
+      MidOut[ob + c1b] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
     }}
   }}
 }} else {{
@@ -987,77 +1224,105 @@ if (ty < nh) {{
   const uint col0    = threadgroup_position_in_grid.x * 8u + sg_id * 2u;
 
   threadgroup half* Xs = TG;
-  float acc_g[2][{HOT_THRESH}], acc_u[2][{HOT_THRESH}];
-  #pragma unroll
-  for (int c = 0; c < 2; ++c) {{
-    #pragma unroll
-    for (int r = 0; r < {HOT_THRESH}; ++r) {{ acc_g[c][r] = 0.0f; acc_u[c][r] = 0.0f; }}
-  }}
-
   const uint g_loc = lane >> 1;
   const uint h_loc = lane & 1u;
-  const device uint4* Wgu4 = (const device uint4*)Wgu;
+  auto Wgu4 = _goss_as_u32x4(Wgu);
 
-  for (uint g0 = 0u; g0 < {NG_H}u; g0 += 15u) {{
-    uint g_cnt = min(15u, {NG_H}u - g0);
-    uint k_cnt = g_cnt * 32u;
-    uint k_off = g0 * 32u;
-    for (uint r = 0u; r < m_cnt; ++r) {{
-      uint tok = TokIdx[m_start + r];
-      for (uint i = tid_tg * 8u; i < k_cnt; i += 128u * 8u) {{
-        *(threadgroup uint4*)(Xs + r * 480u + i) = *(const device uint4*)(X + (size_t)tok * {H}u + k_off + i);
+  if (m_cnt <= {COLD_REG_ROWS}u) {{
+{gu_reg_decls}
+    for (uint g0 = 0u; g0 < {NG_H}u; g0 += 15u) {{
+      uint g_cnt = min(15u, {NG_H}u - g0);
+      uint k_cnt = g_cnt * 32u;
+      uint k_off = g0 * 32u;
+      for (uint r = 0u; r < m_cnt; ++r) {{
+        uint tok = TokIdx[m_start + r];
+        for (uint i = tid_tg * 8u; i < k_cnt; i += 128u * 8u) {{
+          *(threadgroup uint4*)(Xs + r * 480u + i) = *_goss_as_u32x4(X + (size_t)tok * {H}u + k_off + i);
+        }}
       }}
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (lane < g_cnt * 2u && col0 < {D_FF}u) {{
-      uint g = g0 + g_loc;
-      uint k_loc = g_loc * 32u + h_loc * 16u;
+      if (lane < g_cnt * 2u && col0 < {D_FF}u) {{
+        uint g = g0 + g_loc;
+        uint k_loc = g_loc * 32u + h_loc * 16u;
+{gu_cold_body}
+      }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+{gu_cold_epilogue}
+  }} else {{
+    threadgroup float* cold_acc = S_tg + sg_id * {4 * HOT_THRESH}u;
+    for (uint i = tid_tg; i < {GU_S_TG_ELEMS}u; i += 128u) {{
+      S_tg[i] = 0.0f;
+    }}
+    for (uint g0 = 0u; g0 < {NG_H}u; g0 += 15u) {{
+      uint g_cnt = min(15u, {NG_H}u - g0);
+      uint k_cnt = g_cnt * 32u;
+      uint k_off = g0 * 32u;
+      for (uint r = 0u; r < m_cnt; ++r) {{
+        uint tok = TokIdx[m_start + r];
+        for (uint i = tid_tg * 8u; i < k_cnt; i += 128u * 8u) {{
+          *(threadgroup uint4*)(Xs + r * 480u + i) = *_goss_as_u32x4(X + (size_t)tok * {H}u + k_off + i);
+        }}
+      }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const bool active = (lane < g_cnt * 2u);
+      const uint g = g0 + g_loc;
+      const uint k_loc = active ? (g_loc * 32u + h_loc * 16u) : 0u;
       #pragma unroll
-      for (int c = 0; c < 2; ++c) {{
-        uint col = col0 + (uint)c;
+      for (uint c = 0u; c < 2u; ++c) {{
+        const uint col = col0 + c;
         if (col < {D_FF}u) {{
-          size_t gwi = ((size_t)e * {D_FF_2}u + col) * {NG_H}u + g;
-          size_t uwi = gwi + (size_t){D_FF}u * {NG_H}u;
-          uint4 wg4 = Wgu4[gwi];
-          uint4 wu4 = Wgu4[uwi];
-          uint2 wg2 = (h_loc == 0u) ? uint2(wg4.x, wg4.y) : uint2(wg4.z, wg4.w);
-          uint2 wu2 = (h_loc == 0u) ? uint2(wu4.x, wu4.y) : uint2(wu4.z, wu4.w);
-          float fg = e8m0_to_float(Sgu[gwi]);
-          float fu = e8m0_to_float(Sgu[uwi]);
-          half4 wg_h0 = unpack4_e2m1(wg2.x & 0xFFFFu);
-          half4 wg_h1 = unpack4_e2m1(wg2.x >> 16);
-          half4 wg_h2 = unpack4_e2m1(wg2.y & 0xFFFFu);
-          half4 wg_h3 = unpack4_e2m1(wg2.y >> 16);
-          half4 wu_h0 = unpack4_e2m1(wu2.x & 0xFFFFu);
-          half4 wu_h1 = unpack4_e2m1(wu2.x >> 16);
-          half4 wu_h2 = unpack4_e2m1(wu2.y & 0xFFFFu);
-          half4 wu_h3 = unpack4_e2m1(wu2.y >> 16);
+          float fg = 0.0f, fu = 0.0f;
+          half4 wg_h0 = half4(0.0h), wg_h1 = half4(0.0h), wg_h2 = half4(0.0h), wg_h3 = half4(0.0h);
+          half4 wu_h0 = half4(0.0h), wu_h1 = half4(0.0h), wu_h2 = half4(0.0h), wu_h3 = half4(0.0h);
+          if (active) {{
+            size_t gwi = ((size_t)e * {D_FF_2}u + col) * {NG_H}u + g;
+            size_t uwi = gwi + (size_t){D_FF}u * {NG_H}u;
+            uint4 wg4 = Wgu4[gwi];
+            uint4 wu4 = Wgu4[uwi];
+            uint2 wg2 = (h_loc == 0u) ? uint2(wg4.x, wg4.y) : uint2(wg4.z, wg4.w);
+            uint2 wu2 = (h_loc == 0u) ? uint2(wu4.x, wu4.y) : uint2(wu4.z, wu4.w);
+            fg = e8m0_to_float(Sgu[gwi]);
+            fu = e8m0_to_float(Sgu[uwi]);
+            wg_h0 = unpack4_e2m1(wg2.x & 0xFFFFu);
+            wg_h1 = unpack4_e2m1(wg2.x >> 16);
+            wg_h2 = unpack4_e2m1(wg2.y & 0xFFFFu);
+            wg_h3 = unpack4_e2m1(wg2.y >> 16);
+            wu_h0 = unpack4_e2m1(wu2.x & 0xFFFFu);
+            wu_h1 = unpack4_e2m1(wu2.x >> 16);
+            wu_h2 = unpack4_e2m1(wu2.y & 0xFFFFu);
+            wu_h3 = unpack4_e2m1(wu2.y >> 16);
+          }}
           for (uint r = 0u; r < m_cnt; ++r) {{
             const threadgroup half4* xp = (const threadgroup half4*)(Xs + r * 480u + k_loc);
             float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
-            acc_g[c][r] += (dot(x0, float4(wg_h0)) + dot(x1, float4(wg_h1)) + dot(x2, float4(wg_h2)) + dot(x3, float4(wg_h3))) * fg;
-            acc_u[c][r] += (dot(x0, float4(wu_h0)) + dot(x1, float4(wu_h1)) + dot(x2, float4(wu_h2)) + dot(x3, float4(wu_h3))) * fu;
+            float dg = (dot(x0, float4(wg_h0)) + dot(x1, float4(wg_h1)) + dot(x2, float4(wg_h2)) + dot(x3, float4(wg_h3))) * fg;
+            float du = (dot(x0, float4(wu_h0)) + dot(x1, float4(wu_h1)) + dot(x2, float4(wu_h2)) + dot(x3, float4(wu_h3))) * fu;
+            float gs = simd_sum(dg);
+            float us = simd_sum(du);
+            if (lane == 0u) {{
+              cold_acc[c * {2 * HOT_THRESH}u + r * 2u + 0u] += gs;
+              cold_acc[c * {2 * HOT_THRESH}u + r * 2u + 1u] += us;
+            }}
           }}
         }}
       }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }}
-
-  #pragma unroll
-  for (int c = 0; c < 2; ++c) {{
-    uint col = col0 + (uint)c;
-    if (col < {D_FF}u) {{
-      float bgv = (lane == 0u) ? float(Bgu[(size_t)e * {D_FF_2}u + col]) : 0.0f;
-      float buv = (lane == 0u) ? float(Bgu[(size_t)e * {D_FF_2}u + {D_FF}u + col]) : 0.0f;
-      for (uint r = 0u; r < m_cnt; ++r) {{
-        float gs = simd_sum(acc_g[c][r]);
-        float us = simd_sum(acc_u[c][r]);
-        if (lane == 0u) {{
+    if (lane < m_cnt) {{
+      #pragma unroll
+      for (uint c = 0u; c < 2u; ++c) {{
+        const uint col = col0 + c;
+        if (col < {D_FF}u) {{
+          float bgv = float(Bgu[(size_t)e * {D_FF_2}u + col]);
+          float buv = float(Bgu[(size_t)e * {D_FF_2}u + {D_FF}u + col]);
+          float gs = cold_acc[c * {2 * HOT_THRESH}u + lane * 2u + 0u];
+          float us = cold_acc[c * {2 * HOT_THRESH}u + lane * 2u + 1u];
           float gv = min(gs + bgv, {LIMIT});
           float uv = clamp(us + buv, -{LIMIT}, {LIMIT});
-          MidOut[(size_t)(m_start + r) * {D_FF}u + col] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
+          MidOut[(size_t)(m_start + lane) * {D_FF}u + col] = half((uv + 1.0f) * (gv / (1.0f + exp(-gv * {ALPHA}))));
         }}
       }}
     }}
@@ -1080,7 +1345,7 @@ const uint sg_id  = simdgroup_index_in_threadgroup;
 const uint lane   = thread_index_in_simdgroup;
 
 threadgroup half TG[{TG_HALF_ELEMS}];
-threadgroup float fd_tg[64];
+threadgroup float S_tg[{DN_S_TG_ELEMS}];
 
 if (ty < nh) {{
   if (threadgroup_position_in_grid.x >= {HOT_X_DN}u) return;
@@ -1090,23 +1355,26 @@ if (ty < nh) {{
   const uint m_cnt   = HotMeta[ti + 2u];
   const uint col0    = threadgroup_position_in_grid.x * 64u;
 
-  constexpr auto descD = mpp::tensor_ops::matmul2d_descriptor(
-      32, 64, 32, false, true, false,
-      mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
-  mpp::tensor_ops::matmul2d<descD, metal::execution_simdgroups<4>> mm;
-
   threadgroup half* Xs = TG;
   threadgroup half* Ws = TG + 1024u;
+  threadgroup float* fd_tg = S_tg;
 
-  auto tX = metal::tensor<threadgroup half, metal::extents<int32_t, 32, 32>, metal::tensor_inline>(Xs, metal::extents<int32_t, 32, 32>());
-  auto tW = metal::tensor<threadgroup half, metal::extents<int32_t, 32, 64>, metal::tensor_inline>(Ws, metal::extents<int32_t, 32, 64>());
+  const uint sg_r = (sg_id >> 1) * 16u;
+  const uint sg_c = (sg_id & 1u) * 32u;
+  const uint qid  = lane >> 2;
+  const uint my_row = (qid & 4u) + ((lane >> 1) & 3u);
+  const uint my_col = ((qid & 2u) << 1) + ((lane & 1u) << 1);
 
-  auto cD = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
-  auto bD = mm.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
-  #pragma unroll
-  for (uint16_t i = 0; i < cD.get_capacity(); ++i) cD[i] = 0.0f;
+  simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 c02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 c03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 c12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 c13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-  const device uint* Wdu = (const device uint*)Wd;
+  auto Wdu = _goss_as_u32(Wd);
 
   for (uint g = 0u; g < {NG_D}u; ++g) {{
     {{
@@ -1131,30 +1399,79 @@ if (ty < nh) {{
       *(threadgroup half4*)(Ws + row_loc * 32u + w_idx * 8u + 4u) = unpack4_e2m1(vd >> 16);
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    mm.run(tX, tW, bD);
+    simdgroup_float8x8 b00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 b01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 b02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 b03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 b10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 b11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 b12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 b13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     #pragma unroll
-    for (uint16_t i = 0; i < cD.get_capacity(); ++i) {{
-      if (cD.is_valid_element(i)) {{
-        uint c = uint(cD.get_multidimensional_index(i)[0]);
-        cD[i] += bD[i] * fd_tg[c];
-      }}
+    for (uint k = 0u; k < 32u; k += 8u) {{
+      simdgroup_half8x8 x0, x1, w0, w1, w2, w3;
+      simdgroup_load(x0, Xs + sg_r * 32u + k, 32u);
+      simdgroup_load(x1, Xs + (sg_r + 8u) * 32u + k, 32u);
+      simdgroup_load(w0, Ws + (sg_c + 0u) * 32u + k, 32u, ulong2(0, 0), true);
+      simdgroup_load(w1, Ws + (sg_c + 8u) * 32u + k, 32u, ulong2(0, 0), true);
+      simdgroup_load(w2, Ws + (sg_c + 16u) * 32u + k, 32u, ulong2(0, 0), true);
+      simdgroup_load(w3, Ws + (sg_c + 24u) * 32u + k, 32u, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(b00, x0, w0, b00);
+      simdgroup_multiply_accumulate(b01, x0, w1, b01);
+      simdgroup_multiply_accumulate(b02, x0, w2, b02);
+      simdgroup_multiply_accumulate(b03, x0, w3, b03);
+      simdgroup_multiply_accumulate(b10, x1, w0, b10);
+      simdgroup_multiply_accumulate(b11, x1, w1, b11);
+      simdgroup_multiply_accumulate(b12, x1, w2, b12);
+      simdgroup_multiply_accumulate(b13, x1, w3, b13);
     }}
+    float s0a = fd_tg[sg_c + 0u + my_col],  s0b = fd_tg[sg_c + 0u + my_col + 1u];
+    float s1a = fd_tg[sg_c + 8u + my_col],  s1b = fd_tg[sg_c + 8u + my_col + 1u];
+    float s2a = fd_tg[sg_c + 16u + my_col], s2b = fd_tg[sg_c + 16u + my_col + 1u];
+    float s3a = fd_tg[sg_c + 24u + my_col], s3b = fd_tg[sg_c + 24u + my_col + 1u];
+    c00.thread_elements()[0] += b00.thread_elements()[0] * s0a; c00.thread_elements()[1] += b00.thread_elements()[1] * s0b;
+    c01.thread_elements()[0] += b01.thread_elements()[0] * s1a; c01.thread_elements()[1] += b01.thread_elements()[1] * s1b;
+    c02.thread_elements()[0] += b02.thread_elements()[0] * s2a; c02.thread_elements()[1] += b02.thread_elements()[1] * s2b;
+    c03.thread_elements()[0] += b03.thread_elements()[0] * s3a; c03.thread_elements()[1] += b03.thread_elements()[1] * s3b;
+    c10.thread_elements()[0] += b10.thread_elements()[0] * s0a; c10.thread_elements()[1] += b10.thread_elements()[1] * s0b;
+    c11.thread_elements()[0] += b11.thread_elements()[0] * s1a; c11.thread_elements()[1] += b11.thread_elements()[1] * s1b;
+    c12.thread_elements()[0] += b12.thread_elements()[0] * s2a; c12.thread_elements()[1] += b12.thread_elements()[1] * s2b;
+    c13.thread_elements()[0] += b13.thread_elements()[0] * s3a; c13.thread_elements()[1] += b13.thread_elements()[1] * s3b;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }}
 
-  const size_t b_base = (size_t)e * {H}u + col0;
-  #pragma unroll
-  for (uint16_t i = 0; i < cD.get_capacity(); ++i) {{
-    if (cD.is_valid_element(i)) {{
-      auto idx = cD.get_multidimensional_index(i);
-      uint c = uint(idx[0]);
-      uint r = uint(idx[1]);
-      if (r < m_cnt) {{
-        float val = (cD[i] + float(Bd[b_base + c])) * float(RWeights[m_start + r]);
-        uint slot = SlotIdx[m_start + r];
-        YSlots[(size_t)slot * {H}u + col0 + c] = val;
-      }}
-    }}
+  const size_t b_base = (size_t)e * {H}u + col0 + sg_c + my_col;
+  const float bd0a = float(Bd[b_base + 0u]),  bd0b = float(Bd[b_base + 1u]);
+  const float bd1a = float(Bd[b_base + 8u]),  bd1b = float(Bd[b_base + 9u]);
+  const float bd2a = float(Bd[b_base + 16u]), bd2b = float(Bd[b_base + 17u]);
+  const float bd3a = float(Bd[b_base + 24u]), bd3b = float(Bd[b_base + 25u]);
+  uint r0 = sg_r + my_row;
+  if (r0 < m_cnt) {{
+    float rw = float(RWeights[m_start + r0]);
+    uint slot = SlotIdx[m_start + r0];
+    size_t ybase = (size_t)slot * {H}u + col0 + sg_c + my_col;
+    YSlots[ybase + 0u]  = (c00.thread_elements()[0] + bd0a) * rw;
+    YSlots[ybase + 1u]  = (c00.thread_elements()[1] + bd0b) * rw;
+    YSlots[ybase + 8u]  = (c01.thread_elements()[0] + bd1a) * rw;
+    YSlots[ybase + 9u]  = (c01.thread_elements()[1] + bd1b) * rw;
+    YSlots[ybase + 16u] = (c02.thread_elements()[0] + bd2a) * rw;
+    YSlots[ybase + 17u] = (c02.thread_elements()[1] + bd2b) * rw;
+    YSlots[ybase + 24u] = (c03.thread_elements()[0] + bd3a) * rw;
+    YSlots[ybase + 25u] = (c03.thread_elements()[1] + bd3b) * rw;
+  }}
+  uint r1 = sg_r + 8u + my_row;
+  if (r1 < m_cnt) {{
+    float rw = float(RWeights[m_start + r1]);
+    uint slot = SlotIdx[m_start + r1];
+    size_t ybase = (size_t)slot * {H}u + col0 + sg_c + my_col;
+    YSlots[ybase + 0u]  = (c10.thread_elements()[0] + bd0a) * rw;
+    YSlots[ybase + 1u]  = (c10.thread_elements()[1] + bd0b) * rw;
+    YSlots[ybase + 8u]  = (c11.thread_elements()[0] + bd1a) * rw;
+    YSlots[ybase + 9u]  = (c11.thread_elements()[1] + bd1b) * rw;
+    YSlots[ybase + 16u] = (c12.thread_elements()[0] + bd2a) * rw;
+    YSlots[ybase + 17u] = (c12.thread_elements()[1] + bd2b) * rw;
+    YSlots[ybase + 24u] = (c13.thread_elements()[0] + bd3a) * rw;
+    YSlots[ybase + 25u] = (c13.thread_elements()[1] + bd3b) * rw;
   }}
 }} else {{
   const uint ti = (ty - nh) * 3u;
@@ -1164,65 +1481,89 @@ if (ty < nh) {{
   const uint col0    = threadgroup_position_in_grid.x * 16u + sg_id * 4u;
 
   threadgroup half* Xs = TG;
-  float acc[4][{HOT_THRESH}];
-  #pragma unroll
-  for (int c = 0; c < 4; ++c) {{
-    #pragma unroll
-    for (int r = 0; r < {HOT_THRESH}; ++r) acc[c][r] = 0.0f;
-  }}
-
   const uint g_loc = lane >> 1;
   const uint h_loc = lane & 1u;
-  const device uint4* Wd4 = (const device uint4*)Wd;
+  auto Wd4 = _goss_as_u32x4(Wd);
 
-  for (uint g0 = 0u; g0 < {NG_D}u; g0 += 15u) {{
-    uint g_cnt = min(15u, {NG_D}u - g0);
-    uint k_cnt = g_cnt * 32u;
-    uint k_off = g0 * 32u;
-    for (uint r = 0u; r < m_cnt; ++r) {{
-      for (uint i = tid_tg * 8u; i < k_cnt; i += 128u * 8u) {{
-        *(threadgroup uint4*)(Xs + r * 480u + i) = *(const device uint4*)(MidOut + (size_t)(m_start + r) * {D_FF}u + k_off + i);
+  if (m_cnt <= {COLD_REG_ROWS}u) {{
+{dn_reg_decls}
+    for (uint g0 = 0u; g0 < {NG_D}u; g0 += 15u) {{
+      uint g_cnt = min(15u, {NG_D}u - g0);
+      uint k_cnt = g_cnt * 32u;
+      uint k_off = g0 * 32u;
+      for (uint r = 0u; r < m_cnt; ++r) {{
+        for (uint i = tid_tg * 8u; i < k_cnt; i += 128u * 8u) {{
+          *(threadgroup uint4*)(Xs + r * 480u + i) = *(const device uint4*)(MidOut + (size_t)(m_start + r) * {D_FF}u + k_off + i);
+        }}
       }}
-    }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (lane < g_cnt * 2u && col0 < {H}u) {{
-      uint g = g0 + g_loc;
-      uint k_loc = g_loc * 32u + h_loc * 16u;
+      if (lane < g_cnt * 2u && col0 < {H}u) {{
+        uint g = g0 + g_loc;
+        uint k_loc = g_loc * 32u + h_loc * 16u;
+{dn_cold_body}
+      }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+{dn_cold_epilogue}
+  }} else {{
+    threadgroup float* cold_acc = S_tg + sg_id * {4 * HOT_THRESH}u;
+    for (uint i = tid_tg; i < {DN_S_TG_ELEMS}u; i += 128u) {{
+      S_tg[i] = 0.0f;
+    }}
+    for (uint g0 = 0u; g0 < {NG_D}u; g0 += 15u) {{
+      uint g_cnt = min(15u, {NG_D}u - g0);
+      uint k_cnt = g_cnt * 32u;
+      uint k_off = g0 * 32u;
+      for (uint r = 0u; r < m_cnt; ++r) {{
+        for (uint i = tid_tg * 8u; i < k_cnt; i += 128u * 8u) {{
+          *(threadgroup uint4*)(Xs + r * 480u + i) = *(const device uint4*)(MidOut + (size_t)(m_start + r) * {D_FF}u + k_off + i);
+        }}
+      }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      const bool active = (lane < g_cnt * 2u);
+      const uint g = g0 + g_loc;
+      const uint k_loc = active ? (g_loc * 32u + h_loc * 16u) : 0u;
       #pragma unroll
-      for (int c = 0; c < 4; ++c) {{
-        uint col = col0 + (uint)c;
+      for (uint c = 0u; c < 4u; ++c) {{
+        const uint col = col0 + c;
         if (col < {H}u) {{
-          size_t wi = ((size_t)e * {H}u + col) * {NG_D}u + g;
-          uint4 wd4 = Wd4[wi];
-          uint2 wd2 = (h_loc == 0u) ? uint2(wd4.x, wd4.y) : uint2(wd4.z, wd4.w);
-          float fd = e8m0_to_float(Sd[wi]);
-          half4 wd_h0 = unpack4_e2m1(wd2.x & 0xFFFFu);
-          half4 wd_h1 = unpack4_e2m1(wd2.x >> 16);
-          half4 wd_h2 = unpack4_e2m1(wd2.y & 0xFFFFu);
-          half4 wd_h3 = unpack4_e2m1(wd2.y >> 16);
+          float fd = 0.0f;
+          half4 wd_h0 = half4(0.0h), wd_h1 = half4(0.0h), wd_h2 = half4(0.0h), wd_h3 = half4(0.0h);
+          if (active) {{
+            size_t wi = ((size_t)e * {H}u + col) * {NG_D}u + g;
+            uint4 wd4 = Wd4[wi];
+            uint2 wd2 = (h_loc == 0u) ? uint2(wd4.x, wd4.y) : uint2(wd4.z, wd4.w);
+            fd = e8m0_to_float(Sd[wi]);
+            wd_h0 = unpack4_e2m1(wd2.x & 0xFFFFu);
+            wd_h1 = unpack4_e2m1(wd2.x >> 16);
+            wd_h2 = unpack4_e2m1(wd2.y & 0xFFFFu);
+            wd_h3 = unpack4_e2m1(wd2.y >> 16);
+          }}
           for (uint r = 0u; r < m_cnt; ++r) {{
             const threadgroup half4* xp = (const threadgroup half4*)(Xs + r * 480u + k_loc);
             float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
-            acc[c][r] += (dot(x0, float4(wd_h0)) + dot(x1, float4(wd_h1)) + dot(x2, float4(wd_h2)) + dot(x3, float4(wd_h3))) * fd;
+            float dd = (dot(x0, float4(wd_h0)) + dot(x1, float4(wd_h1)) + dot(x2, float4(wd_h2)) + dot(x3, float4(wd_h3))) * fd;
+            float ds = simd_sum(dd);
+            if (lane == 0u) {{
+              cold_acc[c * {HOT_THRESH}u + r] += ds;
+            }}
           }}
         }}
       }}
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }}
-
-  #pragma unroll
-  for (int c = 0; c < 4; ++c) {{
-    uint col = col0 + (uint)c;
-    if (col < {H}u) {{
-      float bdv = (lane == 0u) ? float(Bd[(size_t)e * {H}u + col]) : 0.0f;
-      for (uint r = 0u; r < m_cnt; ++r) {{
-        float ds = simd_sum(acc[c][r]);
-        if (lane == 0u) {{
-          float val = (ds + bdv) * float(RWeights[m_start + r]);
-          uint slot = SlotIdx[m_start + r];
-          YSlots[(size_t)slot * {H}u + col] = val;
+    if (lane < m_cnt) {{
+      const float rw = float(RWeights[m_start + lane]);
+      const uint slot = SlotIdx[m_start + lane];
+      #pragma unroll
+      for (uint c = 0u; c < 4u; ++c) {{
+        const uint col = col0 + c;
+        if (col < {H}u) {{
+          float bdv = float(Bd[(size_t)e * {H}u + col]);
+          float ds = cold_acc[c * {HOT_THRESH}u + lane];
+          YSlots[(size_t)slot * {H}u + col] = (ds + bdv) * rw;
         }}
       }}
     }}
@@ -1598,7 +1939,6 @@ def _render_moe_gu_swiglu_naxtile_source(
     if use_kk1_loop:
         mma_lines.append("            MX_NAX_NO_UNROLL")
         mma_lines.append("            for (int kk1 = 0; kk1 < 64; kk1 += 32) {")
-        mma_lines.append("                volatile int compiler_barrier;")
         for mm in range(tm):
             for kk in range(2):
                 mma_lines.append(f"                metal::vec<bfloat, 8> a_{mm}_{kk};")
@@ -1617,7 +1957,6 @@ def _render_moe_gu_swiglu_naxtile_source(
             for kk in range(2):
                 mma_lines.append(f"                mx_nax_mma_16x32x16<bfloat, bfloat, {rel_str}>(g_{mm}_0, g_{mm}_1, a_{mm}_{kk}, bg0_{kk}, bg1_{kk});")
                 mma_lines.append(f"                mx_nax_mma_16x32x16<bfloat, bfloat, {rel_str}>(u_{mm}_0, u_{mm}_1, a_{mm}_{kk}, bu0_{kk}, bu1_{kk});")
-        mma_lines.append("                (void)compiler_barrier;")
         mma_lines.append("            }")
     else:
         for ks in (0, 32):
@@ -1782,7 +2121,6 @@ def _render_moe_dn_naxtile_source(
         if use_kk1_loop:
             lines.append("            MX_NAX_NO_UNROLL")
             lines.append("            for (int kk1 = 0; kk1 < 64; kk1 += 32) {")
-            lines.append("                volatile int compiler_barrier;")
             for mm in range(tm):
                 for kk in range(2):
                     lines.append(f"                metal::vec<bfloat, 8> a_{mm}_{kk};")
@@ -1813,7 +2151,6 @@ def _render_moe_dn_naxtile_source(
                             f"                mx_nax_mma_16x32x16<bfloat, bfloat, {rel_str}>("
                             f"d_{mm}_{nn}, d_{mm}_{nn + 1}, a_{mm}_{kk}, b_{nn}_{kk}, b_{nn + 1}_{kk});"
                         )
-            lines.append("                (void)compiler_barrier;")
             lines.append("            }")
             return "\n".join(lines)
 
@@ -2163,20 +2500,22 @@ def _render_hydragen_p1_nax_source(
         }}
 
         {{
-            metal::vec<half, 8> v0, v1, v2, v3;
+            metal::vec<half, 8> v0, v1;
             mx_nax_frag_load_tg<half, {ld_v}>(v0, Vs_T, sc, short(0),  short(0));
             mx_nax_frag_load_tg<half, {ld_v}>(v1, Vs_T, sc, short(16), short(0));
-            mx_nax_frag_load_tg<half, {ld_v}>(v2, Vs_T, sc, short(32), short(0));
-            mx_nax_frag_load_tg<half, {ld_v}>(v3, Vs_T, sc, short(48), short(0));
             mx_nax_mma_16x32x16<half, half, {rel_str}>(o_0, o_1, p_0, v0, v1);
-            mx_nax_mma_16x32x16<half, half, {rel_str}>(o_2, o_3, p_0, v2, v3);
+
+            mx_nax_frag_load_tg<half, {ld_v}>(v0, Vs_T, sc, short(32), short(0));
+            mx_nax_frag_load_tg<half, {ld_v}>(v1, Vs_T, sc, short(48), short(0));
+            mx_nax_mma_16x32x16<half, half, {rel_str}>(o_2, o_3, p_0, v0, v1);
 
             mx_nax_frag_load_tg<half, {ld_v}>(v0, Vs_T, sc, short(0),  short(16));
             mx_nax_frag_load_tg<half, {ld_v}>(v1, Vs_T, sc, short(16), short(16));
-            mx_nax_frag_load_tg<half, {ld_v}>(v2, Vs_T, sc, short(32), short(16));
-            mx_nax_frag_load_tg<half, {ld_v}>(v3, Vs_T, sc, short(48), short(16));
             mx_nax_mma_16x32x16<half, half, {rel_str}>(o_0, o_1, p_1, v0, v1);
-            mx_nax_mma_16x32x16<half, half, {rel_str}>(o_2, o_3, p_1, v2, v3);
+
+            mx_nax_frag_load_tg<half, {ld_v}>(v0, Vs_T, sc, short(32), short(16));
+            mx_nax_frag_load_tg<half, {ld_v}>(v1, Vs_T, sc, short(48), short(16));
+            mx_nax_mma_16x32x16<half, half, {rel_str}>(o_2, o_3, p_1, v0, v1);
         }}
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }}
