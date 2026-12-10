@@ -110,6 +110,17 @@ _NATIVE_BULLET_RE = re.compile(r"^(?:[-*•·]|(?:\d{1,3}|[a-zA-Z])[.)])\s+")
 _NATIVE_ATX_RE = re.compile(r"^#{1,6}\s+")
 _ESCALATION_WORD_RE = re.compile(r"[A-Za-z0-9]+")
 _ALLOWED_TWO_COL_NATIVE_REASONS = frozenset({"two_column_layout", "multi_column_table", "tiny_font_scan"})
+_ALLOWED_SINGLE_COL_CLEAN_REASONS = frozenset({"two_column_layout", "multi_column_table"})
+_DISALLOWED_DIGITAL_SPLICE_REASONS = frozenset(
+    {
+        "blank_fill_form",
+        "dot_leader_toc",
+        "formula_or_math",
+        "tiny_font_scan",
+        "compact_table_crop",
+        "empty_or_tiny_vision_text",
+    }
+)
 _DOT_LEADER_RE = re.compile(r"\.{4,}|(?:\.\s+){4,}")
 
 DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN: float = 2.5
@@ -3205,21 +3216,22 @@ class AutoOCRPipeline:
                         or (eff_chars > 0 and p.image_count == 0 and p.path_count < _NATIVE_OUTLINED_TEXT_MAX_PATHS)
                     )
                 )
-                native_reasons = set(native_pa.escalation_reasons) if native_pa is not None else set()
+                native_reasons = set(native_pa.escalation_reasons or ()) if native_pa is not None else set()
                 splice_handled = False
                 if (
                     self.region_routing
                     and fmt == "markdown"
                     and can_native_eligible
                     and not two_col_bypassed
-                    and not (native_reasons & {"blank_fill_form", "dot_leader_toc", "formula_or_math"})
+                    and not (native_reasons & _DISALLOWED_DIGITAL_SPLICE_REASONS)
                     and p.lines
                     and p.image_count == 0
                 ):
                     specs, disp = analyze_digital_pdf_splice(p)
-                    # Never let `single_column_clean` override a `financial_table` escalation (nor
-                    # `formula_or_math`, excluded above), while still allowing compact table splicing.
-                    if disp == "single_column_clean" and "financial_table" not in native_reasons:
+                    # Fail closed: allow `single_column_clean` to override only benign column-count
+                    # false positives (`two_column_layout` / `multi_column_table`), never `financial_table`,
+                    # `high_digit_density`, `formula_or_math`, or future escalation reasons.
+                    if disp == "single_column_clean" and native_reasons.issubset(_ALLOWED_SINGLE_COL_CLEAN_REASONS):
                         layout_needs_vlm = False
                     elif disp == "splice_tables" and specs:
                         hybrid_entries.append((p, native_pa, specs))

@@ -570,15 +570,20 @@ def test_single_column_clean_guard_blocks_math_financial_table_and_vector_grids(
     class _SpyVisionEscalate:
         def recognize_image(self, _src: Any, *, page_index: int = 0, **_kw: Any) -> OCRResult:
             vision_seen.append(int(page_index))
+            # Populate lines from extracted pages so `_try_region_route_pages` genuinely calls
+            # `extract_escalation_regions` end-to-end instead of short-circuiting on empty `lines`.
+            idx = int(page_index)
+            pg_lines = extracted[idx].lines if 0 <= idx < len(extracted) else ()
             return OCRResult(
                 text="vision stub",
                 raw_text="vision stub",
                 backend_used="apple-vision:stub",
-                page_index=int(page_index),
+                page_index=idx,
+                lines=pg_lines,
                 analysis=PageAnalysis(
                     width=1000,
                     height=1400,
-                    line_count=10,
+                    line_count=max(10, len(pg_lines)),
                     char_count=400,
                     digit_ratio=0.05,
                     currency_hits=0,
@@ -720,3 +725,332 @@ def test_single_column_clean_guard_blocks_math_financial_table_and_vector_grids(
     assert extract_escalation_regions(vis_math_tbl, (1000, 1400)) == ([], False)
     segs_opt_in, ok_opt_in = extract_escalation_regions(vis_math_tbl, (1000, 1400), allow_formula_regions=True)
     assert ok_opt_in is True and any(s.kind == "table" for s in segs_opt_in)
+
+
+def test_single_column_clean_validation_fail_closed_allowlist_and_vision_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate fail-fast path_count guards, fail-closed allowlist, null-safe reasons, and ocr_image region routing."""
+    from dataclasses import replace as dc_replace
+    from types import SimpleNamespace
+
+    from fast_ocr import pipeline as pipeline_mod
+    from fast_ocr.pipeline import AutoOCRPipeline
+    from fast_ocr.preprocess import extract_native_pdf_text
+    from fast_ocr.region_router import (
+        _classify_rows_and_group,
+        _passes_region_guards,
+        analyze_digital_pdf_splice,
+        extract_escalation_regions,
+    )
+
+    clean_prose = [
+        (72, 740, "Quarterly Narrative Summary", 13),
+        (72, 708, "Regional manufacturing facilities operated at high utilization throughout the period.", 11),
+        (72, 688, "Supply chain lead times normalized across all domestic distribution centers.", 11),
+        (72, 668, "Engineering teams shipped firmware revisions ahead of the scheduled launch window.", 11),
+        (72, 648, "Customer retention remained stable across commercial and public-sector accounts.", 11),
+        (72, 628, "Capital expenditures tracked strictly within the board-approved operating plan.", 11),
+    ]
+    prose_with_table = [
+        (56, 740, "Consolidated Financial Highlights", 14),
+        (56, 710, "Audited segment performance remained resilient across every operating division.", 11),
+        (56, 692, "Working capital improved steadily as receivable collection cycles shortened.", 11),
+        (56, 674, "Operating expenses were disciplined while core product investment expanded.", 11),
+        (56, 656, "Summary consolidated revenue and margin metrics appear in the table below.", 11),
+        (64, 596, "Division", 11),
+        (260, 596, "FY2025", 11),
+        (410, 596, "FY2026", 11),
+        (64, 572, "Cloud Services", 11),
+        (260, 572, "$1,250.00", 11),
+        (410, 572, "$1,680.00", 11),
+        (64, 548, "Edge Hardware", 11),
+        (260, 548, "$840.50", 11),
+        (410, 548, "$1,120.75", 11),
+        (56, 452, "All amounts conform to audited consolidated GAAP reporting conventions.", 11),
+        (56, 434, "Footnote reconciliations accompany the quarterly regulatory filing.", 11),
+    ]
+    pdf_path = tmp_path / "validation_allowlist.pdf"
+    _write_positioned_pdf(pdf_path, [clean_prose, prose_with_table])
+    clean_p, table_p = extract_native_pdf_text(pdf_path)
+
+    # 1. Fail-fast validation of `max_single_column_clean_paths` (even on ineligible empty-lines pages!).
+    ineligible_p = dc_replace(clean_p, lines=())
+    grouped_tbl, row_kinds_tbl, rows_tbl, _ = _classify_rows_and_group(table_p.lines)
+    for bad_max in (False, True, np.bool_(True), -1, None, 1.5, "100"):
+        with pytest.raises(ValueError, match="max_single_column_clean_paths"):
+            analyze_digital_pdf_splice(clean_p, max_single_column_clean_paths=bad_max)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_single_column_clean_paths"):
+            analyze_digital_pdf_splice(ineligible_p, max_single_column_clean_paths=bad_max)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_single_column_clean_paths"):
+            _passes_region_guards(
+                grouped_tbl,
+                row_kinds_tbl,
+                rows_tbl,
+                max_regions=4,
+                min_prose_lines=4,
+                max_vlm_row_frac=0.55,
+                allow_formula_regions=False,
+                max_single_column_clean_paths=bad_max,  # type: ignore[arg-type]
+            )
+
+    # 2. Safe `path_count` normalization (`None`, missing attribute, negative `-1`, and bool/non-int rejection).
+    none_path_stub = SimpleNamespace(
+        native_control_char_count=0,
+        native_garbled_ratio=0.0,
+        image_count=0,
+        lines=clean_p.lines,
+        path_count=None,
+    )
+    missing_path_stub = SimpleNamespace(
+        native_control_char_count=0,
+        native_garbled_ratio=0.0,
+        image_count=0,
+        lines=clean_p.lines,
+    )
+    assert analyze_digital_pdf_splice(none_path_stub) == ([], "single_column_clean")  # type: ignore[arg-type]
+    assert analyze_digital_pdf_splice(none_path_stub, max_single_column_clean_paths=0) == ([], "vector_dense")  # type: ignore[arg-type]
+    assert analyze_digital_pdf_splice(missing_path_stub) == ([], "single_column_clean")  # type: ignore[arg-type]
+    assert analyze_digital_pdf_splice(missing_path_stub, max_single_column_clean_paths=0) == ([], "vector_dense")  # type: ignore[arg-type]
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=-1)) == ([], "single_column_clean")
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=-1), max_single_column_clean_paths=0) == (
+        [],
+        "vector_dense",
+    )
+    grouped_clean, row_kinds_clean, rows_clean, _ = _classify_rows_and_group(clean_p.lines)
+    assert _passes_region_guards(
+        grouped_clean,
+        row_kinds_clean,
+        rows_clean,
+        max_regions=4,
+        min_prose_lines=4,
+        max_vlm_row_frac=0.55,
+        allow_formula_regions=False,
+        path_count=None,
+        max_single_column_clean_paths=0,
+    ) == (False, "vector_dense")
+    assert _passes_region_guards(
+        grouped_clean,
+        row_kinds_clean,
+        rows_clean,
+        max_regions=4,
+        min_prose_lines=4,
+        max_vlm_row_frac=0.55,
+        allow_formula_regions=False,
+        path_count=-1,
+        max_single_column_clean_paths=0,
+    ) == (False, "vector_dense")
+    for bad_pc in (True, False, np.bool_(False), 1.5, "5"):
+        with pytest.raises(ValueError, match="path_count"):
+            analyze_digital_pdf_splice(SimpleNamespace(native_control_char_count=0, native_garbled_ratio=0.0, image_count=0, lines=clean_p.lines, path_count=bad_pc))  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="path_count"):
+            _passes_region_guards(
+                grouped_clean,
+                row_kinds_clean,
+                rows_clean,
+                max_regions=4,
+                min_prose_lines=4,
+                max_vlm_row_frac=0.55,
+                allow_formula_regions=False,
+                path_count=bad_pc,  # type: ignore[arg-type]
+            )
+
+    # 3. `extract_escalation_regions`: null-safe `escalation_reasons`, `()`, `financial_table` preserved,
+    #    and `("financial_table", "formula_or_math")` falls back full-page `([], False)`.
+    def _mk_pa(reasons: Any, *, needs_vlm: bool = True) -> PageAnalysis:
+        return PageAnalysis(
+            width=1000,
+            height=1400,
+            line_count=len(table_p.lines),
+            char_count=500,
+            digit_ratio=0.08,
+            currency_hits=4,
+            mean_confidence=0.98,
+            low_conf_line_ratio=0.0,
+            median_line_height=0.015,
+            inferred_rotation_cw=0,
+            ink_crop_box_px=None,
+            ink_area_ratio=0.6,
+            estimated_columns=3,
+            table_score=0.5,
+            needs_vlm=needs_vlm,
+            escalation_reasons=reasons,
+        )
+
+    for ok_reasons in (None, (), ("financial_table",)):
+        vr = OCRResult(
+            text="prose + table",
+            raw_text="prose + table",
+            backend_used="apple-vision:accurate:b3",
+            lines=table_p.lines,
+            analysis=_mk_pa(ok_reasons),
+        )
+        segs, ok = extract_escalation_regions(vr, (1000, 1400))
+        assert ok is True and any(s.kind == "table" for s in segs), f"expected region routing for {ok_reasons!r}"
+
+    vr_fin_math = OCRResult(
+        text="prose + table + math",
+        raw_text="prose + table + math",
+        backend_used="apple-vision:accurate:b3",
+        lines=table_p.lines,
+        analysis=_mk_pa(("financial_table", "formula_or_math")),
+    )
+    assert extract_escalation_regions(vr_fin_math, (1000, 1400)) == ([], False)
+    segs_fin_math_opt, ok_fin_math_opt = extract_escalation_regions(
+        vr_fin_math, (1000, 1400), allow_formula_regions=True
+    )
+    assert ok_fin_math_opt is True and any(s.kind == "table" for s in segs_fin_math_opt)
+
+    # 4. End-to-end `ocr_image(..., region_routing=True)` with populated Vision lines:
+    #    - `("financial_table", "formula_or_math")` declines region routing -> full-page VLM (0 crop calls)
+    #    - `("financial_table",)` routes compact table crop -> `+ane-regions` (1 crop call at min_pixels=4096)
+    img_crop_calls = 0
+    img_full_calls = 0
+
+    class _SpyImageOvis:
+        def ocr_image(self, _src: Any, *, page_index: int = 0, min_pixels: int | None = None, **_kw: Any) -> OCRResult:
+            nonlocal img_crop_calls, img_full_calls
+            if min_pixels == 4096:
+                img_crop_calls += 1
+                return OCRResult(
+                    text="| Division | FY2025 | FY2026 |\n| --- | --- | --- |\n| Cloud Services | $1,250.00 | $1,680.00 |",
+                    raw_text="table",
+                    backend_used="ovis:stub",
+                    page_index=int(page_index),
+                    timings=OCRTimings(decode_ms=3.0, total_ms=6.0, generated_tokens=20),
+                )
+            img_full_calls += 1
+            return OCRResult(
+                text="VLM full image",
+                raw_text="VLM full image",
+                backend_used="ovis:stub",
+                page_index=int(page_index),
+                timings=OCRTimings(decode_ms=5.0, total_ms=10.0, generated_tokens=30),
+            )
+
+        def ocr_images(self, srcs: Sequence[Any], *, page_indices: Sequence[int] | None = None, **kw: Any) -> list[OCRResult]:
+            idxs = list(range(len(srcs))) if page_indices is None else [int(i) for i in page_indices]
+            return [self.ocr_image(s, page_index=i, **kw) for s, i in zip(srcs, idxs)]
+
+    class _StaticVision:
+        def __init__(self, reasons: tuple[str, ...]) -> None:
+            self._reasons = reasons
+
+        def recognize_image(self, _src: Any, *, page_index: int = 0, **_kw: Any) -> OCRResult:
+            return OCRResult(
+                text="vision prose + table",
+                raw_text="vision prose + table",
+                backend_used="apple-vision:stub",
+                page_index=int(page_index),
+                lines=table_p.lines,
+                analysis=_mk_pa(self._reasons),
+            )
+
+    blank_img = Image.new("RGB", (1000, 1400), "white")
+    with AutoOCRPipeline(
+        backend="auto",
+        region_routing=True,
+        deskew="off",
+        normalize_faded_scans=False,
+        vision_ocr=_StaticVision(("financial_table", "formula_or_math")),
+        ovis_engine=_SpyImageOvis(),
+    ) as pipe_math:
+        r_math = pipe_math.ocr_image(blank_img)
+    assert r_math.backend_used == "ovis:stub"
+    assert img_full_calls == 1 and img_crop_calls == 0
+
+    with AutoOCRPipeline(
+        backend="auto",
+        region_routing=True,
+        deskew="off",
+        normalize_faded_scans=False,
+        vision_ocr=_StaticVision(("financial_table",)),
+        ovis_engine=_SpyImageOvis(),
+    ) as pipe_fin:
+        r_fin = pipe_fin.ocr_image(blank_img)
+    assert r_fin.backend_used == "ovis:stub+ane-regions"
+    assert img_full_calls == 1 and img_crop_calls == 1
+
+    # 5. Pipeline fail-closed allowlist for `single_column_clean`, disallowed splice reasons, and null-safe reasons:
+    #    - `high_digit_density`, `compact_table_crop`, `tiny_font_scan`, `empty_or_tiny_vision_text`,
+    #      and unknown future reasons MUST refuse `single_column_clean` override (escalate to VLM).
+    #    - `tiny_font_scan`, `compact_table_crop`, `empty_or_tiny_vision_text` MUST also skip `splice_tables`.
+    #    - `escalation_reasons=None` is null-safe (does not crash); `("two_column_layout",)` and
+    #      `("multi_column_table",)` with `path_count=0` stay native.
+    cases: list[tuple[Any, Any, bool, str]] = [
+        (clean_p, ("high_digit_density",), True, "ovis:stub"),
+        (clean_p, ("compact_table_crop",), True, "ovis:stub"),
+        (clean_p, ("tiny_font_scan",), True, "ovis:stub"),
+        (clean_p, ("empty_or_tiny_vision_text",), True, "ovis:stub"),
+        (clean_p, ("future_unrecognized_reason",), True, "ovis:stub"),
+        (table_p, ("tiny_font_scan",), True, "ovis:stub"),
+        (table_p, ("compact_table_crop",), True, "ovis:stub"),
+        (table_p, ("empty_or_tiny_vision_text",), True, "ovis:stub"),
+        (clean_p, None, False, "native"),
+        (clean_p, ("two_column_layout",), True, "native"),
+        (clean_p, ("multi_column_table",), True, "native"),
+    ]
+    synth_pages = [dc_replace(base_p, page_index=i, path_count=0) for i, (base_p, _r, _nv, _exp) in enumerate(cases)]
+
+    idx_state = {"i": 0}
+
+    def _fake_analyze_allowlist(lines: Any, _img: Any, w: int, h: int, *, native_text: bool = False) -> PageAnalysis:
+        cur = idx_state["i"]
+        idx_state["i"] += 1
+        _base_p, reasons, needs_vlm, _exp = cases[cur]
+        return PageAnalysis(
+            width=w,
+            height=h,
+            line_count=len(lines),
+            char_count=400,
+            digit_ratio=0.05,
+            currency_hits=0,
+            mean_confidence=1.0,
+            low_conf_line_ratio=0.0,
+            median_line_height=0.015,
+            inferred_rotation_cw=0,
+            ink_crop_box_px=None,
+            ink_area_ratio=0.6,
+            estimated_columns=2,
+            table_score=0.6,
+            needs_vlm=needs_vlm,
+            escalation_reasons=reasons,
+        )
+
+    class _SpyVisionFullOnly:
+        def recognize_image(self, _src: Any, *, page_index: int = 0, **_kw: Any) -> OCRResult:
+            return OCRResult(
+                text="vision",
+                raw_text="vision",
+                backend_used="apple-vision:stub",
+                page_index=int(page_index),
+                lines=clean_p.lines,
+                analysis=_mk_pa(("formula_or_math",)),
+            )
+
+        def recognize_images(self, srcs: Sequence[Any], *, page_indices: Sequence[int] | None = None, **kw: Any) -> list[OCRResult]:
+            idxs = list(range(len(srcs))) if page_indices is None else [int(i) for i in page_indices]
+            return [self.recognize_image(s, page_index=i, **kw) for s, i in zip(srcs, idxs)]
+
+    monkeypatch.setattr(pipeline_mod, "extract_native_pdf_text", lambda _p, page_indices=None: synth_pages)
+    monkeypatch.setattr(pipeline_mod, "analyze_page_from_lines", _fake_analyze_allowlist)
+    with AutoOCRPipeline(
+        backend="auto",
+        region_routing=True,
+        deskew="off",
+        normalize_faded_scans=False,
+        vision_ocr=_SpyVisionFullOnly(),
+        ovis_engine=_SpyImageOvis(),
+    ) as pipe_allow:
+        monkeypatch.setattr(
+            pipe_allow,
+            "_render_pdf_subset",
+            lambda _p, *, dpi, page_indices=None, **_kw: (
+                [Image.new("RGB", (1000, 1400), "white") for _ in (page_indices or [])],
+                list(page_indices or []),
+                1.0,
+            ),
+        )
+        outs_allow = pipe_allow.ocr_pdf(pdf_path, dpi=100)
+
+    assert [r.backend_used for r in outs_allow] == [exp for _p, _r, _nv, exp in cases]

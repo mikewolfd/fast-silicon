@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 import numpy as np
 
@@ -39,6 +39,29 @@ REGION_CROP_MIN_PIXELS: int = 4096
 # Vector-ruled tables and diagrams draw >= 100 vector paths on zero-image digital PDFs even when
 # text-line heuristics miss table cells; refuse `single_column_clean` certification at/above this count.
 SINGLE_COLUMN_CLEAN_MAX_PATHS: int = 100
+
+
+def _validate_max_single_column_clean_paths(value: Any) -> int:
+    """Validate `max_single_column_clean_paths` as a non-negative integer (rejecting bool/float/None/<0)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(
+            f"max_single_column_clean_paths must be a non-negative int, got {value!r} ({type(value).__name__})"
+        )
+    ival = int(value)
+    if ival < 0:
+        raise ValueError(f"max_single_column_clean_paths must be >= 0, got {ival}")
+    return ival
+
+
+def _normalize_path_count(raw_value: Any) -> int:
+    """Normalize a page `path_count` value to a non-negative int (`None` -> `0`; rejects bool/non-int)."""
+    if raw_value is None:
+        return 0
+    if isinstance(raw_value, (bool, np.bool_)) or not isinstance(raw_value, (int, np.integer)):
+        raise ValueError(
+            f"path_count must be an int or None, got {raw_value!r} ({type(raw_value).__name__})"
+        )
+    return max(0, int(raw_value))
 
 _MATH_SYMBOL_RE = re.compile(
     r"[=±×÷≤≥≠≈∞∑∏∫∂∇√∈∉⊂⊃∪∩→←⇒⇔∀∃αβγδεζηθλμνξπρστφχψωΓΔΘΛΞΠΣΦΨΩ^_\\]|"
@@ -617,13 +640,15 @@ def _passes_region_guards(
     min_prose_lines: int,
     max_vlm_row_frac: float,
     allow_formula_regions: bool,
-    path_count: int = 0,
+    path_count: int | None = 0,
     max_single_column_clean_paths: int = SINGLE_COLUMN_CLEAN_MAX_PATHS,
 ) -> tuple[bool, str]:
     """Validate that VLM regions are compact, non-fragmented, and leave enough clean prose."""
+    eff_max_clean_paths = _validate_max_single_column_clean_paths(max_single_column_clean_paths)
+    eff_path_count = _normalize_path_count(path_count)
     vlm_groups = [g for g in grouped if g[0] != "prose"]
     if not vlm_groups:
-        if int(path_count) >= max(0, int(max_single_column_clean_paths)):
+        if eff_path_count >= eff_max_clean_paths:
             return False, "vector_dense"
         return False, "single_column_clean"
     if not allow_formula_regions and any(g[0] == "formula" for g in vlm_groups):
@@ -687,6 +712,9 @@ def analyze_digital_pdf_splice(
         or dense vector-path (`path_count >= max_single_column_clean_paths`) page -> escalate full-page
     Each `segment_specs` element is `(kind, markdown, norm_box, prompt, line_count)`.
     """
+    eff_max_clean_paths = _validate_max_single_column_clean_paths(max_single_column_clean_paths)
+    path_count = _normalize_path_count(getattr(page, "path_count", 0))
+
     if (
         page.native_control_char_count > 0
         or page.native_garbled_ratio >= 0.02
@@ -704,9 +732,6 @@ def analyze_digital_pdf_splice(
     grouped, row_kinds, rows, _med_h = _classify_rows_and_group(clean_lines)
     if not grouped:
         return [], "not_eligible"
-
-    path_count = int(getattr(page, "path_count", 0) or 0)
-    eff_max_clean_paths = max(0, int(max_single_column_clean_paths))
 
     ok_guards, reason = _passes_region_guards(
         grouped,
@@ -774,7 +799,7 @@ def extract_escalation_regions(
         return [], False
 
     if vision_res.analysis is not None:
-        reasons = set(vision_res.analysis.escalation_reasons)
+        reasons = set(vision_res.analysis.escalation_reasons or ())
         if reasons & {"low_vision_confidence", "tiny_font_scan", "blank_fill_form", "dot_leader_toc"}:
             return [], False
         if (not allow_formula_regions) and ("formula_or_math" in reasons):
