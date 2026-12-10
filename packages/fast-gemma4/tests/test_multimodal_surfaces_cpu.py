@@ -271,6 +271,14 @@ def test_gemma4_cli_all_four_surfaces_multimodal_flags_and_dispatch_cpu(
     finally:
         srv_roll.close()
 
+    # Single-str allowed_image_root on synthetic Namespace must still confine to img_root (never '/')
+    args_roll.allowed_image_root = str(img_root)
+    srv_roll_str = gemma4_cli._build_serve_server(args_roll, spy_eng)
+    try:
+        assert srv_roll_str.adapter.allowed_image_roots == (img_root.resolve(),)
+    finally:
+        srv_roll_str.close()
+
 
 def test_real_gemma4_engine_multimodal_batch_across_serve_extract_parquet_bidir_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

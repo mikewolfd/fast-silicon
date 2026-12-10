@@ -335,6 +335,7 @@ def _build_serve_server(
     raw_max_body = getattr(args, "max_body_bytes", None)
     if getattr(args, "rolling_sse", False):
         from fast_shared.rolling_server import RollingChatHTTPServer, RollingOpenAIChatAdapter
+        from fast_shared.server import _normalize_allowed_image_roots
 
         adapter = RollingOpenAIChatAdapter(
             eng,
@@ -347,11 +348,7 @@ def _build_serve_server(
         )
         adapter.default_max_soft_tokens = int(eff_max_soft_tokens) if eff_max_soft_tokens is not None else 280
         adapter.allow_local_image_files = allow_local_imgs
-        adapter.allowed_image_roots = (
-            tuple(Path(r).expanduser().resolve() for r in allowed_roots)
-            if allowed_roots is not None
-            else None
-        )
+        adapter.allowed_image_roots = _normalize_allowed_image_roots(allowed_roots)
         server_kw: dict[str, Any] = {}
         if raw_max_body is not None:
             server_kw["max_body_bytes"] = int(raw_max_body)
@@ -1373,7 +1370,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--idle-unload-sec",
         type=float,
         default=None,
-        help="Run engine in an isolated worker subprocess and auto-unload after N idle seconds (reclaims ~98.8%% UMA RAM)",
+        help="Run engine in an isolated worker subprocess and auto-unload after N idle seconds (reclaims ~98.8%% UMA RAM; multimodal /v1/chat/completions requires a resident engine and fails closed with HTTP 400)",
     )
     sv.add_argument(
         "--rolling-sse",

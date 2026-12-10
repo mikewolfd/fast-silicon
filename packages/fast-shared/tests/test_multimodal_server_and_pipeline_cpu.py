@@ -24,6 +24,7 @@ from fast_shared.pipeline_llm import (
     ExtractRetryRequest,
     extract_jsonl,
     extract_parquet,
+    run_deferred_retries,
 )
 from fast_shared.rolling_server import RollingChatHTTPServer, RollingOpenAIChatAdapter
 from fast_shared.server import (
@@ -223,6 +224,7 @@ class _FakeMultimodalEngine:
                     "prompts": list(prompts),
                     "images_list": [list(ims) for ims in images_list],
                     "max_soft_tokens": max_soft_tokens,
+                    "kv_i8": kv_i8,
                     "json_schema": json_schema,
                     "per_doc_grammars": per_doc_grammars,
                     "max_tokens": max_tokens,
@@ -379,6 +381,53 @@ class _TextOnlyEngine:
             for _ in prompts
         ]
         return SimpleNamespace(items=items, stats={"docs": len(items), "decode_sec": 0.01})
+
+
+class _TextOnlyCatchAllGenerateEngine:
+    """Text-only engine whose `generate(self, prompt, **kwargs)` has catch-all `**kwargs` (must fail closed)."""
+
+    model_name = "mock-text-catchall"
+    default_mode = "gpu"
+    ane_available = False
+
+    def generate_batch(self, prompts: list[Any], **kwargs: Any) -> Any:
+        _ = (prompts, kwargs)
+        raise AssertionError("generate_batch must not be called for multimodal requests")
+
+    def generate(self, prompt: Any, **kwargs: Any) -> Any:
+        _ = (prompt, kwargs)
+        raise AssertionError("generate(..., **kwargs) catch-all must fail closed for multimodal requests")
+
+
+class _StreamingMultimodalEngine(_FakeMultimodalEngine):
+    """Engine implementing strict `generate_chat_stream(messages, *, images=..., tools=...)` (no `**kwargs`)."""
+
+    model_name = "mock-stream-mm"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stream_calls: list[dict[str, Any]] = []
+
+    def generate_chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        images: list[Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+    ) -> Any:
+        self.stream_calls.append(
+            {
+                "messages": messages,
+                "images": list(images or []),
+                "tools": tools,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+        )
+        yield {"delta": '{"streamed":"mm"}', "finish_reason": None}
+        yield {"delta": "", "finish_reason": "stop", "prompt_tokens": 18, "completion_tokens": 5}
 
 
 # ---------------------------------------------------------------------------
@@ -701,7 +750,116 @@ def test_server_multimodal_ssrf_size_bomb_and_local_path_guards_cpu(tmp_path: Pa
             allowed_image_roots=[allowed_dir],
         )
 
-    # 3. Opt-in local files with root confinement: valid file works, traversal/symlink/outside/SSRF fail closed!
+    # 2b. max_total_image_bytes cap: two valid images each < max_image_bytes whose sum > max_total_image_bytes -> 413
+    p_mid = _make_png_bytes(16, 16, (10, 20, 30))
+    # Ensure p_mid is non-trivial; set per-image cap > len(p_mid) and total cap < 2 * len(p_mid)
+    assert len(p_mid) > 40
+    mid_uri = _to_data_uri(p_mid, "image/png")
+    adapter_tot = OpenAIChatAdapter(
+        eng,
+        model_name="gemma4-tot",
+        max_image_bytes=len(p_mid) + 64,
+        max_total_image_bytes=len(p_mid) + 10,
+        max_images_per_request=4,
+    )
+    with ManagedHTTPServer(
+        make_chat_handler(adapter_tot), host="127.0.0.1", port=0, mlx_cache_limit_mb=None, use_wired_limit=False
+    ) as srv:
+        st_tot, _, raw_tot = _http_req(
+            srv.host,
+            srv.port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "gemma4-tot",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": mid_uri}},
+                            {"type": "image_url", "image_url": {"url": mid_uri}},
+                        ],
+                    }
+                ],
+            },
+        )
+        assert st_tot == 413, f"Expected 413 on max_total_image_bytes, got {st_tot}: {raw_tot}"
+
+    # 2c. RFC 2045 CRLF-wrapped base64 near cap still decodes cleanly
+    b64_raw_mid = base64.b64encode(p_mid).decode("ascii")
+    b64_wrapped = "\r\n".join(b64_raw_mid[i : i + 64] for i in range(0, len(b64_raw_mid), 64))
+    _, wrapped_imgs = parse_openai_multimodal_messages(
+        [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_wrapped}"}}]}],
+        max_image_bytes=len(p_mid),
+    )
+    assert wrapped_imgs is not None and len(wrapped_imgs) == 1 and wrapped_imgs[0].size == (16, 16)
+
+    # 2d. allowed_image_roots normalization guards (P1-1: single str must NEVER iterate chars to '/'!)
+    for bad_roots in (b"/tmp", [b"/tmp"]):
+        with pytest.raises(TypeError):
+            OpenAIChatAdapter(eng, allow_local_image_files=True, allowed_image_roots=bad_roots)  # type: ignore[arg-type]
+    for empty_roots in ("", "   ", [""]):
+        with pytest.raises(ValueError):
+            OpenAIChatAdapter(eng, allow_local_image_files=True, allowed_image_roots=empty_roots)
+    with pytest.raises(ValueError):
+        OpenAIChatAdapter(eng, default_max_soft_tokens="280")  # type: ignore[arg-type]
+
+    # Single string allowed_image_roots=str(allowed_dir) admits ok_png and REJECTS outside_png!
+    adapter_single_root = OpenAIChatAdapter(
+        eng,
+        model_name="gemma4-single-root",
+        allow_local_image_files=True,
+        allowed_image_roots=str(allowed_dir),
+    )
+    assert adapter_single_root.allowed_image_roots == (allowed_dir.resolve(),)
+    with ManagedHTTPServer(
+        make_chat_handler(adapter_single_root), host="127.0.0.1", port=0, mlx_cache_limit_mb=None, use_wired_limit=False
+    ) as srv:
+        st_in, _, _ = _http_req(
+            srv.host,
+            srv.port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "gemma4-single-root",
+                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": str(ok_png)}}]}],
+            },
+        )
+        assert st_in == 200
+        st_out, _, raw_out = _http_req(
+            srv.host,
+            srv.port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "gemma4-single-root",
+                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": str(outside_png)}}]}],
+            },
+        )
+        assert st_out == 400, f"Single-str root bypassed confinement! Got {st_out}: {raw_out}"
+
+    # Direct parse_openai_multimodal_messages with single-str root also confines strictly
+    _, single_imgs = parse_openai_multimodal_messages(
+        [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": str(ok_png)}}]}],
+        allow_local_image_files=True,
+        allowed_image_roots=str(allowed_dir),
+    )
+    assert single_imgs is not None and len(single_imgs) == 1
+    with pytest.raises(ValueError, match="outside allowed image roots"):
+        parse_openai_multimodal_messages(
+            [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": str(outside_png)}}]}],
+            allow_local_image_files=True,
+            allowed_image_roots=str(allowed_dir),
+        )
+
+    # 3. Opt-in local files with root confinement: valid file works; traversal, symlink, directory, symlink loop, outside & SSRF fail closed with 400 (never 500)!
+    loop_a = allowed_dir / "loop_a.png"
+    loop_b = allowed_dir / "loop_b.png"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    subdir = allowed_dir / "nested_dir"
+    subdir.mkdir()
+
     adapter_local = OpenAIChatAdapter(
         eng,
         model_name="gemma4-local",
@@ -729,6 +887,10 @@ def test_server_multimodal_ssrf_size_bomb_and_local_path_guards_cpu(tmp_path: Pa
             str(escape_link),
             f"file://evil.example{ok_png}",
             str(bad_txt),
+            str(allowed_dir),
+            str(subdir),
+            str(loop_a),
+            str(allowed_dir / "missing.png"),
             "https://example.com/still_blocked.png",
         ):
             st_blk, _, raw_blk = _http_req(
@@ -744,10 +906,11 @@ def test_server_multimodal_ssrf_size_bomb_and_local_path_guards_cpu(tmp_path: Pa
             assert st_blk == 400, f"Expected 400 for blocked local/remote url={blocked!r}, got {st_blk}: {raw_blk}"
 
 
-def test_server_multimodal_fallbacks_sse_rolling_unified_and_anthropic_cpu() -> None:
-    """Verify generate(..., images=...) fallback, text-only 400, SSE streaming, Rolling server, Unified, and Anthropic."""
+def test_server_multimodal_fallbacks_sse_rolling_and_unified_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify generate(..., images=...) fallback, fail-closed catch-all **kwargs, direct multimodal SSE + tools, Rolling/Unified servers, and ManagedHTTPServer lifecycle."""
     png_uri = _to_data_uri(_make_png_bytes(8, 8, (100, 150, 200)), "image/png")
-    b64_raw = png_uri.split(",", 1)[1]
 
     # 1. Fallback to engine.generate(..., images=...) when generate_multimodal_batch is absent
     fb_eng = _FallbackGenerateOnlyEngine()
@@ -778,27 +941,72 @@ def test_server_multimodal_fallbacks_sse_rolling_unified_and_anthropic_cpu() -> 
         assert parsed == {"via": "generate_fallback", "n_images": 1, "soft": DEFAULT_MAX_SOFT_TOKENS}
         assert len(fb_eng.generate_calls) == 1 and len(fb_eng.batch_calls) == 0
 
-    # 2. Text-only engine returns clean 400 (never 500) on multimodal request
-    txt_eng = _TextOnlyEngine()
-    txt_adapter = OpenAIChatAdapter(txt_eng, model_name="text-only")
+    # 2. Text-only engines (including catch-all `generate(prompt, **kwargs)`) return clean 400 (never 500) on multimodal request
+    for txt_eng in (_TextOnlyEngine(), _TextOnlyCatchAllGenerateEngine()):
+        txt_adapter = OpenAIChatAdapter(txt_eng, model_name="text-only")
+        with ManagedHTTPServer(
+            make_chat_handler(txt_adapter), host="127.0.0.1", port=0, mlx_cache_limit_mb=None, use_wired_limit=False
+        ) as srv:
+            st_400, _, raw_400 = _http_req(
+                srv.host,
+                srv.port,
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": "text-only",
+                    "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": png_uri}}]}],
+                },
+            )
+            assert st_400 == 400
+            assert "does not support multimodal" in raw_400
+
+    # 2b. Engine with explicit `generate_chat_stream(messages, *, images=..., tools=...)` streams directly via OpenAIChatAdapter (P2-1)
+    stream_eng = _StreamingMultimodalEngine()
+    stream_adapter = OpenAIChatAdapter(stream_eng, model_name="stream-mm")
+    sample_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup_sku",
+                "description": "Look up product SKU",
+                "parameters": {"type": "object", "properties": {"sku": {"type": "string"}}},
+            },
+        }
+    ]
     with ManagedHTTPServer(
-        make_chat_handler(txt_adapter), host="127.0.0.1", port=0, mlx_cache_limit_mb=None, use_wired_limit=False
+        make_chat_handler(stream_adapter), host="127.0.0.1", port=0, mlx_cache_limit_mb=None, use_wired_limit=False
     ) as srv:
-        st_400, _, raw_400 = _http_req(
+        st_ds, hdrs_ds, raw_ds = _http_req(
             srv.host,
             srv.port,
             "POST",
             "/v1/chat/completions",
             {
-                "model": "text-only",
-                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": png_uri}}]}],
+                "model": "stream-mm",
+                "stream": True,
+                "tools": sample_tools,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": png_uri}},
+                            {"type": "text", "text": "find sku"},
+                        ],
+                    }
+                ],
             },
         )
-        assert st_400 == 400
-        assert "does not support multimodal" in raw_400
+        assert st_ds == 200, f"Direct multimodal SSE failed: {st_ds}: {raw_ds}"
+        assert "text/event-stream" in hdrs_ds.get("content-type", "")
+        assert "data: [DONE]" in raw_ds
+        assert len(stream_eng.stream_calls) == 1 and len(stream_eng.mm_calls) == 0
+        assert len(stream_eng.stream_calls[0]["images"]) == 1
+        assert stream_eng.stream_calls[0]["images"][0].size == (8, 8)
+        assert stream_eng.stream_calls[0]["tools"] is not None
+        assert stream_eng.stream_calls[0]["tools"][0]["function"]["name"] == "lookup_sku"
 
-    # 3. Multimodal SSE streaming on RollingOpenAIChatAdapter safely bypasses text-only stream dispatcher
-    mm_eng = _FakeMultimodalEngine()
+    # 3. Multimodal SSE streaming on RollingOpenAIChatAdapter safely bypasses text-only stream dispatcher (even when engine has generate_chat_stream)
+    mm_eng = _StreamingMultimodalEngine()
     rolling_adapter = RollingOpenAIChatAdapter(mm_eng, model_name="rolling-mm")
     with RollingChatHTTPServer(
         rolling_adapter, host="127.0.0.1", port=0, mlx_cache_limit_mb=None, use_wired_limit=False
@@ -811,6 +1019,7 @@ def test_server_multimodal_fallbacks_sse_rolling_unified_and_anthropic_cpu() -> 
             {
                 "model": "rolling-mm",
                 "stream": True,
+                "tools": sample_tools,
                 "messages": [
                     {
                         "role": "user",
@@ -826,9 +1035,9 @@ def test_server_multimodal_fallbacks_sse_rolling_unified_and_anthropic_cpu() -> 
         assert "text/event-stream" in hdrs_sse.get("content-type", "")
         assert "data: [DONE]" in raw_sse
         assert '"kind": "multimodal"' in raw_sse or '\\"kind\\": \\"multimodal\\"' in raw_sse
-        assert len(mm_eng.mm_calls) == 1
+        assert len(mm_eng.mm_calls) == 1 and len(mm_eng.stream_calls) == 0
 
-    # 4. UnifiedOpenAIServer with raw engine (`dispatch_chat_completion`) + Anthropic `/v1/messages` image block
+    # 4. UnifiedOpenAIServer with raw engine (`dispatch_chat_completion`) for non-stream, SSE, and SSRF guard
     raw_eng = _FakeMultimodalEngine()
     with UnifiedOpenAIServer(
         chat_engines={"raw-mm": raw_eng},
@@ -904,7 +1113,7 @@ def test_server_multimodal_fallbacks_sse_rolling_unified_and_anthropic_cpu() -> 
         )
         assert st_ussrf == 400
 
-    # 5. Calling ManagedHTTPServer.close() before start() must never deadlock
+    # 5. Calling ManagedHTTPServer.close() before start() must never deadlock, and start() after close() raises RuntimeError (P2-2)
     unstarted = ManagedHTTPServer(
         make_chat_handler(OpenAIChatAdapter(raw_eng, model_name="raw-mm")),
         host="127.0.0.1",
@@ -913,6 +1122,23 @@ def test_server_multimodal_fallbacks_sse_rolling_unified_and_anthropic_cpu() -> 
         use_wired_limit=False,
     )
     unstarted.close()
+    unstarted.close()  # idempotent
+    with pytest.raises(RuntimeError, match="already closed"):
+        unstarted.start()
+
+    # If thread.start() raises, _started remains False so close() still exits cleanly without deadlocking
+    failed_start = ManagedHTTPServer(
+        make_chat_handler(OpenAIChatAdapter(raw_eng, model_name="raw-mm")),
+        host="127.0.0.1",
+        port=0,
+        mlx_cache_limit_mb=None,
+        use_wired_limit=False,
+    )
+    monkeypatch.setattr(threading.Thread, "start", lambda _self: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        failed_start.start()
+    monkeypatch.undo()
+    failed_start.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1214,3 +1440,185 @@ def test_extract_parquet_multimodal_per_doc_grammars_and_ssrf_cpu(tmp_path: Path
             mlx_cache_limit_mb=None,
             use_wired_limit=False,
         )
+
+
+def test_pipeline_multimodal_review_guards_retries_kv_i8_and_base_dir_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify catch-all generate fail-closed (P1-2), retry max_soft_tokens sub-grouping (P2-3), plain data-URI retry + kv_i8='auto' normalization (P2-4), Parquet inline retry (P2-5), and base_dir precedence."""
+    png_red = _make_png_bytes(10, 8, (220, 10, 10))
+    png_green = _make_png_bytes(10, 8, (10, 220, 10))
+    uri_red = _to_data_uri(png_red, "image/png")
+
+    # 1. Catch-all `generate(prompt, **kwargs)` fails closed in both extract_jsonl & extract_parquet (P1-2)
+    catchall_eng = _TextOnlyCatchAllGenerateEngine()
+    in_j = tmp_path / "catchall.jsonl"
+    in_j.write_text(json.dumps({"text": "hi", "img": uri_red}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="does not support multimodal"):
+        extract_jsonl(
+            catchall_eng,
+            in_j,
+            tmp_path / "catchall_out.jsonl",
+            system_prompt="Extract.",
+            image_key="img",
+            mlx_cache_limit_mb=None,
+            use_wired_limit=False,
+        )
+    in_p = tmp_path / "catchall.parquet"
+    pq.write_table(pa.table({"text": ["hi"], "img": pa.array([png_red], type=pa.binary())}), in_p)
+    with pytest.raises(ValueError, match="does not support multimodal"):
+        extract_parquet(
+            catchall_eng,
+            in_p,
+            tmp_path / "catchall_out.parquet",
+            system_prompt="Extract.",
+            image_col="img",
+            mlx_cache_limit_mb=None,
+            use_wired_limit=False,
+        )
+
+    # 2. run_deferred_retries sub-groups distinct max_soft_tokens & accepts plain data: URIs directly (P2-3, P2-4)
+    eng = _FakeMultimodalEngine()
+    retry_reqs = [
+        ExtractRetryRequest(
+            row_index=0,
+            prompt="doc_a",
+            system_prompt="Extract.",
+            json_schema={"type": "object"},
+            json_schema_dict={"type": "object"},
+            attempt=1,
+            max_tokens=128,
+            finish_reason="length",
+            valid_json=False,
+            valid_schema=False,
+            extractconf_risk=1.0,
+            images=(uri_red,),
+            max_soft_tokens=140,
+        ),
+        ExtractRetryRequest(
+            row_index=1,
+            prompt="doc_b",
+            system_prompt="Extract.",
+            json_schema={"type": "object"},
+            json_schema_dict={"type": "object"},
+            attempt=1,
+            max_tokens=128,
+            finish_reason="length",
+            valid_json=False,
+            valid_schema=False,
+            extractconf_risk=1.0,
+            images=(uri_red,),
+            max_soft_tokens=560,
+        ),
+    ]
+    retry_res = run_deferred_retries(eng, retry_reqs, retry_max_tokens=256)
+    assert len(retry_res) == 2
+    assert len(eng.mm_calls) == 2
+    assert [c["max_soft_tokens"] for c in eng.mm_calls] == [140, 560]
+    p0 = json.loads(retry_res[0]["text"])
+    p1 = json.loads(retry_res[1]["text"])
+    assert p0["soft"] == 140 and p0["images"][0].startswith("pil:10x8:RGB:220")
+    assert p1["soft"] == 560 and p1["images"][0].startswith("pil:10x8:RGB:220")
+
+    # Invalid max_soft_tokens in ExtractRetryRequest fails closed
+    bad_retry = [
+        ExtractRetryRequest(
+            row_index=0,
+            prompt="doc_bad",
+            system_prompt="Extract.",
+            json_schema=None,
+            json_schema_dict=None,
+            attempt=1,
+            max_tokens=128,
+            finish_reason="length",
+            valid_json=False,
+            valid_schema=False,
+            extractconf_risk=1.0,
+            images=(uri_red,),
+            max_soft_tokens=0,
+        )
+    ]
+    with pytest.raises(ValueError, match="max_soft_tokens"):
+        run_deferred_retries(eng, bad_retry, retry_max_tokens=256)
+
+    # 3. Deferred retry emitted by extract_jsonl stores plain data-URI string (no internal sentinel tuple!) (P2-4)
+    eng_def = _FakeMultimodalEngine()
+    eng_def._fail_once_ids.add("hi")
+    captured_deferred: list[ExtractRetryRequest] = []
+    extract_jsonl(
+        eng_def,
+        in_j,
+        tmp_path / "def_out.jsonl",
+        system_prompt="Extract.",
+        json_schema={"type": "object"},
+        image_key="img",
+        defer_retries=True,
+        deferred_retries=captured_deferred,
+        mlx_cache_limit_mb=None,
+        use_wired_limit=False,
+    )
+    assert len(captured_deferred) == 1
+    assert captured_deferred[0].images == (uri_red,)
+    assert all(isinstance(x, str) and x.startswith("data:image/png;base64,") for x in captured_deferred[0].images)
+
+    # 4. kv_i8="auto" normalizes to None (not "auto" / truthy True) & Parquet max_retries=1 inline retry keeps image (P2-4, P2-5)
+    eng_pq = _FakeMultimodalEngine()
+    eng_pq._fail_once_ids.add("row_retry")
+    in_retry_pq = tmp_path / "retry_inline.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": ["a0", "a1"],
+                "text": ["row_ok", "row_retry"],
+                "img": pa.array([png_red, png_green], type=pa.binary()),
+            }
+        ),
+        in_retry_pq,
+    )
+    out_retry_pq = tmp_path / "retry_inline_out.parquet"
+    summary_retry = extract_parquet(
+        eng_pq,
+        in_retry_pq,
+        out_retry_pq,
+        system_prompt="Extract.",
+        json_schema={"type": "object"},
+        image_col="img",
+        max_retries=1,
+        kv_i8="auto",
+        mlx_cache_limit_mb=None,
+        use_wired_limit=False,
+    )
+    assert summary_retry.docs_processed == 2
+    assert summary_retry.valid_schema == 2
+    assert summary_retry.retries_attempted == 1
+    assert summary_retry.retries_succeeded == 1
+    assert len(eng_pq.mm_calls) == 2
+    assert eng_pq.mm_calls[0]["kv_i8"] is None
+    assert eng_pq.mm_calls[1]["kv_i8"] is None
+    retried_resps = [json.loads(x) for x in pq.read_table(out_retry_pq)["response_text"].to_pylist()]
+    assert retried_resps[1]["kind"] == "multimodal"
+    assert retried_resps[1]["images"][0].startswith("pil:10x8:RGB:10")
+
+    # 5. Relative image path in JSONL resolves against input file's base_dir BEFORE CWD shadowing (Nit)
+    cwd_dir = tmp_path / "cwd_dir"
+    data_dir = tmp_path / "data_dir"
+    cwd_dir.mkdir()
+    data_dir.mkdir()
+    (cwd_dir / "same.png").write_bytes(png_red)
+    (data_dir / "same.png").write_bytes(png_green)
+    in_rel = data_dir / "rel.jsonl"
+    in_rel.write_text(json.dumps({"text": "check", "img": "same.png"}) + "\n", encoding="utf-8")
+    monkeypatch.chdir(cwd_dir)
+    eng_rel = _FakeMultimodalEngine()
+    extract_jsonl(
+        eng_rel,
+        in_rel,
+        tmp_path / "rel_out.jsonl",
+        system_prompt="Extract.",
+        image_key="img",
+        mlx_cache_limit_mb=None,
+        use_wired_limit=False,
+    )
+    assert len(eng_rel.mm_calls) == 1
+    resolved_img = Path(eng_rel.mm_calls[0]["images_list"][0][0])
+    assert resolved_img.resolve() == (data_dir / "same.png").resolve()

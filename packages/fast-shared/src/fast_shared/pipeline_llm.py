@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .bench import clear_mlx_arena, wired_limit
-from .embeddings import accepts_kwarg, set_mlx_cache_limit
+from .embeddings import set_mlx_cache_limit
 from .extractconf import ExtractConfCalibrator, compute_extractconf_risk, parse_json_schema_dict
 from .parquet_pipeline import (
     DEFAULT_TEXT_COLUMNS,
@@ -42,6 +42,7 @@ from .runtime_lessons import (
 DEFAULT_MAX_SOFT_TOKENS = 280  # Gemma-4 aspect-preserving budget (Row 125/129)
 DEFAULT_PIPELINE_MAX_IMAGE_BYTES = 32 * 1024 * 1024  # 32 MiB encoded image cap
 DEFAULT_PIPELINE_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP decompression-bomb ceiling
+_PIPELINE_ALLOWED_IMAGE_FORMATS: tuple[str, ...] = ("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF")
 _PIPELINE_DISALLOWED_REMOTE_SCHEMES: frozenset[str] = frozenset(
     {
         "http",
@@ -1000,7 +1001,7 @@ def _normalize_raw_image_cell(raw_val: Any, *, base_dir: Path | None = None) -> 
             raise ValueError("Remote scheme-relative image URL is disallowed (SSRF protection)")
         lower = s.lower()
         if lower.startswith("data:"):
-            return [("__fast_data_uri__", s)]
+            return [s]
         parts = urlsplit(s)
         scheme = parts.scheme.lower()
         if scheme in _PIPELINE_DISALLOWED_REMOTE_SCHEMES or (scheme and scheme != "file"):
@@ -1017,7 +1018,7 @@ def _normalize_raw_image_cell(raw_val: Any, *, base_dir: Path | None = None) -> 
             p = Path(raw_path).expanduser()
         else:
             p = Path(s).expanduser()
-        if not p.is_absolute() and base_dir is not None and not p.exists():
+        if not p.is_absolute() and base_dir is not None:
             cand = base_dir / p
             if cand.exists():
                 p = cand
@@ -1071,30 +1072,27 @@ def _decode_pipeline_image_bytes(
             f"Image bytes payload ({len(raw_bytes)} bytes) exceeds limit ({int(max_image_bytes)} bytes)"
         )
     import io
-    import warnings
 
     from PIL import Image as _PILImage, ImageOps as _PILImageOps, UnidentifiedImageError
 
     from .vision_preprocess import ensure_rgb_white_background
 
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", _PILImage.DecompressionBombWarning)
-            with _PILImage.open(io.BytesIO(raw_bytes)) as opened:
-                w, h = opened.size
-                if w <= 0 or h <= 0:
-                    raise ValueError(f"Invalid image dimensions: {(w, h)}")
-                if int(max_image_pixels) > 0 and (int(w) * int(h)) > int(max_image_pixels):
-                    raise ValueError(
-                        f"Image pixel count ({w}x{h}={w * h}) exceeds max_image_pixels ({int(max_image_pixels)})"
-                    )
-                transposed = _PILImageOps.exif_transpose(opened)
-                rgb = ensure_rgb_white_background(transposed)
-                out = rgb.copy() if rgb is opened else rgb
-                if transposed is not opened and transposed is not rgb:
-                    transposed.close()
-                return out
-    except (_PILImage.DecompressionBombError, _PILImage.DecompressionBombWarning) as exc:
+        with _PILImage.open(io.BytesIO(raw_bytes), formats=_PIPELINE_ALLOWED_IMAGE_FORMATS) as opened:
+            w, h = opened.size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"Invalid image dimensions: {(w, h)}")
+            if int(max_image_pixels) > 0 and (int(w) * int(h)) > int(max_image_pixels):
+                raise ValueError(
+                    f"Image pixel count ({w}x{h}={w * h}) exceeds max_image_pixels ({int(max_image_pixels)})"
+                )
+            transposed = _PILImageOps.exif_transpose(opened)
+            rgb = ensure_rgb_white_background(transposed)
+            out = rgb.copy() if rgb is opened else rgb
+            if transposed is not opened and transposed is not rgb:
+                transposed.close()
+            return out
+    except _PILImage.DecompressionBombError as exc:
         raise ValueError(f"Image exceeds decompression pixel limit: {exc}") from exc
     except (UnidentifiedImageError, OSError, SyntaxError) as exc:
         raise ValueError(f"Invalid or corrupted image bytes: {exc}") from exc
@@ -1108,16 +1106,11 @@ def _materialize_batch_images(raw_images_list: Sequence[Sequence[Any]]) -> list[
         for item in row_imgs:
             if isinstance(item, bytes):
                 out_row.append(_decode_pipeline_image_bytes(item))
-            elif (
-                isinstance(item, tuple)
-                and len(item) == 2
-                and item[0] == "__fast_data_uri__"
-                and isinstance(item[1], str)
-            ):
+            elif isinstance(item, str) and item.strip().lower().startswith("data:"):
                 from .server import _decode_image_url_bounded
 
                 img, _ = _decode_image_url_bounded(
-                    item[1],
+                    item,
                     allow_local_image_files=False,
                     max_image_bytes=DEFAULT_PIPELINE_MAX_IMAGE_BYTES,
                     max_image_pixels=DEFAULT_PIPELINE_MAX_IMAGE_PIXELS,
@@ -1165,7 +1158,7 @@ def _generate_multimodal_batch_with_schema_fallback(
     elif callable(gb_fn) and _fn_accepts_explicit_kwarg(gb_fn, "images_list"):
         dispatch_kind = "generate_batch_images"
         target_fn = gb_fn
-    elif callable(gen_fn) and accepts_kwarg(gen_fn, "images"):
+    elif callable(gen_fn) and _fn_accepts_explicit_kwarg(gen_fn, "images"):
         dispatch_kind = "generate_single"
         target_fn = gen_fn
     else:
@@ -1177,6 +1170,9 @@ def _generate_multimodal_batch_with_schema_fallback(
     eff_max_tokens = int(base_gen_kw.get("max_tokens", 0) or 0)
     chunk_sz = max(1, int(eff_b_slots))
     accepts_per_doc = dispatch_kind != "generate_single" and _fn_accepts_explicit_kwarg(target_fn, "per_doc_grammars")
+    norm_base_kw = dict(base_gen_kw)
+    if "kv_i8" in norm_base_kw and not isinstance(norm_base_kw["kv_i8"], bool):
+        norm_base_kw["kv_i8"] = None
 
     def _run_chunk(
         sub_prompts: list[str],
@@ -1189,7 +1185,7 @@ def _generate_multimodal_batch_with_schema_fallback(
         mat_imgs = _materialize_batch_images(sub_raw_imgs)
         if dispatch_kind == "generate_single":
             t0 = time.perf_counter()
-            base_kw = _filter_pipeline_callable_kwargs(target_fn, {**base_gen_kw, "max_soft_tokens": eff_soft})
+            base_kw = _filter_pipeline_callable_kwargs(target_fn, {**norm_base_kw, "max_soft_tokens": eff_soft})
             base_kw.pop("batch_size", None)
             base_kw.pop("per_doc_grammars", None)
             items_single: list[Any] = []
@@ -1211,7 +1207,7 @@ def _generate_multimodal_batch_with_schema_fallback(
                 "multimodal_fallback": True,
             }
 
-        kw = dict(base_gen_kw)
+        kw = dict(norm_base_kw)
         kw["max_soft_tokens"] = eff_soft
         kw["batch_size"] = min(len(sub_prompts), chunk_sz)
         kw["json_schema"] = single_schema
@@ -1508,13 +1504,16 @@ def run_deferred_retries(
                     dec_sec += float((getattr(res_b, "stats", {}) or {}).get("decode_sec", 0.0))
 
             if mm_pos:
-                mm_prompts = [prompts[p] for p in mm_pos]
-                mm_imgs = [row_imgs[p] for p in mm_pos]
-                mm_schemas = [entry_schemas[p] for p in mm_pos]
-                mm_soft = next(
-                    (req_list[group_indices[p]].max_soft_tokens for p in mm_pos if req_list[group_indices[p]].max_soft_tokens is not None),
-                    clean_extra.get("max_soft_tokens"),
-                )
+                default_mm_soft = _validate_max_soft_tokens(clean_extra.get("max_soft_tokens"))
+                mm_by_soft: dict[int, list[int]] = {}
+                for p in mm_pos:
+                    req_soft = _validate_max_soft_tokens(req_list[group_indices[p]].max_soft_tokens)
+                    eff_soft = (
+                        req_soft
+                        if req_soft is not None
+                        else (default_mm_soft if default_mm_soft is not None else DEFAULT_MAX_SOFT_TOKENS)
+                    )
+                    mm_by_soft.setdefault(eff_soft, []).append(p)
                 mm_gen_kw: dict[str, Any] = {
                     "system_prompt": sys_p,
                     "max_tokens": budget,
@@ -1524,19 +1523,23 @@ def run_deferred_retries(
                 }
                 if speculative is not None:
                     mm_gen_kw["speculative"] = speculative
-                res_mm = _generate_multimodal_batch_with_schema_fallback(
-                    engine,
-                    mm_prompts,
-                    mm_imgs,
-                    entry_schemas=mm_schemas,
-                    fallback_schema=mm_schemas[0] if len(mm_schemas) == 1 else None,
-                    base_gen_kw=mm_gen_kw,
-                    eff_b_slots=eff_slots,
-                    max_soft_tokens=mm_soft,
-                )
-                for sub_i, pos_i in enumerate(mm_pos):
-                    out_items[pos_i] = res_mm.items[sub_i]
-                dec_sec += float((getattr(res_mm, "stats", {}) or {}).get("decode_sec", 0.0))
+                for eff_soft, sub_pos in mm_by_soft.items():
+                    mm_prompts = [prompts[p] for p in sub_pos]
+                    mm_imgs = [row_imgs[p] for p in sub_pos]
+                    mm_schemas = [entry_schemas[p] for p in sub_pos]
+                    res_mm = _generate_multimodal_batch_with_schema_fallback(
+                        engine,
+                        mm_prompts,
+                        mm_imgs,
+                        entry_schemas=mm_schemas,
+                        fallback_schema=mm_schemas[0] if len(mm_schemas) == 1 else None,
+                        base_gen_kw=mm_gen_kw,
+                        eff_b_slots=eff_slots,
+                        max_soft_tokens=eff_soft,
+                    )
+                    for sub_i, pos_i in enumerate(sub_pos):
+                        out_items[pos_i] = res_mm.items[sub_i]
+                    dec_sec += float((getattr(res_mm, "stats", {}) or {}).get("decode_sec", 0.0))
 
             clear_mlx_arena(clear_cache_mb)
             per_item_dec = dec_sec / max(1, len(group_indices))

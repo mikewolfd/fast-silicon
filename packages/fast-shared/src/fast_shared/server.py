@@ -12,9 +12,11 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
+import os
 from pathlib import Path
 import platform
 import re
+import stat
 import threading
 import time
 from types import SimpleNamespace
@@ -48,6 +50,7 @@ _ALLOWED_IMAGE_MIME_TYPES: frozenset[str] = frozenset(
         "image/tiff",
     }
 )
+_PIL_ALLOWED_IMAGE_FORMATS: tuple[str, ...] = ("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF")
 _DATA_IMAGE_URI_RE = re.compile(
     r"^data:(image/[A-Za-z0-9.+-]+)(?:;[A-Za-z0-9._=-]+)*;base64,(.*)$",
     flags=re.IGNORECASE | re.DOTALL,
@@ -310,6 +313,7 @@ class ManagedHTTPServer:
         addr = self.httpd.server_address
         self.host = str(addr[0])
         self.port = int(addr[1])
+        self._state_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._started = False
         self._closed = False
@@ -369,38 +373,54 @@ class ManagedHTTPServer:
         clear_mlx_arena(256)
 
     def start(self) -> ManagedHTTPServer:
-        if self._thread is None:
-            self._enter_runtime_limits()
-            self._started = True
-            self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-            self._thread.start()
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("ManagedHTTPServer is already closed")
+            if self._thread is None:
+                self._enter_runtime_limits()
+                thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+                try:
+                    thread.start()
+                except BaseException:
+                    self._exit_runtime_limits()
+                    raise
+                self._thread = thread
+                self._started = True
         return self
 
     def start_background(self) -> None:
         self.start()
 
     def serve_forever(self) -> None:
-        self._enter_runtime_limits()
-        self._started = True
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("ManagedHTTPServer is already closed")
+            self._enter_runtime_limits()
+            self._started = True
         try:
             self.httpd.serve_forever()
         finally:
-            self._exit_runtime_limits()
+            with self._state_lock:
+                self._exit_runtime_limits()
 
     def stop(self) -> None:
         self.close()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._started:
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            was_started = self._started
+            thread = self._thread
+            self._thread = None
+        if was_started:
             self.httpd.shutdown()
         self.httpd.server_close()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-            self._thread = None
-        self._exit_runtime_limits()
+        if thread is not None:
+            thread.join(timeout=5.0)
+        with self._state_lock:
+            self._exit_runtime_limits()
 
     def __enter__(self) -> ManagedHTTPServer:
         self.start()
@@ -1117,6 +1137,41 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
     return kw
 
 
+def _normalize_allowed_image_roots(
+    allowed_image_roots: Sequence[str | Path] | str | Path | None,
+) -> tuple[Path, ...] | None:
+    """Normalize `allowed_image_roots` safely (handling single `str | Path` without character iteration)."""
+    if allowed_image_roots is None:
+        return None
+    if isinstance(allowed_image_roots, (bytes, bytearray, memoryview)):
+        raise TypeError("`allowed_image_roots` must be a path or sequence of paths, not bytes")
+    if isinstance(allowed_image_roots, (str, Path)):
+        raw_items: Sequence[Any] = (allowed_image_roots,)
+    elif isinstance(allowed_image_roots, Sequence):
+        raw_items = allowed_image_roots
+    else:
+        raise TypeError(
+            f"`allowed_image_roots` must be a path or sequence of paths, got {type(allowed_image_roots).__name__}"
+        )
+    resolved: list[Path] = []
+    for item in raw_items:
+        if isinstance(item, (bytes, bytearray, memoryview)) or not isinstance(item, (str, Path)):
+            raise TypeError(
+                f"`allowed_image_roots` entries must be str or Path, got {type(item).__name__}"
+            )
+        if isinstance(item, str):
+            s = item.strip()
+            if not s or "\x00" in s:
+                raise ValueError("`allowed_image_roots` entries must be non-empty valid paths")
+            p = Path(s)
+        else:
+            if "\x00" in str(item):
+                raise ValueError("`allowed_image_roots` entries must not contain NUL bytes")
+            p = item
+        resolved.append(p.expanduser().resolve())
+    return tuple(resolved)
+
+
 def _decode_image_bytes_bounded(
     raw_bytes: bytes,
     *,
@@ -1131,32 +1186,29 @@ def _decode_image_bytes_bounded(
             f"Decoded image ({len(raw_bytes)} bytes) exceeds max_image_bytes ({int(max_image_bytes)} bytes)"
         )
     import io
-    import warnings
 
     from PIL import Image as _PILImage, ImageOps as _PILImageOps, UnidentifiedImageError
 
     from .vision_preprocess import ensure_rgb_white_background
 
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", _PILImage.DecompressionBombWarning)
-            with _PILImage.open(io.BytesIO(raw_bytes)) as opened:
-                w, h = opened.size
-                if w <= 0 or h <= 0:
-                    raise ValueError(f"Invalid image dimensions: {(w, h)}")
-                if int(max_image_pixels) > 0 and (int(w) * int(h)) > int(max_image_pixels):
-                    raise _PayloadTooLargeError(
-                        f"Image pixel count ({w}x{h}={w * h}) exceeds max_image_pixels ({int(max_image_pixels)})"
-                    )
-                transposed = _PILImageOps.exif_transpose(opened)
-                rgb = ensure_rgb_white_background(transposed)
-                out = rgb.copy() if rgb is opened else rgb
-                if transposed is not opened and transposed is not rgb:
-                    transposed.close()
-                return out
+        with _PILImage.open(io.BytesIO(raw_bytes), formats=_PIL_ALLOWED_IMAGE_FORMATS) as opened:
+            w, h = opened.size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"Invalid image dimensions: {(w, h)}")
+            if int(max_image_pixels) > 0 and (int(w) * int(h)) > int(max_image_pixels):
+                raise _PayloadTooLargeError(
+                    f"Image pixel count ({w}x{h}={w * h}) exceeds max_image_pixels ({int(max_image_pixels)})"
+                )
+            transposed = _PILImageOps.exif_transpose(opened)
+            rgb = ensure_rgb_white_background(transposed)
+            out = rgb.copy() if rgb is opened else rgb
+            if transposed is not opened and transposed is not rgb:
+                transposed.close()
+            return out
     except _PayloadTooLargeError:
         raise
-    except (_PILImage.DecompressionBombError, _PILImage.DecompressionBombWarning) as exc:
+    except _PILImage.DecompressionBombError as exc:
         raise _PayloadTooLargeError(f"Image exceeds decompression pixel limit: {exc}") from exc
     except (UnidentifiedImageError, OSError, SyntaxError) as exc:
         raise ValueError(f"Invalid or corrupted image payload: {exc}") from exc
@@ -1166,7 +1218,7 @@ def _decode_image_url_bounded(
     raw_url: str,
     *,
     allow_local_image_files: bool = False,
-    allowed_image_roots: Sequence[str | Path] | None = None,
+    allowed_image_roots: Sequence[str | Path] | str | Path | None = None,
     max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
     max_image_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
 ) -> tuple[Any, int]:
@@ -1195,7 +1247,7 @@ def _decode_image_url_bounded(
         cap_bytes = max(1, int(max_image_bytes))
         max_b64_chars = ((cap_bytes + 2) // 3) * 4
         # Bound raw base64 character count before allocating a whitespace-stripped copy or decoding.
-        if len(b64_raw) > max_b64_chars + (max_b64_chars // 60) + 64:
+        if len(b64_raw) > max_b64_chars + (max_b64_chars // 32) + 64:
             raise _PayloadTooLargeError(
                 f"Base64 `image_url` payload exceeds max_image_bytes ({cap_bytes} bytes)"
             )
@@ -1225,11 +1277,7 @@ def _decode_image_url_bounded(
             "pass a `data:image/...;base64,...` URI instead"
         )
 
-    eff_roots: list[Path] | None = (
-        [Path(r).expanduser().resolve() for r in allowed_image_roots]
-        if allowed_image_roots is not None
-        else None
-    )
+    eff_roots = _normalize_allowed_image_roots(allowed_image_roots)
     if not allow_local_image_files:
         raise ValueError(
             "Local file paths in `image_url` are disabled by default; "
@@ -1252,22 +1300,42 @@ def _decode_image_url_bounded(
     raw_path = Path(raw_path_str)
     if ".." in raw_path.parts:
         raise ValueError("Path traversal (`..`) is disallowed in local `image_url`")
-    resolved = raw_path.expanduser().resolve(strict=False)
+    try:
+        resolved = raw_path.expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Local `image_url` path could not be resolved: {exc}") from exc
     if eff_roots is not None and not any(resolved.is_relative_to(root) for root in eff_roots):
         raise ValueError("Local `image_url` path is outside allowed image roots")
-    if not resolved.is_file():
-        raise ValueError("Local `image_url` file does not exist or is not a regular file")
 
     cap_bytes = max(1, int(max_image_bytes))
-    st_size = resolved.stat().st_size
-    if st_size <= 0:
-        raise ValueError("Local `image_url` file is empty")
-    if st_size > cap_bytes:
-        raise _PayloadTooLargeError(
-            f"Local `image_url` file ({st_size} bytes) exceeds max_image_bytes ({cap_bytes} bytes)"
-        )
-    with resolved.open("rb") as fp:
-        raw_bytes = fp.read(cap_bytes + 1)
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(resolved), open_flags)
+    except OSError as exc:
+        raise ValueError(f"Local `image_url` file could not be opened: {exc}") from exc
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError(f"Local `image_url` file could not be inspected: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Local `image_url` path is not a regular file")
+        if st.st_size <= 0:
+            raise ValueError("Local `image_url` file is empty")
+        if st.st_size > cap_bytes:
+            raise _PayloadTooLargeError(
+                f"Local `image_url` file ({st.st_size} bytes) exceeds max_image_bytes ({cap_bytes} bytes)"
+            )
+        fp = os.fdopen(fd, "rb")
+        fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        with fp:
+            raw_bytes = fp.read(cap_bytes + 1)
+    except OSError as exc:
+        raise ValueError(f"Local `image_url` file could not be read: {exc}") from exc
     if len(raw_bytes) > cap_bytes:
         raise _PayloadTooLargeError(
             f"Local `image_url` file exceeds max_image_bytes ({cap_bytes} bytes)"
@@ -1284,7 +1352,7 @@ def parse_openai_multimodal_messages(
     messages: Sequence[Mapping[str, Any]],
     *,
     allow_local_image_files: bool = False,
-    allowed_image_roots: Sequence[str | Path] | None = None,
+    allowed_image_roots: Sequence[str | Path] | str | Path | None = None,
     max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
     max_total_image_bytes: int = DEFAULT_MAX_TOTAL_IMAGE_BYTES,
     max_images_per_request: int = DEFAULT_MAX_IMAGES_PER_REQUEST,
@@ -1408,7 +1476,7 @@ def _engine_supports_multimodal(engine: Any) -> bool:
     if _fn_has_explicit_kwarg(getattr(engine, "generate_batch", None), "images_list"):
         return True
     gen_fn = getattr(engine, "generate", None)
-    if callable(gen_fn) and accepts_kwarg(gen_fn, "images"):
+    if callable(gen_fn) and _fn_has_explicit_kwarg(gen_fn, "images"):
         return True
     return False
 
@@ -1431,7 +1499,7 @@ def _dispatch_multimodal_engine_batch(
         return gb_fn(prompts, images_list=images_list, **gb_kw)
 
     gen_fn = getattr(engine, "generate", None)
-    if callable(gen_fn) and accepts_kwarg(gen_fn, "images"):
+    if callable(gen_fn) and _fn_has_explicit_kwarg(gen_fn, "images"):
         t0 = time.perf_counter()
         base_kw = _filter_supported_kwargs(gen_fn, kwargs)
         base_kw.pop("batch_size", None)
@@ -2658,7 +2726,7 @@ class OpenAIChatAdapter:
         prefix_disk_snapshot_codec: str = "auto",
         include_agx_telemetry: bool = True,
         allow_local_image_files: bool = False,
-        allowed_image_roots: Sequence[str | Path] | None = None,
+        allowed_image_roots: Sequence[str | Path] | str | Path | None = None,
         max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
         max_total_image_bytes: int = DEFAULT_MAX_TOTAL_IMAGE_BYTES,
         max_images_per_request: int = DEFAULT_MAX_IMAGES_PER_REQUEST,
@@ -2673,17 +2741,15 @@ class OpenAIChatAdapter:
         self._extra_health = extra_health
         self.include_agx_telemetry: bool = bool(include_agx_telemetry)
         self.allow_local_image_files: bool = bool(allow_local_image_files)
-        self.allowed_image_roots: tuple[Path, ...] | None = (
-            tuple(Path(r).expanduser().resolve() for r in allowed_image_roots)
-            if allowed_image_roots is not None
-            else None
-        )
+        self.allowed_image_roots: tuple[Path, ...] | None = _normalize_allowed_image_roots(allowed_image_roots)
         self.max_image_bytes: int = max(1, int(max_image_bytes))
         self.max_total_image_bytes: int = max(1, int(max_total_image_bytes))
         self.max_images_per_request: int = max(1, int(max_images_per_request))
         self.max_image_pixels: int = max(1, int(max_image_pixels))
         if default_max_soft_tokens is not None and (
-            isinstance(default_max_soft_tokens, bool) or int(default_max_soft_tokens) <= 0
+            isinstance(default_max_soft_tokens, bool)
+            or not isinstance(default_max_soft_tokens, int)
+            or int(default_max_soft_tokens) <= 0
         ):
             raise ValueError(f"default_max_soft_tokens must be a positive integer, got {default_max_soft_tokens!r}")
         self.default_max_soft_tokens: int | None = (
@@ -2760,6 +2826,15 @@ class OpenAIChatAdapter:
         req_model = str(req.get("model") or model_name or self.model_name)
         is_stream = bool(req.get("stream", False))
         stream_fn = getattr(self, "generate_chat_stream", None) if is_stream else None
+        raw_engine_stream = getattr(self.engine, "generate_chat_stream", None) if is_stream else None
+        if (
+            stream_fn is not None
+            and stream_fn == self._engine_generate_chat_stream
+            and callable(raw_engine_stream)
+        ):
+            stream_sig_fn = raw_engine_stream
+        else:
+            stream_sig_fn = stream_fn
         try:
             kw = _gen_kwargs(req, default_whitespace_flexible=self.default_whitespace_flexible)
             kw["use_chat_template"] = bool(extract_request_param(req, "use_chat_template", True))
@@ -2795,7 +2870,7 @@ class OpenAIChatAdapter:
                 norm_msgs,
                 kw,
                 is_stream=is_stream,
-                stream_fn=(getattr(self.engine, "generate_chat_stream", None) if is_stream else None),
+                stream_fn=(stream_sig_fn if has_images else (raw_engine_stream or stream_sig_fn)),
                 has_images=has_images,
             )
         except _PayloadTooLargeError as exc:
@@ -2813,7 +2888,7 @@ class OpenAIChatAdapter:
             sopts = req.get("stream_options") or {}
             include_usage = bool(sopts.get("include_usage", False))
             can_stream_directly = callable(stream_fn) and (
-                not has_images or _fn_has_explicit_kwarg(stream_fn, "images")
+                not has_images or _fn_has_explicit_kwarg(stream_sig_fn, "images")
             )
             if can_stream_directly:
                 assert callable(stream_fn)
@@ -2823,9 +2898,11 @@ class OpenAIChatAdapter:
                 if ctx.get("prefix_hash"):
                     hdrs["X-FastSilicon-Prefix-Hash"] = str(ctx["prefix_hash"])
                 _set_openai_response_headers(hdrs or None)
-                stream_kw = dict(kw)
-                if has_images:
-                    stream_kw["images"] = images
+                stream_kw = (
+                    _filter_supported_kwargs(stream_sig_fn, {**kw, "images": images})
+                    if has_images
+                    else dict(kw)
+                )
 
                 def _pinned_stream() -> Iterator[Any]:
                     yielded = False
@@ -3081,9 +3158,11 @@ def dispatch_chat_completion(
             if ctx.get("prefix_hash"):
                 hdrs["X-FastSilicon-Prefix-Hash"] = str(ctx["prefix_hash"])
             _set_openai_response_headers(hdrs or None)
-            stream_kw = dict(kw)
-            if has_images:
-                stream_kw["images"] = images
+            stream_kw = (
+                _filter_supported_kwargs(stream_fn, {**kw, "images": images})
+                if has_images
+                else dict(kw)
+            )
 
             def _locked_gen() -> Iterator[Any]:
                 yielded = False
