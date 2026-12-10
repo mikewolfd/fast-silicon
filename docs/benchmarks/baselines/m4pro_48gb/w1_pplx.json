@@ -1,0 +1,367 @@
+{
+  "dataset_lock_sha256": "077b8488305eb89aca35fbc4443112dc267bce77f51d23e342924f33e67e3283",
+  "dry_run": false,
+  "gate_summary": {
+    "advisory": true,
+    "failures": [
+      "bulk_indexing:public-pplx:stock_vanilla incurred swap_delta_mib=550.81"
+    ],
+    "passed": false,
+    "warnings": []
+  },
+  "host": {
+    "backend_pkg_ver": "mlx-vlm==0.8.0",
+    "chip": "Apple M4 Pro",
+    "machine": "arm64",
+    "macos_ver": "26.6",
+    "mem_gb": 48.0,
+    "mlx_ver": "0.32.5",
+    "omlx_patched": false,
+    "omlx_reason": null,
+    "python_ver": "3.13.14",
+    "system": "Darwin"
+  },
+  "schema_version": 1,
+  "selected_workloads": [
+    "bulk_indexing"
+  ],
+  "smoke": false,
+  "stock_mlx_only": false,
+  "suite": "fast_silicon_showcase_5w",
+  "swap_window": null,
+  "wall_sec": 1540.503,
+  "workloads": {
+    "bulk_indexing": {
+      "arms": [
+        {
+          "arm": "stock_vanilla",
+          "cache_hit": true,
+          "cache_source": "local_cache",
+          "datasets": [
+            "longembed:2wikimqa",
+            "passkey_4096",
+            "passkey_8192",
+            "passkey_16384",
+            "passkey_32768"
+          ],
+          "doc_pooling": "w512_ov64_maxsim",
+          "docs_per_sec": 0.31,
+          "guard_tripped": false,
+          "length_sorted": false,
+          "longembed_corpus_cap": 50,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "aned",
+                  "pid": 13444
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 1728825336,
+            "combined_with_all_mapped_gb": 1.7288,
+            "combined_with_model_mapped_bytes": 1465763832,
+            "combined_with_model_mapped_gb": 1.4658,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 42,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 263061504,
+              "total_bytes": 263061504
+            },
+            "peak_combined_with_model_mapped_bytes": 1833207704,
+            "peak_combined_with_model_mapped_gb": 1.8332,
+            "peak_footprint_gb": 1.8332,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 1833207704,
+              "peak_footprint_gb": 1.833207704,
+              "phys_footprint_bytes": 1465763832,
+              "phys_footprint_gb": 1.465763832,
+              "rss_bytes": 1248493568
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 183664640,
+              "external_bytes": 245202944,
+              "internal_bytes": 667566080,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_total_bytes": 0,
+              "phys_footprint_bytes": 1465763832
+            }
+          },
+          "n_docs": 250,
+          "n_gold_docs_seeded": 125,
+          "ndcg_at_10": 0.997,
+          "package": "public-pplx",
+          "pair": "fast-pplx_vs_public-pplx",
+          "peak_gb": 1.833,
+          "per_length_longembed": true,
+          "per_length_ndcg_at_10": {
+            "2wikimqa": 0.9852,
+            "passkey_16384": 1.0,
+            "passkey_32768": 1.0,
+            "passkey_4096": 1.0,
+            "passkey_8192": 1.0
+          },
+          "status": "ok",
+          "stock_cache_key": "4de29cd761e62f27dcbca379728f4c9fd19abcbda6e7e31d4f5949cd741040bd",
+          "stock_cache_manifest_sha": "a6a5b7f53bcef05b891f8a86c7f3724debdfd15540fbbf4632bb6564b0c9f345",
+          "swap_delta_mib": 550.81,
+          "tok_per_sec": 3880.98,
+          "wall_sec": 813.511
+        },
+        {
+          "arm": "stock_length_sorted",
+          "cache_hit": false,
+          "datasets": [
+            "longembed:2wikimqa",
+            "passkey_4096",
+            "passkey_8192",
+            "passkey_16384",
+            "passkey_32768"
+          ],
+          "doc_pooling": "w512_ov64_maxsim",
+          "docs_per_sec": 0.29,
+          "guard_tripped": false,
+          "length_sorted": true,
+          "longembed_corpus_cap": 50,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 35806
+                },
+                {
+                  "name": "aned",
+                  "pid": 86919
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 1609156672,
+            "combined_with_all_mapped_gb": 1.6092,
+            "combined_with_model_mapped_bytes": 1547946048,
+            "combined_with_model_mapped_gb": 1.5479,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 41,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 61210624,
+              "total_bytes": 61210624
+            },
+            "peak_combined_with_model_mapped_bytes": 1839499184,
+            "peak_combined_with_model_mapped_gb": 1.8395,
+            "peak_footprint_gb": 1.8395,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 1839499184,
+              "peak_footprint_gb": 1.839499184,
+              "phys_footprint_bytes": 1547946048,
+              "phys_footprint_gb": 1.547946048,
+              "rss_bytes": 1328627712
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 245235712,
+              "internal_bytes": 930955264,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_total_bytes": 0,
+              "phys_footprint_bytes": 1547946048
+            }
+          },
+          "n_docs": 250,
+          "n_gold_docs_seeded": 125,
+          "ndcg_at_10": 0.997,
+          "package": "public-pplx",
+          "pair": "fast-pplx_vs_public-pplx",
+          "peak_gb": 1.839,
+          "per_length_longembed": true,
+          "per_length_ndcg_at_10": {
+            "2wikimqa": 0.9852,
+            "passkey_16384": 1.0,
+            "passkey_32768": 1.0,
+            "passkey_4096": 1.0,
+            "passkey_8192": 1.0
+          },
+          "status": "ok",
+          "stock_cache_key": "699ed55f993a6f30f9533cad514a3effdfe9101dd487b7dc118e276251f3b5a9",
+          "stock_cache_manifest_sha": "a6a5b7f53bcef05b891f8a86c7f3724debdfd15540fbbf4632bb6564b0c9f345",
+          "swap_delta_mib": 0.0,
+          "tok_per_sec": 3603.14,
+          "wall_sec": 876.2424
+        },
+        {
+          "arm": "fast",
+          "cache_hit": false,
+          "datasets": [
+            "longembed:2wikimqa",
+            "passkey_4096",
+            "passkey_8192",
+            "passkey_16384",
+            "passkey_32768"
+          ],
+          "doc_pooling": "w512_ov64_maxsim",
+          "docs_per_sec": 0.44,
+          "guard_tripped": false,
+          "length_sorted": true,
+          "longembed_corpus_cap": 50,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 35806
+                },
+                {
+                  "name": "aned",
+                  "pid": 86919
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 1735887536,
+            "combined_with_all_mapped_gb": 1.7359,
+            "combined_with_model_mapped_bytes": 1464257200,
+            "combined_with_model_mapped_gb": 1.4643,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 35,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 271630336,
+              "total_bytes": 271630336
+            },
+            "peak_combined_with_model_mapped_bytes": 4017982056,
+            "peak_combined_with_model_mapped_gb": 4.018,
+            "peak_footprint_gb": 2.806,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 2806008424,
+              "peak_footprint_gb": 2.806008424,
+              "phys_footprint_bytes": 1230097072,
+              "phys_footprint_gb": 1.230097072,
+              "rss_bytes": 1433485312
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 254164992,
+              "internal_bytes": 1040809984,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 234160128,
+              "ledger_tag_neural_nofootprint_total_bytes": 234160128,
+              "phys_footprint_bytes": 1230097072
+            }
+          },
+          "n_docs": 250,
+          "n_gold_docs_seeded": 125,
+          "ndcg_at_10": 1.0,
+          "package": "fast-pplx",
+          "pair": "fast-pplx_vs_public-pplx",
+          "peak_gb": 4.018,
+          "per_length_longembed": true,
+          "per_length_ndcg_at_10": {
+            "2wikimqa": 1.0,
+            "passkey_16384": 1.0,
+            "passkey_32768": 1.0,
+            "passkey_4096": 1.0,
+            "passkey_8192": 1.0
+          },
+          "status": "ok",
+          "stock_cache_key": null,
+          "stock_cache_manifest_sha": null,
+          "swap_delta_mib": 0.0,
+          "tok_per_sec": 5581.03,
+          "wall_sec": 565.7054
+        }
+      ],
+      "attribution_ladders": {
+        "fast-pplx_vs_public-pplx": {
+          "fast_over_sorted_speedup_x": 1.549,
+          "fast_wall_sec": 565.7054,
+          "ladder_order": [
+            "stock_vanilla",
+            "stock_length_sorted",
+            "fast"
+          ],
+          "length_sort_speedup_x": 0.928,
+          "matched_length_comparable": true,
+          "quality_delta_fast_vs_sorted": 0.003,
+          "stock_length_sorted_wall_sec": 876.2424,
+          "stock_vanilla_wall_sec": 813.511,
+          "total_speedup_x": 1.438,
+          "valid_accurate_docs_per_min": {
+            "fast": 0.44,
+            "fast_vs_sorted_x": 1.517,
+            "fast_vs_vanilla_x": 1.419,
+            "stock_length_sorted": 0.29,
+            "stock_vanilla": 0.31
+          }
+        }
+      },
+      "emb2_max_length": 2048,
+      "longembed_corpus_cap": 50,
+      "longembed_doc_pooling": "w512_ov64_maxsim",
+      "longembed_per_length_specs": [
+        {
+          "context_lengths": [
+            4096
+          ],
+          "label": "passkey_4096",
+          "pooled": false,
+          "subset": "passkey"
+        },
+        {
+          "context_lengths": [
+            8192
+          ],
+          "label": "passkey_8192",
+          "pooled": false,
+          "subset": "passkey"
+        },
+        {
+          "context_lengths": [
+            16384
+          ],
+          "label": "passkey_16384",
+          "pooled": false,
+          "subset": "passkey"
+        },
+        {
+          "context_lengths": [
+            32768
+          ],
+          "label": "passkey_32768",
+          "pooled": false,
+          "subset": "passkey"
+        }
+      ],
+      "passage_cap": 1500,
+      "status": "ok",
+      "workload": "bulk_indexing"
+    }
+  }
+}
