@@ -292,6 +292,7 @@ def test_server_wired_limit_uses_recommended_safe_limit_across_profiles_cpu(
     rec_max_bytes: int,
     expected_bytes: int,
 ) -> None:
+    monkeypatch.delenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", raising=False)
     host_b = host_gib << 30
     assert resolve_server_wired_limit_bytes(host_bytes=host_b, rec_max_bytes=rec_max_bytes) == expected_bytes
     assert expected_bytes == recommended_safe_wired_limit_bytes(host_b, rec_max_bytes)
@@ -382,6 +383,62 @@ def test_server_wired_limit_graceful_fallback_off_macos_cpu(monkeypatch: pytest.
         st, _, raw = _http_req(srv.host, srv.port, "GET", "/health")
         assert st == 200
         assert json.loads(raw)["status"] == "ok"
+
+
+def test_server_wired_limit_honors_stricter_worker_env_cap_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify server.py never bypasses a stricter FAST_WORKER_SAFE_WIRED_LIMIT_BYTES cap."""
+    host_48 = 48 << 30
+    rec_48 = 40_200_896_512
+    safe_48 = recommended_safe_wired_limit_bytes(host_48, rec_48)
+    assert safe_48 == (36 << 30)
+
+    # 1. Stricter env cap (12 GiB < 36 GiB safe) wins in resolve_server_wired_limit_bytes.
+    strict_12g = 12 << 30
+    monkeypatch.setenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", str(strict_12g))
+    assert resolve_server_wired_limit_bytes(host_bytes=host_48, rec_max_bytes=rec_48) == strict_12g
+
+    # 2. Looser env cap (40 GiB > 36 GiB safe) clamps cleanly to 36 GiB safe cap.
+    monkeypatch.setenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", str(40 << 30))
+    assert resolve_server_wired_limit_bytes(host_bytes=host_48, rec_max_bytes=rec_48) == safe_48
+
+    # 3. ManagedHTTPServer applies the stricter env cap end-to-end and restores on exit.
+    monkeypatch.setenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", str(strict_12g))
+    entered: list[int | None] = []
+    exited: list[int | None] = []
+
+    @contextmanager
+    def _spy_wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
+        entered.append(limit_bytes)
+        try:
+            yield limit_bytes
+        finally:
+            exited.append(limit_bytes)
+
+    fake_mlx = SimpleNamespace(
+        core=SimpleNamespace(
+            device_info=lambda: {
+                "memory_size": host_48,
+                "max_recommended_working_set_size": rec_48,
+            },
+            set_wired_limit=lambda n: 0,
+            metal=SimpleNamespace(is_available=lambda: True),
+        )
+    )
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mlx.core)
+    monkeypatch.setattr(srv_mod, "host_phys_memory_bytes", lambda default=0: host_48)
+    monkeypatch.setattr(srv_mod, "wired_limit", _spy_wired_limit)
+
+    eng = _MockSessionEngine()
+    adapter = OpenAIChatAdapter(eng, model_name="env-cap-test", include_agx_telemetry=False)
+    handler = make_chat_handler(adapter, enable_anthropic=False)
+    with ManagedHTTPServer(handler, host="127.0.0.1", port=0, mlx_cache_limit_mb=None, use_wired_limit=True) as srv:
+        assert srv.applied_wired_limit_bytes == strict_12g
+    assert srv.applied_wired_limit_bytes is None
+    assert entered == [strict_12g]
+    assert exited == [strict_12g]
 
 
 # ---------------------------------------------------------------------------

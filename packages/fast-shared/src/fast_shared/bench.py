@@ -25,6 +25,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import numpy as np
 
+from . import worker_hooks as _worker_hooks
 from .agx_telemetry import (
     AgxTelemetryWindow,
     gpu_dvfs_prewarm,
@@ -829,34 +830,18 @@ def check_metal_working_set_headroom(
     }
 
 
-FAST_WORKER_DVFS_PREWARM_ENV: str = "FAST_WORKER_DVFS_PREWARM"
-FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV: str = "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
-_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+FAST_WORKER_DVFS_PREWARM_ENV: str = _worker_hooks.DVFS_PREWARM_ENV
+FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV: str = _worker_hooks.SAFE_WIRED_LIMIT_BYTES_ENV
 
 
 def _is_env_dvfs_prewarm_enabled(env: Mapping[str, str] | None = None) -> bool:
     """Return True when ``FAST_WORKER_DVFS_PREWARM`` is set to a truthy flag (1/true/yes/on)."""
-    source = os.environ if env is None else env
-    raw = source.get(FAST_WORKER_DVFS_PREWARM_ENV)
-    if not isinstance(raw, str):
-        return False
-    return raw.strip().lower() in _TRUTHY_ENV_VALUES
+    return _worker_hooks.is_dvfs_prewarm_env_enabled(env)
 
 
 def _parse_safe_wired_limit_env(env: Mapping[str, str] | None = None) -> int | None:
     """Parse a positive integer byte cap from ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES``, or ``None``."""
-    source = os.environ if env is None else env
-    raw = source.get(FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV)
-    if not isinstance(raw, str):
-        return None
-    text = raw.strip()
-    if not text:
-        return None
-    try:
-        value = int(text, 10)
-    except ValueError:
-        return None
-    return value if value > 0 else None
+    return _worker_hooks.safe_wired_limit_bytes_from_env(env)
 
 
 def maybe_auto_dvfs_prewarm_from_env(
@@ -869,107 +854,107 @@ def maybe_auto_dvfs_prewarm_from_env(
     Fast no-op returning ``None`` (with zero MLX import) whenever the env flag is unset
     or falsy, preserving zero pre-warm overhead outside ``fast-worker --profile bench``.
     """
-    if not _is_env_dvfs_prewarm_enabled(env):
+    if not _worker_hooks.is_dvfs_prewarm_env_enabled(env):
         return None
 
+    res = _worker_hooks.maybe_dvfs_prewarm_from_env(
+        duration_ms=duration_ms,
+        env=env,
+        prewarm_fn=gpu_dvfs_prewarm,
+    )
     try:
-        dur_ms = float(duration_ms)
-    except (TypeError, ValueError) as exc:
-        return {
-            "triggered": True,
-            "ran": False,
-            "requested_duration_ms": 0.0,
-            "elapsed_ms": 0.0,
-            "source": FAST_WORKER_DVFS_PREWARM_ENV,
-            "error": f"{type(exc).__name__}: {exc}",
-        }
-    if not math.isfinite(dur_ms) or dur_ms <= 0.0:
-        return {
-            "triggered": True,
-            "ran": False,
-            "requested_duration_ms": 0.0,
-            "elapsed_ms": 0.0,
-            "source": FAST_WORKER_DVFS_PREWARM_ENV,
-            "error": "duration_ms must be finite and > 0",
-        }
-
-    t0 = time.perf_counter()
-    try:
-        ok = bool(gpu_dvfs_prewarm(duration_ms=dur_ms))
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        return {
-            "triggered": True,
-            "ran": ok,
-            "requested_duration_ms": round(dur_ms, 2),
-            "elapsed_ms": elapsed_ms,
-            "source": FAST_WORKER_DVFS_PREWARM_ENV,
-            "error": None if ok else "gpu_dvfs_prewarm returned False",
-        }
-    except Exception as exc:
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        return {
-            "triggered": True,
-            "ran": False,
-            "requested_duration_ms": round(dur_ms, 2),
-            "elapsed_ms": elapsed_ms,
-            "source": FAST_WORKER_DVFS_PREWARM_ENV,
-            "error": f"{type(exc).__name__}: {exc}",
-        }
+        req_dur = float(duration_ms)
+        req_dur_out = round(req_dur, 2) if math.isfinite(req_dur) and req_dur > 0.0 else 0.0
+    except (TypeError, ValueError):
+        req_dur_out = 0.0
+    return {
+        "triggered": True,
+        "ran": bool(res.get("ran", False)),
+        "requested_duration_ms": req_dur_out,
+        "elapsed_ms": float(res.get("duration_ms", 0.0)),
+        "source": FAST_WORKER_DVFS_PREWARM_ENV,
+        "error": res.get("error"),
+    }
 
 
-@contextmanager
-def wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
-    """Context manager applying `mx.set_wired_limit(...)` and restoring the previous limit on exit.
+def _resolve_mlx_wired_ops(mx_mod: Any | None = None) -> tuple[Any | None, Any | None, Any | None]:
+    """Return ``(mx, set_wired_fn, dev_info_fn)`` when MLX Metal wired-limit APIs are available."""
+    mx = mx_mod
+    if mx is None:
+        try:
+            import mlx.core as _mx
 
-    When `limit_bytes` is `None`:
-      - If `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES` is set to a positive integer, honors it clamped to
-        `min(env_bytes, recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes))` when host
-        or device limits are available (and strictly `<= rec_max_bytes` when reported).
-      - Otherwise falls back to `mx.device_info()["max_recommended_working_set_size"]`.
-    Explicit `limit_bytes` always overrides `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`.
-    Yields the applied limit in bytes, or `None` if MLX / `set_wired_limit` is unavailable.
-    """
-    try:
-        import mlx.core as mx
-    except ImportError:
-        yield None
-        return
+            mx = _mx
+        except Exception:
+            return None, None, None
 
     metal_mod = getattr(mx, "metal", None)
     is_available = getattr(metal_mod, "is_available", None) if metal_mod is not None else None
     if callable(is_available):
         try:
             if not is_available():
-                yield None
-                return
+                return None, None, None
         except Exception:
-            yield None
-            return
+            return None, None, None
 
     set_wired = getattr(mx, "set_wired_limit", None)
     if not callable(set_wired) and metal_mod is not None:
         set_wired = getattr(metal_mod, "set_wired_limit", None)
     if not callable(set_wired):
-        yield None
-        return
+        return None, None, None
 
-    if limit_bytes is None:
-        rec_max_bytes = 0
+    dev_info_fn = getattr(mx, "device_info", None)
+    if not callable(dev_info_fn) and metal_mod is not None:
+        dev_info_fn = getattr(metal_mod, "device_info", None)
+    return mx, set_wired, dev_info_fn if callable(dev_info_fn) else None
+
+
+def apply_safe_wired_limit(
+    limit_bytes: int | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    host_bytes: int | None = None,
+    rec_max_bytes: int | None = None,
+    respect_env: bool | None = None,
+    mx_mod: Any | None = None,
+) -> tuple[int | None, int | None]:
+    """Apply the unified safe Metal wired limit and return ``(applied_bytes, prev_bytes)``.
+
+    When ``limit_bytes`` is ``None``, resolves ``min(recommended_safe_wired_limit_bytes,
+    FAST_WORKER_SAFE_WIRED_LIMIT_BYTES)`` via ``resolve_safe_wired_limit_bytes``.
+    Explicit ``limit_bytes`` overrides ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`` unless
+    ``respect_env=True`` is passed. Returns ``(None, None)`` gracefully when MLX or
+    Metal is unavailable.
+    """
+    mx, set_wired, dev_info_fn = _resolve_mlx_wired_ops(mx_mod)
+    if mx is None or set_wired is None:
+        return None, None
+
+    eff_respect_env = (limit_bytes is None) if respect_env is None else bool(respect_env)
+
+    from .runtime_lessons import resolve_safe_wired_limit_bytes
+
+    if limit_bytes is not None:
+        target = resolve_safe_wired_limit_bytes(
+            env=env,
+            respect_env=eff_respect_env,
+            explicit_limit_bytes=int(limit_bytes),
+        )
+    else:
+        eff_rec = int(rec_max_bytes) if rec_max_bytes is not None else 0
         dev_mem_bytes = 0
-        dev_info_fn = getattr(mx, "device_info", None)
-        if not callable(dev_info_fn) and metal_mod is not None:
-            dev_info_fn = getattr(metal_mod, "device_info", None)
-        if callable(dev_info_fn):
+        if (rec_max_bytes is None or host_bytes is None) and dev_info_fn is not None:
             try:
                 dev = dev_info_fn()
                 if isinstance(dev, Mapping):
-                    raw_rec = dev.get("max_recommended_working_set_size", 0)
-                    if (
-                        isinstance(raw_rec, (int, float))
-                        and not isinstance(raw_rec, bool)
-                        and int(raw_rec) > 0
-                    ):
-                        rec_max_bytes = int(raw_rec)
+                    if rec_max_bytes is None:
+                        raw_rec = dev.get("max_recommended_working_set_size", 0)
+                        if (
+                            isinstance(raw_rec, (int, float))
+                            and not isinstance(raw_rec, bool)
+                            and int(raw_rec) > 0
+                        ):
+                            eff_rec = int(raw_rec)
                     raw_mem = dev.get("memory_size", 0)
                     if (
                         isinstance(raw_mem, (int, float))
@@ -978,36 +963,69 @@ def wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
                     ):
                         dev_mem_bytes = int(raw_mem)
             except Exception:
-                rec_max_bytes = 0
+                if rec_max_bytes is None:
+                    eff_rec = 0
                 dev_mem_bytes = 0
 
-        env_bytes = _parse_safe_wired_limit_env()
-        if env_bytes is not None:
-            from .runtime_lessons import recommended_safe_wired_limit_bytes
-
-            host_bytes = dev_mem_bytes if dev_mem_bytes > 0 else int(host_phys_memory_bytes(default=0))
-            safe_cap = recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes)
-            target = min(env_bytes, safe_cap) if safe_cap > 0 else env_bytes
-            if rec_max_bytes > 0:
-                target = min(target, rec_max_bytes)
+        if host_bytes is not None:
+            eff_host = int(host_bytes)
+        elif dev_mem_bytes > 0:
+            eff_host = dev_mem_bytes
         else:
-            target = rec_max_bytes
-    else:
-        target = int(limit_bytes)
+            eff_host = int(host_phys_memory_bytes(default=0))
 
-    if target <= 0:
+        target = resolve_safe_wired_limit_bytes(
+            host_bytes=eff_host,
+            rec_max_bytes=eff_rec,
+            env=env,
+            respect_env=eff_respect_env,
+        )
+
+    if target is None or target <= 0:
+        return None, None
+
+    try:
+        raw_prev = set_wired(int(target))
+    except Exception:
+        return None, None
+
+    prev = int(raw_prev) if raw_prev is not None else None
+    return int(target), prev
+
+
+def restore_wired_limit(prev: int | None, *, mx_mod: Any | None = None) -> None:
+    """Restore a previously saved Metal wired limit cleanly (no-op if ``prev`` is ``None``)."""
+    if prev is None:
+        return
+    _mx, set_wired, _dev_info = _resolve_mlx_wired_ops(mx_mod)
+    if set_wired is None:
+        return
+    try:
+        set_wired(int(prev))
+    except Exception:
+        pass
+
+
+@contextmanager
+def wired_limit(limit_bytes: int | None = None) -> Iterator[int | None]:
+    """Context manager applying `mx.set_wired_limit(...)` and restoring the previous limit on exit.
+
+    When `limit_bytes` is `None`:
+      - Always resolves the cap via `resolve_safe_wired_limit_bytes(...)`:
+        `min(recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes),
+        FAST_WORKER_SAFE_WIRED_LIMIT_BYTES)` (strictly `<= rec_max_bytes` when reported),
+        and `recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes)` when env is unset.
+    Explicit `limit_bytes` overrides `FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`.
+    Yields the applied limit in bytes, or `None` if MLX / `set_wired_limit` is unavailable.
+    """
+    applied, prev = apply_safe_wired_limit(limit_bytes)
+    if applied is None:
         yield None
         return
-
-    prev = set_wired(target)
     try:
-        yield target
+        yield applied
     finally:
-        if prev is not None:
-            try:
-                set_wired(int(prev))
-            except Exception:
-                pass
+        restore_wired_limit(prev)
 
 
 def collect_env_telemetry() -> dict[str, Any]:
@@ -2623,6 +2641,7 @@ __all__ = [
     "GPU_LOCK_HELD_PATH_ENV",
     "InsufficientUmaHeadroomError",
     "SwapWindowInfo",
+    "apply_safe_wired_limit",
     "check_metal_working_set_headroom",
     "check_system_quiescence",
     "check_tensor_dtypes",
@@ -2650,6 +2669,7 @@ __all__ = [
     "read_process_rusage_v6",
     "resolve_hf_snapshot",
     "resolve_package_home",
+    "restore_wired_limit",
     "run_isolated_json_worker",
     "summarize_cold_warm_latencies",
     "wired_limit",

@@ -2684,6 +2684,77 @@ def recommended_safe_wired_limit_bytes(host_bytes: int, rec_max_bytes: int) -> i
     return min(rec, safe_cap)
 
 
+def resolve_safe_wired_limit_bytes(
+    host_bytes: int | None = None,
+    rec_max_bytes: int | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    respect_env: bool = True,
+    explicit_limit_bytes: int | None = None,
+    mx_mod: Any | None = None,
+) -> int | None:
+    """Resolve the single canonical safe Metal ``wired_limit`` ceiling in bytes.
+
+    Policy:
+      - When ``explicit_limit_bytes`` is provided: returns ``explicit_limit_bytes`` (if ``> 0``),
+        additionally clamped to ``min(explicit_limit_bytes, env_cap)`` when ``respect_env=True``
+        and ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`` is set.
+      - When ``explicit_limit_bytes`` is ``None``: computes
+        ``safe = recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes)`` (probing
+        MLX ``device_info()`` and ``host_phys_memory_bytes()`` lazily only when omitted), then
+        clamps to ``min(safe, env_cap)`` (strictly ``<= rec_max_bytes`` when known) if
+        ``respect_env=True`` and ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`` is set.
+      - Returns ``None`` if no positive limit can be determined.
+    """
+    env_cap: int | None = None
+    if respect_env:
+        try:
+            from .worker_hooks import safe_wired_limit_bytes_from_env
+
+            env_cap = safe_wired_limit_bytes_from_env(env)
+        except Exception:
+            env_cap = None
+
+    if explicit_limit_bytes is not None:
+        target = int(explicit_limit_bytes)
+        if target <= 0:
+            return None
+        if env_cap is not None:
+            target = min(target, env_cap)
+        return target if target > 0 else None
+
+    eff_host = int(host_bytes) if host_bytes is not None else 0
+    eff_rec = int(rec_max_bytes) if rec_max_bytes is not None else 0
+
+    if rec_max_bytes is None:
+        try:
+            from .worker_hooks import _probe_mlx_device_memory_info
+
+            probed_rec, probed_mem = _probe_mlx_device_memory_info(mx_mod)
+            eff_rec = probed_rec
+            if host_bytes is None and eff_host <= 0 and probed_mem > 0:
+                eff_host = probed_mem
+        except Exception:
+            eff_rec = 0
+
+    if host_bytes is None and eff_host <= 0:
+        try:
+            from .hw_check import host_phys_memory_bytes
+
+            eff_host = int(host_phys_memory_bytes(default=0))
+        except Exception:
+            eff_host = 0
+
+    safe = recommended_safe_wired_limit_bytes(eff_host, eff_rec)
+    if env_cap is not None:
+        target = min(safe, env_cap) if safe > 0 else env_cap
+        if eff_rec > 0:
+            target = min(target, eff_rec)
+    else:
+        target = safe
+    return target if target > 0 else None
+
+
 class LiveMemoryGovernor:
     """Stateful Darwin Mach governor that throttles slots & MLX cache ahead of the swap cliff."""
 
@@ -2747,10 +2818,13 @@ class LiveMemoryGovernor:
         now_mono = time.monotonic() if now is None else float(now)
         is_hysteresis_hold = adaptation.reason.startswith("hysteresis_hold:")
         do_check_wired = False
+        snap_host_bytes: int | None = None
         with self._lock:
             if not self._worker_wired_limit_checked:
                 self._worker_wired_limit_checked = True
                 do_check_wired = True
+                if self._last_snapshot is not None and int(self._last_snapshot.host_mem_bytes) > 0:
+                    snap_host_bytes = int(self._last_snapshot.host_mem_bytes)
             changed_cache = self._last_applied_cache_mb != adaptation.cache_limit_mb
             prev_sev = _TIER_SEVERITY[self._last_applied_tier]
             cur_sev = _TIER_SEVERITY[adaptation.throttle_tier]
@@ -2785,7 +2859,10 @@ class LiveMemoryGovernor:
             try:
                 from .worker_hooks import apply_worker_wired_limit_from_env
 
-                applied_wired = apply_worker_wired_limit_from_env()
+                applied_wired = apply_worker_wired_limit_from_env(
+                    host_bytes=snap_host_bytes,
+                    never_raise_existing=True,
+                )
                 if applied_wired is not None:
                     with self._lock:
                         self._applied_worker_wired_limit_bytes = applied_wired

@@ -452,20 +452,22 @@ def test_wired_limit_honors_and_clamps_safe_env_with_mx_and_mx_metal_cpu(
         assert lim == explicit_15
     assert applied == [explicit_15, 1024]
 
-    # (d) Invalid / non-positive env falls back safely to rec_max_bytes.
+    # (d) Invalid / non-positive env falls back safely to recommended_safe_wired_limit_bytes (safe_24).
     for bad in ("", "   ", "0", "-1", "-4096", "abc", "12.5", "nan", "inf"):
         applied.clear()
         monkeypatch.setenv(bench.FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV, bad)
         with bench.wired_limit(None) as lim:
-            assert lim == rec_19, f"Expected fallback rec_19 for env={bad!r}, got {lim!r}"
-        assert applied == [rec_19, 1024]
+            assert lim == safe_24, f"Expected safe_24 fallback for env={bad!r}, got {lim!r}"
+            assert lim <= rec_19
+        assert applied == [safe_24, 1024]
 
-    # (e) Unset env falls back to rec_max_bytes.
+    # (e) Unset env also clamps to recommended_safe_wired_limit_bytes (safe_24, NOT raw rec_19).
     applied.clear()
     monkeypatch.delenv(bench.FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
     with bench.wired_limit(None) as lim:
-        assert lim == rec_19
-    assert applied == [rec_19, 1024]
+        assert lim == safe_24
+        assert lim <= rec_19
+    assert applied == [safe_24, 1024]
 
     # Profile B: rec_max_bytes < 0.72 * host_bytes (e.g. 16 GiB rec on 24 GiB host) -> strictly <= rec.
     rec_16 = 16 * _GIB
@@ -509,6 +511,150 @@ def test_wired_limit_honors_and_clamps_safe_env_with_mx_and_mx_metal_cpu(
     with bench.wired_limit(None) as lim:
         assert lim == env_6
     assert applied_no_host == [env_6, 1024]
+
+
+def test_unified_wired_limit_profiles_and_migrated_engines_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify the single canonical wired-limit contract across 24/36/48 GiB, bench helpers, and migrated engines."""
+    import importlib
+
+    from fast_shared import worker_hooks as wh
+    from fast_shared.runtime_lessons import resolve_safe_wired_limit_bytes
+
+    # 1. bench env wrappers delegate identically to worker_hooks.
+    assert bench.FAST_WORKER_DVFS_PREWARM_ENV == wh.DVFS_PREWARM_ENV
+    assert bench.FAST_WORKER_SAFE_WIRED_LIMIT_BYTES_ENV == wh.SAFE_WIRED_LIMIT_BYTES_ENV
+    assert bench._parse_safe_wired_limit_env({wh.SAFE_WIRED_LIMIT_BYTES_ENV: "8192"}) == 8192
+    assert bench._parse_safe_wired_limit_env({wh.SAFE_WIRED_LIMIT_BYTES_ENV: "-1"}) is None
+    assert bench._is_env_dvfs_prewarm_enabled({wh.DVFS_PREWARM_ENV: "yes"}) is True
+    assert bench._is_env_dvfs_prewarm_enabled({wh.DVFS_PREWARM_ENV: "0"}) is False
+
+    # 2. resolve_safe_wired_limit_bytes across 24/36/48 GiB profiles (unset, looser env, stricter env, explicit).
+    for host_gib, rec_bytes, expected_safe in (
+        (24, 19 * _GIB, int(0.72 * (24 * _GIB))),
+        (36, 29 * _GIB, int(0.735 * (36 * _GIB))),
+        (48, 40_200_896_512, 36 * _GIB),
+    ):
+        host_b = host_gib * _GIB
+        assert resolve_safe_wired_limit_bytes(host_b, rec_bytes, env={}) == expected_safe
+        # Looser fast-worker 0.78*host env is clamped down to safe.
+        looser_env = {wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(int(0.78 * host_b))}
+        assert resolve_safe_wired_limit_bytes(host_b, rec_bytes, env=looser_env) == expected_safe
+        # Stricter env cap wins cleanly.
+        strict_b = 10 * _GIB
+        strict_env = {wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(strict_b)}
+        assert resolve_safe_wired_limit_bytes(host_b, rec_bytes, env=strict_env) == strict_b
+        # Explicit limit clamps to env when respect_env=True, overrides when respect_env=False.
+        assert (
+            resolve_safe_wired_limit_bytes(
+                explicit_limit_bytes=20 * _GIB, env=strict_env, respect_env=True
+            )
+            == strict_b
+        )
+        assert (
+            resolve_safe_wired_limit_bytes(
+                explicit_limit_bytes=20 * _GIB, env=strict_env, respect_env=False
+            )
+            == 20 * _GIB
+        )
+
+    # 3. apply_safe_wired_limit / restore_wired_limit + wired_limit() with 24 GiB & 48 GiB profiles.
+    applied_log: list[int] = []
+    cur_dev = {"memory_size": 24 * _GIB, "max_recommended_working_set_size": 19 * _GIB}
+    fake_mx = types.SimpleNamespace(
+        metal=types.SimpleNamespace(is_available=lambda: True),
+        device_info=lambda: dict(cur_dev),
+        set_wired_limit=lambda n: (applied_log.append(int(n)), 2222)[1],
+    )
+    monkeypatch.delenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
+    applied, prev = bench.apply_safe_wired_limit(mx_mod=fake_mx)
+    assert applied == int(0.72 * (24 * _GIB))
+    assert prev == 2222
+    bench.restore_wired_limit(prev, mx_mod=fake_mx)
+    assert applied_log == [int(0.72 * (24 * _GIB)), 2222]
+
+    # Stricter env cap applied via apply_safe_wired_limit.
+    applied_log.clear()
+    applied_env, prev_env = bench.apply_safe_wired_limit(
+        env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(11 * _GIB)},
+        mx_mod=fake_mx,
+    )
+    assert applied_env == 11 * _GIB
+    assert prev_env == 2222
+    bench.restore_wired_limit(prev_env, mx_mod=fake_mx)
+    assert applied_log == [11 * _GIB, 2222]
+
+    # 4. Every migrated engine helper honors safe cap (0.72..0.75) AND FAST_WORKER_SAFE_WIRED_LIMIT_BYTES.
+    def _check_engine_helper(
+        mod_name: str,
+        apply_attr: str,
+        restore_attr: str,
+    ) -> None:
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            return
+        mx_obj = getattr(mod, "mx", None)
+        if mx_obj is None:
+            return
+        calls: list[int] = []
+        monkeypatch.setattr(
+            mx_obj,
+            "device_info",
+            lambda: {"memory_size": 24 * _GIB, "max_recommended_working_set_size": 19 * _GIB},
+            raising=False,
+        )
+        monkeypatch.setattr(
+            mx_obj,
+            "set_wired_limit",
+            lambda n: (calls.append(int(n)), 3333)[1],
+            raising=False,
+        )
+        if hasattr(mx_obj, "metal"):
+            monkeypatch.setattr(mx_obj.metal, "is_available", lambda: True, raising=False)
+
+        monkeypatch.delenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
+        prev_val = getattr(mod, apply_attr)()
+        assert prev_val == 3333
+        assert calls == [int(0.72 * (24 * _GIB))], f"{mod_name}.{apply_attr} did not clamp 24 GiB to 0.72"
+        getattr(mod, restore_attr)(prev_val)
+        assert calls[-1] == 3333
+
+        calls.clear()
+        monkeypatch.setenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, str(9 * _GIB))
+        prev_val2 = getattr(mod, apply_attr)()
+        assert prev_val2 == 3333
+        assert calls == [9 * _GIB], f"{mod_name}.{apply_attr} did not honor FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
+        getattr(mod, restore_attr)(prev_val2)
+        assert calls[-1] == 3333
+
+    _check_engine_helper("fast_bge_small.engine", "_apply_mlx_wired_limit", "_restore_mlx_wired_limit")
+    _check_engine_helper("fast_embeddinggemma_2.engine", "_apply_mlx_wired_limit", "_restore_mlx_wired_limit")
+    _check_engine_helper("fast_pplx.gpu", "_apply_recommended_wired_limit", "_restore_wired_limit")
+
+    # Verify roofline.py invokes wired_limit() with no raw rec_max override.
+    repo_root = Path(__file__).resolve().parents[3]
+    roofline_src = (
+        repo_root / "packages" / "fast-shared" / "src" / "fast_shared" / "roofline.py"
+    ).read_text(encoding="utf-8")
+    assert "with wired_limit():" in roofline_src
+    assert 'wired_limit(hw["max_recommended_working_set_bytes"]' not in roofline_src
+
+    # Verify remaining migrated engines delegate directly to apply_safe_wired_limit / resolve_safe_wired_limit_bytes.
+    for rel_path, expected_sym in (
+        ("packages/fast-gemma4/src/fast_gemma4/engine.py", "apply_safe_wired_limit"),
+        ("packages/fast-qwen3/src/fast_qwen3/engine.py", "apply_safe_wired_limit"),
+        ("packages/fast-qwen4/src/fast_qwen4/engine.py", "resolve_safe_wired_limit_bytes"),
+        ("packages/fast-gpt-oss/src/fast_gpt_oss/engine.py", "apply_safe_wired_limit"),
+        ("packages/fast-decision-models/src/fast_decision_models/kev_mlx.py", "apply_safe_wired_limit"),
+        ("scripts/benchmark_monorepo.py", "apply_safe_wired_limit"),
+        ("scripts/public_baselines.py", "apply_safe_wired_limit"),
+    ):
+        fpath = repo_root / rel_path
+        if fpath.is_file():
+            txt = fpath.read_text(encoding="utf-8")
+            assert expected_sym in txt, f"{rel_path} missing unified helper {expected_sym}"
 
 
 # ---------------------------------------------------------------------------

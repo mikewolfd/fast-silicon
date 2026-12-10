@@ -915,3 +915,85 @@ def test_worker_hooks_production_wiring_and_zero_mlx_eager_import_cpu(
     assert summary_err["mlx_peak_gb"] == pytest.approx(0.123, abs=1e-4)
     assert wl_err == [16 * 1024**3, 777]
     assert "reset_peak" in events_err and "sync" in events_err and "clear_cache" in events_err
+
+
+def test_worker_hooks_safe_clamp_and_governor_never_raises_stricter_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify apply_worker_wired_limit_from_env clamps to recommended_safe and governor never raises a stricter limit."""
+    from fast_shared.runtime_lessons import (
+        HostMemorySnapshot,
+        LiveMemoryGovernor,
+        recommended_safe_wired_limit_bytes,
+    )
+
+    gib = 1 << 30
+    host_24 = 24 * gib
+    rec_19 = 19 * gib
+    safe_24 = recommended_safe_wired_limit_bytes(host_24, rec_19)
+    assert safe_24 == int(0.72 * host_24)
+
+    applied: list[int] = []
+    state = {"wired": 0}
+
+    def _set_wired(n: int) -> int:
+        prev = state["wired"]
+        state["wired"] = int(n)
+        applied.append(int(n))
+        return prev
+
+    fake_mlx = types.ModuleType("mlx")
+    fake_core = types.ModuleType("mlx.core")
+    fake_core.set_wired_limit = _set_wired  # type: ignore[attr-defined]
+    fake_core.device_info = lambda: {  # type: ignore[attr-defined]
+        "memory_size": host_24,
+        "max_recommended_working_set_size": rec_19,
+    }
+    fake_mlx.core = fake_core  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx", fake_mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_core)
+
+    # 1. Looser fast-worker 0.78 * 24 GiB env is clamped to 0.72 * 24 GiB safe cap.
+    env_78pct = int(0.78 * host_24)
+    got_24 = wh.apply_worker_wired_limit_from_env(
+        env={wh.SAFE_WIRED_LIMIT_BYTES_ENV: str(env_78pct)}
+    )
+    assert got_24 == safe_24
+    assert state["wired"] == safe_24
+
+    # 2. LiveMemoryGovernor never raises an already-active stricter engine limit (8 GiB < 12 GiB).
+    applied.clear()
+    stricter_8g = 8 * gib
+    state["wired"] = stricter_8g
+    monkeypatch.setenv(wh.SAFE_WIRED_LIMIT_BYTES_ENV, str(12 * gib))
+    monkeypatch.setattr("fast_shared.embeddings.set_mlx_cache_limit", lambda _mb: None)
+    fake_snap = HostMemorySnapshot(
+        platform="darwin",
+        page_size_bytes=16384,
+        host_mem_bytes=host_24,
+        available_bytes=16 * gib,
+        healthy_bytes=14 * gib,
+        phys_footprint_bytes=4 * gib,
+        compressed_bytes=0,
+        file_backed_bytes=2 * gib,
+        inactive_bytes=4 * gib,
+        file_cache_minimum_bytes=1 * gib,
+        free_pages=1000,
+        speculative_pages=0,
+        external_pages=100,
+        purgeable_pages=100,
+        internal_pages=100,
+        compressor_pages=0,
+        compressed_pages=0,
+        compression_credit_bytes=0,
+        pressure_level="normal",
+        pressure_code=1,
+        uma_fraction=4.0 / 24.0,
+        host_headroom_fraction=14.0 / 24.0,
+        source="synthetic_unit_test",
+    )
+    gov = LiveMemoryGovernor(poll_interval_sec=0.0)
+    gov.adapt(base_b_slots=8, base_cache_limit_mb=256, apply_mlx=True, snapshot=fake_snap)
+    assert state["wired"] == stricter_8g
+    assert gov._applied_worker_wired_limit_bytes == stricter_8g
+    assert applied == [12 * gib, stricter_8g]

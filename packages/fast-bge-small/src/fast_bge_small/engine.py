@@ -11,7 +11,7 @@ import warnings
 import mlx.core as mx
 import numpy as np
 
-from fast_shared.bench import clear_mlx_arena
+from fast_shared.bench import apply_safe_wired_limit, clear_mlx_arena, restore_wired_limit
 from fast_shared.cpu_kernels import CpuBackendMode
 from fast_shared.embeddings import set_mlx_cache_limit, truncate_and_normalize
 from fast_shared.retrieval_index import (
@@ -62,30 +62,13 @@ _LAST_BOUND_ANE_TABLE_KEY: tuple[int, int, int, int, int] | None = None
 
 
 def _apply_mlx_wired_limit() -> int | None:
-    """Set MLX wired limit to max_recommended_working_set_size safely; return prior limit or None."""
-    set_wired = getattr(mx, "set_wired_limit", None)
-    dev_info_fn = getattr(mx, "device_info", None)
-    if not callable(set_wired) or not callable(dev_info_fn):
-        return None
-    try:
-        info = dev_info_fn()
-        rec = int(info.get("max_recommended_working_set_size", 0))
-        if rec > 0:
-            return int(set_wired(rec))
-    except Exception:
-        return None
-    return None
+    """Set MLX wired limit via the unified safe cap contract; return prior limit or None."""
+    _applied, prev = apply_safe_wired_limit(mx_mod=mx)
+    return prev
 
 
 def _restore_mlx_wired_limit(prev_limit: int | None) -> None:
-    if prev_limit is None:
-        return
-    set_wired = getattr(mx, "set_wired_limit", None)
-    if callable(set_wired):
-        try:
-            set_wired(int(prev_limit))
-        except Exception:
-            pass
+    restore_wired_limit(prev_limit, mx_mod=mx)
 
 
 def _maybe_clear_mlx_arena(threshold_mib: int = 256) -> None:

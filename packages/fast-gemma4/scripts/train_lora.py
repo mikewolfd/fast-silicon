@@ -681,13 +681,12 @@ def main() -> int:
         )
     mx.set_memory_limit(int(eff_mem_limit_gb * 1024**3))
     mx.set_cache_limit(256 * 1024 * 1024)
-    prev_wired_limit: int | None = None
-    set_wl = getattr(mx, "set_wired_limit", None)
-    if callable(set_wl) and max_rec_ws > 0:
-        try:
-            prev_wired_limit = int(set_wl(max_rec_ws))
-        except Exception:
-            prev_wired_limit = None
+    from fast_shared.bench import apply_safe_wired_limit, restore_wired_limit  # noqa: PLC0415
+
+    _applied_wl, prev_wired_limit = apply_safe_wired_limit(
+        rec_max_bytes=max_rec_ws or None,
+        mx_mod=mx,
+    )
     mx.random.seed(args.seed)
     random.seed(args.seed)
 
@@ -828,11 +827,7 @@ def main() -> int:
         try:
             yield
         finally:
-            if prev_wired_limit is not None and callable(set_wl):
-                try:
-                    set_wl(prev_wired_limit)
-                except Exception:
-                    pass
+            restore_wired_limit(prev_wired_limit, mx_mod=mx)
 
     with _restore_wired_limit(), (contextlib.nullcontext() if args.no_hw_lock else acquire_hw_lock("train_lora")):
         t_start = time.perf_counter()

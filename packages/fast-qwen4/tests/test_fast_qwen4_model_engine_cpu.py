@@ -732,6 +732,7 @@ def test_loop_abort_calibration(toy_dir):  # noqa: F811
 
 
 def test_restores_wired_and_cache_caps(monkeypatch):
+    monkeypatch.delenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", raising=False)
     host = 24 << 30
     limits = {"cache": 1 << 30, "wired": 0}
 
@@ -758,6 +759,46 @@ def test_restores_wired_and_cache_caps(monkeypatch):
     with Qwen4MemoryLimits():
         assert limits == {"cache": 0, "wired": 1 << 30}
     assert limits == {"cache": 0, "wired": 1 << 30}
+
+
+def test_qwen4_memory_limits_host_zero_48g_and_worker_env_cap(monkeypatch):
+    limits = {"cache": 1 << 30, "wired": 0}
+
+    def setter(key):
+        def set_limit(n):
+            previous, limits[key] = limits[key], n
+            return previous
+
+        return set_limit
+
+    monkeypatch.setattr(engine_module, "_metal_active", lambda: True)
+    monkeypatch.setattr(mx, "set_wired_limit", setter("wired"))
+    monkeypatch.setattr(mx, "set_cache_limit", setter("cache"))
+
+    # 1. host_bytes=0 fallback must NOT set wired limit to 0; uses rec_max_bytes safely.
+    monkeypatch.delenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", raising=False)
+    monkeypatch.setattr(engine_module, "host_phys_memory_bytes", lambda **_: 0)
+    monkeypatch.setattr(
+        mx, "device_info", lambda: {"max_recommended_working_set_size": 16 << 30}
+    )
+    with Qwen4MemoryLimits():
+        assert limits["wired"] == (16 << 30)
+    assert limits["wired"] == 0
+
+    # 2. 48 GiB M4 Pro uses canonical 0.75 * 48 GiB = 36 GiB when env unset.
+    monkeypatch.setattr(engine_module, "host_phys_memory_bytes", lambda **_: 48 << 30)
+    monkeypatch.setattr(
+        mx, "device_info", lambda: {"max_recommended_working_set_size": 40_200_896_512}
+    )
+    with Qwen4MemoryLimits():
+        assert limits["wired"] == (36 << 30)
+    assert limits["wired"] == 0
+
+    # 3. Stricter FAST_WORKER_SAFE_WIRED_LIMIT_BYTES cap is honored.
+    monkeypatch.setenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", str(10 << 30))
+    with Qwen4MemoryLimits():
+        assert limits["wired"] == (10 << 30)
+    assert limits["wired"] == 0
 
 
 @pytest.mark.parametrize("quantized", [False, True])

@@ -12,7 +12,7 @@ and never imports ``mlx``, ``torch``, ``transformers``, or ``numpy``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import math
 import os
 import platform
@@ -33,6 +33,9 @@ def dvfs_prewarm_requested(env: Mapping[str, str] | None = None) -> bool:
     if not isinstance(raw, str):
         return False
     return raw.strip().lower() in _TRUTHY_ENV_VALUES
+
+
+is_dvfs_prewarm_env_enabled = dvfs_prewarm_requested
 
 
 def _is_darwin_arm64() -> bool:
@@ -87,6 +90,7 @@ def maybe_dvfs_prewarm_from_env(
     duration_ms: float = 15.0,
     *,
     env: Mapping[str, str] | None = None,
+    prewarm_fn: Callable[[float], Any] | None = None,
 ) -> dict[str, Any]:
     """Run fail-soft AGX DVFS pre-warm when requested via ``FAST_WORKER_DVFS_PREWARM``."""
     if not dvfs_prewarm_requested(env):
@@ -110,17 +114,18 @@ def maybe_dvfs_prewarm_from_env(
         }
 
     t0 = time.perf_counter()
-    agx_prewarm: Any = None
+    agx_prewarm: Any = prewarm_fn if callable(prewarm_fn) else None
     agx_import_err: str | None = None
-    try:
-        from fast_shared.agx_telemetry import gpu_dvfs_prewarm as _agx_prewarm
+    if agx_prewarm is None:
+        try:
+            from fast_shared.agx_telemetry import gpu_dvfs_prewarm as _agx_prewarm
 
-        if callable(_agx_prewarm):
-            agx_prewarm = _agx_prewarm
-    except ImportError as exc:
-        agx_import_err = str(exc)
-    except Exception as exc:
-        agx_import_err = f"{type(exc).__name__}: {exc}"
+            if callable(_agx_prewarm):
+                agx_prewarm = _agx_prewarm
+        except ImportError as exc:
+            agx_import_err = str(exc)
+        except Exception as exc:
+            agx_import_err = f"{type(exc).__name__}: {exc}"
 
     if agx_prewarm is not None:
         try:
@@ -175,8 +180,64 @@ def safe_wired_limit_bytes_from_env(env: Mapping[str, str] | None = None) -> int
     return value if value > 0 else None
 
 
-def apply_worker_wired_limit_from_env(*, env: Mapping[str, str] | None = None) -> int | None:
-    """Apply ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`` via ``mlx.core.set_wired_limit`` (fail-soft)."""
+_MIN_REAL_WIRED_LIMIT_BYTES: int = 1 << 20  # 1 MiB (XNU iogpu.wired_limit_mb granularity)
+
+
+def _probe_mlx_device_memory_info(mx_mod: Any | None = None) -> tuple[int, int]:
+    """Lazily read ``(max_recommended_working_set_size, memory_size)`` from MLX (fail-soft)."""
+    mx = mx_mod
+    if mx is None:
+        try:
+            import mlx.core as _mx
+
+            mx = _mx
+        except Exception:
+            return 0, 0
+    metal_mod = getattr(mx, "metal", None)
+    dev_info_fn = getattr(mx, "device_info", None)
+    if not callable(dev_info_fn) and metal_mod is not None:
+        dev_info_fn = getattr(metal_mod, "device_info", None)
+    if not callable(dev_info_fn):
+        return 0, 0
+    rec_max_bytes = 0
+    dev_mem_bytes = 0
+    try:
+        dev_info = dev_info_fn()
+        if isinstance(dev_info, Mapping):
+            raw_max = dev_info.get("max_recommended_working_set_size")
+            if (
+                isinstance(raw_max, (int, float))
+                and not isinstance(raw_max, bool)
+                and int(raw_max) > 0
+            ):
+                rec_max_bytes = int(raw_max)
+            raw_mem = dev_info.get("memory_size")
+            if (
+                isinstance(raw_mem, (int, float))
+                and not isinstance(raw_mem, bool)
+                and int(raw_mem) > 0
+            ):
+                dev_mem_bytes = int(raw_mem)
+    except Exception:
+        return 0, 0
+    return rec_max_bytes, dev_mem_bytes
+
+
+def apply_worker_wired_limit_from_env(
+    *,
+    env: Mapping[str, str] | None = None,
+    host_bytes: int | None = None,
+    never_raise_existing: bool = False,
+) -> int | None:
+    """Apply ``FAST_WORKER_SAFE_WIRED_LIMIT_BYTES`` via ``mlx.core.set_wired_limit`` (fail-soft).
+
+    Always clamps the applied cap to
+    ``min(env_cap, recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes))``
+    (falling back cleanly to ``rec_max_bytes`` when host/runtime helpers are unavailable)
+    so worker env hints never exceed unified-memory-safe limits. When
+    ``never_raise_existing=True``, preserves an already-active stricter Metal wired limit
+    (``>= 1 MiB`` and ``< target``) instead of raising it.
+    """
     requested = safe_wired_limit_bytes_from_env(env)
     if requested is None:
         return None
@@ -201,31 +262,57 @@ def apply_worker_wired_limit_from_env(*, env: Mapping[str, str] | None = None) -
     if not callable(set_wired):
         return None
 
-    target = requested
-    dev_info_fn = getattr(mx, "device_info", None)
-    if not callable(dev_info_fn):
-        dev_info_fn = getattr(metal_mod, "device_info", None) if metal_mod is not None else None
-    if callable(dev_info_fn):
+    rec_max_bytes, dev_mem_bytes = _probe_mlx_device_memory_info(mx)
+
+    eff_host_bytes = 0
+    if host_bytes is not None and int(host_bytes) > 0:
+        eff_host_bytes = int(host_bytes)
+    elif dev_mem_bytes > 0:
+        eff_host_bytes = dev_mem_bytes
+    else:
         try:
-            dev_info = dev_info_fn()
-            if isinstance(dev_info, Mapping):
-                raw_max = dev_info.get("max_recommended_working_set_size")
-                if (
-                    isinstance(raw_max, (int, float))
-                    and not isinstance(raw_max, bool)
-                    and int(raw_max) > 0
-                ):
-                    target = min(target, int(raw_max))
+            from fast_shared.hw_check import host_phys_memory_bytes
+
+            eff_host_bytes = int(host_phys_memory_bytes(default=0))
         except Exception:
-            pass
+            try:
+                eff_host_bytes = int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+            except Exception:
+                eff_host_bytes = 0
+
+    safe_cap = rec_max_bytes
+    try:
+        from fast_shared.runtime_lessons import recommended_safe_wired_limit_bytes
+
+        safe_cap = int(recommended_safe_wired_limit_bytes(eff_host_bytes, rec_max_bytes))
+    except Exception:
+        safe_cap = rec_max_bytes
+
+    target = requested
+    if safe_cap > 0:
+        target = min(target, safe_cap)
+    if rec_max_bytes > 0:
+        target = min(target, rec_max_bytes)
 
     if target <= 0:
         return None
 
     try:
-        set_wired(target)
+        raw_prev = set_wired(target)
     except Exception:
         return None
+    if (
+        never_raise_existing
+        and isinstance(raw_prev, (int, float))
+        and not isinstance(raw_prev, bool)
+    ):
+        prev = int(raw_prev)
+        if _MIN_REAL_WIRED_LIMIT_BYTES <= prev < target:
+            try:
+                set_wired(prev)
+                return prev
+            except Exception:
+                return target
     return target
 
 
@@ -234,6 +321,7 @@ __all__ = [
     "SAFE_WIRED_LIMIT_BYTES_ENV",
     "apply_worker_wired_limit_from_env",
     "dvfs_prewarm_requested",
+    "is_dvfs_prewarm_env_enabled",
     "maybe_dvfs_prewarm_from_env",
     "safe_wired_limit_bytes_from_env",
 ]

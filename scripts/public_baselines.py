@@ -181,7 +181,12 @@ fast_shared_src = cfg.get("fast_shared_src")
 if fast_shared_src and fast_shared_src not in sys.path:
     sys.path.insert(0, fast_shared_src)
 
-from fast_shared.bench import get_unified_memory_footprint, interleaved_abba
+from fast_shared.bench import (
+    apply_safe_wired_limit,
+    get_unified_memory_footprint,
+    interleaved_abba,
+    restore_wired_limit,
+)
 
 def footprint_gb():
     fp = get_unified_memory_footprint()
@@ -200,10 +205,7 @@ def mlx_wired_scope(enabled=True):
         mx_mod = mx
         if hasattr(mx, "set_cache_limit"):
             prev_cache = mx.set_cache_limit(256 * 1024 * 1024)
-        if hasattr(mx, "set_wired_limit"):
-            max_rec = int(mx.device_info().get("max_recommended_working_set_size", 0) or 0)
-            if max_rec > 0:
-                prev = int(mx.set_wired_limit(max_rec))
+        _applied, prev = apply_safe_wired_limit(mx_mod=mx)
     except Exception:
         mx_mod = None
     try:
@@ -213,8 +215,7 @@ def mlx_wired_scope(enabled=True):
             try:
                 if prev_cache is not None and hasattr(mx_mod, "set_cache_limit"):
                     mx_mod.set_cache_limit(prev_cache)
-                if prev is not None and hasattr(mx_mod, "set_wired_limit"):
-                    mx_mod.set_wired_limit(prev)
+                restore_wired_limit(prev, mx_mod=mx_mod)
                 if hasattr(mx_mod, "clear_cache"):
                     mx_mod.clear_cache()
             except Exception:
