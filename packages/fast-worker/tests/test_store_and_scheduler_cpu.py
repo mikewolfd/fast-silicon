@@ -4256,6 +4256,316 @@ def test_fs_gxd3_contender_summary_and_promoted_strict_settling_anti_leapfrog(
         store.close()
 
 
+def test_fs_zk8k_exclusive_bench_cltm_strict_drain_cooldown_and_guards(
+    tmp_path: Path,
+) -> None:
+    """fs-zk8k: non-critical CLTM clamp during active gpu_decode or reserved cooldown
+    reserves strict drain instead of starving exclusive_bench; critical pressure & external flock still block."""
+    policy = BoPFAgedSJFPolicy()
+    q_gpu = QueueConfig(name="gpu", max_concurrent=1)
+
+    active_gpu = JobRecord(
+        job_id="gpu-running",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "train.py"], mem_gb=6.0),
+        state=JobState.RUNNING,
+        node_id="m4-pro",
+    )
+    bench_job = JobRecord(
+        job_id="bench-rank1",
+        spec=JobSpec.from_profile(
+            Profile.BENCH, ["python", "bench.py"], est_sec=180.0, mem_gb=6.0
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=100.0,
+    )
+    gpu_cutter = JobRecord(
+        job_id="gpu-cutter",
+        spec=JobSpec.from_profile(
+            Profile.GPU, ["python", "decode.py"], est_sec=10.0, mem_gb=4.0
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=200.0,
+    )
+    gpu_urgent = JobRecord(
+        job_id="gpu-urgent",
+        spec=JobSpec.from_profile(
+            Profile.GPU, ["python", "urgent.py"], priority=-5, est_sec=10.0, mem_gb=4.0
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=205.0,
+    )
+
+    # 1. Active gpu_decode + gpu_cltm_frac=1.0 > 0.15 (thermal=fair, non-critical)
+    #    -> Rank-1 exclusive_bench returns needs_strict_drain=True instead of short-circuiting!
+    hot_active_node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=22.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=3072.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="fair",
+            gpu_cltm_frac=1.0,
+            external_flock_held=False,
+            external_contenders=0,
+            active_jobs=1,
+            active_gpu_slots=1,
+        ),
+    )
+    dec_hot = policy.can_node_admit(hot_active_node, q_gpu, bench_job, [active_gpu])
+    assert dec_hot.admitted is False
+    assert dec_hot.needs_strict_drain is True
+    assert dec_hot.reason == "strict_needs_drain_cltm_cooldown:cltm_clamped(1.00>0.15)"
+
+    # 2. Critical pressure (thermal=critical OR vm_pressure=critical) MUST still hard-block!
+    for crit_kwargs, expected_prefix in (
+        ({"thermal_state": "critical"}, "critical_pressure:thermal_critical"),
+        ({"vm_pressure": "critical"}, "critical_pressure:vm_pressure_critical"),
+    ):
+        crit_node = NodeRecord(
+            node_id="m4-pro",
+            caps=_m4_pro_caps(),
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.PRESSURED,
+                free_uma_gb=22.0,
+                gpu_cltm_frac=1.0,
+                **crit_kwargs,
+            ),
+            reserved_strict_job_id="bench-rank1",
+        )
+        dec_crit = policy.can_node_admit(crit_node, q_gpu, bench_job, [active_gpu])
+        assert dec_crit.admitted is False
+        assert dec_crit.needs_strict_drain is False
+        assert dec_crit.reason == expected_prefix
+
+    # 3. Non-CLTM soft pressure (vm_pressure=warn, thermal=serious, low_free_swap) still blocks without strict drain.
+    for soft_kwargs, expected_reason in (
+        ({"vm_pressure": "warn"}, "pressured_backpressure:vm_pressure_warn"),
+        ({"thermal_state": "serious"}, "pressured_backpressure:thermal_backpressure(serious)"),
+        (
+            {"swap_total_mib": 4096.0, "swap_free_mib": 256.0},
+            "pressured_backpressure:low_free_swap(256.0<1024.0)",
+        ),
+    ):
+        soft_node = NodeRecord(
+            node_id="m4-pro",
+            caps=_m4_pro_caps(),
+            config=NodeConfig(min_free_swap_mb=1024.0),
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.PRESSURED,
+                free_uma_gb=22.0,
+                gpu_cltm_frac=1.0,
+                **soft_kwargs,
+            ),
+        )
+        dec_soft = policy.can_node_admit(soft_node, q_gpu, bench_job, [active_gpu])
+        assert dec_soft.admitted is False
+        assert dec_soft.needs_strict_drain is False
+        assert dec_soft.reason == expected_reason
+
+    # 4. External legacy flock alongside cltm_clamped still blocks cleanly with needs_strict_drain=False.
+    flock_node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=22.0,
+            thermal_state="fair",
+            vm_pressure="normal",
+            gpu_cltm_frac=1.0,
+            external_flock_held=True,
+        ),
+    )
+    dec_flock = policy.can_node_admit(flock_node, q_gpu, bench_job, [active_gpu])
+    assert dec_flock.admitted is False
+    assert dec_flock.needs_strict_drain is False
+    assert dec_flock.reason == "external_flock_held+pressured_backpressure:cltm_clamped(1.00>0.15)"
+
+    # 5. End-to-end StateStore lifecycle:
+    #    running gpu_decode heats CLTM to 1.0 -> bench reserves strict drain -> gpu_decode finishes
+    #    -> during post-drain CLTM cooldown (0.80 -> 0.25), newly arriving gpu_decode (prio=0 & prio=-5)
+    #    are blocked by node_reserved_strict and reservation stays intact -> CLTM drops to 0.05 -> bench runs!
+    store = StateStore(tmp_path / "zk8k_livelock.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.IDLE,
+                free_uma_gb=30.0,
+                thermal_state="nominal",
+                vm_pressure="normal",
+                gpu_cltm_frac=0.0,
+            ),
+            now=10.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "g1.py"], est_sec=60.0, mem_gb=6.0),
+            job_id="gpu-1",
+            now=10.0,
+        )
+        c_g1 = store.claim_next_job("m4-pro", now=11.0)
+        assert c_g1.job is not None and c_g1.job.job_id == "gpu-1"
+
+        # Submit Rank-1 bench AND shorter gpu-cutter while gpu-1 heats GPU CLTM to 1.00
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH, ["python", "bench.py"], est_sec=180.0, mem_gb=6.0
+            ),
+            job_id="bench-1",
+            now=20.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU, ["python", "cutter.py"], est_sec=10.0, mem_gb=4.0
+            ),
+            job_id="gpu-cutter",
+            now=25.0,
+        )
+
+        hot_tel = NodeTelemetry(
+            burden_state=BurdenState.PRESSURED,
+            free_uma_gb=22.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=3072.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="fair",
+            gpu_cltm_frac=1.0,
+            active_jobs=1,
+            active_gpu_slots=1,
+        )
+        c_res = store.claim_next_job("m4-pro", telemetry=hot_tel, now=30.0)
+        assert c_res.job is None
+        assert c_res.needs_strict_drain is True
+        assert c_res.reserved_job_id == "bench-1"
+        assert store.get_node("m4-pro").reserved_strict_job_id == "bench-1"
+
+        # status --why surfaces waiting_strict_drain=['m4-pro'] for bench-1
+        st = store.build_cluster_status(include_why=True, now=31.0)
+        b_rank = next(r for r in st.rankings if r["job_id"] == "bench-1")
+        assert "waiting_strict_drain" in b_rank["summary"]
+
+        # gpu-1 finishes, while GPU CLTM is still cooling down (0.80 > 0.15) and an urgent gpu job arrives!
+        store.complete_job(
+            "gpu-1", "m4-pro", c_g1.job.fencing_token, state=JobState.SUCCEEDED, exit_code=0, now=40.0
+        )
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU, ["python", "urg.py"], priority=-5, est_sec=5.0, mem_gb=4.0
+            ),
+            job_id="gpu-urgent",
+            now=41.0,
+        )
+
+        # Reservation MUST survive post-drain CLTM cooldown & block BOTH gpu-cutter and gpu-urgent!
+        for cltm_val, ts in ((0.80, 42.0), (0.35, 45.0)):
+            cool_tel = NodeTelemetry(
+                burden_state=BurdenState.PRESSURED,
+                free_uma_gb=28.0,
+                swap_total_mib=4096.0,
+                swap_free_mib=3072.0,
+                swap_delta_10s_mib=0.0,
+                vm_pressure="normal",
+                thermal_state="fair",
+                gpu_cltm_frac=cltm_val,
+                active_jobs=0,
+                active_gpu_slots=0,
+            )
+            c_cool = store.claim_next_job("m4-pro", telemetry=cool_tel, now=ts)
+            assert c_cool.job is None
+            assert c_cool.needs_strict_drain is True
+            assert c_cool.reserved_job_id == "bench-1"
+            assert store.get_node("m4-pro").reserved_strict_job_id == "bench-1"
+            assert store.get_job("gpu-cutter").state == JobState.QUEUED
+            assert store.get_job("gpu-urgent").state == JobState.QUEUED
+
+        # Verify direct can_node_admit blocks gpu_cutter & gpu_urgent with node_reserved_strict
+        reserved_node = store.get_node("m4-pro")
+        assert reserved_node is not None
+        assert policy.can_node_admit(reserved_node, q_gpu, gpu_cutter, []).reason == "node_reserved_strict"
+        assert policy.can_node_admit(reserved_node, q_gpu, gpu_urgent, []).reason == "node_reserved_strict"
+
+        # Once CLTM decays to 0.05 <= 0.15, bench-1 is immediately claimed FIRST!
+        ready_tel = NodeTelemetry(
+            burden_state=BurdenState.RESERVING_STRICT,
+            free_uma_gb=30.0,
+            swap_total_mib=4096.0,
+            swap_free_mib=3072.0,
+            swap_delta_10s_mib=0.0,
+            vm_pressure="normal",
+            thermal_state="nominal",
+            gpu_cltm_frac=0.05,
+            active_jobs=0,
+            active_gpu_slots=0,
+        )
+        c_bench = store.claim_next_job("m4-pro", telemetry=ready_tel, now=50.0)
+        assert c_bench.job is not None
+        assert c_bench.job.job_id == "bench-1"
+        assert store.get_node("m4-pro").reserved_strict_job_id is None
+    finally:
+        store.close()
+
+    # 6. BoPF jump accounting for strict_settling: when newer gpu_decode jobs bypass an older
+    #    unpromoted strict bench waiting on brief post-job swap settle, jumps_suffered increments
+    #    until max_jumps promotes it and strict_settling blocks further leapfrogging.
+    store_j = StateStore(tmp_path / "zk8k_settle_jumps.db")
+    try:
+        store_j.register_node(
+            "m4-pro",
+            _m4_pro_caps(),
+            telemetry=NodeTelemetry(
+                burden_state=BurdenState.IDLE,
+                free_uma_gb=32.0,
+                swap_delta_10s_mib=2.0,
+                agx_util_pct=0.5,
+                external_contenders=0,
+            ),
+            now=0.0,
+        )
+        store_j.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench_old.py"],
+                est_sec=240.0,
+                mem_gb=6.0,
+                max_jumps=2,
+                max_wait_sec=7200.0,
+            ),
+            job_id="bench-old",
+            now=10.0,
+        )
+        for idx in (1, 2):
+            jid = f"gpu-cut-{idx}"
+            store_j.submit_job(
+                JobSpec.from_profile(Profile.GPU, ["python", "g.py"], est_sec=10.0, mem_gb=4.0),
+                job_id=jid,
+                now=20.0 + idx,
+            )
+            cl = store_j.claim_next_job("m4-pro", now=30.0 + idx)
+            assert cl.job is not None and cl.job.job_id == jid
+            store_j.complete_job(
+                jid, "m4-pro", cl.job.fencing_token, state=JobState.SUCCEEDED, exit_code=0, now=35.0 + idx
+            )
+        assert store_j.get_job("bench-old").jumps_suffered == 2
+
+        # 3rd gpu_decode arrives -> bench-old is now PROMOTED via max_jumps=2 -> strict_settling holds GPU!
+        store_j.submit_job(
+            JobSpec.from_profile(Profile.GPU, ["python", "g3.py"], est_sec=10.0, mem_gb=4.0),
+            job_id="gpu-cut-3",
+            now=40.0,
+        )
+        cl3 = store_j.claim_next_job("m4-pro", now=41.0)
+        assert cl3.job is None
+        assert cl3.reason.startswith("strict_settling:strict_swap_delta(")
+    finally:
+        store_j.close()
+
+
+
 
 
 
