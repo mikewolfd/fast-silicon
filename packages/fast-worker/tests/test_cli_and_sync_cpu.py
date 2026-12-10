@@ -1945,6 +1945,8 @@ def test_cli_p1_5_tune_flags_strictly_match_store_tunable_fields(
             "90",
             "--max-wait-sec",
             "600",
+            "--max-strict-wait-sec",
+            "1800",
             "--max-jumps",
             "5",
             "--queue",
@@ -1959,6 +1961,8 @@ def test_cli_p1_5_tune_flags_strictly_match_store_tunable_fields(
             "chip_family=M5",
             "--timeout-sec",
             "1200",
+            "--rerun-on-contention",
+            "2",
         ]
     )
     assert rc == 0
@@ -3823,6 +3827,139 @@ def test_cli_max_strict_wait_sec_flags_submit_tune_and_nodes_set_fs_y6o7(
     out2 = json.loads(capsys.readouterr().out)
     assert node_updates[-1] == {"max_strict_wait_sec": None}
     assert out2["config"]["max_strict_wait_sec"] is None
+
+
+def test_cli_midrun_contention_flags_and_status_why_visibility_fs_k8ad(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-k8ad: --rerun-on-contention CLI flags and 'contended mid-run' visibility in status & status --why."""
+    from fast_worker import cli
+    from fast_worker.models import (
+        BurdenState,
+        JobReceipt,
+        JobSpec,
+        JobState,
+        NodeCapabilities,
+        NodeTelemetry,
+        Profile,
+    )
+    from fast_worker.store import StateStore
+
+    # 1. CLI flag forwarding on submit, tune, and queues set.
+    fake = FakeCoordinatorClient()
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    rc_sub = cli.main(
+        ["submit", "--profile", "bench", "--rerun-on-contention", "2", "--", "python", "b.py"]
+    )
+    assert rc_sub == 0
+    capsys.readouterr()
+    sub_job = next(iter(fake.jobs.values()))
+    assert sub_job.spec.rerun_on_contention == 2
+
+    rc_q = cli.main(["queues", "set", "gpu", "--rerun-on-contention", "1", "--json"])
+    assert rc_q == 0
+    q_out = json.loads(capsys.readouterr().out)
+    assert q_out["default_rerun_on_contention"] == 1
+
+    # 2. status & status --why show 'contended mid-run' for running AND finished strict jobs.
+    store = StateStore(tmp_path / "k8ad_cli.db")
+    try:
+        store.register_node(
+            "m4-pro",
+            NodeCapabilities(
+                os="darwin",
+                arch="arm64",
+                chip_family="M4 Pro",
+                mem_gb=48.0,
+                cpu_cores=14,
+                perf_cores=10,
+                eff_cores=4,
+                gpu_cores=20,
+                ane_cores=16,
+            ),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+            now=100.0,
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench_live.py"], est_sec=120.0),
+            job_id="bench-live",
+            now=100.0,
+        )
+        claim = store.claim_next_job("m4-pro", now=101.0)
+        assert claim.job is not None
+        store.renew_lease(
+            "bench-live",
+            "m4-pro",
+            claim.job.fencing_token,
+            now=110.0,
+            phase="running",
+            contended_midrun=True,
+        )
+        st_running = store.build_cluster_status(include_why=True, now=115.0)
+        txt_running = cli._format_status_text(st_running, include_why=True)
+        run_lines = [ln for ln in txt_running.splitlines() if "bench-live" in ln]
+        assert any("running" in ln and "contended mid-run" in ln for ln in run_lines)
+        assert "Strict Contention (--why):" in txt_running
+
+        bad_receipt = JobReceipt(
+            job_id="bench-live",
+            node_id="m4-pro",
+            state="succeeded",
+            exit_code=0,
+            quiesce_mode="strict",
+            quiescence_contenders_start=0,
+            agx_util_start_pct=0.5,
+            swap_delta_mib=0.0,
+            valid_row61=False,
+            extra={
+                "midrun_contended": True,
+                "invalid_reason": "midrun_contention:os_indexing_or_backup",
+                "contender_samples": [
+                    {
+                        "t_sec": 4.0,
+                        "phase": "during",
+                        "tick_index": 2,
+                        "contender_count": 1,
+                        "contenders": ["os_indexing_or_backup:mediaanalysisd(300%)"],
+                        "categories": ["os_indexing_or_backup"],
+                    },
+                    {
+                        "t_sec": 6.0,
+                        "phase": "during",
+                        "tick_index": 3,
+                        "contender_count": 1,
+                        "contenders": ["os_indexing_or_backup:mediaanalysisd(310%)"],
+                        "categories": ["os_indexing_or_backup"],
+                    },
+                ],
+                "during_total_ticks": 10,
+                "during_contended_ticks": 2,
+                "during_max_consec_contended": 2,
+            },
+        )
+        store.complete_job(
+            "bench-live",
+            "m4-pro",
+            claim.job.fencing_token,
+            JobState.SUCCEEDED,
+            exit_code=0,
+            receipt=bad_receipt,
+            now=130.0,
+        )
+        st_done = store.build_cluster_status(include_why=True, include_terminal=True, now=135.0)
+        txt_done = cli._format_status_text(st_done, include_why=True)
+        done_lines = [ln for ln in txt_done.splitlines() if "bench-live" in ln]
+        assert any(
+            "succeeded" in ln and "contended mid-run (midrun_contention:os_indexing_or_backup)" in ln
+            for ln in done_lines
+        )
+        assert "Strict Contention (--why):" in txt_done
+    finally:
+        store.close()
+
 
 
 

@@ -343,6 +343,7 @@ class JobHeartbeatPayload:
     last_output_at: float | None = None
     last_log_line: str | None = None
     phase: str | None = None
+    contended_midrun: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -356,6 +357,8 @@ class JobHeartbeatPayload:
             payload["last_log_line"] = sanitize_log_line(self.last_log_line)
         if self.phase is not None:
             payload["phase"] = str(self.phase)
+        if self.contended_midrun is not None:
+            payload["contended_midrun"] = bool(self.contended_midrun)
         return payload
 
     @classmethod
@@ -381,6 +384,9 @@ class JobHeartbeatPayload:
         raw_phase = data.get("phase")
         if raw_phase is not None and not isinstance(raw_phase, str):
             raise ValidationError("phase must be a string or None")
+        raw_contended = data.get("contended_midrun")
+        if raw_contended is not None and not isinstance(raw_contended, bool):
+            raise ValidationError("contended_midrun must be a boolean or None")
         return cls(
             node_id=node_id,
             fencing_token=fencing_token,
@@ -388,6 +394,7 @@ class JobHeartbeatPayload:
             last_output_at=last_output_at,
             last_log_line=sanitize_log_line(raw_line),
             phase=raw_phase.strip() if isinstance(raw_phase, str) and raw_phase.strip() else None,
+            contended_midrun=raw_contended,
         )
 
 
@@ -794,6 +801,7 @@ class CoordinatorClient(Protocol):
         last_output_at: float | None = None,
         last_log_line: str | None = None,
         phase: str | None = None,
+        contended_midrun: bool | None = None,
     ) -> LeaseHeartbeatResult:
         """POST /v1/jobs/{job_id}/heartbeat."""
         ...

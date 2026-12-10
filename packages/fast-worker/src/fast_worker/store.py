@@ -39,6 +39,7 @@ from .models import (
     QueueConfig,
     QuiesceMode,
     WorkloadClass,
+    evaluate_midrun_contention,
     sanitize_log_line,
 )
 from .protocol import (
@@ -65,6 +66,7 @@ _TUNABLE_JOB_FIELDS: frozenset[str] = frozenset(
         "require",
         "prefer",
         "timeout_sec",
+        "rerun_on_contention",
     }
 )
 
@@ -99,6 +101,7 @@ _UPDATABLE_QUEUE_FIELDS: frozenset[str] = frozenset(
         "coexec_cpu_during_gpu_decode",
         "coexec_cpu_during_gpu_prefill",
         "coexec_ane_light_during_gpu",
+        "default_rerun_on_contention",
     }
 )
 
@@ -132,6 +135,7 @@ CREATE TABLE IF NOT EXISTS queues (
     coexec_cpu_during_gpu_decode INTEGER NOT NULL DEFAULT 0,
     coexec_cpu_during_gpu_prefill INTEGER NOT NULL DEFAULT 2,
     coexec_ane_light_during_gpu INTEGER NOT NULL DEFAULT 1,
+    default_rerun_on_contention INTEGER NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL
 );
 
@@ -165,7 +169,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     last_output_at REAL,
     last_log_line TEXT,
     phase TEXT,
-    last_probe_at REAL
+    last_probe_at REAL,
+    contended_midrun INTEGER NOT NULL DEFAULT 0,
+    prior_receipts_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS job_deps (
@@ -415,10 +421,25 @@ class StateStore:
                     ("last_log_line", "TEXT"),
                     ("phase", "TEXT"),
                     ("last_probe_at", "REAL"),
+                    ("contended_midrun", "INTEGER NOT NULL DEFAULT 0"),
+                    ("prior_receipts_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ):
                     if col_name not in existing_cols:
                         try:
                             tx.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_ddl};")
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
+                existing_queue_cols = {
+                    str(r["name"])
+                    for r in tx.execute("PRAGMA table_info(queues);").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("default_rerun_on_contention", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if col_name not in existing_queue_cols:
+                        try:
+                            tx.execute(f"ALTER TABLE queues ADD COLUMN {col_name} {col_ddl};")
                         except sqlite3.OperationalError as exc:
                             if "duplicate column name" not in str(exc).lower():
                                 raise
@@ -432,8 +453,8 @@ class StateStore:
                             name, paused, max_concurrent, aging_half_life_sec,
                             bopf_max_jumps, default_quiesce, default_core_tier,
                             coexec_cpu_during_gpu_decode, coexec_cpu_during_gpu_prefill,
-                            coexec_ane_light_during_gpu, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            coexec_ane_light_during_gpu, default_rerun_on_contention, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             q.name,
@@ -446,6 +467,7 @@ class StateStore:
                             q.coexec_cpu_during_gpu_decode,
                             q.coexec_cpu_during_gpu_prefill,
                             q.coexec_ane_light_during_gpu,
+                            int(q.default_rerun_on_contention),
                             q.updated_at,
                         ),
                     )
@@ -539,6 +561,12 @@ class StateStore:
 
     @staticmethod
     def _row_to_queue(row: sqlite3.Row) -> QueueConfig:
+        row_keys = set(row.keys())
+        raw_rerun = (
+            row["default_rerun_on_contention"]
+            if "default_rerun_on_contention" in row_keys and row["default_rerun_on_contention"] is not None
+            else 0
+        )
         return QueueConfig(
             name=str(row["name"]),
             paused=bool(row["paused"]),
@@ -550,6 +578,7 @@ class StateStore:
             coexec_cpu_during_gpu_decode=int(row["coexec_cpu_during_gpu_decode"]),
             coexec_cpu_during_gpu_prefill=int(row["coexec_cpu_during_gpu_prefill"]),
             coexec_ane_light_during_gpu=int(row["coexec_ane_light_during_gpu"]),
+            default_rerun_on_contention=int(raw_rerun),
             updated_at=float(row["updated_at"]),
         )
 
@@ -563,6 +592,25 @@ class StateStore:
         raw_last_line = row["last_log_line"] if "last_log_line" in row_keys else None
         raw_phase = row["phase"] if "phase" in row_keys else None
         raw_last_probe = row["last_probe_at"] if "last_probe_at" in row_keys else None
+        raw_contended = (
+            bool(row["contended_midrun"])
+            if "contended_midrun" in row_keys and row["contended_midrun"] is not None
+            else False
+        )
+        raw_prior_json = (
+            row["prior_receipts_json"]
+            if "prior_receipts_json" in row_keys and row["prior_receipts_json"]
+            else "[]"
+        )
+        try:
+            parsed_prior = json.loads(raw_prior_json)
+            prior_receipts = (
+                [dict(r) for r in parsed_prior if isinstance(r, Mapping)]
+                if isinstance(parsed_prior, list)
+                else []
+            )
+        except (TypeError, ValueError):
+            prior_receipts = []
         return JobRecord(
             job_id=str(row["job_id"]),
             spec=spec,
@@ -592,6 +640,8 @@ class StateStore:
             last_probe_at=(
                 float(raw_last_probe) if raw_last_probe is not None else None
             ),
+            contended_midrun=raw_contended,
+            prior_receipts=prior_receipts,
         )
 
     # ------------------------------------------------------------------
@@ -767,8 +817,8 @@ class StateStore:
                     name, paused, max_concurrent, aging_half_life_sec,
                     bopf_max_jumps, default_quiesce, default_core_tier,
                     coexec_cpu_during_gpu_decode, coexec_cpu_during_gpu_prefill,
-                    coexec_ane_light_during_gpu, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    coexec_ane_light_during_gpu, default_rerun_on_contention, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET
                     paused = excluded.paused,
                     max_concurrent = excluded.max_concurrent,
@@ -779,6 +829,7 @@ class StateStore:
                     coexec_cpu_during_gpu_decode = excluded.coexec_cpu_during_gpu_decode,
                     coexec_cpu_during_gpu_prefill = excluded.coexec_cpu_during_gpu_prefill,
                     coexec_ane_light_during_gpu = excluded.coexec_ane_light_during_gpu,
+                    default_rerun_on_contention = excluded.default_rerun_on_contention,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -792,6 +843,7 @@ class StateStore:
                     int(config.coexec_cpu_during_gpu_decode),
                     int(config.coexec_cpu_during_gpu_prefill),
                     int(config.coexec_ane_light_during_gpu),
+                    int(config.default_rerun_on_contention),
                     ts,
                 ),
             )
@@ -850,8 +902,8 @@ class StateStore:
                 name, paused, max_concurrent, aging_half_life_sec,
                 bopf_max_jumps, default_quiesce, default_core_tier,
                 coexec_cpu_during_gpu_decode, coexec_cpu_during_gpu_prefill,
-                coexec_ane_light_during_gpu, updated_at
-            ) VALUES (?, 0, ?, 600.0, 4, 'none', 'auto', 0, 2, 1, ?)
+                coexec_ane_light_during_gpu, default_rerun_on_contention, updated_at
+            ) VALUES (?, 0, ?, 600.0, 4, 'none', 'auto', 0, 2, 1, 0, ?)
             """,
             (queue_name, default_conc, now),
         )
@@ -1274,7 +1326,8 @@ class StateStore:
                     lease_expires_at = ?,
                     cancel_requested = 0,
                     failure_reason = NULL,
-                    phase = ?
+                    phase = ?,
+                    contended_midrun = 0
                 WHERE job_id = ? AND state = ?
                 """,
                 (
@@ -1409,6 +1462,7 @@ class StateStore:
         last_output_at: float | None = None,
         last_log_line: str | None = None,
         phase: str | None = None,
+        contended_midrun: bool | None = None,
     ) -> dict[str, Any]:
         ttl_sec = _validate_lease_ttl(lease_ttl_sec)
         parsed_out = _validate_optional_finite_float(last_output_at, "last_output_at")
@@ -1416,6 +1470,8 @@ class StateStore:
             raise ValidationError("last_log_line must be a string or None")
         if phase is not None and not isinstance(phase, str):
             raise ValidationError("phase must be a string or None")
+        if contended_midrun is not None and not isinstance(contended_midrun, bool):
+            raise ValidationError("contended_midrun must be a boolean or None")
         sanitized_line = sanitize_log_line(last_log_line)
         cleaned_phase = phase.strip() if isinstance(phase, str) and phase.strip() else None
         ts = float(now if now is not None else time.time())
@@ -1436,14 +1492,27 @@ class StateStore:
                 if (job.phase == "quiescing" and next_phase == "running")
                 else job.started_at
             )
+            next_contended = (
+                True
+                if contended_midrun is True
+                else (False if contended_midrun is False else bool(job.contended_midrun))
+            )
             tx.execute(
                 """
                 UPDATE jobs
                 SET lease_expires_at = ?, last_output_at = ?, last_log_line = ?,
-                    phase = ?, started_at = ?
+                    phase = ?, started_at = ?, contended_midrun = ?
                 WHERE job_id = ?
                 """,
-                (new_expiry, next_out, next_line, next_phase, next_started_at, job_id),
+                (
+                    new_expiry,
+                    next_out,
+                    next_line,
+                    next_phase,
+                    next_started_at,
+                    int(next_contended),
+                    job_id,
+                ),
             )
             return {
                 "abort": False,
@@ -1517,7 +1586,8 @@ class StateStore:
                         last_output_at = NULL,
                         last_log_line = NULL,
                         phase = NULL,
-                        last_probe_at = ?
+                        last_probe_at = ?,
+                        contended_midrun = 0
                     WHERE job_id = ?
                     """,
                     (
@@ -1663,8 +1733,11 @@ class StateStore:
             )
 
         ts = float(now if now is not None else time.time())
-        receipt_dict = receipt.to_dict() if isinstance(receipt, JobReceipt) else receipt
-        receipt_json = json.dumps(receipt_dict, sort_keys=True) if receipt_dict is not None else None
+        receipt_dict: dict[str, Any] | None = (
+            receipt.to_dict()
+            if isinstance(receipt, JobReceipt)
+            else (dict(receipt) if isinstance(receipt, Mapping) else None)
+        )
 
         with self._write_tx() as tx:
             row = tx.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -1679,13 +1752,64 @@ class StateStore:
                     if aid not in merged_artifacts:
                         merged_artifacts.append(aid)
 
+            is_strict_job = (
+                job.quiesce == QuiesceMode.STRICT
+                or job.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+            )
+            midrun_invalid = False
+            midrun_reason: str | None = None
+            if is_strict_job and receipt_dict is not None:
+                raw_extra = receipt_dict.get("extra")
+                extra_copy: dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
+                eval_invalid, eval_reason = evaluate_midrun_contention(receipt_dict)
+                if eval_invalid:
+                    midrun_invalid = True
+                    midrun_reason = str(extra_copy.get("invalid_reason") or eval_reason or "midrun_contention:external")
+                    extra_copy["midrun_contended"] = True
+                    extra_copy["invalid_reason"] = midrun_reason
+                    receipt_dict["extra"] = extra_copy
+                    receipt_dict["valid_row61"] = False
+                elif (
+                    receipt_dict.get("valid_row61") is False
+                    and (
+                        extra_copy.get("midrun_contended") is True
+                        or (
+                            isinstance(extra_copy.get("invalid_reason"), str)
+                            and str(extra_copy.get("invalid_reason")).startswith("midrun_contention:")
+                        )
+                    )
+                ):
+                    midrun_invalid = True
+                    midrun_reason = str(extra_copy.get("invalid_reason") or "midrun_contention:external")
+
+            queue_default_rerun = 0
+            if is_strict_job:
+                q_row = tx.execute(
+                    "SELECT default_rerun_on_contention FROM queues WHERE name = ?",
+                    (job.queue,),
+                ).fetchone()
+                if q_row is not None and q_row["default_rerun_on_contention"] is not None:
+                    queue_default_rerun = max(0, int(q_row["default_rerun_on_contention"]))
+            max_contention_reruns = max(int(job.rerun_on_contention), queue_default_rerun)
+            prior_receipts = list(job.prior_receipts)
+
+            can_rerun_contention = (
+                final_state == JobState.SUCCEEDED
+                and is_strict_job
+                and midrun_invalid
+                and not job.cancel_requested
+                and len(prior_receipts) < max_contention_reruns
+            )
+
             # Explicit retry policy: retry retriable failures while attempts <= retries.
             can_retry = (
                 final_state in _RETRIABLE_COMPLETE_STATES
                 and not job.cancel_requested
                 and job.attempts <= job.retries
             )
-            if can_retry:
+            if can_rerun_contention and receipt_dict is not None:
+                prior_receipts.append(dict(receipt_dict))
+                receipt_json = json.dumps(receipt_dict, sort_keys=True)
                 not_before = (
                     ts + float(job.retry_backoff_sec)
                     if job.retry_backoff_sec > 0.0
@@ -1709,7 +1833,55 @@ class StateStore:
                         artifact_ids_json = ?,
                         last_output_at = NULL,
                         last_log_line = NULL,
-                        phase = NULL
+                        phase = NULL,
+                        last_probe_at = ?,
+                        contended_midrun = 0,
+                        prior_receipts_json = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        str(JobState.QUEUED),
+                        next_token,
+                        ts,
+                        not_before,
+                        exit_code,
+                        midrun_reason or "midrun_contention:external",
+                        receipt_json,
+                        json.dumps(merged_artifacts),
+                        ts,
+                        json.dumps(prior_receipts, sort_keys=True),
+                        job_id,
+                    ),
+                )
+            elif can_retry:
+                receipt_json = (
+                    json.dumps(receipt_dict, sort_keys=True) if receipt_dict is not None else None
+                )
+                not_before = (
+                    ts + float(job.retry_backoff_sec)
+                    if job.retry_backoff_sec > 0.0
+                    else None
+                )
+                next_token = job.fencing_token + 1
+                tx.execute(
+                    """
+                    UPDATE jobs
+                    SET state = ?,
+                        node_id = NULL,
+                        started_at = NULL,
+                        lease_expires_at = NULL,
+                        fencing_token = ?,
+                        enqueued_at = ?,
+                        not_before = ?,
+                        jumps_suffered = 0,
+                        exit_code = ?,
+                        failure_reason = ?,
+                        receipt_json = ?,
+                        artifact_ids_json = ?,
+                        last_output_at = NULL,
+                        last_log_line = NULL,
+                        phase = NULL,
+                        contended_midrun = 0
                     WHERE job_id = ?
                     """,
                     (
@@ -1725,6 +1897,15 @@ class StateStore:
                     ),
                 )
             else:
+                if prior_receipts and receipt_dict is not None:
+                    raw_extra = receipt_dict.get("extra")
+                    extra_copy = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
+                    extra_copy["prior_receipts"] = [dict(r) for r in prior_receipts]
+                    receipt_dict["extra"] = extra_copy
+                receipt_json = (
+                    json.dumps(receipt_dict, sort_keys=True) if receipt_dict is not None else None
+                )
+                final_contended = bool(midrun_invalid)
                 tx.execute(
                     """
                     UPDATE jobs
@@ -1735,7 +1916,9 @@ class StateStore:
                         failure_reason = ?,
                         receipt_json = ?,
                         artifact_ids_json = ?,
-                        phase = NULL
+                        phase = NULL,
+                        contended_midrun = ?,
+                        prior_receipts_json = ?
                     WHERE job_id = ?
                     """,
                     (
@@ -1745,6 +1928,8 @@ class StateStore:
                         failure_reason,
                         receipt_json,
                         json.dumps(merged_artifacts),
+                        int(final_contended),
+                        json.dumps(prior_receipts, sort_keys=True),
                         job_id,
                     ),
                 )

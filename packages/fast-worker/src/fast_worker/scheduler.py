@@ -1252,6 +1252,8 @@ class BoPFAgedSJFPolicy:
                     last_probe_desc = f"; last_probe={job.failure_reason}"
             else:
                 last_probe_desc = ""
+            if job.prior_receipts:
+                last_probe_desc += f"; rerun after contended mid-run ({len(job.prior_receipts)} prior)"
 
             entry = {
                 "job_id": job.job_id,

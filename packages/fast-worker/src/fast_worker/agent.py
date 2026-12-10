@@ -1025,6 +1025,12 @@ class _ActiveJob:
     contender_samples: list[dict[str, Any]] = field(default_factory=list)
     contenders_seen: set[str] = field(default_factory=set)
     run_started_mono: float | None = None
+    during_total_ticks: int = 0
+    during_contended_ticks: int = 0
+    during_consec_contended: int = 0
+    during_max_consec_contended: int = 0
+    midrun_contender_categories: set[str] = field(default_factory=set)
+    contended_midrun: bool = False
 
 
 class _LocalLogShipper:
@@ -2131,18 +2137,78 @@ class WorkerAgent:
                         for e in self._active_jobs.values()
                         if e.phase == "running" and (_is_strict_job(e.job) or e.quiesce_degraded)
                     ]
+                newly_contended_entries: list[_ActiveJob] = []
                 for s_entry in strict_running:
-                    if (
-                        assessment.quiescence.contender_count > 0
-                        or float(assessment.telemetry.agx_device_util_pct or 0.0) >= 5.0
-                        or s_entry.quiesce_degraded
-                    ):
+                    is_gpu_job = s_entry.job.workload_class in GPU_WORKLOAD_CLASSES
+                    # fs-k8ad: Never fire mid-run contender sampling on total device AGX util
+                    # driven by a managed GPU job itself; only trigger on external process
+                    # contenders (contender_count > 0) or external AGX util when zero managed
+                    # GPU jobs are active (e.g. a timed strict CPU benchmark).
+                    external_agx_during = (
+                        not is_gpu_job
+                        and int(telemetry.active_gpu_slots) == 0
+                        and assessment.telemetry.agx_device_util_pct is not None
+                        and float(assessment.telemetry.agx_device_util_pct) >= 5.0
+                    )
+                    is_contended_tick = (
+                        int(assessment.quiescence.contender_count) > 0
+                        or external_agx_during
+                    )
+                    became_contended = False
+                    tick_idx = 0
+                    with self._state_lock:
+                        s_entry.during_total_ticks += 1
+                        tick_idx = s_entry.during_total_ticks
+                        if is_contended_tick:
+                            s_entry.during_contended_ticks += 1
+                            s_entry.during_consec_contended += 1
+                            if s_entry.during_consec_contended > s_entry.during_max_consec_contended:
+                                s_entry.during_max_consec_contended = s_entry.during_consec_contended
+                            if assessment.quiescence.contenders:
+                                for c in assessment.quiescence.contenders:
+                                    cat = getattr(c, "category", None)
+                                    if isinstance(cat, str) and cat.strip():
+                                        s_entry.midrun_contender_categories.add(cat.strip())
+                            if external_agx_during:
+                                s_entry.midrun_contender_categories.add("external_agx")
+                            if not s_entry.contended_midrun and (
+                                s_entry.during_max_consec_contended >= 2
+                                or (
+                                    s_entry.during_contended_ticks >= 2
+                                    and s_entry.during_total_ticks > 0
+                                    and (s_entry.during_contended_ticks / s_entry.during_total_ticks) >= 0.05
+                                )
+                            ):
+                                s_entry.contended_midrun = True
+                                became_contended = True
+                        else:
+                            s_entry.during_consec_contended = 0
+                    if is_contended_tick:
                         self._record_contender_sample(
                             s_entry,
                             sample=assessment.telemetry,
                             q_report=assessment.quiescence,
                             phase_label="during",
+                            tick_index=tick_idx,
+                            external_agx=external_agx_during,
                         )
+                    if became_contended and not s_entry.fencing_aborted:
+                        newly_contended_entries.append(s_entry)
+                for c_entry in newly_contended_entries:
+                    try:
+                        liveness_kw = self._heartbeat_liveness_kwargs(c_entry)
+                        if liveness_kw.get("contended_midrun"):
+                            self._client.heartbeat_job(
+                                c_entry.job.job_id,
+                                self._node_id,
+                                c_entry.fencing_token,
+                                lease_ttl_sec=self._config.lease_ttl_sec,
+                                **liveness_kw,
+                            )
+                    except (FencingAbortError, NotFoundError):
+                        self._trigger_job_abort(c_entry, fencing=True)
+                    except Exception:
+                        pass
                 self._sync_legacy_queue_ticket(
                     assessment=assessment,
                     snap=self._snapshot_managed_state(),
@@ -2504,14 +2570,22 @@ class WorkerAgent:
         sample: HostBurdenSample | None,
         q_report: QuiescenceReport | None,
         phase_label: str,
+        tick_index: int | None = None,
+        external_agx: bool = False,
     ) -> None:
-        """Append a bounded, leak-free contender telemetry sample for strict receipt auditing (fs-y6o7)."""
+        """Append a bounded, leak-free contender telemetry sample for strict receipt auditing (fs-y6o7/fs-k8ad)."""
         contenders_list: list[str] = []
+        categories: set[str] = set()
         if q_report is not None and q_report.contenders:
             for c in q_report.contenders:
+                cat = getattr(c, "category", None)
+                if isinstance(cat, str) and cat.strip():
+                    categories.add(cat.strip())
                 summary_piece = format_contender_summary([c])
                 if summary_piece:
                     contenders_list.append(summary_piece)
+        if external_agx:
+            categories.add("external_agx")
         agx_pct = (
             round(float(sample.agx_device_util_pct), 2)
             if (sample is not None and sample.agx_device_util_pct is not None)
@@ -2527,15 +2601,19 @@ class WorkerAgent:
                     if entry.run_started_mono is not None
                     else 0.0
                 )
-                entry.contender_samples.append(
-                    {
-                        "t_sec": t_sec,
-                        "phase": phase_label,
-                        "agx_util_pct": agx_pct,
-                        "contender_count": int(q_report.contender_count) if q_report is not None else 0,
-                        "contenders": contenders_list,
-                    }
-                )
+                sample_dict: dict[str, Any] = {
+                    "t_sec": t_sec,
+                    "phase": phase_label,
+                    "agx_util_pct": agx_pct,
+                    "contender_count": int(q_report.contender_count) if q_report is not None else 0,
+                    "contenders": contenders_list,
+                    "categories": sorted(categories),
+                }
+                if tick_index is not None:
+                    sample_dict["tick_index"] = int(tick_index)
+                if external_agx:
+                    sample_dict["external_agx"] = True
+                entry.contender_samples.append(sample_dict)
 
     def _effective_max_strict_wait_sec(self, job: JobRecord | None) -> float | None:
         if job is not None and job.max_strict_wait_sec is not None:
@@ -3027,7 +3105,8 @@ class WorkerAgent:
         supports_out = has_var_kw or "last_output_at" in params
         supports_line = has_var_kw or "last_log_line" in params
         supports_phase = has_var_kw or "phase" in params
-        if not supports_out and not supports_line and not supports_phase:
+        supports_contended = has_var_kw or "contended_midrun" in params
+        if not supports_out and not supports_line and not supports_phase and not supports_contended:
             return {}
 
         with self._state_lock:
@@ -3035,6 +3114,7 @@ class WorkerAgent:
             last_out = entry.last_output_at
             last_line = entry.last_log_line
             phase_val = entry.phase
+            contended_val = bool(entry.contended_midrun)
 
         if handle is not None:
             handle_newer_or_equal = True
@@ -3063,6 +3143,8 @@ class WorkerAgent:
             extra_kw["last_log_line"] = last_line
         if supports_phase and phase_val in ("quiescing", "running"):
             extra_kw["phase"] = phase_val
+        if supports_contended and contended_val:
+            extra_kw["contended_midrun"] = True
         return extra_kw
 
     def _trigger_job_abort(self, entry: _ActiveJob, *, fencing: bool) -> None:
@@ -3959,12 +4041,23 @@ class WorkerAgent:
                 rec_degraded_wait = entry.quiesce_degraded_wait_sec
                 rec_contenders_seen = sorted(entry.contenders_seen)
                 rec_contender_samples = list(entry.contender_samples)
+                rec_during_total = int(entry.during_total_ticks)
+                rec_during_contended = int(entry.during_contended_ticks)
+                rec_during_max_consec = int(entry.during_max_consec_contended)
+                rec_midrun_cats = sorted(entry.midrun_contender_categories)
             if _is_strict_job(job) or rec_degraded or rec_contender_samples:
                 extra_receipt["quiesce_degraded"] = rec_degraded
                 if rec_degraded_wait is not None:
                     extra_receipt["quiesce_degraded_wait_sec"] = rec_degraded_wait
                 extra_receipt["contenders_seen"] = rec_contenders_seen
                 extra_receipt["contender_samples"] = rec_contender_samples
+                extra_receipt["burden_interval_sec"] = float(self._config.burden_interval_sec)
+                if rec_during_total > 0 or rec_during_contended > 0:
+                    extra_receipt["during_total_ticks"] = rec_during_total
+                    extra_receipt["during_contended_ticks"] = rec_during_contended
+                    extra_receipt["during_max_consec_contended"] = rec_during_max_consec
+                if rec_midrun_cats:
+                    extra_receipt["midrun_contender_categories"] = rec_midrun_cats
             if job.artifacts and not entry.fencing_aborted:
                 try:
                     art_root = (

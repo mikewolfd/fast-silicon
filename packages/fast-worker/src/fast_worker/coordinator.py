@@ -1304,6 +1304,7 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             last_output_at=hb.last_output_at,
             last_log_line=hb.last_log_line,
             phase=hb.phase,
+            contended_midrun=hb.contended_midrun,
         )
         payload = LeaseHeartbeatResult(
             abort=bool(res["abort"]),
