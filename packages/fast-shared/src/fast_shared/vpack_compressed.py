@@ -6841,6 +6841,35 @@ def rerank_maxsim_fp16_metal(
     return cand_docs[order], cand_scores[order]
 
 
+def _select_topk_indices_2d_metal(
+    mx: Any,
+    scores_2d: Any,
+    k: int,
+    *,
+    out_dtype: Any,
+) -> Any:
+    """Select unsorted top-`k` indices along axis -1 of `[Q, N]` FP32 scores.
+
+    Routes qualifying batched shapes (`Q >= 16, N >= 8192` or `Q >= 64, N >= 2048`) to
+    single-launch `Hist11Exact` while strictly bypassing `Q == 1` (`B == 1`, Dead-End Row 58)
+    and CPU-only mode onto stock `mx.argpartition`.
+    """
+    n_rows = int(scores_2d.shape[0])
+    n_cols = int(scores_2d.shape[-1])
+    k_eff = int(k)
+    if k_eff <= 0:
+        return mx.zeros((n_rows, 0), dtype=out_dtype)
+    if k_eff >= n_cols:
+        return mx.broadcast_to(mx.arange(n_cols, dtype=out_dtype)[None, :], (n_rows, n_cols))
+    if n_rows > 1 and not _cpu_only_env():
+        from .topk_metal import hist11_fp16bin_topk_f32_metal, should_use_hist11_topk_metal  # noqa: PLC0415
+
+        if should_use_hist11_topk_metal(n_rows, n_cols, k_eff):
+            idx = hist11_fp16bin_topk_f32_metal(scores_2d, k=k_eff)
+            return idx if idx.dtype == out_dtype else idx.astype(out_dtype)
+    return mx.argpartition(scores_2d, kth=-k_eff, axis=-1)[:, -k_eff:].astype(out_dtype)
+
+
 # ---------------------------------------------------------------------------
 # 4. High-Level `CompressedVPackIndex` (Unified CPU + Lazy Metal Scorer)
 # ---------------------------------------------------------------------------
@@ -8843,7 +8872,7 @@ class CompressedVPackIndex:
                 all_ids_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.uint32)[None, :], (q_n, n_vecs))
                 all_sc = rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, all_ids_mx, self.dim)
                 if eff_k < n_vecs:
-                    cand_mx = mx.argpartition(-all_sc, kth=eff_k - 1, axis=-1)[:, :eff_k].astype(mx.int32)
+                    cand_mx = _select_topk_indices_2d_metal(mx, all_sc, eff_k, out_dtype=mx.int32)
                     cand_sc_mx = mx.take_along_axis(all_sc, cand_mx, axis=-1)
                 else:
                     cand_mx = all_ids_mx.astype(mx.int32)
@@ -8851,10 +8880,10 @@ class CompressedVPackIndex:
             else:
                 stage1_mx = self._score_dense_stage1_metal(mx, bufs, q_mx, query_bits=query_bits)
                 if rr_mx is not None:
-                    cand_mx = mx.argpartition(-stage1_mx, kth=eff_r - 1, axis=-1)[:, :eff_r].astype(mx.uint32)
+                    cand_mx = _select_topk_indices_2d_metal(mx, stage1_mx, eff_r, out_dtype=mx.uint32)
                     cand_sc_mx = rerank_dense_fp16_batch_metal(q_mx.astype(mx.float16), rr_mx, cand_mx, self.dim)
                 elif eff_k < n_vecs:
-                    cand_mx = mx.argpartition(-stage1_mx, kth=eff_k - 1, axis=-1)[:, :eff_k].astype(mx.int32)
+                    cand_mx = _select_topk_indices_2d_metal(mx, stage1_mx, eff_k, out_dtype=mx.int32)
                     cand_sc_mx = mx.take_along_axis(stage1_mx, cand_mx, axis=-1)
                 else:
                     cand_mx = mx.broadcast_to(mx.arange(n_vecs, dtype=mx.int32)[None, :], (q_n, n_vecs))

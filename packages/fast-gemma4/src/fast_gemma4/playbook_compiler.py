@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 import gc
 import json
 import math
+import os
 from pathlib import Path
 import random
 import time
@@ -47,8 +48,17 @@ from fast_shared.subspace_adapter import (
     compute_nullspace_projector_fp64,
     project_lora_grad_nullspace_mx,
 )
+from fast_shared.topk_metal import (
+    hist11_fp16bin_topk_f32_metal,
+    should_use_hist11_topk_metal,
+)
 
 DEFAULT_KV_SHARED_TARGET_KEYS: tuple[str, ...] = ("q_proj", "o_proj", "gate_up_proj")
+
+
+def _cpu_only_env() -> bool:
+    val = os.environ.get("FAST_SILICON_CPU_ONLY")
+    return bool(val and val.strip().lower() in ("1", "true", "yes", "on"))
 
 __all__ = [
     "DEFAULT_KV_SHARED_TARGET_KEYS",
@@ -1040,7 +1050,16 @@ def extract_teacher_topk_logits(
         if float(temperature) != 1.0:
             logits = logits * (1.0 / float(temperature))
         lse = mx.logsumexp(logits, axis=-1, keepdims=True)
-        part_idx = mx.argpartition(logits, kth=-k_eff, axis=-1)[:, -k_eff:]
+        n_rows_c = int(logits.shape[0])
+        v_dim_c = int(logits.shape[-1])
+        if (
+            n_rows_c > 1
+            and not _cpu_only_env()
+            and should_use_hist11_topk_metal(n_rows_c, v_dim_c, k_eff)
+        ):
+            part_idx = hist11_fp16bin_topk_f32_metal(logits, k=k_eff)
+        else:
+            part_idx = mx.argpartition(logits, kth=-k_eff, axis=-1)[:, -k_eff:]
         part_vals = mx.take_along_axis(logits, part_idx, axis=-1)
         ord_k = mx.argsort(-part_vals, axis=-1)
         top_idx = mx.take_along_axis(part_idx, ord_k, axis=-1).astype(mx.int32)

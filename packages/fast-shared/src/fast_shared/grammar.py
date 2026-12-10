@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import ctypes
 import json
+import os
 import re
 import threading
 from typing import AbstractSet, Any, Callable, Sequence
@@ -546,6 +547,11 @@ def try_sample_topk_row(
     return int(new_to_old[j]) if 0 <= j < len(new_to_old) else None
 
 
+def _cpu_only_env() -> bool:
+    val = os.environ.get("FAST_SILICON_CPU_ONLY")
+    return bool(val and val.strip().lower() in ("1", "true", "yes", "on"))
+
+
 def gather_topk_stats_mlx(
     logits_2d: Any,
     *,
@@ -565,7 +571,16 @@ def gather_topk_stats_mlx(
         return None
     sl_f32 = logits_2d.astype(mx.float32)
     lse_mx = mx.logsumexp(sl_f32 / eff_t, axis=-1)
-    top_idx_mx = mx.argpartition(-sl_f32, kth=k_eff - 1, axis=-1)[:, :k_eff]
+    n_rows = int(sl_f32.shape[0]) if sl_f32.ndim == 2 else 0
+    use_hist11 = False
+    if n_rows > 1 and not _cpu_only_env():
+        from .topk_metal import hist11_fp16bin_topk_f32_metal, should_use_hist11_topk_metal  # noqa: PLC0415
+
+        use_hist11 = should_use_hist11_topk_metal(n_rows, v_dim, k_eff)
+    if use_hist11:
+        top_idx_mx = hist11_fp16bin_topk_f32_metal(sl_f32, k=k_eff)
+    else:
+        top_idx_mx = mx.argpartition(sl_f32, kth=-k_eff, axis=-1)[:, -k_eff:]
     top_vals_mx = mx.take_along_axis(sl_f32, top_idx_mx, axis=-1)
     mx.eval(*sync_arrays, top_idx_mx, top_vals_mx, lse_mx)  # guard: allow-eval
     return np.asarray(top_idx_mx), np.asarray(top_vals_mx), np.asarray(lse_mx)
