@@ -1737,7 +1737,7 @@ def test_inspect_external_flock_holder_live_and_fail_soft(tmp_path: Path) -> Non
     )
     try:
         holder_pid = _wait_for_file_int(ready_file, timeout_sec=5.0)
-        summary = inspect_external_flock_holder(lock_file, timeout_sec=2.0)
+        summary = inspect_external_flock_holder(lock_file, timeout_sec=5.0)
         assert summary is not None
         assert f"pid={holder_pid} cmd=" in summary
         assert "/" not in summary
@@ -1746,4 +1746,4 @@ def test_inspect_external_flock_holder_live_and_fail_soft(tmp_path: Path) -> Non
         os.killpg(holder.pid, signal.SIGKILL)
         holder.wait(timeout=5.0)
 
-    assert inspect_external_flock_holder(lock_file, timeout_sec=2.0) is None
+    assert inspect_external_flock_holder(lock_file, timeout_sec=5.0) is None

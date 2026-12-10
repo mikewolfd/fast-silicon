@@ -65,9 +65,11 @@ from fast_worker.protocol import (
     ClusterStatus,
     CoordinatorClient,
     FencingAbortError,
+    GcResult,
     LeaseHeartbeatResult,
     LogChunk,
     NotFoundError,
+    SubmitJobResult,
     ValidationError,
 )
 from fast_worker.quiescence import ContenderProcess, QuiescenceReport
@@ -202,6 +204,7 @@ class FakeCoordinatorClient:
         include_why: bool = False,
         include_terminal: bool = False,
         queue: str | None = None,
+        tag: str | None = None,
         limit: int = 100,
     ) -> ClusterStatus:
         with self.lock:
@@ -275,6 +278,9 @@ class FakeCoordinatorClient:
             self.jobs[jid] = rec
             return rec
 
+    def submit_job_result(self, spec: JobSpec) -> SubmitJobResult:
+        return SubmitJobResult(job=self.submit_job(spec), deduped=False)
+
     def list_jobs(
         self,
         *,
@@ -282,11 +288,23 @@ class FakeCoordinatorClient:
         queue: str | None = None,
         node_id: str | None = None,
         group: str | None = None,
+        tag: str | None = None,
         include_terminal: bool = True,
         limit: int = 100,
     ) -> list[JobRecord]:
         with self.lock:
-            return list(self.jobs.values())
+            jobs = list(self.jobs.values())
+            if tag is not None:
+                jobs = [j for j in jobs if tag in j.tags]
+            return jobs
+
+    def gc(
+        self,
+        *,
+        older_than_sec: float = 7.0 * 86400.0,
+        dry_run: bool = False,
+    ) -> GcResult:
+        return GcResult(dry_run=dry_run, older_than_sec=older_than_sec)
 
     def get_job(self, job_id: str) -> JobRecord:
         with self.lock:
@@ -324,6 +342,8 @@ class FakeCoordinatorClient:
         fencing_token: int,
         *,
         lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+        last_output_at: float | None = None,
+        last_log_line: str | None = None,
     ) -> LeaseHeartbeatResult:
         with self.lock:
             self.job_heartbeats.append((job_id, node_id, fencing_token))

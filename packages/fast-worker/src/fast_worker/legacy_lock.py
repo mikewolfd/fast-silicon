@@ -262,14 +262,14 @@ def _parse_lsof_flock_output(stdout: str, *, self_pid: int) -> str | None:
 def inspect_external_flock_holder(
     lock_path: str | Path,
     *,
-    timeout_sec: float = 0.3,
+    timeout_sec: float = 2.0,
 ) -> str | None:
     """Best-effort, strictly non-blocking inspection of external holder(s) of ``lock_path``.
 
     Canonicalizes ``lock_path`` via ``os.path.realpath`` and runs
-    ``lsof -n -P -F pc -- <real_path>`` bounded by ``timeout_sec`` when ``lsof``
-    is available. Skips ``os.getpid()`` and formats a concise sanitized string
-    such as ``"pid=12345 cmd=python3"`` (or ``"pid=12345 cmd=python3 (+2)"``).
+    ``lsof -n -P -w [-a -u <uid>] -F pc -- <real_path>`` bounded by ``timeout_sec``
+    when ``lsof`` is available. Skips ``os.getpid()`` and formats a concise sanitized
+    string such as ``"pid=12345 cmd=python3"`` (or ``"pid=12345 cmd=python3 (+2)"``).
     Never raises and never hangs past ``timeout_sec``.
     """
     try:
@@ -286,8 +286,12 @@ def inspect_external_flock_holder(
         lsof_bin = shutil.which("lsof")
         if not lsof_bin:
             return None
+        cmd = [lsof_bin, "-n", "-P", "-w"]
+        if hasattr(os, "getuid"):
+            cmd.extend(["-a", "-u", str(os.getuid())])
+        cmd.extend(["-F", "pc", "--", real_path])
         res = subprocess.run(
-            [lsof_bin, "-n", "-P", "-F", "pc", "--", real_path],
+            cmd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

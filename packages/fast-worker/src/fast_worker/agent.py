@@ -70,7 +70,12 @@ from .models import (
     effective_wall_timeout_sec,
     sanitize_log_line,
 )
-from .placement import PlacementBackend, PlacementRequest, create_placement_backend
+from .placement import (
+    PlacementBackend,
+    PlacementRequest,
+    compute_safe_wired_limit_bytes,
+    create_placement_backend,
+)
 from .protocol import (
     DEFAULT_HEARTBEAT_INTERVAL_SEC,
     DEFAULT_LEASE_TTL_SEC,
@@ -1008,6 +1013,9 @@ class WorkerAgent:
 
         self._cached_quiescence: QuiescenceReport | None = None
         self._cached_quiescence_mono: float = 0.0
+        self._cached_flock_holder: str | None = None
+        self._cached_flock_holder_path: str | None = None
+        self._cached_flock_holder_mono: float = 0.0
         self._latest_assessment: BurdenAssessment | None = None
         self._latest_telemetry: NodeTelemetry | None = None
 
@@ -1281,6 +1289,7 @@ class WorkerAgent:
         return BurdenThresholds(
             max_uma_fraction=cfg.max_uma_fraction,
             min_free_mem_gb=floor,
+            min_free_swap_mb=cfg.min_free_swap_mb,
             swap_delta_halt_mib=cfg.swap_delta_halt_mib,
             thermal_backpressure_level=cfg.thermal_backpressure_level,
             cltm_clamp_threshold=cfg.cltm_clamp_threshold,
@@ -1453,15 +1462,35 @@ class WorkerAgent:
                 state_val = BurdenState(assessment.burden_state)
         ext_flock_held = bool(external_flock or assessment.quiescence.external_flock_held)
         ext_flock_holder: str | None = None
-        if ext_flock_held and snap.get("lock_path"):
-            inspect_fn = getattr(legacy_lock, "inspect_external_flock_holder", None)
-            if callable(inspect_fn):
-                try:
-                    raw_holder = inspect_fn(snap["lock_path"])
-                    if isinstance(raw_holder, str) and raw_holder.strip():
-                        ext_flock_holder = raw_holder.strip()
-                except Exception:
-                    ext_flock_holder = None
+        lock_path_str = snap.get("lock_path")
+        if ext_flock_held and lock_path_str:
+            now_mono = time.monotonic()
+            with self._state_lock:
+                cache_valid = (
+                    self._cached_flock_holder_path == lock_path_str
+                    and (now_mono - self._cached_flock_holder_mono) < 10.0
+                )
+                cached_val = self._cached_flock_holder
+            if cache_valid:
+                ext_flock_holder = cached_val
+            else:
+                inspect_fn = getattr(legacy_lock, "inspect_external_flock_holder", None)
+                if callable(inspect_fn):
+                    try:
+                        raw_holder = inspect_fn(lock_path_str)
+                        if isinstance(raw_holder, str) and raw_holder.strip():
+                            ext_flock_holder = raw_holder.strip()
+                    except Exception:
+                        ext_flock_holder = None
+                with self._state_lock:
+                    self._cached_flock_holder = ext_flock_holder
+                    self._cached_flock_holder_path = lock_path_str
+                    self._cached_flock_holder_mono = now_mono
+        else:
+            with self._state_lock:
+                self._cached_flock_holder = None
+                self._cached_flock_holder_path = None
+                self._cached_flock_holder_mono = 0.0
 
         raw_swap_free = getattr(sample, "swap_free_mib", None)
         swap_free_mib: float | None = None
@@ -2949,6 +2978,12 @@ class WorkerAgent:
                 else None
             )
             pin_cores_req = list(job.pin_cores) if job.pin_cores else None
+            with self._state_lock:
+                node_uma_frac = self._node_config.max_uma_fraction
+            safe_wired_bytes = compute_safe_wired_limit_bytes(
+                self._hw.mem_gb if self._hw.mem_gb > 0.0 else None,
+                max_uma_fraction=node_uma_frac,
+            )
             placement_req = PlacementRequest(
                 core_tier=str(job.core_tier),
                 cpu_cores=max(1, int(job.cpu_cores)),
@@ -2957,6 +2992,7 @@ class WorkerAgent:
                 mem_limit_gb=job.mem_limit_gb,
                 prevent_sleep=(job.workload_class in GPU_WORKLOAD_CLASSES),
                 dvfs_prewarm_hint=bool(job.dvfs_prewarm_hint),
+                safe_wired_limit_bytes=safe_wired_bytes,
             )
             exec_env = {
                 **job.env,
