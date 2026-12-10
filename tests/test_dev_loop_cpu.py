@@ -280,11 +280,24 @@ def test_layer_b_five_shape_matrix_and_gates_cpu() -> None:
 
     shapes_q4_24 = dl.build_layer_b_matrix("fast-qwen4", host_mem_gb=24.0, lock_doc=lock_doc)
     assert shapes_q4_24[1].batch_size == 8
-    assert shapes_q4_24[2].requested_batch_size == 32 and shapes_q4_24[2].batch_size == 8
+    assert shapes_q4_24[2].requested_batch_size == 32 and shapes_q4_24[2].batch_size == 4
+    assert shapes_q4_24[3].requested_batch_size == 20 and shapes_q4_24[3].batch_size == 4
+
+    shapes_q4_28 = dl.build_layer_b_matrix("fast-qwen4", host_mem_gb=28.0, lock_doc=lock_doc)
+    assert shapes_q4_28[2].batch_size == 4 and shapes_q4_28[3].batch_size == 4
+
+    shapes_q4_32 = dl.build_layer_b_matrix("fast-qwen4", host_mem_gb=32.0, lock_doc=lock_doc)
+    assert shapes_q4_32[2].batch_size == 8 and shapes_q4_32[3].batch_size == 10
+
+    shapes_q4_36 = dl.build_layer_b_matrix("fast-qwen4", host_mem_gb=36.0, lock_doc=lock_doc)
+    assert shapes_q4_36[1].batch_size == 32 and shapes_q4_36[2].batch_size == 32 and shapes_q4_36[3].batch_size == 20
 
     shapes_q4_48 = dl.build_layer_b_matrix("fast-qwen4", host_mem_gb=48.0, lock_doc=lock_doc)
-    assert shapes_q4_48[1].batch_size == 32
+    assert shapes_q4_48[1].batch_size == 32 and shapes_q4_48[2].batch_size == 32 and shapes_q4_48[3].batch_size == 20
     assert shapes_q4_48[4].prompt_tokens == 16384
+
+    shapes_oss_24 = dl.build_layer_b_matrix("fast-gpt-oss", host_mem_gb=24.0, lock_doc=lock_doc)
+    assert shapes_oss_24[1].batch_size == 8 and shapes_oss_24[2].batch_size == 8 and shapes_oss_24[3].batch_size == 10
 
     bw = dl.compute_roofline_bw_pct(bytes_moved_per_step=2.5e9, steps_per_sec=40.0, dram_gbs=200.0)
     assert bw["achieved_bw_gbs"] == pytest.approx(100.0)
@@ -1313,6 +1326,31 @@ def test_live_layer_b_nested_json_schema_rolling_cache_and_24gb_qwen4_cap_cpu(
     assert res_b["shapes"][2]["schema_constrained"] is True
     assert res_b["shapes"][2]["roofline"]["effective_batch_slots"] == 8
     assert res_b["shapes"][2]["roofline"]["requested_batch_size"] == 32
+
+    # Dead-End #45: 35B fast-qwen4 on <= 28 GB clamps b32_shared_prefix_nested_json & ragged_skew to B <= 4
+    q4_batch_sizes: list[int] = []
+    q4_prompt_counts: list[int] = []
+
+    class _SpyQwen4Engine:
+        def generate_batch(self, prompts: list[str], *, batch_size: int = 1, **_kw: Any) -> Any:
+            q4_prompt_counts.append(len(prompts))
+            q4_batch_sizes.append(int(batch_size))
+            return SimpleNamespace(items=[SimpleNamespace(token_ids=[1, 2, 3]) for _ in prompts])
+
+    res_q4_b = dl._run_layer_b_live(
+        "fast-qwen4",
+        _SpyQwen4Engine(),
+        host_info=host_info,
+        lock_doc=lock_doc,
+        long_ctx=8192,
+    )
+    assert res_q4_b["verdict"] == "PASS"
+    assert q4_batch_sizes == [1, 8, 4, 4, 1]
+    assert q4_prompt_counts == [1, 8, 4, 4, 1]
+    assert res_q4_b["shapes"][2]["roofline"]["effective_batch_slots"] == 4
+    assert res_q4_b["shapes"][2]["roofline"]["requested_batch_size"] == 32
+    assert res_q4_b["shapes"][3]["roofline"]["effective_batch_slots"] == 4
+    assert res_q4_b["shapes"][3]["roofline"]["requested_batch_size"] == 20
 
 
 def test_live_layer_c_real_execution_cached_baseline_and_no_baseline_cpu(

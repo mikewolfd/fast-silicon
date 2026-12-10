@@ -106,6 +106,8 @@ DEV_LOOP_DECISION_PACKAGES: frozenset[str] = frozenset({"fast-decision-models"})
 DEV_LOOP_LARGE_MODEL_PACKAGES: frozenset[str] = frozenset({"fast-qwen4", "fast-gpt-oss"})
 
 LARGE_MODEL_ISOLATION_MEM_THRESHOLD_GB: float = 36.0
+QWEN4_TIGHT_RAM_THRESHOLD_GB: float = 28.0
+QWEN4_TIGHT_RAM_MAX_SLOTS: int = 4
 GIB_TO_DECIMAL_GB: float = (1024.0**3) / 1e9
 TARGET_BUDGET_SEC: dict[str, float] = {
     "single": 60.0,
@@ -791,16 +793,20 @@ def build_layer_b_matrix(
     is_heavy = pkg in DEV_LOOP_LARGE_MODEL_PACKAGES
     is_encoder_or_small = pkg in DEV_LOOP_ENCODER_PACKAGES or pkg in DEV_LOOP_DECISION_PACKAGES
     low_ram = float(host_mem_gb) < LARGE_MODEL_ISOLATION_MEM_THRESHOLD_GB
+    qwen4_tight_ram = pkg == "fast-qwen4" and float(host_mem_gb) <= QWEN4_TIGHT_RAM_THRESHOLD_GB
 
     if is_heavy and low_ram:
         knee_bs = 8
-        shared_eff_bs = 8
+        shared_eff_bs = QWEN4_TIGHT_RAM_MAX_SLOTS if qwen4_tight_ram else 8
+        ragged_eff_bs = QWEN4_TIGHT_RAM_MAX_SLOTS if qwen4_tight_ram else 10
     elif is_encoder_or_small or (not is_heavy and not low_ram):
         knee_bs = 64
         shared_eff_bs = 32
+        ragged_eff_bs = 20
     else:
         knee_bs = 32
         shared_eff_bs = 32
+        ragged_eff_bs = 20
 
     eff_long_ctx = int(long_ctx) if long_ctx is not None else (8192 if low_ram else 16384)
     if pkg in ("fast-bge-small",):
@@ -868,7 +874,7 @@ def build_layer_b_matrix(
         ),
         BlockLockGeometry(
             shape_id="ragged_skew_10pct_2k_90pct_256",
-            batch_size=min(20, 10 if (is_heavy and low_ram) else 20),
+            batch_size=min(20, ragged_eff_bs),
             requested_batch_size=20,
             prompt_tokens=435,
             gen_tokens=_gen_toks("ragged_skew_10pct_2k_90pct_256", 64, 32),

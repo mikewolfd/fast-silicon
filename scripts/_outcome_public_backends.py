@@ -735,6 +735,7 @@ class Cat1Adapter:
     telemetry_fn: Callable[[], dict[str, Any]] | None = None
     encode_token_ids: Callable[[list[list[int]], bool], tuple[np.ndarray, float]] | None = None
     coarse_max_tokens: int | None = None
+    max_length: int | None = None
 
     def telemetry(self) -> dict[str, Any] | None:
         return self.telemetry_fn() if self.telemetry_fn is not None else None
@@ -1157,6 +1158,7 @@ def build_public_cat1_adapter(
     pplx_mlx_path: str | None = None,
     max_coarse_tokens: int | None = None,
     length_sorted: bool = False,
+    max_length: int | None = None,
 ) -> Cat1Adapter:
     """Instantiate the fastest verified stock baseline encoder for Category 1."""
     if pkg_name == "public-bge-small":
@@ -1172,6 +1174,7 @@ def build_public_cat1_adapter(
             enc_q=lambda txts: bge_backend.encode_texts(txts, prefix=q_prefix, length_sorted=length_sorted),
             enc_d=lambda txts: bge_backend.encode_texts(txts, prefix="", length_sorted=length_sorted),
             close_fn=bge_backend.close,
+            max_length=512,
         )
 
     if pkg_name == "public-embeddinggemma-2":
@@ -1211,9 +1214,18 @@ def build_public_cat1_adapter(
                 ordered = [prefixed[idx] for idx in sort_order]
             else:
                 ordered = prefixed
+            chunks: list[list[str]] = []
+            idx = 0
+            while idx < len(ordered):
+                if max_len > 512:
+                    peek = ordered[idx : idx + bsz]
+                    step = min(bsz, 8) if max((len(t) for t in peek), default=0) > 2048 else bsz
+                else:
+                    step = bsz
+                chunks.append(ordered[idx : idx + step])
+                idx += step
             out_vecs: list[np.ndarray] = []
-            for i in range(0, len(ordered), bsz):
-                sub = ordered[i : i + bsz]
+            for sub in chunks:
                 inp = tok(sub, padding=True, truncation=True, max_length=max_len, return_tensors="np")
                 emb = mdl(**{k: mx.array(v) for k, v in inp.items()}).text_embeds.astype(mx.float32)
                 emb = emb / mx.maximum(mx.linalg.norm(emb, axis=-1, keepdims=True), 1e-12)
@@ -1231,19 +1243,21 @@ def build_public_cat1_adapter(
                 mx.set_cache_limit(prev_emb2_cache)
             return None
 
+        eff_max_len = 512 if max_length is None else max(1, min(2048, int(max_length)))
         coarse_cap = int(max_coarse_tokens) if max_coarse_tokens is not None else 2048
         return Cat1Adapter(
             harness_label=lbl,
             mrl_dims=(128, 256, 512, "max"),
             int8_mode="sym_int8",
             nb_pre_normalized=True,
-            enc_q_nb=lambda txts: _enc_emb2(txts, prefix=q_prefix, max_len=512, bsz=32),
-            enc_d_nb=lambda txts: _enc_emb2(txts, prefix=d_prefix, max_len=512, bsz=32),
-            enc_q=lambda txts: _enc_emb2(txts, prefix=q_prefix, max_len=512, bsz=32),
-            enc_d=lambda txts: _enc_emb2(txts, prefix=d_prefix, max_len=512, bsz=32),
+            enc_q_nb=lambda txts: _enc_emb2(txts, prefix=q_prefix, max_len=eff_max_len, bsz=32),
+            enc_d_nb=lambda txts: _enc_emb2(txts, prefix=d_prefix, max_len=eff_max_len, bsz=32),
+            enc_q=lambda txts: _enc_emb2(txts, prefix=q_prefix, max_len=eff_max_len, bsz=32),
+            enc_d=lambda txts: _enc_emb2(txts, prefix=d_prefix, max_len=eff_max_len, bsz=32),
             enc_coarse_2k=lambda txts: _enc_emb2(txts, prefix=d_prefix, max_len=coarse_cap, bsz=8),
             close_fn=_close_emb2,
             coarse_max_tokens=coarse_cap,
+            max_length=eff_max_len,
         )
 
     if pkg_name == "coreai-embeddinggemma-2":
@@ -1635,6 +1649,8 @@ _STOCK_HF_REPOS: dict[str, tuple[str, ...]] = {
         "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
     ),
     "public-ovis-mlx-vlm": (
+        "mlx-community/OvisOCR3-8bit",
+        "ATH-MaaS/OvisOCR3",
         "mlx-community/OvisOCR2-8bit",
         "ATH-MaaS/OvisOCR2",
     ),
@@ -1667,11 +1683,22 @@ _STOCK_HF_REPOS: dict[str, tuple[str, ...]] = {
 
 def stock_hf_model_files(pkg_name: str) -> list[Path]:
     """Return the actual cached files the OS may report for a stock HF baseline's mappings."""
+    if pkg_name == "public-ovis-mlx-vlm":
+        staged_snap, _ = resolve_public_cat5_vlm_snapshot(pkg_name)
+        if staged_snap is not None:
+            return [path.resolve() for path in staged_snap.rglob("*") if path.is_file()]
+    fallback_snap: Path | None = None
     for repo in _STOCK_HF_REPOS.get(pkg_name, ()):
         snapshot = resolve_hf_snapshot(repo)
-        if snapshot is not None:
+        if snapshot is None:
+            continue
+        if _has_complete_safetensors_snapshot(snapshot):
             # Hugging Face snapshots can contain symlinks into a sibling blobs directory.
             return [path.resolve() for path in snapshot.rglob("*") if path.is_file()]
+        if fallback_snap is None:
+            fallback_snap = snapshot
+    if fallback_snap is not None:
+        return [path.resolve() for path in fallback_snap.rglob("*") if path.is_file()]
     return []
 
 
@@ -3305,9 +3332,24 @@ def build_public_llm_adapter(
         import mlx.core as mx
         import mlx_lm
 
-        snap_q8 = resolve_hf_snapshot("mlx-community/gpt-oss-20b-MXFP4-Q8")
-        snap = snap_q8 or resolve_hf_snapshot("mlx-community/gpt-oss-20b-MXFP4-Q4")
+        raw_q8 = resolve_hf_snapshot("mlx-community/gpt-oss-20b-MXFP4-Q8")
+        raw_q4 = resolve_hf_snapshot("mlx-community/gpt-oss-20b-MXFP4-Q4")
+        snap_q8 = raw_q8 if _has_complete_safetensors_snapshot(raw_q8) else None
+        snap_q4 = raw_q4 if _has_complete_safetensors_snapshot(raw_q4) else None
+        snap = snap_q8 or snap_q4
         if snap is None:
+            incomplete_repos = [
+                repo
+                for repo, cand in (
+                    ("mlx-community/gpt-oss-20b-MXFP4-Q8", raw_q8),
+                    ("mlx-community/gpt-oss-20b-MXFP4-Q4", raw_q4),
+                )
+                if cand is not None
+            ]
+            if incomplete_repos:
+                raise FileNotFoundError(
+                    f"Incomplete HF snapshot for {', '.join(incomplete_repos)}: missing config.json or *.safetensors"
+                )
             raise FileNotFoundError(
                 "Missing cached HF snapshot for mlx-community/gpt-oss-20b-MXFP4-Q8 (or MXFP4-Q4)"
             )
@@ -4028,8 +4070,52 @@ def resolve_cat5_native_prompt(pkg_name: str, *, task_kind: str = "page") -> str
 def _has_complete_safetensors_snapshot(snap: Path | None) -> bool:
     if snap is None or not snap.is_dir() or not (snap / "config.json").is_file():
         return False
+    idx_path = snap / "model.safetensors.index.json"
+    if idx_path.exists() or idx_path.is_symlink():
+        if not idx_path.is_file() or idx_path.stat().st_size <= 0:
+            return False
+        try:
+            data = json.loads(idx_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        weight_map = data.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            return False
+        shards: set[str] = set()
+        for rel in weight_map.values():
+            if not isinstance(rel, str) or not rel or Path(rel).name != rel:
+                return False
+            shards.add(rel)
+        for rel in shards:
+            shard_p = snap / rel
+            if not shard_p.is_file() or shard_p.stat().st_size <= 0:
+                return False
+        return True
     files = list(snap.glob("*.safetensors"))
-    return bool(files) and all(f.exists() and f.stat().st_size > 0 for f in files)
+    return bool(files) and all(f.is_file() and f.stat().st_size > 0 for f in files)
+
+
+def resolve_public_cat5_vlm_snapshot(pkg_name: str) -> tuple[Path | None, str]:
+    """Resolve the active local snapshot directory and canonical ``model_id`` for a Cat 5 MLX VLM baseline."""
+    if pkg_name == "public-ovis-mlx-vlm":
+        # Prefer staged OvisOCR3 8-bit weights (matching fast-ocr's OvisOCR3 weights) over older OvisOCR2 HF caches.
+        env_dir = os.environ.get("FAST_OCR_OVIS3_MODEL_DIR", "").strip()
+        staged_candidates: list[tuple[Path, str]] = []
+        if env_dir:
+            staged_candidates.append((Path(env_dir).expanduser(), "ovisocr3_8bit"))
+        staged_candidates.append((Path.home() / ".cache" / "fast-silicon" / "ovisocr3_8bit", "ovisocr3_8bit"))
+        for cand_dir, model_id in staged_candidates:
+            if _has_complete_safetensors_snapshot(cand_dir):
+                return cand_dir.resolve(), model_id
+    repos = _STOCK_HF_REPOS.get(pkg_name, ())
+    for repo_id in repos:
+        cand = resolve_hf_snapshot(repo_id)
+        if _has_complete_safetensors_snapshot(cand):
+            return cand, repo_id
+    fallback_id = repos[0] if repos else pkg_name
+    return None, fallback_id
 
 
 @dataclass
@@ -4043,6 +4129,7 @@ class PublicOcrAdapter:
     supports_images: bool = True
     supports_json_schema: bool = False
     close_fn: Callable[[], None] | None = None
+    model_id: str | None = None
 
     def close(self) -> None:
         if self.close_fn is not None:
@@ -4094,6 +4181,7 @@ def build_public_cat5_adapter(
             ocr_image_fn=_vis_img,
             supports_images=True,
             supports_json_schema=False,
+            model_id="apple-vision-ane",
         )
 
     if pkg_name == "public-pypdfium2":
@@ -4140,6 +4228,7 @@ def build_public_cat5_adapter(
             ocr_pdf_page_fn=_pdf_only,
             supports_images=False,
             supports_json_schema=False,
+            model_id="pypdfium2",
         )
 
     if pkg_name == "public-rapidocr":
@@ -4324,15 +4413,11 @@ def build_public_cat5_adapter(
                 f"Stock mlx_vlm not installed in worker Python for {pkg_name}; pass --public-python with mlx_vlm ({exc})"
             ) from exc
 
-        snap = None
         repos = _STOCK_HF_REPOS.get(pkg_name, ())
-        for repo_id in repos:
-            cand = resolve_hf_snapshot(repo_id)
-            if _has_complete_safetensors_snapshot(cand):
-                snap = cand
-                break
+        snap, resolved_model_id = resolve_public_cat5_vlm_snapshot(pkg_name)
         if snap is None:
-            raise FileNotFoundError(f"Missing complete cached HF snapshot for {pkg_name}; tried {repos}")
+            extra_hint = " (or staged $HOME/.cache/fast-silicon/ovisocr3_8bit)" if pkg_name == "public-ovis-mlx-vlm" else ""
+            raise FileNotFoundError(f"Missing complete cached HF snapshot for {pkg_name}{extra_hint}; tried {repos}")
 
         model, processor = mlx_vlm.load(str(snap))
         cfg = load_config(str(snap))
@@ -4380,6 +4465,7 @@ def build_public_cat5_adapter(
             return out_txt, fr, {
                 "backend_used": f"mlx_vlm:{snap.name}",
                 "model_family": family,
+                "model_id": resolved_model_id,
                 "generated_tokens": gen_toks,
                 "prompt_tokens": prompt_toks,
                 "decode_tps": round(gen_tps, 2),
@@ -4398,6 +4484,7 @@ def build_public_cat5_adapter(
             supports_images=True,
             supports_json_schema=(pkg_name in ("public-ovis-mlx-vlm", "public-nuextract3-mlx-vlm")),
             close_fn=_close_vlm,
+            model_id=resolved_model_id,
         )
 
     raise ValueError(f"Unsupported public Cat 5 OCR package: {pkg_name}")
