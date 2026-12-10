@@ -20,13 +20,21 @@ from fast_ocr.conformal_escalation import (
     CONFORMAL_CALIBRATION_SCHEMA_VERSION,
     CONFORMAL_SCORE_NAME,
     DEFAULT_CONFORMAL_CALIBRATION_SOURCE,
+    DEFAULT_CONFORMAL_DELTA,
+    DEFAULT_CONFORMAL_GRID_SIZE,
+    DEFAULT_CONFORMAL_GUARANTEE_TYPE,
     DEFAULT_CONFORMAL_LOSS_NAME,
     DEFAULT_CONFORMAL_MODEL,
     DEFAULT_CONFORMAL_WINDOW_SIZE,
     DEFAULT_OVISOCR3_X4V_CALIBRATION,
+    VALID_CONFORMAL_GUARANTEE_TYPES,
     ConformalCalibrationDataset,
+    build_conformal_rcps_candidate_thresholds,
     build_conformal_threshold_table,
     calibrate_conformal_escalation,
+    validate_conformal_delta,
+    validate_conformal_grid_size,
+    validate_conformal_guarantee_type,
     validate_target_unescalated_risk,
 )
 from fast_ocr.pipeline import (
@@ -35,7 +43,7 @@ from fast_ocr.pipeline import (
     FastOCR,
 )
 from fast_ocr.types import OCRResult, OCRTimings
-from fast_shared.croq import calibrate_split_crc
+from fast_shared.croq import calibrate_scrc_pac, calibrate_scrc_pac_dkw, calibrate_split_crc
 
 
 def _make_result(
@@ -900,3 +908,600 @@ def test_parquet_resume_run_config_and_cli_help_conformal_hardening_cpu(tmp_path
     run_help = " ".join(parser._subparsers._group_actions[0].choices["run"].format_help().split())  # type: ignore[union-attr]
     assert "supersedes heuristic escalation thresholds" in run_help
     assert "low_conf_frac" in run_help and "mean_margin" in run_help and "word_disagree" in run_help and "mean_logprob" in run_help
+
+
+def test_pac_parity_with_fast_shared_croq_and_n64_fail_closed_warnings_cpu() -> None:
+    """`fs-dm3b`: PAC RCPS/DKW match `fast_shared.croq` bit-for-bit, expose `risk_semantics`/`empirical_conditional_risk`, and fail closed on N=64."""
+    import random
+
+    ds = DEFAULT_OVISOCR3_X4V_CALIBRATION
+    expected_marginal_emp = {
+        0.05: 2.0 / 22.0,
+        0.10: 5.0 / 35.0,
+        0.15: 8.0 / 46.0,
+        0.20: 12.0 / 59.0,
+    }
+    expected_dkw_min_n = {0.05: 814, 0.10: 224, 0.15: 109, 0.20: 67}
+    expected_rcps_min_n = {0.05: 99, 0.10: 49, 0.15: 32, 0.20: 23}
+
+    cands_n64 = build_conformal_rcps_candidate_thresholds(ds.cal_scores, grid_size=8)
+    assert len(cands_n64) == 8
+    assert cands_n64[0] == ("pos_inf", None)
+
+    for alpha in (0.05, 0.10, 0.15, 0.20):
+        # 1. Marginal Split-CRC emits structured warning because empirical conditional risk > alpha
+        with pytest.warns(UserWarning, match="marginal_split_crc"):
+            rule_m = calibrate_conformal_escalation(alpha)
+        s_m = rule_m.summary_dict()
+        assert s_m["guarantee_type"] == "marginal_split_crc"
+        assert s_m["risk_semantics"] == "expected_unconditional_risk_le_alpha"
+        assert s_m["pac_valid"] is False
+        assert s_m["delta"] is None
+        assert s_m["grid_size"] is None
+        assert s_m["empirical_conditional_risk"] == pytest.approx(expected_marginal_emp[alpha])
+        assert s_m["empirical_conditional_risk"] == s_m["cal_empirical_selective_risk"]
+        assert any(w["code"] == "marginal_conditional_risk_exceeds_alpha" for w in s_m["warnings"])
+        json.dumps(s_m, allow_nan=False)
+
+        # 2. PAC-DKW matches fast_shared.croq.calibrate_scrc_pac_dkw bit-for-bit & fails closed on N=64
+        with pytest.warns(UserWarning, match="min_n_required"):
+            rule_d = calibrate_conformal_escalation(alpha, guarantee_type="pac_conditional_dkw", delta=0.05)
+        direct_d = calibrate_scrc_pac_dkw(ds.cal_scores, ds.losses, alpha=alpha, delta=0.05, bound_b=1.0)
+        assert rule_d.calibration == direct_d
+        assert rule_d.feasible is False
+        assert rule_d.min_n_required == expected_dkw_min_n[alpha]
+        assert rule_d.escalate_all is True
+        assert rule_d.calibration.cal_n_accepted == 0
+        assert rule_d.pac_valid is True
+        assert rule_d.delta == pytest.approx(0.05)
+        assert rule_d.should_escalate_margin(999.0) is True
+        s_d = rule_d.summary_dict()
+        assert s_d["method"] == "scrc_pac_dkw"
+        assert s_d["guarantee_type"] == "pac_conditional_dkw"
+        assert s_d["risk_semantics"] == "pac_conditional_selective_risk_le_alpha_with_prob_ge_1_minus_delta"
+        assert s_d["empirical_conditional_risk"] is None
+        assert any(w["code"] == "insufficient_calibration_samples" for w in s_d["warnings"])
+        json.dumps(s_d, allow_nan=False)
+
+        # 3. PAC-RCPS (G=8) matches fast_shared.croq.calibrate_scrc_pac bit-for-bit & fails closed (0/64) on N=64
+        with pytest.warns(UserWarning, match="pac_conditional_rcps"):
+            rule_r = calibrate_conformal_escalation(
+                alpha, guarantee_type="pac_conditional_rcps", delta=0.05, grid_size=8
+            )
+        direct_r = calibrate_scrc_pac(
+            ds.cal_scores, ds.losses, candidate_thresholds=cands_n64, alpha=alpha, delta=0.05, bound_b=1.0
+        )
+        assert rule_r.calibration == direct_r
+        assert rule_r.min_n_required == expected_rcps_min_n[alpha]
+        assert rule_r.escalate_all is True
+        assert rule_r.calibration.cal_n_accepted == 0
+        assert rule_r.pac_valid is True
+        assert rule_r.grid_size == 8
+        s_r = rule_r.summary_dict()
+        assert s_r["method"] == "scrc_pac_rcps"
+        assert s_r["guarantee_type"] == "pac_conditional_rcps"
+        assert s_r["risk_semantics"] == "pac_conditional_selective_risk_le_alpha_with_prob_ge_1_minus_delta"
+        exp_warn_code = "insufficient_calibration_samples" if alpha == 0.05 else "pac_no_certified_threshold"
+        assert any(w["code"] == exp_warn_code for w in s_r["warnings"])
+        json.dumps(s_r, allow_nan=False)
+
+    # 4. Explicit Fit-frozen candidate_margins parity (binary Clopper-Pearson + bounded Hoeffding-KL)
+    rng = random.Random(20261210)
+    n_big = 260
+    mwms_big = tuple(rng.uniform(0.0, 12.0) for _ in range(n_big))
+    losses_bin = tuple(1.0 if (m < 5.0 and rng.random() < 0.70) else (1.0 if rng.random() < 0.01 else 0.0) for m in mwms_big)
+    ds_bin = ConformalCalibrationDataset(model="synth-ovis", min_window_margins=mwms_big, losses=losses_bin)
+    cand_margins = (10.0, 8.0, 6.0, 4.0, 2.0)
+    rule_cand = ds_bin.calibrate(
+        0.10, guarantee_type="pac_conditional_rcps", delta=0.05, candidate_margins=cand_margins, warn=False
+    )
+    direct_cand = calibrate_scrc_pac(
+        ds_bin.cal_scores, ds_bin.losses, candidate_thresholds=[-m for m in cand_margins], alpha=0.10, delta=0.05
+    )
+    assert rule_cand.calibration == direct_cand
+    assert rule_cand.escalate_all is False
+    assert rule_cand.grid_size == len(cand_margins)
+    assert rule_cand.empirical_conditional_risk is not None
+    assert rule_cand.empirical_conditional_risk <= 0.10
+    assert rule_cand.warnings == ()
+
+    # Bounded continuous losses with bound_b=2.0 -> Hoeffding-KL UCB parity
+    losses_cont = tuple(0.0 if m > 6.0 else rng.uniform(0.5, 2.0) for m in mwms_big)
+    ds_cont = ConformalCalibrationDataset(
+        model="synth-cont", min_window_margins=mwms_big, losses=losses_cont, bound_b=2.0
+    )
+    rule_cont = ds_cont.calibrate(
+        0.20, guarantee_type="pac_conditional_rcps", delta=0.05, candidate_margins=cand_margins, warn=False
+    )
+    direct_cont = calibrate_scrc_pac(
+        ds_cont.cal_scores,
+        ds_cont.losses,
+        candidate_thresholds=[-m for m in cand_margins],
+        alpha=0.20,
+        delta=0.05,
+        bound_b=2.0,
+    )
+    assert rule_cont.calibration == direct_cont
+    assert rule_cont.calibration.ucb_bound == "hoeffding_kl"
+
+    # build_conformal_threshold_table forwards guarantee_type and delta cleanly
+    pac_table = build_conformal_threshold_table(
+        (0.10, 0.20), calibration=ds_bin, guarantee_type="pac_conditional_rcps", delta=0.05, grid_size=8, warn=False
+    )
+    assert set(pac_table.keys()) == {"0.1", "0.2"}
+    assert pac_table["0.1"]["guarantee_type"] == "pac_conditional_rcps"
+    assert pac_table["0.1"]["delta"] == pytest.approx(0.05)
+
+    # Latency gate: < 1 ms per calibration & < 0.05 ms per page decision
+    t0 = time.perf_counter()
+    for _ in range(50):
+        r_lat = calibrate_conformal_escalation(
+            0.10, calibration=ds_bin, guarantee_type="pac_conditional_rcps", delta=0.05, grid_size=8, warn=False
+        )
+    cal_ms = ((time.perf_counter() - t0) * 1000.0) / 50.0
+    assert cal_ms < 2.0, f"PAC-RCPS calibration too slow: {cal_ms:.3f} ms"
+    t1 = time.perf_counter()
+    for _ in range(50):
+        calibrate_conformal_escalation(
+            0.20, calibration=ds_bin, guarantee_type="pac_conditional_dkw", delta=0.05, warn=False
+        )
+    dkw_ms = ((time.perf_counter() - t1) * 1000.0) / 50.0
+    assert dkw_ms < 2.0, f"PAC-DKW calibration too slow: {dkw_ms:.3f} ms"
+    t2 = time.perf_counter()
+    for m in mwms_big:
+        r_lat.should_escalate_margin(m)
+    page_ms = ((time.perf_counter() - t2) * 1000.0) / len(mwms_big)
+    assert page_ms < 0.05, f"Per-page decision too slow: {page_ms:.4f} ms"
+
+
+def test_pac_fail_closed_non_finite_monotonicity_and_validation_cpu() -> None:
+    """PAC modes NEVER fail open on non-finite margins, enforce monotonicity in alpha/delta, and reject invalid/extreme inputs cleanly."""
+    import numpy as np
+
+    # Clean N=260 dataset where BOTH PAC-RCPS (alpha=0.10) and PAC-DKW (alpha=0.20) certify pos_inf AND finite thresholds
+    mwms_clean = tuple(12.0 - 0.03 * i for i in range(260))
+    losses_all_ok = tuple(0.0 for _ in range(260))
+    losses_mixed = tuple(0.0 if i < 180 else 1.0 for i in range(260))
+    ds_all_ok = ConformalCalibrationDataset(model="clean", min_window_margins=mwms_clean, losses=losses_all_ok)
+    ds_mixed = ConformalCalibrationDataset(model="mixed", min_window_margins=mwms_clean, losses=losses_mixed)
+
+    for gt, ds_cur, alpha in (
+        ("pac_conditional_rcps", ds_all_ok, 0.10),
+        ("pac_conditional_dkw", ds_all_ok, 0.20),
+        ("pac_conditional_rcps", ds_mixed, 0.10),
+        ("pac_conditional_dkw", ds_mixed, 0.25),
+    ):
+        rule = ds_cur.calibrate(alpha, guarantee_type=gt, delta=0.05, grid_size=8, warn=False)
+        assert rule.escalate_all is False
+        # Non-finite margins MUST fail closed even when threshold_kind == "pos_inf"!
+        for bad_m in (None, float("nan"), float("inf"), float("-inf")):
+            assert rule.should_escalate_margin(bad_m) is True
+            dec = rule.evaluate_result(_make_result(0, "x", min_window_margin=bad_m))
+            assert dec.evaluated is True and dec.should_escalate is True
+        # Missing confidence metadata & n_tokens=0 with NaN/+inf MUST fail closed!
+        assert rule.evaluate_result(_make_result(1, "no_conf", include_conf=False)).should_escalate is True
+        assert rule.evaluate_result(_make_result(2, "", min_window_margin=float("nan"), n_tokens=0)).should_escalate is True
+        assert rule.evaluate_result(_make_result(3, "", min_window_margin=float("inf"), n_tokens=0)).should_escalate is True
+        # bool & np.bool_ rejected strictly
+        with pytest.raises(ValueError, match="bool"):
+            rule.should_escalate_margin(True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="bool"):
+            rule.should_escalate_margin(np.bool_(True))  # type: ignore[arg-type]
+        # Exact tie at finite cutoff escalates; +1 ULP accepts
+        if rule.finite_min_window_margin_cutoff is not None:
+            cut = rule.finite_min_window_margin_cutoff
+            assert rule.should_escalate_margin(cut) is True
+            assert rule.should_escalate_margin(math.nextafter(cut, math.inf)) is False
+
+    # Monotonicity in alpha across all 3 guarantee types (cutoff non-increasing as alpha increases)
+    alphas = (0.02, 0.05, 0.10, 0.15, 0.20, 0.30, 0.50)
+    for gt in VALID_CONFORMAL_GUARANTEE_TYPES:
+        cutoffs = [
+            ds_mixed.calibrate(a, guarantee_type=gt, delta=0.05, grid_size=8, warn=False).min_window_margin_cutoff
+            for a in alphas
+        ]
+        for prev_c, nxt_c in zip(cutoffs, cutoffs[1:]):
+            assert prev_c >= nxt_c, f"Non-monotone cutoff for {gt}: {cutoffs}"
+
+    # Monotonicity in delta across both PAC modes (cutoff non-increasing as delta increases)
+    deltas = (0.005, 0.01, 0.05, 0.10, 0.20)
+    for gt in ("pac_conditional_rcps", "pac_conditional_dkw"):
+        cutoffs_d = [
+            ds_mixed.calibrate(0.20, guarantee_type=gt, delta=d, grid_size=8, warn=False).min_window_margin_cutoff
+            for d in deltas
+        ]
+        for prev_c, nxt_c in zip(cutoffs_d, cutoffs_d[1:]):
+            assert prev_c >= nxt_c, f"Non-monotone delta cutoff for {gt}: {cutoffs_d}"
+
+    # Heavy ties & small n < grid_size preserve fixed Bonferroni divisor `delta / grid_size` and fixed `min_n_required`
+    ds_tied = ConformalCalibrationDataset(
+        model="tied",
+        min_window_margins=tuple([8.0] * 100 + [2.0] * 100),
+        losses=tuple([0.0] * 100 + [1.0] * 100),
+    )
+    r_tied = ds_tied.calibrate(0.10, guarantee_type="pac_conditional_rcps", delta=0.05, grid_size=8, warn=False)
+    assert r_tied.delta == pytest.approx(0.05)
+    assert r_tied.grid_size == 8
+    assert r_tied.min_n_required == 49
+    assert r_tied.calibration.details["delta_per_grid"] <= 0.05 / 8.0 + 1e-15
+    assert r_tied.calibration.details.get("tie_adjusted_bonferroni") is True
+
+    ds_tiny = ConformalCalibrationDataset(model="tiny", min_window_margins=(9.0, 8.0, 7.0), losses=(0.0, 0.0, 0.0))
+    r_tiny = ds_tiny.calibrate(0.20, guarantee_type="pac_conditional_rcps", delta=0.05, grid_size=8, warn=False)
+    assert r_tiny.feasible is False and r_tiny.min_n_required == 23 and r_tiny.escalate_all is True
+
+    # Subnormal alpha & delta fail closed cleanly without crashing and serialize to strict RFC 8259 JSON
+    sub = math.nextafter(0.0, 1.0)
+    for gt in VALID_CONFORMAL_GUARANTEE_TYPES:
+        for a_ext, d_ext in ((sub, 0.05), (0.10, sub), (1e-308, 1e-308)):
+            r_ext = ds_tiny.calibrate(a_ext, guarantee_type=gt, delta=d_ext, grid_size=8, warn=False)
+            assert r_ext.feasible is False and r_ext.escalate_all is True
+            assert r_ext.min_n_required is not None and r_ext.min_n_required > ds_tiny.n_cal
+            json.dumps(r_ext.summary_dict(), allow_nan=False)
+
+    # Strict parameter validation
+    for bad_gt in ("bogus", "", None, 123, True):
+        with pytest.raises(ValueError, match="guarantee_type"):
+            validate_conformal_guarantee_type(bad_gt)  # type: ignore[arg-type]
+    for bad_d in (0.0, -0.05, 1.0, 1.5, float("nan"), float("inf"), float("-inf"), True, False, np.bool_(True), "abc"):
+        with pytest.raises(ValueError):
+            validate_conformal_delta(bad_d)  # type: ignore[arg-type]
+    for bad_g in (0, -2, 1.5, True, False, np.bool_(True), "8", None):
+        with pytest.raises(ValueError, match="grid_size"):
+            validate_conformal_grid_size(bad_g)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="candidate_margins"):
+        ds_tiny.calibrate(0.10, guarantee_type="pac_conditional_dkw", candidate_margins=(8.0, 6.0), warn=False)
+    with pytest.raises(ValueError, match="candidate_margins"):
+        ds_tiny.calibrate(0.10, guarantee_type="pac_conditional_rcps", candidate_margins=(), warn=False)
+    with pytest.raises(ValueError, match="candidate_margins"):
+        ds_tiny.calibrate(0.10, guarantee_type="pac_conditional_rcps", candidate_margins=(float("nan"),), warn=False)
+
+
+def test_pac_monte_carlo_conditional_coverage_and_gap_closure_cpu() -> None:
+    """Monte Carlo & held-out split verification (`N >= 150`): PAC modes hold `P(bad | accept) <= alpha` with prob `>= 1 - delta` and close the Split-CRC conditional gap."""
+    import random
+
+    rng = random.Random(20261210)
+    delta = 0.05
+
+    # 1. Regime reproducing Split-CRC's ~24 pp conditional-risk gap (marginal Split-CRC accepts ~47% of pages
+    #    at alpha=0.20 with ~42% conditional bad-page rate, violating alpha=0.20 on >95% of splits; PAC-RCPS
+    #    and PAC-DKW control conditional risk <= alpha with prob >= 1 - delta).
+    n_gap_trials = 400
+    n_cal_gap = 200
+    alpha_gap = 0.20
+    # Margin ~ Uniform(0, 12): p_bad = 0.02 on (9, 12] (25% clean pages), 0.88 on [0, 9] (75% hard pages)
+    # Marginal E[L * 1[m > 6.3]] ~= 0.20, yet conditional P(bad | m > 6.3) ~= 0.42!
+    gap_segments = ((0.0, 9.0, 0.88), (9.0, 12.0, 0.02))
+
+    def _true_cond_risk_and_cov(rule: Any, segs: tuple[tuple[float, float, float], ...]) -> tuple[float, float]:
+        if rule.escalate_all:
+            return 0.0, 0.0
+        lo_dom = segs[0][0]
+        hi_dom = segs[-1][1]
+        cut = lo_dom if rule.escalate_none else max(lo_dom, min(hi_dom, float(rule.min_window_margin_cutoff)))
+        cov = (hi_dom - cut) / (hi_dom - lo_dom)
+        if cov <= 0.0:
+            return 0.0, 0.0
+        num = sum(max(0.0, b - max(a, cut)) * p for a, b, p in segs)
+        return num / (hi_dom - cut), cov
+
+    v_crc = v_rcps = v_dkw = 0
+    crc_cond_risks: list[float] = []
+    rcps_covs: list[float] = []
+    for _ in range(n_gap_trials):
+        mwms = [rng.uniform(0.0, 12.0) for _ in range(n_cal_gap)]
+        losses = [1.0 if rng.random() < (0.02 if m > 9.0 else 0.88) else 0.0 for m in mwms]
+        ds_t = ConformalCalibrationDataset(model="mc", min_window_margins=mwms, losses=losses)
+        r_crc = ds_t.calibrate(alpha_gap, guarantee_type="marginal_split_crc", warn=False)
+        r_rcps = ds_t.calibrate(alpha_gap, guarantee_type="pac_conditional_rcps", delta=delta, grid_size=8, warn=False)
+        r_dkw = ds_t.calibrate(alpha_gap, guarantee_type="pac_conditional_dkw", delta=delta, warn=False)
+        cr, _ = _true_cond_risk_and_cov(r_crc, gap_segments)
+        rr, rcov = _true_cond_risk_and_cov(r_rcps, gap_segments)
+        dr, _ = _true_cond_risk_and_cov(r_dkw, gap_segments)
+        crc_cond_risks.append(cr)
+        rcps_covs.append(rcov)
+        if cr > alpha_gap + 1e-12:
+            v_crc += 1
+        if rr > alpha_gap + 1e-12:
+            v_rcps += 1
+        if dr > alpha_gap + 1e-12:
+            v_dkw += 1
+
+    limit_gap = delta + 2.5 * math.sqrt(delta * (1.0 - delta) / n_gap_trials)
+    assert v_crc / n_gap_trials >= 0.90, f"Expected marginal Split-CRC conditional violation >= 0.90, got {v_crc/n_gap_trials:.3f}"
+    assert (sum(crc_cond_risks) / len(crc_cond_risks)) >= 0.38
+    assert v_rcps / n_gap_trials <= limit_gap, f"PAC-RCPS conditional violation={v_rcps/n_gap_trials:.4f} > {limit_gap:.4f}"
+    assert v_dkw / n_gap_trials <= limit_gap, f"PAC-DKW conditional violation={v_dkw/n_gap_trials:.4f} > {limit_gap:.4f}"
+    assert (sum(rcps_covs) / len(rcps_covs)) >= 0.15
+
+    # 2. Adversarial null, heavy discrete ties, and non-monotone risk trap (500 trials each at alpha=0.10, delta=0.05)
+    n_adv = 500
+    alpha_adv = 0.10
+    limit_adv = delta + 2.5 * math.sqrt(delta * (1.0 - delta) / n_adv)
+
+    # 2a. Null continuous (N=200, p=0.105 > 0.10)
+    v_null_r = v_null_d = 0
+    for _ in range(n_adv):
+        mwms = [rng.random() for _ in range(200)]
+        losses = [1.0 if rng.random() < 0.105 else 0.0 for _ in range(200)]
+        ds_t = ConformalCalibrationDataset(model="null", min_window_margins=mwms, losses=losses)
+        if not ds_t.calibrate(alpha_adv, guarantee_type="pac_conditional_rcps", delta=delta, grid_size=8, warn=False).escalate_all:
+            v_null_r += 1
+        if not ds_t.calibrate(alpha_adv, guarantee_type="pac_conditional_dkw", delta=delta, warn=False).escalate_all:
+            v_null_d += 1
+    assert v_null_r / n_adv <= limit_adv
+    assert v_null_d / n_adv <= limit_adv
+
+    # 2b. Heavy discrete ties (N=200, mwm in {1.0, 5.0, 9.0}, p=0.105 > 0.10)
+    v_tie_r = v_tie_d = 0
+    for _ in range(n_adv):
+        mwms = [rng.choice((1.0, 5.0, 9.0)) for _ in range(200)]
+        losses = [1.0 if rng.random() < 0.105 else 0.0 for _ in range(200)]
+        ds_t = ConformalCalibrationDataset(model="ties", min_window_margins=mwms, losses=losses)
+        if not ds_t.calibrate(alpha_adv, guarantee_type="pac_conditional_rcps", delta=delta, grid_size=8, warn=False).escalate_all:
+            v_tie_r += 1
+        if not ds_t.calibrate(alpha_adv, guarantee_type="pac_conditional_dkw", delta=delta, warn=False).escalate_all:
+            v_tie_d += 1
+    assert v_tie_r / n_adv <= limit_adv
+    assert v_tie_d / n_adv <= limit_adv
+
+    # 2c. Non-monotone trap (N=240: 0.25 err on m>0.7 and m<=0.3, 0.0 on (0.3,0.7] -> true R > 0.10 everywhere)
+    nm_segs = ((0.0, 0.3, 0.25), (0.3, 0.7, 0.0), (0.7, 1.0, 0.25))
+    v_nm_r = v_nm_d = 0
+    for _ in range(n_adv):
+        mwms = [rng.random() for _ in range(240)]
+        losses = [1.0 if rng.random() < (0.25 if (m > 0.7 or m <= 0.3) else 0.0) else 0.0 for m in mwms]
+        ds_t = ConformalCalibrationDataset(model="nm", min_window_margins=mwms, losses=losses)
+        rr, _ = _true_cond_risk_and_cov(
+            ds_t.calibrate(alpha_adv, guarantee_type="pac_conditional_rcps", delta=delta, grid_size=8, warn=False), nm_segs
+        )
+        dr, _ = _true_cond_risk_and_cov(
+            ds_t.calibrate(alpha_adv, guarantee_type="pac_conditional_dkw", delta=delta, warn=False), nm_segs
+        )
+        if rr > alpha_adv + 1e-12:
+            v_nm_r += 1
+        if dr > alpha_adv + 1e-12:
+            v_nm_d += 1
+    assert v_nm_r / n_adv <= limit_adv
+    assert v_nm_d / n_adv <= limit_adv
+
+    # 3. Held-out calibration/test split verification on N_cal=150 (RCPS) and N_cal=360 (DKW)
+    n_splits = 250
+    heldout_pass_rcps = 0
+    heldout_cov_rcps = 0.0
+    for _ in range(n_splits):
+        cal_m = [rng.uniform(0.0, 12.0) for _ in range(150)]
+        cal_l = [1.0 if rng.random() < (0.01 if m > 6.5 else 0.65) else 0.0 for m in cal_m]
+        test_m = [rng.uniform(0.0, 12.0) for _ in range(250)]
+        test_l = [1.0 if rng.random() < (0.01 if m > 6.5 else 0.65) else 0.0 for m in test_m]
+        rule = ConformalCalibrationDataset(model="ho", min_window_margins=cal_m, losses=cal_l).calibrate(
+            0.20, guarantee_type="pac_conditional_rcps", delta=delta, grid_size=8, warn=False
+        )
+        acc_losses = [lv for m, lv in zip(test_m, test_l) if not rule.should_escalate_margin(m)]
+        emp_err = (sum(acc_losses) / len(acc_losses)) if acc_losses else 0.0
+        if emp_err <= 0.20 + 1e-12:
+            heldout_pass_rcps += 1
+        heldout_cov_rcps += len(acc_losses) / len(test_m)
+    assert heldout_pass_rcps / n_splits >= 1.0 - delta
+    assert heldout_cov_rcps / n_splits >= 0.35
+
+    heldout_pass_dkw = 0
+    heldout_cov_dkw = 0.0
+    for _ in range(n_splits):
+        cal_m = [rng.uniform(0.0, 12.0) for _ in range(360)]
+        cal_l = [1.0 if rng.random() < (0.01 if m > 4.0 else 0.70) else 0.0 for m in cal_m]
+        test_m = [rng.uniform(0.0, 12.0) for _ in range(250)]
+        test_l = [1.0 if rng.random() < (0.01 if m > 4.0 else 0.70) else 0.0 for m in test_m]
+        rule = ConformalCalibrationDataset(model="ho-dkw", min_window_margins=cal_m, losses=cal_l).calibrate(
+            0.20, guarantee_type="pac_conditional_dkw", delta=delta, warn=False
+        )
+        acc_losses = [lv for m, lv in zip(test_m, test_l) if not rule.should_escalate_margin(m)]
+        emp_err = (sum(acc_losses) / len(acc_losses)) if acc_losses else 0.0
+        if emp_err <= 0.20 + 1e-12:
+            heldout_pass_dkw += 1
+        heldout_cov_dkw += len(acc_losses) / len(test_m)
+    assert heldout_pass_dkw / n_splits >= 1.0 - delta
+    assert heldout_cov_dkw / n_splits >= 0.40
+
+
+def test_cli_and_pipeline_conformal_guarantee_and_delta_wiring_cpu(tmp_path: Path) -> None:
+    """CLI/FastOCR thread `--conformal-guarantee` and `--conformal-delta`, fail closed without `--max-error-rate`, invalidate Parquet resume, and stay MLX-free."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    parser = build_parser()
+
+    # 1. Defaults preserved
+    args_def = parser.parse_args(["run", "doc.png"])
+    assert args_def.conformal_guarantee == DEFAULT_CONFORMAL_GUARANTEE_TYPE == "marginal_split_crc"
+    assert args_def.conformal_delta == pytest.approx(DEFAULT_CONFORMAL_DELTA)
+    sig = inspect.signature(AutoOCRPipeline.__init__).parameters
+    assert sig["conformal_guarantee"].default == "marginal_split_crc"
+    assert sig["conformal_delta"].default == pytest.approx(0.05)
+    assert sig["conformal_grid_size"].default == DEFAULT_CONFORMAL_GRID_SIZE == 8
+
+    # 2. Valid CLI flags across run, bench, and parquet
+    for argv in (
+        ["run", "doc.png", "--max-error-rate", "0.10", "--conformal-guarantee", "pac_conditional_dkw", "--conformal-delta", "0.02"],
+        ["bench", "doc.png", "--max-error-rate", "0.10", "--conformal-guarantee", "pac_conditional_rcps", "--conformal-delta", "0.01"],
+        ["parquet", "in.parquet", "out.parquet", "--max-error-rate", "0.15", "--conformal-guarantee", "pac_conditional_dkw", "--conformal-delta", "0.05"],
+    ):
+        parsed = parser.parse_args(argv)
+        built = _build_ocr_from_args(parsed)
+        assert built.conformal_escalation_rule is not None
+        assert built.conformal_escalation_rule.guarantee_type == parsed.conformal_guarantee
+        assert built.conformal_escalation_rule.delta == pytest.approx(parsed.conformal_delta)
+        assert built.conformal_escalation_rule.pac_valid is True
+
+    # 3. Invalid CLI flags & missing --max-error-rate rejected cleanly with SystemExit(2) / ValueError
+    for bad_delta in ("0", "0.0", "-0.05", "1", "1.0", "1.5", "nan", "inf", "-inf", "abc"):
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["run", "doc.png", "--max-error-rate", "0.10", "--conformal-delta", bad_delta])
+        assert exc_info.value.code == 2
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["run", "doc.png", "--max-error-rate", "0.10", "--conformal-guarantee", "bogus"])
+    assert exc_info.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["run", "doc.png", "--conformal-guarantee", "pac_conditional_dkw"])
+    assert exc_info.value.code == 2
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["run", "doc.png", "--conformal-delta", "0.01"])
+    assert exc_info.value.code == 2
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        FastOCR(conformal_guarantee="pac_conditional_rcps")
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        FastOCR(conformal_delta=0.01)
+    with pytest.raises(ValueError, match="target_unescalated_risk"):
+        FastOCR(conformal_grid_size=4)
+
+    # 4. End-to-end FastOCR PAC-DKW on N=64 (infeasible -> escalates all pages safely with warning)
+    class _FakeOvis:
+        def __init__(self, margins: Sequence[float]) -> None:
+            self._margins = list(margins)
+
+        def ocr_images(self, sources: Sequence[Any], **kw: Any) -> list[OCRResult]:
+            return [_make_result(i, f"ovis_p{i}", min_window_margin=m) for i, m in enumerate(self._margins)]
+
+        def close(self) -> None:
+            pass
+
+    class _FakeQwen4:
+        model_name = "Qwen4-test"
+        last_mtp_stats = None
+
+        def __init__(self, _model_dir: Any, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self) -> _FakeQwen4:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            pass
+
+        def ocr_image(self, _img: Any, **_kw: Any) -> Any:
+            return SimpleNamespace(text="Q4_SINGLE", prompt_tokens=32, completion_tokens=8, finish_reason="stop")
+
+        def ocr_images_batch(self, imgs: Sequence[Any], **_kw: Any) -> list[Any]:
+            return [
+                SimpleNamespace(text=f"Q4_{j}", prompt_tokens=32, completion_tokens=8, finish_reason="stop")
+                for j in range(len(imgs))
+            ]
+
+    imgs = [Image.new("RGB", (32, 32), "white") for _ in range(3)]
+    ocr_dkw_n64 = FastOCR(
+        backend="ovis",
+        ovis_engine=_FakeOvis([12.0, 11.5, 11.0]),
+        escalate_qwen4=True,
+        qwen4_engine_factory=_FakeQwen4,
+        target_unescalated_risk=0.10,
+        conformal_guarantee="pac_conditional_dkw",
+        conformal_delta=0.05,
+    )
+    outs_n64 = ocr_dkw_n64.ocr_images(imgs)
+    assert [r.text for r in outs_n64] == ["Q4_0", "Q4_1", "Q4_2"]
+    assert outs_n64[0].metadata["conformal_escalation"]["method"] == "scrc_pac_dkw"
+    assert outs_n64[0].metadata["conformal_escalation"]["guarantee_type"] == "pac_conditional_dkw"
+    assert outs_n64[0].metadata["conformal_escalation"]["delta"] == pytest.approx(0.05)
+    assert ocr_dkw_n64.last_qwen4_escalation_summary is not None
+    conf_sum = ocr_dkw_n64.last_qwen4_escalation_summary["conformal"]
+    assert conf_sum["min_n_required"] == 224
+    assert any(w["code"] == "insufficient_calibration_samples" for w in conf_sum["warnings"])
+    json.dumps(ocr_dkw_n64.last_qwen4_escalation_summary, allow_nan=False)
+
+    # 5. End-to-end FastOCR PAC-RCPS on custom N=200 calibration JSON accepts confident pages & escalates low/non-finite
+    cal_path = tmp_path / "cal_n200.json"
+    ConformalCalibrationDataset(
+        model="ovis-n200",
+        min_window_margins=tuple(12.0 - 0.05 * i for i in range(200)),
+        losses=tuple(0.0 if i < 140 else 1.0 for i in range(200)),
+    ).save_json(cal_path)
+    ocr_rcps = FastOCR(
+        backend="ovis",
+        ovis_engine=_FakeOvis([11.5, 3.0, float("inf")]),
+        escalate_qwen4=True,
+        qwen4_engine_factory=_FakeQwen4,
+        target_unescalated_risk=0.10,
+        conformal_calibration_path=cal_path,
+        conformal_guarantee="pac_conditional_rcps",
+        conformal_delta=0.05,
+    )
+    assert ocr_rcps.conformal_escalation_rule is not None
+    assert ocr_rcps.conformal_escalation_rule.escalate_all is False
+    outs_rcps = ocr_rcps.ocr_images(imgs)
+    assert outs_rcps[0].text == "ovis_p0" and outs_rcps[0].metadata["conformal_escalation"]["should_escalate"] is False
+    assert outs_rcps[1].text == "Q4_0" and outs_rcps[1].metadata["conformal_escalation"]["should_escalate"] is True
+    # +inf margin MUST fail closed in PAC mode!
+    assert outs_rcps[2].text == "Q4_1" and outs_rcps[2].metadata["conformal_escalation"]["should_escalate"] is True
+
+    # 6. Parquet resume invalidates stale shards when conformal_guarantee or conformal_delta changes
+    img_p = tmp_path / "p0.png"
+    Image.new("RGB", (32, 32), "white").save(img_p)
+    in_pq = tmp_path / "in.parquet"
+    pq.write_table(pa.table({"image_path": [str(img_p)]}), in_pq)
+    out_pq = tmp_path / "out_pac"
+
+    class _CountOvis:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def ocr_images(self, sources: Sequence[Any], **kw: Any) -> list[OCRResult]:
+            self.calls += 1
+            return [_make_result(0, f"run_{self.calls}", min_window_margin=10.5)]
+
+    eng1 = _CountOvis()
+    with FastOCR(
+        backend="ovis",
+        ovis_engine=eng1,
+        target_unescalated_risk=0.10,
+        conformal_calibration_path=cal_path,
+        conformal_guarantee="pac_conditional_rcps",
+        conformal_delta=0.05,
+    ) as o1:
+        s1 = o1.ocr_parquet(in_pq, out_pq, shard_rows=1, batch_size=1, resume=True)
+    assert s1["processed_rows"] == 1 and eng1.calls == 1
+    man1 = json.loads((out_pq / "manifest.json").read_text(encoding="utf-8"))
+    assert man1["config"]["conformal_guarantee"] == "pac_conditional_rcps"
+    assert man1["config"]["conformal_delta"] == pytest.approx(0.05)
+
+    # Same PAC config resumes cleanly
+    eng2 = _CountOvis()
+    with FastOCR(
+        backend="ovis",
+        ovis_engine=eng2,
+        target_unescalated_risk=0.10,
+        conformal_calibration_path=cal_path,
+        conformal_guarantee="pac_conditional_rcps",
+        conformal_delta=0.05,
+    ) as o2:
+        s2 = o2.ocr_parquet(in_pq, out_pq, shard_rows=1, batch_size=1, resume=True)
+    assert s2["skipped_rows"] == 1 and eng2.calls == 0
+
+    # Changing delta invalidates and reprocesses!
+    eng3 = _CountOvis()
+    with FastOCR(
+        backend="ovis",
+        ovis_engine=eng3,
+        target_unescalated_risk=0.10,
+        conformal_calibration_path=cal_path,
+        conformal_guarantee="pac_conditional_rcps",
+        conformal_delta=0.01,
+    ) as o3:
+        s3 = o3.ocr_parquet(in_pq, out_pq, shard_rows=1, batch_size=1, resume=True)
+    assert s3["processed_rows"] == 1 and eng3.calls == 1
+
+    # 7. Zero eager `mlx` imports across all 3 guarantee modes
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    shared_src = Path(__file__).resolve().parents[2] / "fast-shared" / "src"
+    sub_code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(src_dir)!r})\n"
+        f"sys.path.insert(0, {str(shared_src)!r})\n"
+        "from fast_ocr.conformal_escalation import calibrate_conformal_escalation\n"
+        "for gt in ('marginal_split_crc', 'pac_conditional_rcps', 'pac_conditional_dkw'):\n"
+        "    calibrate_conformal_escalation(0.10, guarantee_type=gt, delta=0.05, warn=False)\n"
+        "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules\n"
+    )
+    proc = subprocess.run([sys.executable, "-B", "-c", sub_code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr

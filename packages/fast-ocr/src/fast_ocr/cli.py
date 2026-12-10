@@ -14,6 +14,11 @@ from typing import Any, Sequence
 import numpy as np
 from PIL import Image
 
+from .conformal_escalation import (
+    DEFAULT_CONFORMAL_DELTA,
+    DEFAULT_CONFORMAL_GUARANTEE_TYPE,
+    VALID_CONFORMAL_GUARANTEE_TYPES,
+)
 from .markdown_struct import (
     build_gfm_table_lock_lark,
     canonicalize_markdown,
@@ -104,6 +109,21 @@ def _parse_cli_max_error_rate(raw: str) -> float:
     if not math.isfinite(val) or not (0.0 < val < 1.0):
         raise argparse.ArgumentTypeError(
             f"Invalid --max-error-rate value {raw!r}; must lie strictly in (0, 1) (e.g. 0.05, 0.10, 0.15, 0.20)"
+        )
+    return val
+
+
+def _parse_cli_conformal_delta(raw: str) -> float:
+    """Parse and validate `--conformal-delta` strictly in `(0, 1)` without eagerly importing MLX."""
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --conformal-delta value {raw!r}; expected a float strictly in (0, 1)"
+        ) from exc
+    if not math.isfinite(val) or not (0.0 < val < 1.0):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --conformal-delta value {raw!r}; must lie strictly in (0, 1) (e.g. 0.01, 0.05, 0.10)"
         )
     return val
 
@@ -324,6 +344,27 @@ def _add_shared_ocr_args(p: argparse.ArgumentParser, *, allow_all_backend: bool 
         ),
     )
     p.add_argument(
+        "--conformal-guarantee",
+        choices=VALID_CONFORMAL_GUARANTEE_TYPES,
+        default=DEFAULT_CONFORMAL_GUARANTEE_TYPE,
+        help=(
+            "Conformal risk guarantee mode for --max-error-rate: "
+            "'marginal_split_crc' (default; bounds unconditional E[L * 1[accepted]] <= alpha), "
+            "'pac_conditional_rcps' (opt-in fixed-grid Clopper-Pearson/Hoeffding-KL PAC conditional "
+            "P(bad | accepted) <= alpha with prob >= 1 - delta), or "
+            "'pac_conditional_dkw' (opt-in distribution-free simultaneous Massart-DKW PAC guarantee) (fs-dm3b)"
+        ),
+    )
+    p.add_argument(
+        "--conformal-delta",
+        type=_parse_cli_conformal_delta,
+        default=DEFAULT_CONFORMAL_DELTA,
+        help=(
+            "Failure probability delta strictly in (0, 1) for PAC conditional guarantees "
+            "(--conformal-guarantee pac_conditional_rcps|pac_conditional_dkw; default: 0.05)"
+        ),
+    )
+    p.add_argument(
         "--prompt-first",
         action="store_true",
         help="Opt-in shared-prefix prompt-first ordering for OvisOCR batches (fs-xzgh)",
@@ -382,6 +423,8 @@ def _build_ocr_from_args(args: argparse.Namespace, *, backend_override: str | No
         qwen4_min_window_margin_threshold=getattr(args, "qwen4_min_window_margin", 2.5),
         target_unescalated_risk=getattr(args, "max_error_rate", None),
         conformal_calibration_path=getattr(args, "conformal_calibration", None),
+        conformal_guarantee=getattr(args, "conformal_guarantee", DEFAULT_CONFORMAL_GUARANTEE_TYPE),
+        conformal_delta=getattr(args, "conformal_delta", DEFAULT_CONFORMAL_DELTA),
         prompt_first=bool(getattr(args, "prompt_first", False)),
         memory_limit_gb=getattr(args, "memory_limit_gb", None),
         cache_limit_gb=getattr(args, "cache_limit_gb", None),
@@ -979,6 +1022,16 @@ def main(argv: list[str] | None = None) -> int:
         _resolve_cli_model_arg(args)
         if getattr(args, "conformal_calibration", None) is not None and getattr(args, "max_error_rate", None) is None:
             raise ValueError("--conformal-calibration requires --max-error-rate to be set.")
+        if (
+            getattr(args, "conformal_guarantee", DEFAULT_CONFORMAL_GUARANTEE_TYPE) != DEFAULT_CONFORMAL_GUARANTEE_TYPE
+            and getattr(args, "max_error_rate", None) is None
+        ):
+            raise ValueError("--conformal-guarantee requires --max-error-rate to be set.")
+        if (
+            getattr(args, "conformal_delta", DEFAULT_CONFORMAL_DELTA) != DEFAULT_CONFORMAL_DELTA
+            and getattr(args, "max_error_rate", None) is None
+        ):
+            raise ValueError("--conformal-delta requires --max-error-rate to be set.")
     except ValueError as exc:
         parser.error(str(exc))
     return int(args.func(args))

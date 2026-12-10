@@ -1,37 +1,65 @@
-"""Zero-cost Split-Conformal Risk Control (`Split-CRC`) calibration for `OvisOCR3` escalation (`fs-m03c`).
+"""Zero-cost Conformal Risk Control (`Split-CRC`, `SCRC-PAC-RCPS`, `SCRC-PAC-DKW`) for `OvisOCR3` escalation (`fs-m03c`, `fs-dm3b`).
 
-Reuses `fast_shared.croq.calibrate_split_crc` (Theorem 2 finite-sample exact Split-CRC with
-mandatory `+B/(n+1)` correction and left-continuous strict `<` acceptance) on the zero-overhead
-`LogprobConfidence.min_window_margin` (`w=16`) signal produced during normal OvisOCR3 decoding.
+Reuses `fast_shared.croq.calibrate_split_crc`, `calibrate_scrc_pac`, and `calibrate_scrc_pac_dkw`
+on the zero-overhead `LogprobConfidence.min_window_margin` (`w=16`) signal produced during normal
+OvisOCR3 decoding:
+  - `marginal_split_crc` (default, backward-compatible): Theorem 2 finite-sample exact Split-CRC
+    with mandatory `+B/(n+1)` correction (`E[L_{n+1} * 1[not escalated]] <= alpha`). Does NOT
+    bound conditional selective risk `P(bad page | auto-accepted)`.
+  - `pac_conditional_rcps` (opt-in): finite-sample `(1 - delta)`-PAC conditional selective risk
+    control (`P(1_A * E[L | accepted] <= alpha) >= 1 - delta`) over a pre-specified / deterministic
+    order-statistic `G`-grid via exact Clopper-Pearson (binary) or Hoeffding-KL (bounded) UCB.
+  - `pac_conditional_dkw` (opt-in): distribution-free zero-Fit-split simultaneous Massart-DKW
+    ratio UCB (`P(1_A * E[L | accepted] <= alpha) >= 1 - delta`) over all thresholds simultaneously.
 
 Sign & tie convention (exact IEEE-754 float64, zero rounding):
   - Risk score `S = -min_window_margin` (higher `S` <=> lower local token margin <=> higher risk).
-  - Split-CRC accepts (does NOT escalate) iff `S < hat_lam` (strict `<`), equivalently:
+  - Accepts (does NOT escalate) iff `S < hat_lam` (strict `<`), equivalently:
       `min_window_margin > -hat_lam`.
-  - Split-CRC escalates iff `not cal.accepts(-min_window_margin)`, equivalently:
+  - Escalates iff `not cal.accepts(-min_window_margin)`, equivalently:
       `S >= hat_lam`  <=>  `min_window_margin <= -hat_lam`.
-  - Exact ties at `min_window_margin == -hat_lam` (`S == hat_lam`) MUST escalate so the
-    finite-sample risk bound `E[L_{n+1} * 1[not escalated]] <= alpha` holds under tied scores.
-  - Whenever `alpha < B / (n_cal + 1)` (infeasible sample size) or no non-empty acceptance
-    prefix meets the budget (`threshold_kind == "neg_inf"`), the rule fails closed and
-    escalates every OvisOCR3 page.
+  - Exact ties at `min_window_margin == -hat_lam` (`S == hat_lam`) MUST escalate so finite-sample
+    risk bounds hold under tied scores.
+  - Whenever `n_cal < min_n_required` (`feasible == False`) or no candidate threshold certifies
+    the budget (`threshold_kind == "neg_inf"`), the rule fails closed and escalates every page.
   - Ovis results without page-level `logprob_confidence` (including `region_routing` /
-    `hybrid_native` spliced pages) fail closed (escalate) by design so unmeasured Ovis
-    pages never silently violate the conformal risk bound.
+    `hybrid_native` spliced pages) fail closed (escalate) by design; PAC modes additionally fail
+    closed on ANY non-finite `min_window_margin` (`NaN`, `+inf`, `-inf`).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from fractions import Fraction
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+import warnings
 
 if TYPE_CHECKING:
     from fast_shared.croq import SelectiveRiskCalibration
+
+_logger = logging.getLogger(__name__)
+
+ConformalGuaranteeType = Literal["marginal_split_crc", "pac_conditional_rcps", "pac_conditional_dkw"]
+VALID_CONFORMAL_GUARANTEE_TYPES: tuple[ConformalGuaranteeType, ...] = (
+    "marginal_split_crc",
+    "pac_conditional_rcps",
+    "pac_conditional_dkw",
+)
+DEFAULT_CONFORMAL_GUARANTEE_TYPE: ConformalGuaranteeType = "marginal_split_crc"
+DEFAULT_CONFORMAL_DELTA: float = 0.05
+DEFAULT_CONFORMAL_GRID_SIZE: int = 8
+
+_METHOD_TO_GUARANTEE_TYPE: dict[str, ConformalGuaranteeType] = {
+    "split_crc": "marginal_split_crc",
+    "scrc_pac_rcps": "pac_conditional_rcps",
+    "scrc_pac_dkw": "pac_conditional_dkw",
+}
 
 CONFORMAL_CALIBRATION_SCHEMA_VERSION: int = 1
 CONFORMAL_SCORE_NAME: Literal["neg_min_window_margin"] = "neg_min_window_margin"
@@ -180,9 +208,14 @@ _STAGE0_OVISOCR3_X4V_BINARY_LOSSES: tuple[float, ...] = (
 )
 
 
+def _is_bool_like(value: Any) -> bool:
+    """Reject Python `bool` and NumPy `bool_` scalars without importing `numpy`."""
+    return isinstance(value, bool) or type(value).__name__ in ("bool", "bool_")
+
+
 def validate_target_unescalated_risk(alpha: float) -> float:
     """Validate `target_unescalated_risk` (`alpha`) as a non-bool finite float strictly in `(0, 1)`."""
-    if isinstance(alpha, bool):
+    if _is_bool_like(alpha):
         raise ValueError(f"target_unescalated_risk cannot be bool, got {alpha!r}.")
     try:
         af = float(alpha)
@@ -193,6 +226,36 @@ def validate_target_unescalated_risk(alpha: float) -> float:
     return af
 
 
+def validate_conformal_guarantee_type(guarantee_type: str) -> ConformalGuaranteeType:
+    """Validate conformal guarantee mode in `VALID_CONFORMAL_GUARANTEE_TYPES`."""
+    if not isinstance(guarantee_type, str) or guarantee_type not in VALID_CONFORMAL_GUARANTEE_TYPES:
+        raise ValueError(
+            f"Unsupported guarantee_type={guarantee_type!r}; "
+            f"expected one of {VALID_CONFORMAL_GUARANTEE_TYPES}."
+        )
+    return guarantee_type  # type: ignore[return-value]
+
+
+def validate_conformal_delta(delta: float) -> float:
+    """Validate PAC failure probability `delta` as a non-bool finite float strictly in `(0, 1)`."""
+    if _is_bool_like(delta):
+        raise ValueError(f"delta cannot be bool, got {delta!r}.")
+    try:
+        df = float(delta)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"delta must be a float in (0, 1), got {delta!r}.") from exc
+    if not math.isfinite(df) or not (0.0 < df < 1.0):
+        raise ValueError(f"delta must lie strictly in (0, 1), got {delta!r}.")
+    return df
+
+
+def validate_conformal_grid_size(grid_size: int) -> int:
+    """Validate RCPS candidate grid size as a positive non-bool integer (`>= 1`)."""
+    if _is_bool_like(grid_size) or not isinstance(grid_size, int) or grid_size < 1:
+        raise ValueError(f"grid_size must be a positive int >= 1, got {grid_size!r}.")
+    return grid_size
+
+
 def _coerce_finite_float_tuple(values: Sequence[Any], *, name: str) -> tuple[float, ...]:
     if isinstance(values, (str, bytes, bytearray)):
         raise ValueError(f"{name} must be a sequence of finite numbers, got {type(values).__name__}.")
@@ -201,7 +264,7 @@ def _coerce_finite_float_tuple(values: Sequence[Any], *, name: str) -> tuple[flo
         raise ValueError(f"{name} must be non-empty.")
     out: list[float] = []
     for idx, item in enumerate(raw):
-        if isinstance(item, bool):
+        if _is_bool_like(item):
             raise ValueError(f"{name}[{idx}] cannot be bool, got {item!r}.")
         try:
             fv = float(item)
@@ -214,7 +277,7 @@ def _coerce_finite_float_tuple(values: Sequence[Any], *, name: str) -> tuple[flo
 
 
 def _require_int_field(value: Any, *, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if _is_bool_like(value) or not isinstance(value, int):
         raise ValueError(f"{name} must be an int (not bool/float/str), got {value!r}.")
     return value
 
@@ -263,9 +326,9 @@ class ConformalCalibrationDataset:
             )
         if not isinstance(self.loss_name, str) or not self.loss_name.strip():
             raise ValueError(f"loss_name must be a non-empty string, got {self.loss_name!r}.")
-        if isinstance(self.window_size, bool) or not isinstance(self.window_size, int) or self.window_size < 1:
+        if _is_bool_like(self.window_size) or not isinstance(self.window_size, int) or self.window_size < 1:
             raise ValueError(f"window_size must be a positive int, got {self.window_size!r}.")
-        if isinstance(self.bound_b, bool) or not math.isfinite(float(self.bound_b)) or float(self.bound_b) <= 0.0:
+        if _is_bool_like(self.bound_b) or not math.isfinite(float(self.bound_b)) or float(self.bound_b) <= 0.0:
             raise ValueError(f"bound_b must be finite and > 0, got {self.bound_b!r}.")
         if self.strict_lt is not True:
             raise ValueError("Split-CRC requires strict_lt=True (left-continuous strict `<` acceptance).")
@@ -302,12 +365,22 @@ class ConformalCalibrationDataset:
         target_unescalated_risk: float,
         *,
         calibration_source: str | None = None,
+        guarantee_type: ConformalGuaranteeType = DEFAULT_CONFORMAL_GUARANTEE_TYPE,
+        delta: float = DEFAULT_CONFORMAL_DELTA,
+        grid_size: int = DEFAULT_CONFORMAL_GRID_SIZE,
+        candidate_margins: Sequence[float] | None = None,
+        warn: bool = True,
     ) -> ConformalEscalationRule:
-        """Calibrate an exact Split-CRC escalation rule for `target_unescalated_risk` in `(0, 1)`."""
+        """Calibrate an exact conformal escalation rule (`marginal_split_crc`, `pac_conditional_rcps`, or `pac_conditional_dkw`)."""
         return calibrate_conformal_escalation(
             target_unescalated_risk,
             calibration=self,
             _calibration_source=calibration_source,
+            guarantee_type=guarantee_type,
+            delta=delta,
+            grid_size=grid_size,
+            candidate_margins=candidate_margins,
+            warn=warn,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -381,7 +454,7 @@ class ConformalCalibrationDataset:
             win_val = DEFAULT_CONFORMAL_WINDOW_SIZE
 
         bound_raw = payload.get("bound_b", 1.0)
-        if isinstance(bound_raw, bool) or not isinstance(bound_raw, (int, float)):
+        if _is_bool_like(bound_raw) or not isinstance(bound_raw, (int, float)):
             raise ValueError(f"bound_b must be a finite number > 0, got {bound_raw!r}.")
 
         score_name_val = _require_str_field(payload, "score_name", CONFORMAL_SCORE_NAME)
@@ -456,7 +529,7 @@ DEFAULT_OVISOCR3_X4V_CALIBRATION: ConformalCalibrationDataset = ConformalCalibra
 
 @dataclass(frozen=True)
 class ConformalEscalationDecision:
-    """Per-page Split-CRC escalation decision with RFC 8259 JSON-safe audit fields."""
+    """Per-page conformal escalation decision with RFC 8259 JSON-safe audit fields."""
 
     should_escalate: bool
     reason: str
@@ -472,15 +545,22 @@ class ConformalEscalationDecision:
     min_n_required: int | None
     model: str
     loss_name: str
+    method: str = "split_crc"
+    guarantee_type: str = DEFAULT_CONFORMAL_GUARANTEE_TYPE
+    risk_semantics: str = "expected_unconditional_risk_le_alpha"
+    delta: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "method": "split_crc",
+            "method": str(self.method),
+            "guarantee_type": str(self.guarantee_type),
+            "risk_semantics": str(self.risk_semantics),
             "strict_lt": True,
             "should_escalate": bool(self.should_escalate),
             "reason": str(self.reason),
             "evaluated": bool(self.evaluated),
             "alpha": float(self.alpha),
+            "delta": float(self.delta) if self.delta is not None else None,
             "threshold_kind": str(self.threshold_kind),
             "threshold": float(self.threshold) if self.threshold is not None else None,
             "min_window_margin_cutoff": (
@@ -498,7 +578,7 @@ class ConformalEscalationDecision:
 
 @dataclass(frozen=True)
 class ConformalEscalationRule:
-    """Calibrated Split-CRC escalation rule wrapping `fast_shared.croq.SelectiveRiskCalibration`."""
+    """Calibrated conformal escalation rule wrapping `fast_shared.croq.SelectiveRiskCalibration`."""
 
     calibration: SelectiveRiskCalibration
     model: str
@@ -508,10 +588,53 @@ class ConformalEscalationRule:
     calibration_split: str
     calibration_source: str
     calibration_sha256: str = ""
+    guarantee_type: ConformalGuaranteeType | None = None
+    grid_size: int | None = None
+    candidate_thresholds: tuple[tuple[Literal["pos_inf", "finite"], float | None], ...] | None = None
+    warnings: tuple[dict[str, Any], ...] = ()
+
+    def __post_init__(self) -> None:
+        inferred = _METHOD_TO_GUARANTEE_TYPE.get(str(self.calibration.method))
+        if inferred is None:
+            raise ValueError(
+                f"Unsupported calibration method={self.calibration.method!r} for ConformalEscalationRule."
+            )
+        if self.guarantee_type is None:
+            object.__setattr__(self, "guarantee_type", inferred)
+        else:
+            gt = validate_conformal_guarantee_type(self.guarantee_type)
+            if gt != inferred:
+                raise ValueError(
+                    f"guarantee_type={gt!r} does not match calibration.method={self.calibration.method!r} "
+                    f"(expected {inferred!r})."
+                )
+            object.__setattr__(self, "guarantee_type", gt)
 
     @property
     def alpha(self) -> float:
         return float(self.calibration.alpha)
+
+    @property
+    def delta(self) -> float | None:
+        return float(self.calibration.delta) if self.calibration.delta is not None else None
+
+    @property
+    def risk_semantics(self) -> str:
+        """Exact mathematical risk guarantee semantics from `fast_shared.croq.SelectiveRiskCalibration`."""
+        return str(self.calibration.guarantee_type)
+
+    @property
+    def pac_valid(self) -> bool:
+        """True iff this rule provides a finite-sample `(1 - delta)`-PAC conditional selective risk guarantee."""
+        return self.guarantee_type in ("pac_conditional_rcps", "pac_conditional_dkw")
+
+    @property
+    def empirical_conditional_risk(self) -> float | None:
+        """Empirical conditional risk `P_hat(bad page | auto-accepted)` on the calibration split (or `None` if 0 accepted)."""
+        if self.calibration.cal_empirical_selective_risk is None:
+            return None
+        val = float(self.calibration.cal_empirical_selective_risk)
+        return 0.0 if val == 0.0 else val
 
     @property
     def bound_b(self) -> float:
@@ -527,7 +650,7 @@ class ConformalEscalationRule:
 
     @property
     def threshold(self) -> float | None:
-        """Exact Split-CRC threshold `hat_lam` in `S = -min_window_margin` space (or `None` for +-inf)."""
+        """Exact threshold `hat_lam` in `S = -min_window_margin` space (or `None` for +-inf)."""
         if self.calibration.threshold is None:
             return None
         val = float(self.calibration.threshold)
@@ -543,12 +666,12 @@ class ConformalEscalationRule:
 
     @property
     def escalate_all(self) -> bool:
-        """True iff Split-CRC abstains on every page (`threshold_kind == 'neg_inf'`, fail-closed escalate all)."""
+        """True iff the calibrated rule abstains on every page (`threshold_kind == 'neg_inf'`, fail-closed escalate all)."""
         return bool(self.calibration.abstained)
 
     @property
     def escalate_none(self) -> bool:
-        """True iff Split-CRC accepts every finite score (`threshold_kind == 'pos_inf'`)."""
+        """True iff the calibrated rule accepts every finite score (`threshold_kind == 'pos_inf'`)."""
         return self.calibration.threshold_kind == "pos_inf"
 
     @property
@@ -564,7 +687,7 @@ class ConformalEscalationRule:
         """Numeric `min_window_margin` cutoff (`+inf` escalate all, `-inf` escalate none, or exact `-hat_lam`).
 
         Escalation triggers iff `min_window_margin <= min_window_margin_cutoff` (equivalently
-        `-min_window_margin >= hat_lam`, the exact complement of strict `<` Split-CRC acceptance).
+        `-min_window_margin >= hat_lam`, the exact complement of strict `<` acceptance).
         """
         if self.calibration.threshold_kind == "neg_inf":
             return float("inf")
@@ -575,13 +698,15 @@ class ConformalEscalationRule:
         return 0.0 if val == 0.0 else val
 
     def should_escalate_margin(self, min_window_margin: float | None) -> bool:
-        """Exact Split-CRC decision on `min_window_margin` (fail-closed on `None`, `NaN`, or `neg_inf`).
+        """Exact escalation decision on `min_window_margin` (fail-closed on `None`, `NaN`, or `neg_inf`).
 
         Preserves exact IEEE-754 tie semantics:
           - Accept iff `-min_window_margin < hat_lam` (strict `<`).
           - Escalate iff `-min_window_margin >= hat_lam` (so exact ties `mwm == -hat_lam` escalate).
+          - In PAC conditional modes (`pac_valid=True`), ALL non-finite margins (`NaN`, `+inf`, `-inf`)
+            fail closed (`True`) so malformed signals can never fail open.
         """
-        if isinstance(min_window_margin, bool):
+        if _is_bool_like(min_window_margin):
             raise ValueError(f"min_window_margin cannot be bool, got {min_window_margin!r}.")
         if self.escalate_all:
             return True
@@ -589,6 +714,8 @@ class ConformalEscalationRule:
             return True
         mf = float(min_window_margin)
         if math.isnan(mf):
+            return True
+        if self.pac_valid and not math.isfinite(mf):
             return True
         return not self.calibration.accepts(-mf)
 
@@ -623,6 +750,10 @@ class ConformalEscalationRule:
             min_n_required=self.min_n_required,
             model=self.model,
             loss_name=self.loss_name,
+            method=str(self.calibration.method),
+            guarantee_type=str(self.guarantee_type),
+            risk_semantics=self.risk_semantics,
+            delta=self.delta,
         )
 
     def evaluate_result(
@@ -632,7 +763,7 @@ class ConformalEscalationRule:
         escalate_on_truncation: bool = True,
         require_ovis_backend: bool = True,
     ) -> ConformalEscalationDecision:
-        """Evaluate an `OCRResult` using exact Split-CRC (`+B/(n+1)`, strict `<`) semantics.
+        """Evaluate an `OCRResult` using exact conformal (`strict <`) semantics.
 
         Ovis results lacking page-level `logprob_confidence` (e.g., `region_routing` or
         `hybrid_native` spliced pages) fail closed (escalate) by design to preserve risk control.
@@ -648,7 +779,7 @@ class ConformalEscalationRule:
         conf = meta.get("logprob_confidence") if isinstance(meta, Mapping) else None
         raw_mwm = conf.get("min_window_margin") if isinstance(conf, Mapping) else None
         parsed_mwm: float | None = None
-        if raw_mwm is not None and not isinstance(raw_mwm, bool):
+        if raw_mwm is not None and not _is_bool_like(raw_mwm):
             try:
                 cand_mwm = float(raw_mwm)
                 if math.isfinite(cand_mwm):
@@ -656,13 +787,22 @@ class ConformalEscalationRule:
             except (TypeError, ValueError):
                 parsed_mwm = None
 
+        method_tag = f"conformal_{self.calibration.method}"
         if self.escalate_all:
-            return self._make_decision(
-                should_escalate=True,
-                reason=(
+            if self.calibration.method == "split_crc":
+                esc_all_reason = (
                     f"conformal_split_crc_escalate_all("
                     f"alpha={self.alpha:g},n_cal={self.n_cal},feasible={self.feasible})"
-                ),
+                )
+            else:
+                esc_all_reason = (
+                    f"{method_tag}_escalate_all("
+                    f"alpha={self.alpha:g},delta={self.delta:g},n_cal={self.n_cal},"
+                    f"min_n_required={self.min_n_required},feasible={self.feasible})"
+                )
+            return self._make_decision(
+                should_escalate=True,
+                reason=esc_all_reason,
                 evaluated=True,
                 min_window_margin=parsed_mwm,
             )
@@ -685,7 +825,7 @@ class ConformalEscalationRule:
 
         if "n_tokens" in conf:
             raw_nt = conf.get("n_tokens")
-            if isinstance(raw_nt, bool):
+            if _is_bool_like(raw_nt):
                 return self._make_decision(
                     should_escalate=True,
                     reason="conformal_invalid_n_tokens",
@@ -702,13 +842,34 @@ class ConformalEscalationRule:
                     evaluated=True,
                 )
             if nt_val <= 0:
+                if self.pac_valid and raw_mwm is not None:
+                    if _is_bool_like(raw_mwm):
+                        return self._make_decision(
+                            should_escalate=True,
+                            reason="conformal_invalid_min_window_margin",
+                            evaluated=True,
+                        )
+                    try:
+                        mwm_nt0 = float(raw_mwm)
+                    except (TypeError, ValueError):
+                        return self._make_decision(
+                            should_escalate=True,
+                            reason="conformal_invalid_min_window_margin",
+                            evaluated=True,
+                        )
+                    if not math.isfinite(mwm_nt0):
+                        return self._make_decision(
+                            should_escalate=True,
+                            reason="conformal_non_finite_min_window_margin",
+                            evaluated=True,
+                        )
                 return self._make_decision(
                     should_escalate=False,
                     reason="empty_confidence_metadata",
                     evaluated=True,
                 )
 
-        if raw_mwm is None or isinstance(raw_mwm, bool):
+        if raw_mwm is None or _is_bool_like(raw_mwm):
             return self._make_decision(
                 should_escalate=True,
                 reason="conformal_missing_min_window_margin",
@@ -731,16 +892,25 @@ class ConformalEscalationRule:
                 evaluated=True,
             )
 
+        if self.pac_valid and not math.isfinite(mwm_f):
+            return self._make_decision(
+                should_escalate=True,
+                reason="conformal_non_finite_min_window_margin",
+                evaluated=True,
+            )
+
         escalate = not self.calibration.accepts(-mwm_f)
         if escalate:
             cutoff = self.finite_min_window_margin_cutoff
+            params = (
+                f"alpha={self.alpha:g}"
+                if self.calibration.method == "split_crc"
+                else f"alpha={self.alpha:g},delta={self.delta:g}"
+            )
             if cutoff is not None and math.isfinite(mwm_f):
-                reason = (
-                    f"conformal_split_crc(alpha={self.alpha:g}):"
-                    f"min_window_margin={mwm_f:.6f}<={cutoff:.6f}"
-                )
+                reason = f"{method_tag}({params}):min_window_margin={mwm_f:.6f}<={cutoff:.6f}"
             else:
-                reason = f"conformal_split_crc(alpha={self.alpha:g}):non_finite_margin"
+                reason = f"{method_tag}({params}):non_finite_margin"
             return self._make_decision(
                 should_escalate=True,
                 reason=reason,
@@ -748,19 +918,32 @@ class ConformalEscalationRule:
                 min_window_margin=parsed_mwm,
             )
 
+        acc_params = (
+            f"alpha={self.alpha:g}"
+            if self.calibration.method == "split_crc"
+            else f"alpha={self.alpha:g},delta={self.delta:g}"
+        )
         return self._make_decision(
             should_escalate=False,
-            reason=f"conformal_split_crc_accepted(alpha={self.alpha:g})",
+            reason=f"{method_tag}_accepted({acc_params})",
             evaluated=True,
             min_window_margin=parsed_mwm,
         )
 
     def summary_dict(self) -> dict[str, Any]:
         """Return strict RFC 8259 JSON-serializable audit summary of this calibrated rule."""
+        emp_cond = self.empirical_conditional_risk
+        risk_bnd = (
+            (0.0 if float(self.calibration.cal_risk_bound) == 0.0 else float(self.calibration.cal_risk_bound))
+            if self.calibration.cal_risk_bound is not None
+            else None
+        )
         return {
             "schema_version": CONFORMAL_CALIBRATION_SCHEMA_VERSION,
             "method": self.calibration.method,
-            "guarantee_type": self.calibration.guarantee_type,
+            "guarantee_type": str(self.guarantee_type),
+            "risk_semantics": self.risk_semantics,
+            "pac_valid": self.pac_valid,
             "strict_lt": True,
             "model": self.model,
             "score_name": self.score_name,
@@ -770,6 +953,8 @@ class ConformalEscalationRule:
             "calibration_source": self.calibration_source,
             "calibration_sha256": self.calibration_sha256,
             "alpha": self.alpha,
+            "delta": self.delta,
+            "grid_size": int(self.grid_size) if self.grid_size is not None else None,
             "bound_b": self.bound_b,
             "n_cal": self.n_cal,
             "feasible": self.feasible,
@@ -781,17 +966,130 @@ class ConformalEscalationRule:
             "escalate_none": self.escalate_none,
             "cal_n_accepted": int(self.calibration.cal_n_accepted),
             "cal_coverage": float(self.calibration.cal_coverage),
-            "cal_empirical_selective_risk": (
-                float(self.calibration.cal_empirical_selective_risk)
-                if self.calibration.cal_empirical_selective_risk is not None
-                else None
-            ),
-            "cal_risk_bound": (
-                float(self.calibration.cal_risk_bound)
-                if self.calibration.cal_risk_bound is not None
-                else None
-            ),
+            "cal_empirical_selective_risk": emp_cond,
+            "empirical_conditional_risk": emp_cond,
+            "cal_risk_bound": risk_bnd,
+            "warnings": [dict(w) for w in self.warnings],
         }
+
+
+def build_conformal_rcps_candidate_thresholds(
+    cal_scores: Sequence[float],
+    *,
+    grid_size: int = DEFAULT_CONFORMAL_GRID_SIZE,
+) -> tuple[tuple[Literal["pos_inf", "finite"], float | None], ...]:
+    """Build a deterministic order-statistic `G`-grid in `S = -min_window_margin` space (zero label peeking).
+
+    Selects `("pos_inf", None)` plus up to `grid_size - 1` deterministic rank order statistics
+    `S_{(r_j)}` at indices `(j * n) // grid_size` depending strictly on `(n, grid_size)` — never on
+    calibration losses or `(alpha, delta)`. Under strict `<` acceptance, each `S_{(r_j)}` is excluded
+    from `{i : S_i < S_{(r_j)}}`, so conditioned on `(S_{(r_j)}, |{i : S_i < S_{(r_j)}}| = k)`,
+    accepted losses are exact i.i.d. draws from `P(L | S < S_{(r_j)})`.
+    """
+    g = validate_conformal_grid_size(grid_size)
+    scores = _coerce_finite_float_tuple(cal_scores, name="cal_scores")
+    n = len(scores)
+    sorted_s = sorted(scores)
+    out: list[tuple[Literal["pos_inf", "finite"], float | None]] = [("pos_inf", None)]
+    if g > 1 and n > 1:
+        rank_idxs = sorted(
+            {(j * n) // g for j in range(1, g) if 1 <= (j * n) // g < n},
+            reverse=True,
+        )
+        for idx in rank_idxs:
+            val = float(sorted_s[idx])
+            out.append(("finite", 0.0 if val == 0.0 else val))
+    return tuple(out)
+
+
+def _exact_min_n_pac_rcps_from_log_inv_dp(alpha: float, bound_b: float, log_inv_dp: float) -> int:
+    if alpha >= bound_b:
+        return 1
+    p0 = alpha / bound_b
+    use_exact = (not math.isfinite(p0)) or p0 < 1e-15
+    ratio = math.inf
+    if not use_exact:
+        denom = -math.log1p(-p0)
+        ratio = log_inv_dp / denom if denom > 0.0 else math.inf
+        use_exact = (not math.isfinite(ratio)) or ratio >= float(1 << 53)
+    if use_exact:
+        frac = Fraction(str(log_inv_dp)) * Fraction(str(bound_b)) / Fraction(str(alpha))
+        q, rem = divmod(frac.numerator, frac.denominator)
+        return max(1, int(q + (1 if rem else 0)))
+    return max(1, int(math.ceil(ratio)))
+
+
+def _build_conformal_warnings(
+    cal: SelectiveRiskCalibration,
+    *,
+    guarantee_type: ConformalGuaranteeType,
+) -> tuple[dict[str, Any], ...]:
+    items: list[dict[str, Any]] = []
+    if not cal.feasible:
+        delta_part = f", delta={cal.delta:g}" if cal.delta is not None else ""
+        items.append(
+            {
+                "code": "insufficient_calibration_samples",
+                "severity": "warning",
+                "guarantee_type": str(guarantee_type),
+                "n_cal": int(cal.n_cal),
+                "min_n_required": int(cal.min_n_required) if cal.min_n_required is not None else None,
+                "alpha": float(cal.alpha),
+                "delta": float(cal.delta) if cal.delta is not None else None,
+                "message": (
+                    f"{guarantee_type} requires at least min_n_required={cal.min_n_required} calibration pages "
+                    f"for alpha={cal.alpha:g}{delta_part}, but only n_cal={cal.n_cal} were provided; "
+                    f"failing closed (escalating all pages)."
+                ),
+            }
+        )
+    elif guarantee_type in ("pac_conditional_rcps", "pac_conditional_dkw") and cal.abstained:
+        conf_pct = 1.0 - float(cal.delta) if cal.delta is not None else 0.0
+        items.append(
+            {
+                "code": "pac_no_certified_threshold",
+                "severity": "warning",
+                "guarantee_type": str(guarantee_type),
+                "n_cal": int(cal.n_cal),
+                "min_n_required": int(cal.min_n_required) if cal.min_n_required is not None else None,
+                "alpha": float(cal.alpha),
+                "delta": float(cal.delta) if cal.delta is not None else None,
+                "message": (
+                    f"{guarantee_type} found no candidate threshold certifying P(bad | accepted) <= {cal.alpha:g} "
+                    f"with probability >= {conf_pct:g} on n_cal={cal.n_cal} pages "
+                    f"(zero-error floor min_n_required={cal.min_n_required}); "
+                    f"failing closed (escalating all pages)."
+                ),
+            }
+        )
+
+    emp_cond = cal.cal_empirical_selective_risk
+    if (
+        guarantee_type == "marginal_split_crc"
+        and emp_cond is not None
+        and float(emp_cond) > float(cal.alpha) + 1e-12
+    ):
+        emp_f = float(emp_cond)
+        items.append(
+            {
+                "code": "marginal_conditional_risk_exceeds_alpha",
+                "severity": "warning",
+                "guarantee_type": str(guarantee_type),
+                "alpha": float(cal.alpha),
+                "empirical_conditional_risk": emp_f,
+                "excess_risk": float(emp_f - float(cal.alpha)),
+                "n_cal": int(cal.n_cal),
+                "cal_n_accepted": int(cal.cal_n_accepted),
+                "message": (
+                    f"marginal_split_crc bounds unconditional risk E[L * 1[accepted]] <= {cal.alpha:g}, "
+                    f"NOT conditional risk P(bad | accepted): calibration empirical conditional error is "
+                    f"{emp_f:.4f} > {cal.alpha:g} ({int(cal.cal_n_accepted)}/{int(cal.n_cal)} accepted). "
+                    f"Use guarantee_type='pac_conditional_rcps' or 'pac_conditional_dkw' with sufficient "
+                    f"calibration samples for a finite-sample conditional selective risk guarantee."
+                ),
+            }
+        )
+    return tuple(items)
 
 
 def load_conformal_calibration(
@@ -809,16 +1107,34 @@ def calibrate_conformal_escalation(
     *,
     calibration: ConformalCalibrationDataset | None = None,
     calibration_path: str | Path | None = None,
+    guarantee_type: ConformalGuaranteeType = DEFAULT_CONFORMAL_GUARANTEE_TYPE,
+    delta: float = DEFAULT_CONFORMAL_DELTA,
+    grid_size: int = DEFAULT_CONFORMAL_GRID_SIZE,
+    candidate_margins: Sequence[float] | None = None,
+    warn: bool = True,
     _calibration_source: str | None = None,
 ) -> ConformalEscalationRule:
-    """Calibrate an exact Split-CRC rule for `OvisOCR3` `min_window_margin` escalation.
+    """Calibrate an exact conformal escalation rule for `OvisOCR3` `min_window_margin`.
 
-    Uses `fast_shared.croq.calibrate_split_crc` with `+B/(n+1)` and strict `<` acceptance on
-    `S = -min_window_margin` for any `target_unescalated_risk` strictly in `(0, 1)`.
+    Supports three finite-sample modes on `S = -min_window_margin` for `target_unescalated_risk` in `(0, 1)`:
+      - `marginal_split_crc` (default): `fast_shared.croq.calibrate_split_crc` (`+B/(n+1)`, strict `<`).
+      - `pac_conditional_rcps`: `fast_shared.croq.calibrate_scrc_pac` over a fixed pre-specified
+        (`candidate_margins`) or deterministic order-statistic `grid_size`-grid with exact
+        Clopper-Pearson (binary) / Hoeffding-KL (bounded) UCB at Bonferroni level `delta / G`.
+      - `pac_conditional_dkw`: `fast_shared.croq.calibrate_scrc_pac_dkw` zero-Fit-split simultaneous
+        Massart-DKW ratio UCB across all thresholds at level `delta`.
     """
     if calibration is not None and calibration_path is not None:
         raise ValueError("Pass at most one of 'calibration' or 'calibration_path', not both.")
     alpha = validate_target_unescalated_risk(target_unescalated_risk)
+    gt = validate_conformal_guarantee_type(guarantee_type)
+    d_val = validate_conformal_delta(delta)
+    g_val = validate_conformal_grid_size(grid_size)
+    if candidate_margins is not None and gt != "pac_conditional_rcps":
+        raise ValueError(
+            f"candidate_margins is only valid when guarantee_type='pac_conditional_rcps', got {gt!r}."
+        )
+
     if calibration is not None:
         ds = calibration
         source = _calibration_source or (
@@ -829,14 +1145,162 @@ def calibrate_conformal_escalation(
     else:
         ds, source = load_conformal_calibration(calibration_path)
 
-    from fast_shared.croq import calibrate_split_crc
-
-    cal = calibrate_split_crc(
-        ds.cal_scores,
-        ds.losses,
-        alpha=alpha,
-        bound_b=ds.bound_b,
+    from fast_shared.croq import (
+        SelectiveRiskCalibration,
+        calibrate_scrc_pac,
+        calibrate_scrc_pac_dkw,
+        calibrate_split_crc,
     )
+
+    eff_grid_size: int | None = None
+    eff_cands: tuple[tuple[Literal["pos_inf", "finite"], float | None], ...] | None = None
+
+    if gt == "marginal_split_crc":
+        cal = calibrate_split_crc(
+            ds.cal_scores,
+            ds.losses,
+            alpha=alpha,
+            bound_b=ds.bound_b,
+        )
+    elif gt == "pac_conditional_dkw":
+        cal = calibrate_scrc_pac_dkw(
+            ds.cal_scores,
+            ds.losses,
+            alpha=alpha,
+            delta=d_val,
+            bound_b=ds.bound_b,
+        )
+    else:
+        # `pac_conditional_rcps`
+        if candidate_margins is not None:
+            margins_clean = _coerce_finite_float_tuple(candidate_margins, name="candidate_margins")
+            uniq_scores = sorted({0.0 if m == 0.0 else -m for m in margins_clean}, reverse=True)
+            dedup_cands: tuple[tuple[Literal["pos_inf", "finite"], float | None], ...] = tuple(
+                ("finite", s) for s in uniq_scores
+            )
+            k_bonf = len(dedup_cands)
+        else:
+            raw_cands = build_conformal_rcps_candidate_thresholds(ds.cal_scores, grid_size=g_val)
+            uniq_finite = sorted(
+                {v for knd, v in raw_cands if knd == "finite" and v is not None},
+                reverse=True,
+            )
+            dedup_cands = (("pos_inf", None),) + tuple(("finite", v) for v in uniq_finite)
+            # Always keep fixed pre-specified Bonferroni divisor `g_val` (zero tie-induced peeking
+            # and consistent `min_n_required` even when `n_cal < grid_size` or ties collapse ranks).
+            k_bonf = g_val
+
+        k_unique = len(dedup_cands)
+        eff_grid_size = k_bonf
+        eff_cands = dedup_cands
+        target_dp = d_val / float(k_bonf)
+
+        if target_dp <= 0.0:
+            # Subnormal delta underflow under Bonferroni division: fail closed with exact min_n_required.
+            log_inv_dp = -math.log(d_val) + math.log(float(k_bonf))
+            min_n_sub = _exact_min_n_pac_rcps_from_log_inv_dp(alpha, ds.bound_b, log_inv_dp)
+            tol = 1e-12 * ds.bound_b
+            uniq_l = set(ds.losses)
+            is_bin = len(uniq_l) <= 2 and all((lv <= tol) or (abs(lv - ds.bound_b) <= tol) for lv in uniq_l)
+            cal = SelectiveRiskCalibration(
+                method="scrc_pac_rcps",
+                guarantee_type="pac_conditional_selective_risk_le_alpha_with_prob_ge_1_minus_delta",
+                threshold_kind="neg_inf",
+                threshold=None,
+                feasible=False,
+                min_n_required=min_n_sub,
+                coverage_gate_passed=False,
+                alpha=alpha,
+                delta=d_val,
+                xi=0.0,
+                bound_b=ds.bound_b,
+                n_cal=ds.n_cal,
+                cal_n_accepted=0,
+                cal_coverage=0.0,
+                cal_empirical_selective_risk=None,
+                cal_risk_bound=None,
+                ucb_bound="clopper_pearson" if is_bin else "hoeffding_kl",
+                details={
+                    "n_grid": k_unique,
+                    "n_grid_requested": k_bonf,
+                    "delta_per_grid": 0.0,
+                    "is_binary": is_bin,
+                    "min_accepted_required": min_n_sub,
+                    "subnormal_delta_underflow": True,
+                },
+            )
+        elif k_unique == k_bonf:
+            cal = calibrate_scrc_pac(
+                ds.cal_scores,
+                ds.losses,
+                candidate_thresholds=dedup_cands,
+                alpha=alpha,
+                delta=d_val,
+                bound_b=ds.bound_b,
+            )
+        else:
+            delta_adj = d_val * (float(k_unique) / float(k_bonf))
+            while delta_adj > 0.0 and (delta_adj / float(k_unique)) > target_dp:
+                delta_adj = math.nextafter(delta_adj, 0.0)
+            if delta_adj <= 0.0 or (delta_adj / float(k_unique)) <= 0.0:
+                log_inv_dp = -math.log(d_val) + math.log(float(k_bonf))
+                min_n_sub = _exact_min_n_pac_rcps_from_log_inv_dp(alpha, ds.bound_b, log_inv_dp)
+                tol = 1e-12 * ds.bound_b
+                uniq_l = set(ds.losses)
+                is_bin = len(uniq_l) <= 2 and all((lv <= tol) or (abs(lv - ds.bound_b) <= tol) for lv in uniq_l)
+                cal = SelectiveRiskCalibration(
+                    method="scrc_pac_rcps",
+                    guarantee_type="pac_conditional_selective_risk_le_alpha_with_prob_ge_1_minus_delta",
+                    threshold_kind="neg_inf",
+                    threshold=None,
+                    feasible=False,
+                    min_n_required=min_n_sub,
+                    coverage_gate_passed=False,
+                    alpha=alpha,
+                    delta=d_val,
+                    xi=0.0,
+                    bound_b=ds.bound_b,
+                    n_cal=ds.n_cal,
+                    cal_n_accepted=0,
+                    cal_coverage=0.0,
+                    cal_empirical_selective_risk=None,
+                    cal_risk_bound=None,
+                    ucb_bound="clopper_pearson" if is_bin else "hoeffding_kl",
+                    details={
+                        "n_grid": k_unique,
+                        "n_grid_requested": k_bonf,
+                        "delta_per_grid": 0.0,
+                        "is_binary": is_bin,
+                        "min_accepted_required": min_n_sub,
+                        "subnormal_delta_underflow": True,
+                    },
+                )
+            else:
+                cal_raw = calibrate_scrc_pac(
+                    ds.cal_scores,
+                    ds.losses,
+                    candidate_thresholds=dedup_cands,
+                    alpha=alpha,
+                    delta=delta_adj,
+                    bound_b=ds.bound_b,
+                )
+                cal = replace(
+                    cal_raw,
+                    delta=d_val,
+                    details={
+                        **cal_raw.details,
+                        "n_grid_requested": k_bonf,
+                        "n_grid_unique": k_unique,
+                        "tie_adjusted_bonferroni": True,
+                    },
+                )
+
+    rule_warnings = _build_conformal_warnings(cal, guarantee_type=gt)
+    if warn and rule_warnings:
+        for w in rule_warnings:
+            _logger.warning("%s: %s", w["code"], w["message"])
+            warnings.warn(str(w["message"]), UserWarning, stacklevel=2)
+
     cal_sha256 = hashlib.sha256(ds.to_json(indent=None).encode("utf-8")).hexdigest()
     return ConformalEscalationRule(
         calibration=cal,
@@ -847,6 +1311,10 @@ def calibrate_conformal_escalation(
         calibration_split=ds.calibration_split,
         calibration_source=source,
         calibration_sha256=cal_sha256,
+        guarantee_type=gt,
+        grid_size=eff_grid_size,
+        candidate_thresholds=eff_cands,
+        warnings=rule_warnings,
     )
 
 
@@ -855,14 +1323,24 @@ def build_conformal_threshold_table(
     *,
     calibration: ConformalCalibrationDataset | None = None,
     calibration_path: str | Path | None = None,
+    guarantee_type: ConformalGuaranteeType = DEFAULT_CONFORMAL_GUARANTEE_TYPE,
+    delta: float = DEFAULT_CONFORMAL_DELTA,
+    grid_size: int = DEFAULT_CONFORMAL_GRID_SIZE,
+    candidate_margins: Sequence[float] | None = None,
+    warn: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """Build a JSON-serializable Split-CRC threshold table across target risk levels `alphas`."""
+    """Build a JSON-serializable conformal threshold table across target risk levels `alphas`."""
     out: dict[str, dict[str, Any]] = {}
     for alpha in alphas:
         rule = calibrate_conformal_escalation(
             alpha,
             calibration=calibration,
             calibration_path=calibration_path,
+            guarantee_type=guarantee_type,
+            delta=delta,
+            grid_size=grid_size,
+            candidate_margins=candidate_margins,
+            warn=warn,
         )
         out[str(rule.alpha)] = rule.summary_dict()
     return out
@@ -874,14 +1352,23 @@ __all__ = [
     "ConformalCalibrationDataset",
     "ConformalEscalationDecision",
     "ConformalEscalationRule",
+    "ConformalGuaranteeType",
     "DEFAULT_CONFORMAL_CALIBRATION_SOURCE",
+    "DEFAULT_CONFORMAL_DELTA",
+    "DEFAULT_CONFORMAL_GRID_SIZE",
+    "DEFAULT_CONFORMAL_GUARANTEE_TYPE",
     "DEFAULT_CONFORMAL_LOSS_NAME",
     "DEFAULT_CONFORMAL_MODEL",
     "DEFAULT_CONFORMAL_REFERENCE_ALPHAS",
     "DEFAULT_CONFORMAL_WINDOW_SIZE",
     "DEFAULT_OVISOCR3_X4V_CALIBRATION",
+    "VALID_CONFORMAL_GUARANTEE_TYPES",
+    "build_conformal_rcps_candidate_thresholds",
     "build_conformal_threshold_table",
     "calibrate_conformal_escalation",
     "load_conformal_calibration",
+    "validate_conformal_delta",
+    "validate_conformal_grid_size",
+    "validate_conformal_guarantee_type",
     "validate_target_unescalated_risk",
 ]
