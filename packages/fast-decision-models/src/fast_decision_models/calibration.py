@@ -13,6 +13,29 @@ from ._common import compare_runtime_setup, margin_for_cutoff
 
 if TYPE_CHECKING:
     import numpy as np
+    from fast_shared.conformal_ltt import (
+        CascadeCalibrationResult,
+        CascadeRouteDecision,
+        CrossoverLawDiagnostics,
+        ExactBinomialPValueTable,
+        ParetoLttFstResult,
+        _ExactBinomialPValueTable,
+        calibrate_cascade_fwer,
+        clopper_pearson_upper,
+        compute_cascade_crossover_law,
+        evaluate_cascade_grid,
+        evaluate_cascade_single,
+        exact_binom_cdf,
+        extract_pareto_frontier,
+        mtp_bonferroni,
+        mtp_cyclic_fallback,
+        mtp_fixed_sequence,
+        mtp_weighted_holm,
+        pareto_ltt_fst,
+        select_cascade_calibration_route,
+        validate_disjoint_splits,
+        verify_binomial_table_parity,
+    )
 
 
 def _np() -> Any:
@@ -1335,6 +1358,9 @@ class DecisionCascadeScorer:
         tertiary_stage2_profile: CalibrationProfile | None = None,
         confidence_threshold: float = 0.50,
         tertiary_threshold: float = 0.50,
+        stage3_abstain_threshold: float | None = None,
+        binary_uncertainty_margin: float | None = None,
+        binary_tertiary_margin: float | None = None,
         kev_batch_docs: int = 8,
         tertiary_batch_docs: int = 4,
     ) -> None:
@@ -1356,9 +1382,104 @@ class DecisionCascadeScorer:
         self.tertiary_stage2_profile = tertiary_stage2_profile
         self.confidence_threshold = float(confidence_threshold)
         self.tertiary_threshold = float(tertiary_threshold)
+        self.stage3_abstain_threshold = self._validate_optional_threshold(
+            stage3_abstain_threshold, name="stage3_abstain_threshold"
+        )
+        self.binary_uncertainty_margin = self._validate_optional_threshold(
+            binary_uncertainty_margin, name="binary_uncertainty_margin"
+        )
+        self.binary_tertiary_margin = self._validate_optional_threshold(
+            binary_tertiary_margin, name="binary_tertiary_margin"
+        )
         self.kev_batch_docs = max(1, int(kev_batch_docs))
         self.tertiary_batch_docs = max(1, int(tertiary_batch_docs))
         self._closed = False
+
+    @staticmethod
+    def _validate_optional_threshold(val: float | None, *, name: str) -> float | None:
+        if val is None:
+            return None
+        t = type(val)
+        if isinstance(val, bool) or (t.__module__ == "numpy" and t.__name__ in ("bool", "bool_")):
+            raise ValueError(f"{name} cannot be bool, got {val!r}.")
+        fv = float(val)
+        if math.isnan(fv):
+            raise ValueError(f"{name} cannot be NaN.")
+        return fv
+
+    def apply_cascade_calibration(
+        self,
+        result: CascadeCalibrationResult,
+        *,
+        mode: str = "multiclass",
+        strict: bool = False,
+    ) -> None:
+        """Apply FWER-certified thresholds from `calibrate_cascade_fwer` with strict fail-closed abstention."""
+        if mode not in ("multiclass", "binary"):
+            raise ValueError(f"Unsupported mode={mode!r}; expected 'multiclass' or 'binary'.")
+        if not bool(getattr(result, "certified", False)):
+            if strict:
+                raise RuntimeError(
+                    "Cascade calibration failed to certify any threshold tuple; "
+                    "refusing to deploy uncertified thresholds."
+                )
+            # Fail-closed: escalate and abstain 100% of items across both multiclass and binary paths.
+            self.confidence_threshold = math.inf
+            self.tertiary_threshold = math.inf
+            self.binary_uncertainty_margin = math.inf
+            self.binary_tertiary_margin = math.inf
+            self.stage3_abstain_threshold = math.inf
+            return
+
+        thresholds = getattr(result, "thresholds", None)
+        if thresholds is None or len(thresholds) != 3:
+            raise ValueError("Certified CascadeCalibrationResult must carry a 3-tuple of thresholds.")
+        tau1 = self._validate_optional_threshold(thresholds[0], name="thresholds[0]")
+        tau2 = self._validate_optional_threshold(thresholds[1], name="thresholds[1]")
+        tau3 = self._validate_optional_threshold(thresholds[2], name="thresholds[2]")
+        assert tau1 is not None and tau2 is not None and tau3 is not None
+
+        has_esc = self._escalation is not None or self._escalation_factory is not None
+        has_tert = self._tertiary is not None or self._tertiary_factory is not None
+        tau2_is_pos_inf = math.isinf(tau2) and tau2 > 0.0
+        tau3_is_pos_inf = math.isinf(tau3) and tau3 > 0.0
+
+        if has_esc and has_tert:
+            # 3-tier topology (`primary -> escalation -> tertiary -> abstain`)
+            eff_primary, eff_secondary, eff_abstain = tau1, tau2, tau3
+        elif has_esc and not has_tert:
+            # 2-tier topology (`primary -> escalation -> abstain`): requires canonical `tau3 == +inf`
+            if not tau3_is_pos_inf:
+                raise ValueError(
+                    "Cannot apply 3-stage thresholds with active tau3 to a 2-tier DecisionCascadeScorer "
+                    "without a tertiary backend (use canonical 2-stage grid_t3=[math.inf])."
+                )
+            eff_primary, eff_secondary, eff_abstain = tau1, tau2, tau2
+        elif (not has_esc) and has_tert:
+            # 2-tier topology (`primary -> tertiary -> abstain`): primary escalates via `tertiary_threshold` / `binary_tertiary_margin`
+            if not tau3_is_pos_inf:
+                raise ValueError(
+                    "Cannot apply 3-stage thresholds with active tau3 to a 2-tier (primary -> tertiary) "
+                    "DecisionCascadeScorer (use canonical 2-stage grid_t3=[math.inf])."
+                )
+            eff_primary, eff_secondary, eff_abstain = tau1, tau1, tau2
+        else:
+            # 1-tier topology (`primary -> abstain`): requires canonical `tau2 == tau3 == +inf`
+            if not (tau2_is_pos_inf and tau3_is_pos_inf):
+                raise ValueError(
+                    "Cannot apply multi-stage thresholds with active tau2/tau3 to a 1-tier "
+                    "DecisionCascadeScorer (use canonical 1-stage grid_t2=[math.inf], grid_t3=[math.inf])."
+                )
+            eff_primary, eff_secondary, eff_abstain = tau1, math.inf, tau1
+
+        if mode == "multiclass":
+            self.confidence_threshold = eff_primary
+            self.tertiary_threshold = eff_secondary
+            self.stage3_abstain_threshold = eff_abstain
+        else:
+            self.binary_uncertainty_margin = eff_primary
+            self.binary_tertiary_margin = eff_secondary
+            self.stage3_abstain_threshold = eff_abstain
 
     def _get_escalation(self) -> Any | None:
         if self._escalation is None and self._escalation_factory is not None:
@@ -1492,21 +1613,37 @@ class DecisionCascadeScorer:
         states: Sequence[Any],
         qdef: Mapping[str, Any],
         *,
-        uncertainty_margin: float = 0.0,
-        tertiary_margin: float = 0.0,
+        uncertainty_margin: float | None = None,
+        tertiary_margin: float | None = None,
         on_truncate: str = "ignore",
     ) -> dict[str, Any]:
         """Score binary (`noul`) tasks across primary -> escalation -> optional tertiary with per-tier Platt parity."""
         n_items = len(states)
-        margin_esc = max(0.0, float(uncertainty_margin))
-        margin_tert = max(0.0, float(tertiary_margin))
+        raw_margin_esc = (
+            uncertainty_margin
+            if uncertainty_margin is not None
+            else (self.binary_uncertainty_margin if self.binary_uncertainty_margin is not None else 0.0)
+        )
+        raw_margin_tert = (
+            tertiary_margin
+            if tertiary_margin is not None
+            else (self.binary_tertiary_margin if self.binary_tertiary_margin is not None else 0.0)
+        )
+        validated_esc = self._validate_optional_threshold(raw_margin_esc, name="uncertainty_margin")
+        validated_tert = self._validate_optional_threshold(raw_margin_tert, name="tertiary_margin")
+        assert validated_esc is not None and validated_tert is not None
+        margin_esc = max(0.0, validated_esc)
+        margin_tert = max(0.0, validated_tert)
         if n_items == 0:
-            return {
+            out_empty: dict[str, Any] = {
                 "probs": [],
                 "escalated_indices": [],
                 "tertiary_escalated_indices": [],
                 "tier_counts": {"primary": 0, "escalation": 0, "tertiary": 0},
             }
+            if self.stage3_abstain_threshold is not None:
+                out_empty["abstained_indices"] = []
+            return out_empty
 
         np = _np()
         encoded = [self.primary.encode_item(st, qdef, on_truncate=on_truncate) for st in states]
@@ -1523,9 +1660,17 @@ class DecisionCascadeScorer:
         esc_idx: list[int] = []
         tert_idx: list[int] = []
         if has_esc and margin_esc > 0.0:
-            esc_idx = [i for i in range(n_items) if abs(final_probs[i] - 0.5) < margin_esc]
+            esc_idx = [
+                i
+                for i in range(n_items)
+                if (not math.isfinite(final_probs[i])) or abs(final_probs[i] - 0.5) < margin_esc
+            ]
         elif (not has_esc) and has_tert and margin_tert > 0.0:
-            tert_idx = [i for i in range(n_items) if abs(final_probs[i] - 0.5) < margin_tert]
+            tert_idx = [
+                i
+                for i in range(n_items)
+                if (not math.isfinite(final_probs[i])) or abs(final_probs[i] - 0.5) < margin_tert
+            ]
 
         if esc_idx:
             esc_backend = self._get_escalation()
@@ -1542,8 +1687,9 @@ class DecisionCascadeScorer:
                 else np.clip(esc_p_raw, 1e-12, 1.0 - 1e-12)
             )
             for idx, p_val in zip(esc_idx, esc_cal.tolist()):
-                final_probs[idx] = float(p_val)
-                if has_tert and margin_tert > 0.0 and abs(float(p_val) - 0.5) < margin_tert:
+                pv = float(p_val)
+                final_probs[idx] = pv
+                if has_tert and margin_tert > 0.0 and ((not math.isfinite(pv)) or abs(pv - 0.5) < margin_tert):
                     tert_idx.append(idx)
 
         if tert_idx:
@@ -1566,7 +1712,7 @@ class DecisionCascadeScorer:
         esc_set = set(esc_idx) - set(tert_idx)
         tert_set = set(tert_idx)
         prim_cnt = n_items - len(esc_set) - len(tert_set)
-        return {
+        out_bin: dict[str, Any] = {
             "probs": final_probs,
             "escalated_indices": esc_idx,
             "tertiary_escalated_indices": tert_idx,
@@ -1576,6 +1722,19 @@ class DecisionCascadeScorer:
                 "tertiary": int(len(tert_set)),
             },
         }
+        if self.stage3_abstain_threshold is not None:
+            if has_tert:
+                final_tier_indices = tert_idx
+            elif has_esc:
+                final_tier_indices = esc_idx
+            else:
+                final_tier_indices = list(range(n_items))
+            out_bin["abstained_indices"] = sorted(
+                i
+                for i in final_tier_indices
+                if (not math.isfinite(final_probs[i])) or abs(final_probs[i] - 0.5) < self.stage3_abstain_threshold
+            )
+        return out_bin
 
     def score_multiclass_cascade(
         self,
@@ -1593,10 +1752,15 @@ class DecisionCascadeScorer:
     ) -> dict[str, Any]:
         """Run Stage-1 on primary, calibrate, and escalate uncertain items (`< tau` -> Kev-0.8B -> `< tertiary_tau` -> Kev-4B)."""
         n_items = len(states)
-        eff_tau = self.confidence_threshold if tau is None else float(tau)
-        eff_tert_tau = self.tertiary_threshold if tertiary_tau is None else float(tertiary_tau)
+        eff_tau_raw = self.confidence_threshold if tau is None else tau
+        eff_tert_raw = self.tertiary_threshold if tertiary_tau is None else tertiary_tau
+        eff_tau_v = self._validate_optional_threshold(eff_tau_raw, name="tau")
+        eff_tert_v = self._validate_optional_threshold(eff_tert_raw, name="tertiary_tau")
+        assert eff_tau_v is not None and eff_tert_v is not None
+        eff_tau = eff_tau_v
+        eff_tert_tau = eff_tert_v
         if n_items == 0:
-            return {
+            out_mc_empty: dict[str, Any] = {
                 "stage1_probs": [],
                 "stage1_probs_calibrated": [],
                 "stage1_pred_domains": [],
@@ -1612,6 +1776,9 @@ class DecisionCascadeScorer:
                 "tau": eff_tau,
                 "tertiary_tau": eff_tert_tau,
             }
+            if self.stage3_abstain_threshold is not None:
+                out_mc_empty["abstained_indices"] = []
+            return out_mc_empty
 
         np = _np()
         s1_qtype = self._extract_qtype(stage1_qdef)
@@ -1645,6 +1812,10 @@ class DecisionCascadeScorer:
         s1_domains: list[str] = ["" for _ in range(n_items)]
         oos_preds: list[bool] = [False] * n_items
         s2_final: list[tuple[str, list[float]] | None] = [None] * n_items
+        abstained_indices: list[int] = []
+        abstain_thresh = self.stage3_abstain_threshold
+        primary_is_final = (not has_escalation) and (not has_tertiary)
+        escalation_is_final = has_escalation and (not has_tertiary)
 
         # Primary Stage 2 for confident items
         prim_s2_idxs: list[int] = []
@@ -1658,6 +1829,9 @@ class DecisionCascadeScorer:
             s1_cal_final[idx] = p_cal_row
             s1_domains[idx] = dom
             oos_preds[idx] = is_oos
+            if primary_is_final and abstain_thresh is not None and float(top1_vals[idx]) < abstain_thresh:
+                abstained_indices.append(idx)
+                continue
             if stage2_qdefs is not None and not is_oos and dom in stage2_qdefs:
                 prim_s2_idxs.append(idx)
                 prim_s2_doms.append(dom)
@@ -1716,6 +1890,9 @@ class DecisionCascadeScorer:
                 s1_cal_final[idx] = p_cal_row
                 s1_domains[idx] = dom
                 oos_preds[idx] = is_oos
+                if escalation_is_final and abstain_thresh is not None and float(np.max(p_row)) < abstain_thresh:
+                    abstained_indices.append(idx)
+                    continue
                 if stage2_qdefs is not None and not is_oos and dom in stage2_qdefs:
                     esc_s2_idxs.append(idx)
                     esc_s2_doms.append(dom)
@@ -1768,6 +1945,9 @@ class DecisionCascadeScorer:
                 s1_cal_final[idx] = p_cal_row
                 s1_domains[idx] = dom
                 oos_preds[idx] = is_oos
+                if abstain_thresh is not None and float(np.max(tert_s1_cal[row_pos])) < abstain_thresh:
+                    abstained_indices.append(idx)
+                    continue
                 if stage2_qdefs is not None and not is_oos and dom in stage2_qdefs:
                     tert_s2_idxs.append(idx)
                     tert_s2_doms.append(dom)
@@ -1792,7 +1972,7 @@ class DecisionCascadeScorer:
                     )
                     s2_final[idx] = (dom, [float(x) for x in p2_cal.tolist()])
 
-        return {
+        out_mc: dict[str, Any] = {
             "stage1_probs": s1_final,
             "stage1_probs_calibrated": s1_cal_final,
             "stage1_pred_domains": s1_domains,
@@ -1812,6 +1992,9 @@ class DecisionCascadeScorer:
             "tau": eff_tau,
             "tertiary_tau": eff_tert_tau,
         }
+        if abstain_thresh is not None:
+            out_mc["abstained_indices"] = sorted(abstained_indices)
+        return out_mc
 
     def close(self) -> None:
         if self._closed:
@@ -1839,16 +2022,71 @@ class DecisionCascadeScorer:
         self.close()
 
 
+# Lazy PEP-562 re-exports from `fast_shared.conformal_ltt` (zero duplicated LTT/Clopper-Pearson code,
+# while preserving pure-stdlib import speed when `calibration.py` is imported without `numpy`).
+_LAZY_CONFORMAL_LTT_EXPORTS: dict[str, str] = {
+    "CascadeCalibrationResult": "CascadeCalibrationResult",
+    "CascadeRouteDecision": "CascadeRouteDecision",
+    "CrossoverLawDiagnostics": "CrossoverLawDiagnostics",
+    "ExactBinomialPValueTable": "ExactBinomialPValueTable",
+    "ParetoLttFstResult": "ParetoLttFstResult",
+    "_ExactBinomialPValueTable": "ExactBinomialPValueTable",
+    "calibrate_cascade_fwer": "calibrate_cascade_fwer",
+    "clopper_pearson_upper": "clopper_pearson_upper",
+    "compute_cascade_crossover_law": "compute_cascade_crossover_law",
+    "evaluate_cascade_grid": "evaluate_cascade_grid",
+    "evaluate_cascade_single": "evaluate_cascade_single",
+    "exact_binom_cdf": "exact_binom_cdf",
+    "extract_pareto_frontier": "extract_pareto_frontier",
+    "mtp_bonferroni": "mtp_bonferroni",
+    "mtp_cyclic_fallback": "mtp_cyclic_fallback",
+    "mtp_fixed_sequence": "mtp_fixed_sequence",
+    "mtp_weighted_holm": "mtp_weighted_holm",
+    "pareto_ltt_fst": "pareto_ltt_fst",
+    "select_cascade_calibration_route": "select_cascade_calibration_route",
+    "validate_disjoint_splits": "validate_disjoint_splits",
+    "verify_binomial_table_parity": "verify_binomial_table_parity",
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_CONFORMAL_LTT_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    mod = import_module("fast_shared.conformal_ltt")
+    val = getattr(mod, target)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
+
 __all__ = [
     "CalibrationProfile",
+    "CascadeCalibrationResult",
+    "CascadeRouteDecision",
+    "CrossoverLawDiagnostics",
     "Decision",
     "DecisionCascadeScorer",
+    "ExactBinomialPValueTable",
+    "ParetoLttFstResult",
     "align_oos_probabilities",
     "apply_multiclass_temperature",
     "apply_oos_decision",
     "apply_platt_scaling",
     "apply_two_level_temperature",
+    "calibrate_cascade_fwer",
     "check_probability_validity",
+    "clopper_pearson_upper",
+    "compute_cascade_crossover_law",
+    "evaluate_cascade_grid",
+    "evaluate_cascade_single",
+    "exact_binom_cdf",
+    "extract_pareto_frontier",
     "fit_calibrated_profile",
     "fit_conformal_margin",
     "fit_multiclass_temperature",
@@ -1859,5 +2097,13 @@ __all__ = [
     "fit_score_threshold",
     "fit_soft_multiclass_temperature",
     "fit_two_level_temperature",
+    "mtp_bonferroni",
+    "mtp_cyclic_fallback",
+    "mtp_fixed_sequence",
+    "mtp_weighted_holm",
+    "pareto_ltt_fst",
+    "select_cascade_calibration_route",
     "stratified_kfold_indices",
+    "validate_disjoint_splits",
+    "verify_binomial_table_parity",
 ]

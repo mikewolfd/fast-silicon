@@ -115,6 +115,9 @@ __version__ = "0.1.0"
 __all__ = [
     "AppleVisionOCR",
     "AutoOCRPipeline",
+    "DEFAULT_OCR_D_CLUST_GRID",
+    "DEFAULT_OCR_MARGIN_GRID",
+    "DEFAULT_OCR_TABLE_DRIFT_GRID",
     "DEFAULT_OVIS_GFM_REPO",
     "DEFAULT_OVIS_REPO",
     "DEFAULT_TABLE_MODE",
@@ -128,9 +131,15 @@ __all__ = [
     "OCRBackend",
     "OCRBox",
     "OCRLine",
+    "OCR_3D_CALIBRATION_SCHEMA_VERSION",
     "OCR_MODEL_PRESETS",
     "OCR_PRESET_FALLBACKS",
     "OCRPaths",
+    "Ocr3DCalibrationResult",
+    "Ocr3DGridSpec",
+    "Ocr3DRouteDecision",
+    "Ocr3DThresholds",
+    "OcrRouteMethod",
     "OVIS3_CONVERSION_RECIPE",
     "OVIS3_LOCAL_DIRNAME",
     "OVIS3_MANIFEST_FILENAME",
@@ -160,6 +169,7 @@ __all__ = [
     "align_json_values_to_lines",
     "audit_table_alignment",
     "build_ordered_pld_corpus",
+    "calibrate_ocr_3d_split_crc",
     "canonicalize_markdown",
     "check_text_hygiene",
     "check_zoom_append_guard",
@@ -176,6 +186,7 @@ __all__ = [
     "detect_vertical_split_tables",
     "estimate_scan_skew_angle",
     "estimate_visual_tokens",
+    "evaluate_ocr_3d_grid",
     "extract_and_strip_bbox_img_tags",
     "extract_escalation_regions",
     "extract_normalized_numbers",
@@ -199,6 +210,9 @@ __all__ = [
     "resolve_ovis3_x4v_local_dir",
     "resolve_paths",
     "resolve_v7final_local_dir",
+    "select_ocr_3d_calibration_route",
+    "should_auto_accept_ocr_page",
+    "should_escalate_ocr_page",
     "strip_invisible",
     "strip_multipage_headers_footers",
     "strip_running_headers_footers",
@@ -209,8 +223,34 @@ __all__ = [
 ]
 
 
+_LAZY_OCR_CALIBRATION_EXPORTS = frozenset(
+    {
+        "DEFAULT_OCR_D_CLUST_GRID",
+        "DEFAULT_OCR_MARGIN_GRID",
+        "DEFAULT_OCR_TABLE_DRIFT_GRID",
+        "OCR_3D_CALIBRATION_SCHEMA_VERSION",
+        "Ocr3DCalibrationResult",
+        "Ocr3DGridSpec",
+        "Ocr3DRouteDecision",
+        "Ocr3DThresholds",
+        "OcrRouteMethod",
+        "calibrate_ocr_3d_split_crc",
+        "evaluate_ocr_3d_grid",
+        "select_ocr_3d_calibration_route",
+        "should_auto_accept_ocr_page",
+        "should_escalate_ocr_page",
+    }
+)
+
+
 def __getattr__(name: str) -> Any:
-    """Lazily import MLX/VLM classes so standalone `AppleVisionOCR` imports zero MLX weights or frameworks."""
+    """Lazily import MLX/VLM and calibration classes so standalone `AppleVisionOCR` stays lightweight and MLX-free."""
+    if name in _LAZY_OCR_CALIBRATION_EXPORTS:
+        from . import ocr_cascade_calibration
+
+        val = getattr(ocr_cascade_calibration, name)
+        globals()[name] = val
+        return val
     if name in ("FastOvisOCREngine", "resolve_ocr_mlx_limits"):
         from . import ovis_engine
 

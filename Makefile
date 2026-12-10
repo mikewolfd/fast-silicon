@@ -140,6 +140,7 @@ test-cpu: hw-check
 		packages/fast-decision-models/tests/test_two_level_calibration_cpu.py \
 		packages/fast-decision-models/tests/test_reward_model_cpu.py \
 		packages/fast-decision-models/tests/test_calibration_cascade_cpu.py \
+		packages/fast-decision-models/tests/test_pareto_ltt_fst_cpu.py \
 		packages/fast-decision-models/tests/test_prefix_tree_cpu.py \
 		packages/fast-decision-models/tests/test_prefix_tree_rollback_cpu.py \
 		packages/fast-decision-models/tests/test_review_queue_cpu.py \
@@ -210,6 +211,7 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_vision_ipc_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_batch_parity_cpu.py \
 		packages/fast-ocr/tests/test_ocr_accuracy_cpu.py \
+		packages/fast-ocr/tests/test_ocr_3d_split_crc_cpu.py \
 		packages/fast-ocr/tests/test_ovis_candidate_fallback_cpu.py \
 		packages/fast-gemma4/tests/test_kie_cpu.py \
 		packages/fast-gemma4/tests/test_per_doc_grammar.py \
