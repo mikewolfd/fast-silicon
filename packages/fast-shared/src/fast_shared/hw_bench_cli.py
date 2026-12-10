@@ -30,6 +30,8 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -66,7 +68,57 @@ VALID_PROFILES: tuple[str, ...] = (
 )
 MIN_CHAIN_OPS: int = 16
 DEFAULT_CPU_LOCK_PATH: Path = Path(tempfile.gettempdir()) / "fast_silicon_cpu_bench.lock"
-DEFAULT_GPU_LOCK_PATH: Path = Path("/tmp/m4_gpu_validation.lock")
+DEFAULT_M4_GPU_LOCK_PATH: Path = Path("/tmp/m4_gpu_validation.lock")
+DEFAULT_M5_GPU_LOCK_PATH: Path = Path("/tmp/m5_gpu_validation.lock")
+_M5_BRAND_RE = re.compile(r"\bm5\b", re.IGNORECASE)
+
+
+def _probe_host_cpu_brand_stdlib() -> str:
+    """Best-effort pure-stdlib macOS chip brand probe (zero MLX import)."""
+    if platform.system() != "Darwin":
+        return ""
+    try:
+        return subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def resolve_default_gpu_lock_path(
+    hw: Mapping[str, Any] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve chip-aware default GPU validation lock path (zero MLX import).
+
+    Priority:
+      1. Inherited `FAST_SILICON_GPU_LOCK_HELD_PATH` environment variable (if non-empty).
+      2. M5-family chip (`M5`, `M5 Pro`, `M5 Max`, `M5 Ultra`) -> `/tmp/m5_gpu_validation.lock`.
+      3. All other hosts (M1-M4 / fallback) -> `/tmp/m4_gpu_validation.lock`.
+    """
+    source = os.environ if env is None else env
+    held_path = str(source.get("FAST_SILICON_GPU_LOCK_HELD_PATH", "") or "").strip()
+    if held_path:
+        return Path(held_path)
+
+    chip_family = ""
+    brand = ""
+    if hw is not None:
+        chip_family = str(hw.get("chip_family") or "").strip()
+        brand = str(hw.get("brand") or "").strip()
+    if not chip_family and not brand:
+        brand = _probe_host_cpu_brand_stdlib()
+
+    if chip_family.lower().startswith("m5") or bool(_M5_BRAND_RE.search(brand)):
+        return DEFAULT_M5_GPU_LOCK_PATH
+    return DEFAULT_M4_GPU_LOCK_PATH
+
+
+DEFAULT_GPU_LOCK_PATH: Path = resolve_default_gpu_lock_path()
 
 # Supplemental M1-M3 Apple Silicon reference profiles.
 # M4/M5 chips ALWAYS resolve from `fast_shared.hw_check.SUPPORTED_APPLE_SILICON_PROFILES`
@@ -609,6 +661,7 @@ def run_cpu_retrieval_workload(
         bm25_index=bm25,
         dense_top_k=min(64, n_docs),
         bm25_top_k=min(64, n_docs),
+        fusion_mode="tmm_cc",
     )
 
     # Warmup query paths
@@ -726,6 +779,7 @@ def run_cpu_retrieval_workload(
         "chain_ops": eff_chain,
         "rounds": eff_rounds,
         "dense_mode": "binary_int8",
+        "fusion_mode": "tmm_cc",
         "dense_backend": "CompactRetrievalIndex",
         "resolved_dense_backend": resolved_dense_backend,
         "resolved_bm25_backend": resolved_bm25_backend,
@@ -859,7 +913,7 @@ def _build_human_outcome_cards(
         cards.append(
             {
                 "id": "retrieval_hybrid_latency",
-                "title": "Hybrid Search Latency (Dense + BM25 RRF)",
+                "title": "Hybrid Search Latency (Dense + BM25 TMM-CC)",
                 "headline": f"Q=1: {q1_ms:.2f} ms, Q=16: {q16_ms:.2f} ms/query ({q16_qps:,.0f} QPS)",
                 "detail": (
                     f"{hyb_sp:.2f}x faster than brute-force NumPy FP32 ({cr['q1_numpy_fp32_ms']:.2f} ms) "
@@ -1165,11 +1219,15 @@ def run_benchmark(
         )
 
     uses_gpu = bool(probe_gpu or profile in ("embeddings", "json_extract", "ocr"))
-    eff_lock = Path(lock_path) if lock_path is not None else (DEFAULT_GPU_LOCK_PATH if uses_gpu else DEFAULT_CPU_LOCK_PATH)
 
     hw_raw = (hardware_prober or probe_host_hardware)()
     roofline = resolve_silicon_roofline(hw_raw)
     hw_summary = build_sanitized_hardware_summary(hw_raw, roofline)
+    eff_lock = (
+        Path(lock_path)
+        if lock_path is not None
+        else (resolve_default_gpu_lock_path(hw_raw) if uses_gpu else DEFAULT_CPU_LOCK_PATH)
+    )
 
     q_warnings = (quiescence_checker or check_system_quiescence)()
     quiescent = len(q_warnings) == 0
@@ -1195,9 +1253,15 @@ def run_benchmark(
         # 2. Analytical decode ceilings (pure CPU physics via `fast_shared.roofline.compute_model_roofline`)
         workloads["reference_decode_ceilings"] = _compute_reference_decode_projections(roofline)
 
-        # 3. Optional GPU Metal DRAM probe (strictly inside GPU lock + wired_limit)
+        # 3. Optional GPU Metal DRAM probe (strictly inside GPU lock + wired_limit + DVFS prewarm)
         if probe_gpu:
             with wired_limit():
+                try:
+                    from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+
+                    maybe_dvfs_prewarm_from_env()
+                except Exception:
+                    pass
                 bw = measure_dram_bw([64, 256])
             read_util = compute_roofline_utilization(float(bw["peak_read_gbs"]), roofline)
             copy_util = compute_roofline_utilization(float(bw["peak_copy_gbs"]), roofline)
@@ -1377,6 +1441,8 @@ __all__ = [
     "BenchmarkGateError",
     "DEFAULT_CPU_LOCK_PATH",
     "DEFAULT_GPU_LOCK_PATH",
+    "DEFAULT_M4_GPU_LOCK_PATH",
+    "DEFAULT_M5_GPU_LOCK_PATH",
     "MIN_CHAIN_OPS",
     "SCHEMA_VERSION",
     "SUPPLEMENTAL_M1_M3_PROFILES",
@@ -1389,6 +1455,7 @@ __all__ = [
     "main",
     "render_markdown_scorecard",
     "render_markdown_table_row",
+    "resolve_default_gpu_lock_path",
     "resolve_silicon_roofline",
     "run_benchmark",
     "run_cpu_retrieval_workload",

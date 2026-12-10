@@ -1994,3 +1994,374 @@ def test_w2_etl_compact_schema_default_grammar_and_single_full_batch_call_cpu(
     sys_p = str(call0["kw"]["system_prompt"])
     assert expected_compact_schema in sys_p
     assert expected_indented_schema not in sys_p
+
+
+def test_bench_cpu_hybrid_tmm_cc_filtered50_and_vpack_v3_cpu() -> None:
+    parser = cpu_hybrid._build_arg_parser()
+    assert parser.parse_args([]).fusion_mode == "tmm_cc"
+    assert parser.parse_args(["--fusion-mode", "rrf"]).fusion_mode == "rrf"
+
+    rep = cpu_hybrid.run_cpu_hybrid_benchmark(
+        n_docs=512,
+        dim=128,
+        n_queries=4,
+        k=10,
+        cpu_backend="portable_cpp",
+        smoke=True,
+    )
+    assert rep["config"]["fusion_mode"] == "tmm_cc"
+    assert rep["config"]["include_filtered"] is True
+    assert rep["config"]["include_vpack_v3"] is True
+
+    by_op = {str(r["operation"]): r for r in rep["results"] if int(r.get("batch_q", 1)) == 1}
+    # 50% selectivity allow_bitset filtered arms (fs-shg1 Part A)
+    assert "numpy_fp32_filtered50" in by_op
+    for op in ("compact_int8_filtered50", "compact_binary_int8_filtered50"):
+        assert op in by_op
+        row = by_op[op]
+        assert row["selectivity"] == pytest.approx(0.5)
+        assert row["leaked_disallowed"] == 0
+        assert float(row["recall_at_10"]) >= 0.85
+        assert float(row["gpu_ram_gb"]) == 0.0
+        assert float(row["qps"]) > 0.0
+
+    # .vpack v3 e8_2b & l5_r4 (dg_55_75 default) dense + MaxSim arms
+    for op in ("vpack_e8_2b_dense", "vpack_l5_r4_dense", "maxsim_e8_2b", "maxsim_l5_r4"):
+        assert op in by_op, f"Missing expected vpack v3 arm {op}"
+        row = by_op[op]
+        assert float(row["gpu_ram_gb"]) == 0.0
+        assert float(row["qps"]) > 0.0
+        assert float(row["recall_at_10"]) >= 0.4
+    assert by_op["vpack_l5_r4_dense"]["l5_compand_mode"] == "dg_55_75"
+    assert by_op["maxsim_l5_r4"]["l5_compand_mode"] == "dg_55_75"
+
+    md = cpu_hybrid.render_cpu_hybrid_markdown(rep)
+    svg = cpu_hybrid.render_cpu_hybrid_pareto_svg(rep)
+    assert "compact_int8_filtered50" in md and "vpack_l5_r4_dense" in md
+    assert svg.lstrip().startswith("<svg ") and "nan" not in svg.lower() and "inf" not in svg.lower()
+
+
+def test_showcase_w1_cpu_amx_w3_matched_weights_and_dvfs_hook_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    import fast_shared.bench as fs_bench
+    import fast_shared.worker_hooks as fs_hooks
+
+    # 1. W1 dry-run plans fast_cpu_amx for FastEmbeddingGemma2, omits on stock_mlx_only
+    w1_dry = showcase.run_bulk_indexing_workload(
+        packages=("fast-embeddinggemma-2",),
+        dry_run=True,
+        smoke=True,
+    )
+    arm_names = [a["arm"] for a in w1_dry["arms"]]
+    assert "fast" in arm_names
+    assert "fast_cpu_amx" in arm_names
+    cpu_arm = next(a for a in w1_dry["arms"] if a["arm"] == "fast_cpu_amx")
+    assert cpu_arm["encode_mode"] == "cpu"
+    assert cpu_arm["cpu_amx"] is True
+    assert cpu_arm["gpu_ram_gb"] == 0.0
+
+    w1_stock_only = showcase.run_bulk_indexing_workload(
+        packages=("fast-embeddinggemma-2",),
+        dry_run=True,
+        smoke=True,
+        stock_mlx_only=True,
+    )
+    assert all(a["arm"] not in ("fast", "fast_cpu_amx") for a in w1_stock_only["arms"])
+
+    # 2. W1 worker: CPU AMX skips wired_limit & DVFS prewarm; GPU hetero calls BOTH!
+    events: list[str] = []
+
+    def _spy_wired_limit(*_a: Any, **_kw: Any) -> Any:
+        events.append("wired_limit")
+        return nullcontext(None)
+
+    def _spy_dvfs() -> dict[str, Any]:
+        events.append("dvfs_prewarm")
+        return {"ran": True}
+
+    monkeypatch.setattr(fs_bench, "wired_limit", _spy_wired_limit)
+    monkeypatch.setattr(fs_hooks, "maybe_dvfs_prewarm_from_env", _spy_dvfs)
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "arm", lambda self: None)
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "check", lambda self: (SimpleNamespace(active_gb=0.5), None))
+    monkeypatch.setattr(showcase, "load_lockfile", lambda *_a, **_kw: ({}, "deadbeef"))
+    monkeypatch.setattr(
+        showcase,
+        "load_nanobeir_subset",
+        lambda *_a, **_kw: {
+            "corpus": {"d0": "alpha contract clause", "d1": "beta physics note"},
+            "queries": {"q0": "alpha clause"},
+            "qrels": {"q0": {"d0": 1.0}},
+        },
+    )
+    monkeypatch.setattr(
+        showcase,
+        "load_legalbench_rag",
+        lambda *_a, **_kw: {"corpus_texts": {"l0": "indemnity covenant text"}},
+    )
+
+    seen_emb_modes: list[str] = []
+
+    class _SpyEmb2:
+        def __init__(self, *, default_mode: str = "hetero", **_kw: Any) -> None:
+            seen_emb_modes.append(default_mode)
+
+        def encode_texts(self, texts: list[str], **_kw: Any) -> np.ndarray:
+            arr = np.ones((len(texts), 16), dtype=np.float32)
+            for i, t in enumerate(texts):
+                arr[i, 0] = 2.0 if "alpha" in t.lower() else 0.2
+            return arr / np.linalg.norm(arr, axis=1, keepdims=True)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "fast_embeddinggemma_2", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fast_embeddinggemma_2.engine", SimpleNamespace(FastEmbeddingGemma2=_SpyEmb2))
+
+    # CPU AMX arm -> zero wired_limit, zero DVFS prewarm, gpu_ram_gb=0.0
+    events.clear()
+    cpu_res = showcase._execute_isolated_worker_task(
+        {
+            "kind": "bulk_indexing",
+            "package": "fast-embeddinggemma-2",
+            "encode_mode": "cpu",
+            "passage_cap": 8,
+            "smoke": True,
+        }
+    )
+    assert cpu_res["status"] == "ok"
+    assert cpu_res["encode_mode"] == "cpu"
+    assert cpu_res["cpu_amx"] is True
+    assert cpu_res["gpu_ram_gb"] == 0.0
+    assert seen_emb_modes[-1] == "cpu"
+    assert events == []
+
+    # GPU hetero arm -> enters wired_limit AND triggers DVFS prewarm
+    events.clear()
+    gpu_res = showcase._execute_isolated_worker_task(
+        {
+            "kind": "bulk_indexing",
+            "package": "fast-embeddinggemma-2",
+            "encode_mode": "hetero",
+            "passage_cap": 8,
+            "smoke": True,
+        }
+    )
+    assert gpu_res["status"] == "ok"
+    assert gpu_res["encode_mode"] == "hetero"
+    assert not gpu_res.get("cpu_amx", False)
+    assert events == ["wired_limit", "dvfs_prewarm"]
+
+    # FastBgeSmall rejecting default_mode="cpu" degrades gracefully to skipped_unsupported
+    class _NoCpuBge:
+        def __init__(self, *, default_mode: str = "hetero", **_kw: Any) -> None:
+            if default_mode == "cpu":
+                raise ValueError("default_mode must be gpu/ane/hetero")
+
+    monkeypatch.setitem(sys.modules, "fast_bge_small", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fast_bge_small.engine", SimpleNamespace(FastBgeSmall=_NoCpuBge))
+    bge_cpu_res = showcase._execute_isolated_worker_task(
+        {
+            "kind": "bulk_indexing",
+            "package": "fast-bge-small",
+            "encode_mode": "cpu",
+            "passage_cap": 8,
+            "smoke": True,
+        }
+    )
+    assert bge_cpu_res["status"] == "skipped_unsupported"
+    assert bge_cpu_res["gpu_ram_gb"] == 0.0
+
+    # 3. W3 matched_weights transparency (False when ovisocr3_x4v vs ovisocr3_8bit, True when matched)
+    import _outcome_public_backends as opb
+
+    monkeypatch.setattr(showcase, "_resolve_fast_ocr_model_id", lambda *_a, **_kw: "ovisocr3_x4v")
+    monkeypatch.setattr(opb, "resolve_public_cat5_vlm_snapshot", lambda *_a, **_kw: (Path("/tmp/fake"), "ovisocr3_8bit"))
+    w3_diff = showcase.run_mixed_pdf_ocr_workload(dry_run=True, smoke=True)
+    assert w3_diff["fast_model_id"] == "ovisocr3_x4v"
+    assert w3_diff["stock_model_id"] == "ovisocr3_8bit"
+    assert w3_diff["matched_weights"] is False
+    md_diff = showcase.render_showcase_markdown(
+        {"host": {"chip": "Apple M5", "mem_gb": 24.0}, "selected_workloads": ["mixed_pdf_ocr"], "workloads": {"mixed_pdf_ocr": w3_diff}}
+    )
+    assert "`matched_weights=False`" in md_diff and "ovisocr3_x4v" in md_diff and "ovisocr3_8bit" in md_diff
+
+    monkeypatch.setattr(showcase, "_resolve_fast_ocr_model_id", lambda *_a, **_kw: "ovisocr3_8bit")
+    w3_same = showcase.run_mixed_pdf_ocr_workload(dry_run=True, smoke=True)
+    assert w3_same["matched_weights"] is True
+
+
+def test_showcase_w6_interactive_multiturn_arms_and_gates_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    import fast_shared.bench as fs_bench
+    import fast_shared.worker_hooks as fs_hooks
+
+    assert showcase.parse_workloads_arg("interactive_multiturn") == ["interactive_multiturn"]
+    assert "interactive_multiturn" in showcase.parse_workloads_arg("all")
+
+    w6_dry = showcase.run_interactive_multiturn_workload(packages=("fast-gemma4",), dry_run=True, smoke=True)
+    assert w6_dry["status"] == "dry_run"
+    assert [a["arm"] for a in w6_dry["arms"]] == ["arm_6a_prefix_disk_resume", "arm_6b_session_suffix_b1"]
+    assert w6_dry["approx_shared_tokens"] >= 1024
+
+    w6_stock = showcase.run_interactive_multiturn_workload(dry_run=True, smoke=True, stock_mlx_only=True)
+    assert w6_stock["arms"] == []
+
+    # Live mocked worker test for both Arm 6A (PrefixDiskStore+LoomKV) & Arm 6B (SessionSuffixTree B=1)
+    events: list[str] = []
+
+    def _spy_wired_limit(*_a: Any, **_kw: Any) -> Any:
+        events.append("wired_limit")
+        return nullcontext(None)
+
+    def _spy_dvfs() -> dict[str, Any]:
+        events.append("dvfs_prewarm")
+        return {"ran": True}
+
+    monkeypatch.setattr(fs_bench, "wired_limit", _spy_wired_limit)
+    monkeypatch.setattr(fs_hooks, "maybe_dvfs_prewarm_from_env", _spy_dvfs)
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "arm", lambda self: None)
+    monkeypatch.setattr(fs_bench.DeviceMemoryGuard, "check", lambda self: (SimpleNamespace(active_gb=2.0), None))
+
+    gen_calls: list[dict[str, Any]] = []
+
+    class _FakePrefixDisk:
+        def __init__(self) -> None:
+            self.segments = 0
+            self.loads = 0
+
+        def clear(self) -> None:
+            self.segments = 0
+
+        def stats(self) -> dict[str, int]:
+            return {"segments": self.segments, "disk_loads": self.loads}
+
+    class _FakePrefixTree:
+        def __init__(self, disk: _FakePrefixDisk) -> None:
+            self._disk = disk
+            self.ram_entries = 0
+
+        def clear(self) -> None:
+            self.ram_entries = 0
+
+        def flush_to_disk(self) -> int:
+            flushed = self.ram_entries
+            self._disk.segments += flushed
+            return flushed
+
+    class _SpyGemma4W6:
+        def __init__(self, **kw: Any) -> None:
+            self.init_kw = dict(kw)
+            self.prefix_disk_store = _FakePrefixDisk() if kw.get("prefix_disk_dir") else None
+            self.prefix_tree = _FakePrefixTree(self.prefix_disk_store or _FakePrefixDisk())
+
+        def generate(
+            self,
+            prompt: str,
+            *,
+            system_prompt: str | None = None,
+            max_tokens: int = 16,
+            temperature: float = 0.0,
+            speculative: bool | None = None,
+            session_id: str | None = None,
+        ) -> Any:
+            gen_calls.append(
+                {
+                    "prompt": prompt,
+                    "has_sys": bool(system_prompt),
+                    "max_tokens": max_tokens,
+                    "speculative": speculative,
+                    "session_id": session_id,
+                }
+            )
+            if system_prompt:
+                if self.prefix_tree.ram_entries == 0 and self.prefix_disk_store and self.prefix_disk_store.segments > 0:
+                    self.prefix_disk_store.loads += 1
+                self.prefix_tree.ram_entries = 1
+            toks = [101 + (i % 7) for i in range(max(1, min(max_tokens, 6)))]
+            return SimpleNamespace(text="def safe_dispatch_04(): pass", token_ids=toks, completion_tokens=len(toks))
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "fast_gemma4", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "fast_gemma4.engine", SimpleNamespace(FastGemma4Engine=_SpyGemma4W6))
+
+    # Arm 6A: PrefixDiskStore + LoomKV resume TTFT & exact token-ID parity
+    events.clear()
+    gen_calls.clear()
+    res_6a = showcase._execute_isolated_worker_task(
+        {"kind": "interactive_multiturn", "arm": "arm_6a_prefix_disk_resume", "package": "fast-gemma4", "smoke": True}
+    )
+    assert res_6a["status"] == "ok"
+    assert res_6a["exact_token_id_parity"] is True
+    assert res_6a["token_drift_count"] == 0
+    assert res_6a["parity_pass"] is True
+    assert res_6a["flushed_disk_segments"] >= 1
+    assert res_6a["prefix_disk_stats"]["disk_loads"] >= 2
+    assert res_6a["cold_ttft_ms"] > 0.0 and res_6a["warm_disk_resume_ttft_ms"] > 0.0
+    assert events == ["wired_limit", "dvfs_prewarm"]
+
+    # Arm 6B: SessionSuffixTree B=1 speculative decode vs vanilla with exact SHA-256 parity
+    events.clear()
+    gen_calls.clear()
+    res_6b = showcase._execute_isolated_worker_task(
+        {"kind": "interactive_multiturn", "arm": "arm_6b_session_suffix_b1", "package": "fast-gemma4", "smoke": True}
+    )
+    assert res_6b["status"] == "ok"
+    assert res_6b["exact_sha256_parity"] is True
+    assert res_6b["exact_token_id_parity"] is True
+    assert res_6b["parity_pass"] is True
+    assert res_6b["vanilla_tok_per_sec"] > 0.0 and res_6b["session_suffix_tok_per_sec"] > 0.0
+    assert res_6b["speedup_x"] > 0.0
+    assert any(c["speculative"] is False and c["session_id"] is None for c in gen_calls)
+    assert any(c["speculative"] is True and c["session_id"] == "showcase_w6_session_suffix" for c in gen_calls)
+    assert events == ["wired_limit", "dvfs_prewarm"]
+
+    # Gate evaluation + comparison + Markdown rendering for W6
+    rep_ok = {
+        "host": {"chip": "Apple M5", "mem_gb": 24.0},
+        "selected_workloads": ["interactive_multiturn"],
+        "workloads": {
+            "interactive_multiturn": {
+                "status": "ok",
+                "arms": [
+                    {**res_6a, "package": "fast-gemma4", "swap_delta_mib": 0.0},
+                    {**res_6b, "package": "fast-gemma4", "swap_delta_mib": 0.0},
+                ],
+            }
+        },
+    }
+    g_ok = showcase.evaluate_showcase_gates(rep_ok)
+    assert g_ok["passed"] is True
+
+    rep_bad = {
+        "workloads": {
+            "interactive_multiturn": {
+                "status": "ok",
+                "arms": [
+                    {
+                        "package": "fast-gemma4",
+                        "arm": "arm_6a_prefix_disk_resume",
+                        "status": "ok",
+                        "parity_pass": False,
+                        "swap_delta_mib": 0.0,
+                    }
+                ],
+            }
+        }
+    }
+    g_bad = showcase.evaluate_showcase_gates(rep_bad)
+    assert g_bad["passed"] is False
+    assert any("parity check" in f for f in g_bad["failures"])
+
+    cmp_rows = showcase.compare_showcase_reports(rep_ok, rep_ok)
+    assert len(cmp_rows) == 2
+    assert all(r["workload"] == "interactive_multiturn" for r in cmp_rows)
+    md_w6 = showcase.render_showcase_markdown(rep_ok)
+    assert "## 6. Interactive Multi-Turn Resume & B=1 Speculative Decode" in md_w6
+    assert "arm_6a_prefix_disk_resume" in md_w6 and "arm_6b_session_suffix_b1" in md_w6
+
