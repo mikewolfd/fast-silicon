@@ -439,3 +439,284 @@ def test_region_router_multicolumn_guard_and_digital_pdf_hybrid_splice(tmp_path:
     assert r0.text.index("Global software revenue") < r0.text.index("| Cloud Platform |") < r0.text.index("Subsidiary adjustments")
     assert r1.backend_used == "native"
     assert "ACME CORPORATION" in r1.text and "summary judgment is GRANTED" in r1.text
+
+
+def test_single_column_clean_guard_blocks_math_financial_table_and_vector_grids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`single_column_clean` must never bypass formula_or_math, financial_table, or dense vector-grid pages (fs-rzqv)."""
+    from dataclasses import replace as dc_replace
+
+    from fast_ocr import pipeline as pipeline_mod
+    from fast_ocr.apple_vision import analyze_page_from_lines
+    from fast_ocr.pipeline import AutoOCRPipeline
+    from fast_ocr.preprocess import extract_native_pdf_text
+    from fast_ocr.region_router import (
+        SINGLE_COLUMN_CLEAN_MAX_PATHS,
+        analyze_digital_pdf_splice,
+        extract_escalation_regions,
+    )
+
+    assert SINGLE_COLUMN_CLEAN_MAX_PATHS == 100
+
+    # Page 0: single-column math prose where each row has <3 math symbols so `_row_is_formula_like`
+    # misses it and raw `analyze_digital_pdf_splice` returns `"single_column_clean"`, while
+    # `analyze_page_from_lines` detects `formula_or_math` (mirrors arxiv_math/2503.07410_pg12.pdf).
+    math_prose = [
+        (72, 740, "12 LARRY GUTH", 11),
+        (72, 712, "Consider polynomial time bounds for large values of Dirichlet polynomials.", 11),
+        (72, 692, "For parameters with N = 200 we seek sharp bounds across all matrices.", 11),
+        (72, 672, "In the standard regime we fix p = 4 and study the growth rate of the norm.", 11),
+        (72, 652, "Previous bounds required setting q = 2 and bounding the tail contribution.", 11),
+        (72, 632, "Combining these estimates with k = 3 gives the main theoretical theorem.", 11),
+        (72, 612, "Every step of the argument remains elementary and self-contained below.", 11),
+    ]
+    # Page 1: clean single-column prose used to test path_count boundaries (0, 99, 100, 513) and
+    # financial_table single_column_clean refusal.
+    clean_prose = [
+        (72, 740, "Quarterly Narrative Summary", 13),
+        (72, 708, "Regional manufacturing facilities operated at high utilization throughout the period.", 11),
+        (72, 688, "Supply chain lead times normalized across all domestic distribution centers.", 11),
+        (72, 668, "Engineering teams shipped firmware revisions ahead of the scheduled launch window.", 11),
+        (72, 648, "Customer retention remained stable across commercial and public-sector accounts.", 11),
+        (72, 628, "Capital expenditures tracked strictly within the board-approved operating plan.", 11),
+    ]
+    # Page 2: clean prose + compact 3-row embedded financial table (5 currency hits -> financial_table).
+    prose_with_fin_table = [
+        (56, 740, "Consolidated Financial Highlights", 14),
+        (56, 710, "Audited segment performance remained resilient across every operating division.", 11),
+        (56, 692, "Working capital improved steadily as receivable collection cycles shortened.", 11),
+        (56, 674, "Operating expenses were disciplined while core product investment expanded.", 11),
+        (56, 656, "Summary consolidated revenue and margin metrics appear in the table below.", 11),
+        (64, 596, "Division", 11),
+        (260, 596, "FY2025", 11),
+        (410, 596, "FY2026", 11),
+        (64, 572, "Cloud Services", 11),
+        (260, 572, "$1,250.00", 11),
+        (410, 572, "$1,680.00", 11),
+        (64, 548, "Edge Hardware", 11),
+        (260, 548, "$840.50", 11),
+        (410, 548, "$1,120.75", 11),
+        (64, 524, "Support Total", 11),
+        (260, 524, "$310.25", 11),
+        (410, 524, "$425.00", 11),
+        (56, 452, "All amounts conform to audited consolidated GAAP reporting conventions.", 11),
+        (56, 434, "Footnote reconciliations accompany the quarterly regulatory filing.", 11),
+    ]
+    # Page 3: math prose + compact 3-row embedded table -> MUST NOT splice corrupted non-LaTeX prose!
+    math_with_table = [
+        (56, 740, "Asymptotic Bounds and Numerical Summary", 13),
+        (56, 710, "For parameters with N = 200 we evaluate the discrete norm over sparse grids.", 11),
+        (56, 692, "In the critical regime we set p = 4 and verify stability under perturbation.", 11),
+        (56, 674, "Setting q = 2 recovers the classical baseline bound for every matrix family.", 11),
+        (56, 656, "Finally fixing k = 3 produces the empirical comparison summarized below.", 11),
+        (64, 596, "Method", 11),
+        (260, 596, "Bound", 11),
+        (410, 596, "Cost", 11),
+        (64, 572, "Baseline", 11),
+        (260, 572, "12.40", 11),
+        (410, 572, "$150.00", 11),
+        (64, 548, "Improved", 11),
+        (260, 548, "8.15", 11),
+        (410, 548, "$95.00", 11),
+        (56, 462, "All numerical experiments ran on deterministic synthetic Dirichlet ensembles.", 11),
+    ]
+
+    pdf_path = tmp_path / "single_col_guards.pdf"
+    _write_positioned_pdf(pdf_path, [math_prose, clean_prose, prose_with_fin_table, math_with_table])
+    extracted = extract_native_pdf_text(pdf_path)
+
+    # 1. Verify raw analyze_page_from_lines + analyze_digital_pdf_splice preconditions.
+    pa_math = analyze_page_from_lines(extracted[0].lines, None, 612, 792, native_text=True)
+    assert pa_math.needs_vlm is True and "formula_or_math" in pa_math.escalation_reasons
+    assert analyze_digital_pdf_splice(extracted[0]) == ([], "single_column_clean")
+
+    pa_fin = analyze_page_from_lines(extracted[2].lines, None, 612, 792, native_text=True)
+    assert pa_fin.needs_vlm is True and "financial_table" in pa_fin.escalation_reasons
+    specs_fin, disp_fin = analyze_digital_pdf_splice(extracted[2])
+    assert disp_fin == "splice_tables" and any(s[0] == "table" for s in specs_fin)
+
+    pa_math_tbl = analyze_page_from_lines(extracted[3].lines, None, 612, 792, native_text=True)
+    assert pa_math_tbl.needs_vlm is True and "formula_or_math" in pa_math_tbl.escalation_reasons
+    assert analyze_digital_pdf_splice(extracted[3])[1] == "splice_tables"
+
+    # 2. Vector path_count guard in analyze_digital_pdf_splice: <100 allowed, >=100 refused ("vector_dense").
+    clean_p = extracted[1]
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=0)) == ([], "single_column_clean")
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=99)) == ([], "single_column_clean")
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=100)) == ([], "vector_dense")
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=513)) == ([], "vector_dense")
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=0), max_single_column_clean_paths=0) == (
+        [],
+        "vector_dense",
+    )
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=100), max_single_column_clean_paths=120) == (
+        [],
+        "single_column_clean",
+    )
+    # Compact vector-ruled embedded table (>=100 paths) still splices cleanly when table rows ARE detected.
+    specs_vec_tbl, disp_vec_tbl = analyze_digital_pdf_splice(dc_replace(extracted[2], path_count=150))
+    assert disp_vec_tbl == "splice_tables" and any(s[0] == "table" for s in specs_vec_tbl)
+
+    # 3. End-to-end AutoOCRPipeline(backend="auto", region_routing=True):
+    #    - Page 0 (formula_or_math) -> full-page VLM (NOT native bypass)
+    #    - Page 1 (clean prose) -> native bypass (fast path preserved!)
+    #    - Page 2 (financial_table + compact table) -> hybrid digital splice preserved!
+    #    - Page 3 (formula_or_math + compact table) -> full-page VLM (NOT splice!)
+    vision_seen: list[int] = []
+    ovis_full_seen: list[int] = []
+    ovis_crop_calls = 0
+
+    class _SpyVisionEscalate:
+        def recognize_image(self, _src: Any, *, page_index: int = 0, **_kw: Any) -> OCRResult:
+            vision_seen.append(int(page_index))
+            return OCRResult(
+                text="vision stub",
+                raw_text="vision stub",
+                backend_used="apple-vision:stub",
+                page_index=int(page_index),
+                analysis=PageAnalysis(
+                    width=1000,
+                    height=1400,
+                    line_count=10,
+                    char_count=400,
+                    digit_ratio=0.05,
+                    currency_hits=0,
+                    mean_confidence=0.98,
+                    low_conf_line_ratio=0.0,
+                    median_line_height=0.015,
+                    inferred_rotation_cw=0,
+                    ink_crop_box_px=None,
+                    ink_area_ratio=0.6,
+                    estimated_columns=1,
+                    table_score=0.1,
+                    needs_vlm=True,
+                    escalation_reasons=("formula_or_math",),
+                ),
+            )
+
+        def recognize_images(self, srcs: Sequence[Any], *, page_indices: Sequence[int] | None = None, **kw: Any) -> list[OCRResult]:
+            idxs = list(range(len(srcs))) if page_indices is None else [int(i) for i in page_indices]
+            return [self.recognize_image(s, page_index=i, **kw) for s, i in zip(srcs, idxs)]
+
+    class _SpyOvisFullAndSplice:
+        def ocr_image(self, _src: Any, *, page_index: int = 0, min_pixels: int | None = None, **_kw: Any) -> OCRResult:
+            nonlocal ovis_crop_calls
+            if min_pixels == 4096:
+                ovis_crop_calls += 1
+                return OCRResult(
+                    text="| Division | FY2025 | FY2026 |\n| --- | --- | --- |\n| Cloud Services | $1,250.00 | $1,680.00 |",
+                    raw_text="table",
+                    backend_used="ovis:stub",
+                    page_index=int(page_index),
+                    timings=OCRTimings(decode_ms=3.0, total_ms=6.0, generated_tokens=20),
+                )
+            ovis_full_seen.append(int(page_index))
+            return OCRResult(
+                text=f"VLM full page {page_index}",
+                raw_text=f"VLM full page {page_index}",
+                backend_used="ovis:stub",
+                page_index=int(page_index),
+                timings=OCRTimings(decode_ms=5.0, total_ms=10.0, generated_tokens=30),
+            )
+
+        def ocr_images(self, srcs: Sequence[Any], *, page_indices: Sequence[int] | None = None, **kw: Any) -> list[OCRResult]:
+            idxs = list(range(len(srcs))) if page_indices is None else [int(i) for i in page_indices]
+            return [self.ocr_image(s, page_index=i, **kw) for s, i in zip(srcs, idxs)]
+
+    with AutoOCRPipeline(
+        backend="auto",
+        region_routing=True,
+        vision_ocr=_SpyVisionEscalate(),
+        ovis_engine=_SpyOvisFullAndSplice(),
+    ) as pipe:
+        outs = pipe.ocr_pdf(pdf_path, dpi=100)
+
+    assert [r.backend_used for r in outs] == [
+        "ovis:stub",
+        "native",
+        "ovis:stub+native-splice",
+        "ovis:stub",
+    ]
+    assert vision_seen == [0, 3]
+    assert ovis_full_seen == [0, 3]
+    assert ovis_crop_calls == 1
+
+    # 4. Pipeline `single_column_clean` guard on `financial_table` (0 paths) AND vector-grid (`path_count=100`
+    #    with only `multi_column_table`), plus exact below-threshold (`path_count=99`, `two_column_layout` -> native).
+    synth_pages = [
+        dc_replace(clean_p, page_index=0, path_count=0),    # financial_table + single_column_clean -> MUST escalate!
+        dc_replace(clean_p, page_index=1, path_count=100),  # multi_column_table + 100 paths -> vector_dense -> MUST escalate!
+        dc_replace(clean_p, page_index=2, path_count=99),   # two_column_layout + 99 paths -> single_column_clean -> native!
+    ]
+    reasons_by_idx = {
+        0: ("financial_table",),
+        1: ("multi_column_table",),
+        2: ("two_column_layout",),
+    }
+
+    def _fake_extract(_p: Any, page_indices: Any = None):
+        return synth_pages
+
+    call_idx = {"n": 0}
+
+    def _fake_analyze(lines: Any, img: Any, w: int, h: int, *, native_text: bool = False):
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        return PageAnalysis(
+            width=w,
+            height=h,
+            line_count=len(lines),
+            char_count=400,
+            digit_ratio=0.05,
+            currency_hits=5 if idx == 0 else 0,
+            mean_confidence=1.0,
+            low_conf_line_ratio=0.0,
+            median_line_height=0.015,
+            inferred_rotation_cw=0,
+            ink_crop_box_px=None,
+            ink_area_ratio=0.6,
+            estimated_columns=3 if idx < 2 else 2,
+            table_score=0.6,
+            needs_vlm=True,
+            escalation_reasons=reasons_by_idx[idx],
+        )
+
+    vision_seen.clear()
+    ovis_full_seen.clear()
+    ovis_crop_calls = 0
+    monkeypatch.setattr(pipeline_mod, "extract_native_pdf_text", _fake_extract)
+    monkeypatch.setattr(pipeline_mod, "analyze_page_from_lines", _fake_analyze)
+    with AutoOCRPipeline(
+        backend="auto",
+        region_routing=True,
+        vision_ocr=_SpyVisionEscalate(),
+        ovis_engine=_SpyOvisFullAndSplice(),
+    ) as pipe:
+        monkeypatch.setattr(
+            pipe,
+            "_render_pdf_subset",
+            lambda _p, *, dpi, page_indices=None, **_kw: (
+                [Image.new("RGB", (100, 100), "white") for _ in (page_indices or [])],
+                list(page_indices or []),
+                1.0,
+            ),
+        )
+        outs_synth = pipe.ocr_pdf(pdf_path, dpi=100)
+
+    assert [r.backend_used for r in outs_synth] == ["ovis:stub", "ovis:stub", "native"]
+    assert vision_seen == [0, 1]
+    assert ovis_full_seen == [0, 1]
+    assert ovis_crop_calls == 0
+
+    # 5. Vision-path `extract_escalation_regions` honors `analysis.escalation_reasons` for `formula_or_math`.
+    vis_math_tbl = OCRResult(
+        text="math + table",
+        raw_text="math + table",
+        backend_used="apple-vision:accurate:b3",
+        lines=extracted[3].lines,
+        analysis=pa_math_tbl,
+    )
+    assert extract_escalation_regions(vis_math_tbl, (1000, 1400)) == ([], False)
+    segs_opt_in, ok_opt_in = extract_escalation_regions(vis_math_tbl, (1000, 1400), allow_formula_regions=True)
+    assert ok_opt_in is True and any(s.kind == "table" for s in segs_opt_in)

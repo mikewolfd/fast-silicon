@@ -36,6 +36,9 @@ REGION_FORMULA_PROMPT: str = (
 # Small region crops (<256x256) blow up N_vis 1.65x-2.31x under default min_pixels=65536;
 # pass min_pixels=REGION_CROP_MIN_PIXELS (4096 = 64x64) to keep crop ViT work proportional to area.
 REGION_CROP_MIN_PIXELS: int = 4096
+# Vector-ruled tables and diagrams draw >= 100 vector paths on zero-image digital PDFs even when
+# text-line heuristics miss table cells; refuse `single_column_clean` certification at/above this count.
+SINGLE_COLUMN_CLEAN_MAX_PATHS: int = 100
 
 _MATH_SYMBOL_RE = re.compile(
     r"[=±×÷≤≥≠≈∞∑∏∫∂∇√∈∉⊂⊃∪∩→←⇒⇔∀∃αβγδεζηθλμνξπρστφχψωΓΔΘΛΞΠΣΦΨΩ^_\\]|"
@@ -614,10 +617,14 @@ def _passes_region_guards(
     min_prose_lines: int,
     max_vlm_row_frac: float,
     allow_formula_regions: bool,
+    path_count: int = 0,
+    max_single_column_clean_paths: int = SINGLE_COLUMN_CLEAN_MAX_PATHS,
 ) -> tuple[bool, str]:
     """Validate that VLM regions are compact, non-fragmented, and leave enough clean prose."""
     vlm_groups = [g for g in grouped if g[0] != "prose"]
     if not vlm_groups:
+        if int(path_count) >= max(0, int(max_single_column_clean_paths)):
+            return False, "vector_dense"
         return False, "single_column_clean"
     if not allow_formula_regions and any(g[0] == "formula" for g in vlm_groups):
         return False, "formula_or_complex"
@@ -666,15 +673,18 @@ def analyze_digital_pdf_splice(
     min_prose_lines: int = 4,
     max_vlm_row_frac: float = 0.55,
     allow_formula_regions: bool = False,
+    max_single_column_clean_paths: int = SINGLE_COLUMN_CLEAN_MAX_PATHS,
 ) -> tuple[list[tuple[RegionKind, str | None, tuple[float, float, float, float] | None, str | None, int]], str]:
     """Classify a clean digital PDF page for native fast-path, VLM table crop splice, or full-page escalation.
 
     Returns `(segment_specs, disposition)` where `disposition` is one of:
       - `"not_eligible"`: missing lines, control/garbled text, or embedded images (`image_count > 0`)
       - `"multi_column"`: genuine multi-column prose detected -> escalate cleanly full-page
-      - `"single_column_clean"`: verified clean single-column prose with zero table regions -> pure native fast path
+      - `"single_column_clean"`: verified clean single-column prose with zero table regions and
+        `path_count < max_single_column_clean_paths` -> pure native fast path
       - `"splice_tables"`: clean single-column prose + compact embedded table(s) -> native prose + VLM crops
-      - `"table_heavy"` / `"formula_or_complex"`: full-page / dense table or math page -> escalate full-page
+      - `"table_heavy"` / `"formula_or_complex"` / `"vector_dense"`: full-page / dense table, math,
+        or dense vector-path (`path_count >= max_single_column_clean_paths`) page -> escalate full-page
     Each `segment_specs` element is `(kind, markdown, norm_box, prompt, line_count)`.
     """
     if (
@@ -695,6 +705,9 @@ def analyze_digital_pdf_splice(
     if not grouped:
         return [], "not_eligible"
 
+    path_count = int(getattr(page, "path_count", 0) or 0)
+    eff_max_clean_paths = max(0, int(max_single_column_clean_paths))
+
     ok_guards, reason = _passes_region_guards(
         grouped,
         row_kinds,
@@ -703,6 +716,8 @@ def analyze_digital_pdf_splice(
         min_prose_lines=min_prose_lines,
         max_vlm_row_frac=max_vlm_row_frac,
         allow_formula_regions=allow_formula_regions,
+        path_count=path_count,
+        max_single_column_clean_paths=eff_max_clean_paths,
     )
     if not ok_guards:
         return [], reason
@@ -727,6 +742,8 @@ def analyze_digital_pdf_splice(
     if total_norm_area >= float(max_total_region_area_frac):
         return [], "table_heavy"
     if not any(s[0] != "prose" for s in specs):
+        if path_count >= eff_max_clean_paths:
+            return [], "vector_dense"
         return [], "single_column_clean"
     return specs, "splice_tables"
 
@@ -759,6 +776,8 @@ def extract_escalation_regions(
     if vision_res.analysis is not None:
         reasons = set(vision_res.analysis.escalation_reasons)
         if reasons & {"low_vision_confidence", "tiny_font_scan", "blank_fill_form", "dot_leader_toc"}:
+            return [], False
+        if (not allow_formula_regions) and ("formula_or_math" in reasons):
             return [], False
 
     if not allow_multi_column and _detect_multi_column_prose(vision_res.lines):

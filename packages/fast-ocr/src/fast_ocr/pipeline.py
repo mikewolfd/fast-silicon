@@ -3212,12 +3212,14 @@ class AutoOCRPipeline:
                     and fmt == "markdown"
                     and can_native_eligible
                     and not two_col_bypassed
-                    and not (native_reasons & {"blank_fill_form", "dot_leader_toc"})
+                    and not (native_reasons & {"blank_fill_form", "dot_leader_toc", "formula_or_math"})
                     and p.lines
                     and p.image_count == 0
                 ):
                     specs, disp = analyze_digital_pdf_splice(p)
-                    if disp == "single_column_clean":
+                    # Never let `single_column_clean` override a `financial_table` escalation (nor
+                    # `formula_or_math`, excluded above), while still allowing compact table splicing.
+                    if disp == "single_column_clean" and "financial_table" not in native_reasons:
                         layout_needs_vlm = False
                     elif disp == "splice_tables" and specs:
                         hybrid_entries.append((p, native_pa, specs))
