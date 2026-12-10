@@ -208,13 +208,14 @@ def _snapshot_weight_bytes(snap_path):
         return None
     total = 0
     for pattern in ("*.safetensors", "*.npz", "pytorch_model*.bin"):
-        files = list(p.glob(pattern))
-        if files:
-            for fp in files:
-                try:
-                    total += int(fp.stat().st_size)
-                except OSError:
-                    pass
+        for fp in p.glob(pattern):
+            if not fp.is_file():
+                continue
+            try:
+                total += int(fp.stat().st_size)
+            except OSError:
+                pass
+        if total > 0:
             break
     return total if total > 0 else None
 
@@ -925,7 +926,14 @@ elif pkg == "fast-decision-models":
     except (ImportError, FileNotFoundError) as exc:
         skip(str(exc))
     if isinstance(result, dict):
-        result.setdefault("roofline_bw_warnings", collected_bw_warnings)
+        raw_existing = result.get("roofline_bw_warnings")
+        if isinstance(raw_existing, (list, tuple)):
+            existing_bw = list(raw_existing)
+        elif isinstance(raw_existing, (dict, str)):
+            existing_bw = [raw_existing]
+        else:
+            existing_bw = []
+        result["roofline_bw_warnings"] = [*existing_bw, *collected_bw_warnings]
     print(json.dumps(result, allow_nan=False), flush=True)
 elif pkg.startswith("coreml-"):
     sys.path.insert(0, cfg["scripts_dir"])
@@ -943,7 +951,14 @@ elif pkg.startswith("coreml-"):
     except FileNotFoundError as exc:
         skip(str(exc))
     if isinstance(result, dict):
-        result.setdefault("roofline_bw_warnings", collected_bw_warnings)
+        raw_existing = result.get("roofline_bw_warnings")
+        if isinstance(raw_existing, (list, tuple)):
+            existing_bw = list(raw_existing)
+        elif isinstance(raw_existing, (dict, str)):
+            existing_bw = [raw_existing]
+        else:
+            existing_bw = []
+        result["roofline_bw_warnings"] = [*existing_bw, *collected_bw_warnings]
     print(json.dumps(result), flush=True)
 else:
     skip(f"no public runner registered for {pkg}")

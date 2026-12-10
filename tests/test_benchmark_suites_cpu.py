@@ -3851,6 +3851,14 @@ def test_public_baselines_preserves_roofline_bw_warnings_and_working_set_cpu(
     assert snapshot_weight_bytes(str(snap_dir)) == 3072
     assert snapshot_weight_bytes(str(tmp_path / "missing")) is None
 
+    # Empty / directory .safetensors entries must be ignored so fallback .npz weights are measured.
+    fallback_snap = tmp_path / "fallback_snap"
+    fallback_snap.mkdir()
+    (fallback_snap / "dir.safetensors").mkdir()
+    (fallback_snap / "empty.safetensors").write_bytes(b"")
+    (fallback_snap / "weights.npz").write_bytes(b"\x00" * 2048)
+    assert snapshot_weight_bytes(str(fallback_snap)) == 2048
+
     # 2. MLX ABBA path (mocked mlx.core, 0 GPU) preserves roofline_bw_warnings & existing keys from interleaved_abba.
     fake_mx = types.ModuleType("mlx.core")
     fake_mx.synchronize = lambda: None  # type: ignore[attr-defined]
