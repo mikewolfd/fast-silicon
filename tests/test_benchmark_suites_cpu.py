@@ -923,14 +923,22 @@ def test_killpg_timeout_kills_grandchild_and_capabilities_timeout(
         time.sleep(0.05)
     assert dead, f"grandchild pid {gc_pid} survived run_subprocess_with_killpg timeout"
 
-    # Capabilities coordinator uses run_subprocess_with_killpg and fails cleanly on timeout.
+    # Capabilities coordinator uses run_isolated_json_worker (killpg on timeout) and fails cleanly on timeout.
     monkeypatch.setattr(cap, "_hw_lock", cap._null_ctx)
     monkeypatch.setattr(cap, "check_system_quiescence", lambda: [])
 
-    def _raise_to(*_a, **_kw):
-        raise subprocess.TimeoutExpired(cmd=["python"], timeout=1)
+    def _fake_timed_out_worker(*_a, **_kw):
+        return {
+            "timed_out": True,
+            "returncode": None,
+            "stdout": "",
+            "stderr": "",
+            "stderr_tail": "",
+            "payload": None,
+            "skipped": False,
+        }
 
-    monkeypatch.setattr(cap, "run_subprocess_with_killpg", _raise_to)
+    monkeypatch.setattr(cap, "run_isolated_json_worker", _fake_timed_out_worker)
     rc = cap.main(["--suites", "parallel-coreml", "--allow-contended", "--timeout-sec", "1"])
     assert rc == 1
     assert "timeout (1s)" in capsys.readouterr().out

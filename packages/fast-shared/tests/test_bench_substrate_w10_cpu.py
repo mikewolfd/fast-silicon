@@ -211,7 +211,10 @@ def test_validation_lock_exception_cleanup_custom_reentry_and_cross_lock_isolati
         assert isinstance(info_a, SwapWindowInfo)
         assert _is_flock_exclusively_held(lock_a) is True
         assert "M4_GPU_LOCK_HELD" not in os.environ
-        assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+        if not use_queue:
+            assert "FAST_SILICON_GPU_LOCK_HELD" not in os.environ
+        else:
+            assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") == os.path.realpath(str(lock_a))
         assert os.path.realpath(str(lock_a)) in os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "").split(os.pathsep)
 
         with gpu_validation_lock(lock_a, use_queue=use_queue, queue_root=q_root, poll_sec=0.02) as nested_a:

@@ -1863,7 +1863,7 @@ def is_gpu_lock_inherited(lock_path: str | Path) -> bool:
     if (
         (
             os.environ.get("M4_GPU_LOCK_HELD") == "1"
-            or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+            or (os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1" and not held_path)
         )
         and resolved == os.path.realpath(_DEFAULT_M4_LOCK_PATH)
     ):
