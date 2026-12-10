@@ -214,7 +214,7 @@ def _validate_d8_encoder_mode(val: str) -> str:
 
 
 def _validate_d8_int_not_bool(val: Any, name: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
         raise ValueError(f"Expected integer for {name}, got {val!r}")
     return int(val)
 
@@ -2728,7 +2728,7 @@ def _select_l5_d8_nax_plan(m_rows: int, *, dense_bm: int | None = None) -> _L5D8
       - ``M > 512``: ``BM=64, BN=64, 2x2 (128t, 9.0 KiB Ws)`` (`4.07x-4.25x`, optimal TG packing).
     """
     if dense_bm is not None:
-        bm = int(dense_bm)
+        bm = _validate_d8_int_not_bool(dense_bm, "dense_bm")
         if bm == 16:
             return _L5D8NaxPlan(bm=16, bn=32, wm=1, wn=1, sk=32, unroll_mma=True)
         if bm == 32:
@@ -3094,22 +3094,37 @@ def _build_l5_d8_naxtile_source(
     zero signed left-shift UB, and exact row-isolated NaN/Inf/tiny-normal IEEE-754 semantics.
     """
     b_val = _validate_bpw(bpw)
-    if bm % (wm * 16) != 0 or bn % (wn * 16) != 0:
-        raise ValueError(f"Invalid NAXTile ({bm}, {bn}) for WM={wm}, WN={wn}")
-    if sk not in (16, 32):
-        raise ValueError(f"Unsupported sk={sk}; expected 16 or 32")
+    bm_i = _validate_d8_int_not_bool(bm, "bm")
+    bn_i = _validate_d8_int_not_bool(bn, "bn")
+    wm_i = _validate_d8_int_not_bool(wm, "wm")
+    wn_i = _validate_d8_int_not_bool(wn, "wn")
+    sk_i = _validate_d8_int_not_bool(sk, "sk")
+    bk_pad_i = _validate_d8_int_not_bool(bk_padded, "bk_padded")
 
-    sm = bm // wm
-    sn = bn // wn
+    if bm_i <= 0 or bn_i <= 0 or wm_i <= 0 or wn_i <= 0:
+        raise ValueError(
+            f"NAXTile dimensions must be positive, got bm={bm_i}, bn={bn_i}, wm={wm_i}, wn={wn_i}"
+        )
+    if bk_pad_i < 64 or (bk_pad_i % 8) != 0:
+        raise ValueError(
+            f"bk_padded must be >= 64 and divisible by 8 (16 B row alignment), got {bk_pad_i}"
+        )
+    if bm_i % (wm_i * 16) != 0 or bn_i % (wn_i * 16) != 0:
+        raise ValueError(f"Invalid NAXTile ({bm_i}, {bn_i}) for WM={wm_i}, WN={wn_i}")
+    if sk_i not in (16, 32):
+        raise ValueError(f"Unsupported sk={sk_i}; expected 16 or 32")
+
+    sm = bm_i // wm_i
+    sn = bn_i // wn_i
     tm = sm // 16
     tn = sn // 16
-    tk = sk // 16
+    tk = sk_i // 16
     if tn % 2 != 0:
         raise ValueError(f"NAXTile 16x32x16 requires even TN=SN/16, got SN={sn} (TN={tn})")
-    threads = wm * wn * 32
-    if threads % bn != 0:
-        raise ValueError(f"threads={threads} must be divisible by bn={bn}")
-    tpr = threads // bn
+    threads = wm_i * wn_i * 32
+    if threads % bn_i != 0:
+        raise ValueError(f"threads={threads} must be divisible by bn={bn_i}")
+    tpr = threads // bn_i
     if tpr not in (1, 2, 4):
         raise ValueError(f"Unsupported threads_per_row={tpr}; expected 1, 2, or 4")
 
@@ -3119,17 +3134,29 @@ def _build_l5_d8_naxtile_source(
     dtag = _dtype_tag(dtype)
 
     if tpr in (2, 4):
-        # For 8-SG `BM=128, BN=64` (256t, tpr=4), first 4 SGs (tid < 128) decode coalesced 2t/row
-        # with zero SIMD divergence and minimum RM LUT / shuffle traffic (`0 B` spill, `4.41x`).
-        w_guard_open = "            if (tid < 128u) {\n" if tpr == 4 else ""
-        w_guard_close = "\n            }" if tpr == 4 else ""
+        active_w_threads = bn_i * 2
+        if tpr == 4:
+            if (active_w_threads % 32) != 0:
+                raise ValueError(
+                    f"tpr=4 requires active_w_threads=2*bn ({active_w_threads}) to be a multiple of 32 "
+                    "for SIMD-uniform simd_shuffle_xor"
+                )
+            w_guard_open = f"            if (tid < {active_w_threads}u) {{\n"
+            w_guard_close = "\n            }"
+            rn_expr = f"(tid < {active_w_threads}u) ? (tid >> 1u) : 0u"
+            rv_expr = f"(tid < {active_w_threads}u) && (row_g < N)"
+        else:
+            w_guard_open = ""
+            w_guard_close = ""
+            rn_expr = "tid >> 1u"
+            rv_expr = "(row_g < N)"
         w_setup = f"""
-    uint rn = (tid < 128u) ? (tid >> 1u) : 0u;
+    uint rn = {rn_expr};
     uint sub = tid & 1u;
     uint row_g = n_base + rn;
-    bool row_valid = (tid < 128u) && (row_g < N);
+    bool row_valid = {rv_expr};
     uint row_clamped = row_valid ? row_g : 0u;
-    threadgroup {op_t}* dst_w = Ws + rn * {bk_padded}u + (sub << 5u);
+    threadgroup {op_t}* dst_w = Ws + rn * {bk_pad_i}u + (sub << 5u);
 """
         if b_val == 4:
             w_body = f"""{w_guard_open}            auto wp = fused + ((size_t)row_clamped * num_groups + g) * 16u;
@@ -3190,7 +3217,7 @@ def _build_l5_d8_naxtile_source(
     uint row_g = n_base + rn;
     bool row_valid = (row_g < N);
     uint row_clamped = row_valid ? row_g : 0u;
-    threadgroup {op_t}* dst_w = Ws + rn * {bk_padded}u;
+    threadgroup {op_t}* dst_w = Ws + rn * {bk_pad_i}u;
 """
         if b_val == 4:
             w_body = f"""            if (row_valid) {{
@@ -3253,7 +3280,7 @@ def _build_l5_d8_naxtile_source(
         if not unroll_mma:
             lines: list[str] = [
                 "            D8_NAX_NO_UNROLL",
-                f"            for (int kk1 = 0; kk1 < 64; kk1 += {sk}) {{",
+                f"            for (int kk1 = 0; kk1 < 64; kk1 += {sk_i}) {{",
             ]
             for mm in range(tm):
                 for kk in range(tk):
@@ -3293,7 +3320,7 @@ def _build_l5_d8_naxtile_source(
             return "\n".join(lines)
 
         lines = []
-        for ks in range(0, 64, sk):
+        for ks in range(0, 64, sk_i):
             lines.append("            {")
             for mm in range(tm):
                 for kk in range(tk):
@@ -3342,9 +3369,9 @@ def _build_l5_d8_naxtile_source(
     )
 
     src = f"""
-    constexpr int BM = {bm};
-    constexpr int BN = {bn};
-    constexpr int BK_PAD = {bk_padded};
+    constexpr int BM = {bm_i};
+    constexpr int BN = {bn_i};
+    constexpr int BK_PAD = {bk_pad_i};
     constexpr short SM = {sm};
     constexpr short SN = {sn};
     using OutT = {out_t};
@@ -3364,10 +3391,10 @@ def _build_l5_d8_naxtile_source(
     uint num_groups = K >> 7u;
     uint num_halves = K >> 6u;
 
-    threadgroup {op_t} Ws[BN * BK_PAD];
+    alignas(16) threadgroup {op_t} Ws[BN * BK_PAD];
 
-    const short tm = SM * short(simd_gid / {wn}u);
-    const short tn = SN * short(simd_gid % {wn}u);
+    const short tm = SM * short(simd_gid / {wn_i}u);
+    const short tn = SN * short(simd_gid % {wn_i}u);
     const short sgp_sm = short(clamp(int(t_len) - int(tm), 0, int(SM)));
     const short sgp_sn = short(clamp(int(N) - int(n_base + uint(tn)), 0, int(SN)));
     const bool sg_active = (sgp_sm > 0) && (sgp_sn > 0);
@@ -3416,8 +3443,8 @@ def _build_l5_d8_naxtile_source(
     }}
 """
     kname = (
-        f"l5_d8_{b_val}bpw_naxtile_bm{bm}_bn{bn}_w{wm}x{wn}_sk{sk}"
-        f"_u{int(unroll_mma)}_rel{int(relaxed)}_pad{bk_padded}_{dtag}"
+        f"l5_d8_{b_val}bpw_naxtile_bm{bm_i}_bn{bn_i}_w{wm_i}x{wn_i}_sk{sk_i}"
+        f"_u{int(unroll_mma)}_rel{int(relaxed)}_pad{bk_pad_i}_{dtag}"
     )
     return src, kname
 
@@ -3566,7 +3593,10 @@ def l5_d8_qmm(
       - CPU default device / ``FAST_SILICON_CPU_ONLY=1``: exact pure-CPU NumPy dequantize + FP32
         matmul fallback.
       - Explicit ``backend == "nax"`` on Apple10: dispatches zero-``tg_x`` ``BK=64`` ``NAXTile``
-        (``Ws[BNx72] <= 9.0 KiB``, ``0 B`` Mach-O stack spill) for all ``M >= 1``.
+        (``Ws[BNx72] <= 9.0 KiB``, ``0 B`` Mach-O stack spill) for all ``M >= 1``. Note that
+        passing ``FP32`` inputs with explicit ``backend == "nax"`` casts NAX matmul operands to
+        ``BF16`` (accumulating and writing ``FP32``), whereas ``backend == "auto"`` keeps ``FP32``
+        on the exact FP32 QMV / MMA paths (``<= 1e-5`` parity).
       - ``M == 1`` (or explicit ``backend == "qmv"``):
           * ``BF16 / FP16``: zero-spill double-buffered ``4.25 KiB`` 15-bit integer-LUT QMV
             (`kl2_rn1_stream`, `152-169 GB/s` on M4 Pro).
@@ -3583,22 +3613,30 @@ def l5_d8_qmm(
     _require_mlx()
     b_val = _validate_bpw(bpw)
     eff_backend = _resolve_d8_backend(backend)
-    if isinstance(tiled_min_tokens, bool) or not isinstance(tiled_min_tokens, (int, np.integer)):
-        raise ValueError(f"Expected integer tiled_min_tokens, got {tiled_min_tokens!r}")
+    tmin_i = _validate_d8_int_not_bool(tiled_min_tokens, "tiled_min_tokens")
     if x_rot.ndim < 1:
         raise ValueError(f"Expected x_rot with at least 1 dim (..., K), got shape {x_rot.shape}")
     _dtype_tag(x_rot.dtype)
-    nax_capable = eff_backend == "nax" or (
-        eff_backend == "auto"
-        and _is_apple10_nax()
-        and _is_metal4_bf16_supported()
-        and x_rot.dtype in (mx.bfloat16, mx.float16)
-    )
+
+    def _is_nax_auto_eligible() -> bool:
+        return (
+            eff_backend == "auto"
+            and x_rot.dtype in (mx.bfloat16, mx.float16)
+            and _is_apple10_nax()
+            and _is_metal4_bf16_supported()
+        )
+
     if dense_bm is not None:
-        valid_bms = (16, 32, 64, 128) if nax_capable else (16, 32)
-        if isinstance(dense_bm, bool) or not isinstance(dense_bm, (int, np.integer)) or int(dense_bm) not in valid_bms:
-            raise ValueError(f"Expected dense_bm in (None, {', '.join(str(v) for v in valid_bms)}), got {dense_bm!r}")
-        dense_bm = int(dense_bm)
+        if isinstance(dense_bm, (bool, np.bool_)) or not isinstance(dense_bm, (int, np.integer)):
+            raise ValueError(f"Expected integer dense_bm, got {dense_bm!r}")
+        dbm_i = int(dense_bm)
+        if dbm_i in (16, 32):
+            dense_bm = dbm_i
+        elif dbm_i in (64, 128) and (eff_backend == "nax" or _is_nax_auto_eligible()):
+            dense_bm = dbm_i
+        else:
+            valid_str = "16, 32, 64, 128" if eff_backend == "nax" else "16, 32"
+            raise ValueError(f"Expected dense_bm in (None, {valid_str}), got {dense_bm!r}")
     n_dim, k_dim = _infer_l5_d8_fused_shape(fused, b_val)
     if int(x_rot.shape[-1]) != k_dim:
         raise ValueError(f"x_rot last dim {x_rot.shape[-1]} != weight K={k_dim}")
@@ -3617,7 +3655,7 @@ def l5_d8_qmm(
         m_rows,
         x_2d.dtype,
         eff_backend=eff_backend,
-        tiled_min_tokens=int(tiled_min_tokens),
+        tiled_min_tokens=tmin_i,
         dense_bm=dense_bm,
     ):
         out_2d = _run_l5_d8_mt_lut(
@@ -3631,7 +3669,7 @@ def l5_d8_qmm(
         return out_2d if out_prefix == (m_rows,) else out_2d.reshape(*out_prefix, n_dim)
 
     use_qmv = eff_backend == "qmv" or (
-        eff_backend != "nax" and m_rows < max(1, int(tiled_min_tokens)) and dense_bm is None
+        eff_backend != "nax" and m_rows < max(1, tmin_i) and dense_bm is None
     )
     if use_qmv:
         if x_2d.dtype in (mx.bfloat16, mx.float16):
@@ -3659,9 +3697,7 @@ def l5_d8_qmm(
         )
         return out_2d if out_prefix == (m_rows,) else out_2d.reshape(*out_prefix, n_dim)
 
-    if eff_backend == "nax" or (
-        nax_capable and (dense_bm is not None or m_rows >= DEFAULT_L5_D8_NAX_MIN_TOKENS)
-    ):
+    if eff_backend == "nax" or _is_nax_auto_eligible():
         out_2d = _run_l5_d8_nax(
             x_2d,
             fused,

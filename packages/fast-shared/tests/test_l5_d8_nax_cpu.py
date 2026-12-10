@@ -221,7 +221,12 @@ def test_l5_d8_nax_dispatch_on_mocked_apple10_and_apple9(
     assert y_m0.shape == (0, 64) and y_n0.shape == (16, 0)
     assert dispatched == []
 
-    # 7. 1D & 3D shapes preserve prefix under NAXTile
+    # 7. Explicit tiled_min_tokens <= 1 at M=1 on Apple10 backend='auto' hits NAXTile (never Apple9 MMA)
+    dispatched.clear()
+    y_t1 = l5_d8_qmm(mx.zeros((1, 128), dtype=mx.bfloat16), f4, bpw=4, backend="auto", tiled_min_tokens=1)
+    assert y_t1.shape == (1, 64) and dispatched == [("nax", (4, 1, 16, 32, 1, 1))]
+
+    # 8. 1D & 3D shapes preserve prefix under NAXTile
     dispatched.clear()
     y_1d = l5_d8_qmm(mx.zeros((128,), dtype=mx.bfloat16), f4, bpw=4, backend="nax")
     assert y_1d.shape == (64,) and dispatched[0][0] == "nax"
@@ -243,15 +248,18 @@ def test_l5_d8_nax_dispatch_on_mocked_apple10_and_apple9(
 def test_l5_d8_nax_respects_cpu_only_env_on_mocked_apple10(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`FAST_SILICON_CPU_ONLY=1` must prevent NAXTile dispatch even on mocked Apple10 GPU."""
+    """`FAST_SILICON_CPU_ONLY=1` must prevent NAXTile dispatch and defer hardware probing on `auto`."""
+    import fast_shared.hw_check as hw_check
+
     monkeypatch.setenv("FAST_SILICON_CPU_ONLY", "1")
     monkeypatch.setattr(d8, "_METAL_AVAILABLE", True)
     monkeypatch.setattr(d8.mx, "default_device", lambda: d8.mx.gpu)
-    monkeypatch.setattr(d8, "_is_apple10_nax", lambda: True)
-    monkeypatch.setattr(d8, "_is_metal4_bf16_supported", lambda: True)
 
     def _forbid(*_a: Any, **_kw: Any) -> Any:
         raise AssertionError("NAXTile must not be invoked when FAST_SILICON_CPU_ONLY=1")
+
+    def _forbid_probe(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Hardware/Metal probe must not run under FAST_SILICON_CPU_ONLY=1 for backend='auto'")
 
     monkeypatch.setattr(d8, "_run_l5_d8_nax", _forbid)
     monkeypatch.setattr(d8, "_run_l5_d8_mt_lut", _forbid)
@@ -262,10 +270,23 @@ def test_l5_d8_nax_respects_cpu_only_env_on_mocked_apple10(
     fused = mx.array(d8.quantize_l5_d8_g128_np(w_np, bpw=4, fwht_block=0), dtype=mx.uint32)
     x_mx = mx.array((rng.standard_normal((16, 128)) * 0.2).astype(np.float32), dtype=mx.bfloat16)
 
-    for bk in ("nax", "auto"):
-        y = l5_d8_qmm(x_mx, fused, bpw=4, backend=bk)
-        mx.eval(y)  # guard: allow-eval
-        assert y.shape == (16, 12)
+    # backend='auto' under FAST_SILICON_CPU_ONLY=1 must NEVER touch Metal or probe_host_hardware()
+    monkeypatch.setattr(d8, "_is_apple10_nax", _forbid_probe)
+    monkeypatch.setattr(d8, "_is_metal4_bf16_supported", _forbid_probe)
+    monkeypatch.setattr(hw_check, "probe_host_hardware", _forbid_probe)
+    for dbm in (None, 16, 32):
+        y_auto = l5_d8_qmm(x_mx, fused, bpw=4, backend="auto", dense_bm=dbm)
+        mx.eval(y_auto)  # guard: allow-eval
+        assert y_auto.shape == (16, 12)
+    y_empty = l5_d8_qmm(mx.zeros((0, 128), dtype=mx.bfloat16), fused, bpw=4, backend="auto")
+    assert y_empty.shape == (0, 12)
+
+    # Explicit backend='nax' on mocked Apple10 still honors FAST_SILICON_CPU_ONLY=1 CPU fallback
+    monkeypatch.setattr(d8, "_is_apple10_nax", lambda: True)
+    monkeypatch.setattr(d8, "_is_metal4_bf16_supported", lambda: True)
+    y_nax = l5_d8_qmm(x_mx, fused, bpw=4, backend="nax")
+    mx.eval(y_nax)  # guard: allow-eval
+    assert y_nax.shape == (16, 12)
 
     lin = L5D8Linear(fused, bpw=4, input_transform="none", backend="nax")
     y_lin = lin(x_mx)
@@ -335,23 +356,55 @@ def test_l5_d8_naxtile_msl_hygiene_and_metal4_guards(
     assert neg_shift_re.search(hdr) is None
     assert neg_shift_re.search(src) is None
 
-    # Correct operand & output types
+    # Correct operand & output types with explicit 16-byte alignment on Ws
     expected_op = "half" if dtype == mx.float16 else "bfloat"
     expected_out = "half" if dtype == mx.float16 else ("bfloat" if dtype == mx.bfloat16 else "float")
-    assert f"threadgroup {expected_op} Ws[BN * BK_PAD];" in src
+    assert f"alignas(16) threadgroup {expected_op} Ws[BN * BK_PAD];" in src
     assert f"using OutT = {expected_out};" in src
 
 
 def test_l5_d8_nax_plan_and_source_fail_closed_validation() -> None:
-    for bad_bm in (0, 8, 24, 256):
+    for bad_bm in (0, 8, 24, 256, True, np.bool_(True)):
         with pytest.raises(ValueError, match="dense_bm"):
-            d8._select_l5_d8_nax_plan(16, dense_bm=bad_bm)
+            d8._select_l5_d8_nax_plan(16, dense_bm=bad_bm)  # type: ignore[arg-type]
+    # Zero / negative / bool / misaligned bk_padded guards
+    for kw in (
+        {"bm": 0, "bn": 64, "wm": 2, "wn": 2, "sk": 32},
+        {"bm": 64, "bn": 0, "wm": 2, "wn": 2, "sk": 32},
+        {"bm": 64, "bn": 64, "wm": 0, "wn": 2, "sk": 32},
+        {"bm": 64, "bn": 64, "wm": 2, "wn": 0, "sk": 32},
+        {"bm": -64, "bn": 64, "wm": 2, "wn": 2, "sk": 32},
+        {"bm": True, "bn": 64, "wm": 2, "wn": 2, "sk": 32},
+        {"bm": 64, "bn": np.bool_(True), "wm": 2, "wn": 2, "sk": 32},
+        {"bm": 64, "bn": 64, "wm": 2, "wn": 2, "sk": 32, "bk_padded": 66},
+        {"bm": 64, "bn": 64, "wm": 2, "wn": 2, "sk": 32, "bk_padded": 56},
+        {"bm": 64, "bn": 64, "wm": 2, "wn": 2, "sk": 32, "bk_padded": True},
+    ):
+        with pytest.raises(ValueError):
+            d8._build_l5_d8_naxtile_source(bpw=4, dtype=mx.bfloat16, **kw)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Invalid NAXTile"):
         d8._build_l5_d8_naxtile_source(bpw=4, bm=24, bn=64, wm=2, wn=2, sk=32, dtype=mx.bfloat16)
     with pytest.raises(ValueError, match="Unsupported sk"):
         d8._build_l5_d8_naxtile_source(bpw=4, bm=64, bn=64, wm=2, wn=2, sk=8, dtype=mx.bfloat16)
     with pytest.raises(ValueError, match="even TN"):
         d8._build_l5_d8_naxtile_source(bpw=4, bm=32, bn=32, wm=2, wn=2, sk=32, dtype=mx.bfloat16)
+
+    # Non-64 BN parameterized active_w_threads = 2 * bn (never hardcoded 128u!)
+    # 1) bn=32, wm=4, wn=1 -> threads=128, tpr=4, active_w_threads=64 (SIMD-uniform 2 SGs)
+    src_bn32, _ = d8._build_l5_d8_naxtile_source(
+        bpw=4, bm=64, bn=32, wm=4, wn=1, sk=32, dtype=mx.bfloat16
+    )
+    assert "if (tid < 64u)" in src_bn32
+    assert "(tid < 64u) ? (tid >> 1u) : 0u" in src_bn32
+    assert "tid < 128u" not in src_bn32
+
+    # 2) bn=128, wm=4, wn=2 -> threads=256, tpr=2 (all 256 threads active, zero 128u clamp!)
+    src_bn128, _ = d8._build_l5_d8_naxtile_source(
+        bpw=4, bm=64, bn=128, wm=4, wn=2, sk=32, dtype=mx.bfloat16
+    )
+    assert "tid < 128u" not in src_bn128
+    assert "uint rn = tid >> 1u;" in src_bn128
+    assert "bool row_valid = (row_g < N);" in src_bn128
 
 
 # ---------------------------------------------------------------------------
@@ -380,7 +433,7 @@ def test_l5_d8_nax_live_apple10_parity_and_edge_cases() -> None:
             mx.eval(y_n0)  # guard: allow-eval
             assert y_n0.shape == (17, 0)
 
-            for n_d, k_d in ((1, 128), (65, 384), (131, 384)):
+            for n_d, k_d in ((1, 128), (64, 128), (65, 384), (131, 384)):
                 w_np = (rng.standard_normal((n_d, k_d)) * 0.05).astype(np.float32)
                 fused = d8.quantize_l5_d8_g128_metal(
                     mx.array(w_np, dtype=mx.float32), bpw=bpw, input_transform="none"  # guard: allow-fp32
@@ -388,7 +441,8 @@ def test_l5_d8_nax_live_apple10_parity_and_edge_cases() -> None:
                 mx.eval(fused)  # guard: allow-eval
                 for dt in (mx.bfloat16, mx.float16):
                     tol = 1e-2 if dt == mx.bfloat16 else 2e-3
-                    for m_r in (1, 17, 65):
+                    # Includes M=64 & M=128 on N=64/131 so BM=64 & BM=128 tgp_aligned==true execute live
+                    for m_r in (1, 17, 64, 65, 128):
                         x_mx = mx.array((rng.standard_normal((m_r, k_d)) * 0.2).astype(np.float32), dtype=dt)
                         mx.eval(x_mx)  # guard: allow-eval
                         y_cpu = d8._l5_d8_qmm_cpu(x_mx, fused, bpw=bpw)
@@ -398,6 +452,20 @@ def test_l5_d8_nax_live_apple10_parity_and_edge_cases() -> None:
                         y_np = np.asarray(y_nax.astype(mx.float32))  # guard: allow-fp32
                         assert int(np.sum(~np.isfinite(y_np))) == 0
                         assert float(np.max(np.abs(y_np - y_ref))) <= tol
+
+            # Explicit backend='nax' on FP32 inputs (BF16 NAX compute -> FP32 output)
+            w_f32 = (rng.standard_normal((64, 256)) * 0.05).astype(np.float32)
+            f_f32 = d8.quantize_l5_d8_g128_metal(
+                mx.array(w_f32, dtype=mx.float32), bpw=bpw, input_transform="none"  # guard: allow-fp32
+            )
+            x_f32 = mx.array((rng.standard_normal((64, 256)) * 0.2).astype(np.float32), dtype=mx.float32)  # guard: allow-fp32
+            y_f32_cpu = d8._l5_d8_qmm_cpu(x_f32, f_f32, bpw=bpw)
+            y_f32_nax = l5_d8_qmm(x_f32, f_f32, bpw=bpw, backend="nax")
+            mx.eval(y_f32_cpu, y_f32_nax)  # guard: allow-eval
+            assert y_f32_nax.dtype == mx.float32  # guard: allow-fp32
+            y_f32_np = np.asarray(y_f32_nax)
+            assert int(np.sum(~np.isfinite(y_f32_np))) == 0
+            assert float(np.max(np.abs(y_f32_np - np.asarray(y_f32_cpu)))) <= 1e-2
 
             # NaN / Inf / tiny-normal isolation
             f_edge = d8.quantize_l5_d8_g128_metal(

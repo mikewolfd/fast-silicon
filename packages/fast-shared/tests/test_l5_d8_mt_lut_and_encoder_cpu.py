@@ -177,11 +177,19 @@ def test_l5_d8_cpu_only_env_and_rht_fallback(monkeypatch: pytest.MonkeyPatch) ->
     def _forbid(*_a: Any, **_kw: Any) -> Any:
         raise AssertionError("Metal path must not be invoked when FAST_SILICON_CPU_ONLY=1")
 
+    def _forbid_hw_probe(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Hardware/Metal probe must not run under FAST_SILICON_CPU_ONLY=1 for backend='auto'")
+
+    import fast_shared.hw_check as hw_check
+
     monkeypatch.setattr(d8, "_quantize_l5_d8_gpu_chunk", _forbid)
     monkeypatch.setattr(d8, "_run_l5_d8_mt_lut", _forbid)
     monkeypatch.setattr(d8, "_run_l5_d8_nax", _forbid)
     monkeypatch.setattr(d8, "_get_l5_d8_lut_qmv_kernel", _forbid)
     monkeypatch.setattr(d8, "_get_l5_d8_mma_kernel", _forbid)
+    monkeypatch.setattr(d8, "_is_apple10_nax", _forbid_hw_probe)
+    monkeypatch.setattr(d8, "_is_metal4_bf16_supported", _forbid_hw_probe)
+    monkeypatch.setattr(hw_check, "probe_host_hardware", _forbid_hw_probe)
     import fast_shared.l5_metal as l5_metal
 
     monkeypatch.setattr(l5_metal, "rht4096_metal", _forbid)
