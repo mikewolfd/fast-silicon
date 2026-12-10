@@ -1375,12 +1375,38 @@ class BoPFAgedSJFPolicy:
         *,
         owner_configs: Mapping[str, OwnerConfig] | None = None,
         owner_usage_sec: Mapping[str, float] | None = None,
+        coordinator_draining_for_restart: bool = False,
+        restart_remaining_timeout_sec: float | None = None,
+        restart_waiting_job_ids: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         """Explain effective queue rank and per-node eligibility for ``status --why``."""
         active_by_node: dict[str, list[JobRecord]] = {}
         for aj in active_jobs:
             if aj.state == JobState.RUNNING and aj.node_id:
                 active_by_node.setdefault(aj.node_id, []).append(aj)
+
+        restart_pause_desc: str | None = None
+        if coordinator_draining_for_restart:
+            detail_parts: list[str] = []
+            w_ids = [str(x).strip() for x in restart_waiting_job_ids if str(x).strip()]
+            if not w_ids:
+                w_ids = sorted(
+                    aj.job_id for aj in active_jobs if aj.state == JobState.RUNNING
+                )
+            if w_ids:
+                shown = ",".join(w_ids[:3])
+                if len(w_ids) > 3:
+                    shown += f",+{len(w_ids) - 3}"
+                detail_parts.append(f"waiting_on={shown}")
+            if restart_remaining_timeout_sec is not None:
+                rem_val = max(0.0, float(restart_remaining_timeout_sec))
+                detail_parts.append(f"timeout_rem={rem_val:.0f}s")
+            if detail_parts:
+                restart_pause_desc = (
+                    f"coordinator_draining_for_restart({', '.join(detail_parts)})"
+                )
+            else:
+                restart_pause_desc = "coordinator_draining_for_restart"
 
         scored_entries: list[tuple[tuple[int, int, float, float, str], dict[str, Any]]] = []
         for job in jobs:
@@ -1455,18 +1481,35 @@ class BoPFAgedSJFPolicy:
             elif eligible_nodes:
                 best = eligible_nodes[0]
                 best_reason = best.get("reason")
-                if isinstance(best_reason, str) and best_reason:
+                if restart_pause_desc is not None:
+                    if isinstance(best_reason, str) and best_reason:
+                        node_desc = (
+                            f"paused={restart_pause_desc} "
+                            f"(would_admit={best['node_id']}, score={best['score']:.1f}, {best_reason})"
+                        )
+                    else:
+                        node_desc = (
+                            f"paused={restart_pause_desc} "
+                            f"(would_admit={best['node_id']}, score={best['score']:.1f})"
+                        )
+                elif isinstance(best_reason, str) and best_reason:
                     node_desc = f"best_node={best['node_id']} (score={best['score']:.1f}, {best_reason})"
                 else:
                     node_desc = f"best_node={best['node_id']} (score={best['score']:.1f})"
             elif any(b["needs_strict_drain"] for b in blocked_nodes):
                 drainers = [b["node_id"] for b in blocked_nodes if b["needs_strict_drain"]]
                 node_desc = f"waiting_strict_drain={drainers}"
+                if restart_pause_desc is not None:
+                    node_desc += f"; paused={restart_pause_desc}"
             elif blocked_nodes:
                 reasons = ", ".join(f"{b['node_id']}:{b['reason']}" for b in blocked_nodes)
                 node_desc = f"blocked=[{reasons}]"
+                if restart_pause_desc is not None:
+                    node_desc += f"; paused={restart_pause_desc}"
             else:
                 node_desc = "no_registered_nodes"
+                if restart_pause_desc is not None:
+                    node_desc += f"; paused={restart_pause_desc}"
 
             if job.failure_reason:
                 if job.last_probe_at is not None:
@@ -1587,6 +1630,9 @@ class BoPFAgedSJFPolicy:
                 "pin_unblocked_nodes": pin_unblocked_nodes,
                 "summary": f"{prio_desc} {rank_desc}; {node_desc}{last_probe_desc}{hint_desc}",
             }
+            if restart_pause_desc is not None:
+                entry["coordinator_draining_for_restart"] = True
+                entry["dispatch_paused_reason"] = restart_pause_desc
             scored_entries.append((jscore.sort_key, entry))
 
         scored_entries.sort(key=lambda item: item[0])

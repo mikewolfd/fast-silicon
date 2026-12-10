@@ -2119,6 +2119,107 @@ def test_http_owners_and_preempt_routes_fs_yard(tmp_path: Path) -> None:
         assert hb.preempted_by == "preempted_by:operator (urgent)"
 
 
+def test_status_why_surfaces_pending_restart_when_idle_and_clears_after_timeout_fs_d0qz(
+    tmp_path: Path,
+) -> None:
+    """fs-d0qz: pending restart --when-idle appears in status payload and WHY rankings, then clears on timeout."""
+    from fast_worker.models import BurdenState, Profile
+
+    with _make_server(tmp_path / "d0qz_http") as srv:
+        client = HttpCoordinatorClient(srv.url, srv.token)
+        client.register_node(
+            "node-m5",
+            NodeCapabilities(chip_family="M5", gpu_cores=10, mem_gb=24.0),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=18.0),
+        )
+        client.register_node(
+            "node-m4",
+            NodeCapabilities(chip_family="M4 Pro", gpu_cores=20, mem_gb=48.0),
+            telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=36.0),
+        )
+
+        # Claim one running job on node-m5, leaving node-m4 idle with a queued job.
+        j_run = client.submit_job(
+            JobSpec.from_profile(
+                Profile.GPU,
+                ["python", "long_m5.py"],
+                require={"node_id": "node-m5"},
+            )
+        )
+        claimed = client.claim_job("node-m5", lease_ttl_sec=60.0)
+        assert claimed.job is not None and claimed.job.job_id == j_run.job_id
+
+        j_queued = client.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                ["python", "quick_m4.py"],
+                require={"node_id": "node-m4"},
+            )
+        )
+
+        # Baseline before restart: idle node-m4 is advertised as best_node, no restart drain.
+        st_before = client.status(include_why=True)
+        assert st_before.pending_restart_when_idle is False
+        assert st_before.restart_remaining_timeout_sec is None
+        assert st_before.restart_waiting_job_ids == []
+        assert len(st_before.rankings) == 1
+        assert "best_node=node-m4" in st_before.rankings[0]["summary"]
+        assert "coordinator_draining_for_restart" not in st_before.rankings[0]["summary"]
+
+        # Trigger restart --when-idle with a short timeout while j_run stays active.
+        restart_err: list[BaseException] = []
+
+        def _do_restart() -> None:
+            try:
+                client.restart(when_idle=True, timeout_sec=0.5, force=False)
+            except BaseException as exc:
+                restart_err.append(exc)
+
+        t = threading.Thread(target=_do_restart)
+        t.start()
+
+        deadline = time.monotonic() + 2.0
+        while not srv.draining_for_restart and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert srv.draining_for_restart is True
+
+        # While pending restart: idle node-m4 refuses claims and status --why explains why.
+        c_m4 = client.claim_job("node-m4", lease_ttl_sec=60.0)
+        assert c_m4.job is None
+
+        st_during = client.status(include_why=True)
+        assert st_during.pending_restart_when_idle is True
+        assert st_during.restart_remaining_timeout_sec is not None
+        assert 0.0 <= st_during.restart_remaining_timeout_sec <= 0.6
+        assert st_during.restart_waiting_job_ids == [j_run.job_id]
+        assert len(st_during.rankings) == 1
+        r_during = st_during.rankings[0]
+        assert r_during.get("coordinator_draining_for_restart") is True
+        assert "coordinator_draining_for_restart" in r_during["summary"]
+        assert j_run.job_id in r_during["summary"]
+        assert "would_admit=node-m4" in r_during["summary"]
+        assert "best_node=node-m4" not in r_during["summary"]
+
+        # Wait for restart timeout expiry; running job is preserved and status clears cleanly.
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+        assert len(restart_err) == 1 and isinstance(restart_err[0], ConflictError)
+        assert srv.draining_for_restart is False
+
+        st_after = client.status(include_why=True)
+        assert st_after.pending_restart_when_idle is False
+        assert st_after.restart_remaining_timeout_sec is None
+        assert st_after.restart_waiting_job_ids == []
+        assert len(st_after.rankings) == 1
+        assert "best_node=node-m4" in st_after.rankings[0]["summary"]
+        assert "coordinator_draining_for_restart" not in st_after.rankings[0]["summary"]
+
+        # And idle node-m4 can claim j_queued again immediately after timeout expiry.
+        c_m4_after = client.claim_job("node-m4", lease_ttl_sec=60.0)
+        assert c_m4_after.job is not None and c_m4_after.job.job_id == j_queued.job_id
+
+
+
 
 
 

@@ -1057,20 +1057,43 @@ def _format_jobs_text(
 
 def _format_status_text(st: Any, *, include_why: bool = False) -> str:
     server_time = getattr(st, "server_time", None)
-    sections: list[str] = [
-        "Nodes:",
-        _format_nodes_text(st.nodes, server_time=server_time),
-        "",
-        "Queues:",
-        _format_queues_text(st.queues),
-        "",
-        "Jobs:",
-        _format_jobs_text(
-            st.jobs,
-            etas=getattr(st, "etas", None),
-            server_time=server_time,
-        ),
-    ]
+    sections: list[str] = []
+    if bool(getattr(st, "pending_restart_when_idle", False)):
+        wait_ids = list(getattr(st, "restart_waiting_job_ids", None) or ())
+        rem_sec = getattr(st, "restart_remaining_timeout_sec", None)
+        banner_parts: list[str] = ["new dispatches paused"]
+        if wait_ids:
+            shown = ", ".join(wait_ids[:4])
+            if len(wait_ids) > 4:
+                shown += f" (+{len(wait_ids) - 4} more)"
+            noun = "job" if len(wait_ids) == 1 else "jobs"
+            banner_parts.append(f"waiting on {len(wait_ids)} active {noun}: {shown}")
+        else:
+            banner_parts.append("waiting for active jobs to finish")
+        if rem_sec is not None:
+            banner_parts.append(f"timeout remaining: {max(0.0, float(rem_sec)):.1f}s")
+        sections.extend(
+            [
+                f"Coordinator Notice: pending restart --when-idle ({'; '.join(banner_parts)})",
+                "",
+            ]
+        )
+    sections.extend(
+        [
+            "Nodes:",
+            _format_nodes_text(st.nodes, server_time=server_time),
+            "",
+            "Queues:",
+            _format_queues_text(st.queues),
+            "",
+            "Jobs:",
+            _format_jobs_text(
+                st.jobs,
+                etas=getattr(st, "etas", None),
+                server_time=server_time,
+            ),
+        ]
+    )
     if include_why:
         contention_notes: list[str] = []
         for n in st.nodes:
@@ -3115,7 +3138,10 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         metavar="GLOB",
-        help="Restrict bundle contents to matching globs (repeatable).",
+        help=(
+            "Restrict bundle contents to matching globs (repeatable; explicitly naming a "
+            "default- or .gitignore-excluded directory overrides default exclusion)."
+        ),
     )
     parser.add_argument(
         "--bundle-exclude",
