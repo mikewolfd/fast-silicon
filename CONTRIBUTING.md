@@ -42,7 +42,7 @@ fast-worker agent --coordinator http://<coord-ip>:7842 --token-file "$HOME/.conf
 fast-worker run --url http://<coord-ip>:7842 --token-file "$HOME/.config/fast-worker/token" --sync bundle -- <cmd>
 ```
 
-Legacy `fast-gpu-queue` CLI callers can opt into `fast-worker` delegation via `FAST_WORKER_DELEGATE=1` (default remains standalone `fast_shared.gpu_queue`).
+`fast-gpu-queue` CLI callers delegate to `fast-worker` by default (`FAST_WORKER_DELEGATE=0` opts out to standalone `fast_shared.gpu_queue`, and falls back automatically if `fast-worker` is unavailable).
 
 ```bash
 make test-cpu      # Fast CPU-only regression tests across all packages
