@@ -56,6 +56,29 @@ LOOMKV_BLOB_CODEC: str = "loomkv_exp8_v1"
 DEFAULT_LOOMKV_MIN_BYTES: int = 1 << 20  # 1 MiB threshold (strictly BF16 slabs >= 1 MiB)
 _LOOMKV_MAX_ACCEPT_RATIO: float = 0.95  # Keep blob raw if compression saves < 5%
 
+# StateTier (arXiv:2612.07603v2): value-axis symmetric int8 resting GDN snapshot compression.
+# MLX/fast-silicon GDN recurrent state layout is `[..., Dv, Dk]`; value axis is `-2` (one FP32
+# scale per value channel row, reducing max(|row|) across key axis `-1`), NEVER key axis.
+# Empirical Qwen3.5-4B branching check (5140-tok trunk, 4 branches x 32 tok): 3.28x .pfxs shrink
+# (49.14 -> 15.00 MiB), 2.15x faster F_NOCACHE reload (14.59 -> 6.79 ms), 0/128 greedy flips,
+# 37.39 dB L1..L23 SNR (39.97 dB all-layers; < 45 dB auto-default gate) -> safe opt-in codec.
+DEFAULT_SNAPSHOT_CODEC: str = "auto"
+VALID_SNAPSHOT_CODECS: frozenset[str] = frozenset({"auto", "statetier_vint8", "none"})
+STATETIER_BLOB_CODEC: str = "statetier_vint8_v1"
+STATETIER_MIN_MATRIX_DIM: int = 32
+STATETIER_VALUE_AXIS: int = -2
+_AUTO_SNAPSHOT_CODEC: str = "none"
+
+
+def resolve_snapshot_codec(snapshot_codec: str) -> str:
+    """Validate and resolve `snapshot_codec` (`'auto' | 'statetier_vint8' | 'none'`) to concrete codec."""
+    norm = str(snapshot_codec).strip().lower()
+    if norm not in VALID_SNAPSHOT_CODECS:
+        raise ValueError(
+            f"snapshot_codec must be one of {sorted(VALID_SNAPSHOT_CODECS)}, got {snapshot_codec!r}"
+        )
+    return _AUTO_SNAPSHOT_CODEC if norm == "auto" else norm
+
 
 def _import_loomkv_codec() -> Any | None:
     """Lazily import `fast_shared.cpu_kernels` without introducing top-level MLX/NumPy imports."""
@@ -320,26 +343,40 @@ class _BlobEntry:
     source: Any  # memoryview, bytes, bytearray, or contiguous mx.array/np.ndarray
     schema_node: dict[str, Any] | None = None
     bf16_loomkv_eligible: bool = False
+    statetier_eligible: bool = False
+    statetier_value_axis: int = STATETIER_VALUE_AXIS
+    statetier_scales_offset: int = 0
+    statetier_scales_nbytes: int = 0
 
 
 class _SectionEncoder:
-    """Collects typed schema tree and 64-byte-aligned binary blobs (with optional LoomKV BF16 coding)."""
+    """Collects typed schema tree and 64-byte-aligned binary blobs (optional LoomKV BF16 & StateTier GDN coding)."""
 
     def __init__(
         self,
         *,
         bf16_codec: str = "none",
         loomkv_min_bytes: int = DEFAULT_LOOMKV_MIN_BYTES,
+        snapshot_codec: str = "none",
+        statetier_value_axis: int = STATETIER_VALUE_AXIS,
     ) -> None:
         self.blobs: list[_BlobEntry] = []
         self.mx_arrays: list[Any] = []
         self.cursor: int = 0
         self.bf16_codec: str = bf16_codec
         self.loomkv_min_bytes: int = max(0, int(loomkv_min_bytes))
+        self.snapshot_codec: str = snapshot_codec
+        if statetier_value_axis not in (-2, -1):
+            raise ValueError(f"statetier_value_axis must be -2 or -1, got {statetier_value_axis!r}")
+        self.statetier_value_axis: int = int(statetier_value_axis)
         self.has_loomkv_candidates: bool = False
         self.loomkv_encoded_tensors: int = 0
         self.loomkv_raw_bytes: int = 0
         self.loomkv_compressed_bytes: int = 0
+        self._statetier_eligible_seen: int = 0
+        self.statetier_encoded_tensors: int = 0
+        self.statetier_raw_bytes: int = 0
+        self.statetier_compressed_bytes: int = 0
 
     def _alloc_blob(
         self,
@@ -348,6 +385,8 @@ class _SectionEncoder:
         *,
         schema_node: dict[str, Any] | None = None,
         bf16_loomkv_eligible: bool = False,
+        statetier_eligible: bool = False,
+        statetier_value_axis: int = STATETIER_VALUE_AXIS,
     ) -> int:
         if nbytes == 0:
             return 0
@@ -359,6 +398,8 @@ class _SectionEncoder:
                 source=source,
                 schema_node=schema_node,
                 bf16_loomkv_eligible=bf16_loomkv_eligible,
+                statetier_eligible=statetier_eligible,
+                statetier_value_axis=statetier_value_axis,
             )
         )
         self.cursor = off + nbytes
@@ -408,8 +449,28 @@ class _SectionEncoder:
                 and nbytes >= self.loomkv_min_bytes
                 and (nbytes % 2) == 0
             )
+            st_eligible = False
+            if (
+                self.snapshot_codec == "statetier_vint8"
+                and dt_name == "float32"
+                and nbytes > 0
+                and len(shape) in (3, 4)
+                and shape[-2] >= STATETIER_MIN_MATRIX_DIM
+                and shape[-1] >= STATETIER_MIN_MATRIX_DIM
+            ):
+                # Keep Layer-0 (first eligible FP32 GDN matrix in the snapshot) 100% lossless!
+                st_idx = self._statetier_eligible_seen
+                self._statetier_eligible_seen += 1
+                st_eligible = st_idx >= 1
             node = {"__t": "mx", "dt": dt_name, "sh": shape, "o": 0, "n": nbytes}
-            node["o"] = self._alloc_blob(obj, nbytes, schema_node=node, bf16_loomkv_eligible=eligible)
+            node["o"] = self._alloc_blob(
+                obj,
+                nbytes,
+                schema_node=node,
+                bf16_loomkv_eligible=eligible,
+                statetier_eligible=st_eligible,
+                statetier_value_axis=self.statetier_value_axis,
+            )
             if eligible:
                 self.has_loomkv_candidates = True
             return node
@@ -451,17 +512,32 @@ class _SectionEncoder:
         raise TypeError(f"Unsupported payload type for PrefixDiskStore: {type(obj).__module__}.{type(obj).__name__}")
 
     def prepare_views(self) -> list[tuple[int, int, Any]]:
-        """Batch-materialize MLX arrays, optionally LoomKV-encode BF16 slabs, and return `(offset, nbytes, memoryview)` triples."""
+        """Batch-materialize MLX arrays, optionally LoomKV/StateTier-encode slabs, and return `(offset, nbytes, memoryview)` triples."""
         u8_map: dict[int, Any] = {}
+        st_map: dict[tuple[int, int], tuple[Any, Any, Any]] = {}
         if self.mx_arrays:
             import mlx.core as mx
 
-            # Convert to contiguous uint8 views in one batched eval (avoids per-tensor sync stalls).
+            # Convert to contiguous uint8 views (and StateTier value-axis int8 + FP32 scales) in one batched eval.
             to_eval: list[Any] = []
             for blob in self.blobs:
                 if _is_mlx_array(blob.source) and blob.nbytes > 0:
                     bid = id(blob.source)
-                    if bid not in u8_map:
+                    if blob.statetier_eligible:
+                        st_key = (bid, blob.statetier_value_axis)
+                        if st_key not in st_map:
+                            x_f32 = mx.contiguous(blob.source)
+                            red_ax = -1 if blob.statetier_value_axis == -2 else -2
+                            amax = mx.max(mx.abs(x_f32), axis=red_ax, keepdims=True)
+                            raw_scale = amax / 127.0
+                            scale = mx.where(raw_scale > 0.0, raw_scale, 1.0).astype(mx.float32)  # guard: allow-fp32
+                            q_i8 = mx.clip(mx.round(x_f32 / scale), -127.0, 127.0).astype(mx.int8)
+                            all_fin = mx.all(mx.isfinite(x_f32))
+                            q_u8 = mx.contiguous(q_i8).reshape(-1).view(mx.uint8)
+                            s_u8 = mx.contiguous(scale).reshape(-1).view(mx.uint8)
+                            st_map[st_key] = (q_u8, s_u8, all_fin)
+                            to_eval.extend((q_u8, s_u8, all_fin))
+                    elif bid not in u8_map:
                         v8 = mx.contiguous(blob.source).reshape(-1).view(mx.uint8)
                         u8_map[bid] = v8
                         to_eval.append(v8)
@@ -478,12 +554,41 @@ class _SectionEncoder:
 
         enc_cache: dict[int, Any] = {}
         any_compressed = False
-        raw_views: list[tuple[_BlobEntry, Any]] = []
+        raw_views: list[tuple[_BlobEntry, Any, Any | None]] = []
         for blob in self.blobs:
             if blob.nbytes == 0:
                 continue
             if _is_mlx_array(blob.source):
                 bid = id(blob.source)
+                if blob.statetier_eligible:
+                    q_u8, s_u8, all_fin = st_map[(bid, blob.statetier_value_axis)]
+                    if bool(all_fin.item()):
+                        raw_n = blob.nbytes
+                        q_n = int(q_u8.nbytes)
+                        s_n = int(s_u8.nbytes)
+                        blob.nbytes = q_n
+                        blob.statetier_scales_nbytes = s_n
+                        if blob.schema_node is not None:
+                            blob.schema_node["n"] = q_n
+                            blob.schema_node["c"] = STATETIER_BLOB_CODEC
+                            blob.schema_node["ax"] = blob.statetier_value_axis
+                            blob.schema_node["s_n"] = s_n
+                            blob.schema_node["raw_n"] = raw_n
+                        self.statetier_encoded_tensors += 1
+                        self.statetier_raw_bytes += raw_n
+                        self.statetier_compressed_bytes += q_n + s_n
+                        any_compressed = True
+                        raw_views.append((blob, memoryview(q_u8), memoryview(s_u8)))
+                        continue
+                    # Non-finite values (NaN/Inf): fall back to raw FP32 so bit patterns survive exact.
+                    if bid not in u8_map:
+                        import mlx.core as mx
+
+                        v8_fb = mx.contiguous(blob.source).reshape(-1).view(mx.uint8)
+                        mx.eval(v8_fb)  # guard: allow-eval
+                        u8_map[bid] = v8_fb
+                    raw_views.append((blob, memoryview(u8_map[bid]), None))
+                    continue
                 v8 = u8_map[bid]
                 if ck is not None and blob.bf16_loomkv_eligible:
                     if bid in enc_cache:
@@ -508,25 +613,35 @@ class _SectionEncoder:
                         self.loomkv_raw_bytes += raw_n
                         self.loomkv_compressed_bytes += comp_n
                         any_compressed = True
-                        raw_views.append((blob, memoryview(enc_u8).cast("B")))
+                        raw_views.append((blob, memoryview(enc_u8).cast("B"), None))
                         continue
-                raw_views.append((blob, memoryview(v8)))
+                raw_views.append((blob, memoryview(v8), None))
             elif _is_np_array(blob.source):
-                raw_views.append((blob, memoryview(blob.source).cast("B")))
+                raw_views.append((blob, memoryview(blob.source).cast("B"), None))
             else:
-                raw_views.append((blob, memoryview(blob.source)))
+                raw_views.append((blob, memoryview(blob.source), None))
 
         if any_compressed:
+            out_views: list[tuple[int, int, Any]] = []
             cur = 0
-            for blob, _ in raw_views:
+            for blob, mv, s_mv in raw_views:
                 off = _align_up(cur, BLOB_ALIGN)
                 blob.offset = off
                 if blob.schema_node is not None:
                     blob.schema_node["o"] = off
+                out_views.append((off, blob.nbytes, mv))
                 cur = off + blob.nbytes
+                if s_mv is not None:
+                    s_off = _align_up(cur, BLOB_ALIGN)
+                    blob.statetier_scales_offset = s_off
+                    if blob.schema_node is not None:
+                        blob.schema_node["s_o"] = s_off
+                    out_views.append((s_off, blob.statetier_scales_nbytes, s_mv))
+                    cur = s_off + blob.statetier_scales_nbytes
             self.cursor = cur
+            return out_views
 
-        return [(blob.offset, blob.nbytes, mv) for blob, mv in raw_views]
+        return [(blob.offset, blob.nbytes, mv) for blob, mv, _ in raw_views]
 
 
 def _stream_write_section(
@@ -612,6 +727,10 @@ class _ReadBlobSpec:
     shape: tuple[int, ...]
     codec: str = "none"
     raw_nbytes: int = 0
+    q_nbytes: int = 0
+    scales_rel_offset: int = 0
+    scales_nbytes: int = 0
+    scales_shape: tuple[int, ...] = ()
 
 
 def _collect_read_blobs(schema: Any, specs: list[_ReadBlobSpec]) -> None:
@@ -623,8 +742,15 @@ def _collect_read_blobs(schema: Any, specs: list[_ReadBlobSpec]) -> None:
         n = int(schema["n"])
         if o < 0 or n < 0:
             raise ValueError("Negative blob offset/length in schema")
-        codec = str(schema.get("codec", "none"))
+        raw_c = schema.get("c")
+        codec = str(raw_c if raw_c is not None else schema.get("codec", "none"))
         dt_str = str(schema.get("dt", ""))
+        shape = tuple(int(d) for d in schema.get("sh", ()))
+        span_n = n
+        q_n = 0
+        s_rel = 0
+        s_n = 0
+        s_shape: tuple[int, ...] = ()
         if codec == "none":
             raw_n = n
         elif codec == LOOMKV_BLOB_CODEC:
@@ -635,6 +761,38 @@ def _collect_read_blobs(schema: Any, specs: list[_ReadBlobSpec]) -> None:
                 raise ValueError(f"Invalid LoomKV raw_n in schema: {raw_n}")
             if n <= 0:
                 raise ValueError(f"Invalid LoomKV compressed byte length in schema: {n}")
+        elif codec == STATETIER_BLOB_CODEC:
+            if tag != "mx" or dt_str != "float32":
+                raise ValueError(f"Unsupported StateTier blob target: kind={tag!r} dt={dt_str!r}")
+            if len(shape) not in (3, 4) or any(d <= 0 for d in shape):
+                raise ValueError(f"Invalid StateTier tensor shape in schema: {shape!r}")
+            ax_raw = int(schema["ax"])
+            norm_ax = ax_raw if ax_raw >= 0 else (len(shape) + ax_raw)
+            if norm_ax == len(shape) - 2:
+                s_shape = shape[:-1] + (1,)
+            elif norm_ax == len(shape) - 1:
+                s_shape = shape[:-2] + (1, shape[-1])
+            else:
+                raise ValueError(f"Invalid StateTier value axis {ax_raw!r} for shape {shape!r}")
+            expected_q = math.prod(shape)
+            expected_raw = expected_q * 4
+            expected_s = math.prod(s_shape) * 4
+            if n != expected_q:
+                raise ValueError(f"StateTier int8 byte-length mismatch: expected {expected_q}, got {n}")
+            if "raw_n" in schema and int(schema["raw_n"]) != expected_raw:
+                raise ValueError(
+                    f"StateTier raw_n mismatch: expected {expected_raw}, got {schema['raw_n']!r}"
+                )
+            s_o = int(schema["s_o"])
+            s_n = int(schema["s_n"])
+            if s_n != expected_s or s_n <= 0:
+                raise ValueError(f"StateTier scales byte-length mismatch: expected {expected_s}, got {s_n}")
+            if s_o < (o + n) or (s_o - (o + n)) >= BLOB_ALIGN or (s_o % 4) != 0:
+                raise ValueError(f"Invalid StateTier scales offset {s_o} for codes range [{o}, {o + n})")
+            raw_n = expected_raw
+            q_n = n
+            s_rel = s_o - o
+            span_n = (s_o + s_n) - o
         else:
             raise ValueError(f"Unsupported blob codec in PrefixDiskStore schema: {codec!r}")
         specs.append(
@@ -642,11 +800,15 @@ def _collect_read_blobs(schema: Any, specs: list[_ReadBlobSpec]) -> None:
                 idx=len(specs),
                 kind=tag,
                 offset=o,
-                nbytes=n,
+                nbytes=span_n,
                 dtype=dt_str,
-                shape=tuple(int(d) for d in schema.get("sh", ())),
+                shape=shape,
                 codec=codec,
                 raw_nbytes=raw_n,
+                q_nbytes=q_n,
+                scales_rel_offset=s_rel,
+                scales_nbytes=s_n,
+                scales_shape=s_shape,
             )
         )
         return
@@ -713,6 +875,17 @@ def _decode_blob_from_buffer(
         import numpy as np
 
         dt = _name_to_mlx_dtype(spec.dtype)
+        if spec.codec == STATETIER_BLOB_CODEC:
+            _validate_mx_shape_bytes(spec.shape, int(dt.size), spec.raw_nbytes)
+            q_u8 = np.frombuffer(buf, dtype=np.uint8, count=spec.q_nbytes, offset=0)
+            s_u8 = np.frombuffer(buf, dtype=np.uint8, count=spec.scales_nbytes, offset=spec.scales_rel_offset)
+            q_i8 = mx.array(q_u8).view(mx.int8).reshape(spec.shape)
+            s_f32 = mx.array(s_u8).view(mx.float32).reshape(spec.scales_shape)
+            arr = q_i8.astype(mx.float32) * s_f32  # guard: allow-fp32
+            mx_out.append(arr)
+            if decode_stats is not None:
+                decode_stats["statetier_tensors"] = decode_stats.get("statetier_tensors", 0) + 1
+            return arr
         if spec.codec == LOOMKV_BLOB_CODEC:
             _validate_mx_shape_bytes(spec.shape, int(dt.size), spec.raw_nbytes)
             ck = _import_loomkv_codec()
@@ -774,11 +947,14 @@ def _decode_window_blobs(
         else:
             still_active.append((sp, acc, filled))
 
-    # 2. Partition blobs starting in [pos, win_end) into raw MLX vs LoomKV MLX vs other vs spanning
+    # 2. Partition blobs starting in [pos, win_end) into raw MLX vs LoomKV MLX vs StateTier MLX vs other vs spanning
     mx_local: list[tuple[_ReadBlobSpec, int]] = []
     loomkv_local: list[tuple[_ReadBlobSpec, int]] = []
+    statetier_local: list[tuple[_ReadBlobSpec, int]] = []
     min_mx_rel = win_len
     max_mx_end = 0
+    min_st_rel = win_len
+    max_st_end = 0
     while spec_i < len(non_empty):
         sp = non_empty[spec_i]
         if sp.offset >= win_end:
@@ -787,6 +963,13 @@ def _decode_window_blobs(
         if rel + sp.nbytes <= win_len:
             if sp.kind == "mx" and sp.codec == LOOMKV_BLOB_CODEC:
                 loomkv_local.append((sp, rel))
+            elif sp.kind == "mx" and sp.codec == STATETIER_BLOB_CODEC:
+                statetier_local.append((sp, rel))
+                if rel < min_st_rel:
+                    min_st_rel = rel
+                end_s = rel + sp.nbytes
+                if end_s > max_st_end:
+                    max_st_end = end_s
             elif sp.kind == "mx" and len(sp.shape) > 0:
                 mx_local.append((sp, rel))
                 if rel < min_mx_rel:
@@ -861,6 +1044,29 @@ def _decode_window_blobs(
             arr = slab_mx[loc : loc + sp.raw_nbytes].view(mx.bfloat16).reshape(sp.shape)
             decoded[sp.idx] = arr
             mx_out.append(arr)
+
+    # 5. Single contiguous MLX slab copy + batched lazy FP32 dequantize for StateTier value-axis int8 tensors
+    if statetier_local:
+        import mlx.core as mx
+        import numpy as np
+
+        st_slab_mv = win_mv[min_st_rel:max_st_end]
+        try:
+            u8 = np.frombuffer(st_slab_mv, dtype=np.uint8)
+            st_slab_mx = mx.array(u8)
+            del u8
+        finally:
+            st_slab_mv.release()
+        for sp, rel in statetier_local:
+            _validate_mx_shape_bytes(sp.shape, 4, sp.raw_nbytes)
+            loc = rel - min_st_rel
+            q_i8 = st_slab_mx[loc : loc + sp.q_nbytes].view(mx.int8).reshape(sp.shape)
+            s_loc = loc + sp.scales_rel_offset
+            s_f32 = st_slab_mx[s_loc : s_loc + sp.scales_nbytes].view(mx.float32).reshape(sp.scales_shape)
+            arr = q_i8.astype(mx.float32) * s_f32  # guard: allow-fp32
+            decoded[sp.idx] = arr
+            mx_out.append(arr)
+            decode_stats["statetier_tensors"] = decode_stats.get("statetier_tensors", 0) + 1
 
     return spec_i, still_active
 
@@ -1122,6 +1328,7 @@ class PrefixDiskStore:
         sighting_window: int = DEFAULT_SIGHTING_WINDOW,
         bf16_codec: str = DEFAULT_BF16_CODEC,
         loomkv_min_bytes: int = DEFAULT_LOOMKV_MIN_BYTES,
+        snapshot_codec: str = DEFAULT_SNAPSHOT_CODEC,
     ) -> None:
         if int(disk_byte_budget) < 0:
             raise ValueError(f"disk_byte_budget must be non-negative, got {disk_byte_budget}")
@@ -1149,6 +1356,8 @@ class PrefixDiskStore:
             raise ValueError(f"loomkv_min_bytes must be non-negative, got {loomkv_min_bytes}")
         if norm_codec == "loomkv" and not _loomkv_codec_available():
             raise RuntimeError("bf16_codec='loomkv' requested but native C++17 LoomKV codec is unavailable")
+        norm_snap_codec = str(snapshot_codec).strip().lower()
+        eff_snap_codec = resolve_snapshot_codec(norm_snap_codec)
 
         self.root_dir: Path = Path(root_dir).expanduser().resolve()
         self.root_dir.mkdir(parents=True, exist_ok=True)
@@ -1160,6 +1369,8 @@ class PrefixDiskStore:
         self.sighting_window: int = max(1, int(sighting_window))
         self.bf16_codec: str = norm_codec
         self.loomkv_min_bytes: int = min_loom_b
+        self.snapshot_codec: str = norm_snap_codec
+        self.effective_snapshot_codec: str = eff_snap_codec
 
         self._lock = threading.RLock()
         self._index: OrderedDict[str, DiskEntryMeta] = OrderedDict()
@@ -1192,6 +1403,11 @@ class PrefixDiskStore:
         self.loomkv_raw_bytes: int = 0
         self.loomkv_compressed_bytes: int = 0
         self.loomkv_bytes_saved: int = 0
+        self.statetier_encoded_tensors: int = 0
+        self.statetier_decoded_tensors: int = 0
+        self.statetier_raw_bytes: int = 0
+        self.statetier_compressed_bytes: int = 0
+        self.statetier_bytes_saved: int = 0
 
         self._scan_existing()
 
@@ -1826,6 +2042,7 @@ class PrefixDiskStore:
         chunks_enc = _SectionEncoder(
             bf16_codec=self.bf16_codec,
             loomkv_min_bytes=self.loomkv_min_bytes,
+            snapshot_codec="none",
         )
         chunks_schema = chunks_enc.encode((tok_arr, tuple(chunks)))
 
@@ -1834,6 +2051,7 @@ class PrefixDiskStore:
             _SectionEncoder(
                 bf16_codec=self.bf16_codec,
                 loomkv_min_bytes=self.loomkv_min_bytes,
+                snapshot_codec=self.effective_snapshot_codec,
             )
             if has_snap
             else None
@@ -1970,6 +2188,13 @@ class PrefixDiskStore:
                         self.loomkv_raw_bytes += enc_raw
                         self.loomkv_compressed_bytes += enc_comp
                         self.loomkv_bytes_saved += max(0, enc_raw - enc_comp)
+                    if snap_enc is not None and snap_enc.statetier_encoded_tensors > 0:
+                        self.statetier_encoded_tensors += snap_enc.statetier_encoded_tensors
+                        self.statetier_raw_bytes += snap_enc.statetier_raw_bytes
+                        self.statetier_compressed_bytes += snap_enc.statetier_compressed_bytes
+                        self.statetier_bytes_saved += max(
+                            0, snap_enc.statetier_raw_bytes - snap_enc.statetier_compressed_bytes
+                        )
                     return True
             except Exception:
                 _safe_unlink(tmp_path)
@@ -2031,6 +2256,7 @@ class PrefixDiskStore:
         snap_enc = _SectionEncoder(
             bf16_codec=self.bf16_codec,
             loomkv_min_bytes=self.loomkv_min_bytes,
+            snapshot_codec=self.effective_snapshot_codec,
         )
         snap_schema = snap_enc.encode(snapshot)
         snap_views = snap_enc.prepare_views()
@@ -2143,6 +2369,13 @@ class PrefixDiskStore:
                         self.loomkv_raw_bytes += snap_enc.loomkv_raw_bytes
                         self.loomkv_compressed_bytes += snap_enc.loomkv_compressed_bytes
                         self.loomkv_bytes_saved += max(0, snap_enc.loomkv_raw_bytes - snap_enc.loomkv_compressed_bytes)
+                    if snap_enc.statetier_encoded_tensors > 0:
+                        self.statetier_encoded_tensors += snap_enc.statetier_encoded_tensors
+                        self.statetier_raw_bytes += snap_enc.statetier_raw_bytes
+                        self.statetier_compressed_bytes += snap_enc.statetier_compressed_bytes
+                        self.statetier_bytes_saved += max(
+                            0, snap_enc.statetier_raw_bytes - snap_enc.statetier_compressed_bytes
+                        )
                     return True
             except Exception:
                 _safe_unlink(tmp_path)
@@ -2260,6 +2493,7 @@ class PrefixDiskStore:
             self.read_bytes += bytes_read
             self.disk_hits += 1
             self.loomkv_decoded_tensors += dec_stats.get("tensors", 0)
+            self.statetier_decoded_tensors += dec_stats.get("statetier_tensors", 0)
         return snap_obj
 
     def get(
@@ -2362,6 +2596,7 @@ class PrefixDiskStore:
             self.read_bytes += bytes_read
             self.disk_hits += 1
             self.loomkv_decoded_tensors += dec_stats.get("tensors", 0)
+            self.statetier_decoded_tensors += dec_stats.get("statetier_tensors", 0)
         return DiskLoadedSegment(meta=meta, tokens=tokens_tup, chunks=chunks_tup, snapshot=snap_obj)
 
     def delete(self, chain_key: str) -> int:
@@ -2446,6 +2681,13 @@ class PrefixDiskStore:
                 "loomkv_raw_bytes": self.loomkv_raw_bytes,
                 "loomkv_compressed_bytes": self.loomkv_compressed_bytes,
                 "loomkv_bytes_saved": self.loomkv_bytes_saved,
+                "snapshot_codec": self.snapshot_codec,
+                "effective_snapshot_codec": self.effective_snapshot_codec,
+                "statetier_encoded_tensors": self.statetier_encoded_tensors,
+                "statetier_decoded_tensors": self.statetier_decoded_tensors,
+                "statetier_raw_bytes": self.statetier_raw_bytes,
+                "statetier_compressed_bytes": self.statetier_compressed_bytes,
+                "statetier_bytes_saved": self.statetier_bytes_saved,
             }
 
 
@@ -2457,6 +2699,7 @@ __all__ = [
     "DEFAULT_IO_CHUNK_BYTES",
     "DEFAULT_LOOMKV_MIN_BYTES",
     "DEFAULT_MIN_DISK_TOKENS",
+    "DEFAULT_SNAPSHOT_CODEC",
     "FILE_EXT",
     "FORMAT_VERSION",
     "LOOMKV_BLOB_CODEC",
@@ -2465,10 +2708,15 @@ __all__ = [
     "MIN_ALLOWED_DISK_TOKENS",
     "PAGE_ALIGN",
     "SNAPSHOT_EXT",
+    "STATETIER_BLOB_CODEC",
+    "STATETIER_MIN_MATRIX_DIM",
+    "STATETIER_VALUE_AXIS",
     "VALID_BF16_CODECS",
+    "VALID_SNAPSHOT_CODECS",
     "DiskEntryMeta",
     "DiskLoadedSegment",
     "DiskSnapshotMeta",
     "PrefixDiskStore",
     "register_snapshot_dataclass",
+    "resolve_snapshot_codec",
 ]

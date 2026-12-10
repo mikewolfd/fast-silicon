@@ -414,6 +414,7 @@ class FastQwen3Engine:
         prefix_disk_pin_sessions: bool = False,
         prefix_disk_snapshot_stride: int = 2,
         prefix_disk_snapshot_precision: str = "fp32",
+        prefix_disk_snapshot_codec: str = "auto",
         session_drafter_max_bytes: int = 4 * 1024 * 1024,
         max_drafter_sessions: int = 8,
         kv_i8: bool | str = "auto",
@@ -490,6 +491,11 @@ class FastQwen3Engine:
                 "expected 'fp32' or 'int8_ef4'"
             )
         self.prefix_disk_snapshot_precision: str = snap_prec_norm
+        from fast_shared.prefix_disk import resolve_snapshot_codec
+
+        snap_codec_norm = str(prefix_disk_snapshot_codec).strip().lower()
+        resolve_snapshot_codec(snap_codec_norm)
+        self.prefix_disk_snapshot_codec: str = snap_codec_norm
         self.prefix_disk_store: Any | None = None
         if prefix_disk_dir is not None and tree_budget > 0:
             from fast_shared.prefix_disk import PrefixDiskStore
@@ -500,6 +506,7 @@ class FastQwen3Engine:
                 min_disk_tokens=int(prefix_disk_min_tokens),
                 admission_min_hits=int(prefix_disk_admission_min_hits),
                 pin_session=bool(prefix_disk_pin_sessions),
+                snapshot_codec=self.prefix_disk_snapshot_codec,
             )
         self.prefix_tree: PrefixTree | None = (
             PrefixTree(

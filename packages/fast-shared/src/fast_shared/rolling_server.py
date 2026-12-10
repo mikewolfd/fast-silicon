@@ -3422,6 +3422,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
         backend: RollingSlotBackend | None = None,
         prefix_disk_dir: str | Path | None = None,
         prefix_disk_budget_mb: int = 2048,
+        prefix_disk_snapshot_codec: str = "auto",
         include_agx_telemetry: bool = True,
     ) -> None:
         super().__init__(
@@ -3435,6 +3436,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
             extra_health=extra_health,
             prefix_disk_dir=prefix_disk_dir,
             prefix_disk_budget_mb=prefix_disk_budget_mb,
+            prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
             include_agx_telemetry=include_agx_telemetry,
         )
         if dispatcher is not None:
@@ -3472,6 +3474,7 @@ class RollingOpenAIChatAdapter(OpenAIChatAdapter):
                     self,
                     prefix_disk_dir,
                     prefix_disk_budget_mb=prefix_disk_budget_mb,
+                    prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
                 )
             )
         # Override base `_engine_generate_chat_stream` which held `_engine_lock` for the full stream.
@@ -3642,6 +3645,7 @@ class RollingChatHTTPServer(ManagedHTTPServer):
         use_wired_limit: bool | None = None,
         prefix_disk_dir: str | Path | None = None,
         prefix_disk_budget_mb: int = 2048,
+        prefix_disk_snapshot_codec: str = "auto",
         include_agx_telemetry: bool | None = None,
     ) -> None:
         self.adapter = adapter
@@ -3652,6 +3656,7 @@ class RollingChatHTTPServer(ManagedHTTPServer):
                 adapter,
                 prefix_disk_dir,
                 prefix_disk_budget_mb=prefix_disk_budget_mb,
+                prefix_disk_snapshot_codec=prefix_disk_snapshot_codec,
             )
         super().__init__(
             make_rolling_chat_handler(adapter, max_body_bytes=max_body_bytes),
