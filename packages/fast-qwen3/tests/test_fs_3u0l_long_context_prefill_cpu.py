@@ -445,3 +445,24 @@ def test_prefill_tail_chunked_mid_seal_exception_discards_remaining_and_clears_c
         monkeypatch.setattr(eng.model, "forward_hidden", orig_fwd)
         assert clear_calls[0] >= 1
 
+        # Verify `_prefill_tail_chunked` does NOT claim/seal an outer caller's pre-existing deferred session (`P2-3`)
+        cache_outer = eng.model.make_cache(kv_step=256, kv_i8="q4_quarot")
+        outer_q = [e._qcache for e in cache_outer if isinstance(e, GrowingKVCache) and e._qcache is not None]
+        assert outer_q
+        for qc in outer_q:
+            assert qc.begin_deferred_prefill(expected_total_tokens=200) is True
+        h_outer = eng._prefill_tail_chunked(
+            cache_outer,
+            [11 + (i % 40) for i in range(140)],
+            chunk_size=64,
+            defer_seal=True,
+            uma_headroom_bytes=16 << 30,
+        )
+        mx.eval(h_outer)
+        for qc in outer_q:
+            assert qc.defer_seal_active is True
+            assert qc.offset == 140
+            qc.seal_deferred_prefill(eval_on_seal=True)
+            assert qc.defer_seal_active is False and qc.offset == 140
+
+

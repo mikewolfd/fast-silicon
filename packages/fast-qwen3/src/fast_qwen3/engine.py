@@ -1135,7 +1135,7 @@ class FastQwen3Engine:
         started_defer: list[QuantizedKVCache] = []
         if use_defer_seal:
             for qc in qcaches:
-                if qc.begin_deferred_prefill(expected_total_tokens=total_tokens):
+                if not qc.defer_seal_active and qc.begin_deferred_prefill(expected_total_tokens=total_tokens):
                     started_defer.append(qc)
 
         def _maybe_clear_defer_cache() -> None:

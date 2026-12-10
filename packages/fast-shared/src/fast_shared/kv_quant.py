@@ -72,7 +72,6 @@ DEFAULT_DEFER_SEAL_STRIPE_TOKENS: int = 16384
 # at chunk=1024 (2133 MiB <= 2200 MiB) while capping >= 35K tiles to <= 1.0-1.25 GiB FP32.
 DEFAULT_SDPA_QTILE_SCORE_BYTES: int = 2200 * 1024 * 1024
 DEFAULT_SDPA_QTILE_TARGET_BYTES: int = 1024 * 1024 * 1024
-DEFAULT_SDPA_QTILE_MAX_256_BYTES: int = 1280 * 1024 * 1024
 _LOG2E: float = 1.4426950408889634
 
 
@@ -227,7 +226,7 @@ def _sdpa_prefill_maybe_qtiled(
                     k[:, :, : q_base + q1, :],
                     v[:, :, : q_base + q1, :],
                     scale=scale,
-                    mask="causal",
+                    mask=(None if (q1 - q0) == 1 else "causal"),
                 )
                 mx.eval(out_t)  # guard: allow-eval
                 parts.append(out_t)
@@ -1215,7 +1214,6 @@ class QuantizedKVCache:
     def _ensure_defer_capacity(
         self, b: int, h_kv: int, needed_total: int, d: int, dtype: mx.Dtype
     ) -> int:
-        self.head_dim = int(d)
         prev_total = self._defer_base_offset + self._defer_new_len
         if self._defer_k is not None and int(self._defer_k.shape[0]) != b:
             raise ValueError(
@@ -1232,6 +1230,7 @@ class QuantizedKVCache:
                     raise ValueError(
                         f"Deferred prefill batch size mismatch: committed prefix batch={int(kp.shape[0])}, got {b}"
                     )
+            self.head_dim = int(d)
             if self._defer_k is None:
                 target = max(needed_total, self._defer_expected_total)
             else:
@@ -1246,6 +1245,8 @@ class QuantizedKVCache:
                 nk[:, :, : self._defer_base_offset, :] = kp
                 nv[:, :, : self._defer_base_offset, :] = vp
             self._defer_k, self._defer_v = nk, nv
+        else:
+            self.head_dim = int(d)
         return prev_total
 
     def _eval_live_buffers(self) -> None:
@@ -1313,6 +1314,11 @@ class QuantizedKVCache:
                 del dk, dv
                 raise
 
+        orig_sink_len = int(self.sink_len)
+        orig_n_sealed = int(self.n_sealed)
+        orig_hot_len = int(self.hot_len)
+        orig_backup = self._last_seal_backup
+
         stripe = max(1, int(seal_stripe))
         pos = 0
         try:
@@ -1326,8 +1332,32 @@ class QuantizedKVCache:
                     self._eval_live_buffers()
                 pos = end
         except BaseException:
+            if (
+                self.has_bf16_window
+                and orig_hot_len > 0
+                and self.k_hot is not None
+                and self.v_hot is not None
+            ):
+                hot_start = orig_sink_len + orig_n_sealed
+                hk_orig = dk[:, :, hot_start:base_off, :]
+                hv_orig = dv[:, :, hot_start:base_off, :]
+                if hk_orig.dtype != self.k_hot.dtype:
+                    hk_orig = hk_orig.astype(self.k_hot.dtype)
+                if hv_orig.dtype != self.v_hot.dtype:
+                    hv_orig = hv_orig.astype(self.v_hot.dtype)
+                self.k_hot[:, :, :orig_hot_len, :] = hk_orig
+                self.v_hot[:, :, :orig_hot_len, :] = hv_orig
+                del hk_orig, hv_orig
+                try:
+                    mx.eval(self.k_hot, self.v_hot)  # guard: allow-eval
+                except Exception:
+                    pass
+            self.sink_len = orig_sink_len
+            self.n_sealed = orig_n_sealed
+            self.hot_len = orig_hot_len
+            self.offset = base_off
+            self._last_seal_backup = orig_backup
             del dk, dv
-            self.rewind_to(base_off)
             raise
 
         del dk, dv
@@ -1537,8 +1567,13 @@ class QuantizedKVCache:
         seal_v = u_v[:, :, :n_to_seal, :]
         rem_len = total_unsealed - n_to_seal
 
+        prev_hot = self.hot_len
         self.hot_len = 0
-        self._quantize_and_append_sealed(seal_k, seal_v)
+        try:
+            self._quantize_and_append_sealed(seal_k, seal_v)
+        except BaseException:
+            self.hot_len = prev_hot
+            raise
 
         if rem_len > 0:
             self._ensure_hot_capacity(b, h_kv, rem_len, d, k.dtype)

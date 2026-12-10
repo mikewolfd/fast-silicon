@@ -81,6 +81,30 @@ def test_uma_headroom_and_defer_seal_gate_24gb_vs_48gb_cpu(monkeypatch: pytest.M
         monkeypatch.setattr(kvq, "resolve_safe_wired_limit_bytes", lambda **_kw: 36 << 30)
         assert estimate_uma_headroom_bytes() == 6 << 30
 
+    # Linux "fallback" and "mach_partial" with vm_kr != 0 (0 healthy/available) fall back cleanly to wired headroom
+    for fb_snap in (
+        SimpleNamespace(
+            pressure_level="unknown",
+            host_mem_bytes=0,
+            phys_footprint_bytes=4 << 30,
+            healthy_bytes=0,
+            available_bytes=0,
+            source="fallback",
+        ),
+        SimpleNamespace(
+            pressure_level="normal",
+            host_mem_bytes=48 << 30,
+            phys_footprint_bytes=4 << 30,
+            healthy_bytes=0,
+            available_bytes=0,
+            source="mach_partial",
+        ),
+    ):
+        monkeypatch.setattr(kvq, "sample_host_memory", lambda _s=fb_snap: _s)
+        monkeypatch.setattr(kvq, "resolve_safe_wired_limit_bytes", lambda **_kw: 36 << 30)
+        monkeypatch.setattr(kvq.mx, "get_active_memory", lambda: 0)
+        assert estimate_uma_headroom_bytes() == 32 << 30
+
     # OS warning/critical pressure immediately forces 0 headroom
     for bad_level in ("warning", "critical"):
         fake_snap = SimpleNamespace(
@@ -446,12 +470,16 @@ def test_defer_seal_edge_cases_growth_mismatch_empty_rollback_and_ragged_autosea
         assert c_empty.defer_seal_active is True
         c_empty.discard_deferred_prefill()
 
-        # 5. Mid-seal exception rewinds cleanly to base_off (never leaves half-sealed tail)
+        # 5a. Warm Sink8+Hot32 lossless mid-stripe rollback (`seal_stripe=128 > 2*page_size`)
         c_fail = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
         c_fail.write(k_all[:, :, :96, :], v_all[:, :, :96, :])
-        assert c_fail.begin_deferred_prefill(expected_total_tokens=296) is True
-        c_fail.write(k_all[:, :, 96:296, :], v_all[:, :, 96:296, :])
-        assert c_fail.offset == 296
+        orig_state = (c_fail.sink_len, c_fail.n_sealed, c_fail.hot_len, c_fail.offset)
+        assert orig_state == (8, 32, 56, 96)
+        k_pre_ref, v_pre_ref = c_fail.fetch_dequantized(out_dtype=mx.bfloat16)
+        mx.eval(k_pre_ref, v_pre_ref)
+        assert c_fail.begin_deferred_prefill(expected_total_tokens=300) is True
+        c_fail.write(k_all[:, :, 96:300, :], v_all[:, :, 96:300, :])
+        assert c_fail.offset == 300
         write_calls = [0]
         orig_write = c_fail.write
 
@@ -463,10 +491,61 @@ def test_defer_seal_edge_cases_growth_mismatch_empty_rollback_and_ragged_autosea
 
         monkeypatch.setattr(c_fail, "write", _boom_stripe2)
         with pytest.raises(RuntimeError, match="simulated mid-seal stripe failure"):
-            c_fail.seal_deferred_prefill(eval_on_seal=True, seal_stripe=64)
+            c_fail.seal_deferred_prefill(eval_on_seal=True, seal_stripe=128)
         assert c_fail.defer_seal_active is False
         assert c_fail._defer_k is None and c_fail._defer_v is None
-        assert c_fail.offset == 96
+        assert (c_fail.sink_len, c_fail.n_sealed, c_fail.hot_len, c_fail.offset) == orig_state
+        k_post_rb, v_post_rb = c_fail.fetch_dequantized(out_dtype=mx.bfloat16)
+        mx.eval(k_post_rb, v_post_rb)
+        assert float(mx.max(mx.abs(k_post_rb.astype(mx.float32) - k_pre_ref.astype(mx.float32))).item()) == 0.0
+        assert float(mx.max(mx.abs(v_post_rb.astype(mx.float32) - v_pre_ref.astype(mx.float32))).item()) == 0.0
+
+        # 5b. Exception inside `_quantize_and_append_sealed` on Stripe 0 (and standalone `write`) preserves `hot_len`
+        c_qfail = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        c_qfail.write(k_all[:, :, :96, :], v_all[:, :, :96, :])
+        qfail_state = (c_qfail.sink_len, c_qfail.n_sealed, c_qfail.hot_len, c_qfail.offset)
+        k_qref, v_qref = c_qfail.fetch_dequantized(out_dtype=mx.bfloat16)
+        mx.eval(k_qref, v_qref)
+        orig_qappend = c_qfail._quantize_and_append_sealed
+
+        def _boom_qappend(*_a, **_kw):  # type: ignore[no-untyped-def]
+            raise RuntimeError("simulated quantize_and_append OOM")
+
+        monkeypatch.setattr(c_qfail, "_quantize_and_append_sealed", _boom_qappend)
+        with pytest.raises(RuntimeError, match="simulated quantize_and_append OOM"):
+            c_qfail.write(k_all[:, :, 96:224, :], v_all[:, :, 96:224, :])
+        assert (c_qfail.sink_len, c_qfail.n_sealed, c_qfail.hot_len, c_qfail.offset) == qfail_state
+
+        assert c_qfail.begin_deferred_prefill(expected_total_tokens=224) is True
+        c_qfail.write(k_all[:, :, 96:224, :], v_all[:, :, 96:224, :])
+        with pytest.raises(RuntimeError, match="simulated quantize_and_append OOM"):
+            c_qfail.seal_deferred_prefill(eval_on_seal=True, seal_stripe=128)
+        monkeypatch.setattr(c_qfail, "_quantize_and_append_sealed", orig_qappend)
+        assert c_qfail.defer_seal_active is False and c_qfail._defer_k is None
+        assert (c_qfail.sink_len, c_qfail.n_sealed, c_qfail.hot_len, c_qfail.offset) == qfail_state
+        k_qpost, v_qpost = c_qfail.fetch_dequantized(out_dtype=mx.bfloat16)
+        mx.eval(k_qpost, v_qpost)
+        assert float(mx.max(mx.abs(k_qpost.astype(mx.float32) - k_qref.astype(mx.float32))).item()) == 0.0
+        assert float(mx.max(mx.abs(v_qpost.astype(mx.float32) - v_qref.astype(mx.float32))).item()) == 0.0
+
+        # 5c. Cold (`base_off == 0`) mid-stripe rollback resets all counters cleanly to 0
+        c_cold_fail = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
+        assert c_cold_fail.begin_deferred_prefill(expected_total_tokens=256) is True
+        c_cold_fail.write(k_all[:, :, :256, :], v_all[:, :, :256, :])
+        cf_calls = [0]
+        cf_orig_write = c_cold_fail.write
+
+        def _boom_cold_stripe2(k_in: mx.array, v_in: mx.array) -> int:
+            cf_calls[0] += 1
+            if cf_calls[0] == 2:
+                raise RuntimeError("simulated cold stripe2 failure")
+            return cf_orig_write(k_in, v_in)
+
+        monkeypatch.setattr(c_cold_fail, "write", _boom_cold_stripe2)
+        with pytest.raises(RuntimeError, match="simulated cold stripe2 failure"):
+            c_cold_fail.seal_deferred_prefill(eval_on_seal=True, seal_stripe=128)
+        assert c_cold_fail.defer_seal_active is False and c_cold_fail._defer_k is None
+        assert (c_cold_fail.sink_len, c_cold_fail.n_sealed, c_cold_fail.hot_len, c_cold_fail.offset) == (0, 0, 0, 0)
 
         # 6. Auto-seal on ragged attend() commits deferred staging and runs valid ragged attention
         c_rag = QuantizedKVCache(step=64, bits=4, group_size=64, use_quarot=True, bf16_window=True)
@@ -559,5 +638,56 @@ def test_sdpa_prefill_maybe_qtiled_variants_and_apple10_bypass_cpu(
         ref_a10, out_a10, cnt_a10 = _run_and_count(300, 300, mask="causal", target_rows=128)
         assert cnt_a10 == 0
         assert float(mx.max(mx.abs(out_a10.astype(mx.float32) - ref_a10.astype(mx.float32))).item()) == 0.0
+
+
+def test_non_deferred_batch_chunked_prefill_uses_qtiled_sdpa_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify non-deferred `B > 1` batch-chunked prefill routes through `_sdpa_prefill_maybe_qtiled` with 0.0 ULP parity."""
+    monkeypatch.delenv("FAST_SILICON_DISABLE_KV_DEQUANT_EVAL", raising=False)
+    with mx.stream(mx.cpu):
+        rng = np.random.default_rng(202690)
+        b, h_q, h_kv, s_len, d = 2, 4, 2, 160, 256
+        scale = 1.0 / math.sqrt(d)
+        q = mx.array((rng.standard_normal((b, h_q, s_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        k = mx.array((rng.standard_normal((b, h_kv, s_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        v = mx.array((rng.standard_normal((b, h_kv, s_len, d)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(q, k, v)
+
+        c_b2 = QuantizedKVCache(
+            step=256,
+            bits=4,
+            group_size=64,
+            use_quarot=True,
+            bf16_window=True,
+            dequant_eval_token_threshold=1,
+            dequant_eval_bytes_threshold=1,
+            dequant_batch_chunk_bytes=2 * 1 * h_kv * s_len * d * 2,  # forces b_chunk=1 on B=2
+        )
+        qtile_calls: list[tuple[int, int]] = []
+        orig_qt = kvq._sdpa_prefill_maybe_qtiled
+
+        def _spy_qt(q_in: mx.array, k_in: mx.array, v_in: mx.array, **kw) -> mx.array:  # type: ignore[no-untyped-def]
+            qtile_calls.append((int(q_in.shape[0]), int(q_in.shape[2])))
+            return orig_qt(
+                q_in,
+                k_in,
+                v_in,
+                score_bytes_threshold=1024,
+                target_bytes=4 * int(q_in.shape[0]) * int(q_in.shape[1]) * int(k_in.shape[2]) * 128,
+                **kw,
+            )
+
+        monkeypatch.setattr(kvq, "_sdpa_prefill_maybe_qtiled", _spy_qt)
+        out_b2 = c_b2.attend(q, k, v, scale=scale, mask="causal")
+        mx.eval(out_b2)
+        assert qtile_calls == [(1, s_len), (1, s_len)]
+
+        # Compare against direct monolithic SDPA over the exact dequantized cache contents
+        k_dq, v_dq = c_b2.fetch_dequantized(out_dtype=mx.bfloat16)
+        ref_b2 = mx.fast.scaled_dot_product_attention(q, k_dq, v_dq, scale=scale, mask="causal")
+        mx.eval(ref_b2)
+        assert float(mx.max(mx.abs(out_b2.astype(mx.float32) - ref_b2.astype(mx.float32))).item()) == 0.0
+
 
 
