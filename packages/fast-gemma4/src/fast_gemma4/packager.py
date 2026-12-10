@@ -1883,6 +1883,10 @@ def pack_checkpoint_dir(
         raise ValueError("ple_tier_profile cannot be combined with ple_sidecar_int8")
     if ple_tier_profile is not None and ple_asym_tail_bits is not None:
         raise ValueError("ple_tier_profile cannot be combined with explicit ple_asym_tail_bits")
+    if isinstance(min_free_mem_gib, bool):
+        raise ValueError(
+            f"min_free_mem_gib must be a finite float >= 0.0 or None, not bool ({min_free_mem_gib!r})"
+        )
 
     with optional_locked_swap_window(
         lock_path,

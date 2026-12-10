@@ -149,6 +149,18 @@ def test_gemma4_packager_pre_load_uma_abort_releases_lock_and_writes_nothing_cpu
         assert sysexc.value.code == 2
     assert not bad_lock.exists()
 
+    # 4. Python bool min_free_mem_gib (True/False) rejected with ValueError before creating lock file
+    for bool_val in (True, False):
+        with pytest.raises(ValueError, match="bool"):
+            pack_checkpoint_dir(
+                src_dir,
+                tmp_path / "out_bool",
+                vocab_out=None,
+                lock_path=bad_lock,
+                min_free_mem_gib=bool_val,  # type: ignore[arg-type]
+            )
+    assert not bad_lock.exists()
+
 
 def test_gemma4_packager_zero_overhead_bypass_parity_and_finalized_swap_telemetry_cpu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

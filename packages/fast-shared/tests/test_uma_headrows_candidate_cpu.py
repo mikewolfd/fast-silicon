@@ -459,3 +459,106 @@ def test_score_candidate_rows_unbiased_affine_large_k_and_softcap_k64_k65_parity
         assert np.all(np.isneginf(got_65[65:]))
 
     _with_cpu_device(_run)
+
+
+def test_score_candidate_rows_exact_oob_vs_fp16_overflow_nonfinite_softcap_and_unbiased_qlinear_cpu() -> None:
+    """Round-2 regression tests: exact OOB mask on genuine `-inf`/FP16 overflow, non-finite softcap, and unbiased affine `QuantizedLinear` `K=64` vs `K=65`."""
+
+    def _run() -> None:
+        mx.random.seed(6100)
+        vocab, in_dim = 80, 128
+
+        # 1. P1: Genuine in-bounds FP16 overflow / -inf logit + round_to_bf16=True + softcap=30.0
+        #    Must saturate to -30.0 at BOTH K=64 (UMA) and K=65 (MLX fallback), while true OOB stays -inf!
+        lin_fp16 = nn.Linear(in_dim, vocab, bias=False)
+        w_np = (np.random.default_rng(6101).standard_normal((vocab, in_dim)) * 0.25).astype(np.float16)
+        w_np[0, :] = np.float16(-65504.0)  # sum_j (-65504 * 1.0) overflows FP16 to -inf!
+        w_np[1, :] = np.float16(65504.0)   # overflows FP16 to +inf -> softcap +30.0!
+        lin_fp16.weight = mx.array(w_np, dtype=mx.float16)
+        mx.eval(lin_fp16.weight)
+        view_fp16 = UmaCandidateHeadView(lin_fp16)
+        assert view_fp16.supported
+
+        x_fp16 = mx.ones((in_dim,), dtype=mx.float16)
+        mx.eval(x_fp16)
+        c64_oob = np.concatenate([np.arange(64, dtype=np.int64), np.array([-1, vocab], dtype=np.int64)])
+        c65_oob = np.concatenate([np.arange(65, dtype=np.int64), np.array([-1, vocab], dtype=np.int64)])
+        g64_of = score_candidate_rows_1d(
+            lin_fp16, x_fp16, c64_oob, uma_view=view_fp16, round_to_bf16=True, softcap=30.0
+        )
+        g65_of = score_candidate_rows_1d(
+            lin_fp16, x_fp16, c65_oob, uma_view=view_fp16, round_to_bf16=True, softcap=30.0
+        )
+        assert g64_of is not None and g65_of is not None
+        assert g64_of[0] == pytest.approx(-30.0) and g65_of[0] == pytest.approx(-30.0)
+        assert g64_of[1] == pytest.approx(30.0) and g65_of[1] == pytest.approx(30.0)
+        # FP16 native matmul rounds FP32->FP16->BF16 vs UMA FP32->BF16 (at most 1 BF16 ULP on finite rows)
+        assert float(np.max(np.abs(g64_of[:64] - g65_of[:64]))) <= 5e-2
+        assert np.all(np.isneginf(g64_of[64:])) and np.all(np.isneginf(g65_of[65:]))
+
+        # Also test explicit -inf logit in FP32 Linear (exact 0.0 match between K=64 and K=65!)
+        lin_inf = nn.Linear(in_dim, vocab, bias=False)
+        w_inf = (np.random.default_rng(6102).standard_normal((vocab, in_dim)) * 0.1).astype(np.float32)
+        w_inf[0, 0] = -np.inf
+        lin_inf.weight = mx.array(w_inf, dtype=mx.float32)  # guard: allow-fp32
+        mx.eval(lin_inf.weight)
+        x_one = np.zeros((in_dim,), dtype=np.float32)
+        x_one[0] = 1.0
+        x_one[1:] = 0.25
+        g64_inf = score_candidate_rows_1d(lin_inf, x_one, c64_oob, round_to_bf16=True, softcap=30.0)
+        g65_inf = score_candidate_rows_1d(lin_inf, x_one, c65_oob, round_to_bf16=True, softcap=30.0)
+        assert g64_inf is not None and g65_inf is not None
+        assert g64_inf[0] == pytest.approx(-30.0) and g65_inf[0] == pytest.approx(-30.0)
+        assert float(np.max(np.abs(g64_inf[:64] - g65_inf[:64]))) == 0.0
+        assert np.all(np.isneginf(g64_inf[64:])) and np.all(np.isneginf(g65_inf[65:]))
+
+        # 2. P2: Non-finite / non-positive / bool softcap (inf, -inf, nan, 0.0, -5.0, True) must NEVER produce NaN!
+        lin_f32 = nn.Linear(in_dim, vocab, bias=False)
+        lin_f32.weight = (mx.random.normal((vocab, in_dim)) * 0.2).astype(mx.float32)  # guard: allow-fp32
+        mx.eval(lin_f32.weight)
+        hr_f32 = HeadRows(lin_f32.weight)
+        x_f32 = (mx.random.normal((in_dim,)) * 0.4).astype(mx.float32)  # guard: allow-fp32
+        mx.eval(x_f32)
+        c16 = np.arange(16, dtype=np.int64)
+        c70 = np.arange(70, dtype=np.int64)
+
+        for head_obj, cids_case in ((lin_f32, c16), (hr_f32, c70), (lin_f32, c70)):
+            for rbf in (False, True):
+                ref_none = score_candidate_rows_1d(head_obj, x_f32, cids_case, round_to_bf16=rbf, softcap=None)
+                assert ref_none is not None and np.all(np.isfinite(ref_none))
+                for bad_sc in (float("inf"), float("-inf"), float("nan"), 0.0, -3.0, True, False):
+                    got_sc = score_candidate_rows_1d(
+                        head_obj,
+                        x_f32,
+                        cids_case,
+                        round_to_bf16=rbf,
+                        softcap=bad_sc,  # type: ignore[arg-type]
+                    )
+                    assert got_sc is not None and np.all(np.isfinite(got_sc))
+                    np.testing.assert_array_equal(got_sc, ref_none)
+
+        # 3. P2: Unbiased affine (`biases=None`) on nn.QuantizedLinear & nn.QuantizedEmbedding across K=64 vs K=65
+        for bits in (4, 6, 8):
+            lin_q = nn.Linear(in_dim, vocab, bias=False)
+            lin_q.weight = (mx.random.normal((vocab, in_dim)) * 0.2).astype(mx.bfloat16)
+            ql = nn.QuantizedLinear.from_linear(lin_q, group_size=64, bits=bits, mode="affine")
+            ql.biases = None
+            emb_q = nn.Embedding(vocab, in_dim)
+            emb_q.weight = lin_q.weight
+            qe = nn.QuantizedEmbedding.from_embedding(emb_q, group_size=64, bits=bits, mode="affine")
+            qe.biases = None
+            mx.eval(ql.weight, ql.scales, qe.weight, qe.scales)
+
+            x_np = (np.random.default_rng(6200 + bits).standard_normal((in_dim,)) * 0.5).astype(np.float32)
+            for mod in (ql, qe):
+                v = UmaCandidateHeadView(mod)
+                assert v.supported and v.is_quant and v.b_view is None
+                for rbf in (False, True):
+                    g64 = score_candidate_rows_1d(mod, x_np, c64_oob, uma_view=v, round_to_bf16=rbf, softcap=30.0)
+                    g65 = score_candidate_rows_1d(mod, x_np, c65_oob, uma_view=v, round_to_bf16=rbf, softcap=30.0)
+                    assert g64 is not None and g65 is not None
+                    tol = 0.0 if rbf else 1e-4
+                    assert float(np.max(np.abs(g64[:64] - g65[:64]))) <= tol
+                    assert np.all(np.isneginf(g64[64:])) and np.all(np.isneginf(g65[65:]))
+
+    _with_cpu_device(_run)

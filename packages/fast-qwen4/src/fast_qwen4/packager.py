@@ -39,19 +39,19 @@ from pathlib import Path
 import re
 import shutil
 import struct
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from fast_shared.bench import optional_locked_swap_window
-from fast_shared.mixed_bit_calibrator import allocate_moe_zipf_kkt
 from fast_shared.moe_router_preprocess import (
     ALLOWED_QUANT_BITS,
     center_softmax_moe_router_weights,
     resolve_router_activation,
 )
 
-from .model import Qwen4Config
+if TYPE_CHECKING:
+    from .model import Qwen4Config
 
 DEFAULT_TARGET_AVG_BITS: float = 3.25
 DEFAULT_GROUP_SIZE: int = 64
@@ -1043,6 +1043,14 @@ def _slice_or_quantize_experts(
     return (wq, sq, bq), False
 
 
+def _validate_min_free_mem_gib_arg(min_free_mem_gib: float | None) -> float | None:
+    if isinstance(min_free_mem_gib, bool):
+        raise ValueError(
+            f"min_free_mem_gib must be a finite float >= 0.0 or None, not bool ({min_free_mem_gib!r})"
+        )
+    return min_free_mem_gib
+
+
 def compute_expert_distortion_from_shards(
     source_dir: str | Path,
     *,
@@ -1055,6 +1063,7 @@ def compute_expert_distortion_from_shards(
 
     Peak RAM is bounded to a single decoder layer (~400 MiB on Qwen4-35B).
     """
+    _validate_min_free_mem_gib_arg(min_free_mem_gib)
     with optional_locked_swap_window(
         lock_path,
         label="fast_qwen4_distortion",
@@ -1070,6 +1079,8 @@ def _compute_expert_distortion_from_shards_guarded(
     device: str = "cpu",
 ) -> np.ndarray:
     import mlx.core as mx
+
+    from .model import Qwen4Config
 
     sdir = Path(source_dir)
     config = Qwen4Config.from_model_dir(sdir)
@@ -1179,6 +1190,7 @@ def calibrate_qwen4_mixed_bit(
     think_end_counts[L, E])`, then streams source shards layer-by-layer for exact `(Q4 -> Q3)`
     distortion `expert_distortion[L, E]`.
     """
+    _validate_min_free_mem_gib_arg(min_free_mem_gib)
     with optional_locked_swap_window(
         lock_path,
         label="fast_qwen4_calibrate",
@@ -1210,6 +1222,7 @@ def _calibrate_qwen4_mixed_bit_guarded(
 
     from ._checkpoint import load_qwen4_model
     from .chat import THINK_C
+    from .model import Qwen4Config
     from .tokenizer import Qwen4Tokenizer
 
     sdir = Path(model_dir)
@@ -1395,6 +1408,8 @@ def _solve_allocation_plan(
                 raise ValueError(f"force_full_layers index {li} out of range [0, {l_cnt})")
 
     # Resolve total_hot_slots and RTAQ reserve mask
+    from fast_shared.mixed_bit_calibrator import allocate_moe_zipf_kkt
+
     if n_hot_per_layer is not None:
         n_hot_override = [int(v) for v in n_hot_per_layer]
         if len(n_hot_override) != l_cnt or any(v < 0 or v > e_cnt for v in n_hot_override):
@@ -1573,6 +1588,7 @@ def pack_mixed_bit_checkpoint(
                 "quantize_router_bits and center_router_for_bf16_output=True are mutually exclusive."
             )
 
+    _validate_min_free_mem_gib_arg(min_free_mem_gib)
     with optional_locked_swap_window(
         lock_path,
         label="fast_qwen4_pack_mixed",
@@ -1639,6 +1655,8 @@ def _pack_mixed_bit_checkpoint_guarded(
     lock_info: Any,
 ) -> PackMixedReport:
     import mlx.core as mx
+
+    from .model import Qwen4Config
 
     cfg_raw = json.loads((sdir / "config.json").read_text(encoding="utf-8"))
     eff_scale_dtype = (

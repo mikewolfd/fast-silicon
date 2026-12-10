@@ -592,3 +592,73 @@ def test_qwen4_pack_lattice_locked_vs_unlocked_and_nested_calibrator_no_deadlock
         _assert_unlocked(lock_nested)
     finally:
         mx.set_default_device(prev_dev)
+
+
+def test_qwen4_packager_mlx_free_import_and_bool_min_free_mem_gib_rejection_cpu(tmp_path: Path) -> None:
+    """Verify `fast_qwen4.packager` imports 100% MLX-free and all entrypoints reject bool `min_free_mem_gib`."""
+    import subprocess
+    import sys
+
+    pkg_root = Path(__file__).resolve().parents[1] / "src"
+    shared_root = Path(__file__).resolve().parents[2] / "fast-shared" / "src"
+    env = dict(os.environ)
+    pp = f"{pkg_root}:{shared_root}"
+    env["PYTHONPATH"] = f"{pp}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else pp
+
+    # 1. Subprocess with mlx blocked: import fast_qwen4.packager AND pre-load UMA abort succeed with zero MLX!
+    src_stub = tmp_path / "src_stub"
+    src_stub.mkdir()
+    (src_stub / "config.json").write_text('{"model_type": "qwen3_5_moe"}\n', encoding="utf-8")
+    code = (
+        "import pathlib, sys\n"
+        "for m in ('mlx', 'mlx.core', 'mlx.nn'):\n"
+        "    sys.modules[m] = None\n"
+        "import fast_qwen4.packager as p\n"
+        "from fast_shared.bench import InsufficientUmaHeadroomError\n"
+        "src = pathlib.Path(sys.argv[1])\n"
+        "dst = pathlib.Path(sys.argv[2])\n"
+        "for fn in (\n"
+        "    lambda: p.pack_mixed_bit_checkpoint(src, dst, min_free_mem_gib=16.0, free_mem_reader=lambda: 2.0),\n"
+        "    lambda: p.compute_expert_distortion_from_shards(src, min_free_mem_gib=16.0, free_mem_reader=lambda: 2.0),\n"
+        "    lambda: p.calibrate_qwen4_mixed_bit(src, min_free_mem_gib=16.0, free_mem_reader=lambda: 2.0),\n"
+        "):\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except InsufficientUmaHeadroomError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        raise AssertionError('Expected InsufficientUmaHeadroomError')\n"
+        "assert 'mlx' not in sys.modules or sys.modules['mlx'] is None\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code, str(src_stub), str(tmp_path / "out_never")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+
+    # 2. Python bool min_free_mem_gib (True/False) rejected with ValueError before creating lock file
+    bad_lock = tmp_path / "never_bool.lock"
+    for bool_val in (True, False):
+        with pytest.raises(ValueError, match="bool"):
+            pack_mixed_bit_checkpoint(
+                src_stub,
+                tmp_path / "out_bool",
+                lock_path=bad_lock,
+                min_free_mem_gib=bool_val,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="bool"):
+            compute_expert_distortion_from_shards(
+                src_stub,
+                lock_path=bad_lock,
+                min_free_mem_gib=bool_val,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="bool"):
+            calibrate_qwen4_mixed_bit(
+                src_stub,
+                lock_path=bad_lock,
+                min_free_mem_gib=bool_val,  # type: ignore[arg-type]
+            )
+    assert not bad_lock.exists()

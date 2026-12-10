@@ -70,6 +70,16 @@ def _round_f32_to_bf16_f32(a: np.ndarray) -> np.ndarray:
     return (rounded & np.uint32(0xFFFF0000)).view(np.float32)
 
 
+def _effective_softcap(softcap: float | None) -> float | None:
+    """Return positive finite softcap value, or `None` when disabled / non-finite / bool."""
+    if softcap is None or isinstance(softcap, bool):
+        return None
+    sc = float(softcap)
+    if not math.isfinite(sc) or sc <= 0.0:
+        return None
+    return sc
+
+
 def _zero_copy_np_view(arr: object, np_dt: object, shape: tuple[int, ...]) -> np.ndarray | None:
     """Return a zero-copy C-contiguous NumPy view over an MLX array, or `None` if strided/incompatible."""
     mv = memoryview(arr)  # type: ignore[arg-type]
@@ -374,9 +384,9 @@ class UmaCandidateHeadView:
 
         if round_to_bf16:
             lg = _round_f32_to_bf16_f32(lg)
-        if softcap is not None and float(softcap) > 0.0:
-            sc = float(softcap)
-            lg = (np.tanh(lg.astype(np.float32) * (1.0 / sc)) * sc).astype(np.float32)
+        eff_sc = _effective_softcap(softcap)
+        if eff_sc is not None:
+            lg = (np.tanh(lg.astype(np.float32) * (1.0 / eff_sc)) * eff_sc).astype(np.float32)
         else:
             lg = lg.astype(np.float32, copy=False)
 
@@ -387,6 +397,62 @@ class UmaCandidateHeadView:
         out = np.full(cids.size, -np.inf, dtype=np.float32)
         out[in_bounds] = lg
         return out
+
+
+def _score_sliced_head_rows_1d(
+    sub: "HeadRows",
+    x_1d: mx.array,
+    *,
+    round_to_bf16: bool,
+    eff_sc: float | None,
+) -> np.ndarray:
+    """Score a pre-sliced `HeadRows` subset in BF16 or FP32 with zero-bias synthesis for unbiased affine."""
+    is_affine = sub.spec is not None and str(sub.spec.get("mode", "")) == "affine"
+    if round_to_bf16:
+        eval_sub = (
+            HeadRows(
+                sub.weight,
+                sub.scales,
+                mx.zeros_like(sub.scales),
+                spec=sub.spec,
+                bias=sub.bias,
+            )
+            if (is_affine and sub.biases is None and sub.scales is not None)
+            else sub
+        )
+        y_mx = eval_sub.exact_row(x_1d)
+        if y_mx.dtype != mx.bfloat16:
+            y_mx = y_mx.astype(mx.bfloat16)
+    else:
+        x_f32_mx = x_1d.astype(mx.float32)  # guard: allow-fp32
+        if sub.spec is not None:
+            s_arg = (
+                sub.scales.astype(mx.float32)  # guard: allow-fp32
+                if (is_affine and sub.scales is not None)
+                else sub.scales
+            )
+            if is_affine and sub.biases is None and s_arg is not None:
+                b_arg = mx.zeros_like(s_arg)
+            elif is_affine and sub.biases is not None:
+                b_arg = sub.biases.astype(mx.float32)  # guard: allow-fp32
+            else:
+                b_arg = sub.biases
+            w_f32 = mx.dequantize(
+                sub.weight,
+                s_arg,
+                b_arg,
+                **sub.spec,
+                dtype=mx.float32,  # guard: allow-fp32
+            )
+        else:
+            w_f32 = sub.weight.astype(mx.float32)  # guard: allow-fp32
+        y_mx = w_f32 @ x_f32_mx
+        if sub.bias is not None:
+            y_mx = y_mx + sub.bias.astype(mx.float32)  # guard: allow-fp32
+    lg = _decode_mx_to_f32(y_mx).reshape(-1)
+    if eff_sc is not None:
+        lg = (np.tanh(lg * (1.0 / eff_sc)) * eff_sc).astype(np.float32)
+    return lg
 
 
 def score_candidate_rows_1d(
@@ -408,12 +474,13 @@ def score_candidate_rows_1d(
     if cids.size == 0:
         return np.empty(0, dtype=np.float32)
 
+    eff_sc = _effective_softcap(softcap)
     view = uma_view if uma_view is not None else UmaCandidateHeadView(head)
     if view.supported:
         uma_out = view.score_1d(
             x_row,
             cids,
-            softcap=softcap,
+            softcap=eff_sc,
             round_to_bf16=round_to_bf16,
             max_k=max_uma_k,
         )
@@ -443,52 +510,9 @@ def score_candidate_rows_1d(
         if int(x_1d.size) != expected_in:
             return None
         sub = head.select(score_ids.astype(np.int32))
-        is_affine = sub.spec is not None and str(sub.spec.get("mode", "")) == "affine"
-        if round_to_bf16:
-            eval_sub = (
-                HeadRows(
-                    sub.weight,
-                    sub.scales,
-                    mx.zeros_like(sub.scales),
-                    spec=sub.spec,
-                    bias=sub.bias,
-                )
-                if (is_affine and sub.biases is None and sub.scales is not None)
-                else sub
-            )
-            y_mx = eval_sub.exact_row(x_1d)
-            if y_mx.dtype != mx.bfloat16:
-                y_mx = y_mx.astype(mx.bfloat16)
-        else:
-            x_f32_mx = x_1d.astype(mx.float32)  # guard: allow-fp32
-            if sub.spec is not None:
-                s_arg = (
-                    sub.scales.astype(mx.float32)  # guard: allow-fp32
-                    if (is_affine and sub.scales is not None)
-                    else sub.scales
-                )
-                if is_affine and sub.biases is None and s_arg is not None:
-                    b_arg = mx.zeros_like(s_arg)
-                elif is_affine and sub.biases is not None:
-                    b_arg = sub.biases.astype(mx.float32)  # guard: allow-fp32
-                else:
-                    b_arg = sub.biases
-                w_f32 = mx.dequantize(
-                    sub.weight,
-                    s_arg,
-                    b_arg,
-                    **sub.spec,
-                    dtype=mx.float32,  # guard: allow-fp32
-                )
-            else:
-                w_f32 = sub.weight.astype(mx.float32)  # guard: allow-fp32
-            y_mx = w_f32 @ x_f32_mx
-            if sub.bias is not None:
-                y_mx = y_mx + sub.bias.astype(mx.float32)  # guard: allow-fp32
-        lg = _decode_mx_to_f32(y_mx).reshape(-1)
-        if softcap is not None and float(softcap) > 0.0:
-            sc = float(softcap)
-            lg = (np.tanh(lg * (1.0 / sc)) * sc).astype(np.float32)
+        lg = _score_sliced_head_rows_1d(
+            sub, x_1d, round_to_bf16=round_to_bf16, eff_sc=eff_sc
+        )
         if has_dups:
             lg = lg[inv]
         if bool(np.all(in_bounds)):
@@ -498,7 +522,16 @@ def score_candidate_rows_1d(
         return out
 
     # Fallback to exact O(K) MLX slicing for standard sliceable heads (nn.Linear/Embedding/Quantized/Permuted/Cold/MPP)
-    from .chunked_head import project_candidate_head_rows
+    from .chunked_head import _resolve_head, project_candidate_head_rows
+
+    spec_h = _resolve_head(head, allow_callable=False)
+    if spec_h is None:
+        return None
+    vocab_size: int | None = (
+        int(view.vocab_size)
+        if view.supported
+        else (int(spec_h.vocab_size) if spec_h.vocab_size is not None else None)
+    )
 
     x_mx = (
         x_row
@@ -506,27 +539,71 @@ def score_candidate_rows_1d(
         else mx.array(np.asarray(x_row, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
     )
     x_1d = x_mx.reshape(-1)
-    use_softcap = softcap is not None and float(softcap) > 0.0
+
+    # Handle unbiased affine (`biases=None`) non-HeadRows quantized heads cleanly at K > max_uma_k
+    if (
+        spec_h.kind == "quantized"
+        and spec_h.mode == "affine"
+        and spec_h.biases is None
+        and spec_h.weight is not None
+        and spec_h.scales is not None
+    ):
+        v_sz = int(vocab_size) if vocab_size is not None else int(spec_h.weight.shape[0])
+        in_bounds = (cids >= 0) & (cids < v_sz)
+        if not bool(np.any(in_bounds)):
+            return np.full(cids.size, -np.inf, dtype=np.float32)
+        expected_in = int(spec_h.scales.shape[1]) * int(spec_h.group_size)
+        if int(x_1d.size) != expected_in:
+            return None
+        ids_in = cids if bool(np.all(in_bounds)) else cids[in_bounds]
+        uniq_ids, inv = np.unique(ids_in, return_inverse=True)
+        has_dups = uniq_ids.size != ids_in.size
+        score_ids = uniq_ids if has_dups else ids_in
+        score_ids_mx = mx.array(score_ids.astype(np.int32), dtype=mx.int32)
+        row_ids_mx = (
+            mx.take(spec_h.old_to_perm_mx, score_ids_mx, axis=0)
+            if spec_h.old_to_perm_mx is not None
+            else score_ids_mx
+        )
+        sub_bias = mx.take(spec_h.bias, score_ids_mx, axis=0) if spec_h.bias is not None else None
+        sub = HeadRows(
+            mx.take(spec_h.weight, row_ids_mx, axis=0),
+            mx.take(spec_h.scales, row_ids_mx, axis=0),
+            None,
+            spec={"group_size": int(spec_h.group_size), "bits": int(spec_h.bits), "mode": "affine"},
+            bias=sub_bias,
+        )
+        lg = _score_sliced_head_rows_1d(
+            sub, x_1d, round_to_bf16=round_to_bf16, eff_sc=eff_sc
+        )
+        if has_dups:
+            lg = lg[inv]
+        if bool(np.all(in_bounds)):
+            return lg
+        out = np.full(cids.size, -np.inf, dtype=np.float32)
+        out[in_bounds] = lg
+        return out
+
     try:
         sliced = project_candidate_head_rows(
             head,
             x_1d.reshape(1, -1),
             cids,
             precision=("native" if round_to_bf16 else "fp32"),
-            softcap=(None if (round_to_bf16 and use_softcap) else softcap),
+            softcap=(None if (round_to_bf16 and eff_sc is not None) else eff_sc),
         )
     except ValueError:
         return None
     if sliced is None:
         return None
-    if round_to_bf16 and use_softcap:
+    if round_to_bf16 and eff_sc is not None:
         lg = _decode_mx_to_f32(sliced).reshape(-1)
-        oob_mask = np.isneginf(lg)
         lg = _round_f32_to_bf16_f32(lg)
-        sc = float(softcap)
-        lg = (np.tanh(lg * (1.0 / sc)) * sc).astype(np.float32)
-        if bool(np.any(oob_mask)):
-            lg = np.where(oob_mask, np.float32(-np.inf), lg)
+        lg = (np.tanh(lg * (1.0 / eff_sc)) * eff_sc).astype(np.float32)
+        if vocab_size is not None:
+            oob_mask = (cids < 0) | (cids >= vocab_size)
+            if bool(np.any(oob_mask)):
+                lg = np.where(oob_mask, np.float32(-np.inf), lg)
         return lg
     if round_to_bf16 and sliced.dtype != mx.bfloat16:
         sliced = sliced.astype(mx.bfloat16)
