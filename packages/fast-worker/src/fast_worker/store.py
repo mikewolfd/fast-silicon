@@ -8,7 +8,7 @@ bounded transient SQLITE_BUSY retry.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 import json
 import math
@@ -1092,9 +1092,15 @@ class StateStore:
 
             if spec_to_store.est_sec_auto and spec_to_store.label.strip():
                 target_label = spec_to_store.label.strip()
-                raw_chip = spec_to_store.require.get("chip_family")
+                raw_chip = (
+                    spec_to_store.require.get("chip_family")
+                    or spec_to_store.require.get("chip")
+                )
                 if not isinstance(raw_chip, str):
-                    raw_chip = spec_to_store.prefer.get("chip_family")
+                    raw_chip = (
+                        spec_to_store.prefer.get("chip_family")
+                        or spec_to_store.prefer.get("chip")
+                    )
                 chip_hint = raw_chip if isinstance(raw_chip, str) else None
                 hist_rows = tx.execute(
                     """
@@ -2025,14 +2031,21 @@ class StateStore:
         job_id: str,
         updates: Mapping[str, Any],
         now: float | None = None,
+        *,
+        relax_require: Sequence[str] | None = None,
     ) -> JobRecord:
-        """Live-update scheduling knobs for a queued or pending job."""
+        """Live-update scheduling knobs for a queued or pending job.
+
+        Optional ``relax_require`` moves listed selector keys (or ``"all"``) from
+        ``require`` into ``prefer`` atomically inside the write transaction.
+        """
         if not isinstance(updates, Mapping):
             raise ValidationError("updates must be a mapping")
         unknown = set(updates.keys()) - _TUNABLE_JOB_FIELDS
         if unknown:
             raise ValidationError(f"unsupported tune fields: {sorted(unknown)}")
-        if not updates:
+        relax_keys = [str(k).strip() for k in (relax_require or ()) if str(k).strip()]
+        if not updates and not relax_keys:
             return self.get_job(job_id)
 
         ts = float(now if now is not None else time.time())
@@ -2049,6 +2062,17 @@ class StateStore:
             spec_dict = job.spec.to_dict()
             for key, value in updates.items():
                 spec_dict[key] = value
+            if relax_keys:
+                req_map = dict(spec_dict.get("require") or {})
+                pref_map = dict(spec_dict.get("prefer") or {})
+                target_keys = list(req_map.keys()) if "all" in relax_keys else relax_keys
+                for rk in target_keys:
+                    if rk in req_map:
+                        val = req_map.pop(rk)
+                        if rk not in pref_map:
+                            pref_map[rk] = val
+                spec_dict["require"] = req_map
+                spec_dict["prefer"] = pref_map
             # fs-8yh1: Tuning --quiesce soft|none on an exclusive_bench job must relax
             # strict admission instead of staying forced-strict via workload_class.
             if (

@@ -90,6 +90,19 @@ def _to_str_set(value: Any) -> set[str]:
     return set()
 
 
+def _normalize_chip_token(value: str) -> str:
+    """Normalize chip strings so 'M4 Pro', 'm4_pro', and 'm4-pro' compare equal."""
+    cleaned = value.strip().lower().replace("_", " ").replace("-", " ")
+    return " ".join(cleaned.split())
+
+
+def _match_chip_or_list(actual: str, expected: Any) -> bool:
+    norm_actual = _normalize_chip_token(actual)
+    if isinstance(expected, (list, tuple, set)):
+        return any(_normalize_chip_token(str(v)) == norm_actual for v in expected)
+    return _normalize_chip_token(str(expected)) == norm_actual
+
+
 @dataclass(frozen=True)
 class AdmissionDecision:
     """Outcome of checking whether a specific node can admit a job right now."""
@@ -231,6 +244,10 @@ class BoPFAgedSJFPolicy:
         if "node_id" in req and req["node_id"] is not None:
             if not _match_str_or_list(node.node_id, req["node_id"], case_insensitive=False):
                 return False, f"require_node_id({req['node_id']!r})"
+        if "hostname" in req and req["hostname"] is not None:
+            actual_host = str(getattr(caps, "hostname", "") or node.node_id)
+            if not _match_str_or_list(actual_host, req["hostname"]):
+                return False, f"require_hostname({req['hostname']!r})"
         if "os" in req and req["os"] is not None:
             if not _match_str_or_list(caps.os, req["os"]):
                 return False, f"require_os({req['os']!r})"
@@ -238,8 +255,14 @@ class BoPFAgedSJFPolicy:
             if not _match_str_or_list(caps.arch, req["arch"]):
                 return False, f"require_arch({req['arch']!r})"
         if "chip_family" in req and req["chip_family"] is not None:
-            if not _match_str_or_list(caps.chip_family, req["chip_family"]):
+            if not _match_chip_or_list(caps.chip_family, req["chip_family"]):
                 return False, f"require_chip_family({req['chip_family']!r})"
+        if "chip" in req and req["chip"] is not None:
+            if not _match_chip_or_list(caps.chip_family, req["chip"]):
+                return False, f"require_chip({req['chip']!r})"
+        if "gpu_family" in req and req["gpu_family"] is not None:
+            if not _match_str_or_list(caps.gpu_family, req["gpu_family"]):
+                return False, f"require_gpu_family({req['gpu_family']!r})"
         if "hw_model" in req and req["hw_model"] is not None:
             if not _match_str_or_list(caps.hw_model, req["hw_model"]):
                 return False, f"require_hw_model({req['hw_model']!r})"
@@ -897,6 +920,10 @@ class BoPFAgedSJFPolicy:
         if "node_id" in pref and pref["node_id"] is not None:
             if _match_str_or_list(node.node_id, pref["node_id"], case_insensitive=False):
                 locality += 30.0
+        if "hostname" in pref and pref["hostname"] is not None:
+            actual_host = str(getattr(caps, "hostname", "") or node.node_id)
+            if _match_str_or_list(actual_host, pref["hostname"]):
+                locality += 30.0
         if "has_weights" in pref and pref["has_weights"] is not None:
             wanted = _to_str_set(pref["has_weights"])
             if wanted:
@@ -910,10 +937,13 @@ class BoPFAgedSJFPolicy:
         for key, actual in (
             ("os", caps.os),
             ("arch", caps.arch),
-            ("chip_family", caps.chip_family),
+            ("gpu_family", caps.gpu_family),
             ("hw_model", caps.hw_model),
         ):
             if key in pref and pref[key] is not None and _match_str_or_list(actual, pref[key]):
+                locality += 15.0
+        for key in ("chip_family", "chip"):
+            if key in pref and pref[key] is not None and _match_chip_or_list(caps.chip_family, pref[key]):
                 locality += 15.0
         if "has_nax" in pref and pref["has_nax"] is not None:
             if bool(caps.has_nax) == bool(pref["has_nax"]):
@@ -1255,6 +1285,74 @@ class BoPFAgedSJFPolicy:
             if job.prior_receipts:
                 last_probe_desc += f"; rerun after contended mid-run ({len(job.prior_receipts)} prior)"
 
+            pin_blocker_hint: str | None = None
+            pin_unblocked_nodes: list[str] = []
+            pin_keys_present = [
+                k for k in ("node_id", "node", "hostname") if job.require.get(k) is not None
+            ]
+            if (
+                backoff_remaining <= 0.0
+                and not eligible_nodes
+                and pin_keys_present
+                and jscore.waited_sec > jscore.max_wait_sec
+            ):
+                relaxed_spec_dict = job.spec.to_dict()
+                relaxed_req = dict(relaxed_spec_dict.get("require") or {})
+                for pk in pin_keys_present:
+                    relaxed_req.pop(pk, None)
+                relaxed_spec_dict["require"] = relaxed_req
+                relaxed_job = JobRecord.from_dict(
+                    {**job.to_dict(), "spec": relaxed_spec_dict}
+                )
+                nodes_by_id = {n.node_id: n for n in nodes}
+                for b in blocked_nodes:
+                    reason_s = str(b.get("reason", ""))
+                    if not (
+                        reason_s.startswith("require_node_id(")
+                        or reason_s.startswith("require_node(")
+                        or reason_s.startswith("require_hostname(")
+                    ):
+                        continue
+                    cand_node = nodes_by_id.get(str(b["node_id"]))
+                    if cand_node is None:
+                        continue
+                    cand_dec = self.can_node_admit(
+                        cand_node,
+                        queue,
+                        relaxed_job,
+                        active_by_node.get(cand_node.node_id, []),
+                        now=now,
+                    )
+                    if cand_dec.admitted:
+                        pin_unblocked_nodes.append(cand_node.node_id)
+                if pin_unblocked_nodes:
+                    raw_pin = (
+                        job.require.get("node_id")
+                        or job.require.get("node")
+                        or job.require.get("hostname")
+                    )
+                    if isinstance(raw_pin, (list, tuple, set)):
+                        pinned_target = ",".join(str(x) for x in raw_pin)
+                    else:
+                        pinned_target = str(raw_pin)
+                    pinned_node_obj = nodes_by_id.get(pinned_target)
+                    chip_hint = (
+                        repr(pinned_node_obj.caps.chip_family)
+                        if (pinned_node_obj is not None and pinned_node_obj.caps.chip_family)
+                        else "..."
+                    )
+                    other_str = (
+                        pin_unblocked_nodes[0]
+                        if len(pin_unblocked_nodes) == 1
+                        else ",".join(pin_unblocked_nodes)
+                    )
+                    pin_blocker_hint = (
+                        f"pinned to {pinned_target}; {other_str} is admissible now; "
+                        f"consider --prefer node_id={pinned_target} or --require chip={chip_hint}"
+                    )
+
+            hint_desc = f"; hint: {pin_blocker_hint}" if pin_blocker_hint else ""
+
             entry = {
                 "job_id": job.job_id,
                 "label": job.label,
@@ -1277,7 +1375,9 @@ class BoPFAgedSJFPolicy:
                 "last_probe_at": job.last_probe_at,
                 "eligible_nodes": eligible_nodes,
                 "blocked_nodes": blocked_nodes,
-                "summary": f"prio={jscore.priority} {rank_desc}; {node_desc}{last_probe_desc}",
+                "pin_blocker_hint": pin_blocker_hint,
+                "pin_unblocked_nodes": pin_unblocked_nodes,
+                "summary": f"prio={jscore.priority} {rank_desc}; {node_desc}{last_probe_desc}{hint_desc}",
             }
             scored_entries.append((jscore.sort_key, entry))
 

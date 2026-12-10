@@ -3961,6 +3961,43 @@ def test_cli_midrun_contention_flags_and_status_why_visibility_fs_k8ad(
         store.close()
 
 
+def test_cli_tune_relax_require_to_prefer_fs_akyv(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """fs-akyv: fast-worker tune --relax-require and --relax-node-pin move require -> prefer."""
+    from fast_worker import cli
+
+    fake = FakeCoordinatorClient()
+    fake.jobs["job-pin"] = JobRecord(
+        job_id="job-pin",
+        spec=JobSpec(
+            cmd=["python", "bench.py"],
+            require={"node_id": "m4-pro", "gpu_family": "Apple9"},
+            prefer={},
+        ),
+    )
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    rc = cli.main(["tune", "job-pin", "--relax-require", "node_id", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["spec"]["require"] == {"gpu_family": "Apple9"}
+    assert out["spec"]["prefer"] == {"node_id": "m4-pro"}
+
+    # --relax-node-pin handles hostname / node / node_id pins in one flag.
+    fake.jobs["job-pin2"] = JobRecord(
+        job_id="job-pin2",
+        spec=JobSpec(cmd=["python", "bench.py"], require={"hostname": "m4-pro"}),
+    )
+    rc2 = cli.main(["tune", "job-pin2", "--relax-node-pin", "--json"])
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["spec"]["require"] == {}
+    assert out2["spec"]["prefer"] == {"hostname": "m4-pro"}
+
+
+
 
 
 

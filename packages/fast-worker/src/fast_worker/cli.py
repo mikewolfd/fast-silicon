@@ -1979,12 +1979,42 @@ def _cmd_tune(args: argparse.Namespace) -> int:
     if args.prefer is not None:
         updates["prefer"] = _parse_selectors(args.prefer)
 
-    if not updates:
+    relax_keys: list[str] = []
+    if getattr(args, "relax_node_pin", False):
+        relax_keys.extend(("node_id", "node", "hostname"))
+    raw_relax = getattr(args, "relax_require", None) or ()
+    for item in raw_relax:
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in relax_keys:
+                relax_keys.append(cleaned)
+
+    if not updates and not relax_keys:
         raise ValidationError("tune requires at least one field flag to update")
 
     client = _require_client(args, auto_start=False)
     if client is None:
         return 1
+
+    if relax_keys:
+        cur_job = client.get_job(args.job_id)
+        req_map = dict(updates.get("require", cur_job.require))
+        pref_map = dict(updates.get("prefer", cur_job.prefer))
+        target_keys = list(req_map.keys()) if "all" in relax_keys else relax_keys
+        moved: list[str] = []
+        for rk in target_keys:
+            if rk in req_map:
+                val = req_map.pop(rk)
+                if rk not in pref_map:
+                    pref_map[rk] = val
+                moved.append(rk)
+        if not moved and not updates:
+            raise ValidationError(
+                f"job {args.job_id} has no matching require key(s) to relax: {relax_keys}"
+            )
+        if moved:
+            updates["require"] = req_map
+            updates["prefer"] = pref_map
 
     rec = client.tune_job(args.job_id, updates)
     if args.json:
@@ -2615,7 +2645,11 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         metavar="KEY=VALUE",
-        help="Hard node capability selector (repeatable, e.g. --require has_nax=true).",
+        help=(
+            "Hard node capability selector (repeatable, e.g. --require has_nax=true, "
+            "--require chip='M4 Pro', --require gpu_family=Apple9). Reserve node_id pins "
+            "for same-machine ABBA comparisons; prefer chip/gpu_family or --prefer node_id=..."
+        ),
     )
     parser.add_argument(
         "--any-node",
@@ -3053,6 +3087,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tune.add_argument("--require", action="append", default=None, metavar="KEY=VALUE")
     p_tune.add_argument("--prefer", action="append", default=None, metavar="KEY=VALUE")
+    p_tune.add_argument(
+        "--relax-require",
+        action="append",
+        default=None,
+        metavar="KEY",
+        help="Move one or more require selector keys (or 'all') into soft prefer (e.g. --relax-require node_id).",
+    )
+    p_tune.add_argument(
+        "--relax-node-pin",
+        action="store_true",
+        default=False,
+        help="Shorthand for moving require node_id/node/hostname pins into soft prefer.",
+    )
     p_tune.add_argument("--timeout-sec", "--timeout", dest="timeout_sec", type=float, default=None)
     p_tune.add_argument(
         "--rerun-on-contention",

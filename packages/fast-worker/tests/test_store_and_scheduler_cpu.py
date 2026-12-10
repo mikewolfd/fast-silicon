@@ -5239,6 +5239,131 @@ def test_fs_k8ad_midrun_contention_validity_and_rerun_on_contention(tmp_path: Pa
         store.close()
 
 
+def test_fs_akyv_node_pin_blocker_hint_chip_gpu_family_and_relax_tune(tmp_path: Path) -> None:
+    """fs-akyv: pin-blocker hint emitted only when pin is sole blocker on an admissible sibling; chip/gpu_family selectors; tune require->prefer."""
+    policy = BoPFAgedSJFPolicy()
+    m4 = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=36.0,
+            external_contenders=1,
+            agx_util_pct=20.0,
+        ),
+    )
+    m5 = NodeRecord(
+        node_id="m5-base",
+        caps=NodeCapabilities(
+            os="darwin",
+            arch="arm64",
+            chip_family="M5",
+            mem_gb=24.0,
+            cpu_cores=10,
+            perf_cores=4,
+            eff_cores=6,
+            gpu_cores=10,
+            has_nax=True,
+            ane_cores=16,
+        ),
+        telemetry=NodeTelemetry(burden_state=BurdenState.IDLE, free_uma_gb=18.0, agx_util_pct=0.0),
+    )
+    queues = {"gpu": QueueConfig(name="gpu", max_concurrent=1)}
+
+    # 1. chip and gpu_family selectors (inferred Apple9 for M4 Pro, Apple10 for M5).
+    assert m4.caps.gpu_family == "Apple9"
+    assert m5.caps.gpu_family == "Apple10"
+
+    j_chip = JobRecord(
+        job_id="j-chip",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "a.py"], require={"chip": "M4 Pro"}),
+    )
+    assert policy.matches_capabilities(m4, j_chip) == (True, "ok")
+    ok_m5_chip, reason_m5_chip = policy.matches_capabilities(m5, j_chip)
+    assert ok_m5_chip is False and reason_m5_chip.startswith("require_chip(")
+
+    j_gfam = JobRecord(
+        job_id="j-gfam",
+        spec=JobSpec.from_profile(Profile.GPU, ["python", "a.py"], require={"gpu_family": "Apple10"}),
+    )
+    assert policy.matches_capabilities(m5, j_gfam) == (True, "ok")
+    ok_m4_gf, reason_m4_gf = policy.matches_capabilities(m4, j_gfam)
+    assert ok_m4_gf is False and reason_m4_gf.startswith("require_gpu_family(")
+
+    # 2. Pin-blocker hint: hidden before max_wait_sec, shown after max_wait_sec when sibling is admissible.
+    pinned_job = JobRecord(
+        job_id="bench-pinned",
+        spec=JobSpec.from_profile(
+            Profile.BENCH,
+            ["python", "bench.py"],
+            max_wait_sec=1800.0,
+            require={"node_id": "m4-pro"},
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=1000.0,
+    )
+    # Waited 1000s <= max_wait_sec (1800s) -> NO hint yet.
+    ranks_early = policy.explain_ranking([pinned_job], queues, [m4, m5], [], now=2000.0)
+    assert ranks_early[0]["pin_blocker_hint"] is None
+    assert "pinned to" not in ranks_early[0]["summary"]
+
+    # Waited 2500s > max_wait_sec (1800s) and m5-base is admissible now -> hint SHOWN!
+    ranks_late = policy.explain_ranking([pinned_job], queues, [m4, m5], [], now=3500.0)
+    hint = ranks_late[0]["pin_blocker_hint"]
+    assert hint is not None
+    assert "pinned to m4-pro; m5-base is admissible now; consider --prefer node_id=m4-pro or --require chip='m4_pro'" in hint
+    assert hint in ranks_late[0]["summary"]
+    assert ranks_late[0]["pin_unblocked_nodes"] == ["m5-base"]
+
+    # 3. Hint MUST NOT be emitted if sibling also fails another constraint (e.g. external_flock or min_mem_gb).
+    m5_locked = NodeRecord(
+        node_id="m5-base",
+        caps=m5.caps,
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=18.0,
+            external_flock_held=True,
+        ),
+    )
+    ranks_locked = policy.explain_ranking([pinned_job], queues, [m4, m5_locked], [], now=3500.0)
+    assert ranks_locked[0]["pin_blocker_hint"] is None
+    assert "pinned to" not in ranks_locked[0]["summary"]
+
+    heavy_pinned = JobRecord(
+        job_id="bench-heavy-pinned",
+        spec=JobSpec.from_profile(
+            Profile.BENCH,
+            ["python", "bench.py"],
+            max_wait_sec=1800.0,
+            require={"node_id": "m4-pro", "min_mem_gb": 48.0},
+        ),
+        state=JobState.QUEUED,
+        enqueued_at=1000.0,
+    )
+    ranks_mem = policy.explain_ranking([heavy_pinned], queues, [m4, m5], [], now=3500.0)
+    assert ranks_mem[0]["pin_blocker_hint"] is None
+    assert "pinned to" not in ranks_mem[0]["summary"]
+
+    # 4. StateStore.tune_job(..., relax_require=["node_id"]) moves require -> prefer cleanly.
+    store = StateStore(tmp_path / "akyv_tune.db")
+    try:
+        store.submit_job(
+            JobSpec.from_profile(
+                Profile.BENCH,
+                ["python", "bench.py"],
+                require={"node_id": "m4-pro", "os": "darwin"},
+            ),
+            job_id="j-relax",
+            now=100.0,
+        )
+        relaxed = store.tune_job("j-relax", {}, now=105.0, relax_require=["node_id"])
+        assert relaxed.require == {"os": "darwin"}
+        assert relaxed.prefer == {"node_id": "m4-pro"}
+    finally:
+        store.close()
+
+
+
 
 
 
