@@ -31,6 +31,7 @@ Workloads:
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import nullcontext
 import hashlib
 from html import escape as _xml_escape
@@ -42,8 +43,10 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -92,6 +95,12 @@ WORKLOAD_NAMES: tuple[str, ...] = (
     "mixed_pdf_ocr",
     "capacity_cliff",
     "cpu_hybrid_100k",
+    "interactive_multiturn",
+)
+
+INTERACTIVE_MULTITURN_PACKAGES: tuple[str, ...] = (
+    "fast-gemma4",
+    "fast-qwen3",
 )
 
 CAPACITY_CLIFF_STATUSES: tuple[str, ...] = (
@@ -1099,6 +1108,72 @@ def _run_showcase_worker(
     )
 
 
+_CPU_AMX_INIT_PARAMS: frozenset[str] = frozenset({"cpu_query_backend", "cpu_encoder", "cpu_threads"})
+
+
+def _package_supports_cpu_amx_no_mlx(pkg_name: str) -> bool:
+    """Detect whether an encoder package exposes `mode='cpu'` AMX support without importing MLX."""
+    engine_rel = {
+        "fast-embeddinggemma-2": _REPO_ROOT / "packages" / "fast-embeddinggemma-2" / "src" / "fast_embeddinggemma_2" / "engine.py",
+        "fast-bge-small": _REPO_ROOT / "packages" / "fast-bge-small" / "src" / "fast_bge_small" / "engine.py",
+    }.get(pkg_name)
+    if engine_rel is None or not engine_rel.is_file():
+        return False
+    try:
+        tree = ast.parse(engine_rel.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in ("FastEmbeddingGemma2", "FastBgeSmall"):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                    arg_names = {a.arg for a in (*item.args.args, *item.args.kwonlyargs)}
+                    if arg_names & _CPU_AMX_INIT_PARAMS:
+                        return True
+                elif isinstance(item, ast.Assign):
+                    for tgt in item.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id == "supports_cpu_amx":
+                            if isinstance(item.value, ast.Constant) and item.value.value is True:
+                                return True
+    return False
+
+
+def _encoder_cls_supports_cpu_amx(eng_cls: Any) -> bool:
+    """Runtime capability check for encoder `mode='cpu'` AMX support via `inspect.signature`."""
+    if bool(getattr(eng_cls, "supports_cpu_amx", False)):
+        return True
+    try:
+        params = inspect.signature(eng_cls.__init__).parameters
+    except (TypeError, ValueError):
+        return False
+    return bool(set(params) & _CPU_AMX_INIT_PARAMS)
+
+
+def _filter_supported_kwargs(fn: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Pass only keyword arguments accepted by `fn` (unless `fn` accepts `**kwargs`)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return dict(kwargs)
+    return {
+        k: v
+        for k, v in kwargs.items()
+        if k in sig.parameters and sig.parameters[k].kind != inspect.Parameter.POSITIONAL_ONLY
+    }
+
+
+def _maybe_dvfs_prewarm_worker() -> dict[str, Any]:
+    """Lazily invoke `fast_shared.worker_hooks.maybe_dvfs_prewarm_from_env()` inside GPU workers."""
+    try:
+        from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+
+        return dict(maybe_dvfs_prewarm_from_env())
+    except Exception as exc:
+        return {"ran": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 # ---------------------------------------------------------------------------
 # Workload 1: Bulk Corpus Indexing
 # ---------------------------------------------------------------------------
@@ -1121,6 +1196,7 @@ def run_bulk_indexing_workload(
     timeout_sec: float = 600.0,
     longembed_corpus_cap: int | None = None,
     emb2_max_length: int = DEFAULT_EMB2_MAX_LENGTH,
+    include_cpu_amx: bool | str = "auto",
 ) -> dict[str, Any]:
     """Workload 1: Bulk real corpus indexing (``nanobeir_en``/``legalbench_rag`` + per-length ``LongEmbed``)."""
     pkg_filter = set(packages) if packages else None
@@ -1161,13 +1237,26 @@ def run_bulk_indexing_workload(
             tag_parts.append(smoke_tag)
         pair_extra_tag = "_".join(tag_parts) if tag_parts else None
 
-        arm_tuples: list[tuple[str, str, bool]] = [
-            ("stock_vanilla", stock_pkg, False),
-            ("stock_length_sorted", stock_pkg, True),
+        arm_tuples: list[tuple[str, str, bool, str | None]] = [
+            ("stock_vanilla", stock_pkg, False, None),
+            ("stock_length_sorted", stock_pkg, True, None),
         ]
         if not stock_mlx_only:
-            arm_tuples.append(("fast", fast_pkg, True))
-        for arm_name, target_pkg, length_sorted in arm_tuples:
+            arm_tuples.append(("fast", fast_pkg, True, None))
+            want_cpu_amx = (
+                fast_pkg in ("fast-embeddinggemma-2", "fast-bge-small")
+                and (
+                    include_cpu_amx is True
+                    or (
+                        isinstance(include_cpu_amx, str)
+                        and include_cpu_amx.strip().lower() == "auto"
+                        and _package_supports_cpu_amx_no_mlx(fast_pkg)
+                    )
+                )
+            )
+            if want_cpu_amx:
+                arm_tuples.append(("fast_cpu_amx", fast_pkg, True, "cpu"))
+        for arm_name, target_pkg, length_sorted, encode_mode in arm_tuples:
             cache_key = (
                 build_showcase_stock_cache_key(
                     stock_pkg=target_pkg,
@@ -1194,6 +1283,11 @@ def run_bulk_indexing_workload(
                 "stock_cache_manifest_sha": cache_key.manifest_sha if cache_key is not None else None,
                 "stock_cache_key_obj": cache_key,
             }
+            if encode_mode is not None:
+                planned_arm["encode_mode"] = encode_mode
+                if encode_mode == "cpu":
+                    planned_arm["cpu_amx"] = True
+                    planned_arm["gpu_ram_gb"] = 0.0
             if is_long:
                 planned_arm["longembed_corpus_cap"] = eff_longembed_cap
                 planned_arm["doc_pooling"] = DEFAULT_LONGEMBED_DOC_POOLING
@@ -1247,6 +1341,8 @@ def run_bulk_indexing_workload(
         }
         if arm.get("max_length") is not None:
             worker_task["max_length"] = int(arm["max_length"])
+        if arm.get("encode_mode") is not None:
+            worker_task["encode_mode"] = str(arm["encode_mode"])
         if pplx_mlx_path is not None:
             worker_task["pplx_mlx_path"] = str(pplx_mlx_path)
         res = _run_showcase_worker(
@@ -1589,6 +1685,11 @@ def run_mixed_pdf_ocr_workload(
             "manifest_id": manifest["manifest_id"],
             "manifest_sha256": manifest_sha,
             "render_dpi": eff_dpi,
+            "fast_model_id": fast_ocr_model_id,
+            "stock_model_id": public_ovis_model_id,
+            "matched_weights": bool(
+                fast_ocr_model_id and public_ovis_model_id and fast_ocr_model_id == public_ovis_model_id
+            ),
             "corpus_counts": manifest["corpus_counts"],
             "arms": [{k: v for k, v in a.items() if k != "stock_cache_key_obj"} for a in planned],
         }
@@ -1648,12 +1749,27 @@ def run_mixed_pdf_ocr_workload(
             }
         )
 
+    by_arm_w3 = {str(a.get("arm")): a for a in arms_out}
+    eff_fast_model_id = str(
+        (by_arm_w3.get("fast_ocr_raster") or {}).get("model_id")
+        or (by_arm_w3.get("fast_ocr_auto") or {}).get("model_id")
+        or fast_ocr_model_id
+    )
+    eff_stock_model_id = str(
+        (by_arm_w3.get("public_ovis_mlx_vlm") or {}).get("model_id")
+        or public_ovis_model_id
+    )
     return {
         "workload": "mixed_pdf_ocr",
         "status": "ok",
         "manifest_id": manifest["manifest_id"],
         "manifest_sha256": manifest_sha,
         "render_dpi": eff_dpi,
+        "fast_model_id": eff_fast_model_id,
+        "stock_model_id": eff_stock_model_id,
+        "matched_weights": bool(
+            eff_fast_model_id and eff_stock_model_id and eff_fast_model_id == eff_stock_model_id
+        ),
         "corpus_counts": manifest["corpus_counts"],
         "arms": arms_out,
     }
@@ -1862,6 +1978,155 @@ def run_cpu_hybrid_100k_workload(
 
 
 # ---------------------------------------------------------------------------
+# Workload 6: Interactive Multi-Turn Resume & B=1 Speculative Decode
+# ---------------------------------------------------------------------------
+
+
+def _build_interactive_multiturn_prompts(*, smoke: bool = False) -> dict[str, Any]:
+    """Build deterministic multi-turn shared-context (~4K tok full / ~2K tok smoke) & grounded code-edit prompts."""
+    n_sections = 28 if smoke else 56
+    spec_sections: list[str] = [
+        "# Fast-Silicon Production Deployment & Runtime Specification (Rev 2026.12)",
+        "This reference specification defines mandatory runtime invariants for local inference nodes.",
+    ]
+    for i in range(n_sections):
+        spec_sections.append(
+            f"## Section {i + 1:02d}: Subsystem module_{i:02d} (quota_mb={128 + i * 16}, retry_ms={50 + i * 5})\n"
+            f"- Handler function: `dispatch_subsystem_{i:02d}(request_id: str, max_slots: int = {4 + (i % 8)}, "
+            f"strict_parity: bool = True) -> SubsystemReceipt`\n"
+            f"- Policy rule R-{i + 1:03d}: Reject payloads exceeding `max_wire_bytes={65536 + i * 1024}` with status "
+            f"`ERR_WIRE_LIMIT_{i:02d}` and emit checksum field `receipt_sha256` before releasing lock `node_lane_{i % 4}`.\n"
+            f"- Telemetry tags: `latency_p50_ms`, `swap_delta_mib`, `prefix_disk_hits`, `suffix_accept_rate`.\n"
+        )
+    shared_context = "\n".join(spec_sections)
+    shader_warmup_prompt = (
+        "Summarize Section 01 (`module_00`) handler signature and `ERR_WIRE_LIMIT_00` in one concise sentence."
+    )
+    turn_seed_prompt = (
+        "Using the specification above, quote the exact handler function signature and `quota_mb` value for "
+        "Section 02 (`module_01`) in two concise bullet points."
+    )
+    turn_resume_prompt = (
+        "Using the specification above, quote the exact handler function signature and error status code for "
+        "Section 07 (`module_06`) in two concise bullet points."
+    )
+    parity_prompt = (
+        "List the exact policy rule ID, `max_wire_bytes` value, and telemetry tags defined for Section 03 (`module_02`)."
+    )
+    code_edit_turns = [
+        (
+            "Return the exact Python function signature for `dispatch_subsystem_04` from Section 05 and "
+            "a minimal wrapper `safe_dispatch_04` that validates `max_slots >= 1` and forwards all arguments verbatim."
+        ),
+        (
+            "Now update `safe_dispatch_04` to also enforce Policy rule R-005 (`ERR_WIRE_LIMIT_04`, `max_wire_bytes`) "
+            "and return a dict containing keys `receipt_sha256`, `latency_p50_ms`, `swap_delta_mib`, and `prefix_disk_hits`."
+        ),
+    ]
+    if not smoke:
+        code_edit_turns.append(
+            "Finally, add a second wrapper `safe_dispatch_12` mirroring `safe_dispatch_04` for Section 13 (`module_12`, "
+            "Policy rule R-013, `ERR_WIRE_LIMIT_12`) while preserving all four telemetry keys verbatim."
+        )
+    return {
+        "shared_context": shared_context,
+        "approx_shared_tokens": max(1, len(shared_context) // 4),
+        "shader_warmup_prompt": shader_warmup_prompt,
+        "turn_seed_prompt": turn_seed_prompt,
+        "turn_resume_prompt": turn_resume_prompt,
+        "parity_prompt": parity_prompt,
+        "code_edit_turns": code_edit_turns,
+        "parity_max_tokens": 12 if smoke else 24,
+        "suffix_turn_max_tokens": 32 if smoke else 96,
+    }
+
+
+def run_interactive_multiturn_workload(
+    *,
+    packages: Sequence[str] | None = None,
+    dry_run: bool = False,
+    smoke: bool = False,
+    stock_mlx_only: bool = False,
+    fast_python: str = sys.executable,
+    public_python: str | None = None,
+    timeout_sec: float = 600.0,
+) -> dict[str, Any]:
+    """Workload 6: Multi-turn `PrefixDiskStore`+`LoomKV` TTFT resume (Arm 6A) & `SessionSuffixTree` B=1 decode (Arm 6B)."""
+    pkg_filter = set(packages) if packages else None
+    target_pkgs = [
+        p for p in INTERACTIVE_MULTITURN_PACKAGES if pkg_filter is None or p in pkg_filter
+    ]
+    prompt_pack = _build_interactive_multiturn_prompts(smoke=bool(smoke))
+    planned_arms: list[dict[str, Any]] = []
+    if not stock_mlx_only:
+        for pkg in target_pkgs:
+            planned_arms.append(
+                {
+                    "arm": "arm_6a_prefix_disk_resume",
+                    "package": pkg,
+                    "feature": "prefix_disk_loomkv_resume",
+                    "approx_shared_tokens": prompt_pack["approx_shared_tokens"],
+                    "parity_max_tokens": prompt_pack["parity_max_tokens"],
+                }
+            )
+            planned_arms.append(
+                {
+                    "arm": "arm_6b_session_suffix_b1",
+                    "package": pkg,
+                    "feature": "session_suffix_tree_b1",
+                    "n_turns": len(prompt_pack["code_edit_turns"]),
+                    "max_tokens_per_turn": prompt_pack["suffix_turn_max_tokens"],
+                }
+            )
+
+    if dry_run:
+        return {
+            "workload": "interactive_multiturn",
+            "status": "dry_run",
+            "stock_mlx_only": bool(stock_mlx_only),
+            "approx_shared_tokens": prompt_pack["approx_shared_tokens"],
+            "arms": planned_arms,
+        }
+
+    arms_out: list[dict[str, Any]] = []
+    for arm in planned_arms:
+        res = _run_showcase_worker(
+            {
+                "kind": "interactive_multiturn",
+                "arm": arm["arm"],
+                "package": arm["package"],
+                "smoke": bool(smoke),
+            },
+            pkg_name=arm["package"],
+            fast_python=fast_python,
+            public_python=public_python,
+            timeout_sec=timeout_sec,
+        )
+        payload = (
+            res.get("payload")
+            if isinstance(res.get("payload"), dict)
+            else {"status": res.get("status"), "stderr_tail": res.get("stderr_tail")}
+        )
+        print(
+            f"[showcase] interactive_multiturn {arm['package']} ({arm['arm']}) "
+            f"status={payload.get('status', res.get('status'))} "
+            f"speedup={payload.get('ttft_speedup_x', payload.get('speedup_x', '-'))}x "
+            f"parity={payload.get('parity_pass', '-')}",
+            file=sys.stderr,
+            flush=True,
+        )
+        arms_out.append({**arm, **payload})
+
+    return {
+        "workload": "interactive_multiturn",
+        "status": "ok",
+        "stock_mlx_only": bool(stock_mlx_only),
+        "approx_shared_tokens": prompt_pack["approx_shared_tokens"],
+        "arms": arms_out,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Unified Showcase Orchestrator & Pareto SVG Renderer
 # ---------------------------------------------------------------------------
 
@@ -2007,6 +2272,34 @@ def compare_showcase_reports(
                 "throughput_ratio_x": round(c_t / b_t, 3) if (b_t > 0.0 and c_t > 0.0) else None,
             }
         )
+    # 6. interactive_multiturn
+    b_w6 = {
+        (str(a.get("package")), str(a.get("arm"))): a
+        for a in ((b_wl.get("interactive_multiturn") or {}).get("arms") or ())
+        if isinstance(a, Mapping)
+    }
+    for a in (c_wl.get("interactive_multiturn") or {}).get("arms") or ():
+        if not isinstance(a, Mapping):
+            continue
+        k = (str(a.get("package")), str(a.get("arm")))
+        ba = b_w6.get(k)
+        if ba is None:
+            continue
+        b_q = 1.0 if ba.get("parity_pass") else 0.0
+        c_q = 1.0 if a.get("parity_pass") else 0.0
+        b_t = float(ba.get("ttft_speedup_x") or ba.get("session_suffix_tok_per_sec") or 0.0)
+        c_t = float(a.get("ttft_speedup_x") or a.get("session_suffix_tok_per_sec") or 0.0)
+        rows.append(
+            {
+                "workload": "interactive_multiturn",
+                "package": k[0],
+                "arm": k[1],
+                "baseline_quality": round(b_q, 4),
+                "candidate_quality": round(c_q, 4),
+                "quality_delta": round(c_q - b_q, 4),
+                "throughput_ratio_x": round(c_t / b_t, 3) if (b_t > 0.0 and c_t > 0.0) else None,
+            }
+        )
     return rows
 
 
@@ -2021,7 +2314,7 @@ def evaluate_showcase_gates(
     warnings: list[str] = []
     wl = report.get("workloads") or {}
 
-    for wname in ("bulk_indexing", "shared_prefix_etl", "mixed_pdf_ocr"):
+    for wname in ("bulk_indexing", "shared_prefix_etl", "mixed_pdf_ocr", "interactive_multiturn"):
         w = wl.get(wname)
         if not isinstance(w, Mapping) or w.get("status") == "dry_run":
             continue
@@ -2037,6 +2330,16 @@ def evaluate_showcase_gates(
                 failures.append(f"{label} tripped DeviceMemoryGuard")
             if float(entry.get("swap_delta_mib") or 0.0) > 0.0:
                 failures.append(f"{label} incurred swap_delta_mib={entry.get('swap_delta_mib')}")
+            if wname == "interactive_multiturn" and entry.get("parity_pass") is False:
+                failures.append(f"{label} failed exact token/SHA-256 parity check")
+            if wname == "interactive_multiturn" and entry.get("arm") == "arm_6a_prefix_disk_resume" and st == "ok":
+                flushed_n = int(entry.get("flushed_disk_segments") or 0)
+                disk_delta = int(entry.get("disk_hits_delta") or 0)
+                if flushed_n < 1 or disk_delta < 1 or entry.get("disk_resume_verified") is False:
+                    failures.append(
+                        f"{label} failed L2 PrefixDiskStore hit verification "
+                        f"(flushed_disk_segments={flushed_n}, disk_hits_delta={disk_delta})"
+                    )
             if entry.get("matched_length_status") == "unsupported_native_ignore_eos":
                 warnings.append(f"{label} does not natively support ignore_eos controlled decode")
 
@@ -2062,7 +2365,7 @@ def render_showcase_markdown(report: Mapping[str, Any]) -> str:
     """Render a clean human-readable Markdown summary across all executed Showcase workloads."""
     host = report.get("host") or {}
     lines: list[str] = [
-        "# fast-silicon 5-Workload Showcase Summary",
+        "# fast-silicon Showcase Summary",
         "",
         (
             f"- **Host:** `{host.get('chip', 'unknown')}` (`{host.get('mem_gb', 0)} GB`, "
@@ -2112,6 +2415,13 @@ def render_showcase_markdown(report: Mapping[str, Any]) -> str:
     if "mixed_pdf_ocr" in wl:
         w3 = wl["mixed_pdf_ocr"]
         lines.extend(["## 3. Real Mixed-PDF OCR Pipeline", ""])
+        if w3.get("fast_model_id") or w3.get("stock_model_id"):
+            lines.append(
+                f"- **Weights:** fast=`{w3.get('fast_model_id', 'unknown')}` vs "
+                f"stock=`{w3.get('stock_model_id', 'unknown')}` "
+                f"(`matched_weights={w3.get('matched_weights', False)}`)"
+            )
+            lines.append("")
         lines.append("| Arm | Package | Backend | Pages/s | olmOCR | Gov TEDS | Gov NED | Combined | Peak GB |")
         lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
         for a in w3.get("arms") or ():
@@ -2150,6 +2460,20 @@ def render_showcase_markdown(report: Mapping[str, Any]) -> str:
         else:
             lines.append(f"- Dry-run config: `{w5.get('config')}`")
             lines.append("")
+
+    if "interactive_multiturn" in wl:
+        w6 = wl["interactive_multiturn"]
+        lines.extend(["## 6. Interactive Multi-Turn Resume & B=1 Speculative Decode", ""])
+        lines.append("| Package | Arm | Status | Speedup | Parity | Swap MiB | Peak GB |")
+        lines.append("| :--- | :--- | :--- | ---: | :---: | ---: | ---: |")
+        for a in w6.get("arms") or ():
+            sp = a.get("ttft_speedup_x", a.get("speedup_x", "—"))
+            sp_s = f"{sp}x" if isinstance(sp, (int, float)) else str(sp)
+            lines.append(
+                f"| `{a.get('package')}` | `{a.get('arm')}` | `{a.get('status', w6.get('status'))}` | "
+                f"{sp_s} | {a.get('parity_pass', '—')} | {a.get('swap_delta_mib', '—')} | {a.get('peak_gb', '—')} |"
+            )
+        lines.append("")
 
     if report.get("comparison"):
         lines.extend(["## Offline Comparison vs Baseline", ""])
@@ -2277,6 +2601,16 @@ def run_showcase(
                 dry_run=dry_run,
                 smoke=smoke,
                 cpu_backend=cpu_backend,
+            )
+        if "interactive_multiturn" in selected:
+            results_by_workload["interactive_multiturn"] = run_interactive_multiturn_workload(
+                packages=packages,
+                dry_run=dry_run,
+                smoke=smoke,
+                stock_mlx_only=stock_mlx_only,
+                fast_python=fast_python,
+                public_python=public_python,
+                timeout_sec=timeout_sec,
             )
 
     swap_summary = dict(swap_info) if isinstance(swap_info, Mapping) else None
@@ -2616,9 +2950,14 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
         length_sorted = bool(task.get("length_sorted", False))
         pplx_mlx_path = task.get("pplx_mlx_path")
         ctx_lengths = [int(x) for x in (task.get("context_lengths") or DEFAULT_LONGEMBED_CONTEXT_LENGTHS)]
+        req_encode_mode = str(task.get("encode_mode") or "").strip().lower()
+        is_cpu_amx_arm = req_encode_mode == "cpu" and pkg_name in ("fast-embeddinggemma-2", "fast-bge-small")
         lock, _ = load_lockfile()
 
-        with wired_limit():
+        wl_ctx = nullcontext(None) if is_cpu_amx_arm else wired_limit()
+        with wl_ctx:
+            if not is_cpu_amx_arm:
+                _maybe_dvfs_prewarm_worker()
             guard.arm()
             if pkg_name == "fast-pplx" or pkg_name == "public-pplx":
                 # Real LongEmbed 2wikimqa + per-context-length passkey (never cross-length pooled!)
@@ -2784,27 +3123,62 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
             )
 
             close_obj: Any = None
+            eff_encode_mode: str = req_encode_mode or "hetero"
             if pkg_name == "fast-bge-small":
                 from fast_bge_small.engine import FastBgeSmall
 
-                eng = FastBgeSmall(
-                    home=resolve_package_home("fast-bge-small"),
-                    default_mode="hetero",
-                    warmup=True,
-                    local_files_only=True,
-                )
+                target_bge_mode = "cpu" if req_encode_mode == "cpu" else "hetero"
+                bge_kw: dict[str, Any] = {
+                    "home": resolve_package_home("fast-bge-small"),
+                    "default_mode": target_bge_mode,
+                    "warmup": True,
+                    "local_files_only": True,
+                }
+                if target_bge_mode == "cpu":
+                    bge_kw["enable_ane"] = False
+                try:
+                    eng = FastBgeSmall(**_filter_supported_kwargs(FastBgeSmall.__init__, bge_kw))
+                except ValueError:
+                    if target_bge_mode == "cpu":
+                        return _finish(
+                            {
+                                "status": "skipped_unsupported",
+                                "encode_mode": "cpu",
+                                "cpu_amx": False,
+                                "gpu_ram_gb": 0.0,
+                                "reason": "FastBgeSmall does not support default_mode='cpu' in this build",
+                            }
+                        )
+                    raise
                 close_obj = eng
                 enc_q = lambda txts: eng.encode_texts(txts, is_query=True, add_query_prefix=True)
                 enc_d = lambda txts: eng.encode_texts(txts, is_query=False, add_query_prefix=False)
             elif pkg_name == "fast-embeddinggemma-2":
                 from fast_embeddinggemma_2.engine import FastEmbeddingGemma2
 
-                eng = FastEmbeddingGemma2(
-                    home=resolve_package_home("fast-embeddinggemma-2"),
-                    default_mode="hetero",
-                    warmup=True,
-                    local_files_only=True,
-                )
+                target_emb2_mode = "cpu" if req_encode_mode == "cpu" else "hetero"
+                emb2_kw: dict[str, Any] = {
+                    "home": resolve_package_home("fast-embeddinggemma-2"),
+                    "default_mode": target_emb2_mode,
+                    "warmup": True,
+                    "local_files_only": True,
+                }
+                if target_emb2_mode == "cpu":
+                    emb2_kw["enable_ane"] = False
+                try:
+                    eng = FastEmbeddingGemma2(**_filter_supported_kwargs(FastEmbeddingGemma2.__init__, emb2_kw))
+                except ValueError:
+                    if target_emb2_mode == "cpu":
+                        return _finish(
+                            {
+                                "status": "skipped_unsupported",
+                                "encode_mode": "cpu",
+                                "cpu_amx": False,
+                                "gpu_ram_gb": 0.0,
+                                "reason": "FastEmbeddingGemma2 rejected default_mode='cpu'",
+                            }
+                        )
+                    raise
                 close_obj = eng
                 enc_q = lambda txts: eng.encode_texts(
                     txts, is_query=True, add_query_prefix=True, max_length=eff_max_len
@@ -2842,18 +3216,22 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 _, refusal = guard.check()
                 if refusal is not None:
                     guard_tripped = True
-                return _finish(
-                    {
-                        "status": "ok",
-                        "ndcg_at_10": round(ndcg, 4),
-                        "n_docs": len(all_d_txts),
-                        "n_gold_docs_seeded": len(gold_dids),
-                        "max_length": eff_max_len,
-                        "wall_sec": round(wall, 4),
-                        "docs_per_sec": round(len(all_d_txts) / wall, 2),
-                        "tok_per_sec": round(est_tokens / wall, 2),
-                    }
-                )
+                w1_body: dict[str, Any] = {
+                    "status": "ok",
+                    "ndcg_at_10": round(ndcg, 4),
+                    "n_docs": len(all_d_txts),
+                    "n_gold_docs_seeded": len(gold_dids),
+                    "max_length": eff_max_len,
+                    "wall_sec": round(wall, 4),
+                    "docs_per_sec": round(len(all_d_txts) / wall, 2),
+                    "tok_per_sec": round(est_tokens / wall, 2),
+                }
+                if pkg_name in ("fast-bge-small", "fast-embeddinggemma-2"):
+                    w1_body["encode_mode"] = eff_encode_mode
+                    if is_cpu_amx_arm:
+                        w1_body["cpu_amx"] = True
+                        w1_body["gpu_ram_gb"] = 0.0
+                return _finish(w1_body)
             finally:
                 _safe_close(close_obj)
 
@@ -2875,6 +3253,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
         length_sorted = bool(task.get("length_sorted", False))
 
         with wired_limit():
+            _maybe_dvfs_prewarm_worker()
             guard.arm()
             t0 = time.perf_counter()
             if pkg_name.startswith("public-"):
@@ -2959,7 +3338,10 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
         )
         resolved_model_id: str = pkg_name
 
-        with wired_limit():
+        ocr_wl_ctx = nullcontext(None) if pkg_name == "public-pypdfium2" else wired_limit()
+        with ocr_wl_ctx:
+            if pkg_name != "public-pypdfium2":
+                _maybe_dvfs_prewarm_worker()
             guard.arm()
             t0 = time.perf_counter()
             if pkg_name == "fast-ocr":
@@ -3099,6 +3481,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
         prompts = [f"[Item {i}] Summarize key identifiers:\n{synth_doc}" for i in range(bsz)]
 
         with wired_limit():
+            _maybe_dvfs_prewarm_worker()
             guard.arm()
             t0 = time.perf_counter()
             if pkg_name in ("fast-pplx", "public-pplx"):
@@ -3154,6 +3537,385 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     "tok_per_sec": round(tot_toks / wall, 2),
                 }
             )
+
+    if kind == "interactive_multiturn":
+        arm_name = str(task.get("arm") or "arm_6a_prefix_disk_resume")
+        is_smoke = bool(task.get("smoke", False))
+        prompt_pack = _build_interactive_multiturn_prompts(smoke=is_smoke)
+        shared_sys = str(prompt_pack["shared_context"])
+        home = resolve_package_home(pkg_name)
+
+        def _load_w6_engine(*, prefix_disk_dir: Path | None = None, disable_mtp: bool = False) -> Any:
+            if pkg_name == "fast-gemma4":
+                from fast_gemma4.engine import FastGemma4Engine
+
+                kw: dict[str, Any] = {
+                    "home": home,
+                    "default_mode": "gpu",
+                    "local_files_only": True,
+                    "warmup": True,
+                }
+                if prefix_disk_dir is not None:
+                    kw.update(
+                        {
+                            "prefix_cache_mb": 512,
+                            "prefix_disk_dir": str(prefix_disk_dir),
+                            "prefix_disk_budget_mb": 1024,
+                            "prefix_disk_min_tokens": 1024,
+                            "prefix_disk_admission_min_hits": 2,
+                            "prefix_disk_pin_sessions": True,
+                        }
+                    )
+                if disable_mtp:
+                    kw["mtp_drafter"] = False
+                return FastGemma4Engine(**_filter_supported_kwargs(FastGemma4Engine.__init__, kw))
+            if pkg_name == "fast-qwen3":
+                from fast_qwen3.engine import FastQwen3Engine
+
+                kw = {
+                    "home": home,
+                    "default_mode": "auto",
+                    "default_enable_thinking": False,
+                    "local_files_only": True,
+                    "warmup": True,
+                }
+                if prefix_disk_dir is not None:
+                    kw.update(
+                        {
+                            "prefix_cache_mb": 512,
+                            "prefix_disk_dir": str(prefix_disk_dir),
+                            "prefix_disk_budget_mb": 1024,
+                            "prefix_disk_min_tokens": 1024,
+                            "prefix_disk_admission_min_hits": 2,
+                            "prefix_disk_pin_sessions": True,
+                        }
+                    )
+                if disable_mtp:
+                    kw["mtp_drafter"] = False
+                return FastQwen3Engine(**_filter_supported_kwargs(FastQwen3Engine.__init__, kw))
+            raise ValueError(f"Unsupported package for interactive_multiturn: {pkg_name!r}")
+
+        def _clear_l1_ram(eng_obj: Any) -> None:
+            pt = getattr(eng_obj, "prefix_tree", None)
+            if pt is not None and callable(getattr(pt, "clear", None)):
+                pt.clear()
+            pc = getattr(eng_obj, "_prefix_cache", None)
+            if isinstance(pc, dict):
+                pc.clear()
+
+        def _clear_l2_disk(eng_obj: Any) -> None:
+            pds = getattr(eng_obj, "prefix_disk_store", None)
+            if pds is not None and callable(getattr(pds, "clear", None)):
+                pds.clear()
+
+        def _clear_session_drafters(eng_obj: Any) -> None:
+            clear_fn = getattr(eng_obj, "clear_session_drafters", None)
+            if callable(clear_fn):
+                clear_fn()
+
+        def _flush_l1_to_disk(eng_obj: Any) -> int:
+            pt = getattr(eng_obj, "prefix_tree", None)
+            flush_fn = getattr(pt, "flush_to_disk", None) if pt is not None else None
+            return int(flush_fn()) if callable(flush_fn) else 0
+
+        def _read_disk_hits(eng_obj: Any) -> int:
+            pds = getattr(eng_obj, "prefix_disk_store", None)
+            if pds is None:
+                return 0
+            stats_fn = getattr(pds, "stats", None)
+            if callable(stats_fn):
+                st = stats_fn()
+                if isinstance(st, Mapping) and "disk_hits" in st:
+                    return int(st["disk_hits"] or 0)
+            return int(getattr(pds, "disk_hits", 0) or 0)
+
+        def _sanitize_prefix_disk_stats(raw_stats: Any) -> dict[str, Any]:
+            if not isinstance(raw_stats, Mapping):
+                return {}
+            return {
+                str(k): v
+                for k, v in raw_stats.items()
+                if str(k) != "root_dir"
+            }
+
+        def _prewarm_w6_metal_shaders(eng_obj: Any) -> None:
+            """Compile BOTH vanilla & speculative verify Metal shaders on a representative long prefix (Row 177)."""
+            warm_p = str(prompt_pack["shader_warmup_prompt"])
+            _ = eng_obj.generate(
+                warm_p,
+                **_filter_supported_kwargs(
+                    eng_obj.generate,
+                    {
+                        "system_prompt": shared_sys,
+                        "max_tokens": 8,
+                        "temperature": 0.0,
+                        "speculative": False,
+                    },
+                ),
+            )
+            _ = eng_obj.generate(
+                warm_p,
+                **_filter_supported_kwargs(
+                    eng_obj.generate,
+                    {
+                        "system_prompt": shared_sys,
+                        "max_tokens": 8,
+                        "temperature": 0.0,
+                        "speculative": True,
+                        "session_id": "showcase_w6_shader_warmup",
+                    },
+                ),
+            )
+            _clear_session_drafters(eng_obj)
+            _clear_l1_ram(eng_obj)
+            _clear_l2_disk(eng_obj)
+
+        def _hash_token_ids(tok_ids: Sequence[int]) -> str:
+            h = hashlib.sha256()
+            h.update(",".join(str(int(t)) for t in tok_ids).encode("ascii"))
+            return h.hexdigest()
+
+        with wired_limit():
+            _maybe_dvfs_prewarm_worker()
+            guard.arm()
+            if arm_name == "arm_6a_prefix_disk_resume":
+                disk_dir = Path(tempfile.mkdtemp(prefix="showcase_w6_pfxd_"))
+                eng = _load_w6_engine(prefix_disk_dir=disk_dir, disable_mtp=True)
+                try:
+                    # Pre-compile long-prefix & decode Metal shaders BEFORE timed leg 0 (Dead-End Row 177)
+                    _prewarm_w6_metal_shaders(eng)
+
+                    # 1. Cold prefill TTFT (empty L1 + empty L2 SSD) using Turn-1 seed user prompt
+                    t_c0 = time.perf_counter()
+                    _ = eng.generate(
+                        prompt_pack["turn_seed_prompt"],
+                        **_filter_supported_kwargs(
+                            eng.generate,
+                            {
+                                "system_prompt": shared_sys,
+                                "max_tokens": 1,
+                                "temperature": 0.0,
+                                "speculative": False,
+                            },
+                        ),
+                    )
+                    cold_ttft_ms = max(1e-3, (time.perf_counter() - t_c0) * 1000.0)
+
+                    # 2. Spill L1 prefix -> L2 PrefixDiskStore (LoomKV) and evict L1 RAM
+                    flushed_segs = _flush_l1_to_disk(eng)
+                    _clear_l1_ram(eng)
+                    disk_hits_before = _read_disk_hits(eng)
+
+                    # 3. Warm L2 SSD resume TTFT using DISTINCT Turn-2 prompt sharing `shared_sys`
+                    t_w0 = time.perf_counter()
+                    _ = eng.generate(
+                        prompt_pack["turn_resume_prompt"],
+                        **_filter_supported_kwargs(
+                            eng.generate,
+                            {
+                                "system_prompt": shared_sys,
+                                "max_tokens": 1,
+                                "temperature": 0.0,
+                                "speculative": False,
+                            },
+                        ),
+                    )
+                    warm_ttft_ms = max(1e-3, (time.perf_counter() - t_w0) * 1000.0)
+                    disk_hits_after = _read_disk_hits(eng)
+                    disk_hits_delta = max(0, disk_hits_after - disk_hits_before)
+
+                    # 4. Exact token-ID parity (0 drift): cold prefill vs warm L2 SSD resume
+                    _clear_l1_ram(eng)
+                    _clear_l2_disk(eng)
+                    parity_max = int(prompt_pack["parity_max_tokens"])
+                    cold_item = eng.generate(
+                        prompt_pack["parity_prompt"],
+                        **_filter_supported_kwargs(
+                            eng.generate,
+                            {
+                                "system_prompt": shared_sys,
+                                "max_tokens": parity_max,
+                                "temperature": 0.0,
+                                "speculative": False,
+                            },
+                        ),
+                    )
+                    parity_flushed = _flush_l1_to_disk(eng)
+                    _clear_l1_ram(eng)
+                    parity_hits_before = _read_disk_hits(eng)
+                    warm_item = eng.generate(
+                        prompt_pack["parity_prompt"],
+                        **_filter_supported_kwargs(
+                            eng.generate,
+                            {
+                                "system_prompt": shared_sys,
+                                "max_tokens": parity_max,
+                                "temperature": 0.0,
+                                "speculative": False,
+                            },
+                        ),
+                    )
+                    parity_hits_delta = max(0, _read_disk_hits(eng) - parity_hits_before)
+                    cold_ids = [int(t) for t in (getattr(cold_item, "token_ids", ()) or ())]
+                    warm_ids = [int(t) for t in (getattr(warm_item, "token_ids", ()) or ())]
+                    min_len = min(len(cold_ids), len(warm_ids))
+                    drift_cnt = sum(1 for a, b in zip(cold_ids[:min_len], warm_ids[:min_len]) if a != b) + abs(
+                        len(cold_ids) - len(warm_ids)
+                    )
+                    cold_sha = _hash_token_ids(cold_ids)
+                    warm_sha = _hash_token_ids(warm_ids)
+                    exact_parity = bool(cold_ids == warm_ids and len(cold_ids) > 0)
+                    disk_resume_verified = bool(
+                        flushed_segs >= 1 and disk_hits_delta >= 1 and parity_flushed >= 1 and parity_hits_delta >= 1
+                    )
+                    arm_status = "ok" if disk_resume_verified else "failed"
+
+                    pds = getattr(eng, "prefix_disk_store", None)
+                    pds_stats = pds.stats() if (pds is not None and callable(getattr(pds, "stats", None))) else {}
+                    _, refusal = guard.check()
+                    if refusal is not None:
+                        guard_tripped = True
+                    body_6a: dict[str, Any] = {
+                        "status": arm_status,
+                        "arm": arm_name,
+                        "cold_ttft_ms": round(cold_ttft_ms, 3),
+                        "warm_disk_resume_ttft_ms": round(warm_ttft_ms, 3),
+                        "ttft_speedup_x": round(cold_ttft_ms / warm_ttft_ms, 3),
+                        "flushed_disk_segments": int(flushed_segs),
+                        "disk_hits_delta": int(disk_hits_delta),
+                        "parity_disk_hits_delta": int(parity_hits_delta),
+                        "disk_resume_verified": disk_resume_verified,
+                        "parity_tokens": len(cold_ids),
+                        "token_drift_count": int(drift_cnt),
+                        "exact_token_id_parity": exact_parity,
+                        "parity_pass": bool(exact_parity and disk_resume_verified),
+                        "cold_sha256": cold_sha,
+                        "warm_sha256": warm_sha,
+                        "prefix_disk_stats": _sanitize_prefix_disk_stats(pds_stats),
+                    }
+                    if not disk_resume_verified:
+                        body_6a["error"] = (
+                            f"L2 PrefixDiskStore hit verification failed "
+                            f"(flushed={flushed_segs}, disk_hits_delta={disk_hits_delta}, "
+                            f"parity_flushed={parity_flushed}, parity_hits_delta={parity_hits_delta})"
+                        )
+                    return _finish(body_6a)
+                finally:
+                    _safe_close(eng)
+                    shutil.rmtree(disk_dir, ignore_errors=True)
+
+            if arm_name == "arm_6b_session_suffix_b1":
+                eng = _load_w6_engine(prefix_disk_dir=None, disable_mtp=True)
+                try:
+                    # Pre-compile BOTH vanilla & speculative verify Metal shaders BEFORE ABBA timing (Row 177)
+                    _prewarm_w6_metal_shaders(eng)
+                    turns = list(prompt_pack["code_edit_turns"])
+                    max_tok = int(prompt_pack["suffix_turn_max_tokens"])
+
+                    def _run_b1_turns(*, use_session_suffix: bool, leg_idx: int) -> tuple[float, list[int], int]:
+                        _clear_session_drafters(eng)
+                        _clear_l1_ram(eng)
+                        all_toks: list[int] = []
+                        tot_comp = 0
+                        history_lines: list[str] = []
+                        sess_id = f"showcase_w6_session_suffix_leg{leg_idx}"
+                        t_start = time.perf_counter()
+                        for turn_idx, user_turn in enumerate(turns):
+                            turn_prompt = (
+                                "\n\n".join(history_lines + [f"User (Turn {turn_idx + 1}): {user_turn}"])
+                                if history_lines
+                                else user_turn
+                            )
+                            gen_kw: dict[str, Any] = {
+                                "system_prompt": shared_sys,
+                                "max_tokens": max_tok,
+                                "temperature": 0.0,
+                                "speculative": bool(use_session_suffix),
+                            }
+                            if use_session_suffix:
+                                gen_kw["session_id"] = sess_id
+                            item = eng.generate(
+                                turn_prompt,
+                                **_filter_supported_kwargs(eng.generate, gen_kw),
+                            )
+                            tids = [int(t) for t in (getattr(item, "token_ids", ()) or ())]
+                            all_toks.extend(tids)
+                            tot_comp += int(getattr(item, "completion_tokens", 0) or len(tids))
+                            history_lines.append(f"User (Turn {turn_idx + 1}): {user_turn}")
+                            history_lines.append(f"Assistant (Turn {turn_idx + 1}): {getattr(item, 'text', '')}")
+                        wall_s = max(1e-6, time.perf_counter() - t_start)
+                        return wall_s, all_toks, tot_comp
+
+                    # Paired ABBA schedule cancels DVFS/thermal drift with zero stale drafter carryover
+                    abba_schedule: tuple[tuple[str, bool], ...] = (
+                        ("vanilla", False),
+                        ("session_suffix", True),
+                        ("session_suffix", True),
+                        ("vanilla", False),
+                    )
+                    van_walls: list[float] = []
+                    suf_walls: list[float] = []
+                    van_id_runs: list[list[int]] = []
+                    suf_id_runs: list[list[int]] = []
+                    van_comps: list[int] = []
+                    suf_comps: list[int] = []
+                    abba_walls_sec: list[dict[str, Any]] = []
+                    for leg_idx, (leg_label, use_suf) in enumerate(abba_schedule):
+                        w_s, tids, comp_n = _run_b1_turns(use_session_suffix=use_suf, leg_idx=leg_idx)
+                        abba_walls_sec.append({"leg": leg_idx, "mode": leg_label, "wall_sec": round(w_s, 4)})
+                        if use_suf:
+                            suf_walls.append(w_s)
+                            suf_id_runs.append(tids)
+                            suf_comps.append(comp_n)
+                        else:
+                            van_walls.append(w_s)
+                            van_id_runs.append(tids)
+                            van_comps.append(comp_n)
+
+                    van_wall = float(sum(van_walls) / max(1, len(van_walls)))
+                    suf_wall = float(sum(suf_walls) / max(1, len(suf_walls)))
+                    van_comp = int(van_comps[0]) if van_comps else 0
+                    suf_comp = int(suf_comps[0]) if suf_comps else 0
+                    van_ids = van_id_runs[0] if van_id_runs else []
+                    suf_ids = suf_id_runs[0] if suf_id_runs else []
+                    van_tps = round(float(van_comp) / van_wall, 2)
+                    suf_tps = round(float(suf_comp) / suf_wall, 2)
+                    van_sha = _hash_token_ids(van_ids)
+                    suf_sha = _hash_token_ids(suf_ids)
+                    all_legs_match = bool(
+                        len(van_ids) > 0
+                        and all(r == van_ids for r in van_id_runs)
+                        and all(r == van_ids for r in suf_id_runs)
+                    )
+                    exact_sha_parity = bool(van_sha == suf_sha and len(van_ids) > 0 and all_legs_match)
+                    exact_id_parity = bool(van_ids == suf_ids and len(van_ids) > 0 and all_legs_match)
+                    _, refusal = guard.check()
+                    if refusal is not None:
+                        guard_tripped = True
+                    return _finish(
+                        {
+                            "status": "ok",
+                            "arm": arm_name,
+                            "schedule": "ABBA",
+                            "n_turns": len(turns),
+                            "completion_tokens": int(suf_comp),
+                            "vanilla_wall_sec": round(van_wall, 4),
+                            "session_suffix_wall_sec": round(suf_wall, 4),
+                            "abba_walls_sec": abba_walls_sec,
+                            "vanilla_tok_per_sec": van_tps,
+                            "session_suffix_tok_per_sec": suf_tps,
+                            "speedup_x": round(suf_tps / max(van_tps, 1e-6), 3),
+                            "vanilla_sha256": van_sha,
+                            "session_suffix_sha256": suf_sha,
+                            "exact_sha256_parity": exact_sha_parity,
+                            "exact_token_id_parity": exact_id_parity,
+                            "parity_pass": bool(exact_sha_parity and exact_id_parity),
+                        }
+                    )
+                finally:
+                    _safe_close(eng)
+
+            raise ValueError(f"Unknown interactive_multiturn arm: {arm_name!r}")
 
     raise ValueError(f"Unknown showcase worker task kind: {kind!r}")
 
@@ -3243,7 +4005,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--workloads",
         default="all",
-        help="Comma-separated workloads or 'all': bulk_indexing,shared_prefix_etl,mixed_pdf_ocr,capacity_cliff,cpu_hybrid_100k",
+        help="Comma-separated workloads or 'all': bulk_indexing,shared_prefix_etl,mixed_pdf_ocr,capacity_cliff,cpu_hybrid_100k,interactive_multiturn",
     )
     p.add_argument("--packages", default="", help="Optional comma-separated package filter for GPU workloads")
     p.add_argument("--dry-run", action="store_true", help="Validate manifests and emit execution plan on CPU (no GPU/MLX)")
@@ -3361,6 +4123,7 @@ __all__ = [
     "DEFAULT_MIXED_PDF_CONFIG_PATH",
     "DEFAULT_OCR_RENDER_DPI",
     "ETL_LLM_PAIRS",
+    "INTERACTIVE_MULTITURN_PACKAGES",
     "SCHEMA_VERSION",
     "SMOKE_LONGEMBED_CORPUS_CAP",
     "WORKLOAD_NAMES",
@@ -3385,6 +4148,7 @@ __all__ = [
     "run_bulk_indexing_workload",
     "run_capacity_cliff_workload",
     "run_cpu_hybrid_100k_workload",
+    "run_interactive_multiturn_workload",
     "run_mixed_pdf_ocr_workload",
     "run_shared_prefix_etl_workload",
     "run_showcase",

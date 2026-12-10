@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import gc
 import hashlib
 import html
+import inspect
 import json
 import math
 import os
@@ -699,9 +700,12 @@ def _parse_extra_flags(extra_args: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--ple-mmap", choices=("auto", "on", "off"), default="auto")
     p.add_argument("--ple-path", default=None)
     p.add_argument("--vocab-profile", choices=("full", "ascii_128k", "latin_141k"), default="full")
-    p.add_argument("--mtp", choices=("auto", "on", "off"), default="off")
-    p.add_argument("--gdn-state-mode", choices=("auto", "fp32", "int8_blk32", "int8_ef4"), default="fp32")
-    p.add_argument("--fp32-router", action="store_true", default=False)
+    p.add_argument("--mtp", choices=("auto", "on", "off"), default="auto")
+    p.add_argument("--gdn-state-mode", choices=("auto", "fp32", "int8_blk32", "int8_ef4"), default="auto")
+    p.add_argument("--fp32-router", dest="fp32_router", action="store_true", default=None)
+    p.add_argument("--no-fp32-router", dest="fp32_router", action="store_false")
+    p.add_argument("--fusion-mode", choices=("tmm_cc", "rrf"), default="tmm_cc")
+    p.add_argument("--pure-numpy-retrieval", action="store_true", default=False)
     p.add_argument(
         "--cold-expert-offload",
         default="auto",
@@ -1386,8 +1390,14 @@ def _run_cat1_worker(
                     repeat_header_tokens=128,
                     encode_mode=eff_mode,
                 )
+                use_neon_ret = not bool(getattr(extra, "pure_numpy_retrieval", False))
+                eff_fusion_mode = str(getattr(extra, "fusion_mode", "tmm_cc") or "tmm_cc")
                 dense_base = (
-                    CompactRetrievalIndex(np.asarray(lb_ctx_vecs_ref, dtype=np.float32), mode="fp32", use_neon=False)
+                    CompactRetrievalIndex(
+                        np.asarray(lb_ctx_vecs_ref, dtype=np.float32),
+                        mode="fp32",
+                        use_neon=use_neon_ret,
+                    )
                     if lb_ctx_vecs_ref is not None
                     else sub_idx
                 )
@@ -1413,6 +1423,7 @@ def _run_cat1_worker(
                     reranker=reranker_obj,
                     rerank_top_k=int(getattr(extra, "cat1_rerank_top_k", 12)),
                     rerank_margin_threshold=float(getattr(extra, "cat1_margin_tau", 0.065)),
+                    fusion_mode=eff_fusion_mode,
                 )
                 try:
                     ms_top_idx, _ = pipe.search(lb_q_texts, query_vecs=lb_q_vecs, k=10, mode="maxsim")
@@ -2630,6 +2641,109 @@ def _preflight_qwen4_manifest(
     }, []
 
 
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if `fn` accepts keyword argument `kwarg` explicitly or via `**kwargs`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if kwarg in params and params[kwarg].kind != inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _resolve_gemma4_kv_i8(extra: argparse.Namespace) -> bool | str:
+    """Resolve `kv_i8` for `FastGemma4Engine`: `--no-kv-i8` -> False, `--kv-i8` -> True, unset -> 'auto'."""
+    if bool(getattr(extra, "no_kv_i8", False)):
+        return False
+    if getattr(extra, "kv_i8", None) is True:
+        return True
+    return "auto"
+
+
+def _resolve_qwen4_gdn_state_mode(
+    requested: str,
+    *,
+    batch_size: int,
+    host_mem_gb: float,
+    engine_cls: Any = None,
+) -> tuple[str, bool]:
+    """Resolve `gdn_state_mode` for `FastQwen4Engine`, returning `(effective_mode, pass_auto_to_engine)`.
+
+    When `requested == "auto"`:
+      - If `engine_cls.__init__` natively defaults `gdn_state_mode` to `"auto"`, return `("auto", True)`
+        so the engine handles its own promoted auto policy.
+      - Otherwise resolve via `fast_shared.gdn_kernels.resolve_gdn_state_mode(...)` (falling back
+        safely to `"fp32"` when Metal is unavailable) so engines whose `state_mode()` rejects `"auto"`
+        still receive the optimal concrete mode (`fp32` at B=1, `int8_ef4` at high B / tight UMA).
+    """
+    req = str(requested or "auto").strip().lower()
+    if req != "auto":
+        return req, False
+    if engine_cls is not None:
+        try:
+            init_params = inspect.signature(engine_cls.__init__).parameters
+            gdn_param = init_params.get("gdn_state_mode")
+            if gdn_param is not None and gdn_param.default == "auto":
+                return "auto", True
+        except (TypeError, ValueError):
+            pass
+    try:
+        from fast_shared.gdn_kernels import resolve_gdn_state_mode
+
+        resolved = str(
+            resolve_gdn_state_mode(
+                "auto",
+                batch_size=max(1, int(batch_size)),
+                host_gb=float(host_mem_gb) if host_mem_gb > 0 else None,
+                env_var="FAST_QWEN4_GDN_STATE_MODE",
+            )
+        )
+        return resolved, False
+    except Exception:
+        return "fp32", False
+
+
+def _build_qwen4_engine_kwargs(
+    extra: argparse.Namespace,
+    *,
+    home: Path,
+    local_files_only: bool,
+    batch_sz: int,
+    host_mem_gb: float,
+    engine_cls: Any,
+) -> tuple[dict[str, Any], str]:
+    """Construct `FastQwen4Engine` kwargs without clobbering engine-promoted defaults."""
+    eff_gdn, engine_accepts_auto = _resolve_qwen4_gdn_state_mode(
+        str(getattr(extra, "gdn_state_mode", "auto") or "auto"),
+        batch_size=batch_sz,
+        host_mem_gb=host_mem_gb,
+        engine_cls=engine_cls,
+    )
+    load_mtp: bool | str = "auto" if extra.mtp == "auto" else (extra.mtp == "on")
+    q4_kw: dict[str, Any] = {
+        "model_dir": extra.model_dir,
+        "home": home,
+        "local_files_only": local_files_only,
+        "vocab_out": extra.vocab_profile,
+        "ple_path": extra.ple_path,
+        "ple_mmap": extra.ple_mmap,
+        "profile": "batch" if batch_sz > 1 else "interactive",
+        "load_mtp": load_mtp,
+        "cold_expert_offload_ratio": extra.cold_expert_offload,
+    }
+    if engine_accepts_auto:
+        q4_kw["gdn_state_mode"] = "auto"
+    else:
+        q4_kw["gdn_state_mode"] = eff_gdn
+    if getattr(extra, "fp32_router", None) is not None:
+        q4_kw["fp32_router"] = bool(extra.fp32_router)
+    if getattr(extra, "kv_mode", None) is not None and _callable_accepts_kwarg(engine_cls.__init__, "kv_mode"):
+        q4_kw["kv_mode"] = str(extra.kv_mode)
+    return q4_kw, eff_gdn
+
+
 def _qwen4_layer_telemetry(model: Any, requested_gdn_mode: str) -> dict[str, Any]:
     """Read per-layer effective GDN state modes and QSA sparse selection counts."""
     eff_gdn = "fp32" if requested_gdn_mode == "auto" else requested_gdn_mode
@@ -2639,7 +2753,10 @@ def _qwen4_layer_telemetry(model: Any, requested_gdn_mode: str) -> dict[str, Any
     for idx, layer in enumerate(getattr(model, "layers", ()) or ()):
         lin = getattr(layer, "linear_attn", None)
         if lin is not None and hasattr(lin, "state_mode"):
-            gdn_modes[str(idx)] = str(lin.state_mode(eff_gdn))
+            try:
+                gdn_modes[str(idx)] = str(lin.state_mode(eff_gdn))
+            except ValueError:
+                gdn_modes[str(idx)] = str(lin.state_mode("fp32"))
         attn = getattr(layer, "self_attn", None)
         indexer = getattr(attn, "indexer", None)
         if indexer is not None and hasattr(indexer, "sparse_select_calls"):
@@ -2705,25 +2822,28 @@ def _run_qwen4_special_suite_worker(
     probe = FourBucketMemoryProbe(model_directories=model_dirs or None)
     guard = DeviceMemoryGuard()
     batch_sz = int(extra.batch_size) if extra.batch_size is not None else 1
-    eff_gdn = "fp32" if extra.gdn_state_mode == "auto" else extra.gdn_state_mode
-    load_mtp: bool | str = "auto" if extra.mtp == "auto" else (extra.mtp == "on")
     spec_flag: bool | None = None if extra.mtp == "auto" else (extra.mtp == "on")
-
-    t_load0 = time.perf_counter()
-    eng = FastQwen4Engine(
-        model_dir=extra.model_dir,
+    q4_kw, eff_gdn = _build_qwen4_engine_kwargs(
+        extra,
         home=home,
         local_files_only=local_files_only,
-        vocab_out=extra.vocab_profile,
-        ple_path=extra.ple_path,
-        ple_mmap=extra.ple_mmap,
-        profile="batch" if batch_sz > 1 else "interactive",
-        load_mtp=load_mtp,
-        gdn_state_mode=eff_gdn,
-        fp32_router=bool(extra.fp32_router),
-        cold_expert_offload_ratio=extra.cold_expert_offload,
+        batch_sz=batch_sz,
+        host_mem_gb=host_mem_gb,
+        engine_cls=FastQwen4Engine,
     )
+
+    t_load0 = time.perf_counter()
+    eng = FastQwen4Engine(**q4_kw)
     cold_load_sec = round(time.perf_counter() - t_load0, 4)
+    eff_gdn = str(getattr(eng, "gdn_state_mode", eff_gdn))
+    eff_fp32_router = bool(
+        getattr(
+            getattr(eng, "model", None),
+            "_fp32_router",
+            bool(extra.fp32_router) if extra.fp32_router is not None else False,
+        )
+    )
+    eff_kv_mode = str(getattr(eng, "kv_mode", extra.kv_mode or "auto"))
     try:
         guard.arm()
         mem_after_load = _collect_qwen4_memory_phase(probe, model_dirs, ple_path=resolved_ple)
@@ -2914,7 +3034,7 @@ def _run_qwen4_special_suite_worker(
         _, ref = guard.check()
         mem_after_workload = _collect_qwen4_memory_phase(probe, model_dirs, ple_path=resolved_ple)
         mem4 = _memory_4bucket_dict(probe)
-        layer_telem = _qwen4_layer_telemetry(eng.model, extra.gdn_state_mode)
+        layer_telem = _qwen4_layer_telemetry(eng.model, eff_gdn)
 
         e2e_tok_s = round(float(total_completion_tokens) / max(wall_sec, 1e-6), 2)
         decode_tok_s = round(
@@ -2929,8 +3049,11 @@ def _run_qwen4_special_suite_worker(
             "batch_size": batch_sz,
             "vocab_profile": extra.vocab_profile,
             "output_vocab_size": len(getattr(eng, "new_to_old", ())),
-            "fp32_router": bool(extra.fp32_router),
-            "fp32_router_combine": bool(extra.fp32_router),
+            "requested_fp32_router": extra.fp32_router,
+            "fp32_router": eff_fp32_router,
+            "fp32_router_combine": eff_fp32_router,
+            "requested_kv_mode": extra.kv_mode,
+            "effective_kv_mode": eff_kv_mode,
             "requested_mtp": extra.mtp,
             "effective_mtp_loaded": getattr(eng.model, "mtp", None) is not None,
             "requested_gdn_state_mode": extra.gdn_state_mode,
@@ -3063,12 +3186,18 @@ def _run_llm_worker(
         rec["largest_batch_used"] = max(rec["largest_batch_used"], int(largest or 0))
     use_mtp = bool(extra.mtp_drafter or extra.mtp_drafter_path)
 
+    qwen4_eff_gdn: str = "fp32"
+    qwen4_eff_fp32_router: bool = False
+    qwen4_eff_kv_mode: str = "auto"
+    gemma4_eff_kv_i8: bool | str = "auto"
+
     if pkg_name == "fast-gemma4":
         from fast_gemma4.engine import FastGemma4Engine
 
         eff_mode = extra.mode or "gpu"
         mtp_ref = extra.mtp_drafter_path or (True if extra.mtp_drafter else None)
-        eff_kv_i8 = False if extra.no_kv_i8 else bool(extra.kv_i8)
+        eff_kv_i8: bool | str = _resolve_gemma4_kv_i8(extra)
+        gemma4_eff_kv_i8 = eff_kv_i8
         req_mlp_dtype = extra.mlp_dtype or "auto"
         g4_kw: dict[str, Any] = {
             "home": home,
@@ -3095,7 +3224,8 @@ def _run_llm_worker(
                 raise
         ltok = eng.tokenizer.llguidance_tokenizer()
         mtp_tag = "_mtp" if use_mtp else ""
-        eff_label = config_label or f"{eff_mode}_{extra.ane_variant}_{'kvi8' if eff_kv_i8 else 'kvbf16'}{mtp_tag}"
+        kv_tag = "kvauto" if eff_kv_i8 == "auto" else ("kvi8" if eff_kv_i8 else "kvbf16")
+        eff_label = config_label or f"{eff_mode}_{extra.ane_variant}_{kv_tag}{mtp_tag}"
     elif pkg_name == "fast-qwen3":
         from fast_qwen3.engine import FastQwen3Engine
 
@@ -3121,31 +3251,34 @@ def _run_llm_worker(
     elif pkg_name == "fast-qwen4":
         from fast_qwen4.engine import FastQwen4Engine
 
-        eff_gdn = "fp32" if extra.gdn_state_mode == "auto" else extra.gdn_state_mode
-        load_mtp_opt: bool | str = "auto" if extra.mtp == "auto" else (extra.mtp == "on")
-        t_q4_load = time.perf_counter()
-        eng = FastQwen4Engine(
-            model_dir=extra.model_dir,
+        q4_kw, qwen4_eff_gdn = _build_qwen4_engine_kwargs(
+            extra,
             home=home,
             local_files_only=local_files_only,
-            vocab_out=extra.vocab_profile,
-            ple_path=extra.ple_path,
-            ple_mmap=extra.ple_mmap,
-            profile="batch" if batch_sz > 1 else "interactive",
-            load_mtp=load_mtp_opt,
-            gdn_state_mode=eff_gdn,
-            fp32_router=bool(extra.fp32_router),
-            cold_expert_offload_ratio=extra.cold_expert_offload,
+            batch_sz=batch_sz,
+            host_mem_gb=host_mem_gb,
+            engine_cls=FastQwen4Engine,
         )
+        t_q4_load = time.perf_counter()
+        eng = FastQwen4Engine(**q4_kw)
         qwen4_cold_load_sec = round(time.perf_counter() - t_q4_load, 4)
+        qwen4_eff_gdn = str(getattr(eng, "gdn_state_mode", qwen4_eff_gdn))
+        qwen4_eff_fp32_router = bool(
+            getattr(
+                getattr(eng, "model", None),
+                "_fp32_router",
+                bool(extra.fp32_router) if extra.fp32_router is not None else False,
+            )
+        )
+        qwen4_eff_kv_mode = str(getattr(eng, "kv_mode", extra.kv_mode or "auto"))
         ltok = eng.tokenizer.llguidance_tokenizer()
         qwen4_mem_phases["after_load"] = _collect_qwen4_memory_phase(
             probe, model_dirs, ple_path=qwen4_ple_path
         )
-        router_tag = "fp32r" if extra.fp32_router else "bf16r"
+        router_tag = "fp32r" if qwen4_eff_fp32_router else "bf16r"
         eff_label = (
             config_label
-            or f"qwen4_{extra.vocab_profile}_{router_tag}_{eff_gdn}_mtp-{extra.mtp}_b{batch_sz}"
+            or f"qwen4_{extra.vocab_profile}_{router_tag}_{qwen4_eff_gdn}_mtp-{extra.mtp}_b{batch_sz}"
         )
     elif pkg_name == "fast-gpt-oss":
         from fast_gpt_oss.engine import FastGptOssEngine
@@ -3194,21 +3327,24 @@ def _run_llm_worker(
         model_settings = {
             "model_checkpoint": eng.model.model_dir.name,
             "output_vocab_size": eng.model.vocab_size,
+            "kv_i8": gemma4_eff_kv_i8,
             "mlx_cache_limit_mb": extra.mlx_cache_limit_mb,
         }
     elif pkg_name == "fast-qwen4":
-        eff_gdn = "fp32" if extra.gdn_state_mode == "auto" else extra.gdn_state_mode
         model_settings = {
             "qwen4_suite": extra.qwen4_suite,
             "model_name": getattr(eng, "model_name", "fast-qwen4"),
             "vocab_profile": extra.vocab_profile,
             "output_vocab_size": len(getattr(eng, "new_to_old", ())),
-            "fp32_router": bool(extra.fp32_router),
-            "fp32_router_combine": bool(extra.fp32_router),
+            "requested_fp32_router": extra.fp32_router,
+            "fp32_router": qwen4_eff_fp32_router,
+            "fp32_router_combine": qwen4_eff_fp32_router,
+            "requested_kv_mode": extra.kv_mode,
+            "effective_kv_mode": qwen4_eff_kv_mode,
             "requested_mtp": extra.mtp,
             "effective_mtp_loaded": getattr(getattr(eng, "model", None), "mtp", None) is not None,
             "requested_gdn_state_mode": extra.gdn_state_mode,
-            "effective_gdn_state_mode": eff_gdn,
+            "effective_gdn_state_mode": qwen4_eff_gdn,
             "ple_mmap": extra.ple_mmap,
             "cold_expert_offload_ratio": float(
                 getattr(getattr(eng, "model", None), "_cold_expert_offload_ratio", 0.0)
@@ -3234,6 +3370,7 @@ def _run_llm_worker(
         enable_thinking: bool = False,
         thinking_budget: int | None = None,
         category: int | None = None,
+        speculative_override: bool | None = None,
     ) -> tuple[list[str], list[str], list[list[int]], dict[str, Any]]:
         if not prompts:
             return [], [], [], {"completion_tokens": 0, "mask_fallbacks": 0}
@@ -3350,13 +3487,19 @@ def _run_llm_worker(
                 kwargs["rolling"] = {"auto": "auto", "on": True, "off": False}[extra.qwen_rolling]
         elif pkg_name == "fast-qwen4":
             kwargs["enable_thinking"] = False
-            kwargs["speculative"] = None if extra.mtp == "auto" else (extra.mtp == "on")
+            kwargs["speculative"] = (
+                bool(speculative_override)
+                if speculative_override is not None
+                else (None if extra.mtp == "auto" else (extra.mtp == "on"))
+            )
             if category in (4, 7) and per_doc_schemas is not None:
                 # Pass whitespace_flexible=True explicitly in Cat-4/7 per QW4-2d spec.
                 kwargs["whitespace_flexible"] = True
 
         res = eng.generate_batch(prompts, **kwargs)
         _mx_sync()
+        if pkg_name == "fast-qwen4" and model_settings:
+            model_settings["effective_mtp_loaded"] = getattr(getattr(eng, "model", None), "mtp", None) is not None
         texts = [it.text for it in res.items]
         reasons = [it.finish_reason for it in res.items]
         tok_ids = [list(it.token_ids) for it in res.items]
@@ -3368,9 +3511,15 @@ def _run_llm_worker(
     pending_records: list[dict[str, Any]] = []
     try:
         guard.arm()
-        # Untimed warmup
+        # Untimed warmup (keep B=1 warmup non-speculative during batched fast-qwen4 runs so
+        # lazy MTP weights are not unnecessarily loaded when `batch_sz > 1`)
         t_warm0 = time.perf_counter()
-        _ = _generate_batch(["Reply OK."], max_tokens=8, reasoning_effort="skip")
+        _ = _generate_batch(
+            ["Reply OK."],
+            max_tokens=8,
+            reasoning_effort="skip",
+            speculative_override=(False if (pkg_name == "fast-qwen4" and batch_sz > 1) else None),
+        )
         _mx_sync()
         if pkg_name == "fast-qwen4":
             qwen4_warmup_sec = round(time.perf_counter() - t_warm0, 4)
@@ -3692,7 +3841,7 @@ def _run_llm_worker(
                                 if getattr(eng.model, "_expert_offload_pool", None) is not None
                                 else None
                             ),
-                            **_qwen4_layer_telemetry(eng.model, extra.gdn_state_mode),
+                            **_qwen4_layer_telemetry(eng.model, qwen4_eff_gdn),
                         }
                     )
                 diag4.update(batch_record.get(4, {}))
@@ -4505,7 +4654,7 @@ def _run_cat5_worker(
         if extra.gemma_vocab_out is not None:
             g4_kw["vocab_out"] = extra.gemma_vocab_out
         if extra.kv_i8 is not None or extra.no_kv_i8:
-            g4_kw["kv_i8"] = False if extra.no_kv_i8 else bool(extra.kv_i8)
+            g4_kw["kv_i8"] = _resolve_gemma4_kv_i8(extra)
         gemma4_eng = FastGemma4Engine(**g4_kw)
         eff_backend = "fast-gemma4-vision"
         soft_tag = f"_s{int(extra.max_soft_tokens)}" if getattr(extra, "max_soft_tokens", None) else ""

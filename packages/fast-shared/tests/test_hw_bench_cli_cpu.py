@@ -642,3 +642,149 @@ def test_fast_ir_guard_clean_zero_errors_and_warnings() -> None:
         report = check_mlx_source(fpath.read_text(encoding="utf-8"), filename=str(fpath))
         assert len(report.errors) == 0, f"fast-ir-guard errors in {fpath.name}: {report.errors}"
         assert len(report.warnings) == 0, f"fast-ir-guard warnings in {fpath.name}: {report.warnings}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Chip-Aware GPU Lock, TMM-CC Fusion, & DVFS Prewarm Hooks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("hw", "expected_name"),
+    [
+        ({"brand": "Apple M5", "chip_family": "M5"}, "m5_gpu_validation.lock"),
+        ({"brand": "Apple M5 Pro", "chip_family": "M5 Pro"}, "m5_gpu_validation.lock"),
+        ({"brand": "Apple M5 Max", "chip_family": "M5 Max"}, "m5_gpu_validation.lock"),
+        ({"brand": "Apple M5 Ultra"}, "m5_gpu_validation.lock"),
+        ({"brand": "Apple M4", "chip_family": "M4"}, "m4_gpu_validation.lock"),
+        ({"brand": "Apple M4 Pro", "chip_family": "M4 Pro"}, "m4_gpu_validation.lock"),
+        ({"brand": "Apple M4 Max", "chip_family": "M4 Max"}, "m4_gpu_validation.lock"),
+        ({"brand": "Apple M3 Max", "chip_family": "M3 Max"}, "m4_gpu_validation.lock"),
+    ],
+)
+def test_resolve_default_gpu_lock_path_chip_aware(hw: dict[str, Any], expected_name: str) -> None:
+    resolved = cli.resolve_default_gpu_lock_path(hw, env={})
+    assert resolved == Path("/tmp") / expected_name
+
+
+def test_resolve_default_gpu_lock_path_honors_env_override() -> None:
+    held = "/tmp/inherited_worker_gpu.lock"
+    resolved = cli.resolve_default_gpu_lock_path(
+        {"brand": "Apple M5 Max", "chip_family": "M5 Max"},
+        env={"FAST_SILICON_GPU_LOCK_HELD_PATH": held},
+    )
+    assert resolved == Path(held)
+
+
+def test_run_benchmark_probe_gpu_chip_lock_and_dvfs_prewarm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fast_shared.worker_hooks as fs_hooks
+
+    seen_locks: list[Path] = []
+    events: list[str] = []
+
+    @contextmanager
+    def _spy_swap(lock_path: Any, *, label: str = "test") -> Iterator[_FakeSwapWindow]:
+        seen_locks.append(Path(lock_path))
+        win = _FakeSwapWindow(swap_delta=0.0, finalize_sets_true=True)
+        try:
+            yield win
+        finally:
+            win.finalize()
+
+    @contextmanager
+    def _spy_wired_limit(*_a: Any, **_kw: Any) -> Iterator[None]:
+        events.append("wired_limit_enter")
+        try:
+            yield None
+        finally:
+            events.append("wired_limit_exit")
+
+    def _spy_dvfs() -> dict[str, Any]:
+        events.append("dvfs_prewarm")
+        return {"ran": True}
+
+    def _fake_dram_bw(_sizes: Any) -> dict[str, Any]:
+        events.append("measure_dram_bw")
+        return {
+            "peak_read_gbs": 240.0,
+            "peak_copy_gbs": 210.0,
+            "rows": [
+                {"mb": 64, "mx_sum_gbs": 220.0, "metal_f4_read_gbs": 240.0, "metal_f4_copy_gbs": 210.0},
+            ],
+        }
+
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+    monkeypatch.setattr(cli, "wired_limit", _spy_wired_limit)
+    monkeypatch.setattr(cli, "measure_dram_bw", _fake_dram_bw)
+    monkeypatch.setattr(fs_hooks, "maybe_dvfs_prewarm_from_env", _spy_dvfs)
+
+    # M5 Pro host -> MUST resolve /tmp/m5_gpu_validation.lock and call DVFS prewarm inside wired_limit()
+    rec_m5 = cli.run_benchmark(
+        profile="roofline_only",
+        stream_buf_mib=4,
+        rounds=1,
+        chain_ops=16,
+        probe_gpu=True,
+        hardware_prober=lambda: {
+            "brand": "Apple M5 Pro",
+            "gpu_cores": 20,
+            "mem_gb": 48,
+            "cpu_cores": 14,
+            "system": "Darwin",
+            "machine": "arm64",
+        },
+        quiescence_checker=lambda: [],
+        swap_window_factory=_spy_swap,
+    )
+    assert rec_m5["hygiene"]["parity_pass"] is True
+    assert seen_locks == [Path("/tmp/m5_gpu_validation.lock")]
+    assert events == ["wired_limit_enter", "dvfs_prewarm", "measure_dram_bw", "wired_limit_exit"]
+
+    # M4 Pro host -> MUST resolve /tmp/m4_gpu_validation.lock
+    seen_locks.clear()
+    events.clear()
+    _ = cli.run_benchmark(
+        profile="roofline_only",
+        stream_buf_mib=4,
+        rounds=1,
+        chain_ops=16,
+        probe_gpu=True,
+        hardware_prober=lambda: {
+            "brand": "Apple M4 Pro",
+            "gpu_cores": 20,
+            "mem_gb": 48,
+            "cpu_cores": 14,
+            "system": "Darwin",
+            "machine": "arm64",
+        },
+        quiescence_checker=lambda: [],
+        swap_window_factory=_spy_swap,
+    )
+    assert seen_locks == [Path("/tmp/m4_gpu_validation.lock")]
+    assert events == ["wired_limit_enter", "dvfs_prewarm", "measure_dram_bw", "wired_limit_exit"]
+
+
+def test_cpu_retrieval_uses_tmm_cc_fusion_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_fusion_modes: list[str] = []
+    real_pipeline_cls = cli.HybridRetrievalPipeline
+
+    class _SpyHybridPipeline(real_pipeline_cls):  # type: ignore[misc,valid-type]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            seen_fusion_modes.append(str(kwargs.get("fusion_mode", "<unset>")))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "HybridRetrievalPipeline", _SpyHybridPipeline)
+    rec = _make_clean_receipt(tmp_path)
+    assert seen_fusion_modes == ["tmm_cc"]
+    assert rec["workloads"]["cpu_retrieval"]["fusion_mode"] == "tmm_cc"
+    card = next(c for c in rec["outcomes"] if c["id"] == "retrieval_hybrid_latency")
+    assert "TMM-CC" in card["title"]
+    # Verify sanitized PR submission bundle stays 100% compliant with bench_submit.py
+    bundle = bs.build_community_pr_bundle(rec)
+    assert bundle["short_sha"] and len(bundle["short_sha"]) == 8
+

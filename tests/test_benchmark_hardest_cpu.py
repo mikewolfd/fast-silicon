@@ -1782,7 +1782,7 @@ def test_benchmark_hardest_showcase_dispatch_and_exit_codes_cpu(
     )
     assert rc == 0
     stdout_txt = capsys.readouterr().out
-    assert "fast-silicon 5-Workload Showcase Summary" in stdout_txt
+    assert "fast-silicon Showcase Summary" in stdout_txt
     assert len(lock_calls) == 1
     assert lock_calls[0]["use_queue"] is True
     assert lock_calls[0]["est_sec"] == 600.0

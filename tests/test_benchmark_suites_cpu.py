@@ -4112,3 +4112,174 @@ def test_ab_bench_harness_reexports_roofline_bw_sanity_mlx_free_cpu() -> None:
             check=False,
         )
         assert proc.returncode == 0, f"clear_pp={clear_pp} stderr={proc.stderr} stdout={proc.stdout}"
+
+
+def test_benchmark_outcomes_best_case_flag_defaults_and_overrides_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P2 #10: Hermetic, MLX/Metal-free test across macOS & Linux CI hosts
+    monkeypatch.delenv("FAST_QWEN4_GDN_STATE_MODE", raising=False)
+    fake_gdn_mod = SimpleNamespace(
+        resolve_gdn_state_mode=lambda mode, *, batch_size=1, host_gb=None, env_var="": (
+            "int8_ef4"
+            if (batch_size >= 8 or (host_gb is not None and float(host_gb) <= 28.0 and batch_size >= 4))
+            else "fp32"
+        )
+    )
+    monkeypatch.setitem(sys.modules, "fast_shared.gdn_kernels", fake_gdn_mod)
+
+    out = _load_script("test_outcomes_best_case_flags", "benchmark_outcomes.py")
+
+    # 1. Default extra flags: no stale pinned BF16 KV / fp32_router=False / RRF / mtp=off
+    dflt = out._parse_extra_flags([])
+    assert dflt.kv_i8 is None and dflt.no_kv_i8 is False
+    assert out._resolve_gemma4_kv_i8(dflt) == "auto"
+    assert dflt.fp32_router is None
+    assert dflt.kv_mode is None
+    assert dflt.mtp == "auto"
+    assert dflt.gdn_state_mode == "auto"
+    assert dflt.fusion_mode == "tmm_cc"
+    assert dflt.pure_numpy_retrieval is False
+
+    # Explicit overrides for Gemma-4 kv_i8
+    assert out._resolve_gemma4_kv_i8(out._parse_extra_flags(["--kv-i8"])) is True
+    assert out._resolve_gemma4_kv_i8(out._parse_extra_flags(["--no-kv-i8"])) is False
+    assert out._resolve_gemma4_kv_i8(out._parse_extra_flags(["--kv-i8", "--no-kv-i8"])) is False
+
+    # Explicit overrides for Qwen-4 router / kv_mode / mtp / gdn_state_mode / fusion_mode
+    ov = out._parse_extra_flags(
+        [
+            "--fp32-router",
+            "--kv-mode",
+            "q8",
+            "--mtp",
+            "off",
+            "--gdn-state-mode",
+            "int8_ef4",
+            "--fusion-mode",
+            "rrf",
+            "--pure-numpy-retrieval",
+        ]
+    )
+    assert ov.fp32_router is True
+    assert ov.kv_mode == "q8"
+    assert ov.mtp == "off"
+    assert ov.gdn_state_mode == "int8_ef4"
+    assert ov.fusion_mode == "rrf"
+    assert ov.pure_numpy_retrieval is True
+    assert out._parse_extra_flags(["--no-fp32-router"]).fp32_router is False
+
+    # 2. _build_qwen4_engine_kwargs: legacy engine (gdn_state_mode="fp32", no kv_mode param)
+    class _LegacyQwen4Engine:
+        def __init__(
+            self,
+            *,
+            home: Any = None,
+            model_dir: Any = None,
+            vocab_profile: str = "full",
+            ple_mmap: str = "auto",
+            ple_path: Any = None,
+            mtp: str = "auto",
+            gdn_state_mode: str = "fp32",
+            fp32_router: bool = True,
+            cold_expert_offload: Any = "auto",
+            local_files_only: bool = True,
+            warmup: bool = True,
+        ) -> None:
+            pass
+
+    kw_b1, eff_gdn_b1 = out._build_qwen4_engine_kwargs(
+        dflt,
+        home=None,
+        local_files_only=True,
+        batch_sz=1,
+        host_mem_gb=48.0,
+        engine_cls=_LegacyQwen4Engine,
+    )
+    assert "fp32_router" not in kw_b1  # preserves engine default (fp32_router=True)!
+    assert "kv_mode" not in kw_b1
+    assert kw_b1["load_mtp"] == "auto"
+    assert kw_b1["gdn_state_mode"] == "fp32" and eff_gdn_b1 == "fp32"
+
+    kw_b8, eff_gdn_b8 = out._build_qwen4_engine_kwargs(
+        dflt,
+        home=None,
+        local_files_only=True,
+        batch_sz=8,
+        host_mem_gb=24.0,
+        engine_cls=_LegacyQwen4Engine,
+    )
+    assert kw_b8["gdn_state_mode"] == "int8_ef4" and eff_gdn_b8 == "int8_ef4"
+
+    kw_ov_legacy, _ = out._build_qwen4_engine_kwargs(
+        ov,
+        home=None,
+        local_files_only=True,
+        batch_sz=1,
+        host_mem_gb=48.0,
+        engine_cls=_LegacyQwen4Engine,
+    )
+    assert kw_ov_legacy["fp32_router"] is True
+    assert "kv_mode" not in kw_ov_legacy  # legacy __init__ does not accept kv_mode
+    assert kw_ov_legacy["load_mtp"] is False
+    assert kw_ov_legacy["gdn_state_mode"] == "int8_ef4"
+
+    kw_no_r, _ = out._build_qwen4_engine_kwargs(
+        out._parse_extra_flags(["--no-fp32-router"]),
+        home=None,
+        local_files_only=True,
+        batch_sz=1,
+        host_mem_gb=48.0,
+        engine_cls=_LegacyQwen4Engine,
+    )
+    assert kw_no_r["fp32_router"] is False
+
+    # 3. _build_qwen4_engine_kwargs: upgraded engine accepting gdn_state_mode="auto" + kv_mode
+    class _UpgradedQwen4Engine:
+        def __init__(
+            self,
+            *,
+            home: Any = None,
+            model_dir: Any = None,
+            vocab_profile: str = "full",
+            ple_mmap: str = "auto",
+            ple_path: Any = None,
+            mtp: str = "auto",
+            gdn_state_mode: str = "auto",
+            fp32_router: bool = True,
+            kv_mode: str = "auto",
+            cold_expert_offload: Any = "auto",
+            local_files_only: bool = True,
+            warmup: bool = True,
+        ) -> None:
+            pass
+
+    kw_up_dflt, eff_up = out._build_qwen4_engine_kwargs(
+        dflt,
+        home=None,
+        local_files_only=True,
+        batch_sz=1,
+        host_mem_gb=48.0,
+        engine_cls=_UpgradedQwen4Engine,
+    )
+    assert "fp32_router" not in kw_up_dflt
+    assert "kv_mode" not in kw_up_dflt  # lets engine's own default take effect
+    assert kw_up_dflt["gdn_state_mode"] == "auto" and eff_up == "auto"
+
+    kw_up_ov, _ = out._build_qwen4_engine_kwargs(
+        ov,
+        home=None,
+        local_files_only=True,
+        batch_sz=1,
+        host_mem_gb=48.0,
+        engine_cls=_UpgradedQwen4Engine,
+    )
+    assert kw_up_ov["kv_mode"] == "q8"
+    assert kw_up_ov["fp32_router"] is True
+
+    # 4. Cat-1 LegalBench defaults + P2 #9 batched fast-qwen4 non-speculative warmup & post-eval MTP refresh
+    src = Path(out.__file__).read_text(encoding="utf-8")
+    assert 'eff_fusion_mode = str(getattr(extra, "fusion_mode", "tmm_cc") or "tmm_cc")' in src
+    assert 'use_neon_ret = not bool(getattr(extra, "pure_numpy_retrieval", False))' in src
+    assert 'speculative_override=(False if (pkg_name == "fast-qwen4" and batch_sz > 1) else None)' in src
+    assert 'model_settings["effective_mtp_loaded"] = getattr(getattr(eng, "model", None), "mtp", None) is not None' in src

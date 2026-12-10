@@ -2336,3 +2336,95 @@ def test_dev_loop_math_ifbench_prompts_and_dev_depth_fast_vs_full_cpu(
 
     with pytest.raises(ValueError, match="Unsupported dev_depth"):
         dl.normalize_dev_depth("turbo")
+
+
+def test_dev_loop_gpu_worker_session_wires_limit_and_dvfs_prewarm_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    import fast_shared.bench as fs_bench
+    import fast_shared.worker_hooks as fs_hooks
+
+    events: list[str] = []
+
+    @contextmanager
+    def _spy_wired_limit(*_a: Any, **_kw: Any):
+        events.append("wired_limit_enter")
+        try:
+            yield None
+        finally:
+            events.append("wired_limit_exit")
+
+    def _spy_dvfs() -> dict[str, Any]:
+        events.append("dvfs_prewarm")
+        return {"ran": True}
+
+    monkeypatch.setattr(fs_bench, "wired_limit", _spy_wired_limit)
+    monkeypatch.setattr(fs_hooks, "maybe_dvfs_prewarm_from_env", _spy_dvfs)
+
+    # 1. dry_run MUST NOT touch wired_limit or DVFS prewarm
+    rep_dry = dl.run_dev_loop(
+        packages=("fast-gemma4",),
+        layers=("A",),
+        isolation="single",
+        dry_run=True,
+        ref_dir=tmp_path / "refs",
+    )
+    assert rep_dry["dry_run"] is True
+    assert events == []
+
+    # 2. Live inproc GPU execution (engine_factory=None) MUST enter wired_limit & call DVFS prewarm before engine load
+    class _SpyEngine:
+        def close(self) -> None:
+            events.append("engine_close")
+
+    def _spy_load_live(pkg: str) -> Any:
+        events.append(f"load_live:{pkg}")
+        return _SpyEngine()
+
+    def _spy_layer_a(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        events.append("run_layer_a")
+        return {"verdict": "PASS", "reasons": []}
+
+    monkeypatch.setattr(dl, "_load_live_engine", _spy_load_live)
+    monkeypatch.setattr(dl, "_run_layer_a_live", _spy_layer_a)
+    monkeypatch.setattr(dl, "_clear_mlx_cache", lambda: None)
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(dl, "gpu_validation_lock", lambda **_kw: nullcontext(None))
+
+    events.clear()
+    rep_live = dl.run_dev_loop(
+        packages=("fast-gemma4",),
+        layers=("A",),
+        isolation="single",
+        dry_run=False,
+        ref_dir=tmp_path / "refs",
+    )
+    assert rep_live["verdict"] == "PASS"
+    assert events == [
+        "wired_limit_enter",
+        "dvfs_prewarm",
+        "load_live:fast-gemma4",
+        "run_layer_a",
+        "engine_close",
+        "wired_limit_exit",
+    ]
+
+    # 3. P1 #8: Mocked pure-CPU engine_factory run MUST skip BOTH wired_limit & DVFS prewarm
+    #    even when FAST_WORKER_DVFS_PREWARM=1 is inherited from the environment!
+    monkeypatch.setenv("FAST_WORKER_DVFS_PREWARM", "1")
+    events.clear()
+    rep_mock = dl.run_dev_loop(
+        packages=("fast-gemma4",),
+        layers=("A",),
+        isolation="single",
+        dry_run=False,
+        ref_dir=tmp_path / "refs",
+        engine_factory=lambda pkg: _SpyEngine(),
+    )
+    assert rep_mock["verdict"] == "PASS"
+    assert events == ["run_layer_a", "engine_close"]
+
+

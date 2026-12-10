@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import datetime as _dt
 import hashlib
@@ -416,6 +417,35 @@ def _clear_mlx_cache() -> None:
 
     if callable(getattr(mx, "clear_cache", None)):
         mx.clear_cache()
+
+
+@contextmanager
+def _gpu_worker_session(*, use_wired_limit: bool = True) -> Iterator[dict[str, Any]]:
+    """Apply safe wired limit & fail-soft DVFS prewarm inside live GPU worker paths (zero top-level MLX).
+
+    When `use_wired_limit=False` (mocked pure-CPU `engine_factory` runs), both `wired_limit()` and
+    `maybe_dvfs_prewarm_from_env()` are skipped so pure-CPU tests remain 100% MLX-free even if
+    `FAST_WORKER_DVFS_PREWARM=1` is inherited from the environment.
+    """
+    if not use_wired_limit:
+        yield {
+            "wired_limit_bytes": None,
+            "dvfs_prewarm": {"ran": False, "reason": "skipped_cpu_mock"},
+        }
+        return
+
+    from fast_shared.bench import wired_limit  # noqa: PLC0415
+    from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env  # noqa: PLC0415
+
+    with wired_limit() as applied_wired:
+        try:
+            dvfs_info = dict(maybe_dvfs_prewarm_from_env())
+        except Exception as exc:
+            dvfs_info = {"ran": False, "error": f"{type(exc).__name__}: {exc}"}
+        yield {
+            "wired_limit_bytes": applied_wired,
+            "dvfs_prewarm": dvfs_info,
+        }
 
 
 def measure_peak_memory(
@@ -3199,51 +3229,52 @@ def run_dev_loop(
                         advisory_gates=advisory_gates,
                     )
             else:
-                factory = engine_factory if engine_factory is not None else _load_live_engine
-                engine = factory(pkg)
-                try:
-                    if "A" in layer_tuple:
-                        layer_reports["A"] = _run_layer_a_live(
-                            pkg,
-                            engine,
-                            track=norm_track,
-                            lock_doc=lock_doc,
-                            lock_sha=lock_sha,
-                            ref_dir=eff_ref_dir,
-                            capture_ref=capture_ref,
-                            dev_depth=norm_depth,
-                        )
+                with _gpu_worker_session(use_wired_limit=(engine_factory is None)):
+                    factory = engine_factory if engine_factory is not None else _load_live_engine
+                    engine = factory(pkg)
+                    try:
+                        if "A" in layer_tuple:
+                            layer_reports["A"] = _run_layer_a_live(
+                                pkg,
+                                engine,
+                                track=norm_track,
+                                lock_doc=lock_doc,
+                                lock_sha=lock_sha,
+                                ref_dir=eff_ref_dir,
+                                capture_ref=capture_ref,
+                                dev_depth=norm_depth,
+                            )
+                            _clear_mlx_cache()
+                        if "B" in layer_tuple:
+                            layer_reports["B"] = _run_layer_b_live(
+                                pkg,
+                                engine,
+                                host_info=host_info,
+                                lock_doc=lock_doc,
+                                long_ctx=long_ctx,
+                                dev_depth=norm_depth,
+                            )
+                            _clear_mlx_cache()
+                        if "C" in layer_tuple:
+                            layer_reports["C"] = _run_layer_c_live(
+                                pkg,
+                                engine,
+                                triage_order=triage_order,
+                                host_info=host_info,
+                                lock_doc=lock_doc,
+                                seed=seed,
+                                stock_cache_key=stock_cache_key,
+                                refresh_stock_baseline=refresh_stock_baseline,
+                                local_cache_dir=stock_cache_dir,
+                                committed_baselines_dir=committed_baselines_dir,
+                                dataset_loader=dataset_loader,
+                                dev_depth=norm_depth,
+                            )
+                            _clear_mlx_cache()
+                    finally:
+                        if hasattr(engine, "close") and callable(engine.close):
+                            engine.close()
                         _clear_mlx_cache()
-                    if "B" in layer_tuple:
-                        layer_reports["B"] = _run_layer_b_live(
-                            pkg,
-                            engine,
-                            host_info=host_info,
-                            lock_doc=lock_doc,
-                            long_ctx=long_ctx,
-                            dev_depth=norm_depth,
-                        )
-                        _clear_mlx_cache()
-                    if "C" in layer_tuple:
-                        layer_reports["C"] = _run_layer_c_live(
-                            pkg,
-                            engine,
-                            triage_order=triage_order,
-                            host_info=host_info,
-                            lock_doc=lock_doc,
-                            seed=seed,
-                            stock_cache_key=stock_cache_key,
-                            refresh_stock_baseline=refresh_stock_baseline,
-                            local_cache_dir=stock_cache_dir,
-                            committed_baselines_dir=committed_baselines_dir,
-                            dataset_loader=dataset_loader,
-                            dev_depth=norm_depth,
-                        )
-                        _clear_mlx_cache()
-                finally:
-                    if hasattr(engine, "close") and callable(engine.close):
-                        engine.close()
-                    _clear_mlx_cache()
 
         verdicts = [str(r.get("verdict", "PASS")) for r in layer_reports.values()]
         if "KILL" in verdicts:
