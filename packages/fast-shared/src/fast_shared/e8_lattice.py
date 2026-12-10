@@ -5106,10 +5106,12 @@ def gather_qmm_e8_grouped(
 ) -> mx.array:
     """Grouped-expert tiled Conway-Sloane algebraic ``E_8`` quantized matmul (zero host sync).
 
-    Uses Apple10 NAX Metal 4 zero-``tg_x`` ``MPP::matmul2d`` / scalar-register ``NAXTile``
-    (``BK=64 == E8_GROUP_SIZE``, bank-padded ``Ws[BN x 72]``) when available on M5+,
-    ``simdgroup_matrix<float, 8, 8>`` fallback on Apple9 / FP32, and a zero-SRAM pure-register
-    ``B_tile=4, RN=4`` path when average tasks per expert is sparse (``< 2.0``).
+    Uses direct zero-SRAM pure-register bypass (``gather_qmm_e8``, zero ``mx.argsort`` or
+    tile-builder overhead) when ``avg_per_exp < 2.0`` (``backend='auto'``, ``b_tile=None``),
+    zero-spill scalar-register sparse grouped ``B_tile=2`` on Apple9 / ``simdgroup`` for
+    ``avg_per_exp < 5.0``, Apple10 NAX Metal 4 zero-``tg_x`` ``MPP::matmul2d`` / scalar-register
+    ``NAXTile`` (``BK=64 == E8_GROUP_SIZE``, bank-padded ``Ws[BN x 72]``) when available on M5+,
+    and ``simdgroup_matrix<float, 8, 8>`` fallback on Apple9 / FP32 (``avg_per_exp >= 5.0``).
     """
     e_dim, n_dim, k_dim = _infer_e8_k_dim(codes, bits)
     _validate_e8_compand_mode(compand_mode, bits=bits, symmetric=symmetric)
@@ -5316,9 +5318,11 @@ def gather_qmm_e8_cl1152_grouped(
     """Zero-unpack grouped-expert tiled ``cl_r4k1024`` inline-scale E8-2b matmul.
 
     Reads directly from packed ``cl1152`` tiles across all grouped backends (direct decode
-    bypass when ``avg_per_exp < 1.0``, pure-register sparse grouped, Apple10 NAX
-    ``MPP::matmul2d``, and ``simdgroup_matrix`` fallback) without allocating unpacked
-    ``(codes, scales)`` tensors. Falls back cleanly on CPU.
+    bypass with zero ``mx.argsort`` overhead when ``avg_per_exp < 2.0``, zero-spill
+    scalar-register sparse grouped ``B_tile=2`` on Apple9 / ``simdgroup`` for
+    ``avg_per_exp < 5.0``, Apple10 NAX ``MPP::matmul2d`` / ``NAXTile``, and
+    ``simdgroup_matrix`` fallback) without allocating unpacked ``(codes, scales)`` tensors.
+    Falls back cleanly on CPU.
     """
     _validate_e8_compand_mode(compand_mode, bits=2, symmetric=symmetric)
     if cl_fused.ndim != 3:

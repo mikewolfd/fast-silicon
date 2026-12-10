@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import mlx.core as mx
@@ -24,6 +25,17 @@ from fast_shared.e8_lattice import (
     pack_e8_2b_cl1152_mx,
     quantize_e8_block,
 )
+
+
+def _cpu_only_requested() -> bool:
+    return (
+        os.environ.get("FAST_SILICON_CPU_ONLY") == "1"
+        or os.environ.get("MLX_DEFAULT_DEVICE", "").strip().lower() == "cpu"
+    )
+
+
+def _has_metal() -> bool:
+    return (not _cpu_only_requested()) and mx.metal.is_available()
 
 
 @pytest.fixture(autouse=True)
@@ -318,3 +330,70 @@ def test_sorted_path_still_sorts_when_avg_per_exp_reaches_grouped_regime(
     assert y.shape == (32, 8, 64)
     assert tile_calls == [2]
     assert argsort_calls == [256, 256]
+
+
+# ---------------------------------------------------------------------------
+# 4. Guarded Metal GPU Parity (`b_tile=4` with `cnt % 4 == 2` -> `t_len == 2u` fast path)
+# ---------------------------------------------------------------------------
+
+
+def test_e8_sparse_grouped_bt4_tlen2_fastpath_gpu() -> None:
+    """Verify b_tile=4 sparse grouped GPU parity with edge_counts containing cnt % 4 == 2 (2 and 6)."""
+    if not _has_metal():
+        pytest.skip("Requires Metal GPU (FAST_SILICON_CPU_ONLY=1 or Metal unavailable)")
+
+    rng = np.random.default_rng(20261212)
+    edge_counts = [1, 2, 3, 4, 5, 6, 7]  # cnt=2 & cnt=6 (4+2) exercise `if (t_len == 2u)` in b_tile=4
+    e_dim, n_dim, k_dim = len(edge_counts), 133, 192
+    rhs_list: list[int] = []
+    for eid, cnt in enumerate(edge_counts):
+        rhs_list.extend([eid] * cnt)
+    m_tasks = len(rhs_list)
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        w_np = (rng.standard_normal((e_dim, n_dim, k_dim)) * 0.15).astype(np.float32)
+        c3, s3 = quantize_e8_block(w_np, bits=3, symmetric=True, alpha_grid=(1.75,))
+        c2_n, s2_n = quantize_e8_block(w_np, bits=2, symmetric=True, alpha_grid=(1.0,))
+        cl2_n = pack_e8_2b_cl1152_mx(c2_n, s2_n)
+        c2_w, s2_w = quantize_e8_block(w_np, bits=2, symmetric=True, compand_mode="wc1_c", alpha_grid=(0.95,))
+        cl2_w = pack_e8_2b_cl1152_mx(c2_w, s2_w)
+
+        rhs_sorted = mx.array(rhs_list, dtype=mx.uint32)
+        lhs_exp = mx.array(rng.integers(0, 8, size=m_tasks, dtype=np.uint32), dtype=mx.uint32)
+        x_bf = mx.array((rng.standard_normal((m_tasks, k_dim)) * 0.25).astype(np.float32), dtype=mx.bfloat16)
+        mx.eval(c3, s3, c2_n, s2_n, cl2_n, c2_w, s2_w, cl2_w, rhs_sorted, lhs_exp, x_bf)
+
+        codecs = [
+            ("3b_none", 3, False, "none", (c3, s3)),
+            ("2b_none", 2, False, "none", (c2_n, s2_n)),
+            ("2b_wc1c", 2, False, "wc1_c", (c2_w, s2_w)),
+            ("cl1152_none", 2, True, "none", (cl2_n,)),
+            ("cl1152_wc1c", 2, True, "wc1_c", (cl2_w,)),
+        ]
+        for cname, bits, is_cl, cmode, w_args in codecs:
+            for lhs_in in (None, lhs_exp):
+                x_in = x_bf if lhs_in is None else x_bf[:8]
+                if is_cl:
+                    ref = gather_qmm_e8_cl1152(
+                        x_in, w_args[0], rhs_sorted, n_dim=n_dim, symmetric=True, compand_mode=cmode, lhs_indices=lhs_in
+                    )
+                    got = gather_qmm_e8_cl1152_grouped(
+                        x_in, w_args[0], lhs_in, rhs_sorted, n_dim=n_dim, symmetric=True,
+                        compand_mode=cmode, sorted_indices=True, b_tile=4,
+                    )
+                else:
+                    ref = gather_qmm_e8(
+                        x_in, w_args[0], w_args[1], rhs_sorted, bits=bits, symmetric=True, compand_mode=cmode, lhs_indices=lhs_in
+                    )
+                    got = gather_qmm_e8_grouped(
+                        x_in, w_args[0], w_args[1], lhs_in, rhs_sorted, bits=bits, symmetric=True,
+                        compand_mode=cmode, sorted_indices=True, b_tile=4,
+                    )
+                mx.eval(ref, got)
+                assert np.array_equal(
+                    np.asarray(got.view(mx.uint16)), np.asarray(ref.view(mx.uint16))
+                ), f"0-ULP mismatch for {cname} b_tile=4 lhs={lhs_in is not None}"
+    finally:
+        mx.set_default_device(prev)

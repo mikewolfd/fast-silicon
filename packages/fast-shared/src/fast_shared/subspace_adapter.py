@@ -667,8 +667,12 @@ def apply_residual_norm_clamp(
     (fused register-FP32 RMS kernel with exact analytical VJP, cutting peak Metal RAM >=2x at
     `B=32, T=4K`) and uses bounded-memory row chunking on large non-FP32 CPU inputs (`fs-6mte`).
     """
-    if float(max_ratio) <= 0.0:
-        raise ValueError(f"max_ratio must be > 0, got {max_ratio}")
+    mr = float(max_ratio)
+    if not (math.isfinite(mr) and mr > 0.0):
+        raise ValueError(f"max_ratio must be finite and > 0, got {max_ratio}")
+    ep = float(eps)
+    if not (math.isfinite(ep) and ep > 0.0):
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
     import mlx.core as mx  # noqa: PLC0415
 
     orig_dt = delta.dtype
@@ -686,17 +690,17 @@ def apply_residual_norm_clamp(
         and y_base.dtype in supported_dts
     ):
         ops = _get_residual_norm_clamp_ops()
-        fparams = mx.array([float(max_ratio), float(eps)], dtype=mx.float32)  # guard: allow-fp32
+        fparams = mx.array([mr, ep], dtype=mx.float32)  # guard: allow-fp32
         return ops["fused_op"](delta, mx.stop_gradient(y_base), fparams)
 
     def _clamp_block(d_blk: Any, y_blk: Any) -> Any:
         d_f32 = d_blk if d_blk.dtype == mx.float32 else d_blk.astype(mx.float32)  # guard: allow-fp32 (residual norm clamp stability)
         yb_raw = mx.stop_gradient(y_blk)
         yb = yb_raw if yb_raw.dtype == mx.float32 else yb_raw.astype(mx.float32)  # guard: allow-fp32
-        base_rms = mx.sqrt(mx.mean(yb * yb, axis=-1, keepdims=True) + float(eps))
-        delta_rms = mx.sqrt(mx.mean(d_f32 * d_f32, axis=-1, keepdims=True) + float(eps))
-        cap = mx.array(float(max_ratio), dtype=mx.float32) * base_rms  # guard: allow-fp32
-        scale = mx.minimum(mx.array(1.0, dtype=mx.float32), cap / (delta_rms + float(eps)))  # guard: allow-fp32
+        base_rms = mx.sqrt(mx.mean(yb * yb, axis=-1, keepdims=True) + ep)
+        delta_rms = mx.sqrt(mx.mean(d_f32 * d_f32, axis=-1, keepdims=True) + ep)
+        cap = mx.array(mr, dtype=mx.float32) * base_rms  # guard: allow-fp32
+        scale = mx.minimum(mx.array(1.0, dtype=mx.float32), cap / (delta_rms + ep))  # guard: allow-fp32
         out_f32 = d_f32 * scale
         return out_f32 if orig_dt == mx.float32 else out_f32.astype(orig_dt)
 
