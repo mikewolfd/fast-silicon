@@ -243,6 +243,7 @@ def _use_gdn_metal_override() -> bool | None:
 
 
 _GDN_EXACT_ORDER: ContextVar[bool | None] = ContextVar("fast_qwen3_gdn_exact_order", default=None)
+_GDN_FORCE_NATIVE: ContextVar[bool] = ContextVar("fast_qwen3_gdn_force_native", default=False)
 _EXACT_VERIFY_MODE: ContextVar[bool] = ContextVar("fast_qwen3_exact_verify_mode", default=False)
 _GDN_EXACT_AUTO_MAX_T: int = 16
 
@@ -455,7 +456,7 @@ def _run_gdn_recurrence(
     exact_order: bool | None = None,
 ) -> tuple[mx.array, mx.array | tuple[mx.array, ...]]:
     eff_exact = _resolve_gdn_exact_order(exact_order)
-    env_metal = _use_gdn_metal_override()
+    env_metal = False if _GDN_FORCE_NATIVE.get() else _use_gdn_metal_override()
     use_gdn_kernel = (
         state_mode in GDN_BLK32_STATE_MODES
         or (state_mode == "bf16" and env_metal is not False)
@@ -2499,6 +2500,7 @@ class FullAttentionLayer(nn.Module):
         rope_trig: tuple[mx.array, mx.array] | None = None,
         rope_offset_delta: int = 0,
         valid_lengths: mx.array | None = None,
+        stateless_flash_sdpa: bool = False,
     ) -> mx.array:
         b_sz, s_len, _ = x.shape
         parts = _apply_maybe_exact_group(self.qkvg_group, x)
@@ -2555,8 +2557,20 @@ class FullAttentionLayer(nn.Module):
                 # CRITICAL ALGEBRAIC INVARIANT: invert V FWHT-64 BEFORE elementwise `fused_sigmoid_attn_gate`!
                 attn_out = get_hadamard_bank(self.head_dim).transform(attn_out, inverse=True)
         else:
-            # Training / uncached path: bypass Apple10 D=256 SDPA VJP NaNs when head_dim >= 256
-            if self.head_dim >= 256:
+            if stateless_flash_sdpa:
+                # Stateless single-pass inference (`fs-qybv`): bypass O(S^2) safe_training_sdpa
+                # with Apple10 D=256 force_fused parity (no autograd VJP needed).
+                eff_mask: str | mx.array | None = None if (attn_mask == "causal" and s_len <= 1) else attn_mask
+                if self._use_apple10_force_fused and int(self.head_dim) == 256:
+                    attn_out = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=self.scale, mask=eff_mask, force_fused=True
+                    )
+                else:
+                    attn_out = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=self.scale, mask=eff_mask
+                    )
+            elif self.head_dim >= 256:
+                # Training / uncached path: bypass Apple10 D=256 SDPA VJP NaNs when head_dim >= 256
                 attn_out = safe_training_sdpa(q, k, v, scale=self.scale, mask=attn_mask)
             else:
                 attn_out = mx.fast.scaled_dot_product_attention(
@@ -2660,6 +2674,7 @@ class Qwen3DecoderBlock(nn.Module):
         rope_trig: tuple[mx.array, mx.array] | None = None,
         rope_offset_delta: int = 0,
         exact_order: bool | None = None,
+        stateless_flash_sdpa: bool = False,
     ) -> mx.array:
         if self.is_linear:
             h = x + self.linear_attn(
@@ -2677,6 +2692,7 @@ class Qwen3DecoderBlock(nn.Module):
                 rope_trig=rope_trig,
                 rope_offset_delta=rope_offset_delta,
                 valid_lengths=valid_lengths,
+                stateless_flash_sdpa=stateless_flash_sdpa,
             )
         return h + self.mlp(self.post_attention_layernorm(h))
 
@@ -3201,6 +3217,116 @@ class FastQwen3Model(nn.Module):
                     rope_offset_delta=rope_offset_delta,
                     exact_order=exact_order,
                 )
+        kfc = int(keep_from_col)
+        if kfc < 0:
+            raise ValueError(f"keep_from_col must be >= 0, got {kfc}")
+        if kfc > 0:
+            s_len = int(h.shape[1])
+            if kfc >= s_len:
+                raise ValueError(f"Expected 0 <= keep_from_col < seq_len ({s_len}), got {kfc}")
+            h = h[:, kfc:, :]
+        return self.norm(h)
+
+    def forward_hidden_stateless_rk3(
+        self,
+        input_ids: mx.array | None = None,
+        *,
+        inputs_embeds: mx.array | None = None,
+        start_layer: int = 12,
+        end_layer: int = 15,
+        k_steps: int = 3,
+        beta: float = 0.0,
+        keep_from_col: int = 0,
+        exact_order: bool = False,
+    ) -> mx.array:
+        """Stateless FlashSDPA forward pass with RK3 ODE-damped looping across ``start_layer..end_layer``.
+
+        Implements the audited ``fs-6p4x`` / ``fs-qybv`` hook (default ``L12..L15, K=3, beta=0.0``):
+        runs every decoder block with ``cache=None``, native FP32 GDN recurrence (``exact_order=False``),
+        and direct ``mx.fast.scaled_dot_product_attention`` (bypassing ``safe_training_sdpa`` with
+        Apple10 ``D=256`` ``force_fused`` parity) on FullAttention layers.
+        """
+        n_layers = len(self.layers)
+        if isinstance(start_layer, bool) or isinstance(end_layer, bool):
+            raise ValueError("start_layer and end_layer must be integers")
+        s_l = int(start_layer)
+        e_l = int(end_layer)
+        if not (0 <= s_l <= e_l < n_layers):
+            raise ValueError(
+                f"Expected 0 <= start_layer ({s_l}) <= end_layer ({e_l}) < num_layers ({n_layers})"
+            )
+        if isinstance(k_steps, bool) or int(k_steps) < 1:
+            raise ValueError(f"k_steps must be an integer >= 1, got {k_steps!r}")
+        k_int = int(k_steps)
+        if isinstance(beta, bool):
+            raise ValueError(f"beta must be a finite float in [0.0, 1.0], got {beta!r}")
+        beta_f = float(beta)
+        if not math.isfinite(beta_f) or beta_f < 0.0 or beta_f > 1.0:
+            raise ValueError(f"beta must be a finite float in [0.0, 1.0], got {beta!r}")
+
+        if inputs_embeds is not None:
+            h = inputs_embeds
+        elif input_ids is not None:
+            h = self.embed_tokens(input_ids)
+        else:
+            raise ValueError("Either input_ids or inputs_embeds must be provided")
+
+        def _run_window(cur: mx.array) -> mx.array:
+            for li in range(s_l, e_l + 1):
+                cur = self.layers[li](
+                    cur,
+                    None,
+                    attn_mask="causal",
+                    exact_order=exact_order,
+                    stateless_flash_sdpa=True,
+                )
+            return cur
+
+        gdn_tok = _GDN_FORCE_NATIVE.set(True)
+        try:
+            for i in range(s_l):
+                h = self.layers[i](
+                    h,
+                    None,
+                    attn_mask="causal",
+                    exact_order=exact_order,
+                    stateless_flash_sdpa=True,
+                )
+
+            h0 = h
+            x_tilde = _run_window(h0)
+            if k_int > 1 and beta_f < 1.0:
+                step = 1.0 / float(k_int)
+                orig_dt = h0.dtype
+                h0_f32 = h0.astype(mx.float32)  # guard: allow-fp32
+                xt_f32 = x_tilde.astype(mx.float32)  # guard: allow-fp32
+                h_cur = (h0_f32 + step * (xt_f32 - h0_f32)).astype(orig_dt)
+                for _ in range(k_int - 1):
+                    g_h = _run_window(h_cur)
+                    hc_f32 = h_cur.astype(mx.float32)  # guard: allow-fp32
+                    gh_f32 = g_h.astype(mx.float32)  # guard: allow-fp32
+                    h_cur = (hc_f32 + step * (gh_f32 - hc_f32)).astype(orig_dt)
+                if beta_f == 0.0:
+                    h = h_cur
+                else:
+                    h = (
+                        beta_f * xt_f32
+                        + (1.0 - beta_f) * h_cur.astype(mx.float32)  # guard: allow-fp32
+                    ).astype(orig_dt)
+            else:
+                h = x_tilde
+
+            for i in range(e_l + 1, n_layers):
+                h = self.layers[i](
+                    h,
+                    None,
+                    attn_mask="causal",
+                    exact_order=exact_order,
+                    stateless_flash_sdpa=True,
+                )
+        finally:
+            _GDN_FORCE_NATIVE.reset(gdn_tok)
+
         kfc = int(keep_from_col)
         if kfc < 0:
             raise ValueError(f"keep_from_col must be >= 0, got {kfc}")

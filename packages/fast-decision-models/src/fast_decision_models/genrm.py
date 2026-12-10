@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import threading
 from typing import Any, Literal
+import warnings
 
 import numpy as np
 
@@ -57,6 +58,19 @@ DEFAULT_NO_VARIANTS: tuple[str, ...] = (" No", " no", "No", "no")
 _VERDICT_SUFFIX = "Faithful (Yes or No):"
 _RAGTRUTH_CONTEXT_CHARS = 8000
 _PREFILL_CHUNK_TOKENS = 512
+AUDIT_MODE_RK3_DEEP_FAITHFULNESS: Literal["rk3_deep_faithfulness"] = "rk3_deep_faithfulness"
+_VALID_AUDIT_MODES: tuple[str, ...] = (AUDIT_MODE_RK3_DEEP_FAITHFULNESS,)
+# Audited fs-6p4x / fs-qybv stateless FlashSDPA RK3 ODE-damped mid-stack loop config (L12..L15, K=3, beta=0.0).
+RK3_DEEP_FAITHFULNESS_CONFIG: dict[str, int | float] = {
+    "start_layer": 12,
+    "end_layer": 15,
+    "k_steps": 3,
+    "beta": 0.0,
+}
+# Refitted 2-param Platt calibration on the audited RAGTruth(600) ABBA receipt (fs-6p4x / fs-qybv)
+# correcting the -0.94 mean / -1.00 median raw log-odds shift (OOF ECE-15 0.0592 -> 0.0334, -43.6%).
+RAGTRUTH_GENRM_RK3_PLATT_A: float = 1.242047
+RAGTRUTH_GENRM_RK3_PLATT_B: float = 2.251693
 _SETUP_RECOVERY = (
     "Restore the profile's recorded setup, pass an HF snapshot cache directory, "
     "or run `decision-models refit` for this setup."
@@ -119,14 +133,99 @@ RAGTRUTH_GENRM_PROFILE: dict[str, Any] = {
     "refit_command": "decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json",
 }
 
+# Opt-in RK3 deep faithfulness profile fitted on the audited RAGTruth(600) ABBA receipt (fs-6p4x / fs-qybv).
+# GenRMScorer(audit_mode="rk3_deep_faithfulness") applies (platt_a, platt_b) to raw RK3 log-odds,
+# centering the calibrated log-odds threshold at 0.0 (p_cal >= 0.50; equivalent to raw log-odds >= -1.8129).
+RAGTRUTH_GENRM_RK3_PROFILE: dict[str, Any] = {
+    "model_id": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
+    "task_key": "ragtruth",
+    "method": "platt",
+    "platt_a": RAGTRUTH_GENRM_RK3_PLATT_A,
+    "platt_b": RAGTRUTH_GENRM_RK3_PLATT_B,
+    "temperature": 1.0,
+    "threshold": 0.0,
+    "noise_band": 0.0,
+    "confidence_margin": 0.0,
+    "fingerprint": {
+        "audit_mode": AUDIT_MODE_RK3_DEEP_FAITHFULNESS,
+        "state_precision": "fp32",
+        "cache_precision": "stateless",
+        "prefill_mode": "w4a8",
+        "prefill_chunk_tokens": 512,
+        "fast_qwen3_use_gdn_metal": False,
+        "model_id": "mlx-community/Qwen3.5-4B-OptiQ-4bit",
+        "model_revision": "4d4b423e71999777417dd587f429c9ad06e15dc0",
+        "backend": "fast-qwen3-mlx",
+        "batch_size": 1,
+        "template_digest": "3b68250a5987a926dcf1141ede3d406c1807a9546d30c8bca7eb60ffe42fa87c",
+        "macos_build": "26B131",
+        "mlx_version": "0.32.5",
+        "mlx_enable_tf32": True,
+        "mlx_metal_no_nax": False,
+        "chip_family": "M5",
+    },
+    "verified_on": [
+        {
+            "mlx_version": "0.32.5",
+            "chip_family": "M5",
+            "macos_build": "26B131",
+        },
+        {
+            "mlx_version": "0.32.4",
+            "chip_family": "M5",
+            "macos_build": "26B131",
+        },
+    ],
+    "fit_record": {
+        "dataset": "RAGTruth",
+        "split": "RAGTruth audited ABBA receipt (fs-6p4x)",
+        "date": "2026-12-08",
+        "n": 600,
+        "auroc": 0.91478,
+        "auroc_delta_pp": 1.2601,
+        "oof_platt_ece_15": 0.033352,
+        "oof_platt_ece_reduction_pct": 43.6,
+        "coverage": 1.0,
+        "accuracy_on_answered": 0.865,
+        "flips": 0,
+    },
+    "on_mismatch": "uncertain",
+    "behaviour_digest": JUDGE_DIGEST,
+    "refit_command": "decision-models refit --backend genrm --fit-file FIT.jsonl --output PROFILE.json",
+}
 
-def load_ragtruth_profile(profile_path: str | Path | None = None) -> CalibrationProfile:
+
+def _validate_audit_mode(audit_mode: str | None) -> Literal["rk3_deep_faithfulness"] | None:
+    if audit_mode is None:
+        return None
+    if not isinstance(audit_mode, str) or audit_mode not in _VALID_AUDIT_MODES:
+        raise ValueError(
+            f"Unsupported audit_mode={audit_mode!r}; expected None or one of {_VALID_AUDIT_MODES!r}"
+        )
+    return AUDIT_MODE_RK3_DEEP_FAITHFULNESS
+
+
+def load_ragtruth_profile(
+    profile_path: str | Path | None = None,
+    *,
+    audit_mode: Literal["rk3_deep_faithfulness"] | None = None,
+) -> CalibrationProfile:
     """Load the fitted groundedness rule or a complete profile from JSON."""
+    eff_mode = _validate_audit_mode(audit_mode)
     if profile_path is None:
-        data = deepcopy(RAGTRUTH_GENRM_PROFILE)
+        data = deepcopy(
+            RAGTRUTH_GENRM_RK3_PROFILE
+            if eff_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS
+            else RAGTRUTH_GENRM_PROFILE
+        )
     else:
         data = json.loads(Path(profile_path).read_text(encoding="utf-8"))
     return CalibrationProfile.from_dict(data)
+
+
+def load_ragtruth_rk3_profile(profile_path: str | Path | None = None) -> CalibrationProfile:
+    """Load the refitted 2-parameter Platt profile for ``audit_mode='rk3_deep_faithfulness'``."""
+    return load_ragtruth_profile(profile_path, audit_mode=AUDIT_MODE_RK3_DEEP_FAITHFULNESS)
 
 
 @dataclass(frozen=True)
@@ -159,6 +258,7 @@ def _binary_fingerprint(
     modes: tuple[str, str, str],
     use_gdn_metal: bool,
     head_precision: str | None = None,
+    audit_mode: str | None = None,
 ) -> dict[str, object]:
     state_precision, cache_precision, prefill_mode = modes
     resolved_dir = model_dir
@@ -169,7 +269,11 @@ def _binary_fingerprint(
         cand_slug = cand_dir.parent.parent.name
         if cand_dir.parent.name == "snapshots" and cand_slug.startswith("models--"):
             resolved_dir, slug, is_snapshot = cand_dir, cand_slug, True
-    extra_fields = {"head_precision": head_precision} if head_precision is not None else {}
+    extra_fields: dict[str, object] = {}
+    if head_precision is not None:
+        extra_fields["head_precision"] = head_precision
+    if audit_mode is not None:
+        extra_fields["audit_mode"] = audit_mode
     return runtime_fingerprint(
         model_id=slug.removeprefix("models--").replace("--", "/") if is_snapshot else "local-qwen3",
         model_revision=resolved_dir.name if is_snapshot else "unverified",
@@ -180,6 +284,21 @@ def _binary_fingerprint(
     )
 
 
+def _prefill_mode_from_mpp(before: Mapping[str, Any], after: Mapping[str, Any]) -> str | None:
+    if after.get("enabled") and any(
+        key not in after or key not in before for key in ("w4_calls", "w8_calls", "budget_skips")
+    ):
+        return None
+    if after.get("budget_skips", 0) > before.get("budget_skips", 0):
+        return "budget_fallback"
+    modes = [
+        mode
+        for key, mode in (("w4_calls", "w4a8"), ("w8_calls", "w8a8"))
+        if after.get(key, 0) > before.get(key, 0)
+    ]
+    return "_".join(modes) or "default"
+
+
 def _prefill_modes(
     cache: Sequence[Any], before: Mapping[str, Any], after: Mapping[str, Any],
 ) -> tuple[str, str, str] | None:
@@ -187,13 +306,10 @@ def _prefill_modes(
                  for attr in ("state_mode", "kv_mode"))
     if not state or not kv:
         return None
-    if after.get("enabled") and any(key not in after or key not in before for key in ("w4_calls", "w8_calls", "budget_skips")):
+    pf_mode = _prefill_mode_from_mpp(before, after)
+    if pf_mode is None:
         return None
-    if after.get("budget_skips", 0) > before.get("budget_skips", 0):
-        return state, kv, "budget_fallback"
-    modes = [mode for key, mode in (("w4_calls", "w4a8"), ("w8_calls", "w8a8"))
-             if after.get(key, 0) > before.get(key, 0)]
-    return state, kv, "_".join(modes) or "default"
+    return state, kv, pf_mode
 
 
 @dataclass(frozen=True)
@@ -1262,9 +1378,11 @@ def score_next_token_logprobs_mlx(
     prefix_tree: PrefixTree | None = None,
     compress_gdn_prefix_int8: bool = False,
     prefix_profile: str = "auto",
+    audit_mode: Literal["rk3_deep_faithfulness"] | None = None,
     _observations: list[_PrefillObservation] | None = None,
 ) -> list[list[float]]:
     """Run batched prefill-only forward passes on ``FastQwen3Engine`` and return option probabilities."""
+    eff_audit_mode = _validate_audit_mode(audit_mode)
     if not prompt_id_seqs:
         return []
     n_groups = len(candidate_groups)
@@ -1309,6 +1427,66 @@ def score_next_token_logprobs_mlx(
     results: list[list[float]] = [[1.0 / float(n_groups)] * n_groups for _ in range(n)]
     read_mpp = getattr(engine.model, "mpp_linear_stats", None) if _observations is not None else None
     state_arg = {"gdn_state_mode": gdn_state_mode} if gdn_state_mode is not None else {}
+
+    if eff_audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
+        rk3_fn = getattr(engine.model, "forward_hidden_stateless_rk3", None)
+        if not callable(rk3_fn):
+            raise TypeError(
+                "audit_mode='rk3_deep_faithfulness' requires a model implementing "
+                "forward_hidden_stateless_rk3() (FastQwen3Model)."
+            )
+        if prefix_tree is not None:
+            warnings.warn(
+                "audit_mode='rk3_deep_faithfulness' executes stateless FlashSDPA RK3 passes "
+                "and bypasses prefix_tree KV caching.",
+                UserWarning,
+                stacklevel=2,
+            )
+        start_l = int(RK3_DEEP_FAITHFULNESS_CONFIG["start_layer"])
+        end_l = int(RK3_DEEP_FAITHFULNESS_CONFIG["end_layer"])
+        k_steps = int(RK3_DEEP_FAITHFULNESS_CONFIG["k_steps"])
+        beta_v = float(RK3_DEEP_FAITHFULNESS_CONFIG["beta"])
+        with engine._lock:
+            for orig_i in range(n):
+                raw_seq = list(prompt_id_seqs[orig_i])
+                seq = raw_seq if raw_seq else [pad_id]
+                s_len = len(seq)
+                mpp_before = read_mpp() if callable(read_mpp) else None
+                inp = mx.array([seq], dtype=mx.int32)
+                h_last = rk3_fn(
+                    inp,
+                    start_layer=start_l,
+                    end_layer=end_l,
+                    k_steps=k_steps,
+                    beta=beta_v,
+                    keep_from_col=s_len - 1,
+                    exact_order=False,
+                )
+                cur_h = h_last[:, 0, :]
+                logits_2d, sub_logits = _project_candidate_logits(
+                    engine,
+                    mx,
+                    cur_h,
+                    cand_mx,
+                    fp32_candidate_head=fp32_candidate_head,
+                    use_full_vocab=use_full_vocab,
+                )
+                mx.eval(sub_logits)  # guard: allow-eval
+                if _observations is not None and mpp_before is not None:
+                    pf_mode = _prefill_mode_from_mpp(mpp_before, read_mpp())
+                    modes_rk3 = ("fp32", "stateless", pf_mode) if pf_mode is not None else None
+                    _observations[orig_i] = _PrefillObservation(
+                        len(prompt_id_seqs[orig_i]), 1, modes_rk3, False
+                    )
+                sub_np = np.asarray(sub_logits, dtype=np.float64)
+                results[orig_i] = logsumexp_group_probs(sub_np[0], local_groups)
+
+                del inp, h_last, cur_h, logits_2d, sub_logits
+                if orig_i + 1 < n and (orig_i + 1) % 8 == 0 and hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+        return results
 
     if prefix_tree is not None and int(getattr(prefix_tree, "byte_budget", 0)) > 0 and int(getattr(prefix_tree, "chunk_tokens", 0)) > 0:
         chunk_sz = int(prefix_tree.chunk_tokens)
@@ -1908,6 +2086,26 @@ def _compute_abstention(
     return False, None
 
 
+def _apply_rk3_platt_binary_probs(
+    probs: Sequence[float],
+    platt_a: float,
+    platt_b: float,
+) -> list[float]:
+    """Apply refitted 2-param Platt scaling to raw binary ``[p_yes, p_no]`` RK3 probabilities."""
+    p_yes = min(1.0 - 1e-12, max(1e-12, float(probs[0])))
+    raw_lo = math.log(p_yes / (1.0 - p_yes))
+    cal_lo = max(-_MAX_ABS_LOG_ODDS, min(_MAX_ABS_LOG_ODDS, float(platt_a) * raw_lo + float(platt_b)))
+    p_cal = _stable_sigmoid(cal_lo)
+    return [float(p_cal), float(1.0 - p_cal)]
+
+
+def _is_rewardbench_like_text(text: str | None) -> bool:
+    if not text:
+        return False
+    norm = str(text).lower().replace("_", "").replace("-", "").replace(" ", "")
+    return "rewardbench" in norm
+
+
 class GenRMScorer:
     """Reusable 1-pass prefill logprob GenRM verifier for binary faithfulness and listwise Best-of-K judging.
 
@@ -1916,9 +2114,16 @@ class GenRMScorer:
       - Lazy ``engine_factory`` (or default ``FastQwen3Engine`` instantiation on first call)
       - Pluggable ``logit_scorer(prompts, system_prompt, verdict_suffix, option_variants)``
         returning calibrated ``[N, K]`` probabilities or raw group logits for zero-MLX CPU testing.
+      - Opt-in ``audit_mode="rk3_deep_faithfulness"`` (``fs-qybv``, default ``None``) for high-stakes
+        binary RAGTruth faithfulness audits using stateless FlashSDPA ``L12..L15 K=3 beta=0.0`` RK3
+        looping paired with refitted 2-parameter Platt calibration.
 
     With no batch size specified, raw scoring uses eight and fitted verdicts use one.
     """
+
+    audit_mode: Literal["rk3_deep_faithfulness"] | None = None
+    rk3_platt_a: float = 1.0
+    rk3_platt_b: float = 0.0
 
     def __init__(
         self,
@@ -1943,6 +2148,9 @@ class GenRMScorer:
         prefix_admission_min_hits: int = 2,
         compress_gdn_prefix_int8: bool = False,
         prefix_profile: str = "auto",
+        audit_mode: Literal["rk3_deep_faithfulness"] | None = None,
+        rk3_platt_a: float | None = None,
+        rk3_platt_b: float | None = None,
     ) -> None:
         if engine is not None and engine_factory is not None:
             raise ValueError("Provide at most one of `engine` or `engine_factory`")
@@ -1953,6 +2161,28 @@ class GenRMScorer:
         raw_batch_size = 8 if batch_size is None else int(batch_size)
         if raw_batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")
+
+        eff_audit_mode = _validate_audit_mode(audit_mode)
+        if eff_audit_mode is None and (rk3_platt_a is not None or rk3_platt_b is not None):
+            raise ValueError(
+                "rk3_platt_a and rk3_platt_b require audit_mode='rk3_deep_faithfulness'"
+            )
+        eff_rk3_a = (
+            _validate_positive_finite_float(
+                "rk3_platt_a",
+                RAGTRUTH_GENRM_RK3_PLATT_A if rk3_platt_a is None else rk3_platt_a,
+            )
+            if eff_audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS
+            else 1.0
+        )
+        eff_rk3_b = (
+            _validate_finite_float(
+                "rk3_platt_b",
+                RAGTRUTH_GENRM_RK3_PLATT_B if rk3_platt_b is None else rk3_platt_b,
+            )
+            if eff_audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS
+            else 0.0
+        )
 
         resolved_tree, owns_tree = _resolve_genrm_prefix_tree(
             prefix_tree=prefix_tree,
@@ -1981,7 +2211,59 @@ class GenRMScorer:
         self.prefix_admission_min_hits: int = int(prefix_admission_min_hits)
         self.compress_gdn_prefix_int8: bool = bool(compress_gdn_prefix_int8)
         self.prefix_profile: str = str(prefix_profile).strip() or "auto"
+        self.audit_mode: Literal["rk3_deep_faithfulness"] | None = eff_audit_mode
+        self.rk3_platt_a: float = eff_rk3_a
+        self.rk3_platt_b: float = eff_rk3_b
         self._lock = threading.Lock()
+
+    def _guard_rk3_non_faithfulness(self, surface: str) -> None:
+        if getattr(self, "audit_mode", None) == AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
+            raise ValueError(
+                f"audit_mode='rk3_deep_faithfulness' is blocked on {surface}: zero-training "
+                "RK3 L12..L15 K=3 is empirically validated only for binary RAGTruth faithfulness "
+                "audits (+1.26 pp AUROC, -43.6% ECE) and regressed RewardBench-2 Math by -11.54 pp "
+                "(overall p=0.646, fs-6p4x / fs-qybv). Use default audit_mode=None."
+            )
+
+    def _guard_rk3_choice_call(
+        self,
+        option_labels: Sequence[str],
+        system_prompt: str | None,
+        verdict_suffix: str,
+    ) -> None:
+        if self.audit_mode != AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
+            return
+        k = len(option_labels)
+        if k != 2:
+            raise ValueError(
+                f"audit_mode='rk3_deep_faithfulness' supports only binary (2-option) faithfulness "
+                f"audits and is blocked on {k}-option / RewardBench-2 scoring (fs-6p4x / fs-qybv). "
+                "Use default audit_mode=None."
+            )
+        suf_l = str(verdict_suffix or "").lower()
+        if (
+            system_prompt == BEST_OF_K_GENRM_SYSTEM
+            or _is_rewardbench_like_text(system_prompt)
+            or _is_rewardbench_like_text(verdict_suffix)
+            or "best option" in suf_l
+            or "better response" in suf_l
+        ):
+            raise ValueError(
+                "audit_mode='rk3_deep_faithfulness' is blocked on RewardBench-2 / preference "
+                "judging (regressed RewardBench-2 Math by -11.54 pp, overall p=0.646; "
+                "fs-6p4x / fs-qybv). Use default audit_mode=None."
+            )
+        lbl_set = {str(lbl).strip().lower() for lbl in option_labels}
+        if lbl_set != {"yes", "no"} or (
+            system_prompt is not None and system_prompt != RAGTRUTH_GENRM_SYSTEM
+        ):
+            warnings.warn(
+                "audit_mode='rk3_deep_faithfulness' is validated only for RAGTruth binary Yes/No "
+                "faithfulness audits (+1.26 pp AUROC, -43.6% OOF ECE); unvalidated prompts or "
+                "domains may regress (e.g., RewardBench-2 Math -11.54 pp).",
+                UserWarning,
+                stacklevel=3,
+            )
 
     @property
     def is_initialized(self) -> bool:
@@ -2030,6 +2312,7 @@ class GenRMScorer:
         k = len(option_labels)
         if k < 2:
             raise ValueError(f"option_labels must contain at least 2 options, got {k}")
+        self._guard_rk3_choice_call(option_labels, system_prompt, verdict_suffix)
         prompt_list = [str(p) for p in prompts]
         if not prompt_list:
             return []
@@ -2048,10 +2331,16 @@ class GenRMScorer:
                 raise ValueError(
                     f"logit_scorer returned {len(raw_rows)} rows for {len(prompt_list)} prompts"
                 )
-            return [
+            normed = [
                 _normalize_choice_probs(row, k, raw_logits=self._logit_scorer_returns_logits)
                 for row in raw_rows
             ]
+            if self.audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
+                return [
+                    _apply_rk3_platt_binary_probs(row, self.rk3_platt_a, self.rk3_platt_b)
+                    for row in normed
+                ]
+            return normed
 
         eng = self._get_engine()
         tok = eng.tokenizer
@@ -2067,7 +2356,7 @@ class GenRMScorer:
         eff_fp32_head = self.fp32_candidate_head if fp32_candidate_head is None else bool(fp32_candidate_head)
         resolved_batch = self.batch_size if _batch_size is None else _batch_size
         custom_fn = getattr(eng, "score_next_token_logprobs", None)
-        if callable(custom_fn):
+        if callable(custom_fn) and self.audit_mode is None:
             raw_rows = custom_fn(full_seqs, cand_groups, batch_size=resolved_batch)
         else:
             raw_rows = score_next_token_logprobs_mlx(
@@ -2082,8 +2371,15 @@ class GenRMScorer:
                 prefix_tree=self.prefix_tree,
                 compress_gdn_prefix_int8=self.compress_gdn_prefix_int8,
                 prefix_profile=self.prefix_profile,
+                audit_mode=self.audit_mode,
             )
-        return [_normalize_choice_probs(row, k) for row in raw_rows]
+        normed = [_normalize_choice_probs(row, k) for row in raw_rows]
+        if self.audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS:
+            return [
+                _apply_rk3_platt_binary_probs(row, self.rk3_platt_a, self.rk3_platt_b)
+                for row in normed
+            ]
+        return normed
 
     def score_yes_no_logprob(
         self,
@@ -2142,6 +2438,10 @@ class GenRMScorer:
     ) -> list[GenRMBinaryResult]:
         if batch_size is not None and (isinstance(batch_size, bool) or int(batch_size) <= 0):
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")
+        if self.audit_mode == AUDIT_MODE_RK3_DEEP_FAITHFULNESS and _is_rewardbench_like_text(
+            getattr(profile, "task_key", None)
+        ):
+            self._guard_rk3_non_faithfulness(f"profile task_key={profile.task_key!r} (RewardBench-2)")
         if not prompts:
             return []
         eff_batch = self._fitted_batch_size if batch_size is None else int(batch_size)
@@ -2177,6 +2477,7 @@ class GenRMScorer:
                 fingerprint = dict(_binary_fingerprint(
                     Path(model_dir), observed.batch_size, template, observed.modes, observed.gdn_metal,
                     head_precision=head_prec,
+                    audit_mode=self.audit_mode,
                 ))
             decision_fp = fingerprint
             if (
@@ -2266,6 +2567,7 @@ class GenRMScorer:
         max_cand_chars: int = 2600,
     ) -> list[GenRMPairwiseResult]:
         """Score pairwise items in both ``(a, b)`` and ``(b, a)`` order in one batched call."""
+        self._guard_rk3_non_faithfulness("score_pairwise_swap_invariant (RewardBench-2 / preference judging)")
         if not items:
             return []
 
@@ -2331,6 +2633,7 @@ class GenRMScorer:
         verify_constraints: bool = True,
     ) -> list[GenRMBestOfKResult]:
         """Score Best-of-K preference items via listwise logprob with optional swap-invariant pairwise tiebreak."""
+        self._guard_rk3_non_faithfulness("score_best_of_k (RewardBench-2 / listwise preference judging)")
         eff_abstain_tau = _validate_non_negative_threshold("abstain_margin_tau", abstain_margin_tau)
         eff_max_disagree = _validate_non_negative_threshold("max_order_disagreement", max_order_disagreement)
         if not items:
@@ -2524,6 +2827,7 @@ class GenRMScorer:
         """
         if batch_size is not None and (isinstance(batch_size, bool) or int(batch_size) <= 0):
             raise ValueError(f"batch_size must be positive, got {batch_size!r}")
+        self._guard_rk3_non_faithfulness("rerank_passages_choice (multi-option choice reranking)")
         _validate_non_bool_int("max_query_chars", max_query_chars, min_value=0)
         _resolve_choice_char_budgets(max_cand_chars, passage_budget)
         eff_abstain_tau = _validate_probability_threshold("abstain_none_tau", abstain_none_tau)
@@ -2737,6 +3041,7 @@ class GenRMScorer:
 
 
 __all__ = [
+    "AUDIT_MODE_RK3_DEEP_FAITHFULNESS",
     "BEST_OF_K_GENRM_SYSTEM",
     "DEFAULT_NO_VARIANTS",
     "DEFAULT_RERANK_CHOICE_MAX_CAND_CHARS",
@@ -2748,8 +3053,12 @@ __all__ = [
     "GenRMPairwiseResult",
     "GenRMScorer",
     "RAGTRUTH_GENRM_PROFILE",
+    "RAGTRUTH_GENRM_RK3_PLATT_A",
+    "RAGTRUTH_GENRM_RK3_PLATT_B",
+    "RAGTRUTH_GENRM_RK3_PROFILE",
     "RAGTRUTH_GENRM_SYSTEM",
     "RERANK_CHOICE_GENRM_SYSTEM",
+    "RK3_DEEP_FAITHFULNESS_CONFIG",
     "compute_choice_none_abstention",
     "default_option_variants",
     "format_best_of_k_prompt",
@@ -2758,6 +3067,7 @@ __all__ = [
     "format_ragtruth_prompt_first",
     "format_rerank_choice_prompt",
     "load_ragtruth_profile",
+    "load_ragtruth_rk3_profile",
     "logsumexp_group_probs",
     "resolve_option_token_groups",
     "score_next_token_logprobs_mlx",
