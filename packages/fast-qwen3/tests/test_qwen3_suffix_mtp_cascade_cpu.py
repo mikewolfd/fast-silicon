@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import sys
 import threading
 import types
 from typing import Any, Callable, Sequence
@@ -50,17 +51,26 @@ from fast_qwen3 import (
     Qwen3MtpDrafter,
     verify_draft_sequence_b1,
 )
-from fast_qwen3.engine import _MatcherRoundTx, should_use_session_suffix_b1_qwen
+from fast_qwen3.engine import _MatcherRoundTx, filter_drafts_with_grammar, should_use_session_suffix_b1_qwen
 from fast_qwen3.mtp_drafter import (
     DENSE_SUFFIX_MAX_DRAFT_K,
     QWEN3_VISION_TOKEN_IDS,
     Qwen3MtpCatchupController,
+    _preserve_whitespace_guard,
+    _restore_kv_cache,
+    _snapshot_kv_cache,
+    _snapshot_target_cache,
     draft_suffix_candidates_qwen3,
     resolve_qwen3_vision_excluded_ids,
     sanitize_suffix_tokens,
 )
 from fast_shared.gdn_kernels import ReplaySsmRingBuffer
-from fast_shared.grammar import GrammarHelper
+from fast_shared.grammar import (
+    GrammarHelper,
+    WhitespaceGuard,
+    WhitespaceGuardedMatcher,
+    get_whitespace_profile,
+)
 from fast_shared.mtp_breaker import MtpCircuitBreaker, MtpCircuitBreakerConfig
 from fast_shared.suffix_drafter import MOE_SUFFIX_MAX_DRAFT_K, SessionSuffixTree
 
@@ -1377,9 +1387,13 @@ def test_early_stream_generator_exit_never_rolls_back_and_reentrancy_guards(
         with pytest.raises(RuntimeError, match="generate_stream is active"):
             eng.generate_batch([], max_tokens=4)
         with pytest.raises(RuntimeError, match="generate_stream is active"):
+            eng.get_grammar(reentrant_schema)
+        with pytest.raises(RuntimeError, match="generate_stream is active"):
             eng.get_or_create_session_drafter("reentrant-sid")
         with pytest.raises(RuntimeError, match="generate_stream is active"):
             eng.clear_session_drafters()
+        with pytest.raises(RuntimeError, match="generate_stream is active"):
+            eng.first_token_logits([])
         with pytest.raises(RuntimeError, match="generate_stream is active"):
             eng.first_token_logits(["other"])
         with pytest.raises(RuntimeError, match="generate_stream is active"):
@@ -1581,16 +1595,37 @@ def test_breaker_handoff_eos_invalid_logits_loop_and_short_max_tokens(
             assert r_on.items[0].token_ids == r_off.items[0].token_ids
             assert r_on.items[0].finish_reason == r_off.items[0].finish_reason
 
-        # E. Catastrophic token loop termination after breaker trip MUST NOT resurrect tokens
-        loop_unit = list(tok.encode("loopword ", add_special_tokens=False))
-        loop_sched = loop_unit * 12 + [tok.eos_token_id]
+        # E. Catastrophic token loop termination (period <= 8, real loop firing at 32 < 96!)
+        #    MUST match `speculative=False` token-for-token even across multi-token suffix/MTP rounds!
+        loop_unit = [safe[60], safe[61]]  # period=2 <= 8 -> fires detect_catastrophic_token_loop at len=32!
+        loop_sched = loop_unit * 30 + [tok.eos_token_id]
         target_loop = _ScriptedCascadeTargetModel(tok.vocab_size, tok.eos_token_id, loop_sched, hidden_size=4096)
-        with FastQwen3Engine(model=target_loop, tokenizer=tok, mtp_drafter=mtp_bad, warmup=False, prefix_cache_mb=0) as eng_l:
+        mtp_loop = _ScriptedMtpDrafter(
+            lambda _pos, tid: loop_unit[1] if tid == loop_unit[0] else loop_unit[0],
+            breaker_cfg=fast_trip,
+        )
+        with FastQwen3Engine(model=target_loop, tokenizer=tok, mtp_drafter=mtp_loop, warmup=False, prefix_cache_mb=0) as eng_l:
             base_l = eng_l.generate_batch(["start"], max_tokens=96, temperature=0.0, speculative=False)
-            casc_l = eng_l.generate_batch(["start"], max_tokens=96, temperature=0.0, speculative=None, suffix_cascade=True)
+            assert len(base_l.items[0].token_ids) == 32
+            assert base_l.items[0].finish_reason == "length"
+
+            # E1. Active suffix+MTP cascade firing multi-token drafts right across the 32-token loop boundary!
+            sd_l = eng_l.get_or_create_session_drafter("loop-parity")
+            sd_l.add_session_tokens(loop_unit * 20)
+            casc_l = eng_l.generate_batch(
+                ["start"], max_tokens=96, temperature=0.0, speculative=True, suffix_cascade=True, session_id="loop-parity"
+            )
             assert casc_l.items[0].token_ids == base_l.items[0].token_ids
-            assert casc_l.items[0].finish_reason == base_l.items[0].finish_reason
-            assert len(casc_l.items[0].token_ids) < len(loop_sched) - 1
+            assert len(casc_l.items[0].token_ids) == 32
+            assert casc_l.items[0].finish_reason == "length"
+            assert casc_l.stats["suffix_rounds"] >= 1
+
+            # E2. Post-breaker auto mode with bad MTP drafter also stops at exact token 32 (never resurrects)!
+            eng_l.mtp_drafter = mtp_bad
+            auto_l = eng_l.generate_batch(["start"], max_tokens=96, temperature=0.0, speculative=None, suffix_cascade=True)
+            assert auto_l.items[0].token_ids == base_l.items[0].token_ids
+            assert len(auto_l.items[0].token_ids) == 32
+            assert auto_l.items[0].finish_reason == "length"
 
 
 # ---------------------------------------------------------------------------
@@ -1839,3 +1874,288 @@ def test_upfront_ff_early_return_clears_last_spec_stats_and_exact_prompt_seed(
         )
         assert len(r_early.token_ids) == 1
         assert eng.last_spec_stats is None
+
+
+# ---------------------------------------------------------------------------
+# 12. Round-2 Hardening: Zero-Ref Donation, Guard History, Matcher Fail-Closed,
+#     Grammar Cache Concurrency, No Phantom Transitions, & Padded lm_head
+# ---------------------------------------------------------------------------
+
+
+def _contains_mx_array(obj: Any) -> bool:
+    if isinstance(obj, mx.array):
+        return True
+    if isinstance(obj, (tuple, list)):
+        return any(_contains_mx_array(x) for x in obj)
+    return False
+
+
+def test_p0_kv_snapshot_zero_array_refs_and_quantized_forward_restore_fails_closed() -> None:
+    """P0-1 + P2-1: default KV snapshot holds ZERO `mx.array` refs (preserves MLX donation); qcache forward restore fails."""
+    cfg = _make_hybrid_cfg(vocab_size=128, hidden_size=128, intermediate_size=256, head_dim=64, tie=True)
+    w = _make_synthetic_weights(cfg, seed=131, include_mtp=True)
+    model = FastQwen3Model(cfg, w)
+    drafter = Qwen3MtpDrafter(cfg, w, norm_add_one=False)
+
+    cache = model.make_cache(kv_step=64)
+    _ = model.forward_hidden(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache)
+    kv = cache[1]
+    assert isinstance(kv, GrowingKVCache) and kv.keys is not None and kv.values is not None
+    mx.eval(kv.keys, kv.values)
+
+    # 1. Default `_snapshot_kv_cache(..., copy_buffers=False)` & `_snapshot_target_cache` hold ZERO `mx.array` refs!
+    rc_k_before = sys.getrefcount(kv.keys)
+    rc_v_before = sys.getrefcount(kv.values)
+    kv_snap = _snapshot_kv_cache(kv)
+    tgt_snap = _snapshot_target_cache(cache)
+    rc_k_after = sys.getrefcount(kv.keys)
+    rc_v_after = sys.getrefcount(kv.values)
+    assert kv_snap[0] == "growing_off"
+    assert not _contains_mx_array(kv_snap)
+    kv_entries = [st for kind, st in tgt_snap if kind == "kv"]
+    assert kv_entries and all(not _contains_mx_array(st) for st in kv_entries)
+    assert rc_k_after == rc_k_before
+    assert rc_v_after == rc_v_before
+
+    # 2. `Qwen3MtpCatchupController.snapshot()` holds ZERO `mx.array` refs when `overflowed=False` (normal append-only)
+    mtp_c = drafter.make_cache(kv_step=64)
+    _ = drafter.forward_hidden(
+        mx.array([[1, 2]], dtype=mx.int32),
+        mx.zeros((1, 2, cfg.hidden_size), dtype=mx.bfloat16),
+        model,
+        mtp_c,
+    )
+    mx.eval(mtp_c.keys, mtp_c.values)
+    ctrl = Qwen3MtpCatchupController(drafter, model, mtp_c, max_pending=8)
+    rc_mk_before = sys.getrefcount(mtp_c.keys)
+    s_norm = ctrl.snapshot()
+    rc_mk_after = sys.getrefcount(mtp_c.keys)
+    assert s_norm[0][0] == "growing_off"
+    assert not _contains_mx_array(s_norm[0])
+    assert rc_mk_after == rc_mk_before
+
+    # 3. Destructive `overflowed=True` / `copy_buffers=True` captures independent COW buffer views!
+    ctrl.tracker.overflowed = True
+    s_ovf = ctrl.snapshot()
+    assert s_ovf[0][0] == "growing_buf"
+    assert _contains_mx_array(s_ovf[0])
+
+    # 4. P2-1: quantized `GrowingKVCache` forward restore (`cur_off < full_off`) fails closed with `RuntimeError`!
+    q_kv = GrowingKVCache(step=64, kv_i8="q8")
+    q_k = mx.zeros((1, 2, 4, 64), dtype=mx.bfloat16)
+    q_v = mx.zeros((1, 2, 4, 64), dtype=mx.bfloat16)
+    _ = q_kv.update_and_fetch(q_k, q_v)
+    assert q_kv.offset == 4
+    q_buf_snap = _snapshot_kv_cache(q_kv, copy_buffers=True)
+    q_off_snap = _snapshot_kv_cache(q_kv, copy_buffers=False)
+    q_kv.rewind_to(1)
+    assert q_kv.offset == 1
+    with pytest.raises(RuntimeError, match="quantized GrowingKVCache forward"):
+        _restore_kv_cache(q_kv, q_buf_snap)
+    with pytest.raises(RuntimeError, match="offset-only GrowingKVCache snapshot forward"):
+        _restore_kv_cache(q_kv, q_off_snap)
+
+
+def test_p1_2_whitespace_guard_history_preserved_across_260_mtp_filter_probes(tmp_path: Path) -> None:
+    """P1-2: `_preserve_whitespace_guard` around `filter_drafts_with_grammar` preserves `_history` across >= 260 probes."""
+    tok = _make_byte_tokenizer(tmp_path)
+    schema = {
+        "type": "object",
+        "properties": {"name": {"type": "string", "minLength": 2, "maxLength": 16}},
+        "required": ["name"],
+        "additionalProperties": False,
+    }
+    gh = GrammarHelper(
+        tok,
+        schema,
+        new_to_old=np.arange(tok.vocab_size, dtype=np.int32),
+        whitespace_flexible=True,
+    )
+    ws_prof = get_whitespace_profile(gh.ltok)
+    guard = WhitespaceGuard(limit=16, profile=ws_prof)
+    matcher = WhitespaceGuardedMatcher(gh.new_matcher(), guard)
+    # Consume upfront prefix so matcher is inside JSON object
+    if gh.upfront_ff:
+        matcher.consume_tokens(list(gh.upfront_ff))
+    pre_hist = list(guard._history)
+    pre_live = (guard.in_string, guard.escaped, guard.run)
+
+    # Probe 270 times (> _HISTORY_LIMIT=256!) with valid + invalid draft tokens under `_preserve_whitespace_guard`
+    probe_ids = list(tok.encode(' "name": "ab"}', add_special_tokens=False))[:4]
+    for _ in range(270):
+        with _preserve_whitespace_guard(matcher):
+            _ = filter_drafts_with_grammar(
+                probe_ids,
+                matcher,
+                tok.stop_token_ids,
+                json_gram=gh,
+                vocab_size=tok.vocab_size,
+                new_to_old=np.arange(tok.vocab_size, dtype=np.int32),
+            )
+    assert list(guard._history) == pre_hist
+    assert (guard.in_string, guard.escaped, guard.run) == pre_live
+
+
+def test_p1_3_matcher_round_tx_reject_and_cap_overrun_fail_closed() -> None:
+    """P1-3: `_MatcherRoundTx` fails closed on False/partial consume and cap overrun without deep_copy."""
+
+    class _PartialZcMatcher:
+        def __init__(self, *, cap: int = 4, reject_tok: int = 99) -> None:
+            self.consumed: list[int] = [10]
+            self._reject = reject_tok
+            self.whitespace_guard = types.SimpleNamespace(
+                in_string=False,
+                escaped=False,
+                run=0,
+                _history=[(False, False, 0)],
+                _HISTORY_LIMIT=cap,
+            )
+
+        def try_consume_tokens(self, tokens: Sequence[int]) -> int:
+            n = 0
+            for t in tokens:
+                if int(t) == self._reject:
+                    break
+                self.consumed.append(int(t))
+                self.whitespace_guard.run += 1
+                self.whitespace_guard._history.append((False, False, self.whitespace_guard.run))
+                n += 1
+            return n
+
+        def rollback(self, count: int) -> bool:
+            del self.consumed[-count:]
+            self.whitespace_guard.run -= count
+            return True
+
+    # 1. Partial `try_consume_tokens` rejection -> raises RuntimeError AND rollback unwinds EXACT consumed count!
+    pm = _PartialZcMatcher(cap=8, reject_tok=99)
+    tx = _MatcherRoundTx(pm)
+    tx.consume_token(20)
+    assert pm.consumed == [10, 20]
+    with pytest.raises(RuntimeError, match="consumed 1/3"):
+        tx.consume_tokens([21, 99, 22])  # Consumes 21 (1/3), rejects 99!
+    assert pm.consumed == [10, 20, 21]
+    tx.rollback()
+    assert pm.consumed == [10]  # Prior committed token [10] preserved; both 20 and 21 unwound!
+    assert pm.whitespace_guard.run == 0
+    assert pm.whitespace_guard._history == [(False, False, 0)]
+
+    # 2. Cap overrun WITHOUT `deep_copy` fails closed instead of mutating past rollback capacity!
+    pm_cap = _PartialZcMatcher(cap=2, reject_tok=-1)
+    tx_cap = _MatcherRoundTx(pm_cap)
+    tx_cap.consume_token(20)
+    with pytest.raises(RuntimeError, match="rollback capacity exceeded"):
+        tx_cap.consume_tokens([21, 22])  # 1 + 2 = 3 > cap=2, and no deep_copy!
+    tx_cap.rollback()
+    assert pm_cap.consumed == [10]
+    assert pm_cap.whitespace_guard.run == 0
+
+    # 3. `deep_copy`-only matcher returning `False` from `consume_token`/`consume_tokens` fails closed!
+    class _RejectingDeepCopyMatcher(_DeepCopyOnlyMatcher):
+        def consume_token(self, tok_id: int) -> bool:
+            return False if int(tok_id) == 77 else super().consume_token(tok_id)
+
+        def consume_tokens(self, tokens: Sequence[int]) -> bool:
+            return False if 77 in tokens else super().consume_tokens(tokens)
+
+        def deep_copy(self) -> _RejectingDeepCopyMatcher:
+            return _RejectingDeepCopyMatcher(self.consumed, self._ff_after)
+
+    rm = _RejectingDeepCopyMatcher(consumed=[5])
+    tx_rm = _MatcherRoundTx(rm)
+    with pytest.raises(RuntimeError, match="failed to consume token 77"):
+        tx_rm.consume_token(77)
+    with pytest.raises(RuntimeError, match="failed to consume token span"):
+        tx_rm.consume_tokens([6, 77])
+    assert rm.consumed == [5]
+
+
+def test_p1_4_and_p2_2_p2_3_grammar_cache_concurrency_no_phantom_transitions_and_padded_lm_head(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-4 concurrent grammar_cache + shed, P2-2 zero phantom transitions on empty MTP fallthrough, P2-3 padded lm_head."""
+    tok = _make_byte_tokenizer(tmp_path)
+    safe = [t for t in range(40, 120) if t not in tok.stop_token_ids]
+
+    # A. P1-4: Concurrent `get_grammar` + `_on_memory_shed` stress test -> zero OrderedDict race errors!
+    target = _ScriptedCascadeTargetModel(tok.vocab_size, tok.eos_token_id, [safe[0], tok.eos_token_id], hidden_size=4096)
+    with FastQwen3Engine(model=target, tokenizer=tok, mtp_drafter=None, warmup=False, prefix_cache_mb=0) as eng:
+        errs: list[BaseException] = []
+
+        def _g_worker(idx: int) -> None:
+            try:
+                for step in range(25):
+                    sch = {
+                        "type": "object",
+                        "properties": {f"k_{(idx + step) % 6}": {"type": "integer"}},
+                        "required": [f"k_{(idx + step) % 6}"],
+                        "additionalProperties": False,
+                    }
+                    gh = eng.get_grammar(sch, whitespace_flexible=False)
+                    assert gh is not None
+                    if step % 7 == 0:
+                        eng._on_memory_shed()
+            except BaseException as exc:
+                errs.append(exc)
+
+        threads = [threading.Thread(target=_g_worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errs == []
+
+    # B. P2-2: No phantom `transitions_suffix_to_mtp` when MTP drafting falls through to `K=0` (`drafts == []`)!
+    ver_span = safe[4:12]
+    sched_ft = ver_span + [safe[40], safe[41], tok.eos_token_id]
+    target_ft = _ScriptedCascadeTargetModel(tok.vocab_size, tok.eos_token_id, sched_ft, hidden_size=4096)
+
+    class _NanMtpDrafter(_ScriptedMtpDrafter):
+        def forward_hidden(self, next_token_ids: mx.array, prev_hidden: mx.array, target_model: Any, cache: Any, **kw: Any) -> mx.array:
+            _ = super().forward_hidden(next_token_ids, prev_hidden, target_model, cache, **kw)
+            # Channel 2 > 0.5 signals `_ScriptedCascadeTargetModel.project_logits` to emit NaN logits -> `drafts == []`!
+            h_nan = np.zeros((int(next_token_ids.shape[0]), int(next_token_ids.shape[1]), 16), dtype=np.float32)
+            h_nan[:, :, 2] = 1.0
+            return mx.array(h_nan, dtype=mx.bfloat16)
+
+    nan_mtp = _NanMtpDrafter(lambda _pos, _tid: safe[0])
+    with FastQwen3Engine(model=target_ft, tokenizer=tok, mtp_drafter=nan_mtp, warmup=False, prefix_cache_mb=0) as eng_ft:
+        sd_ft = eng_ft.get_or_create_session_drafter("ft-no-phantom")
+        prompt_ft = tok.decode(safe[0:4] + ver_span, skip_special_tokens=False)
+        enc_ft = tok.encode_chat(prompt_ft, enable_thinking=False)
+        sd_ft.add_session_tokens(enc_ft[-6:] + ver_span)
+        res_ft = eng_ft.generate_batch(
+            [prompt_ft], max_tokens=24, temperature=0.0, speculative=True, suffix_cascade=True, session_id="ft-no-phantom"
+        )
+        assert res_ft.items[0].token_ids == sched_ft[:-1]
+        assert res_ft.stats["suffix_rounds"] >= 1
+        assert res_ft.stats["mtp_rounds"] == 0
+        assert res_ft.stats["transitions_suffix_to_mtp"] == 0  # Zero phantom transitions!
+
+    # C. P2-3: Padded `lm_head` (vocab + 16 columns with argmax in padded tail) never raises IndexError or drafts OOV!
+    #    Test BOTH `not pen_near` (GPU fast path) AND `pen_near` (CPU loop-breaker path)!
+    padded_sched = [safe[10], safe[11]] * 6 + [tok.eos_token_id]
+    padded_target = _ScriptedCascadeTargetModel(tok.vocab_size, tok.eos_token_id, padded_sched, hidden_size=4096)
+    orig_proj = padded_target.project_logits
+
+    def _padded_project_logits(hidden: mx.array, **kw: Any) -> mx.array:
+        base_l = orig_proj(hidden, **kw)
+        # Append 16 padded columns with huge logit (+100.0) in column `vocab_n + 5`!
+        pad_cols = mx.full((int(base_l.shape[0]), int(base_l.shape[1]), 16), -50.0, dtype=base_l.dtype)
+        pad_cols[:, :, 5] = 100.0
+        return mx.concatenate([base_l, pad_cols], axis=-1)
+
+    monkeypatch.setattr(padded_target, "project_logits", _padded_project_logits)
+    mtp_pad = _ScriptedMtpDrafter(lambda _pos, tid: safe[11] if tid == safe[10] else safe[10])
+    with FastQwen3Engine(model=padded_target, tokenizer=tok, mtp_drafter=mtp_pad, warmup=False, prefix_cache_mb=0) as eng_pad:
+        res_pad = eng_pad.generate_batch(
+            ["padded lm_head test"],
+            max_tokens=20,
+            temperature=0.0,
+            speculative=True,
+            suffix_cascade=False,
+        )
+        assert res_pad.items[0].token_ids == padded_sched[:-1]
+        assert all(0 <= t < tok.vocab_size for t in res_pad.items[0].token_ids)
+        assert res_pad.stats["mtp_rounds"] >= 1

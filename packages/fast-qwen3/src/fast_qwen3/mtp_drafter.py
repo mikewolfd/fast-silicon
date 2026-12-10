@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
+from contextlib import contextmanager, nullcontext
 import inspect
 from typing import Any
 
@@ -363,22 +363,73 @@ class Qwen3MtpDrafter(nn.Module):
         )
 
 
-def _snapshot_kv_cache(cache: Any) -> tuple[Any, ...]:
-    """Capture O(1) zero-copy COW snapshot of a `GrowingKVCache` (or stub) for atomic rollback.
+def _find_whitespace_guards(matcher: Any) -> list[Any]:
+    """Locate all wrapped `WhitespaceGuard` instances across `_inner`, `kind_m`, and `std_m` links."""
+    guards: list[Any] = []
+    seen_m: set[int] = set()
+    seen_g: set[int] = set()
+    stack: list[Any] = [matcher]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen_m:
+            continue
+        seen_m.add(id(cur))
+        guard = getattr(cur, "whitespace_guard", None)
+        if guard is not None and hasattr(guard, "_history") and hasattr(guard, "in_string") and id(guard) not in seen_g:
+            seen_g.add(id(guard))
+            guards.append(guard)
+        for child_attr in ("_inner", "kind_m", "std_m"):
+            child = getattr(cur, child_attr, None)
+            if child is not None:
+                stack.append(child)
+    return guards
 
-    Uses `arr[:]` to obtain an independent Python `mx.array` wrapper around the underlying
-    copy-on-write MLX buffer so subsequent `keys[:, :, start:end, :] = ...` slice-assignments
-    never mutate the saved view.
+
+@contextmanager
+def _preserve_whitespace_guard(matcher: Any, *, enabled: bool = True) -> Iterator[None]:
+    """Save/restore `WhitespaceGuard._history` (and live state on error) across zero-clone probes.
+
+    Prevents `_HISTORY_LIMIT=256` erosion on long guarded JSON streams without masking active exceptions.
+    Asserts live-state invariance only when the wrapped probe exits normally.
+    """
+    guards = _find_whitespace_guards(matcher) if (enabled and matcher is not None) else []
+    if not guards:
+        yield
+        return
+    saved = [(g, (g.in_string, g.escaped, g.run), list(g._history)) for g in guards]
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        for g, pre_live, pre_hist in saved:
+            g._history[:] = pre_hist
+            if not succeeded:
+                g.in_string, g.escaped, g.run = pre_live
+    for g, pre_live, _ in saved:
+        if (g.in_string, g.escaped, g.run) != pre_live:
+            raise RuntimeError("WhitespaceGuard live state drifted across speculative rollback")
+
+
+def _snapshot_kv_cache(cache: Any, *, copy_buffers: bool = False) -> tuple[Any, ...]:
+    """Capture O(1) snapshot of a `GrowingKVCache` (or stub) for atomic rollback.
+
+    By default (`copy_buffers=False`), records ONLY the integer offset (zero `mx.array` references!)
+    so append-only paths preserve MLX in-place `SliceUpdate` buffer donation (`refcount == 1`).
+    Pass `copy_buffers=True` ONLY on destructive `need_reset=True` paths where slots `< pre_off`
+    may be overwritten; uses `arr[:]` independent COW views to preserve original slots.
     """
     mock_hist = getattr(cache, "_mock_history", None)
     hist_copy = [list(row) for row in mock_hist] if mock_hist is not None else None
     if isinstance(cache, GrowingKVCache):
+        if not copy_buffers:
+            return ("growing_off", int(cache.offset), hist_copy)
         k_ref = cache.keys[:] if cache.keys is not None else None
         v_ref = cache.values[:] if cache.values is not None else None
         ks_ref = cache.k_scales[:] if cache.k_scales is not None else None
         vs_ref = cache.v_scales[:] if cache.v_scales is not None else None
         return (
-            "growing",
+            "growing_buf",
             int(cache.offset),
             int(cache._offset),
             k_ref,
@@ -394,13 +445,29 @@ def _snapshot_kv_cache(cache: Any) -> tuple[Any, ...]:
 def _restore_kv_cache(cache: Any, snap: tuple[Any, ...]) -> None:
     """Atomically restore a `GrowingKVCache` (or stub) without ever calling `rewind_to` forward."""
     kind = snap[0]
-    if kind == "growing" and isinstance(cache, GrowingKVCache):
+    if kind == "growing_off" and isinstance(cache, GrowingKVCache):
+        _, full_off, hist_copy = snap
+        cur_off = int(cache.offset)
+        if cur_off > full_off:
+            cache.rewind_to(full_off)
+        elif cur_off < full_off:
+            raise RuntimeError(
+                f"Cannot restore offset-only GrowingKVCache snapshot forward ({cur_off} -> {full_off}); "
+                "destructive reset paths must snapshot with copy_buffers=True"
+            )
+        if hist_copy is not None:
+            cache._mock_history = [list(row) for row in hist_copy]  # type: ignore[attr-defined]
+    elif kind == "growing_buf" and isinstance(cache, GrowingKVCache):
         _, full_off, local_off, k_ref, v_ref, ks_ref, vs_ref, shared_bf16, hist_copy = snap
         if cache._qcache is not None:
-            if int(cache.offset) > full_off:
+            cur_off = int(cache.offset)
+            if cur_off > full_off:
                 cache.rewind_to(full_off)
-            elif int(cache.offset) != full_off:
-                cache.offset = full_off
+            elif cur_off < full_off:
+                raise RuntimeError(
+                    f"Cannot restore quantized GrowingKVCache forward ({cur_off} -> {full_off}) "
+                    "without quantized buffer snapshot"
+                )
         else:
             cache.keys = k_ref
             cache.values = v_ref
@@ -467,11 +534,20 @@ class Qwen3MtpCatchupController:
         )
         self._saved_state: tuple[tuple[Any, ...], list[Any], bool, int, int, int, int] | None = None
 
-    def snapshot(self) -> tuple[tuple[Any, ...], list[Any], bool, int, int, int, int]:
-        """Capture O(1) COW snapshot of MTP KV cache and `LazyMtpCatchupTracker` for atomic rollback."""
+    def snapshot(
+        self,
+        *,
+        copy_buffers: bool | None = None,
+    ) -> tuple[tuple[Any, ...], list[Any], bool, int, int, int, int]:
+        """Capture O(1) snapshot of MTP KV cache and `LazyMtpCatchupTracker` for atomic rollback.
+
+        Defaults to offset-only (`copy_buffers=False`, zero `mx.array` refs) unless `tracker.overflowed`
+        is `True`, preserving MLX in-place KV buffer donation on all normal append-only steps.
+        """
         tr = self.tracker
+        eff_copy = bool(tr.overflowed) if copy_buffers is None else bool(copy_buffers)
         return (
-            _snapshot_kv_cache(self.cache),
+            _snapshot_kv_cache(self.cache, copy_buffers=eff_copy),
             list(tr.pending_pairs),
             bool(tr.overflowed),
             int(tr.catchup_calls),
@@ -520,7 +596,7 @@ class Qwen3MtpCatchupController:
         if not toks:
             return
         pre_off = int(self.cache.offset)
-        kv_snap = _snapshot_kv_cache(self.cache)
+        kv_snap = _snapshot_kv_cache(self.cache, copy_buffers=bool(need_reset and pre_off > 0))
         try:
             if need_reset and pre_off > 0:
                 self.cache.rewind_to(0)
@@ -682,12 +758,6 @@ def draft_suffix_candidates_qwen3(
     if req_k < 1 or len(suffix_ctx) < eff_min_match_len or int(suffix_ctx[-1]) < 0:
         return []
 
-    guard = getattr(matcher, "whitespace_guard", None) if matcher is not None else None
-    pre_live = None
-    pre_hist = None
-    if guard is not None:
-        pre_live = (guard.in_string, guard.escaped, guard.run)
-        pre_hist = list(guard._history)
     orig_min_ngram = getattr(suffix_drafter, "min_ngram", None)
     max_ngram = getattr(suffix_drafter, "max_ngram", None)
     clamped_min = False
@@ -696,35 +766,24 @@ def draft_suffix_candidates_qwen3(
         if eff_lookup_min != int(orig_min_ngram):
             suffix_drafter.min_ngram = eff_lookup_min
             clamped_min = True
-    succeeded = False
     try:
-        cand = suffix_drafter.draft_tree(
-            suffix_ctx,
-            budget=1 + req_k,
-            matcher=matcher,
-            stop_token_ids=stop_ids,
-            json_gram=gram,
-            vocab_size=vocab_size,
-            new_to_old=new_to_old,
-            old_to_new=old_to_new,
-            strict_ff_boundary=strict_ff_boundary,
-            auto_sync=False,
-            linear_only=True,
-        )
-        succeeded = True
+        with _preserve_whitespace_guard(matcher):
+            cand = suffix_drafter.draft_tree(
+                suffix_ctx,
+                budget=1 + req_k,
+                matcher=matcher,
+                stop_token_ids=stop_ids,
+                json_gram=gram,
+                vocab_size=vocab_size,
+                new_to_old=new_to_old,
+                old_to_new=old_to_new,
+                strict_ff_boundary=strict_ff_boundary,
+                auto_sync=False,
+                linear_only=True,
+            )
     finally:
         if clamped_min:
             suffix_drafter.min_ngram = int(orig_min_ngram)
-        if guard is not None and pre_hist is not None:
-            guard._history[:] = pre_hist
-            if not succeeded and pre_live is not None:
-                guard.in_string, guard.escaped, guard.run = pre_live
-
-    if succeeded and guard is not None and pre_live is not None:
-        if (guard.in_string, guard.escaped, guard.run) != pre_live:
-            raise RuntimeError(
-                "WhitespaceGuard live state drifted across speculative suffix rollback"
-            )
 
     if cand.num_drafts <= 0 or cand.match_len < eff_min_match_len:
         return []

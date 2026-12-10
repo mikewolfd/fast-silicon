@@ -84,7 +84,9 @@ from .mtp_drafter import (
     DENSE_SUFFIX_MAX_DRAFT_K,
     Qwen3MtpCatchupController,
     Qwen3MtpDrafter,
+    _find_whitespace_guards,
     _fn_accepts_kwarg,
+    _preserve_whitespace_guard,
     _require_non_bool_int,
     _restore_target_cache,
     _snapshot_target_cache,
@@ -390,31 +392,29 @@ class _MatcherRoundTx:
         "_orig",
         "work",
         "_using_live",
+        "_has_zc",
         "_zc_consumed",
         "_staged_tokens",
-        "_guard",
-        "_pre_live",
-        "_pre_hist",
+        "_guard_snaps",
     )
 
     def __init__(self, matcher: Any | None) -> None:
         self._orig = matcher
         self._zc_consumed = 0
         self._staged_tokens: list[int] = []
-        self._guard = None
-        self._pre_live: tuple[Any, Any, Any] | None = None
-        self._pre_hist: list[Any] | None = None
+        self._guard_snaps: list[tuple[Any, tuple[Any, Any, Any], list[Any]]] = []
+        self._has_zc = False
         if matcher is None:
             self.work = None
             self._using_live = False
         elif supports_zero_clone_rollback(matcher, 1):
             self.work = matcher
             self._using_live = True
-            guard = getattr(matcher, "whitespace_guard", None)
-            if guard is not None:
-                self._guard = guard
-                self._pre_live = (guard.in_string, guard.escaped, guard.run)
-                self._pre_hist = list(guard._history)
+            self._has_zc = True
+            self._guard_snaps = [
+                (g, (g.in_string, g.escaped, g.run), list(g._history))
+                for g in _find_whitespace_guards(matcher)
+            ]
         elif supports_deep_copy(matcher):
             self.work = matcher.deep_copy()
             self._using_live = False
@@ -422,52 +422,73 @@ class _MatcherRoundTx:
             self.work = matcher
             self._using_live = True
 
+    def _restore_guards(self) -> None:
+        for g, pre_live, pre_hist in self._guard_snaps:
+            g.in_string, g.escaped, g.run = pre_live
+            g._history[:] = pre_hist
+
     def _promote_to_copy_if_needed(self, add_count: int) -> None:
-        if not self._using_live or self.work is None:
+        if not self._using_live or self.work is None or not self._has_zc:
             return
-        if supports_zero_clone_rollback(self._orig, self._zc_consumed + add_count):
+        needed = self._zc_consumed + add_count
+        if supports_zero_clone_rollback(self._orig, needed):
             return
         if not supports_deep_copy(self._orig):
-            return
+            raise RuntimeError(
+                f"Grammar matcher rollback capacity exceeded ({needed} tokens) without deep_copy support"
+            )
         # Roll back live matcher while still within its rollback window, then replay on a deep_copy.
         if self._zc_consumed > 0:
             rollback_matcher_exact(self._orig, self._zc_consumed)
-        if self._guard is not None and self._pre_hist is not None and self._pre_live is not None:
-            self._guard.in_string, self._guard.escaped, self._guard.run = self._pre_live
-            self._guard._history[:] = self._pre_hist
+        self._restore_guards()
         self._zc_consumed = 0
         self._using_live = False
         clone = self._orig.deep_copy()
         if self._staged_tokens:
-            clone.consume_tokens(self._staged_tokens)
+            ok = clone.consume_tokens(self._staged_tokens)
+            if ok is False:
+                raise RuntimeError("Cloned grammar matcher failed to replay staged tokens")
         self.work = clone
 
     def consume_token(self, tok_id: int) -> None:
         if self.work is None:
             return
+        tid = int(tok_id)
         self._promote_to_copy_if_needed(1)
-        self.work.consume_token(int(tok_id))
-        self._staged_tokens.append(int(tok_id))
-        if self._using_live:
-            self._zc_consumed += 1
+        if self._using_live and self._has_zc:
+            n_ok = int(self.work.try_consume_tokens([tid]))
+            if n_ok > 0:
+                self._zc_consumed += n_ok
+            if n_ok != 1:
+                raise RuntimeError(f"Grammar matcher failed to consume token {tid} (consumed {n_ok}/1)")
+        else:
+            ok = self.work.consume_token(tid)
+            if ok is False:
+                raise RuntimeError(f"Grammar matcher failed to consume token {tid}")
+        self._staged_tokens.append(tid)
 
     def consume_tokens(self, tok_ids: Sequence[int]) -> None:
         if self.work is None or not tok_ids:
             return
         toks = [int(t) for t in tok_ids]
         self._promote_to_copy_if_needed(len(toks))
-        self.work.consume_tokens(toks)
+        if self._using_live and self._has_zc:
+            n_ok = int(self.work.try_consume_tokens(toks))
+            if n_ok > 0:
+                self._zc_consumed += n_ok
+            if n_ok != len(toks):
+                raise RuntimeError(f"Grammar matcher failed to consume token span (consumed {n_ok}/{len(toks)})")
+        else:
+            ok = self.work.consume_tokens(toks)
+            if ok is False:
+                raise RuntimeError(f"Grammar matcher failed to consume token span of length {len(toks)}")
         self._staged_tokens.extend(toks)
-        if self._using_live:
-            self._zc_consumed += len(toks)
 
     def rollback(self) -> None:
-        if self._using_live and self._orig is not None:
+        if self._using_live and self._has_zc and self._orig is not None:
             if self._zc_consumed > 0 and supports_zero_clone_rollback(self._orig, self._zc_consumed):
                 rollback_matcher_exact(self._orig, self._zc_consumed)
-            if self._guard is not None and self._pre_hist is not None and self._pre_live is not None:
-                self._guard.in_string, self._guard.escaped, self._guard.run = self._pre_live
-                self._guard._history[:] = self._pre_hist
+            self._restore_guards()
         self._zc_consumed = 0
         self._staged_tokens.clear()
 
@@ -912,7 +933,9 @@ class FastQwen3Engine:
         whitespace_flexible: bool | None = None,
         **_ignored: Any,
     ) -> GrammarHelper:
-        return self._get_grammar_helper(schema, whitespace_flexible)
+        with self._engine_lock():
+            self._check_no_active_stream("get_grammar")
+            return self._get_grammar_helper(schema, whitespace_flexible)
 
     def _get_grammar(
         self,
@@ -930,20 +953,21 @@ class FastQwen3Engine:
     ) -> GrammarHelper:
         norm_s = normalize_json_schema(dict(schema) if isinstance(schema, Mapping) else schema)
         key = (norm_s, whitespace_flexible)
-        if key in self._grammar_cache:
-            self._grammar_cache.move_to_end(key)
-            return self._grammar_cache[key]
-        gh = GrammarHelper(
-            self.tokenizer,
-            norm_s,
-            new_to_old=self._new_to_old,
-            whitespace_flexible=whitespace_flexible,
-            eos_token_id=self.tokenizer.eos_token_id,
-        )
-        self._grammar_cache[key] = gh
-        if len(self._grammar_cache) > 32:
-            self._grammar_cache.popitem(last=False)
-        return gh
+        with self._engine_lock():
+            if key in self._grammar_cache:
+                self._grammar_cache.move_to_end(key)
+                return self._grammar_cache[key]
+            gh = GrammarHelper(
+                self.tokenizer,
+                norm_s,
+                new_to_old=self._new_to_old,
+                whitespace_flexible=whitespace_flexible,
+                eos_token_id=self.tokenizer.eos_token_id,
+            )
+            self._grammar_cache[key] = gh
+            if len(self._grammar_cache) > 32:
+                self._grammar_cache.popitem(last=False)
+            return gh
 
     def pin_prefix_session(self, token_ids: Sequence[int], *, pinned: bool = True) -> bool:
         """Explicitly pin or unpin a prompt token prefix for 1st-turn L2 disk persistence."""
@@ -2575,6 +2599,12 @@ class FastQwen3Engine:
                             )
 
                     cap_k_mtp = min(draft_k, rem_draft_room) if use_native_mtp else 0
+                    pre_route_state = (
+                        router._last_spec_route,
+                        router.transitions_suffix_to_mtp,
+                        router.transitions_mtp_to_suffix,
+                        router.consec_suffix_misses,
+                    )
                     route = router.choose_route(
                         suffix_drafts,
                         has_mtp=bool(use_native_mtp and mtp_catchup is not None and self.mtp_drafter is not None),
@@ -2587,11 +2617,6 @@ class FastQwen3Engine:
                         target_snap = _snapshot_target_cache(cache)
                         mtp_round_active = False
                         mtp_draft_base_off = 0
-                        mtp_suffix_snap = (
-                            mtp_catchup.snapshot()
-                            if (is_suffix_route and use_native_mtp and mtp_catchup is not None)
-                            else None
-                        )
                         matcher_tx: _MatcherRoundTx | None = None
                         staged_to_yield: list[int] = []
                         round_stopped = False
@@ -2629,8 +2654,9 @@ class FastQwen3Engine:
                                             )
                                         )
                                         dl = self.model.project_logits(dh)
-                                        idx_m = mx.argmax(dl[0, 0], axis=-1)
-                                        has_nan_m = mx.any(mx.isnan(dl[0, 0]))
+                                        dl_row = dl[0, 0, :n_vocab_eff] if int(dl.shape[-1]) > n_vocab_eff else dl[0, 0]
+                                        idx_m = mx.argmax(dl_row, axis=-1)
+                                        has_nan_m = mx.any(mx.isnan(dl_row))
                                         nxt_m = (
                                             self._new_to_old_mx[idx_m] if self._new_to_old_mx is not None else idx_m
                                         ).astype(mx.int32)
@@ -2668,6 +2694,8 @@ class FastQwen3Engine:
                                         dl = self.model.project_logits(dh)
                                         mx.eval(dh, dl)  # guard: allow-eval
                                         dl_np = np.asarray(dl[0, 0].astype(mx.float32))
+                                        if dl_np.shape[-1] > n_vocab_eff:
+                                            dl_np = dl_np[:n_vocab_eff]
                                         d_pen = compute_loop_breaker_penalties(
                                             answer_ids + drafts,
                                             window=96,
@@ -2680,7 +2708,7 @@ class FastQwen3Engine:
                                             dl_np, d_idx = apply_loop_breaker_penalties_1d(dl_np, d_pen, old_to_new)
                                         else:
                                             d_idx = safe_argmax_1d(dl_np)
-                                        if d_idx < 0:
+                                        if d_idx < 0 or d_idx >= n_vocab_eff:
                                             break
                                         d_next = int(self._new_to_old[d_idx])
                                         drafts.append(d_next)
@@ -2690,15 +2718,16 @@ class FastQwen3Engine:
                                         d_prev_h = dh
 
                                 if matcher is not None and drafts:
-                                    drafts = filter_drafts_with_grammar(
-                                        drafts,
-                                        matcher,
-                                        self.tokenizer.stop_token_ids,
-                                        json_gram=gram,
-                                        vocab_size=self.model.vocab_n,
-                                        new_to_old=self._new_to_old,
-                                        old_to_new=old_to_new,
-                                    )
+                                    with _preserve_whitespace_guard(matcher):
+                                        drafts = filter_drafts_with_grammar(
+                                            drafts,
+                                            matcher,
+                                            self.tokenizer.stop_token_ids,
+                                            json_gram=gram,
+                                            vocab_size=self.model.vocab_n,
+                                            new_to_old=self._new_to_old,
+                                            old_to_new=old_to_new,
+                                        )
 
                             if (
                                 drafts
@@ -2725,17 +2754,6 @@ class FastQwen3Engine:
                                     else (matcher.deep_copy() if matcher is not None else None)
                                 )
                                 spec_consumed = 0
-                                guard_spec = (
-                                    getattr(matcher, "whitespace_guard", None)
-                                    if (use_zc_spec and matcher is not None)
-                                    else None
-                                )
-                                pre_guard_live = (
-                                    (guard_spec.in_string, guard_spec.escaped, guard_spec.run)
-                                    if guard_spec is not None
-                                    else None
-                                )
-                                pre_guard_hist = list(guard_spec._history) if guard_spec is not None else None
 
                                 def _pick_greedy_gpu(
                                     step_idx: int,
@@ -2800,26 +2818,23 @@ class FastQwen3Engine:
                                                 )
                                     return t_out
 
-                                try:
-                                    emitted, acc_h, n_drafts_matched = verify_draft_sequence_b1(
-                                        self.model,
-                                        cache,
-                                        last_tok,
-                                        drafts,
-                                        pick_token_gpu_fn=_pick_greedy_gpu,
-                                        stop_token_ids=self.tokenizer.stop_token_ids,
-                                        rope_offset_delta=rope_offset_delta,
-                                        vocab_limit=(n_vocab_eff if self.model.vocab_remap is None else None),
-                                        exact_order=(True if use_exact_b1 else None),
-                                        exact_verify=use_exact_b1,
-                                    )
-                                finally:
-                                    if use_zc_spec and spec_consumed > 0 and matcher is not None:
-                                        rollback_matcher_exact(matcher, spec_consumed)
-                                    if guard_spec is not None and pre_guard_hist is not None:
-                                        if pre_guard_live is not None:
-                                            guard_spec.in_string, guard_spec.escaped, guard_spec.run = pre_guard_live
-                                        guard_spec._history[:] = pre_guard_hist
+                                with _preserve_whitespace_guard(matcher, enabled=use_zc_spec):
+                                    try:
+                                        emitted, acc_h, n_drafts_matched = verify_draft_sequence_b1(
+                                            self.model,
+                                            cache,
+                                            last_tok,
+                                            drafts,
+                                            pick_token_gpu_fn=_pick_greedy_gpu,
+                                            stop_token_ids=self.tokenizer.stop_token_ids,
+                                            rope_offset_delta=rope_offset_delta,
+                                            vocab_limit=(n_vocab_eff if self.model.vocab_remap is None else None),
+                                            exact_order=(True if use_exact_b1 else None),
+                                            exact_verify=use_exact_b1,
+                                        )
+                                    finally:
+                                        if use_zc_spec and spec_consumed > 0 and matcher is not None:
+                                            rollback_matcher_exact(matcher, spec_consumed)
 
                                 matcher_tx = _MatcherRoundTx(matcher)
                                 cand_answer_ids = list(answer_ids)
@@ -2840,11 +2855,9 @@ class FastQwen3Engine:
                                     if matcher_tx.work is not None:
                                         matcher_tx.consume_token(etok)
                                         if matcher_tx.work.is_stopped():
-                                            if last_e:
-                                                round_next_pending = []
-                                                round_stopped = True
-                                                break
-                                            continue
+                                            round_next_pending = []
+                                            round_stopped = True
+                                            break
                                         if last_e:
                                             ff_more = [
                                                 int(t)
@@ -2863,28 +2876,30 @@ class FastQwen3Engine:
                                                     round_next_pending = []
                                                     round_stopped = True
                                                     break
-                                if not round_stopped and len(cand_answer_ids) >= answer_max_tokens:
-                                    round_stopped = True
-                                    round_next_pending = []
-                                    if not (
-                                        matcher_tx.work is not None
-                                        and matcher_tx.work.is_stopped()
-                                        and matcher_tx.work.is_accepting()
+                                    if len(cand_answer_ids) >= answer_max_tokens:
+                                        round_stopped = True
+                                        round_next_pending = []
+                                        if not (
+                                            matcher_tx.work is not None
+                                            and matcher_tx.work.is_stopped()
+                                            and matcher_tx.work.is_accepting()
+                                        ):
+                                            round_hit_max = True
+                                        break
+                                    if (
+                                        len(cand_answer_ids) >= 24
+                                        and detect_catastrophic_token_loop(cand_answer_ids, decode_fn=_decode_tokens)
+                                        is not None
                                     ):
+                                        round_stopped = True
                                         round_hit_max = True
-                                elif not round_stopped and (
-                                    len(cand_answer_ids) >= 24
-                                    and detect_catastrophic_token_loop(cand_answer_ids, decode_fn=_decode_tokens)
-                                    is not None
-                                ):
-                                    round_stopped = True
-                                    round_hit_max = True
-                                    round_next_pending = []
-                                elif last_emitted is None or not round_next_pending:
+                                        round_next_pending = []
+                                        break
+                                if not round_stopped and (last_emitted is None or not round_next_pending):
                                     round_stopped = True
                                     round_next_pending = []
 
-                                # Lazy catch-up / commit MTP state inside `try` so any failure rolls back atomically.
+                                # Lazy catch-up / commit MTP state as final self-atomic step inside `try`.
                                 if is_suffix_route:
                                     if (
                                         use_native_mtp
@@ -2910,18 +2925,26 @@ class FastQwen3Engine:
                                     )
                                     mtp_round_active = False
                         except BaseException:
+                            (
+                                router._last_spec_route,
+                                router.transitions_suffix_to_mtp,
+                                router.transitions_mtp_to_suffix,
+                                router.consec_suffix_misses,
+                            ) = pre_route_state
                             if matcher_tx is not None:
                                 matcher_tx.rollback()
                             _restore_target_cache(cache, target_snap)
-                            if mtp_catchup is not None:
-                                if mtp_round_active:
-                                    mtp_catchup.rollback()
-                                elif mtp_suffix_snap is not None:
-                                    mtp_catchup.restore(mtp_suffix_snap)
+                            if mtp_round_active and mtp_catchup is not None:
+                                mtp_catchup.rollback()
                             raise
 
                         # Pure host-state commit strictly OUTSIDE `try ... except BaseException:`!
                         if fell_through_to_k0:
+                            (
+                                router._last_spec_route,
+                                router.transitions_suffix_to_mtp,
+                                router.transitions_mtp_to_suffix,
+                            ) = pre_route_state[:3]
                             extra_k0_steps += 1
                         else:
                             if matcher_tx is not None:
@@ -2980,9 +3003,6 @@ class FastQwen3Engine:
 
                 # Standard 1-step (or multi-FF-token) `K=0` advance — atomic rollback, commit & yield strictly outside `try`!
                 target_snap_k0 = _snapshot_target_cache(cache)
-                mtp_snap_k0 = (
-                    mtp_catchup.snapshot() if (use_native_mtp and mtp_catchup is not None) else None
-                )
                 matcher_tx_k0: _MatcherRoundTx | None = None
                 staged_k0: list[int] = []
                 k0_stopped = False
@@ -3151,8 +3171,6 @@ class FastQwen3Engine:
                     if matcher_tx_k0 is not None:
                         matcher_tx_k0.rollback()
                     _restore_target_cache(cache, target_snap_k0)
-                    if mtp_snap_k0 is not None and mtp_catchup is not None:
-                        mtp_catchup.restore(mtp_snap_k0)
                     raise
 
                 # Pure host-state commit strictly OUTSIDE `try ... except BaseException:`!
@@ -4668,6 +4686,8 @@ class FastQwen3Engine:
         v_full = int(self.model.cfg.vocab_size)
         prompt_list = list(prompts)
         if not prompt_list:
+            with self._engine_lock():
+                self._check_no_active_stream("first_token_logits")
             return np.empty((0, v_full), dtype=np.float32)
 
         eff_bs = max(1, int(batch_size))
@@ -4740,12 +4760,7 @@ class FastQwen3Engine:
                 if n_total > eff_bs and callable(getattr(mx, "clear_cache", None)):
                     mx.clear_cache()
 
-        lock = getattr(self, "_lock", None)
-        if lock is not None:
-            with lock:
-                self._check_no_active_stream("first_token_logits")
-                _run_waves()
-        else:
+        with self._engine_lock():
             self._check_no_active_stream("first_token_logits")
             _run_waves()
 
