@@ -52,6 +52,7 @@ _REQUIRED_SYMBOLS: tuple[str, ...] = (
     "bge_cpu_default_threads",
     "bge_cpu_amx_compiled",
     "bge_cpu_backend_name",
+    "bge_cpu_isa_name",
     "bge_cpu_max_workspace_bytes",
     "bge_cpu_model_workspace_bytes",
     "bge_cpu_model_active_workspace_bytes",
@@ -60,7 +61,7 @@ _REQUIRED_SYMBOLS: tuple[str, ...] = (
 )
 
 _LIB_CACHE: dict[tuple[str, bool, str], ctypes.CDLL] = {}
-_LIB_LOCK = threading.Lock()
+_LIB_LOCK = threading.RLock()
 _OPENBLAS_PROBE_CACHE: dict[str, bool] = {}
 
 
@@ -140,6 +141,9 @@ def _bind_bge_cpu_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.bge_cpu_backend_name.argtypes = []
     lib.bge_cpu_backend_name.restype = ctypes.c_char_p
 
+    lib.bge_cpu_isa_name.argtypes = []
+    lib.bge_cpu_isa_name.restype = ctypes.c_char_p
+
     lib.bge_cpu_max_workspace_bytes.argtypes = []
     lib.bge_cpu_max_workspace_bytes.restype = ctypes.c_uint64
 
@@ -159,36 +163,41 @@ def _bind_bge_cpu_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
 
 
 def _probe_openblas(cxx: str) -> bool:
-    cached = _OPENBLAS_PROBE_CACHE.get(cxx)
-    if cached is not None:
-        return cached
     if platform.system() != "Linux":
-        _OPENBLAS_PROBE_CACHE[cxx] = False
         return False
-    probe_src = "#include <cblas.h>\nint main(){float a=1,b=1,c=0;cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,1,1,1,1.0f,&a,1,&b,1,0.0f,&c,1);return 0;}\n"
-    try:
-        cache_dir = _default_cache_dir()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        tok = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
-        src_p = cache_dir / f".probe_openblas_{tok}.cpp"
-        out_p = cache_dir / f".probe_openblas_{tok}.out"
+    with _LIB_LOCK:
+        cached = _OPENBLAS_PROBE_CACHE.get(cxx)
+        if cached is not None:
+            return cached
+        probe_src = (
+            "#include <cblas.h>\n"
+            "extern \"C\" void openblas_set_num_threads(int);\n"
+            "int main(){openblas_set_num_threads(1);float a=1,b=1,c=0;"
+            "cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,1,1,1,1.0f,&a,1,&b,1,0.0f,&c,1);return 0;}\n"
+        )
         try:
-            src_p.write_text(probe_src, encoding="utf-8")
-            proc = subprocess.run(
-                [cxx, "-std=c++17", "-O1", str(src_p), "-lopenblas", "-o", str(out_p)],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            ok = proc.returncode == 0
-        finally:
-            src_p.unlink(missing_ok=True)
-            out_p.unlink(missing_ok=True)
-    except Exception:
-        ok = False
-    _OPENBLAS_PROBE_CACHE[cxx] = ok
-    return ok
+            cache_dir = _default_cache_dir()
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            tok = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            src_p = cache_dir / f".probe_openblas_{tok}.cpp"
+            out_p = cache_dir / f".probe_openblas_{tok}.out"
+            try:
+                src_p.write_text(probe_src, encoding="utf-8")
+                proc = subprocess.run(
+                    [cxx, "-std=c++17", "-O1", str(src_p), "-lopenblas", "-o", str(out_p)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                ok = proc.returncode == 0
+            finally:
+                src_p.unlink(missing_ok=True)
+                out_p.unlink(missing_ok=True)
+        except Exception:
+            ok = False
+        _OPENBLAS_PROBE_CACHE[cxx] = ok
+        return ok
 
 
 def build_bge_cpu_shared_lib(
@@ -219,7 +228,7 @@ def build_bge_cpu_shared_lib(
     if use_openblas is None:
         eff_openblas = (eff_sys == "Linux") and _probe_openblas(eff_cxx)
     else:
-        eff_openblas = bool(use_openblas) and eff_disable_acc
+        eff_openblas = bool(use_openblas) and eff_disable_acc and (eff_sys != "Darwin")
 
     flags: list[str] = ["-std=c++17", "-O3", "-Wall", "-Wextra", "-fPIC", f"-I{nat}"]
     link_flags: list[str] = []
@@ -310,8 +319,21 @@ def load_bge_cpu_lib(
                         lib = ctypes.CDLL(str(cand))
                         if all(hasattr(lib, sym) for sym in _REQUIRED_SYMBOLS):
                             _bind_bge_cpu_lib(lib)
-                            _LIB_CACHE[key] = lib
-                            return lib
+                            # On Linux x86_64 hosts with AVX2+FMA, do not let a scalar prebuilt .so
+                            # shadow the AVX2+FMA (and optional OpenBLAS) JIT build.
+                            prebuilt_ok = True
+                            if platform.system() != "Darwin" and platform.machine().lower() in ("x86_64", "amd64"):
+                                isa = detect_cpu_isa()
+                                host_avx2 = bool(
+                                    isa.get("x86_avx2") and isa.get("x86_fma") and isa.get("x86_xcr0_avx")
+                                )
+                                lib_isa = (lib.bge_cpu_isa_name() or b"").decode("utf-8", errors="replace")
+                                lib_backend = (lib.bge_cpu_backend_name() or b"").decode("utf-8", errors="replace")
+                                if host_avx2 and ("avx2" not in lib_isa) and (lib_backend != "openblas_pool"):
+                                    prebuilt_ok = False
+                            if prebuilt_ok:
+                                _LIB_CACHE[key] = lib
+                                return lib
                     except OSError:
                         pass
 
@@ -587,7 +609,8 @@ class BgeCpuEncoder:
             dylib_path, disable_accelerate=disable_accelerate
         )
         self._n_threads = int(n_threads)
-        self._close_lock = threading.Lock()
+        self._close_cond = threading.Condition()
+        self._active_calls: int = 0
         self._closed = False
         self._handle: int = 0
 
@@ -708,11 +731,20 @@ class BgeCpuEncoder:
             lib=lib,
         )
 
-    def _require_handle(self) -> int:
-        h = self._handle
-        if self._closed or not h:
-            raise RuntimeError("BgeCpuEncoder handle has been closed")
-        return h
+    def _acquire_handle(self, *, required: bool = True) -> int:
+        with self._close_cond:
+            if self._closed or not self._handle:
+                if required:
+                    raise RuntimeError("BgeCpuEncoder handle has been closed")
+                return 0
+            self._active_calls += 1
+            return self._handle
+
+    def _release_handle(self) -> None:
+        with self._close_cond:
+            self._active_calls -= 1
+            if self._active_calls == 0:
+                self._close_cond.notify_all()
 
     @property
     def amx_compiled(self) -> bool:
@@ -721,6 +753,11 @@ class BgeCpuEncoder:
     @property
     def backend_name(self) -> str:
         raw = self._lib.bge_cpu_backend_name()
+        return raw.decode("utf-8", errors="replace") if raw else "unknown"
+
+    @property
+    def isa_name(self) -> str:
+        raw = self._lib.bge_cpu_isa_name()
         return raw.decode("utf-8", errors="replace") if raw else "unknown"
 
     @property
@@ -733,25 +770,40 @@ class BgeCpuEncoder:
 
     @property
     def workspace_bytes(self) -> int:
-        if self._closed or not self._handle:
+        h = self._acquire_handle(required=False)
+        if not h:
             return 0
-        return int(self._lib.bge_cpu_model_workspace_bytes(self._handle))
+        try:
+            return int(self._lib.bge_cpu_model_workspace_bytes(h))
+        finally:
+            self._release_handle()
 
     @property
     def active_workspace_bytes(self) -> int:
-        if self._closed or not self._handle:
+        h = self._acquire_handle(required=False)
+        if not h:
             return 0
-        return int(self._lib.bge_cpu_model_active_workspace_bytes(self._handle))
+        try:
+            return int(self._lib.bge_cpu_model_active_workspace_bytes(h))
+        finally:
+            self._release_handle()
 
     @property
     def peak_workspace_bytes(self) -> int:
-        if self._closed or not self._handle:
+        h = self._acquire_handle(required=False)
+        if not h:
             return 0
-        return int(self._lib.bge_cpu_model_peak_workspace_bytes(self._handle))
+        try:
+            return int(self._lib.bge_cpu_model_peak_workspace_bytes(h))
+        finally:
+            self._release_handle()
 
     def reset_peak_workspace_bytes(self) -> None:
-        h = self._require_handle()
-        self._lib.bge_cpu_model_reset_peak_workspace_bytes(h)
+        h = self._acquire_handle(required=True)
+        try:
+            self._lib.bge_cpu_model_reset_peak_workspace_bytes(h)
+        finally:
+            self._release_handle()
 
     def encode_single(
         self,
@@ -760,16 +812,19 @@ class BgeCpuEncoder:
         n_threads: int | None = None,
     ) -> np.ndarray:
         """Encode one sequence of token IDs into a `(384,)` L2-normalized FP32 vector."""
-        h = self._require_handle()
-        arr = np.ascontiguousarray(token_ids, dtype=np.int32).reshape(-1)[: self._max_pos]
-        if arr.shape[0] == 0:
-            arr = np.array([101, 102], dtype=np.int32)
-        out = np.empty((BGE_HIDDEN_SIZE,), dtype=np.float32)
-        nt = self._n_threads if n_threads is None else int(n_threads)
-        rc = self._lib.bge_cpu_model_forward_single(h, arr.ctypes.data, int(arr.shape[0]), nt, out.ctypes.data)
-        if rc != 0:
-            raise RuntimeError(f"bge_cpu_model_forward_single failed with code {rc}")
-        return out
+        h = self._acquire_handle(required=True)
+        try:
+            arr = np.ascontiguousarray(token_ids, dtype=np.int32).reshape(-1)[: self._max_pos]
+            if arr.shape[0] == 0:
+                arr = np.array([101, 102], dtype=np.int32)
+            out = np.empty((BGE_HIDDEN_SIZE,), dtype=np.float32)
+            nt = self._n_threads if n_threads is None else int(n_threads)
+            rc = self._lib.bge_cpu_model_forward_single(h, arr.ctypes.data, int(arr.shape[0]), nt, out.ctypes.data)
+            if rc != 0:
+                raise RuntimeError(f"bge_cpu_model_forward_single failed with code {rc}")
+            return out
+        finally:
+            self._release_handle()
 
     def encode_batch(
         self,
@@ -778,40 +833,44 @@ class BgeCpuEncoder:
         n_threads: int | None = None,
     ) -> np.ndarray:
         """Encode variable-length token ID sequences into `[B, 384]` L2-normalized FP32 vectors."""
-        h = self._require_handle()
         n = len(token_lists)
-        if n == 0:
-            return np.empty((0, BGE_HIDDEN_SIZE), dtype=np.float32)
         nt = self._n_threads if n_threads is None else int(n_threads)
         if n == 1:
             return self.encode_single(token_lists[0], n_threads=nt)[None, :]
 
-        norm_seqs: list[np.ndarray] = []
-        lens = np.empty((n,), dtype=np.int32)
-        total_toks = 0
-        for i, seq in enumerate(token_lists):
-            arr = np.asarray(seq, dtype=np.int32).reshape(-1)[: self._max_pos]
-            if arr.shape[0] == 0:
-                arr = np.array([101, 102], dtype=np.int32)
-            norm_seqs.append(arr)
-            sl = int(arr.shape[0])
-            lens[i] = sl
-            total_toks += sl
+        h = self._acquire_handle(required=True)
+        try:
+            if n == 0:
+                return np.empty((0, BGE_HIDDEN_SIZE), dtype=np.float32)
 
-        flat = np.empty((total_toks,), dtype=np.int32)
-        pos = 0
-        for arr in norm_seqs:
-            sl = int(arr.shape[0])
-            flat[pos : pos + sl] = arr
-            pos += sl
+            norm_seqs: list[np.ndarray] = []
+            lens = np.empty((n,), dtype=np.int32)
+            total_toks = 0
+            for i, seq in enumerate(token_lists):
+                arr = np.asarray(seq, dtype=np.int32).reshape(-1)[: self._max_pos]
+                if arr.shape[0] == 0:
+                    arr = np.array([101, 102], dtype=np.int32)
+                norm_seqs.append(arr)
+                sl = int(arr.shape[0])
+                lens[i] = sl
+                total_toks += sl
 
-        out = np.empty((n, BGE_HIDDEN_SIZE), dtype=np.float32)
-        rc = self._lib.bge_cpu_model_forward_batch(
-            h, flat.ctypes.data, lens.ctypes.data, n, nt, out.ctypes.data
-        )
-        if rc != 0:
-            raise RuntimeError(f"bge_cpu_model_forward_batch failed with code {rc}")
-        return out
+            flat = np.empty((total_toks,), dtype=np.int32)
+            pos = 0
+            for arr in norm_seqs:
+                sl = int(arr.shape[0])
+                flat[pos : pos + sl] = arr
+                pos += sl
+
+            out = np.empty((n, BGE_HIDDEN_SIZE), dtype=np.float32)
+            rc = self._lib.bge_cpu_model_forward_batch(
+                h, flat.ctypes.data, lens.ctypes.data, n, nt, out.ctypes.data
+            )
+            if rc != 0:
+                raise RuntimeError(f"bge_cpu_model_forward_batch failed with code {rc}")
+            return out
+        finally:
+            self._release_handle()
 
     def encode_padded_batch(
         self,
@@ -821,42 +880,50 @@ class BgeCpuEncoder:
         n_threads: int | None = None,
     ) -> np.ndarray:
         """Encode rectangular `[B, S]` token IDs with optional `[B, S]` attention mask into `[B, 384]`."""
-        h = self._require_handle()
-        ids_2d = np.ascontiguousarray(token_ids, dtype=np.int32)
-        if ids_2d.ndim != 2:
-            raise ValueError(f"token_ids must be 2D [B, S], got shape {ids_2d.shape}")
-        n, stride_s = int(ids_2d.shape[0]), int(ids_2d.shape[1])
-        if n == 0:
-            return np.empty((0, BGE_HIDDEN_SIZE), dtype=np.float32)
-        if stride_s <= 0:
-            raise ValueError(f"stride_s must be >= 1 when B > 0, got {stride_s}")
+        h = self._acquire_handle(required=True)
+        try:
+            ids_2d = np.ascontiguousarray(token_ids, dtype=np.int32)
+            if ids_2d.ndim != 2:
+                raise ValueError(f"token_ids must be 2D [B, S], got shape {ids_2d.shape}")
+            n, stride_s = int(ids_2d.shape[0]), int(ids_2d.shape[1])
+            if n == 0:
+                return np.empty((0, BGE_HIDDEN_SIZE), dtype=np.float32)
+            if stride_s <= 0:
+                raise ValueError(f"stride_s must be >= 1 when B > 0, got {stride_s}")
 
-        mask_ptr: int = 0
-        mask_2d: np.ndarray | None = None
-        if attention_mask is not None:
-            mask_2d = np.ascontiguousarray(attention_mask, dtype=np.int32)
-            if mask_2d.shape != ids_2d.shape:
-                raise ValueError(f"attention_mask shape {mask_2d.shape} != token_ids shape {ids_2d.shape}")
-            mask_ptr = int(mask_2d.ctypes.data)
+            mask_2d: np.ndarray | None = None
+            if attention_mask is not None:
+                mask_2d = np.ascontiguousarray(attention_mask, dtype=np.int32)
+                if mask_2d.shape != ids_2d.shape:
+                    raise ValueError(f"attention_mask shape {mask_2d.shape} != token_ids shape {ids_2d.shape}")
 
-        out = np.empty((n, BGE_HIDDEN_SIZE), dtype=np.float32)
-        nt = self._n_threads if n_threads is None else int(n_threads)
-        rc = self._lib.bge_cpu_model_forward_padded_batch(
-            h, ids_2d.ctypes.data, mask_ptr, n, stride_s, nt, out.ctypes.data
-        )
-        if rc != 0:
-            raise RuntimeError(f"bge_cpu_model_forward_padded_batch failed with code {rc}")
-        return out
+            out = np.empty((n, BGE_HIDDEN_SIZE), dtype=np.float32)
+            nt = self._n_threads if n_threads is None else int(n_threads)
+            rc = self._lib.bge_cpu_model_forward_padded_batch(
+                h,
+                ids_2d.ctypes.data,
+                mask_2d.ctypes.data if mask_2d is not None else 0,
+                n,
+                stride_s,
+                nt,
+                out.ctypes.data,
+            )
+            if rc != 0:
+                raise RuntimeError(f"bge_cpu_model_forward_padded_batch failed with code {rc}")
+            return out
+        finally:
+            self._release_handle()
 
     def close(self) -> None:
-        with self._close_lock:
-            if self._closed:
-                return
+        h = 0
+        with self._close_cond:
             self._closed = True
+            while self._active_calls > 0:
+                self._close_cond.wait()
             h = self._handle
             self._handle = 0
-            if h:
-                self._lib.bge_cpu_model_destroy(h)
+        if h:
+            self._lib.bge_cpu_model_destroy(h)
 
     def __enter__(self) -> "BgeCpuEncoder":
         return self

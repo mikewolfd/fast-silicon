@@ -66,6 +66,7 @@ int bge_cpu_model_forward_padded_batch(
 int bge_cpu_default_threads(void);
 int bge_cpu_amx_compiled(void);
 const char* bge_cpu_backend_name(void);
+const char* bge_cpu_isa_name(void);
 uint64_t bge_cpu_max_workspace_bytes(void);
 uint64_t bge_cpu_model_workspace_bytes(const void* handle);
 uint64_t bge_cpu_model_active_workspace_bytes(const void* handle);

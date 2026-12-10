@@ -450,11 +450,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from fast_shared.hw_check import warn_if_untested_hardware
-
     parser = build_parser()
     args = parser.parse_args(argv)
-    warn_if_untested_hardware()
+    if getattr(args, "mode", None) != "cpu":
+        from fast_shared.hw_check import warn_if_untested_hardware
+
+        warn_if_untested_hardware()
     return int(args.func(args))
 
 

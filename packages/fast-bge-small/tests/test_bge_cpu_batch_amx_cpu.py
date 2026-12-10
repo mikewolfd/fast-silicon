@@ -473,6 +473,405 @@ print('BGE_CPU_MODE_ZERO_MLX_OK')
         assert ns.mode == "cpu"
 
 
+def test_multichunk_ragged_ffd_batch_over_5000_tokens_cpu(
+    synth_sd: dict[str, np.ndarray],
+    cpu_enc: BgeCpuEncoder,
+) -> None:
+    """Mixed-length ragged FFD batch summing to M > 5000 tokens (multi-chunk) matches solo & FP32 ref on every row."""
+    lengths = [
+        512, 17, 480, 63, 384, 128, 512, 255, 192, 419, 33,
+        512, 97, 300, 512, 64, 211, 444, 15, 360, 277, 100,
+    ]
+    assert sum(lengths) > 5000
+    rng = np.random.default_rng(7711)
+    seqs = [rng.integers(0, 512, size=sl, dtype=np.int32).tolist() for sl in lengths]
+
+    cpu_enc.reset_peak_workspace_bytes()
+    got = cpu_enc.encode_batch(seqs)
+    assert got.shape == (len(seqs), BGE_HIDDEN_SIZE)
+    assert np.all(np.isfinite(got))
+    assert 0 < cpu_enc.peak_workspace_bytes <= BGE_MAX_WORKSPACE_BYTES
+
+    solos = np.stack([cpu_enc.encode_single(s) for s in seqs], axis=0)
+    assert float(np.max(np.abs(got - solos))) <= 1e-6
+    assert _min_cos64(got, solos) >= 0.9999999
+
+    refs = np.stack([reference_forward_bge_fp32(synth_sd, s) for s in seqs], axis=0)
+    assert _min_cos64(got, refs) >= 0.999999
+    assert float(np.max(np.abs(got - refs))) <= 1e-5
+
+
+def test_close_lifecycle_and_concurrent_close_race_cpu(synth_sd: dict[str, np.ndarray]) -> None:
+    """Verify idempotent double close, use-after-close guards, post-close metrics, and concurrent close() race safety."""
+    dylib = _prebuilt_dylib_if_present()
+    rng = np.random.default_rng(8822)
+    q = rng.integers(0, 512, size=32, dtype=np.int32)
+    pad = rng.integers(0, 512, size=(2, 32), dtype=np.int32)
+
+    enc = BgeCpuEncoder.from_state_dict(synth_sd, dylib_path=dylib)
+    _ = enc.encode_single(q)
+    assert enc.workspace_bytes > 0
+    assert enc.peak_workspace_bytes > 0
+
+    # Idempotent double close()
+    enc.close()
+    enc.close()
+
+    # Post-close metrics safely return 0
+    assert enc.workspace_bytes == 0
+    assert enc.active_workspace_bytes == 0
+    assert enc.peak_workspace_bytes == 0
+
+    # All handle-using operations reject use-after-close cleanly
+    with pytest.raises(RuntimeError, match="closed"):
+        enc.encode_single(q)
+    with pytest.raises(RuntimeError, match="closed"):
+        enc.encode_batch([q])
+    with pytest.raises(RuntimeError, match="closed"):
+        enc.encode_batch([])
+    with pytest.raises(RuntimeError, match="closed"):
+        enc.encode_padded_batch(pad)
+    with pytest.raises(RuntimeError, match="closed"):
+        enc.reset_peak_workspace_bytes()
+
+    # Concurrent close() racing against active encode_batch() & workspace metric readers across multiple rounds
+    batch_seqs = [rng.integers(0, 512, size=128, dtype=np.int32) for _ in range(6)]
+    with BgeCpuEncoder.from_state_dict(synth_sd, dylib_path=dylib) as ref_enc:
+        expected = ref_enc.encode_batch(batch_seqs)
+
+    for _round in range(5):
+        race_enc = BgeCpuEncoder.from_state_dict(synth_sd, dylib_path=dylib)
+        in_flight = threading.Event()
+        errors: list[BaseException] = []
+        completed_ok = 0
+        closed_err = 0
+        ctr_lock = threading.Lock()
+
+        def _worker() -> None:
+            nonlocal completed_ok, closed_err
+            try:
+                for it in range(12):
+                    if it == 0:
+                        in_flight.set()
+                    _ = race_enc.workspace_bytes
+                    _ = race_enc.active_workspace_bytes
+                    _ = race_enc.peak_workspace_bytes
+                    got = race_enc.encode_batch(batch_seqs)
+                    if _min_cos64(got, expected) < 0.9999999:
+                        raise AssertionError("Corrupted output during concurrent close()")
+                    with ctr_lock:
+                        completed_ok += 1
+            except RuntimeError as exc:
+                if "closed" not in str(exc).lower():
+                    errors.append(exc)
+                else:
+                    with ctr_lock:
+                        closed_err += 1
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def _closer() -> None:
+            try:
+                in_flight.wait(timeout=5.0)
+                time.sleep(0.002)
+                race_enc.close()
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker) for _ in range(6)]
+        closers = [threading.Thread(target=_closer) for _ in range(2)]
+        for t in threads + closers:
+            t.start()
+        for t in threads + closers:
+            t.join()
+
+        assert not errors, f"Concurrent close() race raised unexpected errors: {errors!r}"
+        assert race_enc.workspace_bytes == 0
+        assert race_enc.active_workspace_bytes == 0
+        assert race_enc.peak_workspace_bytes == 0
+        assert completed_ok + closed_err > 0
+
+
+def test_c_abi_invalid_args_and_concurrent_legacy_init_query_cpu(
+    synth_sd: dict[str, np.ndarray],
+    cpu_enc: BgeCpuEncoder,
+) -> None:
+    """Verify negative/NULL C ABI error handling and concurrent bge_cpu_init vs bge_cpu_query thread safety."""
+    lib = load_bge_cpu_lib(_prebuilt_dylib_if_present())
+    h = cpu_enc._handle
+    assert h
+
+    tok = np.array([101, 5, 6, 102], dtype=np.int32)
+    lens_ok = np.array([4], dtype=np.int32)
+    lens_bad = np.array([0], dtype=np.int32)
+    lens_neg = np.array([-3], dtype=np.int32)
+    out = np.empty((1, BGE_HIDDEN_SIZE), dtype=np.float32)
+
+    # bge_cpu_model_create NULL / invalid dimension checks
+    null_create = lib.bge_cpu_model_create(0, 512, 0, 512, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    assert not null_create
+
+    arrs_a = _extract_bge_arrays_f32(synth_sd)
+    bad_vocab = lib.bge_cpu_model_create(
+        arrs_a["wt0"].ctypes.data, 0, arrs_a["pos"].ctypes.data, 512,
+        arrs_a["emb_ln_w"].ctypes.data, arrs_a["emb_ln_b"].ctypes.data,
+        arrs_a["w_qkv"].ctypes.data, arrs_a["b_qkv"].ctypes.data,
+        arrs_a["w_o"].ctypes.data, arrs_a["b_o"].ctypes.data,
+        arrs_a["ln1_w"].ctypes.data, arrs_a["ln1_b"].ctypes.data,
+        arrs_a["w_up"].ctypes.data, arrs_a["b_up"].ctypes.data,
+        arrs_a["w_dn"].ctypes.data, arrs_a["b_dn"].ctypes.data,
+        arrs_a["ln2_w"].ctypes.data, arrs_a["ln2_b"].ctypes.data,
+    )
+    assert not bad_vocab
+    bad_pos = lib.bge_cpu_model_create(
+        arrs_a["wt0"].ctypes.data, 512, arrs_a["pos"].ctypes.data, -1,
+        arrs_a["emb_ln_w"].ctypes.data, arrs_a["emb_ln_b"].ctypes.data,
+        arrs_a["w_qkv"].ctypes.data, arrs_a["b_qkv"].ctypes.data,
+        arrs_a["w_o"].ctypes.data, arrs_a["b_o"].ctypes.data,
+        arrs_a["ln1_w"].ctypes.data, arrs_a["ln1_b"].ctypes.data,
+        arrs_a["w_up"].ctypes.data, arrs_a["b_up"].ctypes.data,
+        arrs_a["w_dn"].ctypes.data, arrs_a["b_dn"].ctypes.data,
+        arrs_a["ln2_w"].ctypes.data, arrs_a["ln2_b"].ctypes.data,
+    )
+    assert not bad_pos
+
+    # bge_cpu_model_forward_single error codes
+    assert lib.bge_cpu_model_forward_single(0, tok.ctypes.data, 4, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_single(h, 0, 4, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_single(h, tok.ctypes.data, 4, 1, 0) == -1
+    assert lib.bge_cpu_model_forward_single(h, tok.ctypes.data, 0, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_single(h, tok.ctypes.data, -5, 1, out.ctypes.data) == -1
+
+    # bge_cpu_model_forward_batch error codes
+    assert lib.bge_cpu_model_forward_batch(0, tok.ctypes.data, lens_ok.ctypes.data, 1, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_batch(h, tok.ctypes.data, lens_ok.ctypes.data, -1, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_batch(h, 0, lens_ok.ctypes.data, 1, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_batch(h, tok.ctypes.data, 0, 1, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_batch(h, tok.ctypes.data, lens_ok.ctypes.data, 1, 1, 0) == -1
+    assert lib.bge_cpu_model_forward_batch(h, tok.ctypes.data, lens_bad.ctypes.data, 1, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_batch(h, tok.ctypes.data, lens_neg.ctypes.data, 1, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_batch(h, 0, 0, 0, 1, 0) == 0
+
+    # bge_cpu_model_forward_padded_batch error codes
+    assert lib.bge_cpu_model_forward_padded_batch(0, tok.ctypes.data, 0, 1, 4, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_padded_batch(h, tok.ctypes.data, 0, -1, 4, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_padded_batch(h, tok.ctypes.data, 0, 1, 0, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_padded_batch(h, tok.ctypes.data, 0, 1, -4, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_padded_batch(h, 0, 0, 1, 4, 1, out.ctypes.data) == -1
+    assert lib.bge_cpu_model_forward_padded_batch(h, tok.ctypes.data, 0, 1, 4, 1, 0) == -1
+    assert lib.bge_cpu_model_forward_padded_batch(h, 0, 0, 0, 4, 1, 0) == 0
+
+    # NULL workspace metrics / destroy no-ops
+    assert int(lib.bge_cpu_model_workspace_bytes(0)) == 0
+    assert int(lib.bge_cpu_model_active_workspace_bytes(0)) == 0
+    assert int(lib.bge_cpu_model_peak_workspace_bytes(0)) == 0
+    lib.bge_cpu_model_reset_peak_workspace_bytes(0)
+    lib.bge_cpu_model_destroy(0)
+
+    # bge_cpu_query invalid args
+    assert lib.bge_cpu_query(0, 4, out.ctypes.data, 1) < 0.0
+    assert lib.bge_cpu_query(tok.ctypes.data, 0, out.ctypes.data, 1) < 0.0
+    assert lib.bge_cpu_query(tok.ctypes.data, -2, out.ctypes.data, 1) < 0.0
+    assert lib.bge_cpu_query(tok.ctypes.data, 4, 0, 1) < 0.0
+    assert lib.bge_cpu_query(tok.ctypes.data, 4, out.ctypes.data, 0) < 0.0
+
+    # Concurrent bge_cpu_init (re-initializing between two models) vs bge_cpu_query readers
+    sd_b = make_synthetic_bge_state_dict(vocab_size=512, max_pos=512, seed=909)
+    arrs_b = _extract_bge_arrays_f32(sd_b)
+    q_ids = np.ascontiguousarray(np.arange(10, 42, dtype=np.int32))
+    ref_a = reference_forward_bge_fp32(synth_sd, q_ids)
+    ref_b = reference_forward_bge_fp32(sd_b, q_ids)
+    assert _min_cos64(ref_a, ref_b) < 0.99
+
+    def _init_legacy(arrs: dict[str, np.ndarray]) -> None:
+        lib.bge_cpu_init(
+            arrs["wt0"].ctypes.data, int(arrs["wt0"].shape[0]),
+            arrs["pos"].ctypes.data, int(arrs["pos"].shape[0]),
+            arrs["emb_ln_w"].ctypes.data, arrs["emb_ln_b"].ctypes.data,
+            arrs["w_qkv"].ctypes.data, arrs["b_qkv"].ctypes.data,
+            arrs["w_o"].ctypes.data, arrs["b_o"].ctypes.data,
+            arrs["ln1_w"].ctypes.data, arrs["ln1_b"].ctypes.data,
+            arrs["w_up"].ctypes.data, arrs["b_up"].ctypes.data,
+            arrs["w_dn"].ctypes.data, arrs["b_dn"].ctypes.data,
+            arrs["ln2_w"].ctypes.data, arrs["ln2_b"].ctypes.data,
+        )
+
+    _init_legacy(arrs_a)
+    stop_writers = threading.Event()
+    race_errors: list[BaseException] = []
+
+    def _writer(wid: int) -> None:
+        try:
+            step = 0
+            while not stop_writers.is_set() and step < 12:
+                _init_legacy(arrs_a if (step + wid) % 2 == 0 else arrs_b)
+                step += 1
+        except BaseException as exc:  # pragma: no cover
+            race_errors.append(exc)
+
+    def _reader() -> None:
+        try:
+            buf = np.empty((BGE_HIDDEN_SIZE,), dtype=np.float32)
+            for _ in range(12):
+                dt = lib.bge_cpu_query(q_ids.ctypes.data, int(q_ids.shape[0]), buf.ctypes.data, 1)
+                if dt < 0.0:
+                    raise AssertionError(f"bge_cpu_query failed with {dt}")
+                cos_a = _min_cos64(buf, ref_a)
+                cos_b = _min_cos64(buf, ref_b)
+                if max(cos_a, cos_b) < 0.999999:
+                    raise AssertionError(f"Torn legacy output: cos_a={cos_a}, cos_b={cos_b}")
+        except BaseException as exc:  # pragma: no cover
+            race_errors.append(exc)
+
+    writers = [threading.Thread(target=_writer, args=(w,)) for w in range(2)]
+    readers = [threading.Thread(target=_reader) for _ in range(6)]
+    for t in writers + readers:
+        t.start()
+    for t in readers:
+        t.join()
+    stop_writers.set()
+    for t in writers:
+        t.join()
+    assert not race_errors, f"Concurrent bge_cpu_init/bge_cpu_query errors: {race_errors!r}"
+
+
+def test_cli_mode_cpu_subprocess_zero_mlx_and_encode_query_routing_cpu(tmp_path: Path) -> None:
+    """Verify cli.main(['embed', '--mode', 'cpu', ...]) loads zero MLX/hw_check, and encode_query routing/validation."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from tokenizers.processors import TemplateProcessing
+
+    from fast_bge_small import FastBgeSmall
+
+    home = tmp_path / "bge_cli_cpu_home"
+    (home / "artifacts" / "weights").mkdir(parents=True)
+    (home / "artifacts" / "tokenizer").mkdir(parents=True)
+
+    sd = make_synthetic_bge_state_dict(vocab_size=256, max_pos=512, seed=123, dtype=np.float16)
+    np.savez(home / "artifacts" / "weights" / "bge_small_f16.npz", **sd)
+
+    vocab = {"[PAD]": 0, "[UNK]": 100, "[CLS]": 101, "[SEP]": 102, "apple": 110, "silicon": 111, "cpu": 112}
+    raw_tok = Tokenizer(WordLevel(vocab=vocab, unk_token="[UNK]"))
+    raw_tok.pre_tokenizer = WhitespaceSplit()
+    raw_tok.post_processor = TemplateProcessing(
+        single="[CLS] $A [SEP]",
+        special_tokens=[("[CLS]", 101), ("[SEP]", 102)],
+    )
+    raw_tok.save(str(home / "artifacts" / "tokenizer" / "tokenizer.json"))
+
+    prebuilt = _prebuilt_dylib_if_present()
+    if prebuilt is not None:
+        (home / "build").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(prebuilt, home / "build" / prebuilt.name)
+
+    # 1. Subprocess CLI test: `cli.main(['--home', ..., 'embed', '--mode', 'cpu', '--no-warmup', '--json', ...])`
+    cli_code = f"""
+import io, json, sys
+from contextlib import redirect_stdout
+import fast_shared.hw_check as hw_check
+from fast_bge_small import cli
+
+def _fail_hw_warn(*args, **kwargs):
+    raise AssertionError('warn_if_untested_hardware must not be called for --mode cpu')
+
+hw_check.warn_if_untested_hardware = _fail_hw_warn
+
+buf = io.StringIO()
+with redirect_stdout(buf):
+    rc = cli.main(['--home', {str(home)!r}, 'embed', '--mode', 'cpu', '--no-warmup', '--json', 'apple silicon cpu'])
+assert rc == 0, f'cli.main returned {{rc}}'
+bad_mlx = [k for k in sys.modules if k == 'mlx' or k.startswith('mlx.') or k == 'fast_bge_small.gpu']
+assert not bad_mlx, f'MLX/GPU modules loaded during CLI --mode cpu: {{bad_mlx}}'
+payload = json.loads(buf.getvalue())
+assert payload['count'] == 1 and payload['dim'] == 384 and payload['mode'] == 'cpu'
+assert len(payload['embeddings']) == 1 and len(payload['embeddings'][0]) == 384
+print('CLI_MODE_CPU_ZERO_MLX_OK')
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = f"{PKG_ROOT / 'src'}:{PKG_ROOT.parent / 'fast-shared' / 'src'}"
+    proc = subprocess.run([sys.executable, "-c", cli_code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"CLI --mode cpu subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "CLI_MODE_CPU_ZERO_MLX_OK" in proc.stdout
+
+    # 2. Pure-CPU FastBgeSmall.encode_query(..., mode=...) validation & routing (with mocked GPU & ANE stubs)
+    with FastBgeSmall(home=home, default_mode="cpu", warmup=False, auto_prebuilt=False) as eng:
+        assert eng.cpu_sme_available is True
+
+        gpu_calls: list[list[int]] = []
+        gpu_corpus_calls: list[int] = []
+        ane_calls: list[tuple[int, int]] = []
+        gpu_vec = np.full((384,), 0.25, dtype=np.float32)
+        ane_vec = np.full((384,), -0.25, dtype=np.float32)
+
+        class _StubGPU:
+            def encode_single(self, arr: np.ndarray) -> np.ndarray:
+                gpu_calls.append(arr.tolist())
+                return gpu_vec.copy()
+
+            def encode_corpus(self, norm_toks: list[list[int]], max_tokens: int = 8192) -> np.ndarray:
+                gpu_corpus_calls.append(len(norm_toks))
+                return np.tile(gpu_vec[None, :], (len(norm_toks), 1))
+
+        class _StubANE:
+            def bge_ane_query(self, handle: int, tok_ptr: int, sl: int, out_ptr: int, iters: int) -> float:
+                ane_calls.append((handle, sl))
+                ctypes.memmove(out_ptr, ane_vec.ctypes.data, 384 * 4)
+                return 0.001
+
+        eng.gpu = _StubGPU()
+
+        # Invalid mode raises ValueError
+        with pytest.raises(ValueError, match="Unknown mode"):
+            eng.encode_query([101, 110, 102], mode="invalid_mode")
+
+        # mode="ane" when ANE is unavailable raises RuntimeError via _ensure_ane_ready()
+        with pytest.raises(RuntimeError, match="ANE requested"):
+            eng.encode_query([101, 110, 102], mode="ane")
+
+        # mode="cpu" routes to cpu_encoder (does not touch GPU or ANE)
+        v_cpu = eng.encode_query([101, 110, 102], mode="cpu")
+        assert v_cpu.shape == (384,) and not gpu_calls and not ane_calls
+
+        # Enable stub ANE and verify mode="gpu" forces GPU even when prefer_ane=True & ane_available=True
+        eng.ane = _StubANE()  # type: ignore[assignment]
+        eng.ane_available = True
+        eng.buckets = {24: 7}
+        eng.query_buckets = {24: 7}
+        eng._bind_ane_tables = lambda: None  # type: ignore[method-assign]
+
+        v_gpu = eng.encode_query([101, 110, 102], prefer_ane=True, mode="gpu")
+        assert np.allclose(v_gpu, gpu_vec)
+        assert len(gpu_calls) == 1 and len(ane_calls) == 0
+
+        # mode="ane" routes to ANE when available & matching bucket exists
+        v_ane = eng.encode_query([101, 110, 102], prefer_ane=False, mode="ane")
+        assert np.allclose(v_ane, ane_vec)
+        assert ane_calls == [(7, 3)]
+
+        # mode="ane" with no matching bucket raises RuntimeError rather than silently falling back to GPU
+        with pytest.raises(RuntimeError, match="No ANE query bucket"):
+            eng.encode_query([101] + [110] * 40 + [102], mode="ane")
+
+        # encode_texts(..., mode="gpu") on a default_mode="cpu" engine must route to GPU (not CPU)
+        v_txt_gpu = eng.encode_texts("apple silicon", mode="gpu")
+        assert np.allclose(v_txt_gpu, gpu_vec)
+        assert len(gpu_calls) == 2
+
+        # last_stats schema stays consistent (includes cpu_docs/cpu_toks) across gpu mode too
+        _ = eng.encode_corpus([[101, 110, 102], [101, 111, 102]], mode="gpu")
+        assert gpu_corpus_calls == [2]
+        assert eng.last_stats is not None
+        assert set(eng.last_stats.keys()) == {"gpu_docs", "ane_docs", "cpu_docs", "gpu_toks", "ane_toks", "cpu_toks"}
+        assert eng.last_stats["gpu_docs"] == 2 and eng.last_stats["cpu_docs"] == 0 and eng.last_stats["cpu_toks"] == 0
+
+        # Clear stub ANE before context exit so close() cleanly shuts down only real resources
+        eng.ane = None
+        eng.ane_available = False
+
+    assert eng.cpu_sme_available is False
+
+
 # ---------------------------------------------------------------------------
 # 4. Portable non-Apple `-DBGE_DISABLE_ACCELERATE=1` compile (-Werror) & parity
 # ---------------------------------------------------------------------------
@@ -588,17 +987,18 @@ def test_batched_amx_speedup_over_serial_b1_cpu(cpu_enc: BgeCpuEncoder) -> None:
             cpu_enc.encode_batch(seqs)
             return time.perf_counter() - t0
 
-        for _ in range(2):
+        # 3 paired interleaved A/B/B/A rounds (6 samples each); use best-of-6 to filter transient OS preemption
+        for _ in range(3):
             t_serial.append(_time_serial())
             t_batch.append(_time_batch())
             t_batch.append(_time_batch())
             t_serial.append(_time_serial())
 
-        med_s = float(np.median(t_serial))
-        med_b = float(np.median(t_batch))
-        speedup = med_s / max(med_b, 1e-9)
+        best_s = min(t_serial)
+        best_b = min(t_batch)
+        speedup = best_s / max(best_b, 1e-9)
         assert cpu_enc.peak_workspace_bytes <= BGE_MAX_WORKSPACE_BYTES
         assert speedup >= 2.0, (
             f"Batched B={B} S={S} speedup {speedup:.2f}x < 2.0x "
-            f"(serial={med_s * 1e3:.2f}ms, batch={med_b * 1e3:.2f}ms)"
+            f"(best_serial={best_s * 1e3:.2f}ms, best_batch={best_b * 1e3:.2f}ms)"
         )

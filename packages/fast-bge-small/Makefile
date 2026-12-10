@@ -14,7 +14,13 @@ CPU_FW   := -framework Accelerate
 CLI_FW   := $(ANE_FW) -lz
 CPU_LIB  := build/libbge_cpu_query.dylib
 else
+UNAME_M  := $(shell uname -m)
+ifeq ($(filter x86_64 amd64,$(UNAME_M)),$(UNAME_M))
+HAS_AVX2_FMA := $(shell if [ -r /proc/cpuinfo ] && grep -m1 '^flags' /proc/cpuinfo | grep -qw avx2 && grep -m1 '^flags' /proc/cpuinfo | grep -qw fma; then echo 1; else echo 0; fi)
+ARCH_FLAGS ?= $(if $(filter 1,$(HAS_AVX2_FMA)),-mavx2 -mfma,)
+else
 ARCH_FLAGS ?=
+endif
 CXXFLAGS := -std=c++17 -O3 $(ARCH_FLAGS) -Wall -Wextra -Wno-unused-function -pthread -I./native $(if $(SHARED_INC),-I$(SHARED_INC))
 CPU_FW   ?= -pthread
 CPU_LIB  := build/libbge_cpu_query.so

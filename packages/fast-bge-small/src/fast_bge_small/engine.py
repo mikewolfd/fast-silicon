@@ -272,7 +272,7 @@ class FastBgeSmall:
         self._query_lock = threading.Lock()
         self._corpus_lock = threading.Lock()
         self.last_stats: dict[str, int] | None = None
-        self.cpu_sme_available = bool(self.paths.cpu_dylib.exists() or self._cpu_encoder is not None)
+        self.cpu_sme_available = self.cpu_available
 
         norm_default = "hetero" if default_mode == "hetero2" else default_mode
         if norm_default not in ("hetero", "gpu", "ane", "cpu"):
@@ -410,9 +410,17 @@ class FastBgeSmall:
             self.ane = None
         self.ane_available = False
 
-        cpu_enc = getattr(self, "_cpu_encoder", None)
-        if cpu_enc is not None:
+        cpu_lock = getattr(self, "_cpu_init_lock", None)
+        if cpu_lock is not None:
+            with cpu_lock:
+                cpu_enc = getattr(self, "_cpu_encoder", None)
+                self._cpu_encoder = None
+                self.cpu_sme_available = False
+        else:
+            cpu_enc = getattr(self, "_cpu_encoder", None)
             self._cpu_encoder = None
+            self.cpu_sme_available = False
+        if cpu_enc is not None:
             close_cpu = getattr(cpu_enc, "close", None)
             if callable(close_cpu):
                 close_cpu()
@@ -613,14 +621,28 @@ class FastBgeSmall:
         mode: str | None = None,
     ) -> np.ndarray:
         """Low-latency single-query encoder returning a `(384,)` L2-normalized float32 vector."""
+        norm_mode: str | None = None
+        if mode is not None:
+            norm_mode = "hetero" if mode == "hetero2" else mode
+            if norm_mode not in ("hetero", "gpu", "ane", "cpu"):
+                raise ValueError(
+                    f"Unknown mode {mode!r}; expected 'hetero', 'hetero2', 'gpu', 'ane', or 'cpu'"
+                )
         arr = np.ascontiguousarray(token_ids[:512], dtype=np.int32)
         if arr.shape[0] == 0:
             arr = np.array([101, 102], dtype=np.int32)
-        if mode == "cpu" or (mode is None and self.default_mode == "cpu"):
+        if norm_mode == "cpu" or (norm_mode is None and self.default_mode == "cpu"):
             return self.cpu_encoder.encode_single(arr)
+        if norm_mode == "ane":
+            self._ensure_ane_ready()
+            use_ane = True
+        elif norm_mode == "gpu":
+            use_ane = False
+        else:
+            use_ane = bool(prefer_ane)
         sl = int(arr.shape[0])
         with self._query_lock:
-            if prefer_ane and self.ane_available and self.ane is not None:
+            if use_ane and self.ane_available and self.ane is not None:
                 self._bind_ane_tables()
                 q_map = getattr(self, "query_buckets", None) or self.buckets
                 for cap in _QUERY_CAPS:
@@ -630,6 +652,8 @@ class FastBgeSmall:
                             detail = _ane_err_detail(self.ane)
                             raise RuntimeError(f"bge_ane_query(cap={cap}) failed with {rc}: {detail}")
                         return self._q_buf.copy()
+                if norm_mode == "ane":
+                    raise RuntimeError(f"No ANE query bucket available for seq_len={sl}")
             return self.gpu.encode_single(arr)
 
     def _ensure_ane_ready(self) -> None:
@@ -673,9 +697,14 @@ class FastBgeSmall:
 
         prefer_ane = eff_mode != "gpu"
 
+        def _call_encode_query(ids: Sequence[int]) -> np.ndarray:
+            if self.default_mode == "cpu":
+                return self.encode_query(ids, prefer_ane=prefer_ane, mode=eff_mode)
+            return self.encode_query(ids, prefer_ane=prefer_ane)
+
         if isinstance(texts, str):
             ids = self.tokenizer.encode(texts, add_query_prefix=add_query_prefix, max_length=512)
-            return self.encode_query(ids, prefer_ane=prefer_ane)
+            return _call_encode_query(ids)
 
         items = list(texts)
         if not items:
@@ -684,10 +713,10 @@ class FastBgeSmall:
         if is_query or len(items) == 1:
             tok_lists = self.tokenizer.encode_batch(items, add_query_prefix=add_query_prefix, max_length=512)
             if len(tok_lists) == 1:
-                return self.encode_query(tok_lists[0], prefer_ane=prefer_ane)[None, :]
+                return _call_encode_query(tok_lists[0])[None, :]
             if len(tok_lists) >= _BGE_QUERY_BATCH_MIN_SIZE or eff_mode == "gpu" or not self.ane_available:
                 return self.encode_corpus(tok_lists, mode=eff_mode)
-            return np.stack([self.encode_query(ids, prefer_ane=prefer_ane) for ids in tok_lists], axis=0)
+            return np.stack([_call_encode_query(ids) for ids in tok_lists], axis=0)
 
         tok_lists = self.tokenizer.encode_batch(items, add_query_prefix=add_query_prefix, max_length=512)
         return self.encode_corpus(tok_lists, mode=eff_mode)
@@ -777,7 +806,14 @@ class FastBgeSmall:
         with self._corpus_lock:
             if eff_mode == "gpu":
                 tot_toks = sum(len(t) for t in norm_toks)
-                self.last_stats = {"gpu_docs": n, "ane_docs": 0, "gpu_toks": tot_toks, "ane_toks": 0}
+                self.last_stats = {
+                    "gpu_docs": n,
+                    "ane_docs": 0,
+                    "cpu_docs": 0,
+                    "gpu_toks": tot_toks,
+                    "ane_toks": 0,
+                    "cpu_toks": 0,
+                }
                 res = self.gpu.encode_corpus(norm_toks, max_tokens=gpu_max_tokens)
                 _maybe_clear_mlx_arena(256)
                 return res
@@ -786,7 +822,14 @@ class FastBgeSmall:
             if eff_mode == "ane":
                 self._run_ane_subdocs(norm_toks, list(range(n)), out)
                 tot_toks = sum(len(t) for t in norm_toks)
-                self.last_stats = {"gpu_docs": 0, "ane_docs": n, "gpu_toks": 0, "ane_toks": tot_toks}
+                self.last_stats = {
+                    "gpu_docs": 0,
+                    "ane_docs": n,
+                    "cpu_docs": 0,
+                    "gpu_toks": 0,
+                    "ane_toks": tot_toks,
+                    "cpu_toks": 0,
+                }
                 return out
 
             if eff_mode != "hetero":
@@ -896,8 +939,10 @@ class FastBgeSmall:
             self.last_stats = {
                 "gpu_docs": state["gpu_docs"],
                 "ane_docs": state["ane_docs"],
+                "cpu_docs": 0,
                 "gpu_toks": state["gpu_toks"],
                 "ane_toks": state["ane_toks"],
+                "cpu_toks": 0,
             }
             return out
 

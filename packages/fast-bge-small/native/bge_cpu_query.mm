@@ -52,6 +52,7 @@
 
 #if !BGE_USE_ACCELERATE && defined(BGE_USE_OPENBLAS) && BGE_USE_OPENBLAS
 #include <cblas.h>
+extern "C" void openblas_set_num_threads(int num_threads);
 #define BGE_HAS_OPENBLAS 1
 #else
 #define BGE_HAS_OPENBLAS 0
@@ -487,7 +488,7 @@ struct AlignedBuf {
 // ---------------------------------------------------------------------------
 // FP32 GEMM: Apple Accelerate AMX > OpenBLAS > Portable tiled SIMD C++17
 // ---------------------------------------------------------------------------
-#if !BGE_USE_ACCELERATE && !BGE_HAS_OPENBLAS
+#if !BGE_USE_ACCELERATE
 
 static inline float dot_f32_portable(const float* a, const float* b, int K) {
 #if BGE_ARCH_ARM64
@@ -688,6 +689,7 @@ static inline void gemm_nn_range(
     }
 }
 
+#if !BGE_HAS_OPENBLAS
 struct PortableGemmCtx {
     int M, N, K;
     float alpha, beta;
@@ -714,6 +716,12 @@ static void portable_gemm_worker(void* raw, int tid) {
         gemm_nn_range(m0, m1, c->N, c->K, c->alpha, c->A, c->lda, c->B, c->ldb, c->beta, c->C, c->ldc);
     }
 }
+#endif // !BGE_HAS_OPENBLAS
+#endif // !BGE_USE_ACCELERATE
+
+#if BGE_HAS_OPENBLAS
+static std::mutex g_openblas_mu;
+static int g_openblas_last_threads = -1;
 #endif
 
 static inline void bge_sgemm_nt(
@@ -723,13 +731,31 @@ static inline void bge_sgemm_nt(
     float beta, float* C, int ldc
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-#if BGE_USE_ACCELERATE || BGE_HAS_OPENBLAS
+#if BGE_USE_ACCELERATE
     (void)parallel;
     (void)eff_threads;
     cblas_sgemm(
         CblasRowMajor, CblasNoTrans, CblasTrans,
         M, N, K, alpha, A, lda, B, ldb, beta, C, ldc
     );
+#elif BGE_HAS_OPENBLAS
+    // Never call OpenBLAS inside BgePersistentPool workers (prevents nested pool
+    // oversubscription and OpenBLAS internal buffer exhaustion); route inner/SDPA
+    // tiles directly to local single-threaded SIMD gemm_nt_range.
+    if (!parallel || g_bge_in_parallel) {
+        gemm_nt_range(0, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+    } else {
+        const int target_t = (eff_threads > 0) ? eff_threads : 1;
+        std::lock_guard<std::mutex> lk(g_openblas_mu);
+        if (g_openblas_last_threads != target_t) {
+            openblas_set_num_threads(target_t);
+            g_openblas_last_threads = target_t;
+        }
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasTrans,
+            M, N, K, alpha, A, lda, B, ldb, beta, C, ldc
+        );
+    }
 #else
     if (parallel && !g_bge_in_parallel && eff_threads > 1 && M >= 4 &&
         static_cast<uint64_t>(M) * static_cast<uint64_t>(N) >= 16384ULL) {
@@ -749,13 +775,28 @@ static inline void bge_sgemm_nn(
     float beta, float* C, int ldc
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-#if BGE_USE_ACCELERATE || BGE_HAS_OPENBLAS
+#if BGE_USE_ACCELERATE
     (void)parallel;
     (void)eff_threads;
     cblas_sgemm(
         CblasRowMajor, CblasNoTrans, CblasNoTrans,
         M, N, K, alpha, A, lda, B, ldb, beta, C, ldc
     );
+#elif BGE_HAS_OPENBLAS
+    if (!parallel || g_bge_in_parallel) {
+        gemm_nn_range(0, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+    } else {
+        const int target_t = (eff_threads > 0) ? eff_threads : 1;
+        std::lock_guard<std::mutex> lk(g_openblas_mu);
+        if (g_openblas_last_threads != target_t) {
+            openblas_set_num_threads(target_t);
+            g_openblas_last_threads = target_t;
+        }
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasNoTrans,
+            M, N, K, alpha, A, lda, B, ldb, beta, C, ldc
+        );
+    }
 #else
     if (parallel && !g_bge_in_parallel && eff_threads > 1 && M >= 4 &&
         static_cast<uint64_t>(M) * static_cast<uint64_t>(N) >= 16384ULL) {
@@ -772,7 +813,7 @@ static inline void bge_sgemm_nn(
 // High-accuracy vectorized math (degree-6 fast_expf ~1 ULP + A&S 7.1.26 erf)
 // ---------------------------------------------------------------------------
 static inline float fast_expf_scalar(float x) {
-    if (x < -87.0f) return 0.0f;
+    if (!(x >= -87.0f)) return (x < -87.0f) ? 0.0f : x;
     if (x > 88.0f) x = 88.0f;
     constexpr float inv_ln2 = 1.4426950408889634f;
     constexpr float ln2_hi = 0.693145751953125f;
@@ -811,7 +852,7 @@ static inline float32x4_t neon_fast_expf(float32x4_t x) {
     return vbslq_f32(underflow, vdupq_n_f32(0.0f), res);
 }
 
-static inline void neon_scale_row_32(const float* __restrict__ src, float s, float* __restrict__ dst) {
+static inline void neon_scale_row_32(const float* src, float s, float* dst) {
     const float32x4_t vs = vdupq_n_f32(s);
     vst1q_f32(dst + 0, vmulq_f32(vld1q_f32(src + 0), vs));
     vst1q_f32(dst + 4, vmulq_f32(vld1q_f32(src + 4), vs));
@@ -824,7 +865,7 @@ static inline void neon_scale_row_32(const float* __restrict__ src, float s, flo
 }
 #endif
 
-static inline void scale_row_32(const float* __restrict__ src, float s, float* __restrict__ dst) {
+static inline void scale_row_32(const float* src, float s, float* dst) {
 #if BGE_ARCH_ARM64
     neon_scale_row_32(src, s, dst);
 #else
@@ -832,16 +873,20 @@ static inline void scale_row_32(const float* __restrict__ src, float s, float* _
 #endif
 }
 
+static inline void scale_row_32_inplace(float* row, float s) {
+    scale_row_32(row, s, row);
+}
+
 // ---------------------------------------------------------------------------
 // LayerNorm (+ optional residual + optional bias) for D=384
 // ---------------------------------------------------------------------------
 static inline void layernorm_res_bias_rows(
-    const float* __restrict__ x,
+    const float* x,
     const float* __restrict__ bias,
-    const float* __restrict__ res,
+    const float* res,
     const float* __restrict__ w,
     const float* __restrict__ b,
-    float* __restrict__ y,
+    float* y,
     int rows
 ) {
     for (int s = 0; s < rows; ++s) {
@@ -1285,7 +1330,7 @@ static inline void sdpa_online_softmax_rows(
         if (had_prior) {
             if (alpha != 1.0f) {
                 float* orow = O_tile + static_cast<size_t>(r) * kHeadDim;
-                scale_row_32(orow, alpha, orow);
+                scale_row_32_inplace(orow, alpha);
             }
             l_row[r] = l_row[r] * alpha + sp;
         } else {
@@ -2467,31 +2512,38 @@ BGE_PUBLIC void bge_cpu_init(
     const float* w_dn_all, const float* b_dn_all,
     const float* ln2_w_all, const float* ln2_b_all
 ) {
-    auto m = build_model(
-        wt0, vocab_size, pos, max_pos, emb_ln_w, emb_ln_b,
-        w_qkv_all, b_qkv_all, w_o_all, b_o_all, ln1_w_all, ln1_b_all,
-        w_up_all, b_up_all, w_dn_all, b_dn_all, ln2_w_all, ln2_b_all
-    );
-    std::lock_guard<std::mutex> lk(g_legacy_mu);
-    g_legacy_model = std::move(m);
+    try {
+        auto m = build_model(
+            wt0, vocab_size, pos, max_pos, emb_ln_w, emb_ln_b,
+            w_qkv_all, b_qkv_all, w_o_all, b_o_all, ln1_w_all, ln1_b_all,
+            w_up_all, b_up_all, w_dn_all, b_dn_all, ln2_w_all, ln2_b_all
+        );
+        std::lock_guard<std::mutex> lk(g_legacy_mu);
+        g_legacy_model = std::move(m);
+    } catch (...) {
+    }
 }
 
 BGE_PUBLIC double bge_cpu_query(const int32_t* tok_ids, int S, float* out_vec384, int iters) {
-    std::shared_ptr<BgeModel> m;
-    {
-        std::lock_guard<std::mutex> lk(g_legacy_mu);
-        m = g_legacy_model;
+    try {
+        std::shared_ptr<BgeModel> m;
+        {
+            std::lock_guard<std::mutex> lk(g_legacy_mu);
+            m = g_legacy_model;
+        }
+        if (!m || !tok_ids || !out_vec384 || S <= 0 || iters <= 0) return -1.0;
+        const int sl = std::clamp(S, 1, m->max_pos);
+        std::vector<SeqDesc> seqs(1);
+        seqs[0] = SeqDesc{0, 0, sl, 0u};
+        const double t0 = now_sec();
+        for (int it = 0; it < iters; ++it) {
+            const int rc = forward_descs_batch(m.get(), tok_ids, nullptr, seqs, 0, out_vec384);
+            if (rc != 0) return -1.0;
+        }
+        return now_sec() - t0;
+    } catch (...) {
+        return -1.0;
     }
-    if (!m || !tok_ids || !out_vec384 || S <= 0 || iters <= 0) return -1.0;
-    const int sl = std::clamp(S, 1, m->max_pos);
-    std::vector<SeqDesc> seqs(1);
-    seqs[0] = SeqDesc{0, 0, sl, 0u};
-    const double t0 = now_sec();
-    for (int it = 0; it < iters; ++it) {
-        const int rc = forward_descs_batch(m.get(), tok_ids, nullptr, seqs, 0, out_vec384);
-        if (rc != 0) return -1.0;
-    }
-    return now_sec() - t0;
 }
 
 BGE_PUBLIC void* bge_cpu_model_create(
@@ -2505,18 +2557,25 @@ BGE_PUBLIC void* bge_cpu_model_create(
     const float* w_dn_all, const float* b_dn_all,
     const float* ln2_w_all, const float* ln2_b_all
 ) {
-    auto sp = build_model(
-        wt0, vocab_size, pos, max_pos, emb_ln_w, emb_ln_b,
-        w_qkv_all, b_qkv_all, w_o_all, b_o_all, ln1_w_all, ln1_b_all,
-        w_up_all, b_up_all, w_dn_all, b_dn_all, ln2_w_all, ln2_b_all
-    );
-    if (!sp) return nullptr;
-    return new std::shared_ptr<BgeModel>(std::move(sp));
+    try {
+        auto sp = build_model(
+            wt0, vocab_size, pos, max_pos, emb_ln_w, emb_ln_b,
+            w_qkv_all, b_qkv_all, w_o_all, b_o_all, ln1_w_all, ln1_b_all,
+            w_up_all, b_up_all, w_dn_all, b_dn_all, ln2_w_all, ln2_b_all
+        );
+        if (!sp) return nullptr;
+        return new std::shared_ptr<BgeModel>(std::move(sp));
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 BGE_PUBLIC void bge_cpu_model_destroy(void* handle) {
-    if (!handle) return;
-    delete static_cast<std::shared_ptr<BgeModel>*>(handle);
+    try {
+        if (!handle) return;
+        delete static_cast<std::shared_ptr<BgeModel>*>(handle);
+    } catch (...) {
+    }
 }
 
 BGE_PUBLIC int bge_cpu_model_forward_single(
@@ -2526,14 +2585,18 @@ BGE_PUBLIC int bge_cpu_model_forward_single(
     int n_threads,
     float* out_vec384
 ) {
-    if (!handle || !tok_ids || !out_vec384 || seq_len <= 0) return -1;
-    auto* sp = static_cast<std::shared_ptr<BgeModel>*>(handle);
-    BgeModel* m = sp->get();
-    if (!m) return -1;
-    const int sl = std::clamp(seq_len, 1, m->max_pos);
-    std::vector<SeqDesc> seqs(1);
-    seqs[0] = SeqDesc{0, 0, sl, 0u};
-    return forward_descs_batch(m, tok_ids, nullptr, seqs, n_threads, out_vec384);
+    try {
+        if (!handle || !tok_ids || !out_vec384 || seq_len <= 0) return -1;
+        auto* sp = static_cast<std::shared_ptr<BgeModel>*>(handle);
+        BgeModel* m = sp->get();
+        if (!m) return -1;
+        const int sl = std::clamp(seq_len, 1, m->max_pos);
+        std::vector<SeqDesc> seqs(1);
+        seqs[0] = SeqDesc{0, 0, sl, 0u};
+        return forward_descs_batch(m, tok_ids, nullptr, seqs, n_threads, out_vec384);
+    } catch (...) {
+        return -1;
+    }
 }
 
 BGE_PUBLIC int bge_cpu_model_forward_batch(
@@ -2544,24 +2607,28 @@ BGE_PUBLIC int bge_cpu_model_forward_batch(
     int n_threads,
     float* out_vecs
 ) {
-    if (!handle || n_seqs < 0) return -1;
-    if (n_seqs == 0) return 0;
-    if (!tok_ids_concat || !seq_lens || !out_vecs) return -1;
-    auto* sp = static_cast<std::shared_ptr<BgeModel>*>(handle);
-    BgeModel* m = sp->get();
-    if (!m) return -1;
+    try {
+        if (!handle || n_seqs < 0) return -1;
+        if (n_seqs == 0) return 0;
+        if (!tok_ids_concat || !seq_lens || !out_vecs) return -1;
+        auto* sp = static_cast<std::shared_ptr<BgeModel>*>(handle);
+        BgeModel* m = sp->get();
+        if (!m) return -1;
 
-    std::vector<SeqDesc> seqs;
-    seqs.reserve(static_cast<size_t>(n_seqs));
-    size_t raw_off = 0;
-    for (int i = 0; i < n_seqs; ++i) {
-        const int raw_len = seq_lens[i];
-        if (raw_len <= 0) return -1;
-        const int eff_len = std::min(raw_len, m->max_pos);
-        seqs.push_back(SeqDesc{i, raw_off, eff_len, 0u});
-        raw_off += static_cast<size_t>(raw_len);
+        std::vector<SeqDesc> seqs;
+        seqs.reserve(static_cast<size_t>(n_seqs));
+        size_t raw_off = 0;
+        for (int i = 0; i < n_seqs; ++i) {
+            const int raw_len = seq_lens[i];
+            if (raw_len <= 0) return -1;
+            const int eff_len = std::min(raw_len, m->max_pos);
+            seqs.push_back(SeqDesc{i, raw_off, eff_len, 0u});
+            raw_off += static_cast<size_t>(raw_len);
+        }
+        return forward_descs_batch(m, tok_ids_concat, nullptr, seqs, n_threads, out_vecs);
+    } catch (...) {
+        return -1;
     }
-    return forward_descs_batch(m, tok_ids_concat, nullptr, seqs, n_threads, out_vecs);
 }
 
 BGE_PUBLIC int bge_cpu_model_forward_padded_batch(
@@ -2573,69 +2640,77 @@ BGE_PUBLIC int bge_cpu_model_forward_padded_batch(
     int n_threads,
     float* out_vecs
 ) {
-    if (!handle || n_seqs < 0) return -1;
-    if (n_seqs == 0) return 0;
-    if (!tok_ids_2d || !out_vecs || stride_s <= 0) return -1;
-    auto* sp = static_cast<std::shared_ptr<BgeModel>*>(handle);
-    BgeModel* m = sp->get();
-    if (!m) return -1;
+    try {
+        if (!handle || n_seqs < 0) return -1;
+        if (n_seqs == 0) return 0;
+        if (!tok_ids_2d || !out_vecs || stride_s <= 0) return -1;
+        auto* sp = static_cast<std::shared_ptr<BgeModel>*>(handle);
+        BgeModel* m = sp->get();
+        if (!m) return -1;
 
-    const int eff_stride = std::min(stride_s, m->max_pos);
-    std::vector<int32_t> flat_ids;
-    std::vector<int32_t> flat_pos;
-    std::vector<SeqDesc> seqs;
-    flat_ids.reserve(static_cast<size_t>(n_seqs) * static_cast<size_t>(eff_stride));
-    flat_pos.reserve(static_cast<size_t>(n_seqs) * static_cast<size_t>(eff_stride));
-    seqs.reserve(static_cast<size_t>(n_seqs));
+        const int eff_stride = std::min(stride_s, m->max_pos);
+        std::vector<int32_t> flat_ids;
+        std::vector<int32_t> flat_pos;
+        std::vector<SeqDesc> seqs;
+        flat_ids.reserve(static_cast<size_t>(n_seqs) * static_cast<size_t>(eff_stride));
+        flat_pos.reserve(static_cast<size_t>(n_seqs) * static_cast<size_t>(eff_stride));
+        seqs.reserve(static_cast<size_t>(n_seqs));
 
-    for (int b = 0; b < n_seqs; ++b) {
-        const int32_t* row_tok = tok_ids_2d + static_cast<size_t>(b) * stride_s;
-        const size_t start = flat_ids.size();
-        if (!attn_mask) {
-            for (int p = 0; p < eff_stride; ++p) {
-                flat_ids.push_back(row_tok[p]);
-                flat_pos.push_back(p);
-            }
-            seqs.push_back(SeqDesc{b, start, eff_stride, 0u});
-        } else {
-            const int32_t* row_msk = attn_mask + static_cast<size_t>(b) * stride_s;
-            const bool pos0_valid = (row_msk[0] != 0);
-            int valid_cnt = 0;
-            for (int p = 0; p < eff_stride; ++p) {
-                if (row_msk[p] != 0) ++valid_cnt;
-            }
-            if (valid_cnt == 0) {
-                // Safe fallback for degenerate all-zero mask: attend to token 0 alone so output stays finite.
-                flat_ids.push_back(row_tok[0]);
-                flat_pos.push_back(0);
-                seqs.push_back(SeqDesc{b, start, 1, 0u});
-            } else if (pos0_valid) {
+        for (int b = 0; b < n_seqs; ++b) {
+            const int32_t* row_tok = tok_ids_2d + static_cast<size_t>(b) * stride_s;
+            const size_t start = flat_ids.size();
+            if (!attn_mask) {
                 for (int p = 0; p < eff_stride; ++p) {
-                    if (row_msk[p] != 0) {
-                        flat_ids.push_back(row_tok[p]);
-                        flat_pos.push_back(p);
-                    }
+                    flat_ids.push_back(row_tok[p]);
+                    flat_pos.push_back(p);
                 }
-                seqs.push_back(SeqDesc{b, start, static_cast<int32_t>(flat_ids.size() - start), 0u});
+                seqs.push_back(SeqDesc{b, start, eff_stride, 0u});
             } else {
-                // Left-padded / CLS-masked sequence: keep pos 0 as query-only (key 0 masked out in SDPA).
-                flat_ids.push_back(row_tok[0]);
-                flat_pos.push_back(0);
-                for (int p = 1; p < eff_stride; ++p) {
-                    if (row_msk[p] != 0) {
-                        flat_ids.push_back(row_tok[p]);
-                        flat_pos.push_back(p);
-                    }
+                const int32_t* row_msk = attn_mask + static_cast<size_t>(b) * stride_s;
+                const bool pos0_valid = (row_msk[0] != 0);
+                int valid_cnt = 0;
+                for (int p = 0; p < eff_stride; ++p) {
+                    if (row_msk[p] != 0) ++valid_cnt;
                 }
-                seqs.push_back(SeqDesc{b, start, static_cast<int32_t>(flat_ids.size() - start), 1u});
+                if (valid_cnt == 0) {
+                    // Safe fallback for degenerate all-zero mask: attend to token 0 alone so output stays finite.
+                    flat_ids.push_back(row_tok[0]);
+                    flat_pos.push_back(0);
+                    seqs.push_back(SeqDesc{b, start, 1, 0u});
+                } else if (pos0_valid) {
+                    for (int p = 0; p < eff_stride; ++p) {
+                        if (row_msk[p] != 0) {
+                            flat_ids.push_back(row_tok[p]);
+                            flat_pos.push_back(p);
+                        }
+                    }
+                    seqs.push_back(SeqDesc{b, start, static_cast<int32_t>(flat_ids.size() - start), 0u});
+                } else {
+                    // Left-padded / CLS-masked sequence: keep pos 0 as query-only (key 0 masked out in SDPA).
+                    flat_ids.push_back(row_tok[0]);
+                    flat_pos.push_back(0);
+                    for (int p = 1; p < eff_stride; ++p) {
+                        if (row_msk[p] != 0) {
+                            flat_ids.push_back(row_tok[p]);
+                            flat_pos.push_back(p);
+                        }
+                    }
+                    seqs.push_back(SeqDesc{b, start, static_cast<int32_t>(flat_ids.size() - start), 1u});
+                }
             }
         }
+        return forward_descs_batch(m, flat_ids.data(), flat_pos.data(), seqs, n_threads, out_vecs);
+    } catch (...) {
+        return -1;
     }
-    return forward_descs_batch(m, flat_ids.data(), flat_pos.data(), seqs, n_threads, out_vecs);
 }
 
 BGE_PUBLIC int bge_cpu_default_threads(void) {
-    return detect_threads();
+    try {
+        return detect_threads();
+    } catch (...) {
+        return 1;
+    }
 }
 
 BGE_PUBLIC int bge_cpu_amx_compiled(void) {
@@ -2652,44 +2727,71 @@ BGE_PUBLIC const char* bge_cpu_backend_name(void) {
 #endif
 }
 
+BGE_PUBLIC const char* bge_cpu_isa_name(void) {
+#if BGE_USE_ACCELERATE
+    return "arm64_amx";
+#elif BGE_ARCH_AVX2
+    return "x86_64_avx2_fma";
+#elif BGE_ARCH_ARM64
+    return "arm64_neon";
+#else
+    return "scalar";
+#endif
+}
+
 BGE_PUBLIC uint64_t bge_cpu_max_workspace_bytes(void) {
     return kMaxWsBytes;
 }
 
 BGE_PUBLIC uint64_t bge_cpu_model_workspace_bytes(const void* handle) {
-    if (!handle) return 0ULL;
-    const auto* sp = static_cast<const std::shared_ptr<BgeModel>*>(handle);
-    const BgeModel* m = sp->get();
-    if (!m) return 0ULL;
-    std::lock_guard<std::mutex> lk(m->ws_mu);
-    return m->cached_ws_bytes_sum;
+    try {
+        if (!handle) return 0ULL;
+        const auto* sp = static_cast<const std::shared_ptr<BgeModel>*>(handle);
+        const BgeModel* m = sp->get();
+        if (!m) return 0ULL;
+        std::lock_guard<std::mutex> lk(m->ws_mu);
+        return m->cached_ws_bytes_sum;
+    } catch (...) {
+        return 0ULL;
+    }
 }
 
 BGE_PUBLIC uint64_t bge_cpu_model_active_workspace_bytes(const void* handle) {
-    if (!handle) return 0ULL;
-    const auto* sp = static_cast<const std::shared_ptr<BgeModel>*>(handle);
-    const BgeModel* m = sp->get();
-    if (!m) return 0ULL;
-    std::lock_guard<std::mutex> lk(m->ws_mu);
-    return m->active_ws_bytes;
+    try {
+        if (!handle) return 0ULL;
+        const auto* sp = static_cast<const std::shared_ptr<BgeModel>*>(handle);
+        const BgeModel* m = sp->get();
+        if (!m) return 0ULL;
+        std::lock_guard<std::mutex> lk(m->ws_mu);
+        return m->active_ws_bytes;
+    } catch (...) {
+        return 0ULL;
+    }
 }
 
 BGE_PUBLIC uint64_t bge_cpu_model_peak_workspace_bytes(const void* handle) {
-    if (!handle) return 0ULL;
-    const auto* sp = static_cast<const std::shared_ptr<BgeModel>*>(handle);
-    const BgeModel* m = sp->get();
-    if (!m) return 0ULL;
-    std::lock_guard<std::mutex> lk(m->ws_mu);
-    return m->peak_ws_bytes;
+    try {
+        if (!handle) return 0ULL;
+        const auto* sp = static_cast<const std::shared_ptr<BgeModel>*>(handle);
+        const BgeModel* m = sp->get();
+        if (!m) return 0ULL;
+        std::lock_guard<std::mutex> lk(m->ws_mu);
+        return m->peak_ws_bytes;
+    } catch (...) {
+        return 0ULL;
+    }
 }
 
 BGE_PUBLIC void bge_cpu_model_reset_peak_workspace_bytes(void* handle) {
-    if (!handle) return;
-    auto* sp = static_cast<std::shared_ptr<BgeModel>*>(handle);
-    BgeModel* m = sp->get();
-    if (!m) return;
-    std::lock_guard<std::mutex> lk(m->ws_mu);
-    m->peak_ws_bytes = m->active_ws_bytes + m->cached_ws_bytes_sum;
+    try {
+        if (!handle) return;
+        auto* sp = static_cast<std::shared_ptr<BgeModel>*>(handle);
+        BgeModel* m = sp->get();
+        if (!m) return;
+        std::lock_guard<std::mutex> lk(m->ws_mu);
+        m->peak_ws_bytes = m->active_ws_bytes + m->cached_ws_bytes_sum;
+    } catch (...) {
+    }
 }
 
 } // extern "C"
