@@ -60,6 +60,7 @@ from .speculative import (
     run_decode_prompt_lookup,
     run_decode_rolling,
     run_decode_session_suffix_b1,
+    run_decode_suffix_mtp_cascade_b1,
 )
 from .tokenizer import FastGemma4Tokenizer
 
@@ -323,6 +324,21 @@ def should_use_speculative(
     return (not use_ane) and batch_w <= 4
 
 
+VALID_SPECULATIVE_MODES: tuple[str, ...] = ("auto", "cascade", "mtp", "suffix")
+
+
+def normalize_speculative_mode(speculative_mode: str | None) -> str:
+    """Normalize `speculative_mode` to one of `'auto'`, `'cascade'`, `'mtp'`, or `'suffix'`."""
+    if speculative_mode is None:
+        return "auto"
+    norm = str(speculative_mode).strip().lower()
+    if norm not in VALID_SPECULATIVE_MODES:
+        raise ValueError(
+            f"Unsupported speculative_mode={speculative_mode!r}; expected one of {VALID_SPECULATIVE_MODES}"
+        )
+    return norm
+
+
 def should_use_session_suffix_b1(
     model: Any,
     *,
@@ -334,6 +350,43 @@ def should_use_session_suffix_b1(
 ) -> bool:
     """Strict `B == 1` dense-only gate for promoted `SessionSuffixTree(linear_only=True, adaptive_gate=True)`."""
     if int(batch_w) != 1 or bool(use_ane) or bool(mtp_drafter_active):
+        return False
+    if bool(getattr(model, "enable_moe", False)):
+        return False
+    if not (
+        hasattr(model, "make_slot_cache")
+        and hasattr(model, "prefill_slots_lazy_lg")
+        and hasattr(model, "forward_verify_mtp_slot")
+        and hasattr(model, "forward_decode_step_slot")
+    ):
+        return False
+    return should_use_speculative(speculative, False, 1, temperature)
+
+
+def should_use_suffix_mtp_cascade_b1(
+    model: Any,
+    *,
+    batch_w: int,
+    use_ane: bool,
+    temperature: float,
+    speculative: bool | None,
+    mtp_drafter_active: bool,
+    speculative_mode: str = "auto",
+    has_session_context: bool = False,
+) -> bool:
+    """Strict `B == 1` dense-only gate for promoted `SessionSuffixTree -> stateless MTP` cascade (`fs-306e`).
+
+    Activates when `B == 1`, dense non-MoE, GPU slot-verify path, `T == 0`, `mtp_drafter_active=True`, and
+    either `speculative_mode == 'cascade'` OR (`speculative_mode == 'auto'` with `has_session_context=True`).
+    Preserves `100%` backward compatibility for legacy MTP-only callers (`speculative_mode='auto'` without
+    session context, or `speculative_mode='mtp'`).
+    """
+    eff_mode = normalize_speculative_mode(speculative_mode)
+    if eff_mode not in ("auto", "cascade"):
+        return False
+    if eff_mode == "auto" and not bool(has_session_context):
+        return False
+    if int(batch_w) != 1 or bool(use_ane) or not bool(mtp_drafter_active):
         return False
     if bool(getattr(model, "enable_moe", False)):
         return False
@@ -487,6 +540,8 @@ class FastGemma4Engine:
         mtp_drafter: str | Path | bool | None = "auto",
         mtp_top_k: int = DEFAULT_MTP_TOP_K,
         mtp_draft_k: int | None = None,
+        speculative_mode: str = "auto",
+        cascade_hysteresis_k0: int = 1,
         session_drafter_max_bytes: int = 4 * 1024 * 1024,
         max_drafter_sessions: int = 8,
         playbook_adapter: str | Path | None = None,
@@ -512,6 +567,10 @@ class FastGemma4Engine:
             raise ValueError(f"Unsupported kv_i8={kv_i8!r}; expected bool or 'auto'")
         if not isinstance(ple_mmap, bool) and str(ple_mmap).strip().lower() != "auto":
             raise ValueError(f"Unsupported ple_mmap={ple_mmap!r}; expected bool or 'auto'")
+        self.speculative_mode: str = normalize_speculative_mode(speculative_mode)
+        if int(cascade_hysteresis_k0) < 1:
+            raise ValueError(f"cascade_hysteresis_k0 must be >= 1, got {cascade_hysteresis_k0}")
+        self.cascade_hysteresis_k0: int = int(cascade_hysteresis_k0)
 
         self.profile = profile
         self._kv_i8_requested: bool | str = kv_i8
@@ -2581,6 +2640,8 @@ class FastGemma4Engine:
         use_proud_adapter: bool = True,
         session_drafter: SessionSuffixTree | None = None,
         session_id: str | None = None,
+        speculative_mode: str | None = None,
+        cascade_hysteresis_k0: int | None = None,
     ) -> GenerationItem:
         if images:
             return self._generate_multimodal(
@@ -2630,6 +2691,8 @@ class FastGemma4Engine:
             use_proud_adapter=use_proud_adapter,
             session_drafter=session_drafter,
             session_id=session_id,
+            speculative_mode=speculative_mode,
+            cascade_hysteresis_k0=cascade_hysteresis_k0,
         )
         return res.items[0]
 
@@ -3073,6 +3136,8 @@ class FastGemma4Engine:
         use_proud_adapter: bool = True,
         session_drafter: SessionSuffixTree | None = None,
         session_id: str | None = None,
+        speculative_mode: str | None = None,
+        cascade_hysteresis_k0: int | None = None,
     ) -> GenerationBatchResult:
         if not prompts:
             return GenerationBatchResult(items=[], stats={"docs_per_sec": 0.0, "decode_tok_s": 0.0})
@@ -3117,6 +3182,8 @@ class FastGemma4Engine:
                 collect_valid_lse=collect_valid_lse,
                 session_drafter=session_drafter,
                 session_id=session_id,
+                speculative_mode=speculative_mode,
+                cascade_hysteresis_k0=cascade_hysteresis_k0,
             )
         finally:
             self._exit_batch_adapters(pb_gate, pr_rt)
@@ -3157,6 +3224,8 @@ class FastGemma4Engine:
         collect_valid_lse: bool = False,
         session_drafter: SessionSuffixTree | None = None,
         session_id: str | None = None,
+        speculative_mode: str | None = None,
+        cascade_hysteresis_k0: int | None = None,
     ) -> GenerationBatchResult:
 
         if images_list is not None:
@@ -3204,6 +3273,17 @@ class FastGemma4Engine:
             eff_spec: bool | None = False
         else:
             eff_spec = speculative
+        eff_spec_mode = normalize_speculative_mode(
+            speculative_mode if speculative_mode is not None else getattr(self, "speculative_mode", "auto")
+        )
+        eff_hysteresis_k0 = int(
+            cascade_hysteresis_k0
+            if cascade_hysteresis_k0 is not None
+            else getattr(self, "cascade_hysteresis_k0", 1)
+        )
+        if eff_hysteresis_k0 < 1:
+            raise ValueError(f"cascade_hysteresis_k0 must be >= 1, got {eff_hysteresis_k0}")
+        has_session_ctx = (session_drafter is not None) or (session_id is not None)
 
         raw_two_pass = thinking_budget_tokens
         eff_two_pass_budget = (
@@ -3483,6 +3563,8 @@ class FastGemma4Engine:
             def _should_enter_mtp_spec_waves() -> bool:
                 if ring_for_batch is not None or collect_telemetry or collect_valid_lse:
                     return False
+                if eff_spec_mode == "suffix":
+                    return should_use_speculative(eff_spec, False, min(n_docs, wave_bs), temperature)
                 has_any_grammar = (grammar is not None) or (resolved_grammars is not None)
                 mtp_gate = should_use_mtp_drafter(
                     True if self._has_mtp_drafter_candidate() else None,
@@ -3582,14 +3664,81 @@ class FastGemma4Engine:
                         w_doc_grammars is not None and any(g is not None for g in w_doc_grammars)
                     )
                     cap_full = max(max(len(s) for s in sufs_w) + max_tokens + 64, 128)
-                    mtp_drafter_w = self._maybe_ensure_mtp_drafter(
-                        use_ane=False,
+                    mtp_drafter_w = (
+                        None
+                        if eff_spec_mode == "suffix"
+                        else self._maybe_ensure_mtp_drafter(
+                            use_ane=False,
+                            batch_w=Bw,
+                            temperature=temperature,
+                            speculative=eff_spec,
+                            has_grammar=has_wave_grammar,
+                        )
+                    )
+                    if mtp_drafter_w is not None and can_slot_mtp and should_use_suffix_mtp_cascade_b1(
+                        self.model,
                         batch_w=Bw,
+                        use_ane=use_ane,
                         temperature=temperature,
                         speculative=eff_spec,
-                        has_grammar=has_wave_grammar,
-                    )
-                    if mtp_drafter_w is not None and can_slot_mtp:
+                        mtp_drafter_active=True,
+                        speculative_mode=eff_spec_mode,
+                        has_session_context=has_session_ctx,
+                    ):
+                        any_spec_used = True
+                        actual_kv_i8_used = eff_kv_i8
+                        eff_drafter, keep_sess = self._resolve_session_suffix_drafter(
+                            session_drafter=session_drafter,
+                            session_id=session_id,
+                        )
+                        spec_swa_cap = max(
+                            min_swa,
+                            compute_safe_spec_swa_ring_cap(
+                                int(getattr(self.model, "window_size", 512)), max_draft_k=7
+                            ),
+                        )
+                        cache = self.model.make_slot_cache(
+                            pkv,
+                            batch_size=1,
+                            doc_cap_full=cap_full,
+                            swa_ring_cap=spec_swa_cap,
+                            kv_i8=eff_kv_i8,
+                            drain_slack=32,
+                            kv_sketch_k=getattr(self, "kv_sketch_k", None),
+                            kv_sketch_min_seq_len=getattr(self, "kv_sketch_min_seq_len", None),
+                        )
+                        tp0 = time.perf_counter()
+                        x0, am0, next_offs = self.model.prefill_slots_lazy_lg(
+                            sufs_w,
+                            [0],
+                            cache,
+                            group_size=8,
+                            return_logits=False,
+                        )
+                        ob0 = mx.array(next_offs, dtype=mx.int32)
+                        tot_pre_sec += time.perf_counter() - tp0
+                        doc_g = w_doc_grammars[0] if w_doc_grammars is not None else grammar
+                        dec_res = run_decode_suffix_mtp_cascade_b1(
+                            self.model,
+                            self.tokenizer.stop_token_ids,
+                            doc_g,
+                            x0,
+                            am0,
+                            ob0,
+                            cache,
+                            full_prompts[w_docs[0]],
+                            suffix_drafter=eff_drafter,
+                            mtp_drafter=mtp_drafter_w,
+                            max_tokens=max_tokens,
+                            max_verify_tokens=8,
+                            mtp_draft_k=getattr(self, "mtp_draft_k", None),
+                            hysteresis_k0=eff_hysteresis_k0,
+                            enable_ff_jump=enable_ff_jump,
+                            preserve_session=keep_sess,
+                            apple10_nax=_apple10_nax,
+                            decode_fn=self._loop_decode_fn(),
+                        )
+                    elif mtp_drafter_w is not None and can_slot_mtp:
                         any_spec_used = True
                         actual_kv_i8_used = eff_kv_i8
                         mtp_swa_cap = max(min_swa, 1024 if cap_full > self.model.window_size else min_swa)
@@ -3727,6 +3876,55 @@ class FastGemma4Engine:
                         )
                         extra_roll_stats["mtp_accept_rate"] = extra_roll_stats["mtp_accepted"] / max(
                             extra_roll_stats["mtp_proposed"], 1
+                        )
+                    elif dec_res.get("speculative_backend") == "suffix_mtp_cascade":
+                        extra_roll_stats["speculative_backend"] = "suffix_mtp_cascade"
+                        extra_roll_stats["k0_steps"] = extra_roll_stats.get("k0_steps", 0) + int(
+                            dec_res.get("k0_steps", 0)
+                        )
+                        extra_roll_stats["suffix_verify_calls"] = extra_roll_stats.get(
+                            "suffix_verify_calls", 0
+                        ) + int(dec_res.get("suffix_verify_calls", 0))
+                        extra_roll_stats["mtp_verify_calls"] = extra_roll_stats.get(
+                            "mtp_verify_calls", 0
+                        ) + int(dec_res.get("mtp_verify_calls", 0))
+                        extra_roll_stats["mtp_rounds"] = extra_roll_stats.get("mtp_rounds", 0) + int(
+                            dec_res.get("mtp_rounds", 0)
+                        )
+                        extra_roll_stats["suffix_proposed"] = extra_roll_stats.get(
+                            "suffix_proposed", 0
+                        ) + int(dec_res.get("suffix_proposed", 0))
+                        extra_roll_stats["suffix_accepted"] = extra_roll_stats.get(
+                            "suffix_accepted", 0
+                        ) + int(dec_res.get("suffix_accepted", 0))
+                        extra_roll_stats["mtp_proposed"] = extra_roll_stats.get("mtp_proposed", 0) + int(
+                            dec_res.get("mtp_proposed", 0)
+                        )
+                        extra_roll_stats["mtp_accepted"] = extra_roll_stats.get("mtp_accepted", 0) + int(
+                            dec_res.get("mtp_accepted", 0)
+                        )
+                        extra_roll_stats["mtp_accept_rate"] = extra_roll_stats["mtp_accepted"] / max(
+                            extra_roll_stats["mtp_proposed"], 1
+                        )
+                        extra_roll_stats["spec_verify_calls"] = (
+                            extra_roll_stats["suffix_verify_calls"] + extra_roll_stats["mtp_verify_calls"]
+                        )
+                        extra_roll_stats["transitions_suffix_to_mtp"] = extra_roll_stats.get(
+                            "transitions_suffix_to_mtp", 0
+                        ) + int(dec_res.get("transitions_suffix_to_mtp", 0))
+                        extra_roll_stats["transitions_mtp_to_suffix"] = extra_roll_stats.get(
+                            "transitions_mtp_to_suffix", 0
+                        ) + int(dec_res.get("transitions_mtp_to_suffix", 0))
+                        extra_roll_stats["mtp_breaker_tripped"] = bool(
+                            extra_roll_stats.get("mtp_breaker_tripped", False)
+                            or dec_res.get("mtp_breaker_tripped", False)
+                        )
+                        extra_roll_stats["max_lq_observed"] = max(
+                            int(extra_roll_stats.get("max_lq_observed", 1)),
+                            int(dec_res.get("max_lq_observed", 1)),
+                        )
+                        extra_roll_stats["suffix_memory_bytes"] = int(
+                            dec_res.get("suffix_memory_bytes", 0)
                         )
                     elif dec_res.get("speculative_backend") == "session_suffix_linear":
                         extra_roll_stats["speculative_backend"] = "session_suffix_linear"
