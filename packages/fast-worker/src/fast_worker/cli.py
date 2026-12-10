@@ -2499,7 +2499,10 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         "--quiesce",
         choices=("none", "soft", "strict"),
         default=None,
-        help="Host quiescence mode.",
+        help=(
+            "Host quiescence mode (on --profile bench, 'soft' or 'none' relaxes "
+            "exclusive_bench to gpu_decode and skips strict external-contender blocking)."
+        ),
     )
     parser.add_argument(
         "--demotable",
@@ -2569,7 +2572,11 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=None,
         metavar="KEY=VALUE",
-        help="Environment variable for child process (repeatable).",
+        help=(
+            "Environment variable for daemon-spawned child process (repeatable). "
+            "Shell prefixes like 'PYTHONPATH=... fast-worker run' do not propagate to "
+            "daemon workers; pass -e/--env KEY=VALUE or '/usr/bin/env KEY=VALUE' after '--'."
+        ),
     )
     parser.add_argument(
         "--sync",

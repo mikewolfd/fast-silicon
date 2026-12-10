@@ -4836,6 +4836,59 @@ def test_lower_priority_strict_bench_does_not_steal_reservation_ahead_of_urgent_
         store.close()
 
 
+def test_profile_bench_quiesce_soft_relaxes_strict_external_contender_blocking_fs_p3jc() -> None:
+    """fs-p3jc: --profile bench --quiesce soft|none skips strict_external_contenders while default bench stays strict."""
+    policy = BoPFAgedSJFPolicy()
+    queues = {"gpu": QueueConfig(name="gpu", max_concurrent=1)}
+    contended_node = NodeRecord(
+        node_id="m4-pro",
+        caps=_m4_pro_caps(),
+        telemetry=NodeTelemetry(
+            burden_state=BurdenState.CONTENDED_EXTERNAL,
+            free_uma_gb=32.0,
+            agx_util_pct=1.0,
+            external_contenders=1,
+            external_contender_summary="os_indexing_or_backup:mediaanalysisd(pid=59322,128%)",
+        ),
+    )
+
+    # 1. Default --profile bench remains strict (exclusive_bench + strict) and blocks on external contenders.
+    default_spec = JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"])
+    assert default_spec.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+    assert default_spec.quiesce == QuiesceMode.STRICT
+    default_job = JobRecord(job_id="bench-strict", spec=default_spec)
+    dec_strict = policy.can_node_admit(contended_node, queues["gpu"], default_job, [])
+    assert dec_strict.admitted is False
+    assert "strict_external_contenders" in dec_strict.reason
+
+    # 2. --profile bench --quiesce soft (and none) relaxes workload_class to gpu_decode while preserving bench presets.
+    for q_mode in (QuiesceMode.SOFT, QuiesceMode.NONE):
+        relaxed_spec = JobSpec.from_profile(Profile.BENCH, ["python", "probe.py"], quiesce=q_mode)
+        assert relaxed_spec.workload_class == WorkloadClass.GPU_DECODE
+        assert relaxed_spec.quiesce == q_mode
+        assert relaxed_spec.mem_gb == 8.0
+        assert relaxed_spec.min_free_mem_gb == 6.0
+        assert relaxed_spec.dvfs_prewarm_hint is True
+        relaxed_job = JobRecord(job_id=f"bench-{q_mode.value}", spec=relaxed_spec)
+        dec_relaxed = policy.can_node_admit(contended_node, queues["gpu"], relaxed_job, [])
+        assert dec_relaxed.admitted is True, f"expected admission for bench --quiesce {q_mode.value}, got {dec_relaxed}"
+
+    # 3. Explicit --class exclusive_bench is respected even if quiesce="soft" is also passed.
+    explicit_spec = JobSpec.from_profile(
+        Profile.BENCH,
+        ["python", "bench.py"],
+        workload_class=WorkloadClass.EXCLUSIVE_BENCH,
+        quiesce=QuiesceMode.SOFT,
+    )
+    assert explicit_spec.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+    dec_explicit = policy.can_node_admit(
+        contended_node, queues["gpu"], JobRecord(job_id="bench-explicit", spec=explicit_spec), []
+    )
+    assert dec_explicit.admitted is False
+    assert "strict_external_contenders" in dec_explicit.reason
+
+
+
 
 
 
