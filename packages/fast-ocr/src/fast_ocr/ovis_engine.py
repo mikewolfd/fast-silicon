@@ -23,6 +23,7 @@ from PIL import Image
 
 from fast_shared.grammar import (
     GrammarHelper,
+    ZeroCloneGaaDSpeculativeVerifier,
     apply_loop_breaker_penalties_1d,
     compute_loop_breaker_penalties,
     _token_tail_repeat_4gram_rate,
@@ -30,11 +31,12 @@ from fast_shared.grammar import (
     normalize_json_schema,
     safe_argmax_1d,
     sample_unconstrained,
+    take_ff_prefix,
 )
 from fast_shared.pld_drafter import filter_drafts_with_grammar
 from fast_shared.kv_quant import KVMode, normalize_kv_mode
 from fast_qwen3.kernels import gpu_argmax_conf, gpu_argmax_nan, stats_to_logprob_margin
-from fast_qwen3.model import FastQwen3Model, Qwen3Config
+from fast_qwen3.model import DeltaSlotCache, FastQwen3Model, GrowingKVCache, Qwen3Config
 from fast_qwen3.mtp_drafter import verify_draft_sequence_b1
 from fast_qwen3.multimodal_batch import (
     _make_hybrid_cache,
@@ -677,6 +679,181 @@ def _consume_table_token_and_ff(
     return [int(t) for t in table_gram.advance_text_and_maybe_lock(delta, int(token_id)) if int(t) not in stop_ids]
 
 
+def _resolve_ovis_ff_splice(
+    ff_splice: bool | None,
+    *,
+    temperature: float,
+    conf_mode: str,
+) -> bool:
+    """Resolve GaaD FF-splicing policy (`arXiv:2605.07698v1`).
+
+    Default-on for greedy (`T <= 0`) unless explicit per-token logprob auditing
+    (`collect_logprob_confidence="on"`) is requested. Auto-disables on stochastic
+    sampling (`T > 0`) and explicit logprob auditing so every token's logits are scored;
+    callers may always override explicitly via `ff_splice=True/False`.
+    """
+    if ff_splice is not None:
+        return bool(ff_splice)
+    return float(temperature) <= 0.0 and conf_mode != "on"
+
+
+def _ovis_can_bypass_ff_token(
+    tid: int,
+    *,
+    stop_ids: AbstractSet[int],
+    vocab_size: int | None,
+    old_to_new: np.ndarray | None,
+    has_full_vocab_fallback: bool,
+) -> bool:
+    """Return True iff deterministic FF token `tid` matches `pick_valid_token` with `0` divergence."""
+    t = int(tid)
+    if t in stop_ids or t < 0 or (vocab_size is not None and t >= int(vocab_size)):
+        return False
+    if old_to_new is None or has_full_vocab_fallback:
+        return True
+    return t < len(old_to_new) and int(old_to_new[t]) >= 0
+
+
+_OVIS_GAAD_MAX_VERIFY_SEQ: int = 16  # Matches `fast_qwen3.model._GDN_EXACT_AUTO_MAX_T` for 0.0 ULP exact GDN
+
+
+def _take_bypassable_ovis_ff(
+    matcher: Any,
+    stop_ids: AbstractSet[int],
+    *,
+    vocab_size: int | None = None,
+    old_to_new: np.ndarray | None = None,
+    has_full_vocab_fallback: bool = True,
+) -> list[int]:
+    """Return `take_ff_prefix(matcher, stop_ids)` truncated before any out-of-bounds or pruned non-fallback token."""
+    raw_ff = take_ff_prefix(matcher, stop_ids)
+    if not raw_ff:
+        return []
+    out: list[int] = []
+    for t in raw_ff:
+        if not _ovis_can_bypass_ff_token(
+            t,
+            stop_ids=stop_ids,
+            vocab_size=vocab_size,
+            old_to_new=old_to_new,
+            has_full_vocab_fallback=has_full_vocab_fallback,
+        ):
+            break
+        out.append(int(t))
+    return out
+
+
+class _BypassFilteredFFMatcher:
+    """Zero-clone proxy truncating `compute_ff_tokens()` before pruned tokens when no full-vocab fallback exists."""
+
+    __slots__ = ("_inner", "_stop_ids", "_vocab_size", "_old_to_new")
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        stop_ids: AbstractSet[int],
+        vocab_size: int | None,
+        old_to_new: np.ndarray,
+    ) -> None:
+        self._inner = inner
+        self._stop_ids = stop_ids
+        self._vocab_size = vocab_size
+        self._old_to_new = old_to_new
+
+    def compute_ff_tokens(self) -> list[int]:
+        return _take_bypassable_ovis_ff(
+            self._inner,
+            self._stop_ids,
+            vocab_size=self._vocab_size,
+            old_to_new=self._old_to_new,
+            has_full_vocab_fallback=False,
+        )
+
+    def validate_tokens(self, tokens: Sequence[int]) -> Any:
+        return self._inner.validate_tokens(tokens)
+
+    def try_consume_tokens(self, tokens: Sequence[int]) -> int:
+        return int(self._inner.try_consume_tokens(tokens))
+
+    def consume_token(self, tok_id: int) -> bool:
+        return bool(self._inner.consume_token(tok_id))
+
+    def consume_tokens(self, tokens: Sequence[int]) -> bool:
+        return bool(self._inner.consume_tokens(tokens))
+
+    def rollback(self, count: int) -> None:
+        self._inner.rollback(count)
+
+    def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+        self._inner.unsafe_compute_mask_ptr(ptr, nbytes)
+
+    def is_stopped(self) -> bool:
+        return bool(self._inner.is_stopped())
+
+    def is_accepting(self) -> bool:
+        return bool(self._inner.is_accepting())
+
+    def deep_copy(self) -> Any:
+        return self._inner.deep_copy()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _sync_pld_committed_state(
+    drafter: Any,
+    gen_ids: Sequence[int],
+    *,
+    mode: str,
+) -> None:
+    """Incrementally sync `drafter`'s self-history index on committed `gen_ids` (`O(delta)`).
+
+    Leaves `_cursor` untouched prior to drafting so repeated vision n-grams never suffer
+    double-invocation backward cursor drift; `_advance_pld_cursor_committed` advances
+    `_cursor` monotonically forward after verification commits emitted tokens.
+    """
+    if drafter is None:
+        return
+    if mode in ("self", "vision+self") and callable(getattr(drafter, "_sync_self_index", None)):
+        drafter._sync_self_index(gen_ids)
+
+
+def _advance_pld_cursor_committed(
+    drafter: Any,
+    gen_ids: Sequence[int],
+    *,
+    mode: str,
+) -> None:
+    """Monotonically advance `drafter._cursor` forward on committed `gen_ids` after verify."""
+    if drafter is None:
+        return
+    g_len = len(gen_ids)
+    use_vision = mode in ("vision", "vision+self") and bool(getattr(drafter, "_vision_ids", None))
+    if not (use_vision and bool(getattr(drafter, "use_cursor", False))):
+        return
+    min_ng = int(getattr(drafter, "min_ngram", 2))
+    max_ng = min(int(getattr(drafter, "max_ngram", 4)), g_len)
+    if g_len < min_ng:
+        return
+    vis_index = getattr(drafter, "_vision_index", None)
+    if not isinstance(vis_index, dict):
+        return
+    cur = int(getattr(drafter, "_cursor", 0))
+    for ng in range(max_ng, min_ng - 1, -1):
+        needle = tuple(int(t) for t in gen_ids[-ng:])
+        vis_hits = vis_index.get(needle)
+        if vis_hits:
+            from bisect import bisect_left
+
+            idx = bisect_left(vis_hits, max(0, cur - 32))
+            chosen = vis_hits[idx] if idx < len(vis_hits) else vis_hits[-1]
+            nxt_cur = int(chosen) + ng
+            if nxt_cur > cur:
+                drafter._cursor = nxt_cur
+            break
+
+
 def _filter_json_safe_drafts(
     json_matcher: Any,
     json_gram: Any,
@@ -686,6 +863,8 @@ def _filter_json_safe_drafts(
     stop_ids: AbstractSet[int] = (),
     new_to_old: np.ndarray,
     old_to_new: np.ndarray | None = None,
+    splice_ff: bool = False,
+    max_total_len: int | None = None,
 ) -> list[int]:
     """Prefix-filter `drafts` so every speculative step matches greedy `json_matcher` semantics."""
     return filter_drafts_with_grammar(
@@ -696,7 +875,188 @@ def _filter_json_safe_drafts(
         vocab_size=vocab_size,
         new_to_old=new_to_old,
         old_to_new=old_to_new,
+        splice_ff=splice_ff,
+        max_total_len=max_total_len,
     )
+
+
+def _plan_ovis_json_gaad_drafts(
+    verifier: ZeroCloneGaaDSpeculativeVerifier,
+    json_matcher: Any,
+    gen_ids: Sequence[int],
+    drafter: Any,
+    *,
+    mode: str,
+    k_draft: int,
+    rem: int,
+    ff_splice: bool = True,
+    pending_len: int = 1,
+    max_verify_len: int = _OVIS_GAAD_MAX_VERIFY_SEQ,
+) -> list[tuple[int, bool]]:
+    """Plan zero-clone JSON drafts `(token_id, is_forced_ff)`, splicing FF runs when enabled."""
+    if rem < 2 or json_matcher.is_stopped():
+        return []
+    verify_room = max(0, int(max_verify_len) - max(1, int(pending_len)))
+    if verify_room <= 0:
+        return []
+    max_model_k = min(int(k_draft), int(rem) - 1, verify_room)
+    if max_model_k <= 0:
+        return []
+    if ff_splice:
+        max_total_k = min(max(int(k_draft) * 2, int(k_draft) + 8), int(rem) - 1, verify_room)
+        return verifier.build_gaad_draft_plan(
+            json_matcher,
+            gen_ids,
+            lambda ctx, rk: drafter.draft(ctx, mode=mode, max_k=rk),
+            max_model_tokens=max_model_k,
+            max_total_tokens=max_total_k,
+            pld_drafter=drafter,
+        )
+    raw_drafts = drafter.draft(gen_ids, mode=mode, max_k=max_model_k)
+    if not raw_drafts:
+        return []
+    safe = verifier.filter_drafts_zero_clone(
+        raw_drafts,
+        json_matcher,
+        max_len=max_model_k,
+        stop_on_ff=True,
+    )
+    return [(int(t), False) for t in safe]
+
+
+def _verify_ovis_json_gaad_round(
+    verifier: ZeroCloneGaaDSpeculativeVerifier,
+    json_matcher: Any,
+    pending_tokens: Sequence[int],
+    draft_plan: Sequence[tuple[int, bool]],
+    pick_token_fn: Callable[[int, Any, list[int]], int],
+    *,
+    emitted_history: Sequence[int],
+    max_new_tokens: int,
+    ff_splice: bool = True,
+    has_full_vocab_fallback: bool = True,
+) -> dict[str, Any]:
+    """Verify `pending_tokens + draft_plan` in-place on `json_matcher` with zero `deep_copy()` calls."""
+    stop_ids = verifier.stop_token_ids
+    hit_eos = False
+
+    def _tracked_pick(slot_j: int, cur_matcher: Any, hist: list[int]) -> int:
+        nonlocal hit_eos
+        eff_matcher = cur_matcher._inner if isinstance(cur_matcher, _BypassFilteredFFMatcher) else cur_matcher
+        tok = int(pick_token_fn(slot_j, eff_matcher, hist))
+        if tok in stop_ids:
+            hit_eos = True
+        return tok
+
+    if ff_splice:
+        eff_m: Any = (
+            _BypassFilteredFFMatcher(
+                json_matcher,
+                stop_ids=stop_ids,
+                vocab_size=verifier.vocab_size,
+                old_to_new=verifier.old_to_new,
+            )
+            if (verifier.old_to_new is not None and not has_full_vocab_fallback)
+            else json_matcher
+        )
+        res = verifier.verify_plan_in_place(
+            eff_m,
+            pending_tokens,
+            draft_plan,
+            _tracked_pick,
+            emitted_history=emitted_history,
+            max_new_tokens=max_new_tokens,
+        )
+        res["hit_eos"] = hit_eos
+        return res
+
+    # Un-spliced zero-clone verification (for `ff_splice=False` / exact logprob auditing).
+    m_pend = len(pending_tokens)
+    if m_pend < 1:
+        raise ValueError("_verify_ovis_json_gaad_round requires len(pending_tokens) >= 1")
+    draft_toks = [int(t) for t, _ in draft_plan]
+    k_len = len(draft_toks)
+    rem_cap = max(0, int(max_new_tokens))
+    if rem_cap == 0 or json_matcher.is_stopped():
+        return {
+            "emitted": [],
+            "next_pending": [],
+            "accepted_drafts": 0,
+            "ff_accepted_in_window": 0,
+            "ff_appended_tail": 0,
+            "logit_evals": 0,
+            "kv_keep_inputs": m_pend,
+            "kv_rewound_cols": k_len,
+            "stopped": True,
+            "hit_eos": False,
+        }
+
+    emitted: list[int] = []
+    hist = [int(t) for t in emitted_history]
+    next_pending: list[int] = []
+    accepted_drafts = 0
+    logit_evals = 0
+    stopped = False
+    matcher_consumed = 0
+    try:
+        for j in range(k_len):
+            if json_matcher.is_stopped() or len(emitted) >= rem_cap:
+                stopped = True
+                break
+            logit_evals += 1
+            target_tok = _tracked_pick(j, json_matcher, hist)
+            if target_tok in stop_ids:
+                stopped = True
+                break
+            if not json_matcher.consume_token(target_tok):
+                raise RuntimeError(f"pick_token_fn returned grammar-invalid token {target_tok}")
+            matcher_consumed += 1
+            emitted.append(target_tok)
+            hist.append(target_tok)
+            if target_tok == draft_toks[j]:
+                accepted_drafts += 1
+                if json_matcher.is_stopped() or len(emitted) >= rem_cap:
+                    stopped = True
+                    break
+                continue
+            if json_matcher.is_stopped() or len(emitted) >= rem_cap:
+                stopped = True
+                break
+            next_pending = [target_tok]
+            break
+        else:
+            if not stopped and not json_matcher.is_stopped() and len(emitted) < rem_cap:
+                logit_evals += 1
+                bonus_tok = _tracked_pick(k_len, json_matcher, hist)
+                if bonus_tok in stop_ids:
+                    stopped = True
+                else:
+                    if not json_matcher.consume_token(bonus_tok):
+                        raise RuntimeError(f"bonus pick_token_fn returned grammar-invalid token {bonus_tok}")
+                    matcher_consumed += 1
+                    emitted.append(bonus_tok)
+                    hist.append(bonus_tok)
+                    if json_matcher.is_stopped() or len(emitted) >= rem_cap:
+                        stopped = True
+                    else:
+                        next_pending = [bonus_tok]
+    except BaseException:
+        if matcher_consumed > 0:
+            json_matcher.rollback(matcher_consumed)
+        raise
+
+    return {
+        "emitted": emitted,
+        "next_pending": next_pending,
+        "accepted_drafts": accepted_drafts,
+        "ff_accepted_in_window": 0,
+        "ff_appended_tail": 0,
+        "logit_evals": logit_evals,
+        "kv_keep_inputs": m_pend + accepted_drafts,
+        "kv_rewound_cols": k_len - accepted_drafts,
+        "stopped": stopped,
+        "hit_eos": hit_eos,
+    }
 
 
 def _normalize_per_item_int(
@@ -1246,6 +1606,7 @@ class FastOvisOCREngine:
         normalize_faded_scans: bool | None = None,
         continue_on_truncation: bool | None = None,
         collect_logprob_confidence: bool | str | None = None,
+        ff_splice: bool | None = None,
         _force_loop_breaker: bool = False,
         _loop_retry_depth: int = 0,
         _post_cap_retries: int = 0,
@@ -1286,6 +1647,11 @@ class FastOvisOCREngine:
             getattr(self, "collect_logprob_confidence", "auto")
             if collect_logprob_confidence is None
             else collect_logprob_confidence
+        )
+        eff_ff_splice = _resolve_ovis_ff_splice(
+            ff_splice,
+            temperature=temperature,
+            conf_mode=eff_conf_mode,
         )
         conf_session = (
             _StepConfidenceSession(self._get_confidence_worker())
@@ -1539,7 +1905,8 @@ class FastOvisOCREngine:
         script_head_k = getattr(self, "_script_head_k", None)
         byte_fb_ids: frozenset[int] = getattr(self, "_script_byte_fallback_ids", frozenset())
         page_routed_slice = bool(
-            script_head_k is not None
+            schema is None
+            and script_head_k is not None
             and getattr(self, "script_head_routing", False)
             and hasattr(self.lm, "set_leading_vocab_slice")
             and should_use_latin_head_slice(
@@ -1625,10 +1992,22 @@ class FastOvisOCREngine:
 
         json_gram: GrammarHelper | None = None
         json_matcher: Any | None = None
+        gaad_verifier: ZeroCloneGaaDSpeculativeVerifier | None = None
         if schema is not None:
             schema_norm = normalize_json_schema(schema)
             json_gram = GrammarHelper(self.tokenizer.llguidance_tokenizer(), schema_norm, new_to_old=self._new_to_old)
             json_matcher = json_gram.new_matcher()
+            if callable(getattr(json_matcher, "try_consume_tokens", None)) and callable(
+                getattr(json_matcher, "rollback", None)
+            ):
+                gaad_stop_ids = frozenset(int(t) for t in stop_ids) | frozenset((int(json_gram.eos_token_id),))
+                gaad_verifier = ZeroCloneGaaDSpeculativeVerifier(
+                    gaad_stop_ids,
+                    vocab_size=self.tokenizer.vocab_size,
+                    new_to_old=self._new_to_old,
+                    old_to_new=self._old_to_new,
+                    json_gram=json_gram,
+                )
 
         table_gram: DynamicTableRowGrammar | None = (
             DynamicTableRowGrammar(self.tokenizer.llguidance_tokenizer())
@@ -1847,24 +2226,42 @@ class FastOvisOCREngine:
         hit_eos = False
 
         # Fold any deterministic upfront JSON grammar prefix before sampling first token
+        has_full_vocab_fb = bool(getattr(self.lm, "has_full_vocab_fallback", False))
         pending_tokens: list[int] = []
         if json_matcher is not None and json_gram is not None and json_gram.upfront_ff:
-            for ft in json_gram.upfront_ff:
-                fti = int(ft)
-                if fti in stop_ids or len(gen_ids) >= tok_cap:
-                    hit_eos = fti in stop_ids
-                    break
-                gen_ids.append(fti)
-                pending_tokens.append(fti)
+            if not eff_ff_splice and callable(getattr(json_matcher, "rollback", None)):
+                json_matcher.rollback(len(json_gram.upfront_ff))
+            else:
+                for ft in json_gram.upfront_ff:
+                    fti = int(ft)
+                    if len(gen_ids) >= tok_cap:
+                        break
+                    if fti in stop_ids:
+                        hit_eos = True
+                        break
+                    if not _ovis_can_bypass_ff_token(
+                        fti,
+                        stop_ids=stop_ids,
+                        vocab_size=self.tokenizer.vocab_size,
+                        old_to_new=self._old_to_new,
+                        has_full_vocab_fallback=has_full_vocab_fb,
+                    ):
+                        break
+                    gen_ids.append(fti)
+                    pending_tokens.append(fti)
+                if len(gen_ids) < len(json_gram.upfront_ff) and callable(getattr(json_matcher, "rollback", None)):
+                    json_matcher.rollback(len(json_gram.upfront_ff) - len(gen_ids))
 
-        if not hit_eos and len(gen_ids) < tok_cap:
+        if not hit_eos and len(gen_ids) < tok_cap and not (json_matcher is not None and json_matcher.is_stopped()):
             if pending_tokens:
-                sh_up = self.lm.forward_hidden(
-                    mx.array([pending_tokens], dtype=mx.int32),
-                    cache,
-                    rope_offset_delta=rope_delta,
-                )
-                last_h = sh_up[:, -1:, :]
+                for up_off in range(0, len(pending_tokens), _OVIS_GAAD_MAX_VERIFY_SEQ):
+                    up_chunk = pending_tokens[up_off : up_off + _OVIS_GAAD_MAX_VERIFY_SEQ]
+                    sh_up = self.lm.forward_hidden(
+                        mx.array([up_chunk], dtype=mx.int32),
+                        cache,
+                        rope_offset_delta=rope_delta,
+                    )
+                    last_h = sh_up[:, -1:, :]
                 logits0_mx = self.lm.project_logits(last_h)
                 idx0_val, stats0_val, logits0_2d = _eval_logits_argmax(logits0_mx, last_h)
                 pending_tokens = []
@@ -1890,12 +2287,22 @@ class FastOvisOCREngine:
                 if json_matcher is not None:
                     json_matcher.consume_token(first_tok)
                     if not json_matcher.is_stopped():
-                        ff = [int(t) for t in json_matcher.compute_ff_tokens() if int(t) not in stop_ids]
-                        if ff:
-                            used = ff[: max(0, tok_cap - len(gen_ids))]
-                            json_matcher.consume_tokens(used)
-                            gen_ids.extend(used)
-                            pending_tokens.extend(used)
+                        if eff_ff_splice:
+                            ff = _take_bypassable_ovis_ff(
+                                json_matcher,
+                                stop_ids,
+                                vocab_size=self.tokenizer.vocab_size,
+                                old_to_new=self._old_to_new,
+                                has_full_vocab_fallback=has_full_vocab_fb,
+                            )
+                            if ff:
+                                used = ff[: max(0, tok_cap - len(gen_ids))]
+                                if used:
+                                    json_matcher.consume_tokens(used)
+                                    gen_ids.extend(used)
+                                    pending_tokens.extend(used)
+                                    if json_matcher.is_stopped():
+                                        pending_tokens = []
                     else:
                         pending_tokens = []
                 elif table_gram is not None:
@@ -1957,7 +2364,163 @@ class FastOvisOCREngine:
                         break
                 next_loop_check = len(gen_ids) + 8
             rem = tok_cap - len(gen_ids)
-            if drafter is not None and len(pending_tokens) == 1 and rem >= 2:
+            if (
+                drafter is not None
+                and json_matcher is not None
+                and json_gram is not None
+                and gaad_verifier is not None
+                and rem >= 2
+            ):
+                # Keep every verify forward pass `<= _OVIS_GAAD_MAX_VERIFY_SEQ` (16) so FP32 GDN
+                # stays strictly on the 0.0 ULP exact-order decode kernel.
+                if len(pending_tokens) >= _OVIS_GAAD_MAX_VERIFY_SEQ:
+                    pend_prefix = pending_tokens[:-1]
+                    for p_off in range(0, len(pend_prefix), _OVIS_GAAD_MAX_VERIFY_SEQ):
+                        p_chunk = pend_prefix[p_off : p_off + _OVIS_GAAD_MAX_VERIFY_SEQ]
+                        _ = self.lm.forward_hidden(
+                            mx.array([p_chunk], dtype=mx.int32),
+                            cache,
+                            rope_offset_delta=rope_delta,
+                        )
+                    pending_tokens = [pending_tokens[-1]]
+                if eff_ff_splice:
+                    _sync_pld_committed_state(drafter, gen_ids, mode=eff_spec)
+                draft_plan = _plan_ovis_json_gaad_drafts(
+                    gaad_verifier,
+                    json_matcher,
+                    gen_ids,
+                    drafter,
+                    mode=eff_spec,
+                    k_draft=k_draft,
+                    rem=rem,
+                    ff_splice=eff_ff_splice,
+                    pending_len=len(pending_tokens),
+                    max_verify_len=_OVIS_GAAD_MAX_VERIFY_SEQ,
+                )
+                if draft_plan:
+                    draft_toks = [int(t) for t, _ in draft_plan]
+                    m_pend = len(pending_tokens)
+                    k_len = len(draft_toks)
+                    drafted_tokens += k_len
+                    verify_passes += 1
+
+                    seq = [int(t) for t in pending_tokens] + draft_toks
+                    inp = mx.array([seq], dtype=mx.int32)
+                    kv_prev_offsets: list[int] = []
+                    for entry in cache:
+                        if isinstance(entry, GrowingKVCache):
+                            kv_prev_offsets.append(entry.offset)
+                        elif isinstance(entry, DeltaSlotCache):
+                            entry.record_verify_trace = True
+
+                    conv_k = self.lm.cfg.linear_conv_kernel_dim
+                    gaad_emitted_n = 0
+                    try:
+                        hidden = self.lm.forward_hidden(inp, cache, rope_offset_delta=rope_delta)
+                        verify_hidden = hidden[:, m_pend - 1 :, :]
+                        logits = self.lm.project_logits(verify_hidden)
+                        logits_2d = logits[0]
+                        if vocab_limit is not None and int(logits_2d.shape[-1]) > int(vocab_limit):
+                            logits_2d = logits_2d[:, : int(vocab_limit)]
+                        if need_conf:
+                            idx_mx, stats_mx = gpu_argmax_conf(logits_2d)
+                            mx.eval(verify_hidden, idx_mx, stats_mx)  # guard: allow-eval
+                            idx_list = idx_mx.tolist()  # guard: allow-sync
+                            stats_list: list[list[float]] | None = stats_mx.tolist()  # guard: allow-sync
+                        else:
+                            idx_mx = gpu_argmax_nan(logits_2d)
+                            mx.eval(verify_hidden, idx_mx)  # guard: allow-eval
+                            idx_list = idx_mx.tolist()  # guard: allow-sync
+                            stats_list = None
+
+                        def _lazy_gaad_row(row_src: mx.array) -> np.ndarray:
+                            row_f32 = row_src.astype(mx.float32)
+                            mx.eval(row_f32)  # guard: allow-eval
+                            return np.asarray(row_f32)  # guard: allow-sync
+
+                        def _pick_gaad_slot(slot_j: int, cur_matcher: Any, hist: list[int]) -> int:
+                            raw_idx = int(idx_list[slot_j])
+                            raw_row = stats_list[slot_j] if stats_list is not None else None
+                            st_i = (
+                                (float(raw_row[0]), float(raw_row[1]), float(raw_row[2]))
+                                if (need_conf and raw_row is not None)
+                                else None
+                            )
+                            row_mx = logits_2d[slot_j]
+                            return _pick_token_gpu(
+                                raw_idx,
+                                st_i,
+                                lambda r=row_mx: _lazy_gaad_row(r),
+                                hidden_1d=verify_hidden[0, slot_j],
+                                recent_tokens=hist,
+                                json_matcher_override=cur_matcher,
+                            )
+
+                        gaad_res = _verify_ovis_json_gaad_round(
+                            gaad_verifier,
+                            json_matcher,
+                            pending_tokens,
+                            draft_plan,
+                            _pick_gaad_slot,
+                            emitted_history=gen_ids,
+                            max_new_tokens=rem,
+                            ff_splice=eff_ff_splice,
+                            has_full_vocab_fallback=has_full_vocab_fb,
+                        )
+                        gaad_emitted_n = len(gaad_res["emitted"])
+                        consumed_inputs = int(gaad_res["kv_keep_inputs"])
+                        total_verify_len = m_pend + k_len
+                        if consumed_inputs == total_verify_len:
+                            full_eval: list[mx.array] = []
+                            for entry in cache:
+                                if isinstance(entry, DeltaSlotCache):
+                                    had_tree_wy = entry._tree_wy_pending is not None
+                                    entry.commit_full_accepted(conv_k)
+                                    if had_tree_wy:
+                                        full_eval.extend(entry.eval_arrays())
+                            if full_eval:
+                                mx.eval(*full_eval)  # guard: allow-eval
+                        else:
+                            kv_idx = 0
+                            for entry in cache:
+                                if isinstance(entry, GrowingKVCache):
+                                    entry.rewind_to(kv_prev_offsets[kv_idx] + consumed_inputs)
+                                    kv_idx += 1
+                                elif isinstance(entry, DeltaSlotCache):
+                                    entry.rollback_to_accepted(consumed_inputs, conv_k)
+                            to_eval: list[mx.array] = []
+                            for entry in cache:
+                                if isinstance(entry, DeltaSlotCache):
+                                    to_eval.extend(entry.eval_arrays())
+                            if to_eval:
+                                mx.eval(*to_eval)  # guard: allow-eval
+                    except BaseException:
+                        if gaad_emitted_n > 0:
+                            json_matcher.rollback(gaad_emitted_n)
+                        kv_idx = 0
+                        for entry in cache:
+                            if isinstance(entry, GrowingKVCache) and kv_idx < len(kv_prev_offsets):
+                                entry.rewind_to(kv_prev_offsets[kv_idx])
+                                kv_idx += 1
+                            elif isinstance(entry, DeltaSlotCache):
+                                if entry._verify_trace is not None or entry._tree_wy_pending is not None:
+                                    entry.rollback_to_accepted(0, conv_k)
+                                else:
+                                    entry.record_verify_trace = False
+                        raise
+
+                    accepted_draft_tokens += int(gaad_res["accepted_drafts"])
+                    gen_ids.extend(gaad_res["emitted"])
+                    if eff_ff_splice:
+                        _advance_pld_cursor_committed(drafter, gen_ids, mode=eff_spec)
+                    if gaad_res["hit_eos"]:
+                        hit_eos = True
+                    next_pending = list(gaad_res["next_pending"])
+                    if hit_eos or gaad_res["stopped"] or not next_pending or len(gen_ids) >= tok_cap:
+                        break
+                    pending_tokens = next_pending
+                    continue
+            elif drafter is not None and len(pending_tokens) == 1 and rem >= 2:
                 drafts = drafter.draft(gen_ids, mode=eff_spec, max_k=min(k_draft, rem - 1))
                 if json_matcher is not None and json_gram is not None and drafts:
                     drafts = _filter_json_safe_drafts(
@@ -2041,8 +2604,14 @@ class FastOvisOCREngine:
                                     next_pending = []
                                     break
                                 continue
-                            if last_e:
-                                ff = [int(t) for t in json_matcher.compute_ff_tokens() if int(t) not in stop_ids]
+                            if last_e and eff_ff_splice:
+                                ff = _take_bypassable_ovis_ff(
+                                    json_matcher,
+                                    stop_ids,
+                                    vocab_size=self.tokenizer.vocab_size,
+                                    old_to_new=self._old_to_new,
+                                    has_full_vocab_fallback=has_full_vocab_fb,
+                                )
                                 if ff:
                                     used = ff[: max(0, tok_cap - len(gen_ids))]
                                     if used:
@@ -2068,6 +2637,16 @@ class FastOvisOCREngine:
                     pending_tokens = next_pending
                     continue
 
+            if len(pending_tokens) > _OVIS_GAAD_MAX_VERIFY_SEQ:
+                ord_prefix = pending_tokens[:-1]
+                for o_off in range(0, len(ord_prefix), _OVIS_GAAD_MAX_VERIFY_SEQ):
+                    o_chunk = ord_prefix[o_off : o_off + _OVIS_GAAD_MAX_VERIFY_SEQ]
+                    _ = self.lm.forward_hidden(
+                        mx.array([o_chunk], dtype=mx.int32),
+                        cache,
+                        rope_offset_delta=rope_delta,
+                    )
+                pending_tokens = [pending_tokens[-1]]
             step_arr = mx.array([pending_tokens], dtype=mx.int32)
             sh = self.lm.forward_hidden(step_arr, cache, rope_offset_delta=rope_delta)
             last_h = sh[:, -1:, :]
@@ -2097,12 +2676,23 @@ class FastOvisOCREngine:
                 if json_matcher.is_stopped():
                     pending_tokens = []
                     break
-                ff = [int(t) for t in json_matcher.compute_ff_tokens() if int(t) not in stop_ids]
-                if ff:
-                    used = ff[: max(0, tok_cap - len(gen_ids))]
-                    json_matcher.consume_tokens(used)
-                    gen_ids.extend(used)
-                    pending_tokens.extend(used)
+                if eff_ff_splice:
+                    ff = _take_bypassable_ovis_ff(
+                        json_matcher,
+                        stop_ids,
+                        vocab_size=self.tokenizer.vocab_size,
+                        old_to_new=self._old_to_new,
+                        has_full_vocab_fallback=has_full_vocab_fb,
+                    )
+                    if ff:
+                        used = ff[: max(0, tok_cap - len(gen_ids))]
+                        if used:
+                            json_matcher.consume_tokens(used)
+                            gen_ids.extend(used)
+                            pending_tokens.extend(used)
+                            if json_matcher.is_stopped():
+                                pending_tokens = []
+                                break
             elif table_gram is not None:
                 ff = _consume_table_token_and_ff(
                     table_gram,
@@ -2222,6 +2812,7 @@ class FastOvisOCREngine:
                 normalize_faded_scans=do_norm_scan,
                 continue_on_truncation=do_cont_trunc,
                 collect_logprob_confidence=collect_logprob_confidence,
+                ff_splice=ff_splice,
                 _force_loop_breaker=retry_lb,
                 _loop_retry_depth=int(_loop_retry_depth) + 1,
                 _post_cap_retries=int(_post_cap_retries) + (1 if post_cap_abort else 0),
@@ -2916,6 +3507,7 @@ class FastOvisOCREngine:
         normalize_faded_scans: bool | None = None,
         continue_on_truncation: bool | None = None,
         collect_logprob_confidence: bool | str | None = None,
+        ff_splice: bool | None = None,
     ) -> list[OCRResult]:
         """Process multiple images: true `B >= 2` batched VLM waves or double-buffered ANE+PLD when `B=1`."""
         if not sources:
@@ -2993,8 +3585,21 @@ class FastOvisOCREngine:
                 return max_px_per_item[pos_i]
             return max_px_scalar
 
+        eff_conf_batch = _normalize_confidence_mode(
+            getattr(self, "collect_logprob_confidence", "auto")
+            if collect_logprob_confidence is None
+            else collect_logprob_confidence
+        )
+        force_b1_for_ff_splice = any(sc is not None for sc in schema_seq) and (
+            not _resolve_ovis_ff_splice(
+                ff_splice,
+                temperature=temperature,
+                conf_mode=eff_conf_batch,
+            )
+        )
+
         # Single image or explicit B=1 path keeps double-buffered ANE Vision + B=1 PLD fast path
-        if n_sources == 1 or eff_bs <= 1:
+        if n_sources == 1 or eff_bs <= 1 or force_b1_for_ff_splice:
             need_ane_prepass = do_orient or (do_zoom_req and any(sc is None for sc in schema_seq)) or spec_req in ("auto", "vision+self")
             if n_sources == 1 or eff_deskew != "off" or not need_ane_prepass or all(p is not None for p in pre_seq):
                 return [
@@ -3025,6 +3630,7 @@ class FastOvisOCREngine:
                         normalize_faded_scans=do_norm_scan,
                         continue_on_truncation=do_cont_trunc,
                         collect_logprob_confidence=collect_logprob_confidence,
+                        ff_splice=ff_splice,
                     )
                     for pos_i, (src, idx, pre, pr_i, sc_i, nat_i) in enumerate(
                         zip(sources, indices, pre_seq, prompt_seq, schema_seq, native_seq)
@@ -3073,6 +3679,7 @@ class FastOvisOCREngine:
                             normalize_faded_scans=do_norm_scan,
                             continue_on_truncation=do_cont_trunc,
                             collect_logprob_confidence=collect_logprob_confidence,
+                            ff_splice=ff_splice,
                         )
                     )
                     if nxt_fut is not None:
@@ -3515,6 +4122,7 @@ class FastOvisOCREngine:
                     normalize_faded_scans=do_norm_scan,
                     continue_on_truncation=do_cont_trunc,
                     collect_logprob_confidence=collect_logprob_confidence,
+                    ff_splice=ff_splice,
                     _force_loop_breaker=retry_lb,
                     _loop_retry_depth=1,
                     _post_cap_retries=1 if post_cap_abort else 0,
