@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import gc
 import json
@@ -55,7 +55,11 @@ from fast_shared.prefix_tree import (
     snapshot_boundaries,
 )
 from fast_shared.runtime_lessons import LiveMemoryGovernor
-from fast_shared.suffix_drafter import SessionSuffixTree
+from fast_shared.suffix_drafter import (
+    MOE_SUFFIX_MAX_DRAFT_K,
+    CascadeRouterState,
+    SessionSuffixTree,
+)
 
 from .gdn_kernels import dequantize_gdn_state_ef4, quantize_gdn_state_ef4
 from .model import (
@@ -75,8 +79,19 @@ from .multimodal_batch import (
     pack_length_waves,
 )
 from .mtp_drafter import (
+    CASCADE_SUFFIX_MIN_MATCH_LEN,
+    DEFAULT_MAX_PENDING_CATCHUP,
+    DENSE_SUFFIX_MAX_DRAFT_K,
+    Qwen3MtpCatchupController,
     Qwen3MtpDrafter,
+    _fn_accepts_kwarg,
+    _require_non_bool_int,
+    _restore_target_cache,
+    _snapshot_target_cache,
+    draft_suffix_candidates_qwen3,
     recommended_draft_k,
+    resolve_qwen3_vision_excluded_ids,
+    sanitize_suffix_tokens,
     should_use_speculative_qwen,
     verify_draft_sequence_b1,
 )
@@ -354,6 +369,20 @@ def _resolve_qwen3_thinking_budget(
     return eff_budget, False
 
 
+_DEFAULT_AUTO_SUFFIX_CASCADE: bool = True
+_MAX_SESSION_DRAFTER_BYTES: int = 4 * 1024 * 1024
+
+
+def _normalize_suffix_cascade(suffix_cascade: bool | str | None) -> bool | None:
+    if suffix_cascade is None or suffix_cascade == "auto":
+        return None
+    if isinstance(suffix_cascade, bool):
+        return suffix_cascade
+    raise ValueError(
+        f"suffix_cascade must be None, 'auto', False, or True; got {suffix_cascade!r}"
+    )
+
+
 def should_use_session_suffix_b1_qwen(
     model: Any,
     *,
@@ -363,20 +392,26 @@ def should_use_session_suffix_b1_qwen(
     has_native_mtp: bool = False,
     collect_telemetry: bool = False,
     has_session_context: bool = False,
+    allow_cascade: bool = False,
 ) -> bool:
-    """Strict `B == 1` dense-only gate for promoted `SessionSuffixTree(linear_only=True, adaptive_gate=True)`.
+    """Strict `B == 1` gate for promoted `SessionSuffixTree(linear_only=True, adaptive_gate=True)`.
 
-    Hard-excludes sparse MoE (`cfg.is_moe`), `B != 1`, `temperature > 0.0`, `speculative=False`, and
-    `collect_telemetry=True`. Yields to active native `Qwen3MtpDrafter` (`has_native_mtp=True`).
-    In `auto` mode (`speculative=None`), activates automatically on dense `>= 2B` Qwen3.5 (`hidden_size >= 2048`,
-    excluding `<= 0.8B` per kill-list) or when an explicit `session_id` / `session_drafter` is provided.
+    Hard-excludes `B != 1`, `temperature > 0.0`, `speculative=False`, and `collect_telemetry=True`.
+    In standalone mode (`allow_cascade=False`), excludes sparse MoE (`cfg.is_moe`) and yields to
+    active native `Qwen3MtpDrafter` (`has_native_mtp=True`), activating automatically on dense `>= 2B`
+    Qwen3.5 (`hidden_size >= 2048`, excluding `<= 0.8B` per kill-list) or when `session_id` /
+    `session_drafter` is provided.
+    In cascade mode (`allow_cascade=True` with `has_native_mtp=True`), enables `SessionSuffixTree`
+    in front of native neural MTP on both dense (`k_suffix<=7` / `W=8`) and MoE (`k_suffix<=3` /
+    `L_q<=4` Dinkelbach) models.
     """
     if int(batch_size) != 1 or float(temperature) > 0.0 or speculative is False or bool(collect_telemetry):
         return False
     cfg = getattr(model, "cfg", None)
-    if bool(getattr(cfg, "is_moe", False)):
-        return False
+    is_moe = bool(getattr(cfg, "is_moe", False) or int(getattr(cfg, "num_experts", 0) or 0) > 1)
     if bool(has_native_mtp):
+        return bool(allow_cascade)
+    if is_moe:
         return False
     if speculative is True or bool(has_session_context):
         return True
@@ -434,7 +469,8 @@ class FastQwen3Engine:
         prefix_disk_snapshot_stride: int = 2,
         prefix_disk_snapshot_precision: str = "fp32",
         prefix_disk_snapshot_codec: str = "auto",
-        session_drafter_max_bytes: int = 4 * 1024 * 1024,
+        suffix_cascade: bool | str | None = "auto",
+        session_drafter_max_bytes: int = _MAX_SESSION_DRAFTER_BYTES,
         max_drafter_sessions: int = 8,
         kv_i8: bool | str = "auto",
         kv_sketch_k: int | None = None,
@@ -455,6 +491,20 @@ class FastQwen3Engine:
             raise ValueError(
                 f"Unsupported l5_backend={l5_backend!r}; expected 'auto', 'nax', or 'simdgroup'"
             )
+        norm_suffix_cascade = _normalize_suffix_cascade(suffix_cascade)
+        if (
+            isinstance(session_drafter_max_bytes, (bool, np.bool_))
+            or int(session_drafter_max_bytes) < 65_536
+            or int(session_drafter_max_bytes) > _MAX_SESSION_DRAFTER_BYTES
+        ):
+            raise ValueError(
+                "session_drafter_max_bytes must be in [65536, 4194304]; "
+                f"got {session_drafter_max_bytes!r}"
+            )
+        if isinstance(max_drafter_sessions, (bool, np.bool_)) or int(max_drafter_sessions) < 1:
+            raise ValueError(
+                f"max_drafter_sessions must be >= 1; got {max_drafter_sessions!r}"
+            )
         self.paths: Qwen3Paths = resolve_paths(home)
         self.default_mode = str(default_mode)
         self.default_enable_thinking = bool(default_enable_thinking)
@@ -474,10 +524,13 @@ class FastQwen3Engine:
         self._lock = threading.RLock()
         self._grammar_cache: OrderedDict[tuple[str, bool | None], GrammarHelper] = OrderedDict()
         self._prefix_cache: OrderedDict[tuple[int, ...], HybridPrefixSnapshot] = OrderedDict()
-        self._session_drafter_max_bytes: int = max(65_536, int(session_drafter_max_bytes))
-        self._max_drafter_sessions: int = max(1, int(max_drafter_sessions))
+        self._suffix_cascade_policy: bool | None = norm_suffix_cascade
+        self._session_drafter_max_bytes: int = int(session_drafter_max_bytes)
+        self._max_drafter_sessions: int = int(max_drafter_sessions)
         self._session_drafters: OrderedDict[str, SessionSuffixTree] = OrderedDict()
         self._ephemeral_suffix_drafter: SessionSuffixTree | None = None
+        self._active_stream: bool = False
+        self.last_spec_stats: dict[str, Any] | None = None
         self._vision_model: Any | None = None
         self._memory_governor = LiveMemoryGovernor(min_b_slots=1)
 
@@ -631,48 +684,82 @@ class FastQwen3Engine:
         mx.eval(logits)
         mx.clear_cache()
 
+    def _engine_lock(self) -> Any:
+        lock = getattr(self, "_lock", None)
+        return lock if lock is not None else nullcontext()
+
+    def _check_no_active_stream(self, op_name: str) -> None:
+        """Fail closed if a `generate_stream` generator is currently active on this engine."""
+        if getattr(self, "_active_stream", False):
+            raise RuntimeError(
+                f"Cannot call {op_name} while a generate_stream is active on this engine"
+            )
+
+    @contextmanager
+    def _no_active_stream_scope(self, op_name: str) -> Iterator[None]:
+        self._check_no_active_stream(op_name)
+        yield
+
+    @contextmanager
+    def _stream_scope(self) -> Iterator[None]:
+        """Fail closed on same-thread re-entrant `generate_stream` interleaving."""
+        if getattr(self, "_active_stream", False):
+            raise RuntimeError(
+                "Concurrent or re-entrant generate_stream iteration on the same "
+                "FastQwen3Engine is not supported"
+            )
+        self._active_stream = True
+        try:
+            yield
+        finally:
+            self._active_stream = False
+
     def _on_memory_shed(self, *_args: Any) -> None:
-        self._grammar_cache.clear()
-        self._prefix_cache.clear()
-        self.clear_session_drafters()
-        if self.prefix_tree is not None:
-            self.prefix_tree.clear()
-        if hasattr(self, "model") and hasattr(self.model, "clear_mpp_packed_weights"):
-            self.model.clear_mpp_packed_weights()
+        with self._engine_lock():
+            self._grammar_cache.clear()
+            self._prefix_cache.clear()
+            if not getattr(self, "_active_stream", False):
+                self.clear_session_drafters()
+            if self.prefix_tree is not None:
+                self.prefix_tree.clear()
+            if hasattr(self, "model") and hasattr(self.model, "clear_mpp_packed_weights"):
+                self.model.clear_mpp_packed_weights()
 
     def close(self) -> None:
-        cb = getattr(self, "_governor_shed_cb", None)
-        if cb is not None and hasattr(self, "_memory_governor"):
-            self._memory_governor.unregister_shed_callback(cb)
-        self._prefix_cache.clear()
-        self.clear_session_drafters()
-        if self.prefix_tree is not None:
-            if getattr(self.prefix_tree, "disk_store", None) is not None:
+        with self._engine_lock():
+            self._check_no_active_stream("close")
+            cb = getattr(self, "_governor_shed_cb", None)
+            if cb is not None and hasattr(self, "_memory_governor"):
+                self._memory_governor.unregister_shed_callback(cb)
+            self._prefix_cache.clear()
+            self.clear_session_drafters()
+            if self.prefix_tree is not None:
+                if getattr(self.prefix_tree, "disk_store", None) is not None:
+                    try:
+                        self.prefix_tree.flush_to_disk()
+                    except Exception:
+                        pass
+                self.prefix_tree.clear()
+            self._grammar_cache.clear()
+            self._vision_model = None
+            if hasattr(self, "model"):
+                if hasattr(self.model, "close"):
+                    self.model.close()
+                elif hasattr(self.model, "clear_mpp_packed_weights"):
+                    self.model.clear_mpp_packed_weights()
+            gc.collect()
+            prev_cl = getattr(self, "_prev_cache_limit", None)
+            if prev_cl is not None and hasattr(mx, "set_cache_limit"):
                 try:
-                    self.prefix_tree.flush_to_disk()
+                    mx.set_cache_limit(prev_cl)
                 except Exception:
                     pass
-            self.prefix_tree.clear()
-        self._grammar_cache.clear()
-        self._vision_model = None
-        if hasattr(self, "model"):
-            if hasattr(self.model, "close"):
-                self.model.close()
-            elif hasattr(self.model, "clear_mpp_packed_weights"):
-                self.model.clear_mpp_packed_weights()
-        gc.collect()
-        prev_cl = getattr(self, "_prev_cache_limit", None)
-        if prev_cl is not None and hasattr(mx, "set_cache_limit"):
-            try:
-                mx.set_cache_limit(prev_cl)
-            except Exception:
-                pass
-            self._prev_cache_limit = None
-        prev_wl = getattr(self, "_prev_wired_limit", None)
-        if prev_wl is not None:
-            restore_wired_limit(prev_wl, mx_mod=mx)
-            self._prev_wired_limit = None
-        mx.clear_cache()
+                self._prev_cache_limit = None
+            prev_wl = getattr(self, "_prev_wired_limit", None)
+            if prev_wl is not None:
+                restore_wired_limit(prev_wl, mx_mod=mx)
+                self._prev_wired_limit = None
+            mx.clear_cache()
 
     def __enter__(self) -> FastQwen3Engine:
         return self
@@ -782,7 +869,7 @@ class FastQwen3Engine:
             sessions = OrderedDict()
             self._session_drafters = sessions
         if not hasattr(self, "_session_drafter_max_bytes"):
-            self._session_drafter_max_bytes = 4 * 1024 * 1024
+            self._session_drafter_max_bytes = _MAX_SESSION_DRAFTER_BYTES
         if not hasattr(self, "_max_drafter_sessions"):
             self._max_drafter_sessions = 8
         if not hasattr(self, "_ephemeral_suffix_drafter"):
@@ -791,32 +878,41 @@ class FastQwen3Engine:
 
     def get_or_create_session_drafter(self, session_id: str) -> SessionSuffixTree:
         """Return (or lazily allocate) a bounded-LRU `SessionSuffixTree` (`<=4 MiB`) for `session_id`."""
-        sessions = self._ensure_session_drafter_state()
-        sid = str(session_id)
-        existing = sessions.get(sid)
-        if existing is not None:
-            sessions.move_to_end(sid)
-            return existing
-        max_sess = max(1, int(getattr(self, "_max_drafter_sessions", 8)))
-        while len(sessions) >= max_sess:
-            sessions.popitem(last=False)
-        max_b = max(65_536, int(getattr(self, "_session_drafter_max_bytes", 4 * 1024 * 1024)))
-        drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
-        sessions[sid] = drafter
-        return drafter
+        with self._engine_lock():
+            sessions = self._ensure_session_drafter_state()
+            sid = str(session_id)
+            existing = sessions.get(sid)
+            if existing is not None:
+                sessions.move_to_end(sid)
+                return existing
+            max_sess = max(1, int(getattr(self, "_max_drafter_sessions", 8)))
+            while len(sessions) >= max_sess:
+                sessions.popitem(last=False)
+            max_b = max(
+                65_536,
+                min(
+                    _MAX_SESSION_DRAFTER_BYTES,
+                    int(getattr(self, "_session_drafter_max_bytes", _MAX_SESSION_DRAFTER_BYTES)),
+                ),
+            )
+            drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
+            sessions[sid] = drafter
+            return drafter
 
     def clear_session_drafters(self, session_id: str | None = None) -> int:
         """Clear one `session_id` or all cached `SessionSuffixTree` buffers (and ephemeral buffer)."""
-        sessions = getattr(self, "_session_drafters", None)
-        if session_id is not None:
-            if sessions is None:
-                return 0
-            return 1 if sessions.pop(str(session_id), None) is not None else 0
-        freed = len(sessions) if sessions is not None else 0
-        if sessions is not None:
-            sessions.clear()
-        self._ephemeral_suffix_drafter = None
-        return freed
+        with self._engine_lock():
+            self._check_no_active_stream("clear_session_drafters")
+            sessions = getattr(self, "_session_drafters", None)
+            if session_id is not None:
+                if sessions is None:
+                    return 0
+                return 1 if sessions.pop(str(session_id), None) is not None else 0
+            freed = len(sessions) if sessions is not None else 0
+            if sessions is not None:
+                sessions.clear()
+            self._ephemeral_suffix_drafter = None
+            return freed
 
     def reset_session_drafters(self, session_id: str | None = None) -> int:
         """Alias for `clear_session_drafters` resetting cached per-session suffix drafters."""
@@ -828,15 +924,53 @@ class FastQwen3Engine:
         session_drafter: SessionSuffixTree | None = None,
         session_id: str | None = None,
     ) -> tuple[SessionSuffixTree, bool]:
-        if session_drafter is not None:
-            return session_drafter, True
-        if session_id is not None:
-            return self.get_or_create_session_drafter(session_id), True
-        self._ensure_session_drafter_state()
-        if self._ephemeral_suffix_drafter is None:
-            max_b = max(65_536, int(getattr(self, "_session_drafter_max_bytes", 4 * 1024 * 1024)))
-            self._ephemeral_suffix_drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
-        return self._ephemeral_suffix_drafter, False
+        with self._engine_lock():
+            if session_drafter is not None:
+                return session_drafter, True
+            if session_id is not None:
+                return self.get_or_create_session_drafter(session_id), True
+            self._ensure_session_drafter_state()
+            if self._ephemeral_suffix_drafter is None:
+                max_b = max(
+                    65_536,
+                    min(
+                        _MAX_SESSION_DRAFTER_BYTES,
+                        int(getattr(self, "_session_drafter_max_bytes", _MAX_SESSION_DRAFTER_BYTES)),
+                    ),
+                )
+                self._ephemeral_suffix_drafter = SessionSuffixTree(max_bytes=max_b, adaptive_gate=True)
+            else:
+                self._ephemeral_suffix_drafter.reset_session()
+            return self._ephemeral_suffix_drafter, False
+
+    def _resolve_cascade_drafter(
+        self,
+        *,
+        suffix_cascade: bool | str | None = None,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
+    ) -> tuple[SessionSuffixTree | None, bool]:
+        """Resolve `SessionSuffixTree` for Suffix->MTP cascade honoring engine/request opt-in precedence."""
+        req_policy = _normalize_suffix_cascade(suffix_cascade)
+        if req_policy is False:
+            return None, False
+        with self._engine_lock():
+            if req_policy is True:
+                eff_enabled = True
+            else:
+                eng_policy = getattr(self, "_suffix_cascade_policy", None)
+                if eng_policy is False:
+                    eff_enabled = False
+                elif eng_policy is True or session_drafter is not None or session_id is not None:
+                    eff_enabled = True
+                else:
+                    eff_enabled = bool(_DEFAULT_AUTO_SUFFIX_CASCADE)
+            if not eff_enabled:
+                return None, False
+            return self._resolve_session_suffix_drafter(
+                session_drafter=session_drafter,
+                session_id=session_id,
+            )
 
     def _restore_from_tree_and_advance_chunks(
         self,
@@ -1758,7 +1892,7 @@ class FastQwen3Engine:
         hidden = self._prefill_tail_chunked(cache, tail_ids)
         return cache, hidden, tail_ids
 
-    def _decode_single(
+    def _iter_decode_single(
         self,
         prompt_ids: list[int],
         *,
@@ -1783,11 +1917,64 @@ class FastQwen3Engine:
         allow_ff_jump: bool = False,
         allow_session_suffix: bool = True,
         spec_stats: dict[str, Any] | None = None,
-    ) -> GenerationItem:
+        suffix_cascade: bool | str | None = None,
+        suffix_max_draft_k: int | None = None,
+        suffix_min_match_len: int | None = None,
+        cascade_hysteresis_k0: int = 1,
+        max_pending_catchup: int = DEFAULT_MAX_PENDING_CATCHUP,
+        suffix_excluded_ids: AbstractSet[int] | None = None,
+        mtp_exact_catchup: bool = False,
+    ) -> Iterator[tuple[list[int], GenerationItem | None]]:
+        """Stream verified token batches and final `GenerationItem` for `B == 1` decode (+ Suffix->MTP cascade)."""
+        eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
+        if eff_max_tokens < 0:
+            raise ValueError(f"max_tokens must be >= 0, got {max_tokens}")
+        req_cascade_policy = _normalize_suffix_cascade(suffix_cascade)
+        is_moe = bool(
+            getattr(self.model.cfg, "is_moe", False)
+            or int(getattr(self.model.cfg, "num_experts", 0) or 0) > 1
+        )
+        hard_suffix_k = MOE_SUFFIX_MAX_DRAFT_K if is_moe else DENSE_SUFFIX_MAX_DRAFT_K
+        if suffix_max_draft_k is not None:
+            eff_user_max_k: int | None = _require_non_bool_int(suffix_max_draft_k, "suffix_max_draft_k")
+            if not (1 <= eff_user_max_k <= hard_suffix_k):
+                raise ValueError(
+                    f"suffix_max_draft_k must be in [1, {hard_suffix_k}] for is_moe={is_moe}; "
+                    f"got {suffix_max_draft_k}"
+                )
+        else:
+            eff_user_max_k = None
+        if suffix_min_match_len is not None:
+            eff_user_min_match: int | None = _require_non_bool_int(suffix_min_match_len, "suffix_min_match_len")
+            if eff_user_min_match < 2:
+                raise ValueError(f"suffix_min_match_len must be >= 2; got {suffix_min_match_len}")
+        else:
+            eff_user_min_match = None
+        eff_hysteresis_k0 = _require_non_bool_int(cascade_hysteresis_k0, "cascade_hysteresis_k0")
+        if eff_hysteresis_k0 < 1:
+            raise ValueError(f"cascade_hysteresis_k0 must be >= 1; got {cascade_hysteresis_k0}")
+        eff_max_pending_catchup = _require_non_bool_int(max_pending_catchup, "max_pending_catchup")
+        if eff_max_pending_catchup < 1:
+            raise ValueError(f"max_pending_catchup must be >= 1; got {max_pending_catchup}")
+        eff_excluded_suffix_ids = resolve_qwen3_vision_excluded_ids(self.tokenizer, suffix_excluded_ids)
+
         rng = np.random.default_rng(int(seed)) if seed is not None else None
         matcher = gram.new_matcher() if gram is not None else None
         telemetry: list[dict[str, float]] | None = [] if collect_telemetry else None
         single_mask_fallbacks = 0
+
+        if eff_max_tokens <= 0:
+            self.last_spec_stats = None
+            yield [], self._finalize_item(
+                prompt_tokens=len(prompt_ids),
+                answer_ids=[],
+                reasoning_text=None,
+                hit_max_tokens=not (matcher is not None and matcher.is_accepting()),
+                schema_obj=schema_obj,
+                telemetry=telemetry,
+            )
+            return
+
         folded_ff: list[int] = []
         if thinking_budget <= 0 and matcher is not None and gram is not None and gram.upfront_ff:
             hit_stop_up = False
@@ -1797,12 +1984,14 @@ class FastQwen3Engine:
                     hit_stop_up = True
                     break
                 folded_ff.append(ti)
-            if len(folded_ff) >= max_tokens:
-                cap_ff = folded_ff[:max_tokens]
-                is_done_ok = len(folded_ff) == max_tokens and (
+            if len(folded_ff) >= eff_max_tokens:
+                cap_ff = folded_ff[:eff_max_tokens]
+                is_done_ok = len(folded_ff) == eff_max_tokens and (
                     hit_stop_up or (matcher.is_stopped() and matcher.is_accepting())
                 )
-                return self._finalize_item(
+                if cap_ff:
+                    yield list(cap_ff), None
+                yield [], self._finalize_item(
                     prompt_tokens=len(prompt_ids),
                     answer_ids=cap_ff,
                     reasoning_text=None,
@@ -1810,8 +1999,11 @@ class FastQwen3Engine:
                     schema_obj=schema_obj,
                     telemetry=telemetry,
                 )
+                return
             if hit_stop_up or matcher.is_stopped():
-                return self._finalize_item(
+                if folded_ff:
+                    yield list(folded_ff), None
+                yield [], self._finalize_item(
                     prompt_tokens=len(prompt_ids),
                     answer_ids=folded_ff,
                     reasoning_text=None,
@@ -1819,9 +2011,10 @@ class FastQwen3Engine:
                     schema_obj=schema_obj,
                     telemetry=telemetry,
                 )
+                return
 
         if inputs_embeds is not None:
-            est_mm_ctx = len(prompt_ids) + len(folded_ff) + max_tokens + 64
+            est_mm_ctx = len(prompt_ids) + len(folded_ff) + eff_max_tokens + 64
             kv_alloc = max(256, min(512, est_mm_ctx))
             use_kvi8 = self._resolve_kv_i8(1, est_mm_ctx)
             cache = self.model.make_cache(kv_step=kv_alloc, kv_i8=use_kvi8, **self._kv_sketch_kwargs(1))
@@ -1836,10 +2029,14 @@ class FastQwen3Engine:
             mx.eval(hidden)
             prefill_in = list(prompt_ids)
             if folded_ff:
-                hidden = self._prefill_tail_chunked(cache, folded_ff) if rope_offset_delta == 0 else self.model.forward_hidden(
-                    mx.array([folded_ff], dtype=mx.int32),
-                    cache,
-                    rope_offset_delta=rope_offset_delta,
+                hidden = (
+                    self._prefill_tail_chunked(cache, folded_ff)
+                    if rope_offset_delta == 0
+                    else self.model.forward_hidden(
+                        mx.array([folded_ff], dtype=mx.int32),
+                        cache,
+                        rope_offset_delta=rope_offset_delta,
+                    )
                 )
                 prefill_in.extend(folded_ff)
         else:
@@ -1847,7 +2044,7 @@ class FastQwen3Engine:
                 prompt_ids,
                 prefix_snap=prefix_snap,
                 suffix_ids=suffix_ids,
-                max_tokens=max_tokens,
+                max_tokens=eff_max_tokens,
                 extra_tail_ids=folded_ff,
             )
         last_h = hidden[:, -1:, :]
@@ -1908,9 +2105,9 @@ class FastQwen3Engine:
             mx.eval(last_h, logits)
 
         answer_max_tokens = (
-            max(1, int(max_tokens) - think_tokens_used)
+            max(1, eff_max_tokens - think_tokens_used)
             if (thinking_budget > 0 and bound_answer_to_total)
-            else int(max_tokens)
+            else eff_max_tokens
         )
         answer_ids: list[int] = list(folded_ff)
         hit_max_tokens = False
@@ -1932,7 +2129,9 @@ class FastQwen3Engine:
                     len(ff0) == answer_max_tokens and (hit_stop_t or (matcher.is_stopped() and matcher.is_accepting()))
                 )
             elif hit_stop_t or matcher.is_stopped():
-                return self._finalize_item(
+                if answer_ids:
+                    yield list(answer_ids), None
+                yield [], self._finalize_item(
                     prompt_tokens=len(prompt_ids),
                     answer_ids=answer_ids,
                     reasoning_text=reasoning_text,
@@ -1940,6 +2139,7 @@ class FastQwen3Engine:
                     schema_obj=schema_obj,
                     telemetry=telemetry,
                 )
+                return
             elif ff0_cap:
                 ff_arr = mx.array([ff0_cap], dtype=mx.int32)
                 sh = self.model.forward_hidden(ff_arr, cache, rope_offset_delta=rope_offset_delta)
@@ -1947,6 +2147,12 @@ class FastQwen3Engine:
                 logits = self.model.project_logits(last_h)
                 mx.eval(last_h, logits)
 
+        if answer_ids:
+            yield list(answer_ids), None
+
+        matcher_rollback_ok = bool(
+            matcher is None or supports_zero_clone_rollback(matcher) or supports_deep_copy(matcher)
+        )
         use_native_mtp = (
             self.mtp_drafter is not None
             and should_use_speculative_qwen(
@@ -1956,32 +2162,72 @@ class FastQwen3Engine:
                 has_drafter_or_lookup=True,
                 has_native_mtp=True,
                 hidden_size=self.model.cfg.hidden_size,
-                is_moe=self.model.cfg.is_moe,
+                is_moe=is_moe,
             )
-            and (
-                matcher is None
-                or (
-                    speculative is True
-                    and (supports_zero_clone_rollback(matcher) or supports_deep_copy(matcher))
-                )
-            )
+            and (matcher is None or (speculative is True and matcher_rollback_ok))
             and not collect_telemetry
         )
-        use_session_suffix = (
-            (not use_native_mtp)
-            and bool(allow_session_suffix)
-            and should_use_session_suffix_b1_qwen(
-                self.model,
-                batch_size=1,
-                temperature=temperature,
-                speculative=speculative,
-                has_native_mtp=False,
-                collect_telemetry=collect_telemetry,
-                has_session_context=(session_drafter is not None or session_id is not None),
+
+        suffix_drafter: SessionSuffixTree | None = None
+        keep_session = False
+        use_suffix_cascade_init = False
+        if use_native_mtp:
+            # Remove mutual exclusion (`fs-e6uu` Part A): cascade `SessionSuffixTree` -> lazy-catchup MTP!
+            if (
+                bool(allow_session_suffix)
+                and matcher_rollback_ok
+                and should_use_session_suffix_b1_qwen(
+                    self.model,
+                    batch_size=1,
+                    temperature=temperature,
+                    speculative=speculative,
+                    has_native_mtp=True,
+                    collect_telemetry=collect_telemetry,
+                    has_session_context=(session_drafter is not None or session_id is not None),
+                    allow_cascade=True,
+                )
+            ):
+                suffix_drafter, keep_session = self._resolve_cascade_drafter(
+                    suffix_cascade=suffix_cascade,
+                    session_drafter=session_drafter,
+                    session_id=session_id,
+                )
+                use_suffix_cascade_init = suffix_drafter is not None
+        else:
+            eng_cascade_off = req_cascade_policy is False or (
+                req_cascade_policy is None and getattr(self, "_suffix_cascade_policy", None) is False
             )
-            and (matcher is None or supports_zero_clone_rollback(matcher) or supports_deep_copy(matcher))
+            use_session_suffix = (
+                (not eng_cascade_off)
+                and bool(allow_session_suffix)
+                and matcher_rollback_ok
+                and should_use_session_suffix_b1_qwen(
+                    self.model,
+                    batch_size=1,
+                    temperature=temperature,
+                    speculative=speculative,
+                    has_native_mtp=False,
+                    collect_telemetry=collect_telemetry,
+                    has_session_context=(session_drafter is not None or session_id is not None),
+                    allow_cascade=False,
+                )
+            )
+            if use_session_suffix:
+                suffix_drafter, keep_session = self._resolve_session_suffix_drafter(
+                    session_drafter=session_drafter,
+                    session_id=session_id,
+                )
+
+        use_spec = bool(use_native_mtp or suffix_drafter is not None)
+        had_spec_mode = use_spec
+        eff_suffix_max_k = eff_user_max_k if eff_user_max_k is not None else hard_suffix_k
+        eff_suffix_min_match_len = (
+            eff_user_min_match
+            if eff_user_min_match is not None
+            else (CASCADE_SUFFIX_MIN_MATCH_LEN if use_native_mtp else 2)
         )
-        use_spec = bool(use_native_mtp or use_session_suffix)
+        if use_native_mtp and eff_user_min_match is None:
+            eff_suffix_min_match_len = max(CASCADE_SUFFIX_MIN_MATCH_LEN, eff_suffix_min_match_len)
 
         old_to_new = self.model.vocab_remap.old_to_new if self.model.vocab_remap is not None else None
         mtp_cache = self.mtp_drafter.make_cache() if (use_native_mtp and self.mtp_drafter is not None) else None
@@ -1999,543 +2245,1081 @@ class FastQwen3Engine:
             )
             else None
         )
+        router = CascadeRouterState(
+            hysteresis_k0=eff_hysteresis_k0,
+            mtp_breaker=mtp_breaker,
+        )
         history_ids = list(prompt_ids) + list(answer_ids)
         _decode_tokens = self._loop_decode_fn()
+        suffix_stop_ids: frozenset[int] = self.tokenizer.stop_token_ids | eff_excluded_suffix_ids
+        suffix_ctx: list[int] = []
+        ewma_suffix_p: float = 0.85
 
-        # Sample first non-FF token from prefill logits (lazy GPU argmax when thinking_budget <= 0)
-        if len(answer_ids) < answer_max_tokens and (matcher is None or not matcher.is_stopped()):
-            if logits is not None:
-                cur_h_1d = last_h[0, 0]
-                cur_logits_1d = np.asarray(logits[0, 0].astype(mx.float32))
-                first_tok, first_tel, first_masked = self._select_next_token_with_meta(
-                    cur_logits_1d,
-                    full_hidden_1d=cur_h_1d,
-                    matcher=matcher,
-                    gram=gram,
-                    recent_tokens=answer_ids,
-                    temperature=temperature,
-                    top_p=top_p,
-                    rng=rng,
-                    repeat_penalty=True,
-                    collect_telemetry=collect_telemetry,
-                )
-                if first_masked:
-                    single_mask_fallbacks += 1
-            else:
-                h_2d_0 = last_h[:, 0, :]
-                tids0, tels0, fb0 = self._select_tokens_from_hidden(
-                    h_2d_0,
-                    [0],
-                    1,
-                    matchers=[matcher],
-                    grammars=[gram],
-                    recent_tokens_by_row=[answer_ids],
-                    rngs=[rng],
-                    temperature=temperature,
-                    top_p=top_p,
-                    repeat_penalty=True,
-                    collect_telemetry=collect_telemetry,
-                )
-                single_mask_fallbacks += fb0
-                cur_h_1d = h_2d_0[0]
-                first_tok, first_tel = tids0[0], tels0[0]
-            if first_tel is not None and telemetry is not None:
-                telemetry.append(first_tel)
-            if first_tok not in self.tokenizer.stop_token_ids:
-                answer_ids.append(first_tok)
-                history_ids.append(first_tok)
-                if matcher is not None:
-                    matcher.consume_token(first_tok)
-                    if not matcher.is_stopped():
-                        ff_more = [int(t) for t in matcher.compute_ff_tokens() if int(t) not in self.tokenizer.stop_token_ids]
-                        if ff_more:
-                            rem = answer_max_tokens - len(answer_ids)
-                            used_ff = ff_more[:rem]
-                            matcher.consume_tokens(used_ff)
-                            answer_ids.extend(used_ff)
-                            history_ids.extend(used_ff)
-                            pending_tokens = [first_tok] + used_ff
-                        else:
-                            pending_tokens = [first_tok]
-                    else:
-                        pending_tokens = []
-                else:
-                    pending_tokens = [first_tok]
-            else:
-                pending_tokens = []
-        else:
-            if logits is None:
-                mx.eval(last_h)
-            cur_h_1d = last_h[0, 0]
-            pending_tokens = []
-
-        if (
-            mtp_cache is not None
-            and self.mtp_drafter is not None
-            and thinking_budget <= 0
-            and len(prefill_in) >= 2
-            and int(hidden.shape[1]) >= 2
-        ):
-            # Seed 1-layer MTP cache over prompt tail (capped to 128 tokens and bounded by chunked hidden buffer)
-            tail_n = min(len(prefill_in) - 1, int(hidden.shape[1]) - 1, 128)
-            seed_next = mx.array([prefill_in[-tail_n:]], dtype=mx.int32)
-            seed_prev_h = hidden[:, -(tail_n + 1) : -1, :]
-            _ = self.mtp_drafter.forward_hidden(seed_next, seed_prev_h, self.model, mtp_cache)
-
-        draft_k = recommended_draft_k(1, has_grammar=gram is not None) if use_native_mtp else 0
-        suffix_drafter: SessionSuffixTree | None = None
-        keep_session = False
-        synced_hist_len = len(history_ids)
-        if use_session_suffix:
-            suffix_drafter, keep_session = self._resolve_session_suffix_drafter(
-                session_drafter=session_drafter,
-                session_id=session_id,
-            )
-            if not keep_session:
-                suffix_drafter.reset_session()
-            suffix_drafter.begin_request(history_ids)
-            synced_hist_len = len(history_ids)
+        def _commit_suffix_tokens(new_toks: Sequence[int]) -> None:
+            if suffix_drafter is None or not new_toks:
+                return
+            san = sanitize_suffix_tokens(new_toks, eff_excluded_suffix_ids)
+            if san:
+                suffix_ctx.extend(san)
+                suffix_drafter.commit_tokens(san)
 
         spec_backend: str | None = (
-            "mtp" if use_native_mtp else ("session_suffix_linear" if use_session_suffix else None)
+            "suffix_mtp_cascade"
+            if (use_native_mtp and suffix_drafter is not None)
+            else ("mtp" if use_native_mtp else ("session_suffix_linear" if suffix_drafter is not None else None))
         )
-        k0_steps = 0
+        extra_k0_steps = 0
         spec_verify_calls = 0
         total_draft_proposed = 0
         total_draft_accepted = 0
         ff_jump_steps = 0
         ff_jump_tokens = 0
+        max_lq_observed = 1
+        max_suffix_lq_observed = 0
         n_vocab_eff = len(self._new_to_old)
-        use_exact_b1 = not bool(getattr(self.model.cfg, "is_moe", False))
+        use_exact_b1 = not is_moe
+        mtp_catchup: Qwen3MtpCatchupController | None = None
+        breaker_handoff = False
+        stopped_final = False
 
-        for _step in range(answer_max_tokens):
-            if not pending_tokens or len(answer_ids) >= answer_max_tokens or (matcher is not None and matcher.is_stopped()):
-                break
-            if len(answer_ids) >= 24 and detect_catastrophic_token_loop(answer_ids, decode_fn=_decode_tokens) is not None:
-                hit_max_tokens = True
-                pending_tokens = []
-                break
-            if (
-                use_spec
-                and len(pending_tokens) == 1
-                and (answer_max_tokens - len(answer_ids)) >= 2
-                and (matcher is None or not matcher.is_stopped())
-            ):
-                last_tok = pending_tokens[0]
-                drafts: list[int] = []
-                mtp_prev_off = 0
-                used_suffix_this_step = False
-                if use_native_mtp and self.mtp_drafter is not None and mtp_cache is not None:
-                    cap_k = min(draft_k, answer_max_tokens - len(answer_ids) - 1)
-                    mtp_prev_off = mtp_cache.offset
-                    pen_near = compute_loop_breaker_penalties(
-                        answer_ids,
-                        window=96,
-                        min_prior_hits=3,
-                        base_penalty=8.0,
-                        stop_token_ids=self.tokenizer.stop_token_ids,
-                        decode_fn=_decode_tokens,
+        try:
+            # Sample first non-FF token from prefill logits (lazy GPU argmax when thinking_budget <= 0)
+            step0_emitted: list[int] = []
+            if len(answer_ids) < answer_max_tokens and (matcher is None or not matcher.is_stopped()):
+                if logits is not None:
+                    cur_h_1d = last_h[0, 0]
+                    cur_logits_1d = np.asarray(logits[0, 0].astype(mx.float32))
+                    first_tok, first_tel, first_masked = self._select_next_token_with_meta(
+                        cur_logits_1d,
+                        full_hidden_1d=cur_h_1d,
+                        matcher=matcher,
+                        gram=gram,
+                        recent_tokens=answer_ids,
+                        temperature=temperature,
+                        top_p=top_p,
+                        rng=rng,
+                        repeat_penalty=True,
+                        collect_telemetry=collect_telemetry,
                     )
-                    if not pen_near:
-                        d_tok_mx = mx.array([[last_tok]], dtype=mx.int32)
-                        d_prev_h = cur_h_1d[None, None, :]
-                        step_arrs: list[tuple[mx.array, mx.array]] = []
-                        for _ in range(cap_k):
-                            dh = self.mtp_drafter.forward_hidden(
-                                d_tok_mx,
-                                d_prev_h,
-                                self.model,
-                                mtp_cache,
-                            )
-                            dl = self.model.project_logits(dh)
-                            idx_m = mx.argmax(dl[0, 0], axis=-1)
-                            has_nan_m = mx.any(mx.isnan(dl[0, 0]))
-                            nxt_m = (self._new_to_old_mx[idx_m] if self._new_to_old_mx is not None else idx_m).astype(mx.int32)
-                            step_arrs.append((nxt_m, has_nan_m))
-                            d_tok_mx = nxt_m.reshape(1, 1)
-                            d_prev_h = dh
-                        mx.eval(*[arr for pair in step_arrs for arr in pair])  # guard: allow-eval
-                        for nxt_m, has_nan_m in step_arrs:
-                            if bool(np.asarray(has_nan_m).item()):
-                                break
-                            d_next = int(np.asarray(nxt_m).item())
-                            drafts.append(d_next)
-                            if d_next in self.tokenizer.stop_token_ids:
-                                break
-                        if not drafts:
-                            mtp_cache.rewind_to(mtp_prev_off)
-                    else:
-                        d_tok = last_tok
-                        d_prev_h = cur_h_1d[None, None, :]
-                        for _ in range(cap_k):
-                            dh = self.mtp_drafter.forward_hidden(
-                                mx.array([[d_tok]], dtype=mx.int32),
-                                d_prev_h,
-                                self.model,
-                                mtp_cache,
-                            )
-                            dl = self.model.project_logits(dh)
-                            mx.eval(dh, dl)  # guard: allow-eval
-                            dl_np = np.asarray(dl[0, 0].astype(mx.float32))
-                            d_pen = compute_loop_breaker_penalties(
-                                answer_ids + drafts,
-                                window=96,
-                                min_prior_hits=4,
-                                base_penalty=8.0,
-                                stop_token_ids=self.tokenizer.stop_token_ids,
-                                decode_fn=_decode_tokens,
-                            )
-                            if d_pen:
-                                dl_np, d_idx = apply_loop_breaker_penalties_1d(dl_np, d_pen, old_to_new)
+                    if first_masked:
+                        single_mask_fallbacks += 1
+                else:
+                    h_2d_0 = last_h[:, 0, :]
+                    tids0, tels0, fb0 = self._select_tokens_from_hidden(
+                        h_2d_0,
+                        [0],
+                        1,
+                        matchers=[matcher],
+                        grammars=[gram],
+                        recent_tokens_by_row=[answer_ids],
+                        rngs=[rng],
+                        temperature=temperature,
+                        top_p=top_p,
+                        repeat_penalty=True,
+                        collect_telemetry=collect_telemetry,
+                    )
+                    single_mask_fallbacks += fb0
+                    cur_h_1d = h_2d_0[0]
+                    first_tok, first_tel = tids0[0], tels0[0]
+                if first_tel is not None and telemetry is not None:
+                    telemetry.append(first_tel)
+                if first_tok >= 0 and first_tok not in self.tokenizer.stop_token_ids:
+                    answer_ids.append(first_tok)
+                    history_ids.append(first_tok)
+                    step0_emitted.append(first_tok)
+                    if matcher is not None:
+                        matcher.consume_token(first_tok)
+                        if not matcher.is_stopped():
+                            ff_more = [
+                                int(t)
+                                for t in matcher.compute_ff_tokens()
+                                if int(t) not in self.tokenizer.stop_token_ids
+                            ]
+                            if ff_more:
+                                rem = answer_max_tokens - len(answer_ids)
+                                used_ff = ff_more[:rem]
+                                if used_ff:
+                                    matcher.consume_tokens(used_ff)
+                                    answer_ids.extend(used_ff)
+                                    history_ids.extend(used_ff)
+                                    step0_emitted.extend(used_ff)
+                                if matcher.is_stopped() or len(answer_ids) >= answer_max_tokens:
+                                    pending_tokens = []
+                                    stopped_final = True
+                                else:
+                                    pending_tokens = [first_tok] + used_ff
+                            elif len(answer_ids) >= answer_max_tokens:
+                                pending_tokens = []
+                                stopped_final = True
                             else:
-                                d_idx = safe_argmax_1d(dl_np)
-                            if d_idx < 0:
-                                break
-                            d_next = int(self._new_to_old[d_idx])
-                            drafts.append(d_next)
-                            if d_next in self.tokenizer.stop_token_ids:
-                                break
-                            d_tok = d_next
-                            d_prev_h = dh
-                        if not drafts:
-                            mtp_cache.rewind_to(mtp_prev_off)
-                    if matcher is not None and drafts:
-                        drafts = filter_drafts_with_grammar(
-                            drafts,
-                            matcher,
-                            self.tokenizer.stop_token_ids,
-                            json_gram=gram,
-                            vocab_size=self.model.vocab_n,
-                            new_to_old=self._new_to_old,
-                            old_to_new=old_to_new,
-                        )
-                        if not drafts:
-                            mtp_cache.rewind_to(min(mtp_cache.offset, mtp_prev_off + 1))
-                elif suffix_drafter is not None:
-                    # Enforce L_q <= 8 (`max_draft_k <= 7`) so `multi_row_qmv_exact_bf16` stays strictly single-pass.
-                    cap_k = min(7, answer_max_tokens - len(answer_ids) - 1)
-                    if cap_k > 0:
-                        cand = suffix_drafter.draft_tree(
-                            history_ids,
-                            budget=1 + cap_k,
-                            matcher=matcher,
-                            stop_token_ids=self.tokenizer.stop_token_ids,
-                            json_gram=gram,
-                            vocab_size=self.model.vocab_n,
-                            new_to_old=self._new_to_old,
-                            old_to_new=old_to_new,
-                            strict_ff_boundary=True,
-                            linear_only=True,
-                        )
-                        synced_hist_len = len(history_ids)
-                        if cand.size > 1:
-                            drafts = [int(t) for t in cand.tokens[1:]]
-                            # Adaptive W in {0, 4, 8}: single-hit 2-grams cap to W=4 (<=3 drafts);
-                            # >=3-gram / multi-hit matches use full single-pass W=8 (<=7 drafts).
-                            if cand.match_len <= 2 and cand.hit_count <= 1 and len(drafts) > 3:
-                                drafts = drafts[:3]
-                            used_suffix_this_step = True
+                                pending_tokens = [first_tok]
                         else:
-                            k0_steps += 1
+                            pending_tokens = []
+                            stopped_final = True
+                    elif len(answer_ids) >= answer_max_tokens:
+                        pending_tokens = []
+                        stopped_final = True
+                    else:
+                        pending_tokens = [first_tok]
+                else:
+                    pending_tokens = []
+                    stopped_final = True
+            else:
+                if logits is None:
+                    mx.eval(last_h)
+                cur_h_1d = last_h[0, 0]
+                pending_tokens = []
+                stopped_final = True
 
-                if drafts and matcher is not None and not supports_zero_clone_rollback(matcher, len(drafts)) and not supports_deep_copy(matcher):
-                    drafts = drafts[: _effective_rollback_cap(matcher, len(drafts))]
+            if suffix_drafter is not None:
+                if not keep_session:
+                    suffix_drafter.reset_session()
+                suffix_ctx = sanitize_suffix_tokens(history_ids, eff_excluded_suffix_ids)
+                suffix_drafter.begin_request(suffix_ctx)
 
-                if drafts:
-                    spec_verify_calls += 1
-                    total_draft_proposed += len(drafts)
-                    use_zc_spec = (
-                        matcher is not None
-                        and supports_zero_clone_rollback(matcher, len(drafts))
+            if step0_emitted:
+                yield step0_emitted, None
+
+            mtp_accepts_rope = bool(
+                self.mtp_drafter is not None
+                and _fn_accepts_kwarg(getattr(self.mtp_drafter, "forward_hidden", None), "rope_offset_delta")
+            )
+            if (
+                not stopped_final
+                and mtp_cache is not None
+                and self.mtp_drafter is not None
+                and thinking_budget <= 0
+                and len(prefill_in) >= 2
+                and int(hidden.shape[1]) >= 2
+            ):
+                # Seed 1-layer MTP cache over prompt tail (capped to 128 tokens and bounded by chunked hidden buffer)
+                tail_n = min(len(prefill_in) - 1, int(hidden.shape[1]) - 1, 128)
+                seed_next = mx.array([prefill_in[-tail_n:]], dtype=mx.int32)
+                seed_prev_h = hidden[:, -(tail_n + 1) : -1, :]
+                if mtp_accepts_rope and rope_offset_delta != 0:
+                    _ = self.mtp_drafter.forward_hidden(
+                        seed_next,
+                        seed_prev_h,
+                        self.model,
+                        mtp_cache,
+                        rope_offset_delta=rope_offset_delta,
                     )
-                    spec_matcher = (
-                        matcher
-                        if use_zc_spec
-                        else (matcher.deep_copy() if matcher is not None else None)
-                    )
-                    spec_consumed = 0
+                else:
+                    _ = self.mtp_drafter.forward_hidden(seed_next, seed_prev_h, self.model, mtp_cache)
 
-                    def _pick_greedy_gpu(
-                        step_idx: int,
-                        top1_idx: int,
-                        _stats: tuple[float, float, float] | None,
-                        lazy_logits_fn: Callable[[], np.ndarray],
-                    ) -> int:
-                        nonlocal single_mask_fallbacks, spec_consumed
-                        hist_slice = answer_ids + drafts[:step_idx]
-                        cand_ok = False
-                        t_out = -1
-                        if 0 <= top1_idx < n_vocab_eff:
-                            cand_tid = int(self._new_to_old[top1_idx])
-                            is_pen = False
-                            if cand_tid not in self.tokenizer.stop_token_ids:
-                                min_hits = 5 if spec_matcher is not None else 4
-                                pen = compute_loop_breaker_penalties(
-                                    hist_slice,
-                                    window=96,
-                                    min_prior_hits=min_hits,
-                                    base_penalty=8.0,
-                                    stop_token_ids=self.tokenizer.stop_token_ids,
-                                    decode_fn=_decode_tokens,
-                                )
-                                is_pen = bool(pen and cand_tid in pen)
-                            if (not is_pen) and (
-                                spec_matcher is None or bool(spec_matcher.validate_tokens([cand_tid]))
-                            ):
-                                t_out = cand_tid
-                                cand_ok = True
-                        if not cand_ok:
-                            step_logits = lazy_logits_fn()
-                            t_out, _, was_masked = self._select_next_token_with_meta(
-                                step_logits,
-                                full_hidden_1d=getattr(lazy_logits_fn, "hidden_1d", None),
-                                matcher=spec_matcher,
-                                gram=(gram if spec_matcher is not None else None),
-                                recent_tokens=hist_slice,
-                                temperature=0.0,
-                                repeat_penalty=True,
-                                collect_telemetry=False,
-                            )
-                            if was_masked:
-                                single_mask_fallbacks += 1
-                        if (
-                            step_idx < len(drafts)
-                            and t_out == int(drafts[step_idx])
-                            and t_out not in self.tokenizer.stop_token_ids
-                            and spec_matcher is not None
-                        ):
-                            if use_zc_spec:
-                                if int(spec_matcher.try_consume_tokens([t_out])) != 1:
-                                    raise RuntimeError(
-                                        f"Speculative grammar matcher failed to consume verified token {t_out}"
-                                    )
-                                spec_consumed += 1
-                            else:
-                                if spec_matcher.consume_token(t_out) is False:
-                                    raise RuntimeError(
-                                        f"Speculative grammar matcher failed to consume verified token {t_out}"
-                                    )
-                        return t_out
+            if use_native_mtp and mtp_cache is not None and self.mtp_drafter is not None:
+                mtp_catchup = Qwen3MtpCatchupController(
+                    self.mtp_drafter,
+                    self.model,
+                    mtp_cache,
+                    max_pending=eff_max_pending_catchup,
+                    rope_offset_delta=rope_offset_delta,
+                    exact_verify=bool(mtp_exact_catchup),
+                )
 
-                    try:
-                        emitted, acc_h, n_drafts_matched = verify_draft_sequence_b1(
-                            self.model,
-                            cache,
-                            last_tok,
-                            drafts,
-                            pick_token_gpu_fn=_pick_greedy_gpu,
+            draft_k = recommended_draft_k(1, has_grammar=gram is not None) if use_native_mtp else 0
+            mtp_pos = len(prefill_in)
+
+            for _step in range(answer_max_tokens):
+                if (
+                    stopped_final
+                    or not pending_tokens
+                    or len(answer_ids) >= answer_max_tokens
+                    or (matcher is not None and matcher.is_stopped())
+                ):
+                    stopped_final = True
+                    pending_tokens = []
+                    break
+                if len(answer_ids) >= 24 and detect_catastrophic_token_loop(answer_ids, decode_fn=_decode_tokens) is not None:
+                    hit_max_tokens = True
+                    stopped_final = True
+                    pending_tokens = []
+                    break
+
+                if (
+                    use_spec
+                    and len(pending_tokens) == 1
+                    and (answer_max_tokens - len(answer_ids)) >= 2
+                    and (matcher is None or not matcher.is_stopped())
+                ):
+                    last_tok = pending_tokens[0]
+                    rem_draft_room = answer_max_tokens - len(answer_ids) - 1
+                    pen_near = (
+                        compute_loop_breaker_penalties(
+                            answer_ids,
+                            window=96,
+                            min_prior_hits=3,
+                            base_penalty=8.0,
                             stop_token_ids=self.tokenizer.stop_token_ids,
-                            rope_offset_delta=rope_offset_delta,
-                            vocab_limit=(n_vocab_eff if self.model.vocab_remap is None else None),
-                            exact_order=(True if use_exact_b1 else None),
-                            exact_verify=use_exact_b1,
+                            decode_fn=_decode_tokens,
                         )
-                    finally:
-                        if use_zc_spec and spec_consumed > 0 and matcher is not None:
-                            rollback_matcher_exact(matcher, spec_consumed)
-                    total_draft_accepted += n_drafts_matched
+                        if use_native_mtp
+                        else {}
+                    )
 
-                    if used_suffix_this_step and suffix_drafter is not None:
-                        suffix_drafter.record_outcome(len(drafts), n_drafts_matched)
-                    elif mtp_breaker is not None and use_native_mtp:
-                        mtp_breaker.observe(len(drafts), n_drafts_matched)
-                        if mtp_breaker.tripped:
-                            use_native_mtp = False
-                            if (
-                                allow_session_suffix
-                                and use_exact_b1
-                                and (
-                                    matcher is None
-                                    or supports_zero_clone_rollback(matcher)
-                                    or supports_deep_copy(matcher)
-                                )
-                            ):
-                                use_session_suffix = True
-                                spec_backend = "session_suffix_linear_fallback"
-                                suffix_drafter, keep_session = self._resolve_session_suffix_drafter(
-                                    session_drafter=session_drafter,
-                                    session_id=session_id,
-                                )
-                                if not keep_session:
-                                    suffix_drafter.reset_session()
-                                suffix_drafter.begin_request(history_ids)
-                                synced_hist_len = len(history_ids)
+                    suffix_drafts: list[int] = []
+                    if suffix_drafter is not None and not pen_near:
+                        suffix_cap_k = min(eff_suffix_max_k, rem_draft_room)
+                        if suffix_cap_k >= 1:
+                            suffix_drafts = draft_suffix_candidates_qwen3(
+                                suffix_drafter,
+                                suffix_ctx,
+                                cap_k=suffix_cap_k,
+                                is_moe=is_moe,
+                                min_match_len=eff_suffix_min_match_len,
+                                max_draft_k=eff_suffix_max_k,
+                                ewma_suffix_p=ewma_suffix_p,
+                                base_rows=1,
+                                matcher=matcher,
+                                stop_ids=suffix_stop_ids,
+                                gram=gram,
+                                vocab_size=self.model.vocab_n,
+                                new_to_old=self._new_to_old,
+                                old_to_new=old_to_new,
+                                strict_ff_boundary=True,
+                            )
+
+                    cap_k_mtp = min(draft_k, rem_draft_room) if use_native_mtp else 0
+                    route = router.choose_route(
+                        suffix_drafts,
+                        has_mtp=bool(use_native_mtp and mtp_catchup is not None and self.mtp_drafter is not None),
+                        seed_valid=True,
+                        safe_k_mtp=max(0, cap_k_mtp),
+                    )
+
+                    if route in ("suffix", "mtp"):
+                        is_suffix_route = route == "suffix"
+                        target_snap = _snapshot_target_cache(cache)
+                        mtp_round_active = False
+                        mtp_draft_base_off = 0
+                        matcher_committed = 0
+                        staged_to_yield: list[int] = []
+                        round_stopped = False
+                        round_hit_max = False
+                        round_next_pending: list[int] = []
+                        fell_through_to_k0 = False
+                        try:
+                            drafts: list[int] = []
+                            if is_suffix_route:
+                                drafts = list(suffix_drafts)
                             else:
-                                use_spec = False
+                                assert self.mtp_drafter is not None and mtp_cache is not None and mtp_catchup is not None
+                                mtp_round_active = True
+                                mtp_draft_base_off = mtp_catchup.begin_round()
+                                mtp_kw: dict[str, Any] = (
+                                    {"rope_offset_delta": rope_offset_delta}
+                                    if (mtp_accepts_rope and rope_offset_delta != 0)
+                                    else {}
+                                )
+                                if not pen_near:
+                                    d_tok_mx = mx.array([[last_tok]], dtype=mx.int32)
+                                    d_prev_h = cur_h_1d[None, None, :]
+                                    step_arrs: list[tuple[mx.array, mx.array]] = []
+                                    for _ in range(cap_k_mtp):
+                                        dh = (
+                                            self.mtp_drafter.forward_hidden(
+                                                d_tok_mx, d_prev_h, self.model, mtp_cache, **mtp_kw
+                                            )
+                                            if mtp_kw
+                                            else self.mtp_drafter.forward_hidden(
+                                                d_tok_mx, d_prev_h, self.model, mtp_cache
+                                            )
+                                        )
+                                        dl = self.model.project_logits(dh)
+                                        idx_m = mx.argmax(dl[0, 0], axis=-1)
+                                        has_nan_m = mx.any(mx.isnan(dl[0, 0]))
+                                        nxt_m = (
+                                            self._new_to_old_mx[idx_m] if self._new_to_old_mx is not None else idx_m
+                                        ).astype(mx.int32)
+                                        step_arrs.append((nxt_m, has_nan_m))
+                                        d_tok_mx = nxt_m.reshape(1, 1)
+                                        d_prev_h = dh
+                                    mx.eval(*[arr for pair in step_arrs for arr in pair])  # guard: allow-eval
+                                    for nxt_m, has_nan_m in step_arrs:
+                                        if bool(np.asarray(has_nan_m).item()):
+                                            break
+                                        d_next = int(np.asarray(nxt_m).item())
+                                        drafts.append(d_next)
+                                        if d_next in self.tokenizer.stop_token_ids:
+                                            break
+                                else:
+                                    d_tok = last_tok
+                                    d_prev_h = cur_h_1d[None, None, :]
+                                    for _ in range(cap_k_mtp):
+                                        dh = (
+                                            self.mtp_drafter.forward_hidden(
+                                                mx.array([[d_tok]], dtype=mx.int32),
+                                                d_prev_h,
+                                                self.model,
+                                                mtp_cache,
+                                                **mtp_kw,
+                                            )
+                                            if mtp_kw
+                                            else self.mtp_drafter.forward_hidden(
+                                                mx.array([[d_tok]], dtype=mx.int32),
+                                                d_prev_h,
+                                                self.model,
+                                                mtp_cache,
+                                            )
+                                        )
+                                        dl = self.model.project_logits(dh)
+                                        mx.eval(dh, dl)  # guard: allow-eval
+                                        dl_np = np.asarray(dl[0, 0].astype(mx.float32))
+                                        d_pen = compute_loop_breaker_penalties(
+                                            answer_ids + drafts,
+                                            window=96,
+                                            min_prior_hits=4,
+                                            base_penalty=8.0,
+                                            stop_token_ids=self.tokenizer.stop_token_ids,
+                                            decode_fn=_decode_tokens,
+                                        )
+                                        if d_pen:
+                                            dl_np, d_idx = apply_loop_breaker_penalties_1d(dl_np, d_pen, old_to_new)
+                                        else:
+                                            d_idx = safe_argmax_1d(dl_np)
+                                        if d_idx < 0:
+                                            break
+                                        d_next = int(self._new_to_old[d_idx])
+                                        drafts.append(d_next)
+                                        if d_next in self.tokenizer.stop_token_ids:
+                                            break
+                                        d_tok = d_next
+                                        d_prev_h = dh
 
-                    cur_h_1d = acc_h[0, -1]
-                    stopped = False
-                    last_emitted: int | None = None
-                    next_pending: list[int] = []
-                    for idx_e, etok in enumerate(emitted):
-                        last_e = idx_e == (len(emitted) - 1)
-                        if etok in self.tokenizer.stop_token_ids:
-                            stopped = True
-                            break
-                        if len(answer_ids) >= answer_max_tokens:
-                            hit_max_tokens = True
-                            stopped = True
-                            break
-                        answer_ids.append(etok)
-                        history_ids.append(etok)
-                        last_emitted = etok
-                        next_pending = [etok]
+                                if matcher is not None and drafts:
+                                    drafts = filter_drafts_with_grammar(
+                                        drafts,
+                                        matcher,
+                                        self.tokenizer.stop_token_ids,
+                                        json_gram=gram,
+                                        vocab_size=self.model.vocab_n,
+                                        new_to_old=self._new_to_old,
+                                        old_to_new=old_to_new,
+                                    )
+
+                            if (
+                                drafts
+                                and matcher is not None
+                                and not supports_zero_clone_rollback(matcher, len(drafts))
+                                and not supports_deep_copy(matcher)
+                            ):
+                                drafts = drafts[: _effective_rollback_cap(matcher, len(drafts))]
+
+                            if not drafts:
+                                if mtp_round_active and mtp_cache is not None and mtp_catchup is not None:
+                                    mtp_cache.rewind_to(mtp_draft_base_off)
+                                    mtp_catchup.clear_round_checkpoint()
+                                    mtp_round_active = False
+                                extra_k0_steps += 1
+                                fell_through_to_k0 = True
+                            else:
+                                lq_cur = 1 + len(drafts)
+                                max_lq_observed = max(max_lq_observed, lq_cur)
+                                if is_suffix_route:
+                                    max_suffix_lq_observed = max(max_suffix_lq_observed, lq_cur)
+
+                                use_zc_spec = (
+                                    matcher is not None
+                                    and supports_zero_clone_rollback(matcher, len(drafts))
+                                )
+                                spec_matcher = (
+                                    matcher
+                                    if use_zc_spec
+                                    else (matcher.deep_copy() if matcher is not None else None)
+                                )
+                                spec_consumed = 0
+                                guard_spec = (
+                                    getattr(matcher, "whitespace_guard", None)
+                                    if (use_zc_spec and matcher is not None)
+                                    else None
+                                )
+                                pre_guard_hist = list(guard_spec._history) if guard_spec is not None else None
+
+                                def _pick_greedy_gpu(
+                                    step_idx: int,
+                                    top1_idx: int,
+                                    _stats: tuple[float, float, float] | None,
+                                    lazy_logits_fn: Callable[[], np.ndarray],
+                                ) -> int:
+                                    nonlocal single_mask_fallbacks, spec_consumed
+                                    hist_slice = answer_ids + drafts[:step_idx]
+                                    cand_ok = False
+                                    t_out = -1
+                                    if 0 <= top1_idx < n_vocab_eff:
+                                        cand_tid = int(self._new_to_old[top1_idx])
+                                        is_pen = False
+                                        if cand_tid not in self.tokenizer.stop_token_ids:
+                                            min_hits = 5 if spec_matcher is not None else 4
+                                            pen = compute_loop_breaker_penalties(
+                                                hist_slice,
+                                                window=96,
+                                                min_prior_hits=min_hits,
+                                                base_penalty=8.0,
+                                                stop_token_ids=self.tokenizer.stop_token_ids,
+                                                decode_fn=_decode_tokens,
+                                            )
+                                            is_pen = bool(pen and cand_tid in pen)
+                                        if (not is_pen) and (
+                                            spec_matcher is None or bool(spec_matcher.validate_tokens([cand_tid]))
+                                        ):
+                                            t_out = cand_tid
+                                            cand_ok = True
+                                    if not cand_ok:
+                                        step_logits = lazy_logits_fn()
+                                        t_out, _, was_masked = self._select_next_token_with_meta(
+                                            step_logits,
+                                            full_hidden_1d=getattr(lazy_logits_fn, "hidden_1d", None),
+                                            matcher=spec_matcher,
+                                            gram=(gram if spec_matcher is not None else None),
+                                            recent_tokens=hist_slice,
+                                            temperature=0.0,
+                                            repeat_penalty=True,
+                                            collect_telemetry=False,
+                                        )
+                                        if was_masked:
+                                            single_mask_fallbacks += 1
+                                    if (
+                                        step_idx < len(drafts)
+                                        and t_out >= 0
+                                        and t_out == int(drafts[step_idx])
+                                        and t_out not in self.tokenizer.stop_token_ids
+                                        and spec_matcher is not None
+                                    ):
+                                        if use_zc_spec:
+                                            if int(spec_matcher.try_consume_tokens([t_out])) != 1:
+                                                raise RuntimeError(
+                                                    f"Speculative grammar matcher failed to consume verified token {t_out}"
+                                                )
+                                            spec_consumed += 1
+                                        else:
+                                            if spec_matcher.consume_token(t_out) is False:
+                                                raise RuntimeError(
+                                                    f"Speculative grammar matcher failed to consume verified token {t_out}"
+                                                )
+                                    return t_out
+
+                                try:
+                                    emitted, acc_h, n_drafts_matched = verify_draft_sequence_b1(
+                                        self.model,
+                                        cache,
+                                        last_tok,
+                                        drafts,
+                                        pick_token_gpu_fn=_pick_greedy_gpu,
+                                        stop_token_ids=self.tokenizer.stop_token_ids,
+                                        rope_offset_delta=rope_offset_delta,
+                                        vocab_limit=(n_vocab_eff if self.model.vocab_remap is None else None),
+                                        exact_order=(True if use_exact_b1 else None),
+                                        exact_verify=use_exact_b1,
+                                    )
+                                finally:
+                                    if use_zc_spec and spec_consumed > 0 and matcher is not None:
+                                        rollback_matcher_exact(matcher, spec_consumed)
+                                    if guard_spec is not None and pre_guard_hist is not None:
+                                        guard_spec._history[:] = pre_guard_hist
+
+                                cand_answer_ids = list(answer_ids)
+                                last_emitted: int | None = None
+                                for idx_e, etok in enumerate(emitted):
+                                    last_e = idx_e == (len(emitted) - 1)
+                                    if etok < 0 or etok in self.tokenizer.stop_token_ids:
+                                        round_stopped = True
+                                        break
+                                    if len(cand_answer_ids) >= answer_max_tokens:
+                                        round_hit_max = True
+                                        round_stopped = True
+                                        break
+                                    cand_answer_ids.append(etok)
+                                    staged_to_yield.append(etok)
+                                    last_emitted = etok
+                                    round_next_pending = [etok]
+                                    if matcher is not None:
+                                        matcher.consume_token(etok)
+                                        matcher_committed += 1
+                                        if matcher.is_stopped():
+                                            if last_e:
+                                                round_next_pending = []
+                                                round_stopped = True
+                                                break
+                                            continue
+                                        if last_e:
+                                            ff_more = [
+                                                int(t)
+                                                for t in matcher.compute_ff_tokens()
+                                                if int(t) not in self.tokenizer.stop_token_ids
+                                            ]
+                                            if ff_more:
+                                                rem_toks = max(0, answer_max_tokens - len(cand_answer_ids))
+                                                used_ff = ff_more[:rem_toks]
+                                                if used_ff:
+                                                    matcher.consume_tokens(used_ff)
+                                                    matcher_committed += len(used_ff)
+                                                    cand_answer_ids.extend(used_ff)
+                                                    staged_to_yield.extend(used_ff)
+                                                    round_next_pending.extend(used_ff)
+                                                if matcher.is_stopped():
+                                                    round_next_pending = []
+                                                    round_stopped = True
+                                                    break
+                                if not round_stopped and len(cand_answer_ids) >= answer_max_tokens:
+                                    round_stopped = True
+                                    round_next_pending = []
+                                    if not (matcher is not None and matcher.is_stopped() and matcher.is_accepting()):
+                                        round_hit_max = True
+                                elif not round_stopped and (
+                                    len(cand_answer_ids) >= 24
+                                    and detect_catastrophic_token_loop(cand_answer_ids, decode_fn=_decode_tokens)
+                                    is not None
+                                ):
+                                    round_stopped = True
+                                    round_hit_max = True
+                                    round_next_pending = []
+                                elif last_emitted is None or not round_next_pending:
+                                    round_stopped = True
+                                    round_next_pending = []
+
+                                # Lazy catch-up / commit MTP state BEFORE finalizing round telemetry.
+                                if is_suffix_route:
+                                    if (
+                                        use_native_mtp
+                                        and mtp_catchup is not None
+                                        and not round_stopped
+                                        and not (mtp_breaker is not None and mtp_breaker.tripped)
+                                    ):
+                                        committed_inputs = [last_tok] + [int(d) for d in drafts[:n_drafts_matched]]
+                                        h_pairs = [cur_h_1d[None, None, :]] + [
+                                            acc_h[:, i : i + 1, :] for i in range(n_drafts_matched)
+                                        ]
+                                        mtp_catchup.enqueue_pairs(committed_inputs, h_pairs, start_pos=mtp_pos)
+                                else:
+                                    assert mtp_catchup is not None
+                                    accepted_h_list = [acc_h[:, i : i + 1, :] for i in range(n_drafts_matched)]
+                                    mtp_catchup.commit_after_mtp_verify(
+                                        mtp_draft_base_off,
+                                        drafts[:n_drafts_matched],
+                                        accepted_h_list,
+                                        start_pos=mtp_pos + 1,
+                                        stopped=round_stopped,
+                                    )
+                                    mtp_round_active = False
+
+                                # All fallible operations succeeded: commit host state & router stats.
+                                matcher_committed = 0
+                                spec_verify_calls += 1
+                                total_draft_proposed += len(drafts)
+                                total_draft_accepted += n_drafts_matched
+                                cur_h_1d = acc_h[0, -1]
+                                mtp_pos += 1 + n_drafts_matched
+                                answer_ids.extend(staged_to_yield)
+                                history_ids.extend(staged_to_yield)
+                                _commit_suffix_tokens(staged_to_yield)
+                                if round_hit_max:
+                                    hit_max_tokens = True
+
+                                if is_suffix_route:
+                                    ewma_suffix_p = 0.70 * ewma_suffix_p + 0.30 * (
+                                        float(n_drafts_matched) / float(max(1, len(drafts)))
+                                    )
+                                    router.record_suffix(len(drafts), n_drafts_matched, suffix_drafter)
+                                else:
+                                    router.record_mtp(len(drafts), n_drafts_matched, observe_breaker=False)
+                                    if mtp_breaker is not None and use_native_mtp:
+                                        tripped = mtp_breaker.observe(
+                                            len(drafts),
+                                            n_drafts_matched,
+                                            allow_trip=bool(not round_stopped and len(answer_ids) < answer_max_tokens),
+                                        )
+                                        if tripped:
+                                            use_native_mtp = False
+                                            if suffix_drafter is not None and not is_moe:
+                                                spec_backend = "session_suffix_linear_fallback"
+                                            elif suffix_drafter is None:
+                                                use_spec = False
+                                            if not round_stopped and (
+                                                suffix_drafter is None
+                                                or router.suffix_verify_calls == 0
+                                                or router.consec_suffix_misses >= 4
+                                            ):
+                                                breaker_handoff = True
+                        except BaseException:
+                            if matcher_committed > 0 and matcher is not None:
+                                if supports_zero_clone_rollback(matcher, matcher_committed):
+                                    rollback_matcher_exact(matcher, matcher_committed)
+                            _restore_target_cache(cache, target_snap)
+                            if mtp_round_active and mtp_catchup is not None:
+                                mtp_catchup.rollback()
+                            raise
+
+                        if not fell_through_to_k0:
+                            if staged_to_yield:
+                                yield staged_to_yield, None
+                            if round_stopped:
+                                stopped_final = True
+                                pending_tokens = []
+                                break
+                            pending_tokens = round_next_pending
+                            if breaker_handoff:
+                                break
+                            continue
+
+                # Standard 1-step (or multi-FF-token) `K=0` advance — atomic rollback, yield strictly outside `try`!
+                target_snap_k0 = _snapshot_target_cache(cache)
+                matcher_committed_k0 = 0
+                staged_k0: list[int] = []
+                k0_stopped = False
+                k0_hit_max = False
+                k0_next_pending: list[int] = []
+                prev_h_before = cur_h_1d
+                k0_span = list(pending_tokens)
+                try:
+                    k_span = len(k0_span)
+                    max_lq_observed = max(max_lq_observed, k_span)
+                    all_h_k0: mx.array | None = None
+                    if k_span == 1:
+                        step_arr = mx.array([k0_span], dtype=mx.int32)
+                        sh = self.model.forward_hidden(
+                            step_arr,
+                            cache,
+                            rope_offset_delta=rope_offset_delta,
+                            exact_order=(True if (had_spec_mode and use_exact_b1) else None),
+                        )
+                        all_h_k0 = sh
+                        last_h = sh[:, -1:, :]
+                    elif use_native_mtp and mtp_catchup is not None:
+                        # Keep full intermediate hidden states across FF spans so MTP catch-up stays 0-gap aligned.
+                        if allow_ff_jump or not use_exact_b1:
+                            step_arr = mx.array([k0_span], dtype=mx.int32)
+                            all_h_k0 = self.model.forward_hidden(
+                                step_arr,
+                                cache,
+                                rope_offset_delta=rope_offset_delta,
+                            )
+                            last_h = all_h_k0[:, -1:, :]
+                            if allow_ff_jump:
+                                ff_jump_steps += 1
+                                ff_jump_tokens += k_span
+                        else:
+                            parts_h: list[mx.array] = []
+                            with exact_verify_context(True):
+                                for pos_sp in range(0, k_span, 8):
+                                    chunk = k0_span[pos_sp : pos_sp + 8]
+                                    ch_h = self.model.forward_hidden(
+                                        mx.array([chunk], dtype=mx.int32),
+                                        cache,
+                                        rope_offset_delta=rope_offset_delta,
+                                        exact_order=True,
+                                    )
+                                    parts_h.append(ch_h)
+                            all_h_k0 = parts_h[0] if len(parts_h) == 1 else mx.concatenate(parts_h, axis=1)
+                            last_h = all_h_k0[:, -1:, :]
+                    elif allow_ff_jump:
+                        # Opt-in fast FF jump: single native pass across pure `compute_ff_tokens()` span,
+                        # slicing `keep_from_col` before final RMSNorm & `lm_head` (`0` wasted logit rows).
+                        step_arr = mx.array([k0_span], dtype=mx.int32)
+                        sh = _call_forward_hidden_keep_from_col(
+                            self.model,
+                            step_arr,
+                            cache,
+                            rope_offset_delta=rope_offset_delta,
+                            keep_from_col=k_span - 1,
+                        )
+                        last_h = sh[:, -1:, :]
+                        ff_jump_steps += 1
+                        ff_jump_tokens += k_span
+                    elif use_exact_b1:
+                        # Exact mode (`allow_ff_jump=False`): chunk forced span to `<= 8` inside `exact_verify_context`
+                        # so `multi_row_qmv_exact_bf16` + `exact_gdn_order` + singleton SDPA preserve 0.0 ULP parity
+                        # while still slicing `keep_from_col` before final RMSNorm & `lm_head`.
+                        with exact_verify_context(True):
+                            for pos_sp in range(0, k_span, 8):
+                                chunk = k0_span[pos_sp : pos_sp + 8]
+                                k_c = len(chunk)
+                                chunk_arr = mx.array([chunk], dtype=mx.int32)
+                                sh = _call_forward_hidden_keep_from_col(
+                                    self.model,
+                                    chunk_arr,
+                                    cache,
+                                    rope_offset_delta=rope_offset_delta,
+                                    keep_from_col=k_c - 1,
+                                )
+                                last_h = sh[:, -1:, :]
+                    else:
+                        step_arr = mx.array([k0_span], dtype=mx.int32)
+                        sh = self.model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
+                        last_h = sh[:, -1:, :]
+
+                    h_2d = last_h[:, 0, :]
+                    tids_step, tels_step, step_fb = self._select_tokens_from_hidden(
+                        h_2d,
+                        [0],
+                        1,
+                        matchers=[matcher],
+                        grammars=[gram],
+                        recent_tokens_by_row=[answer_ids],
+                        rngs=[rng],
+                        temperature=temperature,
+                        top_p=top_p,
+                        repeat_penalty=True,
+                        collect_telemetry=collect_telemetry,
+                    )
+                    single_mask_fallbacks += step_fb
+                    nxt_tok, nxt_tel = tids_step[0], tels_step[0]
+                    if nxt_tok < 0 or nxt_tok in self.tokenizer.stop_token_ids:
+                        k0_stopped = True
+                    else:
+                        cand_ans_k0 = list(answer_ids)
+                        cand_ans_k0.append(nxt_tok)
+                        staged_k0.append(nxt_tok)
                         if matcher is not None:
-                            matcher.consume_token(etok)
+                            matcher.consume_token(nxt_tok)
+                            matcher_committed_k0 += 1
                             if matcher.is_stopped():
-                                if last_e:
-                                    next_pending = []
-                                    stopped = True
-                                    break
-                                continue
-                            if last_e:
+                                k0_stopped = True
+                            else:
                                 ff_more = [
                                     int(t)
                                     for t in matcher.compute_ff_tokens()
                                     if int(t) not in self.tokenizer.stop_token_ids
                                 ]
-                                if ff_more:
-                                    rem_toks = max(0, answer_max_tokens - len(answer_ids))
-                                    used_ff = ff_more[:rem_toks]
+                                if ff_more and len(cand_ans_k0) < answer_max_tokens:
+                                    rem = answer_max_tokens - len(cand_ans_k0)
+                                    used_ff = ff_more[:rem]
                                     if used_ff:
                                         matcher.consume_tokens(used_ff)
-                                        answer_ids.extend(used_ff)
-                                        history_ids.extend(used_ff)
-                                        next_pending.extend(used_ff)
+                                        matcher_committed_k0 += len(used_ff)
+                                        cand_ans_k0.extend(used_ff)
+                                        staged_k0.extend(used_ff)
                                     if matcher.is_stopped():
-                                        next_pending = []
-                                        stopped = True
-                                        break
+                                        k0_stopped = True
+                                    else:
+                                        k0_next_pending = [nxt_tok] + used_ff
+                                else:
+                                    k0_next_pending = [nxt_tok]
+                        else:
+                            k0_next_pending = [nxt_tok]
 
-                    if use_native_mtp and mtp_cache is not None and self.mtp_drafter is not None:
-                        # Re-sync MTP cache cleanly with exact target hidden states `acc_h` (fixes offset/bonus drift).
-                        mtp_cache.rewind_to(min(mtp_cache.offset, mtp_prev_off + 1))
-                        if n_drafts_matched > 0 and not stopped:
-                            sync_toks = mx.array([drafts[:n_drafts_matched]], dtype=mx.int32)
-                            _ = self.mtp_drafter.forward_hidden(
-                                sync_toks,
-                                acc_h[:, :n_drafts_matched, :],
-                                self.model,
-                                mtp_cache,
-                            )
+                        if not k0_stopped and len(cand_ans_k0) >= answer_max_tokens:
+                            k0_stopped = True
+                            k0_next_pending = []
+                            if not (matcher is not None and matcher.is_stopped() and matcher.is_accepting()):
+                                k0_hit_max = True
+                        elif not k0_stopped and (
+                            len(cand_ans_k0) >= 24
+                            and detect_catastrophic_token_loop(cand_ans_k0, decode_fn=_decode_tokens) is not None
+                        ):
+                            k0_stopped = True
+                            k0_hit_max = True
+                            k0_next_pending = []
 
-                    if stopped or not next_pending or last_emitted is None:
-                        pending_tokens = []
-                        break
-                    pending_tokens = next_pending
-                    continue
+                    if (
+                        use_native_mtp
+                        and mtp_catchup is not None
+                        and not k0_stopped
+                        and not (mtp_breaker is not None and mtp_breaker.tripped)
+                    ):
+                        assert all_h_k0 is not None
+                        h_pairs_k0 = [prev_h_before[None, None, :]] + [
+                            all_h_k0[:, i : i + 1, :] for i in range(k_span - 1)
+                        ]
+                        mtp_catchup.enqueue_pairs(k0_span, h_pairs_k0, start_pos=mtp_pos)
 
-            # Standard 1-step (or multi-FF-token) advance
-            if len(pending_tokens) == 1:
-                step_arr = mx.array([pending_tokens], dtype=mx.int32)
-                sh = self.model.forward_hidden(
-                    step_arr,
-                    cache,
-                    rope_offset_delta=rope_offset_delta,
-                    exact_order=(True if (use_spec and use_exact_b1) else None),
-                )
-                last_h = sh[:, -1:, :]
-            elif allow_ff_jump:
-                # Opt-in fast FF jump: single native pass across pure `compute_ff_tokens()` span,
-                # slicing `keep_from_col` before final RMSNorm & `lm_head` (`0` wasted logit rows).
-                k_span = len(pending_tokens)
-                step_arr = mx.array([pending_tokens], dtype=mx.int32)
-                sh = _call_forward_hidden_keep_from_col(
-                    self.model,
-                    step_arr,
-                    cache,
-                    rope_offset_delta=rope_offset_delta,
-                    keep_from_col=k_span - 1,
-                )
-                last_h = sh[:, -1:, :]
-                ff_jump_steps += 1
-                ff_jump_tokens += k_span
-            elif use_exact_b1:
-                # Exact mode (`allow_ff_jump=False`): chunk forced span to `<= 8` inside `exact_verify_context`
-                # so `multi_row_qmv_exact_bf16` + `exact_gdn_order` + singleton SDPA preserve 0.0 ULP parity
-                # while still slicing `keep_from_col` before final RMSNorm & `lm_head`.
-                last_h = last_h
-                with exact_verify_context(True):
-                    for pos_sp in range(0, len(pending_tokens), 8):
-                        chunk = pending_tokens[pos_sp : pos_sp + 8]
-                        k_c = len(chunk)
-                        chunk_arr = mx.array([chunk], dtype=mx.int32)
-                        sh = _call_forward_hidden_keep_from_col(
-                            self.model,
-                            chunk_arr,
-                            cache,
-                            rope_offset_delta=rope_offset_delta,
-                            keep_from_col=k_c - 1,
-                        )
-                        last_h = sh[:, -1:, :]
-            else:
-                step_arr = mx.array([pending_tokens], dtype=mx.int32)
-                sh = self.model.forward_hidden(step_arr, cache, rope_offset_delta=rope_offset_delta)
-                last_h = sh[:, -1:, :]
-            h_2d = last_h[:, 0, :]
-            tids_step, tels_step, step_fb = self._select_tokens_from_hidden(
-                h_2d,
-                [0],
-                1,
-                matchers=[matcher],
-                grammars=[gram],
-                recent_tokens_by_row=[answer_ids],
-                rngs=[rng],
-                temperature=temperature,
-                top_p=top_p,
-                repeat_penalty=True,
-                collect_telemetry=collect_telemetry,
-            )
-            single_mask_fallbacks += step_fb
-            cur_h_1d = h_2d[0]
-            nxt_tok, nxt_tel = tids_step[0], tels_step[0]
-            if nxt_tel is not None and telemetry is not None:
-                telemetry.append(nxt_tel)
-            if nxt_tok in self.tokenizer.stop_token_ids:
-                pending_tokens = []
-                break
-            answer_ids.append(nxt_tok)
-            history_ids.append(nxt_tok)
+                    # Commit host state
+                    matcher_committed_k0 = 0
+                    cur_h_1d = h_2d[0]
+                    mtp_pos += k_span
+                    if nxt_tel is not None and telemetry is not None:
+                        telemetry.append(nxt_tel)
+                    if staged_k0:
+                        answer_ids.extend(staged_k0)
+                        history_ids.extend(staged_k0)
+                        _commit_suffix_tokens(staged_k0)
+                    if k0_hit_max:
+                        hit_max_tokens = True
+                except BaseException:
+                    if matcher_committed_k0 > 0 and matcher is not None:
+                        if supports_zero_clone_rollback(matcher, matcher_committed_k0):
+                            rollback_matcher_exact(matcher, matcher_committed_k0)
+                    _restore_target_cache(cache, target_snap_k0)
+                    raise
 
-            if matcher is not None:
-                matcher.consume_token(nxt_tok)
-                if matcher.is_stopped():
+                if staged_k0:
+                    yield staged_k0, None
+                if k0_stopped:
+                    stopped_final = True
                     pending_tokens = []
                     break
-                ff_more = [int(t) for t in matcher.compute_ff_tokens() if int(t) not in self.tokenizer.stop_token_ids]
-                if ff_more and len(answer_ids) < answer_max_tokens:
-                    rem = answer_max_tokens - len(answer_ids)
-                    used_ff = ff_more[:rem]
-                    matcher.consume_tokens(used_ff)
-                    answer_ids.extend(used_ff)
-                    history_ids.extend(used_ff)
-                    pending_tokens = [nxt_tok] + used_ff
-                else:
-                    pending_tokens = [nxt_tok]
-            else:
-                pending_tokens = [nxt_tok]
+                pending_tokens = k0_next_pending
+                if (
+                    mtp_breaker is not None
+                    and mtp_breaker.tripped
+                    and (
+                        suffix_drafter is None
+                        or router.suffix_verify_calls == 0
+                        or router.consec_suffix_misses >= 4
+                    )
+                ):
+                    breaker_handoff = True
+                    break
 
-        # Seal unindexed final turn tokens into persistent session ring for Turn N+1.
-        if suffix_drafter is not None and keep_session and len(history_ids) > synced_hist_len:
-            suffix_drafter.commit_tokens(history_ids[synced_hist_len:])
+            # Explicit breaker_handoff guard: NEVER resurrect tokens after EOS / stop / loop / invalid_logits!
+            if (
+                breaker_handoff
+                and not stopped_final
+                and pending_tokens
+                and len(answer_ids) < answer_max_tokens
+                and (matcher is None or not matcher.is_stopped())
+            ):
+                for _tail_step in range(answer_max_tokens):
+                    if (
+                        not pending_tokens
+                        or len(answer_ids) >= answer_max_tokens
+                        or (matcher is not None and matcher.is_stopped())
+                    ):
+                        break
+                    if (
+                        len(answer_ids) >= 24
+                        and detect_catastrophic_token_loop(answer_ids, decode_fn=_decode_tokens) is not None
+                    ):
+                        hit_max_tokens = True
+                        pending_tokens = []
+                        break
+                    target_snap_bh = _snapshot_target_cache(cache)
+                    matcher_committed_bh = 0
+                    staged_bh: list[int] = []
+                    bh_stopped = False
+                    bh_hit_max = False
+                    bh_next_pending: list[int] = []
+                    bh_span = list(pending_tokens)
+                    try:
+                        k_span = len(bh_span)
+                        max_lq_observed = max(max_lq_observed, k_span)
+                        if k_span == 1:
+                            sh = self.model.forward_hidden(
+                                mx.array([bh_span], dtype=mx.int32),
+                                cache,
+                                rope_offset_delta=rope_offset_delta,
+                                exact_order=(True if (had_spec_mode and use_exact_b1) else None),
+                            )
+                            last_h = sh[:, -1:, :]
+                        elif allow_ff_jump:
+                            sh = _call_forward_hidden_keep_from_col(
+                                self.model,
+                                mx.array([bh_span], dtype=mx.int32),
+                                cache,
+                                rope_offset_delta=rope_offset_delta,
+                                keep_from_col=k_span - 1,
+                            )
+                            last_h = sh[:, -1:, :]
+                            ff_jump_steps += 1
+                            ff_jump_tokens += k_span
+                        elif use_exact_b1:
+                            with exact_verify_context(True):
+                                for pos_sp in range(0, k_span, 8):
+                                    chunk = bh_span[pos_sp : pos_sp + 8]
+                                    k_c = len(chunk)
+                                    sh = _call_forward_hidden_keep_from_col(
+                                        self.model,
+                                        mx.array([chunk], dtype=mx.int32),
+                                        cache,
+                                        rope_offset_delta=rope_offset_delta,
+                                        keep_from_col=k_c - 1,
+                                    )
+                                    last_h = sh[:, -1:, :]
+                        else:
+                            sh = self.model.forward_hidden(
+                                mx.array([bh_span], dtype=mx.int32),
+                                cache,
+                                rope_offset_delta=rope_offset_delta,
+                            )
+                            last_h = sh[:, -1:, :]
 
-        if spec_stats is not None:
+                        h_2d = last_h[:, 0, :]
+                        tids_step, tels_step, step_fb = self._select_tokens_from_hidden(
+                            h_2d,
+                            [0],
+                            1,
+                            matchers=[matcher],
+                            grammars=[gram],
+                            recent_tokens_by_row=[answer_ids],
+                            rngs=[rng],
+                            temperature=temperature,
+                            top_p=top_p,
+                            repeat_penalty=True,
+                            collect_telemetry=collect_telemetry,
+                        )
+                        single_mask_fallbacks += step_fb
+                        nxt_tok, nxt_tel = tids_step[0], tels_step[0]
+                        if nxt_tok < 0 or nxt_tok in self.tokenizer.stop_token_ids:
+                            bh_stopped = True
+                        else:
+                            cand_ans_bh = list(answer_ids)
+                            cand_ans_bh.append(nxt_tok)
+                            staged_bh.append(nxt_tok)
+                            if matcher is not None:
+                                matcher.consume_token(nxt_tok)
+                                matcher_committed_bh += 1
+                                if matcher.is_stopped():
+                                    bh_stopped = True
+                                else:
+                                    ff_more = [
+                                        int(t)
+                                        for t in matcher.compute_ff_tokens()
+                                        if int(t) not in self.tokenizer.stop_token_ids
+                                    ]
+                                    if ff_more and len(cand_ans_bh) < answer_max_tokens:
+                                        rem = answer_max_tokens - len(cand_ans_bh)
+                                        used_ff = ff_more[:rem]
+                                        if used_ff:
+                                            matcher.consume_tokens(used_ff)
+                                            matcher_committed_bh += len(used_ff)
+                                            cand_ans_bh.extend(used_ff)
+                                            staged_bh.extend(used_ff)
+                                        if matcher.is_stopped():
+                                            bh_stopped = True
+                                        else:
+                                            bh_next_pending = [nxt_tok] + used_ff
+                                    else:
+                                        bh_next_pending = [nxt_tok]
+                            else:
+                                bh_next_pending = [nxt_tok]
+
+                            if not bh_stopped and len(cand_ans_bh) >= answer_max_tokens:
+                                bh_stopped = True
+                                bh_next_pending = []
+                                if not (matcher is not None and matcher.is_stopped() and matcher.is_accepting()):
+                                    bh_hit_max = True
+                            elif not bh_stopped and (
+                                len(cand_ans_bh) >= 24
+                                and detect_catastrophic_token_loop(cand_ans_bh, decode_fn=_decode_tokens) is not None
+                            ):
+                                bh_stopped = True
+                                bh_hit_max = True
+                                bh_next_pending = []
+
+                        matcher_committed_bh = 0
+                        if nxt_tel is not None and telemetry is not None:
+                            telemetry.append(nxt_tel)
+                        if staged_bh:
+                            answer_ids.extend(staged_bh)
+                            history_ids.extend(staged_bh)
+                            if keep_session:
+                                _commit_suffix_tokens(staged_bh)
+                        if bh_hit_max:
+                            hit_max_tokens = True
+                        extra_k0_steps += 1
+                    except BaseException:
+                        if matcher_committed_bh > 0 and matcher is not None:
+                            if supports_zero_clone_rollback(matcher, matcher_committed_bh):
+                                rollback_matcher_exact(matcher, matcher_committed_bh)
+                        _restore_target_cache(cache, target_snap_bh)
+                        raise
+
+                    if staged_bh:
+                        yield staged_bh, None
+                    if bh_stopped:
+                        stopped_final = True
+                        pending_tokens = []
+                        break
+                    pending_tokens = bh_next_pending
+        finally:
+            if suffix_drafter is not None and not keep_session:
+                suffix_drafter.reset_session()
+            total_k0 = int(router.k0_steps) + int(extra_k0_steps)
+            run_stats: dict[str, Any] = {}
             if spec_backend is not None:
-                spec_stats["speculative"] = True
-                spec_stats["speculative_backend"] = spec_backend
-                spec_stats["k0_steps"] = int(spec_stats.get("k0_steps", 0)) + k0_steps
-                spec_stats["spec_verify_calls"] = int(spec_stats.get("spec_verify_calls", 0)) + spec_verify_calls
-                spec_stats["total_draft_proposed"] = (
-                    int(spec_stats.get("total_draft_proposed", 0)) + total_draft_proposed
-                )
-                spec_stats["total_draft_accepted"] = (
-                    int(spec_stats.get("total_draft_accepted", 0)) + total_draft_accepted
+                run_stats.update(
+                    {
+                        "speculative": True,
+                        "speculative_backend": spec_backend,
+                        "cascade_enabled": bool(use_suffix_cascade_init),
+                        "k0_steps": total_k0,
+                        "spec_verify_calls": spec_verify_calls,
+                        "total_draft_proposed": total_draft_proposed,
+                        "total_draft_accepted": total_draft_accepted,
+                        "suffix_rounds": int(router.suffix_verify_calls),
+                        "suffix_drafted": int(router.suffix_proposed),
+                        "suffix_accepted": int(router.suffix_accepted),
+                        "mtp_rounds": int(router.mtp_verify_calls),
+                        "mtp_drafted": int(router.mtp_proposed),
+                        "mtp_accepted": int(router.mtp_accepted),
+                        "hysteresis_suppressed_steps": int(router.hysteresis_suppressed_steps),
+                        "transitions_suffix_to_mtp": int(router.transitions_suffix_to_mtp),
+                        "transitions_mtp_to_suffix": int(router.transitions_mtp_to_suffix),
+                        "mtp_catchup_calls": int(mtp_catchup.catchup_calls) if mtp_catchup is not None else 0,
+                        "mtp_catchup_tokens": int(mtp_catchup.catchup_tokens) if mtp_catchup is not None else 0,
+                        "mtp_auto_flushes": int(mtp_catchup.auto_flushes) if mtp_catchup is not None else 0,
+                        "mtp_cache_resets": int(mtp_catchup.cache_resets) if mtp_catchup is not None else 0,
+                        "max_lq_observed": int(max_lq_observed),
+                        "max_suffix_lq_observed": int(max_suffix_lq_observed),
+                        "circuit_breaker_tripped": bool(mtp_breaker is not None and mtp_breaker.tripped),
+                        "breaker_handoff": bool(breaker_handoff),
+                    }
                 )
                 if suffix_drafter is not None:
-                    spec_stats["suffix_memory_bytes"] = int(suffix_drafter.memory_bytes())
+                    run_stats["suffix_memory_bytes"] = int(suffix_drafter.memory_bytes())
             if ff_jump_steps > 0:
-                spec_stats["ff_jump_steps"] = int(spec_stats.get("ff_jump_steps", 0)) + ff_jump_steps
-                spec_stats["ff_jump_tokens"] = int(spec_stats.get("ff_jump_tokens", 0)) + ff_jump_tokens
+                run_stats["ff_jump_steps"] = ff_jump_steps
+                run_stats["ff_jump_tokens"] = ff_jump_tokens
+            self.last_spec_stats = run_stats if run_stats else None
+            if spec_stats is not None:
+                if spec_backend is not None:
+                    spec_stats["speculative"] = True
+                    spec_stats["speculative_backend"] = spec_backend
+                    spec_stats["cascade_enabled"] = bool(use_suffix_cascade_init)
+                    spec_stats["k0_steps"] = int(spec_stats.get("k0_steps", 0)) + total_k0
+                    spec_stats["spec_verify_calls"] = int(spec_stats.get("spec_verify_calls", 0)) + spec_verify_calls
+                    spec_stats["total_draft_proposed"] = (
+                        int(spec_stats.get("total_draft_proposed", 0)) + total_draft_proposed
+                    )
+                    spec_stats["total_draft_accepted"] = (
+                        int(spec_stats.get("total_draft_accepted", 0)) + total_draft_accepted
+                    )
+                    spec_stats["suffix_rounds"] = int(spec_stats.get("suffix_rounds", 0)) + int(
+                        router.suffix_verify_calls
+                    )
+                    spec_stats["suffix_drafted"] = int(spec_stats.get("suffix_drafted", 0)) + int(
+                        router.suffix_proposed
+                    )
+                    spec_stats["suffix_accepted"] = int(spec_stats.get("suffix_accepted", 0)) + int(
+                        router.suffix_accepted
+                    )
+                    spec_stats["mtp_rounds"] = int(spec_stats.get("mtp_rounds", 0)) + int(router.mtp_verify_calls)
+                    spec_stats["mtp_drafted"] = int(spec_stats.get("mtp_drafted", 0)) + int(router.mtp_proposed)
+                    spec_stats["mtp_accepted"] = int(spec_stats.get("mtp_accepted", 0)) + int(router.mtp_accepted)
+                    spec_stats["hysteresis_suppressed_steps"] = int(
+                        spec_stats.get("hysteresis_suppressed_steps", 0)
+                    ) + int(router.hysteresis_suppressed_steps)
+                    spec_stats["transitions_suffix_to_mtp"] = int(
+                        spec_stats.get("transitions_suffix_to_mtp", 0)
+                    ) + int(router.transitions_suffix_to_mtp)
+                    spec_stats["transitions_mtp_to_suffix"] = int(
+                        spec_stats.get("transitions_mtp_to_suffix", 0)
+                    ) + int(router.transitions_mtp_to_suffix)
+                    spec_stats["mtp_catchup_calls"] = int(spec_stats.get("mtp_catchup_calls", 0)) + (
+                        int(mtp_catchup.catchup_calls) if mtp_catchup is not None else 0
+                    )
+                    spec_stats["mtp_catchup_tokens"] = int(spec_stats.get("mtp_catchup_tokens", 0)) + (
+                        int(mtp_catchup.catchup_tokens) if mtp_catchup is not None else 0
+                    )
+                    spec_stats["mtp_auto_flushes"] = int(spec_stats.get("mtp_auto_flushes", 0)) + (
+                        int(mtp_catchup.auto_flushes) if mtp_catchup is not None else 0
+                    )
+                    spec_stats["mtp_cache_resets"] = int(spec_stats.get("mtp_cache_resets", 0)) + (
+                        int(mtp_catchup.cache_resets) if mtp_catchup is not None else 0
+                    )
+                    spec_stats["max_lq_observed"] = max(int(spec_stats.get("max_lq_observed", 1)), int(max_lq_observed))
+                    spec_stats["max_suffix_lq_observed"] = max(
+                        int(spec_stats.get("max_suffix_lq_observed", 0)), int(max_suffix_lq_observed)
+                    )
+                    spec_stats["circuit_breaker_tripped"] = bool(
+                        spec_stats.get("circuit_breaker_tripped", False)
+                        or (mtp_breaker is not None and mtp_breaker.tripped)
+                    )
+                    spec_stats["breaker_handoff"] = bool(spec_stats.get("breaker_handoff", False) or breaker_handoff)
+                    if suffix_drafter is not None:
+                        spec_stats["suffix_memory_bytes"] = int(suffix_drafter.memory_bytes())
+                if ff_jump_steps > 0:
+                    spec_stats["ff_jump_steps"] = int(spec_stats.get("ff_jump_steps", 0)) + ff_jump_steps
+                    spec_stats["ff_jump_tokens"] = int(spec_stats.get("ff_jump_tokens", 0)) + ff_jump_tokens
 
         if len(answer_ids) >= answer_max_tokens and not (
             matcher is not None and matcher.is_stopped() and matcher.is_accepting()
@@ -2545,7 +3329,7 @@ class FastQwen3Engine:
         if fallback_counter is not None:
             fallback_counter[0] += single_mask_fallbacks
 
-        return self._finalize_item(
+        yield [], self._finalize_item(
             prompt_tokens=len(prompt_ids),
             answer_ids=answer_ids,
             reasoning_text=reasoning_text,
@@ -2553,6 +3337,76 @@ class FastQwen3Engine:
             schema_obj=schema_obj,
             telemetry=telemetry,
         )
+
+    def _decode_single(
+        self,
+        prompt_ids: list[int],
+        *,
+        prefix_snap: HybridPrefixSnapshot | None,
+        suffix_ids: list[int],
+        gram: GrammarHelper | None,
+        schema_obj: dict[str, Any] | None,
+        max_tokens: int,
+        temperature: float,
+        top_p: float = 1.0,
+        seed: int | None = None,
+        thinking_budget: int,
+        bound_answer_to_total: bool = False,
+        speculative: bool | None,
+        collect_telemetry: bool,
+        inputs_embeds: mx.array | None = None,
+        rope_trig: tuple[mx.array, mx.array] | None = None,
+        rope_offset_delta: int = 0,
+        fallback_counter: list[int] | None = None,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
+        allow_ff_jump: bool = False,
+        allow_session_suffix: bool = True,
+        spec_stats: dict[str, Any] | None = None,
+        suffix_cascade: bool | str | None = None,
+        suffix_max_draft_k: int | None = None,
+        suffix_min_match_len: int | None = None,
+        cascade_hysteresis_k0: int = 1,
+        max_pending_catchup: int = DEFAULT_MAX_PENDING_CATCHUP,
+        suffix_excluded_ids: AbstractSet[int] | None = None,
+        mtp_exact_catchup: bool = False,
+    ) -> GenerationItem:
+        final_item: GenerationItem | None = None
+        for _toks, item in self._iter_decode_single(
+            prompt_ids,
+            prefix_snap=prefix_snap,
+            suffix_ids=suffix_ids,
+            gram=gram,
+            schema_obj=schema_obj,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
+            thinking_budget=thinking_budget,
+            bound_answer_to_total=bound_answer_to_total,
+            speculative=speculative,
+            collect_telemetry=collect_telemetry,
+            inputs_embeds=inputs_embeds,
+            rope_trig=rope_trig,
+            rope_offset_delta=rope_offset_delta,
+            fallback_counter=fallback_counter,
+            session_drafter=session_drafter,
+            session_id=session_id,
+            allow_ff_jump=allow_ff_jump,
+            allow_session_suffix=allow_session_suffix,
+            spec_stats=spec_stats,
+            suffix_cascade=suffix_cascade,
+            suffix_max_draft_k=suffix_max_draft_k,
+            suffix_min_match_len=suffix_min_match_len,
+            cascade_hysteresis_k0=cascade_hysteresis_k0,
+            max_pending_catchup=max_pending_catchup,
+            suffix_excluded_ids=suffix_excluded_ids,
+            mtp_exact_catchup=mtp_exact_catchup,
+        ):
+            if item is not None:
+                final_item = item
+        assert final_item is not None
+        return final_item
 
     def _decode_wave_batched(
         self,
@@ -2940,9 +3794,24 @@ class FastQwen3Engine:
         session_drafter: SessionSuffixTree | None = None,
         session_id: str | None = None,
         allow_ff_jump: bool = False,
+        suffix_cascade: bool | str | None = None,
+        suffix_max_draft_k: int | None = None,
+        suffix_min_match_len: int | None = None,
+        cascade_hysteresis_k0: int = 1,
+        max_pending_catchup: int = DEFAULT_MAX_PENDING_CATCHUP,
+        suffix_excluded_ids: AbstractSet[int] | None = None,
+        mtp_exact_catchup: bool = False,
         **_ignored_kwargs: Any,
     ) -> GenerationBatchResult:
         """Generate structured or free-text completions over a batch of prompts with LCP hybrid caching."""
+        _normalize_suffix_cascade(suffix_cascade)
+        _require_non_bool_int(max_tokens, "max_tokens")
+        if suffix_max_draft_k is not None:
+            _require_non_bool_int(suffix_max_draft_k, "suffix_max_draft_k")
+        if suffix_min_match_len is not None:
+            _require_non_bool_int(suffix_min_match_len, "suffix_min_match_len")
+        _require_non_bool_int(cascade_hysteresis_k0, "cascade_hysteresis_k0")
+        _require_non_bool_int(max_pending_catchup, "max_pending_catchup")
         if not prompts:
             return GenerationBatchResult(
                 items=[],
@@ -3019,7 +3888,7 @@ class FastQwen3Engine:
         if bound_answer_to_total:
             extra_stats["auto_answer_reserve"] = True
             extra_stats["thinking_budget"] = eff_budget
-        with self._lock, self._proud_batch_scope(
+        with self._lock, self._no_active_stream_scope("generate_batch"), self._proud_batch_scope(
             enable_thinking=bool(eff_think or use_two_phase),
             use_proud_adapter=bool(use_proud_adapter),
         ):
@@ -3032,6 +3901,15 @@ class FastQwen3Engine:
             results: list[GenerationItem | None] = [None] * n_docs
             max_lcp_seen = 0
             fb_counter = [0]
+            cascade_kw: dict[str, Any] = {
+                "suffix_cascade": suffix_cascade,
+                "suffix_max_draft_k": suffix_max_draft_k,
+                "suffix_min_match_len": suffix_min_match_len,
+                "cascade_hysteresis_k0": cascade_hysteresis_k0,
+                "max_pending_catchup": max_pending_catchup,
+                "suffix_excluded_ids": suffix_excluded_ids,
+                "mtp_exact_catchup": bool(mtp_exact_catchup),
+            }
 
             if norm_images is not None:
                 if n_docs == 1 or eff_wave_bs <= 1 or use_two_phase:
@@ -3067,6 +3945,7 @@ class FastQwen3Engine:
                                 allow_ff_jump=bool(allow_ff_jump),
                                 allow_session_suffix=(n_docs == 1),
                                 spec_stats=(extra_stats if n_docs == 1 else None),
+                                **cascade_kw,
                             )
                         else:
                             enc_i = self.tokenizer.encode_chat(
@@ -3094,6 +3973,7 @@ class FastQwen3Engine:
                                 allow_ff_jump=bool(allow_ff_jump),
                                 allow_session_suffix=(n_docs == 1),
                                 spec_stats=(extra_stats if n_docs == 1 else None),
+                                **cascade_kw,
                             )
                 else:
                     has_any_images = any(bool(xs) for xs in norm_images)
@@ -3243,6 +4123,7 @@ class FastQwen3Engine:
                             allow_ff_jump=bool(allow_ff_jump),
                             allow_session_suffix=(n_docs == 1),
                             spec_stats=(extra_stats if n_docs == 1 else None),
+                            **cascade_kw,
                         )
                 elif can_roll:
                     roll_pfx_cache: list[DeltaSlotCache | GrowingKVCache] | None = None
@@ -3366,6 +4247,7 @@ class FastQwen3Engine:
                                 fallback_counter=fb_counter,
                                 allow_ff_jump=bool(allow_ff_jump),
                                 allow_session_suffix=(n_docs == 1),
+                                **cascade_kw,
                             )
                         else:
                             wave_encs = [encoded[i] for i in chunk_idx]
@@ -3718,11 +4600,119 @@ class FastQwen3Engine:
         lock = getattr(self, "_lock", None)
         if lock is not None:
             with lock:
+                self._check_no_active_stream("first_token_logits")
                 _run_waves()
         else:
+            self._check_no_active_stream("first_token_logits")
             _run_waves()
 
         return np.ascontiguousarray(np.concatenate(out_chunks, axis=0), dtype=np.float32)
+
+    def generate_stream(
+        self,
+        prompt: PromptInput,
+        *,
+        images: Sequence[Any] | None = None,
+        system_prompt: str | None = None,
+        json_schema: str | Mapping[str, Any] | None = None,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int | None = None,
+        speculative: bool | None = None,
+        whitespace_flexible: bool | None = None,
+        enable_thinking: bool | None = None,
+        thinking_budget_tokens: int | None = None,
+        allow_short_thinking_budget: bool = False,
+        auto_answer_reserve: bool = True,
+        reasoning_prefix_field: str | None = None,
+        collect_telemetry: bool = False,
+        use_proud_adapter: bool = True,
+        session_drafter: SessionSuffixTree | None = None,
+        session_id: str | None = None,
+        allow_ff_jump: bool = False,
+        suffix_cascade: bool | str | None = None,
+        suffix_max_draft_k: int | None = None,
+        suffix_min_match_len: int | None = None,
+        cascade_hysteresis_k0: int = 1,
+        max_pending_catchup: int = DEFAULT_MAX_PENDING_CATCHUP,
+        suffix_excluded_ids: AbstractSet[int] | None = None,
+        mtp_exact_catchup: bool = False,
+    ) -> Iterator[tuple[list[int], GenerationItem | None]]:
+        """Stream verified `(token_ids_batch, final_item_or_none)` chunks for `B == 1` generation."""
+        _normalize_suffix_cascade(suffix_cascade)
+        eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
+        eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
+        eff_budget, bound_answer_to_total = _resolve_qwen3_thinking_budget(
+            max_tokens=eff_max_tokens,
+            enable_thinking=eff_think,
+            thinking_budget_tokens=thinking_budget_tokens,
+            default_thinking_budget=self.default_thinking_budget,
+            allow_short_thinking_budget=allow_short_thinking_budget,
+            auto_answer_reserve=auto_answer_reserve,
+        )
+        gram: GrammarHelper | None = None
+        schema_obj: dict[str, Any] | None = None
+        if json_schema is not None:
+            eff_sch = (
+                inject_reasoning_prefix_property(json_schema, field_name=reasoning_prefix_field)
+                if reasoning_prefix_field
+                else json_schema
+            )
+            gram = self._get_grammar_helper(eff_sch, whitespace_flexible)
+            schema_obj = gram.schema_obj
+
+        with self._engine_lock(), self._stream_scope(), self._proud_batch_scope(
+            enable_thinking=bool(eff_think or eff_budget > 0),
+            use_proud_adapter=bool(use_proud_adapter),
+        ):
+            if images:
+                prompt_ids, inputs_embeds, rope_trig, rope_delta = self._prepare_multimodal_prefill(
+                    prompt,
+                    list(images),
+                    system_prompt=system_prompt,
+                    enable_thinking=(eff_budget > 0),
+                )
+                suffix_ids: list[int] = []
+            else:
+                prompt_ids = self.tokenizer.encode_chat(
+                    prompt,
+                    system_prompt=system_prompt,
+                    enable_thinking=(eff_budget > 0),
+                )
+                inputs_embeds = None
+                rope_trig = None
+                rope_delta = 0
+                suffix_ids = prompt_ids
+
+            yield from self._iter_decode_single(
+                prompt_ids,
+                prefix_snap=None,
+                suffix_ids=suffix_ids,
+                gram=gram,
+                schema_obj=schema_obj,
+                max_tokens=eff_max_tokens,
+                temperature=float(temperature),
+                top_p=float(top_p),
+                seed=seed,
+                thinking_budget=eff_budget,
+                bound_answer_to_total=bound_answer_to_total,
+                speculative=speculative,
+                collect_telemetry=collect_telemetry,
+                inputs_embeds=inputs_embeds,
+                rope_trig=rope_trig,
+                rope_offset_delta=rope_delta,
+                session_drafter=session_drafter,
+                session_id=session_id,
+                allow_ff_jump=bool(allow_ff_jump),
+                suffix_cascade=suffix_cascade,
+                suffix_max_draft_k=suffix_max_draft_k,
+                suffix_min_match_len=suffix_min_match_len,
+                cascade_hysteresis_k0=cascade_hysteresis_k0,
+                max_pending_catchup=max_pending_catchup,
+                suffix_excluded_ids=suffix_excluded_ids,
+                mtp_exact_catchup=bool(mtp_exact_catchup),
+            )
 
     def generate(
         self,
@@ -3748,12 +4738,21 @@ class FastQwen3Engine:
         session_drafter: SessionSuffixTree | None = None,
         session_id: str | None = None,
         allow_ff_jump: bool = False,
+        suffix_cascade: bool | str | None = None,
+        suffix_max_draft_k: int | None = None,
+        suffix_min_match_len: int | None = None,
+        cascade_hysteresis_k0: int = 1,
+        max_pending_catchup: int = DEFAULT_MAX_PENDING_CATCHUP,
+        suffix_excluded_ids: AbstractSet[int] | None = None,
+        mtp_exact_catchup: bool = False,
         **extra_kwargs: Any,
     ) -> GenerationItem:
+        _normalize_suffix_cascade(suffix_cascade)
         if images:
+            eff_max_tokens = _require_non_bool_int(max_tokens, "max_tokens")
             eff_think = self.default_enable_thinking if enable_thinking is None else bool(enable_thinking)
             eff_budget, bound_answer_to_total = _resolve_qwen3_thinking_budget(
-                max_tokens=int(max_tokens),
+                max_tokens=eff_max_tokens,
                 enable_thinking=eff_think,
                 thinking_budget_tokens=thinking_budget_tokens,
                 default_thinking_budget=self.default_thinking_budget,
@@ -3770,23 +4769,23 @@ class FastQwen3Engine:
                 )
                 gram = self._get_grammar_helper(eff_sch, whitespace_flexible)
                 schema_obj = gram.schema_obj
-            prompt_ids, inputs_embeds, rope_trig, rope_delta = self._prepare_multimodal_prefill(
-                prompt,
-                list(images),
-                system_prompt=system_prompt,
-                enable_thinking=(eff_budget > 0),
-            )
-            with self._lock, self._proud_batch_scope(
+            with self._lock, self._no_active_stream_scope("generate"), self._proud_batch_scope(
                 enable_thinking=bool(eff_think or eff_budget > 0),
                 use_proud_adapter=bool(use_proud_adapter),
             ):
+                prompt_ids, inputs_embeds, rope_trig, rope_delta = self._prepare_multimodal_prefill(
+                    prompt,
+                    list(images),
+                    system_prompt=system_prompt,
+                    enable_thinking=(eff_budget > 0),
+                )
                 return self._decode_single(
                     prompt_ids,
                     prefix_snap=None,
                     suffix_ids=[],
                     gram=gram,
                     schema_obj=schema_obj,
-                    max_tokens=int(max_tokens),
+                    max_tokens=eff_max_tokens,
                     temperature=float(temperature),
                     top_p=float(top_p),
                     seed=seed,
@@ -3800,6 +4799,13 @@ class FastQwen3Engine:
                     session_drafter=session_drafter,
                     session_id=session_id,
                     allow_ff_jump=bool(allow_ff_jump),
+                    suffix_cascade=suffix_cascade,
+                    suffix_max_draft_k=suffix_max_draft_k,
+                    suffix_min_match_len=suffix_min_match_len,
+                    cascade_hysteresis_k0=cascade_hysteresis_k0,
+                    max_pending_catchup=max_pending_catchup,
+                    suffix_excluded_ids=suffix_excluded_ids,
+                    mtp_exact_catchup=bool(mtp_exact_catchup),
                 )
 
         batch_res = self.generate_batch(
@@ -3824,6 +4830,13 @@ class FastQwen3Engine:
             session_drafter=session_drafter,
             session_id=session_id,
             allow_ff_jump=bool(allow_ff_jump),
+            suffix_cascade=suffix_cascade,
+            suffix_max_draft_k=suffix_max_draft_k,
+            suffix_min_match_len=suffix_min_match_len,
+            cascade_hysteresis_k0=cascade_hysteresis_k0,
+            max_pending_catchup=max_pending_catchup,
+            suffix_excluded_ids=suffix_excluded_ids,
+            mtp_exact_catchup=bool(mtp_exact_catchup),
             **extra_kwargs,
         )
         return batch_res.items[0]
