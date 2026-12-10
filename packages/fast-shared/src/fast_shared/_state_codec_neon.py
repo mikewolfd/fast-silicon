@@ -1181,9 +1181,12 @@ def get_state_codec_lib(
     Returns ``(isa_name, cdll)`` where ``isa_name`` is ``"neon"``, ``"portable_cpp"``, or ``"numpy"``.
     Uses atomic temp-file compilation + ``os.replace`` so concurrent processes never observe partial binaries.
     """
-    resolved_cache = (
-        Path(cache_dir).expanduser().resolve() if cache_dir is not None else _default_cache_dir()
-    )
+    try:
+        resolved_cache = (
+            Path(cache_dir).expanduser().resolve() if cache_dir is not None else _default_cache_dir()
+        )
+    except (OSError, RuntimeError):
+        return "numpy", None
     cache_key = (str(resolved_cache), bool(force_portable))
 
     with _LIB_LOCK:
@@ -1297,12 +1300,16 @@ def get_state_codec_lib(
 
         try:
             lib = _bind_state_codec_lib(ctypes.CDLL(str(out_lib)))
-        except OSError:
+            isa_bytes = lib.state_codec_kernel_isa()
+            isa_name = isa_bytes.decode("ascii") if isa_bytes else ""
+            if isa_name not in ("neon", "portable_cpp"):
+                raise ValueError(f"Unexpected state_codec_kernel_isa: {isa_name!r}")
+        except (OSError, AttributeError, UnicodeDecodeError, ValueError):
             _LIB_CACHE[cache_key] = None
             return "numpy", None
 
         _LIB_CACHE[cache_key] = lib
-        return lib.state_codec_kernel_isa().decode("ascii"), lib
+        return isa_name, lib
 
 
 def state_codec_available(*, force_portable: bool = False) -> bool:
@@ -1630,7 +1637,13 @@ def rht128_encode(
     else:
         scales = np.empty(scales_shape, dtype=np.uint16)
 
-    if np.shares_memory(arr, codes) or np.shares_memory(arr, scales) or np.shares_memory(codes, scales):
+    if (
+        np.shares_memory(arr, codes)
+        or np.shares_memory(raw, codes)
+        or np.shares_memory(arr, scales)
+        or np.shares_memory(raw, scales)
+        or np.shares_memory(codes, scales)
+    ):
         raise ValueError("out_codes and out_scales must not overlap with input x or each other")
 
     nt = _normalize_n_threads(n_threads)
@@ -1716,15 +1729,19 @@ def rht128_decode(
     if isinstance(seed, bool):
         raise TypeError("seed must be an integer, not bool")
     seed_u64 = int(seed) & _MASK64
-    q_arr = np.ascontiguousarray(codes_i8, dtype=np.int8)
+    q_raw = np.asarray(codes_i8)
+    q_arr = np.ascontiguousarray(q_raw, dtype=np.int8)
     s_raw = np.asarray(scales_u16)
     if s_raw.dtype == np.float16:
         s_arr = np.ascontiguousarray(s_raw.view(np.uint16), dtype=np.uint16)
     else:
         s_arr = np.ascontiguousarray(s_raw, dtype=np.uint16)
 
-    target_shape = tuple(int(d) for d in (q_arr.shape if shape is None else shape))
-    if len(target_shape) == 0 or any(d < 0 for d in target_shape):
+    raw_shape = q_arr.shape if shape is None else shape
+    if any(isinstance(d, (bool, np.bool_)) or not isinstance(d, (int, np.integer)) or int(d) < 0 for d in raw_shape):
+        raise ValueError(f"Invalid target shape: {raw_shape!r}")
+    target_shape = tuple(int(d) for d in raw_shape)
+    if len(target_shape) == 0:
         raise ValueError(f"Invalid target shape: {target_shape}")
     if target_shape[-1] == 0 or (target_shape[-1] % RHT128_BLOCK_SIZE) != 0:
         raise ValueError(
@@ -1756,7 +1773,12 @@ def rht128_decode(
     else:
         dst = np.empty(target_shape, dtype=np.float32)
 
-    if np.shares_memory(q_arr, dst) or np.shares_memory(s_arr, dst):
+    if (
+        np.shares_memory(q_arr, dst)
+        or np.shares_memory(q_raw, dst)
+        or np.shares_memory(s_arr, dst)
+        or np.shares_memory(s_raw, dst)
+    ):
         raise ValueError("out buffer must not overlap with codes_i8 or scales_u16")
 
     nt = _normalize_n_threads(n_threads)
@@ -1846,7 +1868,25 @@ def _fp16_decode_fast(
 ) -> "np.ndarray":
     import numpy as np
 
-    src = np.ascontiguousarray(u16, dtype=np.uint16)
+    if any(isinstance(d, (bool, np.bool_)) or not isinstance(d, (int, np.integer)) or int(d) < 0 for d in shape):
+        raise ValueError(f"Invalid target shape for FP16 decode: {shape!r}")
+    target_shape = tuple(int(d) for d in shape)
+    expected_elems = int(math.prod(target_shape)) if len(target_shape) > 0 else 1
+
+    raw_u16 = np.asarray(u16)
+    if raw_u16.dtype == np.float16:
+        src = np.ascontiguousarray(raw_u16.view(np.uint16), dtype=np.uint16)
+    elif raw_u16.dtype == np.uint16:
+        src = np.ascontiguousarray(raw_u16, dtype=np.uint16)
+    else:
+        raise ValueError(f"Expected uint16 or float16 FP16 payload, got dtype={raw_u16.dtype!r}")
+
+    if int(src.size) != expected_elems:
+        raise ValueError(
+            f"FP16 payload element count mismatch for shape {target_shape}: "
+            f"expected {expected_elems}, got {src.size}"
+        )
+
     if out is not None:
         dst = out
         if (
@@ -1854,23 +1894,24 @@ def _fp16_decode_fast(
             or dst.dtype != np.float32
             or not dst.flags.c_contiguous
             or not dst.flags.writeable
-            or tuple(dst.shape) != shape
+            or tuple(dst.shape) != target_shape
         ):
-            raise ValueError(f"out must be a writeable C-contiguous float32 ndarray of shape {shape}")
+            raise ValueError(f"out must be a writeable C-contiguous float32 ndarray of shape {target_shape}")
     else:
-        dst = np.empty(shape, dtype=np.float32)
-    if np.shares_memory(src, dst):
+        dst = np.empty(target_shape, dtype=np.float32)
+    if np.shares_memory(src, dst) or np.shares_memory(raw_u16, dst):
         raise ValueError("out buffer must not overlap with input FP16 payload")
-    n_elems = int(src.size)
-    if n_elems == 0:
+    if expected_elems == 0:
         return dst
     if lib is None:
-        np.copyto(dst, src.view(np.float16).astype(np.float32).reshape(shape))
+        with np.errstate(over="ignore", invalid="ignore"):
+            f32_vals = src.view(np.float16).astype(np.float32).reshape(target_shape)
+        np.copyto(dst, f32_vals)
         return dst
     rc = lib.state_codec_fp16_decode(
         src.ctypes.data,
         dst.ctypes.data,
-        ctypes.c_int64(n_elems),
+        ctypes.c_int64(expected_elems),
         ctypes.c_int(n_threads),
     )
     if rc != 0:
@@ -2055,11 +2096,25 @@ def decode_resting_state(
     if packet.mode == "fp32":
         if packet.raw_payload is None:
             raise ValueError("Corrupt RestingStatePacket: missing FP32 payload")
-        raw_src = np.asarray(packet.raw_payload, dtype=np.float32)
+        _resolve_backend(backend)
+        if any(
+            isinstance(d, (bool, np.bool_)) or not isinstance(d, (int, np.integer)) or int(d) < 0
+            for d in packet.shape
+        ):
+            raise ValueError(f"Invalid target shape for FP32 decode: {packet.shape!r}")
+        target_shape = tuple(int(d) for d in packet.shape)
+        expected_elems = int(math.prod(target_shape)) if len(target_shape) > 0 else 1
+        orig_raw = np.asarray(packet.raw_payload)
+        raw_src = np.asarray(orig_raw, dtype=np.float32)
+        if int(raw_src.size) != expected_elems:
+            raise ValueError(
+                f"FP32 payload element count mismatch for shape {target_shape}: "
+                f"expected {expected_elems}, got {raw_src.size}"
+            )
         src = (
             raw_src.reshape(())
-            if len(packet.shape) == 0
-            else np.ascontiguousarray(raw_src, dtype=np.float32).reshape(packet.shape)
+            if len(target_shape) == 0
+            else np.ascontiguousarray(raw_src, dtype=np.float32).reshape(target_shape)
         )
         if out is not None:
             if (
@@ -2067,13 +2122,13 @@ def decode_resting_state(
                 or out.dtype != np.float32
                 or not out.flags.c_contiguous
                 or not out.flags.writeable
-                or tuple(out.shape) != packet.shape
+                or tuple(out.shape) != target_shape
             ):
                 raise ValueError(
-                    f"out must be a writeable C-contiguous float32 ndarray of shape {packet.shape}, "
+                    f"out must be a writeable C-contiguous float32 ndarray of shape {target_shape}, "
                     f"got dtype={getattr(out, 'dtype', None)} shape={getattr(out, 'shape', None)}"
                 )
-            if np.shares_memory(src, out):
+            if np.shares_memory(src, out) or np.shares_memory(raw_src, out) or np.shares_memory(orig_raw, out):
                 raise ValueError("out buffer must not overlap with packet raw_payload")
             np.copyto(out, src)
             return out
@@ -2121,39 +2176,95 @@ def decode_resting_state_layers(
 
 def pack_resting_state_bytes(packet: RestingStatePacket) -> bytes:
     """Serialize a :class:`RestingStatePacket` into fail-closed ``RHT1`` binary wire framing."""
+    import numpy as np
+
+    if any(
+        isinstance(d, (bool, np.bool_))
+        or not isinstance(d, (int, np.integer))
+        or int(d) < 0
+        or int(d) > 0x7FFFFFFFFFFFFFFF
+        for d in packet.shape
+    ):
+        raise ValueError(f"Unsupported shape for RHT1 wire framing: {packet.shape!r}")
     shape = tuple(int(d) for d in packet.shape)
     ndim = len(shape)
-    if ndim > 8 or any(d < 0 or d > 0x7FFFFFFFFFFFFFFF for d in shape):
+    if ndim > 8:
         raise ValueError(f"Unsupported shape for RHT1 wire framing: {shape}")
     if (
-        isinstance(packet.rows_per_head, bool)
-        or not isinstance(packet.rows_per_head, int)
-        or packet.rows_per_head < 0
-        or packet.rows_per_head > 0x7FFFFFFFFFFFFFFF
+        isinstance(packet.rows_per_head, (bool, np.bool_))
+        or not isinstance(packet.rows_per_head, (int, np.integer))
+        or int(packet.rows_per_head) < 0
+        or int(packet.rows_per_head) > 0x7FFFFFFFFFFFFFFF
     ):
         raise ValueError(f"Invalid rows_per_head for RHT1 wire framing: {packet.rows_per_head!r}")
 
+    elems = int(math.prod(shape)) if ndim > 0 else 1
+
     if packet.mode == RHT128_CODEC_NAME:
+        if ndim == 0 or shape[-1] == 0 or (shape[-1] % RHT128_BLOCK_SIZE) != 0:
+            raise ValueError(f"Invalid RHT-128 compressed shape for RHT1 wire framing: {shape}")
         if packet.codes_i8 is None or packet.scales_u16 is None:
             raise ValueError("Missing RHT-128 payload buffers")
+        q_raw = np.asarray(packet.codes_i8)
+        if q_raw.dtype != np.int8:
+            raise ValueError(f"Expected int8 codes_i8 for RHT1 wire framing, got dtype={q_raw.dtype!r}")
+        q_arr = np.ascontiguousarray(q_raw, dtype=np.int8)
+        if int(q_arr.size) != elems:
+            raise ValueError(
+                f"codes_i8 element count mismatch for shape {shape}: expected {elems}, got {q_arr.size}"
+            )
+        s_raw = np.asarray(packet.scales_u16)
+        if s_raw.dtype == np.float16:
+            s_arr = np.ascontiguousarray(s_raw.view(np.uint16), dtype=np.uint16)
+        elif s_raw.dtype == np.uint16:
+            s_arr = np.ascontiguousarray(s_raw, dtype=np.uint16)
+        else:
+            raise ValueError(
+                f"Expected uint16 or float16 scales_u16 for RHT1 wire framing, got dtype={s_raw.dtype!r}"
+            )
+        expected_scales = elems // RHT128_GROUP_SIZE
+        if int(s_arr.size) != expected_scales:
+            raise ValueError(
+                f"scales_u16 element count mismatch for shape {shape}: expected {expected_scales}, got {s_arr.size}"
+            )
         flags = 0
-        payload_parts = (
-            memoryview(packet.codes_i8).cast("B").tobytes(),
-            memoryview(packet.scales_u16).cast("B").tobytes(),
-        )
+        payload_parts = (q_arr.tobytes(), s_arr.tobytes())
         payload_len = len(payload_parts[0]) + len(payload_parts[1])
     elif packet.mode == "fp16":
         if packet.raw_payload is None:
             raise ValueError("Missing FP16 payload buffer")
+        f16_raw = np.asarray(packet.raw_payload)
+        if f16_raw.dtype == np.float16:
+            f16_arr = np.ascontiguousarray(f16_raw.view(np.uint16), dtype=np.uint16)
+        elif f16_raw.dtype == np.uint16:
+            f16_arr = np.ascontiguousarray(f16_raw, dtype=np.uint16)
+        else:
+            raise ValueError(
+                f"Expected uint16 or float16 FP16 payload for RHT1 wire framing, got dtype={f16_raw.dtype!r}"
+            )
+        if int(f16_arr.size) != elems:
+            raise ValueError(
+                f"FP16 payload element count mismatch for shape {shape}: expected {elems}, got {f16_arr.size}"
+            )
         flags = RHT128_FLAG_FP16_PASSTHROUGH
-        payload_parts = (memoryview(packet.raw_payload).cast("B").tobytes(),)
+        payload_parts = (f16_arr.tobytes(),)
         payload_len = len(payload_parts[0])
     elif packet.mode == "fp32":
         if packet.raw_payload is None:
             raise ValueError("Missing FP32 payload buffer")
+        f32_raw = np.asarray(packet.raw_payload, dtype=np.float32)
+        if int(f32_raw.size) != elems:
+            raise ValueError(
+                f"FP32 payload element count mismatch for shape {shape}: expected {elems}, got {f32_raw.size}"
+            )
+        f32_bytes = (
+            f32_raw.tobytes()
+            if f32_raw.ndim == 0
+            else np.ascontiguousarray(f32_raw, dtype=np.float32).tobytes()
+        )
         flags = RHT128_FLAG_FP32_PASSTHROUGH
-        payload_parts = (memoryview(packet.raw_payload).cast("B").tobytes(),)
-        payload_len = len(payload_parts[0])
+        payload_parts = (f32_bytes,)
+        payload_len = len(f32_bytes)
     else:
         raise ValueError(f"Unsupported packet mode: {packet.mode!r}")
 
@@ -2176,6 +2287,7 @@ def unpack_resting_state_bytes(data: bytes | bytearray | memoryview) -> RestingS
     import numpy as np
 
     mv = memoryview(data).cast("B")
+    payload_mv: memoryview | None = None
     try:
         if len(mv) < _WIRE_HDR_SIZE:
             raise ValueError(f"Truncated RHT1 header: expected >= {_WIRE_HDR_SIZE} bytes, got {len(mv)}")
@@ -2254,9 +2366,9 @@ def unpack_resting_state_bytes(data: bytes | bytearray | memoryview) -> RestingS
             raise ValueError(
                 f"RHT1 compressed payload size mismatch: expected {expected_q + expected_s}, got {payload_len}"
             )
-        codes = np.frombuffer(payload_mv[:expected_q], dtype=np.int8).copy().reshape(shape)
+        codes = np.frombuffer(payload_mv, dtype=np.int8, count=expected_q, offset=0).copy().reshape(shape)
         scales = (
-            np.frombuffer(payload_mv[expected_q:], dtype=np.uint16)
+            np.frombuffer(payload_mv, dtype=np.uint16, count=expected_s // 2, offset=expected_q)
             .copy()
             .reshape(shape[:-1] + (shape[-1] // RHT128_GROUP_SIZE,))
         )
@@ -2276,6 +2388,8 @@ def unpack_resting_state_bytes(data: bytes | bytearray | memoryview) -> RestingS
             isa="wire",
         )
     finally:
+        if payload_mv is not None:
+            payload_mv.release()
         mv.release()
 
 

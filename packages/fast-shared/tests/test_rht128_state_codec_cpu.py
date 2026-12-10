@@ -1022,3 +1022,200 @@ def test_rht128_round1_safety_buffers_unwritable_cache_subnormal_scalar_65layers
     with pytest.raises(ValueError, match="int64 max"):
         sc.unpack_resting_state_bytes(bad_dim_wire)
 
+
+def test_rht128_round2_fp16_bounds_pack_empty_noncontig_home_and_bytearray_cleanup_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for Round-2 findings (FP16 bounds/dtype, empty/non-contig pack, bad HOME/CDLL, bytearray cleanup, fp32 decode guards)."""
+    rng = np.random.default_rng(202609)
+    is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+    backends: tuple[sc.CodecBackend, ...] = ("neon", "portable_cpp", "numpy") if is_arm64 else ("portable_cpp", "numpy")
+
+    def _make_pkt(mode: sc.PacketMode, shape: tuple[int, ...], *, raw: Any = None, q: Any = None, s: Any = None) -> sc.RestingStatePacket:
+        return sc.RestingStatePacket(
+            mode=mode,
+            fp16_passthrough=(mode == "fp16"),
+            shape=shape,
+            seed=sc.RHT128_DEFAULT_SEED,
+            rows_per_head=0,
+            codes_i8=q,
+            scales_u16=s,
+            raw_payload=raw,
+            snr_db=float("nan"),
+            raw_nbytes=0,
+            compressed_nbytes=0,
+            fallback_reason="",
+            isa="test",
+        )
+
+    # --- P1-1: _fp16_decode_fast shape/size/dtype validation (prevents heap OOB write & uninit read) ---
+    for bk in backends:
+        # Oversized payload vs small shape (would heap-overflow dst without size check!)
+        with pytest.raises(ValueError, match="mismatch"):
+            sc.decode_resting_state(_make_pkt("fp16", (4,), raw=np.zeros((1024,), dtype=np.uint16)), backend=bk)
+        # Undersized / empty payload vs non-empty shape (would return uninitialized dst!)
+        with pytest.raises(ValueError, match="mismatch"):
+            sc.decode_resting_state(_make_pkt("fp16", (4,), raw=np.zeros((2,), dtype=np.uint16)), backend=bk)
+        with pytest.raises(ValueError, match="mismatch"):
+            sc.decode_resting_state(_make_pkt("fp16", (4,), raw=np.zeros((0,), dtype=np.uint16)), backend=bk)
+        # Negative & bool dimensions
+        with pytest.raises(ValueError, match="Invalid target shape"):
+            sc.decode_resting_state(_make_pkt("fp16", (-1, 4), raw=np.zeros((4,), dtype=np.uint16)), backend=bk)
+        with pytest.raises(ValueError, match="Invalid target shape"):
+            sc.decode_resting_state(_make_pkt("fp16", (True, 4), raw=np.zeros((4,), dtype=np.uint16)), backend=bk)  # type: ignore[arg-type]
+        # Invalid dtype (float32 passed as fp16 payload)
+        with pytest.raises(ValueError, match="uint16 or float16"):
+            sc.decode_resting_state(_make_pkt("fp16", (4,), raw=np.ones((4,), dtype=np.float32)), backend=bk)
+        # Valid float16-typed payload decodes accurately (viewed as uint16, NOT cast via astype(uint16)!)
+        f16_vals = np.array([0.25, -1.5, 3.75, 0.0], dtype=np.float16)
+        dec_f16 = sc.decode_resting_state(_make_pkt("fp16", (4,), raw=f16_vals), backend=bk)
+        assert np.array_equal(dec_f16, f16_vals.astype(np.float32))
+        # Valid 0-element FP16 array
+        dec_emp_f16 = sc.decode_resting_state(_make_pkt("fp16", (0, 4, 128), raw=np.empty((0, 4, 128), dtype=np.uint16)), backend=bk)
+        assert dec_emp_f16.shape == (0, 4, 128) and dec_emp_f16.dtype == np.float32
+
+    # --- P1-2: pack_resting_state_bytes handles 0-length dims, non-C-contiguous arrays, float16 payloads, and validates sizes ---
+    # 1. Empty 0-length dimension packets across all 3 modes
+    p_emp_f32 = sc.encode_resting_state(np.empty((0, 4, 128), dtype=np.float32), layer_idx=1)
+    p_emp_f16 = _make_pkt("fp16", (0, 4, 128), raw=np.empty((0, 4, 128), dtype=np.uint16))
+    p_emp_rht = _make_pkt(
+        sc.RHT128_CODEC_NAME,
+        (0, 4, 128),
+        q=np.empty((0, 4, 128), dtype=np.int8),
+        s=np.empty((0, 4, 4), dtype=np.uint16),
+    )
+    for pkt in (p_emp_f32, p_emp_f16, p_emp_rht):
+        wire = sc.pack_resting_state_bytes(pkt)
+        unp = sc.unpack_resting_state_bytes(wire)
+        assert unp.mode == pkt.mode and unp.shape == (0, 4, 128)
+        dec = sc.decode_resting_state(unp)
+        assert dec.shape == (0, 4, 128) and dec.dtype == np.float32
+
+    # 2. Non-C-contiguous (Fortran-ordered) & float16-typed payloads pack/unpack bit-exact
+    arr = rng.standard_normal((2, 4, 128), dtype=np.float32)
+    enc = sc.rht128_encode(arr)
+    p_nc_rht = _make_pkt(
+        sc.RHT128_CODEC_NAME,
+        arr.shape,
+        q=np.asfortranarray(enc.codes_i8),
+        s=np.asfortranarray(enc.scales_u16.view(np.float16)),
+    )
+    unp_nc_rht = sc.unpack_resting_state_bytes(sc.pack_resting_state_bytes(p_nc_rht))
+    assert np.array_equal(unp_nc_rht.codes_i8, enc.codes_i8)
+    assert np.array_equal(unp_nc_rht.scales_u16, enc.scales_u16)
+
+    f16_nc = np.asfortranarray(arr.astype(np.float16))
+    p_nc_f16 = _make_pkt("fp16", arr.shape, raw=f16_nc)
+    unp_nc_f16 = sc.unpack_resting_state_bytes(sc.pack_resting_state_bytes(p_nc_f16))
+    assert np.array_equal(sc.decode_resting_state(unp_nc_f16), f16_nc.astype(np.float32))
+
+    f32_nc = np.asfortranarray(arr)
+    p_nc_f32 = _make_pkt("fp32", arr.shape, raw=f32_nc)
+    unp_nc_f32 = sc.unpack_resting_state_bytes(sc.pack_resting_state_bytes(p_nc_f32))
+    assert np.array_equal(sc.decode_resting_state(unp_nc_f32).view(np.uint32), arr.view(np.uint32))
+
+    # 3. Mismatched element counts rejected fail-closed at pack time
+    with pytest.raises(ValueError, match="mismatch"):
+        sc.pack_resting_state_bytes(_make_pkt("fp16", (4,), raw=np.zeros((8,), dtype=np.uint16)))
+    with pytest.raises(ValueError, match="mismatch"):
+        sc.pack_resting_state_bytes(_make_pkt("fp32", (4,), raw=np.zeros((2,), dtype=np.float32)))
+    with pytest.raises(ValueError, match="mismatch"):
+        sc.pack_resting_state_bytes(
+            _make_pkt(
+                sc.RHT128_CODEC_NAME,
+                (1, 128),
+                q=np.zeros((2, 128), dtype=np.int8),
+                s=np.zeros((1, 4), dtype=np.uint16),
+            )
+        )
+
+    # --- P1-3: Unresolvable ~user / bad HOME & symbol-missing dylib cleanly fall back to NumPy ---
+    isa_u, lib_u = sc.get_state_codec_lib(
+        force_portable=False,
+        force_rebuild=True,
+        cache_dir="~nonexistent_user_rht128_guard_xyz/cache",
+    )
+    assert isa_u == "numpy" and lib_u is None
+
+    # Verify PrefixDiskStore preserves valid .pfxs even when FAST_SHARED_STATE_CODEC_CACHE_DIR has unresolvable ~user!
+    snap_dir = tmp_path / "pfxs_bad_home"
+    s_mx = mx.array(rng.standard_normal((1, 4, 32, 128)).astype(np.float32))
+    mx.eval(s_mx)  # guard: allow-eval
+    store = PrefixDiskStore(
+        snap_dir,
+        disk_byte_budget=32 << 20,
+        min_disk_tokens=1024,
+        pin_session=True,
+        snapshot_codec="rht128_vint8_g32_fp16",
+    )
+    toks = list(range(256))
+    ck = chain_key(ROOT_KEY, toks)
+    assert store.put_snapshot(
+        chain_key=ck, depth=4, chunk_tokens=256, tokens=toks, snapshot=(s_mx, s_mx), pin_session=True
+    )
+    pfxs_path = snap_dir / f"{ck}.pfxs"
+    saved_cache = dict(sc._LIB_CACHE)
+    try:
+        sc._LIB_CACHE.clear()
+        with monkeypatch.context() as mp:
+            mp.setenv("FAST_SHARED_STATE_CODEC_CACHE_DIR", "~nonexistent_user_rht128_guard_xyz/cache")
+            reloaded = store.get_snapshot(ck, expected_depth=4, expected_tokens=toks)
+            assert reloaded is not None and pfxs_path.is_file() and store.disk_corruptions == 0
+            assert _snr_db(np.array(s_mx, dtype=np.float32), np.array(reloaded[1], dtype=np.float32)) >= 45.0
+    finally:
+        sc._LIB_CACHE.clear()
+        sc._LIB_CACHE.update(saved_cache)
+
+    # Symbol-missing shared library (AttributeError in _bind_state_codec_lib) falls back cleanly to NumPy.
+    # Compile into a fresh directory never previously dlopen'd (macOS dyld caches loaded images by path).
+    cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+    if cxx is not None:
+        sym_cache = tmp_path / "missing_sym_probe"
+        sym_cache.mkdir()
+        isa_ok, _ = sc.get_state_codec_lib(force_portable=True, force_rebuild=True, cache_dir=sym_cache)
+        assert isa_ok == "portable_cpp"
+        libs = [p for p in sym_cache.iterdir() if p.suffix in (".dylib", ".so")]
+        assert len(libs) == 1
+        sc._LIB_CACHE.pop((str(sym_cache.resolve()), True), None)
+
+        sym_cache_fresh = tmp_path / "missing_sym_fresh"
+        sym_cache_fresh.mkdir()
+        empty_cpp = tmp_path / "empty.cpp"
+        empty_cpp.write_text('extern "C" int dummy_unrelated_sym() { return 0; }\n', encoding="utf-8")
+        subprocess.run([cxx, "-shared", "-fPIC", str(empty_cpp), "-o", str(sym_cache_fresh / libs[0].name)], check=True)
+        isa_bad, lib_bad = sc.get_state_codec_lib(force_portable=True, force_rebuild=False, cache_dir=sym_cache_fresh)
+        assert isa_bad == "numpy" and lib_bad is None
+        sc._LIB_CACHE.pop((str(sym_cache_fresh.resolve()), True), None)
+
+    # --- P2-4: unpack_resting_state_bytes releases payload_mv before mv.release() on error (bytearray.clear() safe!) ---
+    bad_f32_ba = bytearray(
+        struct.pack(
+            sc._WIRE_HDR_FMT,
+            sc.RHT128_WIRE_MAGIC,
+            sc.RHT128_WIRE_VERSION,
+            sc.RHT128_FLAG_FP32_PASSTHROUGH,
+            1,
+            0,
+            0,
+            8,  # payload_len == 8 matches buffer length, but shape=(4,) expects 16 bytes -> fails AFTER payload_mv slice!
+        )
+        + struct.pack("<Q", 4)
+        + b"\x00" * 8
+    )
+    with pytest.raises(ValueError, match="FP32 payload size mismatch"):
+        sc.unpack_resting_state_bytes(bad_f32_ba)
+    bad_f32_ba.clear()  # Must NOT raise BufferError: Existing exports of data!
+    assert len(bad_f32_ba) == 0
+
+    # --- P2-5: decode_resting_state(mode == "fp32") validates backend & negative/mismatched shapes consistently ---
+    pkt_f32_ok = sc.encode_resting_state(arr, layer_idx=0, layer0_passthrough="fp32")
+    with pytest.raises(ValueError, match="Unsupported backend"):
+        sc.decode_resting_state(pkt_f32_ok, backend="bogus")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid target shape"):
+        sc.decode_resting_state(_make_pkt("fp32", (-1, 4), raw=np.zeros((4,), dtype=np.float32)))
+    with pytest.raises(ValueError, match="Invalid target shape"):
+        sc.decode_resting_state(_make_pkt("fp32", (True,), raw=np.zeros((1,), dtype=np.float32)))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="mismatch"):
+        sc.decode_resting_state(_make_pkt("fp32", (8,), raw=np.zeros((4,), dtype=np.float32)))
+
+
