@@ -1897,3 +1897,103 @@ def test_inspect_external_flock_holder_omits_uid_filter_when_root(tmp_path: Path
     assert len(seen_cmds) == 2
     assert "-a" in seen_cmds[0] and "-u" in seen_cmds[0] and "501" in seen_cmds[0]
     assert "-u" not in seen_cmds[1] and "-a" not in seen_cmds[1]
+
+
+def test_teardown_kills_start_new_session_grandchildren_fs_917e(tmp_path: Path) -> None:
+    """fs-917e: timeout and parent-exit teardown must kill start_new_session=True grandchildren."""
+    executor = JobExecutor()
+
+    # 1. Timeout: parent launches a start_new_session=True grandchild that ignores SIGTERM.
+    gc_pid_file = tmp_path / "gc_timeout.pid"
+    gc_code = (
+        "import os, pathlib, signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        f"pathlib.Path({str(gc_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    parent_code = (
+        "import subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', {gc_code!r}], start_new_session=True); "
+        "time.sleep(60)"
+    )
+    lock_file = tmp_path / "fs_917e_timeout.lock"
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="fs-917e-timeout",
+            cmd=[sys.executable, "-c", parent_code],
+            timeout_sec=1.2,
+            kill_grace_sec=0.3,
+            watchdog_interval_sec=0.1,
+            legacy_lock_path=str(lock_file),
+            log_path=str(tmp_path / "fs_917e_timeout.log"),
+        )
+    )
+    gc_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if gc_pid_file.exists():
+                raw = gc_pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    gc_pid = int(raw)
+                    break
+            time.sleep(0.02)
+        assert gc_pid is not None, "detached grandchild did not start"
+        assert os.getpgid(gc_pid) == gc_pid and gc_pid != handle.pgid
+
+        receipt = handle.wait(timeout=8.0)
+        assert receipt.state == "timed_out"
+        assert is_lock_busy(lock_file) is False
+        # Wait briefly for init/launchd to reap the SIGKILLed detached grandchild.
+        reap_deadline = time.monotonic() + 2.0
+        while time.monotonic() < reap_deadline and _pid_alive(gc_pid):
+            time.sleep(0.02)
+        assert not _pid_alive(gc_pid), f"detached grandchild {gc_pid} survived timeout teardown!"
+    finally:
+        if gc_pid is not None and _pid_alive(gc_pid):
+            try:
+                os.killpg(gc_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    # 2. Parent exits 0 on its own after watchdog observes a start_new_session=True grandchild.
+    gc_exit_pid_file = tmp_path / "gc_exit.pid"
+    gc_exit_code = (
+        "import os, pathlib, time; "
+        f"pathlib.Path({str(gc_exit_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(60)"
+    )
+    parent_exit_code = (
+        "import subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {gc_exit_code!r}], start_new_session=True); "
+        "time.sleep(0.45)"
+    )
+    lock_exit = tmp_path / "fs_917e_exit.lock"
+    h2 = executor.launch(
+        ExecutionSpec(
+            job_id="fs-917e-parent-exit",
+            cmd=[sys.executable, "-c", parent_exit_code],
+            kill_grace_sec=0.3,
+            watchdog_interval_sec=0.05,
+            legacy_lock_path=str(lock_exit),
+            log_path=str(tmp_path / "fs_917e_exit.log"),
+        )
+    )
+    gc2_pid: int | None = None
+    try:
+        r2 = h2.wait(timeout=8.0)
+        assert r2.state == "succeeded"
+        assert is_lock_busy(lock_exit) is False
+        assert gc_exit_pid_file.exists()
+        gc2_pid = int(gc_exit_pid_file.read_text(encoding="utf-8").strip())
+        reap_deadline = time.monotonic() + 2.0
+        while time.monotonic() < reap_deadline and _pid_alive(gc2_pid):
+            time.sleep(0.02)
+        assert not _pid_alive(gc2_pid), f"detached grandchild {gc2_pid} survived parent exit!"
+    finally:
+        if gc2_pid is not None and _pid_alive(gc2_pid):
+            try:
+                os.killpg(gc2_pid, signal.SIGKILL)
+            except OSError:
+                pass
+

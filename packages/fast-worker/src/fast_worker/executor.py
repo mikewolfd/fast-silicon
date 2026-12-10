@@ -45,8 +45,10 @@ from fast_worker.placement import (
     PlacementRequest,
     build_child_env,
     create_placement_backend,
+    list_descendant_tree,
     list_pgid_pids,
     read_pgid_footprint_mib,
+    read_pid_footprint_mib,
     read_pid_lifetime_max_footprint_mib,
 )
 
@@ -599,27 +601,103 @@ def _safe_kill_pid(pid: int, sig: int) -> bool:
         return False
 
 
+def _is_pid_live_in_expected_pgid(pid: int, expected_pgid: int) -> bool:
+    """Return True iff ``pid`` is alive and still belongs to ``expected_pgid`` (PID-reuse guard)."""
+    if pid <= 1 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    if expected_pgid > 1:
+        try:
+            cur_pgid = os.getpgid(pid)
+            if cur_pgid != expected_pgid:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def _force_kill_and_reap_pgid(
     proc: subprocess.Popen[bytes],
     pgid: int,
     *,
     wait_sec: float = _SIGKILL_WAIT_SEC,
+    extra_pgids: set[int] | None = None,
+    extra_pids: dict[int, int] | None = None,
 ) -> None:
-    """Escalate to SIGKILL across ``pgid`` until leader is reaped and PGID is empty."""
+    """Escalate to SIGKILL across ``pgid`` and any detached descendant PGIDs/PIDs until dead."""
+    self_pid = os.getpid()
+    try:
+        self_pgid = os.getpgrp()
+    except OSError:
+        self_pgid = 0
+
+    tracked_pgids: set[int] = set()
+    if pgid > 1 and pgid != self_pgid:
+        tracked_pgids.add(pgid)
+    if extra_pgids:
+        for ep in extra_pgids:
+            if ep > 1 and ep != self_pgid:
+                tracked_pgids.add(ep)
+    tracked_pids: dict[int, int] = {}
+    if extra_pids:
+        for p, p_pg in extra_pids.items():
+            if p > 1 and p != self_pid and p_pg != self_pgid:
+                tracked_pids[p] = p_pg
+
+    def _discover_descendants() -> None:
+        tree_pids, tree_pgids = list_descendant_tree(int(proc.pid), pgid)
+        for tpg in tree_pgids:
+            if tpg > 1 and tpg != self_pgid:
+                tracked_pgids.add(tpg)
+        for tp in tree_pids:
+            if tp > 1 and tp != self_pid and tp not in tracked_pids:
+                try:
+                    tpg = os.getpgid(tp)
+                except OSError:
+                    tpg = pgid
+                if tpg != self_pgid:
+                    tracked_pids[tp] = tpg
+
+    def _live_remaining() -> list[int]:
+        alive: set[int] = set()
+        for tpg in list(tracked_pgids):
+            for p in list_pgid_pids(tpg):
+                if p > 1 and p != self_pid:
+                    alive.add(p)
+        for p, expected_pg in list(tracked_pids.items()):
+            if _is_pid_live_in_expected_pgid(p, expected_pg):
+                alive.add(p)
+            else:
+                tracked_pids.pop(p, None)
+        return sorted(alive)
+
+    # Snapshot full descendant tree BEFORE signaling parent so start_new_session grandchildren
+    # cannot escape via reparenting to PID 1.
+    _discover_descendants()
+
     kill_deadline = time.monotonic() + max(0.0, wait_sec)
     last_kill_mono: float | None = None
     while True:
         now = time.monotonic()
         if last_kill_mono is None or (now - last_kill_mono) >= 0.25:
-            _safe_killpg(pgid, signal.SIGCONT)
-            _safe_killpg(pgid, signal.SIGKILL)
-            for pid in list_pgid_pids(pgid):
+            _discover_descendants()
+            for tpg in list(tracked_pgids):
+                _safe_killpg(tpg, signal.SIGCONT)
+                _safe_killpg(tpg, signal.SIGKILL)
+            for pid in _live_remaining():
                 _safe_kill_pid(pid, signal.SIGCONT)
                 _safe_kill_pid(pid, signal.SIGKILL)
             last_kill_mono = now
 
         leader_done = proc.poll() is not None
-        remaining_pids = list_pgid_pids(pgid)
+        remaining_pids = _live_remaining()
         if leader_done and not remaining_pids:
             return
         if now >= kill_deadline:
@@ -776,6 +854,8 @@ class RunningProcessHandle:
         self._demoted = False
         self._demoted_count = 0
         self._paused_count = 0
+        self._detached_pid_pgid: dict[int, int] = {}
+        self._detached_pgids: set[int] = set()
         self._receipt: ExecutionReceipt | None = None
 
         self._monitor_thread = threading.Thread(
@@ -901,22 +981,107 @@ class RunningProcessHandle:
         assert self._receipt is not None
         return self._receipt
 
+    def _refresh_detached_descendants(self) -> tuple[dict[int, int], set[int]]:
+        """Discover any ``start_new_session=True`` descendant PIDs/PGIDs and prune dead ones."""
+        self_pid = os.getpid()
+        try:
+            self_pgid = os.getpgrp()
+        except OSError:
+            self_pgid = 0
+
+        tree_pids, tree_pgids = list_descendant_tree(self._pid, self._pgid)
+        with self._state_lock:
+            # Prune previously tracked detached PIDs that have exited or changed PGID.
+            for old_pid, old_pg in list(self._detached_pid_pgid.items()):
+                if not _is_pid_live_in_expected_pgid(old_pid, old_pg):
+                    self._detached_pid_pgid.pop(old_pid, None)
+            # Prune detached PGIDs that have no live processes left.
+            for old_pg in list(self._detached_pgids):
+                if not list_pgid_pids(old_pg):
+                    self._detached_pgids.discard(old_pg)
+
+            for pg in tree_pgids:
+                if pg > 1 and pg != self._pgid and pg != self_pgid:
+                    self._detached_pgids.add(pg)
+            for p in tree_pids:
+                if p <= 1 or p == self_pid:
+                    continue
+                try:
+                    p_pg = os.getpgid(p)
+                except OSError:
+                    continue
+                if p_pg > 1 and p_pg != self._pgid and p_pg != self_pgid:
+                    self._detached_pid_pgid[p] = p_pg
+                    self._detached_pgids.add(p_pg)
+
+            return dict(self._detached_pid_pgid), set(self._detached_pgids)
+
+    def _read_tree_footprint_mib(self) -> float:
+        """Sum physical footprint across ``self._pgid`` plus any live detached descendants."""
+        pgid_pids = set(list_pgid_pids(self._pgid))
+        total = read_pgid_footprint_mib(self._pgid)
+        detached_pids, detached_pgids = self._refresh_detached_descendants()
+        extra_pids: set[int] = set(detached_pids.keys())
+        for dpg in detached_pgids:
+            extra_pids.update(list_pgid_pids(dpg))
+        for pid in extra_pids - pgid_pids:
+            fp = read_pid_footprint_mib(pid)
+            if fp is not None and fp > 0.0:
+                total += fp
+        return total
+
+    def _has_live_descendants(self) -> bool:
+        if list_pgid_pids(self._pgid):
+            return True
+        detached_pids, detached_pgids = self._refresh_detached_descendants()
+        return bool(detached_pids or detached_pgids)
+
     def _terminate_pgid_completely(self, grace_sec: float) -> None:
-        """Send SIGCONT+SIGTERM -> grace -> SIGKILL until leader reaped and PGID is empty."""
-        _safe_killpg(self._pgid, signal.SIGCONT)
-        _safe_killpg(self._pgid, signal.SIGTERM)
+        """Send SIGCONT+SIGTERM -> grace -> SIGKILL across ``self._pgid`` AND detached descendants."""
+        # Snapshot full descendant tree BEFORE signaling parent so start_new_session grandchildren
+        # cannot escape via reparenting to PID 1.
+        detached_pids, detached_pgids = self._refresh_detached_descendants()
+        all_pgids: set[int] = {self._pgid, *detached_pgids}
+
+        for target_pg in list(all_pgids):
+            _safe_killpg(target_pg, signal.SIGCONT)
+            _safe_killpg(target_pg, signal.SIGTERM)
+        for dpid in list(detached_pids):
+            _safe_kill_pid(dpid, signal.SIGCONT)
+            _safe_kill_pid(dpid, signal.SIGTERM)
 
         grace_deadline = time.monotonic() + max(0.0, grace_sec)
         while True:
             leader_done = self._proc.poll() is not None
+            new_pids, new_pgids = self._refresh_detached_descendants()
+            # Signal any late-forked detached processes discovered during grace period.
+            for npg in new_pgids - all_pgids:
+                all_pgids.add(npg)
+                _safe_killpg(npg, signal.SIGCONT)
+                _safe_killpg(npg, signal.SIGTERM)
+            for npid, npg in new_pids.items():
+                if npid not in detached_pids:
+                    detached_pids[npid] = npg
+                    _safe_kill_pid(npid, signal.SIGCONT)
+                    _safe_kill_pid(npid, signal.SIGTERM)
+
             remaining_pids = list_pgid_pids(self._pgid)
-            if leader_done and not remaining_pids:
+            if leader_done and not remaining_pids and not new_pids and not new_pgids:
                 return
             if time.monotonic() >= grace_deadline:
                 break
             time.sleep(_TEARDOWN_POLL_SEC)
 
-        _force_kill_and_reap_pgid(self._proc, self._pgid, wait_sec=_SIGKILL_WAIT_SEC)
+        final_pids, final_pgids = self._refresh_detached_descendants()
+        all_pgids.update(final_pgids)
+        detached_pids.update(final_pids)
+        _force_kill_and_reap_pgid(
+            self._proc,
+            self._pgid,
+            wait_sec=_SIGKILL_WAIT_SEC,
+            extra_pgids=all_pgids - {self._pgid},
+            extra_pids=detached_pids,
+        )
 
     def _stop_caffeinate(self) -> None:
         caff = self._caffeinate_proc
@@ -1010,7 +1175,7 @@ class RunningProcessHandle:
                         break
 
                 if now_mono >= next_watchdog_mono:
-                    fp_mib = read_pgid_footprint_mib(self._pgid)
+                    fp_mib = self._read_tree_footprint_mib()
                     end_mib = fp_mib
                     if fp_mib > peak_mib:
                         peak_mib = fp_mib
@@ -1033,9 +1198,9 @@ class RunningProcessHandle:
             with self._state_lock:
                 self._terminating = True
 
-            # 2. Teardown: kill full PGID before stopping caffeinate, flushing logs, or releasing locks.
+            # 2. Teardown: kill full PGID and detached descendants before releasing locks.
             if termination_trigger is not None:
-                fp_before_kill = read_pgid_footprint_mib(self._pgid)
+                fp_before_kill = self._read_tree_footprint_mib()
                 if fp_before_kill > peak_mib:
                     peak_mib = fp_before_kill
                 if fp_before_kill > 0.0:
@@ -1052,8 +1217,8 @@ class RunningProcessHandle:
                     termination_trigger = "mem_limit_exceeded"
                     failure_reason = "mem_limit_exceeded"
 
-                # Guarantee zero orphan grandchildren survive leader exit before lock release (K1).
-                if list_pgid_pids(self._pgid):
+                # Guarantee zero orphan grandchildren survive leader exit before lock release (K1 / fs-917e).
+                if self._has_live_descendants():
                     orphan_grace = (
                         self._spec.kill_grace_sec
                         if termination_trigger == "mem_limit_exceeded"
@@ -1066,11 +1231,11 @@ class RunningProcessHandle:
             if failure_reason is None:
                 failure_reason = f"monitor_error: {type(exc).__name__}: {exc}"
         finally:
-            # 3. Guarantee PGID is completely dead/reaped even on unexpected exception,
+            # 3. Guarantee PGID & detached descendants are dead/reaped even on unexpected exception,
             # then stop caffeinate, flush log reader, release placement & legacy lock LAST.
             with self._state_lock:
                 self._terminating = True
-            if self._proc.poll() is None or list_pgid_pids(self._pgid):
+            if self._proc.poll() is None or self._has_live_descendants():
                 try:
                     self._terminate_pgid_completely(0.0)
                 except Exception:

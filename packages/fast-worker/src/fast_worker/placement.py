@@ -122,6 +122,13 @@ def _get_libproc() -> ctypes.CDLL | None:
                 lib = ctypes.CDLL("/usr/lib/libproc.dylib")
                 lib.proc_listpgrppids.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_int]
                 lib.proc_listpgrppids.restype = ctypes.c_int
+                if hasattr(lib, "proc_listchildpids"):
+                    lib.proc_listchildpids.argtypes = [
+                        ctypes.c_int32,
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                    ]
+                    lib.proc_listchildpids.restype = ctypes.c_int
                 lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
                 lib.proc_pid_rusage.restype = ctypes.c_int
                 _LIBPROC = lib
@@ -818,6 +825,177 @@ def _list_pgid_pids_procfs(pgid: int, proc_root: str | Path = "/proc") -> list[i
             except ValueError:
                 continue
     return sorted(set(found))
+
+
+def _list_darwin_child_pids(pid: int) -> list[int]:
+    """Return sorted direct child PIDs of ``pid`` on Darwin via ``libproc.proc_listchildpids``."""
+    if pid <= 0 or sys.platform != "darwin":
+        return []
+    libproc = _get_libproc()
+    if libproc is None or not hasattr(libproc, "proc_listchildpids"):
+        return []
+    cap = 64
+    while cap <= 16384:
+        buf = (ctypes.c_int32 * cap)()
+        count = libproc.proc_listchildpids(
+            ctypes.c_int32(pid),
+            buf,
+            ctypes.sizeof(buf),
+        )
+        if count < 0:
+            break
+        if count < cap or cap == 16384:
+            return sorted({int(buf[i]) for i in range(min(count, cap)) if buf[i] > 1})
+        cap *= 2
+    return []
+
+
+def _snapshot_procfs_pid_tree(
+    proc_root: str | Path = "/proc",
+) -> tuple[dict[int, list[int]], dict[int, list[int]], dict[int, int]]:
+    """Scan Linux ``/proc/<pid>/stat`` once into ``(children_by_ppid, pids_by_pgid, pgid_by_pid)``."""
+    children_by_ppid: dict[int, list[int]] = {}
+    pids_by_pgid: dict[int, list[int]] = {}
+    pgid_by_pid: dict[int, int] = {}
+    root = Path(proc_root)
+    if not root.is_dir():
+        return children_by_ppid, pids_by_pgid, pgid_by_pid
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return children_by_ppid, pids_by_pgid, pgid_by_pid
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid <= 1:
+            continue
+        try:
+            raw = (root / name / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            continue
+        rest = raw[rparen + 2 :].split()
+        if len(rest) >= 3:
+            try:
+                ppid = int(rest[1])
+                pgrp = int(rest[2])
+            except ValueError:
+                continue
+            children_by_ppid.setdefault(ppid, []).append(pid)
+            if pgrp > 1:
+                pids_by_pgid.setdefault(pgrp, []).append(pid)
+                pgid_by_pid[pid] = pgrp
+    return children_by_ppid, pids_by_pgid, pgid_by_pid
+
+
+def list_descendant_tree(
+    root_pid: int,
+    root_pgid: int,
+    *,
+    proc_root: str | Path = "/proc",
+) -> tuple[list[int], list[int]]:
+    """Return ``(sorted_pids, sorted_pgids)`` for a job's full process tree.
+
+    Walks both ``root_pgid`` members AND recursive ``ppid -> child`` descendants
+    across ``start_new_session=True`` / ``setsid()`` boundaries so detached
+    grandchildren cannot survive parent teardown.
+
+    Never returns PID ``<= 1``, ``os.getpid()``, PGID ``<= 1``, or ``os.getpgrp()``.
+    """
+    self_pid = os.getpid()
+    try:
+        self_pgid = os.getpgrp()
+    except OSError:
+        self_pgid = 0
+
+    found_pids: set[int] = set()
+    found_pgids: set[int] = set()
+    queue: list[int] = []
+    expanded_pgids: set[int] = set()
+
+    def _enqueue_pid(p: int) -> None:
+        if p <= 1 or p == self_pid or p in found_pids:
+            return
+        found_pids.add(p)
+        queue.append(p)
+
+    def _record_pgid(pg: int) -> None:
+        if pg <= 1 or pg == self_pgid:
+            return
+        found_pgids.add(pg)
+
+    if root_pgid > 1 and root_pgid != self_pgid:
+        _record_pgid(root_pgid)
+
+    if sys.platform == "darwin":
+        if root_pgid > 1 and root_pgid != self_pgid:
+            expanded_pgids.add(root_pgid)
+            for p in list_pgid_pids(root_pgid):
+                _enqueue_pid(p)
+        if root_pid > 1 and root_pid != self_pid:
+            _enqueue_pid(root_pid)
+
+        idx = 0
+        while idx < len(queue):
+            cur = queue[idx]
+            idx += 1
+            try:
+                pg = os.getpgid(cur)
+            except OSError:
+                pg = 0
+            if pg > 1 and pg != self_pgid:
+                _record_pgid(pg)
+                if pg not in expanded_pgids:
+                    expanded_pgids.add(pg)
+                    for peer in list_pgid_pids(pg):
+                        _enqueue_pid(peer)
+            for child in _list_darwin_child_pids(cur):
+                _enqueue_pid(child)
+
+        # Remove root_pid if it was only added as a seed and is already gone.
+        if root_pid in found_pids:
+            try:
+                os.kill(root_pid, 0)
+            except ProcessLookupError:
+                found_pids.discard(root_pid)
+            except OSError:
+                pass
+        return sorted(found_pids), sorted(found_pgids)
+
+    if sys.platform.startswith("linux"):
+        children_by_ppid, pids_by_pgid, pgid_by_pid = _snapshot_procfs_pid_tree(proc_root)
+        if root_pgid > 1 and root_pgid != self_pgid:
+            expanded_pgids.add(root_pgid)
+            for p in pids_by_pgid.get(root_pgid, ()):
+                _enqueue_pid(p)
+        if root_pid > 1 and root_pid != self_pid:
+            if root_pid in pgid_by_pid or root_pid in children_by_ppid:
+                _enqueue_pid(root_pid)
+
+        idx = 0
+        while idx < len(queue):
+            cur = queue[idx]
+            idx += 1
+            pg = pgid_by_pid.get(cur, 0)
+            if pg > 1 and pg != self_pgid:
+                _record_pgid(pg)
+                if pg not in expanded_pgids:
+                    expanded_pgids.add(pg)
+                    for peer in pids_by_pgid.get(pg, ()):
+                        _enqueue_pid(peer)
+            for child in children_by_ppid.get(cur, ()):
+                _enqueue_pid(child)
+
+        if root_pid in found_pids and root_pid not in pgid_by_pid:
+            found_pids.discard(root_pid)
+        return sorted(found_pids), sorted(found_pgids)
+
+    for p in list_pgid_pids(root_pgid):
+        _enqueue_pid(p)
+    return sorted(found_pids), sorted(found_pgids)
 
 
 def _read_linux_proc_status_kb(pid: int, field_name: str, proc_root: str | Path = "/proc") -> float | None:
