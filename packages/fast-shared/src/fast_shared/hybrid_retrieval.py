@@ -1253,6 +1253,7 @@ def build_contextual_subchunk_index(
     max_threads: int = 0,
     encode_mode: str | None = None,
     batch_size: int = 4,
+    include_rerank_fp16: bool = False,
 ) -> CompactRetrievalIndex:
     """Encode sub-chunks (`sub_chunk_chars=256`) into a multi-vector ``CompactRetrievalIndex``."""
     vecs, parent_offsets = encode_contextual_subchunks(
@@ -1280,6 +1281,7 @@ def build_contextual_subchunk_index(
         use_neon=use_neon,
         cpu_backend=cpu_backend,
         max_threads=max_threads,
+        include_rerank_fp16=include_rerank_fp16,
     )
 
 
@@ -1957,6 +1959,22 @@ class GenRMRerankFusion:
         self.close()
 
 
+@dataclass(frozen=True)
+class _VectorIndexDispatch:
+    """Cached keyword-dispatch metadata for a dense/MaxSim vector index search entrypoint."""
+
+    kind: Literal["search_dense", "ivf_search", "k_search"]
+    fn_key: Any
+    has_rerank_top_r: bool
+    has_rerank_k: bool
+    has_nprobe: bool
+    has_cpu_backend: bool
+    has_query_vector_space: bool
+    has_use_metal: bool
+    has_agg: bool
+    has_hybrid_alpha: bool
+
+
 class HybridRetrievalPipeline:
     """Multi-stage retrieval pipeline: Dense + BM25 + RRF + contextual MaxSim + Laya/GenRM rerank."""
 
@@ -1996,6 +2014,8 @@ class HybridRetrievalPipeline:
         genrm_batch_size: int | None = None,
         query_vector_space: str | None = None,
         dense_use_metal: bool | None = None,
+        dense_rerank_k: int | None = None,
+        dense_nprobe: int | None = None,
     ) -> None:
         if not hasattr(dense_index, "num_docs") and hasattr(dense_index, "index") and hasattr(dense_index.index, "num_docs"):
             dense_index = dense_index.index
@@ -2042,6 +2062,10 @@ class HybridRetrievalPipeline:
 
         self.dense_index: CompactRetrievalIndex = dense_index
         self.maxsim_index: CompactRetrievalIndex | None = maxsim_index
+        self._dense_dispatch: _VectorIndexDispatch | None = self._try_build_vector_index_dispatch(dense_index)
+        self._maxsim_dispatch: _VectorIndexDispatch | None = (
+            self._try_build_vector_index_dispatch(maxsim_index) if maxsim_index is not None else None
+        )
         self.bm25_index: BM25Index = bm25_index
         self.doc_texts: tuple[str, ...] | None = (
             tuple(str(t) for t in doc_texts) if doc_texts is not None else None
@@ -2080,6 +2104,21 @@ class HybridRetrievalPipeline:
         self.allow_hybrid_r1_agree_bypass: bool = bool(allow_hybrid_r1_agree_bypass)
         self.query_vector_space: str | None = query_vector_space
         self.dense_use_metal: bool | None = dense_use_metal
+        if dense_rerank_k is not None:
+            if (
+                isinstance(dense_rerank_k, (bool, np.bool_))
+                or not isinstance(dense_rerank_k, (int, np.integer))
+                or int(dense_rerank_k) < 0
+            ):
+                raise ValueError(
+                    f"dense_rerank_k must be a non-negative integer, got {dense_rerank_k!r}"
+                )
+            self.dense_rerank_k: int | None = int(dense_rerank_k)
+        else:
+            self.dense_rerank_k = None
+        self.dense_nprobe: int | None = (
+            _validate_positive_int(dense_nprobe, "dense_nprobe") if dense_nprobe is not None else None
+        )
         self.neighbor_context_chars: int = max(0, int(neighbor_context_chars))
         if genrm_mode not in VALID_GENRM_MODES:
             raise ValueError(
@@ -2224,6 +2263,9 @@ class HybridRetrievalPipeline:
         genrm_batch_size: int | None = None,
         query_vector_space: str | None = None,
         dense_use_metal: bool | None = None,
+        include_rerank_fp16: bool = False,
+        dense_rerank_k: int | None = None,
+        dense_nprobe: int | None = None,
     ) -> HybridRetrievalPipeline:
         """Build dense ``CompactRetrievalIndex`` + ``BM25Index`` + optional MaxSim & Laya/GenRM reranker."""
         if isinstance(vectors, CompactRetrievalIndex):
@@ -2241,6 +2283,7 @@ class HybridRetrievalPipeline:
                 use_neon=use_neon,
                 cpu_backend=cpu_backend,
                 max_threads=max_threads,
+                include_rerank_fp16=include_rerank_fp16,
             )
         elif encoder is not None:
             src_texts = window_texts if window_texts is not None else doc_texts
@@ -2256,6 +2299,7 @@ class HybridRetrievalPipeline:
                 use_neon=use_neon,
                 cpu_backend=cpu_backend,
                 max_threads=max_threads,
+                include_rerank_fp16=include_rerank_fp16,
             )
         else:
             raise ValueError("Provide either `vectors` or `encoder` to HybridRetrievalPipeline.from_corpus")
@@ -2276,6 +2320,7 @@ class HybridRetrievalPipeline:
                 use_neon=use_neon,
                 cpu_backend=cpu_backend,
                 max_threads=max_threads,
+                include_rerank_fp16=include_rerank_fp16,
             )
 
         bm25_texts = window_texts if (window_texts is not None and doc_offsets is not None) else doc_texts
@@ -2327,10 +2372,82 @@ class HybridRetrievalPipeline:
             genrm_batch_size=genrm_batch_size,
             query_vector_space=query_vector_space,
             dense_use_metal=dense_use_metal,
+            dense_rerank_k=dense_rerank_k,
+            dense_nprobe=dense_nprobe,
         )
 
     def _effective_maxsim_index(self) -> Any:
         return self.maxsim_index if self.maxsim_index is not None else self.dense_index
+
+    def _effective_maxsim_dispatch(self) -> _VectorIndexDispatch | None:
+        return self._maxsim_dispatch if self.maxsim_index is not None else self._dense_dispatch
+
+    @staticmethod
+    def _build_vector_index_dispatch(idx_obj: Any) -> _VectorIndexDispatch:
+        search_fn = getattr(idx_obj, "search", None)
+        if not callable(search_fn):
+            inner = getattr(idx_obj, "index", None)
+            target_obj = (
+                inner
+                if (inner is not None and callable(getattr(inner, "search_dense", None)))
+                else idx_obj
+            )
+            search_dense_fn = getattr(target_obj, "search_dense", None)
+            if not callable(search_dense_fn):
+                raise TypeError(
+                    f"Vector index of type {type(target_obj).__name__!r} has neither .search() nor .search_dense()"
+                )
+            fn_key = getattr(search_dense_fn, "__func__", search_dense_fn)
+            return _VectorIndexDispatch(
+                kind="search_dense",
+                fn_key=fn_key,
+                has_rerank_top_r=_fn_accepts_kwarg(search_dense_fn, "rerank_top_r"),
+                has_rerank_k=False,
+                has_nprobe=False,
+                has_cpu_backend=False,
+                has_query_vector_space=_fn_accepts_kwarg(search_dense_fn, "query_vector_space"),
+                has_use_metal=_fn_accepts_kwarg(search_dense_fn, "use_metal"),
+                has_agg=False,
+                has_hybrid_alpha=False,
+            )
+
+        fn_key = getattr(search_fn, "__func__", search_fn)
+        has_k = _fn_accepts_kwarg(search_fn, "k")
+        is_ivf_search = _fn_accepts_kwarg(search_fn, "top_k") and not has_k
+        if is_ivf_search:
+            return _VectorIndexDispatch(
+                kind="ivf_search",
+                fn_key=fn_key,
+                has_rerank_top_r=False,
+                has_rerank_k=_fn_accepts_kwarg(search_fn, "rerank_k"),
+                has_nprobe=_fn_accepts_kwarg(search_fn, "nprobe"),
+                has_cpu_backend=_fn_accepts_kwarg(search_fn, "cpu_backend"),
+                has_query_vector_space=_fn_accepts_kwarg(search_fn, "query_vector_space"),
+                has_use_metal=False,
+                has_agg=False,
+                has_hybrid_alpha=False,
+            )
+
+        sig_fn = search_fn if has_k else getattr(type(idx_obj), "search", search_fn)
+        return _VectorIndexDispatch(
+            kind="k_search",
+            fn_key=fn_key,
+            has_rerank_top_r=_fn_accepts_kwarg(sig_fn, "rerank_top_r"),
+            has_rerank_k=_fn_accepts_kwarg(sig_fn, "rerank_k"),
+            has_nprobe=_fn_accepts_kwarg(sig_fn, "nprobe"),
+            has_cpu_backend=False,
+            has_query_vector_space=_fn_accepts_kwarg(sig_fn, "query_vector_space"),
+            has_use_metal=False,
+            has_agg=_fn_accepts_kwarg(sig_fn, "agg"),
+            has_hybrid_alpha=_fn_accepts_kwarg(sig_fn, "hybrid_alpha"),
+        )
+
+    @classmethod
+    def _try_build_vector_index_dispatch(cls, idx_obj: Any) -> _VectorIndexDispatch | None:
+        try:
+            return cls._build_vector_index_dispatch(idx_obj)
+        except TypeError:
+            return None
 
     @staticmethod
     def _search_vector_index(
@@ -2343,6 +2460,9 @@ class HybridRetrievalPipeline:
         hybrid_alpha: float | None,
         query_vector_space: str | None = None,
         use_metal: bool | None = None,
+        dense_rerank_k: int | None = None,
+        dense_nprobe: int | None = None,
+        dispatch: _VectorIndexDispatch | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Dispatch search across CompactRetrievalIndex, CompressedVPackIndex, and IVFPQ4DIndex/IVFMaxSimIndex."""
         search_fn = getattr(idx_obj, "search", None)
@@ -2355,12 +2475,15 @@ class HybridRetrievalPipeline:
                 raise TypeError(
                     f"Vector index of type {type(idx_obj).__name__!r} has neither .search() nor .search_dense()"
                 )
+            cur_key = getattr(search_dense_fn, "__func__", search_dense_fn)
+            if dispatch is None or dispatch.kind != "search_dense" or dispatch.fn_key is not cur_key:
+                dispatch = HybridRetrievalPipeline._build_vector_index_dispatch(idx_obj)
             kw_dense: dict[str, Any] = {"k": k}
-            if _fn_accepts_kwarg(search_dense_fn, "rerank_top_r"):
+            if dispatch.has_rerank_top_r:
                 kw_dense["rerank_top_r"] = rerank_top_r
-            if query_vector_space is not None and _fn_accepts_kwarg(search_dense_fn, "query_vector_space"):
+            if query_vector_space is not None and dispatch.has_query_vector_space:
                 kw_dense["query_vector_space"] = query_vector_space
-            if use_metal is not None and _fn_accepts_kwarg(search_dense_fn, "use_metal"):
+            if use_metal is not None and dispatch.has_use_metal:
                 kw_dense["use_metal"] = use_metal
             ids_i32, scores_f32 = search_dense_fn(q_arr, **kw_dense)
             if np.ndim(ids_i32) == 1:
@@ -2371,13 +2494,26 @@ class HybridRetrievalPipeline:
                 scores_f32 = np.asarray(scores_f32, dtype=np.float32)
             return ids_i32, scores_f32
 
-        is_ivf_search = _fn_accepts_kwarg(search_fn, "top_k") and not _fn_accepts_kwarg(search_fn, "k")
-        if is_ivf_search:
-            # Pure-CPU IVFPQ4DIndex / IVFMaxSimIndex (`vpack_ivf.py`) returns FAISS-order (scores_f32, ids_i64)
+        cur_key = getattr(search_fn, "__func__", search_fn)
+        if dispatch is None or dispatch.kind == "search_dense" or dispatch.fn_key is not cur_key:
+            dispatch = HybridRetrievalPipeline._build_vector_index_dispatch(idx_obj)
+
+        if dispatch.kind == "ivf_search":
+            # Pure-CPU IVFPQ4DIndex / IVFMaxSimIndex (`vpack_ivf.py`) returns FAISS-order (scores_f32, ids_i64).
+            # Bound IVF FP16 rerank_k to max(120, k) by default instead of inheriting binary_int8's 256 shortlist.
             kw_ivf: dict[str, Any] = {"top_k": k}
-            if _fn_accepts_kwarg(search_fn, "rerank_k"):
-                kw_ivf["rerank_k"] = max(int(k), int(rerank_top_r))
-            if query_vector_space is not None and _fn_accepts_kwarg(search_fn, "query_vector_space"):
+            if dispatch.has_rerank_k:
+                if dense_rerank_k is not None:
+                    kw_ivf["rerank_k"] = int(dense_rerank_k)
+                else:
+                    kw_ivf["rerank_k"] = min(max(int(k), int(rerank_top_r)), max(120, int(k)))
+            if dense_nprobe is not None and dispatch.has_nprobe:
+                kw_ivf["nprobe"] = int(dense_nprobe)
+            if dispatch.has_cpu_backend:
+                idx_cpu_be = getattr(idx_obj, "cpu_backend", None)
+                if isinstance(idx_cpu_be, str) and idx_cpu_be and idx_cpu_be != "auto":
+                    kw_ivf["cpu_backend"] = idx_cpu_be
+            if query_vector_space is not None and dispatch.has_query_vector_space:
                 kw_ivf["query_vector_space"] = query_vector_space
             scores_f32, ids_i64 = search_fn(q_arr, **kw_ivf)
             if np.ndim(ids_i64) == 1:
@@ -2388,19 +2524,21 @@ class HybridRetrievalPipeline:
                 scores_f32 = np.asarray(scores_f32, dtype=np.float32)
             return ids_i64, scores_f32
 
-        sig_fn = (
-            search_fn
-            if _fn_accepts_kwarg(search_fn, "k")
-            else getattr(type(idx_obj), "search", search_fn)
-        )
         kw: dict[str, Any] = {"k": k}
-        if _fn_accepts_kwarg(sig_fn, "rerank_top_r"):
+        if dispatch.has_rerank_top_r:
             kw["rerank_top_r"] = rerank_top_r
-        if _fn_accepts_kwarg(sig_fn, "agg"):
+        if dispatch.has_rerank_k:
+            if dense_rerank_k is not None:
+                kw["rerank_k"] = int(dense_rerank_k)
+            else:
+                kw["rerank_k"] = min(max(int(k), int(rerank_top_r)), max(120, int(k)))
+        if dense_nprobe is not None and dispatch.has_nprobe:
+            kw["nprobe"] = int(dense_nprobe)
+        if dispatch.has_agg:
             kw["agg"] = agg
-        if _fn_accepts_kwarg(sig_fn, "hybrid_alpha"):
+        if dispatch.has_hybrid_alpha:
             kw["hybrid_alpha"] = hybrid_alpha
-        if query_vector_space is not None and _fn_accepts_kwarg(sig_fn, "query_vector_space"):
+        if query_vector_space is not None and dispatch.has_query_vector_space:
             kw["query_vector_space"] = query_vector_space
         return search_fn(q_arr, **kw)
 
@@ -2703,6 +2841,9 @@ class HybridRetrievalPipeline:
                 hybrid_alpha=eff_alpha,
                 query_vector_space=eff_q_vs,
                 use_metal=self.dense_use_metal,
+                dense_rerank_k=self.dense_rerank_k,
+                dense_nprobe=self.dense_nprobe,
+                dispatch=self._dense_dispatch,
             )
             if collect_details:
                 for qi in range(q_n):
@@ -2726,6 +2867,7 @@ class HybridRetrievalPipeline:
         if eff_mode in ("maxsim", "margin_maxsim"):
             assert q_arr is not None
             ms_idx_obj = self._effective_maxsim_index()
+            ms_dispatch = self._effective_maxsim_dispatch()
             ms_agg: WindowAgg = agg if agg is not None else "maxsim"
             if eff_mode == "maxsim":
                 m_idx, m_sc = self._search_vector_index(
@@ -2737,6 +2879,9 @@ class HybridRetrievalPipeline:
                     hybrid_alpha=eff_alpha,
                     query_vector_space=eff_q_vs,
                     use_metal=self.dense_use_metal,
+                    dense_rerank_k=self.dense_rerank_k,
+                    dense_nprobe=self.dense_nprobe,
+                    dispatch=ms_dispatch,
                 )
             else:
                 probe_k = min(self.num_docs, max(eff_k, self.margin_gap_rank + 1))
@@ -2749,6 +2894,9 @@ class HybridRetrievalPipeline:
                     hybrid_alpha=eff_alpha,
                     query_vector_space=eff_q_vs,
                     use_metal=self.dense_use_metal,
+                    dense_rerank_k=self.dense_rerank_k,
+                    dense_nprobe=self.dense_nprobe,
+                    dispatch=self._dense_dispatch,
                 )
                 esc_mask, _ = compute_margin_escalation_mask(
                     d_sc, margin_threshold=self.margin_threshold, margin_gap_rank=self.margin_gap_rank
@@ -2771,6 +2919,9 @@ class HybridRetrievalPipeline:
                         hybrid_alpha=eff_alpha,
                         query_vector_space=eff_q_vs,
                         use_metal=self.dense_use_metal,
+                        dense_rerank_k=self.dense_rerank_k,
+                        dense_nprobe=self.dense_nprobe,
+                        dispatch=ms_dispatch,
                     )
                     m_idx[esc_rows] = em_i
                     m_sc[esc_rows] = em_s
@@ -2852,6 +3003,9 @@ class HybridRetrievalPipeline:
                     hybrid_alpha=eff_alpha,
                     query_vector_space=eff_q_vs,
                     use_metal=self.dense_use_metal,
+                    dense_rerank_k=self.dense_rerank_k,
+                    dense_nprobe=self.dense_nprobe,
+                    dispatch=self._dense_dispatch,
                 )
                 if self.rerank_margin_threshold is None:
                     esc_mask = np.ones((q_n,), dtype=bool)
@@ -2869,6 +3023,7 @@ class HybridRetrievalPipeline:
                             esc_mask[qi] = True
             else:
                 ms_idx_obj = self._effective_maxsim_index()
+                ms_dispatch = self._effective_maxsim_dispatch()
                 ms_agg: WindowAgg = agg if agg is not None else "maxsim"
                 d_idx, d_sc = self._search_vector_index(
                     ms_idx_obj,
@@ -2879,6 +3034,9 @@ class HybridRetrievalPipeline:
                     hybrid_alpha=eff_alpha,
                     query_vector_space=eff_q_vs,
                     use_metal=self.dense_use_metal,
+                    dense_rerank_k=self.dense_rerank_k,
+                    dense_nprobe=self.dense_nprobe,
+                    dispatch=ms_dispatch,
                 )
                 if eff_mode == "maxsim_rerank" and self.rerank_margin_threshold is None:
                     esc_mask = np.ones((q_n,), dtype=bool)
@@ -3004,6 +3162,9 @@ class HybridRetrievalPipeline:
             hybrid_alpha=eff_alpha,
             query_vector_space=eff_q_vs,
             use_metal=self.dense_use_metal,
+            dense_rerank_k=self.dense_rerank_k,
+            dense_nprobe=self.dense_nprobe,
+            dispatch=self._dense_dispatch,
         )
         b_idx, b_sc = self.bm25_index.search(
             q_list,

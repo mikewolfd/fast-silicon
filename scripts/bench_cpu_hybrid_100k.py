@@ -2,9 +2,9 @@
 """Standing cross-ISA 100K pure-CPU Hybrid Search benchmark & Pareto SVG renderer.
 
 Benchmarks deterministic dense + lexical + multi-vector + hybrid retrieval across
-``BM25Index``, ``CompactRetrievalIndex`` (``int8`` & ``binary_int8``), ``IVFPQ4DIndex``,
-``MaxSim`` (``pq4d_c16``), and ``HybridRetrievalPipeline`` (``Q=1``, ``Q=16``) against
-pure NumPy float32 exact baselines with ``0.0 GB`` GPU RAM and ZERO MLX or macOS-only
+``BM25Index``, ``CompactRetrievalIndex`` (``int8``, ``binary_int8``, & ``binary_int8`` + Stage-3 FP16
+rerank), ``IVFPQ4DIndex``, ``MaxSim`` (``pq4d_c16``), and ``HybridRetrievalPipeline`` (``Q=1``, ``Q=16``)
+against pure NumPy float32 exact baselines with ``0.0 GB`` GPU RAM and ZERO MLX or macOS-only
 top-level imports (safe on Linux x64 CI and Apple Silicon).
 
 Usage:
@@ -662,12 +662,7 @@ def run_cpu_hybrid_benchmark(
                 cpu_backend=backend,
                 max_threads=max_threads,
             )
-            idx_bytes = 0
-            for attr in ("codes_i8", "scales_f16", "codes_nf4", "binary_codes", "binary_packed"):
-                arr = getattr(dense_idx, attr, None)
-                if isinstance(arr, np.ndarray):
-                    idx_bytes += int(arr.nbytes)
-            idx_mb = round(idx_bytes / (1024.0 * 1024.0), 2)
+            idx_mb = round(dense_idx.nbytes / (1024.0 * 1024.0), 2)
 
             d_ids_all, _ = dense_idx.search(q_vec, k=eff_k)
             d_r10 = _recall_at_k(d_ids_all, gt_dense_ids, eff_k)
@@ -756,6 +751,104 @@ def run_cpu_hybrid_benchmark(
                 extra={"fusion_mode": fusion_mode},
             )
 
+            # Opt-in Stage-3 FP16 exact rerank over CompactRetrievalIndex(binary_int8)
+            if d_mode == "binary_int8":
+                dense_idx_f16 = CompactRetrievalIndex(
+                    docs_vec,
+                    mode="binary_int8",
+                    cpu_backend=backend,
+                    max_threads=max_threads,
+                    include_rerank_fp16=True,
+                )
+                f16_mb = round(dense_idx_f16.nbytes / (1024.0 * 1024.0), 2)
+
+                f16_ids_all, _ = dense_idx_f16.search(q_vec, k=eff_k)
+                f16_r10 = _recall_at_k(f16_ids_all, gt_dense_ids, eff_k)
+                f16_q1_p50, f16_q1_p99, f16_q1_qps = _measure_latencies_ms_per_q(
+                    lambda: dense_idx_f16.search(q1_vec, k=eff_k), 1, warmup=1, repeats=repeats
+                )
+                f16_qb_p50, f16_qb_p99, f16_qb_qps = _measure_latencies_ms_per_q(
+                    lambda: dense_idx_f16.search(q_vec, k=eff_k), q_batch, warmup=1, repeats=repeats
+                )
+                _add_row(
+                    operation="compact_binary_int8_fp16",
+                    family="compact_binary_int8_fp16",
+                    backend=backend,
+                    batch_q=1,
+                    recall_at_10=f16_r10,
+                    p50_ms=f16_q1_p50,
+                    p99_ms=f16_q1_p99,
+                    qps=f16_q1_qps,
+                    baseline_p50_ms=np_q1_p50,
+                    index_mb=f16_mb,
+                    extra={"resolved_mode": dense_idx_f16.mode, "include_rerank_fp16": True, "rerank_top_f16": 64},
+                )
+                _add_row(
+                    operation="compact_binary_int8_fp16",
+                    family="compact_binary_int8_fp16",
+                    backend=backend,
+                    batch_q=q_batch,
+                    recall_at_10=f16_r10,
+                    p50_ms=f16_qb_p50,
+                    p99_ms=f16_qb_p99,
+                    qps=f16_qb_qps,
+                    baseline_p50_ms=np_qb_p50,
+                    index_mb=f16_mb,
+                    extra={"resolved_mode": dense_idx_f16.mode, "include_rerank_fp16": True, "rerank_top_f16": 64},
+                )
+
+                pipe_f16 = HybridRetrievalPipeline(
+                    dense_index=dense_idx_f16,
+                    bm25_index=bm25,
+                    rrf_k=60.0,
+                    dense_weight=1.0,
+                    bm25_weight=0.25,
+                    dense_top_k=dense_top_k,
+                    bm25_top_k=bm25_top_k,
+                    fusion_mode=fusion_mode,  # type: ignore[arg-type]
+                )
+                hf16_ids_all, _ = pipe_f16.search(q_texts, query_vecs=q_vec, k=eff_k, mode="hybrid")
+                hf16_r10 = _recall_at_k(hf16_ids_all, gt_hybrid_ids, eff_k)
+                hf16_q1_p50, hf16_q1_p99, hf16_q1_qps = _measure_latencies_ms_per_q(
+                    lambda: pipe_f16.search(q1_txt, query_vecs=q1_vec, k=eff_k, mode="hybrid"),
+                    1,
+                    warmup=1,
+                    repeats=repeats,
+                )
+                hf16_qb_p50, hf16_qb_p99, hf16_qb_qps = _measure_latencies_ms_per_q(
+                    lambda: pipe_f16.search(q_texts, query_vecs=q_vec, k=eff_k, mode="hybrid"),
+                    q_batch,
+                    warmup=1,
+                    repeats=repeats,
+                )
+                _add_row(
+                    operation="hybrid_pipeline_binary_int8_fp16",
+                    family="hybrid_pipeline",
+                    backend=backend,
+                    batch_q=1,
+                    recall_at_10=hf16_r10,
+                    p50_ms=hf16_q1_p50,
+                    p99_ms=hf16_q1_p99,
+                    qps=hf16_q1_qps,
+                    baseline_p50_ms=hyb_np_q1_p50,
+                    index_mb=f16_mb,
+                    extra={"fusion_mode": fusion_mode, "include_rerank_fp16": True},
+                )
+                _add_row(
+                    operation="hybrid_pipeline_binary_int8_fp16",
+                    family="hybrid_pipeline",
+                    backend=backend,
+                    batch_q=q_batch,
+                    recall_at_10=hf16_r10,
+                    p50_ms=hf16_qb_p50,
+                    p99_ms=hf16_qb_p99,
+                    qps=hf16_qb_qps,
+                    baseline_p50_ms=hyb_np_qb_p50,
+                    index_mb=f16_mb,
+                    extra={"fusion_mode": fusion_mode, "include_rerank_fp16": True},
+                )
+                del pipe_f16, dense_idx_f16
+
         # 3. IVFPQ4DIndex (ALWAYS close in try/finally!)
         eff_rerank_k = max(64, eff_k * 12)
         ivf = IVFPQ4DIndex.build(
@@ -831,6 +924,69 @@ def run_cpu_hybrid_benchmark(
                 index_mb=ivf_mb,
                 extra={"nlist": eff_nlist, "nprobe": eff_nprobe, "rerank_k": eff_rerank_k},
             )
+
+            # HybridRetrievalPipeline wrapping IVFPQ4DIndex (bounded rerank_k=max(120, dense_top_k))
+            pipe_ivf = HybridRetrievalPipeline(
+                dense_index=ivf,
+                bm25_index=bm25,
+                rrf_k=60.0,
+                dense_weight=1.0,
+                bm25_weight=0.25,
+                dense_top_k=dense_top_k,
+                bm25_top_k=bm25_top_k,
+                dense_nprobe=eff_nprobe,
+                fusion_mode=fusion_mode,  # type: ignore[arg-type]
+            )
+            hivf_ids_all, _ = pipe_ivf.search(q_texts, query_vecs=q_vec, k=eff_k, mode="hybrid")
+            hivf_r10 = _recall_at_k(hivf_ids_all, gt_hybrid_ids, eff_k)
+            hivf_q1_p50, hivf_q1_p99, hivf_q1_qps = _measure_latencies_ms_per_q(
+                lambda: pipe_ivf.search(q1_txt, query_vecs=q1_vec, k=eff_k, mode="hybrid"),
+                1,
+                warmup=1,
+                repeats=repeats,
+            )
+            hivf_qb_p50, hivf_qb_p99, hivf_qb_qps = _measure_latencies_ms_per_q(
+                lambda: pipe_ivf.search(q_texts, query_vecs=q_vec, k=eff_k, mode="hybrid"),
+                q_batch,
+                warmup=1,
+                repeats=repeats,
+            )
+            _add_row(
+                operation="hybrid_pipeline_ivfpq4d",
+                family="hybrid_pipeline",
+                backend=backend,
+                batch_q=1,
+                recall_at_10=hivf_r10,
+                p50_ms=hivf_q1_p50,
+                p99_ms=hivf_q1_p99,
+                qps=hivf_q1_qps,
+                baseline_p50_ms=hyb_np_q1_p50,
+                index_mb=ivf_mb,
+                extra={
+                    "fusion_mode": fusion_mode,
+                    "nlist": eff_nlist,
+                    "nprobe": eff_nprobe,
+                    "rerank_k": max(120, dense_top_k, eff_k),
+                },
+            )
+            _add_row(
+                operation="hybrid_pipeline_ivfpq4d",
+                family="hybrid_pipeline",
+                backend=backend,
+                batch_q=q_batch,
+                recall_at_10=hivf_r10,
+                p50_ms=hivf_qb_p50,
+                p99_ms=hivf_qb_p99,
+                qps=hivf_qb_qps,
+                baseline_p50_ms=hyb_np_qb_p50,
+                index_mb=ivf_mb,
+                extra={
+                    "fusion_mode": fusion_mode,
+                    "nlist": eff_nlist,
+                    "nprobe": eff_nprobe,
+                    "rerank_k": max(120, dense_top_k, eff_k),
+                },
+            )
         finally:
             ivf.close()
 
@@ -889,7 +1045,11 @@ def run_cpu_hybrid_benchmark(
         default=None,
     )
     best_dense = max(
-        (r for r in non_base if r["family"] in ("compact_int8", "compact_binary_int8", "ivfpq4d")),
+        (
+            r
+            for r in non_base
+            if r["family"] in ("compact_int8", "compact_binary_int8", "compact_binary_int8_fp16", "ivfpq4d")
+        ),
         key=lambda r: r["qps"],
         default=None,
     )
@@ -999,6 +1159,7 @@ def render_cpu_hybrid_pareto_svg(report: Mapping[str, Any]) -> str:
         "bm25": "#0ea5e9",
         "compact_int8": "#2563eb",
         "compact_binary_int8": "#7c3aed",
+        "compact_binary_int8_fp16": "#06b6d4",
         "compact_nf4_vqtbl": "#9333ea",
         "ivfpq4d": "#10b981",
         "hybrid_pipeline": "#f59e0b",

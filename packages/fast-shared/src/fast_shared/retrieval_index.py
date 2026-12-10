@@ -100,11 +100,12 @@ def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     """Feature-detect optional keyword arguments on sibling kernel wrappers via cached `inspect.signature`."""
     if fn is None:
         return False
+    target = getattr(fn, "__func__", fn)
     try:
-        return _fn_accepts_kwarg_cached(fn, kwarg)
+        return _fn_accepts_kwarg_cached(target, kwarg)
     except TypeError:
         try:
-            return kwarg in inspect.signature(fn).parameters
+            return kwarg in inspect.signature(target).parameters
         except (TypeError, ValueError):
             return False
 
@@ -859,6 +860,7 @@ class CompactRetrievalIndex:
         vector_space: str | None = None,
         nf4_use_rht: bool = True,
         nf4_rht_seed: int = NF4_DEFAULT_RHT_SEED,
+        include_rerank_fp16: bool = False,
     ) -> None:
         arr = np.asarray(vectors)
         if arr.ndim != 2:
@@ -924,6 +926,7 @@ class CompactRetrievalIndex:
         self.scales_f16: np.ndarray | None = None
         self.binary_u8: np.ndarray | None = None
         self.dense_vecs: np.ndarray | None = None
+        self.rerank_fp16: np.ndarray | None = None
         self.binary_bits: int = 0
         self.nf4_use_rht: bool = bool(nf4_use_rht)
         self.nf4_rht_seed: int = int(nf4_rht_seed)
@@ -961,6 +964,9 @@ class CompactRetrievalIndex:
         else:
             self.dense_vecs = np.ascontiguousarray(work, dtype=np.float32)
 
+        if include_rerank_fp16 and resolved_mode not in ("fp16", "fp32"):
+            self.rerank_fp16 = np.ascontiguousarray(work, dtype=np.float16)
+
     @classmethod
     def from_prequantized(
         cls,
@@ -973,6 +979,7 @@ class CompactRetrievalIndex:
         binary_u8: np.ndarray | None = None,
         binary_bits: int | None = None,
         dense_vecs: np.ndarray | None = None,
+        rerank_fp16: np.ndarray | None = None,
         doc_offsets: np.ndarray | list[int] | tuple[int, ...] | None = None,
         raw_dim: int | None = None,
         is_mrl_trained: bool = False,
@@ -1035,6 +1042,7 @@ class CompactRetrievalIndex:
         bound_scales_f16: np.ndarray | None = None
         bound_binary_u8: np.ndarray | None = None
         bound_dense_vecs: np.ndarray | None = None
+        bound_rerank_fp16: np.ndarray | None = None
         eff_binary_bits = 0
 
         if mode in ("int8", "binary_int8"):
@@ -1139,9 +1147,10 @@ class CompactRetrievalIndex:
                 or scales_f16 is not None
                 or binary_u8 is not None
                 or binary_bits is not None
+                or rerank_fp16 is not None
             ):
                 raise ValueError(
-                    f"mode={mode!r} does not accept codes_i8, codes_nf4, scales_f16, binary_u8, or binary_bits"
+                    f"mode={mode!r} does not accept codes_i8, codes_nf4, scales_f16, binary_u8, binary_bits, or rerank_fp16"
                 )
             exp_dt = np.float16 if mode == "fp16" else np.float32
             bound_dense_vecs = _bind_array(dense_vecs, exp_dt, "dense_vecs")
@@ -1152,6 +1161,13 @@ class CompactRetrievalIndex:
             num_windows = int(bound_dense_vecs.shape[0])
             if num_windows < 0:
                 raise ValueError(f"dense_vecs row count must be non-negative, got {num_windows}")
+
+        if rerank_fp16 is not None:
+            bound_rerank_fp16 = _bind_array(rerank_fp16, np.float16, "rerank_fp16")
+            if bound_rerank_fp16.ndim != 2 or bound_rerank_fp16.shape != (num_windows, eff_dim):
+                raise ValueError(
+                    f"rerank_fp16 must have shape ({num_windows}, {eff_dim}), got {bound_rerank_fp16.shape}"
+                )
 
         bound_doc_offsets: np.ndarray | None
         bound_window_to_doc: np.ndarray | None
@@ -1206,6 +1222,7 @@ class CompactRetrievalIndex:
         obj.scales_f16 = bound_scales_f16
         obj.binary_u8 = bound_binary_u8
         obj.dense_vecs = bound_dense_vecs
+        obj.rerank_fp16 = bound_rerank_fp16
         obj.binary_bits = eff_binary_bits
         obj.nf4_use_rht = bool(nf4_use_rht)
         obj.nf4_rht_seed = int(nf4_rht_seed)
@@ -1222,6 +1239,7 @@ class CompactRetrievalIndex:
         self.scales_f16 = None
         self.binary_u8 = None
         self.dense_vecs = None
+        self.rerank_fp16 = None
         self.doc_offsets = None
         self.window_to_doc = None
         mm = self._mmap_handle
@@ -1255,6 +1273,7 @@ class CompactRetrievalIndex:
             ("scales_f16", self.scales_f16),
             ("binary_u8", self.binary_u8),
             ("dense_vecs", self.dense_vecs),
+            ("rerank_fp16", self.rerank_fp16),
             ("doc_offsets", self.doc_offsets),
             ("window_to_doc", self.window_to_doc),
         ]
@@ -1470,6 +1489,18 @@ class CompactRetrievalIndex:
             obj.scales_f16 = views.get("scales_f16")
             obj.binary_u8 = views.get("binary_u8")
             obj.dense_vecs = views.get("dense_vecs")
+            rerank_fp16_view = views.get("rerank_fp16")
+            if rerank_fp16_view is not None:
+                if mode in ("fp16", "fp32"):
+                    raise ValueError(
+                        f"Invalid rerank_fp16 section in {manifest_path}: mode={mode!r} does not accept rerank_fp16"
+                    )
+                if rerank_fp16_view.dtype != np.float16 or rerank_fp16_view.shape != (num_windows, dim):
+                    raise ValueError(
+                        f"Invalid rerank_fp16 section in {manifest_path}: expected float16[{num_windows}, {dim}], "
+                        f"got {rerank_fp16_view.dtype}{tuple(rerank_fp16_view.shape)}"
+                    )
+            obj.rerank_fp16 = rerank_fp16_view
             obj.binary_bits = int(manifest.get("binaryBits", 0))
             obj.nf4_use_rht = bool(manifest.get("nf4UseRht", True))
             obj.nf4_rht_seed = int(manifest.get("nf4RhtSeed", NF4_DEFAULT_RHT_SEED))
@@ -1493,6 +1524,7 @@ class CompactRetrievalIndex:
             self.scales_f16,
             self.binary_u8,
             self.dense_vecs,
+            self.rerank_fp16,
             self.doc_offsets,
         ):
             if buf is not None:
@@ -1987,12 +2019,81 @@ class CompactRetrievalIndex:
         out_sc[:, :eff_k] = np.where(valid, loc_s, np.float32(-1e30))
         return out_idx, out_sc
 
+    def _rerank_candidates_fp16(
+        self,
+        q_trunc: np.ndarray,
+        cand_idx: np.ndarray,
+        k: int,
+        *,
+        eff_agg: WindowAgg,
+        eff_alpha: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Stage-3 exact FP16 dot-product rerank over shortlisted candidate doc IDs `[Q, C]`."""
+        assert self.rerank_fp16 is not None
+        rr_f16 = self.rerank_fp16
+        q_n = int(q_trunc.shape[0])
+        out_idx = np.full((q_n, k), -1, dtype=np.int32)
+        out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+        if q_n == 0 or int(cand_idx.shape[1]) == 0:
+            return out_idx, out_sc
+
+        if self.doc_offsets is None:
+            has_sentinel = bool(np.any(cand_idx < 0))
+            if not has_sentinel:
+                n_c = int(cand_idx.shape[1])
+                take = min(k, n_c)
+                gathered_f32 = np.take(rr_f16, cand_idx, axis=0).astype(np.float32)
+                scores_mat = np.matmul(gathered_f32, q_trunc[:, :, None])[..., 0].astype(np.float32, copy=False)
+                for qi in range(q_n):
+                    row_ids = cand_idx[qi]
+                    row_scs = scores_mat[qi]
+                    order = np.lexsort((row_ids, -row_scs))[:take]
+                    out_idx[qi, :take] = row_ids[order]
+                    out_sc[qi, :take] = row_scs[order]
+                return out_idx, out_sc
+
+            for qi in range(q_n):
+                row_c = cand_idx[qi]
+                valid_c = row_c[row_c >= 0]
+                n_c = int(valid_c.size)
+                if n_c == 0:
+                    continue
+                sc_c = (rr_f16[valid_c].astype(np.float32) @ q_trunc[qi]).astype(np.float32, copy=False)
+                take = min(k, n_c)
+                order = np.lexsort((valid_c, -sc_c))[:take]
+                out_idx[qi, :take] = valid_c[order]
+                out_sc[qi, :take] = sc_c[order]
+            return out_idx, out_sc
+
+        offs = self.doc_offsets
+        for qi in range(q_n):
+            row_c = cand_idx[qi]
+            valid_c = row_c[row_c >= 0]
+            n_c = int(valid_c.size)
+            if n_c == 0:
+                continue
+            spans = [np.arange(int(offs[d]), int(offs[d + 1]), dtype=np.int32) for d in valid_c.tolist()]
+            sub_offsets = np.zeros((n_c + 1,), dtype=np.int32)
+            np.cumsum([sp.size for sp in spans], out=sub_offsets[1:])
+            if int(sub_offsets[-1]) == 0:
+                d_sc = np.full((n_c,), -1e30, dtype=np.float32)
+            else:
+                flat_w = np.concatenate(spans)
+                w_sc = (rr_f16[flat_w].astype(np.float32) @ q_trunc[qi]).astype(np.float32, copy=False)
+                d_sc = score_document_windows(w_sc[None, :], sub_offsets, agg=eff_agg, hybrid_alpha=eff_alpha)[0]
+            take = min(k, n_c)
+            order = np.lexsort((valid_c, -d_sc))[:take]
+            out_idx[qi, :take] = valid_c[order]
+            out_sc[qi, :take] = d_sc[order]
+        return out_idx, out_sc
+
     def search(
         self,
         query_vecs: np.ndarray,
         k: int = 10,
         *,
         rerank_top_r: int = 256,
+        rerank_top_f16: int = 64,
         agg: WindowAgg | None = None,
         hybrid_alpha: float | None = None,
         query_vector_space: str | None = None,
@@ -2002,6 +2103,15 @@ class CompactRetrievalIndex:
         """Return `(top_indices, top_scores)` of shape `[Q, k]` (`[k]` when `query_vecs` is 1D)."""
         if k <= 0:
             raise ValueError(f"k must be positive, got {k}")
+        if type(rerank_top_f16) is int:
+            if rerank_top_f16 < 0:
+                raise ValueError(f"rerank_top_f16 must be a non-negative integer, got {rerank_top_f16!r}")
+        elif (
+            isinstance(rerank_top_f16, (bool, np.bool_))
+            or not isinstance(rerank_top_f16, np.integer)
+            or int(rerank_top_f16) < 0
+        ):
+            raise ValueError(f"rerank_top_f16 must be a non-negative integer, got {rerank_top_f16!r}")
         eff_agg = agg or self.default_agg
         if eff_agg not in _AGG_MODE_TO_ID:
             raise ValueError(f"agg must be one of {sorted(VALID_WINDOW_AGGS)}, got {eff_agg!r}")
@@ -2009,7 +2119,6 @@ class CompactRetrievalIndex:
 
         raw_q, q_trunc, was_1d = self._prepare_queries(query_vecs, query_vector_space=query_vector_space)
         q_n = int(q_trunc.shape[0])
-        eff_k = min(int(k), max(1, self.num_docs)) if self.num_docs > 0 else int(k)
 
         allow_bitset, allowed_docs = _resolve_allow_filter(allow_ids, allow_mask, self.num_docs)
 
@@ -2018,12 +2127,20 @@ class CompactRetrievalIndex:
             empty_s = np.full((q_n, k), -1e30, dtype=np.float32)
             return (empty_i[0], empty_s[0]) if was_1d else (empty_i, empty_s)
 
+        use_f16_rerank = self.rerank_fp16 is not None and int(rerank_top_f16) > 0
+
         if allow_bitset is not None:
             assert allowed_docs is not None
+            n_allowed = int(allowed_docs.size)
+            if n_allowed == 0:
+                empty_i = np.full((q_n, k), -1, dtype=np.int32)
+                empty_s = np.full((q_n, k), -1e30, dtype=np.float32)
+                return (empty_i[0], empty_s[0]) if was_1d else (empty_i, empty_s)
+            f_stage_k = min(max(int(k), int(rerank_top_f16)), n_allowed) if use_f16_rerank else int(k)
             f_idx, f_sc = self._search_filtered(
                 raw_q,
                 q_trunc,
-                int(k),
+                f_stage_k,
                 rerank_top_r=rerank_top_r,
                 eff_agg=eff_agg,
                 eff_alpha=eff_alpha,
@@ -2031,7 +2148,14 @@ class CompactRetrievalIndex:
                 allowed_docs=allowed_docs,
                 query_vector_space=query_vector_space,
             )
+            if use_f16_rerank:
+                f_idx, f_sc = self._rerank_candidates_fp16(
+                    q_trunc, f_idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
+                )
             return (f_idx[0], f_sc[0]) if was_1d else (f_idx, f_sc)
+
+        stage_k = min(max(int(k), int(rerank_top_f16)), self.num_docs) if use_f16_rerank else int(k)
+        eff_stage_k = min(stage_k, self.num_docs)
 
         if self.mode == "binary_nf4" and self.binary_u8 is not None and self.doc_offsets is None:
             assert self.codes_nf4 is not None and self.scales_f16 is not None
@@ -2059,12 +2183,16 @@ class CompactRetrievalIndex:
                 self.codes_nf4,
                 self.scales_f16,
                 self.dim,
-                top_r=max(int(rerank_top_r), int(k)),
-                top_k=int(k),
+                top_r=max(int(rerank_top_r), stage_k),
+                top_k=stage_k,
                 use_neon=self.use_neon,
                 cpu_backend=self.cpu_backend,
                 max_threads=self.max_threads,
             )
+            if use_f16_rerank:
+                idx, sc = self._rerank_candidates_fp16(
+                    q_trunc, idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
+                )
             return (idx[0], sc[0]) if was_1d else (idx, sc)
 
         if (
@@ -2075,7 +2203,7 @@ class CompactRetrievalIndex:
         ):
             assert self.codes_nf4 is not None and self.scales_f16 is not None
             mean_w = max(1, int(np.ceil(self.num_windows / max(1, self.num_docs))))
-            win_top_r = min(self.num_windows, max(int(rerank_top_r), int(k) * 4) * mean_w)
+            win_top_r = min(self.num_windows, max(int(rerank_top_r), stage_k * 4) * mean_w)
             q_eff = (
                 rht_transform_cpu(
                     q_trunc,
@@ -2102,8 +2230,8 @@ class CompactRetrievalIndex:
                     ds_u16 = np.ascontiguousarray(self.scales_f16, dtype=np.float16).view(np.uint16)
                     doc_offs = np.ascontiguousarray(self.doc_offsets, dtype=np.int32)
                     win_to_doc = np.ascontiguousarray(self.window_to_doc, dtype=np.int32)
-                    out_idx = np.empty((q_n, k), dtype=np.int32)
-                    out_sc = np.empty((q_n, k), dtype=np.float32)
+                    out_idx = np.empty((q_n, stage_k), dtype=np.int32)
+                    out_sc = np.empty((q_n, stage_k), dtype=np.float32)
                     lib.fast_cpu_binary_doc_rerank_nf4(
                         qb.ctypes.data,
                         qc.ctypes.data,
@@ -2121,11 +2249,15 @@ class CompactRetrievalIndex:
                         int(win_top_r),
                         int(_AGG_MODE_TO_ID[eff_agg]),
                         float(eff_alpha),
-                        int(k),
+                        int(stage_k),
                         int(self.max_threads),
                         out_idx.ctypes.data,
                         out_sc.ctypes.data,
                     )
+                    if use_f16_rerank:
+                        out_idx, out_sc = self._rerank_candidates_fp16(
+                            q_trunc, out_idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
+                        )
                     return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
             cand_win_idx, _ = _binary_topr_rerank_nf4(
@@ -2142,8 +2274,8 @@ class CompactRetrievalIndex:
                 cpu_backend=self.cpu_backend,
                 max_threads=self.max_threads,
             )
-            out_idx = np.full((q_n, k), -1, dtype=np.int32)
-            out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+            out_idx = np.full((q_n, stage_k), -1, dtype=np.int32)
+            out_sc = np.full((q_n, stage_k), -1e30, dtype=np.float32)
             for qi in range(q_n):
                 valid_w = cand_win_idx[qi][cand_win_idx[qi] >= 0]
                 cand_docs = np.unique(self.window_to_doc[valid_w])
@@ -2164,10 +2296,14 @@ class CompactRetrievalIndex:
                     max_threads=self.max_threads,
                 )
                 d_sc = score_document_windows(w_sc, sub_offsets, agg=eff_agg, hybrid_alpha=eff_alpha)[0]
-                take = min(int(k), cand_docs.size)
+                take = min(stage_k, cand_docs.size)
                 order = np.lexsort((cand_docs, -d_sc))[:take]
                 out_idx[qi, :take] = cand_docs[order]
                 out_sc[qi, :take] = d_sc[order]
+            if use_f16_rerank:
+                out_idx, out_sc = self._rerank_candidates_fp16(
+                    q_trunc, out_idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
+                )
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
         if self.codes_nf4 is not None and self.scales_f16 is not None and self.num_windows > 0:
@@ -2191,8 +2327,8 @@ class CompactRetrievalIndex:
                 qs_u16 = np.ascontiguousarray(q_sc, dtype=np.float16).view(np.uint16)
                 dc = np.ascontiguousarray(self.codes_nf4, dtype=np.uint8)
                 ds_u16 = np.ascontiguousarray(self.scales_f16, dtype=np.float16).view(np.uint16)
-                out_idx = np.empty((q_n, k), dtype=np.int32)
-                out_sc = np.empty((q_n, k), dtype=np.float32)
+                out_idx = np.empty((q_n, stage_k), dtype=np.int32)
+                out_sc = np.empty((q_n, stage_k), dtype=np.float32)
                 if self.doc_offsets is None:
                     lib.fast_cpu_nf4_topk(
                         qc.ctypes.data,
@@ -2202,7 +2338,7 @@ class CompactRetrievalIndex:
                         int(q_n),
                         int(self.num_docs),
                         int(self.dim),
-                        int(k),
+                        int(stage_k),
                         int(self.max_threads),
                         out_idx.ctypes.data,
                         out_sc.ctypes.data,
@@ -2220,10 +2356,14 @@ class CompactRetrievalIndex:
                         int(self.dim),
                         int(_AGG_MODE_TO_ID[eff_agg]),
                         float(eff_alpha),
-                        int(k),
+                        int(stage_k),
                         int(self.max_threads),
                         out_idx.ctypes.data,
                         out_sc.ctypes.data,
+                    )
+                if use_f16_rerank:
+                    out_idx, out_sc = self._rerank_candidates_fp16(
+                        q_trunc, out_idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
                     )
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
@@ -2241,12 +2381,16 @@ class CompactRetrievalIndex:
                 self.binary_u8,
                 self.codes_i8,
                 self.scales_f16,
-                top_r=max(int(rerank_top_r), int(k)),
-                top_k=int(k),
+                top_r=max(int(rerank_top_r), stage_k),
+                top_k=stage_k,
                 use_neon=self.use_neon,
                 cpu_backend=self.cpu_backend,
                 max_threads=self.max_threads,
             )
+            if use_f16_rerank:
+                idx, sc = self._rerank_candidates_fp16(
+                    q_trunc, idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
+                )
             return (idx[0], sc[0]) if was_1d else (idx, sc)
 
         if (
@@ -2257,7 +2401,7 @@ class CompactRetrievalIndex:
         ):
             assert self.codes_i8 is not None and self.scales_f16 is not None
             mean_w = max(1, int(np.ceil(self.num_windows / max(1, self.num_docs))))
-            win_top_r = min(self.num_windows, max(int(rerank_top_r), int(k) * 4) * mean_w)
+            win_top_r = min(self.num_windows, max(int(rerank_top_r), stage_k * 4) * mean_w)
             q_i8, q_sc = quantize_int8_symmetric(q_trunc)
             src_q = raw_q if self.binary_bits > self.dim else q_trunc
             q_bits = pack_binary_bits(src_q, bits=self.binary_bits)
@@ -2273,8 +2417,8 @@ class CompactRetrievalIndex:
                     ds_u16 = np.ascontiguousarray(self.scales_f16, dtype=np.float16).view(np.uint16)
                     doc_offs = np.ascontiguousarray(self.doc_offsets, dtype=np.int32)
                     win_to_doc = np.ascontiguousarray(self.window_to_doc, dtype=np.int32)
-                    out_idx = np.empty((q_n, k), dtype=np.int32)
-                    out_sc = np.empty((q_n, k), dtype=np.float32)
+                    out_idx = np.empty((q_n, stage_k), dtype=np.int32)
+                    out_sc = np.empty((q_n, stage_k), dtype=np.float32)
                     lib.fast_cpu_binary_doc_rerank_int8(
                         qb.ctypes.data,
                         qc.ctypes.data,
@@ -2292,11 +2436,15 @@ class CompactRetrievalIndex:
                         int(win_top_r),
                         int(_AGG_MODE_TO_ID[eff_agg]),
                         float(eff_alpha),
-                        int(k),
+                        int(stage_k),
                         int(self.max_threads),
                         out_idx.ctypes.data,
                         out_sc.ctypes.data,
                     )
+                    if use_f16_rerank:
+                        out_idx, out_sc = self._rerank_candidates_fp16(
+                            q_trunc, out_idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
+                        )
                     return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
             cand_win_idx, _ = _binary_topr_rerank_int8(
@@ -2312,8 +2460,8 @@ class CompactRetrievalIndex:
                 cpu_backend=self.cpu_backend,
                 max_threads=self.max_threads,
             )
-            out_idx = np.full((q_n, k), -1, dtype=np.int32)
-            out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+            out_idx = np.full((q_n, stage_k), -1, dtype=np.int32)
+            out_sc = np.full((q_n, stage_k), -1e30, dtype=np.float32)
             for qi in range(q_n):
                 valid_w = cand_win_idx[qi][cand_win_idx[qi] >= 0]
                 cand_docs = np.unique(self.window_to_doc[valid_w])
@@ -2334,10 +2482,14 @@ class CompactRetrievalIndex:
                     max_threads=self.max_threads,
                 )
                 d_sc = score_document_windows(w_sc, sub_offsets, agg=eff_agg, hybrid_alpha=eff_alpha)[0]
-                take = min(int(k), cand_docs.size)
+                take = min(stage_k, cand_docs.size)
                 order = np.lexsort((cand_docs, -d_sc))[:take]
                 out_idx[qi, :take] = cand_docs[order]
                 out_sc[qi, :take] = d_sc[order]
+            if use_f16_rerank:
+                out_idx, out_sc = self._rerank_candidates_fp16(
+                    q_trunc, out_idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
+                )
             return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
         if self.codes_i8 is not None and self.scales_f16 is not None and self.num_windows > 0:
@@ -2349,8 +2501,8 @@ class CompactRetrievalIndex:
                 qs_u16 = np.ascontiguousarray(q_sc, dtype=np.float16).view(np.uint16)
                 dc = np.ascontiguousarray(self.codes_i8, dtype=np.int8)
                 ds_u16 = np.ascontiguousarray(self.scales_f16, dtype=np.float16).view(np.uint16)
-                out_idx = np.empty((q_n, k), dtype=np.int32)
-                out_sc = np.empty((q_n, k), dtype=np.float32)
+                out_idx = np.empty((q_n, stage_k), dtype=np.int32)
+                out_sc = np.empty((q_n, stage_k), dtype=np.float32)
                 if self.doc_offsets is None:
                     lib.fast_cpu_int8_topk(
                         qc.ctypes.data,
@@ -2360,7 +2512,7 @@ class CompactRetrievalIndex:
                         int(q_n),
                         int(self.num_docs),
                         int(self.dim),
-                        int(k),
+                        int(stage_k),
                         int(self.max_threads),
                         out_idx.ctypes.data,
                         out_sc.ctypes.data,
@@ -2378,10 +2530,14 @@ class CompactRetrievalIndex:
                         int(self.dim),
                         int(_AGG_MODE_TO_ID[eff_agg]),
                         float(eff_alpha),
-                        int(k),
+                        int(stage_k),
                         int(self.max_threads),
                         out_idx.ctypes.data,
                         out_sc.ctypes.data,
+                    )
+                if use_f16_rerank:
+                    out_idx, out_sc = self._rerank_candidates_fp16(
+                        q_trunc, out_idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
                     )
                 return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
@@ -2391,22 +2547,26 @@ class CompactRetrievalIndex:
             hybrid_alpha=hybrid_alpha,
             query_vector_space=query_vector_space,
         )
-        out_idx = np.full((q_n, k), -1, dtype=np.int32)
-        out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
+        out_idx = np.full((q_n, stage_k), -1, dtype=np.int32)
+        out_sc = np.full((q_n, stage_k), -1e30, dtype=np.float32)
         doc_ids = np.arange(self.num_docs, dtype=np.int32)
         for qi in range(q_n):
             row = scores[qi]
-            if eff_k < self.num_docs:
-                part = np.argpartition(-row, eff_k - 1)[:eff_k]
+            if eff_stage_k < self.num_docs:
+                part = np.argpartition(-row, eff_stage_k - 1)[:eff_stage_k]
                 sub_sc = row[part]
                 sub_id = doc_ids[part]
                 order = np.lexsort((sub_id, -sub_sc))
-                out_idx[qi, :eff_k] = sub_id[order]
-                out_sc[qi, :eff_k] = sub_sc[order]
+                out_idx[qi, :eff_stage_k] = sub_id[order]
+                out_sc[qi, :eff_stage_k] = sub_sc[order]
             else:
-                order = np.lexsort((doc_ids, -row))[:eff_k]
-                out_idx[qi, :eff_k] = doc_ids[order]
-                out_sc[qi, :eff_k] = row[order]
+                order = np.lexsort((doc_ids, -row))[:eff_stage_k]
+                out_idx[qi, :eff_stage_k] = doc_ids[order]
+                out_sc[qi, :eff_stage_k] = row[order]
+        if use_f16_rerank:
+            out_idx, out_sc = self._rerank_candidates_fp16(
+                q_trunc, out_idx, int(k), eff_agg=eff_agg, eff_alpha=eff_alpha
+            )
         return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
 
@@ -2427,6 +2587,7 @@ def build_engine_index(
     vector_space: str | None = None,
     nf4_use_rht: bool = True,
     nf4_rht_seed: int = NF4_DEFAULT_RHT_SEED,
+    include_rerank_fp16: bool = False,
     **encode_kwargs: Any,
 ) -> CompactRetrievalIndex:
     """DRY helper that encodes `corpus` (or accepts pre-encoded `np.ndarray`) and builds `CompactRetrievalIndex`."""
@@ -2456,6 +2617,7 @@ def build_engine_index(
         vector_space=vector_space,
         nf4_use_rht=nf4_use_rht,
         nf4_rht_seed=nf4_rht_seed,
+        include_rerank_fp16=include_rerank_fp16,
     )
 
 
