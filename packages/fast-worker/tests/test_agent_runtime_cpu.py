@@ -5368,5 +5368,77 @@ def test_strict_quiescence_confirms_zero_agx_after_refresh_interval_fs_pw8p(
     assert tel2 is not None and tel2.agx_util_pct == 0.0
 
 
+def test_strict_precheck_failure_clears_reserving_strict_before_release_heartbeats(
+    tmp_path: Path,
+) -> None:
+    """Clearing _reserving_strict_job_id before release prevents RESERVING_STRICT heartbeats in finally window."""
+    client = FakeCoordinatorClient()
+    probe = FakeProbe()
+    mock_exec = MockExecutor()
+    bench_job = _make_job("bench-clear-reserving", profile=Profile.BENCH, fencing_token=9)
+
+    class _BusyEvictor:
+        def evict(self, url: str, *, timeout_sec: float = 10.0) -> EvictionResult:
+            return EvictionResult(
+                url=url,
+                ok=False,
+                state="LOADED",
+                evicted=False,
+                active_requests=1,
+                attempts=1,
+                elapsed_ms=1.0,
+                reason="server_busy",
+            )
+
+    release_seen = threading.Event()
+    allow_finally = threading.Event()
+    orig_release = client.release_job
+
+    def _delayed_release(*args: Any, **kwargs: Any) -> Any:
+        res = orig_release(*args, **kwargs)
+        release_seen.set()
+        allow_finally.wait(timeout=1.0)
+        return res
+
+    client.release_job = _delayed_release  # type: ignore[method-assign]
+    client.claim_handler = lambda _nid, _ttl, t: (
+        ClaimResult(job=None, retry_after_sec=0.03)
+        if (t is not None and t.burden_state == BurdenState.CONTENDED_EXTERNAL)
+        else ClaimResult(job=bench_job)
+    )
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            state_dir=tmp_path / "state",
+            legacy_gpu_lock_path=None,
+            evict_server_urls=("http://127.0.0.1:19999",),
+            burden_interval_sec=0.02,
+            claim_poll_sec=0.03,
+            strict_quiesce_wait_sec=0.05,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+        evictor=_BusyEvictor(),
+    )
+    agent.start()
+    try:
+        assert release_seen.wait(timeout=3.0), "strict job was not released on eviction failure"
+        hbs_at_release = len(client.node_heartbeats)
+        _wait_until(
+            lambda: len(client.node_heartbeats) >= hbs_at_release + 3,
+            timeout=2.0,
+            message="expected burden heartbeats while _run_job was stalled between release and finally",
+        )
+        post_states = [t.burden_state for _, t in client.node_heartbeats[hbs_at_release:]]
+        assert all(st == BurdenState.CONTENDED_EXTERNAL for st in post_states), (
+            f"Stale RESERVING_STRICT leaked into post-release heartbeats: {post_states}"
+        )
+    finally:
+        allow_finally.set()
+        agent.shutdown(grace_sec=0.5)
+
+
+
 
 

@@ -3200,6 +3200,9 @@ class WorkerAgent:
             self._safe_release_job(entry, reason="agent_shutdown")
             return
         if entry.cancel_requested:
+            with self._state_lock:
+                if self._reserving_strict_job_id == entry.job.job_id:
+                    self._reserving_strict_job_id = None
             receipt = self._assemble_receipt(
                 entry=entry,
                 exec_receipt=None,
@@ -3222,6 +3225,8 @@ class WorkerAgent:
             )
             return
         with self._state_lock:
+            if self._reserving_strict_job_id == entry.job.job_id:
+                self._reserving_strict_job_id = None
             self._strict_contended_until = (
                 time.monotonic() + _STRICT_CONTENDED_COOLDOWN_SEC
             )
@@ -3517,6 +3522,10 @@ class WorkerAgent:
                     and not self._shutdown_requested
                     and not self._drain_event.is_set()
                 ):
+                    with self._state_lock:
+                        if self._reserving_strict_job_id == job.job_id:
+                            self._reserving_strict_job_id = None
+                        self._heartbeat_epoch += 1
                     self._push_status_heartbeat(
                         override_state=BurdenState.PRESSURED,
                         exclude_job_id=job.job_id,
@@ -3649,6 +3658,8 @@ class WorkerAgent:
             except LegacyLockBusyError:
                 with self._state_lock:
                     entry.acquiring_legacy_lock = False
+                    if self._reserving_strict_job_id == job.job_id:
+                        self._reserving_strict_job_id = None
                     self._external_flock_until = time.monotonic() + _EXTERNAL_FLOCK_COOLDOWN_SEC
                     self._heartbeat_epoch += 1
                 self._push_status_heartbeat(
