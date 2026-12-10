@@ -10973,12 +10973,14 @@ static inline int extract_allowed_docs_exact(
         use_allowed = true;
         return 0;
     }
-    const int max_words = fs_min(bitset_words, (N + 63) >> 6);
+    const int max_words = static_cast<int>(
+        fs_min<int64_t>(bitset_words, (static_cast<int64_t>(N) + 63) >> 6)
+    );
     int total = 0;
     for (int w = 0; w < max_words; ++w) {
         uint64_t bits = allow_bitset[w];
-        const int base = w << 6;
-        const int rem = N - base;
+        const int64_t base = static_cast<int64_t>(w) << 6;
+        const int64_t rem = static_cast<int64_t>(N) - base;
         if (rem < 64) bits &= ((1ULL << rem) - 1ULL);
         total += static_cast<int>(popcnt64(bits));
     }
@@ -10993,13 +10995,13 @@ static inline int extract_allowed_docs_exact(
     allowed_docs.reserve(static_cast<size_t>(total));
     for (int w = 0; w < max_words; ++w) {
         uint64_t bits = allow_bitset[w];
-        const int base = w << 6;
-        const int rem = N - base;
+        const int64_t base = static_cast<int64_t>(w) << 6;
+        const int64_t rem = static_cast<int64_t>(N) - base;
         if (rem < 64) bits &= ((1ULL << rem) - 1ULL);
         while (bits != 0ULL) {
             const int b = ctz64(bits);
             bits &= (bits - 1ULL);
-            allowed_docs.push_back(base + b);
+            allowed_docs.push_back(static_cast<int32_t>(base + b));
         }
     }
     use_allowed = true;
@@ -11963,85 +11965,92 @@ FS_API void FS_EXPORT(fp16_topk_filtered)(
             if (n_tasks > 1 && (total_panel_rows / static_cast<size_t>(n_tasks)) < 32ULL) {
                 n_tasks = fs_max(1, static_cast<int>(total_panel_rows / 32ULL));
             }
-            int tile_n = fs_min(64, static_cast<int>(total_panel_rows / static_cast<size_t>(n_tasks)));
-            if (tile_n >= 16) tile_n = (tile_n / 16) * 16;
-            if (tile_n < 1) tile_n = 1;
-            const int q_tile = fs_min(Q, 64);
+            const uint64_t amx_heap_elems =
+                static_cast<uint64_t>(n_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(eff_k);
+            if (amx_heap_elems <= (1ULL << 18)) {
+                int tile_n = fs_min(64, static_cast<int>(total_panel_rows / static_cast<size_t>(n_tasks)));
+                if (tile_n >= 16) tile_n = (tile_n / 16) * 16;
+                if (tile_n < 1) tile_n = 1;
+                const int q_tile = fs_min(Q, 64);
 
-            FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * Q * eff_k);
-            FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * Q, 0);
-            parallel_for_chunks(n_tasks, [&](int tid) {
-                const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_tasks);
-                const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_tasks);
-                if (s0 >= s1) return;
-                FsVec<FlatTopK> heaps(static_cast<size_t>(Q));
-                ScoreId* base_h = flat_heaps.data() + static_cast<size_t>(tid) * Q * eff_k;
-                for (int qi = 0; qi < Q; ++qi) heaps[qi].init(base_h + static_cast<size_t>(qi) * eff_k, eff_k);
-                FsVec<float> panel(static_cast<size_t>(tile_n) * static_cast<size_t>(D));
-                FsVec<float> sc_buf(static_cast<size_t>(q_tile) * static_cast<size_t>(tile_n));
-                for (int b0 = s0; b0 < s1; b0 += tile_n) {
-                    const int bn = fs_min(tile_n, s1 - b0);
-                    if (allowed_ptr != nullptr) {
-                        for (int i = 0; i < bn; ++i) {
-                            const int id = allowed_ptr[b0 + i];
-                            fs_cvt_fp16_row_to_f32_neon(
-                                d_f16_u16 + static_cast<size_t>(id) * D,
-                                panel.data() + static_cast<size_t>(i) * D,
-                                D
-                            );
+                FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k));
+                FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q), 0);
+                parallel_for_chunks(n_tasks, [&](int tid) {
+                    const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_tasks);
+                    const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_tasks);
+                    if (s0 >= s1) return;
+                    FsVec<FlatTopK> heaps(static_cast<size_t>(Q));
+                    ScoreId* base_h = flat_heaps.data() + static_cast<size_t>(tid) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k);
+                    for (int qi = 0; qi < Q; ++qi) heaps[qi].init(base_h + static_cast<size_t>(qi) * static_cast<size_t>(eff_k), eff_k);
+                    FsVec<float> panel(static_cast<size_t>(tile_n) * static_cast<size_t>(D));
+                    FsVec<float> sc_buf(static_cast<size_t>(q_tile) * static_cast<size_t>(tile_n));
+                    for (int b0 = s0; b0 < s1; b0 += tile_n) {
+                        const int bn = fs_min(tile_n, s1 - b0);
+                        if (allowed_ptr != nullptr) {
+                            for (int i = 0; i < bn; ++i) {
+                                const int id = allowed_ptr[b0 + i];
+                                fs_cvt_fp16_row_to_f32_neon(
+                                    d_f16_u16 + static_cast<size_t>(id) * D,
+                                    panel.data() + static_cast<size_t>(i) * D,
+                                    D
+                                );
+                            }
+                        } else {
+                            for (int i = 0; i < bn; ++i) {
+                                fs_cvt_fp16_row_to_f32_neon(
+                                    d_f16_u16 + static_cast<size_t>(b0 + i) * D,
+                                    panel.data() + static_cast<size_t>(i) * D,
+                                    D
+                                );
+                            }
                         }
-                    } else {
-                        for (int i = 0; i < bn; ++i) {
-                            fs_cvt_fp16_row_to_f32_neon(
-                                d_f16_u16 + static_cast<size_t>(b0 + i) * D,
-                                panel.data() + static_cast<size_t>(i) * D,
-                                D
+                        for (int q0 = 0; q0 < Q; q0 += q_tile) {
+                            const int qn = fs_min(q_tile, Q - q0);
+                            sgemm(
+                                101, 111, 112, qn, bn, D, 1.0f,
+                                q_f32 + static_cast<size_t>(q0) * D, D,
+                                panel.data(), D,
+                                0.0f, sc_buf.data(), bn
                             );
-                        }
-                    }
-                    for (int q0 = 0; q0 < Q; q0 += q_tile) {
-                        const int qn = fs_min(q_tile, Q - q0);
-                        sgemm(
-                            101, 111, 112, qn, bn, D, 1.0f,
-                            q_f32 + static_cast<size_t>(q0) * D, D,
-                            panel.data(), D,
-                            0.0f, sc_buf.data(), bn
-                        );
-                        for (int lq = 0; lq < qn; ++lq) {
-                            const float* row = sc_buf.data() + static_cast<size_t>(lq) * bn;
-                            FlatTopK& h = heaps[q0 + lq];
-                            if (allowed_ptr != nullptr) {
-                                for (int i = 0; i < bn; ++i) push_topk_fast(h, row[i], allowed_ptr[b0 + i]);
-                            } else {
-                                for (int i = 0; i < bn; ++i) push_topk_fast(h, row[i], b0 + i);
+                            for (int lq = 0; lq < qn; ++lq) {
+                                const float* row = sc_buf.data() + static_cast<size_t>(lq) * bn;
+                                FlatTopK& h = heaps[q0 + lq];
+                                if (allowed_ptr != nullptr) {
+                                    for (int i = 0; i < bn; ++i) push_topk_fast(h, row[i], allowed_ptr[b0 + i]);
+                                } else {
+                                    for (int i = 0; i < bn; ++i) push_topk_fast(h, row[i], b0 + i);
+                                }
                             }
                         }
                     }
-                }
-                for (int qi = 0; qi < Q; ++qi) heap_sizes[static_cast<size_t>(tid) * Q + qi] = heaps[qi].size;
-            });
+                    const size_t t_off = static_cast<size_t>(tid) * static_cast<size_t>(Q);
+                    for (int qi = 0; qi < Q; ++qi) heap_sizes[t_off + static_cast<size_t>(qi)] = heaps[qi].size;
+                });
 
-            FsVec<ScoreId> merged;
-            merged.reserve(static_cast<size_t>(n_tasks) * eff_k);
-            for (int qi = 0; qi < Q; ++qi) {
-                merged.clear();
-                for (int tid = 0; tid < n_tasks; ++tid) {
-                    const int sz = heap_sizes[static_cast<size_t>(tid) * Q + qi];
-                    const ScoreId* src = flat_heaps.data() + static_cast<size_t>(tid * Q + qi) * eff_k;
-                    merged.append(src, static_cast<size_t>(sz));
+                FsVec<ScoreId> merged;
+                merged.reserve(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
+                for (int qi = 0; qi < Q; ++qi) {
+                    merged.clear();
+                    for (int tid = 0; tid < n_tasks; ++tid) {
+                        const size_t slot = static_cast<size_t>(tid) * static_cast<size_t>(Q) + static_cast<size_t>(qi);
+                        const int sz = heap_sizes[slot];
+                        const ScoreId* src = flat_heaps.data() + slot * static_cast<size_t>(eff_k);
+                        merged.append(src, static_cast<size_t>(sz));
+                    }
+                    topk_finalize_buf(
+                        merged.data(), static_cast<int>(merged.size()), eff_k, top_k,
+                        out_indices + static_cast<size_t>(qi) * top_k,
+                        out_scores + static_cast<size_t>(qi) * top_k
+                    );
                 }
-                topk_finalize_buf(
-                    merged.data(), static_cast<int>(merged.size()), eff_k, top_k,
-                    out_indices + static_cast<size_t>(qi) * top_k,
-                    out_scores + static_cast<size_t>(qi) * top_k
-                );
+                return;
             }
-            return;
         }
     }
 #endif
 
-    int slab = fs_max(8, fs_min(64, (128 * 1024) / fs_max(1, D * 2)));
+    const int64_t row_bytes_f16 = fs_max<int64_t>(1, static_cast<int64_t>(D) * 2);
+    int slab = static_cast<int>(fs_max<int64_t>(8, fs_min<int64_t>(64, (128LL * 1024LL) / row_bytes_f16)));
     slab = (slab / 4) * 4;
     if (slab < 4) slab = 4;
 
@@ -12172,42 +12181,44 @@ FS_API void FS_EXPORT(fp16_topk_filtered)(
     const int n_doc_tasks = fs_min(workers, fs_max(1, scan_n / 256));
     const bool prefer_q_par =
         (n_doc_tasks <= 1 && Q >= 4) ||
-        (Q >= workers * 2 && static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k) > (1ULL << 18));
+        (Q >= workers * 2 && static_cast<uint64_t>(n_doc_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(eff_k) > (1ULL << 18));
     if (prefer_q_par) {
-        const int n_tasks = fs_min(workers, (Q + 3) / 4);
+        const int64_t q_blocks = (static_cast<int64_t>(Q) + 3) / 4;
+        const int n_tasks = static_cast<int>(fs_min<int64_t>(workers, q_blocks));
         parallel_for_chunks(n_tasks, [&](int tid) {
-            const int q_blocks = (Q + 3) / 4;
-            const int b0 = (tid * q_blocks) / n_tasks;
-            const int b1 = ((tid + 1) * q_blocks) / n_tasks;
-            const int q0 = b0 * 4;
-            const int q1 = fs_min(Q, b1 * 4);
+            const int64_t b0 = (static_cast<int64_t>(tid) * q_blocks) / n_tasks;
+            const int64_t b1 = (static_cast<int64_t>(tid + 1) * q_blocks) / n_tasks;
+            const int q0 = static_cast<int>(b0 * 4);
+            const int q1 = static_cast<int>(fs_min<int64_t>(Q, b1 * 4));
             if (q0 < q1) run_range(q0, q1, 0, scan_n, nullptr, nullptr, 0, 1);
         });
         return;
     }
 
-    FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_doc_tasks) * Q * eff_k);
-    FsVec<int> heap_sizes(static_cast<size_t>(n_doc_tasks) * Q, 0);
+    FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k));
+    FsVec<int> heap_sizes(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q), 0);
     parallel_for_chunks(n_doc_tasks, [&](int tid) {
         const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_doc_tasks);
         const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_doc_tasks);
         if (s0 < s1) {
+            const size_t t_off = static_cast<size_t>(tid) * static_cast<size_t>(Q);
             run_range(
                 0, Q, s0, s1,
-                flat_heaps.data() + static_cast<size_t>(tid) * Q * eff_k,
-                heap_sizes.data() + static_cast<size_t>(tid) * Q,
+                flat_heaps.data() + t_off * static_cast<size_t>(eff_k),
+                heap_sizes.data() + t_off,
                 0, 0
             );
         }
     });
 
     FsVec<ScoreId> merged;
-    merged.reserve(static_cast<size_t>(n_doc_tasks) * eff_k);
+    merged.reserve(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(eff_k));
     for (int qi = 0; qi < Q; ++qi) {
         merged.clear();
         for (int tid = 0; tid < n_doc_tasks; ++tid) {
-            const int sz = heap_sizes[static_cast<size_t>(tid * Q + qi)];
-            const ScoreId* src = flat_heaps.data() + static_cast<size_t>(tid * Q + qi) * eff_k;
+            const size_t slot = static_cast<size_t>(tid) * static_cast<size_t>(Q) + static_cast<size_t>(qi);
+            const int sz = heap_sizes[slot];
+            const ScoreId* src = flat_heaps.data() + slot * static_cast<size_t>(eff_k);
             merged.append(src, static_cast<size_t>(sz));
         }
         topk_finalize_buf(
@@ -12289,16 +12300,21 @@ FS_API void FS_EXPORT(fp32_topk_filtered)(
                 }
             }
             if (ok_amx) {
+                const uint64_t amx_heap_elems =
+                    static_cast<uint64_t>(n_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(eff_k);
+                ok_amx = (amx_heap_elems <= (1ULL << 18));
+            }
+            if (ok_amx) {
                 const int q_tile = fs_min(Q, 64);
-                FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * Q * eff_k);
-                FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * Q, 0);
+                FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k));
+                FsVec<int> heap_sizes(static_cast<size_t>(n_tasks) * static_cast<size_t>(Q), 0);
                 parallel_for_chunks(n_tasks, [&](int tid) {
                     const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_tasks);
                     const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_tasks);
                     if (s0 >= s1) return;
                     FsVec<FlatTopK> heaps(static_cast<size_t>(Q));
-                    ScoreId* base_h = flat_heaps.data() + static_cast<size_t>(tid) * Q * eff_k;
-                    for (int qi = 0; qi < Q; ++qi) heaps[qi].init(base_h + static_cast<size_t>(qi) * eff_k, eff_k);
+                    ScoreId* base_h = flat_heaps.data() + static_cast<size_t>(tid) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k);
+                    for (int qi = 0; qi < Q; ++qi) heaps[qi].init(base_h + static_cast<size_t>(qi) * static_cast<size_t>(eff_k), eff_k);
                     FsVec<float> panel;
                     if (allowed_ptr != nullptr) panel.resize(static_cast<size_t>(tile_n) * static_cast<size_t>(D));
                     FsVec<float> sc_buf(static_cast<size_t>(q_tile) * static_cast<size_t>(tile_n));
@@ -12337,16 +12353,18 @@ FS_API void FS_EXPORT(fp32_topk_filtered)(
                             }
                         }
                     }
-                    for (int qi = 0; qi < Q; ++qi) heap_sizes[static_cast<size_t>(tid) * Q + qi] = heaps[qi].size;
+                    const size_t t_off = static_cast<size_t>(tid) * static_cast<size_t>(Q);
+                    for (int qi = 0; qi < Q; ++qi) heap_sizes[t_off + static_cast<size_t>(qi)] = heaps[qi].size;
                 });
 
                 FsVec<ScoreId> merged;
-                merged.reserve(static_cast<size_t>(n_tasks) * eff_k);
+                merged.reserve(static_cast<size_t>(n_tasks) * static_cast<size_t>(eff_k));
                 for (int qi = 0; qi < Q; ++qi) {
                     merged.clear();
                     for (int tid = 0; tid < n_tasks; ++tid) {
-                        const int sz = heap_sizes[static_cast<size_t>(tid) * Q + qi];
-                        const ScoreId* src = flat_heaps.data() + static_cast<size_t>(tid * Q + qi) * eff_k;
+                        const size_t slot = static_cast<size_t>(tid) * static_cast<size_t>(Q) + static_cast<size_t>(qi);
+                        const int sz = heap_sizes[slot];
+                        const ScoreId* src = flat_heaps.data() + slot * static_cast<size_t>(eff_k);
                         merged.append(src, static_cast<size_t>(sz));
                     }
                     topk_finalize_buf(
@@ -12361,7 +12379,8 @@ FS_API void FS_EXPORT(fp32_topk_filtered)(
     }
 #endif
 
-    int slab = fs_max(8, fs_min(64, (128 * 1024) / fs_max(1, D * 4)));
+    const int64_t row_bytes_f32 = fs_max<int64_t>(1, static_cast<int64_t>(D) * 4);
+    int slab = static_cast<int>(fs_max<int64_t>(8, fs_min<int64_t>(64, (128LL * 1024LL) / row_bytes_f32)));
     slab = (slab / 4) * 4;
     if (slab < 4) slab = 4;
 
@@ -12492,42 +12511,44 @@ FS_API void FS_EXPORT(fp32_topk_filtered)(
     const int n_doc_tasks = fs_min(workers, fs_max(1, scan_n / 256));
     const bool prefer_q_par =
         (n_doc_tasks <= 1 && Q >= 4) ||
-        (Q >= workers * 2 && static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k) > (1ULL << 18));
+        (Q >= workers * 2 && static_cast<uint64_t>(n_doc_tasks) * static_cast<uint64_t>(Q) * static_cast<uint64_t>(eff_k) > (1ULL << 18));
     if (prefer_q_par) {
-        const int n_tasks = fs_min(workers, (Q + 3) / 4);
+        const int64_t q_blocks = (static_cast<int64_t>(Q) + 3) / 4;
+        const int n_tasks = static_cast<int>(fs_min<int64_t>(workers, q_blocks));
         parallel_for_chunks(n_tasks, [&](int tid) {
-            const int q_blocks = (Q + 3) / 4;
-            const int b0 = (tid * q_blocks) / n_tasks;
-            const int b1 = ((tid + 1) * q_blocks) / n_tasks;
-            const int q0 = b0 * 4;
-            const int q1 = fs_min(Q, b1 * 4);
+            const int64_t b0 = (static_cast<int64_t>(tid) * q_blocks) / n_tasks;
+            const int64_t b1 = (static_cast<int64_t>(tid + 1) * q_blocks) / n_tasks;
+            const int q0 = static_cast<int>(b0 * 4);
+            const int q1 = static_cast<int>(fs_min<int64_t>(Q, b1 * 4));
             if (q0 < q1) run_range(q0, q1, 0, scan_n, nullptr, nullptr, 0, 1);
         });
         return;
     }
 
-    FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_doc_tasks) * Q * eff_k);
-    FsVec<int> heap_sizes(static_cast<size_t>(n_doc_tasks) * Q, 0);
+    FsVec<ScoreId> flat_heaps(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q) * static_cast<size_t>(eff_k));
+    FsVec<int> heap_sizes(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(Q), 0);
     parallel_for_chunks(n_doc_tasks, [&](int tid) {
         const int s0 = static_cast<int>((static_cast<int64_t>(tid) * scan_n) / n_doc_tasks);
         const int s1 = static_cast<int>((static_cast<int64_t>(tid + 1) * scan_n) / n_doc_tasks);
         if (s0 < s1) {
+            const size_t t_off = static_cast<size_t>(tid) * static_cast<size_t>(Q);
             run_range(
                 0, Q, s0, s1,
-                flat_heaps.data() + static_cast<size_t>(tid) * Q * eff_k,
-                heap_sizes.data() + static_cast<size_t>(tid) * Q,
+                flat_heaps.data() + t_off * static_cast<size_t>(eff_k),
+                heap_sizes.data() + t_off,
                 0, 0
             );
         }
     });
 
     FsVec<ScoreId> merged;
-    merged.reserve(static_cast<size_t>(n_doc_tasks) * eff_k);
+    merged.reserve(static_cast<size_t>(n_doc_tasks) * static_cast<size_t>(eff_k));
     for (int qi = 0; qi < Q; ++qi) {
         merged.clear();
         for (int tid = 0; tid < n_doc_tasks; ++tid) {
-            const int sz = heap_sizes[static_cast<size_t>(tid * Q + qi)];
-            const ScoreId* src = flat_heaps.data() + static_cast<size_t>(tid * Q + qi) * eff_k;
+            const size_t slot = static_cast<size_t>(tid) * static_cast<size_t>(Q) + static_cast<size_t>(qi);
+            const int sz = heap_sizes[slot];
+            const ScoreId* src = flat_heaps.data() + slot * static_cast<size_t>(eff_k);
             merged.append(src, static_cast<size_t>(sz));
         }
         topk_finalize_buf(
@@ -20215,20 +20236,28 @@ def search_fp16_topk(
 
     if k <= 0:
         raise ValueError(f"k must be positive, got {k}")
-    qf = np.ascontiguousarray(q_f32, dtype=np.float32)
-    was_1d = qf.ndim == 1
+    q_raw = np.asarray(q_f32)
+    was_1d = q_raw.ndim == 1
     if was_1d:
-        qf = qf[None, :]
-    if qf.ndim != 2:
-        raise ValueError(f"q_f32 must be 1D or 2D, got shape {qf.shape}")
-    if isinstance(d_f16, np.ndarray) and d_f16.dtype == np.float16 and d_f16.flags.c_contiguous:
-        df = d_f16
+        q_raw = q_raw[None, :]
+    if q_raw.ndim != 2:
+        raise ValueError(f"q_f32 must be 1D or 2D, got shape {q_raw.shape}")
+    q_n, dim = int(q_raw.shape[0]), int(q_raw.shape[1])
+
+    d_raw = d_f16 if isinstance(d_f16, np.ndarray) else np.asarray(d_f16)
+    if d_raw.ndim != 2 or int(d_raw.shape[1]) != dim:
+        raise ValueError(f"d_f16 must have shape [N, {dim}], got {d_raw.shape}")
+    n_docs = int(d_raw.shape[0])
+
+    if q_raw.dtype == np.float32 and q_raw.flags.c_contiguous and q_raw.flags.aligned:
+        qf = q_raw
     else:
-        df = np.ascontiguousarray(d_f16, dtype=np.float16)
-    q_n, dim = int(qf.shape[0]), int(qf.shape[1])
-    if df.ndim != 2 or int(df.shape[1]) != dim:
-        raise ValueError(f"d_f16 must have shape [N, {dim}], got {df.shape}")
-    n_docs = int(df.shape[0])
+        qf = np.array(q_raw, dtype=np.float32, order="C", copy=True)
+
+    if d_raw.dtype == np.float16 and d_raw.flags.c_contiguous and d_raw.flags.aligned:
+        df = d_raw
+    else:
+        df = np.array(d_raw, dtype=np.float16, order="C", copy=True)
 
     bs_arr, bs_ptr, bs_words = _prepare_allow_bitset(allow_bitset, n_docs)
     if q_n == 0 or n_docs == 0 or (allow_bitset is not None and bs_words == 0):
@@ -20288,20 +20317,28 @@ def search_fp32_topk(
 
     if k <= 0:
         raise ValueError(f"k must be positive, got {k}")
-    qf = np.ascontiguousarray(q_f32, dtype=np.float32)
-    was_1d = qf.ndim == 1
+    q_raw = np.asarray(q_f32)
+    was_1d = q_raw.ndim == 1
     if was_1d:
-        qf = qf[None, :]
-    if qf.ndim != 2:
-        raise ValueError(f"q_f32 must be 1D or 2D, got shape {qf.shape}")
-    if isinstance(d_f32, np.ndarray) and d_f32.dtype == np.float32 and d_f32.flags.c_contiguous:
-        df = d_f32
+        q_raw = q_raw[None, :]
+    if q_raw.ndim != 2:
+        raise ValueError(f"q_f32 must be 1D or 2D, got shape {q_raw.shape}")
+    q_n, dim = int(q_raw.shape[0]), int(q_raw.shape[1])
+
+    d_raw = d_f32 if isinstance(d_f32, np.ndarray) else np.asarray(d_f32)
+    if d_raw.ndim != 2 or int(d_raw.shape[1]) != dim:
+        raise ValueError(f"d_f32 must have shape [N, {dim}], got {d_raw.shape}")
+    n_docs = int(d_raw.shape[0])
+
+    if q_raw.dtype == np.float32 and q_raw.flags.c_contiguous and q_raw.flags.aligned:
+        qf = q_raw
     else:
-        df = np.ascontiguousarray(d_f32, dtype=np.float32)
-    q_n, dim = int(qf.shape[0]), int(qf.shape[1])
-    if df.ndim != 2 or int(df.shape[1]) != dim:
-        raise ValueError(f"d_f32 must have shape [N, {dim}], got {df.shape}")
-    n_docs = int(df.shape[0])
+        qf = np.array(q_raw, dtype=np.float32, order="C", copy=True)
+
+    if d_raw.dtype == np.float32 and d_raw.flags.c_contiguous and d_raw.flags.aligned:
+        df = d_raw
+    else:
+        df = np.array(d_raw, dtype=np.float32, order="C", copy=True)
 
     bs_arr, bs_ptr, bs_words = _prepare_allow_bitset(allow_bitset, n_docs)
     if q_n == 0 or n_docs == 0 or (allow_bitset is not None and bs_words == 0):

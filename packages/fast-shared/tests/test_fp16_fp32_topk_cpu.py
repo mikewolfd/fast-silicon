@@ -144,10 +144,21 @@ def test_fp16_and_fp32_topk_crossover_q_and_thread_counts_cpu(backend: str, q_n:
 # ---------------------------------------------------------------------------
 
 
+_SEL_SEED_INDEX: dict[str, int] = {
+    "none": 0,
+    "0%": 1,
+    "sparse_k_gt_n": 2,
+    "10%": 3,
+    "50%": 4,
+    "80%": 5,
+    "100%": 6,
+}
+
+
 @pytest.mark.parametrize("backend", _available_native_backends())
 @pytest.mark.parametrize("sel", ["none", "0%", "sparse_k_gt_n", "10%", "50%", "80%", "100%"])
 def test_fp16_and_fp32_allow_bitset_selectivities_cpu(backend: str, sel: str) -> None:
-    rng = np.random.default_rng(3300 + hash(sel) % 1000)
+    rng = np.random.default_rng(3300 + _SEL_SEED_INDEX[sel])
     n_docs, dim, k = 1029, 256, 15
     docs_f32 = _make_normed(rng, n_docs, dim)
     docs_f16 = np.ascontiguousarray(docs_f32, dtype=np.float16)
@@ -392,3 +403,160 @@ def test_fp16_and_fp32_tracemalloc_temp_ram_under_2mib_on_16k_x_1024_cpu() -> No
     # Verify exported in cpu_kernels.__all__
     assert "search_fp16_topk" in ck.__all__
     assert "search_fp32_topk" in ck.__all__
+
+
+# ---------------------------------------------------------------------------
+# 6. Hardening edge cases: dirty trailing/short bitset, unaligned/strided views,
+#    fp16/fp64 queries, and ±inf / < -1e30 extreme scores
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", [*_available_native_backends(), "numpy"])
+def test_fp16_and_fp32_dirty_trailing_and_short_allow_bitset_cpu(backend: str) -> None:
+    use_neon = backend != "numpy"
+    rng = np.random.default_rng(4242)
+    n_docs, dim, k = 135, 64, 10  # N % 64 == 7 -> 57 trailing bits in word 2
+    docs_f32 = _make_normed(rng, n_docs, dim)
+    docs_f16 = np.ascontiguousarray(docs_f32, dtype=np.float16)
+    q = _make_normed(rng, 4, dim)
+
+    rem = n_docs % 64
+    dirty_high_mask = np.uint64((~((1 << rem) - 1)) & 0xFFFFFFFFFFFFFFFF)
+
+    # 1. Dirty trailing bits on empty, partial, and 100%-allowed masks
+    for mask in (
+        np.zeros(n_docs, dtype=np.bool_),
+        (np.arange(n_docs) % 5) == 0,
+        np.ones(n_docs, dtype=np.bool_),
+    ):
+        clean_bs = pack_allow_bitset(mask, n_docs)
+        dirty_bs = clean_bs.copy()
+        dirty_bs[-1] |= dirty_high_mask
+        for fn, d_arr in ((search_fp16_topk, docs_f16), (search_fp32_topk, docs_f32)):
+            ci, cs = fn(q, d_arr, k=k, allow_bitset=clean_bs, use_neon=use_neon, cpu_backend=backend)
+            di, ds = fn(q, d_arr, k=k, allow_bitset=dirty_bs, use_neon=use_neon, cpu_backend=backend)
+            assert np.array_equal(di, ci)
+            assert np.all(di < n_docs)
+            np.testing.assert_allclose(ds, cs, atol=1e-6)
+
+    # 2. Short bitset (only 1 uint64 word covering docs 0..63 on N=135)
+    short_mask = np.zeros(n_docs, dtype=np.bool_)
+    short_mask[:64] = (np.arange(64) % 3) == 0
+    short_bs = pack_allow_bitset(short_mask[:64], 64)
+    assert short_bs.size == 1
+    for fn, d_arr in ((search_fp16_topk, docs_f16), (search_fp32_topk, docs_f32)):
+        ref_i, ref_s = _reference_exact_topk(q, d_arr, k, allow_mask=short_mask)
+        got_i, got_s = fn(q, d_arr, k=k, allow_bitset=short_bs, use_neon=use_neon, cpu_backend=backend)
+        assert np.array_equal(got_i, ref_i)
+        assert np.all(got_i < 64)
+        np.testing.assert_allclose(got_s, ref_s, atol=1e-5)
+
+
+@pytest.mark.parametrize("backend", [*_available_native_backends(), "numpy"])
+def test_fp16_and_fp32_strided_unaligned_views_and_query_dtypes_cpu(backend: str) -> None:
+    use_neon = backend != "numpy"
+    rng = np.random.default_rng(5151)
+    n_docs, dim, k = 128, 72, 8
+    docs_f32 = _make_normed(rng, n_docs, dim)
+    docs_f16 = np.ascontiguousarray(docs_f32, dtype=np.float16)
+    q_f32 = _make_normed(rng, 5, dim)
+
+    # Non-contiguous views (strided slice & Fortran order) + byte-unaligned buffer views
+    f16_strided = np.repeat(docs_f16, 2, axis=0)[::2]
+    f32_fortran = np.asfortranarray(docs_f32)
+    assert not f16_strided.flags.c_contiguous
+    assert not f32_fortran.flags.c_contiguous
+
+    raw_d16 = bytearray(1 + docs_f16.nbytes)
+    raw_d16[1:] = docs_f16.tobytes()
+    d16_unaligned = np.frombuffer(raw_d16, dtype=np.float16, offset=1).reshape(n_docs, dim)
+    assert not d16_unaligned.flags.aligned
+
+    raw_d32 = bytearray(1 + docs_f32.nbytes)
+    raw_d32[1:] = docs_f32.tobytes()
+    d32_unaligned = np.frombuffer(raw_d32, dtype=np.float32, offset=1).reshape(n_docs, dim)
+    assert not d32_unaligned.flags.aligned
+
+    raw_q32 = bytearray(1 + q_f32.nbytes)
+    raw_q32[1:] = q_f32.tobytes()
+    q32_unaligned = np.frombuffer(raw_q32, dtype=np.float32, offset=1).reshape(q_f32.shape)
+    assert not q32_unaligned.flags.aligned
+
+    ref16_i, ref16_s = _reference_exact_topk(q_f32, docs_f16, k)
+    ref32_i, ref32_s = _reference_exact_topk(q_f32, docs_f32, k)
+
+    for q_in, d_in in (
+        (q_f32, f16_strided),
+        (q32_unaligned, d16_unaligned),
+        (q_f32.astype(np.float64), docs_f16),
+    ):
+        gi, gs = search_fp16_topk(q_in, d_in, k=k, use_neon=use_neon, cpu_backend=backend)
+        assert np.array_equal(gi, ref16_i)
+        assert float(np.max(np.abs(gs - ref16_s))) <= 1e-5
+
+    # float16 query parity against float16-cast reference
+    q_f16 = q_f32.astype(np.float16)
+    ref16_q16_i, ref16_q16_s = _reference_exact_topk(q_f16.astype(np.float32), docs_f16, k)
+    gi_q16, gs_q16 = search_fp16_topk(q_f16, docs_f16, k=k, use_neon=use_neon, cpu_backend=backend)
+    assert np.array_equal(gi_q16, ref16_q16_i)
+    assert float(np.max(np.abs(gs_q16 - ref16_q16_s))) <= 1e-5
+
+    for q_in, d_in in (
+        (q_f32, f32_fortran),
+        (q32_unaligned, d32_unaligned),
+        (q_f32.astype(np.float64), docs_f32),
+    ):
+        gi, gs = search_fp32_topk(q_in, d_in, k=k, use_neon=use_neon, cpu_backend=backend)
+        assert np.array_equal(gi, ref32_i)
+        assert float(np.max(np.abs(gs - ref32_s))) <= 1e-5
+
+    ref32_q16_i, ref32_q16_s = _reference_exact_topk(q_f16.astype(np.float32), docs_f32, k)
+    gi32_q16, gs32_q16 = search_fp32_topk(q_f16, docs_f32, k=k, use_neon=use_neon, cpu_backend=backend)
+    assert np.array_equal(gi32_q16, ref32_q16_i)
+    assert float(np.max(np.abs(gs32_q16 - ref32_q16_s))) <= 1e-5
+
+
+@pytest.mark.parametrize("backend", [*_available_native_backends(), "numpy"])
+@pytest.mark.parametrize("q_n", [1, 16])
+def test_fp16_and_fp32_inf_and_below_sentinel_scores_cpu(backend: str, q_n: int) -> None:
+    """Verify +inf, -inf, and finite scores < -1e30 are preserved (never dropped as sentinel)."""
+    use_neon = backend != "numpy"
+    n_docs, dim, k = 96, 32, 6
+    # Use all-ones queries and uniform rows (no 0 * inf = NaN!)
+    q = np.ones((q_n, dim), dtype=np.float32)
+
+    # Case A: +inf ties (docs 11, 77), normal finite (docs 3, 50), -inf ties (docs 2, 90), rest < -1e30
+    d32 = np.full((n_docs, dim), np.float32(-1e33), dtype=np.float32)  # dot = -3.2e34 < -1e30!
+    d32[[11, 77], :] = np.float32(np.inf)
+    d32[3, :] = np.float32(2.0)
+    d32[50, :] = np.float32(-1.0)
+    d32[[2, 90], :] = np.float32(-np.inf)
+
+    # Top-6: +inf (11, 77), 64.0 (3), -32.0 (50), then smallest-ID -3.2e34 ties (0, 1) — NOT dropped!
+    i32, s32 = search_fp32_topk(q, d32, k=k, use_neon=use_neon, cpu_backend=backend)
+    for qi in range(q_n):
+        assert i32[qi].tolist() == [11, 77, 3, 50, 0, 1]
+        assert np.isposinf(s32[qi, 0]) and np.isposinf(s32[qi, 1])
+        assert s32[qi, 4] < -1e30 and np.isfinite(s32[qi, 4])
+
+    # Case B: Only -inf and < -1e30 docs (verify -inf is validly returned and tie-broken by smallest ID)
+    d32_neg = np.full((n_docs, dim), np.float32(-np.inf), dtype=np.float32)
+    d32_neg[40, :] = np.float32(-1e34)  # dot = -3.2e35 < -1e30, still > -inf!
+    i32_n, s32_n = search_fp32_topk(q, d32_neg, k=4, use_neon=use_neon, cpu_backend=backend)
+    for qi in range(q_n):
+        assert i32_n[qi].tolist() == [40, 0, 1, 2]
+        assert np.isfinite(s32_n[qi, 0]) and s32_n[qi, 0] < -1e30
+        assert np.all(np.isneginf(s32_n[qi, 1:]))
+
+    # Case C: FP16 +inf, -inf, and < -1e30 (via large query magnitude * -1.0 fp16)
+    q_big = np.full((q_n, dim), np.float32(1e32), dtype=np.float32)
+    d16 = np.full((n_docs, dim), np.float16(-1.0), dtype=np.float16)  # dot = -3.2e33 < -1e30!
+    d16[[9, 70], :] = np.float16(np.inf)
+    d16[[4, 80], :] = np.float16(-np.inf)
+    d16[5, :] = np.float16(0.5)
+    i16, s16 = search_fp16_topk(q_big, d16, k=5, use_neon=use_neon, cpu_backend=backend)
+    for qi in range(q_n):
+        assert i16[qi].tolist() == [9, 70, 5, 0, 1]
+        assert np.isposinf(s16[qi, 0]) and np.isposinf(s16[qi, 1])
+        assert s16[qi, 3] < -1e30 and np.isfinite(s16[qi, 3])
+
