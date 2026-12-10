@@ -704,7 +704,7 @@ def test_prewarmed_ops_dict_cache_gc_func_and_lru_stub_detection() -> None:
 
 
 def test_cli_rejects_partial_update_baseline_and_unknown_filters(tmp_path: Path) -> None:
-    """CLI must exit 2 on partial/unsafe ``--update-baseline`` and unknown/empty filters (P1-2, P1-3, P2-2)."""
+    """CLI must exit 2 on partial/unsafe ``--update-baseline``, invalid loosen flags, and unknown/empty filters."""
     out_base = tmp_path / "should_not_exist.json"
     bad_invocations = [
         ["--update-baseline", str(out_base), "--packages", "fast-shared"],
@@ -713,6 +713,11 @@ def test_cli_rejects_partial_update_baseline_and_unknown_filters(tmp_path: Path)
         ["--update-baseline", str(out_base), "--modules", ","],
         ["--update-baseline", str(out_base), "--skip-ast-check"],
         ["--update-baseline", str(out_base), "--strict"],
+        ["--allow-loosen", "--loosen-reason", "not updating"],
+        ["--update-baseline", str(out_base), "--allow-loosen"],
+        ["--update-baseline", str(out_base), "--allow-loosen", "--loosen-reason", ""],
+        ["--update-baseline", str(out_base), "--allow-loosen", "--loosen-reason", "   "],
+        ["--update-baseline", str(out_base), "--loosen-reason", "missing allow flag"],
         ["--strict", "--packages", ""],
         ["--strict", "--modules", ","],
         ["--strict", "--modules", "fast_shared.does_not_exist"],
@@ -728,6 +733,246 @@ def test_cli_rejects_partial_update_baseline_and_unknown_filters(tmp_path: Path)
         )
         assert proc.returncode == 2, f"Expected exit 2 for {argv}, got {proc.returncode}: {proc.stderr}"
     assert not out_base.exists()
+
+
+def _load_cli_module() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_test_spill_guard_cli", str(CLI_SCRIPT))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_update_baseline_shrink_only_monotonicity_and_allow_loosen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--update-baseline`` is strictly shrink-only on existing archs unless ``--allow-loosen --loosen-reason``."""
+    host_a9 = sg.HostMetalInfo(True, "Apple M4 Pro", "apple9", "26.6", True, False)
+    host_a10 = sg.HostMetalInfo(True, "Apple M5", "apple10", "26.6", True, True)
+
+    existing = {
+        "schema_version": 1,
+        "architectures": {
+            "apple9": {
+                "metadata": {"device_name": "Apple M4 Pro"},
+                "kernels": {
+                    "m::legacy_spill": {"spill_bytes": 64},
+                    "m::legacy_cd": {"spill_bytes": 0, "const_device_violation": True},
+                },
+            }
+        },
+    }
+
+    # 1. Tightening existing spill + resolving const_device + adding new 0 B kernel works WITHOUT allow_loosen
+    tightened = sg.build_baseline_document(
+        [
+            _make_result("m::legacy_spill", spill_bytes=32),
+            _make_result("m::legacy_cd", spill_bytes=0, const_device_violation=False),
+            _make_result("m::brand_new_clean", spill_bytes=0, const_device_violation=False),
+        ],
+        host_info=host_a9,
+        existing_baseline=existing,
+    )
+    assert tightened["architectures"]["apple9"]["kernels"] == {"m::legacy_spill": {"spill_bytes": 32}}
+    assert "last_loosen_reason" not in tightened["architectures"]["apple9"]["metadata"]
+
+    # 2. Brand-new architecture section (apple10 when only apple9 exists) succeeds WITHOUT allow_loosen
+    added_arch = sg.build_baseline_document(
+        [_make_result("m::nax_kernel", spill_bytes=48, const_device_violation=True)],
+        host_info=host_a10,
+        existing_baseline=existing,
+    )
+    assert set(added_arch["architectures"].keys()) == {"apple9", "apple10"}
+    assert added_arch["architectures"]["apple10"]["kernels"] == {
+        "m::nax_kernel": {"spill_bytes": 48, "const_device_violation": True}
+    }
+
+    # 3. Increasing spill_bytes on an existing kernel -> BaselineLoosenError
+    with pytest.raises(sg.BaselineLoosenError) as exc_inc:
+        sg.build_baseline_document(
+            [_make_result("m::legacy_spill", spill_bytes=80)],
+            host_info=host_a9,
+            existing_baseline=existing,
+        )
+    assert any(v["kind"] == "spill_loosen" and v["key"] == "m::legacy_spill" for v in exc_inc.value.violations)
+
+    # 4. const_device_violation regression (False -> True) -> BaselineLoosenError
+    with pytest.raises(sg.BaselineLoosenError) as exc_cd:
+        sg.build_baseline_document(
+            [_make_result("m::was_clean", spill_bytes=0, const_device_violation=True)],
+            host_info=host_a9,
+            existing_baseline=existing,
+        )
+    assert any(
+        v["kind"] == "new_const_device_violation" and v["key"] == "m::was_clean"
+        for v in exc_cd.value.violations
+    )
+
+    # 5. Brand-new spilling kernel onto existing arch -> BaselineLoosenError
+    with pytest.raises(sg.BaselineLoosenError) as exc_new:
+        sg.build_baseline_document(
+            [_make_result("m::brand_new_spill", spill_bytes=16)],
+            host_info=host_a9,
+            existing_baseline=existing,
+        )
+    assert any(
+        v["kind"] == "new_spilling_kernel" and v["key"] == "m::brand_new_spill"
+        for v in exc_new.value.violations
+    )
+
+    # 6. allow_loosen=True with blank reason -> ValueError
+    with pytest.raises(ValueError, match="non-empty loosen_reason"):
+        sg.build_baseline_document(
+            [_make_result("m::legacy_spill", spill_bytes=80)],
+            host_info=host_a9,
+            existing_baseline=existing,
+            allow_loosen=True,
+            loosen_reason="   ",
+        )
+
+    # 7. Compile/parse error NEVER allowed even with allow_loosen=True
+    with pytest.raises(ValueError, match="compile/capture/parse error"):
+        sg.build_baseline_document(
+            [_make_result("m::broken", spill_bytes=None, compile_ok=False, status="compile_error", compile_error="boom")],
+            host_info=host_a9,
+            existing_baseline=existing,
+            allow_loosen=True,
+            loosen_reason="cannot bypass compile error",
+        )
+
+    # 8. CLI end-to-end: refuses to overwrite file on loosening, succeeds only with --allow-loosen --loosen-reason
+    cli = _load_cli_module()
+    base_file = tmp_path / "baseline.json"
+    orig_text = json.dumps(existing, indent=2) + "\n"
+    base_file.write_text(orig_text, encoding="utf-8")
+
+    fake_specs = [
+        sg.KernelAuditSpec(key="m::legacy_spill", package="fast-shared", module="m", label="legacy_spill"),
+        sg.KernelAuditSpec(key="m::brand_new_spill", package="fast-shared", module="m", label="brand_new_spill"),
+    ]
+    loosening_results = [
+        _make_result("m::legacy_spill", spill_bytes=80),
+        _make_result("m::brand_new_spill", spill_bytes=16),
+    ]
+    monkeypatch.setattr(sg, "detect_host_metal_info", lambda: host_a9)
+    monkeypatch.setattr(sg, "check_registry_coverage", lambda *_a, **_kw: [])
+    monkeypatch.setattr(sg, "collect_repo_kernels", lambda *_a, **_kw: fake_specs)
+    monkeypatch.setattr(sg, "audit_kernel_specs", lambda *_a, **_kw: loosening_results)
+
+    rc_refuse = cli.main(["--update-baseline", str(base_file), "--jobs", "1"])
+    captured = capsys.readouterr()
+    assert rc_refuse == 1
+    assert "m::legacy_spill" in captured.err
+    assert "m::brand_new_spill" in captured.err
+    assert base_file.read_text(encoding="utf-8") == orig_text
+
+    # Now with explicit --allow-loosen --loosen-reason -> exit 0, file updated with metadata justification
+    rc_allow = cli.main([
+        "--update-baseline",
+        str(base_file),
+        "--allow-loosen",
+        "--loosen-reason",
+        "Apple9 compiler codegen limit verified impossible to avoid",
+        "--jobs",
+        "1",
+    ])
+    captured2 = capsys.readouterr()
+    assert rc_allow == 0
+    assert "WARNING: Loosening 'apple9' baseline" in captured2.err
+    written = json.loads(base_file.read_text(encoding="utf-8"))
+    meta_a9 = written["architectures"]["apple9"]["metadata"]
+    assert meta_a9["last_loosen_reason"] == "Apple9 compiler codegen limit verified impossible to avoid"
+    assert meta_a9["last_loosened_kernels"] == ["m::brand_new_spill", "m::legacy_spill"]
+
+    # Compile error must still fail closed (exit 1) even if --allow-loosen is passed
+    before_err = base_file.read_text(encoding="utf-8")
+    err_results = [
+        _make_result("m::legacy_spill", spill_bytes=None, compile_ok=False, status="compile_error", compile_error="bad")
+    ]
+    monkeypatch.setattr(sg, "audit_kernel_specs", lambda *_a, **_kw: err_results)
+    rc_err = cli.main([
+        "--update-baseline",
+        str(base_file),
+        "--allow-loosen",
+        "--loosen-reason",
+        "still must fail",
+        "--jobs",
+        "1",
+    ])
+    assert rc_err == 1
+    assert base_file.read_text(encoding="utf-8") == before_err
+
+
+def test_zero_duplicate_keys_across_collect_audit_and_apple10_bge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify zero duplicate keys in ``collect_repo_kernels``, ``evaluate_ratchet``, and Apple10 BGE capture."""
+    specs = sg.collect_repo_kernels(REPO_ROOT)
+    keys = [s.key for s in specs]
+    assert len(keys) == len(set(keys)), f"Duplicate keys found: {[k for k in keys if keys.count(k) > 1]}"
+
+    # Simulate Apple10 host where fast_bge_small.gpu module import ALSO emits bge_varlen_fa32_mpp_32x64
+    fake_import_recs = [
+        {"name": "bge_fast_ln_384_f16", "header": "", "source": "", "input_names": ("X", "W", "B"), "output_names": ("Y",)},
+        {"name": "bge_varlen_fa32_mpp_32x64", "header": "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>", "source": "", "input_names": ("QKV", "tiles"), "output_names": ("Out",)},
+    ]
+    monkeypatch.setattr(sg, "_capture_module_import_kernels", lambda *_a, **_kw: list(fake_import_recs))
+    bge_ctx = sg._CollectorCtx(REPO_ROOT, "fast-bge-small", "fast_bge_small.gpu")
+    sg._collect_fast_bge_small_gpu(bge_ctx)
+    bge_keys = [s.key for s in bge_ctx.specs]
+    assert len(bge_keys) == len(set(bge_keys))
+    assert bge_keys.count("fast_bge_small.gpu::bge_varlen_fa32_mpp_32x64") == 1
+    fa_spec = next(s for s in bge_ctx.specs if s.label == "bge_varlen_fa32_mpp_32x64")
+    assert fa_spec.min_gpu_generation == "apple10"
+    assert fa_spec.buf_overrides.get("QKV") == "const device half*"
+
+    # _CollectorCtx rejects duplicate keys loudly
+    dup_ctx = sg._CollectorCtx(REPO_ROOT, "fast-shared", "synthetic.mod")
+    dup_ctx.add_captured("dup_k", {"name": "dup_k", "source": "", "input_names": (), "output_names": ()})
+    with pytest.raises(ValueError, match="Duplicate kernel audit key"):
+        dup_ctx.add_captured("dup_k", {"name": "dup_k", "source": "", "input_names": (), "output_names": ()})
+
+    # evaluate_ratchet fails closed if duplicate result keys are supplied
+    dup_verdict = sg.evaluate_ratchet(
+        [_make_result("m::k", spill_bytes=0), _make_result("m::k", spill_bytes=0)],
+        mode="strict",
+        gpu_generation="apple9",
+    )
+    assert dup_verdict.passed is False
+    assert any(f["kind"] == "duplicate_key" and f["key"] == "m::k" for f in dup_verdict.failures)
+
+
+@_REQUIRES_METAL
+def test_hist11_compact_split_and_kev_mlx_zero_spill_and_zero_const_device() -> None:
+    """Verify ``hist11_compact_split``, batched ``kv_sketch`` kernels, and ``kev_mlx`` are 0 B spill & const-device clean."""
+    specs = sg.collect_repo_kernels(
+        REPO_ROOT,
+        modules=["fast_shared.kv_sketch", "fast_decision_models.kev_mlx"],
+    )
+    keys = [s.key for s in specs]
+    assert len(keys) == len(set(keys))
+    assert "fast_shared.kv_sketch::hist11_compact_split" in keys
+    assert "fast_shared.kv_sketch::hist11_compact_split_batched_single" in keys
+    assert "fast_shared.kv_sketch::hist11_compact_split_batched_twozone" in keys
+    assert "fast_decision_models.kev_mlx::kev_gated_delta_step_packed_btree" in keys
+
+    results = sg.audit_kernel_specs(specs, max_workers=6)
+    res_keys = [r.key for r in results]
+    assert len(res_keys) == len(set(res_keys))
+
+    by_key = {r.key: r for r in results}
+    for res in results:
+        assert res.status == "ok", f"{res.key} failed: {res.compile_error}"
+        assert res.compile_ok is True
+        assert res.spill_bytes == 0, f"{res.key} spilled {res.spill_bytes} B"
+        assert res.const_device_violation is False, f"{res.key} const_device violation: {res.const_device_error}"
+
+    h11 = by_key["fast_shared.kv_sketch::hist11_compact_split"]
+    assert h11.spill_bytes == 0
+    assert h11.const_device_violation is False
+    assert h11.tg_sram_bytes is not None and h11.tg_sram_bytes <= 10304
 
 
 @_REQUIRES_METAL

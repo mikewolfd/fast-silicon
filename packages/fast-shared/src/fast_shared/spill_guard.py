@@ -1046,8 +1046,8 @@ def build_standalone_msl(
         params.append(f"    {ct} {nm} [[buffer({bidx})]]")
         bidx += 1
 
-    all_bufs = list(input_names) + list(output_names)
-    for nm in all_bufs:
+    # MLX only synthesizes `*_shape`, `*_strides`, and `*_ndim` metadata parameters for inputs (never outputs).
+    for nm in input_names:
         if re.search(rf"\b{re.escape(nm)}_shape\b", source):
             params.append(f"    const constant int* {nm}_shape [[buffer({bidx})]]")
             bidx += 1
@@ -1749,6 +1749,32 @@ def _ensure_repo_src_on_path(repo_root: Path) -> None:
                 sys.path.insert(0, s)
 
 
+class BaselineLoosenError(ValueError):
+    """Raised when ``--update-baseline`` would loosen an existing architecture's spill or const-device ratchet."""
+
+    def __init__(self, violations: Sequence[Mapping[str, Any]], *, gpu_generation: str) -> None:
+        self.violations: list[dict[str, Any]] = [dict(v) for v in violations]
+        self.gpu_generation: str = str(gpu_generation)
+        lines = [
+            f"Refusing to loosen existing '{self.gpu_generation}' baseline for {len(self.violations)} kernel(s) "
+            "(shrink-only ratchet; pass --allow-loosen --loosen-reason '<justification>' only when fixing the root cause is impossible):"
+        ]
+        for v in self.violations:
+            kind = v.get("kind", "loosen")
+            key = v.get("key", "<unknown>")
+            if kind in ("spill_loosen", "new_spilling_kernel"):
+                lines.append(
+                    f"  - [{kind}] {key}: {v['old_spill_bytes']} B -> {v['new_spill_bytes']} B (+{v['delta_bytes']} B)"
+                )
+            elif kind in ("const_device_loosen", "new_const_device_violation"):
+                lines.append(
+                    f"  - [{kind}] {key}: const_device_violation False -> True ({v.get('error', '')})"
+                )
+            else:
+                lines.append(f"  - [{kind}] {key}: {v.get('error', v.get('detail', ''))}")
+        super().__init__("\n".join(lines))
+
+
 class _CollectorCtx:
     """Helper context passed to each registered module collector."""
 
@@ -1757,6 +1783,13 @@ class _CollectorCtx:
         self.package = package
         self.module = module
         self.specs: list[KernelAuditSpec] = []
+        self._seen_keys: set[str] = set()
+
+    def _append_spec(self, spec: KernelAuditSpec) -> None:
+        if spec.key in self._seen_keys:
+            raise ValueError(f"Duplicate kernel audit key emitted by collector: {spec.key}")
+        self._seen_keys.add(spec.key)
+        self.specs.append(spec)
 
     def add_captured(
         self,
@@ -1772,7 +1805,7 @@ class _CollectorCtx:
         check_const_device: bool = True,
     ) -> None:
         key = f"{self.module}::{label}"
-        self.specs.append(
+        self._append_spec(
             KernelAuditSpec(
                 key=key,
                 package=self.package,
@@ -1809,15 +1842,26 @@ class _CollectorCtx:
         check_const_device: bool = True,
         stop_after: int | None = None,
         pick_index: int = -1,
+        expected_name: str | None = None,
     ) -> None:
         saved = _snapshot_and_clear_module_caches(mod)
         try:
             recs = _capture_kernels(fn_call, stop_after=stop_after)
             if not recs:
                 raise RuntimeError("Builder returned without invoking mx.fast.metal_kernel")
+            if expected_name is not None:
+                matched = [r for r in recs if str(r.get("name", "")) == expected_name]
+                if not matched:
+                    got_names = [str(r.get("name", "")) for r in recs]
+                    raise RuntimeError(
+                        f"Expected metal_kernel name {expected_name!r}, captured {got_names!r}"
+                    )
+                chosen = matched[pick_index]
+            else:
+                chosen = recs[pick_index]
             self.add_captured(
                 label,
-                recs[pick_index],
+                chosen,
                 hot_path=hot_path,
                 t_metal=t_metal,
                 template_defs=template_defs,
@@ -1827,7 +1871,7 @@ class _CollectorCtx:
                 check_const_device=check_const_device,
             )
         except Exception as exc:
-            self.specs.append(
+            self._append_spec(
                 KernelAuditSpec(
                     key=f"{self.module}::{label}",
                     package=self.package,
@@ -1884,7 +1928,7 @@ class _CollectorCtx:
                     check_const_device=bool(extra.get("check_const_device", check_const_device)),
                 )
         except Exception as exc:
-            self.specs.append(
+            self._append_spec(
                 KernelAuditSpec(
                     key=f"{self.module}::{prefix}capture",
                     package=self.package,
@@ -2423,8 +2467,18 @@ def _collect_fast_shared_kv_sketch(ctx: _CollectorCtx) -> None:
         "Vb": "const device bfloat16_t*",
         "K_i8": "const device int8_t*",
         "V_i8": "const device int8_t*",
+        "K_s": "const device half*",
+        "V_s": "const device half*",
+        "K_pre": "const device bfloat16_t*",
+        "V_pre": "const device bfloat16_t*",
         "Ks_doc": "const device bfloat16_t*",
         "Vs_doc": "const device bfloat16_t*",
+        "V_sys": "const device bfloat16_t*",
+        "V_doc": "const device bfloat16_t*",
+        "V_doc_i8": "const device int8_t*",
+        "V_doc_s": "const device half*",
+        "W_kn": "const device bfloat16_t*",
+        "inv_freq": "const device float*",
         "blocks": "const device int*",
         "slots": "const device int*",
         "ends": "const device int*",
@@ -2435,18 +2489,45 @@ def _collect_fast_shared_kv_sketch(ctx: _CollectorCtx) -> None:
         "o_part": "device float*",
         "m_part": "device float*",
         "l_part": "device float*",
+        "o_out": "device float*",
+        "m_out": "device float*",
+        "l_out": "device float*",
         "out": "device bfloat16_t*",
         "lse": "device float*",
         "codes": "device uint*",
         "codes_in": "const device uint*",
         "keys_u64": "const device ulong*",
+        "keys_u32": "const device uint*",
         "scores": "device float*",
+        "pre_scores": "const device half*",
         "q_prep": "device float*",
         "q_in": "const device float*",
+        "q_planes": "const device ulong*",
+        "q_meta": "const device float*",
+        "q_ab": "const device float*",
+        "kv_ord16": "device ushort*",
         "hist": "device uint*",
         "bnd": "device int*",
         "out_idx": "device int*",
         "complete": "const device int*",
+        "survivors": "const device int*",
+        "slot_ids": "const device uint*",
+        "positions": "const device uint*",
+        "start_idxs": "const device uint*",
+        "pos_offsets": "const device uint*",
+        "valid_lens": "const device uint*",
+        "pre_valid_lens": "const device uint*",
+        "slot_lengths": "const device uint*",
+        "cfg": "const device uint*",
+        "slice_cfg": "const device uint*",
+        "c_pre": "const device float*",
+        "mus": "const device float*",
+        "e0s": "const device float*",
+        "s_heads": "const device float*",
+        "r_base_pad_f16": "const device half*",
+        "r_eff_f16": "const device half*",
+        "out_u64": "device ulong*",
+        "out_u32": "device uint*",
     }
     ctx.capture_one(
         "splitk_reduce_d256_sp8",
@@ -2521,10 +2602,10 @@ def _collect_fast_shared_kv_sketch(ctx: _CollectorCtx) -> None:
             "kv_ord16": "const device ushort*",
             "hist": "const device uint*",
             "cfg": "const device uint*",
-            "survivors": "device int*",
-            "counters": "device uint*",
-            "bnd_idx": "device int*",
-            "bnd_ord": "device ushort*",
+            "split_strict": "device int*",
+            "split_bnd_idx": "device int*",
+            "split_bnd_ord": "device ushort*",
+            "split_cnt": "device uint*",
             "bnd_meta": "device uint*",
         },
     )
@@ -2535,9 +2616,10 @@ def _collect_fast_shared_kv_sketch(ctx: _CollectorCtx) -> None:
         hot_path="SketchKVCache Hist11 boundary finalize",
         t_metal="uint",
         buf_overrides={
-            "survivors_in": "const device int*",
-            "bnd_idx": "const device int*",
-            "bnd_ord": "const device ushort*",
+            "split_strict": "const device int*",
+            "split_bnd_idx": "const device int*",
+            "split_bnd_ord": "const device ushort*",
+            "split_cnt": "const device uint*",
             "bnd_meta": "const device uint*",
             "survivors_out": "device int*",
         },
@@ -2547,6 +2629,161 @@ def _collect_fast_shared_kv_sketch(ctx: _CollectorCtx) -> None:
         ks,
         lambda: ks._build_defl496_notrig_hist11_stage1_kernel(4, 4, 2),
         hot_path="SketchKVCache defl496 Stage-1",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={**ks_ov, "q_planes": "const device uint*"},
+    )
+    # B>1 batched SketchKVCache / SketchKVCacheD512 kernels (fs-qmbh)
+    ctx.capture_one(
+        "encode_keys_defl240_batched",
+        ks,
+        lambda: ks._build_encode_keys_defl240_batched_gpu_kernel(ks.ROPE_QWEN35_D256),
+        hot_path="SketchKVCache B>1 defl240 GPU encoder",
+        t_metal="bfloat16_t",
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "encode_keys_defl128_batched",
+        ks,
+        lambda: ks._build_encode_keys_defl128_batched_gpu_kernel(ks.ROPE_LLAMA31_D128),
+        hot_path="SketchKVCache B>1 defl128 GPU encoder",
+        t_metal="bfloat16_t",
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "encode_keys_defl496_batched",
+        ks,
+        lambda: ks._build_encode_keys_defl496_batched_gpu_kernel(),
+        hot_path="SketchKVCacheD512 B>1 defl496 GPU encoder",
+        t_metal="bfloat16_t",
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "q_prep_defl240_batched",
+        ks,
+        lambda: ks._build_q_prep_defl240_batched_kernel(8, ks.ROPE_QWEN35_D256),
+        hot_path="SketchKVCache B>1 defl240 query prep",
+        t_metal="bfloat16_t",
+        buf_overrides={**ks_ov, "q_planes": "device ulong*", "q_meta": "device float*", "q_ab": "device float*"},
+    )
+    ctx.capture_one(
+        "q_prep_defl128_batched",
+        ks,
+        lambda: ks._build_q_prep_defl128_batched_kernel(4),
+        hot_path="SketchKVCache B>1 defl128 query prep",
+        t_metal="bfloat16_t",
+        buf_overrides={**ks_ov, "q_planes": "device ulong*", "q_meta": "device float*", "q_ab": "device float*"},
+    )
+    ctx.capture_one(
+        "q_prep_defl496_batched",
+        ks,
+        lambda: ks._build_q_prep_defl496_batched_kernel(4, 4, False),
+        hot_path="SketchKVCacheD512 B>1 defl496 query prep",
+        t_metal="bfloat16_t",
+        buf_overrides={**ks_ov, "q_planes": "device uint*", "q_meta": "device float*"},
+    )
+    ctx.capture_one(
+        "defl240_hist11_stage1_batched",
+        ks,
+        lambda: ks._build_defl240_hist11_stage1_batched_kernel(8, ks.ROPE_QWEN35_D256),
+        hot_path="SketchKVCache B>1 defl240 Stage-1",
+        t_metal="bfloat16_t",
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "defl128_hist11_stage1_batched",
+        ks,
+        lambda: ks._build_defl128_hist11_stage1_batched_kernel(4, ks.ROPE_LLAMA31_D128),
+        hot_path="SketchKVCache B>1 defl128 Stage-1",
+        t_metal="bfloat16_t",
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "defl496_notrig_hist11_stage1_batched",
+        ks,
+        lambda: ks._build_defl496_notrig_hist11_stage1_batched_kernel(4, 4, 2),
+        hot_path="SketchKVCacheD512 B>1 defl496 Stage-1",
+        t_metal="bfloat16_t",
+        buf_overrides={**ks_ov, "q_planes": "const device uint*"},
+    )
+    ctx.capture_one(
+        "fp16_prefix_ord16_hist",
+        ks,
+        lambda: ks._build_fp16_prefix_ord16_hist_kernel(8),
+        hot_path="SketchKVCache B>1 shared-prefix hist",
+        t_metal="half",
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "hist11_compact_split_batched_single",
+        ks,
+        lambda: ks._build_hist11_compact_split_batched_kernel(two_zone=False),
+        hot_path="SketchKVCache B>1 Hist11 compact single",
+        t_metal="uint",
+        buf_overrides={
+            "kv_ord16": "const device ushort*",
+            "hist": "const device uint*",
+            "slot_lengths": "const device uint*",
+            "cfg": "const device uint*",
+            "split_strict": "device int*",
+            "split_bnd_idx": "device int*",
+            "split_bnd_ord": "device ushort*",
+            "split_cnt": "device uint*",
+            "bnd_meta": "device uint*",
+        },
+    )
+    ctx.capture_one(
+        "hist11_compact_split_batched_twozone",
+        ks,
+        lambda: ks._build_hist11_compact_split_batched_kernel(two_zone=True),
+        hot_path="SketchKVCache B>1 Hist11 compact two-zone",
+        t_metal="uint",
+        buf_overrides={
+            "ord16_pre": "const device ushort*",
+            "hist_pre": "const device uint*",
+            "ord16_suf": "const device ushort*",
+            "hist_suf": "const device uint*",
+            "slot_lengths": "const device uint*",
+            "cfg": "const device uint*",
+            "split_strict": "device int*",
+            "split_bnd_idx": "device int*",
+            "split_bnd_ord": "device ushort*",
+            "split_cnt": "device uint*",
+            "bnd_meta": "device uint*",
+        },
+    )
+    ctx.capture_one(
+        "sparse_gather_4d_th_batched",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_batched_kernel(256, 8, "th", 4),
+        hot_path="SketchKVCache B>1 sparse gather 4D",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "sparse_gather_4d_quant_ht_batched",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_quant_ht_batched_kernel(256, 8, 4, 0.0625, 4, False),
+        hot_path="SketchKVCache B>1 sparse gather Q4",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides=ks_ov,
+    )
+    ctx.capture_one(
+        "sparse_gather_4d_d512_kvi8_th_batched",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_kvi8_th_batched_kernel(4, 0.044194, 4, 4, False),
+        hot_path="SketchKVCacheD512 B>1 kv_i8 gather",
+        t_metal="bfloat16_t",
+        template_defs={"T": "bfloat16_t"},
+        buf_overrides={**ks_ov, "K": "const device int8_t*", "V": "const device int8_t*"},
+    )
+    ctx.capture_one(
+        "sparse_gather_4d_d512_v_only_batched",
+        ks,
+        lambda: ks._build_sparse_gather_sdpa_4d_d512_v_only_batched_kernel(4, 0.044194, 128, False, 4, 4, False),
+        hot_path="SketchKVCacheD512 B>1 V-only gather",
         t_metal="bfloat16_t",
         template_defs={"T": "bfloat16_t"},
         buf_overrides=ks_ov,
@@ -3787,17 +4024,86 @@ def _collect_fast_gpt_oss_kernels(ctx: _CollectorCtx) -> None:
         per_name_overrides=per_ov,
     )
     # Also register Apple10 NAX kernels from GPT-OSS (skipped cleanly on Apple9)
-    all_nax = _capture_kernels(lambda: gok.build_kernels(include_apple10_nax=True))
+    nax_common_ov = {
+        **go_ov,
+        "Params": "const device uint*",
+        "Inds": "const device uint*",
+        "Scores": "const device float*",
+        "TokIdx": "const device uint*",
+        "SlotIdx": "const device uint*",
+        "RWeights": "const device float*",
+        "TileMeta": "const device uint*",
+        "TileCount": "const device uint*",
+        "X": "const device bfloat*",
+        "Wgu": "const device uint*",
+        "Sgu": "const device uchar*",
+        "Bgu": "const device half*",
+        "Wdn": "const device uint*",
+        "Sdn": "const device uchar*",
+        "Bdn": "const device half*",
+        "MidOut": "const device bfloat*",
+        "YSlots": "device float*",
+    }
+    nax_per_ov: dict[str, dict[str, Any]] = {
+        "hydragen_p1_nax": {
+            "t_metal": "half",
+            "buf_overrides": {
+                "Q": "const device half*",
+                "K_sys": "const device half*",
+                "V_sys": "const device half*",
+                "Params": "const device uint*",
+                "O_sys": "device half*",
+                "LSE_sys": "device float*",
+            },
+        },
+        "moe_build_nax_tiles": {
+            "t_metal": "uint",
+            "buf_overrides": {
+                "Inds": "const device uint*",
+                "Scores": "const device float*",
+                "Params": "const device uint*",
+                "TokIdx": "device uint*",
+                "SlotIdx": "device uint*",
+                "RWeights": "device float*",
+                "TileMeta": "device uint*",
+                "TileCount": "device uint*",
+            },
+        },
+        "moe_gu_swiglu_nax_bm32_bn16": {
+            "t_metal": "bfloat",
+            "buf_overrides": {"MidOut": "device bfloat*"},
+        },
+        "moe_gu_swiglu_nax_bm64_bn32": {
+            "t_metal": "bfloat",
+            "buf_overrides": {"MidOut": "device bfloat*"},
+        },
+        "moe_dn_nax_bm32": {
+            "t_metal": "bfloat",
+            "buf_overrides": {"MidOut": "const device bfloat*", "YSlots": "device float*"},
+        },
+        "moe_dn_nax_bm64": {
+            "t_metal": "bfloat",
+            "buf_overrides": {"MidOut": "const device bfloat*", "YSlots": "device float*"},
+        },
+    }
+    saved_nax = _snapshot_and_clear_module_caches(gok)
+    try:
+        all_nax = _capture_kernels(lambda: gok.build_kernels(include_apple10_nax=True))
+    finally:
+        _restore_and_scrub_module(gok, saved_nax)
     base_names = {s.label for s in ctx.specs}
     for rec in all_nax:
         nm = str(rec["name"])
         if nm not in base_names:
+            extra = nax_per_ov.get(nm, {})
+            eff_ov = dict(nax_common_ov)
+            eff_ov.update(extra.get("buf_overrides", {}))
             ctx.add_captured(
                 nm,
                 rec,
                 hot_path="GPT-OSS Apple10 NAX",
-                t_metal="bfloat",
-                buf_overrides=go_ov,
+                t_metal=str(extra.get("t_metal", "bfloat")),
+                buf_overrides=eff_ov,
                 min_gpu_generation="apple10",
                 requires_metal4=True,
             )
@@ -3826,7 +4132,9 @@ def _collect_fast_bge_small_gpu(ctx: _CollectorCtx) -> None:
     seen_bge: set[str] = set()
     for rec in recs:
         nm = str(rec["name"])
-        if nm in seen_bge:
+        # On Apple10 hosts, module import also instantiates `_FA32_MPP_32x64_KERNEL`;
+        # skip it here because we explicitly capture it below with Apple10 caps & exact overrides.
+        if nm == "bge_varlen_fa32_mpp_32x64" or nm in seen_bge:
             continue
         seen_bge.add(nm)
         is_mpp = "mpp" in nm or "<MetalPerformancePrimitives/" in str(rec.get("header", ""))
@@ -3901,6 +4209,11 @@ def _collect_fast_embeddinggemma_2_gpu(ctx: _CollectorCtx) -> None:
 def _collect_fast_decision_models_kev_mlx(ctx: _CollectorCtx) -> None:
     from fast_decision_models import kev_mlx as km
 
+    # Pre-import `fast_shared.gdn_kernels` OUTSIDE the capture monkeypatch so its
+    # module-level kernels are initialized normally instead of triggering `stop_after=1`
+    # before `_build_qwen35_backbone` reaches `kev_gated_delta_step_packed_btree`.
+    km._get_gdn_kernels_mod()
+
     ctx.capture_one(
         "kev_gated_delta_step_packed_btree",
         km,
@@ -3929,6 +4242,7 @@ def _collect_fast_decision_models_kev_mlx(ctx: _CollectorCtx) -> None:
             "acc_f32": "device float*",
         },
         stop_after=1,
+        expected_name="kev_gated_delta_step_packed_btree",
     )
 
 
@@ -3988,6 +4302,7 @@ def collect_repo_kernels(
     mod_filter = set(modules) if modules else None
 
     specs: list[KernelAuditSpec] = []
+    seen_global: set[str] = set()
     try:
         for mod_name in sorted(MODULE_COLLECTORS.keys()):
             pkg_name, collector = MODULE_COLLECTORS[mod_name]
@@ -4008,6 +4323,10 @@ def collect_repo_kernels(
                         capture_error=f"collector failed: {exc}",
                     )
                 )
+            for sp in ctx.specs:
+                if sp.key in seen_global:
+                    raise ValueError(f"Duplicate kernel audit key across repo collection: {sp.key}")
+                seen_global.add(sp.key)
             specs.extend(ctx.specs)
     finally:
         _scrub_sys_modules_stubs()
@@ -4094,7 +4413,16 @@ def evaluate_ratchet(
     compile_errors = 0
     const_violations = 0
 
+    seen_result_keys: set[str] = set()
     for res in results:
+        if res.key in seen_result_keys:
+            failures.append({
+                "kind": "duplicate_key",
+                "key": res.key,
+                "module": res.module,
+                "detail": f"Duplicate audit result key detected: {res.key}",
+            })
+        seen_result_keys.add(res.key)
         if res.status == "skipped":
             skipped += 1
             continue
@@ -4197,18 +4525,120 @@ def evaluate_ratchet(
     )
 
 
+def check_baseline_update_monotonicity(
+    results: Sequence[KernelAuditResult],
+    *,
+    gpu_generation: str,
+    existing_baseline: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return any violations that would loosen an existing architecture's baseline ratchet.
+
+    When ``existing_baseline`` does not yet contain a section for ``gpu_generation`` (e.g.,
+    creating a brand-new baseline file or recording a brand-new architecture such as
+    ``apple10`` alongside ``apple9``), returns ``[]`` so first-time capture succeeds cleanly.
+    When an architecture section already exists, ANY increase in ``spill_bytes`` (including a
+    brand-new kernel with ``spill_bytes > 0``), ANY ``const_device_violation`` regression
+    (``False -> True`` or brand-new kernel with ``const_device_violation=True``), or ANY
+    compile/capture/parse error is reported as a violation.
+    """
+    violations: list[dict[str, Any]] = []
+    if existing_baseline is None or not isinstance(existing_baseline, Mapping) or not existing_baseline:
+        return violations
+
+    existing_arch_kernels: dict[str, Any] | None = None
+    if "architectures" in existing_baseline:
+        archs = existing_baseline["architectures"]
+        if not isinstance(archs, Mapping):
+            raise ValueError("Existing baseline JSON has malformed non-mapping 'architectures' field.")
+        if gpu_generation not in archs:
+            return violations
+        arch_sec = archs[gpu_generation]
+        if not isinstance(arch_sec, Mapping) or not isinstance(arch_sec.get("kernels"), Mapping):
+            raise ValueError(
+                f"Existing baseline JSON has malformed '{gpu_generation}' architecture section."
+            )
+        existing_arch_kernels = dict(arch_sec["kernels"])
+    else:
+        existing_arch_kernels = _extract_arch_kernels(existing_baseline, gpu_generation)
+        if existing_arch_kernels is None:
+            return violations
+
+    for res in results:
+        if res.status == "skipped":
+            continue
+        if not res.compile_ok or res.status != "ok" or res.spill_bytes is None:
+            violations.append({
+                "kind": res.status,
+                "key": res.key,
+                "module": res.module,
+                "error": res.compile_error or "compilation or Mach-O parse failed",
+            })
+            continue
+        is_existing_entry = res.key in existing_arch_kernels
+        old_spill, old_const = _parse_baseline_entry(existing_arch_kernels.get(res.key))
+        new_spill = int(res.spill_bytes)
+        if new_spill > old_spill:
+            violations.append({
+                "kind": "spill_loosen" if is_existing_entry else "new_spilling_kernel",
+                "key": res.key,
+                "module": res.module,
+                "old_spill_bytes": old_spill,
+                "new_spill_bytes": new_spill,
+                "delta_bytes": new_spill - old_spill,
+            })
+        if res.const_device_violation and not old_const:
+            violations.append({
+                "kind": "const_device_loosen" if is_existing_entry else "new_const_device_violation",
+                "key": res.key,
+                "module": res.module,
+                "old_const_device_violation": False,
+                "new_const_device_violation": True,
+                "error": res.const_device_error or "const device input address-space error",
+            })
+    return violations
+
+
 def build_baseline_document(
     results: Sequence[KernelAuditResult],
     *,
     host_info: HostMetalInfo,
     existing_baseline: Mapping[str, Any] | None = None,
+    allow_loosen: bool = False,
+    loosen_reason: str | None = None,
 ) -> dict[str, Any]:
     """Construct a multi-architecture shrink-only baseline JSON document.
 
     Only non-zero spills and legacy ``const_device_violation`` entries are stored explicitly;
     omitted kernels implicitly carry a strict ``0 B`` / ``const_device_violation=false`` budget.
     Preserves other GPU generations already present in ``existing_baseline``.
+
+    Enforces strict downward monotonicity whenever ``host_info.gpu_generation`` is already
+    present in ``existing_baseline``: raises ``BaselineLoosenError`` unless ``allow_loosen=True``
+    is passed with a non-empty ``loosen_reason``. Always fails closed on compile/parse errors
+    or duplicate keys.
     """
+    seen_keys: set[str] = set()
+    for res in results:
+        if res.key in seen_keys:
+            raise ValueError(f"Duplicate kernel audit key in baseline results: {res.key}")
+        seen_keys.add(res.key)
+        if res.status not in ("ok", "skipped") or (res.status == "ok" and (not res.compile_ok or res.spill_bytes is None)):
+            raise ValueError(
+                f"Cannot build baseline with compile/capture/parse error in {res.key}: {res.compile_error or res.status}"
+            )
+
+    clean_reason = str(loosen_reason).strip() if loosen_reason is not None else ""
+    if allow_loosen and not clean_reason:
+        raise ValueError("allow_loosen=True requires a non-empty loosen_reason justification.")
+
+    loosen_violations = check_baseline_update_monotonicity(
+        results,
+        gpu_generation=host_info.gpu_generation,
+        existing_baseline=existing_baseline,
+    )
+    if loosen_violations and not allow_loosen:
+        raise BaselineLoosenError(loosen_violations, gpu_generation=host_info.gpu_generation)
+
     architectures: dict[str, Any] = {}
     if isinstance(existing_baseline, Mapping) and isinstance(existing_baseline.get("architectures"), Mapping):
         for arch_k, arch_v in existing_baseline["architectures"].items():
@@ -4229,18 +4659,23 @@ def build_baseline_document(
                 entry["const_device_violation"] = True
             kernels_map[res.key] = entry
 
+    arch_metadata: dict[str, Any] = {
+        "device_name": host_info.device_name,
+        "macos_version": host_info.macos_version,
+        "supports_metal4": host_info.supports_metal4,
+        "supports_apple10_nax": host_info.supports_apple10_nax,
+        "total_audited": len(ok_res),
+        "zero_spill_count": zero_spill,
+        "spilling_count": spilling,
+        "skipped_count": skipped,
+        "const_device_violation_count": const_viols,
+    }
+    if loosen_violations and allow_loosen:
+        arch_metadata["last_loosen_reason"] = clean_reason
+        arch_metadata["last_loosened_kernels"] = sorted({str(v["key"]) for v in loosen_violations})
+
     architectures[host_info.gpu_generation] = {
-        "metadata": {
-            "device_name": host_info.device_name,
-            "macos_version": host_info.macos_version,
-            "supports_metal4": host_info.supports_metal4,
-            "supports_apple10_nax": host_info.supports_apple10_nax,
-            "total_audited": len(ok_res),
-            "zero_spill_count": zero_spill,
-            "spilling_count": spilling,
-            "skipped_count": skipped,
-            "const_device_violation_count": const_viols,
-        },
+        "metadata": arch_metadata,
         "kernels": kernels_map,
     }
     ordered_architectures = {
@@ -4343,6 +4778,7 @@ def format_audit_report(
 
 __all__ = [
     "AgxBinaryMetadata",
+    "BaselineLoosenError",
     "HostMetalInfo",
     "KernelAuditResult",
     "KernelAuditSpec",
@@ -4355,6 +4791,7 @@ __all__ = [
     "audit_kernel_specs",
     "build_baseline_document",
     "build_standalone_msl",
+    "check_baseline_update_monotonicity",
     "check_registry_coverage",
     "collect_repo_kernels",
     "compile_and_inspect_msl",
