@@ -1670,7 +1670,7 @@ class FastQwen4RollingEngine:
                 indexer_jensen_beta=getattr(self.engine, "indexer_jensen_beta", None),
                 indexer_seed=getattr(self.engine, "indexer_seed", None),
                 indexer_transient_bf16_prefill=bool(
-                    getattr(self.engine, "indexer_transient_bf16_prefill", False)
+                    getattr(self.engine, "indexer_transient_bf16_prefill", True)
                 )
                 and eff_b_slots == 1,
             )

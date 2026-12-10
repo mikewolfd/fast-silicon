@@ -381,7 +381,11 @@ def _json_brackets_open(data):
     return quoted or depth > 0
 
 
-QSA_INDEXER_AUTO_MIN_CAPACITY: int = 32768
+# Promoted from 32768 -> 8192 (`fs-4v6l`): live M4 Pro transient-BF16 prefill + post-prefill release
+# with per-layer Haar seeds and `jensen_beta=0.0` passed 32/32 (100.0%) exact score parity vs BF16
+# across MQAR & NoLiMa 8K-16K (`0 B` residual pooled keys, 8.00x smaller active indexer RAM,
+# 0.996x @ 16K / 1.038x @ 32K live decode); `< 8192` and `b_slots >= 2` stay exact `bf16`.
+QSA_INDEXER_AUTO_MIN_CAPACITY: int = 8192
 QSA_KV_AUTO_MIN_CAPACITY: int = 16384
 QSA_KV_AUTO_TOTAL_TOKENS: int = 65536
 _VALID_INDEXER_MODES = ("auto", "bf16", "rb2_112_32b", "composed_jensen_32b")
@@ -396,12 +400,14 @@ def resolve_qsa_indexer_mode(
     index_head_dim: int = 128,
     mrope: bool = False,
 ) -> str:
-    """Resolve QSA Lightning Indexer cache mode (`fs-xmi1`).
+    """Resolve QSA Lightning Indexer cache mode (`fs-xmi1`, `fs-4v6l`).
 
-    `'auto'` activates `'rb2_112_32b'` (8x smaller, `>= 1.03x` live 32K decode) when
-    `b_slots == 1`, `capacity >= 32768`, and `index_head_dim == 128`, keeping exact
-    `'bf16'` for `<= 16K` (where live full-prefill NoLiMa 16K parity requires BF16)
-    and `b_slots >= 2`.
+    `'auto'` activates `'rb2_112_32b'` (8x smaller active indexer RAM, `0 B` residual
+    pooled keys via default transient-BF16 prefill + post-prefill release and
+    `jensen_beta=0.0`, verified 32/32 exact score parity vs BF16 across 8K-16K
+    MQAR/NoLiMa, `0.996x` @ 16K / `1.038x` @ 32K live decode) when `b_slots == 1`,
+    `capacity >= 8192` (`QSA_INDEXER_AUTO_MIN_CAPACITY`), and `index_head_dim == 128`.
+    Capacities `< 8192`, `b_slots >= 2`, and non-128 `index_head_dim` stay exact `'bf16'`.
     """
     mode = str(indexer_mode)
     if mode not in _VALID_INDEXER_MODES:
@@ -1444,7 +1450,15 @@ class FastQwen4Engine:
                     if pfx_cap <= self.model.config.max_position_embeddings:
                         try:
                             pfx_kv_mode = self.resolve_kv_mode(pfx_cap, b_slots=1)
-                            pfx_cache = self._make_b1_cache(pfx_cap, mrope=True, kv_mode=pfx_kv_mode)
+                            # Keep the ephemeral prefix-only cache in exact BF16 indexer mode
+                            # (sized to `pfx_len`) so `pooled_keys` stays materialized for
+                            # `snapshot_slot(0)` across mixed `< 8192` / `>= 8192` wave pages.
+                            pfx_cache = self.model.make_cache(
+                                pfx_len,
+                                gdn_state_mode=self.gdn_state_mode,
+                                kv_mode=pfx_kv_mode,
+                                indexer_mode="bf16",
+                            )
                             self._prefill(shared_prefix_ids, pfx_cache)
                             if hasattr(pfx_cache, "snapshot_slot"):
                                 prefix_snap = pfx_cache.snapshot_slot(0)
@@ -1488,6 +1502,11 @@ class FastQwen4Engine:
                     use_shared_pfx = (
                         pfx_can_share
                         and prompt_ids[:pfx_len] == shared_prefix_ids
+                        and self.resolve_indexer_mode(cap, b_slots=1, mrope=True) == "bf16"
+                        and self.resolve_indexer_mode(
+                            max(1, cap - pfx_len), b_slots=1, mrope=True
+                        )
+                        == "bf16"
                     )
                     if use_shared_pfx:
                         cache = self._make_b1_cache(

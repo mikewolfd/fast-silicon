@@ -9,7 +9,11 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from fast_qwen4.engine import FastQwen4Engine, QSA_INDEXER_AUTO_MIN_CAPACITY
+from fast_qwen4.engine import (
+    FastQwen4Engine,
+    QSA_INDEXER_AUTO_MIN_CAPACITY,
+    resolve_qsa_indexer_mode,
+)
 from fast_qwen4.model import Qwen4Config, Qwen4LanguageModel
 from fast_qwen4 import qsa as qsa_mod
 from fast_qwen4.qsa import BatchQSAKVCache, QSAKVCache, Qwen4SparseAttention
@@ -463,6 +467,34 @@ def test_release_prefill_pooled_bf16_safety_guards_cpu(
     assert c_shared.pooled_keys.shape == (1, 32, 128)
     assert c_shared._transient_bf16_prefill is True
 
+    # 1b. Defense-in-depth (`fs-4v6l` R2 P1-1): fail closed if attaching shared prefix onto an unallocated 32B cache.
+    c_32b_unalloc = QSAKVCache(
+        128,
+        n_kv_heads=2,
+        head_dim=32,
+        index_head_dim=128,
+        indexer_mode="rb2_112_32b",
+        transient_bf16_prefill=False,
+    )
+    assert c_32b_unalloc._drop_pooled_bf16 is True
+    assert int(c_32b_unalloc.pooled_keys.shape[1]) == 0
+    with pytest.raises(ValueError, match="without materialized BF16 pooled_keys"):
+        c_32b_unalloc.attach_shared_prefix(pfx_snap)
+    assert c_32b_unalloc._shared_prefix is None
+
+    c_32b_released = QSAKVCache(
+        128,
+        n_kv_heads=2,
+        head_dim=32,
+        index_head_dim=128,
+        indexer_mode="rb2_112_32b",
+        transient_bf16_prefill=True,
+    )
+    assert c_32b_released.release_prefill_pooled_bf16() > 0
+    with pytest.raises(ValueError, match="without materialized BF16 pooled_keys"):
+        c_32b_released.attach_shared_prefix(pfx_snap)
+    assert c_32b_released._shared_prefix is None
+
     # 2. _indexer_32b_slot_pos_ok False (e.g., composed_jensen_32b M-RoPE fallback) -> release returns 0 & retains pooled_keys
     c_mrope = QSAKVCache(
         128,
@@ -600,7 +632,7 @@ def test_engine_prefill_and_prefill_with_streams_release_pooled_bf16_cpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`FastQwen4Engine._prefill` & `_prefill_with_streams` release transient BF16 `pooled_keys` across all QSA layers before decode."""
-    assert QSA_INDEXER_AUTO_MIN_CAPACITY == 32768
+    assert QSA_INDEXER_AUTO_MIN_CAPACITY == 8192
     monkeypatch.setattr(qsa_mod, "_has_32b_metal_backend", lambda: True)
 
     model, tok = _tiny_qwen4_model(num_qsa_layers=2)
@@ -1119,3 +1151,277 @@ def test_turn2_direct_t_gt_1_append_on_released_cache_without_reset_cpu(
     assert cache._indexer_32b.slot_n_blocks == [23]
     assert int(cache.pooled_keys.nbytes) == 0
     assert cache.active_indexer_nbytes() == 23 * 32
+
+
+def test_qsa_indexer_auto_8k_promotion_boundaries_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Promoted `fs-4v6l` 8K threshold: `4096` stays `bf16`; `8192` & `16384` resolve to `rb2_112_32b` for `b_slots=1` and `bf16` for `b_slots>1`."""
+    assert QSA_INDEXER_AUTO_MIN_CAPACITY == 8192
+    monkeypatch.setattr(qsa_mod, "_has_32b_metal_backend", lambda: True)
+
+    # Pure resolver boundaries across 4K / 8K-1 / 8K / 16K and b_slots=1 vs >1
+    assert resolve_qsa_indexer_mode("auto", capacity=4096, b_slots=1) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=4096, b_slots=2) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=8191, b_slots=1) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=1) == "rb2_112_32b"
+    assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=2) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=8192, b_slots=4) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=16384, b_slots=1) == "rb2_112_32b"
+    assert resolve_qsa_indexer_mode("auto", capacity=16384, b_slots=2) == "bf16"
+    assert resolve_qsa_indexer_mode("auto", capacity=16384, b_slots=4) == "bf16"
+
+    model, tok = _tiny_qwen4_model(num_qsa_layers=2)
+    qsa_indices = [i for i, l in enumerate(model.layers) if not l.is_linear]
+
+    with FastQwen4Engine(model=model, tokenizer=tok, load_mtp=False) as eng:
+        assert eng.indexer_mode == "auto"
+        assert eng.indexer_transient_bf16_prefill is True
+        assert eng.indexer_jensen_beta is None
+
+        assert eng.resolve_indexer_mode(4096, b_slots=1) == "bf16"
+        assert eng.resolve_indexer_mode(8192, b_slots=1) == "rb2_112_32b"
+        assert eng.resolve_indexer_mode(8192, b_slots=2) == "bf16"
+        assert eng.resolve_indexer_mode(8192, b_slots=4) == "bf16"
+        assert eng.resolve_indexer_mode(16384, b_slots=1) == "rb2_112_32b"
+        assert eng.resolve_indexer_mode(16384, b_slots=2) == "bf16"
+        assert eng.resolve_indexer_mode(16384, b_slots=4) == "bf16"
+
+        c_4k = eng._make_b1_cache(4096)
+        for li in qsa_indices:
+            lc = c_4k.layers[li]
+            assert lc.indexer_mode == "bf16"
+            assert lc._indexer_32b is None
+
+        for cap in (8192, 16384):
+            c_prom = eng._make_b1_cache(cap)
+            for li in qsa_indices:
+                lc = c_prom.layers[li]
+                assert lc.indexer_mode == "rb2_112_32b"
+                assert lc._transient_bf16_prefill is True
+                assert int(lc.pooled_keys.nbytes) > 0
+                assert lc._indexer_32b is not None
+                assert lc._indexer_32b.jensen_beta == pytest.approx(0.0)
+                assert lc._indexer_32b.seed == 20261206 + li * 1009
+
+
+def test_ocr_images_batch_mixed_8k_wave_prefix_share_and_restore_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression (`fs-4v6l` P1-1): `ocr_images_batch` with `pfx_cap >= 8192` keeps prefix cache BF16 so both `attach_shared_prefix` and mixed `< 8192` / `>= 8192` `restore_slot` waves succeed."""
+    from PIL import Image
+    import fast_shared.qwen35_vision as q35_vis
+    from fast_qwen4 import vision as vision_mod
+    from fast_qwen4.model import Qwen4Cache
+
+    monkeypatch.setattr(qsa_mod, "_has_32b_metal_backend", lambda: True)
+
+    vis_start_id, vis_end_id, img_tok_id = 90, 91, 92
+    monkeypatch.setattr(vision_mod, "QWEN4_VISION_START_ID", vis_start_id)
+    monkeypatch.setattr(vision_mod, "QWEN4_VISION_END_ID", vis_end_id)
+    monkeypatch.setattr(vision_mod, "QWEN4_IMAGE_TOKEN_ID", img_tok_id)
+
+    orig_build_prompt = vision_mod.build_qwen4_multimodal_prompt
+    orig_mm_prefill = vision_mod.qwen4_multimodal_prefill
+
+    def _patched_build_prompt(*args: Any, **kwargs: Any) -> list[int]:
+        kwargs.setdefault("vision_start_id", vis_start_id)
+        kwargs.setdefault("vision_end_id", vis_end_id)
+        kwargs.setdefault("image_token_id", img_tok_id)
+        return orig_build_prompt(*args, **kwargs)
+
+    def _patched_mm_prefill(*args: Any, **kwargs: Any):
+        kwargs.setdefault("image_token_id", img_tok_id)
+        kwargs.setdefault("use_fused_prefill", False)
+        return orig_mm_prefill(*args, **kwargs)
+
+    monkeypatch.setattr(vision_mod, "build_qwen4_multimodal_prompt", _patched_build_prompt)
+    monkeypatch.setattr(vision_mod, "qwen4_multimodal_prefill", _patched_mm_prefill)
+
+    def _stub_build_vision_inputs(pil_img: Any, **_kwargs: Any) -> SimpleNamespace:
+        # Small image -> 16 vis tokens (cap < 8192); large image -> 180 vis tokens (cap >= 8192).
+        grid = (1, 8, 8) if pil_img.size[0] <= 16 else (1, 20, 36)
+        return SimpleNamespace(pixel_values=np.zeros((1,), dtype=np.float32), grid_thw=grid)
+
+    monkeypatch.setattr(q35_vis, "build_qwen_vision_inputs", _stub_build_vision_inputs)
+
+    rng = np.random.default_rng(20261211)
+
+    class _StubVision:
+        cfg = SimpleNamespace(patch_size=16, spatial_merge_size=2)
+        spatial_merge_size = 2
+
+        def __call__(self, _px: mx.array, grid_list: list[tuple[int, int, int]]) -> mx.array:
+            _, gh, gw = grid_list[0]
+            n_vis = (gh // 2) * (gw // 2)
+            return mx.array(rng.standard_normal((n_vis, 64)).astype(np.float32) * 0.1, dtype=mx.bfloat16)
+
+    class _StubTokenizer:
+        eos_token_id = 2
+        endoftext_id = 1
+        mapped_vocab_size = 128
+
+        def encode(self, text: str, *, allow_special: bool = False) -> list[int]:
+            if text == "<|im_start|>":
+                return [10]
+            if text == "<|im_end|>":
+                return [11]
+            if text == "user\n":
+                return [12, 13]
+            if text == "\n":
+                return [14]
+            if text.startswith("assistant\n"):
+                return [15, 16, 17]
+            # Encode prompt body deterministically as `len(text)` tokens in [20..79].
+            return [20 + (i % 60) for i in range(len(text))]
+
+        def decode(self, token_ids: list[int], *, skip_special_tokens: bool = True) -> str:
+            return "ok"
+
+    model, _ = _tiny_qwen4_model(num_qsa_layers=2, indexer_head_dim=128, vocab_size=128)
+    qsa_indices = [i for i, l in enumerate(model.layers) if not l.is_linear]
+    img_small = Image.new("RGB", (16, 16), color=(10, 20, 30))
+    img_large = Image.new("RGB", (32, 32), color=(40, 50, 60))
+
+    orig_make_cache = model.make_cache
+    orig_attach = Qwen4Cache.attach_shared_prefix
+    orig_restore = Qwen4Cache.restore_slot
+    orig_ensure_pooled = BatchQSAKVCache._ensure_pooled_bf16
+
+    # Case 1 (unaligned pfx_len=41 > index_tail_ring=32, transient=True): both pages use restore_slot cleanly.
+    # Case 2 (aligned pfx_len=40 > index_tail_ring=32, transient=True): <8K uses attach_shared_prefix; >=8K uses restore_slot + 0 B post-prefill release (active select_32b).
+    # Case 3 (aligned pfx_len=40 > index_tail_ring=32, transient=False): <8K uses attach_shared_prefix; >=8K uses restore_slot with 0 B pooled_keys throughout & 0 _ensure_pooled_bf16 calls.
+    for prompt_body, expect_small_share, transient_prefill in (
+        ("p" * 36, False, True),
+        ("p" * 35, True, True),
+        ("p" * 35, True, False),
+    ):
+        expected_pfx_len = 5 + len(prompt_body)  # im_start(1) + user_hdr(2) + body + nl(1) + vision_start(1)
+        assert expected_pfx_len > 32  # exceeds QSA index_tail_ring=32 to guard against tail-ring eviction crash
+
+        alloc_log: list[tuple[int, str, Any]] = []
+        attach_events: list[tuple[int, int]] = []
+        restore_events: list[tuple[str, bool, int]] = []
+        ensure_pooled_32b_calls = 0
+        ensure_pooled_reconstruct_calls = 0
+
+        def _spy_make_cache(capacity: int, *args: Any, **kwargs: Any):
+            c = orig_make_cache(capacity, *args, **kwargs)
+            alloc_log.append((int(capacity), str(kwargs.get("indexer_mode", "bf16")), c))
+            return c
+
+        def _spy_attach(self_cache: Qwen4Cache, snapshot: dict[str, Any], **kwargs: Any) -> int:
+            for li in qsa_indices:
+                qs = snapshot["qsa"][li]
+                assert int(qs.pooled_keys.shape[1]) == expected_pfx_len // 4
+            attach_events.append((int(self_cache.layers[qsa_indices[0]].cap), expected_pfx_len))
+            return orig_attach(self_cache, snapshot, **kwargs)
+
+        def _spy_restore(self_cache: Qwen4Cache, slot_id: int, snapshot: dict[str, Any], **kwargs: Any) -> None:
+            for li in qsa_indices:
+                qs = snapshot["qsa"][li]
+                assert int(qs.pooled_keys.shape[1]) == expected_pfx_len // 4
+            orig_restore(self_cache, slot_id, snapshot, **kwargs)
+            lc0 = self_cache.layers[qsa_indices[0]]
+            restore_events.append((str(lc0.indexer_mode), bool(lc0._transient_bf16_prefill), int(lc0.pooled_keys.nbytes)))
+
+        def _spy_ensure_pooled(self_qsa: BatchQSAKVCache, *args: Any, **kwargs: Any):
+            nonlocal ensure_pooled_32b_calls, ensure_pooled_reconstruct_calls
+            if self_qsa.indexer_mode != "bf16":
+                ensure_pooled_32b_calls += 1
+            if int(self_qsa.pooled_keys.shape[1]) < self_qsa.cap // self_qsa.compress_ratio:
+                ensure_pooled_reconstruct_calls += 1
+            return orig_ensure_pooled(self_qsa, *args, **kwargs)
+
+        monkeypatch.setattr(model, "make_cache", _spy_make_cache)
+        monkeypatch.setattr(Qwen4Cache, "attach_shared_prefix", _spy_attach)
+        monkeypatch.setattr(Qwen4Cache, "restore_slot", _spy_restore)
+        monkeypatch.setattr(BatchQSAKVCache, "_ensure_pooled_bf16", _spy_ensure_pooled)
+
+        with FastQwen4Engine(
+            model=model,
+            tokenizer=_StubTokenizer(),
+            vision_model=_StubVision(),
+            load_mtp=False,
+            indexer_mode="auto",
+            indexer_transient_bf16_prefill=transient_prefill,
+            prefill_chunk_size=64,
+        ) as eng:
+            monkeypatch.setattr(eng, "_choose", lambda *a, **kw: (2, None))
+            items = eng.ocr_images_batch(
+                [img_small, img_large],
+                prompt=prompt_body,
+                max_tokens=8050,
+                batch_size=2,
+                prompt_first=True,
+            )
+
+        assert len(items) == 2
+        assert all(it.finish_reason == "stop" for it in items)
+        assert ensure_pooled_32b_calls == 0
+        assert ensure_pooled_reconstruct_calls == 0
+
+        # First allocation is the ephemeral prefix-only cache: explicit exact BF16 sized to pfx_len.
+        assert len(alloc_log) == 3
+        pfx_alloc_cap, pfx_alloc_mode, _ = alloc_log[0]
+        assert pfx_alloc_cap == expected_pfx_len
+        assert pfx_alloc_mode == "bf16"
+
+        # Mixed wave: small page stays < 8192 (`bf16`), large page promotes >= 8192 (`rb2_112_32b`).
+        small_cap, small_mode, small_cache = alloc_log[1]
+        large_cap, large_mode, large_cache = alloc_log[2]
+        assert small_cap < 8192 and small_mode == "bf16"
+        assert large_cap >= 8192 and large_mode == "rb2_112_32b"
+
+        if expect_small_share:
+            # < 8192 page keeps zero-copy attach_shared_prefix; >= 8192 page uses restore_slot so 32B decode stays active.
+            assert len(attach_events) == 1
+            assert len(restore_events) == 1
+            assert restore_events[0][0] == "rb2_112_32b"
+            assert restore_events[0][1] is transient_prefill
+            assert (restore_events[0][2] > 0) is transient_prefill
+            for li in qsa_indices:
+                assert small_cache.layers[li]._shared_prefix is not None
+                assert large_cache.layers[li]._shared_prefix is None
+        else:
+            assert len(attach_events) == 0
+            assert len(restore_events) == 2
+            assert restore_events[0][0] == "bf16"
+            assert restore_events[1][0] == "rb2_112_32b"
+            assert restore_events[1][1] is True
+            assert restore_events[1][2] > 0
+
+        # Post-prefill on >= 8192 restored page always holds 0 B pooled_keys & active 32B indexer.
+        for li in qsa_indices:
+            lc = large_cache.layers[li]
+            assert lc._shared_prefix is None
+            assert lc._transient_bf16_prefill is False
+            assert lc.pooled_keys.shape == (1, 0, 128)
+            assert int(lc.pooled_keys.nbytes) == 0
+            assert lc._indexer_32b is not None
+            assert lc._indexer_32b.slot_n_blocks == [lc.complete_counts[0]]
+
+        # Verify subsequent 1-token decode step on >= 8192 page actively invokes select_32b with 0 B pooled_keys.
+        select_32b_calls = 0
+        qsa_layer0 = model.layers[qsa_indices[0]].self_attn
+        orig_select_32b = qsa_layer0.indexer.select_32b
+
+        def _spy_select_32b(*args: Any, **kwargs: Any):
+            nonlocal select_32b_calls
+            select_32b_calls += 1
+            return orig_select_32b(*args, **kwargs)
+
+        monkeypatch.setattr(qsa_layer0.indexer, "select_32b", _spy_select_32b)
+        next_pos = int(large_cache.layers[qsa_indices[0]].offsets[0])
+        pos_dec = mx.array([[[next_pos]], [[next_pos]], [[next_pos]]], dtype=mx.int32)
+        out_dec = model.forward_hidden(
+            mx.array([[20]], dtype=mx.int32), cache=large_cache, position_ids=pos_dec
+        )
+        mx.eval(out_dec)  # guard: allow-eval
+        assert select_32b_calls == 1
+        assert ensure_pooled_32b_calls == 0
+        assert ensure_pooled_reconstruct_calls == 0
+        assert int(large_cache.layers[qsa_indices[0]].pooled_keys.nbytes) == 0
+        monkeypatch.setattr(qsa_layer0.indexer, "select_32b", orig_select_32b)
+
+
