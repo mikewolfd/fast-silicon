@@ -12,6 +12,35 @@ from .apple_vision import (
     normalize_deskew_mode,
     perspective_deskew_image,
 )
+from .conformal_escalation import (
+    CONFORMAL_CALIBRATION_SCHEMA_VERSION,
+    CONFORMAL_SCORE_NAME,
+    DEFAULT_CONFORMAL_CALIBRATION_SOURCE,
+    DEFAULT_CONFORMAL_LOSS_NAME,
+    DEFAULT_CONFORMAL_MODEL,
+    DEFAULT_CONFORMAL_REFERENCE_ALPHAS,
+    DEFAULT_CONFORMAL_WINDOW_SIZE,
+    DEFAULT_OVISOCR3_X4V_CALIBRATION,
+    ConformalCalibrationDataset,
+    ConformalEscalationDecision,
+    ConformalEscalationRule,
+    build_conformal_threshold_table,
+    calibrate_conformal_escalation,
+    load_conformal_calibration,
+    validate_target_unescalated_risk,
+)
+from .conservation_guards import (
+    ANEOODGuardDecision,
+    DEFAULT_ANE_CONF_THRESH,
+    DEFAULT_MAX_ANE_LOW_CONF_RATIO,
+    DEFAULT_MIN_ANE_OOD_LINES,
+    DEFAULT_MIN_MEDIAN_LINE_PX_HEIGHT,
+    OPTICAL_NYQUIST_EPS,
+    compute_median_line_px_height,
+    evaluate_ane_ood_guard,
+    evaluate_composite_ocr_guard,
+    is_math_exempt_line,
+)
 from .markdown_struct import (
     DynamicTableRowGrammar,
     canonicalize_markdown,
@@ -115,8 +144,27 @@ from .types import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "ANEOODGuardDecision",
     "AppleVisionOCR",
     "AutoOCRPipeline",
+    "CONFORMAL_CALIBRATION_SCHEMA_VERSION",
+    "CONFORMAL_SCORE_NAME",
+    "ConformalCalibrationDataset",
+    "ConformalEscalationDecision",
+    "ConformalEscalationRule",
+    "DEFAULT_ANE_CONF_THRESH",
+    "DEFAULT_CONFORMAL_CALIBRATION_SOURCE",
+    "DEFAULT_CONFORMAL_LOSS_NAME",
+    "DEFAULT_CONFORMAL_MODEL",
+    "DEFAULT_CONFORMAL_REFERENCE_ALPHAS",
+    "DEFAULT_CONFORMAL_WINDOW_SIZE",
+    "DEFAULT_MAX_ANE_LOW_CONF_RATIO",
+    "DEFAULT_MIN_ANE_OOD_LINES",
+    "DEFAULT_MIN_MEDIAN_LINE_PX_HEIGHT",
+    "DEFAULT_OCR_D_CLUST_GRID",
+    "DEFAULT_OCR_MARGIN_GRID",
+    "DEFAULT_OCR_TABLE_DRIFT_GRID",
+    "DEFAULT_OVISOCR3_X4V_CALIBRATION",
     "DEFAULT_OVIS_GFM_REPO",
     "DEFAULT_OVIS_REPO",
     "DEFAULT_TABLE_MODE",
@@ -130,9 +178,15 @@ __all__ = [
     "OCRBackend",
     "OCRBox",
     "OCRLine",
+    "OCR_3D_CALIBRATION_SCHEMA_VERSION",
     "OCR_MODEL_PRESETS",
     "OCR_PRESET_FALLBACKS",
     "OCRPaths",
+    "Ocr3DCalibrationResult",
+    "Ocr3DGridSpec",
+    "Ocr3DRouteDecision",
+    "Ocr3DThresholds",
+    "OcrRouteMethod",
     "OVIS3_CONVERSION_RECIPE",
     "OVIS3_LOCAL_DIRNAME",
     "OVIS3_MANIFEST_FILENAME",
@@ -145,6 +199,7 @@ __all__ = [
     "SCRIPT_HEAD_LEAD_FILENAME",
     "OCRResult",
     "OCRTimings",
+    "OPTICAL_NYQUIST_EPS",
     "OutputFormat",
     "PacketBoundaryCandidate",
     "PacketBoundaryDecision",
@@ -161,7 +216,10 @@ __all__ = [
     "ZoomRecoverMode",
     "align_json_values_to_lines",
     "audit_table_alignment",
+    "build_conformal_threshold_table",
     "build_ordered_pld_corpus",
+    "calibrate_conformal_escalation",
+    "calibrate_ocr_3d_split_crc",
     "canonicalize_markdown",
     "check_text_hygiene",
     "check_zoom_append_guard",
@@ -169,6 +227,7 @@ __all__ = [
     "compare_token_traces",
     "compute_adaptive_max_pixels",
     "compute_file_sha256",
+    "compute_median_line_px_height",
     "compute_missing_numeric_crop_box_px",
     "compute_missing_numeric_crop_boxes_px",
     "deskew_archival_scan_image",
@@ -179,6 +238,9 @@ __all__ = [
     "detect_vertical_split_tables",
     "estimate_scan_skew_angle",
     "estimate_visual_tokens",
+    "evaluate_ane_ood_guard",
+    "evaluate_composite_ocr_guard",
+    "evaluate_ocr_3d_grid",
     "extract_and_strip_bbox_img_tags",
     "extract_escalation_regions",
     "extract_normalized_numbers",
@@ -186,6 +248,8 @@ __all__ = [
     "find_filtered_missing_numbers",
     "inspect_ocr_model_dir",
     "is_likely_camera_photo",
+    "is_math_exempt_line",
+    "load_conformal_calibration",
     "merge_region_markdown",
     "normalize_deskew_mode",
     "normalize_faded_scan_image",
@@ -202,19 +266,49 @@ __all__ = [
     "resolve_ovis3_x4v_local_dir",
     "resolve_paths",
     "resolve_v7final_local_dir",
+    "select_ocr_3d_calibration_route",
+    "should_auto_accept_ocr_page",
+    "should_escalate_ocr_page",
     "strip_invisible",
     "strip_multipage_headers_footers",
     "strip_running_headers_footers",
     "summarize_html_tables",
     "synthesize_markdown_from_lines",
     "validate_markdown",
+    "validate_target_unescalated_risk",
     "verify_model_sha256_manifest",
     "write_model_sha256_manifest",
 ]
 
 
+_LAZY_OCR_CALIBRATION_EXPORTS = frozenset(
+    {
+        "DEFAULT_OCR_D_CLUST_GRID",
+        "DEFAULT_OCR_MARGIN_GRID",
+        "DEFAULT_OCR_TABLE_DRIFT_GRID",
+        "OCR_3D_CALIBRATION_SCHEMA_VERSION",
+        "Ocr3DCalibrationResult",
+        "Ocr3DGridSpec",
+        "Ocr3DRouteDecision",
+        "Ocr3DThresholds",
+        "OcrRouteMethod",
+        "calibrate_ocr_3d_split_crc",
+        "evaluate_ocr_3d_grid",
+        "select_ocr_3d_calibration_route",
+        "should_auto_accept_ocr_page",
+        "should_escalate_ocr_page",
+    }
+)
+
+
 def __getattr__(name: str) -> Any:
-    """Lazily import MLX/VLM classes so standalone `AppleVisionOCR` imports zero MLX weights or frameworks."""
+    """Lazily import MLX/VLM and calibration classes so standalone `AppleVisionOCR` stays lightweight and MLX-free."""
+    if name in _LAZY_OCR_CALIBRATION_EXPORTS:
+        from . import ocr_cascade_calibration
+
+        val = getattr(ocr_cascade_calibration, name)
+        globals()[name] = val
+        return val
     if name in ("FastOvisOCREngine", "resolve_ocr_mlx_limits"):
         from . import ovis_engine
 

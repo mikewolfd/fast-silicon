@@ -1,0 +1,1701 @@
+{
+  "mission": "V2.1",
+  "source_census_file": "scratch/thm_4c_leech_allp/mccullough_zenodo/extracted/LEECH_VORONOI_MOMENTS/data/leech_hole_census.json",
+  "zero_scipy": true,
+  "zero_numpy": true,
+  "zero_float_arithmetic": true,
+  "global_307_orbit_checks": {
+    "Co0_order": 8315553613086720000,
+    "Co0_factored": "2^22 * 3^9 * 5^4 * 7^2 * 11 * 13 * 23",
+    "fact24_over_Co0_exact": 74613,
+    "total_orbits": 307,
+    "deep_orbits": 23,
+    "shallow_orbits": 284,
+    "all_307_derived_fields_recomputed_exact": true,
+    "all_307_g_divides_aut_diagram": true,
+    "sum_vol_307_exact": "1",
+    "sum_svol_over_g_307_exact": "74613",
+    "deep_23_total_vol_exact": "7692871529/46599442560",
+    "deep_23_total_vol_pct": "16.508505",
+    "shallow_284_total_vol_exact": "38906571031/46599442560",
+    "shallow_284_total_vol_pct": "83.491494",
+    "repeated_diagram_pairs": [
+      {
+        "label": "a17 d7 a1",
+        "kind": "shallow",
+        "count": 2,
+        "aut_order": 4,
+        "g_values": [
+          1,
+          2
+        ]
+      },
+      {
+        "label": "a11 d7 a3 a2^2",
+        "kind": "shallow",
+        "count": 2,
+        "aut_order": 64,
+        "g_values": [
+          2,
+          2
+        ]
+      },
+      {
+        "label": "a9^2 a4 a3",
+        "kind": "shallow",
+        "count": 2,
+        "aut_order": 32,
+        "g_values": [
+          4,
+          2
+        ]
+      },
+      {
+        "label": "a17 a8",
+        "kind": "shallow",
+        "count": 2,
+        "aut_order": 4,
+        "g_values": [
+          2,
+          2
+        ]
+      }
+    ],
+    "counted_orbits_aut_le_1e6": 286,
+    "uncounted_orbits_aut_gt_1e6": 21
+  },
+  "uncounted_21_summary": {
+    "exact_vol_share_21": "719/162792",
+    "matches_719_over_162792": true,
+    "vol_share_21_dec12": "0.004416678952",
+    "vol_share_21_pct": "0.441667",
+    "sum_svol_over_g_21_exact": "7909/24",
+    "deep_6_vol_share_exact": "1206407183/326196097920",
+    "deep_6_vol_share_pct": "0.369841",
+    "shallow_15_vol_share_exact": "234296257/326196097920",
+    "shallow_15_vol_share_pct": "0.071826",
+    "shimada_catalogue_sha256": "92062a8375cb2fdc31c50af1207ac0b6fd58d434e3cb3f1ebf2efc9281a8dcfa",
+    "shimada_catalogue_bytes": 844388
+  },
+  "boundary_top5_counted_orbits": [
+    {
+      "kind": "deep",
+      "diagram": "A6^4",
+      "aut_order": 921984,
+      "g": 1176,
+      "compression_ratio": 784
+    },
+    {
+      "kind": "shallow",
+      "diagram": "d6 d4^4 a1^3",
+      "aut_order": 373248,
+      "g": 24,
+      "compression_ratio": 15552
+    },
+    {
+      "kind": "deep",
+      "diagram": "D6^4",
+      "aut_order": 98304,
+      "g": 384,
+      "compression_ratio": 256
+    },
+    {
+      "kind": "shallow",
+      "diagram": "d7 a3^6",
+      "aut_order": 92160,
+      "g": 24,
+      "compression_ratio": 3840
+    },
+    {
+      "kind": "shallow",
+      "diagram": "a7 a3^6",
+      "aut_order": 92160,
+      "g": 24,
+      "compression_ratio": 3840
+    }
+  ],
+  "orbits_21": [
+    {
+      "shimada_number": 18,
+      "kind": "deep",
+      "diagram": "A5^4 D4",
+      "census_name": "A5^4D4",
+      "components": [
+        [
+          "a",
+          5
+        ],
+        [
+          "a",
+          5
+        ],
+        [
+          "a",
+          5
+        ],
+        [
+          "a",
+          5
+        ],
+        [
+          "d",
+          4
+        ]
+      ],
+      "vertices": 29,
+      "radius2_exact": "2",
+      "svol_24fact_vol": 559872,
+      "g_bcq": 3456,
+      "g_factored": "2^7 * 3^3",
+      "aut_diagram_order": "11943936",
+      "aut_diagram_digits": 8,
+      "aut_diagram_factored": "2^14 * 3^6",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "3456",
+      "compression_ratio_factored": "2^7 * 3^3",
+      "N_per_domain": 2406120837120000,
+      "vol_share_exact": "54/24871",
+      "vol_share_dec12": "0.002171203409",
+      "vol_share_pct": "0.217120",
+      "deep_niemeier_decomp": {
+        "g_inf": 72,
+        "g_1": 2,
+        "g_2": 24
+      }
+    },
+    {
+      "shimada_number": 19,
+      "kind": "deep",
+      "diagram": "D4^6",
+      "census_name": "D4^6",
+      "components": [
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ]
+      ],
+      "vertices": 30,
+      "radius2_exact": "2",
+      "svol_24fact_vol": 2985984,
+      "g_bcq": 138240,
+      "g_factored": "2^10 * 3^3 * 5",
+      "aut_diagram_order": "137594142720",
+      "aut_diagram_digits": 12,
+      "aut_diagram_factored": "2^22 * 3^8 * 5",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "995328",
+      "compression_ratio_factored": "2^12 * 3^5",
+      "N_per_domain": 60153020928000,
+      "vol_share_exact": "36/124355",
+      "vol_share_dec12": "0.000289493787",
+      "vol_share_pct": "0.028949",
+      "deep_niemeier_decomp": {
+        "g_inf": 64,
+        "g_1": 3,
+        "g_2": 720
+      }
+    },
+    {
+      "shimada_number": 20,
+      "kind": "deep",
+      "diagram": "A4^6",
+      "census_name": "A4^6",
+      "components": [
+        [
+          "a",
+          4
+        ],
+        [
+          "a",
+          4
+        ],
+        [
+          "a",
+          4
+        ],
+        [
+          "a",
+          4
+        ],
+        [
+          "a",
+          4
+        ],
+        [
+          "a",
+          4
+        ]
+      ],
+      "vertices": 30,
+      "radius2_exact": "2",
+      "svol_24fact_vol": 1953125,
+      "g_bcq": 30000,
+      "g_factored": "2^4 * 3 * 5^4",
+      "aut_diagram_order": "720000000",
+      "aut_diagram_digits": 9,
+      "aut_diagram_factored": "2^10 * 3^2 * 5^7",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "24000",
+      "compression_ratio_factored": "2^6 * 3 * 5^3",
+      "N_per_domain": 277185120436224,
+      "vol_share_exact": "3125/3581424",
+      "vol_share_dec12": "0.000872557954",
+      "vol_share_pct": "0.087255",
+      "deep_niemeier_decomp": {
+        "g_inf": 125,
+        "g_1": 2,
+        "g_2": 120
+      }
+    },
+    {
+      "shimada_number": 21,
+      "kind": "deep",
+      "diagram": "A3^8",
+      "census_name": "A3^8",
+      "components": [
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ]
+      ],
+      "vertices": 32,
+      "radius2_exact": "2",
+      "svol_24fact_vol": 16777216,
+      "g_bcq": 688128,
+      "g_factored": "2^15 * 3 * 7",
+      "aut_diagram_order": "676457349120",
+      "aut_diagram_digits": 12,
+      "aut_diagram_factored": "2^31 * 3^2 * 5 * 7",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "983040",
+      "compression_ratio_factored": "2^16 * 3 * 5",
+      "N_per_domain": 12084312240000,
+      "vol_share_exact": "512/1566873",
+      "vol_share_dec12": "0.000326765474",
+      "vol_share_pct": "0.032676",
+      "deep_niemeier_decomp": {
+        "g_inf": 256,
+        "g_1": 2,
+        "g_2": 1344
+      }
+    },
+    {
+      "shimada_number": 22,
+      "kind": "deep",
+      "diagram": "A2^12",
+      "census_name": "A2^12",
+      "components": [
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ]
+      ],
+      "vertices": 36,
+      "radius2_exact": "2",
+      "svol_24fact_vol": 387420489,
+      "g_bcq": 138568320,
+      "g_factored": "2^7 * 3^9 * 5 * 11",
+      "aut_diagram_order": "1042682221795737600",
+      "aut_diagram_digits": 19,
+      "aut_diagram_factored": "2^22 * 3^17 * 5^2 * 7 * 11",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "7524679680",
+      "compression_ratio_factored": "2^15 * 3^8 * 5 * 7",
+      "N_per_domain": 60010496000,
+      "vol_share_exact": "6561/175091840",
+      "vol_share_dec12": "0.000037471763",
+      "vol_share_pct": "0.003747",
+      "deep_niemeier_decomp": {
+        "g_inf": 729,
+        "g_1": 2,
+        "g_2": 95040
+      }
+    },
+    {
+      "shimada_number": 23,
+      "kind": "deep",
+      "diagram": "A1^24",
+      "census_name": "A1^24",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ]
+      ],
+      "vertices": 48,
+      "radius2_exact": "2",
+      "svol_24fact_vol": 68719476736,
+      "g_bcq": 1002795171840,
+      "g_factored": "2^22 * 3^3 * 5 * 7 * 11 * 23",
+      "aut_diagram_order": "10409396852733332453861621760000",
+      "aut_diagram_digits": 32,
+      "aut_diagram_factored": "2^46 * 3^10 * 5^4 * 7^3 * 11^2 * 13 * 17 * 19 * 23",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "10380381901553664000",
+      "compression_ratio_factored": "large_factorial",
+      "N_per_domain": 8292375,
+      "vol_share_exact": "16384/17838849105",
+      "vol_share_dec12": "0.000000918444",
+      "vol_share_pct": "0.000091",
+      "deep_niemeier_decomp": {
+        "g_inf": 4096,
+        "g_1": 1,
+        "g_2": 244823040
+      }
+    },
+    {
+      "shimada_number": 288,
+      "kind": "shallow",
+      "diagram": "d5 d4^5",
+      "census_name": "d5d54",
+      "components": [
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          5
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "199/100",
+      "svol_24fact_vol": 640,
+      "g_bcq": 120,
+      "g_factored": "2^3 * 3 * 5",
+      "aut_diagram_order": "1866240",
+      "aut_diagram_digits": 7,
+      "aut_diagram_factored": "2^9 * 3^6 * 5",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "15552",
+      "compression_ratio_factored": "2^6 * 3^5",
+      "N_per_domain": 69296280109056000,
+      "vol_share_exact": "16/223839",
+      "vol_share_dec12": "0.000071479947",
+      "vol_share_pct": "0.007147",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 293,
+      "kind": "shallow",
+      "diagram": "a5 a2^10",
+      "census_name": "a5a102",
+      "components": [
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          5
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "148/75",
+      "svol_24fact_vol": 3645,
+      "g_bcq": 720,
+      "g_factored": "2^4 * 3^2 * 5",
+      "aut_diagram_order": "7431782400",
+      "aut_diagram_digits": 10,
+      "aut_diagram_factored": "2^19 * 3^4 * 5^2 * 7",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "10321920",
+      "compression_ratio_factored": "2^15 * 3^2 * 5 * 7",
+      "N_per_domain": 11549380018176000,
+      "vol_share_exact": "27/397936",
+      "vol_share_dec12": "0.000067850106",
+      "vol_share_pct": "0.006785",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 294,
+      "kind": "shallow",
+      "diagram": "d4^6 a1",
+      "census_name": "d64a1",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "336/169",
+      "svol_24fact_vol": 832,
+      "g_bcq": 2160,
+      "g_factored": "2^4 * 3^3 * 5",
+      "aut_diagram_order": "33592320",
+      "aut_diagram_digits": 8,
+      "aut_diagram_factored": "2^10 * 3^8 * 5",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "15552",
+      "compression_ratio_factored": "2^6 * 3^5",
+      "N_per_domain": 3849793339392000,
+      "vol_share_exact": "52/10072755",
+      "vol_share_dec12": "0.000005162440",
+      "vol_share_pct": "0.000516",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 295,
+      "kind": "shallow",
+      "diagram": "d4^5 a2 a1^3",
+      "census_name": "d54a2a31",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "292/147",
+      "svol_24fact_vol": 1344,
+      "g_bcq": 360,
+      "g_factored": "2^3 * 3^2 * 5",
+      "aut_diagram_order": "11197440",
+      "aut_diagram_digits": 8,
+      "aut_diagram_factored": "2^10 * 3^7 * 5",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "31104",
+      "compression_ratio_factored": "2^7 * 3^5",
+      "N_per_domain": 23098760036352000,
+      "vol_share_exact": "8/159885",
+      "vol_share_dec12": "0.000050035963",
+      "vol_share_pct": "0.005003",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 296,
+      "kind": "shallow",
+      "diagram": "d4^4 a3 a1^6",
+      "census_name": "d44a3a61",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "127/64",
+      "svol_24fact_vol": 2048,
+      "g_bcq": 144,
+      "g_factored": "2^4 * 3^2",
+      "aut_diagram_order": "44789760",
+      "aut_diagram_digits": 8,
+      "aut_diagram_factored": "2^12 * 3^7 * 5",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "311040",
+      "compression_ratio_factored": "2^8 * 3^5 * 5",
+      "N_per_domain": 57746900090880000,
+      "vol_share_exact": "128/671517",
+      "vol_share_dec12": "0.000190613193",
+      "vol_share_pct": "0.019061",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 297,
+      "kind": "shallow",
+      "diagram": "d4^4 a1^9",
+      "census_name": "d44a91",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ],
+        [
+          "d",
+          4
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "240/121",
+      "svol_24fact_vol": 2816,
+      "g_bcq": 432,
+      "g_factored": "2^4 * 3^3",
+      "aut_diagram_order": "11287019520",
+      "aut_diagram_digits": 11,
+      "aut_diagram_factored": "2^14 * 3^9 * 5 * 7",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "26127360",
+      "compression_ratio_factored": "2^10 * 3^6 * 5 * 7",
+      "N_per_domain": 19248966696960000,
+      "vol_share_exact": "16/183141",
+      "vol_share_dec12": "0.000087364380",
+      "vol_share_pct": "0.008736",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 298,
+      "kind": "shallow",
+      "diagram": "d4 a3^7",
+      "census_name": "d4a73",
+      "components": [
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "d",
+          4
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "97/49",
+      "svol_24fact_vol": 1792,
+      "g_bcq": 336,
+      "g_factored": "2^4 * 3 * 7",
+      "aut_diagram_order": "3870720",
+      "aut_diagram_digits": 7,
+      "aut_diagram_factored": "2^12 * 3^3 * 5 * 7",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "11520",
+      "compression_ratio_factored": "2^8 * 3^2 * 5",
+      "N_per_domain": 24748671467520000,
+      "vol_share_exact": "16/223839",
+      "vol_share_dec12": "0.000071479947",
+      "vol_share_pct": "0.007147",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 299,
+      "kind": "shallow",
+      "diagram": "d4 a1^21",
+      "census_name": "d4a211",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "d",
+          4
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "96/49",
+      "svol_24fact_vol": 14336,
+      "g_bcq": 120960,
+      "g_factored": "2^7 * 3^3 * 5 * 7",
+      "aut_diagram_order": "306545653030256640000",
+      "aut_diagram_digits": 21,
+      "aut_diagram_factored": "2^19 * 3^10 * 5^4 * 7^3 * 11 * 13 * 17 * 19",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "2534272925184000",
+      "compression_ratio_factored": "2^12 * 3^7 * 5^3 * 7^2 * 11 * 13 * 17 * 19",
+      "N_per_domain": 68746309632000,
+      "vol_share_exact": "16/10072755",
+      "vol_share_dec12": "0.000001588443",
+      "vol_share_pct": "0.000158",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 301,
+      "kind": "shallow",
+      "diagram": "a4 a3^7",
+      "census_name": "a4a73",
+      "components": [
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          4
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "89/45",
+      "svol_24fact_vol": 1920,
+      "g_bcq": 168,
+      "g_factored": "2^3 * 3 * 7",
+      "aut_diagram_order": "1290240",
+      "aut_diagram_digits": 7,
+      "aut_diagram_factored": "2^12 * 3^2 * 5 * 7",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "7680",
+      "compression_ratio_factored": "2^9 * 3 * 5",
+      "N_per_domain": 49497342935040000,
+      "vol_share_exact": "80/522291",
+      "vol_share_dec12": "0.000153171316",
+      "vol_share_pct": "0.015317",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 302,
+      "kind": "shallow",
+      "diagram": "a3^8 a1",
+      "census_name": "a83a1",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ],
+        [
+          "a",
+          3
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "160/81",
+      "svol_24fact_vol": 2304,
+      "g_bcq": 2688,
+      "g_factored": "2^7 * 3 * 7",
+      "aut_diagram_order": "10321920",
+      "aut_diagram_digits": 8,
+      "aut_diagram_factored": "2^15 * 3^2 * 5 * 7",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "3840",
+      "compression_ratio_factored": "2^8 * 3 * 5",
+      "N_per_domain": 3093583933440000,
+      "vol_share_exact": "2/174097",
+      "vol_share_dec12": "0.000011487848",
+      "vol_share_pct": "0.001148",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 303,
+      "kind": "shallow",
+      "diagram": "a3 a2^11",
+      "census_name": "a3a112",
+      "components": [
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          3
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "53/27",
+      "svol_24fact_vol": 4374,
+      "g_bcq": 7920,
+      "g_factored": "2^4 * 3^2 * 5 * 11",
+      "aut_diagram_order": "163499212800",
+      "aut_diagram_digits": 12,
+      "aut_diagram_factored": "2^20 * 3^4 * 5^2 * 7 * 11",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "20643840",
+      "compression_ratio_factored": "2^16 * 3^2 * 5 * 7",
+      "N_per_domain": 1049943638016000,
+      "vol_share_exact": "81/10943240",
+      "vol_share_dec12": "0.000007401829",
+      "vol_share_pct": "0.000740",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 304,
+      "kind": "shallow",
+      "diagram": "a3 a1^22",
+      "census_name": "a3a221",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          3
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "31/16",
+      "svol_24fact_vol": 16384,
+      "g_bcq": 887040,
+      "g_factored": "2^8 * 3^2 * 5 * 7 * 11",
+      "aut_diagram_order": "2248001455555215360000",
+      "aut_diagram_digits": 22,
+      "aut_diagram_factored": "2^20 * 3^9 * 5^4 * 7^3 * 11^2 * 13 * 17 * 19",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "2534272925184000",
+      "compression_ratio_factored": "2^12 * 3^7 * 5^3 * 7^2 * 11 * 13 * 17 * 19",
+      "N_per_domain": 9374496768000,
+      "vol_share_exact": "64/258534045",
+      "vol_share_dec12": "0.000000247549",
+      "vol_share_pct": "0.000024",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 305,
+      "kind": "shallow",
+      "diagram": "a2^12 a1",
+      "census_name": "a122a1",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ],
+        [
+          "a",
+          2
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "96/49",
+      "svol_24fact_vol": 5103,
+      "g_bcq": 190080,
+      "g_factored": "2^7 * 3^3 * 5 * 11",
+      "aut_diagram_order": "1961990553600",
+      "aut_diagram_digits": 13,
+      "aut_diagram_factored": "2^22 * 3^5 * 5^2 * 7 * 11",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "10321920",
+      "compression_ratio_factored": "2^15 * 3^2 * 5 * 7",
+      "N_per_domain": 43747651584000,
+      "vol_share_exact": "9/25013120",
+      "vol_share_dec12": "0.000000359811",
+      "vol_share_pct": "0.000035",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 306,
+      "kind": "shallow",
+      "diagram": "a2 a1^23",
+      "census_name": "a2a231",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          2
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "52/27",
+      "svol_24fact_vol": 18432,
+      "g_bcq": 10200960,
+      "g_factored": "2^7 * 3^2 * 5 * 7 * 11 * 23",
+      "aut_diagram_order": "51704033477769953280000",
+      "aut_diagram_digits": 23,
+      "aut_diagram_factored": "2^20 * 3^9 * 5^4 * 7^3 * 11^2 * 13 * 17 * 19 * 23",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "5068545850368000",
+      "compression_ratio_factored": "2^13 * 3^7 * 5^3 * 7^2 * 11 * 13 * 17 * 19",
+      "N_per_domain": 815173632000,
+      "vol_share_exact": "16/660698115",
+      "vol_share_dec12": "0.000000024216",
+      "vol_share_pct": "0.000002",
+      "deep_niemeier_decomp": null
+    },
+    {
+      "shimada_number": 307,
+      "kind": "shallow",
+      "diagram": "a1^25",
+      "census_name": "a241a1",
+      "components": [
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "a",
+          1
+        ]
+      ],
+      "vertices": 25,
+      "radius2_exact": "48/25",
+      "svol_24fact_vol": 20480,
+      "g_bcq": 244823040,
+      "g_factored": "2^10 * 3^3 * 5 * 7 * 11 * 23",
+      "aut_diagram_order": "15511210043330985984000000",
+      "aut_diagram_digits": 26,
+      "aut_diagram_factored": "2^22 * 3^10 * 5^6 * 7^3 * 11^2 * 13 * 17 * 19 * 23",
+      "g_divides_aut_diagram": true,
+      "compression_ratio_aut_over_g": "63356823129600000",
+      "compression_ratio_factored": "2^12 * 3^7 * 5^5 * 7^2 * 11 * 13 * 17 * 19",
+      "N_per_domain": 33965568000,
+      "vol_share_exact": "4/3567769821",
+      "vol_share_dec12": "0.000000001121",
+      "vol_share_pct": "0.000000",
+      "deep_niemeier_decomp": null
+    }
+  ],
+  "resources": {
+    "elapsed_sec": 0.0175,
+    "peak_rss_mib": 19.41,
+    "swap_start_mib": 21746.12,
+    "swap_end_mib": 21746.12
+  }
+}

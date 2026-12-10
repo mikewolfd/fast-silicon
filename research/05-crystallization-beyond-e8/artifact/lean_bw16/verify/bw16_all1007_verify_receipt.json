@@ -1,0 +1,144 @@
+{
+  "status": "PASS",
+  "base_swap_mib": 18223.62,
+  "layer_a_static_all_13_modules": {
+    "passed": 13,
+    "total": 13
+  },
+  "layer_ab_official_audit": {
+    "rc": 0,
+    "wall_s": 52.15,
+    "max_rss_gib": 1.434,
+    "peak_fp_mib": 11.59,
+    "swap_before_mib": 18207.62,
+    "swap_after_mib": 18207.62,
+    "swap_delta_mib": 0.0,
+    "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+  },
+  "layer_a_raw_kernel_expr_match": {
+    "matched": 4,
+    "total": 4,
+    "bit_for_bit_identical": true
+  },
+  "layer_a_axioms": {
+    "checked": 14,
+    "all_standard": true,
+    "axioms": {
+      "bw16_farkas_all1007_all_valid": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "bw16_farkas_all1007_all_f12_bound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "bw16_farkas_all1007_type_counts": [
+        "propext"
+      ],
+      "bw16_farkas_all1007_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16FarkasAll.bw16FarkasS00_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16FarkasAll.bw16FarkasS01_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16FarkasAll.bw16FarkasS02_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16FarkasAll.bw16FarkasS03_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16FarkasAll.bw16FarkasS04_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16FarkasAll.bw16FarkasS05_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16FarkasAll.bw16FarkasS06_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16FarkasAll.bw16FarkasS07_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16FarkasAll.bw16FarkasS08_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16FarkasAll.bw16FarkasS09_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ]
+    }
+  },
+  "layer_a_leanchecker": {
+    "rc": 0,
+    "wall_s": 42.43,
+    "max_rss_gib": 1.189,
+    "peak_fp_mib": 125.78,
+    "swap_before_mib": 18207.62,
+    "swap_after_mib": 18207.62,
+    "swap_delta_mib": 0.0
+  },
+  "layer_a_leanchecker_paranoid": {
+    "rc": 0,
+    "wall_s": 31.53,
+    "max_rss_gib": 1.107,
+    "peak_fp_mib": 125.42,
+    "swap_before_mib": 18207.62,
+    "swap_after_mib": 18207.62,
+    "swap_delta_mib": 0.0
+  },
+  "layer_a_nanoda_rust": {
+    "leanexport": {
+      "rc": 0,
+      "wall_s": 14.58,
+      "max_rss_gib": 1.719,
+      "peak_fp_mib": 125.65,
+      "swap_before_mib": 18207.62,
+      "swap_after_mib": 18207.62,
+      "swap_delta_mib": 0.0
+    },
+    "nanoda_bin": {
+      "rc": 0,
+      "wall_s": 134.39,
+      "max_rss_gib": 3.511,
+      "peak_fp_mib": 125.64,
+      "swap_before_mib": 18207.62,
+      "swap_after_mib": 18199.62,
+      "swap_delta_mib": -8.0
+    },
+    "ndjson_lines": 623383,
+    "nanoda_out_tail": "age unshared data size\n                   0  average unshared stack size\n              760800  page reclaims\n                2346  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                5390  voluntary context switches\n              202371  involuntary context switches\n          3816591912  instructions retired\n          1946477847  cycles elapsed\n           131741032  peak memory footprint"
+  },
+  "layer_c_exact_1007_parity": {
+    "parsed_certs": 1007,
+    "pairwise_distinct": 1007,
+    "normals_verified": 387,
+    "bit_exact_match_json": true
+  },
+  "final_swap_mib": 18199.62
+}

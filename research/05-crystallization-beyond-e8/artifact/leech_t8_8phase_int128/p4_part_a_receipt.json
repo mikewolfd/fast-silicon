@@ -1,0 +1,200 @@
+{
+  "ticket": "fs-55ym",
+  "lane": "Lane 4 (Leech-T8-Compressor)",
+  "stage": "Stage-0 Part A (CPU Orbit-Collapse Validation)",
+  "verdict": "PROMOTE_PART_A",
+  "kill_gate_evaluation": {
+    "baseline_600d_ppt_steps": 4805,
+    "required_max_600d_ppt_steps_5x_cut": 960,
+    "achieved_600d_ppt_steps": 0,
+    "ppt_step_reduction_factor": "inf (100.00% eliminated: 4,805 -> 0)",
+    "exterior_orbits_certified": 4650,
+    "exterior_orbits_total": 4650,
+    "exterior_orbits_certified_pct": 100.0,
+    "fail_orbits": 0,
+    "all_positive_certified_margin": true,
+    "kill_gate_passed": true
+  },
+  "guardrails": {
+    "zero_gpu": true,
+    "zero_mlx": true,
+    "zero_lean": true,
+    "zero_lake": true,
+    "write_fence_strictly_scratch_thm_5_leech_lean4": true,
+    "probe_wall_seconds": 83.33,
+    "polish_audit_wall_seconds": 91.3,
+    "peak_rss_mib_parent": 48.8,
+    "peak_rss_mib_4worker_est": 240.0,
+    "swap_delta_mib": -6043.12,
+    "swap_used_at_receipt_mib": 27696.5
+  },
+  "burnside_orbit_verification": {
+    "n_t2_orbits": 4,
+    "n_t4_orbits": 31,
+    "n_t8_orbits": 4951,
+    "tier0_ball_orbits": 301,
+    "tier0_zero_sqrt_ball_lemma": "(13/11)*||k0||^2 + 13/64 < (115/100)^2 (max LHS = 1.3110795 < 1.3225000 = RHS)",
+    "tier0_zero_sqrt_ball_lemma_ok": true,
+    "exterior_orbits": 4650,
+    "exact_checksum_8_24": "4722366482869645213696",
+    "checksum_matches_8_pow_24": true
+  },
+  "voronoi_and_8phase_envelopes": {
+    "voronoi_directional_bound": "|v . delta| <= ||v||_2^2 / 16 (R_4: <= 1/4 => |2*pi*v.delta| <= pi/2; R_6: <= 3/8 => |2*pi*v.delta| <= 3*pi/4)",
+    "envelope_source": "scratch/thm_5_bw16_half2/universal_envelopes_50dps.json (VERBATIM R8 table, b=1/4, D_env=16384, w_m=0.42, w_p=0.30, 50-dps mpmath.iv certified)",
+    "zero_per_orbit_trigonometry": true,
+    "r6_shell_treatment": "Global zero-MC Dawson-Sankoff bound -Delta_6*I_24 (Delta_6 <= 43/2875), identical to Paper #5; all 8 zero-MC polytope vertices certified",
+    "integer_coordinate_change": "delta_int = sqrt(8)*delta (||delta_int||^2 <= 1/4, |v_int.delta_int| <= 2) => 100% exact Q/Z assembly with ZERO sqrt(8), ZERO pi, ZERO cos/sin",
+    "fwht_exact_integer_assembly": {
+      "method": "552 weight-2 pairs + 759 6-bit octad FWHTs + 25 11-bit half-Golay G_24^(0) FWHTs -> 17,550 canonical sym4 entries",
+      "bit_exact_vs_brute_force_98280": true,
+      "ms_per_orbit_c_o3": 5.3,
+      "ops_reduction_vs_bruteforce": "~5,900x (8.85B -> ~1.5M int ops)"
+    },
+    "direct_soundness_check_40_random_V_L8_pts": {
+      "max_abs_v_dot_delta": 0.249984,
+      "max_norm_delta_int": 0.478074,
+      "min_exact_minus_envelope_lb": 0.01841966,
+      "passed": true
+    }
+  },
+  "tier_breakdown_vs_paper5_baseline": {
+    "paper5_baseline": {
+      "tier0_ball": 301,
+      "tier1_m2a_raw_24_576": 2653,
+      "tier2_m4_pre_24_576": 1196,
+      "tier3_m4_ppt_600": 801,
+      "total_600d_ppt_steps": 4805,
+      "wall_seconds_2cores": 2420.5
+    },
+    "this_8phase_voronoi_probe": {
+      "tier0_ball_zero_sqrt": 301,
+      "tier1a_pure24_only": 0,
+      "tier1a_note": "Pure 24x24 without 576x576 drops positive d2_m buckets (losing ~0.0555 > min lmin(M0)=0.0234), so 576x576 Z_vv cancellation is mathematically required",
+      "tier1b_24_576_unpre_0ppt": 3143,
+      "tier1b_torus_pct": 86.8223,
+      "tier2a_24_576_pre_0ppt": 1078,
+      "tier2a_torus_pct": 11.8377,
+      "combined_zero_600d_orbits": 4221,
+      "combined_zero_600d_torus_pct": 98.66,
+      "tier2b_unpre600_0step_3box": 400,
+      "tier2b_torus_pct": 1.2039,
+      "tier2c_closedform_M0_600_0step_3box": 29,
+      "tier2c_torus_pct": 0.0283,
+      "tier3_ppt600_orbits": 0,
+      "total_600d_ppt_steps": 0,
+      "fail_orbits": 0,
+      "total_large_cholesky_matrices": 5508,
+      "naive_8vertex_matrices": 37200,
+      "matrix_count_compression_vs_naive_8v": 6.75
+    }
+  },
+  "margins_and_exact_int128_cholesky_audit": {
+    "min_lmin_M0_env_all_4650": 0.023430656401465744,
+    "sweep_coarse_min_margin_note": "Coarse 5-step bisection early-exit reported 2.49e-6 on oid=1329; exact closed-form audit proved true physical lmin >= +0.003711 across ALL 29 T2C orbits and >= +0.004349 across the global lowest-lmin0 orbits!",
+    "t2c_all_29_x_3boxes_87_matrices_exact_int128": {
+      "passed": 29,
+      "total": 29,
+      "min_phys_lmin": 0.003711357720771488,
+      "min_exact_int128_row_margin": 2.441732054174486e-05,
+      "max_b_r": 6,
+      "max_abs_R_int": 4126,
+      "median_nnz_R": 136842,
+      "max_nnz_R": 168438
+    },
+    "t2b_tightest_10_x_3boxes_30_matrices_closed_form_exact_int128": {
+      "passed": 10,
+      "total": 10,
+      "min_phys_lmin": 0.004910559276019667,
+      "min_int128_row_margin": 2.486999809975468e-05,
+      "max_b_r": 6,
+      "max_prune": 1,
+      "median_nnz_R": 142580,
+      "max_nnz_R": 154762,
+      "max_abs_R_int": 3315
+    },
+    "t2a_tightest_25_exact_int128_600": {
+      "passed": 25,
+      "total": 25,
+      "min_phys_lmin": 0.001129458400180835,
+      "min_exact_int128_row_margin": 1.5555103863100492e-05,
+      "max_b_r": 9,
+      "max_abs_R_int": 21472,
+      "median_nnz_R": 160297,
+      "max_nnz_R": 173471
+    },
+    "t1b_median_exact_int128_576": {
+      "passed": 5,
+      "max_b_r": 5,
+      "median_prune": 0,
+      "median_nnz_R": 154382,
+      "min_nnz_R": 153595,
+      "max_abs_R_int": 1578
+    },
+    "global_lowest_lmin0_exact_int128_600": {
+      "passed": 5,
+      "min_lmin0_env": 0.023430656401465744,
+      "min_phys_lmin": 0.004349487948790678,
+      "min_int128_row_margin": 1.94904498034697e-05,
+      "max_b_r": 7,
+      "median_nnz_R": 145968,
+      "max_abs_R_int": 8923
+    },
+    "cholesky_integer_bit_width_summary": {
+      "den_H_bits_600": 39,
+      "den_Z_bits_576": 29,
+      "closed_form_600_b_r_range": "6-7",
+      "closed_form_600_max_abs_R_int": 8923,
+      "closed_form_600_signed_bit_width": "12-14 bits (fits in Int16!)",
+      "t1b_576_b_r_range": "5-7",
+      "t1b_576_max_abs_R_int": 5582,
+      "t1b_576_signed_bit_width": "11-13 bits (fits in Int16!)",
+      "skew_pt_nSparse_entries_all_4650": 0
+    },
+    "negative_controls": {
+      "NC1_fake_radius_1p0_rejected": true,
+      "NC2_corrupt_delta6_0p08_rejected": true,
+      "NC3_dropped_orbit_8_24_checksum_caught": true,
+      "NC4_corrupt_int_cholesky_gershgorin_rejected": true
+    }
+  },
+  "lean_4_36_part_b_scaling_estimate": {
+    "bw16_half2_reference": {
+      "exterior_orbits": 529,
+      "matrix_dim": 272,
+      "total_matrices": 529,
+      "avg_nnz_R": 14000,
+      "avg_nnz_nSparse": 4700,
+      "shards": 67,
+      "orbits_per_shard": 8,
+      "lean_source_mb_per_shard": 2.13,
+      "total_lean_source_mb": 140.8,
+      "projected_peak_rss_gib": "4-6"
+    },
+    "leech_t8_projected": {
+      "exterior_orbits": 4650,
+      "total_large_matrices": 5508,
+      "breakdown": "4,221 x (576x576 vertex-independent) + 1,287 x (600x600 closed-form 3-box)",
+      "skew_pt_nSparse_entries": 0,
+      "measured_median_nnz_R_per_matrix": 142580,
+      "upper_tri_density_pct": "76%-93%",
+      "naive_sparse_tuple_encoding": {
+        "mb_per_matrix": 1.55,
+        "total_lean_source_gb": 8.5,
+        "shards_at_5_matrices_per_shard": 1102,
+        "mb_per_shard": 7.8
+      },
+      "recommended_packed_int16_bytearray_encoding": {
+        "justification": "All measured |R_int| <= 8,923 < 32,767 (12-14 bit signed Int16!)",
+        "kb_per_matrix_base85_or_raw": "332 KB raw / ~415 KB printable",
+        "total_lean_source_gb": 2.3,
+        "shards_at_4_matrices_per_shard": 1377,
+        "mb_per_shard": 1.66,
+        "projected_peak_rss_gib_j1": "4-6"
+      },
+      "kernel_ops_ratio_vs_bw16_per_matrix": "~24-35x (32M-36M int64 MACs vs ~0.9M sparse in BW16)",
+      "total_kernel_work_ratio_vs_bw16": "~250-350x (10.4x matrices x 24-35x ops/matrix)",
+      "part_b_engineering_gate": "MUST benchmark BW16Half2CertCanary.lean decide +kernel ops/sec under Host Lean RAM Mutex BEFORE emitting all 1,377 Leech shards; if BW16 canary is >15s/orbit, Leech Part B should exploit Co_0 stabilizer block-diagonalization or compiled-checker/Rump-verified arithmetic rather than naive 5,508-matrix decide +kernel."
+    }
+  }
+}

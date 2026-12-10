@@ -1,0 +1,37 @@
+{
+  "t2b_10_tightest_closed_form_exact_int128": {
+    "passed": 10,
+    "total": 10,
+    "min_phys_lmin": 0.004910559276019667,
+    "min_int128_row_margin": 2.486999809975468e-05,
+    "max_b_r": 6,
+    "max_prune": 1,
+    "median_nnz_R": 142580,
+    "max_nnz_R": 154762,
+    "max_abs_R_int": 3315
+  },
+  "t1b_median10_aggressive_prune_576": {
+    "passed": 5,
+    "max_b_r": 5,
+    "median_prune": 0,
+    "median_nnz_R": 154382,
+    "min_nnz_R": 153595,
+    "max_abs_R_int": 1578
+  },
+  "global_10_lowest_lmin0_exact_int128": {
+    "passed": 5,
+    "min_lmin0_env": 0.023430656401465744,
+    "min_phys_lmin": 0.004349487948790678,
+    "min_int128_row_margin": 1.94904498034697e-05,
+    "max_b_r": 7,
+    "median_nnz_R": 145968,
+    "max_abs_R_int": 8923
+  },
+  "negative_controls": {
+    "NC1_fake_radius_1p0_rejected": true,
+    "NC2_corrupt_delta6_0p08_rejected": true,
+    "NC3_dropped_orbit_8_24_checksum_caught": true,
+    "NC4_corrupt_int_cholesky_gershgorin_rejected": true
+  },
+  "wall_seconds": 91.3
+}

@@ -1701,7 +1701,22 @@ def _detect_row_alignment_drift_issues(
                         if rank > best_desc_rank:
                             best_desc_rank = rank
                             best_desc_bi = b_idx
-                if best_desc_bi is not None and (
+                # Exempt legitimate 2-line bottom-aligned wrapped labels in non-voucher/non-date
+                # financial tables when the immediately preceding band carries zero amounts/vouchers/dates
+                # and the cell's first line also shares >= 1 anchor token with the amount-bearing band.
+                is_wrapped_row_prefix = (
+                    best_desc_bi is not None
+                    and best_desc_bi == key_bi - 1
+                    and not row_vouchers
+                    and not row_dates
+                    and not band_amts[best_desc_bi]
+                    and not band_vouchers[best_desc_bi]
+                    and not band_vouchers[key_bi]
+                    and not any(_is_date_token(ln.text) for ln in bands[best_desc_bi])
+                    and not any(_is_date_token(ln.text) for ln in bands[key_bi])
+                    and len(first_toks & band_tokens[key_bi]) >= 1
+                )
+                if best_desc_bi is not None and not is_wrapped_row_prefix and (
                     best_desc_bi < key_bi
                     or (
                         band_right_money[best_desc_bi] is not None

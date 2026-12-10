@@ -63,6 +63,8 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_fast_shared_hoisted_cpu.py \
 		packages/fast-shared/tests/test_gdn_tree_wy_cpu.py \
 		packages/fast-shared/tests/test_grammar_deepcopy_cpu.py \
+		packages/fast-shared/tests/test_gaad_zero_clone_grammar_cpu.py \
+		packages/fast-shared/tests/test_gaad_ovis_qwen4_mtp_cpu.py \
 		packages/fast-shared/tests/test_gemma4_vision_cpu.py \
 		packages/fast-shared/tests/test_outcome_eval_cpu.py \
 		packages/fast-shared/tests/test_ppi_metrics_cpu.py \
@@ -109,6 +111,7 @@ test-cpu: hw-check
 		packages/fast-gpt-oss/tests/test_h1w7_nax_mxfp4_and_hydragen_cpu.py \
 		packages/fast-shared/tests/test_hutchinson_kkt_calibrator_cpu.py \
 		packages/fast-shared/tests/test_gptq_and_mixed_bit_calibrator_cpu.py \
+		packages/fast-shared/tests/test_moe_router_preprocess_cpu.py \
 		packages/fast-shared/tests/test_moe_qmv_and_mixed_prefill_cpu.py \
 		packages/fast-shared/tests/test_kv_decode_metal_and_window.py \
 		packages/fast-shared/tests/test_kv_b_gt_8_cpu.py \
@@ -127,6 +130,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_step5_lattice_wcvp_xort_wiring_cpu.py \
 		packages/fast-shared/tests/test_subspace_adapter_cpu.py \
 		packages/fast-shared/tests/test_vpack_engine_wiring_cpu.py \
+		packages/fast-shared/tests/test_vpack_dc_maxsim_cpu.py \
 		packages/fast-shared/tests/test_vpack_v3_cpu.py \
 		packages/fast-shared/tests/test_wave4_moe_qmv_mixed_cpu.py \
 		packages/fast-shared/tests/test_wave5_gptq_fp16_scales_cpu.py \
@@ -142,6 +146,7 @@ test-cpu: hw-check
 		packages/fast-decision-models/tests/test_two_level_calibration_cpu.py \
 		packages/fast-decision-models/tests/test_reward_model_cpu.py \
 		packages/fast-decision-models/tests/test_calibration_cascade_cpu.py \
+		packages/fast-decision-models/tests/test_pareto_ltt_fst_cpu.py \
 		packages/fast-decision-models/tests/test_prefix_tree_cpu.py \
 		packages/fast-decision-models/tests/test_prefix_tree_rollback_cpu.py \
 		packages/fast-decision-models/tests/test_review_queue_cpu.py \
@@ -214,7 +219,9 @@ test-cpu: hw-check
 		packages/fast-ocr/tests/test_fast_ocr_vision_ipc_cpu.py \
 		packages/fast-ocr/tests/test_fast_ocr_batch_parity_cpu.py \
 		packages/fast-ocr/tests/test_ocr_accuracy_cpu.py \
+		packages/fast-ocr/tests/test_ocr_3d_split_crc_cpu.py \
 		packages/fast-ocr/tests/test_ovis_candidate_fallback_cpu.py \
+		packages/fast-ocr/tests/test_s1_ocr_guard_cpu.py \
 		packages/fast-gemma4/tests/test_kie_cpu.py \
 		packages/fast-gemma4/tests/test_per_doc_grammar.py \
 		packages/fast-gemma4/tests/test_packager_cpu.py \

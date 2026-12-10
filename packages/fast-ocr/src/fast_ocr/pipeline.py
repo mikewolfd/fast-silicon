@@ -12,6 +12,7 @@ from multiprocessing import shared_memory
 from pathlib import Path
 import re
 import shutil
+import sys
 import threading
 import time
 from typing import Any, Literal, Mapping, Sequence
@@ -25,6 +26,10 @@ from .apple_vision import (
     analyze_page_from_lines,
     deskew_document_image,
     normalize_deskew_mode,
+)
+from .conformal_escalation import (
+    ConformalEscalationRule,
+    calibrate_conformal_escalation,
 )
 from .markdown_struct import (
     _band_delimited_two_column_order,
@@ -101,6 +106,14 @@ _DOT_LEADER_RE = re.compile(r"\.{4,}|(?:\.\s+){4,}")
 
 DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN: float = 2.5
 DEFAULT_CONFIDENCE_ESCALATE_MIN_VISION_WORDS: int = 10
+_DEFAULT_QWEN4_OCR_PROMPT: str = (
+    "Transcribe all visible text, tables, and mathematical equations from this document page into clean Markdown. "
+    "If the image shows a two-page spread or multiple columns, transcribe strictly left page first, then right page, "
+    "in natural top-to-bottom reading order. "
+    "Use HTML <table> tags for tables with merged cells (colspan/rowspan) and LaTeX ($...$ / $$...$$) for math. "
+    "Preserve exact numbers, dates, names, and spellings. "
+    "Output ONLY the raw transcription with no introductory remarks, no explanations, and no wrapping markdown code fences."
+)
 
 
 def _compute_vision_ovis_word_disagreement(
@@ -1020,6 +1033,8 @@ class AutoOCRPipeline:
         qwen4_min_window_margin_threshold: float | None = DEFAULT_CONFIDENCE_ESCALATE_MIN_WINDOW_MARGIN,
         qwen4_word_disagree_threshold: float | None = None,
         qwen4_engine_factory: Any | None = None,
+        target_unescalated_risk: float | None = None,
+        conformal_calibration_path: str | Path | None = None,
         prompt_first: bool = False,
     ) -> None:
         if backend not in _VALID_BACKENDS:
@@ -1102,8 +1117,27 @@ class AutoOCRPipeline:
             else None
         )
         self._qwen4_engine_factory: Any | None = qwen4_engine_factory
+        if conformal_calibration_path is not None and target_unescalated_risk is None:
+            raise ValueError(
+                "conformal_calibration_path requires target_unescalated_risk (CLI: --max-error-rate) to be set."
+            )
+        self.target_unescalated_risk: float | None = None
+        self.conformal_calibration_path: Path | None = (
+            Path(conformal_calibration_path).expanduser() if conformal_calibration_path is not None else None
+        )
+        self.conformal_escalation_rule: ConformalEscalationRule | None = None
+        if target_unescalated_risk is not None:
+            rule = calibrate_conformal_escalation(
+                target_unescalated_risk,
+                calibration_path=self.conformal_calibration_path,
+            )
+            self.target_unescalated_risk = rule.alpha
+            self.conformal_escalation_rule = rule
+            self.qwen4_min_window_margin_threshold = rule.min_window_margin_cutoff
+            self.confidence_escalate_min_window_margin = rule.min_window_margin_cutoff
         self.prompt_first: bool = bool(prompt_first)
         self.last_qwen4_escalation_summary: dict[str, Any] | None = None
+        self.last_conformal_escalation_summary: dict[str, Any] | None = None
 
         self._vision: Any | None = vision_ocr
         self._ovis: Any | None = ovis_engine
@@ -1120,6 +1154,187 @@ class AutoOCRPipeline:
                     pass
             self._ovis = None
 
+    def _maybe_clear_mlx_cache(self) -> None:
+        if self._qwen4_engine_factory is None or "mlx.core" in sys.modules:
+            try:
+                import mlx.core as mx
+
+                mx.clear_cache()
+            except Exception:
+                pass
+
+    def _run_conformal_escalation_and_qwen4(
+        self,
+        results: list[OCRResult],
+        sources: Sequence[str | Path | Image.Image | np.ndarray],
+        *,
+        vision_texts: Sequence[str | None] | None = None,
+    ) -> list[OCRResult]:
+        """Evaluate Split-CRC (`fs-m03c`) decisions and optionally hand off flagged pages to Qwen4 (`fs-xtav`)."""
+        rule = self.conformal_escalation_rule
+        if rule is None or not results:
+            return results
+
+        if self.escalate_qwen4 and len(results) != len(sources):
+            raise ValueError(
+                f"results ({len(results)}) and sources ({len(sources)}) must have the same length"
+            )
+        if vision_texts is not None and len(vision_texts) != len(results):
+            raise ValueError(
+                f"vision_texts ({len(vision_texts)}) and results ({len(results)}) must have the same length"
+            )
+
+        # Evaluate Split-CRC on every page (`region_routing` / `hybrid_native` results lacking
+        # page-level `logprob_confidence` fail closed by design to preserve risk control).
+        annotated: list[OCRResult] = []
+        flagged: list[tuple[int, str]] = []
+        ovis_pages = 0
+        for idx, res in enumerate(results):
+            dec = rule.evaluate_result(res)
+            if dec.evaluated:
+                ovis_pages += 1
+                meta = dict(res.metadata)
+                meta["conformal_escalation"] = dec.to_dict()
+                res = replace(res, metadata=meta)
+            annotated.append(res)
+            if dec.should_escalate:
+                flagged.append((idx, dec.reason))
+
+        summary: dict[str, Any] = {
+            "total_pages": len(annotated),
+            "ovis_pages": ovis_pages,
+            "escalated_count": len(flagged),
+            "escalated_indices": [i for i, _ in flagged],
+            "reasons": {i: r for i, r in flagged},
+            "conformal": rule.summary_dict(),
+        }
+        self.last_conformal_escalation_summary = summary
+
+        if not self.escalate_qwen4:
+            return annotated
+
+        if not flagged:
+            self.last_qwen4_escalation_summary = dict(summary)
+            return annotated
+
+        self._release_ovis_engine()
+        self._maybe_clear_mlx_cache()
+
+        engine_factory = self._qwen4_engine_factory
+        if engine_factory is None:
+            from fast_qwen4.engine import FastQwen4Engine
+
+            engine_factory = FastQwen4Engine
+
+        if self._qwen4_engine_factory is None or "fast_qwen4.vision" in sys.modules:
+            try:
+                from fast_qwen4.vision import QWEN4_OCR_PROMPT
+
+                prompt = QWEN4_OCR_PROMPT
+            except ImportError:
+                prompt = _DEFAULT_QWEN4_OCR_PROMPT
+        else:
+            prompt = _DEFAULT_QWEN4_OCR_PROMPT
+
+        eff_batch = 4
+        max_tokens = min(self.max_tokens, 4096)
+        max_pixels = 2_097_152
+        merged = list(annotated)
+        owned_imgs: list[Image.Image] = []
+        try:
+            with engine_factory(self.qwen4_model_dir, load_vision=True, load_mtp=False) as q4_eng:
+                flagged_imgs: list[Image.Image] = []
+                flagged_rots: list[int] = []
+                for idx, _ in flagged:
+                    src = sources[idx]
+                    if isinstance(src, np.ndarray):
+                        pil_img = Image.fromarray(src).convert("RGB")
+                        owned_imgs.append(pil_img)
+                    elif isinstance(src, Image.Image):
+                        pil_img = src
+                    else:
+                        with Image.open(src) as opened:
+                            pil_img = opened.convert("RGB")
+                        owned_imgs.append(pil_img)
+                    rot_cw = int(getattr(merged[idx], "rotation_applied_cw", 0) or 0) % 360
+                    if rot_cw in (90, 180, 270):
+                        pil_img = rotate_image_cw(pil_img, rot_cw)
+                        owned_imgs.append(pil_img)
+                    flagged_imgs.append(pil_img)
+                    flagged_rots.append(rot_cw)
+
+                batch_fn = getattr(q4_eng, "ocr_images_batch", None)
+                use_batched = len(flagged) > 1 and eff_batch > 1 and callable(batch_fn)
+                summary["batched"] = bool(use_batched)
+                summary["batch_size"] = min(eff_batch, len(flagged)) if use_batched else 1
+                summary["shared_prompt"] = str(prompt)
+
+                if use_batched:
+                    gens = list(
+                        batch_fn(
+                            flagged_imgs,
+                            prompt=prompt,
+                            max_tokens=max_tokens,
+                            max_pixels=max_pixels,
+                            speculative=False,
+                            loop_abort=False,
+                            batch_size=eff_batch,
+                            prompt_first=True,
+                        )
+                    )
+                else:
+                    gens = [
+                        q4_eng.ocr_image(
+                            pil_img,
+                            prompt=prompt,
+                            max_tokens=max_tokens,
+                            max_pixels=max_pixels,
+                            speculative=False,
+                            loop_abort=False,
+                        )
+                        for pil_img in flagged_imgs
+                    ]
+
+                for (idx, reason), rot_cw, gen in zip(flagged, flagged_rots, gens):
+                    orig = merged[idx]
+                    new_meta = dict(orig.metadata)
+                    new_meta["qwen4_vlm_escalation"] = {
+                        "escalated": True,
+                        "batched": bool(use_batched),
+                        "reason": reason,
+                        "rotation_applied_cw": int(rot_cw),
+                        "model": getattr(q4_eng, "model_name", "fast-qwen4"),
+                        "prompt_tokens": int(getattr(gen, "prompt_tokens", 0)),
+                        "completion_tokens": int(getattr(gen, "completion_tokens", 0)),
+                        "finish_reason": getattr(gen, "finish_reason", "stop"),
+                        "mtp_stats": getattr(q4_eng, "last_mtp_stats", None),
+                    }
+                    replace_kw: dict[str, Any] = {
+                        "text": gen.text,
+                        "raw_text": gen.text,
+                        "backend_used": f"qwen4_vlm:{getattr(q4_eng, 'model_name', 'fast-qwen4')}",
+                        "finish_reason": getattr(gen, "finish_reason", "stop"),
+                        "metadata": new_meta,
+                    }
+                    if orig.output_format == "markdown":
+                        replace_kw["markdown_validation"] = validate_markdown(
+                            gen.text,
+                            allow_html_tables=(orig.table_mode in ("html", "hybrid")),
+                        )
+                    else:
+                        replace_kw["markdown_validation"] = None
+                    merged[idx] = replace(orig, **replace_kw)
+        finally:
+            for im in owned_imgs:
+                try:
+                    im.close()
+                except Exception:
+                    pass
+            self._maybe_clear_mlx_cache()
+
+        self.last_qwen4_escalation_summary = dict(summary)
+        return merged
+
     def _maybe_escalate_qwen4_pages(
         self,
         results: list[OCRResult],
@@ -1128,7 +1343,15 @@ class AutoOCRPipeline:
         vision_texts: Sequence[str | None] | None = None,
     ) -> list[OCRResult]:
         """Opt-in sequential hard-page escalation via `fast_qwen4.vision.escalate_flagged_ocr_pages` (`fs-xtav`)."""
-        if not self.escalate_qwen4 or not results:
+        if not results:
+            return results
+        if self.conformal_escalation_rule is not None:
+            return self._run_conformal_escalation_and_qwen4(
+                results,
+                sources,
+                vision_texts=vision_texts,
+            )
+        if not self.escalate_qwen4:
             return results
         from fast_qwen4.vision import escalate_flagged_ocr_pages
 
@@ -1313,7 +1536,11 @@ class AutoOCRPipeline:
             "normalize_faded_scans": self.normalize_faded_scans,
             "continue_on_truncation": self.continue_on_truncation,
         }
-        if self.confidence_escalate_dpi is not None or self.escalate_qwen4:
+        if (
+            self.confidence_escalate_dpi is not None
+            or self.escalate_qwen4
+            or self.conformal_escalation_rule is not None
+        ):
             candidates["collect_logprob_confidence"] = True
         if pre_analysis is not None:
             candidates["pre_analysis"] = pre_analysis
@@ -1412,7 +1639,11 @@ class AutoOCRPipeline:
                 "normalize_faded_scans": self.normalize_faded_scans,
                 "continue_on_truncation": self.continue_on_truncation,
             }
-            if self.confidence_escalate_dpi is not None or self.escalate_qwen4:
+            if (
+                self.confidence_escalate_dpi is not None
+                or self.escalate_qwen4
+                or self.conformal_escalation_rule is not None
+            ):
                 candidates["collect_logprob_confidence"] = True
             if batch_size is not None:
                 candidates["batch_size"] = int(batch_size)
@@ -1845,7 +2076,7 @@ class AutoOCRPipeline:
             )[0]
         return vision_res
 
-    def ocr_images(
+    def _ocr_images_core(
         self,
         sources: Sequence[str | Path | Image.Image | np.ndarray],
         *,
@@ -1854,10 +2085,10 @@ class AutoOCRPipeline:
         table_mode: MarkdownTableMode | None = None,
         batch_size: int = 16,
         native_pdf_texts: Mapping[int, str] | None = None,
-    ) -> list[OCRResult]:
-        """Run OCR across multiple images, parallelizing ANE pre-analysis and batching VLM escalation."""
+    ) -> tuple[list[OCRResult], Sequence[Any], list[str | None] | None]:
+        """Run batched OCR before post-OCR conformal/Qwen4 escalation, returning `(results, eff_sources, vision_texts)`."""
         if not sources:
-            return []
+            return [], sources, None
         indices = list(range(len(sources))) if page_indices is None else [int(i) for i in page_indices]
         if len(indices) != len(sources):
             raise ValueError(f"Expected {len(sources)} page_indices, got {len(indices)}")
@@ -1867,7 +2098,7 @@ class AutoOCRPipeline:
         bs = max(1, int(batch_size))
 
         if self.backend == "apple-vision":
-            return self._run_vision_batch(sources, indices, output_format=fmt)
+            return self._run_vision_batch(sources, indices, output_format=fmt), sources, None
 
         if self.backend == "ovis":
             nat_list = [native_pdf_texts.get(int(idx)) for idx in indices] if native_pdf_texts else None
@@ -1879,7 +2110,7 @@ class AutoOCRPipeline:
                 native_pdf_texts=nat_list,
                 batch_size=bs,
             )
-            return self._maybe_escalate_qwen4_pages(outs, sources)
+            return outs, sources, None
 
         # If deskew is active (`auto` or `on`) in `auto` mode, run once upfront so ANE Vision and VLM share identical coordinates.
         eff_sources, deskew_active = self._prepare_auto_images(sources)
@@ -1911,7 +2142,7 @@ class AutoOCRPipeline:
                 native_pdf_texts=native_pdf_texts,
                 deskew_already_applied=deskew_active,
             )
-            return self._maybe_escalate_qwen4_pages(results, eff_sources, vision_texts=vis_texts_all)
+            return results, eff_sources, vis_texts_all
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             cur_vis = _vision_batch(batches[0][0], batches[0][1])
@@ -1935,6 +2166,30 @@ class AutoOCRPipeline:
                 )
                 if next_future is not None:
                     cur_vis = next_future.result()
+        return results, eff_sources, vis_texts_all
+
+    def ocr_images(
+        self,
+        sources: Sequence[str | Path | Image.Image | np.ndarray],
+        *,
+        page_indices: Sequence[int] | None = None,
+        output_format: OutputFormat | None = None,
+        table_mode: MarkdownTableMode | None = None,
+        batch_size: int = 16,
+        native_pdf_texts: Mapping[int, str] | None = None,
+        _run_qwen4_escalation: bool = True,
+    ) -> list[OCRResult]:
+        """Run OCR across multiple images, parallelizing ANE pre-analysis and batching VLM escalation."""
+        results, eff_sources, vis_texts_all = self._ocr_images_core(
+            sources,
+            page_indices=page_indices,
+            output_format=output_format,
+            table_mode=table_mode,
+            batch_size=batch_size,
+            native_pdf_texts=native_pdf_texts,
+        )
+        if not results or self.backend == "apple-vision" or not _run_qwen4_escalation:
+            return results
         return self._maybe_escalate_qwen4_pages(results, eff_sources, vision_texts=vis_texts_all)
 
     def _dispatch_escalated_vlm(
@@ -2210,10 +2465,34 @@ class AutoOCRPipeline:
         wd_thresh_raw = getattr(self, "confidence_escalate_word_disagree", None)
         wd_thresh = float(wd_thresh_raw) if wd_thresh_raw is not None else None
 
+        conformal_rule = getattr(self, "conformal_escalation_rule", None)
         flagged_pos: list[int] = []
         flagged_idxs: list[int] = []
         prior_info: dict[int, dict[str, Any]] = {}
         for pos, r in enumerate(results):
+            if conformal_rule is not None:
+                dec = conformal_rule.evaluate_result(r)
+                if not dec.evaluated or not dec.should_escalate:
+                    continue
+                conf = r.metadata.get("logprob_confidence")
+                mean_lp = (
+                    float(conf.get("mean_logprob", 0.0))
+                    if isinstance(conf, Mapping) and conf.get("mean_logprob") is not None
+                    else 0.0
+                )
+                flagged_pos.append(pos)
+                flagged_idxs.append(int(r.page_index))
+                info_i: dict[str, Any] = {
+                    "reason": dec.reason,
+                    "prior_mean_logprob": mean_lp,
+                    "conformal_escalation": dec.to_dict(),
+                }
+                if dec.min_window_margin is not None:
+                    info_i["prior_min_window_margin"] = dec.min_window_margin
+                if dec.min_window_margin_cutoff is not None:
+                    info_i["threshold_min_window_margin"] = dec.min_window_margin_cutoff
+                prior_info[pos] = info_i
+                continue
             conf = r.metadata.get("logprob_confidence")
             if not (
                 str(r.backend_used).startswith("ovis:")
@@ -2298,13 +2577,24 @@ class AutoOCRPipeline:
                 peak_memory_gb=round(max(float(prev_r.timings.peak_memory_gb), float(new_r.timings.peak_memory_gb)), 4),
             )
             meta = dict(new_r.metadata)
-            meta["confidence_escalation"] = {
-                "triggered": True,
-                "base_dpi": int(base_dpi),
-                "escalate_dpi": int(esc_dpi),
-                "threshold_mean_logprob": thresh,
-                **prior_info[pos],
-            }
+            if conformal_rule is not None:
+                meta["confidence_escalation"] = {
+                    "triggered": True,
+                    "base_dpi": int(base_dpi),
+                    "escalate_dpi": int(esc_dpi),
+                    "conformal_target_unescalated_risk": conformal_rule.alpha,
+                    "conformal_min_window_margin_cutoff": conformal_rule.finite_min_window_margin_cutoff,
+                    "conformal_threshold_kind": conformal_rule.threshold_kind,
+                    **prior_info[pos],
+                }
+            else:
+                meta["confidence_escalation"] = {
+                    "triggered": True,
+                    "base_dpi": int(base_dpi),
+                    "escalate_dpi": int(esc_dpi),
+                    "threshold_mean_logprob": thresh,
+                    **prior_info[pos],
+                }
             out[pos] = replace(new_r, timings=merged_timings, metadata=meta)
         return out
 
@@ -2480,14 +2770,27 @@ class AutoOCRPipeline:
                 )
             else:
                 extra_ms = {}
-                ocr_outs = self.ocr_images(
-                    imgs,
-                    page_indices=img_idxs,
-                    output_format=output_format,
-                    table_mode=table_mode,
-                    batch_size=batch_size,
-                    native_pdf_texts=native_pdf_texts,
-                )
+                if self.backend == "auto":
+                    ocr_outs, esc_imgs, esc_vis_texts = self._ocr_images_core(
+                        imgs,
+                        page_indices=img_idxs,
+                        output_format=output_format,
+                        table_mode=table_mode,
+                        batch_size=batch_size,
+                        native_pdf_texts=native_pdf_texts,
+                    )
+                else:
+                    ocr_outs = self.ocr_images(
+                        imgs,
+                        page_indices=img_idxs,
+                        output_format=output_format,
+                        table_mode=table_mode,
+                        batch_size=batch_size,
+                        native_pdf_texts=native_pdf_texts,
+                        _run_qwen4_escalation=False,
+                    )
+                    esc_imgs = imgs
+                    esc_vis_texts = None
                 ocr_outs = self._maybe_escalate_low_confidence_pdf_pages(
                     pdf_path,
                     ocr_outs,
@@ -2498,6 +2801,12 @@ class AutoOCRPipeline:
                     max_pixels=max_pixels,
                     native_pdf_texts=native_pdf_texts,
                 )
+                if self.backend != "apple-vision":
+                    ocr_outs = self._maybe_escalate_qwen4_pages(
+                        ocr_outs,
+                        esc_imgs,
+                        vision_texts=esc_vis_texts,
+                    )
             return [
                 self._fold_pdf_overhead(r, preprocess_extra_ms=per_page_ren + extra_ms.get(int(r.page_index), 0.0))
                 for r in ocr_outs
@@ -2952,6 +3261,11 @@ class AutoOCRPipeline:
             "shard_rows": step,
             "input_files": [[f.name, int(f.stat().st_size)] for f in files],
         }
+        if self.conformal_escalation_rule is not None:
+            run_config["target_unescalated_risk"] = self.conformal_escalation_rule.alpha
+            run_config["conformal_threshold_kind"] = self.conformal_escalation_rule.threshold_kind
+            run_config["conformal_threshold"] = self.conformal_escalation_rule.threshold
+            run_config["conformal_calibration_sha256"] = self.conformal_escalation_rule.calibration_sha256
 
         prev_manifest: dict[str, Any] = _load_manifest(manifest_path) if resume else {}
         config_matches = (
@@ -3511,6 +3825,8 @@ def ocr_parquet(
     latin_only: bool | None = None,
     low_confidence_escape: bool | None = None,
     prompt_first: bool = False,
+    target_unescalated_risk: float | None = None,
+    conformal_calibration_path: str | Path | None = None,
     memory_limit_gb: float | None = None,
     cache_limit_gb: float | None = None,
     skip_errors: bool = False,
@@ -3553,6 +3869,8 @@ def ocr_parquet(
         latin_only=latin_only,
         low_confidence_escape=low_confidence_escape,
         prompt_first=prompt_first,
+        target_unescalated_risk=target_unescalated_risk,
+        conformal_calibration_path=conformal_calibration_path,
         memory_limit_gb=memory_limit_gb,
         cache_limit_gb=cache_limit_gb,
     ) as pipe:

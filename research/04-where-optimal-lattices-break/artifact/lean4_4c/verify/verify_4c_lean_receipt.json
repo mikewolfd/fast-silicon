@@ -1,0 +1,208 @@
+{
+  "status": "PASS",
+  "base_swap_mib": 27776.5,
+  "layer1_static_all_modules": {
+    "Leech4CCensusData": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    },
+    "Leech4CWitnessData": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    },
+    "Leech4CDefs": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    },
+    "Leech4C_GolayLeech": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    },
+    "Leech4C_GroupI": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    },
+    "Leech4C_GroupII": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    },
+    "Leech4C_GroupIII": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    },
+    "Leech4C_GroupIV": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    },
+    "Leech4C_GroupV": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    },
+    "Leech4C_Co0": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    },
+    "Leech4C_Closure": {
+      "rc": 0,
+      "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+    }
+  },
+  "layer1_official_audit": {
+    "rc": 0,
+    "wall_s": 193.4,
+    "max_rss_gib": 1.644,
+    "peak_fp_mib": 11.52,
+    "proc_swaps": 0,
+    "swap_before_mib": 27776.5,
+    "swap_after_mib": 27664.5,
+    "swap_delta_mib": -112.0,
+    "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+  },
+  "layer1_squeeze_vacuity_probe": {
+    "rc": 0,
+    "wall_s": 15.74,
+    "max_rss_gib": 1.641,
+    "peak_fp_mib": 11.53,
+    "proc_swaps": 0,
+    "swap_before_mib": 27664.5,
+    "swap_after_mib": 27616.5,
+    "swap_delta_mib": -48.0,
+    "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+  },
+  "layer1_raw_kernel_expr_match": "12/12 BIT-FOR-BIT IDENTICAL",
+  "layer1_axioms": {
+    "checked": 12,
+    "all_standard": true,
+    "axioms": {
+      "g24_parameters": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "leech24_even_unimodular_no_roots": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "deep_hole_A1_24_empty_sphere_and_stab": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "groupI_5orbits_bounds": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "co0_order_ge": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "groupII_4orbits_bounds": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "groupIII_4orbits_bounds": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "groupIV_6orbits_bounds": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "groupV_2orbits_bounds": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "all_21_uncounted_bounds_match_census": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "census_307_vol_sum_and_21_share": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "mccullough_prop4_completeness_squeeze": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ]
+    }
+  },
+  "layer2_leanchecker": {
+    "rc": 0,
+    "wall_s": 37.09,
+    "max_rss_gib": 1.38,
+    "peak_fp_mib": 126.36,
+    "proc_swaps": 0,
+    "swap_before_mib": 25270.94,
+    "swap_after_mib": 24846.94,
+    "swap_delta_mib": -424.0
+  },
+  "layer3_leanchecker_paranoid": {
+    "rc": 0,
+    "wall_s": 13.44,
+    "max_rss_gib": 1.305,
+    "peak_fp_mib": 125.73,
+    "proc_swaps": 0,
+    "swap_before_mib": 24846.94,
+    "swap_after_mib": 24838.94,
+    "swap_delta_mib": -8.0
+  },
+  "layer4_nanoda_rust": {
+    "leanexport": {
+      "rc": 0,
+      "wall_s": 6.97,
+      "max_rss_gib": 1.956,
+      "peak_fp_mib": 123.75,
+      "proc_swaps": 0,
+      "swap_before_mib": 24838.94,
+      "swap_after_mib": 24798.88,
+      "swap_delta_mib": -40.06
+    },
+    "nanoda_bin": {
+      "rc": 0,
+      "wall_s": 279.34,
+      "max_rss_gib": 3.616,
+      "peak_fp_mib": 123.47,
+      "proc_swaps": 0,
+      "swap_before_mib": 24798.88,
+      "swap_after_mib": 24173.19,
+      "swap_delta_mib": -625.69
+    },
+    "ndjson_lines": 1456613,
+    "ndjson_sha256": "b7cfde1d6ce382c7e4f6459d0894d6dc6d37318715c82f5a0eaf2cfa6582a363",
+    "nanoda_stdout": "Checked 12670 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]",
+    "nanoda_out_tail": "age unshared data size\n                   0  average unshared stack size\n             1330654  page reclaims\n                 318  page faults\n                   0  swaps\n                   0  block input operations\n                   0  block output operations\n                   0  messages sent\n                   0  messages received\n                   0  signals received\n                1682  voluntary context switches\n              539413  involuntary context switches\n          3773306617  instructions retired\n          1763193036  cycles elapsed\n           129463512  peak memory footprint"
+  },
+  "layerC_census_parity": {
+    "parsed_orbits": 307,
+    "deep_count": 23,
+    "shallow_count": 284,
+    "uncounted21_count": 21,
+    "exact_match_audit21": true
+  },
+  "stripped_files": [
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4CCensusData.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4CWitnessData.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4CDefs.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4CSpec.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4CProofs.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GolayLeech.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GroupI.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GroupII.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GroupIII.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GroupIV.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_GroupV.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_Co0.stripped.lean",
+    "scratch/thm_4c_leech_allp/verify/stripped/Leech4C_Closure.stripped.lean"
+  ],
+  "final_swap_mib": 24157.19
+}
