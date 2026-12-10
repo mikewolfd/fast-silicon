@@ -3,12 +3,8 @@
   "dry_run": false,
   "gate_summary": {
     "advisory": true,
-    "failures": [
-      "bulk_indexing:public-pplx:stock_vanilla failed (status=timeout)",
-      "bulk_indexing:public-pplx:stock_length_sorted failed (status=timeout)",
-      "bulk_indexing:fast-pplx:fast failed (status=timeout)"
-    ],
-    "passed": false,
+    "failures": [],
+    "passed": true,
     "warnings": []
   },
   "host": {
@@ -32,16 +28,16 @@
   "suite": "fast_silicon_showcase_5w",
   "swap_window": {
     "finalized": true,
-    "hold_s": 2952.6886,
+    "hold_s": 1625.4275,
     "inherited": true,
     "label": "showcase",
     "lock_path": "/tmp/m5_gpu_validation.lock",
-    "swap_delta_mib": -40.0,
-    "swap_end_mib": 826.25,
-    "swap_start_mib": 866.25,
+    "swap_delta_mib": -32.0,
+    "swap_end_mib": 847.56,
+    "swap_start_mib": 879.56,
     "wait_s": 0.0
   },
-  "wall_sec": 2952.689,
+  "wall_sec": 1625.428,
   "workloads": {
     "bulk_indexing": {
       "arms": [
@@ -52,155 +48,10 @@
             "nanobeir_en",
             "legalbench_rag"
           ],
-          "docs_per_sec": 81.24,
+          "docs_per_sec": 80.35,
           "guard_tripped": false,
           "length_sorted": false,
-          "memory_4bucket_gb": {
-            "ane_daemons": {
-              "inaccessible_pids": [
-                {
-                  "name": "aned",
-                  "pid": 877
-                }
-              ],
-              "permission_limited": true,
-              "processes": [],
-              "total_footprint_bytes": 0,
-              "total_footprint_delta_bytes": 0,
-              "total_rss_bytes": 0,
-              "total_rss_delta_bytes": 0
-            },
-            "combined_with_all_mapped_bytes": 1064502832,
-            "combined_with_all_mapped_gb": 1.0645,
-            "combined_with_model_mapped_bytes": 939607600,
-            "combined_with_model_mapped_gb": 0.9396,
-            "mapped_files": {
-              "available": true,
-              "eviction": null,
-              "file_count": 167,
-              "model_bytes": 0,
-              "model_directories": [],
-              "shared_bytes": 124895232,
-              "total_bytes": 124895232
-            },
-            "peak_combined_with_model_mapped_bytes": 3404563992,
-            "peak_combined_with_model_mapped_gb": 3.4046,
-            "peak_footprint_gb": 3.4046,
-            "phys_footprint": {
-              "lifetime_max_phys_footprint_bytes": 3404563992,
-              "peak_footprint_gb": 3.404563992,
-              "phys_footprint_bytes": 939607600,
-              "phys_footprint_gb": 0.9396076,
-              "rss_bytes": 612925440
-            },
-            "task_vm_info": {
-              "available": true,
-              "compressed_bytes": 0,
-              "external_bytes": 102678528,
-              "internal_bytes": 510246912,
-              "ledger_tag_neural_footprint_bytes": 0,
-              "ledger_tag_neural_nofootprint_bytes": 0,
-              "ledger_tag_neural_nofootprint_total_bytes": 0,
-              "phys_footprint_bytes": 939607600
-            }
-          },
-          "n_docs": 1500,
-          "n_gold_docs_seeded": 55,
-          "ndcg_at_10": 0.8259,
-          "package": "public-bge-small",
-          "pair": "fast-bge-small_vs_public-bge-small",
-          "peak_gb": 3.405,
-          "per_length_longembed": false,
-          "status": "ok",
-          "stock_cache_key": "025f7da39e8da478dd765f7ae10868be09cb292bf0168f104be9bac8305126d6",
-          "stock_cache_manifest_sha": "f3fc0cf2aeddede979a50399487d458d27141cb06fcca55f3ac5020fe6ccbbe5",
-          "swap_delta_mib": 0.0,
-          "tok_per_sec": 25136.28,
-          "wall_sec": 18.4627
-        },
-        {
-          "arm": "stock_length_sorted",
-          "cache_hit": false,
-          "datasets": [
-            "nanobeir_en",
-            "legalbench_rag"
-          ],
-          "docs_per_sec": 96.67,
-          "guard_tripped": false,
-          "length_sorted": true,
-          "memory_4bucket_gb": {
-            "ane_daemons": {
-              "inaccessible_pids": [
-                {
-                  "name": "aned",
-                  "pid": 877
-                }
-              ],
-              "permission_limited": true,
-              "processes": [],
-              "total_footprint_bytes": 0,
-              "total_footprint_delta_bytes": 0,
-              "total_rss_bytes": 0,
-              "total_rss_delta_bytes": 0
-            },
-            "combined_with_all_mapped_bytes": 1705985536,
-            "combined_with_all_mapped_gb": 1.706,
-            "combined_with_model_mapped_bytes": 1581090304,
-            "combined_with_model_mapped_gb": 1.5811,
-            "mapped_files": {
-              "available": true,
-              "eviction": null,
-              "file_count": 167,
-              "model_bytes": 0,
-              "model_directories": [],
-              "shared_bytes": 124895232,
-              "total_bytes": 124895232
-            },
-            "peak_combined_with_model_mapped_bytes": 3403826664,
-            "peak_combined_with_model_mapped_gb": 3.4038,
-            "peak_footprint_gb": 3.4038,
-            "phys_footprint": {
-              "lifetime_max_phys_footprint_bytes": 3403826664,
-              "peak_footprint_gb": 3.403826664,
-              "phys_footprint_bytes": 1581090304,
-              "phys_footprint_gb": 1.581090304,
-              "rss_bytes": 611598336
-            },
-            "task_vm_info": {
-              "available": true,
-              "compressed_bytes": 0,
-              "external_bytes": 102678528,
-              "internal_bytes": 508919808,
-              "ledger_tag_neural_footprint_bytes": 0,
-              "ledger_tag_neural_nofootprint_bytes": 0,
-              "ledger_tag_neural_nofootprint_total_bytes": 0,
-              "phys_footprint_bytes": 1581090304
-            }
-          },
-          "n_docs": 1500,
-          "n_gold_docs_seeded": 55,
-          "ndcg_at_10": 0.8259,
-          "package": "public-bge-small",
-          "pair": "fast-bge-small_vs_public-bge-small",
-          "peak_gb": 3.404,
-          "per_length_longembed": false,
-          "status": "ok",
-          "stock_cache_key": "24a6b972da2e0f8dfa2a433ae501607fe9f12abd89a34a6ad947112332642acb",
-          "stock_cache_manifest_sha": "f3fc0cf2aeddede979a50399487d458d27141cb06fcca55f3ac5020fe6ccbbe5",
-          "swap_delta_mib": 0.0,
-          "tok_per_sec": 29909.38,
-          "wall_sec": 15.5163
-        },
-        {
-          "arm": "fast",
-          "cache_hit": false,
-          "datasets": [
-            "nanobeir_en",
-            "legalbench_rag"
-          ],
-          "docs_per_sec": 765.36,
-          "guard_tripped": false,
-          "length_sorted": true,
+          "max_length": 512,
           "memory_4bucket_gb": {
             "ane_daemons": {
               "inaccessible_pids": [
@@ -220,38 +71,194 @@
               "total_rss_bytes": 0,
               "total_rss_delta_bytes": 0
             },
-            "combined_with_all_mapped_bytes": 994313560,
-            "combined_with_all_mapped_gb": 0.9943,
-            "combined_with_model_mapped_bytes": 906790232,
-            "combined_with_model_mapped_gb": 0.9068,
+            "combined_with_all_mapped_bytes": 1285866960,
+            "combined_with_all_mapped_gb": 1.2859,
+            "combined_with_model_mapped_bytes": 1121961424,
+            "combined_with_model_mapped_gb": 1.122,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 167,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 163905536,
+              "total_bytes": 163905536
+            },
+            "peak_combined_with_model_mapped_bytes": 3408938424,
+            "peak_combined_with_model_mapped_gb": 3.4089,
+            "peak_footprint_gb": 3.4089,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 3408938424,
+              "peak_footprint_gb": 3.408938424,
+              "phys_footprint_bytes": 1121961424,
+              "phys_footprint_gb": 1.121961424,
+              "rss_bytes": 617201664
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 102678528,
+              "internal_bytes": 514523136,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_total_bytes": 0,
+              "phys_footprint_bytes": 1121961424
+            }
+          },
+          "n_docs": 1500,
+          "n_gold_docs_seeded": 55,
+          "ndcg_at_10": 0.8259,
+          "package": "public-bge-small",
+          "pair": "fast-bge-small_vs_public-bge-small",
+          "peak_gb": 3.409,
+          "per_length_longembed": false,
+          "status": "ok",
+          "stock_cache_key": "025f7da39e8da478dd765f7ae10868be09cb292bf0168f104be9bac8305126d6",
+          "stock_cache_manifest_sha": "f3fc0cf2aeddede979a50399487d458d27141cb06fcca55f3ac5020fe6ccbbe5",
+          "swap_delta_mib": 0.0,
+          "tok_per_sec": 24860.11,
+          "wall_sec": 18.6678
+        },
+        {
+          "arm": "stock_length_sorted",
+          "cache_hit": false,
+          "datasets": [
+            "nanobeir_en",
+            "legalbench_rag"
+          ],
+          "docs_per_sec": 96.17,
+          "guard_tripped": false,
+          "length_sorted": true,
+          "max_length": 512,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 14911
+                },
+                {
+                  "name": "aned",
+                  "pid": 877
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 1172702792,
+            "combined_with_all_mapped_gb": 1.1727,
+            "combined_with_model_mapped_bytes": 1008469576,
+            "combined_with_model_mapped_gb": 1.0085,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 167,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 164233216,
+              "total_bytes": 164233216
+            },
+            "peak_combined_with_model_mapped_bytes": 3407660592,
+            "peak_combined_with_model_mapped_gb": 3.4077,
+            "peak_footprint_gb": 3.4077,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 3407660592,
+              "peak_footprint_gb": 3.407660592,
+              "phys_footprint_bytes": 1008469576,
+              "phys_footprint_gb": 1.008469576,
+              "rss_bytes": 613335040
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 102678528,
+              "internal_bytes": 510656512,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_total_bytes": 0,
+              "phys_footprint_bytes": 1008469576
+            }
+          },
+          "n_docs": 1500,
+          "n_gold_docs_seeded": 55,
+          "ndcg_at_10": 0.8259,
+          "package": "public-bge-small",
+          "pair": "fast-bge-small_vs_public-bge-small",
+          "peak_gb": 3.408,
+          "per_length_longembed": false,
+          "status": "ok",
+          "stock_cache_key": "24a6b972da2e0f8dfa2a433ae501607fe9f12abd89a34a6ad947112332642acb",
+          "stock_cache_manifest_sha": "f3fc0cf2aeddede979a50399487d458d27141cb06fcca55f3ac5020fe6ccbbe5",
+          "swap_delta_mib": 0.0,
+          "tok_per_sec": 29754.14,
+          "wall_sec": 15.5973
+        },
+        {
+          "arm": "fast",
+          "cache_hit": false,
+          "datasets": [
+            "nanobeir_en",
+            "legalbench_rag"
+          ],
+          "docs_per_sec": 763.07,
+          "guard_tripped": false,
+          "length_sorted": true,
+          "max_length": 512,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 14911
+                },
+                {
+                  "name": "aned",
+                  "pid": 877
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 957957464,
+            "combined_with_all_mapped_gb": 0.958,
+            "combined_with_model_mapped_bytes": 858309976,
+            "combined_with_model_mapped_gb": 0.8583,
             "mapped_files": {
               "available": true,
               "eviction": null,
               "file_count": 44,
               "model_bytes": 0,
               "model_directories": [],
-              "shared_bytes": 87523328,
-              "total_bytes": 87523328
+              "shared_bytes": 99647488,
+              "total_bytes": 99647488
             },
-            "peak_combined_with_model_mapped_bytes": 2060682584,
-            "peak_combined_with_model_mapped_gb": 2.0607,
-            "peak_footprint_gb": 1.7386,
+            "peak_combined_with_model_mapped_bytes": 2063664472,
+            "peak_combined_with_model_mapped_gb": 2.0637,
+            "peak_footprint_gb": 1.7416,
             "phys_footprint": {
-              "lifetime_max_phys_footprint_bytes": 1738589528,
-              "peak_footprint_gb": 1.738589528,
-              "phys_footprint_bytes": 585041240,
-              "phys_footprint_gb": 0.58504124,
-              "rss_bytes": 379322368
+              "lifetime_max_phys_footprint_bytes": 1741571416,
+              "peak_footprint_gb": 1.741571416,
+              "phys_footprint_bytes": 536560984,
+              "phys_footprint_gb": 0.536560984,
+              "rss_bytes": 382795776
             },
             "task_vm_info": {
               "available": true,
               "compressed_bytes": 0,
-              "external_bytes": 76824576,
-              "internal_bytes": 272384000,
+              "external_bytes": 76808192,
+              "internal_bytes": 273842176,
               "ledger_tag_neural_footprint_bytes": 0,
               "ledger_tag_neural_nofootprint_bytes": 321748992,
               "ledger_tag_neural_nofootprint_total_bytes": 291422208,
-              "phys_footprint_bytes": 585041240
+              "phys_footprint_bytes": 536560984
             }
           },
           "n_docs": 1500,
@@ -259,14 +266,14 @@
           "ndcg_at_10": 0.828,
           "package": "fast-bge-small",
           "pair": "fast-bge-small_vs_public-bge-small",
-          "peak_gb": 2.061,
+          "peak_gb": 2.064,
           "per_length_longembed": false,
           "status": "ok",
           "stock_cache_key": null,
           "stock_cache_manifest_sha": null,
           "swap_delta_mib": 0.0,
-          "tok_per_sec": 236792.7,
-          "wall_sec": 1.9599
+          "tok_per_sec": 236084.45,
+          "wall_sec": 1.9658
         },
         {
           "arm": "stock_vanilla",
@@ -275,9 +282,10 @@
             "nanobeir_en",
             "legalbench_rag"
           ],
-          "docs_per_sec": 51.04,
+          "docs_per_sec": 46.0,
           "guard_tripped": false,
           "length_sorted": false,
+          "max_length": 2048,
           "memory_4bucket_gb": {
             "ane_daemons": {
               "inaccessible_pids": [
@@ -297,53 +305,53 @@
               "total_rss_bytes": 0,
               "total_rss_delta_bytes": 0
             },
-            "combined_with_all_mapped_bytes": 2411858584,
-            "combined_with_all_mapped_gb": 2.4119,
-            "combined_with_model_mapped_bytes": 2285390488,
-            "combined_with_model_mapped_gb": 2.2854,
+            "combined_with_all_mapped_bytes": 2450098912,
+            "combined_with_all_mapped_gb": 2.4501,
+            "combined_with_model_mapped_bytes": 2284079840,
+            "combined_with_model_mapped_gb": 2.2841,
             "mapped_files": {
               "available": true,
               "eviction": null,
               "file_count": 167,
               "model_bytes": 0,
               "model_directories": [],
-              "shared_bytes": 126468096,
-              "total_bytes": 126468096
+              "shared_bytes": 166019072,
+              "total_bytes": 166019072
             },
-            "peak_combined_with_model_mapped_bytes": 3463645776,
-            "peak_combined_with_model_mapped_gb": 3.4636,
-            "peak_footprint_gb": 3.4636,
+            "peak_combined_with_model_mapped_bytes": 3521907424,
+            "peak_combined_with_model_mapped_gb": 3.5219,
+            "peak_footprint_gb": 3.5219,
             "phys_footprint": {
-              "lifetime_max_phys_footprint_bytes": 3463645776,
-              "peak_footprint_gb": 3.463645776,
-              "phys_footprint_bytes": 2285390488,
-              "phys_footprint_gb": 2.285390488,
-              "rss_bytes": 2575548416
+              "lifetime_max_phys_footprint_bytes": 3521907424,
+              "peak_footprint_gb": 3.521907424,
+              "phys_footprint_bytes": 2284079840,
+              "phys_footprint_gb": 2.28407984,
+              "rss_bytes": 2576564224
             },
             "task_vm_info": {
               "available": true,
               "compressed_bytes": 0,
-              "external_bytes": 103612416,
-              "internal_bytes": 1975713792,
+              "external_bytes": 103546880,
+              "internal_bytes": 1974681600,
               "ledger_tag_neural_footprint_bytes": 0,
               "ledger_tag_neural_nofootprint_bytes": 0,
               "ledger_tag_neural_nofootprint_total_bytes": 0,
-              "phys_footprint_bytes": 2285390488
+              "phys_footprint_bytes": 2284079840
             }
           },
           "n_docs": 1500,
           "n_gold_docs_seeded": 55,
-          "ndcg_at_10": 0.9379,
+          "ndcg_at_10": 0.9356,
           "package": "public-embeddinggemma-2",
           "pair": "fast-embeddinggemma-2_vs_public-embeddinggemma-2",
-          "peak_gb": 3.464,
+          "peak_gb": 3.522,
           "per_length_longembed": false,
           "status": "ok",
-          "stock_cache_key": "8d938530c466cc27663f113b2ccdc693710206dfc556e67ca141a57e389b23c7",
-          "stock_cache_manifest_sha": "f3fc0cf2aeddede979a50399487d458d27141cb06fcca55f3ac5020fe6ccbbe5",
+          "stock_cache_key": "d9bed98cb83924cea23667d67220ce3c6d1ca6f99bb465c8b7ccffb72315de02",
+          "stock_cache_manifest_sha": "e9b712580888da02543a72ea1c4db13563b5d36fce9a29f38bd9dbda649bdb36",
           "swap_delta_mib": 0.0,
-          "tok_per_sec": 15791.06,
-          "wall_sec": 29.389
+          "tok_per_sec": 14230.76,
+          "wall_sec": 32.6113
         },
         {
           "arm": "stock_length_sorted",
@@ -352,9 +360,10 @@
             "nanobeir_en",
             "legalbench_rag"
           ],
-          "docs_per_sec": 61.32,
+          "docs_per_sec": 57.01,
           "guard_tripped": false,
           "length_sorted": true,
+          "max_length": 2048,
           "memory_4bucket_gb": {
             "ane_daemons": {
               "inaccessible_pids": [
@@ -374,53 +383,53 @@
               "total_rss_bytes": 0,
               "total_rss_delta_bytes": 0
             },
-            "combined_with_all_mapped_bytes": 2462239384,
-            "combined_with_all_mapped_gb": 2.4622,
-            "combined_with_model_mapped_bytes": 2335771288,
-            "combined_with_model_mapped_gb": 2.3358,
+            "combined_with_all_mapped_bytes": 2498612032,
+            "combined_with_all_mapped_gb": 2.4986,
+            "combined_with_model_mapped_bytes": 2332592960,
+            "combined_with_model_mapped_gb": 2.3326,
             "mapped_files": {
               "available": true,
               "eviction": null,
               "file_count": 167,
               "model_bytes": 0,
               "model_directories": [],
-              "shared_bytes": 126468096,
-              "total_bytes": 126468096
+              "shared_bytes": 166019072,
+              "total_bytes": 166019072
             },
-            "peak_combined_with_model_mapped_bytes": 3464383128,
-            "peak_combined_with_model_mapped_gb": 3.4644,
-            "peak_footprint_gb": 3.4644,
+            "peak_combined_with_model_mapped_bytes": 3465005864,
+            "peak_combined_with_model_mapped_gb": 3.465,
+            "peak_footprint_gb": 3.465,
             "phys_footprint": {
-              "lifetime_max_phys_footprint_bytes": 3464383128,
-              "peak_footprint_gb": 3.464383128,
-              "phys_footprint_bytes": 2335771288,
-              "phys_footprint_gb": 2.335771288,
-              "rss_bytes": 2575826944
+              "lifetime_max_phys_footprint_bytes": 3465005864,
+              "peak_footprint_gb": 3.465005864,
+              "phys_footprint_bytes": 2332592960,
+              "phys_footprint_gb": 2.33259296,
+              "rss_bytes": 2576580608
             },
             "task_vm_info": {
               "available": true,
               "compressed_bytes": 0,
-              "external_bytes": 103612416,
-              "internal_bytes": 1988755456,
+              "external_bytes": 103546880,
+              "internal_bytes": 1985396736,
               "ledger_tag_neural_footprint_bytes": 0,
               "ledger_tag_neural_nofootprint_bytes": 0,
               "ledger_tag_neural_nofootprint_total_bytes": 0,
-              "phys_footprint_bytes": 2335771288
+              "phys_footprint_bytes": 2332592960
             }
           },
           "n_docs": 1500,
           "n_gold_docs_seeded": 55,
-          "ndcg_at_10": 0.9379,
+          "ndcg_at_10": 0.9356,
           "package": "public-embeddinggemma-2",
           "pair": "fast-embeddinggemma-2_vs_public-embeddinggemma-2",
-          "peak_gb": 3.464,
+          "peak_gb": 3.465,
           "per_length_longembed": false,
           "status": "ok",
-          "stock_cache_key": "dfc21bd2149b83784b77df6910fdb3c6035bb3026be0218143af8f6eb781194c",
-          "stock_cache_manifest_sha": "f3fc0cf2aeddede979a50399487d458d27141cb06fcca55f3ac5020fe6ccbbe5",
+          "stock_cache_key": "4e68e15ca7a5014940ede19351da0e2949e9e579fa8302d4633f141fb8be1253",
+          "stock_cache_manifest_sha": "e9b712580888da02543a72ea1c4db13563b5d36fce9a29f38bd9dbda649bdb36",
           "swap_delta_mib": 0.0,
-          "tok_per_sec": 18970.69,
-          "wall_sec": 24.4632
+          "tok_per_sec": 17637.84,
+          "wall_sec": 26.3118
         },
         {
           "arm": "fast",
@@ -429,9 +438,10 @@
             "nanobeir_en",
             "legalbench_rag"
           ],
-          "docs_per_sec": 180.04,
+          "docs_per_sec": 178.1,
           "guard_tripped": false,
           "length_sorted": true,
+          "max_length": 2048,
           "memory_4bucket_gb": {
             "ane_daemons": {
               "inaccessible_pids": [
@@ -451,38 +461,38 @@
               "total_rss_bytes": 0,
               "total_rss_delta_bytes": 0
             },
-            "combined_with_all_mapped_bytes": 2266777592,
-            "combined_with_all_mapped_gb": 2.2668,
-            "combined_with_model_mapped_bytes": 2078820344,
-            "combined_with_model_mapped_gb": 2.0788,
+            "combined_with_all_mapped_bytes": 2255833104,
+            "combined_with_all_mapped_gb": 2.2558,
+            "combined_with_model_mapped_bytes": 2079475728,
+            "combined_with_model_mapped_gb": 2.0795,
             "mapped_files": {
               "available": true,
               "eviction": null,
               "file_count": 45,
               "model_bytes": 0,
               "model_directories": [],
-              "shared_bytes": 187957248,
-              "total_bytes": 187957248
+              "shared_bytes": 176357376,
+              "total_bytes": 176357376
             },
-            "peak_combined_with_model_mapped_bytes": 3388983360,
-            "peak_combined_with_model_mapped_gb": 3.389,
-            "peak_footprint_gb": 2.1755,
+            "peak_combined_with_model_mapped_bytes": 3383822328,
+            "peak_combined_with_model_mapped_gb": 3.3838,
+            "peak_footprint_gb": 2.1703,
             "phys_footprint": {
-              "lifetime_max_phys_footprint_bytes": 2175486016,
-              "peak_footprint_gb": 2.175486016,
-              "phys_footprint_bytes": 865323000,
-              "phys_footprint_gb": 0.865323,
-              "rss_bytes": 1224130560
+              "lifetime_max_phys_footprint_bytes": 2170324984,
+              "peak_footprint_gb": 2.170324984,
+              "phys_footprint_bytes": 865978384,
+              "phys_footprint_gb": 0.865978384,
+              "rss_bytes": 1247428608
             },
             "task_vm_info": {
               "available": true,
               "compressed_bytes": 0,
-              "external_bytes": 149225472,
-              "internal_bytes": 820740096,
+              "external_bytes": 149241856,
+              "internal_bytes": 821346304,
               "ledger_tag_neural_footprint_bytes": 0,
               "ledger_tag_neural_nofootprint_bytes": 1213497344,
               "ledger_tag_neural_nofootprint_total_bytes": 1207205888,
-              "phys_footprint_bytes": 865323000
+              "phys_footprint_bytes": 865978384
             }
           },
           "n_docs": 1500,
@@ -490,14 +500,14 @@
           "ndcg_at_10": 0.943,
           "package": "fast-embeddinggemma-2",
           "pair": "fast-embeddinggemma-2_vs_public-embeddinggemma-2",
-          "peak_gb": 3.389,
+          "peak_gb": 3.384,
           "per_length_longembed": false,
           "status": "ok",
           "stock_cache_key": null,
           "stock_cache_manifest_sha": null,
           "swap_delta_mib": 0.0,
-          "tok_per_sec": 55703.53,
-          "wall_sec": 8.3313
+          "tok_per_sec": 55102.67,
+          "wall_sec": 8.4222
         },
         {
           "arm": "stock_vanilla",
@@ -509,14 +519,84 @@
             "passkey_16384",
             "passkey_32768"
           ],
+          "doc_pooling": "w512_ov64_maxsim",
+          "docs_per_sec": 0.47,
+          "guard_tripped": false,
           "length_sorted": false,
+          "longembed_corpus_cap": 50,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 14911
+                },
+                {
+                  "name": "aned",
+                  "pid": 877
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 1727809672,
+            "combined_with_all_mapped_gb": 1.7278,
+            "combined_with_model_mapped_bytes": 1477445768,
+            "combined_with_model_mapped_gb": 1.4774,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 41,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 250363904,
+              "total_bytes": 250363904
+            },
+            "peak_combined_with_model_mapped_bytes": 1738459176,
+            "peak_combined_with_model_mapped_gb": 1.7385,
+            "peak_footprint_gb": 1.7385,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 1738459176,
+              "peak_footprint_gb": 1.738459176,
+              "phys_footprint_bytes": 1477445768,
+              "phys_footprint_gb": 1.477445768,
+              "rss_bytes": 1312817152
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 243384320,
+              "internal_bytes": 923779072,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_total_bytes": 0,
+              "phys_footprint_bytes": 1477445768
+            }
+          },
+          "n_docs": 250,
+          "n_gold_docs_seeded": 125,
+          "ndcg_at_10": 0.997,
           "package": "public-pplx",
           "pair": "fast-pplx_vs_public-pplx",
+          "peak_gb": 1.738,
           "per_length_longembed": true,
-          "status": "timeout",
-          "stderr_tail": [],
-          "stock_cache_key": "554d082341f4a6d0536a763b5aca7c6077f2c6ba576c4ab0e233e7851c6b8f09",
-          "stock_cache_manifest_sha": "f3fc0cf2aeddede979a50399487d458d27141cb06fcca55f3ac5020fe6ccbbe5"
+          "per_length_ndcg_at_10": {
+            "2wikimqa": 0.9852,
+            "passkey_16384": 1.0,
+            "passkey_32768": 1.0,
+            "passkey_4096": 1.0,
+            "passkey_8192": 1.0
+          },
+          "status": "ok",
+          "stock_cache_key": "4d733998c9c9f64b5d80bd74a7222a9096f19170a02dd9c36741542c5df4dc04",
+          "stock_cache_manifest_sha": "a6a5b7f53bcef05b891f8a86c7f3724debdfd15540fbbf4632bb6564b0c9f345",
+          "swap_delta_mib": 0.0,
+          "tok_per_sec": 5911.22,
+          "wall_sec": 534.1066
         },
         {
           "arm": "stock_length_sorted",
@@ -528,14 +608,84 @@
             "passkey_16384",
             "passkey_32768"
           ],
+          "doc_pooling": "w512_ov64_maxsim",
+          "docs_per_sec": 0.47,
+          "guard_tripped": false,
           "length_sorted": true,
+          "longembed_corpus_cap": 50,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 14911
+                },
+                {
+                  "name": "aned",
+                  "pid": 877
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 1724844072,
+            "combined_with_all_mapped_gb": 1.7248,
+            "combined_with_model_mapped_bytes": 1469581352,
+            "combined_with_model_mapped_gb": 1.4696,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 41,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 255262720,
+              "total_bytes": 255262720
+            },
+            "peak_combined_with_model_mapped_bytes": 1746143128,
+            "peak_combined_with_model_mapped_gb": 1.7461,
+            "peak_footprint_gb": 1.7461,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 1746143128,
+              "peak_footprint_gb": 1.746143128,
+              "phys_footprint_bytes": 1469581352,
+              "phys_footprint_gb": 1.469581352,
+              "rss_bytes": 1310703616
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 243384320,
+              "internal_bytes": 921649152,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_total_bytes": 0,
+              "phys_footprint_bytes": 1469581352
+            }
+          },
+          "n_docs": 250,
+          "n_gold_docs_seeded": 125,
+          "ndcg_at_10": 0.997,
           "package": "public-pplx",
           "pair": "fast-pplx_vs_public-pplx",
+          "peak_gb": 1.746,
           "per_length_longembed": true,
-          "status": "timeout",
-          "stderr_tail": [],
-          "stock_cache_key": "b144a49fc5445e1a67afaf032cc40254332fda96403a3af0c0eda77b2d67a3c1",
-          "stock_cache_manifest_sha": "f3fc0cf2aeddede979a50399487d458d27141cb06fcca55f3ac5020fe6ccbbe5"
+          "per_length_ndcg_at_10": {
+            "2wikimqa": 0.9852,
+            "passkey_16384": 1.0,
+            "passkey_32768": 1.0,
+            "passkey_4096": 1.0,
+            "passkey_8192": 1.0
+          },
+          "status": "ok",
+          "stock_cache_key": "e8635abb92b534e057d11ef7857e9304acad3c6def2c7b0b7567ccf20ed6a432",
+          "stock_cache_manifest_sha": "a6a5b7f53bcef05b891f8a86c7f3724debdfd15540fbbf4632bb6564b0c9f345",
+          "swap_delta_mib": 0.0,
+          "tok_per_sec": 5941.89,
+          "wall_sec": 531.3493
         },
         {
           "arm": "fast",
@@ -547,84 +697,157 @@
             "passkey_16384",
             "passkey_32768"
           ],
+          "doc_pooling": "w512_ov64_maxsim",
+          "docs_per_sec": 1.05,
+          "guard_tripped": false,
           "length_sorted": true,
+          "longembed_corpus_cap": 50,
+          "memory_4bucket_gb": {
+            "ane_daemons": {
+              "inaccessible_pids": [
+                {
+                  "name": "ANECompilerService",
+                  "pid": 14911
+                },
+                {
+                  "name": "aned",
+                  "pid": 877
+                }
+              ],
+              "permission_limited": true,
+              "processes": [],
+              "total_footprint_bytes": 0,
+              "total_footprint_delta_bytes": 0,
+              "total_rss_bytes": 0,
+              "total_rss_delta_bytes": 0
+            },
+            "combined_with_all_mapped_bytes": 1598573328,
+            "combined_with_all_mapped_gb": 1.5986,
+            "combined_with_model_mapped_bytes": 1343343376,
+            "combined_with_model_mapped_gb": 1.3433,
+            "mapped_files": {
+              "available": true,
+              "eviction": null,
+              "file_count": 34,
+              "model_bytes": 0,
+              "model_directories": [],
+              "shared_bytes": 255229952,
+              "total_bytes": 255229952
+            },
+            "peak_combined_with_model_mapped_bytes": 3081439968,
+            "peak_combined_with_model_mapped_gb": 3.0814,
+            "peak_footprint_gb": 2.624,
+            "phys_footprint": {
+              "lifetime_max_phys_footprint_bytes": 2623982304,
+              "peak_footprint_gb": 2.623982304,
+              "phys_footprint_bytes": 1212140304,
+              "phys_footprint_gb": 1.212140304,
+              "rss_bytes": 1476214784
+            },
+            "task_vm_info": {
+              "available": true,
+              "compressed_bytes": 0,
+              "external_bytes": 249610240,
+              "internal_bytes": 1074528256,
+              "ledger_tag_neural_footprint_bytes": 0,
+              "ledger_tag_neural_nofootprint_bytes": 131203072,
+              "ledger_tag_neural_nofootprint_total_bytes": 1048576,
+              "phys_footprint_bytes": 1212140304
+            }
+          },
+          "n_docs": 250,
+          "n_gold_docs_seeded": 125,
+          "ndcg_at_10": 1.0,
           "package": "fast-pplx",
           "pair": "fast-pplx_vs_public-pplx",
+          "peak_gb": 3.081,
           "per_length_longembed": true,
-          "status": "timeout",
-          "stderr_tail": [],
+          "per_length_ndcg_at_10": {
+            "2wikimqa": 1.0,
+            "passkey_16384": 1.0,
+            "passkey_32768": 1.0,
+            "passkey_4096": 1.0,
+            "passkey_8192": 1.0
+          },
+          "status": "ok",
           "stock_cache_key": null,
-          "stock_cache_manifest_sha": null
+          "stock_cache_manifest_sha": null,
+          "swap_delta_mib": 0.0,
+          "tok_per_sec": 13239.57,
+          "wall_sec": 238.4686
         }
       ],
       "attribution_ladders": {
         "fast-bge-small_vs_public-bge-small": {
-          "fast_over_sorted_speedup_x": 7.917,
-          "fast_wall_sec": 1.9599,
+          "fast_over_sorted_speedup_x": 7.934,
+          "fast_wall_sec": 1.9658,
           "ladder_order": [
             "stock_vanilla",
             "stock_length_sorted",
             "fast"
           ],
-          "length_sort_speedup_x": 1.19,
+          "length_sort_speedup_x": 1.197,
           "matched_length_comparable": true,
           "quality_delta_fast_vs_sorted": 0.0021,
-          "stock_length_sorted_wall_sec": 15.5163,
-          "stock_vanilla_wall_sec": 18.4627,
-          "total_speedup_x": 9.42,
+          "stock_length_sorted_wall_sec": 15.5973,
+          "stock_vanilla_wall_sec": 18.6678,
+          "total_speedup_x": 9.496,
           "valid_accurate_docs_per_min": {
-            "fast": 765.36,
-            "fast_vs_sorted_x": 7.917,
-            "fast_vs_vanilla_x": 9.421,
-            "stock_length_sorted": 96.67,
-            "stock_vanilla": 81.24
+            "fast": 763.07,
+            "fast_vs_sorted_x": 7.935,
+            "fast_vs_vanilla_x": 9.497,
+            "stock_length_sorted": 96.17,
+            "stock_vanilla": 80.35
           }
         },
         "fast-embeddinggemma-2_vs_public-embeddinggemma-2": {
-          "fast_over_sorted_speedup_x": 2.936,
-          "fast_wall_sec": 8.3313,
+          "fast_over_sorted_speedup_x": 3.124,
+          "fast_wall_sec": 8.4222,
           "ladder_order": [
             "stock_vanilla",
             "stock_length_sorted",
             "fast"
           ],
-          "length_sort_speedup_x": 1.201,
+          "length_sort_speedup_x": 1.239,
           "matched_length_comparable": true,
-          "quality_delta_fast_vs_sorted": 0.0051,
-          "stock_length_sorted_wall_sec": 24.4632,
-          "stock_vanilla_wall_sec": 29.389,
-          "total_speedup_x": 3.528,
+          "quality_delta_fast_vs_sorted": 0.0074,
+          "stock_length_sorted_wall_sec": 26.3118,
+          "stock_vanilla_wall_sec": 32.6113,
+          "total_speedup_x": 3.872,
           "valid_accurate_docs_per_min": {
-            "fast": 180.04,
-            "fast_vs_sorted_x": 2.936,
-            "fast_vs_vanilla_x": 3.527,
-            "stock_length_sorted": 61.32,
-            "stock_vanilla": 51.04
+            "fast": 178.1,
+            "fast_vs_sorted_x": 3.124,
+            "fast_vs_vanilla_x": 3.872,
+            "stock_length_sorted": 57.01,
+            "stock_vanilla": 46.0
           }
         },
         "fast-pplx_vs_public-pplx": {
-          "fast_over_sorted_speedup_x": null,
-          "fast_wall_sec": 0.0,
+          "fast_over_sorted_speedup_x": 2.228,
+          "fast_wall_sec": 238.4686,
           "ladder_order": [
             "stock_vanilla",
             "stock_length_sorted",
             "fast"
           ],
-          "length_sort_speedup_x": null,
+          "length_sort_speedup_x": 1.005,
           "matched_length_comparable": true,
-          "quality_delta_fast_vs_sorted": 0.0,
-          "stock_length_sorted_wall_sec": 0.0,
-          "stock_vanilla_wall_sec": 0.0,
-          "total_speedup_x": null,
+          "quality_delta_fast_vs_sorted": 0.003,
+          "stock_length_sorted_wall_sec": 531.3493,
+          "stock_vanilla_wall_sec": 534.1066,
+          "total_speedup_x": 2.24,
           "valid_accurate_docs_per_min": {
-            "fast": 0.0,
-            "fast_vs_sorted_x": null,
-            "fast_vs_vanilla_x": null,
-            "stock_length_sorted": 0.0,
-            "stock_vanilla": 0.0
+            "fast": 1.05,
+            "fast_vs_sorted_x": 2.234,
+            "fast_vs_vanilla_x": 2.234,
+            "stock_length_sorted": 0.47,
+            "stock_vanilla": 0.47
           }
         }
       },
+      "emb2_max_length": 2048,
+      "longembed_corpus_cap": 50,
+      "longembed_doc_pooling": "w512_ov64_maxsim",
       "longembed_per_length_specs": [
         {
           "context_lengths": [

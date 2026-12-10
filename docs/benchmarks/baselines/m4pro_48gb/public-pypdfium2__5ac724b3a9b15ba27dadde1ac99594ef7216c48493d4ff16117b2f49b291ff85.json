@@ -1,0 +1,89 @@
+{
+  "cache_key": "5ac724b3a9b15ba27dadde1ac99594ef7216c48493d4ff16117b2f49b291ff85",
+  "key_fields": {
+    "backend_pkg_ver": "pypdfium2==5.15.2",
+    "batch_size": 1,
+    "chip": "Apple M4 Pro",
+    "length_sorted": false,
+    "lock_sha": "077b8488305eb89aca35fbc4443112dc267bce77f51d23e342924f33e67e3283",
+    "macos_ver": "26.6",
+    "manifest_sha": "c3d15b44b805fcee362068663d8ff1e834003a740dfc1d2b19310ff38fa5a668",
+    "mem_gb": 48.0,
+    "mlx_ver": "0.32.5",
+    "model_snapshot_sha": "unpinned",
+    "omlx_patched": false,
+    "stock_pkg": "public-pypdfium2"
+  },
+  "payload": {
+    "combined_quality": 0.3203,
+    "guard_tripped": false,
+    "memory_4bucket_gb": {
+      "ane_daemons": {
+        "inaccessible_pids": [
+          {
+            "name": "aned",
+            "pid": 57498
+          }
+        ],
+        "permission_limited": true,
+        "processes": [],
+        "total_footprint_bytes": 0,
+        "total_footprint_delta_bytes": 0,
+        "total_rss_bytes": 0,
+        "total_rss_delta_bytes": 0
+      },
+      "combined_with_all_mapped_bytes": 248415072,
+      "combined_with_all_mapped_gb": 0.2484,
+      "combined_with_model_mapped_bytes": 183452512,
+      "combined_with_model_mapped_gb": 0.1835,
+      "mapped_files": {
+        "available": true,
+        "eviction": null,
+        "file_count": 38,
+        "model_bytes": 0,
+        "model_directories": [],
+        "shared_bytes": 64962560,
+        "total_bytes": 64962560
+      },
+      "peak_combined_with_model_mapped_bytes": 183452512,
+      "peak_combined_with_model_mapped_gb": 0.1835,
+      "peak_footprint_gb": 0.1835,
+      "phys_footprint": {
+        "lifetime_max_phys_footprint_bytes": 183452512,
+        "peak_footprint_gb": 0.183452512,
+        "phys_footprint_bytes": 183452512,
+        "phys_footprint_gb": 0.183452512,
+        "rss_bytes": 231391232
+      },
+      "task_vm_info": {
+        "available": true,
+        "compressed_bytes": 0,
+        "external_bytes": 49692672,
+        "internal_bytes": 181698560,
+        "ledger_tag_neural_footprint_bytes": 0,
+        "ledger_tag_neural_nofootprint_bytes": 0,
+        "ledger_tag_neural_nofootprint_total_bytes": 0,
+        "phys_footprint_bytes": 183452512
+      }
+    },
+    "model_id": "pypdfium2",
+    "n_pages": 63,
+    "native_route_pages": 48,
+    "ocr_route_pages": 15,
+    "olmocr_matched_pages": 42,
+    "olmocr_score": 0.2409,
+    "pages_per_sec": 134.91,
+    "peak_gb": 0.183,
+    "render_dpi": null,
+    "status": "ok",
+    "swap_delta_mib": 0.0,
+    "us_gov_matched_pages": 21,
+    "us_gov_ned": 0.2007,
+    "us_gov_overall": 0.3996,
+    "us_gov_teds": 0.0,
+    "wall_sec": 0.467
+  },
+  "schema_version": 1,
+  "stock_pkg": "public-pypdfium2",
+  "stored_at_epoch": 1796885580
+}

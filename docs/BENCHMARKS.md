@@ -1232,16 +1232,20 @@ All runs below execute against isolated, **unpatched stock MLX** virtual environ
 | **M4 Pro (`48 GB`)** | **`fast-bge-small`** | `fast` (`w1_bge_emb2.json`, `PASS`) | **`0.8280`** | **`563.22`** | **`174,253`** | **`2.40`** | **`6.19×`** vanilla / **`4.71×`** sorted (`-0.78` to `-0.99 GB`) |
 | **M4 Pro (`48 GB`)** | `public-embeddinggemma-2` | `stock_vanilla` / `stock_length_sorted` (`@ 2048`) | `0.9356` / `0.9356` | `30.07` / `34.53` | `9,305` / `10,683` | `3.33` / `3.39` | `1.00×` / `1.00×` |
 | **M4 Pro (`48 GB`)** | **`fast-embeddinggemma-2`** | `fast` (`@ 2048`, `w1_bge_emb2.json`, `PASS`) | **`0.9356`** | **`37.16`** | **`11,496`** | **`2.42`** | **`1.24×`** vanilla / **`1.08×`** sorted (exact nDCG, **`-0.90` to `-0.97 GB`**) |
-| **Base M5 (`24 GB`)** | `public-bge-small` | `stock_vanilla` / `stock_length_sorted` | `0.8259` / `0.8259` | `81.24` / `96.67` | `25,136` / `29,909` | `3.40` / `3.40` | `1.00×` / `1.00×` |
-| **Base M5 (`24 GB`)** | **`fast-bge-small`** | `fast` (`w1_bulk_indexing.json`) | **`0.8280`** | **`765.36`** | **`236,793`** | **`2.06`** | **`9.42×`** vanilla / **`7.92×`** sorted (`-1.34 GB`) |
-| **Base M5 (`24 GB`)** | `public-embeddinggemma-2` | `stock_vanilla` / `stock_length_sorted` | `0.9379` / `0.9379` | `51.04` / `61.32` | `15,791` / `18,971` | `3.46` / `3.46` | `1.00×` / `1.00×` |
-| **Base M5 (`24 GB`)** | **`fast-embeddinggemma-2`** | `fast` (`w1_bulk_indexing.json`) | **`0.9430`** | **`180.04`** | **`55,704`** | **`3.39`** | **`3.53×`** vanilla / **`2.94×`** sorted |
+| **M4 Pro (`48 GB`)** | `public-pplx` | `stock_vanilla` / `stock_length_sorted` (`LongEmbed`) | `0.9970` / `0.9970` | `0.31` / `0.29` | `3,881` / `3,603` | `1.83` / `1.84` | `1.00×` / `1.00×` |
+| **M4 Pro (`48 GB`)** | **`fast-pplx`** | `fast` (`w1_pplx.json`) | **`1.0000`** | **`0.44`** | **`5,581`** | `4.02` | **`1.44×`** vanilla / **`1.55×`** sorted (`+0.30 pp`) |
+| **Base M5 (`24 GB`)** | `public-bge-small` | `stock_vanilla` / `stock_length_sorted` | `0.8259` / `0.8259` | `80.35` / `96.17` | `24,860` / `29,754` | `3.41` / `3.41` | `1.00×` / `1.00×` |
+| **Base M5 (`24 GB`)** | **`fast-bge-small`** | `fast` (`w1_bulk_indexing.json`, `PASS`) | **`0.8280`** | **`763.07`** | **`236,084`** | **`2.06`** | **`9.50×`** vanilla / **`7.93×`** sorted (`-1.34 GB`) |
+| **Base M5 (`24 GB`)** | `public-embeddinggemma-2` | `stock_vanilla` / `stock_length_sorted` | `0.9356` / `0.9356` | `46.00` / `57.01` | `14,231` / `17,638` | `3.52` / `3.47` | `1.00×` / `1.00×` |
+| **Base M5 (`24 GB`)** | **`fast-embeddinggemma-2`** | `fast` (`w1_bulk_indexing.json`, `PASS`) | **`0.9430`** | **`178.10`** | **`55,103`** | **`3.38`** | **`3.87×`** vanilla / **`3.12×`** sorted (`-0.08` to `-0.14 GB`) |
+| **Base M5 (`24 GB`)** | `public-pplx` | `stock_vanilla` / `stock_length_sorted` (`LongEmbed`) | `0.9970` / `0.9970` | `0.47` / `0.47` | `5,911` / `5,942` | `1.74` / `1.75` | `1.00×` / `1.00×` |
+| **Base M5 (`24 GB`)** | **`fast-pplx`** | `fast` (`w1_bulk_indexing.json`, `PASS`) | **`1.0000`** | **`1.05`** | **`13,240`** | `3.08` | **`2.24×`** vanilla / **`2.23×`** sorted (`+0.30 pp`) |
 
-*Note:* The M4 Pro post-`fs-fnne` stock cache also pins `public-pplx` (`stock_vanilla`, capped `LongEmbed`) at `0.9970` nDCG@10 (`0.31 docs/s`, `3,881 tok/s`, `1.83 GB`, `813.5 s` in [`public-pplx__4de29cd7...json`](benchmarks/baselines/m4pro_48gb/public-pplx__4de29cd761e62f27dcbca379728f4c9fd19abcbda6e7e31d4f5949cd741040bd.json)); full paired `fast-pplx` vs `public-pplx` W1 refreshes are queued via `fast-worker`.
+*Note:* Speedups in Workload 1 are computed from exact `wall_sec` in each committed receipt. Both M4 Pro (`14` files) and Base M5 (`6` files) commit their matching unpatched `<stock_pkg>__<sha256>.json` cache records (`omlx_patched=False`).
 
 ### 19.2 Workload 2 — Shared-Prefix 128-Doc Complex JSON ETL (`configs/showcase_128_public_etl.json`)
 
-Committed unpatched stock MLX (`public-gemma4`, `omlx_patched=False`, post-`fs-fnne` compact schema) offline cache baselines on M4 Pro (`48 GB`) establish the four-arm attribution ladder for `make bench-dev` and `make bench-showcase`:
+Committed unpatched stock MLX (`public-gemma4` & `public-qwen3.5`, `omlx_patched=False`, post-`fs-fnne` compact schema) offline cache baselines on M4 Pro (`48 GB`) establish the attribution ladder for `make bench-dev` and `make bench-showcase`:
 
 | Stock Cache Entry (`m4pro_48gb`) | Mode & Batching | Valid & Acc Docs/min | Grounded Acc | Tok/s | Peak GB | Wall (s) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -1249,10 +1253,12 @@ Committed unpatched stock MLX (`public-gemma4`, `omlx_patched=False`, post-`fs-f
 | [`public-gemma4__c2cb50a5...json`](benchmarks/baselines/m4pro_48gb/public-gemma4__c2cb50a5493f7ad1770c57daa4ee21e7dcb796e5f8588726d03208c734524229.json) | `free_decode` (`stock_length_sorted`) | `19.65` | `0.4387` | `295.55` | `14.39` | `189.3` |
 | [`public-gemma4__35778d2f...json`](benchmarks/baselines/m4pro_48gb/public-gemma4__35778d2f407377875b9e0a09e5b60b2acfb37fe281f4b84a0d6a520a44e95d6e.json) | `matched_length` (`stock_vanilla`) | `5.97` | `0.1070` | `221.14` | `15.82` | `140.7` |
 | [`public-gemma4__a7f6d590...json`](benchmarks/baselines/m4pro_48gb/public-gemma4__a7f6d5905d6907482d2ffb3f242ed7358b0cbdba8dcaf087c20bb964a14409f4.json) | `matched_length` (`stock_length_sorted`) | `5.98` | `0.1105` | `220.98` | `14.45` | `140.5` |
+| [`public-qwen3.5__97394423...json`](benchmarks/baselines/m4pro_48gb/public-qwen3.5__973944238d0e234c5680ce19760beded40d0ef970593c90a7baf2b4d409e96df.json) | `free_decode` (`stock_vanilla`) | `6.15` | `0.6404` | `80.58` | `39.31` | `926.2` |
+| [`public-qwen3.5__e9ba2429...json`](benchmarks/baselines/m4pro_48gb/public-qwen3.5__e9ba24295ba8093b664e226a80a7a7122447d19140777316b71d39cf2f7354d0.json) | `free_decode` (`stock_length_sorted`) | `7.80` | `0.6649` | `98.97` | `39.23` | `753.5` |
 
 ### 19.3 Workload 3 — Real 63-PDF Mixed OCR Pipeline (`configs/showcase_mixed_pdf.json`)
 
-Standing corpus of `63` public PDFs (`42` `olmOCR` [`31` born-digital native + `11` scanned] plus `21` `US-Gov` [`17` native + `4` archival scans]; `48` native-routed + `15` OCR-routed pages, `olmOCR` + `US-Gov` TEDS/NED combined score; `PASS` on both Macs with `0` failures and `0` warnings; speedups computed from exact `wall_sec`):
+Standing corpus of `63` public PDFs (`42` `olmOCR` [`31` born-digital native + `11` scanned] plus `21` `US-Gov` [`17` native + `4` archival scans]; `48` native-routed + `15` OCR-routed pages, `olmOCR` + `US-Gov` TEDS/NED combined score; `PASS` on both Macs with `0` failures and `0` warnings; speedups computed from exact `wall_sec`; M4 Pro runs post-`fs-ohbe` + `fs-42jv` weight-matched `OvisOCR3-8bit` on both `fast-ocr` and `public_ovis_mlx_vlm`):
 
 | Host | Arm | Backend | Pages/s | olmOCR | Gov TEDS | Gov NED | Combined | Peak GB | Delta vs. `public_ovis_mlx_vlm` |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -1260,10 +1266,10 @@ Standing corpus of `63` public PDFs (`42` `olmOCR` [`31` born-digital native + `
 | **Base M5 (`24 GB`)** | **`fast_ocr_raster`** | `ovis` | `0.21` | **`0.8239`** | **`0.7958`** | `0.1279` | **`0.8289`** | `8.44` | **`2.92×` faster, `-3.59 GB`, `+9.19 pp`** |
 | **Base M5 (`24 GB`)** | `public_ovis_mlx_vlm` | `ovis` | `0.07` | `0.6627` | `0.7692` | `0.1465` | `0.7370` | `12.03` | `1.00×` baseline |
 | **Base M5 (`24 GB`)** | `public_pypdfium2` | `pypdfium2` | `318.35` | `0.2409` | `0.0000` | `0.2007` | `0.3203` | `0.18` | Fails scans & tables (`-41.67 pp`) |
-| **M4 Pro (`48 GB`)** | **`fast_ocr_auto`** | `auto` | **`0.20`** | `0.7846` | **`0.7958`** | **`0.1188`** | **`0.8115`** | **`9.27`** | **`2.14×` faster, `-2.85 GB`, `+7.33 pp`** |
-| **M4 Pro (`48 GB`)** | **`fast_ocr_raster`** | `ovis` | `0.19` | **`0.8313`** | **`0.7958`** | `0.1251` | **`0.8333`** | `9.19` | **`2.00×` faster, `-2.93 GB`, `+9.51 pp`** |
-| **M4 Pro (`48 GB`)** | `public_ovis_mlx_vlm` | `ovis` | `0.09` | `0.6623` | `0.7692` | `0.1411` | `0.7382` | `12.12` | `1.00×` baseline |
-| **M4 Pro (`48 GB`)** | `public_pypdfium2` | `pypdfium2` | `183.45` | `0.2409` | `0.0000` | `0.2007` | `0.3203` | `0.18` | Fails scans & tables (`-41.79 pp`) |
+| **M4 Pro (`48 GB`)** | **`fast_ocr_auto`** | `auto` | **`0.18`** | `0.8084` | **`0.7958`** | **`0.1195`** | **`0.8233`** | **`8.31`** | **`4.12×` faster, `-4.15 GB`, `+4.86 pp`** |
+| **M4 Pro (`48 GB`)** | **`fast_ocr_raster`** | `ovis` | `0.14` | **`0.8313`** | **`0.7958`** | `0.1237` | **`0.8337`** | `8.64` | **`3.29×` faster, `-3.81 GB`, `+5.90 pp`** |
+| **M4 Pro (`48 GB`)** | `public_ovis_mlx_vlm` | `ovis` | `0.04` | `0.7315` | `0.7611` | `0.1254` | `0.7747` | `12.46` | `1.00×` baseline (weight-matched) |
+| **M4 Pro (`48 GB`)** | `public_pypdfium2` | `pypdfium2` | `134.91` | `0.2409` | `0.0000` | `0.2007` | `0.3203` | `0.18` | Fails scans & tables (`-45.44 pp`) |
 
 ### 19.4 Workload 4 — Batch & Context Capacity Cliff Sweep (`m4pro_48gb/w4_capacity_cliff.json`)
 
@@ -1324,14 +1330,15 @@ On **Base M5 (`24 GB`)**, `fast-qwen4` runs `B=1` inside `18.91 GB` peak with `0
 |---|---|
 | [`benchmarks/pareto_showcase.svg`](benchmarks/pareto_showcase.svg) | Validated 5-Workload Showcase Pareto Frontier SVG (`Accuracy vs. Throughput`, bubble = 4-bucket Peak GB) (`Section 19`) |
 | [`benchmarks/baselines/m4pro_48gb/fast_silicon_showcase.json`](benchmarks/baselines/m4pro_48gb/fast_silicon_showcase.json) | M4 Pro (`48 GB`, `omlx_patched=False`) merged Showcase receipt (`W1`, `W3`, `W4`, `W5`, `PASS`) (`Section 19`) |
-| [`benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json`](benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json) | M4 Pro post-`fs-fnne` W1 Bulk Indexing (`fast-bge-small` + `fast-embeddinggemma-2 @ 2048` vs unpatched stock MLX) (`Section 19.1`) |
-| [`benchmarks/baselines/m4pro_48gb/w3_mixed_pdf_ocr.json`](benchmarks/baselines/m4pro_48gb/w3_mixed_pdf_ocr.json) | M4 Pro standing 63-PDF W3 Mixed OCR (`fast_ocr_auto`, `fast_ocr_raster`, `public_ovis_mlx_vlm`, `public_pypdfium2`) (`Section 19.3`) |
+| [`benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json`](benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json) · [`w1_pplx.json`](benchmarks/baselines/m4pro_48gb/w1_pplx.json) | M4 Pro post-`fs-fnne` W1 Bulk Indexing (`fast-bge-small`, `fast-embeddinggemma-2 @ 2048`, and `fast-pplx` `1.0000` nDCG@10 vs unpatched stock MLX) (`Section 19.1`) |
+| [`benchmarks/baselines/m4pro_48gb/w3_mixed_pdf_ocr.json`](benchmarks/baselines/m4pro_48gb/w3_mixed_pdf_ocr.json) | M4 Pro standing 63-PDF W3 Mixed OCR post-`fs-ohbe` + `fs-42jv` (`fast_ocr_auto` `4.12×` faster, `-4.15 GB`, `+4.86 pp` vs weight-matched `public_ovis_mlx_vlm`) (`Section 19.3`) |
 | [`benchmarks/baselines/m4pro_48gb/w4_capacity_cliff.json`](benchmarks/baselines/m4pro_48gb/w4_capacity_cliff.json) | M4 Pro W4 Capacity Cliff Sweep (`B=1..128`, `2K..32K`, `PASS`) (`Section 19.4`) |
 | [`benchmarks/baselines/m4pro_48gb/cpu_hybrid_100k.json`](benchmarks/baselines/m4pro_48gb/cpu_hybrid_100k.json) | M4 Pro (`14` CPUs) post-`fs-2cf3` `100K × 1024D` CPU Hybrid Search (`0.0 GB` GPU, `1.0000` R@10) (`Section 19.5`) |
 | [`benchmarks/baselines/m4pro_48gb/qwen4_vs_stock_head_to_head.json`](benchmarks/baselines/m4pro_48gb/qwen4_vs_stock_head_to_head.json) | M4 Pro `qwen4-hard --vs-stock-mlx` head-to-head (`fast-qwen4` 5/5 outcome suites `PASS` in `1,038 s` vs `public-qwen4` `1,800 s` timeout) (`Section 19.6`) |
 | [`benchmarks/baselines/m4pro_48gb/dev_loop_fast_gemma4.json`](benchmarks/baselines/m4pro_48gb/dev_loop_fast_gemma4.json) · [`dev_loop_fast_qwen3.json`](benchmarks/baselines/m4pro_48gb/dev_loop_fast_qwen3.json) · [`dev_loop_fast_qwen4.json`](benchmarks/baselines/m4pro_48gb/dev_loop_fast_qwen4.json) | M4 Pro Tri-Modal Dev-Loop receipts (`fast-gemma4` `60.6 s PASS`, `fast-qwen3` `328.0 s PASS`, `fast-qwen4` `401.1 s`) (`Section 19.7`) |
-| [`benchmarks/baselines/m4pro_48gb/`](benchmarks/baselines/m4pro_48gb/) (`9` `<stock_pkg>__<sha256>.json` files) | Content-addressed offline stock MLX cache entries (`public-bge-small`, `public-embeddinggemma-2`, `public-gemma4`, `public-pplx`, `omlx_patched=False`) (`Section 19.1–19.2`) |
-| [`benchmarks/baselines/m5_24gb/w1_bulk_indexing.json`](benchmarks/baselines/m5_24gb/w1_bulk_indexing.json) | Base M5 (`24 GB`, `omlx_patched=False`) W1 Bulk Indexing (`fast-bge-small` `9.42×`/`7.92×`, `fast-embeddinggemma-2` `3.53×`/`2.94×`) (`Section 19.1`) |
+| [`benchmarks/baselines/m4pro_48gb/`](benchmarks/baselines/m4pro_48gb/) (`14` `<stock_pkg>__<sha256>.json` files) | M4 Pro content-addressed offline stock MLX cache (`public-bge-small`, `public-embeddinggemma-2`, `public-gemma4`, `public-qwen3.5`, `public-pplx`, `public-ovis-mlx-vlm`, `public-pypdfium2`, `omlx_patched=False`) (`Section 19.1–19.3`) |
+| [`benchmarks/baselines/m5_24gb/w1_bulk_indexing.json`](benchmarks/baselines/m5_24gb/w1_bulk_indexing.json) | Base M5 (`24 GB`, `omlx_patched=False`) post-`fs-fnne` W1 Bulk Indexing (`PASS` all 3 encoders: `fast-bge-small` `9.50×`/`7.93×`, `fast-embeddinggemma-2` `3.87×`/`3.12×`, `fast-pplx` `1.0000` nDCG@10 `2.24×`/`2.23×`) (`Section 19.1`) |
+| [`benchmarks/baselines/m5_24gb/`](benchmarks/baselines/m5_24gb/) (`6` `<stock_pkg>__<sha256>.json` files) | Base M5 content-addressed offline stock MLX cache (`public-bge-small`, `public-embeddinggemma-2`, `public-pplx`, `omlx_patched=False`) (`Section 19.1`) |
 | [`benchmarks/baselines/m5_24gb/w3_mixed_pdf_ocr.json`](benchmarks/baselines/m5_24gb/w3_mixed_pdf_ocr.json) | Base M5 standing 63-PDF W3 Mixed OCR (`fast_ocr_auto` `3.06×` faster, `-4.09 GB`, `+7.49 pp` vs `public_ovis_mlx_vlm`) (`Section 19.3`) |
 | [`benchmarks/baselines/m5_24gb/cpu_hybrid_100k.json`](benchmarks/baselines/m5_24gb/cpu_hybrid_100k.json) | Base M5 (`10` CPUs) post-`fs-2cf3` `100K × 1024D` CPU Hybrid Search (`0.0 GB` GPU, `44.95×` `ivfpq4d` Q=1) (`Section 19.5`) |
 | [`benchmarks/baselines/m5_24gb/dev_loop_fast_gemma4.json`](benchmarks/baselines/m5_24gb/dev_loop_fast_gemma4.json) · [`dev_loop_fast_qwen3.json`](benchmarks/baselines/m5_24gb/dev_loop_fast_qwen3.json) · [`dev_loop_fast_qwen4.json`](benchmarks/baselines/m5_24gb/dev_loop_fast_qwen4.json) | Base M5 Tri-Modal Dev-Loop receipts (`fast-gemma4` `32.4 s`, `fast-qwen3` `132.8 s`, `fast-qwen4` isolated) (`Section 19.7`) |
