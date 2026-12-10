@@ -24,7 +24,6 @@ from fast_shared.grammar import (
     WhitespaceGuardedMatcher,
     get_canon_bpe_profile,
     get_whitespace_profile,
-    take_ff_prefix,
     validate_json_against_schema,
 )
 from fast_ocr.ovis_engine import (
@@ -49,15 +48,16 @@ def _force_mlx_cpu() -> Any:
 
 
 class _DeepCopyAndRollbackSpyMatcher:
-    """Matcher spy counting `deep_copy()` and `rollback()` invocations while forwarding all operations."""
+    """Matcher spy counting `deep_copy()`, `rollback()`, and `unsafe_compute_mask_ptr()` invocations."""
 
-    __slots__ = ("_inner", "deep_copy_calls", "rollback_calls", "rollback_tokens")
+    __slots__ = ("_inner", "deep_copy_calls", "rollback_calls", "rollback_tokens", "mask_ptr_calls")
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
         self.deep_copy_calls = 0
         self.rollback_calls = 0
         self.rollback_tokens = 0
+        self.mask_ptr_calls = 0
 
     def validate_tokens(self, tokens: Sequence[int]) -> Any:
         return self._inner.validate_tokens(tokens)
@@ -81,6 +81,7 @@ class _DeepCopyAndRollbackSpyMatcher:
         return list(self._inner.compute_ff_tokens())
 
     def unsafe_compute_mask_ptr(self, ptr: int, nbytes: int) -> None:
+        self.mask_ptr_calls += 1
         self._inner.unsafe_compute_mask_ptr(ptr, nbytes)
 
     def is_stopped(self) -> bool:
@@ -918,9 +919,14 @@ def test_ovis_gaad_wrapped_matchers_exception_rollback_and_tok_cap_excess_rollba
                     m, CanonBPEGuard(canon_prof, eos_token_id=tok.eos_token_id), enforce_dynamic=True
                 )
             else:
-                std_m = llguidance.LLMatcher(ltok, gh.gram)
+                # Broader `{"type": "object"}` standard grammar genuinely exercises narrow-vs-broad
+                # `compute_ff_tokens()` truncation and `_sync_history` rollback!
+                broad_gram = llguidance.JsonCompiler(separators=(",", ":"), whitespace_flexible=False).compile(
+                    json.dumps({"type": "object"})
+                )
+                std_m = llguidance.LLMatcher(ltok, broad_gram)
                 if gh.upfront_ff:
-                    std_m.consume_tokens(gh.upfront_ff)
+                    assert std_m.try_consume_tokens(gh.upfront_ff) == len(gh.upfront_ff)
                 inner = SyncMatcher(m, std_m)
             return _DeepCopyAndRollbackSpyMatcher(inner)
 
@@ -1133,7 +1139,40 @@ def test_ovis_gaad_conf_session_parity_with_spliced_ff_cpu(monkeypatch: pytest.M
     assert res_zc.raw_text == res_ar.raw_text == target_json
     assert zc_spies[0].deep_copy_calls == 0
     assert res_zc.timings.accepted_draft_tokens > 0
-    assert res_zc.metadata.get("logprob_confidence") == res_ar.metadata.get("logprob_confidence")
+    conf_ar = res_ar.metadata.get("logprob_confidence")
+    conf_zc = res_zc.metadata.get("logprob_confidence")
+    assert conf_ar is not None and conf_zc is not None
+    assert conf_zc["n_tokens"] > 0
+    assert conf_zc == conf_ar
+
+    # Also exercise a draft-mismatch path under `collect_logprob_confidence=True` (draft_k=6 so `Alice` is inside
+    # the draft window after spliced FF `","second":"`, then model emits `Bob != Alice`, triggering KV rewind!).
+    mismatch_json = '{"first":"LATTE","second":"Bob","count":99}'
+    mismatch_ids = tok.encode(mismatch_json)
+
+    ar_mis_spies: list[_DeepCopyAndRollbackSpyMatcher] = []
+    _patch_spy_grammar_helper(monkeypatch, ar_mis_spies)
+    lm_mis_ar = _ScriptedOvisLM(tok.vocab_size, mismatch_ids, eos_token_id=tok.eos_token_id, prompt_len=prompt_len)
+    res_mis_ar = _build_engine(tok, lm_mis_ar, monkeypatch, draft_k=6).ocr_image(
+        img, schema=schema, speculative="off", collect_logprob_confidence=True, pre_analysis=pre_vis
+    )
+
+    zc_mis_spies: list[_DeepCopyAndRollbackSpyMatcher] = []
+    _patch_spy_grammar_helper(monkeypatch, zc_mis_spies)
+    lm_mis_zc = _ScriptedOvisLM(tok.vocab_size, mismatch_ids, eos_token_id=tok.eos_token_id, prompt_len=prompt_len)
+    res_mis_zc = _build_engine(tok, lm_mis_zc, monkeypatch, draft_k=6).ocr_image(
+        img, schema=schema, speculative="vision+self", collect_logprob_confidence=True, pre_analysis=pre_vis
+    )
+
+    assert res_mis_zc.raw_text == res_mis_ar.raw_text == mismatch_json
+    assert zc_mis_spies[0].deep_copy_calls == 0
+    assert res_mis_zc.timings.drafted_tokens > res_mis_zc.timings.accepted_draft_tokens > 0
+    assert lm_mis_zc.last_cache is not None and lm_mis_zc.last_cache.rewind_calls > 0
+    conf_mis_ar = res_mis_ar.metadata.get("logprob_confidence")
+    conf_mis_zc = res_mis_zc.metadata.get("logprob_confidence")
+    assert conf_mis_ar is not None and conf_mis_zc is not None
+    assert conf_mis_zc["n_tokens"] > 0
+    assert conf_mis_zc == conf_mis_ar
 
 
 def test_ovis_gaad_defense_in_depth_stopped_early_and_unspliced_ff_mismatch_cpu(
@@ -1203,3 +1242,157 @@ def test_ovis_gaad_defense_in_depth_stopped_early_and_unspliced_ff_mismatch_cpu(
     assert res_zc2.timings.drafted_tokens > 0
     assert zc_spies2[0].deep_copy_calls == 0
     assert zc_spies2[0].is_stopped() is True and zc_spies2[0].is_accepting() is True
+
+
+def test_ovis_gaad_blind_review_p1_rollback_cap_const_tail_and_unpruned_mask_skip_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressions for Blind Review P1 #2 (`_effective_rollback_cap`), P1 #3(a) (stopping FF tail), and P1 #3(b) (unpruned mask skip)."""
+    tok = _MergedOCRByteTokenizer()
+    ltok = tok.llguidance_tokenizer()
+    ws_prof = get_whitespace_profile(ltok)
+    new_to_old = np.arange(tok.vocab_size, dtype=np.int32)
+
+    # P1 #2: Direct `_trim_json_drafts_for_verify_b1` call with `> 256` tokens MUST clamp to `_effective_rollback_cap`
+    # so `WhitespaceGuardedMatcher._HISTORY_LIMIT` (256) never overflows and pre-call `run`/`_history` stay intact!
+    schema_ws = {
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"],
+        "additionalProperties": False,
+    }
+    gh_ws = GrammarHelper(tok, schema_ws, whitespace_flexible=True)
+    ws_guard = WhitespaceGuard(limit=512, profile=ws_prof)
+    m_ws = _DeepCopyAndRollbackSpyMatcher(
+        WhitespaceGuardedMatcher(llguidance.LLMatcher(ltok, gh_ws.gram), ws_guard)
+    )
+    t_lb = tok.encode("{")[0]
+    t_sp = tok.encode(" ")[0]
+    assert m_ws.try_consume_tokens([t_lb, t_sp, t_sp]) == 3  # pre-existing run == 2
+    assert ws_guard.run == 2
+    hist_before = list(ws_guard._history)
+    mask_before = _mask_u32(m_ws, tok.vocab_size)
+
+    # Sub-limit call preserves even full `_history` identically; >256 call clamps to 256 so `(in_string, escaped, run)`
+    # is preserved without triggering `WhitespaceGuard.reset()` (which would corrupt `run` from 2 to 0)!
+    trimmed_ws_short = _trim_json_drafts_for_verify_b1(
+        m_ws,
+        gh_ws,
+        [t_sp] * 10,
+        stop_ids=tok.stop_token_ids,
+        new_to_old=None,
+    )
+    assert len(trimmed_ws_short) == 10
+    assert (ws_guard.in_string, ws_guard.escaped, ws_guard.run) == (False, False, 2)
+    assert ws_guard._history == hist_before
+
+    trimmed_ws = _trim_json_drafts_for_verify_b1(
+        m_ws,
+        gh_ws,
+        [t_sp] * 300,
+        stop_ids=tok.stop_token_ids,
+        new_to_old=None,
+    )
+    assert len(trimmed_ws) == 256  # clamped cleanly to `_HISTORY_LIMIT`!
+    assert (ws_guard.in_string, ws_guard.escaped, ws_guard.run) == (False, False, 2)
+    assert m_ws.deep_copy_calls == 0
+    assert np.array_equal(_mask_u32(m_ws, tok.vocab_size), mask_before)
+
+    # P1 #3(b): Unpruned full vocab (`new_to_old=None` or `old_to_new=None` with `len(new_to_old) == vocab_size`)
+    # MUST NOT invoke `unsafe_compute_mask_ptr` during `_trim_json_drafts_for_verify_b1`!
+    schema_unpruned = {
+        "type": "object",
+        "properties": {"first": {"type": "string"}, "second": {"type": "string"}},
+        "required": ["first", "second"],
+        "additionalProperties": False,
+    }
+    gh_u = GrammarHelper(tok, schema_unpruned, new_to_old=new_to_old)
+    m_u = _DeepCopyAndRollbackSpyMatcher(gh_u.new_matcher())
+    t_colon_q = tok.encode('":"')[0]
+    t_latte = tok.encode("LATTE")[0]
+    t_comma_q = tok.encode('","')[0]
+    assert m_u.consume_token(t_colon_q) is True
+    m_u.mask_ptr_calls = 0
+    trimmed_u = _trim_json_drafts_for_verify_b1(
+        m_u,
+        gh_u,
+        [t_latte, t_comma_q],
+        stop_ids=tok.stop_token_ids,
+        new_to_old=None,
+    )
+    assert trimmed_u == [t_latte, t_comma_q]
+    assert m_u.mask_ptr_calls == 0
+    assert m_u.deep_copy_calls == 0
+
+    # P1 #3(a): Multi-token trailing `const` FF tail (`{"first":"LATTE","second":"Alice"}` with `const: "Alice"`):
+    # `_trim_json_drafts_for_verify_b1` trims the entire trailing stopping FF span + triggering token so
+    # `ocr_image` finishes in 1 pass with exact AR `cache.offset` parity and 0 wasted forward tokens!
+    schema_const_tail = {
+        "type": "object",
+        "properties": {
+            "first": {"type": "string"},
+            "second": {"const": "Alice"},
+        },
+        "required": ["first", "second"],
+        "additionalProperties": False,
+    }
+    tail_json = '{"first":"LATTE","second":"Alice"}'
+    tail_ids = tok.encode(tail_json)
+    gh_ct = GrammarHelper(tok, schema_const_tail, new_to_old=new_to_old)
+    m_ct = _DeepCopyAndRollbackSpyMatcher(gh_ct.new_matcher())
+    assert m_ct.consume_token(t_colon_q) is True
+    raw_ct = _filter_json_safe_drafts(
+        m_ct,
+        gh_ct,
+        [t_latte, t_comma_q],
+        vocab_size=tok.vocab_size,
+        stop_ids=tok.stop_token_ids,
+        new_to_old=new_to_old,
+        splice_ff=True,
+        max_total_len=16,
+        require_safe_bonus_slot=False,
+    )
+    trimmed_ct = _filter_json_safe_drafts(
+        m_ct,
+        gh_ct,
+        [t_latte, t_comma_q],
+        vocab_size=tok.vocab_size,
+        stop_ids=tok.stop_token_ids,
+        new_to_old=new_to_old,
+        splice_ff=True,
+        max_total_len=16,
+        require_safe_bonus_slot=True,
+    )
+    # `raw_ct` includes `LATTE` + `","` + full stopping const FF `second":"Alice"}` (len >= 5);
+    # `trimmed_ct` trims the entire stopping FF suffix + triggering `","`, leaving just `[t_latte]`!
+    assert len(raw_ct) >= 5
+    assert trimmed_ct == [t_latte]
+    assert m_ct.deep_copy_calls == 0
+
+    # End-to-end `ocr_image` on `schema_const_tail` matches AR `raw_text`, `generated_tokens`, and exact `cache.offset`!
+    prompt_len = 8
+    img = Image.new("RGB", (64, 64), (255, 255, 255))
+    pre_vis = _make_pre_vision(tail_json)
+
+    ar_ct_spies: list[_DeepCopyAndRollbackSpyMatcher] = []
+    _patch_spy_grammar_helper(monkeypatch, ar_ct_spies)
+    lm_ct_ar = _ScriptedOvisLM(tok.vocab_size, tail_ids, eos_token_id=tok.eos_token_id, prompt_len=prompt_len)
+    res_ct_ar = _build_engine(tok, lm_ct_ar, monkeypatch, draft_k=4, max_tokens=64).ocr_image(
+        img, schema=schema_const_tail, speculative="off", pre_analysis=pre_vis
+    )
+
+    zc_ct_spies: list[_DeepCopyAndRollbackSpyMatcher] = []
+    _patch_spy_grammar_helper(monkeypatch, zc_ct_spies)
+    lm_ct_zc = _ScriptedOvisLM(tok.vocab_size, tail_ids, eos_token_id=tok.eos_token_id, prompt_len=prompt_len)
+    res_ct_zc = _build_engine(tok, lm_ct_zc, monkeypatch, draft_k=4, max_tokens=64).ocr_image(
+        img, schema=schema_const_tail, speculative="vision+self", pre_analysis=pre_vis
+    )
+
+    assert res_ct_zc.raw_text == res_ct_ar.raw_text == tail_json
+    assert res_ct_zc.finish_reason == res_ct_ar.finish_reason == "stop"
+    assert res_ct_zc.timings.generated_tokens == res_ct_ar.timings.generated_tokens
+    assert res_ct_zc.timings.drafted_tokens == 1 and res_ct_zc.timings.accepted_draft_tokens == 1
+    assert lm_ct_zc.forward_calls < lm_ct_ar.forward_calls
+    assert lm_ct_zc.last_cache is not None and lm_ct_ar.last_cache is not None
+    assert lm_ct_zc.last_cache.offset == lm_ct_ar.last_cache.offset
+    assert zc_ct_spies[0].deep_copy_calls == 0

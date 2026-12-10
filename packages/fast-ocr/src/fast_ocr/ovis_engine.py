@@ -32,7 +32,15 @@ from fast_shared.grammar import (
     sample_unconstrained,
     take_ff_prefix,
 )
-from fast_shared.pld_drafter import filter_drafts_with_grammar
+try:
+    from fast_shared.grammar import _effective_rollback_cap
+except ImportError:  # pragma: no cover
+    def _effective_rollback_cap(_matcher: Any, requested_cap: int) -> int:
+        return max(0, int(requested_cap))
+from fast_shared.pld_drafter import (
+    _matcher_has_any_pruned_token as _shared_matcher_has_any_pruned_token,
+    filter_drafts_with_grammar,
+)
 from fast_shared.kv_quant import KVMode, normalize_kv_mode
 from fast_qwen3.kernels import gpu_argmax_conf, gpu_argmax_nan, stats_to_logprob_margin
 from fast_qwen3.model import FastQwen3Model, Qwen3Config
@@ -688,59 +696,44 @@ def _matcher_supports_zero_clone(matcher: Any) -> bool:
     )
 
 
-def _matcher_has_any_pruned_token(
+def _bonus_slot_has_allowed_token(
     matcher: Any,
     json_gram: Any,
     new_to_old: np.ndarray | None,
 ) -> bool:
-    """Return True if at least one token in `new_to_old` is legal under `matcher`."""
-    _ = new_to_old
+    """Return True if the bonus slot has an allowed token without scanning full unpruned bitmasks."""
     if json_gram is None:
         return True
-    mask_lock = getattr(json_gram, "_mask_lock", None)
-    mask_ptr = getattr(json_gram, "_mask_ptr", None)
-    mask_nbytes = getattr(json_gram, "_mask_nbytes", None)
-    mask_buf = getattr(json_gram, "_mask_buf", None)
-    k_word = getattr(json_gram, "k_word", None)
-    k_bit = getattr(json_gram, "k_bit", None)
-    if (
-        mask_lock is not None
-        and mask_ptr is not None
-        and mask_nbytes is not None
-        and mask_buf is not None
-        and k_word is not None
-        and k_bit is not None
-    ):
-        with mask_lock:
-            matcher.unsafe_compute_mask_ptr(mask_ptr, mask_nbytes)
-            allowed = ((mask_buf[k_word] >> k_bit) & 1) != 0
-            return bool(np.any(allowed))
-    probe_fn = getattr(json_gram, "has_any_allowed", None)
-    if callable(probe_fn):
-        return bool(probe_fn(matcher))
-    return True
+    if new_to_old is None:
+        probe_fn = getattr(json_gram, "has_any_allowed", None)
+        return bool(probe_fn(matcher)) if callable(probe_fn) else True
+    return bool(_shared_matcher_has_any_pruned_token(matcher, json_gram, new_to_old))
 
 
 def _trim_json_drafts_for_verify_b1(
     json_matcher: Any,
     json_gram: Any,
-    drafts: list[int],
+    drafts: Sequence[int],
     *,
     stop_ids: AbstractSet[int],
-    new_to_old: np.ndarray,
+    new_to_old: np.ndarray | None = None,
 ) -> list[int]:
     """Trim trailing draft tokens that stop the matcher or expose a pruned-vocab dead-end at the bonus slot.
 
-    Operates strictly in-place via non-poisoning FF replay + `try_consume_tokens` + `rollback()`
-    (zero `deep_copy()` calls). Safe even if called directly with arbitrary candidate tokens.
+    Operates strictly in-place via non-poisoning FF replay + `try_consume_tokens` + `rollback()`,
+    bounded by `_effective_rollback_cap` (zero `deep_copy()` calls, never overflows guard history).
     """
     if not drafts or json_matcher is None:
-        return drafts
+        return list(drafts) if drafts else []
+    rb_cap = _effective_rollback_cap(json_matcher, len(drafts))
+    if rb_cap <= 0:
+        return []
+    n_d = min(len(drafts), rb_cap)
     trimmed: list[int] = []
+    trimmed_is_ff: list[bool] = []
     consumed = 0
     try:
         idx = 0
-        n_d = len(drafts)
         while idx < n_d and not json_matcher.is_stopped():
             ff = take_ff_prefix(json_matcher, stop_ids)
             if ff:
@@ -753,6 +746,7 @@ def _trim_json_drafts_for_verify_b1(
                         break
                     consumed += m_ff
                     trimmed.extend(chunk)
+                    trimmed_is_ff.extend([True] * m_ff)
                     idx += m_ff
                     continue
             dt = int(drafts[idx])
@@ -760,25 +754,42 @@ def _trim_json_drafts_for_verify_b1(
                 break
             consumed += 1
             trimmed.append(dt)
+            trimmed_is_ff.append(False)
             idx += 1
 
         while consumed > 0:
             if json_matcher.is_stopped():
-                # Let `verify_draft_sequence_b1`'s bonus slot emit the final stopping token directly
-                # (1 fewer forward-pass token and exact AR KV-cache offset parity).
-                json_matcher.rollback(1)
-                consumed -= 1
-                trimmed.pop()
+                # If a trailing deterministic FF span led straight to `is_stopped()`, pop that entire
+                # stopping FF suffix plus its single triggering model token so `verify_draft_sequence_b1`'s
+                # bonus slot emits the triggering token and post-verify appends the stopping FF in 1 pass
+                # without feeding trailing FF tokens into `forward_hidden` or advancing KV cache past AR.
+                if trimmed_is_ff[-1]:
+                    while consumed > 0 and trimmed_is_ff[-1]:
+                        json_matcher.rollback(1)
+                        consumed -= 1
+                        trimmed.pop()
+                        trimmed_is_ff.pop()
+                    if consumed > 0:
+                        json_matcher.rollback(1)
+                        consumed -= 1
+                        trimmed.pop()
+                        trimmed_is_ff.pop()
+                else:
+                    json_matcher.rollback(1)
+                    consumed -= 1
+                    trimmed.pop()
+                    trimmed_is_ff.pop()
                 continue
             if take_ff_prefix(json_matcher, stop_ids):
                 break
-            if _matcher_has_any_pruned_token(json_matcher, json_gram, new_to_old):
+            if _bonus_slot_has_allowed_token(json_matcher, json_gram, new_to_old):
                 break
             # Bonus slot after `trimmed` has neither deterministic FF nor any pruned-vocab allowed token,
             # so `verify_draft_sequence_b1` (`hidden_1d=None`) cannot run full-vocab fallback there.
             json_matcher.rollback(1)
             consumed -= 1
             trimmed.pop()
+            trimmed_is_ff.pop()
     finally:
         if consumed > 0:
             json_matcher.rollback(consumed)
@@ -792,7 +803,7 @@ def _filter_json_safe_drafts(
     *,
     vocab_size: int,
     stop_ids: AbstractSet[int] = (),
-    new_to_old: np.ndarray,
+    new_to_old: np.ndarray | None = None,
     old_to_new: np.ndarray | None = None,
     splice_ff: bool = False,
     max_total_len: int | None = None,
@@ -817,12 +828,13 @@ def _filter_json_safe_drafts(
         max_total_len=(max_total_len if use_splice else None),
     )
     if use_splice and require_safe_bonus_slot and safe:
+        is_pruned = old_to_new is not None or (new_to_old is not None and len(new_to_old) < int(vocab_size))
         safe = _trim_json_drafts_for_verify_b1(
             json_matcher,
             json_gram,
             safe,
             stop_ids=stop_ids,
-            new_to_old=new_to_old,
+            new_to_old=(new_to_old if is_pruned else None),
         )
     return safe
 
