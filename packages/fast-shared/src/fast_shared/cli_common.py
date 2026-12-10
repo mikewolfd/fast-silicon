@@ -465,7 +465,7 @@ def run_index_command(args: argparse.Namespace, make_engine: Callable[[argparse.
                 "codec": args.codec,
                 "doc_ids": doc_ids,
                 "use_metal": False if args.no_metal else None,
-                "fallback_to_e8": bool(args.no_metal and args.codec == "l5_r4" and l5_cm == "none"),
+                "fallback_to_e8": False,
                 "encode_mode": args.mode,
             }
             if accepts_kwarg(eng.build_compressed_index, "l5_compand_mode"):

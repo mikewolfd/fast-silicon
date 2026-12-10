@@ -1261,3 +1261,77 @@ def test_compact_retrieval_index_allow_bitset_fastpath_parity_and_dispatch_cpu(
         assert mi.shape == (3,) and ms.shape == (3,)
         assert set(mi.tolist()).issubset({1, 3, 5, 7})
         assert int(mi[0]) == 3
+
+
+def test_compact_retrieval_index_nan_safety_and_dense_boundary_ties_cpu() -> None:
+    """Verify `_exact_topk_row` NaN-skipping and deterministic smallest-doc-ID tie-breaking across
+    filtered & unfiltered `fp32`, `fp16`, and `int8` (NumPy backend)."""
+    from fast_shared.retrieval_index import CompactRetrievalIndex, _exact_topk_row
+
+    # 1. Direct _exact_topk_row edge cases: partial NaN (< eff_k finite), all NaN, and boundary ties
+    ids = np.array([2, 5, 11, 17, 23, 31], dtype=np.int32)
+    row_partial_nan = np.array([np.nan, 0.5, np.nan, 0.5, np.nan, np.nan], dtype=np.float32)
+    ti_p, ts_p = _exact_topk_row(row_partial_nan, ids, eff_k=4)
+    np.testing.assert_array_equal(ti_p, np.array([5, 17], dtype=np.int32))
+    np.testing.assert_array_equal(ts_p, np.array([0.5, 0.5], dtype=np.float32))
+
+    row_all_nan = np.full((6,), np.nan, dtype=np.float32)
+    ti_a, ts_a = _exact_topk_row(row_all_nan, ids, eff_k=4)
+    assert ti_a.size == 0 and ts_a.size == 0
+
+    row_ties = np.array([0.8, 0.8, 0.8, 0.9, 0.8, 0.1], dtype=np.float32)
+    ti_t, ts_t = _exact_topk_row(row_ties, ids, eff_k=3)
+    np.testing.assert_array_equal(ti_t, np.array([17, 2, 5], dtype=np.int32))
+    np.testing.assert_allclose(ts_t, np.array([0.9, 0.8, 0.8], dtype=np.float32), atol=0.0)
+
+    # 2. End-to-end filtered & unfiltered dense fp32/fp16 and int8(numpy) with boundary ties + NaN scores
+    rng = np.random.default_rng(20261211)
+    n_docs, dim, k = 64, 64, 5
+    base_docs = _unit_vecs(rng, n_docs, dim)
+    # Create an exact tie group at identical vector base_docs[4] so rank k boundary sits inside the tie group
+    tie_ids = [4, 12, 20, 28, 36, 44, 52]
+    for tid in tie_ids[1:]:
+        base_docs[tid] = base_docs[4]
+    q = base_docs[4]
+    allow_mask = np.zeros((n_docs,), dtype=np.bool_)
+    allow_mask[[12, 20, 28, 36, 44, 52, 0, 1, 2]] = True
+
+    for mode in ("fp32", "fp16", "int8"):
+        idx = CompactRetrievalIndex(base_docs, mode=mode, cpu_backend="numpy", use_neon=False)  # type: ignore[arg-type]
+        # Unfiltered: smallest 5 IDs from tie_ids MUST win deterministically
+        ui, us = idx.search(q, k=k)
+        np.testing.assert_array_equal(ui, np.array([4, 12, 20, 28, 36], dtype=np.int32))
+        assert float(np.max(us) - np.min(us)) == 0.0
+        # Filtered (excluding doc 4): smallest 5 allowed tie IDs MUST win deterministically
+        fi, fs = idx.search(q, k=k, allow_mask=allow_mask)
+        np.testing.assert_array_equal(fi, np.array([12, 20, 28, 36, 44], dtype=np.int32))
+        assert float(np.max(fs) - np.min(fs)) == 0.0
+
+    # 3. NaN-corrupted dense_vecs & scores: never crash, skip NaNs, pad remaining slots with (-1, -1e30)
+    for mode in ("fp32", "fp16"):
+        nan_docs = base_docs.copy()
+        # Keep only 2 non-NaN docs (indices 10 and 30)
+        nan_docs[:] = np.nan
+        nan_docs[10] = base_docs[10]
+        nan_docs[30] = base_docs[30]
+        idx_nan = CompactRetrievalIndex(nan_docs, mode=mode, cpu_backend="numpy", use_neon=False)  # type: ignore[arg-type]
+        ui, us = idx_nan.search(base_docs[10], k=k)
+        assert int(ui[0]) == 10 and int(ui[1]) == 30
+        assert np.all(ui[2:] == -1) and np.all(us[2:] == np.float32(-1e30))
+
+        # Filtered subset containing only 1 non-NaN doc (30) + 3 NaN docs
+        fi, fs = idx_nan.search(base_docs[10], k=k, allow_ids=[0, 1, 2, 30])
+        assert int(fi[0]) == 30
+        assert np.all(fi[1:] == -1) and np.all(fs[1:] == np.float32(-1e30))
+
+        # Filtered subset with ALL NaNs -> all (-1, -1e30), zero ValueError
+        ai, a_s = idx_nan.search(base_docs[10], k=k, allow_ids=[0, 1, 2, 3])
+        assert np.all(ai == -1) and np.all(a_s == np.float32(-1e30))
+
+    # 4. NaN score row in int8 unfiltered numpy fallback (via NaN scale) skips NaN rows cleanly
+    idx_i8_nan = CompactRetrievalIndex(base_docs[:8], mode="int8", cpu_backend="numpy", use_neon=False)
+    assert idx_i8_nan.scales_f16 is not None
+    idx_i8_nan.scales_f16[:] = np.float16(np.nan)
+    idx_i8_nan.scales_f16[3] = np.float16(0.01)
+    ni, ns = idx_i8_nan.search(base_docs[3], k=4)
+    assert int(ni[0]) == 3 and np.all(ni[1:] == -1) and np.all(ns[1:] == np.float32(-1e30))

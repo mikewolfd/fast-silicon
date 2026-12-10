@@ -1285,9 +1285,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         lock_ctx = _outer_gpu_lock(args.lock_path, min_free_mem_gib=args.min_free_mem_gib)
         try:
             with lock_ctx as lock_info:
-                from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
-
-                maybe_dvfs_prewarm_from_env()
                 default_extras = _PACKAGE_DEFAULT_EXTRA_FLAGS.get(plan["manifest_profile"], {})
                 cooldown = max(0.0, float(args.cooldown_sec))
                 pkgs = plan["outcome_packages"]

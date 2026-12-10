@@ -2674,14 +2674,19 @@ class LiveMemoryGovernor:
             self._shed_callbacks = [c for c in self._shed_callbacks if c is not cb]
 
     def _apply_mlx_limits(self, adaptation: MemoryAdaptation) -> None:
-        if not self._worker_wired_limit_checked:
-            self._worker_wired_limit_checked = True
+        do_check_wired = False
+        with self._lock:
+            if not self._worker_wired_limit_checked:
+                self._worker_wired_limit_checked = True
+                do_check_wired = True
+        if do_check_wired:
             try:
                 from .worker_hooks import apply_worker_wired_limit_from_env
 
                 applied_wired = apply_worker_wired_limit_from_env()
                 if applied_wired is not None:
-                    self._applied_worker_wired_limit_bytes = applied_wired
+                    with self._lock:
+                        self._applied_worker_wired_limit_bytes = applied_wired
             except Exception:
                 pass
         changed_cache = self._last_applied_cache_mb != adaptation.cache_limit_mb

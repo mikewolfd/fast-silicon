@@ -67,13 +67,6 @@ _VECTOR_SPACE_EXPECTED_DIM: dict[str, int] = {
 }
 L5EncoderMode = Literal["B2_4x2", "B2_1x1"]
 L5_R4_DEFAULT_COMPAND_MODE: Literal["none", "dg_55_75", "dg_65_75"] = "dg_55_75"
-
-
-class _ImplicitDefaultL5CompandMode(str):
-    """Sentinel default string distinguishing omitted vs explicit `l5_compand_mode` kwargs."""
-
-
-_IMPLICIT_DEFAULT_L5_COMPAND_MODE: Any = _ImplicitDefaultL5CompandMode(L5_R4_DEFAULT_COMPAND_MODE)
 _SMALL_CORPUS_BYPASS_MAX_VECS: int = 8192
 VALID_WINDOW_AGGS: frozenset[str] = frozenset({"maxsim", "hybrid", "top2_mean", "mean"})
 _AGG_MODE_TO_ID: dict[str, int] = {
@@ -93,6 +86,45 @@ _COMPACT_MMAP_ALIGN: int = 64
 def _align64(offset: int) -> int:
     rem = offset % 64
     return offset if rem == 0 else offset + (64 - rem)
+
+
+def _exact_topk_row(
+    row: np.ndarray,
+    doc_ids: np.ndarray,
+    eff_k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select up to `eff_k` non-NaN hits sorted by descending score then ascending doc ID.
+
+    Matches C++ `FlatTopK::push` NaN-skipping and deterministic smallest-doc-ID tie-breaking.
+    `doc_ids` must be sorted in strictly ascending order.
+    """
+    n = int(row.size)
+    if eff_k <= 0 or n == 0:
+        return np.empty((0,), dtype=np.int32), np.empty((0,), dtype=np.float32)
+
+    if bool(np.isnan(row).any()):
+        finite_mask = ~np.isnan(row)
+        row = row[finite_mask]
+        doc_ids = doc_ids[finite_mask]
+        n = int(row.size)
+        if n == 0:
+            return np.empty((0,), dtype=np.int32), np.empty((0,), dtype=np.float32)
+
+    take = min(int(eff_k), n)
+    if take < n:
+        thresh = np.partition(row, n - take)[n - take]
+        gt_pos = np.flatnonzero(row > thresh)
+        eq_pos = np.flatnonzero(row == thresh)
+        need_eq = take - int(gt_pos.size)
+        sel_pos = np.concatenate((gt_pos, eq_pos[:need_eq])) if need_eq > 0 else gt_pos[:take]
+        sub_ids = doc_ids[sel_pos].astype(np.int32, copy=False)
+        sub_vals = row[sel_pos].astype(np.float32, copy=False)
+    else:
+        sub_ids = doc_ids.astype(np.int32, copy=False)
+        sub_vals = row.astype(np.float32, copy=False)
+
+    order = np.lexsort((sub_ids, -sub_vals))
+    return sub_ids[order], sub_vals[order]
 
 
 @lru_cache(maxsize=128)
@@ -1672,13 +1704,11 @@ class CompactRetrievalIndex:
                         max_threads=self.max_threads,
                     )
                     for qi in range(q_n):
-                        row = scores[qi]
-                        part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_allowed else np.arange(n_allowed)
-                        sub_ids = allowed_docs[part]
-                        sub_vals = row[part]
-                        order = np.lexsort((sub_ids, -sub_vals))
-                        out_idx[qi, :eff_k] = sub_ids[order]
-                        out_sc[qi, :eff_k] = sub_vals[order]
+                        top_ids, top_vals = _exact_topk_row(scores[qi], allowed_docs, eff_k)
+                        n_fill = int(top_ids.size)
+                        if n_fill > 0:
+                            out_idx[qi, :n_fill] = top_ids
+                            out_sc[qi, :n_fill] = top_vals
                     return out_idx, out_sc
                 q_bits = pack_binary_bits(q_eff, bits=self.binary_bits)
                 bin_nf4_fn = getattr(_cpu_kernels, "search_binary_nf4_topk", None)
@@ -1752,13 +1782,11 @@ class CompactRetrievalIndex:
                         max_threads=self.max_threads,
                     )
                     for qi in range(q_n):
-                        row = scores[qi]
-                        part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_allowed else np.arange(n_allowed)
-                        sub_ids = allowed_docs[part]
-                        sub_vals = row[part]
-                        order = np.lexsort((sub_ids, -sub_vals))
-                        out_idx[qi, :eff_k] = sub_ids[order]
-                        out_sc[qi, :eff_k] = sub_vals[order]
+                        top_ids, top_vals = _exact_topk_row(scores[qi], allowed_docs, eff_k)
+                        n_fill = int(top_ids.size)
+                        if n_fill > 0:
+                            out_idx[qi, :n_fill] = top_ids
+                            out_sc[qi, :n_fill] = top_vals
                     return out_idx, out_sc
                 src_q = raw_q if self.binary_bits > self.dim else q_trunc
                 q_bits = pack_binary_bits(src_q, bits=self.binary_bits)
@@ -1878,13 +1906,11 @@ class CompactRetrievalIndex:
                     )
                     scores_sub = scores_all[:, allowed_docs]
                 for qi in range(q_n):
-                    row = scores_sub[qi]
-                    part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_allowed else np.arange(n_allowed)
-                    sub_ids = allowed_docs[part]
-                    sub_vals = row[part]
-                    order = np.lexsort((sub_ids, -sub_vals))
-                    out_idx[qi, :eff_k] = sub_ids[order]
-                    out_sc[qi, :eff_k] = sub_vals[order]
+                    top_ids, top_vals = _exact_topk_row(scores_sub[qi], allowed_docs, eff_k)
+                    n_fill = int(top_ids.size)
+                    if n_fill > 0:
+                        out_idx[qi, :n_fill] = top_ids
+                        out_sc[qi, :n_fill] = top_vals
                 return out_idx, out_sc
 
             if self.codes_i8 is not None and self.scales_f16 is not None:
@@ -1951,26 +1977,22 @@ class CompactRetrievalIndex:
                     )
                     scores_sub = scores_all[:, allowed_docs]
                 for qi in range(q_n):
-                    row = scores_sub[qi]
-                    part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_allowed else np.arange(n_allowed)
-                    sub_ids = allowed_docs[part]
-                    sub_vals = row[part]
-                    order = np.lexsort((sub_ids, -sub_vals))
-                    out_idx[qi, :eff_k] = sub_ids[order]
-                    out_sc[qi, :eff_k] = sub_vals[order]
+                    top_ids, top_vals = _exact_topk_row(scores_sub[qi], allowed_docs, eff_k)
+                    n_fill = int(top_ids.size)
+                    if n_fill > 0:
+                        out_idx[qi, :n_fill] = top_ids
+                        out_sc[qi, :n_fill] = top_vals
                 return out_idx, out_sc
 
             assert self.dense_vecs is not None
             sub_dense = self.dense_vecs[allowed_docs].astype(np.float32, copy=False)
             scores_sub = np.ascontiguousarray(q_trunc @ sub_dense.T, dtype=np.float32)
             for qi in range(q_n):
-                row = scores_sub[qi]
-                part = np.argpartition(-row, eff_k - 1)[:eff_k] if eff_k < n_allowed else np.arange(n_allowed)
-                sub_ids = allowed_docs[part]
-                sub_vals = row[part]
-                order = np.lexsort((sub_ids, -sub_vals))
-                out_idx[qi, :eff_k] = sub_ids[order]
-                out_sc[qi, :eff_k] = sub_vals[order]
+                top_ids, top_vals = _exact_topk_row(scores_sub[qi], allowed_docs, eff_k)
+                n_fill = int(top_ids.size)
+                if n_fill > 0:
+                    out_idx[qi, :n_fill] = top_ids
+                    out_sc[qi, :n_fill] = top_vals
             return out_idx, out_sc
 
         # Multi-window index: gather ONLY windows of allowed documents for 100% in-scan filtering
@@ -2452,25 +2474,11 @@ class CompactRetrievalIndex:
         out_sc = np.full((q_n, k), -1e30, dtype=np.float32)
         doc_ids = np.arange(self.num_docs, dtype=np.int32)
         for qi in range(q_n):
-            row = scores[qi]
-            if eff_k < self.num_docs:
-                thresh = np.partition(row, self.num_docs - eff_k)[self.num_docs - eff_k]
-                gt_ids = np.flatnonzero(row > thresh)
-                eq_ids = np.flatnonzero(row == thresh)
-                need_eq = eff_k - int(gt_ids.size)
-                sub_id = (
-                    np.concatenate((gt_ids, eq_ids[:need_eq])).astype(np.int32)
-                    if need_eq > 0
-                    else gt_ids[:eff_k].astype(np.int32)
-                )
-                sub_sc = row[sub_id]
-                order = np.lexsort((sub_id, -sub_sc))
-                out_idx[qi, :eff_k] = sub_id[order]
-                out_sc[qi, :eff_k] = sub_sc[order]
-            else:
-                order = np.lexsort((doc_ids, -row))[:eff_k]
-                out_idx[qi, :eff_k] = doc_ids[order]
-                out_sc[qi, :eff_k] = row[order]
+            top_ids, top_vals = _exact_topk_row(scores[qi], doc_ids, eff_k)
+            n_fill = int(top_ids.size)
+            if n_fill > 0:
+                out_idx[qi, :n_fill] = top_ids
+                out_sc[qi, :n_fill] = top_vals
         return (out_idx[0], out_sc[0]) if was_1d else (out_idx, out_sc)
 
 
@@ -2604,7 +2612,7 @@ def build_compressed_index(
     include_rerank_fp16: bool = True,
     pq_iters: int = 12,
     l5_encoder: L5EncoderMode = "B2_4x2",
-    l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] = _IMPLICIT_DEFAULT_L5_COMPAND_MODE,
+    l5_compand_mode: Literal["none", "dg_55_75", "dg_65_75"] | None = None,
     fallback_to_e8: bool = False,
     use_metal: bool | Literal["auto"] | None = None,
     vector_space: str | None = None,
