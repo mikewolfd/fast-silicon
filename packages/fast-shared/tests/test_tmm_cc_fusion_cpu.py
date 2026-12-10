@@ -465,8 +465,25 @@ def test_hybrid_pipeline_rrf_bit_identical_and_tmm_cc_opt_in() -> None:
             bm25_index=bm25_idx,
             dense_weight=0.0,
             bm25_weight=0.0,
+        )
+    with pytest.raises(ValueError, match="dense_weight \\+ bm25_weight"):
+        HybridRetrievalPipeline(
+            dense_index=dense_idx,
+            bm25_index=bm25_idx,
+            dense_weight=0.0,
+            bm25_weight=0.0,
             fusion_mode="tmm_cc",
         )
+    pipe_zero_rrf = HybridRetrievalPipeline(
+        dense_index=dense_idx,
+        bm25_index=bm25_idx,
+        dense_weight=0.0,
+        bm25_weight=0.0,
+        fusion_mode="rrf",
+    )
+    assert pipe_zero_rrf.fusion_mode == "rrf"
+    z_idx, z_sc = pipe_zero_rrf.search(query, q_vec, k=5, mode="hybrid")
+    assert z_idx.shape == (5,) and z_sc.shape == (5,)
 
 
 def test_tmm_cc_fuse_cpu_latency_budget() -> None:

@@ -1344,15 +1344,29 @@ DEFAULT_GENRM_CHOICE_RERANK_SYSTEM = (
 DEFAULT_GENRM_CHOICE_MAX_CAND_CHARS: int = 1200
 
 
-def _fn_accepts_kwarg_or_varkw(fn: Any, kwarg: str) -> bool:
-    """Return True if ``fn`` explicitly accepts ``kwarg`` or has a ``**kwargs`` catch-all."""
-    if _fn_accepts_kwarg(fn, kwarg):
-        return True
+def _inspect_choice_fn_kwargs(fn: Any) -> tuple[frozenset[str] | None, bool]:
+    """Inspect keyword-bindable parameter names and ``**kwargs`` support without caching bound methods.
+
+    Calling ``inspect.signature`` directly avoids pinning bound ``GenRMScorer`` instances (and their
+    multi-GB MLX engines) inside a global ``lru_cache``. Returns ``(None, False)`` if signature
+    introspection is unavailable (e.g. C extensions), otherwise ``(explicit_kw_names, has_varkw)``
+    strictly filtered to ``POSITIONAL_OR_KEYWORD`` / ``KEYWORD_ONLY`` parameters.
+    """
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
-        return False
-    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        return None, False
+    explicit_kw: set[str] = set()
+    has_varkw = False
+    for name, param in sig.parameters.items():
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            explicit_kw.add(name)
+        elif param.kind is inspect.Parameter.VAR_KEYWORD:
+            has_varkw = True
+    return frozenset(explicit_kw), has_varkw
 
 
 class GenRMRerankFusion:
@@ -1492,7 +1506,6 @@ class GenRMRerankFusion:
         self.include_none: bool = bool(include_none)
         self.two_order: bool = bool(two_order)
         self.batch_size: int | None = int(batch_size) if batch_size is not None else None
-        self.max_choice_cand_chars: int | None = eff_choice_max_cand_chars
         self.choice_max_cand_chars: int | None = eff_choice_max_cand_chars
         self.choice_dedup_headers: bool = bool(choice_dedup_headers)
         self.choice_passage_budget: int | None = eff_choice_passage_budget
@@ -1524,6 +1537,22 @@ class GenRMRerankFusion:
         else:
             self.verdict_suffix = str(verdict_suffix)
         self.fallback_on_error: bool = bool(fallback_on_error)
+
+    @property
+    def max_choice_cand_chars(self) -> int | None:
+        return self.choice_max_cand_chars
+
+    @max_choice_cand_chars.setter
+    def max_choice_cand_chars(self, value: int | None) -> None:
+        if value is not None and (
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (int, np.integer))
+            or int(value) < 0
+        ):
+            raise ValueError(
+                f"max_choice_cand_chars must be a non-negative integer, got {value!r}"
+            )
+        self.choice_max_cand_chars = int(value) if value is not None else None
 
     @property
     def is_initialized(self) -> bool:
@@ -1606,7 +1635,7 @@ class GenRMRerankFusion:
     def format_candidate_prompt(self, query: str, cand: Mapping[str, Any]) -> str:
         """Build a context-preserving verification prompt with document header and neighbors."""
         doc_label = str(cand.get("label") or cand.get("id") or "document")
-        header = str(cand.get("header") or "").strip()
+        header = str(cand.get("header") or "").strip() or str(cand.get("doc_header") or "").strip()
         if self.max_header_chars > 0 and len(header) > self.max_header_chars:
             header = header[: self.max_header_chars].strip()
         prev_ctx = str(cand.get("prev_text") or "").strip()
@@ -1615,7 +1644,7 @@ class GenRMRerankFusion:
         next_ctx = str(cand.get("next_text") or "").strip()
         if self.max_neighbor_chars > 0 and len(next_ctx) > self.max_neighbor_chars:
             next_ctx = next_ctx[: self.max_neighbor_chars].strip()
-        passage = str(cand.get("definition") or cand.get("text") or "").strip()
+        passage = str(cand.get("definition") or "").strip() or str(cand.get("text") or "").strip()
         if self.max_passage_chars > 0 and len(passage) > self.max_passage_chars:
             passage = passage[: self.max_passage_chars].strip()
 
@@ -1635,12 +1664,18 @@ class GenRMRerankFusion:
     def format_choice_candidate(self, cand: Mapping[str, Any]) -> str:
         """Build a compact context-preserving candidate block for 1-pass choice reranking."""
         doc_label = str(cand.get("label") or cand.get("id") or "document")
-        eff_budget = (
-            self.max_choice_cand_chars
-            if self.max_choice_cand_chars is not None
-            else (min(self.max_passage_chars, 800) if self.max_passage_chars > 0 else 800)
-        )
-        header = str(cand.get("header") or "").strip()
+        if self.choice_passage_budget is not None:
+            if self.choice_max_cand_chars is None:
+                eff_budget = self.choice_passage_budget
+            elif self.choice_max_cand_chars == 0:
+                eff_budget = 0
+            else:
+                eff_budget = max(self.choice_max_cand_chars, self.choice_passage_budget)
+        elif self.choice_max_cand_chars is not None:
+            eff_budget = self.choice_max_cand_chars
+        else:
+            eff_budget = min(self.max_passage_chars, 800) if self.max_passage_chars > 0 else 800
+        header = str(cand.get("header") or "").strip() or str(cand.get("doc_header") or "").strip()
         hdr_cap = (
             min(self.max_header_chars, max(120, eff_budget // 4))
             if self.max_header_chars > 0 and eff_budget > 0
@@ -1659,7 +1694,7 @@ class GenRMRerankFusion:
         next_ctx = str(cand.get("next_text") or "").strip()
         if nbr_cap > 0 and len(next_ctx) > nbr_cap:
             next_ctx = next_ctx[:nbr_cap].strip()
-        passage = str(cand.get("definition") or cand.get("text") or "").strip()
+        passage = str(cand.get("definition") or "").strip() or str(cand.get("text") or "").strip()
         if eff_budget > 0 and len(passage) > eff_budget:
             head_n = int(eff_budget * 0.65)
             tail_n = eff_budget - head_n - 15
@@ -1682,34 +1717,36 @@ class GenRMRerankFusion:
     def _normalize_choice_candidate(cand: Mapping[str, Any]) -> dict[str, Any]:
         """Normalize a candidate mapping into raw dict fields for ``fs-e6tn`` choice rerankers.
 
-        Preserves full untruncated passage text and maps ``doc_header`` -> ``header`` and
-        ``definition`` -> ``text`` to match ``fast_decision_models.genrm._extract_rerank_candidate_fields``.
+        Starts from a shallow non-mutating copy to preserve caller metadata (e.g. ``citation``,
+        ``title``, ``section``), preserves full untruncated passage text, maps ``doc_header`` ->
+        ``header`` and ``definition`` -> ``text``, and drops ``definition`` so a whitespace-only
+        ``definition`` cannot shadow ``text`` in ``fast_decision_models.genrm``.
         """
-        out: dict[str, Any] = {}
-        raw_label = cand.get("label")
-        if raw_label is not None and str(raw_label).strip():
-            out["label"] = str(raw_label)
-        raw_doc_id = cand.get("doc_id")
-        if raw_doc_id is not None and str(raw_doc_id).strip():
-            out["doc_id"] = str(raw_doc_id)
-        raw_id = cand.get("id")
-        if raw_id is not None and str(raw_id).strip():
-            out["id"] = str(raw_id)
+        out: dict[str, Any] = dict(cand)
         raw_header = cand.get("header")
         if raw_header is None or not str(raw_header).strip():
             raw_header = cand.get("doc_header")
         if raw_header is not None and str(raw_header).strip():
             out["header"] = str(raw_header)
-        raw_prev = cand.get("prev_text")
-        if raw_prev is not None and str(raw_prev).strip():
-            out["prev_text"] = str(raw_prev)
-        raw_next = cand.get("next_text")
-        if raw_next is not None and str(raw_next).strip():
-            out["next_text"] = str(raw_next)
-        raw_text = cand.get("definition")
-        if raw_text is None or not str(raw_text).strip():
-            raw_text = cand.get("text")
-        out["text"] = str(raw_text) if raw_text is not None else ""
+        else:
+            out.pop("header", None)
+
+        raw_def = cand.get("definition")
+        raw_txt = cand.get("text")
+        if raw_def is not None and str(raw_def).strip():
+            out["text"] = str(raw_def)
+        elif raw_txt is not None:
+            out["text"] = str(raw_txt)
+        else:
+            out["text"] = ""
+        out.pop("definition", None)
+
+        for key in ("label", "doc_id", "id", "prev_text", "next_text"):
+            val = out.get(key)
+            if val is None or not str(val).strip():
+                out.pop(key, None)
+            else:
+                out[key] = str(val)
         return out
 
     @staticmethod
@@ -1788,15 +1825,17 @@ class GenRMRerankFusion:
                     card["genrmNoneProb"] = float(none_prob)
                 if fwd_rev_agree is not None:
                     card["genrmFwdRevAgree"] = bool(fwd_rev_agree)
-                if abstain is not None:
-                    card["genrmAbstain"] = bool(abstain)
-                    card["genrmAbstainReason"] = (
-                        str(abstain_reason) if abstain_reason is not None else None
-                    )
-                if calibrated_none_prob is not None and math.isfinite(float(calibrated_none_prob)):
-                    card["genrmCalibratedNoneProb"] = float(calibrated_none_prob)
-                if none_log_odds is not None and math.isfinite(float(none_log_odds)):
-                    card["genrmNoneLogOdds"] = float(none_log_odds)
+            elif abstain is True:
+                card["rerankDecision"] = "abstain"
+            if abstain is not None:
+                card["genrmAbstain"] = bool(abstain)
+                card["genrmAbstainReason"] = (
+                    str(abstain_reason) if abstain_reason is not None else None
+                )
+            if calibrated_none_prob is not None and math.isfinite(float(calibrated_none_prob)):
+                card["genrmCalibratedNoneProb"] = float(calibrated_none_prob)
+            if none_log_odds is not None and math.isfinite(float(none_log_odds)):
+                card["genrmNoneLogOdds"] = float(none_log_odds)
             scored_head.append((blended, prob, -pos, card))
 
         scored_head.sort(key=lambda tup: (-tup[0], -tup[1], -tup[2]))
@@ -1882,7 +1921,8 @@ class GenRMRerankFusion:
             if self.genrm_mode == "choice":
                 rerank_choice_fn = getattr(scorer, "rerank_passages_choice", None)
                 if callable(rerank_choice_fn):
-                    use_e6tn_dicts = _fn_accepts_kwarg(rerank_choice_fn, "dedup_headers")
+                    explicit_kw, has_varkw = _inspect_choice_fn_kwargs(rerank_choice_fn)
+                    use_e6tn_dicts = explicit_kw is not None and "dedup_headers" in explicit_kw
                     choice_q_indices: list[int] = []
                     choice_queries: list[str] = []
                     choice_cand_blocks: list[list[Any]] = []
@@ -1908,7 +1948,9 @@ class GenRMRerankFusion:
                                 )
 
                     if choice_q_indices:
+                        forwarded_abstain_tau = False
                         if use_e6tn_dicts:
+                            assert explicit_kw is not None
                             eff_max_cand_chars = (
                                 DEFAULT_GENRM_CHOICE_MAX_CAND_CHARS
                                 if self.choice_max_cand_chars is None
@@ -1935,24 +1977,37 @@ class GenRMRerankFusion:
                                     ("abstain_none_tau", self.abstain_none_tau)
                                 )
                             for kw_name, kw_val in optional_choice_kwargs:
-                                if _fn_accepts_kwarg_or_varkw(rerank_choice_fn, kw_name):
+                                if has_varkw or kw_name in explicit_kw:
                                     choice_kwargs[kw_name] = kw_val
+                                    if kw_name == "abstain_none_tau":
+                                        forwarded_abstain_tau = True
                             choice_results = rerank_choice_fn(
                                 choice_queries,
                                 choice_cand_blocks,
                                 **choice_kwargs,
                             )
                         else:
+                            legacy_choice_kwargs: list[tuple[str, Any]] = [
+                                ("include_none", self.include_none),
+                                ("two_order", self.two_order),
+                                ("batch_size", self.batch_size),
+                                ("max_cand_chars", 0),
+                                ("system_prompt", self.system_prompt),
+                                ("verdict_suffix", self.verdict_suffix),
+                                ("rubric", self.rubric),
+                            ]
+                            if explicit_kw is None or has_varkw:
+                                legacy_kw = dict(legacy_choice_kwargs)
+                            else:
+                                legacy_kw = {
+                                    kw_name: kw_val
+                                    for kw_name, kw_val in legacy_choice_kwargs
+                                    if kw_name in explicit_kw
+                                }
                             choice_results = rerank_choice_fn(
                                 choice_queries,
                                 choice_cand_blocks,
-                                include_none=self.include_none,
-                                two_order=self.two_order,
-                                batch_size=self.batch_size,
-                                max_cand_chars=0,
-                                system_prompt=self.system_prompt,
-                                verdict_suffix=self.verdict_suffix,
-                                rubric=self.rubric,
+                                **legacy_kw,
                             )
                         if len(choice_results) != len(choice_q_indices):
                             raise ValueError(
@@ -1998,6 +2053,16 @@ class GenRMRerankFusion:
                             eff_agree: bool | None = (
                                 bool(raw_agree) if raw_agree is not None else None
                             )
+                            if self.abstain_none_tau is not None and (
+                                eff_abstain is None or not forwarded_abstain_tau
+                            ):
+                                eff_cal_val = (
+                                    eff_cal_none if eff_cal_none is not None else eff_none_prob
+                                )
+                                if eff_cal_val is not None:
+                                    eff_cal_none = float(eff_cal_val)
+                                    eff_abstain = bool(eff_cal_none >= self.abstain_none_tau)
+                                    eff_reason = "high_none_prob" if eff_abstain else None
                             choice_telemetry[qi] = {
                                 "abstain": bool(eff_abstain) if eff_abstain is not None else False,
                                 "abstain_reason": eff_reason,
@@ -2030,8 +2095,38 @@ class GenRMRerankFusion:
                         )
                         for qi, prob in zip(singleton_indices, s_probs, strict=True):
                             head, tail, eff_limit, _full = prepared[qi]
+                            s_none_prob: float | None = None
+                            s_cal_none: float | None = None
+                            s_log_odds: float | None = None
+                            s_abstain: bool | None = None
+                            s_reason: str | None = None
+                            if self.abstain_none_tau is not None:
+                                s_none_prob = float(min(1.0, max(0.0, 1.0 - float(prob))))
+                                s_cal_none = s_none_prob
+                                p_clamped = min(1.0 - 1e-12, max(1e-12, s_none_prob))
+                                s_log_odds = math.log(p_clamped / (1.0 - p_clamped))
+                                s_abstain = bool(s_none_prob >= self.abstain_none_tau)
+                                s_reason = "high_none_prob" if s_abstain else None
+                            choice_telemetry[qi] = {
+                                "abstain": bool(s_abstain) if s_abstain is not None else False,
+                                "abstain_reason": s_reason,
+                                "none_prob": s_none_prob,
+                                "calibrated_none_prob": s_cal_none,
+                                "none_log_odds": s_log_odds,
+                                "fwd_rev_top1_agree": None,
+                                "used_dict_candidates": False,
+                            }
                             outputs[qi] = self._finalize_scored_query(
-                                head, tail, [prob], eff_limit=eff_limit, is_choice_simplex=False
+                                head,
+                                tail,
+                                [prob],
+                                eff_limit=eff_limit,
+                                none_prob=s_none_prob,
+                                is_choice_simplex=False,
+                                abstain=s_abstain,
+                                abstain_reason=s_reason,
+                                calibrated_none_prob=s_cal_none,
+                                none_log_odds=s_log_odds,
                             )
                     self.last_choice_telemetry = choice_telemetry
                 elif callable(scorer):

@@ -766,3 +766,279 @@ def test_genrm_rerank_fusion_e6tn_dict_forwarding_zero_truncation_abstention_and
             GenRMRerankFusion(genrm_mode="choice", abstain_none_tau=bad_tau)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="include_none=True"):
         GenRMRerankFusion(genrm_mode="choice", include_none=False, abstain_none_tau=0.5)
+
+
+def test_genrm_choice_gc_weakref_callable_variants_fail_closed_abstention_metadata_and_property() -> None:
+    """Cover Audit-4 review fixes: zero bound-method LRU pinning, callable shapes, fail-closed abstention,
+    metadata preservation, search_detailed abstention, and max_choice_cand_chars property sync."""
+    import functools
+    import gc
+    from types import SimpleNamespace
+    import weakref
+
+    # 1. Bound-method GC check: rerank_batch must NOT pin scorer in any global lru_cache!
+    class _DisposableChoiceScorer:
+        def rerank_passages_choice(
+            self,
+            queries: Any,
+            candidate_lists: Any,
+            *,
+            dedup_headers: bool = True,
+            max_cand_chars: int = 1200,
+            **kwargs: Any,
+        ) -> list[GenRMChoiceRerankResult]:
+            _ = (queries, candidate_lists, dedup_headers, max_cand_chars, kwargs)
+            return [
+                GenRMChoiceRerankResult(
+                    scores=[0.80, 0.15],
+                    ranked_indices=[0, 1],
+                    none_prob=0.05,
+                    calibrated_none_prob=0.05,
+                )
+            ]
+
+    disp_scorer = _DisposableChoiceScorer()
+    ref_scorer = weakref.ref(disp_scorer)
+    disp_fusion = GenRMRerankFusion(scorer=disp_scorer, genrm_mode="choice", prior_weight=0.0)
+    pair_cands = [
+        {"id": "d0", "label": "Doc", "text": "Clause alpha"},
+        {"id": "d1", "label": "Doc", "text": "Clause beta"},
+    ]
+    _ = disp_fusion.rerank(query="q", candidates=pair_cands, limit=2)
+    del disp_fusion
+    del disp_scorer
+    gc.collect()
+    assert ref_scorer() is None, "GenRMRerankFusion.rerank_batch leaked a strong reference to scorer!"
+
+    # 2. functools.partial, callable object, and positional-only dedup_headers inspection!
+    partial_calls: list[dict[str, Any]] = []
+
+    def _base_choice_fn(
+        queries: Any,
+        candidate_lists: Any,
+        *,
+        dedup_headers: bool = True,
+        max_cand_chars: int = 1200,
+        fixed_tag: str = "default",
+        **kwargs: Any,
+    ) -> list[GenRMChoiceRerankResult]:
+        partial_calls.append(
+            {
+                "cands": [list(cl) for cl in candidate_lists],
+                "dedup_headers": dedup_headers,
+                "max_cand_chars": max_cand_chars,
+                "fixed_tag": fixed_tag,
+                "kwargs": dict(kwargs),
+            }
+        )
+        return [GenRMChoiceRerankResult(scores=[0.20, 0.70], ranked_indices=[1, 0], none_prob=0.10)]
+
+    partial_scorer = SimpleNamespace(
+        rerank_passages_choice=functools.partial(_base_choice_fn, fixed_tag="bound_tag")
+    )
+    partial_fusion = GenRMRerankFusion(
+        scorer=partial_scorer,
+        genrm_mode="choice",
+        max_choice_cand_chars=800,
+        choice_dedup_headers=False,
+        prior_weight=0.0,
+    )
+    _ = partial_fusion.rerank(query="q", candidates=pair_cands, limit=2)
+    assert len(partial_calls) == 1
+    assert partial_calls[0]["fixed_tag"] == "bound_tag"
+    assert partial_calls[0]["dedup_headers"] is False
+    assert partial_calls[0]["max_cand_chars"] == 800
+    assert all(isinstance(c, dict) for c in partial_calls[0]["cands"][0])
+
+    # Explicit max_choice_cand_chars=0 forwarded as 0 (unlimited) + property setter sync!
+    partial_calls.clear()
+    partial_fusion.max_choice_cand_chars = 0
+    assert partial_fusion.choice_max_cand_chars == 0
+    assert partial_fusion.max_choice_cand_chars == 0
+    _ = partial_fusion.rerank(query="q", candidates=pair_cands, limit=2)
+    assert partial_calls[0]["max_cand_chars"] == 0
+    partial_fusion.choice_max_cand_chars = 950
+    assert partial_fusion.max_choice_cand_chars == 950
+    with pytest.raises(ValueError, match="max_choice_cand_chars"):
+        partial_fusion.max_choice_cand_chars = -1
+    with pytest.raises(ValueError, match="max_choice_cand_chars"):
+        partial_fusion.max_choice_cand_chars = True  # type: ignore[assignment]
+
+    # Callable object as rerank_passages_choice
+    obj_calls: list[dict[str, Any]] = []
+
+    class _CallableChoiceObj:
+        def __call__(
+            self,
+            queries: Any,
+            candidate_lists: Any,
+            *,
+            dedup_headers: bool = True,
+            max_cand_chars: int = 1200,
+        ) -> list[GenRMChoiceRerankResult]:
+            obj_calls.append(
+                {
+                    "cands": [list(cl) for cl in candidate_lists],
+                    "dedup_headers": dedup_headers,
+                    "max_cand_chars": max_cand_chars,
+                }
+            )
+            return [GenRMChoiceRerankResult(scores=[0.10, 0.20], ranked_indices=[1, 0], none_prob=0.70)]
+
+    callable_obj_scorer = SimpleNamespace(rerank_passages_choice=_CallableChoiceObj())
+    # Note: _CallableChoiceObj omits abstain_none_tau -> must STILL fail-closed locally!
+    callable_obj_fusion = GenRMRerankFusion(
+        scorer=callable_obj_scorer,
+        genrm_mode="choice",
+        abstain_none_tau=0.55,
+        prior_weight=0.0,
+    )
+    out_obj = callable_obj_fusion.rerank(query="q", candidates=pair_cands, limit=2)
+    assert len(obj_calls) == 1
+    assert all(isinstance(c, dict) for c in obj_calls[0]["cands"][0])
+    assert out_obj[0]["genrmAbstain"] is True
+    assert out_obj[0]["genrmAbstainReason"] == "high_none_prob"
+    assert out_obj[0]["genrmCalibratedNoneProb"] == pytest.approx(0.70)
+    assert out_obj[0]["rerankDecision"] == "abstain"
+    assert callable_obj_fusion.last_choice_telemetry[0]["abstain"] is True
+
+    # Positional-only `dedup_headers` MUST NOT be treated as keyword-bindable -> falls back to legacy str blocks!
+    posonly_calls: list[list[Any]] = []
+
+    class _PosOnlyDedupScorer:
+        def rerank_passages_choice(
+            self,
+            queries: Any,
+            candidate_lists: Any,
+            dedup_headers: bool = True,
+            /,
+        ) -> list[Any]:
+            _ = (queries, dedup_headers)
+            posonly_calls.append(list(candidate_lists[0]))
+            return [SimpleNamespace(scores=[0.10, 0.15], none_prob=0.75, fwd_rev_top1_agree=None)]
+
+    posonly_fusion = GenRMRerankFusion(
+        scorer=_PosOnlyDedupScorer(),
+        genrm_mode="choice",
+        abstain_none_tau=0.60,
+        prior_weight=0.0,
+    )
+    out_posonly = posonly_fusion.rerank(query="q", candidates=pair_cands, limit=2)
+    assert len(posonly_calls) == 1
+    assert all(isinstance(b, str) for b in posonly_calls[0])
+    assert posonly_fusion.last_choice_telemetry[0]["used_dict_candidates"] is False
+    # Fail-closed local abstention on legacy/positional-only scorer returning none_prob without abstain!
+    assert out_posonly[0]["genrmAbstain"] is True
+    assert out_posonly[0]["genrmAbstainReason"] == "high_none_prob"
+    assert out_posonly[0]["genrmCalibratedNoneProb"] == pytest.approx(0.75)
+    assert out_posonly[0]["rerankDecision"] == "abstain"
+    assert posonly_fusion.last_choice_telemetry[0]["abstain"] is True
+
+    # 3. Singleton (len == 1) diverted to pointwise score_yes_no_logprob honors abstain_none_tau & telemetry!
+    def _singleton_logit(prompts, _sys, _suf, _vars):
+        return [[0.20, 0.80] if "UNANSWERABLE" in p else [0.90, 0.10] for p in prompts]
+
+    singleton_fusion = GenRMRerankFusion(
+        scorer=GenRMScorer(logit_scorer=_singleton_logit),
+        genrm_mode="choice",
+        abstain_none_tau=0.55,
+        prior_weight=0.0,
+    )
+    s_out = singleton_fusion.rerank_batch(
+        queries=["UNANSWERABLE solo", "Answerable solo"],
+        candidate_lists=[pair_cands[:1], pair_cands[:1]],
+        limit=1,
+    )
+    # Query 0: prob=0.20 -> none_prob=0.80 >= 0.55 -> abstain!
+    assert s_out[0][0]["genrmAbstain"] is True
+    assert s_out[0][0]["genrmAbstainReason"] == "high_none_prob"
+    assert s_out[0][0]["genrmCalibratedNoneProb"] == pytest.approx(0.80)
+    assert s_out[0][0]["rerankDecision"] == "abstain"
+    assert singleton_fusion.last_choice_telemetry[0]["abstain"] is True
+    assert singleton_fusion.last_choice_telemetry[0]["calibrated_none_prob"] == pytest.approx(0.80)
+    # Query 1: prob=0.90 -> none_prob=0.10 < 0.55 -> high_confidence!
+    assert s_out[1][0]["genrmAbstain"] is False
+    assert s_out[1][0]["genrmAbstainReason"] is None
+    assert s_out[1][0]["genrmCalibratedNoneProb"] == pytest.approx(0.10)
+    assert s_out[1][0]["rerankDecision"] == "high_confidence"
+    assert singleton_fusion.last_choice_telemetry[1]["abstain"] is False
+
+    # 4. Metadata preservation (non-mutating), whitespace-only definition non-shadowing,
+    #    doc_header fallback in format_candidate_prompt & format_choice_candidate, and choice_passage_budget!
+    orig_card = {
+        "id": "statute#1",
+        "label": "Title 42",
+        "doc_header": "CHAPTER 21 CIVIL RIGHTS",
+        "definition": "   \t\n  ",
+        "text": "A" * 1150,
+        "citation": "42 U.S.C. 1983",
+        "section": "1983",
+        "title": "Civil action for deprivation of rights",
+    }
+    orig_snapshot = dict(orig_card)
+    norm = GenRMRerankFusion._normalize_choice_candidate(orig_card)
+    assert orig_card == orig_snapshot  # caller dict not mutated
+    assert norm["citation"] == "42 U.S.C. 1983"
+    assert norm["section"] == "1983"
+    assert norm["title"] == "Civil action for deprivation of rights"
+    assert norm["header"] == "CHAPTER 21 CIVIL RIGHTS"
+    assert norm["text"] == "A" * 1150
+    assert "definition" not in norm
+
+    pw_prompt = GenRMRerankFusion(genrm_mode="pointwise").format_candidate_prompt("q", orig_card)
+    assert "Document Header Anchor:\nCHAPTER 21 CIVIL RIGHTS" in pw_prompt
+    assert "A" * 1150 in pw_prompt
+
+    legacy_budget_fusion = GenRMRerankFusion(genrm_mode="choice", choice_passage_budget=1300)
+    legacy_block = legacy_budget_fusion.format_choice_candidate(orig_card)
+    assert "Header: CHAPTER 21 CIVIL RIGHTS" in legacy_block
+    assert "[...truncated...]" not in legacy_block
+    assert "A" * 1150 in legacy_block
+
+    # 5. HybridRetrievalPipeline.search_detailed() end-to-end abstention propagation
+    #    (both attach_confidence=True and attach_confidence=False)!
+    def _pipe_abst_logit(prompts, _sys, _suf, option_variants):
+        _ = option_variants
+        return [
+            [0.10, 0.12, 0.78] if "NO_GOLD_QUERY" in p else [0.10, 0.82, 0.08]
+            for p in prompts
+        ]
+
+    vecs = np.array([[1.0, 0.0, 0.0, 0.0], [0.95, 0.3122499, 0.0, 0.0]], dtype=np.float32)
+    docs = ["Boilerplate introductory recital.", "Target indemnification liability clause."]
+    for attach_conf in (True, False):
+        rr_abst = GenRMRerankFusion(
+            scorer=GenRMScorer(logit_scorer=_pipe_abst_logit),
+            genrm_mode="choice",
+            abstain_none_tau=0.55,
+            attach_confidence=attach_conf,
+            prior_weight=0.0,
+        )
+        pipe_abst = HybridRetrievalPipeline(
+            dense_index=CompactRetrievalIndex(vecs, mode="fp32", use_neon=False),
+            bm25_index=BM25Index(docs),
+            doc_texts=docs,
+            doc_ids=["doc0", "doc1"],
+            reranker=rr_abst,
+            rerank_top_k=2,
+            rerank_prior_weight=0.0,
+        )
+        hits_batch = pipe_abst.search_detailed(
+            ["NO_GOLD_QUERY unrelated topic", "indemnification liability clause"],
+            query_vecs=np.vstack([vecs[0], vecs[0]]),
+            k=2,
+            mode="hybrid_rerank",
+        )
+        assert hits_batch[0][0].rerank_decision == "abstain"
+        if attach_conf:
+            assert hits_batch[1][0].rerank_decision == "high_confidence"
+        else:
+            assert hits_batch[1][0].rerank_decision is None
+        # Direct rerank cards still attach genrmAbstain* even when attach_confidence=False!
+        direct_cards = rr_abst.rerank(
+            query="NO_GOLD_QUERY direct", candidates=pair_cands, limit=2
+        )
+        assert direct_cards[0]["genrmAbstain"] is True
+        assert direct_cards[0]["genrmAbstainReason"] == "high_none_prob"
+        assert direct_cards[0]["genrmCalibratedNoneProb"] == pytest.approx(0.78)
+        assert direct_cards[0]["rerankDecision"] == "abstain"
