@@ -389,3 +389,96 @@ def test_flash_decode_quant_gqa_metal_parity_gpu(
         )
         mx.eval(out_via_api)
         assert float(mx.max(mx.abs(out_via_api - out)).item()) == 0.0
+
+
+def test_kv_decode_metal_no_divergent_simd_shuffle_cpu() -> None:
+    """Guard (`fs-ecqs`): D=128/256 kernels use constant-lane broadcast+rotate_down, never lane-divergent simd_shuffle."""
+    import inspect
+    from fast_shared import _kv_decode_metal as kv_m
+
+    for fn in (kv_m._build_flash_decode_d128_2tok_kernel, kv_m._build_flash_decode_d256_kernel):
+        src = inspect.getsource(fn)
+        assert "simd_shuffle(p_loc_" not in src, f"Regressed lane-divergent simd_shuffle in {fn.__name__}"
+        assert "simd_broadcast(p_loc_" in src
+        assert "simd_shuffle_rotate_down(p_loc_" in src
+        assert "ks_off +=" in src and "vs_off +=" in src
+
+
+@pytest.mark.skipif(
+    not (mx.metal.is_available() and mx.default_device().type == mx.DeviceType.gpu),
+    reason="Metal GPU required for ragged partial-tail FlashDecoding parity check",
+)
+@pytest.mark.parametrize(
+    "d,h_q,h_kv,l_len,k_bits,v_bits,with_window,direct_sp1",
+    [
+        (128, 32, 4, 31, 4, 4, False, True),
+        (128, 32, 4, 33, 4, 3, True, False),
+        (128, 32, 4, 193, 8, 8, True, True),
+        (256, 16, 4, 17, 4, 3, False, True),
+        (256, 16, 4, 193, 4, 4, True, False),
+    ],
+)
+def test_flash_decode_quant_gqa_metal_ragged_partial_tail_gpu(
+    d: int,
+    h_q: int,
+    h_kv: int,
+    l_len: int,
+    k_bits: int,
+    v_bits: int,
+    with_window: bool,
+    direct_sp1: bool,
+) -> None:
+    """Verify `fs-ecqs` rotate_down + offset-inc kernels on ragged partial tails, Sink+Hot & sp=1 direct epilogue."""
+    rng = np.random.default_rng(7700 + d + l_len + k_bits * 10 + v_bits)
+    b, s_len = 2, 2
+    scale = 1.0 / math.sqrt(d)
+    q_mx = mx.array(rng.standard_normal((b, h_q, s_len, d)).astype(np.float32) * 0.5, dtype=mx.float16)
+    k_mx = mx.array(rng.standard_normal((b, h_kv, l_len + 32, d)).astype(np.float32) * 0.5, dtype=mx.float16)
+    v_mx = mx.array(rng.standard_normal((b, h_kv, l_len + 32, d)).astype(np.float32) * 0.5, dtype=mx.float16)
+    kw, ks, kb = mx.quantize(k_mx, group_size=64, bits=k_bits)
+    vw, vs, vb = mx.quantize(v_mx, group_size=64, bits=v_bits)
+    qk = (kw[:, :, :l_len, :], ks[:, :, :l_len, :], kb[:, :, :l_len, :])
+    qv = (vw[:, :, :l_len, :], vs[:, :, :l_len, :], vb[:, :, :l_len, :])
+    ksink = vsink = khot = vhot = None
+    if with_window:
+        ksink = mx.array(rng.standard_normal((b, h_kv, 8, d)).astype(np.float32) * 0.6, dtype=mx.float16)
+        vsink = mx.array(rng.standard_normal((b, h_kv, 8, d)).astype(np.float32) * 0.6, dtype=mx.float16)
+        khot = mx.array(rng.standard_normal((b, h_kv, 32, d)).astype(np.float32) * 0.5, dtype=mx.float16)
+        vhot = mx.array(rng.standard_normal((b, h_kv, 32, d)).astype(np.float32) * 0.5, dtype=mx.float16)
+    l_tot = l_len + (40 if with_window else 0)
+    r_ends = [max(5, l_tot - 19), l_tot - 1]
+    out = flash_decode_quant_gqa_metal(
+        q_mx,
+        qk,
+        qv,
+        scale=scale,
+        mask="causal",
+        k_bits=k_bits,
+        v_bits=v_bits,
+        k_sink_bf16=ksink,
+        v_sink_bf16=vsink,
+        k_hot_bf16=khot,
+        v_hot_bf16=vhot,
+        row_ends=r_ends,
+        num_splits=1 if direct_sp1 else None,
+    )
+    k_dq = mx.dequantize(*qk, group_size=64, bits=k_bits, dtype=mx.float32)
+    v_dq = mx.dequantize(*qv, group_size=64, bits=v_bits, dtype=mx.float32)
+    if with_window:
+        assert ksink is not None and vsink is not None and khot is not None and vhot is not None
+        k_ref = mx.concatenate([ksink.astype(mx.float32), k_dq, khot.astype(mx.float32)], axis=2)
+        v_ref = mx.concatenate([vsink.astype(mx.float32), v_dq, vhot.astype(mx.float32)], axis=2)
+    else:
+        k_ref, v_ref = k_dq, v_dq
+    mx.eval(out, k_ref, v_ref)
+    got = np.asarray(out.astype(mx.float32))
+    assert np.all(np.isfinite(got))
+    k_np = np.asarray(k_ref)
+    v_np = np.asarray(v_ref)
+    q_np = np.asarray(q_mx.astype(mx.float32))
+    for bi in range(b):
+        re_b = r_ends[bi]
+        ref_b = _fp32_sdpa_ref(q_np[bi : bi + 1], k_np[bi : bi + 1, :, :re_b, :], v_np[bi : bi + 1, :, :re_b, :], scale=scale, causal=True)
+        max_abs = float(np.max(np.abs(got[bi : bi + 1] - ref_b)))
+        assert max_abs <= 2.5e-3, f"bi={bi} max_abs={max_abs:.4e}"
+

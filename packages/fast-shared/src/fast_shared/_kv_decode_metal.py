@@ -129,6 +129,48 @@ def _unpack_load_half4(
     return "\n".join(lines)
 
 
+def _unpack_load_half4_off(
+    d: int,
+    bits: int,
+    *,
+    arr_w: str,
+    off_var: str,
+    prefix: str,
+    out_var: str,
+    indent: str = "                ",
+) -> str:
+    """Strength-reduced Magic Bit-OR unpack reading from pre-incremented `size_t` offset (`fs-ecqs`)."""
+    if d != 256:
+        raise ValueError(f"Unsupported D={d}")
+    lines: list[str] = []
+    if bits == 4:
+        lines.append(f"{indent}const uint {prefix}_w = {arr_w}[{off_var}];")
+        lines.append(f"{indent}const ushort {prefix}_lo = ushort({prefix}_w);")
+        lines.append(f"{indent}const ushort {prefix}_hi = ushort({prefix}_w >> 16);")
+        lines.append(f"{indent}const ushort4 {prefix}_u0 = (ushort4({prefix}_lo, {prefix}_lo >> 4, {prefix}_lo >> 8, {prefix}_lo >> 12) & ushort4(0x000Fu)) | ushort4(0x6400u);")
+        lines.append(f"{indent}const ushort4 {prefix}_u1 = (ushort4({prefix}_hi, {prefix}_hi >> 4, {prefix}_hi >> 8, {prefix}_hi >> 12) & ushort4(0x000Fu)) | ushort4(0x6400u);")
+        lines.append(f"{indent}const half4 {out_var}0 = as_type<half4>({prefix}_u0) - half4(1032.0h);")
+        lines.append(f"{indent}const half4 {out_var}1 = as_type<half4>({prefix}_u1) - half4(1032.0h);")
+    elif bits == 8:
+        lines.append(f"{indent}const uint {prefix}_w0 = {arr_w}[{off_var}];")
+        lines.append(f"{indent}const uint {prefix}_w1 = {arr_w}[{off_var} + 1u];")
+        lines.append(f"{indent}const ushort4 {prefix}_u0 = ushort4(ushort({prefix}_w0 & 0xFFu), ushort(({prefix}_w0 >> 8) & 0xFFu), ushort(({prefix}_w0 >> 16) & 0xFFu), ushort({prefix}_w0 >> 24)) | ushort4(0x5400u);")
+        lines.append(f"{indent}const ushort4 {prefix}_u1 = ushort4(ushort({prefix}_w1 & 0xFFu), ushort(({prefix}_w1 >> 8) & 0xFFu), ushort(({prefix}_w1 >> 16) & 0xFFu), ushort({prefix}_w1 >> 24)) | ushort4(0x5400u);")
+        lines.append(f"{indent}const half4 {out_var}0 = as_type<half4>({prefix}_u0) - half4(72.0h);")
+        lines.append(f"{indent}const half4 {out_var}1 = as_type<half4>({prefix}_u1) - half4(72.0h);")
+    elif bits == 3:
+        lines.append(f"{indent}const uint {prefix}_b24 = ({arr_w}[{off_var} + {prefix}_w0_lane] >> {prefix}_sh_lo) | (({arr_w}[{off_var} + {prefix}_w1_lane] << {prefix}_sh_hi) & {prefix}_m_hi);")
+        lines.append(f"{indent}const ushort {prefix}_lo = ushort({prefix}_b24);")
+        lines.append(f"{indent}const ushort {prefix}_hi = ushort({prefix}_b24 >> 12);")
+        lines.append(f"{indent}const ushort4 {prefix}_u0 = (ushort4({prefix}_lo, {prefix}_lo >> 3, {prefix}_lo >> 6, {prefix}_lo >> 9) & ushort4(0x0007u)) | ushort4(0x6400u);")
+        lines.append(f"{indent}const ushort4 {prefix}_u1 = (ushort4({prefix}_hi, {prefix}_hi >> 3, {prefix}_hi >> 6, {prefix}_hi >> 9) & ushort4(0x0007u)) | ushort4(0x6400u);")
+        lines.append(f"{indent}const half4 {out_var}0 = as_type<half4>({prefix}_u0) - half4(1028.0h);")
+        lines.append(f"{indent}const half4 {out_var}1 = as_type<half4>({prefix}_u1) - half4(1028.0h);")
+    else:
+        raise ValueError(f"Unsupported bits={bits}")
+    return "\n".join(lines)
+
+
 def _choose_num_splits(
     b: int,
     h_kv: int,
@@ -436,24 +478,42 @@ def _build_flash_decode_d256_kernel(
         state_l.append(f"    float4 o0_{g} = float4(0.0f); float4 o1_{g} = float4(0.0f);")
     state_decls = "\n".join(state_l)
 
-    def _emit_score_tok(tok_var: str, r_var: str, indent: str) -> str:
-        k_load = _unpack_load_half4(
-            head_dim,
-            k_bits,
-            arr_w="Kw",
-            h_base="kw_h_base",
-            t_expr=tok_var,
-            t_stride="kw_t_stride",
-            prefix="k",
-            out_var="kh",
-            indent=indent,
-        )
-        ls = [
-            f"{indent}const float ks_raw = float(Ks[ks_h_base + size_t({tok_var}) * ks_t_stride + grp]);",
-            f"{indent}const float kb_c = metal::fma({k_center:.1f}f, ks_raw, float(Kb[kb_h_base + size_t({tok_var}) * kb_t_stride + grp]));",
-            f"{indent}const float ks_eff = ks_raw * {k_smult:.1f}f;",
-            k_load,
-        ]
+    def _emit_score_tok(tok_var: str, r_var: str, indent: str, *, use_inc: bool = False) -> str:
+        if use_inc:
+            k_load = _unpack_load_half4_off(
+                head_dim,
+                k_bits,
+                arr_w="Kw",
+                off_var="kw_off",
+                prefix="k",
+                out_var="kh",
+                indent=indent,
+            )
+            ls = [
+                f"{indent}const float ks_raw = float(Ks[ks_off]);",
+                f"{indent}const float kb_c = metal::fma({k_center:.1f}f, ks_raw, float(Kb[kb_off]));",
+                f"{indent}const float ks_eff = ks_raw * {k_smult:.1f}f;",
+                k_load,
+                f"{indent}ks_off += ks_t_stride; kb_off += kb_t_stride; kw_off += kw_t_stride;",
+            ]
+        else:
+            k_load = _unpack_load_half4(
+                head_dim,
+                k_bits,
+                arr_w="Kw",
+                h_base="kw_h_base",
+                t_expr=tok_var,
+                t_stride="kw_t_stride",
+                prefix="k",
+                out_var="kh",
+                indent=indent,
+            )
+            ls = [
+                f"{indent}const float ks_raw = float(Ks[ks_h_base + size_t({tok_var}) * ks_t_stride + grp]);",
+                f"{indent}const float kb_c = metal::fma({k_center:.1f}f, ks_raw, float(Kb[kb_h_base + size_t({tok_var}) * kb_t_stride + grp]));",
+                f"{indent}const float ks_eff = ks_raw * {k_smult:.1f}f;",
+                k_load,
+            ]
         for g in range(gqa_tile):
             ls.append(f"{indent}half4 dp_{g} = metal::fma(q1_{g}, kh1, q0_{g} * kh0);")
             ls.append(f"{indent}float kd_{g} = (float(dp_{g}.x) + float(dp_{g}.y)) + (float(dp_{g}.z) + float(dp_{g}.w));")
@@ -484,31 +544,54 @@ def _build_flash_decode_d256_kernel(
         for g in range(gqa_tile):
             ls.append(f"{indent}half4 ob0_{g} = half4(0.0h); half4 ob1_{g} = half4(0.0h); float pb_blk_{g} = 0.0f;")
 
+        if not is_partial:
+            vw_init_extra = "" if v_bits == 3 else " + v_w_lane"
+            ls.append(f"{indent}size_t vs_off = vs_h_base + size_t(tok0) * vs_t_stride + grp;")
+            ls.append(f"{indent}size_t vb_off = vb_h_base + size_t(tok0) * vb_t_stride + grp;")
+            ls.append(f"{indent}size_t vw_off = vw_h_base + size_t(tok0) * vw_t_stride{vw_init_extra};")
+
         if is_partial:
             ls.append(f"{indent}for (uint r = 0u; r < valid_n; ++r) {{")
+            ls.append(f"{indent}    const uint tok = tok0 + r;")
+            ls.append(f"{indent}    const float vs_raw = float(Vs[vs_h_base + size_t(tok) * vs_t_stride + grp]);")
+            ls.append(f"{indent}    const float vb_c = metal::fma({v_center:.1f}f, vs_raw, float(Vb[vb_h_base + size_t(tok) * vb_t_stride + grp]));")
+            ls.append(f"{indent}    const float vs_eff = vs_raw * {v_smult:.1f}f;")
+            ls.append(
+                _unpack_load_half4(
+                    head_dim,
+                    v_bits,
+                    arr_w="Vw",
+                    h_base="vw_h_base",
+                    t_expr="tok",
+                    t_stride="vw_t_stride",
+                    prefix="v",
+                    out_var="vh",
+                    indent=indent + "    ",
+                )
+            )
         else:
             if block_t <= 8:
                 ls.append(f"{indent}#pragma unroll")
             ls.append(f"{indent}for (uint r = 0u; r < {block_t}u; ++r) {{")
-        ls.append(f"{indent}    const uint tok = tok0 + r;")
-        ls.append(f"{indent}    const float vs_raw = float(Vs[vs_h_base + size_t(tok) * vs_t_stride + grp]);")
-        ls.append(f"{indent}    const float vb_c = metal::fma({v_center:.1f}f, vs_raw, float(Vb[vb_h_base + size_t(tok) * vb_t_stride + grp]));")
-        ls.append(f"{indent}    const float vs_eff = vs_raw * {v_smult:.1f}f;")
-        ls.append(
-            _unpack_load_half4(
-                head_dim,
-                v_bits,
-                arr_w="Vw",
-                h_base="vw_h_base",
-                t_expr="tok",
-                t_stride="vw_t_stride",
-                prefix="v",
-                out_var="vh",
-                indent=indent + "    ",
+            ls.append(f"{indent}    const float vs_raw = float(Vs[vs_off]);")
+            ls.append(f"{indent}    const float vb_c = metal::fma({v_center:.1f}f, vs_raw, float(Vb[vb_off]));")
+            ls.append(f"{indent}    const float vs_eff = vs_raw * {v_smult:.1f}f;")
+            ls.append(
+                _unpack_load_half4_off(
+                    head_dim,
+                    v_bits,
+                    arr_w="Vw",
+                    off_var="vw_off",
+                    prefix="v",
+                    out_var="vh",
+                    indent=indent + "    ",
+                )
             )
-        )
+            ls.append(f"{indent}    vs_off += vs_t_stride; vb_off += vb_t_stride; vw_off += vw_t_stride;")
         for g in range(gqa_tile):
-            ls.append(f"{indent}    const float pv_{g} = simd_shuffle(p_loc_{g}, ushort(r));")
+            # Constant-lane simd_broadcast(0) + simd_shuffle_rotate_down(1) avoids dynamic shuffle & unroll bloat (`fs-ecqs`).
+            ls.append(f"{indent}    const float pv_{g} = simd_broadcast(p_loc_{g}, 0u);")
+            ls.append(f"{indent}    p_loc_{g} = simd_shuffle_rotate_down(p_loc_{g}, 1u);")
             ls.append(f"{indent}    pb_blk_{g} = metal::fma(pv_{g}, vb_c, pb_blk_{g});")
             ls.append(f"{indent}    const half ps_{g} = half(pv_{g} * vs_eff);")
             ls.append(f"{indent}    ob0_{g} = metal::fma(half4(ps_{g}), vh0, ob0_{g});")
@@ -569,6 +652,7 @@ def _build_flash_decode_d256_kernel(
     )
     valid_q_expr = _emit_valid_range_code(has_sink_hot, has_ragged)
     k_unroll = "#pragma unroll\n                " if block_t <= 8 else ""
+    kw_init_extra = "" if k_bits == 3 else " + k_w_lane"
 
     source = f"""
     const uint B_SZ       = params[0];
@@ -643,9 +727,11 @@ def _build_flash_decode_d256_kernel(
             if (tok0 >= valid_q_end) break;
             if (tok0 + {block_t}u <= valid_q_end) {{
 {s_lane_decls}
+                size_t ks_off = ks_h_base + size_t(tok0) * ks_t_stride + grp;
+                size_t kb_off = kb_h_base + size_t(tok0) * kb_t_stride + grp;
+                size_t kw_off = kw_h_base + size_t(tok0) * kw_t_stride{kw_init_extra};
                 {k_unroll}for (uint r = 0u; r < {block_t}u; ++r) {{
-                    const uint tok = tok0 + r;
-{_emit_score_tok("tok", "r", "                    ")}
+{_emit_score_tok("tok", "r", "                    ", use_inc=True)}
                 }}
 {_emit_block_softmax_and_v(False, "                ")}
             }} else {{
@@ -653,7 +739,7 @@ def _build_flash_decode_d256_kernel(
 {s_lane_decls}
                 for (uint r = 0u; r < valid_n; ++r) {{
                     const uint tok = tok0 + r;
-{_emit_score_tok("tok", "r", "                    ")}
+{_emit_score_tok("tok", "r", "                    ", use_inc=False)}
                 }}
 {_emit_block_softmax_and_v(True, "                ")}
             }}
@@ -738,24 +824,42 @@ def _build_flash_decode_d128_2tok_kernel(
         state_l.append(f"    float4 o0_{g} = float4(0.0f), o1_{g} = float4(0.0f);")
     state_decls = "\n".join(state_l)
 
-    def _emit_score_pair(tok_var: str, r_var: str, ok_cond: str | None, indent: str) -> str:
-        k_load = _unpack_load_half4(
-            256,
-            k_bits,
-            arr_w="Kw",
-            h_base="kw_h_base",
-            t_expr=tok_var,
-            t_stride="kw_t_stride",
-            prefix="k",
-            out_var="kh",
-            indent=indent,
-        )
-        ls = [
-            f"{indent}const float ks_raw = float(Ks[ks_h_base + size_t({tok_var}) * ks_t_stride + grp]);",
-            f"{indent}const float kb_c = metal::fma({k_center:.1f}f, ks_raw, float(Kb[kb_h_base + size_t({tok_var}) * kb_t_stride + grp]));",
-            f"{indent}const float ks_eff = ks_raw * {k_smult:.1f}f;",
-            k_load,
-        ]
+    def _emit_score_pair(tok_var: str, r_var: str, ok_cond: str | None, indent: str, *, use_inc: bool = False) -> str:
+        if use_inc:
+            k_load = _unpack_load_half4_off(
+                256,
+                k_bits,
+                arr_w="Kw",
+                off_var="kw_off",
+                prefix="k",
+                out_var="kh",
+                indent=indent,
+            )
+            ls = [
+                f"{indent}const float ks_raw = float(Ks[ks_off]);",
+                f"{indent}const float kb_c = metal::fma({k_center:.1f}f, ks_raw, float(Kb[kb_off]));",
+                f"{indent}const float ks_eff = ks_raw * {k_smult:.1f}f;",
+                k_load,
+                f"{indent}ks_off += ks_t_stride2; kb_off += kb_t_stride2; kw_off += kw_t_stride2;",
+            ]
+        else:
+            k_load = _unpack_load_half4(
+                256,
+                k_bits,
+                arr_w="Kw",
+                h_base="kw_h_base",
+                t_expr=tok_var,
+                t_stride="kw_t_stride",
+                prefix="k",
+                out_var="kh",
+                indent=indent,
+            )
+            ls = [
+                f"{indent}const float ks_raw = float(Ks[ks_h_base + size_t({tok_var}) * ks_t_stride + grp]);",
+                f"{indent}const float kb_c = metal::fma({k_center:.1f}f, ks_raw, float(Kb[kb_h_base + size_t({tok_var}) * kb_t_stride + grp]));",
+                f"{indent}const float ks_eff = ks_raw * {k_smult:.1f}f;",
+                k_load,
+            ]
         for g in range(gqa_tile):
             ls.append(f"{indent}half4 dp_{g} = metal::fma(q1_{g}, kh1, q0_{g} * kh0);")
             ls.append(f"{indent}float kd_{g} = (float(dp_{g}.x) + float(dp_{g}.y)) + (float(dp_{g}.z) + float(dp_{g}.w));")
@@ -791,32 +895,55 @@ def _build_flash_decode_d128_2tok_kernel(
         for g in range(gqa_tile):
             ls.append(f"{indent}half4 ob0_{g} = half4(0.0h), ob1_{g} = half4(0.0h); float pb_blk_{g} = 0.0f;")
 
+        if not is_partial:
+            vw_init_extra = "" if v_bits == 3 else " + v_w_lane"
+            ls.append(f"{indent}size_t vs_off = vs_h_base + size_t(tok0 + hw) * vs_t_stride + grp;")
+            ls.append(f"{indent}size_t vb_off = vb_h_base + size_t(tok0 + hw) * vb_t_stride + grp;")
+            ls.append(f"{indent}size_t vw_off = vw_h_base + size_t(tok0 + hw) * vw_t_stride{vw_init_extra};")
+
         if is_partial:
             ls.append(f"{indent}for (uint r = 0u; r < n_pairs; ++r) {{")
             ls.append(f"{indent}    const uint raw_tok = tok0 + (r << 1) + hw;")
             ls.append(f"{indent}    const uint tok = (raw_tok < valid_q_end) ? raw_tok : tok0;")
+            ls.append(f"{indent}    const float vs_raw = float(Vs[vs_h_base + size_t(tok) * vs_t_stride + grp]);")
+            ls.append(f"{indent}    const float vb_c = metal::fma({v_center:.1f}f, vs_raw, float(Vb[vb_h_base + size_t(tok) * vb_t_stride + grp]));")
+            ls.append(f"{indent}    const float vs_eff = vs_raw * {v_smult:.1f}f;")
+            ls.append(
+                _unpack_load_half4(
+                    256,
+                    v_bits,
+                    arr_w="Vw",
+                    h_base="vw_h_base",
+                    t_expr="tok",
+                    t_stride="vw_t_stride",
+                    prefix="v",
+                    out_var="vh",
+                    indent=indent + "    ",
+                )
+            )
         else:
             ls.append(f"{indent}for (uint r = 0u; r < 16u; ++r) {{")
-            ls.append(f"{indent}    const uint tok = tok0 + (r << 1) + hw;")
-        ls.append(f"{indent}    const float vs_raw = float(Vs[vs_h_base + size_t(tok) * vs_t_stride + grp]);")
-        ls.append(f"{indent}    const float vb_c = metal::fma({v_center:.1f}f, vs_raw, float(Vb[vb_h_base + size_t(tok) * vb_t_stride + grp]));")
-        ls.append(f"{indent}    const float vs_eff = vs_raw * {v_smult:.1f}f;")
-        ls.append(
-            _unpack_load_half4(
-                256,
-                v_bits,
-                arr_w="Vw",
-                h_base="vw_h_base",
-                t_expr="tok",
-                t_stride="vw_t_stride",
-                prefix="v",
-                out_var="vh",
-                indent=indent + "    ",
+            ls.append(f"{indent}    const float vs_raw = float(Vs[vs_off]);")
+            ls.append(f"{indent}    const float vb_c = metal::fma({v_center:.1f}f, vs_raw, float(Vb[vb_off]));")
+            ls.append(f"{indent}    const float vs_eff = vs_raw * {v_smult:.1f}f;")
+            ls.append(
+                _unpack_load_half4_off(
+                    256,
+                    v_bits,
+                    arr_w="Vw",
+                    off_var="vw_off",
+                    prefix="v",
+                    out_var="vh",
+                    indent=indent + "    ",
+                )
             )
-        )
-        ls.append(f"{indent}    const ushort src_lane = ushort((hw << 4) | r);")
+            ls.append(f"{indent}    vs_off += vs_t_stride2; vb_off += vb_t_stride2; vw_off += vw_t_stride2;")
         for g in range(gqa_tile):
-            ls.append(f"{indent}    const float pv_{g} = simd_shuffle(p_loc_{g}, src_lane);")
+            # Eliminate AGX 32-cyc lane-divergent SHUFFLE_RANDOM_DIFF32 via constant-lane broadcast + rotate_down (`fs-ecqs`).
+            ls.append(f"{indent}    const float pv0_{g} = simd_broadcast(p_loc_{g}, 0u);")
+            ls.append(f"{indent}    const float pv1_{g} = simd_broadcast(p_loc_{g}, 16u);")
+            ls.append(f"{indent}    const float pv_{g} = select(pv0_{g}, pv1_{g}, hw != 0u);")
+            ls.append(f"{indent}    p_loc_{g} = simd_shuffle_rotate_down(p_loc_{g}, 1u);")
             ls.append(f"{indent}    pb_blk_{g} = metal::fma(pv_{g}, vb_c, pb_blk_{g});")
             ls.append(f"{indent}    const half ps_{g} = half(pv_{g} * vs_eff);")
             ls.append(f"{indent}    ob0_{g} = metal::fma(half4(ps_{g}), vh0, ob0_{g});")
@@ -891,6 +1018,7 @@ def _build_flash_decode_d128_2tok_kernel(
 
     s_lane_decls = "\n".join(f"                float s_lane_{g} = -1e38f;" for g in range(gqa_tile))
     valid_q_expr = _emit_valid_range_code(has_sink_hot, has_ragged)
+    kw_init_extra = "" if k_bits == 3 else " + k_w_lane"
 
     source = f"""
     const uint B_SZ       = params[0];
@@ -949,6 +1077,12 @@ def _build_flash_decode_d128_2tok_kernel(
     const size_t vs_t_stride = size_t(Vs_strides[2]);
     const size_t vb_h_base   = size_t(kv_b) * size_t(Vb_strides[0]) + size_t(kv_h) * size_t(Vb_strides[1]);
     const size_t vb_t_stride = size_t(Vb_strides[2]);
+    const size_t kw_t_stride2 = kw_t_stride << 1;
+    const size_t ks_t_stride2 = ks_t_stride << 1;
+    const size_t kb_t_stride2 = kb_t_stride << 1;
+    const size_t vw_t_stride2 = vw_t_stride << 1;
+    const size_t vs_t_stride2 = vs_t_stride << 1;
+    const size_t vb_t_stride2 = vb_t_stride << 1;
 
 {q_load_block}
 {state_decls}
@@ -966,9 +1100,11 @@ def _build_flash_decode_d128_2tok_kernel(
             if (tok0 >= valid_q_end) break;
             if (tok0 + 32u <= valid_q_end) {{
 {s_lane_decls}
+                size_t ks_off = ks_h_base + size_t(tok0 + hw) * ks_t_stride + grp;
+                size_t kb_off = kb_h_base + size_t(tok0 + hw) * kb_t_stride + grp;
+                size_t kw_off = kw_h_base + size_t(tok0 + hw) * kw_t_stride{kw_init_extra};
                 for (uint r = 0u; r < 16u; ++r) {{
-                    const uint tok = tok0 + (r << 1) + hw;
-{_emit_score_pair("tok", "r", None, "                    ")}
+{_emit_score_pair("tok", "r", None, "                    ", use_inc=True)}
                 }}
 {_emit_block32_v(False, "                ")}
             }} else {{
@@ -979,7 +1115,7 @@ def _build_flash_decode_d128_2tok_kernel(
                     const uint raw_tok = tok0 + (r << 1) + hw;
                     const bool t_ok = (raw_tok < valid_q_end);
                     const uint tok = t_ok ? raw_tok : tok0;
-{_emit_score_pair("tok", "r", "t_ok", "                    ")}
+{_emit_score_pair("tok", "r", "t_ok", "                    ", use_inc=False)}
                 }}
 {_emit_block32_v(True, "                ")}
             }}

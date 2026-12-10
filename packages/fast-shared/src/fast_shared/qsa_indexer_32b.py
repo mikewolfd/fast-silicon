@@ -735,12 +735,12 @@ constant constexpr float INV_SQRT_128 = {INV_SQRT_128:.10f}f;
     const uint lane = thread_index_in_simdgroup;
 
     threadgroup float kc_sh[128];
-    threadgroup uint s0_sh[128];
-    threadgroup uint s1_sh[128];
+    threadgroup uint s0_sg[4];
+    threadgroup uint s1_sg[4];
     threadgroup float sg_n2[4];
     threadgroup float sg_den[4];
 
-    float kc = float(K[m * 128u + tid]) - mu[tid];
+    float kc = float(K[size_t(m) * 128u + tid]) - mu[tid];
     kc_sh[tid] = kc;
     float p_n2 = simd_sum(kc * kc);
     if (lane == 0u) sg_n2[sg] = p_n2;
@@ -768,25 +768,28 @@ constant constexpr float INV_SQRT_128 = {INV_SQRT_128:.10f}f;
     float cm = ((tid < 112u) ? (LAM0 * s0 + LAM1 * s1) : (MU1 * s0)) * INV_SQRT_128;
 
     float p_den = simd_sum(cm * rk);
-    if (lane == 0u) sg_den[sg] = p_den;
-    s0_sh[tid] = s0_b ? 1u : 0u;
-    s1_sh[tid] = s1_b ? 1u : 0u;
+    uint s0_32 = simd_or(s0_b ? (1u << lane) : 0u);
+    uint s1_32 = simd_or((s1_b && (tid < 112u)) ? (1u << lane) : 0u);
+    if (lane == 0u) {
+        sg_den[sg] = p_den;
+        s0_sg[sg] = s0_32;
+        s1_sg[sg] = s1_32;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < 4u) {
-        float denom = sg_den[0] + sg_den[1] + sg_den[2] + sg_den[3];
-        float w_ex = (norm > 1e-6f && denom > 1e-6f) ? (norm2 / metal::max(denom, 1e-8f)) : 0.0f;
-        ulong w_u16 = ulong(as_type<ushort>(half(metal::clamp(w_ex, 0.0f, 65504.0f))));
-        ulong word = 0ULL;
+        ulong word;
         if (tid == 0u) {
-            for (uint i = 0; i < 64u; ++i) word |= (ulong(s0_sh[i]) << i);
+            word = ulong(s0_sg[0]) | (ulong(s0_sg[1]) << 32);
         } else if (tid == 1u) {
-            for (uint i = 0; i < 64u; ++i) word |= (ulong(s0_sh[64u + i]) << i);
+            word = ulong(s0_sg[2]) | (ulong(s0_sg[3]) << 32);
         } else if (tid == 2u) {
-            for (uint i = 0; i < 64u; ++i) word |= (ulong(s1_sh[i]) << i);
+            word = ulong(s1_sg[0]) | (ulong(s1_sg[1]) << 32);
         } else {
-            for (uint i = 0; i < 48u; ++i) word |= (ulong(s1_sh[64u + i]) << i);
-            word |= (w_u16 << 48);
+            float denom = sg_den[0] + sg_den[1] + sg_den[2] + sg_den[3];
+            float w_ex = (norm > 1e-6f && denom > 1e-6f) ? (norm2 / metal::max(denom, 1e-8f)) : 0.0f;
+            ulong w_u16 = ulong(as_type<ushort>(half(metal::clamp(w_ex, 0.0f, 65504.0f))));
+            word = ulong(s1_sg[2]) | (ulong(s1_sg[3] & 0xFFFFu) << 32) | (w_u16 << 48);
         }
         out_u64[size_t(m) * 4u + tid] = word;
     }
@@ -825,8 +828,8 @@ constant constexpr float INV_SQRT_128 = {INV_SQRT_128:.10f}f;
     const uint lane = thread_index_in_simdgroup;
 
     threadgroup float kc_sh[128];
-    threadgroup uint s0_sh[128];
-    threadgroup uint s1_sh[128];
+    threadgroup uint s0_sg[4];
+    threadgroup uint s1_sg[4];
     threadgroup float sg_n2[4];
     threadgroup float sg_den[4];
 
@@ -858,25 +861,28 @@ constant constexpr float INV_SQRT_128 = {INV_SQRT_128:.10f}f;
     float cm = ((tid < 112u) ? (LAM0 * s0 + LAM1 * s1) : (MU1 * s0)) * INV_SQRT_128;
 
     float p_den = simd_sum(cm * rk);
-    if (lane == 0u) sg_den[sg] = p_den;
-    s0_sh[tid] = s0_b ? 1u : 0u;
-    s1_sh[tid] = s1_b ? 1u : 0u;
+    uint s0_32 = simd_or(s0_b ? (1u << lane) : 0u);
+    uint s1_32 = simd_or((s1_b && (tid < 112u)) ? (1u << lane) : 0u);
+    if (lane == 0u) {
+        sg_den[sg] = p_den;
+        s0_sg[sg] = s0_32;
+        s1_sg[sg] = s1_32;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < 4u) {
-        float denom = sg_den[0] + sg_den[1] + sg_den[2] + sg_den[3];
-        float w_ex = (norm > 1e-6f && denom > 1e-6f) ? (norm2 / metal::max(denom, 1e-8f)) : 0.0f;
-        ulong w_u16 = ulong(as_type<ushort>(half(metal::clamp(w_ex, 0.0f, 65504.0f))));
-        ulong word = 0ULL;
+        ulong word;
         if (tid == 0u) {
-            for (uint i = 0; i < 64u; ++i) word |= (ulong(s0_sh[i]) << i);
+            word = ulong(s0_sg[0]) | (ulong(s0_sg[1]) << 32);
         } else if (tid == 1u) {
-            for (uint i = 0; i < 64u; ++i) word |= (ulong(s0_sh[64u + i]) << i);
+            word = ulong(s0_sg[2]) | (ulong(s0_sg[3]) << 32);
         } else if (tid == 2u) {
-            for (uint i = 0; i < 64u; ++i) word |= (ulong(s1_sh[i]) << i);
+            word = ulong(s1_sg[0]) | (ulong(s1_sg[1]) << 32);
         } else {
-            for (uint i = 0; i < 48u; ++i) word |= (ulong(s1_sh[64u + i]) << i);
-            word |= (w_u16 << 48);
+            float denom = sg_den[0] + sg_den[1] + sg_den[2] + sg_den[3];
+            float w_ex = (norm > 1e-6f && denom > 1e-6f) ? (norm2 / metal::max(denom, 1e-8f)) : 0.0f;
+            ulong w_u16 = ulong(as_type<ushort>(half(metal::clamp(w_ex, 0.0f, 65504.0f))));
+            word = ulong(s1_sg[2]) | (ulong(s1_sg[3] & 0xFFFFu) << 32) | (w_u16 << 48);
         }
         out_u64[row * 4u + tid] = word;
     }
@@ -1016,8 +1022,8 @@ static inline uint encode_ufp8_e4m4_metal(float xf) {{
 
     threadgroup float kc_sh[128];
     threadgroup float c_rot_sh[128];
-    threadgroup uint s0_sh[128];
-    threadgroup uint s1_sh[128];
+    threadgroup uint s0_sg[4];
+    threadgroup uint s1_sg[4];
     threadgroup float sg_a[4];
     threadgroup float sg_n2[4];
     threadgroup float sg_den[4];
@@ -1036,7 +1042,7 @@ static inline uint encode_ufp8_e4m4_metal(float xf) {{
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float kc = (float(K[m * 128u + tid]) - c_rot_sh[tid]) - mu[tid];
+    float kc = (float(K[size_t(m) * 128u + tid]) - c_rot_sh[tid]) - mu[tid];
     kc_sh[tid] = kc;
     float p_a = simd_sum(kc * e0[tid]);
     if (lane == 0u) sg_a[sg] = p_a;
@@ -1072,28 +1078,31 @@ static inline uint encode_ufp8_e4m4_metal(float xf) {{
     float cm = (tid < 127u) ? (((tid < 112u) ? (LAM0 * s0 + LAM1 * s1) : (MU1 * s0)) * INV_SQRT_127) : 0.0f;
 
     float p_den = simd_sum(cm * y);
-    if (lane == 0u) sg_den[sg] = p_den;
-    s0_sh[tid] = s0_b ? 1u : 0u;
-    s1_sh[tid] = s1_b ? 1u : 0u;
+    uint s0_32 = simd_or(s0_b ? (1u << lane) : 0u);
+    uint s1_32 = simd_or((s1_b && (tid < 112u)) ? (1u << lane) : 0u);
+    if (lane == 0u) {{
+        sg_den[sg] = p_den;
+        s0_sg[sg] = s0_32;
+        s1_sg[sg] = s1_32;
+    }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < 4u) {{
-        float sh = s_head[0];
-        float a_exact = sg_a[0] + sg_a[1] + sg_a[2] + sg_a[3];
-        float denom = sg_den[0] + sg_den[1] + sg_den[2] + sg_den[3];
-        float w_ex = (valid && denom > 1e-6f) ? (y_norm2 / metal::max(denom, 1e-8f)) : 0.0f;
-        ulong a_u8 = ulong(encode_fp8_e4m3_metal(a_exact / sh));
-        ulong w_u8 = ulong(encode_ufp8_e4m4_metal(w_ex / sh));
-        ulong word = 0ULL;
+        ulong word;
         if (tid == 0u) {{
-            for (uint i = 0; i < 64u; ++i) word |= (ulong(s0_sh[i]) << i);
+            word = ulong(s0_sg[0]) | (ulong(s0_sg[1]) << 32);
         }} else if (tid == 1u) {{
-            for (uint i = 0; i < 63u; ++i) word |= (ulong(s0_sh[64u + i]) << i);
+            word = ulong(s0_sg[2]) | (ulong(s0_sg[3] & 0x7FFFFFFFu) << 32);
         }} else if (tid == 2u) {{
-            for (uint i = 0; i < 64u; ++i) word |= (ulong(s1_sh[i]) << i);
+            word = ulong(s1_sg[0]) | (ulong(s1_sg[1]) << 32);
         }} else {{
-            for (uint i = 0; i < 48u; ++i) word |= (ulong(s1_sh[64u + i]) << i);
-            word |= (a_u8 << 48) | (w_u8 << 56);
+            float sh = s_head[0];
+            float a_exact = sg_a[0] + sg_a[1] + sg_a[2] + sg_a[3];
+            float denom = sg_den[0] + sg_den[1] + sg_den[2] + sg_den[3];
+            float w_ex = (valid && denom > 1e-6f) ? (y_norm2 / metal::max(denom, 1e-8f)) : 0.0f;
+            ulong a_u8 = ulong(encode_fp8_e4m3_metal(a_exact / sh));
+            ulong w_u8 = ulong(encode_ufp8_e4m4_metal(w_ex / sh));
+            word = ulong(s1_sg[2]) | (ulong(s1_sg[3] & 0xFFFFu) << 32) | (a_u8 << 48) | (w_u8 << 56);
         }}
         out_u64[size_t(m) * 4u + tid] = word;
     }}
