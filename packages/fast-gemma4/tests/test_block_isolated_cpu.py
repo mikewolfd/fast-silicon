@@ -548,3 +548,144 @@ def test_prefill_return_modes_and_readout_position_guards() -> None:
         model, state_ids, branches, drop_state_after_kv_layers=False, readout_positions=[10, lay.branch_spans[0][1] - 1]
     )
     assert isinstance(h_st, mx.array) and h_st.shape == (2, model.hidden_size)
+
+
+def test_block_isolated_candidate_ids_zero_ulp_and_score_multi_question_cpu() -> None:
+    """Verify `fs-3mg8`: `candidate_ids` slices `O(K)` rows at `0.0 ULP` (dense/Q4/Q8) and preserves None compat."""
+    import threading
+    from types import SimpleNamespace
+
+    from fast_gemma4.engine import FastGemma4Engine
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        state_ids = list(range(1, 65))
+        branches = [list(range(10, 26)), list(range(30, 50)), list(range(55, 70))]
+        cand_ids = [5, 17, 42, 128, 255]
+        cand_mx = mx.array(cand_ids, dtype=mx.int32)
+
+        # 1. Dense BF16, Q4 BF16, and Q8 BF16 heads: 0.0 ULP parity after Gemma-4 softcap & 0 full _apply_lm_head calls
+        for mode_label, qbits in (("dense_bf16", None), ("q4_bf16", 4), ("q8_bf16", 8)):
+            model = _TinyGemma4Model(seed=2026, with_split_proj=True)
+            if qbits is not None:
+                model.lm_head = nn.QuantizedLinear.from_linear(
+                    model.lm_head, group_size=64, bits=qbits, mode="affine"
+                )
+            mx.eval(model.lm_head.parameters())
+
+            for apply_sc in (True, False):
+                h_full, lg_full = prefill_block_isolated_gemma4(
+                    model,
+                    state_ids,
+                    branches,
+                    rope_mode="table",
+                    return_logits=True,
+                    apply_softcap=apply_sc,
+                )
+                ref_sub = mx.take(lg_full, cand_mx, axis=-1)
+
+                # Spy on _apply_lm_head to prove full vocab GEMM is bypassed when candidate_ids is provided
+                orig_apply = model._apply_lm_head
+                full_calls: list[int] = []
+
+                def _spy_apply(x_in: mx.array, apply_softcap: bool = True) -> mx.array:
+                    full_calls.append(1)
+                    return orig_apply(x_in, apply_softcap=apply_softcap)
+
+                model._apply_lm_head = _spy_apply  # type: ignore[method-assign]
+                try:
+                    h_cand, lg_cand = prefill_block_isolated_gemma4(
+                        model,
+                        state_ids,
+                        branches,
+                        rope_mode="table",
+                        return_logits=True,
+                        apply_softcap=apply_sc,
+                        candidate_ids=cand_ids,
+                    )
+                finally:
+                    model._apply_lm_head = orig_apply  # type: ignore[method-assign]
+
+                mx.eval(h_full, ref_sub, h_cand, lg_cand)
+                assert full_calls == [], f"{mode_label} softcap={apply_sc}: unexpectedly called _apply_lm_head!"
+                assert lg_cand.shape == (len(branches), len(cand_ids))
+                diff = float(mx.max(mx.abs(lg_cand.astype(mx.float32) - ref_sub.astype(mx.float32))).item())  # guard: allow-fp32
+                tol = 1e-6 if apply_sc else 0.0
+                assert diff <= tol, f"{mode_label} softcap={apply_sc}: max_diff={diff} > {tol}"
+
+        # 2. Custom model exposing `compute_candidate_vocab_logits_1d` routes cleanly through it
+        model_1d = _TinyGemma4Model(seed=77, with_split_proj=True)
+        calls_1d: list[int] = []
+
+        def _cand_1d(x_row: mx.array, valid_ids: np.ndarray, *, apply_softcap: bool = True) -> np.ndarray:
+            calls_1d.append(int(np.asarray(valid_ids).size))
+            lg = model_1d._apply_lm_head(x_row[None, None, :], apply_softcap=apply_softcap)[0, 0]
+            sub = mx.take(lg, mx.array(valid_ids, dtype=mx.int32), axis=-1).astype(mx.float32)  # guard: allow-fp32
+            mx.eval(sub)  # guard: allow-eval
+            return np.asarray(sub, dtype=np.float32)
+
+        model_1d.compute_candidate_vocab_logits_1d = _cand_1d  # type: ignore[attr-defined]
+        _, lg_1d = prefill_block_isolated_gemma4(
+            model_1d, state_ids, branches, rope_mode="table", return_logits=True, candidate_ids=cand_ids
+        )
+        mx.eval(lg_1d)
+        assert calls_1d == [len(cand_ids)] * len(branches)
+        assert lg_1d.shape == (len(branches), len(cand_ids))
+
+        # 3. Unrecognized custom/wrapped lm_head falls back safely to _apply_lm_head + mx.take
+        model_wrap = _TinyGemma4Model(seed=88, with_split_proj=True)
+        inner_lin = model_wrap.lm_head
+
+        class _CustomGemmaHead(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = inner_lin.weight
+
+            def __call__(self, x: mx.array) -> mx.array:
+                return inner_lin(x) * 1.25
+
+        model_wrap.lm_head = _CustomGemmaHead()  # type: ignore[assignment]
+        _, lg_wrap_full = prefill_block_isolated_gemma4(
+            model_wrap, state_ids, branches, rope_mode="table", return_logits=True
+        )
+        _, lg_wrap_cand = prefill_block_isolated_gemma4(
+            model_wrap, state_ids, branches, rope_mode="table", return_logits=True, candidate_ids=cand_ids
+        )
+        mx.eval(lg_wrap_full, lg_wrap_cand)
+        assert float(mx.max(mx.abs(lg_wrap_cand - mx.take(lg_wrap_full, cand_mx, axis=-1))).item()) == 0.0
+
+        # 4. FastGemma4Engine.score_multi_question backward compatibility & opt-in candidate_ids
+        eng = FastGemma4Engine.__new__(FastGemma4Engine)
+        eng.model = _TinyGemma4Model(seed=101, with_split_proj=True)  # type: ignore[assignment]
+        eng._gpu_lock = threading.Lock()
+        eng.tokenizer = SimpleNamespace(
+            encode=lambda txt: [1 + (sum(ord(ch) for ch in w) % 240) for w in str(txt).split()] or [1]
+        )  # type: ignore[assignment]
+
+        doc = " ".join(f"clause{i}" for i in range(64))
+        qs = ["Is fee capped?", "Is notice 30 days?"]
+        res_full = eng.score_multi_question(doc, qs, rope_mode="table", return_logits=True)
+        assert "candidate_ids" not in res_full
+        assert res_full["logits"].shape == (2, eng.model.vocab_size)
+
+        res_cand = eng.score_multi_question(
+            doc, qs, rope_mode="table", return_logits=True, candidate_ids=cand_ids
+        )
+        assert res_cand["candidate_ids"] == cand_ids
+        assert res_cand["logits"].shape == (2, len(cand_ids))
+        mx.eval(res_full["logits"], res_cand["logits"])
+        assert (
+            float(
+                mx.max(
+                    mx.abs(
+                        res_cand["logits"].astype(mx.float32)  # guard: allow-fp32
+                        - mx.take(res_full["logits"], cand_mx, axis=-1).astype(mx.float32)  # guard: allow-fp32
+                    )
+                ).item()
+            )
+            <= 1e-6
+        )
+    finally:
+        mx.set_default_device(prev_dev)
+

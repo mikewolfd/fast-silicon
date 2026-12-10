@@ -284,6 +284,18 @@ _LAZY_MLX_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
         "gpu_argmax_nan",
         "stats_to_logprob_margin",
     ),
+    ".chunked_head": (
+        "DEFAULT_CHUNK_SIZE",
+        "VALID_DYNAMIC_KL_MODES",
+        "VALID_HEAD_PRECISIONS",
+        "chunked_ce_loss",
+        "chunked_dynamic_kl_loss",
+        "chunked_forward_kl_loss",
+        "chunked_hutchinson_head_grad",
+        "chunked_token_entropies",
+        "is_sliceable_lm_head",
+        "project_candidate_head_rows",
+    ),
     ".cold_head": (
         "ColdLMHead",
         "HeadRows",
@@ -1818,6 +1830,16 @@ __all__ = [
     "score_dc_maxsim_exact_cpu",
     "search_dc_maxsim",
     "validate_dc_neg_agg",
+    "DEFAULT_CHUNK_SIZE",
+    "VALID_DYNAMIC_KL_MODES",
+    "VALID_HEAD_PRECISIONS",
+    "chunked_ce_loss",
+    "chunked_dynamic_kl_loss",
+    "chunked_forward_kl_loss",
+    "chunked_hutchinson_head_grad",
+    "chunked_token_entropies",
+    "is_sliceable_lm_head",
+    "project_candidate_head_rows",
 ]
 
 

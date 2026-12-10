@@ -495,3 +495,102 @@ def test_compile_playbook_adapter_end_to_end_cpu(tmp_path: Path) -> None:
     # Exact 0.0 restoration after exiting scoped batch merge
     y_restored = _run_full_hidden(model, probe_clean)
     assert float(mx.max(mx.abs(y_restored.astype(mx.float32) - y_base_clean.astype(mx.float32))).item()) == 0.0
+
+
+def test_distill_loss_custom_vjp_chunked_head_exact_parity_cpu() -> None:
+    """Verify `fs-3mg8` `_compute_distill_loss` matches unchunked softcap KL/CE loss & LoRA grads (`<= 1e-5`)."""
+    from fast_gemma4.playbook_compiler import _compute_distill_loss, _lm_head_softcap_logits_f32
+
+    model = _TinyMockGemma4Model(quantized=False, seed=707)
+    # Use FP32 weights so BF16 rounding noise does not mask exact analytical gradient parity
+    model.embed_tokens.weight = model.embed_tokens.weight.astype(mx.float32)
+    model.norm_w = model.norm_w.astype(mx.float32)
+    model.embed_scale = model.embed_scale.astype(mx.float32)
+    model.act_dtype = mx.float32
+    for ld in model.layers:
+        for k, v in list(ld.items()):
+            if isinstance(v, nn.Linear):
+                v.weight = v.weight.astype(mx.float32)
+            elif isinstance(v, mx.array) and v.dtype == mx.bfloat16:
+                ld[k] = v.astype(mx.float32)
+
+    cfg = PlaybookCompileConfig(playbook_id="parity_check", rank=4, scale=1.0, dropout=0.0, lora_fp32=True)
+    bundle = PlaybookAdapterBundle(model, config=cfg)
+    mx.random.seed(808)
+    for ov in bundle.overlays.values():
+        ov.lora_b = (mx.random.normal(ov.lora_b.shape) * 0.05).astype(mx.float32)
+    mx.eval(bundle.trainable_parameters())
+
+    full_ids = [3, 9, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91]
+    plen = 5
+    inp = mx.array([full_ids[:-1]], dtype=mx.int32)
+    ans_start = plen - 1
+    targets = mx.array(full_ids[plen:], dtype=mx.int32)
+    n_ans = int(targets.shape[0])
+
+    h_pfx, pli, pfx_kvs, full_mask, swa_mask = _run_frozen_prefix(model, inp, bundle.first_lora_layer)
+    # Build synthetic teacher top-K intentionally overlapping `targets` on half the tokens
+    t_ids_np = np.stack([np.arange(k, k + 8, dtype=np.int32) % 128 for k in range(n_ans)], axis=0)
+    t_ids_np[::2, 0] = np.asarray(targets)[::2]
+    t_ids = mx.array(t_ids_np, dtype=mx.int32)
+    t_probs_np = np.linspace(0.3, 0.05, 8, dtype=np.float32)[None, :].repeat(n_ans, axis=0)
+    t_probs_np /= t_probs_np.sum(axis=-1, keepdims=True)
+    t_probs = mx.array(t_probs_np, dtype=mx.float32)
+    w_kl = mx.array(np.linspace(0.2, 1.0, n_ans, dtype=np.float32), dtype=mx.float32)
+    w_ce = mx.array(np.linspace(0.8, 0.1, n_ans, dtype=np.float32), dtype=mx.float32)
+    mx.eval(h_pfx, pli, t_ids, t_probs, w_kl, w_ce)
+
+    def _unchunked_ref(b_mod: PlaybookAdapterBundle, use_kl: bool, use_ce: bool) -> mx.array:
+        _ = b_mod
+        kv_c = list(pfx_kvs)
+        hx = h_pfx
+        for idx in range(int(bundle.first_lora_layer), int(model.num_layers)):
+            ld = model.layers[idx]
+            prev_kv = kv_c[ld["prev_kv"]] if ld["is_shared"] else None
+            mask = full_mask if ld["is_full"] else swa_mask
+            pli_i = pli[:, :, idx, :] if pli is not None else None
+            hx, kv_pair = _forward_gemma4_layer_diff(model, ld, hx, pli_i, prev_kv, mask)
+            kv_c[idx] = kv_pair
+        h_ans = mx.fast.rms_norm(hx[0, ans_start:, :], model.norm_w, float(model.eps))
+        logits = _lm_head_softcap_logits_f32(model, h_ans)
+        lse = mx.logsumexp(logits, axis=-1, keepdims=True)
+        tot = mx.array(0.0, dtype=mx.float32)
+        if use_kl:
+            s_top_logp = mx.take_along_axis(logits, t_ids, axis=-1) - lse
+            tot = tot + mx.sum((-mx.sum(t_probs * s_top_logp, axis=-1)) * w_kl)
+        if use_ce:
+            y_lg = mx.take_along_axis(logits, targets[:, None], axis=-1)[:, 0]
+            tot = tot + mx.sum((lse[:, 0] - y_lg) * w_ce)
+        return tot * (1.0 / float(n_ans))
+
+    for mode_name, use_kl, use_ce in (("kl_only", True, False), ("ce_only", False, True), ("fused_kl_ce", True, True)):
+        v_ref, g_ref = nn.value_and_grad(bundle, lambda b: _unchunked_ref(b, use_kl, use_ce))(bundle)
+        v_got, g_got = nn.value_and_grad(
+            bundle,
+            lambda b: _compute_distill_loss(
+                b,
+                model,
+                h_pfx,
+                pli,
+                pfx_kvs,
+                full_mask,
+                swa_mask,
+                ans_start,
+                targets,
+                t_ids if use_kl else None,
+                t_probs if use_kl else None,
+                token_kl_weights=w_kl if use_kl else None,
+                token_ce_weights=w_ce if use_ce else None,
+                use_ckpt=False,
+                chunk_size=3,
+            ),
+        )(bundle)
+        mx.eval(v_ref, g_ref, v_got, g_got)
+        assert abs(float(v_ref.item()) - float(v_got.item())) <= 1e-5, f"{mode_name}: loss diff"
+        flat_ref = dict(tree_flatten(g_ref))
+        flat_got = dict(tree_flatten(g_got))
+        max_g_diff = max(
+            float(mx.max(mx.abs(flat_ref[k] - flat_got[k])).item()) for k in flat_ref
+        )
+        assert max_g_diff <= 1e-5, f"{mode_name}: max grad diff {max_g_diff}"
+

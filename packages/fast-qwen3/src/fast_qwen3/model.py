@@ -14,12 +14,13 @@ import math
 import os
 from pathlib import Path
 import struct
-from typing import Any
+from typing import Any, Literal
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from fast_shared.chunked_head import project_candidate_head_rows
 from fast_shared.cold_head import ColdLMHead, _TILE_ROWS as _COLD_LM_HEAD_TILE_ROWS
 from fast_shared.kv_quant import (
     KVMode,
@@ -3036,10 +3037,22 @@ class FastQwen3Model(nn.Module):
             return self.embed_tokens.as_linear(h)
         return mx.matmul(h, self.embed_tokens.weight.T)
 
-    def project_candidate_logits_fp32(
-        self, h: mx.array, token_ids: mx.array, *, full_vocab: bool = False,
+    def project_candidate_logits(
+        self,
+        h: mx.array,
+        token_ids: mx.array,
+        *,
+        precision: Literal["native", "fp32"] = "native",
+        full_vocab: bool = False,
     ) -> mx.array:
-        """Project only the requested candidate token rows directly in float32 to avoid full-vocab BF16 ULP binning."""
+        """Project only the requested `K` candidate token rows in native (`0.0 ULP`) or FP32 precision.
+
+        - `precision="native"` slices only `K` rows of `lm_head` / tied `embed_tokens` and runs the
+          exact native-dtype matmul / `quantized_matmul` (matching `project_logits(h) -> mx.take(ids)`
+          bit-for-bit at `0.0 ULP` while avoiding the full `248,320`-row GEMM).
+        - `precision="fp32"` dequantizes/upcasts only the `K` target rows to FP32 to avoid BF16 ULP binning.
+        - Unrecognized custom/wrapped heads safely fall back to `project_logits` + `mx.take`.
+        """
         proj: Any
         if full_vocab and self._cold_lm_head is not None:
             proj = self._cold_lm_head
@@ -3050,59 +3063,33 @@ class FastQwen3Model(nn.Module):
         else:
             proj = self.embed_tokens
 
+        softcap = getattr(self.cfg, "final_logit_softcapping", None)
+        sliced = project_candidate_head_rows(
+            proj,
+            h,
+            token_ids,
+            precision=precision,
+            softcap=softcap,
+        )
+        if sliced is not None:
+            return sliced
+
         tids = token_ids.astype(mx.int32)
-        if isinstance(proj, ColdLMHead):
-            tids_np = np.asarray(tids, dtype=np.int64).reshape(-1)
-            sub = proj.rows(tids_np)
-            if sub.spec is not None:
-                s_sub = sub.scales.astype(mx.bfloat16) if sub.scales is not None else None
-                b_sub = sub.biases.astype(mx.bfloat16) if sub.biases is not None else None
-                w_f32 = mx.dequantize(
-                    sub.weight,
-                    s_sub,
-                    b_sub,
-                    group_size=int(sub.spec["group_size"]),
-                    bits=int(sub.spec["bits"]),
-                    mode=str(sub.spec.get("mode", "affine")),
-                    dtype=mx.float32,
-                )
-            else:
-                w_f32 = sub.weight.astype(mx.bfloat16).astype(mx.float32)
-            out = mx.matmul(h.astype(mx.float32), w_f32.T)
-            if sub.bias is not None:
-                out = out + sub.bias.astype(mx.float32)
-            return out
         if isinstance(proj, PermutedTiedEmbedding):
             tids = mx.take(proj.old_to_perm_mx, tids, axis=0)
-        if isinstance(proj, (nn.QuantizedLinear, nn.QuantizedEmbedding)) or (
-            isinstance(proj, PermutedTiedEmbedding) and proj.is_quantized
-        ):
-            w_sub = mx.take(proj.weight, tids, axis=0)
-            s_sub = mx.take(proj.scales, tids, axis=0)
-            b_raw = getattr(proj, "biases", None)
-            b_sub = mx.take(b_raw, tids, axis=0) if b_raw is not None else None
-            w_f32 = mx.dequantize(
-                w_sub,
-                s_sub,
-                b_sub,
-                group_size=proj.group_size,
-                bits=proj.bits,
-                mode=proj.mode,
-                dtype=mx.float32,
-            )
-            out = mx.matmul(h.astype(mx.float32), w_f32.T)
-            bias_vec = getattr(proj, "bias", None)
-            if bias_vec is not None:
-                out = out + mx.take(bias_vec, tids, axis=0).astype(mx.float32)
-            return out
-        if hasattr(proj, "weight"):
-            w_f32 = mx.take(proj.weight, tids, axis=0).astype(mx.float32)
-            out = mx.matmul(h.astype(mx.float32), w_f32.T)
-            bias_vec = getattr(proj, "bias", None)
-            if bias_vec is not None:
-                out = out + mx.take(bias_vec, tids, axis=0).astype(mx.float32)
-            return out
-        return mx.take(self.project_logits(h, full_vocab=full_vocab), tids, axis=-1).astype(mx.float32)
+        sub = mx.take(self.project_logits(h, full_vocab=full_vocab), tids, axis=-1)
+        return sub.astype(mx.float32) if precision == "fp32" else sub  # guard: allow-fp32
+
+    def project_candidate_logits_fp32(
+        self, h: mx.array, token_ids: mx.array, *, full_vocab: bool = False,
+    ) -> mx.array:
+        """Project only the requested candidate token rows directly in float32 to avoid full-vocab BF16 ULP binning."""
+        return self.project_candidate_logits(
+            h,
+            token_ids,
+            precision="fp32",
+            full_vocab=full_vocab,
+        )
 
     def __call__(
         self,

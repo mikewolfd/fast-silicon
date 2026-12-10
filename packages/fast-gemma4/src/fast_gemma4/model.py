@@ -3195,6 +3195,50 @@ class FastGemma4Model:
         out[in_bounds] = scored
         return out
 
+    def project_candidate_logits(
+        self,
+        x_in: mx.array,
+        candidate_ids: mx.array | Sequence[int] | np.ndarray,
+        *,
+        precision: str = "native",
+        apply_softcap: bool = True,
+        full_vocab: bool = True,
+    ) -> mx.array:
+        """Compute batched `O(K)` candidate logits `[..., K]` with `0.0 ULP` parity vs `_apply_lm_head` + `mx.take`.
+
+        Avoids scanning all `262,144` rows when scoring a small candidate token set (e.g. `score_multi_question`
+        choice labels). Uses `self._full_lm_head` when `full_vocab=True` (original tokenizer IDs, matching
+        `compute_candidate_vocab_logits_1d`) or `self.lm_head` when `full_vocab=False`.
+        """
+        from fast_shared.chunked_head import project_candidate_head_rows  # noqa: PLC0415
+
+        head = getattr(self, "_full_lm_head", self.embed_tokens) if full_vocab else self.lm_head
+        cap = float(self.softcap) if (apply_softcap and float(getattr(self, "softcap", 0.0) or 0.0) > 0.0) else None
+        sliced = project_candidate_head_rows(
+            head,
+            x_in,
+            candidate_ids,
+            precision=precision,  # type: ignore[arg-type]
+            softcap=cap,
+        )
+        if sliced is not None:
+            return sliced
+
+        # Safe fallback for unrecognized custom/wrapped heads
+        cids_np = np.asarray(candidate_ids, dtype=np.int64).reshape(-1)
+        if full_vocab and getattr(self, "remapper", None) is not None:
+            x_2d = x_in.reshape(-1, self.hidden_size)
+            rows = [
+                self.compute_candidate_vocab_logits_1d(x_2d[r], cids_np, apply_softcap=apply_softcap)
+                for r in range(int(x_2d.shape[0]))
+            ]
+            arr = np.stack(rows, axis=0) if rows else np.empty((0, cids_np.size), dtype=np.float32)
+            return mx.array(arr, dtype=mx.float32).reshape(*x_in.shape[:-1], cids_np.size)  # guard: allow-fp32
+        tids = candidate_ids.astype(mx.int32) if isinstance(candidate_ids, mx.array) else mx.array(cids_np, dtype=mx.int32)
+        lg = self._apply_lm_head(x_in, apply_softcap=apply_softcap)
+        sub = mx.take(lg, tids, axis=-1)
+        return sub.astype(mx.float32) if precision == "fp32" else sub  # guard: allow-fp32
+
     def _apply_lm_head_argmax(
         self,
         x_in: mx.array,

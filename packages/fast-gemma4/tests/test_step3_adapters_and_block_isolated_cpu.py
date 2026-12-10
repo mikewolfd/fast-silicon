@@ -170,3 +170,42 @@ def test_step3_cli_flags_and_kie_prompt_wiring() -> None:
     out = eng.extract_kie("Extract invoice total", ["img.png"], transcript="Total: $42.00")
     assert out == "OK"
     assert "Total: $42.00" in captured["prompt"] and "Extract invoice total" in captured["prompt"]
+
+
+def test_lora_accel_chunked_softcap_ce_loss_custom_vjp_parity_cpu() -> None:
+    """Verify `fs-3mg8` `lora_accel.chunked_softcap_ce_loss` routes through single-pass `@mx.custom_function`."""
+    from fast_gemma4.lora_accel import chunked_softcap_ce_loss
+
+    mx.random.seed(909)
+    n_ans, d_dim, v_dim = 45, 64, 128
+    h = (mx.random.normal((n_ans, d_dim)) * 0.4).astype(mx.float32)  # guard: allow-fp32
+    y = mx.random.randint(0, v_dim, (n_ans,)).astype(mx.int32)
+    weights = mx.array(np.linspace(0.5, 1.5, n_ans, dtype=np.float32), dtype=mx.float32)  # guard: allow-fp32
+    weights = weights / mx.sum(weights)
+
+    emb = nn.Embedding(v_dim, d_dim)
+    emb.weight = (mx.random.normal((v_dim, d_dim)) * 0.08).astype(mx.float32)  # guard: allow-fp32
+    w_cap = mx.array(emb.weight)
+    mx.eval(h, y, weights, emb.weight, w_cap)
+
+    for head_fn in (emb.as_linear, lambda x: x @ w_cap.T):
+        for softcap in (30.0, None):
+            for tw in (None, weights):
+                def _ref(hx: mx.array) -> mx.array:
+                    z = head_fn(hx).astype(mx.float32)  # guard: allow-fp32
+                    if softcap is not None:
+                        z = mx.tanh(z * (1.0 / softcap)) * softcap
+                    if tw is not None:
+                        return mx.sum(nn.losses.cross_entropy(z, y, reduction="none") * tw)
+                    return nn.losses.cross_entropy(z, y, reduction="mean")
+
+                v_ref, g_ref = mx.value_and_grad(_ref)(h)
+                v_got, g_got = mx.value_and_grad(
+                    lambda hx: chunked_softcap_ce_loss(
+                        head_fn, hx, y, softcap=softcap, token_weights=tw, chunk_size=16, compiled=True
+                    )
+                )(h)
+                mx.eval(v_ref, g_ref, v_got, g_got)
+                assert abs(float(v_ref.item()) - float(v_got.item())) <= 1e-5
+                assert float(mx.max(mx.abs(g_ref - g_got)).item()) <= 1e-5
+
