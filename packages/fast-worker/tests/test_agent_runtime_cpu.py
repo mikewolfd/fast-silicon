@@ -6074,6 +6074,246 @@ def test_agent_midrun_mtl_compiler_service_preserves_valid_row61_fs_65t4(
         agent.shutdown(grace_sec=0.5)
 
 
+def test_agent_aborts_reserving_strict_immediately_on_cancel_or_relax_fs_jkc4(
+    tmp_path: Path,
+) -> None:
+    """fs-jkc4: cancelling or tuning a reserved strict job exits reserving_strict immediately."""
+    from fast_worker.store import StateStore
+
+    store = StateStore(tmp_path / "fs_jkc4.db")
+
+    class _StoreClient(FakeCoordinatorClient):
+        def register_node(
+            self,
+            node_id: str,
+            caps: Any,
+            *,
+            config: Any = None,
+            telemetry: NodeTelemetry | None = None,
+        ) -> NodeRecord:
+            return store.register_node(node_id, caps, config=config, telemetry=telemetry)
+
+        def heartbeat_node(self, node_id: str, telemetry: NodeTelemetry) -> NodeRecord:
+            return store.heartbeat_node(node_id, telemetry)
+
+        def get_job(self, job_id: str) -> JobRecord:
+            return store.get_job(job_id)
+
+        def claim_job(
+            self,
+            node_id: str,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            telemetry: NodeTelemetry | None = None,
+        ) -> ClaimResult:
+            return store.claim_next_job(node_id, lease_ttl_sec=lease_ttl_sec, telemetry=telemetry)
+
+        def heartbeat_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
+            last_output_at: float | None = None,
+            last_log_line: str | None = None,
+            phase: str | None = None,
+            contended_midrun: bool | None = None,
+        ) -> LeaseHeartbeatResult:
+            return LeaseHeartbeatResult.from_dict(
+                store.renew_lease(
+                    job_id,
+                    node_id,
+                    fencing_token,
+                    lease_ttl_sec=lease_ttl_sec,
+                    last_output_at=last_output_at,
+                    last_log_line=last_log_line,
+                    phase=phase,
+                    contended_midrun=contended_midrun,
+                )
+            )
+
+        def release_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            reason: str = "released",
+        ) -> JobRecord:
+            return store.release_claim(job_id, node_id, fencing_token, reason=reason)
+
+        def complete_job(
+            self,
+            job_id: str,
+            node_id: str,
+            fencing_token: int,
+            *,
+            state: str,
+            exit_code: int | None = None,
+            failure_reason: str | None = None,
+            receipt: dict[str, Any] | JobReceipt | None = None,
+            artifact_ids: list[str] | None = None,
+        ) -> JobRecord:
+            return store.complete_job(
+                job_id,
+                node_id,
+                fencing_token,
+                state=state,
+                exit_code=exit_code,
+                failure_reason=failure_reason,
+                receipt=receipt,
+                artifact_ids=artifact_ids,
+            )
+
+    client = _StoreClient()
+    mock_exec = MockExecutor()
+    probe = FakeProbe()
+    probe.update_sample(agx_device_util_pct=0.0, free_uma_gb=32.0)
+    probe.set_processes([])
+
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            node_id="m4-jkc4",
+            state_dir=tmp_path / "agent",
+            legacy_gpu_lock_path=None,
+            burden_interval_sec=0.05,
+            claim_poll_sec=0.03,
+            strict_drain_timeout_sec=30.0,
+            strict_quiesce_wait_sec=30.0,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+    )
+    agent.start()
+    try:
+        _wait_until(
+            lambda: any(n.node_id == "m4-jkc4" for n in store.list_nodes()),
+            timeout=3.0,
+            message="agent did not register node",
+        )
+
+        # Subtest A: Cancel a reserved strict job mid-drain while a non-pausable mem_heavy job runs.
+        store.submit_job(
+            JobSpec.from_profile(Profile.MEM_HEAVY, ["lake", "build"], mem_gb=4.0, cpu_cores=1),
+            job_id="job-mem-active",
+        )
+        _wait_until(
+            lambda: "job-mem-active" in mock_exec.handles,
+            timeout=3.0,
+            message="mem_heavy job did not launch",
+        )
+
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "strict.py"], priority=-5),
+            job_id="job-strict-cancel",
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.CPU, ["python", "quick.py"], priority=0),
+            job_id="job-cpu-waiter",
+        )
+
+        # Wait until agent has entered reserving_strict for job-strict-cancel.
+        _wait_until(
+            lambda: (
+                agent._reserving_strict_job_id == "job-strict-cancel"
+                and store.get_node("m4-jkc4").reserved_strict_job_id == "job-strict-cancel"
+                and store.get_node("m4-jkc4").telemetry.burden_state == BurdenState.RESERVING_STRICT
+            ),
+            timeout=3.0,
+            message="agent did not enter reserving_strict for job-strict-cancel",
+        )
+        assert "job-cpu-waiter" not in mock_exec.handles
+
+        # Cancel job-strict-cancel while job-mem-active is STILL running!
+        store.cancel_job("job-strict-cancel")
+
+        # Agent must immediately exit reserving_strict and admit job-cpu-waiter (well under 30s drain timeout).
+        _wait_until(
+            lambda: (
+                agent._reserving_strict_job_id is None
+                and store.get_node("m4-jkc4").telemetry.burden_state != BurdenState.RESERVING_STRICT
+                and "job-cpu-waiter" in mock_exec.handles
+            ),
+            timeout=2.5,
+            message="agent stayed stuck in reserving_strict after strict job was cancelled",
+        )
+
+        # Finish Subtest A active jobs before Subtest B.
+        mock_exec.handles["job-mem-active"].finish()
+        mock_exec.handles["job-cpu-waiter"].finish()
+        _wait_until(
+            lambda: (
+                store.get_job("job-mem-active").state == JobState.SUCCEEDED
+                and store.get_job("job-cpu-waiter").state == JobState.SUCCEEDED
+            ),
+            timeout=3.0,
+            message="Subtest A jobs did not complete",
+        )
+
+        # Subtest B: Relax a reserved strict job (--quiesce soft) mid-quiescence wait.
+        # Hold external AGX busy so _wait_for_strict_quiescence cannot admit strict.
+        probe.update_sample(agx_device_util_pct=55.0)
+        # Keep a short pausable CPU job running briefly so the strict job triggers reserving_strict
+        # while AGX is momentarily quiet, then raise AGX during quiescence wait.
+        probe.update_sample(agx_device_util_pct=0.0)
+        store.submit_job(
+            JobSpec.from_profile(Profile.MEM_HEAVY, ["lake", "build2"], mem_gb=4.0, cpu_cores=1),
+            job_id="job-mem-brief",
+        )
+        _wait_until(
+            lambda: "job-mem-brief" in mock_exec.handles,
+            timeout=3.0,
+            message="brief mem job did not launch",
+        )
+        store.submit_job(
+            JobSpec.from_profile(Profile.BENCH, ["python", "strict2.py"], priority=-5),
+            job_id="job-strict-relax",
+        )
+        _wait_until(
+            lambda: (
+                agent._reserving_strict_job_id == "job-strict-relax"
+                and store.get_node("m4-jkc4").reserved_strict_job_id == "job-strict-relax"
+            ),
+            timeout=3.0,
+            message="agent did not reserve job-strict-relax",
+        )
+        # Raise external AGX to 55% and finish job-mem-brief so agent enters _wait_for_strict_quiescence.
+        probe.update_sample(agx_device_util_pct=55.0)
+        mock_exec.handles["job-mem-brief"].finish()
+        _wait_until(
+            lambda: store.get_job("job-mem-brief").state == JobState.SUCCEEDED,
+            timeout=3.0,
+            message="brief mem job did not finish",
+        )
+        time.sleep(0.15)
+        assert agent._reserving_strict_job_id == "job-strict-relax"
+
+        # Tune job-strict-relax to --quiesce soft mid-quiescence wait -> must abort wait & run immediately!
+        store.tune_job("job-strict-relax", {"quiesce": "soft"})
+        _wait_until(
+            lambda: (
+                agent._reserving_strict_job_id is None
+                and "job-strict-relax" in mock_exec.handles
+            ),
+            timeout=2.5,
+            message="relaxed job-strict-relax did not abort quiescence wait and launch immediately",
+        )
+        mock_exec.handles["job-strict-relax"].finish()
+        _wait_until(
+            lambda: store.get_job("job-strict-relax").state == JobState.SUCCEEDED,
+            timeout=3.0,
+            message="relaxed job-strict-relax did not finish",
+        )
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=0.5)
+        store.close()
+
+
+
 
 
 

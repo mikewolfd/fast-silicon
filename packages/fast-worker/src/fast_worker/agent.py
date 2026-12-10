@@ -1242,6 +1242,7 @@ class WorkerAgent:
         self._job_threads: set[threading.Thread] = set()
         self._reserving_strict_job_id: str | None = None
         self._coordinator_reserved_strict_job_id: str | None = None
+        self._reservation_confirmed_by_coordinator: bool = False
         self._draining: bool = False
         self._shutdown_requested: bool = False
         self._external_flock_until: float = 0.0
@@ -1518,10 +1519,19 @@ class WorkerAgent:
     def _apply_node_record(self, rec: NodeRecord) -> None:
         with self._state_lock:
             prev_drain = self._draining
+            prev_coord_res = self._coordinator_reserved_strict_job_id
             self._node_config = rec.config
             self._draining = self._shutdown_requested or bool(rec.config.drain)
             self._coordinator_reserved_strict_job_id = rec.reserved_strict_job_id
-            if prev_drain != self._draining:
+            if (
+                self._reserving_strict_job_id is not None
+                and rec.reserved_strict_job_id == self._reserving_strict_job_id
+            ):
+                self._reservation_confirmed_by_coordinator = True
+            if (
+                prev_drain != self._draining
+                or prev_coord_res != rec.reserved_strict_job_id
+            ):
                 self._state_cv.notify_all()
 
     def _build_thresholds(self, *, min_free_mem_gb: float | None = None) -> BurdenThresholds:
@@ -2747,6 +2757,7 @@ class WorkerAgent:
         *,
         min_free_mem_gb: float | None,
         abort_event: threading.Event | None = None,
+        should_abort: Callable[[], bool] | None = None,
         exclude_job_id: str | None = None,
         job: JobRecord | None = None,
         entry: _ActiveJob | None = None,
@@ -2760,6 +2771,7 @@ class WorkerAgent:
         self._last_strict_quiesce_assessment: BurdenAssessment | None = None
         self._last_strict_quiesce_degraded: bool = False
         self._last_strict_quiesce_degraded_wait_sec: float | None = None
+        self._last_strict_quiesce_unreserved: bool = False
         agx_min_interval = max(
             0.0, float(getattr(self._probe, "agx_perf_min_interval_sec", 0.0) or 0.0)
         )
@@ -2773,6 +2785,9 @@ class WorkerAgent:
                 or self._draining
                 or (abort_event is not None and abort_event.is_set())
             ):
+                return False, None
+            if should_abort is not None and should_abort():
+                self._last_strict_quiesce_unreserved = True
                 return False, None
 
             assessment, telemetry = self._sample_and_assess_burden(
@@ -2887,37 +2902,99 @@ class WorkerAgent:
                 if not (e.handle is not None and e.handle.is_paused)
             ]
 
+    def _is_reserved_strict_job_invalid(self, job: JobRecord | None) -> bool:
+        """True if a coordinator JobRecord is no longer an active strict reservation target."""
+        if job is None:
+            return True
+        if job.state in (
+            JobState.CANCELLED,
+            JobState.SUCCEEDED,
+            JobState.FAILED,
+            JobState.TIMED_OUT,
+        ):
+            return True
+        if (
+            job.state == JobState.RUNNING
+            and job.node_id is not None
+            and job.node_id != self._node_id
+        ):
+            return True
+        if not _is_strict_job(job):
+            return True
+        return False
+
+    def _is_strict_reservation_still_valid(
+        self,
+        reserved_job_id: str,
+        *,
+        job_known_on_coord: bool,
+        last_job_check_mono: float,
+        check_interval_sec: float = 0.5,
+    ) -> tuple[bool, float]:
+        """Return ``(still_valid, updated_last_check_mono)`` for an active strict reservation (fs-jkc4)."""
+        with self._state_lock:
+            if self._reserving_strict_job_id != reserved_job_id:
+                return False, last_job_check_mono
+            if (
+                self._reservation_confirmed_by_coordinator
+                and self._coordinator_reserved_strict_job_id != reserved_job_id
+            ):
+                return False, last_job_check_mono
+        now_mono = time.monotonic()
+        if job_known_on_coord and (now_mono - last_job_check_mono) >= max(0.05, float(check_interval_sec)):
+            try:
+                cur_job = self._client.get_job(reserved_job_id)
+            except NotFoundError:
+                return False, now_mono
+            except Exception:
+                return True, now_mono
+            if self._is_reserved_strict_job_invalid(cur_job):
+                return False, now_mono
+            return True, now_mono
+        return True, last_job_check_mono
+
     def _abort_strict_reservation(
         self,
         paused_handles: list[RunningProcessHandle],
         *,
         push_contended_heartbeat: bool,
+        push_clear_heartbeat: bool = False,
     ) -> None:
         self._resume_handles(paused_handles)
         should_mark_contended = False
+        should_push_clear = False
         with self._state_lock:
             self._reserving_strict_job_id = None
-            if (
-                push_contended_heartbeat
-                and not self._draining
-                and not self._shutdown_requested
-                and not self._drain_event.is_set()
-                and not self._stop_event.is_set()
-            ):
+            self._reservation_confirmed_by_coordinator = False
+            stopping = (
+                self._draining
+                or self._shutdown_requested
+                or self._drain_event.is_set()
+                or self._stop_event.is_set()
+            )
+            if push_contended_heartbeat and not stopping:
                 self._strict_contended_until = (
                     time.monotonic() + _STRICT_CONTENDED_COOLDOWN_SEC
                 )
                 self._heartbeat_epoch += 1
                 should_mark_contended = True
+            elif push_clear_heartbeat and not stopping:
+                self._heartbeat_epoch += 1
+                should_push_clear = True
             self._state_cv.notify_all()
         if should_mark_contended:
             self._push_status_heartbeat(override_state=BurdenState.CONTENDED_EXTERNAL)
+        elif should_push_clear:
+            self._push_status_heartbeat()
 
     def _execute_strict_reservation(self, reserved_job_id: str) -> None:
         """Execute two-step reserving_strict protocol: pause/drain -> evict -> quiesce -> re-claim."""
         paused_handles: list[RunningProcessHandle] = []
         with self._state_lock:
             self._reserving_strict_job_id = reserved_job_id
+            self._reservation_confirmed_by_coordinator = (
+                self._coordinator_reserved_strict_job_id == reserved_job_id
+            )
             evict_urls = list(self._node_config.evict_server_urls)
             self._state_cv.notify_all()
 
@@ -2928,6 +3005,27 @@ class WorkerAgent:
             reserved_job = self._client.get_job(reserved_job_id)
         except Exception:
             reserved_job = None
+        job_known_on_coord = reserved_job is not None
+        last_job_check = [time.monotonic()]
+        if reserved_job is not None and self._is_reserved_strict_job_invalid(reserved_job):
+            self._abort_strict_reservation(
+                paused_handles,
+                push_contended_heartbeat=False,
+                push_clear_heartbeat=True,
+            )
+            return
+
+        def _reservation_invalidated() -> bool:
+            check_interval = min(0.5, max(0.05, float(self._config.burden_interval_sec)))
+            ok, updated = self._is_strict_reservation_still_valid(
+                reserved_job_id,
+                job_known_on_coord=job_known_on_coord,
+                last_job_check_mono=last_job_check[0],
+                check_interval_sec=check_interval,
+            )
+            last_job_check[0] = updated
+            return not ok
+
         min_free_mem_gb = (
             float(reserved_job.min_free_mem_gb)
             if reserved_job is not None
@@ -2946,6 +3044,13 @@ class WorkerAgent:
                 ):
                     self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
                     return
+                if _reservation_invalidated():
+                    self._abort_strict_reservation(
+                        paused_handles,
+                        push_contended_heartbeat=False,
+                        push_clear_heartbeat=True,
+                    )
+                    return
 
                 remaining_active = self._pause_eligible_cpu_jobs(paused_handles)
                 if not remaining_active:
@@ -2956,6 +3061,14 @@ class WorkerAgent:
                     self._abort_strict_reservation(paused_handles, push_contended_heartbeat=True)
                     return
                 self._wait_poll(min(rem, 0.2))
+
+            if _reservation_invalidated():
+                self._abort_strict_reservation(
+                    paused_handles,
+                    push_contended_heartbeat=False,
+                    push_clear_heartbeat=True,
+                )
+                return
 
             # 4. Evict configured inference servers and verify lifecycle.state == "UNLOADED".
             with self._state_lock:
@@ -2969,9 +3082,17 @@ class WorkerAgent:
             # 5. Wait for Row-61 strict quiescence (including GPU CLTM cooldown).
             quiesce_ok, quiet_telemetry = self._wait_for_strict_quiescence(
                 min_free_mem_gb=min_free_mem_gb,
+                should_abort=_reservation_invalidated,
                 job=reserved_job,
             )
             if not quiesce_ok:
+                if getattr(self, "_last_strict_quiesce_unreserved", False):
+                    self._abort_strict_reservation(
+                        paused_handles,
+                        push_contended_heartbeat=False,
+                        push_clear_heartbeat=True,
+                    )
+                    return
                 pure_cltm = self._is_pure_cltm_cooldown(
                     getattr(self, "_last_strict_quiesce_assessment", None),
                     quiet_telemetry,
@@ -3020,8 +3141,12 @@ class WorkerAgent:
                 paused_handles.clear()
 
                 aborted_wait = False
+                unreserved_wait = False
                 timed_out_wait = False
                 while True:
+                    if _reservation_invalidated():
+                        unreserved_wait = True
+                        break
                     with self._state_lock:
                         if (
                             self._stop_event.is_set()
@@ -3039,6 +3164,13 @@ class WorkerAgent:
                             break
                         self._state_cv.wait(timeout=min(rem, 0.2))
 
+                if unreserved_wait:
+                    self._abort_strict_reservation(
+                        paused_handles,
+                        push_contended_heartbeat=False,
+                        push_clear_heartbeat=True,
+                    )
+                    return
                 if aborted_wait:
                     self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
                     return
@@ -3048,9 +3180,17 @@ class WorkerAgent:
 
                 quiesce_ok, quiet_telemetry = self._wait_for_strict_quiescence(
                     min_free_mem_gb=min_free_mem_gb,
+                    should_abort=_reservation_invalidated,
                     job=reserved_job,
                 )
                 if not quiesce_ok:
+                    if getattr(self, "_last_strict_quiesce_unreserved", False):
+                        self._abort_strict_reservation(
+                            paused_handles,
+                            push_contended_heartbeat=False,
+                            push_clear_heartbeat=True,
+                        )
+                        return
                     pure_cltm = self._is_pure_cltm_cooldown(
                         getattr(self, "_last_strict_quiesce_assessment", None),
                         quiet_telemetry,
@@ -3086,7 +3226,11 @@ class WorkerAgent:
 
             if claim2.job is None:
                 # Reserved job was canceled, claimed elsewhere, or could not be admitted yet.
-                self._abort_strict_reservation(paused_handles, push_contended_heartbeat=False)
+                self._abort_strict_reservation(
+                    paused_handles,
+                    push_contended_heartbeat=False,
+                    push_clear_heartbeat=True,
+                )
                 if claim2.retry_after_sec > 0.0:
                     self._wait_poll(min(self._config.claim_poll_sec, claim2.retry_after_sec))
                 return
