@@ -39,6 +39,8 @@ LN2: float = 0.6931471805599453
 DEFAULT_D128_BATCH_MIN_B: int = 4
 DEFAULT_D128_BATCH_MIN_L: int = 2048
 _MAX_TG_SRAM_BYTES: int = 32768
+_MAX_TG_SIMDGPS: int = 32
+_VALID_D256_BLOCK_T: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
 
 _S_KW_B = "(size_t(kv_b) * size_t(Kw_strides[0]) + size_t(kv_h) * size_t(Kw_strides[1]))"
 _S_KW_T = "size_t(Kw_strides[2])"
@@ -240,6 +242,51 @@ def _choose_num_splits(
     return splits
 
 
+def _estimate_tg_sram_bytes(
+    *,
+    head_dim: int,
+    gqa_tile: int,
+    v_bits: int,
+    sg_q: int,
+    sg_t: int,
+) -> int:
+    """Return exact static threadgroup SRAM bytes matching `_build_flash_decode_d{128,256}_kernel`."""
+    num_sg = sg_q * sg_t
+    if head_dim == 256:
+        use_sh_q = gqa_tile >= 2
+        n_reg_o = (
+            gqa_tile
+            if (gqa_tile <= 2 and not (gqa_tile == 2 and v_bits == 3))
+            else (0 if (gqa_tile == 4 and sg_q > 1) else 1)
+        )
+        n_sh_o = gqa_tile - n_reg_o
+        total = 0
+        if use_sh_q:
+            total += sg_q * gqa_tile * (128 * 4 + 32 * 4)
+        if n_sh_o > 0:
+            total += num_sg * (n_sh_o * 256 * 4 + gqa_tile * 16)
+        elif sg_t > 1:
+            total += num_sg * (256 * 4 + 8)
+        return total
+
+    if gqa_tile == 4:
+        total = sg_q * 4 * (64 * 4 + 16 * 4) + num_sg * (4 * 128 * 4)
+        if sg_t > 1:
+            total += num_sg * (8 * 4)
+        return total
+
+    use_sh_q = gqa_tile >= 2
+    use_sh_o_acc = gqa_tile == 3 or (gqa_tile == 2 and v_bits == 3)
+    total = 0
+    if use_sh_q:
+        total += sg_q * gqa_tile * (64 * 4 + 16 * 4)
+    if use_sh_o_acc:
+        total += num_sg * (gqa_tile * 128 * 4 + gqa_tile * 16)
+    elif sg_t > 1:
+        total += num_sg * (128 * 4 + 8)
+    return total
+
+
 def _resolve_sg_and_block(
     *,
     head_dim: int,
@@ -247,22 +294,32 @@ def _resolve_sg_and_block(
     s_len: int,
     num_sg: int | None,
     block_t: int | None,
+    v_bits: int = 4,
 ) -> tuple[int, int, int]:
-    """Return `(sg_q, sg_t, eff_block_t)` with strict `<= 32 KiB` TG-SRAM safety."""
+    """Return `(sg_q, sg_t, eff_block_t)` with strict `<= 32 KiB` TG-SRAM & `<= 1024` threads/TG safety."""
     sg_q = 1 if s_len == 1 else min(s_len, 4)
     req_sg = (4 if gqa_tile >= 3 else 8) if num_sg is None else max(1, int(num_sg))
-    sg_t = max(1, req_sg // sg_q)
-    if head_dim == 256 and gqa_tile >= 3:
-        n_reg_o = 1 if (gqa_tile == 3 or sg_q == 1) else 0
-        n_sh_o = gqa_tile - n_reg_o
-        q_bytes = sg_q * gqa_tile * (128 * 4 + 32 * 4)
-        per_sg_bytes = n_sh_o * 256 * 4 + gqa_tile * 16
-        while sg_t > 1 and (q_bytes + (sg_q * sg_t) * per_sg_bytes) > _MAX_TG_SRAM_BYTES:
-            sg_t -= 1
+    sg_t = min(max(1, req_sg // sg_q), max(1, _MAX_TG_SIMDGPS // sg_q))
+    while (
+        sg_t > 1
+        and _estimate_tg_sram_bytes(
+            head_dim=head_dim,
+            gqa_tile=gqa_tile,
+            v_bits=v_bits,
+            sg_q=sg_q,
+            sg_t=sg_t,
+        )
+        > _MAX_TG_SRAM_BYTES
+    ):
+        sg_t -= 1
     if head_dim == 128:
         eff_block_t = 32
     else:
         eff_block_t = (32 if gqa_tile >= 3 else 16) if block_t is None else int(block_t)
+        if eff_block_t not in _VALID_D256_BLOCK_T:
+            raise ValueError(
+                f"block_t for head_dim=256 must be in {_VALID_D256_BLOCK_T}, got {eff_block_t}"
+            )
     return sg_q, sg_t, eff_block_t
 
 
@@ -484,7 +541,7 @@ def _emit_reduce_and_store_reg(
         r_l.append("        threadgroup_barrier(mem_flags::mem_threadgroup);")
         r_l.append(f"        if (sg_t == 0u && {guard_cond}) {{")
         r_l.append(f"            const uint q_off = sg_q * {sg_t}u;")
-        r_l.append("            float m_all = -1e38f;")
+        r_l.append("            float m_all = -INFINITY;")
         for s in range(sg_t):
             r_l.append(f"            if (sh_l[q_off + {s}u] > 0.0f) m_all = metal::max(m_all, sh_m[q_off + {s}u]);")
         r_l.append("            float l_all = 0.0f;")
@@ -503,7 +560,9 @@ def _emit_reduce_and_store_reg(
             r_l.append(
                 f"            const size_t out_slot = ((size_t(b_idx) * params[1] + (q_h0 + {g}u)) * params[3] + sq) * params[5] + split_id;"
             )
-            r_l.append(f"            if ({lane_zero_expr}) {{ m_out[out_slot] = m_all; l_out[out_slot] = l_all; }}")
+            r_l.append(
+                f"            if ({lane_zero_expr}) {{ m_out[out_slot] = (l_all > 0.0f) ? m_all : -1e38f; l_out[out_slot] = l_all; }}"
+            )
         r_l.append(f"            const size_t ob = out_slot * {d_u} + d0;")
         r_l.append("            for (uint i = 0u; i < 8u; ++i) {")
         r_l.append("                float acc = 0.0f;")
@@ -542,6 +601,8 @@ def _emit_reduce_and_store_sh_o(
     r_l: list[str] = []
 
     if sg_t == 1:
+        if not tfold_ml_in_regs:
+            r_l.append("    simdgroup_barrier(mem_flags::mem_threadgroup);")
         r_l.append(f"    if ({guard_cond}) {{")
         for g in range(gqa_tile):
             if tfold_ml_in_regs:
@@ -611,7 +672,7 @@ def _emit_reduce_and_store_sh_o(
 
     def _emit_sg0_reduce_head(g_expr: str, o_idx_fn: Any, ind: str) -> list[str]:
         out_l = [
-            f"{ind}float m_all = -1e38f;",
+            f"{ind}float m_all = -INFINITY;",
         ]
         for s in range(sg_t):
             out_l.append(
@@ -637,7 +698,9 @@ def _emit_reduce_and_store_sh_o(
             out_l.append(
                 f"{ind}const size_t out_slot = ((size_t(b_idx) * params[1] + (q_h0 + ({g_expr}))) * params[3] + sq) * params[5] + split_id;"
             )
-            out_l.append(f"{ind}if ({lane_zero_expr}) {{ m_out[out_slot] = m_all; l_out[out_slot] = l_all; }}")
+            out_l.append(
+                f"{ind}if ({lane_zero_expr}) {{ m_out[out_slot] = (l_all > 0.0f) ? m_all : -1e38f; l_out[out_slot] = l_all; }}"
+            )
         out_l.append(f"{ind}const size_t ob = out_slot * {d_u} + d0;")
         out_l.append(f"{ind}for (uint i = 0u; i < 8u; ++i) {{")
         out_l.append(f"{ind}    float acc = 0.0f;")
@@ -818,8 +881,7 @@ def _build_flash_decode_d256_kernel(
             f"            sh_ml[sg_slot * {ml_stride}u + g * 2u + 0u] = -1e38f;\n"
             f"            sh_ml[sg_slot * {ml_stride}u + g * 2u + 1u] = 0.0f;\n"
             f"        }}\n"
-            f"    }}\n"
-            f"    simdgroup_barrier(mem_flags::mem_threadgroup);"
+            f"    }}"
         )
         for g in range(n_reg_o):
             state_l.append(f"    float4 o0_{g} = float4(0.0f); float4 o1_{g} = float4(0.0f);")
@@ -898,9 +960,12 @@ def _build_flash_decode_d256_kernel(
                 ls.append(f"{indent}{{")
                 ls.append(f"{indent}    float mb = s_lane_{g};")
                 ls.append(_emit_butterfly_max("mb", block_t, indent + "    "))
+                # Single-lane (lane == 0u) TG reads/writes + simd_broadcast eliminate intra-simdgroup WAR races (`fs-700o`).
                 ls.append(
-                    f"{indent}    const float m_old = sh_ml[sg_slot * {ml_stride}u + {g * 2}u]; "
-                    f"const float l_old = sh_ml[sg_slot * {ml_stride}u + {g * 2 + 1}u];"
+                    f"{indent}    const float m_old = simd_broadcast((lane == 0u) ? sh_ml[sg_slot * {ml_stride}u + {g * 2}u] : 0.0f, 0u);"
+                )
+                ls.append(
+                    f"{indent}    const float l_old = simd_broadcast((lane == 0u) ? sh_ml[sg_slot * {ml_stride}u + {g * 2 + 1}u] : 0.0f, 0u);"
                 )
                 ls.append(f"{indent}    const float m_new = (l_old > 0.0f) ? metal::max(m_old, mb) : mb;")
                 ls.append(f"{indent}    const float beta = metal::exp2(mb - m_new);")
@@ -925,7 +990,6 @@ def _build_flash_decode_d256_kernel(
                     f"sh_ab[sg_slot*{ml_stride}u+{g * 2 + 1}u] = beta; }}"
                 )
                 ls.append(f"{indent}}}")
-            ls.append(f"{indent}simdgroup_barrier(mem_flags::mem_threadgroup);")
         else:
             for g in range(gqa_tile):
                 ls.append(f"{indent}float mb_{g} = s_lane_{g};")
@@ -1032,15 +1096,19 @@ def _build_flash_decode_d256_kernel(
         if n_sh_o > 0:
             for g in range(gqa_tile):
                 if g < n_reg_o:
-                    ls.append(f"{indent}{{ const float b_sc = sh_ab[sg_slot * {ml_stride}u + {g * 2 + 1}u];")
+                    ls.append(
+                        f"{indent}{{ const float b_sc = simd_broadcast((lane == 0u) ? sh_ab[sg_slot * {ml_stride}u + {g * 2 + 1}u] : 0.0f, 0u);"
+                    )
                     ls.append(f"{indent}  o0_{g} = metal::fma(float4(ob0_{g}) + pb_blk_{g}, b_sc, o0_{g});")
                     ls.append(f"{indent}  o1_{g} = metal::fma(float4(ob1_{g}) + pb_blk_{g}, b_sc, o1_{g}); }}")
                 else:
                     sh_g = g - n_reg_o
                     ls.append(f"{indent}{{ const uint ob_l = (sg_slot * {n_sh_o}u + {sh_g}u) * 256u + lane;")
                     ls.append(
-                        f"{indent}  const float a = sh_ab[sg_slot * {ml_stride}u + {g * 2}u]; "
-                        f"const float b_sc = sh_ab[sg_slot * {ml_stride}u + {g * 2 + 1}u];"
+                        f"{indent}  const float a = simd_broadcast((lane == 0u) ? sh_ab[sg_slot * {ml_stride}u + {g * 2}u] : 0.0f, 0u);"
+                    )
+                    ls.append(
+                        f"{indent}  const float b_sc = simd_broadcast((lane == 0u) ? sh_ab[sg_slot * {ml_stride}u + {g * 2 + 1}u] : 0.0f, 0u);"
                     )
                     ls.append(
                         f"{indent}  float4 t0 = metal::fma(float4(ob0_{g}) + pb_blk_{g}, b_sc, "
@@ -1087,8 +1155,10 @@ def _build_flash_decode_d256_kernel(
                 lines.append("              const float sc = simd_sum((dp.x + dp.y) + (dp.z + dp.w)) * scale_log2e;")
                 if n_sh_o > 0:
                     lines.append(
-                        f"              const float m_old = sh_ml[sg_slot*{ml_stride}u+{g * 2}u]; "
-                        f"const float l_old = sh_ml[sg_slot*{ml_stride}u+{g * 2 + 1}u];"
+                        f"              const float m_old = simd_broadcast((lane == 0u) ? sh_ml[sg_slot*{ml_stride}u+{g * 2}u] : 0.0f, 0u);"
+                    )
+                    lines.append(
+                        f"              const float l_old = simd_broadcast((lane == 0u) ? sh_ml[sg_slot*{ml_stride}u+{g * 2 + 1}u] : 0.0f, 0u);"
                     )
                     lines.append("              const float m_new = (l_old > 0.0f) ? metal::max(m_old, sc) : sc;")
                     lines.append("              const float alpha = (l_old > 0.0f) ? metal::exp2(m_old - m_new) : 0.0f;")
@@ -1123,8 +1193,6 @@ def _build_flash_decode_d256_kernel(
                     lines.append(f"              l_{g} = metal::fma(l_{g}, alpha, pv); m_{g} = m_new;")
                     lines.append(f"              o0_{g} = metal::fma(o0_{g}, alpha, pv * vf0);")
                     lines.append(f"              o1_{g} = metal::fma(o1_{g}, alpha, pv * vf1); }}")
-            if n_sh_o > 0:
-                lines.append("            simdgroup_barrier(mem_flags::mem_threadgroup);")
             lines.append("        }")
             return "\n".join(lines)
 
@@ -1823,7 +1891,6 @@ def _build_flash_decode_d128_2tok_kernel(
             f"            sh_ml[sg_slot * {ml_stride}u + g * 2u + 1u] = 0.0f;\n"
             f"        }}\n"
             f"    }}\n"
-            f"    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
             f"    if (hw == 0u) {{\n"
             f"        for (uint g = 0u; g < {gqa_tile}u; ++g) {{\n"
             f"            const uint ob_l = (sg_slot * {gqa_tile}u + g) * 128u + sl;\n"
@@ -1903,9 +1970,12 @@ def _build_flash_decode_d128_2tok_kernel(
                 ls.append(f"{indent}{{")
                 ls.append(f"{indent}    float mb = s_lane_{g};")
                 ls.append(_emit_butterfly_max("mb", 32, indent + "    "))
+                # Single-lane (lane == 0u) TG reads/writes + simd_broadcast eliminate intra-simdgroup WAR races (`fs-700o`).
                 ls.append(
-                    f"{indent}    const float m_old = sh_ml[sg_slot * {ml_stride}u + {g * 2}u]; "
-                    f"const float l_old = sh_ml[sg_slot * {ml_stride}u + {g * 2 + 1}u];"
+                    f"{indent}    const float m_old = simd_broadcast((lane == 0u) ? sh_ml[sg_slot * {ml_stride}u + {g * 2}u] : 0.0f, 0u);"
+                )
+                ls.append(
+                    f"{indent}    const float l_old = simd_broadcast((lane == 0u) ? sh_ml[sg_slot * {ml_stride}u + {g * 2 + 1}u] : 0.0f, 0u);"
                 )
                 ls.append(f"{indent}    const float m_new = (l_old > 0.0f) ? metal::max(m_old, mb) : mb;")
                 ls.append(f"{indent}    const float beta = metal::exp2(mb - m_new);")
@@ -1928,7 +1998,6 @@ def _build_flash_decode_d128_2tok_kernel(
                     f"sh_ab[sg_slot*{ml_stride}u+{g * 2 + 1}u] = beta; }}"
                 )
                 ls.append(f"{indent}}}")
-            ls.append(f"{indent}simdgroup_barrier(mem_flags::mem_threadgroup);")
         else:
             for g in range(gqa_tile):
                 ls.append(f"{indent}float mb_{g} = s_lane_{g};")
@@ -2048,8 +2117,10 @@ def _build_flash_decode_d128_2tok_kernel(
                     f"simd_shuffle_xor(f1.z, 16), simd_shuffle_xor(f1.w, 16));"
                 )
                 ls.append(
-                    f"{indent}  const float a = sh_ab[sg_slot * {ml_stride}u + {g * 2}u]; "
-                    f"const float b_sc = sh_ab[sg_slot * {ml_stride}u + {g * 2 + 1}u];"
+                    f"{indent}  const float a = simd_broadcast((lane == 0u) ? sh_ab[sg_slot * {ml_stride}u + {g * 2}u] : 0.0f, 0u);"
+                )
+                ls.append(
+                    f"{indent}  const float b_sc = simd_broadcast((lane == 0u) ? sh_ab[sg_slot * {ml_stride}u + {g * 2 + 1}u] : 0.0f, 0u);"
                 )
                 ls.append(f"{indent}  if (hw == 0u) {{")
                 ls.append(f"{indent}      const uint ob_l = (sg_slot * {gqa_tile}u + {g}u) * 128u + sl;")
@@ -2112,8 +2183,10 @@ def _build_flash_decode_d128_2tok_kernel(
                 ls.append("              sc *= scale_log2e;")
                 if use_sh_o_acc:
                     ls.append(
-                        f"              const float m_old = sh_ml[sg_slot*{ml_stride}u+{g * 2}u]; "
-                        f"const float l_old = sh_ml[sg_slot*{ml_stride}u+{g * 2 + 1}u];"
+                        f"              const float m_old = simd_broadcast((lane == 0u) ? sh_ml[sg_slot*{ml_stride}u+{g * 2}u] : 0.0f, 0u);"
+                    )
+                    ls.append(
+                        f"              const float l_old = simd_broadcast((lane == 0u) ? sh_ml[sg_slot*{ml_stride}u+{g * 2 + 1}u] : 0.0f, 0u);"
                     )
                     ls.append("              const float m_new = (l_old > 0.0f) ? metal::max(m_old, sc) : sc;")
                     ls.append("              const float alpha = (l_old > 0.0f) ? metal::exp2(m_old - m_new) : 0.0f;")
@@ -2145,8 +2218,6 @@ def _build_flash_decode_d128_2tok_kernel(
                     ls.append(f"              l_{g} = metal::fma(l_{g}, alpha, pv); m_{g} = m_new;")
                     ls.append(f"              o0_{g} = metal::fma(o0_{g}, alpha, pv * vf0);")
                     ls.append(f"              o1_{g} = metal::fma(o1_{g}, alpha, pv * vf1); }}")
-            if use_sh_o_acc:
-                ls.append("            simdgroup_barrier(mem_flags::mem_threadgroup);")
             ls.append("        }")
             return "\n".join(ls)
 
@@ -2306,7 +2377,7 @@ def _build_splitk_reduce_exp2_kernel(head_dim: int, num_splits: int, return_lse:
     const uint d0 = lane * {elems}u;
 
     const size_t base_ml = size_t(row) * {num_splits}u;
-    float m_all = -1e38f;
+    float m_all = -INFINITY;
 {unroll_hint}    for (uint s = 0u; s < {num_splits}u; ++s) {{
         if (l_part[base_ml + s] > 0.0f) {{
             m_all = metal::max(m_all, m_part[base_ml + s]);
@@ -2545,6 +2616,7 @@ def flash_decode_quant_gqa_metal(
         s_len=s_len,
         num_sg=num_sg,
         block_t=block_t,
+        v_bits=v_bits,
     )
     eff_sg = sg_q * sg_t
     n_sq_tiles = (s_len + sg_q - 1) // sg_q
@@ -2636,6 +2708,7 @@ def flash_decode_quant_gqa_metal(
     )
     fparams = mx.array([float(scale) * LOG2E], dtype=mx.float32)  # guard: allow-fp32
 
+    stage1_lse = return_lse and direct_out
     if d == 128:
         kern = _build_flash_decode_d128_2tok_kernel(
             k_bits,
@@ -2646,7 +2719,7 @@ def flash_decode_quant_gqa_metal(
             has_sink_hot,
             has_ragged,
             direct_out,
-            return_lse,
+            stage1_lse,
         )
     else:
         kern = _build_flash_decode_d256_kernel(
@@ -2659,7 +2732,7 @@ def flash_decode_quant_gqa_metal(
             has_sink_hot,
             has_ragged,
             direct_out,
-            return_lse,
+            stage1_lse,
         )
 
     inputs: list[mx.array] = [

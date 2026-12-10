@@ -90,7 +90,7 @@ def test_kv_decode_zero_spill_source_invariants_cpu(monkeypatch: pytest.MonkeyPa
                 for kb, vb in ((4, 4), (8, 8), (4, 3), (8, 4), (4, 8)):
                     for s_len in (1, 2, 3, 4):
                         sg_q, sg_t, bt = kvd._resolve_sg_and_block(
-                            head_dim=d, gqa_tile=gt, s_len=s_len, num_sg=None, block_t=None
+                            head_dim=d, gqa_tile=gt, s_len=s_len, num_sg=None, block_t=None, v_bits=vb
                         )
                         for sh, rg, do, lse in ((False, False, False, False), (True, True, True, True)):
                             captured.clear()
@@ -103,8 +103,17 @@ def test_kv_decode_zero_spill_source_invariants_cpu(monkeypatch: pytest.MonkeyPa
                             assert "float w_sg[" not in src, f"C-array w_sg in {name}"
                             assert "const device " not in src, f"Raw device cast in {name}"
                             assert "simd_shuffle(p_loc_" not in src, f"Divergent shuffle in {name}"
+                            if sg_t > 1:
+                                assert "float m_all = -INFINITY;" in src, f"Missing -INFINITY init in {name}"
+                            if "threadgroup float sh_ab[" in src:
+                                assert "simd_broadcast((lane == 0u) ? sh_ml[" in src, f"WAR race risk on sh_ml in {name}"
+                                assert "simd_broadcast((lane == 0u) ? sh_ab[" in src, f"WAR race risk on sh_ab in {name}"
 
                             tg_bytes = _static_tg_sram_bytes(src)
+                            est_bytes = kvd._estimate_tg_sram_bytes(
+                                head_dim=d, gqa_tile=gt, v_bits=vb, sg_q=sg_q, sg_t=sg_t
+                            )
+                            assert tg_bytes == est_bytes, f"TG-SRAM estimator mismatch in {name}: {est_bytes} != {tg_bytes}"
                             assert tg_bytes <= 32768, f"TG-SRAM {tg_bytes}B > 32 KiB in {name}"
                             if gt == 4 and sg_q == 1:
                                 assert tg_bytes < 16384, f"Hot gt=4 TG-SRAM {tg_bytes}B >= 16 KiB in {name}"
@@ -129,6 +138,7 @@ def test_kv_decode_zero_spill_source_invariants_cpu(monkeypatch: pytest.MonkeyPa
                     name, src = captured[-1]
                     assert "float w_s[" not in src, f"C-array w_s in {name}"
                     assert "float acc[" not in src, f"C-array acc in {name}"
+                    assert "float m_all = -INFINITY;" in src, f"Missing -INFINITY init in {name}"
                     assert "acc_0" in src
     finally:
         kvd._build_flash_decode_d256_kernel.cache_clear()
@@ -146,12 +156,25 @@ def test_kv_decode_resolve_sg_and_splits_cpu() -> None:
     assert kvd._resolve_sg_and_block(head_dim=128, gqa_tile=4, s_len=1, num_sg=None, block_t=None) == (1, 4, 32)
     assert kvd._resolve_sg_and_block(head_dim=128, gqa_tile=2, s_len=1, num_sg=None, block_t=None) == (1, 8, 32)
 
-    # Explicit num_sg=8 caller override never exceeds 32 KiB TG-SRAM on any s_len=1..8
-    for s_len in (1, 2, 3, 4, 5, 8):
-        sg_q, sg_t, _ = kvd._resolve_sg_and_block(head_dim=256, gqa_tile=4, s_len=s_len, num_sg=8, block_t=None)
-        n_sh_o = 3 if sg_q == 1 else 4
-        tg_b = sg_q * 4 * (128 * 4 + 32 * 4) + (sg_q * sg_t) * (n_sh_o * 256 * 4 + 4 * 16)
-        assert tg_b <= 32768, f"s_len={s_len} sg_q={sg_q} sg_t={sg_t} TG={tg_b}B > 32 KiB"
+    # Explicit num_sg overrides never exceed 32 KiB TG-SRAM or 1024 threads/TG across ALL (D, gt, v_bits, s_len)
+    for d in (128, 256):
+        for gt in (1, 2, 3, 4):
+            for vb in (3, 4, 8):
+                for s_len in (1, 2, 3, 4, 5, 8):
+                    for req_sg in (8, 16, 32, 64):
+                        sg_q, sg_t, _ = kvd._resolve_sg_and_block(
+                            head_dim=d, gqa_tile=gt, s_len=s_len, num_sg=req_sg, block_t=None, v_bits=vb
+                        )
+                        assert sg_q * sg_t <= 32, f"threads/TG > 1024: d={d} gt={gt} sq={sg_q} st={sg_t}"
+                        tg_b = kvd._estimate_tg_sram_bytes(
+                            head_dim=d, gqa_tile=gt, v_bits=vb, sg_q=sg_q, sg_t=sg_t
+                        )
+                        assert tg_b <= 32768, f"d={d} gt={gt} vb={vb} s={s_len} req={req_sg} TG={tg_b}B > 32 KiB"
+
+    # Invalid explicit block_t on D=256 raises ValueError instead of silently corrupting lane_bt
+    for bad_bt in (-1, 0, 3, 6, 24, 64):
+        with pytest.raises(ValueError, match="block_t"):
+            kvd._resolve_sg_and_block(head_dim=256, gqa_tile=4, s_len=1, num_sg=None, block_t=bad_bt)
 
     # Low-B long-context Split-K occupancy targets for num_sg=4
     assert kvd._choose_num_splits(1, 4, 1, 128, n_gqa_tiles=1, head_dim=256, num_sg=4, block_t=32) == 1
@@ -168,6 +191,37 @@ def test_kv_decode_resolve_sg_and_splits_cpu() -> None:
         assert kvd._choose_num_splits(4, 4, 1, 4096, n_gqa_tiles=2, head_dim=128, num_sg=n_sg, block_t=32) == 2
         assert kvd._choose_num_splits(8, 4, 1, 4096, n_gqa_tiles=2, head_dim=128, num_sg=n_sg, block_t=32) == 1
         assert kvd._choose_num_splits(16, 4, 1, 4096, n_gqa_tiles=2, head_dim=128, num_sg=n_sg, block_t=32) == 1
+
+
+def test_kv_decode_stage1_lse_cache_dedup_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Stage-1 Split-K (`sp > 1`) always passes `return_lse=False` to avoid duplicate JIT compiles."""
+    seen_stage1: list[bool] = []
+
+    def _fake_d256(*args: object) -> object:
+        seen_stage1.append(bool(args[9]))
+        return lambda **kw: [mx.zeros(s, dtype=dt) for s, dt in zip(kw["output_shapes"], kw["output_dtypes"])]
+
+    def _fake_d128(*args: object) -> object:
+        seen_stage1.append(bool(args[8]))
+        return lambda **kw: [mx.zeros(s, dtype=dt) for s, dt in zip(kw["output_shapes"], kw["output_dtypes"])]
+
+    def _fake_red(*args: object) -> object:
+        del args
+        return lambda **kw: [mx.zeros(s, dtype=dt) for s, dt in zip(kw["output_shapes"], kw["output_dtypes"])]
+
+    monkeypatch.setattr(kvd, "_build_flash_decode_d256_kernel", _fake_d256)
+    monkeypatch.setattr(kvd, "_build_flash_decode_d128_2tok_kernel", _fake_d128)
+    monkeypatch.setattr(kvd, "_build_splitk_reduce_exp2_kernel", _fake_red)
+
+    with mx.stream(mx.cpu):
+        for d, h_q, h_kv in ((256, 16, 4), (128, 32, 4)):
+            q = mx.zeros((1, h_q, 1, d), dtype=mx.float16)
+            kw = mx.zeros((1, h_kv, 128, d // 8), dtype=mx.uint32)
+            ks = mx.zeros((1, h_kv, 128, d // 64), dtype=mx.float16)
+            seen_stage1.clear()
+            kvd.flash_decode_quant_gqa_metal(q, (kw, ks, ks), (kw, ks, ks), scale=0.1, return_lse=True, num_splits=4)
+            kvd.flash_decode_quant_gqa_metal(q, (kw, ks, ks), (kw, ks, ks), scale=0.1, return_lse=True, num_splits=1)
+            assert seen_stage1 == [False, True], f"d={d} seen_stage1={seen_stage1}"
 
 
 def test_kv_decode_d64_d512_fallback_parity_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -250,7 +304,7 @@ def test_kv_decode_zero_spill_full_matrix_parity_gpu(
     causal: bool,
     sp_override: int | None,
 ) -> None:
-    """Exact FP16 parity (out + LSE, <= 2e-4 vs FP32 dequantized SDPA, 0 NaN) across all zero-spill kernels."""
+    """Exact FP16 parity (out <= 1.5e-3, LSE <= 3e-3 vs FP32 dequantized SDPA, 0 NaN) across all zero-spill kernels."""
     rng = np.random.default_rng(70000 + d + gqa * 100 + s_len * 10 + l_len + k_bits * 3 + v_bits)
     b, h_kv = 1, 2
     h_q = h_kv * gqa
@@ -353,6 +407,30 @@ def test_kv_decode_zero_spill_ragged_empty_quarot_gpu(d: int, h_q: int, h_kv: in
         assert float(np.max(np.abs(go - ref))) <= 1.5e-3
         assert float(np.max(np.abs(gl[1:] - ref_lse[1:]))) <= 3e-3
     assert float(mx.max(mx.abs(o_sp1.astype(mx.float32) - o_sp4.astype(mx.float32))).item()) <= 2e-4  # guard: allow-fp32
+
+    # Explicit kv_b=1 shared-prefix broadcast across b=4 queries (both sp=1 direct_out & sp=4 Split-K + return_lse=True)
+    qk_sh = tuple(x[:1] for x in qk)
+    qv_sh = tuple(x[:1] for x in qv)
+    o_sh1, l_sh1 = kvd.flash_decode_quant_gqa_metal(
+        q, qk_sh, qv_sh, scale=scale, k_bits=4, v_bits=4, return_lse=True, num_splits=1
+    )
+    o_sh4, l_sh4 = kvd.flash_decode_quant_gqa_metal(
+        q, qk_sh, qv_sh, scale=scale, k_bits=4, v_bits=4, return_lse=True, num_splits=4
+    )
+    mx.eval(o_sh1, l_sh1, o_sh4, l_sh4)
+    ref_sh, ref_sh_lse = _fp32_sdpa_ref(
+        np.asarray(q.astype(mx.float32)),  # guard: allow-fp32
+        np.asarray(k_dq[:1]),
+        np.asarray(v_dq[:1]),
+        scale=scale,
+    )
+    for got_o, got_l in ((o_sh1, l_sh1), (o_sh4, l_sh4)):
+        go = np.asarray(got_o.astype(mx.float32))  # guard: allow-fp32
+        gl = np.asarray(got_l)
+        assert np.all(np.isfinite(go)) and np.all(np.isfinite(gl))
+        assert float(np.max(np.abs(go - ref_sh))) <= 1.5e-3
+        assert float(np.max(np.abs(gl - ref_sh_lse))) <= 3e-3
+    assert float(mx.max(mx.abs(o_sh1.astype(mx.float32) - o_sh4.astype(mx.float32))).item()) <= 2e-4  # guard: allow-fp32
 
     # q4_quarot end-to-end cache attend with Sink8+Hot32
     cache = QuantizedKVCache(step=32, bits=4, group_size=64, use_quarot=True, bf16_window=True)
