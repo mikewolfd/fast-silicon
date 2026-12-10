@@ -739,8 +739,10 @@ def test_single_column_clean_validation_fail_closed_allowlist_and_vision_e2e(
     from fast_ocr.preprocess import extract_native_pdf_text
     from fast_ocr.region_router import (
         _classify_rows_and_group,
+        _normalize_escalation_reasons,
         _passes_region_guards,
         analyze_digital_pdf_splice,
+        compute_adaptive_max_pixels,
         extract_escalation_regions,
     )
 
@@ -794,7 +796,7 @@ def test_single_column_clean_validation_fail_closed_allowlist_and_vision_e2e(
                 max_single_column_clean_paths=bad_max,  # type: ignore[arg-type]
             )
 
-    # 2. Safe `path_count` normalization (`None`, missing attribute, negative `-1`, and bool/non-int rejection).
+    # 2. Safe `path_count` normalization (`None`, missing attr, negative `-1`, `np.integer`, and bool/non-int rejection).
     none_path_stub = SimpleNamespace(
         native_control_char_count=0,
         native_garbled_ratio=0.0,
@@ -817,6 +819,19 @@ def test_single_column_clean_validation_fail_closed_allowlist_and_vision_e2e(
         [],
         "vector_dense",
     )
+    # NumPy integer scalars (`np.int64`) work cleanly for both `path_count` and `max_single_column_clean_paths`.
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=np.int64(99))) == ([], "single_column_clean")  # type: ignore[arg-type]
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=np.int64(100))) == ([], "vector_dense")  # type: ignore[arg-type]
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=np.int64(-1)), max_single_column_clean_paths=np.int64(0)) == (  # type: ignore[arg-type]
+        [],
+        "vector_dense",
+    )
+    assert analyze_digital_pdf_splice(dc_replace(clean_p, path_count=np.int64(99)), max_single_column_clean_paths=np.int64(100)) == (  # type: ignore[arg-type]
+        [],
+        "single_column_clean",
+    )
+    with pytest.raises(ValueError, match="max_single_column_clean_paths"):
+        analyze_digital_pdf_splice(clean_p, max_single_column_clean_paths=np.int64(-1))  # type: ignore[arg-type]
     grouped_clean, row_kinds_clean, rows_clean, _ = _classify_rows_and_group(clean_p.lines)
     assert _passes_region_guards(
         grouped_clean,
@@ -843,6 +858,9 @@ def test_single_column_clean_validation_fail_closed_allowlist_and_vision_e2e(
     for bad_pc in (True, False, np.bool_(False), 1.5, "5"):
         with pytest.raises(ValueError, match="path_count"):
             analyze_digital_pdf_splice(SimpleNamespace(native_control_char_count=0, native_garbled_ratio=0.0, image_count=0, lines=clean_p.lines, path_count=bad_pc))  # type: ignore[arg-type]
+        # Fail-fast even on ineligible (empty-lines) pages!
+        with pytest.raises(ValueError, match="path_count"):
+            analyze_digital_pdf_splice(SimpleNamespace(native_control_char_count=0, native_garbled_ratio=0.0, image_count=0, lines=(), path_count=bad_pc))  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="path_count"):
             _passes_region_guards(
                 grouped_clean,
@@ -854,6 +872,18 @@ def test_single_column_clean_validation_fail_closed_allowlist_and_vision_e2e(
                 allow_formula_regions=False,
                 path_count=bad_pc,  # type: ignore[arg-type]
             )
+
+    # 2b. Shared `_normalize_escalation_reasons`: null-safe, bare str/bytes (never char-split), NumPy arrays, single-use iterators.
+    assert _normalize_escalation_reasons(None) == frozenset()
+    assert _normalize_escalation_reasons("") == frozenset()
+    assert _normalize_escalation_reasons("formula_or_math") == frozenset({"formula_or_math"})
+    assert _normalize_escalation_reasons(b"financial_table") == frozenset({"financial_table"})
+    assert _normalize_escalation_reasons(np.array(["formula_or_math", "multi_column_table"])) == frozenset(
+        {"formula_or_math", "multi_column_table"}
+    )
+    assert _normalize_escalation_reasons(np.array("tiny_font_scan")) == frozenset({"tiny_font_scan"})
+    assert _normalize_escalation_reasons(np.array([], dtype=str)) == frozenset()
+    assert _normalize_escalation_reasons(iter(["two_column_layout", None, ""])) == frozenset({"two_column_layout"})
 
     # 3. `extract_escalation_regions`: null-safe `escalation_reasons`, `()`, `financial_table` preserved,
     #    and `("financial_table", "formula_or_math")` falls back full-page `([], False)`.
@@ -900,6 +930,34 @@ def test_single_column_clean_validation_fail_closed_allowlist_and_vision_e2e(
         vr_fin_math, (1000, 1400), allow_formula_regions=True
     )
     assert ok_fin_math_opt is True and any(s.kind == "table" for s in segs_fin_math_opt)
+
+    # Fail-closed Vision allowlist rejects incomplete coverage, compact crops, rotated pages, bare-str/ndarray math, and unknown future reasons.
+    for blocked_reasons in (
+        ("incomplete_vision_coverage",),
+        ("financial_table", "incomplete_vision_coverage"),
+        ("compact_table_crop",),
+        ("rotated_page",),
+        ("empty_or_tiny_vision_text",),
+        ("future_unrecognized_reason",),
+        "formula_or_math",
+        np.array(["financial_table", "formula_or_math"]),
+    ):
+        vr_blocked = OCRResult(
+            text="prose + table",
+            raw_text="prose + table",
+            backend_used="apple-vision:accurate:b3",
+            lines=table_p.lines,
+            analysis=_mk_pa(blocked_reasons),
+        )
+        assert extract_escalation_regions(vr_blocked, (1000, 1400)) == ([], False), f"expected block for {blocked_reasons!r}"
+    # Duck-typed `vision_res` lacking `analysis` or `escalation_reasons` works cleanly without AttributeError,
+    # and `compute_adaptive_max_pixels` accepts None / bare str / NumPy array `escalation_reasons`.
+    duck_vr = SimpleNamespace(lines=table_p.lines, analysis=SimpleNamespace())
+    segs_duck, ok_duck = extract_escalation_regions(duck_vr, (1000, 1400))  # type: ignore[arg-type]
+    assert ok_duck is True and any(s.kind == "table" for s in segs_duck)
+    assert compute_adaptive_max_pixels(_mk_pa(None), (2000, 2800)) > 0
+    assert compute_adaptive_max_pixels(_mk_pa("tiny_font_scan"), (2000, 2800)) == 8_388_608
+    assert compute_adaptive_max_pixels(_mk_pa(np.array(["tiny_font_scan", "multi_column_table"])), (2000, 2800)) == 8_388_608
 
     # 4. End-to-end `ocr_image(..., region_routing=True)` with populated Vision lines:
     #    - `("financial_table", "formula_or_math")` declines region routing -> full-page VLM (0 crop calls)
@@ -971,24 +1029,38 @@ def test_single_column_clean_validation_fail_closed_allowlist_and_vision_e2e(
     assert r_fin.backend_used == "ovis:stub+ane-regions"
     assert img_full_calls == 1 and img_crop_calls == 1
 
-    # 5. Pipeline fail-closed allowlist for `single_column_clean`, disallowed splice reasons, and null-safe reasons:
-    #    - `high_digit_density`, `compact_table_crop`, `tiny_font_scan`, `empty_or_tiny_vision_text`,
-    #      and unknown future reasons MUST refuse `single_column_clean` override (escalate to VLM).
-    #    - `tiny_font_scan`, `compact_table_crop`, `empty_or_tiny_vision_text` MUST also skip `splice_tables`.
-    #    - `escalation_reasons=None` is null-safe (does not crash); `("two_column_layout",)` and
-    #      `("multi_column_table",)` with `path_count=0` stay native.
+    # 5. Pipeline fail-closed allowlists for `single_column_clean` AND digital `splice_tables`, plus
+    #    null-safe / bare-str / NumPy-array / single-use-iterator `escalation_reasons` handling:
+    #    - `needs_vlm=True` with `None` or `()` reasons MUST fail closed to VLM (both clean_p and table_p).
+    #    - Non-allowlisted reasons (`high_digit_density`, `compact_table_crop`, `tiny_font_scan`,
+    #      `empty_or_tiny_vision_text`, `rotated_page`, `incomplete_vision_coverage`, unknown future reasons)
+    #      refuse `single_column_clean`; non-splice-allowlisted reasons also skip `splice_tables`.
+    #    - Bare `str`, NumPy array, and single-use iterator reasons are materialized once before 2-col check
+    #      so single-use iterators are never exhausted before the splice/single_column_clean gate.
     cases: list[tuple[Any, Any, bool, str]] = [
+        (clean_p, None, True, "ovis:stub"),
+        (clean_p, (), True, "ovis:stub"),
         (clean_p, ("high_digit_density",), True, "ovis:stub"),
         (clean_p, ("compact_table_crop",), True, "ovis:stub"),
         (clean_p, ("tiny_font_scan",), True, "ovis:stub"),
         (clean_p, ("empty_or_tiny_vision_text",), True, "ovis:stub"),
         (clean_p, ("future_unrecognized_reason",), True, "ovis:stub"),
+        (clean_p, "formula_or_math", True, "ovis:stub"),
+        (clean_p, np.array(["formula_or_math"]), True, "ovis:stub"),
+        (clean_p, iter(["formula_or_math"]), True, "ovis:stub"),
+        (table_p, None, True, "ovis:stub"),
+        (table_p, (), True, "ovis:stub"),
         (table_p, ("tiny_font_scan",), True, "ovis:stub"),
         (table_p, ("compact_table_crop",), True, "ovis:stub"),
         (table_p, ("empty_or_tiny_vision_text",), True, "ovis:stub"),
+        (table_p, ("rotated_page",), True, "ovis:stub"),
+        (table_p, ("incomplete_vision_coverage",), True, "ovis:stub"),
+        (table_p, ("future_unrecognized_reason",), True, "ovis:stub"),
         (clean_p, None, False, "native"),
         (clean_p, ("two_column_layout",), True, "native"),
         (clean_p, ("multi_column_table",), True, "native"),
+        (clean_p, iter(["two_column_layout"]), True, "native"),
+        (table_p, ("financial_table",), True, "ovis:stub+native-splice"),
     ]
     synth_pages = [dc_replace(base_p, page_index=i, path_count=0) for i, (base_p, _r, _nv, _exp) in enumerate(cases)]
 
@@ -1054,3 +1126,60 @@ def test_single_column_clean_validation_fail_closed_allowlist_and_vision_e2e(
         outs_allow = pipe_allow.ocr_pdf(pdf_path, dpi=100)
 
     assert [r.backend_used for r in outs_allow] == [exp for _p, _r, _nv, exp in cases]
+
+    # 6. `region_routing=False` parity check: clean (`needs_vlm=False`) stays native; all `needs_vlm=True`
+    #    pages escalate full-page to VLM with zero digital-splice or `single_column_clean` overrides.
+    rr_false_cases: list[tuple[Any, Any, bool, str]] = [
+        (clean_p, None, False, "native"),
+        (clean_p, ("two_column_layout",), True, "ovis:stub"),
+        (clean_p, ("formula_or_math",), True, "ovis:stub"),
+        (table_p, ("financial_table",), True, "ovis:stub"),
+    ]
+    rr_false_pages = [dc_replace(bp, page_index=i, path_count=0) for i, (bp, _r, _nv, _e) in enumerate(rr_false_cases)]
+    rr_idx = {"i": 0}
+
+    def _fake_analyze_rr_false(lines: Any, _img: Any, w: int, h: int, *, native_text: bool = False) -> PageAnalysis:
+        cur = rr_idx["i"]
+        rr_idx["i"] += 1
+        _bp, reasons, needs_vlm, _e = rr_false_cases[cur]
+        return PageAnalysis(
+            width=w,
+            height=h,
+            line_count=len(lines),
+            char_count=400,
+            digit_ratio=0.05,
+            currency_hits=0,
+            mean_confidence=1.0,
+            low_conf_line_ratio=0.0,
+            median_line_height=0.015,
+            inferred_rotation_cw=0,
+            ink_crop_box_px=None,
+            ink_area_ratio=0.6,
+            estimated_columns=2,
+            table_score=0.6,
+            needs_vlm=needs_vlm,
+            escalation_reasons=reasons,
+        )
+
+    monkeypatch.setattr(pipeline_mod, "extract_native_pdf_text", lambda _p, page_indices=None: rr_false_pages)
+    monkeypatch.setattr(pipeline_mod, "analyze_page_from_lines", _fake_analyze_rr_false)
+    with AutoOCRPipeline(
+        backend="auto",
+        region_routing=False,
+        deskew="off",
+        normalize_faded_scans=False,
+        vision_ocr=_SpyVisionFullOnly(),
+        ovis_engine=_SpyImageOvis(),
+    ) as pipe_rr_false:
+        monkeypatch.setattr(
+            pipe_rr_false,
+            "_render_pdf_subset",
+            lambda _p, *, dpi, page_indices=None, **_kw: (
+                [Image.new("RGB", (1000, 1400), "white") for _ in (page_indices or [])],
+                list(page_indices or []),
+                1.0,
+            ),
+        )
+        outs_rr_false = pipe_rr_false.ocr_pdf(pdf_path, dpi=100)
+
+    assert [r.backend_used for r in outs_rr_false] == [e for _bp, _r, _nv, e in rr_false_cases]

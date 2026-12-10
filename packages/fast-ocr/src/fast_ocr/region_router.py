@@ -39,6 +39,27 @@ REGION_CROP_MIN_PIXELS: int = 4096
 # Vector-ruled tables and diagrams draw >= 100 vector paths on zero-image digital PDFs even when
 # text-line heuristics miss table cells; refuse `single_column_clean` certification at/above this count.
 SINGLE_COLUMN_CLEAN_MAX_PATHS: int = 100
+_ALLOWED_VISION_REGION_ROUTING_REASONS = frozenset(
+    {"two_column_layout", "multi_column_table", "financial_table", "high_digit_density"}
+)
+
+
+def _normalize_escalation_reasons(raw: Any) -> frozenset[str]:
+    """Normalize `escalation_reasons` into `frozenset[str]` (null-safe, array-safe, single-use-iterator-safe, no bare-str char splitting)."""
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, (str, bytes, bytearray)):
+        s = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, (bytes, bytearray)) else raw.strip()
+        return frozenset({s}) if s else frozenset()
+    items = raw.ravel().tolist() if isinstance(raw, np.ndarray) else raw
+    out: set[str] = set()
+    for item in items:
+        if item is None:
+            continue
+        s = item.decode("utf-8", errors="replace").strip() if isinstance(item, (bytes, bytearray)) else str(item).strip()
+        if s:
+            out.add(s)
+    return frozenset(out)
 
 
 def _validate_max_single_column_clean_paths(value: Any) -> int:
@@ -164,7 +185,7 @@ def compute_adaptive_max_pixels(
     eff_cap = min(int(default_max_pixels), int(standard_max_pixels))
     if analysis.line_count < 6 or analysis.median_line_height <= 0.0:
         return eff_cap
-    reasons = set(analysis.escalation_reasons)
+    reasons = _normalize_escalation_reasons(getattr(analysis, "escalation_reasons", None))
     if "tiny_font_scan" in reasons:
         return min(int(default_max_pixels), int(tiny_font_max_pixels))
     if low_confidence_escape and "low_vision_confidence" in reasons:
@@ -798,11 +819,13 @@ def extract_escalation_regions(
     if w <= 0 or h <= 0:
         return [], False
 
-    if vision_res.analysis is not None:
-        reasons = set(vision_res.analysis.escalation_reasons or ())
-        if reasons & {"low_vision_confidence", "tiny_font_scan", "blank_fill_form", "dot_leader_toc"}:
-            return [], False
-        if (not allow_formula_regions) and ("formula_or_math" in reasons):
+    analysis = getattr(vision_res, "analysis", None)
+    if analysis is not None:
+        reasons = _normalize_escalation_reasons(getattr(analysis, "escalation_reasons", None))
+        allowed = set(_ALLOWED_VISION_REGION_ROUTING_REASONS)
+        if allow_formula_regions:
+            allowed.add("formula_or_math")
+        if not reasons.issubset(allowed):
             return [], False
 
     if not allow_multi_column and _detect_multi_column_prose(vision_res.lines):
