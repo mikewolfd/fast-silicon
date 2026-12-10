@@ -203,10 +203,11 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             )
             item = sc_res.items[0]
         else:
+            req_images = getattr(args, "image", None)
             item = eng.generate(
                 prompt,  # type: ignore[arg-type]
-                images=getattr(args, "image", None),
-                max_soft_tokens=getattr(args, "max_soft_tokens", None),
+                images=req_images,
+                max_soft_tokens=(getattr(args, "max_soft_tokens", 280) if req_images else None),
                 system_prompt=sys_txt,
                 json_schema=schema_str,
                 max_tokens=args.max_tokens,
@@ -256,6 +257,8 @@ def _cmd_extract(args: argparse.Namespace) -> int:
             system_prompt=sys_txt,
             json_schema=schema_str,
             text_key=args.text_key,
+            image_key=getattr(args, "image_key", None),
+            max_soft_tokens=getattr(args, "max_soft_tokens", 280),
             mode=args.mode,
             speculative=spec,
             batch_size=args.batch_size,
@@ -282,6 +285,8 @@ def _cmd_parquet(args: argparse.Namespace) -> int:
             system_prompt=sys_txt,
             json_schema=schema_str,
             text_col=args.text_col,
+            image_col=getattr(args, "image_col", None),
+            max_soft_tokens=getattr(args, "max_soft_tokens", 280),
             keep_cols=[c.strip() for c in args.keep_cols.split(",")] if args.keep_cols else None,
             drop_text_col=args.drop_text_col,
             mode=args.mode,
@@ -324,6 +329,10 @@ def _build_serve_server(
     *,
     is_subprocess_idle: bool = False,
 ) -> Any:
+    eff_max_soft_tokens = getattr(args, "max_soft_tokens", 280)
+    allow_local_imgs = bool(getattr(args, "allow_local_image_files", False))
+    allowed_roots = getattr(args, "allowed_image_root", None)
+    raw_max_body = getattr(args, "max_body_bytes", None)
     if getattr(args, "rolling_sse", False):
         from fast_shared.rolling_server import RollingChatHTTPServer, RollingOpenAIChatAdapter
 
@@ -336,7 +345,16 @@ def _build_serve_server(
             max_batch_size=args.max_batch,
             default_whitespace_flexible=None,
         )
+        adapter.default_max_soft_tokens = int(eff_max_soft_tokens) if eff_max_soft_tokens is not None else 280
+        adapter.allow_local_image_files = allow_local_imgs
+        adapter.allowed_image_roots = (
+            tuple(Path(r).expanduser().resolve() for r in allowed_roots)
+            if allowed_roots is not None
+            else None
+        )
         server_kw: dict[str, Any] = {}
+        if raw_max_body is not None:
+            server_kw["max_body_bytes"] = int(raw_max_body)
         if is_subprocess_idle:
             server_kw["mlx_cache_limit_mb"] = None
             server_kw["use_wired_limit"] = False
@@ -346,6 +364,13 @@ def _build_serve_server(
             port=args.port,
             **server_kw,
         )
+    srv_kw: dict[str, Any] = {
+        "default_max_soft_tokens": int(eff_max_soft_tokens) if eff_max_soft_tokens is not None else 280,
+        "allow_local_image_files": allow_local_imgs,
+        "allowed_image_roots": allowed_roots,
+    }
+    if raw_max_body is not None:
+        srv_kw["max_body_bytes"] = int(raw_max_body)
     return FastGemma4Server(
         eng,
         host=args.host,
@@ -353,6 +378,7 @@ def _build_serve_server(
         model_name=args.model_name,
         coalesce_ms=args.coalesce_ms,
         max_batch_size=args.max_batch,
+        **srv_kw,
     )
 
 
@@ -1196,7 +1222,7 @@ def build_parser() -> argparse.ArgumentParser:
     gn.add_argument("--messages-json", default=None)
     gn.add_argument("--image", action="append", default=None, help="Attach image file path (repeatable)")
     gn.add_argument("--transcript", default=None, help="Optional OCR transcript text or file path for joint image+transcript KIE (fs-nglf)")
-    gn.add_argument("--max-soft-tokens", type=int, default=None, help="Soft vision token budget per image")
+    gn.add_argument("--max-soft-tokens", type=_positive_int, default=280, help="Soft vision token budget per image (default: 280 per Row 125/129)")
     gn.add_argument("--schema", default=None, help="Path to JSON Schema file")
     gn.add_argument("--max-tokens", type=int, default=512)
     gn.add_argument("--temperature", type=float, default=0.0)
@@ -1247,6 +1273,17 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("--system-file", default=None)
     ex.add_argument("--schema", default=None)
     ex.add_argument("--text-key", default="text")
+    ex.add_argument(
+        "--image-key",
+        default=None,
+        help="Optional JSON/JSONL key containing image path(s), list of paths, or data:image/...;base64,... URI(s)",
+    )
+    ex.add_argument(
+        "--max-soft-tokens",
+        type=_positive_int,
+        default=280,
+        help="Soft vision token budget per image when --image-key is used (default: 280 per Row 125/129)",
+    )
     ex.add_argument("--batch-size", type=int, default=128)
     ex.add_argument("--max-tokens", type=int, default=512)
     ex.add_argument("--temperature", type=float, default=0.0)
@@ -1269,6 +1306,17 @@ def build_parser() -> argparse.ArgumentParser:
     pq_p.add_argument("--system-file", default=None)
     pq_p.add_argument("--schema", default=None)
     pq_p.add_argument("--text-col", default=None)
+    pq_p.add_argument(
+        "--image-col",
+        default=None,
+        help="Optional Parquet column containing image path strings, PNG/JPEG bytes, or HF image structs",
+    )
+    pq_p.add_argument(
+        "--max-soft-tokens",
+        type=_positive_int,
+        default=280,
+        help="Soft vision token budget per image when --image-col is used (default: 280 per Row 125/129)",
+    )
     pq_p.add_argument("--keep-cols", default=None)
     pq_p.add_argument("--drop-text-col", action="store_true")
     pq_p.add_argument("--batch-rows", type=int, default=128)
@@ -1295,6 +1343,29 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--model-name", default=None)
     sv.add_argument("--coalesce-ms", type=float, default=0.0, help="Concurrent chat batch coalesce wait in ms (default: 0)")
     sv.add_argument("--max-batch", type=int, default=128, help="Max coalesced concurrent chat batch size (default: 128)")
+    sv.add_argument(
+        "--max-soft-tokens",
+        type=_positive_int,
+        default=280,
+        help="Default soft vision token budget per image for multimodal /v1/chat/completions (default: 280 per Row 125/129)",
+    )
+    sv.add_argument(
+        "--allow-local-image-files",
+        action="store_true",
+        help="Opt in to loading local image paths in OpenAI image_url (disabled by default; combine with --allowed-image-root)",
+    )
+    sv.add_argument(
+        "--allowed-image-root",
+        action="append",
+        default=None,
+        help="Allowed root directory confining local image_url paths when local files are enabled (repeatable)",
+    )
+    sv.add_argument(
+        "--max-body-bytes",
+        type=_positive_int,
+        default=None,
+        help="Override max HTTP JSON request body size in bytes (default: 16 MiB)",
+    )
     sv.add_argument("--mode", choices=("auto", "gpu", "hetero"), default="auto")
     sv.add_argument("--ane-variant", choices=("auto", "fp16", "w8"), default="fp16", action=_ExplicitSetAction)
     sv.add_argument("--no-warmup", action="store_true")

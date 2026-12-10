@@ -26,6 +26,8 @@ def extract_parquet(
     system_prompt: str,
     json_schema: str | dict[str, Any] | None = None,
     text_col: str | None = None,
+    image_col: str | None = None,
+    max_soft_tokens: int | None = None,
     keep_cols: list[str] | None = None,
     drop_text_col: bool = False,
     mode: str | None = None,
@@ -54,6 +56,8 @@ def extract_parquet(
         system_prompt=system_prompt,
         json_schema=json_schema,
         text_col=text_col,
+        image_col=image_col,
+        max_soft_tokens=max_soft_tokens,
         keep_cols=keep_cols,
         drop_text_col=drop_text_col,
         mode=mode,
@@ -84,12 +88,15 @@ def extract_jsonl(
     system_prompt: str,
     json_schema: str | dict[str, Any] | None = None,
     text_key: str = "text",
+    image_key: str | None = None,
+    max_soft_tokens: int | None = None,
     mode: str | None = None,
     speculative: bool | None = None,
     batch_size: int = 128,
     max_tokens: int = 512,
     temperature: float = 0.0,
     whitespace_flexible: bool | None = None,
+    **extra_gen_kwargs: Any,
 ) -> dict[str, Any]:
     """Batch-extract structured JSON from a JSON or JSONL file into JSONL."""
     return _shared_extract_jsonl(
@@ -99,6 +106,8 @@ def extract_jsonl(
         system_prompt=system_prompt,
         json_schema=json_schema,
         text_key=text_key,
+        image_key=image_key,
+        max_soft_tokens=max_soft_tokens,
         mode=mode,
         speculative=speculative,
         batch_size=batch_size,
@@ -107,6 +116,7 @@ def extract_jsonl(
         whitespace_flexible=whitespace_flexible,
         response_text_key="response_text",
         response_json_key="response_json",
+        **extra_gen_kwargs,
     )
 
 
