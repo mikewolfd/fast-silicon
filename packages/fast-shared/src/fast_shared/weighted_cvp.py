@@ -169,6 +169,24 @@ def _metal_active_if_loaded() -> bool:
     return bool(mx_mod.default_device() == mx_mod.gpu and mx_mod.metal.is_available())
 
 
+def _validate_real_scalar(val: Any, name: str) -> float:
+    """Validate a finite real scalar (rejecting bool, complex, 0-D ndarrays, strings, None)."""
+    if not isinstance(val, (int, float, np.integer, np.floating)) or isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite real number, got {val!r}")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be a finite real number, got {val!r}")
+    return out
+
+
+def _validate_alpha_grid(alpha_grid: Any) -> tuple[float, ...]:
+    """Validate a non-empty sequence of finite real scale alphas."""
+    vals = tuple(_validate_real_scalar(a, "alpha_grid element") for a in alpha_grid)
+    if not vals:
+        raise ValueError("alpha_grid must be non-empty")
+    return vals
+
+
 def _to_numpy_f64(arr: Any) -> np.ndarray:
     """Convert a NumPy array, sequence, or already-loaded MLX array to ``float64``."""
     mx_mod = _get_loaded_mlx_core()
@@ -179,8 +197,8 @@ def _to_numpy_f64(arr: Any) -> np.ndarray:
         mx_mod.eval(arr_f32)  # guard: allow-eval
         return np.asarray(arr_f32, dtype=np.float64)
     raw = np.asarray(arr)
-    if raw.dtype == np.bool_ or np.iscomplexobj(raw):
-        raise ValueError("Expected a real numeric array (bool and complex are not supported)")
+    if raw.dtype.kind not in ("f", "i", "u"):
+        raise ValueError(f"Expected a real numeric array, got dtype {raw.dtype}")
     return np.asarray(raw, dtype=np.float64)
 
 
@@ -1774,11 +1792,10 @@ def _pack_lsb_u32(z_i: np.ndarray) -> np.ndarray:
     """Pack ``(B, 32)`` integer LSBs into ``(B,)`` ``uint32`` bitmasks (LSB-first)."""
     if z_i.shape[0] == 0:
         return np.zeros((0,), dtype=np.uint32)
-    return (
-        np.packbits(z_i.astype(np.uint8) & np.uint8(1), axis=-1, bitorder="little")
-        .view("<u4")
-        .ravel()
+    packed = np.ascontiguousarray(
+        np.packbits(z_i.astype(np.uint8, order="C") & np.uint8(1), axis=-1, bitorder="little")
     )
+    return packed.view("<u4").ravel().astype(np.uint32, copy=False)
 
 
 def _c_mask_to_rm_msg_u16(c_mask: np.ndarray) -> np.ndarray:
@@ -2741,15 +2758,11 @@ def _decode_l5_weighted_batch(
     b_sz = int(batch_size)
     if b_sz <= 0:
         raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
-    if isinstance(sh0, (bool, np.bool_)) or isinstance(sh0, (complex, np.complexfloating)):
-        raise ValueError(f"sh0 must be a finite real number, got {sh0!r}")
-    sh0_f = float(sh0)
-    if not math.isfinite(sh0_f):
-        raise ValueError(f"sh0 must be a finite real number, got {sh0!r}")
+    sh0_f = _validate_real_scalar(sh0, "sh0")
 
     v_raw = np.asarray(v)
-    if v_raw.dtype == np.bool_ or np.iscomplexobj(v_raw):
-        raise ValueError("v must be a real numeric array (bool and complex are not supported)")
+    if v_raw.dtype.kind not in ("f", "i", "u"):
+        raise ValueError(f"v must be a real numeric array, got dtype {v_raw.dtype}")
     v_arr = np.asarray(v_raw, dtype=np.float64)
     if v_arr.ndim < 1 or v_arr.shape[-1] != _L5_DIM:
         raise ValueError(f"Expected last dim {_L5_DIM}, got {v_arr.shape}")
@@ -2757,8 +2770,8 @@ def _decode_l5_weighted_batch(
         raise ValueError("v must contain only finite values (found NaN or Inf)")
 
     om_raw = np.asarray(om_c)
-    if om_raw.dtype == np.bool_ or np.iscomplexobj(om_raw):
-        raise ValueError("om_c must be a real numeric array (bool and complex are not supported)")
+    if om_raw.dtype.kind not in ("f", "i", "u"):
+        raise ValueError(f"om_c must be a real numeric array, got dtype {om_raw.dtype}")
     om_f64 = np.asarray(om_raw, dtype=np.float64)
     if not bool(np.all(np.isfinite(om_f64))) or bool(np.any(om_f64 < 0.0)):
         raise ValueError("om_c must contain only finite non-negative values")
@@ -3493,8 +3506,8 @@ def quantize_l5_r4_weighted_cvp(
         w_shape = tuple(int(d) for d in w.shape)
     else:
         w = np.asarray(w)
-        if w.dtype == np.bool_ or np.iscomplexobj(w):
-            raise ValueError("w must be a real numeric array (bool and complex are not supported)")
+        if w.dtype.kind not in ("f", "i", "u"):
+            raise ValueError(f"w must be a real numeric array, got dtype {w.dtype}")
         w_shape = w.shape
     if len(w_shape) < 2:
         raise ValueError(f"Expected weight tensor with at least 2 dims (..., K), got {w_shape}")
@@ -3503,9 +3516,7 @@ def quantize_l5_r4_weighted_cvp(
         raise ValueError(f"K={k_dim} must be a positive multiple of {_L5_GROUP_SIZE}")
 
     if alpha_grid is not None:
-        eff_grid = tuple(float(a) for a in alpha_grid)
-        if not eff_grid:
-            raise ValueError("alpha_grid must be non-empty")
+        eff_grid = _validate_alpha_grid(alpha_grid)
     elif h_diag is not None:
         eff_grid = DEFAULT_WEIGHTED_L5_ALPHA_GRID_R4
     else:
@@ -3708,19 +3719,16 @@ def _nearest_l5_warped_weighted_cpu(
     r = int(box_bits)
     if r not in (3, 4, 5):
         raise ValueError(f"Expected box_bits in (3, 4, 5), got {box_bits!r}")
-    if isinstance(c_z1, (bool, np.bool_)) or isinstance(c_z1, (complex, np.complexfloating)):
-        raise ValueError(f"c_z1 must be a finite real number, got {c_z1!r}")
-    c_z1_f = float(c_z1)
-    if not math.isfinite(c_z1_f):
-        raise ValueError(f"c_z1 must be a finite real number, got {c_z1!r}")
-    if isinstance(c_z2, (bool, np.bool_)) or isinstance(c_z2, (complex, np.complexfloating)):
-        raise ValueError(f"c_z2 must be a finite real number, got {c_z2!r}")
-    c_z2_f = float(c_z2)
-    if not math.isfinite(c_z2_f):
-        raise ValueError(f"c_z2 must be a finite real number, got {c_z2!r}")
+    c_z1_f = _validate_real_scalar(c_z1, "c_z1")
+    c_z2_f = _validate_real_scalar(c_z2, "c_z2")
 
     z_max = (1 << (r - 2)) - 1  # 1 for R3, 3 for R4, 7 for R5
-    z_coords = _warped_z_coords_f64(z_max, c_z1_f, c_z2_f)
+    with np.errstate(over="ignore"):
+        z_coords = _warped_z_coords_f64(z_max, c_z1_f, c_z2_f)
+        if z_coords is not None and not (
+            bool(np.all(np.isfinite(z_coords))) and bool(np.all(np.isfinite(2.0 + z_coords)))
+        ):
+            raise ValueError("Warped z-coordinates overflow float64 representation")
     return _decode_l5_weighted_batch(
         v, om_c, z_max=z_max, z_coords=z_coords, sh0=sh0, batch_size=batch_size
     )
@@ -4418,9 +4426,11 @@ def quantize_l5_weighted_cvp_stacked(
     ``box_bits=5``), bit-exact compatible with unmodified ``dequantize_l5_fused_g64_np``,
     ``gather_qmm_l5``, and ``qmm_l5``.
     """
+    if isinstance(box_bits, (bool, np.bool_)) or not isinstance(box_bits, (int, np.integer)):
+        raise ValueError(f"Expected integer box_bits in (4, 5), got {box_bits!r}")
     r = int(box_bits)
     if r not in (4, 5):
-        raise ValueError(f"Expected box_bits in (4, 5), got {box_bits}")
+        raise ValueError(f"Expected box_bits in (4, 5), got {box_bits!r}")
     dg = bool(dual_grid)
     sym = bool(symmetric)
     if dg and not sym:
@@ -4440,8 +4450,8 @@ def quantize_l5_weighted_cvp_stacked(
         w_shape = tuple(int(d) for d in w.shape)
     else:
         w = np.asarray(w)
-        if w.dtype == np.bool_ or np.iscomplexobj(w):
-            raise ValueError("w must be a real numeric array (bool and complex are not supported)")
+        if w.dtype.kind not in ("f", "i", "u"):
+            raise ValueError(f"w must be a real numeric array, got dtype {w.dtype}")
         w_shape = w.shape
     if len(w_shape) < 2:
         raise ValueError(f"Expected weight tensor with at least 2 dims (..., K), got {w_shape}")
@@ -4450,9 +4460,7 @@ def quantize_l5_weighted_cvp_stacked(
         raise ValueError(f"K={k_dim} must be a positive multiple of {_L5_GROUP_SIZE}")
 
     if alpha_grid is not None:
-        eff_rms = tuple(float(a) for a in alpha_grid)
-        if not eff_rms:
-            raise ValueError("alpha_grid must be non-empty")
+        eff_rms = _validate_alpha_grid(alpha_grid)
     elif h_diag is not None:
         eff_rms = DEFAULT_WEIGHTED_L5_ALPHA_GRID_R4 if r == 4 else DEFAULT_WEIGHTED_L5_ALPHA_GRID_R5
     else:
