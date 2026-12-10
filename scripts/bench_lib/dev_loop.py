@@ -421,12 +421,23 @@ def _clear_mlx_cache() -> None:
 
 @contextmanager
 def _gpu_worker_session(*, use_wired_limit: bool = True) -> Iterator[dict[str, Any]]:
-    """Apply safe wired limit & fail-soft DVFS prewarm inside live GPU worker paths (zero top-level MLX)."""
+    """Apply safe wired limit & fail-soft DVFS prewarm inside live GPU worker paths (zero top-level MLX).
+
+    When `use_wired_limit=False` (mocked pure-CPU `engine_factory` runs), both `wired_limit()` and
+    `maybe_dvfs_prewarm_from_env()` are skipped so pure-CPU tests remain 100% MLX-free even if
+    `FAST_WORKER_DVFS_PREWARM=1` is inherited from the environment.
+    """
+    if not use_wired_limit:
+        yield {
+            "wired_limit_bytes": None,
+            "dvfs_prewarm": {"ran": False, "reason": "skipped_cpu_mock"},
+        }
+        return
+
     from fast_shared.bench import wired_limit  # noqa: PLC0415
     from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env  # noqa: PLC0415
 
-    ctx = wired_limit() if use_wired_limit else nullcontext(None)
-    with ctx as applied_wired:
+    with wired_limit() as applied_wired:
         try:
             dvfs_info = dict(maybe_dvfs_prewarm_from_env())
         except Exception as exc:

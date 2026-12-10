@@ -2412,3 +2412,19 @@ def test_dev_loop_gpu_worker_session_wires_limit_and_dvfs_prewarm_cpu(
         "wired_limit_exit",
     ]
 
+    # 3. P1 #8: Mocked pure-CPU engine_factory run MUST skip BOTH wired_limit & DVFS prewarm
+    #    even when FAST_WORKER_DVFS_PREWARM=1 is inherited from the environment!
+    monkeypatch.setenv("FAST_WORKER_DVFS_PREWARM", "1")
+    events.clear()
+    rep_mock = dl.run_dev_loop(
+        packages=("fast-gemma4",),
+        layers=("A",),
+        isolation="single",
+        dry_run=False,
+        ref_dir=tmp_path / "refs",
+        engine_factory=lambda pkg: _SpyEngine(),
+    )
+    assert rep_mock["verdict"] == "PASS"
+    assert events == ["run_layer_a", "engine_close"]
+
+

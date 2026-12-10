@@ -1108,6 +1108,9 @@ def _run_showcase_worker(
     )
 
 
+_CPU_AMX_INIT_PARAMS: frozenset[str] = frozenset({"cpu_query_backend", "cpu_encoder", "cpu_threads"})
+
+
 def _package_supports_cpu_amx_no_mlx(pkg_name: str) -> bool:
     """Detect whether an encoder package exposes `mode='cpu'` AMX support without importing MLX."""
     engine_rel = {
@@ -1125,7 +1128,7 @@ def _package_supports_cpu_amx_no_mlx(pkg_name: str) -> bool:
             for item in node.body:
                 if isinstance(item, ast.FunctionDef) and item.name == "__init__":
                     arg_names = {a.arg for a in (*item.args.args, *item.args.kwonlyargs)}
-                    if "cpu_query_backend" in arg_names:
+                    if arg_names & _CPU_AMX_INIT_PARAMS:
                         return True
                 elif isinstance(item, ast.Assign):
                     for tgt in item.targets:
@@ -1143,7 +1146,7 @@ def _encoder_cls_supports_cpu_amx(eng_cls: Any) -> bool:
         params = inspect.signature(eng_cls.__init__).parameters
     except (TypeError, ValueError):
         return False
-    return "cpu_query_backend" in params
+    return bool(set(params) & _CPU_AMX_INIT_PARAMS)
 
 
 def _filter_supported_kwargs(fn: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
@@ -1996,6 +1999,13 @@ def _build_interactive_multiturn_prompts(*, smoke: bool = False) -> dict[str, An
             f"- Telemetry tags: `latency_p50_ms`, `swap_delta_mib`, `prefix_disk_hits`, `suffix_accept_rate`.\n"
         )
     shared_context = "\n".join(spec_sections)
+    shader_warmup_prompt = (
+        "Summarize Section 01 (`module_00`) handler signature and `ERR_WIRE_LIMIT_00` in one concise sentence."
+    )
+    turn_seed_prompt = (
+        "Using the specification above, quote the exact handler function signature and `quota_mb` value for "
+        "Section 02 (`module_01`) in two concise bullet points."
+    )
     turn_resume_prompt = (
         "Using the specification above, quote the exact handler function signature and error status code for "
         "Section 07 (`module_06`) in two concise bullet points."
@@ -2021,6 +2031,8 @@ def _build_interactive_multiturn_prompts(*, smoke: bool = False) -> dict[str, An
     return {
         "shared_context": shared_context,
         "approx_shared_tokens": max(1, len(shared_context) // 4),
+        "shader_warmup_prompt": shader_warmup_prompt,
+        "turn_seed_prompt": turn_seed_prompt,
         "turn_resume_prompt": turn_resume_prompt,
         "parity_prompt": parity_prompt,
         "code_edit_turns": code_edit_turns,
@@ -2320,6 +2332,14 @@ def evaluate_showcase_gates(
                 failures.append(f"{label} incurred swap_delta_mib={entry.get('swap_delta_mib')}")
             if wname == "interactive_multiturn" and entry.get("parity_pass") is False:
                 failures.append(f"{label} failed exact token/SHA-256 parity check")
+            if wname == "interactive_multiturn" and entry.get("arm") == "arm_6a_prefix_disk_resume" and st == "ok":
+                flushed_n = int(entry.get("flushed_disk_segments") or 0)
+                disk_delta = int(entry.get("disk_hits_delta") or 0)
+                if flushed_n < 1 or disk_delta < 1 or entry.get("disk_resume_verified") is False:
+                    failures.append(
+                        f"{label} failed L2 PrefixDiskStore hit verification "
+                        f"(flushed_disk_segments={flushed_n}, disk_hits_delta={disk_delta})"
+                    )
             if entry.get("matched_length_status") == "unsupported_native_ignore_eos":
                 warnings.append(f"{label} does not natively support ignore_eos controlled decode")
 
@@ -2345,7 +2365,7 @@ def render_showcase_markdown(report: Mapping[str, Any]) -> str:
     """Render a clean human-readable Markdown summary across all executed Showcase workloads."""
     host = report.get("host") or {}
     lines: list[str] = [
-        "# fast-silicon 5-Workload Showcase Summary",
+        "# fast-silicon Showcase Summary",
         "",
         (
             f"- **Host:** `{host.get('chip', 'unknown')}` (`{host.get('mem_gb', 0)} GB`, "
@@ -3107,39 +3127,29 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
             if pkg_name == "fast-bge-small":
                 from fast_bge_small.engine import FastBgeSmall
 
-                if req_encode_mode == "cpu":
-                    if not _encoder_cls_supports_cpu_amx(FastBgeSmall):
-                        try:
-                            eng = FastBgeSmall(
-                                home=resolve_package_home("fast-bge-small"),
-                                default_mode="cpu",
-                                warmup=True,
-                                local_files_only=True,
-                            )
-                        except ValueError:
-                            return _finish(
-                                {
-                                    "status": "skipped_unsupported",
-                                    "encode_mode": "cpu",
-                                    "cpu_amx": False,
-                                    "gpu_ram_gb": 0.0,
-                                    "reason": "FastBgeSmall does not support default_mode='cpu' in this build",
-                                }
-                            )
-                    else:
-                        eng = FastBgeSmall(
-                            home=resolve_package_home("fast-bge-small"),
-                            default_mode="cpu",
-                            warmup=True,
-                            local_files_only=True,
+                target_bge_mode = "cpu" if req_encode_mode == "cpu" else "hetero"
+                bge_kw: dict[str, Any] = {
+                    "home": resolve_package_home("fast-bge-small"),
+                    "default_mode": target_bge_mode,
+                    "warmup": True,
+                    "local_files_only": True,
+                }
+                if target_bge_mode == "cpu":
+                    bge_kw["enable_ane"] = False
+                try:
+                    eng = FastBgeSmall(**_filter_supported_kwargs(FastBgeSmall.__init__, bge_kw))
+                except ValueError:
+                    if target_bge_mode == "cpu":
+                        return _finish(
+                            {
+                                "status": "skipped_unsupported",
+                                "encode_mode": "cpu",
+                                "cpu_amx": False,
+                                "gpu_ram_gb": 0.0,
+                                "reason": "FastBgeSmall does not support default_mode='cpu' in this build",
+                            }
                         )
-                else:
-                    eng = FastBgeSmall(
-                        home=resolve_package_home("fast-bge-small"),
-                        default_mode="hetero",
-                        warmup=True,
-                        local_files_only=True,
-                    )
+                    raise
                 close_obj = eng
                 enc_q = lambda txts: eng.encode_texts(txts, is_query=True, add_query_prefix=True)
                 enc_d = lambda txts: eng.encode_texts(txts, is_query=False, add_query_prefix=False)
@@ -3147,13 +3157,16 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 from fast_embeddinggemma_2.engine import FastEmbeddingGemma2
 
                 target_emb2_mode = "cpu" if req_encode_mode == "cpu" else "hetero"
+                emb2_kw: dict[str, Any] = {
+                    "home": resolve_package_home("fast-embeddinggemma-2"),
+                    "default_mode": target_emb2_mode,
+                    "warmup": True,
+                    "local_files_only": True,
+                }
+                if target_emb2_mode == "cpu":
+                    emb2_kw["enable_ane"] = False
                 try:
-                    eng = FastEmbeddingGemma2(
-                        home=resolve_package_home("fast-embeddinggemma-2"),
-                        default_mode=target_emb2_mode,
-                        warmup=True,
-                        local_files_only=True,
-                    )
+                    eng = FastEmbeddingGemma2(**_filter_supported_kwargs(FastEmbeddingGemma2.__init__, emb2_kw))
                 except ValueError:
                     if target_emb2_mode == "cpu":
                         return _finish(
@@ -3554,7 +3567,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                         }
                     )
                 if disable_mtp:
-                    kw["mtp_drafter"] = None
+                    kw["mtp_drafter"] = False
                 return FastGemma4Engine(**_filter_supported_kwargs(FastGemma4Engine.__init__, kw))
             if pkg_name == "fast-qwen3":
                 from fast_qwen3.engine import FastQwen3Engine
@@ -3578,7 +3591,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                         }
                     )
                 if disable_mtp:
-                    kw["mtp_drafter"] = None
+                    kw["mtp_drafter"] = False
                 return FastQwen3Engine(**_filter_supported_kwargs(FastQwen3Engine.__init__, kw))
             raise ValueError(f"Unsupported package for interactive_multiturn: {pkg_name!r}")
 
@@ -3595,10 +3608,67 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
             if pds is not None and callable(getattr(pds, "clear", None)):
                 pds.clear()
 
+        def _clear_session_drafters(eng_obj: Any) -> None:
+            clear_fn = getattr(eng_obj, "clear_session_drafters", None)
+            if callable(clear_fn):
+                clear_fn()
+
         def _flush_l1_to_disk(eng_obj: Any) -> int:
             pt = getattr(eng_obj, "prefix_tree", None)
             flush_fn = getattr(pt, "flush_to_disk", None) if pt is not None else None
             return int(flush_fn()) if callable(flush_fn) else 0
+
+        def _read_disk_hits(eng_obj: Any) -> int:
+            pds = getattr(eng_obj, "prefix_disk_store", None)
+            if pds is None:
+                return 0
+            stats_fn = getattr(pds, "stats", None)
+            if callable(stats_fn):
+                st = stats_fn()
+                if isinstance(st, Mapping) and "disk_hits" in st:
+                    return int(st["disk_hits"] or 0)
+            return int(getattr(pds, "disk_hits", 0) or 0)
+
+        def _sanitize_prefix_disk_stats(raw_stats: Any) -> dict[str, Any]:
+            if not isinstance(raw_stats, Mapping):
+                return {}
+            return {
+                str(k): v
+                for k, v in raw_stats.items()
+                if str(k) != "root_dir"
+            }
+
+        def _prewarm_w6_metal_shaders(eng_obj: Any) -> None:
+            """Compile BOTH vanilla & speculative verify Metal shaders on a representative long prefix (Row 177)."""
+            warm_p = str(prompt_pack["shader_warmup_prompt"])
+            _ = eng_obj.generate(
+                warm_p,
+                **_filter_supported_kwargs(
+                    eng_obj.generate,
+                    {
+                        "system_prompt": shared_sys,
+                        "max_tokens": 8,
+                        "temperature": 0.0,
+                        "speculative": False,
+                    },
+                ),
+            )
+            _ = eng_obj.generate(
+                warm_p,
+                **_filter_supported_kwargs(
+                    eng_obj.generate,
+                    {
+                        "system_prompt": shared_sys,
+                        "max_tokens": 8,
+                        "temperature": 0.0,
+                        "speculative": True,
+                        "session_id": "showcase_w6_shader_warmup",
+                    },
+                ),
+            )
+            _clear_session_drafters(eng_obj)
+            _clear_l1_ram(eng_obj)
+            _clear_l2_disk(eng_obj)
 
         def _hash_token_ids(tok_ids: Sequence[int]) -> str:
             h = hashlib.sha256()
@@ -3612,20 +3682,13 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 disk_dir = Path(tempfile.mkdtemp(prefix="showcase_w6_pfxd_"))
                 eng = _load_w6_engine(prefix_disk_dir=disk_dir, disable_mtp=True)
                 try:
-                    _ = eng.generate(
-                        "Reply OK.",
-                        **_filter_supported_kwargs(
-                            eng.generate,
-                            {"max_tokens": 4, "temperature": 0.0, "speculative": False},
-                        ),
-                    )
-                    _clear_l1_ram(eng)
-                    _clear_l2_disk(eng)
+                    # Pre-compile long-prefix & decode Metal shaders BEFORE timed leg 0 (Dead-End Row 177)
+                    _prewarm_w6_metal_shaders(eng)
 
-                    # 1. Cold prefill TTFT (empty L1 + empty L2 SSD)
+                    # 1. Cold prefill TTFT (empty L1 + empty L2 SSD) using Turn-1 seed user prompt
                     t_c0 = time.perf_counter()
                     _ = eng.generate(
-                        prompt_pack["turn_resume_prompt"],
+                        prompt_pack["turn_seed_prompt"],
                         **_filter_supported_kwargs(
                             eng.generate,
                             {
@@ -3641,8 +3704,9 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     # 2. Spill L1 prefix -> L2 PrefixDiskStore (LoomKV) and evict L1 RAM
                     flushed_segs = _flush_l1_to_disk(eng)
                     _clear_l1_ram(eng)
+                    disk_hits_before = _read_disk_hits(eng)
 
-                    # 3. Warm L2 SSD resume TTFT (empty L1 -> forced PrefixDiskStore reload)
+                    # 3. Warm L2 SSD resume TTFT using DISTINCT Turn-2 prompt sharing `shared_sys`
                     t_w0 = time.perf_counter()
                     _ = eng.generate(
                         prompt_pack["turn_resume_prompt"],
@@ -3657,6 +3721,8 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                         ),
                     )
                     warm_ttft_ms = max(1e-3, (time.perf_counter() - t_w0) * 1000.0)
+                    disk_hits_after = _read_disk_hits(eng)
+                    disk_hits_delta = max(0, disk_hits_after - disk_hits_before)
 
                     # 4. Exact token-ID parity (0 drift): cold prefill vs warm L2 SSD resume
                     _clear_l1_ram(eng)
@@ -3674,8 +3740,9 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                             },
                         ),
                     )
-                    _flush_l1_to_disk(eng)
+                    parity_flushed = _flush_l1_to_disk(eng)
                     _clear_l1_ram(eng)
+                    parity_hits_before = _read_disk_hits(eng)
                     warm_item = eng.generate(
                         prompt_pack["parity_prompt"],
                         **_filter_supported_kwargs(
@@ -3688,6 +3755,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                             },
                         ),
                     )
+                    parity_hits_delta = max(0, _read_disk_hits(eng) - parity_hits_before)
                     cold_ids = [int(t) for t in (getattr(cold_item, "token_ids", ()) or ())]
                     warm_ids = [int(t) for t in (getattr(warm_item, "token_ids", ()) or ())]
                     min_len = min(len(cold_ids), len(warm_ids))
@@ -3697,29 +3765,41 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                     cold_sha = _hash_token_ids(cold_ids)
                     warm_sha = _hash_token_ids(warm_ids)
                     exact_parity = bool(cold_ids == warm_ids and len(cold_ids) > 0)
+                    disk_resume_verified = bool(
+                        flushed_segs >= 1 and disk_hits_delta >= 1 and parity_flushed >= 1 and parity_hits_delta >= 1
+                    )
+                    arm_status = "ok" if disk_resume_verified else "failed"
 
                     pds = getattr(eng, "prefix_disk_store", None)
                     pds_stats = pds.stats() if (pds is not None and callable(getattr(pds, "stats", None))) else {}
                     _, refusal = guard.check()
                     if refusal is not None:
                         guard_tripped = True
-                    return _finish(
-                        {
-                            "status": "ok",
-                            "arm": arm_name,
-                            "cold_ttft_ms": round(cold_ttft_ms, 3),
-                            "warm_disk_resume_ttft_ms": round(warm_ttft_ms, 3),
-                            "ttft_speedup_x": round(cold_ttft_ms / warm_ttft_ms, 3),
-                            "flushed_disk_segments": int(flushed_segs),
-                            "parity_tokens": len(cold_ids),
-                            "token_drift_count": int(drift_cnt),
-                            "exact_token_id_parity": exact_parity,
-                            "parity_pass": exact_parity,
-                            "cold_sha256": cold_sha,
-                            "warm_sha256": warm_sha,
-                            "prefix_disk_stats": dict(pds_stats) if isinstance(pds_stats, Mapping) else {},
-                        }
-                    )
+                    body_6a: dict[str, Any] = {
+                        "status": arm_status,
+                        "arm": arm_name,
+                        "cold_ttft_ms": round(cold_ttft_ms, 3),
+                        "warm_disk_resume_ttft_ms": round(warm_ttft_ms, 3),
+                        "ttft_speedup_x": round(cold_ttft_ms / warm_ttft_ms, 3),
+                        "flushed_disk_segments": int(flushed_segs),
+                        "disk_hits_delta": int(disk_hits_delta),
+                        "parity_disk_hits_delta": int(parity_hits_delta),
+                        "disk_resume_verified": disk_resume_verified,
+                        "parity_tokens": len(cold_ids),
+                        "token_drift_count": int(drift_cnt),
+                        "exact_token_id_parity": exact_parity,
+                        "parity_pass": bool(exact_parity and disk_resume_verified),
+                        "cold_sha256": cold_sha,
+                        "warm_sha256": warm_sha,
+                        "prefix_disk_stats": _sanitize_prefix_disk_stats(pds_stats),
+                    }
+                    if not disk_resume_verified:
+                        body_6a["error"] = (
+                            f"L2 PrefixDiskStore hit verification failed "
+                            f"(flushed={flushed_segs}, disk_hits_delta={disk_hits_delta}, "
+                            f"parity_flushed={parity_flushed}, parity_hits_delta={parity_hits_delta})"
+                        )
+                    return _finish(body_6a)
                 finally:
                     _safe_close(eng)
                     shutil.rmtree(disk_dir, ignore_errors=True)
@@ -3727,21 +3807,18 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
             if arm_name == "arm_6b_session_suffix_b1":
                 eng = _load_w6_engine(prefix_disk_dir=None, disable_mtp=True)
                 try:
-                    _ = eng.generate(
-                        "Reply OK.",
-                        **_filter_supported_kwargs(
-                            eng.generate,
-                            {"max_tokens": 4, "temperature": 0.0, "speculative": False},
-                        ),
-                    )
+                    # Pre-compile BOTH vanilla & speculative verify Metal shaders BEFORE ABBA timing (Row 177)
+                    _prewarm_w6_metal_shaders(eng)
                     turns = list(prompt_pack["code_edit_turns"])
                     max_tok = int(prompt_pack["suffix_turn_max_tokens"])
 
-                    def _run_b1_turns(*, use_session_suffix: bool) -> tuple[float, list[int], int]:
+                    def _run_b1_turns(*, use_session_suffix: bool, leg_idx: int) -> tuple[float, list[int], int]:
+                        _clear_session_drafters(eng)
                         _clear_l1_ram(eng)
                         all_toks: list[int] = []
                         tot_comp = 0
                         history_lines: list[str] = []
+                        sess_id = f"showcase_w6_session_suffix_leg{leg_idx}"
                         t_start = time.perf_counter()
                         for turn_idx, user_turn in enumerate(turns):
                             turn_prompt = (
@@ -3756,7 +3833,7 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                                 "speculative": bool(use_session_suffix),
                             }
                             if use_session_suffix:
-                                gen_kw["session_id"] = "showcase_w6_session_suffix"
+                                gen_kw["session_id"] = sess_id
                             item = eng.generate(
                                 turn_prompt,
                                 **_filter_supported_kwargs(eng.generate, gen_kw),
@@ -3769,14 +3846,49 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                         wall_s = max(1e-6, time.perf_counter() - t_start)
                         return wall_s, all_toks, tot_comp
 
-                    van_wall, van_ids, van_comp = _run_b1_turns(use_session_suffix=False)
-                    suf_wall, suf_ids, suf_comp = _run_b1_turns(use_session_suffix=True)
+                    # Paired ABBA schedule cancels DVFS/thermal drift with zero stale drafter carryover
+                    abba_schedule: tuple[tuple[str, bool], ...] = (
+                        ("vanilla", False),
+                        ("session_suffix", True),
+                        ("session_suffix", True),
+                        ("vanilla", False),
+                    )
+                    van_walls: list[float] = []
+                    suf_walls: list[float] = []
+                    van_id_runs: list[list[int]] = []
+                    suf_id_runs: list[list[int]] = []
+                    van_comps: list[int] = []
+                    suf_comps: list[int] = []
+                    abba_walls_sec: list[dict[str, Any]] = []
+                    for leg_idx, (leg_label, use_suf) in enumerate(abba_schedule):
+                        w_s, tids, comp_n = _run_b1_turns(use_session_suffix=use_suf, leg_idx=leg_idx)
+                        abba_walls_sec.append({"leg": leg_idx, "mode": leg_label, "wall_sec": round(w_s, 4)})
+                        if use_suf:
+                            suf_walls.append(w_s)
+                            suf_id_runs.append(tids)
+                            suf_comps.append(comp_n)
+                        else:
+                            van_walls.append(w_s)
+                            van_id_runs.append(tids)
+                            van_comps.append(comp_n)
+
+                    van_wall = float(sum(van_walls) / max(1, len(van_walls)))
+                    suf_wall = float(sum(suf_walls) / max(1, len(suf_walls)))
+                    van_comp = int(van_comps[0]) if van_comps else 0
+                    suf_comp = int(suf_comps[0]) if suf_comps else 0
+                    van_ids = van_id_runs[0] if van_id_runs else []
+                    suf_ids = suf_id_runs[0] if suf_id_runs else []
                     van_tps = round(float(van_comp) / van_wall, 2)
                     suf_tps = round(float(suf_comp) / suf_wall, 2)
                     van_sha = _hash_token_ids(van_ids)
                     suf_sha = _hash_token_ids(suf_ids)
-                    exact_sha_parity = bool(van_sha == suf_sha and len(van_ids) > 0)
-                    exact_id_parity = bool(van_ids == suf_ids and len(van_ids) > 0)
+                    all_legs_match = bool(
+                        len(van_ids) > 0
+                        and all(r == van_ids for r in van_id_runs)
+                        and all(r == van_ids for r in suf_id_runs)
+                    )
+                    exact_sha_parity = bool(van_sha == suf_sha and len(van_ids) > 0 and all_legs_match)
+                    exact_id_parity = bool(van_ids == suf_ids and len(van_ids) > 0 and all_legs_match)
                     _, refusal = guard.check()
                     if refusal is not None:
                         guard_tripped = True
@@ -3784,10 +3896,12 @@ def _execute_isolated_worker_task(task: Mapping[str, Any]) -> dict[str, Any]:
                         {
                             "status": "ok",
                             "arm": arm_name,
+                            "schedule": "ABBA",
                             "n_turns": len(turns),
                             "completion_tokens": int(suf_comp),
                             "vanilla_wall_sec": round(van_wall, 4),
                             "session_suffix_wall_sec": round(suf_wall, 4),
+                            "abba_walls_sec": abba_walls_sec,
                             "vanilla_tok_per_sec": van_tps,
                             "session_suffix_tok_per_sec": suf_tps,
                             "speedup_x": round(suf_tps / max(van_tps, 1e-6), 3),

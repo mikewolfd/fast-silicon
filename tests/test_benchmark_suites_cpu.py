@@ -3913,7 +3913,20 @@ def test_in_domain_decision_loader_rejects_bad_score_joins_and_missing_source(tm
         app.load_split(no_source, labels)
 
 
-def test_benchmark_outcomes_best_case_flag_defaults_and_overrides_cpu() -> None:
+def test_benchmark_outcomes_best_case_flag_defaults_and_overrides_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P2 #10: Hermetic, MLX/Metal-free test across macOS & Linux CI hosts
+    monkeypatch.delenv("FAST_QWEN4_GDN_STATE_MODE", raising=False)
+    fake_gdn_mod = SimpleNamespace(
+        resolve_gdn_state_mode=lambda mode, *, batch_size=1, host_gb=None, env_var="": (
+            "int8_ef4"
+            if (batch_size >= 8 or (host_gb is not None and float(host_gb) <= 28.0 and batch_size >= 4))
+            else "fp32"
+        )
+    )
+    monkeypatch.setitem(sys.modules, "fast_shared.gdn_kernels", fake_gdn_mod)
+
     out = _load_script("test_outcomes_best_case_flags", "benchmark_outcomes.py")
 
     # 1. Default extra flags: no stale pinned BF16 KV / fp32_router=False / RRF / mtp=off
@@ -4063,8 +4076,10 @@ def test_benchmark_outcomes_best_case_flag_defaults_and_overrides_cpu() -> None:
     assert kw_up_ov["kv_mode"] == "q8"
     assert kw_up_ov["fp32_router"] is True
 
-    # 4. Cat-1 LegalBench uses NEON CompactRetrievalIndex + tmm_cc fusion by default
+    # 4. Cat-1 LegalBench defaults + P2 #9 batched fast-qwen4 non-speculative warmup & post-eval MTP refresh
     src = Path(out.__file__).read_text(encoding="utf-8")
     assert 'eff_fusion_mode = str(getattr(extra, "fusion_mode", "tmm_cc") or "tmm_cc")' in src
     assert 'use_neon_ret = not bool(getattr(extra, "pure_numpy_retrieval", False))' in src
+    assert 'speculative_override=(False if (pkg_name == "fast-qwen4" and batch_sz > 1) else None)' in src
+    assert 'model_settings["effective_mtp_loaded"] = getattr(getattr(eng, "model", None), "mtp", None) is not None' in src
 

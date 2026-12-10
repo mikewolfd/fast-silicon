@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from html import escape as _xml_escape
+import inspect
 import json
 import math
 import os
@@ -44,7 +45,7 @@ from fast_shared import (  # noqa: E402
     pack_pq4d_c16_fastscan_blocks,
     pq4d_c16_score_maxsim_fastscan,
 )
-from fast_shared.vpack_compressed import prepare_queries_cpu  # noqa: E402
+from fast_shared.vpack_compressed import maxsim_aggregate_cpu, prepare_queries_cpu  # noqa: E402
 
 SCHEMA_VERSION = 1
 VALID_CPU_BACKENDS: tuple[str, ...] = ("portable_cpp", "auto", "neon", "avx2", "avx512", "all")
@@ -568,8 +569,9 @@ def run_cpu_hybrid_benchmark(
             row.update(dict(extra))
         results.append(row)
 
-    # Filtered 50% selectivity exact NumPy baseline (contiguous 64-doc shards -> exact 50% selectivity)
+    # Filtered 50% selectivity exact NumPy baseline (contiguous 64-doc shards -> ~50% selectivity)
     allow_mask_50: np.ndarray | None = None
+    actual_selectivity_50: float = 0.0
     gt_filt_ids: np.ndarray | None = None
     np_filt_q1_p50 = np_filt_q1_p99 = np_filt_q1_qps = 0.0
     np_filt_qb_p50 = np_filt_qb_p99 = np_filt_qb_qps = 0.0
@@ -578,6 +580,7 @@ def run_cpu_hybrid_benchmark(
             allow_mask_50 = ((np.arange(n_docs) // 64) % 2) == 0
         else:
             allow_mask_50 = (np.arange(n_docs) % 2) == 0
+        actual_selectivity_50 = round(float(np.mean(allow_mask_50)), 4)
         gt_filt_ids, _ = _numpy_exact_filtered_topk(docs_vec, q_vec, allow_mask_50, eff_k)
         np_filt_q1_p50, np_filt_q1_p99, np_filt_q1_qps = _measure_latencies_ms_per_q(
             lambda: _numpy_exact_filtered_topk(docs_vec, q1_vec, allow_mask_50, eff_k),
@@ -629,7 +632,7 @@ def run_cpu_hybrid_benchmark(
             qps=np_filt_q1_qps,
             baseline_p50_ms=np_filt_q1_p50,
             index_mb=fp32_mb,
-            extra={"selectivity": 0.5, "filter_mode": "mask"},
+            extra={"selectivity": actual_selectivity_50, "filter_mode": "mask"},
         )
         _add_row(
             operation="numpy_fp32_filtered50",
@@ -642,7 +645,7 @@ def run_cpu_hybrid_benchmark(
             qps=np_filt_qb_qps,
             baseline_p50_ms=np_filt_qb_p50,
             index_mb=fp32_mb,
-            extra={"selectivity": 0.5, "filter_mode": "mask"},
+            extra={"selectivity": actual_selectivity_50, "filter_mode": "mask"},
         )
     _add_row(
         operation="numpy_bm25_exact",
@@ -820,7 +823,7 @@ def run_cpu_hybrid_benchmark(
                     index_mb=idx_mb,
                     extra={
                         "resolved_mode": dense_idx.mode,
-                        "selectivity": 0.5,
+                        "selectivity": actual_selectivity_50,
                         "filter_mode": "allow_bitset",
                         "leaked_disallowed": leaked_disallowed,
                     },
@@ -838,7 +841,7 @@ def run_cpu_hybrid_benchmark(
                     index_mb=idx_mb,
                     extra={
                         "resolved_mode": dense_idx.mode,
-                        "selectivity": 0.5,
+                        "selectivity": actual_selectivity_50,
                         "filter_mode": "allow_bitset",
                         "leaked_disallowed": leaked_disallowed,
                     },
@@ -1182,11 +1185,27 @@ def run_cpu_hybrid_benchmark(
         )
 
     # 5. .vpack v3 Lattice Codecs (e8_2b & l5_r4 dg_55_75 default) — Dense & MaxSim
+    vpack_v3_warnings: list[str] = []
     if include_vpack_v3:
         e8_fs_fn = getattr(ck, "e8_2b_topk_dense_fastscan", None)
         l5_fs_fn = getattr(ck, "l5_r4_topk_dense_fastscan", None)
+        e8_score_fn = getattr(ck, "e8_2b_score_dense_fastscan", None)
+        l5_score_fn = getattr(ck, "l5_r4_score_dense_fastscan", None)
+        e8_ms_fs_fn = getattr(ck, "e8_2b_score_maxsim_fastscan", None)
+        l5_ms_fs_fn = getattr(ck, "l5_r4_score_maxsim_fastscan", None)
+
+        def _fn_accepts_kw(fn: Any, kw_name: str) -> bool:
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                return False
+            return kw_name in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
 
         # 5A. Dense .vpack v3 (requires dim >= 128 and dim % 128 == 0)
+        # Note: `prepare_queries_cpu(...)` is timed INSIDE every lambda so QPS/speedups are 100%
+        # apples-to-apples with `CompactRetrievalIndex`, `IVFPQ4DIndex`, and `numpy_fp32_exact`.
         if dim >= 128 and (dim % 128 == 0):
             # e8_2b dense across full n_docs
             try:
@@ -1196,7 +1215,8 @@ def run_cpu_hybrid_benchmark(
                     include_rerank_fp16=False,
                     use_metal=False,
                 )
-            except Exception:
+            except Exception as exc:
+                vpack_v3_warnings.append(f"vpack_e8_2b_dense build failed: {type(exc).__name__}: {exc}")
                 vp_e8 = None
             if vp_e8 is not None:
                 e8_mb = round(
@@ -1204,68 +1224,83 @@ def run_cpu_hybrid_benchmark(
                     / (1024.0 * 1024.0),
                     2,
                 )
-                q1_e8_rot, _, _, q1_e8_const = prepare_queries_cpu(q1_vec, vp_e8.mu_f32, vp_e8._r1_f32, vp_e8._r2_f32)
-                qb_e8_rot, _, _, qb_e8_const = prepare_queries_cpu(q_vec, vp_e8.mu_f32, vp_e8._r1_f32, vp_e8._r2_f32)
-                for backend in backends:
-                    if callable(e8_fs_fn) and vp_e8.scale_bias_f16 is not None:
-                        e8_ids_all, _ = e8_fs_fn(
-                            qb_e8_rot,
-                            qb_e8_const,
-                            vp_e8.codes_u32,
-                            vp_e8.scale_bias_f16,
-                            k=eff_k,
-                            cpu_backend=backend,
-                            max_threads=max_threads,
-                        )
+                e8_sym = bool(getattr(vp_e8, "e8_symmetric", True))
+
+                def _e8_dense_fastscan_query(qv: np.ndarray, b: str) -> tuple[np.ndarray, np.ndarray]:
+                    q_rot, _, _, q_const = prepare_queries_cpu(qv, vp_e8.mu_f32, vp_e8._r1_f32, vp_e8._r2_f32)
+                    assert callable(e8_fs_fn) and vp_e8.scale_bias_f16 is not None
+                    return e8_fs_fn(
+                        q_rot,
+                        q_const,
+                        vp_e8.codes_u32,
+                        vp_e8.scale_bias_f16,
+                        k=eff_k,
+                        symmetric=e8_sym,
+                        cpu_backend=b,
+                        max_threads=max_threads,
+                    )
+
+                if callable(e8_fs_fn) and vp_e8.scale_bias_f16 is not None:
+                    for backend in backends:
+                        e8_ids_all, _ = _e8_dense_fastscan_query(q_vec, backend)
                         e8_q1_p50, e8_q1_p99, e8_q1_qps = _measure_latencies_ms_per_q(
-                            lambda b=backend: e8_fs_fn(
-                                q1_e8_rot,
-                                q1_e8_const,
-                                vp_e8.codes_u32,
-                                vp_e8.scale_bias_f16,
-                                k=eff_k,
-                                cpu_backend=b,
-                                max_threads=max_threads,
-                            ),
+                            lambda b=backend: _e8_dense_fastscan_query(q1_vec, b),
                             1,
                             warmup=1,
                             repeats=repeats,
                         )
                         e8_qb_p50, e8_qb_p99, e8_qb_qps = _measure_latencies_ms_per_q(
-                            lambda b=backend: e8_fs_fn(
-                                qb_e8_rot,
-                                qb_e8_const,
-                                vp_e8.codes_u32,
-                                vp_e8.scale_bias_f16,
-                                k=eff_k,
-                                cpu_backend=b,
-                                max_threads=max_threads,
-                            ),
+                            lambda b=backend: _e8_dense_fastscan_query(q_vec, b),
                             q_batch,
                             warmup=1,
                             repeats=repeats,
                         )
-                        used_e8_fs = True
-                    else:
-                        e8_ids_all, _ = vp_e8.search_dense(q_vec, k=eff_k, use_metal=False)
-                        e8_q1_p50, e8_q1_p99, e8_q1_qps = _measure_latencies_ms_per_q(
-                            lambda: vp_e8.search_dense(q1_vec, k=eff_k, use_metal=False),
-                            1,
-                            warmup=1,
-                            repeats=repeats,
+                        e8_r10 = _recall_at_k(e8_ids_all, gt_dense_ids, eff_k)
+                        _add_row(
+                            operation="vpack_e8_2b_dense",
+                            family="vpack_v3",
+                            backend=backend,
+                            batch_q=1,
+                            recall_at_10=e8_r10,
+                            p50_ms=e8_q1_p50,
+                            p99_ms=e8_q1_p99,
+                            qps=e8_q1_qps,
+                            baseline_p50_ms=np_q1_p50,
+                            index_mb=e8_mb,
+                            extra={"codec": "e8_2b", "n_docs_scored": n_docs, "fastscan": True},
                         )
-                        e8_qb_p50, e8_qb_p99, e8_qb_qps = _measure_latencies_ms_per_q(
-                            lambda: vp_e8.search_dense(q_vec, k=eff_k, use_metal=False),
-                            q_batch,
-                            warmup=1,
-                            repeats=repeats,
+                        _add_row(
+                            operation="vpack_e8_2b_dense",
+                            family="vpack_v3",
+                            backend=backend,
+                            batch_q=q_batch,
+                            recall_at_10=e8_r10,
+                            p50_ms=e8_qb_p50,
+                            p99_ms=e8_qb_p99,
+                            qps=e8_qb_qps,
+                            baseline_p50_ms=np_qb_p50,
+                            index_mb=e8_mb,
+                            extra={"codec": "e8_2b", "n_docs_scored": n_docs, "fastscan": True},
                         )
-                        used_e8_fs = False
+                else:
+                    e8_ids_all, _ = vp_e8.search_dense(q_vec, k=eff_k, use_metal=False)
+                    e8_q1_p50, e8_q1_p99, e8_q1_qps = _measure_latencies_ms_per_q(
+                        lambda: vp_e8.search_dense(q1_vec, k=eff_k, use_metal=False),
+                        1,
+                        warmup=1,
+                        repeats=repeats,
+                    )
+                    e8_qb_p50, e8_qb_p99, e8_qb_qps = _measure_latencies_ms_per_q(
+                        lambda: vp_e8.search_dense(q_vec, k=eff_k, use_metal=False),
+                        q_batch,
+                        warmup=1,
+                        repeats=repeats,
+                    )
                     e8_r10 = _recall_at_k(e8_ids_all, gt_dense_ids, eff_k)
                     _add_row(
                         operation="vpack_e8_2b_dense",
                         family="vpack_v3",
-                        backend=backend,
+                        backend="auto",
                         batch_q=1,
                         recall_at_10=e8_r10,
                         p50_ms=e8_q1_p50,
@@ -1273,12 +1308,12 @@ def run_cpu_hybrid_benchmark(
                         qps=e8_q1_qps,
                         baseline_p50_ms=np_q1_p50,
                         index_mb=e8_mb,
-                        extra={"codec": "e8_2b", "n_docs_scored": n_docs, "fastscan": used_e8_fs},
+                        extra={"codec": "e8_2b", "n_docs_scored": n_docs, "fastscan": False},
                     )
                     _add_row(
                         operation="vpack_e8_2b_dense",
                         family="vpack_v3",
-                        backend=backend,
+                        backend="auto",
                         batch_q=q_batch,
                         recall_at_10=e8_r10,
                         p50_ms=e8_qb_p50,
@@ -1286,7 +1321,7 @@ def run_cpu_hybrid_benchmark(
                         qps=e8_qb_qps,
                         baseline_p50_ms=np_qb_p50,
                         index_mb=e8_mb,
-                        extra={"codec": "e8_2b", "n_docs_scored": n_docs, "fastscan": used_e8_fs},
+                        extra={"codec": "e8_2b", "n_docs_scored": n_docs, "fastscan": False},
                     )
                 del vp_e8
 
@@ -1314,80 +1349,104 @@ def run_cpu_hybrid_benchmark(
                     include_rerank_fp16=False,
                     use_metal=False,
                 )
-            except Exception:
+            except Exception as exc:
+                vpack_v3_warnings.append(f"vpack_l5_r4_dense build failed: {type(exc).__name__}: {exc}")
                 vp_l5 = None
             if vp_l5 is not None:
                 l5_cm = str(getattr(vp_l5, "l5_compand_mode", "dg_55_75"))
+                l5_sym = bool(getattr(vp_l5, "l5_symmetric", True))
                 l5_mb = round(
                     (vp_l5.codes_u32.nbytes + (vp_l5.scale_bias_f16.nbytes if vp_l5.scale_bias_f16 is not None else 0))
                     / (1024.0 * 1024.0),
                     2,
                 )
-                q1_l5_rot, _, _, q1_l5_const = prepare_queries_cpu(q1_vec, vp_l5.mu_f32, vp_l5._r1_f32, vp_l5._r2_f32)
-                qb_l5_rot, _, _, qb_l5_const = prepare_queries_cpu(q_vec, vp_l5.mu_f32, vp_l5._r1_f32, vp_l5._r2_f32)
-                for backend in backends:
-                    if callable(l5_fs_fn) and vp_l5.scale_bias_f16 is not None:
-                        l5_ids_all, _ = l5_fs_fn(
-                            qb_l5_rot,
-                            qb_l5_const,
-                            vp_l5.codes_u32,
-                            vp_l5.scale_bias_f16,
-                            k=eff_l5_k,
-                            compand_mode=l5_cm,
-                            cpu_backend=backend,
-                            max_threads=max_threads,
-                        )
+
+                def _l5_dense_fastscan_query(qv: np.ndarray, b: str) -> tuple[np.ndarray, np.ndarray]:
+                    q_rot, _, _, q_const = prepare_queries_cpu(qv, vp_l5.mu_f32, vp_l5._r1_f32, vp_l5._r2_f32)
+                    assert callable(l5_fs_fn) and vp_l5.scale_bias_f16 is not None
+                    return l5_fs_fn(
+                        q_rot,
+                        q_const,
+                        vp_l5.codes_u32,
+                        vp_l5.scale_bias_f16,
+                        k=eff_l5_k,
+                        symmetric=l5_sym,
+                        compand_mode=l5_cm,
+                        cpu_backend=b,
+                        max_threads=max_threads,
+                    )
+
+                if callable(l5_fs_fn) and vp_l5.scale_bias_f16 is not None:
+                    for backend in backends:
+                        l5_ids_all, _ = _l5_dense_fastscan_query(q_vec, backend)
                         l5_q1_p50, l5_q1_p99, l5_q1_qps = _measure_latencies_ms_per_q(
-                            lambda b=backend: l5_fs_fn(
-                                q1_l5_rot,
-                                q1_l5_const,
-                                vp_l5.codes_u32,
-                                vp_l5.scale_bias_f16,
-                                k=eff_l5_k,
-                                compand_mode=l5_cm,
-                                cpu_backend=b,
-                                max_threads=max_threads,
-                            ),
+                            lambda b=backend: _l5_dense_fastscan_query(q1_vec, b),
                             1,
                             warmup=1,
                             repeats=repeats,
                         )
                         l5_qb_p50, l5_qb_p99, l5_qb_qps = _measure_latencies_ms_per_q(
-                            lambda b=backend: l5_fs_fn(
-                                qb_l5_rot,
-                                qb_l5_const,
-                                vp_l5.codes_u32,
-                                vp_l5.scale_bias_f16,
-                                k=eff_l5_k,
-                                compand_mode=l5_cm,
-                                cpu_backend=b,
-                                max_threads=max_threads,
-                            ),
+                            lambda b=backend: _l5_dense_fastscan_query(q_vec, b),
                             q_batch,
                             warmup=1,
                             repeats=repeats,
                         )
-                        used_l5_fs = True
-                    else:
-                        l5_ids_all, _ = vp_l5.search_dense(q_vec, k=eff_l5_k, use_metal=False)
-                        l5_q1_p50, l5_q1_p99, l5_q1_qps = _measure_latencies_ms_per_q(
-                            lambda: vp_l5.search_dense(q1_vec, k=eff_l5_k, use_metal=False),
-                            1,
-                            warmup=1,
-                            repeats=repeats,
+                        l5_r10 = _recall_at_k(l5_ids_all, gt_l5_ids, eff_l5_k)
+                        _add_row(
+                            operation="vpack_l5_r4_dense",
+                            family="vpack_v3",
+                            backend=backend,
+                            batch_q=1,
+                            recall_at_10=l5_r10,
+                            p50_ms=l5_q1_p50,
+                            p99_ms=l5_q1_p99,
+                            qps=l5_q1_qps,
+                            baseline_p50_ms=l5_base_q1_p50,
+                            index_mb=l5_mb,
+                            extra={
+                                "codec": "l5_r4",
+                                "l5_compand_mode": l5_cm,
+                                "n_docs_scored": l5_n,
+                                "fastscan": True,
+                            },
                         )
-                        l5_qb_p50, l5_qb_p99, l5_qb_qps = _measure_latencies_ms_per_q(
-                            lambda: vp_l5.search_dense(q_vec, k=eff_l5_k, use_metal=False),
-                            q_batch,
-                            warmup=1,
-                            repeats=repeats,
+                        _add_row(
+                            operation="vpack_l5_r4_dense",
+                            family="vpack_v3",
+                            backend=backend,
+                            batch_q=q_batch,
+                            recall_at_10=l5_r10,
+                            p50_ms=l5_qb_p50,
+                            p99_ms=l5_qb_p99,
+                            qps=l5_qb_qps,
+                            baseline_p50_ms=l5_base_qb_p50,
+                            index_mb=l5_mb,
+                            extra={
+                                "codec": "l5_r4",
+                                "l5_compand_mode": l5_cm,
+                                "n_docs_scored": l5_n,
+                                "fastscan": True,
+                            },
                         )
-                        used_l5_fs = False
+                else:
+                    l5_ids_all, _ = vp_l5.search_dense(q_vec, k=eff_l5_k, use_metal=False)
+                    l5_q1_p50, l5_q1_p99, l5_q1_qps = _measure_latencies_ms_per_q(
+                        lambda: vp_l5.search_dense(q1_vec, k=eff_l5_k, use_metal=False),
+                        1,
+                        warmup=1,
+                        repeats=repeats,
+                    )
+                    l5_qb_p50, l5_qb_p99, l5_qb_qps = _measure_latencies_ms_per_q(
+                        lambda: vp_l5.search_dense(q_vec, k=eff_l5_k, use_metal=False),
+                        q_batch,
+                        warmup=1,
+                        repeats=repeats,
+                    )
                     l5_r10 = _recall_at_k(l5_ids_all, gt_l5_ids, eff_l5_k)
                     _add_row(
                         operation="vpack_l5_r4_dense",
                         family="vpack_v3",
-                        backend=backend,
+                        backend="auto",
                         batch_q=1,
                         recall_at_10=l5_r10,
                         p50_ms=l5_q1_p50,
@@ -1399,13 +1458,13 @@ def run_cpu_hybrid_benchmark(
                             "codec": "l5_r4",
                             "l5_compand_mode": l5_cm,
                             "n_docs_scored": l5_n,
-                            "fastscan": used_l5_fs,
+                            "fastscan": False,
                         },
                     )
                     _add_row(
                         operation="vpack_l5_r4_dense",
                         family="vpack_v3",
-                        backend=backend,
+                        backend="auto",
                         batch_q=q_batch,
                         recall_at_10=l5_r10,
                         p50_ms=l5_qb_p50,
@@ -1417,13 +1476,16 @@ def run_cpu_hybrid_benchmark(
                             "codec": "l5_r4",
                             "l5_compand_mode": l5_cm,
                             "n_docs_scored": l5_n,
-                            "fastscan": used_l5_fs,
+                            "fastscan": False,
                         },
                     )
                 del vp_l5
 
         # 5B. MaxSim .vpack v3 (`e8_2b` & `l5_r4` dg_55_75) alongside `pq4d_c16`
-        # Passes `fastscan=True` so DC-MaxSim / FastScan MaxSim accelerates automatically when available!
+        # Dispatches per-backend C++17 SIMD FastScan kernels inside `for backend in backends:`
+        # (with `prepare_queries_cpu` timed inside the lambda), or falls back to a single
+        # honest `backend="auto"` row without duplicating timings across backend names.
+        doc_offsets_i32 = np.ascontiguousarray(doc_offsets, dtype=np.int32)
         try:
             vp_ms_e8 = CompressedVPackIndex.build(
                 tok_vecs,
@@ -1432,7 +1494,8 @@ def run_cpu_hybrid_benchmark(
                 include_rerank_fp16=False,
                 use_metal=False,
             )
-        except Exception:
+        except Exception as exc:
+            vpack_v3_warnings.append(f"maxsim_e8_2b build failed: {type(exc).__name__}: {exc}")
             vp_ms_e8 = None
         if vp_ms_e8 is not None:
             ms_e8_mb = round(
@@ -1440,16 +1503,75 @@ def run_cpu_hybrid_benchmark(
                 / (1024.0 * 1024.0),
                 2,
             )
-            ms_e8_scores = vp_ms_e8.score_maxsim(q_ms_toks, doc_offsets=doc_offsets, use_metal=False, fastscan=True)
-            ms_e8_topk = np.argsort(-np.asarray(ms_e8_scores, dtype=np.float32), kind="stable")[:eff_k].astype(np.int32)[None, :]
-            ms_e8_r10 = _recall_at_k(ms_e8_topk, gt_ms_topk, eff_k)
-            ms_e8_p50, ms_e8_p99, ms_e8_qps = _measure_latencies_ms_per_q(
-                lambda: vp_ms_e8.score_maxsim(q_ms_toks, doc_offsets=doc_offsets, use_metal=False, fastscan=True),
-                1,
-                warmup=1,
-                repeats=repeats,
-            )
-            for backend in backends:
+            ms_e8_sym = bool(getattr(vp_ms_e8, "e8_symmetric", True))
+            if callable(e8_ms_fs_fn) and vp_ms_e8.scale_bias_f16 is not None:
+                def _ms_e8_run(b: str) -> np.ndarray:
+                    q_rot, _, _, q_const = prepare_queries_cpu(
+                        q_ms_toks, vp_ms_e8.mu_f32, vp_ms_e8._r1_f32, vp_ms_e8._r2_f32
+                    )
+                    return e8_ms_fs_fn(
+                        q_rot,
+                        q_const,
+                        vp_ms_e8.codes_u32,
+                        doc_offsets_i32,
+                        vp_ms_e8.scale_bias_f16,
+                        symmetric=ms_e8_sym,
+                        cpu_backend=b,
+                        max_threads=max_threads,
+                    )
+
+                ms_e8_backends: Sequence[str] = backends
+                ms_e8_dispatch = "maxsim_fastscan"
+            elif _fn_accepts_kw(vp_ms_e8.score_maxsim, "cpu_backend"):
+                def _ms_e8_run(b: str) -> np.ndarray:
+                    return vp_ms_e8.score_maxsim(
+                        q_ms_toks,
+                        doc_offsets=doc_offsets,
+                        use_metal=False,
+                        fastscan=True,
+                        cpu_backend=b,
+                        max_threads=max_threads,
+                    )
+
+                ms_e8_backends = backends
+                ms_e8_dispatch = "vpack_score_maxsim"
+            elif callable(e8_score_fn) and vp_ms_e8.scale_bias_f16 is not None:
+                def _ms_e8_run(b: str) -> np.ndarray:
+                    q_rot, _, _, q_const = prepare_queries_cpu(
+                        q_ms_toks, vp_ms_e8.mu_f32, vp_ms_e8._r1_f32, vp_ms_e8._r2_f32
+                    )
+                    tok_sc = e8_score_fn(
+                        q_rot,
+                        q_const,
+                        vp_ms_e8.codes_u32,
+                        vp_ms_e8.scale_bias_f16,
+                        symmetric=ms_e8_sym,
+                        cpu_backend=b,
+                        max_threads=max_threads,
+                    )
+                    return maxsim_aggregate_cpu(tok_sc, doc_offsets_i32)
+
+                ms_e8_backends = backends
+                ms_e8_dispatch = "dense_fastscan_maxsim"
+            else:
+                def _ms_e8_run(_b: str) -> np.ndarray:
+                    return vp_ms_e8.score_maxsim(
+                        q_ms_toks, doc_offsets=doc_offsets, use_metal=False, fastscan=True
+                    )
+
+                ms_e8_backends = ("auto",)
+                ms_e8_dispatch = "vpack_score_maxsim_auto"
+
+            for backend in ms_e8_backends:
+                ms_e8_scores = _ms_e8_run(backend)
+                ms_e8_topk = np.argsort(-np.asarray(ms_e8_scores, dtype=np.float32), kind="stable")[:eff_k].astype(np.int32)[None, :]
+                ms_e8_r10 = _recall_at_k(ms_e8_topk, gt_ms_topk, eff_k)
+                ms_e8_p50, ms_e8_p99, ms_e8_qps = _measure_latencies_ms_per_q(
+                    lambda b=backend: _ms_e8_run(b),
+                    1,
+                    warmup=1,
+                    repeats=repeats,
+                )
                 _add_row(
                     operation="maxsim_e8_2b",
                     family="maxsim",
@@ -1463,6 +1585,7 @@ def run_cpu_hybrid_benchmark(
                     index_mb=ms_e8_mb,
                     extra={
                         "codec": "e8_2b",
+                        "maxsim_dispatch": ms_e8_dispatch,
                         "maxsim_docs": maxsim_docs,
                         "tokens_per_doc": maxsim_tokens_per_doc,
                     },
@@ -1476,6 +1599,7 @@ def run_cpu_hybrid_benchmark(
         )
         l5_tok_vecs = tok_vecs if l5_ms_n == maxsim_docs else tok_vecs[: l5_ms_n * maxsim_tokens_per_doc]
         l5_doc_offs = doc_offsets if l5_ms_n == maxsim_docs else (np.arange(l5_ms_n + 1, dtype=np.int64) * maxsim_tokens_per_doc)
+        l5_doc_offs_i32 = np.ascontiguousarray(l5_doc_offs, dtype=np.int32)
         if l5_ms_n == maxsim_docs:
             gt_ms_l5_topk = gt_ms_topk
             ms_l5_base_p50 = ms_np_p50
@@ -1497,25 +1621,87 @@ def run_cpu_hybrid_benchmark(
                 include_rerank_fp16=False,
                 use_metal=False,
             )
-        except Exception:
+        except Exception as exc:
+            vpack_v3_warnings.append(f"maxsim_l5_r4 build failed: {type(exc).__name__}: {exc}")
             vp_ms_l5 = None
         if vp_ms_l5 is not None:
             ms_l5_cm = str(getattr(vp_ms_l5, "l5_compand_mode", "dg_55_75"))
+            ms_l5_sym = bool(getattr(vp_ms_l5, "l5_symmetric", True))
             ms_l5_mb = round(
                 (vp_ms_l5.codes_u32.nbytes + (vp_ms_l5.scale_bias_f16.nbytes if vp_ms_l5.scale_bias_f16 is not None else 0))
                 / (1024.0 * 1024.0),
                 2,
             )
-            ms_l5_scores = vp_ms_l5.score_maxsim(q_ms_toks, doc_offsets=l5_doc_offs, use_metal=False, fastscan=True)
-            ms_l5_topk = np.argsort(-np.asarray(ms_l5_scores, dtype=np.float32), kind="stable")[: min(eff_k, l5_ms_n)].astype(np.int32)[None, :]
-            ms_l5_r10 = _recall_at_k(ms_l5_topk, gt_ms_l5_topk, min(eff_k, l5_ms_n))
-            ms_l5_p50, ms_l5_p99, ms_l5_qps = _measure_latencies_ms_per_q(
-                lambda: vp_ms_l5.score_maxsim(q_ms_toks, doc_offsets=l5_doc_offs, use_metal=False, fastscan=True),
-                1,
-                warmup=1,
-                repeats=repeats,
-            )
-            for backend in backends:
+            if callable(l5_ms_fs_fn) and vp_ms_l5.scale_bias_f16 is not None:
+                def _ms_l5_run(b: str) -> np.ndarray:
+                    q_rot, _, _, q_const = prepare_queries_cpu(
+                        q_ms_toks, vp_ms_l5.mu_f32, vp_ms_l5._r1_f32, vp_ms_l5._r2_f32
+                    )
+                    return l5_ms_fs_fn(
+                        q_rot,
+                        q_const,
+                        vp_ms_l5.codes_u32,
+                        l5_doc_offs_i32,
+                        vp_ms_l5.scale_bias_f16,
+                        symmetric=ms_l5_sym,
+                        compand_mode=ms_l5_cm,
+                        cpu_backend=b,
+                        max_threads=max_threads,
+                    )
+
+                ms_l5_backends: Sequence[str] = backends
+                ms_l5_dispatch = "maxsim_fastscan"
+            elif _fn_accepts_kw(vp_ms_l5.score_maxsim, "cpu_backend"):
+                def _ms_l5_run(b: str) -> np.ndarray:
+                    return vp_ms_l5.score_maxsim(
+                        q_ms_toks,
+                        doc_offsets=l5_doc_offs,
+                        use_metal=False,
+                        fastscan=True,
+                        cpu_backend=b,
+                        max_threads=max_threads,
+                    )
+
+                ms_l5_backends = backends
+                ms_l5_dispatch = "vpack_score_maxsim"
+            elif callable(l5_score_fn) and vp_ms_l5.scale_bias_f16 is not None:
+                def _ms_l5_run(b: str) -> np.ndarray:
+                    q_rot, _, _, q_const = prepare_queries_cpu(
+                        q_ms_toks, vp_ms_l5.mu_f32, vp_ms_l5._r1_f32, vp_ms_l5._r2_f32
+                    )
+                    tok_sc = l5_score_fn(
+                        q_rot,
+                        q_const,
+                        vp_ms_l5.codes_u32,
+                        vp_ms_l5.scale_bias_f16,
+                        symmetric=ms_l5_sym,
+                        compand_mode=ms_l5_cm,
+                        cpu_backend=b,
+                        max_threads=max_threads,
+                    )
+                    return maxsim_aggregate_cpu(tok_sc, l5_doc_offs_i32)
+
+                ms_l5_backends = backends
+                ms_l5_dispatch = "dense_fastscan_maxsim"
+            else:
+                def _ms_l5_run(_b: str) -> np.ndarray:
+                    return vp_ms_l5.score_maxsim(
+                        q_ms_toks, doc_offsets=l5_doc_offs, use_metal=False, fastscan=True
+                    )
+
+                ms_l5_backends = ("auto",)
+                ms_l5_dispatch = "vpack_score_maxsim_auto"
+
+            for backend in ms_l5_backends:
+                ms_l5_scores = _ms_l5_run(backend)
+                ms_l5_topk = np.argsort(-np.asarray(ms_l5_scores, dtype=np.float32), kind="stable")[: min(eff_k, l5_ms_n)].astype(np.int32)[None, :]
+                ms_l5_r10 = _recall_at_k(ms_l5_topk, gt_ms_l5_topk, min(eff_k, l5_ms_n))
+                ms_l5_p50, ms_l5_p99, ms_l5_qps = _measure_latencies_ms_per_q(
+                    lambda b=backend: _ms_l5_run(b),
+                    1,
+                    warmup=1,
+                    repeats=repeats,
+                )
                 _add_row(
                     operation="maxsim_l5_r4",
                     family="maxsim",
@@ -1530,6 +1716,7 @@ def run_cpu_hybrid_benchmark(
                     extra={
                         "codec": "l5_r4",
                         "l5_compand_mode": ms_l5_cm,
+                        "maxsim_dispatch": ms_l5_dispatch,
                         "maxsim_docs": l5_ms_n,
                         "tokens_per_doc": maxsim_tokens_per_doc,
                     },
@@ -1587,6 +1774,7 @@ def run_cpu_hybrid_benchmark(
         },
         "gpu_ram_gb": 0.0,
         "mlx_imported": False,
+        "vpack_v3_warnings": vpack_v3_warnings,
         "results": results,
         "summary": {
             "n_measurements": len(results),

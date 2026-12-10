@@ -3370,6 +3370,7 @@ def _run_llm_worker(
         enable_thinking: bool = False,
         thinking_budget: int | None = None,
         category: int | None = None,
+        speculative_override: bool | None = None,
     ) -> tuple[list[str], list[str], list[list[int]], dict[str, Any]]:
         if not prompts:
             return [], [], [], {"completion_tokens": 0, "mask_fallbacks": 0}
@@ -3486,13 +3487,19 @@ def _run_llm_worker(
                 kwargs["rolling"] = {"auto": "auto", "on": True, "off": False}[extra.qwen_rolling]
         elif pkg_name == "fast-qwen4":
             kwargs["enable_thinking"] = False
-            kwargs["speculative"] = None if extra.mtp == "auto" else (extra.mtp == "on")
+            kwargs["speculative"] = (
+                bool(speculative_override)
+                if speculative_override is not None
+                else (None if extra.mtp == "auto" else (extra.mtp == "on"))
+            )
             if category in (4, 7) and per_doc_schemas is not None:
                 # Pass whitespace_flexible=True explicitly in Cat-4/7 per QW4-2d spec.
                 kwargs["whitespace_flexible"] = True
 
         res = eng.generate_batch(prompts, **kwargs)
         _mx_sync()
+        if pkg_name == "fast-qwen4" and model_settings:
+            model_settings["effective_mtp_loaded"] = getattr(getattr(eng, "model", None), "mtp", None) is not None
         texts = [it.text for it in res.items]
         reasons = [it.finish_reason for it in res.items]
         tok_ids = [list(it.token_ids) for it in res.items]
@@ -3504,9 +3511,15 @@ def _run_llm_worker(
     pending_records: list[dict[str, Any]] = []
     try:
         guard.arm()
-        # Untimed warmup
+        # Untimed warmup (keep B=1 warmup non-speculative during batched fast-qwen4 runs so
+        # lazy MTP weights are not unnecessarily loaded when `batch_sz > 1`)
         t_warm0 = time.perf_counter()
-        _ = _generate_batch(["Reply OK."], max_tokens=8, reasoning_effort="skip")
+        _ = _generate_batch(
+            ["Reply OK."],
+            max_tokens=8,
+            reasoning_effort="skip",
+            speculative_override=(False if (pkg_name == "fast-qwen4" and batch_sz > 1) else None),
+        )
         _mx_sync()
         if pkg_name == "fast-qwen4":
             qwen4_warmup_sec = round(time.perf_counter() - t_warm0, 4)
