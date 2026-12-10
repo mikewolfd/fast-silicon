@@ -1547,41 +1547,49 @@ inline uint4 load_u4_e8(const constant uint* p) {
     return uint4(p[0], p[1], p[2], p[3]);
 }
 
-inline float dot_e8_16b_noshift_e8(
+inline float dot_e8_16b_direct_e8(
     uint code,
-    float4 px0, float4 px1, float x7,
+    float4 xv0, float4 xv1,
     float xsum,
     float shift0, float shift1
 ) {
-    // px0 = (x0, x1 * 2^-2, x2 * 2^-4, x3 * 2^-6)
-    // px1 = (x4 * 2^-8, x5 * 2^-10, x6 * 2^-12, x7 * 2.0)
-    // All scaling factors are exact FP32 powers of two (0.0 ULP mantissa scaling).
+    // Shift-extract without prescaling xv0/xv1 so full normal FP32/BF16 range down to FLT_MIN
+    // avoids Metal FTZ underflow and matches dot_e8_h4_exact_grp bit-for-bit (0-ULP).
     uint p7 = popcount(code & 0x1555u) & 1u;
     float sh = (code & 0x8000u) ? shift1 : shift0;
-    float a = fma(float(code & 0x0003u), px0.x, float(code & 0x000Cu) * px0.y);
-    float b = fma(float(code & 0x0030u), px0.z, float(code & 0x00C0u) * px0.w);
-    float c = fma(float(code & 0x0300u), px1.x, float(code & 0x0C00u) * px1.y);
-    float d7 = ((code & 0x4000u) ? px1.w : 0.0f) + (p7 ? x7 : 0.0f);
-    float d = fma(float(code & 0x3000u), px1.z, d7);
+    float a = fma(float(code & 3u), xv0.x, float((code >> 2) & 3u) * xv0.y);
+    float b = fma(float((code >> 4) & 3u), xv0.z, float((code >> 6) & 3u) * xv0.w);
+    float c = fma(float((code >> 8) & 3u), xv1.x, float((code >> 10) & 3u) * xv1.y);
+    float d = fma(float((code >> 12) & 3u), xv1.z, float(((code & 0x4000u) ? 2u : 0u) + p7) * xv1.w);
     return fma(sh, xsum, (a + b) + (c + d));
 }
 
-inline float dot_e8_16b_wc1_c_e8(
+inline half wc1_c_lvl_e8(uint bits2) {
+    // Exact binary16 (k * 2^-2): {0.0, 1.0, 1.75, 2.75} matches E8_2B_WC1_C_CB1 = 1.75 (0-ULP).
+    return half((bits2 & 2u) ? ((bits2 & 1u) ? 2.75h : 1.75h) : ((bits2 & 1u) ? 1.0h : 0.0h));
+}
+
+inline float dot_e8_16b_wc1_c_h4_e8(
     uint code,
     float4 xv0, float4 xv1, float xsum,
-    float shift0, float shift1, float c_b1
+    float shift0, float shift1
 ) {
     uint p7 = popcount(code & 0x1555u) & 1u;
-    float sh = (code & 0x8000u) ? shift1 : shift0;
-    float b0 = ((code & 0x0001u) ? xv0.x : 0.0f) + ((code & 0x0004u) ? xv0.y : 0.0f)
-             + ((code & 0x0010u) ? xv0.z : 0.0f) + ((code & 0x0040u) ? xv0.w : 0.0f)
-             + ((code & 0x0100u) ? xv1.x : 0.0f) + ((code & 0x0400u) ? xv1.y : 0.0f)
-             + ((code & 0x1000u) ? xv1.z : 0.0f) + (p7 ? xv1.w : 0.0f);
-    float b1 = ((code & 0x0002u) ? xv0.x : 0.0f) + ((code & 0x0008u) ? xv0.y : 0.0f)
-             + ((code & 0x0020u) ? xv0.z : 0.0f) + ((code & 0x0080u) ? xv0.w : 0.0f)
-             + ((code & 0x0200u) ? xv1.x : 0.0f) + ((code & 0x0800u) ? xv1.y : 0.0f)
-             + ((code & 0x2000u) ? xv1.z : 0.0f) + ((code & 0x4000u) ? xv1.w : 0.0f);
-    return fma(c_b1, b1, fma(sh, xsum, b0));
+    half sh = half((code & 0x8000u) ? shift1 : shift0);
+    half4 w0 = half4(
+        wc1_c_lvl_e8(code & 3u), wc1_c_lvl_e8((code >> 2) & 3u),
+        wc1_c_lvl_e8((code >> 4) & 3u), wc1_c_lvl_e8((code >> 6) & 3u)
+    );
+    half4 w1 = half4(
+        wc1_c_lvl_e8((code >> 8) & 3u), wc1_c_lvl_e8((code >> 10) & 3u),
+        wc1_c_lvl_e8((code >> 12) & 3u),
+        half((code & 0x4000u) ? (p7 ? 2.75h : 1.75h) : (p7 ? 1.0h : 0.0h))
+    );
+    float a = fma(float(w0.x), xv0.x, float(w0.y) * xv0.y);
+    float b = fma(float(w0.z), xv0.z, float(w0.w) * xv0.w);
+    float c = fma(float(w1.x), xv1.x, float(w1.y) * xv1.y);
+    float d = fma(float(w1.z), xv1.z, float(w1.w) * xv1.w);
+    return fma(float(sh), xsum, (a + b) + (c + d));
 }
 
 inline float dot_e8_24b_noshift(
@@ -1646,7 +1654,6 @@ def _get_e8_decode_kernel(
 
     if bits == 2 and compand_mode == "wc1_c":
         k_loop = f"""
-    constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;
     uint k_words = K >> 4;
     auto w_exp = codes + (size_t)exp * ((size_t)N * k_words);
     auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
@@ -1673,20 +1680,20 @@ def _get_e8_decode_kernel(
                 float4 xv0 = load_x4_e8(xv);
                 float4 xv1 = load_x4_e8(xv + 4u);
                 float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                g_acc0 += dot_e8_16b_wc1_c_e8(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g_acc1 += dot_e8_16b_wc1_c_e8(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g_acc2 += dot_e8_16b_wc1_c_e8(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g_acc3 += dot_e8_16b_wc1_c_e8(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g_acc0 += dot_e8_16b_wc1_c_h4_e8(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc1 += dot_e8_16b_wc1_c_h4_e8(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc2 += dot_e8_16b_wc1_c_h4_e8(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc3 += dot_e8_16b_wc1_c_h4_e8(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
             }}
             {{
                 auto xv = x_grp + (widx << 4) + 8u;
                 float4 xv0 = load_x4_e8(xv);
                 float4 xv1 = load_x4_e8(xv + 4u);
                 float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                g_acc0 += dot_e8_16b_wc1_c_e8(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g_acc1 += dot_e8_16b_wc1_c_e8(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g_acc2 += dot_e8_16b_wc1_c_e8(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g_acc3 += dot_e8_16b_wc1_c_e8(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                g_acc0 += dot_e8_16b_wc1_c_h4_e8(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc1 += dot_e8_16b_wc1_c_h4_e8(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc2 += dot_e8_16b_wc1_c_h4_e8(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc3 += dot_e8_16b_wc1_c_h4_e8(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
             }}
         }}
         acc0 = fma(g_acc0, float(sc_exp[(size_t)row0   * num_groups + g]), acc0);
@@ -1697,8 +1704,6 @@ def _get_e8_decode_kernel(
 """
     elif bits == 2:
         k_loop = f"""
-    const float4 S0 = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
-    const float4 S1 = float4(0.00390625f, 0.0009765625f, 0.000244140625f, 2.0f);
     uint k_words = K >> 4;
     auto w_exp = codes + (size_t)exp * ((size_t)N * k_words);
     auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
@@ -1725,22 +1730,20 @@ def _get_e8_decode_kernel(
                 float4 xv0 = load_x4_e8(xv);
                 float4 xv1 = load_x4_e8(xv + 4u);
                 float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                float4 px0 = xv0 * S0, px1 = xv1 * S1;
-                g_acc0 += dot_e8_16b_noshift_e8(p0 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                g_acc1 += dot_e8_16b_noshift_e8(p1 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                g_acc2 += dot_e8_16b_noshift_e8(p2 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                g_acc3 += dot_e8_16b_noshift_e8(p3 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                g_acc0 += dot_e8_16b_direct_e8(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc1 += dot_e8_16b_direct_e8(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc2 += dot_e8_16b_direct_e8(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc3 += dot_e8_16b_direct_e8(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
             }}
             {{
                 auto xv = x_grp + (widx << 4) + 8u;
                 float4 xv0 = load_x4_e8(xv);
                 float4 xv1 = load_x4_e8(xv + 4u);
                 float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                float4 px0 = xv0 * S0, px1 = xv1 * S1;
-                g_acc0 += dot_e8_16b_noshift_e8(p0 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                g_acc1 += dot_e8_16b_noshift_e8(p1 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                g_acc2 += dot_e8_16b_noshift_e8(p2 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                g_acc3 += dot_e8_16b_noshift_e8(p3 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
+                g_acc0 += dot_e8_16b_direct_e8(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc1 += dot_e8_16b_direct_e8(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc2 += dot_e8_16b_direct_e8(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                g_acc3 += dot_e8_16b_direct_e8(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
             }}
         }}
         acc0 = fma(g_acc0, float(sc_exp[(size_t)row0   * num_groups + g]), acc0);
@@ -2069,54 +2072,85 @@ inline float dot_e8_16b_noshift(
     float xsum,
     float shift0, float shift1
 ) {
-    // px0 = (x0, x1 * 2^-2, x2 * 2^-4, x3 * 2^-6)
-    // px1 = (x4 * 2^-8, x5 * 2^-10, x6 * 2^-12, x7 * 2.0)
-    // All factors are exact powers of two in FP32 (0.0 ULP mantissa scaling).
+    // Pre-scaled shift-free 2-bit dot for ALU-bound CL1152 decode (matches baseline;
+    // valid for normal |x| >= 2^-114 (~4.815e-35) under Metal FTZ because px1.z uses 2^-12).
     uint p7 = popcount(code & 0x1555u) & 1u;
     float sh = (code & 0x8000u) ? shift1 : shift0;
     float a = fma(float(code & 0x0003u), px0.x, float(code & 0x000Cu) * px0.y);
     float b = fma(float(code & 0x0030u), px0.z, float(code & 0x00C0u) * px0.w);
     float c = fma(float(code & 0x0300u), px1.x, float(code & 0x0C00u) * px1.y);
-    float d7 = ((code & 0x4000u) ? px1.w : 0.0f) + (p7 ? x7 : 0.0f);
+    float d7 = fma(float((code >> 14) & 1u), px1.w, p7 ? x7 : 0.0f);
     float d = fma(float(code & 0x3000u), px1.z, d7);
     return fma(sh, xsum, (a + b) + (c + d));
 }
 
-inline void accum_e8_16b_bitplane_cl1152(
-    uint code,
-    float4 xv0, float4 xv1, float xs,
-    thread float& gb0, thread float& gb1, thread float& gc1
-) {
-    uint p7 = popcount(code & 0x1555u) & 1u;
-    float b0 = ((code & 0x0001u) ? xv0.x : 0.0f) + ((code & 0x0004u) ? xv0.y : 0.0f)
-             + ((code & 0x0010u) ? xv0.z : 0.0f) + ((code & 0x0040u) ? xv0.w : 0.0f)
-             + ((code & 0x0100u) ? xv1.x : 0.0f) + ((code & 0x0400u) ? xv1.y : 0.0f)
-             + ((code & 0x1000u) ? xv1.z : 0.0f) + (p7 ? xv1.w : 0.0f);
-    float b1 = ((code & 0x0002u) ? xv0.x : 0.0f) + ((code & 0x0008u) ? xv0.y : 0.0f)
-             + ((code & 0x0020u) ? xv0.z : 0.0f) + ((code & 0x0080u) ? xv0.w : 0.0f)
-             + ((code & 0x0200u) ? xv1.x : 0.0f) + ((code & 0x0800u) ? xv1.y : 0.0f)
-             + ((code & 0x2000u) ? xv1.z : 0.0f) + ((code & 0x4000u) ? xv1.w : 0.0f);
-    gb0 += b0;
-    gb1 += b1;
-    if (code & 0x8000u) gc1 += xs;
+inline half wc1_c_lvl_cl1152(uint bits2) {
+    // Exact binary16 (k * 2^-2): {0.0, 1.0, 1.75, 2.75} matches E8_2B_WC1_C_CB1 = 1.75 (0-ULP).
+    return half((bits2 & 2u) ? ((bits2 & 1u) ? 2.75h : 1.75h) : ((bits2 & 1u) ? 1.0h : 0.0h));
 }
 
-inline float dot_e8_16b_wc1_c_cl1152(
-    uint code,
-    float4 xv0, float4 xv1, float xsum,
-    float shift0, float shift1, float c_b1
+inline void decode_e8_16b_h4_cl1152(
+    uint code, float shift0, float shift1,
+    thread half4& w0, thread half4& w1, thread half& sh
 ) {
     uint p7 = popcount(code & 0x1555u) & 1u;
-    float sh = (code & 0x8000u) ? shift1 : shift0;
-    float b0 = ((code & 0x0001u) ? xv0.x : 0.0f) + ((code & 0x0004u) ? xv0.y : 0.0f)
-             + ((code & 0x0010u) ? xv0.z : 0.0f) + ((code & 0x0040u) ? xv0.w : 0.0f)
-             + ((code & 0x0100u) ? xv1.x : 0.0f) + ((code & 0x0400u) ? xv1.y : 0.0f)
-             + ((code & 0x1000u) ? xv1.z : 0.0f) + (p7 ? xv1.w : 0.0f);
-    float b1 = ((code & 0x0002u) ? xv0.x : 0.0f) + ((code & 0x0008u) ? xv0.y : 0.0f)
-             + ((code & 0x0020u) ? xv0.z : 0.0f) + ((code & 0x0080u) ? xv0.w : 0.0f)
-             + ((code & 0x0200u) ? xv1.x : 0.0f) + ((code & 0x0800u) ? xv1.y : 0.0f)
-             + ((code & 0x2000u) ? xv1.z : 0.0f) + ((code & 0x4000u) ? xv1.w : 0.0f);
-    return fma(c_b1, b1, fma(sh, xsum, b0));
+    sh = half((code & 0x8000u) ? shift1 : shift0);
+    w0 = half4(
+        half(code & 0x3u), half((code >> 2) & 0x3u),
+        half((code >> 4) & 0x3u), half((code >> 6) & 0x3u)
+    );
+    w1 = half4(
+        half((code >> 8) & 0x3u), half((code >> 10) & 0x3u),
+        half((code >> 12) & 0x3u), half(((code & 0x4000u) ? 2u : 0u) + p7)
+    );
+}
+
+inline void decode_e8_16b_wc1_c_h4_cl1152(
+    uint code, float shift0, float shift1,
+    thread half4& w0, thread half4& w1, thread half& sh
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    sh = half((code & 0x8000u) ? shift1 : shift0);
+    w0 = half4(
+        wc1_c_lvl_cl1152(code & 3u), wc1_c_lvl_cl1152((code >> 2) & 3u),
+        wc1_c_lvl_cl1152((code >> 4) & 3u), wc1_c_lvl_cl1152((code >> 6) & 3u)
+    );
+    w1 = half4(
+        wc1_c_lvl_cl1152((code >> 8) & 3u), wc1_c_lvl_cl1152((code >> 10) & 3u),
+        wc1_c_lvl_cl1152((code >> 12) & 3u),
+        half((code & 0x4000u) ? (p7 ? 2.75h : 1.75h) : (p7 ? 1.0h : 0.0h))
+    );
+}
+
+inline float dot_e8_h4_exact_cl1152(
+    half4 w0, half4 w1, half sh,
+    float4 xv0, float4 xv1, float xs
+) {
+    float a = fma(float(w0.x), xv0.x, float(w0.y) * xv0.y);
+    float b = fma(float(w0.z), xv0.z, float(w0.w) * xv0.w);
+    float c = fma(float(w1.x), xv1.x, float(w1.y) * xv1.y);
+    float d = fma(float(w1.z), xv1.z, float(w1.w) * xv1.w);
+    return fma(float(sh), xs, (a + b) + (c + d));
+}
+
+inline float dot_e8_16b_h4_cl1152(
+    uint code,
+    float4 xv0, float4 xv1, float xsum,
+    float shift0, float shift1
+) {
+    half4 w0, w1; half sh;
+    decode_e8_16b_h4_cl1152(code, shift0, shift1, w0, w1, sh);
+    return dot_e8_h4_exact_cl1152(w0, w1, sh, xv0, xv1, xsum);
+}
+
+inline float dot_e8_16b_wc1_c_h4_cl1152(
+    uint code,
+    float4 xv0, float4 xv1, float xsum,
+    float shift0, float shift1
+) {
+    half4 w0, w1; half sh;
+    decode_e8_16b_wc1_c_h4_cl1152(code, shift0, shift1, w0, w1, sh);
+    return dot_e8_h4_exact_cl1152(w0, w1, sh, xv0, xv1, xsum);
 }
 """
 
@@ -2160,32 +2194,35 @@ def _get_e8_2b_cl1152_kernel(
         reduce_block = "\n".join(steps)
 
     if compand_mode == "wc1_c":
-        scale_consts = f"    constexpr float C_B1 = {E8_2B_WC1_C_CB1:.8f}f;\n"
+        scale_consts = ""
         inner_body = """
         float ga0 = 0.0f, ga1 = 0.0f, ga2 = 0.0f, ga3 = 0.0f;
         auto x_grp = x_ptr + (size_t)g * 64u;
-        #pragma unroll
+        #pragma clang loop unroll(disable)
         for (uint widx = 0u; widx < 4u; ++widx) {
-            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
+            uint p0 = (widx == 0u) ? cw0.x : ((widx == 1u) ? cw0.y : ((widx == 2u) ? cw0.z : cw0.w));
+            uint p1 = (widx == 0u) ? cw1.x : ((widx == 1u) ? cw1.y : ((widx == 2u) ? cw1.z : cw1.w));
+            uint p2 = (widx == 0u) ? cw2.x : ((widx == 1u) ? cw2.y : ((widx == 2u) ? cw2.z : cw2.w));
+            uint p3 = (widx == 0u) ? cw3.x : ((widx == 1u) ? cw3.y : ((widx == 2u) ? cw3.z : cw3.w));
             {
                 auto xv = x_grp + (widx << 4);
                 float4 xv0 = load_x4_cl1152(xv);
                 float4 xv1 = load_x4_cl1152(xv + 4u);
                 float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                ga0 += dot_e8_16b_wc1_c_cl1152(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga1 += dot_e8_16b_wc1_c_cl1152(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga2 += dot_e8_16b_wc1_c_cl1152(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga3 += dot_e8_16b_wc1_c_cl1152(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                ga0 += dot_e8_16b_wc1_c_h4_cl1152(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga1 += dot_e8_16b_wc1_c_h4_cl1152(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga2 += dot_e8_16b_wc1_c_h4_cl1152(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga3 += dot_e8_16b_wc1_c_h4_cl1152(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
             }
             {
                 auto xv = x_grp + (widx << 4) + 8u;
                 float4 xv0 = load_x4_cl1152(xv);
                 float4 xv1 = load_x4_cl1152(xv + 4u);
                 float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                ga0 += dot_e8_16b_wc1_c_cl1152(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga1 += dot_e8_16b_wc1_c_cl1152(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga2 += dot_e8_16b_wc1_c_cl1152(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga3 += dot_e8_16b_wc1_c_cl1152(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
+                ga0 += dot_e8_16b_wc1_c_h4_cl1152(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga1 += dot_e8_16b_wc1_c_h4_cl1152(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga2 += dot_e8_16b_wc1_c_h4_cl1152(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga3 += dot_e8_16b_wc1_c_h4_cl1152(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
             }
         }
         acc0 = fma(ga0, sc0, acc0);
@@ -3459,7 +3496,6 @@ def _build_e8_naxtile_source(
     tpr = threads // bn
 
     op_t = "half" if dtype == mx.float16 else "bfloat"
-    in_t = _mpp_type_name(dtype)
     out_t = _mpp_type_name(dtype)
     rel_str = "true" if relaxed else "false"
     shift0 = E8_2B_WC1_C_SHIFT0 if compand_mode == "wc1_c" else _shift_base(bits, symmetric)
@@ -4214,7 +4250,7 @@ for (uint idx = tid; idx < t_len * BN; idx += 128u) {{
 
 
 # ---------------------------------------------------------------------------
-# 6C. Pure-Register Sparse Grouped Kernel (`B_tile <= 4`, `RN = 4`, zero SRAM)
+# 6C. Pure-Register Sparse Grouped Kernel (`B_tile <= 4`, `RN = 4` / `2`, zero SRAM)
 # ---------------------------------------------------------------------------
 
 _SPARSE_HEADER = r"""
@@ -4261,38 +4297,25 @@ inline uint4 load_u4_grp(const constant uint* p) {
     return uint4(p[0], p[1], p[2], p[3]);
 }
 
-inline float dot_e8_16b_noshift_grp(
+inline float dot_e8_16b_direct_grp(
     uint code,
-    float4 px0, float4 px1, float x7,
+    float4 xv0, float4 xv1,
     float xsum,
     float shift0, float shift1
 ) {
+    // Shift-extract without 2^-12 prescaling so full normal FP32/BF16 range avoids FTZ underflow.
     uint p7 = popcount(code & 0x1555u) & 1u;
     float sh = (code & 0x8000u) ? shift1 : shift0;
-    float a = fma(float(code & 0x0003u), px0.x, float(code & 0x000Cu) * px0.y);
-    float b = fma(float(code & 0x0030u), px0.z, float(code & 0x00C0u) * px0.w);
-    float c = fma(float(code & 0x0300u), px1.x, float(code & 0x0C00u) * px1.y);
-    float d7 = ((code & 0x4000u) ? px1.w : 0.0f) + (p7 ? x7 : 0.0f);
-    float d = fma(float(code & 0x3000u), px1.z, d7);
+    float a = fma(float(code & 3u), xv0.x, float((code >> 2) & 3u) * xv0.y);
+    float b = fma(float((code >> 4) & 3u), xv0.z, float((code >> 6) & 3u) * xv0.w);
+    float c = fma(float((code >> 8) & 3u), xv1.x, float((code >> 10) & 3u) * xv1.y);
+    float d = fma(float((code >> 12) & 3u), xv1.z, float(((code & 0x4000u) ? 2u : 0u) + p7) * xv1.w);
     return fma(sh, xsum, (a + b) + (c + d));
 }
 
-inline float dot_e8_16b_wc1_c_grp(
-    uint code,
-    float4 xv0, float4 xv1, float xsum,
-    float shift0, float shift1, float c_b1
-) {
-    uint p7 = popcount(code & 0x1555u) & 1u;
-    float sh = (code & 0x8000u) ? shift1 : shift0;
-    float b0 = ((code & 0x0001u) ? xv0.x : 0.0f) + ((code & 0x0004u) ? xv0.y : 0.0f)
-             + ((code & 0x0010u) ? xv0.z : 0.0f) + ((code & 0x0040u) ? xv0.w : 0.0f)
-             + ((code & 0x0100u) ? xv1.x : 0.0f) + ((code & 0x0400u) ? xv1.y : 0.0f)
-             + ((code & 0x1000u) ? xv1.z : 0.0f) + (p7 ? xv1.w : 0.0f);
-    float b1 = ((code & 0x0002u) ? xv0.x : 0.0f) + ((code & 0x0008u) ? xv0.y : 0.0f)
-             + ((code & 0x0020u) ? xv0.z : 0.0f) + ((code & 0x0080u) ? xv0.w : 0.0f)
-             + ((code & 0x0200u) ? xv1.x : 0.0f) + ((code & 0x0800u) ? xv1.y : 0.0f)
-             + ((code & 0x2000u) ? xv1.z : 0.0f) + ((code & 0x4000u) ? xv1.w : 0.0f);
-    return fma(c_b1, b1, fma(sh, xsum, b0));
+inline half wc1_c_lvl_grp(uint bits2) {
+    // Exact binary16 (k * 2^-2): {0.0, 1.0, 1.75, 2.75} matches E8_2B_WC1_C_CB1 = 1.75 (0-ULP).
+    return half((bits2 & 2u) ? ((bits2 & 1u) ? 2.75h : 1.75h) : ((bits2 & 1u) ? 1.0h : 0.0h));
 }
 
 inline float dot_e8_24b_noshift_grp(
@@ -4331,6 +4354,26 @@ inline void decode_e8_16b_h4_grp(
     );
 }
 
+inline void decode_e8_16b_wc1_c_h4_grp(
+    uint code, float shift0, float shift1,
+    thread half4& w0, thread half4& w1, thread half& sh
+) {
+    uint p7 = popcount(code & 0x1555u) & 1u;
+    sh = half((code & 0x8000u) ? shift1 : shift0);
+    w0 = half4(
+        wc1_c_lvl_grp(code & 3u),
+        wc1_c_lvl_grp((code >> 2) & 3u),
+        wc1_c_lvl_grp((code >> 4) & 3u),
+        wc1_c_lvl_grp((code >> 6) & 3u)
+    );
+    w1 = half4(
+        wc1_c_lvl_grp((code >> 8) & 3u),
+        wc1_c_lvl_grp((code >> 10) & 3u),
+        wc1_c_lvl_grp((code >> 12) & 3u),
+        half((code & 0x4000u) ? (p7 ? 2.75h : 1.75h) : (p7 ? 1.0h : 0.0h))
+    );
+}
+
 inline void decode_e8_24b_h4_grp(
     uint code, float shift0, float shift1,
     thread half4& w0, thread half4& w1, thread half& sh
@@ -4361,33 +4404,35 @@ inline float dot_e8_h4_exact_grp(
     float d = fma(float(w1.z), xv1.z, float(w1.w) * xv1.w);
     return fma(float(sh), xs, (a + b) + (c + d));
 }
+
+inline float dot_e8_16b_wc1_c_h4_grp(
+    uint code,
+    float4 xv0, float4 xv1, float xsum,
+    float shift0, float shift1
+) {
+    half4 w0, w1; half sh;
+    decode_e8_16b_wc1_c_h4_grp(code, shift0, shift1, w0, w1, sh);
+    return dot_e8_h4_exact_grp(w0, w1, sh, xv0, xv1, xsum);
+}
 """
 
 _SPARSE_KERNEL_CACHE: dict[tuple[int, int, int, bool, bool, bool, str], Any] = {}
 
 
 def _sparse_grouped_rn(
-    b_tile: int, *, cl1152: bool, compand_mode: str = "none"
+    b_tile: int, *, cl1152: bool = False, compand_mode: str = "none"
 ) -> int:
     """Output rows per subgroup for sparse grouped E8 dispatch.
 
-    CL1152 tiles interleave 4 rows per 288-uint block so ``rn=4`` is fixed.
-    Non-CL1152 ``compand_mode='none'`` ``b_tile >= 2`` uses ``rn=2`` so both
-    decoded ``half4`` weight rows and all ``2 * b_tile`` accumulators stay
-    resident in AGX registers (0 B spill, 0 B TG-SRAM, B_tile-x fewer weight
-    decodes than decoding per token).
+    - ``b_tile <= 1`` uses ``rn=4`` (full 4-row single-token decode throughput).
+    - ``b_tile >= 2`` uses ``rn=2`` across all 5 codecs (standard 2b/3b and CL1152
+      ``none``/``wc1_c``, where each subgroup processes one 2-row half of a 4-row
+      CL1152 tile) so both decoded binary16 ``half4`` weight rows and all
+      ``2 * b_tile`` accumulators stay resident in AGX registers (0 B spill,
+      0 B TG-SRAM, and ``b_tile``-x fewer weight decodes than per-token decoding).
     """
-    if cl1152 or b_tile <= 1:
-        return 4
-    if compand_mode == "none":
-        return 2
-    return 2 if b_tile > 2 else 4
-
-
-def _sel_u4_lane(vec: str, idx: str, *, unrolled: bool) -> str:
-    if unrolled:
-        return f"{vec}[{idx}]"
-    return f"(({idx} == 0u) ? {vec}.x : (({idx} == 1u) ? {vec}.y : (({idx} == 2u) ? {vec}.z : {vec}.w)))"
+    del cl1152, compand_mode
+    return 4 if b_tile <= 1 else 2
 
 
 def _emit_sparse_multi_token_block(
@@ -4399,10 +4444,11 @@ def _emit_sparse_multi_token_block(
     use_explicit_lhs: bool,
     red: str,
     exact_len: bool,
-    rn: int = 4,
+    rn: int = 2,
     guard_m1: bool = False,
+    unroll_v: bool = False,
 ) -> str:
-    """Emit zero-spill, 0-ULP bit-exact pure-register MSL for `t_len >= 2` (or `t_len != 2` if ``guard_m1``)."""
+    """Emit unified zero-spill, 0-ULP binary16 `half4` decode-once MSL for `b_tile >= 2`."""
     tok_lines: list[str] = []
     acc_lines: list[str] = []
     epi_lines: list[str] = []
@@ -4438,322 +4484,132 @@ def _emit_sparse_multi_token_block(
 }}"""
         )
 
-    loop_parts: list[str] = []
+    load_x_fn = "load_x4_cl1152" if cl1152 else "load_x4_grp"
+    dot_h4_fn = "dot_e8_h4_exact_cl1152" if cl1152 else "dot_e8_h4_exact_grp"
+    g_inits = ", ".join(f"g{r}_{m} = 0.0f" for m in range(b_count) for r in range(rn))
+    decs_decl = (
+        "half4 " + ", ".join(f"w{r}a, w{r}b" for r in range(rn)) + "; "
+        + "half " + ", ".join(f"sh{r}" for r in range(rn)) + ";"
+    )
 
-    if cl1152 and compand_mode == "wc1_c":
-        # 2-token half-pass (RN=4, 0 B spill, 0 B TG-SRAM):
-        # - b_count == 2: load uint4 cw0..cw3 once, unroll widx=0..3 across both tokens.
-        # - b_count > 2: stream 1 uint/row from L1-resident `tb` inside rolled widx=0..3
-        #   so all 16 accumulators + 8 group accumulators stay <= 96 Apple9 GPRs (0 B spill).
-        stream_w = b_count > 2
-        unrolled = not stream_w
-        unr_pragma = "#pragma unroll" if unrolled else "#pragma clang loop unroll(disable)"
-        loop_parts.append("""    uint t_idx = g >> 4;
-    uint g_in_t = g & 15u;
-    auto tb = rb_base + (size_t)t_idx * 288u;""")
-        if not stream_w:
-            loop_parts.append("""    uint4 cw0 = load_u4_cl1152(tb + (       g_in_t) * 4u);
-    uint4 cw1 = load_u4_cl1152(tb + (16u  + g_in_t) * 4u);
-    uint4 cw2 = load_u4_cl1152(tb + (32u  + g_in_t) * 4u);
-    uint4 cw3 = load_u4_cl1152(tb + (48u  + g_in_t) * 4u);""")
-        p_ld = (
-            "uint p0 = tb[(       g_in_t) * 4u + widx], "
-            "p1 = tb[(16u  + g_in_t) * 4u + widx], "
-            "p2 = tb[(32u  + g_in_t) * 4u + widx], "
-            "p3 = tb[(48u  + g_in_t) * 4u + widx];"
-            if stream_w
-            else f"uint p0 = {_sel_u4_lane('cw0', 'widx', unrolled=unrolled)}, "
-            f"p1 = {_sel_u4_lane('cw1', 'widx', unrolled=unrolled)}, "
-            f"p2 = {_sel_u4_lane('cw2', 'widx', unrolled=unrolled)}, "
-            f"p3 = {_sel_u4_lane('cw3', 'widx', unrolled=unrolled)};"
-        )
-        m_idx = 0
-        while m_idx < b_count:
-            if m_idx + 1 < b_count:
-                m0, m1 = m_idx, m_idx + 1
-                gd_pair = "" if (exact_len or m0 == 0) else f"if (t_len > {m0}u) "
-                loop_parts.append(
-                    f"""    {gd_pair}{{
-        float g0_a = 0.0f, g1_a = 0.0f, g2_a = 0.0f, g3_a = 0.0f;
-        float g0_b = 0.0f, g1_b = 0.0f, g2_b = 0.0f, g3_b = 0.0f;
-        auto xga = x + (size_t)tok_{m0} * K + (g << 6);
-        auto xgb = x + (size_t)tok_{m1} * K + (g << 6);
-        {unr_pragma}
-        for (uint widx = 0u; widx < 4u; ++widx) {{
-            {p_ld}
-            {{
-                auto xv = xga + (widx << 4);
-                float4 xv0 = load_x4_cl1152(xv), xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                g0_a += dot_e8_16b_wc1_c_cl1152(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g1_a += dot_e8_16b_wc1_c_cl1152(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g2_a += dot_e8_16b_wc1_c_cl1152(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g3_a += dot_e8_16b_wc1_c_cl1152(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-            }}
-            {{
-                auto xv = xgb + (widx << 4);
-                float4 xv0 = load_x4_cl1152(xv), xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                g0_b += dot_e8_16b_wc1_c_cl1152(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g1_b += dot_e8_16b_wc1_c_cl1152(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g2_b += dot_e8_16b_wc1_c_cl1152(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g3_b += dot_e8_16b_wc1_c_cl1152(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-            }}
-            {{
-                auto xv = xga + (widx << 4) + 8u;
-                float4 xv0 = load_x4_cl1152(xv), xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                g0_a += dot_e8_16b_wc1_c_cl1152(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g1_a += dot_e8_16b_wc1_c_cl1152(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g2_a += dot_e8_16b_wc1_c_cl1152(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g3_a += dot_e8_16b_wc1_c_cl1152(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-            }}
-            {{
-                auto xv = xgb + (widx << 4) + 8u;
-                float4 xv0 = load_x4_cl1152(xv), xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                g0_b += dot_e8_16b_wc1_c_cl1152(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g1_b += dot_e8_16b_wc1_c_cl1152(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g2_b += dot_e8_16b_wc1_c_cl1152(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g3_b += dot_e8_16b_wc1_c_cl1152(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-            }}
-        }}
-        uint2 sc4 = load_u2_cl1152(tb + 256u + (g_in_t << 1));
-        half2 s01 = as_type<half2>(sc4.x);
-        half2 s23 = as_type<half2>(sc4.y);
-        float s0 = float(s01.x), s1 = float(s01.y), s2 = float(s23.x), s3 = float(s23.y);
-        a0_{m0} = fma(g0_a, s0, a0_{m0}); a1_{m0} = fma(g1_a, s1, a1_{m0});
-        a2_{m0} = fma(g2_a, s2, a2_{m0}); a3_{m0} = fma(g3_a, s3, a3_{m0});
-        a0_{m1} = fma(g0_b, s0, a0_{m1}); a1_{m1} = fma(g1_b, s1, a1_{m1});
-        a2_{m1} = fma(g2_b, s2, a2_{m1}); a3_{m1} = fma(g3_b, s3, a3_{m1});
-    }}"""
-                )
-                m_idx += 2
-            else:
-                m0 = m_idx
-                gd_one = "" if (exact_len or m0 == 0) else f"if (t_len > {m0}u) "
-                loop_parts.append(
-                    f"""    {gd_one}{{
-        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-        auto xg = x + (size_t)tok_{m0} * K + (g << 6);
-        {unr_pragma}
-        for (uint widx = 0u; widx < 4u; ++widx) {{
-            {p_ld}
-            {{
-                auto xv = xg + (widx << 4);
-                float4 xv0 = load_x4_cl1152(xv), xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                g0 += dot_e8_16b_wc1_c_cl1152(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g1 += dot_e8_16b_wc1_c_cl1152(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g2 += dot_e8_16b_wc1_c_cl1152(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g3 += dot_e8_16b_wc1_c_cl1152(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-            }}
-            {{
-                auto xv = xg + (widx << 4) + 8u;
-                float4 xv0 = load_x4_cl1152(xv), xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                g0 += dot_e8_16b_wc1_c_cl1152(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g1 += dot_e8_16b_wc1_c_cl1152(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g2 += dot_e8_16b_wc1_c_cl1152(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                g3 += dot_e8_16b_wc1_c_cl1152(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-            }}
-        }}
-        uint2 sc4 = load_u2_cl1152(tb + 256u + (g_in_t << 1));
-        half2 s01 = as_type<half2>(sc4.x);
-        half2 s23 = as_type<half2>(sc4.y);
-        float s0 = float(s01.x), s1 = float(s01.y), s2 = float(s23.x), s3 = float(s23.y);
-        a0_{m0} = fma(g0, s0, a0_{m0}); a1_{m0} = fma(g1, s1, a1_{m0});
-        a2_{m0} = fma(g2, s2, a2_{m0}); a3_{m0} = fma(g3, s3, a3_{m0});
-    }}"""
-                )
-                m_idx += 1
-    elif cl1152:
-        # CL1152 compand_mode='none': token-outer 4-row-parallel with 1x coalesced uint4 loads.
-        unrolled = b_count <= 2
-        unr_pragma = "#pragma unroll" if unrolled else "#pragma clang loop unroll(disable)"
-        p_sel = ", ".join(f"p{r} = {_sel_u4_lane(f'cw{r}', 'widx', unrolled=unrolled)}" for r in range(4))
-        dlo = "\n                ".join(
-            f"g{r} += dot_e8_16b_noshift(p{r} & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);"
-            for r in range(4)
-        )
-        dhi = "\n                ".join(
-            f"g{r} += dot_e8_16b_noshift(p{r} >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);"
-            for r in range(4)
-        )
-        loop_parts.append("""    uint t_idx = g >> 4;
-    uint g_in_t = g & 15u;
-    auto tb = rb_base + (size_t)t_idx * 288u;
-    uint4 cw0 = load_u4_cl1152(tb + (       g_in_t) * 4u);
-    uint4 cw1 = load_u4_cl1152(tb + (16u  + g_in_t) * 4u);
-    uint4 cw2 = load_u4_cl1152(tb + (32u  + g_in_t) * 4u);
-    uint4 cw3 = load_u4_cl1152(tb + (48u  + g_in_t) * 4u);
-    uint2 sc4 = load_u2_cl1152(tb + 256u + (g_in_t << 1));
-    half2 s01 = as_type<half2>(sc4.x);
-    half2 s23 = as_type<half2>(sc4.y);
-    float s0 = float(s01.x), s1 = float(s01.y), s2 = float(s23.x), s3 = float(s23.y);""")
+    def _dot_h4_tokens(xoff_expr: str) -> str:
+        blocks: list[str] = []
         for m in range(b_count):
-            loop_parts.append(
-                f"""    {{
-        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-        auto xg = x + (size_t)tok_{m} * K + (g << 6);
-        {unr_pragma}
-        for (uint widx = 0u; widx < 4u; ++widx) {{
-            uint {p_sel};
-            {{
-                auto xv = xg + (widx << 4);
-                float4 xv0 = load_x4_cl1152(xv), xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                float4 px0 = xv0 * S0, px1 = xv1 * S1;
-                {dlo}
-            }}
-            {{
-                auto xv = xg + (widx << 4) + 8u;
-                float4 xv0 = load_x4_cl1152(xv), xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                float4 px0 = xv0 * S0, px1 = xv1 * S1;
-                {dhi}
-            }}
-        }}
-        a0_{m} = fma(g0, s0, a0_{m}); a1_{m} = fma(g1, s1, a1_{m});
-        a2_{m} = fma(g2, s2, a2_{m}); a3_{m} = fma(g3, s3, a3_{m});
-    }}"""
-            )
-    elif bits == 2 and compand_mode == "wc1_c":
-        # Non-CL1152 wc1_c: token-outer rn-row-parallel with 1x coalesced uint4 loads + full unroll.
-        row_exprs = ["row0"] + [f"min(row0 + {r}u, N - 1u)" for r in range(1, rn)]
-        for r in range(rn):
-            loop_parts.append(f"    uint4 cw{r} = load_u4_grp(w_exp + (size_t)({row_exprs[r]}) * k_words + (g << 2));")
-        p_sel = ", ".join(f"p{r} = cw{r}[widx]" for r in range(rn))
-        dlo = "\n                ".join(
-            f"g{r} += dot_e8_16b_wc1_c_grp(p{r} & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);"
-            for r in range(rn)
-        )
-        dhi = "\n                ".join(
-            f"g{r} += dot_e8_16b_wc1_c_grp(p{r} >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);"
-            for r in range(rn)
-        )
-        g_init = ", ".join(f"g{r} = 0.0f" for r in range(rn))
-        for m in range(b_count):
-            fma_lines = "\n        ".join(
-                f"a{r}_{m} = fma(g{r}, float(sc_exp[(size_t)({row_exprs[r]}) * num_groups + g]), a{r}_{m});"
+            dots_r = "\n".join(
+                f"            g{r}_{m} += {dot_h4_fn}(w{r}a, w{r}b, sh{r}, xv0, xv1, xs);"
                 for r in range(rn)
             )
-            loop_parts.append(
-                f"""    {{
-        float {g_init};
-        auto xg = x + (size_t)tok_{m} * K + (g << 6);
-        #pragma unroll
-        for (uint widx = 0u; widx < 4u; ++widx) {{
-            uint {p_sel};
-            {{
-                auto xv = xg + (widx << 4);
-                float4 xv0 = load_x4_grp(xv), xv1 = load_x4_grp(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                {dlo}
-            }}
-            {{
-                auto xv = xg + (widx << 4) + 8u;
-                float4 xv0 = load_x4_grp(xv), xv1 = load_x4_grp(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                {dhi}
-            }}
-        }}
-        {fma_lines}
-    }}"""
-            )
-    else:
-        # Half4 decode-once (RN=2, 0 B spill on Apple9 & Apple10, 0 B TG-SRAM, 0-ULP bit-exact):
-        # Decode BOTH rows once per 8-element vector into 16-bit `half4` AGX sub-registers
-        # (exact for E8 integers 0..7 and quarter-integer shifts) and dot all `b_count` tokens
-        # sharing 1x `x` load across both rows and 1x weight decode across all `b_count` tokens.
-        row_exprs = ["row0"] + [f"min(row0 + {r}u, N - 1u)" for r in range(1, rn)]
-        g_inits = ", ".join(f"g{r}_{m} = 0.0f" for m in range(b_count) for r in range(rn))
-        decs_decl = (
-            "half4 " + ", ".join(f"w{r}a, w{r}b" for r in range(rn)) + "; "
-            + "half " + ", ".join(f"sh{r}" for r in range(rn)) + ";"
-        )
-
-        def _dot_h4_tokens(xoff_expr: str) -> str:
-            blocks: list[str] = []
-            for m in range(b_count):
-                dots_r = "\n".join(
-                    f"            g{r}_{m} += dot_e8_h4_exact_grp(w{r}a, w{r}b, sh{r}, xv0, xv1, xs);"
-                    for r in range(rn)
-                )
-                blocks.append(
-                    f"""        {{
+            blocks.append(
+                f"""        {{
             auto xv = x + (size_t)tok_{m} * K + {xoff_expr};
-            float4 xv0 = load_x4_grp(xv), xv1 = load_x4_grp(xv + 4u);
+            float4 xv0 = {load_x_fn}(xv), xv1 = {load_x_fn}(xv + 4u);
             float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
 {dots_r}
         }}"""
-                )
-            return "\n".join(blocks)
+            )
+        return "\n".join(blocks)
 
-        loop_parts.append(f"    float {g_inits};")
-        if bits == 2:
-            cw_lds = "\n    ".join(
-                f"uint4 cw{r} = load_u4_grp(w_exp + (size_t)({row_exprs[r]}) * k_words + (g << 2));"
-                for r in range(rn)
-            )
-            c_exs = "\n        ".join(
-                f"uint wv{r} = (v < 4u) ? ((v < 2u) ? cw{r}.x : cw{r}.y) : ((v < 6u) ? cw{r}.z : cw{r}.w); "
-                f"uint c{r} = (v & 1u) ? (wv{r} >> 16) : (wv{r} & 0xFFFFu);"
-                for r in range(rn)
-            )
-            dec_calls = "\n        ".join(
-                f"decode_e8_16b_h4_grp(c{r}, SHIFT0, SHIFT1, w{r}a, w{r}b, sh{r});"
-                for r in range(rn)
-            )
-            loop_parts.append(
-                f"""    {cw_lds}
+    loop_parts: list[str] = [f"    float {g_inits};"]
+    v_pragma = "#pragma unroll" if unroll_v else "#pragma clang loop unroll(disable)"
+
+    if cl1152:
+        # RN=2 over one 2-row half (`row_half in {0, 1}`) of a 4-row CL1152 tile.
+        dec_fn = "decode_e8_16b_wc1_c_h4_cl1152" if compand_mode == "wc1_c" else "decode_e8_16b_h4_cl1152"
+        loop_parts.append(
+            f"""    uint t_idx = g >> 4;
+    uint g_in_t = g & 15u;
+    auto tb = rb_base + (size_t)t_idx * 288u;
+    uint r_off = row_half ? 32u : 0u;
+    uint4 cw0 = load_u4_cl1152(tb + (r_off       + g_in_t) * 4u);
+    uint4 cw1 = load_u4_cl1152(tb + (r_off + 16u + g_in_t) * 4u);
     uint xg = g << 6;
-    #pragma clang loop unroll(disable)
+    {v_pragma}
+    for (uint v = 0u; v < 8u; ++v) {{
+        uint wv0 = (v < 4u) ? ((v < 2u) ? cw0.x : cw0.y) : ((v < 6u) ? cw0.z : cw0.w);
+        uint wv1 = (v < 4u) ? ((v < 2u) ? cw1.x : cw1.y) : ((v < 6u) ? cw1.z : cw1.w);
+        uint c0 = (v & 1u) ? (wv0 >> 16) : (wv0 & 0xFFFFu);
+        uint c1 = (v & 1u) ? (wv1 >> 16) : (wv1 & 0xFFFFu);
+        {decs_decl}
+        {dec_fn}(c0, SHIFT0, SHIFT1, w0a, w0b, sh0);
+        {dec_fn}(c1, SHIFT0, SHIFT1, w1a, w1b, sh1);
+{_dot_h4_tokens("xg + (v << 3)")}
+    }}
+    half2 sc2 = as_type<half2>(tb[256u + (g_in_t << 1) + row_half]);
+    float s0 = float(sc2.x), s1 = float(sc2.y);"""
+        )
+    elif bits == 2:
+        row_exprs = ["row0"] + [f"min(row0 + {r}u, N - 1u)" for r in range(1, rn)]
+        dec_fn = "decode_e8_16b_wc1_c_h4_grp" if compand_mode == "wc1_c" else "decode_e8_16b_h4_grp"
+        cw_lds = "\n    ".join(
+            f"uint4 cw{r} = load_u4_grp(w_exp + (size_t)({row_exprs[r]}) * k_words + (g << 2));"
+            for r in range(rn)
+        )
+        c_exs = "\n        ".join(
+            f"uint wv{r} = (v < 4u) ? ((v < 2u) ? cw{r}.x : cw{r}.y) : ((v < 6u) ? cw{r}.z : cw{r}.w); "
+            f"uint c{r} = (v & 1u) ? (wv{r} >> 16) : (wv{r} & 0xFFFFu);"
+            for r in range(rn)
+        )
+        dec_calls = "\n        ".join(
+            f"{dec_fn}(c{r}, SHIFT0, SHIFT1, w{r}a, w{r}b, sh{r});"
+            for r in range(rn)
+        )
+        s_lds = "\n    ".join(
+            f"float s{r} = float(sc_exp[(size_t)({row_exprs[r]}) * num_groups + g]);"
+            for r in range(rn)
+        )
+        loop_parts.append(
+            f"""    {cw_lds}
+    uint xg = g << 6;
+    {v_pragma}
     for (uint v = 0u; v < 8u; ++v) {{
         {c_exs}
         {decs_decl}
         {dec_calls}
 {_dot_h4_tokens("xg + (v << 3)")}
-    }}"""
-            )
-        else:
-            p_lds = "\n        ".join(
-                f"auto p{r} = w_exp + (size_t)({row_exprs[r]}) * k_words + ho; uint a{r} = p{r}[0], b{r} = p{r}[1], c{r}_w = p{r}[2];"
-                for r in range(rn)
-            )
-            c_exs = "\n            ".join(
-                f"uint rc{r} = (v == 0u) ? (a{r} & 0xFFFFFFu) : ((v == 1u) ? ((a{r} >> 24) | ((b{r} & 0xFFFFu) << 8)) : ((v == 2u) ? ((b{r} >> 16) | ((c{r}_w & 0xFFu) << 16)) : (c{r}_w >> 8)));"
-                for r in range(rn)
-            )
-            dec_calls = "\n            ".join(
-                f"decode_e8_24b_h4_grp(rc{r}, SHIFT0, SHIFT1, w{r}a, w{r}b, sh{r});"
-                for r in range(rn)
-            )
-            loop_parts.append(
-                f"""    uint go = g * 6u;
+    }}
+    {s_lds}"""
+        )
+    else:
+        row_exprs = ["row0"] + [f"min(row0 + {r}u, N - 1u)" for r in range(1, rn)]
+        p_lds = "\n        ".join(
+            f"auto p{r} = w_exp + (size_t)({row_exprs[r]}) * k_words + ho; uint a{r} = p{r}[0], b{r} = p{r}[1], c{r}_w = p{r}[2];"
+            for r in range(rn)
+        )
+        c_exs = "\n            ".join(
+            f"uint rc{r} = (v == 0u) ? (a{r} & 0xFFFFFFu) : ((v == 1u) ? ((a{r} >> 24) | ((b{r} & 0xFFFFu) << 8)) : ((v == 2u) ? ((b{r} >> 16) | ((c{r}_w & 0xFFu) << 16)) : (c{r}_w >> 8)));"
+            for r in range(rn)
+        )
+        dec_calls = "\n            ".join(
+            f"decode_e8_24b_h4_grp(rc{r}, SHIFT0, SHIFT1, w{r}a, w{r}b, sh{r});"
+            for r in range(rn)
+        )
+        s_lds = "\n    ".join(
+            f"float s{r} = float(sc_exp[(size_t)({row_exprs[r]}) * num_groups + g]);"
+            for r in range(rn)
+        )
+        loop_parts.append(
+            f"""    uint go = g * 6u;
     #pragma clang loop unroll(disable)
     for (uint hi = 0u; hi < 2u; ++hi) {{
         uint ho = go + hi * 3u;
         {p_lds}
         uint xh = (g << 6) + (hi << 5);
-        #pragma clang loop unroll(disable)
+        {v_pragma}
         for (uint v = 0u; v < 4u; ++v) {{
             {c_exs}
             {decs_decl}
             {dec_calls}
 {_dot_h4_tokens("xh + (v << 3)")}
         }}
-    }}"""
-            )
-        s_lds = "\n    ".join(
-            f"float s{r} = float(sc_exp[(size_t)({row_exprs[r]}) * num_groups + g]);"
-            for r in range(rn)
+    }}
+    {s_lds}"""
         )
-        fmas = "\n    ".join(
-            " ".join(f"a{r}_{m} = fma(g{r}_{m}, s{r}, a{r}_{m});" for r in range(rn))
-            for m in range(b_count)
-        )
-        loop_parts.append(f"    {s_lds}\n    {fmas}")
+
+    fmas = "\n    ".join(
+        " ".join(f"a{r}_{m} = fma(g{r}_{m}, s{r}, a{r}_{m});" for r in range(rn))
+        for m in range(b_count)
+    )
+    loop_parts.append(f"    {fmas}")
 
     return (
         "\n".join(tok_lines)
@@ -4803,182 +4659,102 @@ def _build_sparse_grouped_source(
 
     tok_m1_expr = "lhs_indices[t_start]" if use_explicit_lhs else "t_start"
 
-    if cl1152 and compand_mode == "wc1_c":
-        w_ptr_setup = """
+    if cl1152:
+        if rn == 4:
+            w_ptr_setup = """
 uint n_blk4 = (N + 3u) >> 2;
 uint k_tiles = (num_groups + 15u) >> 4;
 auto w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
 auto rb_base = w_exp + (size_t)row_block * k_tiles * 288u;
 """
-        m1_body = """
-        uint t_idx = g >> 4;
-        uint g_in_t = g & 15u;
-        auto tb = rb_base + (size_t)t_idx * 288u;
-        uint4 cw0 = load_u4_cl1152(tb + (       g_in_t) * 4u);
-        uint4 cw1 = load_u4_cl1152(tb + (16u  + g_in_t) * 4u);
-        uint4 cw2 = load_u4_cl1152(tb + (32u  + g_in_t) * 4u);
-        uint4 cw3 = load_u4_cl1152(tb + (48u  + g_in_t) * 4u);
-        uint2 sc4 = load_u2_cl1152(tb + 256u + (g_in_t << 1));
-        half2 s01 = as_type<half2>(sc4.x);
-        half2 s23 = as_type<half2>(sc4.y);
-        float s0 = float(s01.x), s1 = float(s01.y), s2 = float(s23.x), s3 = float(s23.y);
-        auto xg = x_ptr + (size_t)g * 64u;
-        #pragma unroll
-        for (uint widx = 0u; widx < 4u; ++widx) {
-            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
-            {
-                auto xv = xg + (widx << 4);
-                float4 xv0 = load_x4_cl1152(xv);
-                float4 xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                ga0 += dot_e8_16b_wc1_c_cl1152(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga1 += dot_e8_16b_wc1_c_cl1152(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga2 += dot_e8_16b_wc1_c_cl1152(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga3 += dot_e8_16b_wc1_c_cl1152(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-            }
-            {
-                auto xv = xg + (widx << 4) + 8u;
-                float4 xv0 = load_x4_cl1152(xv);
-                float4 xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                ga0 += dot_e8_16b_wc1_c_cl1152(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga1 += dot_e8_16b_wc1_c_cl1152(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga2 += dot_e8_16b_wc1_c_cl1152(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-                ga3 += dot_e8_16b_wc1_c_cl1152(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);
-            }
-        }
-        acc0 = fma(ga0, s0, acc0);
-        acc1 = fma(ga1, s1, acc1);
-        acc2 = fma(ga2, s2, acc2);
-        acc3 = fma(ga3, s3, acc3);
-"""
-        input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
-        header_src = _E8_CL1152_HEADER
-        kname_mid = "cl1152_"
-    elif cl1152:
-        w_ptr_setup = """
+        else:
+            w_ptr_setup = """
 uint n_blk4 = (N + 3u) >> 2;
 uint k_tiles = (num_groups + 15u) >> 4;
+uint tile_rb = row_block >> 1;
+uint row_half = row_block & 1u;
 auto w_exp = cl_fused + (size_t)exp * ((size_t)n_blk4 * k_tiles * 288u);
-auto rb_base = w_exp + (size_t)row_block * k_tiles * 288u;
-const float4 S0 = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
-const float4 S1 = float4(0.00390625f, 0.0009765625f, 0.000244140625f, 2.0f);
+auto rb_base = w_exp + (size_t)tile_rb * k_tiles * 288u;
 """
-        m1_body = """
-        uint t_idx = g >> 4;
-        uint g_in_t = g & 15u;
-        auto tb = rb_base + (size_t)t_idx * 288u;
-        uint4 cw0 = load_u4_cl1152(tb + (       g_in_t) * 4u);
-        uint4 cw1 = load_u4_cl1152(tb + (16u  + g_in_t) * 4u);
-        uint4 cw2 = load_u4_cl1152(tb + (32u  + g_in_t) * 4u);
-        uint4 cw3 = load_u4_cl1152(tb + (48u  + g_in_t) * 4u);
-        uint2 sc4 = load_u2_cl1152(tb + 256u + (g_in_t << 1));
-        half2 s01 = as_type<half2>(sc4.x);
-        half2 s23 = as_type<half2>(sc4.y);
-        float s0 = float(s01.x), s1 = float(s01.y), s2 = float(s23.x), s3 = float(s23.y);
-        auto xg = x_ptr + (size_t)g * 64u;
-        #pragma unroll
-        for (uint widx = 0u; widx < 4u; ++widx) {
-            uint p0 = cw0[widx], p1 = cw1[widx], p2 = cw2[widx], p3 = cw3[widx];
-            {
-                auto xv = xg + (widx << 4);
-                float4 xv0 = load_x4_cl1152(xv);
-                float4 xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                float4 px0 = xv0 * S0, px1 = xv1 * S1;
-                ga0 += dot_e8_16b_noshift(p0 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga1 += dot_e8_16b_noshift(p1 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga2 += dot_e8_16b_noshift(p2 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga3 += dot_e8_16b_noshift(p3 & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-            }
-            {
-                auto xv = xg + (widx << 4) + 8u;
-                float4 xv0 = load_x4_cl1152(xv);
-                float4 xv1 = load_x4_cl1152(xv + 4u);
-                float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                float4 px0 = xv0 * S0, px1 = xv1 * S1;
-                ga0 += dot_e8_16b_noshift(p0 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga1 += dot_e8_16b_noshift(p1 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga2 += dot_e8_16b_noshift(p2 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-                ga3 += dot_e8_16b_noshift(p3 >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);
-            }
-        }
-        acc0 = fma(ga0, s0, acc0);
-        acc1 = fma(ga1, s1, acc1);
-        acc2 = fma(ga2, s2, acc2);
-        acc3 = fma(ga3, s3, acc3);
-"""
-        input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
-        header_src = _E8_CL1152_HEADER
-        kname_mid = "cl1152_"
-    elif bits == 2 and compand_mode == "wc1_c":
-        w_ptr_setup = """
-uint k_words = K >> 4;
-auto w_exp = codes + (size_t)exp * ((size_t)N * k_words);
-auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
-"""
-        m1_row_exprs = ["row0"] + [f"min(row0 + {r}u, N - 1u)" for r in range(1, rn)]
-        m1_cw_lds = "\n        ".join(
-            f"uint4 cw{r} = load_u4_grp(w_exp + (size_t)({m1_row_exprs[r]}) * k_words + (g << 2));"
-            for r in range(rn)
-        )
-        m1_ps = ", ".join(f"p{r} = cw{r}[widx]" for r in range(rn))
-        m1_dlo = "\n                ".join(
-            f"ga{r} += dot_e8_16b_wc1_c_grp(p{r} & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);"
-            for r in range(rn)
-        )
-        m1_dhi = "\n                ".join(
-            f"ga{r} += dot_e8_16b_wc1_c_grp(p{r} >> 16, xv0, xv1, xs, SHIFT0, SHIFT1, C_B1);"
-            for r in range(rn)
-        )
-        m1_fmas = "\n        ".join(
-            f"acc{r} = fma(ga{r}, float(sc_exp[(size_t)({m1_row_exprs[r]}) * num_groups + g]), acc{r});"
-            for r in range(rn)
+        dot_cl1_fn = (
+            "dot_e8_16b_wc1_c_h4_cl1152"
+            if compand_mode == "wc1_c"
+            else "dot_e8_16b_h4_cl1152"
         )
         m1_body = f"""
-        {m1_cw_lds}
+        uint t_idx = g >> 4;
+        uint g_in_t = g & 15u;
+        auto tb = rb_base + (size_t)t_idx * 288u;
+        uint4 cw0 = load_u4_cl1152(tb + (       g_in_t) * 4u);
+        uint4 cw1 = load_u4_cl1152(tb + (16u  + g_in_t) * 4u);
+        uint4 cw2 = load_u4_cl1152(tb + (32u  + g_in_t) * 4u);
+        uint4 cw3 = load_u4_cl1152(tb + (48u  + g_in_t) * 4u);
+        uint2 sc4 = load_u2_cl1152(tb + 256u + (g_in_t << 1));
+        half2 s01 = as_type<half2>(sc4.x);
+        half2 s23 = as_type<half2>(sc4.y);
+        float s0 = float(s01.x), s1 = float(s01.y), s2 = float(s23.x), s3 = float(s23.y);
         auto xg = x_ptr + (size_t)g * 64u;
-        #pragma unroll
+        #pragma clang loop unroll(disable)
         for (uint widx = 0u; widx < 4u; ++widx) {{
-            uint {m1_ps};
+            uint p0 = (widx == 0u) ? cw0.x : ((widx == 1u) ? cw0.y : ((widx == 2u) ? cw0.z : cw0.w));
+            uint p1 = (widx == 0u) ? cw1.x : ((widx == 1u) ? cw1.y : ((widx == 2u) ? cw1.z : cw1.w));
+            uint p2 = (widx == 0u) ? cw2.x : ((widx == 1u) ? cw2.y : ((widx == 2u) ? cw2.z : cw2.w));
+            uint p3 = (widx == 0u) ? cw3.x : ((widx == 1u) ? cw3.y : ((widx == 2u) ? cw3.z : cw3.w));
             {{
                 auto xv = xg + (widx << 4);
-                float4 xv0 = load_x4_grp(xv);
-                float4 xv1 = load_x4_grp(xv + 4u);
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
                 float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                {m1_dlo}
+                ga0 += {dot_cl1_fn}(p0 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga1 += {dot_cl1_fn}(p1 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga2 += {dot_cl1_fn}(p2 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga3 += {dot_cl1_fn}(p3 & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);
             }}
             {{
                 auto xv = xg + (widx << 4) + 8u;
-                float4 xv0 = load_x4_grp(xv);
-                float4 xv1 = load_x4_grp(xv + 4u);
+                float4 xv0 = load_x4_cl1152(xv);
+                float4 xv1 = load_x4_cl1152(xv + 4u);
                 float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                {m1_dhi}
+                ga0 += {dot_cl1_fn}(p0 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga1 += {dot_cl1_fn}(p1 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga2 += {dot_cl1_fn}(p2 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
+                ga3 += {dot_cl1_fn}(p3 >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);
             }}
         }}
-        {m1_fmas}
+        acc0 = fma(ga0, s0, acc0);
+        acc1 = fma(ga1, s1, acc1);
+        acc2 = fma(ga2, s2, acc2);
+        acc3 = fma(ga3, s3, acc3);
 """
-        input_names = ["x", "codes", "scales", "lhs_indices", "tile_meta", "tile_count", "params"]
-        header_src = _SPARSE_HEADER
-        kname_mid = ""
+        input_names = ["x", "cl_fused", "lhs_indices", "tile_meta", "tile_count", "params"]
+        header_src = _E8_CL1152_HEADER
+        kname_mid = "cl1152_"
     elif bits == 2:
         w_ptr_setup = """
 uint k_words = K >> 4;
 auto w_exp = codes + (size_t)exp * ((size_t)N * k_words);
 auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
 """
+        dot_2b_fn = (
+            "dot_e8_16b_wc1_c_h4_grp"
+            if compand_mode == "wc1_c"
+            else "dot_e8_16b_direct_grp"
+        )
         m1_row_exprs = ["row0"] + [f"min(row0 + {r}u, N - 1u)" for r in range(1, rn)]
         m1_cw_lds = "\n        ".join(
             f"uint4 cw{r} = load_u4_grp(w_exp + (size_t)({m1_row_exprs[r]}) * k_words + (g << 2));"
             for r in range(rn)
         )
-        m1_ps = ", ".join(f"p{r} = cw{r}[widx]" for r in range(rn))
+        m1_ps = "\n            ".join(
+            f"uint p{r} = (widx == 0u) ? cw{r}.x : ((widx == 1u) ? cw{r}.y : ((widx == 2u) ? cw{r}.z : cw{r}.w));"
+            for r in range(rn)
+        )
         m1_dlo = "\n                ".join(
-            f"ga{r} += dot_e8_16b_noshift_grp(p{r} & 0xFFFFu, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);"
+            f"ga{r} += {dot_2b_fn}(p{r} & 0xFFFFu, xv0, xv1, xs, SHIFT0, SHIFT1);"
             for r in range(rn)
         )
         m1_dhi = "\n                ".join(
-            f"ga{r} += dot_e8_16b_noshift_grp(p{r} >> 16, px0, px1, xv1.w, xs, SHIFT0, SHIFT1);"
+            f"ga{r} += {dot_2b_fn}(p{r} >> 16, xv0, xv1, xs, SHIFT0, SHIFT1);"
             for r in range(rn)
         )
         m1_fmas = "\n        ".join(
@@ -4986,19 +4762,16 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
             for r in range(rn)
         )
         m1_body = f"""
-        const float4 S0 = float4(1.0f, 0.25f, 0.0625f, 0.015625f);
-        const float4 S1 = float4(0.00390625f, 0.0009765625f, 0.000244140625f, 2.0f);
         {m1_cw_lds}
         auto xg = x_ptr + (size_t)g * 64u;
-        #pragma unroll
+        #pragma clang loop unroll(disable)
         for (uint widx = 0u; widx < 4u; ++widx) {{
-            uint {m1_ps};
+            {m1_ps}
             {{
                 auto xv = xg + (widx << 4);
                 float4 xv0 = load_x4_grp(xv);
                 float4 xv1 = load_x4_grp(xv + 4u);
                 float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                float4 px0 = xv0 * S0, px1 = xv1 * S1;
                 {m1_dlo}
             }}
             {{
@@ -5006,7 +4779,6 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
                 float4 xv0 = load_x4_grp(xv);
                 float4 xv1 = load_x4_grp(xv + 4u);
                 float xs = ((xv0.x + xv0.y) + (xv0.z + xv0.w)) + ((xv1.x + xv1.y) + (xv1.z + xv1.w));
-                float4 px0 = xv0 * S0, px1 = xv1 * S1;
                 {m1_dhi}
             }}
         }}
@@ -5070,8 +4842,8 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
         header_src = _SPARSE_HEADER
         kname_mid = ""
 
-    merge_m1_into_bn = (b_tile > 2) and (not cl1152) and (compand_mode == "none")
-    compact_h4_m1 = (b_tile == 2) and (not cl1152) and (compand_mode == "none")
+    merge_m1_into_bn = b_tile > 2
+    compact_h4_m1 = b_tile == 2
     if b_tile == 1:
         multi_section = ""
     elif b_tile == 2:
@@ -5084,6 +4856,7 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
             red=red,
             exact_len=True,
             rn=rn,
+            unroll_v=(bits == 3 or compand_mode != "none"),
         )
     else:
         b2_fast = _emit_sparse_multi_token_block(
@@ -5120,9 +4893,9 @@ auto sc_exp = scales + (size_t)exp * ((size_t)N * num_groups);
     elif compact_h4_m1:
         m1_h4 = _emit_sparse_multi_token_block(
             1,
-            cl1152=False,
+            cl1152=cl1152,
             bits=bits,
-            compand_mode="none",
+            compand_mode=compand_mode,
             use_explicit_lhs=use_explicit_lhs,
             red=red,
             exact_len=True,
