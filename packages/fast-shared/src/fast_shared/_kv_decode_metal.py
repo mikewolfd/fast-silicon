@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import lru_cache, partial
+import operator
 import os
 import re
 from typing import Any
@@ -287,6 +288,16 @@ def _estimate_tg_sram_bytes(
     return total
 
 
+def _require_int_param(val: Any, name: str) -> int:
+    """Validate an integral integer-index parameter, rejecting `bool`, `np.bool_`, floats, and strings."""
+    if isinstance(val, bool) or type(val).__name__ == "bool_":
+        raise ValueError(f"{name} must be an integer, got {type(val).__name__} ({val!r})")
+    try:
+        return operator.index(val)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be an integer, got {type(val).__name__} ({val!r})") from exc
+
+
 def _resolve_sg_and_block(
     *,
     head_dim: int,
@@ -298,7 +309,7 @@ def _resolve_sg_and_block(
 ) -> tuple[int, int, int]:
     """Return `(sg_q, sg_t, eff_block_t)` with strict `<= 32 KiB` TG-SRAM & `<= 1024` threads/TG safety."""
     sg_q = 1 if s_len == 1 else min(s_len, 4)
-    req_sg = (4 if gqa_tile >= 3 else 8) if num_sg is None else max(1, int(num_sg))
+    req_sg = (4 if gqa_tile >= 3 else 8) if num_sg is None else max(1, _require_int_param(num_sg, "num_sg"))
     sg_t = min(max(1, req_sg // sg_q), max(1, _MAX_TG_SIMDGPS // sg_q))
     while (
         sg_t > 1
@@ -315,7 +326,7 @@ def _resolve_sg_and_block(
     if head_dim == 128:
         eff_block_t = 32
     else:
-        eff_block_t = (32 if gqa_tile >= 3 else 16) if block_t is None else int(block_t)
+        eff_block_t = (32 if gqa_tile >= 3 else 16) if block_t is None else _require_int_param(block_t, "block_t")
         if eff_block_t not in _VALID_D256_BLOCK_T:
             raise ValueError(
                 f"block_t for head_dim=256 must be in {_VALID_D256_BLOCK_T}, got {eff_block_t}"
@@ -2681,7 +2692,7 @@ def flash_decode_quant_gqa_metal(
             block_t=eff_block_t,
         )
         if num_splits is None
-        else max(1, int(num_splits))
+        else max(1, _require_int_param(num_splits, "num_splits"))
     )
     direct_out = sp == 1
 

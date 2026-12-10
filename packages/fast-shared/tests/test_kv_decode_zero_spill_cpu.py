@@ -108,6 +108,32 @@ def test_kv_decode_zero_spill_source_invariants_cpu(monkeypatch: pytest.MonkeyPa
                             if "threadgroup float sh_ab[" in src:
                                 assert "simd_broadcast((lane == 0u) ? sh_ml[" in src, f"WAR race risk on sh_ml in {name}"
                                 assert "simd_broadcast((lane == 0u) ? sh_ab[" in src, f"WAR race risk on sh_ab in {name}"
+                                # Before the epilogue barrier, every sh_ml/sh_ab access (init, main loop, sink+hot) must be lane-0-only
+                                epilogue_marker = (
+                                    "    threadgroup_barrier(mem_flags::mem_threadgroup);"
+                                    if sg_t > 1
+                                    else "    simdgroup_barrier(mem_flags::mem_threadgroup);"
+                                )
+                                loop_body, post_loop = src.split(
+                                    "    const uint split_id = threadgroup_position_in_grid.y;", 1
+                                )
+                                pre_epilogue = loop_body + post_loop.split(epilogue_marker, 1)[0]
+                                in_lane0_init = False
+                                for line in pre_epilogue.splitlines():
+                                    s_line = line.strip()
+                                    if s_line.startswith("if (lane == 0u) {") and not s_line.endswith("}"):
+                                        in_lane0_init = True
+                                    if "sh_ml[" in s_line or "sh_ab[" in s_line:
+                                        ok = (
+                                            s_line.startswith("threadgroup float ")
+                                            or "(lane == 0u) ? sh_ml[" in s_line
+                                            or "(lane == 0u) ? sh_ab[" in s_line
+                                            or s_line.startswith("if (lane == 0u)")
+                                            or in_lane0_init
+                                        )
+                                        assert ok, f"Unguarded sh_ml/sh_ab access in {name}: {s_line}"
+                                    if in_lane0_init and s_line == "}" and line.startswith("    }"):
+                                        in_lane0_init = False
 
                             tg_bytes = _static_tg_sram_bytes(src)
                             est_bytes = kvd._estimate_tg_sram_bytes(
@@ -171,10 +197,17 @@ def test_kv_decode_resolve_sg_and_splits_cpu() -> None:
                         )
                         assert tg_b <= 32768, f"d={d} gt={gt} vb={vb} s={s_len} req={req_sg} TG={tg_b}B > 32 KiB"
 
-    # Invalid explicit block_t on D=256 raises ValueError instead of silently corrupting lane_bt
-    for bad_bt in (-1, 0, 3, 6, 24, 64):
+    # Invalid explicit block_t (including bool, np.bool_, float, str) on D=256 raises ValueError
+    for bad_bt in (-1, 0, 3, 6, 24, 64, True, False, np.bool_(True), np.bool_(False), 1.5, "16"):
         with pytest.raises(ValueError, match="block_t"):
-            kvd._resolve_sg_and_block(head_dim=256, gqa_tile=4, s_len=1, num_sg=None, block_t=bad_bt)
+            kvd._resolve_sg_and_block(head_dim=256, gqa_tile=4, s_len=1, num_sg=None, block_t=bad_bt)  # type: ignore[arg-type]
+
+    # bool / np.bool_ / non-int rejected for num_sg and num_splits as well
+    for bad_int in (True, False, np.bool_(True), np.bool_(False), 2.5, "4"):
+        with pytest.raises(ValueError, match="num_sg"):
+            kvd._resolve_sg_and_block(head_dim=256, gqa_tile=4, s_len=1, num_sg=bad_int, block_t=None)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="num_splits"):
+            kvd._require_int_param(bad_int, "num_splits")
 
     # Low-B long-context Split-K occupancy targets for num_sg=4
     assert kvd._choose_num_splits(1, 4, 1, 128, n_gqa_tiles=1, head_dim=256, num_sg=4, block_t=32) == 1
