@@ -15,7 +15,7 @@
     "stock_pkg": "public-bge-small"
   },
   "payload": {
-    "docs_per_sec": 119.46,
+    "docs_per_sec": 132.86,
     "guard_tripped": false,
     "max_length": 512,
     "memory_4bucket_gb": {
@@ -23,7 +23,7 @@
         "inaccessible_pids": [
           {
             "name": "aned",
-            "pid": 13444
+            "pid": 559
           }
         ],
         "permission_limited": true,
@@ -33,50 +33,50 @@
         "total_rss_bytes": 0,
         "total_rss_delta_bytes": 0
       },
-      "combined_with_all_mapped_bytes": 1234355208,
-      "combined_with_all_mapped_gb": 1.2344,
-      "combined_with_model_mapped_bytes": 1142932488,
-      "combined_with_model_mapped_gb": 1.1429,
+      "combined_with_all_mapped_bytes": 1226146944,
+      "combined_with_all_mapped_gb": 1.2261,
+      "combined_with_model_mapped_bytes": 1137067136,
+      "combined_with_model_mapped_gb": 1.1371,
       "mapped_files": {
         "available": true,
         "eviction": null,
         "file_count": 109,
         "model_bytes": 0,
         "model_directories": [],
-        "shared_bytes": 91422720,
-        "total_bytes": 91422720
+        "shared_bytes": 89079808,
+        "total_bytes": 89079808
       },
-      "peak_combined_with_model_mapped_bytes": 3180938224,
-      "peak_combined_with_model_mapped_gb": 3.1809,
-      "peak_footprint_gb": 3.1809,
+      "peak_combined_with_model_mapped_bytes": 3276997760,
+      "peak_combined_with_model_mapped_gb": 3.277,
+      "peak_footprint_gb": 3.277,
       "phys_footprint": {
-        "lifetime_max_phys_footprint_bytes": 3180938224,
-        "peak_footprint_gb": 3.180938224,
-        "phys_footprint_bytes": 1142932488,
-        "phys_footprint_gb": 1.142932488,
-        "rss_bytes": 335511552
+        "lifetime_max_phys_footprint_bytes": 3276997760,
+        "peak_footprint_gb": 3.27699776,
+        "phys_footprint_bytes": 1137067136,
+        "phys_footprint_gb": 1.137067136,
+        "rss_bytes": 364052480
       },
       "task_vm_info": {
         "available": true,
         "compressed_bytes": 0,
-        "external_bytes": 61194240,
-        "internal_bytes": 274317312,
+        "external_bytes": 61489152,
+        "internal_bytes": 302563328,
         "ledger_tag_neural_footprint_bytes": 0,
         "ledger_tag_neural_nofootprint_bytes": 0,
         "ledger_tag_neural_nofootprint_total_bytes": 0,
-        "phys_footprint_bytes": 1142932488
+        "phys_footprint_bytes": 1137067136
       }
     },
     "n_docs": 1500,
     "n_gold_docs_seeded": 55,
     "ndcg_at_10": 0.8275,
-    "peak_gb": 3.181,
+    "peak_gb": 3.277,
     "status": "ok",
     "swap_delta_mib": 0.0,
-    "tok_per_sec": 36960.02,
-    "wall_sec": 12.5564
+    "tok_per_sec": 41104.9,
+    "wall_sec": 11.2902
   },
   "schema_version": 1,
   "stock_pkg": "public-bge-small",
-  "stored_at_epoch": 1796867520
+  "stored_at_epoch": 1797026441
 }
