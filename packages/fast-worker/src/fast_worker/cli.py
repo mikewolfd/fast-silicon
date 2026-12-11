@@ -942,6 +942,38 @@ def _job_midrun_contention_reason(job: Any) -> str | None:
     return None
 
 
+def _format_pause_timeout_detail(job: Any) -> str | None:
+    """Summarize execution vs scheduler-paused time when a paused job hits wall timeout."""
+    rec = getattr(job, "receipt", None)
+    if not isinstance(rec, dict):
+        return None
+    extra = rec.get("extra") if isinstance(rec.get("extra"), dict) else {}
+    raw_paused = rec.get("paused_sec")
+    if raw_paused is None:
+        raw_paused = extra.get("paused_sec")
+    if not isinstance(raw_paused, (int, float)) or isinstance(raw_paused, bool):
+        return None
+    paused_sec = max(0.0, float(raw_paused))
+    if paused_sec <= 0.0:
+        return None
+    raw_exec = rec.get("exec_duration_sec")
+    if raw_exec is None:
+        raw_exec = extra.get("exec_duration_sec")
+    if not isinstance(raw_exec, (int, float)) or isinstance(raw_exec, bool):
+        raw_dur = rec.get("duration_sec")
+        raw_exec = max(0.0, float(raw_dur) - paused_sec) if isinstance(raw_dur, (int, float)) else 0.0
+    exec_sec = max(0.0, float(raw_exec))
+    raw_cnt = rec.get("paused_count")
+    if raw_cnt is None:
+        raw_cnt = extra.get("paused_count", 0)
+    p_cnt = int(raw_cnt) if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) else 0
+    towp = bool(rec.get("timed_out_while_paused") or extra.get("timed_out_while_paused"))
+    pause_noun = "pause" if p_cnt == 1 else "pauses"
+    count_part = f" across {p_cnt} {pause_noun}" if p_cnt > 0 else ""
+    while_part = "; timed out while paused" if towp else ""
+    return f"exec={exec_sec:.1f}s, scheduler_paused={paused_sec:.1f}s{count_part}{while_part}"
+
+
 def _format_job_eta_live(
     job: Any,
     eta: dict[str, Any] | None,
@@ -989,6 +1021,35 @@ def _format_job_eta_live(
                 probe_elapsed = max(0.0, now_ref - float(started_at))
                 return f"quiescence probe ({int(round(probe_elapsed))}s)"
             return "quiescence probe"
+        if phase_str == "paused":
+            import time
+
+            now_ref = (
+                float(server_time)
+                if server_time and float(server_time) > 0.0
+                else time.time()
+            )
+            paused_since = getattr(job, "paused_since", None)
+            paused_sec = max(0.0, float(getattr(job, "paused_sec", 0.0) or 0.0))
+            paused_count = max(0, int(getattr(job, "paused_count", 0) or 0))
+            parts = []
+            if paused_since is not None:
+                cur_pause = max(0.0, now_ref - float(paused_since))
+                parts.append(f"scheduler-paused ({_format_compact_duration(cur_pause)})")
+                if paused_count > 1 or paused_sec > cur_pause + 1.0:
+                    total_p = max(paused_sec, cur_pause)
+                    parts.append(f"total={_format_compact_duration(total_p)}")
+            elif paused_sec > 0.0:
+                parts.append(f"scheduler-paused ({_format_compact_duration(paused_sec)})")
+            else:
+                parts.append("scheduler-paused")
+            if paused_count > 1:
+                parts.append(f"pauses={paused_count}")
+            last_line = getattr(job, "last_log_line", None)
+            if isinstance(last_line, str) and last_line:
+                preview = last_line if len(last_line) <= 48 else (last_line[:45] + "...")
+                parts.append(f'last="{preview}"')
+            return " ".join(parts)
         parts = []
         if midrun_reason is not None:
             parts.append("contended mid-run")
@@ -998,6 +1059,9 @@ def _format_job_eta_live(
                 parts.append(f"overrun (+{_format_compact_duration(overrun)})")
             else:
                 parts.append(f"rem~+{_format_compact_duration(float(eta.get('done_eta_sec', 0.0)))}")
+        paused_sec_live = max(0.0, float(getattr(job, "paused_sec", 0.0) or 0.0))
+        if paused_sec_live >= 1.0:
+            parts.append(f"paused={_format_compact_duration(paused_sec_live)}")
         last_output_at = getattr(job, "last_output_at", None)
         if last_output_at is not None:
             import time
@@ -1010,6 +1074,10 @@ def _format_job_eta_live(
             preview = last_line if len(last_line) <= 48 else (last_line[:45] + "...")
             parts.append(f'last="{preview}"')
         return " ".join(parts) if parts else "-"
+    if state_str == "timed_out":
+        pause_detail = _format_pause_timeout_detail(job)
+        if pause_detail is not None:
+            return pause_detail
     if midrun_reason is not None:
         return f"contended mid-run ({midrun_reason})" if ":" in midrun_reason else "contended mid-run"
     return "-"
@@ -1031,11 +1099,11 @@ def _format_jobs_text(
             cmd_preview = cmd_preview[:45] + "..."
         label_or_cmd = j.label or cmd_preview
         eta_live = _format_job_eta_live(j, eta_map.get(str(j.job_id)), server_time=server_time)
-        display_state = (
-            "quiescing"
-            if (str(j.state) == "running" and getattr(j, "phase", None) == "quiescing")
-            else str(j.state)
-        )
+        phase_now = getattr(j, "phase", None)
+        if str(j.state) == "running" and phase_now in ("quiescing", "paused"):
+            display_state = str(phase_now)
+        else:
+            display_state = str(j.state)
         rows.append(
             [
                 str(j.job_id),
@@ -1192,6 +1260,10 @@ def _format_receipt_text(receipt: dict[str, Any]) -> str:
         "exit_code",
         "failure_reason",
         "duration_sec",
+        "exec_duration_sec",
+        "paused_sec",
+        "paused_count",
+        "timed_out_while_paused",
         "queue_wait_sec",
         "swap_start_mib",
         "swap_end_mib",
@@ -1782,7 +1854,19 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
         )
         if is_non_child_failure:
             node_note = f" on {final.node_id}" if final.node_id else ""
-            detail = f": {reason}" if reason else ""
+            pause_note = (
+                _format_pause_timeout_detail(final)
+                if final.state == JobState.TIMED_OUT
+                else None
+            )
+            if reason and pause_note:
+                detail = f": {reason} ({pause_note})"
+            elif reason:
+                detail = f": {reason}"
+            elif pause_note:
+                detail = f": {pause_note}"
+            else:
+                detail = ""
             sys.stderr.write(
                 f"[fast-worker] job {final.job_id} {final.state}{node_note}{detail}\n"
             )
@@ -1935,6 +2019,16 @@ def _cmd_wait(args: argparse.Namespace) -> int:
             valid_r61 = rec.get("valid_row61")
             r61_str = "-" if valid_r61 is None else str(valid_r61).lower()
             reason_str = (j.failure_reason or "").strip()
+            pause_note = (
+                _format_pause_timeout_detail(j)
+                if str(j.state) == "timed_out"
+                else None
+            )
+            display_reason = (
+                f"{reason_str} ({pause_note})"
+                if (reason_str and pause_note)
+                else (reason_str or pause_note or "")
+            )
             rows.append(
                 [
                     str(j.job_id),
@@ -1943,12 +2037,12 @@ def _cmd_wait(args: argparse.Namespace) -> int:
                     str(j.node_id or "-"),
                     dur_str,
                     r61_str,
-                    reason_str or "-",
+                    display_reason or "-",
                     j.label or " ".join(j.cmd),
                 ]
             )
-            if reason_str and str(j.state) != "succeeded":
-                failed_reasons.append((str(j.job_id), str(j.state), j.node_id, reason_str))
+            if display_reason and str(j.state) != "succeeded":
+                failed_reasons.append((str(j.job_id), str(j.state), j.node_id, display_reason))
         sys.stdout.write(
             _format_table(
                 ["JOB_ID", "STATE", "EXIT", "NODE", "DURATION", "ROW61", "REASON", "LABEL/CMD"],

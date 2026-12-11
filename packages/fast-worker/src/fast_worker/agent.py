@@ -2860,13 +2860,44 @@ class WorkerAgent:
             else:
                 self._wait_poll(wait_for)
 
+    def _push_job_liveness_heartbeat(self, entry: _ActiveJob) -> None:
+        """Best-effort immediate heartbeat push for live phase transitions (e.g. paused/running)."""
+        if entry.abort_event.is_set() or entry.fencing_aborted:
+            return
+        liveness_kw = self._heartbeat_liveness_kwargs(entry)
+        if not liveness_kw:
+            return
+        try:
+            self._client.heartbeat_job(
+                entry.job.job_id,
+                self._node_id,
+                entry.fencing_token,
+                lease_ttl_sec=self._config.lease_ttl_sec,
+                **liveness_kw,
+            )
+        except (FencingAbortError, NotFoundError):
+            self._trigger_job_abort(entry, fencing=True)
+        except Exception:
+            pass
+
     def _resume_handles(self, handles: Sequence[RunningProcessHandle]) -> None:
+        resumed_job_ids: list[str] = []
         for handle in handles:
             if handle.is_running and handle.is_paused:
                 try:
                     handle.resume()
+                    resumed_job_ids.append(handle.job_id)
                 except Exception:
                     pass
+        if resumed_job_ids:
+            with self._state_lock:
+                entries = [
+                    self._active_jobs[jid]
+                    for jid in resumed_job_ids
+                    if jid in self._active_jobs
+                ]
+            for entry in entries:
+                self._push_job_liveness_heartbeat(entry)
 
     def _pause_eligible_cpu_jobs(
         self,
@@ -2876,7 +2907,7 @@ class WorkerAgent:
         with self._state_lock:
             entries = list(self._active_jobs.values())
 
-        to_pause: list[RunningProcessHandle] = []
+        to_pause: list[tuple[_ActiveJob, RunningProcessHandle]] = []
         for entry in entries:
             handle = entry.handle
             if (
@@ -2887,15 +2918,20 @@ class WorkerAgent:
                 and entry.job.workload_class in CPU_WORKLOAD_CLASSES
                 and not entry.uses_legacy_lock
             ):
-                to_pause.append(handle)
+                to_pause.append((entry, handle))
 
-        for handle in to_pause:
+        newly_paused_entries: list[_ActiveJob] = []
+        for entry, handle in to_pause:
             try:
                 if handle.pause():
                     if handle not in paused_handles:
                         paused_handles.append(handle)
+                    newly_paused_entries.append(entry)
             except (RuntimeError, OSError):
                 pass
+
+        for entry in newly_paused_entries:
+            self._push_job_liveness_heartbeat(entry)
 
         # Prune handles that exited concurrently.
         paused_handles[:] = [h for h in paused_handles if h.is_running]
@@ -3369,7 +3405,18 @@ class WorkerAgent:
         supports_line = has_var_kw or "last_log_line" in params
         supports_phase = has_var_kw or "phase" in params
         supports_contended = has_var_kw or "contended_midrun" in params
-        if not supports_out and not supports_line and not supports_phase and not supports_contended:
+        supports_paused_since = has_var_kw or "paused_since" in params
+        supports_paused_sec = has_var_kw or "paused_sec" in params
+        supports_paused_count = has_var_kw or "paused_count" in params
+        if (
+            not supports_out
+            and not supports_line
+            and not supports_phase
+            and not supports_contended
+            and not supports_paused_since
+            and not supports_paused_sec
+            and not supports_paused_count
+        ):
             return {}
 
         with self._state_lock:
@@ -3379,6 +3426,10 @@ class WorkerAgent:
             phase_val = entry.phase
             contended_val = bool(entry.contended_midrun)
 
+        is_handle_paused = False
+        paused_since_val: float | None = None
+        paused_sec_val: float | None = None
+        paused_count_val: int | None = None
         if handle is not None:
             handle_newer_or_equal = True
             h_out = getattr(handle, "last_output_at", None)
@@ -3398,16 +3449,49 @@ class WorkerAgent:
                 cleaned = sanitize_log_line(h_line)
                 if cleaned:
                     last_line = cleaned
+            if bool(getattr(handle, "is_running", False)) and bool(getattr(handle, "is_paused", False)):
+                is_handle_paused = True
+                raw_ps = getattr(handle, "paused_since", None)
+                if raw_ps is not None and not isinstance(raw_ps, bool):
+                    try:
+                        val_ps = float(raw_ps)
+                        if math.isfinite(val_ps):
+                            paused_since_val = val_ps
+                    except (TypeError, ValueError):
+                        pass
+            raw_psec = getattr(handle, "paused_sec", None)
+            if raw_psec is not None and not isinstance(raw_psec, bool):
+                try:
+                    val_psec = float(raw_psec)
+                    if math.isfinite(val_psec) and val_psec >= 0.0:
+                        paused_sec_val = val_psec
+                except (TypeError, ValueError):
+                    pass
+            raw_pcnt = getattr(handle, "paused_count", None)
+            if raw_pcnt is not None and not isinstance(raw_pcnt, bool):
+                try:
+                    val_pcnt = int(raw_pcnt)
+                    if val_pcnt >= 0:
+                        paused_count_val = val_pcnt
+                except (TypeError, ValueError):
+                    pass
 
+        effective_phase = "paused" if is_handle_paused else phase_val
         extra_kw: dict[str, Any] = {}
         if supports_out and last_out is not None:
             extra_kw["last_output_at"] = last_out
         if supports_line and last_line is not None:
             extra_kw["last_log_line"] = last_line
-        if supports_phase and phase_val in ("quiescing", "running"):
-            extra_kw["phase"] = phase_val
+        if supports_phase and effective_phase in ("quiescing", "running", "paused"):
+            extra_kw["phase"] = effective_phase
         if supports_contended and contended_val:
             extra_kw["contended_midrun"] = True
+        if supports_paused_since and is_handle_paused and paused_since_val is not None:
+            extra_kw["paused_since"] = paused_since_val
+        if supports_paused_sec and paused_sec_val is not None and (is_handle_paused or paused_sec_val > 0.0):
+            extra_kw["paused_sec"] = paused_sec_val
+        if supports_paused_count and paused_count_val is not None and (is_handle_paused or paused_count_val > 0):
+            extra_kw["paused_count"] = paused_count_val
         return extra_kw
 
     def _trigger_job_abort(self, entry: _ActiveJob, *, fencing: bool) -> None:
@@ -3642,6 +3726,23 @@ class WorkerAgent:
         else:
             cltm = None
 
+        paused_sec = (
+            round(min(duration_sec, max(0.0, float(exec_receipt.paused_s))), 3)
+            if exec_receipt is not None
+            else 0.0
+        )
+        paused_count = int(exec_receipt.paused_count) if exec_receipt is not None else 0
+        exec_duration_sec = (
+            round(max(0.0, float(exec_receipt.exec_duration_s)), 3)
+            if (exec_receipt is not None and exec_receipt.exec_duration_s is not None)
+            else round(max(0.0, duration_sec - paused_sec), 3)
+        )
+        timed_out_while_paused = bool(
+            state == str(JobState.TIMED_OUT)
+            and exec_receipt is not None
+            and bool(exec_receipt.paused_at_exit)
+        )
+
         merged_extra: dict[str, Any] = {}
         if exec_receipt is not None:
             merged_extra.update(
@@ -3649,10 +3750,15 @@ class WorkerAgent:
                     "end_pgrp_footprint_mib": exec_receipt.end_pgrp_footprint_mib,
                     "log_bytes_written": exec_receipt.log_bytes_written,
                     "log_truncated": exec_receipt.log_truncated,
-                    "paused_count": exec_receipt.paused_count,
+                    "paused_count": paused_count,
+                    "paused_sec": paused_sec,
+                    "exec_duration_sec": exec_duration_sec,
+                    "paused_at_exit": bool(exec_receipt.paused_at_exit),
                     "placement_warnings": list(exec_receipt.placement_warnings),
                 }
             )
+            if timed_out_while_paused:
+                merged_extra["timed_out_while_paused"] = True
         if (
             pre_sample is not None
             and post_sample is not None
@@ -3684,6 +3790,10 @@ class WorkerAgent:
             started_at=started_at,
             finished_at=finished_at,
             duration_sec=duration_sec,
+            exec_duration_sec=exec_duration_sec,
+            paused_sec=paused_sec,
+            paused_count=paused_count,
+            timed_out_while_paused=timed_out_while_paused,
             queue_wait_sec=queue_wait_sec,
             swap_start_mib=swap_start,
             swap_end_mib=swap_end,

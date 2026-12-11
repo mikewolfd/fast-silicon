@@ -6601,6 +6601,323 @@ def test_agent_auto_discovers_and_evicts_registered_loopback_server_fs_dfwu(
         srv_thread.join(timeout=2.0)
 
 
+def test_agent_live_status_scheduler_pause_and_timeout_receipt_fs_d9i1(tmp_path: Path) -> None:
+    """End-to-end fake-clock test: live status identifies scheduler pause and timeout receipt splits exec vs paused time (fs-d9i1)."""
+    from fast_worker.cli import (
+        _format_pause_timeout_detail,
+        _format_receipt_text,
+        _format_status_text,
+    )
+    from fast_worker.executor import JobExecutor
+    from fast_worker.models import JobReceipt, NodeCapabilities
+    from fast_worker.protocol import ClusterStatus, JobHeartbeatPayload, LeaseHeartbeatResult
+    from fast_worker.scheduler import estimate_queue_etas
+    from fast_worker.store import StateStore
+
+    class _FakeClock:
+        def __init__(self, mono: float = 2000.0, wall: float = 1700010000.0) -> None:
+            self._lock = threading.Lock()
+            self._mono = mono
+            self._wall = wall
+
+        def monotonic(self) -> float:
+            with self._lock:
+                return self._mono
+
+        def time(self) -> float:
+            with self._lock:
+                return self._wall
+
+        def advance(self, seconds: float) -> None:
+            with self._lock:
+                self._mono += seconds
+                self._wall += seconds
+
+    clock = _FakeClock()
+    store = StateStore(tmp_path / "state.db")
+    try:
+        node_id = "m4-d9i1"
+        store.register_node(
+            node_id,
+            NodeCapabilities(os="darwin", arch="arm64", chip_family="M4 Pro", mem_gb=48.0, cpu_cores=14),
+            now=clock.time(),
+        )
+        job_rec = store.submit_job(
+            JobSpec.from_profile(
+                Profile.CPU,
+                cmd=[sys.executable, "-c", "import sys, time; print('started', flush=True); time.sleep(60)"],
+                cwd=str(tmp_path),
+                pausable=True,
+                timeout_sec=600.0,
+                est_sec=120.0,
+                label="gateway-cpu-paused-timeout",
+            ),
+            now=clock.time(),
+        )
+
+        class _StoreBridgeClient:
+            def __init__(self) -> None:
+                self.lock = threading.Lock()
+                self.claimed_once = False
+
+            def register_node(
+                self,
+                nid: str,
+                caps: Any,
+                *,
+                config: Any = None,
+                telemetry: Any = None,
+            ) -> Any:
+                return store.register_node(nid, caps, config=config, telemetry=telemetry, now=clock.time())
+
+            def heartbeat_node(self, nid: str, telemetry: Any, **kw: Any) -> Any:
+                return store.heartbeat_node(nid, telemetry, now=clock.time())
+
+            def claim_job(
+                self,
+                nid: str,
+                lease_ttl_sec: float = 30.0,
+                telemetry: Any = None,
+            ) -> ClaimResult:
+                with self.lock:
+                    if self.claimed_once:
+                        return ClaimResult(job=None, retry_after_sec=0.05)
+                    res = store.claim_next_job(
+                        nid,
+                        now=clock.time(),
+                        lease_ttl_sec=lease_ttl_sec,
+                        telemetry=telemetry,
+                    )
+                    if res.job is not None:
+                        self.claimed_once = True
+                    return res
+
+            def heartbeat_job(
+                self,
+                job_id: str,
+                nid: str,
+                fencing_token: int,
+                *,
+                lease_ttl_sec: float = 30.0,
+                last_output_at: float | None = None,
+                last_log_line: str | None = None,
+                phase: str | None = None,
+                contended_midrun: bool | None = None,
+                paused_since: float | None = None,
+                paused_sec: float | None = None,
+                paused_count: int | None = None,
+            ) -> LeaseHeartbeatResult:
+                # Exercise wire payload round-trip as well.
+                wire = JobHeartbeatPayload.from_dict(
+                    JobHeartbeatPayload(
+                        node_id=nid,
+                        fencing_token=fencing_token,
+                        lease_ttl_sec=lease_ttl_sec,
+                        last_output_at=last_output_at,
+                        last_log_line=last_log_line,
+                        phase=phase,
+                        contended_midrun=contended_midrun,
+                        paused_since=paused_since,
+                        paused_sec=paused_sec,
+                        paused_count=paused_count,
+                    ).to_dict()
+                )
+                res = store.renew_lease(
+                    job_id,
+                    wire.node_id,
+                    wire.fencing_token,
+                    now=clock.time(),
+                    lease_ttl_sec=wire.lease_ttl_sec,
+                    last_output_at=wire.last_output_at,
+                    last_log_line=wire.last_log_line,
+                    phase=wire.phase,
+                    contended_midrun=wire.contended_midrun,
+                    paused_since=wire.paused_since,
+                    paused_sec=wire.paused_sec,
+                    paused_count=wire.paused_count,
+                )
+                return LeaseHeartbeatResult(
+                    abort=bool(res["abort"]),
+                    cancel_requested=bool(res["cancel_requested"]),
+                    preempt_requested=bool(res.get("preempt_requested", False)),
+                    preempted_by=res.get("preempted_by"),
+                    lease_expires_at=res["lease_expires_at"],
+                )
+
+            def append_job_logs(self, job_id: str, nid: str, fencing_token: int, data: str, **kw: Any) -> dict[str, Any]:
+                return {"bytes_written": len(data)}
+
+            def complete_job(
+                self,
+                job_id: str,
+                nid: str,
+                fencing_token: int,
+                *,
+                state: JobState | str,
+                exit_code: int | None = None,
+                failure_reason: str | None = None,
+                receipt: dict[str, Any] | None = None,
+                artifact_ids: list[str] | None = None,
+            ) -> JobRecord:
+                return store.complete_job(
+                    job_id,
+                    nid,
+                    fencing_token,
+                    state=state,
+                    exit_code=exit_code,
+                    failure_reason=failure_reason,
+                    receipt=receipt,
+                    now=clock.time(),
+                    artifact_ids=artifact_ids,
+                )
+
+            def get_job(self, job_id: str) -> JobRecord:
+                return store.get_job(job_id)
+
+        client = _StoreBridgeClient()
+        probe = FakeProbe()
+        probe.update_sample(free_uma_gb=32.0, agx_device_util_pct=0.0)
+        probe.set_processes([])
+        real_exec = JobExecutor(monotonic_fn=clock.monotonic, time_fn=clock.time)
+        agent = WorkerAgent(
+            client,  # type: ignore[arg-type]
+            AgentConfig(
+                node_id=node_id,
+                state_dir=tmp_path / "agent-state",
+                legacy_gpu_lock_path=None,
+                claim_poll_sec=0.02,
+                burden_interval_sec=0.1,
+                lease_ttl_sec=3600.0,
+            ),
+            probe=probe,
+            executor=real_exec,
+        )
+        agent.start()
+        paused_handles: list[Any] = []
+        try:
+            _wait_until(
+                lambda: (
+                    job_rec.job_id in agent._active_jobs
+                    and agent._active_jobs[job_rec.job_id].handle is not None
+                    and agent._active_jobs[job_rec.job_id].phase == "running"
+                ),
+                timeout=5.0,
+                message="pausable CPU job did not reach running phase",
+            )
+
+            # 1. Run 50s -> scheduler pause #1 (120s).
+            clock.advance(50.0)
+            remaining = agent._pause_eligible_cpu_jobs(paused_handles)
+            assert remaining == []
+            assert len(paused_handles) == 1
+
+            # Immediately reflected in live store & CLI status as scheduler-paused (not running+idle).
+            live_p1 = store.get_job(job_rec.job_id)
+            assert live_p1.state == JobState.RUNNING
+            assert live_p1.phase == "paused"
+            assert live_p1.paused_count == 1
+            assert live_p1.paused_since == pytest.approx(clock.time(), abs=0.1)
+
+            clock.advance(120.0)
+            nodes = store.list_nodes()
+            queues = store.list_queues()
+            queues_map = {q.name: q for q in queues}
+            etas_p1 = estimate_queue_etas([live_p1], queues_map, nodes, clock.time())
+            status_p1 = _format_status_text(
+                ClusterStatus(
+                    nodes=nodes,
+                    queues=queues,
+                    jobs=[live_p1],
+                    etas=etas_p1,
+                    server_time=clock.time(),
+                )
+            )
+            assert "paused" in status_p1
+            assert "scheduler-paused (2m)" in status_p1
+            assert "idle=" not in status_p1
+
+            # 2. Resume -> live status returns to running and records prior paused time without false overrun.
+            agent._resume_handles(paused_handles)
+            live_resumed = store.get_job(job_rec.job_id)
+            assert live_resumed.phase == "running"
+            assert live_resumed.paused_since is None
+            assert live_resumed.paused_sec == pytest.approx(120.0, abs=0.1)
+            assert live_resumed.paused_count == 1
+            etas_resumed = estimate_queue_etas([live_resumed], queues_map, nodes, clock.time())
+            assert etas_resumed[job_rec.job_id]["overrun_sec"] == 0.0
+            status_resumed = _format_status_text(
+                ClusterStatus(
+                    nodes=nodes,
+                    queues=queues,
+                    jobs=[live_resumed],
+                    etas=etas_resumed,
+                    server_time=clock.time(),
+                )
+            )
+            assert "paused=2m" in status_resumed
+            assert "overrun" not in status_resumed
+
+            # 3. Run 30s -> scheduler pause #2 -> advance 400s to hit 600s wall deadline while paused.
+            clock.advance(30.0)
+            agent._pause_eligible_cpu_jobs(paused_handles)
+            live_p2 = store.get_job(job_rec.job_id)
+            assert live_p2.phase == "paused"
+            assert live_p2.paused_count == 2
+            status_p2 = _format_status_text(
+                ClusterStatus(
+                    nodes=nodes,
+                    queues=queues,
+                    jobs=[live_p2],
+                    etas=estimate_queue_etas([live_p2], queues_map, nodes, clock.time() + 40.0),
+                    server_time=clock.time() + 40.0,
+                )
+            )
+            assert "scheduler-paused (40s)" in status_p2
+            assert "pauses=2" in status_p2
+
+            clock.advance(400.0)
+            _wait_until(
+                lambda: store.get_job(job_rec.job_id).state == JobState.TIMED_OUT,
+                timeout=5.0,
+                message="job did not finalize as timed_out during second pause",
+            )
+
+            final = store.get_job(job_rec.job_id)
+            assert final.state == JobState.TIMED_OUT
+            assert final.failure_reason == "timed_out"
+            assert final.phase is None
+            assert final.paused_since is None
+            assert final.receipt is not None
+
+            rec = JobReceipt.from_dict(final.receipt)
+            assert rec.duration_sec == pytest.approx(600.0, abs=0.1)
+            assert rec.paused_sec == pytest.approx(520.0, abs=0.1)
+            assert rec.exec_duration_sec == pytest.approx(80.0, abs=0.1)
+            assert rec.paused_count == 2
+            assert rec.timed_out_while_paused is True
+            assert rec.extra["paused_sec"] == pytest.approx(520.0, abs=0.1)
+            assert rec.extra["exec_duration_sec"] == pytest.approx(80.0, abs=0.1)
+            assert rec.extra["timed_out_while_paused"] is True
+
+            receipt_txt = _format_receipt_text(final.receipt)
+            assert "exec_duration_sec: 80.0" in receipt_txt
+            assert "paused_sec: 520.0" in receipt_txt
+            assert "paused_count: 2" in receipt_txt
+            assert "timed_out_while_paused: True" in receipt_txt
+
+            detail = _format_pause_timeout_detail(final)
+            assert detail is not None
+            assert "exec=80.0s" in detail
+            assert "scheduler_paused=520.0s" in detail
+            assert "2 pauses" in detail
+            assert "timed out while paused" in detail
+        finally:
+            agent.shutdown(grace_sec=1.0)
+    finally:
+        store.close()
+
+
+
 
 
 

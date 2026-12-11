@@ -1088,6 +1088,9 @@ class JobRecord:
     last_output_at: float | None = None
     last_log_line: str | None = None
     phase: str | None = None
+    paused_since: float | None = None
+    paused_sec: float = 0.0
+    paused_count: int = 0
     last_probe_at: float | None = None
     contended_midrun: bool = False
     prior_receipts: list[dict[str, Any]] = field(default_factory=list)
@@ -1327,6 +1330,11 @@ class JobRecord:
             ),
             "last_log_line": self.last_log_line,
             "phase": self.phase,
+            "paused_since": (
+                float(self.paused_since) if self.paused_since is not None else None
+            ),
+            "paused_sec": float(self.paused_sec),
+            "paused_count": int(self.paused_count),
             "last_probe_at": (
                 float(self.last_probe_at) if self.last_probe_at is not None else None
             ),
@@ -1388,6 +1396,13 @@ class JobRecord:
         raw_phase = data.get("phase")
         if raw_phase is not None and not isinstance(raw_phase, str):
             _raise_validation("phase must be a string or None")
+        paused_since = _parse_float(
+            data.get("paused_since"), "paused_since", allow_none=True
+        )
+        paused_sec = _parse_float(data.get("paused_sec", 0.0), "paused_sec")
+        assert paused_sec is not None
+        paused_count = _parse_int(data.get("paused_count", 0), "paused_count")
+        assert paused_count is not None
         contended_midrun = _parse_strict_bool(
             data.get("contended_midrun", False), "contended_midrun"
         )
@@ -1435,6 +1450,9 @@ class JobRecord:
             ),
             last_log_line=sanitize_log_line(raw_log_line),
             phase=raw_phase.strip() if isinstance(raw_phase, str) and raw_phase.strip() else None,
+            paused_since=paused_since,
+            paused_sec=max(0.0, float(paused_sec)),
+            paused_count=max(0, int(paused_count)),
             last_probe_at=_parse_float(
                 data.get("last_probe_at"), "last_probe_at", allow_none=True
             ),
@@ -2301,6 +2319,10 @@ class JobReceipt:
     started_at: float | None = None
     finished_at: float | None = None
     duration_sec: float | None = None
+    exec_duration_sec: float | None = None
+    paused_sec: float = 0.0
+    paused_count: int = 0
+    timed_out_while_paused: bool = False
     queue_wait_sec: float | None = None
     swap_start_mib: float | None = None
     swap_end_mib: float | None = None
@@ -2343,6 +2365,10 @@ class JobReceipt:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "duration_sec": self.duration_sec,
+            "exec_duration_sec": self.exec_duration_sec,
+            "paused_sec": float(self.paused_sec),
+            "paused_count": int(self.paused_count),
+            "timed_out_while_paused": bool(self.timed_out_while_paused),
             "queue_wait_sec": self.queue_wait_sec,
             "swap_start_mib": self.swap_start_mib,
             "swap_end_mib": self.swap_end_mib,
@@ -2395,6 +2421,32 @@ class JobReceipt:
         assert quiescence_contenders_start is not None
         demotions_count = _parse_int(data.get("demotions_count", 0), "demotions_count")
         assert demotions_count is not None
+        raw_paused_count = data.get("paused_count")
+        if raw_paused_count is None and "paused_count" in raw_extra:
+            raw_paused_count = raw_extra.get("paused_count")
+        paused_count = _parse_int(
+            0 if raw_paused_count is None else raw_paused_count, "paused_count"
+        )
+        assert paused_count is not None
+        raw_paused_sec = data.get("paused_sec")
+        if raw_paused_sec is None and "paused_sec" in raw_extra:
+            raw_paused_sec = raw_extra.get("paused_sec")
+        paused_sec = _parse_float(
+            0.0 if raw_paused_sec is None else raw_paused_sec, "paused_sec"
+        )
+        assert paused_sec is not None
+        raw_exec_dur = data.get("exec_duration_sec")
+        if raw_exec_dur is None and "exec_duration_sec" in raw_extra:
+            raw_exec_dur = raw_extra.get("exec_duration_sec")
+        exec_duration_sec = _parse_float(
+            raw_exec_dur, "exec_duration_sec", allow_none=True
+        )
+        raw_towp = data.get("timed_out_while_paused")
+        if raw_towp is None and "timed_out_while_paused" in raw_extra:
+            raw_towp = raw_extra.get("timed_out_while_paused")
+        timed_out_while_paused = _parse_strict_bool(
+            False if raw_towp is None else raw_towp, "timed_out_while_paused"
+        )
         return cls(
             schema_version=str(data.get("schema_version", RECEIPT_SCHEMA_VERSION)),
             job_id=str(data.get("job_id", "")),
@@ -2415,6 +2467,10 @@ class JobReceipt:
             duration_sec=_parse_float(
                 data.get("duration_sec"), "duration_sec", allow_none=True
             ),
+            exec_duration_sec=exec_duration_sec,
+            paused_sec=max(0.0, float(paused_sec)),
+            paused_count=max(0, int(paused_count)),
+            timed_out_while_paused=timed_out_while_paused,
             queue_wait_sec=_parse_float(
                 data.get("queue_wait_sec"), "queue_wait_sec", allow_none=True
             ),

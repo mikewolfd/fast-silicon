@@ -358,6 +358,9 @@ class JobHeartbeatPayload:
     last_log_line: str | None = None
     phase: str | None = None
     contended_midrun: bool | None = None
+    paused_since: float | None = None
+    paused_sec: float | None = None
+    paused_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -373,6 +376,12 @@ class JobHeartbeatPayload:
             payload["phase"] = str(self.phase)
         if self.contended_midrun is not None:
             payload["contended_midrun"] = bool(self.contended_midrun)
+        if self.paused_since is not None:
+            payload["paused_since"] = float(self.paused_since)
+        if self.paused_sec is not None:
+            payload["paused_sec"] = float(self.paused_sec)
+        if self.paused_count is not None:
+            payload["paused_count"] = int(self.paused_count)
         return payload
 
     @classmethod
@@ -401,6 +410,18 @@ class JobHeartbeatPayload:
         raw_contended = data.get("contended_midrun")
         if raw_contended is not None and not isinstance(raw_contended, bool):
             raise ValidationError("contended_midrun must be a boolean or None")
+        paused_since = _wire_float(
+            data.get("paused_since"), "paused_since", allow_none=True
+        )
+        paused_sec = _wire_float(
+            data.get("paused_sec"), "paused_sec", allow_none=True
+        )
+        raw_paused_count = data.get("paused_count")
+        paused_count = (
+            _wire_int(raw_paused_count, "paused_count")
+            if raw_paused_count is not None
+            else None
+        )
         return cls(
             node_id=node_id,
             fencing_token=fencing_token,
@@ -409,6 +430,9 @@ class JobHeartbeatPayload:
             last_log_line=sanitize_log_line(raw_line),
             phase=raw_phase.strip() if isinstance(raw_phase, str) and raw_phase.strip() else None,
             contended_midrun=raw_contended,
+            paused_since=paused_since,
+            paused_sec=max(0.0, paused_sec) if paused_sec is not None else None,
+            paused_count=max(0, paused_count) if paused_count is not None else None,
         )
 
 
@@ -861,6 +885,9 @@ class CoordinatorClient(Protocol):
         last_log_line: str | None = None,
         phase: str | None = None,
         contended_midrun: bool | None = None,
+        paused_since: float | None = None,
+        paused_sec: float | None = None,
+        paused_count: int | None = None,
     ) -> LeaseHeartbeatResult:
         """POST /v1/jobs/{job_id}/heartbeat."""
         ...

@@ -263,6 +263,9 @@ class ExecutionReceipt:
     log_truncated: bool = False
     demoted_count: int = 0
     paused_count: int = 0
+    paused_s: float = 0.0
+    exec_duration_s: float | None = None
+    paused_at_exit: bool = False
     last_output_at: float | None = None
     last_log_line: str | None = None
 
@@ -291,6 +294,9 @@ class ExecutionReceipt:
             "log_truncated": self.log_truncated,
             "demoted_count": self.demoted_count,
             "paused_count": self.paused_count,
+            "paused_s": self.paused_s,
+            "exec_duration_s": self.exec_duration_s,
+            "paused_at_exit": self.paused_at_exit,
             "last_output_at": self.last_output_at,
             "last_log_line": self.last_log_line,
         }
@@ -322,6 +328,13 @@ class ExecutionReceipt:
             log_truncated=bool(data.get("log_truncated", False)),
             demoted_count=int(data.get("demoted_count", 0)),
             paused_count=int(data.get("paused_count", 0)),
+            paused_s=float(data.get("paused_s", 0.0)),
+            exec_duration_s=(
+                float(data["exec_duration_s"])
+                if data.get("exec_duration_s") is not None
+                else None
+            ),
+            paused_at_exit=bool(data.get("paused_at_exit", False)),
             last_output_at=(float(last_out_raw) if last_out_raw is not None else None),
             last_log_line=(str(last_line_raw) if last_line_raw is not None else None),
         )
@@ -346,16 +359,26 @@ class CappedLogWriter:
         started_mono: float | None = None,
         on_output_liveness: Callable[[float, str], None] | None = None,
         liveness_throttle_sec: float = DEFAULT_LIVENESS_THROTTLE_SEC,
+        monotonic_fn: Callable[[], float] | None = None,
+        time_fn: Callable[[], float] | None = None,
     ) -> None:
         self._log_path = Path(log_path)
         self._max_log_bytes = max(0, int(max_log_bytes))
         self._file_obj: BinaryIO | None = file_obj
+        self._monotonic_fn = monotonic_fn
+        self._time_fn = time_fn
         self._bytes_written = 0
         self._job_bytes_written = 0
         self._truncated = False
-        self._last_output_at: float = float(started_at) if started_at is not None else time.time()
+        self._last_output_at: float = (
+            float(started_at)
+            if started_at is not None
+            else (time_fn() if time_fn is not None else time.time())
+        )
         self._last_output_mono: float = (
-            float(started_mono) if started_mono is not None else time.monotonic()
+            float(started_mono)
+            if started_mono is not None
+            else (monotonic_fn() if monotonic_fn is not None else time.monotonic())
         )
         self._last_log_line: str | None = None
         self._on_output_liveness: Callable[[float, str], None] | None = on_output_liveness
@@ -497,8 +520,8 @@ class CappedLogWriter:
                     if not chunk:
                         break
 
-                    now_mono = time.monotonic()
-                    now_wall = time.time()
+                    now_mono = self._monotonic_fn() if self._monotonic_fn is not None else time.monotonic()
+                    now_wall = self._time_fn() if self._time_fn is not None else time.time()
                     completed_line = self._extract_last_completed_line(chunk, line_buf)
 
                     with self._lock:
@@ -843,6 +866,8 @@ class RunningProcessHandle:
         started_mono: float,
         effective_mem_limit_gb: float | None,
         on_output_liveness: Callable[[float, str], None] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
+        time_fn: Callable[[], float] | None = None,
     ) -> None:
         self._spec = spec
         self._plan = plan
@@ -858,6 +883,8 @@ class RunningProcessHandle:
         self._started_at = started_at
         self._started_mono = started_mono
         self._effective_mem_limit_gb = effective_mem_limit_gb
+        self._monotonic_fn = monotonic_fn
+        self._time_fn = time_fn
 
         self._state_lock = threading.Lock()
         self._policy_lock = threading.Lock()
@@ -868,6 +895,9 @@ class RunningProcessHandle:
         self._done = False
         self._paused = False
         self._pause_started_mono: float | None = None
+        self._pause_started_at: float | None = None
+        self._paused_total_sec: float = 0.0
+        self._paused_at_exit = False
         self._stall_last_output_mono: float = started_mono
         self._stall_anchor_mono: float = started_mono
         self._demoted = False
@@ -905,10 +935,51 @@ class RunningProcessHandle:
         with self._state_lock:
             return not self._done
 
+    def _monotonic(self) -> float:
+        return self._monotonic_fn() if self._monotonic_fn is not None else time.monotonic()
+
+    def _now(self) -> float:
+        return self._time_fn() if self._time_fn is not None else time.time()
+
     @property
     def is_paused(self) -> bool:
         with self._state_lock:
             return self._paused
+
+    @property
+    def paused_since(self) -> float | None:
+        with self._state_lock:
+            return self._pause_started_at if self._paused else None
+
+    @property
+    def paused_count(self) -> int:
+        with self._state_lock:
+            return self._paused_count
+
+    @property
+    def paused_sec(self) -> float:
+        now_m = self._monotonic()
+        with self._state_lock:
+            total = self._paused_total_sec
+            if self._paused and self._pause_started_mono is not None:
+                total += max(0.0, now_m - self._pause_started_mono)
+            return round(max(0.0, total), 3)
+
+    def _close_active_pause_locked(
+        self,
+        now_mono: float,
+        *,
+        mark_paused_at_exit: bool = False,
+    ) -> None:
+        if not self._paused:
+            return
+        if mark_paused_at_exit:
+            self._paused_at_exit = True
+        if self._pause_started_mono is not None:
+            self._paused_total_sec += max(0.0, now_mono - self._pause_started_mono)
+            self._pause_started_mono = None
+        self._pause_started_at = None
+        self._paused = False
 
     @property
     def is_demoted(self) -> bool:
@@ -963,7 +1034,8 @@ class RunningProcessHandle:
                     if cur_out_mono > self._stall_last_output_mono:
                         self._stall_last_output_mono = cur_out_mono
                         self._stall_anchor_mono = cur_out_mono
-                    self._pause_started_mono = time.monotonic()
+                    self._pause_started_mono = self._monotonic()
+                    self._pause_started_at = self._now()
                     self._paused_count += 1
                 self._paused = True
             return sent
@@ -974,14 +1046,17 @@ class RunningProcessHandle:
                 return False
             sent = self._placement.resume_pgid(self._pgid)
             if self._paused:
-                now_m = time.monotonic()
+                now_m = self._monotonic()
                 cur_out_mono = self._log_writer.last_output_mono
                 if cur_out_mono > self._stall_last_output_mono:
                     self._stall_last_output_mono = cur_out_mono
                     self._stall_anchor_mono = now_m
                 elif self._pause_started_mono is not None:
                     self._stall_anchor_mono += max(0.0, now_m - self._pause_started_mono)
+                if self._pause_started_mono is not None:
+                    self._paused_total_sec += max(0.0, now_m - self._pause_started_mono)
                 self._pause_started_mono = None
+                self._pause_started_at = None
             self._paused = False
             return sent
 
@@ -1155,6 +1230,10 @@ class RunningProcessHandle:
                         self._terminating = True
                     polled = self._proc.poll()
                     if polled is not None:
+                        with self._state_lock:
+                            self._close_active_pause_locked(
+                                self._monotonic(), mark_paused_at_exit=True
+                            )
                         exit_code = polled
                         break
                     with self._state_lock:
@@ -1163,14 +1242,18 @@ class RunningProcessHandle:
                 if self._cancel_event.is_set():
                     with self._state_lock:
                         self._terminating = True
+                        self._close_active_pause_locked(
+                            self._monotonic(), mark_paused_at_exit=True
+                        )
                         failure_reason = self._cancel_reason or "cancelled"
                     termination_trigger = "cancelled"
                     break
 
-                now_mono = time.monotonic()
+                now_mono = self._monotonic()
                 if timeout_deadline is not None and now_mono >= timeout_deadline:
                     with self._state_lock:
                         self._terminating = True
+                        self._close_active_pause_locked(now_mono, mark_paused_at_exit=True)
                     termination_trigger = "timed_out"
                     failure_reason = "timed_out"
                     break
@@ -1202,15 +1285,16 @@ class RunningProcessHandle:
                     if mem_limit_mib is not None and fp_mib > mem_limit_mib:
                         with self._state_lock:
                             self._terminating = True
+                            self._close_active_pause_locked(now_mono, mark_paused_at_exit=True)
                         termination_trigger = "mem_limit_exceeded"
                         failure_reason = "mem_limit_exceeded"
                         break
 
-                sleep_s = min(_POLL_SLICE_SEC, max(0.005, next_watchdog_mono - time.monotonic()))
+                sleep_s = min(_POLL_SLICE_SEC, max(0.005, next_watchdog_mono - self._monotonic()))
                 if timeout_deadline is not None:
-                    sleep_s = min(sleep_s, max(0.0, timeout_deadline - time.monotonic()))
+                    sleep_s = min(sleep_s, max(0.0, timeout_deadline - self._monotonic()))
                 if stall_deadline is not None:
-                    sleep_s = min(sleep_s, max(0.0, stall_deadline - time.monotonic()))
+                    sleep_s = min(sleep_s, max(0.0, stall_deadline - self._monotonic()))
                 self._cancel_event.wait(timeout=sleep_s)
 
             # Lock out concurrent pause/resume/demote/promote before teardown or lock release.
@@ -1270,8 +1354,9 @@ class RunningProcessHandle:
             if self._lock_guard is not None:
                 self._lock_guard.release()
 
-            finished_at = time.time()
-            duration_s = max(0.0, time.monotonic() - self._started_mono)
+            finished_at = self._now()
+            finish_mono = self._monotonic()
+            duration_s = max(0.0, finish_mono - self._started_mono)
 
             if termination_trigger == "cancelled":
                 state = "cancelled"
@@ -1300,10 +1385,13 @@ class RunningProcessHandle:
                     final_reason = "unknown_failure"
 
             with self._state_lock:
-                self._paused = False
+                self._close_active_pause_locked(finish_mono, mark_paused_at_exit=True)
                 self._demoted = False
                 demoted_count = self._demoted_count
                 paused_count = self._paused_count
+                paused_s = round(min(duration_s, max(0.0, self._paused_total_sec)), 3)
+                exec_duration_s = round(max(0.0, duration_s - paused_s), 3)
+                paused_at_exit = bool(self._paused_at_exit)
                 self._receipt = ExecutionReceipt(
                     schema_version=RECEIPT_SCHEMA_VERSION,
                     job_id=self._spec.job_id,
@@ -1330,6 +1418,9 @@ class RunningProcessHandle:
                     log_truncated=self._log_writer.truncated,
                     demoted_count=demoted_count,
                     paused_count=paused_count,
+                    paused_s=paused_s,
+                    exec_duration_s=exec_duration_s,
+                    paused_at_exit=paused_at_exit,
                     last_output_at=self._log_writer.last_output_at,
                     last_log_line=self._log_writer.last_log_line,
                 )
@@ -1340,10 +1431,18 @@ class RunningProcessHandle:
 class JobExecutor:
     """Process-group job executor coordinating placement, legacy locks, and lifecycle."""
 
-    def __init__(self, placement_backend: PlacementBackend | None = None) -> None:
+    def __init__(
+        self,
+        placement_backend: PlacementBackend | None = None,
+        *,
+        monotonic_fn: Callable[[], float] | None = None,
+        time_fn: Callable[[], float] | None = None,
+    ) -> None:
         self._placement: PlacementBackend = (
             placement_backend if placement_backend is not None else create_placement_backend()
         )
+        self._monotonic_fn = monotonic_fn
+        self._time_fn = time_fn
 
     @property
     def placement_backend(self) -> PlacementBackend:
@@ -1423,10 +1522,12 @@ class JobExecutor:
                 max_log_bytes=spec.max_log_bytes,
                 file_obj=log_file,
                 on_output_liveness=effective_liveness_cb,
+                monotonic_fn=self._monotonic_fn,
+                time_fn=self._time_fn,
             )
 
-            started_at = time.time()
-            started_mono = time.monotonic()
+            started_at = self._time_fn() if self._time_fn is not None else time.time()
+            started_mono = self._monotonic_fn() if self._monotonic_fn is not None else time.monotonic()
             log_writer.set_start_timestamps(started_at, started_mono)
             proc = subprocess.Popen(
                 full_cmd,
@@ -1467,6 +1568,8 @@ class JobExecutor:
                 started_at=started_at,
                 started_mono=started_mono,
                 effective_mem_limit_gb=effective_mem_limit_gb,
+                monotonic_fn=self._monotonic_fn,
+                time_fn=self._time_fn,
             )
         except BaseException:
             if proc is not None:

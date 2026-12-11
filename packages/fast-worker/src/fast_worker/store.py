@@ -188,6 +188,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     last_output_at REAL,
     last_log_line TEXT,
     phase TEXT,
+    paused_since REAL,
+    paused_sec REAL NOT NULL DEFAULT 0.0,
+    paused_count INTEGER NOT NULL DEFAULT 0,
     last_probe_at REAL,
     contended_midrun INTEGER NOT NULL DEFAULT 0,
     prior_receipts_json TEXT NOT NULL DEFAULT '[]',
@@ -443,6 +446,9 @@ class StateStore:
                     ("last_output_at", "REAL"),
                     ("last_log_line", "TEXT"),
                     ("phase", "TEXT"),
+                    ("paused_since", "REAL"),
+                    ("paused_sec", "REAL NOT NULL DEFAULT 0.0"),
+                    ("paused_count", "INTEGER NOT NULL DEFAULT 0"),
                     ("last_probe_at", "REAL"),
                     ("contended_midrun", "INTEGER NOT NULL DEFAULT 0"),
                     ("prior_receipts_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -636,6 +642,9 @@ class StateStore:
         raw_last_output = row["last_output_at"] if "last_output_at" in row_keys else None
         raw_last_line = row["last_log_line"] if "last_log_line" in row_keys else None
         raw_phase = row["phase"] if "phase" in row_keys else None
+        raw_paused_since = row["paused_since"] if "paused_since" in row_keys else None
+        raw_paused_sec = row["paused_sec"] if "paused_sec" in row_keys else None
+        raw_paused_count = row["paused_count"] if "paused_count" in row_keys else None
         raw_last_probe = row["last_probe_at"] if "last_probe_at" in row_keys else None
         raw_contended = (
             bool(row["contended_midrun"])
@@ -688,6 +697,11 @@ class StateStore:
             ),
             last_log_line=str(raw_last_line) if raw_last_line is not None else None,
             phase=str(raw_phase) if raw_phase is not None else None,
+            paused_since=(
+                float(raw_paused_since) if raw_paused_since is not None else None
+            ),
+            paused_sec=max(0.0, float(raw_paused_sec)) if raw_paused_sec is not None else 0.0,
+            paused_count=max(0, int(raw_paused_count)) if raw_paused_count is not None else 0,
             last_probe_at=(
                 float(raw_last_probe) if raw_last_probe is not None else None
             ),
@@ -1530,6 +1544,9 @@ class StateStore:
                     cancel_requested = 0,
                     failure_reason = NULL,
                     phase = ?,
+                    paused_since = NULL,
+                    paused_sec = 0.0,
+                    paused_count = 0,
                     contended_midrun = 0,
                     preempt_requested = 0
                 WHERE job_id = ? AND state = ?
@@ -1667,9 +1684,23 @@ class StateStore:
         last_log_line: str | None = None,
         phase: str | None = None,
         contended_midrun: bool | None = None,
+        paused_since: float | None = None,
+        paused_sec: float | None = None,
+        paused_count: int | None = None,
     ) -> dict[str, Any]:
         ttl_sec = _validate_lease_ttl(lease_ttl_sec)
         parsed_out = _validate_optional_finite_float(last_output_at, "last_output_at")
+        parsed_paused_since = _validate_optional_finite_float(paused_since, "paused_since")
+        parsed_paused_sec = _validate_optional_finite_float(paused_sec, "paused_sec")
+        if parsed_paused_sec is not None and parsed_paused_sec < 0.0:
+            raise ValidationError("paused_sec must be >= 0")
+        parsed_paused_count: int | None = None
+        if paused_count is not None:
+            if isinstance(paused_count, bool) or not isinstance(paused_count, int):
+                raise ValidationError("paused_count must be an integer or None")
+            if paused_count < 0:
+                raise ValidationError("paused_count must be >= 0")
+            parsed_paused_count = int(paused_count)
         if last_log_line is not None and not isinstance(last_log_line, str):
             raise ValidationError("last_log_line must be a string or None")
         if phase is not None and not isinstance(phase, str):
@@ -1701,11 +1732,26 @@ class StateStore:
                 if contended_midrun is True
                 else (False if contended_midrun is False else bool(job.contended_midrun))
             )
+            if next_phase == "paused":
+                next_paused_since = (
+                    parsed_paused_since
+                    if parsed_paused_since is not None
+                    else (job.paused_since if job.paused_since is not None else ts)
+                )
+            else:
+                next_paused_since = None
+            next_paused_sec = (
+                parsed_paused_sec if parsed_paused_sec is not None else float(job.paused_sec)
+            )
+            next_paused_count = (
+                parsed_paused_count if parsed_paused_count is not None else int(job.paused_count)
+            )
             tx.execute(
                 """
                 UPDATE jobs
                 SET lease_expires_at = ?, last_output_at = ?, last_log_line = ?,
-                    phase = ?, started_at = ?, contended_midrun = ?
+                    phase = ?, paused_since = ?, paused_sec = ?, paused_count = ?,
+                    started_at = ?, contended_midrun = ?
                 WHERE job_id = ?
                 """,
                 (
@@ -1713,6 +1759,9 @@ class StateStore:
                     next_out,
                     next_line,
                     next_phase,
+                    next_paused_since,
+                    next_paused_sec,
+                    next_paused_count,
                     next_started_at,
                     int(next_contended),
                     job_id,
@@ -1844,6 +1893,9 @@ class StateStore:
                         last_output_at = NULL,
                         last_log_line = NULL,
                         phase = NULL,
+                        paused_since = NULL,
+                        paused_sec = 0.0,
+                        paused_count = 0,
                         last_probe_at = ?,
                         contended_midrun = 0,
                         preempt_requested = 0,
@@ -2095,6 +2147,9 @@ class StateStore:
                         last_output_at = NULL,
                         last_log_line = NULL,
                         phase = NULL,
+                        paused_since = NULL,
+                        paused_sec = 0.0,
+                        paused_count = 0,
                         last_probe_at = ?,
                         contended_midrun = 0,
                         prior_receipts_json = ?
@@ -2142,6 +2197,9 @@ class StateStore:
                         last_output_at = NULL,
                         last_log_line = NULL,
                         phase = NULL,
+                        paused_since = NULL,
+                        paused_sec = 0.0,
+                        paused_count = 0,
                         contended_midrun = 0
                     WHERE job_id = ?
                     """,
@@ -2167,6 +2225,21 @@ class StateStore:
                     json.dumps(receipt_dict, sort_keys=True) if receipt_dict is not None else None
                 )
                 final_contended = bool(midrun_invalid)
+                final_paused_sec = float(job.paused_sec)
+                final_paused_count = int(job.paused_count)
+                if isinstance(receipt_dict, Mapping):
+                    raw_ps = receipt_dict.get("paused_sec")
+                    if raw_ps is not None and not isinstance(raw_ps, bool):
+                        try:
+                            final_paused_sec = max(0.0, float(raw_ps))
+                        except (TypeError, ValueError):
+                            pass
+                    raw_pc = receipt_dict.get("paused_count")
+                    if raw_pc is not None and not isinstance(raw_pc, bool):
+                        try:
+                            final_paused_count = max(0, int(raw_pc))
+                        except (TypeError, ValueError):
+                            pass
                 tx.execute(
                     """
                     UPDATE jobs
@@ -2178,6 +2251,9 @@ class StateStore:
                         receipt_json = ?,
                         artifact_ids_json = ?,
                         phase = NULL,
+                        paused_since = NULL,
+                        paused_sec = ?,
+                        paused_count = ?,
                         contended_midrun = ?,
                         prior_receipts_json = ?
                     WHERE job_id = ?
@@ -2189,6 +2265,8 @@ class StateStore:
                         failure_reason,
                         receipt_json,
                         json.dumps(merged_artifacts),
+                        final_paused_sec,
+                        final_paused_count,
                         int(final_contended),
                         json.dumps(prior_receipts, sort_keys=True),
                         job_id,
@@ -2238,7 +2316,10 @@ class StateStore:
                             failure_reason = 'lease_expired_requeued',
                             last_output_at = NULL,
                             last_log_line = NULL,
-                            phase = NULL
+                            phase = NULL,
+                            paused_since = NULL,
+                            paused_sec = 0.0,
+                            paused_count = 0
                         WHERE job_id = ?
                         """,
                         (str(JobState.QUEUED), next_token, ts, not_before, job.job_id),
@@ -2252,7 +2333,8 @@ class StateStore:
                             lease_expires_at = NULL,
                             fencing_token = ?,
                             failure_reason = 'lease_expired',
-                            phase = NULL
+                            phase = NULL,
+                            paused_since = NULL
                         WHERE job_id = ?
                         """,
                         (str(JobState.LEASE_LOST), ts, next_token, job.job_id),

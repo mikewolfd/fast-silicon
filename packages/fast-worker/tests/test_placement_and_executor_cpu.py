@@ -2192,3 +2192,80 @@ def test_executor_bundle_python_mode_and_pythonpath_e2e_fs_sm9y(
     assert data_none["art"] is None
 
 
+def test_fake_clock_pause_resume_and_timeout_during_second_pause_fs_d9i1(tmp_path: Path) -> None:
+    """Fake-clock executor test: pause/resume once, time out during second pause, verify split receipt (fs-d9i1)."""
+
+    class _FakeClock:
+        def __init__(self, mono: float = 1000.0, wall: float = 1700000000.0) -> None:
+            self._lock = threading.Lock()
+            self._mono = mono
+            self._wall = wall
+
+        def monotonic(self) -> float:
+            with self._lock:
+                return self._mono
+
+        def time(self) -> float:
+            with self._lock:
+                return self._wall
+
+        def advance(self, seconds: float) -> None:
+            with self._lock:
+                self._mono += seconds
+                self._wall += seconds
+
+    clock = _FakeClock()
+    executor = JobExecutor(monotonic_fn=clock.monotonic, time_fn=clock.time)
+    handle = executor.launch(
+        ExecutionSpec(
+            job_id="fs-d9i1-pause-timeout",
+            cmd=[sys.executable, "-c", "import time; time.sleep(60)"],
+            cwd=str(tmp_path),
+            pausable=True,
+            timeout_sec=600.0,
+            kill_grace_sec=0.5,
+            log_path=str(tmp_path / "pause_timeout.log"),
+        )
+    )
+    try:
+        # 50s active execution -> Pause #1 for 120s -> Resume -> 30s active -> Pause #2 for 400s (hits 600s deadline).
+        clock.advance(50.0)
+        assert handle.pause() is True
+        assert handle.is_paused is True
+        assert handle.paused_count == 1
+        assert handle.paused_since == pytest.approx(1700000050.0)
+
+        clock.advance(120.0)
+        assert handle.paused_sec == pytest.approx(120.0, abs=0.01)
+
+        assert handle.resume() is True
+        assert handle.is_paused is False
+        assert handle.paused_since is None
+        assert handle.paused_sec == pytest.approx(120.0, abs=0.01)
+        assert handle.paused_count == 1
+
+        clock.advance(30.0)
+        assert handle.pause() is True
+        assert handle.is_paused is True
+        assert handle.paused_count == 2
+        assert handle.paused_since == pytest.approx(1700000200.0)
+
+        # Advance 400s while paused -> hits 600s wall timeout during second pause.
+        clock.advance(400.0)
+        receipt = handle.wait(timeout=5.0)
+    finally:
+        if handle.is_running:
+            handle.cancel()
+            handle.wait(timeout=5.0)
+
+    assert receipt.state == "timed_out"
+    assert receipt.failure_reason == "timed_out"
+    assert receipt.duration_s == pytest.approx(600.0, abs=0.05)
+    assert receipt.paused_count == 2
+    assert receipt.paused_s == pytest.approx(520.0, abs=0.05)
+    assert receipt.exec_duration_s == pytest.approx(80.0, abs=0.05)
+    assert receipt.paused_at_exit is True
+    assert ExecutionReceipt.from_dict(json.loads(json.dumps(receipt.to_dict()))) == receipt
+
+
+

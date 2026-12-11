@@ -1705,7 +1705,12 @@ def estimate_queue_etas(
                 if rjob.started_at is not None
                 else float(rjob.enqueued_at)
             )
-            elapsed = max(0.0, now_ts - start_ts)
+            live_paused = max(0.0, float(getattr(rjob, "paused_sec", 0.0) or 0.0))
+            if getattr(rjob, "phase", None) == "paused":
+                p_since = getattr(rjob, "paused_since", None)
+                if p_since is not None:
+                    live_paused = max(live_paused, max(0.0, now_ts - float(p_since)))
+            elapsed = max(0.0, now_ts - start_ts - live_paused)
             overrun = max(0.0, elapsed - est)
             rem = max(0.0, est - elapsed)
             running_rems.append(rem)
