@@ -623,3 +623,45 @@ def test_omx_xort_prefill_e128_m256_bounded_chunk_dequant_never_full_e(
     got_np = np.asarray(out_mx.astype(mx.float32), dtype=np.float32)  # guard: allow-fp32
     max_abs = float(np.max(np.abs(got_np - ref_np)))
     assert max_abs <= 1e-3, f"E=128 M=256 chunked prefill parity max_abs={max_abs:.6f}"
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="Apple Silicon Metal GPU required")
+@pytest.mark.parametrize("batch", range(2, 9))
+def test_grouped_decode_preserves_each_routed_row(batch: int) -> None:
+    import mlx.core as mx
+
+    rng = np.random.default_rng(92)
+    tasks, width, rows = 4 * batch, 2880, 16
+    packed, meta = _make_random_xort_tensors(rng, 32, rows, width)
+    common = dict(n_dim=rows, k_dim=width, n_hot=0, hot_format="none", L=12,
+                  w_hot=None, s_hot=None, b_hot=None, xort_packed=mx.array(packed),
+                  xort_meta=mx.array(meta))
+    x = mx.array(rng.normal(size=(tasks, width)).astype(np.float16))
+    bias = mx.array(rng.normal(size=(32, rows)).astype(np.float16))
+    ids = np.arange(tasks, dtype=np.uint32)
+    # At B=8 these expert runs (before shuffling) have sizes 1 through 7, then 4.
+    uneven = np.repeat(np.arange(8), [1, 2, 3, 4, 5, 6, 7, 4])[:tasks]
+    for assignment in (ids, rng.permutation(uneven)):
+        experts = mx.array(assignment, dtype=mx.uint32)
+        routes = omx._get_decode_routes_kernel(mx)(
+            inputs=[experts, omx._get_u32_params(mx, tasks)],
+            grid=(tasks, 1, 1), threadgroup=(32, 1, 1),
+            output_shapes=[(tasks,)], output_dtypes=[mx.uint32],
+        )[0]
+        for lhs, inline_bias in ((ids // 4, bias), (ids, None)):
+            args = (mx, x, mx.array(lhs), experts)
+            reference = omx._launch_omx_qmv_metal(*args, **common, bias=inline_bias)
+            grouped = omx._launch_omx_qmv_metal(*args, **common, bias=inline_bias, decode_routes=routes)
+            np.testing.assert_array_equal(np.asarray(grouped.view(mx.uint16)), np.asarray(reference.view(mx.uint16)))
+        if batch <= 4:
+            gu_args = (mx, x, mx.array(ids // 4), experts)
+            gu_kwargs = {k: v for k, v in common.items() if k != "n_dim"}
+            reference = omx._launch_omx_fused_gu_act_metal(
+                *gu_args, **gu_kwargs, interm_dim=rows // 2, act="clamped_swiglu",
+                gu_layout="split", swiglu_limit=7.0, swiglu_alpha=1.702, bias=bias,
+            )
+            grouped = omx._launch_grouped_decode(
+                *gu_args, routes, common["xort_packed"], common["xort_meta"],
+                bias, rows, width, (7.0, 1.702),
+            )
+            np.testing.assert_array_equal(np.asarray(grouped.view(mx.uint16)), np.asarray(reference.view(mx.uint16)))

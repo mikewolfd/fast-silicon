@@ -851,6 +851,15 @@ class FastGptOssModel:
         self._b1_moe_combine_c = _get_compiled_b1_moe_combine()
         self._nax_moe_combine_c = _get_compiled_nax_moe_combine()
         self._is_m5_nax_moe = _detect_m5_nax_moe(mx)
+        self._use_grouped_xort_decode = (
+            self._is_m5_nax_moe and self.num_local_experts == 32
+            and self.num_experts_per_tok == 4 and self.H == self.d_ff == 2880
+        ) and all(
+            (moe := layer.get("omx_moe")) is not None
+            and moe.n_hot == 0 and moe.L == 12 and moe.gu_layout == "split"
+            and moe.act == "clamped_swiglu" and moe.gu_bias is not None and moe.dn_bias is not None
+            for layer in self.layers
+        )
         self._moe_hot_threshold = 8
         self._moe_tile_chunk_tokens = 256
         self._moe_nax_min_tokens = MOE_NAX_MIN_TOKENS
@@ -2488,6 +2497,7 @@ class FastGptOssModel:
         n_heads_tot = self.n_q + self.n_kv
         last_layer_idx = self.num_layers - 1
 
+        group_decode_tasks = getattr(self, "_use_grouped_xort_decode", False) and 2 <= b_sz <= 8
         for li, ld in enumerate(self.layers):
             bc_l = batch_cache["layers"][li]
             xn = self.rms_f16(h, ld["in_ln"])
@@ -2568,7 +2578,10 @@ class FastGptOssModel:
             h = self._add_resid_bf16_c(h, o_out)
 
             pn, inds, scores = self._route_f32(h, ld)
-            h = self._moe_forward(pn, h, inds, scores, ld)
+            if group_decode_tasks:
+                h = ld["omx_moe"](pn, inds, scores, residual=h, group_decode_tasks=True)
+            else:
+                h = self._moe_forward(pn, h, inds, scores, ld)
 
         batch_cache["dec_cnt"] = dec_cnt + 1
         batch_cache["swa_write"] = swa_write + 1

@@ -2902,6 +2902,21 @@ def _collect_fast_shared_moe_xort_mixed_metal(ctx: _CollectorCtx) -> None:
         "params": "const device uint*",
         "out": "device bfloat16_t*",
     }
+    ctx.capture_one(
+        "omx_xort_decode_routes", omx, lambda: omx._get_decode_routes_kernel(mx),
+        hot_path="GPT-OSS 20B grouped decode", min_gpu_generation="apple10",
+        buf_overrides={"rhs_indices": "const device uint*", "params": "const device uint*",
+                       "routes": "device uint*"},
+    )
+    for has_bias, fused in ((False, False), (True, False), (True, True)):
+        ctx.capture_one(
+            f"omx_xort_grouped_decode_bias{int(has_bias)}_act{int(fused)}", omx,
+            lambda has_bias=has_bias, fused=fused: omx._get_grouped_decode_qmv_kernel(mx, has_bias, fused),
+            hot_path="GPT-OSS 20B grouped decode", min_gpu_generation="apple10",
+            t_metal="half", template_defs={"T": "half"},
+            buf_overrides={**base_ov, "x": "const device half*", "out": "device half*",
+                           "routes": "const device uint*", "bias": "const device bfloat16_t*"},
+        )
     for depth in (12, 14):
         for hf in ("none", "mxfp4", "affine_q4_g64"):
             ov = dict(base_ov)
