@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
+import importlib
 import json
+import math
+from pathlib import Path
+import signal
 import sys
+import threading
 import time
 from typing import Any, Callable, Sequence
 
@@ -128,6 +134,15 @@ def add_serve_arguments(
         )
     parser.add_argument("--mode", choices=tuple(mode_choices), default=default_mode)
     parser.add_argument("--no-warmup", action="store_true")
+    parser.add_argument(
+        "--idle-unload-sec",
+        type=float,
+        default=0.0,
+        help=(
+            "Auto-evict model weights into a killable subprocess after N idle seconds "
+            "(0 disables; >0 enables subprocess isolation and /v1/lifecycle/evict)."
+        ),
+    )
 
 
 def run_embed_command(args: argparse.Namespace, make_engine: Callable[[argparse.Namespace], Any]) -> int:
@@ -226,26 +241,120 @@ def run_parquet_command(args: argparse.Namespace, make_engine: Callable[[argpars
     return 0
 
 
+def _serialize_cli_args_for_worker(args: argparse.Namespace) -> dict[str, Any]:
+    """Extract JSON-serializable CLI Namespace fields for subprocess worker reconstruction."""
+    out: dict[str, Any] = {}
+    for key, val in vars(args).items():
+        if key == "func" or callable(val):
+            continue
+        if isinstance(val, Path):
+            out[key] = str(val)
+        elif val is None or isinstance(val, (bool, int, float, str)):
+            out[key] = val
+        elif isinstance(val, (list, tuple)):
+            items: list[Any] = []
+            ok = True
+            for x in val:
+                if isinstance(x, Path):
+                    items.append(str(x))
+                elif x is None or isinstance(x, (bool, int, float, str)):
+                    items.append(x)
+                else:
+                    ok = False
+                    break
+            if ok:
+                out[key] = items
+    return out
+
+
+def _build_engine_from_cli_args(
+    *,
+    factory_module: str,
+    factory_qualname: str,
+    args_dict: Mapping[str, Any],
+) -> Any:
+    """Subprocess worker factory reconstructing ``argparse.Namespace`` and calling ``make_engine``."""
+    mod = importlib.import_module(str(factory_module))
+    fn: Any = mod
+    for attr in str(factory_qualname).split("."):
+        fn = getattr(fn, attr)
+    return fn(argparse.Namespace(**dict(args_dict)))
+
+
 def run_serve_command(
     args: argparse.Namespace,
     make_engine: Callable[[argparse.Namespace], Any],
     *,
     label: str,
 ) -> int:
-    eng = make_engine(args)
+    idle_unload_raw = getattr(args, "idle_unload_sec", 0.0)
+    idle_unload_sec = float(idle_unload_raw) if idle_unload_raw is not None else 0.0
+    if not math.isfinite(idle_unload_sec) or idle_unload_sec < 0.0:
+        raise ValueError(f"--idle-unload-sec must be finite and >= 0, got {idle_unload_raw!r}")
+
     mode = getattr(args, "mode", None)
+    if idle_unload_sec > 0.0:
+        from .idle_evict import SubprocessIdleEngineManager
+
+        mod_name = getattr(make_engine, "__module__", None)
+        if mod_name == "__main__":
+            main_mod = sys.modules.get("__main__")
+            main_spec = getattr(main_mod, "__spec__", None) if main_mod is not None else None
+            spec_name = getattr(main_spec, "name", None) if main_spec is not None else None
+            if isinstance(spec_name, str) and spec_name and spec_name != "__main__":
+                mod_name = spec_name
+        qual_name = getattr(make_engine, "__qualname__", None)
+        if not mod_name or mod_name == "__main__" or not qual_name or "<locals>" in qual_name:
+            raise ValueError(
+                f"--idle-unload-sec requires a top-level importable make_engine callable, got {make_engine!r}"
+            )
+        eng: Any = SubprocessIdleEngineManager(
+            "fast_shared.cli_common:_build_engine_from_cli_args",
+            factory_kwargs={
+                "factory_module": mod_name,
+                "factory_qualname": qual_name,
+                "args_dict": _serialize_cli_args_for_worker(args),
+            },
+            idle_unload_sec=idle_unload_sec,
+            model_name=label,
+            preload=(not bool(getattr(args, "no_warmup", False))),
+            use_rolling_in_worker=False,
+        )
+    else:
+        eng = make_engine(args)
+
     srv = EmbeddingHTTPServer(eng, host=args.host, port=args.port, mode=mode)
+    idle_note = f", idle_unload_sec={idle_unload_sec:g}" if idle_unload_sec > 0.0 else ""
     print(
         f"Serving {label} on http://{srv.host}:{srv.port} "
-        f"(dim={getattr(eng, 'dim', '?')}, ane={eng.ane_available}, mode={mode or eng.default_mode})",
+        f"(dim={getattr(eng, 'dim', '?')}, ane={eng.ane_available}, mode={mode or eng.default_mode}{idle_note})",
         flush=True,
     )
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            raise KeyboardInterrupt
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+        installed_sigterm = True
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if installed_sigterm:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
         srv.close()
+        close_fn = getattr(eng, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
     return 0
 
 

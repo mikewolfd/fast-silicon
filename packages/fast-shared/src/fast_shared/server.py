@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import binascii
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -38,6 +39,41 @@ DEFAULT_MAX_TOTAL_IMAGE_BYTES = 24 * 1024 * 1024  # 24 MiB decoded across one re
 DEFAULT_MAX_IMAGES_PER_REQUEST = 16
 DEFAULT_MAX_IMAGE_PIXELS = 40_000_000  # 40 MP decompression-bomb ceiling
 DEFAULT_MAX_SOFT_TOKENS = 280  # Gemma-4 aspect-preserving budget (Row 125/129)
+SERVER_REGISTRY_SCHEMA = "fast-worker.server.v1"
+SERVER_REGISTRY_DISABLE_ENV = "FAST_WORKER_DISABLE_SERVER_REGISTRY"
+_REGISTRY_DISABLE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_EMBED_CACHE_UNSET: Any = object()
+
+
+def _resolve_server_registry_dir() -> Path:
+    """Resolve `$FAST_WORKER_STATE_DIR/servers` using pure stdlib (zero fast_worker import)."""
+    raw_state = (os.environ.get("FAST_WORKER_STATE_DIR") or "").strip()
+    if raw_state:
+        base = Path(raw_state).expanduser()
+    else:
+        xdg = (os.environ.get("XDG_STATE_HOME") or "").strip()
+        if xdg:
+            base = Path(xdg).expanduser() / "fast-worker"
+        else:
+            base = Path.home() / ".local" / "state" / "fast-worker"
+    return base / "servers"
+
+
+def _is_server_registry_disabled() -> bool:
+    return (os.environ.get(SERVER_REGISTRY_DISABLE_ENV) or "").strip().lower() in _REGISTRY_DISABLE_VALUES
+
+
+def _loopback_registry_url(host: str, port: int) -> str | None:
+    if port <= 0:
+        return None
+    norm = (host or "").strip().lower()
+    if norm in ("", "0.0.0.0", "127.0.0.1"):
+        return f"http://127.0.0.1:{port}"
+    if norm == "localhost":
+        return f"http://localhost:{port}"
+    if norm in ("::", "::1", "[::]", "[::1]"):
+        return f"http://[::1]:{port}"
+    return None
 
 _ALLOWED_IMAGE_MIME_TYPES: frozenset[str] = frozenset(
     {
@@ -308,6 +344,7 @@ class ManagedHTTPServer:
         *,
         mlx_cache_limit_mb: int | None = 512,
         use_wired_limit: bool | None = None,
+        lifecycle_evict: bool | None = None,
     ) -> None:
         self.httpd = _ReuseAddrThreadingHTTPServer((host, port), handler_cls)
         addr = self.httpd.server_address
@@ -322,6 +359,81 @@ class ManagedHTTPServer:
         self.applied_wired_limit_bytes: int | None = None
         self._runtime_stack: ExitStack | None = None
         self._prev_cache_limit_bytes: int | None = None
+        self._lifecycle_evict: bool = (
+            bool(lifecycle_evict)
+            if lifecycle_evict is not None
+            else bool(getattr(handler_cls, "_supports_lifecycle_evict", False))
+        )
+        self._registry_path: Path | None = None
+        self._registry_atexit_cb: Callable[[], None] | None = None
+
+    def _register_server_file(self) -> None:
+        if not self._lifecycle_evict or _is_server_registry_disabled():
+            return
+        if self._registry_path is not None:
+            return
+        url = _loopback_registry_url(self.host, self.port)
+        if url is None:
+            return
+        try:
+            reg_dir = _resolve_server_registry_dir()
+            reg_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            pid = os.getpid()
+            final_path = reg_dir / f"{pid}_{self.port}.json"
+            tmp_path = reg_dir / f".{pid}_{self.port}.{uuid.uuid4().hex[:8]}.tmp"
+            payload = {
+                "schema": SERVER_REGISTRY_SCHEMA,
+                "url": url,
+                "pid": pid,
+                "port": int(self.port),
+                "lifecycle_evict": True,
+                "started_at": round(time.time(), 3),
+            }
+            encoded = (json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, encoded)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, final_path)
+            self._registry_path = final_path
+            path_ref = final_path
+            self_ref = weakref.ref(self)
+
+            def _cleanup_registry() -> None:
+                srv = self_ref()
+                if srv is not None:
+                    srv._unregister_server_file()
+                    return
+                try:
+                    path_ref.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            self._registry_atexit_cb = _cleanup_registry
+            atexit.register(_cleanup_registry)
+        except OSError:
+            pass
+
+    def _unregister_server_file(self) -> None:
+        path = self._registry_path
+        cb = self._registry_atexit_cb
+        self._registry_path = None
+        self._registry_atexit_cb = None
+        if cb is not None:
+            try:
+                atexit.unregister(cb)
+            except Exception:
+                pass
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _enter_runtime_limits(self) -> None:
         if self._runtime_stack is not None:
@@ -386,6 +498,7 @@ class ManagedHTTPServer:
                     raise
                 self._thread = thread
                 self._started = True
+                self._register_server_file()
         return self
 
     def start_background(self) -> None:
@@ -397,10 +510,12 @@ class ManagedHTTPServer:
                 raise RuntimeError("ManagedHTTPServer is already closed")
             self._enter_runtime_limits()
             self._started = True
+            self._register_server_file()
         try:
             self.httpd.serve_forever()
         finally:
             with self._state_lock:
+                self._unregister_server_file()
                 self._exit_runtime_limits()
 
     def stop(self) -> None:
@@ -414,6 +529,7 @@ class ManagedHTTPServer:
             was_started = self._started
             thread = self._thread
             self._thread = None
+            self._unregister_server_file()
         if was_started:
             self.httpd.shutdown()
         self.httpd.server_close()
@@ -438,14 +554,18 @@ def embedding_health_payload(
     include_agx_telemetry: bool = True,
 ) -> dict[str, Any]:
     eff_model = model_name or getattr(engine, "model_name", "fast-embedding")
+    raw_dim = getattr(engine, "dim", 0)
     payload: dict[str, Any] = {
         "status": "ok",
         "model": eff_model,
-        "dim": int(getattr(engine, "dim")),
+        "dim": int(raw_dim) if raw_dim is not None else 0,
         "ane": bool(getattr(engine, "ane_available", False)),
         "cpu_sme": bool(getattr(engine, "cpu_sme_available", False)),
         "default_mode": default_mode or getattr(engine, "default_mode", "gpu"),
     }
+    lc = _has_lifecycle_api(engine)
+    if lc is not None:
+        payload["lifecycle"] = lc.status()
     if getattr(engine, "max_dim", None) is not None:
         payload["max_dim"] = int(getattr(engine, "max_dim"))
     if getattr(engine, "mrl_dimensions", None):
@@ -465,6 +585,9 @@ def run_embedding_request(
     default_mode: str | None = None,
     lock: threading.Lock | None = None,
 ) -> tuple[int, dict[str, Any]]:
+    embed_rpc = getattr(engine, "embed_request", None)
+    if callable(embed_rpc):
+        return embed_rpc(req, model_name=model_name, default_mode=default_mode)
     eff_model = model_name or getattr(engine, "model_name", "fast-embedding")
     max_seq_len = int(getattr(engine, "max_seq_len", 512))
     ane_query_max_len = int(getattr(engine, "ane_query_max_len", 512))
@@ -583,11 +706,13 @@ def make_embedding_handler(
 ):
     eff_model = model_name or getattr(engine, "model_name", "fast-embedding")
     eng_lock = get_engine_lock(engine)
+    _lc = _has_lifecycle_api(engine)
 
     class EmbeddingHandler(JsonHTTPHandler):
         pass
 
     EmbeddingHandler.max_body_bytes = int(max_body_bytes)
+    EmbeddingHandler._supports_lifecycle_evict = bool(_lc is not None)  # type: ignore[attr-defined]
 
     def do_GET(self: JsonHTTPHandler) -> None:
         if self.path in ("/health", "/v1/health"):
@@ -600,6 +725,8 @@ def make_embedding_handler(
                     include_agx_telemetry=include_agx_telemetry,
                 ),
             )
+        elif _lc is not None and self.path == "/v1/lifecycle":
+            self._send_json(200, {"lifecycle": _lc.status()})
         elif self.path == "/v1/models":
             self._send_json(
                 200,
@@ -615,6 +742,13 @@ def make_embedding_handler(
             self._send_error(404, f"Not found: {self.path}")
 
     def do_POST(self: JsonHTTPHandler) -> None:
+        if _lc is not None and self.path == "/v1/lifecycle/evict":
+            body = self._read_optional_json_body()
+            if body is None:
+                return
+            evicted = bool(_lc.evict_now())
+            self._send_json(200, {"evicted": evicted, "lifecycle": _lc.status()})
+            return
         if self.path not in ("/v1/embeddings", "/embeddings"):
             self._send_error(404, f"Not found: {self.path}")
             return
@@ -652,12 +786,19 @@ class EmbeddingHTTPServer(ManagedHTTPServer):
         mode: str | None = None,
         *,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
-        mlx_cache_limit_mb: int | None = 512,
+        mlx_cache_limit_mb: int | None = _EMBED_CACHE_UNSET,
         use_wired_limit: bool | None = None,
         include_agx_telemetry: bool = True,
     ) -> None:
         self.engine = engine
         self.mode = mode
+        has_lc = _has_lifecycle_api(engine) is not None
+        eff_cache_mb: int | None = (
+            (None if has_lc else 512)
+            if mlx_cache_limit_mb is _EMBED_CACHE_UNSET
+            else mlx_cache_limit_mb
+        )
+        eff_wired = (False if has_lc else None) if use_wired_limit is None else use_wired_limit
         super().__init__(
             make_embedding_handler(
                 engine,
@@ -668,8 +809,8 @@ class EmbeddingHTTPServer(ManagedHTTPServer):
             ),
             host=host,
             port=port,
-            mlx_cache_limit_mb=mlx_cache_limit_mb,
-            use_wired_limit=use_wired_limit,
+            mlx_cache_limit_mb=eff_cache_mb,
+            use_wired_limit=eff_wired,
         )
 
 
@@ -3017,6 +3158,7 @@ def make_chat_handler(
     _has_lifecycle = bool(
         _eng is not None and callable(getattr(_eng, "status", None)) and callable(getattr(_eng, "evict_now", None))
     )
+    ChatHandler._supports_lifecycle_evict = _has_lifecycle  # type: ignore[attr-defined]
 
     def do_GET(self: JsonHTTPHandler) -> None:
         if self.path in ("/health", "/v1/health"):
@@ -3307,6 +3449,7 @@ def make_unified_handler(
         pass
 
     UnifiedHandler.max_body_bytes = int(max_body_bytes)
+    UnifiedHandler._supports_lifecycle_evict = bool(lifecycle_map)  # type: ignore[attr-defined]
 
     def do_GET(self: JsonHTTPHandler) -> None:
         if self.path in ("/health", "/v1/health"):

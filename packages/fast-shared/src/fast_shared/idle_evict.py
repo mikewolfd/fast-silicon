@@ -434,6 +434,11 @@ class _WorkerHandle:
     prefix_chunk_tokens: int = 256
     has_disk_store: bool = False
     has_session_drafters: bool = False
+    dim: int | None = None
+    max_dim: int | None = None
+    max_seq_len: int = 512
+    ane_query_max_len: int = 512
+    supports_dimensions: bool = False
     stdin_lock: threading.Lock = field(default_factory=threading.Lock)
     pending_lock: threading.Lock = field(default_factory=threading.Lock)
     pending: dict[int, queue.SimpleQueue[dict[str, Any]]] = field(default_factory=dict)
@@ -472,6 +477,11 @@ class SubprocessIdleEngineManager:
         factory_kwargs: Mapping[str, Any] | None = None,
         idle_unload_sec: float | None = _DEFAULT_IDLE_UNLOAD_SEC,
         model_name: str | None = None,
+        dim: int | None = None,
+        max_dim: int | None = None,
+        max_seq_len: int = 512,
+        ane_query_max_len: int = 512,
+        supports_dimensions: bool = False,
         preload: bool = False,
         python_executable: str | None = None,
         env: Mapping[str, str] | None = None,
@@ -543,6 +553,13 @@ class SubprocessIdleEngineManager:
 
         self.ane_available: bool = False
         self.default_mode: str = "gpu"
+        self._explicit_dim: int | None = int(dim) if dim is not None else None
+        self._discovered_dim: int | None = None
+        self._explicit_max_dim: int | None = int(max_dim) if max_dim is not None else None
+        self._discovered_max_dim: int | None = None
+        self.max_seq_len: int = int(max_seq_len)
+        self.ane_query_max_len: int = int(ane_query_max_len)
+        self.supports_dimensions: bool = bool(supports_dimensions)
 
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
@@ -595,6 +612,22 @@ class SubprocessIdleEngineManager:
     @property
     def model_name(self) -> str:
         return self._explicit_model_name or self._discovered_model_name or "fast-subprocess-engine"
+
+    @property
+    def dim(self) -> int:
+        if self._discovered_dim is not None:
+            return self._discovered_dim
+        if self._explicit_dim is not None:
+            return self._explicit_dim
+        return 0
+
+    @property
+    def max_dim(self) -> int:
+        if self._discovered_max_dim is not None:
+            return self._discovered_max_dim
+        if self._explicit_max_dim is not None:
+            return self._explicit_max_dim
+        return self.dim
 
     @property
     def state(self) -> LifecycleState:
@@ -815,6 +848,10 @@ class SubprocessIdleEngineManager:
         pt_count = int(pt_meta.get("count", 0) or 0)
         pt_ct = int(pt_meta.get("chunk_tokens", 256) or 256)
         pt_has_disk = bool(pt_meta.get("has_disk_store", False))
+        raw_dim = payload.get("dim")
+        raw_max_dim = payload.get("max_dim")
+        raw_max_seq = payload.get("max_seq_len")
+        raw_ane_q = payload.get("ane_query_max_len")
         handle = _WorkerHandle(
             generation=generation,
             proc=proc,
@@ -828,6 +865,23 @@ class SubprocessIdleEngineManager:
             prefix_chunk_tokens=pt_ct if pt_ct > 0 else 256,
             has_disk_store=pt_has_disk,
             has_session_drafters=bool(payload.get("has_session_drafters", False)),
+            dim=(int(raw_dim) if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) and raw_dim > 0 else None),
+            max_dim=(
+                int(raw_max_dim)
+                if isinstance(raw_max_dim, int) and not isinstance(raw_max_dim, bool) and raw_max_dim > 0
+                else None
+            ),
+            max_seq_len=(
+                int(raw_max_seq)
+                if isinstance(raw_max_seq, int) and not isinstance(raw_max_seq, bool) and raw_max_seq > 0
+                else self.max_seq_len
+            ),
+            ane_query_max_len=(
+                int(raw_ane_q)
+                if isinstance(raw_ane_q, int) and not isinstance(raw_ane_q, bool) and raw_ane_q > 0
+                else self.ane_query_max_len
+            ),
+            supports_dimensions=bool(payload.get("supports_dimensions", self.supports_dimensions)),
             stderr_tail=stderr_tail,
             stderr_thread=stderr_thread,
         )
@@ -1060,6 +1114,13 @@ class SubprocessIdleEngineManager:
                         self._discovered_model_name = spawned.model_name
                         self.ane_available = spawned.ane_available
                         self.default_mode = spawned.default_mode
+                        if spawned.dim is not None:
+                            self._discovered_dim = spawned.dim
+                        if spawned.max_dim is not None:
+                            self._discovered_max_dim = spawned.max_dim
+                        self.max_seq_len = spawned.max_seq_len
+                        self.ane_query_max_len = spawned.ane_query_max_len
+                        self.supports_dimensions = spawned.supports_dimensions
                         self._prefix_tree_count = spawned.prefix_tree_count
                         if spawned.prefix_tree_count > 0:
                             self._prefix_chunk_tokens = spawned.prefix_chunk_tokens
@@ -1565,6 +1626,54 @@ class SubprocessIdleEngineManager:
         """OpenAI/Anthropic adapter-compatible streaming entrypoint."""
         return self.iter_generate_stream(messages, session_id=session_id, **kwargs)
 
+    def embed_request(
+        self,
+        req: Mapping[str, Any],
+        *,
+        model_name: str | None = None,
+        default_mode: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Execute an OpenAI ``/v1/embeddings`` request inside the isolated worker subprocess."""
+        handle = self._acquire_worker_lease()
+        try:
+            res = self._run_rpc_on_handle(
+                handle,
+                "embed_request",
+                {
+                    "req": _json_safe(dict(req)),
+                    "model_name": (str(model_name) if model_name is not None else None),
+                    "default_mode": (str(default_mode) if default_mode is not None else None),
+                },
+            )
+            status = int(res.get("status", 200))
+            payload = res.get("payload")
+            return status, (dict(payload) if isinstance(payload, Mapping) else {})
+        finally:
+            self._release_worker_lease(handle, touch_activity=True)
+
+    def encode_texts(self, texts: Sequence[str], **kwargs: Any) -> Any:
+        """Execute ``engine.encode_texts(texts, **kwargs)`` inside the worker with zero-drift float32 IPC."""
+        import base64
+        import numpy as np
+
+        handle = self._acquire_worker_lease()
+        try:
+            res = self._run_rpc_on_handle(
+                handle,
+                "encode_texts",
+                {
+                    "texts": [str(t) for t in texts],
+                    "kwargs": _json_safe(dict(kwargs)),
+                },
+            )
+            shape = tuple(int(d) for d in (res.get("shape") or ()))
+            raw_b64 = str(res.get("f32_b64") or "")
+            raw_bytes = base64.b64decode(raw_b64.encode("ascii")) if raw_b64 else b""
+            arr = np.frombuffer(raw_bytes, dtype="<f4")
+            return arr.reshape(shape).copy() if shape else arr.copy()
+        finally:
+            self._release_worker_lease(handle, touch_activity=True)
+
     # ------------------------------------------------------------------
     # Idle eviction & shutdown
     # ------------------------------------------------------------------
@@ -1763,6 +1872,10 @@ def _run_worker_main(
             "has_disk_store": has_ds,
         }
 
+    raw_dim = getattr(engine, "dim", None)
+    raw_max_dim = getattr(engine, "max_dim", raw_dim)
+    raw_max_seq = getattr(engine, "max_seq_len", None)
+    raw_ane_q = getattr(engine, "ane_query_max_len", None)
     _emit(
         {
             "event": "ready",
@@ -1771,6 +1884,23 @@ def _run_worker_main(
             "model_name": str(getattr(engine, "model_name", "fast-subprocess-engine") or "fast-subprocess-engine"),
             "ane_available": bool(getattr(engine, "ane_available", False)),
             "default_mode": str(getattr(engine, "default_mode", "gpu") or "gpu"),
+            "dim": (int(raw_dim) if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) and raw_dim > 0 else None),
+            "max_dim": (
+                int(raw_max_dim)
+                if isinstance(raw_max_dim, int) and not isinstance(raw_max_dim, bool) and raw_max_dim > 0
+                else None
+            ),
+            "max_seq_len": (
+                int(raw_max_seq)
+                if isinstance(raw_max_seq, int) and not isinstance(raw_max_seq, bool) and raw_max_seq > 0
+                else None
+            ),
+            "ane_query_max_len": (
+                int(raw_ane_q)
+                if isinstance(raw_ane_q, int) and not isinstance(raw_ane_q, bool) and raw_ane_q > 0
+                else None
+            ),
+            "supports_dimensions": bool(getattr(engine, "supports_dimensions", False)),
             "rolling_enabled": rolling_dispatcher is not None,
             "prefix_tree": _prefix_meta(),
             "has_session_drafters": callable(getattr(engine, "clear_session_drafters", None)),
@@ -1917,7 +2047,36 @@ def _run_worker_main(
 
     def _handle_rpc(req_id: int, cmd: str, req: Mapping[str, Any]) -> None:
         try:
-            if cmd == "encode_prompts":
+            if cmd == "embed_request":
+                from fast_shared.server import run_embedding_request
+
+                req_body = dict(req.get("req") or {})
+                status, payload = run_embedding_request(
+                    engine,
+                    req_body,
+                    model_name=req.get("model_name"),
+                    default_mode=req.get("default_mode"),
+                    lock=engine_lock,
+                )
+                result = {"status": int(status), "payload": payload}
+            elif cmd == "encode_texts":
+                import base64
+                import numpy as np
+
+                texts_in = [str(t) for t in (req.get("texts") or [])]
+                raw_kw = dict(req.get("kwargs") or {})
+                enc_fn = getattr(engine, "encode_texts", None)
+                if not callable(enc_fn):
+                    raise TypeError(f"Worker engine {type(engine).__name__} does not implement encode_texts")
+                call_kw = {k: v for k, v in raw_kw.items() if _callable_accepts_kwarg(enc_fn, k)}
+                with engine_lock:
+                    vecs = enc_fn(texts_in, **call_kw)
+                arr = np.ascontiguousarray(vecs, dtype="<f4")
+                result = {
+                    "shape": [int(d) for d in arr.shape],
+                    "f32_b64": base64.b64encode(arr.tobytes()).decode("ascii"),
+                }
+            elif cmd == "encode_prompts":
                 from fast_shared.anthropic_api import _encode_engine_prompt_ids
 
                 prompts_in = list(req.get("prompts") or [])
@@ -2177,6 +2336,8 @@ def _run_worker_main(
                     (req_id, req.get("messages"), dict(req.get("kwargs") or {})),
                 )
             elif cmd in (
+                "embed_request",
+                "encode_texts",
                 "encode_prompts",
                 "pin_tokens",
                 "pin_session",

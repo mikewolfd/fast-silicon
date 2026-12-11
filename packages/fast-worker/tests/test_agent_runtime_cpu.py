@@ -6467,6 +6467,141 @@ def test_agent_ships_fail_loud_logs_on_sync_launch_and_artifact_errors_fs_sm9y(
         agent.shutdown(grace_sec=0.5)
 
 
+def test_agent_auto_discovers_and_evicts_registered_loopback_server_fs_dfwu(
+    tmp_path: Path,
+) -> None:
+    """Verify WorkerAgent auto-discovers and evicts loopback servers without manual --evict-server (fs-dfwu)."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    from fast_worker.eviction import SERVER_REGISTRY_SCHEMA
+
+    lc_state = {"state": "READY", "evict_calls": 0}
+
+    class _MockLifecycleHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send(self, code: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/lifecycle":
+                self._send(200, {"lifecycle": {"state": lc_state["state"], "active_requests": 0}})
+                return
+            self._send(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            if self.path == "/v1/lifecycle/evict":
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    _ = self.rfile.read(length)
+                lc_state["evict_calls"] += 1
+                was_ready = lc_state["state"] == "READY"
+                lc_state["state"] = "UNLOADED"
+                self._send(
+                    200,
+                    {"evicted": was_ready, "lifecycle": {"state": "UNLOADED", "active_requests": 0}},
+                )
+                return
+            self._send(404, {"error": "not found"})
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _MockLifecycleHandler)
+    srv_port = int(httpd.server_address[1])
+    srv_url = f"http://127.0.0.1:{srv_port}"
+    srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    srv_thread.start()
+
+    state_dir = tmp_path / "agent_state"
+    servers_dir = state_dir / "servers"
+    servers_dir.mkdir(parents=True)
+    (servers_dir / f"{os.getpid()}_{srv_port}.json").write_text(
+        json.dumps(
+            {
+                "schema": SERVER_REGISTRY_SCHEMA,
+                "url": srv_url,
+                "pid": os.getpid(),
+                "port": srv_port,
+                "lifecycle_evict": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = FakeCoordinatorClient()
+    queue_jobs: list[JobRecord] = [
+        JobRecord(
+            job_id="job-dfwu-strict",
+            spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"]),
+            state=JobState.QUEUED,
+        )
+    ]
+
+    def _claim(node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None) -> ClaimResult:
+        with client.lock:
+            if queue_jobs:
+                rec = queue_jobs.pop(0)
+                rec.state = JobState.RUNNING
+                rec.node_id = node_id
+                rec.fencing_token += 1
+                client.jobs[rec.job_id] = rec
+                return ClaimResult(job=rec)
+        return ClaimResult(job=None, retry_after_sec=0.02)
+
+    client.claim_handler = _claim
+    probe = FakeProbe()
+    probe.update_sample(free_uma_gb=32.0, agx_device_util_pct=0.0)
+    probe.set_processes([])
+    mock_exec = MockExecutor()
+
+    # Deliberately configure ZERO static evict_server_urls; eviction MUST come from auto-discovery!
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            node_id="m4-dfwu",
+            state_dir=state_dir,
+            legacy_gpu_lock_path=None,
+            evict_server_urls=(),
+            claim_poll_sec=0.02,
+            burden_interval_sec=0.05,
+            strict_quiesce_wait_sec=5.0,
+        ),
+        probe=probe,
+        executor=mock_exec,  # type: ignore[arg-type]
+        evictor=IdleEvictHttpHook(http_timeout_sec=1.0, poll_interval_sec=0.02),
+    )
+    agent.start()
+    try:
+        _wait_until(
+            lambda: "job-dfwu-strict" in mock_exec.handles,
+            timeout=5.0,
+            message="strict bench job did not launch after auto-discovered eviction",
+        )
+        assert lc_state["state"] == "UNLOADED"
+        assert lc_state["evict_calls"] >= 1
+        mock_exec.handles["job-dfwu-strict"].finish()
+        _wait_until(
+            lambda: any(c["job_id"] == "job-dfwu-strict" for c in client.completions),
+            timeout=5.0,
+            message="strict bench job did not complete",
+        )
+        comp = next(c for c in client.completions if c["job_id"] == "job-dfwu-strict")
+        assert comp["state"] == "succeeded"
+        assert srv_url in (comp["receipt"].get("evicted_servers") or [])
+    finally:
+        for h in list(mock_exec.handles.values()):
+            h.finish()
+        agent.shutdown(grace_sec=0.5)
+        httpd.shutdown()
+        httpd.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+
 
 
 

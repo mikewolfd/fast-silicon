@@ -20,7 +20,10 @@ import dataclasses
 import errno
 import http.client
 import json
+import os
+from pathlib import Path
 import socket
+import stat
 import time
 import urllib.error
 import urllib.parse
@@ -30,6 +33,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+SERVER_REGISTRY_SCHEMA = "fast-worker.server.v1"
 
 
 # ---------------------------------------------------------------------------
@@ -114,11 +118,142 @@ def _is_loopback_url(url: str) -> bool:
     return host in _LOOPBACK_HOSTS
 
 
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def discover_registered_evict_urls(
+    state_dir: str | os.PathLike[str] | None,
+    *,
+    prune_dead: bool = True,
+) -> list[str]:
+    """Discover local loopback lifecycle-evictable server URLs from ``<state_dir>/servers/*.json``.
+
+    Pure-stdlib, zero import coupling with ``fast_shared``:
+    - Enforces ``schema == "fast-worker.server.v1"`` and ``lifecycle_evict is True``.
+    - Enforces strict loopback-only URLs via ``_is_loopback_url`` (fail-closed anti-SSRF).
+    - Prunes stale registry files whose PID is dead via ``os.kill(pid, 0)``.
+    """
+    if not state_dir:
+        return []
+    servers_dir = Path(os.fspath(state_dir)) / "servers"
+    try:
+        if not servers_dir.is_dir() or servers_dir.is_symlink():
+            return []
+        entries = sorted(servers_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+
+    discovered: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".") or not name.endswith(".json"):
+            continue
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size <= 0 or st.st_size > 16384:
+            continue
+        try:
+            raw = entry.read_text(encoding="utf-8", errors="replace")
+            data = json.loads(raw)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("schema") != SERVER_REGISTRY_SCHEMA:
+            continue
+        if data.get("lifecycle_evict") is not True:
+            continue
+        raw_pid = data.get("pid")
+        if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+            continue
+        if not _pid_is_alive(raw_pid):
+            if prune_dead:
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            continue
+        raw_url = data.get("url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        try:
+            norm_url = _normalize_base_url(raw_url)
+        except ValueError:
+            continue
+        if not _is_loopback_url(norm_url):
+            continue
+        if norm_url not in seen:
+            seen.add(norm_url)
+            discovered.append(norm_url)
+    return discovered
+
+
+def merge_evict_urls(
+    static_urls: Sequence[str],
+    discovered_urls: Sequence[str],
+) -> list[str]:
+    """Merge static configured URLs with auto-discovered loopback URLs without duplicates."""
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in (*static_urls, *discovered_urls):
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        key = text.rstrip("/")
+        if key not in seen:
+            seen.add(key)
+            merged.append(text)
+    return merged
+
+
 def _extract_lifecycle_fields(payload: dict[str, Any]) -> tuple[str | None, int, bool]:
     """Extract ``(state_upper_or_None, active_requests, evicted_flag)`` from JSON payload."""
-    evicted = bool(payload.get("evicted", False))
+    raw_ev = payload.get("evicted", False)
+    if isinstance(raw_ev, dict):
+        evicted = any(bool(v) for v in raw_ev.values())
+    else:
+        evicted = bool(raw_ev)
+
     lc = payload.get("lifecycle")
-    source = lc if isinstance(lc, dict) else payload
+    if isinstance(lc, dict):
+        source: dict[str, Any] = lc
+    elif isinstance(payload.get("models"), dict) and payload["models"]:
+        models_dict = payload["models"]
+        states: list[str] = []
+        total_active = 0
+        for item in models_dict.values():
+            if not isinstance(item, dict):
+                continue
+            st = str(item.get("state") or "").strip().upper()
+            if st:
+                states.append(st)
+            try:
+                total_active += max(0, int(item.get("active_requests", 0)))
+            except (TypeError, ValueError):
+                pass
+        if states and all(s == "UNLOADED" for s in states):
+            return "UNLOADED", total_active, evicted
+        if states:
+            return next((s for s in states if s != "UNLOADED"), states[0]), total_active, evicted
+        return None, total_active, evicted
+    else:
+        source = payload
     raw_state = source.get("state")
     state = None if raw_state is None else (str(raw_state).strip().upper() or None)
     raw_active = source.get("active_requests", 0)

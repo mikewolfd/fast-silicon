@@ -43,7 +43,12 @@ import time
 from typing import Any, Literal
 
 from . import legacy_lock
-from .eviction import EvictionResult, IdleEvictHttpHook
+from .eviction import (
+    EvictionResult,
+    IdleEvictHttpHook,
+    discover_registered_evict_urls,
+    merge_evict_urls,
+)
 from .executor import (
     ExecutionReceipt,
     ExecutionSpec,
@@ -2987,6 +2992,13 @@ class WorkerAgent:
         elif should_push_clear:
             self._push_status_heartbeat()
 
+    def _collect_evict_urls(self) -> list[str]:
+        """Return static configured eviction URLs merged with local auto-discovered loopback servers."""
+        with self._state_lock:
+            static_urls = list(self._node_config.evict_server_urls)
+        discovered_urls = discover_registered_evict_urls(self._config.state_dir)
+        return merge_evict_urls(static_urls, discovered_urls)
+
     def _execute_strict_reservation(self, reserved_job_id: str) -> None:
         """Execute two-step reserving_strict protocol: pause/drain -> evict -> quiesce -> re-claim."""
         paused_handles: list[RunningProcessHandle] = []
@@ -2995,8 +3007,8 @@ class WorkerAgent:
             self._reservation_confirmed_by_coordinator = (
                 self._coordinator_reserved_strict_job_id == reserved_job_id
             )
-            evict_urls = list(self._node_config.evict_server_urls)
             self._state_cv.notify_all()
+        evict_urls = self._collect_evict_urls()
 
         # Notify coordinator immediately that we entered reserving_strict.
         self._push_status_heartbeat(override_state=BurdenState.RESERVING_STRICT)
@@ -3070,9 +3082,8 @@ class WorkerAgent:
                 )
                 return
 
-            # 4. Evict configured inference servers and verify lifecycle.state == "UNLOADED".
-            with self._state_lock:
-                evict_urls = list(self._node_config.evict_server_urls)
+            # 4. Evict configured and auto-discovered inference servers and verify lifecycle.state == "UNLOADED".
+            evict_urls = self._collect_evict_urls()
             evict_timeout = min(15.0, max(0.2, self._config.strict_quiesce_wait_sec))
             evict_ok, evicted_servers = self._run_eviction(evict_urls, timeout_sec=evict_timeout)
             if not evict_ok:
@@ -3971,7 +3982,7 @@ class WorkerAgent:
                 with self._state_lock:
                     entry.phase = "quiescing"
                     self._reserving_strict_job_id = job.job_id
-                    evict_urls = list(self._node_config.evict_server_urls)
+                evict_urls = self._collect_evict_urls()
                 evict_timeout = min(15.0, max(0.2, self._config.strict_quiesce_wait_sec))
                 evict_ok, evicted_servers = self._run_eviction(
                     evict_urls,

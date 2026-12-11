@@ -2340,6 +2340,101 @@ def test_cltm_off_exclusion_dvfs_guards_and_heavy_ml_quiescence_fs_sm9y() -> Non
     assert probe.read_pid_footprint_mib(4242) == pytest.approx(96.0)
 
 
+def test_server_registry_auto_discovery_ssrf_and_dead_pid_pruning_fs_dfwu(
+    tmp_path: Path,
+) -> None:
+    """Verify pure-stdlib server registry discovery, anti-SSRF, dead-PID pruning, and ECONNREFUSED fail-soft (fs-dfwu)."""
+    import json
+    import socket
+    import subprocess
+    import sys
+    from fast_worker.eviction import (
+        SERVER_REGISTRY_SCHEMA,
+        discover_registered_evict_urls,
+        merge_evict_urls,
+    )
+
+    state_dir = tmp_path / "fw_state"
+    servers_dir = state_dir / "servers"
+    servers_dir.mkdir(parents=True)
+
+    # Spawn and reap a short child to obtain a guaranteed-dead PID.
+    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_pid = dead_proc.pid
+    dead_proc.wait(timeout=5.0)
+    live_pid = os.getpid()
+
+    # Reserve an ephemeral closed loopback port to prove fail-soft on ECONNREFUSED.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+
+    def _write_reg(name: str, payload: dict[str, Any]) -> Path:
+        p = servers_dir / name
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return p
+
+    _write_reg(
+        f"{live_pid}_18080.json",
+        {"schema": SERVER_REGISTRY_SCHEMA, "url": "http://127.0.0.1:18080/", "pid": live_pid, "lifecycle_evict": True},
+    )
+    _write_reg(
+        f"{live_pid}_18081.json",
+        {"schema": SERVER_REGISTRY_SCHEMA, "url": "http://localhost:18081", "pid": live_pid, "lifecycle_evict": True},
+    )
+    # Anti-SSRF: non-loopback LAN/metadata/external URLs MUST be rejected fail-closed!
+    _write_reg(
+        f"{live_pid}_ssrf1.json",
+        {"schema": SERVER_REGISTRY_SCHEMA, "url": "http://192.168.1.99:8080", "pid": live_pid, "lifecycle_evict": True},
+    )
+    _write_reg(
+        f"{live_pid}_ssrf2.json",
+        {"schema": SERVER_REGISTRY_SCHEMA, "url": "http://169.254.169.254:80", "pid": live_pid, "lifecycle_evict": True},
+    )
+    _write_reg(
+        f"{live_pid}_ssrf3.json",
+        {"schema": SERVER_REGISTRY_SCHEMA, "url": "http://example.com:8080", "pid": live_pid, "lifecycle_evict": True},
+    )
+    # Wrong schema / lifecycle_evict=False / malformed JSON / dead PID.
+    _write_reg(
+        f"{live_pid}_badschema.json",
+        {"schema": "other.v1", "url": "http://127.0.0.1:18082", "pid": live_pid, "lifecycle_evict": True},
+    )
+    _write_reg(
+        f"{live_pid}_noevict.json",
+        {"schema": SERVER_REGISTRY_SCHEMA, "url": "http://127.0.0.1:18083", "pid": live_pid, "lifecycle_evict": False},
+    )
+    (servers_dir / "corrupt.json").write_text("{not-json", encoding="utf-8")
+    dead_file = _write_reg(
+        f"{dead_pid}_18084.json",
+        {"schema": SERVER_REGISTRY_SCHEMA, "url": "http://127.0.0.1:18084", "pid": dead_pid, "lifecycle_evict": True},
+    )
+    # Symlink to valid JSON must be ignored.
+    ext_file = tmp_path / "external.json"
+    ext_file.write_text(
+        json.dumps({"schema": SERVER_REGISTRY_SCHEMA, "url": "http://127.0.0.1:18085", "pid": live_pid, "lifecycle_evict": True}),
+        encoding="utf-8",
+    )
+    (servers_dir / "sym.json").symlink_to(ext_file)
+
+    discovered = discover_registered_evict_urls(state_dir, prune_dead=True)
+    assert discovered == ["http://127.0.0.1:18080", "http://localhost:18081"]
+    assert not dead_file.exists(), "dead PID registry file should have been pruned"
+
+    # Deduplicating merge preserves static order then appends unique discovered URLs.
+    assert merge_evict_urls(["http://127.0.0.1:18080/"], discovered) == [
+        "http://127.0.0.1:18080/",
+        "http://localhost:18081",
+    ]
+
+    # Fail-soft on stale/crashed loopback port (ECONNREFUSED never blocks eviction).
+    hook = IdleEvictHttpHook(http_timeout_sec=0.5, poll_interval_sec=0.02, ignore_unreachable=True)
+    res_refused = hook.evict(f"http://127.0.0.1:{closed_port}", timeout_sec=1.0)
+    assert res_refused.ok is True
+    assert res_refused.reason == "server_not_running"
+
+
+
 
 
 
