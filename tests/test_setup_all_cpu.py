@@ -213,6 +213,25 @@ def test_sync_from_siblings_transform_content_markdown_links_and_idempotence() -
     assert py_out == b"fast-shared = { workspace = true }\n"
     assert sync_mod._transform_content("fast-shared", "pyproject.toml", py_raw) == py_raw
 
+    # Legacy sibling README clone URLs and fast-shared CLI scripts normalize idempotently to Full Silicon
+    legacy_readme = (
+        "Used across [`fast-silicon`](https://github.com/mikewolfd/fast-silicon).\n"
+        "```bash\ngit clone https://github.com/mikewolfd/fast-silicon\ncd fast-silicon\n```\n"
+        "See [`fast-silicon` README](../../README.md).\n"
+    ).encode("utf-8")
+    norm_readme = sync_mod._transform_content("fast-bge-small", "README.md", legacy_readme)
+    assert b"https://github.com/mikewolfd/full-silicon" in norm_readme
+    assert b"cd full-silicon\n" in norm_readme
+    assert b"[`Full Silicon`](https://github.com/mikewolfd/full-silicon)" in norm_readme
+    assert b"[`Full Silicon` README](../../README.md)" in norm_readme
+    assert sync_mod._transform_content("fast-bge-small", "README.md", norm_readme) == norm_readme
+
+    legacy_shared_py = b'[project.scripts]\nfast-silicon-hw-check = "fast_shared.hw_check:main"\n'
+    norm_shared_py = sync_mod._transform_content("fast-shared", "pyproject.toml", legacy_shared_py)
+    assert b'full-silicon-hw-check = "fast_shared.hw_check:main"\n' in norm_shared_py
+    assert b'fast-silicon-hw-check = "fast_shared.hw_check:main"\n' in norm_shared_py
+    assert sync_mod._transform_content("fast-shared", "pyproject.toml", norm_shared_py) == norm_shared_py
+
 
 def test_setup_all_prebuilt_zero_compile_repos_and_offline_plan_cpu(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     mod = _load_setup_all()
