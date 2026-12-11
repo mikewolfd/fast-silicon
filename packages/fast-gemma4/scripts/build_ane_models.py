@@ -17,7 +17,6 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 from datetime import datetime, timezone
-import fcntl
 import json
 import math
 import os
@@ -66,17 +65,19 @@ DEFAULT_ANE_P_FULL = 1920
 AWQ_ALPHA_GRID: tuple[float, ...] = (0.86, 0.89, 0.92, 0.94, 0.96, 0.975, 0.99, 1.00)
 HADAMARD_MODES: tuple[str, ...] = ("none", "ffn", "post_norm")
 HADAMARD_OPS: tuple[str, ...] = ("grouped_conv", "shared_conv")
-GPU_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
+from fast_shared.bench import gpu_validation_lock, resolve_default_gpu_lock_path
+
+GPU_LOCK_PATH = str(resolve_default_gpu_lock_path())
 
 
 @contextmanager
-def _gpu_validation_lock(lock_path: str = GPU_LOCK_PATH) -> Iterator[None]:
-    with open(lock_path, "w", encoding="utf-8") as fp:
-        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+def _gpu_validation_lock(lock_path: str | None = None) -> Iterator[None]:
+    """Serialize Apple Silicon GPU/ANE work via canonical chip-aware ``gpu_validation_lock``."""
+    if os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
+        yield
+        return
+    with gpu_validation_lock(lock_path=lock_path, label="build_ane_models"):
+        yield
 
 
 def compute_safe_fp16_residual_scales(first_kv_shared: int) -> np.ndarray:

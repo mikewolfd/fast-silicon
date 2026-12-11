@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 from hashlib import sha256
 import math
 import os
 from pathlib import Path
-import time
 from typing import Any, Iterator, Mapping, Sequence
 
-HW_LOCK_PATH = Path("/tmp/m4_gpu_validation.lock")
+from fast_shared.bench import gpu_validation_lock, resolve_default_gpu_lock_path
+
+HW_LOCK_PATH = resolve_default_gpu_lock_path()
 
 
 def runtime_fingerprint(
@@ -70,30 +70,12 @@ def compare_runtime_setup(
 
 @contextmanager
 def acquire_hw_lock(label: str) -> Iterator[None]:
-    """Serialize Apple Silicon GPU/ANE/CoreML work on `/tmp/m4_gpu_validation.lock`."""
-    if os.environ.get("M4_GPU_LOCK_HELD") == "1" or os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
+    """Serialize Apple Silicon GPU/ANE/CoreML work via canonical chip-aware ``gpu_validation_lock``."""
+    if os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
         yield
         return
-    HW_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(HW_LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o666)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()} {label} {time.time():.3f}\n".encode("utf-8"))
-        prev = os.environ.get("M4_GPU_LOCK_HELD")
-        os.environ["M4_GPU_LOCK_HELD"] = "1"
-        try:
-            yield
-        finally:
-            if prev is None:
-                os.environ.pop("M4_GPU_LOCK_HELD", None)
-            else:
-                os.environ["M4_GPU_LOCK_HELD"] = prev
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+    with gpu_validation_lock(lock_path=None, label=label):
+        yield
 
 
 def margin_for_cutoff(cutoff: float, *, noise_band: float = 0.0) -> float:

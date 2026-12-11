@@ -40,6 +40,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import signal
 import subprocess
@@ -47,7 +48,35 @@ import sys
 import time
 from typing import Any, Iterator, Sequence
 
-DEFAULT_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
+DEFAULT_M4_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
+DEFAULT_M5_LOCK_PATH = "/tmp/m5_gpu_validation.lock"
+_M5_BRAND_RE = re.compile(r"\bm5\b", re.IGNORECASE)
+
+
+def _probe_host_cpu_brand_stdlib() -> str:
+    """Pure-stdlib macOS chip brand probe (zero MLX or third-party imports)."""
+    if platform.system() != "Darwin":
+        return ""
+    try:
+        return subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def _resolve_host_default_lock_path() -> str:
+    """Resolve chip-aware default GPU lock path for the current host (M5 vs M4/fallback)."""
+    if _M5_BRAND_RE.search(_probe_host_cpu_brand_stdlib()):
+        return DEFAULT_M5_LOCK_PATH
+    return DEFAULT_M4_LOCK_PATH
+
+
+_INITIAL_DEFAULT_LOCK_PATH = _resolve_host_default_lock_path()
+DEFAULT_LOCK_PATH = _INITIAL_DEFAULT_LOCK_PATH
 DEFAULT_QUEUE_ROOT = "/tmp/fast_lab_gpu_queue"
 DEFAULT_AGING_RATE = 0.5
 DEFAULT_HALF_LIFE_SEC = 600.0
@@ -841,15 +870,18 @@ def _should_delegate_to_fast_worker(
     ):
         return False, None
 
-    # Guard 2: Do not silently hijack an explicit non-default --lock-path (e.g. isolated test lock
-    # or M5 lock) unless the caller explicitly targeted a fast-worker coordinator/state dir.
+    # Guard 2: Do not silently hijack an explicit non-default --lock-path (e.g. isolated test lock)
+    # unless the caller explicitly targeted a fast-worker coordinator/state dir.
+    # Accept both DEFAULT_LOCK_PATH and the host's chip-aware default (e.g. M5 lock on M5 hosts).
     resolved_lock = os.path.realpath(str(ns.lock_path))
-    default_lock = os.path.realpath(DEFAULT_LOCK_PATH)
+    allowed_defaults = {os.path.realpath(DEFAULT_LOCK_PATH)}
+    if DEFAULT_LOCK_PATH == _INITIAL_DEFAULT_LOCK_PATH:
+        allowed_defaults.add(os.path.realpath(_resolve_host_default_lock_path()))
     explicit_fw_target = bool(
         source.get("FAST_WORKER_URL", "").strip()
         or source.get("FAST_WORKER_STATE_DIR", "").strip()
     )
-    if resolved_lock != default_lock and not explicit_fw_target:
+    if resolved_lock not in allowed_defaults and not explicit_fw_target:
         return (
             False,
             f"[gpu-queue] fast-worker delegation skipped for custom --lock-path={ns.lock_path}; "
@@ -972,7 +1004,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--est-sec", type=float, required=True, help="Estimated wall runtime in seconds (lower runs sooner).")
     p_run.add_argument("--label", type=str, default="", help="Human-readable job label.")
     p_run.add_argument("--priority", type=int, default=0, help="Coarse priority tier (0=normal, -1=urgent, 1=background).")
-    p_run.add_argument("--lock-path", type=str, default=DEFAULT_LOCK_PATH)
+    p_run.add_argument("--lock-path", type=str, default=None)
     p_run.add_argument("--queue-root", type=str, default=DEFAULT_QUEUE_ROOT)
     p_run.add_argument("--aging-rate", type=float, default=DEFAULT_AGING_RATE)
     p_run.add_argument("--half-life-sec", type=float, default=None)
@@ -982,7 +1014,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command to run (prefix with --).")
 
     p_stat = sub.add_parser("status", help="Show active holder, SJF queue order, and ETAs.")
-    p_stat.add_argument("--lock-path", type=str, default=DEFAULT_LOCK_PATH)
+    p_stat.add_argument("--lock-path", type=str, default=None)
     p_stat.add_argument("--queue-root", type=str, default=DEFAULT_QUEUE_ROOT)
     p_stat.add_argument("--aging-rate", type=float, default=DEFAULT_AGING_RATE)
     p_stat.add_argument("--half-life-sec", type=float, default=None)
@@ -990,10 +1022,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_stat.add_argument("--json", action="store_true", default=False)
 
     p_reap = sub.add_parser("reap", help="Reap stale tickets from dead processes.")
-    p_reap.add_argument("--lock-path", type=str, default=DEFAULT_LOCK_PATH)
+    p_reap.add_argument("--lock-path", type=str, default=None)
     p_reap.add_argument("--queue-root", type=str, default=DEFAULT_QUEUE_ROOT)
 
     ns = parser.parse_args(argv)
+    if ns.lock_path is None:
+        ns.lock_path = (
+            DEFAULT_LOCK_PATH
+            if DEFAULT_LOCK_PATH != _INITIAL_DEFAULT_LOCK_PATH
+            else _resolve_host_default_lock_path()
+        )
     delegated_rc = _maybe_delegate_to_fast_worker(ns)
     if delegated_rc is not None:
         return delegated_rc

@@ -84,6 +84,7 @@ from fast_shared.bench import (
     check_system_quiescence,
     collect_env_telemetry,
     gpu_validation_lock,
+    resolve_default_gpu_lock_path,
     resolve_host_dram_roofline,
 )
 from fast_shared.hw_check import host_phys_memory_gib
@@ -1667,7 +1668,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "manifest_path": str(manifest_path),
             "dataset_lock_sha256": lock_sha,
             "cache_dir": str(resolve_cache_dir(args.cache_dir)),
-            "lock_path": str(args.lock_path or _LOCK_PATH),
+            "lock_path": str(
+                args.lock_path
+                or (_LOCK_PATH if _LOCK_PATH != DEFAULT_GPU_LOCK_PATH else resolve_default_gpu_lock_path())
+            ),
             "environment": env_meta,
             "quiescence_warnings": quiescence,
         }

@@ -71,7 +71,9 @@ from fast_shared.outcome_eval.ocr import (
 )
 from fast_shared.outcome_eval.structured import validate_against_jsonschema
 
-_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
+from fast_shared.bench import gpu_validation_lock, resolve_default_gpu_lock_path
+
+_LOCK_PATH = str(resolve_default_gpu_lock_path())
 
 STAGE_A_DEFAULT_SUITES: tuple[str, ...] = ("us_gov_ocr", "olmocr_bench", "omnidocbench_en")
 STAGE_B_DEFAULT_OCR_SUITES: tuple[str, ...] = ("us_gov_ocr", "doclaynet_gov", "puredocbench_legal_gov")
@@ -173,35 +175,9 @@ def _mx_peak_gb() -> float:
 
 @contextmanager
 def _gpu_validation_lock() -> Iterator[None]:
-    """Serialize heavy GPU/ANE workloads via flock, honoring both M4 and fast-silicon lock env flags."""
-    if os.environ.get("M4_GPU_LOCK_HELD") == "1" or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1":
+    """Serialize heavy GPU/ANE workloads via canonical chip-aware ``gpu_validation_lock``."""
+    with gpu_validation_lock(lock_path=None, label="bench_ocr9_tier2_m5"):
         yield
-        return
-    import fcntl
-
-    fd = os.open(_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        prev_m4 = os.environ.get("M4_GPU_LOCK_HELD")
-        prev_fs = os.environ.get("FAST_SILICON_GPU_LOCK_HELD")
-        os.environ["M4_GPU_LOCK_HELD"] = "1"
-        os.environ["FAST_SILICON_GPU_LOCK_HELD"] = "1"
-        try:
-            yield
-        finally:
-            if prev_m4 is None:
-                os.environ.pop("M4_GPU_LOCK_HELD", None)
-            else:
-                os.environ["M4_GPU_LOCK_HELD"] = prev_m4
-            if prev_fs is None:
-                os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
-            else:
-                os.environ["FAST_SILICON_GPU_LOCK_HELD"] = prev_fs
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
 
 
 def inspect_safetensors_vision_keys(model_dir: Path | str) -> dict[str, Any]:

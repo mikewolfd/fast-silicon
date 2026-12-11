@@ -1066,3 +1066,32 @@ def test_bench_submit_agx_telemetry_allowlist_and_fail_closed_gates(tmp_path: Pa
         bs.validate_and_sanitize_receipt(bad_pii)
 
 
+def test_resolve_safe_wired_cap_bytes_honors_fast_worker_env_without_mlx_fs_a2g6(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify hw_bench_cli._resolve_safe_wired_cap_bytes respects FAST_WORKER_SAFE_WIRED_LIMIT_BYTES (fs-a2g6)."""
+    import sys
+
+    gib = 1024**3
+    hw_48g = {"mem_bytes": 48 * gib, "mem_gb": 48}
+    expected_48g_safe = int(0.75 * 48 * gib)
+
+    # Guard against accidental MLX import when probe_gpu=False.
+    monkeypatch.setitem(sys.modules, "mlx", None)
+    monkeypatch.setitem(sys.modules, "mlx.core", None)
+
+    monkeypatch.delenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", raising=False)
+    assert cli._resolve_safe_wired_cap_bytes(hw_48g, probe_gpu=False) == expected_48g_safe
+
+    # Tighter fast-worker cap MUST clamp downwards.
+    tighter = 16 * gib
+    monkeypatch.setenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", str(tighter))
+    assert cli._resolve_safe_wired_cap_bytes(hw_48g, probe_gpu=False) == tighter
+
+    # Looser env cap MUST still clamp to safe curve ceiling.
+    looser = 44 * gib
+    monkeypatch.setenv("FAST_WORKER_SAFE_WIRED_LIMIT_BYTES", str(looser))
+    assert cli._resolve_safe_wired_cap_bytes(hw_48g, probe_gpu=False) == expected_48g_safe
+
+
+

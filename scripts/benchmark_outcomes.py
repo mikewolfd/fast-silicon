@@ -37,6 +37,7 @@ import numpy as np
 
 from fast_shared.bench import (
     DeviceMemoryGuard,
+    DEFAULT_M5_GPU_LOCK_PATH,
     EXIT_SKIP,
     FourBucketMemoryProbe,
     GPU_LOCK_HELD_PATH_ENV,
@@ -48,6 +49,7 @@ from fast_shared.bench import (
     collect_env_telemetry,
     locked_swap_window,
     probe_mapped_files,
+    resolve_default_gpu_lock_path,
     run_isolated_json_worker,
     wired_limit,
     write_worker_json,
@@ -143,7 +145,8 @@ from fast_shared.outcome_eval import (
     stratified_sha256_sample,)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
+_INITIAL_LOCK_PATH = str(resolve_default_gpu_lock_path(env={}))
+_LOCK_PATH = _INITIAL_LOCK_PATH
 _WORKER_MARKER = "__OUTCOME_WORKER_JSON__="
 _ARTIFACT_SUBDIRS = ("weights", "ane_models", "kev_08b", "laya_typed", "models", "tokenizer", "vocab")
 
@@ -340,24 +343,38 @@ def _hw_lock(
     *,
     min_free_mem_gib: float | None = None,
 ) -> Iterator[SwapWindowInfo | None]:
-    eff_lock_path = str(lock_path) if lock_path is not None else _LOCK_PATH
+    if lock_path is not None:
+        eff_lock_path = str(lock_path)
+    elif _LOCK_PATH != _INITIAL_LOCK_PATH:
+        eff_lock_path = _LOCK_PATH
+    else:
+        eff_lock_path = str(resolve_default_gpu_lock_path())
     resolved_eff = os.path.realpath(eff_lock_path)
+    is_m5_lock = resolved_eff == os.path.realpath(DEFAULT_M5_GPU_LOCK_PATH)
     with locked_swap_window(
         eff_lock_path,
         label="benchmark_outcomes",
         min_free_mem_gib=min_free_mem_gib,
     ) as lock_info:
         prev_m4 = os.environ.get("M4_GPU_LOCK_HELD")
+        prev_fs = os.environ.get("FAST_SILICON_GPU_LOCK_HELD")
         prev_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV)
-        os.environ["M4_GPU_LOCK_HELD"] = "1"
+        if not is_m5_lock:
+            os.environ["M4_GPU_LOCK_HELD"] = "1"
+        os.environ["FAST_SILICON_GPU_LOCK_HELD"] = "1"
         os.environ[GPU_LOCK_HELD_PATH_ENV] = resolved_eff
         try:
             yield lock_info
         finally:
-            if prev_m4 is None:
-                os.environ.pop("M4_GPU_LOCK_HELD", None)
+            if not is_m5_lock:
+                if prev_m4 is None:
+                    os.environ.pop("M4_GPU_LOCK_HELD", None)
+                else:
+                    os.environ["M4_GPU_LOCK_HELD"] = prev_m4
+            if prev_fs is None:
+                os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
             else:
-                os.environ["M4_GPU_LOCK_HELD"] = prev_m4
+                os.environ["FAST_SILICON_GPU_LOCK_HELD"] = prev_fs
             if prev_path is None:
                 os.environ.pop(GPU_LOCK_HELD_PATH_ENV, None)
             else:
@@ -6221,9 +6238,14 @@ def _spawn_isolated_worker(
         cmd.extend(["--gauntlet-manifest", str(args.gauntlet_manifest)])
 
     env = dict(os.environ)
-    env["M4_GPU_LOCK_HELD"] = "1"
-    eff_lock_arg = getattr(args, "lock_path", None) or _LOCK_PATH
-    env[GPU_LOCK_HELD_PATH_ENV] = os.path.realpath(str(eff_lock_arg))
+    eff_lock_arg = getattr(args, "lock_path", None) or (
+        _LOCK_PATH if _LOCK_PATH != _INITIAL_LOCK_PATH else str(resolve_default_gpu_lock_path())
+    )
+    resolved_eff_arg = os.path.realpath(str(eff_lock_arg))
+    env["FAST_SILICON_GPU_LOCK_HELD"] = "1"
+    env[GPU_LOCK_HELD_PATH_ENV] = resolved_eff_arg
+    if resolved_eff_arg != os.path.realpath(DEFAULT_M5_GPU_LOCK_PATH):
+        env["M4_GPU_LOCK_HELD"] = "1"
     py_paths = [
         str(_REPO_ROOT / "scripts"),
         str(_REPO_ROOT / "packages" / "fast-shared" / "src"),
@@ -6989,7 +7011,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "abba_arms": [{"label": lbl, "flags": fl} for lbl, fl in abba_arms],
             "dataset_lock_sha256": lock_sha,
             "cache_dir": str(resolve_cache_dir(args.cache_dir)),
-            "lock_path": str(opt_lock_path) if opt_lock_path is not None else _LOCK_PATH,
+            "lock_path": (
+                str(opt_lock_path)
+                if opt_lock_path is not None
+                else (_LOCK_PATH if _LOCK_PATH != _INITIAL_LOCK_PATH else str(resolve_default_gpu_lock_path()))
+            ),
             "min_free_mem_gib": opt_min_free_gib,
             "environment": env_meta,
             "quiescence_warnings": quiescence,

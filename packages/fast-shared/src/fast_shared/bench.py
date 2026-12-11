@@ -2482,24 +2482,84 @@ def check_uma_headroom(
 _SWAP_WINDOW_LIVE_KEYS: frozenset[str] = frozenset({"hold_s", "swap_end_mib", "swap_delta_mib"})
 _SWAP_KEYS_PASS_WINDOW_S: float = 0.005
 GPU_LOCK_HELD_PATH_ENV: str = "FAST_SILICON_GPU_LOCK_HELD_PATH"
-_DEFAULT_M4_LOCK_PATH: str = "/tmp/m4_gpu_validation.lock"
+DEFAULT_M4_GPU_LOCK_PATH: str = "/tmp/m4_gpu_validation.lock"
+DEFAULT_M5_GPU_LOCK_PATH: str = "/tmp/m5_gpu_validation.lock"
+_DEFAULT_M4_LOCK_PATH: str = DEFAULT_M4_GPU_LOCK_PATH
+_M5_BRAND_RE = re.compile(r"\bm5\b", re.IGNORECASE)
 
 
-def is_gpu_lock_inherited(lock_path: str | Path) -> bool:
+def _probe_host_cpu_brand_stdlib() -> str:
+    """Best-effort pure-stdlib macOS chip brand probe (zero MLX import)."""
+    if platform.system() != "Darwin":
+        return ""
+    try:
+        return subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def resolve_default_gpu_lock_path(
+    hw: Mapping[str, Any] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Canonical chip-aware default GPU validation lock path (zero MLX import).
+
+    Priority:
+      1. Inherited ``FAST_SILICON_GPU_LOCK_HELD_PATH`` environment variable (if non-empty).
+      2. M5-family chip (``M5``, ``M5 Pro``, ``M5 Max``, ``M5 Ultra``) -> ``/tmp/m5_gpu_validation.lock``.
+      3. All other hosts (M1-M4 / Linux / fallback) -> ``/tmp/m4_gpu_validation.lock``.
+    """
+    source = os.environ if env is None else env
+    held_path = str(source.get(GPU_LOCK_HELD_PATH_ENV, "") or "").strip()
+    if held_path:
+        return Path(held_path)
+
+    chip_family = ""
+    brand = ""
+    if hw is not None:
+        chip_family = str(hw.get("chip_family") or hw.get("chip") or "").strip()
+        brand = str(hw.get("brand") or "").strip()
+    if not chip_family and not brand:
+        brand = _probe_host_cpu_brand_stdlib()
+
+    if chip_family.lower().startswith("m5") or bool(_M5_BRAND_RE.search(brand)):
+        return Path(DEFAULT_M5_GPU_LOCK_PATH)
+    return Path(DEFAULT_M4_GPU_LOCK_PATH)
+
+
+def _effective_default_gpu_lock_path() -> str:
+    """Return active default GPU lock path, honoring test monkeypatches on ``DEFAULT_GPU_LOCK_PATH``."""
+    if DEFAULT_GPU_LOCK_PATH != _INITIAL_DEFAULT_GPU_LOCK_PATH:
+        return DEFAULT_GPU_LOCK_PATH
+    return str(resolve_default_gpu_lock_path())
+
+
+def is_gpu_lock_inherited(lock_path: str | Path | None = None) -> bool:
     """Return True if an ancestor process already holds the exclusive GPU lock on ``lock_path``."""
-    resolved = os.path.realpath(str(lock_path))
+    eff_default = _effective_default_gpu_lock_path()
+    eff_target = str(lock_path).strip() if lock_path is not None and str(lock_path).strip() else eff_default
+    resolved = os.path.realpath(eff_target)
     held_path = os.environ.get(GPU_LOCK_HELD_PATH_ENV, "").strip()
     if held_path and os.path.realpath(held_path) == resolved:
         return True
     raw_held_paths = os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "")
     if resolved in {p for p in raw_held_paths.split(os.pathsep) if p}:
         return True
+    m4_real = os.path.realpath(DEFAULT_M4_GPU_LOCK_PATH)
+    m5_real = os.path.realpath(DEFAULT_M5_GPU_LOCK_PATH)
+    def_real = os.path.realpath(eff_default)
+    if os.environ.get("M4_GPU_LOCK_HELD") == "1" and resolved in {m4_real, def_real}:
+        return True
     if (
-        (
-            os.environ.get("M4_GPU_LOCK_HELD") == "1"
-            or (os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1" and not held_path)
-        )
-        and resolved == os.path.realpath(_DEFAULT_M4_LOCK_PATH)
+        os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+        and not held_path
+        and resolved in {m4_real, m5_real, def_real}
     ):
         return True
     return False
@@ -2644,7 +2704,7 @@ class SwapWindowInfo(dict[str, Any]):
 
 @contextmanager
 def locked_swap_window(
-    lock_path: str | Path = "/tmp/m4_gpu_validation.lock",
+    lock_path: str | Path | None = None,
     *,
     label: str = "gpu_window",
     min_free_mem_gib: float | None = None,
@@ -2654,7 +2714,8 @@ def locked_swap_window(
     import fcntl
 
     req_min_free = _validate_min_free_mem_gib(min_free_mem_gib)
-    lp = Path(lock_path)
+    explicit_path = str(lock_path).strip() if lock_path is not None else ""
+    lp = Path(explicit_path).expanduser() if explicit_path else Path(_effective_default_gpu_lock_path())
     inherited = is_gpu_lock_inherited(lp)
     t_req = time.perf_counter()
     fd: int | None = None
@@ -2742,7 +2803,8 @@ def optional_locked_swap_window(
         yield info
 
 
-DEFAULT_GPU_LOCK_PATH: str = "/tmp/m4_gpu_validation.lock"
+_INITIAL_DEFAULT_GPU_LOCK_PATH: str = str(resolve_default_gpu_lock_path(env={}))
+DEFAULT_GPU_LOCK_PATH: str = _INITIAL_DEFAULT_GPU_LOCK_PATH
 
 _CANONICAL_HOME_PKG_MAP: dict[str, str] = {
     "public-bge-small": "fast-bge-small",
@@ -2960,11 +3022,13 @@ def gpu_validation_lock(
       swap telemetry on exit.
     """
     req_min_free = _validate_min_free_mem_gib(min_free_mem_gib)
+    default_lock = _effective_default_gpu_lock_path()
     explicit_path = str(lock_path).strip() if lock_path is not None else ""
-    eff_lock = str(Path(explicit_path).expanduser()) if explicit_path else DEFAULT_GPU_LOCK_PATH
+    eff_lock = str(Path(explicit_path).expanduser()) if explicit_path else default_lock
     eff_real = os.path.realpath(eff_lock)
-    default_real = os.path.realpath(DEFAULT_GPU_LOCK_PATH)
+    default_real = os.path.realpath(default_lock)
     same_default_lock = (not explicit_path) or (eff_real == default_real)
+    is_m5_lock = eff_real == os.path.realpath(DEFAULT_M5_GPU_LOCK_PATH)
 
     raw_held_paths = os.environ.get("FAST_SILICON_GPU_LOCK_PATH", "")
     held_paths = [p for p in raw_held_paths.split(os.pathsep) if p]
@@ -3077,7 +3141,8 @@ def gpu_validation_lock(
         os.environ["FAST_SILICON_GPU_LOCK_PATH"] = os.pathsep.join([*held_paths, eff_real])
         os.environ[GPU_LOCK_HELD_PATH_ENV] = eff_real
         if same_default_lock:
-            os.environ["M4_GPU_LOCK_HELD"] = "1"
+            if not is_m5_lock:
+                os.environ["M4_GPU_LOCK_HELD"] = "1"
             os.environ["FAST_SILICON_GPU_LOCK_HELD"] = "1"
         try:
             yield info
@@ -3091,10 +3156,11 @@ def gpu_validation_lock(
             else:
                 os.environ[GPU_LOCK_HELD_PATH_ENV] = prev_held_path
             if same_default_lock:
-                if prev_m4 is None:
-                    os.environ.pop("M4_GPU_LOCK_HELD", None)
-                else:
-                    os.environ["M4_GPU_LOCK_HELD"] = prev_m4
+                if not is_m5_lock:
+                    if prev_m4 is None:
+                        os.environ.pop("M4_GPU_LOCK_HELD", None)
+                    else:
+                        os.environ["M4_GPU_LOCK_HELD"] = prev_m4
                 if prev_fs is None:
                     os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
                 else:
@@ -3128,6 +3194,8 @@ __all__ = [
     "ANE_DAEMON_PROCESS_NAMES",
     "AneDaemonMemoryProbe",
     "DEFAULT_GPU_LOCK_PATH",
+    "DEFAULT_M4_GPU_LOCK_PATH",
+    "DEFAULT_M5_GPU_LOCK_PATH",
     "DEFAULT_METAL_TRIP_FRACTION",
     "DEFAULT_PAST_ARM_MARGIN",
     "DEFAULT_ROOFLINE_BW_SANITY_MULTIPLIER",
@@ -3168,6 +3236,7 @@ __all__ = [
     "read_host_free_mem_gib",
     "read_host_swap_used_mib",
     "read_process_rusage_v6",
+    "resolve_default_gpu_lock_path",
     "resolve_hf_snapshot",
     "resolve_host_dram_roofline",
     "resolve_package_home",

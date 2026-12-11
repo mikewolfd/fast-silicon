@@ -46,10 +46,13 @@ from fast_shared.agx_telemetry import (
     warm_agx_telemetry,
 )
 from fast_shared.bench import (
+    DEFAULT_M4_GPU_LOCK_PATH as _BENCH_M4_GPU_LOCK_PATH,
+    DEFAULT_M5_GPU_LOCK_PATH as _BENCH_M5_GPU_LOCK_PATH,
     check_roofline_bw_sanity,
     check_system_quiescence,
     get_unified_memory_footprint,
     locked_swap_window,
+    resolve_default_gpu_lock_path,
     wired_limit,
 )
 from fast_shared.hw_check import (
@@ -68,7 +71,10 @@ from fast_shared.roofline import (
     measure_dram_bw,
     resolve_slc_rotation_policy,
 )
-from fast_shared.runtime_lessons import recommended_safe_wired_limit_bytes
+from fast_shared.runtime_lessons import (
+    recommended_safe_wired_limit_bytes,
+    resolve_safe_wired_limit_bytes,
+)
 
 SCHEMA_VERSION: str = "fast-silicon.hw_bench.v1"
 VALID_PROFILES: tuple[str, ...] = (
@@ -83,56 +89,8 @@ MIN_CHAIN_OPS: int = 16
 MIN_GPU_PEAK_MHZ_PCT: float = 80.0
 _ALLOWED_SOC_COMPONENTS: frozenset[str] = frozenset({"ane", "cpu", "dram", "gpu", "gpu_sram"})
 DEFAULT_CPU_LOCK_PATH: Path = Path(tempfile.gettempdir()) / "fast_silicon_cpu_bench.lock"
-DEFAULT_M4_GPU_LOCK_PATH: Path = Path("/tmp/m4_gpu_validation.lock")
-DEFAULT_M5_GPU_LOCK_PATH: Path = Path("/tmp/m5_gpu_validation.lock")
-_M5_BRAND_RE = re.compile(r"\bm5\b", re.IGNORECASE)
-
-
-def _probe_host_cpu_brand_stdlib() -> str:
-    """Best-effort pure-stdlib macOS chip brand probe (zero MLX import)."""
-    if platform.system() != "Darwin":
-        return ""
-    try:
-        return subprocess.check_output(
-            ["sysctl", "-n", "machdep.cpu.brand_string"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=2.0,
-        ).strip()
-    except Exception:
-        return ""
-
-
-def resolve_default_gpu_lock_path(
-    hw: Mapping[str, Any] | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> Path:
-    """Resolve chip-aware default GPU validation lock path (zero MLX import).
-
-    Priority:
-      1. Inherited `FAST_SILICON_GPU_LOCK_HELD_PATH` environment variable (if non-empty).
-      2. M5-family chip (`M5`, `M5 Pro`, `M5 Max`, `M5 Ultra`) -> `/tmp/m5_gpu_validation.lock`.
-      3. All other hosts (M1-M4 / fallback) -> `/tmp/m4_gpu_validation.lock`.
-    """
-    source = os.environ if env is None else env
-    held_path = str(source.get("FAST_SILICON_GPU_LOCK_HELD_PATH", "") or "").strip()
-    if held_path:
-        return Path(held_path)
-
-    chip_family = ""
-    brand = ""
-    if hw is not None:
-        chip_family = str(hw.get("chip_family") or "").strip()
-        brand = str(hw.get("brand") or "").strip()
-    if not chip_family and not brand:
-        brand = _probe_host_cpu_brand_stdlib()
-
-    if chip_family.lower().startswith("m5") or bool(_M5_BRAND_RE.search(brand)):
-        return DEFAULT_M5_GPU_LOCK_PATH
-    return DEFAULT_M4_GPU_LOCK_PATH
-
-
+DEFAULT_M4_GPU_LOCK_PATH: Path = Path(_BENCH_M4_GPU_LOCK_PATH)
+DEFAULT_M5_GPU_LOCK_PATH: Path = Path(_BENCH_M5_GPU_LOCK_PATH)
 DEFAULT_GPU_LOCK_PATH: Path = resolve_default_gpu_lock_path()
 
 # Supplemental M1-M3 Apple Silicon reference profiles.
@@ -622,7 +580,7 @@ def build_sanitized_agx_telemetry(
 
 
 def _resolve_safe_wired_cap_bytes(hw_raw: Mapping[str, Any], *, probe_gpu: bool) -> int:
-    """Resolve unified-memory-safe Metal wired cap via `recommended_safe_wired_limit_bytes` (zero eager MLX)."""
+    """Resolve unified-memory-safe Metal wired cap via ``resolve_safe_wired_limit_bytes`` (zero eager MLX)."""
     raw_mem = hw_raw.get("mem_bytes")
     if isinstance(raw_mem, int) and not isinstance(raw_mem, bool) and raw_mem > 0:
         host_bytes = raw_mem
@@ -644,7 +602,12 @@ def _resolve_safe_wired_cap_bytes(hw_raw: Mapping[str, Any], *, probe_gpu: bool)
             rec_max_bytes = 0
     if host_bytes <= 0:
         return 0
-    return int(recommended_safe_wired_limit_bytes(host_bytes, rec_max_bytes))
+    resolved = resolve_safe_wired_limit_bytes(
+        host_bytes=host_bytes,
+        rec_max_bytes=rec_max_bytes,
+        respect_env=True,
+    )
+    return int(resolved) if resolved is not None else 0
 
 
 def _categorize_quiescence_warnings(warnings: Sequence[str]) -> list[str]:

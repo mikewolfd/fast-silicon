@@ -730,3 +730,222 @@ def test_classify_quiescence_heavy_python_ml_runner_and_ignores_cpu() -> None:
     bad_rss = "dev 60005 2.0 8.5 4200000 N/A ?? S 10:00 1:42 /opt/ml/lora-venv/bin/python extract_vlm_attention.py"
     assert classify(idle_ml) is None
     assert classify(bad_rss) is None
+
+
+# ---------------------------------------------------------------------------
+# 10. fs-a2g6: Raw-flock AST guard, chip-aware M4/M5 lock contract, DVFS legs
+# ---------------------------------------------------------------------------
+
+
+def test_raw_fcntl_flock_ast_guard_fs_a2g6() -> None:
+    """Forbid raw fcntl.flock() outside the 4 canonical lock/client/queue modules (fs-a2g6)."""
+    import ast
+
+    repo_root = Path(__file__).resolve().parents[3]
+    allowlist = {
+        "packages/fast-worker/src/fast_worker/legacy_lock.py",
+        "packages/fast-worker/src/fast_worker/client.py",
+        "packages/fast-shared/src/fast_shared/bench.py",
+        "packages/fast-shared/src/fast_shared/gpu_queue.py",
+    }
+    skip_dirs = {
+        ".git",
+        ".venv",
+        "node_modules",
+        "scratch",
+        "artifacts",
+        "build",
+        ".pytest_cache",
+        "__pycache__",
+        ".tickets",
+    }
+    violations: list[str] = []
+    for base_name in ("packages", "scripts"):
+        base_dir = repo_root / base_name
+        if not base_dir.is_dir():
+            continue
+        for py_path in sorted(base_dir.rglob("*.py")):
+            if any(part in skip_dirs for part in py_path.parts):
+                continue
+            rel = py_path.relative_to(repo_root).as_posix()
+            if "/tests/" in f"/{rel}" or py_path.name.startswith("test_"):
+                continue
+            if rel in allowlist:
+                continue
+            tree = ast.parse(py_path.read_text(encoding="utf-8", errors="ignore"), filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    fn = node.func
+                    if (isinstance(fn, ast.Attribute) and fn.attr == "flock") or (
+                        isinstance(fn, ast.Name) and fn.id == "flock"
+                    ):
+                        violations.append(f"{rel}:{node.lineno}")
+    assert violations == [], f"Raw fcntl.flock() forbidden outside canonical allowlist: {violations}"
+
+
+@pytest.mark.parametrize(
+    ("chip_brand", "lock_name", "expect_m4_env"),
+    [
+        ("Apple M4 Pro", "m4_gpu_validation.lock", True),
+        ("Apple M5", "m5_gpu_validation.lock", False),
+    ],
+    ids=["m4_inherited", "m5_inherited"],
+)
+def test_chip_aware_m4_m5_lock_inheritance_and_custom_path_fs_a2g6(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chip_brand: str,
+    lock_name: str,
+    expect_m4_env: bool,
+) -> None:
+    """Verify fast-worker child_env_vars inherit cleanly on M4 & M5 without deadlock across callers (fs-a2g6)."""
+    import fcntl
+    import fast_worker.legacy_lock as legacy_lock_mod
+    from fast_worker.legacy_lock import LegacyFlockGuard
+
+    fake_lock = tmp_path / lock_name
+    custom_lock = tmp_path / "explicit_custom.lock"
+    monkeypatch.setattr(bench_mod, "_probe_host_cpu_brand_stdlib", lambda: chip_brand)
+    if expect_m4_env:
+        monkeypatch.setattr(legacy_lock_mod, "DEFAULT_M4_LOCK_PATH", str(fake_lock))
+    monkeypatch.delenv("FAST_SILICON_CPU_ONLY", raising=False)
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
+
+    # 1. Standalone chip-aware default resolution.
+    expected_default_name = "m5_gpu_validation.lock" if "M5" in chip_brand else "m4_gpu_validation.lock"
+    assert bench_mod.resolve_default_gpu_lock_path(env={}) == Path("/tmp") / expected_default_name
+    assert bench_mod.resolve_default_gpu_lock_path({"chip_family": "M5 Max"}, env={}) == Path(
+        "/tmp/m5_gpu_validation.lock"
+    )
+    assert bench_mod.resolve_default_gpu_lock_path({"chip_family": "M4 Pro"}, env={}) == Path(
+        "/tmp/m4_gpu_validation.lock"
+    )
+
+    # 2. Simulate fast-worker holding an exclusive flock on fake_lock and exporting child_env_vars().
+    guard = LegacyFlockGuard(fake_lock)
+    guard.acquire_nonblocking()
+    try:
+        child_env = guard.child_env_vars()
+        assert child_env["FAST_SILICON_GPU_LOCK_HELD"] == "1"
+        assert child_env["FAST_SILICON_GPU_LOCK_HELD_PATH"] == os.path.realpath(str(fake_lock))
+        if expect_m4_env:
+            assert child_env.get("M4_GPU_LOCK_HELD") == "1"
+        else:
+            assert "M4_GPU_LOCK_HELD" not in child_env
+
+        for k, v in child_env.items():
+            monkeypatch.setenv(k, v)
+
+        # None of these may self-deadlock on fake_lock even though guard holds LOCK_EX on another fd!
+        with bench_mod.gpu_validation_lock(None, label="a2g6_gvl") as gvl_info:
+            assert gvl_info is None
+        with bench_mod.locked_swap_window(None, label="a2g6_lsw") as lsw_info:
+            assert lsw_info["inherited"] is True
+            assert os.path.realpath(lsw_info["lock_path"]) == os.path.realpath(str(fake_lock))
+
+        from fast_decision_models._common import acquire_hw_lock as dm_lock
+
+        with dm_lock("a2g6_dm"):
+            pass
+
+        from fast_gemma4.cli import acquire_hw_lock as fg4_lock
+
+        with fg4_lock("a2g6_fg4"):
+            pass
+
+        # 3. Explicit custom lock_path MUST still acquire its own exclusive flock cleanly!
+        with bench_mod.gpu_validation_lock(custom_lock, label="a2g6_custom") as custom_info:
+            assert isinstance(custom_info, SwapWindowInfo)
+            assert _is_flock_exclusively_held(custom_lock) is True
+        assert _is_flock_exclusively_held(custom_lock) is False
+    finally:
+        guard.release()
+
+    # 4. Standalone M5 acquisition via bench_mod.gpu_validation_lock(None) does NOT set M4_GPU_LOCK_HELD.
+    if not expect_m4_env:
+        monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+        monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+        monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+        monkeypatch.delenv("FAST_SILICON_GPU_LOCK_PATH", raising=False)
+        m5_standalone = tmp_path / "m5_gpu_validation.lock"
+        monkeypatch.setattr(bench_mod, "DEFAULT_M5_GPU_LOCK_PATH", str(m5_standalone))
+        with bench_mod.gpu_validation_lock(None, label="a2g6_m5_standalone") as m5_info:
+            assert isinstance(m5_info, SwapWindowInfo)
+            assert os.path.realpath(m5_info["lock_path"]) == os.path.realpath(str(m5_standalone))
+            assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
+            assert os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH") == os.path.realpath(str(m5_standalone))
+            assert "M4_GPU_LOCK_HELD" not in os.environ
+
+
+def test_dvfs_prewarm_gpu_only_in_vpack_peers_and_capabilities_fs_a2g6(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove GPU benchmark legs trigger DVFS prewarm while CPU/ANE legs never import MLX (fs-a2g6)."""
+    import importlib.util
+    import types
+    import fast_shared.worker_hooks as wh
+
+    repo_root = Path(__file__).resolve().parents[3]
+    prewarm_calls: list[int] = []
+    monkeypatch.setattr(
+        wh,
+        "maybe_dvfs_prewarm_from_env",
+        lambda *_a, **_kw: (prewarm_calls.append(1), {"ran": True})[1],
+    )
+
+    # 1. scripts/bench_vpack_peers.py: CPU leg (metal=False) skips prewarm & never imports mlx;
+    #    GPU leg (metal=True) calls maybe_dvfs_prewarm_from_env().
+    vpack_script = repo_root / "scripts" / "bench_vpack_peers.py"
+    spec_vp = importlib.util.spec_from_file_location("test_bvp_mod_a2g6", vpack_script)
+    assert spec_vp is not None and spec_vp.loader is not None
+    bvp_mod = importlib.util.module_from_spec(spec_vp)
+    spec_vp.loader.exec_module(bvp_mod)
+
+    monkeypatch.setattr(bvp_mod.vp, "run_vpack_benchmarks", lambda *_a, **_kw: [{"status": "ok"}])
+    base_ns = types.SimpleNamespace(
+        data_dir=str(tmp_path),
+        jsonl_out=None,
+        overwrite=False,
+        preset="quick",
+        threads=1,
+        cpu_backend="auto",
+        metal=False,
+        repeats=1,
+        q1_samples=1,
+        no_maxsim=True,
+        no_filtered=True,
+        l5_max_docs=0,
+    )
+    assert bvp_mod._cmd_run_vpack(base_ns) == 0
+    assert prewarm_calls == []
+
+    base_ns.metal = True
+    assert bvp_mod._cmd_run_vpack(base_ns) == 0
+    assert len(prewarm_calls) == 1
+
+    # 2. scripts/benchmark_capabilities.py: ANE/CPU suite (parallel-coreml) skips prewarm;
+    #    GPU suite (prefix-tree) triggers maybe_dvfs_prewarm_from_env().
+    cap_script = repo_root / "scripts" / "benchmark_capabilities.py"
+    spec_cap = importlib.util.spec_from_file_location("test_bcap_mod_a2g6", cap_script)
+    assert spec_cap is not None and spec_cap.loader is not None
+    bcap_mod = importlib.util.module_from_spec(spec_cap)
+    monkeypatch.setitem(sys.modules, "test_bcap_mod_a2g6", bcap_mod)
+    spec_cap.loader.exec_module(bcap_mod)
+
+    monkeypatch.setattr(bcap_mod, "_run_parallel_coreml", lambda _args: {"status": "ok"})
+    monkeypatch.setattr(bcap_mod, "_run_prefix_tree", lambda _args: {"status": "ok"})
+    monkeypatch.setattr(bcap_mod, "write_worker_json", lambda *_a, **_kw: None)
+
+    prewarm_calls.clear()
+    ns_ane = types.SimpleNamespace(worker_suite="parallel-coreml", no_wired_limit=True, worker_out_file=None)
+    assert bcap_mod._run_worker_main(ns_ane) == 0
+    assert prewarm_calls == []
+
+    ns_gpu = types.SimpleNamespace(worker_suite="prefix-tree", no_wired_limit=True, worker_out_file=None)
+    assert bcap_mod._run_worker_main(ns_gpu) == 0
+    assert len(prewarm_calls) == 1
+

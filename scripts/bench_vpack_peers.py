@@ -43,6 +43,16 @@ else:
     _vp_spec.loader.exec_module(vp)
 
 
+def _maybe_dvfs_prewarm_metal() -> None:
+    """Invoke fail-soft AGX DVFS pre-warm strictly in GPU (--metal) benchmark legs (zero MLX in CPU legs)."""
+    try:
+        from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+
+        maybe_dvfs_prewarm_from_env()
+    except Exception:
+        pass
+
+
 def _cmd_validate(args: argparse.Namespace) -> int:
     n_docs = args.n_docs
     dim = args.dim
@@ -123,6 +133,8 @@ def _cmd_run_vpack(args: argparse.Namespace) -> int:
         p = Path(args.jsonl_out)
         if p.exists():
             p.unlink()
+    if bool(args.metal):
+        _maybe_dvfs_prewarm_metal()
     rows = vp.run_vpack_benchmarks(
         args.data_dir,
         jsonl_out=args.jsonl_out,
@@ -437,6 +449,8 @@ def _cmd_abba(args: argparse.Namespace) -> int:
         return fn, r10
 
     try:
+        if "metal" in str(args.arm_a).lower() or "metal" in str(args.arm_b).lower():
+            _maybe_dvfs_prewarm_metal()
         fn_a, r10_a = _make_arm(args.arm_a)
         fn_b, r10_b = _make_arm(args.arm_b)
         receipt = vp.run_paired_abba(

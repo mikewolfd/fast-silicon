@@ -1394,3 +1394,60 @@ def test_fast_worker_delegate_startup_failure_and_status_fallback_cpu(
     rc_forced = gq_mod.main(["status", "--lock-path", str(default_lock), "--json"])
     assert rc_forced == 99
     assert fw_calls == [["status", "--json"]]
+
+
+def test_gpu_queue_delegates_m5_host_default_lock_to_fast_worker_fs_a2g6(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """On M5 hosts, default /tmp/m5_gpu_validation.lock delegates to fast-worker while custom locks still stay local (fs-a2g6)."""
+    import fast_shared.gpu_queue as gq_mod
+    import fast_worker.cli as fw_cli_mod
+
+    monkeypatch.setattr(gq_mod, "_probe_host_cpu_brand_stdlib", lambda: "Apple M5")
+    monkeypatch.setattr(gq_mod, "_INITIAL_DEFAULT_LOCK_PATH", gq_mod.DEFAULT_M5_LOCK_PATH)
+    monkeypatch.setattr(gq_mod, "DEFAULT_LOCK_PATH", gq_mod.DEFAULT_M5_LOCK_PATH)
+    monkeypatch.delenv("FAST_WORKER_DELEGATE", raising=False)
+    monkeypatch.delenv("FAST_WORKER_URL", raising=False)
+    monkeypatch.delenv("FAST_WORKER_STATE_DIR", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD", raising=False)
+    monkeypatch.delenv("FAST_SILICON_GPU_LOCK_HELD_PATH", raising=False)
+    monkeypatch.delenv("M4_GPU_LOCK_HELD", raising=False)
+
+    fw_calls: list[list[str]] = []
+    monkeypatch.setattr(fw_cli_mod, "main", lambda argv=None: (fw_calls.append(list(argv or ())), 0)[1])
+
+    # 1. Explicit M5 host-default lock path delegates cleanly.
+    rc_m5 = gq_mod.main(
+        ["run", "--est-sec", "10", "--lock-path", gq_mod.DEFAULT_M5_LOCK_PATH, "--", "echo", "m5"]
+    )
+    assert rc_m5 == 0
+    assert len(fw_calls) == 1
+    assert "--" in fw_calls[0] and fw_calls[0][-2:] == ["echo", "m5"]
+
+    # 2. Omitted --lock-path on M5 resolves /tmp/m5_gpu_validation.lock and delegates cleanly.
+    rc_omit = gq_mod.main(["run", "--est-sec", "10", "--", "echo", "m5-auto"])
+    assert rc_omit == 0
+    assert len(fw_calls) == 2
+
+    # 3. Unrelated custom --lock-path STILL skips delegation locally.
+    custom_lock = tmp_path / "isolated_m5_custom.lock"
+    qroot = tmp_path / "m5_custom_q"
+    rc_custom = gq_mod.main(
+        [
+            "run",
+            "--est-sec",
+            "5",
+            "--lock-path",
+            str(custom_lock),
+            "--queue-root",
+            str(qroot),
+            "--",
+            sys.executable,
+            "-c",
+            "print('custom-ok')",
+        ]
+    )
+    assert rc_custom == 0
+    assert len(fw_calls) == 2
+    assert "skipped for custom --lock-path" in capsys.readouterr().err
+

@@ -275,8 +275,7 @@ def run_validation(
     else:
         from fast_shared.bench import locked_swap_window
 
-        eff_lock = lock_path or "/tmp/m4_gpu_validation.lock"
-        with locked_swap_window(eff_lock, label="b32_heterogeneous_eval") as sw:
+        with locked_swap_window(lock_path, label="b32_heterogeneous_eval") as sw:
             invariance = _run_live_engine_invariance(
                 fixture,
                 engine_name=engine_name,

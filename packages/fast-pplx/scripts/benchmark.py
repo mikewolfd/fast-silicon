@@ -30,7 +30,9 @@ import numpy as np
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 _REPO_ROOT = _PACKAGE_ROOT.parents[1] if (_PACKAGE_ROOT.parents[1] / "packages").is_dir() else _PACKAGE_ROOT
 _FIXTURES_DIR = _PACKAGE_ROOT / "tests" / "fixtures"
-_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
+from fast_shared.bench import resolve_default_gpu_lock_path
+
+_LOCK_PATH = str(resolve_default_gpu_lock_path())
 
 # Contextual disambiguation corpus used for offline retrieval-window probing (synthetic, zero downloads).
 _SYNTHETIC_CONTEXT_DOCS: tuple[dict[str, Any], ...] = (
@@ -238,7 +240,7 @@ def _wired_limit_ctx() -> Iterator[int | None]:
 def _hw_lock() -> Iterator[None]:
     from fast_shared.bench import gpu_validation_lock
 
-    with gpu_validation_lock(lock_path=_LOCK_PATH, label="fast_pplx_benchmark"):
+    with gpu_validation_lock(lock_path=None, label="fast_pplx_benchmark"):
         yield
 
 

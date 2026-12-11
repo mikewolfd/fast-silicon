@@ -23,8 +23,10 @@ import sys
 import time
 from typing import Any, Iterator, Sequence
 
+from fast_shared.bench import resolve_default_gpu_lock_path
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
+_LOCK_PATH = str(resolve_default_gpu_lock_path())
 
 # Child wrapper run inside an isolated fresh Python interpreter per package step.
 # Manages `mx.set_wired_limit` cleanly (saving and restoring prior limit in `finally`),
@@ -262,7 +264,7 @@ _SPEC_BY_NAME: dict[str, PackageSpec] = {spec.name: spec for spec in DEFAULT_PAC
 def _hw_lock() -> Iterator[None]:
     from fast_shared.bench import gpu_validation_lock
 
-    with gpu_validation_lock(lock_path=_LOCK_PATH, label="benchmark_monorepo"):
+    with gpu_validation_lock(lock_path=None, label="benchmark_monorepo"):
         yield
 
 

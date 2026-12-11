@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 from contextlib import contextmanager
-import fcntl
 import gc
 import json
 import math
@@ -66,22 +65,19 @@ def _resolve_hf_bf16_base_dir() -> Path:
 DEFAULT_BF16_BASE_DIR = _resolve_hf_bf16_base_dir()
 _VENV_PY = REPO_ROOT / ".venv/bin/python"
 DEFAULT_FG4_PYTHON = _VENV_PY if _VENV_PY.exists() else Path(shutil.which("python3") or "python3")
-HW_LOCK_PATH = Path("/tmp/m4_gpu_validation.lock")
+from fast_shared.bench import gpu_validation_lock, resolve_default_gpu_lock_path
+
+HW_LOCK_PATH = resolve_default_gpu_lock_path()
+
 
 @contextmanager
 def acquire_hw_lock(label: str) -> Iterator[None]:
-    HW_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(HW_LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o666)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()} {label} {time.time():.3f}\n".encode("utf-8"))
+    """Serialize Apple Silicon GPU/ANE work via canonical chip-aware ``gpu_validation_lock``."""
+    if os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
         yield
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        return
+    with gpu_validation_lock(lock_path=None, label=label):
+        yield
 
 
 def build_length_bucketed_batches(

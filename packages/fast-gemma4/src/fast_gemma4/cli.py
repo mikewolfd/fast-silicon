@@ -890,70 +890,23 @@ _DEFAULT_CLEAN_REPLAY_ANCHORS: tuple[dict[str, str], ...] = (
 )
 
 
-_DEFAULT_M4_GPU_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
-_DEFAULT_M5_GPU_LOCK_PATH = "/tmp/m5_gpu_validation.lock"
-
-
 def _resolve_default_gpu_lock_path() -> str:
-    held_path = os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH", "").strip()
-    if held_path:
-        return held_path
-    try:
-        from fast_shared.hw_check import probe_host_hardware
+    from fast_shared.bench import resolve_default_gpu_lock_path
 
-        hw = probe_host_hardware()
-        if isinstance(hw, Mapping):
-            chip = str(hw.get("chip_family") or hw.get("chip") or "").strip()
-            brand = str(hw.get("brand") or "").strip()
-            if chip.upper().startswith("M5") or "APPLE M5" in brand.upper():
-                return _DEFAULT_M5_GPU_LOCK_PATH
-    except Exception:
-        pass
-    return _DEFAULT_M4_GPU_LOCK_PATH
+    return str(resolve_default_gpu_lock_path())
 
 
 @contextmanager
 def acquire_hw_lock(label: str) -> Iterator[None]:
-    """Serialize Apple Silicon GPU/ANE work via `locked_swap_window` (chip-aware & re-entrancy safe)."""
-    if (
-        os.environ.get("FAST_SILICON_CPU_ONLY") == "1"
-        or os.environ.get("FAST_SILICON_GPU_LOCK_HELD") == "1"
-    ):
+    """Serialize Apple Silicon GPU/ANE work via canonical ``gpu_validation_lock`` (chip-aware & re-entrancy safe)."""
+    if os.environ.get("FAST_SILICON_CPU_ONLY") == "1":
         yield
         return
 
-    from fast_shared.bench import is_gpu_lock_inherited, locked_swap_window
+    from fast_shared.bench import gpu_validation_lock
 
-    lock_path = _resolve_default_gpu_lock_path()
-    if is_gpu_lock_inherited(lock_path):
+    with gpu_validation_lock(lock_path=None, label=label):
         yield
-        return
-
-    is_m4_lock = os.path.realpath(lock_path) == os.path.realpath(_DEFAULT_M4_GPU_LOCK_PATH)
-    with locked_swap_window(lock_path, label=label):
-        prev_held = os.environ.get("FAST_SILICON_GPU_LOCK_HELD")
-        prev_path = os.environ.get("FAST_SILICON_GPU_LOCK_HELD_PATH")
-        prev_m4 = os.environ.get("M4_GPU_LOCK_HELD")
-        os.environ["FAST_SILICON_GPU_LOCK_HELD"] = "1"
-        os.environ["FAST_SILICON_GPU_LOCK_HELD_PATH"] = lock_path
-        if is_m4_lock:
-            os.environ["M4_GPU_LOCK_HELD"] = "1"
-        try:
-            yield
-        finally:
-            if prev_held is None:
-                os.environ.pop("FAST_SILICON_GPU_LOCK_HELD", None)
-            else:
-                os.environ["FAST_SILICON_GPU_LOCK_HELD"] = prev_held
-            if prev_path is None:
-                os.environ.pop("FAST_SILICON_GPU_LOCK_HELD_PATH", None)
-            else:
-                os.environ["FAST_SILICON_GPU_LOCK_HELD_PATH"] = prev_path
-            if is_m4_lock:
-                if prev_m4 is None:
-                    os.environ.pop("M4_GPU_LOCK_HELD", None)
-                else:
-                    os.environ["M4_GPU_LOCK_HELD"] = prev_m4
 
 
 def _load_jsonl_rows(path: str | Path, *, label: str) -> list[dict[str, Any]]:

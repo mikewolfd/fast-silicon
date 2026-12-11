@@ -43,8 +43,16 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 import numpy as np
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
 _WORKER_MARKER = "__CAPABILITY_WORKER_JSON__="
+_GPU_WORKER_SUITES: frozenset[str] = frozenset(
+    {
+        "qlora-packing",
+        "encoder-finetune",
+        "grpo-ane-critic",
+        "mtp-speculative",
+        "prefix-tree",
+    }
+)
 
 for _pkg in (
     "fast-shared",
@@ -67,11 +75,14 @@ from fast_shared.bench import (  # noqa: E402
     collect_env_telemetry,
     get_unified_memory_footprint,
     gpu_validation_lock,
+    resolve_default_gpu_lock_path,
     run_isolated_json_worker,
     wired_limit,
     write_worker_json,
 )
 from public_baselines import resolve_hf_snapshot, run_subprocess_with_killpg  # noqa: E402
+
+_LOCK_PATH = str(resolve_default_gpu_lock_path())
 
 
 @dataclass(frozen=True)
@@ -122,7 +133,7 @@ def resolve_pkg_home(pkg_name: str, env_var: str) -> Path:
 
 @contextmanager
 def _hw_lock() -> Iterator[None]:
-    with gpu_validation_lock(lock_path=_LOCK_PATH, label="benchmark_capabilities"):
+    with gpu_validation_lock(lock_path=None, label="benchmark_capabilities"):
         yield
 
 
@@ -2020,8 +2031,13 @@ def _get_host_ram_gb() -> float:
 def _run_worker_main(args: argparse.Namespace) -> int:
     host_mem = _get_host_ram_gb()
     suite = args.worker_suite
-    ctx = wired_limit() if not args.no_wired_limit else _null_ctx()
+    is_gpu_suite = suite in _GPU_WORKER_SUITES
+    ctx = wired_limit() if (is_gpu_suite and not args.no_wired_limit) else _null_ctx()
     with ctx:
+        if is_gpu_suite:
+            from fast_shared.worker_hooks import maybe_dvfs_prewarm_from_env
+
+            maybe_dvfs_prewarm_from_env()
         if suite == "qlora-packing":
             rec = _run_qlora_packing(args, host_mem)
         elif suite == "encoder-finetune":

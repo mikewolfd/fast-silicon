@@ -48,15 +48,15 @@ DEFAULT_CONFIG_PATHS: dict[str, Path] = {
     "reapo3": REPO_ROOT / "configs" / "reapo" / "reapo3_decision_suites.json",
 }
 DEFAULT_CACHE_DIR = Path("~/.cache/fast-silicon/outcome-benchmarks")
-_LOCK_PATH = "/tmp/m4_gpu_validation.lock"
+from fast_shared.bench import gpu_validation_lock, resolve_default_gpu_lock_path
+
+_LOCK_PATH = str(resolve_default_gpu_lock_path())
 
 
 @contextmanager
 def _gpu_validation_lock() -> Iterator[None]:
-    """Serialize heavy GPU workloads via `gpu_validation_lock` while honoring parent GPU-lock env vars."""
-    from fast_shared.bench import gpu_validation_lock
-
-    with gpu_validation_lock(lock_path=_LOCK_PATH, label="bench_reapo_suites_m5"):
+    """Serialize heavy GPU workloads via canonical chip-aware ``gpu_validation_lock``."""
+    with gpu_validation_lock(lock_path=None, label="bench_reapo_suites_m5"):
         yield
 
 

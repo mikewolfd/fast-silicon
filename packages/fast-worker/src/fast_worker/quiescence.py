@@ -19,12 +19,8 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from .legacy_lock import is_lock_busy as _is_legacy_lock_busy
 from .telemetry import HostBurdenSample, ProcessInfo, TelemetryProbe, create_telemetry_probe
-
-try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - non-POSIX platforms
-    _fcntl = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -342,41 +338,16 @@ def check_external_flock(
 ) -> bool:
     """Probe whether an external process currently holds an exclusive ``flock`` on ``lock_path``.
 
-    Returns ``False`` when ``held_by_self`` is ``True``, ``lock_path`` does not
-    exist, or ``fcntl`` is unavailable. Never blocks and never creates the file.
+    Delegates to ``legacy_lock.is_lock_busy`` (gaining ``O_CLOEXEC`` and
+    ``O_RDWR`` fallback). Returns ``False`` when ``held_by_self`` is ``True``
+    or ``lock_path`` does not exist. Never blocks and never creates the file.
     """
-    if held_by_self or not lock_path or _fcntl is None:
+    if held_by_self or not lock_path:
         return False
-    canonical = os.path.realpath(os.fspath(lock_path))
-    if not os.path.exists(canonical):
-        return False
-    fd = -1
-    acquired = False
     try:
-        fd = os.open(canonical, os.O_RDONLY)
-        try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-            acquired = True
-            return False
-        except BlockingIOError:
-            return True
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                return True
-            return False
+        return bool(_is_legacy_lock_busy(os.fspath(lock_path)))
     except OSError:
         return False
-    finally:
-        if acquired and fd >= 0:
-            try:
-                _fcntl.flock(fd, _fcntl.LOCK_UN)
-            except OSError:
-                pass
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 # ---------------------------------------------------------------------------
