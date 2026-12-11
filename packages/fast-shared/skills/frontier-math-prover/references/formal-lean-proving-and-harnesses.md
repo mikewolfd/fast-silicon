@@ -9,6 +9,7 @@
 6. [3-Tier Test-Time Scaling, Conjecture Pools & Cost-Aware Routing](#6-3-tier-test-time-scaling-conjecture-pools--cost-aware-routing)
 7. [Premise Selection, Context Engineering & Specialized Sidecars](#7-premise-selection-context-engineering--specialized-sidecars)
 8. [Official `leanprover/skills` Companion Routing & Tactical Playbook](#8-official-leanproverskills-companion-routing--tactical-playbook)
+9. [Lean 4 Proof Scaling & WHNF Cliff Escape (Adopted From `google/anneal`)](#9-lean-4-proof-scaling--whnf-cliff-escape-adopted-from-googleanneal)
 
 ---
 
@@ -164,3 +165,30 @@ When the official [`leanprover/skills`](https://github.com/leanprover/skills) su
 | **`lean4-setup`** | Building/testing a local `leanprover/lean4` compiler clone | `cmake --preset release && make -j -C build/release`; link `stage1`/`stage0` via `elan toolchain link`; write new tests in `tests/lean/run/` with `#guard_msgs` and verify via `./test_single.sh`. |
 | **`nightly-testing`** | Toolchain bumps & nightly CI breakage | Track `leanprover-community/mathlib4-nightly-testing` (`nightly-testing`, `nightly-with-mathlib`, `bump/v4.X.Y`, `lean-pr-testing-NNNN`) and official branch/tag conventions. |
 | **`lean-pr`** / **`mathlib-pr`** | Upstreaming to `leanprover/lean4` or `leanprover-community/mathlib4` | Follow repo-specific commit prefixes (`<type>: <subject>`), `"This PR ..."` release-note lead, `changelog-*` / `t-*` / `easy` labels, `module`+`prelude` rules (`lean4` `src/`), and queueboard/Bors merge workflow. |
+
+---
+
+## 9. Lean 4 Proof Scaling & WHNF Cliff Escape (Adopted From `google/anneal`)
+
+When installed alongside `frontier-math-prover`, compose the four Lean verification skills from [`google/anneal`](https://github.com/google/anneal) (`proof-scaling`, `spec-authoring`, `boundary-audit`, `trust-review`) for large pure-`Init` proofs and adversarial TCB audits:
+
+### Six Algebraic Representation Shifts (`proof-scaling`)
+Reach for these structural shifts whenever `whnf` stalls, RSS spikes, or Lean's C++ kernel triggers `(kernel) deep recursion detected`:
+1. **Targeted `prelude` + `Init.*` imports (`~152 MiB` vs. `~473 MiB` RSS):** Avoid monolithic `import Init` in pure-computational kernel/certificate modules; import only the minimal `Init.*` modules actually needed.
+2. **Defunctionalize closures & higher-order combinators:** Replace captured `fun` closures inside proof-carrying states with compact inductive tags + an explicit `eval` function so kernel unification never reduces massive lambda terms.
+3. **Zero-`Prop`-arg `@[irreducible]` barriers + flat-tuple `casesOn`:** Hide large sub-expressions behind `@[irreducible]` wrappers taking data arguments only (no embedded `Prop` proof terms polluting data), and destructure flat product tuples with `casesOn` rather than chained `.1`/`.2` projections.
+4. **Abstract-modulus `N` for big power-of-2 arithmetic:** Never unfold `Int.subNatNat (2^128) k` or concrete `2^64`/`2^128` literals inside kernel `whnf`; prove modular/signed identities parametrically over an abstract modulus and instantiate last.
+5. **Logarithmic lookup, chunked lists & eager spine forcing:** Replace linear `List` indexing / deeply nested updates with balanced path trees or fixed-size chunks, and force list/tree spine shapes before `rw`/`simp` so `whnf` never unfolds deep payload terms prematurely.
+6. **Pure-`Init` certificate dispatch:** Inside Mathlib-free pure-`Init` modules where `omega` or `bv_decide` is unavailable or slow, discharge multi-variable linear `Nat`/`Int` inequalities via compact Farkas cut-step certificates (`rfl` / `decide +kernel`) rather than sprawling tactic scripts.
+
+### Memory Hygiene & 2-Turn Cliff Escape (`proof-scaling` Steps 1 & 5)
+- Prefer interactive Lean 4 LSP queries (`lake serve`) for single-tactic checks over repeated cold `lake env lean` loops, and pass `lean -M <MB>` (or `fast-worker --profile mem-heavy --mem-gb <N>`) to enforce hard memory bounds (`0` swaps).
+- **Tabu cliff rule:** If a proof stays stuck on the same goal across **2 focused turns** without shrinking the remaining goal (or crosses `> 15:1` proof-to-spec/code LOC), stop adding ad-hoc `simp` rules, roll back exploratory edits, isolate the smallest failing sub-lemma, and switch to a cleaner representation shift above.
+
+### Companion Skill Routing (`google/anneal`)
+| Installed Skill | When to Load |
+| --- | --- |
+| **`proof-scaling`** | Diagnosing Lean RSS, heartbeat timeouts, `(kernel) deep recursion`, WHNF stalls, or choosing `Model + DomainProof` vs. direct execution refinement. |
+| **`spec-authoring`** | Writing or auditing frozen formal specs: body-last spec archaeology (`>= 2` non-body channels), anti-echo checks, trap-free total logic (banning unguarded `Nat.sub` / `/` / `%`), client-sufficiency scratch theorems, and `[A4]` pre-proof witness sanity. |
+| **`boundary-audit`** | Independent pre-ship blind audit separating what the Lean kernel proved from what actually ships (build flags, FFI, caller contracts, untrusted comments/receipts, three-bucket triage). |
+| **`trust-review`** | Adversarial Pass-1/Pass-2 TCB containment review against reward-hacking agents (`sorry`, `native_decide`, `decide!`, `@[implemented_by]`, `@[extern]`, `run_cmd`/`by_elab`/`initialize`, signature weakening, digest binding). |

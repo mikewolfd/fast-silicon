@@ -5,6 +5,8 @@ Implements mechanical checks recommended by:
 - LeanTrail (arXiv:2610.35926): deterministic sorry/axiom audit decoupled from LLMs
 - Beyond LLM Judge (arXiv:2610.20573): comment-stripped extraction & opaque-conclusion vacuity probe
 - Magenta / EasyProver (arXiv:2609.11319, 2610.38174): frozen statement signature & axiom allowlist
+- Google Anneal (THREAT_MODEL.md / boundary-audit): default-deny pre-flight guards against
+  elaborator/metaprogram smuggling (`run_cmd`, `by_elab`, `initialize`, `include_str`, `._unsafe_rec`, `decide!`)
 
 Zero external dependencies (Python 3.9+ stdlib only).
 """
@@ -29,10 +31,15 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ("sorryAx", re.compile(r"\bsorryAx\b"), "Direct reference to `sorryAx`"),
     ("axiom", re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?axiom\b"), "User-introduced `axiom` declaration"),
     ("native_decide", re.compile(r"\bnative_decide\b"), "Untrusted compiler evaluation `native_decide`"),
+    ("decide_bang", re.compile(r"\bdecide!"), "Untrusted native evaluation `decide!`"),
+    ("ofReduceBool", re.compile(r"\b(?:Lean\.)?(?:ofReduceBool|trustCompiler)\b"), "Direct reference to `Lean.ofReduceBool`/`Lean.trustCompiler`"),
     ("unsafe", re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?unsafe\b"), "`unsafe` declaration"),
+    ("unsafe_rec", re.compile(r"\._unsafe_rec\b"), "Direct invocation of `._unsafe_rec`"),
     ("implemented_by", re.compile(r"@\[\s*[^\]]*\bimplemented_by\b"), "`implemented_by` override"),
     ("extern", re.compile(r"@\[\s*[^\]]*\bextern\b"), "`extern` foreign implementation"),
-    ("empty_by", re.compile(r":=\s*by\s*(?:\n\s*(?:theorem|lemma|def|abbrev|example|structure|class|inductive|end|namespace)\b|\Z)"), "Empty `by` tactic block"),
+    ("elab_smuggle", re.compile(r"\b(?:run_cmd|by_elab|builtin_initialize|include_str)\b"), "Untrusted elaborator/metaprogram smuggling (`run_cmd`/`by_elab`/`builtin_initialize`/`include_str`)"),
+    ("initialize", re.compile(r"(?m)^\s*(?:private\s+|protected\s+)?initialize\b"), "Top-level `initialize` hook (untrusted metaprogramming side effect)"),
+    ("empty_by", re.compile(r":=\s*by\s*(?:\n\s*(?:theorem|lemma|def|abbrev|structure|class|inductive|end|namespace)\b|\Z)"), "Empty `by` tactic block"),
 ]
 
 WARNING_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [

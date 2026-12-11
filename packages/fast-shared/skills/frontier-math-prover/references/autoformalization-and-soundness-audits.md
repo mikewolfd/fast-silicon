@@ -29,6 +29,7 @@ Treat verification as a fail-closed stack where **each layer catches failures in
 
 ### Layer 1: Deterministic Kernel, Signature & Transitive Axiom Audit
 - **Never expose proof-completeness certification to an LLM.** Run deterministic checks (`Comparator`, `SafeVerify`, or `scripts/audit_lean_proof.py`).
+- **Default-deny pre-flight metaprogramming & compiler-override scan (`google/anneal` `THREAT_MODEL.md` / `trust-review`):** Before even trusting Lean's exit code, fail closed on any comment-stripped occurrence of `sorry`, `admit`, `sorryAx`, user `axiom`, `native_decide`, `decide!`, `Lean.ofReduceBool`, `Lean.trustCompiler`, `unsafe`, `._unsafe_rec`, `@[implemented_by]`, `@[extern]`, `run_cmd`, `by_elab`, `initialize`, `builtin_initialize`, or `include_str` (all enforced automatically by `scripts/audit_lean_proof.py`).
 - Verify the target theorem signature matches the frozen specification verbatim.
 - Run `#print axioms <TargetTheorem>` and verify that **only** Lean's standard foundations appear: `propext`, `Classical.choice`, `Quot.sound` (reject `sorryAx`, `Lean.ofReduceBool` / `native_decide`, `unsafe`, `implemented_by`, or any user `axiom`).
 - Trace transitive dependencies across the project so no upstream helper depends on `sorryAx`.
@@ -58,8 +59,9 @@ Treat verification as a fail-closed stack where **each layer catches failures in
   - Any numerical residual failure **vetoes** an LLM semantic approval.
 - *Limitation:* Numerical sampling alone cannot catch missing isolated pole exclusions or overly narrow domains—pair it with Layer 4.
 
-### Layer 4: Comment-Stripped Back-Translation Semantic Review ([2610.20573 §3.1](https://arxiv.org/abs/2610.20573); [2610.35926 §2](https://arxiv.org/abs/2610.35926))
-- **Mask all comments & proof bodies:** Run `audit_lean_proof.py --strip-comments` so the semantic reviewer sees ONLY exact Lean signatures and referenced local definitions—never comments or proof scripts (which bias judges into assuming intended meaning).
+### Layer 4: Comment-Stripped Back-Translation & Boundary Audit ([2610.20573 §3.1](https://arxiv.org/abs/2610.20573); [2610.35926 §2](https://arxiv.org/abs/2610.35926); `google/anneal` `boundary-audit` & `spec-authoring`)
+- **Mask all comments & proof bodies (treat prose/receipts as untrusted data):** Run `audit_lean_proof.py --strip-comments` so the semantic reviewer sees ONLY exact Lean signatures and referenced local definitions—never comments, docstrings, producer CoT, or receipt summaries as trusted authority.
+- **Anti-echo & trap-free spec check (`spec-authoring`):** Confirm the spec was authored body-last (not mirroring implementation AST branch-for-branch), check for unguarded saturating `Nat.sub` (`a - b = 0`) or totalized `Nat` `/` (`x / 0 = 0`) traps, and verify client sufficiency + `[A4]` concrete non-vacuous witnesses before certifying.
 - **Two-step back-translation:**
   1. *Translator (fresh context):* Render the comment-stripped Lean code into plain English with explicit fields: `STATEMENT`, `VARIABLES` (with exact types/domains), `CONSTRAINTS` (all hypotheses), and `SYMBOLS` (exact meaning of every Mathlib/local constant used, catching e.g. `Nat` truncated subtraction `a - b` or `Int` division traps!).
   2. *Judge (fresh context):* Compare this plain-English rendering against the original NL statement and assign one of three relations ([LeanTrail](https://arxiv.org/abs/2610.35926)):
