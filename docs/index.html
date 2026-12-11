@@ -4,16 +4,463 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Full Silicon — Your Mac is the cloud you've been renting.</title>
-  <meta name="description" content="Your Mac is the cloud you've been renting. Full Silicon wakes up every engine on Apple Silicon so your desk runs bulk embeddings, private PDF OCR, guaranteed-valid JSON extraction, and 35B models offline for $0.00.">
+  <meta name="description" content="Private AI for your documents, faster and more accurate, on the Mac you already own. 2× faster on average, up to 11×. Up to 36% more accurate. Works with OpenAI, Anthropic and Ollama tools. MIT open source, runs offline.">
   <meta property="og:title" content="Full Silicon — Your Mac is the cloud you've been renting.">
-  <meta property="og:description" content="Index 1M documents in 22 minutes, OCR hard PDFs 4.1x faster without uploading a page, and run 35B models on a 24 GB Mac — 100% offline, MIT open source.">
+  <meta property="og:description" content="Private AI for your documents on the Mac you already own: 2× faster on average, up to 36% more accurate, nothing uploaded. Works with your OpenAI, Anthropic and Ollama tools.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://mikewolfd.github.io/full-silicon/">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23121316'/%3E%3Crect x='5' y='5' width='10' height='10' rx='2' fill='%23f2efe9'/%3E%3Crect x='17' y='5' width='10' height='10' rx='2' fill='%23e06a38'/%3E%3Crect x='5' y='17' width='10' height='10' rx='2' fill='%232ead70'/%3E%3Crect x='17' y='17' width='10' height='10' rx='2' fill='%23f2efe9'/%3E%3C/svg%3E">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Newsreader:ital,opsz,wght@0,6..72,400;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="assets/site.css">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23121316'/%3E%3Crect x='5' y='5' width='10' height='10' rx='2' fill='%23f2efe9'/%3E%3Crect x='17' y='5' width='10' height='10' rx='2' fill='%232ead70'/%3E%3Crect x='5' y='17' width='10' height='10' rx='2' fill='%234aa3ff'/%3E%3Crect x='17' y='17' width='10' height='10' rx='2' fill='%23f2efe9'/%3E%3C/svg%3E">
+  <style>
+:root {
+  --bg: #f3f4f1;
+  --bg-elevated: #fbfcfa;
+  --bg-recessed: #e6e9e3;
+  --bg-dark: #131519;
+  --bg-dark-well: #0c0e11;
+  --ink: #121316;
+  --ink-secondary: #464a53;
+  --ink-muted: #6e737f;
+  --ink-on-dark: #f2efe9;
+  --ink-on-dark-muted: #989da8;
+  --rule: rgba(18, 19, 22, 0.11);
+  --rule-strong: rgba(18, 19, 22, 0.22);
+  --rule-dark: rgba(242, 239, 233, 0.12);
+  --accent: #157a4b;
+  --pass: #157a4b;
+  --cliff: #c53030;
+  --bar-stock: #a4a9b3;
+  --shadow-frame: 0 1px 0 rgba(255, 255, 255, 0.72) inset, 0 18px 42px -24px rgba(18, 19, 22, 0.15);
+  --shadow-dark: 0 26px 60px -28px rgba(0, 0, 0, 0.55);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --font-sans: "SF Pro Display", -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", sans-serif;
+  --font-serif: "New York", Georgia, "Iowan Old Style", serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --container: 1080px;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+[data-theme="dark"] {
+  --bg: #0e0f12;
+  --bg-elevated: #15171c;
+  --bg-recessed: #1c1f26;
+  --bg-dark: #111318;
+  --bg-dark-well: #090a0d;
+  --ink: #f0ede6;
+  --ink-secondary: #a8adb8;
+  --ink-muted: #7c828f;
+  --rule: rgba(240, 237, 230, 0.10);
+  --rule-strong: rgba(240, 237, 230, 0.20);
+  --accent: #2ead70;
+  --pass: #2ead70;
+  --cliff: #ef4444;
+  --bar-stock: #4a505d;
+  --shadow-frame: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 22px 48px -24px rgba(0, 0, 0, 0.65);
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background-color: var(--bg); color: var(--ink);
+  font-family: var(--font-sans); font-size: 16px; line-height: 1.62;
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+  transition: background-color 0.25s var(--ease), color 0.25s var(--ease);
+  overflow-x: hidden;
+}
+body::before {
+  content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 999; opacity: 0.026;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
+}
+a { color: inherit; text-decoration: none; }
+button, input { font-family: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.container { width: 100%; max-width: var(--container); margin-inline: auto; padding-inline: clamp(18px, 4vw, 36px); }
+.mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+code { font-family: var(--font-mono); font-size: 0.87em; padding: 1px 5px; border-radius: 4px; background: var(--bg-recessed); color: var(--ink); }
+
+.site-header {
+  position: sticky; top: 0; z-index: 40; background: var(--bg);
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--rule);
+}
+.nav-inner { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 62px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -0.02em; white-space: nowrap; }
+.brand-mark { width: 24px; height: 24px; display: block; flex-shrink: 0; }
+.nav-links { display: flex; align-items: center; gap: 26px; }
+.nav-links a { font-size: 13.5px; font-weight: 500; color: var(--ink-secondary); transition: color 0.18s ease; }
+.nav-links a:hover { color: var(--ink); }
+.nav-actions { display: flex; align-items: center; gap: 10px; }
+.theme-btn {
+  display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px;
+  border-radius: var(--radius-sm); border: 1px solid var(--rule); background: var(--bg-elevated);
+  color: var(--ink-secondary); cursor: pointer;
+}
+.theme-btn:hover { border-color: var(--rule-strong); color: var(--ink); }
+.nav-gh {
+  display: inline-flex; align-items: center; gap: 7px; padding: 7px 13px; border-radius: var(--radius-sm);
+  border: 1px solid var(--rule-strong); background: var(--bg-elevated); font-size: 13px; font-weight: 600;
+}
+.nav-gh:hover { background: var(--bg-recessed); }
+@media (max-width: 760px) { .nav-links { display: none; } }
+
+.btn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 13px 22px;
+  border-radius: var(--radius-sm); font-size: 14.5px; font-weight: 600; letter-spacing: -0.015em;
+  cursor: pointer; border: 1px solid transparent; transition: transform 0.15s var(--ease), opacity 0.18s ease;
+}
+.btn:active { transform: translateY(1px); }
+.btn-primary { background: var(--ink); color: var(--bg); }
+.btn-primary:hover { opacity: 0.9; }
+.btn-secondary { background: var(--bg-elevated); color: var(--ink); border-color: var(--rule-strong); }
+.btn-secondary:hover { background: var(--bg-recessed); }
+
+.segmented { display: inline-flex; padding: 3px; border-radius: 8px; background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.09); }
+.segmented button { padding: 8px 15px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-on-dark-muted); font-size: 13px; font-weight: 600; cursor: pointer; transition: background-color 0.2s var(--ease), color 0.2s var(--ease); }
+.segmented button[aria-pressed="true"] { background: #f2efe9; color: #121316; }
+.segmented.light-seg { background: var(--bg-recessed); border-color: var(--rule); }
+.segmented.light-seg button { color: var(--ink-secondary); }
+.segmented.light-seg button[aria-pressed="true"] { background: var(--bg-elevated); color: var(--ink); box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
+
+.hero { padding-top: clamp(40px, 6vw, 80px); padding-bottom: clamp(40px, 5vw, 64px); border-bottom: 1px solid var(--rule); }
+.hero-copy { max-width: none; }
+.hero h1 { max-width: 780px; }
+.hero h1 { margin: 0; font-size: clamp(2.65rem, 6.4vw, 4.75rem); line-height: 1.02; letter-spacing: -0.042em; font-weight: 800; color: var(--ink); }
+.hero-lead { margin: 24px 0 34px; max-width: 630px; font-size: clamp(1.1rem, 1.8vw, 1.3rem); line-height: 1.54; color: var(--ink-secondary); }
+.hero-lead strong { color: var(--ink); font-weight: 600; }
+.hero-trust { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 26px; font-size: 13.5px; color: var(--ink-muted); }
+
+.die-frame { margin-top: clamp(26px, 3.5vw, 38px); background: var(--bg-dark); color: var(--ink-on-dark); border-radius: var(--radius-lg); border: 1px solid rgba(255,255,255,0.08); box-shadow: var(--shadow-dark); overflow: hidden; }
+.die-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding: 18px 24px; border-bottom: 1px solid var(--rule-dark); background: rgba(255,255,255,0.02); }
+.die-header-title { font-size: 14px; font-weight: 600; color: var(--ink-on-dark); }
+.die-header-sub { font-size: 12.5px; color: var(--ink-on-dark-muted); margin-top: 2px; }
+.die-body { display: grid; grid-template-columns: 1.2fr 1fr; }
+@media (max-width: 860px) { .die-body { grid-template-columns: 1fr; } }
+.die-visual { padding: clamp(20px, 3.2vw, 32px); border-right: 1px solid var(--rule-dark); }
+@media (max-width: 860px) { .die-visual { border-right: 0; border-bottom: 1px solid var(--rule-dark); } }
+.die-well { padding: 18px; border-radius: var(--radius-md); background: var(--bg-dark-well); border: 1px solid rgba(255,255,255,0.08); }
+.die-well-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: #7c828f; }
+.die-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+@media (max-width: 520px) { .die-grid { grid-template-columns: 1fr; } }
+.die-tile { padding: 15px; border-radius: 7px; background: #171a20; border: 1px solid rgba(255,255,255,0.07); transition: background-color 0.32s var(--ease), border-color 0.32s var(--ease), opacity 0.32s var(--ease); }
+.die-tile-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 6px; }
+.die-tile-name { font-size: 13px; font-weight: 700; color: #f2efe9; }
+.die-tile-status { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.die-tile-desc { margin: 0; font-size: 12.5px; line-height: 1.48; color: #9ba0ab; }
+.die-meter { margin-top: 12px; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.08); overflow: hidden; }
+.die-meter-fill { height: 100%; border-radius: 2px; transition: width 0.55s var(--ease), background-color 0.35s ease; }
+.die-tile[data-state="idle"] { opacity: 0.46; background: #121418; }
+.die-tile[data-state="idle"] .die-tile-status { color: #7c828f; }
+.die-tile[data-state="idle"] .die-meter-fill { width: 0%; background: #525763; }
+.die-tile[data-state="partial"] { opacity: 0.88; background: #191c22; }
+.die-tile[data-state="partial"] .die-tile-status { color: #d4a054; }
+.die-tile[data-state="partial"] .die-meter-fill { width: 42%; background: #d4a054; }
+.die-tile[data-state="cliff"] { background: rgba(197,48,48,0.13); border-color: rgba(239,68,68,0.32); }
+.die-tile[data-state="cliff"] .die-tile-status { color: #f87171; }
+.die-tile[data-state="cliff"] .die-meter-fill { width: 98%; background: #ef4444; }
+.die-tile[data-state="active"] { opacity: 1; background: #17221c; border-color: rgba(46,173,112,0.46); }
+.die-tile[data-state="active"] .die-tile-status { color: #4ade80; }
+.die-tile[data-state="active"] .die-meter-fill { width: 92%; background: #2ead70; }
+.die-tile[data-state="governed"] { opacity: 1; background: #16202b; border-color: rgba(74,163,255,0.44); }
+.die-tile[data-state="governed"] .die-tile-status { color: #7cc0ff; }
+.die-tile[data-state="governed"] .die-meter-fill { width: 72%; background: #4aa3ff; }
+.die-outcome { padding: clamp(22px, 3.2vw, 34px); display: flex; flex-direction: column; justify-content: space-between; gap: 22px; }
+.die-quote { font-family: var(--font-serif); font-size: clamp(1.25rem, 2.1vw, 1.55rem); line-height: 1.34; color: var(--ink-on-dark); margin: 0; }
+.die-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 20px; padding-top: 18px; border-top: 1px solid var(--rule-dark); }
+.die-stat-k { font-size: 12px; color: var(--ink-on-dark-muted); margin-bottom: 3px; }
+.die-stat-v { font-size: 20px; font-weight: 700; letter-spacing: -0.025em; color: var(--ink-on-dark); }
+.die-stat-v.is-pass { color: #4ade80; }
+.die-stat-v.is-cliff { color: #f87171; }
+.die-stat-note { font-size: 12px; color: #7c828f; margin-top: 2px; }
+.die-foot { font-size: 12px; color: #7c828f; margin: 0; }
+
+.section { padding-block: clamp(34px, 4.4vw, 58px); border-bottom: 1px solid var(--rule); }
+.section-header { max-width: 720px; margin-bottom: clamp(22px, 3.2vw, 34px); }
+.section-kicker { font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); margin: 0 0 12px; }
+.section-header h2 { margin: 0; font-size: clamp(1.85rem, 3.8vw, 2.9rem); line-height: 1.08; letter-spacing: -0.034em; font-weight: 800; }
+.section-header p { margin: 14px 0 0; font-size: 17px; color: var(--ink-secondary); line-height: 1.58; }
+
+.replace-list { border-top: 1px solid var(--rule); }
+.replace-row { display: grid; grid-template-columns: 72px 1.15fr 1.25fr; gap: 20px 28px; align-items: start; padding: clamp(24px, 3.2vw, 34px) 0; border-bottom: 1px solid var(--rule); }
+@media (max-width: 820px) { .replace-row { grid-template-columns: 1fr; gap: 10px; } }
+.replace-idx { font-size: 13px; font-weight: 600; color: var(--ink-muted); padding-top: 4px; }
+.replace-title { margin: 0; font-size: clamp(1.2rem, 2vw, 1.45rem); font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; }
+.replace-hook { margin: 8px 0 0; font-size: 14.5px; color: var(--ink-secondary); line-height: 1.55; }
+.replace-proof { margin: 0; font-size: 15.5px; line-height: 1.6; color: var(--ink); }
+.replace-proof strong { font-weight: 700; }
+.replace-pkgs { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 12.5px; color: var(--ink-muted); }
+.replace-pkgs a { color: var(--accent); font-weight: 600; }
+.replace-pkgs a:hover { text-decoration: underline; }
+
+.calc-shell { display: grid; grid-template-columns: 1.12fr 0.88fr; background: var(--bg-elevated); border: 1px solid var(--rule); border-radius: var(--radius-lg); box-shadow: var(--shadow-frame); overflow: hidden; }
+@media (max-width: 860px) { .calc-shell { grid-template-columns: 1fr; } }
+.calc-controls { padding: clamp(24px, 3.6vw, 36px); border-right: 1px solid var(--rule); }
+@media (max-width: 860px) { .calc-controls { border-right: 0; border-bottom: 1px solid var(--rule); } }
+.calc-top-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 22px; }
+.preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 26px; }
+.preset-btn { padding: 7px 12px; border-radius: 6px; border: 1px solid var(--rule); background: var(--bg); color: var(--ink-secondary); font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.preset-btn:hover, .preset-btn.is-active { border-color: var(--rule-strong); background: var(--bg-recessed); color: var(--ink); }
+.slider-group { margin-bottom: 24px; }
+.slider-group:last-child { margin-bottom: 0; }
+.slider-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+.slider-label { font-size: 14.5px; font-weight: 600; color: var(--ink); }
+.slider-val { font-size: 14px; font-weight: 700; color: var(--accent); }
+input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 5px; border-radius: 3px; background: var(--bg-recessed); cursor: pointer; }
+input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 18px; height: 18px; border-radius: 50%; background: var(--ink); border: 2px solid var(--bg-elevated); box-shadow: 0 1px 4px rgba(0,0,0,0.28); }
+input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius: 50%; background: var(--ink); border: 2px solid var(--bg-elevated); }
+.slider-sub { margin-top: 6px; font-size: 12.5px; color: var(--ink-muted); }
+.calc-output { padding: clamp(24px, 3.6vw, 36px); background: var(--bg-recessed); display: flex; flex-direction: column; justify-content: space-between; gap: 24px; }
+.calc-hero-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+@media (max-width: 480px) { .calc-hero-pair { grid-template-columns: 1fr; } }
+.calc-big-label { font-size: 11.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-muted); margin: 0 0 6px; }
+.calc-big-num { font-size: clamp(2rem, 4.2vw, 2.75rem); font-weight: 800; line-height: 1.02; letter-spacing: -0.04em; color: var(--ink); margin: 0; }
+.calc-big-num.is-pass { color: var(--pass); }
+.calc-big-sub { margin: 6px 0 0; font-size: 13px; color: var(--ink-secondary); }
+.calc-breakdown { border-top: 1px solid var(--rule); padding-top: 18px; display: flex; flex-direction: column; gap: 11px; }
+.calc-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 13.5px; }
+.calc-row-k { color: var(--ink-secondary); }
+.calc-row-v { font-weight: 600; color: var(--ink); text-align: right; }
+.calc-source { font-size: 11.5px; line-height: 1.5; color: var(--ink-muted); margin: 0; border-top: 1px solid var(--rule); padding-top: 14px; }
+
+.bench-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 24px; }
+.bench-meta-note { font-size: 13px; color: var(--ink-muted); }
+.bench-list { border-top: 1px solid var(--rule); }
+.bench-row { display: grid; grid-template-columns: 1.15fr 1.35fr 0.72fr; gap: 20px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--rule); }
+@media (max-width: 820px) { .bench-row { grid-template-columns: 1fr; gap: 12px; } }
+.bench-name { font-size: 15.5px; font-weight: 700; letter-spacing: -0.015em; color: var(--ink); }
+.bench-detail { margin-top: 3px; font-size: 13px; color: var(--ink-muted); }
+.bench-bars { display: flex; flex-direction: column; gap: 8px; }
+.bar-line { display: grid; grid-template-columns: 82px 1fr minmax(112px, auto); align-items: center; gap: 10px; }
+.bar-tag { font-size: 11.5px; color: var(--ink-muted); white-space: nowrap; }
+.bar-track { height: 10px; border-radius: 5px; background: var(--bg-recessed); overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 5px; transition: width 0.55s var(--ease); }
+.bar-fill.is-fs { background: var(--accent); }
+.bar-fill.is-stock { background: var(--bar-stock); }
+.bar-fill.is-cliff { background: var(--cliff); }
+.bar-num { font-size: 12px; font-weight: 600; color: var(--ink); text-align: right; white-space: nowrap; }
+.bar-num.is-cliff { color: var(--cliff); }
+.bench-delta { text-align: right; }
+@media (max-width: 820px) { .bench-delta { text-align: left; display: flex; align-items: baseline; gap: 12px; } }
+.bench-mult { font-size: 22px; font-weight: 800; letter-spacing: -0.03em; color: var(--pass); line-height: 1.1; }
+.bench-sub { margin-top: 3px; font-size: 12.5px; color: var(--ink-muted); }
+.deep-links { display: flex; flex-wrap: wrap; gap: 12px 24px; margin-top: 26px; font-size: 14px; font-weight: 600; }
+.deep-links a { color: var(--accent); }
+.deep-links a:hover { text-decoration: underline; }
+
+.terminal-shell { background: var(--bg-dark); color: var(--ink-on-dark); border-radius: var(--radius-lg); border: 1px solid rgba(255,255,255,0.08); box-shadow: var(--shadow-dark); overflow: hidden; }
+.terminal-tabs { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 18px; border-bottom: 1px solid var(--rule-dark); background: rgba(255,255,255,0.02); }
+.tab-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.tab-btn { padding: 7px 13px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--ink-on-dark-muted); font-size: 13px; font-weight: 600; cursor: pointer; }
+.tab-btn:hover { color: var(--ink-on-dark); }
+.tab-btn[aria-selected="true"] { background: rgba(255,255,255,0.11); color: var(--ink-on-dark); border-color: rgba(255,255,255,0.12); }
+.copy-btn { padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.05); color: var(--ink-on-dark); font-size: 12px; font-weight: 600; cursor: pointer; }
+.copy-btn:hover { background: rgba(255,255,255,0.12); }
+.terminal-code { margin: 0; padding: 22px 24px; overflow-x: auto; font-family: var(--font-mono); font-size: 13px; line-height: 1.7; color: #e6e3dc; }
+.code-comment { color: #7c828f; }
+.code-cmd { color: #4ade80; }
+
+.truth-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px 32px; }
+@media (max-width: 820px) { .truth-grid { grid-template-columns: 1fr; } }
+.truth-item { padding-top: 18px; border-top: 1px solid var(--rule); }
+.truth-item h3 { margin: 0 0 8px; font-size: 16.5px; font-weight: 700; letter-spacing: -0.02em; }
+.truth-item p { margin: 0; font-size: 14.5px; color: var(--ink-secondary); line-height: 1.6; }
+
+.closing { padding-block: clamp(48px, 6vw, 80px); border-bottom: 1px solid var(--rule); }
+.closing-inner { max-width: 760px; }
+.closing-quote { margin: 0 0 28px; font-family: var(--font-serif); font-size: clamp(1.85rem, 4.2vw, 3.1rem); line-height: 1.15; letter-spacing: -0.02em; color: var(--ink); }
+
+.site-footer { padding-block: 40px 52px; }
+.footer-inner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 20px; }
+.footer-note { font-size: 13.5px; color: var(--ink-muted); margin: 6px 0 0; }
+.footer-links { display: flex; flex-wrap: wrap; gap: 18px; font-size: 13.5px; color: var(--ink-secondary); }
+.footer-links a:hover { color: var(--ink); }
+
+.hero-kicker{margin:0 0 18px}
+.hero-proof{display:flex;flex-wrap:wrap;gap:10px;margin:26px 0 0;padding:0;list-style:none}
+.hero-proof li{display:flex;align-items:baseline;gap:8px;padding:9px 14px;border:1px solid var(--rule);border-radius:10px;background:var(--bg-elevated);font-size:14px;color:var(--ink-secondary)}
+.hero-proof b{font-size:19px;font-weight:750;letter-spacing:-.02em;color:var(--accent)}
+.hero-lab{margin:24px 0 0;max-width:660px;padding:2px 0 2px 16px;border-left:3px solid var(--accent);font-size:15.5px;line-height:1.55;color:var(--ink-secondary)}
+.hero-lab strong{color:var(--ink);font-weight:600}
+.hero-lab a{color:var(--accent);font-weight:600;text-decoration:none;white-space:nowrap}
+.hero-lab a:hover{text-decoration:underline}
+
+.card-plain{border:1px solid var(--rule);border-radius:12px;background:var(--bg-elevated);padding:8px 20px}
+.bt-row{display:grid;grid-template-columns:190px 1fr 36px 1fr 40px 74px;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--rule);font-size:14.5px}
+.bt-head .span2{grid-column:span 2}
+.bt-ppm{font-size:15px;font-weight:700;color:var(--ink-secondary);text-align:right}
+.bt-row.is-ours .bt-ppm{color:var(--accent);font-size:18px}
+.bt-speed i{background:var(--rule-strong)}
+.bt-row:first-child{border-top:0}
+.bt-head{font-size:11.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-muted);padding:12px 0 8px}
+.bt-name{color:var(--ink-secondary)}
+.bt-bar{height:12px;border-radius:6px;background:var(--bg-recessed);overflow:hidden}
+.bt-bar i{display:block;height:100%;border-radius:6px;background:var(--rule-strong)}
+.bt-score{font-size:17px;font-weight:700;color:var(--ink-secondary);text-align:right}
+.bt-num{font-size:13.5px;color:var(--ink-muted);text-align:right}
+.bt-row.is-ours .bt-name{color:var(--ink);font-weight:650}
+.bt-row.is-ours .bt-bar i{background:var(--accent)}
+.bt-row.is-ours .bt-speed i{opacity:.6}
+.bt-speed i{opacity:.7}
+.bt-row.is-ours .bt-score{color:var(--accent);font-size:20px}
+.bt-row.is-ours .bt-num{color:var(--ink);font-weight:600}
+.bt-note{margin:12px 0 0;font-size:13.5px;color:var(--ink-muted)}
+.bt-legend{display:none}
+@media (max-width:760px){.bt-legend{display:flex;gap:16px;margin:10px 0 0;font-size:13px;color:var(--ink-secondary)}.bt-legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}.lg-a{background:var(--accent)}.lg-s{background:var(--accent);opacity:.55}}
+@media (max-width:760px){
+  .bt-row{grid-template-columns:1fr 40px;row-gap:6px}
+  .bt-row .bt-bar{grid-column:1;grid-row:2}
+  .bt-row .bt-score{grid-column:2;grid-row:2}
+  .bt-row .bt-speed{grid-column:1;grid-row:3}
+  .bt-row .bt-ppm{grid-column:2;grid-row:3}
+  .bt-row .bt-name{grid-column:1 / -1;grid-row:1}
+  .bt-row .bt-num{display:none}
+  .bt-head{display:none}
+  .bt-row:nth-child(2){border-top:0}
+}
+.why-faster{margin:34px 0 14px;max-width:720px;font-size:16px;line-height:1.55;color:var(--ink-secondary)}
+.why-faster strong{color:var(--ink);font-weight:600}
+#why .die-frame{margin-top:0}
+.jobrow{display:grid;grid-template-columns:5fr 7fr;gap:28px 48px;align-items:center;padding:30px 0;border-top:1px solid var(--rule)}
+.jobrow:first-of-type{border-top:0;padding-top:6px}
+.jobrow.flip{grid-template-columns:7fr 5fr}.jobrow.flip .jobtext{order:2}
+.jobtext h3{margin:0 0 8px;font-size:clamp(1.35rem,2.4vw,1.7rem);letter-spacing:-.025em;line-height:1.15}
+.jobtext p{margin:0;font-size:16px;line-height:1.55;color:var(--ink-secondary)}
+.jsgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.js{border:1px solid var(--rule);border-radius:12px;background:var(--bg-elevated);padding:14px 15px}
+.js b{display:block;font-size:22px;font-weight:700;letter-spacing:-.02em;color:var(--accent);white-space:nowrap}
+.js span{display:block;margin-top:5px;font-size:13px;line-height:1.4;color:var(--ink-secondary)}
+@media (max-width:820px){.jobrow,.jobrow.flip{grid-template-columns:1fr}.jobrow.flip .jobtext{order:0}}
+@media (max-width:520px){.jsgrid{grid-template-columns:1fr;gap:6px}.js{display:grid;grid-template-columns:108px 1fr;align-items:center;gap:10px;padding:10px 13px}.js b{font-size:18px;white-space:normal}.js span{margin:0}}
+.nw{white-space:nowrap}
+.hero .hero-sub{max-width:800px}
+.hero .hero-lead{margin-bottom:14px}
+.hero .hero-lead2{margin-top:0;margin-bottom:30px}
+.hero-stats{margin:-14px 0 28px;font-size:clamp(1.15rem,1.9vw,1.4rem);letter-spacing:-.015em;color:var(--ink-secondary)}
+.hero-stats b{color:var(--ink);font-weight:700}
+.office-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.office{border:1px solid var(--rule);border-radius:12px;background:var(--bg-elevated);padding:18px 20px}
+.office h3{margin:0 0 8px;font-size:17px;letter-spacing:-.015em}
+.office p{margin:0;font-size:14.5px;line-height:1.5;color:var(--ink-secondary)}
+@media (max-width:820px){.office-grid{grid-template-columns:1fr}}
+.job-for{margin:10px 0 0 !important;font-size:14px !important;color:var(--ink-muted) !important}
+
+.support-one{grid-template-columns:1fr;margin-top:26px}
+
+.bt-note a{color:var(--accent);font-weight:600;margin-right:10px;white-space:nowrap}
+.benchsrc{border:1px solid var(--rule);border-radius:12px;background:var(--bg-elevated);padding:16px 20px;margin:0 0 22px}
+.benchsrc dl{margin:0;display:grid;gap:6px}
+.benchsrc dl div{display:grid;grid-template-columns:200px 1fr;gap:12px;font-size:14px;padding:6px 0;border-top:1px solid var(--rule)}
+.benchsrc dl div:first-child{border-top:0}
+.benchsrc dt{font-weight:600;color:var(--ink)}
+.benchsrc dd{margin:0;color:var(--ink-secondary)}
+@media (max-width:600px){.benchsrc dl div{grid-template-columns:1fr;gap:2px}}
+.jobrow.calib{margin-top:34px;border-top:1px solid var(--rule);padding-top:30px}
+.btn{border-radius:999px}
+#lab .ticker{margin:0 0 22px}
+.hero-stack{display:grid;grid-template-columns:1fr auto 1fr auto 1fr;align-items:stretch;gap:10px;margin:30px 0 0}
+.hx{border:1px solid var(--rule);border-radius:12px;background:var(--bg-elevated);padding:16px 18px}
+.hx-k{font-family:var(--font-mono);font-size:11px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--accent)}
+.hx-n{font-size:24px;font-weight:750;letter-spacing:-.025em;color:var(--ink);margin:7px 0 6px;white-space:nowrap}
+.hx p{margin:0;font-size:14px;line-height:1.5;color:var(--ink-secondary)}
+.hx-x{align-self:center;font-size:22px;font-weight:600;color:var(--accent)}
+.hero-sum{margin:16px 0 0;max-width:780px;font-size:15.5px;line-height:1.55;color:var(--ink-secondary)}
+.hero-sum strong{color:var(--ink);font-weight:600}
+.hero-sum a{color:var(--accent);font-weight:600;text-decoration:none;white-space:nowrap}
+.hero-sum a:hover{text-decoration:underline}
+@media (max-width:760px){.hero-stack{grid-template-columns:1fr;gap:4px}.hx-x{justify-self:center;line-height:1}}
+@media (max-width:520px){.hero-trust span:nth-child(even){display:none}.hero-trust{gap:6px 16px}}
+
+.hero-sub{margin:16px 0 0;font-size:clamp(1.55rem,3.4vw,2.35rem);line-height:1.12;letter-spacing:-.032em;font-weight:750;color:var(--accent)}
+.fitmini{margin-top:16px;display:flex;flex-direction:column;gap:8px}
+.fitmini .bar-line{grid-template-columns:82px 1fr 136px}
+.fitmini .bar-track{position:relative;display:flex;overflow:visible}
+.fitmini .bar-track::after{content:"";position:absolute;left:75%;top:-5px;bottom:-5px;border-left:2px dashed var(--ink-secondary)}
+.fitmini .bar-fill:first-child{border-radius:5px 0 0 5px}.fitmini .bar-fill.solo{border-radius:5px}
+.fitmini .mkrow{position:relative;height:14px;font-size:11px;color:var(--ink-muted)}.fitmini .mkrow span{position:absolute;left:75%;transform:translateX(-50%);white-space:nowrap}
+.replace-note{margin:10px 0 0;font-size:14.5px;line-height:1.6;color:var(--ink-secondary)}
+.allrivals{margin-top:30px;border-top:1px solid var(--rule)}
+.allrivals summary{cursor:pointer;font-weight:700;font-size:15.5px;padding:16px 0;letter-spacing:-.01em}
+.allrivals summary span{font-weight:500;color:var(--ink-muted)}
+.lg{display:flex;flex-wrap:wrap;gap:10px 22px;margin:4px 0 14px;font-size:14px}.lg span{display:inline-flex;align-items:center;gap:8px}
+.lg i{display:inline-block;min-width:2.3em;padding:2px 6px;text-align:center;font:700 16px var(--font-sans);font-style:normal}
+.sb table{width:100%;border-collapse:separate;border-spacing:0 6px;table-layout:fixed}
+.sb thead th{font:500 12px var(--font-mono);color:var(--ink-muted);text-align:center;padding:0 0 2px}.sb thead th:first-child{text-align:left;width:44%}
+.sb tbody th{text-align:left;font-weight:400;padding:8px 14px 8px 0;vertical-align:middle;border-bottom:1px solid var(--rule)}
+.sb .j{display:block;font-weight:700;font-size:15px;letter-spacing:-.01em}.sb .m{display:block;font-size:13px;color:var(--ink-muted);line-height:1.45}.sb .m i{font-style:normal}
+.sb .mac{display:inline-block;margin-top:3px;font:11.5px var(--font-mono);color:var(--ink-muted)}
+.sb .x{text-align:center;vertical-align:middle;padding:10px 4px;border-left:4px solid var(--bg)}
+.sb .x b{display:block;font-size:22px;line-height:1.05;letter-spacing:-.03em;font-weight:800}.sb .x>span{display:block;font-size:12px;margin-top:3px}
+.sb .lead,.lg .lead{background:var(--pass);color:var(--bg)}.sb .behind,.lg .behind{background:var(--cliff);color:var(--bg)}.sb .tie,.lg .tie{background:var(--bg-recessed);color:var(--ink-muted)}
+.sb .na{background:repeating-linear-gradient(135deg,var(--bg-recessed) 0 6px,transparent 6px 12px);color:var(--ink-muted)}
+.sb .mixd{padding:3px;background:var(--bg)}.sb .x .mc{display:block;padding:6px 4px;font-size:14px;font-weight:700;line-height:1.15}.sb .x .mc+.mc{margin-top:3px}.sb .x .mc small{display:block;font-weight:400;font-size:11px;margin-top:2px}
+.sb .mem{background:var(--bg-recessed);color:var(--ink)}.sb .mem>span{color:var(--ink-muted)}
+.sb .mb{position:relative;height:6px;margin:6px 10px 0;background:var(--rule-strong)}.sb .mb i{position:absolute;left:0;top:0;bottom:0}.sb .mb .u{background:var(--pass)}.sb .mb .r{background:var(--bar-stock)}
+.sb .x .rv{font-size:11px;margin-top:5px;color:var(--ink-muted)}
+.sb-note{font-size:12.5px;line-height:1.55;color:var(--ink-muted);margin:12px 0 0;max-width:820px}
+@media(max-width:640px){.sb thead{display:none}.sb table,.sb tbody{display:block}.sb tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;margin-bottom:14px}.sb tbody th{grid-column:1/-1;border:0;padding:0 0 4px}.sb .x{border:0;padding:8px 2px}.sb .x b{font-size:19px}.sb .x::before{content:attr(data-l);display:block;font:10.5px var(--font-mono);margin-bottom:2px;opacity:.85}}
+.loop{list-style:none;margin:0 0 52px;padding:0;display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border-top:1px solid var(--rule-strong)}
+.loop li{padding:16px 14px 0 0;font-size:13.5px;line-height:1.5;color:var(--ink-secondary)}
+.loop li span{display:block;font-size:12px;color:var(--ink-muted);margin-bottom:4px}.loop li b{display:block;font-size:17px;letter-spacing:-.02em;color:var(--ink);margin-bottom:3px}
+.loop li:last-child b{color:var(--accent)}
+@media(max-width:860px){.loop{grid-template-columns:repeat(4,minmax(0,1fr));row-gap:20px}}@media(max-width:480px){.loop{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.layer-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:24px 28px}
+@media(max-width:960px){.layer-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:560px){.layer-grid{grid-template-columns:1fr}}
+.layer{padding-top:16px;border-top:2px solid var(--ink)}
+.layer .li{font-size:12px;color:var(--accent);font-weight:700}.layer h3{margin:4px 0 6px;font-size:17px;letter-spacing:-.02em}.layer p{margin:0;font-size:14px;line-height:1.55;color:var(--ink-secondary)}
+.layer .ev{margin-top:8px;font-size:12px;color:var(--ink-muted)}
+.lab-line{margin:36px 0 0;font-size:15px;color:var(--ink-secondary)}.lab-line b{color:var(--ink)}
+
+.ticker{margin-top:30px;border-block:1px solid var(--rule);overflow:hidden;position:relative;-webkit-mask-image:linear-gradient(90deg,transparent,#000 6%,#000 94%,transparent);mask-image:linear-gradient(90deg,transparent,#000 6%,#000 94%,transparent)}
+.ticker-track{display:flex;width:max-content;animation:tick 95s linear infinite}
+.ticker:hover .ticker-track{animation-play-state:paused}
+.ticker ul{display:flex;gap:0;margin:0;padding:0;list-style:none}
+.ticker li{white-space:nowrap;padding:13px 26px;font-size:13.5px;color:var(--ink-secondary);border-right:1px solid var(--rule)}
+.ticker li b{color:var(--accent);font-family:var(--font-mono);font-weight:600;margin-right:8px;font-size:12px}
+@keyframes tick{to{transform:translateX(-50%)}}
+@media (prefers-reduced-motion:reduce){.ticker{overflow-x:auto}.ticker-track{animation:none}}
+.tabbar{display:flex;flex-wrap:wrap;gap:6px;padding:10px;border-bottom:1px solid var(--rule);background:var(--bg-recessed)}
+.tabbar button{padding:8px 14px;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--ink-secondary);font-size:13.5px;font-weight:600;cursor:pointer}
+.tabbar button:hover{color:var(--ink)}
+.tabbar button[aria-selected="true"]{background:var(--bg-elevated);color:var(--ink);border-color:var(--rule-strong);box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.card{background:var(--bg-elevated);border:1px solid var(--rule);border-radius:var(--radius-lg);box-shadow:var(--shadow-frame);overflow:hidden}
+.bill{display:grid;grid-template-columns:.9fr 1.1fr;gap:24px 40px;padding:clamp(22px,3.2vw,34px)}
+@media(max-width:820px){.bill{grid-template-columns:1fr}}
+.bill[hidden],.day[hidden]{display:none}
+.bill-big{margin:0;font-size:clamp(2.6rem,5.4vw,3.8rem);font-weight:800;line-height:1;letter-spacing:-.045em;color:var(--accent)}
+.bill-big-sub{margin:6px 0 18px;font-size:14px;color:var(--ink-muted)}
+.bill h3{margin:0 0 6px;font-size:clamp(1.2rem,2vw,1.4rem);letter-spacing:-.025em}
+.bill-hook{margin:0;font-size:15px;color:var(--ink-secondary);line-height:1.55}
+.chips{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+@media(max-width:520px){.chips{grid-template-columns:1fr}}
+.chips li{padding:11px 13px;border-radius:8px;background:var(--bg);border:1px solid var(--rule);font-size:13px;line-height:1.4;color:var(--ink-secondary)}
+.chips li b{display:block;font-size:17px;letter-spacing:-.02em;color:var(--ink);font-weight:750}
+.bill .replace-pkgs{margin-top:14px}
+.support{display:grid;grid-template-columns:1fr 1.5fr;gap:18px 40px;margin-top:20px}
+@media(max-width:820px){.support{grid-template-columns:1fr}}
+.support h3{margin:0 0 10px;font-size:13px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-muted)}
+.pills{display:flex;flex-wrap:wrap;gap:6px}
+.pills span{padding:6px 11px;border-radius:6px;border:1px solid var(--rule-strong);background:var(--bg-elevated);font-size:13px;font-weight:600}
+.support a{display:inline-block;margin-top:10px;font-size:13.5px;font-weight:600;color:var(--accent)}
+.counters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px 24px;margin-bottom:22px}
+@media(max-width:820px){.counters{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.counters div{padding-top:12px;border-top:2px solid var(--ink)}
+.counters b{display:block;font-size:clamp(1.7rem,3.4vw,2.4rem);font-weight:800;letter-spacing:-.04em;line-height:1.05}
+.counters span{font-size:13px;color:var(--ink-muted)}
+.loopline{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 22px;font-size:13px}
+.loopline span{padding:5px 10px;border-radius:999px;background:var(--bg-recessed);font-weight:600}
+.loopline i{font-style:normal;color:var(--ink-muted)}
+.loopline span.last{background:var(--accent);color:var(--bg)}
+.day{padding:clamp(20px,3vw,30px)}
+.day-head{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:baseline;margin-bottom:16px}
+.day-head b{font-size:20px;letter-spacing:-.02em}.day-head span{font-size:13px;color:var(--ink-muted)}
+.hl{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:1fr 1fr;gap:16px 32px}
+@media(max-width:720px){.hl{grid-template-columns:1fr}}
+.hl li{padding-top:12px;border-top:1px solid var(--rule)}
+.hl h4{margin:0 0 3px;font-size:15px;letter-spacing:-.015em;display:flex;justify-content:space-between;gap:10px}
+.hl h4 a{font:600 12px var(--font-mono);color:var(--accent);white-space:nowrap}
+.hl p{margin:0;font-size:13.5px;color:var(--ink-secondary);line-height:1.5}
+.lab-foot{display:flex;flex-wrap:wrap;gap:12px 24px;margin-top:18px;font-size:14px;font-weight:600}.lab-foot a{color:var(--accent)}
+  </style>
 </head>
 <body>
 
@@ -23,20 +470,21 @@
         <svg class="brand-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
           <rect x="1" y="1" width="26" height="26" rx="5" fill="#121316" stroke="currentColor" stroke-opacity="0.18"/>
           <rect x="4.5" y="4.5" width="8.5" height="8.5" rx="1.5" fill="#f2efe9"/>
-          <rect x="15" y="4.5" width="8.5" height="8.5" rx="1.5" fill="#e06a38"/>
-          <rect x="4.5" y="15" width="8.5" height="8.5" rx="1.5" fill="#2ead70"/>
+          <rect x="15" y="4.5" width="8.5" height="8.5" rx="1.5" fill="#2ead70"/>
+          <rect x="4.5" y="15" width="8.5" height="8.5" rx="1.5" fill="#4aa3ff"/>
           <rect x="15" y="15" width="8.5" height="8.5" rx="1.5" fill="#f2efe9"/>
         </svg>
         <span>Full Silicon</span>
       </a>
-
       <nav class="nav-links" aria-label="Primary">
-        <a href="#replaces">What It Replaces</a>
-        <a href="#calculator">Try Your Workload</a>
+        <a href="#accuracy">The Proof</a>
+        <a href="#why">How It Works</a>
+        <a href="#jobs">What It Does</a>
+        <a href="#tools">Your Tools</a>
         <a href="#proof">Receipts</a>
+        <a href="#lab">The Lab</a>
         <a href="#quickstart">Start in 60s</a>
       </nav>
-
       <div class="nav-actions">
         <button id="theme-toggle" class="theme-btn" type="button" aria-label="Switch color theme"></button>
         <a class="nav-gh" href="https://github.com/mikewolfd/full-silicon" target="_blank" rel="noopener">
@@ -48,32 +496,90 @@
   </header>
 
   <main id="top">
-
-    <!-- ── HERO ─────────────────────────────────────────────────────── -->
     <section class="hero">
       <div class="container">
         <div class="hero-copy">
           <h1>Your Mac is the cloud you've been renting.</h1>
+          <p class="hero-sub">Private AI for your documents, faster and more accurate, on the Mac you already own.</p>
           <p class="hero-lead">
-            You already paid for a serious AI machine—then tried local chat tools, watched them crawl and freeze on real work, and went right back to paying per token.
-            <strong>You never hit the limit of your Mac.</strong> Normal tools only turn a fraction of the chip on.
+            You already paid for a serious AI machine. Then you tried local AI tools, watched them crawl and freeze on real work, and went right back to paying per token. <strong>You never hit the limit of your Mac.</strong>
           </p>
+          <p class="hero-lead hero-lead2">
+            Full Silicon reads, searches, extracts and checks your documents, sends each step to the right engine, and flags anything it isn't sure of. It works with the AI tools you already use.
+          </p>
+          <p class="hero-stats"><b>2× faster</b>, up to 11×. <b>Up to 36% more accurate.</b></p>
           <div class="btn-row">
             <a class="btn btn-primary" href="#quickstart">Start in 60 seconds</a>
-            <a class="btn btn-secondary" href="#calculator">See what your Mac can finish</a>
           </div>
           <div class="hero-trust">
-            <span>100% offline</span>
-            <span>·</span>
-            <span>$0.00 per token</span>
-            <span>·</span>
-            <span>Zero data leaves your desk</span>
-            <span>·</span>
-            <span>MIT Open Source</span>
+            <span>Free</span><span>·</span><span>Runs offline</span><span>·</span><span>MIT open source</span><span>·</span><span>Works with OpenAI, Anthropic and Ollama tools</span>
           </div>
         </div>
+      </div>
+    </section>
 
-        <!-- Interactive Reality Flip -->
+    <section class="section" id="accuracy">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">The Proof</p>
+          <h2>Reads documents <span class="nw">24–32%</span> more accurately than five rival models, and up to 4× faster.</h2>
+          <p>Six models, 2,490 real pages, and one sealed blind test scored the same way for every model. Ours was the most accurate, the fastest and the smallest.</p>
+        </div>
+        <div class="bt card-plain">
+          <div class="bt-row bt-head"><span>Page reader</span><span class="span2">Accuracy, out of 100</span><span class="span2">Pages per minute</span><span>Memory</span></div>
+          <div class="bt-row is-ours"><span class="bt-name">Our modified Ovis 0.8B</span><span class="bt-bar"><i style="width:95.0%"></i></span><b class="bt-score mono">57</b><span class="bt-bar bt-speed"><i style="width:93.9%"></i></span><b class="bt-ppm mono">6.1</b><span class="bt-num mono">5.5 GB</span></div><div class="bt-row"><span class="bt-name">LightOnOCR-2 1B</span><span class="bt-bar"><i style="width:76.7%"></i></span><b class="bt-score mono">46</b><span class="bt-bar bt-speed"><i style="width:26.2%"></i></span><b class="bt-ppm mono">1.7</b><span class="bt-num mono">13.5 GB</span></div><div class="bt-row"><span class="bt-name">GLM-OCR 0.9B</span><span class="bt-bar"><i style="width:73.3%"></i></span><b class="bt-score mono">44</b><span class="bt-bar bt-speed"><i style="width:48.5%"></i></span><b class="bt-ppm mono">3.2</b><span class="bt-num mono">6.4 GB</span></div><div class="bt-row"><span class="bt-name">Qwen3-VL 4B</span><span class="bt-bar"><i style="width:71.7%"></i></span><b class="bt-score mono">43</b><span class="bt-bar bt-speed"><i style="width:21.3%"></i></span><b class="bt-ppm mono">1.4</b><span class="bt-num mono">7.5 GB</span></div><div class="bt-row"><span class="bt-name">Gemma 4 E2B</span><span class="bt-bar"><i style="width:71.7%"></i></span><b class="bt-score mono">43</b><span class="bt-bar bt-speed"><i style="width:38.5%"></i></span><b class="bt-ppm mono">2.5</b><span class="bt-num mono">9.6 GB</span></div><div class="bt-row"><span class="bt-name">LightOnOCR-3 4B</span><span class="bt-bar"><i style="width:71.7%"></i></span><b class="bt-score mono">43</b><span class="bt-bar bt-speed"><i style="width:28.8%"></i></span><b class="bt-ppm mono">1.9</b><span class="bt-num mono">8.1 GB</span></div>
+        </div>
+        <p class="bt-legend"><span><i class="lg-a"></i>Accuracy, out of 100</span><span><i class="lg-s"></i>Pages per minute</span></p>
+        <p class="bt-note">Benchmarks: PureDocBench, olmOCR-bench, OmniDocBench and FinTabNet, all with verified answer keys. The test plan was registered and sealed before the run. <a href="https://github.com/mikewolfd/full-silicon/blob/main/research/08-gated-vlms-attention-hallucination/main.pdf" target="_blank" rel="noopener">Read Paper 8 ↗</a> <a href="https://github.com/mikewolfd/full-silicon/blob/main/research/08-gated-vlms-attention-hallucination/artifact/receipts/wave2b_blind_summary.json" target="_blank" rel="noopener">Blind results ↗</a></p>
+        <p class="bt-note">Our reader is a modified version of the open OvisOCR3 model. Higher is better for accuracy and speed. Base M5 Mac. This is the reader on its own; the system around it adds more, below.</p>
+      </div>
+    </section>
+
+    <section class="section" id="offices">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">Who It's For</p>
+          <h2>Built for offices that can't send files out.</h2>
+        </div>
+        <div class="office-grid">
+          <div class="office"><h3>Casework and constituent mail</h3><p>Scanned letters become searchable, and pages it isn't sure about are flagged for a person to read.</p></div>
+          <div class="office"><h3>Contracts and discovery</h3><p>Thousands of pages go in. You read only the ones it's unsure about.</p></div>
+          <div class="office"><h3>Filings and statements</h3><p>Tables become rows in the format you asked for, every time.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="why">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">How It Works</p>
+          <h2>Not another model or engine. A complete system for the model and your data.</h2>
+          <p>Full Silicon tunes the models for your Mac, and tunes how your documents are read, stored, searched and checked. Each layer multiplies the others.</p>
+        </div>
+        <div class="hero-stack" aria-label="Three layers that multiply">
+          <div class="hx">
+            <div class="hx-k">Better models</div>
+            <div class="hx-n">120B in 36 GB</div>
+            <p>Rebuilt for Apple silicon. OpenAI's 120B open model keeps 98% of its quality on a 48 GB Mac.</p>
+          </div>
+          <span class="hx-x" aria-hidden="true">×</span>
+          <div class="hx">
+            <div class="hx-k">Smarter data handling</div>
+            <div class="hx-n">+3 to +11 points</div>
+            <p>Each page takes the right path: the PDF's own text, Apple's built-in OCR, or a bigger reader for hard tables. Hard layouts score 3 to 11 points higher on FinTabNet and OmniDocBench, and 100 million vectors fit in one search file.</p>
+          </div>
+          <span class="hx-x" aria-hidden="true">×</span>
+          <div class="hx">
+            <div class="hx-k">Built-in judgment</div>
+            <div class="hx-n">+36%</div>
+            <p>Every answer is scored. You set how many mistakes you'll accept, and it flags the pages that might cross that line. On the same 4B model, data extraction is 36% more accurate.</p>
+          </div>
+        </div>
+        <div class="jobrow calib">
+          <div class="jobtext"><h3>Calibrate it to your work</h3><p>Give it a set of examples your team has already checked. Full Silicon fits its confidence scores to your documents, so the error rate you set holds for your work and fewer mistakes get through.</p><p class="job-for">Built for: the forms, categories and writing your office actually handles.</p></div>
+          <div class="jobstats"><div class="jsgrid"><div class="js"><b class="mono">Your call</b><span>set the error rate you'll accept</span></div><div class="js"><b class="mono">91%</b><span>of the time, a wrong page scores lower confidence than a right one</span></div><div class="js"><b class="mono">Half</b><span>of the confident mistakes it used to miss, now flagged at no extra time</span></div></div></div>
+        </div>
+        <p class="why-faster"><strong>And it's faster, because it uses the whole chip.</strong> Most local tools run everything on the graphics chip. Full Silicon puts every engine to work at once.</p>
         <div class="die-frame" id="shift" aria-label="Compare normal local Mac tools against Full Silicon">
           <div class="die-header">
             <div>
@@ -89,50 +595,31 @@
           <div class="die-body">
             <div class="die-visual">
               <div class="die-well">
-                <div class="die-well-top mono">
-                  <span>INSIDE YOUR MAC</span>
-                  <span>4 ENGINES · 1 CHIP</span>
-                </div>
+                <div class="die-well-top mono"><span>INSIDE YOUR MAC</span><span>4 ENGINES · 1 CHIP</span></div>
                 <div class="die-grid">
                   <div class="die-tile" id="tile-gpu" data-state="active">
-                    <div class="die-tile-top">
-                      <span class="die-tile-name">Graphics Engine (GPU)</span>
-                      <span class="die-tile-status mono">FULL BATCHES</span>
-                    </div>
+                    <div class="die-tile-top"><span class="die-tile-name">Graphics Engine (GPU)</span><span class="die-tile-status mono">FULL BATCHES</span></div>
                     <p class="die-tile-desc">Processes long documents in tight, zero-waste batches with shared prompt memory.</p>
                     <div class="die-meter"><div class="die-meter-fill"></div></div>
                   </div>
-
                   <div class="die-tile" id="tile-ane" data-state="active">
-                    <div class="die-tile-top">
-                      <span class="die-tile-name">16-Core Neural Engine</span>
-                      <span class="die-tile-status mono">16 CORES AWAKE</span>
-                    </div>
+                    <div class="die-tile-top"><span class="die-tile-name">16-Core Neural Engine</span><span class="die-tile-status mono">16 CORES AWAKE</span></div>
                     <p class="die-tile-desc">Runs shorter documents, OCR triage, and answer scoring at the same time.</p>
                     <div class="die-meter"><div class="die-meter-fill"></div></div>
                   </div>
-
                   <div class="die-tile" id="tile-cpu" data-state="active">
-                    <div class="die-tile-top">
-                      <span class="die-tile-name">CPU Vector Engines</span>
-                      <span class="die-tile-status mono">0.09 ms SEARCH</span>
-                    </div>
+                    <div class="die-tile-top"><span class="die-tile-name">CPU Vector Engines</span><span class="die-tile-status mono">0.09 ms SEARCH</span></div>
                     <p class="die-tile-desc">Searches 100,000 documents without using a single byte of GPU memory.</p>
                     <div class="die-meter"><div class="die-meter-fill"></div></div>
                   </div>
-
                   <div class="die-tile" id="tile-mem" data-state="governed">
-                    <div class="die-tile-top">
-                      <span class="die-tile-name">Unified Memory</span>
-                      <span class="die-tile-status mono">ZERO SWAP</span>
-                    </div>
+                    <div class="die-tile-top"><span class="die-tile-name">Unified Memory</span><span class="die-tile-status mono">ZERO SWAP</span></div>
                     <p class="die-tile-desc">Holds 2× larger batches smoothly in RAM so your Mac stays quiet and responsive.</p>
                     <div class="die-meter"><div class="die-meter-fill"></div></div>
                   </div>
                 </div>
               </div>
             </div>
-
             <div class="die-outcome">
               <div>
                 <p id="die-quote" class="die-quote"></p>
@@ -145,214 +632,42 @@
       </div>
     </section>
 
-    <!-- ── FIVE CLOUD BILLS YOU CAN CANCEL ──────────────────────────── -->
-    <section class="section" id="replaces">
+    <section class="section" id="jobs">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker mono">What You Can Stop Renting Today</p>
-          <h2>Five cloud bills your desk can replace.</h2>
-          <p>
-            Not a toy chat wrapper. A complete offline production stack built for the bulk jobs teams actually pay API invoices for every month.
-          </p>
+          <p class="section-kicker mono">What Else It Finishes</p>
+          <h2>Four more cloud bills your Mac can replace.</h2>
         </div>
+        <div class="jobrow"><div class="jobtext"><h3>Search your documents</h3><p>Stop renting a vector database. Index and search your own files on your own Mac.</p><p class="job-for">Built for: a whole shared drive, years of email exports, every past memo.</p><div class="replace-pkgs mono"><a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-bge-small" target="_blank" rel="noopener">fast-bge-small</a><a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-embeddinggemma-2" target="_blank" rel="noopener">fast-embeddinggemma-2</a><a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-pplx" target="_blank" rel="noopener">fast-pplx</a></div></div><div class="jobstats"><div class="jsgrid"><div class="js"><b class="mono">22 min</b><span>to index 1,000,000 passages</span></div><div class="js"><b class="mono">9.5×</b><span>faster than stock Mac tools, same accuracy</span></div><div class="js"><b class="mono">100M</b><span>vectors searched from one file, no server</span></div></div></div></div><div class="jobrow flip"><div class="jobtext"><h3>Extract data into rows</h3><p>Stop paying for retries. Messy records come out as clean rows in the format you ask for.</p><p class="job-for">Built for: intake forms, invoices, case files and survey responses.</p><div class="replace-pkgs mono"><a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-gemma4" target="_blank" rel="noopener">fast-gemma4</a><a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-qwen3" target="_blank" rel="noopener">fast-qwen3</a></div></div><div class="jobstats"><div class="jsgrid"><div class="js"><b class="mono">300/300</b><span>outputs match your format</span></div><div class="js"><b class="mono">10.5/s</b><span>documents with Gemma 4 on a 24 GB Mac</span></div><div class="js"><b class="mono">2×</b><span>bigger batches, no disk swap</span></div></div></div></div><div class="jobrow"><div class="jobtext"><h3>Run big models</h3><p>Stop renting cloud GPUs. Models built for data centers run on the laptop you already own.</p><p class="job-for">Built for: drafting and summarizing with the strongest open models, offline.</p><div class="replace-pkgs mono"><a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-gpt-oss" target="_blank" rel="noopener">fast-gpt-oss</a><a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-qwen4" target="_blank" rel="noopener">fast-qwen4</a></div></div><div class="jobstats"><div class="jsgrid"><div class="js"><b class="mono">120B</b><span>on a 48 GB Mac</span></div><div class="js"><b class="mono">70 tok/s</b><span>faster than you can read</span></div><div class="js"><b class="mono">35B</b><span>on a 24 GB Mac, no swap</span></div></div><div class="fitmini mono" aria-label="Memory for gpt-oss-120b against a 48 GB Mac" style="margin-top:14px">
+<div class="bar-line"><span class="bar-tag">As released</span><div class="bar-track"><div class="bar-fill is-stock" style="width:75%"></div><div class="bar-fill is-cliff" style="width:18.75%;border-radius:0 5px 5px 0"></div></div><span class="bar-num mono is-cliff">~60 GB · won’t fit</span></div>
+<div class="bar-line"><span class="bar-tag">Full Silicon</span><div class="bar-track"><div class="bar-fill is-fs solo" style="width:56.25%"></div></div><span class="bar-num mono">36 GB · fits</span></div>
+<div class="bar-line"><span></span><div class="mkrow"><span>48 GB Mac</span></div><span></span></div></div></div></div><div class="jobrow flip"><div class="jobtext"><h3>Check answers, link your Macs</h3><p>Stop sending answers out to be checked. Catch mistakes locally, and turn the Macs on your desk into one private cluster.</p><p class="job-for">Built for: catching a made-up detail before it reaches a letter or a brief.</p><div class="replace-pkgs mono"><a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-decision-models" target="_blank" rel="noopener">fast-decision-models</a><a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-worker" target="_blank" rel="noopener">fast-worker</a></div></div><div class="jobstats"><div class="jsgrid"><div class="js"><b class="mono">228/s</b><span>answers checked on the Neural Engine</span></div><div class="js"><b class="mono">Every answer</b><span>gets a confidence score</span></div><div class="js"><b class="mono">2 commands</b><span>to link two Macs</span></div></div></div></div>
+      </div>
+    </section>
 
-        <div class="replace-list">
-          <article class="replace-row">
-            <div class="replace-idx mono">01</div>
-            <div>
-              <h3 class="replace-title">Bulk Search &amp; Embeddings</h3>
-              <p class="replace-hook">Stop paying per million tokens to index your own knowledge base—or renting a vector database for 100,000 docs.</p>
-            </div>
-            <div>
-              <p class="replace-proof">
-                <strong>Index 1,000,000 passages in 22 minutes</strong> on a 24 GB Mac (<code>9.5×</code> faster than stock Mac tools, identical accuracy). Then search 100,000 documents in <strong>under a tenth of a millisecond</strong> on pure CPU—leaving your GPU completely free.
-              </p>
-              <div class="replace-pkgs mono">
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-bge-small" target="_blank" rel="noopener">fast-bge-small</a>
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-embeddinggemma-2" target="_blank" rel="noopener">fast-embeddinggemma-2</a>
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-pplx" target="_blank" rel="noopener">fast-pplx</a>
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-shared" target="_blank" rel="noopener">fast-shared</a>
-              </div>
-            </div>
-          </article>
-
-          <article class="replace-row">
-            <div class="replace-idx mono">02</div>
-            <div>
-              <h3 class="replace-title">Private PDF &amp; Table OCR</h3>
-              <p class="replace-hook">Stop uploading contracts, medical charts, and financial filings to third-party OCR APIs.</p>
-            </div>
-            <div>
-              <p class="replace-proof">
-                Clean digital PDFs fly through at <strong>139–220 pages/sec</strong>. Messy scans, multi-column filings, and dense tables escalate automatically through Apple Vision and a local vision model—<strong>4.1× faster, 4 GB lighter, and more accurate</strong> than stock Mac vision runners.
-              </p>
-              <div class="replace-pkgs mono">
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-ocr" target="_blank" rel="noopener">fast-ocr</a>
-              </div>
-            </div>
-          </article>
-
-          <article class="replace-row">
-            <div class="replace-idx mono">03</div>
-            <div>
-              <h3 class="replace-title">Guaranteed-Valid JSON Extraction</h3>
-              <p class="replace-hook">Turn 50,000 messy records into clean database rows—never a broken quote, never a retry bill.</p>
-            </div>
-            <div>
-              <p class="replace-proof">
-                Your system prompt and schema are cached once and shared across the entire batch. Grammar enforcement guarantees <strong>300/300 schema-valid outputs</strong> while doubling the batch size your Mac can hold without ever hitting disk swap.
-              </p>
-              <div class="replace-pkgs mono">
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-gemma4" target="_blank" rel="noopener">fast-gemma4</a>
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-qwen3" target="_blank" rel="noopener">fast-qwen3</a>
-              </div>
-            </div>
-          </article>
-
-          <article class="replace-row">
-            <div class="replace-idx mono">04</div>
-            <div>
-              <h3 class="replace-title">35B-Parameter Open Models</h3>
-              <p class="replace-hook">Run heavy MoE reasoning and extraction models on a MacBook—not a rented cloud GPU.</p>
-            </div>
-            <div>
-              <p class="replace-proof">
-                <strong>A 35-billion-parameter model fits inside a 24 GB Mac</strong> with zero swap (<code>18.9 GB</code> peak). On a 48 GB Mac, it clears all <strong>5 of 5 hard reasoning and tool suites</strong> in 17 minutes where stock tools time out after 30.
-              </p>
-              <div class="replace-pkgs mono">
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-qwen4" target="_blank" rel="noopener">fast-qwen4</a>
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-gpt-oss" target="_blank" rel="noopener">fast-gpt-oss</a>
-              </div>
-            </div>
-          </article>
-
-          <article class="replace-row">
-            <div class="replace-idx mono">05</div>
-            <div>
-              <h3 class="replace-title">Fact-Checking, Routing &amp; Multi-Mac Queues</h3>
-              <p class="replace-hook">Check answers for hallucinations locally—and link two Macs into a private cluster in two commands.</p>
-            </div>
-            <div>
-              <p class="replace-proof">
-                Score groundedness and route labels at <strong>228 items/sec</strong> on the Neural Engine. Have a second Mac on your desk or LAN? <code>fast-worker</code> turns them into a hardware-aware job queue with pure Python—no Docker, no Kubernetes, no ops team.
-              </p>
-              <div class="replace-pkgs mono">
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-decision-models" target="_blank" rel="noopener">fast-decision-models</a>
-                <a href="https://github.com/mikewolfd/full-silicon/tree/main/packages/fast-worker" target="_blank" rel="noopener">fast-worker</a>
-              </div>
-            </div>
-          </article>
+    <section class="section" id="tools">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">Works With Your Tools</p>
+          <h2>Keep the tools you already have.</h2>
+          <p>Full Silicon speaks the same language as OpenAI, Anthropic and Ollama. Point an app, script or agent at your Mac instead of the cloud, and keep working.</p>
+        </div>
+        <div class="office-grid">
+          <div class="office"><h3>Apps built for Ollama</h3><p>Document chat, file search and note apps switch over with one setting, with the whole system working underneath.</p></div>
+          <div class="office"><h3>Code written for OpenAI or Anthropic</h3><p>The same SDKs and the same requests, from chat and embeddings to the Responses API. Change one address.</p></div>
+          <div class="office"><h3>Big overnight jobs</h3><p>Send thousands of requests through the Batch API and collect the results in the morning, with no per-token bill.</p></div>
         </div>
       </div>
     </section>
 
-    <!-- ── INTERACTIVE WORKLOAD CALCULATOR ──────────────────────────── -->
-    <section class="section" id="calculator">
-      <div class="container">
-        <div class="section-header">
-          <p class="section-kicker mono">Try Your Own Numbers</p>
-          <h2>How fast does your Mac finish the batch you're paying an API to run?</h2>
-          <p>
-            Drag the sliders to match a real job. Every runtime is calculated directly from our measured M5 and M4 Pro benchmarks—zero guesswork.
-          </p>
-        </div>
-
-        <div class="calc-shell">
-          <div class="calc-controls">
-            <div class="calc-top-row">
-              <span class="slider-label">Your Mac</span>
-              <div class="segmented light-seg" role="group" aria-label="Select your Mac">
-                <button id="calc-m5" type="button" data-calc-mac="m5" aria-pressed="true">24 GB Mac (M5)</button>
-                <button id="calc-m4pro" type="button" data-calc-mac="m4pro" aria-pressed="false">48 GB Mac (M4 Pro)</button>
-              </div>
-            </div>
-
-            <div class="preset-row" aria-label="Real-world job presets">
-              <button class="preset-btn is-active" type="button" data-preset="docs">Index 1M company docs</button>
-              <button class="preset-btn" type="button" data-preset="legal">Legal discovery batch</button>
-              <button class="preset-btn" type="button" data-preset="archive">Scanned PDF archive</button>
-            </div>
-
-            <div class="slider-group">
-              <div class="slider-head">
-                <label class="slider-label" for="slider-embed">Passages to embed</label>
-                <span id="val-embed" class="slider-val mono">1,000,000 passages</span>
-              </div>
-              <input id="slider-embed" type="range" min="0" max="2000000" step="50000" value="1000000">
-              <div id="sub-embed" class="slider-sub"></div>
-            </div>
-
-            <div class="slider-group">
-              <div class="slider-head">
-                <label class="slider-label" for="slider-ocr">Hard scanned PDF pages to OCR</label>
-                <span id="val-ocr" class="slider-val mono">200 hard PDF pages</span>
-              </div>
-              <input id="slider-ocr" type="range" min="0" max="10000" step="100" value="200">
-              <div id="sub-ocr" class="slider-sub"></div>
-            </div>
-
-            <div class="slider-group">
-              <div class="slider-head">
-                <label class="slider-label" for="slider-json">Structured JSON rows to extract</label>
-                <span id="val-json" class="slider-val mono">5,000 JSON rows</span>
-              </div>
-              <input id="slider-json" type="range" min="0" max="100000" step="2500" value="5000">
-              <div id="sub-json" class="slider-sub"></div>
-            </div>
-          </div>
-
-          <div class="calc-output">
-            <div class="calc-hero-pair">
-              <div>
-                <p class="calc-big-label mono">Total time on your desk</p>
-                <p id="calc-fs-total" class="calc-big-num mono">—</p>
-                <p id="calc-stock-compare" class="calc-big-sub"></p>
-              </div>
-              <div>
-                <p class="calc-big-label mono">Your API bill</p>
-                <p class="calc-big-num is-pass mono">$0.00</p>
-                <p class="calc-big-sub">0 bytes sent to any server</p>
-              </div>
-            </div>
-
-            <div class="calc-breakdown">
-              <div class="calc-row">
-                <span class="calc-row-k">Embeddings</span>
-                <span id="calc-row-embed" class="calc-row-v mono">—</span>
-              </div>
-              <div class="calc-row">
-                <span class="calc-row-k">Hard PDF OCR</span>
-                <span id="calc-row-ocr" class="calc-row-v mono">—</span>
-              </div>
-              <div class="calc-row">
-                <span class="calc-row-k">Schema-locked JSON</span>
-                <span id="calc-row-json" class="calc-row-v mono">—</span>
-              </div>
-              <div class="calc-row" style="padding-top:10px;border-top:1px solid var(--rule);">
-                <span class="calc-row-k">Mac stays responsive</span>
-                <span class="calc-row-v mono" style="color:var(--pass);">0 MiB disk swap</span>
-              </div>
-            </div>
-
-            <p class="calc-source">
-              Computed strictly from measured Showcase throughputs: BGE-small (763 M5 / 563 M4 Pro docs/s), 63-PDF mixed hard OCR (0.22 M5 / 0.18 M4 Pro pp/s), and Gemma-4 schema-valid JSON (10.5 docs/s).
-            </p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ── THE RECEIPTS ─────────────────────────────────────────────── -->
     <section class="section" id="proof">
       <div class="container">
         <div class="section-header">
-          <p class="section-kicker mono">The Receipts</p>
-          <h2>We don't ask you to believe us. Check the measurements.</h2>
-          <p>
-            Every claim is verified locally against unpatched stock Apple Silicon tooling on public datasets, with exact accuracy checks and full memory accounting—reproducible with one command.
-          </p>
+          <p class="section-kicker mono">Check Our Work</p>
+          <h2>Every result, losses included.</h2>
+          <p>Same models, public data, the same scoring for every tool, reproducible with one command. Nobody else in the field publishes their losses.</p>
         </div>
-
+        <div class="benchsrc"><p class="section-kicker mono" style="margin:0 0 10px">Benchmarks we use</p><dl><div><dt>Reading pages</dt><dd>PureDocBench, olmOCR-bench, OmniDocBench, FinTabNet</dd></div><div><dt>Search</dt><dd>NanoBEIR (SciFact, ArguAna, HotpotQA), LegalBench-RAG, LongEmbed</dd></div><div><dt>Extraction and tool use</dt><dd>LiquidAI structured extraction, JSONSchemaBench, BFCL v3</dd></div><div><dt>Reasoning</dt><dd>IFBench, MMLU-Redux, MATH-500</dd></div><div><dt>Checking answers</dt><dd>RAGTruth, CLINC150, RewardBench-2</dd></div></dl><p class="bt-note" style="margin-top:10px">All public, with published answers. <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">How each score works ↗</a></p></div>
         <div class="bench-controls">
           <div class="segmented light-seg" role="group" aria-label="Select tested Mac">
             <button id="bench-m5" type="button" data-bench-chip="m5" aria-pressed="true">24 GB Base M5</button>
@@ -360,29 +675,48 @@
           </div>
           <span id="bench-note" class="bench-meta-note"></span>
         </div>
-
         <div id="bench-list" class="bench-list"></div>
-
+        <details class="allrivals"><summary>Against every tool, losses included <span>· 53 head-to-head results</span></summary>
+<p class="bench-meta-note" style="margin:0 0 10px">A separate suite from the receipts above: total job time against each rival’s best setup, including Core ML exports, FAISS and specialist OCR models.</p>
+<div class="lg"><span><i class="lead">34</i>ahead</span><span><i class="tie">8</i>even</span><span><i class="behind">11</i>behind</span></div>
+<div class="sb"><table><thead><tr><th>Model, job and rivals</th><th>Speed</th><th>Memory used</th><th>Accuracy</th></tr></thead><tbody>
+<tr><th scope="row"><span class="j">BGE-small</span><span class="m">Search short passages <i>vs</i> 2 rivals: Core ML export (sidekickd, FP16) and Stock MLX (mlx-embeddings, 8-bit)</span><span class="mac">M5</span></th><td class="x lead" data-l="Speed"><b>5.1–11×</b><span>faster</span></td><td class="x mem" data-l="Memory"><b>3.2%</b><span>of a 48 GB Mac</span><div class="mb"><i class="u" style="width:3.2%"></i></div><div class="mb"><i class="r" style="width:39.1%"></i></div><span class="rv">rivals 1.1–39%</span></td><td class="x tie" data-l="Accuracy"><b>=</b><span>same accuracy</span></td></tr><tr><th scope="row"><span class="j">EmbeddingGemma-2</span><span class="m">Search long passages <i>vs</i> 2 rivals: Core ML export (OpenInfinity, INT8) and Stock MLX (mlx-vlm, 8-bit)</span><span class="mac">M5</span></th><td class="x lead" data-l="Speed"><b>2.6–4.3×</b><span>faster</span></td><td class="x mem" data-l="Memory"><b>7.1%</b><span>of a 48 GB Mac</span><div class="mb"><i class="u" style="width:7.1%"></i></div><div class="mb"><i class="r" style="width:40.4%"></i></div><span class="rv">rivals 1.7–40%</span></td><td class="x mixd" data-l="Accuracy"><span class="mc lead">3.7% more<small>vs Core ML export</small></span><span class="mc tie">same<small>vs Stock MLX</small></span></td></tr><tr><th scope="row"><span class="j">PPLX-embed 0.6B</span><span class="m">Search in context <i>vs</i> Stock MLX (pplx-context-mlx)</span><span class="mac">M5</span></th><td class="x lead" data-l="Speed"><b>4.4×</b><span>faster</span></td><td class="x mem" data-l="Memory"><b>4.9%</b><span>of a 48 GB Mac</span><div class="mb"><i class="u" style="width:4.9%"></i></div><div class="mb"><i class="r" style="width:4.4%"></i></div><span class="rv">rival 4.4%</span></td><td class="x tie" data-l="Accuracy"><b>=</b><span>same accuracy</span></td></tr><tr><th scope="row"><span class="j">OvisOCR3 0.8B</span><span class="m">Read pages <i>vs</i> 5 rivals: LightOnOCR-2 1B, GLM-OCR 0.9B, Qwen3-VL 4B, Gemma 4 E2B and LightOnOCR-3 4B</span><span class="mac">M5</span></th><td class="x lead" data-l="Speed"><b>1.9–4.4×</b><span>faster</span></td><td class="x mem" data-l="Memory"><b>11%</b><span>of a 48 GB Mac</span><div class="mb"><i class="u" style="width:11.5%"></i></div><div class="mb"><i class="r" style="width:28.2%"></i></div><span class="rv">rivals 13–28%</span></td><td class="x lead" data-l="Accuracy"><b>24–32%</b><span>more accurate</span></td></tr><tr><th scope="row"><span class="j">Compact index</span><span class="m">Vector index <i>vs</i> FAISS PQ FastScan</span><span class="mac">Linux*</span></th><td class="x behind" data-l="Speed"><b>1.3×</b><span>slower</span></td><td class="x mem" data-l="Memory"><b>24%</b><span>of a 48 GB Mac</span><div class="mb"><i class="u" style="width:24.0%"></i></div><div class="mb"><i class="r" style="width:45.4%"></i></div><span class="rv">rival 45% · per 10M vectors</span></td><td class="x tie" data-l="Accuracy"><b>=</b><span>same accuracy</span></td></tr><tr><th scope="row"><span class="j">Qwen 3.5 4B</span><span class="m">Extract JSON <i>vs</i> Stock MLX (mlx-lm)</span><span class="mac">M5</span></th><td class="x lead" data-l="Speed"><b>1.1×</b><span>faster</span></td><td class="x mem" data-l="Memory"><b>11%</b><span>of a 48 GB Mac</span><div class="mb"><i class="u" style="width:11.0%"></i></div><div class="mb"><i class="r" style="width:7.9%"></i></div><span class="rv">rival 7.9%</span></td><td class="x lead" data-l="Accuracy"><b>36%</b><span>more accurate</span></td></tr><tr><th scope="row"><span class="j">Gemma 4 E2B</span><span class="m">Extract JSON and tools · Reason <i>vs</i> Stock MLX (mlx-vlm)</span><span class="mac">M5</span></th><td class="x lead" data-l="Speed"><b>1.1–1.2×</b><span>faster</span></td><td class="x mem" data-l="Memory"><b>20%</b><span>of a 48 GB Mac</span><div class="mb"><i class="u" style="width:20.1%"></i></div><div class="mb"><i class="r" style="width:11.3%"></i></div><span class="rv">rival 11%</span></td><td class="x mixd" data-l="Accuracy"><span class="mc lead">2.5% more<small>on JSON</small></span><span class="mc behind">3.8% less<small>on reasoning</small></span></td></tr><tr><th scope="row"><span class="j">gpt-oss-20b</span><span class="m">Extract JSON and tools · Reason <i>vs</i> Stock MLX (mlx-lm)</span><span class="mac">M4 Pro</span></th><td class="x lead" data-l="Speed"><b>1.4–1.8×</b><span>faster</span></td><td class="x mem" data-l="Memory"><b>27%</b><span>of a 48 GB Mac</span><div class="mb"><i class="u" style="width:26.6%"></i></div><div class="mb"><i class="r" style="width:29.8%"></i></div><span class="rv">rivals 25–30%</span></td><td class="x behind" data-l="Accuracy"><b>12–15%</b><span>less accurate</span></td></tr><tr><th scope="row"><span class="j">Kev</span><span class="m">Check answers <i>vs</i> Stock MLX</span><span class="mac">M5</span></th><td class="x behind" data-l="Speed"><b>1.1×</b><span>slower</span></td><td class="x mem" data-l="Memory"><b>3.7%</b><span>of a 48 GB Mac</span><div class="mb"><i class="u" style="width:3.7%"></i></div><div class="mb"><i class="r" style="width:4.7%"></i></div><span class="rv">rival 4.7%</span></td><td class="x tie" data-l="Accuracy"><b>=</b><span>same accuracy</span></td></tr><tr><th scope="row"><span class="j">Laya</span><span class="m">Pick labels <i>vs</i> Stock MLX</span><span class="mac">M5</span></th><td class="x behind" data-l="Speed"><b>1.6×</b><span>slower</span></td><td class="x mem" data-l="Memory"><b>2.1%</b><span>of a 48 GB Mac</span><div class="mb"><i class="u" style="width:2.1%"></i></div><div class="mb"><i class="r" style="width:3.9%"></i></div><span class="rv">rival 3.9%</span></td><td class="x tie" data-l="Accuracy"><b>=</b><span>same accuracy</span></td></tr>
+</tbody></table></div>
+<p class="sb-note">Same Mac, same task, same scoring, timed after loading. Memory is peak GPU, Neural Engine and system memory as a share of a 48 GB MacBook Pro: green bar ours, grey bar the hungriest rival; the vector index is sized for 10 million vectors. “24% more accurate” means our task score was 24% higher. Within 5% on speed or memory, or half a point out of 100 on accuracy, counts as even. Page-reading rows come from a pre-registered blind study of six models on 2,490 pages. *Vector index tested on a 2-core Linux machine at 95% recall; the Mac run is next. Every red cell is on the lab’s list.</p>
+</details>
         <div class="deep-links">
           <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">Full benchmark ledger ↗</a>
           <a href="https://github.com/mikewolfd/full-silicon/tree/main/docs/benchmarks/baselines" target="_blank" rel="noopener">Raw JSON receipts ↗</a>
-          <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/INVENTORY.md" target="_blank" rel="noopener">Under the hood: kernels &amp; codecs ↗</a>
-          <a href="https://github.com/mikewolfd/full-silicon/tree/main/research" target="_blank" rel="noopener">8 open research papers ↗</a>
+          <a href="https://github.com/mikewolfd/full-silicon/tree/main/research" target="_blank" rel="noopener">Read the 8 papers ↗</a>
         </div>
       </div>
     </section>
 
-    <!-- ── QUICKSTART ───────────────────────────────────────────────── -->
+    <section class="section" id="lab">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker mono">The Lab</p>
+          <h2>Others wait to be upgraded. We upgrade ourselves.</h2>
+          <p>Most Mac AI tools get better when the engine underneath them does. Full Silicon is built by a self-improving lab that invents new methods, proves the math, races every change and ships what wins, every week. Every win ships to everyone.</p>
+        </div>
+        <div class="ticker" aria-label="Recent lab results"><div class="ticker-track"><ul><li><b>Dec 10</b>OpenAI's 120B open model on a 48 GB Mac, faster than you can read</li><li><b>Dec 10</b>A 0.8B reader beats 5 rival models on 2,490 pages, up to 4× faster</li><li><b>Dec 9</b>OCR with an error rate you set</li><li><b>Dec 9</b>Search indexes 7× smaller, with near-identical results</li><li><b>Dec 8</b>Search ranks matches up to 3× faster on M5 Macs</li><li><b>Dec 8</b>Hard pages go to a bigger reader automatically</li><li><b>Dec 7</b>OCR now flags half the confident mistakes it used to miss, at no extra time</li><li><b>Dec 7</b>Gemma 4 holds twice as much text in the same memory</li><li><b>Dec 6</b>Qwen's 35B model now runs on a 24 GB Mac, with identical answers</li><li><b>This week</b>234 upgrades shipped · 31 ideas tested and dropped</li></ul><ul aria-hidden="true"><li><b>Dec 10</b>OpenAI's 120B open model on a 48 GB Mac, faster than you can read</li><li><b>Dec 10</b>A 0.8B reader beats 5 rival models on 2,490 pages, up to 4× faster</li><li><b>Dec 9</b>OCR with an error rate you set</li><li><b>Dec 9</b>Search indexes 7× smaller, with near-identical results</li><li><b>Dec 8</b>Search ranks matches up to 3× faster on M5 Macs</li><li><b>Dec 8</b>Hard pages go to a bigger reader automatically</li><li><b>Dec 7</b>OCR now flags half the confident mistakes it used to miss, at no extra time</li><li><b>Dec 7</b>Gemma 4 holds twice as much text in the same memory</li><li><b>Dec 6</b>Qwen's 35B model now runs on a 24 GB Mac, with identical answers</li><li><b>This week</b>234 upgrades shipped · 31 ideas tested and dropped</li></ul></div></div>
+        <div class="counters"><div><b>645</b><span>commits this week</span></div><div><b>234</b><span>features &amp; speedups</span></div><div><b>31</b><span>dead ends logged</span></div><div><b>8</b><span>papers, proofs in Lean</span></div></div>
+        <div class="lab-foot">
+          <a href="https://github.com/mikewolfd/full-silicon/commits/main" target="_blank" rel="noopener">Full git history ↗</a>
+          <a href="https://github.com/mikewolfd/full-silicon/tree/main/research" target="_blank" rel="noopener">Read the 8 papers ↗</a>
+          <a href="https://github.com/mikewolfd/full-silicon/blob/main/packages/fast-shared/skills/apple-silicon-ml-optimizer/references/dead-ends-registry.md" target="_blank" rel="noopener">Every dead end ↗</a>
+          <a href="https://github.com/mikewolfd/full-silicon/blob/main/docs/INVENTORY.md" target="_blank" rel="noopener">Kernels &amp; codecs ↗</a>
+        </div>
+      </div>
+    </section>
+
     <section class="section" id="quickstart">
       <div class="container">
         <div class="section-header">
           <p class="section-kicker mono">Start in 60 Seconds</p>
-          <h2>No account. No credit card. Clone and run.</h2>
-          <p>
-            Start with one 150 MB package or pull the full workspace. Everything runs locally on Python 3.12+ and <code>uv</code>—no PyTorch or Transformers needed for inference.
-          </p>
+          <h2>Free. No account. Runs offline.</h2>
+          <p>Start with one 150 MB package on any Apple silicon Mac with 24 GB or more. Python 3.12+ and <code>uv</code>; no PyTorch needed.</p>
         </div>
-
         <div class="terminal-shell">
           <div class="terminal-tabs">
             <div class="tab-list" role="tablist" aria-label="Choose a starting job">
@@ -395,47 +729,22 @@
           </div>
           <pre id="terminal-code" class="terminal-code"></pre>
         </div>
-      </div>
-    </section>
-
-    <!-- ── HONEST BOUNDARIES ────────────────────────────────────────── -->
-    <section class="section" id="honesty">
-      <div class="container">
-        <div class="section-header">
-          <p class="section-kicker mono">Plain English</p>
-          <h2>What you need—and what we won't pretend.</h2>
-        </div>
-
         <div class="truth-grid">
-          <div class="truth-item">
-            <h3>A 24 GB+ Apple Silicon Mac</h3>
-            <p>24 GB unified memory runs the full single-workload stack (embeddings, OCR, JSON extraction, decision scoring, and 35B models). Step up to 36–48 GB if you run heavy multi-batch 35B sweeps.</p>
-          </div>
-          <div class="truth-item">
-            <h3>Built for batch work, not quick chat</h3>
-            <p>If you want a casual desktop chat app, <code>ollama</code> and <code>mlx-lm</code> are already great. Full Silicon is for turning piles of documents, PDFs, and rows into finished work at hardware speed.</p>
-          </div>
-          <div class="truth-item">
-            <h3>Speed vs. minimal RAM is your call</h3>
-            <p>Waking both GPU and Neural Engine uses more RAM than a single-engine export. Whenever you want the smallest possible footprint instead of peak speed, pass <code>mode="ane"</code>.</p>
-          </div>
+          <div class="truth-item"><h3>Keep your tools</h3><p>Already use apps or code built for Ollama, OpenAI or Anthropic? Point them at Full Silicon and keep them.</p></div>
+          <div class="truth-item"><h3>Runs on the Mac you have</h3><p>24 GB runs every job, including 35B models. 48 GB runs the 120B model.</p></div>
         </div>
       </div>
     </section>
 
-    <!-- ── CLOSING CONVICTION ───────────────────────────────────────── -->
     <section class="closing">
       <div class="container closing-inner">
-        <p class="closing-quote">
-          The machine you need isn't in a data center in Virginia. It's six inches from your hands.
-        </p>
+        <p class="closing-quote">The machine you need isn't in a data center in Virginia. It's six inches from your hands.</p>
         <div class="btn-row">
           <a class="btn btn-primary" href="https://github.com/mikewolfd/full-silicon" target="_blank" rel="noopener">Get Full Silicon on GitHub ↗</a>
           <a class="btn btn-secondary" href="#quickstart">Copy the install command</a>
         </div>
       </div>
     </section>
-
   </main>
 
   <footer class="site-footer">
@@ -445,15 +754,15 @@
           <svg class="brand-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
             <rect x="1" y="1" width="26" height="26" rx="5" fill="#121316" stroke="currentColor" stroke-opacity="0.18"/>
             <rect x="4.5" y="4.5" width="8.5" height="8.5" rx="1.5" fill="#f2efe9"/>
-            <rect x="15" y="4.5" width="8.5" height="8.5" rx="1.5" fill="#e06a38"/>
-            <rect x="4.5" y="15" width="8.5" height="8.5" rx="1.5" fill="#2ead70"/>
+            <rect x="15" y="4.5" width="8.5" height="8.5" rx="1.5" fill="#2ead70"/>
+            <rect x="4.5" y="15" width="8.5" height="8.5" rx="1.5" fill="#4aa3ff"/>
             <rect x="15" y="15" width="8.5" height="8.5" rx="1.5" fill="#f2efe9"/>
           </svg>
           <span>Full Silicon</span>
         </div>
         <p class="footer-note">MIT-licensed open source · Zero telemetry · 100% offline</p>
+        <p class="footer-note" style="font-size:12px">120B figures from the lab’s latest run on a 48 GB M4 Pro. Rival scoreboard from commit 1339f7e. December 2026.</p>
       </div>
-
       <div class="footer-links">
         <a href="https://github.com/mikewolfd/full-silicon" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/full-silicon" target="_blank" rel="noopener">Org</a>
@@ -465,6 +774,189 @@
     </div>
   </footer>
 
-  <script src="assets/site.js"></script>
+  <script>
+(function () {
+  "use strict";
+  const root = document.documentElement;
+  const themeBtn = document.getElementById("theme-toggle");
+  function setTheme(mode) {
+    if (mode === "dark") root.setAttribute("data-theme", "dark");
+    else root.removeAttribute("data-theme");
+    if (themeBtn) {
+      const isDark = mode === "dark";
+      themeBtn.setAttribute("aria-label", isDark ? "Switch to light mode" : "Switch to dark mode");
+      themeBtn.innerHTML = isDark
+        ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>'
+        : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+    }
+  }
+  setTheme(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  if (themeBtn) themeBtn.addEventListener("click", function () { setTheme(root.getAttribute("data-theme") === "dark" ? "light" : "dark"); });
+
+  if (document.getElementById("shift")) {
+  const CHIP_MODES = {
+    before: {
+      sub: "Normal local chat runners leave most of your Mac asleep.",
+      quote: "It felt like a toy—so you assumed real batch AI belonged in the cloud and went back to paying per token.",
+      tiles: {
+        gpu: { state: "partial", status: "OVERLOADED", desc: "Carries every document alone, padded like a single chat window." },
+        ane: { state: "idle", status: "ASLEEP · 0%", desc: "Your Mac's 16-core Neural Engine sits completely dark." },
+        cpu: { state: "idle", status: "IDLE", desc: "Fast vector search stays unused while everything fights for GPU RAM." },
+        mem: { state: "cliff", status: "HITS A WALL", desc: "Spills to disk and freezes your Mac the moment batches get real." }
+      },
+      stats: [
+        { k: "1,000,000 docs indexed", v: "3.5 hours", note: "Stock Mac runner on M5", cls: "" },
+        { k: "Scanned PDFs & tables", v: "4× slower", note: "Heavy RAM, misses tables", cls: "" },
+        { k: "Large batch jobs", v: "Freezes", note: "Spills to disk at half scale", cls: "is-cliff" },
+        { k: "What you end up doing", v: "Rent cloud", note: "Monthly bills + data uploads", cls: "is-cliff" }
+      ],
+      foot: "Measured against unpatched stock MLX on a 24 GB M5 and 48 GB M4 Pro."
+    },
+    full: {
+      sub: "Every engine on the chip works together—inside your Mac's RAM.",
+      quote: "The quiet thrill of finding out the Mac sitting six inches from your hands was enough all along.",
+      tiles: {
+        gpu: { state: "active", status: "FULL BATCHES", desc: "Processes long documents in tight, zero-waste batches with shared prompt memory." },
+        ane: { state: "active", status: "16 CORES AWAKE", desc: "Runs shorter documents, OCR triage, and answer scoring at the same time." },
+        cpu: { state: "active", status: "0.09 ms SEARCH", desc: "Searches 100,000 documents without using a single byte of GPU memory." },
+        mem: { state: "governed", status: "ZERO SWAP", desc: "Holds 2× larger batches smoothly in RAM so your Mac stays quiet and responsive." }
+      },
+      stats: [
+        { k: "1,000,000 docs indexed", v: "22 minutes", note: "9.5× faster · identical quality", cls: "is-pass" },
+        { k: "Scanned PDFs & tables", v: "4.1× faster", note: "Higher accuracy · 4 GB less RAM", cls: "is-pass" },
+        { k: "Large batch jobs", v: "2× capacity", note: "Zero disk swap · no crashes", cls: "is-pass" },
+        { k: "Your cloud API bill", v: "$0.00", note: "Unplug the Wi-Fi and keep going", cls: "is-pass" }
+      ],
+      foot: "Every number verified locally on a 24 GB Base M5 and 48 GB M4 Pro (reproducible via make bench-showcase)."
+    }
+  };
+  const dieBtns = document.querySelectorAll("[data-die-mode]");
+  function renderDie(k) {
+    const d = CHIP_MODES[k];
+    dieBtns.forEach(function (b) { b.setAttribute("aria-pressed", b.getAttribute("data-die-mode") === k ? "true" : "false"); });
+    document.getElementById("die-sub").textContent = d.sub;
+    document.getElementById("die-quote").textContent = d.quote;
+    document.getElementById("die-foot").textContent = d.foot;
+    Object.keys(d.tiles).forEach(function (tKey) {
+      const t = d.tiles[tKey], el = document.getElementById("tile-" + tKey);
+      el.setAttribute("data-state", t.state);
+      el.querySelector(".die-tile-status").textContent = t.status;
+      el.querySelector(".die-tile-desc").textContent = t.desc;
+    });
+    document.getElementById("die-stats").innerHTML = d.stats.map(function (s) {
+      return '<div><div class="die-stat-k">' + s.k + '</div><div class="die-stat-v mono ' + s.cls + '">' + s.v + '</div><div class="die-stat-note">' + s.note + '</div></div>';
+    }).join("");
+  }
+  dieBtns.forEach(function (b) { b.addEventListener("click", function () { renderDie(b.getAttribute("data-die-mode")); }); });
+  renderDie("full");
+  }
+
+  if (document.getElementById("slider-embed")) {
+  const MACS = {
+    m5: { embedFs: 763.1, embedStock: 80.3, ocrFs: 0.22, ocrStock: 0.072, jsonFs: 10.5, jsonStock: 2.03 },
+    m4pro: { embedFs: 563.2, embedStock: 91.0, ocrFs: 0.18, ocrStock: 0.044, jsonFs: 10.5, jsonStock: 2.03 }
+  };
+  const PRESETS = {
+    docs: { embed: 1000000, ocr: 200, json: 5000 },
+    legal: { embed: 500000, ocr: 1500, json: 25000 },
+    archive: { embed: 250000, ocr: 4000, json: 2500 }
+  };
+  let curMac = "m5";
+  const slEmbed = document.getElementById("slider-embed"), slOcr = document.getElementById("slider-ocr"), slJson = document.getElementById("slider-json");
+  const macBtns = document.querySelectorAll("[data-calc-mac]"), presetBtns = document.querySelectorAll("[data-preset]");
+  function fmtTime(sec) { if (sec <= 0) return "0 s"; if (sec < 60) return Math.round(sec) + " s"; const m = sec / 60; return m < 60 ? m.toFixed(1) + " min" : (m / 60).toFixed(1) + " hr"; }
+  function updateCalc() {
+    const m = MACS[curMac], ne = Number(slEmbed.value), no = Number(slOcr.value), nj = Number(slJson.value);
+    const te = ne / m.embedFs, to = no / m.ocrFs, tj = nj / m.jsonFs;
+    const totStock = ne / m.embedStock + no / m.ocrStock + nj / m.jsonStock;
+    document.getElementById("val-embed").textContent = ne.toLocaleString() + " passages";
+    document.getElementById("val-ocr").textContent = no.toLocaleString() + " hard PDF pages";
+    document.getElementById("val-json").textContent = nj.toLocaleString() + " JSON rows";
+    document.getElementById("sub-embed").textContent = fmtTime(te) + " on Full Silicon (vs " + fmtTime(ne / m.embedStock) + " on stock Mac tools)";
+    document.getElementById("sub-ocr").textContent = fmtTime(to) + " for hard scanned tables (clean digital PDFs finish in seconds at 139–220 pp/s)";
+    document.getElementById("sub-json").textContent = fmtTime(tj) + " with guaranteed-valid JSON schema (vs " + fmtTime(nj / m.jsonStock) + " stock)";
+    document.getElementById("calc-fs-total").textContent = fmtTime(te + to + tj);
+    document.getElementById("calc-stock-compare").textContent = "vs " + fmtTime(totStock) + " on stock local tools";
+    document.getElementById("calc-row-embed").textContent = fmtTime(te);
+    document.getElementById("calc-row-ocr").textContent = fmtTime(to);
+    document.getElementById("calc-row-json").textContent = fmtTime(tj);
+  }
+  macBtns.forEach(function (b) { b.addEventListener("click", function () { curMac = b.getAttribute("data-calc-mac"); macBtns.forEach(function (x) { x.setAttribute("aria-pressed", x === b ? "true" : "false"); }); updateCalc(); }); });
+  presetBtns.forEach(function (b) { b.addEventListener("click", function () { const p = PRESETS[b.getAttribute("data-preset")]; slEmbed.value = p.embed; slOcr.value = p.ocr; slJson.value = p.json; presetBtns.forEach(function (x) { x.classList.toggle("is-active", x === b); }); updateCalc(); }); });
+  [slEmbed, slOcr, slJson].forEach(function (s) { s.addEventListener("input", function () { presetBtns.forEach(function (x) { x.classList.remove("is-active"); }); updateCalc(); }); });
+  updateCalc();
+  }
+
+  const RECEIPTS = {
+    m5: {
+      note: "Tested on a 24 GB Base M5 Mac against stock MLX, Apple's standard toolkit: the same models and the same accuracy checks.",
+      rows: [
+        { name: "Index a library of short passages", detail: "BGE-small · same search quality as stock, 82.8 out of 100 · 2.06 GB memory", fsPct: 100, fsText: "763 docs/sec", stockPct: 11, stockText: "80 docs/sec", mult: "9.5× faster", sub: "1M docs in 22 min · 0.78 GB less memory" },
+        { name: "Index long documents and page images", detail: "EmbeddingGemma-2 · search quality 94.3 out of 100 · 3.38 GB memory", fsPct: 100, fsText: "178 docs/sec", stockPct: 26, stockText: "46 docs/sec", mult: "3.9× faster", sub: "Still 3.1× faster than stock at its best setting" },
+        { name: "Read messy scanned PDFs and complex tables", detail: "63 hard PDFs, including US government filings · 7.94 GB memory · 0 bytes uploaded", fsPct: 100, fsText: "0.22 pages/sec", stockPct: 33, stockText: "0.07 pages/sec", mult: "3.1× faster", sub: "7.5 points more accurate · 4.1 GB less memory" },
+        { name: "Search 100,000 documents without using the GPU", detail: "Keyword and meaning search on the CPU alone · no GPU memory used · finds 99.4–100% of the right top-10 results", fsPct: 100, fsText: "8,502 searches/sec", stockPct: 4, stockText: "189 searches/sec", mult: "45× faster", sub: "0.12 ms per search · GPU stays free" },
+        { name: "Run a 35B model on a 24 GB Mac", detail: "Qwen4 35B · peaks at 18.9 GB with no swapping to disk", fsPct: 79, fsText: "18.9 GB · fits", stockPct: 100, stockText: "Runs out of memory", stockIsCliff: true, mult: "No swapping", sub: "Runs cleanly on a base 24 GB Mac" }
+      ]
+    },
+    m4pro: {
+      note: "Tested on a 48 GB M4 Pro Mac against stock MLX, Apple's standard toolkit: the same models and the same accuracy checks.",
+      rows: [
+        { name: "Index a library of short passages", detail: "BGE-small · same search quality as stock, 82.8 out of 100 · 2.40 GB memory", fsPct: 100, fsText: "563 docs/sec", stockPct: 16, stockText: "91 docs/sec", mult: "6.2× faster", sub: "1.34 GB less memory than stock" },
+        { name: "Read messy scanned PDFs and complex tables", detail: "63 hard PDFs, including US government filings · 8.31 GB memory · same model weights as stock", fsPct: 100, fsText: "0.18 pages/sec", stockPct: 24, stockText: "0.04 pages/sec", mult: "4.1× faster", sub: "4.9 points more accurate · 4.2 GB less memory" },
+        { name: "Run big batches of long documents without freezing", detail: "Gemma 4 and PPLX on documents up to about 24,000 words · Qwen 3.5 up to about 12,000", fsPct: 100, fsText: "128 at once", stockPct: 50, stockText: "64, then swaps", stockIsCliff: true, mult: "2× capacity", sub: "No swapping where stock hits a wall" },
+        { name: "Finish a hard test suite with a 35B model", detail: "Qwen4 35B across 5 hard reasoning, data and tool-use tests · 22–26 GB", fsPct: 58, fsText: "17 min · 5 of 5", stockPct: 100, stockText: "Timed out at 30 min", stockIsCliff: true, mult: "5 of 5 passed", sub: "Stock timed out before finishing" },
+        { name: "Search 100,000 documents without using the GPU", detail: "Keyword and meaning search on the CPU alone · no GPU memory used · finds 100% of the right top-10 results · 305 MB index", fsPct: 100, fsText: "10,928 searches/sec", stockPct: 7, stockText: "777 searches/sec", mult: "0.09 ms each", sub: "Plus 18,909 keyword-only searches a second" }
+      ]
+    }
+  };
+  const benchBtns = document.querySelectorAll("[data-bench-chip]");
+  function renderReceipts(k) {
+    const d = RECEIPTS[k];
+    benchBtns.forEach(function (b) { b.setAttribute("aria-pressed", b.getAttribute("data-bench-chip") === k ? "true" : "false"); });
+    document.getElementById("bench-note").textContent = d.note;
+    document.getElementById("bench-list").innerHTML = d.rows.map(function (r) {
+      return '<div class="bench-row"><div><div class="bench-name">' + r.name + '</div><div class="bench-detail">' + r.detail + '</div></div><div class="bench-bars"><div class="bar-line"><span class="bar-tag">Full Silicon</span><div class="bar-track"><div class="bar-fill is-fs" style="width:' + r.fsPct + '%"></div></div><span class="bar-num mono">' + r.fsText + '</span></div><div class="bar-line"><span class="bar-tag">Stock tools</span><div class="bar-track"><div class="bar-fill ' + (r.stockIsCliff ? "is-cliff" : "is-stock") + '" style="width:' + r.stockPct + '%"></div></div><span class="bar-num mono ' + (r.stockIsCliff ? "is-cliff" : "") + '">' + r.stockText + '</span></div></div><div class="bench-delta"><div class="bench-mult mono">' + r.mult + '</div><div class="bench-sub">' + r.sub + '</div></div></div>';
+    }).join("");
+  }
+  benchBtns.forEach(function (b) { b.addEventListener("click", function () { renderReceipts(b.getAttribute("data-bench-chip")); }); });
+  renderReceipts("m5");
+
+  const SNIPPETS = {
+    embed: {
+      raw: 'git clone https://github.com/mikewolfd/full-silicon\ncd full-silicon\nuv sync --python 3.13 --package fast-bge-small --inexact\nmake -C packages/fast-bge-small native\n.venv/bin/bge-small setup-weights\n\n# Runs your GPU + 16-core Neural Engine together (~150 MB weights)\n.venv/bin/python -c \'\nfrom fast_bge_small import FastBgeSmall\nengine = FastBgeSmall(default_mode="hetero")\nvectors = engine.encode_texts(["Ocean currents carry heat.", "A piano has 88 keys."])\nprint(vectors.shape)\n\'',
+      html: '<span class="code-cmd">git clone</span> https://github.com/mikewolfd/full-silicon\n<span class="code-cmd">cd</span> full-silicon\n<span class="code-cmd">uv sync</span> --python 3.13 --package fast-bge-small --inexact\n<span class="code-cmd">make</span> -C packages/fast-bge-small native\n.venv/bin/bge-small setup-weights\n\n<span class="code-comment"># Runs your GPU + 16-core Neural Engine together (~150 MB weights)</span>\n.venv/bin/python -c \'\nfrom fast_bge_small import FastBgeSmall\nengine = FastBgeSmall(default_mode="hetero")\nvectors = engine.encode_texts(["Ocean currents carry heat.", "A piano has 88 keys."])\nprint(vectors.shape)\n\''
+    },
+    ocr: {
+      raw: 'git clone https://github.com/mikewolfd/full-silicon\ncd full-silicon\nuv sync --python 3.13 --package fast-ocr --inexact\n\n# Turn a PDF or Parquet batch into clean Markdown + tables completely offline\n.venv/bin/fast-ocr run packet.pdf --backend auto --format markdown --out out_dir/\n.venv/bin/fast-ocr parquet inputs.parquet out_ocr/ --backend auto --shard-rows 64 --json',
+      html: '<span class="code-cmd">git clone</span> https://github.com/mikewolfd/full-silicon\n<span class="code-cmd">cd</span> full-silicon\n<span class="code-cmd">uv sync</span> --python 3.13 --package fast-ocr --inexact\n\n<span class="code-comment"># Turn a PDF or Parquet batch into clean Markdown + tables completely offline</span>\n.venv/bin/fast-ocr run packet.pdf --backend auto --format markdown --out out_dir/\n.venv/bin/fast-ocr parquet inputs.parquet out_ocr/ --backend auto --shard-rows 64 --json'
+    },
+    json: {
+      raw: 'git clone https://github.com/mikewolfd/full-silicon\ncd full-silicon\nuv sync --extra dev --extra extract\n\n# Extract guaranteed-valid JSON from a Parquet table with a 35B MoE model\n.venv/bin/fast-qwen4 extract-parquet \\\n  --input docs.parquet \\\n  --output extracted_shards/ \\\n  --json-schema schema.json \\\n  --batch-size 8 --resume',
+      html: '<span class="code-cmd">git clone</span> https://github.com/mikewolfd/full-silicon\n<span class="code-cmd">cd</span> full-silicon\n<span class="code-cmd">uv sync</span> --extra dev --extra extract\n\n<span class="code-comment"># Extract guaranteed-valid JSON from a Parquet table with a 35B MoE model</span>\n.venv/bin/fast-qwen4 extract-parquet \\\n  --input docs.parquet \\\n  --output extracted_shards/ \\\n  --json-schema schema.json \\\n  --batch-size 8 --resume'
+    },
+    cluster: {
+      raw: '# Zero third-party deps — pure Python 3.12 stdlib\npip install -e packages/fast-worker\n\n# On Mac #1 (coordinator)\nfast-worker up --bind 0.0.0.0 --port 7842 --token-file "$HOME/.config/fast-worker/token"\n\n# On Mac #2 (joins over LAN or Tailscale — no inbound SSH needed)\nfast-worker agent --coordinator http://<mac1-ip>:7842 --token-file "$HOME/.config/fast-worker/token"',
+      html: '<span class="code-comment"># Zero third-party deps — pure Python 3.12 stdlib</span>\n<span class="code-cmd">pip install</span> -e packages/fast-worker\n\n<span class="code-comment"># On Mac #1 (coordinator)</span>\nfast-worker up --bind 0.0.0.0 --port 7842 --token-file "$HOME/.config/fast-worker/token"\n\n<span class="code-comment"># On Mac #2 (joins over LAN or Tailscale — no inbound SSH needed)</span>\nfast-worker agent --coordinator http://&lt;mac1-ip&gt;:7842 --token-file "$HOME/.config/fast-worker/token"'
+    }
+  };
+  let curTab = "embed";
+  const tabBtns = document.querySelectorAll("[data-tab]"), codeEl = document.getElementById("terminal-code"), copyBtn = document.getElementById("copy-snippet");
+  function renderTab(k) { curTab = k; tabBtns.forEach(function (b) { b.setAttribute("aria-selected", b.getAttribute("data-tab") === k ? "true" : "false"); }); codeEl.innerHTML = SNIPPETS[k].html; }
+  tabBtns.forEach(function (b) { b.addEventListener("click", function () { renderTab(b.getAttribute("data-tab")); }); });
+  copyBtn.addEventListener("click", function () {
+    const txt = SNIPPETS[curTab].raw, done = function () { copyBtn.textContent = "Copied"; setTimeout(function () { copyBtn.textContent = "Copy"; }, 1600); };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done).catch(done); else done();
+  });
+  renderTab("embed");
+
+  document.querySelectorAll("[data-tabs]").forEach(function (bar) {
+    var btns = bar.querySelectorAll("[data-tab-target]");
+    btns.forEach(function (b) { b.addEventListener("click", function () {
+      btns.forEach(function (x) { var on = x === b; x.setAttribute("aria-selected", on ? "true" : "false"); var p = document.getElementById(x.getAttribute("data-tab-target")); if (p) p.hidden = !on; });
+    }); });
+  });
+})();
+  </script>
 </body>
 </html>
+
