@@ -15,7 +15,7 @@
     "stock_pkg": "public-embeddinggemma-2"
   },
   "payload": {
-    "docs_per_sec": 30.07,
+    "docs_per_sec": 31.89,
     "guard_tripped": false,
     "max_length": 2048,
     "memory_4bucket_gb": {
@@ -23,7 +23,7 @@
         "inaccessible_pids": [
           {
             "name": "aned",
-            "pid": 13444
+            "pid": 559
           }
         ],
         "permission_limited": true,
@@ -33,50 +33,50 @@
         "total_rss_bytes": 0,
         "total_rss_delta_bytes": 0
       },
-      "combined_with_all_mapped_bytes": 2238728712,
-      "combined_with_all_mapped_gb": 2.2387,
-      "combined_with_model_mapped_bytes": 2161396232,
-      "combined_with_model_mapped_gb": 2.1614,
+      "combined_with_all_mapped_bytes": 2229275192,
+      "combined_with_all_mapped_gb": 2.2293,
+      "combined_with_model_mapped_bytes": 2136984120,
+      "combined_with_model_mapped_gb": 2.137,
       "mapped_files": {
         "available": true,
         "eviction": null,
-        "file_count": 107,
+        "file_count": 109,
         "model_bytes": 0,
         "model_directories": [],
-        "shared_bytes": 77332480,
-        "total_bytes": 77332480
+        "shared_bytes": 92291072,
+        "total_bytes": 92291072
       },
-      "peak_combined_with_model_mapped_bytes": 3328100848,
-      "peak_combined_with_model_mapped_gb": 3.3281,
-      "peak_footprint_gb": 3.3281,
+      "peak_combined_with_model_mapped_bytes": 3316402720,
+      "peak_combined_with_model_mapped_gb": 3.3164,
+      "peak_footprint_gb": 3.3164,
       "phys_footprint": {
-        "lifetime_max_phys_footprint_bytes": 3328100848,
-        "peak_footprint_gb": 3.328100848,
-        "phys_footprint_bytes": 2161396232,
-        "phys_footprint_gb": 2.161396232,
-        "rss_bytes": 2306293760
+        "lifetime_max_phys_footprint_bytes": 3316402720,
+        "peak_footprint_gb": 3.31640272,
+        "phys_footprint_bytes": 2136984120,
+        "phys_footprint_gb": 2.13698412,
+        "rss_bytes": 2335178752
       },
       "task_vm_info": {
         "available": true,
         "compressed_bytes": 0,
-        "external_bytes": 61898752,
-        "internal_bytes": 1749336064,
+        "external_bytes": 62160896,
+        "internal_bytes": 1769144320,
         "ledger_tag_neural_footprint_bytes": 0,
         "ledger_tag_neural_nofootprint_bytes": 0,
         "ledger_tag_neural_nofootprint_total_bytes": 0,
-        "phys_footprint_bytes": 2161396232
+        "phys_footprint_bytes": 2136984120
       }
     },
     "n_docs": 1500,
     "n_gold_docs_seeded": 55,
     "ndcg_at_10": 0.9356,
-    "peak_gb": 3.328,
+    "peak_gb": 3.316,
     "status": "ok",
     "swap_delta_mib": 0.0,
-    "tok_per_sec": 9304.7,
-    "wall_sec": 49.8763
+    "tok_per_sec": 9867.16,
+    "wall_sec": 47.0332
   },
   "schema_version": 1,
   "stock_pkg": "public-embeddinggemma-2",
-  "stored_at_epoch": 1796867572
+  "stored_at_epoch": 1797026503
 }
