@@ -560,12 +560,17 @@ TMPDIR=/private/tmp make bench-showcase \
 TMPDIR=/private/tmp make bench-showcase \
   SHOWCASE_ARGS="--stock-mlx-only --refresh-stock-baseline --public-python /path/to/stock-mlx-venv/bin/python --pplx-mlx-path /path/to/pplx-context-mlx"
 
-# Recapture both M4 Pro W1 encoders and all four stock comparisons on the full corpus.
-.venv/bin/fast-worker run --profile bench --require 'chip=M4 Pro' -e TMPDIR=/private/tmp -- \
+# Run on the M4 Pro from a checkout with the isolated stock environment installed.
+w1_job=$(.venv/bin/fast-worker submit --profile bench --require 'chip=M4 Pro' \
+  --est-sec 350 --timeout-sec 2400 -e TMPDIR=/private/tmp -- \
   .venv/bin/python scripts/benchmark_hardest.py --showcase --workloads bulk_indexing \
   --packages fast-bge-small,fast-embeddinggemma-2 --refresh-stock-baseline \
   --public-python "$HOME/.cache/fast-silicon/stock-mlx-venv/bin/python" \
-  --json-out artifacts/w1_bge_emb2.json
+  --json-out artifacts/w1_bge_emb2.json)
+.venv/bin/fast-worker wait "$w1_job"
+.venv/bin/fast-worker receipt "$w1_job" --json
+# Before publishing, check valid_row61 in the worker receipt and gate_summary.passed
+# in artifacts/w1_bge_emb2.json. Both must be true.
 
 # Standing 100K x 1024D CPU Hybrid Search benchmark (0.0 GB GPU RAM, zero MLX import; also Linux x86_64/ARM64)
 TMPDIR=/private/tmp .venv/bin/python scripts/bench_cpu_hybrid_100k.py \
