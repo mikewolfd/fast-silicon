@@ -1,0 +1,301 @@
+{
+  "suite": "Paper6Zador",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "theorem_count": 17,
+  "theorems": [
+    "qBinom2_mul_denom",
+    "bw_m3_to_m7_pair_spectrum_and_7design",
+    "bw64_bw128_7design_unique_and_norm40_obstruction",
+    "bw64_r32_r48_table_moments_and_bh_invariant_collapse",
+    "modular_qseries_bw64_n64_ne64",
+    "iv_engine_core_sound",
+    "sphereCapI_bernstein_and_p2_calculus",
+    "dawson_sankoff_chung_erdos_boros_prekopa",
+    "bw64_zero_mc_lb_062240544",
+    "bw128_zero_mc_lb_and_vol_scaling_lemma",
+    "sub_poisson_64d_all_shell_e1_bounds",
+    "n64_2modular_zero_mc_beats_gliu64",
+    "ne64_3modular_zero_mc_beats_gb64",
+    "bw_tower_det_and_bw64_cols_in_lambda6",
+    "pz4_hensel_and_minkowski_collapse_32_to_8",
+    "ebch_k6_codes_ratio_31_15_and_cstar_density",
+    "ne64_gram_3elementary_level3_spd_det_and_tl32"
+  ],
+  "status": "ALL_4_LAYERS_PASS",
+  "builds": {
+    "Paper6ZadorDefs": {
+      "rc": 0,
+      "wall_s": 1.44,
+      "max_rss_gib": 0.713,
+      "peak_fp_mib": 170.65,
+      "proc_swaps": 0,
+      "swap_before_mib": 290.69,
+      "swap_after_mib": 290.69,
+      "swap_delta_mib": 0.0
+    },
+    "Paper6ZadorInterval": {
+      "rc": 0,
+      "wall_s": 1.42,
+      "max_rss_gib": 0.713,
+      "peak_fp_mib": 170.98,
+      "proc_swaps": 0,
+      "swap_before_mib": 290.69,
+      "swap_after_mib": 290.69,
+      "swap_delta_mib": 0.0
+    },
+    "Paper6ZadorSpec": {
+      "rc": 0,
+      "wall_s": 1.43,
+      "max_rss_gib": 0.712,
+      "peak_fp_mib": 169.72,
+      "proc_swaps": 0,
+      "swap_before_mib": 290.69,
+      "swap_after_mib": 290.69,
+      "swap_delta_mib": 0.0
+    },
+    "Paper6ZadorProofs": {
+      "rc": 0,
+      "wall_s": 1.43,
+      "max_rss_gib": 0.711,
+      "peak_fp_mib": 168.36,
+      "proc_swaps": 0,
+      "swap_before_mib": 290.69,
+      "swap_after_mib": 290.69,
+      "swap_delta_mib": 0.0
+    }
+  },
+  "layer1_static": {
+    "Defs": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "Interval": "AUDIT PASSED (0 errors, 0 warning(s))"
+  },
+  "layer1_official_audit": {
+    "rc": 0,
+    "wall_s": 0.12,
+    "max_rss_gib": 0.026,
+    "peak_fp_mib": 18.89,
+    "proc_swaps": 0,
+    "swap_before_mib": 290.69,
+    "swap_after_mib": 290.69,
+    "swap_delta_mib": 0.0,
+    "out": "AUDIT PASSED (0 errors, 0 warning(s))"
+  },
+  "layer1_raw_kernel_expr_match": "17/17 BIT-FOR-BIT IDENTICAL",
+  "layer1_axioms": {
+    "checked": 17,
+    "all_standard": true,
+    "axioms": {
+      "qBinom2_mul_denom": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "bw_m3_to_m7_pair_spectrum_and_7design": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "bw64_bw128_7design_unique_and_norm40_obstruction": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "bw64_r32_r48_table_moments_and_bh_invariant_collapse": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "modular_qseries_bw64_n64_ne64": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "iv_engine_core_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "sphereCapI_bernstein_and_p2_calculus": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "dawson_sankoff_chung_erdos_boros_prekopa": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "bw64_zero_mc_lb_062240544": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "bw128_zero_mc_lb_and_vol_scaling_lemma": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "sub_poisson_64d_all_shell_e1_bounds": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "n64_2modular_zero_mc_beats_gliu64": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "ne64_3modular_zero_mc_beats_gb64": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "bw_tower_det_and_bw64_cols_in_lambda6": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "pz4_hensel_and_minkowski_collapse_32_to_8": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "ebch_k6_codes_ratio_31_15_and_cstar_density": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "ne64_gram_3elementary_level3_spd_det_and_tl32": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ]
+    }
+  },
+  "layer1_official_vacuity_headline": {
+    "theorem": "bw64_zero_mc_lb_062240544",
+    "rejected_opaque_conclusion": true,
+    "rc": 1,
+    "wall_s": 368.2,
+    "max_rss_gib": 11.683,
+    "peak_fp_mib": 125.17,
+    "proc_swaps": 0,
+    "swap_before_mib": 290.69,
+    "swap_after_mib": 290.69,
+    "swap_delta_mib": 0.0
+  },
+  "layer1_exhaustive_vacuity": {
+    "checked": 17,
+    "rejected_opaque_conclusion": 17,
+    "outside_errors": 0,
+    "rc": 1,
+    "wall_s": 369.56,
+    "max_rss_gib": 11.717,
+    "peak_fp_mib": 121.81,
+    "proc_swaps": 0,
+    "swap_before_mib": 290.69,
+    "swap_after_mib": 290.69,
+    "swap_delta_mib": 0.0
+  },
+  "layer2_leanchecker": {
+    "rc": 0,
+    "wall_s": 349.66,
+    "max_rss_gib": 10.643,
+    "peak_fp_mib": 122.03,
+    "proc_swaps": 0,
+    "swap_before_mib": 290.69,
+    "swap_after_mib": 290.69,
+    "swap_delta_mib": 0.0
+  },
+  "layer3_leanchecker_paranoid": {
+    "Paper6ZadorDefs": {
+      "rc": 0,
+      "wall_s": 7.48,
+      "max_rss_gib": 2.139,
+      "peak_fp_mib": 121.75,
+      "proc_swaps": 0,
+      "swap_before_mib": 290.69,
+      "swap_after_mib": 290.69,
+      "swap_delta_mib": 0.0
+    },
+    "Paper6ZadorInterval": {
+      "rc": 0,
+      "wall_s": 8.15,
+      "max_rss_gib": 2.197,
+      "peak_fp_mib": 121.81,
+      "proc_swaps": 0,
+      "swap_before_mib": 290.69,
+      "swap_after_mib": 290.69,
+      "swap_delta_mib": 0.0
+    },
+    "Paper6ZadorProofs": {
+      "rc": 0,
+      "wall_s": 449.1,
+      "max_rss_gib": 12.383,
+      "peak_fp_mib": 121.92,
+      "proc_swaps": 0,
+      "swap_before_mib": 290.69,
+      "swap_after_mib": 290.69,
+      "swap_delta_mib": 0.0
+    }
+  },
+  "layer4_nanoda_rust": {
+    "leanexport": {
+      "rc": 0,
+      "wall_s": 12.02,
+      "max_rss_gib": 3.088,
+      "peak_fp_mib": 122.03,
+      "proc_swaps": 0,
+      "swap_before_mib": 290.69,
+      "swap_after_mib": 290.69,
+      "swap_delta_mib": 0.0
+    },
+    "ndjson_lines": 6181775,
+    "ndjson_size_mib": 315.78,
+    "nanoda_bin": {
+      "rc": 0,
+      "wall_s": 292.0,
+      "max_rss_gib": 12.389,
+      "peak_fp_mib": 121.95,
+      "proc_swaps": 0,
+      "swap_before_mib": 290.69,
+      "swap_after_mib": 290.69,
+      "swap_delta_mib": 0.0
+    },
+    "nanoda_stdout": ""
+  },
+  "cold_builds": {
+    "Paper6ZadorDefs": {
+      "rc": 0,
+      "wall_s": 3.2
+    },
+    "Paper6ZadorInterval": {
+      "rc": 0,
+      "wall_s": 48.0
+    },
+    "Paper6ZadorSpec": {
+      "rc": 0,
+      "wall_s": 1.8
+    },
+    "Paper6ZadorProofs": {
+      "rc": 0,
+      "lean_s": 372.0,
+      "wall_s": 374.05,
+      "max_rss_gib": 11.765,
+      "proc_swaps": 0,
+      "swap_delta_mib": 0.0
+    }
+  },
+  "blind_referee": {
+    "verdict": "ACCEPT",
+    "p0_count": 0,
+    "p1_count": 0,
+    "p2_count": 7,
+    "audited_files": [
+      "stripped/Paper6ZadorDefs.stripped.lean",
+      "stripped/Paper6ZadorInterval.stripped.lean",
+      "stripped/Paper6ZadorSpec.stripped.lean",
+      "stripped/Paper6ZadorProofs.stripped.lean"
+    ],
+    "notes": "Fresh-context adversarial mathematical audit on comment-stripped sources vs Paper #6 SCOPE.md and Python verifiers; 17/17 exact signature parity, 0 forbidden constructs, 0 unanchored literals, G(B_64)/G(B_128)/G_Liu(64)/G_Liu(128) formally anchored, PrekopaLogConcave cleanly isolated from unconditional BW_128 bound."
+  }
+}
