@@ -30,7 +30,7 @@ For multi-job or multi-machine scheduling across GPU, CPU, and ANE workloads (wi
 
 ```bash
 # Single-machine zero-config (auto-starts a local loopback daemon on first run/submit)
-fast-worker run --profile bench --est-sec 120 --label "medium-2m" -- make bench-medium-2m
+fast-worker run --profile bench --cpu-cores 4 --est-sec 120 --label "medium-2m" -- make bench-medium-2m
 fast-worker run --profile gpu   --est-sec 300 -- .venv/bin/python scripts/bench_suite.py
 fast-worker run --profile cpu   --cpu-cores 2 -- .venv/bin/python -m pytest -q packages/fast-worker/tests
 fast-worker status --why        # Strictly read-only (never auto-starts a daemon)
@@ -41,6 +41,8 @@ fast-worker up --bind <lan-or-tailscale-ip>:7842 --token-file "$HOME/.config/fas
 fast-worker agent --coordinator http://<coord-ip>:7842 --token-file "$HOME/.config/fast-worker/token"
 fast-worker run --url http://<coord-ip>:7842 --token-file "$HOME/.config/fast-worker/token" --sync bundle -- <cmd>
 ```
+
+The bench profile checks measured CPU headroom for the requested cores. Add `--quiesce strict` when collecting a quiet-host Row-61 receipt. The benchmark guide includes the W1 command and stock environment. [Benchmark guide](docs/BENCHMARKS.md#8-reproducible-cli-invocations)
 
 `fast-gpu-queue` CLI callers delegate to `fast-worker` by default (`FAST_WORKER_DELEGATE=0` opts out to standalone `fast_shared.gpu_queue`, and falls back automatically if `fast-worker` is unavailable).
 

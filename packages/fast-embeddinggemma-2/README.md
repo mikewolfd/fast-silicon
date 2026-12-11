@@ -38,6 +38,8 @@ page_hits, page_scores = img_index.search(eng.encode_texts("revenue table", is_q
 
 ## Benchmark highlights
 
+On the 48 GB M4 Pro, the GPU and Neural Engine together encoded the 1,500-document W1 corpus at **141.59 docs/s** with a 2,048-token limit. Unpatched stock MLX reached **31.89 docs/s** in input order and **38.45 docs/s** with documents sorted by length. Retrieval quality (nDCG@10) was **0.9430** for the combined GPU and Neural Engine run and **0.9356** for both stock runs. [M4 Pro W1 results](../../docs/benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json)
+
 ### 1. Retrieval quality & elapsed time (`NanoBEIR-en + LegalBench-RAG`, 500 items)
 
 Mean score averages 150 NanoBEIR queries and 175 LegalBench-RAG queries across short and long splits; score/s divides total score by elapsed seconds after warmup.

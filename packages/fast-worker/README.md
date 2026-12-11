@@ -22,7 +22,7 @@ pip install -e packages/fast-worker
 uv sync --extra dev
 
 # Strict Row-61 benchmark (drains/pauses CPU jobs, verifies 0 external contenders & AGX < 5%)
-fast-worker run --profile bench --est-sec 120 --label "medium-2m" -- make bench-medium-2m
+fast-worker run --profile bench --quiesce strict --est-sec 120 --label "medium-2m" -- make bench-medium-2m
 
 # Standard GPU job (coexec_cpu_during_gpu_decode=0 by default; non-blocking legacy flock interop)
 fast-worker run --profile gpu --est-sec 300 -- .venv/bin/python scripts/bench_suite.py

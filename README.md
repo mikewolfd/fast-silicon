@@ -79,6 +79,8 @@ Individual workspace packages retain their stable `fast-*` Python package and im
 
 All Showcase and Tri-Modal Dev-Loop receipts run locally against matched, **unpatched stock MLX** (`mlx-lm 0.32.2`, `mlx-vlm 0.8.0`, `mlx-embeddings 0.1.0`, `omlx_patched=False`) with deterministic objective verification, 4-bucket unified-memory accounting, and zero-MLX CPU search isolation. Reproduce any workload with `make bench-showcase` or run the `< 60 s` inner-loop check with `make bench-dev PKG=fast-gemma4`. Machine-readable receipts and offline stock caches live under [`docs/benchmarks/baselines/m4pro_48gb/`](docs/benchmarks/baselines/m4pro_48gb/) and [`docs/benchmarks/baselines/m5_24gb/`](docs/benchmarks/baselines/m5_24gb/); see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#19-5-workload-showcase-suite-60-s-tri-modal-inner-loop--fast-qwen4-cross-silicon-verification) for full tables, attribution ladders, and historical `d9f65a3` suites.
 
+For the BGE-small and EmbeddingGemma-2 W1 rows, documents/s includes time spent encoding queries. Tokens/s estimates the document token count from text length. [M4 Pro W1 results](docs/benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json) · [Base M5 W1 results](docs/benchmarks/baselines/m5_24gb/w1_bulk_indexing.json)
+
 | Workload (metric) | Base M5 (`24 GB`, `Apple10 NAX`) | M4 Pro (`48 GB`, `Apple9`) | Comparison vs. unpatched stock MLX (`omlx_patched=False`) |
 | --- | --- | --- | --- |
 | **W1: BGE-small real-corpus indexing (`NanoBEIR`)** | **`763.1 docs/s`** (`236.1k tok/s`, `0.8280` nDCG@10, `2.06 GB`) | **`706.1 docs/s`** (`218.5k tok/s`, `0.8280` nDCG@10, `2.48 GB`) | **`9.50x`** vanilla / **`7.93x`** length-sorted (M5); **`6.24x`** / **`5.31x`** (M4 Pro) |

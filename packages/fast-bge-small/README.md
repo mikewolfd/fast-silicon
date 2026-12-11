@@ -1,6 +1,6 @@
 # fast-bge-small
 
-Turn short English queries and passages into 384-dimensional vectors with `BAAI/bge-small-en-v1.5`. Runs short queries on the 16-core Apple Neural Engine (`0.49 ms` on M4 Pro, `0.79 ms` on M5) and splits bulk encoding across GPU and ANE (`200,646 tok/s`, `11.3x` stock MLX).
+Turn short English queries and passages into 384-dimensional vectors with `BAAI/bge-small-en-v1.5`. Runs short queries on the 16-core Apple Neural Engine (`0.49 ms` on M4 Pro, `0.79 ms` on M5) and splits bulk encoding across GPU and ANE. On the 1,500-document W1 indexing benchmark it reached 706.08 docs/s on M4 Pro and 763.07 docs/s on base M5. [M4 Pro results](../../docs/benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json) · [M5 results](../../docs/benchmarks/baselines/m5_24gb/w1_bulk_indexing.json)
 
 Zero telemetry, no account, and runs 100% offline after initial ~0.15-0.35 GB prebuilt weight download. Inference uses neither `torch` nor `transformers`. Prebuilt Core ML ANE artifact: [`mikewolfd/bge-small-en-v1.5-coreml-ane`](https://huggingface.co/mikewolfd/bge-small-en-v1.5-coreml-ane) · [Full cross-silicon benchmarks](../../docs/BENCHMARKS.md).
 
@@ -80,6 +80,8 @@ Parallel 9-shape Core ML compile (`--jobs 4`) completes in `2.24 s` on M5 (vs. `
 | Synthetic (993,944) | `gpu` | 7.19 s | 138,335 tok/s | 4,000 (993,944) | 0 (0) |
 | Synthetic (993,944) | `ane` | 16.77 s | 59,261 tok/s | 0 (0) | 4,000 (993,944) |
 | Document OCR (981,829) | **`hetero`** | **4.57 s** | **215,022 tok/s** | 1,856 (632,487) | 2,144 (349,342) |
+
+The M4 Pro encoded the 4,000 OCR documents in 4.57 seconds, about **875 docs/s**. This package benchmark times pretokenized document encoding. W1 starts from raw text and also times query encoding. The 11.26× M5 speedup in the retrieval table above compares elapsed time for that 325-query workload.
 
 On the 64-doc verification fixture (`bge-small verify`), minimum cosine similarity vs. FP16 reference is `0.999998` (`gpu`), `0.999984` (`hetero`), and `0.999986` (24-tok `ane`).
 
