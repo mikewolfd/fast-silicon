@@ -1,0 +1,532 @@
+{
+  "ticket": "fs-qq05",
+  "track": "Track 2 (BW16-Half2-Nat-Accelerator)",
+  "status": "VERIFIED_CANARY_AND_BRIDGE_AXIOM7_GATE",
+  "lean_version": "4.36.0",
+  "pure_init_zero_mathlib": true,
+  "workspace_dir": "scratch/thm_5_bw16_half2_nat",
+  "zero_edits_outside_scratch": true,
+  "production_modules": [
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2CertKernelNat.lean",
+      "lines": 1466
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatBridge.lean",
+      "lines": 1163
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatBridgeKron.lean",
+      "lines": 908
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatBridgeBody.lean",
+      "lines": 2423
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatBridgeBase.lean",
+      "lines": 3604
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatBridgeFinal.lean",
+      "lines": 975
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatSliceDefs.lean",
+      "lines": 240
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2NatSlices.lean",
+      "lines": 281
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2CanaryData.lean",
+      "lines": 1060
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2Canary192Nat.lean",
+      "lines": 241
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2Canary235Nat.lean",
+      "lines": 241
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2CertCanaryNat.lean",
+      "lines": 7
+    },
+    {
+      "file": "scratch/thm_5_bw16_half2_nat/BW16Half2CanaryVerified.lean",
+      "lines": 34
+    }
+  ],
+  "total_nat_kernel_and_bridge_lines": 11060,
+  "soundness_contract": {
+    "master_bridge_theorem": "BW16Half2.checkOrbitCertFWHT_of_nat",
+    "master_bridge_type": "\u2200 (cert : BW16Half2.OrbitCert), BW16Half2.checkOrbitCertNat cert = true \u2192 BW16Half2.checkOrbitCertFWHT cert = true",
+    "sliced_closure_theorem": "BW16Half2.checkOrbitCertFWHT_of_nat_sliced",
+    "canary_theorems": [
+      "BW16Half2.orbitCert192_fwht_valid : BW16Half2.checkOrbitCertFWHT BW16Half2.orbitCert192 = true",
+      "BW16Half2.orbitCert235_fwht_valid : BW16Half2.checkOrbitCertFWHT BW16Half2.orbitCert235 = true"
+    ],
+    "reference_kernel_visibility_note": "Local scratch copy of BW16Half2CertKernel.lean has 0 body/type/constant changes vs research/05-crystallization-beyond-e8/artifact/lean_bw16_half2/BW16Half2CertKernel.lean (298 internal helper `private ` qualifiers removed for cross-module bridge proofs, 0 name collisions across research artifact modules)."
+  },
+  "baseline_reference": {
+    "lean_sec_per_orbit": 117.22,
+    "nanoda_oid192_sec": 183.3,
+    "nanoda_oid235_sec": 193.3,
+    "nanoda_avg_sec_per_orbit": 188.3,
+    "projected_529_orbits_lean_hours": 17.22,
+    "projected_529_orbits_nanoda_hours": 27.67
+  },
+  "engineering_passes": {
+    "pass1_nat_body_ref_base_unsliced": {
+      "oid192_lean_s": 40.2,
+      "oid235_lean_s": 45.7,
+      "oid192_nanoda_s": 58.2,
+      "oid235_nanoda_s": 53.29,
+      "lean_speedup_range": [
+        2.56,
+        2.92
+      ],
+      "nanoda_speedup_range": [
+        3.15,
+        3.63
+      ]
+    },
+    "pass3_full_nat_unsliced": {
+      "oid192_lean_s": 51.4,
+      "oid192_breakdown_s": {
+        "base_assemble_and_canon": 29.3,
+        "outer_rows_body": 22.1
+      },
+      "oid235_lean_s": 63.3,
+      "lean_avg_s": 57.35,
+      "lean_speedup_vs_baseline": 2.04,
+      "rss_note": "Unsliced single-shot decide+kernel exceeds 4.0 GiB RSS (>5.5 GiB in Lean m_whnf_core_cache), motivating the 9-slice decomposition."
+    },
+    "pass3_full_nat_9slice_rss_bounded": {
+      "slice_topology": "4 base support steps (6+8+8+8=30 paired RM(1,4) supports) + 1 unpack/canon step + 4 outer row bands (3+4+4+6=17 rows)",
+      "lean_build_builds": {
+        "BW16Half2Canary192Nat": {
+          "rc": 0,
+          "wall_s": 128.84,
+          "max_rss_gib": 2.609,
+          "polled_rss_gib": 3.276,
+          "proc_swaps": 0,
+          "aborted": null
+        },
+        "BW16Half2Canary235Nat": {
+          "rc": 0,
+          "wall_s": 85.84,
+          "max_rss_gib": 2.638,
+          "polled_rss_gib": 3.304,
+          "proc_swaps": 0,
+          "aborted": null
+        },
+        "BW16Half2CanaryVerified": {
+          "rc": 0,
+          "wall_s": 1.91,
+          "max_rss_gib": 0.67,
+          "polled_rss_gib": 0.989,
+          "proc_swaps": 0,
+          "aborted": null
+        }
+      },
+      "lean_build_avg_s": 107.34,
+      "lean_build_speedup_vs_baseline": 1.09,
+      "leanchecker_kernel_oid192_s": 78.74,
+      "leanchecker_kernel_oid235_s": 80.74,
+      "leanchecker_kernel_avg_s": 79.74,
+      "leanchecker_speedup_vs_baseline": 1.47,
+      "nanoda_bin": {
+        "BW16Half2.checkOrbitCertFWHT_of_nat": {
+          "export_wall_s": 4.96,
+          "export_rss_gib": 0.981,
+          "nanoda_rc": 0,
+          "nanoda_wall_s": 15.29,
+          "nanoda_rss_gib": 0.659,
+          "nanoda_polled_rss_gib": 1.023,
+          "nanoda_swaps": 0,
+          "aborted": null,
+          "stdout_tail": "Checked 5252 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "BW16Half2.checkOrbitCertFWHT_of_nat_sliced": {
+          "export_wall_s": 5.21,
+          "export_rss_gib": 0.966,
+          "nanoda_rc": 0,
+          "nanoda_wall_s": 15.64,
+          "nanoda_rss_gib": 0.659,
+          "nanoda_polled_rss_gib": 1.025,
+          "nanoda_swaps": 0,
+          "aborted": null,
+          "stdout_tail": "Checked 5351 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "BW16Half2.orbitCert192_fwht_valid": {
+          "export_wall_s": 6.29,
+          "export_rss_gib": 0.992,
+          "nanoda_rc": 0,
+          "nanoda_wall_s": 103.1,
+          "nanoda_rss_gib": 2.839,
+          "nanoda_polled_rss_gib": 3.497,
+          "nanoda_swaps": 0,
+          "aborted": null,
+          "stdout_tail": "Checked 5501 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "BW16Half2.orbitCert235_fwht_valid": {
+          "export_wall_s": 7.79,
+          "export_rss_gib": 0.991,
+          "nanoda_rc": 0,
+          "nanoda_wall_s": 121.74,
+          "nanoda_rss_gib": 2.709,
+          "nanoda_polled_rss_gib": 3.303,
+          "nanoda_swaps": 0,
+          "aborted": null,
+          "stdout_tail": "Checked 5501 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        }
+      },
+      "nanoda_oid192_net_s": 87.46,
+      "nanoda_oid235_net_s": 106.1,
+      "nanoda_total_avg_s": 112.42,
+      "nanoda_net_avg_s": 96.78,
+      "nanoda_total_speedup_vs_baseline": 1.67,
+      "nanoda_net_speedup_vs_baseline": 1.95,
+      "max_rss_gib_lean_build": 2.638,
+      "max_rss_gib_leanchecker": 2.192,
+      "max_rss_gib_leanchecker_paranoid": 2.501,
+      "max_rss_gib_nanoda_bin": 2.839,
+      "all_swaps_zero": true,
+      "all_under_4gib_rss_cap": true
+    }
+  },
+  "four_layer_verification": {
+    "layer1a_static_audit_lean_proof": {
+      "modules_checked": 13,
+      "passed": 13,
+      "errors": 0,
+      "warnings": 0,
+      "verdict": "PASS"
+    },
+    "layer1b_axioms_and_vacuity": {
+      "permitted_axioms_only": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "sorry_count": 0,
+      "admit_count": 0,
+      "native_decide_count": 0,
+      "custom_axiom_count": 0,
+      "axioms_check": {
+        "rc": 0,
+        "wall_s": 1.84,
+        "max_rss_gib": 0.659,
+        "proc_swaps": 0,
+        "lines": [
+          "'BW16Half2.checkOrbitCertFWHT_of_nat' depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "'BW16Half2.checkOrbitCertFWHT_of_nat_sliced' depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "'BW16Half2.orbitCert192_nat_valid' depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "'BW16Half2.orbitCert192_fwht_valid' depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "'BW16Half2.orbitCert235_nat_valid' depends on axioms: [propext, Classical.choice, Quot.sound]",
+          "'BW16Half2.orbitCert235_fwht_valid' depends on axioms: [propext, Classical.choice, Quot.sound]"
+        ]
+      },
+      "vacuity_probes": {
+        "BW16Half2NatBridgeFinal.lean:checkOrbitCertFWHT_of_nat": {
+          "probe_rc": 1,
+          "non_vacuous": true,
+          "wall_s": 3.46,
+          "max_rss_gib": 0.805,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatSlices.lean:checkOrbitCertFWHT_of_nat_sliced": {
+          "probe_rc": 1,
+          "non_vacuous": true,
+          "wall_s": 1.75,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2CanaryVerified.lean:orbitCert192_fwht_valid": {
+          "probe_rc": 1,
+          "non_vacuous": true,
+          "wall_s": 1.29,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2CanaryVerified.lean:orbitCert235_fwht_valid": {
+          "probe_rc": 1,
+          "non_vacuous": true,
+          "wall_s": 1.26,
+          "max_rss_gib": 0.658,
+          "proc_swaps": 0
+        }
+      },
+      "verdict": "PASS"
+    },
+    "layer2_leanchecker": {
+      "modules_checked": 13,
+      "all_rc_zero": true,
+      "max_rss_gib": 2.192,
+      "max_swaps": 0,
+      "results": {
+        "BW16Half2CertKernelNat": {
+          "rc": 0,
+          "wall_s": 7.14,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatBridge": {
+          "rc": 0,
+          "wall_s": 7.72,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatBridgeKron": {
+          "rc": 0,
+          "wall_s": 7.65,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatBridgeBody": {
+          "rc": 0,
+          "wall_s": 9.12,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatBridgeBase": {
+          "rc": 0,
+          "wall_s": 11.14,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatBridgeFinal": {
+          "rc": 0,
+          "wall_s": 8.3,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatSliceDefs": {
+          "rc": 0,
+          "wall_s": 6.81,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatSlices": {
+          "rc": 0,
+          "wall_s": 6.74,
+          "max_rss_gib": 0.658,
+          "proc_swaps": 0
+        },
+        "BW16Half2CanaryData": {
+          "rc": 0,
+          "wall_s": 6.85,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2Canary192Nat": {
+          "rc": 0,
+          "wall_s": 78.74,
+          "max_rss_gib": 2.101,
+          "proc_swaps": 0
+        },
+        "BW16Half2Canary235Nat": {
+          "rc": 0,
+          "wall_s": 80.74,
+          "max_rss_gib": 2.192,
+          "proc_swaps": 0
+        },
+        "BW16Half2CertCanaryNat": {
+          "rc": 0,
+          "wall_s": 7.13,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2CanaryVerified": {
+          "rc": 0,
+          "wall_s": 7.03,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        }
+      },
+      "verdict": "PASS"
+    },
+    "layer3_leanchecker_paranoid": {
+      "modules_checked": 13,
+      "all_rc_zero": true,
+      "max_rss_gib": 2.501,
+      "max_swaps": 0,
+      "results": {
+        "BW16Half2CertKernelNat": {
+          "rc": 0,
+          "wall_s": 6.74,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatBridge": {
+          "rc": 0,
+          "wall_s": 7.97,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatBridgeKron": {
+          "rc": 0,
+          "wall_s": 8.89,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatBridgeBody": {
+          "rc": 0,
+          "wall_s": 10.85,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatBridgeBase": {
+          "rc": 0,
+          "wall_s": 13.95,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatBridgeFinal": {
+          "rc": 0,
+          "wall_s": 8.82,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatSliceDefs": {
+          "rc": 0,
+          "wall_s": 6.58,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2NatSlices": {
+          "rc": 0,
+          "wall_s": 6.92,
+          "max_rss_gib": 0.658,
+          "proc_swaps": 0
+        },
+        "BW16Half2CanaryData": {
+          "rc": 0,
+          "wall_s": 6.48,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2Canary192Nat": {
+          "rc": 0,
+          "wall_s": 101.26,
+          "max_rss_gib": 2.456,
+          "proc_swaps": 0
+        },
+        "BW16Half2Canary235Nat": {
+          "rc": 0,
+          "wall_s": 101.87,
+          "max_rss_gib": 2.501,
+          "proc_swaps": 0
+        },
+        "BW16Half2CertCanaryNat": {
+          "rc": 0,
+          "wall_s": 7.83,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        },
+        "BW16Half2CanaryVerified": {
+          "rc": 0,
+          "wall_s": 7.19,
+          "max_rss_gib": 0.659,
+          "proc_swaps": 0
+        }
+      },
+      "verdict": "PASS"
+    },
+    "layer4_rust_nanoda_bin": {
+      "rayon_num_threads": 1,
+      "rss_cap_gib": 4.0,
+      "theorems_checked": [
+        "BW16Half2.checkOrbitCertFWHT_of_nat",
+        "BW16Half2.checkOrbitCertFWHT_of_nat_sliced",
+        "BW16Half2.orbitCert192_fwht_valid",
+        "BW16Half2.orbitCert235_fwht_valid"
+      ],
+      "all_rc_zero": true,
+      "all_no_typechecker_errors": true,
+      "max_rss_gib": 2.839,
+      "max_swaps": 0,
+      "results": {
+        "BW16Half2.checkOrbitCertFWHT_of_nat": {
+          "export_wall_s": 4.96,
+          "export_rss_gib": 0.981,
+          "nanoda_rc": 0,
+          "nanoda_wall_s": 15.29,
+          "nanoda_rss_gib": 0.659,
+          "nanoda_polled_rss_gib": 1.023,
+          "nanoda_swaps": 0,
+          "aborted": null,
+          "stdout_tail": "Checked 5252 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "BW16Half2.checkOrbitCertFWHT_of_nat_sliced": {
+          "export_wall_s": 5.21,
+          "export_rss_gib": 0.966,
+          "nanoda_rc": 0,
+          "nanoda_wall_s": 15.64,
+          "nanoda_rss_gib": 0.659,
+          "nanoda_polled_rss_gib": 1.025,
+          "nanoda_swaps": 0,
+          "aborted": null,
+          "stdout_tail": "Checked 5351 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "BW16Half2.orbitCert192_fwht_valid": {
+          "export_wall_s": 6.29,
+          "export_rss_gib": 0.992,
+          "nanoda_rc": 0,
+          "nanoda_wall_s": 103.1,
+          "nanoda_rss_gib": 2.839,
+          "nanoda_polled_rss_gib": 3.497,
+          "nanoda_swaps": 0,
+          "aborted": null,
+          "stdout_tail": "Checked 5501 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        },
+        "BW16Half2.orbitCert235_fwht_valid": {
+          "export_wall_s": 7.79,
+          "export_rss_gib": 0.991,
+          "nanoda_rc": 0,
+          "nanoda_wall_s": 121.74,
+          "nanoda_rss_gib": 2.709,
+          "nanoda_polled_rss_gib": 3.303,
+          "nanoda_swaps": 0,
+          "aborted": null,
+          "stdout_tail": "Checked 5501 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+        }
+      },
+      "verdict": "PASS"
+    }
+  },
+  "blind_referee": {
+    "mode": "fresh_context_research_subagent_comment_stripped",
+    "files_audited": 10,
+    "verdict": "ACCEPT",
+    "p0_findings": 0,
+    "p1_findings": 0,
+    "p2_findings": [
+      "Visibility-only removal of 298 internal `private ` qualifiers in scratch copy of BW16Half2CertKernel.lean (0 body/type/constant changes, 0 collisions with research artifact).",
+      "Minor harmless unused simp/variable/exponent-threshold linter warnings in bridge modules."
+    ]
+  },
+  "axiom7_529_orbit_scaling_proof": {
+    "decision": "DELIVER_VERIFIED_CANARY_AND_BRIDGE_DO_NOT_EMIT_67_SHARDS",
+    "exterior_orbits": 529,
+    "target_wall_cap_minutes": 60,
+    "kernel_reduction_floor_diagnosis": "Eliminating all Int inductive arithmetic in hot loops via GMP-native pure Nat cuts pure-kernel evaluation to a ~40-57 s/orbit unsliced floor (Pass-1: 40.2-45.7 s Lean / 53.3-58.2 s nanoda; Pass-3 full Nat: 51.4-63.3 s Lean), well above the <= 6-15 s/orbit threshold needed for a <= 60 min full 529-orbit sweep. Remaining ~85% of cycles are Lean/nanoda WHNF lambda-calculus dispatch and m_whnf_core_cache hash-consing across ~10^7 reduction steps per orbit (30 RM(1,4) supports x 56/70 scatter ops + 136 dense 16x16 blocks = 34,816 cells). Enforcing the <= 4.0 GiB RSS / 0-swap ceiling requires per-phase slicing to flush WHNF caches between declarations, yielding 79.7 s/orbit leanchecker (107.3 s Lean build incl. checkpoint elaboration) and 96.8 s/orbit net nanoda_bin.",
+    "projected_529_orbits_sequential_core_hours": {
+      "verified_9slice_lean_build": 15.77,
+      "verified_9slice_leanchecker": 11.72,
+      "verified_9slice_nanoda_net": 14.22,
+      "verified_9slice_lean_plus_nanoda_total": 29.99,
+      "unsliced_floor_lean_plus_nanoda_total_violates_4gib_cap": 16.66
+    },
+    "cluster_parallelism_wall_hours": {
+      "local_m4pro_3_mem_slots_verified_9slice_hours": 10.0,
+      "two_node_max_6_dedicated_slots_verified_9slice_hours": 5.0,
+      "two_node_max_6_dedicated_slots_unsliced_floor_hours": 2.78
+    },
+    "conclusion": "Even at the theoretical unsliced floor across 6 dedicated idle slots (which exceeds 4.0 GiB RSS), 529 orbits require 2.78 h wall; under the verified <= 4.0 GiB RSS 9-slice pipeline, 529 orbits require 5.00 h on 6 dedicated slots (10.00 h on 3 local M4 Pro slots) -- 5x to 10x above the 60-minute cap. Per the Track 2 Axiom-7 gate, we deliver the 100% 4-layer verified pure-Nat kernel, complete 0-sorry soundness bridge, verified canary proofs (oid=192, oid=235), Blind Referee ACCEPT, and exact scaling proof."
+  }
+}

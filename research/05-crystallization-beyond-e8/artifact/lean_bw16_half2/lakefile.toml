@@ -1,7 +1,7 @@
 name = "bw16_half2_lean4"
 version = "0.1.0"
 keywords = ["math"]
-defaultTargets = ["BW16Half2Spec"]
+defaultTargets = ["BW16Half2Proofs", "BW16Half2CanaryVerified"]
 moreLeanArgs = ["-j1"]
 
 [leanOptions]
@@ -32,4 +32,64 @@ name = "BW16Half2InnerBallData"
 name = "BW16Half2Spec"
 
 [[lean_lib]]
+name = "BW16Half2Shells"
+
+[[lean_lib]]
+name = "BW16Half2EnvelopesProof"
+
+[[lean_lib]]
+name = "BW16Half2CoveringRadius"
+
+[[lean_lib]]
+name = "BW16Half2TilingData"
+
+[[lean_lib]]
+name = "BW16Half2Tiling"
+
+[[lean_lib]]
+name = "BW16Half2Bridge"
+
+[[lean_lib]]
+name = "BW16Half2Proofs"
+
+[[lean_lib]]
 name = "BW16Half2CertCanary"
+
+[[lean_lib]]
+name = "BW16Half2CertKernelNat"
+
+[[lean_lib]]
+name = "BW16Half2CanaryData"
+
+[[lean_lib]]
+name = "BW16Half2Canary192Nat"
+
+[[lean_lib]]
+name = "BW16Half2Canary235Nat"
+
+[[lean_lib]]
+name = "BW16Half2CertCanaryNat"
+
+[[lean_lib]]
+name = "BW16Half2NatBridge"
+
+[[lean_lib]]
+name = "BW16Half2NatBridgeKron"
+
+[[lean_lib]]
+name = "BW16Half2NatBridgeBody"
+
+[[lean_lib]]
+name = "BW16Half2NatBridgeBase"
+
+[[lean_lib]]
+name = "BW16Half2NatBridgeFinal"
+
+[[lean_lib]]
+name = "BW16Half2NatSliceDefs"
+
+[[lean_lib]]
+name = "BW16Half2NatSlices"
+
+[[lean_lib]]
+name = "BW16Half2CanaryVerified"

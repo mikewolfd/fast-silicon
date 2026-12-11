@@ -1,0 +1,1048 @@
+{
+  "ticket": "fs-qq05",
+  "track": "Track 1 (BW16-Half2-Bridge-Prover)",
+  "title": "Paper #5 Half-2 BW16 Exterior Bloch-Hessian PSD \u2014 Complete Bridge H2-0..H2-4",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "workspace_dir": "scratch/thm_5_bw16_half2_bridge",
+  "modules": [
+    "BW16Half2Core",
+    "BW16Half2Defs",
+    "BW16Half2Envelopes",
+    "BW16Half2InnerBallData",
+    "BW16Half2CertKernel",
+    "BW16Half2Shells",
+    "BW16Half2EnvelopesProof",
+    "BW16Half2CoveringRadius",
+    "BW16Half2TilingData",
+    "BW16Half2Tiling",
+    "BW16Half2Bridge",
+    "BW16Half2Proofs"
+  ],
+  "public_theorem_count": 39,
+  "spec_signature_verification": {
+    "rc": 0,
+    "wall_s": 2.61,
+    "max_rss_gib": 2.321,
+    "polled_max_rss_gib": 2.764,
+    "peak_fp_mib": 123.45,
+    "proc_swaps": 0,
+    "swap_before_mib": 282.69,
+    "swap_after_mib": 282.69,
+    "swap_delta_mib": 0.0,
+    "aborted": null,
+    "h2_0_exact_match": true,
+    "h2_1_exact_match": true,
+    "h2_2_exact_match": true,
+    "h2_3_exact_match": true,
+    "h2_4_exact_reduction": true
+  },
+  "layer1_static_audit": {
+    "BW16Half2Core": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2Defs": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2Envelopes": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2InnerBallData": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2CertKernel": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2Shells": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2EnvelopesProof": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2CoveringRadius": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2TilingData": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2Tiling": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2Bridge": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2Proofs": "AUDIT PASSED (0 errors, 0 warning(s))"
+  },
+  "layer1_axioms": {
+    "checked": 39,
+    "all_standard": true,
+    "metrics": {
+      "rc": 0,
+      "wall_s": 2.62,
+      "max_rss_gib": 2.306,
+      "polled_max_rss_gib": 2.818,
+      "peak_fp_mib": 123.43,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "axioms": {
+      "BW16Half2.eqBaseBlocks34_eq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.checkBaseSum4Eq_eq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.checkOrbitCertFWHT_of_parts_and_bands": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.matMulATA16Opt_spec": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.checkOrbitCertFWHT_spec": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.assembleBaseBlocks34FWHT_spec": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_canonical_shells_exact": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16R8Half_exhaustive": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16R12Half_exhaustive": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_inner_ball_9_orbits": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_universal_envelopes_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.InBW16.add": [
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.InBW16.sub": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.isInBW16_complete": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.cov_BW16_le_6": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.inVoronoiL5_normSqR_le_3_128": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.exists_voronoiL5_closest": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16L5ExteriorOrbits_len": [],
+      "BW16Half2.Tiling.basis_and_hm1_ok": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.Tiling.baseGens_all_ok": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.Tiling.poolDag_all_ok": [
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.Tiling.forest0_ok": [
+        "propext"
+      ],
+      "BW16Half2.Tiling.forest1_ok": [
+        "propext"
+      ],
+      "BW16Half2.Tiling.forest2_ok": [
+        "propext"
+      ],
+      "BW16Half2.Tiling.forest3_ok": [
+        "propext"
+      ],
+      "BW16Half2.Tiling.forest4_ok": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.Tiling.canon538_coords_ok": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.Tiling.rootToCanon_ok": [
+        "propext"
+      ],
+      "BW16Half2.Tiling.l4_burnside_checksum": [],
+      "BW16Half2.Tiling.l5_burnside_checksum": [],
+      "BW16Half2.bw16_half2_orbit_tiling_exists": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_master_exterior_psd_abstract_eq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_master_exterior_psd_abstract": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_orbit_cert_sound_eq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_orbit_cert_sound": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_master_exterior_psd_of_all_529_eq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_master_exterior_psd_of_all_529": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_master_exterior_psd_of_map_eq_aux": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ],
+      "BW16Half2.bw16_half2_master_exterior_psd_of_map_eq": [
+        "Classical.choice",
+        "Quot.sound",
+        "propext"
+      ]
+    }
+  },
+  "layer1_vacuity_audit": {
+    "BW16Half2Shells.bw16_half2_canonical_shells_exact": {
+      "rc": 1,
+      "wall_s": 47.5,
+      "max_rss_gib": 7.627,
+      "polled_max_rss_gib": 8.287,
+      "peak_fp_mib": 123.64,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        1299
+      ]
+    },
+    "BW16Half2Shells.bw16_half2_inner_ball_9_orbits": {
+      "rc": 1,
+      "wall_s": 47.94,
+      "max_rss_gib": 7.628,
+      "polled_max_rss_gib": 8.287,
+      "peak_fp_mib": 123.45,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        2221
+      ]
+    },
+    "BW16Half2EnvelopesProof.bw16_half2_universal_envelopes_sound": {
+      "rc": 1,
+      "wall_s": 31.36,
+      "max_rss_gib": 2.904,
+      "polled_max_rss_gib": 3.564,
+      "peak_fp_mib": 125.01,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        1381
+      ]
+    },
+    "BW16Half2CoveringRadius.inVoronoiL5_normSqR_le_3_128": {
+      "rc": 1,
+      "wall_s": 20.91,
+      "max_rss_gib": 3.268,
+      "polled_max_rss_gib": 3.928,
+      "peak_fp_mib": 123.09,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        694
+      ]
+    },
+    "BW16Half2CertKernel.assembleBaseBlocks34FWHT_spec": {
+      "rc": 1,
+      "wall_s": 68.93,
+      "max_rss_gib": 3.052,
+      "polled_max_rss_gib": 3.711,
+      "peak_fp_mib": 124.45,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        12281,
+        12282
+      ]
+    },
+    "BW16Half2Bridge.bw16_half2_orbit_cert_sound": {
+      "rc": 1,
+      "wall_s": 26.67,
+      "max_rss_gib": 3.131,
+      "polled_max_rss_gib": 3.791,
+      "peak_fp_mib": 122.54,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        1669
+      ]
+    },
+    "BW16Half2Tiling.bw16_half2_master_exterior_psd_abstract": {
+      "rc": 1,
+      "wall_s": 44.92,
+      "max_rss_gib": 3.722,
+      "polled_max_rss_gib": 4.382,
+      "peak_fp_mib": 122.76,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        4154
+      ]
+    },
+    "BW16Half2Proofs.bw16_half2_master_exterior_psd_of_all_529": {
+      "rc": 1,
+      "wall_s": 2.62,
+      "max_rss_gib": 2.316,
+      "polled_max_rss_gib": 2.954,
+      "peak_fp_mib": 122.59,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        57
+      ]
+    },
+    "BW16Half2Proofs.bw16_half2_master_exterior_psd_of_map_eq": {
+      "rc": 1,
+      "wall_s": 2.63,
+      "max_rss_gib": 2.316,
+      "polled_max_rss_gib": 2.965,
+      "peak_fp_mib": 122.98,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null,
+      "rejected_opaque_conclusion": true,
+      "vac_probe_error_lines": [
+        93
+      ]
+    }
+  },
+  "layer2_leanchecker": {
+    "BW16Half2CertKernel": {
+      "rc": 0,
+      "wall_s": 20.89,
+      "max_rss_gib": 0.816,
+      "polled_max_rss_gib": 1.475,
+      "peak_fp_mib": 122.64,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2Shells": {
+      "rc": 0,
+      "wall_s": 38.62,
+      "max_rss_gib": 6.816,
+      "polled_max_rss_gib": 7.475,
+      "peak_fp_mib": 122.36,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2EnvelopesProof": {
+      "rc": 0,
+      "wall_s": 16.74,
+      "max_rss_gib": 2.129,
+      "polled_max_rss_gib": 2.788,
+      "peak_fp_mib": 122.26,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2CoveringRadius": {
+      "rc": 0,
+      "wall_s": 17.27,
+      "max_rss_gib": 2.481,
+      "polled_max_rss_gib": 3.139,
+      "peak_fp_mib": 122.33,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 282.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2TilingData": {
+      "rc": 0,
+      "wall_s": 245.25,
+      "max_rss_gib": 5.119,
+      "polled_max_rss_gib": 5.778,
+      "peak_fp_mib": 122.17,
+      "proc_swaps": 0,
+      "swap_before_mib": 282.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": -8.0,
+      "aborted": null
+    },
+    "BW16Half2Tiling": {
+      "rc": 0,
+      "wall_s": 17.78,
+      "max_rss_gib": 2.469,
+      "polled_max_rss_gib": 3.128,
+      "peak_fp_mib": 122.28,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2Bridge": {
+      "rc": 0,
+      "wall_s": 7.31,
+      "max_rss_gib": 1.804,
+      "polled_max_rss_gib": 2.433,
+      "peak_fp_mib": 122.73,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2Proofs": {
+      "rc": 0,
+      "wall_s": 6.78,
+      "max_rss_gib": 1.957,
+      "polled_max_rss_gib": 2.369,
+      "peak_fp_mib": 122.48,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    }
+  },
+  "layer3_leanchecker_paranoid": {
+    "BW16Half2CertKernel": {
+      "rc": 0,
+      "wall_s": 24.07,
+      "max_rss_gib": 0.865,
+      "polled_max_rss_gib": 1.524,
+      "peak_fp_mib": 122.03,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2Shells": {
+      "rc": 0,
+      "wall_s": 50.72,
+      "max_rss_gib": 7.919,
+      "polled_max_rss_gib": 8.578,
+      "peak_fp_mib": 122.67,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2EnvelopesProof": {
+      "rc": 0,
+      "wall_s": 19.84,
+      "max_rss_gib": 2.114,
+      "polled_max_rss_gib": 2.769,
+      "peak_fp_mib": 122.67,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2CoveringRadius": {
+      "rc": 0,
+      "wall_s": 20.4,
+      "max_rss_gib": 2.577,
+      "polled_max_rss_gib": 3.236,
+      "peak_fp_mib": 122.34,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2TilingData": {
+      "rc": 0,
+      "wall_s": 322.83,
+      "max_rss_gib": 6.097,
+      "polled_max_rss_gib": 6.756,
+      "peak_fp_mib": 122.56,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2Tiling": {
+      "rc": 0,
+      "wall_s": 23.0,
+      "max_rss_gib": 2.559,
+      "polled_max_rss_gib": 3.219,
+      "peak_fp_mib": 122.73,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2Bridge": {
+      "rc": 0,
+      "wall_s": 7.85,
+      "max_rss_gib": 1.753,
+      "polled_max_rss_gib": 2.377,
+      "peak_fp_mib": 122.68,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    },
+    "BW16Half2Proofs": {
+      "rc": 0,
+      "wall_s": 6.79,
+      "max_rss_gib": 1.906,
+      "polled_max_rss_gib": 1.136,
+      "peak_fp_mib": 122.7,
+      "proc_swaps": 0,
+      "swap_before_mib": 274.69,
+      "swap_after_mib": 274.69,
+      "swap_delta_mib": 0.0,
+      "aborted": null
+    }
+  },
+  "layer4_nanoda_rust": {
+    "BW16Half2CertKernel": {
+      "module": "BW16Half2CertKernel",
+      "theorems": [
+        "BW16Half2.eqBaseBlocks34_eq",
+        "BW16Half2.checkBaseSum4Eq_eq",
+        "BW16Half2.checkOrbitCertFWHT_of_parts_and_bands",
+        "BW16Half2.matMulATA16Opt_spec",
+        "BW16Half2.checkOrbitCertFWHT_spec",
+        "BW16Half2.assembleBaseBlocks34FWHT_spec"
+      ],
+      "ndjson_lines": 1689372,
+      "ndjson_size_mib": 81.34,
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 3.66,
+        "max_rss_gib": 0.982,
+        "polled_max_rss_gib": 1.642,
+        "peak_fp_mib": 122.87,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 13.55,
+        "max_rss_gib": 0.769,
+        "polled_max_rss_gib": 1.425,
+        "peak_fp_mib": 122.45,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 5401 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2Shells": {
+      "module": "BW16Half2Shells",
+      "theorems": [
+        "BW16Half2.bw16_half2_canonical_shells_exact",
+        "BW16Half2.bw16R8Half_exhaustive",
+        "BW16Half2.bw16R12Half_exhaustive",
+        "BW16Half2.bw16_half2_inner_ball_9_orbits"
+      ],
+      "ndjson_lines": 1327454,
+      "ndjson_size_mib": 66.22,
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 4.18,
+        "max_rss_gib": 2.352,
+        "polled_max_rss_gib": 3.011,
+        "peak_fp_mib": 122.87,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 41.19,
+        "max_rss_gib": 7.993,
+        "polled_max_rss_gib": 8.587,
+        "peak_fp_mib": 123.22,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 13423 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2EnvelopesProof": {
+      "module": "BW16Half2EnvelopesProof",
+      "theorems": [
+        "BW16Half2.bw16_half2_universal_envelopes_sound"
+      ],
+      "ndjson_lines": 3083059,
+      "ndjson_size_mib": 157.65,
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 6.81,
+        "max_rss_gib": 2.623,
+        "polled_max_rss_gib": 3.282,
+        "peak_fp_mib": 123.2,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 14.66,
+        "max_rss_gib": 1.839,
+        "polled_max_rss_gib": 2.415,
+        "peak_fp_mib": 121.95,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 28469 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2CoveringRadius": {
+      "module": "BW16Half2CoveringRadius",
+      "theorems": [
+        "BW16Half2.InBW16.add",
+        "BW16Half2.InBW16.sub",
+        "BW16Half2.isInBW16_complete",
+        "BW16Half2.cov_BW16_le_6",
+        "BW16Half2.inVoronoiL5_normSqR_le_3_128",
+        "BW16Half2.exists_voronoiL5_closest"
+      ],
+      "ndjson_lines": 945208,
+      "ndjson_size_mib": 46.1,
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 3.12,
+        "max_rss_gib": 2.303,
+        "polled_max_rss_gib": 2.953,
+        "peak_fp_mib": 121.73,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 9.42,
+        "max_rss_gib": 1.325,
+        "polled_max_rss_gib": 1.983,
+        "peak_fp_mib": 121.9,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 8780 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2TilingData_gens_dag": {
+      "module": "BW16Half2TilingData",
+      "theorems": [
+        "BW16Half2.bw16L5ExteriorOrbits_len",
+        "BW16Half2.Tiling.basis_and_hm1_ok",
+        "BW16Half2.Tiling.baseGens_all_ok",
+        "BW16Half2.Tiling.poolDag_all_ok",
+        "BW16Half2.Tiling.canon538_coords_ok",
+        "BW16Half2.Tiling.rootToCanon_ok",
+        "BW16Half2.Tiling.l4_burnside_checksum",
+        "BW16Half2.Tiling.l5_burnside_checksum"
+      ],
+      "ndjson_lines": 249335,
+      "ndjson_size_mib": 11.63,
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 1.59,
+        "max_rss_gib": 0.893,
+        "polled_max_rss_gib": 1.046,
+        "peak_fp_mib": 122.4,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 119.18,
+        "max_rss_gib": 9.128,
+        "polled_max_rss_gib": 9.649,
+        "peak_fp_mib": 123.12,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 2474 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2TilingData_forest03": {
+      "module": "BW16Half2TilingData",
+      "theorems": [
+        "BW16Half2.Tiling.forest0_ok",
+        "BW16Half2.Tiling.forest1_ok",
+        "BW16Half2.Tiling.forest2_ok",
+        "BW16Half2.Tiling.forest3_ok"
+      ],
+      "ndjson_lines": 135551,
+      "ndjson_size_mib": 5.97,
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 1.57,
+        "max_rss_gib": 0.883,
+        "polled_max_rss_gib": 0.724,
+        "peak_fp_mib": 122.75,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 27.66,
+        "max_rss_gib": 3.67,
+        "polled_max_rss_gib": 4.297,
+        "peak_fp_mib": 122.62,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 989 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2TilingData_forest4": {
+      "module": "BW16Half2TilingData",
+      "theorems": [
+        "BW16Half2.Tiling.forest4_ok"
+      ],
+      "ndjson_lines": 247621,
+      "ndjson_size_mib": 11.22,
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 2.1,
+        "max_rss_gib": 0.899,
+        "polled_max_rss_gib": 0.717,
+        "peak_fp_mib": 125.12,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 78.88,
+        "max_rss_gib": 5.17,
+        "polled_max_rss_gib": 5.762,
+        "peak_fp_mib": 122.42,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 2062 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2Tiling": {
+      "module": "BW16Half2Tiling",
+      "theorems": [
+        "BW16Half2.bw16_half2_orbit_tiling_exists",
+        "BW16Half2.bw16_half2_master_exterior_psd_abstract_eq",
+        "BW16Half2.bw16_half2_master_exterior_psd_abstract"
+      ],
+      "ndjson_lines": 3259504,
+      "ndjson_size_mib": 160.08,
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 6.81,
+        "max_rss_gib": 2.479,
+        "polled_max_rss_gib": 3.139,
+        "peak_fp_mib": 123.11,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 302.38,
+        "max_rss_gib": 9.617,
+        "polled_max_rss_gib": 10.219,
+        "peak_fp_mib": 122.36,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 19555 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2Bridge": {
+      "module": "BW16Half2Bridge",
+      "theorems": [
+        "BW16Half2.bw16_half2_orbit_cert_sound_eq",
+        "BW16Half2.bw16_half2_orbit_cert_sound"
+      ],
+      "ndjson_lines": 3283287,
+      "ndjson_size_mib": 164.5,
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 6.79,
+        "max_rss_gib": 2.455,
+        "polled_max_rss_gib": 3.115,
+        "peak_fp_mib": 123.39,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 52.75,
+        "max_rss_gib": 5.232,
+        "polled_max_rss_gib": 5.867,
+        "peak_fp_mib": 122.78,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 20210 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    },
+    "BW16Half2Proofs": {
+      "module": "BW16Half2Proofs",
+      "theorems": [
+        "BW16Half2.bw16_half2_master_exterior_psd_of_all_529_eq",
+        "BW16Half2.bw16_half2_master_exterior_psd_of_all_529",
+        "BW16Half2.bw16_half2_master_exterior_psd_of_map_eq_aux",
+        "BW16Half2.bw16_half2_master_exterior_psd_of_map_eq"
+      ],
+      "ndjson_lines": 6710968,
+      "ndjson_size_mib": 334.58,
+      "leanexport": {
+        "rc": 0,
+        "wall_s": 12.03,
+        "max_rss_gib": 2.879,
+        "polled_max_rss_gib": 3.539,
+        "peak_fp_mib": 122.15,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_bin": {
+        "rc": 0,
+        "wall_s": 351.7,
+        "max_rss_gib": 7.568,
+        "polled_max_rss_gib": 8.216,
+        "peak_fp_mib": 122.28,
+        "proc_swaps": 0,
+        "swap_before_mib": 274.69,
+        "swap_after_mib": 274.69,
+        "swap_delta_mib": 0.0,
+        "aborted": null
+      },
+      "nanoda_stdout": "Checked 33756 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]"
+    }
+  },
+  "stripped_files": [
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Core.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Defs.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Envelopes.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2InnerBallData.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2CertKernel.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Shells.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2EnvelopesProof.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2CoveringRadius.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2TilingData.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Tiling.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Bridge.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Proofs.stripped.lean",
+    "scratch/thm_5_bw16_half2_bridge/verify/stripped/BW16Half2Spec.stripped.lean"
+  ],
+  "track2_interface": {
+    "module": "BW16Half2Proofs",
+    "primary_theorem": "BW16Half2.bw16_half2_master_exterior_psd_of_all_529",
+    "primary_eq_theorem": "BW16Half2.bw16_half2_master_exterior_psd_of_all_529_eq",
+    "map_eq_theorem": "BW16Half2.bw16_half2_master_exterior_psd_of_map_eq",
+    "map_eq_aux_theorem": "BW16Half2.bw16_half2_master_exterior_psd_of_map_eq_aux",
+    "recommended_2line_closure": "generalize hbhq : blochHessianQuad bw16R8Half bw16R12Half k u = bhq; exact bw16_half2_master_exterior_psd_of_map_eq_aux all529Certs hmap hvalid k u hk_ext hu bhq hbhq",
+    "required_hypotheses": [
+      "all529Certs : List OrbitCert",
+      "hmap : all529Certs.map OrbitCert.k0Num32 = BW16Half2.bw16L5ExteriorOrbits (or \u2200 k0 \u2208 BW16Half2.bw16L5ExteriorOrbits, \u2203 c \u2208 all529Certs, c.k0Num32 = k0)",
+      "hvalid : \u2200 c \u2208 all529Certs, checkOrbitCertFWHT c = true"
+    ],
+    "canonical_529_k0_list": "BW16Half2.bw16L5ExteriorOrbits",
+    "canonical_9_inner_k0_list": "BW16Half2.bw16L5InnerBallOrbits"
+  },
+  "blind_referee_verdict": "ACCEPT",
+  "status": "ALL_4_LAYERS_AND_BLIND_REFEREE_ACCEPTED",
+  "frozen_byte_identity": {
+    "BW16Half2Core.lean": "byte_identical (8898 bytes)",
+    "BW16Half2Defs.lean": "byte_identical (13684 bytes)",
+    "BW16Half2Envelopes.lean": "byte_identical (2273 bytes)",
+    "BW16Half2InnerBallData.lean": "byte_identical (3305 bytes)",
+    "BW16Half2Spec.lean": "byte_identical (4223 bytes)",
+    "BW16Half2CertKernel.lean_prefix": "lines_1_to_2284_byte_identical_plus_appended_specs"
+  },
+  "layer1_spec_audit": {
+    "BW16Half2Shells.bw16_half2_canonical_shells_exact": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2EnvelopesProof.bw16_half2_universal_envelopes_sound": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2Shells.bw16_half2_inner_ball_9_orbits": "AUDIT PASSED (0 errors, 0 warning(s))",
+    "BW16Half2Bridge.bw16_half2_orbit_cert_sound": "AUDIT PASSED (0 errors, 0 warning(s))"
+  },
+  "blind_referee_findings": {
+    "P0": 0,
+    "P1": 0,
+    "P2": 4,
+    "summary": "Fresh-Context Blind Referee audited all 13 comment-stripped Lean files against frozen BW16Half2Spec.lean and frozen defs: 0 P0, 0 P1, 0 prohibited constructs across all 12 proof/data modules, byte-identical frozen files, exact signature match on H2-0..H2-3 + H2-4 reduction, half-shell completeness gap closed via bw16R8Half_exhaustive & bw16R12Half_exhaustive, and non-vacuity confirmed across all 529 exterior orbits (pairwise distinct, disjoint from 9 inner-ball orbits, all 529 satisfy checkK0InL5 = true)."
+  },
+  "module_build_metrics": {
+    "BW16Half2CertKernel": {
+      "wall_s": 76.53,
+      "peak_rss_gib": 3.54,
+      "swaps": 0,
+      "notes": "12324 lines, pure Init, lines 1..2284 byte-identical"
+    },
+    "BW16Half2Shells": {
+      "wall_s": 52.11,
+      "peak_rss_gib": 7.64,
+      "swaps": 0,
+      "notes": "H2-0 + bw16R8Half_exhaustive + bw16R12Half_exhaustive + H2-2"
+    },
+    "BW16Half2EnvelopesProof": {
+      "wall_s": 33.0,
+      "peak_rss_gib": 3.0,
+      "swaps": 0,
+      "notes": "H2-1 (all 20 universal envelopes / 32 Fin 8 bounds)"
+    },
+    "BW16Half2CoveringRadius": {
+      "wall_s": 19.0,
+      "peak_rss_gib": 3.29,
+      "swaps": 0,
+      "notes": "cov_BW16_le_6 + inVoronoiL5_normSqR_le_3_128 + exists_voronoiL5_closest"
+    },
+    "BW16Half2TilingData": {
+      "wall_s": 281.3,
+      "peak_rss_gib": 5.81,
+      "swaps": 0,
+      "notes": "39 base gens + 3783-entry A8 DAG + 5-level spanning forest + 538 orbits"
+    },
+    "BW16Half2Tiling": {
+      "wall_s": 45.01,
+      "peak_rss_gib": 4.49,
+      "swaps": 0,
+      "notes": "Aut(BW16) invariance + 5-level quotient tiling + H2-4 abstract reduction"
+    },
+    "BW16Half2Bridge": {
+      "wall_s": 25.61,
+      "peak_rss_gib": 3.85,
+      "swaps": 0,
+      "notes": "H2-3 end-to-end Cholesky-Gershgorin + S-procedure + FWHT soundness bridge"
+    },
+    "BW16Half2Proofs": {
+      "wall_s": 3.14,
+      "peak_rss_gib": 2.72,
+      "swaps": 0,
+      "notes": "Master umbrella export + Track 2 handoff theorems"
+    }
+  }
+}
