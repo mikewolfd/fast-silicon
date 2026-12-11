@@ -316,6 +316,65 @@ def _check_quantized_router_guard(
         warnings.warn(msg, UserWarning, stacklevel=stacklevel)
 
 
+def validate_omx_xort_metadata(
+    raw_config: dict[str, Any],
+    *,
+    num_layers: int,
+    num_experts: int,
+) -> dict[str, Any] | None:
+    """Fail-closed validation for ``config.json['omx_xort']`` (``omx_xort_v1`` ABI)."""
+    omx = raw_config.get("omx_xort")
+    if omx is None:
+        return None
+    if not isinstance(omx, dict):
+        raise ValueError(f"config.json['omx_xort'] must be a dict, got {type(omx).__name__}")
+
+    fmt = omx.get("format")
+    if fmt != "omx_xort_v1":
+        raise ValueError(f"Unsupported omx_xort format={fmt!r}; expected 'omx_xort_v1'")
+
+    xort_l = omx.get("xort_L")
+    if isinstance(xort_l, bool) or not isinstance(xort_l, int) or xort_l not in (12, 14, 16):
+        raise ValueError(f"Invalid omx_xort.xort_L={xort_l!r}; expected one of (12, 14, 16)")
+
+    from fast_shared.moe_xort_mixed_metal import (
+        normalize_gu_layout,
+        normalize_hot_format,
+        normalize_moe_act,
+    )
+
+    hot_format = normalize_hot_format(omx.get("hot_format", "none"))
+    gu_layout = normalize_gu_layout(omx.get("gu_layout", "split"))
+    act = normalize_moe_act(omx.get("act", "clamped_swiglu"))
+
+    n_hot_raw = omx.get("n_hot_per_layer")
+    if not isinstance(n_hot_raw, (list, tuple)) or len(n_hot_raw) != int(num_layers):
+        raise ValueError(
+            f"omx_xort.n_hot_per_layer must be a list of length num_layers={num_layers}, "
+            f"got {type(n_hot_raw).__name__} len={len(n_hot_raw) if isinstance(n_hot_raw, (list, tuple)) else 'N/A'}"
+        )
+    n_hot_per_layer: list[int] = []
+    for li, val in enumerate(n_hot_raw):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > int(num_experts):
+            raise ValueError(
+                f"Invalid omx_xort.n_hot_per_layer[{li}]={val!r}; expected int in [0, {num_experts}]"
+            )
+        if val > 0 and hot_format == "none":
+            raise ValueError(
+                f"omx_xort.n_hot_per_layer[{li}]={val} > 0 requires hot_format != 'none'"
+            )
+        n_hot_per_layer.append(int(val))
+
+    out = dict(omx)
+    out["format"] = "omx_xort_v1"
+    out["xort_L"] = int(xort_l)
+    out["hot_format"] = hot_format
+    out["gu_layout"] = gu_layout
+    out["act"] = act
+    out["n_hot_per_layer"] = n_hot_per_layer
+    return out
+
+
 def pack_gpt_oss_layer_tensors(
     weights: dict[str, Any],
     layer_idx: int,
@@ -327,9 +386,16 @@ def pack_gpt_oss_layer_tensors(
     f32_dtype: Any = np.float32,
     bf16_dtype: Any | None = None,
     allow_quantized_router: bool = True,
+    omx_xort_meta: dict[str, Any] | None = None,
+    num_local_experts: int | None = None,
+    intermediate_size: int | None = None,
+    swiglu_limit: float = 7.0,
+    swiglu_alpha: float = 1.702,
 ) -> dict[str, Any]:
     """Pack QKV projections and Expert Gate+Up projections for a single layer.
 
+    Supports both legacy MXFP4 checkpoints and unified ``omx_xort_v1`` (``uniform-xort`` /
+    ``omx-xort``) checkpoints produced by ``fast_gpt_oss.packager``.
     Works identically on both NumPy arrays (for zero-GPU CPU tests) and MLX arrays.
     """
     p = f"model.layers.{layer_idx}."
@@ -399,28 +465,152 @@ def pack_gpt_oss_layer_tensors(
             stacklevel=3,
         )
 
-    gu_w = _concat_arrays(
-        [
-            weights[p + "mlp.experts.gate_proj.weight"],
-            weights[p + "mlp.experts.up_proj.weight"],
-        ],
-        axis=1,
+    exp = p + "mlp.experts."
+    has_omx_keys = any(
+        k in weights
+        for k in (
+            exp + "gate_up_proj.xort_packed",
+            exp + "gate_up_proj.hot_weight",
+            exp + "down_proj.xort_packed",
+            exp + "down_proj.hot_weight",
+        )
     )
-    gu_s = _concat_arrays(
-        [
-            weights[p + "mlp.experts.gate_proj.scales"],
-            weights[p + "mlp.experts.up_proj.scales"],
-        ],
-        axis=1,
-    )
-    gu_bias = _concat_arrays(
-        [
-            weights[p + "mlp.experts.gate_proj.bias"],
-            weights[p + "mlp.experts.up_proj.bias"],
-        ],
-        axis=1,
-        dtype=f16_dtype,
-    )
+    is_omx_layer = (omx_xort_meta is not None) or has_omx_keys
+
+    omx_moe: Any | None = None
+    gu_w: Any | None = None
+    gu_s: Any | None = None
+    gu_bias: Any | None = None
+    dn_w: Any | None = None
+    dn_s: Any | None = None
+    dn_bias: Any | None = None
+
+    if is_omx_layer:
+        if omx_xort_meta is None:
+            raise ValueError(
+                f"Layer {layer_idx} contains oMX-XORT expert tensors without config.json['omx_xort'] metadata"
+            )
+        from fast_shared.moe_xort_mixed_metal import OmxXortMoEWeights
+
+        n_hot = int(omx_xort_meta["n_hot_per_layer"][layer_idx])
+        hot_format = str(omx_xort_meta["hot_format"])
+        xort_l = int(omx_xort_meta["xort_L"])
+        gu_layout = str(omx_xort_meta["gu_layout"])
+        act = str(omx_xort_meta["act"])
+
+        gu_w_hot = weights.get(exp + "gate_up_proj.hot_weight")
+        gu_s_hot = weights.get(exp + "gate_up_proj.hot_scales")
+        gu_b_hot = weights.get(exp + "gate_up_proj.hot_biases")
+        dn_w_hot = weights.get(exp + "down_proj.hot_weight")
+        dn_s_hot = weights.get(exp + "down_proj.hot_scales")
+        dn_b_hot = weights.get(exp + "down_proj.hot_biases")
+
+        gu_xp = weights.get(exp + "gate_up_proj.xort_packed")
+        gu_xm = weights.get(exp + "gate_up_proj.xort_meta")
+        dn_xp = weights.get(exp + "down_proj.xort_packed")
+        dn_xm = weights.get(exp + "down_proj.xort_meta")
+
+        eff_n_experts = (
+            int(num_local_experts)
+            if num_local_experts is not None
+            else int(r_w.shape[0])
+        )
+        e_cold = eff_n_experts - n_hot
+        if n_hot > 0:
+            if gu_w_hot is None or gu_s_hot is None or dn_w_hot is None or dn_s_hot is None:
+                raise ValueError(
+                    f"Layer {layer_idx} expects n_hot={n_hot} ({hot_format}) hot expert tensors"
+                )
+            if hot_format == "affine_q4_g64" and (gu_b_hot is None or dn_b_hot is None):
+                raise ValueError(
+                    f"Layer {layer_idx} hot_format='affine_q4_g64' requires hot_biases tensors"
+                )
+            if int(gu_w_hot.shape[0]) != n_hot or int(dn_w_hot.shape[0]) != n_hot:
+                raise ValueError(
+                    f"Layer {layer_idx} hot expert count mismatch: expected n_hot={n_hot}, "
+                    f"got gu={gu_w_hot.shape[0]}, dn={dn_w_hot.shape[0]}"
+                )
+        if e_cold > 0:
+            if gu_xp is None or gu_xm is None or dn_xp is None or dn_xm is None:
+                raise ValueError(
+                    f"Layer {layer_idx} expects e_cold={e_cold} xort_packed/xort_meta tensors"
+                )
+            if int(gu_xp.shape[0]) != e_cold or int(dn_xp.shape[0]) != e_cold:
+                raise ValueError(
+                    f"Layer {layer_idx} cold XORT expert count mismatch: expected e_cold={e_cold}, "
+                    f"got gu={gu_xp.shape[0]}, dn={dn_xp.shape[0]}"
+                )
+
+        if gu_xp is not None:
+            gu_n_dim = int(gu_xp.shape[1])
+        elif gu_w_hot is not None:
+            gu_n_dim = int(gu_w_hot.shape[1])
+        else:
+            raise ValueError(f"Layer {layer_idx} has neither hot nor cold gate_up expert weights")
+        if gu_n_dim <= 0 or gu_n_dim % 2 != 0:
+            raise ValueError(f"Layer {layer_idx} invalid gate_up out_dim={gu_n_dim}")
+        eff_interm = gu_n_dim // 2
+        if intermediate_size is not None and int(intermediate_size) != eff_interm:
+            raise ValueError(
+                f"Layer {layer_idx} intermediate_size mismatch: config={intermediate_size}, tensor={eff_interm}"
+            )
+
+        gu_bias_raw = weights.get(exp + "gate_up_proj.bias")
+        dn_bias_raw = weights.get(exp + "down_proj.bias")
+        bias_dt = bf16_dtype if bf16_dtype is not None else f16_dtype
+        gu_bias = _as_dtype(gu_bias_raw, bias_dt) if gu_bias_raw is not None else None
+        dn_bias = _as_dtype(dn_bias_raw, bias_dt) if dn_bias_raw is not None else None
+
+        omx_moe = OmxXortMoEWeights(
+            k_dim=int(hidden_size),
+            interm_dim=int(eff_interm),
+            num_experts=int(eff_n_experts),
+            n_hot=int(n_hot),
+            hot_format=hot_format,
+            L=int(xort_l),
+            act=act,
+            gu_layout=gu_layout,
+            swiglu_limit=float(swiglu_limit),
+            swiglu_alpha=float(swiglu_alpha),
+            gu_w_hot=gu_w_hot,
+            gu_s_hot=gu_s_hot,
+            gu_b_hot=gu_b_hot,
+            gu_xort_packed=gu_xp,
+            gu_xort_meta=gu_xm,
+            dn_w_hot=dn_w_hot,
+            dn_s_hot=dn_s_hot,
+            dn_b_hot=dn_b_hot,
+            dn_xort_packed=dn_xp,
+            dn_xort_meta=dn_xm,
+            gu_bias=gu_bias,
+            dn_bias=dn_bias,
+        )
+    else:
+        gu_w = _concat_arrays(
+            [
+                weights[exp + "gate_proj.weight"],
+                weights[exp + "up_proj.weight"],
+            ],
+            axis=1,
+        )
+        gu_s = _concat_arrays(
+            [
+                weights[exp + "gate_proj.scales"],
+                weights[exp + "up_proj.scales"],
+            ],
+            axis=1,
+        )
+        gu_bias = _concat_arrays(
+            [
+                weights[exp + "gate_proj.bias"],
+                weights[exp + "up_proj.bias"],
+            ],
+            axis=1,
+            dtype=f16_dtype,
+        )
+        dn_w = weights[exp + "down_proj.weight"]
+        dn_s = weights[exp + "down_proj.scales"]
+        dn_bias = _as_dtype(weights[exp + "down_proj.bias"], f16_dtype)
 
     in_ln_w = weights[p + "input_layernorm.weight"]
     pa_ln_w = weights[p + "post_attention_layernorm.weight"]
@@ -466,12 +656,13 @@ def pack_gpt_oss_layer_tensors(
         "r_bits": r_bits,
         "r_gs": r_gs,
         "_r_quant_checked": bool(r_quant),
+        "omx_moe": omx_moe,
         "gu_w": gu_w,
         "gu_s": gu_s,
         "gu_bias": gu_bias,
-        "dn_w": weights[p + "mlp.experts.down_proj.weight"],
-        "dn_s": weights[p + "mlp.experts.down_proj.scales"],
-        "dn_bias": _as_dtype(weights[p + "mlp.experts.down_proj.bias"], f16_dtype),
+        "dn_w": dn_w,
+        "dn_s": dn_s,
+        "dn_bias": dn_bias,
     }
 
 
@@ -632,6 +823,9 @@ class FastGptOssModel:
         self._cold_lm_head: dict[str, Any] | None = None
         self._last_hf_2d: Any | None = None
         self.allow_quantized_router = bool(allow_quantized_router)
+        self.omx_xort_meta = validate_omx_xort_metadata(
+            self.raw_config, num_layers=self.num_layers, num_experts=self.num_local_experts,
+        )
         self._load(
             vocab_out=vocab_out,
             vocab_remap_npz=vocab_remap_npz,
@@ -663,7 +857,8 @@ class FastGptOssModel:
         self._moe_nax_bm64_min_tokens = MOE_NAX_BM64_MIN_TOKENS
         self._nax_params_cache: dict[tuple[int, int], Any] = {}
         self._fast_all_quant = bool(
-            self.emb_quant
+            self.omx_xort_meta is None
+            and self.emb_quant
             and self.lm_quant
             and all(ld["qkv_quant"] and ld["o_quant"] and ld["r_quant"] for ld in self.layers)
         )
@@ -930,6 +1125,11 @@ class FastGptOssModel:
                     f32_dtype=mx.float32,
                     bf16_dtype=mx.bfloat16,
                     allow_quantized_router=allow_quantized_router,
+                    omx_xort_meta=self.omx_xort_meta,
+                    num_local_experts=self.num_local_experts,
+                    intermediate_size=self.d_ff,
+                    swiglu_limit=self.config.swiglu_limit,
+                    swiglu_alpha=self.config.swiglu_alpha,
                 )
                 for k_drop in [k for k in pending.keys() if k.startswith(pref)]:
                     del pending[k_drop]
@@ -1496,6 +1696,24 @@ class FastGptOssModel:
         import mlx.core as mx
 
         n_tok = int(pn_2d.shape[0])
+        omx_moe = ld.get("omx_moe")
+        if omx_moe is not None:
+            omx_chunk = 128
+            if n_tok <= omx_chunk:
+                return omx_moe(pn_2d, inds_2d, scores_2d, residual=h_2d)
+            outs_omx: list[Any] = []
+            for s0 in range(0, n_tok, omx_chunk):
+                s1 = min(n_tok, s0 + omx_chunk)
+                outs_omx.append(
+                    omx_moe(
+                        pn_2d[s0:s1],
+                        inds_2d[s0:s1],
+                        scores_2d[s0:s1],
+                        residual=h_2d[s0:s1],
+                    )
+                )
+            return mx.concatenate(outs_omx, axis=0)
+
         if self._kernels is None:
             return self._moe_gather_qmm_nax(pn_2d, h_2d, inds_2d, scores_2d, ld)
 
@@ -1670,6 +1888,13 @@ class FastGptOssModel:
                 h = self._add_resid_bf16_c(h, o_out)
 
                 pn, inds, scores = self._route_f32(h, ld)
+                if ld.get("omx_moe") is not None:
+                    h = self._moe_forward(
+                        pn.reshape(1, self.H), h.reshape(1, self.H),
+                        inds.reshape(1, self.num_experts_per_tok),
+                        scores.reshape(1, self.num_experts_per_tok), ld,
+                    ).reshape(1, 1, self.H)
+                    continue
                 exp_ids = inds[0].astype(mx.uint32)
                 gu = mx.gather_qmm(  # guard: allow-lhs-indices guard: allow-unsorted-qmm
                     pn.reshape(1, 1, 1, self.H),
