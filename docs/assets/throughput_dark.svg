@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 310" width="920" height="310" role="img" aria-label="fast-silicon batch speedup versus stock MLX on Base M5">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 310" width="920" height="310" role="img" aria-label="Full Silicon batch speedup versus stock MLX on Base M5">
   <rect width="920" height="310" rx="8" fill="#0d1117" stroke="#30363d"/>
-  <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#e6edf3">fast-silicon vs. Stock MLX on Base M5 (Batch Throughput Multiplier)</text>
+  <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#e6edf3">Full Silicon vs. Stock MLX on Base M5 (Batch Throughput Multiplier)</text>
   <text x="24" y="54" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Measured on Base M5 (24 GB, macOS 27.2.1); dashed line marks 1.0x stock MLX baseline.</text>
 
   <!-- 1.0x reference line at x = 265 + 24 = 289 (scale: 24px per 1.0x) -->

@@ -11,8 +11,8 @@ Runs short batches on the 16-core Apple Neural Engine (ANE) and long or tiny que
 ## Quickstart (~1.8-2.4 GB prebuilt download)
 
 ```bash
-git clone https://github.com/mikewolfd/fast-silicon
-cd fast-silicon
+git clone https://github.com/mikewolfd/full-silicon
+cd full-silicon
 uv sync --python 3.13 --package fast-pplx --inexact
 make -C packages/fast-pplx native
 

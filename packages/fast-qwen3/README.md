@@ -11,8 +11,8 @@ Zero telemetry, no account, and runs 100% offline after initial weight download 
 ## Quickstart (~3.3 GB default 4B model)
 
 ```bash
-git clone https://github.com/mikewolfd/fast-silicon
-cd fast-silicon
+git clone https://github.com/mikewolfd/full-silicon
+cd full-silicon
 uv sync --python 3.13 --package fast-qwen3 --inexact
 
 .venv/bin/fast-qwen3 setup-weights --model-dir 4b --allow-download

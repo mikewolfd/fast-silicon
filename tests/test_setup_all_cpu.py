@@ -196,11 +196,16 @@ def test_sync_from_siblings_transform_content_markdown_links_and_idempotence() -
     twice = sync_mod._transform_content("fast-gemma4", "README.md", once)
     assert twice == once
 
-    # Deeper nested markdown path rewrites `../../fast-silicon/` to `../../../...`
+    # Deeper nested markdown path rewrites `../../fast-silicon/` and `../../full-silicon/` to `../../../...`
     nested_src = b"See [Guide](../../fast-silicon/docs/BENCHMARKS.md#top) and [Ref][r]\n\n[r]: ../../fast-silicon/#root\n"
     nested_once = sync_mod._transform_content("fast-gemma4", "docs/guide.md", nested_src)
     assert nested_once.decode("utf-8") == "See [Guide](../../../docs/BENCHMARKS.md#top) and [Ref][r]\n\n[r]: ../../../#root\n"
     assert sync_mod._transform_content("fast-gemma4", "docs/guide.md", nested_once) == nested_once
+
+    full_src = b"See [Guide](../../full-silicon/docs/BENCHMARKS.md#top) and [Ref][r]\n\n[r]: ../../full-silicon/#root\n"
+    full_once = sync_mod._transform_content("fast-gemma4", "docs/guide.md", full_src)
+    assert full_once.decode("utf-8") == "See [Guide](../../../docs/BENCHMARKS.md#top) and [Ref][r]\n\n[r]: ../../../#root\n"
+    assert sync_mod._transform_content("fast-gemma4", "docs/guide.md", full_once) == full_once
 
     # pyproject.toml workspace transform
     py_raw = b'fast-shared = { path = "../fast-shared", editable = true }\n'

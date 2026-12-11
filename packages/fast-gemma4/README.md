@@ -11,8 +11,8 @@ Zero telemetry, no account, and runs 100% offline after initial weight download 
 ## Quickstart
 
 ```bash
-git clone https://github.com/mikewolfd/fast-silicon
-cd fast-silicon
+git clone https://github.com/mikewolfd/full-silicon
+cd full-silicon
 uv sync --python 3.13 --package fast-gemma4 --inexact
 
 .venv/bin/gemma4 setup-weights --skip-early14   # GPU-only weights (~4.2-4.4 GB); omit flag to add Early14 ANE (~5.4 GB total; requires Xcode CLT + make -C packages/fast-gemma4 native)

@@ -20,8 +20,8 @@ Raw multi-column table crops often drop alignment pipes or collapse adjacent cel
 ## Quickstart
 
 ```bash
-git clone https://github.com/mikewolfd/fast-silicon
-cd fast-silicon
+git clone https://github.com/mikewolfd/full-silicon
+cd full-silicon
 uv sync --python 3.13 --package fast-ocr --inexact
 ```
 

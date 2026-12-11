@@ -1,6 +1,6 @@
 # fast-worker
 
-Zero-dependency, hardware-aware multi-machine job queue for [`fast-silicon`](https://github.com/mikewolfd/fast-silicon). Manages separate GPU, CPU, and ANE queues across 1-to-N Apple Silicon (`M4` / `M5+`) and Linux (`x86_64` / `ARM64`) machines with active sub-2ms host burden & Row-61 quiescence monitoring, verified OS core-tier placement, dynamic per-job/queue/node knobs, bounded HTTP workspace bundle sync, and non-blocking compatibility with legacy `fcntl.flock` GPU lockfiles.
+Zero-dependency, hardware-aware multi-machine job queue for [`Full Silicon`](https://github.com/mikewolfd/full-silicon). Manages separate GPU, CPU, and ANE queues across 1-to-N Apple Silicon (`M4` / `M5+`) and Linux (`x86_64` / `ARM64`) machines with active sub-2ms host burden & Row-61 quiescence monitoring, verified OS core-tier placement, dynamic per-job/queue/node knobs, bounded HTTP workspace bundle sync, and non-blocking compatibility with legacy `fcntl.flock` GPU lockfiles.
 
 Runs 100% locally over loopback or LAN/Tailscale/SSH-tunnels using Python 3.12+ stdlib only (`sqlite3` WAL, `ThreadingHTTPServer`, `urllib.request`, `ctypes`, `fcntl`, `tarfile`)—zero external broker daemons, zero `mlx`, zero `numpy`, and `< 10 ms` bare import latency.
 
@@ -18,7 +18,7 @@ On a single Mac or Linux host, `fast-worker run` and `fast-worker submit` automa
 ```bash
 # Install editable (works on both Apple Silicon macOS and MLX-free Linux)
 pip install -e packages/fast-worker
-# Or inside the fast-silicon workspace:
+# Or inside the full-silicon workspace:
 uv sync --extra dev
 
 # Strict Row-61 benchmark (drains/pauses CPU jobs, verifies 0 external contenders & AGX < 5%)
@@ -61,7 +61,7 @@ fast-worker up \
 fast-worker agent \
   --coordinator http://<coord-ip>:7842 \
   --token-file "$HOME/.config/fast-worker/token" \
-  --base-repo-dir "$HOME/Work/fast-silicon" \
+  --base-repo-dir "$HOME/Work/full-silicon" \
   --tag m5-base
 
 # Submit to a specific remote hardware tier with preflight check, bundle sync (+ APFS CoW overlay & --include for scratch/), & artifacts

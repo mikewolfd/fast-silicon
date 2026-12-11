@@ -1,10 +1,10 @@
-# Contributing to `fast-silicon`
+# Contributing to `Full Silicon` (`full-silicon`)
 
 ## Development setup
 
 ```bash
-git clone https://github.com/mikewolfd/fast-silicon
-cd fast-silicon
+git clone https://github.com/mikewolfd/full-silicon
+cd full-silicon
 uv sync --extra dev --extra extract --extra build
 ```
 

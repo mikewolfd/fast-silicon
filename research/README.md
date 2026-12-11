@@ -1,11 +1,11 @@
-# Fast-Silicon Research
+# Full Silicon Research
 
-Self-contained manuscripts, formal proofs, zero-dependency verification artifacts, and Apple Silicon empirical receipts backing the quantization, Mixture-of-Experts (MoE), and long-context KV-cache techniques developed in [`fast-silicon`](https://github.com/mikewolfd/fast-silicon).
+Self-contained manuscripts, formal proofs, zero-dependency verification artifacts, and Apple Silicon empirical receipts backing the quantization, Mixture-of-Experts (MoE), and long-context KV-cache techniques developed in [`Full Silicon`](https://github.com/mikewolfd/full-silicon).
 
 **Author:** Michael Deeb (TealWolf Consulting LLC, Washington, DC · `Michael.deeb@tealwolf.consulting` · [GitHub](https://github.com/mikewolfd) · [LinkedIn](https://www.linkedin.com/in/michael-deeb))  
 **AI Research Assistance:** Gemini Neon xHigh and Fable 5.2 Max (see each paper's *Acknowledgments and AI-Assistance Disclosure* section for full attribution and verification scope).  
 **Cross-Paper & Production Synthesis:**
-- [MATH_SYNTHESIS.md](MATH_SYNTHESIS.md) — Executive theorem-to-code ledger mapping Papers 1–8 and 12 mathematical pillars onto `fast-silicon` production kernels, hardware-verified `KILL` boundaries, `B > 8` batching traps, and open conjectures.
+- [MATH_SYNTHESIS.md](MATH_SYNTHESIS.md) — Executive theorem-to-code ledger mapping Papers 1–8 and 12 mathematical pillars onto `Full Silicon` production kernels, hardware-verified `KILL` boundaries, `B > 8` batching traps, and open conjectures.
 - [ARCHITECTURE_MATH.md](ARCHITECTURE_MATH.md) — Step-by-step equation-by-equation mathematical breakdown of all 6 core production architecture families (`fast-qwen4`, `fast-qwen3`, `fast-gemma4`, `fast-ocr`, Embeddings / `.vpack v3`, and `fast-decision-models`), with exact `file:line` citations, proofs, conditional scaling laws, and known breakpoints.
 - [style-guide/](style-guide/README.md) — Empirical research style guide ([`STYLE_GUIDE.md`](style-guide/STYLE_GUIDE.md)), annotated exemplar dissections and Before→After rewrites ([`EXAMPLES.md`](style-guide/EXAMPLES.md)), and ready-to-compile Track A (Math/IT) & Track B (ML/Systems) LaTeX templates benchmarked against 51 top-cited OpenAlex/arXiv papers.
 

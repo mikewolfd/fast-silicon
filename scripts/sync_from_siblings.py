@@ -183,15 +183,20 @@ def _transform_markdown_links(text: str, *, sibling_prefix: str, package_dir: st
 def _transform_content(pkg: str, rel: str, raw: bytes) -> bytes:
     """Resolve sibling package references in the monorepo's directory layout."""
     if rel.endswith(".md"):
-        # Sibling READMEs link out to the adjacent fast-silicon checkout. The imported copy lives inside it.
-        sibling_prefix = "../" * len(Path(rel).parts) + "fast-silicon/"
-        if sibling_prefix.encode() in raw:
+        # Sibling READMEs link out to the adjacent full-silicon (or legacy fast-silicon) checkout.
+        # The imported copy lives inside the monorepo, so rewrite either prefix to relative monorepo paths.
+        depth_prefix = "../" * len(Path(rel).parts)
+        prefixes = (f"{depth_prefix}full-silicon/", f"{depth_prefix}fast-silicon/")
+        if any(p.encode() in raw for p in prefixes):
             package_dir = posixpath.dirname(f"packages/{pkg}/{rel}")
-            text = _transform_markdown_links(
-                raw.decode("utf-8"),
-                sibling_prefix=sibling_prefix,
-                package_dir=package_dir,
-            )
+            text = raw.decode("utf-8")
+            for sibling_prefix in prefixes:
+                if sibling_prefix in text:
+                    text = _transform_markdown_links(
+                        text,
+                        sibling_prefix=sibling_prefix,
+                        package_dir=package_dir,
+                    )
             return text.encode("utf-8")
     if pkg != "fast-shared" and rel == "pyproject.toml":
         text = raw.decode("utf-8")

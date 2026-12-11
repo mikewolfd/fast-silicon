@@ -1,4 +1,4 @@
-# CLAUDE.md — `fast-silicon`
+# CLAUDE.md — `Full Silicon` (`full-silicon`)
 
 See [`AGENTS.md`](AGENTS.md) for the complete workspace layout, `fast-worker` multi-machine scheduling guide, hardware invariants, and in-repo skills catalog.
 
