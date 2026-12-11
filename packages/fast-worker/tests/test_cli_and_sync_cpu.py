@@ -3692,6 +3692,7 @@ def test_strict_bench_quiescing_phase_and_probe_rejection_visibility_fs_392p(
             JobSpec.from_profile(
                 Profile.BENCH,
                 ["python", "bench.py"],
+                quiesce="strict",
                 est_sec=240.0,
                 label="strict-probe-demo",
             ),
@@ -3884,7 +3885,7 @@ def test_cli_midrun_contention_flags_and_status_why_visibility_fs_k8ad(
             now=100.0,
         )
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "bench_live.py"], est_sec=120.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench_live.py"], quiesce="strict", est_sec=120.0),
             job_id="bench-live",
             now=100.0,
         )

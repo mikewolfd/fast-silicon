@@ -499,6 +499,8 @@ class BoPFAgedSJFPolicy:
         if critical:
             return AdmissionDecision(False, f"critical_pressure:{pressure_reason}")
         cltm_cooldown_reason: str | None = None
+        if pressured and job.quiesce == QuiesceMode.HEADROOM:
+            return AdmissionDecision(False, f"pressured_backpressure:{pressure_reason}")
         if pressured:
             is_swap_delta_only = pressure_reason.startswith("swap_delta(")
             is_cltm_only = pressure_reason.startswith("cltm_clamped(")
@@ -611,6 +613,30 @@ class BoPFAgedSJFPolicy:
         ext_contenders = int(tel.external_contenders) if tel.external_contenders is not None else 0
         agx_util = float(tel.agx_util_pct) if tel.agx_util_pct is not None else 0.0
         swap_delta = float(tel.swap_delta_10s_mib) if tel.swap_delta_10s_mib is not None else 0.0
+
+        if job.quiesce == QuiesceMode.HEADROOM:
+            if tel.idle_cpu_cores is None:
+                return AdmissionDecision(False, "cpu_headroom_unknown")
+            # A claim made since the sample may consume cores that still appear idle.
+            new_claim_cores = sum(
+                j.cpu_cores for j in active_jobs
+                if j.started_at is None or j.started_at >= tel.sampled_at
+            )
+            # Node and coordinator clocks may differ. Also cover unsampled reservations
+            # using the agent's own count from the same heartbeat.
+            new_claim_cores = max(new_claim_cores, active_cpu_cores - tel.active_cpu_cores)
+            available = min(
+                node.caps.cpu_cores - active_cpu_cores,
+                tel.idle_cpu_cores - new_claim_cores,
+            )
+            if available < job.cpu_cores:
+                return AdmissionDecision(False, f"cpu_headroom({max(0.0, available):.2f}<{job.cpu_cores})")
+            if (
+                job.workload_class in GPU_WORKLOAD_CLASSES
+                and not active_gpu
+                and agx_util >= STRICT_MAX_AGX_UTIL_PCT
+            ):
+                return AdmissionDecision(False, f"external_agx_busy({agx_util:.1f}%)")
 
         if is_strict:
             eff_max_strict_wait = (

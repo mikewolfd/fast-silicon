@@ -32,7 +32,7 @@ Before modifying model code or writing custom kernels:
    fast-worker run --profile cpu   --cpu-cores 2 -- .venv/bin/python -m pytest -q packages/fast-worker/tests
    # Legacy one-shot check: python3 scripts/ab_bench_harness.py --check-ps  (or: fast-bench-check --check-ps)
    ```
-   `fast-worker` (`packages/fast-worker`, pure stdlib, zero MLX) manages separate GPU, CPU, and ANE queues across 1-to-N Apple Silicon + Linux nodes, polls zero-sudo sub-2ms AGX/IOReport/UMA/Row-61 burden, enforces `BoPF` anti-starvation aging (`max_jumps`), drains/pauses CPU jobs before `quiesce=strict` (`--profile bench`) runs, demotes `demotable` CPU PGIDs via `taskpolicy -b/-B -p` (using `libproc.proc_listpgrppids`) under `quiesce=soft`, bridges `/tmp/m4_gpu_validation.lock` & `/tmp/m5_gpu_validation.lock` via non-blocking `flock`, and ships remote workloads via `--sync bundle` instead of ad-hoc push-SSH scripts.
+   `fast-worker` (`packages/fast-worker`, pure stdlib, zero MLX) manages separate GPU, CPU, and ANE queues across 1-to-N Apple Silicon + Linux nodes, polls zero-sudo sub-2ms AGX/IOReport/UMA/Row-61 burden, enforces `BoPF` anti-starvation aging (`max_jumps`), uses measured CPU headroom for `--profile bench`, and drains or pauses CPU jobs when debugging with `--quiesce strict`, demotes `demotable` CPU PGIDs via `taskpolicy -b/-B -p` (using `libproc.proc_listpgrppids`) under `quiesce=soft`, bridges `/tmp/m4_gpu_validation.lock` & `/tmp/m5_gpu_validation.lock` via non-blocking `flock`, and ships remote workloads via `--sync bundle` instead of ad-hoc push-SSH scripts.
 2. **Probe real GPU DRAM bandwidth, GEMM TFLOPS, and `Apple9` vs `Apple10+` (`NAX`) support:**
    ```bash
    python3 scripts/probe_silicon_ceilings.py          # or: fast-silicon-probe

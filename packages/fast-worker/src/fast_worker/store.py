@@ -2414,7 +2414,7 @@ class StateStore:
             # strict admission instead of staying forced-strict via workload_class.
             if (
                 "quiesce" in updates
-                and str(spec_dict.get("quiesce", "")).lower() in ("soft", "none")
+                and str(spec_dict.get("quiesce", "")).lower() in ("soft", "none", "headroom")
                 and str(spec_dict.get("workload_class", "")).lower() == "exclusive_bench"
             ):
                 spec_dict["workload_class"] = WorkloadClass.GPU_DECODE.value

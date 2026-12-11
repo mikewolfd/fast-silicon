@@ -157,8 +157,8 @@ def test_import_fast_worker_under_50ms_and_zero_heavy_deps() -> None:
 def test_profiles_and_validation_rules() -> None:
     bench = JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=12.0)
     assert bench.queue == "gpu"
-    assert bench.workload_class == WorkloadClass.EXCLUSIVE_BENCH
-    assert bench.quiesce == QuiesceMode.STRICT
+    assert bench.workload_class == WorkloadClass.GPU_DECODE
+    assert bench.quiesce == QuiesceMode.HEADROOM
     assert bench.core_tier == CoreTier.PERF
     assert bench.mem_gb == 12.0
     assert bench.dvfs_prewarm_hint is True
@@ -658,6 +658,7 @@ def test_heterogeneous_node_jump_isolation(tmp_path: Path) -> None:
             JobSpec.from_profile(
                 Profile.BENCH,
                 ["python", "strict.py"],
+                quiesce="strict",
                 est_sec=300.0,
                 mem_gb=8.0,
             ),
@@ -813,7 +814,7 @@ def test_phasegate_coexecution_matrix_and_strict_drain(tmp_path: Path) -> None:
     )
     active_bench = JobRecord(
         job_id="bench-1",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", mem_gb=8.0),
         state=JobState.RUNNING,
         node_id="m4-pro",
     )
@@ -853,7 +854,7 @@ def test_phasegate_coexecution_matrix_and_strict_drain(tmp_path: Path) -> None:
     )
     bench_incoming = JobRecord(
         job_id="bench-in",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], mem_gb=8.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], quiesce="strict", mem_gb=8.0),
     )
 
     # 1) gpu_decode blocks CPU jobs (default coexec_cpu_during_gpu_decode == 0).
@@ -912,7 +913,7 @@ def test_phasegate_coexecution_matrix_and_strict_drain(tmp_path: Path) -> None:
 
         # Now queue both a strict bench job and another CPU job.
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "b1.py"], mem_gb=8.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "b1.py"], quiesce="strict", mem_gb=8.0),
             job_id="b1",
             now=12.0,
         )
@@ -1473,7 +1474,7 @@ def test_p1_2_stale_strict_reservation_cleared_on_pause_claim_tune_and_not_befor
         assert c1_claim.job is not None and c1_claim.job.job_id == "c1"
 
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "b1.py"], mem_gb=8.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "b1.py"], quiesce="strict", mem_gb=8.0),
             job_id="b1",
             now=12.0,
         )
@@ -1517,7 +1518,7 @@ def test_p1_2_stale_strict_reservation_cleared_on_pause_claim_tune_and_not_befor
         # Case 3: Reserved job with not_before > now is treated as stale.
         store.submit_job(
             JobSpec.from_profile(
-                Profile.BENCH, ["python", "b2.py"], mem_gb=8.0, retries=1, retry_backoff_sec=50.0
+                Profile.BENCH, ["python", "b2.py"], quiesce="strict", mem_gb=8.0, retries=1, retry_backoff_sec=50.0
             ),
             job_id="b2",
             now=23.0,
@@ -1632,7 +1633,7 @@ def test_p1_4_strict_bench_drains_ane_and_gpu_without_livelock(tmp_path: Path) -
     )
     urgent_bench = JobRecord(
         job_id="bench-urgent",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], priority=-10, mem_gb=8.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", priority=-10, mem_gb=8.0),
     )
 
     # 1) Active gpu_decode (same gpu queue, max_concurrent=1, high managed AGX util):
@@ -1680,7 +1681,7 @@ def test_p1_4_strict_bench_drains_ane_and_gpu_without_livelock(tmp_path: Path) -
 
         # Queue both urgent exclusive_bench and lower-priority gpu_decode.
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], priority=-10, mem_gb=8.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", priority=-10, mem_gb=8.0),
             job_id="bench-1",
             now=12.0,
         )
@@ -1706,7 +1707,7 @@ def test_p1_4_strict_bench_drains_ane_and_gpu_without_livelock(tmp_path: Path) -
         g_claim = store.claim_next_job("m4-pro", now=17.0)
         assert g_claim.job is not None and g_claim.job.job_id == "gpu-1"
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], priority=-10, mem_gb=8.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], quiesce="strict", priority=-10, mem_gb=8.0),
             job_id="bench-2",
             now=18.0,
         )
@@ -1999,7 +2000,7 @@ def test_p2_8_strict_from_dict_bools_validation_errors_and_null_telemetry() -> N
     node = NodeRecord(node_id="m4-pro", caps=_m4_pro_caps(), telemetry=raw_none_tel)
     bench = JobRecord(
         job_id="b1",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "b.py"], mem_gb=4.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "b.py"], quiesce="strict", mem_gb=4.0),
     )
     q_gpu = QueueConfig(name="gpu", max_concurrent=1)
     assert policy.can_node_admit(node, q_gpu, bench, []).admitted is True
@@ -2140,7 +2141,7 @@ def test_strict_admits_when_only_pausable_cpu_jobs_paused_under_reserving_strict
     )
     bench = JobRecord(
         job_id="bench-strict",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", mem_gb=8.0),
     )
 
     # 1. Before agent enters RESERVING_STRICT (BUSY_MANAGED, active_jobs=1): still requires strict drain.
@@ -2250,7 +2251,7 @@ def test_strict_admits_when_only_pausable_cpu_jobs_paused_under_reserving_strict
         assert c_cpu.job is not None and c_cpu.job.job_id == "cpu-1"
 
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", mem_gb=8.0),
             job_id="bench-1",
             now=102.0,
         )
@@ -2296,7 +2297,7 @@ def test_strict_admits_when_only_pausable_cpu_jobs_paused_under_reserving_strict
             now=105.0,
         )
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], mem_gb=8.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], quiesce="strict", mem_gb=8.0),
             job_id="bench-2",
             now=106.0,
         )
@@ -2319,7 +2320,7 @@ def test_strict_admits_when_only_pausable_cpu_jobs_paused_under_reserving_strict
         assert node_reserved_b2 is not None and node_reserved_b2.reserved_strict_job_id == "bench-2"
         bench3 = JobRecord(
             job_id="bench-3",
-            spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench3.py"], mem_gb=8.0),
+            spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench3.py"], quiesce="strict", mem_gb=8.0),
         )
         dec_other = policy.can_node_admit(node_reserved_b2, q_gpu, bench3, [pausable_cpu])
         assert dec_other.admitted is False
@@ -2739,7 +2740,7 @@ def test_swap_delta_decoupling_for_normal_gpu_and_free_swap_floor() -> None:
     )
     strict_bench = JobRecord(
         job_id="b-strict",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", mem_gb=8.0),
     )
     cpu_job = JobRecord(
         job_id="c-1",
@@ -2857,11 +2858,11 @@ def test_mem_heavy_queue_admission_flock_independence_and_strict_drain() -> None
     )
     bench = JobRecord(
         job_id="bench-1",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", mem_gb=8.0),
     )
     active_bench = JobRecord(
         job_id="bench-run",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=8.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", mem_gb=8.0),
         state=JobState.RUNNING,
         node_id="m4",
     )
@@ -3383,7 +3384,7 @@ def test_fs_xa00_specific_pressure_reasons_not_shadowed_by_burden_pressured() ->
     q_gpu = QueueConfig(name="gpu", max_concurrent=1)
     bench = JobRecord(
         job_id="b-xa00",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], est_sec=120.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", est_sec=120.0),
         state=JobState.QUEUED,
         enqueued_at=100.0,
     )
@@ -3564,7 +3565,7 @@ def test_review_p0_p1_swap_total_zero_xa00_specificity_and_ane_alignment() -> No
     )
     strict_bench = JobRecord(
         job_id="b1",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], mem_gb=6.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", mem_gb=6.0),
     )
 
     # 2. Swapless host (swap_total_mib == 0.0, swap_free_mib == 0.0) MUST fail-open for ALL classes.
@@ -4175,6 +4176,7 @@ def test_fs_gxd3_contender_summary_and_promoted_strict_settling_anti_leapfrog(
         spec=JobSpec.from_profile(
             Profile.BENCH,
             ["python", "bench.py"],
+            quiesce="strict",
             est_sec=240.0,
             mem_gb=8.0,
             max_wait_sec=1800.0,
@@ -4277,7 +4279,7 @@ def test_fs_zk8k_exclusive_bench_cltm_strict_drain_cooldown_and_guards(
     bench_job = JobRecord(
         job_id="bench-rank1",
         spec=JobSpec.from_profile(
-            Profile.BENCH, ["python", "bench.py"], est_sec=180.0, mem_gb=6.0
+            Profile.BENCH, ["python", "bench.py"], quiesce="strict", est_sec=180.0, mem_gb=6.0
         ),
         state=JobState.QUEUED,
         enqueued_at=100.0,
@@ -4417,7 +4419,7 @@ def test_fs_zk8k_exclusive_bench_cltm_strict_drain_cooldown_and_guards(
         # Submit Rank-1 bench AND shorter gpu-cutter while gpu-1 heats GPU CLTM to 1.00
         store.submit_job(
             JobSpec.from_profile(
-                Profile.BENCH, ["python", "bench.py"], est_sec=180.0, mem_gb=6.0
+                Profile.BENCH, ["python", "bench.py"], quiesce="strict", est_sec=180.0, mem_gb=6.0
             ),
             job_id="bench-1",
             now=20.0,
@@ -4534,6 +4536,7 @@ def test_fs_zk8k_exclusive_bench_cltm_strict_drain_cooldown_and_guards(
             JobSpec.from_profile(
                 Profile.BENCH,
                 ["python", "bench_old.py"],
+                quiesce="strict",
                 est_sec=240.0,
                 mem_gb=6.0,
                 max_jumps=2,
@@ -4569,6 +4572,57 @@ def test_fs_zk8k_exclusive_bench_cltm_strict_drain_cooldown_and_guards(
         store_j.close()
 
 
+def test_bench_headroom_claim_and_tune(tmp_path: Path) -> None:
+    node_id = "cpu-headroom"
+    telemetry = NodeTelemetry(
+        burden_state=BurdenState.CONTENDED_EXTERNAL, external_contenders=1,
+        idle_cpu_cores=13.0, sampled_at=10.0, free_uma_gb=32.0,
+    )
+    store = StateStore(tmp_path / "bench.db")
+    try:
+        store.register_node(node_id, _m4_pro_caps(), telemetry=telemetry, now=10.0)
+        default = JobSpec.from_profile(Profile.BENCH, ["bench"], cpu_threads=4)
+        store.submit_job(default, job_id="default", now=10.0)
+        claim = store.claim_next_job(node_id, now=10.5)
+        assert claim.job and claim.job.quiesce == QuiesceMode.HEADROOM
+        assert claim.job.cpu_cores == 4
+        store.complete_job("default", node_id, claim.job.fencing_token, JobState.SUCCEEDED, exit_code=0, now=10.75)
+        spec = JobSpec.from_profile(Profile.BENCH, ["bench"], quiesce="strict", cpu_threads=4)
+        store.submit_job(spec, job_id="four-thread", now=11.0)
+        assert store.claim_next_job(node_id, now=12.0).job is None
+        tuned = store.tune_job("four-thread", {"quiesce": "headroom"}, now=13.0)
+        assert tuned.cpu_cores == 4
+        assert tuned.workload_class == WorkloadClass.GPU_DECODE
+        claim = store.claim_next_job(node_id, now=14.0)
+        assert claim.job is not None and claim.job.quiesce == QuiesceMode.HEADROOM
+    finally:
+        store.close()
+
+
+def test_cpu_headroom_accounts_for_load_and_new_claims() -> None:
+    policy = BoPFAgedSJFPolicy()
+    job = JobRecord(job_id="incoming", spec=JobSpec.from_profile(
+        Profile.CPU, ["bench"], quiesce="headroom", cpu_cores=4,
+    ))
+    queue = QueueConfig(name="cpu", max_concurrent=4)
+    node = NodeRecord(node_id="cpu-headroom", caps=_m4_pro_caps(), telemetry=NodeTelemetry(
+        burden_state=BurdenState.CONTENDED_EXTERNAL, external_contenders=1, sampled_at=10.0,
+    ))
+    assert policy.can_node_admit(node, queue, job, []).reason == "cpu_headroom_unknown"
+    node.telemetry.idle_cpu_cores = 3.9
+    assert not policy.can_node_admit(node, queue, job, []).admitted
+    node.telemetry.idle_cpu_cores = 4.0
+    assert policy.can_node_admit(node, queue, job, []).admitted
+    running = JobRecord(job_id="new", spec=JobSpec.from_profile(Profile.CPU, ["work"]), started_at=11.0)
+    assert not policy.can_node_admit(node, queue, job, [running]).admitted
+    running.started_at = 9.0
+    assert not policy.can_node_admit(node, queue, job, [running]).admitted
+    node.telemetry.active_cpu_cores = 1
+    assert policy.can_node_admit(node, queue, job, [running]).admitted
+    node.telemetry.thermal_state = "critical"
+    assert not policy.can_node_admit(node, queue, job, []).admitted
+
+
 def test_tune_quiesce_soft_relaxes_exclusive_bench_fs_8yh1(tmp_path: Path) -> None:
     """fs-8yh1: tuning --quiesce soft|none on an exclusive_bench job relaxes strict admission."""
     store = StateStore(tmp_path / "fs8yh1.db")
@@ -4585,7 +4639,7 @@ def test_tune_quiesce_soft_relaxes_exclusive_bench_fs_8yh1(tmp_path: Path) -> No
             now=10.0,
         )
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "abba.py"], est_sec=180.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "abba.py"], quiesce="strict", est_sec=180.0),
             job_id="bench-stuck",
             now=11.0,
         )
@@ -4615,7 +4669,7 @@ def test_strict_reservation_distinguishes_transient_settle_vs_os_daemon_fs_fvof(
     queues = {"gpu": QueueConfig(name="gpu", max_concurrent=1)}
     strict_bench = JobRecord(
         job_id="bench-1",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "abba.py"], est_sec=180.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "abba.py"], quiesce="strict", est_sec=180.0),
         state=JobState.QUEUED,
         created_at=10.0,
         enqueued_at=10.0,
@@ -4724,6 +4778,7 @@ def test_lower_priority_strict_bench_does_not_steal_reservation_ahead_of_urgent_
             JobSpec.from_profile(
                 Profile.BENCH,
                 ["python", "bench.py"],
+                quiesce="strict",
                 priority=0,
                 mem_gb=6.0,
                 est_sec=240.0,
@@ -4841,7 +4896,7 @@ def test_lower_priority_strict_bench_does_not_steal_reservation_ahead_of_urgent_
 
 
 def test_profile_bench_quiesce_soft_relaxes_strict_external_contender_blocking_fs_p3jc() -> None:
-    """fs-p3jc: --profile bench --quiesce soft|none skips strict_external_contenders while default bench stays strict."""
+    """fs-p3jc: --profile bench --quiesce soft|none skips strict_external_contenders while explicit strict mode blocks."""
     policy = BoPFAgedSJFPolicy()
     queues = {"gpu": QueueConfig(name="gpu", max_concurrent=1)}
     contended_node = NodeRecord(
@@ -4856,12 +4911,12 @@ def test_profile_bench_quiesce_soft_relaxes_strict_external_contender_blocking_f
         ),
     )
 
-    # 1. Default --profile bench remains strict (exclusive_bench + strict) and blocks on external contenders.
-    default_spec = JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"])
-    assert default_spec.workload_class == WorkloadClass.EXCLUSIVE_BENCH
-    assert default_spec.quiesce == QuiesceMode.STRICT
-    default_job = JobRecord(job_id="bench-strict", spec=default_spec)
-    dec_strict = policy.can_node_admit(contended_node, queues["gpu"], default_job, [])
+    # Explicit strict mode blocks on external contenders.
+    strict_spec = JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict")
+    assert strict_spec.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+    assert strict_spec.quiesce == QuiesceMode.STRICT
+    strict_job = JobRecord(job_id="bench-strict", spec=strict_spec)
+    dec_strict = policy.can_node_admit(contended_node, queues["gpu"], strict_job, [])
     assert dec_strict.admitted is False
     assert "strict_external_contenders" in dec_strict.reason
 
@@ -4911,7 +4966,7 @@ def test_max_strict_wait_sec_degrades_rotating_contenders_and_keeps_hard_guards_
     # 1. Default max_strict_wait_sec=None stays strictly fail-closed even after 3+ hours.
     strict_default = JobRecord(
         job_id="bench-default",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"]),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict"),
         enqueued_at=1000.0,
     )
     node_rot = NodeRecord(
@@ -4934,7 +4989,7 @@ def test_max_strict_wait_sec_degrades_rotating_contenders_and_keeps_hard_guards_
     strict_bounded = JobRecord(
         job_id="bench-bounded",
         spec=JobSpec.from_profile(
-            Profile.BENCH, ["python", "bench.py"], max_strict_wait_sec=1800.0
+            Profile.BENCH, ["python", "bench.py"], quiesce="strict", max_strict_wait_sec=1800.0
         ),
         enqueued_at=1000.0,
     )
@@ -5009,7 +5064,7 @@ def test_max_strict_wait_sec_degrades_rotating_contenders_and_keeps_hard_guards_
             now=1000.0,
         )
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"]),
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict"),
             job_id="bench-node-opt",
             now=1000.0,
         )
@@ -5022,7 +5077,7 @@ def test_max_strict_wait_sec_degrades_rotating_contenders_and_keeps_hard_guards_
         store.update_node_config("m4-pro", {"max_strict_wait_sec": None}, now=2000.0)
         store.complete_job("bench-node-opt", "m4-pro", c_late.job.fencing_token, JobState.SUCCEEDED, 0, now=2001.0)
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"]),
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], quiesce="strict"),
             job_id="bench-tuned",
             now=2000.0,
         )
@@ -5168,6 +5223,7 @@ def test_fs_k8ad_midrun_contention_validity_and_rerun_on_contention(tmp_path: Pa
             JobSpec.from_profile(
                 Profile.BENCH,
                 ["python", "bench.py"],
+                quiesce="strict",
                 rerun_on_contention=1,
                 retry_backoff_sec=0.0,
             ),
@@ -5217,7 +5273,7 @@ def test_fs_k8ad_midrun_contention_validity_and_rerun_on_contention(tmp_path: Pa
         # and does not loop forever once budget is exhausted.
         store.update_queue("gpu", {"default_rerun_on_contention": 1}, now=1200.0)
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], retry_backoff_sec=0.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench2.py"], quiesce="strict", retry_backoff_sec=0.0),
             job_id="bench-rerun-q",
             now=1200.0,
         )
@@ -5300,6 +5356,7 @@ def test_fs_akyv_node_pin_blocker_hint_chip_gpu_family_and_relax_tune(tmp_path: 
         spec=JobSpec.from_profile(
             Profile.BENCH,
             ["python", "bench.py"],
+            quiesce="strict",
             max_wait_sec=1800.0,
             require={"node_id": "m4-pro"},
         ),
@@ -5338,6 +5395,7 @@ def test_fs_akyv_node_pin_blocker_hint_chip_gpu_family_and_relax_tune(tmp_path: 
         spec=JobSpec.from_profile(
             Profile.BENCH,
             ["python", "bench.py"],
+            quiesce="strict",
             max_wait_sec=1800.0,
             require={"node_id": "m4-pro", "min_mem_gb": 48.0},
         ),
@@ -5355,6 +5413,7 @@ def test_fs_akyv_node_pin_blocker_hint_chip_gpu_family_and_relax_tune(tmp_path: 
             JobSpec.from_profile(
                 Profile.BENCH,
                 ["python", "bench.py"],
+                quiesce="strict",
                 require={"node_id": "m4-pro", "os": "darwin"},
             ),
             job_id="j-relax",
@@ -5383,7 +5442,7 @@ def test_fs_yard_owner_offsets_fair_share_convergence_and_preemption_policy(
 
     # 2. Strict/bench jobs MUST reject preemptible=True.
     with pytest.raises(ValidationError):
-        JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], preemptible=True)
+        JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", preemptible=True)
 
     # 3. Owner priority offset changes rank order while explaining offset in status --why.
     store = StateStore(tmp_path / "yard_owners.db")
@@ -5493,7 +5552,7 @@ def test_fs_yard_owner_offsets_fair_share_convergence_and_preemption_policy(
 
         # Strict bench job is NEVER auto-preempted even by prio=-20.
         p_store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "strict.py"], priority=0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "strict.py"], quiesce="strict", priority=0),
             job_id="j-strict",
             now=3010.0,
         )

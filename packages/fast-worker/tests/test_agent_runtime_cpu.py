@@ -904,7 +904,7 @@ def test_strict_reservation_pauses_drains_evicts_quiesces_and_resumes(tmp_path: 
 
         cpu_pausable = _make_job("cpu-pause", profile=Profile.CPU, pausable=True)
         cpu_nonpausable = _make_job("cpu-drain", profile=Profile.CPU, pausable=False)
-        bench_job = _make_job("bench-1", profile=Profile.BENCH, min_free_mem_gb=6.0)
+        bench_job = _make_job("bench-1", profile=Profile.BENCH, quiesce="strict", min_free_mem_gb=6.0)
         client.jobs["bench-1"] = bench_job
 
         # Contender present during initial quiescence checks, cleared once evictor runs.
@@ -1132,7 +1132,7 @@ def test_direct_strict_claim_releases_when_eviction_or_quiescence_fails(tmp_path
     client = FakeCoordinatorClient()
     probe = FakeProbe()
     mock_exec = MockExecutor()
-    bench_job = _make_job("bench-direct", profile=Profile.BENCH, fencing_token=3)
+    bench_job = _make_job("bench-direct", profile=Profile.BENCH, quiesce="strict", fencing_token=3)
 
     dispatched = {"done": False}
 
@@ -1808,7 +1808,7 @@ def test_soft_pressure_single_authority_blocks_normal_but_admits_urgent_gpu(
             job_id="normal-gpu",
         )
         strict_urgent = store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["echo", "bench"], priority=-5, min_free_mem_gb=1.0),
+            JobSpec.from_profile(Profile.BENCH, ["echo", "bench"], quiesce="strict", priority=-5, min_free_mem_gb=1.0),
             job_id="strict-urgent",
         )
         time.sleep(0.15)
@@ -2311,7 +2311,7 @@ def test_strict_reservation_never_pauses_gpu_or_ane_jobs(tmp_path: Path) -> None
         fencing_token=1,
         attempts=1,
     )
-    bench_job = _make_job("bench-after-gpu", profile=Profile.BENCH)
+    bench_job = _make_job("bench-after-gpu", profile=Profile.BENCH, quiesce="strict")
     client.jobs["bench-after-gpu"] = bench_job
 
     stage = {"n": 0}
@@ -2463,6 +2463,7 @@ def test_agent_end_to_end_with_real_state_store_and_job_executor(tmp_path: Path)
         JobSpec.from_profile(
             Profile.BENCH,
             [sys.executable, "-c", "print('bench-ok')"],
+            quiesce="strict",
             est_sec=2.0,
         )
     )
@@ -2521,7 +2522,7 @@ def test_p0_1_strict_reservation_no_sigstop_sigcont_thrash_when_claim2_needs_dra
     mock_exec = MockExecutor()
 
     cpu_pausable = _make_job("cpu-pause-thrash", profile=Profile.CPU, pausable=True)
-    bench_job = _make_job("bench-after-drain", profile=Profile.BENCH)
+    bench_job = _make_job("bench-after-drain", profile=Profile.BENCH, quiesce="strict")
     client.jobs["bench-after-drain"] = bench_job
 
     claim_stage = {"n": 0}
@@ -2707,7 +2708,7 @@ def test_p1_3_eviction_failure_holds_contended_external_cooldown_without_hot_loo
     client = FakeCoordinatorClient()
     probe = FakeProbe()
     mock_exec = MockExecutor()
-    bench_job = _make_job("bench-cooldown", profile=Profile.BENCH, fencing_token=6)
+    bench_job = _make_job("bench-cooldown", profile=Profile.BENCH, quiesce="strict", fencing_token=6)
 
     evict_calls = {"count": 0}
 
@@ -2819,7 +2820,7 @@ def test_p1_4_direct_strict_precheck_handles_409_shutdown_and_cancel_promptly(
                 reason="server_busy",
             )
 
-    job_a = _make_job("bench-409", profile=Profile.BENCH, fencing_token=2)
+    job_a = _make_job("bench-409", profile=Profile.BENCH, quiesce="strict", fencing_token=2)
     sent_a = {"done": False}
     client_a.claim_handler = lambda n, ttl, tel: (
         ClaimResult(job=job_a)
@@ -2886,7 +2887,7 @@ def test_p1_4_direct_strict_precheck_handles_409_shutdown_and_cancel_promptly(
                 reason="server_busy",
             )
 
-    job_b = _make_job("bench-shut", profile=Profile.BENCH, fencing_token=3)
+    job_b = _make_job("bench-shut", profile=Profile.BENCH, quiesce="strict", fencing_token=3)
     sent_b = {"done": False}
     client_b.claim_handler = lambda n, ttl, tel: (
         ClaimResult(job=job_b)
@@ -2916,7 +2917,7 @@ def test_p1_4_direct_strict_precheck_handles_409_shutdown_and_cancel_promptly(
 
     # Subtest C: cancel_requested during slow eviction -> completes as CANCELLED (no release).
     client_c = FakeCoordinatorClient()
-    job_c = _make_job("bench-cancel", profile=Profile.BENCH, fencing_token=4)
+    job_c = _make_job("bench-cancel", profile=Profile.BENCH, quiesce="strict", fencing_token=4)
     sent_c = {"done": False}
     client_c.claim_handler = lambda n, ttl, tel: (
         ClaimResult(job=job_c)
@@ -3188,7 +3189,7 @@ def test_p2_7_hardening_guards(
         probe=FakeProbe(),
         executor=MockExecutor(),  # type: ignore[arg-type]
     )
-    strict_rb_job = _make_job("bench-spawn-fail", profile=Profile.BENCH)
+    strict_rb_job = _make_job("bench-spawn-fail", profile=Profile.BENCH, quiesce="strict")
     paused_handle = MockHandle(
         ExecutionSpec(job_id="cpu-paused-rb", cmd=["true"], pausable=True),
         pgid=60001,
@@ -3392,6 +3393,7 @@ def test_pausable_cpu_sigstop_strict_bench_and_sigcont_resume_real_store_and_exe
             JobSpec.from_profile(
                 Profile.BENCH,
                 [sys.executable, "-c", bench_script],
+                quiesce="strict",
                 est_sec=2.0,
                 mem_gb=8.0,
             ),
@@ -3559,6 +3561,7 @@ def test_zero_lock_preflight_fail_fast_timeout_and_success(tmp_path: Path) -> No
         bad_bench = _make_job(
             "bench-preflight-fail",
             profile=Profile.BENCH,
+            quiesce="strict",
             cwd=str(workdir),
             preflight_cmd="echo 'missing weights file' >&2; exit 7",
             fencing_token=3,
@@ -3619,6 +3622,7 @@ def test_zero_lock_preflight_fail_fast_timeout_and_success(tmp_path: Path) -> No
         slow_pf = _make_job(
             "bench-preflight-timeout",
             profile=Profile.BENCH,
+            quiesce="strict",
             cwd=str(workdir),
             timeout_sec=0.25,
             preflight_cmd="sleep 30",
@@ -4021,6 +4025,7 @@ def test_row61_receipt_git_state_and_valid_row61(tmp_path: Path) -> None:
     job_clean = _make_job(
         "row61-clean",
         profile=Profile.BENCH,
+        quiesce="strict",
         cwd=str(repo),
         cmd=[sys.executable, "-c", "print('bench ok')"],
     )
@@ -4059,7 +4064,7 @@ def test_row61_receipt_git_state_and_valid_row61(tmp_path: Path) -> None:
     probe_dirty = FakeProbe()
     probe_dirty.update_sample(swap_used_mib=50.0, agx_device_util_pct=0.5, gpu_cltm_clamped_frac=0.0)
     mock_exec_dirty = MockExecutor()
-    job_dirty = _make_job("row61-dirty", profile=Profile.BENCH, cwd=str(repo))
+    job_dirty = _make_job("row61-dirty", profile=Profile.BENCH, quiesce="strict", cwd=str(repo))
     sent_dirty = {"done": False}
     client_dirty.claim_handler = lambda n, ttl, tel: (
         ClaimResult(job=job_dirty)
@@ -4731,7 +4736,7 @@ def test_agent_p2_hardening_weights_log_shipper_flock_nonblocking_cltm_quiescenc
         gpu_cltm_clamped_frac=0.0,
     )
     rec_cltm = agent_rec._assemble_receipt(  # noqa: SLF001
-        entry=_ActiveJob(job=_make_job("j-cltm", profile=Profile.BENCH), fencing_token=1),
+        entry=_ActiveJob(job=_make_job("j-cltm", profile=Profile.BENCH, quiesce="strict"), fencing_token=1),
         exec_receipt=None,
         state=str(JobState.SUCCEEDED),
         exit_code=0,
@@ -4947,7 +4952,7 @@ def test_fs_zk8k_agent_strict_reservation_waits_for_cltm_cooldown_without_gpu_li
 
         # 2. Submit Rank-1 exclusive_bench + a shorter gpu_decode cutter.
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], est_sec=180.0, mem_gb=4.0),
+            JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", est_sec=180.0, mem_gb=4.0),
             job_id="bench-starved",
         )
         store.submit_job(
@@ -5375,7 +5380,7 @@ def test_strict_precheck_failure_clears_reserving_strict_before_release_heartbea
     client = FakeCoordinatorClient()
     probe = FakeProbe()
     mock_exec = MockExecutor()
-    bench_job = _make_job("bench-clear-reserving", profile=Profile.BENCH, fencing_token=9)
+    bench_job = _make_job("bench-clear-reserving", profile=Profile.BENCH, quiesce="strict", fencing_token=9)
 
     class _BusyEvictor:
         def evict(self, url: str, *, timeout_sec: float = 10.0) -> EvictionResult:
@@ -5467,6 +5472,7 @@ def test_rotating_macos_contenders_degrade_admission_and_annotate_receipt_fs_y6o
     spec = JobSpec.from_profile(
         Profile.BENCH,
         ["python", "bench.py"],
+        quiesce="strict",
         max_strict_wait_sec=10.0,
         est_sec=60.0,
     )
@@ -5592,7 +5598,7 @@ def test_agent_midrun_own_agx_valid_and_sustained_contender_invalidates_fs_k8ad(
 
     bench_clean = JobRecord(
         job_id="bench-own-agx",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], est_sec=60.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", est_sec=60.0),
         state=JobState.RUNNING,
         created_at=time.time() - 5.0,
         enqueued_at=time.time() - 5.0,
@@ -5684,7 +5690,7 @@ def test_agent_midrun_own_agx_valid_and_sustained_contender_invalidates_fs_k8ad(
 
     bench_bad = JobRecord(
         job_id="bench-midrun-bad",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], est_sec=60.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict", est_sec=60.0),
         state=JobState.RUNNING,
         created_at=time.time() - 5.0,
         enqueued_at=time.time() - 5.0,
@@ -6012,7 +6018,7 @@ def test_agent_midrun_mtl_compiler_service_preserves_valid_row61_fs_65t4(
 
     bench_job = JobRecord(
         job_id="bench-mtl-xpc",
-        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench_abba.py"], est_sec=60.0),
+        spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench_abba.py"], quiesce="strict", est_sec=60.0),
         state=JobState.RUNNING,
         created_at=time.time() - 5.0,
         enqueued_at=time.time() - 5.0,
@@ -6206,7 +6212,7 @@ def test_agent_aborts_reserving_strict_immediately_on_cancel_or_relax_fs_jkc4(
         )
 
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "strict.py"], priority=-5),
+            JobSpec.from_profile(Profile.BENCH, ["python", "strict.py"], quiesce="strict", priority=-5),
             job_id="job-strict-cancel",
         )
         store.submit_job(
@@ -6268,7 +6274,7 @@ def test_agent_aborts_reserving_strict_immediately_on_cancel_or_relax_fs_jkc4(
             message="brief mem job did not launch",
         )
         store.submit_job(
-            JobSpec.from_profile(Profile.BENCH, ["python", "strict2.py"], priority=-5),
+            JobSpec.from_profile(Profile.BENCH, ["python", "strict2.py"], quiesce="strict", priority=-5),
             job_id="job-strict-relax",
         )
         _wait_until(
@@ -6536,7 +6542,7 @@ def test_agent_auto_discovers_and_evicts_registered_loopback_server_fs_dfwu(
     queue_jobs: list[JobRecord] = [
         JobRecord(
             job_id="job-dfwu-strict",
-            spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"]),
+            spec=JobSpec.from_profile(Profile.BENCH, ["python", "bench.py"], quiesce="strict"),
             state=JobState.QUEUED,
         )
     ]
