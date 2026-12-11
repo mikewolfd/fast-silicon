@@ -1245,6 +1245,10 @@ All runs below execute against isolated, **unpatched stock MLX** virtual environ
 
 On December 11, 2026, the M4 Pro worker admitted the BGE-small and EmbeddingGemma-2 run with four requested CPU cores and four threads. CPU utilization was 24.24% at launch. Each of the eight arms indexed 1,500 documents with a fresh measurement and zero swap growth. The [W1 baseline](benchmarks/baselines/m4pro_48gb/w1_bge_emb2.json) uses the `bench` profile with `headroom` admission. Quiet-host Row-61 qualification is a separate measurement.
 
+For BGE-small and EmbeddingGemma-2, W1 times encoding raw NanoBEIR documents, NanoBEIR queries, and LegalBench-RAG passages. Docs/s divides the document and passage count by that elapsed time. Tok/s estimates the corpus token count at one token per four characters. The harness scores NanoBEIR rankings after the timer stops. [W1 harness](../scripts/bench_lib/showcase.py)
+
+BGE-small rose from **563.22 to 706.08 docs/s** across the two M4 Pro W1 captures (+25.4%), with nDCG@10 at 0.8280 in both. The older receipt does not record CPU headroom, so the two captures do not isolate the effect of the scheduling change. The base M5 W1 capture reached **763.07 docs/s**. [Earlier M4 Pro capture](benchmarks/baselines/m4pro_48gb/fast_silicon_showcase.json) · [Base M5 capture](benchmarks/baselines/m5_24gb/w1_bulk_indexing.json)
+
 | Host | Package | Arm | nDCG@10 | Docs/s | Tok/s | Peak GB | Speedup vs. Vanilla / Sorted Stock |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
 | **M4 Pro (`48 GB`)** | `public-bge-small` | `stock_vanilla` / `stock_length_sorted` | `0.8275` / `0.8275` | `113.24` / `132.86` | `35,034` / `41,105` | `3.36` / `3.28` | `1.00×` / `1.00×` |
