@@ -44,6 +44,7 @@ class QuiesceMode(StrEnum):
 
     NONE = "none"
     SOFT = "soft"
+    HEADROOM = "headroom"
     STRICT = "strict"
 
 
@@ -156,8 +157,8 @@ RECEIPT_SCHEMA_VERSION = "fast-worker.receipt.v1"
 PROFILE_PRESETS: dict[Profile, dict[str, Any]] = {
     Profile.BENCH: {
         "queue": "gpu",
-        "workload_class": WorkloadClass.EXCLUSIVE_BENCH,
-        "quiesce": QuiesceMode.STRICT,
+        "workload_class": WorkloadClass.GPU_DECODE,
+        "quiesce": QuiesceMode.HEADROOM,
         "core_tier": CoreTier.PERF,
         "cpu_cores": 1,
         "mem_gb": 8.0,
@@ -497,17 +498,11 @@ def apply_profile(
             if value is None and key in merged:
                 continue
             merged[key] = value
-    # fs-p3jc: When caller explicitly relaxes --profile bench to --quiesce soft|none without
-    # pinning --class exclusive_bench, relax workload_class to gpu_decode so scheduler/agent
-    # honor soft quiescence instead of enforcing strict_external_contenders (parity with tune).
-    if (
-        prof == Profile.BENCH
-        and explicit_wc is None
-        and merged.get("workload_class") == WorkloadClass.EXCLUSIVE_BENCH
-    ):
-        q_val = _coerce_enum_soft(QuiesceMode, merged.get("quiesce"))
-        if q_val in (QuiesceMode.SOFT, QuiesceMode.NONE):
-            merged["workload_class"] = WorkloadClass.GPU_DECODE
+    if prof == Profile.BENCH:
+        if explicit_wc is None and merged["quiesce"] == QuiesceMode.STRICT:
+            merged["workload_class"] = WorkloadClass.EXCLUSIVE_BENCH
+        elif explicit_wc == WorkloadClass.EXCLUSIVE_BENCH and overrides.get("quiesce") is None:
+            merged["quiesce"] = QuiesceMode.STRICT
     return merged
 
 
@@ -593,6 +588,15 @@ class JobSpec:
 
         if self.cpu_threads is None and _is_real_int(self.cpu_cores):
             self.cpu_threads = max(0, self.cpu_cores)
+
+        # Account for the actual thread budget even if only --cpu-threads was supplied.
+        if (
+            self.quiesce == QuiesceMode.HEADROOM
+            and _is_real_int(self.cpu_cores)
+            and self.cpu_cores >= 0
+            and _is_real_int(self.cpu_threads)
+        ):
+            self.cpu_cores = max(1, self.cpu_cores, self.cpu_threads)
 
         if (
             self.max_wait_sec is None
@@ -776,6 +780,11 @@ class JobSpec:
             _raise_validation("pausable must be a boolean")
         if not isinstance(self.preemptible, bool):
             _raise_validation("preemptible must be a boolean")
+        if (
+            self.quiesce == QuiesceMode.HEADROOM
+            and self.workload_class == WorkloadClass.EXCLUSIVE_BENCH
+        ):
+            _raise_validation("exclusive_bench requires strict admission; omit --class with --quiesce headroom")
         if self.preemptible and (
             self.workload_class == WorkloadClass.EXCLUSIVE_BENCH
             or self.quiesce == QuiesceMode.STRICT
@@ -1835,6 +1844,7 @@ class NodeTelemetry:
     active_gpu_slots: int = 0
     active_ane_slots: int = 0
     sampled_at: float = 0.0
+    idle_cpu_cores: float | None = None
 
     def __post_init__(self) -> None:
         self.burden_state = _coerce_enum_soft(BurdenState, self.burden_state)
@@ -1842,6 +1852,7 @@ class NodeTelemetry:
     def to_dict(self) -> dict[str, Any]:
         return {
             "burden_state": str(self.burden_state),
+            "idle_cpu_cores": self.idle_cpu_cores,
             "free_uma_gb": (
                 float(self.free_uma_gb) if self.free_uma_gb is not None else None
             ),
@@ -2001,6 +2012,7 @@ class NodeTelemetry:
 
         return cls(
             burden_state=burden_state,
+            idle_cpu_cores=_parse_float(data.get("idle_cpu_cores"), "idle_cpu_cores", allow_none=True),
             free_uma_gb=_parse_float(
                 data.get("free_uma_gb"), "free_uma_gb", allow_none=True
             ),
@@ -2723,6 +2735,9 @@ def compute_valid_row61(
     """
     data: Mapping[str, Any] = receipt.to_dict() if isinstance(receipt, JobReceipt) else receipt
     if not isinstance(data, Mapping):
+        return False
+
+    if data.get("quiesce_mode") == QuiesceMode.HEADROOM:
         return False
 
     raw_extra = data.get("extra")

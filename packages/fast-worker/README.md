@@ -86,7 +86,7 @@ All per-job, per-queue, and per-node knobs are persisted in SQLite WAL and adjus
 
 | Profile | Queue | `workload_class` | `quiesce` | `core_tier` | `mem_gb` / `min_free_mem_gb` | Default Behavior |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`bench`** | `gpu` | `exclusive_bench` | `strict` | `perf` | `8.0` / `6.0` | Reserves node, pauses `pausable=True` CPU jobs (`SIGSTOP`), drains remaining CPU/GPU/ANE to `0`, evicts configured inference servers (`lifecycle.state == "UNLOADED"`), verifies Row-61 quiescence (`0` contenders, `AGX < 5%`, `swap_delta <= 0`), exports `FAST_WORKER_DVFS_PREWARM=1`, records `valid_row61` + `git_head` in `JobReceipt`. |
+| **`bench`** | `gpu` | `gpu_decode` | `headroom` | `perf` | `8.0` / `6.0` | Reserves the GPU slot and checks measured idle CPU capacity against the requested cores and threads. Enables DVFS prewarm. |
 | **`gpu`** | `gpu` | `gpu_decode` | `soft` | `perf` | `6.0` / `4.0` | Exclusive GPU slot + non-blocking legacy `flock`; blocks new CPU/mem-heavy admissions during `gpu_decode`/`gpu_train` (`coexec_cpu_during_gpu_decode=0`), allows bounded `demotable` CPU overlap during `gpu_prefill` (demoted PGID-wide via `taskpolicy -b/-B -p`). |
 | **`express`** | `gpu` | `gpu_decode` | `none` | `perf` | `4.0` / `2.0` | Short GPU unit tests (`est_sec=20s`, hard `60s` wall timeout) that jump ahead via SJF without camping on the GPU. |
 | **`cpu`** | `cpu` | `cpu_compute` | `none` | `auto` | `2.0` / `2.0` | Concurrent core- & UMA-budgeted pool (zero GPU lock); auto-injects `OMP`/`OPENBLAS`/`VECLIB`/`MKL`/`NUMEXPR_NUM_THREADS`; `demotable=True` by default, opt-in `--pausable`. |
@@ -95,6 +95,10 @@ All per-job, per-queue, and per-node knobs are persisted in SQLite WAL and adjus
 
 - **Scheduling (`BoPFAgedSJFPolicy`):** Non-clamping hyperbolic aging `max(1.0, est_sec) / (1 + waited / aging_half_life_sec)` prevents the FIFO collapse caused by `max(0, est - α·wait)`. Persisted per-job `jumps_suffered` (incremented strictly for same-queue, eligible waiters on the claiming node) guarantees anti-starvation promotion at `max_jumps` (default `4`) or `max_wait_sec`—including cross-priority promotion from `priority >= 1` into `0` while keeping urgent `priority < 0` able to preempt. Omitted `--est-sec` auto-calibrates from rolling median `(label, chip_family)` history in SQLite, and default wall-clock overrun caps (`max(3*est_sec, est_sec+600)`, opt-out via `--unbounded`) plus optional `--stall-timeout-sec` catch runaway or hung jobs early.
 - **DAG chaining, preflight & retries:** Chain stages natively with `--depends-on <job_id>` and `--on-dep-fail cancel|run`, fail fast outside GPU/ANE locks via `--preflight "<cmd>"`, deduplicate retries with `--dedupe-key`, and auto-discover cached Hugging Face / local weights on boot for `--prefer has_weights=...`. Default `node_id` uses an opaque leak-safe chip slug (`m4pro-48g-<short-hash>`) unless `--node-id` is set explicitly. Leases use monotonic `fencing_token`s (`409 FencingAbortError` immediately kills stale woken process groups), and `retry_on_lease_loss` defaults to `False`.
+
+For a four-thread benchmark, use `fast-worker run --profile bench --cpu-cores 4 -- COMMAND`. A background process using one core can coexist with the benchmark when four cores of capacity are available. For CPU-only work that can share the machine with other CPU jobs, use `--profile cpu --quiesce headroom --cpu-cores 4`. The worker accounts for outstanding claims and checks pressure and co-execution limits. See `status --why` for the reason a job is waiting.
+
+To investigate an unusual result, repeat the benchmark with `--quiesce strict`. This reserves the node and checks for external contenders. Headroom runs record launch CPU utilization and are ineligible for a quiet-host Row-61 receipt.
 
 ## Active Burden Monitoring, Placement & Legacy Interop
 

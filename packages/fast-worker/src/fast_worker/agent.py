@@ -1893,8 +1893,16 @@ class WorkerAgent:
 
         ext_contender_summary = format_contender_summary(assessment.quiescence.contenders)
 
+        idle_cpu_cores = None
+        if sample.cpu_util_pct is not None and 0.0 <= sample.cpu_util_pct <= 100.0:
+            idle_cpu_cores = self._hw.cpu_cores * (100.0 - sample.cpu_util_pct) / 100.0
+            if self._hw.cgroup_cpu_limit is not None:
+                quota_left = max(0.0, self._hw.cgroup_cpu_limit - snap["active_cpu_cores"])
+                idle_cpu_cores = min(idle_cpu_cores, quota_left)
+
         return NodeTelemetry(
             burden_state=state_val,
+            idle_cpu_cores=idle_cpu_cores,
             free_uma_gb=sample.free_uma_gb,
             swap_used_mib=float(sample.swap_used_mib) if sample.swap_used_mib is not None else 0.0,
             swap_free_mib=swap_free_mib,
@@ -3768,6 +3776,9 @@ class WorkerAgent:
             merged_extra["agx_recovery_count_delta"] = int(post_sample.agx_recovery_count) - int(
                 pre_sample.agx_recovery_count
             )
+        if job.quiesce == QuiesceMode.HEADROOM and pre_sample is not None:
+            merged_extra["cpu_util_start_pct"] = pre_sample.cpu_util_pct
+            merged_extra["requested_cpu_cores"] = job.cpu_cores
         if entry.git_dirty is True:
             merged_extra["git_dirty_note"] = "working tree had uncommitted tracked changes at launch"
         if extra:

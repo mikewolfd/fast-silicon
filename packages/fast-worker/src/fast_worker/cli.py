@@ -3139,11 +3139,12 @@ def _add_job_spec_flags(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--quiesce",
-        choices=("none", "soft", "strict"),
+        choices=("none", "soft", "headroom", "strict"),
         default=None,
         help=(
-            "Host quiescence mode (on --profile bench, 'soft' or 'none' relaxes "
-            "exclusive_bench to gpu_decode and skips strict external-contender blocking)."
+            "Bench defaults to headroom (gpu_decode). It starts when measured idle CPU "
+            "capacity covers the requested cores and threads. Use strict to debug "
+            "unusual results on a quiet machine."
         ),
     )
     parser.add_argument(
@@ -3596,7 +3597,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_queues_set.add_argument("--bopf-max-jumps", type=int, default=None)
     p_queues_set.add_argument(
         "--default-quiesce",
-        choices=("none", "soft", "strict"),
+        choices=("none", "soft", "headroom", "strict"),
         default=None,
     )
     p_queues_set.add_argument(
@@ -3691,7 +3692,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("--max-strict-wait-sec", type=float, default=None)
     p_tune.add_argument("--max-jumps", type=int, default=None)
     p_tune.add_argument("-q", "--queue", default=None)
-    p_tune.add_argument("--quiesce", choices=("none", "soft", "strict"), default=None)
+    p_tune.add_argument("--quiesce", choices=("none", "soft", "headroom", "strict"), default=None)
     p_tune.add_argument(
         "--core-tier",
         choices=("auto", "perf", "utility", "eff", "bg"),

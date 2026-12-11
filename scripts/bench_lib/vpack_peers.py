@@ -2671,19 +2671,14 @@ def _vpack_cpu_search_with_threads(
             out_s[:, :take] = cand_sc[:, :take]
         return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
-    out_i = np.full((q_n, int(k)), -1, dtype=np.int32)
-    out_s = np.full((q_n, int(k)), -1e30, dtype=np.float32)
-    for qi in range(q_n):
-        cids = cand_ids[qi, :eff_r]
-        cids = cids[cids >= 0]
-        if cids.size == 0:
-            continue
-        q_f16 = q_norm[qi].astype(np.float16).astype(np.float32)
-        rsc = (rr_store[cids].astype(np.float32) @ q_f16).astype(np.float32)
-        take = min(eff_k, int(cids.size))
-        order = np.lexsort((cids, -rsc))[:take]
-        out_i[qi, :take] = cids[order]
-        out_s[qi, :take] = rsc[order]
+    out_i, out_s = ck_mod.rerank_dense_fp16_candidates_fast(
+        q_norm.astype(np.float16).astype(np.float32),
+        rr_store,
+        cand_ids[:, :eff_r],
+        k=int(k),
+        cpu_backend=cpu_backend,
+        max_threads=max_threads,
+    )
     return (out_i[0], out_s[0]) if was_1d else (out_i, out_s)
 
 
