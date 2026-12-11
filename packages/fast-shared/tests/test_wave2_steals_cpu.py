@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import copy
 import fcntl
 import json
@@ -9,7 +11,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import threading
 import time
 
 import pytest
@@ -126,6 +127,32 @@ def test_locked_swap_window_samples_after_lock_acquire(tmp_path: Path, monkeypat
     assert info.finalize()["swap_delta_mib"] == -100.0
 
 
+@contextmanager
+def _contended_lock(
+    path: Path, monkeypatch: pytest.MonkeyPatch, before_release: Callable[[], None]
+) -> Iterator[None]:
+    """Release the prior holder only after the kernel confirms the waiter is blocked."""
+    flock = fcntl.flock
+    with path.open("wb") as holder, monkeypatch.context() as patch:
+        flock(holder, fcntl.LOCK_EX)
+        elapsed = 0.0
+        real_clock = time.perf_counter
+
+        def acquire(fd: int, operation: int) -> None:
+            nonlocal elapsed
+            if operation == fcntl.LOCK_EX:
+                with pytest.raises(BlockingIOError):
+                    flock(fd, operation | fcntl.LOCK_NB)
+                elapsed += 1.0
+                before_release()
+                flock(holder, fcntl.LOCK_UN)
+            flock(fd, operation)
+
+        patch.setattr(time, "perf_counter", lambda: real_clock() + elapsed)
+        patch.setattr(fcntl, "flock", acquire)
+        yield
+
+
 def test_locked_swap_window_excludes_pre_lock_ambient_swap_under_contention(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -136,44 +163,18 @@ def test_locked_swap_window_excludes_pre_lock_ambient_swap_under_contention(
     state = {"swap_mib": 1000.0}
     monkeypatch.setattr(bench_mod, "read_host_swap_used_mib", lambda: state["swap_mib"])
 
-    holder_locked = threading.Event()
-    waiter_started = threading.Event()
-    holder_release = threading.Event()
+    def finish_prior_work() -> None:
+        state["swap_mib"] = 3617.0
 
-    def _holder() -> None:
-        fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o666)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            holder_locked.set()
-            assert waiter_started.wait(timeout=5.0)
-            time.sleep(0.03)
-            # Simulate competing multi-GB process spiking host swap by +2,617 MiB before releasing lock.
-            state["swap_mib"] = 3617.0
-            holder_release.set()
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
-
-    t = threading.Thread(target=_holder)
-    t.start()
-    try:
-        assert holder_locked.wait(timeout=5.0)
-        waiter_started.set()
+    with _contended_lock(lock_file, monkeypatch, finish_prior_work):
         with locked_swap_window(lock_file, label="active_run") as info:
-            assert holder_release.is_set()
             assert info["swap_start_mib"] == 3617.0
-            # Simulate active run reclaiming 486.6 MiB swap during its own window.
             state["swap_mib"] = 3130.4
-            time.sleep(0.01)
             live = json.loads(json.dumps(info))
-            assert live["swap_start_mib"] == 3617.0
             assert live["swap_delta_mib"] == -486.6
-            assert live["hold_s"] >= 0.005
-    finally:
-        t.join(timeout=5.0)
 
     assert info["finalized"] is True
-    assert info["wait_s"] >= 0.02
+    assert info["wait_s"] >= 1.0
     assert info["swap_start_mib"] == 3617.0
     assert info["swap_end_mib"] == 3130.4
     assert info["swap_delta_mib"] == -486.6
@@ -330,27 +331,11 @@ def test_min_free_mem_gib_headroom_guard_and_zero_overhead_when_none(
     # 5. Post-lock ordering: waiter sees RAM freed by prior lock holder once lock is released.
     lock_post = tmp_path / "post_lock_headroom.lock"
     mem_state = {"avail": 2.5}
-    holder_ready = threading.Event()
-    waiter_go = threading.Event()
 
-    def _prior_holder() -> None:
-        hfd = os.open(str(lock_post), os.O_CREAT | os.O_RDWR, 0o666)
-        try:
-            fcntl.flock(hfd, fcntl.LOCK_EX)
-            holder_ready.set()
-            assert waiter_go.wait(timeout=5.0)
-            time.sleep(0.03)
-            # Prior holder finishes and releases 14 GiB of RAM before unlocking.
-            mem_state["avail"] = 16.5
-        finally:
-            fcntl.flock(hfd, fcntl.LOCK_UN)
-            os.close(hfd)
+    def free_prior_memory() -> None:
+        mem_state["avail"] = 16.5
 
-    th = threading.Thread(target=_prior_holder)
-    th.start()
-    try:
-        assert holder_ready.wait(timeout=5.0)
-        waiter_go.set()
+    with _contended_lock(lock_post, monkeypatch, free_prior_memory):
         with locked_swap_window(
             lock_post,
             label="after_holder",
@@ -358,9 +343,7 @@ def test_min_free_mem_gib_headroom_guard_and_zero_overhead_when_none(
             free_mem_reader=lambda: mem_state["avail"],
         ) as info_post:
             assert info_post["free_mem_gib_start"] == 16.5
-            assert info_post["wait_s"] >= 0.02
-    finally:
-        th.join(timeout=5.0)
+            assert info_post["wait_s"] >= 1.0
 
     # 6. Unavailable probe (None) degrades gracefully without raising.
     assert check_uma_headroom(10.0, reader=lambda: None) is None
