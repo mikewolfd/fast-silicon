@@ -2215,6 +2215,132 @@ def test_mtl_compiler_service_xpc_active_gpu_vs_idle_fs_65t4() -> None:
     assert rep_mixed.advisory_contenders[0].pid == 28094
 
 
+def test_cltm_off_exclusion_dvfs_guards_and_heavy_ml_quiescence_fs_sm9y() -> None:
+    """Verify CLTM OFF/IDLE exclusion, DVFS P0/starts_with_off guards, and heavy ML Python quiescence (fs-sm9y)."""
+    from fast_worker.telemetry import (
+        DarwinTelemetryProbe,
+        compute_cltm_clamped_frac,
+        resolve_dvfs_state_freq_mhz,
+    )
+    import ctypes
+    import fast_worker.placement as placement_mod
+
+    # 1. CLTM denominator skips OFF/IDLE ticks: 80% OFF + 20% P3_CLTM -> 1.00 (not 0.20).
+    assert compute_cltm_clamped_frac([("OFF", 80), ("P3_CLTM", 20)]) == pytest.approx(1.0)
+    assert compute_cltm_clamped_frac([("OFF", 80), ("IDLE", 20)]) == pytest.approx(0.0)
+    assert compute_cltm_clamped_frac(
+        [("OFF", 50), ("NO_CLTM", 30), ("P3_CLTM", 20)]
+    ) == pytest.approx(0.4)
+    assert compute_cltm_clamped_frac([("NO_CLTM", 100)]) == pytest.approx(0.0)
+    assert compute_cltm_clamped_frac([]) is None
+
+    # 2. DVFS P0 and starts_with_off table mapping guards.
+    table_with_off = [0.0, 338.0, 618.0, 1400.0]
+    assert resolve_dvfs_state_freq_mhz(table_with_off, "OFF", 0) == 0.0
+    assert resolve_dvfs_state_freq_mhz(table_with_off, "IDLE", 0) == 0.0
+    assert resolve_dvfs_state_freq_mhz(table_with_off, "P0", 0) == 0.0
+    assert resolve_dvfs_state_freq_mhz(table_with_off, "P1", 1) == 338.0
+    assert resolve_dvfs_state_freq_mhz(table_with_off, "P3", 3) == 1400.0
+    assert resolve_dvfs_state_freq_mhz(table_with_off, "P99", 1) is None
+
+    table_no_off = [338.0, 618.0, 1400.0]
+    assert resolve_dvfs_state_freq_mhz(table_no_off, "P0", 0) == 0.0
+    assert resolve_dvfs_state_freq_mhz(table_no_off, "P1", 0) == 338.0
+    assert resolve_dvfs_state_freq_mhz(table_no_off, "P2", 1) == 618.0
+    assert resolve_dvfs_state_freq_mhz(table_no_off, "P3", 2) == 1400.0
+    assert resolve_dvfs_state_freq_mhz(table_no_off, "P4", 0) is None
+
+    # 3. Heavy >= 1 GiB ML Python workers caught at >= 0.5% CPU; LSPs exempt from compute_worker.
+    heavy_ml_rss = ProcessInfo(
+        pid=51001,
+        ppid=1,
+        pgid=51001,
+        cpu_pct=0.8,
+        rss_mib=1536.0,
+        phys_footprint_mib=None,
+        command="/opt/repo/.venv/bin/python3 scripts/bench_suite.py --model qwen",
+    )
+    heavy_ml_phys = ProcessInfo(
+        pid=51002,
+        ppid=1,
+        pgid=51002,
+        cpu_pct=0.6,
+        rss_mib=200.0,
+        phys_footprint_mib=1280.0,
+        command="python3.12 -m mlx_vlm.generate --prompt hi",
+    )
+    light_ml = ProcessInfo(
+        pid=51003,
+        ppid=1,
+        pgid=51003,
+        cpu_pct=0.8,
+        rss_mib=256.0,
+        phys_footprint_mib=256.0,
+        command="python3 scripts/bench_suite.py",
+    )
+    heavy_non_ml = ProcessInfo(
+        pid=51004,
+        ppid=1,
+        pgid=51004,
+        cpu_pct=0.8,
+        rss_mib=1536.0,
+        phys_footprint_mib=None,
+        command="python3 -m http.server 8000",
+    )
+    lsp_py_low = ProcessInfo(
+        pid=51005,
+        ppid=1,
+        pgid=51005,
+        cpu_pct=18.0,
+        rss_mib=2048.0,
+        phys_footprint_mib=None,
+        command="python3 /opt/lsp/pyright-language-server --mlx-project --stdio",
+    )
+    lsp_bin_low = ProcessInfo(
+        pid=51006,
+        ppid=1,
+        pgid=51006,
+        cpu_pct=20.0,
+        rss_mib=1800.0,
+        phys_footprint_mib=None,
+        command="/Applications/Editor.app/Contents/Resources/bin/language_server --mlx",
+    )
+    lsp_high = ProcessInfo(
+        pid=51007,
+        ppid=1,
+        pgid=51007,
+        cpu_pct=50.0,
+        rss_mib=2048.0,
+        phys_footprint_mib=None,
+        command="python3 /opt/lsp/language_server --stdio",
+    )
+
+    assert classify_contender_process(heavy_ml_rss) == "compute_worker"
+    assert classify_contender_process(heavy_ml_phys) == "compute_worker"
+    assert classify_contender_process(light_ml) is None
+    assert classify_contender_process(heavy_non_ml) is None
+    assert classify_contender_process(lsp_py_low) is None
+    assert classify_contender_process(lsp_bin_low) is None
+    assert classify_contender_process(lsp_high) == "high_cpu_process"
+
+    # 4. DarwinTelemetryProbe.read_pid_footprint_mib uses shared RUSAGE_INFO_V6 (phys + neural).
+    mib = 1 << 20
+
+    class _MockLP:
+        def proc_pid_rusage(self, pid: Any, flavor: int, buf_ptr: Any) -> int:
+            if int(flavor) != placement_mod._RUSAGE_INFO_V6:
+                return -1
+            dst = ctypes.cast(buf_ptr, ctypes.POINTER(placement_mod._RusageInfoV6)).contents
+            dst.ri_phys_footprint = 64 * mib
+            dst.ri_neural_footprint = 32 * mib
+            return 0
+
+    probe = object.__new__(DarwinTelemetryProbe)
+    probe._libproc = _MockLP()
+    assert probe.read_pid_footprint_mib(4242) == pytest.approx(96.0)
+
+
+
 
 
 

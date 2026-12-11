@@ -6313,6 +6313,161 @@ def test_agent_aborts_reserving_strict_immediately_on_cancel_or_relax_fs_jkc4(
         store.close()
 
 
+def test_agent_ships_fail_loud_logs_on_sync_launch_and_artifact_errors_fs_sm9y(
+    tmp_path: Path,
+) -> None:
+    """Verify WorkerAgent ships '[fast-worker]' diagnostics into job logs on sync/launch/artifact errors (fs-sm9y)."""
+    from fast_worker.placement import HostPlacementCaps, NoopPlacement
+
+    client = FakeCoordinatorClient()
+    queue_jobs: list[JobRecord] = []
+
+    def _claim(node_id: str, lease_ttl_sec: float, telemetry: NodeTelemetry | None) -> ClaimResult:
+        with client.lock:
+            if queue_jobs:
+                rec = queue_jobs.pop(0)
+                rec.state = JobState.RUNNING
+                rec.node_id = node_id
+                rec.fencing_token += 1
+                client.jobs[rec.job_id] = rec
+                return ClaimResult(job=rec)
+        return ClaimResult(job=None, retry_after_sec=0.02)
+
+    client.claim_handler = _claim
+    probe = FakeProbe()
+    probe.update_sample(free_uma_gb=30.0, agx_device_util_pct=0.0)
+    probe.set_processes([])
+
+    class _SelectiveSyncer:
+        def __init__(self) -> None:
+            self.fail_materialize = False
+            self.fail_artifacts = False
+
+        def materialize_for_job(self, job: JobRecord, c: Any, work_root: Path) -> Path:
+            if self.fail_materialize:
+                raise RuntimeError("corrupt bundle payload")
+            wd = work_root / f"{job.job_id}_wd"
+            wd.mkdir(parents=True, exist_ok=True)
+            return wd
+
+        def collect_artifacts(
+            self, job: JobRecord, workdir: Path, c: Any, *, node_id: str, fencing_token: int
+        ) -> list[str]:
+            if self.fail_artifacts:
+                raise RuntimeError("artifact upload rejected")
+            return []
+
+        def cleanup_workdir(self, job: JobRecord, workdir: Path) -> None:
+            return None
+
+    syncer = _SelectiveSyncer()
+    noop_caps = HostPlacementCaps(
+        system="Linux",
+        cpu_cores=4,
+        perf_cores=4,
+        eff_cores=0,
+        has_taskpolicy=False,
+        has_caffeinate=False,
+        has_taskset=False,
+        has_ionice=False,
+        has_systemd_run=False,
+        mem_gb=32.0,
+    )
+    real_exec = JobExecutor(placement_backend=NoopPlacement(noop_caps))
+    agent = WorkerAgent(
+        client,
+        AgentConfig(
+            node_id="m4-sm9y",
+            state_dir=tmp_path / "agent",
+            legacy_gpu_lock_path=None,
+            claim_poll_sec=0.02,
+            burden_interval_sec=0.05,
+            lease_ttl_sec=5.0,
+        ),
+        probe=probe,
+        executor=real_exec,
+        syncer=syncer,
+    )
+    agent.start()
+    try:
+        # 1. Missing binary -> launch_error shipped into fast-worker logs.
+        missing_bin = str(tmp_path / "definitely_does_not_exist_bin")
+        with client.lock:
+            queue_jobs.append(
+                JobRecord(
+                    job_id="job-sm9y-launch-err",
+                    spec=JobSpec.from_profile(Profile.CPU, [missing_bin, "--version"]),
+                    state=JobState.QUEUED,
+                )
+            )
+        _wait_until(
+            lambda: any(c["job_id"] == "job-sm9y-launch-err" for c in client.completions),
+            timeout=5.0,
+            message="missing-binary job did not fail",
+        )
+        c_launch = next(c for c in client.completions if c["job_id"] == "job-sm9y-launch-err")
+        assert c_launch["state"] == "failed"
+        assert c_launch["exit_code"] is None
+        assert str(c_launch["failure_reason"]).startswith("launch_error:")
+        launch_logs = client.read_job_logs("job-sm9y-launch-err").data
+        assert "[fast-worker]" in launch_logs
+        assert "launch_error:" in launch_logs
+
+        # 2. Bad bundle / sync failure -> sync_error shipped into fast-worker logs.
+        syncer.fail_materialize = True
+        with client.lock:
+            queue_jobs.append(
+                JobRecord(
+                    job_id="job-sm9y-sync-err",
+                    spec=JobSpec.from_profile(Profile.CPU, [sys.executable, "-c", "print('x')"]),
+                    state=JobState.QUEUED,
+                )
+            )
+        _wait_until(
+            lambda: any(c["job_id"] == "job-sm9y-sync-err" for c in client.completions),
+            timeout=5.0,
+            message="sync-error job did not fail",
+        )
+        c_sync = next(c for c in client.completions if c["job_id"] == "job-sm9y-sync-err")
+        assert c_sync["state"] == "failed"
+        assert c_sync["exit_code"] is None
+        assert str(c_sync["failure_reason"]).startswith("sync_error:")
+        sync_logs = client.read_job_logs("job-sm9y-sync-err").data
+        assert "[fast-worker]" in sync_logs
+        assert "sync_error:RuntimeError:corrupt bundle payload" in sync_logs
+
+        # 3. Artifact collection failure -> artifact_error shipped into fast-worker logs.
+        syncer.fail_materialize = False
+        syncer.fail_artifacts = True
+        with client.lock:
+            queue_jobs.append(
+                JobRecord(
+                    job_id="job-sm9y-art-err",
+                    spec=JobSpec.from_profile(
+                        Profile.CPU,
+                        [sys.executable, "-c", "print('child-ok')"],
+                        artifacts=["out.txt"],
+                    ),
+                    state=JobState.QUEUED,
+                )
+            )
+        _wait_until(
+            lambda: any(c["job_id"] == "job-sm9y-art-err" for c in client.completions),
+            timeout=5.0,
+            message="artifact-error job did not fail",
+        )
+        c_art = next(c for c in client.completions if c["job_id"] == "job-sm9y-art-err")
+        assert c_art["state"] == "failed"
+        assert str(c_art["failure_reason"]).startswith("artifact_error:")
+        art_logs = client.read_job_logs("job-sm9y-art-err").data
+        assert "child-ok" in art_logs
+        assert "[fast-worker]" in art_logs
+        assert "artifact_error:RuntimeError:artifact upload rejected" in art_logs
+    finally:
+        agent.shutdown(grace_sec=0.5)
+
+
+
 
 
 

@@ -97,6 +97,18 @@ _COMPILER_TOOLCHAIN_BINS = frozenset(
 
 _METAL_XPC_COMPILER_BINS = frozenset({"mtlcompilerservice"})
 
+_HEAVY_PYTHON_ML_RSS_MIB: float = 1024.0  # 1 GiB
+_HEAVY_PYTHON_ML_TOKENS: tuple[str, ...] = (
+    "lora-venv",
+    "mlx",
+    "vlm",
+    "extract_",
+    "bench_",
+    "eval_",
+    "train_",
+    "benchmark_",
+)
+
 
 def _is_metal_xpc_compiler_process(low: str, cmd_base: str) -> bool:
     """Return True for macOS Metal XPC shader compiler daemons (ppid=1, outside job PGID)."""
@@ -494,20 +506,34 @@ def classify_contender_process(proc: ProcessInfo) -> str | None:
     ) and cpu >= 10.0:
         return "compiler_toolchain"
 
-    # 5. Compute / ML / test runners (>= 10.0%)
+    # 5. Compute / ML / test runners (>= 10.0%, or >= 1 GiB ML Python workers >= 0.5%)
+    # Exempt IDE language_server / language-server LSP backends from compute_worker
+    # (they remain governed by the >= 40% high_cpu_process rule below).
+    is_language_server = "language_server" in low or "language-server" in low
     is_python_bin = (
-        cmd_base == "python"
-        or cmd_base.startswith("python3")
+        cmd_base in ("python", "python3")
+        or cmd_base.startswith("python3.")
         or cmd_base.startswith("python2")
     )
-    is_compute_runner = (
+    mem_mib = max(
+        float(proc.rss_mib or 0.0),
+        float(proc.phys_footprint_mib or 0.0),
+    )
+    is_heavy_python_ml = (
+        is_python_bin
+        and not is_language_server
+        and mem_mib >= _HEAVY_PYTHON_ML_RSS_MIB
+        and cpu >= 0.5
+        and any(tok in low for tok in _HEAVY_PYTHON_ML_TOKENS)
+    )
+    is_compute_runner = not is_language_server and (
         "mlx" in low
         or "pytest" in low
         or "llama" in low
         or "coreml" in low
         or is_python_bin
     )
-    if is_compute_runner and cpu >= 10.0:
+    if (is_compute_runner and cpu >= 10.0) or is_heavy_python_ml:
         return "compute_worker"
 
     # 6. Electron / IDE UI helpers (>= 10.0%; advisory when <= ide_helper_block_cpu_pct and AGX idle)

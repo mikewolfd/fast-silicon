@@ -1407,12 +1407,21 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
 ) -> None:
     assert SAFE_WIRED_LIMIT_BYTES_ENV == "FAST_WORKER_SAFE_WIRED_LIMIT_BYTES"
 
-    # compute_safe_wired_limit_bytes clamps max_uma_fraction <= 0.78 and honors stricter caps.
-    expected_48g_78 = int(48.0 * 0.78 * (1 << 30))
+    # compute_safe_wired_limit_bytes uses piecewise 0.72..0.75 curve (Row 93) and honors stricter caps.
+    expected_24g_72 = int(24.0 * 0.72 * (1 << 30))
+    expected_36g_735 = int(36.0 * 0.735 * (1 << 30))
+    expected_48g_75 = int(48.0 * 0.75 * (1 << 30))
     expected_48g_70 = int(48.0 * 0.70 * (1 << 30))
-    assert compute_safe_wired_limit_bytes(48.0) == expected_48g_78
-    assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.95) == expected_48g_78
+    expected_24g_65 = int(24.0 * 0.65 * (1 << 30))
+    assert compute_safe_wired_limit_bytes(16.0) == int(16.0 * 0.72 * (1 << 30))
+    assert compute_safe_wired_limit_bytes(24.0) == expected_24g_72
+    assert compute_safe_wired_limit_bytes(24.0, max_uma_fraction=0.95) == expected_24g_72
+    assert compute_safe_wired_limit_bytes(24.0, max_uma_fraction=0.65) == expected_24g_65
+    assert compute_safe_wired_limit_bytes(36.0) == expected_36g_735
+    assert compute_safe_wired_limit_bytes(48.0) == expected_48g_75
+    assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.95) == expected_48g_75
     assert compute_safe_wired_limit_bytes(48.0, max_uma_fraction=0.70) == expected_48g_70
+    assert compute_safe_wired_limit_bytes(64.0) == int(64.0 * 0.75 * (1 << 30))
     assert compute_safe_wired_limit_bytes(None) is None
     assert compute_safe_wired_limit_bytes(0.0) is None
     assert compute_safe_wired_limit_bytes(float("nan")) is None
@@ -1428,7 +1437,7 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
         )
         assert env["TMPDIR"] == "/private/tmp"
         assert env[DVFS_PREWARM_ENV] == "1"
-        assert env[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_78)
+        assert env[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_75)
         assert env["NO_PROXY"] == "127.0.0.1,localhost"
 
     custom_env = build_child_env(
@@ -1474,7 +1483,7 @@ def test_child_env_hooks_tmpdir_no_proxy_and_safe_wired_limit(
     plan = DarwinTaskpolicyPlacement(m4_caps).plan(PlacementRequest(dvfs_prewarm_hint=True))
     assert plan.env_overrides["TMPDIR"] == "/private/tmp"
     assert plan.env_overrides["NO_PROXY"] == "127.0.0.1,localhost"
-    assert plan.env_overrides[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_78)
+    assert plan.env_overrides[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_48g_75)
     assert plan.env_overrides[DVFS_PREWARM_ENV] == "1"
 
     # End-to-end live subprocess verification through JobExecutor.
@@ -1759,10 +1768,10 @@ def test_build_child_env_and_executor_preserve_backend_plan_wired_limit(
 ) -> None:
     monkeypatch.delenv(SAFE_WIRED_LIMIT_BYTES_ENV, raising=False)
     expected_50 = int(48.0 * 0.50 * (1 << 30))
-    expected_78 = int(48.0 * 0.78 * (1 << 30))
+    expected_75 = int(48.0 * 0.75 * (1 << 30))
     explicit_kwarg = 16 * (1 << 30)
 
-    # Unit precedence: spec_env/base_env > explicit kwarg > plan_wired > fallback 0.78.
+    # Unit precedence: spec_env/base_env > explicit kwarg > plan_wired > fallback curve (0.75 on 48G).
     plan_env_50 = {SAFE_WIRED_LIMIT_BYTES_ENV: str(expected_50)}
     env_plan_wins = build_child_env(
         PlacementRequest(cpu_cores=1),
@@ -1801,7 +1810,7 @@ def test_build_child_env_and_executor_preserve_backend_plan_wired_limit(
         system="Darwin",
         host_ram_gb=48.0,
     )
-    assert env_fallback[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_78)
+    assert env_fallback[SAFE_WIRED_LIMIT_BYTES_ENV] == str(expected_75)
 
     # End-to-end: DarwinTaskpolicyPlacement(caps, max_uma_fraction=0.50) through JobExecutor
     # preserves the 0.50 plan_wired limit instead of clobbering it with 0.78.
@@ -1996,4 +2005,190 @@ def test_teardown_kills_start_new_session_grandchildren_fs_917e(tmp_path: Path) 
                 os.killpg(gc2_pid, signal.SIGKILL)
             except OSError:
                 pass
+
+
+def test_rusage_v6_neural_footprint_and_v4_fallback_fs_sm9y(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify RUSAGE_INFO_V6 neural footprint accounting, V4 fallback, and libproc dedup (fs-sm9y)."""
+    import ctypes
+    import fast_worker.placement as placement_mod
+
+    mib = 1 << 20
+    assert ctypes.sizeof(placement_mod._RusageInfoV6) == 464
+    assert placement_mod._RusageInfoV6.ri_resident_size.offset == 64
+    assert placement_mod._RusageInfoV6.ri_phys_footprint.offset == 72
+    assert placement_mod._RusageInfoV6.ri_lifetime_max_phys_footprint.offset == 240
+    assert placement_mod._RusageInfoV6.ri_neural_footprint.offset == 368
+    assert placement_mod._RusageInfoV6.ri_lifetime_max_neural_footprint.offset == 376
+
+    # 1. Mock libproc supporting RUSAGE_INFO_V6 (phys + ANE neural footprint).
+    class _FakeLibprocV6:
+        def __init__(self) -> None:
+            self.flavors: list[int] = []
+
+        def proc_pid_rusage(self, pid: Any, flavor: int, buf_ptr: Any) -> int:
+            self.flavors.append(int(flavor))
+            if int(flavor) != placement_mod._RUSAGE_INFO_V6:
+                return -1
+            dst = ctypes.cast(buf_ptr, ctypes.POINTER(placement_mod._RusageInfoV6)).contents
+            dst.ri_resident_size = 90 * mib
+            dst.ri_phys_footprint = 100 * mib
+            dst.ri_lifetime_max_phys_footprint = 120 * mib
+            dst.ri_neural_footprint = 50 * mib
+            dst.ri_lifetime_max_neural_footprint = 60 * mib
+            return 0
+
+    fake_v6 = _FakeLibprocV6()
+    ru6 = placement_mod.read_darwin_pid_rusage(12345, libproc=fake_v6)
+    assert ru6 is not None
+    assert ru6["rusage_version"] == 6
+    assert ru6["phys_footprint_bytes"] == 100 * mib
+    assert ru6["neural_footprint_bytes"] == 50 * mib
+    assert ru6["lifetime_max_neural_footprint_bytes"] == 60 * mib
+    assert fake_v6.flavors == [6]
+
+    monkeypatch.setattr(placement_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(placement_mod, "_get_libproc", lambda: fake_v6)
+    assert placement_mod.read_pid_footprint_mib(12345) == pytest.approx(150.0)
+    assert placement_mod.read_pid_lifetime_max_footprint_mib(12345) == pytest.approx(180.0)
+
+    # 2. Mock libproc where V6 fails and V4 succeeds -> seamless fallback with neural=0.
+    class _FakeLibprocV4Only:
+        def __init__(self) -> None:
+            self.flavors: list[int] = []
+
+        def proc_pid_rusage(self, pid: Any, flavor: int, buf_ptr: Any) -> int:
+            self.flavors.append(int(flavor))
+            if int(flavor) == placement_mod._RUSAGE_INFO_V6:
+                return -1
+            if int(flavor) == placement_mod._RUSAGE_INFO_V4:
+                dst = ctypes.cast(buf_ptr, ctypes.POINTER(placement_mod._RusageInfoV4)).contents
+                dst.ri_resident_size = 70 * mib
+                dst.ri_phys_footprint = 80 * mib
+                dst.ri_lifetime_max_phys_footprint = 96 * mib
+                return 0
+            return -1
+
+    fake_v4 = _FakeLibprocV4Only()
+    ru4 = placement_mod.read_darwin_pid_rusage(12345, libproc=fake_v4)
+    assert ru4 is not None
+    assert ru4["rusage_version"] == 4
+    assert ru4["phys_footprint_bytes"] == 80 * mib
+    assert ru4["neural_footprint_bytes"] == 0
+    assert fake_v4.flavors == [6, 4]
+
+    monkeypatch.setattr(placement_mod, "_get_libproc", lambda: fake_v4)
+    assert placement_mod.read_pid_footprint_mib(12345) == pytest.approx(80.0)
+    assert placement_mod.read_pid_lifetime_max_footprint_mib(12345) == pytest.approx(96.0)
+
+    # 3. Verify telemetry.py deduplicates libproc (no direct CDLL load of libproc.dylib).
+    telemetry_src = (
+        Path(__file__).resolve().parents[1] / "src" / "fast_worker" / "telemetry.py"
+    ).read_text(encoding="utf-8")
+    assert "libproc.dylib" not in telemetry_src
+
+
+def test_executor_bundle_python_mode_and_pythonpath_e2e_fs_sm9y(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove --sync bundle -- .venv/bin/python runs without bundled .venv & shadows base repo (fs-sm9y)."""
+    monkeypatch.delenv("FAST_ARTIFACTS_ROOT", raising=False)
+
+    # Create a fake remote base repo with .venv/bin/python, stale package source, and artifacts/.
+    base_repo = tmp_path / "remote_repo"
+    (base_repo / ".venv" / "bin").mkdir(parents=True)
+    venv_py = base_repo / ".venv" / "bin" / "python"
+    venv_py.symlink_to(sys.executable)
+    base_pkg_src = base_repo / "packages" / "demo-pkg" / "src"
+    base_pkg_src.mkdir(parents=True)
+    (base_pkg_src / "demo_bundle_mod.py").write_text(
+        "VALUE = 'STALE_REMOTE_REPO'\n", encoding="utf-8"
+    )
+    base_artifacts = base_repo / "artifacts"
+    base_artifacts.mkdir()
+
+    # Create a materialized bundle workdir with NO .venv/ and an edited package file.
+    workdir = tmp_path / "bundle_workdir"
+    wd_pkg_src = workdir / "packages" / "demo-pkg" / "src"
+    wd_pkg_src.mkdir(parents=True)
+    (wd_pkg_src / "demo_bundle_mod.py").write_text(
+        "VALUE = 'FRESH_BUNDLED_EDIT'\n", encoding="utf-8"
+    )
+    assert not (workdir / ".venv").exists()
+
+    out_json = tmp_path / "bundle_out.json"
+    probe_code = (
+        "import demo_bundle_mod, json, os, pathlib, sys; "
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+        "'val': demo_bundle_mod.VALUE, "
+        "'mod_file': demo_bundle_mod.__file__, "
+        "'artifacts_root': os.environ.get('FAST_ARTIFACTS_ROOT'), "
+        "'pythonpath': os.environ.get('PYTHONPATH'), "
+        "'exe': sys.executable"
+        "}))"
+    )
+    receipt = execute_job(
+        ExecutionSpec(
+            job_id="fs-sm9y-bundle-auto",
+            cmd=[".venv/bin/python", "-c", probe_code, str(out_json)],
+            cwd=str(workdir),
+            env={"PYTHONPATH": str(base_pkg_src)},
+            sync_mode="bundle",
+            python_mode="auto",
+            base_repo_dir=str(base_repo),
+            log_path=str(tmp_path / "bundle_auto.log"),
+        )
+    )
+    assert receipt.state == "succeeded"
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["val"] == "FRESH_BUNDLED_EDIT"
+    assert os.path.realpath(data["mod_file"]).startswith(os.path.realpath(workdir))
+    assert os.path.realpath(data["artifacts_root"]) == os.path.realpath(base_artifacts)
+    assert data["pythonpath"].split(os.pathsep)[0] == str(wd_pkg_src)
+
+    # python_mode='none' preserves raw argv/env unchanged (fails to launch missing .venv/bin/python).
+    with pytest.raises(FileNotFoundError):
+        execute_job(
+            ExecutionSpec(
+                job_id="fs-sm9y-bundle-none",
+                cmd=[".venv/bin/python", "-c", "print('should-not-run')"],
+                cwd=str(workdir),
+                sync_mode="bundle",
+                python_mode="none",
+                base_repo_dir=str(base_repo),
+                log_path=str(tmp_path / "bundle_none.log"),
+            )
+        )
+
+    # sync_mode='none' preserves raw argv/env unchanged (does NOT rewrite .venv/bin/python or PYTHONPATH).
+    out_none = tmp_path / "sync_none_out.json"
+    receipt_none = execute_job(
+        ExecutionSpec(
+            job_id="fs-sm9y-sync-none",
+            cmd=[
+                sys.executable,
+                "-c",
+                (
+                    "import json, os, pathlib, sys; "
+                    "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+                    "'pp': os.environ.get('PYTHONPATH'), "
+                    "'art': os.environ.get('FAST_ARTIFACTS_ROOT')"
+                    "}))"
+                ),
+                str(out_none),
+            ],
+            cwd=str(workdir),
+            env={"PYTHONPATH": "/custom/only"},
+            sync_mode="none",
+            python_mode="auto",
+            base_repo_dir=str(base_repo),
+            log_path=str(tmp_path / "sync_none.log"),
+        )
+    )
+    assert receipt_none.state == "succeeded"
+    data_none = json.loads(out_none.read_text(encoding="utf-8"))
+    assert data_none["pp"] == "/custom/only"
+    assert data_none["art"] is None
+
 

@@ -2609,6 +2609,206 @@ class HttpBundleSyncer:
 BundleWorkspaceSyncer = HttpBundleSyncer
 
 
+def _is_python_executable_name(name: str) -> bool:
+    low = name.strip().lower()
+    if low in ("python", "python3"):
+        return True
+    if low.startswith("python3."):
+        suffix = low[len("python3.") :]
+        return bool(suffix) and all(part.isdigit() for part in suffix.split("."))
+    return False
+
+
+def _is_executable_path(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _parse_relative_venv_tool(raw_exe: str, workdir: Path) -> str | None:
+    """Return ``<tool>`` if ``raw_exe`` is a missing relative ``.venv/bin/<tool>`` path."""
+    if not raw_exe or os.path.isabs(raw_exe):
+        return None
+    if (workdir / raw_exe).exists():
+        return None
+    norm = raw_exe.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) != 3:
+        return None
+    if parts[0] not in (".venv", "venv") or parts[1] != "bin":
+        return None
+    tool = parts[2]
+    if not tool or tool in (".", ".."):
+        return None
+    return tool
+
+
+def discover_bundle_pythonpaths(workdir: Path) -> list[str]:
+    """Return deterministic materialized source roots (``packages/*/src``, ``src``) in ``workdir``."""
+    src_dirs: list[str] = []
+    seen: set[str] = set()
+    packages_dir = workdir / "packages"
+    if packages_dir.is_dir():
+        try:
+            children = sorted(packages_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            children = []
+        for pkg in children:
+            candidate = pkg / "src"
+            if candidate.is_dir():
+                c_str = str(candidate)
+                if c_str not in seen:
+                    seen.add(c_str)
+                    src_dirs.append(c_str)
+    top_src = workdir / "src"
+    if top_src.is_dir():
+        t_str = str(top_src)
+        if t_str not in seen:
+            seen.add(t_str)
+            src_dirs.append(t_str)
+    return src_dirs
+
+
+def _resolve_venv_bin_tool(base_repo: Path | None, tool: str) -> str | None:
+    if base_repo is None:
+        return None
+    # Keep the un-dereferenced venv symlink path so Python finds pyvenv.cfg & site-packages.
+    for venv_name in (".venv", "venv"):
+        cand = base_repo / venv_name / "bin" / tool
+        if _is_executable_path(cand):
+            return str(cand)
+    return None
+
+
+def _resolve_inherited_tool(current_python: str | None, tool: str) -> str | None:
+    if not current_python:
+        return None
+    cur_path = Path(current_python)
+    if _is_python_executable_name(tool):
+        if _is_executable_path(cur_path):
+            return str(cur_path)
+    sibling = cur_path.parent / tool
+    if _is_executable_path(sibling):
+        return str(sibling)
+    return None
+
+
+def resolve_bundle_execution(
+    cmd: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    workdir: Path | str | None,
+    sync_mode: str,
+    python_mode: str = "auto",
+    base_repo_dir: Path | str | None = None,
+    base_env: Mapping[str, str] | None = None,
+    current_python: str | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Resolve Python argv, ``PYTHONPATH``, and ``FAST_ARTIFACTS_ROOT`` for ``--sync bundle``.
+
+    Guarantees:
+    - When ``sync_mode != "bundle"`` or ``python_mode == "none"``, returns
+      ``(list(cmd), dict(env))`` completely unchanged.
+    - Never dereferences ``.venv/bin/<exe>`` symlinks via ``realpath()``, so
+      Python preserves ``pyvenv.cfg`` and remote venv ``site-packages``.
+    - Prepends materialized ``workdir/packages/*/src`` (and ``workdir/src``)
+      ahead of existing ``PYTHONPATH`` so bundled edits shadow remote editable
+      ``.pth`` installs.
+    - Defaults unset ``FAST_ARTIFACTS_ROOT`` to ``base_repo_dir/artifacts`` when
+      that directory exists.
+    """
+    resolved_cmd = list(cmd)
+    resolved_env = dict(env)
+    if sync_mode != "bundle" or python_mode == "none" or workdir is None or not resolved_cmd:
+        return resolved_cmd, resolved_env
+
+    wd_path = Path(workdir)
+    eff_base_repo: Path | None = (
+        Path(os.path.realpath(base_repo_dir)) if base_repo_dir is not None else None
+    )
+    eff_python = current_python if current_python is not None else sys.executable
+    eff_base_env = base_env if base_env is not None else {}
+
+    # 1. Resolve cmd[0] according to JobSpec.python_mode.
+    raw_exe = resolved_cmd[0]
+    venv_tool = _parse_relative_venv_tool(raw_exe, wd_path)
+    is_bare_python = (
+        venv_tool is None
+        and os.sep not in raw_exe
+        and "/" not in raw_exe
+        and _is_python_executable_name(raw_exe)
+    )
+    target_tool = venv_tool if venv_tool is not None else (raw_exe if is_bare_python else None)
+
+    if target_tool is not None:
+        chosen_prefix: list[str] | None = None
+        if python_mode == "uv":
+            uv_bin = shutil.which("uv")
+            proj_dir: Path | None = None
+            if eff_base_repo is not None and (eff_base_repo / "pyproject.toml").is_file():
+                proj_dir = eff_base_repo
+            elif (wd_path / "pyproject.toml").is_file():
+                proj_dir = wd_path
+            if uv_bin and proj_dir is not None:
+                chosen_prefix = [uv_bin, "run", "--no-sync", "--project", str(proj_dir), target_tool]
+
+        if chosen_prefix is None:
+            chosen_exe: str | None = None
+            if python_mode in ("auto", "venv", "uv"):
+                chosen_exe = (
+                    _resolve_venv_bin_tool(eff_base_repo, target_tool)
+                    or _resolve_inherited_tool(eff_python, target_tool)
+                    or shutil.which(target_tool)
+                )
+            elif python_mode == "inherit":
+                chosen_exe = (
+                    _resolve_inherited_tool(eff_python, target_tool)
+                    or _resolve_venv_bin_tool(eff_base_repo, target_tool)
+                    or shutil.which(target_tool)
+                )
+            elif python_mode == "system":
+                chosen_exe = shutil.which(target_tool) or (
+                    eff_python
+                    if _is_python_executable_name(target_tool) and eff_python and _is_executable_path(Path(eff_python))
+                    else None
+                )
+            if chosen_exe:
+                chosen_prefix = [chosen_exe]
+
+        if chosen_prefix is not None:
+            resolved_cmd = [*chosen_prefix, *resolved_cmd[1:]]
+
+    # 2. Prepend materialized workdir/packages/*/src (and workdir/src) to PYTHONPATH.
+    bundle_srcs = discover_bundle_pythonpaths(wd_path)
+    if bundle_srcs:
+        existing_raw = resolved_env.get("PYTHONPATH")
+        if existing_raw is None:
+            existing_raw = eff_base_env.get("PYTHONPATH", "")
+        existing_parts = [p for p in str(existing_raw).split(os.pathsep) if p]
+        merged: list[str] = []
+        seen_paths: set[str] = set()
+        for entry in (*bundle_srcs, *existing_parts):
+            if entry not in seen_paths:
+                seen_paths.add(entry)
+                merged.append(entry)
+        resolved_env["PYTHONPATH"] = os.pathsep.join(merged)
+
+    # 3. Default unset FAST_ARTIFACTS_ROOT to base_repo_dir/artifacts if present.
+    cur_artifacts = resolved_env.get("FAST_ARTIFACTS_ROOT")
+    if cur_artifacts is None:
+        cur_artifacts = eff_base_env.get("FAST_ARTIFACTS_ROOT")
+    if not (cur_artifacts and str(cur_artifacts).strip()):
+        if eff_base_repo is not None:
+            cand_artifacts = eff_base_repo / "artifacts"
+            if cand_artifacts.is_dir():
+                resolved_env["FAST_ARTIFACTS_ROOT"] = str(cand_artifacts)
+
+    return resolved_cmd, resolved_env
+
+
 def syncer_for_mode(
     sync_mode: str,
     *,
@@ -2639,9 +2839,11 @@ __all__ = [
     "WorkspaceSyncer",
     "build_artifact_sha256_manifest",
     "compute_file_sha256",
+    "discover_bundle_pythonpaths",
     "overlay_cow_artifacts",
     "pack_bundle",
     "pull_artifacts_rsync",
+    "resolve_bundle_execution",
     "syncer_for_mode",
     "unpack_bundle",
     "verify_sha256_manifest",

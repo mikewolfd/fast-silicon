@@ -3297,6 +3297,30 @@ class WorkerAgent:
             return syncer, workdir
         return syncer, None
 
+    def _ship_agent_error_log(self, entry: _ActiveJob, message: str) -> None:
+        """Best-effort ship an agent-generated ``[fast-worker]`` diagnostic line to job logs."""
+        text = str(message or "").strip()
+        if not text:
+            return
+        if not text.startswith("[fast-worker]"):
+            text = f"[fast-worker] {text}"
+        first_line = text.splitlines()[0]
+        self._record_output_liveness(entry, time.time(), first_line)
+        if entry.fencing_aborted:
+            return
+        payload = (text + "\n").encode("utf-8", errors="replace")
+        try:
+            self._client.append_job_logs(
+                entry.job.job_id,
+                self._node_id,
+                entry.fencing_token,
+                payload,
+            )
+        except FencingAbortError:
+            self._trigger_job_abort(entry, fencing=True)
+        except Exception:
+            pass
+
     def _record_output_liveness(
         self,
         entry: _ActiveJob,
@@ -3762,20 +3786,27 @@ class WorkerAgent:
                     self._trigger_job_abort(entry, fencing=True)
                     return
                 except Exception as exc:
+                    failure_reason = f"sync_error:{type(exc).__name__}:{exc}"
+                    self._ship_agent_error_log(
+                        entry,
+                        f"[fast-worker] preflight sync failed on {self._node_id}: {failure_reason}",
+                    )
+                    hb_stop.set()
+                    hb_thread.join(timeout=5.0)
+                    if entry.fencing_aborted:
+                        return
                     receipt = self._assemble_receipt(
                         entry=entry,
                         exec_receipt=None,
                         state=str(JobState.FAILED),
                         exit_code=None,
-                        failure_reason=f"sync_error:{type(exc).__name__}:{exc}",
+                        failure_reason=failure_reason,
                         pre_sample=None,
                         post_sample=None,
                         pre_contenders=0,
                         artifact_names=[],
                         pinned_cores=None,
                     )
-                    hb_stop.set()
-                    hb_thread.join(timeout=5.0)
                     self._safe_complete_job(
                         entry,
                         state=JobState.FAILED,
@@ -3808,13 +3839,27 @@ class WorkerAgent:
                     GPU_LOCK_HELD_PATH_ENV,
                 ):
                     pf_base_env.pop(_stale_lock_key, None)
+                pf_spec_env = {
+                    **job.env,
+                    "FAST_WORKER_JOB_ID": job.job_id,
+                    "FAST_WORKER_NODE_ID": self._node_id,
+                }
+                if job.sync_mode == "bundle" and job.python_mode != "none" and workdir is not None:
+                    from .sync import resolve_bundle_execution
+
+                    pf_base_repo = getattr(syncer, "base_repo_dir", None) or self._config.base_repo_dir
+                    _, pf_spec_env = resolve_bundle_execution(
+                        ["sh", "-c", preflight_cmd],
+                        pf_spec_env,
+                        workdir=workdir,
+                        sync_mode=job.sync_mode,
+                        python_mode=job.python_mode,
+                        base_repo_dir=pf_base_repo,
+                        base_env=pf_base_env,
+                    )
                 preflight_env = build_child_env(
                     base_env=pf_base_env,
-                    spec_env={
-                        **job.env,
-                        "FAST_WORKER_JOB_ID": job.job_id,
-                        "FAST_WORKER_NODE_ID": self._node_id,
-                    },
+                    spec_env=pf_spec_env,
                     host_ram_gb=self._hw.mem_gb if self._hw.mem_gb > 0.0 else None,
                     max_uma_fraction=pf_uma_frac,
                     safe_wired_limit_bytes=pf_safe_wired,
@@ -3886,6 +3931,15 @@ class WorkerAgent:
                             return
                         except Exception:
                             pass
+                    elif pf_err:
+                        self._ship_agent_error_log(
+                            entry,
+                            f"[fast-worker] preflight failed on {self._node_id}: {pf_err}",
+                        )
+                        if entry.fencing_aborted:
+                            hb_stop.set()
+                            hb_thread.join(timeout=5.0)
+                            return
                     receipt = self._assemble_receipt(
                         entry=entry,
                         exec_receipt=None,
@@ -3958,12 +4012,19 @@ class WorkerAgent:
                     self._trigger_job_abort(entry, fencing=True)
                     return
                 except Exception as exc:
+                    failure_reason = f"sync_error:{type(exc).__name__}:{exc}"
+                    self._ship_agent_error_log(
+                        entry,
+                        f"[fast-worker] workspace sync failed on {self._node_id}: {failure_reason}",
+                    )
+                    if entry.fencing_aborted:
+                        return
                     receipt = self._assemble_receipt(
                         entry=entry,
                         exec_receipt=None,
                         state=str(JobState.FAILED),
                         exit_code=None,
-                        failure_reason=f"sync_error:{type(exc).__name__}:{exc}",
+                        failure_reason=failure_reason,
                         pre_sample=None,
                         post_sample=None,
                         pre_contenders=0,
@@ -4137,6 +4198,7 @@ class WorkerAgent:
                 )
                 self._record_output_liveness(entry, ts, line)
 
+            eff_base_repo = getattr(syncer, "base_repo_dir", None) or self._config.base_repo_dir
             exec_spec_fields = {f.name for f in dataclasses.fields(ExecutionSpec)}
             exec_spec_kwargs: dict[str, Any] = {
                 "job_id": job.job_id,
@@ -4153,6 +4215,12 @@ class WorkerAgent:
                 "pausable": bool(job.pausable),
                 "demotable": bool(job.demotable),
             }
+            if "sync_mode" in exec_spec_fields:
+                exec_spec_kwargs["sync_mode"] = job.sync_mode
+            if "python_mode" in exec_spec_fields:
+                exec_spec_kwargs["python_mode"] = job.python_mode
+            if "base_repo_dir" in exec_spec_fields and eff_base_repo is not None:
+                exec_spec_kwargs["base_repo_dir"] = str(eff_base_repo)
             if "stall_timeout_sec" in exec_spec_fields:
                 exec_spec_kwargs["stall_timeout_sec"] = job.stall_timeout_sec
             if "on_output_liveness" in exec_spec_fields:
@@ -4181,13 +4249,20 @@ class WorkerAgent:
             except Exception as exc:
                 with self._state_lock:
                     entry.acquiring_legacy_lock = False
+                failure_reason = f"launch_error:{type(exc).__name__}:{exc}"
+                self._ship_agent_error_log(
+                    entry,
+                    f"[fast-worker] launch failed on {self._node_id}: {failure_reason}",
+                )
+                if entry.fencing_aborted:
+                    return
                 post_sample = self._probe.sample_burden()
                 receipt = self._assemble_receipt(
                     entry=entry,
                     exec_receipt=None,
                     state=str(JobState.FAILED),
                     exit_code=None,
-                    failure_reason=f"launch_error:{type(exc).__name__}:{exc}",
+                    failure_reason=failure_reason,
                     pre_sample=pre_sample,
                     post_sample=post_sample,
                     pre_contenders=pre_contenders,
@@ -4350,6 +4425,10 @@ class WorkerAgent:
                     self._trigger_job_abort(entry, fencing=True)
                 except Exception as exc:
                     artifact_error = f"artifact_error:{type(exc).__name__}:{exc}"
+                    self._ship_agent_error_log(
+                        entry,
+                        f"[fast-worker] artifact sync failed on {self._node_id}: {artifact_error}",
+                    )
 
             final_state = exec_receipt.state
             final_reason = exec_receipt.failure_reason

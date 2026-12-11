@@ -33,6 +33,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from .placement import _get_libproc, read_darwin_pid_rusage
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -51,10 +53,6 @@ _PROC_PIDTASKINFO = 4
 _PROC_PIDTASKINFO_SIZE = 96
 _PROC_PIDT_SHORTBSDINFO = 13
 _PROC_PIDT_SHORTBSDINFO_SIZE = 64
-_RUSAGE_INFO_V4 = 4
-_RUSAGE_INFO_V4_SIZE = 296
-_RUSAGE_RI_RESIDENT_OFFSET = 16 + 6 * 8  # 64
-_RUSAGE_RI_PHYS_FOOTPRINT_OFFSET = 16 + 7 * 8  # 72
 
 # CoreFoundation constants (Darwin)
 _KCF_STRING_ENCODING_UTF8 = 0x08000100
@@ -875,6 +873,59 @@ class _SwapDeltaTracker:
 # ---------------------------------------------------------------------------
 
 
+def compute_cltm_clamped_frac(state_ticks: Sequence[tuple[str, int]]) -> float | None:
+    """Compute ``GPU_CLTM`` clamped residency fraction excluding ``OFF``/``IDLE`` ticks.
+
+    Matches ``fast_shared.agx_telemetry.compute_cltm_metrics`` semantics so idle
+    OFF residency never dilutes active CLTM clamping (e.g. 80% OFF + 20% P3_CLTM
+    -> ``1.0``, not ``0.20``).
+    """
+    seen_ticks = 0
+    non_off_ticks = 0
+    clamped_ticks = 0
+    for raw_name, raw_res in state_ticks:
+        res = int(raw_res)
+        if res <= 0:
+            continue
+        seen_ticks += res
+        upper = str(raw_name).strip().upper()
+        if upper in ("OFF", "IDLE", ""):
+            continue
+        non_off_ticks += res
+        if upper not in ("NO_CLTM", "NONE"):
+            clamped_ticks += res
+    if seen_ticks <= 0:
+        return None
+    if non_off_ticks <= 0:
+        return 0.0
+    return round(max(0.0, min(1.0, float(clamped_ticks) / float(non_off_ticks))), 4)
+
+
+def resolve_dvfs_state_freq_mhz(
+    dvfs_mhz: Sequence[float],
+    state_name: str,
+    state_idx: int,
+) -> float | None:
+    """Map an IOReport GPUPH state name/index to MHz with ``P0`` and ``starts_with_off`` guards."""
+    if not dvfs_mhz:
+        return None
+    upper = state_name.strip().upper()
+    if upper in ("OFF", "IDLE", "P0", ""):
+        return 0.0
+    starts_with_off = float(dvfs_mhz[0]) == 0.0
+    if upper.startswith("P") and upper[1:].isdigit():
+        p_idx = int(upper[1:])
+        if p_idx <= 0:
+            return 0.0
+        t_idx = p_idx if starts_with_off else (p_idx - 1)
+        if 0 <= t_idx < len(dvfs_mhz):
+            return float(dvfs_mhz[t_idx])
+        return None
+    if 0 <= state_idx < len(dvfs_mhz):
+        return float(dvfs_mhz[state_idx])
+    return None
+
+
 class _DarwinIOReportReader:
     """Pruned driver-filtered ``libIOReport.dylib`` reader for AGX GPU stats.
 
@@ -1119,7 +1170,7 @@ class _DarwinIOReportReader:
                             continue
                         total_ticks += res
                         st_name = self._cfstr_to_py(iorep.IOReportStateGetNameForIndex(item, s_idx))
-                        if st_name.upper() in ("OFF", "IDLE"):
+                        if st_name.strip().upper() in ("OFF", "IDLE", "P0", ""):
                             continue
                         freq = self._state_freq_mhz(st_name, s_idx)
                         if freq is not None and freq > 0.0:
@@ -1132,22 +1183,18 @@ class _DarwinIOReportReader:
 
                 elif grp == "GPU Stats" and sgrp == "CLTM-induced GPU Performance States" and fmt == 2:
                     nstates = int(iorep.IOReportStateGetCount(item))
-                    total_ticks = 0
-                    clamped_ticks = 0
+                    cltm_states: list[tuple[str, int]] = []
                     for s_idx in range(nstates):
                         res = int(iorep.IOReportStateGetResidency(item, s_idx))
                         if res <= 0:
                             continue
-                        total_ticks += res
                         st_name = self._cfstr_to_py(
                             iorep.IOReportStateGetNameForIndex(item, s_idx)
-                        ).upper()
-                        if st_name not in ("NO_CLTM", "OFF", "IDLE", "NONE", ""):
-                            clamped_ticks += res
-                    if total_ticks > 0:
-                        gpu_cltm_clamped_frac = round(
-                            max(0.0, min(1.0, float(clamped_ticks) / float(total_ticks))), 4
                         )
+                        cltm_states.append((st_name, res))
+                    cltm_val = compute_cltm_clamped_frac(cltm_states)
+                    if cltm_val is not None:
+                        gpu_cltm_clamped_frac = cltm_val
 
             return gpu_active_mhz, gpu_cltm_clamped_frac, gpu_power_w
         except Exception:
@@ -1159,16 +1206,7 @@ class _DarwinIOReportReader:
                 cf.CFRelease(cur_sample)
 
     def _state_freq_mhz(self, state_name: str, state_idx: int) -> float | None:
-        if not self._dvfs_mhz:
-            return None
-        upper = state_name.strip().upper()
-        if upper.startswith("P") and upper[1:].isdigit():
-            p_idx = int(upper[1:])
-            if 0 <= p_idx < len(self._dvfs_mhz):
-                return self._dvfs_mhz[p_idx]
-        if 0 <= state_idx < len(self._dvfs_mhz):
-            return self._dvfs_mhz[state_idx]
-        return None
+        return resolve_dvfs_state_freq_mhz(self._dvfs_mhz, state_name, state_idx)
 
     def close(self) -> None:
         self._available = False
@@ -1275,24 +1313,8 @@ class DarwinTelemetryProbe:
         except Exception:
             self._libsystem = None
 
-        # 2. libproc (PGID enumeration + taskinfo + rusage_v4)
-        try:
-            lp = ctypes.CDLL("/usr/lib/libproc.dylib")
-            lp.proc_listpgrppids.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_int]
-            lp.proc_listpgrppids.restype = ctypes.c_int
-            lp.proc_pidinfo.argtypes = [
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_uint64,
-                ctypes.c_void_p,
-                ctypes.c_int,
-            ]
-            lp.proc_pidinfo.restype = ctypes.c_int
-            lp.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-            lp.proc_pid_rusage.restype = ctypes.c_int
-            self._libproc = lp
-        except Exception:
-            self._libproc = None
+        # 2. libproc (shared singleton from placement: PGID enumeration + taskinfo + rusage V6/V4)
+        self._libproc = _get_libproc()
 
         # 3. Objective-C runtime + Foundation (NSProcessInfo thermalState / low power mode)
         try:
@@ -1967,22 +1989,17 @@ class DarwinTelemetryProbe:
             return []
 
     def read_pid_footprint_mib(self, pid: int) -> float:
-        """Read single-PID ``ri_phys_footprint`` (MiB) via ``proc_pid_rusage(RUSAGE_INFO_V4)``."""
+        """Read single-PID footprint (MiB) via ``RUSAGE_INFO_V6`` (phys + ANE neural) with V4/taskinfo fallback."""
         if pid <= 0 or self._libproc is None:
             return 0.0
         lp = self._libproc
         try:
-            ru_buf = ctypes.create_string_buffer(_RUSAGE_INFO_V4_SIZE)
-            if lp.proc_pid_rusage(pid, _RUSAGE_INFO_V4, ru_buf) == 0:
-                phys_bytes = int(
-                    struct.unpack_from("<Q", ru_buf.raw, _RUSAGE_RI_PHYS_FOOTPRINT_OFFSET)[0]
-                )
-                if phys_bytes > 0:
-                    return float(phys_bytes) / _MIB
-                res_bytes = int(
-                    struct.unpack_from("<Q", ru_buf.raw, _RUSAGE_RI_RESIDENT_OFFSET)[0]
-                )
-                return float(res_bytes) / _MIB
+            ru = read_darwin_pid_rusage(pid, libproc=lp)
+            if ru is not None:
+                total_bytes = ru["phys_footprint_bytes"] + ru["neural_footprint_bytes"]
+                if total_bytes > 0:
+                    return float(total_bytes) / _MIB
+                return float(ru["resident_bytes"]) / _MIB
             # Fallback to PROC_PIDTASKINFO resident size
             ti_buf = ctypes.create_string_buffer(_PROC_PIDTASKINFO_SIZE)
             if (

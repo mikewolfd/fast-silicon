@@ -38,7 +38,7 @@ import time
 from typing import Any, BinaryIO, Callable, Mapping
 
 from fast_worker.legacy_lock import LegacyFlockGuard, M4_LOCK_HELD_ENV, canonical_lock_path
-from fast_worker.models import sanitize_log_line
+from fast_worker.models import VALID_PYTHON_MODES, VALID_SYNC_MODES, sanitize_log_line
 from fast_worker.placement import (
     PlacementBackend,
     PlacementPlan,
@@ -89,6 +89,9 @@ class ExecutionSpec:
     watchdog_interval_sec: float = DEFAULT_WATCHDOG_INTERVAL_SEC
     legacy_lock_retry_sec: float = 0.2
     inherit_env: bool = True
+    sync_mode: str = "none"
+    python_mode: str = "none"
+    base_repo_dir: str | None = None
     stall_timeout_sec: float | None = None
     on_output_liveness: Callable[[float, str], None] | None = field(
         default=None,
@@ -149,6 +152,14 @@ class ExecutionSpec:
                 f"legacy_lock_retry_sec must be finite >= 0, got {self.legacy_lock_retry_sec!r}"
             )
         object.__setattr__(self, "legacy_lock_retry_sec", float(self.legacy_lock_retry_sec))
+        if self.sync_mode not in VALID_SYNC_MODES:
+            raise ValueError(
+                f"invalid sync_mode {self.sync_mode!r}; expected one of {sorted(VALID_SYNC_MODES)}"
+            )
+        if self.python_mode not in VALID_PYTHON_MODES:
+            raise ValueError(
+                f"invalid python_mode {self.python_mode!r}; expected one of {sorted(VALID_PYTHON_MODES)}"
+            )
         if self.stall_timeout_sec is not None:
             if (
                 isinstance(self.stall_timeout_sec, bool)
@@ -186,6 +197,9 @@ class ExecutionSpec:
             "watchdog_interval_sec": self.watchdog_interval_sec,
             "legacy_lock_retry_sec": self.legacy_lock_retry_sec,
             "inherit_env": self.inherit_env,
+            "sync_mode": self.sync_mode,
+            "python_mode": self.python_mode,
+            "base_repo_dir": self.base_repo_dir,
             "stall_timeout_sec": self.stall_timeout_sec,
         }
 
@@ -219,6 +233,11 @@ class ExecutionSpec:
             watchdog_interval_sec=float(data.get("watchdog_interval_sec", DEFAULT_WATCHDOG_INTERVAL_SEC)),
             legacy_lock_retry_sec=float(data.get("legacy_lock_retry_sec", 0.2)),
             inherit_env=bool(data.get("inherit_env", True)),
+            sync_mode=str(data.get("sync_mode", "none")),
+            python_mode=str(data.get("python_mode", "none")),
+            base_repo_dir=(
+                str(data["base_repo_dir"]) if data.get("base_repo_dir") is not None else None
+            ),
             stall_timeout_sec=(float(stall_raw) if stall_raw is not None else None),
         )
 
@@ -1365,18 +1384,34 @@ class JobExecutor:
             plan = self._placement.plan(placement_req)
 
             caps = getattr(self._placement, "caps", None)
+            base_env_for_child: Mapping[str, str] | None = os.environ if spec.inherit_env else None
+            resolved_cmd = list(spec.cmd)
+            resolved_spec_env = dict(spec.env)
+            if spec.sync_mode == "bundle" and spec.python_mode != "none" and spec.cwd:
+                from fast_worker.sync import resolve_bundle_execution
+
+                resolved_cmd, resolved_spec_env = resolve_bundle_execution(
+                    resolved_cmd,
+                    resolved_spec_env,
+                    workdir=spec.cwd,
+                    sync_mode=spec.sync_mode,
+                    python_mode=spec.python_mode,
+                    base_repo_dir=spec.base_repo_dir,
+                    base_env=base_env_for_child,
+                )
+
             child_env = build_child_env(
                 placement_req,
-                base_env=(os.environ if spec.inherit_env else None),
+                base_env=base_env_for_child,
                 plan_env=plan.env_overrides,
-                spec_env=spec.env,
+                spec_env=resolved_spec_env,
                 lock_env=(lock_guard.child_env_vars() if lock_guard is not None else None),
                 system=(getattr(caps, "system", None) if caps is not None else None),
                 host_ram_gb=(getattr(caps, "mem_gb", None) if caps is not None else None),
                 clear_m4_lock_env_key=(M4_LOCK_HELD_ENV if lock_guard is not None else None),
             )
 
-            full_cmd = [*plan.argv_prefix, *spec.cmd]
+            full_cmd = [*plan.argv_prefix, *resolved_cmd]
             preexec_fn = _make_preexec_fn(plan)
 
             # Open/validate log file BEFORE spawning so bad log_path never spawns an orphan child.

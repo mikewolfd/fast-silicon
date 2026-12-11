@@ -4542,6 +4542,154 @@ def test_bundle_oversize_reports_top3_offenders_and_exclude_hint_fs_k3cv(
     assert "--bundle-exclude 'research/'" in msg_c
 
 
+def test_cli_run_and_wait_fail_loud_diagnostics_fs_sm9y(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify _cmd_run prints stderr diagnostic on non-child-exit failure and _cmd_wait shows failure_reason (fs-sm9y)."""
+    fake = FakeCoordinatorClient()
+
+    # 1. _cmd_run with pre-launch launch_error (exit_code=None) prints [fast-worker] diagnostic to stderr.
+    def _submit_launch_err(spec: JobSpec) -> JobRecord:
+        rec = JobRecord(
+            job_id="j-launch-err",
+            spec=spec,
+            state=JobState.FAILED,
+            exit_code=None,
+            node_id="m5-node",
+            failure_reason="launch_error:FileNotFoundError:[Errno 2] No such file or directory: '/no/such/bin'",
+        )
+        fake.jobs[rec.job_id] = rec
+        return rec
+
+    monkeypatch.setattr(fake, "submit_job", _submit_launch_err)
+    monkeypatch.setattr(cli, "_connect_client", lambda *_a, **_k: fake)
+
+    rc = cli.main(["run", "--no-logs", "--", "/no/such/bin"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "[fast-worker]" in captured.err
+    assert "j-launch-err" in captured.err
+    assert "launch_error:FileNotFoundError" in captured.err
+
+    # 2. _cmd_run on normal non-zero child exit does NOT emit spurious non-child-exit stderr line.
+    def _submit_child_rc2(spec: JobSpec) -> JobRecord:
+        rec = JobRecord(
+            job_id="j-child-rc2",
+            spec=spec,
+            state=JobState.FAILED,
+            exit_code=2,
+            node_id="m5-node",
+            failure_reason="exit_code:2",
+        )
+        fake.jobs[rec.job_id] = rec
+        return rec
+
+    monkeypatch.setattr(fake, "submit_job", _submit_child_rc2)
+    rc2 = cli.main(["run", "--no-logs", "--", "false"])
+    captured2 = capsys.readouterr()
+    assert rc2 == 2
+    assert "j-child-rc2" not in captured2.err
+
+    # 3. _cmd_wait prints failure_reason in stdout table AND stderr summary for failed jobs.
+    fake.jobs["j-sync-err"] = JobRecord(
+        job_id="j-sync-err",
+        spec=JobSpec(cmd=[".venv/bin/python", "run.py"]),
+        state=JobState.FAILED,
+        exit_code=None,
+        node_id="m5-node",
+        failure_reason="sync_error:BundleSecurityError:bundle SHA-256 mismatch",
+    )
+    rc_wait = cli.main(["wait", "j-sync-err", "--poll-interval", "0.01"])
+    cap_wait = capsys.readouterr()
+    assert rc_wait == 1
+    assert "REASON" in cap_wait.out
+    assert "sync_error:BundleSecurityError" in cap_wait.out
+    assert "[fast-worker]" in cap_wait.err
+    assert "sync_error:BundleSecurityError" in cap_wait.err
+
+
+def test_resolve_bundle_execution_python_modes_and_env_fs_sm9y(tmp_path: Path) -> None:
+    """Verify resolve_bundle_execution across all python_mode variants and no-op guards (fs-sm9y)."""
+    from fast_worker.sync import resolve_bundle_execution
+
+    base_repo = tmp_path / "base_repo"
+    (base_repo / ".venv" / "bin").mkdir(parents=True)
+    venv_py = base_repo / ".venv" / "bin" / "python"
+    venv_py.symlink_to(sys.executable)
+    (base_repo / "artifacts").mkdir()
+
+    workdir = tmp_path / "bundle_wd"
+    pkg_a_src = workdir / "packages" / "pkg-a" / "src"
+    pkg_b_src = workdir / "packages" / "pkg-b" / "src"
+    pkg_a_src.mkdir(parents=True)
+    pkg_b_src.mkdir(parents=True)
+
+    # 1. auto: resolves missing .venv/bin/python to base_repo/.venv/bin/python (preserving symlink!),
+    #    prepends sorted packages/*/src to PYTHONPATH, and defaults FAST_ARTIFACTS_ROOT.
+    cmd_auto, env_auto = resolve_bundle_execution(
+        [".venv/bin/python", "-m", "pytest"],
+        {"PYTHONPATH": "/existing/path"},
+        workdir=workdir,
+        sync_mode="bundle",
+        python_mode="auto",
+        base_repo_dir=base_repo,
+    )
+    assert cmd_auto == [str(venv_py), "-m", "pytest"]
+    assert env_auto["PYTHONPATH"].split(os.pathsep) == [
+        str(pkg_a_src),
+        str(pkg_b_src),
+        "/existing/path",
+    ]
+    assert env_auto["FAST_ARTIFACTS_ROOT"] == str(base_repo / "artifacts")
+
+    # 2. Explicit FAST_ARTIFACTS_ROOT is never clobbered.
+    _, env_keep_art = resolve_bundle_execution(
+        [".venv/bin/python", "x.py"],
+        {"FAST_ARTIFACTS_ROOT": "/custom/artifacts"},
+        workdir=workdir,
+        sync_mode="bundle",
+        python_mode="auto",
+        base_repo_dir=base_repo,
+    )
+    assert env_keep_art["FAST_ARTIFACTS_ROOT"] == "/custom/artifacts"
+
+    # 3. auto without base_repo_dir falls back to sys.executable (current_python).
+    cmd_fb, _ = resolve_bundle_execution(
+        [".venv/bin/python", "x.py"],
+        {},
+        workdir=workdir,
+        sync_mode="bundle",
+        python_mode="auto",
+        base_repo_dir=None,
+        current_python=sys.executable,
+    )
+    assert cmd_fb == [sys.executable, "x.py"]
+
+    # 4. inherit prefers current_python over base_repo/.venv/bin/python.
+    cmd_inh, _ = resolve_bundle_execution(
+        [".venv/bin/python", "x.py"],
+        {},
+        workdir=workdir,
+        sync_mode="bundle",
+        python_mode="inherit",
+        base_repo_dir=base_repo,
+        current_python=sys.executable,
+    )
+    assert cmd_inh == [sys.executable, "x.py"]
+
+    # 5. python_mode='none' and sync_mode='none' preserve raw argv & env completely unchanged.
+    raw_cmd = [".venv/bin/python", "x.py"]
+    raw_env = {"FOO": "bar"}
+    assert resolve_bundle_execution(
+        raw_cmd, raw_env, workdir=workdir, sync_mode="bundle", python_mode="none", base_repo_dir=base_repo
+    ) == (raw_cmd, raw_env)
+    assert resolve_bundle_execution(
+        raw_cmd, raw_env, workdir=workdir, sync_mode="none", python_mode="auto", base_repo_dir=base_repo
+    ) == (raw_cmd, raw_env)
+
+
+
 
 
 

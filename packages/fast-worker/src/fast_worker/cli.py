@@ -1569,7 +1569,7 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
     import threading
     import time
 
-    from .models import TERMINAL_JOB_STATES
+    from .models import TERMINAL_JOB_STATES, JobState
     from .protocol import MAX_LOG_READ_LIMIT, FastWorkerError
 
     client, job, deduped = _prepare_and_submit(args, cmd)
@@ -1767,6 +1767,26 @@ def _cmd_run(args: argparse.Namespace, cmd: list[str]) -> int:
             if "artifact_sha256" in receipt_extra:
                 payload["artifact_sha256"] = receipt_extra["artifact_sha256"]
         _emit_json(payload)
+    elif final.state != JobState.SUCCEEDED:
+        reason = (final.failure_reason or "").strip()
+        is_non_child_failure = (
+            final.exit_code is None
+            or final.state
+            in (
+                JobState.TIMED_OUT,
+                JobState.MEM_LIMIT_EXCEEDED,
+                JobState.LEASE_LOST,
+                JobState.DEP_FAILED,
+            )
+            or reason.startswith(("sync_error:", "launch_error:", "artifact_error:"))
+        )
+        if is_non_child_failure:
+            node_note = f" on {final.node_id}" if final.node_id else ""
+            detail = f": {reason}" if reason else ""
+            sys.stderr.write(
+                f"[fast-worker] job {final.job_id} {final.state}{node_note}{detail}\n"
+            )
+            sys.stderr.flush()
     return rc
 
 
@@ -1776,7 +1796,7 @@ def _cmd_wait(args: argparse.Namespace) -> int:
     import threading
     import time
 
-    from .models import TERMINAL_JOB_STATES
+    from .models import TERMINAL_JOB_STATES, JobState
     from .protocol import FastWorkerError, NotFoundError, ValidationError
 
     explicit_ids: list[str] = []
@@ -1907,12 +1927,14 @@ def _cmd_wait(args: argparse.Namespace) -> int:
         _emit_json(payload_wait)
     else:
         rows: list[list[str]] = []
+        failed_reasons: list[tuple[str, str, str | None, str]] = []
         for j in jobs_list:
             rec = j.receipt if isinstance(j.receipt, dict) else {}
             dur = rec.get("duration_sec")
             dur_str = f"{float(dur):.2f}s" if isinstance(dur, (int, float)) else "-"
             valid_r61 = rec.get("valid_row61")
             r61_str = "-" if valid_r61 is None else str(valid_r61).lower()
+            reason_str = (j.failure_reason or "").strip()
             rows.append(
                 [
                     str(j.job_id),
@@ -1921,17 +1943,27 @@ def _cmd_wait(args: argparse.Namespace) -> int:
                     str(j.node_id or "-"),
                     dur_str,
                     r61_str,
+                    reason_str or "-",
                     j.label or " ".join(j.cmd),
                 ]
             )
+            if reason_str and str(j.state) != "succeeded":
+                failed_reasons.append((str(j.job_id), str(j.state), j.node_id, reason_str))
         sys.stdout.write(
             _format_table(
-                ["JOB_ID", "STATE", "EXIT", "NODE", "DURATION", "ROW61", "LABEL/CMD"],
+                ["JOB_ID", "STATE", "EXIT", "NODE", "DURATION", "ROW61", "REASON", "LABEL/CMD"],
                 rows,
             )
             + "\n"
         )
         sys.stdout.flush()
+        for f_jid, f_state, f_node, f_reason in failed_reasons:
+            node_note = f" on {f_node}" if f_node else ""
+            sys.stderr.write(
+                f"[fast-worker] job {f_jid} {f_state}{node_note}: {f_reason}\n"
+            )
+        if failed_reasons:
+            sys.stderr.flush()
         if timed_out:
             pending_names = [
                 j.job_id for j in jobs_list if j.state not in TERMINAL_JOB_STATES

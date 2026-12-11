@@ -56,8 +56,14 @@ _HOOK_MANAGED_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 _RUSAGE_INFO_V4 = 4
+_RUSAGE_INFO_V6 = 6
 _MIB = 1024.0 * 1024.0
 _GIB = 1024.0 * 1024.0 * 1024.0
+
+_WIRED_SAFE_LOW_RAM_GB = 24.0
+_WIRED_SAFE_HIGH_RAM_GB = 48.0
+_WIRED_SAFE_LOW_FRAC = 0.72
+_WIRED_SAFE_HIGH_FRAC = 0.75
 
 
 class _RusageInfoV4(ctypes.Structure):
@@ -103,6 +109,30 @@ class _RusageInfoV4(ctypes.Structure):
     ]
 
 
+class _RusageInfoV6(ctypes.Structure):
+    """Exact ABI layout of Darwin ``struct rusage_info_v6`` (464 bytes, sys/resource.h)."""
+
+    _fields_ = [
+        *_RusageInfoV4._fields_,
+        ("ri_flags", ctypes.c_uint64),
+        ("ri_user_ptime", ctypes.c_uint64),
+        ("ri_system_ptime", ctypes.c_uint64),
+        ("ri_pinstructions", ctypes.c_uint64),
+        ("ri_pcycles", ctypes.c_uint64),
+        ("ri_energy_nj", ctypes.c_uint64),
+        ("ri_penergy_nj", ctypes.c_uint64),
+        ("ri_secure_time_in_system", ctypes.c_uint64),
+        ("ri_secure_ptime_in_system", ctypes.c_uint64),
+        ("ri_neural_footprint", ctypes.c_uint64),
+        ("ri_lifetime_max_neural_footprint", ctypes.c_uint64),
+        ("ri_interval_max_neural_footprint", ctypes.c_uint64),
+        ("ri_conclave_footprint", ctypes.c_uint64),
+        ("ri_page_wait_time_mach", ctypes.c_uint64),
+        ("ri_page_cache_hits", ctypes.c_uint64),
+        ("ri_reserved", ctypes.c_uint64 * 6),
+    ]
+
+
 _DARWIN_LIBS_LOCK = threading.Lock()
 _LIBPROC_LOADED = False
 _LIBPROC: ctypes.CDLL | None = None
@@ -129,6 +159,15 @@ def _get_libproc() -> ctypes.CDLL | None:
                         ctypes.c_int,
                     ]
                     lib.proc_listchildpids.restype = ctypes.c_int
+                if hasattr(lib, "proc_pidinfo"):
+                    lib.proc_pidinfo.argtypes = [
+                        ctypes.c_int,
+                        ctypes.c_int,
+                        ctypes.c_uint64,
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                    ]
+                    lib.proc_pidinfo.restype = ctypes.c_int
                 lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
                 lib.proc_pid_rusage.restype = ctypes.c_int
                 _LIBPROC = lib
@@ -491,12 +530,29 @@ def _merge_no_proxy(existing: str | None) -> str:
     return ",".join(entries)
 
 
+def _recommended_safe_wired_fraction(host_ram_gb: float) -> float:
+    """Piecewise safe wired-memory ceiling matching Row-93 / ``runtime_lessons`` curve.
+
+    - ``<= 24 GiB`` host RAM: ``0.72`` (avoids 24 GB M5 swap cliff at 18.72 GiB)
+    - ``>= 48 GiB`` host RAM: ``0.75``
+    - ``(24, 48)`` GiB: linear interpolation (e.g. ``36 GiB`` -> ``0.735``).
+    """
+    if host_ram_gb <= _WIRED_SAFE_LOW_RAM_GB:
+        return _WIRED_SAFE_LOW_FRAC
+    if host_ram_gb >= _WIRED_SAFE_HIGH_RAM_GB:
+        return _WIRED_SAFE_HIGH_FRAC
+    t = (host_ram_gb - _WIRED_SAFE_LOW_RAM_GB) / (
+        _WIRED_SAFE_HIGH_RAM_GB - _WIRED_SAFE_LOW_RAM_GB
+    )
+    return _WIRED_SAFE_LOW_FRAC + (_WIRED_SAFE_HIGH_FRAC - _WIRED_SAFE_LOW_FRAC) * t
+
+
 def compute_safe_wired_limit_bytes(
     host_ram_gb: float | None,
     *,
     max_uma_fraction: float = DEFAULT_MAX_UMA_FRACTION,
 ) -> int | None:
-    """Compute a conservative wired memory limit in bytes (clamped to <= 0.78 of RAM)."""
+    """Compute a unified-memory-safe wired limit in bytes (piecewise ``0.72..0.75``, respecting tighter caps)."""
     if (
         host_ram_gb is None
         or isinstance(host_ram_gb, bool)
@@ -505,16 +561,18 @@ def compute_safe_wired_limit_bytes(
         or float(host_ram_gb) <= 0.0
     ):
         return None
+    ram_gb = float(host_ram_gb)
+    curve_frac = _recommended_safe_wired_fraction(ram_gb)
     if (
         isinstance(max_uma_fraction, bool)
         or not isinstance(max_uma_fraction, (int, float))
         or not math.isfinite(float(max_uma_fraction))
         or float(max_uma_fraction) <= 0.0
     ):
-        eff_frac = DEFAULT_MAX_UMA_FRACTION
+        eff_frac = curve_frac
     else:
-        eff_frac = min(float(max_uma_fraction), DEFAULT_MAX_UMA_FRACTION)
-    limit = int(float(host_ram_gb) * eff_frac * float(1 << 30))
+        eff_frac = min(float(max_uma_fraction), curve_frac)
+    limit = int(ram_gb * eff_frac * float(1 << 30))
     return limit if limit > 0 else None
 
 
@@ -1016,23 +1074,68 @@ def _read_linux_proc_status_kb(pid: int, field_name: str, proc_root: str | Path 
     return None
 
 
+def read_darwin_pid_rusage(
+    pid: int,
+    *,
+    libproc: Any | None = None,
+) -> dict[str, int] | None:
+    """Read Darwin ``RUSAGE_INFO_V6`` (physical + ANE neural footprint) with V4 fallback."""
+    if pid <= 0:
+        return None
+    lp = libproc
+    if lp is None:
+        if sys.platform != "darwin":
+            return None
+        lp = _get_libproc()
+    if lp is None:
+        return None
+    try:
+        info_v6 = _RusageInfoV6()
+        rc6 = int(lp.proc_pid_rusage(ctypes.c_int(pid), _RUSAGE_INFO_V6, ctypes.byref(info_v6)))
+        if rc6 == 0:
+            return {
+                "rusage_version": 6,
+                "resident_bytes": int(info_v6.ri_resident_size),
+                "phys_footprint_bytes": int(info_v6.ri_phys_footprint),
+                "lifetime_max_phys_footprint_bytes": int(info_v6.ri_lifetime_max_phys_footprint),
+                "neural_footprint_bytes": int(info_v6.ri_neural_footprint),
+                "lifetime_max_neural_footprint_bytes": int(
+                    info_v6.ri_lifetime_max_neural_footprint
+                ),
+            }
+        info_v4 = _RusageInfoV4()
+        rc4 = int(lp.proc_pid_rusage(ctypes.c_int(pid), _RUSAGE_INFO_V4, ctypes.byref(info_v4)))
+        if rc4 == 0:
+            return {
+                "rusage_version": 4,
+                "resident_bytes": int(info_v4.ri_resident_size),
+                "phys_footprint_bytes": int(info_v4.ri_phys_footprint),
+                "lifetime_max_phys_footprint_bytes": int(info_v4.ri_lifetime_max_phys_footprint),
+                "neural_footprint_bytes": 0,
+                "lifetime_max_neural_footprint_bytes": 0,
+            }
+    except Exception:
+        return None
+    return None
+
+
 def read_pid_footprint_mib(pid: int, *, proc_root: str | Path = "/proc") -> float | None:
     """Read current memory footprint in MiB for a single PID.
 
-    Uses Darwin ``libproc.proc_pid_rusage(RUSAGE_INFO_V4).ri_phys_footprint`` on
+    Uses Darwin ``libproc.proc_pid_rusage(RUSAGE_INFO_V6)``
+    (``ri_phys_footprint + ri_neural_footprint``, falling back to ``V4``) on
     macOS and ``/proc/<pid>/status`` ``VmRSS`` on Linux.
     """
     if pid <= 0:
         return None
     if sys.platform == "darwin":
-        libproc = _get_libproc()
-        if libproc is None:
+        info = read_darwin_pid_rusage(pid)
+        if info is None:
             return None
-        info = _RusageInfoV4()
-        rc = libproc.proc_pid_rusage(ctypes.c_int(pid), _RUSAGE_INFO_V4, ctypes.byref(info))
-        if rc != 0:
-            return None
-        return float(info.ri_phys_footprint) / _MIB
+        total_bytes = info["phys_footprint_bytes"] + info["neural_footprint_bytes"]
+        if total_bytes > 0:
+            return float(total_bytes) / _MIB
+        return float(info["resident_bytes"]) / _MIB
     if sys.platform.startswith("linux"):
         return _read_linux_proc_status_kb(pid, "VmRSS", proc_root=proc_root)
     return None
@@ -1045,14 +1148,14 @@ def read_pid_lifetime_max_footprint_mib(
     if pid <= 0:
         return None
     if sys.platform == "darwin":
-        libproc = _get_libproc()
-        if libproc is None:
+        info = read_darwin_pid_rusage(pid)
+        if info is None:
             return None
-        info = _RusageInfoV4()
-        rc = libproc.proc_pid_rusage(ctypes.c_int(pid), _RUSAGE_INFO_V4, ctypes.byref(info))
-        if rc != 0:
-            return None
-        return float(info.ri_lifetime_max_phys_footprint) / _MIB
+        peak_bytes = (
+            info["lifetime_max_phys_footprint_bytes"]
+            + info["lifetime_max_neural_footprint_bytes"]
+        )
+        return float(peak_bytes) / _MIB
     if sys.platform.startswith("linux"):
         return _read_linux_proc_status_kb(pid, "VmHWM", proc_root=proc_root)
     return None
@@ -1565,6 +1668,7 @@ __all__ = [
     "list_pgid_pids",
     "pause_process_group",
     "promote_process_group",
+    "read_darwin_pid_rusage",
     "read_pgid_footprint_mib",
     "read_pid_footprint_mib",
     "read_pid_lifetime_max_footprint_mib",
