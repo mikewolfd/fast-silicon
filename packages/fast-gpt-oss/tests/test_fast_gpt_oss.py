@@ -1454,7 +1454,7 @@ def test_top128_tail_mass_bounds_exact_and_fallback_cpu(tmp_path: Path) -> None:
     lg_np[1, bill_tid] = 5.1
 
     lg_mx = mx.array(lg_np, dtype=mx.float32)
-    pack_fast = eng._eval_logits_for_sampling(lg_mx, temperature=0.55, top_p=0.95)
+    pack_fast = eng._eval_logits_for_sampling(lg_mx, temperature=0.55, top_p=0.95, has_grammar=True)
     assert pack_fast["mode"] == "top128"
 
     counters: dict[str, int] = {"top128_fast_hits": 0, "full_vocab_logit_copies": 0}
@@ -1492,7 +1492,7 @@ def test_top128_tail_mass_bounds_exact_and_fallback_cpu(tmp_path: Path) -> None:
     lg_flat_np[0, bill_tid] = -3.0
     lg_flat_np[0, hrg_tid] = -3.1
     lg_flat_mx = mx.array(lg_flat_np, dtype=mx.float32)
-    pack_flat = eng._eval_logits_for_sampling(lg_flat_mx, temperature=0.55, top_p=0.95)
+    pack_flat = eng._eval_logits_for_sampling(lg_flat_mx, temperature=0.55, top_p=0.95, has_grammar=True)
     fb_counters: dict[str, int] = {"top128_fast_hits": 0, "full_vocab_logit_copies": 0}
     t_fb, mask_fb = eng._sample_row_from_eval(
         pack_flat,
@@ -1513,7 +1513,7 @@ def test_top128_tail_mass_bounds_exact_and_fallback_cpu(tmp_path: Path) -> None:
     lg_straddle_np[0, bill_tid] = 2.5
     lg_straddle_np[0, hrg_tid] = 1.0
     lg_straddle_mx = mx.array(lg_straddle_np, dtype=mx.float32)
-    pack_straddle = eng._eval_logits_for_sampling(lg_straddle_mx, temperature=0.55, top_p=0.95)
+    pack_straddle = eng._eval_logits_for_sampling(lg_straddle_mx, temperature=0.55, top_p=0.95, has_grammar=True)
     st_counters: dict[str, int] = {"top128_fast_hits": 0, "full_vocab_logit_copies": 0}
     t_st, _ = eng._sample_row_from_eval(
         pack_straddle,
