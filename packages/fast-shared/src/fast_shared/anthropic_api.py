@@ -40,6 +40,17 @@ ANTHROPIC_DEFAULT_VERSION = "2023-06-01"
 ANTHROPIC_ALLOWED_CACHE_TTLS = frozenset({"5m", "1h"})
 ANTHROPIC_DEFAULT_MAX_CACHE_BREAKPOINTS = 4
 _TOOL_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_ANTHROPIC_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
+
+
+def sanitize_anthropic_version(raw: Any) -> str:
+    """Validate incoming `anthropic-version` header against CRLF/control injection."""
+    if raw is None:
+        return ANTHROPIC_DEFAULT_VERSION
+    text = str(raw).strip()
+    if _ANTHROPIC_VERSION_RE.match(text):
+        return text
+    return ANTHROPIC_DEFAULT_VERSION
 _UNORDERED_SCHEMA_ARRAY_KEYS = frozenset({"anyOf", "oneOf", "allOf"})
 _SET_STRING_ARRAY_KEYS = frozenset({"required", "type"})
 
@@ -2772,6 +2783,7 @@ def attach_anthropic_routes(
     adapter: Any | None = None,
     chat_engines: Mapping[str, Any] | None = None,
     default_chat_model: str | None = None,
+    model_aliases: Mapping[str, str] | None = None,
     canonicalize_tool_order: bool = True,
     prefill_rate_tracker: PrefillRateTracker | None = None,
     include_telemetry_field: bool = True,
@@ -2788,6 +2800,7 @@ def attach_anthropic_routes(
         mid: get_engine_lock(getattr(obj, "engine", obj))
         for mid, obj in chat_map.items()
     }
+    aliases = dict(model_aliases or {})
     tracker = prefill_rate_tracker if prefill_rate_tracker is not None else PrefillRateTracker()
 
     class AnthropicAugmentedHandler(handler_cls):  # type: ignore[valid-type, misc]
@@ -2800,7 +2813,7 @@ def attach_anthropic_routes(
                 "/messages/count_tokens",
             ):
                 if clean_path.startswith("/v1/messages/") or clean_path.startswith("/messages/"):
-                    anth_ver = str(self.headers.get("anthropic-version") or ANTHROPIC_DEFAULT_VERSION)
+                    anth_ver = sanitize_anthropic_version(self.headers.get("anthropic-version"))
                     send_anthropic_json(
                         self,
                         404,
@@ -2811,7 +2824,7 @@ def attach_anthropic_routes(
                 super().do_POST()
                 return
 
-            anth_ver = str(self.headers.get("anthropic-version") or ANTHROPIC_DEFAULT_VERSION)
+            anth_ver = sanitize_anthropic_version(self.headers.get("anthropic-version"))
             req = _read_anthropic_json_body(self)
             if req is None:
                 return
@@ -2831,7 +2844,13 @@ def attach_anthropic_routes(
                             extra_headers={"anthropic-version": anth_ver},
                         )
                         return
-                    mid, obj, err = _resolve_route_target(chat_map, default_chat_model, req_model, "chat")
+                    mid, obj, err = _resolve_route_target(
+                        chat_map,
+                        default_chat_model,
+                        req_model,
+                        "chat",
+                        aliases=aliases,
+                    )
                     if err is not None:
                         err_msg = err[1].get("error", {}).get("message", "Model not found")
                         send_anthropic_json(

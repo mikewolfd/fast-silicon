@@ -3514,8 +3514,12 @@ def make_rolling_chat_handler(
     *,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     enable_anthropic: bool = True,
+    enable_responses: bool = True,
+    enable_batches: bool = True,
+    enable_ollama: bool = True,
+    model_metadata: Mapping[str, Mapping[str, Any]] | None = None,
 ):
-    """Build an OpenAI + Anthropic HTTP handler supporting concurrent SSE + HTTP 429 Retry-After."""
+    """Build an OpenAI + Anthropic + Responses + Batches + Ollama HTTP handler with concurrent SSE + HTTP 429."""
     from urllib.parse import unquote
 
     class RollingChatHandler(JsonHTTPHandler):
@@ -3616,6 +3620,15 @@ def make_rolling_chat_handler(
             self._send_error(400, str(exc))
         except Exception as exc:
             _pop_openai_response_headers()
+            if getattr(exc, "status_code", None) == 429:
+                retry_after = max(1, int(getattr(exc, "retry_after_sec", DEFAULT_RETRY_AFTER_SEC)))
+                _send_json_with_headers(
+                    self,
+                    429,
+                    {"error": {"message": str(exc), "type": "rate_limit_error"}},
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return
             self._send_error(500, str(exc), err_type="server_error")
 
     def do_DELETE(self: JsonHTTPHandler) -> None:
@@ -3624,11 +3637,26 @@ def make_rolling_chat_handler(
     RollingChatHandler.do_GET = do_GET  # type: ignore[method-assign]
     RollingChatHandler.do_POST = do_POST  # type: ignore[method-assign]
     RollingChatHandler.do_DELETE = do_DELETE  # type: ignore[method-assign]
+    handler: type[JsonHTTPHandler] = RollingChatHandler
     if enable_anthropic:
         from .anthropic_api import attach_anthropic_routes
 
-        return attach_anthropic_routes(RollingChatHandler, adapter=adapter)
-    return RollingChatHandler
+        handler = attach_anthropic_routes(handler, adapter=adapter)
+    resp_store = None
+    if enable_responses:
+        from .responses_api import ResponseStore, attach_responses_routes
+
+        resp_store = ResponseStore()
+        handler = attach_responses_routes(handler, adapter=adapter, response_store=resp_store)
+    if enable_batches:
+        from .batch_api import attach_batch_routes
+
+        handler = attach_batch_routes(handler, chat_adapter=adapter, response_store=resp_store)
+    if enable_ollama:
+        from .ollama_api import attach_ollama_routes
+
+        handler = attach_ollama_routes(handler, chat_adapter=adapter, model_metadata=model_metadata)
+    return handler
 
 
 class RollingChatHTTPServer(ManagedHTTPServer):

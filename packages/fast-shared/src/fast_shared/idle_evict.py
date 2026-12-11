@@ -67,6 +67,15 @@ class WorkerStartupError(RuntimeError):
     """Raised when the isolated engine worker subprocess fails to start or load its factory."""
 
 
+class CapacityExhaustedError(RuntimeError):
+    """Raised when spawning another model would exceed the configured UMA or model-slot ceiling."""
+
+    def __init__(self, message: str, *, retry_after_sec: int = 5, status_code: int = 429) -> None:
+        super().__init__(message)
+        self.retry_after_sec: int = max(1, int(retry_after_sec))
+        self.status_code: int = int(status_code)
+
+
 @dataclass
 class SubprocessGenerationItem:
     """``GenerationItem``-compatible result reconstructed across subprocess IPC."""
@@ -496,6 +505,9 @@ class SubprocessIdleEngineManager:
         clock: Callable[[], float] | None = None,
         watchdog_min_sleep_sec: float = 0.02,
         register_atexit: bool = True,
+        before_spawn_hook: Callable[[SubprocessIdleEngineManager], None] | None = None,
+        after_spawn_hook: Callable[[SubprocessIdleEngineManager, bool], None] | None = None,
+        supports_multimodal: bool = False,
     ) -> None:
         if not isinstance(factory, str) or ":" not in factory.strip():
             raise ValueError(f"factory must be a 'module.path:qualname' string, got {factory!r}")
@@ -550,6 +562,9 @@ class SubprocessIdleEngineManager:
         self._prefix_tree_proxy = _SubprocessPrefixTreeProxy(self)
         self._clock: Callable[[], float] = clock or time.monotonic
         self._watchdog_min_sleep_sec: float = max(0.005, float(watchdog_min_sleep_sec))
+        self._before_spawn_hook: Callable[[SubprocessIdleEngineManager], None] | None = before_spawn_hook
+        self._after_spawn_hook: Callable[[SubprocessIdleEngineManager, bool], None] | None = after_spawn_hook
+        self.supports_multimodal: bool = bool(supports_multimodal)
 
         self.ane_available: bool = False
         self.default_mode: str = "gpu"
@@ -571,6 +586,7 @@ class SubprocessIdleEngineManager:
         self._attempt_seq: int = 0
         self._inflight_spawn: _SpawnAttempt | None = None
         self._last_activity_mono: float = self._clock()
+        self._last_activity_epoch: float = time.time()
         self._spawn_count: int = 0
         self._evict_count: int = 0
         self._crash_count: int = 0
@@ -692,20 +708,28 @@ class SubprocessIdleEngineManager:
     def status(self) -> dict[str, Any]:
         with self._lock:
             now = self._clock()
+            now_epoch = time.time()
             idle_for = max(0.0, now - self._last_activity_mono) if self._active_requests == 0 else 0.0
             worker = self._worker
             live_pid = int(worker.pid) if (worker is not None and worker.proc.poll() is None) else None
             worker_mem = dict(worker.worker_mem) if worker is not None else None
+            loaded = bool(self._state == "READY" and live_pid is not None)
+            expires_at_epoch: float | None = None
+            if loaded and self._idle_unload_sec is not None:
+                rem = max(0.0, float(self._idle_unload_sec) - idle_for)
+                expires_at_epoch = round(now_epoch + rem, 3)
             return {
                 "architecture": "subprocess_isolated",
                 "state": self._state,
-                "loaded": bool(self._state == "READY" and live_pid is not None),
+                "loaded": loaded,
                 "model_name": self.model_name,
                 "worker_pid": live_pid,
                 "generation": self._generation,
                 "active_requests": self._active_requests,
                 "idle_unload_sec": self._idle_unload_sec,
                 "idle_for_sec": round(idle_for, 3),
+                "last_activity_epoch": round(self._last_activity_epoch, 3),
+                "expires_at_epoch": expires_at_epoch,
                 "spawn_count": self._spawn_count,
                 "evict_count": self._evict_count,
                 "crash_count": self._crash_count,
@@ -719,6 +743,34 @@ class SubprocessIdleEngineManager:
                 ),
                 "closed": self._closed,
             }
+
+    def set_idle_unload_sec(self, idle_unload_sec: float | None) -> None:
+        """Dynamically adjust the idle eviction TTL (``None`` disables auto-eviction)."""
+        if idle_unload_sec is not None:
+            idle_f = float(idle_unload_sec)
+            if not math.isfinite(idle_f) or idle_f < 0.0:
+                raise ValueError(f"idle_unload_sec must be finite and >= 0, got {idle_unload_sec!r}")
+            eff_idle: float | None = idle_f if idle_f > 0.0 else None
+        else:
+            eff_idle = None
+        with self._cv:
+            if self._closed:
+                return
+            self._idle_unload_sec = eff_idle
+            if eff_idle is not None and self._watchdog_thread is None:
+                self._watchdog_thread = threading.Thread(
+                    target=self._watchdog_loop,
+                    name="fast-subproc-idle-watchdog",
+                    daemon=True,
+                )
+                self._watchdog_thread.start()
+            self._cv.notify_all()
+
+    def ensure_loaded(self) -> dict[str, Any]:
+        """Ensure the worker subprocess is spawned and warm, then return its lifecycle status."""
+        handle = self._acquire_worker_lease()
+        self._release_worker_lease(handle, touch_activity=True)
+        return self.status()
 
     # ------------------------------------------------------------------
     # Worker spawn, IPC routing, crash handling & zero-zombie teardown
@@ -940,12 +992,6 @@ class SubprocessIdleEngineManager:
         if tail_txt:
             crash_msg += f"; stderr tail:\n{tail_txt}"
 
-        with handle.pending_lock:
-            pending_qs = list(handle.pending.values())
-            handle.pending.clear()
-        for q in pending_qs:
-            q.put({"event": "error", "error_type": "WorkerCrashError", "error": crash_msg})
-
         self._close_pipes_safe(handle.proc)
 
         with self._cv:
@@ -955,6 +1001,12 @@ class SubprocessIdleEngineManager:
                 if not self._closed and self._state == "READY":
                     self._state = "UNLOADED"
                 self._cv.notify_all()
+
+        with handle.pending_lock:
+            pending_qs = list(handle.pending.values())
+            handle.pending.clear()
+        for q in pending_qs:
+            q.put({"event": "error", "error_type": "WorkerCrashError", "error": crash_msg})
 
     @staticmethod
     def _close_pipes_safe(proc: subprocess.Popen[str]) -> None:
@@ -1049,6 +1101,7 @@ class SubprocessIdleEngineManager:
                     if self._worker.proc.poll() is None and not self._worker.dead.is_set():
                         self._active_requests += 1
                         self._last_activity_mono = self._clock()
+                        self._last_activity_epoch = time.time()
                         return self._worker
                     # Worker died between reader wakeup and this caller; reset to UNLOADED.
                     self._worker = None
@@ -1081,7 +1134,11 @@ class SubprocessIdleEngineManager:
                 assert attempt is not None
                 spawned: _WorkerHandle | None = None
                 spawn_err: BaseException | None = None
+                hook_admitted = False
                 try:
+                    if self._before_spawn_hook is not None:
+                        self._before_spawn_hook(self)
+                        hook_admitted = True
                     spawned = self._spawn_worker_process(next_gen)
                 except BaseException as exc:
                     spawn_err = exc
@@ -1094,6 +1151,11 @@ class SubprocessIdleEngineManager:
                         if not self._closed:
                             self._state = "UNLOADED"
                         self._cv.notify_all()
+                    if hook_admitted and self._after_spawn_hook is not None:
+                        try:
+                            self._after_spawn_hook(self, False)
+                        except Exception:
+                            pass
                     raise spawn_err
 
                 assert spawned is not None
@@ -1127,13 +1189,24 @@ class SubprocessIdleEngineManager:
                         self._has_disk_store_hint = spawned.has_disk_store or (self._prefix_disk_dir is not None)
                         self._active_requests += 1
                         self._last_activity_mono = self._clock()
+                        self._last_activity_epoch = time.time()
                         attempt.done.set()
                         self._inflight_spawn = None
                         self._cv.notify_all()
 
                 if closed_during_spawn:
+                    if hook_admitted and self._after_spawn_hook is not None:
+                        try:
+                            self._after_spawn_hook(self, False)
+                        except Exception:
+                            pass
                     self._terminate_worker(spawned, graceful=False)
                     raise RuntimeError("SubprocessIdleEngineManager closed during worker spawn")
+                if hook_admitted and self._after_spawn_hook is not None:
+                    try:
+                        self._after_spawn_hook(self, True)
+                    except Exception:
+                        pass
                 return spawned
 
     def _acquire_live_worker_lease_if_ready(self, *, touch_activity: bool = False) -> _WorkerHandle | None:
@@ -1147,6 +1220,7 @@ class SubprocessIdleEngineManager:
                         self._active_requests += 1
                         if touch_activity:
                             self._last_activity_mono = self._clock()
+                            self._last_activity_epoch = time.time()
                         return self._worker
                     self._worker = None
                     self._state = "UNLOADED"
@@ -1166,6 +1240,7 @@ class SubprocessIdleEngineManager:
             self._active_requests = max(0, self._active_requests - 1)
             if touch_activity:
                 self._last_activity_mono = self._clock()
+                self._last_activity_epoch = time.time()
             if (
                 self._closed
                 and self._active_requests == 0
@@ -1626,6 +1701,76 @@ class SubprocessIdleEngineManager:
         """OpenAI/Anthropic adapter-compatible streaming entrypoint."""
         return self.iter_generate_stream(messages, session_id=session_id, **kwargs)
 
+    def generate_multimodal_batch(
+        self,
+        prompts: Sequence[Any],
+        images_batch: Sequence[Sequence[Any]],
+        **kwargs: Any,
+    ) -> SubprocessGenerationBatchResult:
+        """Execute a multimodal image+text batch inside the isolated worker subprocess."""
+        import base64
+        import io
+
+        if not self.supports_multimodal:
+            raise ValueError(
+                "This model/engine does not support multimodal image inputs "
+                "(supports_multimodal=False on SubprocessIdleEngineManager)"
+            )
+
+        encoded_batch: list[list[str]] = []
+        for imgs in images_batch:
+            row_b64: list[str] = []
+            for img in imgs:
+                if isinstance(img, (bytes, bytearray, memoryview)):
+                    raw_b = bytes(img)
+                elif isinstance(img, (str, Path)):
+                    raw_b = Path(img).read_bytes()
+                elif hasattr(img, "save"):
+                    buf = io.BytesIO()
+                    img.save(buf, format="PNG")
+                    raw_b = buf.getvalue()
+                else:
+                    raise ValueError(f"Unsupported image object type for subprocess IPC: {type(img).__name__}")
+                row_b64.append(base64.b64encode(raw_b).decode("ascii"))
+            encoded_batch.append(row_b64)
+
+        handle = self._acquire_worker_lease()
+        req_id: int | None = None
+        try:
+            req_id, q = self._register_request(handle)
+            self._send_command(
+                handle,
+                {
+                    "id": req_id,
+                    "cmd": "multimodal_batch",
+                    "prompts": _json_safe(list(prompts)),
+                    "images_b64_batch": encoded_batch,
+                    "kwargs": _json_safe(kwargs),
+                },
+            )
+            try:
+                ev = q.get(timeout=self._request_timeout_sec)
+            except queue.Empty as exc:
+                self._send_cancel_best_effort(handle, req_id)
+                raise TimeoutError(
+                    f"Subprocess worker pid={handle.pid} multimodal_batch timed out after {self._request_timeout_sec}s"
+                ) from exc
+            ev_type = ev.get("event")
+            if ev_type == "error":
+                raise _reconstruct_worker_error(ev)
+            if ev_type != "batch_result":
+                raise RuntimeError(f"Unexpected IPC event {ev_type!r} for multimodal_batch")
+            if isinstance(ev.get("mem"), Mapping):
+                with self._lock:
+                    if self._worker is handle:
+                        handle.worker_mem = dict(ev["mem"])
+                        self._last_worker_mem = dict(ev["mem"])
+            return _deserialize_batch_result(ev["result"])
+        finally:
+            if req_id is not None:
+                self._unregister_request(handle, req_id)
+            self._release_worker_lease(handle, touch_activity=True)
+
     def embed_request(
         self,
         req: Mapping[str, Any],
@@ -1717,18 +1862,18 @@ class SubprocessIdleEngineManager:
         return True
 
     def _watchdog_loop(self) -> None:
-        assert self._idle_unload_sec is not None
         while True:
             handle_to_evict: _WorkerHandle | None = None
             with self._cv:
                 if self._closed:
                     return
-                if self._state != "READY" or self._worker is None or self._active_requests > 0:
+                idle_sec = self._idle_unload_sec
+                if idle_sec is None or self._state != "READY" or self._worker is None or self._active_requests > 0:
                     self._cv.wait()
                     continue
 
                 elapsed = self._clock() - self._last_activity_mono
-                rem = self._idle_unload_sec - elapsed
+                rem = idle_sec - elapsed
                 if rem > 0.0:
                     self._cv.wait(timeout=max(self._watchdog_min_sleep_sec, rem))
                     continue
@@ -1939,11 +2084,91 @@ def _run_worker_main(
             return out
         return req_kwargs
 
+    def _prepare_concrete_batch_call(
+        fn: Any,
+        prompts: list[Any],
+        req_kwargs: dict[str, Any],
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """Filter kwargs and inject `tools` into system prompts when the concrete engine lacks native `tools`."""
+        from fast_shared.server import _filter_supported_kwargs, _fn_has_explicit_kwarg
+
+        eff_prompts = list(prompts)
+        call_kw = _filter_session_kw(fn, dict(req_kwargs))
+        raw_tools = call_kw.get("tools")
+        if isinstance(raw_tools, list) and raw_tools and not _fn_has_explicit_kwarg(fn, "tools"):
+            tool_block = "Available tools (JSON schema):\n" + json.dumps(raw_tools, ensure_ascii=False, sort_keys=True)
+            injected: list[Any] = []
+            for p in eff_prompts:
+                if isinstance(p, list):
+                    msgs = [dict(m) if isinstance(m, Mapping) else m for m in p]
+                    if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
+                        msgs[0]["content"] = (msgs[0]["content"] + "\n\n" + tool_block).strip()
+                    else:
+                        msgs.insert(0, {"role": "system", "content": tool_block})
+                    injected.append(msgs)
+                else:
+                    injected.append(p)
+            eff_prompts = injected
+            call_kw.pop("tools", None)
+        if fn is not None:
+            call_kw = _filter_supported_kwargs(fn, call_kw)
+        return eff_prompts, call_kw
+
     def _handle_batch(req_id: int, prompts: list[Any], req_kwargs: dict[str, Any]) -> None:
         try:
-            call_kw = _filter_session_kw(getattr(engine, "generate_batch", None), req_kwargs)
+            eff_prompts, call_kw = _prepare_concrete_batch_call(
+                getattr(engine, "generate_batch", None),
+                prompts,
+                req_kwargs,
+            )
             with engine_lock:
-                res = engine.generate_batch(prompts, **call_kw)
+                res = engine.generate_batch(eff_prompts, **call_kw)
+            _emit(
+                {
+                    "event": "batch_result",
+                    "id": req_id,
+                    "result": _serialize_batch_result(res),
+                    "mem": _snapshot_mem_mb(),
+                }
+            )
+        except BaseException as exc:
+            _emit(
+                {
+                    "event": "error",
+                    "id": req_id,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                }
+            )
+
+    def _handle_multimodal_batch(
+        req_id: int,
+        prompts: list[Any],
+        images_b64_batch: list[list[str]],
+        req_kwargs: dict[str, Any],
+    ) -> None:
+        import base64
+        import io
+
+        try:
+            from PIL import Image
+            from fast_shared.server import _dispatch_multimodal_engine_batch
+
+            decoded_batch: list[list[Any]] = []
+            for row in images_b64_batch:
+                imgs: list[Any] = []
+                for b64_s in row:
+                    raw_b = base64.b64decode(b64_s.encode("ascii"))
+                    with Image.open(io.BytesIO(raw_b)) as im:
+                        imgs.append(im.convert("RGB"))
+                decoded_batch.append(imgs)
+            eff_prompts, call_kw = _prepare_concrete_batch_call(
+                getattr(engine, "generate_multimodal_batch", None) or getattr(engine, "generate_batch", None),
+                prompts,
+                req_kwargs,
+            )
+            with engine_lock:
+                res = _dispatch_multimodal_engine_batch(engine, eff_prompts, decoded_batch, call_kw)
             _emit(
                 {
                     "event": "batch_result",
@@ -1977,9 +2202,14 @@ def _run_worker_main(
                     if callable(close_fn):
                         close_fn()
             elif callable(getattr(engine, "generate_chat_stream", None)):
-                call_kw = _filter_session_kw(getattr(engine, "generate_chat_stream", None), req_kwargs)
+                eff_msgs_list, call_kw = _prepare_concrete_batch_call(
+                    getattr(engine, "generate_chat_stream", None),
+                    [messages],
+                    req_kwargs,
+                )
+                eff_messages = eff_msgs_list[0]
                 with engine_lock:
-                    gen = engine.generate_chat_stream(messages, **call_kw)
+                    gen = engine.generate_chat_stream(eff_messages, **call_kw)
                     try:
                         for chunk in gen:
                             if cancel_ev.is_set():
@@ -2011,9 +2241,13 @@ def _run_worker_main(
                         if callable(close_fn):
                             close_fn()
             else:
-                call_kw = _filter_session_kw(getattr(engine, "generate_batch", None), req_kwargs)
+                eff_prompts, call_kw = _prepare_concrete_batch_call(
+                    getattr(engine, "generate_batch", None),
+                    [messages],
+                    req_kwargs,
+                )
                 with engine_lock:
-                    res = engine.generate_batch([messages], **call_kw)
+                    res = engine.generate_batch(eff_prompts, **call_kw)
                 item = res.items[0]
                 if not cancel_ev.is_set():
                     chunk_out: dict[str, Any] = {
@@ -2330,6 +2564,16 @@ def _run_worker_main(
                     _handle_batch,
                     (req_id, list(req.get("prompts") or []), dict(req.get("kwargs") or {})),
                 )
+            elif cmd == "multimodal_batch":
+                _spawn_req_thread(
+                    _handle_multimodal_batch,
+                    (
+                        req_id,
+                        list(req.get("prompts") or []),
+                        list(req.get("images_b64_batch") or []),
+                        dict(req.get("kwargs") or {}),
+                    ),
+                )
             elif cmd == "stream":
                 _spawn_req_thread(
                     _handle_stream,
@@ -2431,6 +2675,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = [
+    "CapacityExhaustedError",
     "LifecycleState",
     "SubprocessGenerationBatchResult",
     "SubprocessGenerationItem",

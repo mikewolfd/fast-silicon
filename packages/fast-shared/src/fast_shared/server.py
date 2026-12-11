@@ -174,14 +174,129 @@ def extract_json_schema(req: dict[str, Any]) -> Any | None:
     return extract_request_param(req, "json_schema")
 
 
+_LOOPBACK_CORS_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+_APP_CORS_ORIGINS: frozenset[str] = frozenset({"app://obsidian.md", "capacitor://localhost", "tauri://localhost"})
+DEFAULT_CORS_ALLOW_METHODS = "GET, POST, DELETE, HEAD, OPTIONS"
+DEFAULT_CORS_ALLOW_HEADERS = (
+    "Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta, OpenAI-Beta, X-Requested-With"
+)
+DEFAULT_CORS_EXPOSE_HEADERS = (
+    "X-FastSilicon-Prefix-Hash, X-FastSilicon-TTFT-Ms, X-FastSilicon-Prefill-Saved-Ms, "
+    "anthropic-version, Retry-After"
+)
+
+
+def match_cors_origin(
+    origin: str | None,
+    allowed_origins: Sequence[str] | None,
+) -> str | None:
+    """Return the `Access-Control-Allow-Origin` value if `origin` is permitted, else `None`.
+
+    - `allowed_origins is None`: permits strict loopback web origins (`http(s)://localhost|127.0.0.1|[::1]`)
+      plus local desktop webview schemes (`app://obsidian.md`, `capacitor://localhost`, `tauri://localhost`).
+    - `allowed_origins == ()`: disables CORS headers completely.
+    - Explicit list/tuple: permits exact matches (case-insensitive scheme/host) or `"*"`.
+    """
+    if not origin:
+        return None
+    clean = str(origin).strip()
+    if not clean or any(ord(c) < 0x20 or ord(c) == 0x7F for c in clean):
+        return None
+    if allowed_origins is not None:
+        if len(allowed_origins) == 0:
+            return None
+        for entry in allowed_origins:
+            cand = str(entry).strip()
+            if cand == "*":
+                return "*"
+            if cand.lower() == clean.lower():
+                return clean
+        return None
+    low = clean.lower()
+    if low in _APP_CORS_ORIGINS:
+        return clean
+    parsed = urlsplit(clean)
+    if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _LOOPBACK_CORS_HOSTS:
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        if port is not None and not (1 <= port <= 65535):
+            return None
+        if not parsed.path and not parsed.query and not parsed.fragment:
+            return clean
+    return None
+
+
 class JsonHTTPHandler(BaseHTTPRequestHandler):
-    """Base HTTP handler providing JSON parsing/responses (with size limit & chunked body support) and SSE streaming."""
+    """Base HTTP handler providing JSON parsing/responses (with size limit & chunked body support),
+    loopback-safe CORS + CSRF Origin enforcement, CRLF header hardening, and SSE streaming."""
 
     protocol_version = "HTTP/1.1"
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
+    cors_allowed_origins: tuple[str, ...] | None = None
 
     def log_message(self, format: str, *args: Any) -> None:
         return  # Keep stdout clean in library/CLI runs
+
+    def send_header(self, keyword: str, value: str) -> None:
+        clean_k = str(keyword).replace("\r", "").replace("\n", "")
+        clean_v = str(value).replace("\r", "").replace("\n", "")
+        super().send_header(clean_k, clean_v)
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        if self.command in ("POST", "PUT", "PATCH", "DELETE"):
+            origin = self.headers.get("Origin") if getattr(self, "headers", None) is not None else None
+            if origin and match_cors_origin(origin, self.cors_allowed_origins) is None:
+                self.close_connection = True
+                body = b'{"error":{"message":"Cross-origin request denied","type":"invalid_request_error"}}'
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return False
+        return True
+
+    def end_headers(self) -> None:
+        origin = self.headers.get("Origin") if getattr(self, "headers", None) is not None else None
+        allow_val = match_cors_origin(origin, self.cors_allowed_origins)
+        if allow_val is not None:
+            self.send_header("Access-Control-Allow-Origin", allow_val)
+            if allow_val != "*":
+                self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Expose-Headers", DEFAULT_CORS_EXPOSE_HEADERS)
+        super().end_headers()
+
+    def do_OPTIONS(self) -> None:
+        origin = self.headers.get("Origin") if getattr(self, "headers", None) is not None else None
+        if origin:
+            allow_val = match_cors_origin(origin, self.cors_allowed_origins)
+            if allow_val is None:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Methods", DEFAULT_CORS_ALLOW_METHODS)
+            req_hdrs = self.headers.get("Access-Control-Request-Headers")
+            if req_hdrs and all(0x20 <= ord(c) < 0x7F for c in req_hdrs):
+                self.send_header("Access-Control-Allow-Headers", req_hdrs)
+            else:
+                self.send_header("Access-Control-Allow-Headers", DEFAULT_CORS_ALLOW_HEADERS)
+            self.send_header("Access-Control-Max-Age", "600")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(204)
+        self.send_header("Allow", DEFAULT_CORS_ALLOW_METHODS)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _read_exact(self, n: int) -> bytes:
         chunks: list[bytes] = []
@@ -194,10 +309,10 @@ class JsonHTTPHandler(BaseHTTPRequestHandler):
             rem -= len(data)
         return b"".join(chunks)
 
-    def _read_chunked_body(self) -> bytes:
+    def _read_chunked_body(self, *, max_bytes: int | None = None) -> bytes:
         chunks: list[bytes] = []
         total = 0
-        limit = int(self.max_body_bytes)
+        limit = int(self.max_body_bytes if max_bytes is None else max_bytes)
         while True:
             size_line = self.rfile.readline(4096)
             if not size_line:
@@ -535,6 +650,12 @@ class ManagedHTTPServer:
         self.httpd.server_close()
         if thread is not None:
             thread.join(timeout=5.0)
+        batch_mgr = getattr(self.httpd.RequestHandlerClass, "_batch_manager", None)
+        if batch_mgr is not None and callable(getattr(batch_mgr, "close", None)):
+            try:
+                batch_mgr.close()
+            except Exception:
+                pass
         with self._state_lock:
             self._exit_runtime_limits()
 
@@ -703,6 +824,9 @@ def make_embedding_handler(
     mode: str | None = None,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     include_agx_telemetry: bool = True,
+    enable_ollama: bool = True,
+    enable_batches: bool = True,
+    model_metadata: Mapping[str, Mapping[str, Any]] | None = None,
 ):
     eff_model = model_name or getattr(engine, "model_name", "fast-embedding")
     eng_lock = get_engine_lock(engine)
@@ -767,11 +891,38 @@ def make_embedding_handler(
         except ValueError as exc:
             self._send_error(400, str(exc))
         except Exception as exc:
+            if getattr(exc, "status_code", None) == 429:
+                retry_after = max(1, int(getattr(exc, "retry_after_sec", 2)))
+                self._send_json(
+                    429,
+                    {"error": {"message": str(exc), "type": "rate_limit_error"}},
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return
             self._send_error(500, str(exc), err_type="server_error")
 
     EmbeddingHandler.do_GET = do_GET  # type: ignore[method-assign]
     EmbeddingHandler.do_POST = do_POST  # type: ignore[method-assign]
-    return EmbeddingHandler
+    handler: type[JsonHTTPHandler] = EmbeddingHandler
+    if enable_batches:
+        from .batch_api import attach_batch_routes
+
+        handler = attach_batch_routes(
+            handler,
+            embedding_engine=engine,
+            embedding_model_name=eff_model,
+        )
+    if enable_ollama:
+        from .ollama_api import attach_ollama_routes
+
+        handler = attach_ollama_routes(
+            handler,
+            embedding_engine=engine,
+            embedding_model_name=eff_model,
+            embedding_default_mode=mode,
+            model_metadata=model_metadata,
+        )
+    return handler
 
 
 class EmbeddingHTTPServer(ManagedHTTPServer):
@@ -1275,6 +1426,15 @@ def _gen_kwargs(req: dict[str, Any], *, default_whitespace_flexible: Any = _UNSE
         if isinstance(max_soft_tokens, bool) or not isinstance(max_soft_tokens, int) or int(max_soft_tokens) <= 0:
             raise ValueError(f"`max_soft_tokens` must be a positive integer, got {max_soft_tokens!r}")
         kw["max_soft_tokens"] = int(max_soft_tokens)
+    top_k = extract_request_param(req, "top_k")
+    if top_k is not None:
+        kw["top_k"] = int(top_k)
+    stop = extract_request_param(req, "stop")
+    if stop is not None:
+        kw["stop"] = [stop] if isinstance(stop, str) else list(stop) if isinstance(stop, Sequence) else stop
+    rep_pen = extract_request_param(req, "repetition_penalty")
+    if rep_pen is not None:
+        kw["repetition_penalty"] = float(rep_pen)
     return kw
 
 
@@ -1612,6 +1772,9 @@ def _filter_supported_kwargs(fn: Any, kwargs: Mapping[str, Any]) -> dict[str, An
 
 def _engine_supports_multimodal(engine: Any) -> bool:
     """Return True if `engine` exposes `generate_multimodal_batch`, `generate_batch(..., images_list=...)`, or `generate(..., images=...)`."""
+    explicit_flag = getattr(engine, "supports_multimodal", None)
+    if explicit_flag is False:
+        return False
     if callable(getattr(engine, "generate_multimodal_batch", None)):
         return True
     if _fn_has_explicit_kwarg(getattr(engine, "generate_batch", None), "images_list"):
@@ -2383,10 +2546,11 @@ def _prepare_openai_chat_request(
         kw["tools"] = canon_tools
     else:
         raw_tools = extract_request_param(req, "tools")
+        raw_tc = extract_request_param(req, "tool_choice")
         if raw_tools is not None:
             if not isinstance(raw_tools, list):
                 raise ValueError("`tools` must be a list of tool definition objects")
-            if raw_tools:
+            if raw_tools and raw_tc != "none":
                 canon_tools = canonicalize_openai_tools(raw_tools)
                 if _fn_has_explicit_kwarg(target_fn, "tools"):
                     kw["tools"] = canon_tools
@@ -3147,6 +3311,10 @@ def make_chat_handler(
     *,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     enable_anthropic: bool = True,
+    enable_responses: bool = True,
+    enable_batches: bool = True,
+    enable_ollama: bool = True,
+    model_metadata: Mapping[str, Mapping[str, Any]] | None = None,
 ):
     """Build standalone OpenAI + Anthropic chat/completion HTTP handler from an `OpenAIChatAdapter`."""
 
@@ -3219,6 +3387,14 @@ def make_chat_handler(
             self._send_error(400, str(exc))
         except Exception as exc:
             _pop_openai_response_headers()
+            if getattr(exc, "status_code", None) == 429:
+                retry_after = max(1, int(getattr(exc, "retry_after_sec", 2)))
+                self._send_json(
+                    429,
+                    {"error": {"message": str(exc), "type": "rate_limit_error"}},
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return
             self._send_error(500, str(exc), err_type="server_error")
 
     def do_DELETE(self: JsonHTTPHandler) -> None:
@@ -3227,11 +3403,26 @@ def make_chat_handler(
     ChatHandler.do_GET = do_GET  # type: ignore[method-assign]
     ChatHandler.do_POST = do_POST  # type: ignore[method-assign]
     ChatHandler.do_DELETE = do_DELETE  # type: ignore[method-assign]
+    handler: type[JsonHTTPHandler] = ChatHandler
     if enable_anthropic:
         from .anthropic_api import attach_anthropic_routes
 
-        return attach_anthropic_routes(ChatHandler, adapter=adapter)
-    return ChatHandler
+        handler = attach_anthropic_routes(handler, adapter=adapter)
+    resp_store = None
+    if enable_responses:
+        from .responses_api import ResponseStore, attach_responses_routes
+
+        resp_store = ResponseStore()
+        handler = attach_responses_routes(handler, adapter=adapter, response_store=resp_store)
+    if enable_batches:
+        from .batch_api import attach_batch_routes
+
+        handler = attach_batch_routes(handler, chat_adapter=adapter, response_store=resp_store)
+    if enable_ollama:
+        from .ollama_api import attach_ollama_routes
+
+        handler = attach_ollama_routes(handler, chat_adapter=adapter, model_metadata=model_metadata)
+    return handler
 
 
 def dispatch_chat_completion(
@@ -3403,17 +3594,32 @@ def _resolve_route_target(
     default_id: str | None,
     requested_id: str | None,
     kind: str,
+    *,
+    aliases: Mapping[str, str] | None = None,
 ) -> tuple[str | None, Any | None, tuple[int, dict[str, Any]] | None]:
     if not registry:
         return None, None, (404, {"error": {"message": f"No {kind} models registered", "type": "invalid_request_error"}})
     if requested_id:
-        if requested_id in registry:
-            return requested_id, registry[requested_id], None
+        req_str = str(requested_id).strip()
+        if req_str in registry:
+            return req_str, registry[req_str], None
+        candidates: list[str] = [req_str]
+        if req_str.endswith(":latest"):
+            candidates.append(req_str[: -len(":latest")])
+        if aliases:
+            low_aliases = {k.lower(): v for k, v in aliases.items()}
+            for cand in list(candidates):
+                mapped = aliases.get(cand) or low_aliases.get(cand.lower())
+                if mapped and mapped not in candidates:
+                    candidates.append(mapped)
+        for cand in candidates:
+            if cand in registry:
+                return cand, registry[cand], None
         return None, None, (
             404,
             {"error": {"message": f"Model `{requested_id}` not found in {kind} registry", "type": "invalid_request_error"}},
         )
-    chosen = default_id or next(iter(registry))
+    chosen = default_id if (default_id and default_id in registry) else next(iter(registry))
     return chosen, registry[chosen], None
 
 
@@ -3425,11 +3631,21 @@ def make_unified_handler(
     default_chat_model: str | None = None,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     enable_anthropic: bool = True,
+    enable_responses: bool = True,
+    enable_batches: bool = True,
+    enable_ollama: bool = True,
+    model_aliases: Mapping[str, str] | None = None,
+    model_metadata: Mapping[str, Mapping[str, Any]] | None = None,
+    batch_storage_dir: str | Path | None = None,
+    fast_worker_executor: Any | None = None,
+    model_batch_targets: Mapping[str, Any] | None = None,
+    cors_allowed_origins: Sequence[str] | None = None,
     include_agx_telemetry: bool = True,
 ):
-    """Build an OpenAI-compatible HTTP handler routing embeddings and chat/completions on one port."""
+    """Build a multi-protocol HTTP handler (OpenAI, Anthropic, Responses, Batches, Ollama) on one port."""
     emb_map = dict(embedding_engines or {})
     chat_map = dict(chat_engines or {})
+    aliases = dict(model_aliases or {})
     emb_locks = {mid: get_engine_lock(eng) for mid, eng in emb_map.items()}
     chat_locks = {
         mid: get_engine_lock(getattr(obj, "engine", obj))
@@ -3441,7 +3657,7 @@ def make_unified_handler(
         if lc is not None:
             lifecycle_map[mid] = lc
     for mid, obj in chat_map.items():
-        lc = _has_lifecycle_api(obj)
+        lc = _has_lifecycle_api(obj) or _has_lifecycle_api(getattr(obj, "engine", None))
         if lc is not None:
             lifecycle_map[mid] = lc
 
@@ -3449,6 +3665,9 @@ def make_unified_handler(
         pass
 
     UnifiedHandler.max_body_bytes = int(max_body_bytes)
+    UnifiedHandler.cors_allowed_origins = (
+        tuple(str(x) for x in cors_allowed_origins) if cors_allowed_origins is not None else None
+    )
     UnifiedHandler._supports_lifecycle_evict = bool(lifecycle_map)  # type: ignore[attr-defined]
 
     def do_GET(self: JsonHTTPHandler) -> None:
@@ -3505,10 +3724,12 @@ def make_unified_handler(
             self._send_json(200, {"object": "list", "data": data})
         elif self.path.startswith("/v1/models/"):
             req_id = unquote(self.path[len("/v1/models/") :])
-            if req_id in emb_map:
-                self._send_json(200, {"id": req_id, "object": "model", "owned_by": "local", "capabilities": ["embeddings"]})
-            elif req_id in chat_map:
-                self._send_json(200, {"id": req_id, "object": "model", "owned_by": "local", "capabilities": ["chat", "completions"]})
+            resolved_emb, _, _ = _resolve_route_target(emb_map, None, req_id, "embedding", aliases=aliases) if emb_map else (None, None, None)
+            resolved_chat, _, _ = _resolve_route_target(chat_map, None, req_id, "chat", aliases=aliases) if chat_map else (None, None, None)
+            if resolved_emb is not None:
+                self._send_json(200, {"id": resolved_emb, "object": "model", "owned_by": "local", "capabilities": ["embeddings"]})
+            elif resolved_chat is not None:
+                self._send_json(200, {"id": resolved_chat, "object": "model", "owned_by": "local", "capabilities": ["chat", "completions"]})
             else:
                 self._send_error(404, f"Model `{req_id}` not found")
         else:
@@ -3522,6 +3743,10 @@ def make_unified_handler(
             target_mid = body.get("model")
             if target_mid is not None:
                 mid_str = str(target_mid)
+                if mid_str not in lifecycle_map and aliases:
+                    mapped = aliases.get(mid_str) or aliases.get(mid_str.lower())
+                    if mapped in lifecycle_map:
+                        mid_str = mapped
                 if mid_str not in lifecycle_map:
                     self._send_error(404, f"Lifecycle-managed model `{mid_str}` not found")
                     return
@@ -3555,7 +3780,13 @@ def make_unified_handler(
         _set_openai_response_headers(None)
         try:
             if self.path in ("/v1/embeddings", "/embeddings"):
-                mid, eng, err = _resolve_route_target(emb_map, default_embedding_model, req_model, "embedding")
+                mid, eng, err = _resolve_route_target(
+                    emb_map,
+                    default_embedding_model,
+                    req_model,
+                    "embedding",
+                    aliases=aliases,
+                )
                 if err is not None:
                     self._send_json(err[0], err[1])
                     return
@@ -3565,7 +3796,13 @@ def make_unified_handler(
                 return
 
             if self.path in ("/v1/chat/completions", "/chat/completions"):
-                mid, obj, err = _resolve_route_target(chat_map, default_chat_model, req_model, "chat")
+                mid, obj, err = _resolve_route_target(
+                    chat_map,
+                    default_chat_model,
+                    req_model,
+                    "chat",
+                    aliases=aliases,
+                )
                 if err is not None:
                     self._send_json(err[0], err[1])
                     return
@@ -3579,7 +3816,13 @@ def make_unified_handler(
                 return
 
             if self.path in ("/v1/completions", "/completions"):
-                mid, obj, err = _resolve_route_target(chat_map, default_chat_model, req_model, "chat")
+                mid, obj, err = _resolve_route_target(
+                    chat_map,
+                    default_chat_model,
+                    req_model,
+                    "chat",
+                    aliases=aliases,
+                )
                 if err is not None:
                     self._send_json(err[0], err[1])
                     return
@@ -3600,6 +3843,14 @@ def make_unified_handler(
             self._send_error(400, str(exc))
         except Exception as exc:
             _pop_openai_response_headers()
+            if getattr(exc, "status_code", None) == 429:
+                retry_after = max(1, int(getattr(exc, "retry_after_sec", 2)))
+                self._send_json(
+                    429,
+                    {"error": {"message": str(exc), "type": "rate_limit_error"}},
+                    extra_headers={"Retry-After": str(retry_after)},
+                )
+                return
             self._send_error(500, str(exc), err_type="server_error")
 
     def do_DELETE(self: JsonHTTPHandler) -> None:
@@ -3608,19 +3859,60 @@ def make_unified_handler(
     UnifiedHandler.do_GET = do_GET  # type: ignore[method-assign]
     UnifiedHandler.do_POST = do_POST  # type: ignore[method-assign]
     UnifiedHandler.do_DELETE = do_DELETE  # type: ignore[method-assign]
+    handler: type[JsonHTTPHandler] = UnifiedHandler
     if enable_anthropic and chat_map:
         from .anthropic_api import attach_anthropic_routes
 
-        return attach_anthropic_routes(
-            UnifiedHandler,
+        handler = attach_anthropic_routes(
+            handler,
             chat_engines=chat_map,
             default_chat_model=default_chat_model,
+            model_aliases=aliases,
         )
-    return UnifiedHandler
+    resp_store = None
+    if enable_responses and chat_map:
+        from .responses_api import ResponseStore, attach_responses_routes
+
+        resp_store = ResponseStore()
+        handler = attach_responses_routes(
+            handler,
+            chat_engines=chat_map,
+            default_chat_model=default_chat_model,
+            model_aliases=aliases,
+            response_store=resp_store,
+        )
+    if enable_batches and (chat_map or emb_map):
+        from .batch_api import attach_batch_routes
+
+        handler = attach_batch_routes(
+            handler,
+            chat_engines=chat_map,
+            embedding_engines=emb_map,
+            default_chat_model=default_chat_model,
+            default_embedding_model=default_embedding_model,
+            model_aliases=aliases,
+            response_store=resp_store,
+            storage_dir=batch_storage_dir,
+            fast_worker_executor=fast_worker_executor,
+            model_batch_targets=model_batch_targets,
+        )
+    if enable_ollama and (chat_map or emb_map):
+        from .ollama_api import attach_ollama_routes
+
+        handler = attach_ollama_routes(
+            handler,
+            chat_engines=chat_map,
+            embedding_engines=emb_map,
+            default_chat_model=default_chat_model,
+            default_embedding_model=default_embedding_model,
+            model_aliases=aliases,
+            model_metadata=model_metadata,
+        )
+    return handler
 
 
 class UnifiedOpenAIServer(ManagedHTTPServer):
-    """Single-port OpenAI HTTP server hosting multiple embedding and generative engines by model ID."""
+    """Single-port multi-protocol HTTP server (OpenAI, Anthropic, Responses, Batches, Ollama) hosting multiple engines."""
 
     def __init__(
         self,
@@ -3638,6 +3930,16 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
         prefix_disk_budget_mb: int = 2048,
         prefix_disk_snapshot_codec: str = "auto",
         include_agx_telemetry: bool = True,
+        enable_anthropic: bool = True,
+        enable_responses: bool = True,
+        enable_batches: bool = True,
+        enable_ollama: bool = True,
+        model_aliases: Mapping[str, str] | None = None,
+        model_metadata: Mapping[str, Mapping[str, Any]] | None = None,
+        batch_storage_dir: str | Path | None = None,
+        fast_worker_executor: Any | None = None,
+        model_batch_targets: Mapping[str, Any] | None = None,
+        cors_allowed_origins: Sequence[str] | None = None,
     ) -> None:
         self.embedding_engines = dict(embedding_engines or {})
         self.chat_engines = dict(chat_engines or {})
@@ -3656,6 +3958,16 @@ class UnifiedOpenAIServer(ManagedHTTPServer):
             default_embedding_model=default_embedding_model,
             default_chat_model=default_chat_model,
             max_body_bytes=max_body_bytes,
+            enable_anthropic=enable_anthropic,
+            enable_responses=enable_responses,
+            enable_batches=enable_batches,
+            enable_ollama=enable_ollama,
+            model_aliases=model_aliases,
+            model_metadata=model_metadata,
+            batch_storage_dir=batch_storage_dir,
+            fast_worker_executor=fast_worker_executor,
+            model_batch_targets=model_batch_targets,
+            cors_allowed_origins=cors_allowed_origins,
             include_agx_telemetry=include_agx_telemetry,
         )
         super().__init__(

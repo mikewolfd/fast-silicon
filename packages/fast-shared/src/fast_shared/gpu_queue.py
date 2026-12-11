@@ -288,20 +288,19 @@ def _is_ticket_live(ticket: QueueTicket) -> bool:
         # Ticket may be mid-setup or from a simpler writer; fall back to PID liveness.
         return True
     try:
-        fd = os.open(str(lck), os.O_RDWR)
+        return is_legacy_lock_busy(lck) or ticket.pid == os.getpid()
     except OSError:
         return False
-    try:
+
+
+def is_legacy_lock_busy(path: str | Path) -> bool:
+    """Probe an existing lock without creating or changing the file."""
+    with open(path, "rb") as lock:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            # Another live process holds the per-ticket lock -> definitely alive.
             return True
-        # Acquired the lock immediately -> owner process died and released it.
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return ticket.pid == os.getpid()
-    finally:
-        os.close(fd)
+        return False  # Closing the descriptor releases the probe lock.
 
 
 def _unlink_ticket_files(ticket_path: Path) -> None:
