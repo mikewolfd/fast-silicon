@@ -111,6 +111,29 @@ Pre-compiled `.mlmodelc` Core ML bundles and pre-quantized MLX checkpoints skip 
 - **Grammar lift vs. kernel speed:** On structured JSON benchmarks against unconstrained stock `mlx-lm`/`mlx-vlm`, `llguidance` grammar enforcement eliminates malformed JSON alongside kernel speedups; package READMEs report raw speed and validity separately.
 - **Hardware coverage:** Verified continuously on M4 Pro and base M5; M1-M3 Macs work via the same MLX/Core ML paths but are not in our hardware CI matrix.
 
+## Unified local server (`full-silicon serve`)
+
+Serve all locally staged chat/VLM/MoE and embedding models on a single port across **OpenAI** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`), **OpenAI Responses** (`/v1/responses`), **Anthropic Messages** (`/v1/messages`, `/v1/messages/count_tokens`), **native Batch APIs** (OpenAI `/v1/files` + `/v1/batches`, Anthropic `/v1/messages/batches` using true `generate_batch` and hetero ANE+GPU batching), and **Ollama REST** (`/api/tags`, `/api/ps`, `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`):
+
+```bash
+.venv/bin/full-silicon models                      # Zero-MLX check of locally staged models & aliases
+.venv/bin/full-silicon serve                       # Single-port lazy daemon on http://127.0.0.1:8080
+.venv/bin/full-silicon serve --ollama-port         # Drop-in Ollama port http://127.0.0.1:11434
+.venv/bin/full-silicon ps                          # Show resident models & UMA usage
+.venv/bin/full-silicon evict                       # Immediately reclaim Metal UMA heaps
+.venv/bin/full-silicon install-service --ollama-port --install --load  # Optional macOS launchd agent
+```
+
+With the quickstart’s BGE weights installed and the daemon running, request an embedding from a second terminal. The response contains one 384-value vector.
+
+```bash
+curl --fail-with-body http://127.0.0.1:8080/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"bge-small","input":["How does heat move through the ocean?"]}'
+```
+
+The parent daemon stays pure-Python/zero-MLX (`~45 MiB` idle): each model lazy-loads inside a killable `SubprocessIdleEngineManager` worker coordinated by an LRU UMA budget (`--max-loaded-gb`, `--idle-unload-sec`), automatically integrates with `fast-worker` (`POST /v1/lifecycle/evict` + strict-bench respawn guard + `--batch-executor auto|fast-worker|local`), and enforces loopback-safe CORS/Origin checks by default (`--cors-origin` to allow additional origins).
+
 ## Multi-machine job queue (`fast-worker`)
 
 [`fast-worker`](packages/fast-worker/README.md) coordinates GPU, ANE, CPU, and memory-heavy build jobs across 1-to-N Apple Silicon Macs and Linux hosts using pure Python 3.12+ stdlib (`< 10 ms` bare import, zero MLX/numpy deps, SQLite WAL):

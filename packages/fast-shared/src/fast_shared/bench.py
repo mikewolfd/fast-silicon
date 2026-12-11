@@ -1662,7 +1662,15 @@ def check_system_quiescence(
 
 
 def clear_mlx_arena(threshold_mib: int = 256) -> None:
-    """Release cached MLX wave allocations once `mx.get_cache_memory()` exceeds `threshold_mib`."""
+    """Release cached MLX wave allocations once `mx.get_cache_memory()` exceeds `threshold_mib`.
+
+    Never lazily imports `mlx.core` in pure-CPU / parent gateway processes that have not
+    already initialized MLX.
+    """
+    if "mlx.core" not in sys.modules:
+        if threshold_mib <= 0:
+            gc.collect()
+        return
     try:
         import mlx.core as mx
     except ImportError:

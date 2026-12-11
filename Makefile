@@ -152,6 +152,7 @@ test-cpu: hw-check
 		packages/fast-shared/tests/test_idle_evict_prefix_relay_cpu.py \
 		packages/fast-shared/tests/test_loomkv_prefix_disk_cpu.py \
 		packages/fast-shared/tests/test_openai_server_upgrades_cpu.py \
+		packages/fast-shared/tests/test_unified_gateway_and_protocols_cpu.py \
 		packages/fast-shared/tests/test_prefix_disk_cpu.py \
 		packages/fast-shared/tests/test_prefix_pinning_cpu.py \
 		packages/fast-shared/tests/test_rolling_prefix_and_radixflow_cpu.py \
